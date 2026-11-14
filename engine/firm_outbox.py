@@ -230,6 +230,10 @@ def enqueue(session: Session, ob: Outbound, now: datetime | None = None) -> Firm
     if why is None and ob.kind == "pitch" and target is not None:
         why = _pitch_block(session, target, now)
     blocked = address_block(session, target, ob.kind, f"{ob.subject}\n{ob.body}")
+    if not blocked and not ob.human:
+        from engine import deal_locks as dl
+        if dl.human_only(session, lead_id=ob.lead_id, email=ob.to):
+            blocked = "human-only deal: only the operator's own answers go to this address"
     if why is None and ob.kind == "followup" and target is not None and ob.commercial and \
             not ob.key.startswith("nudge:"):
         # one sequence per target: the outbox's own in-thread nudge and close-the-loop note (queue_nudges) are the
@@ -273,6 +277,9 @@ def release_sample(session: Session, target: FirmTarget, reply_message_id: str |
     row = session.scalar(q.order_by(FirmOutbox.id.desc()).limit(1))
     if row is None:
         return None
+    from engine import deal_locks as dl
+    if dl.human_only(session, email=target.email):
+        return None                                 # human-only: the operator decides what they get
     row.status, row.reason = "queued", "they said yes"
     if reply_message_id:
         row.in_reply_to = reply_message_id
@@ -630,6 +637,11 @@ def send_due(session_factory: Any = None, *, now: datetime | None = None, smtp_f
             if why is None and row.kind in COLD_KINDS and target is not None and \
                     target.stage not in ("NEW", "CONTACTED"):
                 why = f"target {target.stage.lower()}"
+            if why is None and not row.key.startswith("reply:"):
+                from engine import deal_locks as dl
+                if dl.human_only(s, lead_id=row.lead_id, email=row.to_email):
+                    row.status, row.reason, row.attachments_json = "blocked", "human-only deal", []
+                    continue
             if why is None:
                 blocked = address_block(s, target, row.kind, f"{row.subject}\n{row.body}")
                 if blocked:
@@ -863,7 +875,7 @@ def answer_reply(session: Session, reply_id: int, text: str, *, stage: str | Non
     subj = r.subject or "Re:"
     ob = Outbound(stream=t.stream, key=f"reply:{r.id}:{len(text)}", to=r.from_email, priority=PRIORITY_REPLY,
                   kind="reply", subject=subj if subj.lower().startswith("re:") else f"Re: {subj}", body=text.strip(),
-                  target_id=t.id, in_reply_to=r.message_id, commercial=False)
+                  target_id=t.id, in_reply_to=r.message_id, commercial=False, human=True)
     row = enqueue(session, ob, now)
     if row is not None and row.status == "blocked":
         raise AddressBlocked(row.reason)

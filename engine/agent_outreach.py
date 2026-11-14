@@ -221,6 +221,14 @@ def price_range(anchor: float | None, best: float | None) -> str:
     return f"{plain_money(anchor)} to {plain_money(best)}" if best and anchor and best > anchor else plain_money(anchor)
 
 
+def _who_line(lead: Lead, op: dict[str, str]) -> str:
+    """The "Who's buying" line: the direct buyer (no assignment) when the deal has one (engine/deal_locks.py)."""
+    from sqlalchemy.orm import object_session
+
+    from engine import deal_locks as dl
+    return dl.disclosure(object_session(lead), lead.id, op["company"])
+
+
 def agent_terms_line() -> str:
     """Unrepresented-buyer wording: the agent may handle both sides only as the listing agreement and NJ rules allow."""
     return ("Agent: I'm not represented by a buyer's agent. You can act as a disclosed dual agent (with both parties' "
@@ -376,7 +384,7 @@ def build_packet(lead: Lead, agent: Contact | None = None, generate_loi: bool = 
         terms = ["No price yet: the offer depends on who lives in the home (NJ foreclosure-rescue rules for "
                  "owner-occupants)." if not gate.allowed else "Numbers follow once I know the occupancy."]
     summary = [f"Property: {addr}" + (f" (asking {hc.money(ask)})" if ask else ""), *terms, agent_terms_line(),
-               hc.investor_disclosure(op["company"]),
+               _who_line(lead, op),
                *hc.footer_lines(op, 'Reply "no more" and I won\'t send you offers on other listings.')]
     email = hc.compose(subject, f"Hi {first},", paragraphs, summary, op=op,
                        summary_title=hc.DIVIDER if kind == "offer" else hc.DETAILS)

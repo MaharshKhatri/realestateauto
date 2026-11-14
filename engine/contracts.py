@@ -221,12 +221,21 @@ def build_loi(lead: Lead, price: float, today: date | None = None) -> Doc:
     agent = next((c for c in lead.contacts if c.contact_type == ContactType.LISTING_AGENT and c.name), None)
     valid = today + timedelta(days=int(cfg.get("loi_valid_days", 5)))
     review_end = nj_business_days_after(today, 3)
+    from sqlalchemy.orm import object_session
+
+    from engine import deal_locks as dl
+    direct = dl.direct_buyer(object_session(lead), lead.id)          # the money partner buys directly (no assignment)
+    buyer = direct or buyer_entity()
+    assign_line = (f"Buyer is {direct}, purchasing directly; this offer and the purchase contract are not assignable."
+                   if direct else
+                   f"Buyer may assign its purchase contract to another investor (\"{buyer_entity()}\"). The price and terms to "
+                   "the Seller do not change, and any assignment fee is paid by the assignee, not the Seller.")
     blocks: list[tuple[str, Any]] = [
         ("h1", "Letter of Intent to Purchase Real Estate"),
         ("p", f"Date: {today:%B %d, %Y}"),
         ("p", f"To: {seller}" + (f", c/o {agent.name}{' — ' + agent.company if agent.company else ''} (listing agent)"
                                  if agent else "")),
-        ("p", f"From: {buyer_entity()} (\"Buyer\")"),
+        ("p", f"From: {buyer} (\"Buyer\")"),
         ("p", f"Re: {legal['address']} — Block {legal['block']}, Lot {legal['lot']}"
               f"{', Qual. ' + legal['qual'] if legal['qual'] else ''}, {legal['municipality']}, {legal['county']}"),
         ("p", "This letter states the main terms on which Buyer proposes to purchase the property. It is **not a binding "
@@ -249,8 +258,7 @@ def build_loi(lead: Lead, price: float, today: date | None = None) -> Doc:
         ("h2", "Disclosures"),
         ("ul", ["Buyer is a real estate investor acting as a principal — **not a licensed real estate broker or agent** — "
                 "and does not represent the Seller.",
-                f"Buyer may assign its purchase contract to another investor (\"{buyer_entity()}\"). The price and terms to "
-                "the Seller do not change, and any assignment fee is paid by the assignee, not the Seller.",
+                assign_line,
                 "The Seller is encouraged to have a New Jersey attorney review the purchase agreement before it becomes "
                 "binding. There is no obligation and no pressure to accept.",
                 f"If delivered and signed today, attorney review would end on {review_end:%A, %B %d}."]),
@@ -272,7 +280,7 @@ def build_loi(lead: Lead, price: float, today: date | None = None) -> Doc:
                             "least 82% of the property's fair market value, and closing takes place at an attorney's or "
                             "title company's office."))
     blocks += [("p", f"This proposal expires at 5:00 p.m. on {valid:%B %d, %Y} unless accepted in writing."),
-               ("sig", [buyer_entity(), "Seller (acknowledging receipt; not binding)"])]
+               ("sig", [buyer, "Seller (acknowledging receipt; not binding)"])]
     return Doc("loi", "Letter of Intent", blocks, price=price)
 
 

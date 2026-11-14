@@ -1295,6 +1295,22 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     That sentence in a reply (`_AGREE`) marks `nda_signed`; after a call, `{"nda_signed": "<e-mail>", "via": "call"}`.
     Then the addresses may go (a warm action for Claude / the operator). The 1-page JV / non-circumvention term sheet
     (flat fee at closing or a profit split) lives in `deals/partners/` (git-ignored).
+  - **Deal locks** (operator 2026-11-14, `engine/deal_locks.py`, after 1534 Asbury Ave's "Not interested ... client not
+    interested in assignment of contract" got the same $511,800 ceiling e-mail and PDF it had received on Nov 12, the
+    may-assign line included): swarm_state `deal_locks`, set by sealed-note items.
+    - `{"human_only": {"street" | "lead" | "email", "no_assignment"}}`: nothing goes to that deal's agent or that address
+      by itself (Touch 2, fact checks, `auto_approve`, the outbound batch, queued auto sends, firm-outbox sends other
+      than the operator's own `answer_reply`, released samples). A reply on it waits as needs_approval and the operator
+      gets one "[njw-hold] <street>: reply waiting for your YES" e-mail (their words + the drafted answer, NOT sent;
+      `send_alerts`, every desk run; run log `hold_alerts`). Answers go out only by a sealed-note reply or task approve.
+      `{"release_hold": {...}}` undoes it.
+    - A reply that says the seller won't take an assignment (`reply_negotiator` intent NO_ASSIGNMENT) marks the lead
+      no_assignment and human_only by itself.
+    - `{"direct_buyer": {"street" | "lead", "entity"}}`: the money partner's LLC buys directly; the LOI's buyer is the
+      entity and says "not assignable", and every priced answer's "Who's buying" line names it (`deal_locks.disclosure`)
+      instead of "and/or assigns ... may assign". Set it only once the partner is really the buyer (CFA).
+    - **Parked, never repeated** (`gmail_autopilot.parked_reason`): a plain no (REJECT, no counter, no contract /
+      backup / question / POF) after a written offer at or above the drafted price is dismissed with no reply.
   - **B2B replies**: the inbox check (`gmail_autopilot.poll_gmail_replies`) downloads a message matched to a pitch's
     Message-ID, or from a pitched address that isn't in a lead thread, into `firm_replies` (`firm_outbox.handle_reply`):
     `classify` -> opt_out (target OPTED_OUT at once) / not_interested (LOST) / interested (INTERESTED, a warm action) /

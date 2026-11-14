@@ -50,6 +50,7 @@ class Outbound:
     # moment they reply yes. A pitch with attachments but no sample is converted by the outbox (never a cold PDF).
     sample_body: str = ""
     sample_attachments: list[Path] = field(default_factory=list)
+    human: bool = False                         # written / approved by the operator (a sealed-note answer)
 
 
 @dataclass

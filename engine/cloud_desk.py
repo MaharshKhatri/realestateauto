@@ -661,6 +661,38 @@ def apply_note(blob: str, desk_key: str, *, now: datetime | None = None, smtp_fa
         except Exception as exc:                   # noqa: BLE001 - reported by name only
             errors.append(type(exc).__name__)
         items = [i for i in items if i is not item]
+    for item in [i for i in items if isinstance(i, dict) and any(isinstance(i.get(k), dict) for k in
+                                                                   ("human_only", "direct_buyer", "release_hold"))]:
+        # Deal locks (engine/deal_locks.py): {"human_only": {"street" | "lead" | "email"}} holds every automatic send
+        # to that deal / address; {"direct_buyer": {"street" | "lead", "entity"}} names the money partner's LLC as the
+        # buyer (no assignment); {"release_hold": {...}} undoes a human_only lock.
+        try:
+            from engine import deal_locks as dl
+            with session_scope() as s:
+                for k in ("human_only", "direct_buyer", "release_hold"):
+                    spec = item.get(k)
+                    if not isinstance(spec, dict):
+                        continue
+                    lead_id = spec.get("lead")
+                    if spec.get("street"):
+                        lead_id = gm.resolve_lead(s, str(spec["street"]))
+                    lead_id = int(lead_id) if lead_id else None
+                    if k == "human_only":
+                        if not lead_id and not spec.get("email"):
+                            raise ValueError("human_only needs a street, lead or email")
+                        dl.lock(s, lead_id=lead_id, email=spec.get("email"))
+                        if lead_id and spec.get("no_assignment"):
+                            dl.mark_no_assignment(s, lead_id)
+                    elif k == "direct_buyer":
+                        if not lead_id:
+                            raise ValueError("direct_buyer needs a street or lead")
+                        dl.set_direct_buyer(s, lead_id, str(spec.get("entity") or ""))
+                    else:
+                        dl.unlock(s, lead_id=lead_id, email=spec.get("email"))
+            done += 1
+        except Exception as exc:                   # noqa: BLE001 - reported by name only
+            errors.append(type(exc).__name__)
+        items = [i for i in items if i is not item]
     for item in [i for i in items if isinstance(i, dict) and (i.get("nda_signed") or isinstance(i.get("partner_info"), dict))]:
         # (before the firm replies below, so an answer in the same note may carry the addresses)
         # {"nda_signed": "<e-mail>"}: a partner agreed (on a call) not to go around us, so street addresses may go to
@@ -1086,6 +1118,14 @@ def _work(task: str, *, approve_id: int | None, now: datetime | None, smtp_facto
                 out["daniels_law"] = int(p["daniels_law"])     # nondisclosure requests honored (counts only)
             if r.get("send_error") or not r.get("ok"):
                 out["gmail_error"] = True
+            try:
+                from engine import deal_locks
+                with session_scope() as s:
+                    held = deal_locks.send_alerts(s, now, smtp_factory)
+                if held:
+                    out["hold_alerts"] = held
+            except Exception as exc:              # noqa: BLE001 - reported by name only (public log)
+                out["hold_alert_error"] = type(exc).__name__
             if gm.in_send_hours(now):
                 a = gm.auto_approve(now=now, smtp_factory=smtp_factory)
                 out["auto_answered"] = len(a["sent"])

@@ -42,7 +42,10 @@ INTENTS = ("COUNTER", "ACCEPT", "REJECT", "AVAILABLE", "UNDER_CONTRACT", "POF_RE
            # what an agent adds to "it's available" (2026-11-02 live replies); Touch 2 answers each in its first line
            "ASKS_ROLE", "ASKS_SHOWING", "CALL_ME", "BACKUP", "EXPIRED",
            # "Price is firm. but might have some other things for you" (2026-11-11, 158 W 8th St): a source of more houses
-           "OTHER_LISTINGS")
+           "OTHER_LISTINGS",
+           # "Also client not interested in assignment of contract" (2026-11-14, 1534 Asbury Ave): the seller won't sell
+           # to an assignable buyer; the deal is human-only from here (engine/deal_locks.py)
+           "NO_ASSIGNMENT")
 TOUCH2_FLAGS = ("ASKS_ROLE", "ASKS_SHOWING", "CALL_ME", "BACKUP")
 
 # -- amounts ------------------------------------------------------------------------------------------
@@ -139,6 +142,10 @@ def forwarded_offer(text: str) -> bool:
 
 
 PHRASES: dict[str, list[str]] = {
+    "NO_ASSIGNMENT": [r"not interested in (?:an |any |the )?assign", r"\bno assignments?\b",
+                      r"(?:won'?t|will not|does not|doesn'?t|do not|don'?t) (?:accept|allow|do|want|take) (?:an |any )?assign",
+                      r"assignments? (?:are |is )?not (?:allowed|accepted|permitted)", r"\bnon[- ]?assignable\b",
+                      r"\bnot assignable\b"],
     "ACCEPT": [r"accept(s|ed)? (your|the|that) (offer|number|price)", r"we have a deal", r"let'?s do it", r"deal\b.*\bworks",
                r"send (over )?(the|a|your) (contract|paperwork|agreement|psa)", r"seller (has )?agreed", r"they'?ll take (it|that)",
                r"he'?ll take (it|that)", r"she'?ll take (it|that)", r"that works for (us|them|the seller|me)", r"works for the seller",
@@ -555,7 +562,14 @@ def _call_slot(now: datetime | None) -> datetime:
     return t.replace(minute=(t.minute // 15) * 15, second=0, microsecond=0)
 
 
-def _terms(price: float, f: dict[str, Any], op: dict[str, str], extra: list[str]) -> list[str]:
+def _who(session: Any, lead_id: int | None, op: dict[str, str]) -> str:
+    """The "Who's buying" line: the direct buyer (no assignment) when the deal has one (engine/deal_locks.py)."""
+    from engine import deal_locks as dl
+    return dl.disclosure(session, lead_id, op["company"]) if session is not None else hc.investor_disclosure(op["company"])
+
+
+def _terms(price: float, f: dict[str, Any], op: dict[str, str], extra: list[str], session: Any = None,
+           lead_id: int | None = None) -> list[str]:
     ocfg = settings().get("outreach", {}) or {}
     fast, std = int(ocfg.get("fast_close_days", 21)), int(ocfg.get("standard_close_days", 45))
     vacant_hint = "" if f.get("units") and f["units"] > 1 else f" (about {fast} days if the house is vacant)"
@@ -563,7 +577,7 @@ def _terms(price: float, f: dict[str, Any], op: dict[str, str], extra: list[str]
              f"Price: {hc.money(price)} cash, as-is, no mortgage or appraisal contingency, close in about {std} days{vacant_hint}.",
              "No repairs, cleanout or credits requested; the seller picks the closing date.",
              "The agreement of sale includes a 3-business-day attorney review and a 10-business-day inspection period.",
-             *extra, ao.agent_terms_line(), hc.investor_disclosure(op["company"]),
+             *extra, ao.agent_terms_line(), _who(session, lead_id, op),
              *hc.footer_lines(op, 'Reply "no more" and I won\'t send you offers on other listings.')]
     return lines
 
@@ -886,7 +900,7 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
     def priced_reply(price: float, sentences: list[str], extra: list[str]) -> None:
         two = [tenant_option_line(price)] if tenant_lines else []
         an.reply_text, an.style = _compose(an.reply_subject, first, sentences,
-                                           _terms(price, f, op, extra + two + risk_lines), op)
+                                           _terms(price, f, op, extra + two + risk_lines, session, lead.id), op)
 
     # -- a number from them -------------------------------------------------------------------------------------
     if counter:

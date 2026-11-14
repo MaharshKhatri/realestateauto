@@ -715,6 +715,26 @@ def auto_touch2_block(session: Session, lead: Lead, analysis: Any, method: str |
     return None
 
 
+def parked_reason(session: Session, lead: Lead, row: InboundReply, an: Any) -> str | None:
+    """A plain no after our ceiling / best and final already went out in writing: nothing new to say, so the thread
+    is parked with no reply (2026-11-14: "Not interested" on 1534 Asbury Ave got the same $511,800 ceiling e-mail and
+    PDF it had received two days earlier)."""
+    intents = set(an.parsed.intents)
+    if "REJECT" not in intents or an.parsed.counter_amount or {"UNDER_CONTRACT", "BACKUP", "COUNTER", "ACCEPT",
+                                                                 "POF_REQUEST", "QUESTION"} & intents:
+        return None
+    price = float(row.price or 0)
+    sent = [float(lead.offer_amount or 0)]
+    sent += [float(x or 0) for x in session.scalars(select(InboundReply.price).where(
+        InboundReply.lead_id == lead.id, InboundReply.id != row.id,
+        InboundReply.status.in_(("auto_sent", "approved"))))]
+    top = max(sent)
+    if top and (not price or price <= top):
+        return (f"parked: a no after our written offer of {hc.money(top)}; nothing new to send, so no reply "
+                "(a counter or a change on their side reopens it)")
+    return None
+
+
 def _analysis_json(an: Any) -> dict[str, Any]:
     d = an.to_json()
     d.pop("parsed", None)
@@ -887,6 +907,21 @@ def handle(session: Session, mail: Mail, known: Known, now: datetime | None = No
     if "OPT_OUT" in an.parsed.intents:
         row.status, row.resolved_at = "opted_out", when
         row.note = "they asked to stop: no more e-mails or calls to this agent (internal stop list)"
+        return row
+    from engine import deal_locks as dl
+    if "NO_ASSIGNMENT" in an.parsed.intents:
+        dl.mark_no_assignment(session, lead.id)        # also human-only from here
+    parked = parked_reason(session, lead, row, an)
+    if dl.human_only(session, lead_id=lead.id, email=mail.from_email):
+        # human-only deal (operator 2026-11-14): nothing goes out by itself; the operator gets a [njw-hold] e-mail
+        row.status = "needs_approval"
+        row.note = ("human-only deal: nothing goes out until you say YES" +
+                    (f" (the desk would have sent nothing: {parked})" if parked else ""))[:500]
+        session.flush()
+        return row
+    if parked:
+        row.status, row.resolved_at, row.note = "dismissed", when, parked[:500]
+        session.flush()
         return row
     block = auto_touch2_block(session, lead, an, method, analysis_text(method, mail.text))
     if block is None:
@@ -1066,6 +1101,10 @@ def _send_auto(rid: int, *, now: datetime | None, smtp_factory: Any) -> bool:
         lead = s.get(Lead, row.lead_id) if row.lead_id else None
         if lead is None:
             row.status, row.note = "needs_approval", "the lead is gone"
+            return False
+        from engine import deal_locks as dl
+        if dl.human_only(s, lead_id=lead.id, email=row.from_email):
+            row.status, row.note = "needs_approval", "human-only deal: nothing goes out until you say YES"
             return False
         newer = s.scalar(select(Interaction.id).where(
             Interaction.lead_id == lead.id, Interaction.occurred_at > (row.received_at or row.created_at),
@@ -1318,7 +1357,10 @@ def auto_approve(*, now: datetime | None = None, smtp_factory: Any = None) -> di
             if why == ANSWERED_ALREADY:            # closed, so the 📊 report and the call sheet stop asking about it
                 r.status, r.resolved_at, r.note = "dismissed", now_eastern(), why
         ids = []
+        from engine import deal_locks as dl
         for r in ok:
+            if dl.human_only(s, lead_id=r.lead_id, email=r.from_email):
+                continue                           # human-only deal: the operator answers (engine/deal_locks.py)
             an = r.analysis_json or {}
             head = str(an.get("headline") or r.headline or "").upper()
             if an.get("kind") == "fact_check":
@@ -1553,7 +1595,10 @@ def pick_cards(session: Session, limit: int, now: datetime | None = None) -> tup
     # Only a follow-up row (T0 reply waiting / T2 due follow-up) waits for its call, until a reported no-answer or
     # voicemail releases the e-mail nudge.
     calling = held_for_calls(session, now_eastern(now).date())
+    from engine import deal_locks as dl
     for c in deck["cards"]:
+        if c.get("lead_id") and dl.human_only(session, lead_id=c["lead_id"]):
+            continue                               # human-only deal: the operator writes to this agent
         why = auto_sendable(c)
         item = {"lead_id": c["lead_id"], "address": c["address"], "kind": c["kind"], "touch": c["touch"],
                 "agent": (c.get("agent") or {}).get("name")}
@@ -2002,7 +2047,11 @@ def send_custom_reply(session: Session, lead_id: int, text: str, *, subject: str
         if sig and op["first"] and last.lower() == op["first"].strip().lower():
             sig, gap = sig[1:], "\n"
         foot = list(hc.footer_lines(op))
-        if price and not re.search(r"assign", body, re.I):
+        from engine import deal_locks as dl
+        if price and dl.direct_buyer(session, lead_id) and not re.search(r"not assignable", body, re.I):
+            # the money partner buys directly (no assignment): the line names the buyer on the contract
+            foot.insert(0, dl.disclosure(session, lead_id, op["company"] or op["name"]))
+        elif price and not re.search(r"assign", body, re.I):
             # a priced reply written in the chat carries the same investor / may-assign line as the first offer's
             # Offer Summary (CFA: nothing hidden; the attached LOI says it too)
             from engine.contracts import buyer_entity
