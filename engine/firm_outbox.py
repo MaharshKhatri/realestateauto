@@ -806,9 +806,12 @@ def handle_reply(session: Session, mail: Any, target_id: int, now: datetime | No
             t.stage = "INTERESTED"
             t.data_json = {**(t.data_json or {}), "nda_signed": 1, "nda_at": _now(now).isoformat(timespec="minutes"),
                            "nda_via": "email"}
-        elif intent in ("interested", "question") and partner_thread(session, t) and not nda_signed(t) and \
-                not (t.data_json or {}).get("nc_ask_sent") and getattr(mail, "from_email", None):
-            # a partner's yes (or question) is answered at once, without any address: town, types, band, rent /
+        elif intent in ("interested", "question") and not nda_signed(t) and \
+                not (t.data_json or {}).get("nc_ask_sent") and getattr(mail, "from_email", None) and \
+                session.scalar(select(FirmOutbox.id).where(FirmOutbox.target_id == t.id,
+                                                           FirmOutbox.kind == "partner_note").limit(1)):
+            # a partner note's yes (or question; not a buy-box answer to a buyer note, which stays a warm reply) is
+            # answered at once, without any address: town, types, band, rent /
             # resale summary and the one-sentence agreement or a call (operator 2026-11-14)
             pkey = session.scalar(select(FirmOutbox.key).where(FirmOutbox.target_id == t.id,
                                                                FirmOutbox.kind == "partner_note")

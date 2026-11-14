@@ -661,6 +661,28 @@ def apply_note(blob: str, desk_key: str, *, now: datetime | None = None, smtp_fa
         except Exception as exc:                   # noqa: BLE001 - reported by name only
             errors.append(type(exc).__name__)
         items = [i for i in items if i is not item]
+    for item in [i for i in items if isinstance(i, dict) and (i.get("nda_signed") or isinstance(i.get("partner_info"), dict))]:
+        # (before the firm replies below, so an answer in the same note may carry the addresses)
+        # {"nda_signed": "<e-mail>"}: a partner agreed (on a call) not to go around us, so street addresses may go to
+        # them; {"partner_info": {"key", "town", "summary"}}: what the automatic answer to a partner's yes may say first
+        try:
+            from engine import firm_outbox as fo
+            with session_scope() as s:
+                if item.get("nda_signed"):
+                    from sqlalchemy import select as _select
+                    from db.models import FirmTarget
+                    t = s.scalar(_select(FirmTarget).where(FirmTarget.email == fo.norm_email(str(item["nda_signed"]))))
+                    if t is None:
+                        raise ValueError("no firm target with that e-mail")
+                    t.data_json = {**(t.data_json or {}), "nda_signed": 1, "nda_via": str(item.get("via") or "note"),
+                                   "nda_at": (now or datetime.now()).isoformat(timespec="minutes")}
+                else:
+                    pi = dict(item["partner_info"])
+                    fo.save_partner_info(s, str(pi.get("key") or ""), pi)
+            done += 1
+        except Exception as exc:                   # noqa: BLE001 - reported by name only
+            errors.append(type(exc).__name__)
+        items = [i for i in items if i is not item]
     for item in [i for i in items if isinstance(i, dict) and (i.get("firm_reply") or isinstance(i.get("firm_target"), dict))]:
         # The research firm (engine/firm_outbox.py): an answer in a B2B prospect's thread, or a prospect's details /
         # stage ("TRIAL" when they said yes, "PAYING" once they pay, "LOST").
@@ -701,27 +723,6 @@ def apply_note(blob: str, desk_key: str, *, now: datetime | None = None, smtp_fa
                         raise ValueError("firm target needs an e-mail or a website / phone")
                     if t.get("stage"):
                         fo.set_stage(s, row, str(t["stage"]))
-            done += 1
-        except Exception as exc:                   # noqa: BLE001 - reported by name only
-            errors.append(type(exc).__name__)
-        items = [i for i in items if i is not item]
-    for item in [i for i in items if isinstance(i, dict) and (i.get("nda_signed") or isinstance(i.get("partner_info"), dict))]:
-        # {"nda_signed": "<e-mail>"}: a partner agreed (on a call) not to go around us, so street addresses may go to
-        # them; {"partner_info": {"key", "town", "summary"}}: what the automatic answer to a partner's yes may say first
-        try:
-            from engine import firm_outbox as fo
-            with session_scope() as s:
-                if item.get("nda_signed"):
-                    from sqlalchemy import select as _select
-                    from db.models import FirmTarget
-                    t = s.scalar(_select(FirmTarget).where(FirmTarget.email == fo.norm_email(str(item["nda_signed"]))))
-                    if t is None:
-                        raise ValueError("no firm target with that e-mail")
-                    t.data_json = {**(t.data_json or {}), "nda_signed": 1, "nda_via": str(item.get("via") or "note"),
-                                   "nda_at": (now or datetime.now()).isoformat(timespec="minutes")}
-                else:
-                    pi = dict(item["partner_info"])
-                    fo.save_partner_info(s, str(pi.get("key") or ""), pi)
             done += 1
         except Exception as exc:                   # noqa: BLE001 - reported by name only
             errors.append(type(exc).__name__)
