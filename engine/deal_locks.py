@@ -81,7 +81,8 @@ def warm(session: Session, lead_id: int | None) -> bool:
     lead = session.get(Lead, int(lead_id))
     if lead is None:
         return False
-    if lead.offer_amount or str(getattr(lead.stage, "value", lead.stage) or "") in WARM_STAGES:
+    stage = getattr(lead, "status_stage", None)
+    if lead.offer_amount or str(getattr(stage, "value", stage) or "") in WARM_STAGES:
         return True
     return bool(session.scalar(select(Interaction.id).where(Interaction.lead_id == lead.id,
                                                             Interaction.outcome == "OFFER_SENT_TO_AGENT").limit(1)))

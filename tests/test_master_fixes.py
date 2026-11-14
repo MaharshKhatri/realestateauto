@@ -120,6 +120,21 @@ def test_a_reply_on_a_lead_with_an_offer_waits_for_the_operator(live, warm_hold)
     assert gm.auto_approve(now=T0 + timedelta(minutes=50), smtp_factory=FakeSMTP)["sent"] == []
 
 
+def test_warm_reads_the_stage_and_logged_offers_on_a_lead_with_no_offer_amount(db, warm_hold):
+    """2026-11-14 6:04 PM: warm() read lead.stage (the field is status_stage) and crashed a desk run on a lead with no
+    offer on record."""
+    from db.models import Interaction
+    lead = listed(db)
+    assert not dl.warm(db, lead.id) and not dl.human_only(db, lead_id=lead.id)
+    lead.status_stage = "NEGOTIATING"
+    db.flush()
+    assert dl.warm(db, lead.id)
+    lead.status_stage = "CONTACTED"
+    db.add(Interaction(lead_id=lead.id, channel="email_smtp", outcome="OFFER_SENT_TO_AGENT", notes="offer"))
+    db.flush()
+    assert dl.warm(db, lead.id) and dl.human_only(db, lead_id=lead.id)
+
+
 def test_a_plain_no_after_our_offer_is_still_parked_silently(live, warm_hold):
     db = live
     lead = listed(db)
