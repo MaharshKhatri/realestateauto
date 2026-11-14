@@ -127,6 +127,89 @@ SAMPLE_DEFAULT = ("Here's the 1-page sheet (attached): the first rows in full, t
                   "\"start\" and I'll set it up.")
 
 
+# ---- Partner address guard (operator 2026-11-14, after a co-buyer got two street addresses and prices in his first
+# answer): a partner / buyer-note conversation never carries a street number + street name until that recipient agreed
+# not to go around us (FirmTarget.data_json["nda_signed"] = 1: their one-sentence agreement, or a sealed note after a
+# call). Town, property type, price band and rent / resale summaries are fine; the exact address waits.
+PARTNER_KINDS = ("partner_note", "buyer_note")
+_SUFFIX = (r"(?:St|Street|Ave|Avenue|Rd|Road|Dr|Drive|Ln|Lane|Ct|Court|Pl|Place|Blvd|Boulevard|Ter|Terr|Terrace|Way|"
+           r"Pkwy|Parkway|Cir|Circle|Hwy|Highway|Plz|Plaza|Pike|Sq|Square|Trl|Trail|Row|Crescent|Cres|Aly|Alley)")
+STREET = re.compile(rf"\b\d{{1,6}}(?:-\d{{1,6}})?[A-Za-z]?\s+(?:[NSEW]\.?\s+)?(?:(?:\d{{1,3}}(?:st|nd|rd|th)|[A-Za-z][A-Za-z'.]*)\s+){{1,4}}"
+                    rf"{_SUFFIX}\b\.?", re.I)
+NC_ASK = ("Reply \"I agree not to contact the listing agent or seller directly without Maharsh\" or give me a quick call "
+          "at {phone}, and I'll send the exact addresses and agent threads right over.")
+_AGREE = re.compile(r"\b(i|we)\s+(?:hereby\s+)?agree\b[^.?!]{0,80}\b(not|never|won'?t)\b[^.?!]{0,40}\b(contact|go around|"
+                    r"circumvent|reach out|approach)", re.I)
+
+
+class AddressBlocked(ValueError):
+    """A street address in a partner / buyer thread before the recipient's non-circumvention."""
+
+
+def names_street(text: str | None) -> bool:
+    """A street number + street name in the text (our own postal address in a footer doesn't count)."""
+    from engine import human_copy as hc
+    body = text or ""
+    own = (hc.operator().get("postal") or "").split(",")[0].strip()
+    if own:
+        body = body.replace(own, " ")
+    return bool(STREET.search(body))
+
+
+def nda_signed(target: FirmTarget | None) -> bool:
+    return bool(target is not None and (target.data_json or {}).get("nda_signed"))
+
+
+def partner_thread(session: Session, target: FirmTarget | None, kind: str | None = None) -> bool:
+    """The recipient got (or is getting) a partner / buyer note: our deals are on the table with them."""
+    if kind in PARTNER_KINDS:
+        return True
+    if target is None:
+        return False
+    return bool(session.scalar(select(FirmOutbox.id).where(FirmOutbox.target_id == target.id,
+                                                           FirmOutbox.kind.in_(PARTNER_KINDS)).limit(1)))
+
+
+def address_block(session: Session, target: FirmTarget | None, kind: str | None, body: str | None) -> str | None:
+    if names_street(body) and partner_thread(session, target, kind) and not nda_signed(target):
+        return "street address before the partner's non-circumvention (nda_signed)"
+    return None
+
+
+def partner_info(session: Session, key: str) -> dict[str, Any]:
+    """What a partner blast may say before the agreement (town, types, band, rent / resale summary)."""
+    from db.models import SwarmState
+    row = session.get(SwarmState, "partner_blasts")
+    return dict(((row.value_json or {}) if row is not None else {}).get(key) or {})
+
+
+def save_partner_info(session: Session, key: str, info: dict[str, Any]) -> None:
+    from db.models import SwarmState
+    clean = {k: str(v).strip() for k, v in info.items() if k in ("town", "summary") and v}
+    if any(names_street(v) for v in clean.values()):
+        raise AddressBlocked("a partner summary must not name a street")
+    row = session.get(SwarmState, "partner_blasts")
+    if row is None:
+        row = SwarmState(key="partner_blasts", value_json={})
+        session.add(row)
+    data = dict(row.value_json or {})
+    data[key] = {**dict(data.get(key) or {}), **clean}
+    row.value_json = data
+    session.flush()
+
+
+def nc_ask_text(session: Session, target: FirmTarget, blast_key: str | None) -> str:
+    """The automatic answer to a partner's yes: what we may say now, then the one-sentence agreement or a call."""
+    from engine import human_copy as hc
+    info = partner_info(session, blast_key) if blast_key else {}
+    op = hc.operator()
+    first = (target.name or "").split()[0] if target.name and target.kind not in ("flipper",) else ""
+    hello = f"Hi {first}," if first else "Hello,"
+    summary = info.get("summary") or (f"Both houses are in {info['town']}." if info.get("town") else
+                                      "They're the houses from my note.")
+    return (f"{hello} thanks for getting back to me. {summary} " + NC_ASK.format(phone=op.get("phone") or "my cell"))
+
+
 def enqueue(session: Session, ob: Outbound, now: datetime | None = None) -> FirmOutbox | None:
     """Store one proposed e-mail under its key. Returns None when the key was already used (never twice).
 
@@ -146,6 +229,7 @@ def enqueue(session: Session, ob: Outbound, now: datetime | None = None) -> Firm
         why = "stream frozen: no cold pitches (research_firm.frozen_streams)"
     if why is None and ob.kind == "pitch" and target is not None:
         why = _pitch_block(session, target, now)
+    blocked = address_block(session, target, ob.kind, f"{ob.subject}\n{ob.body}")
     if why is None and ob.kind == "followup" and target is not None and ob.commercial and \
             not ob.key.startswith("nudge:"):
         # one sequence per target: the outbox's own in-thread nudge and close-the-loop note (queue_nudges) are the
@@ -156,6 +240,8 @@ def enqueue(session: Session, ob: Outbound, now: datetime | None = None) -> Firm
                      subject=ob.subject[:250], body=ob.body, in_reply_to=ob.in_reply_to,
                      attachments_json=_attachments(ob.attachments) if why is None else [],
                      status="skipped" if why else "queued", reason=why)
+    if why is None and blocked:
+        row.status, row.reason, row.attachments_json = "blocked", blocked, []
     if not ob.commercial and row.kind in ("pitch", "followup"):
         row.kind = "notice"                       # a non-commercial note (no ad line), still logged and gated
     session.add(row)
@@ -544,6 +630,11 @@ def send_due(session_factory: Any = None, *, now: datetime | None = None, smtp_f
             if why is None and row.kind in COLD_KINDS and target is not None and \
                     target.stage not in ("NEW", "CONTACTED"):
                 why = f"target {target.stage.lower()}"
+            if why is None:
+                blocked = address_block(s, target, row.kind, f"{row.subject}\n{row.body}")
+                if blocked:
+                    row.status, row.reason, row.attachments_json = "blocked", blocked, []
+                    continue
             if why is None and cfg().get("check_recipient_domain", True):
                 from engine.cold_guard import dead_domain
                 dead = dead_domain(row.to_email)     # MX (or A) checked before every send: a dead domain can only bounce
@@ -709,6 +800,29 @@ def handle_reply(session: Session, mail: Any, target_id: int, now: datetime | No
             for q in session.scalars(select(FirmOutbox).where(FirmOutbox.target_id == t.id,
                                                               FirmOutbox.status == "held")):
                 q.status, q.reason, q.attachments_json = "skipped", f"target replied ({intent})", []
+        elif partner_thread(session, t) and _AGREE.search(text) and not nda_signed(t):
+            # "I agree not to contact the listing agent or seller directly without Maharsh": the one-sentence
+            # non-circumvention; the exact addresses may now go (the warm action stays for Claude / the operator)
+            t.stage = "INTERESTED"
+            t.data_json = {**(t.data_json or {}), "nda_signed": 1, "nda_at": _now(now).isoformat(timespec="minutes"),
+                           "nda_via": "email"}
+        elif intent in ("interested", "question") and partner_thread(session, t) and not nda_signed(t) and \
+                not (t.data_json or {}).get("nc_ask_sent") and getattr(mail, "from_email", None):
+            # a partner's yes (or question) is answered at once, without any address: town, types, band, rent /
+            # resale summary and the one-sentence agreement or a call (operator 2026-11-14)
+            pkey = session.scalar(select(FirmOutbox.key).where(FirmOutbox.target_id == t.id,
+                                                               FirmOutbox.kind == "partner_note")
+                                  .order_by(FirmOutbox.id.desc()).limit(1))
+            blast_key = pkey.split(":")[1] if pkey and pkey.count(":") >= 2 else None
+            subj = re.sub(r"(?i)^\s*(re|fwd?):\s*", "", getattr(mail, "subject", "") or "").strip()
+            sent = enqueue(session, Outbound(stream=t.stream or "s1", key=f"ncask:{mail.message_id}"[:200],
+                                             to=mail.from_email, subject=f"Re: {subj}"[:250],
+                                             body=nc_ask_text(session, t, blast_key), priority=PRIORITY_REPLY,
+                                             kind="reply", target_id=t.id, in_reply_to=mail.message_id,
+                                             commercial=False), now)
+            if sent is not None and sent.status == "queued":
+                t.data_json = {**(t.data_json or {}), "nc_ask_sent": _now(now).isoformat(timespec="minutes")}
+                row.status = "nc_asked"
         elif first_yes and release_sample(session, t, mail.message_id, getattr(mail, "subject", None),
                                           stream=stream) is not None:
             # Touch 2: "yes, send it" gets the sample in their thread by itself; the next yes (to the price) is the
@@ -748,6 +862,8 @@ def answer_reply(session: Session, reply_id: int, text: str, *, stage: str | Non
                   kind="reply", subject=subj if subj.lower().startswith("re:") else f"Re: {subj}", body=text.strip(),
                   target_id=t.id, in_reply_to=r.message_id, commercial=False)
     row = enqueue(session, ob, now)
+    if row is not None and row.status == "blocked":
+        raise AddressBlocked(row.reason)
     r.status = "answered"
     if stage:
         set_stage(session, t, stage)

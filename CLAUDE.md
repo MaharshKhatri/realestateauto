@@ -1283,6 +1283,18 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     the same note are applied first, so researched firms are candidates, and `include` (their e-mails) puts them at
     the front of the list when they pass every rule. Copy rule: no address, no house's price, a
     rounded band only (N.J.S.A. 45:15-3), and never a claim of a partner or proof of funds we don't have (CFA).
+  - **Address guard** (operator 2026-11-14, after a co-buyer got both street addresses and prices in his first answer):
+    no e-mail in a partner / buyer-note thread (any target that got a `partner_note` or `buyer_note`) carries a street
+    number + street name (`firm_outbox.STREET`) until the recipient agreed not to go around us
+    (`FirmTarget.data_json["nda_signed"] = 1`). `enqueue` marks such a row `blocked`, `send_due` re-checks queued rows,
+    `answer_reply` raises `AddressBlocked` (the note's `note_errors` says so) and `partner_blast.queue` refuses a body
+    with a street. A partner's yes or question is answered at once, by itself (`nc_ask_text`): the blast's own
+    `town` / `summary` (stored per blast key in swarm_state `partner_blasts`; `auto_spec` writes one; a note item
+    `{"partner_info": {"key", "town", "summary"}}` sets it) and "Reply \"I agree not to contact the listing agent or
+    seller directly without Maharsh\" or give me a quick call ... and I'll send the exact addresses and agent threads".
+    That sentence in a reply (`_AGREE`) marks `nda_signed`; after a call, `{"nda_signed": "<e-mail>", "via": "call"}`.
+    Then the addresses may go (a warm action for Claude / the operator). The 1-page JV / non-circumvention term sheet
+    (flat fee at closing or a profit split) lives in `deals/partners/` (git-ignored).
   - **B2B replies**: the inbox check (`gmail_autopilot.poll_gmail_replies`) downloads a message matched to a pitch's
     Message-ID, or from a pitched address that isn't in a lead thread, into `firm_replies` (`firm_outbox.handle_reply`):
     `classify` -> opt_out (target OPTED_OUT at once) / not_interested (LOST) / interested (INTERESTED, a warm action) /

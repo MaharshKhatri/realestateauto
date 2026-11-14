@@ -705,6 +705,27 @@ def apply_note(blob: str, desk_key: str, *, now: datetime | None = None, smtp_fa
         except Exception as exc:                   # noqa: BLE001 - reported by name only
             errors.append(type(exc).__name__)
         items = [i for i in items if i is not item]
+    for item in [i for i in items if isinstance(i, dict) and (i.get("nda_signed") or isinstance(i.get("partner_info"), dict))]:
+        # {"nda_signed": "<e-mail>"}: a partner agreed (on a call) not to go around us, so street addresses may go to
+        # them; {"partner_info": {"key", "town", "summary"}}: what the automatic answer to a partner's yes may say first
+        try:
+            from engine import firm_outbox as fo
+            with session_scope() as s:
+                if item.get("nda_signed"):
+                    from sqlalchemy import select as _select
+                    from db.models import FirmTarget
+                    t = s.scalar(_select(FirmTarget).where(FirmTarget.email == fo.norm_email(str(item["nda_signed"]))))
+                    if t is None:
+                        raise ValueError("no firm target with that e-mail")
+                    t.data_json = {**(t.data_json or {}), "nda_signed": 1, "nda_via": str(item.get("via") or "note"),
+                                   "nda_at": (now or datetime.now()).isoformat(timespec="minutes")}
+                else:
+                    pi = dict(item["partner_info"])
+                    fo.save_partner_info(s, str(pi.get("key") or ""), pi)
+            done += 1
+        except Exception as exc:                   # noqa: BLE001 - reported by name only
+            errors.append(type(exc).__name__)
+        items = [i for i in items if i is not item]
     blast: dict[str, int] = {}
     # briefs run last, after any facts in the same note were saved and the house re-valued
     briefs = [i for i in items if isinstance(i, dict) and i.get("brief")]

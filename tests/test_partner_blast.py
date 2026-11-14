@@ -189,3 +189,82 @@ def test_a_house_that_turns_warm_lines_up_a_co_buyer_by_itself(live, monkeypatch
     assert "2-family in Monmouth County in the $425K-$500K range that I'm negotiating now" in body
     assert "455" not in body and "Asbury" not in body and "wes@warm.example" not in [r.to_email for r in rows]
     assert pb.auto_run(db, SAT_ET)["auto_blasts"] == 0                    # once per house
+
+
+def _partner(db):
+    """A Monmouth agent who got the Asbury Park partner note (sent)."""
+    from engine.streams.base import Outbound
+    t = _target(db, "matt@shorepartners.example", "investor_agent", name="Matt Partner", score=9)
+    row = fo.enqueue(db, Outbound(stream="s1", key=f"partner:asbury-1114:{t.email}", to=t.email,
+                                  subject="Two as-is Asbury Park houses", body="Hi Matt, two as-is Asbury Park deals.",
+                                  kind="partner_note", target_id=t.id), SAT)
+    row.status, row.message_id, row.sent_at = "sent", "<pn1@desk.example>", SAT
+    t.stage = "CONTACTED"
+    db.flush()
+    return t, row
+
+
+def test_no_street_address_reaches_a_partner_before_the_non_circumvention(live):
+    """2026-11-14: a co-buyer got both street addresses and prices in his first answer. A partner thread never carries a
+    street number + name until the recipient agreed not to go around us (nda_signed)."""
+    from engine.streams.base import Outbound
+    db = live
+    t, _ = _partner(db)
+    db.add(FirmReply(message_id="<y@shorepartners>", target_id=t.id, stream="s1", from_email=t.email,
+                     subject="Re: Two as-is Asbury Park houses", status="new", intent="interested"))
+    db.commit()
+    rid = db.query(FirmReply).filter_by(message_id="<y@shorepartners>").one().id
+    import pytest
+    with pytest.raises(fo.AddressBlocked):
+        fo.answer_reply(db, rid, "The two are 1102 4th Ave and 1534 Asbury Ave.", now=SAT)
+    assert db.query(FirmOutbox).filter_by(target_id=t.id, status="blocked").count() == 1
+    ok = fo.answer_reply(db, rid, "Both are in Asbury Park, a single-family and a 2-family, high $400Ks to low $500Ks.",
+                         now=SAT)
+    assert ok.status == "queued"
+    t.data_json = {**(t.data_json or {}), "nda_signed": 1}
+    later = fo.enqueue(db, Outbound(stream="s1", key="reply:x:addr", to=t.email, subject="Re: Two as-is Asbury Park houses",
+                                    body="Here they are: 1102 4th Ave and 1534 Asbury Ave.", kind="reply",
+                                    target_id=t.id, commercial=False), SAT)
+    assert later.status == "queued"                                          # after the agreement the address may go
+    with pytest.raises(fo.AddressBlocked):
+        pb.queue(db, {**SPEC, "key": "bad", "buyer_body": "I have 1102 4th Ave in Asbury Park."}, SAT_ET)
+
+
+def test_a_partners_yes_gets_town_and_numbers_then_the_agreement_ask_and_the_agreement_unlocks(live):
+    """The yes is answered at once without an address: the blast's summary plus the one-sentence agreement or a call;
+    "I agree not to contact the listing agent or seller directly without Maharsh" marks nda_signed."""
+    from types import SimpleNamespace
+    db = live
+    t, row = _partner(db)
+    fo.save_partner_info(db, "asbury-1114", {"town": "Asbury Park", "summary": "Both are in Asbury Park: a single-family "
+                                             "and a 2-family, high $400Ks to low $500Ks, as-is."})
+    db.commit()
+    yes = SimpleNamespace(message_id="<yes@shorepartners>", text="Yes, I would be interested.", subject="Re: " + row.subject,
+                          from_email=t.email, in_reply_to=row.message_id, references=[row.message_id], received=SAT)
+    r = fo.handle_reply(db, yes, t.id, SAT)
+    ask = db.query(FirmOutbox).filter(FirmOutbox.key.like("ncask:%")).one()
+    assert r.status == "nc_asked" and ask.status == "queued" and ask.in_reply_to == "<yes@shorepartners>"
+    assert "Both are in Asbury Park" in ask.body and "I agree not to contact the listing agent" in ask.body
+    assert not fo.names_street(ask.body) and "Hi Matt," in ask.body
+    again = SimpleNamespace(**{**yes.__dict__, "message_id": "<yes2@shorepartners>", "text": "Yes, interested"})
+    fo.handle_reply(db, again, t.id, SAT)
+    assert db.query(FirmOutbox).filter(FirmOutbox.key.like("ncask:%")).count() == 1      # asked once
+    agree = SimpleNamespace(**{**yes.__dict__, "message_id": "<ok@shorepartners>",
+                               "text": "I agree not to contact the listing agent or seller directly without Maharsh."})
+    fo.handle_reply(db, agree, t.id, SAT)
+    assert fo.nda_signed(db.get(FirmTarget, t.id))
+
+
+def test_a_sealed_note_marks_a_partner_signed_and_stores_what_a_yes_may_hear(live):
+    from engine import cloud_desk as cd
+    db = live
+    t, _ = _partner(db)
+    db.commit()
+    key = "k" * 32
+    note = cd.seal_note([{"nda_signed": t.email, "via": "call"},
+                         {"partner_info": {"key": "asbury-1114", "town": "Asbury Park", "summary": "Two as-is houses."}}],
+                        cd.public_hex(key))
+    out = cd.apply_note(note, key)
+    assert out["note_done"] == 2 and "note_errors" not in out, out
+    db.expire_all()
+    assert fo.nda_signed(db.get(FirmTarget, t.id)) and fo.partner_info(db, "asbury-1114")["town"] == "Asbury Park"

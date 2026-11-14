@@ -210,6 +210,12 @@ def queue(session: Session, spec: dict[str, Any], now: datetime | None = None) -
     subject = str(spec.get("subject") or "").strip()
     if not county or not subject or not (spec.get("body") or spec.get("buyer_body") or spec.get("agent_body")):
         raise ValueError("partner_blast needs county, subject and a body")
+    if any(fo.names_street(str(spec.get(k) or "")) for k in ("subject", "body", "buyer_body", "agent_body")):
+        # never a street address in a partner note (operator 2026-11-14): town, type and a band only
+        raise fo.AddressBlocked("a partner note must not name a street")
+    if (spec.get("summary") or spec.get("town")) and not spec.get("preview"):
+        # what the automatic answer to a "yes" may say before the one-sentence agreement (firm_outbox.nc_ask_text)
+        fo.save_partner_info(session, key, {"town": spec.get("town"), "summary": spec.get("summary")})
     cands = pick(session, county, int(spec.get("limit") or 15), now=now, key=key,
                  recent_days=float(spec.get("recent_days", 3)), exclude=list(spec.get("exclude") or []),
                  buyer_share=float(spec.get("buyer_share", 0.5)), include=list(spec.get("include") or []),
@@ -293,7 +299,10 @@ def auto_spec(lead: Any, stage: str) -> dict[str, Any] | None:
              "pof": "that I'm negotiating now"}[stage]
     ask = (f"Would you co-buy with me, funding the deposit/purchase for an attorney-reviewed profit split?")
     head = f"I have an as-is {product} in {county} County in the {band(price)} range {where}."
+    town = (p.city or re.sub(r"(?i)\s+(city|twp|township|boro|borough|town)$", "", p.municipality or "")).strip().title()
     return {"county": county, "limit": int(auto_cfg().get("limit", 10)), "key": f"auto-{lead.id}",
+            "town": town or f"{county} County",
+            "summary": f"It's an as-is {product} in {town or county + ' County'}, in the {band(price)} range {where}.",
             "subject": f"As-is {product} in {county} County", "buyer_body": f"{head} {ask}",
             "agent_body": f"{head} " + ask.replace("Would you co-buy", "Would you (or an investor client you represent "
                                                                     "on resales) co-buy"),
