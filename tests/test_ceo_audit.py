@@ -134,3 +134,16 @@ def test_a_note_records_an_offer_saves_facts_then_mails_the_brief(db, tmp_path, 
     assert heck.offer_amount == 397400 and heck.status_stage == "NEGOTIATING" and "walkthrough" in heck.notes
     assert rich.property.sqft == 1784 and sent and sent[0][0].startswith("[njw-brief] ")
     assert "1784 sq ft" in sent[0][1]                                     # the brief ran after the facts were saved
+
+
+def test_a_brief_shows_repairs_rents_and_a_rehabbers_profit_at_each_price(live):
+    """2026-11-14, the call with a co-buyer: every number on one page, including what a flipper clears at our price."""
+    db = live
+    ld = _lead(db, ask=559000, offer=475900, intents=("ACCEPT",),
+               text="Tenant occupied, rents $2,400/mo, sold as-is, needs work.")
+    v = ld.property.current_valuation
+    assert v is not None and v.arv_estimate
+    db.commit()
+    text = ca.brief(db, ld, prices=[475900, 445000])
+    assert "repairs $" in text and "$2,400/mo" in text
+    assert "a rehabber paying $475,900: profit" in text and "a rehabber paying $445,000: profit" in text

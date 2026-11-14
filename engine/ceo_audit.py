@@ -324,9 +324,12 @@ def _m(x: Any) -> str:
     return f"${float(x):,.0f}" if x else "?"
 
 
-def brief(session: Session, lead: Lead) -> str:
-    """One house's numbers for a call: the facts, the listing, our valuation, comps, the firm offer and the thread."""
+def brief(session: Session, lead: Lead, prices: list[float] | None = None) -> str:
+    """One house's numbers for a call: the facts, the listing, our valuation, comps, the firm offer and the thread.
+    `prices` (a note item's "prices") adds the end buyer's (a rehabber's) profit if they paid each one."""
+    from engine import listing_facts
     from engine import offer_math as om
+    from engine import quant_pricing as qp
     from engine.underwriter import asking_price
     p = lead.property
     v = p.current_valuation
@@ -344,12 +347,30 @@ def brief(session: Session, lead: Lead) -> str:
              f"market{'; price cut' if lst is not None and lst.price_reduced else ''}",
              "", "Our numbers:",
              f"  after-repair value {_m(v.arv_estimate if v else None)}; as-is {_m(getattr(v, 'as_is_value', None))}; "
-             f"repairs {_m(a.get('rehab_estimate') or q.get('rehab'))}; confidence {getattr(v, 'confidence_score', '?')}",
+             f"repairs {_m((v.est_repair_cost if v else None) or a.get('rehab_estimate') or q.get('repairs'))}"
+             f"{' (' + str(v.rehab_tier).lower() + ' tier)' if v is not None and v.rehab_tier else ''}; confidence "
+             f"{getattr(v, 'confidence_score', '?')}",
              f"  investor ceiling (buyer max) {_m(f.buyer_max)}; our offer {_m(f.offer or f.opening)}; best and final "
              f"{_m(f.final)} ({f.tier}{', ' + str(round((f.reach or 0) * 100)) + '% of ask' if f.reach else ''})",
              f"  written offer on record: {_m(lead.offer_amount)}"]
     if f.reasons:
         lines.append("  not a firm number yet because: " + "; ".join(f.reasons[:4]))
+    facts = listing_facts.parsed(lst) if lst is not None else {}
+    if not facts and lst is not None and lst.description:
+        rr, total = listing_facts.rents(lst.description)
+        facts = {"rents": rr, "rent_total": total}
+    if facts.get("rent_total") or facts.get("rents"):
+        lines.append(f"  rents the listing states: {', '.join(_m(x) + '/mo' for x in facts.get('rents') or []) or '-'}"
+                     f"{'; total ' + _m(facts.get('rent_total')) + '/mo' if facts.get('rent_total') else ''}")
+    arv = float(v.arv_estimate) if v is not None and v.arv_estimate else None
+    repairs = float((v.est_repair_cost if v else None) or q.get("repairs") or 0)
+    if arv:
+        for price in [float(x) for x in (prices or []) if x] + ([float(f.buyer_max)] if f.buyer_max else []):
+            e = qp.buyer_economics(price, arv=arv, repairs=repairs, annual_taxes=p.annual_taxes)
+            lines.append(f"  a rehabber paying {_m(price)}: profit {_m(e.profit)} ({e.roi:.0%} on {_m(e.total_investment)} "
+                         f"all-in: rehab {_m(e.rehab + e.rehab_contingency)}, taxes {_m(e.taxes_held)}, carry "
+                         f"{_m(e.carry)}, money {_m(e.capital_cost)}, closing {_m(e.buyer_closing)}; resale nets "
+                         f"{_m(e.resale_net)})")
     comps = sorted((c for c in (v.comps_json or []) if c.get("sold_price")) if v else [],
                    key=lambda c: -float(c.get("time_adjusted_price") or c.get("sold_price") or 0))
     if comps:

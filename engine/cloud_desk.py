@@ -848,7 +848,8 @@ def apply_note(blob: str, desk_key: str, *, now: datetime | None = None, smtp_fa
             from engine import ceo_audit
             with session_scope() as s:
                 lead_id = gm.resolve_lead(s, str(item["brief"]))
-                text = ceo_audit.brief(s, s.get(Lead, lead_id))
+                prices = [float(str(x).replace(",", "").replace("$", "")) for x in (item.get("prices") or [])]
+                text = ceo_audit.brief(s, s.get(Lead, lead_id), prices=prices)
             if ceo_audit.mail(text, now or datetime.now(), smtp_factory,
                               subject=f"[njw-brief] {str(item['brief'])[:60]}"):
                 blast["briefs_mailed"] = blast.get("briefs_mailed", 0) + 1
