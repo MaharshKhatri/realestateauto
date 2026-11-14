@@ -95,7 +95,7 @@ def _desk(db):
         "late": _sale(db, 30),
         "past": _sale(db, 0),
         "stale": _sale(db, 7, last_seen=utcnow() - timedelta(days=40)),
-        "nostreet": _sale(db, 7, street_address="569"),
+        "nostreet": _sale(db, 7, street_address="86420"),   # a bare number no auto-increment id or amount in the sheet can equal
     }
     db.flush()
     return essex, union, out
