@@ -378,7 +378,7 @@ def send(session: Session, lead_id: int, channel: str, *, subject: str | None = 
         packet = replace(packet, subject=thread["subject"])
     op = hc.operator()
     if body is not None and body.strip():
-        if channel in ("smtp", "mailto"):
+        if channel in ("smtp", "mailto") and not (engaged and hc.conversational()):
             if op["postal"] and op["postal"] not in body:
                 raise AutopilotError("Keep the summary block under your signature: it carries your mailing address "
                                      "(CAN-SPAM).")

@@ -644,6 +644,9 @@ def send_due(session_factory: Any = None, *, now: datetime | None = None, smtp_f
                     continue
             if why is None:
                 blocked = address_block(s, target, row.kind, f"{row.subject}\n{row.body}")
+                word = hc.personal_words(row.subject, row.body)
+                if word and not blocked:
+                    blocked = f'personal-schedule wording "{word}"'   # never "class" / "exam" in a business e-mail
                 if blocked:
                     row.status, row.reason, row.attachments_json = "blocked", blocked, []
                     continue
@@ -872,6 +875,10 @@ def answer_reply(session: Session, reply_id: int, text: str, *, stage: str | Non
         raise ValueError("reply has no target")
     if t.stage == "OPTED_OUT":
         raise ValueError("target opted out")
+    from engine import human_copy as hc
+    word = hc.personal_words(text)
+    if word:
+        raise AddressBlocked(f'personal-schedule wording "{word}": say "tied up in meetings and property reviews"')
     subj = r.subject or "Re:"
     ob = Outbound(stream=t.stream, key=f"reply:{r.id}:{len(text)}", to=r.from_email, priority=PRIORITY_REPLY,
                   kind="reply", subject=subj if subj.lower().startswith("re:") else f"Re: {subj}", body=text.strip(),

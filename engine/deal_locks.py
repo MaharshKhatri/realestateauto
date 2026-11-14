@@ -17,6 +17,7 @@ Three per-deal switches, kept in swarm_state `deal_locks` and set by sealed-note
 from __future__ import annotations
 
 import logging
+import re
 from datetime import datetime
 from typing import Any
 
@@ -60,12 +61,75 @@ def lead_emails(session: Session, lead_id: int) -> list[str]:
     return [_email(agent.email)] if agent is not None and agent.email else []
 
 
-def human_only(session: Session, lead_id: int | None = None, email: str | None = None) -> bool:
+WARM_STAGES = {"OFFER_SENT_TO_AGENT", "OFFER_MADE", "NEGOTIATING", "UNDER_CONTRACT", "ASSIGNED"}
+
+
+def warm_hold_on() -> bool:
+    from core.config import settings
+    return bool((settings().get("deal_locks", {}) or {}).get("warm_human_only", True))
+
+
+def warm(session: Session, lead_id: int | None) -> bool:
+    """A live negotiation (operator 2026-11-14: "no auto-send on offer sent / negotiating / warm / accepted threads"):
+    a written offer on record, an offer-stage lead, or an offer logged to its agent. Nothing goes out on it by itself;
+    the reply waits with its draft and the operator gets the [njw-hold] e-mail."""
+    if lead_id is None or not warm_hold_on():
+        return False
+    from sqlalchemy import select
+
+    from db.models import Interaction, Lead
+    lead = session.get(Lead, int(lead_id))
+    if lead is None:
+        return False
+    if lead.offer_amount or str(getattr(lead.stage, "value", lead.stage) or "") in WARM_STAGES:
+        return True
+    return bool(session.scalar(select(Interaction.id).where(Interaction.lead_id == lead.id,
+                                                            Interaction.outcome == "OFFER_SENT_TO_AGENT").limit(1)))
+
+
+def locked(session: Session, lead_id: int | None = None, email: str | None = None) -> bool:
+    """An explicit human-only lock on the deal or the address (a sealed note, a no-assignment reply, a direct buyer)."""
     data = _state(session)
     if lead_id is not None and int(lead_id) in {int(x) for x in data["human_only_leads"]}:
         return True
     e = _email(email)
     return bool(e) and e in set(data["human_only_emails"])
+
+
+def human_only(session: Session, lead_id: int | None = None, email: str | None = None) -> bool:
+    """Nothing goes out by itself: an explicit lock, or a live negotiation on the lead (warm)."""
+    return locked(session, lead_id=lead_id, email=email) or warm(session, lead_id)
+
+
+# -- the ceiling goes out once per house (operator 2026-11-14, Rule C) ---------------------------------------------
+# 1534 Asbury Ave got the same "$511,800 ceiling" e-mail twice, two days apart. A second ceiling / best-and-final /
+# "my max" e-mail on one house is refused at agent_outreach.deliver, whoever drafted it.
+CEILING = re.compile(r"\b(?:my ceiling (?:is|stays)|best and final|my (?:max|maximum)(?: on [^.?!\n]{1,60})? is)\b", re.I)
+
+
+def ceiling_sent(session: Session, lead_id: int | None) -> bool:
+    if lead_id is None:
+        return False
+    if int(lead_id) in {int(x) for x in _state(session).get("ceiling_sent", [])}:
+        return True
+    from sqlalchemy import select
+
+    from db.models import InboundReply
+    for an in session.scalars(select(InboundReply.analysis_json).where(
+            InboundReply.lead_id == int(lead_id), InboundReply.status.in_(("auto_sent", "approved", "sent")))).all():
+        if CEILING.search(str((an or {}).get("reply_text") or "")):
+            return True
+    return False
+
+
+def record_ceiling(session: Session, lead_id: int | None) -> None:
+    if lead_id is None:
+        return
+    data = _state(session)
+    data.setdefault("ceiling_sent", [])
+    if int(lead_id) not in data["ceiling_sent"]:
+        data["ceiling_sent"].append(int(lead_id))
+        _save(session, data)
 
 
 def lock(session: Session, lead_id: int | None = None, email: str | None = None) -> None:
@@ -129,6 +193,15 @@ def disclosure(session: Session | None, lead_id: int | None, company: str) -> st
     return hc.investor_disclosure(company)
 
 
+def short_disclosure(session: Session | None, lead_id: int | None, company: str = "") -> str:
+    """The one who's-buying line under the signature of a priced reply in a live thread (human_copy.conversational)."""
+    from engine import human_copy as hc
+    entity = direct_buyer(session, lead_id)
+    if entity:
+        return f"Buyer: {entity}, buying directly as a principal; this offer is not assignable."
+    return hc.conversational_disclosure(company)
+
+
 def buyer_name(session: Session | None, lead_id: int | None) -> str:
     """The buyer on an LOI / contract for this lead."""
     from engine.contracts import buyer_entity
@@ -161,7 +234,7 @@ def send_alerts(session: Session, now: datetime | None = None, smtp_factory: Any
         street = (lead.property.street_address or "").title() if lead is not None and lead.property else f"lead #{r.lead_id}"
         draft = (an.get("reply_text") or an.get("email_text") or an.get("draft") or "").strip()
         text = "\n".join([
-            f"{street}: the agent replied and the desk is holding it for you (human-only deal).", "",
+            f"{street}: the agent replied and the desk is holding it for you (human-only deal or a live negotiation).", "",
             "Their words:", (r.body_text or "").strip()[:2000], "",
             f"The desk read it as: {r.headline or '-'}",
             f"What the desk would have done: {r.note or '-'}", "",

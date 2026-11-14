@@ -102,7 +102,9 @@ def test_yellow_counters_with_the_cost_math(db, operator):
     # 2026-11-03: one move only, and it is the best and final (buyer max 302K - the $5K minimum fee)
     assert a.verdict == "YELLOW" and a.headline.startswith("BEST AND FINAL AT $297,000")
     assert a.numbers["our_counter"] == 297000 and a.numbers["fee_at_our_counter"] == 5000
-    assert "$66,000 of work" in a.reply_text and "$5,000 in taxes" in a.reply_text and "best and final is $297,000" in a.reply_text
+    # 2026-11-14 (FIX 4): no repair / tax math in the answer, just the one move
+    assert "of work" not in a.reply_text and "in taxes" not in a.reply_text and "best and final is $297,000" in a.reply_text
+    assert "gone back over my numbers carefully" in a.reply_text
     assert a.style == [] and a.followup_at.hour == 10
 
 
@@ -125,7 +127,8 @@ def test_far_apart_counter_names_no_number(db, operator):
     a = rn.analyze(db, lead, "Seller wants 400k firm.", now=datetime(2026, 10, 20, 9, 0))      # 297K = 74% of 400K
     body = a.reply_text.split("---")[0]
     assert a.verdict == "RED" and "TOO FAR APART" in a.headline and "$297,000" not in a.reply_text
-    assert "too far from $400,000" in body and a.followup_at.date().isoformat() == "2026-11-19"
+    assert "My as-is cash numbers don't reach $400,000 right now" in body and "please keep me in mind" in body
+    assert a.followup_at.date().isoformat() == "2026-11-19"
     from engine import human_copy as hc
     assert hc.lint(a.reply_text) == []
 

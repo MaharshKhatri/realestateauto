@@ -570,6 +570,11 @@ def _who(session: Any, lead_id: int | None, op: dict[str, str]) -> str:
 
 def _terms(price: float, f: dict[str, Any], op: dict[str, str], extra: list[str], session: Any = None,
            lead_id: int | None = None) -> list[str]:
+    if hc.conversational():
+        # a live thread (operator 2026-11-14): the price is in the sentences, the LOI carries the terms; under the
+        # signature only what the seller must choose (tenant options, risk terms) and one who's-buying line
+        from engine import deal_locks as dl
+        return [*extra, dl.short_disclosure(session, lead_id, op["company"])]
     ocfg = settings().get("outreach", {}) or {}
     fast, std = int(ocfg.get("fast_close_days", 21)), int(ocfg.get("standard_close_days", 45))
     vacant_hint = "" if f.get("units") and f["units"] > 1 else f" (about {fast} days if the house is vacant)"
@@ -633,6 +638,11 @@ def _risk_lines(intents: set[str]) -> list[str]:
 
 def _compose(subject: str, first: str, sentences: list[str], summary: list[str], op: dict[str, str],
              summary_title: str = hc.DIVIDER) -> tuple[str, list[str]]:
+    if hc.conversational():
+        # every negotiator answer goes to an agent who wrote back: no "--- Details ---" / "--- Offer Summary ---" block,
+        # no postal or opt-out line (cold first touches keep them); a priced one keeps its short lines (_terms)
+        summary = [] if summary_title == hc.DETAILS else summary
+        summary_title = ""
     email = hc.compose(subject, f"Hi {first},", [" ".join(sentences)], summary, op=op, summary_title=summary_title)
     problems = hc.lint(email.text, max_words=90)
     head, _ = hc.split_signature(email.text)
@@ -938,7 +948,26 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
             from engine.offer_math import _cfg as _firm_cfg, certainty_issues
             doubts = [] if nums.get("last_offer") or _backup_context(session, lead, intents) \
                 or not _firm_cfg().get("enforce", True) else certainty_issues(lead, session)
-            if doubts and adj_walk >= float(ncfg.get("state_ceiling_min_pct", 0.80)) * c:
+            from engine import deal_locks as _dl
+            ask_v = float(nums.get("ask") or 0)
+            firm_at_ask = bool(ask_v) and c >= 0.99 * ask_v and _ncfg().get("polite_close_at_ask", True)
+            repeat = _dl.ceiling_sent(session, lead.id) and _ncfg().get("polite_close_at_ask", True)
+            if (firm_at_ask or repeat) and not _backup_context(session, lead, intents):
+                # Firm at the ask, or our ceiling is already in writing (operator 2026-11-14): the short polite close,
+                # no number and no repair math; never the ceiling a second time (Rule C).
+                days = int(ncfg.get("far_apart_days", 30))
+                an.verdict, an.headline = "RED", (f"FIRM AT {hc.money(c)}: POLITE CLOSE, NO NUMBER" if firm_at_ask else
+                                                  f"OUR CEILING IS ALREADY IN WRITING: POLITE CLOSE AT {hc.money(c)}")
+                nums.update({"our_counter": None, "fee_at_our_counter": None})
+                sentences = ["Understood, thank you for letting me know!",
+                             f"My as-is cash numbers don't reach {hc.money(c)} right now, but if the seller's plans "
+                             "change down the road, please keep me in mind."]
+                an.reply_text, an.style = _compose(an.reply_subject, first, sentences, hc.footer_lines(op), op, hc.DETAILS)
+                an.sms_text = f"Hi {first}, it's {me}. Understood on {st}; if the seller's plans change, please keep me in mind." + sms_tail
+                an.actions = [f"No number sent: they're at {hc.money(c)}, your final is {hc.money(adj_walk)}. "
+                              f"Check-in set for {days} days."] + an.actions
+                an.followup_at = _followup(now, days)
+            elif doubts and adj_walk >= float(ncfg.get("state_ceiling_min_pct", 0.80)) * c:
                 # Their number is above our final, and our own number still needs a check (no living area on record, old
                 # comps): a best-and-final or ceiling in writing could be wrong either way (2026-11-05: 114 Sheridan Ave,
                 # "Full price" drafted as "hold at $499K" on a house the call sheet said to agree nothing on). Facts first.
@@ -956,7 +985,7 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
             elif x > 0 and not final_said and x >= float(ncfg.get("counter_within_pct", 0.92)) * c:
                 an.verdict, an.headline = "YELLOW", f"BEST AND FINAL AT {hc.money(x)} (keeps a {hc.money(_floor100(adj_max - x))} fee)"
                 nums.update({"our_counter": x, "fee_at_our_counter": _floor100(adj_max - x)})
-                sentences = [f"I ran it again with the real costs, {cost_line}, and that's what keeps me from {hc.money(c)}.",
+                sentences = [f"I've gone back over my numbers carefully, and {hc.money(c)} is more than I can pay as-is.",
                              f"My best and final is {hc.money(x)} cash, as-is, with a quick close.",
                              "If that works for the seller I'll send the written offer today."]
                 priced_reply(x, sentences, [])
@@ -970,11 +999,9 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
                 days = int(ncfg.get("far_apart_days", 30))
                 an.verdict, an.headline = "RED", f"TOO FAR APART AT {hc.money(c)} (our final {hc.money(adj_walk)}): NO NUMBER, CHECK BACK IN {days} DAYS"
                 nums.update({"our_counter": None, "fee_at_our_counter": None})
-                sentences = [f"Thanks for the number on {st}.",
-                             f"As-is, with {cost_line}, I'm too far from {hc.money(c)} to send something worth the seller's "
-                             "time right now.",
-                             f"If the seller's number moves, I can close cash with no financing or appraisal contingency; mind "
-                             f"if I check back in about {days} days?"]
+                sentences = ["Understood, thank you for letting me know!",
+                             f"My as-is cash numbers don't reach {hc.money(c)} right now, but if the seller's plans change "
+                             "down the road, please keep me in mind."]
                 if _backup_context(session, lead, intents):
                     sentences = ["Understood, thanks for letting me know where it stands.",
                                  "If the current deal falls through, let me know and I'll put a clean cash offer together "
@@ -988,13 +1015,13 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
             else:
                 an.verdict, an.headline = "RED", f"HOLD FIRM AT {hc.money(adj_walk)} / SET {int(ncfg.get('drip_days', 14))}-DAY DRIP"
                 nums.update({"our_counter": adj_walk, "fee_at_our_counter": _floor100(adj_max - adj_walk)})
-                sentences = [f"Thanks for the number; {hc.money(c)} doesn't work on this one with {cost_line}.",
+                sentences = [f"Thanks for the number; {hc.money(c)} is more than my as-is cash numbers allow.",
                              f"My ceiling is {hc.money(adj_walk)} cash, as-is, and I'll leave that on the table for the seller.",
                              "If anything changes in the next couple of weeks I'm one e-mail away."]
                 if _backup_context(session, lead, intents):
                     # They're under contract at that number with someone else: stay the clean backup, no chasing.
                     sentences = ["Understood, thanks for letting me know where it stands.",
-                                 f"{hc.money(c)} is past what I can pay as-is with {cost_line}, so I'll stay in the backup "
+                                 f"{hc.money(c)} is past what I can pay as-is, so I'll stay in the backup "
                                  f"spot: my ceiling is {hc.money(adj_walk)} cash, as-is, with no financing or appraisal "
                                  "contingency.",
                                  "If the current deal falls through, I can move fast."]
@@ -1175,12 +1202,28 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
         an.actions = [f"No number sent; check-in set for {days} days."] + an.actions
         an.followup_at = _followup(now, days)
         return an
+    from engine import deal_locks as _dl
+    if "REJECT" in intents and ask and _ncfg().get("polite_close_at_ask", True) and not _backup_context(
+            session, lead, intents) and (nums.get("last_offer") or _dl.ceiling_sent(session, lead.id)):
+        # A no after our number is already in writing (operator 2026-11-14, Rule C): the short polite close, never the
+        # ceiling again. (A plain no after a written offer is usually parked with no reply at all: gmail_autopilot.)
+        days = int(ncfg.get("far_apart_days", 30))
+        an.verdict, an.headline = "RED", f"NOT NOW: OUR NUMBER IS ALREADY IN WRITING, NO REPEAT (check back in {days} days)"
+        nums.update({"our_counter": None, "fee_at_our_counter": None})
+        sentences = ["Understood, thank you for letting me know!",
+                     f"My as-is cash numbers don't reach {hc.money(ask)} right now, but if the seller's plans change "
+                     "down the road, please keep me in mind."] + others
+        an.reply_text, an.style = _compose(an.reply_subject, first, sentences, hc.footer_lines(op), op, hc.DETAILS)
+        an.sms_text = f"Hi {first}, it's {me}. Understood on {st}; if the seller's plans change, please keep me in mind." + sms_tail
+        an.actions = [f"No number repeated; check-in set for {days} days."] + an.actions
+        an.followup_at = _followup(now, days)
+        return an
     if "REJECT" in intents:
         an.verdict, an.headline = "RED", f"HOLD AT {hc.money(adj_walk)} / SET {int(ncfg.get('drip_days', 14))}-DAY DRIP"
         nums.update({"our_counter": adj_walk, "fee_at_our_counter": _floor100(adj_max - adj_walk)})
-        sentences = ["Understood, and thanks for the quick answer.",
-                     f"For what it's worth my ceiling is {hc.money(adj_walk)} cash, as-is, with no financing contingency.",
-                     "If the seller's thinking changes I'm glad to put it in writing."]
+        sentences = ["Understood, thank you for letting me know!",
+                     f"The most my as-is cash numbers allow is {hc.money(adj_walk)}, with no financing contingency.",
+                     "If the seller's plans change down the road, please keep me in mind."]
         if others:
             sentences[-1:] = others
         if _backup_context(session, lead, intents):
@@ -1214,19 +1257,20 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
         an.headline = "CALL REQUEST: ANSWERED IN WRITING"
         if no_email:
             sentences = ["Understood, and thanks for being direct about how you work.",
-                         "I'm in classes most of the day, so I'd like to set up a short call at a time that suits you: "
-                         "what's a good window this week?",
+                         "I'm tied up in meetings and property reviews most of the day, so I'd like to set up a short "
+                         "call at a time that suits you: what's a good window this week?",
                          "If it's easier, the seller's as-is bottom line and any big repair items would help me come "
                          "prepared, but I'm glad to cover it all by phone."]
         else:
             sentences = [f"Thanks for getting back to me on {st}.",
-                         "I'm in classes most of the day, so e-mail is the fastest way to reach me.",
+                         "I'm tied up in meetings and property reviews most of the day, so e-mail or text is the fastest "
+                         "way to reach me.",
                          "What's the seller's realistic as-is bottom line, and are there any big items I should know about "
                          "(roof, heating or AC, an oil tank, tenants)? If it's a number I can do, I'll put my written "
                          "offer in front of you the same day."]
         an.reply_text, an.style = _compose(an.reply_subject, first, sentences, hc.footer_lines(op), op, hc.DETAILS)
-        an.sms_text = f"Hi {first}, it's {me}. I'm in class most of the day; e-mail is fastest. What's the seller's bottom line on {st}?" + sms_tail
-        an.actions = ["They asked for a call: answered in writing (the operator is in class). Call if you want to; the "
+        an.sms_text = f"Hi {first}, it's {me}. I'm tied up in meetings most of the day; e-mail or text is fastest. What's the seller's bottom line on {st}?" + sms_tail
+        an.actions = ["They asked for a call: answered in writing (you're busy most of the day). Call if you want to; the "
                       "thread keeps moving by e-mail either way."] + an.actions
         an.followup_at = _followup(now, 2)
         return an

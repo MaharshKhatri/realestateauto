@@ -329,11 +329,60 @@ def note_price(session: Any, lead: Any, mode: str, *, today: date | None = None,
             raise ValueError("no number in writing yet")
         return sent
     if mode == "final":
+        low = None if sent else floor_block(session, lead, f.final, ask=f.ask)
+        if low:
+            raise ValueError(low)
         return f.final
     num = f.offer if f.tier == "firm" and f.offer else f.opening
     if not num:
         raise ValueError("no number for this house")
-    return min(max(float(num), sent), f.final)
+    price = min(max(float(num), sent), f.final)
+    low = None if sent else floor_block(session, lead, price, ask=f.ask)
+    if low:
+        raise ValueError(low)
+    return price
+
+
+# -- the 75% floor (operator 2026-11-14: 216 Handy St got a $350,400 first number on a far higher ask) ---------------
+_DISTRESS_WORDS = re.compile(r"\b(?:motivated|must sell|estate sale|bring (?:all )?offers|short sale|bank owned|reo|"
+                             r"foreclosure|auction|relocat\w*|divorce|probate)\b", re.I)
+_DISTRESS_SIGNALS = {"SHERIFF_SALE", "LIS_PENDENS", "ESTATE_OWNER", "TAX_DELINQUENT", "TAX_SALE_CERT", "VACANT"}
+
+
+def distress(session: Any, lead: Any) -> str | None:
+    """Why a number under the floor is still fine: the seller's own distress (a foreclosure, an estate, a tax lien, a
+    vacant house, the listing's own "motivated / must sell / bring offers")."""
+    prop = getattr(lead, "property", None)
+    for sig in (getattr(prop, "active_signals", None) or []):
+        if str(getattr(sig.signal_type, "value", sig.signal_type)) in _DISTRESS_SIGNALS:
+            return str(getattr(sig.signal_type, "value", sig.signal_type)).lower().replace("_", " ")
+    m = _DISTRESS_WORDS.search(listing_text(session, lead) or "") if session is not None else None
+    return f'the listing says "{m.group(0)}"' if m else None
+
+
+def floor_block(session: Any, lead: Any, price: float | None, *, ask: float | None = None,
+                seller_net: float | None = None) -> str | None:
+    """A first number in writing under `firm.min_offer_to_ask` (0.75) of the ask reads as a lowball: ask the seller's
+    net or hold for review instead, unless the seller signaled a lower net (the agent's own number, which becomes the
+    base) or distress. None = the price may go out."""
+    pct = float(_cfg().get("min_offer_to_ask", 0.75) or 0)
+    if not price or pct <= 0:
+        return None
+    if ask is None:
+        try:
+            ask = firm_offer(lead, session, check_certainty=False).ask
+        except Exception:                        # noqa: BLE001 - no ask, no floor
+            ask = None
+    net = seller_net if seller_net is not None else getattr(lead, "last_counter_amount", None)
+    base = min(x for x in (float(ask or 0), float(net or 0)) if x > 0) if (ask or net) else 0
+    if not base or float(price) >= pct * base:
+        return None
+    why = distress(session, lead)
+    if why:
+        return None
+    label = "the seller's number" if net and (not ask or float(net) < float(ask)) else "the ask"
+    return (f"{float(price):,.0f} is {float(price) / base:.0%} of {label} (floor {pct:.0%}): ask what the seller needs "
+            "to net, or hold for review")
 
 
 # Certainty issues that fresh sold comps can clear (the rest need a fact from the agent or the operator).

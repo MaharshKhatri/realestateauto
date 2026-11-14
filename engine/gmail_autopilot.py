@@ -912,7 +912,7 @@ def handle(session: Session, mail: Mail, known: Known, now: datetime | None = No
     if "NO_ASSIGNMENT" in an.parsed.intents:
         dl.mark_no_assignment(session, lead.id)        # also human-only from here
     parked = parked_reason(session, lead, row, an)
-    if dl.human_only(session, lead_id=lead.id, email=mail.from_email):
+    if dl.locked(session, lead_id=lead.id, email=mail.from_email):
         # human-only deal (operator 2026-11-14): nothing goes out by itself; the operator gets a [njw-hold] e-mail
         row.status = "needs_approval"
         row.note = ("human-only deal: nothing goes out until you say YES" +
@@ -921,6 +921,12 @@ def handle(session: Session, mail: Mail, known: Known, now: datetime | None = No
         return row
     if parked:
         row.status, row.resolved_at, row.note = "dismissed", when, parked[:500]
+        session.flush()
+        return row
+    if dl.warm(session, lead.id):
+        # a live negotiation (an offer on record): the draft waits for the operator, never sent by itself (Rule A)
+        row.status = "needs_approval"
+        row.note = "live negotiation (offer on record): the draft waits for your YES; nothing goes out by itself"
         session.flush()
         return row
     block = auto_touch2_block(session, lead, an, method, analysis_text(method, mail.text))
@@ -1232,10 +1238,11 @@ def approve(session: Session, reply_id: int, *, subject: str | None = None, body
     if not text:
         raise ApprovalError("there's no drafted answer for this one: call the agent or dismiss it")
     op = hc.operator()
-    if op["postal"] and op["postal"] not in text:
-        raise ApprovalError("Keep the summary block under your signature: it carries your mailing address (CAN-SPAM).")
-    if not any(x in text for x in ('"no more"', "STOP")):
-        raise ApprovalError('Keep the opt-out line (reply "no more") in the e-mail.')
+    if not hc.conversational():                  # a live thread carries no postal / opt-out block (operator 2026-11-14)
+        if op["postal"] and op["postal"] not in text:
+            raise ApprovalError("Keep the summary block under your signature: it carries your mailing address (CAN-SPAM).")
+        if not any(x in text for x in ('"no more"', "STOP")):
+            raise ApprovalError('Keep the opt-out line (reply "no more") in the e-mail.')
     agent = (session.get(Contact, row.contact_id) if row.contact_id else None) or ao.agent_contact(lead)
     if agent is not None and agent.dnc_status == "dnc":
         raise ApprovalError("this agent asked to stop: nothing more goes to them")
@@ -2040,7 +2047,20 @@ def send_custom_reply(session: Session, lead_id: int, text: str, *, subject: str
     thread = reply_thread(session, lead_id)
     op = hc.operator()
     body = text.strip()
-    if op["postal"] and op["postal"] not in body:
+    if hc.conversational():
+        # a live thread (operator 2026-11-14): signed like a person, no postal / opt-out block; a priced answer carries
+        # one who's-buying line (the attached LOI has the full disclosure)
+        from engine import deal_locks as dl
+        sig = hc.signature_lines(op)
+        last = body.splitlines()[-1].strip() if body else ""
+        if sig and op["first"] and last.lower() == op["first"].strip().lower():
+            sig = sig[1:]
+            body += ("\n" + "\n".join(sig)) if sig else ""
+        elif not (op["phone"] and op["phone"] in body):
+            body += "\n\nThanks,\n" + "\n".join(sig)
+        if price and not re.search(r"not assignable|assign|designate", body, re.I):
+            body += "\n\n" + dl.short_disclosure(session, lead_id, op["company"])
+    elif op["postal"] and op["postal"] not in body:
         sig, gap = hc.signature_lines(op), "\n\n"
         # Text already signed with the first name ("Thanks,\nMaharsh") keeps one: no "Maharsh / Maharsh" (2026-11-05)
         last = body.splitlines()[-1].strip() if body else ""

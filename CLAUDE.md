@@ -1311,6 +1311,40 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
       instead of "and/or assigns ... may assign". Set it only once the partner is really the buyer (CFA).
     - **Parked, never repeated** (`gmail_autopilot.parked_reason`): a plain no (REJECT, no counter, no contract /
       backup / question / POF) after a written offer at or above the drafted price is dismissed with no reply.
+  - **Master fixes** (operator 2026-11-14, after "class / exam" wording, a repeated ceiling, repair-math answers and a
+    $350,400 first number on 216 Handy St; `tests/test_master_fixes.py`):
+    - **No personal schedule**: `human_copy.personal_words` ("class", "classes", "exam", "exams"; not "class 4" or
+      "first-class") is a hard error at `agent_outreach.deliver` (a lead e-mail becomes needs_approval), in
+      `firm_outbox.send_due` (row blocked) and in `answer_reply` (the note errors). The line to use:
+      `human_copy.BUSY_LINE` ("I'm tied up in meetings and property reviews most of the day, so e-mail or text is the
+      fastest way to reach me."). Never school / lecture / student / campus in anything written for a counterparty.
+    - **Live negotiations wait** (`deal_locks.warm`, `deal_locks.warm_human_only`): a lead with `offer_amount`, an offer
+      stage (OFFER_SENT_TO_AGENT / OFFER_MADE / NEGOTIATING / UNDER_CONTRACT / ASSIGNED) or an OFFER_SENT_TO_AGENT
+      interaction is human-only: its replies wait as needs_approval ("live negotiation ...") with the [njw-hold] alert,
+      the outbound batch skips it, firm-outbox rows tied to it are blocked. A plain no after our written offer is still
+      parked with no reply. `deal_locks.locked` = only the explicit sealed-note locks.
+    - **One ceiling per house** (`deal_locks.CEILING`, `ceiling_sent`, `record_ceiling`): "my ceiling is / stays",
+      "best and final", "my max (on ...) is" goes out once per lead; `deliver` refuses a second one (swarm_state
+      `deal_locks.ceiling_sent` + approved / auto-sent replies that said it), whoever drafted it.
+    - **The polite close** (`negotiation.polite_close_at_ask`): their number at the ask (within 1%), or any counter / no
+      once our ceiling or offer is in writing: "Understood, thank you for letting me know! My as-is cash numbers don't
+      reach $<their number or the ask> right now, but if the seller's plans change down the road, please keep me in
+      mind." No number, no repair / tax / carry math anywhere in the negotiator's answers (the YELLOW best and final
+      opens "I've gone back over my numbers carefully, and $X is more than I can pay as-is").
+    - **The 75% floor** (`firm.min_offer_to_ask`, `offer_math.floor_block`): a first number in writing under 75% of the
+      ask is never sent (`note_price` "firm" / "final" raise; Touch 2 becomes the ask-first net question), unless the
+      seller signaled a lower number (`lead.last_counter_amount`: the base is then the lower of the two) or distress
+      (sheriff sale, lis pendens, estate, tax lien, vacant, "motivated / must sell / bring offers" in the listing).
+    - **A live thread reads like a person** (`outreach.conversational_replies`, `human_copy.conversational`): negotiator
+      answers, Touch 2 after a reply and `send_custom_reply` carry no "--- Offer Summary ---" / "--- Details ---" block
+      and no postal or opt-out line (cold first touches keep all of it; `approve()` / autopilot edits no longer demand
+      them on engaged threads). A priced answer keeps the tenant options / risk terms and one line under the signature
+      (`deal_locks.short_disclosure`): "I'm an investor buying as a principal, cash and as-is, not a licensed agent; the
+      purchasing entity (me, or one I designate, which may include my investment partner) is named before attorney
+      review ends." (a direct buyer: "Buyer: <LLC>, buying directly as a principal; this offer is not assignable."). The
+      attached LOI keeps "and/or assigns ... may assign" in full (CFA). Never "investment group".
+    - Tests pin the old behavior for the shared fixtures (`conftest._pre_ceo_engine`: conversational off, warm hold off,
+      floor 0, polite close off); `tests/test_master_fixes.py` runs the live rules.
   - **B2B replies**: the inbox check (`gmail_autopilot.poll_gmail_replies`) downloads a message matched to a pitch's
     Message-ID, or from a pitched address that isn't in a lead thread, into `firm_replies` (`firm_outbox.handle_reply`):
     `classify` -> opt_out (target OPTED_OUT at once) / not_interested (LOST) / interested (INTERESTED, a warm action) /
@@ -1502,8 +1536,9 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     `vip_pocket`): the desk's one firm number when every certainty check passes (sent by itself under the Touch 2
     rules), else the no-price net question. A street we already hold in the same town is reused; one the parcel
     lookup can't find stays on the original thread for a person.
-  - **Written answers, no stalls** (`reply_negotiator`): a "call me" with no number gets "I'm in classes; e-mail is
-    fastest; the seller's as-is bottom line and big repair items?" (or a call-window ask when the agent won't negotiate
+  - **Written answers, no stalls** (`reply_negotiator`): a "call me" with no number gets "I'm tied up in meetings and
+    property reviews most of the day, so e-mail or text is the fastest way to reach me; the seller's as-is bottom line
+    and big repair items?" (or a call-window ask when the agent won't negotiate
     by e-mail); a proof-of-funds ask with no verified partner gets "no letter today; the sqft and condition?" instead of
     the old promise of a letter. Both are `SAFE_NO_PRICE` (sent by themselves).
   - **Calendar** (`calendar.mode: firm`, `gcal_sync.firm_mode`): only the 📊 10-Stream Firm Status (key `desk:<day>`,

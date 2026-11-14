@@ -301,6 +301,10 @@ def build_packet(lead: Lead, agent: Contact | None = None, generate_loi: bool = 
     # (engine/offer_math.py); the occupancy question when FRFPA could apply
     kind = ("offer" if gate.allowed and anchor else
             "ask_first" if firm.tier == "ask_first" and not occupancy_first else "inquiry")
+    if kind == "offer" and not lead.offer_amount:
+        from engine.offer_math import floor_block
+        if floor_block(session, lead, anchor, ask=firm.ask):
+            kind = "ask_first"        # under 75% of the ask, no distress: ask the seller's net (operator 2026-11-14)
     dom = f.get("dom")
     reasons: list[str] = []
     if dom:
@@ -386,8 +390,18 @@ def build_packet(lead: Lead, agent: Contact | None = None, generate_loi: bool = 
     summary = [f"Property: {addr}" + (f" (asking {hc.money(ask)})" if ask else ""), *terms, agent_terms_line(),
                _who_line(lead, op),
                *hc.footer_lines(op, 'Reply "no more" and I won\'t send you offers on other listings.')]
-    email = hc.compose(subject, f"Hi {first},", paragraphs, summary, op=op,
-                       summary_title=hc.DIVIDER if kind == "offer" else hc.DETAILS)
+    title = hc.DIVIDER if kind == "offer" else hc.DETAILS
+    if answered and hc.conversational():
+        # Touch 2 answers an agent who wrote back (operator 2026-11-14): a person's note, no form blocks or opt-out;
+        # an offer keeps the tenant options and one who's-buying line, the attached LOI carries the full terms
+        from engine import deal_locks as dl
+        from engine import reply_negotiator as _rn2
+        summary, title = [], ""
+        if kind == "offer":
+            if anchor and _rn2.tenants_in_place(session, lead, set(flags)):
+                summary.append(_rn2.tenant_option_line(anchor))
+            summary.append(dl.short_disclosure(session, lead.id, op["company"]))
+    email = hc.compose(subject, f"Hi {first},", paragraphs, summary, op=op, summary_title=title)
     me = " ".join(x for x in (op["first"], "with " + op["company"] if op["company"] else "") if x) or "an investor"
     sms = (f"Hi {first}, it's {me}. Is {st} still available? I'm an investor (no buyer's agent) and could do a clean "
            f"as-is cash offer of {hc.money(anchor)} with a quick close. OK to e-mail you the details? "
@@ -697,6 +711,17 @@ def deliver(packet: AgentPacket, *, session: Session, now: datetime | None = Non
                                "back still go out")
     if not packet.agent_email:
         raise RuntimeError("agent has no e-mail address")
+    from engine import deal_locks as dl
+    from engine import human_copy as hc
+    word = hc.personal_words(packet.subject, packet.email_body)
+    if word:
+        # operator 2026-11-14: never a personal schedule ("in classes", "after my exam") in a business e-mail
+        raise RuntimeError(f'blocked: "{word}" is personal-schedule wording; say "I\'m tied up in meetings and '
+                           'property reviews" instead')
+    ceiling = bool(packet.lead_id) and bool(dl.CEILING.search(packet.email_body or ""))
+    if ceiling and dl.ceiling_sent(session, packet.lead_id):
+        # Rule C: one ceiling / best-and-final e-mail per house (1534 Asbury Ave got the same one twice)
+        raise RuntimeError("blocked: this house's ceiling / best and final already went out once; nothing new to send")
     if packet.agent_email.strip().lower() in bounced_emails(session):
         # 2026-11-04: a 48-hour nudge went to an address that had bounced ("inbox full") that morning; every repeat
         # bounce counts against the sender's reputation (bounce rate 3.8% in the first week).
@@ -735,6 +760,8 @@ def deliver(packet: AgentPacket, *, session: Session, now: datetime | None = Non
                 smtp.login(user, password)
                 phase = "send"
                 smtp.send_message(msg)
+            if ceiling:
+                dl.record_ceiling(session, packet.lead_id)
             return message_id
         except Exception as exc:           # noqa: BLE001 - every Gmail / network failure becomes a plain sentence
             retry = attempt < len(waits) and is_transient(exc)
@@ -748,6 +775,8 @@ def deliver(packet: AgentPacket, *, session: Session, now: datetime | None = Non
                     there = sent_folder_has(user, password, message_id)
                     if there:
                         log.info("SMTP: the message to %s is in Gmail's Sent folder after all", packet.agent_email)
+                        if ceiling:
+                            dl.record_ceiling(session, packet.lead_id)
                         return message_id
                     if there is None:
                         raise GmailSendError(

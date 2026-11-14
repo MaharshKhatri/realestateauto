@@ -49,6 +49,9 @@ outreach:
   # B2B listing-agent offers (engine/agent_outreach.py). SMTP is optional: set SMTP_USER / SMTP_APP_PASSWORD
   # (a Gmail app password) in .env; mailto:/copy work without it.
   daily_email_limit: 40              # COLD e-mails (openers, first offers, nudges) per rolling 24 hours, never bulk
+  conversational_replies: true       # replies to an agent who wrote back: no Offer Summary / Details block, no postal or
+                                     # opt-out line (cold first touches keep them), one who's-buying line on a priced
+                                     # answer; the attached LOI keeps the full disclosure (operator 2026-11-14)
                                      # (25 -> 40 on 2026-11-03: 8 replies from the first 25; go to 60 only after two weeks
                                      # with bounces under 2% and nothing marked spam)
   reply_daily_limit: 150             # all e-mails incl. answers to agents who wrote back (Gmail allows ~500/day)
@@ -264,6 +267,9 @@ firm:
   max_comp_age_months: 12            # median comparable sale at most this old (MOD-IV lags; prices are time-adjusted)
   max_arv_to_ask: 1.30               # a fixed-up value above 1.3x a live ask is not certain enough for a final number...
   max_arv_to_ask_fixer: 1.50         # ...unless the listing reads as a fixer (as is, needs work, TLC, estate)
+  min_offer_to_ask: 0.75             # a first number in writing under 75% of the ask (or the seller's stated number) is
+                                     # never sent: ask the seller's net or hold for review, unless the seller is
+                                     # distressed (foreclosure, estate, tax lien, vacant, "motivated" / "must sell")
 
 deal:
   pricing_model: quant               # quant = engine/quant_pricing.py buyer-implied solve (alpha + 15% ROI / $45K);
@@ -487,3 +493,9 @@ partner_auto:
   counter_within: 25000
   max_per_day: 2
   recipient_gap_days: 14           # one partner note per address per 14 days, whatever the house
+
+deal_locks:
+  # engine/deal_locks.py (operator 2026-11-14): a lead with an offer on record (offer_amount, an offer stage or an offer
+  # logged to its agent) is a live negotiation: nothing goes to it by itself; the reply waits with its draft and the
+  # operator gets the [njw-hold] e-mail. Explicit human-only locks come from sealed notes.
+  warm_human_only: true

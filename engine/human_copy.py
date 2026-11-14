@@ -107,7 +107,7 @@ class Email:
     def text(self) -> str:
         parts = [self.above_signature, "\n".join([self.signoff, *self.signature])]
         if self.summary:
-            parts.append("\n".join([self.summary_title, *self.summary]))
+            parts.append("\n".join([x for x in (self.summary_title, *self.summary) if x]))
         return "\n\n".join(parts)
 
     def mailto(self, to: str | None) -> str | None:
@@ -142,6 +142,37 @@ def footer_lines(op: dict[str, str] | None = None, opt_out: str = 'Reply "no mor
     op = op or operator()
     return [x for x in (op["email"] and f"E-mail: {op['email']}", op["postal"] and f"Mail: {op['postal']}", opt_out)
             if x]
+
+
+# Personal-schedule words never go in a business e-mail (operator 2026-11-14: "I'm in classes" / "after my exam" in agent
+# replies read as a student, not a buyer). agent_outreach.deliver and firm_outbox.send_due refuse a message that has one.
+# "class 4" (a MOD-IV property class) and "first-class" are not schedule words.
+PERSONAL_WORDS = re.compile(r"(?<![-\w])(?:class(?:es)?|exams?)\b(?![ -]?\d)", re.I)
+BUSY_LINE = ("I'm tied up in meetings and property reviews most of the day, so e-mail or text is the fastest way to "
+             "reach me.")
+
+
+def personal_words(*texts: str | None) -> str | None:
+    """The first personal-schedule word in the texts (subject, body), or None."""
+    for t in texts:
+        m = PERSONAL_WORDS.search(t or "")
+        if m:
+            return m.group(0)
+    return None
+
+
+def conversational() -> bool:
+    """Replies to an agent who wrote back read like a person, not a form (operator 2026-11-14): no "--- Offer Summary ---"
+    / "--- Details ---" block, no postal address or opt-out line (those stay on cold first touches), and a priced
+    answer carries one short who's-buying line under the signature. The attached LOI keeps the full disclosure."""
+    return bool((settings().get("outreach", {}) or {}).get("conversational_replies", True))
+
+
+def conversational_disclosure(company: str = "") -> str:
+    """The one who's-buying line on a priced reply in a live thread (CFA: honest about who signs and that it can be an
+    entity; the LOI says "and/or assigns ... may assign" in full)."""
+    return ("I'm an investor buying as a principal, cash and as-is, not a licensed agent; the purchasing entity (me, or "
+            "one I designate, which may include my investment partner) is named before attorney review ends.")
 
 
 def investor_disclosure(company: str) -> str:
