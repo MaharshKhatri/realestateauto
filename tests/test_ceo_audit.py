@@ -11,7 +11,8 @@ from tests.test_command_center import setup_paths  # noqa: F401 - pytest fixture
 from tests.test_gmail_autopilot import live  # noqa: F401 - pytest fixture
 
 
-def _lead(db, *, units=1, ask=500000, offer=None, intents=(), counter=None, outcome=None, hours_ago=30, text=None):
+def _lead(db, *, units=1, ask=500000, offer=None, intents=(), counter=None, outcome=None, hours_ago=30, text=None,
+          status="sent"):
     ld = make_lead(db, sheriff_days=None, stale_listing=True, list_price=ask, dwellings=units,
                    listing_text=text or "Sold as-is, needs work.")
     if offer:
@@ -23,7 +24,7 @@ def _lead(db, *, units=1, ask=500000, offer=None, intents=(), counter=None, outc
                        occurred_at=now_eastern() - timedelta(hours=hours_ago + 2)))
     if intents or counter:
         db.add(InboundReply(message_id=f"<r{ld.id}@b>", lead_id=ld.id, from_email=f"pat{ld.id}@broker.example",
-                            status="dismissed", intents_json=list(intents), counter_amount=counter,
+                            status=status, intents_json=list(intents), counter_amount=counter,
                             created_at=utcnow() - timedelta(hours=hours_ago)))
     db.flush()
     return ld
@@ -93,6 +94,20 @@ def test_a_reply_answered_an_hour_later_is_not_dropped_and_another_buyers_accept
     rows = {r.lead_id: r for r in ca.lead_rows(db)}
     assert ca.dropped(db, list(rows.values()), utcnow()) == []
     assert rows[other.id].outcome == "dead"
+
+
+def test_a_thread_closed_by_a_no_or_a_thank_you_is_not_dropped(live):
+    """2026-11-14 audit: "no, this will not work", "Thank you" and "Feel free" (dismissed by the desk or a note) were
+    listed as dropped threads; only a reply still owed an answer is."""
+    db = live
+    thanks = _lead(db, ask=449900, offer=282900, intents=("AVAILABLE", "COUNTER"), status="dismissed")
+    no = _lead(db, ask=739000, offer=532100, intents=("AVAILABLE", "REJECT"))
+    owed = _lead(db, ask=500000, offer=440000, intents=("AVAILABLE",))
+    db.commit()
+    rows = ca.lead_rows(db)
+    out = ca.dropped(db, rows, utcnow())
+    assert len(out) == 1 and out[0].startswith(f"#{owed.id} ")
+    assert {r.lead_id for r in rows if r.settled} == {thanks.id, no.id}
 
 
 def test_a_note_records_an_offer_saves_facts_then_mails_the_brief(db, tmp_path, monkeypatch):

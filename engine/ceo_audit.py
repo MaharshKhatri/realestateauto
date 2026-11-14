@@ -79,6 +79,7 @@ class Row:
     last_in: datetime | None
     agent: str = ""
     why: list[str] = field(default_factory=list)
+    settled: bool = False           # the latest reply was dismissed (a no, a thank-you, "feel free") or reads as a no
 
 
 def _band(r: float | None) -> str:
@@ -180,7 +181,8 @@ def lead_rows(session: Session, today: datetime | None = None) -> list[Row]:
             offers=sum(i.outcome == "OFFER_SENT_TO_AGENT" for i in outs), replies=len(reps), intents=sorted(intents),
             counter=counter, outcome=outcome, first_touch=outs[0].occurred_at if outs else None,
             last_out=outs[-1].occurred_at if outs else None, last_in=_eastern(reps[-1]) if reps else None,
-            agent=agent, why=why))
+            agent=agent, why=why,
+            settled=bool(reps) and (reps[-1].status == "dismissed" or "REJECT" in latest)))
     return rows
 
 
@@ -228,8 +230,8 @@ def dropped(session: Session, rows: list[Row], now: datetime) -> list[str]:
     now_e = now_eastern(now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now)
     out = []
     for r in rows:
-        if r.outcome in ("dead",) or not r.last_in:
-            continue
+        if r.outcome in ("dead",) or not r.last_in or r.settled:
+            continue                                      # a no / thanks / "feel free" closed it: nothing to answer
         if (r.last_out is None or r.last_in > r.last_out) and r.last_in < now_e - timedelta(hours=6):
             out.append(f"#{r.lead_id} {r.street}, {r.town}: the agent wrote {r.last_in:%b %d %H:%M} ET, nothing sent "
                        f"since ({', '.join(r.intents) or 'reply'})")
@@ -293,7 +295,7 @@ def build(session: Session, now: datetime | None = None) -> tuple[str, dict[str,
     lines += ["", f"Dropped threads (agent wrote last, nothing sent since): {len(gone)}"] + [f"  {g}" for g in gone]
     from engine import lead_scoring
     clones = lead_scoring.rank(session, 15)
-    lines += ["", "Top 15 clone deals not yet e-mailed (engine/lead_scoring.py: our offer at 78%+ of the ask, "
+    lines += ["", "Top 15 clone deals not yet e-mailed (engine/lead_scoring.py: our offer in the clone corridor of the ask, "
               "units / tenants / estate / days / cut / fixer / investor town):"]
     for i, c in enumerate(clones, 1):
         fa = c.facts
