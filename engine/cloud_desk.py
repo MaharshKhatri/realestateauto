@@ -526,6 +526,23 @@ def fallback_code(reason: str) -> str:
     return "other"
 
 
+def rotation_fresh(hours: float = 6) -> bool:
+    """A rotation harvest moved the cursor in the last `hours` (swarm_state stale_rotation "at", UTC)."""
+    from agents.scrapers.stale_listing_distress_agent import ROTATION_KEY
+    from db.database import session_scope
+    from db.models import SwarmState, utcnow
+    with session_scope() as s:
+        st = s.get(SwarmState, ROTATION_KEY)
+        at = ((st.value_json or {}) if st else {}).get("at")
+    if not at:
+        return False
+    try:
+        when = datetime.fromisoformat(str(at)).replace(tzinfo=None)
+    except ValueError:
+        return False
+    return (utcnow() - when).total_seconds() < hours * 3600
+
+
 def apply_note(blob: str, desk_key: str, *, now: datetime | None = None, smtp_factory: Any = None) -> dict[str, Any]:
     """Each item names a lead and what the operator said or wants, applied through the normal gates:
 
@@ -1081,9 +1098,12 @@ def _work(task: str, *, approve_id: int | None, now: datetime | None, smtp_facto
         # and used 42 of the refresh's 45 minutes): after 9 PM / before 7 AM up to 70 minutes, in the day 30.
         from swarm.orchestrator import run_agent
         night = t.hour >= 21 or t.hour < 7
-        if night:
+        if night and rotation_fresh(hours=6):
+            out["rotation_skipped"] = "fresh"
+        elif night:
             # tri-state rotation (2026-11-15): the night run harvests the next expansion group first (<= 15 min), so
-            # each group comes round twice as often and its new listings are valued in the same run
+            # each group comes round twice as often and its new listings are valued in the same run; skipped when a
+            # harvest moved the cursor in the last 6 hours (after task `harvest`, the whole hour goes to valuations)
             try:
                 h = run_agent("stale_listings", rotation_only=True, rotation_groups=1, rotation_minutes=15)
                 hm = (h.metrics_json or {}) if h is not None else {}

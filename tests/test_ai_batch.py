@@ -278,3 +278,15 @@ def test_an_automatic_partner_note_starts_with_the_recipients_own_activity(db):
     body = pb.body_for(c, {"agent_body": "I have an as-is 2-family in Essex County."}, "Jordan", line)
     assert body.startswith("Hi Pat,\n\nI noticed you carry several two-family fixer listings in Newark. I have an as-is")
     assert pb.ai_line(db, "nobody@broker.test") == ""
+
+
+def test_the_night_value_task_skips_a_rotation_harvested_hours_ago(db):
+    from agents.scrapers.stale_listing_distress_agent import ROTATION_KEY
+    from db.models import SwarmState, utcnow
+    from engine import cloud_desk
+    from datetime import timedelta
+    assert cloud_desk.rotation_fresh() is False
+    db.add(SwarmState(key=ROTATION_KEY, value_json={"next": 0, "at": (utcnow() - timedelta(hours=1)).isoformat()}))
+    db.commit()
+    assert cloud_desk.rotation_fresh(hours=6) is True
+    assert cloud_desk.rotation_fresh(hours=0.5) is False
