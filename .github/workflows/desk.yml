@@ -13,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       task:
-        description: "run | audit (forensic report mailed to you) | refresh | recalibrate | sheet (rebuild the blocks nobody called yet) | firmup (live re-value of today's call-sheet houses) | stats (pipeline counts) | value (price unvalued listings) | digest (weekly deal digests for flippers, mailed to you) | agents (flipper-connected agents report only) | firm (10-stream status counts) | firm-run (run every stream now) | approve | dismiss | offer | note | facts (backfill: listing facts on every listing, re-price, live re-values, tier counts) | forget (drop one run's saved state, then run)"
+        description: "run | audit (forensic report mailed to you) | refresh | recalibrate | sheet (rebuild the blocks nobody called yet) | firmup (live re-value of today's call-sheet houses) | stats (pipeline counts) | value (price unvalued listings) | digest (weekly deal digests for flippers, mailed to you) | agents (flipper-connected agents report only) | firm (10-stream status counts) | firm-run (run every stream now) | approve | dismiss | offer | note | facts (backfill: listing facts on every listing, re-price, live re-values, tier counts) | harvest (every tri-state rotation group now, then valuations) | burn (Claude batch burner, up to 80 min) | forget (drop one run's saved state, then run)"
         default: run
       reply:
         description: "with approve / dismiss: the reply #"
@@ -79,7 +79,7 @@ jobs:
           cache: pip
       - name: Install
         if: steps.cfg.outputs.ok == 'true'
-        run: pip install -q -e .
+        run: pip install -q -e ".[ai]"
       # 2026-11-11 3:22 PM: GitHub's cache service failed ("Failed to GetCacheEntryDownloadURL ... upstream c...") and the
       # restore read as "no cache", so the desk started from the previous night's Gmail backup and re-sent five e-mails
       # it had already sent that day. A miss is retried once, and the backup is used only when GitHub positively lists
@@ -133,6 +133,7 @@ jobs:
           REPLY: ${{ github.event.inputs.reply }}
           LEAD: ${{ github.event.inputs.lead }}
           NOTE: ${{ github.event.inputs.note }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}   # optional: the batch burner also takes a sealed-note key
         run: |
           if [ "$TASK" = "forget" ]; then TASK=run; fi
           set -- --task "$TASK"

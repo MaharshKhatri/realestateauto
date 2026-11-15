@@ -515,6 +515,19 @@ def past_touch2(session: Session, lead: Lead) -> bool:
         Interaction.lead_id == lead.id, Interaction.outcome.in_(TOUCH_OUTCOMES), Interaction.occurred_at > first)))
 
 
+def prewritten_body(lead: Lead) -> str | None:
+    """The opener Claude wrote for this listing (engine/ai_batch.py job C, settings `ai_batch.use_openers`), if it
+    still passes every copy rule today: two sentences naming the house number, asks if it's available, no price, no
+    personal schedule words, the state's own contract words. Costs nothing at send time."""
+    text = getattr(lead, "prewritten_opener", None)
+    if not text or not (settings().get("ai_batch") or {}).get("use_openers", True):
+        return None
+    from core.states import lead_state
+    from engine.ai_jobs import valid_opener
+    p = lead.property
+    return valid_opener(text, lead_state(lead), p.street_address if p is not None else None)
+
+
 def build_opener(lead: Lead, agent: Contact | None = None) -> AgentPacket:
     """Touch 1: the two-line availability question. No price, no links, no attachment, no formatting.
 
@@ -533,6 +546,9 @@ def build_opener(lead: Lead, agent: Contact | None = None) -> AgentPacket:
     st, town = hc.street(f["address"]), f.get("town") or ""
     place = f"{st} in {town}" if town else st
     body = _state_words(hc.pick(list(OPENER_BODIES), lead.id).format(place=place), lead)
+    ai_body = prewritten_body(lead)
+    if ai_body:
+        body = ai_body                     # written once by engine/ai_batch.py job C, re-checked against the copy rules
     subject = hc.pick(list(OPENER_SUBJECTS), lead.id + 1).format(st=st, place=place)
     signature = [x for x in ("Thanks,", op["first"] or op["name"], op["phone"]) if x]
     who = op["company"] or op["name"]

@@ -177,10 +177,32 @@ def greeting(c: Candidate) -> str:
     return f"Hi {first}," if first != "there" else "Hello,"
 
 
-def body_for(c: Candidate, spec: dict[str, Any], op_first: str) -> str:
+def body_for(c: Candidate, spec: dict[str, Any], op_first: str, lead_line: str = "") -> str:
     text = str(spec.get(f"{c.audience}_body") or spec.get("body") or "").strip()
     text = re.sub(r"^(Hi|Hello)\s*(\{first\}|[A-Z][a-z]+)?,\s*", "", text)     # the greeting is ours
+    if lead_line:
+        text = f"{lead_line} {text}".strip()
     return "\n\n".join(x for x in (greeting(c), text, op_first) if x).strip()
+
+
+def ai_line(session: Session, email: str) -> str:
+    """The first sentence of the partner opener Claude wrote from this person's own listings or purchases
+    (engine/ai_batch.py job D: town / type / count only, no street, no price), re-checked against the copy rules; ''
+    when there is none."""
+    from core.config import settings
+    if not (settings().get("ai_batch") or {}).get("use_partner_openers", True):
+        return ""
+    try:
+        from db.models import PartnerAIProfile
+        from engine.ai_jobs import valid_partner_opener
+        prof = session.scalar(select(PartnerAIProfile).where(PartnerAIProfile.email == email.lower()))
+    except Exception:                                    # noqa: BLE001 - no profile table yet
+        return ""
+    text = valid_partner_opener(prof.opener if prof is not None else None)
+    if not text:
+        return ""
+    first = re.split(r"(?<=[.?])\s+(?=[A-Z])", text)[0].strip()
+    return first if first.endswith(".") else ""
 
 
 def preview_text(cands: list[Candidate], spec: dict[str, Any], op_first: str) -> str:
@@ -235,7 +257,9 @@ def queue(session: Session, spec: dict[str, Any], now: datetime | None = None) -
         if t is None:
             continue
         row = fo.enqueue(session, Outbound(stream="s1", key=f"partner:{key}:{c.email}"[:200], to=c.email,
-                                           subject=subject, body=body_for(c, spec, op_first), target_id=t.id,
+                                           subject=subject, body=body_for(
+                                               c, spec, op_first, ai_line(session, c.email) if spec.get("ai_openers")
+                                               else ""), target_id=t.id,
                                            kind="partner_note", priority=PRIORITY_PITCH, commercial=True), now)
         if row is None or row.status != "queued":
             continue
@@ -306,7 +330,7 @@ def auto_spec(lead: Any, stage: str) -> dict[str, Any] | None:
             "subject": f"As-is {product} in {county} County", "buyer_body": f"{head} {ask}",
             "agent_body": f"{head} " + ask.replace("Would you co-buy", "Would you (or an investor client you represent "
                                                                     "on resales) co-buy"),
-            "partner_gap_days": float(auto_cfg().get("recipient_gap_days", 14))}
+            "partner_gap_days": float(auto_cfg().get("recipient_gap_days", 14)), "ai_openers": True}
 
 
 def warm_stage(session: Session, lead: Any, reply: Any) -> str | None:

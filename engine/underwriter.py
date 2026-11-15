@@ -571,6 +571,10 @@ def reprice(session: Session, prop: Property) -> Valuation | None:
         return None
     a = dict(cur.assumptions_json or {})
     arv = a.get("arv_before_tax_drag") or cur.arv_estimate
+    if a.get("ai_arv_cap") and arv and float(a["ai_arv_cap"]) < float(arv):
+        # engine/ai_batch.py job B: the kept comps support a lower value (confident audit): never priced above it
+        a.setdefault("ai_arv_capped_from", arv)
+        arv = float(a["ai_arv_cap"])
     cfg = dict(settings().deal)
     debt = known_debt(prop)
     g = a.get("outlier_guard") or {}

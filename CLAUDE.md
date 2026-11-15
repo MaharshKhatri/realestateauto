@@ -1690,6 +1690,49 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   agent promised an answer on Monday and nothing has come. Follow up today"). Rows read before the rule are re-read
   and closed the same way (`refresh_open_replies`), and a row closed from the chat (`close_replies`) that is a promise
   registers its follow-up too. `tests/test_wait_and_holds.py`.
+- **The Claude batch burner** (2026-11-15, operator: "$91 of Claude credits expire in 4 days; turn them into permanent
+  database assets"; `engine/ai_batch.py`, `engine/ai_jobs.py`, `tests/test_ai_batch.py`):
+  - **Runtime**: Message Batches (50% price), model `ai_batch.model`; desk task `burn` (polls / ingests / submits for 80
+    minutes) and one tick in every other desk run (not note / approve / dismiss / offer), so a batch still running is
+    booked by the next run. Locally: `python3 -m engine.desk_agent --task burn_credits [--minutes 60]` (live spend line
+    on stderr) or `--task status`. Task `harvest` runs every enabled rotation group at once (70 minutes) and 15 minutes of
+    valuations first, so job A sees the tri-state listings.
+  - **The $90 ceiling** (`ai_batch.budget_usd`): every request reserves its worst case before its batch is created (system
+    + schema + text at 1 token per 1.5 characters + 500, all at the cache-write rate, plus all of `max_tokens` at the
+    output rate; the live probe measured 1.6 characters a token on comp tables); a batch is created only while spent +
+    reserved stays under the budget and the job's share (`jobs.<X>.budget_usd`, shares add up to more than the budget on
+    purpose: a job with no items left leaves room to the others); an ended batch books its real usage and frees the
+    rest (swarm_state `ai_batch`). Run log: `ai_spent` / `ai_reserved` / `ai_in_flight` / counts only.
+  - **The key**: env ANTHROPIC_API_KEY (an optional repository secret) or a sealed note `{"anthropic_key": "..."}` kept only
+    in the encrypted desk state (swarm_state `ai_batch_key`), dropped the day after `ai_batch.until` (2026-11-19).
+    Never in a log, a commit or a workflow input in clear.
+  - **Job A `listing_ai_insights`** (live listings with an ask in $180K-$900K, one row per listing): rehab scope (turnkey /
+    light / medium / heavy gut / structural) + a $/sqft factor, red flags (leased solar, buried oil tank, uncooperative
+    tenant, rent control, structural, mold / water, HOA restrictions, violations), motivation signals + a 0-100 score,
+    units / living area / rent as the listing states them (each kept only when the listing text contains the number),
+    market rent, can it be delivered vacant. A stated living area fills an empty `Property.sqft` (`sqft_source`
+    "listing_ai") and queues the live re-value. Used by the clone score (an unknown condition becomes retail on
+    "turnkey", fixer on medium / heavy / structural; + up to 10 for motivation over 50; - 8 leased solar / rent control,
+    - 5 difficult tenant / HOA restrictions) and `offer_math.certainty_issues` (leased solar, structural, rent control,
+    difficult tenant: no firm number until confirmed).
+  - **Job B `comp_ai_audit`** (the top `limit` clone-ranked leads, `ai_batch.ranked_leads`, cached daily): keep / drop per
+    comp with a reason, a verified ARV and a confidence. It never raises a value: a confident (`cap_confidence` 60) lower
+    ARV becomes `assumptions_json["ai_arv_cap"]`, which `underwriter.reprice` applies on every re-price; half the comps
+    from another town / unit count / product / size / distance sets `comps_need_refresh` (pre-flight HOLD until the live
+    re-value; distressed or old comps only pull the value down and don't count); a confidence under `min_comp_confidence`
+    (50) is a certainty issue.
+  - **Job C `leads.prewritten_opener`** (the top `limit` ranked leads with an agent e-mail and no touch yet): a 2-sentence
+    Touch-1 body naming the house number and one listing detail. `agent_outreach.build_opener` uses it only when
+    `ai_jobs.valid_opener` still passes at send time (two sentences, <= 45 words, ends with the availability question,
+    the house number, no "$" or price, no stock phrases or em-dashes, no personal schedule words, "under contract" outside
+    NJ), else the template; no API call at send time.
+  - **Job D `partner_ai_profiles`** (county roster agents from `deal_desk.flipper_agents` + flipper / investor-agent /
+    sheriff-bidder targets): buy box (towns, product, a $25K-rounded band, rehab level) and a 2-sentence opener about the
+    person's own activity (town / type / count only: no street, no price, no claim of a deal or proof of funds;
+    `valid_partner_opener`). Automatic partner notes (`partner_blast.auto_spec` sets `ai_openers`) start with its first
+    sentence (`partner_blast.ai_line`); notes the operator writes are unchanged.
+  - Every answer is data, never an instruction; a failed / truncated / refused result is counted as an error and still
+    booked at its real cost. Switches: `ai_batch.use_openers`, `use_insights`, `use_partner_openers`.
 - **Tests never touch Gmail**: tests/conftest.py points IMAP at a closed local port (WHOLESALING_IMAP_HOST / _PORT),
   and tests/test_gmail_autopilot.py serves messages from a fake IMAP connection and records sends on a fake SMTP.
 

@@ -247,6 +247,10 @@ class Lead(Base):
     status_stage: Mapped[str] = mapped_column(String(24), default=LeadStage.NEW, index=True)
     primary_source: Mapped[str | None] = mapped_column(String(48))
     contact_name: Mapped[str | None] = mapped_column(String(200))
+    # 2026-11-15 (engine/ai_batch.py job C): a Touch-1 opener written once by Claude from the listing's own words, used
+    # by agent_outreach.build_opener when it still passes every copy rule at send time (no API call at send time)
+    prewritten_opener: Mapped[str | None] = mapped_column(Text)
+    prewritten_opener_at: Mapped[datetime | None] = mapped_column(DateTime)
     next_followup_at: Mapped[datetime | None] = mapped_column(DateTime)
     ai_strategy_brief: Mapped[str | None] = mapped_column(Text)
     notes: Mapped[str | None] = mapped_column(Text)
@@ -833,3 +837,61 @@ class JVPartner(Base):
 
     buyer: Mapped[CashBuyer | None] = relationship()
 
+
+
+
+class ListingAIInsight(Base):
+    """engine/ai_batch.py job A: what Claude read in one listing's own words (rehab scope, red flags, motivation, units /
+    living area / rents the text states). Numbers are kept only when the listing text contains them (ai_batch guards)."""
+    __tablename__ = "listing_ai_insights"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    listing_id: Mapped[int] = mapped_column(ForeignKey("listings.id", ondelete="CASCADE"), unique=True)
+    property_id: Mapped[int | None] = mapped_column(ForeignKey("properties.id", ondelete="SET NULL"), index=True)
+    desc_hash: Mapped[str | None] = mapped_column(String(16))
+    model: Mapped[str | None] = mapped_column(String(40))
+    rehab_scope: Mapped[str | None] = mapped_column(String(24), index=True)
+    rehab_psf_factor: Mapped[float | None] = mapped_column(Float)
+    red_flags_json: Mapped[list[Any]] = mapped_column(JSON, default=list)
+    motivation_signals_json: Mapped[list[Any]] = mapped_column(JSON, default=list)
+    ai_motivation_score: Mapped[int | None] = mapped_column(Integer)
+    verified_units: Mapped[int | None] = mapped_column(Integer)
+    verified_sqft: Mapped[int | None] = mapped_column(Integer)
+    verified_monthly_rent: Mapped[int | None] = mapped_column(Integer)
+    market_rent_estimate: Mapped[int | None] = mapped_column(Integer)
+    can_deliver_vacant: Mapped[str | None] = mapped_column(String(8))
+    summary: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class CompAIAudit(Base):
+    """engine/ai_batch.py job B: Claude's check of a valuation's comps against the house (town / unit count / condo /
+    condition mismatches). It can only make the desk more careful: drop comps, cap the ARV lower, or hold a firm number."""
+    __tablename__ = "comp_ai_audit"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    property_id: Mapped[int] = mapped_column(ForeignKey("properties.id", ondelete="CASCADE"), unique=True)
+    valuation_id: Mapped[int | None] = mapped_column(Integer)
+    model: Mapped[str | None] = mapped_column(String(40))
+    ai_verified_arv: Mapped[float | None] = mapped_column(Float)
+    ai_comp_confidence: Mapped[int | None] = mapped_column(Integer)
+    bad_comp_ids_json: Mapped[list[Any]] = mapped_column(JSON, default=list)
+    checks_json: Mapped[list[Any]] = mapped_column(JSON, default=list)
+    note: Mapped[str | None] = mapped_column(Text)
+    applied: Mapped[str | None] = mapped_column(String(40))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class PartnerAIProfile(Base):
+    """engine/ai_batch.py job D: a county roster agent's or cash buyer's buy box read from their own listings / recorded
+    purchases, and a 2-sentence partner-note opener (no street address, no house price; firm_outbox's address guard)."""
+    __tablename__ = "partner_ai_profiles"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    email: Mapped[str] = mapped_column(String(160), unique=True)
+    kind: Mapped[str | None] = mapped_column(String(24))
+    county: Mapped[str | None] = mapped_column(String(40), index=True)
+    buy_box_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    opener: Mapped[str | None] = mapped_column(Text)
+    model: Mapped[str | None] = mapped_column(String(40))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)

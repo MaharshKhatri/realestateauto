@@ -604,6 +604,28 @@ partner_auto:
   house_gap_days: 7
   live_days: 21                    # a live offer: our number on the table and the agent in touch inside 21 days
 
+ai_batch:
+  # engine/ai_batch.py + engine/ai_jobs.py (2026-11-15, the operator: "$91 of Claude credits expire in 4 days; turn them
+  # into permanent database assets"). Message Batches (50% price); spent + reserved never passes budget_usd (every
+  # request reserves its worst case first). The key: env ANTHROPIC_API_KEY or a sealed note {"anthropic_key": ...};
+  # dropped the day after `until`. What the jobs wrote stays in wholesaling.db and is used at no cost afterwards.
+  enabled: true
+  model: claude-opus-5-5
+  budget_usd: 90
+  until: "2026-11-19"
+  max_in_flight: 8
+  use_openers: true                # agent_outreach.build_opener uses a stored opener that passes the copy rules today
+  use_insights: true               # clone score points / red flags and the certainty checks read job A
+  use_partner_openers: true        # automatic partner notes start with job D's line about the recipient's own activity
+  min_comp_confidence: 50          # a job B confidence under this is a certainty issue (no firm number)
+  jobs:
+    # the shares add up to more than budget_usd on purpose: a job that runs out of items leaves its share to the others,
+    # and budget_usd stops everything (live probe 2026-11-15, batch price: A ~$0.005, B ~$0.02, C ~$0.004, D ~$0.005)
+    A: {budget_usd: 40, max_tokens: 1500, effort: low, chunk: 400, price_band: [180000, 900000]}
+    B: {budget_usd: 40, max_tokens: 4500, effort: medium, chunk: 200, limit: 2500, cap_confidence: 60}
+    C: {budget_usd: 15, max_tokens: 1200, effort: low, chunk: 400, limit: 2000}
+    D: {budget_usd: 12, max_tokens: 1500, effort: low, chunk: 300}
+
 deal_locks:
   # engine/deal_locks.py (operator 2026-11-14): a lead with an offer on record (offer_amount, an offer stage or an offer
   # logged to its agent) is a live negotiation: nothing goes to it by itself; the reply waits with its draft and the

@@ -558,6 +558,8 @@ def apply_note(blob: str, desk_key: str, *, now: datetime | None = None, smtp_fa
     - "uncount_bounce": "<e-mail>" or a list (no "lead"): a soft failure (dead server, full inbox) logged before
       2026-11-14 leaves the cold-mail bounce count; the address stays off every list (cold_guard.unlog_bounce);
     - "vip_agent": "<e-mail>" (+ "remove"): a VIP pocket-listing agent (engine/vip_agents.py);
+    - "anthropic_key": "<key>" (no "lead"): the Claude API key for the batch burner (engine/ai_batch.py), stored only
+      in the encrypted desk state;
     - "daniels_law" + "done" (no "lead"): the operator looked at that Daniel's Law request; "suppress_address" /
       "suppress_phone": a home address / phone the request named that the parser missed (source daniels_law);
     - "prospect" (no "lead"): a flipper's public business contacts / pitch stage for the Deal Desk pipeline
@@ -577,6 +579,17 @@ def apply_note(blob: str, desk_key: str, *, now: datetime | None = None, smtp_fa
     for item in [i for i in items if isinstance(i, dict) and isinstance(i.get("operator"), dict)]:
         try:
             set_operator(item["operator"])
+            done += 1
+        except Exception as exc:                   # noqa: BLE001 - reported by name only
+            errors.append(type(exc).__name__)
+        items = [i for i in items if i is not item]
+    for item in [i for i in items if isinstance(i, dict) and "anthropic_key" in i and not i.get("lead")]:
+        # {"anthropic_key": "sk-ant-..."} (2026-11-15, the credit burner): kept only in the desk's encrypted state and
+        # dropped the day after ai_batch.until; "" removes it. Never echoed: the run log says note_done only.
+        try:
+            from engine import ai_batch
+            with session_scope() as s:
+                ai_batch.set_key(s, str(item.get("anthropic_key") or ""))
             done += 1
         except Exception as exc:                   # noqa: BLE001 - reported by name only
             errors.append(type(exc).__name__)
@@ -1081,6 +1094,33 @@ def _work(task: str, *, approve_id: int | None, now: datetime | None, smtp_facto
         r = run_agent("value_new_listings", cap=600, max_minutes=55 if night else 30)
         m = (r.metrics_json or {}) if r is not None else {}
         out.update(new_valued=int(m.get("valued") or 0), unvalued_left=int(m.get("left_for_next_run") or 0))
+    if task == "harvest":
+        # The full tri-state harvest at once (2026-11-15, before the credit burner): every enabled expansion group (NJ
+        # outer counties, Lehigh Valley + PA suburbs, Westchester / Hudson Valley / Long Island) inside 70 minutes,
+        # then 20 minutes of valuations. Realtor.com stays throttled and a refusal stops it (homeharvest_provider).
+        from swarm.orchestrator import run_agent
+        try:
+            h = run_agent("stale_listings", rotation_only=True, rotation_groups=10, rotation_minutes=70)
+            hm = (h.metrics_json or {}) if h is not None else {}
+            out.update(rotation_zips=int(hm.get("rotation_zips_harvested") or 0),
+                       rotation_done=int(hm.get("rotation_groups_done") or 0))
+        except Exception as exc:                   # noqa: BLE001 - reported by name only (public log)
+            out["rotation_error"] = type(exc).__name__
+        try:
+            r = run_agent("value_new_listings", cap=600, max_minutes=15)
+            m = (r.metrics_json or {}) if r is not None else {}
+            out.update(new_valued=int(m.get("valued") or 0), unvalued_left=int(m.get("left_for_next_run") or 0))
+        except Exception as exc:                   # noqa: BLE001
+            out["value_error"] = type(exc).__name__
+    if task == "burn":
+        # The Claude batch burner (engine/ai_batch.py): polls, ingests and submits for up to 80 minutes at night and 15
+        # in the day (the inbox waits while one run holds the desk); every other desk run also ticks it once (below),
+        # so batches still running when this ends are booked by the next runs.
+        try:
+            from engine import ai_batch
+            out.update(ai_batch.burn(minutes=80 if (t.hour >= 21 or t.hour < 7) else 15, poll_seconds=60))
+        except Exception as exc:                   # noqa: BLE001 - reported by name only (public log)
+            out["ai_error"] = type(exc).__name__
     if task == "audit":
         # The forensic audit (engine/ceo_audit.py): the report names streets and agents, so it goes to the operator's
         # own inbox ("[njw-audit] ..."); the public log gets counts only.
@@ -1222,6 +1262,15 @@ def _work(task: str, *, approve_id: int | None, now: datetime | None, smtp_facto
         from engine import swarm_firm
         with session_scope() as s:
             out.update(swarm_firm.flat(swarm_firm.status(s, t.replace(tzinfo=None))))
+    if task not in ("burn", "note", "approve", "dismiss", "offer"):
+        # one burner tick after the inbox and the sends (engine/ai_batch.py): book ended batches, send new ones
+        try:
+            from engine import ai_batch
+            with session_scope() as s:
+                if not ai_batch.enabled(s):
+                    out.update(ai_batch.tick(s))
+        except Exception as exc:                   # noqa: BLE001 - the burner never stops the desk
+            out["ai_error"] = type(exc).__name__
     if gcal_sync.configured():
         try:
             with session_scope() as s:

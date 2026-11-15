@@ -69,6 +69,20 @@ def _town(p: Property) -> str:
     return (p.city or re.sub(r"(?i)\s+(city|twp|township|boro|borough|town)$", "", p.municipality or "")).strip().title()
 
 
+# red flags that cost an investor the deal (not the repair items a fixer buyer wants: oil tank, mold, structure)
+AI_PENALTIES = {"leased_solar": 8.0, "rent_control_locked": 8.0, "uncooperative_tenant": 5.0, "hoa_restrictions": 5.0}
+
+
+def _insight(session: Session, lead: Lead) -> Any:
+    if not (settings().get("ai_batch") or {}).get("use_insights", True):
+        return None
+    try:
+        from engine.ai_jobs import insight_for
+        return insight_for(session, lead)
+    except Exception:                                      # noqa: BLE001 - no insight: the plain score
+        return None
+
+
 def score(session: Session, lead: Lead, *, floor: float | None = None) -> CloneScore:
     from engine import listing_facts
     from engine import offer_math as om
@@ -88,6 +102,11 @@ def score(session: Session, lead: Lead, *, floor: float | None = None) -> CloneS
         return out
     text = om.listing_text(session, lead) or ""
     cond = om.condition(session, lead)
+    ins = _insight(session, lead)
+    if ins is not None and cond == "unknown":
+        # the listing's words read by Claude once (engine/ai_batch.py job A) settle a condition the keywords missed
+        cond = {"turnkey": "retail", "medium_rehab": "fixer", "heavy_gut": "fixer",
+                "structural_teardown": "fixer"}.get(str(ins.rehab_scope or ""), cond)
     facts_parsed = listing_facts.parsed(lst) if lst is not None else {}
     # the listing's own "2-family" / "triplex" counts too (engine/listing_facts.py); the property record isn't changed
     units = max(int(p.dwellings or 1), int(facts_parsed.get("units") or 1))
@@ -131,6 +150,13 @@ def score(session: Session, lead: Lead, *, floor: float | None = None) -> CloneS
         parts[f"investor town ({_town(p)})"] = w["town"]
     if (v.assumptions_json or {}).get("sqft_source") == "record":
         parts["living area on record"] = w["sqft"]
+    if ins is not None:
+        m = int(ins.ai_motivation_score or 0)
+        if m > 50:
+            parts[f"seller motivation {m}/100 (AI read)"] = round(float(w.get("ai_motivation", 10)) * (m - 50) / 50, 1)
+        for flag, pts in AI_PENALTIES.items():
+            if flag in (ins.red_flags_json or []):
+                parts[f"{flag.replace('_', ' ')} (AI read)"] = -float(w.get(f"ai_{flag}", pts))
     out.parts = {k: round(float(x), 1) for k, x in parts.items()}
     out.score = round(sum(out.parts.values()), 1)
     from core.states import property_state

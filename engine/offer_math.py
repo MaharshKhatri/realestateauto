@@ -200,12 +200,42 @@ def certainty_issues(lead: Any, session: Any = None, today: date | None = None) 
         out.append("comps have a different unit count: confirm the units and the rent roll")
     if any("condo / townhouse unit valued" in i for i in pf.issues):
         out.append("condo unit without same-size unit sales: get those and the HOA first")
+    audit = a.get("ai_comp_audit") or {}
+    if audit and int(audit.get("confidence") or 0) < int(_ai_cfg().get("min_comp_confidence", 50)):
+        out.append("an audit of the comparable sales found them a poor match for this house: confirm the comps first")
+    out.extend(_ai_flag_issues(session, lead))
     track = str(lead.frfpa_track or a.get("frfpa_track") or "")
     if (a.get("frfpa_applies") or track in ("OWNER_OCCUPIED", "ESTATE_UNKNOWN_OCCUPANCY")) and \
             not lead.occupancy_confirmed_at:
         out.append("possible owner-occupied foreclosure: confirm who lives there before any price (FRFPA)")
     seen: set[str] = set()
     return [x for x in out if not (x in seen or seen.add(x))]
+
+
+def _ai_cfg() -> dict[str, Any]:
+    from core.config import settings
+    return dict(settings().get("ai_batch") or {})
+
+
+AI_FLAG_WORDS = {"leased_solar": "the listing mentions leased solar panels: confirm the lease terms before a price",
+                 "structural_foundation": "the listing mentions structural or foundation problems: get the condition "
+                                          "first",
+                 "rent_control_locked": "the listing mentions rent control: confirm the rents and the rules first",
+                 "uncooperative_tenant": "the listing points to a difficult tenant situation: confirm occupancy and "
+                                         "access first"}
+
+
+def _ai_flag_issues(session: Any, lead: Any) -> list[str]:
+    """Red flags Claude read in the listing (engine/ai_batch.py job A) that make a firm number unsafe until confirmed."""
+    if session is None or not _ai_cfg().get("use_insights", True):
+        return []
+    try:
+        from engine.ai_jobs import insight_for
+        ins = insight_for(session, lead)
+    except Exception:                                      # noqa: BLE001 - no insight table / no listing
+        return []
+    flags = set((ins.red_flags_json or []) if ins is not None else [])
+    return [AI_FLAG_WORDS[f] for f in AI_FLAG_WORDS if f in flags]
 
 
 def firm_offer(lead: Any, session: Any = None, *, today: date | None = None,
