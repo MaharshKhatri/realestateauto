@@ -479,6 +479,8 @@ def test_the_night_pricing_run_values_the_new_listings(db, monkeypatch, tmp_path
     # 2026-11-15 tri-state: the night run harvests the next expansion group first, then values for 55 minutes
     assert calls[0] == ("stale_listings", {"rotation_only": True, "rotation_groups": 1, "rotation_minutes": 15})
     assert calls[1] == ("value_new_listings", {"cap": 600, "max_minutes": 55})
+    # 1,300 still unvalued at night: desk.yml sees the marker and starts another value run (until 3:45 AM)
+    assert night["value_more"] == 1 and (tmp_path / "data" / "cloud" / "value_more").exists()
     cd._work("value", now=datetime(2026, 11, 5, 13, 0, tzinfo=et), **kw)
     assert calls[2][0] == "value_new_listings" and calls[2][1]["max_minutes"] == 30   # no harvest in the day
 

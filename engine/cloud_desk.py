@@ -1123,8 +1123,9 @@ def _work(task: str, *, approve_id: int | None, now: datetime | None, smtp_facto
         m = (r.metrics_json or {}) if r is not None else {}
         out.update(new_valued=int(m.get("valued") or 0), unvalued_left=int(m.get("left_for_next_run") or 0))
         if night and out["unvalued_left"] >= VALUE_MORE_MIN_LEFT and out["new_valued"] > 0:
-            STATE_DIR.mkdir(parents=True, exist_ok=True)
-            VALUE_MORE.write_text("1")
+            marker = root / VALUE_MORE.relative_to(ROOT)
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text("1")
             out["value_more"] = 1
     if task == "harvest":
         # The full tri-state harvest at once (2026-11-15, before the credit burner): every enabled expansion group (NJ

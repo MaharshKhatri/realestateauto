@@ -18,6 +18,8 @@ data/backups/
 *.restoring
 # Encrypted DB snapshots (`manage.py db-sync --pack`, AES-256-GCM) travel as a private file download while this
 # repository is public. Commit one only after the repository is private, deliberately: git add -f data/snapshots/
+# the cloud desk's runtime files (encrypted state, the night value-run marker)
+data/cloud/
 data/snapshots/
 config/settings.local.yaml
 # Google Calendar OAuth client + the operator's token (engine/gcal_sync.py)
