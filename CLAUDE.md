@@ -1142,7 +1142,10 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     "✅ DONE <time>: <what happened>" and no reminder; one that was only rescheduled (a new call slot, a moved
     call-back) becomes "⏩ … (moved to 5:15 PM)", never ✅; handled ones later in the week are removed as before;
   - events Claude made by hand with the Calendar connector are marked the same way (✅ + colorId 8) when the operator
-    says they're done.
+    says they're done;
+  - (operator 2026-11-15) events Claude makes with the Calendar connector go on the operator's school calendar only
+    and invite **no one**: never the operator's business Gmail as a guest (the operator reads one calendar); edits to
+    those events use notificationLevel NONE. Agent phones the operator gives go in the event's title and PHONE line.
 - **Rows follow the day**: block events re-read every row on every sync (`call_sheet.refreshed`): "DONE 11:00
     (voicemail): skip" once reported in the chat, "THEY E-MAILED BACK: read it in Gmail first" when an agent wrote back,
     the current firm words, or "SKIP TODAY". Codes stay frozen.
