@@ -61,6 +61,74 @@ def reload() -> None:
     calibration.cache_clear()
 
 
+# -- tri-state (2026-11-15): one cost profile per state ------------------------------------------------------------
+def _key(value: Any) -> str:
+    return " ".join(str(value or "").lower().replace(" city", "").replace(" township", "").replace(" twp", "")
+                    .replace(" borough", "").replace(" boro", "").split())
+
+
+def costs_for(state: str | None = None, *, city: str | None = None, county: str | None = None) -> dict[str, Any]:
+    """The cost profile for a house: New Jersey = costs() itself; PA / NY = the NJ defaults with the state's
+    `states:` block laid over them, the local transfer-tax rate resolved for the city / county, and `state_code` set.
+    A fresh dict each call (cheap), so a test that patches costs() still flows through."""
+    from core.states import normalize
+    st = normalize(state) or "NJ"
+    base = costs()
+    block = (base.get("states") or {}).get(st)
+    if st == "NJ" or not block:
+        return base
+    cfg = {k: (dict(v) if isinstance(v, dict) else v) for k, v in base.items()}
+    cfg["end_buyer"] = {**base["end_buyer"], **(block.get("end_buyer") or {})}
+    tax_by_county = block.get("tax_rate_by_county") or {}
+    if county and _key(county) in tax_by_county:
+        cfg["end_buyer"]["default_effective_tax_rate"] = float(tax_by_county[_key(county)])
+    tt = dict(block.get("transfer_tax") or {})
+    local = float(tt.get("local_default_pct", 0.0))
+    by_city, by_county = tt.get("local_by_city") or {}, tt.get("local_by_county") or {}
+    if county and _key(county) in by_county:
+        local = float(by_county[_key(county)])
+    if city and _key(city) in by_city:
+        local = float(by_city[_key(city)])
+    tt["local_pct"] = local
+    cfg["transfer_tax"] = tt
+    cfg["state_code"] = st
+    cfg["alpha_default"] = float(block.get("alpha_default", base["alpha"]["baseline"]))
+    return cfg
+
+
+def state_of(cfg: dict[str, Any] | None) -> str:
+    return str((cfg or {}).get("state_code") or "NJ")
+
+
+@dataclass
+class TransferTax:
+    seller: float           # paid by the seller of `price` (the end buyer when they resell)
+    buyer: float            # paid by the buyer of `price` (the end buyer when they acquire)
+    label: str
+
+
+def transfer_tax(price: float, cfg: dict[str, Any] | None = None) -> TransferTax:
+    """Transfer taxes on a sale at `price` in the profile's state.
+
+    NJ: the seller's Realty Transfer Fee + graduated fee (N.J.S.A. 46:15-7; P.L.2025, c.69); the buyer pays none.
+    PA: (state 1% + local) x price, split by `seller_share` (customary 50/50).
+    NY: the seller pays state 0.4% + any city tax (Yonkers / Mount Vernon 1.5%, Peekskill 1%); the buyer pays the 1%
+        mansion tax at $1M and up."""
+    cfg = cfg or costs()
+    tt = cfg.get("transfer_tax")
+    if not tt:
+        return TransferTax(round(realty_transfer_fee(price, cfg) + graduated_percent_fee(price, cfg), 2), 0.0,
+                           "NJ Realty Transfer Fee")
+    rate = float(tt.get("state_pct", 0.0)) + float(tt.get("local_pct", 0.0))
+    seller_share = float(tt.get("seller_share", 1.0))
+    total = price * rate
+    buyer = total * (1 - seller_share)
+    if tt.get("model") == "ny" and price >= float(tt.get("mansion_threshold", 1_000_000)):
+        buyer += price * float(tt.get("mansion_pct", 0.01))
+    label = f"{state_of(cfg)} transfer tax {rate:.3%}".replace(".000%", "%")
+    return TransferTax(round(total * seller_share, 2), round(buyer, 2), label)
+
+
 def pricing_model(cfg: dict[str, Any] | None = None) -> str:
     """'quant' (default) or 'fixed_pct' (the classic 70% / 75% rule) — settings.yaml deal.pricing_model."""
     model = str((cfg or settings().deal).get("pricing_model", "quant")).lower()
@@ -106,10 +174,12 @@ class ResaleCosts:
     seller_closing: float
     rtf: float
     graduated_fee: float
+    transfer_tax: float = 0.0       # PA / NY: the reseller's share of the state + local transfer tax (NJ: rtf above)
+    state: str = "NJ"
 
     @property
     def total(self) -> float:
-        return round(self.commission + self.seller_closing + self.rtf + self.graduated_fee, 2)
+        return round(self.commission + self.seller_closing + self.rtf + self.graduated_fee + self.transfer_tax, 2)
 
     @property
     def net(self) -> float:
@@ -123,8 +193,13 @@ def resale_costs(price: float, cfg: dict[str, Any] | None = None) -> ResaleCosts
     """What the end buyer nets when they resell at `price` (commission, seller closing, RTF, graduated fee)."""
     cfg = cfg or costs()
     eb = cfg["end_buyer"]
+    closing = round(price * float(eb["seller_closing_pct"]) + float(eb.get("seller_closing_fixed", 0.0)), 2)
+    if cfg.get("transfer_tax"):         # PA / NY
+        return ResaleCosts(price=round(price, 2), commission=round(price * float(eb["resale_commission_pct"]), 2),
+                           seller_closing=closing, rtf=0.0, graduated_fee=0.0,
+                           transfer_tax=transfer_tax(price, cfg).seller, state=state_of(cfg))
     return ResaleCosts(price=round(price, 2), commission=round(price * float(eb["resale_commission_pct"]), 2),
-                       seller_closing=round(price * float(eb["seller_closing_pct"]), 2),
+                       seller_closing=closing,
                        rtf=realty_transfer_fee(price, cfg), graduated_fee=graduated_percent_fee(price, cfg))
 
 
@@ -155,11 +230,17 @@ def _hold_inputs(arv: float, repairs: float, annual_taxes: float | None, cfg: di
     interest, points = float(eb["capital_cost_annual_pct"]) * months / 12, float(eb["capital_points_pct"])
     draw = float(eb.get("rehab_draw_factor", 1.0))
     rehab_total = repairs * (1 + float(eb["rehab_contingency_pct"]))
+    tt = cfg.get("transfer_tax") or {}
+    # PA: the buyer's customary share of the transfer tax on the purchase is a % of the price, so it joins the closing %
+    # (the NY mansion tax starts at $1M, above the harvest's price cap; NJ: the seller pays the RTF)
+    buyer_tt = ((float(tt.get("state_pct", 0)) + float(tt.get("local_pct", 0))) * (1 - float(tt.get("seller_share", 1.0)))
+                if tt else 0.0)
     return {
         "months": months,
         "k": interest + points,                                   # capital cost per $ of purchase price
         "k_rehab": interest * draw + points,                      # per $ of rehab: interest only on the drawn share
-        "bc": float(eb["buyer_closing_pct"]),
+        "bc": float(eb["buyer_closing_pct"]) + buyer_tt,
+        "bc_fixed": float(eb.get("buyer_closing_fixed", 0.0)),    # NY: the buyer's attorney
         "rehab_total": rehab_total,
         "contingency": repairs * float(eb["rehab_contingency_pct"]),
         "taxes": taxes_annual * months / 12,
@@ -173,7 +254,7 @@ def buyer_economics(price: float, *, arv: float, repairs: float, annual_taxes: f
     cfg = cfg or costs()
     h = _hold_inputs(arv, repairs, annual_taxes, cfg)
     capital = price * h["k"] + h["rehab_total"] * h["k_rehab"]
-    closing = price * h["bc"]
+    closing = price * h["bc"] + h["bc_fixed"]
     investment = price + closing + h["rehab_total"] + h["taxes"] + h["carry"] + capital
     net = resale_costs(arv, cfg).net
     profit = net - investment
@@ -198,7 +279,7 @@ def solve_buyer_max(*, arv: float, repairs: float, annual_taxes: float | None = 
     floor_profit = float(eb["min_profit"] if min_profit is None else min_profit)
     h = _hold_inputs(arv, repairs, annual_taxes, cfg)
     g = 1 + h["bc"] + h["k"]
-    c = h["rehab_total"] * (1 + h["k_rehab"]) + h["taxes"] + h["carry"]
+    c = h["rehab_total"] * (1 + h["k_rehab"]) + h["taxes"] + h["carry"] + h["bc_fixed"]
     f = resale_costs(arv, cfg).net - c
     p_profit = (f - floor_profit) / g
     p_roi = (f - r * c) / (g * (1 + r))
@@ -227,6 +308,12 @@ def local_alpha(mun_code: str | None = None, county: str | None = None, cfg: dic
                 cal: dict[str, Any] | None = None) -> LocalAlpha:
     """alpha for a town: baseline + slope x (local q25 - statewide q25), nudged by demand density, clamped."""
     a = (cfg or costs())["alpha"]
+    if state_of(cfg) != "NJ":
+        # recorded-purchase calibration exists only for our NJ towns (MOD-IV + deed exports): the state's default
+        base = float((cfg or {}).get("alpha_default", a["baseline"]))
+        return LocalAlpha(base, "default", None, 0, None, None, None,
+                          [f"no recorded-purchase calibration in {state_of(cfg)} yet: the classic {base:.0%} all-in "
+                           "multiple"])
     cal = calibration() if cal is None else cal
     floor, ceiling, base, slope = (float(a["floor"]), float(a["ceiling"]), float(a["baseline"]), float(a["slope"]))
     state = cal.get("statewide") or {}
@@ -308,7 +395,7 @@ class QuantOffer:
             "buyer_max_solve": self.buyer_max_solve, "buyer_max_alpha": self.buyer_max_alpha, "binding": self.binding,
             "mao_walkaway": self.mao_walkaway, "mao_target": self.mao_target, "opening_offer": self.opening_offer,
             "fee_target": self.fee_target, "min_fee": self.min_fee, "buyer": self.buyer.to_json(),
-            "resale": self.resale.to_json(), "ask": self.ask,
+            "resale": self.resale.to_json(), "ask": self.ask, "state": self.resale.state,
             "list_to_target": round(self.mao_target / self.ask, 3) if self.ask else None,
             "list_to_walkaway": round(self.mao_walkaway / self.ask, 3) if self.ask else None, "notes": self.notes,
         }
@@ -317,8 +404,9 @@ class QuantOffer:
 def quant_offer(*, arv: float, repairs: float, annual_taxes: float | None = None, ask: float | None = None,
                 mun_code: str | None = None, county: str | None = None, frfpa_floor: float | None = None,
                 min_roi: float | None = None, min_profit: float | None = None, target_roi: float | None = None,
-                anchor_discount: float | None = None, cfg: dict[str, Any] | None = None) -> QuantOffer:
-    cfg = cfg or costs()
+                anchor_discount: float | None = None, cfg: dict[str, Any] | None = None, state: str | None = None,
+                city: str | None = None) -> QuantOffer:
+    cfg = cfg or costs_for(state, city=city, county=county)
     eb, fees = cfg["end_buyer"], cfg["fees"]
     la = local_alpha(mun_code, county, cfg)
     p_solve, binding = solve_buyer_max(arv=arv, repairs=repairs, annual_taxes=annual_taxes, min_roi=min_roi,
@@ -353,7 +441,12 @@ def quant_offer(*, arv: float, repairs: float, annual_taxes: float | None = None
                  f"{econ.profit:,.0f} ({econ.roi:.0%} on {econ.total_investment:,.0f} invested) after {h['rehab_total']:,.0f} "
                  f"rehab incl. contingency, {h['taxes']:,.0f} taxes and {h['carry']:,.0f} carry for {h['months']} months, "
                  f"{econ.capital_cost:,.0f} cost of capital and {resale_costs(arv, cfg).total:,.0f} to resell "
-                 f"(commission, transfer fee)")
+                 f"(commission, transfer {'fee' if state_of(cfg) == 'NJ' else 'tax'})")
+    if state_of(cfg) != "NJ":
+        tt = cfg.get("transfer_tax") or {}
+        notes.append(f"{state_of(cfg)} costs: transfer tax {float(tt.get('state_pct', 0)) + float(tt.get('local_pct', 0)):.3%} "
+                     f"({float(tt.get('seller_share', 1.0)):.0%} seller / {1 - float(tt.get('seller_share', 1.0)):.0%} "
+                     f"buyer), buyer closing {h['bc']:.1%} + {h['bc_fixed']:,.0f}, {h['months']}-month hold")
     if alpha_eff != la.alpha:
         notes.append(f"all-in multiple {alpha_eff:.0%} of ARV (local investors accept up to {la.alpha:.0%})")
     return QuantOffer(arv=round(arv, -2), repairs=round(repairs, -2), annual_taxes_used=round(h["taxes"] * 12 / h["months"]),

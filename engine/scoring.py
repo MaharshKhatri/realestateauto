@@ -282,7 +282,7 @@ def viability(prop: Property, weights: dict[str, Any], primary_source: str | Non
     tenure = years_owned(prop.last_sale_date)
     if tenure is not None and tenure < 3:
         score -= 15
-    if prop.parcel_id and "UNMATCHED" not in prop.parcel_id:
+    if prop.parcel_id and "UNMATCHED" not in prop.parcel_id and "-LISTING-" not in prop.parcel_id:
         score += 5
     prior = (weights.get("source_viability_prior") or {}).get(primary_source or "")
     if prior is not None:

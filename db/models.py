@@ -115,6 +115,9 @@ class Property(Base):
     street_address: Mapped[str | None] = mapped_column(String(160), index=True)
     city: Mapped[str | None] = mapped_column(String(64))
     zip_code: Mapped[str | None] = mapped_column(String(10), index=True)
+    # 2026-11-15 tri-state expansion: NJ / PA / NY (None = New Jersey, every record before the expansion); see
+    # core/states.py::property_state, which falls back to the ZIP
+    state_code: Mapped[str | None] = mapped_column(String(2), index=True)
     property_class: Mapped[str | None] = mapped_column(String(4), index=True)
     building_desc: Mapped[str | None] = mapped_column(String(40))
     dwellings: Mapped[int | None] = mapped_column(Integer)

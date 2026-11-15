@@ -194,6 +194,59 @@ def harvest_zips(session: Session, cfg: dict[str, Any] | None = None,
     return zips, notes
 
 
+ROTATION_KEY = "stale_rotation"              # swarm_state: index of the next expansion group to harvest
+
+
+def rotation_groups(cfg: dict[str, Any] | None = None) -> list[tuple[str, str, list[str]]]:
+    """(name, state, ZIPs) of every expansion group in `stale_listings.rotation.groups`, in config order."""
+    cfg = cfg if cfg is not None else stale_cfg()
+    groups = ((cfg.get("rotation") or {}).get("groups") or {})
+    out = []
+    for name, g in groups.items():
+        zips = list(dict.fromkeys(z for z in (_zip(v) for v in (g or {}).get("zips") or []) if z))
+        if zips:
+            out.append((str(name), str((g or {}).get("state") or "NJ").upper(), zips))
+    return out
+
+
+def rotation_plan(session: Session, cfg: dict[str, Any] | None = None,
+                  skip: set[str] | None = None) -> list[tuple[str, str, list[str]]]:
+    """Today's expansion groups (2026-11-15 tri-state): `groups_per_run` of them starting at the swarm_state cursor,
+    each without the ZIPs already in the core list."""
+    cfg = cfg if cfg is not None else stale_cfg()
+    groups = rotation_groups(cfg)
+    if not groups:
+        return []
+    per_run = max(int((cfg.get("rotation") or {}).get("groups_per_run", 2)), 0)
+    st = session.get(SwarmState, ROTATION_KEY)
+    start = int(((st.value_json or {}) if st else {}).get("next", 0)) % len(groups)
+    picked = [groups[(start + k) % len(groups)] for k in range(min(per_run, len(groups)))]
+    skip = skip or set()
+    return [(n, state, [z for z in zips if z not in skip]) for n, state, zips in picked]
+
+
+def advance_rotation(session: Session, done: int, cfg: dict[str, Any] | None = None) -> int:
+    """Move the cursor past the groups harvested in full this run (a cut-off group is tried again next morning)."""
+    groups = rotation_groups(cfg)
+    if not groups or done <= 0:
+        return 0
+    st = session.get(SwarmState, ROTATION_KEY)
+    if st is None:
+        st = SwarmState(key=ROTATION_KEY, value_json={})
+        session.add(st)
+    nxt = (int((st.value_json or {}).get("next", 0)) + done) % len(groups)
+    st.value_json = {**(st.value_json or {}), "next": nxt, "at": _iso(utcnow())}
+    flag_modified(st, "value_json")
+    st.updated_at = utcnow()
+    return nxt
+
+
+def listing_state(row: dict) -> str:
+    """NJ / PA / NY for a harvested listing: the address's state code, else its ZIP."""
+    from core.states import normalize, state_for_zip
+    return normalize(row.get("state")) or state_for_zip(row.get("zip")) or "NJ"
+
+
 # -- provider refusals --------------------------------------------------------------------------------
 def _iso(dt: datetime) -> str:
     return dt.isoformat(timespec="seconds")
@@ -272,6 +325,9 @@ class StaleListingDistressAgent(BaseAgent):
 
         cfg = stale_cfg()
         zips, notes = harvest_zips(ctx.session, cfg, self.options.get("zips"))
+        if self.options.get("rotation_only"):
+            # the night valuation run (engine/cloud_desk.py task `value`) harvests the next expansion group only
+            zips, notes = [], []
         for n in notes:
             ctx.note(n)
         min_dom = int(cfg.get("min_days_on_market", 60))
@@ -288,7 +344,29 @@ class StaleListingDistressAgent(BaseAgent):
             return
         gis = NJGISClient()
         harvested: list[str] = []
+        plan = [] if self.options.get("zips") else rotation_plan(ctx.session, cfg, set(zips))
+        if self.options.get("rotation_groups") is not None:
+            plan = plan[:max(int(self.options["rotation_groups"]), 0)]
+        group_of: dict[str, str] = {}
+        for gname, _gstate, gzips in plan:
+            for z in gzips:
+                group_of.setdefault(z, gname)
+        rot_minutes = float(self.options.get("rotation_minutes") or (cfg.get("rotation") or {}).get("max_minutes", 25))
+        core_n = len(zips)
+        zips = zips + [z for z in group_of if z not in zips]
+        rot_deadline: datetime | None = None
+        if plan:
+            ctx.metrics["rotation_groups"] = [g for g, _, _ in plan]
+            ctx.metrics["rotation_zips_planned"] = len(zips) - core_n
+        done_zips: set[str] = set()
+        if core_n == 0 and plan:
+            rot_deadline = utcnow() + timedelta(minutes=rot_minutes)
         for i, zip_code in enumerate(zips):
+            if i == core_n and plan and rot_deadline is None:
+                rot_deadline = utcnow() + timedelta(minutes=rot_minutes)
+            if rot_deadline is not None and utcnow() > rot_deadline:
+                ctx.note(f"rotation: {len(zips) - i} expansion ZIPs left for the next run ({rot_minutes:.0f}-minute cap)")
+                break
             started = utcnow()
             try:
                 rows = hh.active_listings(zip_code)
@@ -331,7 +409,19 @@ class StaleListingDistressAgent(BaseAgent):
                 record_harvest(history, zip_code, started)
                 harvested.append(zip_code)
                 self._sweep(ctx, zip_code, missed_cutoff(history, zip_code, missed), missed)
+            done_zips.add(zip_code)
             ctx.metrics.setdefault("flagged_by_zip", {})[zip_code] = flagged
+            ctx.checkpoint()
+        if plan:
+            full = 0
+            for gname, _gstate, gzips in plan:
+                if all(z in done_zips for z in gzips):
+                    full += 1
+                else:
+                    break
+            nxt = advance_rotation(ctx.session, full, cfg)
+            ctx.metrics.update(rotation_groups_done=full, rotation_next=nxt,
+                               rotation_zips_harvested=len([z for z in harvested if z in group_of]))
             ctx.checkpoint()
         ctx.metrics["zips_harvested"] = len(harvested)
         ctx.metrics["njgis_http"] = gis.http.stats_summary()
@@ -385,7 +475,14 @@ class StaleListingDistressAgent(BaseAgent):
             distress_keywords=kws, description=row.get("description"), lat=row.get("lat"), lon=row.get("lon"),
             raw_json={"original_list_price": row.get("original_list_price"), "mls": row.get("mls"),
                       "estimated_value": row.get("estimated_value"),
-                      "lot_sqft": row.get("lot_sqft")})        # the listing's lot size (s13 teardown sheets)
+                      "lot_sqft": row.get("lot_sqft"),         # the listing's lot size (s13 teardown sheets)
+                      # 2026-11-15 tri-state: the latest tax bill and assessment in the payload (PA / NY have no
+                      # MOD-IV), the state and the county
+                      "tax": (row.get("raw") or {}).get("tax"),
+                      "assessed_value": (row.get("raw") or {}).get("assessed_value"),
+                      "state": listing_state(row),
+                      "last_sale_price": row.get("last_sale_price"), "last_sale_date": row.get("last_sale_date"),
+                      "county": ((((row.get("raw") or {}).get("location") or {}).get("county") or {}).get("name"))})
         ctx.records_processed += 1
 
     def _store_lead(self, ctx: AgentContext, gis: NJGISClient, row: dict, kws: list[str], min_dom: int) -> None:
@@ -393,6 +490,11 @@ class StaleListingDistressAgent(BaseAgent):
         county = (((raw.get("location") or {}).get("county") or {}).get("name") or "").title()
         street = row.get("address") or ""
         feature = None
+        state = listing_state(row)
+        if state != "NJ":
+            # PA / NY (2026-11-15): no NJGIN parcel exists; the listing is the record (its facts, coordinates, taxes)
+            self._store_lead_listing_only(ctx, row, kws, state, county, street)
+            return
         if county and street:
             mun = gis.resolve_municipality(county, row.get("city") or "")
             feature = gis.find_by_address(county, street, mun[1] if mun else None)
@@ -424,6 +526,40 @@ class StaleListingDistressAgent(BaseAgent):
             prop.sqft, prop.sqft_source = int(row["sqft"]), "listing"
         if created:
             ctx.bump("properties_created")
+        self._signal_and_lead(ctx, prop, row, kws)
+
+    def _store_lead_listing_only(self, ctx: AgentContext, row: dict, kws: list[str], state: str, county: str,
+                                 street: str) -> None:
+        """A Pennsylvania / New York listing: a listing-only property keyed on state + county + street + ZIP, with the
+        listing's own beds / baths / year / living area / coordinates and the payload's latest annual tax."""
+        key = re.sub(r"[^A-Z0-9]+", "-", normalize_street(street)).strip("-")
+        data: dict[str, Any] = {
+            "parcel_id": f"{state}-{(county or 'UNKNOWN').upper().replace(' ', '')}-LISTING-{key}-{row.get('zip')}"[:64],
+            "county": county or "Unknown", "street_address": street.upper(), "city": row.get("city"),
+            "municipality": (row.get("city") or "").upper() or None, "zip_code": row.get("zip"), "state_code": state}
+        for k in ("beds", "baths", "year_built", "lat", "lon"):
+            if row.get(k) is not None:
+                data[k] = row[k]
+        if (row.get("property_type") or "").lower() in ("multi_family", "duplex_triplex"):
+            from engine.listing_facts import units_stated
+            data["dwellings"] = units_stated(row.get("description")) or None
+        prop, created = upsert_property(ctx.session, data, source=SOURCE)
+        if row.get("sqft") and not prop.sqft:
+            prop.sqft, prop.sqft_source = int(row["sqft"]), "listing"
+        try:
+            tax = float((row.get("raw") or {}).get("tax") or 0)
+        except (TypeError, ValueError):
+            tax = 0.0
+        if 300 <= tax <= 80000 and not prop.annual_taxes:
+            prop.annual_taxes = tax
+            prop.raw_json = {**(prop.raw_json or {}), "annual_taxes_source": "listing"}
+        if created:
+            ctx.bump("properties_created")
+            ctx.bump(f"properties_created_{state.lower()}")
+        self._signal_and_lead(ctx, prop, row, kws)
+
+    def _signal_and_lead(self, ctx: AgentContext, prop: Property, row: dict, kws: list[str]) -> None:
+        raw = row.get("raw") or {}
         agent = next(iter(raw.get("advertisers") or []), {}) or {}
         listed = [p for p in (agent.get("phones") or []) if p and p.get("number")]
         phones = [p for p in listed if not is_fax_label(p.get("type"))]       # a fax line is never the number to call

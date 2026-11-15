@@ -2142,6 +2142,9 @@ def send_custom_reply(session: Session, lead_id: int, text: str, *, subject: str
         if price and dl.direct_buyer(session, lead_id) and not re.search(r"not assignable", body, re.I):
             # the money partner buys directly (no assignment): the line names the buyer on the contract
             foot.insert(0, dl.disclosure(session, lead_id, op["company"] or op["name"]))
+        elif price and not dl._assignable(session, lead_id) and not re.search(r"not assign", body, re.I):
+            # Pennsylvania (Act 52 of 2024): a direct purchase, never assigned
+            foot.insert(0, dl.disclosure(session, lead_id, op["company"] or op["name"]))
         elif price and not re.search(r"assign", body, re.I):
             # a priced reply written in the chat carries the same investor / may-assign line as the first offer's
             # Offer Summary (CFA: nothing hidden; the attached LOI says it too)

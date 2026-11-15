@@ -167,7 +167,8 @@ QUANT_DROPPED_FLAG_PREFIXES = ("repairs + fee exceed", "high NJ tax drag", "know
 
 def quant_overlay(om: OfferMath, *, arv: float, repairs: float, annual_taxes: float | None, debt: float | None,
                   ask: float | None, mun_code: str | None, county: str | None, cfg: dict[str, Any],
-                  min_roi: float | None = None, min_profit: float | None = None) -> tuple[OfferMath, dict[str, Any]]:
+                  min_roi: float | None = None, min_profit: float | None = None, state: str | None = None,
+                  city: str | None = None) -> tuple[OfferMath, dict[str, Any]]:
     """Replace the fixed-percentage numbers in `om` with the buyer-implied solve (engine/quant_pricing.py).
 
     mao_conservative becomes mao_target (buyer clears 16% and we keep the $15K-$25K fee), mao_aggressive becomes
@@ -177,7 +178,7 @@ def quant_overlay(om: OfferMath, *, arv: float, repairs: float, annual_taxes: fl
     """
     q = qp.quant_offer(arv=arv, repairs=repairs, annual_taxes=annual_taxes, ask=ask, mun_code=mun_code, county=county,
                        frfpa_floor=om.frfpa_floor, min_roi=min_roi, min_profit=min_profit,
-                       anchor_discount=float(cfg.get("anchor_discount_pct", 0.12)))
+                       anchor_discount=float(cfg.get("anchor_discount_pct", 0.12)), state=state, city=city)
     floor = om.frfpa_floor
     flags = [f for f in om.flags if not f.startswith(QUANT_DROPPED_FLAG_PREFIXES)]
     fee, mao_t, mao_w, anchor = q.fee_target, q.mao_target, q.mao_walkaway, q.opening_offer
@@ -207,7 +208,7 @@ def quant_overlay(om: OfferMath, *, arv: float, repairs: float, annual_taxes: fl
                  f"set by {qp.BINDING_LABELS.get(q.binding, q.binding)}; target ${mao_t:,.0f} keeps a ${fee:,.0f} fee, "
                  f"walk away at ${mao_w:,.0f}")
     if om.effective_tax_rate and om.effective_tax_rate > float(cfg.get("high_tax_drag_threshold", 0.025)):
-        flags.append(f"NJ taxes run {om.effective_tax_rate:.2%} of ARV: ${q.buyer.taxes_held:,.0f} of the buyer's "
+        flags.append(f"{q.resale.state} taxes run {om.effective_tax_rate:.2%} of ARV: ${q.buyer.taxes_held:,.0f} of the buyer's "
                      f"{q.buyer.holding_months}-month hold is taxes")
     om.arv, om.tax_drag_adjustment = round(arv, -3), 0.0
     om.assignment_fee, om.mao_conservative, om.mao_aggressive, om.anchor_offer = fee, mao_t, mao_w, anchor
@@ -223,8 +224,10 @@ def price_deal(prop: Property, *, arv: float, repairs: float, debt: float | None
     om = offer_math(arv=arv, repairs=repairs, annual_taxes=prop.annual_taxes, debt=debt, cfg=cfg, frfpa=frfpa, fmv=fmv)
     if qp.pricing_model(cfg) != "quant":
         return om, {"pricing_model": "fixed_pct"}
+    from core.states import property_state
     return quant_overlay(om, arv=arv, repairs=repairs, annual_taxes=prop.annual_taxes, debt=debt, ask=asking_price(prop),
-                         mun_code=prop.mun_code, county=prop.county, cfg=cfg)
+                         mun_code=prop.mun_code, county=prop.county, cfg=cfg, state=property_state(prop),
+                         city=prop.city or prop.municipality)
 
 
 def confidence(result: ValueResult, sqft_known: bool, min_comps: int) -> float:

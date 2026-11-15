@@ -133,7 +133,9 @@ def score(session: Session, lead: Lead, *, floor: float | None = None) -> CloneS
         parts["living area on record"] = w["sqft"]
     out.parts = {k: round(float(x), 1) for k, x in parts.items()}
     out.score = round(sum(out.parts.values()), 1)
+    from core.states import property_state
     out.facts = {"street": (p.street_address or "").title(), "town": _town(p), "county": (p.county or "").title(),
+                 "state": property_state(p),
                  "units": units, "ask": ask, "dom": dom, "cut": cut, "condition": cond, "rent_total": rents,
                  "offer": round(r * ask, -2) if r else None}
     floor = float(floor if floor is not None else c.get("min_offer_ratio", lo))
@@ -203,12 +205,26 @@ def _tiered(out: CloneScore, c: dict[str, Any], session: Session, lead: Lead, p:
     out.eligible = out.tier > 0
     if out.tier:
         out.parts[f"tier {out.tier}"] = 0.0
+        # global ranking across NJ / PA / NY (2026-11-15): the end buyer's profit spread joins the clone score, so a
+        # deal with more room for the flipper (and so for us) ranks first inside its tier
+        sw = float(c.get("spread_weight", 0) or 0)
+        q = (v.assumptions_json or {}).get("quant") or {}
+        profit = float(((q.get("buyer") or {}).get("profit")) or 0)
+        from engine import quant_pricing as qp
+        floor_p = float(qp.costs()["end_buyer"]["min_profit"])
+        if sw and profit > floor_p:
+            pts = round(min((profit - floor_p) / 10000 * sw, float(c.get("spread_max", 8))), 1)
+            if pts >= 0.5:
+                out.parts[f"flipper profit ${profit / 1000:,.0f}K"] = pts
+                out.score = round(out.score + pts, 1)
     return out
 
 
 def tier_counts(session: Session) -> dict[str, int]:
-    """How many listed leads qualify in each tier, and how many of them we've never e-mailed (counts only)."""
-    counts = {"tier1": 0, "tier2": 0, "tier3": 0, "tier1_new": 0, "tier2_new": 0, "tier3_new": 0}
+    """How many listed leads qualify in each tier, and how many of them we've never e-mailed (counts only), plus the
+    Tier 1-2 count per state (tri-state expansion: `t12_nj` / `t12_pa` / `t12_ny`)."""
+    counts = {"tier1": 0, "tier2": 0, "tier3": 0, "tier1_new": 0, "tier2_new": 0, "tier3_new": 0,
+              "t12_nj": 0, "t12_pa": 0, "t12_ny": 0}
     for lead in listed_leads(session):
         try:
             s = score(session, lead)
@@ -218,6 +234,9 @@ def tier_counts(session: Session) -> dict[str, int]:
             counts[f"tier{s.tier}"] += 1
             if not lead.last_contact_at:
                 counts[f"tier{s.tier}_new"] += 1
+            if s.tier <= 2:
+                key = f"t12_{str(s.facts.get('state') or 'NJ').lower()}"
+                counts[key] = counts.get(key, 0) + 1
     return counts
 
 
@@ -235,7 +254,8 @@ def eligible(session: Session, leads: list[Lead]) -> list[CloneScore]:
                 continue
             if s.eligible:
                 scored.append(s)
-        return sorted(scored, key=lambda s: (s.tier, -s.score, -(s.ratio or 0), s.lead_id))
+        ranked = sorted(scored, key=lambda s: (s.tier, -s.score, -(s.ratio or 0), s.lead_id))
+        return diversify(ranked, c, {ld.id: _agent_key(ld) for ld in leads})
     fb = float(c.get("fallback_ratio", c.get("min_offer_ratio", 0.75)))
     main_floor = float(c.get("min_offer_ratio", 0.75))
     main, spare = [], []
@@ -250,6 +270,45 @@ def eligible(session: Session, leads: list[Lead]) -> list[CloneScore]:
     main.sort(key=lambda s: (-s.score, -(s.ratio or 0), s.lead_id))
     spare.sort(key=lambda s: (-s.score, -(s.ratio or 0), s.lead_id))
     return main + (spare if len(main) < int(c.get("fallback_when", 15)) else [])
+
+
+def _agent_key(lead: Lead) -> str | None:
+    from db.models import ContactType
+    for c in lead.contacts:
+        if c.contact_type == ContactType.LISTING_AGENT and (c.email or c.name):
+            return (c.email or c.name or "").strip().lower()
+    return None
+
+
+def diversify(ranked: list[CloneScore], c: dict[str, Any] | None = None,
+              agent_of: dict[int, str | None] | None = None) -> list[CloneScore]:
+    """The diversity cap on the global ranking (2026-11-15 tri-state): inside the first `cap_slots` (the day's openers)
+    no county takes more than `county_cap_share` of them and no listing agent more than `agent_cap` listings; the
+    rest keep their order after the head (used only when nothing else is left). Off when `cap_slots` is 0."""
+    import math
+    from collections import Counter
+    c = c if c is not None else cfg()
+    slots = int(c.get("cap_slots", 0) or 0)
+    if not slots:
+        return ranked
+    cap_c = max(1, math.ceil(float(c.get("county_cap_share", 1.0)) * slots))
+    cap_a = int(c.get("agent_cap", 0) or 0)
+    agent_of = agent_of or {}
+    head: list[CloneScore] = []
+    rest: list[CloneScore] = []
+    per_c: Counter[tuple[str, str]] = Counter()
+    per_a: Counter[str] = Counter()
+    for s in ranked:
+        where = (str(s.facts.get("state") or "NJ"), str(s.facts.get("county") or "").lower())
+        agent = agent_of.get(s.lead_id)
+        if len(head) < slots and per_c[where] < cap_c and not (cap_a and agent and per_a[agent] >= cap_a):
+            head.append(s)
+            per_c[where] += 1
+            if agent:
+                per_a[agent] += 1
+        else:
+            rest.append(s)
+    return head + rest
 
 
 def listed_leads(session: Session) -> list[Lead]:

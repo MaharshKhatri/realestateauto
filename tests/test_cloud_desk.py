@@ -459,9 +459,11 @@ def test_the_night_pricing_run_values_the_new_listings(db, monkeypatch, tmp_path
     et = ZoneInfo("America/New_York")
     night = cd._work("value", now=datetime(2026, 11, 5, 5, 0, tzinfo=et), **kw)      # before 7 AM (no backup)
     assert night["new_valued"] == 250 and night["unvalued_left"] == 1300
-    assert calls[0] == ("value_new_listings", {"cap": 600, "max_minutes": 70})
+    # 2026-11-15 tri-state: the night run harvests the next expansion group first, then values for 55 minutes
+    assert calls[0] == ("stale_listings", {"rotation_only": True, "rotation_groups": 1, "rotation_minutes": 15})
+    assert calls[1] == ("value_new_listings", {"cap": 600, "max_minutes": 55})
     cd._work("value", now=datetime(2026, 11, 5, 13, 0, tzinfo=et), **kw)
-    assert calls[1][1]["max_minutes"] == 30
+    assert calls[2][0] == "value_new_listings" and calls[2][1]["max_minutes"] == 30   # no harvest in the day
 
 
 def test_a_note_hands_the_listing_to_the_colleague_the_agent_named(db, monkeypatch):

@@ -191,7 +191,20 @@ def disclosure(session: Session | None, lead_id: int | None, company: str) -> st
     if entity:
         return (f"Who's buying: {entity}, buying directly as a principal together with {company or 'me'} (neither a "
                 f"licensed agent). This offer is not assignable: the buyer on the contract is {entity}.")
+    if not _assignable(session, lead_id):
+        return (f"Who's buying: {company or 'I'}, an investor buying directly as a principal, not a licensed agent; I "
+                "close in my own name or in a joint-venture entity I'm a member of, and this offer is not assigned or "
+                "sold to anyone for a fee.")
     return hc.investor_disclosure(company)
+
+
+def _assignable(session: Session | None, lead_id: int | None) -> bool:
+    """Pennsylvania offers are never assignable (Act 52 of 2024 licenses wholesaling): core/states.py."""
+    if session is None or lead_id is None:
+        return True
+    from core.states import assignable, lead_state
+    from db.models import Lead
+    return assignable(lead_state(session.get(Lead, lead_id)))
 
 
 def short_disclosure(session: Session | None, lead_id: int | None, company: str = "") -> str:
@@ -200,12 +213,18 @@ def short_disclosure(session: Session | None, lead_id: int | None, company: str 
     entity = direct_buyer(session, lead_id)
     if entity:
         return f"Buyer: {entity}, buying directly as a principal; this offer is not assignable."
+    if not _assignable(session, lead_id):
+        return ("I'm an investor buying directly as a principal, cash and as-is, not a licensed agent; I close in my own "
+                "name or a joint-venture entity I'm a member of, and the offer is not assigned.")
     return hc.conversational_disclosure(company)
 
 
 def buyer_name(session: Session | None, lead_id: int | None) -> str:
     """The buyer on an LOI / contract for this lead."""
     from engine.contracts import buyer_entity
+    from core.config import settings
+    if not _assignable(session, lead_id):            # Pennsylvania: no "and/or assigns" (Act 52 of 2024)
+        return direct_buyer(session, lead_id) or str(settings().operator.get("company_name") or "Buyer")
     return direct_buyer(session, lead_id) or buyer_entity()
 
 

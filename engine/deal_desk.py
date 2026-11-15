@@ -579,6 +579,29 @@ def flipper_agents(session: Session, limit: int = 50, today: date | None = None)
         except Exception:                                  # noqa: BLE001 - no listing text: unknown condition
             fixer = False
         fams = min(int(town_fams.get(str(p.mun_code), 0)), 5)
+        # investor-agent signals in the listing itself (2026-11-15 tri-state: Pennsylvania / New York have no deed
+        # exports, so no buyer families): a 2-4 family, a fixer, a flip resale the payload shows (sold <= 18 months ago,
+        # now listed at 1.25x+ that price)
+        multi, flip = False, False
+        try:
+            lst = offer_math.listing_for(session, lead)
+        except Exception:                                  # noqa: BLE001
+            lst = None
+        if lst is not None:
+            from engine.listing_facts import parsed as _parsed
+            multi = (str(lst.property_type or "").lower() in ("multi_family", "duplex_triplex")
+                     or 2 <= int(_parsed(lst).get("units") or p.dwellings or 1) <= 4)
+            raw = lst.raw_json or {}
+            try:
+                sold_at = date.fromisoformat(str(raw.get("last_sale_date"))[:10]) if raw.get("last_sale_date") else None
+                sold_price = float(raw.get("last_sale_price") or 0)
+            except (TypeError, ValueError):
+                sold_at, sold_price = None, 0.0
+            flip = bool(sold_at and sold_price > 0 and lst.list_price and (today - sold_at).days <= 548
+                        and float(lst.list_price) >= 1.25 * sold_price)
+        else:
+            multi = 2 <= int(p.dwellings or 1) <= 4
+        investor = 1.5 * multi + 0.75 * fixer + 2.0 * flip
         for c in lead.contacts:
             if c.contact_type != ContactType.LISTING_AGENT or not c.email or c.dnc_status == "dnc" \
                     or (c.confidence_score or 0) <= 0 or c.email.lower() in bounced or OFFICE_MAILBOX.match(c.email):
@@ -587,7 +610,7 @@ def flipper_agents(session: Session, limit: int = 50, today: date | None = None)
                                                     clean(c.company) if c.company else "", "email": c.email.lower(),
                                                     "phone": "", "score": 0.0, "resales": 0, "fixers": 0,
                                                     "listings": 0, "towns": Counter(), "counties": Counter(),
-                                                    "warm": False})
+                                                    "multis": 0, "flips": 0, "warm": False})
             if c.phone and not a["phone"] and not is_fax_contact(c) and not (
                     set(dnc_sources(session, c.phone)) & {"internal", "daniels_law"}):
                 a["phone"] = c.phone
@@ -596,11 +619,15 @@ def flipper_agents(session: Session, limit: int = 50, today: date | None = None)
             a["fixers"] += int(fixer and fams > 0)
             a["resale_pts"] = a.get("resale_pts", 0.0) + 5.0 * resale
             a["town_pts"] = a.get("town_pts", 0.0) + (0.5 if fixer else 0.15) * fams
+            a["investor_pts"] = a.get("investor_pts", 0.0) + investor
+            a["multis"] += int(multi)
+            a["flips"] += int(flip)
             a["towns"][postal_title(muni_base(p.municipality)) or ""] += 1
             a["counties"][(p.county or "").strip().title()] += 1
     for e, a in agents.items():
         # volume alone (a team / office inbox with 80 listings) can't outrank a flip resale: town points cap at 12
-        a["score"] = a.pop("resale_pts", 0.0) + min(a.pop("town_pts", 0.0), 12.0)
+        a["score"] = (a.pop("resale_pts", 0.0) + min(a.pop("town_pts", 0.0), 12.0)
+                      + min(a.pop("investor_pts", 0.0), 10.0))
         if e in replied:
             a["warm"], a["score"] = True, a["score"] + 3.0
     rows = sorted(agents.values(), key=lambda a: (-a["score"], -a["resales"], a["email"]))[:limit]
@@ -609,6 +636,28 @@ def flipper_agents(session: Session, limit: int = 50, today: date | None = None)
         a["counties"] = [c for c, _ in a["counties"].most_common() if c]
         a["score"] = round(a["score"], 1)
     return rows
+
+
+def county_roster(session: Session, county: str, limit: int = 30, today: date | None = None,
+                  rows: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """The county's investor agents, best first (2026-11-15 tri-state): agents with at least one investor signal
+    (flip resale, 2-4 family, fixer) on a live listing there, so a warm deal's partner note has 15-30 local people to go
+    to on the day it turns warm, in NJ, PA or NY. Same stop rules as flipper_agents."""
+    key = (county or "").strip().lower().removesuffix(" county")
+    rows = rows if rows is not None else flipper_agents(session, limit=5000, today=today)
+    return [a for a in rows if a.get("score", 0) > 0 and key in {str(c).lower() for c in a.get("counties") or []}][:limit]
+
+
+def county_rosters(session: Session, today: date | None = None, *, minimum: int = 15) -> dict[str, Any]:
+    """Counts only: how many active counties have a ready roster (`minimum`+ investor agents), and the total."""
+    rows = flipper_agents(session, limit=5000, today=today)
+    counties: Counter[str] = Counter()
+    for a in rows:
+        if a.get("score", 0) > 0:
+            for c in a.get("counties") or []:
+                counties[str(c)] += 1
+    return {"roster_counties": len(counties), "roster_ready": sum(1 for n in counties.values() if n >= minimum),
+            "roster_agents": sum(1 for a in rows if a.get("score", 0) > 0)}
 
 
 def agents_csv(rows: list[dict[str, Any]]) -> bytes:

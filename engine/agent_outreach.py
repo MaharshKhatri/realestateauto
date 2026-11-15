@@ -229,10 +229,22 @@ def _who_line(lead: Lead, op: dict[str, str]) -> str:
     return dl.disclosure(object_session(lead), lead.id, op["company"])
 
 
-def agent_terms_line() -> str:
-    """Unrepresented-buyer wording: the agent may handle both sides only as the listing agreement and NJ rules allow."""
+def _state_words(text: str, lead: Lead | None) -> str:
+    """NJ contracts sit in attorney review; a PA / NY listing is simply under contract (core/states.py)."""
+    from core.states import lead_state
+    if lead is None or lead_state(lead) == "NJ":
+        return text
+    return (text.replace("already in attorney review", "already under contract")
+            .replace("go into attorney review", "go under contract").replace("in attorney review", "under contract"))
+
+
+def agent_terms_line(state: str | None = None) -> str:
+    """Unrepresented-buyer wording: the agent may handle both sides only as the listing agreement and the state's
+    rules allow."""
+    from core.states import agent_rules_words
     return ("Agent: I'm not represented by a buyer's agent. You can act as a disclosed dual agent (with both parties' "
-            "informed written consent) or a transaction broker only as your listing agreement and NJ rules allow. "
+            "informed written consent) or a transaction broker only as your listing agreement and "
+            f"{agent_rules_words(state)} allow. "
             "Your compensation stays whatever the listing agreement says; I'm not asking for any part of it.")
 
 
@@ -294,6 +306,7 @@ def build_packet(lead: Lead, agent: Contact | None = None, generate_loi: bool = 
     first = hc.first_name(agent.name)
     anchor, best = offer_prices(lead)
     gate = contract_gate(lead, "loi", anchor)
+    from core.states import follow_terms, lead_state
     from engine.offer_math import FOLLOW_TERMS, firm_offer
     firm = firm_offer(lead, session)
     occupancy_first = any("FRFPA" in r for r in firm.reasons) or (anchor and not gate.allowed)
@@ -360,7 +373,7 @@ def build_packet(lead: Lead, agent: Contact | None = None, generate_loi: bool = 
         math = price_math(lead)
         if math:
             terms.append(math)
-        terms += list(FOLLOW_TERMS)
+        terms += list(follow_terms(lead_state(lead)) or FOLLOW_TERMS)
     elif kind == "ask_first":
         if "ASKS_ROLE" in flags:
             first_line = ("I'm the buyer: an investor buying for myself or a partner investor, not a realtor, and I'm not "
@@ -378,16 +391,22 @@ def build_packet(lead: Lead, agent: Contact | None = None, generate_loi: bool = 
                          "walked during the inspection period once we agree on a price." if "ASKS_SHOWING" in flags
                          else "")]
         terms = ["No price from me yet: I'd rather hear the seller's number than send one that misses.",
-                 "Cash, as-is, no mortgage or appraisal contingency; attorney review and an inspection period."]
+                 "Cash, as-is, no mortgage or appraisal contingency; "
+                 + {"PA": "a 10-business-day inspection and due-diligence period.",
+                    "NY": "an attorney-drafted contract and a 10-business-day inspection."}.get(
+                     lead_state(lead), "attorney review and an inspection period.")]
     else:
         paragraphs = [
             f"Quick question on your listing at {st}" + (f" in {town}" if town else "") + ". "
             "Is the seller living there, or is it vacant or rented? "
             "I'm an investor looking at a clean, as-is cash offer, and I'm not working with a buyer's agent. "
             "Once I know who's in the house I can send you numbers the same day."]
-        terms = ["No price yet: the offer depends on who lives in the home (NJ foreclosure-rescue rules for "
-                 "owner-occupants)." if not gate.allowed else "Numbers follow once I know the occupancy."]
-    summary = [f"Property: {addr}" + (f" (asking {hc.money(ask)})" if ask else ""), *terms, agent_terms_line(),
+        terms = ["No price yet: the offer depends on who lives in the home ("
+                 + {"NY": "New York's home-equity theft rules", "PA": "foreclosure-rescue rules"}.get(
+                     lead_state(lead), "NJ foreclosure-rescue rules") + " for owner-occupants)."
+                 if not gate.allowed else "Numbers follow once I know the occupancy."]
+    summary = [f"Property: {addr}" + (f" (asking {hc.money(ask)})" if ask else ""), *terms,
+               agent_terms_line(lead_state(lead)),
                _who_line(lead, op),
                *hc.footer_lines(op, 'Reply "no more" and I won\'t send you offers on other listings.')]
     title = hc.DIVIDER if kind == "offer" else hc.DETAILS
@@ -513,16 +532,17 @@ def build_opener(lead: Lead, agent: Contact | None = None) -> AgentPacket:
     first = hc.first_name(agent.name)
     st, town = hc.street(f["address"]), f.get("town") or ""
     place = f"{st} in {town}" if town else st
-    body = hc.pick(list(OPENER_BODIES), lead.id).format(place=place)
+    body = _state_words(hc.pick(list(OPENER_BODIES), lead.id).format(place=place), lead)
     subject = hc.pick(list(OPENER_SUBJECTS), lead.id + 1).format(st=st, place=place)
     signature = [x for x in ("Thanks,", op["first"] or op["name"], op["phone"]) if x]
     who = op["company"] or op["name"]
     footer = [x for x in ((f"{who}, {op['postal']}" if op["postal"] else who), OPENER_OPT_OUT) if x]
     text = f"Hi {first},\n\n{body}\n\n" + "\n".join(signature) + "\n\n" + "\n".join(footer)
     me = " ".join(x for x in (op["first"], "with " + op["company"] if op["company"] else "") if x) or "an investor"
-    sms = f"Hi {first}, it's {me}. Is {place} still available, or already in attorney review? Reply STOP to opt out."
+    sms = _state_words(f"Hi {first}, it's {me}. Is {place} still available, or already in attorney review? "
+                       "Reply STOP to opt out.", lead)
     phone = [f"Hi {first}, this is {me}, calling about your listing at {st}.",
-             "Is it still available, or are you already in attorney review?",
+             _state_words("Is it still available, or are you already in attorney review?", lead),
              "Good to know. I'm an investor and I can e-mail you a written offer today; is this the best address for it?"]
     mailto = f"mailto:{agent.email}?subject={quote(subject)}&body={quote(text)}" if agent.email else None
     packet = AgentPacket(

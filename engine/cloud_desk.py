@@ -1056,12 +1056,29 @@ def _work(task: str, *, approve_id: int | None, now: datetime | None, smtp_facto
             out["revalue_error"] = type(exc).__name__
         with session_scope() as s:
             out.update(lead_scoring.tier_counts(s))
+        try:
+            # the county rosters of investor agents ready for a partner note (counts only; tri-state 2026-11-15)
+            from engine import deal_desk
+            with session_scope() as s:
+                out.update(deal_desk.county_rosters(s))
+        except Exception as exc:                   # noqa: BLE001 - reported by name only (public log)
+            out["roster_error"] = type(exc).__name__
     if task == "value":
         # Price the listings a harvest brought in (2026-11-04: the first cloud harvest found 1,567 unvalued listings
         # and used 42 of the refresh's 45 minutes): after 9 PM / before 7 AM up to 70 minutes, in the day 30.
         from swarm.orchestrator import run_agent
         night = t.hour >= 21 or t.hour < 7
-        r = run_agent("value_new_listings", cap=600, max_minutes=70 if night else 30)
+        if night:
+            # tri-state rotation (2026-11-15): the night run harvests the next expansion group first (<= 15 min), so
+            # each group comes round twice as often and its new listings are valued in the same run
+            try:
+                h = run_agent("stale_listings", rotation_only=True, rotation_groups=1, rotation_minutes=15)
+                hm = (h.metrics_json or {}) if h is not None else {}
+                out.update(rotation_zips=int(hm.get("rotation_zips_harvested") or 0),
+                           rotation_done=int(hm.get("rotation_groups_done") or 0))
+            except Exception as exc:               # noqa: BLE001 - reported by name only (public log)
+                out["rotation_error"] = type(exc).__name__
+        r = run_agent("value_new_listings", cap=600, max_minutes=55 if night else 30)
         m = (r.metrics_json or {}) if r is not None else {}
         out.update(new_valued=int(m.get("valued") or 0), unvalued_left=int(m.get("left_for_next_run") or 0))
     if task == "audit":

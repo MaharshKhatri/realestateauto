@@ -16,6 +16,9 @@ Target counties (priority order): **Middlesex, Union, Essex, Hudson, Passaic, Be
 Morris** (Mercer and Monmouth added in Phase 5: Trenton, Hamilton, Ewing; Asbury Park, Neptune, Long Branch, Freehold;
 Somerset and Morris added 2026-11-10 after an agent offered a Franklin Twp listing: 13 harvest ZIPs, 8 focus towns, the
 60 towns' 2027 Chapter 123 ratios for s6; Morris sheriff sales are on CivilView, Somerset's are a manual check).
+Tri-state (2026-11-15): the listing harvest also rotates through the other ten NJ counties, Eastern Pennsylvania
+(Philadelphia, Lehigh Valley, Bucks / Montgomery / Delaware / Chester) and Downstate New York (Westchester, Hudson Valley,
+Long Island investor ZIPs), with state-aware pricing and offer terms (see "Tri-state expansion" below).
 Target outcome: assignment fees of $15K–$40K per deal.
 
 ## 100% Virtual / No-Car Operation Protocol (operator update 2026-10-27)
@@ -87,6 +90,8 @@ config/credentials.json / token.json ← the operator's Google OAuth Desktop cli
                                 token chmod 600); tests point both at paths that never exist
 config/market_calibration.yaml ← `manage.py calibrate`: per-town / county / statewide lower-quartile of investor purchase
                                 price ÷ equalized value + investor share of sales (aggregates only, no parcels or names)
+core/states.py                ← NJ / PA / NY: state_for_zip, property_state (state_code → ZIP → NJ), assignable (PA never),
+                                follow_terms / contract_terms_line / review_words per state
 core/                         ← mail.py (Gmail TLS context from certifi, app-password cleanup, plain-English SMTP / IMAP
                                 errors), config loader, polite HTTP client (per-host rate limit, retries, disk cache,
                                 host stats), text/address utils (postal_title), NJ business days, geo, ZIP (ZCTA)
@@ -1621,6 +1626,50 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     days, a county at most every 2 days, one note per address per 14 days; the outbox paces them on the shared clock.
   - The bounce / Gmail-block auto-pause, the DNS check, the stop lists and the warm-thread hold are unchanged and cover
     the new volume. Tests pin the old behavior for the shared fixtures (`conftest._pre_ceo_engine`).
+- **Tri-state expansion** (2026-11-15, operator: "all 21 NJ counties + Eastern PA & Downstate NY with state-aware
+  pricing & partner matching"; `tests/test_tri_state.py`). Sources (checked 2026-11-15) are in config/nj_deal_costs.yaml
+  `states:`.
+  - **Which state**: `core/states.py::property_state` = `Property.state_code` (new column; None = NJ), else the ZIP
+    (NJ 070-089, PA 150-196, NY 100-149), else NJ. Every NJ record and every NJ rule is unchanged.
+  - **Pricing** (`quant_pricing.costs_for(state, city=, county=)`, `transfer_tax()`; the underwriter passes the house's state
+    and city): NJ = costs() itself (RTF + graduated fee, seller pays). PA = state 1% + local (usually 1%; Philadelphia 3.578%
+    since 2025-07-01 = 4.578% total, Allentown 1.5%, Reading 4%, Chester City / Upper Darby / Radnor 1.5%, Coatesville 2.5%,
+    from the Chicago Title "Variations From 1% Local Transfer Tax" chart of 2026-01-21), split 50/50 as customary: the end
+    buyer pays half buying (joins the closing %) and half reselling; Philadelphia's tax rate 1.4%. NY = state 0.4% + city
+    (Yonkers 1.5%, Mount Vernon 1.5% since 2024, Peekskill 1%), seller pays; the 1% mansion tax at $1M+ is the buyer's
+    (above the harvest's $900K cap); the buyer's attorney $3,000 + 1% title / searches, the seller's attorney $2,500, a
+    7-month hold, 2.5% taxes when the listing states none. Peconic Bay towns (2% buyer tax) are not harvested. Outside NJ
+    there is no recorded-purchase calibration: alpha = 0.70 (`alpha_default`). The ROI / profit floors are the same.
+  - **Offer terms** (`contracts._build_loi_state`, `core.states.follow_terms` / `contract_terms_line`, `deal_locks.disclosure`
+    / `short_disclosure` / `buyer_name`, `agent_outreach._state_words`): PA = a 10-business-day inspection and due-diligence
+    contingency with full termination and deposit refund; the buyer purchases directly, in its own name or a disclosed
+    joint-venture entity it is a member of (one deed, one transfer tax); never "and/or assigns", never assigned or sold for a
+    fee: Act 52 of 2024 (RELRA, eff. 2025-01-04) makes wholesaling an equitable interest a licensed activity and Philadelphia
+    licenses residential wholesalers. NY = "subject to a formal contract drafted by the seller's attorney and reviewed /
+    approved by the buyer's attorney, and a 10-business-day physical inspection before contract execution"; the seller pays
+    the transfer taxes; assignment only as that contract allows. Openers outside NJ ask "still available, or already under
+    contract?" (not attorney review). The NJ PSA draft and the Item 14 rider are refused outside NJ (the attorneys draft).
+    A NY owner-occupant in foreclosure: the Home Equity Theft Prevention Act (RPL 265-a) is named in the LOI, like FRFPA.
+  - **Listing facts** (`listing_facts.taxes_stated` / `payload_taxes`): with no MOD-IV outside NJ, the Realtor.com payload's
+    latest `tax` (stored on the listing at harvest) or the description's "Taxes: $6,432" / "$450/mo" fills
+    `Property.annual_taxes` when empty (`annual_taxes_source` "listing"); sqft / rents / units as before.
+  - **Harvest rotation** (`stale_listings.rotation`, `rotation_plan` / `advance_rotation`, swarm_state `stale_rotation`): the
+    125 core NJ ZIPs every morning, then `groups_per_run` (1) of 12 expansion groups (181 ZIPs: NJ Burlington / Gloucester,
+    Atlantic / Cape May, Ocean, Cumberland / Salem, Warren / Sussex / Hunterdon; Philadelphia north and west / south, Lehigh
+    Valley, PA suburbs; Westchester, Hudson Valley, Long Island) inside `max_minutes` (15), so the 80-minute refresh keeps
+    its time to underwrite; the night `value` task harvests the next group first (`rotation_only`, <= 15 min) and then
+    values for 55 minutes, so each group comes round every 6 days. The cursor moves only past a group harvested in full. A PA / NY listing never touches NJGIN: it becomes a listing-only property
+    (`{ST}-{COUNTY}-LISTING-{street}-{zip}`, state_code, county, the listing's beds / baths / year / sqft / point, payload tax,
+    2-4 units from the words) and is valued off sold listing comps. Price cuts, 2-4 families and the off-market sweep work
+    the same everywhere.
+  - **County rosters** (`deal_desk.county_roster` / `county_rosters`): `flipper_agents` adds listing signals that need no deed
+    records: +1.5 per 2-4 family, +0.75 per fixer, +2 per flip resale the payload shows (sold <= 18 months ago, listed at
+    1.25x+; `last_sale_price` / `last_sale_date` now stored on the listing), capped at 10; so every active county, PA and NY
+    included, has investor agents for `partner_blast.pick`. Desk task `facts` logs `roster_counties` / `roster_ready` (15+) /
+    `roster_agents`.
+  - **Global ranking** (`lead_scoring._tiered`, `diversify`, settings `clone:`): inside each tier the clone score plus the
+    flipper's profit spread (1 point per $10K above the $45K floor, max 8); then at most 25% of the day's 80 openers per
+    county and one listing per agent up front, the rest after. `tier_counts` adds `t12_nj` / `t12_pa` / `t12_ny`.
 - **Tests never touch Gmail**: tests/conftest.py points IMAP at a closed local port (WHOLESALING_IMAP_HOST / _PORT),
   and tests/test_gmail_autopilot.py serves messages from a fake IMAP connection and records sends on a fake SMTP.
 

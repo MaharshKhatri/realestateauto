@@ -130,7 +130,8 @@ class ListingComps:
     @staticmethod
     def address_line(prop) -> str:
         town = (prop.city or muni_base(prop.municipality) or "").title()
-        return f"{(prop.street_address or '').title()}, {town}, NJ {prop.zip_code or ''}".strip()
+        from core.states import property_state
+        return f"{(prop.street_address or '').title()}, {town}, {property_state(prop)} {prop.zip_code or ''}".strip()
 
     # -- valuation ----------------------------------------------------------------------------
     def value(self, *, prop, sqft: int, cfg: dict, value_hint: float | None = None,

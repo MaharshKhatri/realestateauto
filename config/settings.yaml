@@ -259,6 +259,70 @@ stale_listings:
     # Added 2026-11-14 (scale-up): investor towns the harvest missed. Sayreville; Monmouth shore near the Asbury Park
     # deals: Red Bank, Belmar, Bradley Beach, Keyport; Bergen / Passaic: Lodi, Clifton (07013, 07014)
      "08872", "07701", "07719", "07720", "07735", "07644", "07013", "07014"]
+  # 2026-11-15 tri-state expansion: after the daily core ZIPs above, the harvest works through these groups in turn
+  # (`groups_per_run` each morning + one more in the night valuation run; a cursor in swarm_state `stale_rotation`
+  # advances only past a group harvested in full), inside `max_minutes` so the 5:17 refresh keeps its time for scoring
+  # and underwriting. Outside NJ a listing becomes
+  # a listing-only property (no NJGIN parcel) with its state, county and the listing's own facts / taxes.
+  # Investor ZIPs: the denser, older, lower-priced housing where flippers and landlords buy; Peconic Bay towns (2% buyer
+  # tax) are left out on Long Island.
+  rotation:
+    groups_per_run: 1                # the 5:17 refresh: one group (<= 15 min, the refresh keeps its time to underwrite);
+    max_minutes: 15                  # the night `value` task harvests the next one before valuing (cloud_desk.py)
+    groups:
+      nj_burlington_gloucester:          # Willingboro, Burlington, Browns Mills, Mount Holly, Riverside, Palmyra,
+        state: NJ                        # Beverly, Bordentown, Maple Shade; Glassboro, Woodbury, Paulsboro,
+        zips: ["08046", "08016", "08015", "08060", "08075", "08065", "08010", "08505", "08052",
+               "08028", "08096", "08066", "08094", "08093", "08312", "08071", "08012"]   # Williamstown, Westville,
+                                                                                         # Clayton, Pitman, Turnersville
+      nj_shore_south:                    # Atlantic City, Pleasantville, Egg Harbor Twp, Absecon, Hammonton, Galloway,
+        state: NJ                        # Ventnor, Mays Landing, Egg Harbor City; Cape May Court House, Wildwood,
+        zips: ["08401", "08232", "08234", "08201", "08037", "08205", "08406", "08330", "08215",
+               "08210", "08260", "08242", "08251", "08204"]                             # Rio Grande, Villas, N. Cape May
+      nj_ocean:                          # Toms River, Lakewood, Brick, Forked River, Manahawkin, Bayville, Jackson,
+        state: NJ                        # Seaside Heights, Lakehurst
+        zips: ["08753", "08755", "08757", "08701", "08723", "08724", "08731", "08050", "08721", "08527", "08751",
+               "08733"]
+      nj_southwest:                      # Vineland, Millville, Bridgeton (Cumberland); Salem, Penns Grove, Pennsville,
+        state: NJ                        # Woodstown (Salem)
+        zips: ["08360", "08361", "08332", "08302", "08079", "08069", "08070", "08098"]
+      nj_northwest:                      # Phillipsburg, Washington, Hackettstown, Belvidere (Warren); Newton, Sussex,
+        state: NJ                        # Hopatcong, Franklin, Vernon (Sussex); Flemington, Clinton, Lambertville,
+        zips: ["08865", "07882", "07840", "07823", "07860", "07461", "07843", "07416", "07462",
+               "08822", "08809", "08530", "08829"]                                      # High Bridge (Hunterdon)
+      pa_philadelphia_north:             # Kensington, Frankford, Hunting Park, Feltonville, Olney, Oak Lane, Logan,
+        state: PA                        # Germantown, North Philadelphia, Fairhill, Strawberry Mansion, Mayfair, Tacony
+        zips: ["19120", "19124", "19134", "19140", "19141", "19138", "19144", "19132", "19133", "19121", "19122",
+               "19149", "19135", "19136", "19111", "19126", "19150"]
+      pa_philadelphia_west_south:        # West / Southwest Philadelphia, Overbrook, Wynnefield, Eastwick, South Philly
+        state: PA
+        zips: ["19139", "19142", "19143", "19151", "19131", "19153", "19145", "19146", "19148", "19104"]
+      pa_lehigh_valley:                  # Allentown, Bethlehem, Easton, Whitehall, Catasauqua
+        state: PA
+        zips: ["18101", "18102", "18103", "18104", "18109", "18015", "18017", "18018", "18042", "18045", "18052",
+               "18032"]
+      pa_suburbs:                        # Delaware Co.: Upper Darby, Chester, Darby, Lansdowne, Drexel Hill, Sharon Hill,
+        state: PA                        # Folcroft, Glenolden, Ridley Park, Norwood; Montgomery: Norristown, Pottstown,
+        zips: ["19082", "19013", "19023", "19050", "19026", "19079", "19032", "19036", "19078", "19074",
+               "19401", "19464", "19446", "19090", "19001", "19038",
+               "19007", "19054", "19055", "19056", "19057", "19021", "19020", "19067",
+               "19320", "19460", "19335"]          # Lansdale, Willow Grove, Abington, Glenside; Bucks: Bristol,
+                                                   # Levittown, Croydon, Bensalem, Morrisville; Chester: Coatesville,
+                                                   # Phoenixville, Downingtown
+      ny_westchester:                    # Yonkers, Mount Vernon, New Rochelle, White Plains, Peekskill, Ossining,
+        state: NY                        # Port Chester, Elmsford, Sleepy Hollow
+        zips: ["10701", "10703", "10704", "10705", "10710", "10550", "10552", "10553", "10801", "10601", "10603",
+               "10566", "10562", "10573", "10523", "10591"]
+      ny_hudson_valley:                  # Newburgh, Middletown, Poughkeepsie, Kingston, Beacon, Spring Valley,
+        state: NY                        # Haverstraw, Port Jervis, Monticello, Nyack, Wappingers Falls
+        zips: ["12550", "10940", "12601", "12603", "12401", "12508", "10977", "10927", "12771", "12701", "10960",
+               "12590"]
+      ny_long_island:                    # Hempstead, Uniondale, Freeport, Roosevelt, Elmont, Valley Stream, Baldwin,
+        state: NY                        # Westbury (Nassau); Brentwood, Central Islip, Bay Shore, Wyandanch, Amityville,
+        zips: ["11550", "11553", "11520", "11575", "11003", "11580", "11510", "11590",
+               "11717", "11722", "11706", "11798", "11701", "11726", "11746", "11729", "11950", "11967", "11763",
+               "11772", "11727", "11703", "11951"]  # Copiague, Huntington Sta., Deer Park, Mastic, Shirley, Medford,
+                                                    # Patchogue, Coram, N. Babylon, Mastic Beach (Suffolk)
 
 underwrite:
   new_listing_cap: 300               # value_new_listings: listing leads with no valuation, valued per run
@@ -493,12 +557,30 @@ clone:
   tier_floors: [0.78, 0.72, 0.65]  # Tier 1 78-94% on 2-4 fam / fixer / listed foreclosure / 60+ days; Tier 2 72-78% with
                                    # a motivation sign (+ any other 75-94%); Tier 3 fixer / estate / 2-4 fam / foreclosure
                                    # with no living area yet, in a top county or investor town, 65%+ when we have a number
-  tier3_counties: [Monmouth, Middlesex, Union, Essex, Passaic, Hudson, Somerset, Mercer]
+  tier3_counties: [Monmouth, Middlesex, Union, Essex, Passaic, Hudson, Somerset, Mercer,
+                   # 2026-11-15 tri-state: the dense investor counties of the new markets
+                   Camden, Atlantic, Cumberland, Philadelphia, Delaware, Lehigh, Northampton, Westchester, Nassau,
+                   Suffolk, Orange, Dutchess]
   min_ask: 180000                  # $180K-$900K asks: what local flippers fund (a $1.9M estate isn't a clone)
   max_ask: 900000
   investor_towns: [Asbury Park, Neptune, Neptune City, Long Branch, Keansburg, New Brunswick, Edison, Plainfield,
                    Rahway, Linden, Elizabeth, Garfield, Paterson, Passaic, Irvington, Newark, East Orange, Orange,
-                   Jersey City, Bayonne, Perth Amboy, Trenton, Union, Hillside, Roselle, Woodbridge, Carteret, Sayreville]
+                   Jersey City, Bayonne, Perth Amboy, Trenton, Union, Hillside, Roselle, Woodbridge, Carteret, Sayreville,
+                   # 2026-11-15 tri-state
+                   Camden, Atlantic City, Pleasantville, Vineland, Millville, Bridgeton, Willingboro, Glassboro,
+                   Lakewood, Toms River, Phillipsburg, Philadelphia, Allentown, Bethlehem, Easton, Chester,
+                   Upper Darby, Darby, Norristown, Pottstown, Bristol, Levittown, Yonkers, Mount Vernon, Newburgh,
+                   Poughkeepsie, Middletown, Hempstead, Freeport, Roosevelt, Brentwood, Central Islip, Bay Shore,
+                   Wyandanch, Uniondale]
+  # Global ranking across NJ / PA / NY (2026-11-15): inside each tier, the clone score plus the end buyer's profit
+  # spread (`spread_weight` points per $10K of flipper profit above the $45K floor, at most `spread_max`); then a
+  # diversity cap so one county or one agent never takes the day: at most `county_cap_share` of `cap_slots` openers per
+  # county and `agent_cap` listing per agent in the first `cap_slots`, the rest after (used only when nothing else is left).
+  spread_weight: 1.0
+  spread_max: 8
+  county_cap_share: 0.25
+  agent_cap: 1
+  cap_slots: 80
 
 partner_auto:
   # engine/partner_blast.py auto trigger (2026-11-14): the moment a listing agent accepts our price, counters within

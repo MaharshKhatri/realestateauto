@@ -109,3 +109,81 @@ negotiation:
   far_apart_days: 30            # ...and checks back in a month (stale listings cut prices)
   yellow_followup_days: 2
   under_contract_days: 45       # deals fall out of attorney review / inspection: check back then
+
+# -- Tri-state expansion (2026-11-15): what changes outside New Jersey ------------------------------------------------
+# engine/quant_pricing.py::costs_for(state, city=, county=) lays a state's block over the NJ defaults above. New Jersey
+# keeps everything above (RTF + graduated fee, 3-business-day attorney review). Operating assumptions are marked as
+# such; statutory rates carry their source. Verify a house's local rate with the title company before a contract.
+states:
+  PA:
+    name: Pennsylvania
+    transfer_tax:
+      # 72 P.S. 8101-C (state 1%) + local realty transfer tax (usually 1%: half municipality, half school district).
+      # Customarily split 50/50 between buyer and seller (negotiable), so the end buyer pays half on the purchase and,
+      # as the reseller, half again on the resale. Sources (checked 2026-11-15):
+      #   https://www.pa.gov/agencies/revenue/resources/tax-types-and-information/realty-transfer-tax
+      #   Chicago Title / FNF "Variations From 1% Local Transfer Tax", as of 2026-01-21:
+      #   https://philadelphiancs.ctic.com/CTNCSPhiladelphia/media/images/CLT-PA-Transfer-Tax-Variations-01-21-26_1.pdf
+      #   Philadelphia: city portion 3.578% since 2025-07-01 (total 4.578%, not the older 4.278%):
+      #   https://www.phila.gov/2025-07-28-phillys-realty-transfer-tax-rate-is-now-4-578/
+      model: split_pct
+      state_pct: 0.01
+      local_default_pct: 0.01
+      seller_share: 0.5
+      local_by_county: {philadelphia: 0.03578}
+      local_by_city:            # local portion (the 1% state portion comes on top) where it isn't 1%
+        philadelphia: 0.03578
+        allentown: 0.015
+        reading: 0.04
+        chester: 0.015          # Chester City, Delaware County
+        upper darby: 0.015
+        radnor: 0.015
+        coatesville: 0.025
+        malvern: 0.015
+        scranton: 0.027
+        wilkes-barre: 0.025
+        pittston: 0.025
+    end_buyer:
+      buyer_closing_pct: 0.012          # assumption: PA title insurance (TIRBOP rates) + settlement + recording
+      seller_closing_pct: 0.005
+      default_effective_tax_rate: 0.018 # assumption: annual taxes / value when the listing states none
+    tax_rate_by_county: {philadelphia: 0.014}   # Philadelphia's real estate tax is 1.3998% of assessed (market) value
+    alpha_default: 0.70               # no recorded-purchase calibration outside NJ yet: the classic 70% all-in multiple
+    assignable: false                 # Act 52 of 2024 (RELRA): wholesaling an equitable interest needs a PA license;
+                                      # Philadelphia also requires a Residential Property Wholesaler License. We buy directly.
+    sources:
+      - https://www.parealtors.org/?p=17330
+      - https://www.phila.gov/services/permits-violations-licenses/get-a-license/business-licenses/real-estate/get-a-residential-property-wholesaler-license
+  NY:
+    name: New York
+    transfer_tax:
+      # N.Y. Tax Law 1402: $2 per $500 (0.4%), seller pays. Tax Law 1402-a "mansion tax": 1% of the price on residential
+      # transfers of $1M or more, buyer pays (our harvest stops at $900K, so it never applies to the end buyer's purchase).
+      # City transfer taxes in Westchester, seller pays: Yonkers 1.5%, Mount Vernon 1.5% (raised from 1% in 2024),
+      # Peekskill 1% (Tax Law 1206). Long Island's Peconic Bay 2% buyer tax (East Hampton, Riverhead, Shelter Island,
+      # Southampton, Southold) is not modelled: those towns are not in the harvest. Sources (checked 2026-11-15):
+      #   https://www.hauseit.com/real-estate-transfer-taxes-westchester-county
+      #   https://www.abstractsinc.com/wp-content/uploads/2024/01/City-of-Mt-Vernon-Implements-Real-Estate-Transfer-Tax-Increase.pdf
+      #   https://nysenate.gov/legislation/laws/TAX/1206
+      model: ny
+      state_pct: 0.004
+      local_default_pct: 0.0
+      seller_share: 1.0
+      local_by_city: {yonkers: 0.015, mount vernon: 0.015, peekskill: 0.01}
+      mansion_pct: 0.01
+      mansion_threshold: 1000000
+    end_buyer:
+      buyer_closing_pct: 0.01           # assumption: NY title insurance + recording + municipal searches
+      buyer_closing_fixed: 3000         # assumption: the buyer's own attorney (NY is an attorney-closing state)
+      seller_closing_pct: 0.003
+      seller_closing_fixed: 2500        # assumption: the seller's attorney drafts the contract and closes
+      holding_months: 7                 # assumption: attorney-drafted contracts close slower than NJ / PA
+      default_effective_tax_rate: 0.025 # assumption: Westchester / Long Island / Hudson Valley run 2-3% of value
+    alpha_default: 0.70
+    assignable: true                  # no NY wholesaling statute; the contract (attorney-drafted) must allow it
+    foreclosure_rule: >-
+      Home Equity Theft Prevention Act (N.Y. Real Property Law 265-a): owner-occupied 1-4 family homes in default or
+      foreclosure; statutory notice, 5-business-day rescission, no misleading value statements. Treated like NJ's FRFPA:
+      no price to an owner-occupant in foreclosure; the homeowner's attorney drafts.
+    sources:
+      - https://www.nysenate.gov/legislation/laws/RPP/265-A

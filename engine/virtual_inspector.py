@@ -155,7 +155,9 @@ def listing_text(session: Session, lead: Lead) -> tuple[str | None, list[str], s
 
 def build_dossier(session: Session, lead: Lead) -> Dossier:
     p = lead.property
-    address = f"{(p.street_address or '').title()}, {(p.city or p.municipality or '').title()}, NJ {p.zip_code or ''}".strip()
+    from core.states import property_state
+    address = (f"{(p.street_address or '').title()}, {(p.city or p.municipality or '').title()}, {property_state(p)} "
+               f"{p.zip_code or ''}").strip()
     desc, kws, url = listing_text(session, lead)
     flags = condition_flags(desc, kws, p.year_built)
     checklist = list(NJ_CHECKLIST)

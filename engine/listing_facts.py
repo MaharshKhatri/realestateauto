@@ -117,6 +117,42 @@ def units_stated(text: str | None) -> int | None:
     return _NAME_N.get(m.group(1).lower()) if m else None
 
 
+# Annual property taxes the listing states (2026-11-15 tri-state: Pennsylvania and New York have no MOD-IV, so the
+# listing is where the tax bill comes from): "Taxes: $6,432", "annual taxes $8,120/yr", "RE taxes approx $5,900".
+# A monthly figure ("taxes $450/mo") is x12; anything outside $300-$80,000 a year is ignored.
+TAXES = re.compile(r"(?i)\b(?:annual\s+|yearly\s+|real\s+estate\s+|property\s+|re\s+|county\s*(?:&|and)\s*school\s+)*"
+                   r"tax(?:es)?\s*(?:are|is|of|:|=|-)?\s*(?:only\s+|approx(?:imately|\.)?\s*|about\s+|~\s*)?\$\s?"
+                   r"(\d{1,2},\d{3}|\d{3,5})(?:\.\d{2})?\s*(?:(/|per\s+|a\s+)\s*(mo|month|yr|year|annually))?")
+
+
+def taxes_stated(text: str | None) -> float | None:
+    """The annual property tax a listing's description states, or None."""
+    if not text:
+        return None
+    for m in TAXES.finditer(text):
+        before = text[max(0, m.start() - 20):m.start()].lower()
+        if re.search(r"(transfer|sales|income|mansion|school\s+district\s+of)\s*$", before):
+            continue
+        val = float(_n(m.group(1)))
+        if (m.group(3) or "").lower().startswith("mo"):
+            val *= 12
+        if 300 <= val <= 80000:
+            return val
+    return None
+
+
+def payload_taxes(listing: Listing | None) -> float | None:
+    """The latest annual tax in the listing's Realtor.com payload (homeharvest `tax`), stored at harvest."""
+    if listing is None:
+        return None
+    raw = listing.raw_json or {}
+    try:
+        val = float(raw.get("tax") or 0)
+    except (TypeError, ValueError):
+        return None
+    return val if 300 <= val <= 80000 else None
+
+
 def parsed(listing: Listing | None) -> dict[str, Any]:
     return dict((listing.raw_json or {}).get("parsed") or {}) if listing is not None else {}
 
@@ -127,7 +163,7 @@ def enrich(session: Session, *, limit: int | None = 400) -> dict[str, int]:
     from sqlalchemy import or_
 
     from db.models import DistressSignal
-    out = {"listings_read": 0, "sqft_found": 0, "rents_found": 0, "units_found": 0}
+    out = {"listings_read": 0, "sqft_found": 0, "rents_found": 0, "units_found": 0, "taxes_found": 0}
     live = or_(Listing.status.is_(None), Listing.status.in_(("for_sale", "active")))
     # 2026-11-14: harvested listings carry no property_id; the house is the one whose live STALE_LISTING /
     # ACTIVE_LISTING signal names the listing (offer_math.listing_for). Before this, enrich read 0 listings in the cloud.
@@ -153,7 +189,10 @@ def enrich(session: Session, *, limit: int | None = 400) -> dict[str, int]:
         rr, total = rents(lst.description)
         data = parsed(lst)
         units_text = units_stated(lst.description)
+        tax = payload_taxes(lst) or taxes_stated(lst.description)
         new = {"sqft": area, "unit_sqft": unit_area, "rents": rr, "rent_total": total, "units": units_text}
+        if tax:
+            new["taxes"] = tax
         out["listings_read"] += 1
         if new != {k: data.get(k) for k in new}:
             lst.raw_json = {**(lst.raw_json or {}), "parsed": new}
@@ -161,6 +200,14 @@ def enrich(session: Session, *, limit: int | None = 400) -> dict[str, int]:
             out["rents_found"] += 1
         if units_text:
             out["units_found"] += 1
+        if tax and not prop.annual_taxes:
+            # outside NJ there is no MOD-IV tax bill: the listing's stated / payload tax feeds the buyer's holding cost
+            prop.annual_taxes = tax
+            prop.raw_json = {**(prop.raw_json or {}), "annual_taxes_source": "listing"}
+            out["taxes_found"] += 1
+            v = prop.current_valuation
+            if v is not None:
+                v.assumptions_json = {**(v.assumptions_json or {}), "reprice": "stated annual taxes"}
         if area and not prop.sqft and not lst.sqft:
             prop.sqft, prop.sqft_source = int(area), "listing_text"
             out["sqft_found"] += 1

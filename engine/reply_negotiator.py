@@ -568,6 +568,20 @@ def _who(session: Any, lead_id: int | None, op: dict[str, str]) -> str:
     return dl.disclosure(session, lead_id, op["company"]) if session is not None else hc.investor_disclosure(op["company"])
 
 
+def _state(session: Any, lead_id: int | None) -> str:
+    from core.states import lead_state
+    if session is None or lead_id is None:
+        return "NJ"
+    from db.models import Lead
+    return lead_state(session.get(Lead, lead_id))
+
+
+def _contract_line(session: Any, lead_id: int | None) -> str:
+    """How the contract works in the house's state (NJ attorney review; PA due diligence; NY attorney-drafted)."""
+    from core.states import contract_terms_line
+    return contract_terms_line(_state(session, lead_id))
+
+
 def _terms(price: float, f: dict[str, Any], op: dict[str, str], extra: list[str], session: Any = None,
            lead_id: int | None = None) -> list[str]:
     if hc.conversational():
@@ -581,8 +595,8 @@ def _terms(price: float, f: dict[str, Any], op: dict[str, str], extra: list[str]
     lines = [f"Property: {f['address']}",
              f"Price: {hc.money(price)} cash, as-is, no mortgage or appraisal contingency, close in about {std} days{vacant_hint}.",
              "No repairs, cleanout or credits requested; the seller picks the closing date.",
-             "The agreement of sale includes a 3-business-day attorney review and a 10-business-day inspection period.",
-             *extra, ao.agent_terms_line(), _who(session, lead_id, op),
+             _contract_line(session, lead_id),
+             *extra, ao.agent_terms_line(_state(session, lead_id)), _who(session, lead_id, op),
              *hc.footer_lines(op, 'Reply "no more" and I won\'t send you offers on other listings.')]
     return lines
 

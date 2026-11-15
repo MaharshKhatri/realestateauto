@@ -101,8 +101,9 @@ def seller_parties(lead: Lead) -> tuple[str, list[str], bool]:
 
 def property_legal(lead: Lead) -> dict[str, str]:
     p = lead.property
+    from core.states import property_state
     return {"address": f"{(p.street_address or '').title()}, {(p.city or '').title() or (p.municipality or '').title()}, "
-                       f"NJ {p.zip_code or ''}".strip(),
+                       f"{property_state(p)} {p.zip_code or ''}".strip(),
             "municipality": (p.municipality or "").title(), "county": f"{p.county} County",
             "block": p.block or "____", "lot": p.lot or "____", "qual": p.qual or ""}
 
@@ -139,6 +140,12 @@ def contract_gate(lead: Lead, doc_type: str, price: float | None, explicit_price
 
     v = lead.property.current_valuation
     gate = Gate(True)
+    from core.states import lead_state, name as state_name
+    if doc_type in ("psa", "rider") and lead_state(lead) != "NJ":
+        # the PSA draft and the Item 14 / Section 37 rider are New Jersey forms; a Pennsylvania agreement of sale and a
+        # New York contract (drafted by the seller's attorney) come from the parties' attorneys
+        return Gate(False, [f"The {doc_type.upper()} draft is a New Jersey form: in {state_name(lead_state(lead))} the "
+                            "contract comes from the parties' attorneys (send the LOI)."])
     if doc_type in ("loi", "psa"):
         if v is None:
             return Gate(False, ["Underwrite the lead first (manage.py underwrite --lead <id>)."])
@@ -223,7 +230,11 @@ def build_loi(lead: Lead, price: float, today: date | None = None) -> Doc:
     review_end = nj_business_days_after(today, 3)
     from sqlalchemy.orm import object_session
 
+    from core.states import lead_state
     from engine import deal_locks as dl
+    state = lead_state(lead)
+    if state != "NJ":
+        return _build_loi_state(lead, price, today, state)
     direct = dl.direct_buyer(object_session(lead), lead.id)          # the money partner buys directly (no assignment)
     buyer = direct or buyer_entity()
     assign_line = (f"Buyer is {direct}, purchasing directly; this offer and the purchase contract are not assignable."
@@ -279,6 +290,112 @@ def build_loi(lead: Lead, price: float, today: date | None = None) -> Doc:
                             "Act requires, you will have 10 business days after signing to cancel it, the price will be at "
                             "least 82% of the property's fair market value, and closing takes place at an attorney's or "
                             "title company's office."))
+    blocks += [("p", f"This proposal expires at 5:00 p.m. on {valid:%B %d, %Y} unless accepted in writing."),
+               ("sig", [buyer, "Seller (acknowledging receipt; not binding)"])]
+    return Doc("loi", "Letter of Intent", blocks, price=price)
+
+
+def _build_loi_state(lead: Lead, price: float, today: date, state: str) -> Doc:
+    """The LOI for a Pennsylvania or New York house (2026-11-15 tri-state expansion; core/states.py).
+
+    PA: a 10-business-day inspection and due-diligence contingency with full termination and deposit refund; the buyer
+    purchases directly (its own name or a disclosed joint-venture entity it is a member of): never assigned, since Act
+    52 of 2024 makes wholesaling an equitable interest a licensed activity; transfer tax split as customary.
+    NY: subject to a formal contract drafted by the Seller's attorney and reviewed / approved by the Buyer's attorney,
+    and a 10-business-day physical inspection before contract execution; the seller pays the NY transfer tax."""
+    from sqlalchemy.orm import object_session
+
+    from core.states import name as state_name
+    from engine import deal_locks as dl
+    cfg = _cfg()
+    f = lead_facts(lead)
+    legal = property_legal(lead)
+    seller, _, estate = seller_parties(lead)
+    agent = next((c for c in lead.contacts if c.contact_type == ContactType.LISTING_AGENT and c.name), None)
+    valid = today + timedelta(days=int(cfg.get("loi_valid_days", 5)))
+    session = object_session(lead)
+    direct = dl.direct_buyer(session, lead.id)
+    company = str(settings().operator.get("company_name") or "Buyer")
+    em = money(cfg.get("earnest_money", 1000))
+    days = int(cfg.get("inspection_business_days", 10))
+    closing_days = int(cfg.get("closing_days", 30))
+    place = state_name(state)
+    if state == "PA":
+        buyer = direct or company
+        opening = ("This letter states the main terms on which Buyer proposes to purchase the property. It is **not a "
+                   "binding contract**: neither party is bound until a written agreement of sale is signed by everyone on "
+                   "title.")
+        rows = [["Deposit", f"{em}, held in escrow by the settlement/title company, fully refundable during the "
+                            "due-diligence period"],
+                ["Inspection & due diligence", f"{days} business days after the agreement of sale is signed. Buyer may "
+                                               "inspect, review title and terminate for any reason in that time with a "
+                                               "full refund of the deposit"],
+                ["Closing", f"On or before {closing_days} days after the due-diligence period, at a Pennsylvania title / "
+                            "settlement company; Seller's liens paid from the proceeds"],
+                ["Closing costs", "Realty transfer tax (state and local) split equally between Buyer and Seller as "
+                                  "customary; each party pays its other customary costs"],
+                ["Structure", "Direct purchase as principal: one deed and one transfer tax, no assignment"]]
+        assign_line = (f"Buyer is {direct}, purchasing directly; this offer and the agreement of sale are not assignable."
+                       if direct else
+                       f"Buyer ({company}) purchases directly as a principal and takes title at closing, in its own name "
+                       "or through a single-purpose joint-venture entity in which Buyer is a member, named before the "
+                       "agreement of sale is signed. This offer and the agreement of sale are not assigned or sold to "
+                       "anyone for a fee.")
+        attorney = ("The Seller is encouraged to have a Pennsylvania attorney review the agreement of sale before signing. "
+                    "There is no obligation and no pressure to accept.")
+    else:                                                       # NY
+        buyer = direct or buyer_entity()
+        opening = ("This letter states the main terms on which Buyer proposes to purchase the property. It is **not a "
+                   "binding contract**. This offer is subject to a formal contract of sale drafted by the Seller's "
+                   "attorney and reviewed and approved by the Buyer's attorney, and to a "
+                   f"{days}-business-day physical inspection of the property prior to contract execution.")
+        rows = [["Deposit", f"{em} on signing the contract of sale, held in escrow by the Seller's attorney"],
+                ["Inspection", f"{days} business days of physical inspection before the contract of sale is signed; "
+                               "Buyer may withdraw this offer during that time"],
+                ["Contract", "Drafted by the Seller's attorney; reviewed and approved by the Buyer's attorney"],
+                ["Closing", f"On or before {closing_days} days after the contract of sale is signed, at a New York "
+                            "title closing; Seller's liens paid from the proceeds"],
+                ["Closing costs", "Seller pays the New York State real estate transfer tax and any city transfer tax; "
+                                  "each party pays its own attorney and other customary costs"]]
+        assign_line = (f"Buyer is {direct}, purchasing directly; this offer and the contract of sale are not assignable."
+                       if direct else
+                       f"Buyer may assign its contract to another investor (\"{buyer_entity()}\") only as the contract of "
+                       "sale allows. The price and terms to the Seller do not change, and any assignment fee is paid by "
+                       "the assignee, not the Seller.")
+        attorney = ("The Seller's attorney drafts the contract of sale and represents the Seller; there is no obligation "
+                    "and no pressure to accept.")
+    blocks: list[tuple[str, Any]] = [
+        ("h1", "Letter of Intent to Purchase Real Estate"),
+        ("p", f"Date: {today:%B %d, %Y}"),
+        ("p", f"To: {seller}" + (f", c/o {agent.name}{' — ' + agent.company if agent.company else ''} (listing agent)"
+                                 if agent else "")),
+        ("p", f"From: {buyer} (\"Buyer\")"),
+        ("p", f"Re: {legal['address']}" + (f", {legal['county']}" if legal.get("county") else "")),
+        ("p", opening),
+        ("table", [["Term", "Proposal"],
+                   ["Purchase price", money(price)],
+                   ["Payment", "All cash at closing; no mortgage or appraisal contingency"],
+                   ["Condition", "As-is, where-is; Seller makes no repairs; Buyer may remove left-behind items"],
+                   *rows,
+                   ["Possession", "Vacant and broom-clean at closing" if f.get("units") in (None, 1)
+                    else "Vacant, or subject to existing leases with rent roll and security deposits transferred"],
+                   ["Title", f"Marketable and insurable title, insured by a {place} title insurer"]]),
+        ("h2", "Disclosures"),
+        ("ul", ["Buyer is a real estate investor acting as a principal — **not a licensed real estate broker or agent** — "
+                "and does not represent the Seller.", assign_line, attorney]),
+    ]
+    if estate:
+        blocks.append(("p", "Estate sale: the agreement is signed by the court-appointed personal representative (Letters "
+                            "Testamentary or of Administration); any estate or inheritance-tax clearance is delivered at "
+                            "closing, and Buyer will work to the estate attorney's timeline."))
+    if in_foreclosure(lead):
+        rule = ("New York's Home Equity Theft Prevention Act (Real Property Law 265-a) protects owner-occupants: the "
+                "contract will be prepared by an attorney in the form the Act requires, with its notice and cancellation "
+                "rights. " if state == "NY" else "")
+        blocks.append(("p", "The property is the subject of a foreclosure action. The mortgage and any other liens are paid "
+                            "from the sale proceeds at closing. " + rule + "Buyer is not offering to stop, delay or "
+                            "negotiate the foreclosure and is not acting as the Seller's advisor; free counseling is "
+                            "available from HUD-approved housing counselors (1-800-569-4287)."))
     blocks += [("p", f"This proposal expires at 5:00 p.m. on {valid:%B %d, %Y} unless accepted in writing."),
                ("sig", [buyer, "Seller (acknowledging receipt; not binding)"])]
     return Doc("loi", "Letter of Intent", blocks, price=price)
