@@ -2023,6 +2023,75 @@ def daily_openers(limit: int, *, at: str = "10:30", now: datetime | None = None,
     return out
 
 
+def drip_openers(limit: int, *, now: datetime | None = None, smtp_factory: Any = None,
+                 sleep: Callable[[float], Any] | None = None) -> dict[str, Any] | None:
+    """The scale-up drip (operator 2026-11-14: 80 listing-agent openers a day, 4.5-6.5 minutes apart, every day 8-8).
+
+    Called on every desk run. At most ONE new cold opener per run, and only when (1) today's openers are under `limit`,
+    (2) the day is on pace (`cold_guard.on_pace`: no morning burst; a slow hour is made up later) and (3) the shared
+    cold clock allows it (`cold_guard.cold_gap_ok`; partner notes share it). Day-3 / Day-7 nudges on unanswered threads
+    and Touch 2 cards ride along in the same run (up to `outreach.drip_followups_per_run`, 25-60 s apart): they are
+    "on top" of the 80 and don't move the clock. The same picks, gates, caps and logging as the 🚀 batch.
+    None = nothing due (off day, outside send hours, cold mail paused, nothing to send)."""
+    from engine import cold_guard
+    t = now_eastern(now)
+    if limit <= 0 or t.weekday() not in opener_days() or not in_send_hours(now):
+        return None
+    ok, _why = ao.smtp_ready()
+    if not ok:
+        return None
+    today = t.date().isoformat()
+    follow_cap = int((settings().get("outreach") or {}).get("drip_followups_per_run", 3))
+    with session_scope() as s:
+        if cold_guard.paused(s, now):
+            return None                            # bounces / a Gmail warning: openers wait
+        row = s.get(SwarmState, DAILY_KEY)
+        state = dict(row.value_json or {}) if row is not None else {}
+        if state.get("date") != today:
+            state = {"date": today, "sent_total": 0, "nudges": 0, "mode": "drip"}
+        sent_today = int(state.get("sent_total") or 0)
+        opener_ok = cold_guard.on_pace(sent_today, limit, t) and cold_guard.cold_gap_ok(s, now)
+        room = int((settings().get("outreach", {}) or {}).get("daily_email_limit", 25)) - ao.sent_last_24h(
+            s, now, cold_only=True)
+        picked, _skipped = pick_cards(s, max(0, min(room, follow_cap + 4)), now)
+    chosen, opener = [], None
+    for item in picked:
+        if item["kind"] in ("followup", "touch2"):
+            if sum(1 for c in chosen if c["kind"] in ("followup", "touch2")) < follow_cap:
+                chosen.append(item)
+        elif opener is None and opener_ok:
+            opener = item
+    if opener is not None:
+        chosen.append(opener)                      # the new cold e-mail goes last, after the thread follow-ups
+    if not chosen:
+        return None
+    with _campaign_lock:
+        if campaign.running:
+            return None
+        campaign.__init__()
+        campaign.running, campaign.total = True, len(chosen)
+        campaign.started_at = datetime.now().isoformat(timespec="seconds")
+    try:
+        run_daily_outbound_autopilot(now=now, smtp_factory=smtp_factory, sleep=sleep, picked=chosen)
+    finally:
+        campaign.running = False
+        campaign.finished_at = datetime.now().isoformat(timespec="seconds")
+    sent_ids = {x["lead_id"] for x in campaign.log if x.get("status") == "sent"}
+    opened = int(opener is not None and opener["lead_id"] in sent_ids)
+    nudged = sum(1 for c in chosen if c is not opener and c["lead_id"] in sent_ids)
+    with session_scope() as s:
+        if opened:
+            cold_guard.note_cold_send(s, now)
+        row = s.get(SwarmState, DAILY_KEY)
+        if row is None:
+            row = SwarmState(key=DAILY_KEY, value_json={})
+            s.add(row)
+        row.value_json = {**state, "sent_total": sent_today + opened, "nudges": int(state.get("nudges") or 0) + nudged,
+                          "limit": limit, "last": t.isoformat(timespec="seconds")}
+    return {"started": True, "sent": opened + nudged, "openers": opened, "followups": nudged,
+            "openers_today": sent_today + opened, "message": campaign.message}
+
+
 def send_custom_reply(session: Session, lead_id: int, text: str, *, subject: str | None = None,
                       price: float | None = None, now: datetime | None = None, smtp_factory: Any = None,
                       allow_over_walkaway: bool = False, to: str | None = None) -> dict[str, Any]:

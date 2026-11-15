@@ -604,6 +604,20 @@ def send_due(session_factory: Any = None, *, now: datetime | None = None, smtp_f
             partner_ok = (biz_any and not held and used[PRIORITY_PITCH] + used[PRIORITY_SPECIALTY]
                           < cap[PRIORITY_PITCH] + cap[PRIORITY_SPECIALTY]
                           and not (last_partner and utcnow() - last_partner < partner_gap * 0.9))
+            first_ok = True
+            if cold_guard.shared_clock():
+                # 2026-11-14 scale-up: one clock for every cold e-mail (listing-agent openers included), 4.5-6.5
+                # minutes apart, and the day's first touches spread evenly over 8 AM-8 PM (no morning burst)
+                clock_ok = cold_guard.cold_gap_ok(s, now)
+                midnight = cold_guard._utc(t_now.replace(hour=0, minute=0, second=0, microsecond=0))
+                firsts_today = int(s.scalar(select(func.count(FirmOutbox.id)).where(
+                    FirmOutbox.status == "sent", FirmOutbox.sent_at >= midnight,
+                    FirmOutbox.kind.in_(FIRST_TOUCH_KINDS))) or 0)
+                paced = cold_guard.on_pace(firsts_today, cap[PRIORITY_PITCH] + cap[PRIORITY_SPECIALTY], t_now)
+                cold_ok = biz and not held and clock_ok
+                partner_ok = (biz_any and not held and clock_ok and paced and used[PRIORITY_PITCH]
+                              + used[PRIORITY_SPECIALTY] < cap[PRIORITY_PITCH] + cap[PRIORITY_SPECIALTY])
+                first_ok = paced
             conds = []
             if partner_ok:
                 conds.append(FirmOutbox.kind == "partner_note")
@@ -611,7 +625,7 @@ def send_due(session_factory: Any = None, *, now: datetime | None = None, smtp_f
                 conds.append(FirmOutbox.priority == PRIORITY_REPLY)
             if cold_ok:
                 pitch_ps = [p for p in (PRIORITY_PITCH, PRIORITY_SPECIALTY) if used[p] < cap[p]]
-                if pitch_ps:
+                if pitch_ps and first_ok:
                     conds.append(FirmOutbox.kind.in_(FIRST_TOUCH_KINDS) & (FirmOutbox.kind != "partner_note")
                                  & FirmOutbox.priority.in_(pitch_ps))
                 if nudges_used < nudge_cap:
@@ -680,6 +694,8 @@ def send_due(session_factory: Any = None, *, now: datetime | None = None, smtp_f
         with scope() as s:
             r = s.get(FirmOutbox, rid)
             r.status, r.message_id, r.sent_at, r.attachments_json = "sent", mid, utcnow(), []
+            if r.priority > PRIORITY_REPLY and cold_guard.shared_clock():
+                cold_guard.note_cold_send(s, now)       # the next cold e-mail (opener or note) waits 4.5-6.5 min
             t = s.get(FirmTarget, r.target_id) if r.target_id else None
             if t is not None:
                 t.last_contact_at = _now(now)

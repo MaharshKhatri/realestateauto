@@ -984,8 +984,19 @@ def _work(task: str, *, approve_id: int | None, now: datetime | None, smtp_facto
             out["refresh"] = "ok" if r.returncode == 0 else f"exit {r.returncode}"
         except subprocess.TimeoutExpired:
             out["refresh"] = f"cut off at {limit // 60} min"
+    if task in ("refresh", "facts"):
+        # Every live listing's own words (engine/listing_facts.py): stated living area, rents and "2-family" /
+        # "triplex" (2026-11-14 scale-up: the clone tiers need them; agents reply 54% vs 38% when the area is on record).
+        # Text only, seconds for thousands of listings; a found area queues the house for a live re-value.
+        try:
+            from engine import listing_facts
+            with session_scope() as s:
+                lf = listing_facts.enrich(s, limit=None)
+            out.update({f"facts_{k}": v for k, v in lf.items()})
+        except Exception as exc:                   # noqa: BLE001 - reported by name only (public log)
+            out["facts_error"] = type(exc).__name__
     from engine.offer_math import PRICING_VERSION
-    if task in ("recalibrate", "refresh") or _state_get("pricing_version") != PRICING_VERSION:
+    if task in ("recalibrate", "refresh", "facts") or _state_get("pricing_version") != PRICING_VERSION:
         # New pricing rules (or fresh data): re-price every stored valuation offline (~20 s for 2,000) before any send.
         from engine import quant_pricing
         with session_scope() as s:
@@ -1031,6 +1042,20 @@ def _work(task: str, *, approve_id: int | None, now: datetime | None, smtp_facto
             out["new_valued"] = int(((r.metrics_json or {}).get("valued") or 0) if r is not None else 0)
         except Exception:                          # noqa: BLE001
             out["new_value_error"] = 1
+    if task == "facts":
+        # The backfill (operator 2026-11-14): every house the parser just gave a living area is re-valued live with
+        # recent sold comps, fixers first, inside a 45-minute budget (Realtor.com stays throttled; a refusal stops it),
+        # then the clone tiers are counted (counts only in the public log).
+        from engine import lead_scoring
+        from engine.offer_math import trickle
+        try:
+            with session_scope() as s:
+                tr = trickle(s, limit=2000, budget_seconds=45 * 60, daily_cap=10 ** 6)
+            out.update(revalued=int(tr.get("trickle") or 0), revalue_left=int(tr.get("trickle_left") or 0))
+        except Exception as exc:                   # noqa: BLE001 - reported by name only (public log)
+            out["revalue_error"] = type(exc).__name__
+        with session_scope() as s:
+            out.update(lead_scoring.tier_counts(s))
     if task == "value":
         # Price the listings a harvest brought in (2026-11-04: the first cloud harvest found 1,567 unvalued listings
         # and used 42 of the refresh's 45 minutes): after 9 PM / before 7 AM up to 70 minutes, in the day 30.
@@ -1137,11 +1162,18 @@ def _work(task: str, *, approve_id: int | None, now: datetime | None, smtp_facto
                         out.update({k: v for k, v in partner_blast.auto_run(s, now).items() if v})
                 except Exception as exc:          # noqa: BLE001 - reported by name only (public log)
                     out["auto_blast_error"] = type(exc).__name__
-                d = gm.daily_openers(int(os.environ.get("DAILY_OPENERS", "30")),
-                                     at=os.environ.get("OPENER_WAVES", "10:30,14:00,16:30"), now=now,
-                                     smtp_factory=smtp_factory, background=False)
-                if d is not None:
-                    out["openers"] = int(d.get("sent") or 0)
+                if os.environ.get("OPENER_DRIP", "off").strip().lower() == "on":
+                    # 2026-11-14 scale-up: one opener per run on the shared 4.5-6.5 minute clock, evenly paced
+                    d = gm.drip_openers(int(os.environ.get("DAILY_OPENERS", "30")), now=now, smtp_factory=smtp_factory)
+                    if d is not None:
+                        out.update(openers=int(d.get("openers") or 0), nudges=int(d.get("followups") or 0),
+                                   openers_today=int(d.get("openers_today") or 0))
+                else:
+                    d = gm.daily_openers(int(os.environ.get("DAILY_OPENERS", "30")),
+                                         at=os.environ.get("OPENER_WAVES", "10:30,14:00,16:30"), now=now,
+                                         smtp_factory=smtp_factory, background=False)
+                    if d is not None:
+                        out["openers"] = int(d.get("sent") or 0)
         except (OSError, imaplib.IMAP4.error, smtplib.SMTPException) as exc:
             # Gmail dropped the line (2026-11-05: a TimeoutError and an IMAP "abort" each failed a whole run). What was
             # read or sent is committed per message; the next run ~6 minutes later picks up from the last UID it saw.

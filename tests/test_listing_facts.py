@@ -41,5 +41,5 @@ def test_enrich_saves_a_stated_area_and_queues_a_live_revalue(db):
     assert out["sqft_found"] == 1 and (p.sqft, p.sqft_source) == (2100, "listing_text")
     assert p.current_valuation.assumptions_json.get("revalue") == "stated living area"
     lst = db.query(Listing).filter_by(property_id=p.id).one()
-    assert lf.parsed(lst) == {"sqft": 2100, "unit_sqft": 1050, "rents": [1900, 2000], "rent_total": 3900}
+    assert lf.parsed(lst) == {"sqft": 2100, "unit_sqft": 1050, "rents": [1900, 2000], "rent_total": 3900, "units": 2}
     assert lf.enrich(db)["sqft_found"] == 0                       # once: the property has its area now

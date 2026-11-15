@@ -27,7 +27,7 @@ import logging
 import os
 import smtplib
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from email.message import EmailMessage
 from email.utils import make_msgid
 from pathlib import Path
@@ -594,6 +594,44 @@ def followup_time(now: datetime | None = None) -> datetime:
     return datetime.combine(day, time(10))
 
 
+def nudge_days() -> list[int]:
+    """Days after a cold first touch when an unanswered agent gets a one-line nudge (operator 2026-11-14: Day 3 and
+    Day 7, then nothing). Empty = the old cadence (a nudge 48 hours after every touch)."""
+    return [int(x) for x in ((settings().get("outreach") or {}).get("nudge_days") or [])]
+
+
+def _at_ten(day: date) -> datetime:
+    if day.weekday() == 6:
+        day += timedelta(days=1)
+    return datetime.combine(day, time(10))
+
+
+def first_followup(now: datetime | None = None, engaged: bool = False) -> datetime:
+    """When the follow-up after a first touch is due: Day 3 for a cold one (with `nudge_days`), else 48 hours."""
+    days = nudge_days()
+    if engaged or not days:
+        return followup_time(now)
+    return _at_ten(_eastern(now).date() + timedelta(days=days[0]))
+
+
+def next_nudge(session: Session, lead: Lead, now: datetime | None = None) -> datetime | None:
+    """After a nudge to an agent who never answered: the next one (Day 7 counted from the first touch), or None when
+    the cadence is done. Without `nudge_days`, the old 48-hour follow-up."""
+    days = nudge_days()
+    if not days:
+        return followup_time(now)
+    first = session.scalar(select(Interaction).where(
+        Interaction.lead_id == lead.id, Interaction.outcome.in_((OPENER_OUTCOME, "AGENT_INQUIRY_SENT", SENT_OUTCOME)))
+        .order_by(Interaction.occurred_at.desc(), Interaction.id.desc()).limit(1))
+    if first is None or first.occurred_at is None:
+        return followup_time(now)
+    sent = int(session.scalar(select(func.count(Interaction.id)).where(
+        Interaction.lead_id == lead.id, Interaction.outcome == "AGENT_FOLLOWUP_SENT",
+        Interaction.occurred_at >= first.occurred_at)) or 0)
+    k = sent + 1                                            # this nudge's number (it is logged right after)
+    return _at_ten(first.occurred_at.date() + timedelta(days=days[k])) if k < len(days) else None
+
+
 def record_sent(session: Session, lead: Lead, packet: AgentPacket, channel: str, now: datetime | None = None,
                 message_id: str | None = None, engaged: bool = False) -> str:
     """Log the outreach, move the lead to OFFER_SENT_TO_AGENT and schedule the 48-hour follow-up call.
@@ -609,17 +647,17 @@ def record_sent(session: Session, lead: Lead, packet: AgentPacket, channel: str,
                             outcome=OPENER_OUTCOME if packet.kind == "opener" else "AGENT_INQUIRY_SENT",
                             notes=packet.subject, email_message_id=message_id,
                             debrief_json={"packet": {"kind": packet.kind}, "engaged": engaged},
-                            next_followup_at=followup_time(now),
+                            next_followup_at=first_followup(now, engaged),
                             occurred_at=_eastern(now))
         session.add(inter)
-        lead.next_followup_at = followup_time(now)
+        lead.next_followup_at = first_followup(now, engaged)
         lead.last_contact_at = _eastern(now)
         session.flush()
         return lead.status_stage
     if packet.anchor:
         lead.offer_amount = packet.anchor
     r = crm.log_call(session, lead, outcome, notes=f"{packet.subject} — {money(packet.anchor)} / {money(packet.best)}",
-                     contact=contact, channel=channel, followup_at=followup_time(now), now=now,
+                     contact=contact, channel=channel, followup_at=first_followup(now, engaged), now=now,
                      debrief={"packet": {"kind": packet.kind, "anchor": packet.anchor, "best": packet.best},
                               "engaged": engaged})
     if message_id:

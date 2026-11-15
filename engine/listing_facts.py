@@ -99,16 +99,35 @@ def rents(text: str | None) -> tuple[list[int], int | None]:
     return found, total
 
 
+_WORD_N = {"two": 2, "three": 3, "four": 4, "2": 2, "3": 3, "4": 4}
+UNITS = re.compile(r"(?i)\b(two|three|four|[234])[- ]?(?:family|fam\b|unit(?:s)?\s+(?:home|house|building|property|"
+                   r"multi)|units?\b(?=[^.]{0,20}\b(?:rent|tenant|income|investment)))")
+UNITS_NAME = re.compile(r"(?i)\b(duplex|triplex|fourplex|four-plex|quadplex|4-plex|3-plex|2-plex)\b")
+_NAME_N = {"duplex": 2, "2-plex": 2, "triplex": 3, "3-plex": 3, "fourplex": 4, "four-plex": 4, "quadplex": 4, "4-plex": 4}
+
+
+def units_stated(text: str | None) -> int | None:
+    """A 2-4 family the listing names ("legal 2-family", "triplex", "3 unit building"); None when it doesn't say."""
+    if not text:
+        return None
+    m = UNITS.search(text)
+    if m:
+        return _WORD_N.get(m.group(1).lower())
+    m = UNITS_NAME.search(text)
+    return _NAME_N.get(m.group(1).lower()) if m else None
+
+
 def parsed(listing: Listing | None) -> dict[str, Any]:
     return dict((listing.raw_json or {}).get("parsed") or {}) if listing is not None else {}
 
 
-def enrich(session: Session, *, limit: int = 400) -> dict[str, int]:
-    """Read the stated area and rents of live listings; save the area on properties that have none. Counts only."""
-    out = {"listings_read": 0, "sqft_found": 0, "rents_found": 0}
-    rows = session.scalars(select(Listing).where(Listing.status.in_(("for_sale", "active", None)),
-                                                 Listing.description.is_not(None), Listing.property_id.is_not(None))
-                           .order_by(Listing.last_seen_at.desc()).limit(limit)).all()
+def enrich(session: Session, *, limit: int | None = 400) -> dict[str, int]:
+    """Read the stated area, rents and unit count of live listings; save the area on properties that have none. Counts
+    only. `limit=None` reads every live listing (the backfill, desk task `facts`, and the morning refresh)."""
+    out = {"listings_read": 0, "sqft_found": 0, "rents_found": 0, "units_found": 0}
+    q = (select(Listing).where(Listing.status.in_(("for_sale", "active", None)), Listing.description.is_not(None),
+                               Listing.property_id.is_not(None)).order_by(Listing.last_seen_at.desc()))
+    rows = session.scalars(q.limit(limit) if limit else q).all()
     for lst in rows:
         prop = session.get(Property, lst.property_id)
         if prop is None:
@@ -117,12 +136,15 @@ def enrich(session: Session, *, limit: int = 400) -> dict[str, int]:
         area, unit_area = living_area(lst.description, units)
         rr, total = rents(lst.description)
         data = parsed(lst)
-        new = {"sqft": area, "unit_sqft": unit_area, "rents": rr, "rent_total": total}
+        units_text = units_stated(lst.description)
+        new = {"sqft": area, "unit_sqft": unit_area, "rents": rr, "rent_total": total, "units": units_text}
         out["listings_read"] += 1
         if new != {k: data.get(k) for k in new}:
             lst.raw_json = {**(lst.raw_json or {}), "parsed": new}
         if total:
             out["rents_found"] += 1
+        if units_text:
+            out["units_found"] += 1
         if area and not prop.sqft and not lst.sqft:
             prop.sqft, prop.sqft_source = int(area), "listing_text"
             out["sqft_found"] += 1

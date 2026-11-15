@@ -1584,6 +1584,43 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     "will not work", "not (the) offer he is looking (for)", "not looking for a sale to a flipper", "would not go much
     below" are noes.
   - Tests pin the pre-CEO behavior for the shared fixtures (`conftest._pre_ceo_engine`); the new rules have their own.
+- **The scale-up: 110 cold e-mails a day** (operator 2026-11-14, "maximum outreach on the two things that convert";
+  `tests/test_scale_up.py`):
+  - **Volume**: 80 listing-agent openers a day on clone deals (desk.yml `DAILY_OPENERS` "80", every day) + 30 partner /
+    buyer notes (`research_firm.ramp` [30]); the frozen subscription streams (s2-s7, s9-s13) still send 0 cold.
+    `outreach.daily_email_limit` 140 (openers + room for nudges), `reply_daily_limit` 250 (Gmail allows ~500).
+  - **One clock** (`cold_guard.cold_gap_ok` / `note_cold_send`, `outreach.cold_gap_minutes` [4.5, 6.5],
+    `shared_cold_clock`): every cold first touch (an opener or a partner / buyer note) waits a random 4.5-6.5 minutes
+    after the last one; `cold_guard.on_pace` spreads each daily cap evenly over 8 AM-8 PM (an hour's share + 1, the
+    shortfall made up later). Replies, approved answers and nudges in an existing thread don't wait for it.
+  - **The drip** (`gmail_autopilot.drip_openers`, desk.yml `OPENER_DRIP` "on", `CYCLE_SECONDS` 300 for a ~6-minute
+    cycle): each desk run sends at most ONE new opener (when the clock and the pace allow) plus up to
+    `outreach.drip_followups_per_run` (3) Day-3 / Day-7 nudges and Touch 2 cards, same gates and logging as the 🚀
+    batch; swarm_state `daemon_daily_openers` counts the day's openers and nudges. `OPENER_DRIP` "off" = the old waves.
+  - **Day 3 and Day 7** (`outreach.nudge_days` [3, 7], `agent_outreach.first_followup` / `next_nudge`): an unanswered
+    cold first touch gets a one-line nudge on Day 3 and Day 7 (10:00, Sunday -> Monday), then nothing; a live thread
+    keeps the 48-hour follow-up. Empty `nudge_days` = the old 48-hour cadence.
+  - **Clone tiers** (`clone.tiers`, `lead_scoring._tiered`, `tier_floors` [0.78, 0.72, 0.65]): Tier 1 = our offer at
+    78-94% of the ask on a 2-4 family, fixer, listed foreclosure or 60+ days; Tier 2 = 72-78% with a motivation sign
+    (price cut, tenants / rents, estate, "as-is" / "cash only", fixer words, 75+ days) plus any other 75-94% listing;
+    Tier 3 = a fixer / estate / 2-4 family / listed foreclosure in `tier3_counties` or an investor town whose living area
+    isn't on record yet (the opener asks "still available?"; the seller's net comes before any price), 65%+ when we have
+    a number. Never retail, off the market, outside $180K-$900K or above 94%. The 75% floor still governs any written
+    number (Touch 2 at 72-75% is the ask-first net question unless the seller is distressed).
+  - **Listing facts everywhere** (`listing_facts.enrich(limit=None)`, `units_stated`): the morning refresh and desk task
+    `facts` read every live listing's stated living area, rents and "2-family" / "triplex" / "3 unit" (kept in
+    `Listing.raw_json["parsed"]["units"]`; the clone score uses it, the property record isn't changed). Task `facts` then
+    re-prices everything offline and re-values every newly sized house live (`offer_math.trickle`, 45-minute budget,
+    Realtor.com throttled) and prints the tier counts (`tier1` / `tier2` / `tier3` + `_new` = never e-mailed).
+  - **Harvest** (`stale_listing_distress_agent.qualifies`): every price cut and every 2-4 family comes in whatever the
+    days on market (was 60+ days, cuts at 45+, distress words); 8 more investor ZIPs (Sayreville, Red Bank, Belmar,
+    Bradley Beach, Keyport, Lodi, Clifton); back-on-market houses come from s8's status snapshot.
+  - **Partner notes in every live county** (`partner_auto`: `daily_sweep`, `house_gap_days` 7, `county_gap_days` 2,
+    `max_per_day` 6, `limit` 15, `live_days` 21): besides the blast when a reply turns warm, every house with our number
+    on the table and the agent in touch inside 21 days re-blasts its county (county + product + band only) every 7
+    days, a county at most every 2 days, one note per address per 14 days; the outbox paces them on the shared clock.
+  - The bounce / Gmail-block auto-pause, the DNS check, the stop lists and the warm-thread hold are unchanged and cover
+    the new volume. Tests pin the old behavior for the shared fixtures (`conftest._pre_ceo_engine`).
 - **Tests never touch Gmail**: tests/conftest.py points IMAP at a closed local port (WHOLESALING_IMAP_HOST / _PORT),
   and tests/test_gmail_autopilot.py serves messages from a fake IMAP connection and records sends on a fake SMTP.
 

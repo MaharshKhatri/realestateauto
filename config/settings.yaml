@@ -48,13 +48,20 @@ ai:
 outreach:
   # B2B listing-agent offers (engine/agent_outreach.py). SMTP is optional: set SMTP_USER / SMTP_APP_PASSWORD
   # (a Gmail app password) in .env; mailto:/copy work without it.
-  daily_email_limit: 40              # COLD e-mails (openers, first offers, nudges) per rolling 24 hours, never bulk
+  daily_email_limit: 140             # COLD listing-agent e-mails (openers, first offers, nudges) per rolling 24 hours:
+                                     # 2026-11-14 scale-up = 80 openers (desk.yml DAILY_OPENERS) + room for the Day-3 /
+                                     # Day-7 nudges on top; the 30 partner / buyer notes count in research_firm
+  cold_gap_minutes: [4.5, 6.5]       # 2026-11-14: one cold e-mail (opener or partner note) every 4.5-6.5 minutes, random
+  shared_cold_clock: true            # openers (gmail_autopilot.drip_openers) and partner notes (firm_outbox) share it
+  drip_followups_per_run: 3          # Day-3 / Day-7 nudges + Touch 2 cards sent alongside a drip run (not on the clock)
+  nudge_days: [3, 7]                 # an unanswered cold first touch gets a one-line nudge on Day 3 and Day 7, then none
   conversational_replies: true       # replies to an agent who wrote back: no Offer Summary / Details block, no postal or
                                      # opt-out line (cold first touches keep them), one who's-buying line on a priced
                                      # answer; the attached LOI keeps the full disclosure (operator 2026-11-14)
                                      # (25 -> 40 on 2026-11-03: 8 replies from the first 25; go to 60 only after two weeks
                                      # with bounces under 2% and nothing marked spam)
-  reply_daily_limit: 150             # all e-mails incl. answers to agents who wrote back (Gmail allows ~500/day)
+  reply_daily_limit: 250             # all e-mails incl. answers to agents who wrote back (Gmail allows ~500/day); 150 ->
+                                     # 250 on 2026-11-14 for 110 cold a day + nudges + replies
   smtp_host: "smtp.gmail.com"
   smtp_port: 465
   smtp_retry_waits: [5, 20]          # Gmail hung up / said "try again later": wait, try again (the Sent folder is
@@ -199,7 +206,7 @@ markets:
 
 stale_listings:
   # agents/scrapers/stale_listing_distress_agent.py (homeharvest / Realtor.com: low volume, cached, 2 s between calls).
-  min_days_on_market: 60             # stale = this many days on market (price cuts qualify at 45, distress words always)
+  min_days_on_market: 60             # stale = this many days on market (price cuts, 2-4 families and distress words always)
   max_list_price: 900000
   deactivate_after_missed_harvests: 3   # a listing missing from its ZIP's last 3 successful harvests is off the market
                                         # (pending / contingent / sold drop out at once)
@@ -248,7 +255,10 @@ stale_listings:
     # Somerset: Franklin Twp (Somerset, Franklin Park), Bound Brook, Manville, Somerville, Bridgewater
      "08873", "08823", "08805", "08835", "08876", "08807",
     # Morris: Dover, Morristown, Parsippany, Rockaway, Wharton, Boonton, Butler
-     "07801", "07960", "07054", "07866", "07885", "07005", "07405"]
+     "07801", "07960", "07054", "07866", "07885", "07005", "07405",
+    # Added 2026-11-14 (scale-up): investor towns the harvest missed. Sayreville; Monmouth shore near the Asbury Park
+    # deals: Red Bank, Belmar, Bradley Beach, Keyport; Bergen / Passaic: Lodi, Clifton (07013, 07014)
+     "08872", "07701", "07719", "07720", "07735", "07644", "07013", "07014"]
 
 underwrite:
   new_listing_cap: 300               # value_new_listings: listing leads with no valuation, valued per run
@@ -403,7 +413,8 @@ research_firm:
                                      # at full ramp (operator, 2026-11-10: stay on the personal Gmail at $0 with 2-sentence
                                      # plain-text openers, no attachments on Touch 1); with the 15 listing-agent openers
                                      # that is ~45 cold first touches a day.
-  ramp: [14]                         # first touches a day by week since the first B2B pitch (2026-11-09), e.g. [20, 30]
+  ramp: [30]                         # first touches a day by week since the first B2B pitch (2026-11-09), e.g. [20, 30]
+                                     # 2026-11-14 scale-up: 30 partner / buyer notes a day (frozen streams still send 0)
                                      # (engine/cold_guard.py); [] = the caps from day 1. Operator 2026-11-12: 30 a day;
                                      # 2026-11-14 CEO split: 40 cold a day = 26 listing-agent openers (Flywheel A,
                                      # desk.yml DAILY_OPENERS) + 14 money-partner / buyer notes (Flywheel B, here)
@@ -478,6 +489,11 @@ clone:
   fallback_ratio: 0.72             # ...down to 72% only on days with fewer than `fallback_when` candidates at 75-94%
   fallback_when: 15
   corridor: [0.75, 0.94]           # operator 2026-11-14
+  tiers: true                      # 2026-11-14 scale-up: fill the 80 daily openers in strict tiers (lead_scoring._tiered)
+  tier_floors: [0.78, 0.72, 0.65]  # Tier 1 78-94% on 2-4 fam / fixer / listed foreclosure / 60+ days; Tier 2 72-78% with
+                                   # a motivation sign (+ any other 75-94%); Tier 3 fixer / estate / 2-4 fam / foreclosure
+                                   # with no living area yet, in a top county or investor town, 65%+ when we have a number
+  tier3_counties: [Monmouth, Middlesex, Union, Essex, Passaic, Hudson, Somerset, Mercer]
   min_ask: 180000                  # $180K-$900K asks: what local flippers fund (a $1.9M estate isn't a clone)
   max_ask: 900000
   investor_towns: [Asbury Park, Neptune, Neptune City, Long Branch, Keansburg, New Brunswick, Edison, Plainfield,
@@ -489,10 +505,14 @@ partner_auto:
   # $25,000 of our final, or asks for proof of funds on a house we can price, the desk e-mails that county's best
   # buyers and investor agents for a co-buyer (one blast per house, county + product + a rounded band, never the address).
   enabled: true
-  limit: 10
+  limit: 15                        # recipients per blast (2026-11-14 scale-up: 10 -> 15)
   counter_within: 25000
-  max_per_day: 2
+  max_per_day: 6                   # blasts a day (2 -> 6): the 30 notes a day are paced by the firm outbox
   recipient_gap_days: 14           # one partner note per address per 14 days, whatever the house
+  county_gap_days: 2               # a county hears from us at most every 2 days (was 7)
+  daily_sweep: true                # every county with a live offer gets its co-buyer note again every house_gap_days
+  house_gap_days: 7
+  live_days: 21                    # a live offer: our number on the table and the agent in touch inside 21 days
 
 deal_locks:
   # engine/deal_locks.py (operator 2026-11-14): a lead with an offer on record (offer_amount, an offer stage or an offer

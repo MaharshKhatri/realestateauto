@@ -50,6 +50,7 @@ class CloneScore:
     why_not: str = ""
     parts: dict[str, float] = field(default_factory=dict)
     facts: dict[str, Any] = field(default_factory=dict)
+    tier: int = 0                       # 1-3 when `clone.tiers` is on (operator 2026-11-14 scale-up), else 0
 
 
 def offer_ratio(v: Valuation | None, ask: float | None) -> float | None:
@@ -87,8 +88,10 @@ def score(session: Session, lead: Lead, *, floor: float | None = None) -> CloneS
         return out
     text = om.listing_text(session, lead) or ""
     cond = om.condition(session, lead)
-    units = int(p.dwellings or 1)
-    rents = listing_facts.parsed(lst).get("rent_total") if lst is not None else None
+    facts_parsed = listing_facts.parsed(lst) if lst is not None else {}
+    # the listing's own "2-family" / "triplex" counts too (engine/listing_facts.py); the property record isn't changed
+    units = max(int(p.dwellings or 1), int(facts_parsed.get("units") or 1))
+    rents = facts_parsed.get("rent_total")
     dom = int(lst.days_on_market) if lst is not None and lst.days_on_market is not None else None
     cut = bool(lst is not None and lst.price_reduced)
     towns = {t.lower() for t in (c.get("investor_towns") or DEFAULT_TOWNS)}
@@ -136,6 +139,9 @@ def score(session: Session, lead: Lead, *, floor: float | None = None) -> CloneS
     floor = float(floor if floor is not None else c.get("min_offer_ratio", lo))
     top = float(c.get("max_offer_ratio", hi))
     lo_ask, hi_ask = float(c.get("min_ask", 0) or 0), float(c.get("max_ask", 0) or 0)
+    if c.get("tiers"):
+        return _tiered(out, c, session, lead, p, v, ask=ask, r=r, cond=cond, text=text, units=units, rents=rents,
+                       dom=dom, cut=cut, towns=towns, top=top, lo_ask=lo_ask, hi_ask=hi_ask)
     if cond == "retail":
         out.why_not = "retail / renovated listing"
     elif listing_off_market(p):
@@ -151,10 +157,85 @@ def score(session: Session, lead: Lead, *, floor: float | None = None) -> CloneS
     return out
 
 
+# -- the three tiers (operator 2026-11-14: "fill all 80 daily opener slots in strict priority tiers") ---------------
+AS_IS = re.compile(r"(?i)\b(as[- ]is|cash only|cash buyers? only|cash or 203k|investor special|handyman)\b")
+DEFAULT_TIER3_COUNTIES = ("Monmouth", "Middlesex", "Union", "Essex", "Passaic", "Hudson", "Somerset", "Mercer")
+
+
+def _tiered(out: CloneScore, c: dict[str, Any], session: Session, lead: Lead, p: Property, v: Valuation, *, ask: float,
+            r: float | None, cond: str, text: str, units: int, rents: Any, dom: int | None, cut: bool, towns: set[str],
+            top: float, lo_ask: float, hi_ask: float) -> CloneScore:
+    """Tier 1: our offer at 78-94% of the ask on a 2-4 family, a fixer, a listed foreclosure or 60+ days on the market.
+    Tier 2: 72-78% with a motivation sign (price cut, tenants / rents, estate, "as-is" / "cash only", fixer words, 75+
+    days), and any other 75-94% listing (it was a corridor deal before the tiers; supply never shrinks).
+    Tier 3: a fixer / estate / 2-4 family / listed foreclosure in a top county or investor town whose number still
+    needs the living area (the opener asks "still available?" and the seller's net comes before any price), our offer at
+    65%+ of the ask when we have one. Never retail, off the market, outside $180K-$900K, or above 94% (comps check)."""
+    from engine.fast_track import is_listed_foreclosure
+    from engine.scoring import listing_off_market
+    t1_lo, t2_lo, t3_lo = (float(x) for x in (c.get("tier_floors") or [0.78, 0.72, 0.65]))
+    corridor_lo = float(c.get("min_offer_ratio", 0.75))
+    multi = 2 <= units <= 4
+    foreclosure = is_listed_foreclosure(p)
+    fixer = cond == "fixer"
+    estate = bool(ESTATE.search(text) or p.is_estate_owned)
+    motivated = bool(cut or TENANTS.search(text) or rents or estate or AS_IS.search(text) or fixer
+                     or (dom is not None and dom >= 75))
+    no_area = not (p.sqft or (v.assumptions_json or {}).get("sqft_source") in ("record", "agent", "listing_text"))
+    counties = {x.lower() for x in (c.get("tier3_counties") or DEFAULT_TIER3_COUNTIES)}
+    where = (p.county or "").strip().lower().removesuffix(" county") in counties or _town(p).lower() in towns
+    if cond == "retail":
+        out.why_not = "retail / renovated listing"
+    elif listing_off_market(p):
+        out.why_not = "off the market"
+    elif (lo_ask and ask < lo_ask) or (hi_ask and ask > hi_ask):
+        out.why_not = f"asking {ask:,.0f} is outside ${lo_ask / 1000:.0f}K-${hi_ask / 1000:.0f}K"
+    elif r is not None and r > top:
+        out.why_not = f"our numbers are {r:.0%} of the ask: check the comps before any opener"
+    elif r is not None and r >= t1_lo and (multi or fixer or foreclosure or (dom is not None and dom >= 60)):
+        out.tier = 1
+    elif r is not None and ((t2_lo <= r < t1_lo and motivated) or r >= corridor_lo):
+        out.tier = 2
+    elif (fixer or estate or multi or foreclosure) and where and no_area and (r is None or r >= t3_lo):
+        out.tier = 3
+    else:
+        out.why_not = (f"our offer would be {r:.0%} of the ask (no tier)" if r is not None else "no offer number")
+    out.eligible = out.tier > 0
+    if out.tier:
+        out.parts[f"tier {out.tier}"] = 0.0
+    return out
+
+
+def tier_counts(session: Session) -> dict[str, int]:
+    """How many listed leads qualify in each tier, and how many of them we've never e-mailed (counts only)."""
+    counts = {"tier1": 0, "tier2": 0, "tier3": 0, "tier1_new": 0, "tier2_new": 0, "tier3_new": 0}
+    for lead in listed_leads(session):
+        try:
+            s = score(session, lead)
+        except Exception:                                   # noqa: BLE001 - an odd record is skipped
+            continue
+        if s.tier:
+            counts[f"tier{s.tier}"] += 1
+            if not lead.last_contact_at:
+                counts[f"tier{s.tier}_new"] += 1
+    return counts
+
+
 def eligible(session: Session, leads: list[Lead]) -> list[CloneScore]:
     """Clone deals among `leads`, best first: the 75-94% corridor, plus 72-75% only on a day with fewer than
-    `fallback_when` corridor candidates (those rank after every corridor deal)."""
+    `fallback_when` corridor candidates (those rank after every corridor deal). With `clone.tiers`: Tier 1, then 2,
+    then 3, best score first inside each."""
     c = cfg()
+    if c.get("tiers"):
+        scored = []
+        for lead in leads:
+            try:
+                s = score(session, lead)
+            except Exception:                               # noqa: BLE001 - an odd record is skipped, never sent
+                continue
+            if s.eligible:
+                scored.append(s)
+        return sorted(scored, key=lambda s: (s.tier, -s.score, -(s.ratio or 0), s.lead_id))
     fb = float(c.get("fallback_ratio", c.get("min_offer_ratio", 0.75)))
     main_floor = float(c.get("min_offer_ratio", 0.75))
     main, spare = [], []

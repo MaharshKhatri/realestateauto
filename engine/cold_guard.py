@@ -291,3 +291,57 @@ def _dead_reason(domain: str) -> str | None:
         if status == "error":
             return None
     return "the domain has no mail server (no MX or A record)" if _probe("MX") else None
+
+
+# -- one clock for every cold e-mail (operator 2026-11-14 scale-up: 110 a day, 4.5-6.5 minutes apart) ---------------
+# Listing-agent openers (gmail_autopilot.drip_openers) and partner / buyer notes (firm_outbox.send_due) share one
+# "next cold send not before" time, so the day's cold mail goes out one at a time at a person's pace instead of in
+# bursts. Replies, approved answers and Day-3 / Day-7 nudges in an existing thread don't wait for it.
+CLOCK_KEY = "cold_clock"
+
+
+def gap_minutes() -> tuple[float, float]:
+    lo, hi = (float(x) for x in ((settings().get("outreach") or {}).get("cold_gap_minutes") or [4.5, 6.5])[:2])
+    return lo, hi
+
+
+def shared_clock() -> bool:
+    return bool((settings().get("outreach") or {}).get("shared_cold_clock", False))
+
+
+def cold_gap_ok(session: Session, now: datetime | None = None) -> bool:
+    """True when the shared clock allows the next cold e-mail."""
+    nxt = _state(session, CLOCK_KEY).get("next_ok")
+    if not nxt:
+        return True
+    try:
+        return _utc(now) >= datetime.fromisoformat(nxt)
+    except ValueError:
+        return True
+
+
+def note_cold_send(session: Session, now: datetime | None = None, rng: Any = None) -> datetime:
+    """A cold e-mail just went: the next one waits a random 4.5-6.5 minutes (`outreach.cold_gap_minutes`)."""
+    import random
+    lo, hi = gap_minutes()
+    nxt = _utc(now) + timedelta(minutes=(rng or random).uniform(lo, hi))
+    _save(session, CLOCK_KEY, {"next_ok": nxt.isoformat(timespec="seconds"), "last": _utc(now).isoformat(timespec="seconds")})
+    return nxt
+
+
+def send_window() -> tuple[int, int]:
+    """The cold-send window in Eastern hours (8 AM-8 PM), the same as the desk's send hours."""
+    lo, hi = ((settings().get("gmail_autopilot") or {}).get("send_hours") or [8, 20])[:2]
+    return int(lo), int(hi)
+
+
+def on_pace(sent_today: int, daily_cap: int, t: datetime, slack: int = 1) -> bool:
+    """Spread `daily_cap` evenly over the send window: by any hour no more than its share (+ `slack`) has gone out, so
+    the day's sends never bunch up in the morning; whatever an earlier hour didn't use is made up later."""
+    if daily_cap <= 0 or sent_today >= daily_cap:
+        return False
+    start, end = send_window()
+    hours = (t.hour + t.minute / 60) - start
+    frac = min(1.0, max(0.0, hours / max(end - start, 1)))
+    allowed = -(-daily_cap * frac // 1) + slack                # ceil(cap x elapsed share) + slack
+    return sent_today < min(daily_cap, int(allowed))

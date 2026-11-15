@@ -410,7 +410,8 @@ def send(session: Session, lead_id: int, channel: str, *, subject: str | None = 
 
 def _log_followup(session: Session, lead: Lead, packet: ao.AgentPacket, channel: str, now: datetime | None,
                   message_id: str | None = None, engaged: bool = False) -> str:
-    when = ao.followup_time(now)
+    # a nudge to an agent who never answered follows the Day-3 / Day-7 cadence (ao.next_nudge; None = done)
+    when = ao.followup_time(now) if engaged else ao.next_nudge(session, lead, now)
     session.add(Interaction(lead_id=lead.id, contact_id=packet.agent_contact_id, channel=channel,
                             outcome="AGENT_FOLLOWUP_SENT", notes=packet.subject, next_followup_at=when,
                             email_message_id=message_id,

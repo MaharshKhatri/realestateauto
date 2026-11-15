@@ -128,7 +128,10 @@ def qualifies(row: dict, min_dom: int, max_price: float) -> tuple[bool, list[str
         return False, []
     kws = find_keywords(row.get("description"), (row.get("raw") or {}).get("tags"))
     stale = (row.get("days_on_market") or 0) >= min_dom
-    return (stale or bool(kws) or bool(row.get("price_reduced") and (row.get("days_on_market") or 0) >= 45)), kws
+    # 2026-11-14 scale-up: every price cut (not only after 45 days) and every 2-4 family come in too, whatever the
+    # days on market, so the clone queue refills each morning; back-on-market houses are caught by s8's status snapshot
+    multi = (row.get("property_type") or "").lower() in {"multi_family", "duplex_triplex"}
+    return (stale or bool(kws) or bool(row.get("price_reduced")) or multi), kws
 
 
 # -- harvest plan -------------------------------------------------------------------------------------

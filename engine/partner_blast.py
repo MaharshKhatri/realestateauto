@@ -27,7 +27,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import func, select
@@ -329,6 +329,13 @@ def warm_stage(session: Session, lead: Any, reply: Any) -> str | None:
     return None
 
 
+def _county_recent(session: Session, county: str, days: int) -> bool:
+    """A partner note went to that county inside `days` (queued counts: the outbox may still be sending it)."""
+    return bool(session.scalar(select(FirmOutbox.id).join(FirmTarget, FirmTarget.id == FirmOutbox.target_id).where(
+        FirmOutbox.kind == "partner_note", FirmOutbox.created_at >= utcnow() - timedelta(days=days),
+        FirmTarget.county == county).limit(1)))
+
+
 def auto_run(session: Session, now: datetime | None = None) -> dict[str, int]:
     """Queue partner notes for houses that just turned warm (one blast per house, `max_per_day` a day, no county
     blasted in the last 7 days). Counts only."""
@@ -357,16 +364,38 @@ def auto_run(session: Session, now: datetime | None = None) -> dict[str, int]:
         spec = auto_spec(lead, stage) if stage else None
         if spec is None:
             continue
-        recent = session.scalar(select(FirmOutbox.id).join(FirmTarget, FirmTarget.id == FirmOutbox.target_id).where(
-            FirmOutbox.kind == "partner_note", FirmOutbox.created_at >= utcnow() - timedelta(days=7),
-            FirmTarget.county == spec["county"]).limit(1))
         done[str(rep.lead_id)] = today                    # decided once per house, blasted or not
-        if recent:
-            continue                                      # that county heard from us this week
+        if _county_recent(session, spec["county"], int(c.get("county_gap_days", 7))):
+            continue                                      # that county heard from us recently
         res = queue(session, spec, now)
         out["auto_blasts"] += 1
         out["auto_queued"] += int(res.get("blast_queued", 0))
         used_today += 1
+    if c.get("daily_sweep"):
+        # 2026-11-14 scale-up (30 partner / buyer notes a day): every county with a live offer (our number on the
+        # table, the agent in touch inside `live_days`) gets its co-buyer note again every `house_gap_days`, not only
+        # the day a reply turns warm; county + product + band only, never the address or our number
+        from db.models import Lead as _Lead
+        from engine.scoring import listing_off_market
+        live = utcnow() - timedelta(days=int(c.get("live_days", 21)))
+        for lead in session.scalars(select(_Lead).where(
+                _Lead.offer_amount.is_not(None), _Lead.last_contact_at >= live,
+                _Lead.status_stage.notin_(("DEAD", "DO_NOT_CONTACT", "CLOSED", "ASSIGNED")))):
+            if used_today >= int(c.get("max_per_day", 2)):
+                break
+            last = done.get(str(lead.id))
+            if last and (date.fromisoformat(last) + timedelta(days=int(c.get("house_gap_days", 7)))).isoformat() > today:
+                continue
+            if lead.property is None or listing_off_market(lead.property):
+                continue
+            spec = auto_spec(lead, "accepted" if str(lead.status_stage) == "UNDER_CONTRACT" else "pof")
+            if spec is None or _county_recent(session, spec["county"], int(c.get("county_gap_days", 7))):
+                continue
+            done[str(lead.id)] = today
+            res = queue(session, {**spec, "key": f"sweep-{lead.id}-{today}"}, now)
+            out["auto_blasts"] += 1
+            out["auto_queued"] += int(res.get("blast_queued", 0))
+            used_today += 1
     if row is None:
         row = SwarmState(key=AUTO_KEY, value_json={})
         session.add(row)
