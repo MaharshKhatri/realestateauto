@@ -1307,6 +1307,9 @@ def _work(task: str, *, approve_id: int | None, now: datetime | None, smtp_facto
             with session_scope() as s:
                 if not ai_batch.enabled(s):
                     out.update(ai_batch.tick(s))
+                    # $ booked and answers kept per job, every run (cheap: the ledger only; task burn adds "left")
+                    for job, row in ai_batch.job_summary(s, left=False).items():
+                        out[f"ai_{job}_spent"], out[f"ai_{job}_done"] = row["spent"], row["done"]
         except Exception as exc:                   # noqa: BLE001 - the burner never stops the desk
             out["ai_error"] = type(exc).__name__
     if gcal_sync.configured():
