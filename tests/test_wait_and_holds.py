@@ -139,3 +139,14 @@ def test_closing_a_waiting_promise_from_the_chat_keeps_its_follow_up_morning(liv
     assert gm.close_open_replies(db, lead.id, "closed from the chat: Joy answers Monday") == 1
     rec = gm.waits(db)[str(lead.id)]
     assert rec["day"] == "Monday" and rec["followup"] == "2026-11-17T09:30"
+
+
+def test_traveling_client_standby_is_a_quiet_wait():
+    """2026-11-15, 1102 4th Ave: "Thank you. My client is traveling so I will do my best to get in touch. Standby." was
+    held for a YES with a drafted answer; it only promises an answer later, so it waits quietly like any promise."""
+    wp = rn.wait_promise("Thank you. My client is traveling so I will do my best to get in touch. Standby.",
+                         now=datetime(2026, 11, 15, 16, 40))
+    assert wp is not None and wp.day == "soon"
+    assert rn.wait_promise("Standby.") is not None
+    assert rn.wait_promise("We have a few offers, standby for highest and best?") is None
+    assert rn.wait_promise("I will do my best to get in touch. Price is firm at $400,000.") is None

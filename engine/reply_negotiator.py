@@ -742,16 +742,20 @@ def is_checkin_ok(text: str) -> bool:
 # follow-up is the next business morning after it (`wait_promise`).
 _WAIT = re.compile(
     r"(?i)(?:\b(?:i|we|she|he|they|seller|sellers|the sellers?|owner|my client)(?:'ll| will| would| should| am going to| are "
-    r"going to| is going to| plan to| hope to)\s+(?:be able to\s+|try to\s+|definitely\s+)?(?:send (?:you |over )?(?:a |an |"
+    r"going to| is going to| plan to| hope to)\s+(?:be able to\s+|try to\s+|definitely\s+|do (?:my|our|his|her) best to\s+)?"
+    r"(?:send (?:you |over )?(?:a |an |"
     r"my |our |the )?(?:response|answer|reply|update|decision|feedback|info(?:rmation)?)|respond|reply|get back (?:to|with) "
     r"you|circle back|follow up(?: with you)?|reach (?:back )?out|update you|let you know|be in touch|touch base|"
+    # "My client is traveling so I will do my best to get in touch. Standby." (2026-11-15, 1102 4th Ave)
+    r"get in touch(?: with (?:him|her|them|the sellers?|my client|the owners?))?|"
     r"have (?:an|a|more|the) (?:answer|info(?:rmation)?|update|decision|response))\b"
     r"|\bwill (?:get back to you|let you know|be in touch|respond|circle back|update you|send (?:you )?a response)\b"
     r"|\b(?:waiting|still waiting|wait|waiting back) (?:to hear|on|for|until i hear) (?:back )?(?:from )?(?:the |my |our )?"
     r"(?:seller|owner|client|family|estate|attorney|lawyer|bank|lender|heir)s?\b"
     r"|\b(?:let me|i need to|i have to|i'?ll have to|need to) (?:check|speak|talk|confer|touch base|run it by) "
     r"(?:with )?(?:the |my )?(?:seller|owner|client|family|estate)s?\b[^.?!]{0,40}\b(?:and|then) (?:i'?ll |will )?"
-    r"(?:get back|let you know|respond|circle back))")
+    r"(?:get back|let you know|respond|circle back))"
+    r"|^\W*(?:thank(?:s| you)\W+)?(?:please\s+)?stand\s?by\W*$|\.\s*(?:please\s+)?stand\s?by\W*$")
 _WAIT_NOT = re.compile(r"(?i)(under contract|in contract|attorney review|\baccepted\b|\bsold\b|\bpending\b|not interested|"
                        r"no thank|we'?ll pass|\bpass on\b|\bcounter|\$\s?\d|\b\d{3}(?:,\d{3})+\b|\b\d{3}k\b|tenant|"
                        r"oil tank|proof of funds|\bpof\b|\bbackup\b|highest and best|best and final|multiple offers|"

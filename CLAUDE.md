@@ -1695,7 +1695,8 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
 - **ack_wait_quietly** (2026-11-15, Joy at 77 Wagner Pl: "I'll send you a response on Monday" had been drafted an answer
   asking for a number): `reply_negotiator.wait_promise` reads a short reply that only promises an answer later ("I'll
   send you a response / get back to you / let you know on Monday", "waiting to hear from the seller", "let me check with
-  the seller and I'll get back to you"), with no question, number, price / contract / tenant / POF talk, stop request,
+  the seller and I'll get back to you", "my client is traveling so I will do my best to get in touch. Standby."), with no
+  question, number, price / contract / tenant / POF talk, stop request,
   "available" or ask for our offer. Intent ACK_WAIT: no reply is drafted and **no e-mail goes out, on any deal** (human-only
   and warm ones too); the row is dismissed ("ack_wait_quietly: ..."), the promised day is kept (today / tomorrow / a
   weekday / end of week / next week; none named = 3 business days) and the lead's follow-up is the next business
