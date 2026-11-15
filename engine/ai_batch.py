@@ -40,6 +40,9 @@ log = logging.getLogger(__name__)
 LEDGER_KEY = "ai_batch"
 KEY_KEY = "ai_batch_key"
 RANK_KEY = "ai_batch_rank"
+TRIED_KEY = "ai_batch_tried"   # job -> {item key: answers that were rejected / failed}
+MAX_TRIES = 2                  # an item whose answer failed its checks twice is not sent again (2026-11-15: 9-20
+                               # openers failing the copy rules were re-sent every desk run)
 JOBS = ("A", "B", "C", "D")
 # $ per million tokens, Message Batches (50% of list). Cache writes are priced at the full list input rate x 1.25 and
 # cache reads at list, so a reservation is never under the real charge. Claude Opus 5.5 list: $4 in / $20 out.
@@ -217,17 +220,22 @@ def ingest(session: Session, client: Any, batch_id: str, led: dict[str, Any]) ->
     items: dict[str, str] = b.get("items") or {}
     counts = {"done": 0, "rejected": 0, "errors": 0}
     cost = 0.0
+    failed: list[str] = []
     for res in client.messages.batches.results(batch_id):
         r = res.result
         kind = getattr(r, "type", None)
         key = items.get(res.custom_id)
         if kind != "succeeded":
             counts["errors"] += 1
+            if key and kind != "canceled":                # an expired / canceled request was never answered
+                failed.append(key)
             continue
         msg = r.message
         cost += usage_cost(getattr(msg, "usage", None) or {}, getattr(msg, "model", None) or model())
         if getattr(msg, "stop_reason", None) in ("max_tokens", "refusal") or key is None:
             counts["errors"] += 1
+            if key:
+                failed.append(key)
             continue
         try:
             data = json.loads(_text_of(msg))
@@ -235,8 +243,17 @@ def ingest(session: Session, client: Any, batch_id: str, led: dict[str, Any]) ->
         except Exception as exc:                          # noqa: BLE001 - one bad answer never stops the rest
             log.warning("ai_batch %s %s: %s", b["job"], res.custom_id, type(exc).__name__)
             counts["errors"] += 1
+            failed.append(key)
             continue
         counts["done" if outcome == "done" else "rejected"] += 1
+        if outcome != "done":
+            failed.append(key)
+    if failed:
+        tried = _get(session, TRIED_KEY)
+        mine = tried.setdefault(b["job"], {})
+        for k in failed:
+            mine[k] = int(mine.get(k) or 0) + 1
+        _put(session, TRIED_KEY, tried)
     j = led["jobs"][b["job"]]
     reserved = float(b.get("reserved") or 0)
     led["reserved"] = round(max(0.0, led["reserved"] - reserved), 6)
@@ -258,7 +275,8 @@ def submit(session: Session, client: Any, job_key: str, led: dict[str, Any]) -> 
     avail = room(led, job_key)
     if avail <= reserve_for(4000, max_tokens):
         return 0
-    picked = job.select(session, chunk, in_flight_keys(led, job_key))
+    spent_tries = {k for k, n in (_get(session, TRIED_KEY).get(job_key) or {}).items() if int(n or 0) >= MAX_TRIES}
+    picked = job.select(session, chunk, in_flight_keys(led, job_key) | spent_tries)
     requests, items, reserved = [], {}, 0.0
     for key, text in picked:
         r = reserve_for(len(job.system) + len(json.dumps(job.schema)) + len(text), max_tokens)
@@ -343,7 +361,8 @@ def job_summary(session: Session, *, left: bool = True) -> dict[str, Any]:
                "errors": int(j.get("errors") or 0)}
         if left:
             try:
-                row["left"] = len(registry()[key].select(session, 100_000, in_flight_keys(led, key)))
+                gone = {k for k, n in (_get(session, TRIED_KEY).get(key) or {}).items() if int(n or 0) >= MAX_TRIES}
+                row["left"] = len(registry()[key].select(session, 100_000, in_flight_keys(led, key) | gone))
             except Exception as exc:                      # noqa: BLE001 - a count, never a stop
                 row["left"] = type(exc).__name__
         out[key] = row
@@ -415,6 +434,28 @@ def ranked_leads(session: Session, today: date | None = None) -> list[int]:
     ids = [x[3] for x in sorted(scored)]
     _put(session, RANK_KEY, {"day": today.isoformat(), "ids": ids, "valued": valued})
     return ids
+
+
+def valued_leads(session: Session, today: date | None = None) -> list[int]:
+    """The clone-ranked leads first, then every other lead whose house has a current valuation, best priority first
+    (the operator 2026-11-15: the comp audit and the openers cover every valued lead once the ranked ones are done)."""
+    from db.models import Lead, Valuation
+    ranked = ranked_leads(session, today)
+    seen = set(ranked)
+    rest = session.scalars(select(Lead.id).join(Valuation, Valuation.property_id == Lead.property_id)
+                           .where(Valuation.is_current.is_(True)).order_by(Lead.priority_rank_score.desc()))
+    out = list(ranked)
+    for lid in rest:
+        if lid not in seen:
+            seen.add(lid)
+            out.append(lid)
+    return out
+
+
+def lead_scope(session: Session, job: str) -> list[int]:
+    """The leads job B / C walk: every valued lead (`scope: all`) or only the clone-ranked ones, up to `limit`."""
+    ids = valued_leads(session) if job_cfg(job).get("scope") == "all" else ranked_leads(session)
+    return ids[: int(job_cfg(job).get("limit", 2000))]
 
 
 def days_left(today: date | None = None) -> int | None:

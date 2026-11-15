@@ -238,10 +238,9 @@ def b_text(session: Session, lead: Lead) -> str | None:
 
 
 def b_select(session: Session, limit: int, busy: set[str]) -> list[tuple[str, str]]:
-    cap = int(ab.job_cfg("B").get("limit", 1500))
     done = set(session.scalars(select(CompAIAudit.property_id)))
     out = []
-    for lid in ab.ranked_leads(session)[:cap]:
+    for lid in ab.lead_scope(session, "B"):
         lead = session.get(Lead, lid)
         if lead is None or lead.property_id in done or f"P{lead.property_id}" in busy:
             continue
@@ -340,8 +339,8 @@ def c_text(session: Session, lead: Lead) -> str | None:
     from engine.offer_math import listing_for
     from core.states import lead_state
     lst = listing_for(session, lead)
-    if lst is None or not (lst.description or "").strip():
-        return None
+    if lst is None or not (lst.description or "").strip() or (lst.status and lst.status not in LIVE):
+        return None                                   # an opener only for a listing still on the market
     p = lead.property
     ins = insight_for(session, lead)
     st = lead_state(lead)
@@ -356,9 +355,8 @@ def _agent_email(lead: Lead) -> str | None:
 
 
 def c_select(session: Session, limit: int, busy: set[str]) -> list[tuple[str, str]]:
-    cap = int(ab.job_cfg("C").get("limit", 2000))
     out = []
-    for lid in ab.ranked_leads(session)[:cap]:
+    for lid in ab.lead_scope(session, "C"):
         lead = session.get(Lead, lid)
         key = f"D{lid}"
         if lead is None or key in busy or lead.prewritten_opener or lead.last_contact_at or not _agent_email(lead):

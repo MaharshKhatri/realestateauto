@@ -622,8 +622,9 @@ ai_batch:
     # the shares add up to more than budget_usd on purpose: a job that runs out of items leaves its share to the others,
     # and budget_usd stops everything (live probe 2026-11-15, batch price: A ~$0.005, B ~$0.02, C ~$0.004, D ~$0.005)
     A: {budget_usd: 40, max_tokens: 1500, effort: low, chunk: 400, price_band: [180000, 900000]}
-    B: {budget_usd: 40, max_tokens: 4500, effort: medium, chunk: 200, limit: 2500, cap_confidence: 60}
-    C: {budget_usd: 15, max_tokens: 1200, effort: low, chunk: 400, limit: 2000}
+    # B and C walk the clone-ranked leads first, then every other valued lead (scope: all, operator 2026-11-15)
+    B: {budget_usd: 40, max_tokens: 4500, effort: medium, chunk: 200, limit: 20000, scope: all, cap_confidence: 60}
+    C: {budget_usd: 15, max_tokens: 1200, effort: low, chunk: 400, limit: 20000, scope: all}
     D: {budget_usd: 12, max_tokens: 1500, effort: low, chunk: 300}
 
 deal_locks:

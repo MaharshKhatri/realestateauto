@@ -300,3 +300,45 @@ def test_the_ranking_is_made_again_after_many_new_valuations(db, monkeypatch):
     monkeypatch.setattr(ab, "RANK_REFRESH_VALUED", 0)                # a night run priced enough houses
     assert 999 not in ab.ranked_leads(db, today)
     assert "valued" in ab._get(db, ab.RANK_KEY)
+
+
+class BadOpeners(FakeBatches):
+    """Every opener answer breaks the copy rules (a price in it)."""
+
+    def results(self, bid):
+        for r in self.batches[bid]:
+            msg = SimpleNamespace(content=[SimpleNamespace(type="text", text=json.dumps(
+                {"opener": "It is listed at $420,000. Is it still available?", "detail_used": "price"}))],
+                usage=self.usage, stop_reason="end_turn", model="claude-opus-5-5")
+            yield SimpleNamespace(custom_id=r["custom_id"], result=SimpleNamespace(type="succeeded", message=msg))
+
+
+def test_an_item_whose_answer_fails_twice_is_not_sent_again(db, monkeypatch):
+    leads = estate_listings(db, 2)
+    for ld in leads:
+        add_contact(db, ld, contact_type="LISTING_AGENT", name="Pat Agent", email="pat@broker.test")
+    db.commit()
+    jobs = {k: {**v, "enabled": k == "C"} for k, v in settings()["ai_batch"]["jobs"].items()}
+    monkeypatch.setitem(settings(), "ai_batch", {**settings()["ai_batch"], "jobs": jobs})
+    monkeypatch.setattr(ab, "ranked_leads", lambda s, today=None: [ld.id for ld in leads])
+    ab.set_key(db, "sk-ant-test-0000")
+    c = SimpleNamespace(messages=SimpleNamespace(batches=BadOpeners()))
+    sent = [ab.tick(db, client=c)["ai_submitted"] for _ in range(4)]
+    assert sent == [2, 2, 0, 0]                                       # one retry, then never again
+    assert not any(db.get(Lead, ld.id).prewritten_opener for ld in leads)
+    assert ab.job_summary(db)["C"]["left"] == 0
+
+
+def test_the_comp_audit_and_openers_walk_every_valued_lead_after_the_ranked_ones(db, monkeypatch):
+    leads = estate_listings(db, 3)
+    from db.models import Valuation
+    valued = [ld for ld in leads if db.scalar(select(Valuation.id).where(
+        Valuation.property_id == ld.property_id, Valuation.is_current.is_(True)))]
+    monkeypatch.setattr(ab, "ranked_leads", lambda s, today=None: [leads[-1].id])
+    ids = ab.valued_leads(db)
+    assert ids[0] == leads[-1].id and len(ids) == len(set(ids))
+    assert {ld.id for ld in valued} <= set(ids)
+    monkeypatch.setitem(settings(), "ai_batch", {**settings()["ai_batch"], "jobs": {
+        **settings()["ai_batch"]["jobs"], "B": {**settings()["ai_batch"]["jobs"]["B"], "scope": "ranked"}}})
+    assert ab.lead_scope(db, "B") == [leads[-1].id]
+    assert ab.lead_scope(db, "C") == ids

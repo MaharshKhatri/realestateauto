@@ -187,10 +187,21 @@ jobs:
               dispatch desk.yml -f task=value
               echo "After hours: pricing the new listings first."; exit 0
             fi
+            if [ -f data/cloud/value_more ]; then
+              dispatch desk.yml -f task=value
+              echo "After hours: more listings to price, another value run."; exit 0
+            fi
             dispatch night.yml -f wake=05:17 -f task=refresh
             echo "After hours: night.yml starts the 5:17 AM refresh."; exit 0
           fi
           if [ "$hour" -lt 7 ]; then
+            # More listings to price (2026-11-15): another value run while it still ends before the 5:17 AM refresh
+            # (a value run takes at most ~70 minutes; a queued note or approval goes first and hands off itself).
+            if [ "$TASK" = "value" ] && [ -f data/cloud/value_more ] && [ "$(date +%H%M)" -lt 0345 ] \
+                && [ "$(count_queued)" = "0" ]; then
+              dispatch desk.yml -f task=value
+              echo "Early: more listings to price, another value run."; exit 0
+            fi
             # A note or approval before 5:17 must not replace the sleeper that starts the morning refresh.
             if [ "$TASK" != "refresh" ] && [ "$(date +%H%M)" -lt 0517 ]; then
               dispatch night.yml -f wake=05:17 -f task=refresh

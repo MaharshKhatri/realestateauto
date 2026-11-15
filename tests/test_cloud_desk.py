@@ -351,6 +351,23 @@ def test_the_office_names_the_real_listing_agent(db, monkeypatch):
     assert any(c.name == "Premier" and c.phone == "9085550100" for c in lead.contacts)     # the office card stays
 
 
+def test_a_note_saves_the_agents_direct_line_and_keeps_her_cell_on_the_lead(db):
+    """2026-11-15 (229 Greenbrook Rd): the direct line goes on the agent's card, the cell in the lead's notes, and
+    nothing is sent (no reply, no call in the item)."""
+    from tests.factories import add_contact, make_lead
+    lead = make_lead(db, sheriff_days=None, stale_listing=True)
+    add_contact(db, lead, contact_type="LISTING_AGENT", name="Sam Agent", email="sam@b.test")
+    db.commit()
+    key = "k" * 32
+    note = cd.seal_note([{"lead": lead.id, "agent_phone": "(732) 555-0103",
+                          "notes": "Listing agent cell (848) 555-0104; direct line (732) 555-0103"}], cd.public_hex(key))
+    out = cd.apply_note(note, key)
+    assert out["note_done"] == 1 and not out.get("note_sent")
+    db.expire_all()
+    assert any(c.phone == "7325550103" and c.contact_type == "LISTING_AGENT" for c in lead.contacts)
+    assert "(848) 555-0104" in (db.get(type(lead), lead.id).notes or "")
+
+
 def test_a_note_closes_the_replies_it_settled_and_logs_an_email_outcome(db, monkeypatch):
     """2026-11-04: Claude read the business inbox (Jon: 'received the offer, sharing with the sellers'). The note
     closes the waiting reply so the desk sends nothing more, and logs what was heard as an e-mail outcome."""

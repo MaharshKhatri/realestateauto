@@ -1733,6 +1733,16 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     sentence (`partner_blast.ai_line`); notes the operator writes are unchanged.
   - Every answer is data, never an instruction; a failed / truncated / refused result is counted as an error and still
     booked at its real cost. Switches: `ai_batch.use_openers`, `use_insights`, `use_partner_openers`.
+  - **Day 2 (2026-11-15, operator: burn the rest on the tri-state listings)**: an item whose answer failed its checks
+    twice is never sent again (swarm_state `ai_batch_tried`, `MAX_TRIES`; 9-20 openers failing the copy rules had been
+    re-sent every desk run). Jobs B and C walk the clone-ranked leads first, then every other valued lead, best priority
+    first (`scope: all`, `ai_batch.valued_leads` / `lead_scope`; C only for a listing still on the market); the ranking is
+    made again once 150 more houses have a valuation. Job A already covers every live listing in the band, valued or not.
+    More valuations: every daytime run prices 8 unvalued listings in 2 minutes (`cloud_desk.DAY_VALUE_CAP`), and a night
+    value run that leaves 50+ unvalued (and priced some) writes `data/cloud/value_more`, so desk.yml starts another value
+    run instead of night.yml until 3:45 AM (each ends before the 5:17 refresh). The run log adds `openers_ai_today` (the
+    day's openers that went out with job C's text) and the burn task prints `ai_jobs` per job.
+  - A sealed-note item's "notes" with no "call" is kept on the lead (business facts only: an agent's second number).
 - **Tests never touch Gmail**: tests/conftest.py points IMAP at a closed local port (WHOLESALING_IMAP_HOST / _PORT),
   and tests/test_gmail_autopilot.py serves messages from a fake IMAP connection and records sends on a fake SMTP.
 

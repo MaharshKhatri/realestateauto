@@ -2169,16 +2169,22 @@ def drip_openers(limit: int, *, now: datetime | None = None, smtp_factory: Any =
     opened = int(opener is not None and opener["lead_id"] in sent_ids)
     nudged = sum(1 for c in chosen if c is not opener and c["lead_id"] in sent_ids)
     with session_scope() as s:
+        ai = 0
         if opened:
             cold_guard.note_cold_send(s, now)
+            # the opener went out with Claude's pre-written body (job C) when it still passes the copy rules
+            from engine.agent_outreach import prewritten_body
+            ld = s.get(Lead, opener["lead_id"])
+            ai = int(ld is not None and prewritten_body(ld) is not None)
         row = s.get(SwarmState, DAILY_KEY)
         if row is None:
             row = SwarmState(key=DAILY_KEY, value_json={})
             s.add(row)
+        ai_today = int(state.get("ai_openers") or 0) + ai
         row.value_json = {**state, "sent_total": sent_today + opened, "nudges": int(state.get("nudges") or 0) + nudged,
-                          "limit": limit, "last": t.isoformat(timespec="seconds")}
+                          "ai_openers": ai_today, "limit": limit, "last": t.isoformat(timespec="seconds")}
     return {"started": True, "sent": opened + nudged, "openers": opened, "followups": nudged,
-            "openers_today": sent_today + opened, "message": campaign.message}
+            "openers_today": sent_today + opened, "openers_ai_today": ai_today, "message": campaign.message}
 
 
 def send_custom_reply(session: Session, lead_id: int, text: str, *, subject: str | None = None,

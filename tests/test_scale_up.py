@@ -117,6 +117,7 @@ def test_the_drip_sends_one_opener_per_run_on_the_clock_and_nudges_ride_along(li
     assert gm.drip_openers(80, now=t + timedelta(minutes=2)) is None      # the clock: no second opener 2 min later
     later = gm.drip_openers(80, now=t + timedelta(minutes=7))
     assert later["openers"] == 1 and sent == [1, 2, 3] and later["openers_today"] == 2
+    assert later["openers_ai_today"] == 0                                 # no Claude-written opener on these cards
     assert gm.drip_openers(80, now=datetime(2026, 11, 14, 21, 0, tzinfo=TZ)) is None   # after 8 PM
 
 

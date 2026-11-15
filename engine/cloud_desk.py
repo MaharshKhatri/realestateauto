@@ -53,6 +53,12 @@ log = logging.getLogger(__name__)
 
 ROOT = Path(__file__).resolve().parent.parent
 STATE_DIR = ROOT / "data" / "cloud"
+# 2026-11-15 (the operator: value the 2,673 tri-state listings so the comp audit and openers can reach them): a night
+# value run that leaves this many unvalued listings writes VALUE_MORE, and desk.yml starts another value run instead of
+# night.yml while the next one still ends before the 5:17 AM refresh (last start 3:45 AM)
+VALUE_MORE = STATE_DIR / "value_more"
+VALUE_MORE_MIN_LEFT = 50
+DAY_VALUE_CAP, DAY_VALUE_MINUTES = 8, 2.0      # unvalued listings priced in every daytime run (was 4 in 1 minute)
 FLAG = ROOT / "data" / "runtime_cloud.json"          # on the Mac: the desk now runs in the cloud
 SUBJECT_READY = "[njw-cloud] ready for the handoff"
 SUBJECT_BUNDLE = "[njw-bundle]"
@@ -868,9 +874,11 @@ def apply_note(blob: str, desk_key: str, *, now: datetime | None = None, smtp_fa
                         lead.offer_amount = amt
                     if str(lead.status_stage or "") not in ("UNDER_CONTRACT", "ASSIGNED", "CLOSED", "DEAD"):
                         lead.status_stage = "NEGOTIATING"
-                    if (item.get("notes") or "").strip() and not item.get("call"):
-                        stamp = gm.now_eastern(now).strftime("%Y-%m-%d")
-                        lead.notes = f"{lead.notes or ''}\n{stamp}: {str(item['notes'])[:600]}".strip()[-4000:]
+                if (item.get("notes") or "").strip() and not item.get("call"):
+                    # business facts with no call to log them (an offer on the table, the agent's second number):
+                    # kept on the lead (2026-11-15: Shannon Fields' cell next to her direct line)
+                    stamp = gm.now_eastern(now).strftime("%Y-%m-%d")
+                    lead.notes = f"{lead.notes or ''}\n{stamp}: {str(item['notes'])[:600]}".strip()[-4000:]
                 if item.get("sqft") or item.get("beds") or item.get("baths"):
                     # Facts an agent gave us (2026-11-06: "2 beds, 2 full baths" by e-mail, the size on a call): most
                     # "agree to nothing" rows wait only on the living area. Saved on the property and the house is
@@ -1068,7 +1076,7 @@ def _work(task: str, *, approve_id: int | None, now: datetime | None, smtp_facto
             out["trickle_error"] = 1
         try:
             from swarm.orchestrator import run_agent
-            r = run_agent("value_new_listings", cap=4, max_minutes=1.0)
+            r = run_agent("value_new_listings", cap=DAY_VALUE_CAP, max_minutes=DAY_VALUE_MINUTES)
             out["new_valued"] = int(((r.metrics_json or {}).get("valued") or 0) if r is not None else 0)
         except Exception:                          # noqa: BLE001
             out["new_value_error"] = 1
@@ -1114,6 +1122,10 @@ def _work(task: str, *, approve_id: int | None, now: datetime | None, smtp_facto
         r = run_agent("value_new_listings", cap=600, max_minutes=55 if night else 30)
         m = (r.metrics_json or {}) if r is not None else {}
         out.update(new_valued=int(m.get("valued") or 0), unvalued_left=int(m.get("left_for_next_run") or 0))
+        if night and out["unvalued_left"] >= VALUE_MORE_MIN_LEFT and out["new_valued"] > 0:
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            VALUE_MORE.write_text("1")
+            out["value_more"] = 1
     if task == "harvest":
         # The full tri-state harvest at once (2026-11-15, before the credit burner): every enabled expansion group (NJ
         # outer counties, Lehigh Valley + PA suburbs, Westchester / Hudson Valley / Long Island) inside 70 minutes,
@@ -1244,7 +1256,8 @@ def _work(task: str, *, approve_id: int | None, now: datetime | None, smtp_facto
                     d = gm.drip_openers(int(os.environ.get("DAILY_OPENERS", "30")), now=now, smtp_factory=smtp_factory)
                     if d is not None:
                         out.update(openers=int(d.get("openers") or 0), nudges=int(d.get("followups") or 0),
-                                   openers_today=int(d.get("openers_today") or 0))
+                                   openers_today=int(d.get("openers_today") or 0),
+                                   openers_ai_today=int(d.get("openers_ai_today") or 0))
                 else:
                     d = gm.daily_openers(int(os.environ.get("DAILY_OPENERS", "30")),
                                          at=os.environ.get("OPENER_WAVES", "10:30,14:00,16:30"), now=now,
