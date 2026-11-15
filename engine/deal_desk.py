@@ -537,7 +537,8 @@ def _num(x: Any) -> str:
 
 # a brokerage's shared inbox lists everyone's houses: it isn't a person a flipper works with
 OFFICE_MAILBOX = re.compile(r"(?i)^(info|office|admin|listings?|front ?desk|reception|contact|team|sales|broker|mls|"
-                            r"hello|support|mail|frontoffice|manager)[0-9._-]*@")
+                            r"hello|support|mail|frontoffice|manager|client ?services?|customer ?(?:service|care)s?|"
+                            r"inquir(?:y|ies)|marketing|operations)[0-9._-]*@")   # 2026-11-15: clientservices@ got a note
 
 
 def flipper_agents(session: Session, limit: int = 50, today: date | None = None) -> list[dict[str, Any]]:

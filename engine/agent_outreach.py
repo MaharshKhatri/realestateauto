@@ -25,6 +25,7 @@ from __future__ import annotations
 import html
 import logging
 import os
+import re
 import smtplib
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, time, timedelta
@@ -525,6 +526,8 @@ def prewritten_body(lead: Lead) -> str | None:
     from core.states import lead_state
     from engine.ai_jobs import valid_opener
     p = lead.property
+    # "301 W 22Nd St": openers written before 2026-11-15 got the street from str.title(); ordinals go lower case
+    text = re.sub(r"\b(\d+)(St|Nd|Rd|Th)\b", lambda m: m.group(1) + m.group(2).lower(), text)
     return valid_opener(text, lead_state(lead), p.street_address if p is not None else None)
 
 

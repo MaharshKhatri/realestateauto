@@ -1607,8 +1607,8 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     the firm outbox in every desk run, so it gives the slot to a waiting partner / buyer note whenever the notes are
     further behind their daily cap than the openers are behind 80 (2026-11-15 morning: 0 of 30 partner notes had gone
     while the openers took every slot); a slot no note used is not given up again for 30 minutes.
-  - **The drip** (`gmail_autopilot.drip_openers`, desk.yml `OPENER_DRIP` "on", `CYCLE_SECONDS` 300 for a ~6-minute
-    cycle): each desk run sends at most ONE new opener (when the clock and the pace allow) plus up to
+  - **The drip** (`gmail_autopilot.drip_openers`, desk.yml `OPENER_DRIP` "on", `CYCLE_SECONDS` 270 for a ~5.5-minute
+    cycle; 300 gave cold mail every ~8 minutes, ~90 a day): each desk run sends at most ONE new opener (when the clock and the pace allow) plus up to
     `outreach.drip_followups_per_run` (3) Day-3 / Day-7 nudges and Touch 2 cards, same gates and logging as the 🚀
     batch; swarm_state `daemon_daily_openers` counts the day's openers and nudges. `OPENER_DRIP` "off" = the old waves.
   - **Day 3 and Day 7** (`outreach.nudge_days` [3, 7], `agent_outreach.first_followup` / `next_nudge`): an unanswered
@@ -1749,6 +1749,10 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     run instead of night.yml until 3:45 AM (each ends before the 5:17 refresh). The run log adds `openers_ai_today` (the
     day's openers that went out with job C's text) and the burn task prints `ai_jobs` per job.
   - A sealed-note item's "notes" with no "call" is kept on the lead (business facts only: an agent's second number).
+  - Job C prompts use `core.text.postal_title` for the street ("301 W 22nd St"; str.title() had made "22Nd", which one
+    opener copied), and `agent_outreach.prewritten_body` lower-cases such ordinals in openers written before the fix.
+    `deal_desk.OFFICE_MAILBOX` also treats clientservices@ / customerservice@ / inquiries@ / marketing@ / operations@ as
+    a brokerage inbox (a partner note had gone to one).
 - **Tests never touch Gmail**: tests/conftest.py points IMAP at a closed local port (WHOLESALING_IMAP_HOST / _PORT),
   and tests/test_gmail_autopilot.py serves messages from a fake IMAP connection and records sends on a fake SMTP.
 

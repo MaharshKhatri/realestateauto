@@ -152,7 +152,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           STARTED: ${{ steps.clock.outputs.started }}
-          CYCLE_SECONDS: "300"         # 2026-11-14 scale-up: ~6-minute cycle, one cold e-mail per run at most
+          CYCLE_SECONDS: "270"         # one cold e-mail per run at most; 2026-11-15: 300 gave ~6.5-minute runs and cold
+                                       # mail every ~8 minutes (~90 a day); 270 keeps most runs past the 4.5-minute floor
           TASK: ${{ github.event.inputs.task || 'run' }}
         run: |
           # This run never counts itself: GitHub's run list can still show a just-started run as queued (2026-11-10

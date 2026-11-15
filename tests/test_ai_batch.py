@@ -342,3 +342,21 @@ def test_the_comp_audit_and_openers_walk_every_valued_lead_after_the_ranked_ones
         **settings()["ai_batch"]["jobs"], "B": {**settings()["ai_batch"]["jobs"]["B"], "scope": "ranked"}}})
     assert ab.lead_scope(db, "B") == [leads[-1].id]
     assert ab.lead_scope(db, "C") == ids
+
+
+def test_an_old_opener_with_a_title_cased_ordinal_is_fixed_at_send_time(db, operator):
+    from engine import agent_outreach as ao
+    from tests.factories import make_lead
+    lead = make_lead(db, sheriff_days=None, stale_listing=True, list_price=420000, listing_text=TEXT)
+    lead.property.street_address = "301 W 22ND ST"
+    lead.prewritten_opener = "I saw 301 W 22Nd St has a pool that needs work. Is it still available, or is it " \
+                             "already in attorney review?"
+    db.commit()
+    body = ao.prewritten_body(lead)
+    assert body and "22nd" in body and "22Nd" not in body
+
+
+def test_a_brokerage_client_services_inbox_is_not_a_person():
+    from engine.deal_desk import OFFICE_MAILBOX
+    assert OFFICE_MAILBOX.match("clientservices@foxroach.example") and OFFICE_MAILBOX.match("customerservice@b.example")
+    assert not OFFICE_MAILBOX.match("pat.client@b.example")

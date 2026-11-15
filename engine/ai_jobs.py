@@ -15,6 +15,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from core.states import state_for_zip
+from core.text import postal_title
 from db.models import (CompAIAudit, Contact, ContactType, DistressSignal, FirmTarget, Lead, ListingAIInsight, Listing,
                        PartnerAIProfile, Property, SignalType, utcnow)
 from engine import ai_batch as ab
@@ -220,7 +221,7 @@ def b_text(session: Session, lead: Lead) -> str | None:
     from engine.offer_math import listing_text
     from core.states import property_state
     desc = listing_text(session, lead)
-    lines = [f"Subject: {(p.street_address or '').title()}, {(p.city or p.municipality or '').title()}, "
+    lines = [f"Subject: {postal_title(p.street_address)}, {postal_title(p.city or p.municipality)}, "
              f"{property_state(p)} {p.zip_code or ''} ({p.county} County)",
              f"Units: {p.dwellings or 1}  Beds: {p.beds or '?'}  Baths: {p.baths or '?'}  Living area: {p.sqft or '?'} "
              f"sq ft  Built: {p.year_built or '?'}  Ask: {_money(asking_price(p))}",
@@ -345,7 +346,7 @@ def c_text(session: Session, lead: Lead) -> str | None:
     ins = insight_for(session, lead)
     st = lead_state(lead)
     phrase = "or is it already in attorney review?" if st == "NJ" else "or is it already under contract?"
-    return (f"Street: {(p.street_address or '').title()}  Town: {(p.city or p.municipality or '').title()}  "
+    return (f"Street: {postal_title(p.street_address)}  Town: {postal_title(p.city or p.municipality)}  "
             f"State: {st}\nAvailability phrase to end with: \"{phrase}\"\n"
             + listing_block(lst) + (f"\nRead of the listing: {ins.summary}" if ins and ins.summary else ""))
 
