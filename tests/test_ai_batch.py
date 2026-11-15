@@ -290,3 +290,13 @@ def test_the_night_value_task_skips_a_rotation_harvested_hours_ago(db):
     db.commit()
     assert cloud_desk.rotation_fresh(hours=6) is True
     assert cloud_desk.rotation_fresh(hours=0.5) is False
+
+
+def test_the_ranking_is_made_again_after_many_new_valuations(db, monkeypatch):
+    today = date(2026, 11, 15)
+    ab._put(db, ab.RANK_KEY, {"day": today.isoformat(), "ids": [999], "valued": 0})
+    db.commit()
+    assert ab.ranked_leads(db, today) == [999]                       # same day, few new valuations: the kept list
+    monkeypatch.setattr(ab, "RANK_REFRESH_VALUED", 0)                # a night run priced enough houses
+    assert 999 not in ab.ranked_leads(db, today)
+    assert "valued" in ab._get(db, ab.RANK_KEY)

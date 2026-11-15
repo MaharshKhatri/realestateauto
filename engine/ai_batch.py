@@ -386,11 +386,19 @@ def desc_hash(text: str | None) -> str:
     return hashlib.sha1((text or "").encode()).hexdigest()[:16]
 
 
+RANK_REFRESH_VALUED = 150     # this many new valuations since the ranking was made -> rank again (night valuation runs)
+
+
 def ranked_leads(session: Session, today: date | None = None) -> list[int]:
-    """Clone-ranked listed leads (eligible first, then the rest with a score), computed once a day and kept."""
+    """Clone-ranked listed leads (eligible first, then the rest with a score), computed once a day and kept, and again
+    once `RANK_REFRESH_VALUED` more houses have a valuation (a night valuation run prices hundreds of new listings)."""
+    from sqlalchemy import func
+    from db.models import Valuation
     today = today or date.today()
     cache = _get(session, RANK_KEY)
-    if cache.get("day") == today.isoformat() and cache.get("ids"):
+    valued = int(session.scalar(select(func.count(Valuation.id))) or 0)
+    if cache.get("day") == today.isoformat() and cache.get("ids") \
+            and valued - int(cache.get("valued") or 0) < RANK_REFRESH_VALUED:
         return [int(x) for x in cache["ids"]]
     from engine import lead_scoring as ls
     leads = ls.listed_leads(session)
@@ -405,7 +413,7 @@ def ranked_leads(session: Session, today: date | None = None) -> list[int]:
         elif s.score > 0 and "retail" not in (s.why_not or "") and "off the market" not in (s.why_not or ""):
             scored.append((1, 9, -s.score, ld.id))
     ids = [x[3] for x in sorted(scored)]
-    _put(session, RANK_KEY, {"day": today.isoformat(), "ids": ids})
+    _put(session, RANK_KEY, {"day": today.isoformat(), "ids": ids, "valued": valued})
     return ids
 
 
