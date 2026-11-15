@@ -332,6 +332,24 @@ def status(session: Session) -> dict[str, Any]:
             "until": str(until()) if until() else None}
 
 
+def job_summary(session: Session, *, left: bool = True) -> dict[str, Any]:
+    """Counts only (the run log is public): per job $ spent / share, answers kept / rejected / errors, items still to do."""
+    led = ledger(session)
+    out: dict[str, Any] = {}
+    for key in JOBS:
+        j = led["jobs"].get(key) or {}
+        row = {"spent": round(float(j.get("spent") or 0), 2), "share": float(job_cfg(key).get("budget_usd") or 0),
+               "done": int(j.get("done") or 0), "rejected": int(j.get("rejected") or 0),
+               "errors": int(j.get("errors") or 0)}
+        if left:
+            try:
+                row["left"] = len(registry()[key].select(session, 100_000, in_flight_keys(led, key)))
+            except Exception as exc:                      # noqa: BLE001 - a count, never a stop
+                row["left"] = type(exc).__name__
+        out[key] = row
+    return out
+
+
 def burn(minutes: float = 60, poll_seconds: float = 60, *, client_factory: Callable[[Session], Any] | None = None,
          sleep: Callable[[float], None] = _time.sleep) -> dict[str, Any]:
     """Task `burn`: tick until the time is up or nothing is in flight and nothing more can be sent."""
@@ -349,7 +367,9 @@ def burn(minutes: float = 60, poll_seconds: float = 60, *, client_factory: Calla
         if _time.monotonic() + poll_seconds > deadline:
             break
         sleep(poll_seconds)
-    return {**last, **{f"{k}_total": v for k, v in total.items()}}
+    with session_scope() as s:
+        jobs = job_summary(s, left=not last.get("ai"))
+    return {**last, **{f"{k}_total": v for k, v in total.items()}, "ai_jobs": jobs}
 
 
 # -- small helpers the jobs share -----------------------------------------------------------------------------------

@@ -248,6 +248,10 @@ def test_the_burner_runs_all_four_jobs_end_to_end(db, operator, monkeypatch):
     led = ab.ledger(db)
     assert 0 < led["spent"] < 1 and led["reserved"] == 0
     assert led["jobs"]["C"]["done"] == 3 and led["jobs"]["A"]["done"] == 3
+    # the run log line: counts and dollars per job, nothing else (it is public)
+    jobs = out["ai_jobs"]
+    assert set(jobs) == {"A", "B", "C", "D"} and jobs["C"]["done"] == 3 and jobs["C"]["left"] == 0
+    assert set(jobs["A"]) == {"spent", "share", "done", "rejected", "errors", "left"}
 
 
 # -- job D ------------------------------------------------------------------------------------------------------------
