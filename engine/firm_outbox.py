@@ -488,6 +488,23 @@ def note_share(session: Session, now: datetime | None = None) -> tuple[int, int,
     return sent, int(min(allowed, ceiling)), waiting
 
 
+def notes_report(session: Session, hours: int = 24) -> dict[str, int]:
+    """Counts only (the run log is public): partner / buyer notes created in `hours` by status, and the blocked /
+    skipped ones by a short reason code (letters only, no address or domain), e.g. notes_queued, notes_skip_target."""
+    since = utcnow() - timedelta(hours=hours)
+    out: dict[str, int] = {}
+    for status, reason in session.execute(select(FirmOutbox.status, FirmOutbox.reason).where(
+            FirmOutbox.kind.in_(("partner_note", "buyer_note")), FirmOutbox.created_at >= since)).all():
+        out[f"notes_{status}"] = out.get(f"notes_{status}", 0) + 1
+        if status in ("blocked", "skipped"):
+            # the reason's first words, cut before any digit, colon or quote (no street, number or domain leaks)
+            head = re.split(r"[\d:\"'(]", (reason or "none").lower())[0]
+            word = "_".join(re.findall(r"[a-z]+", head)[:3])[:24] or "none"
+            key = f"notes_{status[:5]}_{word}"
+            out[key] = out.get(key, 0) + 1
+    return out
+
+
 def caps() -> dict[int, int]:
     c = dict(cfg().get("caps") or {})
     return {PRIORITY_REPLY: int(c.get("p1", 150)), PRIORITY_PITCH: int(c.get("p2", 25)),

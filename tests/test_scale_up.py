@@ -235,3 +235,18 @@ def test_the_drip_skips_its_opener_while_a_waiting_partner_note_is_behind(live, 
     assert gm.drip_openers(80, now=t) is None and sent == []                        # the note's turn
     later = gm.drip_openers(80, now=t + timedelta(minutes=6))                       # no note went: the opener goes
     assert later["openers"] == 1 and sent == [2]
+
+
+def test_the_partner_note_report_counts_statuses_and_reasons_without_addresses(db):
+    from db.models import FirmOutbox
+    from engine import firm_outbox as fo
+    rows = [("queued", None), ("sent", None), ("blocked", "street address before the partner's non-circumvention"),
+            ("skipped", "the domain doesn't exist"), ("skipped", "street before agreement: 12 Elm St")]
+    for i, (status, reason) in enumerate(rows):
+        db.add(FirmOutbox(key=f"pn:{i}", stream="s1", kind="partner_note", priority=2, to_email=f"b{i}@flip.test",
+                          subject="co-buy", body="Hi", status=status, reason=reason))
+    db.commit()
+    r = fo.notes_report(db)
+    assert r["notes_queued"] == 1 and r["notes_sent"] == 1 and r["notes_skipped"] == 2
+    assert r["notes_block_street_address_before"] == 1 and r["notes_skipp_the_domain_doesn"] == 1
+    assert not any("elm" in k or "flip" in k or any(c.isdigit() for c in k) for k in r)

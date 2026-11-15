@@ -1301,6 +1301,8 @@ def _work(task: str, *, approve_id: int | None, now: datetime | None, smtp_facto
         from engine import swarm_firm
         with session_scope() as s:
             out.update(swarm_firm.flat(swarm_firm.status(s, t.replace(tzinfo=None))))
+            from engine import firm_outbox as fo
+            out.update(fo.notes_report(s))       # partner / buyer notes in 24 h by status and reason code
     if task not in ("burn", "note", "approve", "dismiss", "offer"):
         # one burner tick after the inbox and the sends (engine/ai_batch.py): book ended batches, send new ones
         try:
