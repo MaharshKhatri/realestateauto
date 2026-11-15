@@ -280,3 +280,10 @@ def test_the_flipper_profit_spread_lifts_a_deal_inside_its_tier(db, monkeypatch)
     assert a.tier == b.tier == 1 and b.score - a.score == pytest.approx(5.0, abs=0.1)
     assert "flipper profit $95K" in b.parts
     assert [s.lead_id for s in ls.eligible(db, [thin, rich])] == [rich.id, thin.id]
+
+
+def test_the_harvest_task_asks_for_every_rotation_group(db):
+    """2026-11-15: desk task `harvest` asked for 10 groups but the plan only ever shrank, so it harvested one."""
+    every = sl.rotation_plan(db, per_run=99)
+    assert len(every) == len(sl.rotation_groups()) == 10
+    assert len(sl.rotation_plan(db)) == 1                                        # the daily rotation is unchanged

@@ -211,15 +211,15 @@ def rotation_groups(cfg: dict[str, Any] | None = None) -> list[tuple[str, str, l
     return out
 
 
-def rotation_plan(session: Session, cfg: dict[str, Any] | None = None,
-                  skip: set[str] | None = None) -> list[tuple[str, str, list[str]]]:
-    """Today's expansion groups (2026-11-15 tri-state): `groups_per_run` of them starting at the swarm_state cursor,
-    each without the ZIPs already in the core list."""
+def rotation_plan(session: Session, cfg: dict[str, Any] | None = None, skip: set[str] | None = None,
+                  per_run: int | None = None) -> list[tuple[str, str, list[str]]]:
+    """Today's expansion groups (2026-11-15 tri-state): `groups_per_run` of them (or `per_run`: desk task `harvest`
+    asks for every group) starting at the swarm_state cursor, each without the ZIPs already in the core list."""
     cfg = cfg if cfg is not None else stale_cfg()
     groups = rotation_groups(cfg)
     if not groups:
         return []
-    per_run = max(int((cfg.get("rotation") or {}).get("groups_per_run", 2)), 0)
+    per_run = max(int(per_run if per_run is not None else (cfg.get("rotation") or {}).get("groups_per_run", 2)), 0)
     st = session.get(SwarmState, ROTATION_KEY)
     start = int(((st.value_json or {}) if st else {}).get("next", 0)) % len(groups)
     picked = [groups[(start + k) % len(groups)] for k in range(min(per_run, len(groups)))]
@@ -346,9 +346,9 @@ class StaleListingDistressAgent(BaseAgent):
             return
         gis = NJGISClient()
         harvested: list[str] = []
-        plan = [] if self.options.get("zips") else rotation_plan(ctx.session, cfg, set(zips))
-        if self.options.get("rotation_groups") is not None:
-            plan = plan[:max(int(self.options["rotation_groups"]), 0)]
+        want = self.options.get("rotation_groups")
+        plan = [] if self.options.get("zips") else rotation_plan(ctx.session, cfg, set(zips),
+                                                                 per_run=int(want) if want is not None else None)
         group_of: dict[str, str] = {}
         for gname, _gstate, gzips in plan:
             for z in gzips:
