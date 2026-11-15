@@ -189,6 +189,10 @@ PHRASES: dict[str, list[str]] = {
                        # had answered "congratulations on getting it under contract"
                        r"\bsold\b(?![\s-]+(?:in\s+)?(?:as[\s-]*is|where[\s-]*is|strictly as))", r"no longer available",
                        r"went under contract", r"off the market", r"\bclosed\b", r"in contract", r"contract signed",
+                       # New York (2026-11-15, 916 Park Ave: "contracts went out"): an accepted offer whose contract the
+                       # seller's attorney has sent for signing; "contracts signed" / "out for signature" the same
+                       r"\bcontracts?\s+(?:went|are|is|have\s+gone|has\s+gone|were\s+sent|got\s+sent)\s+out\b",
+                       r"\bout for (?:signature|signing)\b", r"\bcontracts?\s+(?:are\s+|were\s+)?signed\b",
                        # "we just arip'd it" (2026-11-06): ARIP = attorney review in progress
                        r"\barip(?:'?d|'?ed|ped)?\b", r"attorney review in progress",
                        # "Just started review" (Nov 6, 2360 Colonial Dr) answers our "or already in attorney review?"

@@ -1096,6 +1096,8 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     issue (no living area, old comps) gets "facts first" (the one fact, or the seller's net), no number (4 Richard Ter).
     "I did pass on your offer. Prior to responding my client requests proof of funds" (2026-11-12, 1534 Asbury Ave) is forwarding, not a no (`reply_negotiator.forwarded_offer`: "pass ... along", "pass it on to", an agent's "I did / have pass(ed) on" next to the seller responding / requesting); the bare "pass" had sent "my ceiling is $X" instead of the proof-of-funds answer. "We'll pass" / "the seller will pass on this one" stay a no.
     "It is still aviilable" / "availble" (typos) read as available (2026-11-06, 492 Booth Ct had waited as a question).
+    New York's "contracts went out" / "contracts are out" / "out for signature" / "contracts signed" (2026-11-15, 916 Park
+    Ave: the seller's attorney sent the contract for signing) is under contract; "send a contract out" is not.
     "It is sold as is" is the condition, never SOLD (the desk had congratulated an agent on a contract that
     didn't exist); "the asking price is $549k" / "listing price is 525,000" / "asking is 395, make an offer" is
     the list price quoted back, not the seller's number (`_LIST_BEFORE`), unless "firm" / "net" follows.

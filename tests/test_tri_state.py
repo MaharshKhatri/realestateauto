@@ -287,3 +287,17 @@ def test_the_harvest_task_asks_for_every_rotation_group(db):
     every = sl.rotation_plan(db, per_run=99)
     assert len(every) == len(sl.rotation_groups()) == 10
     assert len(sl.rotation_plan(db)) == 1                                        # the daily rotation is unchanged
+
+
+@pytest.mark.parametrize("text", ["Everything is pretty much old, contracts went out", "Contracts are out",
+                                  "We are out for signature", "contracts signed, sorry"])
+def test_new_york_contract_wording_reads_as_under_contract(text):
+    """2026-11-15, 916 Park Ave: "contracts went out" (the seller's attorney sent the contract for signing) waited for a
+    person; it is under contract, so the desk answers it with the backup / first-call note by itself."""
+    from engine import reply_negotiator as rn
+    assert "UNDER_CONTRACT" in rn.parse_reply(text).intents
+
+
+def test_asking_for_a_contract_is_not_under_contract():
+    from engine import reply_negotiator as rn
+    assert "UNDER_CONTRACT" not in rn.parse_reply("Please send a contract out to my attorney").intents
