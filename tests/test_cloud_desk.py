@@ -629,3 +629,15 @@ def test_fallback_codes_name_the_reason_not_the_house():
     assert cd.fallback_code("the living area isn't on record") == "no_sqft"
     assert cd.fallback_code("not underwritten") == "not_underwritten"
     assert cd.fallback_code("something new") == "other"
+
+
+def test_the_burn_task_prints_each_jobs_counts_as_flat_numbers(db, monkeypatch, tmp_path):
+    """The public run log keeps flat numbers only (manage.py cloud --run), so the per-job table is flattened."""
+    from engine import ai_batch
+    monkeypatch.setattr(ai_batch, "burn", lambda minutes, poll_seconds: {
+        "ai_spent": 58.35, "ai_jobs": {"A": {"spent": 20.5, "done": 9000, "rejected": 40, "errors": 0, "left": 0},
+                                       "C": {"spent": 6.1, "done": 1900, "rejected": 30, "errors": 0, "left": 1200}}})
+    kw = dict(now=datetime(2026, 11, 15, 6, 30), smtp_factory=None, user=ME, pw="p", desk_key=KEY, root=tmp_path)
+    out = cd._work("burn", approve_id=None, **kw)
+    assert out["ai_spent"] == 58.35 and "ai_jobs" not in out
+    assert out["ai_A_done"] == 9000 and out["ai_A_left"] == 0 and out["ai_C_left"] == 1200 and out["ai_C_spent"] == 6.1

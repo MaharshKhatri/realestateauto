@@ -1150,7 +1150,12 @@ def _work(task: str, *, approve_id: int | None, now: datetime | None, smtp_facto
         # so batches still running when this ends are booked by the next runs.
         try:
             from engine import ai_batch
-            out.update(ai_batch.burn(minutes=80 if (t.hour >= 21 or t.hour < 7) else 15, poll_seconds=60))
+            b = ai_batch.burn(minutes=80 if (t.hour >= 21 or t.hour < 7) else 15, poll_seconds=60)
+            # the public log keeps flat numbers only: ai_A_spent, ai_A_done, ai_A_rejected, ai_A_left, ... per job
+            for job, row in (b.pop("ai_jobs", None) or {}).items():
+                for k, v in row.items():
+                    out[f"ai_{job}_{k}"] = v
+            out.update(b)
         except Exception as exc:                   # noqa: BLE001 - reported by name only (public log)
             out["ai_error"] = type(exc).__name__
     if task == "audit":
