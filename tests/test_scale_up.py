@@ -175,3 +175,63 @@ def test_enrich_finds_a_harvested_listing_through_its_signal_not_a_property_id(d
     db.commit()
     assert out["listings_read"] == 1 and out["sqft_found"] == 1 and out["units_found"] == 1
     assert ld.property.sqft == 2100 and lf.parsed(lst)["units"] == 2
+
+
+def test_the_desk_run_closest_to_the_clock_target_sends_but_never_before_the_floor(db):
+    """2026-11-15: a 6.2-minute target missed the desk run at 5.9 minutes, so cold mail went every 12 minutes. The run
+    within 1.5 minutes of the target sends; nothing goes sooner than 4.5 minutes after the last cold e-mail."""
+    import random
+    now = datetime(2026, 11, 15, 10, 0, tzinfo=TZ)
+    cold_guard.note_cold_send(db, now, rng=random.Random(1), who="opener")
+    st = cold_guard._state(db, cold_guard.CLOCK_KEY)
+    target = (datetime.fromisoformat(st["next_ok"]) - cold_guard._utc(now)).total_seconds() / 60
+    assert st["last_opener"] and 4.5 <= target <= 6.5
+    assert not cold_guard.cold_gap_ok(db, now + timedelta(minutes=4.4))             # the floor always holds
+    assert cold_guard.cold_gap_ok(db, now + timedelta(minutes=max(4.5, target - 1.4)))
+    cold_guard._save(db, cold_guard.CLOCK_KEY, {**st, "next_ok": (cold_guard._utc(now) + timedelta(minutes=6.2))
+                                                 .isoformat(timespec="seconds")})
+    assert cold_guard.cold_gap_ok(db, now + timedelta(minutes=5.9))                 # the next desk run sends
+
+
+def test_the_drip_gives_its_slot_to_a_partner_note_that_is_further_behind(db):
+    now = datetime(2026, 11, 15, 11, 0, tzinfo=TZ)
+    # notes ahead (or none waiting): the opener keeps the slot
+    assert not cold_guard.yield_to_notes(db, now, opener_share=0.1, note_share=0.2, notes_waiting=True)
+    assert not cold_guard.yield_to_notes(db, now, opener_share=0.1, note_share=0.0, notes_waiting=False)
+    # notes behind: the slot goes to the note, once; if no note used it, not again for 30 minutes
+    assert cold_guard.yield_to_notes(db, now, opener_share=0.1, note_share=0.0, notes_waiting=True)
+    assert not cold_guard.yield_to_notes(db, now + timedelta(minutes=6), opener_share=0.1, note_share=0.0,
+                                         notes_waiting=True)
+    assert cold_guard.yield_to_notes(db, now + timedelta(minutes=31), opener_share=0.1, note_share=0.0,
+                                     notes_waiting=True)
+    # a note used the slot: the next yield may come at once
+    cold_guard.note_cold_send(db, now + timedelta(minutes=32), who="note")
+    assert cold_guard.yield_to_notes(db, now + timedelta(minutes=38), opener_share=0.2, note_share=0.03,
+                                     notes_waiting=True)
+
+
+def test_the_drip_skips_its_opener_while_a_waiting_partner_note_is_behind(live, monkeypatch):
+    from db.database import session_scope
+    from db.models import FirmOutbox
+    monkeypatch.setitem(settings(), "outreach", {**settings()["outreach"], "shared_cold_clock": True})
+    monkeypatch.setenv("OPENER_DAYS", "0-6")
+    from db.models import SwarmState
+    with session_scope() as s:
+        s.add(FirmOutbox(key="pn:1", stream="s1", kind="partner_note", priority=2, to_email="buyer@flip.test",
+                         subject="co-buy", body="Hi", status="queued"))
+        s.add(SwarmState(key=gm.DAILY_KEY, value_json={"date": "2026-11-15", "sent_total": 2, "nudges": 0}))
+    cards = [{"lead_id": 2, "address": "2 B St", "kind": "mls_fixer", "touch": 1, "agent": "B"}]
+    sent: list[int] = []
+    monkeypatch.setattr(gm, "pick_cards", lambda s, limit, now=None: ([c for c in cards if c["lead_id"] not in sent],
+                                                                      []))
+
+    def fake_run(now=None, smtp_factory=None, sleep=None, picked=None, **k):
+        for item in picked:
+            sent.append(item["lead_id"])
+            gm.campaign.log.append({**item, "status": "sent"})
+        return gm.campaign
+    monkeypatch.setattr(gm, "run_daily_outbound_autopilot", fake_run)
+    t = datetime(2026, 11, 15, 11, 0, tzinfo=TZ)
+    assert gm.drip_openers(80, now=t) is None and sent == []                        # the note's turn
+    later = gm.drip_openers(80, now=t + timedelta(minutes=6))                       # no note went: the opener goes
+    assert later["openers"] == 1 and sent == [2]

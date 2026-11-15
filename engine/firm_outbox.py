@@ -471,6 +471,23 @@ def pitches_24h(session: Session, priority: int) -> int:
         FirmOutbox.priority == priority, FirmOutbox.kind.in_(FIRST_TOUCH_KINDS))) or 0)
 
 
+def note_share(session: Session, now: datetime | None = None) -> tuple[int, int, bool]:
+    """(first touches sent today, today's first-touch ceiling, a partner / buyer note is waiting that may go now) for
+    the drip's fair share of the shared cold clock (`cold_guard.yield_to_notes`)."""
+    from engine import cold_guard
+    t = _now(now)
+    cap = caps()
+    ceiling = cap[PRIORITY_PITCH] + cap[PRIORITY_SPECIALTY]
+    allowed = int(cold_guard.first_touch_cap(session, ceiling, t.date()))
+    midnight = cold_guard._utc(t.replace(hour=0, minute=0, second=0, microsecond=0))
+    sent = int(session.scalar(select(func.count(FirmOutbox.id)).where(
+        FirmOutbox.status == "sent", FirmOutbox.sent_at >= midnight, FirmOutbox.kind.in_(FIRST_TOUCH_KINDS))) or 0)
+    kinds = ("partner_note", "buyer_note") if in_business_hours(now) else ("partner_note",)
+    waiting = bool(session.scalar(select(FirmOutbox.id).where(
+        FirmOutbox.status == "queued", FirmOutbox.kind.in_(kinds)).limit(1)))
+    return sent, int(min(allowed, ceiling)), waiting
+
+
 def caps() -> dict[int, int]:
     c = dict(cfg().get("caps") or {})
     return {PRIORITY_REPLY: int(c.get("p1", 150)), PRIORITY_PITCH: int(c.get("p2", 25)),
@@ -695,7 +712,8 @@ def send_due(session_factory: Any = None, *, now: datetime | None = None, smtp_f
             r = s.get(FirmOutbox, rid)
             r.status, r.message_id, r.sent_at, r.attachments_json = "sent", mid, utcnow(), []
             if r.priority > PRIORITY_REPLY and cold_guard.shared_clock():
-                cold_guard.note_cold_send(s, now)       # the next cold e-mail (opener or note) waits 4.5-6.5 min
+                # the next cold e-mail (opener or note) waits 4.5-6.5 min
+                cold_guard.note_cold_send(s, now, who="note" if r.kind in FIRST_TOUCH_KINDS else "nudge")
             t = s.get(FirmTarget, r.target_id) if r.target_id else None
             if t is not None:
                 t.last_contact_at = _now(now)

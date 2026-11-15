@@ -2138,6 +2138,14 @@ def drip_openers(limit: int, *, now: datetime | None = None, smtp_factory: Any =
             state = {"date": today, "sent_total": 0, "nudges": 0, "mode": "drip"}
         sent_today = int(state.get("sent_total") or 0)
         opener_ok = cold_guard.on_pace(sent_today, limit, t) and cold_guard.cold_gap_ok(s, now)
+        yielded = False
+        if opener_ok and cold_guard.shared_clock():
+            # fair share of the one cold clock: a partner / buyer note further behind its own daily cap takes this slot
+            from engine import firm_outbox as fo
+            n_sent, n_cap, waiting = fo.note_share(s, now)
+            if cold_guard.yield_to_notes(s, now, opener_share=sent_today / max(limit, 1),
+                                         note_share=n_sent / max(n_cap, 1), notes_waiting=waiting and n_sent < n_cap):
+                opener_ok, yielded = False, True
         room = int((settings().get("outreach", {}) or {}).get("daily_email_limit", 25)) - ao.sent_last_24h(
             s, now, cold_only=True)
         # a wide pick window: due nudges come first in deck order and must not crowd out the opener (2026-11-14: the
@@ -2171,7 +2179,7 @@ def drip_openers(limit: int, *, now: datetime | None = None, smtp_factory: Any =
     with session_scope() as s:
         ai = 0
         if opened:
-            cold_guard.note_cold_send(s, now)
+            cold_guard.note_cold_send(s, now, who="opener")
             # the opener went out with Claude's pre-written body (job C) when it still passes the copy rules
             from engine.agent_outreach import prewritten_body
             ld = s.get(Lead, opener["lead_id"])
@@ -2184,7 +2192,8 @@ def drip_openers(limit: int, *, now: datetime | None = None, smtp_factory: Any =
         row.value_json = {**state, "sent_total": sent_today + opened, "nudges": int(state.get("nudges") or 0) + nudged,
                           "ai_openers": ai_today, "limit": limit, "last": t.isoformat(timespec="seconds")}
     return {"started": True, "sent": opened + nudged, "openers": opened, "followups": nudged,
-            "openers_today": sent_today + opened, "openers_ai_today": ai_today, "message": campaign.message}
+            "openers_today": sent_today + opened, "openers_ai_today": ai_today, "yielded": int(yielded),
+            "message": campaign.message}
 
 
 def send_custom_reply(session: Session, lead_id: int, text: str, *, subject: str | None = None,

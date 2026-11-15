@@ -310,23 +310,60 @@ def shared_clock() -> bool:
 
 
 def cold_gap_ok(session: Session, now: datetime | None = None) -> bool:
-    """True when the shared clock allows the next cold e-mail."""
-    nxt = _state(session, CLOCK_KEY).get("next_ok")
+    """True when the shared clock allows the next cold e-mail. The random 4.5-6.5 minute target is met by the desk run
+    that falls within `cold_gap_slack_minutes` (1.5) of it, but never sooner than the 4.5-minute floor after the last
+    cold e-mail (2026-11-15: with ~6-minute desk runs, a target of 6.2 minutes missed the run at 5.9 and the next cold
+    e-mail waited 12 minutes, so the day topped out near 60 of the 110 cold e-mails)."""
+    st = _state(session, CLOCK_KEY)
+    nxt = st.get("next_ok")
     if not nxt:
         return True
     try:
-        return _utc(now) >= datetime.fromisoformat(nxt)
+        target = datetime.fromisoformat(nxt)
     except ValueError:
         return True
+    slack = float((settings().get("outreach") or {}).get("cold_gap_slack_minutes", 1.5))
+    target -= timedelta(minutes=slack)
+    try:
+        floor = datetime.fromisoformat(st["last"]) + timedelta(minutes=gap_minutes()[0]) if st.get("last") else None
+    except ValueError:
+        floor = None
+    if floor is not None and target < floor:
+        target = floor
+    return _utc(now) >= target
 
 
-def note_cold_send(session: Session, now: datetime | None = None, rng: Any = None) -> datetime:
-    """A cold e-mail just went: the next one waits a random 4.5-6.5 minutes (`outreach.cold_gap_minutes`)."""
+def note_cold_send(session: Session, now: datetime | None = None, rng: Any = None, who: str = "opener") -> datetime:
+    """A cold e-mail just went: the next one waits a random 4.5-6.5 minutes (`outreach.cold_gap_minutes`). `who`
+    ("opener" / "note" / "nudge") is remembered so the drip can tell whether a slot it gave up was used."""
     import random
     lo, hi = gap_minutes()
     nxt = _utc(now) + timedelta(minutes=(rng or random).uniform(lo, hi))
-    _save(session, CLOCK_KEY, {"next_ok": nxt.isoformat(timespec="seconds"), "last": _utc(now).isoformat(timespec="seconds")})
+    st = _state(session, CLOCK_KEY)
+    st.update({"next_ok": nxt.isoformat(timespec="seconds"), "last": _utc(now).isoformat(timespec="seconds"),
+               f"last_{who}": _utc(now).isoformat(timespec="seconds")})
+    _save(session, CLOCK_KEY, st)
     return nxt
+
+
+def yield_to_notes(session: Session, now: datetime | None, *, opener_share: float, note_share: float,
+                   notes_waiting: bool, retry_minutes: float = 30) -> bool:
+    """The listing-agent drip gives this run's cold slot to a waiting partner / buyer note when the notes are further
+    behind their daily cap than the openers are behind theirs (2026-11-15: the drip ran first in every desk run and the
+    30 partner notes got no slot all day). A slot it gave up that no note used means the notes can't go right now
+    (Sunday buyer notes, a held target): the drip doesn't give up another for `retry_minutes`."""
+    if not notes_waiting or note_share >= opener_share:
+        return False
+    st = _state(session, CLOCK_KEY)
+    y, used = st.get("yielded"), st.get("last_note")
+    try:
+        if y and (not used or used < y) and _utc(now) - datetime.fromisoformat(y) < timedelta(minutes=retry_minutes):
+            return False
+    except ValueError:
+        pass
+    st["yielded"] = _utc(now).isoformat(timespec="seconds")
+    _save(session, CLOCK_KEY, st)
+    return True
 
 
 def send_window() -> tuple[int, int]:
