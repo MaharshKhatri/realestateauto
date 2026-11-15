@@ -627,7 +627,8 @@ ai_batch:
     # and budget_usd stops everything (live probe 2026-11-15, batch price: A ~$0.005, B ~$0.02, C ~$0.004, D ~$0.005)
     A: {budget_usd: 40, max_tokens: 1500, effort: low, chunk: 400, price_band: [180000, 900000]}
     # B and C walk the clone-ranked leads first, then every other valued lead (scope: all, operator 2026-11-15)
-    B: {budget_usd: 40, max_tokens: 4500, effort: medium, chunk: 200, limit: 20000, scope: all, cap_confidence: 60}
+    # B 40 -> 55 (2026-11-15 afternoon): A, C and D had no items left and B had used its share at $74.89 of $90
+    B: {budget_usd: 55, max_tokens: 4500, effort: medium, chunk: 200, limit: 20000, scope: all, cap_confidence: 60}
     C: {budget_usd: 15, max_tokens: 1200, effort: low, chunk: 400, limit: 20000, scope: all}
     D: {budget_usd: 12, max_tokens: 1500, effort: low, chunk: 300}
 
