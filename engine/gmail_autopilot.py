@@ -2053,7 +2053,9 @@ def drip_openers(limit: int, *, now: datetime | None = None, smtp_factory: Any =
         opener_ok = cold_guard.on_pace(sent_today, limit, t) and cold_guard.cold_gap_ok(s, now)
         room = int((settings().get("outreach", {}) or {}).get("daily_email_limit", 25)) - ao.sent_last_24h(
             s, now, cold_only=True)
-        picked, _skipped = pick_cards(s, max(0, min(room, follow_cap + 4)), now)
+        # a wide pick window: due nudges come first in deck order and must not crowd out the opener (2026-11-14: the
+        # first drip run found 7 nudges and no opener in a 7-card window)
+        picked, _skipped = pick_cards(s, max(0, min(room, follow_cap + 30)), now)
     chosen, opener = [], None
     for item in picked:
         if item["kind"] in ("followup", "touch2"):

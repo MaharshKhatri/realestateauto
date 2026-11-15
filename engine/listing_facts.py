@@ -124,12 +124,28 @@ def parsed(listing: Listing | None) -> dict[str, Any]:
 def enrich(session: Session, *, limit: int | None = 400) -> dict[str, int]:
     """Read the stated area, rents and unit count of live listings; save the area on properties that have none. Counts
     only. `limit=None` reads every live listing (the backfill, desk task `facts`, and the morning refresh)."""
+    from sqlalchemy import or_
+
+    from db.models import DistressSignal
     out = {"listings_read": 0, "sqft_found": 0, "rents_found": 0, "units_found": 0}
-    q = (select(Listing).where(Listing.status.in_(("for_sale", "active", None)), Listing.description.is_not(None),
-                               Listing.property_id.is_not(None)).order_by(Listing.last_seen_at.desc()))
-    rows = session.scalars(q.limit(limit) if limit else q).all()
-    for lst in rows:
-        prop = session.get(Property, lst.property_id)
+    live = or_(Listing.status.is_(None), Listing.status.in_(("for_sale", "active")))
+    # 2026-11-14: harvested listings carry no property_id; the house is the one whose live STALE_LISTING /
+    # ACTIVE_LISTING signal names the listing (offer_math.listing_for). Before this, enrich read 0 listings in the cloud.
+    q = (select(DistressSignal.property_id, Listing).join(Listing, Listing.source_ref == DistressSignal.source_ref)
+         .where(DistressSignal.active.is_(True), DistressSignal.signal_type.in_(("STALE_LISTING", "ACTIVE_LISTING")),
+                Listing.description.is_not(None), live).order_by(Listing.last_seen_at.desc()))
+    direct = (select(Listing.property_id, Listing).where(Listing.property_id.is_not(None), Listing.description.is_not(None),
+                                                         live).order_by(Listing.last_seen_at.desc()))
+    pairs, seen = [], set()
+    for pid, lst in [*session.execute(q).all(), *session.execute(direct).all()]:
+        if lst.id in seen or pid is None:
+            continue
+        seen.add(lst.id)
+        pairs.append((pid, lst))
+    if limit:
+        pairs = pairs[:limit]
+    for pid, lst in pairs:
+        prop = session.get(Property, pid)
         if prop is None:
             continue
         units = int(prop.dwellings or 1)

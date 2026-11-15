@@ -159,3 +159,18 @@ def test_every_county_with_a_live_offer_gets_its_co_buyer_note_daily(live, monke
     db.commit()
     assert out["auto_blasts"] == 1 and out["auto_queued"] >= 1
     assert pb.auto_run(db, SAT_ET)["auto_blasts"] == 0                    # the county heard from us today
+
+
+def test_enrich_finds_a_harvested_listing_through_its_signal_not_a_property_id(db):
+    """2026-11-14: the cloud's backfill read 0 listings: harvested listings carry no property_id (the house is the one
+    whose live listing signal names the listing), and enrich only looked at property_id."""
+    from db.models import Listing
+    ld = make_lead(db, sheriff_days=None, stale_listing=True, list_price=420000, dwellings=1, sqft=None,
+                   listing_text="Legal 2-family, approx 2,100 sq ft. Rents $1,900/mo and $2,000/mo.")
+    lst = db.query(Listing).filter_by(property_id=ld.property_id).one()
+    lst.property_id = None                                   # as the harvest stores it
+    db.commit()
+    out = lf.enrich(db, limit=None)
+    db.commit()
+    assert out["listings_read"] == 1 and out["sqft_found"] == 1 and out["units_found"] == 1
+    assert ld.property.sqft == 2100 and lf.parsed(lst)["units"] == 2
