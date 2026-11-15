@@ -311,9 +311,11 @@ def shared_clock() -> bool:
 
 def cold_gap_ok(session: Session, now: datetime | None = None) -> bool:
     """True when the shared clock allows the next cold e-mail. The random 4.5-6.5 minute target is met by the desk run
-    that falls within `cold_gap_slack_minutes` (1.5) of it, but never sooner than the 4.5-minute floor after the last
-    cold e-mail (2026-11-15: with ~6-minute desk runs, a target of 6.2 minutes missed the run at 5.9 and the next cold
-    e-mail waited 12 minutes, so the day topped out near 60 of the 110 cold e-mails)."""
+    that falls within `cold_gap_slack_minutes` (1.5) of it, but never sooner than `cold_gap_floor_minutes` (3.5) after
+    the last cold e-mail (2026-11-15: with ~6-minute desk runs, a target of 6.2 minutes missed the run at 5.9 and the
+    next cold e-mail waited 12 minutes, so the day topped out near 60 of the 110 cold e-mails; then, with ~5.2-minute
+    runs whose send step lands at a different minute each run, a 4.5-minute floor still skipped every other run and
+    cold mail went every ~9 minutes, ~85 a day. The daily caps and `on_pace` hold the volume, not the floor)."""
     st = _state(session, CLOCK_KEY)
     nxt = st.get("next_ok")
     if not nxt:
@@ -322,10 +324,12 @@ def cold_gap_ok(session: Session, now: datetime | None = None) -> bool:
         target = datetime.fromisoformat(nxt)
     except ValueError:
         return True
-    slack = float((settings().get("outreach") or {}).get("cold_gap_slack_minutes", 1.5))
+    out = settings().get("outreach") or {}
+    slack = float(out.get("cold_gap_slack_minutes", 1.5))
     target -= timedelta(minutes=slack)
+    floor_min = float(out.get("cold_gap_floor_minutes", gap_minutes()[0]))
     try:
-        floor = datetime.fromisoformat(st["last"]) + timedelta(minutes=gap_minutes()[0]) if st.get("last") else None
+        floor = datetime.fromisoformat(st["last"]) + timedelta(minutes=floor_min) if st.get("last") else None
     except ValueError:
         floor = None
     if floor is not None and target < floor:

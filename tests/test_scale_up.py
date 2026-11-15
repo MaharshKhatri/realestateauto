@@ -87,7 +87,7 @@ def test_the_shared_clock_spaces_cold_mail_and_the_day_is_paced(db):
     nxt = cold_guard.note_cold_send(db, now)
     gap = (nxt - cold_guard._utc(now)).total_seconds() / 60
     assert 4.5 <= gap <= 6.5
-    assert not cold_guard.cold_gap_ok(db, now + timedelta(minutes=4))
+    assert not cold_guard.cold_gap_ok(db, now + timedelta(minutes=3.4))   # the 3.5-minute floor
     assert cold_guard.cold_gap_ok(db, now + timedelta(minutes=6.6))
     nine = datetime(2026, 11, 14, 9, 0)
     assert cold_guard.on_pace(7, 80, nine) and not cold_guard.on_pace(10, 80, nine)   # 1 hour in: 7 + 1 slack
@@ -179,15 +179,19 @@ def test_enrich_finds_a_harvested_listing_through_its_signal_not_a_property_id(d
 
 def test_the_desk_run_closest_to_the_clock_target_sends_but_never_before_the_floor(db):
     """2026-11-15: a 6.2-minute target missed the desk run at 5.9 minutes, so cold mail went every 12 minutes. The run
-    within 1.5 minutes of the target sends; nothing goes sooner than 4.5 minutes after the last cold e-mail."""
+    within 1.5 minutes of the target sends; nothing goes sooner than the 3.5-minute floor after the last cold e-mail."""
     import random
     now = datetime(2026, 11, 15, 10, 0, tzinfo=TZ)
     cold_guard.note_cold_send(db, now, rng=random.Random(1), who="opener")
     st = cold_guard._state(db, cold_guard.CLOCK_KEY)
     target = (datetime.fromisoformat(st["next_ok"]) - cold_guard._utc(now)).total_seconds() / 60
     assert st["last_opener"] and 4.5 <= target <= 6.5
-    assert not cold_guard.cold_gap_ok(db, now + timedelta(minutes=4.4))             # the floor always holds
-    assert cold_guard.cold_gap_ok(db, now + timedelta(minutes=max(4.5, target - 1.4)))
+    assert not cold_guard.cold_gap_ok(db, now + timedelta(minutes=2.9))             # nothing inside 3 minutes
+    assert cold_guard.cold_gap_ok(db, now + timedelta(minutes=max(3.5, target - 1.4)))
+    cold_guard._save(db, cold_guard.CLOCK_KEY, {**st, "next_ok": (cold_guard._utc(now) + timedelta(minutes=4.5))
+                                                 .isoformat(timespec="seconds")})
+    assert not cold_guard.cold_gap_ok(db, now + timedelta(minutes=3.4))             # the floor always holds
+    assert cold_guard.cold_gap_ok(db, now + timedelta(minutes=3.6))                 # a run 3.6 minutes later sends
     cold_guard._save(db, cold_guard.CLOCK_KEY, {**st, "next_ok": (cold_guard._utc(now) + timedelta(minutes=6.2))
                                                  .isoformat(timespec="seconds")})
     assert cold_guard.cold_gap_ok(db, now + timedelta(minutes=5.9))                 # the next desk run sends

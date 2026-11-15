@@ -1603,9 +1603,11 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     `shared_cold_clock`): every cold first touch (an opener or a partner / buyer note) waits a random 4.5-6.5 minutes
     after the last one; `cold_guard.on_pace` spreads each daily cap evenly over 8 AM-8 PM (an hour's share + 1, the
     shortfall made up later). Replies, approved answers and nudges in an existing thread don't wait for it.
-    The desk run within `cold_gap_slack_minutes` (1.5) of the random target sends, never sooner than 4.5 minutes after
-    the last cold e-mail (2026-11-15: a 6.2-minute target missed the ~6-minute run cycle and cold mail went every 12
-    minutes, ~60 a day). **Fair share** (`cold_guard.yield_to_notes`, `firm_outbox.note_share`): the drip runs before
+    The desk run within `cold_gap_slack_minutes` (1.5) of the random target sends, never sooner than
+    `cold_gap_floor_minutes` (3.5) after the last cold e-mail (2026-11-15: a 6.2-minute target missed the ~6-minute run
+    cycle and cold mail went every 12 minutes, ~60 a day; then a 4.5-minute floor skipped every other ~5.2-minute run,
+    because the send step lands at a different minute each run, and cold mail went every ~9 minutes, ~85 a day; the
+    caps and `on_pace` hold the volume, not the floor). **Fair share** (`cold_guard.yield_to_notes`, `firm_outbox.note_share`): the drip runs before
     the firm outbox in every desk run, so it gives the slot to a waiting partner / buyer note whenever the notes are
     further behind their daily cap than the openers are behind 80 (2026-11-15 morning: 0 of 30 partner notes had gone
     while the openers took every slot); a slot no note used is not given up again for 30 minutes.

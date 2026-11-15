@@ -52,6 +52,10 @@ outreach:
                                      # 2026-11-14 scale-up = 80 openers (desk.yml DAILY_OPENERS) + room for the Day-3 /
                                      # Day-7 nudges on top; the 30 partner / buyer notes count in research_firm
   cold_gap_minutes: [4.5, 6.5]       # 2026-11-14: one cold e-mail (opener or partner note) every 4.5-6.5 minutes, random
+  cold_gap_slack_minutes: 1.5        # the desk run within 1.5 minutes of the random target sends
+  cold_gap_floor_minutes: 3.5        # never sooner than 3.5 minutes after the last cold e-mail (runs are ~5.2 min apart
+                                     # and the send step lands at a different minute each run; a 4.5 floor skipped every
+                                     # other run, ~85 cold a day): the caps + on_pace hold the volume at 80 + 30
   shared_cold_clock: true            # openers (gmail_autopilot.drip_openers) and partner notes (firm_outbox) share it
   drip_followups_per_run: 3          # Day-3 / Day-7 nudges + Touch 2 cards sent alongside a drip run (not on the clock)
   nudge_days: [3, 7]                 # an unanswered cold first touch gets a one-line nudge on Day 3 and Day 7, then none
