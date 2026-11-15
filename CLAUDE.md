@@ -1670,6 +1670,23 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   - **Global ranking** (`lead_scoring._tiered`, `diversify`, settings `clone:`): inside each tier the clone score plus the
     flipper's profit spread (1 point per $10K above the $45K floor, max 8); then at most 25% of the day's 80 openers per
     county and one listing per agent up front, the rest after. `tier_counts` adds `t12_nj` / `t12_pa` / `t12_ny`.
+  - **Philadelphia city on hold** (operator 2026-11-15): `outreach.cold_hold_zip_prefixes` ["191"] (`core.states.cold_hold`):
+    no cold opener, first offer or nudge to a listing in a 191xx ZIP (the clone score marks it ineligible and
+    `agent_outreach.deliver` refuses a cold send; a reply to an agent who wrote back still goes), and the two
+    Philadelphia rotation groups are `enabled: false` (no harvest). Pennsylvania volume = the 39 Lehigh Valley + suburb
+    ZIPs. Reason: the 4.578% transfer tax and the city's Residential Property Wholesaler License.
+- **ack_wait_quietly** (2026-11-15, Joy at 77 Wagner Pl: "I'll send you a response on Monday" had been drafted an answer
+  asking for a number): `reply_negotiator.wait_promise` reads a short reply that only promises an answer later ("I'll
+  send you a response / get back to you / let you know on Monday", "waiting to hear from the seller", "let me check with
+  the seller and I'll get back to you"), with no question, number, price / contract / tenant / POF talk, stop request,
+  "available" or ask for our offer. Intent ACK_WAIT: no reply is drafted and **no e-mail goes out, on any deal** (human-only
+  and warm ones too); the row is dismissed ("ack_wait_quietly: ..."), the promised day is kept (today / tomorrow / a
+  weekday / end of week / next week; none named = 3 business days) and the lead's follow-up is the next business
+  morning after it at 9:30 (`rn.record`). swarm_state `ack_waits` holds lead -> {reply, day, promised, followup} (no
+  text); a new reply on the lead clears it (`clear_wait`); `overdue_waits` feeds the ✅ calendar event ("<street>: the
+  agent promised an answer on Monday and nothing has come. Follow up today"). Rows read before the rule are re-read
+  and closed the same way (`refresh_open_replies`), and a row closed from the chat (`close_replies`) that is a promise
+  registers its follow-up too. `tests/test_wait_and_holds.py`.
 - **Tests never touch Gmail**: tests/conftest.py points IMAP at a closed local port (WHOLESALING_IMAP_HOST / _PORT),
   and tests/test_gmail_autopilot.py serves messages from a fake IMAP connection and records sends on a fake SMTP.
 

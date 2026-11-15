@@ -110,3 +110,18 @@ def agent_rules_words(state: str | None) -> str:
     """'NJ rules' / 'Pennsylvania rules' / 'New York rules' in the unrepresented-buyer line."""
     st = normalize(state) or "NJ"
     return "NJ rules" if st == "NJ" else f"{NAMES[st]} rules"
+
+
+def cold_hold(prop: Any) -> str | None:
+    """Why a property's listing agent gets no cold e-mail, or None (operator 2026-11-15: Philadelphia city proper,
+    ZIPs 191xx, is on hold: its 4.578% transfer tax and the city's Residential Property Wholesaler License; the
+    Pennsylvania volume goes to the Lehigh Valley and the suburbs). `outreach.cold_hold_zip_prefixes` in settings.
+    Replies to an agent who already wrote back are never held."""
+    from core.config import settings
+    prefixes = [str(x) for x in ((settings().get("outreach") or {}).get("cold_hold_zip_prefixes") or []) if str(x)]
+    z = str(getattr(prop, "zip_code", None) or "").strip()
+    for pre in prefixes:
+        if z.startswith(pre):
+            return (f"Philadelphia city (ZIP {z}): cold openers on hold" if pre.startswith("191")
+                    else f"ZIP {z}: cold openers on hold")
+    return None

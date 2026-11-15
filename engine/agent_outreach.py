@@ -763,6 +763,12 @@ def deliver(packet: AgentPacket, *, session: Session, now: datetime | None = Non
         held = cold_guard.paused(session, now)
         if held:
             raise RuntimeError(f"{held}; replies to agents who wrote back still go out")
+        if packet.lead_id:
+            from core.states import cold_hold
+            lead_row = session.get(Lead, packet.lead_id)
+            zone = cold_hold(lead_row.property) if lead_row is not None else None
+            if zone:                               # operator 2026-11-15: no cold e-mail into Philadelphia city
+                raise RuntimeError(f"blocked: {zone}")
         limit = int(_cfg().get("daily_email_limit", 25))
         if sent_last_24h(session, now, cold_only=True) >= limit:
             raise RuntimeError(f"daily limit reached ({limit} cold e-mails in 24 hours); replies to agents who wrote "

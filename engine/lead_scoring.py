@@ -138,6 +138,11 @@ def score(session: Session, lead: Lead, *, floor: float | None = None) -> CloneS
                  "state": property_state(p),
                  "units": units, "ask": ask, "dom": dom, "cut": cut, "condition": cond, "rent_total": rents,
                  "offer": round(r * ask, -2) if r else None}
+    from core.states import cold_hold
+    held = cold_hold(p)
+    if held:                                       # operator 2026-11-15: Philadelphia 191xx gets no cold opener
+        out.why_not = held
+        return out
     floor = float(floor if floor is not None else c.get("min_offer_ratio", lo))
     top = float(c.get("max_offer_ratio", hi))
     lo_ask, hi_ask = float(c.get("min_ask", 0) or 0), float(c.get("max_ask", 0) or 0)

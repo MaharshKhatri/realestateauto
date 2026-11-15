@@ -873,6 +873,7 @@ def handle(session: Session, mail: Mail, known: Known, now: datetime | None = No
     if mail.auto_reply:
         row.status, row.note, row.resolved_at = "auto_reply", "out-of-office / automatic reply: nothing to do", when
         return row
+    clear_wait(session, lead.id)                   # they wrote again: any "I'll get back to you on Monday" is answered
     if not voice and rn.is_ack(mail.text):
         # "Sounds good! Thank you!" after a no-price note: nothing to answer, no call (2026-11-04: it became a 📞 call
         # event and "waiting on you"). After a priced offer it may be an acceptance, so it is read like any reply.
@@ -904,6 +905,16 @@ def handle(session: Session, mail: Mail, known: Known, now: datetime | None = No
     row.counter_amount = an.parsed.counter_amount
     row.analysis_json = _analysis_json(an)
     row.price = reply_price(an)
+    if "ACK_WAIT" in an.parsed.intents:
+        # ack_wait_quietly (2026-11-15, Joy at 77 Wagner Pl: "I'll send you a response on Monday" had drafted an answer
+        # asking for a number): no e-mail, on any deal; the promised day is kept and the follow-up is the next business
+        # morning after it (rn.record set it on the lead); the ✅ calendar event lists it then if nothing came
+        row.status, row.resolved_at = "dismissed", when
+        row.note = (f"ack_wait_quietly: {an.headline.split(': ', 1)[-1]}; follow up {an.followup_at:%a %b %-d %-I:%M %p} "
+                    "if nothing arrives")[:500]
+        remember_wait(session, lead, row, an)
+        session.flush()
+        return row
     if "OPT_OUT" in an.parsed.intents:
         row.status, row.resolved_at = "opted_out", when
         row.note = "they asked to stop: no more e-mails or calls to this agent (internal stop list)"
@@ -1434,8 +1445,16 @@ def close_open_replies(session: Session, lead_id: int, note: str) -> int:
     rows = list(session.scalars(select(InboundReply).where(InboundReply.lead_id == lead_id,
                                                            InboundReply.status.in_(OPEN_STATUSES))))
     rows = [r for r in rows if r.status != "sending"]          # one already going out finishes on its own
+    from engine import reply_negotiator as rn
     for row in rows:
         row.status, row.resolved_at, row.note = "dismissed", now_eastern(), note[:200]
+        w = rn.wait_promise(strip_quoted(row.body_text or ""), _naive_et(row.received_at)) if row.body_text else None
+        lead = session.get(Lead, lead_id) if w is not None else None
+        if w is not None and lead is not None:
+            # a promise to answer later ("I'll send you a response on Monday", 2026-11-15 Joy at 77 Wagner Pl): the
+            # follow-up morning is kept, so the ✅ calendar event lists it if nothing comes
+            from types import SimpleNamespace
+            remember_wait(session, lead, row, SimpleNamespace(followup_at=w.followup))
     if rows:
         session.flush()
     return len(rows)
@@ -1490,6 +1509,61 @@ def send_now(rid: int, *, now: datetime | None = None, smtp_factory: Any = None)
         return {"id": rid, "sent": sent, "status": row.status, "note": row.note}
 
 
+WAIT_KEY = "ack_waits"          # swarm_state: leads whose agent promised an answer, {lead: {promised, followup, ...}}
+
+
+def waits(session: Session) -> dict[str, dict[str, Any]]:
+    st = session.get(SwarmState, WAIT_KEY)
+    return dict((st.value_json or {}) if st else {})
+
+
+def _save_waits(session: Session, data: dict[str, dict[str, Any]]) -> None:
+    st = session.get(SwarmState, WAIT_KEY)
+    if st is None:
+        st = SwarmState(key=WAIT_KEY, value_json={})
+        session.add(st)
+    st.value_json = {**data}                       # a new dict: the JSON column sees the change
+    session.flush()
+
+
+def _naive_et(dt: datetime | None) -> datetime | None:
+    """received_at is stored as Eastern (naive or aware): naive Eastern either way."""
+    if dt is None:
+        return None
+    return dt.replace(tzinfo=None) if dt.tzinfo is None else ao._eastern(dt)
+
+
+def remember_wait(session: Session, lead: Lead, row: InboundReply, an: Any) -> None:
+    """Keep the agent's promised day (counts and dates only, no message text)."""
+    from engine import reply_negotiator as rn
+    w = rn.wait_promise(row.body_text or "", _naive_et(row.received_at)) if row.body_text else None
+    data = waits(session)
+    data[str(lead.id)] = {"reply": row.id, "day": w.day if w else "", "promised": w.promised.isoformat() if w else None,
+                          "followup": (an.followup_at.isoformat(timespec="minutes") if an.followup_at else None)}
+    _save_waits(session, data)
+
+
+def clear_wait(session: Session, lead_id: int) -> None:
+    data = waits(session)
+    if data.pop(str(lead_id), None) is not None:
+        _save_waits(session, data)
+
+
+def overdue_waits(session: Session, now: datetime | None = None) -> list[tuple[Lead, dict[str, Any]]]:
+    """Promises whose follow-up time has come with nothing new from the agent (the ✅ calendar event lists them)."""
+    t = now if (now is not None and now.tzinfo is None) else now_eastern(now)     # the calendar passes naive Eastern
+    out = []
+    for lid, rec in sorted(waits(session).items()):
+        try:
+            due = datetime.fromisoformat(rec.get("followup") or "")
+        except ValueError:
+            continue
+        lead = session.get(Lead, int(lid))
+        if lead is not None and due <= t and lead.status_stage not in ("DEAD", "DO_NOT_CONTACT", "CLOSED"):
+            out.append((lead, rec))
+    return out
+
+
 def refresh_open_replies(session: Session, now: datetime | None = None, *, promote: bool = True) -> int:
     """Re-read replies still waiting on the operator with today's parser (a signature once read as a counter, ...).
     The stored analysis, light and drafted answer are replaced; a counter the new reading drops is cleared on the
@@ -1518,6 +1592,19 @@ def refresh_open_replies(session: Session, now: datetime | None = None, *, promo
         row.analysis_json, row.price = _analysis_json(an), reply_price(an)
         if old_counter and not an.parsed.counter_amount and lead.last_counter_amount == old_counter:
             lead.last_counter_amount = None
+        if "ACK_WAIT" in an.parsed.intents:
+            # a waiting "I'll get back to you on Monday" (read before the ack_wait rule): closed, no e-mail, the
+            # follow-up counted from when they wrote
+            w = rn.wait_promise(text, _naive_et(row.received_at)) if row.received_at else None
+            an.followup_at = (w.followup if w else an.followup_at)
+            if an.followup_at:
+                lead.next_followup_at = an.followup_at
+            row.status, row.resolved_at = "dismissed", now_eastern(now)
+            row.note = (f"ack_wait_quietly (re-read): no e-mail; follow up {an.followup_at:%a %b %-d %-I:%M %p} if "
+                        "nothing arrives") if an.followup_at else "ack_wait_quietly (re-read): no e-mail"
+            remember_wait(session, lead, row, an)
+            n += 1
+            continue
         if row.status == "auto_queued":
             n += 1                         # queued already: only the stored reading is refreshed (it sends as planned)
             continue

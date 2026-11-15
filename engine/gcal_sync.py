@@ -1117,7 +1117,7 @@ def fo_warm(session: Session) -> list[str]:
 
 def warm_event(session: Session, now: datetime) -> Desired | None:
     """✅ At most 5 actions, only when someone explicitly agreed: an agent accepted our number, or a B2B prospect said
-    yes to a trial. Nothing to close = no event."""
+    yes to a trial; plus an agent's promised answer that never came (ack_wait_quietly). Nothing to do = no event."""
     from db.models import FirmTarget
     from engine import firm_outbox as fo
     items: list[str] = []
@@ -1131,6 +1131,13 @@ def warm_event(session: Session, now: datetime) -> Desired | None:
             where = _place(session, lead).street if lead is not None else "a listing"
             items.append(f"{where}: the agent accepted. Tell Claude \"lock it up\" and the desk sends the contract "
                          f"step (reply #{r.id}).")
+    from engine import gmail_autopilot as gm
+    for lead, rec in gm.overdue_waits(session, now):
+        # ack_wait_quietly (2026-11-15): the agent promised an answer, nothing came by the follow-up morning
+        where = _place(session, lead).street
+        when = rec.get("day") or "soon"
+        items.append(f"{where}: the agent promised an answer {'on ' + when if when[:1].isupper() else when} and nothing "
+                     f"has come. Follow up today (tell Claude what to say, or call).")
     for r in fo.warm(session, limit=5):
         t = session.get(FirmTarget, r.target_id) if r.target_id else None
         who = (t.org or t.email) if t else (r.from_email or "a prospect")

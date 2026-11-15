@@ -46,7 +46,7 @@ def test_state_comes_from_the_stored_code_then_the_zip_then_new_jersey():
 
 def test_every_rotation_zip_sits_in_the_state_its_group_says():
     groups = sl.rotation_groups()
-    assert {g[1] for g in groups} == {"NJ", "PA", "NY"} and len(groups) >= 12
+    assert {g[1] for g in groups} == {"NJ", "PA", "NY"} and len(groups) >= 10      # Philadelphia city on hold
     core = {str(z) for z in sl.stale_cfg()["zips"]}
     for name, state, zips in groups:
         assert all(state_for_zip(z) == state for z in zips), name

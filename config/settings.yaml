@@ -55,6 +55,9 @@ outreach:
   shared_cold_clock: true            # openers (gmail_autopilot.drip_openers) and partner notes (firm_outbox) share it
   drip_followups_per_run: 3          # Day-3 / Day-7 nudges + Touch 2 cards sent alongside a drip run (not on the clock)
   nudge_days: [3, 7]                 # an unanswered cold first touch gets a one-line nudge on Day 3 and Day 7, then none
+  # operator 2026-11-15: no cold e-mail (openers, first offers, nudges) to a listing in these ZIP prefixes; replies to
+  # agents who wrote back still go. "191" = Philadelphia city proper (4.578% transfer tax, city wholesaler license).
+  cold_hold_zip_prefixes: ["191"]
   conversational_replies: true       # replies to an agent who wrote back: no Offer Summary / Details block, no postal or
                                      # opt-out line (cold first touches keep them), one who's-buying line on a priced
                                      # answer; the attached LOI keeps the full disclosure (operator 2026-11-14)
@@ -290,11 +293,16 @@ stale_listings:
         state: NJ                        # Hopatcong, Franklin, Vernon (Sussex); Flemington, Clinton, Lambertville,
         zips: ["08865", "07882", "07840", "07823", "07860", "07461", "07843", "07416", "07462",
                "08822", "08809", "08530", "08829"]                                      # High Bridge (Hunterdon)
+      # Philadelphia city proper is ON HOLD (operator 2026-11-15): its 4.578% transfer tax and the city's Residential
+      # Property Wholesaler License; no harvest and no cold opener there (outreach.cold_hold_zip_prefixes "191"). The
+      # Pennsylvania volume goes to the 39 Lehigh Valley + suburb ZIPs below. Set enabled: true to bring it back.
       pa_philadelphia_north:             # Kensington, Frankford, Hunting Park, Feltonville, Olney, Oak Lane, Logan,
+        enabled: false
         state: PA                        # Germantown, North Philadelphia, Fairhill, Strawberry Mansion, Mayfair, Tacony
         zips: ["19120", "19124", "19134", "19140", "19141", "19138", "19144", "19132", "19133", "19121", "19122",
                "19149", "19135", "19136", "19111", "19126", "19150"]
       pa_philadelphia_west_south:        # West / Southwest Philadelphia, Overbrook, Wynnefield, Eastwick, South Philly
+        enabled: false
         state: PA
         zips: ["19139", "19142", "19143", "19151", "19131", "19153", "19145", "19146", "19148", "19104"]
       pa_lehigh_valley:                  # Allentown, Bethlehem, Easton, Whitehall, Catasauqua

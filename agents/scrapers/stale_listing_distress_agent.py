@@ -203,6 +203,8 @@ def rotation_groups(cfg: dict[str, Any] | None = None) -> list[tuple[str, str, l
     groups = ((cfg.get("rotation") or {}).get("groups") or {})
     out = []
     for name, g in groups.items():
+        if (g or {}).get("enabled", True) is False:     # a group on hold (Philadelphia city, 2026-11-15)
+            continue
         zips = list(dict.fromkeys(z for z in (_zip(v) for v in (g or {}).get("zips") or []) if z))
         if zips:
             out.append((str(name), str((g or {}).get("state") or "NJ").upper(), zips))

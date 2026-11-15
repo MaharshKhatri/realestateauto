@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Any
 
 from sqlalchemy import select
@@ -729,6 +729,88 @@ def is_checkin_ok(text: str) -> bool:
     return len(body) <= 100 and "?" not in body and not re.search(r"\d", body) and bool(_CHECKIN_OK.match(body))
 
 
+# "I'll send you a response on Monday" (Joy, 2026-11-14, 77 Wagner Pl: read as "answer them, then ask for a number"):
+# a promise to get back to us, nothing else in it, is answered with NO e-mail. The promised day is kept and the
+# follow-up is the next business morning after it (`wait_promise`).
+_WAIT = re.compile(
+    r"(?i)(?:\b(?:i|we|she|he|they|seller|sellers|the sellers?|owner|my client)(?:'ll| will| would| should| am going to| are "
+    r"going to| is going to| plan to| hope to)\s+(?:be able to\s+|try to\s+|definitely\s+)?(?:send (?:you |over )?(?:a |an |"
+    r"my |our |the )?(?:response|answer|reply|update|decision|feedback|info(?:rmation)?)|respond|reply|get back (?:to|with) "
+    r"you|circle back|follow up(?: with you)?|reach (?:back )?out|update you|let you know|be in touch|touch base|"
+    r"have (?:an|a|more|the) (?:answer|info(?:rmation)?|update|decision|response))\b"
+    r"|\bwill (?:get back to you|let you know|be in touch|respond|circle back|update you|send (?:you )?a response)\b"
+    r"|\b(?:waiting|still waiting|wait|waiting back) (?:to hear|on|for|until i hear) (?:back )?(?:from )?(?:the |my |our )?"
+    r"(?:seller|owner|client|family|estate|attorney|lawyer|bank|lender|heir)s?\b"
+    r"|\b(?:let me|i need to|i have to|i'?ll have to|need to) (?:check|speak|talk|confer|touch base|run it by) "
+    r"(?:with )?(?:the |my )?(?:seller|owner|client|family|estate)s?\b[^.?!]{0,40}\b(?:and|then) (?:i'?ll |will )?"
+    r"(?:get back|let you know|respond|circle back))")
+_WAIT_NOT = re.compile(r"(?i)(under contract|in contract|attorney review|\baccepted\b|\bsold\b|\bpending\b|not interested|"
+                       r"no thank|we'?ll pass|\bpass on\b|\bcounter|\$\s?\d|\b\d{3}(?:,\d{3})+\b|\b\d{3}k\b|tenant|"
+                       r"oil tank|proof of funds|\bpof\b|\bbackup\b|highest and best|best and final|multiple offers|"
+                       r"too low|lowball|off the market|withdrawn|expired|no longer|remove me|unsubscribe|stop e-?mailing|"
+                       # anything that asks us for something, or says it's available, is answered as before
+                       r"\bavailable\b|\bavailab|\b(?:send|submit|make|put in|write|email|e-mail)\b[^.!]{0,25}\boffer\b|"
+                       r"\bcall me\b|give me a (?:call|ring)|\bshowings?\b|\btour\b|\bwalk ?through\b)")
+_WAIT_DAY = re.compile(r"(?i)\b(today|tonight|end of (?:the )?day|eod|tomorrow|monday|tuesday|wednesday|thursday|friday|"
+                       r"saturday|sunday|mon|tues?|wed|thur?s?|fri|this week|end of (?:the )?week|eow|early next week|"
+                       r"after the weekend|over the weekend|next week)\b")
+_DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+_DAY_SHORT = {"mon": 0, "tue": 1, "tues": 1, "wed": 2, "thu": 3, "thur": 3, "thurs": 3, "fri": 4}
+
+
+@dataclass
+class WaitPromise:
+    """An agent's "I'll get back to you on Monday": the day they named, the date it means and our follow-up."""
+    day: str                          # the words they used ("Monday", "next week", "soon")
+    promised: date
+    followup: datetime                # the next business morning after the promised day, 9:30 Eastern (naive)
+
+
+def _next_business(d: date) -> date:
+    d += timedelta(days=1)
+    while d.weekday() >= 5:
+        d += timedelta(days=1)
+    return d
+
+
+def wait_promise(text: str, now: datetime | None = None) -> WaitPromise | None:
+    """A short reply that only promises an answer later ("I'll send you a response on Monday", "I'll get back to you
+    tomorrow", "waiting to hear from the seller"), with no question, number, price talk, contract news or stop request.
+    None for anything else, so the reader handles it as before."""
+    lines = [x.strip() for x in (text or "").splitlines() if x.strip()]
+    lines = [x for x in lines if not re.match(r"(sent from|get outlook|sent via|-{2,})", x, re.I)]
+    body = " ".join(lines)
+    if not body or len(body) > 400 or len(lines) > 6 or "?" in body:
+        return None
+    if not _WAIT.search(body) or _WAIT_NOT.search(body):
+        return None
+    today = (now or datetime.now()).date()
+    m = _WAIT_DAY.search(body)
+    word = (m.group(1) if m else "").lower()
+    if word in ("today", "tonight", "end of day", "end of the day", "eod"):
+        promised, label = today, "today"
+    elif word == "tomorrow":
+        promised, label = today + timedelta(days=1), "tomorrow"
+    elif word in _DAYS or word in _DAY_SHORT:
+        idx = _DAYS.index(word) if word in _DAYS else _DAY_SHORT[word]
+        ahead = (idx - today.weekday()) % 7 or 7          # "Monday" said on a Monday = next Monday
+        promised, label = today + timedelta(days=ahead), _DAYS[idx].title()
+    elif word in ("this week", "end of week", "end of the week", "eow"):
+        ahead = (4 - today.weekday()) % 7 if today.weekday() <= 4 else 4 - today.weekday() + 7
+        promised, label = today + timedelta(days=ahead), "the end of the week"
+    elif word in ("early next week", "after the weekend", "over the weekend"):
+        promised, label = today + timedelta(days=(7 - today.weekday()) or 7), "early next week"
+    elif word == "next week":
+        promised, label = today + timedelta(days=(7 - today.weekday()) + 2), "next week"
+    else:                                                    # no day named: give them three business days
+        promised, label = today, "soon"
+        for _ in range(2):
+            promised = _next_business(promised)
+    follow = _next_business(promised)
+    return WaitPromise(day=label, promised=promised, followup=datetime.combine(follow, datetime.min.time()).replace(
+        hour=9, minute=30))
+
+
 _NO_EMAIL_NEGOTIATION = re.compile(r"\b(don'?t|do not|won'?t|will not|never)\s+(negotiate|discuss (offers|price|numbers))"
                                    r"\s+(via|by|over|through|on)\s+e-?mail\b", re.I)
 
@@ -791,6 +873,11 @@ def _backup_context(session: Session, lead: Lead, intents: set[str]) -> bool:
         select(InboundReply.intents_json).where(InboundReply.lead_id == lead.id)))
 
 
+def _when_words(w: WaitPromise) -> str:
+    return w.day if w.day in ("today", "tomorrow", "soon", "next week", "early next week", "the end of the week") \
+        else f"on {w.day}"
+
+
 def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = None,
             agent: Contact | None = None) -> Analysis:
     """Read the reply, run the math, write the answer. Pure: nothing is written (record() does that). `agent` is the
@@ -807,6 +894,19 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
     an = Analysis(verdict="INFO", headline="", parsed=parsed, numbers=dict(nums), reply_subject=f"re: {st}")
     intents = parsed.intents
     sms_tail = " Reply STOP to opt out."
+
+    wait = wait_promise(text, ao._eastern(now))
+    if wait is not None and "OPT_OUT" not in intents:
+        # ack_wait_quietly (2026-11-15, Joy at 77 Wagner Pl): they promised an answer; nothing to send until then
+        parsed.intents.add("ACK_WAIT")
+        an.kind = "ack_wait"
+        an.headline = f"WAITING: they'll get back to you {_when_words(wait)}; no e-mail"
+        an.reply_text, an.sms_text = "", ""
+        an.followup_at = wait.followup
+        an.actions = [f"No e-mail: they promised an answer {_when_words(wait)}. If nothing arrives, follow up "
+                      f"{wait.followup:%A %b %-d} at {wait.followup:%-I:%M %p}."]
+        an.stage_to = None
+        return an
 
     if "OPT_OUT" in intents:
         an.headline = "OPTED OUT"
