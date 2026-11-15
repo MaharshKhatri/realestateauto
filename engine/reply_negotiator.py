@@ -193,6 +193,10 @@ PHRASES: dict[str, list[str]] = {
                        # seller's attorney has sent for signing; "contracts signed" / "out for signature" the same
                        r"\bcontracts?\s+(?:went|are|is|have\s+gone|has\s+gone|were\s+sent|got\s+sent)\s+out\b",
                        r"\bout for (?:signature|signing)\b", r"\bcontracts?\s+(?:are\s+|were\s+)?signed\b",
+                       # "We're actually in a Rental Lease or the people are gonna be buying them ... it's already been
+                       # discussed and accepted" (2026-11-15, 949 US Hwy): a lease / lease-purchase with someone else
+                       r"\b(?:in|into|signed) a (?:rental )?lease\b", r"\b(?:gonna|going to|will) be buying (?:it|them|the (?:house|property))\b",
+                       r"\b(?:already )?(?:been )?discussed and accepted\b",
                        # "we just arip'd it" (2026-11-06): ARIP = attorney review in progress
                        r"\barip(?:'?d|'?ed|ped)?\b", r"attorney review in progress",
                        # "Just started review" (Nov 6, 2360 Colonial Dr) answers our "or already in attorney review?"
@@ -1189,8 +1193,14 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
         an.actions = [f"Best and final sent at {hc.money(price)}; nothing above the walk-away."] + an.actions
         an.followup_at = _followup(now, int(ncfg.get("yellow_followup_days", 2)))
         return an
+    if "ACCEPT" in intents and not nums.get("last_offer"):
+        # Nothing of ours is in writing, so "accepted" can't be our number (2026-11-15, 949 US Hwy: "it's already been
+        # discussed and accepted" was the agent's deal with a tenant-buyer; the desk had headlined "THEY ACCEPTED
+        # $370,000: LOCK UP NOW" from an opening offer it never sent). It waits for a person instead.
+        intents.discard("ACCEPT")
+        an.warnings.append("'accepted' with no offer of ours in writing: not an acceptance of our number")
     if "ACCEPT" in intents:
-        price = float(last_offer or nums["opening_offer"])
+        price = float(last_offer)
         an.verdict, an.headline = "GREEN", f"THEY ACCEPTED {hc.money(price)}: LOCK UP NOW"
         an.stage_to = LeadStage.NEGOTIATING
         nums.update({"counter": price, "fee_at_counter": _floor100(adj_max - price)})

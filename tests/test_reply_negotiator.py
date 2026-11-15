@@ -625,3 +625,20 @@ def test_tenant_occupied_answers_give_two_options(db, operator):
 def test_the_noes_the_audit_found(text):
     """2026-11-14 forensic audit: these four replies were noes, but read as plain replies (left as 'dropped')."""
     assert "REJECT" in rn.parse_reply(text).intents
+
+
+def test_accepted_with_nothing_of_ours_in_writing_is_never_our_number(db, operator):
+    """2026-11-15, 949 US Hwy: "We're actually in a Rental Lease or the people are gonna be buying them ... it's already
+    been discussed and accepted" was the agent's deal with a tenant-buyer, not an acceptance of an offer we never sent;
+    the desk had headlined "THEY ACCEPTED $370,000: LOCK UP NOW" from the opening offer."""
+    text = ("We're actually in a Rental Lease or the people are gonna be buying them and it's the weekend so I haven't "
+            "changed anything so I get the actual papers tomorrow but it's already been discussed and accepted")
+    p = rn.parse_reply(text)
+    assert "UNDER_CONTRACT" in p.intents and "ACCEPT" not in p.intents
+    lead = listed(db)
+    assert lead.offer_amount is None
+    a = rn.analyze(db, lead, "Great news, the seller accepted.")
+    assert not a.headline.startswith("THEY ACCEPTED") and "let's get it signed" not in a.reply_text
+    lead.offer_amount = 245300
+    ok = rn.analyze(db, lead, "Great news, the seller accepted.")
+    assert ok.headline.startswith("THEY ACCEPTED $245,300")

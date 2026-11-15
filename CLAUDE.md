@@ -1098,6 +1098,10 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     "It is still aviilable" / "availble" (typos) read as available (2026-11-06, 492 Booth Ct had waited as a question).
     New York's "contracts went out" / "contracts are out" / "out for signature" / "contracts signed" (2026-11-15, 916 Park
     Ave: the seller's attorney sent the contract for signing) is under contract; "send a contract out" is not.
+    "We're in a rental lease or the people are gonna be buying them ... already been discussed and accepted" (2026-11-15,
+    949 US Hwy) is a deal with someone else (under contract), and an "accepted" with no offer of ours in writing
+    (`lead.offer_amount` empty) is never an acceptance of our number: the desk had headlined "THEY ACCEPTED $370,000"
+    from an opening offer it never sent.
     "It is sold as is" is the condition, never SOLD (the desk had congratulated an agent on a contract that
     didn't exist); "the asking price is $549k" / "listing price is 525,000" / "asking is 395, make an offer" is
     the list price quoted back, not the seller's number (`_LIST_BEFORE`), unless "firm" / "net" follows.
