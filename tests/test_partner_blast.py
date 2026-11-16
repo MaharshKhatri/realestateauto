@@ -268,3 +268,15 @@ def test_a_sealed_note_marks_a_partner_signed_and_stores_what_a_yes_may_hear(liv
     assert out["note_done"] == 2 and "note_errors" not in out, out
     db.expire_all()
     assert fo.nda_signed(db.get(FirmTarget, t.id)) and fo.partner_info(db, "asbury-1114")["town"] == "Asbury Park"
+
+
+def test_the_partner_auto_answer_never_greets_a_brokerage_as_a_person(db):
+    """2026-11-15: a brokerage in the target's name field ("Keller ...") had the automatic answer greet Julia Park as
+    "Hi Keller,". The auto-answer uses the same person-name test as every other greeting."""
+    t = FirmTarget(kind="investor_agent", stream="s1", email="agent@example.com", name="Keller Williams Realty",
+                   stage="REPLIED")
+    db.add(t)
+    db.flush()
+    assert fo.nc_ask_text(db, t, None).startswith("Hello, thanks")
+    t.name = "Pat Sample"
+    assert fo.nc_ask_text(db, t, None).startswith("Hi Pat, thanks")

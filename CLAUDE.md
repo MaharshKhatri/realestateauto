@@ -1306,7 +1306,8 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     number + street name (`firm_outbox.STREET`) until the recipient agreed not to go around us
     (`FirmTarget.data_json["nda_signed"] = 1`). `enqueue` marks such a row `blocked`, `send_due` re-checks queued rows,
     `answer_reply` raises `AddressBlocked` (the note's `note_errors` says so) and `partner_blast.queue` refuses a body
-    with a street. A partner's yes or question is answered at once, by itself (`nc_ask_text`): the blast's own
+    with a street. A partner's yes or question is answered at once, by itself (`nc_ask_text`, greeted by the same
+    person-name test as every greeting: a brokerage in the name field gets "Hello,", 2026-11-15 "Hi Keller,"): the blast's own
     `town` / `summary` (stored per blast key in swarm_state `partner_blasts`; `auto_spec` writes one; a note item
     `{"partner_info": {"key", "town", "summary"}}` sets it) and "Reply \"I agree not to contact the listing agent or
     seller directly without Maharsh\" or give me a quick call ... and I'll send the exact addresses and agent threads".

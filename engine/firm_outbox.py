@@ -203,8 +203,10 @@ def nc_ask_text(session: Session, target: FirmTarget, blast_key: str | None) -> 
     from engine import human_copy as hc
     info = partner_info(session, blast_key) if blast_key else {}
     op = hc.operator()
-    first = (target.name or "").split()[0] if target.name and target.kind not in ("flipper",) else ""
-    hello = f"Hi {first}," if first else "Hello,"
+    # the same person-name test as every other greeting (2026-11-15: a brokerage in the name field, "Keller ...",
+    # had greeted Julia Park as "Hi Keller,"): a brokerage, a company or a lone token gets "Hello,"
+    from engine.streams.s2_deal_desk_saas import greeting
+    hello = greeting(target.name) if target.name and target.kind not in ("flipper",) else "Hello,"
     summary = info.get("summary") or (f"Both houses are in {info['town']}." if info.get("town") else
                                       "They're the houses from my note.")
     return (f"{hello} thanks for getting back to me. {summary} " + NC_ASK.format(phone=op.get("phone") or "my cell"))
