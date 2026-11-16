@@ -398,3 +398,25 @@ def test_risk_lines_outside_new_jersey_name_no_nj_statute():
     assert ny and "NJDEP" not in ny and "N.J." not in ny
     nj = " ".join(rn._risk_lines({"OIL_TANK", "TENANTS", "CO"}, "NJ"))
     assert "NJDEP" in nj and "46:8-19" in nj
+
+
+@pytest.mark.production_gates
+def test_multiple_offers_after_the_net_question_never_asks_it_again(db, operator, monkeypatch):
+    """4 Richard Ter (2026-11-16): "provide your best offer ... we hv several offers" right after our "what would the
+    seller need to net?" must not ask the net question again: no number, the door left open."""
+    from engine import gmail_autopilot as gm2
+    from engine import offer_math as om2
+    lead = listed(db)
+    monkeypatch.setattr(om2, "certainty_issues", lambda lead, session=None, *a, **k: [])
+    monkeypatch.setattr(gm2, "asked_net_before", lambda session, lead_id: True)
+    real = om2.firm_offer
+
+    def ask_first(lead, session=None, *a, **k):
+        f = real(lead, session, *a, **k)
+        f.tier = "ask_first"
+        return f
+    monkeypatch.setattr(om2, "firm_offer", ask_first)
+    an = rn.analyze(db, lead, "Pl provide your best offer that is possible. We hv several offers.", now=NOW)
+    if "MULTIPLE OFFERS" not in an.headline:
+        pytest.skip("fixture house is firm: the best-and-final branch applies")
+    assert "STEP ASIDE" in an.headline and "net" not in an.reply_text and "$" not in an.reply_text

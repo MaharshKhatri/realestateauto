@@ -1734,7 +1734,9 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   2. **No second net question** (`agent_outreach._asked_net`, `_missing_facts`): once the ask-first "what would the seller
      need to net?" went out, a later Touch 2 ("What's your offer?") asks only for the facts the number needs (square
      footage and rent / occupancy, or the certainty check's own fact), packet reason `facts_followup`; it may go by itself
-     once (`gmail_autopilot._ask_first_sends` < 2 and no fact question before).
+     once (`gmail_autopilot._ask_first_sends` < 2 and no fact question before). The same holds in the negotiator's
+     "several offers" answer (2026-11-16, 4 Richard Ter): after the net question it steps aside with no number
+     ("MULTIPLE OFFERS: STEP ASIDE") instead of asking again.
   3. **Price drop = new ask** (`_PRICE_DROP_BEFORE`, `ParsedReply.new_ask`, `apply_price_drop`): "we dropped the price to
      $590k" (even wrapped across lines) is never their number; `record()` writes it on the live listing signal and the
      listing row (only a cut to 50-100% of the old ask) and notes it on the lead; PRICE_DROP is auto-send-eligible.

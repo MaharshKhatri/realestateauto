@@ -1299,6 +1299,20 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
                 sentences = [f"Thanks for the heads-up on the other offers on {st}.",
                              f"Before I put a number in writing I want to get it right: {need}",
                              "With that I can send a written cash, as-is offer quickly."]
+                try:
+                    from engine.gmail_autopilot import asked_net_before
+                    asked = bool(lead.id) and asked_net_before(session, lead.id)
+                except Exception:                  # noqa: BLE001 - no history: ask as before
+                    asked = False
+                if asked and not doubts:
+                    # Rule 2 (2026-11-16, 4 Richard Ter: "provide your best offer ... we hv several offers" right after
+                    # our net question): never the net question twice; no number, and the door left open.
+                    an.headline = "MULTIPLE OFFERS: STEP ASIDE, NO NUMBER (we already asked the seller's net)"
+                    need = "if the offers you have fall through, I can put a clean cash offer in writing quickly."
+                    sentences = [f"Thanks for the update on {st}.",
+                                 "With several offers in, I don't want to send a number that can't compete with them.",
+                                 "If those fall through, or the seller wants a clean cash backup, I can put an as-is "
+                                 "offer in writing quickly."]
                 an.reply_text, an.style = _compose(an.reply_subject, first, sentences, hc.footer_lines(op), op, hc.DETAILS)
                 an.sms_text = f"Hi {first}, it's {me}. Thanks on {st}; {need}" + sms_tail
                 an.actions = [f"No number in writing yet ({why}); several offers are in. Never above the walk-away "
