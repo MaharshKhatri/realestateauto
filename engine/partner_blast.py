@@ -374,7 +374,13 @@ def auto_run(session: Session, now: datetime | None = None) -> dict[str, int]:
     done = dict(state.get("leads") or {})
     used_today = sum(1 for d in done.values() if d == today)
     out = {"auto_blasts": 0, "auto_queued": 0}
-    since = utcnow() - timedelta(days=2)
+    # the windows follow the run's own clock (naive UTC like created_at), so a replayed or tested run sees its own day
+    if now is not None:
+        from datetime import timezone as _tz
+        ref = now.astimezone(_tz.utc).replace(tzinfo=None) if now.tzinfo else now
+    else:
+        ref = utcnow()
+    since = ref - timedelta(days=2)
     replies = session.scalars(select(InboundReply).where(
         InboundReply.created_at >= since, InboundReply.lead_id.is_not(None),
         InboundReply.status.notin_(("bounce", "auto_reply"))).order_by(InboundReply.created_at.desc())).all()
@@ -401,7 +407,7 @@ def auto_run(session: Session, now: datetime | None = None) -> dict[str, int]:
         # the day a reply turns warm; county + product + band only, never the address or our number
         from db.models import Lead as _Lead
         from engine.scoring import listing_off_market
-        live = utcnow() - timedelta(days=int(c.get("live_days", 21)))
+        live = ref - timedelta(days=int(c.get("live_days", 21)))
         for lead in session.scalars(select(_Lead).where(
                 _Lead.offer_amount.is_not(None), _Lead.last_contact_at >= live,
                 _Lead.status_stage.notin_(("DEAD", "DO_NOT_CONTACT", "CLOSED", "ASSIGNED")))):
