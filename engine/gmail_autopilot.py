@@ -932,7 +932,7 @@ def handle(session: Session, mail: Mail, known: Known, now: datetime | None = No
         last = session.scalar(select(Interaction).where(Interaction.lead_id == lead.id,
                                                         Interaction.outcome.in_(ao.TOUCH_OUTCOMES))
                               .order_by(Interaction.occurred_at.desc()).limit(1))
-        if last is not None and last.outcome != ao.SENT_OUTCOME:
+        if (last is not None and last.outcome != ao.SENT_OUTCOME) or rn.is_keep_in_mind(mail.text):
             row.status, row.resolved_at, row.verdict = "dismissed", when, "INFO"
             row.headline = "THANKS / ACKNOWLEDGED: nothing to answer"
             row.note = "a thank-you after a no-price note: nothing to answer, no call"

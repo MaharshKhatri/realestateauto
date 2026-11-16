@@ -766,7 +766,19 @@ _FACT_SMS = {"condo": "what same-size units sold for and the HOA", "units": "the
 _ACK = re.compile(r"^(?:(?:ok(?:ay)?|sounds good|sounds great|great|perfect|wonderful|awesome|will do|noted|got it|"
                   r"thanks?(?: again)?(?: you)?(?: so much| very much| a lot)?|thank you(?: so much| very much)?|ty|"
                   r"appreciate (?:it|you|that)|you too|same to you|cheers|have a (?:good|great|nice) "
-                  r"(?:day|one|night|weekend|evening)|best|regards|\U0001F44D|\U0001F64F)[\s!.,]*)+$", re.I)
+                  # "I will definitely keep you in mind." (2026-11-16, 425 S 9th Ave, after our polite close)
+                  r"(?:day|one|night|weekend|evening)|(?:i(?:'ll| will)|will)(?: definitely| certainly| surely| for sure)? "
+                  r"(?:keep|have) you in mind|"
+                  r"best|regards|\U0001F44D|\U0001F64F)[\s!.,]*)+$", re.I)
+
+
+_KEEP_IN_MIND = re.compile(r"\b(?:i(?:'ll| will)|will)(?: definitely| certainly| surely| for sure)? (?:keep|have) "
+                           r"you in mind\b", re.I)
+
+
+def is_keep_in_mind(text: str) -> bool:
+    """A short "I'll keep you in mind" (after our polite close): never an acceptance, nothing to answer."""
+    return is_ack(text) and bool(_KEEP_IN_MIND.search(text or ""))
 
 
 def is_ack(text: str) -> bool:

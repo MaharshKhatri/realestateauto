@@ -453,3 +453,14 @@ def test_no_second_congratulations_once_contract_status_was_covered(db, operator
 def test_clientcare_is_a_brokerage_inbox():
     from engine import deal_desk
     assert deal_desk.OFFICE_MAILBOX.match("clientcare@realtyexecutives.com")
+
+
+def test_keep_you_in_mind_is_an_ack():
+    """2026-11-16, 425 S 9th Ave: "I will definitely keep you in mind." after our polite close was held as a
+    question ("answer them, then ask for a number"). It is a thank-you: nothing to answer, never an acceptance."""
+    from engine import reply_negotiator as rn
+    assert rn.is_ack("I will definitely keep you in mind.")
+    assert rn.is_keep_in_mind("I will definitely keep you in mind.\nRegards,\nDylan")
+    assert rn.is_keep_in_mind("Will keep you in mind!")
+    assert not rn.is_keep_in_mind("Thanks! Have a great day")
+    assert not rn.is_ack("I will keep you in mind if the seller drops to 300?")

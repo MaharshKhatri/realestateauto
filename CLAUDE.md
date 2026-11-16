@@ -1746,7 +1746,8 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   on getting it under contract" right after the agent corrected us): "not under contract" next to "contracts are out" /
   "out for signature" is BACKUP (sent for signing, nobody signed); and once an earlier agent reply on the lead was read as
   under contract or backup (`_contract_status_discussed`), the negotiator never congratulates again ("Thanks for
-  clarifying ... a clean backup"). "I'll keep you posted" is an ack_wait (no e-mail); `clientcare@` is a brokerage inbox.
+  clarifying ... a clean backup"). "I'll keep you posted" is an ack_wait (no e-mail); `clientcare@` is a brokerage inbox. "I will definitely keep you in mind" after our polite close is a thank-you (`rn.is_keep_in_mind`):
+  dismissed with nothing to answer, whatever our last e-mail said.
 - **Rent rolls are never prices** (2026-11-16, 13 N 6th Ave: "the superintendent ... pays $450 per\nmonth" read as "ACCEPT
   & LOCK UP NOW: $450,000"): the unit / label checks also read across a wrapped line, and an amount after a tenant /
   unit / super / rent word plus "pays" / "at" / ":" (`_RENT_CONTEXT`) is rent. Priced answers on a PA / NY house carry
