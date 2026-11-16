@@ -352,6 +352,8 @@ class Mailbox:
         box = self.mailbox or _cfg().get("mailbox", "INBOX")
         if box == "\\Sent":
             box = self._special("\\Sent") or "[Gmail]/Sent Mail"
+        elif box == "\\All":
+            box = self._special("\\All") or "[Gmail]/All Mail"
         typ, _ = self.imap.select(_quote_box(box), readonly=True)
         if typ != "OK":
             raise GmailError("Gmail would not open the inbox")
@@ -412,6 +414,47 @@ class Mailbox:
 
     def message(self, uid: int) -> bytes:
         return self._fetch([uid], "BODY.PEEK[]").get(uid, b"")
+
+
+def forward_attachments(gm_id: str, out_dir: Any, *, max_files: int = 6) -> list[Any]:
+    """The PDF / document attachments of one inbound message, saved under `out_dir`, for a sealed note's
+    {"attach_from": "<Gmail message id>"} (operator 2026-11-16: forward the agent's lease and ledger to the money partner).
+
+    `gm_id` is the id Gmail's web / API shows (16 hex digits); IMAP finds it with X-GM-MSGID in All Mail (read-only,
+    BODY.PEEK). Only attachments are kept (PDF, Word, Excel, images, up to 12 MB each, 17 MB in all); the message text is not stored."""
+    creds = credentials()
+    if creds is None:
+        raise GmailError("no Gmail credentials")
+    raw = str(gm_id or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{8,20}", raw):
+        raise GmailError("not a Gmail message id")
+    with Mailbox(*creds, mailbox="\\All") as box:
+        typ, data = box.imap.uid("SEARCH", None, "X-GM-MSGID", str(int(raw, 16)))
+        uids = [int(x) for x in ((data or [b""])[0] or b"").split() if x.isdigit()] if typ == "OK" else []
+        if not uids:
+            raise GmailError("message not found")
+        blob = box.message(uids[0])
+    from pathlib import Path
+    msg = message_from_bytes(blob, policy=policy.default)
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    saved: list[Path] = []
+    for part in msg.iter_attachments():
+        name = part.get_filename() or ""
+        if not re.search(r"\.(pdf|docx?|xlsx?|csv|jpe?g|png|heic)$", name, re.I):
+            continue
+        body = part.get_payload(decode=True) or b""
+        if not body or len(body) > 12_000_000:
+            continue
+        safe = re.sub(r"[^\w .()-]+", "_", Path(name).name).strip() or f"attachment{len(saved) + 1}.pdf"
+        if sum(p.stat().st_size for p in saved) + len(body) > 17_000_000:
+            break                              # Gmail's 25 MB per message, after base64
+        path = out_dir / safe
+        path.write_bytes(body)
+        saved.append(path)
+        if len(saved) >= max_files:
+            break
+    return saved
 
 
 # -- matching ---------------------------------------------------------------------------------------------------
@@ -2198,7 +2241,8 @@ def drip_openers(limit: int, *, now: datetime | None = None, smtp_factory: Any =
 
 def send_custom_reply(session: Session, lead_id: int, text: str, *, subject: str | None = None,
                       price: float | None = None, now: datetime | None = None, smtp_factory: Any = None,
-                      allow_over_walkaway: bool = False, to: str | None = None) -> dict[str, Any]:
+                      allow_over_walkaway: bool = False, to: str | None = None,
+                      cc: list[str] | None = None) -> dict[str, Any]:
     """`/reply <house> <what to say>`: the operator's own words, in the agent's thread, from Gmail, logged.
 
     The signature, mailing address and opt-out are added when missing (CAN-SPAM); price=N attaches the 1-page
@@ -2271,7 +2315,7 @@ def send_custom_reply(session: Session, lead_id: int, text: str, *, subject: str
             warnings.extend(exc.reasons)
     subj = (subject or "").strip() or ((thread or {}).get("subject")) or f"Re: {base.subject}"
     packet = replace(base, kind="offer" if price else "followup", subject=subj, email_body=body, agent_email=to,
-                     loi_files=files, anchor=price or base.anchor)
+                     loi_files=files, anchor=price or base.anchor, cc=list(cc or []))
     session.commit()
     try:
         mid = ao.deliver(packet, session=session, now=now, smtp_factory=smtp_factory, engaged=True,

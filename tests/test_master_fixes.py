@@ -239,3 +239,68 @@ def test_email_first_week_never_invites_a_call(db, operator, monkeypatch):
     assert hc.busy_line() == hc.EMAIL_ONLY_LINE
     monkeypatch.setattr(hc, "email_only", lambda today=None: False)
     assert "e-mail or text is the fastest" in rn.analyze(db, listed(db), "Please call me to discuss.", now=NOW).reply_text
+
+
+def test_email_first_week_drops_the_phone_from_signatures(db, operator, monkeypatch):
+    """Operator 2026-11-16: an agent dialed the number under our signature and it didn't work. During an email-first
+    week no signature prints the phone (the operator's details keep it for scripts and documents)."""
+    from engine import human_copy as hc
+    op = hc.operator()
+    assert op["phone"]
+    monkeypatch.setattr(hc, "email_only", lambda today=None: True)
+    assert hc.sig_phone(op) == "" and op["phone"] not in "\n".join(hc.signature_lines(op))
+    assert op["phone"] not in hc.compose("s", "Hi,", ["One line."]).text
+    monkeypatch.setattr(hc, "email_only", lambda today=None: False)
+    assert op["phone"] in hc.signature_lines(op)
+
+
+def test_a_bare_will_do_sign_off_waits_quietly():
+    """949 US Hwy (2026-11-16): "I will Thank You! Have a great Day!" and Stacy's "Will do" are nothing to answer: a
+    wait with no day named, so no hold and no e-mail; anything with a number or a question is read as before."""
+    for text in ("I will Thank You! Have a great Day!\nDonna Fera\nRealtor", "Will do\nStacy Stefani",
+                 "Will do. Thanks!", "Ok, I will. Have a good weekend!"):
+        assert rn.wait_promise(text, NOW) is not None, text
+    for text in ("I will present it at 450k", "I will. Is it cash?", "I will send the lease", "Thank you!"):
+        assert rn.wait_promise(text, NOW) is None, text
+
+
+def test_forward_attachments_saves_only_the_files(tmp_path, monkeypatch):
+    """A sealed note's "attach_from": the inbound message's PDFs are found by Gmail id (X-GM-MSGID, read-only) and
+    saved for the answer; the body text is not kept."""
+    from email.message import EmailMessage
+    from engine import gmail_autopilot as gm
+    msg = EmailMessage()
+    msg["From"], msg["Subject"] = "agent@example.com", "lease"
+    msg.set_content("Here is the info that you have requested.")
+    msg.add_attachment(b"%PDF-1.4 lease", maintype="application", subtype="pdf", filename="lease 2024.pdf")
+    msg.add_attachment(b"%PDF-1.4 ledger", maintype="application", subtype="pdf", filename="payments.pdf")
+    blob, calls = msg.as_bytes(), []
+
+    class FakeImap:
+        def login(self, u, p): return "OK", [b""]
+        def list(self): return "OK", [b'(\\HasNoChildren \\All) "/" "[Gmail]/All Mail"']
+        def select(self, box, readonly=False):
+            calls.append(("select", box, readonly)); return "OK", [b"1"]
+        def response(self, what): return "OK", [b"7"]
+        def uid(self, cmd, *args):
+            calls.append((cmd, args))
+            if cmd == "SEARCH":
+                return "OK", [b"42"]
+            return "OK", [(b"1 (UID 42 BODY[] {%d}" % len(blob), blob), b")"]
+        def close(self): pass
+        def logout(self): pass
+
+    monkeypatch.setenv("SMTP_USER", "me@example.com")
+    monkeypatch.setenv("SMTP_APP_PASSWORD", "abcdabcdabcdabcd")
+    monkeypatch.setattr(gm, "credentials", lambda: ("me@example.com", "abcdabcdabcdabcd"))
+    gm.set_imap_factory(lambda: FakeImap())
+    try:
+        files = gm.forward_attachments("1a1e4ee7561d0dec", tmp_path)
+    finally:
+        gm.set_imap_factory(None)
+    assert sorted(p.name for p in files) == ["lease 2024.pdf", "payments.pdf"]
+    assert ("select", '"[Gmail]/All Mail"', True) in calls
+    assert ("SEARCH", (None, "X-GM-MSGID", str(int("1a1e4ee7561d0dec", 16)))) in calls
+    assert all("BODY.PEEK" in str(c[1]) for c in calls if c[0] == "FETCH")
+    with pytest.raises(gm.GmailError):
+        gm.forward_attachments("not-an-id", tmp_path)

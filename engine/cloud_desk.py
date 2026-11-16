@@ -770,7 +770,17 @@ def apply_note(blob: str, desk_key: str, *, now: datetime | None = None, smtp_fa
                         raise ValueError("no firm reply from that address")
                 if reply_id:
                     if (item.get("reply") or "").strip():
-                        fo.answer_reply(s, int(reply_id), str(item["reply"]), stage=item.get("stage"), now=now)
+                        files = []
+                        if item.get("attach_from"):
+                            # forward an inbound message's attachments (an agent's lease / ledger) in this answer
+                            import tempfile
+                            from engine import gmail_autopilot as gm
+                            files = gm.forward_attachments(str(item["attach_from"]),
+                                                           Path(tempfile.mkdtemp(prefix="fwd-")))
+                            if not files:
+                                raise ValueError("no attachments on that message")
+                        fo.answer_reply(s, int(reply_id), str(item["reply"]), stage=item.get("stage"), now=now,
+                                        attachments=files)
                     else:
                         from db.models import FirmReply, FirmTarget
                         r = s.get(FirmReply, int(reply_id))
@@ -911,8 +921,10 @@ def apply_note(blob: str, desk_key: str, *, now: datetime | None = None, smtp_fa
                             why.append(fallback_code(str(refused)))
                     elif isinstance(price, str):
                         price = float(price.replace(",", ""))
+                    cc = item.get("cc")
                     gm.send_custom_reply(s, lead_id, text, price=price, now=now,
-                                         smtp_factory=smtp_factory, to=new_email or None, allow_over_walkaway=over)
+                                         smtp_factory=smtp_factory, to=new_email or None, allow_over_walkaway=over,
+                                         cc=[cc] if isinstance(cc, str) else list(cc or []))
                 close = item.get("close_replies")
                 if close:
                     # a reason string, or true (2026-11-14: a boolean here crashed after the reply had gone out, which

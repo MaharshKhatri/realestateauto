@@ -385,7 +385,7 @@ def build_packet(session: Session, lead: Lead, generate_loi: bool = True, out_ro
     summary += ["We can't stop or postpone the sale and we don't negotiate with the lender; that stays with you and "
                 "the seller's attorney.", agent_terms_line(), hc.investor_disclosure(op["company"]),
                 *hc.footer_lines(op, 'Reply "no more" and I won\'t send you offers on other listings.')]
-    email = hc.compose(subject, f"Hi {first},", [_email_paragraph(lf, kind, op["phone"])], summary,
+    email = hc.compose(subject, f"Hi {first},", [_email_paragraph(lf, kind, hc.sig_phone(op))], summary,
                        signoff="Best,", op=op, summary_title=hc.DIVIDER if kind == "offer" else hc.DETAILS)
     me = " ".join(x for x in (op["first"], "with " + op["company"] if op["company"] else "") if x) or "an investor"
     when = f" for {hc.short_date(sale)}" if sale and (lf.days_to_sale or 0) > 0 else ""

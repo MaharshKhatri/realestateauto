@@ -795,6 +795,15 @@ _WAIT_NOT = re.compile(r"(?i)(under contract|in contract|attorney review|\baccep
 _WAIT_DAY = re.compile(r"(?i)\b(today|tonight|end of (?:the )?day|eod|tomorrow|monday|tuesday|wednesday|thursday|friday|"
                        r"saturday|sunday|mon|tues?|wed|thur?s?|fri|this week|end of (?:the )?week|eow|early next week|"
                        r"after the weekend|over the weekend|next week)\b")
+# A bare "I will Thank You! Have a great Day!" (2026-11-16, 949 US Hwy) / "Will do": the agent will do what we asked,
+# nothing to answer. Read as a wait with no day named (follow up in 3 business days), so no hold and no e-mail.
+_COURTESY = (r"(?:thanks?(?: you)?(?: so much| very much)?|thank you(?: so much| very much)?|ty|appreciate it|"
+             r"(?:have|enjoy) a (?:great|good|nice|wonderful|blessed) (?:day|week|weekend|evening|night|one)|"
+             r"you too|best|regards)")
+_SIGNOFF = re.compile(r"(?i)(?:(?:ok(?:ay)?|sure|yes|yep|absolutely|of course|sounds good)[,.!]?\s*)?"
+                      r"(?:i will|i'll do (?:that|so|it)|will do(?: so)?|i will do (?:that|so|it)|i sure will|"
+                      r"i definitely will|i certainly will|will try|i will try)[.!]*"
+                      r"(?:[\s,.!-]*" + _COURTESY + r"[.!]*)*\s*")
 _DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 _DAY_SHORT = {"mon": 0, "tue": 1, "tues": 1, "wed": 2, "thu": 3, "thur": 3, "thurs": 3, "fri": 4}
 
@@ -823,7 +832,10 @@ def wait_promise(text: str, now: datetime | None = None) -> WaitPromise | None:
     body = " ".join(lines)
     if not body or len(body) > 400 or len(lines) > 6 or "?" in body:
         return None
-    if not _WAIT.search(body) or _WAIT_NOT.search(body):
+    if _WAIT_NOT.search(body):
+        return None
+    if not _WAIT.search(body) and not (_SIGNOFF.fullmatch(lines[0].strip())
+                                       and all(len(x) <= 70 for x in lines[1:])):
         return None
     today = (now or datetime.now()).date()
     m = _WAIT_DAY.search(body)

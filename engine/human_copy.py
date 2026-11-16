@@ -124,9 +124,16 @@ def signature_lines(op: dict[str, str] | None = None) -> list[str]:
     lines = [op["first"]] if op["first"] else []
     if who and who != op["first"]:
         lines.append(who)
-    if op["phone"]:
-        lines.append(op["phone"])
+    if sig_phone(op):
+        lines.append(sig_phone(op))
     return lines
+
+
+def sig_phone(op: dict[str, str] | None = None) -> str:
+    """The phone printed under an e-mail signature: none during an email-first week (operator 2026-11-16: an agent
+    dialed the number in the signature and it didn't work), so nobody calls a line that can't answer."""
+    op = op or operator()
+    return "" if email_only() else (op.get("phone") or "")
 
 
 def compose(subject: str, greeting: str, paragraphs: list[str], summary: list[str] | None = None, *,

@@ -100,6 +100,7 @@ class AgentPacket:
     upset: float | None = None
     track: str | None = None
     phone_script: list[str] = field(default_factory=list)   # 3 sentences for the call (autopilot player)
+    cc: list[str] = field(default_factory=list)              # a sealed note's "cc" (a co-listing agent), live threads only
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -555,7 +556,7 @@ def build_opener(lead: Lead, agent: Contact | None = None) -> AgentPacket:
     if ai_body:
         body = ai_body                     # written once by engine/ai_batch.py job C, re-checked against the copy rules
     subject = hc.pick(list(OPENER_SUBJECTS), lead.id + 1).format(st=st, place=place)
-    signature = [x for x in ("Thanks,", op["first"] or op["name"], op["phone"]) if x]
+    signature = [x for x in ("Thanks,", op["first"] or op["name"], hc.sig_phone(op)) if x]
     who = op["company"] or op["name"]
     footer = [x for x in ((f"{who}, {op['postal']}" if op["postal"] else who), OPENER_OPT_OUT) if x]
     text = f"Hi {first},\n\n{body}\n\n" + "\n".join(signature) + "\n\n" + "\n".join(footer)
@@ -821,6 +822,10 @@ def deliver(packet: AgentPacket, *, session: Session, now: datetime | None = Non
     msg = EmailMessage()
     msg["From"] = os.environ["SMTP_USER"]
     msg["To"] = packet.agent_email
+    cc = [c for c in dict.fromkeys(x.strip().lower() for x in (packet.cc or []) if x and "@" in x)
+          if c != packet.agent_email.lower() and c not in bounced_emails(session)]
+    if cc and (engaged or in_reply_to):
+        msg["Cc"] = ", ".join(cc)
     msg["Subject"] = packet.subject
     msg["Message-ID"] = message_id
     if in_reply_to:

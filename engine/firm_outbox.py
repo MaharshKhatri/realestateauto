@@ -117,7 +117,7 @@ def _attachments(paths: list[Path]) -> list[dict[str, str]]:
     out = []
     for p in paths or []:
         p = Path(p)
-        if p.exists() and p.stat().st_size <= 4_000_000:
+        if p.exists() and p.stat().st_size <= 12_000_000:      # Gmail takes 25 MB per message (base64 ~1.37x)
             out.append({"name": p.name, "b64": base64.b64encode(p.read_bytes()).decode("ascii")})
     return out
 
@@ -921,7 +921,7 @@ def handle_reply(session: Session, mail: Any, target_id: int, now: datetime | No
 
 
 def answer_reply(session: Session, reply_id: int, text: str, *, stage: str | None = None,
-                 now: datetime | None = None) -> FirmOutbox | None:
+                 now: datetime | None = None, attachments: list[Path] | None = None) -> FirmOutbox | None:
     """A sealed note's {"firm_reply": id, "reply": "..."}: the answer goes in the target's own thread (priority 1)."""
     r = session.get(FirmReply, reply_id)
     if r is None:
@@ -938,7 +938,8 @@ def answer_reply(session: Session, reply_id: int, text: str, *, stage: str | Non
     subj = r.subject or "Re:"
     ob = Outbound(stream=t.stream, key=f"reply:{r.id}:{len(text)}", to=r.from_email, priority=PRIORITY_REPLY,
                   kind="reply", subject=subj if subj.lower().startswith("re:") else f"Re: {subj}", body=text.strip(),
-                  target_id=t.id, in_reply_to=r.message_id, commercial=False, human=True)
+                  target_id=t.id, in_reply_to=r.message_id, commercial=False, human=True,
+                  attachments=list(attachments or []))
     row = enqueue(session, ob, now)
     if row is not None and row.status == "blocked":
         raise AddressBlocked(row.reason)

@@ -1717,13 +1717,21 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   text); a new reply on the lead clears it (`clear_wait`); `overdue_waits` feeds the ✅ calendar event ("<street>: the
   agent promised an answer on Monday and nothing has come. Follow up today"). Rows read before the rule are re-read
   and closed the same way (`refresh_open_replies`), and a row closed from the chat (`close_replies`) that is a promise
-  registers its follow-up too. `tests/test_wait_and_holds.py`.
+  registers its follow-up too. A bare sign-off ("I will Thank You! Have a great Day!", "Will do", 2026-11-16 949 US Hwy /
+  1102 4th Ave: `reply_negotiator._SIGNOFF`) is the same quiet wait with no day named. `tests/test_wait_and_holds.py`.
 - **Email-first week** (operator 2026-11-15: the cell can't call or text through Nov 22; `outreach.email_only_until`
   "2026-11-22", `human_copy.email_only()` / `busy_line()`): no copy invites a call. A partner's yes gets
   `firm_outbox.NC_ASK_EMAIL` ("Reply \"I agree ...\" and I'll send the exact addresses and numbers right over by email"),
   "call me" is answered "I'm tied up in property reviews today and fastest on email this week. What did you want to go
   over, and where does the seller need to be for a clean as-is cash close?", and Touch 2 after "call me" says the numbers
   are in writing instead of "I'll give you a call". Empty or past date = the old wording (tests pin it off).
+  No e-mail signature prints the phone that week (`human_copy.sig_phone`; 2026-11-16 an agent dialed it and it didn't work);
+  the operator's details keep it for scripts and documents.
+- **Note items for live threads** (2026-11-16): `"cc"` (an address or a list) on a lead item copies a co-listing agent on
+  that answer (live threads only, never a bounced address); `"attach_from": "<Gmail message id>"` on a `firm_reply` item
+  forwards that inbound message's attachments (PDF / Word / Excel / images, <= 12 MB each, 17 MB in all; found read-only
+  by X-GM-MSGID in All Mail, `gmail_autopilot.forward_attachments`) in the answer: the agent's lease and rent ledger to
+  the money partner. The message text is never stored.
 - **The Claude batch burner** (2026-11-15, operator: "$91 of Claude credits expire in 4 days; turn them into permanent
   database assets"; `engine/ai_batch.py`, `engine/ai_jobs.py`, `tests/test_ai_batch.py`):
   - **Runtime**: Message Batches (50% price), model `ai_batch.model`; desk task `burn` (polls / ingests / submits for 80
