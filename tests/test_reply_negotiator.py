@@ -663,3 +663,13 @@ def test_an_offer_the_seller_turned_down_is_not_their_number():
     assert p.counter_amount is None and "COUNTER" not in p.intents
     assert rn.parse_reply("Seller countered at $640,000.").counter_amount == 640000
     assert rn.parse_reply("We got an offer of $500,000 that was rejected; she wants $560,000.").counter_amount == 560000
+
+
+def test_get_the_property_sold_is_a_goal_not_a_sale():
+    """2026-11-16, 4105 Route 9 S: "we have had offers, just not enough to get the property sold" was congratulated as
+    under contract."""
+    text = ("Regarding price, we have had offers, just not enough to get the property sold. There isnt a time press. "
+            "By chance are you a Realtor?")
+    assert "UNDER_CONTRACT" not in rn.parse_reply(text).intents
+    assert "UNDER_CONTRACT" in rn.parse_reply("The house sold last week, sorry.").intents
+    assert "UNDER_CONTRACT" in rn.parse_reply("We tried to get it sold for months; it finally sold Friday.").intents

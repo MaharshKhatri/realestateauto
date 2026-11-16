@@ -1106,6 +1106,8 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     listing, never SOLD: "being sold" / "be sold" don't count.
     "She has had two offers under $640,000 that she did not accept" (2026-11-16, 8 Avalon Ln) is an offer the seller turned
     down, never their number (`_OFFER_BEFORE` + `_TURNED_DOWN_AFTER`).
+    "We have had offers, just not enough to get the property sold" (2026-11-16, 4105 Route 9 S: the desk had congratulated
+    the agent on a contract) is a goal, never SOLD (`_GOAL_SOLD`: "get / have / want it sold").
     "It is sold as is" is the condition, never SOLD (the desk had congratulated an agent on a contract that
     didn't exist); "the asking price is $549k" / "listing price is 525,000" / "asking is 395, make an offer" is
     the list price quoted back, not the seller's number (`_LIST_BEFORE`), unless "firm" / "net" follows.

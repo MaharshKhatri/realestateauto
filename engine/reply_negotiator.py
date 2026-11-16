@@ -254,6 +254,9 @@ PHRASES: dict[str, list[str]] = {
 _COMPILED = {k: [re.compile(p, re.I) for p in v] for k, v in PHRASES.items()}
 # "the escrow amount is too low" (2026-11-11, 1102 4th Ave) is about the deposit, not our price: a terms point, never a no
 _NOT_PRICE_LOW = re.compile(r"\b(?:escrow|deposit|earnest|emd|good[\s-]+faith|down\s+payment|binder)\b(?:(?!\b(?:price|offer|number|but)\b)[^.!?\n]){0,30}$", re.I)
+# "not enough to get the property sold" / "trying to get it sold": the word sold as a goal, never a sale
+_GOAL_SOLD = re.compile(r"\b(?:get|getting|got|have|having|want|need)\s+(?:it|this|that|the\s+(?:property|house|home|place))\s+$",
+                        re.I)
 _AVAIL_NOT_HOUSE = re.compile(r"\b(?:credits?|repairs?|concessions?|funds?|financing|parking|incentives?|rebates?|"
                               r"discounts?|warrant(?:y|ies)|inspections?|appointments?|times?|slots?)\b[^.!?\n]{0,25}$",
                               re.I)
@@ -420,6 +423,14 @@ def parse_reply(text: str) -> ParsedReply:
                     r"\b(?:if|when|should|in case|once|unless)\b[^.!?\n]*$",
                     re.split(r"[.;!?\n]", scrubbed[max(0, m.start() - 80):m.start()])[-1], re.I):
                 continue                                   # "if it comes back on the market": it is under contract now
+            if intent == "UNDER_CONTRACT" and m.group(0).strip().lower() == "sold":
+                # "we have had offers, just not enough to get the property sold" (2026-11-16, 4105 Route 9 S): a goal,
+                # not a sale; keep looking for a real "sold" later in the text
+                m = next((x for x in p.finditer(scrubbed)
+                          if not _GOAL_SOLD.search(scrubbed[max(0, x.start() - 40):x.start()])), None)
+                if m is None:
+                    out.notes.append("'get it sold' is the goal, not a sale")
+                    continue
             if intent == "UNDER_CONTRACT" and _HYPOTHETICAL.search(
                     re.split(r"[.;!?\n]", scrubbed[max(0, m.start() - 80):m.start()])[-1]):
                 # "The Seller doesn't have the ability to take her house off the market by going into contract if ..."
