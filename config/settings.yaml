@@ -46,6 +46,7 @@ ai:
   timeout_seconds: 60
 
 outreach:
+  email_only_until: "2026-11-22"   # email-first week (operator 2026-11-15): no call invites; call asks answered by e-mail
   # B2B listing-agent offers (engine/agent_outreach.py). SMTP is optional: set SMTP_USER / SMTP_APP_PASSWORD
   # (a Gmail app password) in .env; mailto:/copy work without it.
   daily_email_limit: 140             # COLD listing-agent e-mails (openers, first offers, nudges) per rolling 24 hours:

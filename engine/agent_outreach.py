@@ -346,7 +346,9 @@ def build_packet(lead: Lead, agent: Contact | None = None, generate_loi: bool = 
             first_line = ("Thanks, and yes, I'd like to put in a clean backup offer in case the current contract doesn't go "
                           "through. ")
         elif "CALL_ME" in flags:
-            first_line = "Thanks, I'll give you a call; so you have the numbers in front of you, here they are in writing. "
+            first_line = ("Thanks for getting back to me; I'm fastest on email this week, so here are the numbers in "
+                          "writing. " if hc.email_only() else
+                          "Thanks, I'll give you a call; so you have the numbers in front of you, here they are in writing. ")
         elif answered:
             first_line = f"Thanks for getting back to me on {st.rstrip('.')}. "
         else:

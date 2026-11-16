@@ -150,6 +150,28 @@ def footer_lines(op: dict[str, str] | None = None, opt_out: str = 'Reply "no mor
 PERSONAL_WORDS = re.compile(r"(?<![-\w])(?:class(?:es)?|exams?)\b(?![ -]?\d)", re.I)
 BUSY_LINE = ("I'm tied up in meetings and property reviews most of the day, so e-mail or text is the fastest way to "
              "reach me.")
+# Email-first weeks (operator 2026-11-15: the cell can't call or text this week): `outreach.email_only_until` (a date,
+# inclusive). Until then no copy invites a call and call requests are answered by e-mail with EMAIL_ONLY_LINE.
+EMAIL_ONLY_LINE = "I'm tied up in property reviews today and fastest on email this week."
+
+
+def email_only(today=None) -> bool:
+    """True while `outreach.email_only_until` (YYYY-MM-DD, Eastern, inclusive) hasn't passed."""
+    from datetime import date, datetime
+    from zoneinfo import ZoneInfo
+    raw = str((settings().get("outreach") or {}).get("email_only_until") or "").strip()
+    if not raw:
+        return False
+    try:
+        until = date.fromisoformat(raw[:10])
+    except ValueError:
+        return False
+    day = today or datetime.now(ZoneInfo("America/New_York")).date()
+    return day <= until
+
+
+def busy_line() -> str:
+    return EMAIL_ONLY_LINE if email_only() else BUSY_LINE
 
 
 def personal_words(*texts: str | None) -> str | None:

@@ -221,3 +221,21 @@ def test_operator_reply_in_a_live_thread_is_signed_with_no_opt_out(live, convers
     gm.send_custom_reply(db, lead.id, "I can do $292,000 cash, as-is.", price=292000, smtp_factory=FakeSMTP)
     body = FakeSMTP.sent[-1].get_body(preferencelist=("plain",)).get_content()
     assert "investor buying as a principal" in body and '"no more"' not in body
+
+
+
+def test_email_first_week_never_invites_a_call(db, operator, monkeypatch):
+    """Operator 2026-11-15: the cell can't call or text this week. Until outreach.email_only_until no copy invites a
+    call: the partner's agreement ask and the answer to "call me" stay on e-mail."""
+    from datetime import date
+    from engine import human_copy as hc
+    monkeypatch.setitem(settings(), "outreach", {**settings()["outreach"], "email_only_until": "2026-11-22"})
+    assert hc.email_only(date(2026, 11, 22)) and not hc.email_only(date(2026, 11, 23))
+    monkeypatch.setattr(hc, "email_only", lambda today=None: True)
+    assert "call" not in fo.NC_ASK_EMAIL.lower() and "by email" in fo.NC_ASK_EMAIL
+    an = rn.analyze(db, listed(db), "Please call me to discuss.", now=NOW)
+    assert "fastest on email this week" in an.reply_text and "where does the seller need to be" in an.reply_text
+    assert "or text" not in an.reply_text and "give you a call" not in an.reply_text
+    assert hc.busy_line() == hc.EMAIL_ONLY_LINE
+    monkeypatch.setattr(hc, "email_only", lambda today=None: False)
+    assert "e-mail or text is the fastest" in rn.analyze(db, listed(db), "Please call me to discuss.", now=NOW).reply_text

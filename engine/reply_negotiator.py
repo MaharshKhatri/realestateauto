@@ -1393,6 +1393,11 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
                          "call at a time that suits you: what's a good window this week?",
                          "If it's easier, the seller's as-is bottom line and any big repair items would help me come "
                          "prepared, but I'm glad to cover it all by phone."]
+        elif hc.email_only():
+            # email-first week: no call promised, no text; the questions the call would have asked, by e-mail
+            sentences = [f"Thanks for getting back to me on {st}.", hc.EMAIL_ONLY_LINE,
+                         "What did you want to go over, and where does the seller need to be for a clean as-is cash "
+                         "close?"]
         else:
             sentences = [f"Thanks for getting back to me on {st}.",
                          "I'm tied up in meetings and property reviews most of the day, so e-mail or text is the fastest "

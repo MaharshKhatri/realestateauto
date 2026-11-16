@@ -138,6 +138,8 @@ STREET = re.compile(rf"\b\d{{1,6}}(?:-\d{{1,6}})?[A-Za-z]?\s+(?:[NSEW]\.?\s+)?(?
                     rf"{_SUFFIX}\b\.?", re.I)
 NC_ASK = ("Reply \"I agree not to contact the listing agent or seller directly without Maharsh\" or give me a quick call "
           "at {phone}, and I'll send the exact addresses and agent threads right over.")
+NC_ASK_EMAIL = ("Reply \"I agree not to contact the listing agent or seller directly without Maharsh\" and I'll send the "
+                "exact addresses and numbers right over by email.")
 _AGREE = re.compile(r"\b(i|we)\s+(?:hereby\s+)?agree\b[^.?!]{0,80}\b(not|never|won'?t)\b[^.?!]{0,40}\b(contact|go around|"
                     r"circumvent|reach out|approach)", re.I)
 
@@ -209,7 +211,8 @@ def nc_ask_text(session: Session, target: FirmTarget, blast_key: str | None) -> 
     hello = greeting(target.name) if target.name and target.kind not in ("flipper",) else "Hello,"
     summary = info.get("summary") or (f"Both houses are in {info['town']}." if info.get("town") else
                                       "They're the houses from my note.")
-    return (f"{hello} thanks for getting back to me. {summary} " + NC_ASK.format(phone=op.get("phone") or "my cell"))
+    ask = NC_ASK_EMAIL if hc.email_only() else NC_ASK.format(phone=op.get("phone") or "my cell")
+    return f"{hello} thanks for getting back to me. {summary} " + ask
 
 
 def enqueue(session: Session, ob: Outbound, now: datetime | None = None) -> FirmOutbox | None:

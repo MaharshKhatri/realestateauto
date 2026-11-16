@@ -1710,6 +1710,12 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   agent promised an answer on Monday and nothing has come. Follow up today"). Rows read before the rule are re-read
   and closed the same way (`refresh_open_replies`), and a row closed from the chat (`close_replies`) that is a promise
   registers its follow-up too. `tests/test_wait_and_holds.py`.
+- **Email-first week** (operator 2026-11-15: the cell can't call or text through Nov 22; `outreach.email_only_until`
+  "2026-11-22", `human_copy.email_only()` / `busy_line()`): no copy invites a call. A partner's yes gets
+  `firm_outbox.NC_ASK_EMAIL` ("Reply \"I agree ...\" and I'll send the exact addresses and numbers right over by email"),
+  "call me" is answered "I'm tied up in property reviews today and fastest on email this week. What did you want to go
+  over, and where does the seller need to be for a clean as-is cash close?", and Touch 2 after "call me" says the numbers
+  are in writing instead of "I'll give you a call". Empty or past date = the old wording (tests pin it off).
 - **The Claude batch burner** (2026-11-15, operator: "$91 of Claude credits expire in 4 days; turn them into permanent
   database assets"; `engine/ai_batch.py`, `engine/ai_jobs.py`, `tests/test_ai_batch.py`):
   - **Runtime**: Message Batches (50% price), model `ai_batch.model`; desk task `burn` (polls / ingests / submits for 80
