@@ -643,3 +643,42 @@ def test_the_burn_task_prints_each_jobs_counts_as_flat_numbers(db, monkeypatch, 
     out = cd._work("burn", approve_id=None, **kw)
     assert out["ai_spent"] == 58.35 and "ai_jobs" not in out
     assert out["ai_A_done"] == 9000 and out["ai_A_left"] == 0 and out["ai_C_left"] == 1200 and out["ai_C_spent"] == 6.1
+
+
+def test_a_note_saves_the_condition_an_agent_gave_and_every_valuation_uses_it(db, monkeypatch):
+    """2026-11-15, 18 Ellery Road: "Roof is 17 years old in great condition, kitchen is a few years old." The desk had no
+    way to take an agent's first-hand condition, so its repairs stayed at the listing / age guess. A note's
+    "condition" (light / medium / heavy) is saved on the property and wins in the live valuation and in every
+    re-price after it."""
+    from engine import offer_math, rehab
+    from engine.underwriter import reprice
+    from tests.factories import make_lead
+    lead = make_lead(db, sheriff_days=None, stale_listing=True, listing_text="Sold as-is, needs work.")
+    db.commit()
+
+    class Firm:
+        tier = "ask_first"
+
+    monkeypatch.setattr(offer_math, "firm_up", lambda s, l, **kw: Firm())
+    key = "k" * 32
+    note = cd.seal_note([{"lead": lead.id, "condition": "light",
+                          "condition_facts": "roof 17 yrs old in great condition, kitchen a few years old"}],
+                        cd.public_hex(key))
+    assert cd.apply_note(note, key) == {"note_done": 1, "facts_saved": 1, "now_firm": 0}
+    db.expire_all()
+    prop = db.get(type(lead.property), lead.property.id)
+    tier, why = rehab.agent_tier(prop)
+    assert tier == "LIGHT" and "roof 17 yrs" in why
+    # the live path: the agent's word beats "needs work" in the listing
+    est = rehab.estimate(1500, 1950, listing_text="Sold as-is, needs work.", agent=(tier, why))
+    assert est.tier == "LIGHT" and est.cost == est.by_tier["LIGHT"]
+    # the offline re-price uses it too
+    cur = prop.current_valuation
+    assert cur is not None
+    cur.sqft_used, cur.rehab_tier = 1500, "HEAVY"
+    db.flush()
+    val = reprice(db, prop)
+    assert val.rehab_tier == "LIGHT" and "listing agent says" in val.assumptions_json["rehab_from_agent"]
+    assert val.est_repair_cost == rehab.priced_cost("LIGHT", int(cur.sqft_used), prop.year_built)
+    bad = cd.seal_note([{"lead": lead.id, "condition": "pristine"}], cd.public_hex(key))
+    assert cd.apply_note(bad, key) == {"note_done": 0, "note_errors": "ValueError"}

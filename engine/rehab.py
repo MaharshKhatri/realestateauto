@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from typing import Any
 
 from core.config import settings
 from db.models import RehabTier
@@ -118,6 +119,29 @@ def apply_description(tier: str, text: str | None) -> tuple[str, str | None]:
     return tier, None
 
 
+AGENT_KEY = "agent_condition"
+_AGENT_WORDS = {"light": RehabTier.LIGHT, "cosmetic": RehabTier.LIGHT, "medium": RehabTier.MEDIUM,
+                "moderate": RehabTier.MEDIUM, "heavy": RehabTier.HEAVY, "gut": RehabTier.HEAVY}
+
+
+def agent_tier_word(word: str | None) -> str | None:
+    """'light' / 'cosmetic' / 'medium' / 'moderate' / 'heavy' / 'gut' -> the tier; None for anything else."""
+    t = _AGENT_WORDS.get(str(word or "").strip().lower())
+    return t.value if t is not None else None
+
+
+def agent_tier(prop: Any) -> tuple[str | None, str | None]:
+    """The condition the listing agent stated for this house (2026-11-15, 18 Ellery Road: "roof is 17 years old in great
+    condition, kitchen is a few years old"), saved by a sealed note in `Property.raw_json["agent_condition"]`. It is
+    first-hand, so it wins over the listing's words and the age / ownership guesses. (None, None) when nothing is saved."""
+    info = (getattr(prop, "raw_json", None) or {}).get(AGENT_KEY) or {}
+    tier = agent_tier_word(info.get("tier"))
+    if tier is None:
+        return None, None
+    facts = str(info.get("facts") or "").strip()
+    return tier, (f"the listing agent says: {facts}" if facts else "the listing agent's description of the condition")
+
+
 def priced_cost(tier: str, sqft: int, year_built: int | None, cfg: dict | None = None) -> float:
     """The tier's cost plus its extra contingency (`rehab.extra_contingency`, on top of the buyer model's 10%): heavier
     work overruns more, so a final offer carries 15% (MEDIUM) / 20% (HEAVY) in all."""
@@ -126,12 +150,16 @@ def priced_cost(tier: str, sqft: int, year_built: int | None, cfg: dict | None =
     return round(tier_cost(tier, sqft, year_built, cfg) * (1 + extra), -2)
 
 
-def estimate(sqft: int, year_built: int | None, *, listing_text: str | None = None, **tier_inputs) -> RehabEstimate:
+def estimate(sqft: int, year_built: int | None, *, listing_text: str | None = None,
+             agent: tuple[str | None, str | None] | None = None, **tier_inputs) -> RehabEstimate:
     cfg = _cfg()
     tier, reasons = choose_tier(year_built=year_built, **tier_inputs)
     tier, why = apply_description(tier, listing_text)
     if why:
         reasons = [*reasons, why]
+    if agent and agent[0]:
+        # the agent's first-hand condition wins over the listing's words and the age guesses
+        tier, reasons = agent[0], [*reasons, agent[1] or "the listing agent's description of the condition"]
     by_tier = {t.value: priced_cost(t.value, sqft, year_built, cfg) for t in RehabTier}
     cost = by_tier[RehabTier(tier).value]
     return RehabEstimate(tier=tier, cost=cost, per_sqft=round(cost / sqft, 2) if sqft else 0.0, sqft=sqft,

@@ -407,6 +407,7 @@ class Underwriter:
         from engine.offer_math import listing_text
         rehab = rehab_model.estimate(
             sqft, prop.year_built, listing_text=listing_text(session, prop.lead) if prop.lead else None,
+            agent=rehab_model.agent_tier(prop),
             vacant=SignalType.VACANT in signals,
             estate=bool(prop.is_estate_owned) or SignalType.ESTATE_OWNER in signals,
             foreclosure=SignalType.SHERIFF_SALE in signals or SignalType.LIS_PENDENS in signals,
@@ -591,6 +592,12 @@ def reprice(session: Session, prop: Property) -> Valuation | None:
         repairs = rehab_model.priced_cost(tier, int(cur.sqft_used), prop.year_built)
         if why:
             a["rehab_from_listing"] = why
+        agent_tier, agent_why = rehab_model.agent_tier(prop)
+        if agent_tier:
+            # the listing agent's first-hand condition (a sealed note) wins over the listing's words
+            tier = agent_tier
+            repairs = rehab_model.priced_cost(tier, int(cur.sqft_used), prop.year_built)
+            a["rehab_from_agent"] = agent_why
     om, _, fields = decide_offer(prop, arv=arv, repairs=repairs, as_is=cur.as_is_value, debt=debt,
                                  cfg=cfg, guard=guard, equalized=a.get("subject_equalized"))
     for k in FRFPA_FIELDS:

@@ -879,7 +879,7 @@ def apply_note(blob: str, desk_key: str, *, now: datetime | None = None, smtp_fa
                     # kept on the lead (2026-11-15: Shannon Fields' cell next to her direct line)
                     stamp = gm.now_eastern(now).strftime("%Y-%m-%d")
                     lead.notes = f"{lead.notes or ''}\n{stamp}: {str(item['notes'])[:600]}".strip()[-4000:]
-                if item.get("sqft") or item.get("beds") or item.get("baths"):
+                if item.get("sqft") or item.get("beds") or item.get("baths") or item.get("condition"):
                     # Facts an agent gave us (2026-11-06: "2 beds, 2 full baths" by e-mail, the size on a call): most
                     # "agree to nothing" rows wait only on the living area. Saved on the property and the house is
                     # re-valued live, so the next script / reply can say a real number.
@@ -976,6 +976,18 @@ def save_facts(session: Any, lead: Any, item: dict[str, Any]) -> str:
         prop.beds = float(item["beds"])
     if item.get("baths"):
         prop.baths = float(item["baths"])
+    if item.get("condition"):
+        # the agent's first-hand condition (2026-11-15, 18 Ellery Road: "roof 17 years old in great condition,
+        # kitchen a few years old"): light / medium / heavy, used by every valuation from now on (engine/rehab.py)
+        from db.models import utcnow
+        from engine import rehab
+        tier = rehab.agent_tier_word(str(item["condition"]))
+        if tier is None:
+            raise ValueError("condition must be light, medium or heavy")
+        raw = dict(prop.raw_json or {})
+        raw[rehab.AGENT_KEY] = {"tier": tier.lower(), "facts": str(item.get("condition_facts") or "")[:300],
+                                "at": utcnow().isoformat(timespec="seconds")}
+        prop.raw_json = raw
     session.flush()
     return offer_math.firm_up(session, lead).tier
 
