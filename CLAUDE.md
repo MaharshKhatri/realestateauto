@@ -1727,6 +1727,19 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   are in writing instead of "I'll give you a call". Empty or past date = the old wording (tests pin it off).
   No e-mail signature prints the phone that week (`human_copy.sig_phone`; 2026-11-16 an agent dialed it and it didn't work);
   the operator's details keep it for scripts and documents.
+- **Four warm-lead rules** (operator 2026-11-16, from that day's [njw-hold] misreads; `tests/test_master_fixes.py -k rule`):
+  1. **Walkthrough logistics** (`reply_negotiator._WALKTHROUGH`, `_live_deal`): on a deal with our offer (or an offer stage /
+     a human-only lock), "24 hours notice for the tenants to let us in" / "appts on my calendar" is intent
+     WALKTHROUGH_LOGISTICS, kind `walkthrough_logistics`: a scheduling answer, never a number or another LOI.
+  2. **No second net question** (`agent_outreach._asked_net`, `_missing_facts`): once the ask-first "what would the seller
+     need to net?" went out, a later Touch 2 ("What's your offer?") asks only for the facts the number needs (square
+     footage and rent / occupancy, or the certainty check's own fact), packet reason `facts_followup`; it may go by itself
+     once (`gmail_autopilot._ask_first_sends` < 2 and no fact question before).
+  3. **Price drop = new ask** (`_PRICE_DROP_BEFORE`, `ParsedReply.new_ask`, `apply_price_drop`): "we dropped the price to
+     $590k" (even wrapped across lines) is never their number; `record()` writes it on the live listing signal and the
+     listing row (only a cut to 50-100% of the old ask) and notes it on the lead; PRICE_DROP is auto-send-eligible.
+  4. **Mortgage-payoff floor** (`_PAYOFF_FLOOR`): "can only take $485k with paying off the mtg" / "bottom line" / "needs to
+     net" above our reach (final < 92% of it) is a hard seller floor: the two-sentence polite close, not a facts question.
 - **Note items for live threads** (2026-11-16): `"cc"` (an address or a list) on a lead item copies a co-listing agent on
   that answer (live threads only, never a bounced address); `"attach_from": "<Gmail message id>"` on a `firm_reply` item
   forwards that inbound message's attachments (PDF / Word / Excel / images, <= 12 MB each, 17 MB in all; found read-only

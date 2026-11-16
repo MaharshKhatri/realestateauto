@@ -68,7 +68,7 @@ OPEN_STATUSES = ("needs_approval", "auto_queued", "sending")
 HANDLED_STATUSES = ("auto_sent", "approved", "opted_out", "bounce", "dismissed")
 HEADER_FIELDS = ("FROM", "TO", "SUBJECT", "DATE", "MESSAGE-ID", "IN-REPLY-TO", "REFERENCES", "AUTO-SUBMITTED",
                  "X-AUTOREPLY", "X-AUTORESPOND", "PRECEDENCE", "CONTENT-TYPE")
-AUTO_OK_INTENTS = {"AVAILABLE", "QUESTION", "ASKS_ROLE", "ASKS_SHOWING", "CALL_ME", "BACKUP"}
+AUTO_OK_INTENTS = {"AVAILABLE", "QUESTION", "ASKS_ROLE", "ASKS_SHOWING", "CALL_ME", "BACKUP", "PRICE_DROP"}
 # Pre-flight issues that must reach a person before a price does (the rest are "confirm on the call" notes).
 PRICE_BLOCKERS = re.compile(r"FRFPA|payoff|condo / townhouse unit|unit count|sheriff sale in|outlier|not a 1-4|"
                             r"above every comp|confidence [0-4]\d/100", re.I)
@@ -664,6 +664,12 @@ def asked_net_before(session: Session, lead_id: int) -> bool:
     return any(((d or {}).get("packet") or {}).get("kind") == "ask_first" for d in rows)
 
 
+def _ask_first_sends(session: Session, lead_id: int) -> int:
+    rows = session.scalars(select(Interaction.debrief_json).where(Interaction.lead_id == lead_id,
+                                                                 Interaction.debrief_json.is_not(None)))
+    return sum(1 for d in rows if ((d or {}).get("packet") or {}).get("kind") == "ask_first")
+
+
 def earlier_counter(session: Session, lead_id: int, exclude_id: int | None = None) -> float | None:
     """The newest number an agent already gave us on this lead, if any."""
     q = select(InboundReply.counter_amount).where(InboundReply.lead_id == lead_id,
@@ -730,8 +736,11 @@ def auto_touch2_block(session: Session, lead: Lead, analysis: Any, method: str |
             return "ask-first answers wait for you (settings)"
         if asked_net_before(session, lead.id):
             # 2026-11-05: Tracy answered "please submit an offer in writing" and got the same "what would the seller
-            # need to net?" back. Asked once; the next answer is a number or the one fact the number needs.
-            return "we already asked what the seller needs: they want a written number (your call)"
+            # need to net?" back. Asked once; the next answer is a number or the one fact the number needs: the packet
+            # then asks for the missing facts (Rule 2, 2026-11-16), which may go once by itself.
+            if "facts_followup" not in (packet.reasons or []) or _ask_first_sends(session, lead.id) >= 2 \
+                    or asked_facts_before(session, lead.id):
+                return "we already asked what the seller needs: they want a written number (your call)"
         if agent.dnc_status == "dnc":
             return "this agent asked to stop"
         if is_listed_foreclosure(lead.property):

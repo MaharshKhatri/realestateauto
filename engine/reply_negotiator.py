@@ -85,6 +85,11 @@ _NEG = re.compile(r"\b(not|no|isn't|aren't|haven't|hasn't|never|nope|without|nor
 # agents): the list price quoted back, not the seller's number. "Asking is 395 firm" still counts.
 _LIST_BEFORE = re.compile(r"(?:\b(?:list(?:ing)?|asking|sale|sales)(?:\s+price)?|\bthe price|\bprice)\s*(?:is|was|of|=|:)?"
                           r"\s*(?:now|currently|still|at)?\s*$|\blisted\s+(?:at|for)\s*$|\bpriced\s+at\s*$", re.I)
+# "We dropped the price to $590k" (2026-11-16, 1481 Endicott Terr): the new list price, never their number (Rule 3).
+_PRICE_DROP_BEFORE = re.compile(r"\b(?:dropped|reduced|lowered|cut|brought|adjusted|dropping|reducing|lowering)\s+"
+                                r"(?:the\s+|our\s+)?(?:asking\s+|list(?:ing)?\s+|sale\s+)?(?:price\s+)?(?:down\s+)?to\s*$"
+                                r"|\b(?:price|asking)\s+(?:was|has been|is now|now)\s+(?:dropped|reduced|lowered|cut)\s+to\s*$"
+                                r"|\bnew\s+(?:asking\s+|list(?:ing)?\s+)?price(?:\s+is)?\s*(?:now\s*)?:?\s*$", re.I)
 _FIRM_AFTER = re.compile(r"^\W{0,3}(?:and\s+)?(?:firm|net|bottom|no less|not a penny)", re.I)
 # "Full price" / "they want asking": their number is the list price (2026-11-05: Edison on 114 Sheridan Ave answered
 # "what would the seller need to net?" with "Full price", read as a question). Not after "below" / "under" / "less than"
@@ -280,10 +285,11 @@ class ParsedReply:
     deadline: str | None = None
     notes: list[str] = field(default_factory=list)
     counter_explicit: bool = False      # the number sits right after "wants" / "is at" / "would take" ... (not a guess)
+    new_ask: float | None = None        # "we dropped the price to $590k": the listing's new price (Rule 3)
 
     def to_json(self) -> dict[str, Any]:
         return {"amounts": self.amounts, "counter_amount": self.counter_amount, "intents": sorted(self.intents),
-                "deadline": self.deadline, "notes": self.notes}
+                "deadline": self.deadline, "notes": self.notes, "new_ask": self.new_ask}
 
 
 def _negated(text: str, start: int) -> bool:
@@ -369,6 +375,12 @@ def parse_reply(text: str) -> ParsedReply:
         between = re.sub(r"give or take", " ", context[cues[-1].end():], flags=re.I) if cues else ""
         if not ask_before and cues and not _SELLER_WORDS.search(between):
             out.notes.append(f"'{m.group(0).strip()}' is a value opinion (worth / fixed-up / comps), not their number")
+            continue
+        flowed = re.split(r"[.;!?]", scrubbed[max(0, m.start() - 60):m.start()])[-1].replace("\n", " ")  # wrapped lines
+        if _PRICE_DROP_BEFORE.search(flowed) and not _FIRM_AFTER.search(window_after):
+            out.new_ask = value
+            out.intents.add("PRICE_DROP")
+            out.notes.append(f"'{m.group(0).strip()}' is the new list price (a price drop), not their number")
             continue
         if _LIST_BEFORE.search(window_before) and not _FIRM_AFTER.search(window_after):
             out.notes.append(f"'{m.group(0).strip()}' is the list price quoted back, not their number")
@@ -864,6 +876,31 @@ def wait_promise(text: str, now: datetime | None = None) -> WaitPromise | None:
         hour=9, minute=30))
 
 
+# Rule 1 (2026-11-16): showing / tenant-notice logistics on a deal that already has our offer.
+_WALKTHROUGH = re.compile(r"(?i)\b\d+\s*(?:hours?|hrs?)'?\s*(?:of\s+)?notice\b|\bnotice (?:for|to) (?:the )?tenants?\b|"
+                          r"\blet (?:us|you|them|everyone) in\b|\b(?:appts?|appointments?|showings?) on my calendar\b|"
+                          r"\bschedule (?:a|the) (?:showing|walk ?through|visit|time to see)\b|"
+                          r"\bwhen (?:do|would) you (?:want|like) to (?:see|walk|come|view)\b")
+
+
+def _live_deal(session: Session, lead: Lead) -> bool:
+    """An offer is on the table: our written number, an offer stage, or a human-only lock (engine/deal_locks.py)."""
+    if lead.offer_amount or (lead.status_stage or "") in ("OFFER_SENT_TO_AGENT", "OFFER_MADE", "NEGOTIATING",
+                                                           "UNDER_CONTRACT"):
+        return True
+    try:
+        from engine import deal_locks as dl
+        return bool(dl.warm(session, lead.id) or dl.locked(session, lead_id=lead.id))
+    except Exception:                       # noqa: BLE001 - no lock state: treat as no deal
+        return False
+
+
+# Rule 4 (2026-11-16, 30 Tamarack St: "Seller can only take $485k with paying off the mtg"): a floor tied to the payoff.
+_PAYOFF_FLOOR = re.compile(r"(?i)\bpay(?:ing|s)?\s*(?:off|of)\s+(?:the\s+|her\s+|his\s+|their\s+)?(?:mtg|mortgage|loan|"
+                           r"liens?|bank)\b|\bwhat (?:she|he|they|the sellers?) owes?\b|"
+                           r"\bcan only (?:take|accept|do|go (?:to|down to))\b|\b(?:rock )?bottom line\b|"
+                           r"\bneeds? to (?:net|clear|walk away with)\b|\bcan'?t (?:go|take) (?:any )?(?:lower|less)\b")
+
 _NO_EMAIL_NEGOTIATION = re.compile(r"\b(don'?t|do not|won'?t|will not|never)\s+(negotiate|discuss (offers|price|numbers))"
                                    r"\s+(via|by|over|through|on)\s+e-?mail\b", re.I)
 
@@ -964,6 +1001,25 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
     if "OPT_OUT" in intents:
         an.headline = "OPTED OUT"
         an.actions = ["No further messages to this agent; the number and e-mail go on the internal stop list when you save."]
+        an.stage_to = None
+        return an
+
+    if _WALKTHROUGH.search(text or "") and not parsed.counter_amount and not (
+            intents & {"REJECT", "UNDER_CONTRACT", "SOLD", "NO_ASSIGNMENT", "PROOF_OF_FUNDS"}) and _live_deal(session, lead):
+        # Rule 1 (operator 2026-11-16, 1102 4th Ave: "I just need 24 hours notice for the tenants to let us in"): on a
+        # live deal, showing / tenant-notice logistics get a scheduling answer, never a number or another LOI.
+        parsed.intents.add("WALKTHROUGH_LOGISTICS")
+        an.kind = "walkthrough_logistics"
+        an.headline = "WALKTHROUGH LOGISTICS: CONFIRM A DAY, NO NUMBER"
+        hours = re.search(r"\b(\d+)\s*(?:hours?|hrs?)'?\s*notice", text or "", re.I)
+        notice = f"{hours.group(1)} hours notice for the tenant" if hours else "Giving notice for the visit"
+        sentences = [f"Sounds great, {notice} works completely fine for us." if hours else
+                     f"Sounds great, thank you. {notice} works completely fine for us.",
+                     "I'll confirm which day this week works best so you have plenty of notice."]
+        an.reply_text, an.style = _compose(an.reply_subject, first, sentences, [], op, hc.DETAILS)
+        an.sms_text = f"Hi {first}, it's {me}. Sounds good on the notice for {st}; I'll confirm a day this week." + sms_tail
+        an.actions = ["Pick the walkthrough day with your buyer / partner, then tell Claude the day and time to send."]
+        an.followup_at = _followup(now, 1)
         an.stage_to = None
         return an
 
@@ -1119,6 +1175,10 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
             ask_v = float(nums.get("ask") or 0)
             firm_at_ask = bool(ask_v) and c >= 0.99 * ask_v and _ncfg().get("polite_close_at_ask", True)
             repeat = _dl.ceiling_sent(session, lead.id) and _ncfg().get("polite_close_at_ask", True)
+            payoff_floor = bool(_PAYOFF_FLOOR.search(text or "")) and _ncfg().get("polite_close_at_ask", True) and \
+                adj_walk < float(ncfg.get("counter_within_pct", 0.92)) * c
+            if payoff_floor and not (firm_at_ask or repeat):
+                firm_at_ask = True                  # Rule 4: a hard seller floor above our reach = the polite close
             if (firm_at_ask or repeat) and not _backup_context(session, lead, intents):
                 # Firm at the ask, or our ceiling is already in writing (operator 2026-11-14): the short polite close,
                 # no number and no repair math; never the ceiling a second time (Rule C).
@@ -1490,8 +1550,34 @@ def record(session: Session, lead: Lead, analysis: Analysis, raw_text: str, *, n
         ao.opt_out(session, agent, notes=f"agent asked to stop (reply on lead #{lead.id})")
     if "UNDER_CONTRACT" in parsed.intents:
         lead.notes = "\n".join(x for x in (lead.notes, f"{when:%Y-%m-%d}: agent says under contract; check back") if x)
+    if parsed.new_ask:
+        apply_price_drop(session, lead, parsed.new_ask, when)
     session.flush()
     return inter
+
+
+def apply_price_drop(session: Session, lead: Lead, new_ask: float, when: datetime | None = None) -> bool:
+    """Rule 3 (2026-11-16, 1481 Endicott Terr): the agent's "we dropped the price to $590k" becomes the listing's ask
+    now (the live listing signal and the listing row), so the next offer, reach and floor use it. Only a cut that stays
+    within 50-100% of the old ask counts (a typo or another house never moves it)."""
+    from engine.underwriter import asking_price
+    prop = lead.property
+    old = asking_price(prop) if prop is not None else None
+    if prop is None or not new_ask or (old and not (0.5 * old <= new_ask < old)):
+        return False
+    from db.models import Listing, SignalType
+    for sig in prop.active_signals:
+        if sig.signal_type in (SignalType.STALE_LISTING, SignalType.ACTIVE_LISTING):
+            meta = dict(sig.raw_metadata_json or {})
+            meta.update({"list_price": float(new_ask), "price_drop_from_agent": f"{when or datetime.now():%Y-%m-%d}",
+                         "price_reduced": True, **({"previous_list_price": old} if old else {})})
+            sig.raw_metadata_json = meta
+    for row in session.scalars(select(Listing).where(Listing.property_id == prop.id)):
+        if (row.status or "for_sale") in ("for_sale", "active", None) or row.status == "for_sale":
+            row.list_price = float(new_ask)
+    lead.notes = "\n".join(x for x in (lead.notes, f"{when or datetime.now():%Y-%m-%d}: agent says the price is now "
+                                       f"{hc.money(new_ask)}" + (f" (was {hc.money(old)})" if old else "")) if x)
+    return True
 
 
 def analyze_and_record(session: Session, lead: Lead, text: str, *, now: datetime | None = None

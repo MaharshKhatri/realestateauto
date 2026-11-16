@@ -282,6 +282,27 @@ def reply_flags_for(session: Session, lead: Lead) -> set[str]:
     return set(rn.parse_reply(text).intents) if text else set(((inter.debrief_json or {}).get("intents") or []))
 
 
+def _asked_net(session: Session, lead_id: int) -> bool:
+    from engine.gmail_autopilot import asked_net_before
+    return asked_net_before(session, lead_id)
+
+
+def _missing_facts(lead: Lead, session: Session | None) -> str:
+    """The facts a written number still needs, in the agent's words: the certainty check's own ask, else the size and
+    who lives there."""
+    from engine import reply_negotiator as rn
+    from engine.offer_math import certainty_issues
+    try:
+        issues = certainty_issues(lead, session)
+    except Exception:                       # noqa: BLE001 - a missing valuation: ask the basics
+        issues = []
+    for issue in issues:
+        if "living area" in issue.lower() or "square" in issue.lower():
+            return "the approximate square footage and the current rent / occupancy status"
+    return rn._doubt_ask(issues[0]) if issues else \
+        "the approximate square footage and the current rent / occupancy status"
+
+
 def build_packet(lead: Lead, agent: Contact | None = None, generate_loi: bool = True,
                  out_root: Path | None = None, session: Session | None = None,
                  reply_flags: set[str] | None = None) -> AgentPacket:
@@ -386,14 +407,24 @@ def build_packet(lead: Lead, agent: Contact | None = None, generate_loi: bool = 
             first_line = f"Thanks for getting back to me on {st.rstrip('.')}. "
         else:
             first_line = f"Quick question on your listing at {st}" + (f" in {town}" if town else "") + ". "
-        paragraphs = [first_line + "What would the seller need to net for a clean, as-is cash sale with a quick close? "
-                      + ("" if "ASKS_ROLE" in flags else
-                         "I'm an investor buying for myself or a partner investor, with no buyer's agent. ")
-                      + "If it's a number I can do, I'll send the written offer the same day."
-                      # "would you be interested in showing it?" (2026-11-10, 26 Plains Gap Road): answered here too
-                      + (" As for seeing it, a few interior photos or a short video would help first, and it can be "
-                         "walked during the inspection period once we agree on a price." if "ASKS_SHOWING" in flags
-                         else "")]
+        again = session is not None and lead.id is not None and _asked_net(session, lead.id)
+        if again:
+            # Rule 2 (operator 2026-11-16, 13 N 6th Ave: "What's your offer?" after we had asked the seller's net): never
+            # the same net question twice; ask strictly for the facts the number still needs.
+            facts = _missing_facts(lead, session)
+            paragraphs = [("Thanks for getting back to me. " if answered else first_line)
+                          + "I'd be glad to put my exact as-is cash offer in writing for you today. "
+                          f"Could you let me know {facts}? With those details I'll send over my written offer right away."]
+            reasons.append("facts_followup")
+        else:
+          paragraphs = [first_line + "What would the seller need to net for a clean, as-is cash sale with a quick close? "
+                        + ("" if "ASKS_ROLE" in flags else
+                           "I'm an investor buying for myself or a partner investor, with no buyer's agent. ")
+                        + "If it's a number I can do, I'll send the written offer the same day."
+                        # "would you be interested in showing it?" (2026-11-10, 26 Plains Gap Road): answered here too
+                        + (" As for seeing it, a few interior photos or a short video would help first, and it can be "
+                           "walked during the inspection period once we agree on a price." if "ASKS_SHOWING" in flags
+                           else "")]
         terms = ["No price from me yet: I'd rather hear the seller's number than send one that misses.",
                  "Cash, as-is, no mortgage or appraisal contingency; "
                  + {"PA": "a 10-business-day inspection and due-diligence period.",

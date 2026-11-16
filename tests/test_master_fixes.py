@@ -304,3 +304,78 @@ def test_forward_attachments_saves_only_the_files(tmp_path, monkeypatch):
     assert all("BODY.PEEK" in str(c[1]) for c in calls if c[0] == "FETCH")
     with pytest.raises(gm.GmailError):
         gm.forward_attachments("not-an-id", tmp_path)
+
+
+# -- 2026-11-16: four warm-lead rules from the [njw-hold] misreads ------------------------------------------------------
+def test_rule1_walkthrough_logistics_on_a_live_deal_gets_a_scheduling_answer(db, operator):
+    """1102 4th Ave: "I just need 24 hours notice for the tenants to let us in" on a deal with our offer is logistics:
+    a scheduling answer, never "the written offer can go over today" or a number."""
+    lead = listed(db)
+    text = ("Hi,\nI'm around. I just need 24 hours notice for the tenants to let us in. I\nhave a few appts on my "
+            "calendar but I'm sure we can work it out.")
+    lead.offer_amount = 300_000
+    db.flush()
+    an = rn.analyze(db, lead, text, now=NOW)
+    assert an.kind == "walkthrough_logistics" and "WALKTHROUGH_LOGISTICS" in an.parsed.intents
+    assert "24 hours notice for the tenant works completely fine" in an.reply_text and "$" not in an.reply_text
+    assert "written offer" not in an.reply_text
+    lead.offer_amount = None
+    lead.status_stage = "NEW"
+    db.flush()
+    assert rn.analyze(db, lead, text, now=NOW).kind != "walkthrough_logistics"     # no deal yet: read as before
+
+
+@pytest.mark.production_gates
+def test_rule2_whats_your_offer_after_the_net_question_asks_for_the_facts(db, operator, monkeypatch):
+    """13 N 6th Ave: "What's your offer?" after we had asked the seller's net never gets the net question again; it asks
+    for the square footage and occupancy (the facts the number needs), once, and may go by itself."""
+    from db.models import Interaction
+    from engine import agent_outreach as ao
+    from tests.test_agent_outreach import listed as ao_listed
+    lead, _ = ao_listed(db, list_price=360_000, assumptions={"sqft_source": "record"},
+                     listing_text="Sold strictly as-is, needs work. Bring your contractor.")
+    p = ao.build_packet(lead, generate_loi=False, session=db)
+    if p.kind != "ask_first":
+        pytest.skip("fixture lead is not in the ask-first band under these gates")
+    assert "What would the seller need to net" in p.email_body
+    db.add(Interaction(lead_id=lead.id, channel="email_smtp", outcome="OFFER_SENT_TO_AGENT",
+                       debrief_json={"packet": {"kind": "ask_first"}}))
+    db.flush()
+    again = ao.build_packet(lead, generate_loi=False, session=db, reply_flags={"AVAILABLE"})
+    assert again.kind == "ask_first" and "facts_followup" in again.reasons
+    assert "What would the seller need to net" not in again.email_body
+    assert "exact as-is cash offer in writing" in again.email_body and "square footage" in again.email_body
+
+
+def test_rule3_a_price_drop_is_the_new_ask_not_their_number(db, operator):
+    """1481 Endicott Terr: "We dropped the price to $590k" (wrapped across a line) is the listing's new price, recorded on
+    the listing, never a counter."""
+    from engine.underwriter import asking_price
+    p = rn.parse_reply("It is available. We dropped the price\nto $590k. We will have an open house Sunday.")
+    assert p.new_ask == 590_000 and p.counter_amount is None and "PRICE_DROP" in p.intents
+    p2 = rn.parse_reply("The price was reduced to 449,900 and the seller wants 440 firm")
+    assert p2.new_ask == 449_900 and p2.counter_amount == 440_000
+    lead = listed(db)
+    old = asking_price(lead.property)
+    assert old
+    new = round(old * 0.9, -3)
+    assert rn.apply_price_drop(db, lead, new)
+    assert asking_price(lead.property) == new
+    assert not rn.apply_price_drop(db, lead, old * 2)                # a "drop" above the ask never moves it
+
+
+def test_rule4_a_mortgage_payoff_floor_above_our_reach_gets_the_polite_close(db, operator, polite):
+    """30 Tamarack St: "Seller can only take $X with paying off the mtg" far above our final is a hard seller floor:
+    the two-sentence polite close at their number, not another facts question."""
+    lead = listed(db)
+    nums = rn.deal_numbers(lead) or {}
+    ask = float(nums.get("ask") or 0)
+    assert ask
+    c = round(ask * 0.97, -3)
+    an = rn.analyze(db, lead, f"Seller can only take ${c:,.0f} with paying off the mtg & purchasing another home.",
+                    now=NOW)
+    walk = float(nums.get("walkaway") or nums.get("mao_aggressive") or 0) or None
+    if walk and walk >= 0.92 * c:
+        pytest.skip("fixture final is within reach of the floor")
+    assert "POLITE CLOSE" in an.headline
+    assert "don't reach $" in an.reply_text and "square footage" not in an.reply_text
