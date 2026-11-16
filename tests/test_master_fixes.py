@@ -464,3 +464,24 @@ def test_keep_you_in_mind_is_an_ack():
     assert rn.is_keep_in_mind("Will keep you in mind!")
     assert not rn.is_keep_in_mind("Thanks! Have a great day")
     assert not rn.is_ack("I will keep you in mind if the seller drops to 300?")
+
+
+def test_sure_will_thank_you_again_is_an_ack():
+    """2026-11-16, 30 Tamarack St: "Sure will! Thank you again" after our polite close was held as a question."""
+    from engine import reply_negotiator as rn
+    assert rn.is_ack("Sure will! Thank you again")
+    assert not rn.is_ack("Sure")                      # after an opener a bare "Sure" means it's available
+
+
+def test_any_time_this_week_is_walkthrough_logistics_on_a_live_deal(db, operator):
+    """2026-11-16, 1708 Heck Ave: "Any time this week. Sorry for the delay" (the answer to our "what days and times
+    work to see it?") got the generic "answer them, then ask for a number" draft."""
+    lead = listed(db)
+    lead.offer_amount = 397_400
+    db.flush()
+    an = rn.analyze(db, lead, "Hello,\nAny time this week.  Sorry for the delay in responding to you.\nConnie", now=NOW)
+    assert an.kind == "walkthrough_logistics" and "WALKTHROUGH_LOGISTICS" in an.parsed.intents
+    assert "walkthrough" in an.reply_text and "$" not in an.reply_text and "written offer" not in an.reply_text
+    lead.offer_amount = None
+    db.flush()
+    assert rn.analyze(db, lead, "Any time this week.", now=NOW).kind != "walkthrough_logistics"

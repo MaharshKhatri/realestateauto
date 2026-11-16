@@ -764,11 +764,11 @@ _FACT_SMS = {"condo": "what same-size units sold for and the HOA", "units": "the
 
 
 _ACK = re.compile(r"^(?:(?:ok(?:ay)?|sounds good|sounds great|great|perfect|wonderful|awesome|will do|noted|got it|"
-                  r"thanks?(?: again)?(?: you)?(?: so much| very much| a lot)?|thank you(?: so much| very much)?|ty|"
+                  r"thanks?(?: again)?(?: you)?(?: so much| very much| a lot)?|thank you(?: so much| very much)?(?: again)?|ty|"
                   r"appreciate (?:it|you|that)|you too|same to you|cheers|have a (?:good|great|nice) "
                   # "I will definitely keep you in mind." (2026-11-16, 425 S 9th Ave, after our polite close)
                   r"(?:day|one|night|weekend|evening)|(?:i(?:'ll| will)|will)(?: definitely| certainly| surely| for sure)? "
-                  r"(?:keep|have) you in mind|"
+                  r"(?:keep|have) you in mind|sure will|sure thing|"
                   r"best|regards|\U0001F44D|\U0001F64F)[\s!.,]*)+$", re.I)
 
 
@@ -925,6 +925,11 @@ _WALKTHROUGH = re.compile(r"(?i)\b\d+\s*(?:hours?|hrs?)'?\s*(?:of\s+)?notice\b|\
                           r"\blet (?:us|you|them|everyone) in\b|\b(?:appts?|appointments?|showings?) on my calendar\b|"
                           r"\bschedule (?:a|the) (?:showing|walk ?through|visit|time to see)\b|"
                           r"\bwhen (?:do|would) you (?:want|like) to (?:see|walk|come|view)\b")
+# "Any time this week" (2026-11-16, 1708 Heck Ave: the answer to our "what days and times work to see it?"): a short
+# reply that only names when the house can be seen. Read on a live deal only, like _WALKTHROUGH.
+_AVAILABILITY = re.compile(r"(?i)^\W*(?:hello|hi)?\W*(?:(?:it'?s |the house is |property is )?"
+                           r"(?:available |open )?(?:any ?time|any day|whenever)(?: you(?:'d)? like| works)?"
+                           r"(?: this| next)? ?(?:week(?:end)?|today|tomorrow|after \d|before \d)?)\b")
 
 
 def _live_deal(session: Session, lead: Lead) -> bool:
@@ -1057,7 +1062,8 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
         an.stage_to = None
         return an
 
-    if _WALKTHROUGH.search(text or "") and not parsed.counter_amount and not (
+    avail = bool(_AVAILABILITY.search(re.sub(r"\s+", " ", text or "").strip())) and len((text or "").strip()) < 220
+    if (_WALKTHROUGH.search(text or "") or avail) and not parsed.counter_amount and not (
             intents & {"REJECT", "UNDER_CONTRACT", "SOLD", "NO_ASSIGNMENT", "PROOF_OF_FUNDS"}) and _live_deal(session, lead):
         # Rule 1 (operator 2026-11-16, 1102 4th Ave: "I just need 24 hours notice for the tenants to let us in"): on a
         # live deal, showing / tenant-notice logistics get a scheduling answer, never a number or another LOI.
@@ -1066,9 +1072,12 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
         an.headline = "WALKTHROUGH LOGISTICS: CONFIRM A DAY, NO NUMBER"
         hours = re.search(r"\b(\d+)\s*(?:hours?|hrs?)'?\s*notice", text or "", re.I)
         notice = f"{hours.group(1)} hours notice for the tenant" if hours else "Giving notice for the visit"
-        sentences = [f"Sounds great, {notice} works completely fine for us." if hours else
-                     f"Sounds great, thank you. {notice} works completely fine for us.",
-                     "I'll confirm which day this week works best so you have plenty of notice."]
+        sentences = ([f"Sounds great, {notice} works completely fine for us." if hours else
+                      f"Sounds great, thank you. {notice} works completely fine for us.",
+                      "I'll confirm which day this week works best so you have plenty of notice."]
+                     if _WALKTHROUGH.search(text or "") else
+                     ["Thanks, no problem at all.",
+                      "I'll confirm a day and time for the walkthrough so you have plenty of notice."])
         an.reply_text, an.style = _compose(an.reply_subject, first, sentences, [], op, hc.DETAILS)
         an.sms_text = f"Hi {first}, it's {me}. Sounds good on the notice for {st}; I'll confirm a day this week." + sms_tail
         an.actions = ["Pick the walkthrough day with your buyer / partner, then tell Claude the day and time to send."]
