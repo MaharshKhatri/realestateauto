@@ -315,6 +315,16 @@ _STREET_ADDR = re.compile(r"\b\d{1,5}\s+[A-Z][A-Za-z'-]+(?:\s+[A-Z][A-Za-z'-]+){
                           r"Terrace|Pkwy|Parkway|Hwy|Cir|Circle)(?![a-z])")
 
 
+# "She has had two offers under $640,000 that she did not accept" (2026-11-16, 8 Avalon Ln): an offer the seller turned
+# down, never their number (the seller wants more than it). Needs "offer(s) ... <amount>" in the sentence and a refusal
+# right after the amount.
+_OFFER_BEFORE = re.compile(r"\boffers?\b[^.;!?\n]{0,25}$", re.I)
+_TURNED_DOWN_AFTER = re.compile(r"^[^.;!?\n]{0,30}\b(?:(?:she|he|they|the sellers?|sellers?|owners?|we)\s+(?:did\s*n[o']?t|did not|"
+                                r"has\s*n[o']?t|have\s*n[o']?t|would\s*n[o']?t|wo\s*n[o']?t|refused to)\s+(?:accept|take)|"
+                                r"(?:were|was|got|been)\s+(?:rejected|declined|turned down|refused)|rejected|turned down|declined)",
+                                re.I)
+
+
 def _other_house_price(scrubbed: str, start: int) -> bool:
     sentence = re.split(r"[.!?;]", scrubbed[max(0, start - 200):start])[-1]
     other = _OTHER_HOUSE.search(sentence)
@@ -354,6 +364,9 @@ def parse_reply(text: str) -> ParsedReply:
             continue
         if _LIST_BEFORE.search(window_before) and not _FIRM_AFTER.search(window_after):
             out.notes.append(f"'{m.group(0).strip()}' is the list price quoted back, not their number")
+            continue
+        if _OFFER_BEFORE.search(window_before) and _TURNED_DOWN_AFTER.search(scrubbed[m.end():m.end() + 60]):
+            out.notes.append(f"'{m.group(0).strip()}' is an offer the seller turned down, not their number")
             continue
         if _other_house_price(scrubbed, m.start()):
             out.notes.append(f"'{m.group(0).strip()}' is the price of another listing they mentioned, not their number")

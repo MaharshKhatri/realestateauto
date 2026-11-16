@@ -653,3 +653,13 @@ def test_being_sold_for_this_price_is_the_listing_not_a_sale():
     assert "AVAILABLE" in intents and "UNDER_CONTRACT" not in intents
     assert "UNDER_CONTRACT" in rn.parse_reply("Sorry, it sold last week.").intents
     assert "UNDER_CONTRACT" not in rn.parse_reply("It will be sold as is, still available.").intents
+
+
+def test_an_offer_the_seller_turned_down_is_not_their_number():
+    """2026-11-16, 8 Avalon Ln: "She has had two offers under $640,000 that she did not accept" had read as a $640K counter."""
+    text = ("It is really difficult to say what she is willing to accept. If you would share with me your best offer, I "
+            "can write it up and present on your behalf. She has had two offers iunder $640,000 that she did not accept.")
+    p = rn.parse_reply(text)
+    assert p.counter_amount is None and "COUNTER" not in p.intents
+    assert rn.parse_reply("Seller countered at $640,000.").counter_amount == 640000
+    assert rn.parse_reply("We got an offer of $500,000 that was rejected; she wants $560,000.").counter_amount == 560000
