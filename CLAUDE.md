@@ -1740,6 +1740,10 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
      listing row (only a cut to 50-100% of the old ask) and notes it on the lead; PRICE_DROP is auto-send-eligible.
   4. **Mortgage-payoff floor** (`_PAYOFF_FLOOR`): "can only take $485k with paying off the mtg" / "bottom line" / "needs to
      net" above our reach (final < 92% of it) is a hard seller floor: the two-sentence polite close, not a facts question.
+- **Rent rolls are never prices** (2026-11-16, 13 N 6th Ave: "the superintendent ... pays $450 per\nmonth" read as "ACCEPT
+  & LOCK UP NOW: $450,000"): the unit / label checks also read across a wrapped line, and an amount after a tenant /
+  unit / super / rent word plus "pays" / "at" / ":" (`_RENT_CONTEXT`) is rent. Priced answers on a PA / NY house carry
+  no NJDEP / N.J.S.A. / N.J.A.C. risk lines (`_risk_lines(intents, state)`).
 - **Note items for live threads** (2026-11-16): `"cc"` (an address or a list) on a lead item copies a co-listing agent on
   that answer (live threads only, never a bounced address); `"attach_from": "<Gmail message id>"` on a `firm_reply` item
   forwards that inbound message's attachments (PDF / Word / Excel / images, <= 12 MB each, 17 MB in all; found read-only

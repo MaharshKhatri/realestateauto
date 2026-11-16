@@ -58,6 +58,9 @@ _MONEY = re.compile(r"(?<![\w.])(\$)?\s?(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)\s*(k\
 _BAND = re.compile(r"\b(?:(low|lower|mid|middle|high|upper)[\s-]*)?(\d)(\d{2})\s?'?s\b", re.I)
 _UNIT_AFTER = re.compile(r"^\s*(sq\.?\s?ft|square|sqft|/\s?mo\b|a month|per month|monthly|%|percent|days?\b|business day|"
                          r"bedroom|bath|\bbr\b|\bba\b|years?\b|acres?\b|units?\b|families|family)", re.I)
+# "the superintendent who lives in the basement pays $450 per\nmonth" (2026-11-16, 13 N 6th Ave): a tenant paying rent
+_RENT_CONTEXT = re.compile(r"(?i)\b(?:tenants?|superintendent|super|unit\s*\d*|apartment|apt|studio|basement|lease|"
+                           r"rents?|rental income)\b[^$]{0,40}\b(?:pays?|paying|at|is|of|:|-)\s*$")
 _LABEL_BEFORE = re.compile(r"(tax(es)?|rent|hoa|deposit|emd|earnest|commission|fee|mortgage|balance|owed|payoff|"
                            r"lien|arrears|repairs?|rehab|estimate)\W{0,6}(?:(?:is|are|of|was|were|runs?|about|around|"
                            r"approx\.?|roughly)\W{0,6})?$", re.I)
@@ -366,7 +369,10 @@ def parse_reply(text: str) -> ParsedReply:
             continue
         if not suffix and not dollar and "," not in number and 1900 <= value <= 2100 and "." not in number:
             continue                                   # a year
-        if _UNIT_AFTER.search(window_after) or _LABEL_BEFORE.search(window_before):
+        flowed_after = re.split(r"[.;!?]", scrubbed[m.end():m.end() + 25].replace("\n", " "), maxsplit=1)[0]
+        flowed_before = re.split(r"[.;!?]", scrubbed[max(0, m.start() - 45):m.start()])[-1].replace("\n", " ")
+        if _UNIT_AFTER.search(window_after) or _LABEL_BEFORE.search(window_before) or \
+                _UNIT_AFTER.search(flowed_after) or _LABEL_BEFORE.search(flowed_before) or _RENT_CONTEXT.search(flowed_before):
             continue                                   # 1,400 sqft / 30 days / taxes are $9,800 / rent $2,100 a month
         context = "".join(re.split(r"([.;!?\n])", scrubbed[max(0, m.start() - 220):m.start()])[-4:])  # this + prior sentence
         cues = list(_VALUE_CUE.finditer(context))
@@ -684,7 +690,21 @@ def tenants_in_place(session: Session | None, lead: Lead, intents: set[str]) -> 
         return False
 
 
-def _risk_lines(intents: set[str]) -> list[str]:
+def _risk_lines(intents: set[str], state: str = "NJ") -> list[str]:
+    if state != "NJ":
+        # 2026-11-16 (13 N 6th Ave, Mount Vernon NY): NJ statutes and NJDEP never go on a PA / NY house
+        lines = []
+        if "OIL_TANK" in intents:
+            lines.append("Oil tank: the offer is subject to a tank sweep during the inspection period; if an underground "
+                         "tank is found, the seller removes or closes it under the state's rules before closing, or the "
+                         "attorneys agree an escrow holdback at closing.")
+        if "TENANTS" in intents:
+            lines.append("Tenants: copies of the leases, a rent roll and tenant estoppels before the end of the inspection "
+                         "period; security deposits transfer at closing as state law requires.")
+        if "CO" in intents:
+            lines.append("Certificate of occupancy: any municipal certificate or repairs required for the transfer are "
+                         "the seller's, unless the attorneys agree otherwise.")
+        return lines
     lines = []
     if "OIL_TANK" in intents:
         lines.append("Oil tank: the offer is subject to a tank sweep during the inspection period; if an underground tank "
@@ -1033,7 +1053,8 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
                                                                  float(nums.get("last_offer") or 0)))
         nums["adjusted_buyer_max"] = _floor100(nums["buyer_max"] - buffer)
         an.numbers = nums
-    risk_lines = _risk_lines(intents)
+    from core.states import property_state
+    risk_lines = _risk_lines(intents, property_state(lead.property) if lead.property is not None else "NJ")
     if "TENANTS" in intents:
         an.actions.append("Record the occupancy as TENANT on the lead (occupancy control) so the FRFPA track and the "
                           "walkthrough notice follow the facts.")

@@ -379,3 +379,22 @@ def test_rule4_a_mortgage_payoff_floor_above_our_reach_gets_the_polite_close(db,
         pytest.skip("fixture final is within reach of the floor")
     assert "POLITE CLOSE" in an.headline
     assert "don't reach $" in an.reply_text and "square footage" not in an.reply_text
+
+
+def test_a_rent_roll_line_wrapped_mid_sentence_is_never_a_price():
+    """13 N 6th Ave (2026-11-16): "the superintendent who lives in the basement pays $450 per\\nmonth" had been read as
+    "ACCEPT & LOCK UP NOW: $450,000". Rents are never the seller's number, even across a wrapped line."""
+    text = ("1. Rental Income\nThe current rental income for the units is as follows:\n\n- Unit 1: $2,300 per month\n"
+            "- Unit 2: $1,850 per month\n\nIn addition, the superintendent who lives in the basement pays $450 per\n"
+            "month. Please note that the basement unit is not a legal separate apartment.")
+    p = rn.parse_reply(text)
+    assert p.counter_amount is None and not p.amounts and "ACCEPT" not in p.intents
+    assert rn.parse_reply("Seller would take 355k, not a penny less.").counter_amount == 355_000
+
+
+def test_risk_lines_outside_new_jersey_name_no_nj_statute():
+    """A New York or Pennsylvania house never gets NJDEP / N.J.S.A. / N.J.A.C. lines in a priced answer."""
+    ny = " ".join(rn._risk_lines({"OIL_TANK", "TENANTS", "CO"}, "NY"))
+    assert ny and "NJDEP" not in ny and "N.J." not in ny
+    nj = " ".join(rn._risk_lines({"OIL_TANK", "TENANTS", "CO"}, "NJ"))
+    assert "NJDEP" in nj and "46:8-19" in nj
