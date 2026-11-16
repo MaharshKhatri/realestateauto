@@ -1633,6 +1633,11 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     cycle; 300 gave cold mail every ~8 minutes, ~90 a day): each desk run sends at most ONE new opener (when the clock and the pace allow) plus up to
     `outreach.drip_followups_per_run` (3) Day-3 / Day-7 nudges and Touch 2 cards, same gates and logging as the 🚀
     batch; swarm_state `daemon_daily_openers` counts the day's openers and nudges. `OPENER_DRIP` "off" = the old waves.
+    **Second cold slot** (2026-11-16: a run takes ~8.5 minutes end to end, so one cold e-mail per run capped the day near
+    85 of 110; 36 of 80 openers by 6:30 PM): at the end of every `run` (after the burner tick and the calendar sync) the
+    drip is asked again, then one firm-outbox send; the same clock / pace / fair share decide, so it sends only when the
+    gap since the run's first cold e-mail has passed. Run log `slot2` = "opener" / "note"; desk.yml `SECOND_COLD_SLOT`
+    "off" turns it off.
   - **Day 3 and Day 7** (`outreach.nudge_days` [3, 7], `agent_outreach.first_followup` / `next_nudge`): an unanswered
     cold first touch gets a one-line nudge on Day 3 and Day 7 (10:00, Sunday -> Monday), then nothing; a live thread
     keeps the 48-hour follow-up. Empty `nudge_days` = the old 48-hour cadence.

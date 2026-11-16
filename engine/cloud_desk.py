@@ -1360,6 +1360,27 @@ def _work(task: str, *, approve_id: int | None, now: datetime | None, smtp_facto
                 out["calendar_queued"] = int(res.queued or 0)
         except Exception as exc:                   # noqa: BLE001 - the calendar never stops the desk
             out["calendar"] = type(exc).__name__
+    if (task == "run" and now is None and os.environ.get("OPENER_DRIP", "off").strip().lower() == "on"
+            and os.environ.get("SECOND_COLD_SLOT", "on").strip().lower() == "on"):
+        # A second cold slot at the end of the run (2026-11-16: a run takes ~8.5 minutes end to end, so one cold
+        # e-mail per run capped the day near 85 of the 110; 36 of 80 openers by 6:30 PM). The same shared clock,
+        # pace and fair share decide: it sends only when the 4.5-6.5 minute gap since this run's first one has passed.
+        try:
+            if gm.in_send_hours(None):
+                d = gm.drip_openers(int(os.environ.get("DAILY_OPENERS", "30")), smtp_factory=smtp_factory)
+                n = int((d or {}).get("openers") or 0)
+                if n:
+                    out["openers"] = int(out.get("openers") or 0) + n
+                    out["openers_today"] = int((d or {}).get("openers_today") or 0)
+                    out["slot2"] = "opener"
+                elif os.environ.get("FIRM", "on").strip().lower() != "off":
+                    from engine import firm_outbox as fo
+                    box = fo.send_due(smtp_factory=smtp_factory, limit=1)
+                    if int(box.get("sent") or 0):
+                        out["firm_sent"] = int(out.get("firm_sent") or 0) + int(box["sent"])
+                        out["slot2"] = "note"
+        except Exception as exc:                   # noqa: BLE001 - the second slot never stops the desk
+            out["slot2_error"] = type(exc).__name__
     if t.hour >= 20 and _state_get("backup_day") != t.date().isoformat():
         parts = send_bundle(user, pw, seal(make_bundle(root, db=True), public_hex(desk_key)), "db", now=t,
                             smtp_factory=smtp_factory)
