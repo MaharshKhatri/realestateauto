@@ -673,3 +673,13 @@ def test_get_the_property_sold_is_a_goal_not_a_sale():
     assert "UNDER_CONTRACT" not in rn.parse_reply(text).intents
     assert "UNDER_CONTRACT" in rn.parse_reply("The house sold last week, sorry.").intents
     assert "UNDER_CONTRACT" in rn.parse_reply("We tried to get it sold for months; it finally sold Friday.").intents
+
+
+def test_not_officially_under_contract_is_still_available():
+    """2026-11-16, 106 Rockland Ln: "The home is not officially under contract yet ... still technically available" was
+    congratulated as a contract."""
+    text = ("The home is not officially under contract yet. We are currently reviewing offers and negotiating terms, so "
+            "it is still technically available.")
+    p = rn.parse_reply(text)
+    assert "UNDER_CONTRACT" not in p.intents and "AVAILABLE" in p.intents
+    assert "UNDER_CONTRACT" in rn.parse_reply("We are officially under contract as of today.").intents

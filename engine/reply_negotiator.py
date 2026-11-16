@@ -289,7 +289,12 @@ class ParsedReply:
 def _negated(text: str, start: int) -> bool:
     # "No, sorry it sold" / "Nope - pending": a leading "no" answers our question, it doesn't negate what follows.
     window = re.sub(r"\b(no|nope|sorry)\s*[,.!;:\-]+", " ", text[max(0, start - 14):start], flags=re.I)
-    return bool(_NEG.search(window))
+    if _NEG.search(window):
+        return True
+    # "not officially under contract yet" (2026-11-16, 106 Rockland Ln): an adverb between the "not" and the words
+    wide = re.split(r"[.;!?\n]", text[max(0, start - 40):start])[-1]
+    return bool(re.search(r"\b(?:not|isn't|aren't|never)\s+(?:(?:officially|technically|actually|currently|really|"
+                          r"yet|quite|fully|formally)\s+){1,2}$", wide, re.I))
 
 
 def _amount_value(dollar: str | None, number: str, suffix: str | None, ask_before: bool = False) -> float | None:
