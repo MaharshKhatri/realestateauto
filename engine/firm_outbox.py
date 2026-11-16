@@ -247,6 +247,7 @@ def enqueue(session: Session, ob: Outbound, now: datetime | None = None) -> Firm
     row = FirmOutbox(key=ob.key[:200], stream=ob.stream, priority=int(ob.priority), kind=ob.kind,
                      target_id=ob.target_id, lead_id=ob.lead_id, to_email=(norm_email(ob.to) or ob.to)[:160],
                      subject=ob.subject[:250], body=ob.body, in_reply_to=ob.in_reply_to,
+                     cc=", ".join(dict.fromkeys(c.strip().lower() for c in (ob.cc or []) if c and "@" in c)) or None,
                      attachments_json=_attachments(ob.attachments) if why is None else [],
                      status="skipped" if why else "queued", reason=why)
     if why is None and blocked:
@@ -543,6 +544,8 @@ def compose(row: FirmOutbox, op: dict[str, str], message_id: str, user: str) -> 
     if row.in_reply_to:
         msg["In-Reply-To"] = row.in_reply_to
         msg["References"] = row.in_reply_to
+    if getattr(row, "cc", None) and row.kind == "reply":
+        msg["Cc"] = row.cc
     if row.kind in ("pitch", "followup", "sample", "buyer_note", "partner_note"):
         # one-click opt-out in the mail client (Gmail's sender rules; CAN-SPAM opt-out); an "unsubscribe" reply is
         # read as an opt-out by classify()
@@ -921,7 +924,8 @@ def handle_reply(session: Session, mail: Any, target_id: int, now: datetime | No
 
 
 def answer_reply(session: Session, reply_id: int, text: str, *, stage: str | None = None,
-                 now: datetime | None = None, attachments: list[Path] | None = None) -> FirmOutbox | None:
+                 now: datetime | None = None, attachments: list[Path] | None = None, subject: str | None = None,
+                 new_thread: bool = False, cc: list[str] | None = None) -> FirmOutbox | None:
     """A sealed note's {"firm_reply": id, "reply": "..."}: the answer goes in the target's own thread (priority 1)."""
     r = session.get(FirmReply, reply_id)
     if r is None:
@@ -936,10 +940,15 @@ def answer_reply(session: Session, reply_id: int, text: str, *, stage: str | Non
     if word:
         raise AddressBlocked(f'personal-schedule wording "{word}": say "tied up in meetings and property reviews"')
     subj = r.subject or "Re:"
-    ob = Outbound(stream=t.stream, key=f"reply:{r.id}:{len(text)}", to=r.from_email, priority=PRIORITY_REPLY,
-                  kind="reply", subject=subj if subj.lower().startswith("re:") else f"Re: {subj}", body=text.strip(),
-                  target_id=t.id, in_reply_to=r.message_id, commercial=False, human=True,
-                  attachments=list(attachments or []))
+    if subject and subject.strip():
+        # a sealed note's own subject (2026-11-16: "a brand-new e-mail, not buried in the 7-message thread")
+        subj = subject.strip()
+    elif not subj.lower().startswith("re:"):
+        subj = f"Re: {subj}"
+    ob = Outbound(stream=t.stream, key=f"reply:{r.id}:{len(text)}:{len(subj)}", to=r.from_email,
+                  priority=PRIORITY_REPLY, kind="reply", subject=subj, body=text.strip(),
+                  target_id=t.id, in_reply_to=None if new_thread else r.message_id, commercial=False, human=True,
+                  attachments=list(attachments or []), cc=[c for c in (cc or []) if c and "@" in c])
     row = enqueue(session, ob, now)
     if row is not None and row.status == "blocked":
         raise AddressBlocked(row.reason)

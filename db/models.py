@@ -751,6 +751,7 @@ class FirmOutbox(Base):
     body: Mapped[str] = mapped_column(Text)
     attachments_json: Mapped[list[Any]] = mapped_column(JSON, default=list)   # [{"name", "path"}], regenerated if gone
     in_reply_to: Mapped[str | None] = mapped_column(String(250))
+    cc: Mapped[str | None] = mapped_column(String(400))       # comma-separated (a sealed note's fresh thread)
     status: Mapped[str] = mapped_column(String(16), default="queued", index=True)  # queued/sent/failed/skipped
     reason: Mapped[str | None] = mapped_column(String(250))
     attempts: Mapped[int] = mapped_column(Integer, default=0)

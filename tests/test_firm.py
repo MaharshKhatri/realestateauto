@@ -477,3 +477,22 @@ def test_frozen_streams_send_no_cold_pitch_but_still_answer(live, monkeypatch):
     db.expire_all()
     by = {r.key: r.status for r in db.query(FirmOutbox)}
     assert by["s6:reply"] == "sent" and by["s1:buyers:x"] == "sent" and by["s6:old"] == "queued"
+
+
+def test_a_sealed_note_answer_can_start_a_fresh_thread_with_a_cc(live):
+    """2026-11-16 (Matthew): "a brand-new e-mail with a new subject, not buried in the 7-message thread", CC his other
+    address. The answer keeps its own subject, no In-Reply-To, and the Cc header goes on the message."""
+    db = live
+    t = target(db)
+
+    class M:
+        message_id, in_reply_to, references, from_email = "<r9@firm.example>", None, [], "intake@lawfirm.example"
+        subject, text, received, auto_reply = "Re: data", "What counties do you cover?", None, False
+    row = fo.handle_reply(db, M(), t.id, TUE)
+    db.commit()
+    out = fo.answer_reply(db, row.id, "Fresh summary below.", now=TUE, subject="1102 4th Ave: update",
+                          new_thread=True, cc=["other@lawfirm.example"])
+    assert out.subject == "1102 4th Ave: update" and out.in_reply_to is None and out.cc == "other@lawfirm.example"
+    from engine import human_copy as hc
+    msg = fo.compose(out, hc.operator(), "<m1@x>", "me@example.test")
+    assert msg["Cc"] == "other@lawfirm.example" and msg["In-Reply-To"] is None

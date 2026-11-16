@@ -779,8 +779,11 @@ def apply_note(blob: str, desk_key: str, *, now: datetime | None = None, smtp_fa
                                                            Path(tempfile.mkdtemp(prefix="fwd-")))
                             if not files:
                                 raise ValueError("no attachments on that message")
+                        cc = item.get("cc")
                         fo.answer_reply(s, int(reply_id), str(item["reply"]), stage=item.get("stage"), now=now,
-                                        attachments=files)
+                                        attachments=files, subject=item.get("subject"),
+                                        new_thread=bool(item.get("new_thread")),
+                                        cc=[cc] if isinstance(cc, str) else list(cc or []))
                     else:
                         from db.models import FirmReply, FirmTarget
                         r = s.get(FirmReply, int(reply_id))

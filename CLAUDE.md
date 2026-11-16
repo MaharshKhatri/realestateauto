@@ -1755,7 +1755,9 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   that answer (live threads only, never a bounced address); `"attach_from": "<Gmail message id>"` on a `firm_reply` item
   forwards that inbound message's attachments (PDF / Word / Excel / images, <= 12 MB each, 17 MB in all; found read-only
   by X-GM-MSGID in All Mail, `gmail_autopilot.forward_attachments`) in the answer: the agent's lease and rent ledger to
-  the money partner. The message text is never stored.
+  the money partner. The message text is never stored. `"subject"` + `"new_thread": true` + `"cc"` on a `firm_reply` item
+  send the answer as a fresh e-mail (its own subject, no In-Reply-To, a Cc header; `firm_outbox.cc` column) to the same
+  person: 2026-11-16, Matthew's full update "not buried in the 7-message thread".
 - **The Claude batch burner** (2026-11-15, operator: "$91 of Claude credits expire in 4 days; turn them into permanent
   database assets"; `engine/ai_batch.py`, `engine/ai_jobs.py`, `tests/test_ai_batch.py`):
   - **Runtime**: Message Batches (50% price), model `ai_batch.model`; desk task `burn` (polls / ingests / submits for 80

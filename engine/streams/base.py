@@ -51,6 +51,7 @@ class Outbound:
     sample_body: str = ""
     sample_attachments: list[Path] = field(default_factory=list)
     human: bool = False                         # written / approved by the operator (a sealed-note answer)
+    cc: list[str] = field(default_factory=list)  # a sealed note's fresh-thread e-mail (operator's own words)
 
 
 @dataclass
