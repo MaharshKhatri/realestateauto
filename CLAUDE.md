@@ -1121,7 +1121,8 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   - A sealed note item's "sqft" / "beds" / "baths" (an agent's e-mail or a call) is saved on the property
     (`sqft_source` "agent") and the house is re-valued live (`cloud_desk.save_facts` → `offer_math.firm_up`): most
     "agree to nothing (the living area isn't on record)" rows wait only on the size. The run log adds
-    `facts_saved` / `now_firm` counts. A note item's "condition" (light / medium / heavy, + "condition_facts") is the
+    `facts_saved` / `now_firm` counts. "taxes" (the agent's annual figure) is saved as `Property.annual_taxes`
+    (`raw_json["annual_taxes_source"]` "agent") before the re-value. A note item's "condition" (light / medium / heavy, + "condition_facts") is the
     agent's first-hand condition (2026-11-15, 18 Ellery Road: "roof 17 years old in great condition, kitchen a few
     years old"): kept in `Property.raw_json["agent_condition"]` and it wins over the listing's words and the age
     guesses in the live valuation (`rehab.estimate(agent=...)`) and every re-price (`assumptions_json

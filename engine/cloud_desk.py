@@ -892,7 +892,8 @@ def apply_note(blob: str, desk_key: str, *, now: datetime | None = None, smtp_fa
                     # kept on the lead (2026-11-15: Shannon Fields' cell next to her direct line)
                     stamp = gm.now_eastern(now).strftime("%Y-%m-%d")
                     lead.notes = f"{lead.notes or ''}\n{stamp}: {str(item['notes'])[:600]}".strip()[-4000:]
-                if item.get("sqft") or item.get("beds") or item.get("baths") or item.get("condition"):
+                if (item.get("sqft") or item.get("beds") or item.get("baths") or item.get("condition")
+                        or item.get("taxes")):
                     # Facts an agent gave us (2026-11-06: "2 beds, 2 full baths" by e-mail, the size on a call): most
                     # "agree to nothing" rows wait only on the living area. Saved on the property and the house is
                     # re-valued live, so the next script / reply can say a real number.
@@ -987,6 +988,14 @@ def save_facts(session: Any, lead: Any, item: dict[str, Any]) -> str:
         if not 300 <= sqft <= 15000:
             raise ValueError("sqft out of range")
         prop.sqft, prop.sqft_source = sqft, "agent"
+    taxes = float(str(item.get("taxes") or 0).replace(",", "").replace("$", "") or 0)
+    if taxes:
+        # the agent's annual tax figure (2026-11-16, 13 N 6th Ave: "Taxes are $12,000"): carry and the buyer's
+        # holding costs use it from now on
+        if not 500 <= taxes <= 100000:
+            raise ValueError("taxes out of range")
+        prop.annual_taxes = taxes
+        prop.raw_json = {**(prop.raw_json or {}), "annual_taxes_source": "agent"}
     if item.get("beds"):
         prop.beds = float(item["beds"])
     if item.get("baths"):
