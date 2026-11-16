@@ -642,3 +642,14 @@ def test_accepted_with_nothing_of_ours_in_writing_is_never_our_number(db, operat
     lead.offer_amount = 245300
     ok = rn.analyze(db, lead, "Great news, the seller accepted.")
     assert ok.headline.startswith("THEY ACCEPTED $245,300")
+
+
+def test_being_sold_for_this_price_is_the_listing_not_a_sale():
+    """2026-11-16, 373 Route 9: "still available ... it's being sold for this price currently" had read as SOLD."""
+    text = ("The house is still available\nThe seller has started the process - its being sold for this price currently "
+            "when he finishes the subdivision if he doesn't decide to build he will be selling the lots and house will "
+            "be torn down and price will reflect the cost for subdivision along with demo.")
+    intents = rn.parse_reply(text).intents
+    assert "AVAILABLE" in intents and "UNDER_CONTRACT" not in intents
+    assert "UNDER_CONTRACT" in rn.parse_reply("Sorry, it sold last week.").intents
+    assert "UNDER_CONTRACT" not in rn.parse_reply("It will be sold as is, still available.").intents

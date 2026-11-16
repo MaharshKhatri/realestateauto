@@ -1102,6 +1102,8 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     949 US Hwy) is a deal with someone else (under contract), and an "accepted" with no offer of ours in writing
     (`lead.offer_amount` empty) is never an acceptance of our number: the desk had headlined "THEY ACCEPTED $370,000"
     from an opening offer it never sent.
+    "Its being sold for this price currently" (2026-11-16, 373 Route 9: still available, the seller is subdividing) is the
+    listing, never SOLD: "being sold" / "be sold" don't count.
     "It is sold as is" is the condition, never SOLD (the desk had congratulated an agent on a contract that
     didn't exist); "the asking price is $549k" / "listing price is 525,000" / "asking is 395, make an offer" is
     the list price quoted back, not the seller's number (`_LIST_BEFORE`), unless "firm" / "net" follows.

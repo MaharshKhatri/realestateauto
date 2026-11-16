@@ -187,7 +187,7 @@ PHRASES: dict[str, list[str]] = {
                        r"has an accepted offer", r"\bpending\b", r"already sold",
                        # "it is sold as is" (2026-11-06, 228 Washington Ave) is the condition, not a sale: the desk
                        # had answered "congratulations on getting it under contract"
-                       r"\bsold\b(?![\s-]+(?:in\s+)?(?:as[\s-]*is|where[\s-]*is|strictly as))", r"no longer available",
+                       r"(?<!being )(?<!\bbe )\bsold\b(?![\s-]+(?:in\s+)?(?:as[\s-]*is|where[\s-]*is|strictly as))", r"no longer available",
                        r"went under contract", r"off the market", r"\bclosed\b", r"in contract", r"contract signed",
                        # New York (2026-11-15, 916 Park Ave: "contracts went out"): an accepted offer whose contract the
                        # seller's attorney has sent for signing; "contracts signed" / "out for signature" the same
