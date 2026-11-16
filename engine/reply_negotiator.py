@@ -488,6 +488,15 @@ def parse_reply(text: str) -> ParsedReply:
         out.intents.discard("UNDER_CONTRACT")
         out.intents.add("AVAILABLE")
         out.notes.append("back on the market: the contract is past")
+    # "It's not under contract - contracts are out" (2026-11-16, 86 W Clinton Ave): the contract was sent for signing
+    # but nobody has signed; the desk had congratulated the agent. Not signed = we can be the clean backup.
+    if "UNDER_CONTRACT" in out.intents and re.search(r"\b(?:not|isn'?t|is not)\s+(?:yet\s+)?under contract", low) and \
+            re.search(r"\bcontracts?\s+(?:went|are|is|have\s+gone|has\s+gone|were\s+sent|got\s+sent)\s+out\b|"
+                      r"\bout for (?:signature|signing)\b", low):
+        out.intents.discard("UNDER_CONTRACT")
+        out.intents.discard("AVAILABLE")
+        out.intents.add("BACKUP")
+        out.notes.append("contracts are out but not signed: a backup offer, never congratulations")
     if "UNDER_CONTRACT" in out.intents and "AVAILABLE" in out.intents and not re.search(r"not (yet )?under contract|no accepted",
                                                                                         low):
         out.intents.discard("AVAILABLE")                   # "no longer available" style replies
@@ -807,10 +816,13 @@ _WAIT = re.compile(
     r"(?:send (?:you |over )?(?:a |an |"
     r"my |our |the )?(?:response|answer|reply|update|decision|feedback|info(?:rmation)?)|respond|reply|get back (?:to|with) "
     r"you|circle back|follow up(?: with you)?|reach (?:back )?out|update you|let you know|be in touch|touch base|"
+    # "ill keep you posted :)" (2026-11-16, 123 St George Dr E)
+    r"keep you (?:posted|updated|informed|in the loop)|"
     # "My client is traveling so I will do my best to get in touch. Standby." (2026-11-15, 1102 4th Ave)
     r"get in touch(?: with (?:him|her|them|the sellers?|my client|the owners?))?|"
     r"have (?:an|a|more|the) (?:answer|info(?:rmation)?|update|decision|response))\b"
     r"|\bwill (?:get back to you|let you know|be in touch|respond|circle back|update you|send (?:you )?a response)\b"
+    r"|\b(?:i'?ll|ill|i will|will) keep you (?:posted|updated|informed|in the loop)\b"
     r"|\b(?:waiting|still waiting|wait|waiting back) (?:to hear|on|for|until i hear) (?:back )?(?:from )?(?:the |my |our )?"
     r"(?:seller|owner|client|family|estate|attorney|lawyer|bank|lender|heir)s?\b"
     r"|\b(?:let me|i need to|i have to|i'?ll have to|need to) (?:check|speak|talk|confer|touch base|run it by) "
@@ -913,6 +925,15 @@ def _live_deal(session: Session, lead: Lead) -> bool:
         return bool(dl.warm(session, lead.id) or dl.locked(session, lead_id=lead.id))
     except Exception:                       # noqa: BLE001 - no lock state: treat as no deal
         return False
+
+
+def _contract_status_discussed(session: Session, lead: Lead) -> bool:
+    """An earlier agent reply on this lead was already read as under contract or a backup position."""
+    if not lead.id:
+        return False
+    rows = session.scalars(select(Interaction.debrief_json).where(Interaction.lead_id == lead.id,
+                                                                 Interaction.outcome == REPLY_OUTCOME))
+    return any({"UNDER_CONTRACT", "BACKUP"} & set(((d or {}).get("intents")) or []) for d in rows)
 
 
 # Rule 4 (2026-11-16, 30 Tamarack St: "Seller can only take $485k with paying off the mtg"): a floor tied to the payoff.
@@ -1376,6 +1397,13 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
                      "If it falls out in review or inspection I'd appreciate the first call, and I can put an as-is "
                      "cash offer in writing the same day.",
                      "Thanks for letting me know."]
+        if _contract_status_discussed(session, lead):
+            # 2026-11-16 (86 W Clinton Ave): the contract status was already covered in this thread; a second
+            # "congratulations" (after the agent had corrected us) reads as a bot. Never twice.
+            an.headline = "CONTRACT STATUS ALREADY COVERED: NO CONGRATULATIONS"
+            sentences = ["Thanks for clarifying.",
+                         "If it doesn't end up signed, or the seller would like a clean backup, I can put an as-is cash "
+                         "offer in writing the same day."]
         an.reply_text, an.style = _compose(an.reply_subject, first, sentences, hc.footer_lines(op), op, hc.DETAILS)
         an.sms_text = f"Hi {first}, it's {me}. Understood on {st}; if it falls out of contract I'd love the first call." + sms_tail
         an.followup_at = _followup(now, int(ncfg.get("under_contract_days", 45)))

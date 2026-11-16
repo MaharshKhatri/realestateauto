@@ -420,3 +420,36 @@ def test_multiple_offers_after_the_net_question_never_asks_it_again(db, operator
     if "MULTIPLE OFFERS" not in an.headline:
         pytest.skip("fixture house is firm: the best-and-final branch applies")
     assert "STEP ASIDE" in an.headline and "net" not in an.reply_text and "$" not in an.reply_text
+
+
+def test_contracts_out_but_not_under_contract_is_a_backup_not_congratulations():
+    """86 W Clinton Ave (2026-11-16): "It's not under contract - contracts are out" had been answered "congratulations on
+    getting it under contract". Sent for signing but not signed = the clean backup."""
+    p = rn.parse_reply("It's not under contract - contracts are out")
+    assert "UNDER_CONTRACT" not in p.intents and "BACKUP" in p.intents
+    assert "UNDER_CONTRACT" in rn.parse_reply("Contracts went out yesterday").intents
+
+
+def test_ill_keep_you_posted_waits_quietly():
+    """123 St George Dr E (2026-11-16): "ill keep you posted :)" is a promise to update us, nothing to answer."""
+    assert rn.wait_promise("ill keep you posted :)\nAmy Schuler", NOW) is not None
+    assert rn.wait_promise("I'll keep you updated. What's your offer?", NOW) is None
+
+
+def test_no_second_congratulations_once_contract_status_was_covered(db, operator):
+    """86 W Clinton Ave (2026-11-16): after our under-contract / backup answer, a later under-contract read never
+    sends "congratulations on getting it under contract" again."""
+    from db.models import Interaction
+    lead = listed(db)
+    first = rn.analyze(db, lead, "Sorry, we went under contract last week.", now=NOW)
+    assert "congratulations" in first.reply_text
+    db.add(Interaction(lead_id=lead.id, channel="email_in", outcome=rn.REPLY_OUTCOME,
+                       debrief_json={"intents": ["UNDER_CONTRACT"]}))
+    db.flush()
+    again = rn.analyze(db, lead, "Sorry, we went under contract last week.", now=NOW)
+    assert "congratulations" not in again.reply_text.lower() and "backup" in again.reply_text
+
+
+def test_clientcare_is_a_brokerage_inbox():
+    from engine import deal_desk
+    assert deal_desk.OFFICE_MAILBOX.match("clientcare@realtyexecutives.com")

@@ -1742,6 +1742,11 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
      listing row (only a cut to 50-100% of the old ask) and notes it on the lead; PRICE_DROP is auto-send-eligible.
   4. **Mortgage-payoff floor** (`_PAYOFF_FLOOR`): "can only take $485k with paying off the mtg" / "bottom line" / "needs to
      net" above our reach (final < 92% of it) is a hard seller floor: the two-sentence polite close, not a facts question.
+- **Contract status, once** (2026-11-16, 86 W Clinton Ave: "It's not under contract - contracts are out" got "congratulations
+  on getting it under contract" right after the agent corrected us): "not under contract" next to "contracts are out" /
+  "out for signature" is BACKUP (sent for signing, nobody signed); and once an earlier agent reply on the lead was read as
+  under contract or backup (`_contract_status_discussed`), the negotiator never congratulates again ("Thanks for
+  clarifying ... a clean backup"). "I'll keep you posted" is an ack_wait (no e-mail); `clientcare@` is a brokerage inbox.
 - **Rent rolls are never prices** (2026-11-16, 13 N 6th Ave: "the superintendent ... pays $450 per\nmonth" read as "ACCEPT
   & LOCK UP NOW: $450,000"): the unit / label checks also read across a wrapped line, and an amount after a tenant /
   unit / super / rent word plus "pays" / "at" / ":" (`_RENT_CONTEXT`) is rent. Priced answers on a PA / NY house carry
