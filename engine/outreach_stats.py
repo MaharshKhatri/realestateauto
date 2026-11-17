@@ -105,6 +105,14 @@ def funnel(session: Session, now: datetime | None = None) -> dict[str, Any]:
         out["harvest_zips_planned"] = int(m.get("zips_planned") or 0)
         out["harvest_listings_seen"] = int(m.get("listings_seen") or 0)
         out["harvest_blocked"] = int(bool(m.get("provider_blocked")))
+        # why a harvest stopped short (2026-11-17: 0 of 125 ZIPs, 228 listings, 3.2 minutes): the run's status and its
+        # errors by exception name only (an error line may carry a street, so nothing else leaves the database)
+        out["harvest_status"] = str(harvest.status or "")
+        out["harvest_errors"] = int(harvest.error_count or len(harvest.errors or []))
+        kinds = Counter(k.group(1) for e in (harvest.errors or [])
+                        if (k := re.search(r"\b([A-Z][A-Za-z]*(?:Error|Exception|Timeout|Blocked))\b", str(e))))
+        if kinds:
+            out["harvest_error_kinds"] = " ".join(f"{k}={v}" for k, v in kinds.most_common(4))
     result: dict[str, Any] = dict(out)
     result.update(cold_24h=ao.sent_last_24h(session, now, cold_only=True), all_24h=ao.sent_last_24h(session, now),
                   sent_7d=int(sent7), replies_7d=int(replies7), bounces_7d=int(bounces7),
