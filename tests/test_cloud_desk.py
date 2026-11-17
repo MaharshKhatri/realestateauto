@@ -728,3 +728,16 @@ def test_the_revalue_task_runs_one_long_trickle_pass(db, monkeypatch, tmp_path):
     out = cd._work("revalue", approve_id=None, **kw)
     assert out["revalued"] == 120 and out["revalue_left"] == 651
     assert seen["budget_seconds"] == cd.REVALUE_MINUTES * 60 and seen["limit"] >= 500
+
+
+def test_every_task_desk_yml_offers_is_a_cli_choice():
+    """2026-11-17: task `revalue` was added to desk.yml and cloud_desk but not to manage.py's --task choices, so the run
+    died in argparse (exit 2). Every task the workflow's input names must be accepted by `manage.py cloud --task`."""
+    import re
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    desc = re.search(r'task:\s*\n\s*description:\s*"([^"]+)"', (root / ".github/workflows/desk.yml").read_text()).group(1)
+    offered = {m.split()[0] for m in desc.split("|")}
+    src = (root / "manage.py").read_text()
+    choices = set(re.findall(r'"([a-z-]+)"', re.search(r'cl\.add_argument\("--task".*?choices=\[([^\]]+)\]', src).group(1)))
+    assert offered - {"forget"} <= choices, offered - choices
