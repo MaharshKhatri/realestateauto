@@ -1015,6 +1015,9 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     chain from 7:41 AM;
   - cold call-sheet rows (T1 / T3 / T4) get their opener e-mail the same morning (the call follows it); only follow-up
     rows (T0 / T2) wait for their call (`gmail_autopilot.held_for_calls`);
+  - desk task `revalue` (2026-11-17) re-values every flagged listing live in one 35-minute pass, fixers first (771 were
+    waiting while the opener deck had 14 cards); the second cold slot skips the ~2.5-minute deck rebuild when the run's
+    first drip found no card (`drip_skip` no_cards / limit); the run log's `t` gives seconds per phase;
   - each daytime run re-values up to 3 listings flagged `comps_need_refresh` (fixers first, ≤ 40 s, 150 / day:
     `offer_math.trickle`) and 4 unvalued listings (`value_new_listings` cap 4, 1 minute), so supply grows all day;
   - the first cloud harvest (2026-11-04): 104 ZIPs, 10,252 listings seen in 41.6 minutes, not blocked; listed leads

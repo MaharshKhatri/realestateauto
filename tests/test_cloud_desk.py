@@ -713,3 +713,18 @@ def test_a_note_item_with_not_before_waits_for_its_time_and_skips_if_already_ans
     assert db.scalars(select(InboundReply).where(InboundReply.lead_id == b.id)).one().status == "needs_approval"
     assert (db.get(SwarmState, cd.SCHEDULE_KEY).value_json or {}).get("items") == []
     assert cd.run_scheduled(now=datetime(2026, 11, 17, 13, 10)) == {}
+
+
+def test_the_revalue_task_runs_one_long_trickle_pass(db, monkeypatch, tmp_path):
+    """Task `revalue` clears the flagged-comps backlog in one long pass (the daytime trickle does 3 a run)."""
+    from engine import offer_math
+    seen = {}
+
+    def fake(s, **kw):
+        seen.update(kw)
+        return {"trickle": 120, "trickle_left": 651}
+    monkeypatch.setattr(offer_math, "trickle", fake)
+    kw = dict(now=datetime(2026, 11, 17, 6, 30), smtp_factory=None, user=ME, pw="p", desk_key=KEY, root=tmp_path)
+    out = cd._work("revalue", approve_id=None, **kw)
+    assert out["revalued"] == 120 and out["revalue_left"] == 651
+    assert seen["budget_seconds"] == cd.REVALUE_MINUTES * 60 and seen["limit"] >= 500

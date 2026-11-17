@@ -60,6 +60,7 @@ STATE_DIR = ROOT / "data" / "cloud"
 VALUE_MORE = STATE_DIR / "value_more"
 VALUE_MORE_MIN_LEFT = 50
 DAY_VALUE_CAP, DAY_VALUE_MINUTES = 8, 2.0      # unvalued listings priced in every daytime run (was 4 in 1 minute)
+REVALUE_MINUTES = 35                          # task `revalue`: the flagged-comps backlog, live, fixers first
 FLAG = ROOT / "data" / "runtime_cloud.json"          # on the Mac: the desk now runs in the cloud
 SUBJECT_READY = "[njw-cloud] ready for the handoff"
 SUBJECT_BUNDLE = "[njw-bundle]"
@@ -1239,6 +1240,14 @@ def _work(task: str, *, approve_id: int | None, now: datetime | None, smtp_facto
             fu = firm_up_pass(s, int(cfg.get("firm_up_now", 45) if task == "firmup" else cfg.get("firm_up_daily", 30)),
                               budget_seconds=900 if task == "firmup" else 600, first=sheet)
         out.update(firm_up=int(fu.get("revalued") or 0), now_firm=int(fu.get("now_firm") or 0))
+    if task == "revalue":
+        # The backlog of listings whose comps are flagged for a live re-value (2026-11-17: 771 of them, mostly from the
+        # AI comp audit, while each daytime run re-values 3; the deck skips a flagged house, so the opener drip found
+        # only 14 cards). One long pass, fixers first, the provider's throttle and refusal cooldown as always.
+        from engine.offer_math import trickle
+        with session_scope() as s:
+            r = trickle(s, limit=1000, budget_seconds=REVALUE_MINUTES * 60, daily_cap=100_000)
+        out.update(revalued=int(r.get("trickle") or 0), revalue_left=int(r.get("trickle_left") or 0))
     mark("pre")
     if task == "run" and t.weekday() < 6 and 8 <= t.hour < 20:
         # Supply grows all day, not only at the 5:17 refresh: a few unvalued listings and listings flagged for a
@@ -1532,7 +1541,10 @@ def _work(task: str, *, approve_id: int | None, now: datetime | None, smtp_facto
         # pace and fair share decide: it sends only when the 4.5-6.5 minute gap since this run's first one has passed.
         try:
             if gm.in_send_hours(None):
-                d = gm.drip_openers(int(os.environ.get("DAILY_OPENERS", "30")), smtp_factory=smtp_factory)
+                # the deck takes ~2.5 minutes to build: not again when this run's first drip found no card or the
+                # day's openers are done (2026-11-17 timings: supply=128 inbox=163 slot2=153)
+                d = None if str(out.get("drip_skip") or "").startswith(("no_cards", "limit")) else \
+                    gm.drip_openers(int(os.environ.get("DAILY_OPENERS", "30")), smtp_factory=smtp_factory)
                 n = int((d or {}).get("openers") or 0)
                 if n:
                     out["openers"] = int(out.get("openers") or 0) + n
