@@ -1771,6 +1771,19 @@ def unanswered_today(session: Session, day: Any) -> set[int]:
                                           Interaction.outcome.in_(("NO_ANSWER", "LEFT_VM"))).distinct())}
 
 
+last_pick_stats: dict[str, int] = {}    # the last pick_cards(): deck size and locked cards (drip_skip detail)
+
+
+def _skip_code(reason: str) -> str:
+    """A skip reason as a short code for the public run log (no street, agent or number)."""
+    r = (reason or "").lower()
+    for code, words in (("noemail", "no e-mail"), ("preflight", "pre-flight hold"), ("shortsale", "short sale"),
+                        ("busy", "last 3 days"), ("callsheet", "call sheet"), ("flag", "pre-flight flag")):
+        if words in r:
+            return code
+    return "pre" if r.startswith("pre-flight") else "warn"
+
+
 def pick_cards(session: Session, limit: int, now: datetime | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Today's batch (in deck order: urgent listed foreclosures, due follow-ups, MLS fixers) and what was skipped."""
     from engine import autopilot
@@ -1788,8 +1801,11 @@ def pick_cards(session: Session, limit: int, now: datetime | None = None) -> tup
     # voicemail releases the e-mail nudge.
     calling = held_for_calls(session, now_eastern(now).date())
     from engine import deal_locks as dl
+    global last_pick_stats
+    last_pick_stats = {"deck": len(deck["cards"]), "locked": 0}
     for c in deck["cards"]:
         if c.get("lead_id") and (dl.human_only(session, lead_id=c["lead_id"]) or dl.dead_reason(session, c["lead_id"])):
+            last_pick_stats["locked"] += 1
             continue                               # human-only / dead deal: nothing automatic to this agent
         why = auto_sendable(c)
         item = {"lead_id": c["lead_id"], "address": c["address"], "kind": c["kind"], "touch": c["touch"],
@@ -2275,6 +2291,14 @@ def drip_openers(limit: int, *, now: datetime | None = None, smtp_factory: Any =
                           else "no_cards" if not picked
                           else "no_opener_card" if opener_ok
                           else "pace" if not cold_guard.on_pace(sent_today, limit, t) else "clock")
+        if last_drip_skip in ("no_cards", "no_opener_card"):
+            # counts only: the deck's size, cards locked (warm / human-only / dead) and the skip reasons by code
+            codes: dict[str, int] = {}
+            for x in _skipped:
+                k = _skip_code(x.get("reason", ""))
+                codes[k] = codes.get(k, 0) + 1
+            last_drip_skip += f" deck={last_pick_stats.get('deck', 0)} locked={last_pick_stats.get('locked', 0)} " + \
+                " ".join(f"{k}={v}" for k, v in sorted(codes.items()))
         return None
     with _campaign_lock:
         if campaign.running:
