@@ -257,6 +257,37 @@ def _other_contract(session: Session, lead: Any) -> bool:
     return "UNDER_CONTRACT" in intents and "BACKUP" not in intents
 
 
+def _closed_deal(session: Session, lead: Any) -> bool:
+    """The door is shut: a dead / hard-passed lead, or the listing agent's newest reply is a plain no (REJECT, e.g.
+    "considerably higher offers have been rejected") that no backup / counter keeps alive. Never pitched to a partner
+    (operator 2026-11-17: 21 Channel Rd went to a Westchester partner after its seller had turned us down)."""
+    from db.models import InboundReply
+    from engine import deal_locks as dl
+    if dl.dead_reason(session, lead.id):
+        return True
+    rep = session.scalar(select(InboundReply).where(InboundReply.lead_id == lead.id,
+                                                    InboundReply.status.notin_(("bounce", "auto_reply")))
+                         .order_by(InboundReply.created_at.desc()).limit(1))
+    intents = set((rep.intents_json or []) if rep is not None else [])
+    return "REJECT" in intents and not intents & {"BACKUP", "COUNTER", "ACCEPT"}
+
+
+def _target_state(session: Session, counties: list[str]) -> str | None:
+    """The state (NJ / PA / NY) the partner's own counties sit in, from our parcels there; None when unknown."""
+    if not counties:
+        return None
+    from sqlalchemy import func
+
+    from core.states import property_state
+    from db.models import Property
+    seen: dict[str, int] = {}
+    for c in counties:
+        for prop in session.scalars(select(Property).where(func.lower(Property.county) == c.lower()).limit(5)):
+            st = property_state(prop)
+            seen[st] = seen.get(st, 0) + 1
+    return max(seen, key=seen.get) if seen else None
+
+
 def _offer_sent(session: Session, lead: Any) -> bool:
     from db.models import Interaction
     return bool(session.scalar(select(Interaction.id).where(Interaction.lead_id == lead.id,
@@ -281,7 +312,8 @@ def _top_comps(session: Session, v: Any, n: int = 3) -> list[str]:
 
 def warm_deals(session: Session, target: FirmTarget, limit: int = 3, now: datetime | None = None) -> list[Any]:
     """Our live offers a partner may hear about after the agreement: their county first, then the rest (newest
-    contact first); never under contract with someone else, no-assignment, a direct buyer other than them, a
+    contact first) in the partner's own state only; never closed (a no / polite close / hard pass), under contract with
+    someone else, no-assignment, a direct buyer other than them, a
     non-assignable state, a suppressed address, or a house without the numbers."""
     from core.states import assignable, property_state
     from engine import deal_locks as dl
@@ -291,6 +323,7 @@ def warm_deals(session: Session, target: FirmTarget, limit: int = 3, now: dateti
     ref = now or utcnow()
     who = {pb.brokerage_key(x) for x in (target.org, target.name) if x}
     counties = _target_counties(session, target)
+    state = _target_state(session, counties)
     deals = []
     for lead in s1.live_offers(session, ref, days=21):
         p = lead.property
@@ -298,6 +331,10 @@ def warm_deals(session: Session, target: FirmTarget, limit: int = 3, now: dateti
             continue
         if _other_contract(session, lead) or dl.no_assignment(session, lead.id) or not assignable(property_state(p)):
             continue
+        if _closed_deal(session, lead):
+            continue                                  # a no, a polite close or a hard pass: never pitched again
+        if state and property_state(p) != state:
+            continue                                  # an NY partner hears about NY houses, an NJ partner about NJ
         buyer = dl.direct_buyer(session, lead.id)
         if buyer and pb.brokerage_key(buyer) not in who:
             continue

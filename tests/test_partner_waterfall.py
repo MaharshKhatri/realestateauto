@@ -261,3 +261,32 @@ def test_an_agreement_recorded_by_note_can_send_the_memo(live, memo_on):
     assert fo.nda_signed(db.get(FirmTarget, t.id))
     memo = db.query(FirmOutbox).filter(FirmOutbox.key == "memo:<their@yes>").one()
     assert memo.status == "queued" and memo.in_reply_to == "<their@yes>" and "Your buyer basis" in memo.body
+
+
+def test_a_closed_deal_and_another_states_house_are_never_in_the_memo(live, memo_on):
+    """2026-11-17: a Westchester partner's memo carried two Ocean County houses, one whose seller had already turned
+    us down. A plain no (REJECT) / dead / hard-passed lead is never pitched, and the memo stays in the partner's state."""
+    from db.models import InboundReply
+    db = live
+    _world(db)
+    ld = _our_offer(db)
+    t, row = _partner(db)
+    db.commit()
+    assert [d.id for d in fo.warm_deals(db, db.get(FirmTarget, t.id), 3, SAT)] == [ld.id]
+    # the seller's agent says no: the house drops out
+    db.add(InboundReply(message_id="<no@seller>", lead_id=ld.id, from_email="agent@brokerage.example", status="dismissed",
+                        intents_json=["REJECT"], created_at=SAT - timedelta(hours=2)))
+    db.commit()
+    assert fo.warm_deals(db, db.get(FirmTarget, t.id), 3, SAT) == []
+    # a counter keeps it alive
+    rep = db.query(InboundReply).filter(InboundReply.message_id == "<no@seller>").one()
+    rep.intents_json = ["REJECT", "COUNTER"]
+    db.commit()
+    assert [d.id for d in fo.warm_deals(db, db.get(FirmTarget, t.id), 3, SAT)] == [ld.id]
+    # a partner whose own counties are in New York hears about no New Jersey house
+    monkey_state = fo._target_state
+    try:
+        fo._target_state = lambda session, counties: "NY"
+        assert fo.warm_deals(db, db.get(FirmTarget, t.id), 3, SAT) == []
+    finally:
+        fo._target_state = monkey_state

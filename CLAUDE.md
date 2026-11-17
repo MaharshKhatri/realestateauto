@@ -1832,7 +1832,9 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   1-3 live offers in their county (s1 live offers; not under contract with someone else, not no-assignment / PA, no
   direct_buyer for someone else, `address_ok`) with specs, a truthful status ("my written offer of $X is with the listing
   agent" only with an OFFER_SENT_TO_AGENT), contract + $10,000 = buyer basis, rehab, carry / money / closing, all-in, "ARV
-  estimate", resale net, profit and %, top 3 comps, and "none is under contract yet; once one is and attorney review ends,
+  estimate", resale net, profit and %, top 3 comps, only deals in the partner's own state and never a closed one (a plain no
+  / polite close / hard pass / dead lead: `firm_outbox._closed_deal`; 2026-11-17 a Westchester partner got an Ocean County
+  house whose seller had turned us down), and "none is under contract yet; once one is and attorney review ends,
   I'd assign the contract to you at the buyer basis". No warm deal = nothing automatic (never "I don't have one under
   contract today"). `off_market_only` buyers (a firm_target note item, or a reply like "if it's listed I'm not
   interested") get no partner note about a listed house (`pb.pick(off_market=False)`). `tests/test_partner_waterfall.py`.
