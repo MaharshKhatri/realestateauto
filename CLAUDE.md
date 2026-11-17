@@ -1834,7 +1834,10 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   agent" only with an OFFER_SENT_TO_AGENT), contract + $10,000 = buyer basis, rehab, carry / money / closing, all-in, "ARV
   estimate", resale net, profit and %, top 3 comps, only deals in the partner's own state and never a closed one (a plain no
   / polite close / hard pass / dead lead: `firm_outbox._closed_deal`; 2026-11-17 a Westchester partner got an Ocean County
-  house whose seller had turned us down), and "none is under contract yet; once one is and attorney review ends,
+  house whose seller had turned us down),
+  and never a deal we stepped back from (`firm_outbox._stepped_back`: our answered text says "step back for now" / "can't get
+  to $" / "don't reach $", or the seller's stated number is above the buyer basis shown, unless the agent came back with a
+  lower counter; 2026-11-17 52-54 Lakeview Ave and 54 N 4th St, the latter in attorney review since Nov 9), and "none is under contract yet; once one is and attorney review ends,
   I'd assign the contract to you at the buyer basis". No warm deal = nothing automatic (never "I don't have one under
   contract today"). `off_market_only` buyers (a firm_target note item, or a reply like "if it's listed I'm not
   interested") get no partner note about a listed house (`pb.pick(off_market=False)`). `tests/test_partner_waterfall.py`.

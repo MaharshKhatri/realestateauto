@@ -272,6 +272,33 @@ def _closed_deal(session: Session, lead: Any) -> bool:
     return "REJECT" in intents and not intents & {"BACKUP", "COUNTER", "ACCEPT"}
 
 
+STEP_BACK = re.compile(r"step back for now|can'?t get to \$|(?:do|does)(?: not|n'?t) reach \$|more than (?:i|the house) can pay",
+                       re.I)
+
+
+def _stepped_back(session: Session, lead: Any, basis: float | None = None) -> bool:
+    """We already told the agent the number doesn't work ("step back for now", "can't get to $", "don't reach $") and
+    the seller hasn't come down since: their newest stated number is not lower than the one we turned down, and not
+    within the buyer basis a partner would be shown (operator 2026-11-17: 52-54 Lakeview Ave and 54 N 4th St went to a
+    Passaic partner after their sellers held at $529,900 / $380,000)."""
+    from db.models import InboundReply
+    rows = session.scalars(select(InboundReply).where(
+        InboundReply.lead_id == lead.id, InboundReply.status.notin_(("bounce", "auto_reply")))
+        .order_by(InboundReply.created_at)).all()
+    declined = None
+    for i, r in enumerate(rows):
+        text = str((r.analysis_json or {}).get("reply_text") or "")
+        if STEP_BACK.search(text) and r.status in ("sent", "approved", "auto_sent", "dismissed", "answered"):
+            declined = i
+    if declined is not None:
+        turned = rows[declined].counter_amount
+        lower = [x for x in rows[declined + 1:] if x.counter_amount and turned and x.counter_amount < turned]
+        if not lower:
+            return True
+    their = float(lead.last_counter_amount or 0)
+    return bool(basis and their and their > basis)
+
+
 def _target_state(session: Session, counties: list[str]) -> str | None:
     """The state (NJ / PA / NY) the partner's own counties sit in, from our parcels there; None when unknown."""
     if not counties:
@@ -341,6 +368,8 @@ def warm_deals(session: Session, target: FirmTarget, limit: int = 3, now: dateti
         econ = pb.deal_economics(lead)
         if not address_ok(session, p) or econ is None or econ["profit"] <= 0:
             continue                                  # no address we may name, or no profit to show: not offered
+        if _stepped_back(session, lead, econ["basis"]):
+            continue                                  # we stepped back and the seller still holds above our number
         deals.append(lead)
     local = {c.lower() for c in counties}
     deals.sort(key=lambda ld: (pb._county(ld.property.county).lower() not in local if local else False,

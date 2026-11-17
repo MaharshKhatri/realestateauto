@@ -290,3 +290,33 @@ def test_a_closed_deal_and_another_states_house_are_never_in_the_memo(live, memo
         assert fo.warm_deals(db, db.get(FirmTarget, t.id), 3, SAT) == []
     finally:
         fo._target_state = monkey_state
+
+
+def test_a_deal_we_stepped_back_from_is_not_pitched_unless_the_seller_came_down(live, memo_on):
+    """2026-11-17: 52-54 Lakeview Ave / 54 N 4th St ("I'll step back for now", "I can't get to $380,000") went to a
+    Passaic partner. Excluded until the agent comes back with a lower counter, or while their number sits above the
+    buyer basis we would show."""
+    from db.models import InboundReply
+    db = live
+    _world(db)
+    ld = _our_offer(db)
+    t, row = _partner(db)
+    db.add(InboundReply(message_id="<held@seller>", lead_id=ld.id, from_email="agent@brokerage.example",
+                        status="dismissed", intents_json=["COUNTER"], counter_amount=535000,
+                        analysis_json={"reply_text": "Thanks for the number. $535,000 is more than the house works "
+                                                     "for me as-is, so I'll step back for now."},
+                        created_at=SAT - timedelta(hours=3)))
+    db.commit()
+    tt = db.get(FirmTarget, t.id)
+    assert fo.warm_deals(db, tt, 3, SAT) == []                              # we stepped back, nothing changed
+    db.add(InboundReply(message_id="<lower@seller>", lead_id=ld.id, from_email="agent@brokerage.example",
+                        status="dismissed", intents_json=["COUNTER"], counter_amount=500000,
+                        created_at=SAT - timedelta(hours=1)))
+    db.commit()
+    assert [d.id for d in fo.warm_deals(db, tt, 3, SAT)] == [ld.id]         # the seller came down
+    ld.last_counter_amount = 600000                                        # above the $485,900 basis we would show
+    db.commit()
+    assert fo.warm_deals(db, tt, 3, SAT) == []
+    ld.last_counter_amount = 480000
+    db.commit()
+    assert [d.id for d in fo.warm_deals(db, tt, 3, SAT)] == [ld.id]
