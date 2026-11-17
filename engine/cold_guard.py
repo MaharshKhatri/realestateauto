@@ -354,12 +354,19 @@ def yield_to_notes(session: Session, now: datetime | None, *, opener_share: floa
                    notes_waiting: bool, retry_minutes: float = 30, priority: bool = False) -> bool:
     """The listing-agent drip gives this run's cold slot to a waiting partner / buyer note when the notes are further
     behind their daily cap than the openers are behind theirs, or always for a proof-of-funds partner note
-    (`priority`, 2026-11-17) (2026-11-15: the drip ran first in every desk run and the
+    (`priority`, 2026-11-17: every other slot) (2026-11-15: the drip ran first in every desk run and the
     30 partner notes got no slot all day). A slot it gave up that no note used means the notes can't go right now
     (Sunday buyer notes, a held target): the drip doesn't give up another for `retry_minutes`."""
     if not notes_waiting or (note_share >= opener_share and not priority):
         return False
     st = _state(session, CLOCK_KEY)
+    if priority and note_share >= opener_share:
+        # a proof-of-funds note takes every OTHER slot, never all of them (2026-11-17: ten queued POF notes took every
+        # cold slot from 8 AM and no listing-agent opener went for 2.5 hours): when the last cold e-mail was a note,
+        # this slot is the opener's
+        ln, lo = st.get("last_note") or "", st.get("last_opener") or ""
+        if ln and ln >= lo:
+            return False
     y, used = st.get("yielded"), st.get("last_note")
     try:
         if y and (not used or used < y) and _utc(now) - datetime.fromisoformat(y) < timedelta(minutes=retry_minutes):

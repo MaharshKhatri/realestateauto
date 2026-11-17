@@ -1774,7 +1774,10 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   since / county) and queues one blast to the county's top `pof_limit` (10) money partners at once (key `pof-<lead>`,
   county + product + band only), outside `max_per_day` and the county gap (`pof_max_per_day` 4), even for a house the
   auto trigger had already decided. Those notes sort first among queued cold mail (`firm_outbox.send_due`) and take the
-  drip's next cold slot (`firm_outbox.pof_note_waiting` -> `cold_guard.yield_to_notes(priority=True)`). Never a claim
+  drip's next cold slot (`firm_outbox.pof_note_waiting` -> `cold_guard.yield_to_notes(priority=True)`), every other
+  slot only (when the last cold e-mail was a note, the slot is the opener's: 2026-11-17, ten POF notes had taken every
+  slot from 8 AM and no opener went for 2.5 hours). A drip run that sends nothing logs why (`drip_skip`: limit /
+  yield_note / no_room / no_cards / no_opener_card / pace / clock / paused / off_hours). Never a claim
   of proof of funds we don't have (CFA).
 - **Two-way cross-audit** (operator 2026-11-17): the operator drafts prompts in a strategist chat; before acting, every
   status, reply, number and claim in a pasted prompt is checked against the live Gmail threads and the desk's numbers

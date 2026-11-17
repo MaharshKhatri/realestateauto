@@ -260,3 +260,14 @@ def test_drip_skip_reason_after_hours():
     """A drip that sends nothing says why (run log `drip_skip`)."""
     assert gm.drip_openers(80, now=datetime(2026, 11, 14, 21, 0, tzinfo=TZ)) is None
     assert gm.last_drip_skip == "off_hours"
+
+
+def test_pof_priority_notes_alternate_with_openers(db):
+    """POF partner notes jump the share rule but take every other cold slot, never all of them."""
+    now = datetime(2026, 11, 17, 10, 0, tzinfo=TZ)
+    kw = dict(opener_share=0.0, note_share=0.1, notes_waiting=True, priority=True)
+    assert cold_guard.yield_to_notes(db, now, **kw)                       # no note yet: the POF note goes first
+    cold_guard.note_cold_send(db, now + timedelta(minutes=1), who="note")
+    assert not cold_guard.yield_to_notes(db, now + timedelta(minutes=7), **kw)    # last was a note: the opener's turn
+    cold_guard.note_cold_send(db, now + timedelta(minutes=8), who="opener")
+    assert cold_guard.yield_to_notes(db, now + timedelta(minutes=14), **kw)       # then the note again
