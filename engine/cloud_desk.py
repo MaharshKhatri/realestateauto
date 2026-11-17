@@ -862,6 +862,15 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
                         raise ValueError("no firm target with that e-mail")
                     t.data_json = {**(t.data_json or {}), "nda_signed": 1, "nda_via": str(item.get("via") or "note"),
                                    "nda_at": (now or datetime.now()).isoformat(timespec="minutes")}
+                    if item.get("memo"):
+                        # {"memo": true}: the waterfall memo goes in their thread now, as it does when the agreement
+                        # is read from their own e-mail (answering their newest reply)
+                        from db.models import FirmReply
+                        last = s.scalar(_select(FirmReply).where(FirmReply.target_id == t.id)
+                                        .order_by(FirmReply.id.desc()).limit(1))
+                        if last is not None and fo.cfg().get("waterfall_memo") and \
+                                fo.queue_memo(s, t, last.message_id, last.from_email or t.email, last.subject or "", now):
+                            last.status = "memo_sent"
                 else:
                     pi = dict(item["partner_info"])
                     fo.save_partner_info(s, str(pi.get("key") or ""), pi)

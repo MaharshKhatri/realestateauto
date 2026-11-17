@@ -1327,7 +1327,9 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     `town` / `summary` (stored per blast key in swarm_state `partner_blasts`; `auto_spec` writes one; a note item
     `{"partner_info": {"key", "town", "summary"}}` sets it) and "Reply \"I agree not to contact the listing agent or
     seller directly without Maharsh\" or give me a quick call ... and I'll send the exact addresses and agent threads".
-    That sentence in a reply (`_AGREE`) marks `nda_signed`; after a call, `{"nda_signed": "<e-mail>", "via": "call"}`.
+    That sentence in a reply (`_AGREE`, which also reads the same promise in the partner's own words: "I will not contact either
+    party and work with you", "we won't go around you"; 2026-11-17 Yara) marks `nda_signed`; after a call, `{"nda_signed":
+    "<e-mail>", "via": "call"}` (+ `"memo": true` queues the waterfall memo in their thread, `firm_outbox.queue_memo`).
     Then the addresses may go (a warm action for Claude / the operator). The 1-page JV / non-circumvention term sheet
     (flat fee at closing or a profit split) lives in `deals/partners/` (git-ignored).
   - **Deal locks** (operator 2026-11-14, `engine/deal_locks.py`, after 1534 Asbury Ave's "Not interested ... client not

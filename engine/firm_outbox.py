@@ -141,7 +141,13 @@ NC_ASK = ("Reply \"I agree not to contact the listing agent or seller directly w
 NC_ASK_EMAIL = ("Reply \"I agree not to contact the listing agent or seller directly without Maharsh\" and I'll send the "
                 "exact addresses and numbers right over by email.")
 _AGREE = re.compile(r"\b(i|we)\s+(?:hereby\s+)?agree\b[^.?!]{0,80}\b(not|never|won'?t)\b[^.?!]{0,40}\b(contact|go around|"
-                    r"circumvent|reach out|approach)", re.I)
+                    r"circumvent|reach out|approach)"
+                    # 2026-11-17 (Yara): "I will not contact either party and work with you" is the same promise
+                    r"|\b(i|we)\s+(?:will\s+not|won'?t|will\s+never|shall\s+not|promise\s+not\s+to)\s+(?:directly\s+)?"
+                    r"(?:contact|go around|circumvent|reach out to|approach)\s+(?:either\s+(?:party|of them)|both|the\s+"
+                    r"(?:listing\s+agent|agent|seller|owner|sellers)|them)\b"
+                    r"|\b(i|we)\s+(?:will\s+not|won'?t|will\s+never|shall\s+not)\s+(?:go around|circumvent|cut out)\s+"
+                    r"(?:you|maharsh)\b", re.I)
 
 
 class AddressBlocked(ValueError):
@@ -323,6 +329,22 @@ def _specs(p: Any, ask: float | None) -> str:
     if ask:
         bits.append(f"asking {_money(ask)}")
     return ", ".join(bits)
+
+
+def queue_memo(session: Session, t: FirmTarget, message_id: str, to: str, subject: str,
+               now: datetime | None = None) -> bool:
+    """Queue the waterfall memo in the partner's thread (once per message), True when it was queued."""
+    memo = waterfall_memo(session, t, now=_now(now))
+    if not memo:
+        return False
+    subj = re.sub(r"(?i)^\s*(re|fwd?):\s*", "", subject or "").strip()
+    sent = enqueue(session, Outbound(stream=t.stream or "s1", key=f"memo:{message_id}"[:200], to=to,
+                                     subject=f"Re: {subj}"[:250], body=memo, priority=PRIORITY_REPLY, kind="reply",
+                                     target_id=t.id, in_reply_to=message_id, commercial=False), now)
+    if sent is None or sent.status != "queued":
+        return False
+    t.data_json = {**(t.data_json or {}), "memo_sent": _now(now).isoformat(timespec="minutes")}
+    return True
 
 
 def waterfall_memo(session: Session, target: FirmTarget, limit: int = 3, now: datetime | None = None) -> str | None:
@@ -1088,16 +1110,8 @@ def handle_reply(session: Session, mail: Any, target_id: int, now: datetime | No
                 # operator 2026-11-17 (a human had answered an agreement with "I don't have one under contract
                 # today"): the agreement gets the Investor Profit Waterfall Memo on our warm deals in their county at
                 # once, in their thread; no warm deal = nothing automatic, the reply waits for a person
-                memo = waterfall_memo(session, t, now=_now(now))
-                if memo:
-                    subj = re.sub(r"(?i)^\s*(re|fwd?):\s*", "", getattr(mail, "subject", "") or "").strip()
-                    sent = enqueue(session, Outbound(stream=t.stream or "s1", key=f"memo:{mail.message_id}"[:200],
-                                                     to=mail.from_email, subject=f"Re: {subj}"[:250], body=memo,
-                                                     priority=PRIORITY_REPLY, kind="reply", target_id=t.id,
-                                                     in_reply_to=mail.message_id, commercial=False), now)
-                    if sent is not None and sent.status == "queued":
-                        row.status = "memo_sent"
-                        t.data_json = {**(t.data_json or {}), "memo_sent": _now(now).isoformat(timespec="minutes")}
+                if queue_memo(session, t, mail.message_id, mail.from_email, getattr(mail, "subject", "") or "", now):
+                    row.status = "memo_sent"
         elif intent in ("interested", "question") and not nda_signed(t) and \
                 not (t.data_json or {}).get("nc_ask_sent") and getattr(mail, "from_email", None) and \
                 session.scalar(select(FirmOutbox.id).where(FirmOutbox.target_id == t.id,

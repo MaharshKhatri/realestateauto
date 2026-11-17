@@ -221,3 +221,43 @@ def test_a_plain_reply_is_not_off_market_only():
     for text in ("Is it listed?", "Yes, interested if it's still on the market", "What's the list price?"):
         assert fo.classify(text) != "off_market_only"
     assert FirmReply  # imported for the module's own fixtures
+
+
+def test_i_will_not_contact_either_party_is_the_agreement_too(live, memo_on):
+    """2026-11-17, Yara: "I will not contact either party and work with you" is the non-circumvention in her own words,
+    so it unlocks the memo like the exact sentence does; "I will not contact you again" is not."""
+    db = live
+    _world(db)
+    ld = _our_offer(db)
+    db.add(Interaction(lead_id=ld.id, channel="email", outcome="OFFER_SENT_TO_AGENT", occurred_at=SAT - timedelta(days=2)))
+    t, row = _partner(db)
+    db.commit()
+    mail = SimpleNamespace(message_id="<own@words>", subject="Re: " + row.subject, from_email=t.email,
+                           text="I will not contact either party and work with you\nHow are you getting paid?",
+                           in_reply_to=row.message_id, references=[row.message_id], received=SAT)
+    r = fo.handle_reply(db, mail, t.id, SAT)
+    db.commit()
+    assert fo.nda_signed(db.get(FirmTarget, t.id)) and r.status == "memo_sent"
+    assert not fo._AGREE.search("I will not contact you again") and fo._AGREE.search("we won't go around you")
+
+
+def test_an_agreement_recorded_by_note_can_send_the_memo(live, memo_on):
+    """{"nda_signed": e-mail, "via": "email", "memo": true}: an agreement the reader missed is recorded from the chat and
+    the waterfall memo goes in their thread, answering their newest reply."""
+    from engine import cloud_desk as cd
+    db = live
+    _world(db)
+    ld = _our_offer(db)
+    db.add(Interaction(lead_id=ld.id, channel="email", outcome="OFFER_SENT_TO_AGENT", occurred_at=SAT - timedelta(days=2)))
+    t, row = _partner(db)
+    db.add(FirmReply(message_id="<their@yes>", target_id=t.id, stream="s1", from_email=t.email,
+                     subject="Re: " + row.subject, received_at=SAT, body_text="ok", intent="interested",
+                     status="answered"))
+    db.commit()
+    key = "k" * 32
+    note = cd.seal_note([{"nda_signed": t.email, "via": "email", "memo": True}], cd.public_hex(key))
+    assert cd.apply_note(note, key, now=SAT)["note_done"] == 1
+    db.expire_all()
+    assert fo.nda_signed(db.get(FirmTarget, t.id))
+    memo = db.query(FirmOutbox).filter(FirmOutbox.key == "memo:<their@yes>").one()
+    assert memo.status == "queued" and memo.in_reply_to == "<their@yes>" and "Your buyer basis" in memo.body
