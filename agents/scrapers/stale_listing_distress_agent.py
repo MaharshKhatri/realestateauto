@@ -24,6 +24,10 @@ Run standalone: python -m agents.scrapers.stale_listing_distress_agent [--zip 07
 """
 from __future__ import annotations
 
+import time as _time
+
+from sqlalchemy.exc import OperationalError
+
 import argparse
 import logging
 import re
@@ -318,6 +322,9 @@ def missed_cutoff(state: SwarmState, zip_code: str, harvests: int) -> datetime |
     return datetime.fromisoformat(stamps[-harvests])
 
 
+LOCK_WAIT_SECONDS = 20     # after a database-busy ZIP (the other writer finishes its transaction)
+
+
 class StaleListingDistressAgent(BaseAgent):
     name = "stale_listings"
     description = "Active listings with 60+ DOM, price cuts, or distress language in the harvest ZIPs."
@@ -386,34 +393,47 @@ class StaleListingDistressAgent(BaseAgent):
             except Exception as exc:  # noqa: BLE001
                 ctx.error(f"{zip_code}: {type(exc).__name__}: {exc}")
                 continue
-            ctx.bump("listings_seen", len(rows))
-            flagged = 0
-            ctx.checkpoint()
-            for row in rows:
-                ok, kws = qualifies(row, min_dom, max_price)
-                self._store_listing(ctx, row, kws)
-                status = (row.get("status") or "").lower()
-                if status in OFF_MARKET:
-                    self._retire(ctx, _ref(row), f"listing is {status}", status)
-                if not ok:
-                    continue
-                flagged += 1
-                try:
-                    self._store_lead(ctx, gis, row, kws, min_dom)
-                    ctx.checkpoint()
-                except Exception as exc:  # noqa: BLE001
-                    ctx.session.rollback()
-                    ctx.error(f"{row.get('address')} {zip_code}: {type(exc).__name__}: {exc}")
-            if rows:
-                # An empty answer is no proof that every listing left the market: only a harvest that returned
-                # listings counts toward "not seen in the last N harvests".
-                history = _history(ctx.session)
-                record_harvest(history, zip_code, started)
-                harvested.append(zip_code)
-                self._sweep(ctx, zip_code, missed_cutoff(history, zip_code, missed), missed)
-            done_zips.add(zip_code)
-            ctx.metrics.setdefault("flagged_by_zip", {})[zip_code] = flagged
-            ctx.checkpoint()
+            try:
+                ctx.bump("listings_seen", len(rows))
+                flagged = 0
+                ctx.checkpoint()
+                for row in rows:
+                    ok, kws = qualifies(row, min_dom, max_price)
+                    self._store_listing(ctx, row, kws)
+                    status = (row.get("status") or "").lower()
+                    if status in OFF_MARKET:
+                        self._retire(ctx, _ref(row), f"listing is {status}", status)
+                    if not ok:
+                        continue
+                    flagged += 1
+                    try:
+                        self._store_lead(ctx, gis, row, kws, min_dom)
+                        ctx.checkpoint()
+                    except Exception as exc:  # noqa: BLE001
+                        ctx.session.rollback()
+                        ctx.error(f"{row.get('address')} {zip_code}: {type(exc).__name__}: {exc}")
+                if rows:
+                    # An empty answer is no proof that every listing left the market: only a harvest that returned
+                    # listings counts toward "not seen in the last N harvests".
+                    history = _history(ctx.session)
+                    record_harvest(history, zip_code, started)
+                    harvested.append(zip_code)
+                    self._sweep(ctx, zip_code, missed_cutoff(history, zip_code, missed), missed)
+                done_zips.add(zip_code)
+                ctx.metrics.setdefault("flagged_by_zip", {})[zip_code] = flagged
+                ctx.metrics["zips_harvested"] = len(harvested)    # kept current: a later crash keeps the count
+                ctx.checkpoint()
+            except OperationalError as exc:
+                # 2026-11-17: the morning harvest died 3 minutes in on one "database is locked" (run-all writes from
+                # parallel threads into one SQLite file), so 0 of 125 ZIPs counted. One busy ZIP is now skipped, not
+                # the whole harvest: its work is rolled back, the run waits, and the next ZIP goes on.
+                ctx.session.rollback()
+                if harvested and harvested[-1] == zip_code:
+                    harvested.pop()
+                ctx.error(f"{zip_code}: OperationalError (database busy): ZIP skipped this run")
+                ctx.bump("zips_db_busy")
+                _time.sleep(LOCK_WAIT_SECONDS)
+                continue
         if plan:
             full = 0
             for gname, _gstate, gzips in plan:

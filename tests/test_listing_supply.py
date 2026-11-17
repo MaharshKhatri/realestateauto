@@ -433,3 +433,25 @@ def test_the_nightly_schedule_gives_value_new_listings_its_long_budget(monkeypat
     orchestrator.daemon()
     assert jobs["value_new_listings"]["kwargs"] == {"max_minutes": 120}
     assert jobs["stale_listings"]["kwargs"] == {} and jobs["underwriter"]["args"] == ["underwriter"]
+
+
+def test_a_database_busy_zip_is_skipped_and_the_harvest_goes_on(db, provider, monkeypatch):
+    """2026-11-17: one "database is locked" 3 minutes into the morning harvest killed the whole agent (0 of 125 ZIPs
+    counted). A busy ZIP is now rolled back and skipped; the next ZIP is harvested and counted."""
+    from sqlalchemy.exc import OperationalError
+    monkeypatch.setattr(sl, "LOCK_WAIT_SECONDS", 0)
+    provider.pages = {"07106": [row("L101")], "07107": [row("L201", "07107")], "07108": [row("L301", "07108")]}
+    real = sl.StaleListingDistressAgent._store_listing
+    tripped = []
+
+    def flaky(self, ctx, r, kws):
+        if r.get("zip") == "07107" and not tripped:
+            tripped.append(1)
+            raise OperationalError("UPDATE listings", {}, Exception("database is locked"))
+        return real(self, ctx, r, kws)
+    monkeypatch.setattr(sl.StaleListingDistressAgent, "_store_listing", flaky)
+    run = run_harvest(["07106", "07107", "07108"])
+    assert provider.calls == ["07106", "07107", "07108"]
+    assert run.metrics_json["zips_harvested"] == 2 and run.metrics_json["zips_db_busy"] == 1
+    assert run.status == "partial" and any("database busy" in e for e in run.errors)
+    assert stale_signal(db, "L101").active and stale_signal(db, "L301").active

@@ -1178,6 +1178,10 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     `max_list_price: 900000`); `DEFAULT_ZIPS` in the agent is only the fallback. Towns in swarm_state.auto_expansion
     add the ZIPs our own parcels show there (≥ 5 parcels and ≥ 10% of the town, ≤ 4 per town); a town with no parcels
     yet is noted, never guessed.
+  - **A busy database** (2026-11-17: one SQLite "database is locked" from run-all's parallel writers killed the morning
+    harvest 3 minutes in, 0 of 125 ZIPs counted): an `OperationalError` on one ZIP rolls that ZIP back, waits
+    `LOCK_WAIT_SECONDS` (20) and goes on (`zips_db_busy`); `zips_harvested` is kept current. Task `stats` prints the
+    last harvest's `harvest_status` / `harvest_errors` / `harvest_error_kinds` (exception names only).
   - **A refusal**: the harvest stops at the first `ProviderBlocked`, keeps every ZIP already harvested (committed per
     ZIP), records it in the run notes, metrics and swarm_state, and asks nothing until the pause ends (see the data-source
     rules). Never retried around.
