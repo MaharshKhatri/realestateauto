@@ -1780,6 +1780,12 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   (`[njw-brief]`; a sealed note `{"brief": "<street>"}` mails one); a newer e-mail, an unmentioned reply or a mismatch is
   flagged and handled, and sent copy is corrected until every claim is true (first audit: a $98K profit that was $75.6K,
   an "attorney-approved" walkthrough that was only "any time this week", competing $550K cash offers left out).
+- **Notes that wait for the send window** (operator 2026-11-17: replies written at 2 AM must go out at 8 AM, laptop open or
+  not; `cloud_desk.hold_scheduled` / `run_scheduled`): a sealed-note item with `"not_before": "<ISO, naive = Eastern>"` in the
+  future is held in the encrypted desk state (swarm_state `scheduled_notes`) and applied by the first desk run inside send
+  hours after that time, before the inbox step, so the desk's own answers never go on top. An item whose agent (lead
+  items: an e-mail touch on the lead) or prospect (firm_reply by e-mail: a sent firm-outbox row) got an e-mail from us after
+  it was queued is dropped (`scheduled_skipped`). Run log: `note_scheduled`, `scheduled_applied` / `_skipped` / `_waiting`.
 - **Hard pass = dead, no reply** (`reply_negotiator.hard_pass`, intent HARD_PASS, `negotiation.hard_pass`,
   `tests/test_hard_pass.py`; 2026-11-14 1534 Asbury Ave got the ceiling PDF two minutes after "Not interested ... wish you
   the best in your home search", 2026-11-17 13 N 6th Ave "call other agents with nonsense"): "not interested" (nothing

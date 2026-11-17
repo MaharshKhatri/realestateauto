@@ -594,15 +594,124 @@ def apply_note(blob: str, desk_key: str, *, now: datetime | None = None, smtp_fa
     - "prospect" (no "lead"): a flipper's public business contacts / pitch stage for the Deal Desk pipeline
       ({"entity", "stage", "email", "website", "phone", "linkedin", "source", "notes", "next_touch", "fee"}).
     Counts only come back: the run log is public."""
+    try:
+        items = open_note(blob, desk_key)
+    except Exception:                              # noqa: BLE001 - a bad note is reported, never printed
+        return {"note_error": "unreadable"}
+    items, held = hold_scheduled(items, now)
+    out = apply_items(items, now=now, smtp_factory=smtp_factory) if items else {"note_done": 0}
+    if held:
+        out["note_scheduled"] = held
+    return out
+
+
+SCHEDULE_KEY = "scheduled_notes"
+
+
+def _not_before(value: Any) -> datetime | None:
+    """A note item's "not_before" (ISO; naive = Eastern) as naive Eastern, or None."""
+    from engine.gmail_autopilot import now_eastern
+    try:
+        t = datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+    return now_eastern(t).replace(tzinfo=None) if t.tzinfo else t
+
+
+def hold_scheduled(items: list[Any], now: datetime | None = None) -> tuple[list[Any], int]:
+    """Items with a future "not_before" wait in the encrypted desk state (swarm_state `scheduled_notes`) for the first
+    desk run after that time (operator 2026-11-17: replies written at 2 AM go out at 8 AM, laptop open or not).
+    Returns the items to apply now and how many were held."""
+    from db.database import session_scope
+    from db.models import SwarmState, utcnow
+    from engine.gmail_autopilot import now_eastern
+    t = now_eastern(now).replace(tzinfo=None)
+    rest, later = [], []
+    for i in items:
+        nb = _not_before(i.get("not_before")) if isinstance(i, dict) and i.get("not_before") else None
+        if nb is not None and nb > t:
+            later.append(i)
+        else:
+            rest.append({k: v for k, v in i.items() if k != "not_before"} if isinstance(i, dict) else i)
+    if later:
+        with session_scope() as s:
+            row = s.get(SwarmState, SCHEDULE_KEY)
+            if row is None:
+                row = SwarmState(key=SCHEDULE_KEY, value_json={})
+                s.add(row)
+            queue = list((row.value_json or {}).get("items") or [])
+            queue += [{"item": i, "queued_et": t.isoformat(timespec="seconds"),
+                       "queued_utc": utcnow().isoformat(timespec="seconds")} for i in later]
+            row.value_json = {"items": queue}
+    return rest, len(later)
+
+
+def _already_written(session: Any, item: dict[str, Any], queued_et: datetime, queued_utc: datetime) -> bool:
+    """We wrote to this agent / prospect after the item was queued (the desk or the operator got there first)."""
+    from sqlalchemy import select
+    from db.models import FirmOutbox, Interaction
+    from engine import agent_outreach as ao
+    from engine import gmail_autopilot as gm
+    if item.get("lead") or item.get("street"):
+        try:
+            lead_id = int(item["lead"]) if item.get("lead") else gm.resolve_lead(session, str(item["street"]))
+        except Exception:                          # noqa: BLE001 - unresolvable: apply_items reports it
+            return False
+        return session.scalar(select(Interaction.id).where(
+            Interaction.lead_id == lead_id, Interaction.occurred_at > queued_et,
+            Interaction.outcome.in_(ao.TOUCH_OUTCOMES)).limit(1)) is not None
+    ref = str(item.get("firm_reply") or "")
+    if "@" in ref:
+        return session.scalar(select(FirmOutbox.id).where(
+            FirmOutbox.to_email == ref.strip().lower(), FirmOutbox.status == "sent",
+            FirmOutbox.sent_at > queued_utc).limit(1)) is not None
+    return False
+
+
+def run_scheduled(now: datetime | None = None, smtp_factory: Any = None) -> dict[str, Any]:
+    """Apply the held note items whose time has come (each desk run inside send hours, before the inbox step, so they
+    go out ahead of the desk's own answers). An item whose agent / prospect already got an e-mail from us after it was
+    queued is dropped (`scheduled_skipped`), never sent on top. Counts only."""
+    from db.database import session_scope
+    from db.models import SwarmState
+    from engine.gmail_autopilot import now_eastern
+    t = now_eastern(now).replace(tzinfo=None)
+    with session_scope() as s:
+        row = s.get(SwarmState, SCHEDULE_KEY)
+        queue = list((row.value_json or {}).get("items") or []) if row is not None else []
+        if not queue:
+            return {}
+        due, keep, skipped = [], [], 0
+        for e in queue:
+            item = dict(e.get("item") or {})
+            nb = _not_before(item.get("not_before"))
+            if nb is not None and nb > t:
+                keep.append(e)
+                continue
+            qe = datetime.fromisoformat(e["queued_et"])
+            qu = datetime.fromisoformat(e["queued_utc"])
+            if _already_written(s, item, qe, qu):
+                skipped += 1
+                continue
+            due.append({k: v for k, v in item.items() if k != "not_before"})
+        row.value_json = {"items": keep}
+    out: dict[str, Any] = apply_items(due, now=now, smtp_factory=smtp_factory) if due else {}
+    out = {f"scheduled_{k}" if k.startswith("note_") else k: v for k, v in out.items()}
+    out["scheduled_applied"] = len(due)
+    if skipped:
+        out["scheduled_skipped"] = skipped
+    if keep:
+        out["scheduled_waiting"] = len(keep)
+    return out
+
+
+def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: Any = None) -> dict[str, Any]:
+    """The body of `apply_note` for already-opened items (also used for held items that came due)."""
     from db.database import session_scope
     from db.models import Lead
     from engine import agent_outreach as ao
     from engine import crm
     from engine import gmail_autopilot as gm
-    try:
-        items = open_note(blob, desk_key)
-    except Exception:                              # noqa: BLE001 - a bad note is reported, never printed
-        return {"note_error": "unreadable"}
     done, errors, facts, firmed, priced, fallbacks = 0, [], 0, 0, 0, 0
     dead_marked, quiet_checkbacks = 0, 0
     why: list[str] = []
@@ -1296,6 +1405,12 @@ def _work(task: str, *, approve_id: int | None, now: datetime | None, smtp_facto
             out["offer_sent"] = 1 if r.get("kind") else 0
         except (autopilot.AutopilotError, gm.ApprovalError, RuntimeError) as exc:
             out["offer_error"] = type(exc).__name__
+    if gm.in_send_hours(now) and task not in ("forget",):
+        # note items held for the send window ("not_before"): first, so the desk's own answers never go on top
+        try:
+            out.update(run_scheduled(now=now, smtp_factory=smtp_factory))
+        except Exception as exc:                  # noqa: BLE001 - reported by name only (public log)
+            out["scheduled_error"] = type(exc).__name__
     if 8 <= t.hour < 21:
         try:
             r = _inbox_once_more(lambda: gm.run_inbox(send=gm.in_send_hours(now), now=now, smtp_factory=smtp_factory))

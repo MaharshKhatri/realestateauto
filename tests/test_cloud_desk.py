@@ -682,3 +682,34 @@ def test_a_note_saves_the_condition_an_agent_gave_and_every_valuation_uses_it(db
     assert val.est_repair_cost == rehab.priced_cost("LIGHT", int(cur.sqft_used), prop.year_built)
     bad = cd.seal_note([{"lead": lead.id, "condition": "pristine"}], cd.public_hex(key))
     assert cd.apply_note(bad, key) == {"note_done": 0, "note_errors": "ValueError"}
+
+
+def test_a_note_item_with_not_before_waits_for_its_time_and_skips_if_already_answered(db):
+    """2026-11-17: replies written at 2 AM go out on the first desk run after 8 AM, laptop open or not; an item whose
+    agent already got an e-mail from us after it was queued is dropped, never sent on top."""
+    from db.models import Interaction, InboundReply, SwarmState
+    from tests.factories import add_contact, make_lead
+    a = make_lead(db, sheriff_days=None, stale_listing=True)
+    b = make_lead(db, sheriff_days=None, stale_listing=True)
+    for lead, who in ((a, "amy@a.example"), (b, "bo@b.example")):
+        add_contact(db, lead, contact_type="LISTING_AGENT", name="Agent", email=who)
+        db.add(InboundReply(message_id=f"<{who}>", lead_id=lead.id, status="needs_approval", verdict="INFO",
+                            from_email=who, subject="Re: x", body_text="x"))
+    db.commit()
+    key = "k" * 32
+    night = datetime(2026, 11, 17, 2, 0)
+    note = cd.seal_note([{"lead": a.id, "close_replies": "x", "not_before": "2026-11-17T08:00:00"},
+                         {"lead": b.id, "close_replies": "y", "not_before": "2026-11-17T08:00:00"}], cd.public_hex(key))
+    out = cd.apply_note(note, key, now=night)
+    assert out == {"note_done": 0, "note_scheduled": 2}
+    assert cd.run_scheduled(now=datetime(2026, 11, 17, 7, 30)) == {"scheduled_applied": 0, "scheduled_waiting": 2}
+    db.add(Interaction(lead_id=b.id, channel="email", outcome="AGENT_FOLLOWUP_SENT",
+                       occurred_at=datetime(2026, 11, 17, 7, 55)))           # the desk answered Bo first
+    db.commit()
+    out = cd.run_scheduled(now=datetime(2026, 11, 17, 8, 4))
+    assert out["scheduled_applied"] == 1 and out["scheduled_skipped"] == 1 and out["scheduled_note_done"] == 1
+    db.expire_all()
+    assert db.scalars(select(InboundReply).where(InboundReply.lead_id == a.id)).one().status == "dismissed"
+    assert db.scalars(select(InboundReply).where(InboundReply.lead_id == b.id)).one().status == "needs_approval"
+    assert (db.get(SwarmState, cd.SCHEDULE_KEY).value_json or {}).get("items") == []
+    assert cd.run_scheduled(now=datetime(2026, 11, 17, 8, 10)) == {}
