@@ -33,6 +33,7 @@ import os
 import re
 import secrets
 import smtplib
+import time as _time
 import sqlite3
 import subprocess
 import sys
@@ -1188,6 +1189,11 @@ def _work(task: str, *, approve_id: int | None, now: datetime | None, smtp_facto
     from engine import gmail_autopilot as gm
     out: dict[str, Any] = {}
     t = gm.now_eastern(now)
+    marks: list[tuple[str, float]] = [("start", _time.monotonic())]
+
+    def mark(label: str) -> None:
+        # seconds per phase in the public run log (`t`, e.g. "pre=12 supply=140 inbox=95 ..."): which step is slow
+        marks.append((label, _time.monotonic()))
     if task == "refresh":
         # With live listings the full pipeline outgrew 45 minutes (2026-11-04: a midday refresh was cut off at 45 min
         # and the run failed). Before 7 AM it may take 80 minutes (nobody is waiting on the inbox); in the day 40. A
@@ -1233,6 +1239,7 @@ def _work(task: str, *, approve_id: int | None, now: datetime | None, smtp_facto
             fu = firm_up_pass(s, int(cfg.get("firm_up_now", 45) if task == "firmup" else cfg.get("firm_up_daily", 30)),
                               budget_seconds=900 if task == "firmup" else 600, first=sheet)
         out.update(firm_up=int(fu.get("revalued") or 0), now_firm=int(fu.get("now_firm") or 0))
+    mark("pre")
     if task == "run" and t.weekday() < 6 and 8 <= t.hour < 20:
         # Supply grows all day, not only at the 5:17 refresh: a few unvalued listings and listings flagged for a
         # re-underwrite are valued live in each run (small budget, daily cap; engine/offer_math.py::trickle).
@@ -1258,6 +1265,7 @@ def _work(task: str, *, approve_id: int | None, now: datetime | None, smtp_facto
             out["new_valued"] = int(((r.metrics_json or {}).get("valued") or 0) if r is not None else 0)
         except Exception:                          # noqa: BLE001
             out["new_value_error"] = 1
+    mark("supply")
     if task == "facts":
         # The backfill (operator 2026-11-14): every house the parser just gave a living area is re-valued live with
         # recent sold comps, fixers first, inside a 45-minute budget (Realtor.com stays throttled; a refusal stops it),
@@ -1405,12 +1413,14 @@ def _work(task: str, *, approve_id: int | None, now: datetime | None, smtp_facto
             out["offer_sent"] = 1 if r.get("kind") else 0
         except (autopilot.AutopilotError, gm.ApprovalError, RuntimeError) as exc:
             out["offer_error"] = type(exc).__name__
+    mark("tasks")
     if gm.in_send_hours(now) and task not in ("forget",):
         # note items held for the send window ("not_before"): first, so the desk's own answers never go on top
         try:
             out.update(run_scheduled(now=now, smtp_factory=smtp_factory))
         except Exception as exc:                  # noqa: BLE001 - reported by name only (public log)
             out["scheduled_error"] = type(exc).__name__
+    mark("scheduled")
     if 8 <= t.hour < 21:
         try:
             r = _inbox_once_more(lambda: gm.run_inbox(send=gm.in_send_hours(now), now=now, smtp_factory=smtp_factory))
@@ -1461,6 +1471,7 @@ def _work(task: str, *, approve_id: int | None, now: datetime | None, smtp_facto
             # read or sent is committed per message; the next run ~6 minutes later picks up from the last UID it saw.
             # The calendar still syncs and the run stays green.
             out["gmail_error"] = type(exc).__name__
+    mark("inbox")
     if os.environ.get("FIRM", "on").strip().lower() != "off" and (7 <= t.hour < 21 or task == "firm-run"):
         # The 10-stream research firm (engine/swarm_firm.py): due streams inside a time budget, then the priority
         # outbox. task `firm-run` runs every stream now with a long budget.
@@ -1483,12 +1494,14 @@ def _work(task: str, *, approve_id: int | None, now: datetime | None, smtp_facto
                 out["firm_targets_seeded"] = int(r["targets_seeded"])
         except Exception as exc:                   # noqa: BLE001 - the firm never stops the desk
             out["firm_error"] = type(exc).__name__
+    mark("firm")
     if task in ("firm", "firm-run"):
         from engine import swarm_firm
         with session_scope() as s:
             out.update(swarm_firm.flat(swarm_firm.status(s, t.replace(tzinfo=None))))
             from engine import firm_outbox as fo
             out.update(fo.notes_report(s))       # partner / buyer notes in 24 h by status and reason code
+    mark("status")
     if task not in ("burn", "note", "approve", "dismiss", "offer"):
         # one burner tick after the inbox and the sends (engine/ai_batch.py): book ended batches, send new ones
         try:
@@ -1501,6 +1514,7 @@ def _work(task: str, *, approve_id: int | None, now: datetime | None, smtp_facto
                         out[f"ai_{job}_spent"], out[f"ai_{job}_done"] = row["spent"], row["done"]
         except Exception as exc:                   # noqa: BLE001 - the burner never stops the desk
             out["ai_error"] = type(exc).__name__
+    mark("burn")
     if gcal_sync.configured():
         try:
             with session_scope() as s:
@@ -1510,6 +1524,7 @@ def _work(task: str, *, approve_id: int | None, now: datetime | None, smtp_facto
                 out["calendar_queued"] = int(res.queued or 0)
         except Exception as exc:                   # noqa: BLE001 - the calendar never stops the desk
             out["calendar"] = type(exc).__name__
+    mark("calendar")
     if (task == "run" and now is None and os.environ.get("OPENER_DRIP", "off").strip().lower() == "on"
             and os.environ.get("SECOND_COLD_SLOT", "on").strip().lower() == "on"):
         # A second cold slot at the end of the run (2026-11-16: a run takes ~8.5 minutes end to end, so one cold
@@ -1531,9 +1546,12 @@ def _work(task: str, *, approve_id: int | None, now: datetime | None, smtp_facto
                         out["slot2"] = "note"
         except Exception as exc:                   # noqa: BLE001 - the second slot never stops the desk
             out["slot2_error"] = type(exc).__name__
+    mark("slot2")
     if t.hour >= 20 and _state_get("backup_day") != t.date().isoformat():
         parts = send_bundle(user, pw, seal(make_bundle(root, db=True), public_hex(desk_key)), "db", now=t,
                             smtp_factory=smtp_factory)
         _state_set(backup_day=t.date().isoformat())
         out["backup_parts"] = parts
+    mark("end")
+    out["t"] = " ".join(f"{lbl}={round(t1 - t0)}" for (_, t0), (lbl, t1) in zip(marks, marks[1:]) if t1 - t0 >= 5)
     return out
