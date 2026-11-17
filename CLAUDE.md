@@ -1755,7 +1755,8 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   clarifying ... a clean backup"). "I'll keep you posted" is an ack_wait (no e-mail); `clientcare@` is a brokerage inbox. "I will definitely keep you in mind" after our polite close is a thank-you (`rn.is_keep_in_mind`):
   dismissed with nothing to answer, whatever our last e-mail said. "Sure will! Thank you again" (30 Tamarack St) is a thank-you too. On a live
   deal, a short "Any time this week" (1708 Heck Ave, `_AVAILABILITY`) is walkthrough logistics like rule 1: "I'll confirm
-  a day and time for the walkthrough", no number.
+  a day and time for the walkthrough", no number. "Recent Sold 5 Comps" is comp data, never SOLD, and "listed on the South Jersey MLS for 600k"
+  is the list price (212 N Suffolk Ave, 2026-11-17); "We will forward the email to seller" is a quiet wait (4 Richard Ter).
 - **Rent rolls are never prices** (2026-11-16, 13 N 6th Ave: "the superintendent ... pays $450 per\nmonth" read as "ACCEPT
   & LOCK UP NOW: $450,000"): the unit / label checks also read across a wrapped line, and an amount after a tenant /
   unit / super / rent word plus "pays" / "at" / ":" (`_RENT_CONTEXT`) is rent. Priced answers on a PA / NY house carry

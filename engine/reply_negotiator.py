@@ -90,7 +90,7 @@ _NEG = re.compile(r"\b(not|no|isn't|aren't|haven't|hasn't|never|nope|without|nor
 # "The asking price is $549k" / "The listing price is 525,000" / "asking is 395, make an offer" (2026-11-06, three
 # agents): the list price quoted back, not the seller's number. "Asking is 395 firm" still counts.
 _LIST_BEFORE = re.compile(r"(?:\b(?:list(?:ing)?|asking|sale|sales)(?:\s+price)?|\bthe price|\bprice)\s*(?:is|was|of|=|:)?"
-                          r"\s*(?:now|currently|still|at)?\s*$|\blisted\s+(?:at|for)\s*$|\bpriced\s+at\s*$", re.I)
+                          r"\s*(?:now|currently|still|at)?\s*$|\blisted(?:\s+on\s+(?:the\s+)?[\w .-]{1,30}?)?\s+(?:at|for)\s*$|\bpriced\s+at\s*$", re.I)
 # "We dropped the price to $590k" (2026-11-16, 1481 Endicott Terr): the new list price, never their number (Rule 3).
 _PRICE_DROP_BEFORE = re.compile(r"\b(?:dropped|reduced|lowered|cut|brought|adjusted|dropping|reducing|lowering)\s+"
                                 r"(?:the\s+|our\s+)?(?:asking\s+|list(?:ing)?\s+|sale\s+)?(?:price\s+)?(?:down\s+)?to\s*$"
@@ -263,7 +263,9 @@ PHRASES: dict[str, list[str]] = {
                        r"\b(?:the|an) accepted offer\b",
                        # "it is sold as is" (2026-11-06, 228 Washington Ave) is the condition, not a sale: the desk
                        # had answered "congratulations on getting it under contract"
-                       r"(?<!being )(?<!\bbe )\bsold\b(?![\s-]+(?:in\s+)?(?:as[\s-]*is|where[\s-]*is|strictly as))", r"no longer available",
+                       # "Recent Sold 5 Comps" (2026-11-17, 212 N Suffolk Ave) is comp data, not this house
+                       r"(?<!being )(?<!\bbe )(?<!recent )(?<!recently )\bsold\b(?![\s-]+(?:in\s+)?(?:as[\s-]*is|where[\s-]*is|strictly as))"
+                       r"(?!\s+(?:\d+\s+)?(?:comps?|comparables?|homes|houses|properties|duplexes)\b)", r"no longer available",
                        r"went under contract", r"off the market", r"\bclosed\b", r"in contract", r"contract signed",
                        # New York (2026-11-15, 916 Park Ave: "contracts went out"): an accepted offer whose contract the
                        # seller's attorney has sent for signing; "contracts signed" / "out for signature" the same
@@ -981,6 +983,10 @@ _WAIT = re.compile(
     r"have (?:an|a|more|the) (?:answer|info(?:rmation)?|update|decision|response))\b"
     r"|\bwill (?:get back to you|let you know|be in touch|respond|circle back|update you|send (?:you )?a response)\b"
     r"|\b(?:i'?ll|ill|i will|will) keep you (?:posted|updated|informed|in the loop)\b"
+    # "Thank u for the offer . We will forward the email to seller ." (2026-11-17, 4 Richard Ter): it went to the seller
+    r"|\b(?:i|we)(?:'ll| will| am going to| are going to| have| just)?\s*(?:forward(?:ed)?|present(?:ed)?|pass(?:ed)?|"
+    r"share(?:d)?|run)\s+(?:it|this|that|the (?:e-?mail|offer|number|info)|your (?:e-?mail|offer|number))\s+"
+    r"(?:along\s+|over\s+|on\s+|by\s+)?(?:to|with)\s+(?:the |my |our )?(?:seller|owner|client)s?\b"
     r"|\b(?:waiting|still waiting|wait|waiting back) (?:to hear|on|for|until i hear) (?:back )?(?:from )?(?:the |my |our )?"
     r"(?:seller|owner|client|family|estate|attorney|lawyer|bank|lender|heir)s?\b"
     r"|\b(?:let me|i need to|i have to|i'?ll have to|need to) (?:check|speak|talk|confer|touch base|run it by) "

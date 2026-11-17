@@ -485,3 +485,23 @@ def test_any_time_this_week_is_walkthrough_logistics_on_a_live_deal(db, operator
     lead.offer_amount = None
     db.flush()
     assert rn.analyze(db, lead, "Any time this week.", now=NOW).kind != "walkthrough_logistics"
+
+
+def test_seller_broker_counter_with_sold_comps_is_not_under_contract():
+    """2026-11-17, 212 N Suffolk Ave: the owner-broker's "Recent Sold 5 Comps ... I am willing to accept an All-Cash Offer
+    of 535k" read as UNDER_CONTRACT (the word "Sold" in the comp list), so the draft said "if the current deal falls
+    through"; and "listed on the South Jersey MLS for 600k" read as their number."""
+    from engine import reply_negotiator as rn
+    p = rn.parse_reply("Recent Sold 5 Comps: September 2026 Low - 580k to October 2026 to High - 995k.\n"
+                       "*I am willing to accept an All-Cash Offer of 535k*.")
+    assert "UNDER_CONTRACT" not in p.intents and p.counter_amount == 535000
+    p = rn.parse_reply("The house is still available and listed on the South Jersey MLS for 600k.")
+    assert "AVAILABLE" in p.intents and not p.counter_amount
+    assert "UNDER_CONTRACT" in rn.parse_reply("It sold last week.").intents
+
+
+def test_forwarded_to_the_seller_is_a_quiet_wait():
+    """2026-11-17, 4 Richard Ter: "Thank u for the offer. We will forward the email to seller." was held for a YES."""
+    from engine import reply_negotiator as rn
+    assert rn.wait_promise("Thank u for the offer . We will forward the email to seller .") is not None
+    assert rn.wait_promise("We will forward it to the seller, but they want 500k") is None
