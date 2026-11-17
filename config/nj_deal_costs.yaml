@@ -91,6 +91,13 @@ double_close:
 
 negotiation:
   polite_close_at_ask: true          # firm at the ask, or our ceiling already in writing: the short polite close, no number
+  # 2026-11-17 (1534 Asbury Ave "Not interested ... wish you the best in your home search"; 13 N 6th Ave "Please call
+  # other agents with nonsense"): a hard pass gets no reply at all, the lead goes DEAD and human-only
+  hard_pass: true
+  # 2026-11-17 (operator): an ask-first / below-the-75%-floor house whose agent asked our number gets an informal
+  # three-line ballpark (renovated sales, updates, carrying + closing costs -> our as-is number) instead of a no-number
+  # note. Not a written offer (no LOI, no offer_amount). Reverses the 2026-11-14 "no repair math" rule for this case only.
+  ballpark_math: true
   # engine/reply_negotiator.py: what a seller's counter leaves everyone, and the risk buffers the agent's reply triggers.
   oil_tank_buffer: 3500         # NJDEP UST Fund pays $1,500 for a <=550-gal tank; clean removals run $1.6-3.5K. Every
                                 # offer also says a found tank is removed by the seller or escrowed (price stays)

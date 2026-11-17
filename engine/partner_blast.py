@@ -105,11 +105,25 @@ def blocked(session: Session, county: str, now: datetime, recent_days: float, ke
     return {e for e in emails if e}, domains, offices
 
 
+def off_market_only_emails(session: Session) -> set[str]:
+    """Addresses of buyers who said a listed house doesn't interest them (a firm_target note's "off_market_only", or
+    their reply, `firm_outbox.off_market_only`)."""
+    out: set[str] = set()
+    for email, data in session.execute(select(FirmTarget.email, FirmTarget.data_json).where(
+            FirmTarget.email.is_not(None))):
+        if isinstance(data, dict) and data.get("off_market_only"):
+            out.add(email.lower())
+    return out
+
+
 def pick(session: Session, county: str, limit: int, *, now: datetime | None = None, recent_days: float = 3,
          key: str = "blast", exclude: list[str] | None = None, buyer_share: float = 0.5,
-         include: list[str] | None = None, partner_gap_days: float = 0) -> list[Candidate]:
+         include: list[str] | None = None, partner_gap_days: float = 0,
+         off_market: bool = False) -> list[Candidate]:
     """The best `limit` buyers and investor agents in the county, buyers first (about `buyer_share` of the list).
-    `include` (addresses Claude researched for this note) go first when they pass every rule below."""
+    `include` (addresses Claude researched for this note) go first when they pass every rule below. A buyer who told us
+    they buy off-market only (`FirmTarget.data_json["off_market_only"]`) hears only about an off-market house
+    (`off_market=True`); every automatic note today is about an MLS listing."""
     from engine import deal_desk as dd
     from engine import firm_outbox as fo
     from engine.streams import s1_acquisitions as s1
@@ -117,6 +131,8 @@ def pick(session: Session, county: str, limit: int, *, now: datetime | None = No
     county = _county(county)
     no_mail, no_domain, no_office = blocked(session, county, now, recent_days, key, partner_gap_days)
     no_mail |= {(e or "").strip().lower() for e in exclude or [] if e}
+    if not off_market:
+        no_mail |= off_market_only_emails(session)
 
     def ok(email: str | None, target: FirmTarget | None = None, office: str | None = None) -> str | None:
         e = fo.norm_email(email)
@@ -241,7 +257,8 @@ def queue(session: Session, spec: dict[str, Any], now: datetime | None = None) -
     cands = pick(session, county, int(spec.get("limit") or 15), now=now, key=key,
                  recent_days=float(spec.get("recent_days", 3)), exclude=list(spec.get("exclude") or []),
                  buyer_share=float(spec.get("buyer_share", 0.5)), include=list(spec.get("include") or []),
-                 partner_gap_days=float(spec.get("partner_gap_days", 0) or 0))
+                 partner_gap_days=float(spec.get("partner_gap_days", 0) or 0),
+                 off_market=bool(spec.get("off_market")))
     op_first = hc.operator().get("first") or ""
     out = {"blast_picked": len(cands), "blast_buyers": sum(c.audience == "buyer" for c in cands),
            "blast_agents": sum(c.audience == "agent" for c in cands), "blast_queued": 0}
@@ -334,8 +351,61 @@ def band(x: float, step: int = 25_000) -> str:
     return f"${lo // 1000}K-${hi // 1000}K" if lo < 1_000_000 else f"${lo / 1e6:.2f}M-${hi / 1e6:.2f}M"
 
 
+def deal_economics(lead: Any) -> dict[str, Any] | None:
+    """The end buyer's P&L at the buyer basis (our offer + the target assignment fee), from the stored valuation
+    (assumptions_json["quant"]: ARV, repairs, taxes used) and the house's state cost profile. None without a
+    valuation, an ARV or our offer."""
+    from core.states import property_state
+    from engine import offer_math as om
+    from engine import quant_pricing as qp
+    p = getattr(lead, "property", None)
+    v = p.current_valuation if p is not None else None
+    offer = float(getattr(lead, "offer_amount", 0) or 0)
+    if v is None or not offer:
+        return None
+    q = (v.assumptions_json or {}).get("quant") or {}
+    arv = float(q.get("arv") or v.arv_estimate or 0)
+    repairs = float(q.get("repairs") if q.get("repairs") is not None else (v.est_repair_cost or 0))
+    if arv <= 0:
+        return None
+    taxes = float(q.get("annual_taxes_used") or p.annual_taxes or 0) or None
+    _, fee = om.fees()
+    basis = offer + fee
+    try:
+        cfg = qp.costs_for(property_state(p), city=p.city or p.municipality, county=p.county)
+        econ = qp.buyer_economics(basis, arv=arv, repairs=repairs, annual_taxes=taxes, cfg=cfg)
+        resale = qp.resale_costs(arv, cfg)
+    except Exception:                                    # noqa: BLE001 - no numbers = the plain note
+        log.exception("partner economics failed")
+        return None
+    carry = econ.taxes_held + econ.carry + econ.capital_cost + econ.buyer_closing
+    return {"offer": offer, "fee": fee, "basis": basis, "arv": arv, "rehab": repairs,
+            "contingency": econ.rehab_contingency, "taxes_held": econ.taxes_held, "carry": econ.carry,
+            "capital": econ.capital_cost, "closing": econ.buyer_closing, "soft_costs": round(carry, 2),
+            "all_in": econ.total_investment, "resale_net": econ.resale_net, "resale_costs": resale.total,
+            "profit": econ.profit, "roi": econ.roi, "months": econ.holding_months,
+            "state": property_state(p)}
+
+
+def _round_to(x: float, step: int) -> int:
+    return int(round(float(x) / step) * step)
+
+
+def teaser_line(lead: Any) -> str:
+    """Rounded deal economics for a cold partner note (operator 2026-11-17: "show the deal economics"): the buyer
+    basis, rehab and ARV to the nearest $10K, the profit to the nearest $5K. '' when the numbers aren't there or show
+    no profit (the plain note goes instead). Never the address."""
+    e = deal_economics(lead)
+    if not e or e["profit"] <= 0 or e["all_in"] <= 0:
+        return ""
+    return (f"Target purchase ~${_round_to(e['basis'], 10_000):,}, est. rehab ~${_round_to(e['rehab'], 10_000):,}, "
+            f"ARV ~${_round_to(e['arv'], 10_000):,} (nearby renovated sales), projected net investor profit "
+            f"~${_round_to(e['profit'], 5_000):,} (~{round(e['roi'] * 100)}% net return after rehab, taxes and closing).")
+
+
 def auto_spec(lead: Any, stage: str) -> dict[str, Any] | None:
-    """The note for one warm house: county, product and a rounded band only (never the address or our number)."""
+    """The note for one warm house: county, product and a rounded band only (never the address); with
+    `partner_auto.teaser_economics` also the rounded buyer basis, rehab, ARV and projected profit (`teaser_line`)."""
     p = lead.property
     county = _county(p.county if p is not None else None)
     price = float(lead.offer_amount or 0)
@@ -346,10 +416,16 @@ def auto_spec(lead: Any, stage: str) -> dict[str, Any] | None:
              "pof": "that I'm negotiating now"}[stage]
     ask = (f"Would you co-buy with me, funding the deposit/purchase for an attorney-reviewed profit split?")
     head = f"I have an as-is {product} in {county} County in the {band(price)} range {where}."
+    numbers = teaser_line(lead) if auto_cfg().get("teaser_economics") else ""
+    if numbers:
+        head = f"{head} {numbers}"
     town = (p.city or re.sub(r"(?i)\s+(city|twp|township|boro|borough|town)$", "", p.municipality or "")).strip().title()
+    summary = f"It's an as-is {product} in {town or county + ' County'}, in the {band(price)} range {where}."
+    if numbers:
+        summary = f"{summary} {numbers}"
     return {"county": county, "limit": int(auto_cfg().get("limit", 10)), "key": f"auto-{lead.id}",
             "town": town or f"{county} County",
-            "summary": f"It's an as-is {product} in {town or county + ' County'}, in the {band(price)} range {where}.",
+            "summary": summary,
             "subject": f"As-is {product} in {county} County", "buyer_body": f"{head} {ask}",
             "agent_body": f"{head} " + ask.replace("Would you co-buy", "Would you (or an investor client you represent "
                                                                     "on resales) co-buy"),

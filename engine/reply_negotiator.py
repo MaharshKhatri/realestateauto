@@ -45,7 +45,10 @@ INTENTS = ("COUNTER", "ACCEPT", "REJECT", "AVAILABLE", "UNDER_CONTRACT", "POF_RE
            "OTHER_LISTINGS",
            # "Also client not interested in assignment of contract" (2026-11-14, 1534 Asbury Ave): the seller won't sell
            # to an assignable buyer; the deal is human-only from here (engine/deal_locks.py)
-           "NO_ASSIGNMENT")
+           "NO_ASSIGNMENT",
+           # "Not interested ... wish you the best in your home search" / "call other agents with nonsense" (2026-11-17):
+           # no reply, the lead is dead and human-only (it wins over every other intent)
+           "HARD_PASS")
 TOUCH2_FLAGS = ("ASKS_ROLE", "ASKS_SHOWING", "CALL_ME", "BACKUP")
 
 # -- amounts ------------------------------------------------------------------------------------------
@@ -149,6 +152,67 @@ def forwarded_offer(text: str) -> bool:
     return bool(_PASSED_ALONG.search(text) or (_PASSED_ON_BY_AGENT.search(text) and _CLIENT_NEXT.search(text)))
 
 
+# -- the hard pass (2026-11-17) -------------------------------------------------------------------------------------
+# 1534 Asbury Ave: "Not interested. Thank you for your time and wish you the best in your home search. Also client not
+# interested in assignment of contract." got the $511,800 ceiling e-mail and PDF again two minutes later; 13 N 6th Ave:
+# "Please call other agents with nonsense"; another: "Hi we went thru this already". A door closed in writing gets no
+# reply at all: the lead goes DEAD and human-only (reply_negotiator.record -> deal_locks.mark_dead), and nothing
+# automatic goes to that agent about that house again. It wins over every other intent ("not interested ... still
+# available" is still a hard pass), never a question ("are you still interested?", "if you're not interested in X, ...").
+_HARD_PASS_PHRASES = (
+    re.compile(r"\b(?:wish(?:ing)?\s+you|best\s+of\s+luck|good\s+luck)\b[^.!?\n]{0,40}?\bsearch\b", re.I),
+    re.compile(r"\bhome\s+search\b", re.I),
+    re.compile(r"\b(?:call|contact|e-?mail|bother|try|pester)\s+(?:some\s+)?other\s+agents?\b", re.I),
+    re.compile(r"\bnonsense\b", re.I),
+    re.compile(r"\b(?:we|i)\s+(?:already\s+)?went\s+(?:thru|through)\s+(?:this|that|it)\b|"
+               r"\b(?:we|i)(?:'ve|\s+have)\s+(?:already\s+)?(?:gone|been)\s+(?:thru|through)\s+(?:this|that|it)\b", re.I),
+    re.compile(r"\b(?:stop|quit)\s+wasting\s+(?:my|our)\s+time\b|\bwaste\s+of\s+(?:my|our)\s+time\b", re.I),
+)
+# the subset that tells us to go away altogether: the agent's address is held too, on every lead
+_HARD_PASS_ABUSIVE = re.compile(r"\bnonsense\b|\bother\s+agents?\b|\bwast(?:e|ing)\s+(?:of\s+)?(?:my|our)\s+time\b", re.I)
+_NOT_INTERESTED = re.compile(r"\bnot\s+(?:at\s+all\s+)?interested\b", re.I)
+# what may follow "not interested" in the same sentence and keep it a hard pass ("Not interested." / "not interested at
+# this time, thanks"); anything else ("not interested, way too low", "... in assignment of contract", "... at that
+# price") is the ordinary REJECT / NO_ASSIGNMENT reading
+_NI_TAIL = re.compile(r"^\W*(?:(?:at\s+(?:this|the)\s+(?:time|moment)|right\s+now|anymore|any\s+longer|"
+                      r"in\s+(?:selling\s+to\s+)?(?:an?\s+)?(?:investors?|wholesalers?|flippers?)|in\s+(?:your|this|that|the|an)\s+offer|"
+                      r"in\s+(?:it|this|that))\W*)?(?:(?:thanks?|thank\s+you)\b[^.!?\n]*)?$", re.I)
+_NI_CONDITION = re.compile(r"\b(?:if|unless|whether|in\s+case|are\s+you|aren'?t\s+you|you'?re|you\s+are)\b", re.I)
+
+
+def _sentence(text: str, start: int, end: int) -> tuple[str, str, str]:
+    """(the sentence before the match, after it, the character that ends the sentence)."""
+    a = max(text.rfind(c, 0, start) for c in ".!?\n") + 1
+    stops = [i for i in (text.find(c, end) for c in ".!?\n") if i >= 0]
+    z = min(stops) if stops else len(text)
+    return text[a:start], text[end:z], text[z] if z < len(text) else ""
+
+
+def hard_pass_on() -> bool:
+    return bool(_ncfg().get("hard_pass", True))
+
+
+def hard_pass(text: str) -> bool:
+    """The agent closed the door in writing (see _HARD_PASS_PHRASES). Never a question or a condition."""
+    t = text or ""
+    for rx in _HARD_PASS_PHRASES:
+        for m in rx.finditer(t):
+            if _sentence(t, m.start(), m.end())[2] != "?":
+                return True
+    for m in _NOT_INTERESTED.finditer(t):
+        before, after, stop = _sentence(t, m.start(), m.end())
+        if stop == "?" or _NI_CONDITION.search(before):
+            continue
+        if _NI_TAIL.match(after):
+            return True
+    return False
+
+
+def hard_pass_abusive(text: str) -> bool:
+    """A hard pass that tells us to go away altogether ("call other agents with nonsense"): their address is held too."""
+    return hard_pass(text) and bool(_HARD_PASS_ABUSIVE.search(text or ""))
+
+
 PHRASES: dict[str, list[str]] = {
     "NO_ASSIGNMENT": [r"not interested in (?:an |any |the )?assign", r"\bno assignments?\b",
                       r"(?:won'?t|will not|does not|doesn'?t|do not|don'?t) (?:accept|allow|do|want|take) (?:an |any )?assign",
@@ -157,7 +221,8 @@ PHRASES: dict[str, list[str]] = {
     "ACCEPT": [r"accept(s|ed)? (your|the|that) (offer|number|price)", r"we have a deal", r"let'?s do it", r"deal\b.*\bworks",
                r"send (over )?(the|a|your) (contract|paperwork|agreement|psa)", r"seller (has )?agreed", r"they'?ll take (it|that)",
                r"he'?ll take (it|that)", r"she'?ll take (it|that)", r"that works for (us|them|the seller|me)", r"works for the seller",
-               r"you got a deal", r"we'?re good at", r"go ahead and (send|write) (it|the offer)", r"accepted\b(?! an)"],
+               r"you got a deal", r"we'?re good at", r"go ahead and (send|write) (it|the offer)",
+               r"(?<!the )(?<!an )accepted\b(?! an)(?! offer)"],
     "REJECT": [r"not interested", r"no thanks", r"too low", r"won'?t work", r"will not work", r"wouldn'?t work",
                # 2026-11-14 audit: four noes the reader missed ("no, this will not work", "He feel it is not offer he is
                # looking", "not looking for a sale to a flipper", "He would not go much below that")
@@ -193,6 +258,9 @@ PHRASES: dict[str, list[str]] = {
                   r"open to offers", r"bring (me |us )?an offer"],
     "UNDER_CONTRACT": [r"under contract", r"in attorney review", r"attorney review (now|already|period)", r"accepted an offer",
                        r"has an accepted offer", r"\bpending\b", r"already sold",
+                       # "The ACCEPTED offer is ABOVE ASKING AND STARTS WITH A 7" (2026-11-17, 86 W Clinton Ave): another
+                       # buyer's accepted offer, never our number accepted
+                       r"\b(?:the|an) accepted offer\b",
                        # "it is sold as is" (2026-11-06, 228 Washington Ave) is the condition, not a sale: the desk
                        # had answered "congratulations on getting it under contract"
                        r"(?<!being )(?<!\bbe )\bsold\b(?![\s-]+(?:in\s+)?(?:as[\s-]*is|where[\s-]*is|strictly as))", r"no longer available",
@@ -524,6 +592,9 @@ def parse_reply(text: str) -> ParsedReply:
         out.intents.discard("AVAILABLE")
     if out.intents & set(TOUCH2_FLAGS) and "QUESTION" in out.intents:
         out.intents.discard("QUESTION")                   # the question is one Touch 2 answers
+    if hard_pass_on() and hard_pass(scrubbed):
+        out.intents.add("HARD_PASS")
+        out.notes.append("HARD_PASS: the agent closed the door in writing; no reply, the lead is dead")
     dl = _DEADLINE.search(scrubbed)
     out.deadline = dl.group(0) if dl else None
     return out
@@ -562,6 +633,79 @@ def deal_numbers(lead: Lead) -> dict[str, Any] | None:
 
 def _ncfg() -> dict[str, Any]:
     return qp.costs().get("negotiation") or {}
+
+
+# -- the below-floor ballpark (operator 2026-11-17) -------------------------------------------------------------------
+# An ask-first house (or one whose first number would sit under the 75% floor) used to get a no-number note when the
+# agent asked for our number. Now, when the numbers are sound, the answer is an informal three-line ballpark built from
+# the stored valuation: renovated sales nearby, the updates, the taxes / carrying / closing costs, and the as-is number
+# they lead to (the lead's best and final). It is NOT a written offer: no LOI, lead.offer_amount untouched, once per
+# lead, never after a ceiling went out. `negotiation.ballpark_math` (reverses the 2026-11-14 "no repair math" rule for
+# this one case only).
+BALLPARK_RE = re.compile(r"my as-is cash number around", re.I)
+
+
+def _round_to(v: float, step: float) -> float:
+    return float(int(round(float(v) / step)) * step)
+
+
+def ballpark_sent(session: Session, lead_id: int | None) -> bool:
+    """A ballpark already went to this lead's agent (an auto-sent Touch 2, an approved draft, a note)."""
+    if lead_id is None:
+        return False
+    from db.models import InboundReply
+    for d in session.scalars(select(Interaction.debrief_json).where(Interaction.lead_id == int(lead_id),
+                                                                    Interaction.debrief_json.is_not(None))):
+        if ((d or {}).get("packet") or {}).get("ballpark"):
+            return True
+    return any(BALLPARK_RE.search(str((a or {}).get("reply_text") or "")) for a in session.scalars(
+        select(InboundReply.analysis_json).where(InboundReply.lead_id == int(lead_id),
+                                                 InboundReply.status.in_(("auto_sent", "approved")))))
+
+
+def ballpark_numbers(session: Session | None, lead: Lead) -> dict[str, float] | None:
+    """{arv, rehab, carry, final} for the ballpark sentence, or None when it may not go out: the setting is off, no
+    quant breakdown, ARV confidence under 50, a no-price verdict, pre-flight HOLD, a retail listing, a possible FRFPA
+    lead, a skip tier, no final, a ballpark already sent, or a ceiling already in writing."""
+    if not _ncfg().get("ballpark_math", True) or lead is None or lead.property is None:
+        return None
+    v = lead.property.current_valuation
+    if v is None or not v.arv_estimate or float(v.confidence_score or 0) < 50 or v.verdict in NO_PRICE_VERDICTS:
+        return None
+    a = v.assumptions_json or {}
+    buyer = (a.get("quant") or {}).get("buyer") or {}
+    if not buyer:
+        return None
+    if a.get("frfpa_applies") or str(lead.frfpa_track or a.get("frfpa_track") or "") in (
+            "OWNER_OCCUPIED", "ESTATE_UNKNOWN_OCCUPANCY"):
+        return None
+    from engine import deal_locks as dl
+    from engine import offer_math as om
+    from engine import preflight
+    if preflight.check(lead).status == "HOLD" or om.condition(session, lead) == "retail":
+        return None
+    firm = om.locked(lead, om.firm_offer(lead, session))
+    if firm.tier == "skip" or not firm.final:
+        return None
+    if session is not None and lead.id is not None and (dl.ceiling_sent(session, lead.id)
+                                                        or ballpark_sent(session, lead.id)):
+        return None
+    arv = float(v.arv_estimate)
+    rehab = float(buyer.get("rehab") or v.est_repair_cost or 0) + float(buyer.get("rehab_contingency") or 0)
+    resale_costs = max(0.0, arv - float(buyer["resale_net"])) if buyer.get("resale_net") else 0.0
+    carry = sum(float(buyer.get(k) or 0) for k in ("taxes_held", "carry", "capital_cost", "buyer_closing")) + resale_costs
+    if rehab <= 0 or carry <= 0:
+        return None
+    return {"arv": _round_to(arv, 5000), "rehab": _round_to(rehab, 5000), "carry": _round_to(carry, 5000),
+            "final": _round_to(float(firm.final), 1000)}
+
+
+def ballpark_sentence(n: dict[str, float]) -> str:
+    """The informal three-line math, in the agent's words (a ballpark, not an offer). The investor's margin is named, so
+    the figures never claim to add up to more than they do."""
+    return (f"Nearby renovated sales run about {hc.money(n['arv'])}; less roughly {hc.money(n['rehab'])} in updates and "
+            f"about {hc.money(n['carry'])} in taxes, carrying and closing costs (plus a margin for the risk), that puts "
+            f"my as-is cash number around {hc.money(n['final'])}. Would the seller consider a written offer near that?")
 
 
 def risk_buffer(intents: set[str]) -> tuple[float, list[str]]:
@@ -652,13 +796,15 @@ def _terms(price: float, f: dict[str, Any], op: dict[str, str], extra: list[str]
         # a live thread (operator 2026-11-14): the price is in the sentences, the LOI carries the terms; under the
         # signature only what the seller must choose (tenant options, risk terms) and one who's-buying line
         from engine import deal_locks as dl
-        return [*extra, dl.short_disclosure(session, lead_id, op["company"])]
+        net = [hc.net_to_seller_line()] if hc.net_to_seller_on() else []
+        return [*extra, *net, dl.short_disclosure(session, lead_id, op["company"])]
     ocfg = settings().get("outreach", {}) or {}
     fast, std = int(ocfg.get("fast_close_days", 21)), int(ocfg.get("standard_close_days", 45))
     vacant_hint = "" if f.get("units") and f["units"] > 1 else f" (about {fast} days if the house is vacant)"
-    lines = [f"Property: {f['address']}",
-             f"Price: {hc.money(price)} cash, as-is, no mortgage or appraisal contingency, close in about {std} days{vacant_hint}.",
-             "No repairs, cleanout or credits requested; the seller picks the closing date.",
+    price_lines = ([f"Price: {hc.money(price)} cash, as-is.", hc.net_to_seller_line()] if hc.net_to_seller_on() else
+                   [f"Price: {hc.money(price)} cash, as-is, no mortgage or appraisal contingency, close in about {std} "
+                    f"days{vacant_hint}.", "No repairs, cleanout or credits requested; the seller picks the closing date."])
+    lines = [f"Property: {f['address']}", *price_lines,
              _contract_line(session, lead_id),
              *extra, ao.agent_terms_line(_state(session, lead_id)), _who(session, lead_id, op),
              *hc.footer_lines(op, 'Reply "no more" and I won\'t send you offers on other listings.')]
@@ -1042,6 +1188,17 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
     an = Analysis(verdict="INFO", headline="", parsed=parsed, numbers=dict(nums), reply_subject=f"re: {st}")
     intents = parsed.intents
     sms_tail = " Reply STOP to opt out."
+
+    if "HARD_PASS" in intents:
+        # 2026-11-17 (1534 Asbury Ave, 13 N 6th Ave): the door is closed in writing. No reply, no LOI, no follow-up;
+        # record() marks the lead DEAD and human-only, and gmail_autopilot dismisses the row ("hard_pass").
+        an.kind, an.verdict = "hard_pass_no_reply", "RED"
+        an.headline = "HARD PASS: NO REPLY, LEAD MARKED DEAD"
+        an.reply_text, an.sms_text, an.followup_at = "", "", None
+        an.stage_to = LeadStage.DEAD
+        an.actions = ["No reply: the agent closed the door. The lead is dead and human-only: nothing more goes to this "
+                      "agent about this house, by itself or from a draft."]
+        return an
 
     wait = wait_promise(text, ao._eastern(now))
     if wait is not None and "OPT_OUT" not in intents:
@@ -1636,6 +1793,9 @@ def record(session: Session, lead: Lead, analysis: Analysis, raw_text: str, *, n
         lead.notes = "\n".join(x for x in (lead.notes, f"{when:%Y-%m-%d}: agent says under contract; check back") if x)
     if parsed.new_ask:
         apply_price_drop(session, lead, parsed.new_ask, when)
+    if "HARD_PASS" in parsed.intents:
+        from engine import deal_locks as dl
+        dl.mark_dead(session, lead, "hard_pass", now=when, lock_email=hard_pass_abusive(raw_text))
     session.flush()
     return inter
 

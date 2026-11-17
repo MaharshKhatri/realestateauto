@@ -373,6 +373,8 @@ def build_packet(session: Session, lead: Lead, generate_loi: bool = True, out_ro
         summary.append(f"Offer: {hc.money(lf.anchor)} cash, as-is, no mortgage or appraisal contingency"
                        + (f"; up to {hc.money(lf.best)} with a 10-business-day inspection period"
                           if lf.best and lf.anchor and lf.best > lf.anchor else "") + ".")
+        if hc.net_to_seller_on():
+            summary.append(hc.net_to_seller_line())   # operator 2026-11-17: on every priced offer e-mail
         if lf.track == "SHORT_SALE":
             summary.append("Short sale: the agent submits our offer to the lender; the short-sale negotiation stays "
                            "with the agent and the seller's attorney.")

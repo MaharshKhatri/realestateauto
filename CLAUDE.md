@@ -1775,6 +1775,48 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   auto trigger had already decided. Those notes sort first among queued cold mail (`firm_outbox.send_due`) and take the
   drip's next cold slot (`firm_outbox.pof_note_waiting` -> `cold_guard.yield_to_notes(priority=True)`). Never a claim
   of proof of funds we don't have (CFA).
+- **Two-way cross-audit** (operator 2026-11-17): the operator drafts prompts in a strategist chat; before acting, every
+  status, reply, number and claim in a pasted prompt is checked against the live Gmail threads and the desk's numbers
+  (`[njw-brief]`; a sealed note `{"brief": "<street>"}` mails one); a newer e-mail, an unmentioned reply or a mismatch is
+  flagged and handled, and sent copy is corrected until every claim is true (first audit: a $98K profit that was $75.6K,
+  an "attorney-approved" walkthrough that was only "any time this week", competing $550K cash offers left out).
+- **Hard pass = dead, no reply** (`reply_negotiator.hard_pass`, intent HARD_PASS, `negotiation.hard_pass`,
+  `tests/test_hard_pass.py`; 2026-11-14 1534 Asbury Ave got the ceiling PDF two minutes after "Not interested ... wish you
+  the best in your home search", 2026-11-17 13 N 6th Ave "call other agents with nonsense"): "not interested" (nothing
+  after but thanks / at this time), "wish you the best ... search", "call other agents", "nonsense", "we went thru this
+  already", "stop wasting my time" win over every other intent (never in a question or after if / unless): kind
+  `hard_pass_no_reply`, no draft, no LOI, the row dismissed, the lead DEAD + human-only (`deal_locks.mark_dead`; the
+  agent's address too when they said go away altogether). `deal_locks.hard_passed` re-reads every inbound reply on the
+  lead, even one we answered by mistake, and `agent_outreach.deliver` refuses any e-mail on a dead or hard-passed lead.
+  "The accepted offer is above asking" is another buyer's deal (UNDER_CONTRACT), never ACCEPT. Note items on a lead:
+  `"dead": "<reason>"` (DEAD, follow-up cleared, human-only, replies closed) and `"quiet_checkback_days": N` (replies
+  closed, no e-mail, next touch N days out at 10:00); run log `dead_marked` / `quiet_checkbacks`.
+- **Net-to-seller line** (`outreach.net_to_seller`, `human_copy.net_to_seller_line`): every priced agent e-mail (Touch 2,
+  negotiator priced answers, `send_custom_reply` with a price, listed-foreclosure packets) carries one sentence under the
+  signature: unrepresented principal buyer so no buyer-agent commission is requested from the seller; truly as-is, $0
+  inspection or repair credits, unwanted items may stay; all cash, no mortgage or appraisal contingency, closing in 21-30
+  days or on the seller's date. The LOI says the same (Closing row "Within 21-30 days after attorney review / due
+  diligence / contract signing, or on the Seller's preferred date" + a "Seller's net" row; `outreach.fast_close_days`).
+  Never that we pay the agent or touch their commission.
+- **Below-floor ballpark** (`negotiation.ballpark_math`, operator 2026-11-17, reversing the 2026-11-14 "no repair / tax /
+  carry math" rule for this case only): an agent who replied on an ask-first house (or one under the 75% floor) gets, once
+  per lead, "Nearby renovated sales run about $ARV; less roughly $REHAB in updates and about $CARRY in taxes, carrying and
+  closing costs (plus a margin for the risk), that puts my as-is cash number around $FINAL. Would the seller consider a
+  written offer near that?" ($5K rounding, the final = best and final) instead of a no-number note: quant breakdown on
+  record, confidence >= 50, no HOLD / retail / FRFPA / skip, no ballpark or ceiling sent before. Not a written offer (no LOI,
+  `offer_amount` untouched); it auto-sends only where the no-price note did.
+- **Partner economics** (operator 2026-11-17; CLAUDE.md's earlier "no house's price, a rounded band only" partner-note rule is
+  relaxed by the operator's choice): `partner_auto.teaser_economics` adds to every automatic partner note "Target purchase
+  ~$X, est. rehab ~$Y, ARV ~$Z (nearby renovated sales), projected net investor profit ~$P (~N% ...)" (`pb.teaser_line`:
+  buyer basis = our offer + $10K, $10K rounding, profit $5K; old text when no numbers); still no street. After a partner
+  agrees not to go around us, `research_firm.waterfall_memo` queues in their thread `firm_outbox.waterfall_memo`: the top
+  1-3 live offers in their county (s1 live offers; not under contract with someone else, not no-assignment / PA, no
+  direct_buyer for someone else, `address_ok`) with specs, a truthful status ("my written offer of $X is with the listing
+  agent" only with an OFFER_SENT_TO_AGENT), contract + $10,000 = buyer basis, rehab, carry / money / closing, all-in, "ARV
+  estimate", resale net, profit and %, top 3 comps, and "none is under contract yet; once one is and attorney review ends,
+  I'd assign the contract to you at the buyer basis". No warm deal = nothing automatic (never "I don't have one under
+  contract today"). `off_market_only` buyers (a firm_target note item, or a reply like "if it's listed I'm not
+  interested") get no partner note about a listed house (`pb.pick(off_market=False)`). `tests/test_partner_waterfall.py`.
 - **Chat approvals go out through the connectors** (operator 2026-11-17): a YES or a dictated reply in a Claude chat is
   sent at once with the Gmail connector in the agent's own thread (business Gmail), calendar changes with the Calendar
   connector; the cloud desk's `sync_sent` imports it from Sent and closes the waiting reply, so nothing is sent twice.

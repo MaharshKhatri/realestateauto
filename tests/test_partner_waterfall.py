@@ -1,0 +1,223 @@
+"""Money-partner e-mails show the deal economics (operator 2026-11-17):
+
+1. the cold partner teaser adds rounded economics from the stored valuation (`partner_auto.teaser_economics`);
+2. a partner's one-sentence non-circumvention gets the Investor Profit Waterfall Memo on our warm deals in their county
+   (`research_firm.waterfall_memo`), never "I don't have one under contract today";
+3. off-market-only buyers never get a partner note about a listed house.
+"""
+from __future__ import annotations
+
+from datetime import timedelta
+from types import SimpleNamespace
+
+import pytest
+
+from core.config import settings
+from db.models import FirmOutbox, FirmReply, FirmTarget, Interaction
+from engine import firm_outbox as fo
+from engine import partner_blast as pb
+from tests.test_command_center import setup_paths  # noqa: F401 - pytest fixture
+from tests.test_gmail_autopilot import live  # noqa: F401 - pytest fixture
+from tests.test_partner_blast import SAT, SAT_ET, SPEC, _partner, _target, _world
+
+
+@pytest.fixture()
+def teaser(monkeypatch):
+    monkeypatch.setitem(settings(), "partner_auto", {**settings()["partner_auto"], "teaser_economics": True})
+
+
+@pytest.fixture()
+def memo_on(monkeypatch):
+    monkeypatch.setitem(settings(), "research_firm", {**settings()["research_firm"], "waterfall_memo": True})
+
+
+def _our_offer(db):
+    """_world's live offer (Asbury Park, $475,900 against a $535,000 ask), re-valued so a buyer at our offer + $10K
+    still makes money: ARV $700,000, $60,000 rehab."""
+    from db.models import Lead
+    ld = db.query(Lead).filter(Lead.offer_amount == 475900).one()
+    v = ld.property.current_valuation
+    v.arv_estimate = 700000
+    v.assumptions_json = {**(v.assumptions_json or {}), "quant": {"arv": 700000, "repairs": 60000,
+                                                                 "annual_taxes_used": 9000, "buyer_max": 495000}}
+    ld.property.beds, ld.property.baths, ld.property.sqft = 3, 2, 1650
+    ld.last_contact_at = SAT - timedelta(days=1)
+    db.flush()
+    return ld
+
+
+# -- 1. the cold teaser ----------------------------------------------------------------------------------------------
+def test_the_teaser_shows_rounded_economics_and_never_the_address(live, teaser):
+    db = live
+    _world(db)
+    ld = _our_offer(db)
+    e = pb.deal_economics(ld)
+    assert e["basis"] == 485900 and e["profit"] > 0
+    spec = pb.auto_spec(ld, "pof")
+    body = spec["buyer_body"]
+    assert "Target purchase ~$490,000, est. rehab ~$60,000, ARV ~$700,000 (nearby renovated sales)" in body
+    profit = int(round(e["profit"] / 5000) * 5000)
+    assert f"projected net investor profit ~${profit:,} (~{round(e['roi'] * 100)}% net return after rehab, taxes " \
+           "and closing)" in body
+    assert "475" not in body and "TEST ST" not in body.upper() and not fo.names_street(body)
+    assert "Target purchase" in spec["summary"] and "Target purchase" in spec["agent_body"]
+    res = pb.queue(db, {**spec, "key": "teaser"}, SAT_ET)               # the outbox takes it (no street, no blocks)
+    db.commit()
+    rows = db.query(FirmOutbox).filter(FirmOutbox.key.like("partner:teaser:%")).all()
+    assert res["blast_queued"] >= 1 and rows and all(r.status == "queued" for r in rows)
+    assert all("Target purchase ~$490,000" in r.body for r in rows)
+
+
+def test_no_profit_or_no_valuation_falls_back_to_the_plain_note(live, teaser, monkeypatch):
+    db = live
+    _world(db)
+    from db.models import Lead
+    ld = db.query(Lead).filter(Lead.offer_amount == 475900).one()      # ARV $500K: a buyer at $485,900 loses money
+    assert pb.teaser_line(ld) == ""
+    assert "Target purchase" not in pb.auto_spec(ld, "pof")["buyer_body"]
+    v = ld.property.current_valuation
+    v.is_current = False
+    db.flush()
+    assert pb.deal_economics(ld) is None and pb.teaser_line(ld) == ""
+    # and the setting off (the pre-2026-11-17 note) never adds it, even with good numbers
+    v.is_current = True
+    db.flush()
+    _our_offer(db)
+    monkeypatch.setitem(settings(), "partner_auto", {**settings()["partner_auto"], "teaser_economics": False})
+    assert "Target purchase" not in pb.auto_spec(ld, "pof")["buyer_body"]
+
+
+# -- 2. the waterfall memo after the agreement ----------------------------------------------------------------------
+def _agree(t, row, mid="<ok@shorepartners>"):
+    return SimpleNamespace(message_id=mid, subject="Re: " + row.subject, from_email=t.email,
+                           text="I agree not to contact the listing agent or seller directly without Maharsh.",
+                           in_reply_to=row.message_id, references=[row.message_id], received=SAT)
+
+
+def test_the_agreement_gets_the_waterfall_memo_in_their_thread(live, memo_on):
+    db = live
+    _world(db)
+    ld = _our_offer(db)
+    db.add(Interaction(lead_id=ld.id, channel="email", outcome="OFFER_SENT_TO_AGENT", occurred_at=SAT - timedelta(days=2)))
+    t, row = _partner(db)
+    db.commit()
+    r = fo.handle_reply(db, _agree(t, row), t.id, SAT)
+    db.commit()
+    assert fo.nda_signed(db.get(FirmTarget, t.id)) and r.status == "memo_sent"
+    memo = db.query(FirmOutbox).filter(FirmOutbox.key.like("memo:%")).one()
+    assert (memo.status, memo.kind, memo.priority, memo.in_reply_to) == ("queued", "reply", fo.PRIORITY_REPLY,
+                                                                        "<ok@shorepartners>")
+    body = memo.body
+    street = ld.property.street_address.title()
+    assert street in body and "Asbury Park" in body and "Monmouth County" in body       # the address may go now
+    assert "3 bed, 2 bath, 1,650 sqft, built 1925, taxes $9,000/yr, asking $535,000" in body
+    assert "my written offer of $475,900 is with the listing agent" in body
+    assert "Purchase price (my contract price): $475,900" in body and "+ Assignment fee: $10,000" in body
+    assert "= Your buyer basis: $485,900" in body and "= Total all-in: $" in body
+    assert "ARV estimate: $700,000" in body and "Projected net profit: $" in body and "verified" not in body
+    assert "Comparable sales: 9 Comp St, Newark 07106 ($480,000, 2026-08-01)" in body
+    assert "It isn't under contract yet. When it is and attorney review ends, I'd assign the contract to you at the " \
+           "buyer basis shown." in body and "redacted proof of funds" in body
+    assert "QUINN" not in body.upper()                                       # never the homeowner / defendant
+    assert "I don't have one under contract" not in body
+
+
+def test_status_says_negotiating_without_a_written_offer_and_nothing_goes_without_a_warm_deal(live, memo_on):
+    db = live
+    _world(db)
+    ld = _our_offer(db)
+    t, row = _partner(db)
+    db.commit()
+    db.get(FirmTarget, t.id).data_json = {"nda_signed": 1}
+    memo = fo.waterfall_memo(db, db.get(FirmTarget, t.id), now=SAT)
+    assert "I'm negotiating with the listing agent at $475,900; nothing is in writing yet." in memo
+    assert "written offer of" not in memo and "under contract with" not in memo
+    # a direct buyer lock for someone else, or a Daniel's Law suppression on the street: off the memo -> None
+    from engine import deal_locks as dl
+    dl.set_direct_buyer(db, ld.id, "Other Capital LLC")
+    assert fo.waterfall_memo(db, db.get(FirmTarget, t.id), now=SAT) is None
+    dl.set_direct_buyer(db, ld.id, "Matt Partner")                            # the partner himself is the buyer: fine
+    assert fo.waterfall_memo(db, db.get(FirmTarget, t.id), now=SAT)
+    from engine.compliance import suppress_address
+    p = ld.property
+    suppress_address(db, f"{p.street_address}, {p.city} NJ {p.zip_code}", source="daniels_law")
+    db.flush()
+    assert fo.waterfall_memo(db, db.get(FirmTarget, t.id), now=SAT) is None
+
+
+def test_no_warm_deal_or_setting_off_sends_nothing_and_leaves_the_reply_for_a_person(live, memo_on, monkeypatch):
+    db = live
+    _world(db)                                     # ARV $500K: no profit at the buyer basis -> not a deal to offer
+    t, row = _partner(db)
+    db.commit()
+    r = fo.handle_reply(db, _agree(t, row), t.id, SAT)
+    db.commit()
+    assert fo.nda_signed(db.get(FirmTarget, t.id)) and r.status == "new"
+    assert db.query(FirmOutbox).filter(FirmOutbox.key.like("memo:%")).count() == 0
+    monkeypatch.setitem(settings(), "research_firm", {**settings()["research_firm"], "waterfall_memo": False})
+    _our_offer(db)
+    t2 = _target(db, "nia@shorepartners.example", "investor_agent", name="Nia Partner")
+    from engine.streams.base import Outbound
+    row2 = fo.enqueue(db, Outbound(stream="s1", key=f"partner:asbury-1114:{t2.email}", to=t2.email,
+                                   subject="Two as-is Asbury Park houses", body="Hi Nia, two as-is deals.",
+                                   kind="partner_note", target_id=t2.id), SAT)
+    row2.status, row2.message_id = "sent", "<pn2@desk.example>"
+    db.commit()
+    fo.handle_reply(db, _agree(t2, row2, "<ok2@shorepartners>"), t2.id, SAT)
+    assert db.query(FirmOutbox).filter(FirmOutbox.key.like("memo:%")).count() == 0
+
+
+def test_the_memo_never_goes_before_the_agreement(live):
+    db = live
+    _world(db)
+    _our_offer(db)
+    t, _ = _partner(db)
+    assert fo.waterfall_memo(db, t, now=SAT) is None
+
+
+# -- 3. off-market-only buyers ---------------------------------------------------------------------------------------
+def test_off_market_only_buyers_skip_listed_house_notes(live):
+    db = live
+    from engine import cloud_desk as cd
+    _world(db)
+    key = "k" * 32
+    out = cd.apply_note(cd.seal_note([{"firm_target": {"kind": "flipper", "email": "quiet@offmkt.example",
+                                                       "org": "Quiet Offmarket LLC", "county": "Monmouth",
+                                                       "off_market_only": True}}], cd.public_hex(key)), key)
+    assert out["note_done"] == 1 and "note_errors" not in out, out
+    db.expire_all()
+    t = db.query(FirmTarget).filter_by(email="quiet@offmkt.example").one()
+    assert t.data_json.get("off_market_only")
+    assert "quiet@offmkt.example" not in [c.email for c in pb.pick(db, "Monmouth", 15, now=SAT, key="x")]
+    assert "quiet@offmkt.example" in [c.email for c in pb.pick(db, "Monmouth", 15, now=SAT, key="x", off_market=True)]
+    res = pb.queue(db, {**SPEC, "key": "listed"}, SAT_ET)
+    assert res["blast_queued"] >= 1
+    assert db.query(FirmOutbox).filter_by(to_email="quiet@offmkt.example").count() == 0
+    pb.queue(db, {**SPEC, "key": "pocket", "off_market": True}, SAT_ET)
+    assert db.query(FirmOutbox).filter_by(to_email="quiet@offmkt.example", kind="partner_note").count() == 1
+
+
+@pytest.mark.parametrize("text", ["If it's listed on the market I'm not interested.",
+                                  "We only buy off-market, sorry.",
+                                  "Off market deals only for us.",
+                                  "I don't buy anything listed."])
+def test_an_off_market_only_reply_flags_the_buyer_without_closing_it(live, text):
+    db = live
+    assert fo.classify(text) == "off_market_only"
+    t, row = _partner(db)
+    db.commit()
+    mail = SimpleNamespace(message_id=f"<om{abs(hash(text))}@x>", subject="Re: " + row.subject, from_email=t.email,
+                           text=text, in_reply_to=row.message_id, references=[row.message_id], received=SAT)
+    r = fo.handle_reply(db, mail, t.id, SAT)
+    db.commit()
+    t = db.get(FirmTarget, t.id)
+    assert t.data_json.get("off_market_only") and t.stage == "REPLIED" and r.status == "closed"
+    assert t.email in pb.off_market_only_emails(db)
+    assert fo.classify("Not interested.") == "not_interested"
+    assert fo.classify("Yes, send it over") == "interested"
+
+
+def test_a_plain_reply_is_not_off_market_only():
+    for text in ("Is it listed?", "Yes, interested if it's still on the market", "What's the list price?"):
+        assert fo.classify(text) != "off_market_only"
+    assert FirmReply  # imported for the module's own fixtures

@@ -685,6 +685,10 @@ def auto_touch2_block(session: Session, lead: Lead, analysis: Any, method: str |
     from engine.fast_track import is_listed_foreclosure, listed_foreclosure
     if not _cfg().get("auto_send_touch2", True):
         return "auto-send of the offer is off in settings"
+    from engine import deal_locks as _dl
+    dead = _dl.dead_reason(session, lead.id)
+    if dead:
+        return dead                                # a hard pass / dead lead: nothing goes out (2026-11-17)
     if (method or "").startswith("voice"):
         return ("they texted you" if method == "voice_text" else "they left you a voicemail") + \
             ": call them back, or text back from your phone (the drafted text is on the lead)"
@@ -738,7 +742,7 @@ def auto_touch2_block(session: Session, lead: Lead, analysis: Any, method: str |
             # 2026-11-05: Tracy answered "please submit an offer in writing" and got the same "what would the seller
             # need to net?" back. Asked once; the next answer is a number or the one fact the number needs: the packet
             # then asks for the missing facts (Rule 2, 2026-11-16), which may go once by itself.
-            if "facts_followup" not in (packet.reasons or []) or _ask_first_sends(session, lead.id) >= 2 \
+            if not ({"facts_followup", "ballpark"} & set(packet.reasons or [])) or _ask_first_sends(session, lead.id) >= 2 \
                     or asked_facts_before(session, lead.id):
                 return "we already asked what the seller needs: they want a written number (your call)"
         if agent.dnc_status == "dnc":
@@ -957,6 +961,16 @@ def handle(session: Session, mail: Mail, known: Known, now: datetime | None = No
     row.counter_amount = an.parsed.counter_amount
     row.analysis_json = _analysis_json(an)
     row.price = reply_price(an)
+    if "HARD_PASS" in an.parsed.intents:
+        # 2026-11-17 (1534 Asbury Ave: "Not interested ... wish you the best in your home search" got the ceiling e-mail
+        # and PDF again): no reply, ever; rn.record marked the lead DEAD and human-only. Anything else still waiting on
+        # the lead is closed too, so no queued Touch 2 or draft goes out behind it.
+        row.status, row.resolved_at = "dismissed", when
+        row.note = "hard_pass: the agent closed the door in writing; no reply, the lead is dead and human-only"
+        session.flush()
+        close_open_replies(session, lead.id, "hard_pass: the agent closed the door in writing")
+        session.flush()
+        return row
     if "ACK_WAIT" in an.parsed.intents:
         # ack_wait_quietly (2026-11-15, Joy at 77 Wagner Pl: "I'll send you a response on Monday" had drafted an answer
         # asking for a number): no e-mail, on any deal; the promised day is kept and the follow-up is the next business
@@ -974,6 +988,17 @@ def handle(session: Session, mail: Mail, known: Known, now: datetime | None = No
     from engine import deal_locks as dl
     if "NO_ASSIGNMENT" in an.parsed.intents:
         dl.mark_no_assignment(session, lead.id)        # also human-only from here
+    dead = dl.dead_reason(session, lead.id)
+    if dead:
+        # 2026-11-17: an earlier reply on this lead was a hard pass (stored before the rule, or with one of our e-mails
+        # after it), or the lead is dead: nothing goes out by itself; the operator sees it ([njw-hold]) and answers by
+        # hand if the door really reopened
+        if dead.startswith("hard_pass") and str(lead.status_stage or "") != "DEAD":
+            dl.mark_dead(session, lead, "hard_pass", now=when.replace(tzinfo=None) if when else None)
+        row.status = "needs_approval"
+        row.note = f"{dead} (nothing goes out by itself; answer by hand if the door really reopened)"[:500]
+        session.flush()
+        return row
     parked = parked_reason(session, lead, row, an)
     if dl.locked(session, lead_id=lead.id, email=mail.from_email):
         # human-only deal (operator 2026-11-14): nothing goes out by itself; the operator gets a [njw-hold] e-mail
@@ -1172,6 +1197,10 @@ def _send_auto(rid: int, *, now: datetime | None, smtp_factory: Any) -> bool:
             row.status, row.note = "needs_approval", "the lead is gone"
             return False
         from engine import deal_locks as dl
+        dead = dl.dead_reason(s, lead.id)
+        if dead:
+            row.status, row.note = "needs_approval", f"not sent: {dead}"[:500]
+            return False
         if dl.human_only(s, lead_id=lead.id, email=row.from_email):
             row.status, row.note = "needs_approval", "human-only deal: nothing goes out until you say YES"
             return False
@@ -1296,6 +1325,10 @@ def approve(session: Session, reply_id: int, *, subject: str | None = None, body
     if (row.match_method or "").startswith("voice"):
         raise ApprovalError("they texted or called you: call them back, or text back from your phone; to answer by "
                             "e-mail instead, use gmail --reply")
+    from engine import deal_locks as _dl
+    dead = _dl.dead_reason(session, lead.id)
+    if dead:
+        raise ApprovalError(f"blocked: {dead}")
     an = row.analysis_json or {}
     text = (body if body is not None and body.strip() else an.get("reply_text") or "").strip()
     if not text:
@@ -1389,7 +1422,11 @@ def approvable(session: Session) -> tuple[list[InboundReply], list[tuple[Inbound
                                .order_by(InboundReply.received_at)):
         an = row.analysis_json or {}
         agent = session.get(Contact, row.contact_id) if row.contact_id else None
-        if answered_since(session, row):
+        from engine import deal_locks as _dl
+        dead = _dl.dead_reason(session, row.lead_id) if row.lead_id else None
+        if dead:
+            held.append((row, dead))           # a hard pass / dead lead: never sent by itself (approve() refuses too)
+        elif answered_since(session, row):
             held.append((row, ANSWERED_ALREADY))
         elif not (an.get("reply_text") or "").strip():
             held.append((row, "no drafted answer: call them or dismiss it"))
@@ -1644,6 +1681,15 @@ def refresh_open_replies(session: Session, now: datetime | None = None, *, promo
         row.analysis_json, row.price = _analysis_json(an), reply_price(an)
         if old_counter and not an.parsed.counter_amount and lead.last_counter_amount == old_counter:
             lead.last_counter_amount = None
+        if "HARD_PASS" in an.parsed.intents:
+            # a hard pass read before the 2026-11-17 rule: closed with no reply, the lead dead and human-only
+            from engine import deal_locks as _dl
+            _dl.mark_dead(session, lead, "hard_pass", now=now_eastern(now).replace(tzinfo=None),
+                          lock_email=rn.hard_pass_abusive(text))
+            row.status, row.resolved_at = "dismissed", now_eastern(now)
+            row.note = "hard_pass (re-read): the agent closed the door in writing; no reply, the lead is dead"
+            n += 1
+            continue
         if "ACK_WAIT" in an.parsed.intents:
             # a waiting "I'll get back to you on Monday" (read before the ack_wait rule): closed, no e-mail, the
             # follow-up counted from when they wrote
@@ -1743,8 +1789,8 @@ def pick_cards(session: Session, limit: int, now: datetime | None = None) -> tup
     calling = held_for_calls(session, now_eastern(now).date())
     from engine import deal_locks as dl
     for c in deck["cards"]:
-        if c.get("lead_id") and dl.human_only(session, lead_id=c["lead_id"]):
-            continue                               # human-only deal: the operator writes to this agent
+        if c.get("lead_id") and (dl.human_only(session, lead_id=c["lead_id"]) or dl.dead_reason(session, c["lead_id"])):
+            continue                               # human-only / dead deal: nothing automatic to this agent
         why = auto_sendable(c)
         item = {"lead_id": c["lead_id"], "address": c["address"], "kind": c["kind"], "touch": c["touch"],
                 "agent": (c.get("agent") or {}).get("name")}
@@ -2285,6 +2331,8 @@ def send_custom_reply(session: Session, lead_id: int, text: str, *, subject: str
             body += ("\n" + "\n".join(sig)) if sig else ""
         elif not (op["phone"] and op["phone"] in body):
             body += "\n\nThanks,\n" + "\n".join(sig)
+        if price and hc.net_to_seller_on() and "nets the seller more" not in body:
+            body += "\n\n" + hc.net_to_seller_line()      # operator 2026-11-17: on every priced e-mail
         if price and not re.search(r"not assignable|assign|designate", body, re.I):
             body += "\n\n" + dl.short_disclosure(session, lead_id, op["company"])
     elif op["postal"] and op["postal"] not in body:
@@ -2308,6 +2356,8 @@ def send_custom_reply(session: Session, lead_id: int, text: str, *, subject: str
             foot.insert(0, f"Who's buying: an investor buying as a principal, not a licensed agent. The buyer is "
                            f"\"{buyer_entity()}\"; I may assign the contract to another investor, and the seller's "
                            f"price and terms stay the same.")
+        if price and hc.net_to_seller_on() and "nets the seller more" not in body:
+            foot.insert(0, hc.net_to_seller_line())
         body += gap + "\n".join(sig) + "\n\n" + "\n".join(foot)
     waiting = waiting_reply(session, lead_id)
     to = (to or "").strip().lower() or \

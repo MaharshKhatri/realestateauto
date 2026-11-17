@@ -204,6 +204,27 @@ def conversational_disclosure(company: str = "") -> str:
             "one I designate, which may include my investment partner) is named before attorney review ends.")
 
 
+def net_to_seller_on() -> bool:
+    """Every priced offer states why it nets the seller more (operator 2026-11-17; `outreach.net_to_seller`)."""
+    return bool((settings().get("outreach", {}) or {}).get("net_to_seller", True))
+
+
+def close_window() -> str:
+    """The closing window every priced e-mail and the LOI share: `outreach.fast_close_days`-`contracts.closing_days`."""
+    fast = int((settings().get("outreach", {}) or {}).get("fast_close_days", 21))
+    slow = int((settings().get("contracts", {}) or {}).get("closing_days", 30))
+    return f"{min(fast, slow)}-{max(fast, slow)} days"
+
+
+def net_to_seller_line() -> str:
+    """One sentence, three advantages (operator 2026-11-17). Never that we pay the agent or touch their commission:
+    only that no BUYER-agent commission is asked of the seller, which is true because the buyer is unrepresented."""
+    return ("Why it nets the seller more: I'm an unrepresented principal buyer, so no buyer-agent commission is requested "
+            "from the seller; it's truly as-is, with $0 inspection or repair credits, and the seller can leave unwanted "
+            f"items behind; and it's all cash, with no mortgage or appraisal contingency, closing in {close_window()} or "
+            "on the seller's preferred date.")
+
+
 def investor_disclosure(company: str) -> str:
     who = f'"{company} and/or assigns"' if company else '"the buyer and/or assigns"'
     return (f"Who's buying: we're real estate investors buying as principals, not licensed agents. The buyer is {who}; "

@@ -219,6 +219,26 @@ def _facts_table(f: dict[str, Any]) -> list[list[str]]:
             ["Annual taxes", money(f.get("annual_taxes"))]]
 
 
+def _net_on() -> bool:
+    from engine.human_copy import net_to_seller_on
+    return net_to_seller_on()
+
+
+def _net_close(after: str) -> str:
+    """'Within 21-30 days <after>, or on the Seller's preferred date': the same window as every priced e-mail."""
+    from engine.human_copy import close_window
+    return f"Within {close_window()} {after}, or on the Seller's preferred date"
+
+
+def _net_rows() -> list[list[str]]:
+    """The three reasons the offer nets the Seller more (operator 2026-11-17), on every LOI (NJ, PA, NY)."""
+    if not _net_on():
+        return []
+    return [["Seller's net", "Buyer is an unrepresented principal, so no buyer-agent commission is requested from "
+                             "Seller; truly as-is, with $0 inspection or repair credits, and Seller may leave unwanted "
+                             "items behind; all cash, no mortgage or appraisal contingency"]]
+
+
 def build_loi(lead: Lead, price: float, today: date | None = None) -> Doc:
     today = today or date.today()
     cfg = _cfg()
@@ -260,12 +280,15 @@ def build_loi(lead: Lead, price: float, today: date | None = None) -> Doc:
                                "attorney, paid after attorney review ends"],
                    ["Inspection", f"{cfg.get('inspection_business_days', 10)} business days after attorney review; "
                                   "Buyer may cancel during that time and the deposit is returned"],
-                   ["Closing", f"On or before {cfg.get('closing_days', 30)} days after attorney review, at a New Jersey "
-                               "title company or attorney's office; Seller's liens paid from the proceeds"],
+                   ["Closing", (f"{_net_close('after attorney review')}, at a New Jersey "
+                                if _net_on() else f"On or before {cfg.get('closing_days', 30)} days after attorney "
+                                                  "review, at a New Jersey ")
+                               + "title company or attorney's office; Seller's liens paid from the proceeds"],
                    ["Possession", "Vacant and broom-clean at closing" if f.get("units") in (None, 1)
                     else "Vacant, or subject to existing leases with rent roll and security deposits transferred"],
                    ["Title", "Marketable and insurable title by bargain-and-sale deed with covenants"],
-                   ["Closing costs", "Each party pays its customary costs; Seller pays the NJ Realty Transfer Fee"]]),
+                   ["Closing costs", "Each party pays its customary costs; Seller pays the NJ Realty Transfer Fee"],
+                   *_net_rows()]),
         ("h2", "Disclosures"),
         ("ul", ["Buyer is a real estate investor acting as a principal — **not a licensed real estate broker or agent** — "
                 "and does not represent the Seller.",
@@ -330,8 +353,9 @@ def _build_loi_state(lead: Lead, price: float, today: date, state: str) -> Doc:
                 ["Inspection & due diligence", f"{days} business days after the agreement of sale is signed. Buyer may "
                                                "inspect, review title and terminate for any reason in that time with a "
                                                "full refund of the deposit"],
-                ["Closing", f"On or before {closing_days} days after the due-diligence period, at a Pennsylvania title / "
-                            "settlement company; Seller's liens paid from the proceeds"],
+                ["Closing", (_net_close("after the due-diligence period") if _net_on() else
+                             f"On or before {closing_days} days after the due-diligence period")
+                            + ", at a Pennsylvania title / settlement company; Seller's liens paid from the proceeds"],
                 ["Closing costs", "Realty transfer tax (state and local) split equally between Buyer and Seller as "
                                   "customary; each party pays its other customary costs"],
                 ["Structure", "Direct purchase as principal: one deed and one transfer tax, no assignment"]]
@@ -353,8 +377,9 @@ def _build_loi_state(lead: Lead, price: float, today: date, state: str) -> Doc:
                 ["Inspection", f"{days} business days of physical inspection before the contract of sale is signed; "
                                "Buyer may withdraw this offer during that time"],
                 ["Contract", "Drafted by the Seller's attorney; reviewed and approved by the Buyer's attorney"],
-                ["Closing", f"On or before {closing_days} days after the contract of sale is signed, at a New York "
-                            "title closing; Seller's liens paid from the proceeds"],
+                ["Closing", (_net_close("after the contract of sale is signed") if _net_on() else
+                             f"On or before {closing_days} days after the contract of sale is signed")
+                            + ", at a New York title closing; Seller's liens paid from the proceeds"],
                 ["Closing costs", "Seller pays the New York State real estate transfer tax and any city transfer tax; "
                                   "each party pays its own attorney and other customary costs"]]
         assign_line = (f"Buyer is {direct}, purchasing directly; this offer and the contract of sale are not assignable."
@@ -379,7 +404,8 @@ def _build_loi_state(lead: Lead, price: float, today: date, state: str) -> Doc:
                    *rows,
                    ["Possession", "Vacant and broom-clean at closing" if f.get("units") in (None, 1)
                     else "Vacant, or subject to existing leases with rent roll and security deposits transferred"],
-                   ["Title", f"Marketable and insurable title, insured by a {place} title insurer"]]),
+                   ["Title", f"Marketable and insurable title, insured by a {place} title insurer"],
+                   *_net_rows()]),
         ("h2", "Disclosures"),
         ("ul", ["Buyer is a real estate investor acting as a principal — **not a licensed real estate broker or agent** — "
                 "and does not represent the Seller.", assign_line, attorney]),

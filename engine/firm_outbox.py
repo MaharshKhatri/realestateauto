@@ -215,6 +215,182 @@ def nc_ask_text(session: Session, target: FirmTarget, blast_key: str | None) -> 
     return f"{hello} thanks for getting back to me. {summary} " + ask
 
 
+# ---- The Investor Profit Waterfall Memo (operator 2026-11-17): once a partner signed the one-sentence
+# non-circumvention, the answer is our warm deals in their county with the full math (never "I don't have one under
+# contract today"). Allowed to carry street addresses only because nda_signed is set; every other partner rule holds.
+def _money(x: float | None) -> str:
+    return f"${float(x or 0):,.0f}"
+
+
+def _target_counties(session: Session, target: FirmTarget) -> list[str]:
+    """FirmTarget.county, else the county list in data_json, else where its own records place it (s1)."""
+    def norm(c: Any) -> str:
+        return re.sub(r"(?i)\s+county$", "", str(c or "").strip()).title()
+    if (target.county or "").strip():
+        return [norm(target.county)]
+    data = target.data_json if isinstance(target.data_json, dict) else {}
+    listed = data.get("counties")
+    if isinstance(listed, str):
+        listed = [x for x in re.split(r"[,;/]", listed)]
+    if isinstance(listed, list) and [c for c in listed if str(c).strip()]:
+        return [norm(c) for c in listed if str(c).strip()]
+    try:
+        from engine.streams import s1_acquisitions as s1
+        return sorted({norm(c) for c in s1.target_counties(session, [target], utcnow()).get(target.id, set()) if c})
+    except Exception:                                    # noqa: BLE001 - no area known: nearest by our live offers
+        return []
+
+
+def _other_contract(session: Session, lead: Any) -> bool:
+    """The listing agent's newest reply says the house is under contract with someone else (a backup is still live)."""
+    from db.models import InboundReply
+    rep = session.scalar(select(InboundReply).where(InboundReply.lead_id == lead.id,
+                                                    InboundReply.status.notin_(("bounce", "auto_reply")))
+                         .order_by(InboundReply.created_at.desc()).limit(1))
+    intents = set((rep.intents_json or []) if rep is not None else [])
+    return "UNDER_CONTRACT" in intents and "BACKUP" not in intents
+
+
+def _offer_sent(session: Session, lead: Any) -> bool:
+    from db.models import Interaction
+    return bool(session.scalar(select(Interaction.id).where(Interaction.lead_id == lead.id,
+                                                            Interaction.outcome == "OFFER_SENT_TO_AGENT").limit(1)))
+
+
+def _top_comps(session: Session, v: Any, n: int = 3) -> list[str]:
+    from engine.compliance import address_suppressed
+    comps = [c for c in (v.comps_json or []) if isinstance(c, dict) and c.get("address") and c.get("sold_price")]
+    comps.sort(key=lambda c: (c.get("bucket") != "renovated", float(c.get("distance_mi") or 99),
+                              -float(c.get("sold_price") or 0)))
+    out = []
+    for c in comps:
+        if address_suppressed(session, str(c["address"])):
+            continue
+        when = str(c.get("sold_date") or "")[:10]
+        out.append(f"{c['address']} ({_money(c['sold_price'])}{', ' + when if when else ''})")
+        if len(out) >= n:
+            break
+    return out
+
+
+def warm_deals(session: Session, target: FirmTarget, limit: int = 3, now: datetime | None = None) -> list[Any]:
+    """Our live offers a partner may hear about after the agreement: their county first, then the rest (newest
+    contact first); never under contract with someone else, no-assignment, a direct buyer other than them, a
+    non-assignable state, a suppressed address, or a house without the numbers."""
+    from core.states import assignable, property_state
+    from engine import deal_locks as dl
+    from engine import partner_blast as pb
+    from engine.streams import s1_acquisitions as s1
+    from engine.streams.base import address_ok
+    ref = now or utcnow()
+    who = {pb.brokerage_key(x) for x in (target.org, target.name) if x}
+    counties = _target_counties(session, target)
+    deals = []
+    for lead in s1.live_offers(session, ref, days=21):
+        p = lead.property
+        if lead.status_stage in ("DEAD", "DO_NOT_CONTACT", "CLOSED", "UNDER_CONTRACT", "ASSIGNED") or p is None:
+            continue
+        if _other_contract(session, lead) or dl.no_assignment(session, lead.id) or not assignable(property_state(p)):
+            continue
+        buyer = dl.direct_buyer(session, lead.id)
+        if buyer and pb.brokerage_key(buyer) not in who:
+            continue
+        econ = pb.deal_economics(lead)
+        if not address_ok(session, p) or econ is None or econ["profit"] <= 0:
+            continue                                  # no address we may name, or no profit to show: not offered
+        deals.append(lead)
+    local = {c.lower() for c in counties}
+    deals.sort(key=lambda ld: (pb._county(ld.property.county).lower() not in local if local else False,
+                               -(ld.last_contact_at or datetime.min).timestamp() if ld.last_contact_at else 0))
+    return deals[:limit]
+
+
+def _specs(p: Any, ask: float | None) -> str:
+    bits = []
+    units = int(p.dwellings or 1)
+    if units > 1:
+        bits.append(f"{units}-family")
+    if p.beds:
+        bits.append(f"{p.beds:g} bed")
+    if p.baths:
+        bits.append(f"{p.baths:g} bath")
+    if p.sqft:
+        bits.append(f"{int(p.sqft):,} sqft")
+    if p.year_built:
+        bits.append(f"built {p.year_built}")
+    if p.annual_taxes:
+        bits.append(f"taxes {_money(p.annual_taxes)}/yr")
+    if ask:
+        bits.append(f"asking {_money(ask)}")
+    return ", ".join(bits)
+
+
+def waterfall_memo(session: Session, target: FirmTarget, limit: int = 3, now: datetime | None = None) -> str | None:
+    """The Investor Profit Waterfall Memo for a partner who signed the non-circumvention (`nda_signed`): the top 1-3
+    warm deals in their county with the street, specs, a truthful status line, the waterfall (our price + the
+    assignment fee = their basis, + rehab and carry = all-in, ARV estimate and resale net, projected profit) and three
+    comparable sales. None when there is no warm deal or they haven't signed (nothing goes by itself)."""
+    from engine import partner_blast as pb
+    from engine.streams.s2_deal_desk_saas import greeting
+    from engine.underwriter import asking_price
+    if not nda_signed(target):
+        return None
+    deals = warm_deals(session, target, limit, now)
+    if not deals:
+        return None
+    hello = greeting(target.name) if target.name and target.kind not in ("flipper",) else "Hello,"
+    n = len(deals)
+    lines = [f"{hello} thank you. Here {'is the deal' if n == 1 else f'are the {n} deals'} I'm working on now, with "
+             "the full numbers as I run them:"]
+    for i, lead in enumerate(deals, 1):
+        p = lead.property
+        e = pb.deal_economics(lead)
+        v = p.current_valuation
+        town = (p.city or re.sub(r"(?i)\s+(city|twp|township|boro|borough|town)$", "", p.municipality or "")).strip()
+        street = re.sub(r"\s+", " ", (p.street_address or "").strip()).title()
+        try:
+            from core.text import postal_title
+            street = postal_title(p.street_address or "") or street
+        except Exception:                                # noqa: BLE001 - plain title case is fine
+            pass
+        where = ", ".join(x for x in (street, town.title(), f"{pb._county(p.county)} County") if x)
+        if _offer_sent(session, lead):
+            status = f"Status: my written offer of {_money(lead.offer_amount)} is with the listing agent."
+        else:
+            status = (f"Status: I'm negotiating with the listing agent at {_money(lead.offer_amount)}; nothing is in "
+                      "writing yet.")
+        soft = e["taxes_held"] + e["carry"] + e["capital"] + e["closing"]
+        block = ["", f"{i}. {where}"]
+        specs = _specs(p, asking_price(p))
+        if specs:
+            block.append(f"   {specs}")
+        block += [
+            f"   {status}",
+            f"   Purchase price (my contract price): {_money(e['offer'])}",
+            f"   + Assignment fee: {_money(e['fee'])}",
+            f"   = Your buyer basis: {_money(e['basis'])}",
+            f"   + Rehab estimate: {_money(e['rehab'] + e['contingency'])} (incl. {_money(e['contingency'])} "
+            "contingency)",
+            f"   + Taxes, insurance and utilities, cost of money and your closing over {e['months']} months: "
+            f"{_money(soft)}",
+            f"   = Total all-in: {_money(e['all_in'])}",
+            f"   ARV estimate: {_money(e['arv'])}; resale net after commission and transfer costs: "
+            f"{_money(e['resale_net'])}",
+            f"   Projected net profit: {_money(e['profit'])} ({e['roi'] * 100:.1f}% on the all-in)",
+        ]
+        comps = _top_comps(session, v) if v is not None else []
+        if comps:
+            block.append("   Comparable sales: " + "; ".join(comps))
+        lines += block
+    lines += ["", ("It isn't under contract yet. When it is and attorney review ends" if n == 1 else
+                   "None of these is under contract yet. When one is and attorney review ends")
+              + ", I'd assign the contract to you at the buyer basis shown. The ARV and rehab are my estimates from "
+              "public records and the listing, so please run your own numbers. "
+              + ("Reply if it fits, with a redacted proof of funds." if n == 1 else
+                 "Reply with which one fits and a redacted proof of funds.")]
+    return "\n".join(lines)
+
+
 def enqueue(session: Session, ob: Outbound, now: datetime | None = None) -> FirmOutbox | None:
     """Store one proposed e-mail under its key. Returns None when the key was already used (never twice).
 
@@ -793,10 +969,27 @@ _START = re.compile(r"(^\s*(start|let'?s start|start it|sign (me|us) up|i'?m in|
                     r"\bsend (me |us )?(the |an )?(invoice|payment link|link to pay)\b|\bwe'?ll take it\b)", re.I)
 
 
+# "If it's listed on the market I'm not interested" (operator 2026-11-17): a buyer who only buys off-market. Not a no:
+# the target is flagged `off_market_only` and partner notes about MLS listings skip it (partner_blast.pick).
+_OFF_MARKET_ONLY = re.compile(
+    r"(\b(if|when|once)\s+(it'?s|it is|they'?re|they are|the (house|property|deal) is|its)\s+(already\s+)?"
+    r"(listed|on the (mls|market))\b[^.?!]{0,40}\b(not interested|no interest|pass|not for (me|us))|"
+    r"\b(only|strictly|just)\s+(buy|do|want|looking for|interested in|take)\s+(off[- ]market|pocket)|"
+    r"\boff[- ]market (deals |properties |houses )?only\b|"
+    r"\b(don'?t|do not|never|won'?t)\s+(buy|do|look at|want|touch)\s+(anything\s+)?(listed|mls|on[- ]market)\b|"
+    r"\bno (mls|listed|on[- ]market) (deals|properties|houses|listings)\b)", re.I)
+
+
+def off_market_only(text: str | None) -> bool:
+    return bool(_OFF_MARKET_ONLY.search(text or ""))
+
+
 def classify(text: str) -> str:
     t = (text or "").strip()
     if _OPT_OUT.search(t):
         return "opt_out"
+    if off_market_only(t):
+        return "off_market_only"
     if _NOT.search(t):
         return "not_interested"
     if _START.search(t):
@@ -869,12 +1062,15 @@ def handle_reply(session: Session, mail: Any, target_id: int, now: datetime | No
                     from_email=getattr(mail, "from_email", None), subject=(getattr(mail, "subject", "") or "")[:250],
                     received_at=getattr(mail, "received", None), body_text=text, intent=intent,
                     references_json=[*(getattr(mail, "references", []) or []), mail.message_id],
-                    status="closed" if intent in ("opt_out", "not_interested", "auto") else "new")
+                    status="closed" if intent in ("opt_out", "not_interested", "auto", "off_market_only") else "new")
     session.add(row)
     if t is not None and intent != "auto":
         first_yes = intent == "interested" and not sample_sent(session, t, stream)
         t.stage = {"opt_out": "OPTED_OUT", "not_interested": "LOST", "interested": "INTERESTED"}.get(intent, "REPLIED")
         t.next_touch_at = None
+        if intent == "off_market_only":
+            # not a no: an off-market-only buyer (partner notes about MLS listings skip it from now on)
+            t.data_json = {**(t.data_json or {}), "off_market_only": 1}
         for q in session.scalars(select(FirmOutbox).where(FirmOutbox.target_id == t.id, FirmOutbox.status == "queued",
                                                           FirmOutbox.kind.in_(COLD_KINDS))):
             q.status, q.reason, q.attachments_json = "skipped", f"target replied ({intent})", []
@@ -888,6 +1084,20 @@ def handle_reply(session: Session, mail: Any, target_id: int, now: datetime | No
             t.stage = "INTERESTED"
             t.data_json = {**(t.data_json or {}), "nda_signed": 1, "nda_at": _now(now).isoformat(timespec="minutes"),
                            "nda_via": "email"}
+            if cfg().get("waterfall_memo") and getattr(mail, "from_email", None):
+                # operator 2026-11-17 (a human had answered an agreement with "I don't have one under contract
+                # today"): the agreement gets the Investor Profit Waterfall Memo on our warm deals in their county at
+                # once, in their thread; no warm deal = nothing automatic, the reply waits for a person
+                memo = waterfall_memo(session, t, now=_now(now))
+                if memo:
+                    subj = re.sub(r"(?i)^\s*(re|fwd?):\s*", "", getattr(mail, "subject", "") or "").strip()
+                    sent = enqueue(session, Outbound(stream=t.stream or "s1", key=f"memo:{mail.message_id}"[:200],
+                                                     to=mail.from_email, subject=f"Re: {subj}"[:250], body=memo,
+                                                     priority=PRIORITY_REPLY, kind="reply", target_id=t.id,
+                                                     in_reply_to=mail.message_id, commercial=False), now)
+                    if sent is not None and sent.status == "queued":
+                        row.status = "memo_sent"
+                        t.data_json = {**(t.data_json or {}), "memo_sent": _now(now).isoformat(timespec="minutes")}
         elif intent in ("interested", "question") and not nda_signed(t) and \
                 not (t.data_json or {}).get("nc_ask_sent") and getattr(mail, "from_email", None) and \
                 session.scalar(select(FirmOutbox.id).where(FirmOutbox.target_id == t.id,

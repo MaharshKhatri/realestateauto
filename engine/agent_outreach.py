@@ -390,6 +390,8 @@ def build_packet(lead: Lead, agent: Contact | None = None, generate_loi: bool = 
         # One firm number and one set of terms, the same as the attached LOI (2026-11-03 audit: "Option 1" had no
         # inspection and a 21-day close while the LOI said a 10-day inspection and 30 days).
         terms = [f"Offer: {hc.money(anchor)} cash, as-is." + (" A 1-page written offer is attached." if attach else "")]
+        if hc.net_to_seller_on():
+            terms.append(hc.net_to_seller_line())    # operator 2026-11-17: the three reasons it nets the seller more
         # a tenant-occupied house gets both structures (2026-11-14, 1102 4th Ave): vacant at the offer, or the lease
         # assumed for less (engine/reply_negotiator.py::tenant_option_line)
         from engine import reply_negotiator as _rn
@@ -408,7 +410,17 @@ def build_packet(lead: Lead, agent: Contact | None = None, generate_loi: bool = 
         else:
             first_line = f"Quick question on your listing at {st}" + (f" in {town}" if town else "") + ". "
         again = session is not None and lead.id is not None and _asked_net(session, lead.id)
-        if again:
+        from engine import reply_negotiator as _rnb
+        ballpark = _rnb.ballpark_numbers(session, lead) if answered else None
+        if ballpark:
+            # operator 2026-11-17: the agent answered and asked for our number on a house we can't put in writing yet
+            # (ask-first, or under the 75% floor): an informal ballpark from the valuation, not an offer (no LOI)
+            paragraphs = [first_line
+                          + ("" if "ASKS_ROLE" in flags else
+                             "I'm an investor buying for myself or a partner investor, with no buyer's agent. ")
+                          + _rnb.ballpark_sentence(ballpark)]
+            reasons.append("ballpark")
+        elif again:
             # Rule 2 (operator 2026-11-16, 13 N 6th Ave: "What's your offer?" after we had asked the seller's net): never
             # the same net question twice; ask strictly for the facts the number still needs.
             facts = _missing_facts(lead, session)
@@ -425,7 +437,9 @@ def build_packet(lead: Lead, agent: Contact | None = None, generate_loi: bool = 
                         + (" As for seeing it, a few interior photos or a short video would help first, and it can be "
                            "walked during the inspection period once we agree on a price." if "ASKS_SHOWING" in flags
                            else "")]
-        terms = ["No price from me yet: I'd rather hear the seller's number than send one that misses.",
+        terms = [("That's a ballpark from public sales and my repair estimate, not a written offer; the written offer "
+                  "follows once the seller is in that range." if "ballpark" in reasons else
+                  "No price from me yet: I'd rather hear the seller's number than send one that misses."),
                  "Cash, as-is, no mortgage or appraisal contingency; "
                  + {"PA": "a 10-business-day inspection and due-diligence period.",
                     "NY": "an attorney-drafted contract and a 10-business-day inspection."}.get(
@@ -454,6 +468,8 @@ def build_packet(lead: Lead, agent: Contact | None = None, generate_loi: bool = 
         if kind == "offer":
             if anchor and _rn2.tenants_in_place(session, lead, set(flags)):
                 summary.append(_rn2.tenant_option_line(anchor))
+            if hc.net_to_seller_on():
+                summary.append(hc.net_to_seller_line())
             summary.append(dl.short_disclosure(session, lead.id, op["company"]))
     email = hc.compose(subject, f"Hi {first},", paragraphs, summary, op=op, summary_title=title)
     me = " ".join(x for x in (op["first"], "with " + op["company"] if op["company"] else "") if x) or "an investor"
@@ -719,7 +735,9 @@ def record_sent(session: Session, lead: Lead, packet: AgentPacket, channel: str,
         inter = Interaction(lead_id=lead.id, contact_id=contact.id if contact else None, channel=channel,
                             outcome=OPENER_OUTCOME if packet.kind == "opener" else "AGENT_INQUIRY_SENT",
                             notes=packet.subject, email_message_id=message_id,
-                            debrief_json={"packet": {"kind": packet.kind}, "engaged": engaged},
+                            debrief_json={"packet": {"kind": packet.kind, **({"ballpark": True} if "ballpark" in
+                                                                             (packet.reasons or []) else {})},
+                                          "engaged": engaged},
                             next_followup_at=first_followup(now, engaged),
                             occurred_at=_eastern(now))
         session.add(inter)
@@ -830,6 +848,10 @@ def deliver(packet: AgentPacket, *, session: Session, now: datetime | None = Non
         raise RuntimeError("agent has no e-mail address")
     from engine import deal_locks as dl
     from engine import human_copy as hc
+    dead = dl.dead_reason(session, packet.lead_id) if packet.lead_id else None
+    if dead:
+        # 2026-11-17 (1534 Asbury Ave): a hard pass or a dead lead gets nothing more, whoever drafted it
+        raise RuntimeError(f"blocked: {dead}")
     word = hc.personal_words(packet.subject, packet.email_body)
     if word:
         # operator 2026-11-14: never a personal schedule ("in classes", "after my exam") in a business e-mail

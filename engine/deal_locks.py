@@ -156,6 +156,72 @@ def unlock(session: Session, lead_id: int | None = None, email: str | None = Non
     _save(session, data)
 
 
+# -- dead leads (2026-11-17) -----------------------------------------------------------------------------------------
+# A hard pass in writing (engine/reply_negotiator.py HARD_PASS: "Not interested ... wish you the best in your home
+# search", "call other agents with nonsense", "we went thru this already") or a sealed note {"dead": "<reason>"} ends the
+# deal: the lead is DEAD, its follow-up cleared, and it is human-only, so nothing automatic goes to that agent about that
+# house again (Touch 2, auto-approved drafts, the outbound batch, the drip's nudges). agent_outreach.deliver refuses
+# every e-mail on a dead or hard-passed lead, whoever drafted it.
+DEAD_STAGES = {"DEAD", "DO_NOT_CONTACT"}
+
+
+def mark_dead(session: Session, lead: Any, reason: str, *, now: datetime | None = None,
+              lock_email: bool = False) -> None:
+    """DEAD, no follow-up, human-only (the lead; the agent's address too when `lock_email`), a dated note."""
+    reason = " ".join(str(reason or "dead").split())[:80] or "dead"
+    lead.status_stage = "DEAD"
+    lead.next_followup_at = None
+    stamp = f"{now or datetime.now():%Y-%m-%d}"
+    line = f"{stamp}: dead: {reason}"
+    if line not in (lead.notes or ""):
+        lead.notes = f"{lead.notes or ''}\n{line}".strip()[-4000:]
+    data = _state(session)
+    if int(lead.id) not in {int(x) for x in data["human_only_leads"]}:
+        data["human_only_leads"].append(int(lead.id))
+    if lock_email:
+        for e in lead_emails(session, int(lead.id)):
+            if e not in data["human_only_emails"]:
+                data["human_only_emails"].append(e)
+    data.setdefault("dead", {})[str(int(lead.id))] = reason
+    _save(session, data)
+
+
+def hard_passed(session: Session, lead_id: int | None) -> bool:
+    """Any inbound reply on the lead was a hard pass: stored that way, or read that way now (a row stored before the
+    rule), wherever it sits in the thread (one of our e-mails may have gone out after it)."""
+    if lead_id is None:
+        return False
+    from sqlalchemy import select
+
+    from db.models import InboundReply
+    from engine import reply_negotiator as rn
+    rows = session.execute(select(InboundReply.intents_json, InboundReply.body_text, InboundReply.match_method).where(
+        InboundReply.lead_id == int(lead_id), InboundReply.status.not_in(("bounce", "auto_reply")))).all()
+    if any("HARD_PASS" in (intents or []) for intents, _, _ in rows):
+        return True
+    if not rn.hard_pass_on():
+        return False
+    from engine.gmail_autopilot import strip_quoted
+    return any(body and (method or "") != "vip_pocket" and rn.hard_pass(strip_quoted(body)) for _, body, method in rows)
+
+
+def dead_reason(session: Session, lead_id: int | None) -> str | None:
+    """Why nothing may go to this lead's agent: "hard_pass: ..." / "dead: ...", or None."""
+    if lead_id is None:
+        return None
+    from db.models import Lead
+    lead = session.get(Lead, int(lead_id))
+    if lead is None:
+        return None
+    if hard_passed(session, lead.id):
+        return "hard_pass: the agent closed the door in writing; nothing more goes to them about this house"
+    stage = str(getattr(lead.status_stage, "value", lead.status_stage) or "")
+    if stage in DEAD_STAGES:
+        why = (_state(session).get("dead") or {}).get(str(int(lead.id)))
+        return f"dead: the lead is {stage.lower().replace('_', ' ')}" + (f" ({why})" if why else "")
+    return None
+
+
 def mark_no_assignment(session: Session, lead_id: int) -> None:
     data = _state(session)
     if int(lead_id) not in data["no_assignment"]:

@@ -572,6 +572,12 @@ def apply_note(blob: str, desk_key: str, *, now: datetime | None = None, smtp_fa
     - "close_replies": a short reason; every reply still waiting on the lead is closed (dismissed) with it, so the
       desk sends nothing more on it (the operator or Claude settled it: a call, a polite no, a "sharing with the
       sellers"); "channel" (call / email) is how the "call" outcome was heard;
+    - "dead": a short reason ("seller_passed", "hard_pass"): the deal is over: the lead goes DEAD, its follow-up is
+      cleared, it is human-only (deal_locks.mark_dead: nothing automatic ever goes to that agent about it, and
+      agent_outreach.deliver refuses any e-mail on it), every waiting reply is closed with the reason and the lead's
+      notes get "dead: <reason>" (run log: dead_marked);
+    - "quiet_checkback_days": N (1-365): every waiting reply is closed with no e-mail and the next touch is N days out
+      at 10:00 Eastern (run log: quiet_checkbacks);
     - "price": "firm" / "final" / "sent" with "{price}" in the reply: the desk's own locked number is written in and
       the LOI attached at it (`offer_math.note_price`); a house that may not get a number in writing (HOLD, no living
       area, old comps, retail, FRFPA, offered above today's final) is refused and nothing is sent;
@@ -598,6 +604,7 @@ def apply_note(blob: str, desk_key: str, *, now: datetime | None = None, smtp_fa
     except Exception:                              # noqa: BLE001 - a bad note is reported, never printed
         return {"note_error": "unreadable"}
     done, errors, facts, firmed, priced, fallbacks = 0, [], 0, 0, 0, 0
+    dead_marked, quiet_checkbacks = 0, 0
     why: list[str] = []
     for item in [i for i in items if isinstance(i, dict) and isinstance(i.get("operator"), dict)]:
         try:
@@ -795,11 +802,15 @@ def apply_note(blob: str, desk_key: str, *, now: datetime | None = None, smtp_fa
                             fo.set_stage(s, t, str(item["stage"]))
                 else:
                     t = dict(item["firm_target"])
+                    data = dict(t.get("data")) if isinstance(t.get("data"), dict) else {}
+                    if "off_market_only" in t:
+                        # a buyer who said a listed house doesn't interest them: partner notes about MLS listings
+                        # skip it (partner_blast.pick); false clears it
+                        data["off_market_only"] = 1 if t.get("off_market_only") else 0
                     row = fo.upsert_target(s, kind=str(t.get("kind") or "other"), stream=str(t.get("stream") or "s2"),
                                            email=t.get("email"), org=t.get("org"), name=t.get("name"),
                                            phone=t.get("phone"), website=t.get("website"), town=t.get("town"),
-                                           county=t.get("county"), source=t.get("source"),
-                                           data=t.get("data") if isinstance(t.get("data"), dict) else None)
+                                           county=t.get("county"), source=t.get("source"), data=data or None)
                     if row is None:
                         raise ValueError("firm target needs an e-mail or a website / phone")
                     if t.get("stage"):
@@ -935,6 +946,24 @@ def apply_note(blob: str, desk_key: str, *, now: datetime | None = None, smtp_fa
                     # rolled back the record of a sent e-mail)
                     why_closed = close.strip() if isinstance(close, str) else "settled"
                     gm.close_open_replies(s, lead_id, "closed from the chat: " + why_closed[:120])
+                if item.get("dead"):
+                    # {"dead": "seller_passed"} (2026-11-17): the deal is over. DEAD, follow-up cleared, human-only (no
+                    # Touch 2, draft, nudge or batch card ever goes to this agent about it), every waiting reply closed.
+                    from engine import deal_locks as dl
+                    reason = str(item["dead"]).strip() if isinstance(item["dead"], str) else "dead"
+                    gm.close_open_replies(s, lead_id, f"dead: {reason[:80]}")
+                    dl.mark_dead(s, lead, reason, now=gm.now_eastern(now).replace(tzinfo=None))
+                    dead_marked += 1
+                if item.get("quiet_checkback_days") and not item.get("dead"):
+                    # {"quiet_checkback_days": 30}: close what's waiting with no e-mail, and check back in N days at
+                    # 10:00 Eastern (the agent said "maybe later"; nothing is sent now)
+                    days = int(float(item["quiet_checkback_days"]))
+                    if not 1 <= days <= 365:
+                        raise ValueError("quiet_checkback_days out of range")
+                    gm.close_open_replies(s, lead_id, f"quiet check-back in {days} days: no e-mail")
+                    day = gm.now_eastern(now).date() + timedelta(days=days)
+                    lead.next_followup_at = datetime.combine(day, datetime.min.time().replace(hour=10))
+                    quiet_checkbacks += 1
                 if item.get("followup_at") and not item.get("call"):
                     # A reply with no call: the next touch is this date (a 30-day check-in the agent agreed to).
                     lead.next_followup_at = datetime.fromisoformat(item["followup_at"]).replace(tzinfo=None)
@@ -965,6 +994,10 @@ def apply_note(blob: str, desk_key: str, *, now: datetime | None = None, smtp_fa
         except Exception as exc:                   # noqa: BLE001 - reported by name only
             errors.append(type(exc).__name__)
     out: dict[str, Any] = {"note_done": done, **blast}
+    if dead_marked:
+        out["dead_marked"] = dead_marked
+    if quiet_checkbacks:
+        out["quiet_checkbacks"] = quiet_checkbacks
     if facts:
         out["facts_saved"], out["now_firm"] = facts, firmed
     if priced:
