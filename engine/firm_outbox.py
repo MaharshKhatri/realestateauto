@@ -494,6 +494,12 @@ def note_share(session: Session, now: datetime | None = None) -> tuple[int, int,
     return sent, int(min(allowed, ceiling)), waiting
 
 
+def pof_note_waiting(session: Session) -> bool:
+    """A proof-of-funds partner note (partner_blast `pof-<lead>` blast) is queued: it takes the next cold slot."""
+    return bool(session.scalar(select(FirmOutbox.id).where(
+        FirmOutbox.status == "queued", FirmOutbox.key.like("partner:pof-%")).limit(1)))
+
+
 def notes_report(session: Session, hours: int = 24) -> dict[str, int]:
     """Counts only (the run log is public): partner / buyer notes created in `hours` by status, and the blocked /
     skipped ones by a short reason code (letters only, no address or domain), e.g. notes_queued, notes_skip_target."""
@@ -683,8 +689,10 @@ def send_due(session_factory: Any = None, *, now: datetime | None = None, smtp_f
                 pro_ids = select(FirmTarget.id).where(FirmTarget.kind.in_(PROFESSIONAL_KINDS))
                 q = q.where(or_(FirmOutbox.priority == PRIORITY_REPLY, FirmOutbox.target_id.is_(None),
                                 FirmOutbox.target_id.not_in(pro_ids)))
-            # replies first, then nudges (they finish a sequence already started), then first touches
-            row = s.scalar(q.order_by(FirmOutbox.priority, case((FirmOutbox.kind.in_(FIRST_TOUCH_KINDS), 1), else_=0),
+            # replies first, then proof-of-funds partner notes (needs_pof_priority), then nudges (they finish a
+            # sequence already started), then first touches
+            row = s.scalar(q.order_by(FirmOutbox.priority, case((FirmOutbox.key.like("partner:pof-%"), 0), else_=1),
+                                      case((FirmOutbox.kind.in_(FIRST_TOUCH_KINDS), 1), else_=0),
                                       FirmOutbox.created_at).limit(1))
             if row is None:
                 break

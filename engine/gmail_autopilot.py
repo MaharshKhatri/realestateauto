@@ -2196,7 +2196,8 @@ def drip_openers(limit: int, *, now: datetime | None = None, smtp_factory: Any =
             from engine import firm_outbox as fo
             n_sent, n_cap, waiting = fo.note_share(s, now)
             if cold_guard.yield_to_notes(s, now, opener_share=sent_today / max(limit, 1),
-                                         note_share=n_sent / max(n_cap, 1), notes_waiting=waiting and n_sent < n_cap):
+                                         note_share=n_sent / max(n_cap, 1), notes_waiting=waiting and n_sent < n_cap,
+                                         priority=fo.pof_note_waiting(s)):
                 opener_ok, yielded = False, True
         room = int((settings().get("outreach", {}) or {}).get("daily_email_limit", 25)) - ao.sent_last_24h(
             s, now, cold_only=True)

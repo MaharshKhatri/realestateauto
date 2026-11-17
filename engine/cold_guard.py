@@ -351,12 +351,13 @@ def note_cold_send(session: Session, now: datetime | None = None, rng: Any = Non
 
 
 def yield_to_notes(session: Session, now: datetime | None, *, opener_share: float, note_share: float,
-                   notes_waiting: bool, retry_minutes: float = 30) -> bool:
+                   notes_waiting: bool, retry_minutes: float = 30, priority: bool = False) -> bool:
     """The listing-agent drip gives this run's cold slot to a waiting partner / buyer note when the notes are further
-    behind their daily cap than the openers are behind theirs (2026-11-15: the drip ran first in every desk run and the
+    behind their daily cap than the openers are behind theirs, or always for a proof-of-funds partner note
+    (`priority`, 2026-11-17) (2026-11-15: the drip ran first in every desk run and the
     30 partner notes got no slot all day). A slot it gave up that no note used means the notes can't go right now
     (Sunday buyer notes, a held target): the drip doesn't give up another for `retry_minutes`."""
-    if not notes_waiting or note_share >= opener_share:
+    if not notes_waiting or (note_share >= opener_share and not priority):
         return False
     st = _state(session, CLOCK_KEY)
     y, used = st.get("yielded"), st.get("last_note")

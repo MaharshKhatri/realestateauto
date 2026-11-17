@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 
 from core.config import settings
-from db.models import ContactType, FirmOutbox, FirmReply, FirmTarget, InboundReply
+from db.models import ContactType, FirmOutbox, FirmReply, FirmTarget, InboundReply, SwarmState
 from engine import firm_outbox as fo
 from engine import partner_blast as pb
 from engine.crm import TZ
@@ -280,3 +280,34 @@ def test_the_partner_auto_answer_never_greets_a_brokerage_as_a_person(db):
     assert fo.nc_ask_text(db, t, None).startswith("Hello, thanks")
     t.name = "Pat Sample"
     assert fo.nc_ask_text(db, t, None).startswith("Hi Pat, thanks")
+
+
+def test_a_proof_of_funds_ask_after_our_offer_tags_the_deal_and_jumps_the_queue(live, monkeypatch):
+    """2026-11-17 (25 Leather Stocking Ln): the agent won't present our written offer without proof of funds -> the
+    deal is tagged needs_pof_priority and the county's top money partners (<= pof_limit) are queued at once, even
+    when the house was already decided once and the county heard from us; those notes go before other cold notes."""
+    from core.config import settings
+    from db.models import InboundReply
+    db = live
+    monkeypatch.setitem(settings(), "partner_auto", {**settings()["partner_auto"], "enabled": True,
+                                                     "pof_priority": True, "pof_limit": 10, "daily_sweep": False})
+    from engine import offer_math as om
+    monkeypatch.setattr(om, "firm_offer", lambda lead, session=None, **k: om.FirmOffer(tier="ask_first", final=470000,
+                                                                                      ask=520000))
+    _world(db)
+    warm = make_lead(db, sheriff_days=None, stale_listing=True, list_price=520000, dwellings=1,
+                     **{**MON, "lat": 40.224})
+    warm.offer_amount = 439700
+    add_contact(db, warm, contact_type=ContactType.LISTING_AGENT, name="Dee Pof", phone=None, email="dee@pof.example")
+    db.add(InboundReply(message_id="<p@pof>", lead_id=warm.id, from_email="dee@pof.example", status="needs_approval",
+                        intents_json=["POF_REQUEST"], created_at=SAT - timedelta(hours=1)))
+    db.add(SwarmState(key=pb.AUTO_KEY, value_json={"leads": {str(warm.id): "2026-11-13"}}))   # decided before the rule
+    db.commit()
+    out = pb.auto_run(db, SAT_ET)
+    db.commit()
+    assert out.get("pof_blasts") == 1 and out["auto_queued"] >= 1
+    assert str(warm.id) in pb.pof_priority(db)
+    rows = db.query(FirmOutbox).filter(FirmOutbox.key.like(f"partner:pof-{warm.id}:%")).all()
+    assert rows and all("439" not in r.body for r in rows)
+    assert fo.pof_note_waiting(db)
+    assert pb.auto_run(db, SAT_ET).get("pof_blasts", 0) == 0            # tagged once

@@ -608,6 +608,11 @@ partner_auto:
   daily_sweep: true                # every county with a live offer gets its co-buyer note again every house_gap_days
   house_gap_days: 7
   live_days: 21                    # a live offer: our number on the table and the agent in touch inside 21 days
+  pof_priority: true               # (2026-11-17) an agent asks for proof of funds after our written offer: tag the deal
+                                   # needs_pof_priority (swarm_state) and blast its county's top money partners at once
+  pof_limit: 10                    # partners per proof-of-funds blast
+  pof_max_per_day: 4               # proof-of-funds blasts a day (outside max_per_day and the county gap)
+  pof_recipient_gap_days: 3        # a partner noted in the last 3 days isn't noted again for it
 
 ai_batch:
   # engine/ai_batch.py + engine/ai_jobs.py (2026-11-15, the operator: "$91 of Claude credits expire in 4 days; turn them

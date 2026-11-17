@@ -296,6 +296,29 @@ def count_open(session: Session) -> int:
 
 # -- the automatic trigger (2026-11-14, the operator's CEO directive) ---------------------------------------------
 AUTO_KEY = "partner_auto"
+POF_KEY = "needs_pof_priority"        # swarm_state: lead id -> {"since", "county"} (operator 2026-11-17)
+
+
+def pof_priority(session: Session) -> dict[str, Any]:
+    """Deals whose listing agent asked for proof of funds after our written offer (`needs_pof_priority`)."""
+    from db.models import SwarmState
+    row = session.get(SwarmState, POF_KEY)
+    return dict(row.value_json or {}) if row is not None else {}
+
+
+def tag_pof(session: Session, lead: Any, county: str, today: str) -> bool:
+    """Tag a deal `needs_pof_priority` (once). True when the tag is new."""
+    from db.models import SwarmState
+    row = session.get(SwarmState, POF_KEY)
+    if row is None:
+        row = SwarmState(key=POF_KEY, value_json={})
+        session.add(row)
+    tags = dict(row.value_json or {})
+    if str(lead.id) in tags:
+        return False
+    tags[str(lead.id)] = {"since": today, "county": county}
+    row.value_json = tags
+    return True
 PRODUCT = {1: "single-family", 2: "2-family", 3: "3-family", 4: "4-family"}
 
 
@@ -384,15 +407,35 @@ def auto_run(session: Session, now: datetime | None = None) -> dict[str, int]:
     replies = session.scalars(select(InboundReply).where(
         InboundReply.created_at >= since, InboundReply.lead_id.is_not(None),
         InboundReply.status.notin_(("bounce", "auto_reply"))).order_by(InboundReply.created_at.desc())).all()
+    pof_today = 0
+    pof_tags = pof_priority(session)
     for rep in replies:
-        if used_today >= int(c.get("max_per_day", 2)):
-            break
-        if str(rep.lead_id) in done:
+        pof_on = bool(c.get("pof_priority", True)) and str(rep.lead_id) not in pof_tags
+        if str(rep.lead_id) in done and not pof_on:
             continue
         lead = session.get(Lead, rep.lead_id)
         stage = warm_stage(session, lead, rep) if lead is not None else None
+        if str(rep.lead_id) in done and stage != "pof":
+            continue                                      # decided once per house; only a new POF tag reopens it
         spec = auto_spec(lead, stage) if stage else None
         if spec is None:
+            continue
+        if stage == "pof" and pof_on:
+            # operator 2026-11-17 (25 Leather Stocking Ln): the agent won't present our written offer without proof of
+            # funds -> tag the deal and blast that county's top 5-10 money partners now, ahead of every other cold
+            # note; the county / daily blast gaps don't apply (own cap `pof_max_per_day`)
+            if pof_today >= int(c.get("pof_max_per_day", 4)):
+                continue
+            tag_pof(session, lead, spec["county"], today)
+            pof_tags[str(lead.id)] = {"since": today}
+            done[str(rep.lead_id)] = today
+            res = queue(session, {**spec, "key": f"pof-{lead.id}", "limit": int(c.get("pof_limit", 10)),
+                                  "partner_gap_days": float(c.get("pof_recipient_gap_days", 3))}, now)
+            out["pof_blasts"] = out.get("pof_blasts", 0) + 1
+            out["auto_queued"] += int(res.get("blast_queued", 0))
+            pof_today += 1
+            continue
+        if used_today >= int(c.get("max_per_day", 2)):
             continue
         done[str(rep.lead_id)] = today                    # decided once per house, blasted or not
         if _county_recent(session, spec["county"], int(c.get("county_gap_days", 7))):

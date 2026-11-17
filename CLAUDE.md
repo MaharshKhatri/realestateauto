@@ -1767,6 +1767,19 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   the money partner. The message text is never stored. `"subject"` + `"new_thread": true` + `"cc"` on a `firm_reply` item
   send the answer as a fresh e-mail (its own subject, no In-Reply-To, a Cc header; `firm_outbox.cc` column) to the same
   person: 2026-11-16, Matthew's full update "not buried in the 7-message thread".
+- **Proof of funds before presenting = priority partners** (operator 2026-11-17, 25 Leather Stocking Ln: "No offer can be
+  presented without proof of funds"; `partner_blast.auto_run`, `partner_auto.pof_*`, `tests/test_partner_blast.py -k proof`):
+  a POF_REQUEST reply on a house with our written offer tags the deal `needs_pof_priority` (swarm_state, lead id ->
+  since / county) and queues one blast to the county's top `pof_limit` (10) money partners at once (key `pof-<lead>`,
+  county + product + band only), outside `max_per_day` and the county gap (`pof_max_per_day` 4), even for a house the
+  auto trigger had already decided. Those notes sort first among queued cold mail (`firm_outbox.send_due`) and take the
+  drip's next cold slot (`firm_outbox.pof_note_waiting` -> `cold_guard.yield_to_notes(priority=True)`). Never a claim
+  of proof of funds we don't have (CFA).
+- **Chat approvals go out through the connectors** (operator 2026-11-17): a YES or a dictated reply in a Claude chat is
+  sent at once with the Gmail connector in the agent's own thread (business Gmail), calendar changes with the Calendar
+  connector; the cloud desk's `sync_sent` imports it from Sent and closes the waiting reply, so nothing is sent twice.
+  Sealed-note runs are for DB-only changes (offer_on_table, facts, locks). The Mac's wholesaling.db is stale after the
+  handoff: editing it reaches no one.
 - **The Claude batch burner** (2026-11-15, operator: "$91 of Claude credits expire in 4 days; turn them into permanent
   database assets"; `engine/ai_batch.py`, `engine/ai_jobs.py`, `tests/test_ai_batch.py`):
   - **Runtime**: Message Batches (50% price), model `ai_batch.model`; desk task `burn` (polls / ingests / submits for 80

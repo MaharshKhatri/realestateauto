@@ -57,7 +57,7 @@ def _pre_ceo_engine(monkeypatch):
                                                  "email_only_until": ""})
     monkeypatch.setitem(settings(), "clone", {**settings()["clone"], "enabled": False, "tiers": False})
     monkeypatch.setitem(settings(), "partner_auto", {**settings()["partner_auto"], "enabled": False,
-                                                     "daily_sweep": False})
+                                                     "daily_sweep": False, "pof_priority": False})
     monkeypatch.setitem(settings(), "deal_locks", {**(settings().get("deal_locks") or {}), "warm_human_only": False})
     monkeypatch.setitem(settings(), "firm", {**(settings().get("firm") or {}), "min_offer_to_ask": 0})
     from engine import quant_pricing as qp
