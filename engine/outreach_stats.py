@@ -33,6 +33,9 @@ def _norm(reason: str) -> str:
 def flat(f: dict[str, Any]) -> dict[str, Any]:
     """The funnel as plain scalars for the one-line public run log (which drops nested values)."""
     out: dict[str, Any] = {f"f_{k}": v for k, v in f.items() if isinstance(v, (int, float))}
+    for k in ("harvest_status", "harvest_error_kinds"):        # short codes only (status word, exception names)
+        if f.get(k):
+            out[f"f_{k}"] = str(f[k])[:80]
     for group in ("skip_top", "not_convertible_top"):
         for i, (why, n) in enumerate((f.get(group) or {}).items(), 1):
             out[f"f_{group}{i}"] = f"{n} x {why}"
@@ -110,7 +113,8 @@ def funnel(session: Session, now: datetime | None = None) -> dict[str, Any]:
         out["harvest_status"] = str(harvest.status or "")
         out["harvest_errors"] = int(harvest.error_count or len(harvest.errors or []))
         kinds = Counter(k.group(1) for e in (harvest.errors or [])
-                        if (k := re.search(r"\b([A-Z][A-Za-z]*(?:Error|Exception|Timeout|Blocked))\b", str(e))))
+                        if (k := re.search(r"\b([A-Z][A-Za-z]*(?:Error|Exception|Timeout|Blocked|Interrupt|Exit))\b",
+                                           str(e)) or re.match(r"\s*([A-Z][A-Za-z]{2,40}):", str(e))))
         if kinds:
             out["harvest_error_kinds"] = " ".join(f"{k}={v}" for k, v in kinds.most_common(4))
     result: dict[str, Any] = dict(out)
