@@ -2208,6 +2208,9 @@ def daily_openers(limit: int, *, at: str = "10:30", now: datetime | None = None,
     return out
 
 
+last_drip_skip = ""    # why the last drip_openers() call sent nothing (run log `drip_skip`)
+
+
 def drip_openers(limit: int, *, now: datetime | None = None, smtp_factory: Any = None,
                  sleep: Callable[[float], Any] | None = None) -> dict[str, Any] | None:
     """The scale-up drip (operator 2026-11-14: 80 listing-agent openers a day, 4.5-6.5 minutes apart, every day 8-8).
@@ -2219,16 +2222,21 @@ def drip_openers(limit: int, *, now: datetime | None = None, smtp_factory: Any =
     "on top" of the 80 and don't move the clock. The same picks, gates, caps and logging as the 🚀 batch.
     None = nothing due (off day, outside send hours, cold mail paused, nothing to send)."""
     from engine import cold_guard
+    global last_drip_skip
+    last_drip_skip = ""
     t = now_eastern(now)
     if limit <= 0 or t.weekday() not in opener_days() or not in_send_hours(now):
+        last_drip_skip = "off_hours"
         return None
     ok, _why = ao.smtp_ready()
     if not ok:
+        last_drip_skip = "smtp"
         return None
     today = t.date().isoformat()
     follow_cap = int((settings().get("outreach") or {}).get("drip_followups_per_run", 3))
     with session_scope() as s:
         if cold_guard.paused(s, now):
+            last_drip_skip = "paused"
             return None                            # bounces / a Gmail warning: openers wait
         row = s.get(SwarmState, DAILY_KEY)
         state = dict(row.value_json or {}) if row is not None else {}
@@ -2260,9 +2268,17 @@ def drip_openers(limit: int, *, now: datetime | None = None, smtp_factory: Any =
     if opener is not None:
         chosen.append(opener)                      # the new cold e-mail goes last, after the thread follow-ups
     if not chosen:
+        # why nothing went (counts-only run log): over the day's limit / a note's turn / the 24-hour cap / no card to
+        # pick / no opener card / off pace / the cold clock
+        last_drip_skip = ("limit" if sent_today >= limit else "yield_note" if yielded
+                          else "no_room" if room <= 0
+                          else "no_cards" if not picked
+                          else "no_opener_card" if opener_ok
+                          else "pace" if not cold_guard.on_pace(sent_today, limit, t) else "clock")
         return None
     with _campaign_lock:
         if campaign.running:
+            last_drip_skip = "busy"
             return None
         campaign.__init__()
         campaign.running, campaign.total = True, len(chosen)

@@ -254,3 +254,9 @@ def test_the_partner_note_report_counts_statuses_and_reasons_without_addresses(d
     assert r["notes_queued"] == 1 and r["notes_sent"] == 1 and r["notes_skipped"] == 2
     assert r["notes_block_street_address_before"] == 1 and r["notes_skipp_the_domain_doesn"] == 1
     assert not any("elm" in k or "flip" in k or any(c.isdigit() for c in k) for k in r)
+
+
+def test_drip_skip_reason_after_hours():
+    """A drip that sends nothing says why (run log `drip_skip`)."""
+    assert gm.drip_openers(80, now=datetime(2026, 11, 14, 21, 0, tzinfo=TZ)) is None
+    assert gm.last_drip_skip == "off_hours"

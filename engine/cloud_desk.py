@@ -1448,6 +1448,8 @@ def _work(task: str, *, approve_id: int | None, now: datetime | None, smtp_facto
                         out.update(openers=int(d.get("openers") or 0), nudges=int(d.get("followups") or 0),
                                    openers_today=int(d.get("openers_today") or 0),
                                    openers_ai_today=int(d.get("openers_ai_today") or 0))
+                    elif gm.last_drip_skip:
+                        out["drip_skip"] = gm.last_drip_skip
                 else:
                     d = gm.daily_openers(int(os.environ.get("DAILY_OPENERS", "30")),
                                          at=os.environ.get("OPENER_WAVES", "10:30,14:00,16:30"), now=now,
