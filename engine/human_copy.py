@@ -70,6 +70,20 @@ _GROUP_NAME = re.compile(r"(?i)^the(?:\s|$)|\b(?:group|team|realty|realtors?|ass
                          r"real estate|brokerage)\b")
 
 
+_HANDLE_WORDS = re.compile(r"(?i)realtor|realty|broker|homes|properties|sells")
+
+
+def handle_like(name: str | None, email: str | None = None) -> bool:
+    """A display name that is really an e-mail handle ("Stacystefanirealtor <stacystefanirealtor@gmail.com>", 2026-11-18):
+    one token that equals the address's local part, carries a brokerage word, or runs past 12 letters."""
+    words = (name or "").replace('"', " ").split()
+    if len(words) != 1:
+        return False
+    w = words[0].strip(".,").lower()
+    local = (email or "").split("@")[0].lower()
+    return bool(local and w == re.sub(r"[^a-z]", "", local)) or w == local or bool(_HANDLE_WORDS.search(w)) or len(w) > 12
+
+
 def first_name(name: str | None, fallback: str = "there") -> str:
     """The greeting name. A person: their first name. A team / office (2026-11-18: "Hi The,"): "<Group> Team" when the
     name is short and reads as a team ("The Smith Group" -> "Smith Group Team"), else the fallback ("there")."""

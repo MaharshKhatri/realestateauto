@@ -906,6 +906,10 @@ def writer_contact(lead: Lead, from_email: str | None, from_name: str | None,
     addr = (from_email or "").strip().lower()
     known = next((c for c in lead.contacts if c.email and c.email.strip().lower() == addr), None) if addr else None
     signed = signed_name(text)
+    if hc.handle_like(from_name, from_email):
+        from_name = ""                     # 2.2: "Stacystefanirealtor" is her address, not her name (stored: Stacy)
+    if signed and hc.handle_like(signed, from_email):
+        signed = ""
     if known is not None:
         # 3.4a (2026-11-18, Kathy vs the roster's Kathleen): the name they sign with wins, then their display name
         prefer = signed or (hc.first_name(from_name) if from_name and len((from_name or "").split()) <= 4 else "")

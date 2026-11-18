@@ -1772,6 +1772,23 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
         # 2026-11-10: and no volunteered weakness either ("I don't have a proof-of-funds letter today" read as "can't
         # close"). The process is stated, which is true: proof of funds comes with the signed contract (ours or the
         # disclosed assignee's) and the seller's attorney confirms it during attorney review.
+        on_table = float(lead.offer_amount or 0) or float(nums.get("last_offer") or 0)   # written, never the opening
+        if on_table or ballpark_sent(session, lead.id):
+            # 2.3 (2026-11-18, 1102 4th Ave: "Please send proof of funds" after the seller accepted $475,900 got "confirm
+            # the square footage ... so I can put a number in writing"): with an offer already on the table the POF ask
+            # is acknowledged for that offer / contract, never a facts question
+            an.headline = "PROOF OF FUNDS FOR THE OFFER ON THE TABLE"
+            sentences = ["Thanks, understood.",
+                         "Proof of funds comes with the signed contract, and the seller's attorney confirms it during "
+                         "attorney review" + (f"; the {hc.money(on_table)} cash offer stands as written." if on_table
+                                              else "."),
+                         "Send the draft contract over whenever it's ready."]
+            an.reply_text, an.style = _compose(an.reply_subject, first, sentences, hc.footer_lines(op), op, hc.DETAILS)
+            an.sms_text = f"Hi {first}, it's {me}. Proof of funds comes with the signed contract on {st}." + sms_tail
+            an.actions = ["They asked for proof of funds on an offer already on the table: answered without new "
+                          "questions. Send a real letter only when one is on file (the Vault)."] + an.actions
+            an.followup_at = _followup(now, 2)
+            return an
         an.headline = "PROOF OF FUNDS AT CONTRACT: FACTS FIRST"
         sentences = ["Fair question.",
                      "I'm buying as a principal: proof of funds comes with the signed contract, from me or my investment "

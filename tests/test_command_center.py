@@ -165,7 +165,8 @@ def test_followup_card_after_offer_is_due(db, setup_paths):
                    now=datetime(2026, 10, 20, 9, 0))
     card = ap.build_card(db, lead)
     assert card["kind"] == "followup" and card["subject"].startswith("following up on")
-    assert card["body"].startswith("Hi Pat,\n\nFollowing up on my note") and "--- Offer Summary ---" in card["body"]
+    assert card["body"].startswith("Hi Pat,\n\nFollowing up on my note")
+    assert "--- Offer Summary ---" not in card["body"] and "--- Details ---" not in card["body"]
     r = ap.send(db, lead.id, "sms")
     assert db.query(Interaction).filter_by(lead_id=lead.id, outcome="AGENT_FOLLOWUP_SENT").count() == 1
     assert r["stage"] == "OFFER_SENT_TO_AGENT"

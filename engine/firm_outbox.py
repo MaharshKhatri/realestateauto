@@ -827,6 +827,10 @@ def sent_24h(session: Session, now: datetime | None = None, priority: int | None
 # (pattern, replacement). The outbox never sends the old sentence.
 COPY_FIXES: list[tuple[str, Any]] = [
     (r"and expect to have one under contract soon", "and may have one under contract soon"),
+    # 2026-11-18 (Prompt 4 copy): a partner teaser queued before the change ("co-buy with me ... profit split on the
+    # resale") is rewritten to the new ask before it goes (one went out to a Mercer buyer at 2:40 PM)
+    (r"(?:Would|Could|Can|Do) you[^?.!\n]*?\bco-buy with me\b[^?!\n]*[?.!]", 'Would you (or a cash-buyer client you represent) want the full underwriting breakdown to take this down as-is with 100% of the renovation and resale upside?'),
+    (r"[^.?!\n]*\bprofit split on the resale\b[^.?!\n]*[.?!]", 'Would you (or a cash-buyer client you represent) want the full underwriting breakdown to take this down as-is with 100% of the renovation and resale upside?'),
     # 2026-11-14: every cold first touch under 45 words (s1 buy-box note, s6 tax packet, s9 cost-seg / 1031 feed)
     (r" in the (\$\S+) range and may have one under contract soon\. (.+?) buy cash in those areas, and what's (.+?) "
      r"\(towns, price, rehab level\) so I can send you the first one once it's under contract\?",
@@ -1010,6 +1014,7 @@ def send_due(session_factory: Any = None, *, now: datetime | None = None, smtp_f
     pro_ok = t_now.hour < int(cfg().get("professional_last_hour", 18)) and not (t_now.weekday() == 4 and t_now.hour >= 12)
     with scope() as s:
         expire_samples(s, now)
+        rewrite_queued(s)                       # 1.3 (2026-11-18): old teaser copy never goes out, desk run or note
         from engine import cold_guard
         held = cold_guard.paused(s, now)
         # The weekly ramp (`ramp`): first touches a day this week, split between deal-desk and specialty pitches in

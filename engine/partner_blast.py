@@ -258,6 +258,19 @@ def queue(session: Session, spec: dict[str, Any], now: datetime | None = None) -
     if any(fo.names_street(str(spec.get(k) or "")) for k in ("subject", "body", "buyer_body", "agent_body")):
         # never a street address in a partner note (operator 2026-11-14): town, type and a band only
         raise fo.AddressBlocked("a partner note must not name a street")
+    lid = spec.get("lead_id") or spec.get("lead")
+    if lid and auto_cfg().get("economics_gate", True):
+        # 2.4 (2026-11-18): a note's blast about a named deal is held to the same rules as the automatic ones
+        from db.models import Lead
+        from engine import deal_locks as dl
+        lead = session.get(Lead, int(lid))
+        if lead is None:
+            raise ValueError("partner_blast: no such lead")
+        if dl.tabled(session, lead.id):
+            raise ValueError("partner_blast: that deal is tabled")
+        e = deal_economics(lead)
+        if not qualifies(e):
+            raise ValueError("partner_blast: the deal is under the $45,000 / 15% partner gate")
     if (spec.get("summary") or spec.get("town")) and not spec.get("preview"):
         # what the automatic answer to a "yes" may say before the one-sentence agreement (firm_outbox.nc_ask_text)
         fo.save_partner_info(session, key, {"town": spec.get("town"), "summary": spec.get("summary")})

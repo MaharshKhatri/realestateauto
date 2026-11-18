@@ -1977,6 +1977,15 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   - **Note items**: `{"purge_outbox": ["106 Rockland", "$1,210,000"]}` skips every unsent row naming them (run log
     `outbox_purged`); `{"manual_sent": [{"email", "kind", "at"}]}` records an e-mail the operator sent by hand (a sent
     row, the target CONTACTED, its queued first touches skipped).
+- **Final polish, 2026-11-18** (`tests/test_final_polish_1118.py`): `human_copy.handle_like` drops a display name that is
+  really the address ("Stacystefanirealtor <stacystefanirealtor@gmail.com>": the local part, a brokerage word, or one
+  token over 12 letters) so `writer_contact` greets by the stored first name; a proof-of-funds ask on a lead with a
+  written offer gets "Proof of funds comes with the signed contract ...; the $X cash offer stands as written", never a
+  facts question; `partner_blast.queue` refuses a note blast whose `lead_id` is tabled or under the $45K / 15% gate;
+  `firm_outbox.send_due` runs `rewrite_queued` first, and COPY_FIXES turn the old "co-buy with me ... profit split" ask
+  into the new 100%-of-the-upside question. **Never dispatch a second desk note while one is pending**: desk.yml's
+  concurrency group keeps only the newest pending run, so the older note is cancelled (2026-11-18: the Prompt 3 note
+  was lost that way and re-sent with the next one).
 - **Chat approvals go out through the connectors** (operator 2026-11-17): a YES or a dictated reply in a Claude chat is
   sent at once with the Gmail connector in the agent's own thread (business Gmail), calendar changes with the Calendar
   connector; the cloud desk's `sync_sent` imports it from Sent and closes the waiting reply, so nothing is sent twice.
