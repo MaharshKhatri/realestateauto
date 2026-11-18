@@ -48,7 +48,10 @@ INTENTS = ("COUNTER", "ACCEPT", "REJECT", "AVAILABLE", "UNDER_CONTRACT", "POF_RE
            "NO_ASSIGNMENT",
            # "Not interested ... wish you the best in your home search" / "call other agents with nonsense" (2026-11-17):
            # no reply, the lead is dead and human-only (it wins over every other intent)
-           "HARD_PASS")
+           "HARD_PASS",
+           # 2026-11-18: "so I could be your buyer's agent" (3.3d), "how much is the deposit / what name and address?"
+           # (3.4d), and a terminal courtesy ("Please check back", "keep in touch"; 3.5): no e-mail, a timer only
+           "OFFERS_REP", "DEPOSIT_Q", "COURTESY_CLOSE")
 TOUCH2_FLAGS = ("ASKS_ROLE", "ASKS_SHOWING", "CALL_ME", "BACKUP")
 
 # -- amounts ------------------------------------------------------------------------------------------
@@ -223,7 +226,18 @@ PHRASES: dict[str, list[str]] = {
                r"he'?ll take (it|that)", r"she'?ll take (it|that)", r"that works for (us|them|the seller|me)", r"works for the seller",
                r"you got a deal", r"we'?re good at", r"go ahead and (send|write) (it|the offer)",
                r"(?<!the )(?<!an )accepted\b(?! an)(?! offer)"],
-    "REJECT": [r"not interested", r"no thanks", r"too low", r"won'?t work", r"will not work", r"wouldn'?t work",
+    "OFFERS_REP": [r"\b(?:could|can|would|happy to|glad to|i'?ll|will)\s+(?:be|act as|represent)\s+(?:you|your)"
+                   r"(?:\s+(?:as\s+)?(?:your\s+)?(?:buyer'?s?\s+)?(?:agent|realtor|rep))?",
+                   r"\bbe your (?:buyer'?s?\s+)?(?:agent|realtor)\b", r"\brepresent you\b", r"\bdual agen"],
+    "DEPOSIT_Q": [r"(?:how much|what(?:'s| is| would be)?)\s+(?:is\s+)?(?:the\s+|your\s+)?(?:deposit|escrow|emd|earnest)",
+                  r"\bdeposit after\b", r"\bescrow should be\b", r"\bbuyer'?s?\s+(?:full\s+|legal\s+)?(?:name|address|info)",
+                  r"\bwho (?:is|will be|would be) (?:the )?(?:buyer|purchaser)\b", r"\bname (?:and|&) address\b",
+                  r"\bwhat name\b[^.?!]{0,30}\b(?:contract|offer)\b"],
+    "REJECT": [r"not interested", r"no thanks", r"too low",
+               # "He will not be accepting your offer." (2026-11-18, 1555 Forge Pond Rd: read as a question, it got a
+               # beds / baths / sqft note after our written offer)
+               r"(?:will not|won'?t|is not|isn'?t|not)\s+(?:be\s+)?accept(?:ing)?\s+(?:your|the|this|that)\s+offer",
+               r"\bdeclin(?:e|ed|es|ing)\s+(?:your|the|this)\s+offer", r"\b(?:rejected|turned down)\s+(?:your|the)\s+offer", r"won'?t work", r"will not work", r"wouldn'?t work",
                # 2026-11-14 audit: four noes the reader missed ("no, this will not work", "He feel it is not offer he is
                # looking", "not looking for a sale to a flipper", "He would not go much below that")
                r"not (?:the |an? )?offer (?:he|she|they|the sellers?)(?:'?s| is| are| was)? ?looking",
@@ -687,8 +701,8 @@ def ballpark_numbers(session: Session | None, lead: Lead) -> dict[str, float] | 
     if preflight.check(lead).status == "HOLD" or om.condition(session, lead) == "retail":
         return None
     firm = om.locked(lead, om.firm_offer(lead, session))
-    if firm.tier == "skip" or not firm.final:
-        return None
+    if not firm.final:
+        return None                       # 3.3c (2026-11-18): a reach-only skip (under 65% of the ask) still gets it
     if session is not None and lead.id is not None and (dl.ceiling_sent(session, lead.id)
                                                         or ballpark_sent(session, lead.id)):
         return None
@@ -984,8 +998,9 @@ _WAIT = re.compile(
     r"|\bwill (?:get back to you|let you know|be in touch|respond|circle back|update you|send (?:you )?a response)\b"
     r"|\b(?:i'?ll|ill|i will|will) keep you (?:posted|updated|informed|in the loop)\b"
     # "Thank u for the offer . We will forward the email to seller ." (2026-11-17, 4 Richard Ter): it went to the seller
-    r"|\b(?:i|we)(?:'ll| will| am going to| are going to| have| just)?\s*(?:forward(?:ed)?|present(?:ed)?|pass(?:ed)?|"
-    r"share(?:d)?|run)\s+(?:it|this|that|the (?:e-?mail|offer|number|info)|your (?:e-?mail|offer|number))\s+"
+    r"|\b(?:(?:i|we)(?:'ll| will| am| are| am going to| are going to| have| just)?\s*|will\s+)(?:forward(?:ed|ing)?|"
+    r"present(?:ed|ing)?|pass(?:ed)?|share(?:d)?|run)\s+(?:(?:it|this|that|the (?:e-?mail|offer|number|info)|your "
+    r"(?:e-?mail|offer|number))\s+)?"
     r"(?:along\s+|over\s+|on\s+|by\s+)?(?:to|with)\s+(?:the |my |our )?(?:seller|owner|client)s?\b"
     r"|\b(?:waiting|still waiting|wait|waiting back) (?:to hear|on|for|until i hear) (?:back )?(?:from )?(?:the |my |our )?"
     r"(?:seller|owner|client|family|estate|attorney|lawyer|bank|lender|heir)s?\b"
@@ -1022,6 +1037,79 @@ class WaitPromise:
     day: str                          # the words they used ("Monday", "next week", "soon")
     promised: date
     followup: datetime                # the next business morning after the promised day, 9:30 Eastern (naive)
+
+
+# 3.5: quoted history never reaches the classifier (a reply that quotes our own offer must not read as theirs)
+_HISTORY = re.compile(r"(?:^|\s)(?:>\s*)?On\s+\w{3}[^\n]{0,160}?\bwrote:|-{3,}\s*Original Message\s*-{3,}|"
+                      r"\bFrom:\s[^\n]{1,120}?\bSent:\s|^\s*>", re.I | re.M)
+
+
+def strip_history(text: str | None) -> str:
+    """The agent's own words only: everything before "On ... wrote:", "-----Original Message-----", an Outlook
+    "From: ... Sent:" block or the first quoted (">") line."""
+    t = text or ""
+    m = _HISTORY.search(t)
+    return t[:m.start()].rstrip() if m else t
+
+
+# 3.5 (operator 2026-11-18): terminal courtesy replies, nothing to answer: "I will definitely contact you should anything
+# change(s)", "Please check back", "keep in touch", "best of luck with your search". No e-mail and no [njw-hold]; the
+# check-in is 12 days after a contract / backup conversation (in case it falls through), else 21 (the price gap).
+_COURTESY_CLOSE = re.compile(
+    r"(?i)\b(?:i|we)(?:'ll|\s+will|\s+would)?\s+(?:definitely\s+|certainly\s+|surely\s+|be\s+sure\s+to\s+)?"
+    r"(?:contact|reach\s+out\s+to|let|call|e-?mail|get\s+back\s+to)\s+you\b[^.?!]{0,40}?\b(?:should|if|when|in\s+case)\b"
+    r"[^.?!]{0,40}?\bchang|\bplease\s+(?:do\s+)?check\s+back\b|\b(?:let'?s\s+|we'?ll\s+|please\s+)?keep\s+in\s+touch\b|"
+    r"\b(?:best\s+of\s+luck|good\s+luck)\s+(?:with|in|on)\s+your\s+(?:home\s+)?search\b")
+_COURTESY_NOT = re.compile(r"(?i)not\s+(?:at\s+all\s+)?interested|nonsense|other\s+agents?|wast(?:e|ing)\s+(?:of\s+)?(?:my|our)\s+time|"
+                           r"went\s+(?:thru|through)|\$\s?\d|\b\d{3}(?:,\d{3})+\b|\b\d{3}k\b|\bavailable\b|"
+                           r"\b(?:send|submit|make)\b[^.!]{0,25}\boffer\b|\bcall me\b|\bremove me\b|unsubscribe|"
+                           r"stop e-?mailing|\bno more\b")
+
+
+def courtesy_close(text: str) -> bool:
+    """A short reply that only closes the conversation politely (see _COURTESY_CLOSE): no question, number, price talk,
+    availability, stop request or hard-pass words."""
+    body = " ".join(x.strip() for x in (text or "").splitlines() if x.strip())
+    if not body or len(body) > 300 or "?" in body or _COURTESY_NOT.search(body):
+        return False
+    return bool(_COURTESY_CLOSE.search(body))
+
+
+# "we will forward to the seller" (3.5): the agent passed it on; the follow-up is the 4th business day
+_FORWARDING = re.compile(r"(?i)\b(?:forward(?:ed|ing)?|present(?:ed|ing)?|pass(?:ed|ing)?\s+(?:it\s+)?along|"
+                         r"pass(?:ed|ing)?|share(?:d)?|send(?:ing)?)\s+(?:it|this|that|the\s+(?:e-?mail|offer|number|info)|"
+                         r"your\s+(?:e-?mail|offer|number))?\s*(?:along\s+|over\s+|on\s+)?(?:to|with)\s+(?:the\s+|my\s+|our\s+)?"
+                         r"(?:seller|owner|client)s?\b")
+
+
+def deposit_line(lead: Lead | None, price: float | None = None) -> str:
+    """3.4d (operator 2026-11-18): who the buyer is and the deposit, when the agent asks. The principal's name and postal
+    address from My Setup, the tiered deposit (contracts.deposit_for) paid after attorney review."""
+    from engine.contracts import deposit_for
+    op = hc.operator()
+    amount = price or (float(lead.offer_amount) if lead is not None and lead.offer_amount else 0) or (
+        float((deal_numbers(lead) or {}).get("opening_offer") or 0) if lead is not None else 0)
+    who = ", ".join(x for x in (op["name"], op["postal"]) if x) or "me"
+    dep = hc.money(deposit_for(amount)) if amount else "$2,500 / $5,000 / $10,000 by price"
+    return (f"The buyer is {who} (or my designated purchasing entity, named before attorney review ends), and the deposit "
+            f"is {dep}, paid after attorney review.")
+
+
+def counter_inquiry_sent(session: Session | None, lead_id: int | None) -> bool:
+    """We already asked for their counter after a no to our written offer (once per lead, 3.3c)."""
+    if session is None or lead_id is None:
+        return False
+    from db.models import InboundReply
+    return any(str((a or {}).get("kind") or "") == "counter_inquiry" or "leave my" in str((a or {}).get("reply_text") or "")
+               and "on the table" in str((a or {}).get("reply_text") or "") for a in session.scalars(
+        select(InboundReply.analysis_json).where(InboundReply.lead_id == int(lead_id),
+                                                 InboundReply.status.in_(("auto_sent", "approved")))))
+
+
+def _business_days(d: date, n: int) -> date:
+    for _ in range(n):
+        d = _next_business(d)
+    return d
 
 
 def _next_business(d: date) -> date:
@@ -1063,6 +1151,8 @@ def wait_promise(text: str, now: datetime | None = None) -> WaitPromise | None:
         promised, label = today + timedelta(days=(7 - today.weekday()) or 7), "early next week"
     elif word == "next week":
         promised, label = today + timedelta(days=(7 - today.weekday()) + 2), "next week"
+    elif _FORWARDING.search(body):                           # 3.5: passed to the seller: the 4th business day
+        promised, label = _business_days(today, 3), "after the seller sees it"
     else:                                                    # no day named: give them three business days
         promised, label = today, "soon"
         for _ in range(2):
@@ -1182,6 +1272,7 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
             agent: Contact | None = None) -> Analysis:
     """Read the reply, run the math, write the answer. Pure: nothing is written (record() does that). `agent` is the
     person who wrote (a colleague the listing agent handed the thread to), greeted by name; default the card's agent."""
+    text = strip_history(text)                       # 3.5: only their words are classified
     parsed = parse_reply(text)
     f = lead_facts(lead)
     op = hc.operator()
@@ -1194,6 +1285,22 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
     an = Analysis(verdict="INFO", headline="", parsed=parsed, numbers=dict(nums), reply_subject=f"re: {st}")
     intents = parsed.intents
     sms_tail = " Reply STOP to opt out."
+
+    if courtesy_close(text) and "OPT_OUT" not in intents:
+        # 3.5 (operator 2026-11-18): "Please check back" / "keep in touch" / "best of luck with your search" / "I will
+        # definitely contact you should anything change": no e-mail and no hold; a check-in only. Before the hard pass:
+        # a polite good-luck with nothing else in it isn't a door slammed.
+        intents.discard("HARD_PASS")
+        intents.update({"ACK_WAIT", "COURTESY_CLOSE"})
+        days = int(ncfg.get("courtesy_backup_days", 12)) if (_contract_status_discussed(session, lead) or {
+            "UNDER_CONTRACT", "BACKUP"} & intents) else int(ncfg.get("courtesy_gap_days", 21))
+        an.kind, an.verdict = "courtesy_close", "INFO"
+        an.headline = f"COURTESY CLOSE: no e-mail; check back in {days} days"
+        an.reply_text, an.sms_text = "", ""
+        an.followup_at = _followup(now, days)
+        an.actions = [f"No e-mail: a polite close. Check back {an.followup_at:%A %b %-d}."]
+        an.stage_to = None
+        return an
 
     if "HARD_PASS" in intents:
         # 2026-11-17 (1534 Asbury Ave, 13 N 6th Ave): the door is closed in writing. No reply, no LOI, no follow-up;
@@ -1241,6 +1348,8 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
                      if _WALKTHROUGH.search(text or "") else
                      ["Thanks, no problem at all.",
                       "I'll confirm a day and time for the walkthrough so you have plenty of notice."])
+        if "DEPOSIT_Q" in intents:
+            sentences = sentences[:1] + [deposit_line(lead)] + sentences[1:2]
         an.reply_text, an.style = _compose(an.reply_subject, first, sentences, [], op, hc.DETAILS)
         an.sms_text = f"Hi {first}, it's {me}. Sounds good on the notice for {st}; I'll confirm a day this week." + sms_tail
         an.actions = ["Pick the walkthrough day with your buyer / partner, then tell Claude the day and time to send."]
@@ -1306,6 +1415,52 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
     priced = bool(nums) and nums.get("verdict") not in NO_PRICE_VERDICTS and nums.get("mao_walkaway", 0) > 0
 
     # -- gates: no number we can give --------------------------------------------------------------------------
+    written = float(lead.offer_amount or 0) or float(nums.get("last_offer") or 0)
+    if "REJECT" in intents and written and not counter and not ({
+            "UNDER_CONTRACT", "BACKUP", "COUNTER", "ACCEPT", "POF_REQUEST", "QUESTION", "OPT_OUT", "NO_ASSIGNMENT",
+            "SOLD", "EXPIRED"} & intents) and _ncfg().get("counter_inquiry", True) and \
+            not counter_inquiry_sent(session, lead.id):
+        # 3.3c (operator 2026-11-18, 1555 Forge Pond Rd: "He will not be accepting your offer" after our written $203,000
+        # got a beds / baths / sqft question): a no to a written offer never asks for facts. Once per lead: ask for their
+        # counter and leave the written offer on the table; no new number, no LOI.
+        days = int(ncfg.get("courtesy_gap_days", 21))
+        an.kind, an.verdict = "counter_inquiry", "RED"
+        an.headline = f"NO TO OUR {hc.money(written)}: ASK FOR THEIR COUNTER, LEAVE THE OFFER ON THE TABLE"
+        nums.update({"our_counter": None, "fee_at_our_counter": None})
+        sentences = ["Thanks for letting me know.",
+                     "Is there a counter number the seller would consider for a clean, as-is cash close with no "
+                     "inspection credits, or are they holding near asking?",
+                     f"If we're too far apart right now, I'll leave my {hc.money(written)} cash offer on the table for "
+                     "them in case anything changes."]
+        an.reply_text, an.style = _compose(an.reply_subject, first, sentences, hc.footer_lines(op), op, hc.DETAILS)
+        an.sms_text = f"Hi {first}, it's {me}. Understood on {st}; is there a counter the seller would consider?" + sms_tail
+        an.actions = [f"No new number: asked for their counter; {hc.money(written)} stays on the table. Check-in in "
+                      f"{days} days."]
+        an.followup_at = _followup(now, days)
+        an.numbers = nums
+        return an
+
+    if ("DEPOSIT_Q" in intents or ("OFFERS_REP" in intents and not {"AVAILABLE", "BACKUP"} & intents)) and \
+            not counter and not ({"REJECT", "UNDER_CONTRACT", "SOLD", "OPT_OUT", "EXPIRED"} & intents):
+        # 3.4d / 3.3d (operator 2026-11-18): the buyer's name / address and the tiered deposit; a disclosed dual agent
+        # paid solely by the seller, $0 from the buyer
+        from engine.agent_outreach import DUAL_AGENT_LINE
+        sentences = [f"Thanks for getting back to me on {st}."]
+        if "OFFERS_REP" in intents:
+            sentences.append(DUAL_AGENT_LINE)
+        if "DEPOSIT_Q" in intents:
+            sentences.append(deposit_line(lead))
+        if len(sentences) < 3:
+            sentences.append("What would the seller need to net for a clean, as-is cash close?" if not written else
+                             "Let me know what else you need from me to keep it moving.")
+        an.headline = ("BUYER INFO + DEPOSIT ANSWERED" if "DEPOSIT_Q" in intents else
+                       "DUAL AGENCY: PAID BY THE SELLER ONLY, $0 FROM US")
+        an.kind = "deposit_answer" if "DEPOSIT_Q" in intents else "dual_agent"
+        an.reply_text, an.style = _compose(an.reply_subject, first, sentences[:3], hc.footer_lines(op), op, hc.DETAILS)
+        an.sms_text = f"Hi {first}, it's {me}. Answered your question on {st} by e-mail." + sms_tail
+        an.actions = ["Answered in writing (buyer / deposit / representation)."] + an.actions
+        an.followup_at = _followup(now, int(ncfg.get("yellow_followup_days", 2)))
+        return an
     from engine import preflight
     pf = preflight.check(lead)
     if nums and pf.status == "HOLD" and not ({"OPT_OUT", "UNDER_CONTRACT", "EXPIRED", "REJECT"} & intents):
@@ -1381,10 +1536,10 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
             for issue in certainty_issues(lead, session):
                 an.warnings.append(f"Before you accept, confirm: {issue}")
             an.actions = [f"Send the written offer at {hc.money(c)} today (Interested button: the LOI runs through the gates).",
-                          "Ask the agent for the seller's contract and attach the attorney-review assignment rider.",
+                          "Ask the agent for the seller's contract and attach the attorney-review rider (purchasing entity).",
                           "Line up the matched buyer or JV partner for the walkthrough once attorney review ends."] + an.actions
             sentences = [f"{hc.money(c)} works.",
-                         "I'll send the written offer at that number today, on your contract with a short assignment rider, "
+                         "I'll send the written offer at that number today, on your contract with a short attorney-review rider, "
                          "so the seller's attorney can start review.",
                          "We'll need one walkthrough during the inspection period and that's it."]
             priced_reply(c, sentences, [])
@@ -1403,6 +1558,23 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
             repeat = _dl.ceiling_sent(session, lead.id) and _ncfg().get("polite_close_at_ask", True)
             payoff_floor = bool(_PAYOFF_FLOOR.search(text or "")) and _ncfg().get("polite_close_at_ask", True) and \
                 adj_walk < float(ncfg.get("counter_within_pct", 0.92)) * c
+            bp = ballpark_numbers(session, lead) if (payoff_floor or firm_at_ask) and not repeat and \
+                not nums.get("last_offer") and not _backup_context(session, lead, intents) else None
+            if bp:
+                # 3.3c (operator 2026-11-18): a seller floor above our reach gets the one 3-line ballpark, never a
+                # zero-number refusal (once per lead; no LOI, no written offer)
+                days = int(ncfg.get("courtesy_gap_days", 21))
+                an.kind, an.verdict = "ballpark", "RED"
+                an.headline = f"SELLER AT {hc.money(c)}: ONE BALLPARK AROUND {hc.money(bp['final'])}"
+                nums.update({"our_counter": None, "fee_at_our_counter": None, "ballpark": bp["final"]})
+                sentences = [f"Thanks for letting me know where the seller needs to be on {st}.", ballpark_sentence(bp)]
+                an.reply_text, an.style = _compose(an.reply_subject, first, sentences, hc.footer_lines(op), op, hc.DETAILS)
+                an.sms_text = (f"Hi {first}, it's {me}. My as-is cash number on {st} lands around "
+                               f"{hc.money(bp['final'])}." + sms_tail)
+                an.actions = [f"One ballpark sent (not an offer); check-in in {days} days."] + an.actions
+                an.followup_at = _followup(now, days)
+                an.numbers = nums
+                return an
             if payoff_floor and not (firm_at_ask or repeat):
                 firm_at_ask = True                  # Rule 4: a hard seller floor above our reach = the polite close
             if (firm_at_ask or repeat) and not _backup_context(session, lead, intents):
@@ -1550,9 +1722,9 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
         an.stage_to = LeadStage.NEGOTIATING
         nums.update({"counter": price, "fee_at_counter": _floor100(adj_max - price)})
         an.actions = [f"Send the written offer at {hc.money(price)} today and ask for the seller's contract with the "
-                      "assignment rider.", "Open the closing file once the contract is signed (attorney review starts)."] + an.actions
+                      "attorney-review rider.", "Open the closing file once the contract is signed (attorney review starts)."] + an.actions
         sentences = ["Great, let's get it signed.",
-                     f"I'll send the written offer at {hc.money(price)} today on your contract with a short assignment rider so "
+                     f"I'll send the written offer at {hc.money(price)} today on your contract with a short attorney-review rider so "
                      "attorney review can start.",
                      "Which attorney is the seller using, so ours can coordinate?"]
         priced_reply(price, sentences, [])
@@ -1602,8 +1774,8 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
         # disclosed assignee's) and the seller's attorney confirms it during attorney review.
         an.headline = "PROOF OF FUNDS AT CONTRACT: FACTS FIRST"
         sentences = ["Fair question.",
-                     "I'm buying as a principal: proof of funds comes with the signed contract, from me or the investor "
-                     "I may assign it to, and the seller's attorney confirms it during attorney review.",
+                     "I'm buying as a principal: proof of funds comes with the signed contract, from me or my investment "
+                     "partner, and the seller's attorney confirms it during attorney review.",
                      f"Could you confirm the square footage and the main condition items on {st} (roof, heating, kitchen, "
                      "baths, any oil tank) so I can put a number in writing?"]
         an.reply_text, an.style = _compose(an.reply_subject, first, sentences, hc.footer_lines(op), op, hc.DETAILS)

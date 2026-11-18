@@ -90,7 +90,7 @@ def test_green_when_counter_is_under_the_walkaway(db, operator):
     assert a.verdict == "GREEN" and a.headline.startswith("ACCEPT & LOCK UP NOW") and a.numbers["fee_at_counter"] == 17000
     assert a.numbers["counter"] == 285000 and a.numbers["buyer_roi_at_max"] >= 0.15 - 1e-6
     assert "$285,000 works." in a.reply_text and "--- Offer Summary ---" in a.reply_text and "PO Box 10" in a.reply_text
-    assert "may assign the contract" in a.reply_text and "not asking for any part of it" in a.reply_text
+    assert "designated purchasing entity" in a.reply_text and "$0 brokerage fee owed by the Buyer" in a.reply_text
     assert a.style == [] and hc.word_count(hc.split_signature(a.reply_text)[0]) < 90
     assert "STOP" in a.sms_text and a.stage_to == "NEGOTIATING" and a.followup_at is not None
     assert any("written offer" in x for x in a.actions) and any("rider" in x for x in a.actions)

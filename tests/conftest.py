@@ -64,7 +64,9 @@ def _pre_ceo_engine(monkeypatch):
     from engine import quant_pricing as qp
     monkeypatch.setitem(qp.costs(), "negotiation", {**(qp.costs().get("negotiation") or {}), "polite_close_at_ask": False,
                                                     # the 2026-11-17 hard pass and below-floor ballpark: test_hard_pass.py
-                                                    "hard_pass": False, "ballpark_math": False})
+                                                    "hard_pass": False, "ballpark_math": False,
+                                                    # the 2026-11-18 counter-inquiry: test_seller_copy_1118.py
+                                                    "counter_inquiry": False})
     monkeypatch.setitem(settings(), "outreach", {**settings()["outreach"], "net_to_seller": False})
 
 

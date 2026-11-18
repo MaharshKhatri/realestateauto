@@ -74,8 +74,8 @@ def test_packet_wording_and_loi(db, tmp_path, postal):
     assert p.kind == "offer" and p.agent_contact_id == agent.id and p.agent_first == "Pat"
     body = p.email_body
     assert "cash offer of $280,000" in body and "on the market about 140 days" in body
-    assert "not represented by a buyer's agent" in body and "not asking for any part of it" in body
-    assert "may assign the contract" in body and "not licensed agents" in body
+    assert "not represented by a buyer's agent" in body and "$0 brokerage fee owed by the Buyer" in body
+    assert "designated purchasing entity" in body and "not a licensed agent" in body
     assert "attorney review" in body and "PO Box 10" in body and "no more" in body
     assert "STOP" in p.sms_text and p.mailto.startswith("mailto:pat@broker.test?subject=")
     assert p.loi_files["pdf"].endswith("loi.pdf")

@@ -499,6 +499,9 @@ def auto_run(session: Session, now: datetime | None = None) -> dict[str, int]:
         if str(rep.lead_id) in done and not pof_on:
             continue
         lead = session.get(Lead, rep.lead_id)
+        from engine import deal_locks as _dl
+        if lead is not None and _dl.tabled(session, lead.id):
+            continue                       # tabled (2026-11-18, 106 Rockland Ln): no more partner notes on it
         stage = warm_stage(session, lead, rep) if lead is not None else None
         if str(rep.lead_id) in done and stage != "pof":
             continue                                      # decided once per house; only a new POF tag reopens it
@@ -545,6 +548,9 @@ def auto_run(session: Session, now: datetime | None = None) -> dict[str, int]:
             if last and (date.fromisoformat(last) + timedelta(days=int(c.get("house_gap_days", 7)))).isoformat() > today:
                 continue
             if lead.property is None or listing_off_market(lead.property):
+                continue
+            from engine import deal_locks as _dl2
+            if _dl2.tabled(session, lead.id):
                 continue
             spec = auto_spec(lead, "accepted" if str(lead.status_stage) == "UNDER_CONTRACT" else "pof")
             if spec is None or _county_recent(session, spec["county"], int(c.get("county_gap_days", 7))):

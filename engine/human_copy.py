@@ -61,11 +61,27 @@ def money(v: float | None) -> str:
 
 def street(address: str | None) -> str:
     """'12 SAMPLE ST, Newark' / '12 Sample St, Newark' -> '12 Sample St' (what a person types in a subject)."""
-    return postal_title((address or "").split(",")[0].strip())
+    # "1555 Forge Pond Rd." + "." never prints "Rd.." (2026-11-18 hold draft): the trailing period is dropped here
+    return postal_title((address or "").split(",")[0].strip()).strip().rstrip(".").strip()
+
+
+# A team / office name in the contact's name field ("The Smith Group", "Keller Team", "ABC Realty LLC"): never "Hi The,"
+_GROUP_NAME = re.compile(r"(?i)^the(?:\s|$)|\b(?:group|team|realty|realtors?|associates|llc|inc|partners|properties|homes|"
+                         r"real estate|brokerage)\b")
 
 
 def first_name(name: str | None, fallback: str = "there") -> str:
-    parts = (name or "").replace(",", " ").split()
+    """The greeting name. A person: their first name. A team / office (2026-11-18: "Hi The,"): "<Group> Team" when the
+    name is short and reads as a team ("The Smith Group" -> "Smith Group Team"), else the fallback ("there")."""
+    raw = " ".join((name or "").replace(",", " ").split())
+    if raw and _GROUP_NAME.search(raw):
+        core = re.sub(r"(?i)^the(?:\s+|$)", "", raw)
+        core = re.sub(r"(?i)\s*\b(?:llc|inc|l\.l\.c\.)\.?$", "", core).strip(" .,")
+        core = re.sub(r"(?i)\s+team$", "", core).strip()
+        if core and len(core.split()) <= 3 and re.fullmatch(r"[A-Za-z][A-Za-z&.'\- ]*", core):
+            return f"{postal_title(core) if core.isupper() or core.islower() else core} Team"
+        return fallback
+    parts = raw.split()
     return parts[0].title() if parts else fallback
 
 
@@ -226,9 +242,60 @@ def net_to_seller_line() -> str:
 
 
 def investor_disclosure(company: str) -> str:
-    who = f'"{company} and/or assigns"' if company else '"the buyer and/or assigns"'
-    return (f"Who's buying: we're real estate investors buying as principals, not licensed agents. The buyer is {who}; "
-            "we may assign the contract to another investor, and the seller's price and terms stay the same.")
+    """The who's-buying line in a listing-agent e-mail (operator 2026-11-18: no "and/or assigns" / "assign" wording in
+    agent e-mails): a principal, closing in their own name or a designated purchasing entity (which may include an
+    investment partner) named before attorney review ends. The attached LOI carries the full principal clause."""
+    who = company or "me"
+    return (f"Who's buying: {who}, a real estate investor buying as a principal, not a licensed agent. The buyer is me "
+            "or a designated purchasing entity (which may include my investment partner), named before attorney review "
+            "ends; the seller's price and terms stay the same.")
+
+
+# -- the outbound seller-email guard (operator 2026-11-18, items 3.3a / 3.3b) --------------------------------------
+_MONEY = r"\$\s?(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?\s?[kK])"
+_RANGE = re.compile(_MONEY + r"\s*(?:-|–|—|to)\s*" + _MONEY)
+_ASSIGN_SUBS: tuple[tuple[re.Pattern[str], str], ...] = tuple((re.compile(a, re.I), b) for a, b in (
+    (r"\band/or assigns\b", "or designated purchasing entity"),
+    (r"\b(?:me or )?the investor I may assign (?:it|the contract|this) to\b", "me or my investment partner"),
+    (r"\b(?:ours or the assignee's|or the assignee's)\b", "or my investment partner's"),
+    (r"\bwe may assign the contract to another investor\b", "we may close through a designated purchasing entity"),
+    (r"\bI may assign (?:it|the contract|this)(?: to another investor)?\b",
+     "I may close through a designated purchasing entity (me or my investment partner)"),
+    (r"\bmay assign\b", "may designate the purchasing entity"),
+    (r"\b(?:a )?short assignment rider\b", "a short attorney-review rider"),
+    (r"\bassignment rider\b", "attorney-review rider"),
+    (r"\bnot assignable\b", "not transferable"),
+    (r"\bnot assigned\b", "not resold"),
+    (r"\bassignees?'?s?\b", "designated purchasing entity"),
+    (r"\bassignments?\b", "designation of the purchasing entity"),
+    (r"\bassign(?:ed|ing|s)?\b", "designate"),
+))
+
+
+def _amount(tok: str) -> float:
+    t = tok.replace(",", "").replace(" ", "")
+    return float(t[:-1]) * 1000 if t[-1:] in "kK" else float(t)
+
+
+def single_figure(text: str) -> str:
+    """"$465,000-$475,000" / "$495,700 to $500,700" -> "around $470,000" / "around $500,000" (3.3a: one number, never a
+    range in a seller e-mail): the midpoint, rounded to the nearest $5,000 (a "around" already in front is kept once)."""
+    def one(m: re.Match[str]) -> str:
+        lo, hi = _amount(m.group(1)), _amount(m.group(2))
+        if not lo or not hi or hi < lo or hi > 2 * lo:
+            return m.group(0)
+        return f"around {money(round((lo + hi) / 2 / 5000) * 5000)}"
+    out = _RANGE.sub(one, text or "")
+    return re.sub(r"(?i)\b(around|about|roughly|approximately|near)\s+around\s", r"\1 ", out)
+
+
+def seller_guard(text: str) -> str:
+    """Every e-mail to a listing agent, right before it goes (agent_outreach.deliver): no price range (3.3a) and no
+    "assign / assignee / assignment" wording (3.3b: "me or my investment partner" / "designated purchasing entity")."""
+    out = single_figure(text or "")
+    for rx, sub in _ASSIGN_SUBS:
+        out = rx.sub(sub, out)
+    return out
 
 
 # -- lint --------------------------------------------------------------------------------------------

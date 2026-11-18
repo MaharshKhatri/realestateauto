@@ -140,6 +140,7 @@ class Mail:
     in_reply_to: str | None
     references: list[str] = field(default_factory=list)
     text: str = ""
+    signed: str = ""                               # the first name they sign with ("Thanks,\nKathy"), 3.4a
     auto_reply: bool = False
     bounce: bool = False
     bounced_ids: list[str] = field(default_factory=list)
@@ -207,9 +208,19 @@ _OUTLOOK_FROM = re.compile(r"^\s*\*?From:\*?\s", re.I)
 _OUTLOOK_NEXT = re.compile(r"^\s*\*?(Sent|Date|To|Subject):\*?\s", re.I)
 
 
+# 3.5 (2026-11-18, Jodi: "He will not be accepting your offer. Jodi Monetti > On Nov 17, 2026, at 8:06 AM, ... wrote:"):
+# the quoted thread can start mid-line; everything from there on is ours, never theirs
+_INLINE_QUOTE = re.compile(r"(?:^|\s)(?:>\s*)?On\s+\w{3}[^\n]{0,160}?\bwrote:|-{3,}\s*Original Message\s*-{3,}|"
+                           r"\bFrom:\s[^\n]{1,120}?\bSent:\s", re.I)
+
+
 def strip_quoted(text: str, limit: int | None = None) -> str:
     """The agent's own words: everything above the quoted thread, the phone signature or the Outlook header block."""
-    lines = (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    raw = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    m = _INLINE_QUOTE.search(raw)
+    if m:
+        raw = raw[:m.start()]
+    lines = raw.split("\n")
     out: list[str] = []
     for i, line in enumerate(lines):
         if any(p.search(line) for p in _QUOTE_START):
@@ -300,7 +311,9 @@ def parse_message(raw: bytes, uid: int, uidvalidity: int = 0) -> Mail:
             mail.delayed_addresses = list(mail.bounced_addresses)
             mail.bounced_ids, mail.bounced_addresses = [], []
         return mail
-    mail.text = strip_quoted(body_text(msg))
+    raw = body_text(msg)
+    mail.text = strip_quoted(raw)
+    mail.signed = signed_name(quoted_cut(raw))
     return mail
 
 
@@ -778,6 +791,8 @@ def parked_reason(session: Session, lead: Lead, row: InboundReply, an: Any) -> s
     is parked with no reply (2026-11-14: "Not interested" on 1534 Asbury Ave got the same $511,800 ceiling e-mail and
     PDF it had received two days earlier)."""
     intents = set(an.parsed.intents)
+    if getattr(an, "kind", "") == "counter_inquiry":
+        return None              # 3.3c: the one counter-inquiry after a no to our written offer is drafted, not parked
     if "REJECT" not in intents or an.parsed.counter_amount or {"UNDER_CONTRACT", "BACKUP", "COUNTER", "ACCEPT",
                                                                  "POF_REQUEST", "QUESTION"} & intents:
         return None
@@ -837,15 +852,68 @@ _NOT_A_PERSON = re.compile(r"\b(realty|realtors?|real estate|team|group|office|p
                            r"brokerage|re/?max|info|admin|support|no-?reply|notifications?|mailer|sales)\b", re.I)
 
 
+_NET_WORDS = re.compile(r"(?i)nets the seller more|no buyer[- ]agent commission|unrepresented|inspection (?:or repair )?"
+                        r"credits|no mortgage or appraisal|appraisal contingency")
+
+
+def _says_net_to_seller(body: str) -> bool:
+    """3.2 (operator 2026-11-18): the body already makes the net-to-seller point (unrepresented buyer, no credits, no
+    mortgage / appraisal contingency), so the footer line isn't added a second time."""
+    return bool(_NET_WORDS.search(body or ""))
+
+
+_SIGNED_AS = re.compile(r"(?im)^\s*(?:thanks?(?: you)?|thank you|best|regards|best regards|kind regards|warm regards|"
+                        r"sincerely|cheers|ty)[,.!]*\s*[\n ]\s*-?\s*([A-Z][a-z]{1,15})\s*$")
+
+
+def signed_name(text: str | None) -> str:
+    """The first name an agent signs with under the sign-off ("Thanks,\nKathy" / "Best, Kathy"), or ''. A bare first
+    name (Mail.signed, already found) is returned as it is."""
+    t = (text or "").strip()
+    if re.fullmatch(r"[A-Z][a-z]{1,15}", t):
+        return t
+    m = _SIGNED_AS.search(t)
+    return m.group(1) if m else ""
+
+
+def quoted_cut(text: str) -> str:
+    """Everything above the quoted thread (the sign-off and signature kept, unlike strip_quoted)."""
+    lines = (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    out: list[str] = []
+    for i, line in enumerate(lines):
+        if any(p.search(line) for p in _QUOTE_START[:5]) or _INLINE_QUOTE.search(line):
+            break
+        out.append(line)
+    return "\n".join(out)
+
+
+def _same_person(roster: str, signed: str) -> bool:
+    """"Kathleen" signs "Kathy", "Robert" signs "Bob": a nickname of the same first name (shared first letters, or a
+    common pair), never a different person ("Tonya" for "Vincent")."""
+    a, b = roster.lower(), signed.lower()
+    pairs = {("robert", "bob"), ("william", "bill"), ("richard", "dick"), ("margaret", "peggy"), ("elizabeth", "betsy"),
+             ("elizabeth", "liz"), ("elizabeth", "beth"), ("james", "jim"), ("joseph", "joe"), ("katherine", "kathy"),
+             ("kathleen", "kathy"), ("catherine", "cathy"), ("patricia", "pat"), ("jennifer", "jen")}
+    return (a, b) in pairs or (b, a) in pairs or (len(b) >= 3 and a[:3] == b[:3])
+
+
 def writer_contact(lead: Lead, from_email: str | None, from_name: str | None,
-                   card: Contact | None = None) -> Contact | None:
+                   card: Contact | None = None, text: str | None = None) -> Contact | None:
     """Who the answer greets: the person who wrote. Their own contact on the lead when we have it; else, for a teammate
     writing from an address we don't have (2026-11-10: Tonya answered for Vincent on 26 Plains Gap Road and the reply
     opened "Hi Vincent"), an unsaved copy of the card's agent carrying the sender's display name; else the card's agent.
     The copy is never added to the session: the reply row and the follow-ups stay on the card's agent."""
     addr = (from_email or "").strip().lower()
     known = next((c for c in lead.contacts if c.email and c.email.strip().lower() == addr), None) if addr else None
+    signed = signed_name(text)
     if known is not None:
+        # 3.4a (2026-11-18, Kathy vs the roster's Kathleen): the name they sign with wins, then their display name
+        prefer = signed or (hc.first_name(from_name) if from_name and len((from_name or "").split()) <= 4 else "")
+        if prefer and prefer.isalpha() and known.name and hc.first_name(known.name).lower() != prefer.lower() and \
+                _same_person(hc.first_name(known.name), prefer):
+            rest = " ".join(known.name.split()[1:])
+            return Contact(lead_id=known.lead_id, contact_type=known.contact_type, name=f"{prefer.title()} {rest}".strip(),
+                           email=known.email, company=known.company)
         return known
     card = card or ao.agent_contact(lead)
     name = " ".join((from_name or "").replace('"', " ").split())
@@ -860,6 +928,8 @@ def writer_contact(lead: Lead, from_email: str | None, from_name: str | None,
         name = name.title()
     if card.name and hc.first_name(card.name).lower() == hc.first_name(name).lower():
         return card
+    if signed and _same_person(hc.first_name(name), signed):
+        name = f"{signed} " + " ".join(name.split()[1:])
     return Contact(lead_id=card.lead_id, contact_type=card.contact_type, name=name, email=addr, company=card.company)
 
 
@@ -954,7 +1024,7 @@ def handle(session: Session, mail: Mail, known: Known, now: datetime | None = No
         row.note = "they agreed to our check-in: nothing to answer, no call; the follow-up already set stays"
         return row
     an = rn.analyze(session, lead, analysis_text(method, mail.text), now=now,
-                    agent=writer_contact(lead, mail.from_email, mail.from_name, card=agent))
+                    agent=writer_contact(lead, mail.from_email, mail.from_name, card=agent, text=mail.signed or mail.text))
     inter = rn.record(session, lead, an, mail.text, now=now)
     if voice:
         inter.channel = "sms_in" if method == "voice_text" else "voicemail"     # not an e-mail thread to answer in
@@ -981,9 +1051,14 @@ def handle(session: Session, mail: Mail, known: Known, now: datetime | None = No
         # asking for a number): no e-mail, on any deal; the promised day is kept and the follow-up is the next business
         # morning after it (rn.record set it on the lead); the ✅ calendar event lists it then if nothing came
         row.status, row.resolved_at = "dismissed", when
-        row.note = (f"ack_wait_quietly: {an.headline.split(': ', 1)[-1]}; follow up {an.followup_at:%a %b %-d %-I:%M %p} "
-                    "if nothing arrives")[:500]
-        remember_wait(session, lead, row, an)
+        if "COURTESY_CLOSE" in an.parsed.intents:
+            # 3.5 (2026-11-18): "Please check back" / "keep in touch" / "best of luck with your search": nothing to
+            # answer, no [njw-hold]; the check-in (12 days after a contract / backup talk, else 21) is on the lead
+            row.note = (f"courtesy_close: no e-mail; check back {an.followup_at:%a %b %-d}")[:500]
+        else:
+            row.note = (f"ack_wait_quietly: {an.headline.split(': ', 1)[-1]}; follow up "
+                        f"{an.followup_at:%a %b %-d %-I:%M %p} if nothing arrives")[:500]
+            remember_wait(session, lead, row, an)
         session.flush()
         return row
     if "OPT_OUT" in an.parsed.intents:
@@ -1698,14 +1773,16 @@ def refresh_open_replies(session: Session, now: datetime | None = None, *, promo
         if "ACK_WAIT" in an.parsed.intents:
             # a waiting "I'll get back to you on Monday" (read before the ack_wait rule): closed, no e-mail, the
             # follow-up counted from when they wrote
-            w = rn.wait_promise(text, _naive_et(row.received_at)) if row.received_at else None
+            w = rn.wait_promise(text, _naive_et(row.received_at)) if row.received_at and \
+                "COURTESY_CLOSE" not in an.parsed.intents else None
             an.followup_at = (w.followup if w else an.followup_at)
             if an.followup_at:
                 lead.next_followup_at = an.followup_at
             row.status, row.resolved_at = "dismissed", now_eastern(now)
             row.note = (f"ack_wait_quietly (re-read): no e-mail; follow up {an.followup_at:%a %b %-d %-I:%M %p} if "
                         "nothing arrives") if an.followup_at else "ack_wait_quietly (re-read): no e-mail"
-            remember_wait(session, lead, row, an)
+            if "COURTESY_CLOSE" not in an.parsed.intents:
+                remember_wait(session, lead, row, an)
             n += 1
             continue
         if row.status == "auto_queued":
@@ -2383,7 +2460,7 @@ def send_custom_reply(session: Session, lead_id: int, text: str, *, subject: str
             body += ("\n" + "\n".join(sig)) if sig else ""
         elif not (op["phone"] and op["phone"] in body):
             body += "\n\nThanks,\n" + "\n".join(sig)
-        if price and hc.net_to_seller_on() and "nets the seller more" not in body:
+        if price and hc.net_to_seller_on() and not _says_net_to_seller(body):
             body += "\n\n" + hc.net_to_seller_line()      # operator 2026-11-17: on every priced e-mail
         if price and not re.search(r"not assignable|assign|designate", body, re.I):
             body += "\n\n" + dl.short_disclosure(session, lead_id, op["company"])
@@ -2404,11 +2481,8 @@ def send_custom_reply(session: Session, lead_id: int, text: str, *, subject: str
         elif price and not re.search(r"assign", body, re.I):
             # a priced reply written in the chat carries the same investor / may-assign line as the first offer's
             # Offer Summary (CFA: nothing hidden; the attached LOI says it too)
-            from engine.contracts import buyer_entity
-            foot.insert(0, f"Who's buying: an investor buying as a principal, not a licensed agent. The buyer is "
-                           f"\"{buyer_entity()}\"; I may assign the contract to another investor, and the seller's "
-                           f"price and terms stay the same.")
-        if price and hc.net_to_seller_on() and "nets the seller more" not in body:
+            foot.insert(0, hc.investor_disclosure(op["company"] or op["name"]))
+        if price and hc.net_to_seller_on() and not _says_net_to_seller(body):
             foot.insert(0, hc.net_to_seller_line())
         body += gap + "\n".join(sig) + "\n\n" + "\n".join(foot)
     waiting = waiting_reply(session, lead_id)

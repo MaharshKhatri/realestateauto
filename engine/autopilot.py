@@ -173,10 +173,29 @@ def _card(session: Session, lead: Lead, packet: ao.AgentPacket, kind: str, lf: A
     }
 
 
+def _fresh_tail(op: dict[str, str]) -> str:
+    """A follow-up's sign-off, built new every time (2026-11-18: Day-3 nudges on 942 E 19th St and 62 Amethyst Ln copied
+    the first e-mail's tail, "--- Details ---", "and/or assigns" and the phone included): the current signature (no
+    phone during an email-first week) and, because a nudge goes to an agent who never wrote back, the CAN-SPAM postal
+    address and opt-out line. No summary block, no who's-buying line."""
+    sign = "\n".join(["Thanks,", *hc.signature_lines(op)])
+    foot = [x for x in hc.footer_lines(op, 'Reply "no more" and I won\'t send you offers on other listings.')
+            if not x.startswith("E-mail:")]
+    return sign + ("\n\n" + "\n".join(foot) if foot else "")
+
+
+def _around(anchor: float | None, best: float | None) -> float:
+    """One figure for a follow-up (3.3a: never a range): the written offer rounded UP to the next $1,000, never above
+    the best and final, so it never states less than the offer in writing."""
+    a = float(anchor or 0)
+    up = -(-a // 1000) * 1000
+    return min(up, float(best)) if best and float(best) >= a else up
+
+
 def followup_packet(lead: Lead, packet: ao.AgentPacket) -> ao.AgentPacket:
     """Same summary block, new 2-3 sentence note on top."""
     op = hc.operator()
-    st = hc.street(packet.address)
+    st = hc.street(packet.address)          # trailing "." dropped (no "Rd..")
     first = packet.agent_first or "there"
     priced = packet.kind == "offer" and packet.anchor
     me = " ".join(x for x in (op["first"], "with " + op["company"] if op["company"] else "") if x) or "an investor"
@@ -185,8 +204,7 @@ def followup_packet(lead: Lead, packet: ao.AgentPacket) -> ao.AgentPacket:
         note = hc.pick([f"Just making sure this didn't get buried: is {st} still available?",
                         f"Checking back on {st}: still available, or already in attorney review?",
                         f"Quick follow-up on {st}: is it still available?"], lead.id)
-        _, tail = hc.split_signature(packet.email_body)
-        body = f"Hi {first},\n\n{note}\n\n{tail}"
+        body = f"Hi {first},\n\n{note}\n\n{_fresh_tail(op)}"
         sms = f"Hi {first}, it's {me}. Is {st} still available? Reply STOP to opt out."
         script = [f"Hi {first}, it's {me}; I e-mailed you about {st} a couple of days ago.",
                   "Is it still available, or already in attorney review?",
@@ -196,10 +214,9 @@ def followup_packet(lead: Lead, packet: ao.AgentPacket) -> ao.AgentPacket:
                   if packet.agent_email else None)
         return replace(packet, subject=subject, email_body=body, sms_text=sms, phone_script=script, mailto=mailto)
     note = (f"Following up on my note about {st}. Is the seller still open to a clean, as-is cash offer"
-            + (f" around {ao.price_range(packet.anchor, packet.best)}" if priced else "")
+            + (f" around {hc.money(_around(packet.anchor, packet.best))}" if priced else "")
             + "? If it helps, I can send the written offer over today.")
-    _, tail = hc.split_signature(packet.email_body)
-    body = f"Hi {first},\n\n{note}\n\n{tail}"
+    body = f"Hi {first},\n\n{note}\n\n{_fresh_tail(op)}"
     sms = f"Hi {first}, it's {me} following up on {st}. Is the seller open to a cash offer? Reply STOP to opt out."
     script = [f"Hi {first}, it's {me}, following up on what I sent over for {st}.",
               "Did the seller get a chance to look at it, and is there a number that would work for them?",

@@ -1895,6 +1895,50 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     working ARV, used by every re-price: `underwriter.reprice`, `raw_json.operator_arv`) and `delivered_vacant`;
     `notify_on_price` takes `"remove": true`. Partner notes match counties within the partner's `data.state`
     (`pb.pick(state=)`, `auto_spec` passes the house's state). A paused drip logs `paused:bounces` / `paused:gmail_block`.
+- **Seller copy and the reply reader, 2026-11-18** (operator Prompt 3; `tests/test_seller_copy_1118.py`):
+  - **Follow-ups build a fresh sign-off** (`autopilot._fresh_tail`): Day-3 / Day-7 nudges and priced follow-ups never copy
+    the first e-mail's tail (it had carried "--- Details ---", "and/or assigns" and the phone into 942 E 19th St and 62
+    Amethyst Ln); the signature is rebuilt (no phone in an email-first week) with the CAN-SPAM postal address and opt-out.
+    A priced follow-up names one figure ("around $X": the written offer rounded up to $1K, never above the final).
+  - **No "--- Details ---" header** on a no-price note (the postal / opt-out lines stay on cold mail);
+    `human_copy.investor_disclosure` is "a principal ... me or a designated purchasing entity (which may include my
+    investment partner), named before attorney review ends" (no "and/or assigns"; the LOI keeps its principal clause).
+  - **Seller-email guard** (`human_copy.seller_guard`, applied in `agent_outreach.deliver` to every listing-agent e-mail):
+    a money range becomes one figure ("$465,000-$475,000" -> "around $470,000", the midpoint to $5K) and "assign /
+    assignee / assignment" becomes "me or my investment partner" / "designated purchasing entity" / "attorney-review
+    rider" / "not transferable".
+  - **Two-sentence priced Touch 2** to an agent who wrote back (with `outreach.net_to_seller`): thanks + "My offer is $X
+    cash, as-is, and the 1-page written offer is attached"; the net-to-seller line under the signature makes the
+    unrepresented / no-credits / no-contingency point once (`gmail_autopilot._says_net_to_seller` skips the footer line
+    when a typed reply already says it). Offers state the exact number, never "$A to $B".
+  - **Dual agency** (`agent_outreach.DUAL_AGENT_LINE`, intent OFFERS_REP: "so I could be your buyer's agent"): "welcome
+    to act as a disclosed dual agent for this specific property ... paid solely by the Seller under your listing
+    agreement, with $0 brokerage fee owed by the Buyer"; the same line is the terms line of every cold offer.
+  - **A no to our written offer** (REJECT incl. "will not be accepting your offer", `lead.offer_amount` on record, no
+    counter / contract / backup / question): once per lead, kind `counter_inquiry`, never a fact question (1555 Forge Pond
+    Rd had got "confirm the bedrooms, baths and square footage?"): "Is there a counter number ... or are they holding near
+    asking? If we're too far apart right now, I'll leave my $X cash offer on the table ..." (21-day check-in; drafted, not
+    parked; `negotiation.counter_inquiry`, pinned off in conftest for the old fixtures). Later noes park as before.
+  - **Seller floor above our reach** (Rule 4 payoff floor, or firm at the ask, nothing in writing yet): the one 3-line
+    ballpark (`ballpark_numbers` now also on a reach-only skip) instead of a no-number polite close; once per lead.
+  - **Buyer / deposit questions** (intent DEPOSIT_Q, `reply_negotiator.deposit_line`): "The buyer is <operator name>,
+    <postal address> (or my designated purchasing entity ...), and the deposit is $2,500 / $5,000 / $10,000
+    (`contracts.deposit_for`), paid after attorney review"; also inside a walkthrough-logistics answer.
+  - **Greetings**: `human_copy.first_name` reads team / office names ("The Smith Group" -> "Hi Smith Group Team,", a bare
+    "The" -> "Hi there,"); `gmail_autopilot.writer_contact` greets by the name the agent signs with ("Thanks,\nKathy"
+    for the roster's Kathleen: `Mail.signed`, `_same_person` nickname check, never a different person);
+    `human_copy.street` drops a trailing period (no "Rd..").
+  - **Quoted history never reaches the classifier**: `gmail_autopilot.strip_quoted` also cuts at an "On ... wrote:" /
+    "-----Original Message-----" / "From: ... Sent:" in the middle of a line; `reply_negotiator.strip_history` at the top
+    of `analyze`.
+  - **Courtesy closes** (`reply_negotiator.courtesy_close`, intents ACK_WAIT + COURTESY_CLOSE): "I will definitely contact
+    you should anything change(s)", "Please check back", "keep in touch", "best of luck with your search" (short, no
+    question / number / "not interested" / hard-pass words): no e-mail, no [njw-hold], no ack_waits entry; check back in
+    12 days after a contract / backup conversation (`negotiation.courtesy_backup_days`), else 21 (`courtesy_gap_days`).
+    "We will forward to the seller" / "forwarding to the seller" is a quiet wait followed up on the 4th business day.
+  - **Tabled deals** (sealed-note lead item `{"tabled": "<reason>", "seller_floor": N}`, `deal_locks.mark_tabled` /
+    `tabled`): the floor goes on the lead (`last_counter_amount`), and no automatic partner note, daily sweep or waterfall
+    memo picks the deal (`partner_blast.auto_run`, `firm_outbox._closed_deal`). Run log `tabled_marked`.
 - **Chat approvals go out through the connectors** (operator 2026-11-17): a YES or a dictated reply in a Claude chat is
   sent at once with the Gmail connector in the agent's own thread (business Gmail), calendar changes with the Calendar
   connector; the cloud desk's `sync_sent` imports it from Sent and closes the waiting reply, so nothing is sent twice.

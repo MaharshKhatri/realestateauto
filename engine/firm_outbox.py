@@ -263,8 +263,8 @@ def _closed_deal(session: Session, lead: Any) -> bool:
     (operator 2026-11-17: 21 Channel Rd went to a Westchester partner after its seller had turned us down)."""
     from db.models import InboundReply
     from engine import deal_locks as dl
-    if dl.dead_reason(session, lead.id):
-        return True
+    if dl.dead_reason(session, lead.id) or dl.tabled(session, lead.id):
+        return True                        # dead, or tabled (2026-11-18: the seller's floor is above a partner's reach)
     rep = session.scalar(select(InboundReply).where(InboundReply.lead_id == lead.id,
                                                     InboundReply.status.notin_(("bounce", "auto_reply")))
                          .order_by(InboundReply.created_at.desc()).limit(1))

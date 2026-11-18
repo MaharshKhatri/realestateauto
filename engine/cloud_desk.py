@@ -747,7 +747,7 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
     from engine import crm
     from engine import gmail_autopilot as gm
     done, errors, facts, firmed, priced, fallbacks = 0, [], 0, 0, 0, 0
-    dead_marked, quiet_checkbacks = 0, 0
+    dead_marked, quiet_checkbacks, tabled_marked = 0, 0, 0
     why: list[str] = []
     for item in [i for i in items if isinstance(i, dict) and isinstance(i.get("operator"), dict)]:
         try:
@@ -1132,6 +1132,15 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
                     # rolled back the record of a sent e-mail)
                     why_closed = close.strip() if isinstance(close, str) else "settled"
                     gm.close_open_replies(s, lead_id, "closed from the chat: " + why_closed[:120])
+                if item.get("tabled"):
+                    # {"tabled": "seller floor above our reach", "seller_floor": 810000} (operator 2026-11-18, 106
+                    # Rockland Ln): the floor goes on the lead and the deal leaves every partner note / sweep / memo
+                    from engine import deal_locks as dl
+                    why = item["tabled"] if isinstance(item["tabled"], str) else "tabled"
+                    floor = float(item.get("seller_floor") or 0) or None
+                    dl.mark_tabled(s, lead, seller_floor=floor, reason=why,
+                                   now=gm.now_eastern(now).replace(tzinfo=None))
+                    tabled_marked += 1
                 if item.get("dead"):
                     # {"dead": "seller_passed"} (2026-11-17): the deal is over. DEAD, follow-up cleared, human-only (no
                     # Touch 2, draft, nudge or batch card ever goes to this agent about it), every waiting reply closed.
@@ -1182,6 +1191,8 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
     out: dict[str, Any] = {"note_done": done, **blast}
     if dead_marked:
         out["dead_marked"] = dead_marked
+    if tabled_marked:
+        out["tabled_marked"] = tabled_marked
     if quiet_checkbacks:
         out["quiet_checkbacks"] = quiet_checkbacks
     if facts:

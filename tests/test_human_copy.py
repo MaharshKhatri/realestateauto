@@ -39,7 +39,8 @@ def check_email(text: str, *, summary: str = hc.DIVIDER) -> tuple[str, str]:
     assert "—" not in text and "**" not in text
     for phrase in hc.FORBIDDEN:
         assert phrase not in text.lower(), phrase
-    assert summary in tail, "disclosures belong under the summary line below the signature"
+    # 2026-11-18: a no-price note has no "--- Details ---" header any more; its lines (postal, opt-out) still sit there
+    assert (summary in tail) if summary else True, "disclosures belong under the summary line below the signature"
     assert "Jordan Operator | Garden State Home Buyers LLC" in tail and "(973) 555-0199" in tail
     return head, tail
 
@@ -82,7 +83,7 @@ def test_stale_listing_offer_follows_the_template(db, tmp_path):
     assert "The 1-page written offer is attached" in head and p.loi_files.get("pdf")
     # Everything required, under the line: terms, unrepresented-buyer wording, may-assign, postal address, opt-out.
     for needed in ("Offer: $280,000 cash, as-is.", "oil-tank sweep", "3-business-day attorney review",
-                   "not asking for any part of it", "not licensed agents", "may assign the contract",
+                   "$0 brokerage fee owed by the Buyer", "not a licensed agent", "designated purchasing entity",
                    "PO Box 10, Newark", 'Reply "no more"'):
         assert needed in tail, needed
     assert tail.index(hc.DIVIDER) > tail.index("Jordan Operator")
@@ -96,7 +97,7 @@ def test_stale_listing_inquiry_when_occupancy_unknown(db):
     lead = listed(db, absentee=True, sheriff_days=20)
     p = ao.build_packet(lead, generate_loi=False)
     assert p.kind == "inquiry" and p.anchor is None
-    head, tail = check_email(p.email_body, summary=hc.DETAILS)
+    head, tail = check_email(p.email_body, summary="")
     assert "living there" in head and "$" not in head and "No price yet" in tail
     check_sms(p.sms_text)
 
@@ -112,7 +113,7 @@ def test_listed_foreclosure_every_track(db, track):
         crm.confirm_occupancy(db, lead, "VACANT", "agent on call")
     p = ft.build_packet(db, lead, generate_loi=False)
     assert p.track == track
-    head, tail = check_email(p.email_body, summary=hc.DIVIDER if p.kind == "offer" else hc.DETAILS)
+    head, tail = check_email(p.email_body, summary=hc.DIVIDER if p.kind == "offer" else "")
     sale = hc.short_date(date.today() + timedelta(days=12))
     st = hc.street(p.address)
     assert p.subject in (f"{st} (saw the {sale} sale date)", f"quick question re: {st}")
@@ -124,7 +125,7 @@ def test_listed_foreclosure_every_track(db, track):
         assert "$" in head.split("owed")[1] and "Offer:" in tail
     else:
         assert "$" not in head.split("owed")[1]                         # inquiries never name a price
-    for needed in ("can't stop or postpone the sale", "not asking for any part of it", "may assign the contract",
+    for needed in ("can't stop or postpone the sale", "$0 brokerage fee owed by the Buyer", "designated purchasing entity",
                    "PO Box 10"):
         assert needed in tail, needed
     if track == "FRFPA_FLOOR_OFFER":

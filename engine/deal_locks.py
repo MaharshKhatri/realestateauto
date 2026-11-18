@@ -165,6 +165,38 @@ def unlock(session: Session, lead_id: int | None = None, email: str | None = Non
 DEAD_STAGES = {"DEAD", "DO_NOT_CONTACT"}
 
 
+def tabled(session: Session | None, lead_id: int | None) -> dict[str, Any] | None:
+    """The deal is tabled (operator 2026-11-18, 106 Rockland Ln: the seller's floor is $810,000, above anything a
+    partner would pay): {"since", "seller_floor", "reason"} or None. No partner note, sweep or memo goes out on it."""
+    if session is None or lead_id is None:
+        return None
+    return (_state(session).get("tabled") or {}).get(str(int(lead_id)))
+
+
+def mark_tabled(session: Session, lead: Any, *, seller_floor: float | None = None, reason: str = "tabled",
+                now: datetime | None = None) -> None:
+    """Table a deal: the seller's floor goes on the lead (last_counter_amount) and it leaves every partner pitch."""
+    data = _state(session)
+    rows = dict(data.get("tabled") or {})
+    rows[str(lead.id)] = {"since": f"{now or datetime.now():%Y-%m-%d}", "seller_floor": seller_floor,
+                          "reason": reason[:80]}
+    data["tabled"] = rows
+    _save(session, data)
+    if seller_floor:
+        lead.last_counter_amount = float(seller_floor)
+    from engine import human_copy as hc
+    lead.notes = "\n".join(x for x in (lead.notes, f"{now or datetime.now():%Y-%m-%d}: tabled ({reason[:60]})"
+                                       + (f", seller floor {hc.money(seller_floor)}" if seller_floor else "")) if x)
+
+
+def untable(session: Session, lead_id: int) -> None:
+    data = _state(session)
+    rows = dict(data.get("tabled") or {})
+    if rows.pop(str(int(lead_id)), None) is not None:
+        data["tabled"] = rows
+        _save(session, data)
+
+
 def mark_dead(session: Session, lead: Any, reason: str, *, now: datetime | None = None,
               lock_email: bool = False) -> None:
     """DEAD, no follow-up, human-only (the lead; the agent's address too when `lock_email`), a dated note."""

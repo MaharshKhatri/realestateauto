@@ -244,10 +244,16 @@ def agent_terms_line(state: str | None = None) -> str:
     """Unrepresented-buyer wording: the agent may handle both sides only as the listing agreement and the state's
     rules allow."""
     from core.states import agent_rules_words
-    return ("Agent: I'm not represented by a buyer's agent. You can act as a disclosed dual agent (with both parties' "
-            "informed written consent) or a transaction broker only as your listing agreement and "
-            f"{agent_rules_words(state)} allow. "
-            "Your compensation stays whatever the listing agreement says; I'm not asking for any part of it.")
+    return ("Agent: I'm not represented by a buyer's agent. " + DUAL_AGENT_LINE.replace(
+        "as the rules allow", f"as your listing agreement and {agent_rules_words(state)} allow"))
+
+
+# 3.3d (operator 2026-11-18, Sergia: "so I could be your buyer's agent"): the agent may act as a disclosed dual agent on
+# this one property, paid only by the seller under the listing agreement; the buyer owes no brokerage fee. Never that we
+# pay the agent or touch their commission.
+DUAL_AGENT_LINE = ("You're welcome to act as a disclosed dual agent for this specific property (with both parties' "
+                   "informed written consent, as the rules allow), paid solely by the Seller under your listing "
+                   "agreement, with $0 brokerage fee owed by the Buyer.")
 
 
 def _why_now(f: dict[str, Any]) -> str:
@@ -371,14 +377,24 @@ def build_packet(lead: Lead, agent: Contact | None = None, generate_loi: bool = 
             first_line = ("Thanks for getting back to me; I'm fastest on email this week, so here are the numbers in "
                           "writing. " if hc.email_only() else
                           "Thanks, I'll give you a call; so you have the numbers in front of you, here they are in writing. ")
+        elif "OFFERS_REP" in flags:
+            first_line = f"Thanks for getting back to me on {st}. {DUAL_AGENT_LINE} "
+            who = ""
         elif answered:
-            first_line = f"Thanks for getting back to me on {st.rstrip('.')}. "
+            first_line = f"Thanks for getting back to me on {st}. "
         else:
             first_line = f"Quick question on your listing at {st}" + (f" in {town}" if town else "") + ". "
-        ask_line = (f"{_why_now(f)} think the seller would look at a clean, as-is cash offer of {price_range(anchor, best)} "
+        ask_line = (f"{_why_now(f)} think the seller would look at a clean, as-is cash offer of {hc.money(anchor)} "
                "with no mortgage contingency and a quick close? ")
+        if answered and hc.net_to_seller_on():
+            # 3.2 (operator 2026-11-18): an agent who wrote back gets two crisp sentences, thanks + the exact offer and
+            # the attached 1-page written offer; the net-to-seller line under the signature says the rest once
+            ask_line = (f"My offer is {hc.money(anchor)} cash, as-is"
+                        + (", and the 1-page written offer is attached. " if attach else
+                           "; I'll send the 1-page written offer over today. "))
+            who = ""
         if "BACKUP" in flags:
-            ask_line = (f"I can do {price_range(anchor, best)} cash, as-is, no mortgage or appraisal contingency, so the seller "
+            ask_line = (f"I can do {hc.money(anchor)} cash, as-is, no mortgage or appraisal contingency, so the seller "
                    "can move straight to me if the current buyer falls out. ")
         showing = ""
         if "ASKS_SHOWING" in flags:
@@ -386,7 +402,9 @@ def build_packet(lead: Lead, agent: Contact | None = None, generate_loi: bool = 
             showing = ("As for seeing it, a few interior photos or a short video would help first, and it can be walked "
                        "during the inspection period once the seller is in that range. ")
             who = "I'm an investor buying for myself or a partner investor, with no buyer's agent. " if who else ""
-        paragraphs = [first_line + ask_line + who + showing + (LOI_ATTACHED_LINE if attach else LOI_LATER_LINE)]
+        closing_line = "" if (answered and hc.net_to_seller_on() and "BACKUP" not in flags) else (
+            LOI_ATTACHED_LINE if attach else LOI_LATER_LINE)
+        paragraphs = [first_line + ask_line + who + showing + closing_line]
         # One firm number and one set of terms, the same as the attached LOI (2026-11-03 audit: "Option 1" had no
         # inspection and a 21-day close while the LOI said a 10-day inspection and 30 days).
         terms = [f"Offer: {hc.money(anchor)} cash, as-is." + (" A 1-page written offer is attached." if attach else "")]
@@ -458,7 +476,8 @@ def build_packet(lead: Lead, agent: Contact | None = None, generate_loi: bool = 
                agent_terms_line(lead_state(lead)),
                _who_line(lead, op),
                *hc.footer_lines(op, 'Reply "no more" and I won\'t send you offers on other listings.')]
-    title = hc.DIVIDER if kind == "offer" else hc.DETAILS
+    # no "--- Details ---" header on a no-price note (2026-11-18); the lines themselves (CAN-SPAM postal + opt-out) stay
+    title = hc.DIVIDER if kind == "offer" else ""
     if answered and hc.conversational():
         # Touch 2 answers an agent who wrote back (operator 2026-11-14): a person's note, no form blocks or opt-out;
         # an offer keeps the tenant options and one who's-buying line, the attached LOI carries the full terms
@@ -484,7 +503,7 @@ def build_packet(lead: Lead, agent: Contact | None = None, generate_loi: bool = 
     sms += "Reply STOP to opt out."
     phone = [f"Hi {first}, this is {me}; I'm an investor calling about your listing at {st}.",
              (f"{_why_now(f)} think the seller would look at a clean as-is cash offer of "
-              f"{price_range(anchor, best)} with a quick close?" if kind == "offer" else
+              f"{hc.money(anchor)} with a quick close?" if kind == "offer" else
               "What would the seller need to net for a clean, as-is cash sale with a quick close?"
               if kind == "ask_first" else
               "Is the seller living there, or is it vacant or rented? That decides how I can structure an offer."),
@@ -890,7 +909,9 @@ def deliver(packet: AgentPacket, *, session: Session, now: datetime | None = Non
     if in_reply_to:
         msg["In-Reply-To"] = in_reply_to
         msg["References"] = " ".join(dict.fromkeys([*(references or []), in_reply_to]))
-    msg.set_content(packet.email_body)
+    # 3.3a / 3.3b: one figure, never a range, and no "assign" wording in a listing-agent e-mail
+    body_out = hc.seller_guard(packet.email_body)
+    msg.set_content(body_out)
     pdf = packet.loi_files.get("pdf")
     try:
         if pdf and Path(pdf).exists():
