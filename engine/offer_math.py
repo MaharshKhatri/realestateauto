@@ -79,6 +79,28 @@ def fees() -> tuple[float, float]:
     return min_fee, max(float(f.get("target_fee", 10000)), min_fee)
 
 
+# Partner buyout fee tiers (operator 2026-11-18, Prompt 4 item 4.2): the co-principal JV release a partner pays at
+# closing scales with the deal's pre-fee projected net profit P_gross (the end buyer's profit at our contract price).
+# This is the fee a PARTNER sees in a memo / teaser; the seller-side offer math (`fees()`: buyer max - target fee) is
+# unchanged. One $5,000 step down (never under $10,000) while the buyer's net ROI at the fee would be under 18%.
+def buyout_fee(p_gross: float, roi_at: Any = None, *, locked: float | None = None, min_roi: float = 0.18) -> float:
+    """The partner buyout fee: `locked` when one was already quoted, else the P_gross tier ($10K under $90K, $15K to
+    $130K, $20K to $175K, $25K above), stepped down $5K at a time (min $10K) while `roi_at(fee)` < `min_roi`."""
+    if locked:
+        return float(locked)
+    if p_gross < 90_000:
+        fee = 10_000
+    elif p_gross <= 130_000:
+        fee = 15_000
+    elif p_gross <= 175_000:
+        fee = 20_000
+    else:
+        fee = 25_000
+    while roi_at is not None and fee > 10_000 and float(roi_at(fee)) < min_roi:
+        fee -= 5_000
+    return float(fee)
+
+
 def listing_for(session: Any, lead: Any) -> Any:
     """The MLS listing behind a lead: the one its STALE_LISTING / ACTIVE_LISTING signal names (a wrong-parcel link
     included), else the property's newest listing."""

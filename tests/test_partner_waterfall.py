@@ -111,13 +111,15 @@ def test_the_agreement_gets_the_waterfall_memo_in_their_thread(live, memo_on):
     street = ld.property.street_address.title()
     assert street in body and "Asbury Park" in body and "Monmouth County" in body       # the address may go now
     assert "3 bed, 2 bath, 1,650 sqft, built 1925, taxes $9,000/yr, asking $535,000" in body
-    assert "my written offer of $475,900 is with the listing agent" in body
-    assert "Purchase price (my contract price): $475,900" in body and "+ Assignment fee: $10,000" in body
-    assert "= Your buyer basis: $485,900" in body and "= Total all-in: $" in body
+    # Prompt 4 item 4.2 (2026-11-18): the seller-side contract price and the fee never appear
+    assert "Status: our cash offer is in with the listing agent." in body and "$475,900" not in body
+    assert "Target All-In Buyer Acquisition Price: $485,900 cash, as-is" in body and "= Total all-in: $" in body
+    assert "Assignment fee" not in body and "Purchase price" not in body
     assert "ARV estimate: $700,000" in body and "Projected net profit: $" in body and "verified" not in body
-    assert "Comparable sales: 9 Comp St, Newark 07106 ($480,000, 2026-08-01)" in body
-    assert "It isn't under contract yet. When it is and attorney review ends, I'd assign the contract to you at the " \
-           "buyer basis shown." in body and "redacted proof of funds" in body
+    assert "Comparable sales: 9 Comp St (" in body and "2026-08-01" not in body
+    assert "It isn't under contract yet. When it is and attorney review ends, you (or your client) take it at the " \
+           "Target All-In Acquisition Price shown." in body and "redacted proof of funds" in body
+    assert "I'm a principal investor negotiating directly" in body
     assert "QUINN" not in body.upper()                                       # never the homeowner / defendant
     assert "I don't have one under contract" not in body
 
@@ -130,7 +132,7 @@ def test_status_says_negotiating_without_a_written_offer_and_nothing_goes_withou
     db.commit()
     db.get(FirmTarget, t.id).data_json = {"nda_signed": 1}
     memo = fo.waterfall_memo(db, db.get(FirmTarget, t.id), now=SAT)
-    assert "I'm negotiating with the listing agent at $475,900; nothing is in writing yet." in memo
+    assert "Status: negotiating with the listing agent; nothing is in writing yet." in memo and "$475,900" not in memo
     assert "written offer of" not in memo and "under contract with" not in memo
     # a direct buyer lock for someone else, or a Daniel's Law suppression on the street: off the memo -> None
     from engine import deal_locks as dl
@@ -260,7 +262,7 @@ def test_an_agreement_recorded_by_note_can_send_the_memo(live, memo_on):
     db.expire_all()
     assert fo.nda_signed(db.get(FirmTarget, t.id))
     memo = db.query(FirmOutbox).filter(FirmOutbox.key == "memo:<their@yes>").one()
-    assert memo.status == "queued" and memo.in_reply_to == "<their@yes>" and "Your buyer basis" in memo.body
+    assert memo.status == "queued" and memo.in_reply_to == "<their@yes>" and "Target All-In Buyer Acquisition Price" in memo.body
 
 
 def test_a_closed_deal_and_another_states_house_are_never_in_the_memo(live, memo_on):

@@ -1939,6 +1939,44 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   - **Tabled deals** (sealed-note lead item `{"tabled": "<reason>", "seller_floor": N}`, `deal_locks.mark_tabled` /
     `tabled`): the floor goes on the lead (`last_counter_amount`), and no automatic partner note, daily sweep or waterfall
     memo picks the deal (`partner_blast.auto_run`, `firm_outbox._closed_deal`). Run log `tabled_marked`.
+- **Partner disposition engine, 2026-11-18** (operator Prompt 4; `tests/test_partner_disposition_1118.py`):
+  - **Confidentiality shield** (`firm_outbox.waterfall_memo`): no seller-side contract price, no itemized fee; the status
+    says "our cash offer is in with the listing agent" (or "negotiating ...; nothing is in writing yet") and one line
+    reads "Target All-In Buyer Acquisition Price: $X cash, as-is (inclusive of co-principal JV release at closing, 100% of
+    renovation and resale profit to Buyer)". The memo opens with `firm_outbox.CO_PRINCIPAL` (unrepresented principal;
+    the partner or their client takes 100% of the deal at closing at that price) and ends "you (or your client) take it
+    at the Target All-In Acquisition Price shown" (never "assign").
+  - **Buyout fee tiers** (`offer_math.buyout_fee`, used by `partner_blast.deal_economics` when
+    `partner_auto.dynamic_fee`): pre-fee profit under $90K -> $10K, to $130K -> $15K, to $175K -> $20K, above -> $25K,
+    one $5K step down at a time (min $10K) while the buyer's ROI would be under 18%; a fee already quoted stays
+    (sealed-note lead item `{"locked_fee": N}`, `deal_locks.locked_fee`). The seller-side `offer_math.fees()` is unchanged.
+  - **Economics gate** (`partner_blast.qualifies`, `partner_auto.economics_gate` / `min_profit` 45000 / `min_roi` 0.15):
+    no teaser, automatic partner note, waterfall memo, price memo or corridor memo on a deal under $45K / 15%, with blank
+    economics, tabled, or one we stepped back from (`auto_spec` returns None; `warm_deals` filters).
+  - **Teaser copy**: "Would you (or a cash-buyer client you represent) want the full underwriting breakdown to take this
+    down as-is with 100% of the renovation and resale upside?" (no "profit split").
+  - **Agreement matcher** (`firm_outbox._AGREE`) also reads a standalone "Agreed", "Yes I agree", "Ok agreed." (a question
+    may follow) and "I will not contact either party"; "I agree the price is high" is not one.
+  - **One e-mail per partner thread per run** (`send_due` `threads_done`); `answer_reply` puts its text at the top of a
+    memo still queued for that reply instead of a second e-mail.
+  - **Corridors** (`firm_outbox.CORRIDORS` / `corridor`): North NJ, Central / Shore NJ, South NJ, Lower Hudson NY, Long
+    Island NY, Eastern PA. `warm_deals` ranks the partner's county, then corridor, then newest.
+    `dispatch_corridor_memos` (Lane 1, every desk run): each agreed partner gets a one-house memo for a qualifying deal
+    in their corridor priced after `research_firm.dispatch_since`, never one already pitched (`data_json.pitched_leads`,
+    sent memo keys), off-market-only partners only on a house under contract; one per partner per run, 5 a run.
+  - **Comps in memos** (`_top_comps`): title-cased streets, distance ("0.35 mi") instead of the date, and no comp under
+    70% of the top comp's $/sqft.
+  - **Stage-6 bridge** (`firm_outbox.deal_match`): a signed partner who wants to walk / fund / sends proof of funds on a
+    pitched NJ / NY house -> reply intent `partner_deal_match`, the 1-page JV buyout agreement
+    (`contracts.generate_partner_buyout_agreement_pdf`) held in their thread (key `jvdoc:<message>`, not expired), and an
+    "[njw-hold] JV agreement ready" e-mail to the operator with the PDF (`send_match_alerts`, run log `jv_alerts`). The
+    sealed note `{"release_held": <id>}` sends it.
+  - **Thread guard** (`firm_outbox.thread_recipient_ok` in `send_due`; `agent_outreach.deliver`): a thread answer goes only
+    to the person who wrote that message or one we wrote to in it; a partner memo never lands in a listing agent's
+    thread and an agent e-mail never in a partner's.
+  - **Note items**: `{"purge_outbox": ["106 Rockland", "$1,210,000"]}` skips every unsent row naming them (run log
+    `outbox_purged`); `{"manual_sent": [{"email", "kind", "at"}]}` records an e-mail the operator sent by hand (a sent
+    row, the target CONTACTED, its queued first touches skipped).
 - **Chat approvals go out through the connectors** (operator 2026-11-17): a YES or a dictated reply in a Claude chat is
   sent at once with the Gmail connector in the agent's own thread (business Gmail), calendar changes with the Calendar
   connector; the cloud desk's `sync_sent` imports it from Sent and closes the waiting reply, so nothing is sent twice.

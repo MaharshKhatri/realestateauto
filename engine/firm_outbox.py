@@ -147,7 +147,37 @@ _AGREE = re.compile(r"\b(i|we)\s+(?:hereby\s+)?agree\b[^.?!]{0,80}\b(not|never|w
                     r"(?:contact|go around|circumvent|reach out to|approach)\s+(?:either\s+(?:party|of them)|both|the\s+"
                     r"(?:listing\s+agent|agent|seller|owner|sellers)|them)\b"
                     r"|\b(i|we)\s+(?:will\s+not|won'?t|will\s+never|shall\s+not)\s+(?:go around|circumvent|cut out)\s+"
-                    r"(?:you|maharsh)\b", re.I)
+                    r"(?:you|maharsh)\b"
+                    # Prompt 4 item 4.3b (2026-11-18): a standalone "Agreed" / "Yes I agree" / "Ok agreed" answering
+                    # our one-sentence request, and "I will not contact either party"
+                    r"|^\W*(?:(?:yes|yep|ok(?:ay)?|sure|absolutely|definitely)[\s,.!]*)?(?:i\s+)?agree(?:d)?\s*(?:[.!,]|$)"
+                    r"|\bi\s+will\s+not\s+contact\s+either\s+party\b", re.I | re.M)
+
+# "How are you getting paid?" / "How am I getting paid?" / "Are you wholesale?" (Prompt 4 item 4.1): answered inside
+# the one memo, never as a second e-mail
+_PAY_Q = re.compile(r"(?i)how\s+(?:are\s+you|am\s+i|do\s+you|does\s+this|is\s+this)\b[^.?!]{0,30}\b(?:paid|get\s+paid|"
+                    r"make\s+money|compensat)|\bare\s+you\s+(?:a\s+)?wholesal|\bwhat(?:'s| is)\s+your\s+(?:fee|cut)\b")
+# Prompt 4 item 4.1: the co-principal structure, in the memo's opening paragraph
+CO_PRINCIPAL = ("I'm a principal investor negotiating directly with the seller / listing agent (as an unrepresented buyer, "
+                "so there is no commission conflict with the listing broker). Once our number is accepted, you or your "
+                "investor client can take 100% of the deal at closing at the Target All-In Acquisition Price shown below "
+                "(which includes my co-principal JV release on the settlement statement, leaving 100% of the renovation "
+                "and resale profit to your side), and if you represent a buyer client, you represent them on the "
+                "purchase and get the renovated resale listing.")
+# Prompt 4 item 4.4a: sub-market corridors (ranking after the partner's own county)
+CORRIDORS: dict[str, tuple[str, ...]] = {
+    "north_nj": ("Bergen", "Passaic", "Hudson", "Essex", "Union", "Morris"),
+    "central_shore_nj": ("Middlesex", "Somerset", "Mercer", "Monmouth", "Ocean"),
+    "south_nj": ("Atlantic", "Cape May", "Camden", "Burlington"),
+    "lower_hudson_ny": ("Westchester", "Rockland", "Orange", "Putnam"),
+    "long_island_ny": ("Nassau", "Suffolk"),
+    "eastern_pa": ("Northampton", "Lehigh", "Monroe", "Bucks"),
+}
+
+
+def corridor(county: str | None) -> str | None:
+    c = re.sub(r"(?i)\s+county$", "", (county or "").strip()).lower()
+    return next((k for k, v in CORRIDORS.items() if c in {x.lower() for x in v}), None)
 
 
 class AddressBlocked(ValueError):
@@ -323,15 +353,22 @@ def _offer_sent(session: Session, lead: Any) -> bool:
 
 def _top_comps(session: Session, v: Any, n: int = 3) -> list[str]:
     from engine.compliance import address_suppressed
+    from core.text import postal_title
     comps = [c for c in (v.comps_json or []) if isinstance(c, dict) and c.get("address") and c.get("sold_price")]
     comps.sort(key=lambda c: (c.get("bucket") != "renovated", float(c.get("distance_mi") or 99),
                               -float(c.get("sold_price") or 0)))
+    # Prompt 4 item 4.4c: no distressed comp under 70% of the top comp's $/sqft; title-cased streets; distance, not date
+    psf = [float(c["sold_price"]) / float(c["sqft"]) for c in comps if float(c.get("sqft") or 0) > 0]
+    top = max(psf) if psf else 0.0
     out = []
     for c in comps:
         if address_suppressed(session, str(c["address"])):
             continue
-        when = str(c.get("sold_date") or "")[:10]
-        out.append(f"{c['address']} ({_money(c['sold_price'])}{', ' + when if when else ''})")
+        if top and float(c.get("sqft") or 0) > 0 and float(c["sold_price"]) / float(c["sqft"]) < 0.7 * top:
+            continue
+        street = postal_title(str(c["address"]).split(",")[0].strip()) or str(c["address"])
+        dist = f"{float(c['distance_mi']):.2f} mi" if c.get("distance_mi") not in (None, "") else ""
+        out.append(f"{street} ({_money(c['sold_price'])}{', ' + dist if dist else ''})")
         if len(out) >= n:
             break
     return out
@@ -439,13 +476,16 @@ def warm_deals(session: Session, target: FirmTarget, limit: int = 3, now: dateti
         if buyer and pb.brokerage_key(buyer) not in who:
             continue
         econ = pb.deal_economics(lead)
-        if not address_ok(session, p) or econ is None or econ["profit"] <= 0:
-            continue                                  # no address we may name, or no profit to show: not offered
+        if not address_ok(session, p) or econ is None or econ["profit"] <= 0 or not pb.qualifies(econ):
+            continue                                  # no address we may name, or under $45K / 15% (4.3): not offered
         if _stepped_back(session, lead, econ["basis"]):
             continue                                  # we stepped back and the seller still holds above our number
         deals.append(lead)
     local = {c.lower() for c in counties}
+    lanes = {corridor(c) for c in counties} - {None}
+    # 4.4a: the partner's own county, then their sub-market corridor, then the rest of their state; newest first
     deals.sort(key=lambda ld: (pb._county(ld.property.county).lower() not in local if local else False,
+                               corridor(pb._county(ld.property.county)) not in lanes if lanes else False,
                                -(ld.last_contact_at or datetime.min).timestamp() if ld.last_contact_at else 0))
     return deals[:limit]
 
@@ -512,8 +552,8 @@ def waterfall_memo(session: Session, target: FirmTarget, limit: int = 3, now: da
         return None
     hello = greeting(target.name) if target.name and target.kind not in ("flipper",) else "Hello,"
     n = len(deals)
-    lines = [f"{hello} thank you. Here {'is the deal' if n == 1 else f'are the {n} deals'} I'm working on now, with "
-             "the full numbers as I run them:"]
+    lines = [f"{hello} thank you. {CO_PRINCIPAL} Here {'is the deal' if n == 1 else f'are the {n} deals'} I'm "
+             "working on now, with the full numbers as I run them:"]
     for i, lead in enumerate(deals, 1):
         p = lead.property
         e = pb.deal_economics(lead)
@@ -526,11 +566,12 @@ def waterfall_memo(session: Session, target: FirmTarget, limit: int = 3, now: da
         except Exception:                                # noqa: BLE001 - plain title case is fine
             pass
         where = ", ".join(x for x in (street, town.title(), f"{pb._county(p.county)} County") if x)
+        # 4.2 confidentiality shield (2026-11-18: a memo printed "my written offer of $370,000" and the itemized fee):
+        # the seller-side contract price never appears, so a forwarded memo can't expose it
         if _offer_sent(session, lead):
-            status = f"Status: my written offer of {_money(lead.offer_amount)} is with the listing agent."
+            status = "Status: our cash offer is in with the listing agent."
         else:
-            status = (f"Status: I'm negotiating with the listing agent at {_money(lead.offer_amount)}; nothing is in "
-                      "writing yet.")
+            status = "Status: negotiating with the listing agent; nothing is in writing yet."
         soft = e["taxes_held"] + e["carry"] + e["capital"] + e["closing"]
         block = ["", f"{i}. {where}"]
         specs = _specs(p, asking_price(p))
@@ -538,9 +579,8 @@ def waterfall_memo(session: Session, target: FirmTarget, limit: int = 3, now: da
             block.append(f"   {specs}")
         block += [
             f"   {status}",
-            f"   Purchase price (my contract price): {_money(e['offer'])}",
-            f"   + Assignment fee: {_money(e['fee'])}",
-            f"   = Your buyer basis: {_money(e['basis'])}",
+            f"   Target All-In Buyer Acquisition Price: {_money(e['basis'])} cash, as-is (inclusive of co-principal JV "
+            "release at closing, 100% of renovation and resale profit to Buyer)",
             f"   + Rehab estimate: {_money(e['rehab'] + e['contingency'])} (incl. {_money(e['contingency'])} "
             "contingency)",
             f"   + Taxes, insurance and utilities, cost of money and your closing over {e['months']} months: "
@@ -556,7 +596,8 @@ def waterfall_memo(session: Session, target: FirmTarget, limit: int = 3, now: da
         lines += block
     lines += ["", ("It isn't under contract yet. When it is and attorney review ends" if n == 1 else
                    "None of these is under contract yet. When one is and attorney review ends")
-              + ", I'd assign the contract to you at the buyer basis shown. The ARV and rehab are my estimates from "
+              + ", you (or your client) take it at the Target All-In Acquisition Price shown. The ARV and rehab are my "
+              "estimates from "
               "public records and the listing, so please run your own numbers. "
               + ("Reply if it fits, with a redacted proof of funds." if n == 1 else
                  "Reply with which one fits and a redacted proof of funds.")]
@@ -980,6 +1021,7 @@ def send_due(session_factory: Any = None, *, now: datetime | None = None, smtp_f
             cap = {**cap, PRIORITY_PITCH: p2, PRIORITY_SPECIALTY: allowed_total - p2}
     if held:
         out["cold_paused"] = held
+    threads_done: set[int] = set()                 # 4.1: one e-mail per partner thread per run
     while out["sent"] < per_run:
         with scope() as s:
             used = {p: pitches_24h(s, p) for p in (PRIORITY_PITCH, PRIORITY_SPECIALTY)}
@@ -1033,6 +1075,9 @@ def send_due(session_factory: Any = None, *, now: datetime | None = None, smtp_f
             if not conds:
                 break
             q = select(FirmOutbox).where(FirmOutbox.status == "queued", or_(*conds))
+            if threads_done:
+                q = q.where(or_(FirmOutbox.target_id.is_(None), FirmOutbox.target_id.not_in(threads_done),
+                                FirmOutbox.priority != PRIORITY_REPLY))
             if frozen():
                 # rows queued before a stream was frozen wait too (its replies and samples still go)
                 q = q.where(or_(FirmOutbox.stream.notin_(frozen()), FirmOutbox.kind.notin_(COLD_PITCH_KINDS)))
@@ -1071,6 +1116,11 @@ def send_due(session_factory: Any = None, *, now: datetime | None = None, smtp_f
                 why = _cg.risky_address(row.to_email) or (
                     "Gmail reported delivery delayed: no cold follow-up for 14 days"
                     if row.kind in ("followup", "notice") and _cg.delayed(s, row.to_email, now) else None)
+            if why is None:
+                wrong = thread_recipient_ok(s, row.in_reply_to, row.to_email)   # 4.6
+                if wrong:
+                    row.status, row.reason, row.attachments_json = "blocked", wrong, []
+                    continue
             if why is None and cfg().get("check_recipient_domain", True):
                 from engine.cold_guard import dead_domain
                 dead = dead_domain(row.to_email)     # MX (or A) checked before every send: a dead domain can only bounce
@@ -1083,6 +1133,8 @@ def send_due(session_factory: Any = None, *, now: datetime | None = None, smtp_f
             mid = ao.new_message_id()
             msg = compose(row, op, mid, user)
             rid, sent_kind = row.id, row.kind
+            if row.priority == PRIORITY_REPLY and row.target_id:
+                threads_done.add(row.target_id)
         try:
             with (smtp_factory or ao.smtp_connection)() as smtp:
                 smtp.login(user, password)
@@ -1124,7 +1176,8 @@ def expire_samples(session: Session, now: datetime | None = None) -> int:
     """Held samples nobody asked for within `sample_hold_days` (30) are dropped (the data is stale by then)."""
     cutoff = utcnow() - timedelta(days=float(cfg().get("sample_hold_days", 30)))
     n = 0
-    for row in session.scalars(select(FirmOutbox).where(FirmOutbox.status == "held", FirmOutbox.created_at < cutoff)):
+    for row in session.scalars(select(FirmOutbox).where(FirmOutbox.status == "held", FirmOutbox.created_at < cutoff,
+                                                        ~FirmOutbox.key.like("jvdoc:%"))):
         row.status, row.reason, row.attachments_json = "expired", "no yes within the hold", []
         n += 1
     return n
@@ -1259,6 +1312,8 @@ def handle_reply(session: Session, mail: Any, target_id: int, now: datetime | No
             for q in session.scalars(select(FirmOutbox).where(FirmOutbox.target_id == t.id,
                                                               FirmOutbox.status == "held")):
                 q.status, q.reason, q.attachments_json = "skipped", f"target replied ({intent})", []
+        elif nda_signed(t) and _DEAL_MATCH.search(text) and deal_match(session, t, row, mail, now):
+            pass                                  # 4.5: a JV agreement waits for the operator's one-click release
         elif partner_thread(session, t) and _AGREE.search(text) and not nda_signed(t):
             # "I agree not to contact the listing agent or seller directly without Maharsh": the one-sentence
             # non-circumvention; the exact addresses may now go (the warm action stays for Claude / the operator)
@@ -1314,6 +1369,170 @@ def handle_reply(session: Session, mail: Any, target_id: int, now: datetime | No
     return row
 
 
+# 4.5 (2026-11-18): a partner who signed the non-circumvention wants to walk / fund a pitched house, or sends a proof
+# of funds: the Stage-6 bridge (the 1-page co-principal JV buyout agreement, held for the operator's release)
+_DEAL_MATCH = re.compile(r"(?i)\b(?:walk(?:\s?through)?|see\s+(?:it|the\s+(?:house|property))|tour|view(?:ing)?|"
+                         r"fund(?:ing)?|proof\s+of\s+funds|\bpof\b|attached|lock\s+(?:it|this)\s+(?:up|in)|"
+                         r"send\s+(?:me\s+)?the\s+(?:contract|agreement)|i'?m\s+in\b|interested\s+in\s+\d)")
+
+
+def _pitched_leads(session: Session, t: FirmTarget) -> list[Any]:
+    """Houses this partner was told about: the memo rows' lead ids, data_json pitched_leads, else today's warm deals."""
+    from db.models import Lead
+    ids = {int(x) for x in (t.data_json or {}).get("pitched_leads") or [] if str(x).isdigit()}
+    for key in session.scalars(select(FirmOutbox.key).where(FirmOutbox.target_id == t.id, FirmOutbox.status == "sent",
+                                                            FirmOutbox.key.like("memo:%"))):
+        tail = key.rsplit(":", 1)[-1]
+        ids |= {int(x) for x in tail.split("-") if x.isdigit()}
+    leads = [x for x in (session.get(Lead, i) for i in ids) if x is not None]
+    return leads or warm_deals(session, t, 10)
+
+
+def deal_match(session: Session, t: FirmTarget, row: FirmReply, mail: Any, now: datetime | None = None) -> bool:
+    """Classify the reply `partner_deal_match`, write the JV buyout agreement for the house they named (NJ / NY only)
+    and hold it in their thread (key jvdoc:<message>) for the operator's release; the [njw-hold] alert carries the PDF
+    (`send_match_alerts`). False (nothing done) when no single pitched house fits."""
+    from core.states import property_state
+    from engine import contracts
+    from engine import partner_blast as pb
+    text = (row.body_text or "").lower()
+    leads = _pitched_leads(session, t)
+    named = [ld for ld in leads if ld.property is not None and " ".join(
+        (ld.property.street_address or "").lower().split()[:2]) in text]
+    pick = named[0] if len(named) == 1 else (leads[0] if len(leads) == 1 else None)
+    if pick is None:
+        return False
+    p = pick.property
+    state = property_state(p)
+    e = pb.deal_economics(pick)
+    if state not in ("NJ", "NY") or not e:
+        return False
+    from engine.human_copy import street as _st
+    address = ", ".join(x for x in (_st(p.street_address), (p.city or "").title()) if x)
+    try:
+        pdf = contracts.generate_partner_buyout_agreement_pdf(address, pb._county(p.county), state,
+                                                              t.name or t.org or t.email, t.org or None, e["offer"],
+                                                              e["fee"], e["basis"])
+    except Exception as exc:                          # noqa: BLE001 - a failed PDF leaves the reply for a person
+        log.warning("JV agreement failed: %s", type(exc).__name__)
+        return False
+    row.intent, row.status = "partner_deal_match", "jv_held"
+    subj = re.sub(r"(?i)^\s*(re|fwd?):\s*", "", getattr(mail, "subject", "") or "").strip()
+    body = (f"Great. Attached is the 1-page co-principal JV agreement for {address}: the Target All-In Acquisition "
+            f"Price of {_money(e['basis'])} and my release at the closing table, so nobody is exposed before attorney "
+            "review ends. Once it's signed I'll set the walkthrough time with the listing agent.")
+    session.add(FirmOutbox(key=f"jvdoc:{mail.message_id}"[:200], stream=t.stream or "s1", priority=PRIORITY_REPLY,
+                           kind="reply", to_email=mail.from_email, subject=f"Re: {subj}"[:250], body=body,
+                           target_id=t.id, lead_id=pick.id, in_reply_to=mail.message_id, attachments_json=_attachments([pdf]),
+                           status="held", reason="partner_deal_match: waits for the operator's release"))
+    return True
+
+
+def send_match_alerts(session: Session, now: datetime | None = None, smtp_factory: Any = None) -> int:
+    """One "[njw-hold] JV agreement ready" e-mail per held partner_deal_match, the agreement PDF attached, with the one
+    sealed-note item that sends it ({"release_held": <id>})."""
+    import os
+    from engine.cloud_desk import _send_self_files
+    user, pw = os.environ.get("SMTP_USER", "").strip(), os.environ.get("SMTP_APP_PASSWORD", "")
+    n = 0
+    for row in session.scalars(select(FirmOutbox).where(FirmOutbox.status == "held", FirmOutbox.key.like("jvdoc:%"),
+                                                        FirmOutbox.reason.not_like("%alerted%"))):
+        import tempfile
+        tmp = Path(tempfile.mkdtemp(prefix="njw-jv-"))
+        files = []
+        for att in row.attachments_json or []:
+            try:
+                f = tmp / att["name"]
+                f.write_bytes(base64.b64decode(att["b64"]))
+                files.append(f)
+            except (KeyError, ValueError, OSError):
+                continue
+        text = (f"Partner {row.to_email} wants to walk / fund a house. The co-principal JV agreement is attached and "
+                f"waits in their thread (held row #{row.id}).\n\nDraft reply:\n{row.body}\n\nTo send it: sealed "
+                f"note {{\"release_held\": {row.id}}}. Book the walkthrough / forward the proof of funds after it is "
+                "signed.")
+        if user and pw:
+            try:
+                _send_self_files(user, pw, f"[njw-hold] JV agreement ready: {row.subject[:80]}", text, files,
+                                 smtp_factory)
+            except Exception as exc:                  # noqa: BLE001 - retried next run
+                log.warning("JV alert failed: %s", type(exc).__name__)
+                continue
+        row.reason = f"{row.reason}; alerted"
+        n += 1
+    return n
+
+
+def release_held(session: Session, row_id: int) -> FirmOutbox:
+    """The operator's one-click release of a held JV agreement (sealed note {"release_held": id})."""
+    row = session.get(FirmOutbox, int(row_id))
+    if row is None or row.status != "held":
+        raise ValueError("no held row with that id")
+    row.status, row.reason = "queued", "released by the operator"
+    return row
+
+
+def dispatch_corridor_memos(session: Session, now: datetime | None = None, limit: int = 5) -> int:
+    """4.4b (2026-11-18): a partner who signed the non-circumvention hears about each NEW qualifying deal ($45K+, 15%+)
+    in their sub-market corridor once it is priced (our offer on record after `research_firm.dispatch_since`), as a
+    one-house memo in their thread; never a house already pitched to them; off-market-only partners only on a house
+    under contract. At most one per partner per run, `limit` a run."""
+    from db.models import Lead
+    since_raw = str(cfg().get("dispatch_since") or "")
+    if not since_raw:
+        return 0
+    since = datetime.fromisoformat(since_raw)
+    queued = 0
+    for t in session.scalars(select(FirmTarget).where(FirmTarget.stage.notin_(("OPTED_OUT", "LOST")))):
+        if queued >= limit or not nda_signed(t):
+            continue
+        lanes = {corridor(c) for c in _target_counties(session, t)} - {None}
+        pitched = {ld.id for ld in _pitched_leads(session, t)} if (t.data_json or {}).get("pitched_leads") or \
+            session.scalar(select(FirmOutbox.id).where(FirmOutbox.target_id == t.id, FirmOutbox.key.like("memo:%"))
+                           .limit(1)) else set()
+        last = session.scalar(select(FirmReply).where(FirmReply.target_id == t.id).order_by(FirmReply.id.desc()).limit(1))
+        if last is None or not lanes:
+            continue
+        for lead in warm_deals(session, t, 10, now):
+            from engine import partner_blast as pb
+            if lead.id in pitched or corridor(pb._county(lead.property.county)) not in lanes:
+                continue
+            if (t.data_json or {}).get("off_market_only") and lead.status_stage != "UNDER_CONTRACT":
+                continue
+            if lead.last_contact_at is None or lead.last_contact_at < since:
+                continue
+            if queue_memo(session, t, last.message_id, last.from_email or t.email, last.subject or "", now,
+                          lead_ids={lead.id}, force=True):
+                t.data_json = {**(t.data_json or {}),
+                               "pitched_leads": sorted({*((t.data_json or {}).get("pitched_leads") or []), lead.id})}
+                queued += 1
+                break
+    session.flush()
+    return queued
+
+
+def thread_recipient_ok(session: Session, in_reply_to: str | None, to_email: str) -> str | None:
+    """4.6 (2026-11-18): an e-mail in a thread goes only to someone in that thread. Returns why not, or None. A partner
+    memo never lands in a listing agent's thread (an agent reply's Message-ID), and a thread answer goes to the person
+    who wrote that message or one we wrote to in it."""
+    if not in_reply_to:
+        return None
+    from db.models import InboundReply
+    to = norm_email(to_email)
+    agent = session.scalar(select(InboundReply).where(InboundReply.message_id == in_reply_to).limit(1))
+    if agent is not None:
+        return None if norm_email(agent.from_email) == to else "thread belongs to a listing agent's e-mail"
+    rep = session.scalar(select(FirmReply).where(FirmReply.message_id == in_reply_to).limit(1))
+    if rep is not None and norm_email(rep.from_email) == to:
+        return None
+    ours = session.scalar(select(FirmOutbox.to_email).where(FirmOutbox.message_id == in_reply_to).limit(1))
+    if ours is not None and norm_email(ours) == to:
+        return None
+    if rep is None and ours is None:
+        return None                                    # a thread we don't hold (Gmail's own): nothing to compare
+    return "recipient is not in that thread"
+
+
 def answer_reply(session: Session, reply_id: int, text: str, *, stage: str | None = None,
                  now: datetime | None = None, attachments: list[Path] | None = None, subject: str | None = None,
                  new_thread: bool = False, cc: list[str] | None = None) -> FirmOutbox | None:
@@ -1336,6 +1555,19 @@ def answer_reply(session: Session, reply_id: int, text: str, *, stage: str | Non
         subj = subject.strip()
     elif not subj.lower().startswith("re:"):
         subj = f"Re: {subj}"
+    if not new_thread and not attachments and not cc:
+        # 4.1 (2026-11-18): never a second e-mail in a partner thread in one go; a memo still waiting for this reply
+        # carries the answer too (one merged e-mail)
+        memo = session.scalar(select(FirmOutbox).where(FirmOutbox.target_id == t.id, FirmOutbox.status == "queued",
+                                                       FirmOutbox.in_reply_to == r.message_id,
+                                                       FirmOutbox.key.like("memo:%")).limit(1))
+        if memo is not None:
+            memo.body = f"{text.strip()}\n\n{memo.body}"
+            r.status = "answered"
+            if stage:
+                set_stage(session, t, stage)
+            session.flush()
+            return memo
     ob = Outbound(stream=t.stream, key=f"reply:{r.id}:{len(text)}:{len(subj)}", to=r.from_email,
                   priority=PRIORITY_REPLY, kind="reply", subject=subj, body=text.strip(),
                   target_id=t.id, in_reply_to=None if new_thread else r.message_id, commercial=False, human=True,

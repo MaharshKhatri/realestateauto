@@ -896,6 +896,12 @@ def deliver(packet: AgentPacket, *, session: Session, now: datetime | None = Non
         if dead:                              # it could only bounce, and bounces count against the account
             record_bounce(session, packet.agent_email, sent=False)
             raise RuntimeError(f"{packet.agent_email}: {dead}; not sent (find the agent's current e-mail)")
+    if in_reply_to:
+        # 4.6 (2026-11-18): a listing-agent e-mail never goes into a partner's thread (and vice versa: firm_outbox)
+        from db.models import FirmOutbox, FirmReply
+        if session.scalar(select(FirmReply.id).where(FirmReply.message_id == in_reply_to).limit(1)) or \
+                session.scalar(select(FirmOutbox.id).where(FirmOutbox.message_id == in_reply_to).limit(1)):
+            raise RuntimeError("blocked: that thread belongs to a partner, not this listing agent")
     message_id = new_message_id()
     msg = EmailMessage()
     msg["From"] = os.environ["SMTP_USER"]

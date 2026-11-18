@@ -49,7 +49,7 @@ def _pre_ceo_engine(monkeypatch):
     monkeypatch.setitem(settings(), "clone", {**(settings().get("clone") or {}), "enabled": False})
     monkeypatch.setitem(settings(), "partner_auto", {**(settings().get("partner_auto") or {}), "enabled": False})
     monkeypatch.setitem(settings(), "research_firm", {**settings()["research_firm"], "frozen_streams": [],
-                                                      "ramp": [30], "waterfall_memo": False})
+                                                      "ramp": [30], "waterfall_memo": False, "dispatch_since": ""})
     # the 2026-11-14 master fixes (conversational replies, warm-thread hold, 75% floor, polite close) have their own tests
     monkeypatch.setitem(settings(), "outreach", {**settings()["outreach"], "conversational_replies": False,
                                                  "shared_cold_clock": False, "nudge_days": [],
@@ -58,7 +58,9 @@ def _pre_ceo_engine(monkeypatch):
     monkeypatch.setitem(settings(), "clone", {**settings()["clone"], "enabled": False, "tiers": False})
     monkeypatch.setitem(settings(), "partner_auto", {**settings()["partner_auto"], "enabled": False,
                                                      "daily_sweep": False, "pof_priority": False,
-                                                     "teaser_economics": False})
+                                                     "teaser_economics": False,
+                                                     # Prompt 4 gate / dynamic fee: tests/test_partner_disposition_1118.py
+                                                     "economics_gate": False, "dynamic_fee": False})
     monkeypatch.setitem(settings(), "deal_locks", {**(settings().get("deal_locks") or {}), "warm_human_only": False})
     monkeypatch.setitem(settings(), "firm", {**(settings().get("firm") or {}), "min_offer_to_ask": 0})
     from engine import quant_pricing as qp

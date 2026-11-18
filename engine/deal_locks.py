@@ -165,6 +165,23 @@ def unlock(session: Session, lead_id: int | None = None, email: str | None = Non
 DEAD_STAGES = {"DEAD", "DO_NOT_CONTACT"}
 
 
+def locked_fee(session: Session | None, lead_id: int | None) -> float | None:
+    """The buyout fee already quoted to a partner on this deal (Prompt 4 item 4.2: $10,000 on 1102 4th Ave, $15,000 on
+    139 Aycrigg Ave, ...), set by a sealed-note lead item {"locked_fee": N}; it never changes after it was quoted."""
+    if session is None or lead_id is None:
+        return None
+    v = (_state(session).get("locked_fees") or {}).get(str(int(lead_id)))
+    return float(v) if v else None
+
+
+def set_locked_fee(session: Session, lead_id: int, fee: float) -> None:
+    data = _state(session)
+    fees = dict(data.get("locked_fees") or {})
+    fees[str(int(lead_id))] = float(fee)
+    data["locked_fees"] = fees
+    _save(session, data)
+
+
 def tabled(session: Session | None, lead_id: int | None) -> dict[str, Any] | None:
     """The deal is tabled (operator 2026-11-18, 106 Rockland Ln: the seller's floor is $810,000, above anything a
     partner would pay): {"since", "seller_floor", "reason"} or None. No partner note, sweep or memo goes out on it."""

@@ -377,9 +377,18 @@ def deal_economics(lead: Any) -> dict[str, Any] | None:
         return None
     taxes = float(q.get("annual_taxes_used") or p.annual_taxes or 0) or None
     _, fee = om.fees()
-    basis = offer + fee
     try:
         cfg = qp.costs_for(property_state(p), city=p.city or p.municipality, county=p.county)
+        if auto_cfg().get("dynamic_fee", True):
+            # Prompt 4 item 4.2 (2026-11-18): the buyout fee scales with the pre-fee profit (offer_math.buyout_fee),
+            # a fee already quoted to a partner stays (deal_locks.locked_fee)
+            from sqlalchemy.orm import object_session
+            from engine import deal_locks as dl
+            gross = qp.buyer_economics(offer, arv=arv, repairs=repairs, annual_taxes=taxes, cfg=cfg)
+            fee = om.buyout_fee(gross.profit, lambda f: qp.buyer_economics(
+                offer + f, arv=arv, repairs=repairs, annual_taxes=taxes, cfg=cfg).roi,
+                locked=dl.locked_fee(object_session(lead), getattr(lead, "id", None)))
+        basis = offer + fee
         econ = qp.buyer_economics(basis, arv=arv, repairs=repairs, annual_taxes=taxes, cfg=cfg)
         resale = qp.resale_costs(arv, cfg)
     except Exception:                                    # noqa: BLE001 - no numbers = the plain note
@@ -394,6 +403,16 @@ def deal_economics(lead: Any) -> dict[str, Any] | None:
             "state": property_state(p)}
 
 
+def qualifies(e: dict[str, Any] | None) -> bool:
+    """Prompt 4 item 4.3 (2026-11-18, 350 Elmwood Terr went to a partner at 13.4%): a partner hears about a deal only
+    when the end buyer clears `partner_auto.min_profit` ($45,000) AND `min_roi` (15%) at the buyer basis."""
+    if not auto_cfg().get("economics_gate", True):
+        return bool(e) and float(e.get("profit") or 0) > 0
+    c = auto_cfg()
+    return bool(e) and float(e["profit"]) >= float(c.get("min_profit", 45000)) and \
+        float(e["roi"]) >= float(c.get("min_roi", 0.15))
+
+
 def _round_to(x: float, step: int) -> int:
     return int(round(float(x) / step) * step)
 
@@ -403,7 +422,7 @@ def teaser_line(lead: Any) -> str:
     basis, rehab and ARV to the nearest $10K, the profit to the nearest $5K. '' when the numbers aren't there or show
     no profit (the plain note goes instead). Never the address."""
     e = deal_economics(lead)
-    if not e or e["profit"] <= 0 or e["all_in"] <= 0:
+    if not e or e["profit"] <= 0 or e["all_in"] <= 0 or not qualifies(e):
         return ""
     return (f"Target purchase ~${_round_to(e['basis'], 10_000):,}, est. rehab ~${_round_to(e['rehab'], 10_000):,}, "
             f"ARV ~${_round_to(e['arv'], 10_000):,} (nearby renovated sales), projected net investor profit "
@@ -418,10 +437,22 @@ def auto_spec(lead: Any, stage: str) -> dict[str, Any] | None:
     price = float(lead.offer_amount or 0)
     if not county or not price:
         return None
+    if auto_cfg().get("economics_gate", True):
+        # 4.3: never a generic note on a deal with blank or sub-threshold economics, a tabled deal, or one we stepped
+        # back from at the seller's floor
+        from sqlalchemy.orm import object_session
+        from engine import deal_locks as dl
+        from engine import firm_outbox as fo
+        e = deal_economics(lead)
+        s = object_session(lead)
+        if not qualifies(e) or (s is not None and (dl.tabled(s, lead.id) or fo._stepped_back(s, lead, e["basis"]))):
+            return None
     product = PRODUCT.get(int(p.dwellings or 1), "multi-family")
     where = {"accepted": "with the seller's yes on price", "close": "where the seller is close on price",
              "pof": "that I'm negotiating now"}[stage]
-    ask = (f"Would you co-buy with me, funding the deposit/purchase for an attorney-reviewed profit split?")
+    # 4.1 (2026-11-18): no "profit split" wording; the partner takes the deal down with all of the upside
+    ask = ("Would you (or a cash-buyer client you represent) want the full underwriting breakdown to take this down "
+           "as-is with 100% of the renovation and resale upside?")
     head = f"I have an as-is {product} in {county} County in the {band(price)} range {where}."
     numbers = teaser_line(lead) if auto_cfg().get("teaser_economics") else ""
     if numbers:
@@ -436,8 +467,7 @@ def auto_spec(lead: Any, stage: str) -> dict[str, Any] | None:
             "town": town or f"{county} County",
             "summary": summary,
             "subject": f"As-is {product} in {county} County", "buyer_body": f"{head} {ask}",
-            "agent_body": f"{head} " + ask.replace("Would you co-buy", "Would you (or an investor client you represent "
-                                                                    "on resales) co-buy"),
+            "agent_body": f"{head} {ask}",
             "partner_gap_days": float(auto_cfg().get("recipient_gap_days", 14)), "ai_openers": True}
 
 

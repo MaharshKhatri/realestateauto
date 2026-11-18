@@ -482,6 +482,8 @@ agents:
     self_improvement: "45 7 * * *"
 
 research_firm:
+  # 4.4b (2026-11-18): deals priced after this time go to agreed partners in their corridor (firm_outbox.dispatch_corridor_memos)
+  dispatch_since: "2026-11-18T15:00"
   # The 10-stream research firm (engine/swarm_firm.py, engine/firm_outbox.py, engine/streams/). Flat-fee research
   # products only: no referral fees, no pay tied to a deal or a client (N.J.S.A. 45:15-3; NJ RPC 7.2(c)).
   budget_seconds: 150                # stream time per desk run (the rest waits ~6 minutes for the next run)
@@ -611,6 +613,11 @@ partner_auto:
   # $25,000 of our final, or asks for proof of funds on a house we can price, the desk e-mails that county's best
   # buyers and investor agents for a co-buyer (one blast per house, county + product + a rounded band, never the address).
   enabled: true
+  # Prompt 4 (2026-11-18): partner economics gate (4.3) and the dynamic buyout fee (4.2, offer_math.buyout_fee)
+  economics_gate: true
+  min_profit: 45000
+  min_roi: 0.15
+  dynamic_fee: true
   limit: 15                        # recipients per blast (2026-11-14 scale-up: 10 -> 15)
   counter_within: 25000
   max_per_day: 6                   # blasts a day (2 -> 6): the 30 notes a day are paced by the firm outbox

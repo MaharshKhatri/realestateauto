@@ -747,7 +747,7 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
     from engine import crm
     from engine import gmail_autopilot as gm
     done, errors, facts, firmed, priced, fallbacks = 0, [], 0, 0, 0, 0
-    dead_marked, quiet_checkbacks, tabled_marked = 0, 0, 0
+    dead_marked, quiet_checkbacks, tabled_marked, purged_n = 0, 0, 0, 0
     why: list[str] = []
     for item in [i for i in items if isinstance(i, dict) and isinstance(i.get("operator"), dict)]:
         try:
@@ -875,6 +875,55 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
                         dl.set_direct_buyer(s, lead_id, str(spec.get("entity") or ""))
                     else:
                         dl.unlock(s, lead_id=lead_id, email=spec.get("email"))
+            done += 1
+        except Exception as exc:                   # noqa: BLE001 - reported by name only
+            errors.append(type(exc).__name__)
+        items = [i for i in items if i is not item]
+    for item in [i for i in items if isinstance(i, dict) and (i.get("release_held") or i.get("purge_outbox")
+                                                                or i.get("manual_sent"))]:
+        # Prompt 4 (2026-11-18):
+        # {"release_held": <id>}: the operator's one-click release of a held JV agreement (firm_outbox.release_held);
+        # {"purge_outbox": ["106 Rockland", "$1,210,000"]}: every unsent outbox row whose subject / body has any of the
+        # words is skipped (pre-queued teasers on a deal that changed);
+        # {"manual_sent": [{"email", "kind", "at"}]}: an e-mail the operator sent by hand, recorded as sent so the desk
+        # sends that address no duplicate cold note (its queued first touches step aside).
+        try:
+            from sqlalchemy import or_ as _or
+            from sqlalchemy import select as _select
+            from db.models import FirmOutbox
+            from engine import firm_outbox as fo
+            with session_scope() as s:
+                if item.get("release_held"):
+                    fo.release_held(s, int(item["release_held"]))
+                if item.get("purge_outbox"):
+                    words = [str(w) for w in item["purge_outbox"] if str(w).strip()]
+                    for ob in s.scalars(_select(FirmOutbox).where(FirmOutbox.status.in_(("queued", "held")), _or(
+                            *[FirmOutbox.subject.ilike(f"%{w}%") for w in words],
+                            *[FirmOutbox.body.ilike(f"%{w}%") for w in words],
+                            *[FirmOutbox.body.ilike(f"%{w.replace(',', '')}%") for w in words]))):
+                        ob.status, ob.reason, ob.attachments_json = "skipped", "purged from the chat", []
+                        purged_n += 1
+                for m in item.get("manual_sent") or []:
+                    email = fo.norm_email(m.get("email"))
+                    if not email:
+                        continue
+                    t = s.scalar(_select(fo.FirmTarget).where(fo.FirmTarget.email == email)) or fo.upsert_target(
+                        s, kind="investor_agent", stream="s1", email=email, source="operator, by hand")
+                    at = datetime.fromisoformat(str(m.get("at"))) if m.get("at") else gm.now_eastern(now).replace(
+                        tzinfo=None)
+                    kind = str(m.get("kind") or "partner_note")
+                    s.add(FirmOutbox(key=f"manual:{email}:{at:%Y%m%d%H%M}"[:200], stream="s1", priority=fo.PRIORITY_PITCH,
+                                     kind=kind, to_email=email, subject=str(m.get("subject") or "(sent by hand)")[:250],
+                                     body="(sent by the operator from Gmail)", target_id=t.id if t else None,
+                                     status="sent", sent_at=fo.utcnow(), reason="manual"))
+                    if t is not None:
+                        t.last_contact_at = at
+                        if t.stage == "NEW":
+                            t.stage = "CONTACTED"
+                        for q in s.scalars(_select(FirmOutbox).where(FirmOutbox.target_id == t.id,
+                                                                     FirmOutbox.status == "queued",
+                                                                     FirmOutbox.kind.in_(fo.FIRST_TOUCH_KINDS))):
+                            q.status, q.reason = "skipped", "sent by hand today"
             done += 1
         except Exception as exc:                   # noqa: BLE001 - reported by name only
             errors.append(type(exc).__name__)
@@ -1132,6 +1181,13 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
                     # rolled back the record of a sent e-mail)
                     why_closed = close.strip() if isinstance(close, str) else "settled"
                     gm.close_open_replies(s, lead_id, "closed from the chat: " + why_closed[:120])
+                if item.get("locked_fee"):
+                    # {"locked_fee": 10000} (Prompt 4 item 4.2): the buyout fee already quoted to a partner stays fixed
+                    from engine import deal_locks as dl
+                    fee = float(str(item["locked_fee"]).replace("$", "").replace(",", ""))
+                    if not 5000 <= fee <= 50000:
+                        raise ValueError("locked_fee out of range")
+                    dl.set_locked_fee(s, lead.id, fee)
                 if item.get("tabled"):
                     # {"tabled": "seller floor above our reach", "seller_floor": 810000} (operator 2026-11-18, 106
                     # Rockland Ln): the floor goes on the lead and the deal leaves every partner note / sweep / memo
@@ -1193,6 +1249,8 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
         out["dead_marked"] = dead_marked
     if tabled_marked:
         out["tabled_marked"] = tabled_marked
+    if purged_n:
+        out["outbox_purged"] = purged_n
     if quiet_checkbacks:
         out["quiet_checkbacks"] = quiet_checkbacks
     if facts:
@@ -1635,8 +1693,14 @@ def _work(task: str, *, approve_id: int | None, now: datetime | None, smtp_facto
                     from engine import firm_outbox as _fo
                     with session_scope() as s:
                         told = _fo.notify_priced(s, now)
+                        corr = _fo.dispatch_corridor_memos(s, now)        # 4.4b: new corridor deals to agreed partners
+                        jv = _fo.send_match_alerts(s, now, smtp_factory)   # 4.5: JV agreement ready, PDF attached
                     if told:
                         out["price_memos"] = told
+                    if corr:
+                        out["corridor_memos"] = corr
+                    if jv:
+                        out["jv_alerts"] = jv
                     fr = _fo.send_due(now=now, smtp_factory=smtp_factory, replies_only=True)
                     if fr.get("sent"):
                         out["thread_replies_sent"] = int(fr["sent"])
