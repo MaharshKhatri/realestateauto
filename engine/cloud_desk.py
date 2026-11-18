@@ -903,7 +903,10 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
                 else:
                     spec = dict(item["notify_on_price"])
                     lid = int(spec["lead"]) if spec.get("lead") else gm.resolve_lead(s, str(spec["street"]))
-                    fo.watch_price(s, lid, [str(e) for e in (spec.get("emails") or [])])
+                    if spec.get("remove"):
+                        fo.unwatch_price(s, lid, [str(e) for e in (spec.get("emails") or [])])
+                    else:
+                        fo.watch_price(s, lid, [str(e) for e in (spec.get("emails") or [])])
             done += 1
         except Exception as exc:                   # noqa: BLE001 - reported by name only
             errors.append(type(exc).__name__)
@@ -1086,7 +1089,8 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
                     lead.notes = f"{lead.notes or ''}\n{stamp}: {str(item['notes'])[:600]}".strip()[-4000:]
                 if (item.get("sqft") or item.get("beds") or item.get("baths") or item.get("condition")
                         or item.get("taxes") or item.get("dwellings") or item.get("lot_size") or item.get("year_built")
-                        or item.get("age_restricted") or item.get("hoa_monthly")):
+                        or item.get("age_restricted") or item.get("hoa_monthly") or item.get("comps")
+                        or item.get("arv") or item.get("delivered_vacant") is not None):
                     # Facts an agent gave us (2026-11-06: "2 beds, 2 full baths" by e-mail, the size on a call): most
                     # "agree to nothing" rows wait only on the living area. Saved on the property and the house is
                     # re-valued live, so the next script / reply can say a real number.
@@ -1211,6 +1215,34 @@ def save_facts(session: Any, lead: Any, item: dict[str, Any]) -> str:
             raise ValueError("taxes out of range")
         prop.annual_taxes = taxes
         prop.raw_json = {**(prop.raw_json or {}), "annual_taxes_source": "agent"}
+    if item.get("comps") or item.get("arv"):
+        # verified sold comps (and the working ARV they support) the operator looked up (2026-11-18: 350 Elmwood Terr,
+        # three renovated 4-bed Capes within 0.41 mi): kept on the property and in the current valuation's comps; the
+        # ARV is used by every re-price (underwriter.reprice) and the offer is re-computed from it
+        comps = []
+        for c in item.get("comps") or []:
+            if not isinstance(c, dict) or not c.get("address") or not c.get("sold_price"):
+                raise ValueError("each comp needs an address and a sold_price")
+            comps.append({"address": str(c["address"])[:120], "sold_price": float(c["sold_price"]),
+                          "sold_date": c.get("sold_date"), "sqft": c.get("sqft"), "distance_mi": c.get("distance_mi"),
+                          "bucket": c.get("bucket") or "renovated", "source": "operator"})
+        raw = dict(prop.raw_json or {})
+        if comps:
+            raw["operator_comps"] = comps
+        if item.get("arv"):
+            arv = float(str(item["arv"]).replace("$", "").replace(",", ""))
+            if not 20_000 <= arv <= 10_000_000:
+                raise ValueError("arv out of range")
+            raw["operator_arv"] = arv
+        prop.raw_json = raw
+        v = prop.current_valuation
+        if v is not None and comps:
+            have = {str(x.get("address")) for x in (v.comps_json or []) if isinstance(x, dict)}
+            v.comps_json = list(v.comps_json or []) + [c for c in comps if c["address"] not in have]
+    if item.get("delivered_vacant") is not None and item.get("delivered_vacant") != "":
+        # the seller delivers it vacant (2026-11-18, 1102 4th Ave: "close 10 days after tenant vacates"): the LOI's
+        # possession line says vacant (contracts.keeps_tenant)
+        prop.raw_json = {**(prop.raw_json or {}), "delivered_vacant": 1 if item["delivered_vacant"] else 0}
     if item.get("age_restricted") or item.get("hoa_monthly"):
         # a 55+ community and its HOA fee (2026-11-18, 17 Greensprings Dr, Four Seasons at Lakewood, $308 a month)
         raw = dict(prop.raw_json or {})
@@ -1253,7 +1285,19 @@ def save_facts(session: Any, lead: Any, item: dict[str, Any]) -> str:
                                 "at": utcnow().isoformat(timespec="seconds")}
         prop.raw_json = raw
     session.flush()
-    return offer_math.firm_up(session, lead).tier
+    tier = offer_math.firm_up(session, lead).tier
+    if (prop.raw_json or {}).get("operator_arv"):
+        # the live re-value just made a fresh valuation: the operator's ARV and comps go back on it and it is re-priced
+        from engine import underwriter
+        v = prop.current_valuation
+        comps = list((prop.raw_json or {}).get("operator_comps") or [])
+        if v is not None and comps:
+            have = {str(x.get("address")) for x in (v.comps_json or []) if isinstance(x, dict)}
+            v.comps_json = list(v.comps_json or []) + [c for c in comps if c["address"] not in have]
+        underwriter.reprice(session, prop)
+        session.flush()
+        tier = offer_math.firm_offer(lead, session).tier
+    return tier
 
 
 def _reload(root: Path) -> None:

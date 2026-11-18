@@ -357,6 +357,22 @@ def watch_price(session: Session, lead_id: int, emails: list[str]) -> None:
     session.flush()
 
 
+def unwatch_price(session: Session, lead_id: int, emails: list[str]) -> None:
+    """Take partners off a house's price watch (2026-11-18: a partner who only wants deals with the seller's price
+    agreed, or off-market)."""
+    from db.models import SwarmState
+    row = session.get(SwarmState, WATCH_KEY)
+    if row is None:
+        return
+    state = dict(row.value_json or {})
+    cur = dict(state.get(str(int(lead_id))) or {})
+    drop = {norm_email(e) for e in emails}
+    cur["emails"] = [e for e in cur.get("emails") or [] if e not in drop]
+    state[str(int(lead_id))] = cur
+    row.value_json = state
+    session.flush()
+
+
 def notify_priced(session: Session, now: datetime | None = None) -> int:
     """Each watched house that now passes the memo's own rules (our number in writing, live, not closed, the partner's
     state) goes to each watching partner who agreed not to go around us, once, as a one-house memo in their thread.

@@ -2261,8 +2261,10 @@ def drip_openers(limit: int, *, now: datetime | None = None, smtp_factory: Any =
     today = t.date().isoformat()
     follow_cap = int((settings().get("outreach") or {}).get("drip_followups_per_run", 3))
     with session_scope() as s:
-        if cold_guard.paused(s, now):
-            last_drip_skip = "paused"
+        why_paused = cold_guard.paused(s, now)
+        if why_paused:
+            # the kind goes to the run log (2026-11-18: a whole morning read only "paused")
+            last_drip_skip = "paused:bounces" if "bounces to" in why_paused else "paused:gmail_block"
             return None                            # bounces / a Gmail warning: openers wait
         row = s.get(SwarmState, DAILY_KEY)
         state = dict(row.value_json or {}) if row is not None else {}

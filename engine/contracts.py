@@ -77,6 +77,75 @@ def buyer_entity() -> str:
     return f"{settings().operator.get('company_name')} and/or assigns"
 
 
+def principal_name() -> str:
+    """The operator as the buying principal (LOIs, 2026-11-18): their own name, else the company name."""
+    op = settings().operator
+    return str(op.get("name") or op.get("company_name") or "Buyer").strip()
+
+
+def deposit_for(price: float | None, override: float | None = None) -> float:
+    """Tiered earnest money (operator 2026-11-18): $2,500 under $250,000, $5,000 up to $600,000, $10,000 above; an
+    explicit override (or `contracts.earnest_money_override`) wins."""
+    if override:
+        return float(override)
+    fixed = _cfg().get("earnest_money_override")
+    if fixed:
+        return float(fixed)
+    v = float(price or 0)
+    return 2500.0 if v < 250_000 else 5000.0 if v <= 600_000 else 10_000.0
+
+
+def keeps_tenant(lead: Lead, f: dict[str, Any], keep_tenant: bool | None = None) -> bool:
+    """Subject to the existing tenancy: said so explicitly, else a multi-unit house that isn't known to be vacant."""
+    if keep_tenant is not None:
+        return bool(keep_tenant)
+    if str(lead.occupancy_status or "") in ("VACANT",):
+        return False
+    if (lead.property.raw_json or {}).get("delivered_vacant"):
+        return False
+    return int(f.get("units") or 1) > 1 or str(lead.occupancy_status or "") == "TENANT_OCCUPIED"
+
+
+def possession_line(lead: Lead, f: dict[str, Any], keep_tenant: bool | None = None) -> str:
+    if keeps_tenant(lead, f, keep_tenant):
+        return ("Subject to existing tenancy (rent current and full tenant security deposit plus prorated rent "
+                "transferred/credited to Buyer at closing)")
+    return "Vacant at closing (as-is; Seller may leave unwanted personal items behind with no cleanout required)"
+
+
+def is_short_sale(lead: Lead) -> bool:
+    """A lender short sale (the payoff is above what the house brings, or the listing says so)."""
+    p = lead.property
+    v = p.current_valuation
+    if v is not None and str(v.verdict or "").upper().startswith("SHORT_SALE"):
+        return True
+    try:
+        from sqlalchemy.orm import object_session
+
+        from engine.offer_math import listing_text
+        text = listing_text(object_session(lead), lead) or ""
+    except Exception:                                    # noqa: BLE001 - no listing text: not flagged
+        text = ""
+    return bool(re.search(r"\bshort[- ]sale\b", text, re.I))
+
+
+def principal_disclosure(state: str, short_sale: bool, direct: str | None) -> str:
+    """Who is buying (operator 2026-11-18). NJ / NY: a principal taking title directly or through a designated
+    purchasing or joint-venture entity. A short sale: title in the name shown, and any transfer or payment disclosed
+    to the lender (an arm's-length affidavit must be true; nothing is kept from the lender)."""
+    if direct:
+        return f"Buyer is {direct}, purchasing directly as a principal; this offer is not assignable."
+    if short_sale:
+        return ("Buyer is a real estate investor acting as a principal, not a licensed real estate broker or agent, and "
+                "will take title in the name shown above. Any transfer of this offer or the contract, and any payment "
+                "to anyone connected with this sale, will be disclosed to the Seller's lender as its short-sale approval "
+                "requires.")
+    when = "before attorney review ends" if state == "NJ" else "upon formal contract execution"
+    return ("Buyer is a real estate investor acting as a principal — not a licensed real estate broker or agent — and "
+            "takes title either directly or through a designated purchasing or joint-venture entity named "
+            f"{when}. The price and terms to the Seller do not change.")
+
+
 def seller_parties(lead: Lead) -> tuple[str, list[str], bool]:
     """(seller line, signature names, is_estate). Blank lines are fill-ins the attorney completes from the deed."""
     p = lead.property
@@ -239,7 +308,8 @@ def _net_rows() -> list[list[str]]:
                              "items behind; all cash, no mortgage or appraisal contingency"]]
 
 
-def build_loi(lead: Lead, price: float, today: date | None = None) -> Doc:
+def build_loi(lead: Lead, price: float, today: date | None = None, *, keep_tenant: bool | None = None,
+              short_sale: bool | None = None, deposit: float | None = None) -> Doc:
     today = today or date.today()
     cfg = _cfg()
     f = lead_facts(lead)
@@ -254,19 +324,22 @@ def build_loi(lead: Lead, price: float, today: date | None = None) -> Doc:
     from engine import deal_locks as dl
     state = lead_state(lead)
     if state != "NJ":
-        return _build_loi_state(lead, price, today, state)
+        return _build_loi_state(lead, price, today, state, keep_tenant=keep_tenant, short_sale=short_sale,
+                                deposit=deposit)
     direct = dl.direct_buyer(object_session(lead), lead.id)          # the money partner buys directly (no assignment)
-    buyer = direct or buyer_entity()
-    assign_line = (f"Buyer is {direct}, purchasing directly; this offer and the purchase contract are not assignable."
-                   if direct else
-                   f"Buyer may assign its purchase contract to another investor (\"{buyer_entity()}\"). The price and terms to "
-                   "the Seller do not change, and any assignment fee is paid by the assignee, not the Seller.")
+    ss = is_short_sale(lead) if short_sale is None else short_sale
+    buyer = direct or principal_name()
+    from_line = (f"From: {direct} (\"Buyer\")" if direct else
+                 f"From: {principal_name()} (\"Buyer\")" if ss else
+                 f"From: {principal_name()} (or designated purchasing entity, \"Buyer\")")
+    signer = direct or f"{principal_name()}, Principal"
+    assign_line = principal_disclosure("NJ", ss, direct)
     blocks: list[tuple[str, Any]] = [
         ("h1", "Letter of Intent to Purchase Real Estate"),
         ("p", f"Date: {today:%B %d, %Y}"),
         ("p", f"To: {seller}" + (f", c/o {agent.name}{' — ' + agent.company if agent.company else ''} (listing agent)"
                                  if agent else "")),
-        ("p", f"From: {buyer} (\"Buyer\")"),
+        ("p", from_line),
         ("p", f"Re: {legal['address']} — Block {legal['block']}, Lot {legal['lot']}"
               f"{', Qual. ' + legal['qual'] if legal['qual'] else ''}, {legal['municipality']}, {legal['county']}"),
         ("p", "This letter states the main terms on which Buyer proposes to purchase the property. It is **not a binding "
@@ -276,7 +349,7 @@ def build_loi(lead: Lead, price: float, today: date | None = None) -> Doc:
                    ["Purchase price", money(price)],
                    ["Payment", "All cash at closing; no mortgage or appraisal contingency"],
                    ["Condition", "As-is, where-is; Seller makes no repairs; Buyer may remove left-behind items"],
-                   ["Deposit", f"{money(cfg.get('earnest_money', 1000))}, held in escrow by the closing title company/"
+                   ["Deposit", f"{money(deposit_for(price, deposit))}, held in escrow by the closing title company/"
                                "attorney, paid after attorney review ends"],
                    ["Inspection", f"{cfg.get('inspection_business_days', 10)} business days after attorney review; "
                                   "Buyer may cancel during that time and the deposit is returned"],
@@ -284,15 +357,12 @@ def build_loi(lead: Lead, price: float, today: date | None = None) -> Doc:
                                 if _net_on() else f"On or before {cfg.get('closing_days', 30)} days after attorney "
                                                   "review, at a New Jersey ")
                                + "title company or attorney's office; Seller's liens paid from the proceeds"],
-                   ["Possession", "Vacant and broom-clean at closing" if f.get("units") in (None, 1)
-                    else "Vacant, or subject to existing leases with rent roll and security deposits transferred"],
+                   ["Possession", possession_line(lead, f, keep_tenant)],
                    ["Title", "Marketable and insurable title by bargain-and-sale deed with covenants"],
                    ["Closing costs", "Each party pays its customary costs; Seller pays the NJ Realty Transfer Fee"],
                    *_net_rows()]),
         ("h2", "Disclosures"),
-        ("ul", ["Buyer is a real estate investor acting as a principal — **not a licensed real estate broker or agent** — "
-                "and does not represent the Seller.",
-                assign_line,
+        ("ul", [assign_line + " Buyer does not represent the Seller.",
                 "The Seller is encouraged to have a New Jersey attorney review the purchase agreement before it becomes "
                 "binding. There is no obligation and no pressure to accept.",
                 f"If delivered and signed today, attorney review would end on {review_end:%A, %B %d}."]),
@@ -314,11 +384,12 @@ def build_loi(lead: Lead, price: float, today: date | None = None) -> Doc:
                             "least 82% of the property's fair market value, and closing takes place at an attorney's or "
                             "title company's office."))
     blocks += [("p", f"This proposal expires at 5:00 p.m. on {valid:%B %d, %Y} unless accepted in writing."),
-               ("sig", [buyer, "Seller (acknowledging receipt; not binding)"])]
+               ("sig", [signer, "Seller (acknowledging receipt; not binding)"])]
     return Doc("loi", "Letter of Intent", blocks, price=price)
 
 
-def _build_loi_state(lead: Lead, price: float, today: date, state: str) -> Doc:
+def _build_loi_state(lead: Lead, price: float, today: date, state: str, *, keep_tenant: bool | None = None,
+                     short_sale: bool | None = None, deposit: float | None = None) -> Doc:
     """The LOI for a Pennsylvania or New York house (2026-11-15 tri-state expansion; core/states.py).
 
     PA: a 10-business-day inspection and due-diligence contingency with full termination and deposit refund; the buyer
@@ -339,12 +410,13 @@ def _build_loi_state(lead: Lead, price: float, today: date, state: str) -> Doc:
     session = object_session(lead)
     direct = dl.direct_buyer(session, lead.id)
     company = str(settings().operator.get("company_name") or "Buyer")
-    em = money(cfg.get("earnest_money", 1000))
+    em = money(deposit_for(price, deposit))
+    ss = is_short_sale(lead) if short_sale is None else short_sale
     days = int(cfg.get("inspection_business_days", 10))
     closing_days = int(cfg.get("closing_days", 30))
     place = state_name(state)
     if state == "PA":
-        buyer = direct or company
+        buyer = direct or principal_name()
         opening = ("This letter states the main terms on which Buyer proposes to purchase the property. It is **not a "
                    "binding contract**: neither party is bound until a written agreement of sale is signed by everyone on "
                    "title.")
@@ -361,19 +433,20 @@ def _build_loi_state(lead: Lead, price: float, today: date, state: str) -> Doc:
                 ["Structure", "Direct purchase as principal: one deed and one transfer tax, no assignment"]]
         assign_line = (f"Buyer is {direct}, purchasing directly; this offer and the agreement of sale are not assignable."
                        if direct else
-                       f"Buyer ({company}) purchases directly as a principal and takes title at closing, in its own name "
+                       f"Buyer ({principal_name()}) purchases directly as a principal and takes title at closing, in its own name "
                        "or through a single-purpose joint-venture entity in which Buyer is a member, named before the "
                        "agreement of sale is signed. This offer and the agreement of sale are not assigned or sold to "
                        "anyone for a fee.")
         attorney = ("The Seller is encouraged to have a Pennsylvania attorney review the agreement of sale before signing. "
                     "There is no obligation and no pressure to accept.")
     else:                                                       # NY
-        buyer = direct or buyer_entity()
+        buyer = direct or principal_name()
         opening = ("This letter states the main terms on which Buyer proposes to purchase the property. It is **not a "
                    "binding contract**. This offer is subject to a formal contract of sale drafted by the Seller's "
                    "attorney and reviewed and approved by the Buyer's attorney, and to a "
                    f"{days}-business-day physical inspection of the property prior to contract execution.")
-        rows = [["Deposit", f"{em} on signing the contract of sale, held in escrow by the Seller's attorney"],
+        rows = [["Deposit", f"{em} on signing the formal contract of sale following the inspection period, held in "
+                            "escrow by the Seller's attorney"],
                 ["Inspection", f"{days} business days of physical inspection before the contract of sale is signed; "
                                "Buyer may withdraw this offer during that time"],
                 ["Contract", "Drafted by the Seller's attorney; reviewed and approved by the Buyer's attorney"],
@@ -382,11 +455,7 @@ def _build_loi_state(lead: Lead, price: float, today: date, state: str) -> Doc:
                             + ", at a New York title closing; Seller's liens paid from the proceeds"],
                 ["Closing costs", "Seller pays the New York State real estate transfer tax and any city transfer tax; "
                                   "each party pays its own attorney and other customary costs"]]
-        assign_line = (f"Buyer is {direct}, purchasing directly; this offer and the contract of sale are not assignable."
-                       if direct else
-                       f"Buyer may assign its contract to another investor (\"{buyer_entity()}\") only as the contract of "
-                       "sale allows. The price and terms to the Seller do not change, and any assignment fee is paid by "
-                       "the assignee, not the Seller.")
+        assign_line = principal_disclosure("NY", ss, direct)
         attorney = ("The Seller's attorney drafts the contract of sale and represents the Seller; there is no obligation "
                     "and no pressure to accept.")
     blocks: list[tuple[str, Any]] = [
@@ -394,7 +463,8 @@ def _build_loi_state(lead: Lead, price: float, today: date, state: str) -> Doc:
         ("p", f"Date: {today:%B %d, %Y}"),
         ("p", f"To: {seller}" + (f", c/o {agent.name}{' — ' + agent.company if agent.company else ''} (listing agent)"
                                  if agent else "")),
-        ("p", f"From: {buyer} (\"Buyer\")"),
+        ("p", f"From: {buyer} (\"Buyer\")" if (direct or state == "PA" or ss) else
+              f"From: {principal_name()} (or designated purchasing entity, \"Buyer\")"),
         ("p", f"Re: {legal['address']}" + (f", {legal['county']}" if legal.get("county") else "")),
         ("p", opening),
         ("table", [["Term", "Proposal"],
@@ -402,13 +472,13 @@ def _build_loi_state(lead: Lead, price: float, today: date, state: str) -> Doc:
                    ["Payment", "All cash at closing; no mortgage or appraisal contingency"],
                    ["Condition", "As-is, where-is; Seller makes no repairs; Buyer may remove left-behind items"],
                    *rows,
-                   ["Possession", "Vacant and broom-clean at closing" if f.get("units") in (None, 1)
-                    else "Vacant, or subject to existing leases with rent roll and security deposits transferred"],
+                   ["Possession", possession_line(lead, f, keep_tenant)],
                    ["Title", f"Marketable and insurable title, insured by a {place} title insurer"],
                    *_net_rows()]),
         ("h2", "Disclosures"),
-        ("ul", ["Buyer is a real estate investor acting as a principal — **not a licensed real estate broker or agent** — "
-                "and does not represent the Seller.", assign_line, attorney]),
+        ("ul", (["Buyer is a real estate investor acting as a principal — **not a licensed real estate broker or "
+                 "agent** — and does not represent the Seller.", assign_line] if state == "PA" else
+                [assign_line + " Buyer does not represent the Seller."]) + [attorney]),
     ]
     if estate:
         blocks.append(("p", "Estate sale: the agreement is signed by the court-appointed personal representative (Letters "
@@ -423,7 +493,7 @@ def _build_loi_state(lead: Lead, price: float, today: date, state: str) -> Doc:
                             "negotiate the foreclosure and is not acting as the Seller's advisor; free counseling is "
                             "available from HUD-approved housing counselors (1-800-569-4287)."))
     blocks += [("p", f"This proposal expires at 5:00 p.m. on {valid:%B %d, %Y} unless accepted in writing."),
-               ("sig", [buyer, "Seller (acknowledging receipt; not binding)"])]
+               ("sig", [direct or f"{principal_name()}, Principal", "Seller (acknowledging receipt; not binding)"])]
     return Doc("loi", "Letter of Intent", blocks, price=price)
 
 
@@ -435,7 +505,7 @@ def build_psa(lead: Lead, price: float, today: date | None = None) -> Doc:
     seller, signers, estate = seller_parties(lead)
     occ = lead.occupancy_status or "UNKNOWN"
     tenants = occ == "TENANT_OCCUPIED" or (f.get("units") or 1) > 1
-    em = cfg.get("earnest_money", 1000)
+    em = deposit_for(price)
     clauses: list[tuple[str, str]] = [
         ("Parties", f"**Seller:** {seller}. **Buyer:** {buyer_entity()}."),
         ("Property", f"{legal['address']}, known as Block {legal['block']}, Lot {legal['lot']}"
@@ -720,12 +790,17 @@ def to_pdf(doc: Doc, path: Path) -> None:
     from reportlab.platypus import ListFlowable, ListItem, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
     ss = getSampleStyleSheet()
-    body = ParagraphStyle("body", parent=ss["BodyText"], fontName="Times-Roman", fontSize=10.5, leading=14)
-    note = ParagraphStyle("note", parent=body, backColor=colors.HexColor("#fff7ed"), borderPadding=5,
-                          borderColor=colors.HexColor("#b45309"), borderWidth=0.6, spaceBefore=4, spaceAfter=8)
-    h1 = ParagraphStyle("h1", parent=ss["Heading1"], fontName="Times-Bold", fontSize=16, leading=20)
-    h2 = ParagraphStyle("h2", parent=ss["Heading2"], fontName="Times-Bold", fontSize=13, leading=16)
-    cell = ParagraphStyle("cell", parent=body, fontSize=9.5, leading=12)
+    # 2026-11-18: one page for every LOI (NJ / NY / PA, two-line To / Re, the seller's-net row): tight leading and no
+    # inherited paragraph spacing
+    body = ParagraphStyle("body", parent=ss["BodyText"], fontName="Times-Roman", fontSize=9.5, leading=11,
+                          spaceBefore=0, spaceAfter=0)
+    note = ParagraphStyle("note", parent=body, backColor=colors.HexColor("#fff7ed"), borderPadding=3,
+                          borderColor=colors.HexColor("#b45309"), borderWidth=0.6, spaceBefore=2, spaceAfter=3)
+    h1 = ParagraphStyle("h1", parent=ss["Heading1"], fontName="Times-Bold", fontSize=16, leading=18, spaceBefore=0,
+                        spaceAfter=4)
+    h2 = ParagraphStyle("h2", parent=ss["Heading2"], fontName="Times-Bold", fontSize=12, leading=14, spaceBefore=4,
+                        spaceAfter=2)
+    cell = ParagraphStyle("cell", parent=body, fontSize=9, leading=10, spaceBefore=0, spaceAfter=0)
 
     def para(text: str, style: ParagraphStyle = body) -> Paragraph:
         return Paragraph(_pdf_safe(_inline_html(text)), style)
@@ -737,7 +812,7 @@ def to_pdf(doc: Doc, path: Path) -> None:
         elif kind == "h2":
             story.append(para(val, h2))
         elif kind == "p":
-            story += [para(val), Spacer(1, 4)]
+            story += [para(val), Spacer(1, 2)]
         elif kind == "note":
             story.append(para(val, note))
         elif kind == "ul":
@@ -749,24 +824,26 @@ def to_pdf(doc: Doc, path: Path) -> None:
             if not data:
                 continue
             t = Table(data, hAlign="LEFT", colWidths=None)
-            style = [("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#999999")), ("VALIGN", (0, 0), (-1, -1), "TOP")]
+            style = [("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#999999")), ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                     ("TOPPADDING", (0, 0), (-1, -1), 2), ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
+                     ("LEFTPADDING", (0, 0), (-1, -1), 4), ("RIGHTPADDING", (0, 0), (-1, -1), 4)]
             if any(head):
                 style.append(("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#eeeeee")))
             t.setStyle(TableStyle(style))
-            story += [t, Spacer(1, 6)]
+            story += [t, Spacer(1, 3)]
         elif kind == "clauses":
             story.append(ListFlowable([ListItem(para(f"**{t}.** {b}"), leftIndent=14) for t, b in val],
                                       bulletType="1", leftIndent=14))
         elif kind == "sig":
             for name in val:
-                story += [Spacer(1, 26), para("______________________________ &nbsp;&nbsp; Date: __________"),
+                story += [Spacer(1, 10), para("______________________________ \u00a0\u00a0 Date: __________"),
                           para(name)]
 
     def decorate(canvas, _doc) -> None:
         canvas.saveState()
         canvas.setFont("Helvetica", 8)
         canvas.setFillColor(colors.HexColor("#666666"))
-        canvas.drawString(0.75 * inch, 0.5 * inch, f"{doc.title} · page {canvas.getPageNumber()}")
+        canvas.drawString(0.65 * inch, 0.5 * inch, f"{doc.title} · page {canvas.getPageNumber()}")
         if doc.watermark:
             canvas.setFont("Helvetica-Bold", 38)
             canvas.setFillColor(colors.Color(0.8, 0.1, 0.1, alpha=0.12))
@@ -775,9 +852,92 @@ def to_pdf(doc: Doc, path: Path) -> None:
             canvas.drawCentredString(0, 0, doc.watermark)
         canvas.restoreState()
 
-    SimpleDocTemplate(str(path), pagesize=LETTER, title=doc.title, leftMargin=0.8 * inch, rightMargin=0.8 * inch,
-                      topMargin=0.7 * inch, bottomMargin=0.8 * inch).build(story, onFirstPage=decorate,
-                                                                           onLaterPages=decorate)
+    SimpleDocTemplate(str(path), pagesize=LETTER, title=doc.title, leftMargin=0.65 * inch, rightMargin=0.65 * inch,
+                      topMargin=0.50 * inch, bottomMargin=0.65 * inch).build(story, onFirstPage=decorate,
+                                                                             onLaterPages=decorate)
+
+
+# -- Stage 5: the partner's JV buyout agreement (operator 2026-11-18) --------------------------------------
+JV_LAW = {"NJ": "N.J.S.A. 45:15-3", "NY": "NY Real Property Law § 442-d"}
+
+
+def build_partner_buyout_agreement(property_address: str, county: str, state: str, partner_name: str,
+                                   partner_entity: str | None, seller_contract_price: float, buyout_fee: float,
+                                   all_in_buyer_price: float, keep_tenant: bool = False,
+                                   today: date | None = None) -> Doc:
+    """One page between the operator (Originating Principal) and the money partner (Funding Principal): a property-
+    specific co-principal joint venture, the closing-table buyout of the operator's JV / equitable interest for a fixed
+    fee on the settlement statement, zero deposit or closing liability for the operator, the walkthrough /
+    attorney-review exit, and 12 months of non-circumvention with liquidated damages. Pennsylvania is refused: Act 52 of
+    2024 makes selling an equitable interest for a fee a licensed activity there (CLAUDE.md: PA is never assigned or
+    sold for a fee). A draft until a New Jersey / New York attorney reviews it (the watermark stays)."""
+    st = (state or "").upper()
+    if st == "PA":
+        raise ValueError("Pennsylvania: a fee for the JV / equitable interest is a licensed activity (Act 52 of 2024); "
+                         "use a profit-split JV where both principals take title")
+    if st not in JV_LAW:
+        raise ValueError("state must be NJ or NY")
+    if abs(float(seller_contract_price) + float(buyout_fee) - float(all_in_buyer_price)) > 1:
+        raise ValueError("all-in buyer price must equal the seller contract price plus the buyout fee")
+    today = today or date.today()
+    me = principal_name()
+    funder = (partner_entity or partner_name).strip()
+    fee, contract, all_in = money(buyout_fee), money(seller_contract_price), money(all_in_buyer_price)
+    review = ("the New Jersey three-business-day attorney review" if st == "NJ" else
+              "the pre-contract physical inspection and the Buyer's attorney's review of the formal contract of sale")
+    tenancy = (" The Property is purchased subject to the existing tenancy; rent and the tenant security deposit are "
+               "credited to the Funding Principal at closing." if keep_tenant else "")
+    blocks: list[tuple[str, Any]] = [
+        ("h1", "Joint Venture Buyout Agreement"),
+        ("p", f"Date: {today:%B %d, %Y}. Property: {property_address}, {county} County, {st} (the \"Property\")."),
+        ("p", f"Between {me} (\"Originating Principal\") and {funder}"
+              + (f", by {partner_name}" if partner_entity and partner_name and partner_name != partner_entity else "")
+              + " (\"Funding Principal\")." + tenancy),
+        ("clauses", [
+            ("Co-principal joint venture and closing-table buyout",
+             f"The parties act strictly as co-principals, not as brokers or agents for anyone, in a joint venture limited "
+             f"to acquiring the Property ({JV_LAW[st]}). At the purchase closing, at an all-in price of {all_in} "
+             f"({contract} seller contract price plus a {fee} joint-venture buyout), Funding Principal buys out and "
+             f"Originating Principal releases 100% of Originating Principal's joint-venture and equitable contract "
+             f"interest for a fixed buyout payment of {fee}. Funding Principal takes 100% of title, ownership and "
+             f"renovation upside from the closing day."),
+            ("Irrevocable title and escrow instruction",
+             f"The parties irrevocably direct the closing attorney / title company to show the {fee} joint-venture "
+             f"buyout / release payment as a line item on the final settlement statement (ALTA / HUD-1) at the purchase "
+             f"closing and to wire it to {me} from the closing proceeds."),
+            ("No deposit or purchase liability for Originating Principal",
+             "Funding Principal provides proof of funds, wires 100% of the earnest money deposit after the walkthrough "
+             "and the review period, and funds 100% of the purchase and closing costs. Originating Principal has no "
+             "personal liability for any deposit, purchase price or closing cost."),
+            ("Walkthrough and review exit",
+             f"This Agreement is subject to Funding Principal approving a physical walkthrough and to {review}; if "
+             "either party disapproves within that period, this Agreement ends with no penalty to either party."),
+            ("Non-circumvention",
+             f"For 12 months from the date above, Funding Principal and its affiliates will not contact the seller or "
+             f"the listing agent about the Property, or acquire it in any way, without paying the full {fee} at "
+             f"closing. A breach makes Funding Principal liable for liquidated damages of {fee} plus all reasonable "
+             f"attorney's fees and court costs."),
+        ]),
+        ("p", f"Each party should have its own {('New Jersey' if st == 'NJ' else 'New York')} attorney review this "
+              "Agreement before signing. Nothing here changes the seller's price or terms."),
+        ("sig", [f"{me}, Originating Principal", f"{funder}, Funding Principal"]),
+    ]
+    return Doc("jv_buyout", "Joint Venture Buyout Agreement", blocks, price=float(all_in_buyer_price))
+
+
+def generate_partner_buyout_agreement_pdf(property_address: str, county: str, state: str, partner_name: str,
+                                          partner_entity: str | None, seller_contract_price: float, buyout_fee: float,
+                                          all_in_buyer_price: float, keep_tenant: bool = False,
+                                          out_dir: Path | None = None) -> Path:
+    """Write the one-page JV buyout agreement PDF to deals/partners/ (git-ignored) and return its path."""
+    doc = build_partner_buyout_agreement(property_address, county, state, partner_name, partner_entity,
+                                         seller_contract_price, buyout_fee, all_in_buyer_price, keep_tenant)
+    folder = out_dir or (Path(__file__).resolve().parents[1] / "deals" / "partners")
+    folder.mkdir(parents=True, exist_ok=True)
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", f"{property_address}-{partner_entity or partner_name}").strip("-")[:90]
+    path = folder / f"jv-buyout-{slug}.pdf"
+    to_pdf(doc, path)
+    return path
 
 
 # -- orchestration ----------------------------------------------------------------------------------

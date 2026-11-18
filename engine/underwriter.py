@@ -572,7 +572,12 @@ def reprice(session: Session, prop: Property) -> Valuation | None:
         return None
     a = dict(cur.assumptions_json or {})
     arv = a.get("arv_before_tax_drag") or cur.arv_estimate
-    if a.get("ai_arv_cap") and arv and float(a["ai_arv_cap"]) < float(arv):
+    op_arv = float((prop.raw_json or {}).get("operator_arv") or 0)
+    if op_arv:
+        # the operator's verified working ARV (a sealed note's "arv" with its comps, 2026-11-18) wins over ours
+        a["arv_from_operator"] = op_arv
+        arv = op_arv
+    elif a.get("ai_arv_cap") and arv and float(a["ai_arv_cap"]) < float(arv):
         # engine/ai_batch.py job B: the kept comps support a lower value (confident audit): never priced above it
         a.setdefault("ai_arv_capped_from", arv)
         arv = float(a["ai_arv_cap"])

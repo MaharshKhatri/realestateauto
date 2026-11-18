@@ -1866,6 +1866,35 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     queued partner notes; `{"notify_on_price": {"street" | "lead", "emails"}}` gives those agreed partners a one-house
     memo once our number is in writing (`firm_outbox.watch_price` / `notify_priced`); a firm_target's
     `data.memo_sent` (the operator sent the numbers by hand) means no automatic second memo (`queue_memo`).
+- **LOIs and the partner buyout agreement** (operator 2026-11-18, `engine/contracts.py`, `tests/test_contracts_1118.py`):
+  - **One page**: Times 9.5 / 11 body with no inherited spacing, 9 / 10 cells with 2 / 4 pt padding, 16 / 18 and 12 / 14
+    headings, 0.65 / 0.50 / 0.65 inch margins, 10 pt before each signature, footer at 0.5 inch; NJ / NY / PA LOIs with
+    two-line To / Re and the seller's-net row stay on one page. The signature line uses real non-breaking spaces (no
+    literal "&nbsp;").
+  - **Principal wording** (replaces "and/or assigns" on the LOI; the PSA / assignment documents are unchanged):
+    "From: <operator> (or designated purchasing entity, "Buyer")", signed "<operator>, Principal"; NJ / NY disclosure
+    `contracts.principal_disclosure` (a principal taking title directly or through a designated purchasing or JV entity
+    named before attorney review ends / upon formal contract execution; price and terms unchanged). PA keeps the direct
+    purchase, one deed, no assignment for a fee. **A short sale** (`is_short_sale`: verdict SHORT_SALE* or "short sale"
+    in the listing) names the buyer with no designation clause and says any transfer or payment will be disclosed to the
+    lender as its approval requires: an arm's-length affidavit must be true, nothing is kept from the lender (the
+    operator had asked to strip the language to "pass" lender review; declined).
+  - **Deposit** `deposit_for`: $2,500 under $250K, $5,000 to $600K, $10,000 above (override wins); NJ "paid after
+    attorney review ends", NY "on signing the formal contract of sale following the inspection period", PA refundable
+    during due diligence. **Possession** `possession_line`: "Vacant at closing (as-is; Seller may leave unwanted personal
+    items behind with no cleanout required)" or "Subject to existing tenancy (rent current and full tenant security
+    deposit plus prorated rent transferred/credited to Buyer at closing)" (`keeps_tenant`: explicit, else multi-unit /
+    tenant-occupied unless vacant or `delivered_vacant`).
+  - **Stage-5 JV buyout agreement** (`build_partner_buyout_agreement` / `generate_partner_buyout_agreement_pdf`, one page,
+    deals/partners/, draft watermark): co-principal JV with a closing-table buyout of the operator's interest for a fixed
+    fee; irrevocable settlement-statement line item wired to the operator; zero deposit / closing liability for the
+    operator; walkthrough + review exit; 12-month non-circumvention with liquidated damages. NJ / NY only:
+    Pennsylvania is refused (Act 52 of 2024: a fee for an equitable interest is licensed activity); the all-in price must
+    equal contract + fee.
+  - **Note items**: a lead's `comps` (address, sold_price, sold_date, sqft, distance_mi) and `arv` (the operator's
+    working ARV, used by every re-price: `underwriter.reprice`, `raw_json.operator_arv`) and `delivered_vacant`;
+    `notify_on_price` takes `"remove": true`. Partner notes match counties within the partner's `data.state`
+    (`pb.pick(state=)`, `auto_spec` passes the house's state). A paused drip logs `paused:bounces` / `paused:gmail_block`.
 - **Chat approvals go out through the connectors** (operator 2026-11-17): a YES or a dictated reply in a Claude chat is
   sent at once with the Gmail connector in the agent's own thread (business Gmail), calendar changes with the Calendar
   connector; the cloud desk's `sync_sent` imports it from Sent and closes the waiting reply, so nothing is sent twice.

@@ -119,7 +119,7 @@ def off_market_only_emails(session: Session) -> set[str]:
 def pick(session: Session, county: str, limit: int, *, now: datetime | None = None, recent_days: float = 3,
          key: str = "blast", exclude: list[str] | None = None, buyer_share: float = 0.5,
          include: list[str] | None = None, partner_gap_days: float = 0,
-         off_market: bool = False) -> list[Candidate]:
+         off_market: bool = False, state: str | None = None) -> list[Candidate]:
     """The best `limit` buyers and investor agents in the county, buyers first (about `buyer_share` of the list).
     `include` (addresses Claude researched for this note) go first when they pass every rule below. A buyer who told us
     they buy off-market only (`FirmTarget.data_json["off_market_only"]`) hears only about an off-market house
@@ -153,9 +153,13 @@ def pick(session: Session, county: str, limit: int, *, now: datetime | None = No
         FirmTarget.kind.in_(BUYER_KINDS + AGENT_KINDS), FirmTarget.email.is_not(None),
         FirmTarget.stage.in_(("NEW", "CONTACTED")))).all()
     areas = s1.target_counties(session, list(rows), now) if rows else {}
+    want_state = (state or "").strip().upper() or None
     for t in rows:
         if county not in {_county(c) for c in areas.get(t.id, set())} and _county(t.county) != county:
             continue
+        t_state = str((t.data_json or {}).get("state") or "").strip().upper() if isinstance(t.data_json, dict) else ""
+        if want_state and t_state and t_state != want_state:
+            continue            # 2026-11-18: same-named counties (Orange, Middlesex, Union, Mercer) in NJ / NY / PA
         e = ok(t.email, t, t.org)
         if not e:
             continue
@@ -261,7 +265,7 @@ def queue(session: Session, spec: dict[str, Any], now: datetime | None = None) -
                  recent_days=float(spec.get("recent_days", 3)), exclude=list(spec.get("exclude") or []),
                  buyer_share=float(spec.get("buyer_share", 0.5)), include=list(spec.get("include") or []),
                  partner_gap_days=float(spec.get("partner_gap_days", 0) or 0),
-                 off_market=bool(spec.get("off_market")))
+                 off_market=bool(spec.get("off_market")), state=spec.get("state"))
     op_first = hc.operator().get("first") or ""
     out = {"blast_picked": len(cands), "blast_buyers": sum(c.audience == "buyer" for c in cands),
            "blast_agents": sum(c.audience == "agent" for c in cands), "blast_queued": 0}
@@ -426,7 +430,9 @@ def auto_spec(lead: Any, stage: str) -> dict[str, Any] | None:
     summary = f"It's an as-is {product} in {town or county + ' County'}, in the {band(price)} range {where}."
     if numbers:
         summary = f"{summary} {numbers}"
-    return {"county": county, "limit": int(auto_cfg().get("limit", 10)), "key": f"auto-{lead.id}",
+    from core.states import property_state
+    return {"county": county, "state": property_state(p), "limit": int(auto_cfg().get("limit", 10)),
+            "key": f"auto-{lead.id}",
             "town": town or f"{county} County",
             "summary": summary,
             "subject": f"As-is {product} in {county} County", "buyer_body": f"{head} {ask}",
