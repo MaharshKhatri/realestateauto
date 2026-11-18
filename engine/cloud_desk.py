@@ -918,6 +918,10 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
                                      status="sent", sent_at=fo.utcnow(), reason="manual"))
                     if t is not None:
                         t.last_contact_at = at
+                        # 2026-11-18 (Will Scott got an automatic memo on top of the operator's own breakdown, Josh
+                        # Starner an automatic "reply I agree" after he passed): a thread the operator started by hand
+                        # is answered by hand
+                        t.data_json = {**(t.data_json or {}), "human_thread": 1}
                         if t.stage == "NEW":
                             t.stage = "CONTACTED"
                         for q in s.scalars(_select(FirmOutbox).where(FirmOutbox.target_id == t.id,
@@ -1181,6 +1185,13 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
                     # rolled back the record of a sent e-mail)
                     why_closed = close.strip() if isinstance(close, str) else "settled"
                     gm.close_open_replies(s, lead_id, "closed from the chat: " + why_closed[:120])
+                if isinstance(item.get("partner_fees"), dict):
+                    # {"partner_fees": {"default": 20000, "locked": {"<e-mail>": 10000}}} (2026-11-18, 1102 4th Ave):
+                    # new partners see the default fee, partners already quoted keep theirs
+                    from engine import deal_locks as dl
+                    pf = item["partner_fees"]
+                    dl.set_partner_fees(s, lead.id, default=pf.get("default"),
+                                        locked={str(k): float(v) for k, v in (pf.get("locked") or {}).items()})
                 if item.get("locked_fee"):
                     # {"locked_fee": 10000} (Prompt 4 item 4.2): the buyout fee already quoted to a partner stays fixed
                     from engine import deal_locks as dl

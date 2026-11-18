@@ -1986,6 +1986,17 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   into the new 100%-of-the-upside question. **Never dispatch a second desk note while one is pending**: desk.yml's
   concurrency group keeps only the newest pending run, so the older note is cancelled (2026-11-18: the Prompt 3 note
   was lost that way and re-sent with the next one).
+- **Outbox guards and per-partner fees, 2026-11-18 sprint** (`tests/test_send_due_guards_1118.py`):
+  `firm_outbox.send_due` re-checks every row that isn't an answer in someone's thread with `cold_guard.risky_address`
+  (now also sales@ / contact@ / hello@ / inquiries@ and the retired Coldwell Banker domains @coldwellbankermoves.com /
+  @cbmoves.com) and skips it (reason `role_or_dead: ...`), so a pre-queued row never drains (3:02 PM: one went to
+  sales@newagainhouses.com). A retired domain is never rewritten to a guessed address (2026-11-18: the bounced
+  coldwellbankermoves agent now lists another brokerage): find the agent's current e-mail. "I am going to pass" / "I'll
+  pass" is a firm-reply no. A `manual_sent` note item marks the target `human_thread` and `handle_reply` sends nothing
+  automatic to it (Will Scott got the memo on top of the operator's own breakdown; Josh Starner the agreement request
+  after he passed). `{"partner_fees": {"default": N, "locked": {email: fee}}}` on a lead item: partners already quoted
+  keep their fee, new partners see the default (`deal_locks.locked_fee(session, lead, email)`, used by
+  `partner_blast.deal_economics(lead, partner_email)` and the waterfall memo).
 - **Chat approvals go out through the connectors** (operator 2026-11-17): a YES or a dictated reply in a Claude chat is
   sent at once with the Gmail connector in the agent's own thread (business Gmail), calendar changes with the Calendar
   connector; the cloud desk's `sync_sent` imports it from Sent and closes the waiting reply, so nothing is sent twice.

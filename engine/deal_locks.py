@@ -165,13 +165,35 @@ def unlock(session: Session, lead_id: int | None = None, email: str | None = Non
 DEAD_STAGES = {"DEAD", "DO_NOT_CONTACT"}
 
 
-def locked_fee(session: Session | None, lead_id: int | None) -> float | None:
-    """The buyout fee already quoted to a partner on this deal (Prompt 4 item 4.2: $10,000 on 1102 4th Ave, $15,000 on
-    139 Aycrigg Ave, ...), set by a sealed-note lead item {"locked_fee": N}; it never changes after it was quoted."""
+def locked_fee(session: Session | None, lead_id: int | None, email: str | None = None) -> float | None:
+    """The buyout fee for this deal: the one already quoted to this partner (`partner_fees.locked`), else the deal's
+    default for new partners (`partner_fees.default`, 2026-11-18: $20,000 on 1102 4th Ave once the contract arrived),
+    else the deal's locked fee (Prompt 4 item 4.2: {"locked_fee": N}). None = the profit tier decides."""
     if session is None or lead_id is None:
         return None
-    v = (_state(session).get("locked_fees") or {}).get(str(int(lead_id)))
+    st = _state(session)
+    pf = (st.get("partner_fees") or {}).get(str(int(lead_id))) or {}
+    mail = (email or "").strip().lower()
+    if mail and (pf.get("locked") or {}).get(mail):
+        return float(pf["locked"][mail])
+    if pf.get("default"):
+        return float(pf["default"])
+    v = (st.get("locked_fees") or {}).get(str(int(lead_id)))
     return float(v) if v else None
+
+
+def set_partner_fees(session: Session, lead_id: int, *, default: float | None = None,
+                     locked: dict[str, float] | None = None) -> None:
+    data = _state(session)
+    rows = dict(data.get("partner_fees") or {})
+    cur = dict(rows.get(str(int(lead_id))) or {})
+    if default:
+        cur["default"] = float(default)
+    if locked:
+        cur["locked"] = {**(cur.get("locked") or {}), **{k.strip().lower(): float(v) for k, v in locked.items()}}
+    rows[str(int(lead_id))] = cur
+    data["partner_fees"] = rows
+    _save(session, data)
 
 
 def set_locked_fee(session: Session, lead_id: int, fee: float) -> None:

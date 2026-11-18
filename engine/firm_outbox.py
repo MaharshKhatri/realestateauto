@@ -556,7 +556,7 @@ def waterfall_memo(session: Session, target: FirmTarget, limit: int = 3, now: da
              "working on now, with the full numbers as I run them:"]
     for i, lead in enumerate(deals, 1):
         p = lead.property
-        e = pb.deal_economics(lead)
+        e = pb.deal_economics(lead, target.email)       # this partner's quoted fee, else the deal's default
         v = p.current_valuation
         town = (p.city or re.sub(r"(?i)\s+(city|twp|township|boro|borough|town)$", "", p.municipality or "")).strip()
         street = re.sub(r"\s+", " ", (p.street_address or "").strip()).title()
@@ -1116,6 +1116,14 @@ def send_due(session_factory: Any = None, *, now: datetime | None = None, smtp_f
                 if blocked:
                     row.status, row.reason, row.attachments_json = "blocked", blocked, []
                     continue
+            if why is None and row.priority > PRIORITY_REPLY:
+                # 1.1 (2026-11-18: a pre-queued note drained to sales@newagainhouses.com): every row that isn't an
+                # answer in someone's thread is re-checked here, whatever picked it: role inboxes, relays, retired domains
+                from engine import cold_guard as _cg0
+                bad = _cg0.risky_address(row.to_email)
+                if bad:
+                    row.status, row.reason, row.attachments_json = "skipped", f"role_or_dead: {bad}", []
+                    continue
             if why is None and row.kind in COLD_KINDS:
                 from engine import cold_guard as _cg
                 why = _cg.risky_address(row.to_email) or (
@@ -1192,7 +1200,9 @@ def expire_samples(session: Session, now: datetime | None = None) -> int:
 _OPT_OUT = re.compile(r"\b(no more|unsubscribe|remove me|take me off|stop (e-?mailing|sending|contacting)|"
                       r"do not (e-?mail|contact)|don't (e-?mail|contact) (me|us))\b", re.I)
 _NOT = re.compile(r"\b(not interested|no thanks|no thank you|we'?re (all )?set|not at this time|not right now|"
-                  r"pass on this|we('ll| will) pass|not for us|no need)\b", re.I)
+                  r"pass on this|we('ll| will) pass|not for us|no need|"
+                  # "I have already been in it. I am going to pass." (2026-11-18, Josh Starner)
+                  r"(?:i|we)(?:'m| am|'re| are)? (?:going to|gonna) pass|i(?:'ll| will) pass|i'?m passing|i pass)\b", re.I)
 _YES = re.compile(r"(^\s*(yes|yep|yeah|sure|absolutely|definitely|ok|okay|please)\b|"
                   r"\b(i'?m|we'?re|we are|i am) interested\b|\bplease send\b|\bsend (it |that |them |this )?over\b|"
                   r"\bgo ahead\b|\bwould (love|like) (to see|it|that|a copy)\b|\bplease do\b|\bshare it\b|"
@@ -1317,6 +1327,8 @@ def handle_reply(session: Session, mail: Any, target_id: int, now: datetime | No
             for q in session.scalars(select(FirmOutbox).where(FirmOutbox.target_id == t.id,
                                                               FirmOutbox.status == "held")):
                 q.status, q.reason, q.attachments_json = "skipped", f"target replied ({intent})", []
+        elif (t.data_json or {}).get("human_thread"):
+            pass                                  # the operator answers this one by hand (manual_sent): nothing automatic
         elif nda_signed(t) and _DEAL_MATCH.search(text) and deal_match(session, t, row, mail, now):
             pass                                  # 4.5: a JV agreement waits for the operator's one-click release
         elif partner_thread(session, t) and _AGREE.search(text) and not nda_signed(t):

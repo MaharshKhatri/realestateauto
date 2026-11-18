@@ -265,7 +265,12 @@ def _probe(rtype: str) -> bool:
 
 RISKY_DOMAIN = re.compile(r"(?:^|\.)(?:[\w-]+\.)?leadrouter\.com$|(?:^|\.)cendant\.|(?:^|\.)rr\.com$|"
                           r"(?:^|\.)optonline\.net$|(?:^|\.)earthlink\.net$", re.I)
-RISKY_LOCAL = re.compile(r"^(?:info|office|admin|support|leads?|noreply|no-reply|donotreply)$|^[0-9]{4,}", re.I)
+RISKY_LOCAL = re.compile(r"^(?:info|office|admin|support|leads?|noreply|no-reply|donotreply|sales|contact|hello|"
+                         r"inquiries|enquiries)$|^[0-9]{4,}", re.I)
+# Retired brokerage domains (2026-11-18: twanita.bragg@coldwellbankermoves.com bounced "550 5.1.1 Address not found";
+# Coldwell Banker moved its agents off @coldwellbankermoves.com / @cbmoves.com). No cold e-mail; the address is never
+# rewritten to a guessed new domain (a guessed pattern is how bounces start): find the agent's current address.
+RETIRED_DOMAIN = re.compile(r"(?:^|\.)(?:coldwellbankermoves\.com|cbmoves\.com)$", re.I)
 DELAY_KEY = "delivery_delayed"
 
 
@@ -277,6 +282,8 @@ def risky_address(addr: str | None) -> str | None:
     local, _, domain = (addr or "").strip().lower().rpartition("@")
     if not local or not domain:
         return None
+    if RETIRED_DOMAIN.search(domain):
+        return f"{domain} is a retired brokerage domain: find the agent's current address"
     if RISKY_DOMAIN.search(domain):
         return f"{domain} is a relay / strict-filter mailbox: no cold e-mail"
     if RISKY_LOCAL.search(local):

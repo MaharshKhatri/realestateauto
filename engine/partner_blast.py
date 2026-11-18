@@ -371,7 +371,7 @@ def band(x: float, step: int = 25_000) -> str:
     return f"${lo // 1000}K-${hi // 1000}K" if lo < 1_000_000 else f"${lo / 1e6:.2f}M-${hi / 1e6:.2f}M"
 
 
-def deal_economics(lead: Any) -> dict[str, Any] | None:
+def deal_economics(lead: Any, partner_email: str | None = None) -> dict[str, Any] | None:
     """The end buyer's P&L at the buyer basis (our offer + the target assignment fee), from the stored valuation
     (assumptions_json["quant"]: ARV, repairs, taxes used) and the house's state cost profile. None without a
     valuation, an ARV or our offer."""
@@ -400,7 +400,7 @@ def deal_economics(lead: Any) -> dict[str, Any] | None:
             gross = qp.buyer_economics(offer, arv=arv, repairs=repairs, annual_taxes=taxes, cfg=cfg)
             fee = om.buyout_fee(gross.profit, lambda f: qp.buyer_economics(
                 offer + f, arv=arv, repairs=repairs, annual_taxes=taxes, cfg=cfg).roi,
-                locked=dl.locked_fee(object_session(lead), getattr(lead, "id", None)))
+                locked=dl.locked_fee(object_session(lead), getattr(lead, "id", None), partner_email))
         basis = offer + fee
         econ = qp.buyer_economics(basis, arv=arv, repairs=repairs, annual_taxes=taxes, cfg=cfg)
         resale = qp.resale_costs(arv, cfg)
