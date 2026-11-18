@@ -6,7 +6,7 @@ import io
 import json
 import sqlite3
 import tarfile
-from datetime import datetime
+from datetime import datetime, timezone
 from email import policy
 
 import pytest
@@ -697,22 +697,23 @@ def test_a_note_item_with_not_before_waits_for_its_time_and_skips_if_already_ans
                             from_email=who, subject="Re: x", body_text="x"))
     db.commit()
     key = "k" * 32
-    night = datetime(2026, 11, 17, 7, 0)              # naive `now` is UTC here (2 AM Eastern)
+    night = datetime(2026, 11, 17, 7, 0, tzinfo=timezone.utc)   # 2 AM Eastern, whatever the machine's TZ
     note = cd.seal_note([{"lead": a.id, "close_replies": "x", "not_before": "2026-11-17T08:00:00"},
                          {"lead": b.id, "close_replies": "y", "not_before": "2026-11-17T08:00:00"}], cd.public_hex(key))
     out = cd.apply_note(note, key, now=night)
     assert out == {"note_done": 0, "note_scheduled": 2}
-    assert cd.run_scheduled(now=datetime(2026, 11, 17, 12, 30)) == {"scheduled_applied": 0, "scheduled_waiting": 2}
+    assert cd.run_scheduled(now=datetime(2026, 11, 17, 12, 30, tzinfo=timezone.utc)) == {"scheduled_applied": 0, "scheduled_waiting": 2}
     db.add(Interaction(lead_id=b.id, channel="email", outcome="AGENT_FOLLOWUP_SENT",
                        occurred_at=datetime(2026, 11, 17, 7, 55)))           # the desk answered Bo first
     db.commit()
-    out = cd.run_scheduled(now=datetime(2026, 11, 17, 13, 4))      # 8:04 AM Eastern
+    out = cd.run_scheduled(now=datetime(2026, 11, 17, 13, 4, tzinfo=timezone.utc))      # 8:04 AM Eastern
     assert out["scheduled_applied"] == 1 and out["scheduled_skipped"] == 1 and out["scheduled_note_done"] == 1
+    assert "scheduled_failed" not in out
     db.expire_all()
     assert db.scalars(select(InboundReply).where(InboundReply.lead_id == a.id)).one().status == "dismissed"
     assert db.scalars(select(InboundReply).where(InboundReply.lead_id == b.id)).one().status == "needs_approval"
     assert (db.get(SwarmState, cd.SCHEDULE_KEY).value_json or {}).get("items") == []
-    assert cd.run_scheduled(now=datetime(2026, 11, 17, 13, 10)) == {}
+    assert cd.run_scheduled(now=datetime(2026, 11, 17, 13, 10, tzinfo=timezone.utc)) == {}
 
 
 def test_the_revalue_task_runs_one_long_trickle_pass(db, monkeypatch, tmp_path):

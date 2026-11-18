@@ -103,6 +103,8 @@ gmail_autopilot:
                                      # the inbox every ~6 minutes, so a "still available" is answered within ~10)
   pace_seconds: [20, 45]             # the 🚀 batch: random gap between e-mails (never a burst)
   agent_cold_gap_hours: 72           # one NEW cold e-mail per agent address per 3 days (agents with many listings)
+  agent_cold_gap_short_hours: 48     # (2026-11-18) ... per 2 days when the deck holds fewer than short_deck_cards
+  short_deck_cards: 80
   reply_pace_seconds: [8, 20]        # offers to agents who replied, sent in one inbox run: a short gap between them
   send_hours: [8, 20]                # Eastern: the batch and automatic offers go out only in working hours
   max_body_chars: 4000               # the agent's own words kept per reply (quoted thread stripped)

@@ -337,6 +337,63 @@ def _top_comps(session: Session, v: Any, n: int = 3) -> list[str]:
     return out
 
 
+WATCH_KEY = "notify_on_price"
+
+
+def watch_price(session: Session, lead_id: int, emails: list[str]) -> None:
+    """Partners to tell once a house has our number in writing (operator 2026-11-18: 350 Elmwood Terr -> two
+    partners who already agreed not to go around us). swarm_state `notify_on_price`: lead -> {emails, told}."""
+    from db.models import SwarmState
+    row = session.get(SwarmState, WATCH_KEY)
+    if row is None:
+        row = SwarmState(key=WATCH_KEY, value_json={})
+        session.add(row)
+    state = dict(row.value_json or {})
+    cur = dict(state.get(str(int(lead_id))) or {})
+    cur["emails"] = sorted({*(cur.get("emails") or []), *(norm_email(e) for e in emails if norm_email(e))})
+    cur.setdefault("told", [])
+    state[str(int(lead_id))] = cur
+    row.value_json = state
+    session.flush()
+
+
+def notify_priced(session: Session, now: datetime | None = None) -> int:
+    """Each watched house that now passes the memo's own rules (our number in writing, live, not closed, the partner's
+    state) goes to each watching partner who agreed not to go around us, once, as a one-house memo in their thread.
+    Returns how many were queued."""
+    from db.models import FirmReply, Lead, SwarmState
+    row = session.get(SwarmState, WATCH_KEY)
+    state = dict(row.value_json or {}) if row is not None else {}
+    queued = 0
+    for lid, cur in list(state.items()):
+        lead = session.get(Lead, int(lid))
+        if lead is None or not lead.offer_amount:
+            continue
+        told = set(cur.get("told") or [])
+        for e in cur.get("emails") or []:
+            if e in told:
+                continue
+            t = session.scalar(select(FirmTarget).where(FirmTarget.email == e))
+            if t is None or not nda_signed(t):
+                continue
+            if lead.id not in {d.id for d in warm_deals(session, t, 10, now)}:
+                continue
+            last = session.scalar(select(FirmReply).where(FirmReply.target_id == t.id).order_by(FirmReply.id.desc())
+                                  .limit(1))
+            if last is None:
+                continue
+            if queue_memo(session, t, last.message_id, last.from_email or t.email, last.subject or "", now,
+                          lead_ids={lead.id}, force=True):
+                told.add(e)
+                queued += 1
+        cur["told"] = sorted(told)
+        state[lid] = cur
+    if row is not None:
+        row.value_json = state
+    session.flush()
+    return queued
+
+
 def warm_deals(session: Session, target: FirmTarget, limit: int = 3, now: datetime | None = None) -> list[Any]:
     """Our live offers a partner may hear about after the agreement: their county first, then the rest (newest
     contact first) in the partner's own state only; never closed (a no / polite close / hard pass), under contract with
@@ -398,22 +455,31 @@ def _specs(p: Any, ask: float | None) -> str:
 
 
 def queue_memo(session: Session, t: FirmTarget, message_id: str, to: str, subject: str,
-               now: datetime | None = None) -> bool:
-    """Queue the waterfall memo in the partner's thread (once per message), True when it was queued."""
-    memo = waterfall_memo(session, t, now=_now(now))
+               now: datetime | None = None, lead_ids: set[int] | None = None, force: bool = False) -> bool:
+    """Queue the waterfall memo in the partner's thread (once per message), True when it was queued. A partner who
+    already got the numbers (`memo_sent`, set too when the operator sent them by hand: firm_target data) gets no second
+    memo by itself, unless `force` (a watched house just got its price: `notify_priced`)."""
+    if (t.data_json or {}).get("memo_sent") and not force:
+        return False
+    memo = waterfall_memo(session, t, now=_now(now), lead_ids=lead_ids)
     if not memo:
         return False
     subj = re.sub(r"(?i)^\s*(re|fwd?):\s*", "", subject or "").strip()
     sent = enqueue(session, Outbound(stream=t.stream or "s1", key=f"memo:{message_id}"[:200], to=to,
                                      subject=f"Re: {subj}"[:250], body=memo, priority=PRIORITY_REPLY, kind="reply",
-                                     target_id=t.id, in_reply_to=message_id, commercial=False), now)
+                                     target_id=t.id, in_reply_to=message_id, commercial=False)
+                   if not lead_ids else
+                   Outbound(stream=t.stream or "s1", key=f"memo:{message_id}:{'-'.join(map(str, sorted(lead_ids)))}"[:200],
+                            to=to, subject=f"Re: {subj}"[:250], body=memo, priority=PRIORITY_REPLY, kind="reply",
+                            target_id=t.id, in_reply_to=message_id, commercial=False), now)
     if sent is None or sent.status != "queued":
         return False
     t.data_json = {**(t.data_json or {}), "memo_sent": _now(now).isoformat(timespec="minutes")}
     return True
 
 
-def waterfall_memo(session: Session, target: FirmTarget, limit: int = 3, now: datetime | None = None) -> str | None:
+def waterfall_memo(session: Session, target: FirmTarget, limit: int = 3, now: datetime | None = None,
+                   lead_ids: set[int] | None = None) -> str | None:
     """The Investor Profit Waterfall Memo for a partner who signed the non-circumvention (`nda_signed`): the top 1-3
     warm deals in their county with the street, specs, a truthful status line, the waterfall (our price + the
     assignment fee = their basis, + rehab and carry = all-in, ARV estimate and resale net, projected profit) and three
@@ -423,7 +489,9 @@ def waterfall_memo(session: Session, target: FirmTarget, limit: int = 3, now: da
     from engine.underwriter import asking_price
     if not nda_signed(target):
         return None
-    deals = warm_deals(session, target, limit, now)
+    deals = warm_deals(session, target, limit if not lead_ids else 50, now)
+    if lead_ids:
+        deals = [d for d in deals if d.id in lead_ids]
     if not deals:
         return None
     hello = greeting(target.name) if target.name and target.kind not in ("flipper",) else "Hello,"
@@ -852,8 +920,10 @@ def _ready() -> tuple[bool, str]:
 
 
 def send_due(session_factory: Any = None, *, now: datetime | None = None, smtp_factory: Any = None,
-             limit: int | None = None, pace: bool = True) -> dict[str, Any]:
-    """Send what the caps allow, best priority first. Returns counts (and the error name that stopped it, if any)."""
+             limit: int | None = None, pace: bool = True, replies_only: bool = False) -> dict[str, Any]:
+    """Send what the caps allow, best priority first. Returns counts (and the error name that stopped it, if any).
+    `replies_only` (Lane 1 of every desk run, 2026-11-18): only answers in a thread (priority 1: a partner's waterfall
+    memo, released samples), never a cold touch or a nudge, so live conversations go before the valuation work."""
     from core.mail import clean_app_password
     from db.database import session_scope
     from engine import agent_outreach as ao
@@ -930,6 +1000,8 @@ def send_due(session_factory: Any = None, *, now: datetime | None = None, smtp_f
                 partner_ok = (biz_any and not held and clock_ok and paced and used[PRIORITY_PITCH]
                               + used[PRIORITY_SPECIALTY] < cap[PRIORITY_PITCH] + cap[PRIORITY_SPECIALTY])
                 first_ok = paced
+            if replies_only:
+                cold_ok = partner_ok = False
             conds = []
             if partner_ok:
                 conds.append(FirmOutbox.kind == "partner_note")
@@ -978,6 +1050,11 @@ def send_due(session_factory: Any = None, *, now: datetime | None = None, smtp_f
                 if blocked:
                     row.status, row.reason, row.attachments_json = "blocked", blocked, []
                     continue
+            if why is None and row.kind in COLD_KINDS:
+                from engine import cold_guard as _cg
+                why = _cg.risky_address(row.to_email) or (
+                    "Gmail reported delivery delayed: no cold follow-up for 14 days"
+                    if row.kind in ("followup", "notice") and _cg.delayed(s, row.to_email, now) else None)
             if why is None and cfg().get("check_recipient_domain", True):
                 from engine.cold_guard import dead_domain
                 dead = dead_domain(row.to_email)     # MX (or A) checked before every send: a dead domain can only bounce

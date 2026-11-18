@@ -263,6 +263,63 @@ def _probe(rtype: str) -> bool:
     return _PROBE[rtype]
 
 
+RISKY_DOMAIN = re.compile(r"(?:^|\.)(?:[\w-]+\.)?leadrouter\.com$|(?:^|\.)cendant\.|(?:^|\.)rr\.com$|"
+                          r"(?:^|\.)optonline\.net$|(?:^|\.)earthlink\.net$", re.I)
+RISKY_LOCAL = re.compile(r"^(?:info|office|admin|support|leads?|noreply|no-reply|donotreply)$|^[0-9]{4,}", re.I)
+DELAY_KEY = "delivery_delayed"
+
+
+def risky_address(addr: str | None) -> str | None:
+    """Why a COLD e-mail never goes to this address (2026-11-18 deliverability shield), or None: lead-router relays
+    (*.leadrouter.com), old Cendant relays, Spectrum (*.rr.com), Optimum (optonline.net) and EarthLink mailboxes (strict
+    filters, frequent bounces), role inboxes (info@ / office@ / admin@ / support@ / leads@ / noreply@) and numeric-hash
+    addresses (1234...@). Replies to someone who wrote to us are never held by this."""
+    local, _, domain = (addr or "").strip().lower().rpartition("@")
+    if not local or not domain:
+        return None
+    if RISKY_DOMAIN.search(domain):
+        return f"{domain} is a relay / strict-filter mailbox: no cold e-mail"
+    if RISKY_LOCAL.search(local):
+        return "a role or machine address: no cold e-mail"
+    return None
+
+
+def record_delayed(session: Session, addresses: list[str], now: datetime | None = None) -> None:
+    """A "Delivery Status Notification (Delay)" names these addresses: no follow-up goes to them for 14 days."""
+    state = dict(_state(session, DELAY_KEY))
+    for a in addresses:
+        if a:
+            state[a.strip().lower()] = _utc(now).isoformat(timespec="seconds")
+    _save(session, DELAY_KEY, state)
+
+
+def delayed(session: Session, addr: str | None, now: datetime | None = None, days: float = 14) -> bool:
+    at = _state(session, DELAY_KEY).get((addr or "").strip().lower())
+    try:
+        return bool(at) and _utc(now) - datetime.fromisoformat(str(at)) < timedelta(days=days)
+    except ValueError:
+        return False
+
+
+def bounce_split(session: Session, now: datetime | None = None, days: float = 7) -> dict[str, str]:
+    """7-day bounce rate for listing-agent openers and for partner / buyer notes, kept apart (run log, counts only)."""
+    from db.models import FirmOutbox, Interaction
+    from engine.gmail_autopilot import now_eastern
+    since = _utc(now) - timedelta(days=days)
+    bounced = set(bounces_since(session, since))
+    partner_kinds = ("partner_note", "buyer_note", "pitch", "followup")
+    firm_rows = session.execute(select(FirmOutbox.to_email).where(
+        FirmOutbox.status == "sent", FirmOutbox.sent_at >= since, FirmOutbox.kind.in_(partner_kinds))).all()
+    firm_to = {str(e or "").lower() for (e,) in firm_rows}
+    since_et = now_eastern(since.replace(tzinfo=timezone.utc)).replace(tzinfo=None)
+    rows = session.execute(select(Interaction.debrief_json).where(
+        Interaction.channel.in_(("email_smtp", "email_gmail")), Interaction.occurred_at >= since_et)).all()
+    openers = sum(1 for (d,) in rows if not (d or {}).get("engaged"))
+    b_partner = len([b for b in bounced if b in firm_to])
+    b_open = len(bounced) - b_partner
+    return {"openers": f"{b_open}/{openers}", "partners": f"{b_partner}/{len(firm_rows)}"}
+
+
 def dead_domain(addr: str | None) -> str | None:
     """Why DNS says e-mail to this address can't be delivered, or None (it can, or we can't tell). One lookup per
     domain per process; the reserved test domains are never looked up."""

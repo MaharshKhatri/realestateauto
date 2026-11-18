@@ -1841,6 +1841,31 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   I'd assign the contract to you at the buyer basis". No warm deal = nothing automatic (never "I don't have one under
   contract today"). `off_market_only` buyers (a firm_target note item, or a reply like "if it's listed I'm not
   interested") get no partner note about a listed house (`pb.pick(off_market=False)`). `tests/test_partner_waterfall.py`.
+- **Live sync, throughput and deliverability** (operator 2026-11-18; `tests/test_live_sync_1118.py`):
+  - **Lanes** (`cloud_desk._work`): Lane 1 = held `not_before` notes, the inbox, then `firm_outbox.notify_priced` and
+    `send_due(replies_only=True)` (partners' memos and other thread answers); Lane 2 = listing facts, the live re-value
+    trickle and new valuations (`_lane2_supply`), then the opener drip and cold partner notes. Run log `price_memos`,
+    `thread_replies_sent`, `bounce7_openers` / `bounce7_partners` ("bounced/sent", 7 days, kept apart).
+  - **Held notes** (`run_scheduled`): each due item is applied on its own and leaves the queue only when it went
+    through; a failed one stays (`scheduled_failed`, up to 3 tries); `_already_written` still drops a resend.
+  - **Harvest**: a ZIP counts as done only after its commit (`done_zips` after the checkpoint, discarded on a lock).
+  - **Trickle** (`offer_math.trickle`): 25 a run, 90 s, 500 a day; never a house under contract / pending / off the
+    market; fixers first, then the longest on the market.
+  - **Same-agent gap**: 72 hours, 48 (`agent_cold_gap_short_hours`) while the deck holds fewer than `short_deck_cards`
+    (80) cards.
+  - **Comps**: a house built in 1995 or earlier is never comped off a 2005+ build (`comps.OLD_ERA_SUBJECT` /
+    `MODERN_COMP`); listing $/sqft never scales the subject past 1.2x the comps' median living area (`SQFT_SCALE_CAP`); a
+    55+ / adult / senior / Four Seasons community (`comps.AGE_RESTRICTED`, or the property flag) is flagged
+    `age_restricted_55_plus` and gets no final number until it's priced off 55+ sales (`offer_math.age_restricted`).
+  - **Deliverability shield** (`cold_guard.risky_address`, cold only: openers, nudges, partner / buyer notes, B2B):
+    *.leadrouter.com, cendant.*, *.rr.com, optonline.net, earthlink.net, role inboxes (info@ / office@ / admin@ /
+    support@ / leads@ / noreply@) and numeric-hash addresses get no cold e-mail; a Gmail "Delivery Status Notification
+    (Delay)" records the address (`delivery_delayed`) and no cold follow-up goes to it for 14 days.
+  - **Note items**: a lead item's `dwellings` (1-4), `lot_size` (acres), `year_built`, `age_restricted`, `hoa_monthly`
+    (with the other facts, then the live re-value); `{"clear_pof": "<street>"}` drops `needs_pof_priority` and skips its
+    queued partner notes; `{"notify_on_price": {"street" | "lead", "emails"}}` gives those agreed partners a one-house
+    memo once our number is in writing (`firm_outbox.watch_price` / `notify_priced`); a firm_target's
+    `data.memo_sent` (the operator sent the numbers by hand) means no automatic second memo (`queue_memo`).
 - **Chat approvals go out through the connectors** (operator 2026-11-17): a YES or a dictated reply in a Claude chat is
   sent at once with the Gmail connector in the agent's own thread (business Gmail), calendar changes with the Calendar
   connector; the cloud desk's `sync_sent` imports it from Sent and closes the waiting reply, so nothing is sent twice.

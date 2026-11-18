@@ -144,6 +144,7 @@ class Mail:
     bounce: bool = False
     bounced_ids: list[str] = field(default_factory=list)
     bounced_addresses: list[str] = field(default_factory=list)
+    delayed_addresses: list[str] = field(default_factory=list)   # a Delay notice: no cold follow-up for 14 days
     block_code: str | None = None                  # a bounce carrying Gmail's spam / rate code (engine/cold_guard.py)
     soft_bounce: bool = False                      # the server never answered / the mailbox is full (not counted)
 
@@ -296,6 +297,7 @@ def parse_message(raw: bytes, uid: int, uidvalidity: int = 0) -> Mail:
             # "Delivery incomplete ... Gmail will retry for 47 more hours" (2026-11-11: two of these were counted as
             # bounces, the targets closed and cold mail paused at "5 bounces"). Not a bounce: Gmail is still trying, and
             # a real failure later arrives as its own notice. A block code it carries still counts (cold_guard).
+            mail.delayed_addresses = list(mail.bounced_addresses)
             mail.bounced_ids, mail.bounced_addresses = [], []
         return mail
     mail.text = strip_quoted(body_text(msg))
@@ -866,6 +868,9 @@ def handle(session: Session, mail: Mail, known: Known, now: datetime | None = No
     from engine import reply_negotiator as rn
     when = mail.received_at or now_eastern(now)
     if mail.bounce:
+        if mail.delayed_addresses:
+            from engine import cold_guard
+            cold_guard.record_delayed(session, mail.delayed_addresses, now)
         if mail.block_code:
             from engine import cold_guard
             cold_guard.note_error(session, f"bounce {mail.block_code}", now)   # spam / rate block: cold mail stops
@@ -1793,6 +1798,10 @@ def pick_cards(session: Session, limit: int, now: datetime | None = None) -> tup
     # One new cold e-mail per agent address per `agent_cold_gap_hours` (72): an agent with 20 listings gets one note
     # about one house, not 20 in a day (2026-11-03 volume plan). Follow-ups on a lead already in touch are not limited.
     gap = float(_cfg().get("agent_cold_gap_hours", 72))
+    # 2026-11-18: when the deck is short of the day's openers (fewer than `short_deck_cards`, 80, cards), the same agent
+    # may hear about a DIFFERENT house after `agent_cold_gap_short_hours` (48) instead of 72
+    if gap > 0 and len(deck["cards"]) < int(_cfg().get("short_deck_cards", 80)):
+        gap = min(gap, float(_cfg().get("agent_cold_gap_short_hours", 48)))
     busy = agents_written_recently(session, now, hours=gap) if gap > 0 else set()
     from engine import call_sheet
     # The call sheet and the e-mail work together (2026-11-04: 37% of e-mails got a reply, most calls rang out): a
@@ -1812,7 +1821,8 @@ def pick_cards(session: Session, limit: int, now: datetime | None = None) -> tup
                 "agent": (c.get("agent") or {}).get("name")}
         addr = str((c.get("agent") or {}).get("email") or "").strip().lower()
         if why is None and addr and int(c.get("touch") or 1) <= 1 and addr in busy:
-            why = "this agent already got a new e-mail from us in the last 3 days"
+            why = ("this agent already got a new e-mail from us in the last "
+                   + (f"{int(gap // 24)} days" if gap % 24 == 0 else f"{gap:g} hours"))
         if why is None and c["lead_id"] in calling:
             why = "a follow-up on today's call sheet: the call goes first"
         if why is None and len(picked) < limit:

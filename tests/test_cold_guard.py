@@ -176,14 +176,14 @@ def test_a_reset_restarts_the_bounce_count(live, quick):
 def test_no_attorney_cold_mail_on_a_friday_afternoon(live, quick):
     db = live
     lawyer = target(db, email="intake@lawfirm.example")                       # a tax-appeal attorney
-    roofer = target(db, email="info@roofs.example", kind="roofer", stream="s4", org="Sample Roofing")
+    roofer = target(db, email="mike@roofs.example", kind="roofer", stream="s4", org="Sample Roofing")
     fo.enqueue(db, pitch(lawyer, key="f1"), TUE)
     fo.enqueue(db, pitch(roofer, key="f2", prio=PRIORITY_PITCH), TUE)
     db.commit()
     FakeSMTP.sent = []
     fri = datetime(2026, 11, 13, 13, 30, tzinfo=TZ)
     fo.send_due(now=fri, smtp_factory=FakeSMTP, pace=False)
-    assert [m["To"] for m in FakeSMTP.sent] == ["info@roofs.example"]
+    assert [m["To"] for m in FakeSMTP.sent] == ["mike@roofs.example"]
     db.expire_all()
     assert db.query(FirmOutbox).filter_by(key="f1").one().status == "queued"
 
@@ -243,7 +243,7 @@ def test_a_domain_that_does_not_exist_is_never_mailed(live, quick, monkeypatch):
     from engine import agent_outreach as ao
     _fake_dns(monkeypatch, {("gone-firm.com", "MX"): "nxdomain"})
     db = live
-    t = target(db, email="info@gone-firm.com", org="Gone LLC")
+    t = target(db, email="mike@gone-firm.com", org="Gone LLC")
     fo.enqueue(db, pitch(t, key="g1"), TUE)
     db.commit()
     FakeSMTP.sent = []
@@ -252,7 +252,7 @@ def test_a_domain_that_does_not_exist_is_never_mailed(live, quick, monkeypatch):
     db.expire_all()
     row = db.query(FirmOutbox).filter_by(key="g1").one()
     assert row.status == "skipped" and "doesn't exist" in row.reason
-    assert "info@gone-firm.com" in ao.bounced_emails(db)
+    assert "mike@gone-firm.com" in ao.bounced_emails(db)
     assert cold_guard.bounces_since(db, utcnow() - timedelta(days=1)) == []      # never sent: no bounce pause
 
 
@@ -276,19 +276,19 @@ def test_a_sealed_note_undoes_a_bounce_logged_by_mistake(live, quick):
     from engine import agent_outreach as ao
     from engine import cloud_desk
     db = live
-    t = target(db, email="info@slow.example", kind="hvac", stream="s4")
+    t = target(db, email="mike@slow.example", kind="hvac", stream="s4")
     t.stage, t.notes = "LOST", "bounced 2026-11-11"
     for i in range(4):
         ao.record_bounce(db, f"gone{i}@firm.example")
-    ao.record_bounce(db, "info@slow.example")
+    ao.record_bounce(db, "mike@slow.example")
     db.commit()
     assert cold_guard.paused(db)
     key = "k" * 32
-    out = cloud_desk.apply_note(cloud_desk.seal_note([{"unbounce": ["info@slow.example"]}],
+    out = cloud_desk.apply_note(cloud_desk.seal_note([{"unbounce": ["mike@slow.example"]}],
                                                      cloud_desk.public_hex(key)), key)
     assert out["note_done"] == 1 and not out.get("note_errors"), out
     db.expire_all()
-    assert cold_guard.paused(db) is None and "info@slow.example" not in ao.bounced_emails(db)
+    assert cold_guard.paused(db) is None and "mike@slow.example" not in ao.bounced_emails(db)
     assert "gone0@firm.example" in ao.bounced_emails(db)
     assert db.get(FirmTarget, t.id).stage == "CONTACTED"
 

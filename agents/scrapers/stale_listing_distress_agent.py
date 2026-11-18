@@ -419,15 +419,16 @@ class StaleListingDistressAgent(BaseAgent):
                     record_harvest(history, zip_code, started)
                     harvested.append(zip_code)
                     self._sweep(ctx, zip_code, missed_cutoff(history, zip_code, missed), missed)
-                done_zips.add(zip_code)
                 ctx.metrics.setdefault("flagged_by_zip", {})[zip_code] = flagged
                 ctx.metrics["zips_harvested"] = len(harvested)    # kept current: a later crash keeps the count
                 ctx.checkpoint()
+                done_zips.add(zip_code)        # only once its work is committed: a locked commit is not "done"
             except OperationalError as exc:
                 # 2026-11-17: the morning harvest died 3 minutes in on one "database is locked" (run-all writes from
                 # parallel threads into one SQLite file), so 0 of 125 ZIPs counted. One busy ZIP is now skipped, not
                 # the whole harvest: its work is rolled back, the run waits, and the next ZIP goes on.
                 ctx.session.rollback()
+                done_zips.discard(zip_code)    # the rotation never skips a ZIP whose harvest was rolled back
                 if harvested and harvested[-1] == zip_code:
                     harvested.pop()
                 ctx.error(f"{zip_code}: OperationalError (database busy): ZIP skipped this run")

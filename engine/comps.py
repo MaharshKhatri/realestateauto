@@ -112,6 +112,11 @@ DESC_CONDO = re.compile(r"COND|\bCO-?OP\b", re.I)
 DESC_TOWN = re.compile(r"\bTH\b|TOWN\s?H|\bROW\b", re.I)
 NEW_BUILD_YEARS = 4            # a comp built in the last 4 years is new construction ...
 OLD_SUBJECT_YEARS = 30         # ... and is no renovated-ARV comp for a house older than 30 years
+OLD_ERA_SUBJECT = 1995         # a subject built in 1995 or earlier ...
+MODERN_COMP = 2005             # ... is never comped off a house built in 2005 or later
+SQFT_SCALE_CAP = 1.20          # $/sqft never scales a subject to more than 1.2x the comps' median living area
+AGE_RESTRICTED = re.compile(r"55\s*\+|\b55 and (?:over|older)\b|adult community|active adult|senior community|"
+                            r"age[- ]restricted|four seasons", re.I)
 
 
 @dataclass
@@ -186,6 +191,10 @@ def kind_mismatch(subject: SubjectKind | None, property_type: str | None, year_b
     year = (today or date.today()).year
     if (year_built and subject.year_built and year_built >= year - NEW_BUILD_YEARS
             and subject.year_built <= year - OLD_SUBJECT_YEARS):
+        return "new construction"
+    if year_built and subject.year_built and subject.year_built <= OLD_ERA_SUBJECT and year_built >= MODERN_COMP:
+        # 2026-11-18: a 1974 / 1990 house was comped against 2015 rebuilds; a 2005+ build is no as-is-to-renovated
+        # comp for a subject built in 1995 or earlier
         return "new construction"
     return None
 

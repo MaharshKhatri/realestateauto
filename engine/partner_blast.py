@@ -142,6 +142,9 @@ def pick(session: Session, county: str, limit: int, *, now: datetime | None = No
             return None
         if fo.stop_reason(session, e, target):
             return None
+        from engine import cold_guard
+        if cold_guard.risky_address(e):            # relay / strict-filter / role address (2026-11-18 shield)
+            return None
         return e
 
     buyers: list[Candidate] = []

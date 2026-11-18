@@ -153,6 +153,22 @@ class FirmOffer:
                 "fee_at_final": self.fee_at(self.final), "reasons": list(self.reasons)}
 
 
+def age_restricted(lead: Any, session: Any = None, text: str | None = None) -> bool:
+    """A 55+ / adult / senior community (the listing's words or subdivision, or an operator note on the property):
+    flagged `age_restricted_55_plus` on the property so every later look sees it."""
+    from engine.comps import AGE_RESTRICTED
+    p = lead.property
+    raw = dict(p.raw_json or {})
+    if raw.get("age_restricted_55_plus"):
+        return True
+    words = " ".join(str(x or "") for x in (text if text is not None else listing_text(session, lead),
+                                            raw.get("subdivision"), p.building_desc))
+    if AGE_RESTRICTED.search(words):
+        p.raw_json = {**raw, "age_restricted_55_plus": 1}
+        return True
+    return False
+
+
 def certainty_issues(lead: Any, session: Any = None, today: date | None = None) -> list[str]:
     """Why a stated price could turn out wrong. Empty = the number can go out as final."""
     from engine import preflight
@@ -176,6 +192,10 @@ def certainty_issues(lead: Any, session: Any = None, today: date | None = None) 
     if v and v.arv_estimate and top and v.arv_estimate > 1.05 * top:
         out.append("the after-repair value is above every comparable sale")
     text = listing_text(session, lead)
+    if age_restricted(lead, session, text):
+        # 2026-11-18, 17 Greensprings Dr (Four Seasons at Lakewood): a 55+ community sells to a narrower buyer pool;
+        # ordinary single-family comps overstate it, so no final number until it is priced off 55+ sales
+        out.append("age-restricted (55+) community: the comps must be 55+ sales")
     distress = bool(text and DISTRESS.search(text))
     retail = bool(text and RETAIL.search(text) and not distress)
     if retail:
@@ -480,7 +500,7 @@ def firm_up_pass(session: Any, limit: int = 30, *, budget_seconds: float = 600, 
 TRICKLE_KEY = "revalue_trickle"
 
 
-def trickle(session: Any, *, limit: int = 3, budget_seconds: float = 40, daily_cap: int = 150,
+def trickle(session: Any, *, limit: int = 25, budget_seconds: float = 90, daily_cap: int = 500,
             today: date | None = None) -> dict[str, int]:
     """A few live re-valuations in every daytime desk run (2026-11-04: 94 listings sat on "stored comps failed hygiene"
     and could never be priced until the nightly refresh reached them). Listings whose valuation is flagged for a
@@ -500,14 +520,21 @@ def trickle(session: Any, *, limit: int = 3, budget_seconds: float = 40, daily_c
                                                                                       "ACTIVE_LISTING")))
     tried = set(state.get("tried") or []) if state.get("date") == today.isoformat() else set()
     todo: list[tuple[int, Any]] = []
-    for lead in session.scalars(select(Lead).where(Lead.property_id.in_(listed),
-                                                   Lead.status_stage.notin_(("DEAD", "DO_NOT_CONTACT", "CLOSED")))):
+    from engine.scoring import listing_off_market
+    for lead in session.scalars(select(Lead).where(Lead.property_id.in_(listed), Lead.status_stage.notin_(
+            ("DEAD", "DO_NOT_CONTACT", "CLOSED", "UNDER_CONTRACT", "ASSIGNED")))):
         v = lead.property.current_valuation
         a = (v.assumptions_json or {}) if v is not None else {}
         if v is None or lead.id in tried or not (a.get("comps_need_refresh") or a.get("revalue")):
             continue
-        todo.append((0 if condition(session, lead) == "fixer" else 1, lead))
-    todo.sort(key=lambda x: (x[0], -(x[1].priority_rank_score or 0)))
+        lst = listing_for(session, lead)
+        status = str(getattr(lst, "status", "") or "").lower()
+        if listing_off_market(lead.property) or any(w in status for w in ("pending", "contingent", "under contract")):
+            continue                                  # 2026-11-18: no live re-value on a house that is off the table
+        dom = int(getattr(lst, "days_on_market", 0) or 0)
+        todo.append((0 if condition(session, lead) == "fixer" else 1, -dom, lead))
+    todo.sort(key=lambda x: (x[0], x[1], -(x[2].priority_rank_score or 0)))
+    todo = [(k, ld) for k, _d, ld in todo]
     start, n = _time.monotonic(), 0
     for _, lead in todo[:max(0, min(limit, daily_cap - done_today))]:
         if _time.monotonic() - start > budget_seconds:

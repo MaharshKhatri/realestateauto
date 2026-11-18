@@ -37,7 +37,7 @@ def _classic_offer_gates(monkeypatch, request):
     monkeypatch.setitem(settings(), "firm", {**dict(settings().get("firm") or {}), "enforce": False})
     # the shared fixtures give every listing the same agent e-mail: the one-new-e-mail-per-agent rule has its own test
     monkeypatch.setitem(settings(), "gmail_autopilot", {**dict(settings().get("gmail_autopilot") or {}),
-                                                         "agent_cold_gap_hours": 0})
+                                                         "agent_cold_gap_hours": 0, "short_deck_cards": 0})
 
 
 @pytest.fixture(autouse=True)

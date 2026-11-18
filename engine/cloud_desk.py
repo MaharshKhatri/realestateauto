@@ -683,7 +683,7 @@ def run_scheduled(now: datetime | None = None, smtp_factory: Any = None) -> dict
         queue = list((row.value_json or {}).get("items") or []) if row is not None else []
         if not queue:
             return {}
-        due, keep, skipped = [], [], 0
+        due, keep, skipped, dropped = [], [], 0, []
         for e in queue:
             item = dict(e.get("item") or {})
             nb = _not_before(item.get("not_before"))
@@ -694,16 +694,48 @@ def run_scheduled(now: datetime | None = None, smtp_factory: Any = None) -> dict
             qu = datetime.fromisoformat(e["queued_utc"])
             if _already_written(s, item, qe, qu):
                 skipped += 1
+                dropped.append(e)
                 continue
-            due.append({k: v for k, v in item.items() if k != "not_before"})
-        row.value_json = {"items": keep}
-    out: dict[str, Any] = apply_items(due, now=now, smtp_factory=smtp_factory) if due else {}
-    out = {f"scheduled_{k}" if k.startswith("note_") else k: v for k, v in out.items()}
-    out["scheduled_applied"] = len(due)
+            due.append(e)
+    # 2026-11-18: each due item is applied on its own and leaves the queue only when it went through; a failed one
+    # stays (up to 3 tries). A resend is impossible: `_already_written` drops an item whose agent / prospect already
+    # got an e-mail from us after it was queued.
+    out: dict[str, Any] = {}
+    applied = failed = 0
+    retry: list[dict[str, Any]] = []
+    for e in due:
+        item = {k: v for k, v in dict(e.get("item") or {}).items() if k != "not_before"}
+        try:
+            r = apply_items([item], now=now, smtp_factory=smtp_factory)
+            ok = not r.get("note_errors") and not r.get("note_error") and int(r.get("note_done") or 0) > 0
+        except Exception as exc:                   # noqa: BLE001 - kept for the next run, reported by name
+            r, ok = {"note_error": type(exc).__name__}, False
+        for k, v in r.items():
+            if isinstance(v, int) and not isinstance(v, bool):
+                key = f"scheduled_{k}" if k.startswith("note_") else k
+                out[key] = int(out.get(key) or 0) + v
+        if ok:
+            applied += 1
+        else:
+            failed += 1
+            tries = int(e.get("tries") or 0) + 1
+            if tries < 3:
+                retry.append({**e, "tries": tries})
+    with session_scope() as s:
+        row = s.get(SwarmState, SCHEDULE_KEY)
+        current = list((row.value_json or {}).get("items") or []) if row is not None else []
+        handled = {json.dumps(e.get("item"), sort_keys=True) for e in due + dropped}
+        rest = [e for e in current if json.dumps(e.get("item"), sort_keys=True) not in handled]
+        if row is not None:
+            row.value_json = {"items": rest + retry}
+    out["scheduled_applied"] = applied
+    if failed:
+        out["scheduled_failed"] = failed
     if skipped:
         out["scheduled_skipped"] = skipped
-    if keep:
-        out["scheduled_waiting"] = len(keep)
+    waiting = len(keep) + len(retry)
+    if waiting:
+        out["scheduled_waiting"] = waiting
     return out
 
 
@@ -843,6 +875,35 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
                         dl.set_direct_buyer(s, lead_id, str(spec.get("entity") or ""))
                     else:
                         dl.unlock(s, lead_id=lead_id, email=spec.get("email"))
+            done += 1
+        except Exception as exc:                   # noqa: BLE001 - reported by name only
+            errors.append(type(exc).__name__)
+        items = [i for i in items if i is not item]
+    for item in [i for i in items if isinstance(i, dict) and (i.get("clear_pof") or isinstance(i.get("notify_on_price"), dict))]:
+        # {"clear_pof": "<street>"}: a partner passed / the house is off for partners: the deal leaves
+        # needs_pof_priority and every queued partner note about it steps aside (2026-11-18, 106 Rockland Ln).
+        # {"notify_on_price": {"street" | "lead", "emails": [...]}}: those partners get a one-house memo once our
+        # number is in writing (firm_outbox.notify_priced, every desk run).
+        try:
+            from engine import firm_outbox as fo
+            with session_scope() as s:
+                if item.get("clear_pof"):
+                    from sqlalchemy import or_ as _or
+                    from sqlalchemy import select as _select
+                    from db.models import FirmOutbox, SwarmState
+                    from engine import partner_blast as pb
+                    lid = gm.resolve_lead(s, str(item["clear_pof"]))
+                    row = s.get(SwarmState, pb.POF_KEY)
+                    if row is not None and str(lid) in (row.value_json or {}):
+                        row.value_json = {k: v for k, v in (row.value_json or {}).items() if k != str(lid)}
+                    for ob in s.scalars(_select(FirmOutbox).where(FirmOutbox.status == "queued", _or(
+                            FirmOutbox.key.like(f"partner:pof-{lid}:%"), FirmOutbox.key.like(f"partner:auto-{lid}:%"),
+                            FirmOutbox.key.like(f"partner:sweep-{lid}-%")))):
+                        ob.status, ob.reason = "skipped", "cleared from the chat"
+                else:
+                    spec = dict(item["notify_on_price"])
+                    lid = int(spec["lead"]) if spec.get("lead") else gm.resolve_lead(s, str(spec["street"]))
+                    fo.watch_price(s, lid, [str(e) for e in (spec.get("emails") or [])])
             done += 1
         except Exception as exc:                   # noqa: BLE001 - reported by name only
             errors.append(type(exc).__name__)
@@ -1024,7 +1085,8 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
                     stamp = gm.now_eastern(now).strftime("%Y-%m-%d")
                     lead.notes = f"{lead.notes or ''}\n{stamp}: {str(item['notes'])[:600]}".strip()[-4000:]
                 if (item.get("sqft") or item.get("beds") or item.get("baths") or item.get("condition")
-                        or item.get("taxes")):
+                        or item.get("taxes") or item.get("dwellings") or item.get("lot_size") or item.get("year_built")
+                        or item.get("age_restricted") or item.get("hoa_monthly")):
                     # Facts an agent gave us (2026-11-06: "2 beds, 2 full baths" by e-mail, the size on a call): most
                     # "agree to nothing" rows wait only on the living area. Saved on the property and the house is
                     # re-valued live, so the next script / reply can say a real number.
@@ -1149,6 +1211,31 @@ def save_facts(session: Any, lead: Any, item: dict[str, Any]) -> str:
             raise ValueError("taxes out of range")
         prop.annual_taxes = taxes
         prop.raw_json = {**(prop.raw_json or {}), "annual_taxes_source": "agent"}
+    if item.get("age_restricted") or item.get("hoa_monthly"):
+        # a 55+ community and its HOA fee (2026-11-18, 17 Greensprings Dr, Four Seasons at Lakewood, $308 a month)
+        raw = dict(prop.raw_json or {})
+        if item.get("age_restricted"):
+            raw["age_restricted_55_plus"] = 1
+        if item.get("hoa_monthly"):
+            raw["hoa_monthly"] = float(str(item["hoa_monthly"]).replace("$", "").replace(",", ""))
+        prop.raw_json = raw
+    if item.get("dwellings"):
+        # verified unit count (2026-11-18: 112-114 Dundee Ave is one house on a double lot, 77 Wagner Pl a single-family)
+        units = int(item["dwellings"])
+        if not 1 <= units <= 4:
+            raise ValueError("dwellings must be 1-4")
+        prop.dwellings = units
+        prop.raw_json = {**(prop.raw_json or {}), "dwellings_source": "operator"}
+    if item.get("lot_size"):
+        acres = float(item["lot_size"])
+        if not 0.005 <= acres <= 50:
+            raise ValueError("lot_size is in acres")
+        prop.lot_size = acres
+    if item.get("year_built"):
+        year = int(item["year_built"])
+        if not 1700 <= year <= 2030:
+            raise ValueError("year_built out of range")
+        prop.year_built = year
     if item.get("beds"):
         prop.beds = float(item["beds"])
     if item.get("baths"):
@@ -1258,7 +1345,16 @@ def _work(task: str, *, approve_id: int | None, now: datetime | None, smtp_facto
             r = trickle(s, limit=1000, budget_seconds=REVALUE_MINUTES * 60, daily_cap=100_000)
         out.update(revalued=int(r.get("trickle") or 0), revalue_left=int(r.get("trickle_left") or 0))
     mark("pre")
-    if task == "run" and t.weekday() < 6 and 8 <= t.hour < 20:
+    lane2_done: dict[str, bool] = {"v": False}
+
+    def _lane2_supply() -> None:
+        """Lane 2 (2026-11-18): listing facts, the live re-value trickle and the day's new valuations run only AFTER
+        Lane 1 (held notes, the inbox, partner-thread replies), so a reply never waits behind 90 s of valuations."""
+        if lane2_done["v"]:
+            return
+        lane2_done["v"] = True
+        if not (task == "run" and t.weekday() < 6 and 8 <= t.hour < 20):
+            return
         # Supply grows all day, not only at the 5:17 refresh: a few unvalued listings and listings flagged for a
         # re-underwrite are valued live in each run (small budget, daily cap; engine/offer_math.py::trickle).
         from engine.offer_math import trickle
@@ -1283,7 +1379,8 @@ def _work(task: str, *, approve_id: int | None, now: datetime | None, smtp_facto
             out["new_valued"] = int(((r.metrics_json or {}).get("valued") or 0) if r is not None else 0)
         except Exception:                          # noqa: BLE001
             out["new_value_error"] = 1
-    mark("supply")
+        mark("supply")
+
     if task == "facts":
         # The backfill (operator 2026-11-14): every house the parser just gave a living area is re-valued live with
         # recent sold comps, fixers first, inside a 45-minute budget (Realtor.com stays throttled; a refusal stops it),
@@ -1375,6 +1472,14 @@ def _work(task: str, *, approve_id: int | None, now: datetime | None, smtp_facto
             out["audit_mailed"] = int(ceo_audit.mail(text, t.replace(tzinfo=None), smtp_factory))
         except Exception as exc:                   # noqa: BLE001 - reported by name only (public log)
             out["audit_error"] = type(exc).__name__
+    if task in ("stats", "run") and 8 <= t.hour < 21:
+        try:
+            from engine import cold_guard as _cg
+            with session_scope() as s:
+                sp = _cg.bounce_split(s, now)
+            out.update(bounce7_openers=sp["openers"], bounce7_partners=sp["partners"])
+        except Exception as exc:                   # noqa: BLE001 - reported by name only
+            out["bounce_split_error"] = type(exc).__name__
     if task == "stats":
         # Where the pipeline stands (engine/outreach_stats.py): counts only, safe for the public run log.
         from engine.outreach_stats import flat, funnel
@@ -1469,6 +1574,20 @@ def _work(task: str, *, approve_id: int | None, now: datetime | None, smtp_facto
                         out.update({k: v for k, v in partner_blast.auto_run(s, now).items() if v})
                 except Exception as exc:          # noqa: BLE001 - reported by name only (public log)
                     out["auto_blast_error"] = type(exc).__name__
+                # Lane 1 (c): partners' memos and other answers in a thread go now (a watched house that just got its
+                # price included), before any valuation or cold e-mail
+                try:
+                    from engine import firm_outbox as _fo
+                    with session_scope() as s:
+                        told = _fo.notify_priced(s, now)
+                    if told:
+                        out["price_memos"] = told
+                    fr = _fo.send_due(now=now, smtp_factory=smtp_factory, replies_only=True)
+                    if fr.get("sent"):
+                        out["thread_replies_sent"] = int(fr["sent"])
+                except Exception as exc:          # noqa: BLE001 - reported by name only (public log)
+                    out["lane1_error"] = type(exc).__name__
+                _lane2_supply()
                 if os.environ.get("OPENER_DRIP", "off").strip().lower() == "on":
                     # 2026-11-14 scale-up: one opener per run on the shared 4.5-6.5 minute clock, evenly paced
                     d = gm.drip_openers(int(os.environ.get("DAILY_OPENERS", "30")), now=now, smtp_factory=smtp_factory)
@@ -1489,6 +1608,7 @@ def _work(task: str, *, approve_id: int | None, now: datetime | None, smtp_facto
             # read or sent is committed per message; the next run ~6 minutes later picks up from the last UID it saw.
             # The calendar still syncs and the run stays green.
             out["gmail_error"] = type(exc).__name__
+    _lane2_supply()                                   # Lane 2 still runs when the inbox step failed or was skipped
     mark("inbox")
     if os.environ.get("FIRM", "on").strip().lower() != "off" and (7 <= t.hour < 21 or task == "firm-run"):
         # The 10-stream research firm (engine/swarm_firm.py): due streams inside a time budget, then the priority

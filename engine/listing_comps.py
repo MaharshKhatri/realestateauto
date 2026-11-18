@@ -18,7 +18,7 @@ from typing import Any
 from core.config import CACHE_DIR
 from core.geo import haversine_miles
 from core.text import muni_base
-from engine.comps import Comp, CompHygiene, SubjectKind, ValueResult, iqr_filter, kind_mismatch, ppsf_outliers, value_from_metric
+from engine.comps import SQFT_SCALE_CAP, Comp, CompHygiene, SubjectKind, ValueResult, iqr_filter, kind_mismatch, ppsf_outliers, value_from_metric
 
 log = logging.getLogger(__name__)
 
@@ -202,8 +202,15 @@ class ListingComps:
                 band_lo, band_hi = ppsf_outliers([c.price_per_sqft for c in comps])
                 comps = [c for c in comps if band_lo <= c.price_per_sqft <= band_hi]   # one luxury sale in 4
             if len(comps) >= min_comps:
+                # 2026-11-18: $/sqft never scales the subject past 1.2x the comps' median living area (a big house
+                # priced off small renovated sales was the classic over-value)
+                med_area = sorted(c.sqft for c in comps if c.sqft)[len(comps) // 2] if comps else 0
+                eff_sqft = min(sqft, SQFT_SCALE_CAP * med_area) if med_area else sqft
+                if eff_sqft < sqft:
+                    notes.append(f"living area capped at {SQFT_SCALE_CAP:g}x the comps' median ({int(eff_sqft):,} of "
+                                 f"{sqft:,} sqft) for the $/sqft value")
                 arv, as_is, n_r, n_d, disp = value_from_metric(
-                    comps, "price_per_sqft", sqft, cfg.get("renovated_percentile", 0.70),
+                    comps, "price_per_sqft", eff_sqft, cfg.get("renovated_percentile", 0.70),
                     cfg.get("distressed_percentile", 0.30))
                 mls = sum(1 for c in comps if c.source.endswith("_mls"))
                 notes.append(f"{len(comps)} sold comps ({mls} MLS) within {radius} mi, last {past_days} days, "
