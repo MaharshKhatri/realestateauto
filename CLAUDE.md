@@ -1997,6 +1997,17 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   after he passed). `{"partner_fees": {"default": N, "locked": {email: fee}}}` on a lead item: partners already quoted
   keep their fee, new partners see the default (`deal_locks.locked_fee(session, lead, email)`, used by
   `partner_blast.deal_economics(lead, partner_email)` and the waterfall memo).
+- **Buyer-price ladder** (operator 2026-11-18, `partner_blast.buyer_tiers`, `offer_math.stretch_fee`): per deal, what a partner
+  already quoted pays (`partner_fees.locked[email]`), the default for a new partner (`partner_fees.default`, else the
+  `buyout_fee` profit tier) and the stretch for a deal competing buyers bid up: the highest $5K step above the default, up to
+  $25K, at which the end buyer still clears 15% ROI and $45K (else the default; never below the buyer's floor), each with the
+  buyer's profit and ROI (1102 4th Ave: $485,900 locked / $495,900 default / $500,900 stretch; 1708 Heck Ave: $407,400 /
+  $412,400 / $422,400). A sealed-note lead item `{"partner_fees": {"stretch_for": [emails]}}` quotes those partners the
+  validated stretch (an error, nothing saved, when no step clears the floor). `cold_guard.risky_address` also treats
+  clientservices@ / customerservice@ / clientcare@ / marketing@ / operations@ as role inboxes (a cold note went to
+  clientservices@foxroach.com at 4:26 PM). A bounce DSN is recorded by the next desk run's inbox check
+  (`agent_outreach.record_bounce` -> swarm_state `bounced_emails`; `firm_outbox.stop_reason` and `deliver` refuse it), so a
+  dead address needs no sealed note.
 - **Chat approvals go out through the connectors** (operator 2026-11-17): a YES or a dictated reply in a Claude chat is
   sent at once with the Gmail connector in the agent's own thread (business Gmail), calendar changes with the Calendar
   connector; the cloud desk's `sync_sent` imports it from Sent and closes the waiting reply, so nothing is sent twice.

@@ -101,6 +101,26 @@ def buyout_fee(p_gross: float, roi_at: Any = None, *, locked: float | None = Non
     return float(fee)
 
 
+STRETCH_FEE = 25_000        # the top tier: the most a partner is ever quoted
+
+
+def stretch_fee(default_fee: float, at: Any, *, cap: float = STRETCH_FEE, min_roi: float = 0.15,
+                min_profit: float = 45_000) -> float:
+    """The "stretch" quote for a deal competing buyers are bidding up (operator 2026-11-18: 1102 4th Ave $495,900 default,
+    $500,900 stretch; 1708 Heck Ave $412,400 / $422,400): the highest fee in $5,000 steps above `default_fee`, up to `cap`,
+    at which the end buyer still clears `min_roi` and `min_profit`. `at(fee)` returns (roi, profit). The default fee
+    when no higher step passes: a stretch never breaks the buyer's floor."""
+    best = float(default_fee)
+    fee = best + 5_000
+    while fee <= cap:
+        roi, profit = at(fee)
+        if float(roi) < min_roi or float(profit) < min_profit:
+            break
+        best = fee
+        fee += 5_000
+    return best
+
+
 def listing_for(session: Any, lead: Any) -> Any:
     """The MLS listing behind a lead: the one its STALE_LISTING / ACTIVE_LISTING signal names (a wrong-parcel link
     included), else the property's newest listing."""

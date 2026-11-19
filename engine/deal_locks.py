@@ -183,12 +183,14 @@ def locked_fee(session: Session | None, lead_id: int | None, email: str | None =
 
 
 def set_partner_fees(session: Session, lead_id: int, *, default: float | None = None,
-                     locked: dict[str, float] | None = None) -> None:
+                     locked: dict[str, float] | None = None, stretch: float | None = None) -> None:
     data = _state(session)
     rows = dict(data.get("partner_fees") or {})
     cur = dict(rows.get(str(int(lead_id))) or {})
     if default:
         cur["default"] = float(default)
+    if stretch:
+        cur["stretch"] = float(stretch)             # the validated stretch fee (partner_blast.buyer_tiers)
     if locked:
         cur["locked"] = {**(cur.get("locked") or {}), **{k.strip().lower(): float(v) for k, v in locked.items()}}
     rows[str(int(lead_id))] = cur

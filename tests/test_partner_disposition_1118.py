@@ -169,3 +169,53 @@ def test_a_thread_answer_goes_only_to_someone_in_that_thread(live):
     assert fo.thread_recipient_ok(db, "<p1@x>", "p@partner.example") is None
     assert fo.thread_recipient_ok(db, "<p1@x>", "someone@else.example")
     assert fo.thread_recipient_ok(db, None, "anyone@x") is None
+
+
+# -- buyer-price ladder (2026-11-18: locked / default / stretch, replacing a paid chat tool's spread math) ---------------
+def test_the_stretch_fee_is_the_highest_step_that_keeps_the_buyer_whole():
+    # 1102 4th Ave: $20K default ($495,900) -> $25K stretch ($500,900); 1708 Heck Ave: $15K default ($412,400) -> $25K ($422,400)
+    ok = lambda fee: (0.17, 90_000)                                          # noqa: E731 - every step passes
+    assert om.stretch_fee(20_000, ok) == 25_000 and om.stretch_fee(15_000, ok) == 25_000
+    assert om.stretch_fee(25_000, ok) == 25_000                              # nothing above the top tier
+    assert om.stretch_fee(15_000, lambda f: (0.17 if f <= 20_000 else 0.14, 90_000)) == 20_000     # ROI floor
+    assert om.stretch_fee(20_000, lambda f: (0.17, 60_000 if f <= 20_000 else 44_000)) == 20_000    # profit floor
+    assert om.stretch_fee(20_000, lambda f: (0.12, 50_000)) == 20_000                                 # already under: stays
+
+
+def test_buyer_tiers_show_locked_default_and_stretch_with_the_buyers_profit(live, live_rules):
+    db = live
+    _world(db)
+    ld = _our_offer(db)                                   # offer $475,900, ARV $700K, rehab $60K
+    dl.set_partner_fees(db, ld.id, default=20_000, locked={"early@buyer.example": 10_000})
+    db.flush()
+    t = pb.buyer_tiers(ld, "early@buyer.example")
+    assert t["locked"]["price"] == 485_900 and t["default"]["price"] == 495_900
+    assert t["stretch"]["price"] in (495_900, 500_900) and t["stretch"]["price"] >= t["default"]["price"]
+    assert t["default"]["profit"] < pb.buyer_tiers(ld, None)["default"]["profit"] + 1
+    assert pb.buyer_tiers(ld, "new@buyer.example")["locked"] is None
+
+
+def test_a_note_can_quote_the_stretch_to_named_partners_only_when_it_clears_the_floor(live, live_rules, monkeypatch):
+    from engine import cloud_desk as cd
+    db = live
+    _world(db)
+    ld = _our_offer(db)
+    db.commit()
+    monkeypatch.setattr(pb, "buyer_tiers", lambda lead, email=None: {
+        "stretch": {"fee": 25_000}, "default": {"fee": 20_000}, "stretch_available": True})
+    key = "k" * 32
+    out = cd.apply_note(cd.seal_note([{"lead": ld.id, "partner_fees": {"default": 20_000, "stretch_for": ["Bidder@Buyer.example"]}}],
+                                     cd.public_hex(key)), key)
+    assert out["note_done"] == 1
+    db.expire_all()
+    assert dl.locked_fee(db, ld.id, "bidder@buyer.example") == 25_000 and dl.locked_fee(db, ld.id, "new@x.example") == 20_000
+    monkeypatch.setattr(pb, "buyer_tiers", lambda lead, email=None: {"stretch": {"fee": 20_000}, "stretch_available": False})
+    bad = cd.apply_note(cd.seal_note([{"lead": ld.id, "partner_fees": {"stretch_for": ["x@y.example"]}}],
+                                     cd.public_hex(key)), key)
+    assert bad.get("note_errors")
+
+
+def test_client_service_inboxes_are_role_inboxes():
+    from engine import cold_guard
+    for a in ("clientservices@foxroach.com", "customerservice@x.com", "clientcare@x.com", "marketing@x.com"):
+        assert cold_guard.risky_address(a), a

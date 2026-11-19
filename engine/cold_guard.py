@@ -266,7 +266,7 @@ def _probe(rtype: str) -> bool:
 RISKY_DOMAIN = re.compile(r"(?:^|\.)(?:[\w-]+\.)?leadrouter\.com$|(?:^|\.)cendant\.|(?:^|\.)rr\.com$|"
                           r"(?:^|\.)optonline\.net$|(?:^|\.)earthlink\.net$", re.I)
 RISKY_LOCAL = re.compile(r"^(?:info|office|admin|support|leads?|noreply|no-reply|donotreply|sales|contact|hello|"
-                         r"inquiries|enquiries)$|^[0-9]{4,}", re.I)
+                         r"inquiries|enquiries|clientservices?|customerservices?|clientcare|marketing|operations)$|^[0-9]{4,}", re.I)
 # Retired brokerage domains (2026-11-18: twanita.bragg@coldwellbankermoves.com bounced "550 5.1.1 Address not found";
 # Coldwell Banker moved its agents off @coldwellbankermoves.com / @cbmoves.com). No cold e-mail; the address is never
 # rewritten to a guessed new domain (a guessed pattern is how bounces start): find the agent's current address.

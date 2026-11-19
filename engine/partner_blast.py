@@ -416,6 +416,48 @@ def deal_economics(lead: Any, partner_email: str | None = None) -> dict[str, Any
             "state": property_state(p)}
 
 
+def buyer_tiers(lead: Any, partner_email: str | None = None) -> dict[str, Any] | None:
+    """The buyer-price ladder for one deal (operator 2026-11-18, replacing a paid chat tool's spread math): what a partner
+    already quoted pays (`deal_locks.locked_fee`), the default for a new partner (the deal's `partner_fees.default`, else
+    the profit tier of `offer_math.buyout_fee`) and the stretch for a deal competing buyers bid up
+    (`offer_math.stretch_fee`), each with the end buyer's profit and ROI. None without numbers."""
+    from sqlalchemy.orm import object_session
+    from core.states import property_state
+    from engine import deal_locks as dl
+    from engine import offer_math as om
+    from engine import quant_pricing as qp
+    p = getattr(lead, "property", None)
+    v = p.current_valuation if p is not None else None
+    offer = float(getattr(lead, "offer_amount", 0) or 0)
+    if v is None or not offer:
+        return None
+    q = (v.assumptions_json or {}).get("quant") or {}
+    arv = float(q.get("arv") or v.arv_estimate or 0)
+    repairs = float(q.get("repairs") if q.get("repairs") is not None else (v.est_repair_cost or 0))
+    if arv <= 0:
+        return None
+    taxes = float(q.get("annual_taxes_used") or p.annual_taxes or 0) or None
+    cfg = qp.costs_for(property_state(p), city=p.city or p.municipality, county=p.county)
+
+    def econ(fee: float) -> Any:
+        return qp.buyer_economics(offer + fee, arv=arv, repairs=repairs, annual_taxes=taxes, cfg=cfg)
+
+    s = object_session(lead)
+    lid = getattr(lead, "id", None)
+    gross = qp.buyer_economics(offer, arv=arv, repairs=repairs, annual_taxes=taxes, cfg=cfg)
+    pf = ((dl._state(s).get("partner_fees") or {}).get(str(int(lid))) or {}) if s is not None and lid else {}
+    default = float(pf.get("default") or om.buyout_fee(gross.profit, lambda f: econ(f).roi))
+    stretch = om.stretch_fee(default, lambda f: (econ(f).roi, econ(f).profit))
+    mine = (pf.get("locked") or {}).get((partner_email or "").strip().lower()) if partner_email else None   # quoted to them
+
+    def row(fee: float) -> dict[str, Any]:
+        e = econ(fee)
+        return {"fee": fee, "price": round(offer + fee), "profit": round(e.profit), "roi": round(e.roi, 4)}
+
+    return {"locked": row(mine) if mine else None, "default": row(default), "stretch": row(stretch),
+            "stretch_available": stretch > default}
+
+
 def qualifies(e: dict[str, Any] | None) -> bool:
     """Prompt 4 item 4.3 (2026-11-18, 350 Elmwood Terr went to a partner at 13.4%): a partner hears about a deal only
     when the end buyer clears `partner_auto.min_profit` ($45,000) AND `min_roi` (15%) at the buyer basis."""

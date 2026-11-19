@@ -1190,8 +1190,19 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
                     # new partners see the default fee, partners already quoted keep theirs
                     from engine import deal_locks as dl
                     pf = item["partner_fees"]
-                    dl.set_partner_fees(s, lead.id, default=pf.get("default"),
-                                        locked={str(k): float(v) for k, v in (pf.get("locked") or {}).items()})
+                    locked = {str(k): float(v) for k, v in (pf.get("locked") or {}).items()}
+                    if pf.get("stretch_for"):
+                        # {"stretch_for": [emails]}: competing buyers bid it up, so these partners are quoted the
+                        # validated stretch fee (never one that breaks the buyer's 15% / $45K floor)
+                        from engine import partner_blast as pb
+                        tiers = pb.buyer_tiers(lead)
+                        if not tiers or not tiers["stretch_available"]:
+                            raise ValueError("no stretch fee clears the buyer's floor")
+                        for e in pf["stretch_for"]:
+                            locked[str(e).strip().lower()] = float(tiers["stretch"]["fee"])
+                        pf = {**pf, "stretch": tiers["stretch"]["fee"]}
+                    dl.set_partner_fees(s, lead.id, default=pf.get("default"), locked=locked,
+                                        stretch=pf.get("stretch"))
                 if item.get("locked_fee"):
                     # {"locked_fee": 10000} (Prompt 4 item 4.2): the buyout fee already quoted to a partner stays fixed
                     from engine import deal_locks as dl
