@@ -537,11 +537,18 @@ def warm_deals(session: Session, target: FirmTarget, limit: int = 3, now: dateti
     counties = _target_counties(session, target)
     state = _target_state(session, counties)
     deals = []
+    signed_only = (target.data_json or {}).get("buyer_stage_pref") == "signed_contract_only"
     for lead in s1.live_offers(session, ref, days=21):
         p = lead.property
-        if lead.status_stage in ("DEAD", "DO_NOT_CONTACT", "CLOSED", "UNDER_CONTRACT", "ASSIGNED") or p is None:
+        stage = str(getattr(lead.status_stage, "value", lead.status_stage) or "")
+        if stage in ("DEAD", "DO_NOT_CONTACT", "CLOSED") or p is None:
             continue
-        if _other_contract(session, lead) or dl.no_assignment(session, lead.id) or not assignable(property_state(p)):
+        # a "signed contract only" buyer hears only about deals whose seller contract is executed (contact_guard); every
+        # other partner only about deals not yet under contract
+        if signed_only != (stage in ("UNDER_CONTRACT", "ASSIGNED")):
+            continue
+        if (_other_contract(session, lead) and not signed_only) or dl.no_assignment(session, lead.id) \
+                or not assignable(property_state(p)):
             continue
         if _closed_deal(session, lead):
             continue                                  # a no, a polite close or a hard pass: never pitched again
@@ -679,7 +686,11 @@ def waterfall_memo(session: Session, target: FirmTarget, limit: int = 3, now: da
         if comps:
             block.append("   Comparable sales: " + "; ".join(comps))
         lines += block
-    lines += ["", ("It isn't under contract yet. When it is and attorney review ends" if n == 1 else
+    signed = all(str(getattr(d.status_stage, "value", d.status_stage) or "") in ("UNDER_CONTRACT", "ASSIGNED")
+                 for d in deals)
+    lines += ["", (("It's under contract now. When attorney review ends" if n == 1 else
+                    "These are under contract now. When attorney review ends") if signed else
+                   "It isn't under contract yet. When it is and attorney review ends" if n == 1 else
                    "None of these is under contract yet. When one is and attorney review ends")
               + ", you (or your client) take it at the Target All-In Acquisition Price shown. The ARV and rehab are my "
               "estimates from "
@@ -1112,6 +1123,7 @@ def send_due(session_factory: Any = None, *, now: datetime | None = None, smtp_f
     if held:
         out["cold_paused"] = held
     threads_done: set[int] = set()                 # 4.1: one e-mail per partner thread per run
+    deferred: set[int] = set()                     # rows held by quiet hours this run (they stay queued)
     while out["sent"] < per_run:
         with scope() as s:
             used = {p: pitches_24h(s, p) for p in (PRIORITY_PITCH, PRIORITY_SPECIALTY)}
@@ -1150,6 +1162,9 @@ def send_due(session_factory: Any = None, *, now: datetime | None = None, smtp_f
                 first_ok = paced
             if replies_only:
                 cold_ok = partner_ok = False
+            from engine import contact_guard as _cg_hours
+            if _cg_hours.quiet(now) is not None:
+                cold_ok = partner_ok = False          # 8:30 AM - 6:30 PM Eastern: cold notes and nudges wait (replies keep 8-8)
             conds = []
             if partner_ok:
                 conds.append(FirmOutbox.kind == "partner_note")
@@ -1168,6 +1183,8 @@ def send_due(session_factory: Any = None, *, now: datetime | None = None, smtp_f
             if threads_done:
                 q = q.where(or_(FirmOutbox.target_id.is_(None), FirmOutbox.target_id.not_in(threads_done),
                                 FirmOutbox.priority != PRIORITY_REPLY))
+            if deferred:
+                q = q.where(FirmOutbox.id.not_in(deferred))
             if frozen():
                 # rows queued before a stream was frozen wait too (its replies and samples still go)
                 q = q.where(or_(FirmOutbox.stream.notin_(frozen()), FirmOutbox.kind.notin_(COLD_PITCH_KINDS)))
@@ -1218,6 +1235,21 @@ def send_due(session_factory: Any = None, *, now: datetime | None = None, smtp_f
                 wrong = thread_recipient_ok(s, row.in_reply_to, row.to_email)   # 4.6
                 if wrong:
                     row.status, row.reason, row.attachments_json = "blocked", wrong, []
+                    continue
+            if why is None and target is not None:
+                from db.models import Lead as _Lead
+                from engine import contact_guard as cg
+                dec = cg.can_contact(
+                    s, target, s.get(_Lead, row.lead_id) if row.lead_id else None, "email", now,
+                    is_reply=row.priority == PRIORITY_REPLY, human=row.key.startswith(("reply:", "jvdoc:")),
+                    resolver=None if cfg().get("check_recipient_domain", True) else (lambda _e: None))
+                if not dec.ok:
+                    if dec.retry_at is not None:
+                        deferred.add(row.id)           # quiet hours: stays queued, resumes at the window
+                        continue
+                    if dec.reason and dec.reason.startswith("dead domain"):
+                        ao.record_bounce(s, row.to_email, sent=False)     # kept off every list, never counted as a bounce
+                    row.status, row.reason, row.attachments_json = "skipped", dec.reason, []
                     continue
             if why is None and cfg().get("check_recipient_domain", True):
                 from engine.cold_guard import dead_domain
@@ -1287,9 +1319,9 @@ _OPT_OUT = re.compile(r"\b(no more|unsubscribe|remove me|take me off|stop (e-?ma
 _NOT = re.compile(r"\b(not interested|no thanks|no thank you|we'?re (all )?set|not at this time|not right now|"
                   r"pass on this|we('ll| will) pass|not for us|no need|"
                   # "I have already been in it. I am going to pass." (2026-11-18, Josh Starner)
-                  r"(?:i|we)(?:'m| am|'re| are)? (?:going to|gonna) pass(?=\s*(?:[.,!;]|$|on\b|thanks?\b|thank\b))|"
-                  r"i(?:'ll| will) pass(?=\s*(?:[.,!;]|$|on\b|thanks?\b|thank\b))|i'?m passing(?=\s*(?:[.,!;]|$|on\b))|"
-                  r"i pass(?=\s*(?:[.,!;]|$|on\b)))", re.I)
+                  r"(?:i|we)(?:'m| am|'re| are)? (?:going to|gonna) pass(?=\s*(?:[.,!;]|$|on\b|for now\b|at this time\b|right now\b|thanks?\b|thank\b))|"
+                  r"i(?:'ll| will) pass(?=\s*(?:[.,!;]|$|on\b|for now\b|at this time\b|right now\b|thanks?\b|thank\b))|i'?m passing(?=\s*(?:[.,!;]|$|on\b|for now\b|at this time\b|right now\b))|"
+                  r"i pass(?=\s*(?:[.,!;]|$|on\b|for now\b|at this time\b|right now\b)))", re.I)
 _YES = re.compile(r"(^\s*(yes|yep|yeah|sure|absolutely|definitely|ok|okay|please)\b|"
                   r"\b(i'?m|we'?re|we are|i am) interested\b|\bplease send\b|\bsend (it |that |them |this )?over\b|"
                   r"\bgo ahead\b|\bwould (love|like) (to see|it|that|a copy)\b|\bplease do\b|\bshare it\b|"
@@ -1403,7 +1435,7 @@ def handle_reply(session: Session, mail: Any, target_id: int, now: datetime | No
     if t is not None and intent != "auto":
         first_yes = intent == "interested" and not sample_sent(session, t, stream)
         t.stage = {"opt_out": "OPTED_OUT", "not_interested": "LOST", "interested": "INTERESTED"}.get(intent, "REPLIED")
-        if intent == "not_interested" and partner_thread(session, t):
+        if intent == "not_interested":
             # a partner's pass answers the houses we pitched, not every house we will ever send (2026-11-18): those
             # deals are recorded as passed, the contact stays open for the next one
             pitched = pitched_lead_ids(session, t)

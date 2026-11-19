@@ -11,6 +11,12 @@ from tests.factories import add_contact, make_lead
 TODAY = date.today()
 
 
+def _ns(r):
+    """A note result without the per-item status list (its own tests check that)."""
+    return {k: v for k, v in r.items() if k != "item_status"}
+
+
+
 def _buyer(db, name: str, contact: str | None, n: int, *, price: int = 330000, mun: str = "0714",
            town: str = "NEWARK CITY", mailing: str | None = None) -> CashBuyer:
     buys = [{"address": f"{10 + i} SAMPLE AVE", "municipality": town, "county": "Essex", "mun_code": mun,
@@ -143,7 +149,7 @@ def test_the_prospect_pipeline_takes_business_contacts_and_stages_from_a_note(db
                                        "website": "https://quietriver.example", "source": "quietriver.example/contact",
                                        "stage": "sample_sent", "notes": "sent the Newark digest"}},
                          {"prospect": {"entity": "QUIET RIVER LLC", "stage": "MAYBE"}}], cd.public_hex(key))
-    assert cd.apply_note(note, key) == {"note_done": 1, "note_errors": "ValueError"}
+    assert _ns(cd.apply_note(note, key)) == {"note_done": 1, "note_errors": "ValueError"}
     db.expire_all()
     [p] = db.query(Prospect).all()
     assert (p.stage, p.email, p.website) == ("SAMPLE_SENT", "office@quietriver.example", "https://quietriver.example")
@@ -233,7 +239,7 @@ def test_a_company_found_for_an_unnamed_cluster_buyer_names_its_digest(db):
     note = cd.seal_note([{"prospect": {"entity": "Sample Home Buyers", "alias": "Owner @ 4 SAMPLE AVE, PARSIPPANY, NJ",
                                        "email": "team@samplehomebuyers.example",
                                        "phone": "973-555-0005 (website); (973) 555-0006 (BBB)"}}], cd.public_hex(key))
-    assert cd.apply_note(note, key) == {"note_done": 1}
+    assert _ns(cd.apply_note(note, key)) == {"note_done": 1}
     db.expire_all()
     [p] = dd.select_buyers(db, today=TODAY)
     assert (p.entity, p.kind) == ("Sample Home Buyers", "named")

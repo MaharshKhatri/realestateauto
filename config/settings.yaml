@@ -666,3 +666,19 @@ deal_locks:
   # logged to its agent) is a live negotiation: nothing goes to it by itself; the reply waits with its draft and the
   # operator gets the [njw-hold] e-mail. Explicit human-only locks come from sealed notes.
   warm_human_only: true
+
+# engine/contact_guard.py (2026-11-18): the one gate every automated contact passes (quiet hours, buyer stage, passes, dead
+# addresses / domains, human-only and hand-handled holds)
+contact_guard:
+  quiet_hours: true
+  quiet_window: ["08:30", "18:30"]      # Eastern; automated sends / nudges and every text
+  daytime_window: ["09:00", "17:00"]    # a contact who said "please contact me during the day"
+  queue_at: "08:35"                     # held sends resume at this time
+  weekdays_only: false                  # agents work weekends: hours only
+
+# engine/gv_bridge.py: Gmail <-> Google Voice texts (replies to the *@txt.voice.google.com thread are sent as SMS)
+gv_bridge:
+  enabled: true
+  auto_send: false                      # false: a reply is drafted and e-mailed to the operator ("[njw-sms] draft"); true: sent
+  max_chars: 480
+  lookback_days: 3

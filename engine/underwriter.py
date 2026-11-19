@@ -603,6 +603,10 @@ def reprice(session: Session, prop: Property) -> Valuation | None:
             tier = agent_tier
             repairs = rehab_model.priced_cost(tier, int(cur.sqft_used), prop.year_built)
             a["rehab_from_agent"] = agent_why
+    op_rehab = float((prop.raw_json or {}).get("operator_rehab") or 0)
+    if op_rehab:
+        repairs = op_rehab                              # the operator's walked / scoped rehab estimate (an upsert_lead note)
+        a["rehab_from_operator"] = op_rehab
     om, _, fields = decide_offer(prop, arv=arv, repairs=repairs, as_is=cur.as_is_value, debt=debt,
                                  cfg=cfg, guard=guard, equalized=a.get("subject_equalized"))
     for k in FRFPA_FIELDS:

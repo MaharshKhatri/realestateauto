@@ -749,12 +749,26 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
     done, errors, facts, firmed, priced, fallbacks = 0, [], 0, 0, 0, 0
     dead_marked, quiet_checkbacks, tabled_marked, purged_n = 0, 0, 0, 0
     why: list[str] = []
+    upserted = created_n = 0
+    original = list(items)
+    status: dict[int, str] = {}
+
+    def _fail(item: Any, exc: Exception) -> None:
+        """Record one item's failure by class and a short reason code (never a street, name or message: the run log
+        is public); `item_status` below maps every item index to ok / err."""
+        name = type(exc).__name__
+        errors.append(name)
+        text = str(exc).lower()
+        code = ("no_lead_match" if "no lead matches" in text else "ambiguous" if " matches " in text and "leads" in text
+                else "no_parcel" if "parcel" in text else "bad_value" if isinstance(exc, ValueError) else "other")
+        status[id(item)] = f"err={name}/{code}"
+
     for item in [i for i in items if isinstance(i, dict) and isinstance(i.get("operator"), dict)]:
         try:
             set_operator(item["operator"])
             done += 1
         except Exception as exc:                   # noqa: BLE001 - reported by name only
-            errors.append(type(exc).__name__)
+            _fail(item, exc)
         items = [i for i in items if i is not item]
     for item in [i for i in items if isinstance(i, dict) and "anthropic_key" in i and not i.get("lead")]:
         # {"anthropic_key": "sk-ant-..."} (2026-11-15, the credit burner): kept only in the desk's encrypted state and
@@ -765,7 +779,20 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
                 ai_batch.set_key(s, str(item.get("anthropic_key") or ""))
             done += 1
         except Exception as exc:                   # noqa: BLE001 - reported by name only
-            errors.append(type(exc).__name__)
+            _fail(item, exc)
+        items = [i for i in items if i is not item]
+    for item in [i for i in items if isinstance(i, dict) and isinstance(i.get("upsert_lead"), dict)]:
+        # {"upsert_lead": {...}} (2026-11-18): a house the operator scouted becomes a lead (or an existing one is updated)
+        # before the items below look it up by street (engine/lead_seed.py)
+        try:
+            from engine import lead_seed
+            with session_scope() as s:
+                _lead, was_new = lead_seed.upsert_lead(s, dict(item["upsert_lead"]))
+            upserted += 1
+            created_n += int(was_new)
+            done += 1
+        except Exception as exc:                   # noqa: BLE001 - reported by class + reason code only
+            _fail(item, exc)
         items = [i for i in items if i is not item]
     for item in [i for i in items if isinstance(i, dict) and i.get("vip_agent") and not i.get("lead")
                  and not i.get("street")]:
@@ -777,7 +804,7 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
                 vip_agents.set_vip(s, str(item["vip_agent"]), remove=bool(item.get("remove")))
             done += 1
         except Exception as exc:                   # noqa: BLE001 - reported by name only
-            errors.append(type(exc).__name__)
+            _fail(item, exc)
         items = [i for i in items if i is not item]
     for item in [i for i in items if isinstance(i, dict) and i.get("unbounce") and not i.get("lead")
                  and not i.get("street")]:
@@ -789,7 +816,7 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
                     ao.unbounce(s, str(e))
             done += 1
         except Exception as exc:                   # noqa: BLE001 - reported by name only
-            errors.append(type(exc).__name__)
+            _fail(item, exc)
         items = [i for i in items if i is not item]
     for item in [i for i in items if isinstance(i, dict) and i.get("uncount_bounce") and not i.get("lead")
                  and not i.get("street")]:
@@ -802,7 +829,7 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
                     cold_guard.unlog_bounce(s, str(e))
             done += 1
         except Exception as exc:                   # noqa: BLE001 - reported by name only
-            errors.append(type(exc).__name__)
+            _fail(item, exc)
         items = [i for i in items if i is not item]
     for item in [i for i in items if isinstance(i, dict) and i.get("cold_guard") == "reset"]:
         # {"cold_guard": "reset"}: the operator restarts the bounce count (engine/cold_guard.reset); bounced addresses
@@ -813,7 +840,7 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
                 cold_guard.reset(s, now)
             done += 1
         except Exception as exc:                   # noqa: BLE001 - reported by name only
-            errors.append(type(exc).__name__)
+            _fail(item, exc)
         items = [i for i in items if i is not item]
     for item in [i for i in items if isinstance(i, dict) and (i.get("daniels_law") or i.get("suppress_address")
                                                                  or i.get("suppress_phone"))]:
@@ -835,7 +862,7 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
                     raise ValueError("no such Daniel's Law request")
             done += 1
         except Exception as exc:                   # noqa: BLE001 - reported by name only
-            errors.append(type(exc).__name__)
+            _fail(item, exc)
         items = [i for i in items if i is not item]
     for item in [i for i in items if isinstance(i, dict) and isinstance(i.get("prospect"), dict)]:
         # A flipper's public business contacts or where the Deal Desk pitch stands (engine/deal_desk.py).
@@ -845,7 +872,7 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
                 deal_desk.update_prospect(s, item["prospect"], now=now)
             done += 1
         except Exception as exc:                   # noqa: BLE001 - reported by name only
-            errors.append(type(exc).__name__)
+            _fail(item, exc)
         items = [i for i in items if i is not item]
     for item in [i for i in items if isinstance(i, dict) and any(isinstance(i.get(k), dict) for k in
                                                                    ("human_only", "direct_buyer", "release_hold"))]:
@@ -877,7 +904,7 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
                         dl.unlock(s, lead_id=lead_id, email=spec.get("email"))
             done += 1
         except Exception as exc:                   # noqa: BLE001 - reported by name only
-            errors.append(type(exc).__name__)
+            _fail(item, exc)
         items = [i for i in items if i is not item]
     for item in [i for i in items if isinstance(i, dict) and (i.get("release_held") or i.get("purge_outbox")
                                                                 or i.get("manual_sent") or i.get("dead_email"))]:
@@ -901,6 +928,9 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
                     from engine import agent_outreach as _ao
                     # "soft": a DNS / server failure (4.4.x): kept off every list but not counted toward the pause
                     _ao.record_bounce(s, str(dead), sent=not item.get("soft"))
+                    if item.get("quarantine_domain"):
+                        from engine import contact_guard as _cgq
+                        _cgq.quarantine_domain(s, str(dead).rpartition("@")[2], "DNS failure bounce (operator)")
                     for q in s.scalars(_select(FirmOutbox).where(FirmOutbox.to_email == fo.norm_email(str(dead)),
                                                                  FirmOutbox.status.in_(("queued", "held")))):
                         q.status, q.reason, q.attachments_json = "skipped", "dead address", []
@@ -939,7 +969,7 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
                             q.status, q.reason = "skipped", "sent by hand today"
             done += 1
         except Exception as exc:                   # noqa: BLE001 - reported by name only
-            errors.append(type(exc).__name__)
+            _fail(item, exc)
         items = [i for i in items if i is not item]
     for item in [i for i in items if isinstance(i, dict) and (i.get("clear_pof") or isinstance(i.get("notify_on_price"), dict))]:
         # {"clear_pof": "<street>"}: a partner passed / the house is off for partners: the deal leaves
@@ -971,7 +1001,7 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
                         fo.watch_price(s, lid, [str(e) for e in (spec.get("emails") or [])])
             done += 1
         except Exception as exc:                   # noqa: BLE001 - reported by name only
-            errors.append(type(exc).__name__)
+            _fail(item, exc)
         items = [i for i in items if i is not item]
     for item in [i for i in items if isinstance(i, dict) and (i.get("nda_signed") or isinstance(i.get("partner_info"), dict))]:
         # (before the firm replies below, so an answer in the same note may carry the addresses)
@@ -1002,7 +1032,7 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
                     fo.save_partner_info(s, str(pi.get("key") or ""), pi)
             done += 1
         except Exception as exc:                   # noqa: BLE001 - reported by name only
-            errors.append(type(exc).__name__)
+            _fail(item, exc)
         items = [i for i in items if i is not item]
     for item in [i for i in items if isinstance(i, dict) and (i.get("firm_reply") or isinstance(i.get("firm_target"), dict))]:
         # The research firm (engine/firm_outbox.py): an answer in a B2B prospect's thread, or a prospect's details /
@@ -1063,7 +1093,7 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
                         fo.set_stage(s, row, str(t["stage"]))
             done += 1
         except Exception as exc:                   # noqa: BLE001 - reported by name only
-            errors.append(type(exc).__name__)
+            _fail(item, exc)
         items = [i for i in items if i is not item]
     blast: dict[str, int] = {}
     # briefs run last, after any facts in the same note were saved and the house re-valued
@@ -1086,7 +1116,7 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
                 blast[k] = blast.get(k, 0) + int(v)
             done += 1
         except Exception as exc:                   # noqa: BLE001 - reported by name only
-            errors.append(type(exc).__name__)
+            _fail(item, exc)
         items = [i for i in items if i is not item]
     codes = [i for i in items if isinstance(i, dict) and i.get("code")]
     if codes:
@@ -1274,7 +1304,7 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
                                  followup_at=when, debrief={"source": "chat_note"})
             done += 1
         except Exception as exc:                   # noqa: BLE001 - one bad item never stops the rest
-            errors.append(type(exc).__name__)
+            _fail(item, exc)
     for item in briefs:
         # A house's full numbers for a call (2026-11-14, 4 Richard Ter before the operator calls the agent's partner):
         # the brief names agents and streets, so it goes to the operator's own inbox ("[njw-brief] <street>").
@@ -1289,7 +1319,7 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
                 blast["briefs_mailed"] = blast.get("briefs_mailed", 0) + 1
             done += 1
         except Exception as exc:                   # noqa: BLE001 - reported by name only
-            errors.append(type(exc).__name__)
+            _fail(item, exc)
     out: dict[str, Any] = {"note_done": done, **blast}
     if dead_marked:
         out["dead_marked"] = dead_marked
@@ -1306,8 +1336,16 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
     if fallbacks:
         out["desk_fallback"] = fallbacks
         out["desk_fallback_why"] = ",".join(why)          # short codes only (the public log names no house)
+    if upserted:
+        out["leads_upserted"], out["leads_created"] = upserted, created_n
     if errors:
         out["note_errors"] = ",".join(errors)
+    skip = {"street", "lead", "not_before", "_i"}
+    labels = []
+    for n_, it in enumerate(original):
+        keys = [k for k in (it.keys() if isinstance(it, dict) else ["?"]) if k not in skip]
+        labels.append(f"{n_}:{'+'.join(keys)[:40]}:{status.get(id(it), 'ok')}")
+    out["item_status"] = labels           # index, action(s), ok / err=Class/code: no street, name or e-mail (public log)
     return out
 
 
@@ -1741,6 +1779,8 @@ def _work(task: str, *, approve_id: int | None, now: datetime | None, smtp_facto
                         told = _fo.notify_priced(s, now)
                         corr = _fo.dispatch_corridor_memos(s, now)        # 4.4b: new corridor deals to agreed partners
                         jv = _fo.send_match_alerts(s, now, smtp_factory)   # 4.5: JV agreement ready, PDF attached
+                    from engine import gv_bridge as _gv
+                    out.update(_gv.run_sync(now=now))                       # texts: one state machine with e-mail
                     if told:
                         out["price_memos"] = told
                     if corr:

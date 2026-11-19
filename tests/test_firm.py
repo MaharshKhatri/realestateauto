@@ -25,6 +25,12 @@ from engine.crm import TZ  # noqa: E402
 TUE_ET = TUE.replace(tzinfo=TZ)                  # what the outbox takes (a naive time there means UTC)
 
 
+def _ns(r):
+    """A note result without the per-item status list (its own tests check that)."""
+    return {k: v for k, v in r.items() if k != "item_status"}
+
+
+
 def target(db, email="intake@lawfirm.example", kind="property_tax_appeal_attorney", stream="s6", **kw):
     t = fo.upsert_target(db, kind=kind, stream=stream, email=email, org=kw.pop("org", "Sample Tax Law LLC"), **kw)
     db.commit()
@@ -182,7 +188,7 @@ def test_sealed_notes_answer_prospects_and_add_targets(live):
                          {"firm_target": {"kind": "real_estate_cpa", "stream": "s9", "org": "Sample CPAs",
                                           "email": "info@samplecpa.example", "source": "samplecpa.example/contact"}},
                          {"firm_target": {"kind": "real_estate_cpa", "org": "No Contact"}}], cd.public_hex(key))
-    assert cd.apply_note(note, key) == {"note_done": 2, "note_errors": "ValueError"}
+    assert _ns(cd.apply_note(note, key)) == {"note_done": 2, "note_errors": "ValueError"}
     db.expire_all()
     assert db.query(FirmOutbox).filter_by(kind="reply").one().in_reply_to == "<q@f>"
     assert db.query(FirmTarget).filter_by(email="info@samplecpa.example").one().stream == "s9"
@@ -449,7 +455,7 @@ def test_a_sealed_note_finds_the_firm_reply_by_its_e_mail(live):
     key = "k" * 32
     note = cd.seal_note([{"firm_reply": t.email, "reply": "Asbury Park right now."},
                          {"firm_reply": "nobody@nowhere.example", "reply": "x"}], cd.public_hex(key))
-    assert cd.apply_note(note, key) == {"note_done": 1, "note_errors": "ValueError"}
+    assert _ns(cd.apply_note(note, key)) == {"note_done": 1, "note_errors": "ValueError"}
     db.expire_all()
     assert db.query(FirmOutbox).filter_by(kind="reply").one().in_reply_to == "<k@f>"
 

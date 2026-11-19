@@ -2052,6 +2052,48 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   database and the operator's chat). `docs/hot_acquisition_queue_1118.md` follows that. The desk cannot create a lead from a
   note (`ApprovalError`: no lead matched the street, `[njw-brief]` never arrives); leads come from the listing harvest and the
   parcel lookup. `builder_deal` tolerates partial economics (CI failure on 3054b7d: a test's stub had no `arv`).
+- **Director sprint 1, 2026-11-18** (`tests/test_contact_guard_1118.py`, `test_gv_bridge_1118.py`, `test_lead_seed_1118.py`,
+  `test_sms_launchpad_1118.py`, `test_pii_and_spread_guard.py`):
+  - **`contact_guard.can_contact(session, contact, lead, channel, now_et, is_reply, human=)`** is the one gate for automated
+    contact (firm outbox `send_due`, partner blasts, `agent_outreach.deliver`, the drip, `gv_bridge`). It folds in dead
+    addresses (bounced, or a quarantined domain), a pass on this deal or on everything, `do_not_cold_email`, a hand-handled
+    thread (`human_thread` / `hand_handled`), a human-only deal, the buyer stage preference and quiet hours; it returns a
+    `Decision` (`ok`, `reason`, `retry_at`). **Quiet hours** (`contact_guard.quiet_window` 8:30 AM - 6:30 PM Eastern, 9:00 -
+    5:00 for `daytime_only`; hours only, `weekdays_only` false because agents work weekends): cold e-mail, nudges and every
+    text wait for 8:35 AM (`send_due` leaves the row queued; the drip logs `quiet_hours`); an e-mail ANSWER to someone who
+    wrote to us keeps the 8 AM - 8 PM send hours. **`buyer_stage_pref`**: `pre_contract_pof_partner` (default) hears about a
+    deal once we have an offer on it; `signed_contract_only` only once the lead is UNDER_CONTRACT / ASSIGNED
+    (`warm_deals`, `partner_blast.pick`; the memo then says "It's under contract now"). **Live DNS**: `domain_dead` runs
+    `cold_guard.dead_domain` (MX, then A / AAAA; "can't tell" never blocks) before a cold e-mail and quarantines a dead
+    domain in swarm_state `dead_domains` (no Gmail bounce); a note's `{"dead_email": [...], "quarantine_domain": true}` does
+    the same by hand. The operator's own sends (`human=True`) skip hours / holds, never a dead address or a flagged pass.
+  - **`gv_bridge`** (Gmail <-> Google Voice): a text arrives as e-mail from `<mine>.<theirs>.<token>@txt.voice.google.com`;
+    replying to that address sends an SMS (the token's case is kept). `sync_gv_inbox` (desk Lane 1, `gv_bridge.run_sync`,
+    run log `gv_seen` / `gv_matched` / `gv_prefs` / `gv_handled`) reads relay mail headers-first and downloads a body only
+    for a number that is one of our buyers or agents, stores `gv_reply_address` / `gv_thread_id` / a short log on the
+    contact, and runs the SAME state machine as an e-mail (`firm_outbox.handle_reply`: agreement, per-deal pass, opt-out)
+    plus `daytime_only`, `buyer_stage_pref = signed_contract_only` and walkthrough confirmations. `queue_or_send_gv_reply`
+    answers only someone who texted us, through `can_contact(channel="sms")`, plain text <= 480 characters; `gv_bridge.
+    auto_send` is **false** (the reply is e-mailed to the operator as "[njw-sms] draft" with the one-click Voice link; on a
+    human-only deal it is a `[njw-hold]` card). The desk never starts a text (TCPA): a first touch is
+    `scripts/sms_launchpad.py` (local `output/sms_launchpad.html`, git-ignored, Copy Text + Open Google Voice, the buyer's own
+    fee tier and the MLS number, never the seller price or a street before the agreement).
+  - **`upsert_lead`** (sealed-note item `{"upsert_lead": {...}}`, `engine/lead_seed.py`): creates or updates a scouted house
+    (NJGIN parcel when found, else a listing-only property), its ACTIVE_LISTING signal, listing agent, `mls_number`,
+    `arv` / `est_rehab` (the operator's working numbers: `Property.raw_json["operator_arv"]` / `["operator_rehab"]`, used by
+    `underwriter.reprice`), `max_seller_offer` (brief only), `risk_flags`, `human_only` (forced by `skip_direct_offer`). It
+    runs before the other items so later ones can find the street. **Note runner status**: `apply_items` returns
+    `item_status` = `["<index>:<action>:ok" | "<index>:<action>:err=<Class>/<code>"]` (codes `no_lead_match`, `ambiguous`,
+    `no_parcel`, `bad_value`, `other`); never a street, name or e-mail because the run log is public: the index maps to the
+    note file.
+  - **Note runs can still cancel each other, by GitHub's design**: desk.yml's group `deal-desk` (`cancel-in-progress: false`)
+    runs one job and holds ONE waiting run; a newer waiting run replaces the older. The group cannot be split (the runs share
+    one database in the Actions cache), so the fix is procedural and enforced by `scripts/dispatch_note.py`, which refuses
+    while any desk run is pending / queued.
+  - **Tests are isolated from the laptop** (`tests/conftest.py` points `WHOLESALING_LOCAL_SETTINGS` / `WHOLESALING_ENV_FILE` at
+    paths that never exist, before `core.config` loads): `settings.local.yaml` no longer fails six tests locally.
+    `test_pii_and_spread_guard.py` fails if a tracked `docs/*.md` or `CLAUDE.md` carries a buyer fee ladder (two exact prices
+    on a "locked / default / stretch / tier" line) or a maximum-offer / walk-away / seller-floor figure.
 - **Chat approvals go out through the connectors** (operator 2026-11-17): a YES or a dictated reply in a Claude chat is
   sent at once with the Gmail connector in the agent's own thread (business Gmail), calendar changes with the Calendar
   connector; the cloud desk's `sync_sent` imports it from Sent and closes the waiting reply, so nothing is sent twice.

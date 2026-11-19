@@ -20,6 +20,12 @@ os.environ["WHOLESALING_HANDOFF_FLAG"] = str(ROOT / "tests" / ".no-handoff-flag.
 # serves its messages from a fake connection instead).
 os.environ["WHOLESALING_IMAP_HOST"] = "127.0.0.1"
 os.environ["WHOLESALING_IMAP_PORT"] = "9"
+# ... and no test may read the laptop's own operator settings or .env: CI has neither, and a Mac that ran My Setup
+# (config/settings.local.yaml, .env) used to fail six tests that the clean CI run passes. These point at paths that never
+# exist, so settings are config/settings.yaml alone on every machine (tests that need operator details set them
+# themselves). Must be set before core.config is imported (it reads them at import time).
+os.environ["WHOLESALING_LOCAL_SETTINGS"] = str(ROOT / "tests" / ".no-local-settings.yaml")
+os.environ["WHOLESALING_ENV_FILE"] = str(ROOT / "tests" / ".no-env-file")
 
 
 @pytest.fixture(autouse=True)
@@ -62,6 +68,8 @@ def _pre_ceo_engine(monkeypatch):
                                                      # Prompt 4 gate / dynamic fee: tests/test_partner_disposition_1118.py
                                                      "economics_gate": False, "dynamic_fee": False})
     monkeypatch.setitem(settings(), "deal_locks", {**(settings().get("deal_locks") or {}), "warm_human_only": False})
+    # the 2026-11-18 quiet hours (8:30 AM - 6:30 PM) have their own tests; old fixtures send at any hour of the real clock
+    monkeypatch.setitem(settings(), "contact_guard", {**(settings().get("contact_guard") or {}), "quiet_hours": False})
     monkeypatch.setitem(settings(), "firm", {**(settings().get("firm") or {}), "min_offer_to_ask": 0})
     from engine import quant_pricing as qp
     monkeypatch.setitem(qp.costs(), "negotiation", {**(qp.costs().get("negotiation") or {}), "polite_close_at_ask": False,

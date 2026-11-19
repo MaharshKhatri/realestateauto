@@ -175,6 +175,14 @@ def pick(session: Session, county: str, limit: int, *, now: datetime | None = No
         FirmTarget.kind.in_(BUYER_KINDS + AGENT_KINDS + ((BUILDER_KIND,) if builders else ())),
         FirmTarget.email.is_not(None), FirmTarget.stage.in_(("NEW", "CONTACTED")))).all()
     rows = [t for t in rows if t.kind != BUILDER_KIND or (t.data_json or {}).get("partner_ok")]
+    # the operator handles a hand-started thread by hand; a "signed contract only" buyer hears nothing until the seller's
+    # contract is executed (engine/contact_guard.py)
+    from db.models import Lead as _LeadRow
+    _lead = session.get(_LeadRow, int(lead_id)) if lead_id else None
+    _signed = _lead is not None and str(getattr(_lead.status_stage, "value", _lead.status_stage) or "") in (
+        "UNDER_CONTRACT", "ASSIGNED")
+    rows = [t for t in rows if not (t.data_json or {}).get("human_thread") and not (
+        (t.data_json or {}).get("buyer_stage_pref") == "signed_contract_only" and not _signed)]
     areas = s1.target_counties(session, list(rows), now) if rows else {}
     want_state = (state or "").strip().upper() or None
     for t in rows:

@@ -865,6 +865,11 @@ def deliver(packet: AgentPacket, *, session: Session, now: datetime | None = Non
             if flagged:                            # operator 2026-11-18: a listing flagged pending / removed gets no cold mail
                 raise RuntimeError(f"blocked: listing flagged {flagged['status']} since {flagged.get('since') or '?'}; "
                                    "confirm it is live first")
+        from engine import contact_guard
+        resume = contact_guard.quiet(now)
+        if resume is not None:                     # defense in depth: the drip already waits for the window
+            raise RuntimeError(f"blocked: quiet hours (cold e-mail goes 8:30 AM - 6:30 PM Eastern); resumes "
+                               f"{resume:%a %-I:%M %p}")
         risky = cold_guard.risky_address(packet.agent_email)
         if risky:                                  # 2026-11-18 deliverability shield (cold only)
             raise RuntimeError(f"blocked: {packet.agent_email}: {risky}")

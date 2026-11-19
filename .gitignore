@@ -43,3 +43,6 @@ site_dist/
 
 # agent worktrees (local only)
 .claude/worktrees/
+
+# generated local pages with phone numbers (scripts/sms_launchpad.py)
+output/

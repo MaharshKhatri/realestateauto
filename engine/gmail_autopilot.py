@@ -2335,6 +2335,10 @@ def drip_openers(limit: int, *, now: datetime | None = None, smtp_factory: Any =
     if limit <= 0 or t.weekday() not in opener_days() or not in_send_hours(now):
         last_drip_skip = "off_hours"
         return None
+    from engine import contact_guard
+    if contact_guard.quiet(now) is not None:        # 2026-11-18: cold openers and nudges only 8:30 AM - 6:30 PM Eastern
+        last_drip_skip = "quiet_hours"
+        return None
     ok, _why = ao.smtp_ready()
     if not ok:
         last_drip_skip = "smtp"

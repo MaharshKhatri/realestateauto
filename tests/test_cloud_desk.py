@@ -21,6 +21,12 @@ KEY = "x" * 24 + "cloud-desk-test-key"
 ME = "jordan@example.test"
 
 
+def _ns(r):
+    """A note result without the per-item status list (its own tests check that)."""
+    return {k: v for k, v in r.items() if k != "item_status"}
+
+
+
 class Courier:
     """SMTP that delivers to the account's own Sent folder, which the fake IMAP then serves."""
 
@@ -291,7 +297,7 @@ def test_a_sealed_note_from_the_chat_logs_the_calls_and_sends_the_replies(db, mo
                          {"lead": 999999, "call": "NO_ANSWER"}], cd.public_hex(KEY))
     assert "seller" not in note                                       # ciphertext only
     r = cd.apply_note(note, KEY)
-    assert r == {"note_done": 1, "note_errors": "ValueError"}
+    assert _ns(r) == {"note_done": 1, "note_errors": "ValueError"}
     assert sent[0][0] == lead.id and sent[0][2]["allow_over_walkaway"] is False
     db.expire_all()
     call = db.scalars(select(Interaction).where(Interaction.lead_id == lead.id, Interaction.channel == "call")).one()
@@ -299,7 +305,7 @@ def test_a_sealed_note_from_the_chat_logs_the_calls_and_sends_the_replies(db, mo
     [ev] = gcal_sync.followup_events(db, db.get(type(lead), lead.id), datetime(2026, 11, 3, 18, 0))
     assert ev.body["summary"].startswith("📞 Call Pat Agent back about") and "497K net" in ev.body["description"]
     assert "Optional call" not in ev.body["description"] and "voicemail" in ev.body["description"]
-    assert cd.apply_note("not a note", KEY) == {"note_error": "unreadable"}
+    assert _ns(cd.apply_note("not a note", KEY)) == {"note_error": "unreadable"}
 
 
 def test_new_pricing_rules_reprice_every_valuation_once_before_anything_is_sent(db, monkeypatch, tmp_path):
@@ -382,7 +388,7 @@ def test_a_note_closes_the_replies_it_settled_and_logs_an_email_outcome(db, monk
     note = cd.seal_note([{"lead": lead.id, "close_replies": "sharing the offer with the sellers",
                           "call": "SPOKE_WARM_FOLLOWUP", "channel": "email", "notes": "received the offer",
                           "followup_at": "2026-11-06T10:00:00"}], cd.public_hex(key))
-    assert cd.apply_note(note, key) == {"note_done": 1}
+    assert _ns(cd.apply_note(note, key)) == {"note_done": 1}
     db.expire_all()
     row = db.scalars(select(InboundReply).where(InboundReply.lead_id == lead.id)).one()
     assert row.status == "dismissed" and row.note == "closed from the chat: sharing the offer with the sellers"
@@ -403,11 +409,11 @@ def test_a_note_changes_the_operators_phone_on_every_email(db, monkeypatch, tmp_
     monkeypatch.setitem(settings()["operator"], "phone", "(732) 555-0100")
     key = "k" * 32
     note = cd.seal_note([{"operator": {"phone": "908-555-0142", "ssn": "x"}}], cd.public_hex(key))
-    assert cd.apply_note(note, key) == {"note_done": 1}
+    assert _ns(cd.apply_note(note, key)) == {"note_done": 1}
     assert settings()["operator"]["phone"] == "(908) 555-0142" and "(908) 555-0142" in hc.signature_lines()
     assert "ssn" not in local.read_text() and "(908) 555-0142" in local.read_text()
     bad = cd.seal_note([{"operator": {"phone": "12345"}}], cd.public_hex(key))
-    assert cd.apply_note(bad, key) == {"note_done": 0, "note_errors": "ValueError"}
+    assert _ns(cd.apply_note(bad, key)) == {"note_done": 0, "note_errors": "ValueError"}
 
 
 def test_a_refresh_that_runs_long_is_cut_off_and_the_rest_of_the_run_still_happens(db, monkeypatch, tmp_path):
@@ -499,7 +505,7 @@ def test_a_note_hands_the_listing_to_the_colleague_the_agent_named(db, monkeypat
     key = "k" * 32
     note = cd.seal_note([{"street": "1 Test St", "agent_email": "Geri@Broker.Example", "agent_name": "Geri Agent",
                           "reply": "Hi Geri, Jacqui pointed me to you."}], cd.public_hex(key))
-    assert cd.apply_note(note, key) == {"note_done": 1}
+    assert _ns(cd.apply_note(note, key)) == {"note_done": 1}
     assert sent == [(lead.id, "geri@broker.example")]
     db.expire_all()
     geri = [c for c in lead.contacts if c.email == "geri@broker.example"]
@@ -524,13 +530,13 @@ def test_a_note_saves_the_size_an_agent_gave_and_revalues_the_house(db, monkeypa
     monkeypatch.setattr(offer_math, "firm_up", lambda s, l, **kw: seen.append((l.id, l.property.sqft)) or Firm())
     key = "k" * 32
     note = cd.seal_note([{"lead": lead.id, "sqft": "1,450", "beds": 2, "baths": 2}], cd.public_hex(key))
-    assert cd.apply_note(note, key) == {"note_done": 1, "facts_saved": 1, "now_firm": 1}
+    assert _ns(cd.apply_note(note, key)) == {"note_done": 1, "facts_saved": 1, "now_firm": 1}
     db.expire_all()
     prop = db.get(type(lead.property), lead.property.id)
     assert (prop.sqft, prop.sqft_source, prop.beds, prop.baths) == (1450, "agent", 2, 2)
     assert seen == [(lead.id, 1450)]
     bad = cd.seal_note([{"lead": lead.id, "sqft": 14}], cd.public_hex(key))
-    assert cd.apply_note(bad, key) == {"note_done": 0, "note_errors": "ValueError"}
+    assert _ns(cd.apply_note(bad, key)) == {"note_done": 0, "note_errors": "ValueError"}
 
 
 def test_the_call_sheet_can_be_paused_and_todays_blocks_cleared(db, monkeypatch, tmp_path):
@@ -590,7 +596,7 @@ def test_a_note_can_ask_the_desk_for_its_own_number(db, monkeypatch):
     note = cd.seal_note([{"lead": lead.id, "reply": "Hi Pat, my number is {price}, cash, as-is.", "price": "firm"},
                          {"lead": lead.id, "reply": "Hi Pat, my number is 300K.", "price": "final"}],
                         cd.public_hex(key))
-    assert cd.apply_note(note, key) == {"note_done": 1, "desk_priced": 1, "note_errors": "ValueError"}
+    assert _ns(cd.apply_note(note, key)) == {"note_done": 1, "desk_priced": 1, "note_errors": "ValueError"}
     [(lid, text, kw)] = sent
     assert lid == lead.id and text == "Hi Pat, my number is $300,000, cash, as-is."
     assert kw["price"] == 300000 and kw["allow_over_walkaway"] is True
@@ -598,7 +604,7 @@ def test_a_note_can_ask_the_desk_for_its_own_number(db, monkeypatch):
                            reasons=["the comparable sales are old (median 20 months)"])
     sent.clear()
     note = cd.seal_note([{"lead": lead.id, "reply": "my number is {price}", "price": "firm"}], cd.public_hex(key))
-    assert cd.apply_note(note, key) == {"note_done": 0, "note_errors": "ValueError"} and sent == []
+    assert _ns(cd.apply_note(note, key)) == {"note_done": 0, "note_errors": "ValueError"} and sent == []
 
 
 def test_a_refused_desk_price_sends_the_items_fallback_and_never_undercuts_an_older_option(db, monkeypatch):
@@ -622,7 +628,7 @@ def test_a_refused_desk_price_sends_the_items_fallback_and_never_undercuts_an_ol
                            reasons=["the living area isn't on record"])
     note = cd.seal_note([{"lead": lead.id, "reply": "my number is {price}", "price": "firm",
                           "fallback": "What's the square footage? I'll send a number the same day."}], cd.public_hex(key))
-    assert cd.apply_note(note, key) == {"note_done": 1, "desk_fallback": 1, "desk_fallback_why": "no_sqft"}
+    assert _ns(cd.apply_note(note, key)) == {"note_done": 1, "desk_fallback": 1, "desk_fallback_why": "no_sqft"}
     assert sent == [("What's the square footage? I'll send a number the same day.", None)]
 
 
@@ -664,7 +670,7 @@ def test_a_note_saves_the_condition_an_agent_gave_and_every_valuation_uses_it(db
     note = cd.seal_note([{"lead": lead.id, "condition": "light",
                           "condition_facts": "roof 17 yrs old in great condition, kitchen a few years old"}],
                         cd.public_hex(key))
-    assert cd.apply_note(note, key) == {"note_done": 1, "facts_saved": 1, "now_firm": 0}
+    assert _ns(cd.apply_note(note, key)) == {"note_done": 1, "facts_saved": 1, "now_firm": 0}
     db.expire_all()
     prop = db.get(type(lead.property), lead.property.id)
     tier, why = rehab.agent_tier(prop)
@@ -681,7 +687,7 @@ def test_a_note_saves_the_condition_an_agent_gave_and_every_valuation_uses_it(db
     assert val.rehab_tier == "LIGHT" and "listing agent says" in val.assumptions_json["rehab_from_agent"]
     assert val.est_repair_cost == rehab.priced_cost("LIGHT", int(cur.sqft_used), prop.year_built)
     bad = cd.seal_note([{"lead": lead.id, "condition": "pristine"}], cd.public_hex(key))
-    assert cd.apply_note(bad, key) == {"note_done": 0, "note_errors": "ValueError"}
+    assert _ns(cd.apply_note(bad, key)) == {"note_done": 0, "note_errors": "ValueError"}
 
 
 def test_a_note_item_with_not_before_waits_for_its_time_and_skips_if_already_answered(db):
