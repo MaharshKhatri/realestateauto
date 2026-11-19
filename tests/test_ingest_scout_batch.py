@@ -50,8 +50,8 @@ def run_items(deals=(), buyers=(), *, known=None, dns=no_dns):
     return ing.ingest(raws, known=known, dns_check=dns, ask_cap=900000)
 
 
-def verdict_at(offer, **kw):
-    d = deal(max_offer=offer - 20000, offer=offer, fee=None, **kw)
+def verdict_at(offer, spread=20000, **kw):
+    d = deal(max_offer=offer - spread, offer=offer, fee=None, **kw)
     return sr.verify_deal({k: d[k] for k in ("state", "address", "city", "county", "zip", "ask", "arv", "rehab", "max_offer",
                                              "offer", "taxes", "comps") if k in d})
 
@@ -111,27 +111,31 @@ def test_a_zip_that_names_another_state_is_rejected():
 
 
 def test_roi_of_17_9_percent_is_rejected_with_the_numbers():
+    # the waterfall steps down to a $5,000 fee, so the 18% edge is where even that last step misses
     lo, hi = 100000, 400000                               # ROI falls as the price rises: find the dollar where it is 17.9%
     while hi - lo > 1:
         mid = (lo + hi) // 2
-        if verdict_at(mid).numbers["roi_at_offer"] > 0.179:
+        if verdict_at(mid, 5000).numbers["roi_at_offer"] > 0.179:
             lo = mid
         else:
             hi = mid
-    roi = verdict_at(hi).numbers["roi_at_offer"]
+    roi = verdict_at(hi, 5000).numbers["roi_at_offer"]
     assert 0.1785 < roi < 0.1795
-    out = run_items([deal(offer=hi, max_offer=hi - 20000, fee=None)])
+    out = run_items([deal(offer=hi, max_offer=hi - 5000, fee=None)])
     r = out.results[0]
-    assert not r.ok and any("buyer ROI 17.9% is under the 18% floor" in x for x in r.reasons)
+    assert not r.ok and r.fee_only and any("fee_below_floor" in x and "17.9% ROI" in x for x in r.reasons)
     report = ing.build_report(out)
-    assert "ROI 17.9%" in report and "spread 20,000" in report and "buyer_max" in report
+    assert "ROI 17.9%" in report and "spread 5,000" in report and "buyer_max" in report
+    assert "fee_below_floor (even the minimum fee does not clear; every other check passed): 1" in report
 
 
-def test_a_spread_under_20k_is_rejected():
-    out = run_items([deal(max_offer=150000, offer=165000, fee=None)])
+def test_a_spread_under_the_5k_minimum_is_rejected_and_15k_now_clears():
+    out = run_items([deal(max_offer=150000, offer=154999, fee=None)])
     r = out.results[0]
-    assert not r.ok and any("operator spread 15,000 is under the 20,000 minimum" in x for x in r.reasons)
-    assert r.numbers["spread"] == 15000
+    assert not r.ok and r.fee_only and any(x.startswith("fee_below_floor") and "5,000 minimum" in x for x in r.reasons)
+    ok = run_items([deal(max_offer=150000, offer=165000, fee=None)]).results[0]       # a 15,000 fee was a reject at 20,000
+    assert ok.ok and ok.fee_tier == 15000
+    assert "fee tier $15,000" in ok.item["upsert_lead"]["notes"]
 
 
 def test_a_duplicate_in_the_batch_is_rejected_but_the_first_stays():
@@ -194,15 +198,27 @@ def test_missing_required_keys_and_unknown_keys():
     assert "missing required key: max_offer or offer" in run_items([deal(max_offer=None, offer=None)]).results[0].reasons
 
 
-def test_human_only_is_forced_unless_the_batch_opens_it_on_a_verified_velocity_state(monkeypatch):
-    assert ing.velocity_eligible("FL") and ing.velocity_eligible("TX") and not ing.velocity_eligible("NJ")
-    assert not ing.velocity_eligible("PA") and not ing.velocity_eligible("IL") and not ing.velocity_eligible("CA")
-    assert run_items([deal(human_only=False)]).items[0]["upsert_lead"]["human_only"] is False
+def test_every_ingested_deal_is_human_only_whatever_the_batch_says():
+    for st, zip_code, city, county in (("FL", "33605", "Tampa", "Hillsborough"), ("TX", "75201", "Dallas", "Dallas"),
+                                       ("OH", "43215", "Columbus", "Franklin"), ("NC", "27601", "Raleigh", "Wake")):
+        d = deal(state=st, zip=zip_code, city=city, county=county, human_only=False)
+        out = run_items([d])
+        assert out.results[0].ok, (st, out.results[0].reasons)
+        assert out.items[0]["upsert_lead"]["human_only"] is True, st
+        assert any("human_only forced on" in w for w in out.results[0].warnings), st
     assert run_items([deal(human_only=True)]).items[0]["upsert_lead"]["human_only"] is True
-    monkeypatch.setattr(ing, "velocity_eligible", lambda s: False)
-    out = run_items([deal(human_only=False)])
-    assert out.items[0]["upsert_lead"]["human_only"] is True
-    assert any("human_only forced on" in w for w in out.results[0].warnings)
+    assert run_items([deal()]).items[0]["upsert_lead"]["human_only"] is True
+
+
+def test_the_note_says_outreach_is_not_cleared_outside_nj_and_ny():
+    for st, zip_code, city, county in (("FL", "33605", "Tampa", "Hillsborough"), ("TX", "75201", "Dallas", "Dallas"),
+                                       ("GA", "30301", "Atlanta", "Fulton"), ("OH", "43215", "Columbus", "Franklin"),
+                                       ("IN", "46204", "Indianapolis", "Marion"), ("NC", "27601", "Raleigh", "Wake")):
+        note = run_items([deal(state=st, zip=zip_code, city=city, county=county)]).items[0]["upsert_lead"]["notes"]
+        assert "outreach_cleared false" in note, st
+    assert "market the contract only" in run_items([deal(state="NC", zip="27601", city="Raleigh", county="Wake")]
+                                                   ).items[0]["upsert_lead"]["notes"]
+    assert "market the contract only" not in run_items([deal()]).items[0]["upsert_lead"]["notes"]
 
 
 # -- buyers -----------------------------------------------------------------------------------------------------
@@ -363,6 +379,7 @@ def test_accepted_items_are_accepted_by_upsert_lead(live, monkeypatch):
     monkeypatch.setattr(uw, "_default_listing_provider", lambda *a, **k: None)
     from engine import deal_locks as dl
     out = run_items([deal(), deal(address="22 Bay St", mls_number="T7", human_only=False, agent_email=None)])
+    assert out.items[1]["upsert_lead"]["human_only"] is True
     assert len(out.items) == 2
     db = live
     first, created = lead_seed.upsert_lead(db, dict(out.items[0]["upsert_lead"]), gis=NoParcel(), underwriter=NoUnderwrite())
@@ -374,7 +391,7 @@ def test_accepted_items_are_accepted_by_upsert_lead(live, monkeypatch):
         330000, 45000, 150000, "T3500001")
     agent = next(c for c in first.contacts if c.contact_type == "LISTING_AGENT")
     assert agent.email == AGENT_EMAIL and agent.phone == "8135550100"
-    assert dl.human_only(db, lead_id=first.id) and not dl.locked(db, lead_id=second.id)      # opened by the batch + verified
+    assert dl.human_only(db, lead_id=first.id) and dl.human_only(db, lead_id=second.id)      # the batch can never open one
     assert first.property.active_signals and second.id != first.id
 
 
@@ -558,13 +575,15 @@ def test_an_unsupported_real_state_is_hand_handled_not_dropped_silently_and_the_
     import scripts.ingest_scout_batch as ing
     from engine import state_rules as sr
     assert ing.us_state_code("nc") == "NC" and ing.us_state_code("North Carolina") == "NC" and ing.us_state_code("ZZ") is None
-    assert not sr.is_blocked("NC") and "NC" not in sr.supported_states()
-    # a 15K fee fails only on the floor unless the operator lowers it; verify_deal honors the explicit floor
+    assert not sr.is_blocked("NC") and "NC" in sr.supported_states()          # NC got its profile 2026-11-19
+    assert not sr.is_blocked("WA") and "WA" not in sr.supported_states()
+    # an operator-raised floor still turns a lower fee into fee_below_floor; verify_deal honors the explicit floor
     deal = {"state": "FL", "address": "1 Test St", "city": "Miami", "county": "Miami-Dade", "zip": "33101", "ask": 300000,
-            "arv": 450000, "rehab": 40000, "max_offer": 230000, "fee": 15000, "comps": 3}
-    assert not sr.verify_deal(deal).ok
-    assert "minimum" in " ".join(sr.verify_deal(deal).reasons)
-    assert not any("minimum" in r for r in sr.verify_deal(deal, min_spread=15000).reasons)
+            "arv": 450000, "rehab": 40000, "max_offer": 230000, "fee": 15000, "comps": 3, "sqft": 1500}
+    assert sr.verify_deal(deal).ok
+    raised = sr.verify_deal(deal, min_spread=20000)
+    assert not raised.ok and any(r.startswith("fee_below_floor") and "minimum" in r for r in raised.reasons)
+    assert sr.verify_deal(deal, min_spread=15000).ok
 
 
 def test_a_deal_the_scout_marked_near_miss_ask_first_is_not_ingested_as_priced():

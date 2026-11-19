@@ -209,7 +209,7 @@ def test_a_leading_no_answers_the_question_it_doesnt_negate(text, intent):
 
 
 def test_a_listing_matched_to_a_parcel_in_another_town_is_held_and_never_priced(live):
-    """2026-11-02: '22 Grand Ave, Iselin' was linked to a 22 Grand Ave parcel in South River, 10 miles away."""
+    """2026-11-02: '22 Example Ave, Iselin' was linked to a 22 Example Ave parcel in South River, 10 miles away."""
     from db.models import Listing
     from engine import preflight
     db = live

@@ -28,7 +28,9 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from core import states as cs
 from core.config import settings
+from core.states import property_state
 from db.models import Contact, Interaction, Lead, LeadStage
 from engine import agent_outreach as ao
 from engine import human_copy as hc
@@ -41,9 +43,9 @@ INTENTS = ("COUNTER", "ACCEPT", "REJECT", "AVAILABLE", "UNDER_CONTRACT", "POF_RE
            "TENANTS", "CO", "SHORT_SALE", "ESTATE", "OPT_OUT", "QUESTION",
            # what an agent adds to "it's available" (2026-11-02 live replies); Touch 2 answers each in its first line
            "ASKS_ROLE", "ASKS_SHOWING", "CALL_ME", "BACKUP", "EXPIRED",
-           # "Price is firm. but might have some other things for you" (2026-11-11, 158 W 8th St): a source of more houses
+           # "Price is firm. but might have some other things for you" (2026-11-11, 58 W Example St): a source of more houses
            "OTHER_LISTINGS",
-           # "Also client not interested in assignment of contract" (2026-11-14, 1534 Asbury Ave): the seller won't sell
+           # "Also client not interested in assignment of contract" (2026-11-14, 27 Demo Ave): the seller won't sell
            # to an assignable buyer; the deal is human-only from here (engine/deal_locks.py)
            "NO_ASSIGNMENT",
            # "Not interested ... wish you the best in your home search" / "call other agents with nonsense" (2026-11-17):
@@ -57,21 +59,21 @@ TOUCH2_FLAGS = ("ASKS_ROLE", "ASKS_SHOWING", "CALL_ME", "BACKUP")
 # -- amounts ------------------------------------------------------------------------------------------
 _PHONE = re.compile(r"\(?\b\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}\b")
 # A signature's "License #: 0897105" / "Lic# 1234567" / "MLS # 3901234" / "NMLS 12345" is an ID, not a price
-# (2026-11-03: a Redfin agent's license number was read as an $897K counter on 8 Manhattan Ave).
+# (2026-11-03: a Redfin agent's license number was read as an $897K counter on 8 Dummy Ave).
 _ID_NUMBER = re.compile(r"\b(?:licen[cs]e|lic|mls|nmls|id|ref(?:erence)?|listing|file|account|acct|order|case|docket)"
                         r"\.?\s*(?:no\.?|number|num|#)?\s*[#:]?\s*[A-Z]{0,3}\d[\d-]{3,}", re.I)
 _MONEY = re.compile(r"(?<![\w.])(\$)?\s?(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)\s*(k\b|m\b|mm\b|thousand\b|million\b)?", re.I)
 _BAND = re.compile(r"\b(?:(low|lower|mid|middle|high|upper)[\s-]*)?(\d)(\d{2})\s?'?s\b", re.I)
 _UNIT_AFTER = re.compile(r"^\s*(sq\.?\s?ft|square|sqft|/\s?mo\b|a month|per month|monthly|%|percent|days?\b|business day|"
                          r"bedroom|bath|\bbr\b|\bba\b|years?\b|acres?\b|units?\b|families|family)", re.I)
-# "the superintendent who lives in the basement pays $450 per\nmonth" (2026-11-16, 13 N 6th Ave): a tenant paying rent
+# "the superintendent who lives in the basement pays $450 per\nmonth" (2026-11-16, 9 N Example Ave): a tenant paying rent
 _RENT_CONTEXT = re.compile(r"(?i)\b(?:tenants?|superintendent|super|unit\s*\d*|apartment|apt|studio|basement|lease|"
                            r"rents?|rental income)\b[^$]{0,40}\b(?:pays?|paying|at|is|of|:|-)\s*$")
 _LABEL_BEFORE = re.compile(r"(tax(es)?|rent|hoa|deposit|emd|earnest|commission|fee|mortgage|balance|owed|payoff|"
                            r"lien|arrears|repairs?|rehab|estimate)\W{0,6}(?:(?:is|are|of|was|were|runs?|about|around|"
                            r"approx\.?|roughly)\W{0,6})?$", re.I)
 # "I don't agree with the amount you believe the property will be worth once you've fixed it up. I believe it would be
-# more like $645,000 give or take vs $670,000" (2026-11-09, 1708 Heck Ave): a value opinion (theirs vs our ARV), not the
+# more like $645,000 give or take vs $670,000" (2026-11-09, 63 Fixture Ave): a value opinion (theirs vs our ARV), not the
 # seller's number. An amount whose sentence, or the one before it, talks about value / fixed-up worth / comps, with no
 # ask word right before it, is skipped.
 _VALUE_CUE = re.compile(r"\b(?:worth|valued?|values?|arv|after[- ]repair|fixed[- ]up|fix(?:ed)? it up|once (?:it'?s|you'?ve)\s+"
@@ -100,10 +102,10 @@ _PRICE_DROP_BEFORE = re.compile(r"\b(?:dropped|reduced|lowered|cut|brought|adjus
                                 r"|\b(?:price|asking)\s+(?:was|has been|is now|now)\s+(?:dropped|reduced|lowered|cut)\s+to\s*$"
                                 r"|\bnew\s+(?:asking\s+|list(?:ing)?\s+)?price(?:\s+is)?\s*(?:now\s*)?:?\s*$", re.I)
 _FIRM_AFTER = re.compile(r"^\W{0,3}(?:and\s+)?(?:firm|net|bottom|no less|not a penny)", re.I)
-# "Full price" / "they want asking": their number is the list price (2026-11-05: Edison on 114 Sheridan Ave answered
+# "Full price" / "they want asking": their number is the list price (2026-11-05: Edison on 114 Example Ave answered
 # "what would the seller need to net?" with "Full price", read as a question). Not after "below" / "under" / "less than"
 # / "not" (those offer room under the ask) and never a question ("what's the asking price?").
-# "They would want at least asking $375,000" (2026-11-07, 8 Japril Dr): "at least" / "nothing less than" before the ask is
+# "They would want at least asking $375,000" (2026-11-07, 8 Specimen Dr): "at least" / "nothing less than" before the ask is
 # their number too, and a bare "asking" is the asking price.
 _ASK_WORD = r"(?:the\s+)?(?:full\s+)?(?:asking(?:\s+price)?|list(?:ing)?\s+price)\b"
 _FULL_PRICE = re.compile(r"(?<!below )(?<!under )(?<!than )(?<!not )\bfull (?:price|ask(?:ing)?(?: price)?)\b"
@@ -117,7 +119,7 @@ def full_price_asked(text: str) -> bool:
     return bool(_FULL_PRICE.search(t)) and not re.search(r"\bwhat(?:'s| is)? the (?:asking|list) price\b", t, re.I)
 
 
-# "It is near asking price" (2026-11-07, 5 Fitch Rd, the answer to "what would the seller need to net?"): their number is
+# "It is near asking price" (2026-11-07, 5 Demo Rd, the answer to "what would the seller need to net?"): their number is
 # about the ask. Approximate, so never "stated plainly" (no priced answer goes out by itself on it). Not "nowhere near" /
 # "not near" / "not close to" (those say the offers are far under the ask) and never a question.
 _NEAR_ASK = re.compile(r"(?<!nowhere )(?<!not )(?<!isn't )\b(?:near|close to|around|about|approximately|approx\.?|right at|"
@@ -137,7 +139,7 @@ def near_ask_asked(text: str) -> bool:
 _ASKS_MAX = re.compile(r"what(?:'s| is|s)? (?:your|ur|the) (?:max(?:imum)?|best|highest|top|ceiling)\b|how high (?:can|could|will|would) "
                        r"you go|best you can do", re.I)
 
-# "I did pass on your offer. Prior to responding my client requests proof of funds." (2026-11-12, 1534 Asbury Ave): the
+# "I did pass on your offer. Prior to responding my client requests proof of funds." (2026-11-12, 27 Demo Ave): the
 # agent forwarded the offer; the bare "pass" read it as a no and the desk sent "my ceiling is $X" instead of the proof-of-
 # funds answer. "pass ... along", "pass it on to", or an agent's "I did / have / just pass(ed) on" next to the client or
 # seller responding / requesting is forwarding; "the seller will pass", "we'll pass on this one" stay a no.
@@ -156,8 +158,8 @@ def forwarded_offer(text: str) -> bool:
 
 
 # -- the hard pass (2026-11-17) -------------------------------------------------------------------------------------
-# 1534 Asbury Ave: "Not interested. Thank you for your time and wish you the best in your home search. Also client not
-# interested in assignment of contract." got the $511,800 ceiling e-mail and PDF again two minutes later; 13 N 6th Ave:
+# 27 Demo Ave: "Not interested. Thank you for your time and wish you the best in your home search. Also client not
+# interested in assignment of contract." got the $515,000 ceiling e-mail and PDF again two minutes later; 9 N Example Ave:
 # "Please call other agents with nonsense"; another: "Hi we went thru this already". A door closed in writing gets no
 # reply at all: the lead goes DEAD and human-only (reply_negotiator.record -> deal_locks.mark_dead), and nothing
 # automatic goes to that agent about that house again. It wins over every other intent ("not interested ... still
@@ -234,7 +236,7 @@ PHRASES: dict[str, list[str]] = {
                   r"\bwho (?:is|will be|would be) (?:the )?(?:buyer|purchaser)\b", r"\bname (?:and|&) address\b",
                   r"\bwhat name\b[^.?!]{0,30}\b(?:contract|offer)\b"],
     "REJECT": [r"not interested", r"no thanks", r"too low",
-               # "He will not be accepting your offer." (2026-11-18, 1555 Forge Pond Rd: read as a question, it got a
+               # "He will not be accepting your offer." (2026-11-18, 88 Pond Test Rd: read as a question, it got a
                # beds / baths / sqft note after our written offer)
                r"(?:will not|won'?t|is not|isn'?t|not)\s+(?:be\s+)?accept(?:ing)?\s+(?:your|the|this|that)\s+offer",
                r"\bdeclin(?:e|ed|es|ing)\s+(?:your|the|this)\s+offer", r"\b(?:rejected|turned down)\s+(?:your|the)\s+offer", r"won'?t work", r"will not work", r"wouldn'?t work",
@@ -251,51 +253,51 @@ PHRASES: dict[str, list[str]] = {
                r"no ?where close", r"(?:best|good) (?:of|if) luck|good luck",
                # "We had 2 offers over 5 so no." (Juliet, Nov 4, to our max): a closing "so no" / "that's a no"
                r"\bso,? no\s*(?:[.!]|$)", r"\bthat'?s a no\b",
-               # "I anticipate it not being anyhting the seller would consider" (Nov 6, 73 Terrace Ave): a no
+               # "I anticipate it not being anyhting the seller would consider" (Nov 6, 73 Dummy Ave): a no
                r"\bnot\s+(?:being\s+)?any\w*\s+(?:the\s+|my\s+)?(?:sellers?|owners?|clients?)\s+(?:would|will)\s+"
                r"(?:ever\s+)?(?:consider|entertain|accept)",
                r"(?:wouldn'?t|won'?t|would\s+not|will\s+not)\s+(?:even\s+)?(?:consider|entertain)"],
     "AVAILABLE": [r"\A\W*(?:hello|hi|hey)?\b[^.!?\n]{0,30}?\b(yes|yep|yup|yeah|absolutely)\b(?![^.!?\n]*\b(but|however|under contract|"
                   r"attorney|pending|sold)\b)",          # "Yes it is." answers our "is it still available?"
                   r"still available", r"\b(it'?s|it is|yes,? it'?s|yes it is|yes,? still) available", r"\bavailable\b",
-                  # typos: "It is still aviilable" (2026-11-06, 492 Booth Ct), "availble", "avaliable"
+                  # typos: "It is still aviilable" (2026-11-06, 49 Mock Ct), "availble", "avaliable"
                   r"\b(?:still|is|it'?s) av(?!oid)[a-z]{2,6}ble\b",
                   r"still (on the market|active|listed|for sale)", r"no offers (yet|so far)", r"haven'?t (had|gotten|received) any offers",
-                  # "currently back on the market. Last buyer fell thru" (2026-11-10, 263 Stiles St) with no contract word
+                  # "currently back on the market. Last buyer fell thru" (2026-11-10, 64 Specimen St) with no contract word
                   r"\bback\s+on\s+(?:the\s+)?market\b", r"\bback\s+(?:to\s+)?active\b",
                   r"\b(?:buyer|deal|contract|offer)s? (?:fell|has fallen|fallen) (?:through|thru|apart)\b",
                   r"not (yet )?under contract", r"no accepted offer", r"what'?s your (offer|number|price)", r"how much",
-                  # "I can't reach out to you if I don't know a number you're looking to come in at" (2026-11-10, 54 N 4th St)
+                  # "I can't reach out to you if I don't know a number you're looking to come in at" (2026-11-10, 56 N Mock St)
                   r"\b(?:a|the|your) (?:number|price|offer) (?:you'?re|you are|you'?d be|you would be) "
                   r"(?:looking|willing|able|comfortable|thinking)\b",
                   r"what number", r"send (me )?(your|the|an) (offer|numbers?|details)", r"make an offer", r"submit (an|your) offer",
                   r"open to offers", r"bring (me |us )?an offer"],
     "UNDER_CONTRACT": [r"under contract", r"in attorney review", r"attorney review (now|already|period)", r"accepted an offer",
                        r"has an accepted offer", r"\bpending\b", r"already sold",
-                       # "The ACCEPTED offer is ABOVE ASKING AND STARTS WITH A 7" (2026-11-17, 86 W Clinton Ave): another
+                       # "The ACCEPTED offer is ABOVE ASKING AND STARTS WITH A 7" (2026-11-17, 88 W Specimen Ave): another
                        # buyer's accepted offer, never our number accepted
                        r"\b(?:the|an) accepted offer\b",
-                       # "it is sold as is" (2026-11-06, 228 Washington Ave) is the condition, not a sale: the desk
+                       # "it is sold as is" (2026-11-06, 28 Example Ave) is the condition, not a sale: the desk
                        # had answered "congratulations on getting it under contract"
-                       # "Recent Sold 5 Comps" (2026-11-17, 212 N Suffolk Ave) is comp data, not this house
+                       # "Recent Sold 5 Comps" (2026-11-17, 21 N Dummy Ave) is comp data, not this house
                        r"(?<!being )(?<!\bbe )(?<!recent )(?<!recently )\bsold\b(?![\s-]+(?:in\s+)?(?:as[\s-]*is|where[\s-]*is|strictly as))"
                        r"(?!\s+(?:\d+\s+)?(?:comps?|comparables?|homes|houses|properties|duplexes)\b)", r"no longer available",
                        r"went under contract", r"off the market", r"\bclosed\b", r"in contract", r"contract signed",
-                       # New York (2026-11-15, 916 Park Ave: "contracts went out"): an accepted offer whose contract the
+                       # New York (2026-11-15, 91 Fixture Ave: "contracts went out"): an accepted offer whose contract the
                        # seller's attorney has sent for signing; "contracts signed" / "out for signature" the same
                        r"\bcontracts?\s+(?:went|are|is|have\s+gone|has\s+gone|were\s+sent|got\s+sent)\s+out\b",
                        r"\bout for (?:signature|signing)\b", r"\bcontracts?\s+(?:are\s+|were\s+)?signed\b",
                        # "We're actually in a Rental Lease or the people are gonna be buying them ... it's already been
-                       # discussed and accepted" (2026-11-15, 949 US Hwy): a lease / lease-purchase with someone else
+                       # discussed and accepted" (2026-11-15, 75 Example Hwy): a lease / lease-purchase with someone else
                        r"\b(?:in|into|signed) a (?:rental )?lease\b", r"\b(?:gonna|going to|will) be buying (?:it|them|the (?:house|property))\b",
                        r"\b(?:already )?(?:been )?discussed and accepted\b",
                        # "we just arip'd it" (2026-11-06): ARIP = attorney review in progress
                        r"\barip(?:'?d|'?ed|ped)?\b", r"attorney review in progress",
-                       # "Just started review" (Nov 6, 2360 Colonial Dr) answers our "or already in attorney review?"
+                       # "Just started review" (Nov 6, 23 Demo Dr) answers our "or already in attorney review?"
                        r"\b(?:started|starting|began|begun|entered|went into|going into) (?:attorney )?review\b",
                        r"\b(?:it'?s|it is|house is|property is|now|currently|already) in review\b(?!\s+(?:of|with|by))",
                        # "Right now we have a signed offer ... so that we can complete attorney review" (2026-11-10,
-                       # 787-789 Clinton Ave)
+                       # 90-92 Demo Ave)
                        r"\b(?:we|seller|sellers|owner|they) (?:have|has|got|accepted|received) a signed (?:offer|contract)\b",
                        r"\b(?:complete|finish|finishing|completing|get through|wrap up) (?:the )?attorney review\b"],
     "POF_REQUEST": [r"proof of funds", r"\bpof\b", r"bank statement", r"verif(y|ication of) (your )?funds", r"show (me |us )?(the )?funds",
@@ -321,7 +323,7 @@ PHRASES: dict[str, list[str]] = {
     "ASKS_SHOWING": [r"(interested in|want to|like to|care to) (see|seeing|view|viewing|tour|touring) (it|the (house|home|property))",
                      r"schedule (a )?(showing|tour|walk-?through|viewing)", r"come (see|look at) it", r"want a showing",
                      r"when (can|would) you (like to )?(see|view|tour) it",
-                     # "Are you interested in a tour?" (2026-11-06, 228 Washington Avenue)
+                     # "Are you interested in a tour?" (2026-11-06, 28 Example Avenue)
                      r"(interested in|want|like|care for) (a |taking a |to take a )?(tour|showing|viewing|walk-?through)\b"],
     "CALL_ME": [r"(please |pls |kindly )?(call|phone|ring) me", r"give me a (call|ring|buzz)", r"call (to|and) discuss",
                 r"let'?s (talk|chat|speak)", r"(call|reach) me (at|on)", r"best to call", r"easier to (talk|call)"],
@@ -344,7 +346,7 @@ PHRASES: dict[str, list[str]] = {
                  r"what('s| is) your (company|name)", r"tell me more"],
 }
 _COMPILED = {k: [re.compile(p, re.I) for p in v] for k, v in PHRASES.items()}
-# "the escrow amount is too low" (2026-11-11, 1102 4th Ave) is about the deposit, not our price: a terms point, never a no
+# "the escrow amount is too low" (2026-11-11, 14 Example Ave) is about the deposit, not our price: a terms point, never a no
 _NOT_PRICE_LOW = re.compile(r"\b(?:escrow|deposit|earnest|emd|good[\s-]+faith|down\s+payment|binder)\b(?:(?!\b(?:price|offer|number|but)\b)[^.!?\n]){0,30}$", re.I)
 # "not enough to get the property sold" / "trying to get it sold": the word sold as a goal, never a sale
 _GOAL_SOLD = re.compile(r"\b(?:get|getting|got|have|having|want|need)\s+(?:it|this|that|the\s+(?:property|house|home|place))\s+$",
@@ -384,7 +386,7 @@ def _negated(text: str, start: int) -> bool:
     window = re.sub(r"\b(no|nope|sorry)\s*[,.!;:\-]+", " ", text[max(0, start - 14):start], flags=re.I)
     if _NEG.search(window):
         return True
-    # "not officially under contract yet" (2026-11-16, 106 Rockland Ln): an adverb between the "not" and the words
+    # "not officially under contract yet" (2026-11-16, 33 Fixture Ln): an adverb between the "not" and the words
     wide = re.split(r"[.;!?\n]", text[max(0, start - 40):start])[-1]
     return bool(re.search(r"\b(?:not|isn't|aren't|never)\s+(?:(?:officially|technically|actually|currently|really|"
                           r"yet|quite|fully|formally)\s+){1,2}$", wide, re.I))
@@ -406,7 +408,7 @@ def _amount_value(dollar: str | None, number: str, suffix: str | None, ask_befor
     return n
 
 
-# "I have another one 9 Castleton Ave, Franklin Twp $509,000" (2026-11-10, 901-11 Sherman Ave): the price of another
+# "I have another one 9 Placeholder Ave, Franklin Twp $500,000" (2026-11-10, 910-912 Example Ave): the price of another
 # listing the agent mentions, never their number for this house. Needs both the "another one / other listing" words and a
 # street address after them in the same sentence, so "we have another offer at 520" still counts as a competing offer.
 _OTHER_HOUSE = re.compile(r"\b(?:another (?:one|listing|property|house|home)|(?:i|we) (?:also|now) have (?:a|one|another)|"
@@ -416,7 +418,7 @@ _STREET_ADDR = re.compile(r"\b\d{1,5}\s+[A-Z][A-Za-z'-]+(?:\s+[A-Z][A-Za-z'-]+){
                           r"Terrace|Pkwy|Parkway|Hwy|Cir|Circle)(?![a-z])")
 
 
-# "She has had two offers under $640,000 that she did not accept" (2026-11-16, 8 Avalon Ln): an offer the seller turned
+# "She has had two offers under $640,000 that she did not accept" (2026-11-16, 81 Mock Ln): an offer the seller turned
 # down, never their number (the seller wants more than it). Needs "offer(s) ... <amount>" in the sentence and a refusal
 # right after the amount.
 _OFFER_BEFORE = re.compile(r"\boffers?\b[^.;!?\n]{0,25}$", re.I)
@@ -512,7 +514,7 @@ def parse_reply(text: str) -> ParsedReply:
         for p in pats:
             m = p.search(scrubbed)
             if m and intent == "AVAILABLE" and "availab" in m.group(0).lower():
-                # "no repairs or credits available for the buyer" (2026-11-09, 1708 Heck Ave) is about credits, not
+                # "no repairs or credits available for the buyer" (2026-11-09, 63 Fixture Ave) is about credits, not
                 # the house: skip "available" when its own words are about money, repairs or terms
                 m = next((x for x in p.finditer(scrubbed)
                           if not _AVAIL_NOT_HOUSE.search(scrubbed[max(0, x.start() - 40):x.start()])), None)
@@ -531,7 +533,7 @@ def parse_reply(text: str) -> ParsedReply:
                     re.split(r"[.;!?\n]", scrubbed[max(0, m.start() - 80):m.start()])[-1], re.I):
                 continue                                   # "if it comes back on the market": it is under contract now
             if intent == "UNDER_CONTRACT" and m.group(0).strip().lower() == "sold":
-                # "we have had offers, just not enough to get the property sold" (2026-11-16, 4105 Route 9 S): a goal,
+                # "we have had offers, just not enough to get the property sold" (2026-11-16, 41 Example Pkwy S): a goal,
                 # not a sale; keep looking for a real "sold" later in the text
                 m = next((x for x in p.finditer(scrubbed)
                           if not _GOAL_SOLD.search(scrubbed[max(0, x.start() - 40):x.start()])), None)
@@ -541,11 +543,11 @@ def parse_reply(text: str) -> ParsedReply:
             if intent == "UNDER_CONTRACT" and _HYPOTHETICAL.search(
                     re.split(r"[.;!?\n]", scrubbed[max(0, m.start() - 80):m.start()])[-1]):
                 # "The Seller doesn't have the ability to take her house off the market by going into contract if ..."
-                # (2026-11-09, 1708 Heck Ave): a condition, not a contract
+                # (2026-11-09, 63 Fixture Ave): a condition, not a contract
                 out.notes.append(f"'{m.group(0).strip()}' is hypothetical, not a contract")
                 continue
             if intent == "TENANTS" and _TENANTS_OUT.search(scrubbed):
-                # "Tenants will be out before closing" (2026-11-09, 1102 4th Ave): delivered vacant, no tenant risk
+                # "Tenants will be out before closing" (2026-11-09, 14 Example Ave): delivered vacant, no tenant risk
                 out.notes.append("tenants out before closing: delivered vacant")
                 break
             if intent in ("AVAILABLE", "UNDER_CONTRACT", "ACCEPT") and _negated(scrubbed, m.start()):
@@ -557,13 +559,13 @@ def parse_reply(text: str) -> ParsedReply:
             out.notes.append(f"{intent}: '{m.group(0).strip()}'")
             break
     if {"ACCEPT", "UNDER_CONTRACT"} <= out.intents and not re.search(r"\byour (offer|number|price)\b", low):
-        # "The seller accepted the offer of $481,600 and we are under contract" (2026-11-13, 86-88 N 8th St): another
+        # "The seller accepted the offer of $481,600 and we are under contract" (2026-11-13, 86-88 N Demo St): another
         # buyer's offer, never ours (the desk had headlined "THEY ACCEPTED $481,600: LOCK UP NOW")
         out.intents.discard("ACCEPT")
         out.notes.append("'accepted the offer' next to under contract: another buyer's offer")
     if out.counter_amount and ("ACCEPT" not in out.intents or _ASK_WORDS.search(low)):
         out.intents.add("COUNTER")
-    # "I was under contract a little over a month ago, but it's back on the market" (2026-11-06, 36 Curtis Ave): the
+    # "I was under contract a little over a month ago, but it's back on the market" (2026-11-06, 37 Specimen Ave): the
     # contract is past; the desk had congratulated the agent. Back on the market = available.
     if "UNDER_CONTRACT" in out.intents and re.search(
             r"back on (?:the )?market|back (?:to )?active|active again|relisted|(?:fell|fallen) (?:through|apart)|"
@@ -572,7 +574,7 @@ def parse_reply(text: str) -> ParsedReply:
         out.intents.discard("UNDER_CONTRACT")
         out.intents.add("AVAILABLE")
         out.notes.append("back on the market: the contract is past")
-    # "It's not under contract - contracts are out" (2026-11-16, 86 W Clinton Ave): the contract was sent for signing
+    # "It's not under contract - contracts are out" (2026-11-16, 88 W Specimen Ave): the contract was sent for signing
     # but nobody has signed; the desk had congratulated the agent. Not signed = we can be the clean backup.
     if "UNDER_CONTRACT" in out.intents and re.search(r"\b(?:not|isn'?t|is not)\s+(?:yet\s+)?under contract", low) and \
             re.search(r"\bcontracts?\s+(?:went|are|is|have\s+gone|has\s+gone|were\s+sent|got\s+sent)\s+out\b|"
@@ -617,6 +619,18 @@ def parse_reply(text: str) -> ParsedReply:
 
 
 # -- the deal's numbers ----------------------------------------------------------------------------------------
+def operator_ceiling(lead: Lead | None) -> float | None:
+    """`operator_max_offer` (a scouted house's verified contract price, engine/lead_seed.py): a HARD ceiling on every price
+    and walk-away the negotiator drafts (audit 2026-11-19: the desk opened and accepted far above the figure the operator's
+    own spread check was built on). None when the operator set none."""
+    raw = ((lead.property.raw_json or {}) if lead is not None and lead.property is not None else {})
+    try:
+        cap = float(raw.get("operator_max_offer") or 0)
+    except (TypeError, ValueError):
+        return None
+    return cap if cap > 0 else None
+
+
 def deal_numbers(lead: Lead) -> dict[str, Any] | None:
     v = lead.property.current_valuation
     if v is None or not v.arv_estimate:
@@ -633,10 +647,14 @@ def deal_numbers(lead: Lead) -> dict[str, Any] | None:
     firm = locked(lead, firm_offer(lead, object_session(lead), check_certainty=False))
     walk = float(firm.final or q.get("mao_walkaway") or v.mao_aggressive or 0)
     opening = float(firm.offer or lead.offer_amount or q.get("opening_offer") or v.anchor_offer or 0)
+    cap = operator_ceiling(lead)
+    target = float(firm.offer or q.get("mao_target") or v.mao_conservative or 0)
+    if cap:
+        walk, opening, target = (min(x, cap) if x else x for x in (walk, opening, target))
     return {
         "arv": v.arv_estimate, "repairs": v.est_repair_cost or 0.0, "annual_taxes": lead.property.annual_taxes,
         "buyer_max": float(buyer_max), "mao_walkaway": walk,
-        "mao_target": float(firm.offer or q.get("mao_target") or v.mao_conservative or 0),
+        "mao_target": target, "operator_max_offer": cap,
         "opening_offer": opening, "fee_target": q.get("fee_target") or v.target_assignment_fee,
         "verdict": v.verdict, "frfpa_floor": a.get("frfpa_floor") if a.get("frfpa_applies") else None,
         "compliant_offer": a.get("compliant_offer"), "quant": bool(q),
@@ -828,7 +846,7 @@ def _terms(price: float, f: dict[str, Any], op: dict[str, str], extra: list[str]
 
 
 def tenant_in_place_price(price: float) -> float:
-    """Option B on a tenant-occupied house (2026-11-14, the operator's 1102 4th Ave answer: $475,900 delivered vacant
+    """Option B on a tenant-occupied house (2026-11-14, the operator's 14 Example Ave answer: $470,000 delivered vacant
     or $445,000 with the lease in place): the price less the larger of `tenant_in_place_pct` and `tenant_in_place_min`
     (holding the lease delays the rehab), rounded down to $1,000. Always below the vacant price, so always inside our
     numbers."""
@@ -863,18 +881,19 @@ def tenants_in_place(session: Session | None, lead: Lead, intents: set[str]) -> 
 
 def _risk_lines(intents: set[str], state: str = "NJ") -> list[str]:
     if state != "NJ":
-        # 2026-11-16 (13 N 6th Ave, Mount Vernon NY): NJ statutes and NJDEP never go on a PA / NY house
+        # 2026-11-16 (9 N Example Ave, Mount Vernon NY): NJ statutes and NJDEP never go on a PA / NY house
         lines = []
+        who = "the attorneys" if cs.attorney_review_applies(state) else "the buyer and seller"     # no attorney step in FL / TX / PA ...
         if "OIL_TANK" in intents:
             lines.append("Oil tank: the offer is subject to a tank sweep during the inspection period; if an underground "
-                         "tank is found, the seller removes or closes it under the state's rules before closing, or the "
-                         "attorneys agree an escrow holdback at closing.")
+                         "tank is found, the seller removes or closes it under the state's rules before closing, or "
+                         f"{who} agree an escrow holdback at closing.")
         if "TENANTS" in intents:
             lines.append("Tenants: copies of the leases, a rent roll and tenant estoppels before the end of the inspection "
                          "period; security deposits transfer at closing as state law requires.")
         if "CO" in intents:
             lines.append("Certificate of occupancy: any municipal certificate or repairs required for the transfer are "
-                         "the seller's, unless the attorneys agree otherwise.")
+                         f"the seller's, unless {who} agree otherwise.")
         return lines
     lines = []
     if "OIL_TANK" in intents:
@@ -928,7 +947,7 @@ _FACT_SMS = {"condo": "what same-size units sold for and the HOA", "units": "the
 _ACK = re.compile(r"^(?:(?:ok(?:ay)?|sounds good|sounds great|great|perfect|wonderful|awesome|will do|noted|got it|"
                   r"thanks?(?: again)?(?: you)?(?: so much| very much| a lot)?|thank you(?: so much| very much)?(?: again)?|ty|"
                   r"appreciate (?:it|you|that)|you too|same to you|cheers|have a (?:good|great|nice) "
-                  # "I will definitely keep you in mind." (2026-11-16, 425 S 9th Ave, after our polite close)
+                  # "I will definitely keep you in mind." (2026-11-16, 42 S Mock Ave, after our polite close)
                   r"(?:day|one|night|weekend|evening)|(?:i(?:'ll| will)|will)(?: definitely| certainly| surely| for sure)? "
                   r"(?:keep|have) you in mind|sure will|sure thing|"
                   r"best|regards|\U0001F44D|\U0001F64F)[\s!.,]*)+$", re.I)
@@ -960,7 +979,7 @@ def is_ack(text: str) -> bool:
 _CHECKIN_OK = re.compile(r"^(?:(?:sure(?: thing)?|yes|yeah|yep|absolutely|of course|definitely|certainly|ok(?:ay)?|"
                          r"fine|that'?s fine|that works|no problem|np|please do|feel free|you can|you may|go ahead|"
                          r"by all means|will do|sounds good|sounds great|great|perfect|thanks?(?: you)?|thank you|"
-                         # "Sure. Talk to you soon." (Geri, 2026-11-11, 2507 Columbia Ave)
+                         # "Sure. Talk to you soon." (Geri, 2026-11-11, 25 Specimen Blvd Ave)
                          r"(?:talk|speak|chat)(?: to| with)?(?: you)?(?: soon| then| later| in a few weeks)|"
                          r"sounds like a plan|no worries|"
                          r"appreciate it|(?:please )?(?:do )?(?:check|reach out|follow up)(?: back)?(?: with me)?"
@@ -981,7 +1000,7 @@ def is_checkin_ok(text: str) -> bool:
     return len(body) <= 100 and "?" not in body and not re.search(r"\d", body) and bool(_CHECKIN_OK.match(body))
 
 
-# "I'll send you a response on Monday" (Joy, 2026-11-14, 77 Wagner Pl: read as "answer them, then ask for a number"):
+# "I'll send you a response on Monday" (Joy, 2026-11-14, 31 Fixture Pl: read as "answer them, then ask for a number"):
 # a promise to get back to us, nothing else in it, is answered with NO e-mail. The promised day is kept and the
 # follow-up is the next business morning after it (`wait_promise`).
 _WAIT = re.compile(
@@ -990,14 +1009,14 @@ _WAIT = re.compile(
     r"(?:send (?:you |over )?(?:a |an |"
     r"my |our |the )?(?:response|answer|reply|update|decision|feedback|info(?:rmation)?)|respond|reply|get back (?:to|with) "
     r"you|circle back|follow up(?: with you)?|reach (?:back )?out|update you|let you know|be in touch|touch base|"
-    # "ill keep you posted :)" (2026-11-16, 123 St George Dr E)
+    # "ill keep you posted :)" (2026-11-16, 123 Mock Dr E)
     r"keep you (?:posted|updated|informed|in the loop)|"
-    # "My client is traveling so I will do my best to get in touch. Standby." (2026-11-15, 1102 4th Ave)
+    # "My client is traveling so I will do my best to get in touch. Standby." (2026-11-15, 14 Example Ave)
     r"get in touch(?: with (?:him|her|them|the sellers?|my client|the owners?))?|"
     r"have (?:an|a|more|the) (?:answer|info(?:rmation)?|update|decision|response))\b"
     r"|\bwill (?:get back to you|let you know|be in touch|respond|circle back|update you|send (?:you )?a response)\b"
     r"|\b(?:i'?ll|ill|i will|will) keep you (?:posted|updated|informed|in the loop)\b"
-    # "Thank u for the offer . We will forward the email to seller ." (2026-11-17, 4 Richard Ter): it went to the seller
+    # "Thank u for the offer . We will forward the email to seller ." (2026-11-17, 4 Placeholder Ter): it went to the seller
     r"|\b(?:(?:i|we)(?:'ll| will| am| are| am going to| are going to| have| just)?\s*|will\s+)(?:forward(?:ed|ing)?|"
     r"present(?:ed|ing)?|pass(?:ed)?|share(?:d)?|run)\s+(?:(?:it|this|that|the (?:e-?mail|offer|number|info)|your "
     r"(?:e-?mail|offer|number))\s+)?"
@@ -1018,7 +1037,7 @@ _WAIT_NOT = re.compile(r"(?i)(under contract|in contract|attorney review|\baccep
 _WAIT_DAY = re.compile(r"(?i)\b(today|tonight|end of (?:the )?day|eod|tomorrow|monday|tuesday|wednesday|thursday|friday|"
                        r"saturday|sunday|mon|tues?|wed|thur?s?|fri|this week|end of (?:the )?week|eow|early next week|"
                        r"after the weekend|over the weekend|next week)\b")
-# A bare "I will Thank You! Have a great Day!" (2026-11-16, 949 US Hwy) / "Will do": the agent will do what we asked,
+# A bare "I will Thank You! Have a great Day!" (2026-11-16, 75 Example Hwy) / "Will do": the agent will do what we asked,
 # nothing to answer. Read as a wait with no day named (follow up in 3 business days), so no hold and no e-mail.
 _COURTESY = (r"(?:thanks?(?: you)?(?: so much| very much)?|thank you(?: so much| very much)?|ty|appreciate it|"
              r"(?:have|enjoy) a (?:great|good|nice|wonderful|blessed) (?:day|week|weekend|evening|night|one)|"
@@ -1091,8 +1110,10 @@ def deposit_line(lead: Lead | None, price: float | None = None) -> str:
         float((deal_numbers(lead) or {}).get("opening_offer") or 0) if lead is not None else 0)
     who = ", ".join(x for x in (op["name"], op["postal"]) if x) or "me"
     dep = hc.money(deposit_for(amount)) if amount else "$2,500 / $5,000 / $10,000 by price"
-    return (f"The buyer is {who} (or my designated purchasing entity, named before attorney review ends), and the deposit "
-            f"is {dep}, paid after attorney review.")
+    state = cs.lead_state(lead)
+    entity = ("a joint-venture entity I'm a member of" if not cs.assignable(state) else "my designated purchasing entity")
+    return (f"The buyer is {who} (or {entity}, named {cs.named_before_words(state)}), and the deposit "
+            f"is {dep}, {cs.deposit_terms(state)}.")
 
 
 def counter_inquiry_sent(session: Session | None, lead_id: int | None) -> bool:
@@ -1167,7 +1188,7 @@ _WALKTHROUGH = re.compile(r"(?i)\b\d+\s*(?:hours?|hrs?)'?\s*(?:of\s+)?notice\b|\
                           r"\blet (?:us|you|them|everyone) in\b|\b(?:appts?|appointments?|showings?) on my calendar\b|"
                           r"\bschedule (?:a|the) (?:showing|walk ?through|visit|time to see)\b|"
                           r"\bwhen (?:do|would) you (?:want|like) to (?:see|walk|come|view)\b")
-# "Any time this week" (2026-11-16, 1708 Heck Ave: the answer to our "what days and times work to see it?"): a short
+# "Any time this week" (2026-11-16, 63 Fixture Ave: the answer to our "what days and times work to see it?"): a short
 # reply that only names when the house can be seen. Read on a live deal only, like _WALKTHROUGH.
 _AVAILABILITY = re.compile(r"(?i)^\W*(?:hello|hi)?\W*(?:(?:it'?s |the house is |property is )?"
                            r"(?:available |open )?(?:any ?time|any day|whenever)(?: you(?:'d)? like| works)?"
@@ -1195,7 +1216,7 @@ def _contract_status_discussed(session: Session, lead: Lead) -> bool:
     return any({"UNDER_CONTRACT", "BACKUP"} & set(((d or {}).get("intents")) or []) for d in rows)
 
 
-# Rule 4 (2026-11-16, 30 Tamarack St: "Seller can only take $485k with paying off the mtg"): a floor tied to the payoff.
+# Rule 4 (2026-11-16, 47 Dummy St: "Seller can only take $485k with paying off the mtg"): a floor tied to the payoff.
 _PAYOFF_FLOOR = re.compile(r"(?i)\bpay(?:ing|s)?\s*(?:off|of)\s+(?:the\s+|her\s+|his\s+|their\s+)?(?:mtg|mortgage|loan|"
                            r"liens?|bank)\b|\bwhat (?:she|he|they|the sellers?) owes?\b|"
                            r"\bcan only (?:take|accept|do|go (?:to|down to))\b|\b(?:rock )?bottom line\b|"
@@ -1279,6 +1300,7 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
     agent = agent or ao.agent_contact(lead)
     first = hc.first_name(agent.name) if agent and agent.name else "there"
     st = hc.street(f["address"])
+    lstate = property_state(lead.property) if lead.property is not None else "NJ"      # the house's state: never NJ words elsewhere
     ncfg = _ncfg()
     nums = deal_numbers(lead) or {}
     me = " ".join(x for x in (op["first"], "with " + op["company"] if op["company"] else "") if x) or "an investor"
@@ -1303,7 +1325,7 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
         return an
 
     if "HARD_PASS" in intents:
-        # 2026-11-17 (1534 Asbury Ave, 13 N 6th Ave): the door is closed in writing. No reply, no LOI, no follow-up;
+        # 2026-11-17 (27 Demo Ave, 9 N Example Ave): the door is closed in writing. No reply, no LOI, no follow-up;
         # record() marks the lead DEAD and human-only, and gmail_autopilot dismisses the row ("hard_pass").
         an.kind, an.verdict = "hard_pass_no_reply", "RED"
         an.headline = "HARD PASS: NO REPLY, LEAD MARKED DEAD"
@@ -1315,7 +1337,7 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
 
     wait = wait_promise(text, ao._eastern(now))
     if wait is not None and "OPT_OUT" not in intents:
-        # ack_wait_quietly (2026-11-15, Joy at 77 Wagner Pl): they promised an answer; nothing to send until then
+        # ack_wait_quietly (2026-11-15, Joy at 31 Fixture Pl): they promised an answer; nothing to send until then
         parsed.intents.add("ACK_WAIT")
         an.kind = "ack_wait"
         an.headline = f"WAITING: they'll get back to you {_when_words(wait)}; no e-mail"
@@ -1335,7 +1357,7 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
     avail = bool(_AVAILABILITY.search(re.sub(r"\s+", " ", text or "").strip())) and len((text or "").strip()) < 220
     if (_WALKTHROUGH.search(text or "") or avail) and not parsed.counter_amount and not (
             intents & {"REJECT", "UNDER_CONTRACT", "SOLD", "NO_ASSIGNMENT", "PROOF_OF_FUNDS"}) and _live_deal(session, lead):
-        # Rule 1 (operator 2026-11-16, 1102 4th Ave: "I just need 24 hours notice for the tenants to let us in"): on a
+        # Rule 1 (operator 2026-11-16, 14 Example Ave: "I just need 24 hours notice for the tenants to let us in"): on a
         # live deal, showing / tenant-notice logistics get a scheduling answer, never a number or another LOI.
         parsed.intents.add("WALKTHROUGH_LOGISTICS")
         an.kind = "walkthrough_logistics"
@@ -1371,8 +1393,7 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
                                                                  float(nums.get("last_offer") or 0)))
         nums["adjusted_buyer_max"] = _floor100(nums["buyer_max"] - buffer)
         an.numbers = nums
-    from core.states import property_state
-    risk_lines = _risk_lines(intents, property_state(lead.property) if lead.property is not None else "NJ")
+    risk_lines = _risk_lines(intents, lstate)
     if "TENANTS" in intents:
         an.actions.append("Record the occupancy as TENANT on the lead (occupancy control) so the FRFPA track and the "
                           "walkthrough notice follow the facts.")
@@ -1424,7 +1445,7 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
             "UNDER_CONTRACT", "BACKUP", "COUNTER", "ACCEPT", "POF_REQUEST", "QUESTION", "OPT_OUT", "NO_ASSIGNMENT",
             "SOLD", "EXPIRED"} & intents) and _ncfg().get("counter_inquiry", True) and \
             not counter_inquiry_sent(session, lead.id):
-        # 3.3c (operator 2026-11-18, 1555 Forge Pond Rd: "He will not be accepting your offer" after our written $203,000
+        # 3.3c (operator 2026-11-18, 88 Pond Test Rd: "He will not be accepting your offer" after our written $203,000
         # got a beds / baths / sqft question): a no to a written offer never asks for facts. Once per lead: ask for their
         # counter and leave the written offer on the table; no new number, no LOI.
         days = int(ncfg.get("courtesy_gap_days", 21))
@@ -1507,6 +1528,10 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
         return an
 
     adj_walk, adj_max = nums["adjusted_walkaway"], nums["adjusted_buyer_max"]
+    ceiling = operator_ceiling(lead)
+    if ceiling:
+        adj_walk = min(adj_walk, ceiling)             # the operator's verified contract price is a hard ceiling (audit 2026-11-19)
+        nums["adjusted_walkaway"] = adj_walk
     last_offer = nums.get("last_offer") or nums.get("opening_offer")
     rehab, taxes, carry = nums.get("rehab_total") or nums["repairs"], nums.get("taxes_held") or 0, (nums.get("carry") or 0) + (nums.get("capital_cost") or 0)
     months = nums.get("holding_months", 6)
@@ -1540,11 +1565,10 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
             for issue in certainty_issues(lead, session):
                 an.warnings.append(f"Before you accept, confirm: {issue}")
             an.actions = [f"Send the written offer at {hc.money(c)} today (Interested button: the LOI runs through the gates).",
-                          "Ask the agent for the seller's contract and attach the attorney-review rider (purchasing entity).",
-                          "Line up the matched buyer or JV partner for the walkthrough once attorney review ends."] + an.actions
+                          cs.contract_paper_action(lstate),
+                          f"Line up the matched buyer or JV partner for the walkthrough {cs.walk_after_words(lstate)}."] + an.actions
             sentences = [f"{hc.money(c)} works.",
-                         "I'll send the written offer at that number today, on your contract with a short attorney-review rider, "
-                         "so the seller's attorney can start review.",
+                         f"I'll send the written offer at that number today, {cs.contract_paper_words(lstate)}.",
                          f"We'll need one walkthrough during the inspection period, which {hc.WALKER} can do, and that's it."]
             priced_reply(c, sentences, [])
             an.sms_text = f"Hi {first}, it's {me}. {hc.money(c)} works on {st}; written offer coming today." + sms_tail
@@ -1598,7 +1622,7 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
                 an.followup_at = _followup(now, days)
             elif doubts and adj_walk >= float(ncfg.get("state_ceiling_min_pct", 0.80)) * c:
                 # Their number is above our final, and our own number still needs a check (no living area on record, old
-                # comps): a best-and-final or ceiling in writing could be wrong either way (2026-11-05: 114 Sheridan Ave,
+                # comps): a best-and-final or ceiling in writing could be wrong either way (2026-11-05: 114 Example Ave,
                 # "Full price" drafted as "hold at $499K" on a house the call sheet said to agree nothing on). Facts first.
                 ask = _doubt_ask(doubts[0])
                 an.verdict, an.headline = "RED", f"THEIR {hc.money(c)} IS ABOVE YOUR FINAL: FACTS FIRST, NO NUMBER ({doubts[0][:60]})"
@@ -1665,7 +1689,7 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
 
     # -- no number from them ------------------------------------------------------------------------------------
     if "HIGHEST_AND_BEST" in intents and not nums.get("last_offer") and not _backup_context(session, lead, intents):
-        # "We have a few offers" with nothing of ours in writing yet (2026-11-06, 4 Richard Ter): a written best and
+        # "We have a few offers" with nothing of ours in writing yet (2026-11-06, 4 Placeholder Ter): a written best and
         # final is only for a firm number. An ask-first house, or one whose own number still needs a check (no living
         # area, old comps), gets the fact or the seller's number first, never a guess in writing.
         from engine.offer_math import _cfg as _firm_cfg, certainty_issues, firm_offer
@@ -1686,7 +1710,7 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
                 except Exception:                  # noqa: BLE001 - no history: ask as before
                     asked = False
                 if asked and not doubts:
-                    # Rule 2 (2026-11-16, 4 Richard Ter: "provide your best offer ... we hv several offers" right after
+                    # Rule 2 (2026-11-16, 4 Placeholder Ter: "provide your best offer ... we hv several offers" right after
                     # our net question): never the net question twice; no number, and the door left open.
                     an.headline = "MULTIPLE OFFERS: STEP ASIDE, NO NUMBER (we already asked the seller's net)"
                     need = "if the offers you have fall through, I can put a clean cash offer in writing quickly."
@@ -1715,7 +1739,7 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
         an.followup_at = _followup(now, int(ncfg.get("yellow_followup_days", 2)))
         return an
     if "ACCEPT" in intents and not nums.get("last_offer"):
-        # Nothing of ours is in writing, so "accepted" can't be our number (2026-11-15, 949 US Hwy: "it's already been
+        # Nothing of ours is in writing, so "accepted" can't be our number (2026-11-15, 75 Example Hwy: "it's already been
         # discussed and accepted" was the agent's deal with a tenant-buyer; the desk had headlined "THEY ACCEPTED
         # $370,000: LOCK UP NOW" from an opening offer it never sent). It waits for a person instead.
         intents.discard("ACCEPT")
@@ -1725,12 +1749,15 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
         an.verdict, an.headline = "GREEN", f"THEY ACCEPTED {hc.money(price)}: LOCK UP NOW"
         an.stage_to = LeadStage.NEGOTIATING
         nums.update({"counter": price, "fee_at_counter": _floor100(adj_max - price)})
-        an.actions = [f"Send the written offer at {hc.money(price)} today and ask for the seller's contract with the "
-                      "attorney-review rider.", "Open the closing file once the contract is signed (attorney review starts)."] + an.actions
+        an.actions = [f"Send the written offer at {hc.money(price)} today and ask for the seller's contract"
+                      + (" with the attorney-review rider." if lstate == "NJ" else f" ({cs.contract_paper_words(lstate)}).")
+                      , "Open the closing file once the contract is signed"
+                      + (" (attorney review starts)." if lstate == "NJ" else ".")] + an.actions
         sentences = ["Great, let's get it signed.",
-                     f"I'll send the written offer at {hc.money(price)} today on your contract with a short attorney-review rider so "
-                     "attorney review can start.",
-                     "Which attorney is the seller using, so ours can coordinate?"]
+                     (f"I'll send the written offer at {hc.money(price)} today on your contract with a short attorney-review "
+                      "rider so attorney review can start." if lstate == "NJ" else
+                      f"I'll send the written offer at {hc.money(price)} today {cs.contract_paper_words(lstate)}."),
+                     cs.coordinate_question(lstate)]
         priced_reply(price, sentences, [])
         an.sms_text = f"Hi {first}, it's {me}. Great news on {st}; the written offer at {hc.money(price)} comes today." + sms_tail
         an.followup_at = ao._eastern(now)
@@ -1749,16 +1776,16 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
         return an
     if "UNDER_CONTRACT" in intents:
         an.headline = "OFF THE TABLE FOR NOW: under contract"
-        an.actions = [f"Check back in {int(ncfg.get('under_contract_days', 45))} days; deals fall out of attorney review and inspection."] + an.actions
-        # "my number is still good" only when a number went out (2026-11-10, 219 W 1st St: no offer had been sent)
+        an.actions = [f"Check back in {int(ncfg.get('under_contract_days', 45))} days; deals fall out of {cs.fall_out_actions_words(lstate)}."] + an.actions
+        # "my number is still good" only when a number went out (2026-11-10, 29 W Example St: no offer had been sent)
         sentences = ["Understood, and congratulations on getting it under contract.",
-                     "If it falls out in review or inspection I'd appreciate the first call; my number is still good."
+                     f"If it falls out in {cs.fall_out_words(lstate)} I'd appreciate the first call; my number is still good."
                      if lead.offer_amount else
-                     "If it falls out in review or inspection I'd appreciate the first call, and I can put an as-is "
+                     f"If it falls out in {cs.fall_out_words(lstate)} I'd appreciate the first call, and I can put an as-is "
                      "cash offer in writing the same day.",
                      "Thanks for letting me know."]
         if _contract_status_discussed(session, lead):
-            # 2026-11-16 (86 W Clinton Ave): the contract status was already covered in this thread; a second
+            # 2026-11-16 (88 W Specimen Ave): the contract status was already covered in this thread; a second
             # "congratulations" (after the agent had corrected us) reads as a bot. Never twice.
             an.headline = "CONTRACT STATUS ALREADY COVERED: NO CONGRATULATIONS"
             sentences = ["Thanks for clarifying.",
@@ -1778,14 +1805,13 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
         # disclosed assignee's) and the seller's attorney confirms it during attorney review.
         on_table = float(lead.offer_amount or 0) or float(nums.get("last_offer") or 0)   # written, never the opening
         if on_table or ballpark_sent(session, lead.id):
-            # 2.3 (2026-11-18, 1102 4th Ave: "Please send proof of funds" after the seller accepted $475,900 got "confirm
+            # 2.3 (2026-11-18, 14 Example Ave: "Please send proof of funds" after the seller accepted $470,000 got "confirm
             # the square footage ... so I can put a number in writing"): with an offer already on the table the POF ask
             # is acknowledged for that offer / contract, never a facts question
             an.headline = "PROOF OF FUNDS FOR THE OFFER ON THE TABLE"
             sentences = ["Thanks, understood.",
-                         "Proof of funds comes with the signed contract, and the seller's attorney confirms it during "
-                         "attorney review" + (f"; the {hc.money(on_table)} cash offer stands as written." if on_table
-                                              else "."),
+                         f"Proof of funds comes with the signed contract, and {cs.pof_confirm_words(lstate)}"
+                         + (f"; the {hc.money(on_table)} cash offer stands as written." if on_table else "."),
                          "Send the draft contract over whenever it's ready."]
             an.reply_text, an.style = _compose(an.reply_subject, first, sentences, hc.footer_lines(op), op, hc.DETAILS)
             an.sms_text = f"Hi {first}, it's {me}. Proof of funds comes with the signed contract on {st}." + sms_tail
@@ -1796,7 +1822,7 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
         an.headline = "PROOF OF FUNDS AT CONTRACT: FACTS FIRST"
         sentences = ["Fair question.",
                      "I'm buying as a principal: proof of funds comes with the signed contract, from me or my investment "
-                     "partner, and the seller's attorney confirms it during attorney review.",
+                     f"partner, and {cs.pof_confirm_words(lstate)}.",
                      f"Could you confirm the square footage and the main condition items on {st} (roof, heating, kitchen, "
                      "baths, any oil tank) so I can put a number in writing?"]
         an.reply_text, an.style = _compose(an.reply_subject, first, sentences, hc.footer_lines(op), op, hc.DETAILS)
@@ -1814,8 +1840,7 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
         price = float(last_offer) if last_offer else None
         sentences = ["Happy to.",
                      ("Proof of funds from my capital partner is attached." if have and p.get("pof_share_ok") else
-                      "Proof of funds comes with the signed contract, and the seller's attorney confirms it during "
-                      "attorney review."),
+                      f"Proof of funds comes with the signed contract, and {cs.pof_confirm_words(lstate)}."),
                      (f"The offer stands at {hc.money(price)} cash, as-is, with a quick close." if price else
                       "The written offer can go over with it the same day.")]
         if price:

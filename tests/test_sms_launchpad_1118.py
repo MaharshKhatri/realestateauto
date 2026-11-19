@@ -25,14 +25,14 @@ def fees(monkeypatch):
 
 
 def _buyer(db, email, phone, **data):
-    return fo.upsert_target(db, kind="flipper", stream="s1", email=email, name="Will Scott", county="Monmouth",
+    return fo.upsert_target(db, kind="flipper", stream="s1", email=email, name="Wes Sample", county="Monmouth",
                             phone=phone, data={"state": "NJ", **data})
 
 
 def test_the_page_has_one_click_rows_the_fee_tier_the_mls_and_never_the_seller_price(live, fees):
     db = live
     _world(db)
-    ld = _our_offer(db)                                         # contract price $475,900
+    ld = _our_offer(db)                                         # contract price $470,000
     ld.property.raw_json = {**(ld.property.raw_json or {}), "mls_number": "22632788"}
     dl.set_partner_fees(db, ld.id, default=20_000, locked={"early@x.example": 10_000})
     _buyer(db, "early@x.example", "(732) 555-0100")
@@ -41,13 +41,13 @@ def test_the_page_has_one_click_rows_the_fee_tier_the_mls_and_never_the_seller_p
     rows = sl.build_rows(db, datetime(2026, 11, 19, 10, 0, tzinfo=ET))
     by = {r.phone10: r for r in rows}
     assert set(by) == {"7325550100", "7325550101"}
-    assert "$10K fee tier" in by["7325550100"].tier and "485,900" in by["7325550100"].tier
+    assert "$10K fee tier" in by["7325550100"].tier and "480,000" in by["7325550100"].tier
     assert "$20K fee tier" in by["7325550101"].tier and by["7325550101"].mls == "22632788"
     page = sl.render(rows, datetime(2026, 11, 19, 10, 0))
     assert page.count("Copy Text") == 2 and "https://voice.google.com/u/0/messages?itemId=t.%2B17325550100" in page
-    assert "MLS # 22632788" in page and "475,900" not in page and "STOP" in page
+    assert "MLS # 22632788" in page and "470,000" not in page and "STOP" in page
     for r in rows:
-        assert len(r.text) <= 480 and not fo.names_street(r.text) and "475" not in r.text
+        assert len(r.text) <= 480 and not fo.names_street(r.text) and "470" not in r.text
 
 
 def test_passed_signed_only_and_after_hours_contacts_are_handled(live, fees):
@@ -73,7 +73,7 @@ def test_priority_order_walkthrough_wording_checkins_and_the_agents_section(live
     ld = _our_offer(db)
     ld.property.raw_json = {**(ld.property.raw_json or {}), "mls_number": "22632788"}
     dl.set_partner_fees(db, ld.id, default=20_000)
-    dl.set_walkthrough(db, ld.id, "Thu 2026-11-19 14:00", "Stacy Stefani", "2026-11-18 16:22")
+    dl.set_walkthrough(db, ld.id, "Thu 2026-11-19 14:00", "Pat Example", "2026-11-18 16:22")
     _buyer(db, "a@x.example", "(732) 555-0111")
     _buyer(db, "b@x.example", "(732) 555-0112")
     _buyer(db, "c@x.example", "(732) 555-0113", nda_signed=1, pitched_leads=[str(ld.id)])
@@ -92,7 +92,7 @@ def test_priority_order_walkthrough_wording_checkins_and_the_agents_section(live
     assert all(r.mls == "22632788" for r in buyers)
     assert "Thursday at 2:00 PM" in buyers[1].text and "Checking in" in buyers[0].text       # the signed buyer gets a check-in
     for r in buyers:
-        assert len(r.text) <= 480 and not fo.names_street(r.text if "Checking in" not in r.text else "") and "475" not in r.text
+        assert len(r.text) <= 480 and not fo.names_street(r.text if "Checking in" not in r.text else "") and "470" not in r.text
     assert [r.phone10 for r in agents] == ["9736681079"] and "still available" in agents[0].text and "$" not in agents[0].text
     assert agents[0].mls == "22600001" and len(agents[0].text) <= 480
     page = sl.render(rows, datetime(2026, 11, 19, 9, 20), "9:15-10:00 AM")
@@ -122,8 +122,8 @@ def test_dispatch_note_refuses_while_a_run_is_waiting():
 def test_a_jv_agreement_can_be_generated_with_a_blank_buyer(tmp_path):
     from pypdf import PdfReader
     from engine import contracts as c
-    p = c.generate_partner_buyout_agreement_pdf("1102 4th Ave, Asbury Park", "Monmouth", "NJ", "", None, 475_900, 20_000,
-                                                495_900, out_dir=tmp_path)
+    p = c.generate_partner_buyout_agreement_pdf("14 Example Ave, Asbury Park", "Monmouth", "NJ", "", None, 470_000, 20_000,
+                                                490_000, out_dir=tmp_path)
     r = PdfReader(str(p))
     text = " ".join(r.pages[0].extract_text().split())
-    assert len(r.pages) == 1 and "(buyer name / LLC)" in text and "$495,900" in text and "$20,000" in text and "$475,900" in text
+    assert len(r.pages) == 1 and "(buyer name / LLC)" in text and "$490,000" in text and "$20,000" in text and "$470,000" in text

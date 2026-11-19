@@ -1,6 +1,6 @@
 """2026-11-18: verified builders / developers hear about a heavy-rehab / high-ARV deal in their county or corridor (priced
-at the deal's default fee) and nothing else; the stale 2017-source contractors never get cold mail; and the 1102 4th Ave
-JV agreement prints exact, complete figures at all three tiers ($485,900 locked, $495,900 default, $500,900 stretch)."""
+at the deal's default fee) and nothing else; the stale 2017-source contractors never get cold mail; and the 14 Example Ave
+JV agreement prints exact, complete figures at all three tiers ($480,000 locked, $490,000 default, $495,000 stretch)."""
 from __future__ import annotations
 
 import base64
@@ -69,14 +69,14 @@ def test_the_teaser_a_builder_gets_is_priced_at_the_new_buyer_default(live, rule
     _builder(db, "bob@monmouthbuilds.example", "Monmouth")
     db.flush()
     e = pb.deal_economics(ld)
-    assert e["fee"] == 20_000 and e["basis"] == 495_900                         # the default, not the locked $485,900
-    assert pb.deal_economics(ld, "will@early.example")["basis"] == 485_900      # an early buyer keeps theirs
+    assert e["fee"] == 20_000 and e["basis"] == 490_000                         # the default, not the locked $480,000
+    assert pb.deal_economics(ld, "will@early.example")["basis"] == 480_000      # an early buyer keeps theirs
     spec = pb.auto_spec(ld, "pof")
     res = pb.queue(db, spec, SAT_ET)
     db.commit()
     rows = db.query(FirmOutbox).filter(FirmOutbox.to_email == "bob@monmouthbuilds.example").all()
-    assert res["blast_queued"] >= 1 and rows and "Target purchase ~$500,000" in rows[0].body
-    assert "475" not in rows[0].body and not fo.names_street(rows[0].body)
+    assert res["blast_queued"] >= 1 and rows and "Target purchase ~$490,000" in rows[0].body
+    assert "470" not in rows[0].body and not fo.names_street(rows[0].body)
 
 
 def test_a_cosmetic_deal_under_600k_is_not_shown_to_builders(live, rules):
@@ -101,26 +101,26 @@ def test_a_stale_2017_source_contractor_never_gets_a_cold_note(live):
     assert fo.stop_reason(db, t.email, t, human=True) is None                  # the operator's own answer still goes
 
 
-# -- 4. the 1102 4th Ave JV agreement at all three tiers ---------------------------------------------------------------------
+# -- 4. the 14 Example Ave JV agreement at all three tiers ---------------------------------------------------------------------
 def _held_text(row: FirmOutbox) -> str:
     path = Path("/tmp") / f"jv-tier-{row.id}.pdf"
     path.write_bytes(base64.b64decode(row.attachments_json[0]["b64"]))
     return " ".join(" ".join((p.extract_text() or "") for p in PdfReader(str(path)).pages).split())
 
 
-def test_the_1102_jv_agreement_is_exact_and_complete_at_every_tier(live, rules):
+def test_the_example_jv_agreement_is_exact_and_complete_at_every_tier(live, rules):
     db = live
     _world(db)
-    ld = _our_offer(db)                                           # contract price $475,900
+    ld = _our_offer(db)                                           # contract price $470,000
     dl.set_partner_fees(db, ld.id, default=20_000, locked={"will@early.example": 10_000, "tie@break.example": 25_000})
     targets = {}
-    for email, name in (("will@early.example", "Will Scott"), ("new@builder.example", "Nora Builder"),
+    for email, name in (("will@early.example", "Wes Sample"), ("new@builder.example", "Nora Builder"),
                         ("tie@break.example", "Tia Breaker")):
         targets[email] = fo.upsert_target(db, kind="flipper", stream="s1", email=email, name=name,
                                           data={"nda_signed": 1, "pitched_leads": [ld.id]})
     db.commit()
-    want = {"will@early.example": ("$485,900", "$10,000"), "new@builder.example": ("$495,900", "$20,000"),
-            "tie@break.example": ("$500,900", "$25,000")}
+    want = {"will@early.example": ("$480,000", "$10,000"), "new@builder.example": ("$490,000", "$20,000"),
+            "tie@break.example": ("$495,000", "$25,000")}
     for email, t in targets.items():
         mail = SimpleNamespace(message_id=f"<w-{t.id}@p>", subject="Re: deals", from_email=email,
                                text="I'd like to walk it Thursday.", in_reply_to=None, references=[], received=SAT)
@@ -131,7 +131,7 @@ def test_the_1102_jv_agreement_is_exact_and_complete_at_every_tier(live, rules):
         row = db.query(FirmOutbox).filter(FirmOutbox.key == f"jvdoc:<w-{t.id}@p>").one()
         text = _held_text(row)
         others = {p for e, (p, _f) in want.items() if e != email}
-        assert price in text and fee in text and "$475,900" in text, (email, text[:400])
+        assert price in text and fee in text and "$470,000" in text, (email, text[:400])
         assert not any(o in text for o in others), email
         assert price in row.body
         for bad in ("None", "TODO", "undefined", "{", "}", "%s", "$0 ", "$nan"):
@@ -148,6 +148,6 @@ def test_the_principal_signs_with_the_full_name(monkeypatch):
     monkeypatch.setitem(op, "name", "Jordan Operator")
     monkeypatch.setitem(op, "company_name", "Garden State Home Buyers LLC")
     assert contracts.principal_name() == "Jordan Operator"                      # a different company: the person
-    text = contracts.build_partner_buyout_agreement("1102 4th Ave, Asbury Park", "Monmouth", "NJ", "Will Scott", None,
-                                                    475900, 10000, 485900)
+    text = contracts.build_partner_buyout_agreement("14 Example Ave, Asbury Park", "Monmouth", "NJ", "Wes Sample", None,
+                                                    470000, 10000, 480000)
     assert "Jordan Operator" in str(text.blocks)

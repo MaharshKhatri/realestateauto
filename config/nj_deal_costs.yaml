@@ -91,7 +91,7 @@ double_close:
 
 negotiation:
   polite_close_at_ask: true          # firm at the ask, or our ceiling already in writing: the short polite close, no number
-  # 2026-11-17 (1534 Asbury Ave "Not interested ... wish you the best in your home search"; 13 N 6th Ave "Please call
+  # 2026-11-17 (27 Demo Ave "Not interested ... wish you the best in your home search"; 9 N Example Ave "Please call
   # other agents with nonsense"): a hard pass gets no reply at all, the lead goes DEAD and human-only
   hard_pass: true
   # 2026-11-17 (operator): an ask-first / below-the-75%-floor house whose agent asked our number gets an informal
@@ -235,5 +235,12 @@ states:
     resale_from_profile: true
     end_buyer:
       default_effective_tax_rate: 0.009   # assumption (Indiana caps homestead taxes at 1% of assessed value)
+    alpha_default: 0.70
+    assignable: true
+  NC:
+    name: North Carolina
+    resale_from_profile: true             # 5.7% = 5% commission + 0.5% closing + 0.2% excise tax (the seller pays it: G.S. 105-228.30)
+    end_buyer:
+      default_effective_tax_rate: 0.009   # assumption, NOT sourced (no NC property-tax figure was retrieved)
     alpha_default: 0.70
     assignable: true

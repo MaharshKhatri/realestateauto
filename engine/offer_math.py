@@ -79,13 +79,22 @@ def fees() -> tuple[float, float]:
     return min_fee, max(float(f.get("target_fee", 10000)), min_fee)
 
 
-# Partner buyout fee tiers (operator 2026-11-18, Prompt 4 item 4.2): the co-principal JV release a partner pays at
-# closing scales with the deal's pre-fee projected net profit P_gross (the end buyer's profit at our contract price).
-# This is the fee a PARTNER sees in a memo / teaser; the seller-side offer math (`fees()`: buyer max - target fee) is
-# unchanged. One $5,000 step down (never under $10,000) while the buyer's net ROI at the fee would be under 18%.
-def buyout_fee(p_gross: float, roi_at: Any = None, *, locked: float | None = None, min_roi: float = 0.18) -> float:
+# Partner buyout fee tiers (operator 2026-11-18, Prompt 4 item 4.2; waterfall revised 2026-11-19): the co-principal JV
+# release a partner pays at closing scales with the deal's pre-fee projected net profit P_gross (the end buyer's profit at our
+# contract price). This is the fee a PARTNER sees in a memo / teaser; the seller-side offer math (`fees()`: buyer max - target
+# fee) is unchanged. One $5,000 step down (never under $5,000) while the end buyer would miss 18% ROI or, when the ARV is
+# known, the ARV-scaled profit floor (state_rules.profit_floor: $20K / $25K / $35K / $45K).
+MIN_BUYOUT_FEE = 5_000
+
+
+def buyout_fee(p_gross: float, roi_at: Any = None, *, locked: float | None = None, min_roi: float = 0.18,
+               arv: float | None = None) -> float:
     """The partner buyout fee: `locked` when one was already quoted, else the P_gross tier ($10K under $90K, $15K to
-    $130K, $20K to $175K, $25K above), stepped down $5K at a time (min $10K) while `roi_at(fee)` < `min_roi`."""
+    $130K, $20K to $175K, $25K above), stepped down $5K at a time (min $5K) while the buyer at that fee misses the gate.
+
+    `roi_at(fee)` returns the end buyer's ROI as a number, or an object with `.roi` and `.profit` (a
+    `quant_pricing.BuyerEconomics`). The gate is ROI >= `min_roi`, and, when `arv` is given and `roi_at` also returns the
+    profit, profit >= `state_rules.profit_floor(arv)` (the ARV-scaled floor). Passing a bare ROI skips the profit half."""
     if locked:
         return float(locked)
     if p_gross < 90_000:
@@ -96,7 +105,20 @@ def buyout_fee(p_gross: float, roi_at: Any = None, *, locked: float | None = Non
         fee = 20_000
     else:
         fee = 25_000
-    while roi_at is not None and fee > 10_000 and float(roi_at(fee)) < min_roi:
+    pfloor: float | None = None
+    if arv is not None:
+        from engine import state_rules
+        pfloor = state_rules.profit_floor(arv)
+
+    def clears(f: float) -> bool:
+        got = roi_at(f)
+        roi = float(getattr(got, "roi", got))
+        if roi < min_roi:
+            return False
+        profit = getattr(got, "profit", None)
+        return not (pfloor is not None and profit is not None and float(profit) < pfloor)
+
+    while roi_at is not None and fee > MIN_BUYOUT_FEE and not clears(fee):
         fee -= 5_000
     return float(fee)
 
@@ -106,8 +128,8 @@ STRETCH_FEE = 25_000        # the top tier: the most a partner is ever quoted
 
 def stretch_fee(default_fee: float, at: Any, *, cap: float = STRETCH_FEE, min_roi: float = 0.15,
                 min_profit: float = 45_000) -> float:
-    """The "stretch" quote for a deal competing buyers are bidding up (operator 2026-11-18: 1102 4th Ave $495,900 default,
-    $500,900 stretch; 1708 Heck Ave $412,400 / $422,400): the highest fee in $5,000 steps above `default_fee`, up to `cap`,
+    """The "stretch" quote for a deal competing buyers are bidding up (operator 2026-11-18: a default price and a higher
+    stretch price quoted to competing buyers): the highest fee in $5,000 steps above `default_fee`, up to `cap`,
     at which the end buyer still clears `min_roi` and `min_profit`. `at(fee)` returns (roi, profit). The default fee
     when no higher step passes: a stretch never breaks the buyer's floor."""
     best = float(default_fee)
@@ -235,7 +257,7 @@ def certainty_issues(lead: Any, session: Any = None, today: date | None = None) 
         out.append("the after-repair value is above every comparable sale")
     text = listing_text(session, lead)
     if age_restricted(lead, session, text):
-        # 2026-11-18, 17 Greensprings Dr (Four Seasons at Lakewood): a 55+ community sells to a narrower buyer pool;
+        # 2026-11-18, 17 Fixture Dr (Four Seasons at Lakewood): a 55+ community sells to a narrower buyer pool;
         # ordinary single-family comps overstate it, so no final number until it is priced off 55+ sales
         out.append("age-restricted (55+) community: the comps must be 55+ sales")
     distress = bool(text and DISTRESS.search(text))
@@ -300,6 +322,29 @@ def _ai_flag_issues(session: Any, lead: Any) -> list[str]:
     return [AI_FLAG_WORDS[f] for f in AI_FLAG_WORDS if f in flags]
 
 
+CASH_BUYER_ONLY = "cash_buyer_only"
+
+
+def cash_flags(prop: Any) -> list[str]:
+    """The property's lower-cased risk flags (`Property.raw_json["risk_flags"]`, written by engine/lead_seed.py); the one
+    this module honors is `cash_buyer_only` (the scout ingester's PASS_CASH_SPEC tier)."""
+    raw = getattr(prop, "raw_json", None)
+    flags = (raw or {}).get("risk_flags") if isinstance(raw, dict) else None
+    return [str(f).strip().lower() for f in (flags if isinstance(flags, (list, tuple, set)) else ())]
+
+
+def operator_max_offer(prop: Any) -> float | None:
+    """The contract price the operator's scout verified for this property (`Property.raw_json["operator_max_offer"]`, written
+    by engine/lead_seed.py), or None. A hard ceiling: `firm_offer` never states an offer or a final above it, and the
+    negotiator reads it from here. Never negative, never non-finite."""
+    raw = getattr(prop, "raw_json", None)
+    try:
+        v = float((raw or {}).get("operator_max_offer") or 0) if isinstance(raw, dict) else 0.0
+    except (TypeError, ValueError):
+        return None
+    return v if (math.isfinite(v) and v > 0) else None
+
+
 def firm_offer(lead: Any, session: Any = None, *, today: date | None = None,
                check_certainty: bool = True) -> FirmOffer:
     from engine.underwriter import asking_price, known_debt
@@ -309,6 +354,10 @@ def firm_offer(lead: Any, session: Any = None, *, today: date | None = None,
     ok_state, why_state = state_rules.check_state(property_state(p))      # 2026-11-19: IL / OK / SC never get a number
     if not ok_state:
         return FirmOffer("skip", reasons=[why_state])
+    if CASH_BUYER_ONLY in cash_flags(p):
+        # 2026-11-19 cash-spec tier: the evidence is thin (few comps / no sqft), so the deal is for cash buyers only and the
+        # desk never states a number to a listing agent on it. The operator handles it by hand.
+        return FirmOffer("skip", reasons=["cash-buyer-only spec deal: the desk states no number (human only)"])
     v = p.current_valuation
     if v is None or not v.arv_estimate:
         return FirmOffer("skip", reasons=["not underwritten"])
@@ -336,6 +385,11 @@ def firm_offer(lead: Any, session: Any = None, *, today: date | None = None,
         final = min(final, _floor100(ask))
         offer = min(offer, _floor100(0.90 * ask))
     offer = min(offer, final)
+    cap = operator_max_offer(p)
+    if cap:
+        # the scout's verified contract price is a hard ceiling (audit 2026-11-19: the desk opened and accepted above it)
+        final = min(final, _floor100(cap))
+        offer = min(offer, final)
     reasons: list[str] = []
     floor = a.get("frfpa_floor") if a.get("frfpa_applies") else None
     if floor:
@@ -491,7 +545,7 @@ def note_price(session: Any, lead: Any, mode: str, *, today: date | None = None,
     return price
 
 
-# -- the 75% floor (operator 2026-11-14: 216 Handy St got a $350,400 first number on a far higher ask) ---------------
+# -- the 75% floor (operator 2026-11-14: 38 Demo St got a $340,000 first number on a far higher ask) ---------------
 _DISTRESS_WORDS = re.compile(r"\b(?:motivated|must sell|estate sale|bring (?:all )?offers|short sale|bank owned|reo|"
                              r"foreclosure|auction|relocat\w*|divorce|probate)\b", re.I)
 _DISTRESS_SIGNALS = {"SHERIFF_SALE", "LIS_PENDENS", "ESTATE_OWNER", "TAX_DELINQUENT", "TAX_SALE_CERT", "VACANT"}

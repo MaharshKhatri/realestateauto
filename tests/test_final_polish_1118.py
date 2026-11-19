@@ -24,15 +24,15 @@ NOW = datetime(2026, 11, 18, 14, 45)
 def test_an_email_handle_display_name_greets_by_the_stored_first_name(db):
     lead = listed(db)
     card = lead.contacts[0]
-    card.name, card.email = "Stacy Stefani", "stacystefanirealtor@gmail.com"
+    card.name, card.email = "Pat Example", "patexamplerealtor@gmail.com"
     db.flush()
-    who = gm.writer_contact(lead, "stacystefanirealtor@gmail.com", "Stacystefanirealtor", card=card, text="")
-    assert f"Hi {hc.first_name(who.name)}," == "Hi Stacy,"
+    who = gm.writer_contact(lead, "patexamplerealtor@gmail.com", "Patexamplerealtor", card=card, text="")
+    assert f"Hi {hc.first_name(who.name)}," == "Hi Pat,"
 
 
 @pytest.mark.parametrize("name, email, handle", [
-    ("Stacystefanirealtor", "stacystefanirealtor@gmail.com", True), ("Sellswithjane", "x@y.com", True),
-    ("Kathy", "kathy.sample@broker.com", False), ("Stacy Stefani", "stacystefanirealtor@gmail.com", False),
+    ("Patexamplerealtor", "patexamplerealtor@gmail.com", True), ("Sellswithjane", "x@y.com", True),
+    ("Kathy", "kathy.sample@broker.com", False), ("Pat Example", "patexamplerealtor@gmail.com", False),
 ])
 def test_handle_like(name, email, handle):
     assert hc.handle_like(name, email) is handle
@@ -41,18 +41,18 @@ def test_handle_like(name, email, handle):
 # -- 2.3 ------------------------------------------------------------------------------------------------------------
 def test_a_pof_ask_on_an_offer_on_the_table_never_asks_for_facts(db, operator):  # noqa: F811
     lead = listed(db)
-    lead.offer_amount = 475900
+    lead.offer_amount = 470000
     db.flush()
     an = rn.analyze(db, lead, "Please send proof of funds. Ty", now=NOW)
     assert "square footage" not in an.reply_text and "put a number in writing" not in an.reply_text
-    assert "$475,900 cash offer stands" in an.reply_text and an.headline.startswith("PROOF OF FUNDS FOR THE OFFER")
+    assert "$470,000 cash offer stands" in an.reply_text and an.headline.startswith("PROOF OF FUNDS FOR THE OFFER")
 
 
 # -- 2.4 ------------------------------------------------------------------------------------------------------------
 def test_a_note_blast_about_a_tabled_deal_is_refused(db, monkeypatch):
     monkeypatch.setitem(settings(), "partner_auto", {**settings()["partner_auto"], "economics_gate": True})
     lead = listed(db)
-    dl.mark_tabled(db, lead, seller_floor=810000, reason="seller floor")
+    dl.mark_tabled(db, lead, seller_floor=800000, reason="seller floor")
     db.flush()
     spec = {"county": "Essex", "subject": "As-is single-family", "buyer_body": "Hi.", "lead_id": lead.id}
     with pytest.raises(ValueError, match="tabled"):

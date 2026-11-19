@@ -682,7 +682,7 @@ def test_every_call_event_carries_the_script_and_the_background(db, monkeypatch)
 
 
 def test_an_uncertain_ask_first_script_says_yes_to_nothing(db, monkeypatch):
-    """2026-11-05: 139 Aycrigg's reply event said "at or under $682,100 it can work" while its call-sheet row said
+    """2026-11-05: 19 Dummy's reply event said "at or under $682,100 it can work" while its call-sheet row said
     "agree to nothing (the living area isn't on record)". The script follows the sheet: write the number down."""
     from db.models import Interaction
     from engine import offer_math
@@ -750,7 +750,7 @@ def test_after_the_written_offer_the_script_asks_about_it_instead_of_promising_o
     from db.models import Interaction
     from engine import preflight
     lead, agent = agent_lead(db)
-    lead.offer_amount = 350400
+    lead.offer_amount = 340000
     call = datetime(2026, 11, 4, 11, 45)
     db.add(Interaction(lead_id=lead.id, contact_id=agent.id, channel="call", outcome="NO_ANSWER",
                        occurred_at=datetime(2026, 11, 3, 17, 36), next_followup_at=call))
@@ -759,7 +759,7 @@ def test_after_the_written_offer_the_script_asks_about_it_instead_of_promising_o
     monkeypatch.setattr(preflight, "check", lambda lead, today=None: preflight.Preflight(status="GO"))
     [d] = gs.followup_events(db, lead, datetime(2026, 11, 3, 18, 0))
     text = d.body["description"]
-    assert d.body["summary"].startswith("📞 Try Pat Agent again") and "Did you get my offer at $350,400?" in text
+    assert d.body["summary"].startswith("📞 Try Pat Agent again") and "Did you get my offer at $340,000?" in text
     assert "I'll send it in writing today" not in text
 
 

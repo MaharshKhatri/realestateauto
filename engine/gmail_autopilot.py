@@ -306,6 +306,8 @@ def parse_message(raw: bytes, uid: int, uidvalidity: int = 0) -> Mail:
         from engine import cold_guard
         mail.block_code = cold_guard.block_code(flat[:20000])
         mail.block_strong = cold_guard.google_own_block(flat[:20000])
+        if mail.block_strong and not mail.block_code:
+            mail.block_code = cold_guard.google_block_code(flat[:20000])   # Google's own wording with no spam word next to the code
         mail.soft_bounce = soft_bounce(flat)
         if delay_only(flat, mail.subject):
             # "Delivery incomplete ... Gmail will retry for 47 more hours" (2026-11-11: two of these were counted as
@@ -721,7 +723,7 @@ def auto_touch2_block(session: Session, lead: Lead, analysis: Any, method: str |
         return f"they already gave a number on this house ({hc.money(before)}): your call"
     sent_offer = float(lead.offer_amount or 0)
     if sent_offer:
-        # Touch 2 is the FIRST written offer. 2026-11-09, 1708 Heck Ave: three offers had gone out and the agent's
+        # Touch 2 is the FIRST written offer. 2026-11-09, 63 Fixture Ave: three offers had gone out and the agent's
         # concern about a viewing was answered by the desk re-sending its opening e-mail word for word.
         return f"an offer is already out on this house ({hc.money(sent_offer)}): their answer needs a look"
     fact = getattr(analysis, "kind", "") == "fact_check"
@@ -791,7 +793,7 @@ def auto_touch2_block(session: Session, lead: Lead, analysis: Any, method: str |
 
 def parked_reason(session: Session, lead: Lead, row: InboundReply, an: Any) -> str | None:
     """A plain no after our ceiling / best and final already went out in writing: nothing new to say, so the thread
-    is parked with no reply (2026-11-14: "Not interested" on 1534 Asbury Ave got the same $511,800 ceiling e-mail and
+    is parked with no reply (2026-11-14: "Not interested" on 27 Demo Ave got the same $515,000 ceiling e-mail and
     PDF it had received two days earlier)."""
     intents = set(an.parsed.intents)
     if getattr(an, "kind", "") == "counter_inquiry":
@@ -903,14 +905,14 @@ def _same_person(roster: str, signed: str) -> bool:
 def writer_contact(lead: Lead, from_email: str | None, from_name: str | None,
                    card: Contact | None = None, text: str | None = None) -> Contact | None:
     """Who the answer greets: the person who wrote. Their own contact on the lead when we have it; else, for a teammate
-    writing from an address we don't have (2026-11-10: Tonya answered for Vincent on 26 Plains Gap Road and the reply
+    writing from an address we don't have (2026-11-10: Tonya answered for Vincent on 26 Demo Road and the reply
     opened "Hi Vincent"), an unsaved copy of the card's agent carrying the sender's display name; else the card's agent.
     The copy is never added to the session: the reply row and the follow-ups stay on the card's agent."""
     addr = (from_email or "").strip().lower()
     known = next((c for c in lead.contacts if c.email and c.email.strip().lower() == addr), None) if addr else None
     signed = signed_name(text)
     if hc.handle_like(from_name, from_email):
-        from_name = ""                     # 2.2: "Stacystefanirealtor" is her address, not her name (stored: Stacy)
+        from_name = ""                     # 2.2: "Patexamplerealtor" is her address, not her name (stored: Pat)
     if signed and hc.handle_like(signed, from_email):
         signed = ""
     if known is not None:
@@ -948,11 +950,14 @@ def _charge_pool_mailbox(session: Session, mail: Mail, now: datetime | None) -> 
         from engine import sender_pool
         if not sender_pool.pool_active():
             return
-        keys = list(mail.bounced_ids) or ([*mail.bounced_addresses, *mail.delayed_addresses] if mail.block_code
+        # a mailbox is tripped only by Google's OWN block wording (the same test as the account-wide pause in `handle`): a
+        # recipient's "5.7.1 ... spam / reputation" filter is that recipient's policy, not the mailbox's reputation
+        code = mail.block_code if mail.block_strong else None
+        keys = list(mail.bounced_ids) or ([*mail.bounced_addresses, *mail.delayed_addresses] if code
                                           else list(mail.bounced_addresses))
         hard = not mail.soft_bounce and not mail.delayed_addresses          # a delay notice is never a hard bounce
         for key in dict.fromkeys(keys):
-            sender_pool.record_bounce(session, key, hard=hard, block_code=mail.block_code, now=now)
+            sender_pool.record_bounce(session, key, hard=hard, block_code=code, now=now)
     except Exception as exc:                    # noqa: BLE001 - the bounce is already handled; the pool is telemetry
         log.warning("sender pool: could not record a bounce: %s", type(exc).__name__)
 
@@ -1064,7 +1069,7 @@ def handle(session: Session, mail: Mail, known: Known, now: datetime | None = No
     row.analysis_json = _analysis_json(an)
     row.price = reply_price(an)
     if "HARD_PASS" in an.parsed.intents:
-        # 2026-11-17 (1534 Asbury Ave: "Not interested ... wish you the best in your home search" got the ceiling e-mail
+        # 2026-11-17 (27 Demo Ave: "Not interested ... wish you the best in your home search" got the ceiling e-mail
         # and PDF again): no reply, ever; rn.record marked the lead DEAD and human-only. Anything else still waiting on
         # the lead is closed too, so no queued Touch 2 or draft goes out behind it.
         row.status, row.resolved_at = "dismissed", when
@@ -1074,7 +1079,7 @@ def handle(session: Session, mail: Mail, known: Known, now: datetime | None = No
         session.flush()
         return row
     if "ACK_WAIT" in an.parsed.intents:
-        # ack_wait_quietly (2026-11-15, Joy at 77 Wagner Pl: "I'll send you a response on Monday" had drafted an answer
+        # ack_wait_quietly (2026-11-15, Joy at 31 Fixture Pl: "I'll send you a response on Monday" had drafted an answer
         # asking for a number): no e-mail, on any deal; the promised day is kept and the follow-up is the next business
         # morning after it (rn.record set it on the lead); the ✅ calendar event lists it then if nothing came
         row.status, row.resolved_at = "dismissed", when
@@ -1363,16 +1368,27 @@ def _send_auto(rid: int, *, now: datetime | None, smtp_factory: Any) -> bool:
     with session_scope() as s:
         row = s.get(InboundReply, rid)
         lead = s.get(Lead, row.lead_id)
-        ao.record_sent(s, lead, packet, "email_smtp", now, message_id=mid, engaged=True)
-        if "CALL_ME" in (row.intents_json or []):
-            from engine import reply_negotiator as rn2
-            lead.next_followup_at = rn2._call_slot(now)          # they asked for a call: it goes on the calendar
-        row.status, row.sent_message_id, row.price = "auto_sent", mid, packet.anchor
-        row.analysis_json = {**(row.analysis_json or {}), "sent": {"anchor": packet.anchor, "best": packet.best,
-                                                                   "subject": packet.subject}}
-        row.resolved_at = now_eastern(now)
-        row.note = (f"offer sent in their thread: {hc.money(packet.anchor)} / {hc.money(packet.best)} with the "
-                    "1-page written offer; follow-up in 48 hours")
+        lid, cid = lead.id, packet.agent_contact_id
+
+        def _record() -> None:
+            ao.record_sent(s, lead, packet, "email_smtp", now, message_id=mid, engaged=True)
+            if "CALL_ME" in (row.intents_json or []):
+                from engine import reply_negotiator as rn2
+                lead.next_followup_at = rn2._call_slot(now)          # they asked for a call: it goes on the calendar
+            row.status, row.sent_message_id, row.price = "auto_sent", mid, packet.anchor
+            row.analysis_json = {**(row.analysis_json or {}), "sent": {"anchor": packet.anchor, "best": packet.best,
+                                                                       "subject": packet.subject}}
+            row.resolved_at = now_eastern(now)
+            row.note = (f"offer sent in their thread: {hc.money(packet.anchor)} / {hc.money(packet.best)} with the "
+                        "1-page written offer; follow-up in 48 hours")
+
+        def _minimal() -> None:
+            ao.minimal_send_record(s, lead_id=lid, contact_id=cid, message_id=mid, subject=packet.subject,
+                                   kind=packet.kind, engaged=True, now=now)
+            row.status, row.sent_message_id, row.resolved_at = "auto_sent", mid, now_eastern(now)   # never sent twice
+            row.note = "offer sent in their thread (record saved in minimal form)"
+
+        ao.persist_sent(s, _record, _minimal)        # the e-mail is out: its record is committed, never rolled back
     return True
 
 
@@ -1401,15 +1417,26 @@ def _send_fact_check(rid: int, an: Any, *, now: datetime | None, smtp_factory: A
             failed = None
             when = now_eastern(now)
             follow = an.followup_at or ao.followup_time(now)
-            s.add(Interaction(lead_id=lead.id, contact_id=agent.id if agent else None, channel="email_smtp",
-                              outcome="AGENT_FOLLOWUP_SENT", notes=f"{packet.subject} (asked for the facts, no price)",
-                              next_followup_at=follow, email_message_id=mid, occurred_at=when,
-                              debrief_json={"packet": {"kind": "fact_check"}, "engaged": True}))
-            lead.last_contact_at, lead.next_followup_at = when, follow
-            ask = {"condo": "what same-size units sold for and the HOA", "units": "the rent roll",
-                   "basics": "beds, baths, sqft and condition"}.get((an.numbers or {}).get("fact_check") or "basics")
-            row.status, row.sent_message_id, row.resolved_at = "auto_sent", mid, when
-            row.note = f"answered in their thread and asked for {ask or 'the facts'} (no price yet)"
+            lid, cid = lead.id, (agent.id if agent else None)
+
+            def _record() -> None:
+                s.add(Interaction(lead_id=lid, contact_id=cid, channel="email_smtp",
+                                  outcome="AGENT_FOLLOWUP_SENT", notes=f"{packet.subject} (asked for the facts, no price)",
+                                  next_followup_at=follow, email_message_id=mid, occurred_at=when,
+                                  debrief_json={"packet": {"kind": "fact_check"}, "engaged": True}))
+                lead.last_contact_at, lead.next_followup_at = when, follow
+                ask = {"condo": "what same-size units sold for and the HOA", "units": "the rent roll",
+                       "basics": "beds, baths, sqft and condition"}.get((an.numbers or {}).get("fact_check") or "basics")
+                row.status, row.sent_message_id, row.resolved_at = "auto_sent", mid, when
+                row.note = f"answered in their thread and asked for {ask or 'the facts'} (no price yet)"
+
+            def _minimal() -> None:
+                ao.minimal_send_record(s, lead_id=lid, contact_id=cid, message_id=mid, subject=packet.subject,
+                                       kind="followup", engaged=True, now=now)
+                row.status, row.sent_message_id, row.resolved_at = "auto_sent", mid, when
+                row.note = "answered in their thread (record saved in minimal form)"
+
+            ao.persist_sent(s, _record, _minimal)
     if failed is not None:
         if getattr(failed, "fatal", False):
             raise failed
@@ -1478,26 +1505,42 @@ def approve(session: Session, reply_id: int, *, subject: str | None = None, body
     except (RuntimeError, OSError, smtplib.SMTPException) as exc:
         raise ApprovalError(f"Gmail didn't send it: {exc}") from exc
     when = now_eastern(now)
-    if kind == "offer":
-        ao.record_sent(session, lead, packet, "email_smtp", now, message_id=mid, engaged=True)
-        follow = an.get("followup_at")
-        try:
-            later = datetime.fromisoformat(follow) if follow else None
-        except ValueError:
-            later = None
-        if later and lead.next_followup_at and later > lead.next_followup_at:
-            lead.next_followup_at = later    # a RED hold drips in 14 days, not 48 hours
-    else:
-        follow_at = ao.followup_time(now)
-        session.add(Interaction(lead_id=lead.id, contact_id=agent.id if agent else None, channel="email_smtp",
-                                outcome="AGENT_FOLLOWUP_SENT", notes=packet.subject, next_followup_at=follow_at,
-                                email_message_id=mid, debrief_json={"packet": {"kind": "reply"}, "engaged": True},
-                                occurred_at=when))
-        lead.last_contact_at, lead.next_followup_at = when, follow_at
-    row.status, row.sent_message_id, row.resolved_at = "approved", mid, when
-    row.note = (f"sent in their thread{f' at {hc.money(loi_price)}' if loi_price else ''}"
-                + (" with the written offer attached" if files.get("pdf") else ""))
-    session.flush()
+    lid, cid = lead.id, (agent.id if agent else None)
+    note = (f"sent in their thread{f' at {hc.money(loi_price)}' if loi_price else ''}"
+            + (" with the written offer attached" if files.get("pdf") else ""))
+
+    def _close_row() -> None:
+        row.status, row.sent_message_id, row.resolved_at, row.note = "approved", mid, when, note
+
+    def _record() -> None:
+        if kind == "offer":
+            ao.record_sent(session, lead, packet, "email_smtp", now, message_id=mid, engaged=True)
+            follow = an.get("followup_at")
+            try:
+                later = datetime.fromisoformat(follow) if follow else None
+            except ValueError:
+                later = None
+            if later and lead.next_followup_at and later > lead.next_followup_at:
+                lead.next_followup_at = later    # a RED hold drips in 14 days, not 48 hours
+        else:
+            follow_at = ao.followup_time(now)
+            session.add(Interaction(lead_id=lid, contact_id=cid, channel="email_smtp",
+                                    outcome="AGENT_FOLLOWUP_SENT", notes=packet.subject, next_followup_at=follow_at,
+                                    email_message_id=mid, debrief_json={"packet": {"kind": "reply"}, "engaged": True},
+                                    occurred_at=when))
+            lead.last_contact_at, lead.next_followup_at = when, follow_at
+        _close_row()
+        session.flush()
+
+    def _minimal() -> None:
+        ao.minimal_send_record(session, lead_id=lid, contact_id=cid, message_id=mid, subject=packet.subject,
+                               kind=kind, engaged=True, now=now)
+        _close_row()                          # the reply is answered: it must never be sent a second time
+        session.flush()
+
+    # 2026-11-19 audit: committed here, not by the caller's scope at exit, so an error after the send (the batch loop, an
+    # API handler, a later step) cannot roll the record back and let a retry answer the agent twice
+    ao.persist_sent(session, _record, _minimal)
     return {"id": row.id, "lead_id": lead.id, "sent": True, "to": packet.agent_email, "price": loi_price,
             "loi_attached": bool(files.get("pdf")), "warnings": warnings}
 
@@ -1647,7 +1690,7 @@ def close_open_replies(session: Session, lead_id: int, note: str) -> int:
         w = rn.wait_promise(strip_quoted(row.body_text or ""), _naive_et(row.received_at)) if row.body_text else None
         lead = session.get(Lead, lead_id) if w is not None else None
         if w is not None and lead is not None:
-            # a promise to answer later ("I'll send you a response on Monday", 2026-11-15 Joy at 77 Wagner Pl): the
+            # a promise to answer later ("I'll send you a response on Monday", 2026-11-15 Joy at 31 Fixture Pl): the
             # follow-up morning is kept, so the ✅ calendar event lists it if nothing comes
             from types import SimpleNamespace
             remember_wait(session, lead, row, SimpleNamespace(followup_at=w.followup))
@@ -1883,6 +1926,21 @@ def unanswered_today(session: Session, day: Any) -> set[int]:
 last_pick_stats: dict[str, int] = {}    # the last pick_cards(): deck size and locked cards (drip_skip detail)
 
 
+def card_locked(session: Session, card: dict[str, Any]) -> bool:
+    """A card nothing automatic may send: its deal is human-only / warm / dead, or its agent's ADDRESS is held by the
+    operator on any deal (`deal_locks.locked(email=)`: 2026-11-19 audit, an address locked on one house still got
+    automated openers about the agent's other listings). Works on a deck card or a pick item."""
+    from engine import deal_locks as dl
+    lead_id = card.get("lead_id")
+    agent = card.get("agent")                                  # a deck card: a dict; a pick item: the agent's name
+    addr = str(card.get("email") or (agent.get("email") if isinstance(agent, dict) else "") or "").strip().lower()
+    if not lead_id and not addr:
+        return False
+    if dl.human_only(session, lead_id=lead_id, email=addr or None):
+        return True
+    return bool(lead_id) and bool(dl.dead_reason(session, lead_id))
+
+
 def _skip_code(reason: str) -> str:
     """A skip reason as a short code for the public run log (no street, agent or number)."""
     r = (reason or "").lower()
@@ -1918,9 +1976,9 @@ def pick_cards(session: Session, limit: int, now: datetime | None = None) -> tup
     last_pick_stats = {"deck": len(deck["cards"]), "locked": 0}
     refused_today = tp.skipped_leads(session, now)        # cards the drip refused today (they must not head every run)
     for c in deck["cards"]:
-        if c.get("lead_id") and (dl.human_only(session, lead_id=c["lead_id"]) or dl.dead_reason(session, c["lead_id"])):
+        if card_locked(session, c):
             last_pick_stats["locked"] += 1
-            continue                               # human-only / dead deal: nothing automatic to this agent
+            continue                               # human-only (the deal OR the agent's address) / dead: nothing automatic
         why = auto_sendable(c)
         addr = str((c.get("agent") or {}).get("email") or "").strip().lower()
         item = {"lead_id": c["lead_id"], "address": c["address"], "kind": c["kind"], "touch": c["touch"],
@@ -2000,6 +2058,11 @@ def run_daily_outbound_autopilot(limit: int | None = None, *, now: datetime | No
         campaign.current = item["address"]
         try:
             with session_scope() as s:
+                if card_locked(s, item):
+                    # picked before the lock was set (a drip's cached picks, a batch that waited between e-mails): checked
+                    # again at send time, the same gate pick_cards applies (2026-11-19 audit)
+                    raise autopilot.AutopilotError("human-only: the deal or the agent's address was locked after this "
+                                                   "card was picked; nothing automatic goes out")
                 r = autopilot.send(s, item["lead_id"], "smtp", now=now, smtp_factory=smtp_factory)
             campaign.sent += 1
             campaign.log.append({**item, "status": "sent", "stage": r.get("stage"),
@@ -2522,7 +2585,8 @@ def _drip_picks(session: Session, limit: int, now: datetime | None) -> tuple[lis
     hit = _PICKS.get("v")
     if hit and hit["day"] == key and _t.monotonic() - hit["at"] < ttl and hit["limit"] >= limit:
         gone = tp.skipped_leads(session, None) | _contacted_since(session, hit["stamp"])
-        left = [c for c in hit["picked"] if c["lead_id"] not in gone]
+        # a card picked before a lock was set (a note locked the deal or the address meanwhile) is checked again now
+        left = [c for c in hit["picked"] if c["lead_id"] not in gone and not card_locked(session, c)]
         if any(c["kind"] not in ("followup", "touch2") for c in left):
             return left[:limit], hit["skipped"]
     picked, skipped = pick_cards(session, limit, now)
@@ -2593,7 +2657,7 @@ def send_custom_reply(session: Session, lead_id: int, text: str, *, subject: str
         elif price and not re.search(r"assign", body, re.I):
             # a priced reply written in the chat carries the same investor / may-assign line as the first offer's
             # Offer Summary (CFA: nothing hidden; the attached LOI says it too)
-            foot.insert(0, hc.investor_disclosure(op["company"] or op["name"]))
+            foot.insert(0, hc.investor_disclosure(op["company"] or op["name"], hc.lead_state_of(session, lead_id)))
         if price and hc.net_to_seller_on() and not _says_net_to_seller(body):
             foot.insert(0, hc.net_to_seller_line())
         body += gap + "\n".join(sig) + "\n\n" + "\n".join(foot)
@@ -2620,16 +2684,27 @@ def send_custom_reply(session: Session, lead_id: int, text: str, *, subject: str
                          in_reply_to=(thread or {}).get("message_id"), references=(thread or {}).get("references"))
     except (RuntimeError, OSError, smtplib.SMTPException) as exc:
         raise ApprovalError(f"Gmail didn't send it: {exc}") from exc
-    if price:
-        ao.record_sent(session, lead, packet, "email_smtp", now, message_id=mid, engaged=True)
-    else:
-        when = now_eastern(now)
-        session.add(Interaction(lead_id=lead.id, contact_id=agent.id, channel="email_smtp", outcome="AGENT_FOLLOWUP_SENT",
-                                notes=subj, next_followup_at=ao.followup_time(now), email_message_id=mid,
-                                debrief_json={"packet": {"kind": "reply"}, "engaged": True}, occurred_at=when))
-        lead.last_contact_at, lead.next_followup_at = when, ao.followup_time(now)
-    resolve_open_replies(session, lead.id, "answered with your own words (/reply)")
-    session.commit()          # the e-mail is out: its record must survive a later failure in the same note item
+    lid, cid = lead.id, agent.id
+
+    def _record() -> None:
+        if price:
+            ao.record_sent(session, lead, packet, "email_smtp", now, message_id=mid, engaged=True)
+        else:
+            when = now_eastern(now)
+            session.add(Interaction(lead_id=lid, contact_id=cid, channel="email_smtp", outcome="AGENT_FOLLOWUP_SENT",
+                                    notes=subj, next_followup_at=ao.followup_time(now), email_message_id=mid,
+                                    debrief_json={"packet": {"kind": "reply"}, "engaged": True}, occurred_at=when))
+            lead.last_contact_at, lead.next_followup_at = when, ao.followup_time(now)
+        resolve_open_replies(session, lid, "answered with your own words (/reply)")
+
+    def _minimal() -> None:
+        ao.minimal_send_record(session, lead_id=lid, contact_id=cid, message_id=mid, subject=subj,
+                               kind=packet.kind, engaged=True, now=now)
+        resolve_open_replies(session, lid, "answered with your own words (/reply)")
+
+    # The e-mail is out: its full record is written in one savepoint and committed, so a failure in the record (or a later
+    # failure in the same note item) never erases that it went (a minimal record keeps at least the Message-ID).
+    ao.persist_sent(session, _record, _minimal)
     return {"lead_id": lead.id, "to": to, "subject": subj, "threaded": bool(thread), "price": price,
             "loi_attached": bool(files.get("pdf")), "warnings": warnings}
 

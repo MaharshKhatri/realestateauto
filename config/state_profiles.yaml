@@ -25,20 +25,42 @@
 #   loi_disclosure_verify     true = the required disclosure could not be stated with confidence: engine/state_rules.
 #                             check_disclosure refuses every offer / LOI / contract document (contract_gate, contracts.require_state)
 #                             until a state attorney supplies the text and this flag is cleared. Scouting and pricing continue.
+#   outreach_cleared          a state attorney has cleared automatic outreach / marketing for this state. Default false for every
+#                             state except NJ and NY (the original markets); scripts/ingest_scout_batch never lets a deal in an
+#                             uncleared state go automatic (every out-of-state deal is human_only regardless) and says so in its note.
+#   market_contract_only      marketing is limited to the contract / equitable interest, never the property itself (NC)
 #   hold_months               end-buyer hold (acquisition to resale) used for carry; the NJ default is 6, NY 7
 
 version: 2026-11-19
 
-# verify_deal floors (the operator's numbers, 2026-11-19): the end buyer must clear 18% ROI and $45,000 profit, the
-# operator keeps a spread (offer - contract price = the fee) of at least $20,000, and an ARV above 1.6 x the ask needs
-# 3+ comps (the pre-flight HOLD rule).
+# verify_deal floors (the operator's numbers, revised 2026-11-19 for the descending fee waterfall):
+#   min_roi        the end buyer must clear 18% ROI at the contract price + our fee
+#   fee_ladder     the fees we try, highest first; verify_deal keeps the HIGHEST one at which the end buyer still clears
+#                  min_roi AND the ARV-scaled profit floor below, down to min_spread. A fee stated on the deal is the
+#                  CEILING of the ladder (never exceeded). Nothing clears even min_spread = reject (fee_below_floor).
+#   min_spread     the lowest fee we take ($5,000; scripts/ingest_scout_batch --min-spread can raise it)
+#   profit_tiers   the end buyer's profit floor by ARV: below $200K $20,000, below $300K $25,000, below $500K $35,000,
+#                  $500K and up $45,000 (each tier is "ARV below `arv_below`"; the last has no ceiling). This is the
+#                  screening floor of the scout ingester and engine/offer_math.buyout_fee. It is NOT the live NJ pricing
+#                  floor: engine/quant_pricing.py keeps its own $45,000 / 15% buyer_max floors (config/nj_deal_costs.yaml).
+#   arv_to_ask_max an ARV above this multiple of the ask needs `min_comps` comps (the pre-flight HOLD rule)
+#   thin_comps     fewer comps than this (or no sqft) = thin evidence: a deal that clears every floor is PASS_CASH_SPEC
+#                  (human only, cash buyers only, never auto-offered)
+#   thin_arv_as_cash_spec  true (default): an ARV above arv_to_ask_max x the ask on fewer than min_comps comps is thin evidence,
+#                  so a deal that clears every floor is PASS_CASH_SPEC instead of a reject; false restores the old hard reject
 deal_floors:
   min_roi: 0.18
-  min_profit: 45000
-  min_spread: 20000
-  default_fee: 20000
+  min_spread: 5000
+  fee_ladder: [25000, 20000, 15000, 10000, 5000]
+  profit_tiers:
+    - {arv_below: 200000, min_profit: 20000}
+    - {arv_below: 300000, min_profit: 25000}
+    - {arv_below: 500000, min_profit: 35000}
+    - {arv_below: null, min_profit: 45000}
   arv_to_ask_max: 1.6
   min_comps: 3
+  thin_comps: 3
+  thin_arv_as_cash_spec: true
 
 states:
   NJ:
@@ -51,6 +73,7 @@ states:
     assignable: true              # disclosed; A4278 (2026, pending) would require a license
     double_close_default: false
     blocked_regulatory: false
+    outreach_cleared: true        # the original markets (CLAUDE.md)
     live: true
     hold_months: 6
     compliance_notes:
@@ -73,6 +96,7 @@ states:
     assignable: true              # no NY wholesaling statute; the attorney-drafted contract must allow assignment
     double_close_default: false
     blocked_regulatory: false
+    outreach_cleared: true        # the original markets (CLAUDE.md)
     live: true
     hold_months: 7
     compliance_notes:
@@ -226,6 +250,36 @@ states:
       - "Resale 6.0% (operator) vs ~5.5% implied with no transfer tax; kept at 6.0%."
     sources:
       - https://flatratewholesale.pages.dev/compliance/indiana
+
+  NC:
+    name: North Carolina
+    close_days: [14, 21]          # state_costs.json says a typical cash close is about 18 days (the matrix's 14-21 is UNVERIFIED)
+    attorney_review: false        # attorney-closing state: no statutory attorney-review period
+    review_days: 0
+    resale_cost_pct: 0.057        # 5% commission + 0.5% seller closing + 0.2% excise tax (the seller pays it)
+    contract_type: "North Carolina offer to purchase and contract (NC Bar Association / NC REALTORS Form 2A1 family); closing conducted by a North Carolina attorney"
+    assignable: true              # enforceable as contract law; marketing the PROPERTY (not the contract) is the licensing risk
+    double_close_default: false
+    blocked_regulatory: false
+    live: true
+    hold_months: 6
+    market_contract_only: true    # never market the house itself: only the contract interest (G.S. 93A-2 brokerage risk, UNVERIFIED)
+    outreach_cleared: false       # no NC attorney has cleared automatic outreach: every NC deal is human_only
+    compliance_notes:
+      - "Excise tax (the NC deed stamp tax) is $1 per $500 (0.2%) of the price, paid by the seller (G.S. 105-228.30); modelled as a seller cost on the resale. A local 1% land transfer tax in Camden, Chowan, Currituck, Dare, Pasquotank, Perquimans and Washington counties is noted, NOT modelled."
+      - "Attorney closings: a North Carolina attorney conducts the closing; there is no statutory attorney-review period (attorney_review false). The buyer pays the owner's title policy by custom (UNVERIFIED)."
+      - "No wholesaling statute: H797 (2025, Residential Property Wholesaling Protection) passed the House 2025-04-30 and sat in Senate Rules with no later action; it is not law as of the 2026-11-19 check. It would make wholesaling broker activity and add a 30-day cancellation right. Watch for it being revived."
+      - "Market the contract only, never the property: marketing the house itself as if owned is the licensing risk (G.S. 93A-2). Disclose investor / assignment status (market_contract_only)."
+    verify:
+      - "UNVERIFIED: the NC Real Estate Commission's position that marketing the property is unlicensed brokerage under G.S. 93A-2 rests on a practitioner blog; get North Carolina counsel before any outreach (outreach_cleared stays false)."
+      - "UNVERIFIED: a typical cash close takes about 18 days (state_costs.json; the compliance matrix says 14-21)."
+      - "UNVERIFIED: the buyer pays the owner's title policy (Old Republic Title customs ebook, 07/2023)."
+      - "The default effective property-tax rate (0.9%) is an assumption; confirm by county before pricing a real NC deal."
+    sources:
+      - https://www.ncleg.gov/EnactedLegislation/Statutes/HTML/BySection/Chapter_105/GS_105-228.30.html
+      - https://www.ncleg.gov/BillLookUp/2025/H797
+      - https://lrs.sog.unc.edu/billsum/H-797-2025-2026
+      - https://perquimanscountync.gov/land-transfer-tax
 
   # ---- anti-wholesaling states (the engine never scouts, prices, pitches or accepts a deal here) --------------------
   IL:

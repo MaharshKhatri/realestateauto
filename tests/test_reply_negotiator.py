@@ -134,7 +134,7 @@ def test_far_apart_counter_names_no_number(db, operator):
 
 
 def test_full_price_is_their_number(db, operator):
-    """2026-11-05: Edison answered "what would the seller need to net?" with "Full price" on 114 Sheridan Ave, and the desk
+    """2026-11-05: Edison answered "what would the seller need to net?" with "Full price" on 114 Example Ave, and the desk
     read it as a question. "Full price" is their number: the ask, stated plainly."""
     from engine import agent_outreach as ao
     lead = listed(db)
@@ -147,7 +147,7 @@ def test_full_price_is_their_number(db, operator):
 
 
 def test_at_least_asking_is_their_number(db, operator):
-    """2026-11-09: Suzanne answered "what would the seller need to net?" on 8 Japril Dr with "They would want at least asking
+    """2026-11-09: Suzanne answered "what would the seller need to net?" on 8 Specimen Dr with "They would want at least asking
     $375,000", and the desk found no number (the list price quoted back was dropped). "At least asking" is the ask."""
     from engine import agent_outreach as ao
     lead = listed(db)
@@ -161,12 +161,12 @@ def test_at_least_asking_is_their_number(db, operator):
 
 
 def test_near_asking_is_their_number_approximately(db, operator):
-    """2026-11-07: Nicole answered "what would the seller need to net?" on 5 Fitch Rd with "It is near asking price", and
+    """2026-11-07: Nicole answered "what would the seller need to net?" on 5 Demo Rd with "It is near asking price", and
     the desk drafted "answer them, then ask for a number" again. Their number is about the ask, never stated plainly."""
     from engine import agent_outreach as ao
     lead = listed(db)
     ask = float(ao.listing_gap(lead)["list_price"])
-    a = rn.analyze(db, lead, "It is near asking price\n\nNicole Curtis\nREALTOR\u00ae", now=datetime(2026, 10, 20, 9, 0))
+    a = rn.analyze(db, lead, "It is near asking price\n\nNicole Sample\nREALTOR\u00ae", now=datetime(2026, 10, 20, 9, 0))
     assert a.parsed.counter_amount == ask and not a.parsed.counter_explicit and "COUNTER" in a.parsed.intents
     assert a.headline and "ANSWER THEM" not in a.headline
     for no in ("Offers are nowhere near asking", "Is it near asking price?", "We're not close to asking", "close to accepting"):
@@ -176,7 +176,7 @@ def test_near_asking_is_their_number_approximately(db, operator):
 
 
 def test_their_number_above_an_unsure_final_gets_facts_not_a_ceiling(db, operator, monkeypatch):
-    """2026-11-05: "Full price" on 114 Sheridan Ave was drafted as "hold at $499K" while the call sheet said agree to
+    """2026-11-05: "Full price" on 114 Example Ave was drafted as "hold at $499K" while the call sheet said agree to
     nothing (no living area on record). With our own number unsure, nothing goes in writing: ask for the fact."""
     from core.config import settings
     from engine import offer_math
@@ -379,7 +379,7 @@ def test_sold_as_is_is_the_condition_not_a_sale():
 
 
 def test_just_started_review_is_under_contract():
-    # 2026-11-06, 2360 Colonial Dr: "Just started review" answers our "or already in attorney review?"
+    # 2026-11-06, 23 Demo Dr: "Just started review" answers our "or already in attorney review?"
     assert rn.parse_reply("Just started review\n\nTom Minkina\nKeller Williams Realty").intents == {"UNDER_CONTRACT"}
     assert "UNDER_CONTRACT" in rn.parse_reply("Currently in review").intents
     # ...but our offer being reviewed by the seller is not a contract
@@ -388,7 +388,7 @@ def test_just_started_review_is_under_contract():
 
 
 def test_nothing_the_seller_would_consider_is_a_no():
-    # 2026-11-06, 73 Terrace Ave (typo kept, line break mid-sentence)
+    # 2026-11-06, 73 Dummy Ave (typo kept, line break mid-sentence)
     text = ("Called you, but no answer.\n\nI am in no position to speak on the seller's behalf regarding their\n"
             "flexibility on price. You're welcome to make an offer like any other buyer.\nBased on this conversation, "
             "I anticipate it not being anyhting the seller\nwould consider.")
@@ -398,7 +398,7 @@ def test_nothing_the_seller_would_consider_is_a_no():
 
 
 def test_back_on_the_market_is_available_not_under_contract():
-    # 2026-11-06, 36 Curtis Ave: the desk congratulated the agent on a contract that had fallen through a month ago
+    # 2026-11-06, 37 Specimen Ave: the desk congratulated the agent on a contract that had fallen through a month ago
     for text in ("I was under contract a little over a month ago, but it's back on the market.\n\nNecker Jean",
                  "I said it's back on the market. It WAS under contract."):
         intents = rn.parse_reply(text).intents
@@ -408,7 +408,7 @@ def test_back_on_the_market_is_available_not_under_contract():
 
 
 def test_escrow_too_low_is_a_deposit_point_not_a_no():
-    # 2026-11-11, 1102 4th Ave: read as a REJECT and answered "my ceiling is $X ... if the seller's thinking changes"
+    # 2026-11-11, 14 Example Ave: read as a REJECT and answered "my ceiling is $X ... if the seller's thinking changes"
     text = ("Good morning. We are currently working with the tenant to vacate the home.\nWe may need a later closing date. "
             "TBD. Also, the escrow amount is too low.\nIf you are interested in negotiating these 2 items, we can move on "
             "to\nnegotiating the price. Please let me know.")
@@ -419,7 +419,7 @@ def test_escrow_too_low_is_a_deposit_point_not_a_no():
 
 
 def test_signed_offer_finishing_attorney_review_is_under_contract():
-    # 2026-11-10, 787-789 Clinton Ave: read as an unclassified question
+    # 2026-11-10, 90-92 Demo Ave: read as an unclassified question
     text = ("Hello, How are you. Right now we have a signed offer. The owner is working on items on his end so that we "
             "can complete attorney review.")
     intents = rn.parse_reply(text).intents
@@ -428,7 +428,7 @@ def test_signed_offer_finishing_attorney_review_is_under_contract():
 
 
 def test_a_number_youre_looking_to_come_in_at_asks_for_our_offer():
-    # 2026-11-10, 54 N 4th St: the agent asked for our backup number and the reply sat as an unclassified question
+    # 2026-11-10, 56 N Mock St: the agent asked for our backup number and the reply sat as an unclassified question
     text = ("Ok I understand but I can't reach out to you if I don't know a number you're looking to come in at. "
             "When you do know please let me know")
     assert "AVAILABLE" in rn.parse_reply(text).intents
@@ -436,8 +436,8 @@ def test_a_number_youre_looking_to_come_in_at_asks_for_our_offer():
 
 
 def test_back_on_the_market_alone_is_available():
-    # 2026-11-10, 263 Stiles St: no contract word at all, so the reply sat as an unclassified question
-    text = ("Hi Maharsh,\n\nThanks for checking in. The property at 263 Stiles St is currently back on\nthe market. "
+    # 2026-11-10, 64 Specimen St: no contract word at all, so the reply sat as an unclassified question
+    text = ("Hi Maharsh,\n\nThanks for checking in. The property at 64 Specimen St is currently back on\nthe market. "
             "Last buyer fell thru\n\nBest,")
     assert rn.parse_reply(text).intents == {"AVAILABLE"}
     assert rn.parse_reply("Our buyer fell through last week").intents == {"AVAILABLE"}
@@ -448,7 +448,7 @@ def test_back_on_the_market_alone_is_available():
 
 
 def test_multiple_offers_get_no_written_number_until_ours_is_firm(db, operator, monkeypatch):
-    """2026-11-06, 4 Richard Ter: "We do have a few offers" was drafted as a written best and final ($372,600) on a house
+    """2026-11-06, 4 Placeholder Ter: "We do have a few offers" was drafted as a written best and final ($370,000) on a house
     with no living area on record and an ask-first reach. Facts (or the seller's number) first, never a guess in writing."""
     from core.config import settings
     from engine import offer_math
@@ -476,7 +476,7 @@ def test_multiple_offers_get_no_written_number_until_ours_is_firm(db, operator, 
 
 
 def test_available_typos_still_read_as_available():
-    # 2026-11-06, 492 Booth Ct: "It is still aviilable" waited as an open question
+    # 2026-11-06, 49 Mock Ct: "It is still aviilable" waited as an open question
     for text in ("It is still aviilable\n\nBeverly Lyons", "Yes it's availble", "still avaliable"):
         assert "AVAILABLE" in rn.parse_reply(text).intents, text
     assert "AVAILABLE" not in rn.parse_reply("That is avoidable").intents
@@ -485,7 +485,7 @@ def test_available_typos_still_read_as_available():
 
 def test_a_call_request_is_answered_in_writing_by_itself(db, operator):
     """2026-11-09 (the operator: "do not leave leads stalled waiting for me to make phone calls"): Bren's "Please call
-    me to discuss" and Stacy's voicemail note sat for four days with no draft. Now they get a written answer the desk
+    me to discuss" and Pat's voicemail note sat for four days with no draft. Now they get a written answer the desk
     sends by itself; an agent who won't negotiate by e-mail is asked for a call window instead."""
     from engine import gmail_autopilot as gm
     lead = listed(db)
@@ -498,7 +498,7 @@ def test_a_call_request_is_answered_in_writing_by_itself(db, operator):
 
 
 def test_value_opinion_is_not_a_counter_and_hypothetical_contract_is_not_a_contract():
-    # 2026-11-09, 1708 Heck Ave: the agent disputed our fixed-up value ("more like $645,000 vs $670,000") and said the
+    # 2026-11-09, 63 Fixture Ave: the agent disputed our fixed-up value ("more like $645,000 vs $670,000") and said the
     # seller can't "take her house off the market by going into contract if" it won't close smoothly
     text = ("I don't agree with the amount you believe the property will be worth once you've fixed it up.  I believe "
             "it would be more like $645,000 give or take vs $670,000.  Also, the comparable listings you noted aren't "
@@ -516,7 +516,7 @@ def test_value_opinion_is_not_a_counter_and_hypothetical_contract_is_not_a_contr
 
 
 def test_tenants_out_before_closing_is_not_a_tenant_risk():
-    # 2026-11-09, 1102 4th Ave: "Tenants will be out before closing" = delivered vacant (no $9K tenant buffer)
+    # 2026-11-09, 14 Example Ave: "Tenants will be out before closing" = delivered vacant (no $9K tenant buffer)
     p = rn.parse_reply("I don't know his bottom line. It has a newer furnace and water heater. Tenants will be out "
                        "before closing")
     assert "TENANTS" not in p.intents
@@ -524,7 +524,7 @@ def test_tenants_out_before_closing_is_not_a_tenant_risk():
 
 
 def test_available_about_credits_is_not_the_house_being_available():
-    # 2026-11-09, 1708 Heck Ave: "the sale is completely as is with no repairs or credits available for the buyer"
+    # 2026-11-09, 63 Fixture Ave: "the sale is completely as is with no repairs or credits available for the buyer"
     p = rn.parse_reply("I spoke with the Seller's attorney and he advised that you or a partner will need to see the "
                        "house in person. Also the sale is completely as is with no repairs or credits available for "
                        "the buyer. Let me know your thoughts.")
@@ -535,9 +535,9 @@ def test_available_about_credits_is_not_the_house_being_available():
 
 
 def test_another_listings_price_is_not_their_number():
-    """2026-11-10, 901-11 Sherman Ave: "Still Available ..., I have another one 9 Castleton Ave Franklin Twp $509,000"
-    had read as a $509,000 counter on this house."""
-    p = rn.parse_reply("Hi,\n\nIt is [STATUS].Still Available 1 Test St, I have another one 9\nSample AveFranklin Twp $509,000.")
+    """2026-11-10, 910-912 Example Ave: "Still Available ..., I have another one 9 Placeholder Ave Franklin Twp $500,000"
+    had read as a $500,000 counter on this house."""
+    p = rn.parse_reply("Hi,\n\nIt is [STATUS].Still Available 1 Test St, I have another one 9\nSample AveFranklin Twp $500,000.")
     assert p.intents == {"AVAILABLE"} and p.counter_amount is None
     q = rn.parse_reply("Seller wants 450. I also have another one at 12 Oak St for 399k.")
     assert q.counter_amount == 450000
@@ -546,7 +546,7 @@ def test_another_listings_price_is_not_their_number():
 
 
 def test_under_contract_answer_claims_a_number_only_when_one_was_sent(db, operator):
-    """2026-11-10, 219 W 1st St: "my number is still good" went to an agent who never got a number from us."""
+    """2026-11-10, 29 W Example St: "my number is still good" went to an agent who never got a number from us."""
     lead = listed(db)
     a = rn.analyze(db, lead, "Sellers just accepted an offer.")
     assert "number is still good" not in a.reply_text and "offer in writing the same day" in a.reply_text
@@ -556,7 +556,7 @@ def test_under_contract_answer_claims_a_number_only_when_one_was_sent(db, operat
 
 
 def test_offer_of_other_listings_is_taken_up(db, operator):
-    """2026-11-11, 158 W 8th St: "This probably wont work then. Price is firm. but might have some other things for you"
+    """2026-11-11, 58 W Example St: "This probably wont work then. Price is firm. but might have some other things for you"
     got only "mind if I check back in about 30 days?". An agent offering more houses gets a yes, send them."""
     text = "This probably wont work then. Price is firm. but might have some other things for you"
     assert "OTHER_LISTINGS" in rn.parse_reply(text).intents
@@ -573,14 +573,14 @@ def test_offer_of_other_listings_is_taken_up(db, operator):
 
 
 def test_talk_to_you_soon_is_a_yes_to_our_check_in():
-    """2026-11-11, 2507 Columbia Ave: "Sure. Talk to you soon." after our "mind if I check back in about 30 days?" sat
+    """2026-11-11, 25 Specimen Blvd Ave: "Sure. Talk to you soon." after our "mind if I check back in about 30 days?" sat
     waiting as a question."""
     assert rn.is_checkin_ok("Sure. Talk to you soon.") and rn.is_checkin_ok("Talk soon!")
     assert not rn.is_checkin_ok("Talk to you about the price soon?") and not rn.is_checkin_ok("Sure, they want 290")
 
 
 def test_passed_on_your_offer_is_forwarding_not_a_no(db, operator):
-    """2026-11-12, 1534 Asbury Ave: "I did pass on your offer. Prior to responding my client requests proof of funds."
+    """2026-11-12, 27 Demo Ave: "I did pass on your offer. Prior to responding my client requests proof of funds."
     read as REJECT (the bare "pass") and the desk answered "my ceiling is $X" instead of the proof-of-funds answer."""
     text = "I did pass on your offer. Prior to responding my client requests proof of funds."
     p = rn.parse_reply(text)
@@ -595,7 +595,7 @@ def test_passed_on_your_offer_is_forwarding_not_a_no(db, operator):
 
 
 def test_accepted_the_offer_next_to_under_contract_is_another_buyers_offer():
-    """2026-11-13, 86-88 N 8th St: "THEY ACCEPTED $481,600: LOCK UP NOW" was another buyer's accepted offer."""
+    """2026-11-13, 86-88 N Demo St: "THEY ACCEPTED $481,600: LOCK UP NOW" was another buyer's accepted offer."""
     p = rn.parse_reply("The seller accepted the offer of $481,600 and we are under contract.")
     assert "ACCEPT" not in p.intents and "UNDER_CONTRACT" in p.intents
     assert "ACCEPT" in rn.parse_reply("Seller accepted your offer! We're under contract once you sign.").intents
@@ -603,7 +603,7 @@ def test_accepted_the_offer_next_to_under_contract_is_another_buyers_offer():
 
 
 def test_tenant_occupied_answers_give_two_options(db, operator):
-    """2026-11-14 (1102 4th Ave): a tenant-occupied house gets both structures in writing, vacant at our number or the
+    """2026-11-14 (14 Example Ave): a tenant-occupied house gets both structures in writing, vacant at our number or the
     lease assumed for less; the body stays three sentences and the lint stays clean."""
     lead = listed(db)
     a = rn.analyze(db, lead, "Seller would take 285k. It is tenant occupied, lease through June.",
@@ -628,7 +628,7 @@ def test_the_noes_the_audit_found(text):
 
 
 def test_accepted_with_nothing_of_ours_in_writing_is_never_our_number(db, operator):
-    """2026-11-15, 949 US Hwy: "We're actually in a Rental Lease or the people are gonna be buying them ... it's already
+    """2026-11-15, 75 Example Hwy: "We're actually in a Rental Lease or the people are gonna be buying them ... it's already
     been discussed and accepted" was the agent's deal with a tenant-buyer, not an acceptance of an offer we never sent;
     the desk had headlined "THEY ACCEPTED $370,000: LOCK UP NOW" from the opening offer."""
     text = ("We're actually in a Rental Lease or the people are gonna be buying them and it's the weekend so I haven't "
@@ -645,7 +645,7 @@ def test_accepted_with_nothing_of_ours_in_writing_is_never_our_number(db, operat
 
 
 def test_being_sold_for_this_price_is_the_listing_not_a_sale():
-    """2026-11-16, 373 Route 9: "still available ... it's being sold for this price currently" had read as SOLD."""
+    """2026-11-16, 37 Example Pkwy: "still available ... it's being sold for this price currently" had read as SOLD."""
     text = ("The house is still available\nThe seller has started the process - its being sold for this price currently "
             "when he finishes the subdivision if he doesn't decide to build he will be selling the lots and house will "
             "be torn down and price will reflect the cost for subdivision along with demo.")
@@ -656,7 +656,7 @@ def test_being_sold_for_this_price_is_the_listing_not_a_sale():
 
 
 def test_an_offer_the_seller_turned_down_is_not_their_number():
-    """2026-11-16, 8 Avalon Ln: "She has had two offers under $640,000 that she did not accept" had read as a $640K counter."""
+    """2026-11-16, 81 Mock Ln: "She has had two offers under $640,000 that she did not accept" had read as a $640K counter."""
     text = ("It is really difficult to say what she is willing to accept. If you would share with me your best offer, I "
             "can write it up and present on your behalf. She has had two offers iunder $640,000 that she did not accept.")
     p = rn.parse_reply(text)
@@ -666,7 +666,7 @@ def test_an_offer_the_seller_turned_down_is_not_their_number():
 
 
 def test_get_the_property_sold_is_a_goal_not_a_sale():
-    """2026-11-16, 4105 Route 9 S: "we have had offers, just not enough to get the property sold" was congratulated as
+    """2026-11-16, 41 Example Pkwy S: "we have had offers, just not enough to get the property sold" was congratulated as
     under contract."""
     text = ("Regarding price, we have had offers, just not enough to get the property sold. There isnt a time press. "
             "By chance are you a Realtor?")
@@ -676,7 +676,7 @@ def test_get_the_property_sold_is_a_goal_not_a_sale():
 
 
 def test_not_officially_under_contract_is_still_available():
-    """2026-11-16, 106 Rockland Ln: "The home is not officially under contract yet ... still technically available" was
+    """2026-11-16, 33 Fixture Ln: "The home is not officially under contract yet ... still technically available" was
     congratulated as a contract."""
     text = ("The home is not officially under contract yet. We are currently reviewing offers and negotiating terms, so "
             "it is still technically available.")

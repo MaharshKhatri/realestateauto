@@ -424,7 +424,7 @@ def test_the_tracked_public_files_are_clean_and_the_private_folders_are_ignored(
 
 
 def test_a_fee_ladder_or_a_maximum_offer_in_a_public_file_fails():
-    status, ev = audit.check_public_docs(files={"docs/x.md": "locked $485,900, default $495,900"})
+    status, ev = audit.check_public_docs(files={"docs/x.md": "locked $480,000, default $490,000"})
     assert status == FAIL and "docs/x.md:1 fee ladder" in ev
     status, ev = audit.check_public_docs(files={"config/y.yaml": "# Max seller offer $415,000-$425,000"})
     assert status == FAIL and "config/y.yaml:1 max-offer" in ev

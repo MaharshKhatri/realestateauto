@@ -571,7 +571,7 @@ research_firm:
 
 clone:
   # engine/lead_scoring.py (2026-11-14, the operator's CEO directive): cold listing-agent openers go only to listings
-  # shaped like the deals that said yes (1102 4th Ave: 89% of ask, tenant-occupied 2-family; 1534 Asbury Ave; 1708 Heck
+  # shaped like the deals that said yes (14 Example Ave: 89% of ask, tenant-occupied 2-family; 27 Demo Ave; 63 Fixture
   # Ave: 88%). The price is still offer_math's one firm number; this decides who gets a cold e-mail and in what order.
   enabled: true
   min_offer_ratio: 0.75            # our offer (buyer max - target fee) under 75% of the ask: no cold opener

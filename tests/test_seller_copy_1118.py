@@ -31,8 +31,8 @@ NOW = datetime(2026, 11, 18, 14, 0)
 
 # -- 3.4b / 3.4c ----------------------------------------------------------------------------------------------------
 def test_street_never_keeps_a_trailing_period():
-    assert hc.street("1555 Forge Pond Rd., Brick") == "1555 Forge Pond Rd"
-    assert f"{hc.street('1555 FORGE POND RD.')}." == "1555 Forge Pond Rd."
+    assert hc.street("88 Pond Test Rd., Brick") == "88 Pond Test Rd"
+    assert f"{hc.street('88 POND TEST RD.')}." == "88 Pond Test Rd."
 
 
 @pytest.mark.parametrize("name, want", [
@@ -47,7 +47,8 @@ def test_first_name_reads_team_names_and_never_says_hi_the(name, want):
 def test_the_seller_guard_turns_ranges_into_one_figure_and_drops_assign_wording():
     out = hc.seller_guard("My number is $465,000-$475,000, or $495,700 to $500,700. The buyer is Me and/or assigns; "
                           "I may assign the contract to another investor, with a short assignment rider.")
-    assert "around $470,000" in out and "around $500,000" in out
+    # 2026-11-19 (M-P1-7): a collapsed range never moves the price up: the low end, rounded down to $1,000
+    assert "around $465,000" in out and "around $495,000" in out
     assert "assign" not in out.lower() and "designated purchasing entity" in out
     assert "assign" not in hc.investor_disclosure("Maharsh Khatri").lower()
 
@@ -61,7 +62,7 @@ def test_a_follow_up_builds_a_fresh_signature_without_the_old_details_block(db, 
     for kind, anchor in (("opener", None), ("offer", 300300)):
         pk = ao.AgentPacket(lead_id=lead.id, property_id=lead.property.id, kind=kind, agent_contact_id=1,
                             agent_name="Pat Agent", agent_first="Pat", brokerage=None, agent_email="pat@broker.test",
-                            agent_phone=None, address="1555 Forge Pond Rd., Brick", list_price=380000, dom=90,
+                            agent_phone=None, address="88 Pond Test Rd., Brick", list_price=380000, dom=90,
                             anchor=anchor, best=310000, list_to_mao_75=None, subject="question", email_body=old,
                             sms_text="", mailto=None)
         body = autopilot.followup_packet(lead, pk).email_body
@@ -115,7 +116,7 @@ def test_forwarding_to_the_seller_waits_four_business_days():
 # -- 3.4d / 3.3d ----------------------------------------------------------------------------------------------------
 def test_a_deposit_question_gets_the_buyer_name_address_and_tiered_deposit(db, operator):  # noqa: F811
     lead = listed(db)
-    lead.offer_amount = 475900
+    lead.offer_amount = 470000
     db.flush()
     line = rn.deposit_line(lead)
     assert "Jordan Operator, PO Box 10, Edison, NJ 08817" in line and "$5,000, paid after attorney review" in line
@@ -145,7 +146,7 @@ def test_the_greeting_uses_the_name_they_sign_with(db):
 # -- the tabled lock (0.3) -------------------------------------------------------------------------------------------
 def test_a_tabled_deal_records_the_floor_and_leaves_partner_pitches(db):
     lead = listed(db)
-    dl.mark_tabled(db, lead, seller_floor=810000, reason="seller floor above our reach")
+    dl.mark_tabled(db, lead, seller_floor=800000, reason="seller floor above our reach")
     db.flush()
-    assert dl.tabled(db, lead.id)["seller_floor"] == 810000 and lead.last_counter_amount == 810000
+    assert dl.tabled(db, lead.id)["seller_floor"] == 800000 and lead.last_counter_amount == 800000
     assert fo._closed_deal(db, lead)

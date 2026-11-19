@@ -145,7 +145,7 @@ def lead_rows(session: Session, today: datetime | None = None) -> list[Row]:
         intents = {i for r in reps for i in (r.intents_json or [])}
         latest = set(reps[-1].intents_json or []) if reps else set()
         counter = next((r.counter_amount for r in reversed(reps) if r.counter_amount), None)
-        # "accepted the offer ... under contract" in one reply is another buyer's offer (2026-11-13, 86-88 N 8th St)
+        # "accepted the offer ... under contract" in one reply is another buyer's offer (2026-11-13, 86-88 N Demo St)
         accepted = any(i.outcome == "OFFER_ACCEPTED" for i in acts) or str(lead.status_stage or "") in WON or any(
             "ACCEPT" in (r.intents_json or []) and "UNDER_CONTRACT" not in (r.intents_json or []) for r in reps)
         presenting = any(i.outcome == "AGENT_WILL_PRESENT_LOI" for i in acts) or any(

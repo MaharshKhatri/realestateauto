@@ -131,7 +131,7 @@ def agent_tier_word(word: str | None) -> str | None:
 
 
 def agent_tier(prop: Any) -> tuple[str | None, str | None]:
-    """The condition the listing agent stated for this house (2026-11-15, 18 Ellery Road: "roof is 17 years old in great
+    """The condition the listing agent stated for this house (2026-11-15, 19 Mock Road: "roof is 17 years old in great
     condition, kitchen is a few years old"), saved by a sealed note in `Property.raw_json["agent_condition"]`. It is
     first-hand, so it wins over the listing's words and the age / ownership guesses. (None, None) when nothing is saved."""
     info = (getattr(prop, "raw_json", None) or {}).get(AGENT_KEY) or {}

@@ -159,7 +159,7 @@ def test_launchpad_buyer_texts_and_checkins_use_the_buyer_wording(live, fees):
     ld = _our_offer(db)
     ld.property.raw_json = {**(ld.property.raw_json or {}), "mls_number": "22632788"}
     dl.set_partner_fees(db, ld.id, default=20_000)
-    dl.set_walkthrough(db, ld.id, "Thu 2026-11-19 14:00", "Stacy Stefani", "2026-11-18 16:22")
+    dl.set_walkthrough(db, ld.id, "Thu 2026-11-19 14:00", "Pat Example", "2026-11-18 16:22")
     _buyer(db, "a@x.example", "(732) 555-0111")
     _buyer(db, "c@x.example", "(732) 555-0113", nda_signed=1, pitched_leads=[str(ld.id)])
     from engine import lead_seed
@@ -190,7 +190,7 @@ def _launchpad_setup(db):
 
 
 def _launchpad_rows(db, ld, when, confirmed, now=datetime(2026, 11, 19, 9, 20, tzinfo=ET)):
-    dl.set_walkthrough(db, ld.id, when, "Stacy Stefani", confirmed)
+    dl.set_walkthrough(db, ld.id, when, "Pat Example", confirmed)
     db.commit()
     return [r for r in sl.build_rows(db, now) if r.section == "buyers"]
 
@@ -222,14 +222,14 @@ def test_a_past_walkthrough_is_never_texted_to_a_buyer(live, fees):
 
 
 def test_launchpad_builders_say_nothing_about_a_walkthrough_when_there_is_none():
-    text = sl.build_text("Will", "2-family", "Asbury Park", "Monmouth", 485_900, 60_000, 700_000, "Maharsh")
+    text = sl.build_text("Will", "2-family", "Asbury Park", "Monmouth", 480_000, 60_000, 700_000, "Maharsh")
     assert "walk" not in text.lower() and len(text) <= 480
-    with_walk = sl.build_text("Will", "2-family", "Asbury Park", "Monmouth", 485_900, 60_000, 700_000, "Maharsh",
+    with_walk = sl.build_text("Will", "2-family", "Asbury Park", "Monmouth", 480_000, 60_000, 700_000, "Maharsh",
                               "Thursday at 2:00 PM")
     assert hc.buyer_walk_line("Thursday at 2:00 PM") in with_walk and len(with_walk) <= 480 and "STOP" in with_walk
-    check = sl._checkin("Will", "1102 4th Ave", "Thursday at 2:00 PM", "Maharsh")
+    check = sl._checkin("Will", "14 Example Ave", "Thursday at 2:00 PM", "Maharsh")
     assert hc.buyer_walk_line("Thursday at 2:00 PM") in check and len(check) <= 480
-    assert "walk" not in sl._checkin("Will", "1102 4th Ave", "", "Maharsh").lower()
+    assert "walk" not in sl._checkin("Will", "14 Example Ave", "", "Maharsh").lower()
     for t in (text, with_walk, check):
         assert_virtual(t)
     # a walkthrough time from a CONFIRMED record becomes "<Day> at <time>"; an unconfirmed one is never "confirmed"
@@ -435,8 +435,8 @@ def test_contract_documents_never_say_the_operator_attends(db, tmp_path):
     for t in texts:
         assert_virtual(t)
     from pypdf import PdfReader
-    p = c.generate_partner_buyout_agreement_pdf("1102 4th Ave, Asbury Park", "Monmouth", "NJ", "", None, 475_900, 20_000,
-                                                495_900, out_dir=tmp_path)
+    p = c.generate_partner_buyout_agreement_pdf("14 Example Ave, Asbury Park", "Monmouth", "NJ", "", None, 470_000, 20_000,
+                                                490_000, out_dir=tmp_path)
     jv = " ".join(PdfReader(str(p)).pages[0].extract_text().split())
     assert "walkthrough of the Property (by Funding Principal or its contractor)" in jv
     assert_virtual(jv)

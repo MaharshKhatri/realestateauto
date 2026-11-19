@@ -59,7 +59,7 @@ def test_a_bounced_agent_with_a_phone_becomes_a_call_on_the_calendar(live):
     b["From"], b["To"], b["Subject"] = "Mail Delivery Subsystem <mailer-daemon@googlemail.com>", "jordan@example.test", \
         "Delivery Status Notification (Failure)"
     b["Message-ID"], b["In-Reply-To"] = "<bounce-1@mail.gmail.com>", ours
-    # A 550 comes straight back: its Date can be a second before our logged send time (2026-11-06, 344 Daniele Dr)
+    # A 550 comes straight back: its Date can be a second before our logged send time (2026-11-06, 34 Specimen Dr)
     from email.utils import format_datetime
     b["Date"] = format_datetime(T0 - timedelta(seconds=1))
     b.set_content("Address not found\n\nYour message wasn't delivered to pat@broker.test because the address couldn't "
@@ -71,7 +71,7 @@ def test_a_bounced_agent_with_a_phone_becomes_a_call_on_the_calendar(live):
     agent = db.query(Contact).filter_by(lead_id=lead.id).one()
     assert agent.email is None and agent.phone
     assert db.get(type(lead), lead.id).next_followup_at is not None
-    # The call is labelled as a bounce, not "they asked you to call" (2026-11-06, 344 Daniele Dr)
+    # The call is labelled as a bounce, not "they asked you to call" (2026-11-06, 34 Specimen Dr)
     from engine import gcal_sync as gc
     ev = gc.followup_events(db, db.get(type(lead), lead.id), (T0 + timedelta(minutes=31)).replace(tzinfo=None))
     assert ev, "the bounce's call slot is on the calendar"

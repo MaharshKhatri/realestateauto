@@ -397,7 +397,7 @@ def test_phase6_endpoints_reply_structure_skiptrace_and_first_touch(db, client, 
 
 
 def test_a_later_reply_never_gets_the_opening_touch2_again(db, setup_paths):
-    """2026-11-12, 181 Central Ave: opener, her "available", our max, her "no"; eight days later the follow-up came due and
+    """2026-11-12, 52 Placeholder Ave: opener, her "available", our max, her "no"; eight days later the follow-up came due and
     the morning batch sent "Thanks for getting back to me ... what would the seller need to net?" ("we went thru this")."""
     operator_setup.save(GOOD)
     lead = deal(db)

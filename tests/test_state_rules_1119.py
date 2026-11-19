@@ -34,11 +34,12 @@ EXPECT = {      # code: (close min, close max, attorney review, review days, res
     "PA": (14, 21, False, 0, 0.065, False, False),
     "NJ": (25, 40, True, 3, 0.065, True, False),
     "NY": (30, 45, True, 0, 0.07, True, False),
+    "NC": (14, 21, False, 0, 0.057, True, False),
 }
 
 
 def test_supported_and_blocked_lists_in_order():
-    assert sr.supported_states() == ["NJ", "NY", "PA", "FL", "TX", "GA", "OH", "IN"]
+    assert sr.supported_states() == ["NJ", "NY", "PA", "FL", "TX", "GA", "OH", "IN", "NC"]
     assert sr.blocked_states() == ["IL", "OK", "SC"]
 
 
@@ -109,7 +110,7 @@ def test_zip_mapping_keeps_nj_ny_pa_and_adds_the_rest():
              "18101": "PA", "33101": "FL", "32202": "FL", "34102": "FL", "34990": "FL", "75201": "TX", "77002": "TX",
              "79901": "TX", "73301": "TX", "88510": "TX", "30301": "GA", "31401": "GA", "39901": "GA", "43215": "OH",
              "45202": "OH", "46204": "IN", "47708": "IN", "60601": "IL", "62701": "IL", "73102": "OK", "74103": "OK",
-             "29201": "SC", "29401": "SC"}
+             "29201": "SC", "29401": "SC", "27601": "NC", "28202": "NC", "27006": "NC", "28909": "NC", "27099": "NC"}
     for z, st in cases.items():
         assert sr.state_for_zip(z) == st == cs.state_for_zip(z), z
     for z in ("34001", "00501", "94103", "02101", "", None, "ab123", "07"):
@@ -187,10 +188,11 @@ def test_a_good_deal_is_accepted_with_every_number_present():
 
 def test_buyer_max_is_the_edge_of_the_18_percent_floor():
     bm = sr.verify_deal(BASE).numbers["buyer_max"]
-    at = sr.verify_deal({**BASE, "offer": bm, "max_offer": bm - 20000})
-    assert at.ok and at.numbers["roi_at_offer"] >= 0.18
-    over = sr.verify_deal({**BASE, "offer": bm + 3000, "max_offer": bm - 17000})
-    assert not over.ok and any("ROI" in r for r in over.reasons)
+    # the waterfall's last step is a $5,000 fee: our contract price at buyer_max - $5,000 clears, $4,000 does not
+    at = sr.verify_deal({**BASE, "offer": None, "max_offer": bm - 5000, "fee": 5000})
+    assert at.ok and at.numbers["roi_at_offer"] >= 0.18 and at.numbers["fee_tier"] == 5000
+    over = sr.verify_deal({**BASE, "offer": None, "max_offer": bm - 4000, "fee": 5000})
+    assert not over.ok and any(r.startswith("fee_below_floor") and "ROI" in r for r in over.reasons)
 
 
 def _fake_econ(roi, profit=60000.0):
@@ -203,32 +205,49 @@ def _fake_econ(roi, profit=60000.0):
 def test_roi_17_9_rejects_and_18_0_accepts(monkeypatch):
     monkeypatch.setattr(qp, "buyer_economics", lambda *a, **k: _fake_econ(0.179, profit=60000.0))
     bad = sr.verify_deal(BASE)
-    assert not bad.ok and any("ROI 17.9%" in r for r in bad.reasons)
+    assert not bad.ok and any("fee_below_floor" in r and "17.9% ROI" in r for r in bad.reasons)
     monkeypatch.setattr(qp, "buyer_economics", lambda *a, **k: _fake_econ(0.18))
     good = sr.verify_deal(BASE)
     assert good.ok and good.numbers["roi_at_offer"] == 0.18
 
 
-def test_profit_floor_is_enforced_alongside_roi(monkeypatch):
-    monkeypatch.setattr(qp, "buyer_economics", lambda *a, **k: _fake_econ(0.30, profit=44999.0))
-    v = sr.verify_deal(BASE)
-    assert not v.ok and any("profit" in r for r in v.reasons)
+@pytest.mark.parametrize("arv, floor", [(150000, 20000), (199999, 20000), (200000, 25000), (299999, 25000),
+                                        (300000, 35000), (499999, 35000), (500000, 45000), (900000, 45000)])
+def test_profit_floor_is_scaled_by_arv_and_still_needs_18_percent_roi(monkeypatch, arv, floor):
+    assert sr.profit_floor(arv) == floor
+    deal = {**BASE, "arv": arv, "ask": arv, "rehab": 10000, "max_offer": 60000, "fee": 5000}
+    monkeypatch.setattr(qp, "buyer_economics", lambda *a, **k: _fake_econ(0.30, profit=float(floor) - 1))
+    low = sr.verify_deal(deal)
+    assert not low.ok and any("fee_below_floor" in r and f"{floor:,.0f} profit floor" in r for r in low.reasons)
+    monkeypatch.setattr(qp, "buyer_economics", lambda *a, **k: _fake_econ(0.30, profit=float(floor)))
+    assert sr.verify_deal(deal).ok
+    monkeypatch.setattr(qp, "buyer_economics", lambda *a, **k: _fake_econ(0.179, profit=float(floor) + 50000))
+    assert not sr.verify_deal(deal).ok                                    # profit alone never clears an 18% ROI miss
 
 
-def test_spread_19999_rejects_and_20000_accepts():
-    bad = sr.verify_deal({**BASE, "max_offer": 150000, "offer": 169999, "fee": None})
-    assert not bad.ok and bad.numbers["spread"] == 19999 and any("spread" in r for r in bad.reasons)
-    good = sr.verify_deal({**BASE, "max_offer": 150000, "offer": 170000, "fee": None})
-    assert good.ok and good.numbers["spread"] == 20000
-    low_fee = sr.verify_deal({**BASE, "fee": 19999})
-    assert not low_fee.ok and any("fee" in r for r in low_fee.reasons)
-    # fee defaults to $20,000 when neither it nor both prices are given
+def test_the_profit_tiers_are_read_from_the_yaml(monkeypatch):
+    monkeypatch.setitem(sr._raw(), "deal_floors", {**sr._raw()["deal_floors"], "profit_tiers": [
+        {"arv_below": 100000, "min_profit": 7000}, {"arv_below": None, "min_profit": 9000}]})
+    assert (sr.profit_floor(99999), sr.profit_floor(100000), sr.profit_floor("x")) == (7000, 9000, 9000)
+    monkeypatch.setitem(sr._raw(), "deal_floors", {"profit_tiers": [{"arv_below": 100000, "min_profit": 7000}]})
+    assert sr.profit_floor(400000) == 35000                               # no open-ended top tier: the built-in table
+
+
+def test_the_fee_floor_is_five_thousand_and_a_lower_ceiling_rejects():
+    assert sr.floors()["min_spread"] == 5000 and sr.fee_ladder() == [25000, 20000, 15000, 10000, 5000]
+    bad = sr.verify_deal({**BASE, "max_offer": 150000, "offer": 154999, "fee": None})
+    assert not bad.ok and any(r.startswith("fee_below_floor") and "minimum" in r for r in bad.reasons)
+    good = sr.verify_deal({**BASE, "max_offer": 150000, "offer": 155000, "fee": None})
+    assert good.ok and good.numbers["spread"] == 5000 == good.numbers["fee_tier"]
+    low_fee = sr.verify_deal({**BASE, "fee": 4999})
+    assert not low_fee.ok and any(r.startswith("fee_below_floor") for r in low_fee.reasons)
+    # no fee and no offer: the ladder starts at the top, and the end buyer's room decides the tier
     only_max = {k: v for k, v in BASE.items() if k != "fee"}
     dflt = sr.verify_deal(only_max)
-    assert dflt.ok and dflt.numbers["fee"] == 20000 and dflt.numbers["offer"] == 170000
-    # an all-in offer alone (no contract price): the default fee is the spread
+    assert dflt.ok and dflt.numbers["fee"] == 25000 == dflt.numbers["fee_tier"] and dflt.numbers["offer"] == 175000
+    # an all-in offer alone (no contract price): the buyer's price is fixed, the fee is the stated ceiling
     alone = sr.verify_deal({**{k: v for k, v in BASE.items() if k not in ("max_offer", "fee")}, "offer": 170000})
-    assert alone.ok and alone.numbers["spread"] == 20000
+    assert alone.ok and alone.numbers["spread"] == 25000 and alone.numbers["contract_price"] == 145000
 
 
 @pytest.mark.parametrize("state, zip_code", [("IL", "60601"), ("OK", "73102"), ("SC", "29201"), (None, "60601"),
@@ -264,7 +283,9 @@ def test_input_guards():
     assert sr.verify_deal({**BASE, "flood": None}).ok
 
 
-def test_arv_above_1_6_ask_needs_comps():
+def test_arv_above_1_6_ask_needs_comps(monkeypatch):
+    # with the cash-spec switch off (the pre-2026-11-19 rule) a thin ARV claim is a hard reject
+    monkeypatch.setitem(sr._raw()["deal_floors"], "thin_arv_as_cash_spec", False)
     deal = {**BASE, "ask": 150000, "arv": 320000}
     assert any("1.6" in r for r in sr.verify_deal(deal).reasons)
     assert not any("1.6" in r for r in sr.verify_deal({**deal, "comps": 3}).reasons)
@@ -717,5 +738,7 @@ def test_assignment_stays_open_where_the_profile_allows_it(db, operator):
         gate = contracts.contract_gate(lead, "assignment", None)
         assert gate.allowed, (state, gate.reasons)
         assert contracts.assignment_refusal(state) is None
+    # 2026-11-19: a JV / deal-sheet document that markets a fee is refused where assignment is (PA); the direct-purchase JV
+    # route is generate_partner_buyout_agreement_pdf, which refuses PA itself
     jv = contracts.contract_gate(_lead_in(db, "PA", "19134", "Philadelphia"), "jv", None)
-    assert "never assigned" not in " ".join(jv.reasons)                 # the PA route (JV / direct) is not blocked by this rule
+    assert not jv.allowed and "never assigned" in " ".join(jv.reasons)

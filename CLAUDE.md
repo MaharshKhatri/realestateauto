@@ -768,7 +768,7 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   sorry it sold" is sold). These four flags are auto-send eligible; numbers, risk topics and other questions still
   wait.
 - **Wrong parcel = HOLD** (`preflight.listing_parcel_miles`): when the MLS listing's own coordinates are more than a
-  mile from the parcel it was linked to (2026-11-02: "22 Grand Ave, Iselin" sat on a South River parcel 10.4 miles
+  mile from the parcel it was linked to (2026-11-02: "14 Example Ave, Iselin" sat on a South River parcel 10.4 miles
   away; 25 of 1,410 listings), the card is HOLD, so it is off the deck, never auto-priced, and the negotiator drafts a
   no-price "confirm beds / baths / sqft / condition" note. `stale_listing_distress_agent` no longer links a parcel
   more than `MAX_PARCEL_MILES` (1.0) from the listing (a county-wide fallback hit the same street in another town).
@@ -784,7 +784,7 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     beds / baths / sqft / condition / net). `kind = "fact_check"`, no LOI, logged AGENT_FOLLOWUP_SENT. It goes out by
     itself (`auto_send_fact_check`, default on) under the Touch 2 conditions, and `approve()` never attaches an offer
     LOI to it (before this, approving the wrong-parcel note attached an LOI priced off the other house).
-  - `gmail --approve / --dismiss / --send-offer / --reply` take the street ("108 S Park") as well as the id: unique
+  - `gmail --approve / --dismiss / --send-offer / --reply` take the street ("14 Example") as well as the id: unique
     match only, streets that start with the words first, leads we e-mailed first.
   - `autopilot-daemon --daily-openers N [--openers-at 10:30]` (and `install-daemon` with the same flags) sends the 🚀
     batch once per weekday after that time, inside send hours, under the 25 / 24 h cap; the day is claimed in
@@ -1051,12 +1051,12 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     call-backs got separate 10:00 events;
   - Touch 2 ("Thanks for getting back to me on ...") answers only the agent's FIRST reply: once any e-mail of ours went out
     after it (`agent_outreach.past_touch2`), a later reply's card is never the batch's opening Touch 2 (`autopilot.build_card`
-    returns None; the reply desk / the chat owns it). 2026-11-12, 181 Central Ave: our max, her "no", and eight days later
+    returns None; the reply desk / the chat owns it). 2026-11-12, 14 Example Ave: our max, her "no", and eight days later
     the 10:30 batch sent "what would the seller need to net?" ("Hi we went thru this already");
   - the ask-first note ("what would the seller need to net?") goes out once per lead (`asked_net_before`): an agent who
     answers "please submit an offer in writing" waits for a number or the one fact the number needs (2026-11-05, Tracy);
   - a lead's fact question (beds / baths / sqft, rent roll, unit sales + HOA) goes out once: `asked_facts_before` keeps
-    auto-answers and `auto_approve` from asking it again after the agent answered (2026-11-05, 12 Tasley Court);
+    auto-answers and `auto_approve` from asking it again after the agent answered (2026-11-05, 14 Example Court);
   - a bounced address is remembered (swarm_state `bounced_emails`, `agent_outreach.record_bounce`) and `deliver` refuses
     it from then on, whichever card still carries it (2026-11-04: a 48-hour nudge went to an "inbox full" address that
     had bounced that morning; first-week bounce rate 3.8%, 5 of 130);
@@ -1079,9 +1079,9 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     holds it and `auto_approve` closes it ("answered already"). 2026-11-06: the desk read Jean's 7:37 reply only
     after Claude's 7:51 answer and sent a second, contradicting note at 8:04.
   - "We just arip'd it" (ARIP = attorney review in progress) reads as under contract, and "feel free to show for
-    backup" / "as a backup" as BACKUP (which wins, so the backup offer can go out). 2026-11-06, 5 Linden St.
+    backup" / "as a backup" as BACKUP (which wins, so the backup offer can go out). 2026-11-06, 14 Example St.
     "Are you interested in a tour?" is ASKS_SHOWING (photos / video first), not an open question.
-    "Price is firm. but might have some other things for you" (2026-11-11, 158 W 8th St) is OTHER_LISTINGS: the "not now"
+    "Price is firm. but might have some other things for you" (2026-11-11, 14 Example St) is OTHER_LISTINGS: the "not now"
     / hold answer adds "yes, please send me the others ... the same day" and the actions say to mark the agent VIP; a
     "still available" that also offers other listings waits for a person (not in `AUTO_OK_INTENTS`).
     "Just started review" / "currently in review" is under contract (it answers our opener's "or already in attorney
@@ -1089,44 +1089,44 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     consider" / "won't even consider" is a no. A call slot set by a bounce is titled "📞 Call <agent> about <street>
     (your e-mail bounced)" and its script opens "my e-mail to you bounced", never "they asked you to call".
     "I was under contract a month ago, but it's back on the market" / "it WAS under contract" is available, not under
-    contract (2026-11-06, 36 Curtis Ave: the desk had congratulated the agent); so is a bare "currently back on the market. Last
-    buyer fell thru" (2026-11-10, 263 Stiles St), unless it's conditional ("if it comes back on the market"). "I can't reach out to you
-    if I don't know a number you're looking to come in at" (2026-11-10, 54 N 4th St) asks for our offer, like "what's your number?".
-    "We have a signed offer ... so that we can complete attorney review" (2026-11-10, 787-789 Clinton Ave) is under contract
-    ("send a signed offer" is not). "The escrow amount is too low" (2026-11-11, 1102 4th Ave) is a deposit point, not a
+    contract (2026-11-06, 14 Example Ave: the desk had congratulated the agent); so is a bare "currently back on the market. Last
+    buyer fell thru" (2026-11-10, 14 Example St), unless it's conditional ("if it comes back on the market"). "I can't reach out to you
+    if I don't know a number you're looking to come in at" (2026-11-10, 14 Example St) asks for our offer, like "what's your number?".
+    "We have a signed offer ... so that we can complete attorney review" (2026-11-10, 14 Example Ave) is under contract
+    ("send a signed offer" is not). "The escrow amount is too low" (2026-11-11, 14 Example Ave) is a deposit point, not a
     price no (`_NOT_PRICE_LOW`); it had been answered "my ceiling is $X ... if the seller's thinking changes". "We have a few offers" with nothing of
     ours in writing gets a written best and final only on a firm number: an ask-first house or one with a certainty
-    issue (no living area, old comps) gets "facts first" (the one fact, or the seller's net), no number (4 Richard Ter).
-    "I did pass on your offer. Prior to responding my client requests proof of funds" (2026-11-12, 1534 Asbury Ave) is forwarding, not a no (`reply_negotiator.forwarded_offer`: "pass ... along", "pass it on to", an agent's "I did / have pass(ed) on" next to the seller responding / requesting); the bare "pass" had sent "my ceiling is $X" instead of the proof-of-funds answer. "We'll pass" / "the seller will pass on this one" stay a no.
-    "It is still aviilable" / "availble" (typos) read as available (2026-11-06, 492 Booth Ct had waited as a question).
-    New York's "contracts went out" / "contracts are out" / "out for signature" / "contracts signed" (2026-11-15, 916 Park
+    issue (no living area, old comps) gets "facts first" (the one fact, or the seller's net), no number (14 Example Ter).
+    "I did pass on your offer. Prior to responding my client requests proof of funds" (2026-11-12, 14 Example Ave) is forwarding, not a no (`reply_negotiator.forwarded_offer`: "pass ... along", "pass it on to", an agent's "I did / have pass(ed) on" next to the seller responding / requesting); the bare "pass" had sent "my ceiling is $X" instead of the proof-of-funds answer. "We'll pass" / "the seller will pass on this one" stay a no.
+    "It is still aviilable" / "availble" (typos) read as available (2026-11-06, 14 Example Ct had waited as a question).
+    New York's "contracts went out" / "contracts are out" / "out for signature" / "contracts signed" (2026-11-15, 14 Example
     Ave: the seller's attorney sent the contract for signing) is under contract; "send a contract out" is not.
     "We're in a rental lease or the people are gonna be buying them ... already been discussed and accepted" (2026-11-15,
-    949 US Hwy) is a deal with someone else (under contract), and an "accepted" with no offer of ours in writing
+    14 Example Hwy) is a deal with someone else (under contract), and an "accepted" with no offer of ours in writing
     (`lead.offer_amount` empty) is never an acceptance of our number: the desk had headlined "THEY ACCEPTED $370,000"
     from an opening offer it never sent.
-    "Its being sold for this price currently" (2026-11-16, 373 Route 9: still available, the seller is subdividing) is the
+    "Its being sold for this price currently" (2026-11-16, 14 Example 9: still available, the seller is subdividing) is the
     listing, never SOLD: "being sold" / "be sold" don't count.
-    "She has had two offers under $640,000 that she did not accept" (2026-11-16, 8 Avalon Ln) is an offer the seller turned
+    "She has had two offers under $640,000 that she did not accept" (2026-11-16, 14 Example Ln) is an offer the seller turned
     down, never their number (`_OFFER_BEFORE` + `_TURNED_DOWN_AFTER`).
-    "We have had offers, just not enough to get the property sold" (2026-11-16, 4105 Route 9 S: the desk had congratulated
+    "We have had offers, just not enough to get the property sold" (2026-11-16, 14 Example 9 S: the desk had congratulated
     the agent on a contract) is a goal, never SOLD (`_GOAL_SOLD`: "get / have / want it sold").
-    "The home is not officially under contract yet ... still technically available" (2026-11-16, 106 Rockland Ln) is
+    "The home is not officially under contract yet ... still technically available" (2026-11-16, 14 Example Ln) is
     available: `_negated` also looks past adverbs (officially / yet / technically / currently ...) between the "not" and the words.
     "It is sold as is" is the condition, never SOLD (the desk had congratulated an agent on a contract that
     didn't exist); "the asking price is $549k" / "listing price is 525,000" / "asking is 395, make an offer" is
     the list price quoted back, not the seller's number (`_LIST_BEFORE`), unless "firm" / "net" follows.
-    "It is near asking price" / "close to asking" / "around list price" / "just under asking" (2026-11-07, 5 Fitch Rd, the
+    "It is near asking price" / "close to asking" / "around list price" / "just under asking" (2026-11-07, 14 Example Rd, the
     answer to "what would the seller need to net?") is their number = about the ask, never stated plainly
     (`reply_negotiator.near_ask_asked`; not "nowhere near" / "not close to", never a question).
-    "They would want at least asking $375,000" / "nothing less than asking" / "seller wants asking" (2026-11-09, 8 Japril Dr)
+    "They would want at least asking $375,000" / "nothing less than asking" / "seller wants asking" (2026-11-09, 14 Example Dr)
     is their number = the ask, stated plainly (`_FULL_PRICE`: "at least" / "no less than" before "asking"; bare "asking").
   - A sealed note item's "sqft" / "beds" / "baths" (an agent's e-mail or a call) is saved on the property
     (`sqft_source` "agent") and the house is re-valued live (`cloud_desk.save_facts` → `offer_math.firm_up`): most
     "agree to nothing (the living area isn't on record)" rows wait only on the size. The run log adds
     `facts_saved` / `now_firm` counts. "taxes" (the agent's annual figure) is saved as `Property.annual_taxes`
     (`raw_json["annual_taxes_source"]` "agent") before the re-value. A note item's "condition" (light / medium / heavy, + "condition_facts") is the
-    agent's first-hand condition (2026-11-15, 18 Ellery Road: "roof 17 years old in great condition, kitchen a few
+    agent's first-hand condition (2026-11-15, 14 Example Road: "roof 17 years old in great condition, kitchen a few
     years old"): kept in `Property.raw_json["agent_condition"]` and it wins over the listing's words and the age
     guesses in the live valuation (`rehab.estimate(agent=...)`) and every re-price (`assumptions_json
     ["rehab_from_agent"]`).
@@ -1332,8 +1332,8 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     "<e-mail>", "via": "call"}` (+ `"memo": true` queues the waterfall memo in their thread, `firm_outbox.queue_memo`).
     Then the addresses may go (a warm action for Claude / the operator). The 1-page JV / non-circumvention term sheet
     (flat fee at closing or a profit split) lives in `deals/partners/` (git-ignored).
-  - **Deal locks** (operator 2026-11-14, `engine/deal_locks.py`, after 1534 Asbury Ave's "Not interested ... client not
-    interested in assignment of contract" got the same $511,800 ceiling e-mail and PDF it had received on Nov 12, the
+  - **Deal locks** (operator 2026-11-14, `engine/deal_locks.py`, after 14 Example Ave's "Not interested ... client not
+    interested in assignment of contract" got the same $500,000 ceiling e-mail and PDF it had received on Nov 12, the
     may-assign line included): swarm_state `deal_locks`, set by sealed-note items.
     - `{"human_only": {"street" | "lead" | "email", "no_assignment"}}`: nothing goes to that deal's agent or that address
       by itself (Touch 2, fact checks, `auto_approve`, the outbound batch, queued auto sends, firm-outbox sends other
@@ -1349,7 +1349,7 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     - **Parked, never repeated** (`gmail_autopilot.parked_reason`): a plain no (REJECT, no counter, no contract /
       backup / question / POF) after a written offer at or above the drafted price is dismissed with no reply.
   - **Master fixes** (operator 2026-11-14, after "class / exam" wording, a repeated ceiling, repair-math answers and a
-    $350,400 first number on 216 Handy St; `tests/test_master_fixes.py`):
+    $350,000 first number on 14 Example St; `tests/test_master_fixes.py`):
     - **No personal schedule**: `human_copy.personal_words` ("class", "classes", "exam", "exams"; not "class 4" or
       "first-class") is a hard error at `agent_outreach.deliver` (a lead e-mail becomes needs_approval), in
       `firm_outbox.send_due` (row blocked) and in `answer_reply` (the note errors). The line to use:
@@ -1559,7 +1559,7 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     - a priced reply sent from a sealed note carries "Who's buying: an investor buying as a principal ... may assign
       the contract" when its text doesn't say it (the attached LOI says it too);
     - run log: `sN_waiting` per stream (s1 = agent replies needing approval);
-    - Touch 2 never goes out by itself once an offer is on record (`lead.offer_amount`): 1708 Heck Ave got its opening
+    - Touch 2 never goes out by itself once an offer is on record (`lead.offer_amount`): 14 Example Ave got its opening
       offer e-mail again after three offers, because "no repairs or credits available for the buyer" read as
       "it's available" (the bare pattern had no word boundary: "cred-its available"); "available" after credits /
       repairs / financing / concessions / times is never the house (`reply_negotiator._AVAIL_NOT_HOUSE`);
@@ -1617,7 +1617,7 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     every priced answer and Touch 2 on a house with tenants (the agent said so, or the listing says tenant-occupied /
     states rents) adds "Two options: $A delivered vacant at closing, or $B with the lease(s) in place" (B = A less the
     larger of 6% and $15K, down to $1,000) in the Offer Summary. Vacant is the seller's to deliver (Anti-Eviction Act).
-  - **Reader fixes from the audit**: "accepted the offer ... under contract" is another buyer's offer (86-88 N 8th St);
+  - **Reader fixes from the audit**: "accepted the offer ... under contract" is another buyer's offer (14 Example St);
     "will not work", "not (the) offer he is looking (for)", "not looking for a sale to a flipper", "would not go much
     below" are noes.
   - Tests pin the pre-CEO behavior for the shared fixtures (`conftest._pre_ceo_engine`); the new rules have their own.
@@ -1720,7 +1720,7 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     `agent_outreach.deliver` refuses a cold send; a reply to an agent who wrote back still goes), and the two
     Philadelphia rotation groups are `enabled: false` (no harvest). Pennsylvania volume = the 39 Lehigh Valley + suburb
     ZIPs. Reason: the 4.578% transfer tax and the city's Residential Property Wholesaler License.
-- **ack_wait_quietly** (2026-11-15, Joy at 77 Wagner Pl: "I'll send you a response on Monday" had been drafted an answer
+- **ack_wait_quietly** (2026-11-15, Joy at 14 Example Pl: "I'll send you a response on Monday" had been drafted an answer
   asking for a number): `reply_negotiator.wait_promise` reads a short reply that only promises an answer later ("I'll
   send you a response / get back to you / let you know on Monday", "waiting to hear from the seller", "let me check with
   the seller and I'll get back to you", "my client is traveling so I will do my best to get in touch. Standby."), with no
@@ -1732,8 +1732,8 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   text); a new reply on the lead clears it (`clear_wait`); `overdue_waits` feeds the ✅ calendar event ("<street>: the
   agent promised an answer on Monday and nothing has come. Follow up today"). Rows read before the rule are re-read
   and closed the same way (`refresh_open_replies`), and a row closed from the chat (`close_replies`) that is a promise
-  registers its follow-up too. A bare sign-off ("I will Thank You! Have a great Day!", "Will do", 2026-11-16 949 US Hwy /
-  1102 4th Ave: `reply_negotiator._SIGNOFF`) is the same quiet wait with no day named. `tests/test_wait_and_holds.py`.
+  registers its follow-up too. A bare sign-off ("I will Thank You! Have a great Day!", "Will do", 2026-11-16 14 Example Hwy /
+  14 Example Ave: `reply_negotiator._SIGNOFF`) is the same quiet wait with no day named. `tests/test_wait_and_holds.py`.
 - **Email-first week** (operator 2026-11-15: the cell can't call or text through Nov 22; `outreach.email_only_until`
   "2026-11-22", `human_copy.email_only()` / `busy_line()`): no copy invites a call. A partner's yes gets
   `firm_outbox.NC_ASK_EMAIL` ("Reply \"I agree ...\" and I'll send the exact addresses and numbers right over by email"),
@@ -1750,23 +1750,23 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
      need to net?" went out, a later Touch 2 ("What's your offer?") asks only for the facts the number needs (square
      footage and rent / occupancy, or the certainty check's own fact), packet reason `facts_followup`; it may go by itself
      once (`gmail_autopilot._ask_first_sends` < 2 and no fact question before). The same holds in the negotiator's
-     "several offers" answer (2026-11-16, 4 Richard Ter): after the net question it steps aside with no number
+     "several offers" answer (2026-11-16, 14 Example Ter): after the net question it steps aside with no number
      ("MULTIPLE OFFERS: STEP ASIDE") instead of asking again.
   3. **Price drop = new ask** (`_PRICE_DROP_BEFORE`, `ParsedReply.new_ask`, `apply_price_drop`): "we dropped the price to
      $590k" (even wrapped across lines) is never their number; `record()` writes it on the live listing signal and the
      listing row (only a cut to 50-100% of the old ask) and notes it on the lead; PRICE_DROP is auto-send-eligible.
   4. **Mortgage-payoff floor** (`_PAYOFF_FLOOR`): "can only take $485k with paying off the mtg" / "bottom line" / "needs to
      net" above our reach (final < 92% of it) is a hard seller floor: the two-sentence polite close, not a facts question.
-- **Contract status, once** (2026-11-16, 86 W Clinton Ave: "It's not under contract - contracts are out" got "congratulations
+- **Contract status, once** (2026-11-16, 14 Example Ave: "It's not under contract - contracts are out" got "congratulations
   on getting it under contract" right after the agent corrected us): "not under contract" next to "contracts are out" /
   "out for signature" is BACKUP (sent for signing, nobody signed); and once an earlier agent reply on the lead was read as
   under contract or backup (`_contract_status_discussed`), the negotiator never congratulates again ("Thanks for
   clarifying ... a clean backup"). "I'll keep you posted" is an ack_wait (no e-mail); `clientcare@` is a brokerage inbox. "I will definitely keep you in mind" after our polite close is a thank-you (`rn.is_keep_in_mind`):
-  dismissed with nothing to answer, whatever our last e-mail said. "Sure will! Thank you again" (30 Tamarack St) is a thank-you too. On a live
-  deal, a short "Any time this week" (1708 Heck Ave, `_AVAILABILITY`) is walkthrough logistics like rule 1: "I'll confirm
+  dismissed with nothing to answer, whatever our last e-mail said. "Sure will! Thank you again" (14 Example St) is a thank-you too. On a live
+  deal, a short "Any time this week" (14 Example Ave, `_AVAILABILITY`) is walkthrough logistics like rule 1: "I'll confirm
   a day and time for the walkthrough", no number. "Recent Sold 5 Comps" is comp data, never SOLD, and "listed on the South Jersey MLS for 600k"
-  is the list price (212 N Suffolk Ave, 2026-11-17); "We will forward the email to seller" is a quiet wait (4 Richard Ter).
-- **Rent rolls are never prices** (2026-11-16, 13 N 6th Ave: "the superintendent ... pays $450 per\nmonth" read as "ACCEPT
+  is the list price (14 Example Ave, 2026-11-17); "We will forward the email to seller" is a quiet wait (14 Example Ter).
+- **Rent rolls are never prices** (2026-11-16, 14 Example Ave: "the superintendent ... pays $450 per\nmonth" read as "ACCEPT
   & LOCK UP NOW: $450,000"): the unit / label checks also read across a wrapped line, and an amount after a tenant /
   unit / super / rent word plus "pays" / "at" / ":" (`_RENT_CONTEXT`) is rent. Priced answers on a PA / NY house carry
   no NJDEP / N.J.S.A. / N.J.A.C. risk lines (`_risk_lines(intents, state)`).
@@ -1777,7 +1777,7 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   the money partner. The message text is never stored. `"subject"` + `"new_thread": true` + `"cc"` on a `firm_reply` item
   send the answer as a fresh e-mail (its own subject, no In-Reply-To, a Cc header; `firm_outbox.cc` column) to the same
   person: 2026-11-16, Matthew's full update "not buried in the 7-message thread".
-- **Proof of funds before presenting = priority partners** (operator 2026-11-17, 25 Leather Stocking Ln: "No offer can be
+- **Proof of funds before presenting = priority partners** (operator 2026-11-17, 14 Example Stocking Ln: "No offer can be
   presented without proof of funds"; `partner_blast.auto_run`, `partner_auto.pof_*`, `tests/test_partner_blast.py -k proof`):
   a POF_REQUEST reply on a house with our written offer tags the deal `needs_pof_priority` (swarm_state, lead id ->
   since / county) and queues one blast to the county's top `pof_limit` (10) money partners at once (key `pof-<lead>`,
@@ -1800,8 +1800,8 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   items: an e-mail touch on the lead) or prospect (firm_reply by e-mail: a sent firm-outbox row) got an e-mail from us after
   it was queued is dropped (`scheduled_skipped`). Run log: `note_scheduled`, `scheduled_applied` / `_skipped` / `_waiting`.
 - **Hard pass = dead, no reply** (`reply_negotiator.hard_pass`, intent HARD_PASS, `negotiation.hard_pass`,
-  `tests/test_hard_pass.py`; 2026-11-14 1534 Asbury Ave got the ceiling PDF two minutes after "Not interested ... wish you
-  the best in your home search", 2026-11-17 13 N 6th Ave "call other agents with nonsense"): "not interested" (nothing
+  `tests/test_hard_pass.py`; 2026-11-14 14 Example Ave got the ceiling PDF two minutes after "Not interested ... wish you
+  the best in your home search", 2026-11-17 14 Example Ave "call other agents with nonsense"): "not interested" (nothing
   after but thanks / at this time), "wish you the best ... search", "call other agents", "nonsense", "we went thru this
   already", "stop wasting my time" win over every other intent (never in a question or after if / unless): kind
   `hard_pass_no_reply`, no draft, no LOI, the row dismissed, the lead DEAD + human-only (`deal_locks.mark_dead`; the
@@ -1837,7 +1837,7 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   house whose seller had turned us down),
   and never a deal we stepped back from (`firm_outbox._stepped_back`: our answered text says "step back for now" / "can't get
   to $" / "don't reach $", or the seller's stated number is above the buyer basis shown, unless the agent came back with a
-  lower counter; 2026-11-17 52-54 Lakeview Ave and 54 N 4th St, the latter in attorney review since Nov 9), and "none is under contract yet; once one is and attorney review ends,
+  lower counter; 2026-11-17 14 Example Ave and 14 Example St, the latter in attorney review since Nov 9), and "none is under contract yet; once one is and attorney review ends,
   I'd assign the contract to you at the buyer basis". No warm deal = nothing automatic (never "I don't have one under
   contract today"). `off_market_only` buyers (a firm_target note item, or a reply like "if it's listed I'm not
   interested") get no partner note about a listed house (`pb.pick(off_market=False)`). `tests/test_partner_waterfall.py`.
@@ -1897,8 +1897,7 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     (`pb.pick(state=)`, `auto_spec` passes the house's state). A paused drip logs `paused:bounces` / `paused:gmail_block`.
 - **Seller copy and the reply reader, 2026-11-18** (operator Prompt 3; `tests/test_seller_copy_1118.py`):
   - **Follow-ups build a fresh sign-off** (`autopilot._fresh_tail`): Day-3 / Day-7 nudges and priced follow-ups never copy
-    the first e-mail's tail (it had carried "--- Details ---", "and/or assigns" and the phone into 942 E 19th St and 62
-    Amethyst Ln); the signature is rebuilt (no phone in an email-first week) with the CAN-SPAM postal address and opt-out.
+    the first e-mail's tail (it had carried "--- Details ---", "and/or assigns" and the phone into 14 Example St and 14 Example Ln); the signature is rebuilt (no phone in an email-first week) with the CAN-SPAM postal address and opt-out.
     A priced follow-up names one figure ("around $X": the written offer rounded up to $1K, never above the final).
   - **No "--- Details ---" header** on a no-price note (the postal / opt-out lines stay on cold mail);
     `human_copy.investor_disclosure` is "a principal ... me or a designated purchasing entity (which may include my
@@ -1915,7 +1914,7 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     to act as a disclosed dual agent for this specific property ... paid solely by the Seller under your listing
     agreement, with $0 brokerage fee owed by the Buyer"; the same line is the terms line of every cold offer.
   - **A no to our written offer** (REJECT incl. "will not be accepting your offer", `lead.offer_amount` on record, no
-    counter / contract / backup / question): once per lead, kind `counter_inquiry`, never a fact question (1555 Forge Pond
+    counter / contract / backup / question): once per lead, kind `counter_inquiry`, never a fact question (14 Example Pond
     Rd had got "confirm the bedrooms, baths and square footage?"): "Is there a counter number ... or are they holding near
     asking? If we're too far apart right now, I'll leave my $X cash offer on the table ..." (21-day check-in; drafted, not
     parked; `negotiation.counter_inquiry`, pinned off in conftest for the old fixtures). Later noes park as before.
@@ -1974,11 +1973,11 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   - **Thread guard** (`firm_outbox.thread_recipient_ok` in `send_due`; `agent_outreach.deliver`): a thread answer goes only
     to the person who wrote that message or one we wrote to in it; a partner memo never lands in a listing agent's
     thread and an agent e-mail never in a partner's.
-  - **Note items**: `{"purge_outbox": ["106 Rockland", "$1,210,000"]}` skips every unsent row naming them (run log
+  - **Note items**: `{"purge_outbox": ["14 Example", "$1,000,000"]}` skips every unsent row naming them (run log
     `outbox_purged`); `{"manual_sent": [{"email", "kind", "at"}]}` records an e-mail the operator sent by hand (a sent
     row, the target CONTACTED, its queued first touches skipped).
 - **Final polish, 2026-11-18** (`tests/test_final_polish_1118.py`): `human_copy.handle_like` drops a display name that is
-  really the address ("Stacystefanirealtor <stacystefanirealtor@gmail.com>": the local part, a brokerage word, or one
+  really the address ("agent-handle <agent-handle@gmail.com>": the local part, a brokerage word, or one
   token over 12 letters) so `writer_contact` greets by the stored first name; a proof-of-funds ask on a lead with a
   written offer gets "Proof of funds comes with the signed contract ...; the $X cash offer stands as written", never a
   facts question; `partner_blast.queue` refuses a note blast whose `lead_id` is tabled or under the $45K / 15% gate;
@@ -1993,7 +1992,7 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   sales@newagainhouses.com). A retired domain is never rewritten to a guessed address (2026-11-18: the bounced
   coldwellbankermoves agent now lists another brokerage): find the agent's current e-mail. "I am going to pass" / "I'll
   pass" is a firm-reply no. A `manual_sent` note item marks the target `human_thread` and `handle_reply` sends nothing
-  automatic to it (Will Scott got the memo on top of the operator's own breakdown; Josh Starner the agreement request
+  automatic to it (Partner C got the memo on top of the operator's own breakdown; Partner A the agreement request
   after he passed). `{"partner_fees": {"default": N, "locked": {email: fee}}}` on a lead item: partners already quoted
   keep their fee, new partners see the default (`deal_locks.locked_fee(session, lead, email)`, used by
   `partner_blast.deal_economics(lead, partner_email)` and the waterfall memo).
@@ -2008,7 +2007,7 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   (`agent_outreach.record_bounce` -> swarm_state `bounced_emails`; `firm_outbox.stop_reason` and `deliver` refuse it), so a
   dead address needs no sealed note.
 - **Passed partners, dead addresses and unconfirmed listings, 2026-11-18** (`tests/test_passed_and_status_1118.py`):
-  - **A pass is per deal** (`firm_outbox.passed(session, target, lead_id)`, operator 2026-11-18: passing on 1102 4th Ave must
+  - **A pass is per deal** (`firm_outbox.passed(session, target, lead_id)`, operator 2026-11-18: passing on 14 Example Ave must
     not erase the contact for the next house): `data_json.passed_leads` {lead id: date}, a `passed_<street number>` flag
     (`passed_1102`), or, for the houses pitched to them before it, a stored reply of theirs that reads as a pass ("I am going
     to pass", "I'll pass, thanks"; "I'll pass this along" is NOT one). A partner-thread "not interested" now records the houses
@@ -2018,10 +2017,10 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     memo / corridor / price memo for that deal), `stop_reason(..., lead_id)` on every outbox row and `enqueue` (the operator's
     own `reply:` answers are stopped only by a flag or LOST), and `partner_blast.blocked(..., lead_id)` (`auto-<lead>` /
     `pof-<lead>` / `sweep-<lead>` blast keys; `auto_spec` carries `lead_id`). The corridor dispatch also skips a
-    `human_thread` target the operator handles by hand. (2026-11-18 7:34 PM: a corridor memo went to Josh Starner 32 minutes
+    `human_thread` target the operator handles by hand. (2026-11-18 7:34 PM: a corridor memo went to Partner A 32 minutes
     after his pass; a stored flag had been written but nothing read it.)
   - **Human-only deals keep their walkthrough**: `{"walkthrough": {"when", "with", "confirmed"}}` on a lead item
-    (`deal_locks.walkthrough`: 1102 4th Ave, Thu 11/19 2:00 PM with Stacy Stefani, confirmed by her 11/18 4:22 PM) is shown in
+    (`deal_locks.walkthrough`: 14 Example Ave, Thu 11/19 2:00 PM with Agent B, confirmed by her 11/18 4:22 PM) is shown in
     `[njw-brief]` with "Human-only"; a human-only deal is skipped by `pick_cards` (batch, drip, Day-3 / Day-7 nudges) and
     refused by `enqueue` (stream notes such as s8 fallout), `auto_approve` and Touch 2.
   - **Dead address** (`{"dead_email": [..]}` note item, or the DSN read by the next inbox check): `record_bounce`, and its
@@ -2041,7 +2040,7 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
 - **Builders on heavy-rehab / high-ARV deals, 2026-11-18** (`tests/test_builders_and_jv_tiers_1118.py`): a `builder_developer` target
   with `data_json.partner_ok` (set by a note for the researched ones) is picked by `partner_blast.pick` for a deal at ARV >=
   `partner_auto.builder_min_arv` ($600,000) or rehab >= `builder_min_rehab` ($120,000) (`partner_blast.builder_deal`), in the
-  deal's county or sub-market corridor, as a buyer-audience note priced like everyone's (the deal's default fee: 1102 4th Ave
+  deal's county or sub-market corridor, as a buyer-audience note priced like everyone's (the deal's default fee: 14 Example Ave
   deal's default). Never about a cosmetic deal, never past the cold / passed / dead / human-only gates. A target flagged
   `do_not_cold_email` (the six stale 2017 HomeBridge 203k contractors) gets nothing the operator didn't write by hand
   (`firm_outbox.stop_reason`). `contracts.principal_name` signs with the fuller of the operator's name and company ("Maharsh" /
@@ -2169,6 +2168,29 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     `contact_guard.can_contact` for cold first touches (the listing-agent path had hand-rolled gates only); `pick_cards` remains a
     named WARN (it selects, `deliver` gates).
   - Operational: the Mac's disk was at 100% on 2026-11-19 (agents' tools failed with ENOSPC); keep several GB free.
+- **P0/P1 patch sprint, 2026-11-19** (`tests/test_p0_gates_1119.py`, `test_p0_sends_1119.py`, `test_state_copy_1119.py`,
+  `test_fee_waterfall_1119.py`, `test_sheriff_tiering_1119.py`):
+  - **Fee waterfall** (`state_rules.verify_deal`, `offer_math.buyout_fee`): the highest of $25K / $20K / $15K / $10K / $5K at which
+    the end buyer still clears ROI >= 18% and the ARV-scaled profit floor ($20K under $200K ARV, $25K to $300K, $35K to $500K,
+    $45K above; `config/state_profiles.yaml` `deal_floors`); a deal's stated fee is the ceiling; `fee_below_floor` only when even
+    $5K fails; `--min-spread` defaults to 5000. quant_pricing's live NJ buyer_max floors are unchanged. A deal with thin ARV
+    evidence becomes `PASS_CASH_SPEC`: human-only, `cash_buyer_only`, never auto-offered. Every out-of-state deal the ingester
+    accepts is human-only, whatever the batch says. NC is a supported state (0.2% excise tax, attorney closing, `market_contract_only`,
+    `outreach_cleared: false`). `operator_max_offer` is a hard ceiling in `offer_math.firm_offer` and the negotiator.
+  - **Gates**: no marketing for a fee where assignment is refused (PA): partner picks / blasts / notes, `deal_sheet` and `jv`
+    documents, launchpad texts; the LOI possession wording follows the price it carries (vacant price = "Vacant at closing";
+    tenant-in-place price = the tenancy wording); "Agreed, the price is a bit high" no longer unlocks addresses; a human-only
+    address never gets a cold opener on another house (deliver, pick_cards, the drip cache); a send is committed the moment SMTP
+    accepts it (`agent_outreach.persist_sent`, a send ledger in swarm_state, `reconcile_sent_ledger`), and a note item whose
+    e-mail already went out is never retried; the cold drain sends only cold rows (`send_due(cold_only=True)`) with the clock's
+    random gap; seller copy follows the house's state (no NJ attorney-review wording in FL / TX / GA / OH / IN / NC);
+    `seller_guard` leaves statutory disclosures alone; `upsert_lead` never matches across states or ZIPs and prices a house from
+    the operator's ARV / rehab; desk.yml passes SMTP_APP_PASSWORD and DESK_KEY only to the steps that run the desk.
+  - **Sealed notes** over 12,000 bytes are zlib-compressed (`Z1` prefix) so a big note fits GitHub's 65,535-character input.
+  - **Sheriff sales** (`agents/scrapers/sheriff_sale_agent.py`, `engine/sheriff_digest.py`): equalized-value equity tiers (A >= $150K,
+    B >= $75K), partial-payoff guard (payoff < 25% of equalized value = tier C), condo / townhouse unit guard, FRFPA queue split
+    (presumed exempt vs letters only), adjournments left, and the internal "[njw-sheriff]" digest (counts only in the run log).
+  - The public-repo guard now scans code, config and docs for live streets, names and figures; CLAUDE.md and docs use invented ones.
 - **Chat approvals go out through the connectors** (operator 2026-11-17): a YES or a dictated reply in a Claude chat is
   sent at once with the Gmail connector in the agent's own thread (business Gmail), calendar changes with the Calendar
   connector; the cloud desk's `sync_sent` imports it from Sent and closes the waiting reply, so nothing is sent twice.
@@ -2227,7 +2249,7 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     run instead of night.yml until 3:45 AM (each ends before the 5:17 refresh). The run log adds `openers_ai_today` (the
     day's openers that went out with job C's text) and the burn task prints `ai_jobs` per job.
   - A sealed-note item's "notes" with no "call" is kept on the lead (business facts only: an agent's second number).
-  - Job C prompts use `core.text.postal_title` for the street ("301 W 22nd St"; str.title() had made "22Nd", which one
+  - Job C prompts use `core.text.postal_title` for the street ("14 Example St"; str.title() had made "22Nd", which one
     opener copied), and `agent_outreach.prewritten_body` lower-cases such ordinals in openers written before the fix.
     `deal_desk.OFFICE_MAILBOX` also treats clientservices@ / customerservice@ / inquiries@ / marketing@ / operations@ as
     a brokerage inbox (a partner note had gone to one).
@@ -2331,7 +2353,7 @@ python manage.py gmail --dry-run            # Phase 8: today's paced batch (no s
 python manage.py gmail --status             # today's counts, 🔥 Action Needed, queued Touch 2; --approve <id> / --dismiss <id>
 python manage.py gmail --test               # sign in to smtp.gmail.com + imap.gmail.com with the saved app password (--send-test: note to yourself)
 python manage.py inbox                      # /inbox: Gmail Sent import → agent replies → "still available" offers out now → table (--json, --no-send)
-python manage.py gmail --find "22 Grand"    # leads by street / town / agent; --reply LEAD --text "..." [--price N]; --send-offer LEAD
+python manage.py gmail --find "14 Example"    # leads by street / town / agent; --reply LEAD --text "..." [--price N]; --send-offer LEAD
 python manage.py call-sheet --script        # today's 100 calls in blocks of 25; --report "A01 vm, A02 340" logs results
 python manage.py autopilot-daemon           # hands-free inbox loop 8 AM-9 PM; install-daemon puts it in macOS launchd (--uninstall)
 python -m swarm.orchestrator run gmail_replies  # one inbox check (the dashboard also checks every 5 minutes)

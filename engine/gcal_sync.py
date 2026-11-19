@@ -393,8 +393,8 @@ def call_brief(session: Session, lead: Lead, agent: Contact | None, place: _Plac
     priced = bool(not fact and firm is not None and (firm.priced or (written and firm.final)))
     ask_theirs = bool(not fact and not priced and firm is not None and firm.tier == "ask_first" and firm.final)
     # Same test as the call sheet (call_sheet._say): our own number needs a check (no living area, old comps, value
-    # far above the ask), so no yes on the call, only the number written down (2026-11-05: the reply event for 139
-    # Aycrigg said "at or under $682,100 it can work" while its call-sheet row said "agree to nothing").
+    # far above the ask), so no yes on the call, only the number written down (2026-11-05: the reply event for 19
+    # Dummy Ave said "at or under $700,000 it can work" while its call-sheet row said "agree to nothing").
     doubts = [r for r in (firm.reasons if firm is not None else [])
               if "of the ask: ask what the seller needs first" not in r] if ask_theirs else []
     extra_q = ["About how many square feet is it, and how many bedrooms and bathrooms?"] \
@@ -504,7 +504,7 @@ def followup_events(session: Session, lead: Lead, now: datetime) -> list[Desired
     # (record_sent's own follow-up is two business days out, never under a day: only a call slot is this close)
     asked_call = bool(touch and sent and sent < due < sent + timedelta(hours=20))
     # A bounce sets the same near call slot (gmail_autopilot: a dead e-mail with a phone on the card): that call is
-    # not "they asked you to call" (2026-11-06, 344 Daniele Dr: the agent never got our e-mail).
+    # not "they asked you to call" (2026-11-06, 34 Specimen Dr: the agent never got our e-mail).
     # The bounce's Date header can be a second before our logged send time (a 550 comes back at once): 10 minutes slack.
     bounced = bool(asked_call and session.scalar(
         select(InboundReply.id).where(InboundReply.lead_id == lead.id, InboundReply.status == "bounce",

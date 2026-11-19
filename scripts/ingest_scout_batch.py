@@ -33,7 +33,19 @@ rehab, and max_offer or offer. Unknown keys are ignored with a warning; a missin
       "human_only": false, "comps": 4}]}
 
 ``max_offer`` is the price the operator would pay the seller; ``offer`` is the all-in price the end buyer pays (contract +
-operator fee); ``fee`` defaults to 20,000. ``comps`` (a count or a list) is optional and is needed when arv > 1.6 x ask.
+operator fee); ``fee`` is the CEILING of our fee (the waterfall never exceeds it). ``comps`` (a count or a list) is optional
+and is needed when arv > 1.6 x ask.
+
+FEE WATERFALL (operator 2026-11-19): the fee is the HIGHEST of $25,000 / $20,000 / $15,000 / $10,000 / $5,000 (never above
+the deal's own ``fee``) at which the end buyer, paying ``max_offer`` + fee, still clears ROI >= 18% and the ARV-scaled profit
+floor ($20K below $200K ARV, $25K below $300K, $35K below $500K, $45K above; config/state_profiles.yaml ``deal_floors``).
+A deal where not even the minimum fee (``--min-spread``, default 5,000) clears is rejected as ``fee_below_floor``. The chosen
+tier is written on the note line ("fee tier $X") of the sealed-note item, never into an e-mail.
+
+CASH-SPEC TIER: a deal that clears every floor but rests on thin evidence (fewer than 3 comps, or no sqft; or the scout's
+own gate_status says PASS_CASH_SPEC) is accepted as ``PASS_CASH_SPEC``: the item carries ``human_only: true``,
+``skip_direct_offer: true`` and the risk flag ``cash_buyer_only`` (engine/offer_math.firm_offer refuses any number on it):
+cash buyers only, never auto-offered.
 
 BUYERS (``buyers_batch1.json``). Required: name, and an e-mail or a phone (a buyer with no usable e-mail needs an org).
 
@@ -46,8 +58,8 @@ BUYERS (``buyers_batch1.json``). Required: name, and an e-mail or a phone (a buy
 note (the firm_target path has no notes field). Nothing is invented: no org, no e-mail, no state is made up for a buyer
 (a missing state is NJ, the desk's home market, and says so as a warning).
 
-DEAL RULES (every one is a rejection): ``engine.state_rules.verify_deal`` (ARV, rehab, carry, end-buyer ROI >= 18%, buyer
-profit floor, operator spread >= $20,000; a blocked or unsupported state auto-rejects); no agent contact at all (an agent
+DEAL RULES (every one is a rejection): ``engine.state_rules.verify_deal`` (ARV, rehab, carry, the end-buyer's ROI >= 18% and
+ARV-scaled profit floor, the descending fee waterfall; a blocked or unsupported state auto-rejects); no agent contact at all (an agent
 e-mail that passes the screen below, or a valid phone, is required); a duplicate of an earlier accepted item in the batch
 (same normalized street + ZIP); a duplicate of a lead already in the database (``duplicate_of_existing``); an ask of zero or
 above the market cap (``clone.max_ask`` in config/settings.yaml, 900,000, the same ceiling the desk's opener ranking uses); a
@@ -70,9 +82,10 @@ and an org remain, else it is rejected.
 THE DATABASE IS A COPY: the Mac's wholesaling.db is stale after the handoff to the cloud desk. The report prints the file's
 modification time and age; a copy older than 2 days marks the live-lead duplicate check NOT performed and warns loudly.
 
-human_only: an accepted deal is ``human_only: true`` (no automatic send of any kind) unless the batch says ``"human_only":
-false`` AND verification passed AND the state is velocity-eligible (a live, supported state whose profile closes in 14 days or
-fewer: FL TX GA OH IN today; never NJ NY PA, which close slower). Otherwise the flag is forced on, with a warning.
+human_only: EVERY accepted deal is ``human_only: true`` (no automatic send of any kind), whatever the batch says (2026-11-19:
+the velocity-eligible exception is gone; an out-of-state deal is never automatic). A batch ``"human_only": false`` is ignored
+with a warning. A deal in a state whose profile has ``outreach_cleared: false`` (everything but NJ and NY today: NC GA OH IN TX
+FL PA) says so in its note text ("outreach_cleared false"); NC adds "market the contract only".
 """
 from __future__ import annotations
 
@@ -118,7 +131,7 @@ _US_STATES = {
     "TN": "TENNESSEE", "TX": "TEXAS", "UT": "UTAH", "VT": "VERMONT", "VA": "VIRGINIA", "WA": "WASHINGTON",
     "WV": "WEST VIRGINIA", "WI": "WISCONSIN", "WY": "WYOMING",
 }
-MIN_SPREAD: float | None = None        # set by --min-spread (operator-chosen); None = state_rules' $20,000 default
+MIN_SPREAD: float | None = None        # set by --min-spread (operator-chosen; the CLI default is 5000); None = state_rules' floor
 WHY_HAND = "HAND-HANDLED: a real US state the desk does not price (no profile); the operator decides whether to add one"
 
 
@@ -137,6 +150,7 @@ WHY_ZIP = "ZIP does not belong to a state the desk operates in"
 WHY_FLAG = "risk flag blocks contact (do not contact / do not call / hard pass / no contact): never contact"
 WHY_REHAB = "rehab missing (a rehab estimate above zero is required)"
 DEFAULT_ASK_CAP = 900000.0
+DEFAULT_MIN_SPREAD = 5000.0
 EMAIL_RE = re.compile(r"^[^@\s,;<>]+@[^@\s,;<>]+\.[^@\s,;<>]+$")
 _SCRUB_EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 # any ten digits with at most separators / a parenthesis between the groups: "(813)555-0100", "813/555/0100", "813 5550100"
@@ -443,7 +457,9 @@ class Result:
     item: dict[str, Any] | None = None
     state: str | None = None
     hand_handled: bool = False     # a real US state with no desk profile (not blocked): reported, never dropped silently
-    fee_only: bool = False         # fails ONLY on our fee / spread floor
+    fee_only: bool = False         # fails ONLY on our fee / spread floor (fee_below_floor)
+    tier: str = ""                 # "PASS" / "PASS_CASH_SPEC" for an accepted deal
+    fee_tier: int | None = None    # the waterfall's chosen fee
 
 
 @dataclass
@@ -558,7 +574,8 @@ def check_deal(raw: Raw, n: int, known: Known, dns_check: DnsCheck | None, ask_c
     # deterministic re-verification (pure: no network, no database)
     vin = {"state": state, "address": street, "city": city, "county": county, "zip": zip5 or "",
            "ask": ask, "arv": nums["arv"], "rehab": nums["rehab"], "offer": nums["offer"], "max_offer": nums["max_offer"],
-           "fee": nums["fee"], "sqft": nums["sqft"], "taxes": nums["taxes"], "units": nums["units"],
+           "fee": nums["fee"], "sqft": nums["sqft"] if (nums["sqft"] and 300 <= nums["sqft"] <= 15000) else None,
+           "taxes": nums["taxes"], "units": nums["units"],
            "vacant": _truthy(d.get("vacant")), "dom": nums["dom"], "flood": nums["flood"], "comps": d.get("comps")}
     verdict = sr.verify_deal({k: v for k, v in vin.items() if v is not None}, min_spread=MIN_SPREAD)
     res.numbers = dict(verdict.numbers)
@@ -586,10 +603,8 @@ def check_deal(raw: Raw, n: int, known: Known, dns_check: DnsCheck | None, ask_c
         r.append("duplicate_of_existing: the street is already a lead in the database")
     res.numbers["_key"] = (street_key(street), zip5 or "") if street and zip5 else None
     res.ok = not r
-    if r and all(("minimum" in x and ("fee " in x or "spread" in x)) for x in r):
-        res.fee_only = True
-        r.insert(0, "fee_below_floor: every other check passed; only our fee / spread is under the floor "
-                    "(operator decides whether to lower it: --min-spread)")
+    if r and all(x.startswith("fee_below_floor") for x in r):
+        res.fee_only = True                      # every other check passed: only no fee tier clears (operator may lower --min-spread)
     if not res.ok:
         return res
     # the sealed-note item
@@ -597,18 +612,33 @@ def check_deal(raw: Raw, n: int, known: Known, dns_check: DnsCheck | None, ask_c
     contract = verdict.numbers.get("contract_price")
     if contract is None:
         contract = (verdict.numbers.get("offer") or 0) - (verdict.numbers.get("fee") or 0)
-    says_open = _truthy(d.get("human_only")) is False
-    eligible = velocity_eligible(state) and bool(verdict.numbers.get("velocity"))
-    human_only = not (says_open and eligible)
-    if says_open and not eligible:
-        res.warnings.append(f"human_only forced on: {state} is not velocity-eligible (live state closing in 14 days or fewer)")
+    # 2026-11-19: EVERY accepted deal is human_only, whatever the batch says. The velocity-eligible exception that let a live
+    # FL / TX / GA / OH / IN deal go automatic is gone: no state attorney has cleared automatic outreach outside NJ / NY.
+    human_only = True
+    if _truthy(d.get("human_only")) is False:
+        res.warnings.append(f"human_only forced on: the batch asked for automatic outreach, but every ingested deal is "
+                            f"human only ({state}: outreach_cleared {str(sr.profile(state).outreach_cleared).lower()})")
+    res.fee_tier = verdict.numbers.get("fee_tier")
+    res.tier = verdict.tier or "PASS"
+    spec_why = list(verdict.numbers.get("cash_spec_reasons") or [])
+    if "CASH_SPEC" in gate:
+        spec_why.append("the scout labelled it PASS_CASH_SPEC")
+    if spec_why:
+        res.tier = "PASS_CASH_SPEC"
+        res.warnings.append("PASS_CASH_SPEC (" + "; ".join(spec_why) + "): cash buyers only, human only, never auto-offered")
     facts = [f"{label} {_money(v)}" for label, v in (("beds", _num(d.get("beds"), "beds", [])), ("baths", _num(d.get("baths"), "baths", [])),
                                                        ("built", _num(d.get("year_built"), "year_built", [])),
                                                        ("taxes/yr", nums["taxes"]), ("units", nums["units"]),
                                                        ("DOM", nums["dom"]), ("flood", nums["flood"])) if v is not None]
     if _truthy(d.get("vacant")):
         facts.append("vacant")
-    note = "; ".join(x for x in ["scout batch", _s(d.get("source_url")), ", ".join(facts), _s(d.get("notes"))] if x)[:500]
+    prof = sr.profile(state)
+    # the mandatory words come first so the 500-character cap only ever trims the scout's own trailing text
+    lead_words = ["scout batch", "CASH BUYER ONLY (spec): never auto-offered" if res.tier == "PASS_CASH_SPEC" else "",
+                  f"fee tier ${res.fee_tier:,}" if res.fee_tier else "",
+                  "" if prof.outreach_cleared else "outreach_cleared false",
+                  "market the contract only (never the property)" if prof.market_contract_only else ""]
+    note = "; ".join(x for x in [*lead_words, _s(d.get("source_url")), ", ".join(facts), _s(d.get("notes"))] if x)[:500]
     spec: dict[str, Any] = {"address": street, "city": city, "county": county, "state": state, "zip": zip5,
                             "list_price": _money(ask)}
     if _s(d.get("mls_number")):
@@ -625,12 +655,14 @@ def check_deal(raw: Raw, n: int, known: Known, dns_check: DnsCheck | None, ask_c
         spec["sqft"] = int(sf)
     elif sf is not None:
         res.warnings.append("sqft outside 300-15,000: left off")
+    if res.tier == "PASS_CASH_SPEC":
+        flags = [*flags, "cash_buyer_only"] if "cash_buyer_only" not in flags else flags
+        spec["skip_direct_offer"] = True         # lead_seed keeps the lead human only; offer_math.firm_offer refuses cash_buyer_only
     if flags:
         spec["risk_flags"] = flags
     spec["human_only"] = human_only
     spec["notes"] = note
     res.item = {"upsert_lead": spec}
-    prof = sr.profile(state)
     if not prof.assignable:
         res.warnings.append(f"{state}: buy directly, never assign the contract (profile assignable=false)")
     if prof.double_close_default:
@@ -814,6 +846,23 @@ def scrub(text: str) -> str:
     return _SCRUB_PHONE.sub("[phone]", _SCRUB_EMAIL.sub("[e-mail]", text))
 
 
+_CODE_RULES = (
+    ("fee_below_floor", "fee_below_floor"), ("is blocked", "blocked_state"), ("HAND-HANDLED", "hand_handled"),
+    ("no usable agent contact", "no_agent_contact"), ("duplicate", "duplicate"), ("market cap", "ask_cap"),
+    ("gate_status", "scout_gate"), ("risk flag blocks", "do_not_contact_flag"), ("rehab missing", "rehab_missing"),
+    ("fewer than", "arv_vs_ask_needs_comps"), ("buyer ROI", "buyer_roi"), ("buyer profit", "buyer_profit"),
+    ("missing required key", "missing_key"), ("not a state", "state_unknown"), ("does not belong to a state", "zip_state"),
+    ("disagree", "zip_state"), ("pricing failed", "pricing_failed"), ("no price an end buyer", "no_buyer_price"))
+
+
+def reason_code(text: str) -> str:
+    """A short stable code for a fixed rejection text (the report's reason histogram)."""
+    for needle, code in _CODE_RULES:
+        if needle in text:
+            return code
+    return "other"
+
+
 def _fmt_numbers(n: dict[str, Any]) -> str:
     parts = []
     if n.get("roi_at_offer") is not None:
@@ -841,9 +890,40 @@ def build_report(out: Outcome) -> str:
         acc = sum(1 for r in rows if r.ok)
         L.append(f"- {noun}: {len(rows)} read, {acc} accepted, {len(rows) - acc} rejected")
     L.append(f"- Hand-handled (real US state, no desk profile): {sum(1 for r in deals if r.hand_handled)}")
-    L.append(f"- Fail only on our fee / spread floor: {sum(1 for r in deals if r.fee_only)}")
+    L.append(f"- fee_below_floor (even the minimum fee does not clear; every other check passed): "
+             f"{sum(1 for r in deals if r.fee_only)}")
+    L.append(f"- PASS_CASH_SPEC (accepted as cash-buyer-only, human only): {sum(1 for r in deals if r.ok and r.tier == 'PASS_CASH_SPEC')}")
     L.append(f"- Sealed-note items written: {len(out.items)} ({sum(1 for r in buyers if r.ok)} firm_target, "
              f"{sum(1 for r in deals if r.ok)} upsert_lead)")
+    L.append("")
+    L.append("## By state and tier")
+    L.append("")
+    for noun, rows in (("Deals", deals), ("Buyers", buyers)):
+        by: dict[str, list[int]] = {}
+        for r in rows:
+            c = by.setdefault(r.state or "?", [0, 0])
+            c[0 if r.ok else 1] += 1
+        L.append(f"- {noun} (accepted / rejected): " + (", ".join(f"{st} {a}/{b}" for st, (a, b) in sorted(by.items()))
+                                                            or "none"))
+    tiers: dict[str, int] = {}
+    for r in deals:
+        if r.ok:
+            tiers[r.tier or "PASS"] = tiers.get(r.tier or "PASS", 0) + 1
+    L.append("- Accepted deals by tier: " + (", ".join(f"{k} {v}" for k, v in sorted(tiers.items())) or "none"))
+    hist: dict[int, int] = {}
+    for r in deals:
+        if r.ok and r.fee_tier:
+            hist[r.fee_tier] = hist.get(r.fee_tier, 0) + 1
+    L.append("- Fee tier histogram (accepted deals): " + (", ".join(f"${k:,} x {v}" for k, v in sorted(hist.items(), reverse=True))
+                                                         or "none"))
+    codes: dict[str, int] = {}
+    for r in out.results:
+        if r.ok or r.hand_handled:
+            continue
+        for code in {reason_code(x) for x in r.reasons}:
+            codes[code] = codes.get(code, 0) + 1
+    L.append("- Rejections by reason code (items carrying it; one item can carry several): " +
+             (", ".join(f"{k} {v}" for k, v in sorted(codes.items(), key=lambda kv: (-kv[1], kv[0]))) or "none"))
     L.append("")
     L.append("## Items")
     L.append("")
@@ -853,10 +933,11 @@ def build_report(out: Outcome) -> str:
         why = "; ".join(r.reasons) if r.reasons else ""
         if len(why) > 110:
             why = why[:107] + "..."
-        L.append(f"| {r.label} | {r.file} | {'PASS' if r.ok else 'FAIL'} | {why.replace('|', '/')} |")
+        verdict = ("PASS_CASH_SPEC" if r.tier == "PASS_CASH_SPEC" else "PASS") if r.ok else "FAIL"
+        L.append(f"| {r.label} | {r.file} | {verdict} | {why.replace('|', '/')} |")
     for title, rows in (("Hand-handled: states the desk does not price (not in the note)",
                          [r for r in deals if r.hand_handled]),
-                        ("Fail only on our fee / spread floor (all other checks passed)", [r for r in deals if r.fee_only])):
+                        ("fee_below_floor: only our fee fails (every other check passed)", [r for r in deals if r.fee_only])):
         L.append("")
         L.append(f"## {title}")
         L.append("")
@@ -953,8 +1034,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-dns", action="store_true")
     ap.add_argument("--db", default=None, help="SQLite file for the duplicate checks (default: ./wholesaling.db when present)")
     ap.add_argument("--no-db", action="store_true")
-    ap.add_argument("--min-spread", type=float, default=None,
-                    help="our fee / spread floor in dollars (default 20000, the operator's brief; lower it only on the operator's word)")
+    ap.add_argument("--min-spread", type=float, default=DEFAULT_MIN_SPREAD,
+                    help="the lowest fee the waterfall may take, in dollars (default 5000: the operator's 2026-11-19 ladder "
+                         "$25K / $20K / $15K / $10K / $5K; raise it only on the operator's word)")
     a = ap.parse_args(argv)
     global MIN_SPREAD
     MIN_SPREAD = a.min_spread

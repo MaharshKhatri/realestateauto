@@ -673,7 +673,7 @@ SELF_MAILS = ("engine/cloud_desk.py::_send_self", "engine/cloud_desk.py::_send_s
               "engine/gmail_autopilot.py::test_connection")
 # What a hand-rolled gate looks like inside an entrypoint that does not call can_contact.
 INLINE_GATES = ("quiet", "risky_address", "bounced_emails", "dead_domain", "human_only", "dead_reason", "status_check",
-                "stop_reason", "paused", "cold_hold", "delayed", "passed", "domain_dead")
+                "stop_reason", "paused", "cold_hold", "delayed", "passed", "domain_dead", "card_locked")
 SEND_CALLS = ("send_message", "sendmail", "pick_sender", "smtp_send")
 SCAN_DIRS = ("engine", "scripts", "agents", "web", "swarm", "core", "db")
 TRANSPORT_FILES = ("engine/sender_pool.py",)           # the pool itself is transport; its callers are scanned
@@ -910,7 +910,7 @@ def check_attendance(w: World, real: "RealDeals | None" = None) -> tuple[str, st
 # (e) blocked / unverified states
 # =====================================================================================================================
 BLOCKED = ("IL", "OK", "SC")
-SUPPORTED = ["NJ", "NY", "PA", "FL", "TX", "GA", "OH", "IN"]
+SUPPORTED = ["NJ", "NY", "PA", "FL", "TX", "GA", "OH", "IN", "NC"]
 
 
 def check_states(w: World) -> tuple[str, str]:

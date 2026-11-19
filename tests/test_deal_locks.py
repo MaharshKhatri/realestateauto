@@ -1,5 +1,5 @@
-"""Deal locks (2026-11-14): 1534 Asbury Ave's "Not interested ... client not interested in assignment of contract" got the
-same $511,800 ceiling e-mail and PDF it had received two days earlier, assignment line and all."""
+"""Deal locks (2026-11-14): 27 Demo Ave's "Not interested ... client not interested in assignment of contract" got the
+same $515,000 ceiling e-mail and PDF it had received two days earlier, assignment line and all."""
 from __future__ import annotations
 
 from datetime import timedelta
@@ -27,11 +27,11 @@ def _poll(db, lead, uid, text):
 def test_a_no_after_our_written_ceiling_is_parked_with_no_reply(live):
     db = live
     lead = listed(db)
-    lead.offer_amount = 511800
+    lead.offer_amount = 515000
     db.commit()
     row = _poll(db, lead, 61, "Not interested. Thank you for your time and wish you the best in your home search.")
     sent_before = len(FakeSMTP.sent)                                    # (the opener went out inside _poll)
-    assert row.status == "dismissed" and row.note.startswith("parked:") and "$511,800" in row.note
+    assert row.status == "dismissed" and row.note.startswith("parked:") and "$515,000" in row.note
     assert gm.auto_approve(now=T0 + timedelta(minutes=50), smtp_factory=FakeSMTP)["sent"] == []
     assert len(FakeSMTP.sent) == sent_before                           # nothing went out
 

@@ -28,11 +28,11 @@ def _net_rows_on(monkeypatch):
 
 
 def _lead(db, state: str):
-    kw = {"NJ": dict(street_address="1102-1104 FOURTH AVENUE AND SECOND STREET CORNER UNIT", city="Asbury Park",
+    kw = {"NJ": dict(street_address="14-16 EXAMPLE AVENUE AND SECOND STREET CORNER UNIT", city="Asbury Park",
                      municipality="ASBURY PARK CITY", county="Monmouth", zip_code="07712"),
-          "NY": dict(street_address="187-189 WOODLAND AVENUE NORTH EXTENSION REAR BUILDING", city="Yonkers",
+          "NY": dict(street_address="187-189 SPECIMEN AVENUE NORTH EXTENSION REAR BUILDING", city="Yonkers",
                      municipality="YONKERS", county="Westchester", zip_code="10701", state_code="NY"),
-          "PA": dict(street_address="2320-2322 MADISON AVENUE WEST SIDE CORNER LOT PARCEL", city="Bethlehem",
+          "PA": dict(street_address="2320-2322 FIXTURE AVENUE WEST SIDE CORNER LOT PARCEL", city="Bethlehem",
                      municipality="BETHLEHEM", county="Northampton", zip_code="18017", state_code="PA")}[state]
     lead = make_lead(db, sheriff_days=None, stale_listing=True, **kw)
     add_contact(db, lead, contact_type="LISTING_AGENT", name=LONG_AGENT, email="agent@brokerage.example",
@@ -89,20 +89,20 @@ def test_possession_says_vacant_without_broom_clean_or_subject_to_tenancy(db):
 @pytest.mark.parametrize("state", ["NJ", "NY"])
 def test_the_jv_buyout_agreement_is_one_page_with_all_five_protections(tmp_path, state):
     path = c.generate_partner_buyout_agreement_pdf(
-        "1102 4th Ave, Asbury Park", "Monmouth", state, "Matthew Sample", "Sample Capital LLC", 475900, 15000, 490900,
+        "14 Example Ave, Asbury Park", "Monmouth", state, "Matthew Sample", "Sample Capital LLC", 470000, 15000, 485000,
         keep_tenant=state == "NY", out_dir=tmp_path)
     r = PdfReader(str(path))
     text = " ".join(" ".join((p.extract_text() or "") for p in r.pages).split())
     assert len(r.pages) == 1
     for words in ("Co-principal joint venture", "Irrevocable title and escrow instruction",
                   "No deposit or purchase liability", "Walkthrough and review exit", "Non-circumvention",
-                  "$490,900", "$475,900", "$15,000", "liquidated damages", "Sample Capital LLC"):
+                  "$485,000", "$470,000", "$15,000", "liquidated damages", "Sample Capital LLC"):
         assert words in text, words
     assert "&nbsp;" not in text
 
 
 def test_the_jv_buyout_agreement_refuses_pennsylvania_and_bad_math():
     with pytest.raises(ValueError, match="Pennsylvania"):
-        c.build_partner_buyout_agreement("2320 Madison Ave", "Northampton", "PA", "A", None, 300000, 10000, 310000)
+        c.build_partner_buyout_agreement("2320 Fixture Ave", "Northampton", "PA", "A", None, 300000, 10000, 310000)
     with pytest.raises(ValueError, match="all-in"):
         c.build_partner_buyout_agreement("1 Main St", "Union", "NJ", "A", None, 300000, 10000, 315000)

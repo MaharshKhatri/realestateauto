@@ -1,8 +1,8 @@
 """2026-11-17: the hard pass, thread-state reconciliation, the dead / quiet check-back notes, the net-to-seller framing
 on every priced offer, and the below-floor ballpark.
 
-1534 Asbury Ave: "Not interested. Thank you for your time and wish you the best in your home search. Also client not
-interested in assignment of contract." got the $511,800 ceiling e-mail + PDF again two minutes later. 13 N 6th Ave:
+27 Demo Ave: "Not interested. Thank you for your time and wish you the best in your home search. Also client not
+interested in assignment of contract." got the $515,000 ceiling e-mail + PDF again two minutes later. 9 N Example Ave:
 "Please call other agents with nonsense. Have a great evening". Another agent: "Hi we went thru this already"."""
 from __future__ import annotations
 
@@ -86,7 +86,7 @@ def test_off_by_default_in_the_shared_fixtures():
 
 def test_the_reader_drafts_nothing_and_marks_the_lead_dead(db, operator, hard):
     lead = listed(db)
-    lead.offer_amount, lead.next_followup_at = 511800, NOW + timedelta(days=2)
+    lead.offer_amount, lead.next_followup_at = 515000, NOW + timedelta(days=2)
     a = rn.analyze(db, lead, "Not interested. Still available if you come up to asking.", now=NOW)
     assert a.kind == "hard_pass_no_reply" and a.reply_text == "" and a.sms_text == "" and a.followup_at is None
     assert gm.reply_price(a) is None
@@ -99,7 +99,7 @@ def test_the_reader_drafts_nothing_and_marks_the_lead_dead(db, operator, hard):
 def test_asbury_is_dismissed_with_no_reply_and_nothing_ever_goes_out(live, hard):
     db = live
     lead = listed(db)
-    lead.offer_amount = 511800
+    lead.offer_amount = 515000
     db.commit()
     row = _poll(db, lead, 81, ASBURY)
     sent = len(FakeSMTP.sent)                                               # (the opener went out inside _poll)
@@ -110,7 +110,7 @@ def test_asbury_is_dismissed_with_no_reply_and_nothing_ever_goes_out(live, hard)
     assert gm.auto_approve(now=T0 + timedelta(minutes=50), smtp_factory=FakeSMTP)["sent"] == []
     assert gm.send_due(now=T0 + timedelta(minutes=58), smtp_factory=FakeSMTP) == 0
     with pytest.raises(gm.ApprovalError, match="blocked: hard_pass"):
-        gm.send_custom_reply(db, lead.id, "My ceiling stays $511,800.", smtp_factory=FakeSMTP)
+        gm.send_custom_reply(db, lead.id, "My ceiling stays $515,000.", smtp_factory=FakeSMTP)
     assert len(FakeSMTP.sent) == sent
     assert dl.send_alerts(db, T0, FakeSMTP) == 0                            # dismissed: no [njw-hold] for it
 
@@ -324,7 +324,7 @@ def test_ballpark_is_off_in_the_shared_fixtures(db, operator, monkeypatch):
 
 
 def test_the_accepted_offer_is_another_buyers_offer():
-    """2026-11-17, 86 W Clinton Ave: 'The ACCEPTED offer is ABOVE ASKING' is someone else's deal, never our acceptance."""
+    """2026-11-17, 88 W Specimen Ave: 'The ACCEPTED offer is ABOVE ASKING' is someone else's deal, never our acceptance."""
     from engine import reply_negotiator as rn
     p = rn.parse_reply("The ACCEPTED offer is ABOVE ASKING AND STARTS WITH A 7.")
     assert "ACCEPT" not in p.intents and "UNDER_CONTRACT" in p.intents

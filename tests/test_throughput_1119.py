@@ -789,7 +789,11 @@ def test_the_clock_opens_no_sooner_than_the_configured_floor_whatever_the_gap(db
     cold_guard.note_cold_send(db, start, rng=Shortest)
     assert not cold_guard.cold_gap_ok(db, start + timedelta(minutes=3.4))
     assert cold_guard.cold_gap_ok(db, start + timedelta(minutes=3.5))
-    assert cold_guard.seconds_until_ok(db, start) == pytest.approx(3.5 * 60, abs=1)
+    # the wait is the clock's own random target (here the shortest draw, 4.5 x the gap scale = ~3.56 min), never under the
+    # floor; it no longer drops the 1.5-minute desk-run slack (a drain that did sent every e-mail at the floor)
+    next_ok = datetime.fromisoformat(cold_guard._state(db, cold_guard.CLOCK_KEY)["next_ok"])
+    assert cold_guard.seconds_until_ok(db, start) == pytest.approx(
+        max(3.5 * 60, (next_ok - cold_guard._utc(start)).total_seconds()), abs=1)
 
 
 def _ticks():

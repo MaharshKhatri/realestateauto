@@ -34,7 +34,7 @@ def _target(db, email, kind, county="Monmouth", **kw):
 def _world(db):
     """Our live offer in Asbury Park (listing agent at listbroker.example) and the county's buyers and agents."""
     ld = make_lead(db, sheriff_days=None, stale_listing=True, list_price=535000, **MON)
-    ld.offer_amount = 475900
+    ld.offer_amount = 470000
     stacy = add_contact(db, ld, contact_type=ContactType.LISTING_AGENT, name="Stacy Lister", phone=None,
                         email="stacy@listbroker.example")
     stacy.company = "Shore Gateway Realty - Broker"
@@ -46,7 +46,7 @@ def _world(db):
     buyer = _target(db, "deals@shorebuyers.example", "flipper", org="Shore Buyers LLC", score=10)
     _target(db, "deals@farbuyers.example", "flipper", county="Bergen", org="Far Buyers LLC", score=99)
     agent = _target(db, "ann@shorerealty.example", "investor_agent", name="Ann Shore", score=5)
-    _target(db, "bob@listbroker.example", "investor_agent", name="Bob Colleague", score=50)   # Stacy's office
+    _target(db, "bob@listbroker.example", "investor_agent", name="Bob Colleague", score=50)   # Pat's office
     out = _target(db, "out@optout.example", "flipper", org="Out LLC", score=40)
     out.stage = "OPTED_OUT"
     waiting = _target(db, "ken@waiting.example", "investor_agent", name="Ken Waiting", score=30)
@@ -54,7 +54,7 @@ def _world(db):
                      status="new"))
     mate = make_lead(db, sheriff_days=None, stale_listing=True, list_price=389000, **{**MON, "lat": 40.223})
     c = add_contact(db, mate, contact_type=ContactType.LISTING_AGENT, name="Al Mate", phone=None,
-                    email="almate@yahoo.com")                     # Stacy's office, writing from yahoo.com
+                    email="almate@yahoo.com")                     # Pat's office, writing from yahoo.com
     c.company = "SHORE GATEWAY REALTY"
     talking = _target(db, "kim@talking.example", "investor_agent", name="Kim Talking", score=30)
     talking.stage = "INTERESTED"                                    # answered already: in a conversation
@@ -82,7 +82,7 @@ def test_the_list_is_the_countys_buyers_then_agents_never_our_deal_agents_or_the
     assert set(emails) == {"deals@shorebuyers.example", "ann@shorerealty.example", "lee@coastrealty.example"}
     # never: another county, the agent on our live offer, her brokerage, an opted-out firm, a reply waiting on us
     assert {c.audience for c in picked if c.email != "deals@shorebuyers.example"} == {"agent"}
-    # researched addresses go first, inside the limit, but never past a rule (Stacy's office stays out)
+    # researched addresses go first, inside the limit, but never past a rule (Pat's office stays out)
     two = pb.pick(db, "Monmouth", 2, now=SAT, key="asbury-1114",
                   include=["LEE@coastrealty.example", "bob@listbroker.example"])
     assert len(two) == 2 and two[0].email == "lee@coastrealty.example"
@@ -216,18 +216,18 @@ def test_no_street_address_reaches_a_partner_before_the_non_circumvention(live):
     rid = db.query(FirmReply).filter_by(message_id="<y@shorepartners>").one().id
     import pytest
     with pytest.raises(fo.AddressBlocked):
-        fo.answer_reply(db, rid, "The two are 1102 4th Ave and 1534 Asbury Ave.", now=SAT)
+        fo.answer_reply(db, rid, "The two are 14 Example Ave and 27 Demo Ave.", now=SAT)
     assert db.query(FirmOutbox).filter_by(target_id=t.id, status="blocked").count() == 1
     ok = fo.answer_reply(db, rid, "Both are in Asbury Park, a single-family and a 2-family, high $400Ks to low $500Ks.",
                          now=SAT)
     assert ok.status == "queued"
     t.data_json = {**(t.data_json or {}), "nda_signed": 1}
     later = fo.enqueue(db, Outbound(stream="s1", key="reply:x:addr", to=t.email, subject="Re: Two as-is Asbury Park houses",
-                                    body="Here they are: 1102 4th Ave and 1534 Asbury Ave.", kind="reply",
+                                    body="Here they are: 14 Example Ave and 27 Demo Ave.", kind="reply",
                                     target_id=t.id, commercial=False), SAT)
     assert later.status == "queued"                                          # after the agreement the address may go
     with pytest.raises(fo.AddressBlocked):
-        pb.queue(db, {**SPEC, "key": "bad", "buyer_body": "I have 1102 4th Ave in Asbury Park."}, SAT_ET)
+        pb.queue(db, {**SPEC, "key": "bad", "buyer_body": "I have 14 Example Ave in Asbury Park."}, SAT_ET)
 
 
 def test_a_partners_yes_gets_town_and_numbers_then_the_agreement_ask_and_the_agreement_unlocks(live):
@@ -283,7 +283,7 @@ def test_the_partner_auto_answer_never_greets_a_brokerage_as_a_person(db):
 
 
 def test_a_proof_of_funds_ask_after_our_offer_tags_the_deal_and_jumps_the_queue(live, monkeypatch):
-    """2026-11-17 (25 Leather Stocking Ln): the agent won't present our written offer without proof of funds -> the
+    """2026-11-17 (25 Specimen Ln): the agent won't present our written offer without proof of funds -> the
     deal is tagged needs_pof_priority and the county's top money partners (<= pof_limit) are queued at once, even
     when the house was already decided once and the county heard from us; those notes go before other cold notes."""
     from core.config import settings

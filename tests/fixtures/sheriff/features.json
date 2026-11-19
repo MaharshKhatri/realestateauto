@@ -1,0 +1,146 @@
+{
+ "91000001": {
+  "attributes": {
+   "PCL_MUN": "1332",
+   "MUN_NAME": "MIDDLETOWN TWP",
+   "COUNTY": "MONMOUTH",
+   "PCLBLOCK": "100",
+   "PCLLOT": "4",
+   "PROP_LOC": "10 TEST LANE",
+   "ST_ADDRESS": "99 ELSEWHERE BLVD",
+   "CITY_STATE": "PHOENIX AZ",
+   "ZIP_CODE": "07001",
+   "NET_VALUE": 400000,
+   "BLDG_DESC": "2.5STY FRAME",
+   "PROP_CLASS": "2",
+   "YR_CONSTR": 1985,
+   "LAND_VAL": 133333,
+   "IMPRVT_VAL": 266667,
+   "PAMS_PIN": "1332_4__"
+  },
+  "centroid": [
+   -74.1,
+   40.4
+  ]
+ },
+ "91000002": {
+  "attributes": {
+   "PCL_MUN": "1205",
+   "MUN_NAME": "EDISON TWP",
+   "COUNTY": "MIDDLESEX",
+   "PCLBLOCK": "100",
+   "PCLLOT": "7",
+   "PROP_LOC": "22 SAMPLE COURT",
+   "ST_ADDRESS": "22 SAMPLE COURT",
+   "CITY_STATE": "TESTBURG NJ",
+   "ZIP_CODE": "07001",
+   "NET_VALUE": 150000,
+   "BLDG_DESC": "2STY FRAME",
+   "PROP_CLASS": "2",
+   "YR_CONSTR": 1985,
+   "LAND_VAL": 50000,
+   "IMPRVT_VAL": 100000,
+   "PAMS_PIN": "1205_7__"
+  },
+  "centroid": [
+   -74.1,
+   40.4
+  ]
+ },
+ "91000003": {
+  "attributes": {
+   "PCL_MUN": "1332",
+   "MUN_NAME": "MIDDLETOWN TWP",
+   "COUNTY": "MONMOUTH",
+   "PCLBLOCK": "100",
+   "PCLLOT": "9",
+   "PROP_LOC": "31 HARBOR TEST WAY",
+   "ST_ADDRESS": "31 HARBOR TEST WAY",
+   "CITY_STATE": "TESTVILLE NJ",
+   "ZIP_CODE": "07001",
+   "NET_VALUE": 300000,
+   "BLDG_DESC": "2STY FRAME",
+   "PROP_CLASS": "2",
+   "YR_CONSTR": 1985,
+   "LAND_VAL": 100000,
+   "IMPRVT_VAL": 200000,
+   "PAMS_PIN": "1332_9__"
+  },
+  "centroid": [
+   -74.1,
+   40.4
+  ]
+ },
+ "91000004": {
+  "attributes": {
+   "PCL_MUN": "1332",
+   "MUN_NAME": "MIDDLETOWN TWP",
+   "COUNTY": "MONMOUTH",
+   "PCLBLOCK": "100",
+   "PCLLOT": "12",
+   "PROP_LOC": "5 TEST COURT UNIT 4B",
+   "ST_ADDRESS": "5 TEST COURT UNIT 4B",
+   "CITY_STATE": "TESTVILLE NJ",
+   "ZIP_CODE": "07001",
+   "NET_VALUE": 600000,
+   "BLDG_DESC": "PAPILLON",
+   "PROP_CLASS": "2",
+   "YR_CONSTR": 1985,
+   "LAND_VAL": 200000,
+   "IMPRVT_VAL": 400000,
+   "PAMS_PIN": "1332_12__"
+  },
+  "centroid": [
+   -74.1,
+   40.4
+  ]
+ },
+ "91000005": {
+  "attributes": {
+   "PCL_MUN": "9999",
+   "MUN_NAME": "TESTVILLE BORO",
+   "COUNTY": "MONMOUTH",
+   "PCLBLOCK": "100",
+   "PCLLOT": "3",
+   "PROP_LOC": "8 NOWHERE TEST ROAD",
+   "ST_ADDRESS": "8 NOWHERE TEST ROAD",
+   "CITY_STATE": "TESTVILLE NJ",
+   "ZIP_CODE": "07001",
+   "NET_VALUE": 300000,
+   "BLDG_DESC": "2STY FRAME",
+   "PROP_CLASS": "2",
+   "YR_CONSTR": 1985,
+   "LAND_VAL": 100000,
+   "IMPRVT_VAL": 200000,
+   "PAMS_PIN": "9999_3__"
+  },
+  "centroid": [
+   -74.1,
+   40.4
+  ]
+ },
+ "91000006": {
+  "attributes": {
+   "PCL_MUN": "1332",
+   "MUN_NAME": "MIDDLETOWN TWP",
+   "COUNTY": "MONMOUTH",
+   "PCLBLOCK": "100",
+   "PCLLOT": "5",
+   "PROP_LOC": "14 THIN TEST AVENUE",
+   "ST_ADDRESS": "14 THIN TEST AVENUE",
+   "CITY_STATE": "TESTVILLE NJ",
+   "ZIP_CODE": "07001",
+   "NET_VALUE": 400000,
+   "BLDG_DESC": "SPLIT LEVEL",
+   "PROP_CLASS": "2",
+   "YR_CONSTR": 1985,
+   "LAND_VAL": 133333,
+   "IMPRVT_VAL": 266667,
+   "PAMS_PIN": "1332_5__"
+  },
+  "centroid": [
+   -74.1,
+   40.4
+  ]
+ }
+}

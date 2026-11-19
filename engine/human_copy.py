@@ -18,6 +18,7 @@ from __future__ import annotations
 import re
 import zlib
 from dataclasses import dataclass, field
+from typing import Any
 from urllib.parse import quote
 
 from core.config import settings
@@ -61,7 +62,7 @@ def money(v: float | None) -> str:
 
 def street(address: str | None) -> str:
     """'12 SAMPLE ST, Newark' / '12 Sample St, Newark' -> '12 Sample St' (what a person types in a subject)."""
-    # "1555 Forge Pond Rd." + "." never prints "Rd.." (2026-11-18 hold draft): the trailing period is dropped here
+    # "88 Pond Test Rd." + "." never prints "Rd.." (2026-11-18 hold draft): the trailing period is dropped here
     return postal_title((address or "").split(",")[0].strip()).strip().rstrip(".").strip()
 
 
@@ -74,7 +75,7 @@ _HANDLE_WORDS = re.compile(r"(?i)realtor|realty|broker|homes|properties|sells")
 
 
 def handle_like(name: str | None, email: str | None = None) -> bool:
-    """A display name that is really an e-mail handle ("Stacystefanirealtor <stacystefanirealtor@gmail.com>", 2026-11-18):
+    """A display name that is really an e-mail handle ("Patexamplerealtor <patexamplerealtor@gmail.com>", 2026-11-18):
     one token that equals the address's local part, carries a brokerage word, or runs past 12 letters."""
     words = (name or "").replace('"', " ").split()
     if len(words) != 1:
@@ -321,11 +322,26 @@ def conversational() -> bool:
     return bool((settings().get("outreach", {}) or {}).get("conversational_replies", True))
 
 
-def conversational_disclosure(company: str = "") -> str:
+def lead_state_of(session: Any, lead_id: int | None) -> str | None:
+    """The state of a lead's house (None = no session / lead: the caller's wording stays the NJ default)."""
+    if session is None or lead_id is None:
+        return None
+    try:
+        from core.states import lead_state
+        from db.models import Lead
+        lead = session.get(Lead, lead_id)
+        return lead_state(lead) if lead is not None else None
+    except Exception:                                      # noqa: BLE001 - no state: the legacy (NJ) words
+        return None
+
+
+def conversational_disclosure(company: str = "", state: str | None = None) -> str:
     """The one who's-buying line on a priced reply in a live thread (CFA: honest about who signs and that it can be an
-    entity; the LOI says "and/or assigns ... may assign" in full)."""
+    entity; the LOI says "and/or assigns ... may assign" in full). `state`: the house's state, so the entity is named
+    "before attorney review ends" only in NJ (2026-11-19, M-P1-6); elsewhere "before the contract is signed"."""
+    from core.states import named_before_words
     return ("I'm an investor buying as a principal, cash and as-is, not a licensed agent; the purchasing entity (me, or "
-            "one I designate, which may include my investment partner) is named before attorney review ends.")
+            f"one I designate, which may include my investment partner) is named {named_before_words(state)}.")
 
 
 def net_to_seller_on() -> bool:
@@ -349,14 +365,16 @@ def net_to_seller_line() -> str:
             "on the seller's preferred date.")
 
 
-def investor_disclosure(company: str) -> str:
+def investor_disclosure(company: str, state: str | None = None) -> str:
     """The who's-buying line in a listing-agent e-mail (operator 2026-11-18: no "and/or assigns" / "assign" wording in
     agent e-mails): a principal, closing in their own name or a designated purchasing entity (which may include an
-    investment partner) named before attorney review ends. The attached LOI carries the full principal clause."""
+    investment partner) named before attorney review ends (NJ) / before the contract is signed (any other state). The
+    attached LOI carries the full principal clause."""
+    from core.states import named_before_words
     who = company or "me"
     return (f"Who's buying: {who}, a real estate investor buying as a principal, not a licensed agent. The buyer is me "
-            "or a designated purchasing entity (which may include my investment partner), named before attorney review "
-            "ends; the seller's price and terms stay the same.")
+            "or a designated purchasing entity (which may include my investment partner), named "
+            f"{named_before_words(state)}; the seller's price and terms stay the same.")
 
 
 # -- the outbound seller-email guard (operator 2026-11-18, items 3.3a / 3.3b) --------------------------------------
@@ -386,24 +404,56 @@ def _amount(tok: str) -> float:
 
 
 def single_figure(text: str) -> str:
-    """"$465,000-$475,000" / "$495,700 to $500,700" -> "around $470,000" / "around $500,000" (3.3a: one number, never a
-    range in a seller e-mail): the midpoint, rounded to the nearest $5,000 (a "around" already in front is kept once)."""
+    """"$465,000-$475,000" / "$495,700 to $500,700" -> "around $465,000" / "around $495,000" (3.3a: one number, never a
+    range in a seller e-mail). Collapsing a range never moves the price UP (2026-11-19, M-P1-7: the midpoint rounded to
+    $5,000 could land above the stated figure, or even above the top of a narrow range): the low end, rounded down to
+    $1,000, is the one number. An "around" already in front is kept once."""
     def one(m: re.Match[str]) -> str:
         lo, hi = _amount(m.group(1)), _amount(m.group(2))
         if not lo or not hi or hi < lo or hi > 2 * lo:
             return m.group(0)
-        return f"around {money(round((lo + hi) / 2 / 5000) * 5000)}"
+        return f"around {money(float(int(lo // 1000) * 1000))}"
     out = _RANGE.sub(one, text or "")
     return re.sub(r"(?i)\b(around|about|roughly|approximately|near)\s+around\s", r"\1 ", out)
 
 
+# A state's mandatory seller disclosure is statutory / required wording: seller_guard never rewrites it (the Texas
+# equitable-interest line says "may assign", which the "assign" rewrite below would garble). Identified by the profile's own
+# text (engine/state_rules.disclosure_line) and by the "<State> disclosure:" lead-in every one of them starts with.
+_DISCLOSURE_LEAD = re.compile(r"(?:Texas|Ohio|Indiana|Florida|Georgia|Pennsylvania|New York|New Jersey) disclosure:[^\n]*")
+
+
+def mandatory_disclosures() -> list[str]:
+    """Every required-disclosure sentence the state profiles carry (TX / OH / IN today), longest first."""
+    out: list[str] = []
+    try:
+        from core.states import ALL_STATES
+        from engine import state_rules
+        out = [x for x in (state_rules.disclosure_line(st) for st in ALL_STATES) if x]
+        out.append(state_rules.TX_EQUITABLE_LINE)
+    except Exception:                                      # noqa: BLE001 - no profiles: the lead-in pattern still protects
+        pass
+    return sorted({x for x in out if x}, key=len, reverse=True)
+
+
 def seller_guard(text: str) -> str:
     """Every e-mail to a listing agent, right before it goes (agent_outreach.deliver): no price range (3.3a) and no
-    "assign / assignee / assignment" wording (3.3b: "me or my investment partner" / "designated purchasing entity")."""
-    out = single_figure(text or "")
+    "assign / assignee / assignment" wording (3.3b: "me or my investment partner" / "designated purchasing entity").
+    A state's mandatory disclosure sentence (TX equitable interest, OH / IN wholesaler lines) is left exactly as written."""
+    keep: list[str] = []
+
+    def hold(sentence: str) -> str:
+        keep.append(sentence)
+        return f"\x00{len(keep) - 1}\x00"
+    work = text or ""
+    for line in mandatory_disclosures():
+        if line in work:
+            work = work.replace(line, hold(line))
+    work = _DISCLOSURE_LEAD.sub(lambda m: hold(m.group(0)), work)
+    out = single_figure(work)
     for rx, sub in _ASSIGN_SUBS:
         out = rx.sub(sub, out)
-    return out
+    return re.sub(r"\x00(\d+)\x00", lambda m: keep[int(m.group(1))], out)
 
 
 # -- lint --------------------------------------------------------------------------------------------

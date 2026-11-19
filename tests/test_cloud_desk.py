@@ -652,7 +652,7 @@ def test_the_burn_task_prints_each_jobs_counts_as_flat_numbers(db, monkeypatch, 
 
 
 def test_a_note_saves_the_condition_an_agent_gave_and_every_valuation_uses_it(db, monkeypatch):
-    """2026-11-15, 18 Ellery Road: "Roof is 17 years old in great condition, kitchen is a few years old." The desk had no
+    """2026-11-15, 19 Mock Road: "Roof is 17 years old in great condition, kitchen is a few years old." The desk had no
     way to take an agent's first-hand condition, so its repairs stayed at the listing / age guess. A note's
     "condition" (light / medium / heavy) is saved on the property and wins in the live valuation and in every
     re-price after it."""

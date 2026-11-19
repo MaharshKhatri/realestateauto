@@ -292,7 +292,7 @@ def test_the_harvest_task_asks_for_every_rotation_group(db):
 @pytest.mark.parametrize("text", ["Everything is pretty much old, contracts went out", "Contracts are out",
                                   "We are out for signature", "contracts signed, sorry"])
 def test_new_york_contract_wording_reads_as_under_contract(text):
-    """2026-11-15, 916 Park Ave: "contracts went out" (the seller's attorney sent the contract for signing) waited for a
+    """2026-11-15, 91 Fixture Ave: "contracts went out" (the seller's attorney sent the contract for signing) waited for a
     person; it is under contract, so the desk answers it with the backup / first-call note by itself."""
     from engine import reply_negotiator as rn
     assert "UNDER_CONTRACT" in rn.parse_reply(text).intents

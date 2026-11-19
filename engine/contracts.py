@@ -156,6 +156,30 @@ def possession_line(lead: Lead, f: dict[str, Any], keep_tenant: bool | None = No
     return "Vacant at closing (as-is; Seller may leave unwanted personal items behind with no cleanout required)"
 
 
+def two_option_house(session: Session | None, lead: Lead, intents: Any = ()) -> bool:
+    """The priced e-mail on this house carries the "Two options" line (vacant at the offer, or the lease(s) in place for
+    less: `reply_negotiator.tenant_option_line`), so the offer it states is the DELIVERED-VACANT price. The listing says
+    tenants / rents, the agent said so (`intents`), or the reply being answered did. Never raises."""
+    try:
+        from sqlalchemy import select
+
+        from db.models import InboundReply
+        from engine import reply_negotiator as rn
+        if session is None:
+            from sqlalchemy.orm import object_session
+            session = object_session(lead)
+        if session is None:
+            return False
+        if rn.tenants_in_place(session, lead, set(intents or ())):
+            return True
+        rep = session.scalar(select(InboundReply).where(
+            InboundReply.lead_id == lead.id, InboundReply.status.notin_(("bounce", "auto_reply")))
+            .order_by(InboundReply.id.desc()).limit(1))
+        return bool(rep is not None and "TENANTS" in (rep.intents_json or []))
+    except Exception:                                    # noqa: BLE001 - nothing known about tenants: the old default
+        return False
+
+
 def is_short_sale(lead: Lead) -> bool:
     """A lender short sale (the payoff is above what the house brings, or the listing says so)."""
     p = lead.property
@@ -260,7 +284,10 @@ def contract_gate(lead: Lead, doc_type: str, price: float | None, explicit_price
     disc_ok, disc_why = state_rules.check_disclosure(lead_state(lead))
     if not disc_ok:
         return Gate(False, [disc_why])           # the state's seller disclosure is unconfirmed: no offer paper of any kind
-    if doc_type == "assignment":
+    if doc_type in ("assignment", "jv", "deal_sheet"):
+        # 2026-11-19 (M-P0-2 / M-P1-15): a document that markets the contract to a buyer for a fee is never drafted where
+        # a fee for an equitable interest is licensed activity (Pennsylvania, Act 52 of 2024) or the profile makes the
+        # double close the default
         refusal = assignment_refusal(lead_state(lead))
         if refusal:
             return Gate(False, [refusal])
@@ -781,7 +808,10 @@ def build_assignment(lead: Lead, buyer: CashBuyer | None, assignee_price: float 
 
 
 def build_jv(lead: Lead, partner: str | None = None, split_pct: float | None = None) -> Doc:
-    require_state(lead, "jv")
+    st = require_state(lead, "jv")
+    refusal = assignment_refusal(st)
+    if refusal:
+        raise StateBlocked("jv", [refusal])      # a marketing-for-a-fee JV: never where that fee is licensed activity
     split = float(split_pct if split_pct is not None else _cfg().get("jv_split_pct", 50))
     legal = property_legal(lead)
     partner = partner or "________________________"
@@ -815,6 +845,10 @@ def build_jv(lead: Lead, partner: str | None = None, split_pct: float | None = N
 
 
 def build_deal_sheet(lead: Lead, today: date | None = None) -> Doc:
+    st = require_state(lead, "deal_sheet")
+    refusal = assignment_refusal(st)
+    if refusal:
+        raise StateBlocked("deal_sheet", [refusal])      # no buyer-marketing sheet where an assignment fee is licensed activity
     today = today or date.today()
     f = lead_facts(lead)
     v = lead.property.current_valuation
@@ -1106,15 +1140,42 @@ def write_doc(session: Session, lead: Lead, doc: Doc, out_root: Path | None = No
     return Generated(doc.doc_type, [md, htm, pdf], doc.price, doc.warnings)
 
 
+def loi_tenancy(session: Session, lead: Lead, price: float, keep_tenant: bool | None,
+                tenant_options: bool | None = None) -> bool | None:
+    """The possession wording must match the price the LOI carries (2026-11-19, M-P0-1). On a house whose e-mail offers two
+    structures, the written offer is the delivered-vacant price, so its LOI says "Vacant at closing"; a tenant-in-place
+    LOI (`keep_tenant=True`) must carry the tenant-in-place price (`reply_negotiator.tenant_in_place_price`), never the
+    vacant one. Any other house keeps the old default (`keeps_tenant`)."""
+    # `tenant_options`: the caller knows whether its e-mail carried the two-options line (build_packet); None = decide
+    # from the listing and the reply being answered
+    if not (two_option_house(session, lead) if tenant_options is None else tenant_options):
+        return keep_tenant
+    if keep_tenant is None or keep_tenant is False:
+        return False
+    from engine.reply_negotiator import tenant_in_place_price
+    vacant = default_price(lead)
+    if vacant and float(price) > tenant_in_place_price(float(vacant)) + 0.5:
+        raise ContractBlocked("loi", [
+            f"A tenant-in-place offer carries the tenant-in-place price ({money(tenant_in_place_price(float(vacant)))}), "
+            f"not {money(price)}, the price for delivery vacant: \"Subject to existing tenancy\" never goes with the "
+            "vacant price."])
+    return True
+
+
 def generate(session: Session, lead: Lead, doc_type: str, *, price: float | None = None,
              buyer: CashBuyer | None = None, partner: str | None = None, split_pct: float | None = None,
-             out_root: Path | None = None, today: date | None = None) -> Generated:
+             out_root: Path | None = None, today: date | None = None, keep_tenant: bool | None = None,
+             tenant_options: bool | None = None) -> Generated:
     if doc_type not in DOC_TYPES:
         raise ValueError(f"unknown document type {doc_type!r}; choose from {', '.join(DOC_TYPES)}")
     require_state(lead, doc_type)          # 2026-11-19: a blocked / unknown state raises StateBlocked (a ValueError)
     explicit = price is not None
     if doc_type in ("loi", "psa", "rider"):
         price = price if explicit else default_price(lead)
+        if doc_type == "loi" and keep_tenant is True and not explicit and price and (
+                two_option_house(session, lead) if tenant_options is None else tenant_options):
+            from engine.reply_negotiator import tenant_in_place_price
+            price = tenant_in_place_price(float(price))      # a tenant-in-place LOI without a price: Option B
     # The rider travels with the offer, so it is gated exactly like the LOI (FRFPA floor, verdicts, occupancy).
     gate = contract_gate(lead, "loi" if doc_type == "rider" else doc_type, price, explicit_price=explicit)
     if not gate.allowed:
@@ -1125,7 +1186,8 @@ def generate(session: Session, lead: Lead, doc_type: str, *, price: float | None
         doc.warnings = doc.warnings + gate.warnings
         return write_doc(session, lead, doc, out_root)
     if doc_type == "loi":
-        doc = build_loi(lead, float(price), today)
+        keep_tenant = loi_tenancy(session, lead, float(price), keep_tenant, tenant_options)
+        doc = build_loi(lead, float(price), today, keep_tenant=keep_tenant)
     elif doc_type == "psa":
         doc = build_psa(lead, float(price), today)
     elif doc_type == "assignment":

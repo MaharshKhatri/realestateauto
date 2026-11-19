@@ -40,7 +40,7 @@ def test_the_buyout_fee_scales_with_the_pre_fee_profit():
     assert [om.buyout_fee(x) for x in (80_000, 90_000, 130_000, 130_001, 175_000, 175_001)] == \
         [10_000, 15_000, 15_000, 20_000, 20_000, 25_000]
     assert om.buyout_fee(200_000, lambda f: 0.17 if f > 15_000 else 0.20) == 15_000     # stepped down for 18% ROI
-    assert om.buyout_fee(200_000, lambda f: 0.10) == 10_000                              # never under $10K
+    assert om.buyout_fee(200_000, lambda f: 0.10) == 5_000                               # never under $5K (waterfall 2026-11-19)
     assert om.buyout_fee(200_000, locked=10_000) == 10_000
 
 
@@ -53,13 +53,13 @@ def test_a_locked_fee_stays_and_the_memo_hides_our_contract_price(live, live_rul
     t, row = _partner(db)
     db.commit()
     e = pb.deal_economics(ld)
-    assert e["fee"] == 10_000 and e["basis"] == 485_900
+    assert e["fee"] == 10_000 and e["basis"] == 480_000
     monkeypatch.setattr(pb, "qualifies", lambda econ: True)     # the fixture house is under $45K; the shield is tested
     fo.handle_reply(db, _agree(t, row), t.id, SAT)
     db.commit()
     body = db.query(FirmOutbox).filter(FirmOutbox.key.like("memo:%")).one().body
-    assert "$475,900" not in body and "Assignment fee" not in body and "Purchase price" not in body
-    assert "Target All-In Buyer Acquisition Price: $485,900 cash, as-is" in body
+    assert "$470,000" not in body and "Assignment fee" not in body and "Purchase price" not in body
+    assert "Target All-In Buyer Acquisition Price: $480,000 cash, as-is" in body
     assert "Status: our cash offer is in with the listing agent." in body
 
 
@@ -71,10 +71,10 @@ def test_nothing_goes_to_a_partner_under_45k_or_15_percent_or_on_a_tabled_deal(l
     monkeypatch.setattr(pb, "deal_economics", lambda lead: {"profit": 60_000, "roi": 0.134, "basis": 380_000,
                                                             "all_in": 450_000, "rehab": 50_000, "arv": 645_000})
     assert not pb.qualifies(pb.deal_economics(ld)) and pb.auto_spec(ld, "pof") is None and pb.teaser_line(ld) == ""
-    monkeypatch.setattr(pb, "deal_economics", lambda lead: {"profit": 80_000, "roi": 0.19, "basis": 485_900,
+    monkeypatch.setattr(pb, "deal_economics", lambda lead: {"profit": 80_000, "roi": 0.19, "basis": 480_000,
                                                             "all_in": 640_000, "rehab": 95_000, "arv": 817_000})
     assert pb.auto_spec(ld, "pof") is not None
-    dl.mark_tabled(db, ld, seller_floor=810_000, reason="seller floor")
+    dl.mark_tabled(db, ld, seller_floor=800_000, reason="seller floor")
     db.flush()
     assert pb.auto_spec(ld, "pof") is None
 
@@ -83,7 +83,7 @@ def test_the_teaser_never_says_profit_split(live, live_rules, monkeypatch):
     db = live
     _world(db)
     ld = _our_offer(db)
-    monkeypatch.setattr(pb, "deal_economics", lambda lead: {"profit": 125_000, "roi": 0.19, "basis": 485_900,
+    monkeypatch.setattr(pb, "deal_economics", lambda lead: {"profit": 125_000, "roi": 0.19, "basis": 480_000,
                                                             "all_in": 640_000, "rehab": 95_000, "arv": 817_000})
     spec = pb.auto_spec(ld, "pof")
     for k in ("buyer_body", "agent_body"):
@@ -173,7 +173,7 @@ def test_a_thread_answer_goes_only_to_someone_in_that_thread(live):
 
 # -- buyer-price ladder (2026-11-18: locked / default / stretch, replacing a paid chat tool's spread math) ---------------
 def test_the_stretch_fee_is_the_highest_step_that_keeps_the_buyer_whole():
-    # 1102 4th Ave: $20K default ($495,900) -> $25K stretch ($500,900); 1708 Heck Ave: $15K default ($412,400) -> $25K ($422,400)
+    # 14 Example Ave: $20K default ($490,000) -> $25K stretch ($495,000); 63 Fixture Ave: $15K default ($405,000) -> $25K ($415,000)
     ok = lambda fee: (0.17, 90_000)                                          # noqa: E731 - every step passes
     assert om.stretch_fee(20_000, ok) == 25_000 and om.stretch_fee(15_000, ok) == 25_000
     assert om.stretch_fee(25_000, ok) == 25_000                              # nothing above the top tier
@@ -185,12 +185,12 @@ def test_the_stretch_fee_is_the_highest_step_that_keeps_the_buyer_whole():
 def test_buyer_tiers_show_locked_default_and_stretch_with_the_buyers_profit(live, live_rules):
     db = live
     _world(db)
-    ld = _our_offer(db)                                   # offer $475,900, ARV $700K, rehab $60K
+    ld = _our_offer(db)                                   # offer $470,000, ARV $700K, rehab $60K
     dl.set_partner_fees(db, ld.id, default=20_000, locked={"early@buyer.example": 10_000})
     db.flush()
     t = pb.buyer_tiers(ld, "early@buyer.example")
-    assert t["locked"]["price"] == 485_900 and t["default"]["price"] == 495_900
-    assert t["stretch"]["price"] in (495_900, 500_900) and t["stretch"]["price"] >= t["default"]["price"]
+    assert t["locked"]["price"] == 480_000 and t["default"]["price"] == 490_000
+    assert t["stretch"]["price"] in (490_000, 495_000) and t["stretch"]["price"] >= t["default"]["price"]
     assert t["default"]["profit"] < pb.buyer_tiers(ld, None)["default"]["profit"] + 1
     assert pb.buyer_tiers(ld, "new@buyer.example")["locked"] is None
 

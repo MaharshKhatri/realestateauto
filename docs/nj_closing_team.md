@@ -1,4 +1,4 @@
-# NJ closing team for 1102 4th Ave and the next Monmouth deals (operator reference, 2026-11-18)
+# NJ closing team for 14 Example Ave and the next Monmouth deals (operator reference, 2026-11-18)
 
 Status: **supplied by the operator, not yet verified against each firm's own page.** The desk's rule for
 `config/nj_closing_partners.yaml` is "only firms verified on their own page, with a source URL"; none of these has a

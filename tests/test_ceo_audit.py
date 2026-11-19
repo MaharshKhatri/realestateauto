@@ -32,14 +32,14 @@ def _lead(db, *, units=1, ask=500000, offer=None, intents=(), counter=None, outc
 
 def test_outcomes_and_rates_by_band_units_and_tenants(live):
     db = live
-    won = _lead(db, units=2, ask=535000, offer=475900, intents=("ACCEPT",), text="Tenant occupied 2-family, as-is.")
-    warm = _lead(db, units=2, ask=625000, offer=511800, intents=("POF_REQUEST",))
+    won = _lead(db, units=2, ask=535000, offer=470000, intents=("ACCEPT",), text="Tenant occupied 2-family, as-is.")
+    warm = _lead(db, units=2, ask=625000, offer=515000, intents=("POF_REQUEST",))
     dead = _lead(db, ask=600000, offer=390000, intents=("REJECT",))
     far = _lead(db, ask=500000, offer=320000, intents=("COUNTER",), counter=480000)
     silent = _lead(db, ask=450000, offer=None, outcome="AGENT_OPENER_SENT")
     db.commit()
     rows = {r.lead_id: r for r in ca.lead_rows(db)}
-    assert rows[won.id].outcome == "accepted" and rows[won.id].tenants and rows[won.id].ratio == 0.89
+    assert rows[won.id].outcome == "accepted" and rows[won.id].tenants and rows[won.id].ratio == 0.879
     assert rows[warm.id].outcome == "warm" and "POF_REQUEST" in rows[warm.id].why
     assert rows[dead.id].outcome == "dead" and rows[far.id].outcome == "dead"
     assert rows[silent.id].outcome == "silent" and rows[silent.id].openers == 1
@@ -49,7 +49,7 @@ def test_outcomes_and_rates_by_band_units_and_tenants(live):
 
 def test_the_report_names_houses_but_the_log_counts_only(live):
     db = live
-    _lead(db, units=2, ask=535000, offer=475900, intents=("ACCEPT",))
+    _lead(db, units=2, ask=535000, offer=470000, intents=("ACCEPT",))
     _lead(db, ask=500000, offer=440000, intents=("AVAILABLE",), hours_ago=20)           # both wrote last: dropped
     db.add(FirmOutbox(key="p1", stream="s6", kind="pitch", to_email="a@law.example", subject="s", body="b",
                       status="sent", sent_at=utcnow()))
@@ -67,7 +67,7 @@ def test_the_report_names_houses_but_the_log_counts_only(live):
 def test_the_desk_task_mails_the_report_and_logs_counts(db, tmp_path, monkeypatch):
     """2026-11-14: the first live run died on a missing import in the task path; this runs the task itself."""
     from engine import cloud_desk as cd
-    _lead(db, units=2, ask=535000, offer=475900, intents=("ACCEPT",))
+    _lead(db, units=2, ask=535000, offer=470000, intents=("ACCEPT",))
     db.commit()
     sent = []
     monkeypatch.setenv("SMTP_USER", "jordan@example.test")
@@ -111,7 +111,7 @@ def test_a_thread_closed_by_a_no_or_a_thank_you_is_not_dropped(live):
 
 
 def test_a_note_records_an_offer_saves_facts_then_mails_the_brief(db, tmp_path, monkeypatch):
-    """2026-11-14: 1708 Heck Ave's $397,400 recorded as the offer on the table; 4 Richard Ter's 1,784 sq ft saved and
+    """2026-11-14: 63 Fixture Ave's $390,000 recorded as the offer on the table; 4 Placeholder Ter's 1,784 sq ft saved and
     re-valued before its brief goes out; a true close_replies no longer crashes after a sent reply."""
     from engine import cloud_desk as cd
     from engine import offer_math as om
@@ -125,13 +125,13 @@ def test_a_note_records_an_offer_saves_facts_then_mails_the_brief(db, tmp_path, 
     monkeypatch.setattr(om, "firm_up", lambda s, lead, **k: om.FirmOffer(tier="firm", offer=420000, final=425000))
     hs, rs = heck.property.street_address, rich.property.street_address
     key = "k" * 32
-    note = cd.seal_note([{"street": hs, "offer_on_table": "397,400", "notes": "seller wants a walkthrough",
+    note = cd.seal_note([{"street": hs, "offer_on_table": "390,000", "notes": "seller wants a walkthrough",
                           "followup_at": "2026-11-16T09:30:00", "close_replies": True},
                          {"brief": rs}, {"street": rs, "sqft": 1784, "beds": 4, "baths": 2.5}], cd.public_hex(key))
     out = cd.apply_note(note, key)
     assert out["note_done"] == 3 and out["briefs_mailed"] == 1 and "note_errors" not in out, out
     db.expire_all()
-    assert heck.offer_amount == 397400 and heck.status_stage == "NEGOTIATING" and "walkthrough" in heck.notes
+    assert heck.offer_amount == 390000 and heck.status_stage == "NEGOTIATING" and "walkthrough" in heck.notes
     assert rich.property.sqft == 1784 and sent and sent[0][0].startswith("[njw-brief] ")
     assert "1784 sq ft" in sent[0][1]                                     # the brief ran after the facts were saved
 
@@ -139,11 +139,11 @@ def test_a_note_records_an_offer_saves_facts_then_mails_the_brief(db, tmp_path, 
 def test_a_brief_shows_repairs_rents_and_a_rehabbers_profit_at_each_price(live):
     """2026-11-14, the call with a co-buyer: every number on one page, including what a flipper clears at our price."""
     db = live
-    ld = _lead(db, ask=559000, offer=475900, intents=("ACCEPT",),
+    ld = _lead(db, ask=559000, offer=470000, intents=("ACCEPT",),
                text="Tenant occupied, rents $2,400/mo, sold as-is, needs work.")
     v = ld.property.current_valuation
     assert v is not None and v.arv_estimate
     db.commit()
-    text = ca.brief(db, ld, prices=[475900, 445000])
+    text = ca.brief(db, ld, prices=[470000, 445000])
     assert "repairs $" in text and "$2,400/mo" in text
-    assert "a rehabber paying $475,900: profit" in text and "a rehabber paying $445,000: profit" in text
+    assert "a rehabber paying $470,000: profit" in text and "a rehabber paying $445,000: profit" in text

@@ -267,6 +267,168 @@ def first_defendant(defendant: str) -> str:
     return clean(s.strip(" ,."))
 
 
+# -- equity tiering (2026-11-19, off_market_scraper_blueprints.md section 1, items 1-5) ---------------------------------
+# Public-record screening only: it ranks sheriff sales for the operator's own internal digest (engine/sheriff_digest.py).
+# Nothing here is an appraisal or an opinion of value (N.J.S.A. 45:14F), and no tier ever goes to an owner or an agent.
+STATUTORY_ADJOURNMENTS = 5          # N.J.S.A. 2A:17-36 as amended by P.L.2019, c.71: 2 debtor, 2 lender, 1 agreed
+TIER_A_EQUITY = 150_000.0           # equity estimate >= this: tier A
+TIER_B_EQUITY = 75_000.0            # >= this: tier B; below it tier C
+PARTIAL_PAYOFF_SHARE = 0.25         # payoff under 25% of equalized value: not the first mortgage (see assess_sale)
+URGENT_DAYS = 7                     # a sale this close, or <= 1 adjournment left, sorts first
+URGENT_ADJOURNMENTS_LEFT = 1
+
+# Condo / townhouse community units. MOD-IV's BLDG_DESC carries a builder's model name for many planned-community
+# units ("PAPILLON", "SCH-II TH", "BDR W/DEN"), where a single-family house reads "2.5STY FRAME" or "SPLIT LEVEL".
+# These are HOA units outside the single-family / 2-4 family gate, so they are tier C. Each pattern is deliberately
+# narrow: a false positive only moves a sale to tier C (it is still in the database and still a lead).
+STANDARD_STYLE = re.compile(
+    r"\b(?:\d(?:\.\d)?\s*-?\s*STY|STORY|STORIES|FRAME|BRICK|STONE|STUCCO|RANCH|SPLIT|CAPE|COLONIAL|BI-?LEVEL|TUDOR|"
+    r"VICTORIAN|BUNGALOW|CONTEMP\w*|DUPLEX|2-?FAM\w*|TWO\s*FAM\w*|MULTI\w*)\b", re.I)
+COMMUNITY_MODEL_NAMES = ("PAPILLON", "LA MARGUERITE", "STRATFORD", "WELLINGTON", "EDGEBROOK", "CHESAPEAK")
+BLDG_UNIT_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    # a townhouse marker standing alone: "SCH-II TH", "2 STY TH". \b keeps "5TH" and "SOUTH" out.
+    (re.compile(r"\bTH\b", re.I), "TH (townhouse) in BLDG_DESC"),
+    (re.compile(r"\bTOWN\s?-?HO(?:ME|USE)S?\b|\bTWNHS\w*\b|\bTOWNHSE\b", re.I), "townhouse in BLDG_DESC"),
+    # "BDR W/DEN": a bedroom-count floor plan, how condo unit types are described (a house is never "2 BDR W/DEN").
+    (re.compile(r"\bBDRS?\b", re.I), "BDR floor-plan descriptor"),
+    (re.compile(r"\bW\s*/\s*DEN\b", re.I), "W/DEN floor-plan descriptor"),
+    (re.compile(r"\bCONDO(?:MINIUM)?S?\b", re.I), "condominium in BLDG_DESC"),
+    (re.compile(r"\bGARDEN\s+APT\w*\b", re.I), "garden apartment in BLDG_DESC"),
+    (re.compile(r"\bUNIT\b", re.I), "UNIT in BLDG_DESC"),
+]
+# In the sheriff's address line a unit is written "UNIT 4B", "APT 12", "#3": the sale is one unit of a larger parcel.
+ADDRESS_UNIT_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\bUNIT\b", re.I), "'Unit' in the address"),
+    (re.compile(r"\bAPT\b\.?", re.I), "'Apt' in the address"),
+    (re.compile(r"#\s*\d", re.I), "'#<number>' in the address"),
+]
+
+
+def unit_markers(bldg_desc: str | None, address: str | None) -> list[str]:
+    """Reasons this sale is a condo / townhouse community unit (empty list = no marker found)."""
+    out: list[str] = []
+    desc = clean(bldg_desc or "")
+    if desc:
+        for pat, reason in BLDG_UNIT_PATTERNS:
+            if pat.search(desc):
+                out.append(reason)
+        # a builder's model name counts only when the descriptor has no ordinary construction word
+        if not STANDARD_STYLE.search(desc):
+            upper = desc.upper()
+            for name in COMMUNITY_MODEL_NAMES:
+                if name in upper:
+                    out.append(f"community model name {name} in BLDG_DESC")
+                    break
+    addr = clean(address or "")
+    for pat, reason in ADDRESS_UNIT_PATTERNS:
+        if addr and pat.search(addr):
+            out.append(reason)
+    return out
+
+
+def ch123_row(mun_code: str | None, table: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """The town's row of the Division of Taxation's Chapter 123 table (config/streams/nj_chapter123_ratios.yaml)."""
+    if not mun_code:
+        return None
+    if table is None:
+        from engine.streams.s6_tax_appeals import load_ratio_table
+        table = load_ratio_table()
+    row = (table.get("ratios") or {}).get(str(mun_code).zfill(4))
+    return row if row and row.get("avg") else None
+
+
+def adjournments_left(used: int | None) -> int:
+    """N.J.S.A. 2A:17-36 as amended by P.L.2019, c.71: five adjournments in all (2 debtor, 2 lender, 1 agreed); more only
+    by court order, so the count never goes below zero."""
+    return max(STATUTORY_ADJOURNMENTS - int(used or 0), 0)
+
+
+def frfpa_queue(occupancy: str | None, absentee: bool | None) -> str:
+    """Which outreach list a sale belongs on (FRFPA, N.J.S.A. 46:10B-53 to -68, applies to an owner-occupied 1-4 family).
+
+    presumed_exempt   the sheriff's notice says VACANT, or the tax-bill mailing address is elsewhere (absentee): confirm
+                      occupancy before pricing below 82% (crm.confirm_occupancy), the listing agent when it is listed,
+                      letters otherwise.
+    frfpa_letters_only  OWNER / OCCUPIED / unknown occupancy with a non-absentee (or unknown) mailing address: treated
+                      as covered, so letters only, with the HUD / LSNJ help lines, 82% of fair market value and never a
+                      promise to stop or postpone the sale (engine/direct_mail.py wording)."""
+    if (occupancy or "").upper() == "VACANT" or absentee is True:
+        return "presumed_exempt"
+    return "frfpa_letters_only"
+
+
+def assess_sale(*, net_value: float | None, mun_code: str | None, payoff: float | None, prior_liens: float | None,
+                bldg_desc: str | None, address: str | None, occupancy: str | None, absentee: bool | None,
+                adjournments_used: int | None, table: dict[str, Any] | None = None) -> dict[str, Any]:
+    """The equity tier and queue of one sheriff sale; the keys are added to the SHERIFF_SALE signal's metadata.
+
+    Equalized value = MOD-IV NET_VALUE / (Chapter 123 average ratio / 100) for the town. The ratio is used as printed
+    (a town printed above 100% makes the value lower than the assessment: the conservative direction). Equity estimate
+    = equalized value - payoff - the prior liens the notice says the sale is subject to. Tier A >= $150,000, B >=
+    $75,000, else C.
+      * Unit guard: a condo / townhouse community unit (BLDG_DESC model name / TH / W/DEN, 'Unit' in the address) is C.
+      * Partial-payoff guard: a payoff under 25% of equalized value is an association, municipal or second-lien
+        foreclosure; the first mortgage is not in the figure, so it is C and no equity is stated.
+      * A missing ratio, assessment or payoff = no tier (tier None) and a note, never a guess.
+    """
+    used = int(adjournments_used or 0)
+    out: dict[str, Any] = {
+        "net_value": net_value, "bldg_desc": clean(bldg_desc or "") or None, "tier": None, "tier_flags": [],
+        "tier_note": None, "ch123_ratio_pct": None, "equalized_value": None, "equity_estimate": None,
+        "frfpa_queue": frfpa_queue(occupancy, absentee),
+        "absentee_owner": ("yes" if absentee else "no") if absentee is not None else None,
+        "adjournments_used": used, "adjournments_left": adjournments_left(used),
+    }
+    flags: list[str] = out["tier_flags"]
+    units = unit_markers(bldg_desc, address)
+    row = ch123_row(mun_code, table)
+    if row:
+        out["ch123_ratio_pct"] = float(row["avg"])
+    if net_value and row:
+        out["equalized_value"] = round(float(net_value) / (float(row["avg"]) / 100.0))
+    liens = float(prior_liens or 0)
+    if units:
+        flags.append("condo_townhouse_unit")
+        out["tier"] = "C"
+        out["tier_note"] = "condo / townhouse community unit: " + "; ".join(units)
+        if out["equalized_value"] and payoff:       # shown for the record; the tier stays C
+            out["equity_estimate"] = round(out["equalized_value"] - float(payoff) - liens)
+        return out
+    if not net_value:
+        flags.append("no_assessment")
+        out["tier_note"] = "no tier: no MOD-IV assessment (parcel not matched)"
+        return out
+    if not row:
+        flags.append("no_ratio")
+        out["tier_note"] = f"no tier: no Chapter 123 ratio for municipality code {mun_code or '?'}"
+        return out
+    if not payoff:
+        flags.append("no_payoff")
+        out["tier_note"] = "no tier: the notice gives no upset, judgment or amount due"
+        return out
+    equalized = out["equalized_value"]
+    if float(payoff) < PARTIAL_PAYOFF_SHARE * equalized:
+        flags.append("partial_payoff")
+        out["tier"] = "C"
+        out["tier_note"] = ("payoff under 25% of the equalized value: an association, municipal or second-lien "
+                            "foreclosure; the first mortgage is not in the figure, so no equity is stated")
+        return out
+    equity = round(equalized - float(payoff) - liens)
+    out["equity_estimate"] = equity
+    out["tier"] = "A" if equity >= TIER_A_EQUITY else "B" if equity >= TIER_B_EQUITY else "C"
+    return out
+
+
+def sale_sort_key(sale_date: date | None, left: int | None, tier: str | None, today: date) -> tuple:
+    """Urgent first (sale within 7 days, or <= 1 adjournment left), then tier A before B before C before none, then the
+    sale date. Past sales sort last."""
+    days = (sale_date - today).days if sale_date else None
+    urgent = days is not None and days >= 0 and (days <= URGENT_DAYS or (left is not None
+                                                                         and left <= URGENT_ADJOURNMENTS_LEFT))
+    rank = {"A": 0, "B": 1, "C": 2}.get(tier or "", 3)
+    return (0 if urgent else 1, rank, sale_date or date.max)
+
+
 def severity_for(sale_date: date | None, today: date | None = None) -> float:
     today = today or date.today()
     if sale_date is None:
@@ -351,6 +513,9 @@ class SheriffSaleAgent(BaseAgent):
             if limit and len(candidates) >= int(limit):
                 break
         ctx.note(f"{len(candidates)} open sheriff sales within {horizon_days} days across {len(counties)} counties")
+        if ctx.metrics.get("sheriff_no_ratio"):
+            ctx.note(f"{ctx.metrics['sheriff_no_ratio']} sale(s) have no Chapter 123 ratio on file (no tier): "
+                     "refresh config/streams/nj_chapter123_ratios.yaml")
 
         # Anything from these counties we didn't see this run and whose sale date passed is stale.
         stale = ctx.session.scalars(select(DistressSignal).where(
@@ -476,6 +641,16 @@ class SheriffSaleAgent(BaseAgent):
             "parcel_matched": feature is not None,
             "detail_url_at_scrape": listing.detail_url,
         }
+        # equity tier + FRFPA queue + adjournments left (new keys only: the other streams read the keys above)
+        tier = assess_sale(
+            net_value=prop.assessed_total, mun_code=prop.mun_code, payoff=d.get("payoff_estimate"),
+            prior_liens=d.get("prior_liens"), bldg_desc=prop.building_desc, address=address,
+            occupancy=d.get("occupancy"), absentee=prop.is_absentee,
+            adjournments_used=d.get("adjournments_total", 0))
+        meta.update(tier)
+        ctx.bump(f"sheriff_tier_{(tier['tier'] or 'none').lower()}")
+        if "no_ratio" in tier["tier_flags"]:
+            ctx.bump("sheriff_no_ratio")
         _, sig_created = upsert_signal(
             ctx.session, prop, signal_type=SignalType.SHERIFF_SALE, source=SOURCE,
             source_ref=f"{listing.county}:{listing.sheriff_number}",

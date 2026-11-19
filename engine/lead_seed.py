@@ -65,20 +65,40 @@ def _resolve_state(spec: dict[str, Any], zip5: str | None) -> str:
     return state
 
 
-def _existing(session: Session, street: str, town: str | None) -> Any:
-    from engine import gmail_autopilot as gm
-    try:
-        lead_id = gm.resolve_lead(session, street)
-    except Exception:                                   # noqa: BLE001 - no / ambiguous match: look for a new house
+def _existing(session: Session, street: str, town: str | None, state: str | None = None, zip5: str | None = None) -> Any:
+    """The lead already on this house, or None. Never across states or ZIPs (audit M-P1-4, 2026-11-19: the same street and the
+    same 6-letter town prefix in another state, "Franklin" OH vs "Franklin Twp" NJ, overwrote the wrong lead): a candidate must
+    be on the same normalized street, in the stated state (`state` None = the spec named neither a state nor a ZIP, so the
+    one street + town match decides) and, when both ZIPs are known, in the same 5-digit ZIP. More than one candidate = no
+    match (a new house), as before."""
+    from sqlalchemy import select
+
+    from core.states import property_state
+    from core.text import normalize_street
+    from db.models import Lead, Property
+    want = normalize_street(street)
+    if not want or session is None:
         return None
-    from db.models import Lead
-    lead = session.get(Lead, lead_id) if isinstance(lead_id, int) else lead_id
-    if lead is None or lead.property is None:
-        return None
-    here = {(lead.property.city or "").lower(), (lead.property.municipality or "").lower()}
-    if town and not any(x.startswith(town.lower()[:6]) for x in here if x):
-        return None                                     # the same street in another town is another house
-    return lead
+    rows = session.scalars(select(Lead).join(Property, Lead.property_id == Property.id)
+                           .where(Property.street_address.ilike(f"%{street.strip()}%")).limit(50)).all()
+    found = []
+    for lead in rows:
+        prop = lead.property
+        if prop is None:
+            continue
+        have = normalize_street(prop.street_address)
+        if have != want and not have.startswith(want + " "):         # "1 MAIN ST" is not "11 MAIN ST"
+            continue
+        if state and property_state(prop) != state:
+            continue
+        pz = str(prop.zip_code or "")[:5]
+        if zip5 and pz and re.fullmatch(r"\d{5}", pz) and pz != zip5[:5]:
+            continue
+        here = {(prop.city or "").lower(), (prop.municipality or "").lower()}
+        if town and not any(x.startswith(town.lower()[:6]) for x in here if x):
+            continue                                    # the same street in another town is another house
+        found.append(lead)
+    return found[0] if len(found) == 1 else None
 
 
 def upsert_lead(session: Session, spec: dict[str, Any], *, gis: Any = None, underwriter: Any = None,
@@ -96,7 +116,11 @@ def upsert_lead(session: Session, spec: dict[str, Any], *, gis: Any = None, unde
     county = (str(spec.get("county") or "").strip().title() or None)
     zip5 = _zip_of(spec)
     state = _resolve_state(spec, zip5)
-    lead = _existing(session, street, city)
+    stated = bool(str(spec.get("state") or "").strip() or zip5)        # a bare update ("13 White Oak", no state / ZIP) matches by street + town
+    lead = _existing(session, street, city, state if stated else None, zip5)
+    if lead is not None and not stated:
+        from core.states import property_state
+        state = property_state(lead.property)
     created = lead is None
     if created:
         if not county:
@@ -128,9 +152,12 @@ def upsert_lead(session: Session, spec: dict[str, Any], *, gis: Any = None, unde
     raw = dict(prop.raw_json or {})
     ask = _num(spec.get("list_price"))
     mls = str(spec.get("mls_number") or "").strip() or None
-    ref = f"op:{mls or re.sub(r'[^A-Z0-9]+', '-', normalize_street(street)).strip('-')}"[:200]
     from sqlalchemy import select
     lst = session.scalar(select(Listing).where(Listing.property_id == prop.id, Listing.source == SOURCE))
+    # (source, source_ref) is unique: the same street in another state / ZIP is another house (M-P1-4), so a NEW listing's ref
+    # carries the state and ZIP; an existing listing keeps the ref it was stored under
+    ref = (lst.source_ref if lst is not None else
+           f"op:{mls or re.sub(r'[^A-Z0-9]+', '-', normalize_street(street)).strip('-')}-{state}-{zip5 or prop.zip_code or ''}"[:200])
     if lst is None and (ask or created):
         lst = Listing(property_id=prop.id, source=SOURCE, source_ref=ref, status="for_sale", address=street,
                       city=city or prop.city, zip_code=zip5 or prop.zip_code, list_price=ask, days_on_market=0,
@@ -182,14 +209,56 @@ def upsert_lead(session: Session, spec: dict[str, Any], *, gis: Any = None, unde
             session.flush()
         except Exception as exc:                        # noqa: BLE001 - priced by the daily valuation pass instead
             log.warning("upsert_lead underwrite failed: %s", type(exc).__name__)
+    raw = prop.raw_json or {}
     if raw.get("operator_arv") or raw.get("operator_rehab"):
         try:
             from engine.underwriter import reprice
-            reprice(session, prop)
+            if prop.current_valuation is None:
+                seed_valuation(session, prop)           # a national / unmatched house has no comps pull: the operator's numbers price it
+            a = (prop.current_valuation.assumptions_json or {}) if prop.current_valuation is not None else {}
+            applied = (not raw.get("operator_arv") or a.get("arv_from_operator") == float(raw["operator_arv"])) and (
+                not raw.get("operator_rehab") or a.get("rehab_from_operator") == float(raw["operator_rehab"]))
+            if prop.current_valuation is not None and not applied:
+                reprice(session, prop)
         except Exception as exc:                        # noqa: BLE001
             log.warning("upsert_lead reprice failed: %s", type(exc).__name__)
     session.flush()
     return lead, created
+
+
+def seed_valuation(session: Session, prop: Any) -> Any:
+    """A house the valuation pass could not price (a national / unmatched listing has no parcel, no coordinates and no comps
+    pull) gets its Valuation from the operator's own ARV and rehab (audit M-P1-3, 2026-11-19). A minimal current valuation is
+    written from `operator_arv` / `operator_rehab` / `operator_comps` and run through `underwriter.reprice`, which prices it
+    with the house's own state costs (`property_state`, quant pricing, the state's transfer tax). Confidence reflects how few
+    comps there are, so pre-flight keeps an uncompared house on HOLD. None when the operator gave no ARV."""
+    from datetime import date
+
+    from db.models import Valuation, utcnow
+    from engine import rehab as rehab_model
+    from engine.underwriter import reprice
+    raw = prop.raw_json or {}
+    arv = float(raw.get("operator_arv") or 0)
+    if not arv or prop.current_valuation is not None:
+        return prop.current_valuation
+    rehab = float(raw.get("operator_rehab") or 0)
+    if not rehab:
+        if not prop.sqft:
+            return None                                 # no scope, no living area: nothing to price a rehab from
+        rehab = float(rehab_model.estimate(prop.sqft, prop.year_built, units=prop.dwellings).cost)
+    comps = [c for c in (raw.get("operator_comps") or []) if isinstance(c, dict)]
+    for old in prop.valuations:
+        old.is_current = False
+    val = Valuation(property=prop, arv_estimate=arv, as_is_value=None, est_repair_cost=rehab, rehab_tier=None,
+                    confidence_score=float(min(70, 35 + 10 * len(comps))), comps_json=comps, comp_count=len(comps),
+                    comp_source="operator", sqft_used=prop.sqft, is_current=True, calculated_at=utcnow(),
+                    assumptions_json={"arv_before_tax_drag": arv, "repairs_confirmed": True, "operator_seed": True,
+                                      "sqft_source": prop.sqft_source or "none", "flags": [],
+                                      "comp_notes": ["seeded from the operator's ARV and rehab: no comps were pulled"],
+                                      "valued_on": date.today().isoformat(), "outlier_guard": {}})
+    session.add(val)
+    session.flush()
+    return reprice(session, prop) or val
 
 
 def _phone(v: Any) -> str | None:

@@ -1,4 +1,4 @@
-"""Deal locks (operator 2026-11-14, after the desk answered 1534 Asbury Ave's "Not interested ... client not interested
+"""Deal locks (operator 2026-11-14, after the desk answered 27 Demo Ave's "Not interested ... client not interested
 in assignment of contract" with the same ceiling e-mail and PDF it had sent two days earlier, assignment line and all).
 
 Three per-deal switches, kept in swarm_state `deal_locks` and set by sealed-note items:
@@ -103,7 +103,7 @@ def human_only(session: Session, lead_id: int | None = None, email: str | None =
 
 
 # -- the ceiling goes out once per house (operator 2026-11-14, Rule C) ---------------------------------------------
-# 1534 Asbury Ave got the same "$511,800 ceiling" e-mail twice, two days apart. A second ceiling / best-and-final /
+# 27 Demo Ave got the same "$515,000 ceiling" e-mail twice, two days apart. A second ceiling / best-and-final /
 # "my max" e-mail on one house is refused at agent_outreach.deliver, whoever drafted it.
 CEILING = re.compile(r"\b(?:my ceiling (?:is|stays)|best and final|my (?:max|maximum)(?: on [^.?!\n]{1,60})? is)\b", re.I)
 
@@ -166,7 +166,7 @@ DEAD_STAGES = {"DEAD", "DO_NOT_CONTACT"}
 
 
 def walkthrough(session: Session | None, lead_id: int | None) -> dict[str, Any] | None:
-    """A confirmed walkthrough kept on the deal (operator 2026-11-18, 1102 4th Ave: Thursday 2:00 PM with Stacy Stefani,
+    """A confirmed walkthrough kept on the deal (operator 2026-11-18, 14 Example Ave: Thursday 2:00 PM with Pat Example,
     confirmed by her at 4:22 PM): {"when", "with", "confirmed", "source"}. Shown in `[njw-brief]` and the hold alert;
     nothing automatic ever reschedules, cancels or re-asks it (a human-only deal sends nothing by itself)."""
     if session is None or lead_id is None:
@@ -185,8 +185,8 @@ def set_walkthrough(session: Session, lead_id: int, when: str, with_name: str, c
 
 
 def status_check(session: Session | None, lead_id: int | None) -> dict[str, Any] | None:
-    """A listing the operator flagged as unconfirmed (operator 2026-11-18: 1708 Heck Ave "Pending" since 11/14,
-    139 Aycrigg Ave "removed" 11/4): {"status", "since", "source"} or None. While flagged the desk pitches it to no partner
+    """A listing the operator flagged as unconfirmed (operator 2026-11-18: 63 Fixture Ave "Pending" since 11/14,
+    19 Dummy Ave "removed" 11/4): {"status", "since", "source"} or None. While flagged the desk pitches it to no partner
     (memo, teaser, sweep), sends no cold e-mail about it and spends no live re-value on it; answers to an agent who
     wrote back still go. Cleared with a note's `{"status_check": false}` once the listing is confirmed live."""
     if session is None or lead_id is None:
@@ -213,7 +213,7 @@ def clear_status_check(session: Session, lead_id: int) -> None:
 
 def locked_fee(session: Session | None, lead_id: int | None, email: str | None = None) -> float | None:
     """The buyout fee for this deal: the one already quoted to this partner (`partner_fees.locked`), else the deal's
-    default for new partners (`partner_fees.default`, 2026-11-18: $20,000 on 1102 4th Ave once the contract arrived),
+    default for new partners (`partner_fees.default`, 2026-11-18: $20,000 on 14 Example Ave once the contract arrived),
     else the deal's locked fee (Prompt 4 item 4.2: {"locked_fee": N}). None = the profit tier decides."""
     if session is None or lead_id is None:
         return None
@@ -253,7 +253,7 @@ def set_locked_fee(session: Session, lead_id: int, fee: float) -> None:
 
 
 def tabled(session: Session | None, lead_id: int | None) -> dict[str, Any] | None:
-    """The deal is tabled (operator 2026-11-18, 106 Rockland Ln: the seller's floor is $810,000, above anything a
+    """The deal is tabled (operator 2026-11-18, a deal whose seller's floor is above anything a
     partner would pay): {"since", "seller_floor", "reason"} or None. No partner note, sweep or memo goes out on it."""
     if session is None or lead_id is None:
         return None
@@ -380,7 +380,7 @@ def disclosure(session: Session | None, lead_id: int | None, company: str) -> st
         return (f"Who's buying: {company or 'I'}, an investor buying directly as a principal, not a licensed agent; I "
                 "close in my own name or in a joint-venture entity I'm a member of, and this offer is not assigned or "
                 "sold to anyone for a fee.")
-    return hc.investor_disclosure(company)
+    return hc.investor_disclosure(company, hc.lead_state_of(session, lead_id))
 
 
 def _assignable(session: Session | None, lead_id: int | None) -> bool:
@@ -401,7 +401,7 @@ def short_disclosure(session: Session | None, lead_id: int | None, company: str 
     if not _assignable(session, lead_id):
         return ("I'm an investor buying directly as a principal, cash and as-is, not a licensed agent; I close in my own "
                 "name or a joint-venture entity I'm a member of, and the offer is not assigned.")
-    return hc.conversational_disclosure(company)
+    return hc.conversational_disclosure(company, hc.lead_state_of(session, lead_id))
 
 
 def buyer_name(session: Session | None, lead_id: int | None) -> str:

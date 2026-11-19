@@ -348,8 +348,8 @@ def test_an_old_opener_with_a_title_cased_ordinal_is_fixed_at_send_time(db, oper
     from engine import agent_outreach as ao
     from tests.factories import make_lead
     lead = make_lead(db, sheriff_days=None, stale_listing=True, list_price=420000, listing_text=TEXT)
-    lead.property.street_address = "301 W 22ND ST"
-    lead.prewritten_opener = "I saw 301 W 22Nd St has a pool that needs work. Is it still available, or is it " \
+    lead.property.street_address = "35 W 22ND ST"
+    lead.prewritten_opener = "I saw 35 W 22Nd St has a pool that needs work. Is it still available, or is it " \
                              "already in attorney review?"
     db.commit()
     body = ao.prewritten_body(lead)

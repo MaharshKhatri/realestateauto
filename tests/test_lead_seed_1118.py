@@ -143,3 +143,88 @@ def test_the_note_runner_reports_a_blocked_state_as_bad_value_without_the_street
     assert out["item_status"] == ["0:upsert_lead:err=ValueError/bad_value"]
     assert out.get("leads_created", 0) == 0
     assert "main st" not in " ".join(out["item_status"]).lower()
+
+
+# -- 2026-11-19 audit: never match across states or ZIPs; a house with no comps pull is priced from the operator's numbers ---
+def _spec2(**kw):
+    return {"address": "5 Oak St", "list_price": 250000, **kw}
+
+
+NJ_FRANKLIN = _spec2(city="Franklin Twp", county="Somerset", state="NJ", zip="08873")
+OH_FRANKLIN = _spec2(city="Franklin", county="Warren", state="OH", zip="45005", arv=300000, est_rehab=40000, max_seller_offer=190000)
+
+
+def test_the_same_street_and_town_prefix_in_another_state_is_a_new_house_not_an_overwrite(live):
+    db = live
+    from db.models import Lead
+    nj, _ = lead_seed.upsert_lead(db, dict(NJ_FRANKLIN), gis=NoParcel(), underwriter=NoUnderwrite())
+    db.commit()
+    oh, created = lead_seed.upsert_lead(db, dict(OH_FRANKLIN), gis=NoParcel(), underwriter=NoUnderwrite())
+    db.commit()
+    assert created and oh.id != nj.id and db.query(Lead).count() == 2
+    assert nj.property.state_code == "NJ" and oh.property.state_code == "OH"
+    assert "operator_arv" not in (nj.property.raw_json or {}) and oh.property.raw_json["operator_arv"] == 300000
+    assert nj.property.county == "Somerset" and oh.property.county == "Warren"
+
+
+def test_the_same_street_in_another_zip_of_the_same_state_is_another_house(live):
+    db = live
+    from db.models import Lead
+    a, _ = lead_seed.upsert_lead(db, {**NJ_FRANKLIN, "city": "Lodi", "county": "Bergen", "zip": "07644"},
+                                 gis=NoParcel(), underwriter=NoUnderwrite())
+    b, created = lead_seed.upsert_lead(db, {**NJ_FRANKLIN, "city": "Lodi", "county": "Bergen", "zip": "07645"},
+                                       gis=NoParcel(), underwriter=NoUnderwrite())
+    assert created and a.id != b.id and db.query(Lead).count() == 2
+    again, created = lead_seed.upsert_lead(db, {**NJ_FRANKLIN, "city": "Lodi", "county": "Bergen", "zip": "07644",
+                                                "notes": "same house"}, gis=NoParcel(), underwriter=NoUnderwrite())
+    assert not created and again.id == a.id
+
+
+def test_an_update_in_the_same_state_still_matches_and_a_bare_update_finds_a_non_jersey_lead(live):
+    db = live
+    oh, _ = lead_seed.upsert_lead(db, dict(OH_FRANKLIN), gis=NoParcel(), underwriter=NoUnderwrite())
+    db.commit()
+    same, created = lead_seed.upsert_lead(db, {**OH_FRANKLIN, "list_price": 240000}, gis=NoParcel(), underwriter=NoUnderwrite())
+    assert not created and same.id == oh.id
+    bare, created = lead_seed.upsert_lead(db, {"address": "5 Oak St", "city": "Franklin", "notes": "bare update"},
+                                          gis=NoParcel(), underwriter=NoUnderwrite())
+    assert not created and bare.id == oh.id and "bare update" in bare.notes
+
+
+def test_a_house_with_no_comps_pull_is_priced_from_the_operators_arv_and_rehab_with_its_own_state_costs(live):
+    db = live
+    oh, _ = lead_seed.upsert_lead(db, dict(OH_FRANKLIN), gis=NoParcel(), underwriter=NoUnderwrite())
+    v = oh.property.current_valuation
+    assert v is not None and v.is_current
+    a = v.assumptions_json
+    assert a["arv_from_operator"] == 300000 and a["rehab_from_operator"] == 40000 and v.est_repair_cost == 40000
+    assert a["listing"]["list_price"] == 250000 and v.verdict
+    assert float(v.confidence_score) < 45                    # no comps: pre-flight keeps it on HOLD, only a person prices it
+    nj, _ = lead_seed.upsert_lead(db, {**NJ_FRANKLIN, "address": "6 Oak St", "arv": 500000, "est_rehab": 60000},
+                                  gis=NoParcel(), underwriter=NoUnderwrite())
+    assert nj.property.current_valuation is not None and nj.property.current_valuation.assumptions_json["arv_from_operator"] == 500000
+    none, _ = lead_seed.upsert_lead(db, {**NJ_FRANKLIN, "address": "7 Oak St"}, gis=NoParcel(), underwriter=NoUnderwrite())
+    assert none.property.current_valuation is None            # no operator numbers: nothing is invented
+
+
+def test_seeded_operator_comps_count_and_raise_the_confidence(live):
+    db = live
+    lead, _ = lead_seed.upsert_lead(db, dict(OH_FRANKLIN), gis=NoParcel(), underwriter=NoUnderwrite())
+    prop = lead.property
+    comps = [{"address": f"{i} Elm St", "sold_price": 290000 + i, "sold_date": "2026-09-01", "bucket": "renovated",
+              "source": "operator"} for i in range(3)]
+    prop.raw_json = {**prop.raw_json, "operator_comps": comps}
+    for old in prop.valuations:
+        old.is_current = False
+    db.flush()
+    v = lead_seed.seed_valuation(db, prop)
+    assert v.comp_count == 3 and v.confidence_score == 65 and v.assumptions_json["arv_from_operator"] == 300000
+
+
+def test_a_state_named_without_a_zip_still_never_matches_a_lead_in_another_state(live):
+    db = live
+    from db.models import Lead
+    nj, _ = lead_seed.upsert_lead(db, dict(NJ_FRANKLIN), gis=NoParcel(), underwriter=NoUnderwrite())
+    oh, created = lead_seed.upsert_lead(db, _spec2(city="Franklin", county="Warren", state="OH"), gis=NoParcel(),
+                                        underwriter=NoUnderwrite())
+    assert created and oh.id != nj.id and oh.property.state_code == "OH" and db.query(Lead).count() == 2

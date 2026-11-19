@@ -416,7 +416,7 @@ def build_packet(lead: Lead, agent: Contact | None = None, generate_loi: bool = 
         terms = [f"Offer: {hc.money(anchor)} cash, as-is." + (" A 1-page written offer is attached." if attach else "")]
         if hc.net_to_seller_on():
             terms.append(hc.net_to_seller_line())    # operator 2026-11-17: the three reasons it nets the seller more
-        # a tenant-occupied house gets both structures (2026-11-14, 1102 4th Ave): vacant at the offer, or the lease
+        # a tenant-occupied house gets both structures (2026-11-14, 14 Example Ave): vacant at the offer, or the lease
         # assumed for less (engine/reply_negotiator.py::tenant_option_line)
         from engine import reply_negotiator as _rn
         if anchor and _rn.tenants_in_place(session, lead, set(flags)):
@@ -445,7 +445,7 @@ def build_packet(lead: Lead, agent: Contact | None = None, generate_loi: bool = 
                           + _rnb.ballpark_sentence(ballpark)]
             reasons.append("ballpark")
         elif again:
-            # Rule 2 (operator 2026-11-16, 13 N 6th Ave: "What's your offer?" after we had asked the seller's net): never
+            # Rule 2 (operator 2026-11-16, 9 N Example Ave: "What's your offer?" after we had asked the seller's net): never
             # the same net question twice; ask strictly for the facts the number still needs.
             facts = _missing_facts(lead, session)
             paragraphs = [("Thanks for getting back to me. " if answered else first_line)
@@ -457,16 +457,14 @@ def build_packet(lead: Lead, agent: Contact | None = None, generate_loi: bool = 
                         + ("" if "ASKS_ROLE" in flags else
                            "I'm an investor buying for myself or a partner investor, with no buyer's agent. ")
                         + "If it's a number I can do, I'll send the written offer the same day."
-                        # "would you be interested in showing it?" (2026-11-10, 26 Plains Gap Road): answered here too
+                        # "would you be interested in showing it?" (2026-11-10, 26 Demo Road): answered here too
                         + (" " + hc.agent_showing_line(_virtual_walker(session, lead)) if "ASKS_SHOWING" in flags
                            else "")]
         terms = [("That's a ballpark from public sales and my repair estimate, not a written offer; the written offer "
                   "follows once the seller is in that range." if "ballpark" in reasons else
                   "No price from me yet: I'd rather hear the seller's number than send one that misses."),
                  "Cash, as-is, no mortgage or appraisal contingency; "
-                 + {"PA": "a 10-business-day inspection and due-diligence period.",
-                    "NY": "an attorney-drafted contract and a 10-business-day inspection."}.get(
-                     lead_state(lead), "attorney review and an inspection period.")]
+                 + __import__("core.states", fromlist=["ask_first_terms"]).ask_first_terms(lead_state(lead))]
     else:
         paragraphs = [
             f"Quick question on your listing at {st}" + (f" in {town}" if town else "") + ". "
@@ -531,7 +529,11 @@ def build_packet(lead: Lead, agent: Contact | None = None, generate_loi: bool = 
         packet.warnings.extend(gate.reasons)
     if generate_loi and kind == "offer" and session is not None:
         try:
-            g = generate(session, lead, "loi", price=anchor, out_root=out_root)
+            # the LOI's possession wording follows the price it carries (2026-11-19, M-P0-1): when this e-mail offers the
+            # two structures, the offer it states is the delivered-vacant price, so the LOI says "Vacant at closing"
+            from engine import reply_negotiator as _rn3
+            g = generate(session, lead, "loi", price=anchor, out_root=out_root,
+                         tenant_options=bool(anchor and _rn3.tenants_in_place(session, lead, set(flags))))
             packet.loi_files = {p.suffix.lstrip("."): str(p) for p in g.paths}
         except ContractBlocked as exc:
             packet.warnings.extend(exc.reasons)
@@ -579,7 +581,7 @@ def last_touch(session: Session, lead: Lead) -> str | None:
 def past_touch2(session: Session, lead: Lead) -> bool:
     """The conversation went past the opener: one of our e-mails to the agent went out after their first answer.
 
-    Touch 2 ("Thanks for getting back to me on ...") answers the agent's FIRST reply. 2026-11-12, 181 Central Ave: the
+    Touch 2 ("Thanks for getting back to me on ...") answers the agent's FIRST reply. 2026-11-12, 52 Placeholder Ave: the
     agent had asked our max, been told it, and said no; eight days later her follow-up came due and the morning batch
     sent the opening "what would the seller need to net?" note again ("Hi we went thru this already")."""
     first = session.scalar(select(func.min(Interaction.occurred_at)).where(
@@ -600,7 +602,7 @@ def prewritten_body(lead: Lead) -> str | None:
     from core.states import lead_state
     from engine.ai_jobs import valid_opener
     p = lead.property
-    # "301 W 22Nd St": openers written before 2026-11-15 got the street from str.title(); ordinals go lower case
+    # "35 W 22Nd St": openers written before 2026-11-15 got the street from str.title(); ordinals go lower case
     text = re.sub(r"\b(\d+)(St|Nd|Rd|Th)\b", lambda m: m.group(1) + m.group(2).lower(), text)
     return valid_opener(text, lead_state(lead), p.street_address if p is not None else None)
 
@@ -841,6 +843,144 @@ def unbounce(session: Session, email: str) -> bool:
     return changed
 
 
+LEDGER_KEY = "send_ledger"      # swarm_state: every e-mail deliver() put on the wire (id, lead, kind): counts nothing, names no one
+
+
+def _after_send(session: Session, packet: AgentPacket, message_id: str, acct: Any, ceiling: bool, engaged: bool,
+                now: datetime | None) -> None:
+    """Bookkeeping after SMTP accepted the message, and a COMMIT: the Message-ID is durable before any caller step that
+    could raise (a later mutation in a note item, the LOI record, a calendar hook). Never raises: the e-mail is already out
+    and a retry would send it twice."""
+    from db.models import SwarmState, utcnow
+    from engine import deal_locks as dl
+    from engine import sender_pool as sp
+    try:
+        if ceiling:
+            dl.record_ceiling(session, packet.lead_id)
+        sp.record_send(session, acct.id, message_id, to=packet.agent_email, now=now)
+    except Exception:                                        # noqa: BLE001 - the send happened
+        log.exception("send bookkeeping failed after the e-mail went out")
+    try:
+        row = session.get(SwarmState, LEDGER_KEY)
+        items = list((row.value_json or {}).get("items") or []) if row is not None else []
+        items.append({"mid": message_id, "lead": packet.lead_id, "contact": packet.agent_contact_id,
+                      "kind": packet.kind, "subject": (packet.subject or "")[:200], "engaged": bool(engaged),
+                      "at": utcnow().isoformat(timespec="seconds")})
+        if row is None:
+            row = SwarmState(key=LEDGER_KEY, value_json={})
+            session.add(row)
+        row.value_json = {"items": items[-400:]}
+        session.commit()
+    except Exception:                                        # noqa: BLE001
+        log.exception("could not commit the send ledger")
+        try:
+            session.rollback()
+        except Exception:                                    # noqa: BLE001
+            pass
+
+
+def sent_since(session: Session, lead_id: int | None, since_utc: datetime) -> bool:
+    """An e-mail for this lead went out (its Message-ID is in the ledger) at or after a naive-UTC time. The cloud desk
+    uses it to never retry a note item whose e-mail already left."""
+    from db.models import SwarmState
+    if lead_id is None:
+        return False
+    row = session.get(SwarmState, LEDGER_KEY)
+    for e in ((row.value_json or {}).get("items") or []) if row is not None else []:
+        try:
+            if int(e.get("lead") or 0) == int(lead_id) and datetime.fromisoformat(str(e["at"])) >= since_utc:
+                return True
+        except (TypeError, ValueError, KeyError):
+            continue
+    return False
+
+
+def minimal_send_record(session: Session, *, lead_id: int, contact_id: int | None, message_id: str, subject: str,
+                        kind: str, engaged: bool, now: datetime | None) -> Interaction:
+    """The least a sent e-mail leaves behind when the full record (stage, offer, follow-up) could not be written: an
+    Interaction carrying its Message-ID, so the agent's reply finds the lead and nothing re-sends it."""
+    inter = Interaction(lead_id=lead_id, contact_id=contact_id, channel="email_smtp", outcome="AGENT_FOLLOWUP_SENT",
+                        notes=(subject or "")[:300], email_message_id=message_id,
+                        debrief_json={"packet": {"kind": kind}, "engaged": bool(engaged), "minimal_record": True},
+                        occurred_at=_eastern(now))
+    session.add(inter)
+    session.flush()
+    return inter
+
+
+def persist_sent(session: Session, record: Any, minimal: Any) -> Any:
+    """The e-mail is out: write its full record in ONE savepoint and commit. When the record raises, only that savepoint is
+    undone and `minimal()` (the Message-ID + a minimal Interaction + whatever must close) is written and committed instead;
+    if the commit itself fails the minimal record is written again on a clean session. Never raises (a failure here must
+    not read as "not sent"). Returns what `record()` returned, or None."""
+    result = None
+    try:
+        with session.begin_nested():
+            result = record()
+    except Exception:                                        # noqa: BLE001
+        log.exception("recording a sent e-mail failed: saving a minimal record")
+        try:
+            with session.begin_nested():
+                minimal()
+        except Exception:                                    # noqa: BLE001
+            log.exception("minimal send record failed inside the savepoint")
+    try:
+        session.commit()
+    except Exception:                                        # noqa: BLE001
+        log.exception("committing the send record failed: retrying with the minimal record")
+        try:
+            session.rollback()
+            minimal()
+            session.commit()
+        except Exception:                                    # noqa: BLE001
+            log.critical("a sent e-mail could not be recorded (its Message-ID is in the send ledger)")
+            try:
+                session.rollback()
+            except Exception:                                # noqa: BLE001
+                pass
+    return result
+
+
+def reconcile_sent_ledger(session: Session) -> int:
+    """Give every ledger e-mail that has no Interaction (the record failed after the send) its minimal Interaction.
+    Returns how many were added; commits."""
+    from db.models import InboundReply, SwarmState
+    row = session.get(SwarmState, LEDGER_KEY)
+    items = [e for e in ((row.value_json or {}).get("items") or []) if e.get("lead") and e.get("mid")] if row else []
+    if not items:
+        return 0
+    mids = [e["mid"] for e in items]
+    have = {m for (m,) in session.execute(select(Interaction.email_message_id).where(
+        Interaction.email_message_id.in_(mids)))}
+    have |= {m for (m,) in session.execute(select(InboundReply.sent_message_id).where(
+        InboundReply.sent_message_id.in_(mids)))}
+    added = 0
+    for e in items:
+        if e["mid"] in have or session.get(Lead, int(e["lead"])) is None:
+            continue
+        minimal_send_record(session, lead_id=int(e["lead"]), contact_id=e.get("contact"), message_id=e["mid"],
+                            subject=str(e.get("subject") or ""), kind=str(e.get("kind") or "followup"),
+                            engaged=bool(e.get("engaged")), now=None)
+        added += 1
+    if added:
+        session.commit()
+    return added
+
+
+def _own_thread_lock(session: Session, packet: AgentPacket) -> bool:
+    """The human-only lock on `packet.agent_email` belongs to this lead's own thread: the lead itself is locked, or the
+    agent has written to us on this lead."""
+    if not packet.lead_id:
+        return False
+    from db.models import InboundReply
+    from engine import deal_locks as dl
+    if dl.locked(session, lead_id=packet.lead_id):
+        return True
+    return session.scalar(select(InboundReply.id).where(
+        InboundReply.lead_id == packet.lead_id,
+        func.lower(InboundReply.from_email) == (packet.agent_email or "").strip().lower()).limit(1)) is not None
+
+
 def deliver(packet: AgentPacket, *, session: Session, now: datetime | None = None, smtp_factory: Any = None,
             in_reply_to: str | None = None, references: list[str] | None = None, engaged: bool = False) -> str:
     """Send one personalized e-mail over SMTP (Gmail app password), inside the rolling 24-hour limit.
@@ -855,6 +995,12 @@ def deliver(packet: AgentPacket, *, session: Session, now: datetime | None = Non
         cap = throughput.gmail_ceiling()
         if sent_last_24h(session, now) >= cap:
             raise RuntimeError(f"Gmail safety ceiling reached ({cap} e-mails in 24 hours); replies resume tomorrow")
+        from engine import deal_locks as _dl3
+        if _dl3.locked(session, email=packet.agent_email) and not _own_thread_lock(session, packet):
+            # 2026-11-19 audit: the operator holds this address on another deal; an automated answer on a DIFFERENT lead
+            # (one the agent never replied on) must not reach it. The deal's own thread (the lead itself is locked, or the
+            # agent wrote to us on it) is the operator's to answer.
+            raise RuntimeError("blocked: human-only address (held on another deal)")
     else:
         from engine import cold_guard
         held = cold_guard.paused(session, now)
@@ -893,7 +1039,7 @@ def deliver(packet: AgentPacket, *, session: Session, now: datetime | None = Non
         if not _dec:
             raise RuntimeError(f"blocked: {_dec.reason}")
         from engine import deal_locks as _dl2
-        if _dl2.human_only(session, email=packet.agent_email):      # an address the operator holds is held on every lead
+        if _dl2.locked(session, email=packet.agent_email):          # an address the operator holds is held on every lead
             raise RuntimeError("blocked: human-only address")
         if cold_guard.delayed(session, packet.agent_email, now):
             raise RuntimeError(f"blocked: Gmail reported delivery to {packet.agent_email} delayed; no cold follow-up "
@@ -915,7 +1061,7 @@ def deliver(packet: AgentPacket, *, session: Session, now: datetime | None = Non
     from engine import human_copy as hc
     dead = dl.dead_reason(session, packet.lead_id) if packet.lead_id else None
     if dead:
-        # 2026-11-17 (1534 Asbury Ave): a hard pass or a dead lead gets nothing more, whoever drafted it
+        # 2026-11-17 (27 Demo Ave): a hard pass or a dead lead gets nothing more, whoever drafted it
         raise RuntimeError(f"blocked: {dead}")
     word = hc.personal_words(packet.subject, packet.email_body)
     if word:
@@ -929,7 +1075,7 @@ def deliver(packet: AgentPacket, *, session: Session, now: datetime | None = Non
                            '(a local partner investor or a third-party field inspector walks it, or a video walkthrough)')
     ceiling = bool(packet.lead_id) and bool(dl.CEILING.search(packet.email_body or ""))
     if ceiling and dl.ceiling_sent(session, packet.lead_id):
-        # Rule C: one ceiling / best-and-final e-mail per house (1534 Asbury Ave got the same one twice)
+        # Rule C: one ceiling / best-and-final e-mail per house (27 Demo Ave got the same one twice)
         raise RuntimeError("blocked: this house's ceiling / best and final already went out once; nothing new to send")
     if packet.agent_email.strip().lower() in bounced_emails(session):
         # 2026-11-04: a 48-hour nudge went to an address that had bounced ("inbox full") that morning; every repeat
@@ -988,10 +1134,6 @@ def deliver(packet: AgentPacket, *, session: Session, now: datetime | None = Non
                 smtp.login(user, password)
                 phase = "send"
                 smtp.send_message(msg)
-            if ceiling:
-                dl.record_ceiling(session, packet.lead_id)
-            sp.record_send(session, acct.id, message_id, to=packet.agent_email, now=now)
-            return message_id
         except Exception as exc:           # noqa: BLE001 - every Gmail / network failure becomes a plain sentence
             retry = attempt < len(waits) and is_transient(exc)
             log.warning("SMTP send to %s failed: %s: %s%s", packet.agent_email, type(exc).__name__, _redact(str(exc)),
@@ -1004,9 +1146,7 @@ def deliver(packet: AgentPacket, *, session: Session, now: datetime | None = Non
                     there = sent_folder_has(user, password, message_id)
                     if there:
                         log.info("SMTP: the message to %s is in Gmail's Sent folder after all", packet.agent_email)
-                        if ceiling:
-                            dl.record_ceiling(session, packet.lead_id)
-                        sp.record_send(session, acct.id, message_id, to=packet.agent_email, now=now)
+                        _after_send(session, packet, message_id, acct, ceiling, engaged or bool(in_reply_to), now)
                         return message_id
                     if there is None:
                         raise GmailSendError(
@@ -1030,6 +1170,11 @@ def deliver(packet: AgentPacket, *, session: Session, now: datetime | None = Non
             raise GmailSendError(explain(exc, user, str(_cfg().get("smtp_host", "smtp.gmail.com")), pool=acct.is_pool),
                                  fatal=is_fatal(exc, pool=acct.is_pool),
                                  account=acct.id if acct.is_pool else None) from exc
+        else:
+            # The message is out. Nothing below may turn that into a failure the caller would retry (2026-11-19 audit: the
+            # bookkeeping used to sit inside the try, so a database error here read as "Gmail didn't send it").
+            _after_send(session, packet, message_id, acct, ceiling, engaged or bool(in_reply_to), now)
+            return message_id
     raise AssertionError("unreachable")  # pragma: no cover
 
 
@@ -1066,7 +1211,13 @@ def send_smtp(session: Session, lead: Lead, packet: AgentPacket, now: datetime |
     engaged = engaged or bool(in_reply_to)
     message_id = deliver(packet, session=session, now=now, smtp_factory=smtp_factory, in_reply_to=in_reply_to,
                          references=references, engaged=engaged)
-    return record_sent(session, lead, packet, "email_smtp", now, message_id=message_id, engaged=engaged)
+    lead_id, stage0 = lead.id, lead.status_stage
+    stage = persist_sent(
+        session, lambda: record_sent(session, lead, packet, "email_smtp", now, message_id=message_id, engaged=engaged),
+        lambda: minimal_send_record(session, lead_id=lead_id, contact_id=packet.agent_contact_id,
+                                    message_id=message_id, subject=packet.subject, kind=packet.kind, engaged=engaged,
+                                    now=now))
+    return stage if stage is not None else stage0
 
 
 def opt_out(session: Session, contact: Contact, notes: str = "agent asked to stop") -> None:

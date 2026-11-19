@@ -1,7 +1,6 @@
 """The clone score (2026-11-14, the operator's CEO directive): which listings look like the deals that actually said
-yes (1102 4th Ave, Asbury Park: $475,900 accepted at 89% of the ask, a tenant-occupied 2-family; 1534 Asbury Ave: a
-2-family whose agent took $511,800 to the seller and asked for proof of funds; 1708 Heck Ave, Neptune: $397,400 at 88%
-of the ask), so the daily cold e-mail goes to them first and to nothing that can't sign.
+yes (offers accepted at roughly 88-89% of the ask on tenant-occupied 2-families, and a 2-family whose agent took our number to
+the seller and asked for proof of funds), so the daily cold e-mail goes to them first and to nothing that can't sign.
 
 The price never changes here: the offer is still the desk's one firm number (`offer_math`, buyer max - $10K, never
 above 90% of the ask). This only reads where that number lands and what the house is:

@@ -1,5 +1,5 @@
 ---
-description: Reply to an agent in plain English - "/reply 22 Grand Ave tell him I'll call at 5 and that 400k is my number"
+description: Reply to an agent in plain English - "/reply 22 Example Ave tell him I'll call at 5 and that 400k is my number"
 argument-hint: <house or agent> <what to say>
 ---
 The operator wants to answer a listing agent: `$ARGUMENTS`

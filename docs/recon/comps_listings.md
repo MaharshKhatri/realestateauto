@@ -202,7 +202,7 @@ Real hits:
   "...Home is being sold AS IS currently tenant occupied on Month to Month. Needs work but great opportunity..."
 105 N Talmadge St, New Brunswick 08901 | $450,000 | listed 2026-08-10 | DOM 77 | for_sale | ['short sale']
   "...Short sale subject to a third-party approval. Buyer will be responsible for all ..."
-216 Handy St, New Brunswick 08901 | $525,000 | listed 2026-08-27 | DOM 60 | contingent | ['estate sale']
+14 Example St, New Brunswick 08901 | $525,000 | listed 2026-08-27 | DOM 60 | contingent | ['estate sale']
 225 Freeman St, Woodbridge 07095 | $499,900 | listed 2026-04-20 | DOM 189 | "Calling all Investors/Contractors!..."
 ```
 Use regex hits as a cheap pre-filter, then classify in context with an LLM, because of false positives like "handyman service" and "investors welcome".

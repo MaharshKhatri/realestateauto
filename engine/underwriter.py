@@ -421,6 +421,10 @@ class Underwriter:
         as_is = min(as_is or 0, om.arv) or None
         equity = estimate_equity(as_is, prop.last_sale_price, prop.last_sale_date, known_debt=debt)
 
+        # a live re-value keeps the AI audit's lower ARV (engine/ai_jobs.py job B); the operator's own numbers come back
+        # through the reprice hook below (audit M-P1-9, 2026-11-19)
+        carried = {k: v for k, v in ((prop.current_valuation.assumptions_json or {}) if prop.current_valuation else {}).items()
+                   if k == "ai_arv_cap" and v}
         for old in prop.valuations:
             old.is_current = False
         val = Valuation(
@@ -441,11 +445,18 @@ class Underwriter:
                 "radius_miles": result.radius_used, "valued_on": date.today().isoformat(), **frfpa_fields,
                 "outlier_guard": guard.to_json(), "subject_equalized": self._equalized,
                 "listing": listing_gap(asking_price(prop), om.mao_conservative, om.mao_aggressive, om.arv),
+                **carried,
             })
         session.add(val)
         prop.estimated_value = as_is
         prop.estimated_equity = equity
         session.flush()
+        raw = prop.raw_json or {}
+        if raw.get("operator_arv") or raw.get("operator_rehab") or carried:
+            try:
+                val = reprice(session, prop) or val          # one hook: operator ARV / rehab and the AI cap on every re-value
+            except Exception as exc:  # noqa: BLE001 - the fresh valuation stands; the next re-price applies them
+                log.warning("underwrite: operator-number reprice failed: %s", type(exc).__name__)
         return val
 
     def equalized_value(self, prop: Property) -> float | None:

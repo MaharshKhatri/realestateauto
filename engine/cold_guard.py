@@ -15,8 +15,10 @@ report safe results and stop at the first sign of trouble:
   window's cold sends, both inside `bounce_window_days` (7), pause every cold e-mail (B2B pitches, nudges,
   listing-agent openers) until the rule clears. Replies always go. `reset()` (a sealed note `{"cold_guard": "reset"}`)
   starts the count over; the bounced addresses stay off every list.
-- **Block codes**: Gmail's `550 5.7.1 ... unsolicited`, `421 4.7.28` (unusual rate), `550 5.7.28` or `550 5.4.5`
-  (daily sending limit), on a send or in a bounce, pause cold mail for 7 days (`cold_pause` in swarm_state).
+- **Block codes**: Google's own `550 5.7.1` ("Our system has detected ...", "Gmail has detected ...",
+  support.google.com/mail), `421 4.7.28` (unusual rate), `550 5.7.28` or `550 5.4.5` (daily sending limit), on a send or
+  in a bounce, pause cold mail for 7 days (`cold_pause` in swarm_state). A recipient's 5.7.1 filter ("spam",
+  "reputation", Mimecast, Proofpoint) never does (`google_block_code`).
 - **Quiet inbox**: no B2B reply in 5 business days with 25+ first touches out = probably the spam folder; the status
   says to send a seed test to friends' Gmail / Outlook addresses. Reported, not enforced.
 """
@@ -77,15 +79,28 @@ def block_code(text: str | None) -> str | None:
     return None
 
 
-_GOOGLE_OWN = re.compile(r"(?:our system has detected|gmail has detected|likely unsolicited mail|support\.google\.com/mail)", re.I)
+# Google's OWN wording (2026-11-19 audit): a recipient's filter says "spam", "reputation" or "likely unsolicited mail" too
+# (Mimecast, Proofpoint, Microsoft), so those words alone never identify Google throttling the operator's account.
+_GOOGLE_OWN = re.compile(r"(?:our system has detected|gmail has detected|support\.google\.com/mail)", re.I)
+
+
+def google_block_code(text: str | None) -> str | None:
+    """The code of Google's own account-level block in a bounce or an SMTP error, else None: 4.7.28 / 5.7.28 / 5.4.5, or
+    a 5.7.1 that carries Google's own wording ("Our system has detected", "Gmail has detected", support.google.com/mail).
+    A recipient's policy filter ("550 5.7.1 Rejected by Mimecast: spam content detected") is NOT Google throttling the
+    operator's account and must not pause every cold e-mail for 7 days."""
+    t = text or ""
+    m = _HARD_BLOCK.search(t)
+    if m:
+        return m.group(1)
+    if re.search(r"\b5\.7\.1\b", t) and _GOOGLE_OWN.search(t):
+        return "5.7.1"
+    return None
 
 
 def google_own_block(text: str | None) -> bool:
-    """True when a bounce carries Google's own account-level block (4.7.28 / 5.7.28 / 5.4.5, or a 5.7.1 whose notice says
-    unsolicited / spam / reputation / suspicious). A recipient's own policy filter ("5.7.1 ... blocked by our filter") is NOT
-    Google throttling the operator's account and must not pause every cold e-mail for 7 days."""
-    t = text or ""
-    return bool(_HARD_BLOCK.search(t) or (re.search(r"\b5\.7\.1\b", t) and _GOOGLE_OWN.search(t)))
+    """True when the text carries Google's own account-level block (see `google_block_code`)."""
+    return google_block_code(text) is not None
 
 
 def pause(session: Session, days: float, why: str, now: datetime | None = None) -> None:
@@ -98,9 +113,10 @@ def pause(session: Session, days: float, why: str, now: datetime | None = None) 
 
 
 def note_error(session: Session, exc_or_text: Any, now: datetime | None = None) -> str | None:
-    """After a failed send or a bounce: a block code pauses cold mail for 7 days. Returns the code."""
+    """After a failed send or a bounce: Google's own block code pauses cold mail for 7 days (the same test as the bounce
+    path in `gmail_autopilot.handle`: a recipient's "5.7.1 ... spam / reputation" filter never pauses). Returns the code."""
     text = exc_or_text if isinstance(exc_or_text, str) else f"{type(exc_or_text).__name__}: {exc_or_text}"
-    code = block_code(text)
+    code = google_block_code(text)
     if code:
         pause(session, float(cfg().get("block_pause_days", 7)), f"Gmail {code}", now)
     return code
@@ -401,16 +417,16 @@ def floor_minutes() -> float:
 
 
 def seconds_until_ok(session: Session, now: datetime | None = None) -> float:
-    """Seconds until `cold_gap_ok` opens (0 = now). Used by the in-run cold drain to sleep exactly as long as needed."""
-    if cold_gap_ok(session, now):
-        return 0.0
+    """Seconds until the clock's own random target (`next_ok`: the 4.5-6.5 minute gap, scaled by `gap_scale`) is reached,
+    never sooner than `cold_gap_floor_minutes` (3.5) after the last cold e-mail (0 = now). Used by the in-run cold drain,
+    which sleeps exactly as long as needed: it keeps the random spacing instead of subtracting the desk-run slack
+    (`cold_gap_ok` opens up to 1.5 minutes early for a ~6-minute desk cycle that can't hit the target; a drain that waited
+    only to that point sent every cold e-mail at the same ~3.5-minute interval, 2026-11-19 audit)."""
     st = _state(session, CLOCK_KEY)
     try:
         target = datetime.fromisoformat(st["next_ok"])
     except (KeyError, ValueError):
         return 0.0
-    out = settings().get("outreach") or {}
-    target -= timedelta(minutes=float(out.get("cold_gap_slack_minutes", 1.5)))
     try:
         if st.get("last"):
             target = max(target, datetime.fromisoformat(st["last"]) + timedelta(minutes=floor_minutes()))

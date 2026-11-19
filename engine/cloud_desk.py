@@ -495,12 +495,19 @@ def gm_now(now: datetime | None) -> datetime:
 def seal_note(items: list[dict[str, Any]] | dict[str, Any], public_key_hex: str) -> str:
     """What a Claude chat sends after the operator's calls: JSON sealed to the desk's public key, base64 for the
     workflow input. The public run page shows only ciphertext, and only repository writers can dispatch a run."""
-    data = json.dumps(items if isinstance(items, list) else [items]).encode()
+    data = json.dumps(items if isinstance(items, list) else [items], separators=(",", ":")).encode()
+    if len(data) > 12_000:                       # a workflow input holds 65,535 characters: big notes travel compressed
+        import zlib
+        data = b"Z1" + zlib.compress(data, 9)
     return base64.b64encode(seal(data, public_key_hex)).decode()
 
 
 def open_note(blob: str, desk_key: str) -> list[dict[str, Any]]:
-    data = json.loads(unseal(base64.b64decode(blob), desk_key))
+    raw = unseal(base64.b64decode(blob), desk_key)
+    if raw.startswith(b"Z1"):                    # compressed by seal_note (JSON never starts with "Z")
+        import zlib
+        raw = zlib.decompress(raw[2:])
+    data = json.loads(raw)
     return data if isinstance(data, list) else [data]
 
 
@@ -574,7 +581,7 @@ def apply_note(blob: str, desk_key: str, *, now: datetime | None = None, smtp_fa
     - "agent_phone": a better number for the listing agent (a cell the office gave out), saved on the agent's card
       ("agent_name" with it: the office named a different person, saved as her own contact);
     - "code" (+ "result", "notes", "date"): a call-sheet result, resolved on that day's frozen sheet;
-    - "street" in place of "lead": the lead found by its street ("2507 Columbia Ave"), a unique match only;
+    - "street" in place of "lead": the lead found by its street ("25 Specimen Blvd Ave"), a unique match only;
     - "agent_email" (+ "agent_name"): the person now handling the listing (an agent's "contact Geri, I've CC'd her"),
       saved as the lead's listing-agent e-mail; a "reply" in the same item goes to that address in the thread;
     - "operator" (no "lead"): the operator's own details for every e-mail, LOI, script and voicemail line, e.g.
@@ -640,8 +647,14 @@ def hold_scheduled(items: list[Any], now: datetime | None = None) -> tuple[list[
     t = now_eastern(now).replace(tzinfo=None)
     rest, later = [], []
     for i in items:
-        nb = _not_before(i.get("not_before")) if isinstance(i, dict) and i.get("not_before") else None
-        if nb is not None and nb > t:
+        wanted = isinstance(i, dict) and bool(i.get("not_before"))
+        nb = _not_before(i.get("not_before")) if wanted else None
+        if wanted and nb is None:
+            # 2026-11-19 audit (M-P1-14): a "not_before" that doesn't parse ("tomorrow 8am") used to be dropped and the item
+            # applied NOW, which is the opposite of what was asked (a 2 AM reply going out at 2 AM). It is rejected instead:
+            # apply_items reports it as an item error and nothing in it runs.
+            rest.append({"_reject": "not_before"})
+        elif nb is not None and nb > t:
             later.append(i)
         else:
             rest.append({k: v for k, v in i.items() if k != "not_before"} if isinstance(i, dict) else i)
@@ -749,17 +762,30 @@ def run_scheduled(now: datetime | None = None, smtp_factory: Any = None) -> dict
     return out
 
 
+def _went_out(lead_id: int | None, since_utc: datetime) -> bool:
+    """An e-mail for this lead was put on the wire since `since_utc` (the send ledger written by `ao.deliver`)."""
+    if lead_id is None:
+        return False
+    from db.database import session_scope
+    from engine import agent_outreach as ao
+    try:
+        with session_scope() as s:
+            return ao.sent_since(s, lead_id, since_utc)
+    except Exception:                              # noqa: BLE001 - unknown = not sent: reported as a failure
+        return False
+
+
 def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: Any = None) -> dict[str, Any]:
     """The body of `apply_note` for already-opened items (also used for held items that came due)."""
     from db.database import session_scope
-    from db.models import Lead
+    from db.models import Lead, utcnow
     from engine import agent_outreach as ao
     from engine import crm
     from engine import gmail_autopilot as gm
     done, errors, facts, firmed, priced, fallbacks = 0, [], 0, 0, 0, 0
     dead_marked, quiet_checkbacks, tabled_marked, purged_n = 0, 0, 0, 0
     why: list[str] = []
-    upserted = created_n = launchpad_rows = 0
+    upserted = created_n = launchpad_rows = post_send = 0
     original = list(items)
     status: dict[int, str] = {}
 
@@ -773,6 +799,9 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
                 else "no_parcel" if "parcel" in text else "bad_value" if isinstance(exc, ValueError) else "other")
         status[id(item)] = f"err={name}/{code}"
 
+    for item in [i for i in items if isinstance(i, dict) and i.get("_reject")]:
+        _fail(item, ValueError(f"unparseable {item['_reject']}: item rejected, nothing applied"))
+        items = [i for i in items if i is not item]
     for item in [i for i in items if isinstance(i, dict) and isinstance(i.get("operator"), dict)]:
         try:
             set_operator(item["operator"])
@@ -920,7 +949,7 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
                                                                 or i.get("manual_sent") or i.get("dead_email"))]:
         # Prompt 4 (2026-11-18):
         # {"release_held": <id>}: the operator's one-click release of a held JV agreement (firm_outbox.release_held);
-        # {"purge_outbox": ["106 Rockland", "$1,210,000"]}: every unsent outbox row whose subject / body has any of the
+        # {"purge_outbox": ["33 Fixture", "$1,150,000"]}: every unsent outbox row whose subject / body has any of the
         # words is skipped (pre-queued teasers on a deal that changed);
         # {"manual_sent": [{"email", "kind", "at"}]}: an e-mail the operator sent by hand, recorded as sent so the desk
         # sends that address no duplicate cold note (its queued first touches step aside).
@@ -967,8 +996,8 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
                                      status="sent", sent_at=fo.utcnow(), reason="manual"))
                     if t is not None:
                         t.last_contact_at = at
-                        # 2026-11-18 (Will Scott got an automatic memo on top of the operator's own breakdown, Josh
-                        # Starner an automatic "reply I agree" after he passed): a thread the operator started by hand
+                        # 2026-11-18 (Wes Sample got an automatic memo on top of the operator's own breakdown, Jon
+                        # Sample an automatic "reply I agree" after he passed): a thread the operator started by hand
                         # is answered by hand
                         t.data_json = {**(t.data_json or {}), "human_thread": 1}
                         if t.stage == "NEW":
@@ -983,7 +1012,7 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
         items = [i for i in items if i is not item]
     for item in [i for i in items if isinstance(i, dict) and (i.get("clear_pof") or isinstance(i.get("notify_on_price"), dict))]:
         # {"clear_pof": "<street>"}: a partner passed / the house is off for partners: the deal leaves
-        # needs_pof_priority and every queued partner note about it steps aside (2026-11-18, 106 Rockland Ln).
+        # needs_pof_priority and every queued partner note about it steps aside (2026-11-18, 33 Fixture Ln).
         # {"notify_on_price": {"street" | "lead", "emails": [...]}}: those partners get a one-house memo once our
         # number is in writing (firm_outbox.notify_priced, every desk run).
         try:
@@ -1168,6 +1197,8 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
             errors.append(f"unknown_code x{res['unknown']}")
         items = [i for i in items if i not in codes]
     for item in items:
+        lead_id = None
+        started = utcnow().replace(microsecond=0)      # the send ledger stamps whole seconds (naive UTC)
         try:
             with session_scope() as s:
                 lead_id = int(item["lead"]) if item.get("lead") else gm.resolve_lead(s, str(item["street"]))
@@ -1206,8 +1237,8 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
                     c.confidence_score = max(float(c.confidence_score or 0), 0.95)
                     s.flush()
                 if item.get("offer_on_table"):
-                    # An offer already made (by e-mail or on a call) that the desk's record lacks (2026-11-14, 1708 Heck
-                    # Ave: $397,400 with Connie): kept as the written offer, never lowered, and the lead is negotiating.
+                    # An offer already made (by e-mail or on a call) that the desk's record lacks (2026-11-14, 63 Fixture
+                    # Ave: $390,000 with Connie): kept as the written offer, never lowered, and the lead is negotiating.
                     amt = float(str(item["offer_on_table"]).replace(",", "").replace("$", ""))
                     if not lead.offer_amount or amt > float(lead.offer_amount):
                         lead.offer_amount = amt
@@ -1264,7 +1295,7 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
                     why_closed = close.strip() if isinstance(close, str) else "settled"
                     gm.close_open_replies(s, lead_id, "closed from the chat: " + why_closed[:120])
                 if isinstance(item.get("partner_fees"), dict):
-                    # {"partner_fees": {"default": 20000, "locked": {"<e-mail>": 10000}}} (2026-11-18, 1102 4th Ave):
+                    # {"partner_fees": {"default": <fee>, "locked": {"<e-mail>": <fee>}}} (2026-11-18, a deal with two quoted prices):
                     # new partners see the default fee, partners already quoted keep theirs
                     from engine import deal_locks as dl
                     pf = item["partner_fees"]
@@ -1282,7 +1313,7 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
                     dl.set_partner_fees(s, lead.id, default=pf.get("default"), locked=locked,
                                         stretch=pf.get("stretch"))
                 if isinstance(item.get("walkthrough"), dict):
-                    # {"walkthrough": {"when": "Thu 2026-11-19 14:00", "with": "Stacy Stefani", "confirmed": "..."}}
+                    # {"walkthrough": {"when": "Thu 2026-11-19 14:00", "with": "Pat Example", "confirmed": "..."}}
                     from engine import deal_locks as dl
                     w = item["walkthrough"]
                     dl.set_walkthrough(s, lead.id, str(w.get("when") or ""), str(w.get("with") or ""),
@@ -1304,8 +1335,8 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
                         raise ValueError("locked_fee out of range")
                     dl.set_locked_fee(s, lead.id, fee)
                 if item.get("tabled"):
-                    # {"tabled": "seller floor above our reach", "seller_floor": 810000} (operator 2026-11-18, 106
-                    # Rockland Ln): the floor goes on the lead and the deal leaves every partner note / sweep / memo
+                    # {"tabled": "seller floor above our reach", "seller_floor": <number>} (operator 2026-11-18, 33
+                    # Fixture Ln): the floor goes on the lead and the deal leaves every partner note / sweep / memo
                     from engine import deal_locks as dl
                     why = item["tabled"] if isinstance(item["tabled"], str) else "tabled"
                     floor = float(item.get("seller_floor") or 0) or None
@@ -1343,9 +1374,18 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
                                  followup_at=when, debrief={"source": "chat_note"})
             done += 1
         except Exception as exc:                   # noqa: BLE001 - one bad item never stops the rest
-            _fail(item, exc)
+            if _went_out(lead_id, started):
+                # An e-mail of this item is already on the wire (its Message-ID is committed in the send ledger) and a LATER
+                # step raised (a bad "call" outcome, locked_fee, followup_at, ...). The item is done: it must never run
+                # again, or the agent gets the e-mail twice (2026-11-19 audit M-P0-3). The failed step is reported by count.
+                post_send += 1
+                done += 1
+                status[id(item)] = f"ok-sent/post-send err={type(exc).__name__}"
+                log.warning("note item: a step failed after its e-mail went out: %s", type(exc).__name__)
+            else:
+                _fail(item, exc)
     for item in briefs:
-        # A house's full numbers for a call (2026-11-14, 4 Richard Ter before the operator calls the agent's partner):
+        # A house's full numbers for a call (2026-11-14, 4 Placeholder Ter before the operator calls the agent's partner):
         # the brief names agents and streets, so it goes to the operator's own inbox ("[njw-brief] <street>").
         try:
             from engine import ceo_audit
@@ -1385,7 +1425,9 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
         out["launchpad_rows"] = launchpad_rows
     if errors:
         out["note_errors"] = ",".join(errors)
-    skip = {"street", "lead", "not_before", "_i"}
+    if post_send:
+        out["note_post_send_errors"] = post_send        # items whose e-mail went out and whose later step failed: done, not retried
+    skip = {"street", "lead", "not_before", "_i", "_reject"}
     labels = []
     for n_, it in enumerate(original):
         keys = [k for k in (it.keys() if isinstance(it, dict) else ["?"]) if k not in skip]
@@ -1407,7 +1449,7 @@ def save_facts(session: Any, lead: Any, item: dict[str, Any]) -> str:
         prop.sqft, prop.sqft_source = sqft, "agent"
     taxes = float(str(item.get("taxes") or 0).replace(",", "").replace("$", "") or 0)
     if taxes:
-        # the agent's annual tax figure (2026-11-16, 13 N 6th Ave: "Taxes are $12,000"): carry and the buyer's
+        # the agent's annual tax figure (2026-11-16, 9 N Example Ave: "Taxes are $12,000"): carry and the buyer's
         # holding costs use it from now on
         if not 500 <= taxes <= 100000:
             raise ValueError("taxes out of range")
@@ -1438,11 +1480,11 @@ def save_facts(session: Any, lead: Any, item: dict[str, Any]) -> str:
             have = {str(x.get("address")) for x in (v.comps_json or []) if isinstance(x, dict)}
             v.comps_json = list(v.comps_json or []) + [c for c in comps if c["address"] not in have]
     if item.get("delivered_vacant") is not None and item.get("delivered_vacant") != "":
-        # the seller delivers it vacant (2026-11-18, 1102 4th Ave: "close 10 days after tenant vacates"): the LOI's
+        # the seller delivers it vacant (2026-11-18, 14 Example Ave: "close 10 days after tenant vacates"): the LOI's
         # possession line says vacant (contracts.keeps_tenant)
         prop.raw_json = {**(prop.raw_json or {}), "delivered_vacant": 1 if item["delivered_vacant"] else 0}
     if item.get("age_restricted") or item.get("hoa_monthly"):
-        # a 55+ community and its HOA fee (2026-11-18, 17 Greensprings Dr, Four Seasons at Lakewood, $308 a month)
+        # a 55+ community and its HOA fee (2026-11-18, 17 Fixture Dr, Four Seasons at Lakewood, $308 a month)
         raw = dict(prop.raw_json or {})
         if item.get("age_restricted"):
             raw["age_restricted_55_plus"] = 1
@@ -1450,7 +1492,7 @@ def save_facts(session: Any, lead: Any, item: dict[str, Any]) -> str:
             raw["hoa_monthly"] = float(str(item["hoa_monthly"]).replace("$", "").replace(",", ""))
         prop.raw_json = raw
     if item.get("dwellings"):
-        # verified unit count (2026-11-18: 112-114 Dundee Ave is one house on a double lot, 77 Wagner Pl a single-family)
+        # verified unit count (2026-11-18: 120-122 Mock Ave is one house on a double lot, 31 Fixture Pl a single-family)
         units = int(item["dwellings"])
         if not 1 <= units <= 4:
             raise ValueError("dwellings must be 1-4")
@@ -1471,7 +1513,7 @@ def save_facts(session: Any, lead: Any, item: dict[str, Any]) -> str:
     if item.get("baths"):
         prop.baths = float(item["baths"])
     if item.get("condition"):
-        # the agent's first-hand condition (2026-11-15, 18 Ellery Road: "roof 17 years old in great condition,
+        # the agent's first-hand condition (2026-11-15, 19 Mock Road: "roof 17 years old in great condition,
         # kitchen a few years old"): light / medium / heavy, used by every valuation from now on (engine/rehab.py)
         from db.models import utcnow
         from engine import rehab
@@ -1779,6 +1821,14 @@ def _work(task: str, *, approve_id: int | None, now: datetime | None, smtp_facto
         except (autopilot.AutopilotError, gm.ApprovalError, RuntimeError) as exc:
             out["offer_error"] = type(exc).__name__
     mark("tasks")
+    try:
+        from engine import agent_outreach as _ao_ledger
+        with session_scope() as s:
+            repaired = _ao_ledger.reconcile_sent_ledger(s)      # an e-mail whose record failed after the send gets one now
+        if repaired:
+            out["send_records_repaired"] = repaired
+    except Exception as exc:                      # noqa: BLE001 - reported by name only (public log)
+        out["ledger_error"] = type(exc).__name__
     if gm.in_send_hours(now) and task not in ("forget",):
         # note items held for the send window ("not_before"): first, so the desk's own answers never go on top
         try:
@@ -1869,6 +1919,7 @@ def _work(task: str, *, approve_id: int | None, now: datetime | None, smtp_facto
                                 budget_seconds=900 if task == "firm-run" else None)
             ran = {k: v for k, v in (r.get("streams") or {}).items() if isinstance(v, dict) and "status" not in v}
             out["firm_streams_run"] = len(ran)
+            out.update({k: v for k, v in r.items() if k.startswith("sheriff_")})     # tier A / B and digest counts only
             errs = [k for k, v in ran.items() if v.get("error")]
             if errs:
                 out["firm_errors"] = ",".join(errs)

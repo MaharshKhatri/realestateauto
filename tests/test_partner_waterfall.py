@@ -32,10 +32,10 @@ def memo_on(monkeypatch):
 
 
 def _our_offer(db):
-    """_world's live offer (Asbury Park, $475,900 against a $535,000 ask), re-valued so a buyer at our offer + $10K
+    """_world's live offer (Asbury Park, $470,000 against a $535,000 ask), re-valued so a buyer at our offer + $10K
     still makes money: ARV $700,000, $60,000 rehab."""
     from db.models import Lead
-    ld = db.query(Lead).filter(Lead.offer_amount == 475900).one()
+    ld = db.query(Lead).filter(Lead.offer_amount == 470000).one()
     v = ld.property.current_valuation
     v.arv_estimate = 700000
     v.assumptions_json = {**(v.assumptions_json or {}), "quant": {"arv": 700000, "repairs": 60000,
@@ -52,27 +52,27 @@ def test_the_teaser_shows_rounded_economics_and_never_the_address(live, teaser):
     _world(db)
     ld = _our_offer(db)
     e = pb.deal_economics(ld)
-    assert e["basis"] == 485900 and e["profit"] > 0
+    assert e["basis"] == 480000 and e["profit"] > 0
     spec = pb.auto_spec(ld, "pof")
     body = spec["buyer_body"]
-    assert "Target purchase ~$490,000, est. rehab ~$60,000, ARV ~$700,000 (nearby renovated sales)" in body
+    assert "Target purchase ~$480,000, est. rehab ~$60,000, ARV ~$700,000 (nearby renovated sales)" in body
     profit = int(round(e["profit"] / 5000) * 5000)
     assert f"projected net investor profit ~${profit:,} (~{round(e['roi'] * 100)}% net return after rehab, taxes " \
            "and closing)" in body
-    assert "475" not in body and "TEST ST" not in body.upper() and not fo.names_street(body)
+    assert "470" not in body and "TEST ST" not in body.upper() and not fo.names_street(body)
     assert "Target purchase" in spec["summary"] and "Target purchase" in spec["agent_body"]
     res = pb.queue(db, {**spec, "key": "teaser"}, SAT_ET)               # the outbox takes it (no street, no blocks)
     db.commit()
     rows = db.query(FirmOutbox).filter(FirmOutbox.key.like("partner:teaser:%")).all()
     assert res["blast_queued"] >= 1 and rows and all(r.status == "queued" for r in rows)
-    assert all("Target purchase ~$490,000" in r.body for r in rows)
+    assert all("Target purchase ~$480,000" in r.body for r in rows)
 
 
 def test_no_profit_or_no_valuation_falls_back_to_the_plain_note(live, teaser, monkeypatch):
     db = live
     _world(db)
     from db.models import Lead
-    ld = db.query(Lead).filter(Lead.offer_amount == 475900).one()      # ARV $500K: a buyer at $485,900 loses money
+    ld = db.query(Lead).filter(Lead.offer_amount == 470000).one()      # ARV $500K: a buyer at $480,000 loses money
     assert pb.teaser_line(ld) == ""
     assert "Target purchase" not in pb.auto_spec(ld, "pof")["buyer_body"]
     v = ld.property.current_valuation
@@ -112,8 +112,8 @@ def test_the_agreement_gets_the_waterfall_memo_in_their_thread(live, memo_on):
     assert street in body and "Asbury Park" in body and "Monmouth County" in body       # the address may go now
     assert "3 bed, 2 bath, 1,650 sqft, built 1925, taxes $9,000/yr, asking $535,000" in body
     # Prompt 4 item 4.2 (2026-11-18): the seller-side contract price and the fee never appear
-    assert "Status: our cash offer is in with the listing agent." in body and "$475,900" not in body
-    assert "Target All-In Buyer Acquisition Price: $485,900 cash, as-is" in body and "= Total all-in: $" in body
+    assert "Status: our cash offer is in with the listing agent." in body and "$470,000" not in body
+    assert "Target All-In Buyer Acquisition Price: $480,000 cash, as-is" in body and "= Total all-in: $" in body
     assert "Assignment fee" not in body and "Purchase price" not in body
     assert "ARV estimate: $700,000" in body and "Projected net profit: $" in body and "verified" not in body
     assert "Comparable sales: 9 Comp St (" in body and "2026-08-01" not in body
@@ -132,7 +132,7 @@ def test_status_says_negotiating_without_a_written_offer_and_nothing_goes_withou
     db.commit()
     db.get(FirmTarget, t.id).data_json = {"nda_signed": 1}
     memo = fo.waterfall_memo(db, db.get(FirmTarget, t.id), now=SAT)
-    assert "Status: negotiating with the listing agent; nothing is in writing yet." in memo and "$475,900" not in memo
+    assert "Status: negotiating with the listing agent; nothing is in writing yet." in memo and "$470,000" not in memo
     assert "written offer of" not in memo and "under contract with" not in memo
     # a direct buyer lock for someone else, or a Daniel's Law suppression on the street: off the memo -> None
     from engine import deal_locks as dl
@@ -295,7 +295,7 @@ def test_a_closed_deal_and_another_states_house_are_never_in_the_memo(live, memo
 
 
 def test_a_deal_we_stepped_back_from_is_not_pitched_unless_the_seller_came_down(live, memo_on):
-    """2026-11-17: 52-54 Lakeview Ave / 54 N 4th St ("I'll step back for now", "I can't get to $380,000") went to a
+    """2026-11-17: 70-72 Mock Ave / 56 N Mock St ("I'll step back for now", "I can't get to $380,000") went to a
     Passaic partner. Excluded until the agent comes back with a lower counter, or while their number sits above the
     buyer basis we would show."""
     from db.models import InboundReply
@@ -316,7 +316,7 @@ def test_a_deal_we_stepped_back_from_is_not_pitched_unless_the_seller_came_down(
                         created_at=SAT - timedelta(hours=1)))
     db.commit()
     assert [d.id for d in fo.warm_deals(db, tt, 3, SAT)] == [ld.id]         # the seller came down
-    ld.last_counter_amount = 600000                                        # above the $485,900 basis we would show
+    ld.last_counter_amount = 600000                                        # above the $480,000 basis we would show
     db.commit()
     assert fo.warm_deals(db, tt, 3, SAT) == []
     ld.last_counter_amount = 480000

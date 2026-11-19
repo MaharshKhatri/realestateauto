@@ -128,7 +128,7 @@ def test_deliver_refuses_a_cold_e_mail_into_philadelphia_but_answers_an_agent_wh
 
 
 def test_closing_a_waiting_promise_from_the_chat_keeps_its_follow_up_morning(live):
-    """2026-11-15, 77 Wagner Pl: the operator closed Joy's "I'll send you a response on Monday" (it had been drafted an
+    """2026-11-15, 31 Fixture Pl: the operator closed Joy's "I'll send you a response on Monday" (it had been drafted an
     answer before the rule): closing it registers the promised day, so Tuesday's ✅ event lists it if nothing came."""
     db = live
     lead = listed(db)
@@ -142,7 +142,7 @@ def test_closing_a_waiting_promise_from_the_chat_keeps_its_follow_up_morning(liv
 
 
 def test_traveling_client_standby_is_a_quiet_wait():
-    """2026-11-15, 1102 4th Ave: "Thank you. My client is traveling so I will do my best to get in touch. Standby." was
+    """2026-11-15, 14 Example Ave: "Thank you. My client is traveling so I will do my best to get in touch. Standby." was
     held for a YES with a drafted answer; it only promises an answer later, so it waits quietly like any promise."""
     wp = rn.wait_promise("Thank you. My client is traveling so I will do my best to get in touch. Standby.",
                          now=datetime(2026, 11, 15, 16, 40))

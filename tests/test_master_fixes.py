@@ -255,9 +255,9 @@ def test_email_first_week_drops_the_phone_from_signatures(db, operator, monkeypa
 
 
 def test_a_bare_will_do_sign_off_waits_quietly():
-    """949 US Hwy (2026-11-16): "I will Thank You! Have a great Day!" and Stacy's "Will do" are nothing to answer: a
+    """75 Example Hwy (2026-11-16): "I will Thank You! Have a great Day!" and Pat's "Will do" are nothing to answer: a
     wait with no day named, so no hold and no e-mail; anything with a number or a question is read as before."""
-    for text in ("I will Thank You! Have a great Day!\nDonna Fera\nRealtor", "Will do\nStacy Stefani",
+    for text in ("I will Thank You! Have a great Day!\nDana Sample\nRealtor", "Will do\nPat Example",
                  "Will do. Thanks!", "Ok, I will. Have a good weekend!"):
         assert rn.wait_promise(text, NOW) is not None, text
     for text in ("I will present it at 450k", "I will. Is it cash?", "I will send the lease", "Thank you!"):
@@ -308,7 +308,7 @@ def test_forward_attachments_saves_only_the_files(tmp_path, monkeypatch):
 
 # -- 2026-11-16: four warm-lead rules from the [njw-hold] misreads ------------------------------------------------------
 def test_rule1_walkthrough_logistics_on_a_live_deal_gets_a_scheduling_answer(db, operator):
-    """1102 4th Ave: "I just need 24 hours notice for the tenants to let us in" on a deal with our offer is logistics:
+    """14 Example Ave: "I just need 24 hours notice for the tenants to let us in" on a deal with our offer is logistics:
     a scheduling answer, never "the written offer can go over today" or a number."""
     lead = listed(db)
     text = ("Hi,\nI'm around. I just need 24 hours notice for the tenants to let us in. I\nhave a few appts on my "
@@ -327,7 +327,7 @@ def test_rule1_walkthrough_logistics_on_a_live_deal_gets_a_scheduling_answer(db,
 
 @pytest.mark.production_gates
 def test_rule2_whats_your_offer_after_the_net_question_asks_for_the_facts(db, operator, monkeypatch):
-    """13 N 6th Ave: "What's your offer?" after we had asked the seller's net never gets the net question again; it asks
+    """9 N Example Ave: "What's your offer?" after we had asked the seller's net never gets the net question again; it asks
     for the square footage and occupancy (the facts the number needs), once, and may go by itself."""
     from db.models import Interaction
     from engine import agent_outreach as ao
@@ -365,7 +365,7 @@ def test_rule3_a_price_drop_is_the_new_ask_not_their_number(db, operator):
 
 
 def test_rule4_a_mortgage_payoff_floor_above_our_reach_gets_the_polite_close(db, operator, polite):
-    """30 Tamarack St: "Seller can only take $X with paying off the mtg" far above our final is a hard seller floor:
+    """47 Dummy St: "Seller can only take $X with paying off the mtg" far above our final is a hard seller floor:
     the two-sentence polite close at their number, not another facts question."""
     lead = listed(db)
     nums = rn.deal_numbers(lead) or {}
@@ -382,7 +382,7 @@ def test_rule4_a_mortgage_payoff_floor_above_our_reach_gets_the_polite_close(db,
 
 
 def test_a_rent_roll_line_wrapped_mid_sentence_is_never_a_price():
-    """13 N 6th Ave (2026-11-16): "the superintendent who lives in the basement pays $450 per\\nmonth" had been read as
+    """9 N Example Ave (2026-11-16): "the superintendent who lives in the basement pays $450 per\\nmonth" had been read as
     "ACCEPT & LOCK UP NOW: $450,000". Rents are never the seller's number, even across a wrapped line."""
     text = ("1. Rental Income\nThe current rental income for the units is as follows:\n\n- Unit 1: $2,300 per month\n"
             "- Unit 2: $1,850 per month\n\nIn addition, the superintendent who lives in the basement pays $450 per\n"
@@ -402,7 +402,7 @@ def test_risk_lines_outside_new_jersey_name_no_nj_statute():
 
 @pytest.mark.production_gates
 def test_multiple_offers_after_the_net_question_never_asks_it_again(db, operator, monkeypatch):
-    """4 Richard Ter (2026-11-16): "provide your best offer ... we hv several offers" right after our "what would the
+    """4 Placeholder Ter (2026-11-16): "provide your best offer ... we hv several offers" right after our "what would the
     seller need to net?" must not ask the net question again: no number, the door left open."""
     from engine import gmail_autopilot as gm2
     from engine import offer_math as om2
@@ -423,7 +423,7 @@ def test_multiple_offers_after_the_net_question_never_asks_it_again(db, operator
 
 
 def test_contracts_out_but_not_under_contract_is_a_backup_not_congratulations():
-    """86 W Clinton Ave (2026-11-16): "It's not under contract - contracts are out" had been answered "congratulations on
+    """88 W Specimen Ave (2026-11-16): "It's not under contract - contracts are out" had been answered "congratulations on
     getting it under contract". Sent for signing but not signed = the clean backup."""
     p = rn.parse_reply("It's not under contract - contracts are out")
     assert "UNDER_CONTRACT" not in p.intents and "BACKUP" in p.intents
@@ -431,13 +431,13 @@ def test_contracts_out_but_not_under_contract_is_a_backup_not_congratulations():
 
 
 def test_ill_keep_you_posted_waits_quietly():
-    """123 St George Dr E (2026-11-16): "ill keep you posted :)" is a promise to update us, nothing to answer."""
+    """123 Mock Dr E (2026-11-16): "ill keep you posted :)" is a promise to update us, nothing to answer."""
     assert rn.wait_promise("ill keep you posted :)\nAmy Schuler", NOW) is not None
     assert rn.wait_promise("I'll keep you updated. What's your offer?", NOW) is None
 
 
 def test_no_second_congratulations_once_contract_status_was_covered(db, operator):
-    """86 W Clinton Ave (2026-11-16): after our under-contract / backup answer, a later under-contract read never
+    """88 W Specimen Ave (2026-11-16): after our under-contract / backup answer, a later under-contract read never
     sends "congratulations on getting it under contract" again."""
     from db.models import Interaction
     lead = listed(db)
@@ -456,7 +456,7 @@ def test_clientcare_is_a_brokerage_inbox():
 
 
 def test_keep_you_in_mind_is_an_ack():
-    """2026-11-16, 425 S 9th Ave: "I will definitely keep you in mind." after our polite close was held as a
+    """2026-11-16, 42 S Mock Ave: "I will definitely keep you in mind." after our polite close was held as a
     question ("answer them, then ask for a number"). It is a thank-you: nothing to answer, never an acceptance."""
     from engine import reply_negotiator as rn
     assert rn.is_ack("I will definitely keep you in mind.")
@@ -467,17 +467,17 @@ def test_keep_you_in_mind_is_an_ack():
 
 
 def test_sure_will_thank_you_again_is_an_ack():
-    """2026-11-16, 30 Tamarack St: "Sure will! Thank you again" after our polite close was held as a question."""
+    """2026-11-16, 47 Dummy St: "Sure will! Thank you again" after our polite close was held as a question."""
     from engine import reply_negotiator as rn
     assert rn.is_ack("Sure will! Thank you again")
     assert not rn.is_ack("Sure")                      # after an opener a bare "Sure" means it's available
 
 
 def test_any_time_this_week_is_walkthrough_logistics_on_a_live_deal(db, operator):
-    """2026-11-16, 1708 Heck Ave: "Any time this week. Sorry for the delay" (the answer to our "what days and times
+    """2026-11-16, 63 Fixture Ave: "Any time this week. Sorry for the delay" (the answer to our "what days and times
     work to see it?") got the generic "answer them, then ask for a number" draft."""
     lead = listed(db)
-    lead.offer_amount = 397_400
+    lead.offer_amount = 390_000
     db.flush()
     an = rn.analyze(db, lead, "Hello,\nAny time this week.  Sorry for the delay in responding to you.\nConnie", now=NOW)
     assert an.kind == "walkthrough_logistics" and "WALKTHROUGH_LOGISTICS" in an.parsed.intents
@@ -488,7 +488,7 @@ def test_any_time_this_week_is_walkthrough_logistics_on_a_live_deal(db, operator
 
 
 def test_seller_broker_counter_with_sold_comps_is_not_under_contract():
-    """2026-11-17, 212 N Suffolk Ave: the owner-broker's "Recent Sold 5 Comps ... I am willing to accept an All-Cash Offer
+    """2026-11-17, 21 N Dummy Ave: the owner-broker's "Recent Sold 5 Comps ... I am willing to accept an All-Cash Offer
     of 535k" read as UNDER_CONTRACT (the word "Sold" in the comp list), so the draft said "if the current deal falls
     through"; and "listed on the South Jersey MLS for 600k" read as their number."""
     from engine import reply_negotiator as rn
@@ -501,7 +501,7 @@ def test_seller_broker_counter_with_sold_comps_is_not_under_contract():
 
 
 def test_forwarded_to_the_seller_is_a_quiet_wait():
-    """2026-11-17, 4 Richard Ter: "Thank u for the offer. We will forward the email to seller." was held for a YES."""
+    """2026-11-17, 4 Placeholder Ter: "Thank u for the offer. We will forward the email to seller." was held for a YES."""
     from engine import reply_negotiator as rn
     assert rn.wait_promise("Thank u for the offer . We will forward the email to seller .") is not None
     assert rn.wait_promise("We will forward it to the seller, but they want 500k") is None

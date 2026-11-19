@@ -1,4 +1,4 @@
-"""2026-11-18: the held JV agreement prints the fee the partner was quoted (a $10,000-locked partner's PDF said $495,900 /
+"""2026-11-18: the held JV agreement prints the fee the partner was quoted (a $10,000-locked partner's PDF said $490,000 /
 $20,000, the new-buyer default); AOL mailboxes get no cold e-mail (replies from them still go); a soft DNS failure marks an
 address dead without counting toward the cold-mail pause."""
 from __future__ import annotations
@@ -45,7 +45,7 @@ def _pdf_text(row: FirmOutbox) -> str:
 def test_the_held_jv_agreement_prints_the_fee_that_partner_was_quoted(live, live_fees):
     db = live
     _world(db)
-    ld = _our_offer(db)                                            # contract price $475,900
+    ld = _our_offer(db)                                            # contract price $470,000
     early = fo.upsert_target(db, kind="flipper", stream="s1", email="will@early.example", name="Will Early",
                              data={"nda_signed": 1, "pitched_leads": [ld.id]})
     late = fo.upsert_target(db, kind="flipper", stream="s1", email="new@late.example", name="Nora Late",
@@ -61,9 +61,9 @@ def test_the_held_jv_agreement_prints_the_fee_that_partner_was_quoted(live, live
         rows[t.email] = db.query(FirmOutbox).filter(FirmOutbox.key == f"jvdoc:<walk-{t.id}@p>").one()
     db.commit()
     locked_text, default_text = _pdf_text(rows["will@early.example"]), _pdf_text(rows["new@late.example"])
-    assert "$485,900" in locked_text and "$10,000" in locked_text and "$495,900" not in locked_text
-    assert "$495,900" in default_text and "$20,000" in default_text and "$485,900" not in default_text
-    assert "$485,900" in rows["will@early.example"].body and "$495,900" in rows["new@late.example"].body
+    assert "$480,000" in locked_text and "$10,000" in locked_text and "$490,000" not in locked_text
+    assert "$490,000" in default_text and "$20,000" in default_text and "$480,000" not in default_text
+    assert "$480,000" in rows["will@early.example"].body and "$490,000" in rows["new@late.example"].body
 
 
 @pytest.mark.parametrize("addr", ["glenkellyrealestate@aol.com", "fsimo30550@aol.com", "x@mail.aol.com"])

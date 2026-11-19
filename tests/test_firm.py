@@ -496,9 +496,9 @@ def test_a_sealed_note_answer_can_start_a_fresh_thread_with_a_cc(live):
         subject, text, received, auto_reply = "Re: data", "What counties do you cover?", None, False
     row = fo.handle_reply(db, M(), t.id, TUE)
     db.commit()
-    out = fo.answer_reply(db, row.id, "Fresh summary below.", now=TUE, subject="1102 4th Ave: update",
+    out = fo.answer_reply(db, row.id, "Fresh summary below.", now=TUE, subject="14 Example Ave: update",
                           new_thread=True, cc=["other@lawfirm.example"])
-    assert out.subject == "1102 4th Ave: update" and out.in_reply_to is None and out.cc == "other@lawfirm.example"
+    assert out.subject == "14 Example Ave: update" and out.in_reply_to is None and out.cc == "other@lawfirm.example"
     from engine import human_copy as hc
     msg = fo.compose(out, hc.operator(), "<m1@x>", "me@example.test")
     assert msg["Cc"] == "other@lawfirm.example" and msg["In-Reply-To"] is None

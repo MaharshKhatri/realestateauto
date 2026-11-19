@@ -41,7 +41,7 @@ FREE_MAIL = {"gmail.com", "yahoo.com", "aol.com", "hotmail.com", "outlook.com", 
              "comcast.net", "verizon.net", "optonline.net", "live.com", "protonmail.com", "att.net", "ymail.com"}
 BUYER_KINDS = ("flipper", "sheriff_bidder")
 # Verified builders / developers (`data_json.partner_ok`, set by the operator's note for the researched ones) hear about a
-# heavy-rehab / high-ARV deal in their county or corridor (operator 2026-11-18: 1102 4th Ave, ARV $817K): they rebuild and
+# heavy-rehab / high-ARV deal in their county or corridor (operator 2026-11-18: 14 Example Ave, ARV $800K): they rebuild and
 # resell like a flipper. Never about a cosmetic deal, never past the cold / passed / dead / human-only gates.
 BUILDER_KIND = "builder_developer"
 AGENT_KINDS = ("investor_agent", "investor_friendly_broker")
@@ -81,6 +81,47 @@ def lead_of_key(key: str | None) -> int | None:
     """The deal an automatic blast key names (`auto-<lead>`, `pof-<lead>`, `sweep-<lead>-<day>`)."""
     m = _KEY_LEAD.match(key or "")
     return int(m.group(1)) if m else None
+
+
+def state_refusal(state: str | None) -> str | None:
+    """Why a deal in this state is never marketed to buyers for a fee, or None (2026-11-19, M-P0-2): a blocked or unknown
+    state (IL OK SC) and any state whose profile says assignable false (Pennsylvania, Act 52 of 2024: a fee for an
+    equitable interest is licensed activity). An unset state is not decided here (callers pass what they know)."""
+    st = (state or "").strip().upper()
+    if not st:
+        return None
+    from core.states import assignable
+    from engine import state_rules
+    ok, why = state_rules.check_state(st)
+    if not ok:
+        return why
+    if not assignable(st):
+        return f"{st}: no partner / buyer marketing for a fee (a fee for an equitable interest is licensed activity there)"
+    return None
+
+
+def blast_refusal(session: Session, key: str | None) -> str | None:
+    """Why the blast under this key may not be sent / answered: the deal it names (`auto-<lead>` / `pof-<lead>` /
+    `sweep-<lead>-<day>` keys, or the lead id / state an operator-written blast saved with its summary) sits in a state
+    where it is never marketed for a fee, or the seller will not take an assignment. None = fine."""
+    if not key:
+        return None
+    from engine import deal_locks as dl
+    from engine import firm_outbox as fo
+    info = fo.partner_info(session, key)
+    lid = lead_of_key(key)
+    if lid is None and str(info.get("lead_id") or "").isdigit():
+        lid = int(info["lead_id"])
+    state = str(info.get("state") or "").strip().upper() or None
+    if lid is not None:
+        from db.models import Lead
+        lead = session.get(Lead, lid)
+        if lead is not None and lead.property is not None:
+            from core.states import property_state
+            state = property_state(lead.property)
+        if dl.no_assignment(session, lid):
+            return "the seller will not take an assignment (no_assignment)"
+    return state_refusal(state)
 
 
 def blocked(session: Session, county: str, now: datetime, recent_days: float, key: str,
@@ -152,6 +193,15 @@ def pick(session: Session, county: str, limit: int, *, now: datetime | None = No
     from engine.streams import s1_acquisitions as s1
     if state and not state_rules.check_state(state)[0]:
         return []                          # 2026-11-19: a blocked (IL OK SC) or unknown state is never pitched
+    if state_refusal(state):
+        return []                          # 2026-11-19 (M-P0-2): PA never (Act 52 of 2024): no marketing for a fee
+    if lead_id:
+        from db.models import Lead as _L0
+        _l0 = session.get(_L0, int(lead_id))
+        if _l0 is not None and _l0.property is not None:
+            from core.states import property_state as _ps0
+            if state_refusal(_ps0(_l0.property)):
+                return []                  # the deal's own state decides, whatever state the caller passed
     now = now or utcnow()
     county = _county(county)
     no_mail, no_domain, no_office = blocked(session, county, now, recent_days, key, partner_gap_days, lead_id)
@@ -298,10 +348,21 @@ def queue(session: Session, spec: dict[str, Any], now: datetime | None = None) -
         raise fo.AddressBlocked("a partner note must not name a street")
     lid = spec.get("lead_id") or spec.get("lead")
     builders = False
+    deal_state = str(spec.get("state") or "").strip().upper() or None
     if lid:
         from db.models import Lead as _Lead
         _l = session.get(_Lead, int(lid))
         builders = bool(_l is not None and builder_deal(_l))
+        if _l is not None and _l.property is not None:
+            from core.states import property_state as _ps1
+            deal_state = _ps1(_l.property)         # the deal's own state decides, not whatever the note said
+        why = state_refusal(deal_state)
+        if why is None and _l is not None:
+            from engine import deal_locks as _dl0
+            if _dl0.no_assignment(session, _l.id):
+                why = "the seller will not take an assignment (no_assignment)"
+        if why:
+            raise ValueError(f"partner_blast: {why}")
     if lid and auto_cfg().get("economics_gate", True):
         # 2.4 (2026-11-18): a note's blast about a named deal is held to the same rules as the automatic ones
         from db.models import Lead
@@ -314,14 +375,16 @@ def queue(session: Session, spec: dict[str, Any], now: datetime | None = None) -
         e = deal_economics(lead)
         if not qualifies(e):
             raise ValueError("partner_blast: the deal is under the $45,000 / 15% partner gate")
-    if (spec.get("summary") or spec.get("town")) and not spec.get("preview"):
-        # what the automatic answer to a "yes" may say before the one-sentence agreement (firm_outbox.nc_ask_text)
-        fo.save_partner_info(session, key, {"town": spec.get("town"), "summary": spec.get("summary")})
+    if (spec.get("summary") or spec.get("town") or lid) and not spec.get("preview"):
+        # what the automatic answer to a "yes" may say before the one-sentence agreement (firm_outbox.nc_ask_text); the
+        # deal's lead id and state travel with it, so the answer's own checks see them (operator-written blasts too)
+        fo.save_partner_info(session, key, {"town": spec.get("town"), "summary": spec.get("summary"),
+                                            "lead_id": lid, "state": deal_state})
     cands = pick(session, county, int(spec.get("limit") or 15), now=now, key=key,
                  recent_days=float(spec.get("recent_days", 3)), exclude=list(spec.get("exclude") or []),
                  buyer_share=float(spec.get("buyer_share", 0.5)), include=list(spec.get("include") or []),
                  partner_gap_days=float(spec.get("partner_gap_days", 0) or 0),
-                 off_market=bool(spec.get("off_market")), state=spec.get("state"),
+                 off_market=bool(spec.get("off_market")), state=deal_state or spec.get("state"),
                  lead_id=int(spec["lead_id"]) if spec.get("lead_id") else None, builders=builders)
     op_first = hc.operator().get("first") or ""
     out = {"blast_picked": len(cands), "blast_buyers": sum(c.audience == "buyer" for c in cands),
@@ -443,7 +506,7 @@ def deal_economics(lead: Any, partner_email: str | None = None) -> dict[str, Any
             from engine import deal_locks as dl
             gross = qp.buyer_economics(offer, arv=arv, repairs=repairs, annual_taxes=taxes, cfg=cfg)
             fee = om.buyout_fee(gross.profit, lambda f: qp.buyer_economics(
-                offer + f, arv=arv, repairs=repairs, annual_taxes=taxes, cfg=cfg).roi,
+                offer + f, arv=arv, repairs=repairs, annual_taxes=taxes, cfg=cfg), arv=arv,
                 locked=dl.locked_fee(object_session(lead), getattr(lead, "id", None), partner_email))
         basis = offer + fee
         econ = qp.buyer_economics(basis, arv=arv, repairs=repairs, annual_taxes=taxes, cfg=cfg)
@@ -501,7 +564,7 @@ def buyer_tiers(lead: Any, partner_email: str | None = None) -> dict[str, Any] |
     lid = getattr(lead, "id", None)
     gross = qp.buyer_economics(offer, arv=arv, repairs=repairs, annual_taxes=taxes, cfg=cfg)
     pf = ((dl._state(s).get("partner_fees") or {}).get(str(int(lid))) or {}) if s is not None and lid else {}
-    default = float(pf.get("default") or om.buyout_fee(gross.profit, lambda f: econ(f).roi))
+    default = float(pf.get("default") or om.buyout_fee(gross.profit, lambda f: econ(f), arv=arv))
     stretch = om.stretch_fee(default, lambda f: (econ(f).roi, econ(f).profit))
     mine = (pf.get("locked") or {}).get((partner_email or "").strip().lower()) if partner_email else None   # quoted to them
 
@@ -555,6 +618,12 @@ def auto_spec(lead: Any, stage: str) -> dict[str, Any] | None:
         from core.states import assignable
         if not assignable(property_state(p)):
             return None                    # PA: a fee for the equitable interest is licensed activity (Act 52 of 2024)
+    from sqlalchemy.orm import object_session as _os0
+    _s0 = _os0(lead)
+    if _s0 is not None:
+        from engine import deal_locks as _dl1
+        if _dl1.no_assignment(_s0, lead.id):
+            return None                    # the seller will not take an assignment: nothing to market to a buyer
     if auto_cfg().get("economics_gate", True):
         # 4.3: never a generic note on a deal with blank or sub-threshold economics, a tabled deal, or one we stepped
         # back from at the seller's floor
@@ -699,7 +768,7 @@ def auto_run(session: Session, now: datetime | None = None) -> dict[str, int]:
         lead = session.get(Lead, rep.lead_id)
         from engine import deal_locks as _dl
         if lead is not None and _dl.tabled(session, lead.id):
-            continue                       # tabled (2026-11-18, 106 Rockland Ln): no more partner notes on it
+            continue                       # tabled (2026-11-18, 33 Fixture Ln): no more partner notes on it
         stage = warm_stage(session, lead, rep) if lead is not None else None
         if str(rep.lead_id) in done and stage != "pof":
             continue                                      # decided once per house; only a new POF tag reopens it
@@ -707,7 +776,7 @@ def auto_run(session: Session, now: datetime | None = None) -> dict[str, int]:
         if spec is None:
             continue
         if stage == "pof" and pof_on:
-            # operator 2026-11-17 (25 Leather Stocking Ln): the agent won't present our written offer without proof of
+            # operator 2026-11-17 (25 Specimen Ln): the agent won't present our written offer without proof of
             # funds -> tag the deal and blast that county's top 5-10 money partners now, ahead of every other cold
             # note; the county / daily blast gaps don't apply (own cap `pof_max_per_day`)
             if pof_today >= int(c.get("pof_max_per_day", 4)):

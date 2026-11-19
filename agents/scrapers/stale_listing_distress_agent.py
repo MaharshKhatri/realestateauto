@@ -527,7 +527,7 @@ class StaleListingDistressAgent(BaseAgent):
             data = feature_to_property(feature)
             far = _miles_apart(data, row)
             if far is not None and far > MAX_PARCEL_MILES:
-                # Same street name in another town of the county ("22 Grand Ave", Iselin vs South River): a valuation
+                # Same street name in another town of the county ("22 Example Ave", Iselin vs South River): a valuation
                 # of that parcel would price a different house. Keep the listing, not the wrong parcel.
                 ctx.bump("parcel_rejected_distance")
                 ctx.note(f"{street}, {row.get('city')}: nearest NJGIN match is {far:.1f} mi away "

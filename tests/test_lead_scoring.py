@@ -14,13 +14,13 @@ def _listed(db, *, ask, buyer_max, units=1, text="Sold as-is, needs work.", coun
 
 
 def test_the_asbury_profile_scores_high_and_lowballs_are_out(db):
-    clone = _listed(db, ask=535000, buyer_max=485900, units=2,
+    clone = _listed(db, ask=535000, buyer_max=480000, units=2,
                     text="Estate sale. Tenant occupied 2-family, rents $2,600/mo. Sold as-is.")
     low = _listed(db, ask=600000, buyer_max=400000, text="Needs work.")
     retail = _listed(db, ask=500000, buyer_max=470000, text="Fully renovated, move-in ready, new kitchen.")
     a, b, c = ls.score(db, clone), ls.score(db, low), ls.score(db, retail)
     from engine.offer_math import fees
-    assert a.eligible and abs(a.ratio - (485900 - fees()[0]) / 535000) < 0.001 and a.score >= 70
+    assert a.eligible and abs(a.ratio - (480000 - fees()[0]) / 535000) < 0.001 and a.score >= 70
     assert {"2 units", "tenants / rents", "estate / probate", "fixer words", "investor town (Asbury Park)"} <= set(a.parts)
     assert not b.eligible and "under 75%" in b.why_not
     assert not c.eligible and c.why_not == "retail / renovated listing"
@@ -32,7 +32,7 @@ def test_cold_candidates_are_clone_deals_only_best_first(db, monkeypatch):
     from engine import agent_outreach as ao
     from tests.factories import add_contact
     monkeypatch.setitem(settings(), "clone", {**settings()["clone"], "enabled": True})
-    good = _listed(db, ask=535000, buyer_max=485900, units=2, text="Estate sale, tenant occupied 2-family. As-is.")
+    good = _listed(db, ask=535000, buyer_max=480000, units=2, text="Estate sale, tenant occupied 2-family. As-is.")
     ok = _listed(db, ask=500000, buyer_max=420000, text="Needs work.")
     low = _listed(db, ask=600000, buyer_max=400000, text="Needs work.")
     for ld in (good, ok, low):

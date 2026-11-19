@@ -31,7 +31,7 @@ def _note(items):
 # -- passed partners: per deal, never the whole contact ------------------------------------------------------------------
 def _two_deals(db):
     _world(db)
-    a = _our_offer(db)                                    # the 1102-like deal (offer $475,900)
+    a = _our_offer(db)                                    # the first example deal (offer $470,000)
     from db.models import Lead
     b = [x for x in db.query(Lead).all() if x.id != a.id and x.property is not None][0]
     b.offer_amount = 400000
@@ -49,7 +49,7 @@ def test_a_pass_on_one_deal_leaves_the_partner_open_for_the_next(live):
     street_no = (a.property.street_address or "").split()[0].lower()
     u = fo.upsert_target(db, kind="investor_agent", stream="s1", email="flag@x.example", data={f"passed_{street_no}": "x"})
     db.flush()
-    assert fo.passed(db, u, a.id) and fo.passed(db, u, b.id) is None                    # `passed_1102` style flag
+    assert fo.passed(db, u, a.id) and fo.passed(db, u, b.id) is None                    # `passed_14` style flag
     allp = fo.upsert_target(db, kind="investor_agent", stream="s1", email="all@x.example", data={"passed": 1})
     assert fo.passed(db, allp, b.id) and fo.passed(db, allp)                            # blanket: every deal
 
@@ -122,7 +122,7 @@ def test_a_blast_for_a_deal_skips_who_passed_on_it_only(live):
     allp = fo.upsert_target(db, kind="flipper", stream="s1", email="all@x.example", county="Monmouth", data={"passed": 1})
     db.flush()
     from engine.gmail_autopilot import now_eastern
-    assert pb.lead_of_key(f"auto-{a.id}") == a.id and pb.lead_of_key("monmouth-1102-1118") is None
+    assert pb.lead_of_key(f"auto-{a.id}") == a.id and pb.lead_of_key("monmouth-14-1118") is None
     on_a, _d, _o = pb.blocked(db, "Monmouth", now_eastern(), 3, f"auto-{a.id}")
     on_b, _d, _o = pb.blocked(db, "Monmouth", now_eastern(), 3, f"auto-{b.id}")
     assert "josh@sack.example" in on_a and "josh@sack.example" not in on_b
@@ -165,7 +165,7 @@ def test_a_flagged_listing_is_not_pitched_mailed_cold_or_re_valued(live, monkeyp
     _world(db)
     ld = _our_offer(db)
     db.commit()
-    monkeypatch.setattr(pb, "deal_economics", lambda lead, email=None: {"profit": 80_000, "roi": 0.19, "basis": 485_900,
+    monkeypatch.setattr(pb, "deal_economics", lambda lead, email=None: {"profit": 80_000, "roi": 0.19, "basis": 480_000,
                                                                         "all_in": 640_000, "rehab": 95_000, "arv": 817_000})
     assert pb.auto_spec(ld, "pof") is not None
     out = _note([{"lead": ld.id, "status_check": {"status": "pending", "since": "2026-11-14"}}])
@@ -191,26 +191,26 @@ def test_a_human_only_deal_gets_nothing_automatic_and_keeps_its_walkthrough(live
     _world(db)
     ld = _our_offer(db)
     db.commit()
-    assert _note([{"lead": ld.id, "walkthrough": {"when": "Thu 2026-11-19 14:00", "with": "Stacy Stefani",
+    assert _note([{"lead": ld.id, "walkthrough": {"when": "Thu 2026-11-19 14:00", "with": "Pat Example",
                                                  "confirmed": "2026-11-18 16:22 (her e-mail)"}},
                   ]) ["note_done"] == 1
     assert _note([{"human_only": {"lead": ld.id}}])["note_done"] == 1
     db.expire_all()
     w = dl.walkthrough(db, ld.id)
-    assert w["when"] == "Thu 2026-11-19 14:00" and w["with"] == "Stacy Stefani" and "16:22" in w["confirmed"]
+    assert w["when"] == "Thu 2026-11-19 14:00" and w["with"] == "Pat Example" and "16:22" in w["confirmed"]
     assert dl.human_only(db, lead_id=ld.id)
     # 1. the deck never hands this deal to the batch / drip (follow-ups, Day-3 / Day-7 nudges)
     monkeypatch.setattr(autopilot, "deck", lambda s, limit=20, now=None: {"cards": [
-        {"lead_id": ld.id, "address": "1102 4th Ave", "kind": "followup", "touch": 2, "agent": {"email": "stacy@x.example"}}]})
+        {"lead_id": ld.id, "address": "14 Example Ave", "kind": "followup", "touch": 2, "agent": {"email": "stacy@x.example"}}]})
     picked, skipped = gm.pick_cards(db, 5)
     assert picked == [] and gm.last_pick_stats["locked"] == 1
     # 2. the outbox refuses anything proposed about it (a fallout note, a partner pitch tied to it)
     t = fo.upsert_target(db, kind="investor_agent", stream="s8", email="stacy@x.example")
-    row = fo.enqueue(db, Outbound(stream="s8", key="fallout:x", to="stacy@x.example", subject="Re: 1102", body="still stands",
+    row = fo.enqueue(db, Outbound(stream="s8", key="fallout:x", to="stacy@x.example", subject="Re: 14", body="still stands",
                                   priority=PRIORITY_PITCH, kind="followup", lead_id=ld.id, commercial=False,
                                   target_id=t.id), None)
     assert row is not None and row.status == "blocked" and "human-only" in row.reason
     # 3. the brief carries the walkthrough
     from engine import ceo_audit
     text = ceo_audit.brief(db, ld)
-    assert "Walkthrough: Thu 2026-11-19 14:00 with Stacy Stefani" in text and "Human-only" in text
+    assert "Walkthrough: Thu 2026-11-19 14:00 with Pat Example" in text and "Human-only" in text

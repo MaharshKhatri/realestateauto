@@ -237,6 +237,9 @@ def tick(*, now: datetime | None = None, smtp_factory: Any = None, send: bool = 
     with tempfile.TemporaryDirectory() as tmp:
         out["streams"] = run_streams(now=t, out_dir=Path(tmp), only=only, force=force, send=send,
                                      budget_seconds=budget_seconds)
+    if only is None:                                        # the daily sheriff-sale equity digest (internal, once a day)
+        from engine import sheriff_digest
+        out.update(sheriff_digest.daily_tick(t, smtp_factory=smtp_factory, send=send))
     if send:
         with session_scope() as s:
             fo.rewrite_queued(s)                             # copy fixes reach e-mails queued before them

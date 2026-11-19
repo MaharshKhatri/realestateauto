@@ -227,6 +227,8 @@ def precheck(session: Session, item: dict[str, Any], now: datetime | None = None
         return reason_code(cold_guard.risky_address(email))
     if email in ao.bounced_emails(session):
         return "bounced"
+    if dl.locked(session, email=email):              # an address the operator holds is held on every lead (deliver's rule)
+        return "human_only"
     if cold_guard.delayed(session, email, now):
         return "delayed"
     lead_id = item.get("lead_id")
@@ -526,9 +528,12 @@ def cold_drain(out: dict[str, Any], *, smtp_factory: Any = None, now_fn: Callabl
     # the drain sends clock-gated openers and notes only: Day-3 / Day-7 nudges and Touch 2 cards ride on the run's own
     # drip and slot 2 (follow_cap=0), so the drain can't multiply them (2026-11-19 review)
     drip = drip or (lambda: gm.drip_openers(limit, smtp_factory=smtp_factory, follow_cap=0))
+    # cold_only: the drain's send_due(limit=1) calls each start a fresh run, so they would otherwise drain thread answers
+    # (priority 1: a partner's memo or released sample) with no one-e-mail-per-thread rule between calls; those go through
+    # Lane 1's send_due(replies_only=True) and nothing else (2026-11-19 audit). The cold clock spaces the rest.
     # FIRM=off is the firm kill switch: no partner note, nudge or queued firm row goes from the drain either
     firm_off = os.environ.get("FIRM", "on").strip().lower() == "off"
-    notes = (lambda: {}) if firm_off else (send_notes or (lambda: fo.send_due(smtp_factory=smtp_factory, limit=1)))
+    notes = (lambda: {}) if firm_off else (send_notes or (lambda: fo.send_due(smtp_factory=smtp_factory, limit=1, cold_only=True)))
 
     def secs_to_open() -> float:
         if wait_for is not None:

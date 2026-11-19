@@ -716,7 +716,7 @@ def test_the_ask_first_question_goes_out_once(live):
 
 
 def test_no_automatic_touch2_once_an_offer_is_out(live):
-    """2026-11-09, 1708 Heck Ave: three written offers were out; the agent's note about a viewing ("no repairs or
+    """2026-11-09, 63 Fixture Ave: three written offers were out; the agent's note about a viewing ("no repairs or
     credits available") read as "still available" and the desk re-sent its opening offer e-mail word for word."""
     db = live
     lead = listed(db)
@@ -731,7 +731,7 @@ def test_no_automatic_touch2_once_an_offer_is_out(live):
 
 
 def test_a_teammate_writing_from_a_new_address_is_greeted_by_her_own_name(live):
-    """2026-11-10, 26 Plains Gap Road: we wrote to the listing agent; his teammate answered from her own address
+    """2026-11-10, 26 Demo Road: we wrote to the listing agent; his teammate answered from her own address
     ("still available ... would you be interested in showing it?") and the drafted answer opened "Hi Vincent"."""
     db = live
     lead = listed(db)
@@ -794,7 +794,7 @@ def test_a_cold_opener_to_a_domain_that_does_not_exist_is_not_sent(live, monkeyp
 
 
 def test_a_vip_agents_new_address_becomes_a_priced_lead_and_is_answered(live, monkeypatch):
-    """Operator 2026-11-10 (Olga, 219 W 1st St, said she'd send her other as-is / estate listings): a VIP agent's new
+    """Operator 2026-11-10 (Olga, 29 W Example St, said she'd send her other as-is / estate listings): a VIP agent's new
     address is found on NJGIN, stored as a pocket listing at her price, underwritten and answered on that house."""
     import agents.scrapers.njgis_client as njgis
     import engine.underwriter as uw

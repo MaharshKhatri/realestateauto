@@ -99,7 +99,7 @@ def _street_token(prop: Any) -> str:
 
 def pitched_lead_ids(session: Session, t: FirmTarget, before: datetime | None = None) -> set[int]:
     """The houses this partner was told about: `data_json.pitched_leads` (every memo records its houses),
-    `pitched_<street number / name>` flags a note set for a hand-sent pitch (operator 2026-11-18: `pitched_1102`), and the
+    `pitched_<street number / name>` flags a note set for a hand-sent pitch (operator 2026-11-18: `pitched_14`), and the
     lead-scoped memo rows we sent (`memo:<message>:<ids>`, only those sent before `before` when given)."""
     from db.models import Lead, Property
     d = t.data_json or {}
@@ -132,12 +132,12 @@ def _text_pass_leads(session: Session, t: FirmTarget) -> set[int]:
 
 def passed(session: Session | None, t: FirmTarget | None, lead_id: int | None = None, *,
            flags_only: bool = False) -> str | None:
-    """Why this partner / buyer won't hear about this deal (None = they will). Per deal (operator 2026-11-18: Josh Starner
-    passing on 1102 4th Ave must not erase him for the next house; he got an automatic 1102 memo 32 minutes after his
-    pass): `data_json.passed_leads` {lead id: date}, a `passed_<street number>` flag (`passed_1102`), or, unless
+    """Why this partner / buyer won't hear about this deal (None = they will). Per deal (operator 2026-11-18: Jon Sample
+    passing on 14 Example Ave must not erase him for the next house; he got an automatic 14 memo 32 minutes after his
+    pass): `data_json.passed_leads` {lead id: date}, a `passed_<street number>` flag (`passed_14`), or, unless
     `flags_only`, a reply of theirs that reads as a pass, for the houses pitched to them before it. Blanket (every deal,
     `lead_id` None or not): `data_json.passed` truthy or `disposition` pass. A note's firm_target data
-    `{"passed_1102": ""}` / `{"passed": 0}` clears a flag."""
+    `{"passed_14": ""}` / `{"passed": 0}` clears a flag."""
     if t is None:
         return None
     d = t.data_json or {}
@@ -216,7 +216,7 @@ NC_ASK = ("Reply \"I agree not to contact the listing agent or seller directly w
           "at {phone}, and I'll send the exact addresses and agent threads right over.")
 NC_ASK_EMAIL = ("Reply \"I agree not to contact the listing agent or seller directly without Maharsh\" and I'll send the "
                 "exact addresses and numbers right over by email.")
-_AGREE = re.compile(r"\b(i|we)\s+(?:hereby\s+)?agree\b[^.?!]{0,80}\b(not|never|won'?t)\b[^.?!]{0,40}\b(contact|go around|"
+_AGREE_RE = re.compile(r"\b(i|we)\s+(?:hereby\s+)?agree\b[^.?!]{0,80}\b(not|never|won'?t)\b[^.?!]{0,40}\b(contact|go around|"
                     r"circumvent|reach out|approach)"
                     # 2026-11-17 (Yara): "I will not contact either party and work with you" is the same promise
                     r"|\b(i|we)\s+(?:will\s+not|won'?t|will\s+never|shall\s+not|promise\s+not\s+to)\s+(?:directly\s+)?"
@@ -228,6 +228,35 @@ _AGREE = re.compile(r"\b(i|we)\s+(?:hereby\s+)?agree\b[^.?!]{0,80}\b(not|never|w
                     # our one-sentence request, and "I will not contact either party"
                     r"|^\W*(?:(?:yes|yep|ok(?:ay)?|sure|absolutely|definitely)[\s,.!]*)?(?:i\s+)?agree(?:d)?\s*(?:[.!,]|$)"
                     r"|\bi\s+will\s+not\s+contact\s+either\s+party\b", re.I | re.M)
+# M-P1-10 (2026-11-19): "Agreed, the price is a bit high ..." answers something else. A match counts only when the sentence
+# that holds it carries no clause that takes it back or qualifies it (price talk, but / however / if / unless ...).
+_AGREE_BREAKS = re.compile(
+    r"\b(?:but|however|although|though|unless|except|if|whereas|yet|provided|until)\b"
+    r"|\bprice\b[^.?!\n]{0,40}\b(?:high|steep|too|low|off|much|more|less|lower|higher)\b"
+    r"|\b(?:too|bit|little|pretty|quite|very|so)\s+(?:high|steep|expensive|much|low)\b"
+    r"|\b(?:not\s+sure|don'?t\s+know|need\s+to\s+(?:think|talk|check|see|run)|think\s+about|get\s+back\s+to\s+you)\b",
+    re.I)
+
+
+class _AgreeMatcher:
+    """`_AGREE.search(text)`: the agreement regex above, applied one sentence at a time (see `_AGREE_BREAKS`)."""
+
+    @staticmethod
+    def search(text: str | None) -> "re.Match[str] | None":
+        body = text or ""
+        for m in _AGREE_RE.finditer(body):
+            starts = [body.rfind(c, 0, m.start()) for c in ".!?\n"]
+            lo = max(starts) + 1 if max(starts) >= 0 else 0
+            hi = m.end()
+            if not m.group(0).rstrip().endswith((".", "!", "?")):          # the match stopped mid-sentence: read on
+                tail = re.search(r"[.!?](?=\s|$)|\n", body[hi:])
+                hi = hi + tail.start() if tail else len(body)
+            if not _AGREE_BREAKS.search(body[lo:hi]):
+                return m
+        return None
+
+
+_AGREE = _AgreeMatcher()
 
 # "How are you getting paid?" / "How am I getting paid?" / "Are you wholesale?" (Prompt 4 item 4.1): answered inside
 # the one memo, never as a second e-mail
@@ -299,7 +328,7 @@ def partner_info(session: Session, key: str) -> dict[str, Any]:
 
 def save_partner_info(session: Session, key: str, info: dict[str, Any]) -> None:
     from db.models import SwarmState
-    clean = {k: str(v).strip() for k, v in info.items() if k in ("town", "summary") and v}
+    clean = {k: str(v).strip() for k, v in info.items() if k in ("town", "summary", "lead_id", "state") and v}
     if any(names_street(v) for v in clean.values()):
         raise AddressBlocked("a partner summary must not name a street")
     row = session.get(SwarmState, "partner_blasts")
@@ -315,7 +344,12 @@ def save_partner_info(session: Session, key: str, info: dict[str, Any]) -> None:
 def nc_ask_text(session: Session, target: FirmTarget, blast_key: str | None) -> str:
     """The automatic answer to a partner's yes: what we may say now, then the one-sentence agreement or a call."""
     from engine import human_copy as hc
+    from engine import partner_blast as _pb
     info = partner_info(session, blast_key) if blast_key else {}
+    if blast_key and _pb.blast_refusal(session, blast_key):
+        # 2026-11-19 (M-P0-2): never replay a saved blast summary (town, band, economics) for a deal that is not marketed
+        # for a fee (Pennsylvania, a blocked state, no-assignment): the generic line only
+        info = {}
     op = hc.operator()
     # the same person-name test as every other greeting (2026-11-15: a brokerage in the name field, "Keller ...",
     # had greeted Julia Park as "Hi Keller,"): a brokerage, a company or a lone token gets "Hello,"
@@ -366,7 +400,7 @@ def _other_contract(session: Session, lead: Any) -> bool:
 def _closed_deal(session: Session, lead: Any) -> bool:
     """The door is shut: a dead / hard-passed lead, or the listing agent's newest reply is a plain no (REJECT, e.g.
     "considerably higher offers have been rejected") that no backup / counter keeps alive. Never pitched to a partner
-    (operator 2026-11-17: 21 Channel Rd went to a Westchester partner after its seller had turned us down)."""
+    (operator 2026-11-17: 21 Demo Rd went to a Westchester partner after its seller had turned us down)."""
     from db.models import InboundReply
     from engine import deal_locks as dl
     if dl.dead_reason(session, lead.id) or dl.tabled(session, lead.id):
@@ -385,7 +419,7 @@ STEP_BACK = re.compile(r"step back for now|can'?t get to \$|(?:do|does)(?: not|n
 def _stepped_back(session: Session, lead: Any, basis: float | None = None) -> bool:
     """We already told the agent the number doesn't work ("step back for now", "can't get to $", "don't reach $") and
     the seller hasn't come down since: their newest stated number is not lower than the one we turned down, and not
-    within the buyer basis a partner would be shown (operator 2026-11-17: 52-54 Lakeview Ave and 54 N 4th St went to a
+    within the buyer basis a partner would be shown (operator 2026-11-17: 70-72 Mock Ave and 56 N Mock St went to a
     Passaic partner after their sellers held at $529,900 / $380,000)."""
     from db.models import InboundReply
     rows = session.scalars(select(InboundReply).where(
@@ -1089,7 +1123,8 @@ def _ready() -> tuple[bool, str]:
 
 
 def send_due(session_factory: Any = None, *, now: datetime | None = None, smtp_factory: Any = None,
-             limit: int | None = None, pace: bool = True, replies_only: bool = False) -> dict[str, Any]:
+             limit: int | None = None, pace: bool = True, replies_only: bool = False,
+             cold_only: bool = False) -> dict[str, Any]:
     """Send what the caps allow, best priority first. Returns counts (and the error name that stopped it, if any).
     `replies_only` (Lane 1 of every desk run, 2026-11-18): only answers in a thread (priority 1: a partner's waterfall
     memo, released samples), never a cold touch or a nudge, so live conversations go before the valuation work."""
@@ -1186,7 +1221,7 @@ def send_due(session_factory: Any = None, *, now: datetime | None = None, smtp_f
             conds = []
             if partner_ok:
                 conds.append(FirmOutbox.kind == "partner_note")
-            if replies_ok and used[PRIORITY_REPLY] < cap[PRIORITY_REPLY]:
+            if replies_ok and not cold_only and used[PRIORITY_REPLY] < cap[PRIORITY_REPLY]:   # cold_only: the in-run cold drain
                 conds.append(FirmOutbox.priority == PRIORITY_REPLY)
             if cold_ok:
                 pitch_ps = [p for p in (PRIORITY_PITCH, PRIORITY_SPECIALTY) if used[p] < cap[p]]
@@ -1227,6 +1262,14 @@ def send_due(session_factory: Any = None, *, now: datetime | None = None, smtp_f
                 from engine import deal_locks as dl
                 if dl.human_only(s, lead_id=row.lead_id, email=row.to_email):
                     _drop(s, row, "blocked", "human-only deal")
+                    continue
+            if why is None and row.kind == "partner_note" and row.key.count(":") >= 2:
+                # 2026-11-19 (M-P0-2): a queued partner note about a deal that is not marketed for a fee (a Pennsylvania
+                # house, a blocked state, no-assignment) never goes, whoever queued it (operator-written blasts too)
+                from engine import partner_blast as _pbs
+                bad = _pbs.blast_refusal(s, row.key.split(":")[1])
+                if bad:
+                    _drop(s, row, "blocked", bad)
                     continue
             if why is None:
                 blocked = address_block(s, target, row.kind, f"{row.subject}\n{row.body}")
@@ -1353,7 +1396,7 @@ _OPT_OUT = re.compile(r"\b(no more|unsubscribe|remove me|take me off|stop (e-?ma
                       r"do not (e-?mail|contact)|don't (e-?mail|contact) (me|us))\b", re.I)
 _NOT = re.compile(r"\b(not interested|no thanks|no thank you|we'?re (all )?set|not at this time|not right now|"
                   r"pass on this|we('ll| will) pass|not for us|no need|"
-                  # "I have already been in it. I am going to pass." (2026-11-18, Josh Starner)
+                  # "I have already been in it. I am going to pass." (2026-11-18, Jon Sample)
                   r"(?:i|we)(?:'m| am|'re| are)? (?:going to|gonna) pass(?=\s*(?:[.,!;]|$|on\b|for now\b|at this time\b|right now\b|thanks?\b|thank\b))|"
                   r"i(?:'ll| will) pass(?=\s*(?:[.,!;]|$|on\b|for now\b|at this time\b|right now\b|thanks?\b|thank\b))|i'?m passing(?=\s*(?:[.,!;]|$|on\b|for now\b|at this time\b|right now\b))|"
                   r"i pass(?=\s*(?:[.,!;]|$|on\b|for now\b|at this time\b|right now\b)))", re.I)
@@ -1517,8 +1560,9 @@ def handle_reply(session: Session, mail: Any, target_id: int, now: datetime | No
                                                                FirmOutbox.kind == "partner_note")
                                   .order_by(FirmOutbox.id.desc()).limit(1))
             blast_key = pkey.split(":")[1] if pkey and pkey.count(":") >= 2 else None
+            from engine import partner_blast as _pb2
             subj = re.sub(r"(?i)^\s*(re|fwd?):\s*", "", getattr(mail, "subject", "") or "").strip()
-            sent = enqueue(session, Outbound(stream=t.stream or "s1", key=f"ncask:{mail.message_id}"[:200],
+            sent = None if _pb2.blast_refusal(session, blast_key) else enqueue(session, Outbound(stream=t.stream or "s1", key=f"ncask:{mail.message_id}"[:200],
                                              to=mail.from_email, subject=f"Re: {subj}"[:250],
                                              body=nc_ask_text(session, t, blast_key), priority=PRIORITY_REPLY,
                                              kind="reply", target_id=t.id, in_reply_to=mail.message_id,
@@ -1584,8 +1628,8 @@ def deal_match(session: Session, t: FirmTarget, row: FirmReply, mail: Any, now: 
         return False
     p = pick.property
     state = property_state(p)
-    # the fee THIS partner was quoted ($10,000 locked on 1102 4th Ave, else the deal's default for new buyers), so the
-    # agreement prints the price they were told (2026-11-18: a locked $485,900 partner's PDF showed $495,900)
+    # the fee THIS partner was quoted (its locked fee, else the deal's default for new buyers), so the
+    # agreement prints the price they were told (2026-11-18: a locked partner's PDF showed the default price)
     e = pb.deal_economics(pick, norm_email(getattr(mail, "from_email", None)) or norm_email(t.email))
     if state not in ("NJ", "NY") or not e:
         return False

@@ -1,7 +1,7 @@
 """National fast-close engine: per-state operating profiles, the blocked-state guard and `verify_deal`.
 
 The desk was built for New Jersey and grew to Eastern PA and Downstate NY (core/states.py). This module adds the
-fast-close states (FL TX GA OH IN) and blocks the anti-wholesaling states (IL OK SC) in one place:
+fast-close states (FL TX GA OH IN NC) and blocks the anti-wholesaling states (IL OK SC) in one place:
 
 * config/state_profiles.yaml holds one profile per state (closing speed, attorney review, resale cost, contract type,
   compliance notes, sources, `verify:` lines for anything that could not be confirmed). It is operating-rule data,
@@ -10,11 +10,14 @@ fast-close states (FL TX GA OH IN) and blocks the anti-wholesaling states (IL OK
   `quant_pricing.costs_for` / `quant_offer`, `offer_math.firm_offer`, `partner_blast.pick` / `auto_spec`,
   `contracts` LOI / PSA / assignment / JV). A blocked or unknown state is never scouted, priced, pitched or accepted.
 * `costs_for_state` returns the end-buyer cost assumptions for any supported state. One formula, documented below.
-* `verify_deal` re-computes a deal from first principles (pure, no network, no database) and rejects it unless the end
-  buyer clears 18% ROI and the operator keeps a spread of at least $20,000.
+* `verify_deal` re-computes a deal from first principles (pure, no network, no database). The operator's fee is a
+  DESCENDING WATERFALL ($25,000 -> $20,000 -> $15,000 -> $10,000 -> $5,000): the highest fee at which the end buyer still
+  clears 18% ROI and the ARV-scaled profit floor ($20K / $25K / $35K / $45K by ARV, config/state_profiles.yaml
+  `deal_floors`); `fee_below_floor` only when even $5,000 does not clear. A deal that clears but rests on thin evidence
+  (fewer than 3 comps, or no sqft) is tier PASS_CASH_SPEC: cash buyers only, human only, never auto-offered.
 
 Public API (stable; other modules code against these names): normalize_state, profile, is_blocked, supported_states,
-blocked_states, check_state, state_for_zip, costs_for_state, verify_deal. `resale_cost_pct` is a FRACTION (0.06 = 6.0%),
+blocked_states, check_state, state_for_zip, costs_for_state, verify_deal, floors, fee_ladder, profit_floor. `resale_cost_pct` is a FRACTION (0.06 = 6.0%),
 like every `*_pct` in this repository.
 """
 from __future__ import annotations
@@ -63,6 +66,8 @@ class StateProfile:
     verify_notes: list[str] = field(default_factory=list)
     loi_disclosure: str = ""            # the state's required-disclosure sentence for an offer (plain words, what the review found)
     loi_disclosure_verify: bool = False  # True = the disclosure cannot be stated with confidence: no offer document until an attorney supplies it
+    outreach_cleared: bool = False      # a state attorney cleared automatic outreach (default: NJ and NY only; every other state false)
+    market_contract_only: bool = False  # marketing is limited to the contract interest, never the property (NC)
 
     @property
     def inspection_days(self) -> int:
@@ -79,9 +84,10 @@ class DealVerdict:
     ok: bool
     reasons: list[str] = field(default_factory=list)
     numbers: dict[str, Any] = field(default_factory=dict)
+    tier: str = ""                      # "PASS" / "PASS_CASH_SPEC" when ok, "" when rejected
 
     def to_json(self) -> dict[str, Any]:
-        return {"ok": self.ok, "reasons": list(self.reasons), "numbers": dict(self.numbers)}
+        return {"ok": self.ok, "reasons": list(self.reasons), "numbers": dict(self.numbers), "tier": self.tier}
 
 
 @lru_cache(maxsize=1)
@@ -157,7 +163,10 @@ def _build_profile(code: str, d: dict[str, Any]) -> StateProfile:
         sources=[str(x) for x in _list(d.get("sources"))], live=bool(d.get("live", False)),
         resale_cost_pct_max=pct_max, hold_months=_int(d.get("hold_months"), 6), blocked_reason=str(d.get("blocked_reason") or ""),
         verify_notes=notes, loi_disclosure=str(d.get("loi_disclosure") or "").strip(),
-        loi_disclosure_verify=bool(d.get("loi_disclosure_verify", False)))
+        loi_disclosure_verify=bool(d.get("loi_disclosure_verify", False)),
+        # outreach_cleared: true only for NJ / NY unless the YAML says so; a blocked state is never cleared
+        outreach_cleared=bool(d.get("outreach_cleared", code in ("NJ", "NY"))) and not blocked,
+        market_contract_only=bool(d.get("market_contract_only", False)))
 
 
 @lru_cache(maxsize=1)
@@ -177,12 +186,81 @@ def _profiles() -> dict[str, StateProfile]:
     return out
 
 
+DEFAULT_FEE_LADDER = (25000.0, 20000.0, 15000.0, 10000.0, 5000.0)
+# (ARV below, the end buyer's minimum profit); None = no ceiling. The operator's numbers, 2026-11-19.
+DEFAULT_PROFIT_TIERS: tuple[tuple[float | None, float], ...] = ((200000.0, 20000.0), (300000.0, 25000.0),
+                                                                (500000.0, 35000.0), (None, 45000.0))
+
+
 def floors() -> dict[str, float]:
-    """The operator's deal floors for verify_deal (config/state_profiles.yaml `deal_floors`)."""
-    base = {"min_roi": 0.18, "min_profit": 45000.0, "min_spread": 20000.0, "default_fee": 20000.0,
-            "arv_to_ask_max": 1.6, "min_comps": 3}
-    base.update({k: float(v) for k, v in (_raw().get("deal_floors") or {}).items()})
+    """The operator's scalar deal floors for verify_deal (config/state_profiles.yaml `deal_floors`). The fee ladder and the
+    ARV-scaled profit tiers have their own readers: `fee_ladder()` and `profit_floor(arv)`."""
+    base = {"min_roi": 0.18, "min_spread": 5000.0, "arv_to_ask_max": 1.6, "min_comps": 3, "thin_comps": 3,
+            "thin_arv_as_cash_spec": 1.0}
+    for k, v in (_raw().get("deal_floors") or {}).items():
+        if k in base:
+            try:
+                f = float(v)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(f):
+                base[k] = f
     return base
+
+
+def fee_ladder(min_fee: float | None = None) -> list[float]:
+    """The fees verify_deal tries, highest first (default $25,000 / $20,000 / $15,000 / $10,000 / $5,000), keeping only
+    those at or above `min_fee` (default: deal_floors.min_spread). A malformed YAML list falls back to the default."""
+    raw = (_raw().get("deal_floors") or {}).get("fee_ladder")
+    vals: list[float] = []
+    for v in (raw if isinstance(raw, (list, tuple)) else ()):
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(f) and f > 0:
+            vals.append(f)
+    ladder = sorted(set(vals), reverse=True) or list(DEFAULT_FEE_LADDER)
+    floor = floors()["min_spread"] if min_fee is None else float(min_fee)
+    return [f for f in ladder if f >= floor - 1e-9]
+
+
+def profit_tiers() -> list[tuple[float | None, float]]:
+    """The ARV-scaled end-buyer profit floors, ascending: [(200000, 20000), (300000, 25000), (500000, 35000), (None, 45000)].
+    Read from `deal_floors.profit_tiers`; a malformed list falls back to the built-in tiers."""
+    raw = (_raw().get("deal_floors") or {}).get("profit_tiers")
+    out: list[tuple[float | None, float]] = []
+    for t in (raw if isinstance(raw, (list, tuple)) else ()):
+        if not isinstance(t, dict):
+            return list(DEFAULT_PROFIT_TIERS)
+        try:
+            below = None if t.get("arv_below") in (None, "") else float(t["arv_below"])
+            prof = float(t["min_profit"])
+        except (KeyError, TypeError, ValueError):
+            return list(DEFAULT_PROFIT_TIERS)
+        if (below is not None and not math.isfinite(below)) or not math.isfinite(prof) or prof < 0:
+            return list(DEFAULT_PROFIT_TIERS)
+        out.append((below, prof))
+    out.sort(key=lambda t: (t[0] is None, t[0] or 0.0))
+    if not out or out[-1][0] is not None:
+        return list(DEFAULT_PROFIT_TIERS)                # a table with no open-ended top tier is incomplete
+    return out
+
+
+def profit_floor(arv: Any) -> float:
+    """The end buyer's minimum profit at this ARV: $20,000 below $200K, $25,000 below $300K, $35,000 below $500K, $45,000
+    from $500K up (config/state_profiles.yaml `deal_floors.profit_tiers`); always paired with ROI >= 18%. An unreadable
+    ARV gets the top tier. quant_pricing's live NJ buyer_max floors are separate and unchanged."""
+    try:
+        a = float(arv)
+    except (TypeError, ValueError):
+        a = math.inf
+    if not math.isfinite(a):
+        a = math.inf
+    for below, prof in profit_tiers():
+        if below is None or a < below:
+            return prof
+    return profit_tiers()[-1][1]
 
 
 # -- state identity -------------------------------------------------------------------------------------
@@ -219,7 +297,7 @@ def is_blocked(state: Any) -> bool:
 
 
 def supported_states() -> list[str]:
-    """The sellable states, in order: NJ NY PA FL TX GA OH IN."""
+    """The sellable states, in order: NJ NY PA FL TX GA OH IN NC."""
     return [c for c, p in _profiles().items() if not (p.blocked_regulatory or c in _core_states.BLOCKED_STATES)]
 
 
@@ -336,19 +414,28 @@ def _comp_count(deal: dict[str, Any]) -> int:
 def verify_deal(deal: dict[str, Any], *, min_spread: float | None = None) -> DealVerdict:
     """Re-compute a deal from first principles and accept or reject it. Pure: no network, no database.
 
-    deal keys: state, address, city, county, zip, ask, arv, rehab, offer (the all-in price the end buyer pays = our
-    contract price + fee) OR max_offer (our contract price; offer = max_offer + fee), fee (default $20,000), sqft, taxes,
+    deal keys: state, address, city, county, zip, ask, arv, rehab, max_offer (our contract price with the seller) or
+    contract_price, offer (the all-in price the end buyer pays = contract + fee), fee (the CEILING of our fee), sqft, taxes,
     units, vacant, dom, flood (1-10 or None), comps (a count or a list; needed when arv > 1.6 x ask).
 
-    The end buyer's P&L is `quant_pricing.buyer_economics` under the state's cost profile: price + rehab + 10% rehab
-    contingency + buyer closing + taxes / insurance / utilities for the hold months + capital cost, against the resale at
-    ARV less the profile's resale costs (commission + closing + transfer). Rejected when: the state is blocked or not
-    supported (or the ZIP and state disagree); any number is not finite; ask is missing; arv <= 0; rehab missing or < 0;
-    arv > 1.6 x ask without 3+ comps; flood outside 1-10; the buyer's ROI is under 18%; the buyer's profit is under the
-    $45,000 floor (the other half of buyer_max); the operator spread (offer - contract price) is under $20,000 or the fee
-    is. `numbers` always carries buyer_max (the highest all-in price at which the buyer still clears 18% ROI and the
-    profit floor), roi_at_offer, profit_at_offer, spread, carry (taxes + insurance + utilities over the hold),
-    resale_costs and more, whenever the inputs were computable."""
+    THE FEE WATERFALL (operator 2026-11-19). With a contract price known, the fee is the HIGHEST of $25,000 / $20,000 /
+    $15,000 / $10,000 / $5,000 at which the end buyer, paying contract + fee, still clears BOTH floors: ROI >= 18% and the
+    ARV-scaled profit floor (`profit_floor`: $20K below $200K ARV, $25K below $300K, $35K below $500K, $45K above). A fee
+    stated on the deal, and the gap between `offer` and the contract price when both are given, are CEILINGS: the ladder
+    never goes above them. `--min-spread` / deal_floors.min_spread (default $5,000) is the lowest fee taken. When no step
+    clears, the deal is rejected with `fee_below_floor`. The chosen fee is `numbers["fee_tier"]` (= `fee` = `spread`) and
+    `numbers["offer"]` is contract + that fee. With only an all-in `offer` (no contract price) the buyer's price is fixed:
+    the floors are checked once there and the fee is the highest ladder step under the ceiling.
+
+    TIER. An accepted deal is "PASS", or "PASS_CASH_SPEC" when its evidence is thin (fewer than `thin_comps` comps, or no
+    sqft, or an ARV above 1.6 x the ask on fewer than 3 comps while `deal_floors.thin_arv_as_cash_spec` is on): it cleared
+    every floor but is for cash buyers only, human only, never auto-offered (`numbers["cash_spec_reasons"]`).
+
+    Rejected also when: the state is blocked or not supported (or the ZIP and state disagree); any number is not finite;
+    ask is missing; arv <= 0; rehab missing or < 0; arv > 1.6 x ask without 3+ comps (only when thin_arv_as_cash_spec is
+    off); flood outside 1-10; or no price an end buyer could pay clears the floors. `numbers` carries buyer_max (the highest all-in price at which the buyer still clears
+    both floors), roi_at_offer, profit_at_offer, profit_floor, spread, carry, resale_costs and more whenever the inputs were
+    computable."""
     from engine import offer_math as om
     from engine import quant_pricing as qp
     fl = floors()
@@ -402,43 +489,87 @@ def verify_deal(deal: dict[str, Any], *, min_spread: float | None = None) -> Dea
                 reasons.append("flood must be 1-10 or None")
         except (TypeError, ValueError):
             reasons.append("flood must be 1-10 or None")
+    thin: list[str] = []
     if arv and ask and arv > fl["arv_to_ask_max"] * ask and _comp_count(deal) < int(fl["min_comps"]):
-        reasons.append(f"ARV is above {fl['arv_to_ask_max']:.1f} x the ask with fewer than {int(fl['min_comps'])} comps")
-    # -- price, fee, spread ----------------------------------------------------------------------------
+        why_arv = f"ARV is above {fl['arv_to_ask_max']:.1f} x the ask with fewer than {int(fl['min_comps'])} comps"
+        if fl["thin_arv_as_cash_spec"]:
+            thin.append(why_arv)                       # operator 2026-11-19: thin ARV evidence = the cash-spec tier, not a reject
+        else:
+            reasons.append(why_arv)
+    # -- price and the fee ladder ----------------------------------------------------------------------
     contract = max_offer if max_offer is not None else contract_in
     if contract is not None and contract <= 0:
         reasons.append("contract price must be above zero")
     if offer is None and contract is None:
         reasons.append("no offer or max_offer")
-    if offer is None and contract is not None:
-        offer = contract + (fee_in if fee_in is not None else fl["default_fee"])
     if offer is not None and offer <= 0:
         reasons.append("offer must be above zero")
-    fee = fee_in if fee_in is not None else (offer - contract if (offer is not None and contract is not None)
-                                             else fl["default_fee"])
-    spread = (offer - contract) if (offer is not None and contract is not None) else fee
-    numbers.update({"offer": offer, "contract_price": contract, "fee": fee, "spread": spread})
-    if fee is not None and fee < fl["min_spread"]:
-        reasons.append(f"fee {fee:,.0f} is under the {fl['min_spread']:,.0f} minimum")
-    if spread is not None and spread < fl["min_spread"] and (contract is not None):
-        reasons.append(f"operator spread {spread:,.0f} is under the {fl['min_spread']:,.0f} minimum")
+    ceilings = [c for c in (fee_in, (offer - contract) if (offer is not None and contract is not None) else None)
+                if c is not None]
+    ceiling = min(ceilings) if ceilings else None        # the deal's own fee is the ceiling; None = the top of the ladder
+    ladder = fee_ladder(fl["min_spread"])
+    tiers = [f for f in ladder if ceiling is None or f <= ceiling + 1e-9]
+    numbers.update({"fee_ceiling": ceiling, "fee_ladder": [int(f) for f in ladder]})
     # -- the end buyer's math --------------------------------------------------------------------------
+    price_known = (contract is not None and contract > 0) or (offer is not None and offer > 0)
     computable = (state is not None and not any(is_blocked(s) for s in {named, by_zip} - {None}) and arv and arv > 0
-                  and rehab is not None and rehab >= 0 and offer is not None and offer > 0 and not bad)
+                  and rehab is not None and rehab >= 0 and price_known and not bad)
+    fee = tiers[0] if tiers else (ceiling if ceiling is not None else fl["min_spread"])
+    chosen: float | None = None
     if computable:
+        pfloor = profit_floor(arv)
+        min_roi = fl["min_roi"]
+        numbers["profit_floor"] = pfloor
         try:
             cfg = costs_for_state(state, city=deal.get("city"), county=deal.get("county"))
-            econ = qp.buyer_economics(offer, arv=arv, repairs=rehab, annual_taxes=taxes, cfg=cfg)
             bmax_raw, binding = qp.solve_buyer_max(arv=arv, repairs=rehab, annual_taxes=taxes,
-                                                   min_roi=fl["min_roi"], min_profit=fl["min_profit"], cfg=cfg)
+                                                   min_roi=min_roi, min_profit=pfloor, cfg=cfg)
             resale = qp.resale_costs(arv, cfg)
+
+            def at(price: float) -> tuple[Any, float, float]:
+                e = qp.buyer_economics(price, arv=arv, repairs=rehab, annual_taxes=taxes, cfg=cfg)
+                prof = float(e.profit)
+                # the floor is compared on the UNROUNDED ratio (buyer_economics rounds roi to 4 decimals, so 17.996% shows as
+                # 18.00%); `roi_at_offer` keeps the rounded figure for display
+                exact = (prof / float(e.total_investment)) if float(e.total_investment) > 0 else float(e.roi)
+                return e, prof, exact
+
+            def clears(prof: float, exact: float) -> bool:
+                return exact >= min_roi - 1e-9 and prof >= pfloor
+
+            shown_price: float | None = None
+            if contract is not None and contract > 0:
+                for f in tiers:                      # highest fee first: the first that clears both floors wins
+                    _, prof, exact = at(contract + f)
+                    if clears(prof, exact):
+                        chosen = f
+                        break
+                low = tiers[-1] if tiers else fl["min_spread"]
+                shown_price = contract + (chosen if chosen is not None else low)
+                econ, profit, roi_exact = at(shown_price)
+                if chosen is None and tiers:
+                    shown = f"{roi_exact:.1%}"
+                    if shown == f"{min_roi:.1%}" and roi_exact < min_roi:
+                        shown = f"{roi_exact:.3%}"
+                    reasons.append(f"fee_below_floor: even a {low:,.0f} fee leaves the end buyer at {shown} ROI and "
+                                   f"{profit:,.0f} profit, under the {min_roi:.0%} ROI and {pfloor:,.0f} profit floors "
+                                   f"for an ARV of {arv:,.0f}")
+            else:                                    # only the all-in price: the buyer's price is fixed, check it once
+                shown_price = offer
+                econ, profit, roi_exact = at(offer)
+                if not clears(profit, roi_exact):
+                    shown = f"{roi_exact:.1%}"
+                    if shown == f"{min_roi:.1%}" and roi_exact < min_roi:
+                        shown = f"{roi_exact:.3%}"
+                    if roi_exact < min_roi - 1e-9:
+                        reasons.append(f"buyer ROI {shown} is under the {min_roi:.0%} floor")
+                    if profit < pfloor:
+                        reasons.append(f"buyer profit {profit:,.0f} is under the {pfloor:,.0f} floor")
+                else:
+                    chosen = next((f for f in tiers if offer - f > 0), None)
         except Exception as exc:                     # noqa: BLE001 - a deal that cannot be priced is rejected, not guessed
             reasons.append(f"pricing failed: {type(exc).__name__}")
         else:
-            profit = float(econ.profit)
-            # the floor is compared on the UNROUNDED ratio (buyer_economics rounds roi to 4 decimals, so 17.996% shows as
-            # 18.00%); `roi_at_offer` keeps the rounded figure for display
-            roi_exact = (profit / float(econ.total_investment)) if float(econ.total_investment) > 0 else float(econ.roi)
             roi = round(roi_exact, 4)
             numbers.update({
                 "buyer_max": float(math.floor(bmax_raw / 100) * 100), "buyer_max_binding": binding,
@@ -448,19 +579,37 @@ def verify_deal(deal: dict[str, Any], *, min_spread: float | None = None) -> Dea
                 "total_investment": econ.total_investment, "resale_costs": resale.total,
                 "resale_cost_pct": round(resale.total / arv, 4), "resale_net": econ.resale_net,
                 "hold_months": econ.holding_months, "state_resale_cost_pct": profile(state).resale_cost_pct})
-            if roi_exact < fl["min_roi"] - 1e-9:
-                shown = f"{roi_exact:.1%}"
-                if shown == f"{fl['min_roi']:.1%}":
-                    shown = f"{roi_exact:.3%}"
-                reasons.append(f"buyer ROI {shown} is under the {fl['min_roi']:.0%} floor")
-            if profit < fl["min_profit"]:
-                reasons.append(f"buyer profit {profit:,.0f} is under the {fl['min_profit']:,.0f} floor")
             if numbers["buyer_max"] <= 0:
                 reasons.append("no price an end buyer could pay clears the floors")
+            if chosen is not None:
+                fee = chosen
             try:
                 numbers["velocity"] = om.velocity_score({
                     "state": state, "vacant": deal.get("vacant"), "dom": deal.get("dom"), "flood": flood,
                     "spread": profit})
             except Exception:                        # noqa: BLE001 - the score is informational
                 numbers["velocity"] = None
-    return DealVerdict(ok=not reasons, reasons=list(dict.fromkeys(reasons)), numbers=numbers)
+    if not tiers:                                    # the ceiling (the deal's own fee) is under the lowest step we take
+        reasons.append(f"fee_below_floor: the fee ceiling "
+                       f"{(ceiling if ceiling is not None else 0):,.0f} is under the {fl['min_spread']:,.0f} minimum")
+    # -- what we keep -----------------------------------------------------------------------------------
+    if contract is None and offer is not None:
+        contract = offer - fee
+    if contract is not None and offer is None:
+        offer = contract + fee
+    if chosen is not None and contract is not None:
+        offer = contract + chosen                    # the waterfall's all-in price (the scout's own `offer` was a ceiling)
+    numbers.update({"offer": offer, "contract_price": contract, "fee": fee, "spread": fee,
+                    "fee_tier": int(chosen) if chosen is not None else None})
+    # -- evidence ---------------------------------------------------------------------------------------
+    if _comp_count(deal) < int(fl["thin_comps"]):
+        thin.append(f"fewer than {int(fl['thin_comps'])} comps")
+    sq = _num(deal, "sqft", [])
+    if sq is None or sq <= 0:
+        thin.append("no sqft")
+    ok = not reasons
+    tier = ("PASS_CASH_SPEC" if thin else "PASS") if ok else ""
+    numbers["tier"] = tier
+    if ok and thin:
+        numbers["cash_spec_reasons"] = thin
+    return DealVerdict(ok=ok, reasons=list(dict.fromkeys(reasons)), numbers=numbers, tier=tier)

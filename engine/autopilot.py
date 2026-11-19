@@ -174,7 +174,7 @@ def _card(session: Session, lead: Lead, packet: ao.AgentPacket, kind: str, lf: A
 
 
 def _fresh_tail(op: dict[str, str]) -> str:
-    """A follow-up's sign-off, built new every time (2026-11-18: Day-3 nudges on 942 E 19th St and 62 Amethyst Ln copied
+    """A follow-up's sign-off, built new every time (2026-11-18: Day-3 nudges on 94 E Fixture St and 62 Dummy Ln copied
     the first e-mail's tail, "--- Details ---", "and/or assigns" and the phone included): the current signature (no
     phone during an email-first week) and, because a nudge goes to an agent who never wrote back, the CAN-SPAM postal
     address and opt-out line. No summary block, no who's-buying line."""
