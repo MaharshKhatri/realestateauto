@@ -2001,8 +2001,7 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   already quoted pays (`partner_fees.locked[email]`), the default for a new partner (`partner_fees.default`, else the
   `buyout_fee` profit tier) and the stretch for a deal competing buyers bid up: the highest $5K step above the default, up to
   $25K, at which the end buyer still clears 15% ROI and $45K (else the default; never below the buyer's floor), each with the
-  buyer's profit and ROI (1102 4th Ave: $485,900 locked / $495,900 default / $500,900 stretch; 1708 Heck Ave: $407,400 /
-  $412,400 / $422,400). A sealed-note lead item `{"partner_fees": {"stretch_for": [emails]}}` quotes those partners the
+  buyer's profit and ROI (the $10K / $20K / $25K fee tiers; per-deal prices are in the desk, not here). A sealed-note lead item `{"partner_fees": {"stretch_for": [emails]}}` quotes those partners the
   validated stretch (an error, nothing saved, when no step clears the floor). `cold_guard.risky_address` also treats
   clientservices@ / customerservice@ / clientcare@ / marketing@ / operations@ as role inboxes (a cold note went to
   clientservices@foxroach.com at 4:26 PM). A bounce DSN is recorded by the next desk run's inbox check
@@ -2031,7 +2030,7 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     re-value (`offer_math.trickle`) until the operator confirms it is live; answers to an agent who wrote back still go.
 - **JV agreement fee, AOL, soft-dead addresses and the closing team, 2026-11-18** (`tests/test_jv_fee_and_aol_1118.py`): the held
   Stage-6 JV agreement (`firm_outbox.deal_match`) prices with `deal_economics(lead, <the replying partner's e-mail>)`, so a
-  partner locked at $10,000 gets $485,900 / $10,000 on 1102 4th Ave and a new buyer the $20,000 default ($495,900). `@aol.com`
+  partner locked at $10,000 gets that fee and a new buyer the deal's default fee. `@aol.com`
   is a cold-mail-blocked domain (`cold_guard.RISKY_DOMAIN`: no opener, nudge, partner note or B2B pitch; a reply from an
   AOL address is still answered). `{"dead_email": [...], "soft": true}` keeps a DNS / server-failure address (4.4.x) off every
   list without counting toward the cold-mail pause. `docs/nj_closing_team.md` holds the operator's attorney / title list for
@@ -2043,11 +2042,11 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   with `data_json.partner_ok` (set by a note for the researched ones) is picked by `partner_blast.pick` for a deal at ARV >=
   `partner_auto.builder_min_arv` ($600,000) or rehab >= `builder_min_rehab` ($120,000) (`partner_blast.builder_deal`), in the
   deal's county or sub-market corridor, as a buyer-audience note priced like everyone's (the deal's default fee: 1102 4th Ave
-  $495,900). Never about a cosmetic deal, never past the cold / passed / dead / human-only gates. A target flagged
+  deal's default). Never about a cosmetic deal, never past the cold / passed / dead / human-only gates. A target flagged
   `do_not_cold_email` (the six stale 2017 HomeBridge 203k contractors) gets nothing the operator didn't write by hand
   (`firm_outbox.stop_reason`). `contracts.principal_name` signs with the fuller of the operator's name and company ("Maharsh" /
   "Maharsh Khatri" -> "Maharsh Khatri"): the LOIs and JV agreement had printed just "Maharsh". The 1102 JV agreement is
-  tested exact and complete at $485,900 / $10,000, $495,900 / $20,000 and $500,900 / $25,000.
+  tested exact and complete at the $10,000, $20,000 and $25,000 tiers.
 - **Public repository, no negotiating numbers** (2026-11-18): files under `docs/` and `config/` are public; they carry listing facts
   and business contacts only, never our ARV, rehab, maximum offer, fee or any seller-side ceiling (those live in the desk
   database and the operator's chat). `docs/hot_acquisition_queue_1118.md` follows that. The desk cannot create a lead from a

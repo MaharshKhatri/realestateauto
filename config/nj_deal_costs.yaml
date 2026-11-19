@@ -102,7 +102,7 @@ negotiation:
   oil_tank_buffer: 3500         # NJDEP UST Fund pays $1,500 for a <=550-gal tank; clean removals run $1.6-3.5K. Every
                                 # offer also says a found tank is removed by the seller or escrowed (price stays)
   tenant_buffer: 9000           # holdover / turnover reserve: 2-3 months of carry and notice time (Anti-Eviction Act)
-  # Two options when tenants are in place (operator 2026-11-14, 1102 4th Ave: $475,900 delivered vacant or $445,000
+  # Two options when tenants are in place (operator 2026-11-14: a price delivered vacant or a lower one
   # with the lease assumed): Option B = Option A less the larger of these, rounded down to $1,000. NJ's Anti-Eviction
   # Act protects the tenant, so "vacant" is the seller's to deliver (a lease ending, the tenant moving); never more.
   tenant_in_place_pct: 0.06
