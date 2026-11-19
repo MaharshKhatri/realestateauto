@@ -233,12 +233,16 @@ _PLACE = r"(?:it|there|the (?:house|property|home|site|unit|listing)|this (?:hou
 _WALK_THROUGH_OK = (r"(?:you\s+)?through\s+(?:the\s+|both\s+|my\s+|our\s+|your\s+)?"
                     r"(?:numbers|math|figures|offer|options|both|terms|details|contract|agreement|process|paperwork|loi|"
                     r"next steps|steps|everything|what|how|timeline|changes)")
+# a price, not a street number: $395,000 / 395,000 / 395k / 395000, and not followed by a street word ("395 Oak Ave")
+_PRICE_SHAPE = (r"(?:\$\s*\d|\d{1,3}(?:,\d{3})+\b|\d{2,3}\s?k\b|\d{5,7}\b)"
+                r"(?!\s+\w+\s+(?:st|street|ave|avenue|rd|road|dr|drive|ln|lane|blvd|ct|court|pl|place|way)\b)")
 # meet / visit / tour / be there need an attendance OBJECT: "meet you there" is attendance, "meet your deadline" and "meet in
 # the middle" are negotiation, "be there for you" is a pleasantry
 _ATTEND_VERB = (rf"(?:walk(?:ing|ed|s)?\b(?!\s+away)(?!\s+{_WALK_THROUGH_OK})|"
-                r"meet(?:ing)?\s+(?:(?:you|him|her|them)\b(?!\s+(?:halfway|half[- ]way|in the middle|on (?:price|terms)))|"
-                r"the (?:seller|agent|buyer|owner|inspector|contractor|tenant)s?\b|"
-                r"at\b(?!\s+\$)(?!\s+\d{3,})(?!\s+(?:a|that|your|the|this) (?:price|number|figure))|there\b|up\b|on[- ]?site\b)|"
+                r"meet(?:ing)?\s+(?:(?:you|him|her|them)\b(?!\s+(?:halfway|half[- ]way|in the middle|on (?:price|terms)|"
+                rf"at\s+{_PRICE_SHAPE}))|"
+                r"the (?:seller|agent|buyer|owner|inspector|contractor|tenant)s?\b(?!\s+(?:halfway|half[- ]way|in the middle))|"
+                rf"at\b(?!\s+{_PRICE_SHAPE})(?!\s+(?:a|that|your|the|this) (?:price|number|figure))|there\b|up\b|on[- ]?site\b)|"
                 rf"visit(?:ing)?\s+{_PLACE}\b|tour(?:ing)?\s+{_PLACE}\b|"
                 r"be there(?!\s+for\b)\b|be (?:on[- ]?site|at the (?:house|property|home)|onsite)\b|"
                 r"stop(?:ping)? (?:by|over)\b|swing(?:ing)? by\b|drop(?:ping)? by\b|driv(?:e|ing) (?:by|to|out|over)\b|"
@@ -254,7 +258,7 @@ ATTENDANCE_RE = re.compile(
       r"drove (?:by|to|out|over))\b(?!\s+(?:you|him|her|them)\s+through)"
     # no first-person subject needed: "can I swing by", "come take a look"
     + r"|\b(?:swing|stop|drop)(?:ping)? by\b|\bcome (?:take|have) a look\b|\bcome see (?:it|the (?:house|property|home))\b"
-    + r"|\bmeet you (?:there|at|on)\b|\bsee you (?:at|there|on|then|tomorrow|thursday|friday|monday|tuesday|wednesday|"
+    + r"|\bmeet you (?:there|at|on)\b(?!\s+(?:price|terms|\$|\d{1,3}(?:,\d{3})+\b))|\bsee you (?:at|there|on|then|tomorrow|thursday|friday|monday|tuesday|wednesday|"
       r"saturday|sunday|this|next)\b|\bmy walk-?through\b|\bwalk (?:it|through) with you\b|\bwalking it\b|"
       r"\bI['’]ll be there(?!\s+for\b)\b|\bdrive by\b|\bdoor-?knock")
 

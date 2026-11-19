@@ -77,7 +77,7 @@ def block_code(text: str | None) -> str | None:
     return None
 
 
-_GOOGLE_OWN = re.compile(r"\b5\.7\.1\b.{0,200}\b(unsolicited|spam|reputation|suspicious)\b", re.I | re.S)
+_GOOGLE_OWN = re.compile(r"(?:our system has detected|gmail has detected|likely unsolicited mail|support\.google\.com/mail)", re.I)
 
 
 def google_own_block(text: str | None) -> bool:
@@ -85,7 +85,7 @@ def google_own_block(text: str | None) -> bool:
     unsolicited / spam / reputation / suspicious). A recipient's own policy filter ("5.7.1 ... blocked by our filter") is NOT
     Google throttling the operator's account and must not pause every cold e-mail for 7 days."""
     t = text or ""
-    return bool(_HARD_BLOCK.search(t) or _GOOGLE_OWN.search(t))
+    return bool(_HARD_BLOCK.search(t) or (re.search(r"\b5\.7\.1\b", t) and _GOOGLE_OWN.search(t)))
 
 
 def pause(session: Session, days: float, why: str, now: datetime | None = None) -> None:

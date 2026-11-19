@@ -146,6 +146,11 @@ def build_rows(session: Session, now: datetime | None = None, limit: int = 60, *
         if not e:
             continue
         p = lead.property
+        from core.states import assignable, property_state
+        from engine import state_rules
+        _st = property_state(p)
+        if not state_rules.check_state(_st)[0] or not assignable(_st):
+            continue                        # a buyer text carries our fee: never for a blocked state or PA (no fee for an equitable interest)
         signed = str(getattr(lead.status_stage, "value", lead.status_stage)) in cg.SIGNED_STAGES
         town = (p.city or p.municipality or "").title()
         county = pb._county(p.county)
