@@ -173,6 +173,8 @@ def stop_reason(session: Session, email: str, target: FirmTarget | None = None, 
     t = target or session.scalar(select(FirmTarget).where(FirmTarget.email == e))
     if t is not None and t.stage in CLOSED:
         return f"target {t.stage.lower()}"
+    if t is not None and not human and (t.data_json or {}).get("do_not_cold_email"):
+        return "do not cold e-mail: " + str((t.data_json or {}).get("do_not_cold_email_reason") or "flagged")
     why_passed = passed(session, t, lead_id, flags_only=human)
     if why_passed:
         return why_passed

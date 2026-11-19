@@ -80,7 +80,12 @@ def buyer_entity() -> str:
 def principal_name() -> str:
     """The operator as the buying principal (LOIs, 2026-11-18): their own name, else the company name."""
     op = settings().operator
-    return str(op.get("name") or op.get("company_name") or "Buyer").strip()
+    name, company = str(op.get("name") or "").strip(), str(op.get("company_name") or "").strip()
+    # A sole investor whose "name" is a first name and whose company is the full name ("Maharsh" / "Maharsh Khatri")
+    # signs with the fuller one: the LOIs and the JV agreement had printed just "Maharsh" (2026-11-18 dry run)
+    if name and company and (name.lower() in company.lower() or company.lower() in name.lower()):
+        return max((name, company), key=len)
+    return name or company or "Buyer"
 
 
 def deposit_for(price: float | None, override: float | None = None) -> float:

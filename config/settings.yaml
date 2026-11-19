@@ -615,6 +615,8 @@ partner_auto:
   enabled: true
   # Prompt 4 (2026-11-18): partner economics gate (4.3) and the dynamic buyout fee (4.2, offer_math.buyout_fee)
   economics_gate: true
+  builder_min_arv: 600000        # verified builders / developers hear about a deal at or above this ARV ...
+  builder_min_rehab: 120000      # ... or with this much rehab (heavy rehab / tear-down profile)
   min_profit: 45000
   min_roi: 0.15
   dynamic_fee: true

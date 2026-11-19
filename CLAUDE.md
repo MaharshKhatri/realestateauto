@@ -2039,6 +2039,15 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   URLs), so it is not in `config/nj_closing_partners.yaml`. Builders / contractors imported from the operator's lists are kind
   `builder_developer` (stream s13, never in a partner blast: they aren't cash buyers or investor agents), flippers and
   investor-friendly agents kind `flipper` / `investor_agent` (stream s1).
+- **Builders on heavy-rehab / high-ARV deals, 2026-11-18** (`tests/test_builders_and_jv_tiers_1118.py`): a `builder_developer` target
+  with `data_json.partner_ok` (set by a note for the researched ones) is picked by `partner_blast.pick` for a deal at ARV >=
+  `partner_auto.builder_min_arv` ($600,000) or rehab >= `builder_min_rehab` ($120,000) (`partner_blast.builder_deal`), in the
+  deal's county or sub-market corridor, as a buyer-audience note priced like everyone's (the deal's default fee: 1102 4th Ave
+  $495,900). Never about a cosmetic deal, never past the cold / passed / dead / human-only gates. A target flagged
+  `do_not_cold_email` (the six stale 2017 HomeBridge 203k contractors) gets nothing the operator didn't write by hand
+  (`firm_outbox.stop_reason`). `contracts.principal_name` signs with the fuller of the operator's name and company ("Maharsh" /
+  "Maharsh Khatri" -> "Maharsh Khatri"): the LOIs and JV agreement had printed just "Maharsh". The 1102 JV agreement is
+  tested exact and complete at $485,900 / $10,000, $495,900 / $20,000 and $500,900 / $25,000.
 - **Chat approvals go out through the connectors** (operator 2026-11-17): a YES or a dictated reply in a Claude chat is
   sent at once with the Gmail connector in the agent's own thread (business Gmail), calendar changes with the Calendar
   connector; the cloud desk's `sync_sent` imports it from Sent and closes the waiting reply, so nothing is sent twice.

@@ -40,6 +40,10 @@ log = logging.getLogger(__name__)
 FREE_MAIL = {"gmail.com", "yahoo.com", "aol.com", "hotmail.com", "outlook.com", "icloud.com", "me.com", "msn.com",
              "comcast.net", "verizon.net", "optonline.net", "live.com", "protonmail.com", "att.net", "ymail.com"}
 BUYER_KINDS = ("flipper", "sheriff_bidder")
+# Verified builders / developers (`data_json.partner_ok`, set by the operator's note for the researched ones) hear about a
+# heavy-rehab / high-ARV deal in their county or corridor (operator 2026-11-18: 1102 4th Ave, ARV $817K): they rebuild and
+# resell like a flipper. Never about a cosmetic deal, never past the cold / passed / dead / human-only gates.
+BUILDER_KIND = "builder_developer"
 AGENT_KINDS = ("investor_agent", "investor_friendly_broker")
 
 
@@ -136,7 +140,8 @@ def off_market_only_emails(session: Session) -> set[str]:
 def pick(session: Session, county: str, limit: int, *, now: datetime | None = None, recent_days: float = 3,
          key: str = "blast", exclude: list[str] | None = None, buyer_share: float = 0.5,
          include: list[str] | None = None, partner_gap_days: float = 0,
-         off_market: bool = False, state: str | None = None, lead_id: int | None = None) -> list[Candidate]:
+         off_market: bool = False, state: str | None = None, lead_id: int | None = None,
+         builders: bool = False) -> list[Candidate]:
     """The best `limit` buyers and investor agents in the county, buyers first (about `buyer_share` of the list).
     `include` (addresses Claude researched for this note) go first when they pass every rule below. A buyer who told us
     they buy off-market only (`FirmTarget.data_json["off_market_only"]`) hears only about an off-market house
@@ -167,12 +172,16 @@ def pick(session: Session, county: str, limit: int, *, now: datetime | None = No
     buyers: list[Candidate] = []
     agents: list[Candidate] = []
     rows = session.scalars(select(FirmTarget).where(
-        FirmTarget.kind.in_(BUYER_KINDS + AGENT_KINDS), FirmTarget.email.is_not(None),
-        FirmTarget.stage.in_(("NEW", "CONTACTED")))).all()
+        FirmTarget.kind.in_(BUYER_KINDS + AGENT_KINDS + ((BUILDER_KIND,) if builders else ())),
+        FirmTarget.email.is_not(None), FirmTarget.stage.in_(("NEW", "CONTACTED")))).all()
+    rows = [t for t in rows if t.kind != BUILDER_KIND or (t.data_json or {}).get("partner_ok")]
     areas = s1.target_counties(session, list(rows), now) if rows else {}
     want_state = (state or "").strip().upper() or None
     for t in rows:
-        if county not in {_county(c) for c in areas.get(t.id, set())} and _county(t.county) != county:
+        here = county in {_county(c) for c in areas.get(t.id, set())} or _county(t.county) == county
+        if t.kind == BUILDER_KIND:
+            here = here or (fo.corridor(t.county) is not None and fo.corridor(t.county) == fo.corridor(county))
+        if not here:
             continue
         t_state = str((t.data_json or {}).get("state") or "").strip().upper() if isinstance(t.data_json, dict) else ""
         if want_state and t_state and t_state != want_state:
@@ -180,7 +189,8 @@ def pick(session: Session, county: str, limit: int, *, now: datetime | None = No
         e = ok(t.email, t, t.org)
         if not e:
             continue
-        cand = Candidate(email=e, kind=t.kind, audience="buyer" if t.kind in BUYER_KINDS else "agent",
+        cand = Candidate(email=e, kind=t.kind,
+                         audience="buyer" if t.kind in BUYER_KINDS + (BUILDER_KIND,) else "agent",
                          name=t.name or "", org=t.org or "", target_id=t.id, score=float(t.score or 0),
                          why=f"{t.kind.replace('_', ' ')} active in {county} ({t.source or 'our records'})")
         (buyers if cand.audience == "buyer" else agents).append(cand)
@@ -276,6 +286,11 @@ def queue(session: Session, spec: dict[str, Any], now: datetime | None = None) -
         # never a street address in a partner note (operator 2026-11-14): town, type and a band only
         raise fo.AddressBlocked("a partner note must not name a street")
     lid = spec.get("lead_id") or spec.get("lead")
+    builders = False
+    if lid:
+        from db.models import Lead as _Lead
+        _l = session.get(_Lead, int(lid))
+        builders = bool(_l is not None and builder_deal(_l))
     if lid and auto_cfg().get("economics_gate", True):
         # 2.4 (2026-11-18): a note's blast about a named deal is held to the same rules as the automatic ones
         from db.models import Lead
@@ -296,7 +311,7 @@ def queue(session: Session, spec: dict[str, Any], now: datetime | None = None) -
                  buyer_share=float(spec.get("buyer_share", 0.5)), include=list(spec.get("include") or []),
                  partner_gap_days=float(spec.get("partner_gap_days", 0) or 0),
                  off_market=bool(spec.get("off_market")), state=spec.get("state"),
-                 lead_id=int(spec["lead_id"]) if spec.get("lead_id") else None)
+                 lead_id=int(spec["lead_id"]) if spec.get("lead_id") else None, builders=builders)
     op_first = hc.operator().get("first") or ""
     out = {"blast_picked": len(cands), "blast_buyers": sum(c.audience == "buyer" for c in cands),
            "blast_agents": sum(c.audience == "agent" for c in cands), "blast_queued": 0}
@@ -432,6 +447,17 @@ def deal_economics(lead: Any, partner_email: str | None = None) -> dict[str, Any
             "all_in": econ.total_investment, "resale_net": econ.resale_net, "resale_costs": resale.total,
             "profit": econ.profit, "roi": econ.roi, "months": econ.holding_months,
             "state": property_state(p)}
+
+
+def builder_deal(lead: Any) -> bool:
+    """A deal a builder / developer is shown (`partner_auto.builder_min_arv` $600,000, or `builder_min_rehab` $120,000 of
+    rehab: a heavy-rehab / tear-down profile)."""
+    e = deal_economics(lead)
+    if not e:
+        return False
+    c = auto_cfg()
+    return float(e["arv"]) >= float(c.get("builder_min_arv", 600_000)) or \
+        float(e["rehab"]) >= float(c.get("builder_min_rehab", 120_000))
 
 
 def buyer_tiers(lead: Any, partner_email: str | None = None) -> dict[str, Any] | None:
