@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -423,44 +423,206 @@ def alert(subject: str, text: str, now: datetime | None = None, smtp_factory: An
         return False
 
 
-def send_alerts(session: Session, now: datetime | None = None, smtp_factory: Any = None) -> int:
-    """One "[njw-hold] ..." e-mail per held reply not yet announced: the agent's words and the drafted answer."""
-    from sqlalchemy import select
+# -- burst coalescing (operator 2026-11-19: 12 texts from one buyer in a day made 15 separate [njw-hold] e-mails) ----------
+# Every held message from one contact on one deal goes into ONE summary e-mail (their words oldest first, with times, and
+# the drafted answer for the last one). After an e-mail goes out, later messages from the same key wait in swarm_state
+# until `deal_locks.hold_coalesce_minutes` (30) have passed, then leave together as the next e-mail. Nothing here ever
+# writes to the counterparty: it is the operator's own inbox only.
+COALESCE = "coalesce"
+_PENDING_CAP = 40
 
-    from db.models import InboundReply, Lead
-    sent = 0
-    rows = session.scalars(select(InboundReply).where(InboundReply.status == "needs_approval",
-                                                      InboundReply.lead_id.is_not(None))).all()
-    for r in rows:
-        an = dict(r.analysis_json or {})
-        if an.get("hold_alerted") or not human_only(session, lead_id=r.lead_id, email=r.from_email):
-            continue
-        lead = session.get(Lead, r.lead_id)
-        street = (lead.property.street_address or "").title() if lead is not None and lead.property else f"lead #{r.lead_id}"
-        draft = (an.get("reply_text") or an.get("email_text") or an.get("draft") or "").strip()
-        text = "\n".join([
-            f"{street}: the agent replied and the desk is holding it for you (human-only deal or a live negotiation).", "",
-            "Their words:", (r.body_text or "").strip()[:2000], "",
-            f"The desk read it as: {r.headline or '-'}",
-            f"What the desk would have done: {r.note or '-'}", "",
-            "Drafted answer (NOT sent):", draft[:2000] or "(none)", "",
-            "Tell Claude in the chat what to send (or YES to this draft); nothing goes out until you do."])
-        if alert(f"[njw-hold] {street}: reply waiting for your YES", text, now, smtp_factory):
-            r.analysis_json = {**an, "hold_alerted": True}
-            sent += 1
-    # a money partner / B2B prospect on hold (their firm reply waits for the operator)
-    from db.models import FirmReply
+
+def coalesce_window() -> timedelta:
+    from core.config import settings
+    return timedelta(minutes=float((settings().get("deal_locks", {}) or {}).get("hold_coalesce_minutes", 30)))
+
+
+def _utc_naive(now: datetime | None) -> datetime:
+    if now is None:
+        return datetime.utcnow()
+    if now.tzinfo is not None:
+        from datetime import timezone
+        return now.astimezone(timezone.utc).replace(tzinfo=None)
+    return now
+
+
+def _stamp(at: Any) -> str:
+    if isinstance(at, datetime):
+        return f"{at:%b} {at.day} {at:%I:%M %p}".replace(" 0", " ")
+    return str(at or "")
+
+
+def _render(pend: dict[str, Any]) -> tuple[str, str]:
+    msgs = list(pend.get("messages") or [])
+    n = max(len(msgs), 1)
+    lines = [str(pend.get("header") or ""), ""]
+    lines.append("Their words, oldest first:" if n > 1 else "Their words:")
+    for m in msgs:
+        lines.append(f"[{m.get('at') or '?'}] {str(m.get('text') or '').strip()[:1200]}" if n > 1
+                     else str(m.get("text") or "").strip()[:2000])
+    if not msgs:
+        lines.append("(no new messages: a drafted answer is waiting)")
+    lines += ["", str(pend.get("draft_label") or "Drafted answer (NOT sent):"),
+              str(pend.get("draft") or "").strip()[:2000] or "(none)"]
+    if pend.get("tail"):
+        lines += ["", str(pend["tail"])]
+    subject = str(pend.get("subject_many") if n > 1 and pend.get("subject_many") else pend.get("subject") or "[njw-hold]")
+    return subject.replace("{n}", str(n)), "\n".join(lines)
+
+
+def _deliver_pending(session: Session, data: dict[str, Any], key: str, now: datetime | None, smtp_factory: Any,
+                     stats: dict[str, int] | None, force: bool = False) -> str:
+    """Send the pending summary for `key` unless a summary for it left inside the window. Returns sent | deferred | failed."""
+    co = data.setdefault(COALESCE, {})
+    ent = dict(co.get(key) or {})
+    pend = ent.get("pending")
+    if not pend:
+        return "none"
+    t = _utc_naive(now)
+    try:
+        last = datetime.fromisoformat(str(ent.get("at"))) if ent.get("at") else None
+    except ValueError:
+        last = None
+    if not force and last is not None and t - last < coalesce_window():
+        return "deferred"
+    subject, text = _render(pend)
+    n = len(pend.get("messages") or [])
+    if alert(subject, text, now, smtp_factory):
+        ent.update(at=t.isoformat(timespec="seconds"), pending=None)
+        co[key] = ent
+        if stats is not None:
+            stats["sent"] = stats.get("sent", 0) + 1
+            stats["coalesced"] = stats.get("coalesced", 0) + max(n - 1, 0)
+        return "sent"
+    return "failed"
+
+
+def coalesced_alert(session: Session, key: str, *, subject: str, subject_many: str | None = None, header: str,
+                    messages: list[dict[str, Any]], draft: str = "", draft_label: str | None = None, tail: str = "",
+                    now: datetime | None = None, smtp_factory: Any = None, stats: dict[str, int] | None = None) -> str:
+    """Queue `messages` ({"id", "at", "text"}, oldest first) for the operator's one summary e-mail about `key` (a contact on
+    a deal) and send it unless one for this key left inside the coalescing window. Returns "sent", "deferred" (kept in
+    swarm_state, sent as part of the next e-mail once the window has passed) or "failed" (kept, retried on the next run).
+    Message ids already announced for the key are never listed twice."""
     data = _state(session)
-    done = set(data.get("alerted_firm") or [])
-    for fr in session.scalars(select(FirmReply).where(FirmReply.status.in_(("new", "nc_asked")))).all():
-        if fr.id in done or not human_only(session, email=fr.from_email):
-            continue
-        text = "\n".join([f"{fr.from_email} replied (human-only contact). Nothing went out by itself.", "",
-                          "Their words:", (fr.body_text or "").strip()[:2000], "",
-                          "Tell Claude in the chat what to send."])
-        if alert(f"[njw-hold] {fr.from_email}: reply waiting for you", text, now, smtp_factory):
-            done.add(fr.id)
+    co = data.setdefault(COALESCE, {})
+    ent = dict(co.get(key) or {})
+    seen = list(ent.get("ids") or [])
+    pend = dict(ent.get("pending") or {})
+    fresh = [m for m in messages if not m.get("id") or str(m["id"]) not in seen]
+    merged = list(pend.get("messages") or []) + [{"at": m.get("at"), "text": m.get("text"), "id": m.get("id")} for m in fresh]
+    pend.update(subject=subject, subject_many=subject_many, header=header, messages=merged[-_PENDING_CAP:],
+                draft=draft or pend.get("draft") or "", tail=tail)
+    if draft_label:
+        pend["draft_label"] = draft_label
+    ent.update(pending=pend, ids=(seen + [str(m["id"]) for m in fresh if m.get("id")])[-200:])
+    co[key] = ent
+    result = _deliver_pending(session, data, key, now, smtp_factory, stats)
+    _save(session, data)
+    return result
+
+
+def flush_coalesced(session: Session, now: datetime | None = None, smtp_factory: Any = None,
+                    stats: dict[str, int] | None = None) -> int:
+    """Send every pending summary whose window has passed (the messages that arrived while it was open)."""
+    data = _state(session)
+    sent = 0
+    for key in list((data.get(COALESCE) or {})):
+        if _deliver_pending(session, data, key, now, smtp_factory, stats) == "sent":
             sent += 1
-    data["alerted_firm"] = sorted(done)[-500:]
+    # forget idle keys (no pending, last e-mail more than two days ago)
+    cutoff = _utc_naive(now) - timedelta(days=2)
+    for key, ent in list((data.get(COALESCE) or {}).items()):
+        try:
+            idle = not ent.get("pending") and (not ent.get("at") or datetime.fromisoformat(str(ent["at"])) < cutoff)
+        except ValueError:
+            idle = True
+        if idle:
+            data[COALESCE].pop(key, None)
     _save(session, data)
     return sent
+
+
+def window_open(session: Session, key: str, now: datetime | None = None) -> bool:
+    """True while a summary for `key` left less than the coalescing window ago (for senders that attach files)."""
+    ent = (_state(session).get(COALESCE) or {}).get(key) or {}
+    try:
+        last = datetime.fromisoformat(str(ent.get("at"))) if ent.get("at") else None
+    except ValueError:
+        return False
+    return last is not None and _utc_naive(now) - last < coalesce_window()
+
+
+def mark_alerted(session: Session, key: str, now: datetime | None = None) -> None:
+    data = _state(session)
+    ent = dict((data.setdefault(COALESCE, {})).get(key) or {})
+    ent["at"] = _utc_naive(now).isoformat(timespec="seconds")
+    data[COALESCE][key] = ent
+    _save(session, data)
+
+
+def send_alerts_stats(session: Session, now: datetime | None = None, smtp_factory: Any = None) -> dict[str, int]:
+    """One "[njw-hold] ..." e-mail per contact-and-deal burst of held replies not yet announced: their words in order and
+    the drafted answer for the last one. Counts only: {"sent": e-mails, "coalesced": messages folded into an e-mail that
+    carried others}."""
+    from sqlalchemy import select
+
+    from db.models import FirmReply, InboundReply, Lead
+    stats = {"sent": 0, "coalesced": 0}
+    flush_coalesced(session, now, smtp_factory, stats)
+    rows = session.scalars(select(InboundReply).where(InboundReply.status == "needs_approval",
+                                                      InboundReply.lead_id.is_not(None))
+                           .order_by(InboundReply.received_at, InboundReply.id)).all()
+    groups: dict[tuple[int, str], list[Any]] = {}
+    for r in rows:
+        an = dict(r.analysis_json or {})
+        if an.get("hold_alerted"):
+            continue
+        if not (human_only(session, lead_id=r.lead_id, email=r.from_email) or
+                (an.get("cross_address") and any(human_only(session, email=e) for e in lead_emails(session, r.lead_id)))):
+            continue
+        groups.setdefault((r.lead_id, _email(r.from_email)), []).append(r)
+    for (lead_id, addr), rs in groups.items():
+        lead = session.get(Lead, lead_id)
+        street = (lead.property.street_address or "").title() if lead is not None and lead.property else f"lead #{lead_id}"
+        last = rs[-1]
+        an = dict(last.analysis_json or {})
+        draft = (an.get("reply_text") or an.get("email_text") or an.get("draft") or "").strip()
+        tail = [f"The desk read the last one as: {last.headline or '-'}", f"What the desk would have done: {last.note or '-'}", "",
+                "Tell Claude in the chat what to send (or YES to this draft); nothing goes out until you do."]
+        messages = [{"id": f"in:{r.id}", "at": _stamp(r.received_at), "text": r.body_text or ""} for r in rs]
+        coalesced_alert(
+            session, f"lead:{lead_id}:{addr}", subject=f"[njw-hold] {street}: reply waiting for your YES",
+            subject_many=f"[njw-hold] {street}: {{n}} replies waiting for your YES",
+            header=f"{street}: the agent replied and the desk is holding it for you (human-only deal or a live negotiation).",
+            messages=messages, draft=draft, draft_label="Drafted answer for the last one (NOT sent):",
+            tail="\n".join(tail), now=now, smtp_factory=smtp_factory, stats=stats)
+        for r in rs:
+            r.analysis_json = {**dict(r.analysis_json or {}), "hold_alerted": True}
+    # a money partner / B2B prospect on hold (their firm reply waits for the operator)
+    data = _state(session)
+    done = set(data.get("alerted_firm") or [])
+    fgroups: dict[str, list[Any]] = {}
+    for fr in session.scalars(select(FirmReply).where(FirmReply.status.in_(("new", "nc_asked")))
+                              .order_by(FirmReply.received_at, FirmReply.id)).all():
+        if fr.id in done or not human_only(session, email=fr.from_email):
+            continue
+        fgroups.setdefault(_email(fr.from_email), []).append(fr)
+    for addr, frs in fgroups.items():
+        coalesced_alert(
+            session, f"firm:{addr}", subject=f"[njw-hold] {frs[0].from_email}: reply waiting for you",
+            subject_many=f"[njw-hold] {frs[0].from_email}: {{n}} replies waiting for you",
+            header=f"{frs[0].from_email} replied (human-only contact). Nothing went out by itself.",
+            messages=[{"id": f"firm:{fr.id}", "at": _stamp(fr.received_at), "text": fr.body_text or ""} for fr in frs],
+            draft_label="Nothing is drafted for this one.", draft="",
+            tail="Tell Claude in the chat what to send.", now=now, smtp_factory=smtp_factory, stats=stats)
+        done |= {fr.id for fr in frs}
+    data = _state(session)                             # coalesced_alert saved its own keys: re-read before writing ours
+    data["alerted_firm"] = sorted(done | set(data.get("alerted_firm") or []))[-500:]
+    _save(session, data)
+    return stats
+
+
+def send_alerts(session: Session, now: datetime | None = None, smtp_factory: Any = None) -> int:
+    """`send_alerts_stats(...)["sent"]`: the number of [njw-hold] e-mails that went to the operator."""
+    return int(send_alerts_stats(session, now, smtp_factory)["sent"])

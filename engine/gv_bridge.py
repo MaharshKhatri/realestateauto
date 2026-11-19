@@ -200,6 +200,32 @@ def clean_sms(text: str, limit: int | None = None) -> str:
     return t if t and len(t) <= limit else ""
 
 
+def _inbound_texts(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """The contact's texts to us from the stored Voice log (oldest first, with their times)."""
+    out = []
+    for i, e in enumerate(data.get("gv_log") or []):
+        if str(e.get("dir", "in")) != "in":
+            continue
+        at = str(e.get("at") or "")
+        try:
+            at = datetime.fromisoformat(at).strftime("%b %-d %-I:%M %p")
+        except ValueError:
+            pass
+        out.append({"id": str(e.get("id") or f"{e.get('at')}:{i}:{str(e.get('text'))[:30]}"), "at": at,
+                    "text": e.get("text") or ""})
+    return out
+
+
+def _announce(session: Session, contact: Any, data: dict[str, Any], key: str, now: datetime | None, smtp_factory: Any, *,
+              subject: str, subject_many: str, header: str, body: str) -> str:
+    """The operator's [njw-hold] / [njw-sms] card for a drafted text: every text from this contact not yet announced, in
+    order, plus the draft for the last one (burst coalescing: one e-mail per contact per window, deal_locks)."""
+    from engine import deal_locks as dl
+    return dl.coalesced_alert(session, key, subject=subject, subject_many=subject_many, header=header,
+                              messages=_inbound_texts(data), draft=body, draft_label="Drafted text for the last one (NOT sent):",
+                              tail="", now=now, smtp_factory=smtp_factory)
+
+
 def queue_or_send_gv_reply(session: Session, contact: Any, text: str, lead: Any = None, dry_run: bool = False, *,
                            now: datetime | None = None, smtp_factory: Any = None, auto_send: bool | None = None) -> dict[str, Any]:
     """Answer a text. Returns {"status": sent | draft | hold | blocked | dry_run | too_long, "reason": ...}. Never starts a
@@ -220,16 +246,21 @@ def queue_or_send_gv_reply(session: Session, contact: Any, text: str, lead: Any 
     peer = _digits(getattr(contact, "phone", None))
     who = getattr(contact, "name", None) or getattr(contact, "org", None) or peer
     if lead is not None and dl.human_only(session, lead_id=lead.id):
+        res = ""
         if not dry_run:
-            dl.alert(f"[njw-hold] SMS {street or 'deal'}: reply waiting for your YES",
-                     f"Draft text to {who} ({gv_link(peer)}), NOT sent (human-only deal):\n\n{body}", now, smtp_factory)
-        return {"status": "hold", "reason": "human-only deal"}
+            res = _announce(session, contact, data, f"sms-hold:{peer}:{lead.id}", now, smtp_factory,
+                            subject=f"[njw-hold] SMS {street or 'deal'}: reply waiting for your YES",
+                            subject_many=f"[njw-hold] SMS {street or 'deal'}: {{n}} texts waiting for your YES",
+                            header=f"Draft text to {who} ({gv_link(peer)}), NOT sent (human-only deal).", body=body)
+        return {"status": "hold", "reason": "human-only deal", **({"coalesced": res} if res else {})}
     send_now = bool((settings().get("gv_bridge") or {}).get("auto_send", False)) if auto_send is None else auto_send
     if dry_run:
         return {"status": "dry_run", "text": body, "to": relay}
     if not send_now:
-        dl.alert(f"[njw-sms] draft for {who}", f"Text to {who} ({peer}), one click: {gv_link(peer)}\n\n{body}", now, smtp_factory)
-        return {"status": "draft", "text": body}
+        res = _announce(session, contact, data, f"sms-draft:{peer}", now, smtp_factory,
+                        subject=f"[njw-sms] draft for {who}", subject_many=f"[njw-sms] draft for {who} ({{n}} texts)",
+                        header=f"Text to {who} ({peer}), one click: {gv_link(peer)}", body=body)
+        return {"status": "draft", "text": body, "coalesced": res}
     send_via_gmail(relay, data, body, smtp_factory=smtp_factory)
     _store(contact, GVMessage(peer10=peer, peer_e164="+1" + peer, relay_address=relay, body=body, date=now), "out")
     return {"status": "sent", "text": body}

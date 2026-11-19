@@ -590,3 +590,16 @@ def test_a_deal_the_scout_marked_near_miss_ask_first_is_not_ingested_as_priced()
     out = run_items([deal(gate_status="NEAR_MISS_ASK_FIRST", verified={"note": "x"}), deal(address="2 Other St", gate_status="PASS")])
     assert not out.results[0].ok and any("ask-first" in x for x in out.results[0].reasons)
     assert not any("unknown key" in w for w in out.results[0].warnings)
+
+
+def test_sprint_two_field_names_are_read_and_a_no_wholesalers_listing_is_double_close_only():
+    sprint2 = {k: v for k, v in deal().items() if k not in ("ask", "rehab", "max_offer", "offer", "fee", "taxes")}
+    sprint2.update({"list_price": 215000, "est_rehab": 45000, "max_seller_offer": 150000, "target_wholesale_fee": 20000,
+                    "annual_tax": 3800, "risk_flags": ["listing says 'No wholesalers please': direct purchase or double close only"]})
+    out = run_items([sprint2], buyers=[buyer(company="Sample Buyers LLC", org=None)])
+    r = out.results[-1]
+    assert r.ok, r.reasons
+    spec = r.item["upsert_lead"]
+    assert spec["no_assignment"] is True and spec["human_only"] is True and "double_close_only" in spec["risk_flags"]
+    assert spec["est_rehab"] and spec["list_price"]
+    assert out.results[0].ok                                         # the buyer's "company" became its org

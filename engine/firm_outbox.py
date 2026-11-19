@@ -1656,15 +1656,25 @@ def deal_match(session: Session, t: FirmTarget, row: FirmReply, mail: Any, now: 
 
 
 def send_match_alerts(session: Session, now: datetime | None = None, smtp_factory: Any = None) -> int:
-    """One "[njw-hold] JV agreement ready" e-mail per held partner_deal_match, the agreement PDF attached, with the one
-    sealed-note item that sends it ({"release_held": <id>})."""
+    """One "[njw-hold] JV agreement ready" e-mail per partner and house with held partner_deal_match rows, the (latest)
+    agreement PDF attached, with the one sealed-note item per held row that sends it ({"release_held": <id>}). A burst of
+    "I'll walk it" texts that held several rows for the same partner and house is one e-mail listing every held id, and
+    a second e-mail for the same pair waits for the coalescing window (operator 2026-11-19)."""
     import os
+    from engine import deal_locks as dl
     from engine.cloud_desk import _send_self_files
     user, pw = os.environ.get("SMTP_USER", "").strip(), os.environ.get("SMTP_APP_PASSWORD", "")
     n = 0
+    groups: dict[tuple[Any, Any], list[FirmOutbox]] = {}
     for row in session.scalars(select(FirmOutbox).where(FirmOutbox.status == "held", FirmOutbox.key.like("jvdoc:%"),
-                                                        FirmOutbox.reason.not_like("%alerted%"))):
+                                                        FirmOutbox.reason.not_like("%alerted%")).order_by(FirmOutbox.id)):
+        groups.setdefault((row.target_id, row.lead_id), []).append(row)
+    for (tid, lid), rows in groups.items():
+        gkey = f"jv:{tid}:{lid}"
+        if dl.window_open(session, gkey, now):
+            continue                                  # a card for this partner and house just went out: they leave together later
         import tempfile
+        row = rows[-1]
         tmp = Path(tempfile.mkdtemp(prefix="njw-jv-"))
         files = []
         for att in row.attachments_json or []:
@@ -1674,10 +1684,12 @@ def send_match_alerts(session: Session, now: datetime | None = None, smtp_factor
                 files.append(f)
             except (KeyError, ValueError, OSError):
                 continue
+        ids = ", ".join(f"#{r.id}" for r in rows)
+        releases = " / ".join(f"{{\"release_held\": {r.id}}}" for r in rows)
         text = (f"Partner {row.to_email} wants to walk / fund a house. The co-principal JV agreement is attached and "
-                f"waits in their thread (held row #{row.id}).\n\nDraft reply:\n{row.body}\n\nTo send it: sealed "
-                f"note {{\"release_held\": {row.id}}}. Book the walkthrough / forward the proof of funds after it is "
-                "signed.")
+                f"waits in their thread (held row{'s' if len(rows) > 1 else ''} {ids}).\n\nDraft reply:\n{row.body}\n\nTo send it: "
+                f"sealed note {releases}" + (" (send only one: they are the same agreement)" if len(rows) > 1 else "") +
+                ". Book the walkthrough / forward the proof of funds after it is signed.")
         if user and pw:
             try:
                 _send_self_files(user, pw, f"[njw-hold] JV agreement ready: {row.subject[:80]}", text, files,
@@ -1685,7 +1697,9 @@ def send_match_alerts(session: Session, now: datetime | None = None, smtp_factor
             except Exception as exc:                  # noqa: BLE001 - retried next run
                 log.warning("JV alert failed: %s", type(exc).__name__)
                 continue
-        row.reason = f"{row.reason}; alerted"
+        for r in rows:
+            r.reason = f"{r.reason}; alerted"
+        dl.mark_alerted(session, gkey, now)
         n += 1
     return n
 

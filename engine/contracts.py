@@ -36,6 +36,11 @@ from engine.scripts import buyer_display_name, lead_facts, marketable, money, sp
 
 DEALS_DIR = Path(os.environ.get("WHOLESALING_DEALS_DIR") or ROOT / "deals")
 DOC_TYPES = ("loi", "psa", "assignment", "jv", "deal_sheet", "rider")
+# The verbatim statutory disclosure documents (config/statutory_disclosures.yaml): written beside the LOI by `generate(...,
+# "loi")` in Ohio (R.C. 5301.95: required before a binding contract) and Texas (Occ. Code 1101.0045 / Prop. Code 5.0205).
+# Kept out of DOC_TYPES so the NJ-shaped package, the cockpit gate table and `manage.py docs --type all` are unchanged.
+STATE_DOC_TYPES = ("oh_disclosure", "tx_disclosure")
+_DISCLOSURE_STATE = {"oh_disclosure": "OH", "tx_disclosure": "TX"}
 NO_OFFER_VERDICTS = {"FRFPA_BLOCKED", "EQUITY_RESCUE_REFERRAL"}
 DEAL_VERDICTS = {"STRONG", "WORKABLE", "WORKABLE_82_PCT_FLOOR", "TIGHT"}
 LEAD_PAINT_YEAR = 1978
@@ -104,6 +109,7 @@ class Doc:
     price: float | None = None
     watermark: str | None = DRAFT_MARK
     warnings: list[str] = field(default_factory=list)
+    footer: bool = True                      # the small "<title> · page N" line (the Ohio statutory form has none: 12-pt bold only)
 
 
 # -- facts ------------------------------------------------------------------------------------------
@@ -271,7 +277,8 @@ def in_foreclosure(lead: Lead) -> bool:
 
 
 # -- compliance gate ---------------------------------------------------------------------------------
-def contract_gate(lead: Lead, doc_type: str, price: float | None, explicit_price: bool = False) -> Gate:
+def contract_gate(lead: Lead, doc_type: str, price: float | None, explicit_price: bool = False, *,
+                  disclosure_pending: bool = False) -> Gate:
     from engine.underwriter import frfpa_decision
 
     v = lead.property.current_valuation
@@ -296,7 +303,9 @@ def contract_gate(lead: Lead, doc_type: str, price: float | None, explicit_price
         # New York contract (drafted by the seller's attorney) come from the parties' attorneys
         return Gate(False, [f"The {doc_type.upper()} draft is a New Jersey form: in {state_name(lead_state(lead))} the "
                             "contract comes from the parties' attorneys (send the LOI)."])
-    if doc_type in ("loi", "psa"):
+    if doc_type in _DISCLOSURE_STATE and lead_state(lead) != _DISCLOSURE_STATE[doc_type]:
+        return Gate(False, [f"The {doc_type} document is for a {state_name(_DISCLOSURE_STATE[doc_type])} house only."])
+    if doc_type in ("loi", "psa", *STATE_DOC_TYPES):
         if v is None:
             return Gate(False, ["Underwrite the lead first (manage.py underwrite --lead <id>)."])
         decision = frfpa_decision(lead.property)
@@ -334,6 +343,14 @@ def contract_gate(lead: Lead, doc_type: str, price: float | None, explicit_price
                                 f"record it on the lead before an offer below {money(gate.floor)} (82% of FMV).")
         for item in decision.verify_before_contract:
             gate.warnings.append(f"Verify: {item}")
+        if doc_type in ("loi", "psa") and lead_state(lead) == "OH" and not disclosure_pending \
+                and not ohio_disclosure_on_file(lead):
+            # R.C. 5301.95(B): the separate written wholesaler disclosure comes before any binding contract; no Ohio
+            # offer paper without it (2026-11-19). `generate(..., "loi")` writes it together with the LOI.
+            gate.allowed = False
+            gate.reasons.append("Ohio (R.C. 5301.95): the separate statutory wholesaler disclosure has not been generated for "
+                                "this house. Generate it (generate 'loi' writes it with the offer; or 'oh_disclosure') "
+                                "before any Ohio offer or contract.")
     if doc_type == "deal_sheet" and (v is None or v.verdict not in DEAL_VERDICTS):
         return Gate(False, [f"Verdict {v.verdict if v else 'none'}: no deal to show buyers."])
     if doc_type in ("assignment", "jv"):
@@ -506,6 +523,8 @@ def _build_loi_profile(lead: Lead, price: float, today: date, state: str, *, kee
     state_line = state_rules.disclosure_line(state)
     if state_line:
         disclosures.append(state_line)
+    if state in STATUTORY_REFERENCE:
+        disclosures.append(STATUTORY_REFERENCE[state])
     disclosures.append("The Seller is free to consult an attorney or other advisor of its choice before signing. There is "
                        "no obligation and no pressure to accept.")
     rows = [["Deposit", f"{em}, held in escrow by {closer}, fully refundable if Buyer cancels during the inspection period"],
@@ -658,6 +677,90 @@ def _build_loi_state(lead: Lead, price: float, today: date, state: str, *, keep_
     blocks += [("p", f"This proposal expires at 5:00 p.m. on {valid:%B %d, %Y} unless accepted in writing."),
                ("sig", [direct or f"{principal_name()}, Principal", "Seller (acknowledging receipt; not binding)"])]
     return Doc("loi", "Letter of Intent", blocks, price=price)
+
+
+# -- verbatim statutory disclosures (Ohio R.C. 5301.95; Texas Occ. Code 1101.0045 / Prop. Code 5.0205) ----------------
+# One sentence in the LOI that the separate document goes with it. Ohio's second sentence is R.C. 5301.95(B)(2) restated.
+STATUTORY_REFERENCE = {
+    "OH": "The separate written Ohio wholesaler disclosure required by R.C. 5301.95 accompanies this letter. No binding "
+          "contract will be entered into until Buyer and the record owner have both signed and dated it.",
+    "TX": "The Texas equitable-interest disclosure (Occupations Code 1101.0045; Property Code 5.0205) accompanies this "
+          "letter as a separate document.",
+}
+
+
+def ohio_disclosure_on_file(lead: Lead) -> bool:
+    """The separate Ohio statutory disclosure was generated for this lead (a generated_documents row)."""
+    from sqlalchemy import select
+    from sqlalchemy.orm import object_session
+    session = object_session(lead)
+    if session is None or lead.id is None:
+        return False
+    return session.scalar(select(GeneratedDocument.id).where(GeneratedDocument.lead_id == lead.id,
+                                                             GeneratedDocument.doc_type == "oh_disclosure").limit(1)) is not None
+
+
+def build_oh_disclosure(lead: Lead, today: date | None = None) -> Doc:
+    """The standalone one-page Ohio wholesaler disclosure (R.C. 5301.95(B)(1)): a separate document, everything in 12-point
+    boldface, the statute's verbatim form text, and the statute's own two signature / date lines (record owner, then
+    wholesaler). Only identification blocks (title, property, record owner, wholesaler, date) are ours; nothing else is added.
+    A draft until an Ohio attorney confirms the text (the watermark stays)."""
+    from engine import state_rules
+    require_state(lead, "oh_disclosure")
+    disc = state_rules.statutory_disclosure("OH")
+    if disc is None:                                    # require_state refused already; belt and braces
+        raise StateBlocked("oh_disclosure", [state_rules.check_disclosure("OH")[1]])
+    today = today or date.today()
+    legal = property_legal(lead)
+    seller, _, _ = seller_parties(lead)
+    form = disc.text
+    sig = list(disc.signature_lines)
+    body = form[: len(form) - len(" ".join(sig))].rstrip()          # the form up to "signing and dating below:"
+    blocks: list[tuple[str, Any]] = [
+        ("h1", disc.title),
+        ("bold12", [f"Property: {legal['address']}", f"Record owner: {seller}",
+                    f"Wholesaler: {principal_name()}", f"Date presented: {today:%B %d, %Y}"]),
+        ("bold12", [body]),
+        ("bold12", sig),
+    ]
+    return Doc("oh_disclosure", disc.title, blocks, price=None, footer=False)
+
+
+def build_tx_disclosure(lead: Lead, today: date | None = None) -> Doc:
+    """The Texas equitable-interest disclosure document: the operator's written statement of the nature of its interest
+    (the same sentence the LOI carries) and, verbatim, Occupations Code 1101.0045 and Property Code 5.0205 as enacted by
+    S.B. 1577. The statutes prescribe no form, type size or signature, so none is invented. A draft until a Texas attorney
+    confirms it."""
+    from engine import state_rules
+    require_state(lead, "tx_disclosure")
+    disc = state_rules.statutory_disclosure("TX")
+    if disc is None:
+        raise StateBlocked("tx_disclosure", [state_rules.check_disclosure("TX")[1]])
+    today = today or date.today()
+    legal = property_legal(lead)
+    seller, _, _ = seller_parties(lead)
+    blocks: list[tuple[str, Any]] = [
+        ("h1", disc.title),
+        ("p", f"Date: {today:%B %d, %Y}"),
+        ("p", f"Property: {legal['address']}"),
+        ("p", f"Owner: {seller}"),
+        ("p", f"Buyer: {principal_name()}"),
+        ("h2", "Buyer's written disclosure"),
+        ("p", state_rules.TX_EQUITABLE_LINE),
+        ("h2", "The statutes, verbatim"),
+    ]
+    for citation, text in disc.sections:
+        blocks += [("p", f"**{citation}**"), ("p", text)]
+    blocks.append(("p", f"Statute text as enacted by {disc.enacted_by}, effective {disc.effective}."))
+    return Doc("tx_disclosure", disc.title, blocks, price=None)
+
+
+def build_state_disclosure(lead: Lead, doc_type: str, today: date | None = None) -> Doc:
+    if doc_type == "oh_disclosure":
+        return build_oh_disclosure(lead, today)
+    if doc_type == "tx_disclosure":
+        return build_tx_disclosure(lead, today)
+    raise ValueError(f"not a statutory disclosure document: {doc_type!r}")
 
 
 def build_psa(lead: Lead, price: float, today: date | None = None) -> Doc:
@@ -900,6 +1003,8 @@ def to_markdown(doc: Doc) -> str:
             out += [(f"> {val}" if kind == "note" else val), ""]
         elif kind == "ul":
             out += [f"- {x}" for x in val] + [""]
+        elif kind == "bold12":                        # the statutory form: boldface (12 pt in the PDF / HTML)
+            out += [f"**{x}**" + "  " if i < len(val) - 1 else f"**{x}**" for i, x in enumerate(val)] + [""]
         elif kind == "table":
             head, *rows = val
             out += ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
@@ -936,6 +1041,8 @@ def to_html(doc: Doc) -> str:
             parts.append(f"<p>{_inline_html(val)}</p>")
         elif kind == "note":
             parts.append(f"<p class='note'>{_inline_html(val)}</p>")
+        elif kind == "bold12":
+            parts.append("".join(f"<p class='stat' style='font-size:12pt;font-weight:bold'>{html.escape(x)}</p>" for x in val))
         elif kind == "ul":
             parts.append("<ul>" + "".join(f"<li>{_inline_html(x)}</li>" for x in val) + "</ul>")
         elif kind == "table":
@@ -977,6 +1084,8 @@ def to_pdf(doc: Doc, path: Path) -> None:
     h2 = ParagraphStyle("h2", parent=ss["Heading2"], fontName="Times-Bold", fontSize=12, leading=14, spaceBefore=4,
                         spaceAfter=2)
     cell = ParagraphStyle("cell", parent=body, fontSize=9, leading=10, spaceBefore=0, spaceAfter=0)
+    # the Ohio statutory form (R.C. 5301.95(B)(1)): boldface, not less than twelve points
+    stat = ParagraphStyle("stat", parent=body, fontName="Times-Bold", fontSize=12, leading=15, spaceBefore=0, spaceAfter=0)
 
     def para(text: str, style: ParagraphStyle = body) -> Paragraph:
         return Paragraph(_pdf_safe(_inline_html(text)), style)
@@ -994,6 +1103,9 @@ def to_pdf(doc: Doc, path: Path) -> None:
         elif kind == "ul":
             story.append(ListFlowable([ListItem(para(x), leftIndent=12) for x in val], bulletType="bullet",
                                       start="•", leftIndent=12))
+        elif kind == "bold12":
+            for i, x in enumerate(val):
+                story += [Paragraph(_pdf_safe(html.escape(x)), stat), Spacer(1, 9 if i == len(val) - 1 else 4)]
         elif kind == "table":
             head, *rows = val
             data = ([[para(h, cell) for h in head]] if any(head) else []) + [[para(c, cell) for c in r] for r in rows]
@@ -1017,9 +1129,10 @@ def to_pdf(doc: Doc, path: Path) -> None:
 
     def decorate(canvas, _doc) -> None:
         canvas.saveState()
-        canvas.setFont("Helvetica", 8)
-        canvas.setFillColor(colors.HexColor("#666666"))
-        canvas.drawString(0.65 * inch, 0.5 * inch, f"{doc.title} · page {canvas.getPageNumber()}")
+        if doc.footer:
+            canvas.setFont("Helvetica", 8)
+            canvas.setFillColor(colors.HexColor("#666666"))
+            canvas.drawString(0.65 * inch, 0.5 * inch, f"{doc.title} · page {canvas.getPageNumber()}")
         if doc.watermark:
             canvas.setFont("Helvetica-Bold", 38)
             canvas.setFillColor(colors.Color(0.8, 0.1, 0.1, alpha=0.12))
@@ -1125,6 +1238,7 @@ class Generated:
     paths: list[Path]
     price: float | None
     warnings: list[str]
+    companions: list["Generated"] = field(default_factory=list)   # the statutory disclosure written with an OH / TX LOI
 
 
 def write_doc(session: Session, lead: Lead, doc: Doc, out_root: Path | None = None) -> Generated:
@@ -1166,20 +1280,31 @@ def generate(session: Session, lead: Lead, doc_type: str, *, price: float | None
              buyer: CashBuyer | None = None, partner: str | None = None, split_pct: float | None = None,
              out_root: Path | None = None, today: date | None = None, keep_tenant: bool | None = None,
              tenant_options: bool | None = None) -> Generated:
-    if doc_type not in DOC_TYPES:
-        raise ValueError(f"unknown document type {doc_type!r}; choose from {', '.join(DOC_TYPES)}")
+    if doc_type not in DOC_TYPES + STATE_DOC_TYPES:
+        raise ValueError(f"unknown document type {doc_type!r}; choose from {', '.join(DOC_TYPES + STATE_DOC_TYPES)}")
     require_state(lead, doc_type)          # 2026-11-19: a blocked / unknown state raises StateBlocked (a ValueError)
     explicit = price is not None
-    if doc_type in ("loi", "psa", "rider"):
+    if doc_type in ("loi", "psa", "rider", *STATE_DOC_TYPES):
         price = price if explicit else default_price(lead)
         if doc_type == "loi" and keep_tenant is True and not explicit and price and (
                 two_option_house(session, lead) if tenant_options is None else tenant_options):
             from engine.reply_negotiator import tenant_in_place_price
             price = tenant_in_place_price(float(price))      # a tenant-in-place LOI without a price: Option B
     # The rider travels with the offer, so it is gated exactly like the LOI (FRFPA floor, verdicts, occupancy).
-    gate = contract_gate(lead, "loi" if doc_type == "rider" else doc_type, price, explicit_price=explicit)
+    from core.states import lead_state
+    state = lead_state(lead)
+    # Ohio's disclosure must exist before the LOI does (contract_gate), so an Ohio LOI is gated with the disclosure still
+    # pending, built first (any refusal happens before a file is written), then both are written and the strict gate is
+    # re-checked. A Texas LOI writes its disclosure beside it.
+    pending = doc_type == "loi" and state == "OH" and not ohio_disclosure_on_file(lead)
+    gate = contract_gate(lead, "loi" if doc_type == "rider" else doc_type, price, explicit_price=explicit,
+                         disclosure_pending=pending)
     if not gate.allowed:
         raise ContractBlocked(doc_type, gate.reasons)
+    if doc_type in STATE_DOC_TYPES:
+        doc = build_state_disclosure(lead, doc_type, today)
+        doc.warnings = gate.warnings
+        return write_doc(session, lead, doc, out_root)
     if doc_type == "rider":
         from engine.deal_structure import build_rider
         doc = build_rider(lead, buyer=buyer, today=today, price=float(price) if price else None)
@@ -1188,6 +1313,20 @@ def generate(session: Session, lead: Lead, doc_type: str, *, price: float | None
     if doc_type == "loi":
         keep_tenant = loi_tenancy(session, lead, float(price), keep_tenant, tenant_options)
         doc = build_loi(lead, float(price), today, keep_tenant=keep_tenant)
+        companion_type = {"OH": "oh_disclosure", "TX": "tx_disclosure"}.get(state)
+        if state == "OH" and not pending:
+            companion_type = None          # already generated: a presented / signed Ohio form is never overwritten by a new LOI
+        if companion_type:
+            comp_doc = build_state_disclosure(lead, companion_type, today)      # built before anything is written
+            comp = write_doc(session, lead, comp_doc, out_root)
+            if pending:                                                         # the strict gate, now the disclosure exists
+                strict = contract_gate(lead, "loi", price, explicit_price=explicit)
+                if not strict.allowed:
+                    raise ContractBlocked(doc_type, strict.reasons)
+            doc.warnings = gate.warnings
+            made = write_doc(session, lead, doc, out_root)
+            made.companions.append(comp)
+            return made
     elif doc_type == "psa":
         doc = build_psa(lead, float(price), today)
     elif doc_type == "assignment":
@@ -1206,7 +1345,10 @@ def generate_package(session: Session, lead: Lead, out_root: Path | None = None)
     blocked: dict[str, list[str]] = {}
     for doc_type in DOC_TYPES:
         try:
-            done.append(generate(session, lead, doc_type, out_root=out_root))
+            made = generate(session, lead, doc_type, out_root=out_root)
         except ContractBlocked as exc:
             blocked[doc_type] = exc.reasons
+            continue
+        done.append(made)
+        done.extend(made.companions)                  # an Ohio / Texas LOI's statutory disclosure
     return done, blocked

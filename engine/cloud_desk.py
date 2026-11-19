@@ -1850,9 +1850,11 @@ def _work(task: str, *, approve_id: int | None, now: datetime | None, smtp_facto
             try:
                 from engine import deal_locks
                 with session_scope() as s:
-                    held = deal_locks.send_alerts(s, now, smtp_factory)
-                if held:
-                    out["hold_alerts"] = held
+                    held = deal_locks.send_alerts_stats(s, now, smtp_factory)
+                if held["sent"]:
+                    out["hold_alerts"] = held["sent"]
+                if held["coalesced"]:
+                    out["hold_coalesced"] = held["coalesced"]     # messages folded into a summary e-mail (counts only)
             except Exception as exc:              # noqa: BLE001 - reported by name only (public log)
                 out["hold_alert_error"] = type(exc).__name__
             if gm.in_send_hours(now):

@@ -15,6 +15,7 @@ markdown, bullet lists and long bodies. tests/test_human_copy.py runs it over ev
 """
 from __future__ import annotations
 
+import functools
 import re
 import zlib
 from dataclasses import dataclass, field
@@ -436,16 +437,41 @@ def mandatory_disclosures() -> list[str]:
     return sorted({x for x in out if x}, key=len, reverse=True)
 
 
+# The verbatim statutory disclosures (Ohio R.C. 5301.95 form, Texas Occ. Code 1101.0045 / Prop. Code 5.0205, from
+# config/statutory_disclosures.yaml) say "assigns", "assignment" and "assign": statute text is never rewritten. Matched in
+# full whatever the line wrapping, plus from each text's own opening words to the end of its paragraph.
+_STATUTORY_LEADIN = re.compile(
+    r"(?:Ohio law requires a wholesaler acting as a grantee|Sec\. (?:1101\.0045|5\.0205)\.)[^\n]*(?:\n(?![ \t]*\n)[^\n]*)*")
+
+
+def _statutory_patterns() -> list[re.Pattern[str]]:
+    try:
+        from engine import state_rules
+        texts = state_rules.statutory_texts()
+    except Exception:                                      # noqa: BLE001 - no statutory file: the lead-in pattern still protects
+        texts = []
+    return list(_compiled_statutory(tuple(texts)))
+
+
+@functools.lru_cache(maxsize=4)
+def _compiled_statutory(texts: tuple[str, ...]) -> tuple[re.Pattern[str], ...]:
+    return tuple(re.compile(r"\s+".join(re.escape(w) for w in t.split())) for t in texts)
+
+
 def seller_guard(text: str) -> str:
     """Every e-mail to a listing agent, right before it goes (agent_outreach.deliver): no price range (3.3a) and no
     "assign / assignee / assignment" wording (3.3b: "me or my investment partner" / "designated purchasing entity").
-    A state's mandatory disclosure sentence (TX equitable interest, OH / IN wholesaler lines) is left exactly as written."""
+    A state's mandatory disclosure sentence (TX equitable interest, OH / IN wholesaler lines) and the verbatim statutory
+    disclosure texts (OH R.C. 5301.95, TX Occ. Code 1101.0045 / Prop. Code 5.0205) are left exactly as written."""
     keep: list[str] = []
 
     def hold(sentence: str) -> str:
         keep.append(sentence)
         return f"\x00{len(keep) - 1}\x00"
     work = text or ""
+    for rx in _statutory_patterns():
+        work = rx.sub(lambda m: hold(m.group(0)), work)
+    work = _STATUTORY_LEADIN.sub(lambda m: hold(m.group(0)), work)
     for line in mandatory_disclosures():
         if line in work:
             work = work.replace(line, hold(line))

@@ -453,6 +453,11 @@ class SheriffSaleAgent(BaseAgent):
     def run(self, ctx: AgentContext) -> None:
         counties: list[str] = self.options.get("counties") or ctx.options.get("counties") or list(
             settings().markets.get("counties", []))
+        if not (self.options.get("counties") or ctx.options.get("counties")):
+            # counties whose sheriff sales we read (and tier) without making them a full market (Chapter 123 ratios on file)
+            for extra in (settings().get("sheriff_sales") or {}).get("extra_counties", []) or []:
+                if extra not in counties:
+                    counties.append(str(extra))
         limit = self.options.get("limit")
         horizon_days = int(self.options.get("horizon_days", 180))
         workers = int(self.options.get("workers", 4))

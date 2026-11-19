@@ -107,10 +107,26 @@ if str(ROOT) not in sys.path:
 DEFAULT_DIR = ROOT / "data" / "overnight_drops"
 DEFAULT_DB = ROOT / "wholesaling.db"
 
+# the overnight scout's second-sprint field names -> the names this script reads (2026-11-19)
+DEAL_ALIASES = {"list_price": "ask", "est_rehab": "rehab", "max_seller_offer": "max_offer", "target_wholesale_fee": "fee",
+                "annual_tax": "taxes"}
+BUYER_ALIASES = {"company": "org"}
+
+
+def _aliased(d: Any, aliases: dict[str, str]) -> Any:
+    if not isinstance(d, dict):
+        return d
+    out = dict(d)
+    for old, new in aliases.items():
+        if old in out and out.get(new) in (None, ""):
+            out[new] = out[old]
+    return out
+
+
 DEAL_KEYS = {"address", "city", "state", "zip", "county", "ask", "mls_number", "arv", "rehab", "max_offer", "offer", "fee",
              "sqft", "beds", "baths", "year_built", "taxes", "units", "vacant", "dom", "flood", "agent_name", "agent_email",
-             "agent_phone", "risk_flags", "source_url", "notes", "human_only", "comps", "gate_status", "verified", "max_seller_offer"}
-BUYER_KEYS = {"name", "org", "email", "phone", "state", "county", "counties", "kind", "price_band", "source_url", "notes"}
+             "agent_phone", "risk_flags", "source_url", "notes", "human_only", "comps", "gate_status", "verified", "max_seller_offer", *DEAL_ALIASES}
+BUYER_KEYS = {"company", "name", "org", "email", "phone", "state", "county", "counties", "kind", "price_band", "source_url", "notes"}
 DEAL_HINT_KEYS = {"address", "ask", "arv", "rehab", "mls_number", "max_offer", "list_price"}
 BUYER_KINDS = ("flipper", "investor_agent", "investor_friendly_broker")
 # A risk flag blocks contact when any of these words is inside it ("do_not_contact_seller", "hard_pass_owner", ...), whether
@@ -494,7 +510,7 @@ def blocking_flag(flags: list[str]) -> bool:
 
 def check_deal(raw: Raw, n: int, known: Known, dns_check: DnsCheck | None, ask_cap: float) -> Result:
     from engine import state_rules as sr
-    d = raw.data
+    d = _aliased(raw.data, DEAL_ALIASES)
     res = Result(label=label_for_deal(n, d), kind="deal", file=raw.file)
     if not isinstance(d, dict):
         res.reasons.append("item is not a JSON object")
@@ -658,6 +674,11 @@ def check_deal(raw: Raw, n: int, known: Known, dns_check: DnsCheck | None, ask_c
     if res.tier == "PASS_CASH_SPEC":
         flags = [*flags, "cash_buyer_only"] if "cash_buyer_only" not in flags else flags
         spec["skip_direct_offer"] = True         # lead_seed keeps the lead human only; offer_math.firm_offer refuses cash_buyer_only
+    if any("no_wholesaler" in f or "double_close_only" in f for f in flags):
+        # the listing refuses wholesalers: direct purchase or double close only, never an assignment pitch
+        flags = [*flags, "double_close_only"] if "double_close_only" not in flags else flags
+        spec["no_assignment"] = True
+        human_only = True
     if flags:
         spec["risk_flags"] = flags
     spec["human_only"] = human_only
@@ -684,7 +705,7 @@ def _counties(b: dict[str, Any]) -> list[str]:
 
 def check_buyer(raw: Raw, n: int, known: Known, dns_check: DnsCheck | None) -> Result:
     from engine import state_rules as sr
-    b = raw.data
+    b = _aliased(raw.data, BUYER_ALIASES)
     res = Result(label=label_for_buyer(n, b), kind="buyer", file=raw.file)
     if not isinstance(b, dict):
         res.reasons.append("item is not a JSON object")

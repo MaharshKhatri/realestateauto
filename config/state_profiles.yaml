@@ -22,6 +22,9 @@
 #   loi_disclosure            (TX OH IN) the plain-words required-disclosure sentence every offer / LOI to a seller carries: what
 #                             the 2026-11-19 review found, NOT statutory text; the state's attorney supplies the formal form.
 #                             Written without the word "assign": seller e-mails rewrite that word (human_copy.seller_guard).
+#                             The VERBATIM statute text (OH R.C. 5301.95; TX Occ. Code 1101.0045 / Prop. Code 5.0205) is separate:
+#                             config/statutory_disclosures.yaml -> engine/state_rules.disclosure_text(state), written as its own
+#                             document beside the LOI (engine/contracts.py); an attorney must still confirm it.
 #   loi_disclosure_verify     true = the required disclosure could not be stated with confidence: engine/state_rules.
 #                             check_disclosure refuses every offer / LOI / contract document (contract_gate, contracts.require_state)
 #                             until a state attorney supplies the text and this flag is cleared. Scouting and pricing continue.
@@ -168,11 +171,12 @@ states:
     hold_months: 6
     compliance_notes:
       - "Equitable-interest disclosure required: selling or assigning an option or contract interest without a license is allowed only if the person is not engaged in brokerage and gives the seller / any potential buyer a written disclosure of the nature of the equitable interest (Tex. Occ. Code 1101.0045; amended eff. 2024-01-01 by SB 1577). Failure is treated as unlicensed brokerage."
-      - "A written disclosure to the seller before the contract is the practice (Tex. Prop. Code 5.0205, formerly 5.086; TREC rule 535.6 per secondary sources). The offer carries a plain sentence that the buyer holds an equitable interest only, may assign it and does not own the property."
+      - "A written disclosure to the seller before the contract is the practice (Tex. Prop. Code 5.0205, formerly 5.086; TREC rule 535.6 per secondary sources). The offer carries a plain sentence that the buyer holds an equitable interest only, may assign it and does not own the property, and the verbatim statute text goes with it as a separate document (config/statutory_disclosures.yaml)."
       - "Double close is the safe default: the operator takes title for one closing, then resells, so nothing is marketed that the operator does not own."
       - "No state transfer tax; seller pays the owner's title policy by custom."
     verify:
-      - "The exact statutory disclosure wording was NOT retrieved (the legislature's pages did not render): use the TREC / Texas attorney's form text, the sentence in the LOI is a plain-English placeholder, not the statutory text."
+      - "WIRED 2026-11-19: the verbatim text of Occupations Code 1101.0045 and Property Code 5.0205 (as enacted by SB 1577, from the enrolled bill) is in config/statutory_disclosures.yaml and is written as a separate tx_disclosure document beside every Texas LOI, which references it. A Texas attorney must still confirm it against the current code (2025-2026 amendments were not checked) before use."
+      - "The statutes prescribe no form, type size or signature, so the verbatim text is the statute itself; the LOI's one plain-English equitable-interest sentence (and the tx_disclosure's 'Buyer's written disclosure') remains the operator's own wording, not statutory text: have the Texas attorney supply or approve it. Prop. Code 5.0205(2) says the person 'intends to' assign; the sentence says Buyer 'may' assign."
       - "Property Code 5.0205 vs 5.086 and TAC 535.6 citations come from secondary sources and differ between them."
       - "Resale 6.0% fits Texas (no transfer tax): 5% commission + 0.5% closing + 0.5% title / other."
     sources:
@@ -221,7 +225,8 @@ states:
       - "Wholesaling is regulated, not banned, and no license is required by SB 155 per secondary sources."
       - "Seller pays the state conveyance fee (0.10% = $1 per $1,000) plus any county permissive fee."
     verify:
-      - "The statute's exact disclosure text and its exemptions (blood relative / affiliate) were not confirmed against R.C. 5301.95 itself."
+      - "WIRED 2026-11-19: the verbatim R.C. 5301.95(B)(1) disclosure form (as printed in the enrolled Am. S.B. 155, with its own signature lines) is in config/statutory_disclosures.yaml and is written as a separate one-page oh_disclosure document (12-point boldface) with every Ohio LOI; no Ohio offer is generated without it (engine/contracts.py contract_gate). An Ohio attorney must still confirm the text against the codified section (codes.ohio.gov was not read: robots.txt) and the current version before use."
+      - "The statute's exemptions (blood relative / affiliate, R.C. 5301.95(A)(2)(b)) are in the research text but are not applied in code: the disclosure is generated for every Ohio offer."
       - "County permissive conveyance fees raise the total above 0.10% in many counties (a 2010 Tax Department summary was the only primary page found): confirm the county before pricing."
     sources:
       - https://codes.ohio.gov/assets/laws/revised-code/authenticated/53/5301/5301.95/3-2-2026/5301.95-3-2-2026.pdf

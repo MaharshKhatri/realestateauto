@@ -294,6 +294,25 @@ def soft_bounce(flat: str) -> bool:
     return bool(_SOFT_WORDS.search((flat or "")[:8000]))
 
 
+_WORDED_RECIPIENT = [
+    re.compile(r"(?i)wasn'?t delivered to\s+<?([^\s<>@,;:]+@[^\s<>,;:]+?)>?(?=[\s,;:]|\.(?:\s|$)|$)"),
+    re.compile(r"(?i)delivery to the following recipients?[^\n]*\n+\s*<?([^\s<>@,;:]+@[^\s<>,;:]+?)>?(?=[\s,;:]|$)"),
+    re.compile(r"(?im)^\s*<([^\s<>@,;:]+@[^\s<>,;:]+)>:\s*(?:host|550|554|user|recipient)"),
+]
+
+
+def _recipients_in_words(flat: str) -> list[str]:
+    """The address a bounce is about, from its sentences, when it carries no Final-Recipient line ("Your message wasn't
+    delivered to x@y.com because ...", "<x@y.com>: host ... said: 550 5.1.1"). Never a mailer-daemon or our own sender."""
+    out: set[str] = set()
+    for pat in _WORDED_RECIPIENT:
+        for a in pat.findall(flat[:20000]):
+            a = a.lower().rstrip(".")
+            if not re.match(r"(?:mailer-daemon|postmaster)@", a) and not a.endswith("@googlemail.com"):
+                out.add(a)
+    return sorted(out)
+
+
 def parse_message(raw: bytes, uid: int, uidvalidity: int = 0) -> Mail:
     mail = parse_headers(raw, uid, uidvalidity)
     msg = message_from_bytes(raw, policy=policy.default)
@@ -303,6 +322,8 @@ def parse_message(raw: bytes, uid: int, uidvalidity: int = 0) -> Mail:
                             if m != mail.message_id]
         mail.bounced_addresses = sorted({a.lower() for a in re.findall(
             r"(?im)^\s*(?:Final|Original)-Recipient:\s*rfc822;\s*<?([^\s<>;]+@[^\s<>;]+)>?", flat)})
+        if not mail.bounced_addresses:
+            mail.bounced_addresses = _recipients_in_words(flat)     # a notice with no machine-readable part (Mimecast, 5.1.1)
         from engine import cold_guard
         mail.block_code = cold_guard.block_code(flat[:20000])
         mail.block_strong = cold_guard.google_own_block(flat[:20000])
@@ -487,6 +508,8 @@ class Known:
     streets: dict[int, re.Pattern[str]]            # lead -> "30 Rieder" pattern (touched leads only)
     seen: set[str]
     phones: dict[str, list[int]] = field(default_factory=dict)   # agent phone (10 digits) -> leads (Google Voice)
+    subjects: dict[str, list[int]] = field(default_factory=dict)  # a subject we sent (Re:/Fwd: stripped, lower) -> leads
+    names: dict[int, list[str]] = field(default_factory=dict)     # lead -> its listing agents' names
 
 
 # Google Voice forwards texts and voicemails to the same Gmail (Voice settings: "Forward messages to email",
@@ -565,7 +588,78 @@ def load_known(session: Session) -> Known:
         digits = re.sub(r"\D", "", phone or "")[-10:]
         if len(digits) == 10:
             phones.setdefault(digits, []).append(lid)
-    return Known(own=own, thread=thread, agents=agents, touched=touched, streets=streets, seen=seen, phones=phones)
+    subjects: dict[str, list[int]] = {}
+    for lid, note in session.execute(select(Interaction.lead_id, Interaction.notes).where(
+            Interaction.outcome.in_(ao.TOUCH_OUTCOMES), Interaction.notes.is_not(None))):
+        key = norm_subject(note)
+        if key:
+            subjects.setdefault(key, []).append(lid)
+    names: dict[int, list[str]] = {}
+    if touched:
+        for lid, nm in session.execute(select(Contact.lead_id, Contact.name).where(
+                Contact.contact_type == ContactType.LISTING_AGENT, Contact.name.is_not(None),
+                Contact.lead_id.in_(list(touched)))):
+            names.setdefault(lid, []).append(nm)
+    return Known(own=own, thread=thread, agents=agents, touched=touched, streets=streets, seen=seen, phones=phones,
+                 subjects=subjects, names=names)
+
+
+_SUBJ_PREFIX = re.compile(r"^\s*(?:(?:re|fwd?|fw)\s*:\s*)+", re.I)
+
+
+def norm_subject(subject: str | None) -> str:
+    """A subject with the Re: / Fwd: prefixes and an offer's " \u2014 $x / $y" tail stripped, lower case, one space between
+    words ("" when too short to identify anything)."""
+    t = _SUBJ_PREFIX.sub("", (subject or "").split(" \u2014 ")[0])
+    t = " ".join(t.lower().split())
+    return t if len(t) >= 8 else ""
+
+
+def _name_words(name: str | None) -> list[str]:
+    n = " ".join((name or "").replace('"', " ").split())
+    if "," in n:                                         # "Moreen, Tonya" -> "Tonya Moreen"
+        last, _, first = n.partition(",")
+        n = f"{first.strip()} {last.strip()}"
+    return [w.lower().strip(".'-") for w in re.findall(r"[A-Za-z][A-Za-z.'-]*", n)]
+
+
+def name_matches(roster: str | None, display: str | None) -> bool:
+    """The same person: both names have a first and a last name, the last names are equal and the first names are equal,
+    a nickname of each other ("Kathleen" / "Kathy") or an initial. Never a different person with the same surname."""
+    r, d = _name_words(roster), _name_words(display)
+    if len(r) < 2 or len(d) < 2 or r[-1] != d[-1]:
+        return False
+    a, b = r[0], d[0]
+    return a == b or (len(b) == 1 and a[0] == b) or (len(a) == 1 and b[0] == a) or _same_person(a, b)
+
+
+def _usable_display(mail: Mail) -> str:
+    name = (mail.from_name or "").strip()
+    return "" if not name or hc.handle_like(name, mail.from_email) else name
+
+
+def subject_candidates(known: Known, mail: Mail) -> list[int]:
+    """Touched leads whose sent subject is the subject of this mail (the same thread of ours, headers lost)."""
+    subj = norm_subject(mail.subject)
+    if not subj:
+        return []
+    return [lid for lid in dict.fromkeys(known.subjects.get(subj, [])) if lid in known.touched]
+
+
+def _match_subject_and_name(known: Known, mail: Mail) -> int | None:
+    """A reply from an address we never wrote to (the agent's personal address, a teammate's) in no thread of ours: it matches
+    only when its subject is one we sent AND the sender's display name, or the name they sign with, is the agent we wrote
+    to. Always read with `match_method` subject_name: it waits for the operator, nothing answers it by itself."""
+    cands = subject_candidates(known, mail)
+    if not cands:
+        return None
+    display = _usable_display(mail)
+    named = [lid for lid in cands if display and any(name_matches(n, display) for n in known.names.get(lid, []))]
+    if not named and mail.signed:
+        named = [lid for lid in cands if any(_name_words(n) and (_name_words(n)[0] == mail.signed.lower()
+                                                                  or _same_person(_name_words(n)[0], mail.signed))
+                                             for n in known.names.get(lid, []))]
+    return max(named, key=lambda lid: known.touched[lid]) if named else None
 
 
 def match(known: Known, mail: Mail) -> tuple[int | None, str | None]:
@@ -596,6 +690,9 @@ def match(known: Known, mail: Mail) -> tuple[int | None, str | None]:
     hits = [lid for lid, pat in known.streets.items() if pat.search(mail.subject)]
     if len(hits) == 1:
         return hits[0], "address"
+    named = _match_subject_and_name(known, mail)
+    if named is not None:
+        return named, "subject_name"
     return None, None
 
 
@@ -635,7 +732,16 @@ def wanted(known: Known, mail: Mail) -> bool:
         return False
     if mail.bounce:
         return True
-    return match(known, mail)[0] is not None
+    if match(known, mail)[0] is not None:
+        return True
+    # our own subject from an address we never wrote to: downloaded only when the display name is the agent we wrote to, or
+    # says nothing (an address as a name: the signature then decides, `_match_subject_and_name`); another person's name is
+    # never downloaded
+    cands = subject_candidates(known, mail)
+    if not cands or voice_kind(mail):
+        return False
+    display = _usable_display(mail)
+    return not display or any(name_matches(n, display) for lid in cands for n in known.names.get(lid, []))
 
 
 # -- processing -------------------------------------------------------------------------------------------------
@@ -712,6 +818,8 @@ def auto_touch2_block(session: Session, lead: Lead, analysis: Any, method: str |
     if (method or "").startswith("voice"):
         return ("they texted you" if method == "voice_text" else "they left you a voicemail") + \
             ": call them back, or text back from your phone (the drafted text is on the lead)"
+    if method == "subject_name":
+        return "from an address we never wrote to (matched by our subject and the agent's name): confirm it's them"
     if method not in ("thread", "agent_email", "vip_pocket"):
         return "matched by the street name only: confirm it's about this listing"
     intents = set(analysis.parsed.intents)
@@ -982,6 +1090,13 @@ def handle(session: Session, mail: Mail, known: Known, now: datetime | None = No
         if not hit and leads:
             hit = [c for c in session.scalars(q.where(Contact.lead_id.in_(leads)))]
         firm_bounced(session, mail)
+        for addr in mail.bounced_addresses:
+            # a recipient-side refusal (Mimecast 5.7.0 "Envelope blocked - User Block", 5.1.1, 5.1.10, 5.4.1) marks that
+            # address undeliverable even when no card or target carries it any more (an alternate address, a partner's
+            # mailbox): the desk never writes to it again. Recorded once (record_bounce is idempotent per address); a
+            # recipient's refusal is never a Gmail block (`mail.block_strong`), so it pauses nothing by itself
+            if addr != known.own:
+                ao.record_bounce(session, addr, sent=not mail.soft_bounce)
         _charge_pool_mailbox(session, mail, now)
         if not hit:
             return None
@@ -992,7 +1107,11 @@ def handle(session: Session, mail: Mail, known: Known, now: datetime | None = No
         session.add(row)
         session.flush()
         for c in hit:
-            _drop_email(session, c, f"bounce {when:%Y-%m-%d}", counted=not mail.soft_bounce)
+            # (counted once: when the bounce names its own address, that address was counted above; a card address that
+            # was only found through the thread is still kept off every list but isn't a second bounce)
+            _drop_email(session, c, f"bounce {when:%Y-%m-%d}",
+                        counted=not mail.soft_bounce and (not mail.bounced_addresses
+                                                          or (c.email or "").strip().lower() in mail.bounced_addresses))
             lead = session.get(Lead, c.lead_id) if c.lead_id else None
             if lead is not None and c.phone and c.dnc_status != "dnc":
                 from engine import reply_negotiator as rn
@@ -1067,6 +1186,10 @@ def handle(session: Session, mail: Mail, known: Known, now: datetime | None = No
     row.intents_json = sorted(an.parsed.intents)
     row.counter_amount = an.parsed.counter_amount
     row.analysis_json = _analysis_json(an)
+    if not voice and mail.from_email and mail.from_email not in {(c.email or "").strip().lower() for c in lead.contacts}:
+        # the agent wrote from an address that isn't on the card (a personal one, a teammate's): our answer goes to the
+        # address that wrote, and the card's e-mail is never changed by itself (2026-11-19)
+        row.analysis_json = {**row.analysis_json, "reply_to_address": mail.from_email, "cross_address": True}
     row.price = reply_price(an)
     if "HARD_PASS" in an.parsed.intents:
         # 2026-11-17 (27 Demo Ave: "Not interested ... wish you the best in your home search" got the ceiling e-mail
@@ -1112,7 +1235,9 @@ def handle(session: Session, mail: Mail, known: Known, now: datetime | None = No
         session.flush()
         return row
     parked = parked_reason(session, lead, row, an)
-    if dl.locked(session, lead_id=lead.id, email=mail.from_email):
+    if dl.locked(session, lead_id=lead.id, email=mail.from_email) or \
+            (row.analysis_json.get("cross_address") and any(dl.locked(session, email=e) for e in dl.lead_emails(session, lead.id))):
+        # (a lock on the agent's card address holds the same deal when they answer from another one)
         # human-only deal (operator 2026-11-14): nothing goes out by itself; the operator gets a [njw-hold] e-mail
         row.status = "needs_approval"
         row.note = ("human-only deal: nothing goes out until you say YES" +
@@ -1496,7 +1621,7 @@ def approve(session: Session, reply_id: int, *, subject: str | None = None, body
             warnings.extend(exc.reasons)
     kind = "offer" if (priced or touch2) else "followup"
     packet = replace(base, kind=kind, subject=(subject or "").strip() or reply_subject(row.subject), email_body=text,
-                     agent_email=row.from_email or base.agent_email, loi_files=files,
+                     agent_email=an.get("reply_to_address") or row.from_email or base.agent_email, loi_files=files,
                      anchor=loi_price if kind == "offer" else base.anchor)
     session.commit()                          # the LOI record is written before we go to the network
     try:
@@ -1828,7 +1953,8 @@ def refresh_open_replies(session: Session, now: datetime | None = None, *, promo
         old_counter = row.counter_amount
         row.body_text, row.verdict, row.headline = text, an.verdict, an.headline[:200]
         row.intents_json, row.counter_amount = sorted(an.parsed.intents), an.parsed.counter_amount
-        row.analysis_json, row.price = _analysis_json(an), reply_price(an)
+        kept = {k: v for k, v in (row.analysis_json or {}).items() if k in ("reply_to_address", "cross_address")}
+        row.analysis_json, row.price = {**_analysis_json(an), **kept}, reply_price(an)
         if old_counter and not an.parsed.counter_amount and lead.last_counter_amount == old_counter:
             lead.last_counter_amount = None
         if "HARD_PASS" in an.parsed.intents:

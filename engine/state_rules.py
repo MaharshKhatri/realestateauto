@@ -37,8 +37,13 @@ from core.config import CONFIG_DIR
 log = logging.getLogger(__name__)
 PROFILES_FILE = CONFIG_DIR / "state_profiles.yaml"
 _ZIP_TEXT = re.compile(r"^\d{5}(?:-?\d{4})?$")
-# The Texas equitable-interest disclosure (Tex. Occ. Code 1101.0045; Prop. Code 5.0205): a plain-English sentence, NOT the
-# statutory wording (that text could not be retrieved 2026-11-19: the Texas attorney's / TREC form text governs).
+STATUTORY_FILE = CONFIG_DIR / "statutory_disclosures.yaml"
+# States whose offer paper carries a verbatim statutory disclosure document (config/statutory_disclosures.yaml): Ohio's
+# separate wholesaler disclosure (R.C. 5301.95) and Texas's equitable-interest text (Occ. Code 1101.0045; Prop. Code 5.0205).
+STATUTORY_STATES = ("OH", "TX")
+# The Texas equitable-interest disclosure sentence the LOI and e-mail terms carry. The statutes prescribe no wording (the
+# Occupations Code asks for the nature of the interest in writing), so this is the operator's plain-English statement; the
+# verbatim statute text travels beside it in the separate tx_disclosure document (2026-11-19, statutory_disclosures.yaml).
 TX_EQUITABLE_LINE = ("Texas disclosure: Buyer holds only an equitable interest under this contract and does not own the "
                      "property; Buyer may assign this contract or resell that interest, and Buyer is not acting as the "
                      "Seller's broker or agent.")
@@ -103,6 +108,7 @@ def _raw() -> dict[str, Any]:
 def reload() -> None:
     _raw.cache_clear()
     _profiles.cache_clear()
+    _statutory.cache_clear()
 
 
 # Safe per-state defaults when the YAML entry is missing or malformed (never a reason to lose NJ / NY / PA, never a way to
@@ -325,6 +331,173 @@ def check_state(state: Any) -> tuple[bool, str]:
     return True, ""
 
 
+# -- verbatim statutory disclosures ---------------------------------------------------------------------
+@dataclass(frozen=True)
+class StatutoryDisclosure:
+    """One state's verbatim statute text (config/statutory_disclosures.yaml), validated at load."""
+    state: str
+    name: str
+    citation: str
+    source_url: str
+    retrieved: str
+    verified_by: str
+    document_type: str
+    title: str
+    text: str                                   # OH: the form text; TX: the two sections, blank-line separated
+    sections: tuple[tuple[str, str], ...]       # (citation, verbatim text); OH: one entry, the form
+    signature_lines: tuple[str, ...] = ()       # OH: the statute's own owner / wholesaler signature lines, as printed
+    min_font_points: int = 0                    # OH: 12
+    boldface: bool = False
+    separate_document: bool = False
+    requirements: tuple[tuple[str, str], ...] = ()   # the statute's own words for each requirement (substrings of the statute)
+    statute_text: str = ""                      # OH: the whole section, for the attorney; TX: ""
+    effective: str = ""
+    enacted_by: str = ""
+
+
+_WS = re.compile(r"\s+")
+
+
+def _norm_text(text: str) -> str:
+    return _WS.sub(" ", str(text or "")).strip()
+
+
+def _sha(text: str) -> str:
+    import hashlib
+    return hashlib.sha256(str(text).encode("utf-8")).hexdigest()
+
+
+def _need_str(d: dict[str, Any], key: str) -> str:
+    v = d.get(key)
+    if not isinstance(v, str) or not v.strip():
+        raise ValueError(f"{key} is missing")
+    return v
+
+
+def _check_common(code: str, d: dict[str, Any]) -> None:
+    from datetime import date
+    if not str(_need_str(d, "source_url")).startswith("https://"):
+        raise ValueError("source_url must be an https URL")
+    date.fromisoformat(_need_str(d, "retrieved"))
+    if "attorney must confirm" not in _need_str(d, "verified_by"):
+        raise ValueError("verified_by must say an attorney must confirm before use")
+    for key in ("name", "document_type", "title"):
+        _need_str(d, key)
+
+
+def _build_ohio(d: dict[str, Any]) -> StatutoryDisclosure:
+    _check_common("OH", d)
+    form, full = _need_str(d, "form_text").strip(), _need_str(d, "statute_text").strip()
+    for text, key in ((form, "form_text_sha256"), (full, "statute_text_sha256")):
+        if _sha(text) != d.get(key):
+            raise ValueError(f"{key} does not match the text (an edit to the statute wording)")
+    if _norm_text(form) not in _norm_text(full):
+        raise ValueError("form_text is not part of statute_text")
+    sig = tuple(str(x) for x in (d.get("signature_lines") or ()))
+    if len(sig) != 2 or " ".join(sig) != form[-len(" ".join(sig)):] or "Property owner signature" not in sig[0] \
+            or "Wholesaler signature" not in sig[1]:
+        raise ValueError("signature_lines must be the statute's two signature lines, the end of form_text")
+    pts = d.get("min_font_points")
+    if not isinstance(pts, int) or isinstance(pts, bool) or pts < 12:
+        raise ValueError("min_font_points must be an integer of at least 12")
+    if d.get("boldface") is not True or d.get("separate_document") is not True:
+        raise ValueError("boldface and separate_document must be true")
+    for needle in ("twelve points", "signed and dated by the record owner", "wholesaler"):
+        if needle not in form:
+            raise ValueError(f"form_text lacks {needle!r}")
+    reqs = d.get("requirements") or {}
+    if not isinstance(reqs, dict) or not reqs:
+        raise ValueError("requirements are missing")
+    for key, text in reqs.items():
+        if _norm_text(text) not in _norm_text(full):
+            raise ValueError(f"requirement {key} is not the statute's own words")
+    return StatutoryDisclosure(
+        "OH", str(d["name"]), _need_str(d, "citation"), d["source_url"], d["retrieved"], d["verified_by"],
+        d["document_type"], d["title"], form, ((d["citation"], form),), sig, pts, True, True,
+        tuple((str(k), str(v)) for k, v in reqs.items()), full, str(d.get("effective") or ""),
+        str(d.get("enacted_by") or ""))
+
+
+def _build_texas(d: dict[str, Any]) -> StatutoryDisclosure:
+    _check_common("TX", d)
+    secs = d.get("sections")
+    if not isinstance(secs, list) or len(secs) < 2:
+        raise ValueError("sections must list Occupations Code 1101.0045 and Property Code 5.0205")
+    out: list[tuple[str, str]] = []
+    reqs: list[tuple[str, str]] = []
+    for sec in secs:
+        text = _need_str(sec, "text").strip()
+        if _sha(text) != sec.get("sha256"):
+            raise ValueError(f"sha256 does not match the text of {sec.get('citation')} (an edit to the statute wording)")
+        req = _need_str(sec, "requirement")
+        if _norm_text(req) not in _norm_text(text):
+            raise ValueError("requirement is not the statute's own words")
+        out.append((_need_str(sec, "citation"), text))
+        reqs.append((sec["citation"], req))
+    joined = " ".join(c for c, _ in out)
+    if "1101.0045" not in joined or "5.0205" not in joined:
+        raise ValueError("sections must be Occupations Code 1101.0045 and Property Code 5.0205")
+    return StatutoryDisclosure(
+        "TX", str(d["name"]), " and ".join(c for c, _ in out), d["source_url"], d["retrieved"], d["verified_by"],
+        d["document_type"], d["title"], "\n\n".join(t for _, t in out), tuple(out), (), 0, False, False,
+        tuple(reqs), "", str(d.get("effective") or ""), str(d.get("enacted_by") or ""))
+
+
+@lru_cache(maxsize=1)
+def _statutory() -> tuple[dict[str, StatutoryDisclosure], dict[str, str]]:
+    """({state: disclosure}, {state: why it was rejected}). A state that fails validation is absent (fail closed)."""
+    good: dict[str, StatutoryDisclosure] = {}
+    bad: dict[str, str] = {}
+    try:
+        data = yaml.safe_load(STATUTORY_FILE.read_text(encoding="utf-8"))
+        states = data.get("states") if isinstance(data, dict) else None
+        if not isinstance(states, dict):
+            raise ValueError("no states block")
+    except (OSError, yaml.YAMLError, ValueError, AttributeError) as exc:      # noqa: BLE001 - unreadable: nothing is available
+        reason = f"statutory_disclosures.yaml unreadable ({type(exc).__name__})"
+        log.warning(reason)
+        return {}, {st: reason for st in STATUTORY_STATES}
+    for st in STATUTORY_STATES:
+        try:
+            d = states.get(st)
+            if not isinstance(d, dict):
+                raise ValueError(f"no {st} entry")
+            good[st] = _build_ohio(d) if st == "OH" else _build_texas(d)
+        except (ValueError, KeyError, TypeError) as exc:
+            bad[st] = f"{st}: {exc}"
+            log.warning("statutory disclosure %s rejected: %s", st, exc)
+    return good, bad
+
+
+def statutory_disclosure(state: Any) -> StatutoryDisclosure | None:
+    """The validated verbatim disclosure for OH / TX, or None (another state, or the YAML failed validation)."""
+    st = normalize_state(state)
+    return _statutory()[0].get(st or "")
+
+
+def disclosure_text(state: Any) -> str:
+    """The verbatim statutory disclosure text for a state ("" when none applies or it failed validation): Ohio's form
+    text (R.C. 5301.95(B)(1)); Texas's Occupations Code 1101.0045 and Property Code 5.0205 sections, blank-line separated."""
+    d = statutory_disclosure(state)
+    return d.text if d is not None else ""
+
+
+def statutory_errors() -> dict[str, str]:
+    """Why each statutory state's disclosure was rejected at load (empty when all are valid)."""
+    return dict(_statutory()[1])
+
+
+def statutory_texts() -> list[str]:
+    """Every verbatim statutory string (form, whole section, each Texas section), longest first: the e-mail guard never
+    rewrites any of them."""
+    out: list[str] = []
+    for d in _statutory()[0].values():
+        out += [t for _, t in d.sections]
+        if d.statute_text:
+            out.append(d.statute_text)
+    return sorted({_norm_text(t) for t in out if t}, key=len, reverse=True)
+
+
 def disclosure_line(state: Any) -> str:
     """The plain-words required-disclosure sentence an offer to a seller in this state carries ("" when none applies).
     Texas keeps its equitable-interest sentence; OH / IN come from config/state_profiles.yaml `loi_disclosure`."""
@@ -340,6 +513,11 @@ def check_disclosure(state: Any) -> tuple[bool, str]:
     (`loi_disclosure_verify: true`): no offer document, priced offer or contract paper until an attorney supplies the text."""
     st = normalize_state(state)
     p = _profiles().get(st or "")
+    if st in STATUTORY_STATES and statutory_disclosure(st) is None:
+        name = p.name if p is not None else str(st)
+        return False, (f"{name}: the verbatim statutory disclosure in config/statutory_disclosures.yaml is missing or failed "
+                       f"validation ({_statutory()[1].get(str(st), 'unknown')}); no offer or contract document until it is "
+                       "restored.")
     if p is not None and p.loi_disclosure_verify:
         return False, (f"{p.name}: the required seller disclosure for a wholesale offer could not be confirmed (see "
                        f"config/state_profiles.yaml states.{p.code}.verify); no offer or contract document until a "

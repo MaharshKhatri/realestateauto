@@ -682,3 +682,8 @@ gv_bridge:
   auto_send: false                      # false: a reply is drafted and e-mailed to the operator ("[njw-sms] draft"); true: sent
   max_chars: 480
   lookback_days: 3
+
+# Sheriff-sale counties read in addition to markets.counties (2026-11-19: Burlington, 7 tier-A sales; its Chapter 123 ratios are
+# in config/streams/nj_chapter123_ratios.yaml). CivilView ids are in agents/scrapers/sheriff_sale_agent.py::NJ_COUNTY_IDS.
+sheriff_sales:
+  extra_counties: [Burlington]

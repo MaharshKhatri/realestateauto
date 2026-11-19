@@ -1,0 +1,175 @@
+# Verbatim statutory wholesaler disclosures (Ohio R.C. 5301.95; Texas Occ. Code 1101.0045 and Prop. Code 5.0205).
+#
+# Statute text is public law, so this file is committed. It is the single source for engine/state_rules.py
+# `disclosure_text(state)` / `statutory_disclosure(state)`, which engine/contracts.py renders into the standalone Ohio
+# disclosure document and the Texas equitable-interest disclosure document that go with an offer in those states.
+#
+# VALIDATION (engine/state_rules.py, at load): every state needs a citation, an https source_url, a retrieved date and a
+# `verified_by` line that says an attorney must confirm; every text is checked against its text_sha256 / sha256, so a stray
+# edit to the statute wording fails closed (that state's disclosure is unavailable and no offer paper is generated for it)
+# instead of printing altered legal text. To change a text on an attorney's instruction: edit it, then set its hash to
+#   python3 -c "import hashlib,sys; print(hashlib.sha256(sys.stdin.read().strip().encode()).hexdigest())"
+# (the text exactly as the YAML loads it: one line, folded block scalars join lines with single spaces).
+#
+# STATUS: transcribed from the 2026-11-19 research file, which took each text from the enrolled bill that enacted it (the
+# codified-code sites could not be read: codes.ohio.gov robots.txt disallows automated access, statutes.capitol.texas.gov
+# serves no readable text). Later amendments (2025-2026 sessions) were NOT checked. An Ohio / Texas attorney must confirm
+# the wording against the current code before any use. The quotation marks that open and close the Ohio form in the
+# statute are drafting delimiters and are not part of form_text.
+version: 1
+states:
+  OH:
+    name: Ohio
+    citation: "Ohio Revised Code section 5301.95(B)(1)"
+    enacted_by: "Am. S.B. 155, 136th General Assembly (enrolled text)"
+    effective: "2026-03-02"
+    effective_note: "per the authenticated-code URL cited in config/state_profiles.yaml; codes.ohio.gov itself was not read (robots.txt)"
+    source_url: "https://search-prod.lis.state.oh.us/api/v2/general_assembly_136/legislation/sb155/05_EN/pdf/"
+    bill_page: "https://www.legislature.ohio.gov/legislation/136/sb155"
+    retrieved: "2026-11-19"
+    verified_by: "transcribed from the research file (2026-11-19); an Ohio attorney must confirm before use"
+    document_type: oh_disclosure
+    title: "Ohio Wholesaler Disclosure Statement"
+    separate_document: true
+    boldface: true
+    min_font_points: 12
+    both_parties_sign_and_date: true
+    # The statute's own words for the requirements (substrings of statute_text; nothing paraphrased):
+    requirements:
+      presentation: >-
+        (B)(1) Before entering into a binding contract that transfers an interest in residential real property, a
+        wholesaler acting as the grantee or the wholesaler's representative, if applicable, shall provide to the
+        record owner a conspicuous written disclosure statement, separate from the purchase contract or agreement,
+        printed in boldface type in a font size not less than twelve points, and in substantially the following
+        form:
+      signature_and_timing: >-
+        (2) A wholesaler acting as the grantee shall not enter into a binding contract that transfers an interest in
+        residential real property until both the wholesaler and the record owner of the property sign and date the
+        disclosure statement required by this section.
+      owner_cancellation: >-
+        (C)(1) If a wholesaler acting as the grantee fails to make the disclosures required by this section before
+        entering into a binding contract that transfers an interest in residential real property, the record owner
+        of the residential real property may cancel the contract at any time prior to the close of escrow without
+        penalty and the escrow or closing agent, as defined in section 1349.20 of the Revised Code, shall disburse
+        any earnest money paid by the wholesaler to the record owner within thirty days after such cancelation.
+      no_waiver: >-
+        (2) No provision of this section shall be modified or waived by any oral or written agreement. Any portion
+        of an agreement that is executed, modified, or extended after the effective date of this section that
+        modifies or waives a duty under division (B) of this section or a remedy under division (C) of this section
+        is void ab initio and unenforceable.
+    signature_lines:
+      - "_______________ (Property owner signature) ______ (date)"
+      - "_______________ (Wholesaler signature) _____ (date)"
+    form_text: >-
+      Ohio law requires a wholesaler acting as a grantee, before entering into a contract or agreement that
+      conveys an interest in residential real property, to provide certain information to the record owner in a
+      conspicuous manner printed in boldface type in a font size not less than twelve points. Failure by a
+      wholesaler to present or complete this form is an unfair or deceptive act or practice. Any person who enters
+      into an agreement that conveys an interest in residential real property to a wholesaler acting as a grantee
+      without receiving this disclosure has a cause of action against the wholesaler. A wholesaler acting as a
+      grantee is prohibited from entering into a binding contract to acquire an interest in residential real
+      property unless this statement is signed and dated by the record owner of the property. The owner
+      acknowledges that the person presenting this document is a wholesaler, as defined by section 5301.95 of the
+      Revised Code, and that all buyers and sellers of real estate are entitled to seek legal or professional
+      advice before entering into any agreement or contract regarding the purchase or sale of property, including
+      an agreement with a wholesaler. A wholesaler is acting on the wholesaler's own behalf and does not represent
+      the owner in this transaction. A wholesaler enters assignable contracts with owners and seeks to sell or
+      assign the wholesaler's interest for a profit. The wholesaler may assign the wholesaler's interest in the
+      purchase contract to a third party without the owner's consent before closing. The wholesaler may charge a
+      fee to the third-party buyer separately for profit. The agreed purchase price between the owner and
+      wholesaler may be below market value and is conveyed voluntarily. The owner acknowledges disclosure of the
+      information provided in this form by signing and dating below: _______________ (Property owner signature)
+      ______ (date) _______________ (Wholesaler signature) _____ (date)
+    form_text_sha256: "b75ab6858a02cf8b0a42e55b04aa14769f687b568949a384cbbae041d4403be6"
+    statute_text: >-
+      Sec. 5301.95. (A) For the purposes of this section: (1) "Residential real property" means real property that
+      is improved by a building or other structure that has one to four dwelling units. (2)(a) "Wholesaler" means
+      a person or entity that for a fee, commission, or other valuable consideration, or with the intention, in
+      the expectation, or upon the promise of receiving or collecting a fee, commission, or other valuable
+      consideration, enters into a purchase contract for residential real property either: (i) As the grantee, and
+      assigns or novates that contract to another person or entity; (ii) As the grantor, and, without holding
+      legal title to that real property, assigns or novates that contract to another person or entity. (b)
+      "Wholesaler" does not include either of the following: (i) An individual who assigns or novates a contract
+      described in division (A)(2)(a) of this section to another individual who is related by blood. (ii) A person
+      or entity that assigns or novates such a contract to a parent, affiliate, subsidiary, or affiliated group
+      under common control with the person or entity. (B)(1) Before entering into a binding contract that
+      transfers an interest in residential real property, a wholesaler acting as the grantee or the wholesaler's
+      representative, if applicable, shall provide to the record owner a conspicuous written disclosure statement,
+      separate from the purchase contract or agreement, printed in boldface type in a font size not less than
+      twelve points, and in substantially the following form: "Ohio law requires a wholesaler acting as a grantee,
+      before entering into a contract or agreement that conveys an interest in residential real property, to
+      provide certain information to the record owner in a conspicuous manner printed in boldface type in a font
+      size not less than twelve points. Failure by a wholesaler to present or complete this form is an unfair or
+      deceptive act or practice. Any person who enters into an agreement that conveys an interest in residential
+      real property to a wholesaler acting as a grantee without receiving this disclosure has a cause of action
+      against the wholesaler. A wholesaler acting as a grantee is prohibited from entering into a binding contract
+      to acquire an interest in residential real property unless this statement is signed and dated by the record
+      owner of the property. The owner acknowledges that the person presenting this document is a wholesaler, as
+      defined by section 5301.95 of the Revised Code, and that all buyers and sellers of real estate are entitled
+      to seek legal or professional advice before entering into any agreement or contract regarding the purchase
+      or sale of property, including an agreement with a wholesaler. A wholesaler is acting on the wholesaler's
+      own behalf and does not represent the owner in this transaction. A wholesaler enters assignable contracts
+      with owners and seeks to sell or assign the wholesaler's interest for a profit. The wholesaler may assign
+      the wholesaler's interest in the purchase contract to a third party without the owner's consent before
+      closing. The wholesaler may charge a fee to the third-party buyer separately for profit. The agreed purchase
+      price between the owner and wholesaler may be below market value and is conveyed voluntarily. The owner
+      acknowledges disclosure of the information provided in this form by signing and dating below:
+      _______________ (Property owner signature) ______ (date) _______________ (Wholesaler signature) _____
+      (date)" (2) A wholesaler acting as the grantee shall not enter into a binding contract that transfers an
+      interest in residential real property until both the wholesaler and the record owner of the property sign
+      and date the disclosure statement required by this section. (C)(1) If a wholesaler acting as the grantee
+      fails to make the disclosures required by this section before entering into a binding contract that
+      transfers an interest in residential real property, the record owner of the residential real property may
+      cancel the contract at any time prior to the close of escrow without penalty and the escrow or closing
+      agent, as defined in section 1349.20 of the Revised Code, shall disburse any earnest money paid by the
+      wholesaler to the record owner within thirty days after such cancelation. (2) No provision of this section
+      shall be modified or waived by any oral or written agreement. Any portion of an agreement that is executed,
+      modified, or extended after the effective date of this section that modifies or waives a duty under division
+      (B) of this section or a remedy under division (C) of this section is void ab initio and unenforceable. (3)
+      Any violation of this section is an unfair or deceptive act or practice in violation of section 1345.02 of
+      the Revised Code. A party that enters into an agreement without receiving the disclosures required in this
+      section has a cause of action against a wholesaler and is entitled to the same relief available to a
+      consumer under section 1345.09 of the Revised Code. All powers and remedies available to the attorney
+      general to enforce sections 1345.01 to 1345.13 of the Revised Code are available to the attorney general to
+      enforce this section.
+    statute_text_sha256: "6b1e8671bf3b3574d2ef641128cba0e0f553dc048dfec959c644612ba5f05db2"
+  TX:
+    name: Texas
+    source_url: "https://capitol.texas.gov/tlodocs/88R/billtext/html/SB01577F.htm"
+    enacted_by: "S.B. 1577, 88th Legislature, Regular Session (enrolled text; struck words removed, added words kept)"
+    effective: "2024-01-01"
+    retrieved: "2026-11-19"
+    verified_by: "transcribed from the research file (2026-11-19); a Texas attorney must confirm before use"
+    document_type: tx_disclosure
+    title: "Texas Equitable Interest Disclosure"
+    # Neither section prescribes a form, a type size or a signature: the Occupations Code requires the nature of the
+    # equitable interest to be disclosed in writing, and the Property Code requires the owner to be told in writing that the
+    # person intends to sell an option or assign an interest in a contract. The text below is the statute itself.
+    form_prescribed: false
+    sections:
+      - citation: "Texas Occupations Code section 1101.0045"
+        requirement: >-
+          discloses in writing the nature of the equitable interest to any seller or potential buyer
+        text: >-
+          Sec. 1101.0045. EQUITABLE INTERESTS IN REAL PROPERTY. (a) A person may acquire an option or an interest in a
+          contract to purchase real property and then sell or offer to sell the option or assign or offer to assign
+          the contract without holding a license issued under this chapter if the person: (1) does not use the option
+          or contract to purchase to engage in real estate brokerage; and (2) discloses in writing the nature of the
+          equitable interest to any seller or potential buyer. (b) A person selling or offering to sell an option or
+          assigning or offering to assign an interest in a contract to purchase real property without disclosing the
+          nature of that interest as provided by Subsection (a)(2) is engaging in real estate brokerage.
+        sha256: "ccae855df24a6433bc7d6185a1e4d5c0d13c67de5755606677f6acddedb548d4"
+      - citation: "Texas Property Code section 5.0205"
+        requirement: >-
+          Before entering into a contract to sell an option or assign an interest in a contract to purchase real
+          property, a person must disclose in writing to: (1) any potential buyer that the person is selling only an
+          option or assigning an interest in a contract and that the person does not have legal title to the real
+          property; and (2) the owner of the real property that the person intends to sell an option or assign an
+          interest in a contract.
+        text: >-
+          Sec. 5.0205. EQUITABLE INTEREST DISCLOSURE. Before entering into a contract to sell an option or assign an
+          interest in a contract to purchase real property, a person must disclose in writing to: (1) any potential
+          buyer that the person is selling only an option or assigning an interest in a contract and that the person
+          does not have legal title to the real property; and (2) the owner of the real property that the person
+          intends to sell an option or assign an interest in a contract.
+        sha256: "070b6ab38bd07d4a2199c05cf4563946065dc1badc88d5a6d94a8086b00966a6"

@@ -115,6 +115,10 @@ _HARD_WORDS = re.compile(r"(?i)\b(user unknown|no such user|address not found|co
                          r"unable to receive mail|domain (?:not found|does not exist))\b")
 
 
+_RECIPIENT_REFUSED = re.compile(r"(?i)\b(?:envelope blocked|user block|recipient (?:address )?(?:blocked|rejected)|"
+                                r"blocked by (?:the )?recipient)\b")
+
+
 def hard_bounce_text(text: str | None) -> bool:
     """A permanent "this address is invalid" failure (5.1.x such as 5.1.1, 5.4.1, or the plain words for it), from an
     SMTP error or a bounce body. Not a hard bounce: a delay or temporary failure (4.x.x, 4.4.x), a full inbox (5.2.2),
@@ -123,8 +127,13 @@ def hard_bounce_text(text: str | None) -> bool:
     statuses = [(int(c), int(sub), int(det)) for c, sub, det in _STATUS.findall(flat)]
     if any(c == 4 for c, _, _ in statuses):
         return False
-    if any((c, sub, det) == (5, 2, 2) for c, sub, det in statuses) or any(c == 5 and sub == 7 for c, sub, _ in statuses):
+    if any((c, sub, det) == (5, 2, 2) for c, sub, det in statuses):
         return False
+    if any(c == 5 and sub == 7 for c, sub, _ in statuses):
+        # a recipient's own refusal (Mimecast "550 5.7.0 Envelope blocked - User Block", "recipient rejected") is that
+        # address being dead to us: hard. Any other 5.7.x (Gmail's 5.7.1 / 5.7.28 account blocks) never is.
+        return all((sub, det) == (7, 0) for c, sub, det in statuses if c == 5 and sub == 7) and \
+            bool(_RECIPIENT_REFUSED.search(flat[:8000]))
     if any(c == 5 and (sub == 1 or (sub, det) == (4, 1)) for c, sub, det in statuses):
         return True
     return bool(_HARD_WORDS.search(flat[:8000])) and not any(c == 5 and sub in (2, 7) for c, sub, _ in statuses)

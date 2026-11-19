@@ -1,7 +1,8 @@
 # NJ Chapter 123 average ratios and common level ranges (N.J.S.A. 54:1-35a / 54:1-35b; applied in tax appeals by
 # N.J.S.A. 54:51A-6). Read by engine/streams/s6_tax_appeals.py. Keys are the 4-digit NJ municipal codes
 # (Property.mun_code). avg / lower / upper are percentages exactly as printed by the Division of Taxation; ratios over
-# 100% are treated as 100% (the certification's own footnote). Target counties only.
+# 100% are treated as 100% (the certification's own footnote). Target counties only; Burlington (40 districts, codes 0301-0340)
+# added 2026-11-19 from the same official TY2027 / TY2026 PDFs (the TY2026 column is the original certification, not Tax Court amendments).
 # Refresh every October: the Director promulgates the next table as of October 1 (subject to Tax Court revision on a
 # taxing district's appeal within 45 days, N.J.S.A. 54:51A-4(c)); re-check for an amended certification in January.
 source:
@@ -88,6 +89,46 @@ ratios:
   "0268": {name: "WOODCLIFF LAKE BORO", county: Bergen, avg: 86.28, lower: 73.34, upper: 99.22, avg_2026: 86.39}
   "0269": {name: "WOOD RIDGE BORO", county: Bergen, avg: 100.99, lower: 85.84, upper: 116.14, avg_2026: 63.02}
   "0270": {name: "WYCKOFF TWP", county: Bergen, avg: 70.06, lower: 59.55, upper: 80.57, avg_2026: 75.21}
+  "0301": {name: "BASS RIVER TWP", county: Burlington, avg: 59.03, lower: 50.18, upper: 67.88, avg_2026: 68.16}
+  "0302": {name: "BEVERLY CITY", county: Burlington, avg: 54.57, lower: 46.38, upper: 62.76, avg_2026: 58.93}
+  "0303": {name: "BORDENTOWN CITY", county: Burlington, avg: 57.20, lower: 48.62, upper: 65.78, avg_2026: 60.17}
+  "0304": {name: "BORDENTOWN TWP", county: Burlington, avg: 55.53, lower: 47.20, upper: 63.86, avg_2026: 57.08}
+  "0305": {name: "BURLINGTON CITY", county: Burlington, avg: 57.81, lower: 49.14, upper: 66.48, avg_2026: 63.18}
+  "0306": {name: "BURLINGTON TWP", county: Burlington, avg: 58.49, lower: 49.72, upper: 67.26, avg_2026: 60.33}
+  "0307": {name: "CHESTERFIELD TWP", county: Burlington, avg: 59.95, lower: 50.96, upper: 68.94, avg_2026: 62.40}
+  "0308": {name: "CINNAMINSON TWP", county: Burlington, avg: 51.81, lower: 44.04, upper: 59.58, avg_2026: 55.13}
+  "0309": {name: "DELANCO TWP", county: Burlington, avg: 57.14, lower: 48.57, upper: 65.71, avg_2026: 61.01}
+  "0310": {name: "DELRAN TWP", county: Burlington, avg: 50.00, lower: 42.50, upper: 57.50, avg_2026: 52.56}
+  "0311": {name: "EASTAMPTON TWP", county: Burlington, avg: 53.03, lower: 45.08, upper: 60.98, avg_2026: 57.07}
+  "0312": {name: "EDGEWATER PARK TWP", county: Burlington, avg: 62.38, lower: 53.02, upper: 71.74, avg_2026: 64.86}
+  "0313": {name: "EVESHAM TWP", county: Burlington, avg: 58.82, lower: 50.00, upper: 67.64, avg_2026: 60.98}
+  "0314": {name: "FIELDSBORO BORO", county: Burlington, avg: 60.47, lower: 51.40, upper: 69.54, avg_2026: 61.85}
+  "0315": {name: "FLORENCE TWP", county: Burlington, avg: 75.51, lower: 64.18, upper: 86.84, avg_2026: 77.40}
+  "0316": {name: "HAINESPORT TWP", county: Burlington, avg: 55.00, lower: 46.75, upper: 63.25, avg_2026: 60.57}
+  "0317": {name: "LUMBERTON TWP", county: Burlington, avg: 59.17, lower: 50.29, upper: 68.05, avg_2026: 65.45}
+  "0318": {name: "MANSFIELD TWP", county: Burlington, avg: 49.50, lower: 42.08, upper: 56.93, avg_2026: 56.72}
+  "0319": {name: "MAPLE SHADE TWP", county: Burlington, avg: 55.17, lower: 46.89, upper: 63.45, avg_2026: 57.36}
+  "0320": {name: "MEDFORD TWP", county: Burlington, avg: 54.29, lower: 46.15, upper: 62.43, avg_2026: 57.82}
+  "0321": {name: "MEDFORD LAKES BORO", county: Burlington, avg: 49.05, lower: 41.69, upper: 56.41, avg_2026: 54.68}
+  "0322": {name: "MOORESTOWN TWP", county: Burlington, avg: 56.57, lower: 48.08, upper: 65.06, avg_2026: 61.44}
+  "0323": {name: "MT HOLLY TWP", county: Burlington, avg: 56.67, lower: 48.17, upper: 65.17, avg_2026: 60.89}
+  "0324": {name: "MT LAUREL TWP", county: Burlington, avg: 60.16, lower: 51.14, upper: 69.18, avg_2026: 60.04}
+  "0325": {name: "NEW HANOVER TWP", county: Burlington, avg: 42.21, lower: 35.88, upper: 48.54, avg_2026: 42.87}
+  "0326": {name: "NO HANOVER TWP", county: Burlington, avg: 58.66, lower: 49.86, upper: 67.46, avg_2026: 65.18}
+  "0327": {name: "PALMYRA BORO", county: Burlington, avg: 50.24, lower: 42.70, upper: 57.78, avg_2026: 54.58}
+  "0328": {name: "PEMBERTON BORO", county: Burlington, avg: 60.89, lower: 51.76, upper: 70.02, avg_2026: 65.47}
+  "0329": {name: "PEMBERTON TWP", county: Burlington, avg: 55.35, lower: 47.05, upper: 63.65, avg_2026: 59.69}
+  "0330": {name: "RIVERSIDE TWP", county: Burlington, avg: 52.54, lower: 44.66, upper: 60.42, avg_2026: 57.31}
+  "0331": {name: "RIVERTON BORO", county: Burlington, avg: 51.63, lower: 43.89, upper: 59.37, avg_2026: 56.72}
+  "0332": {name: "SHAMONG TWP", county: Burlington, avg: 54.55, lower: 46.37, upper: 62.73, avg_2026: 56.55}
+  "0333": {name: "SOUTHAMPTON TWP", county: Burlington, avg: 48.45, lower: 41.18, upper: 55.72, avg_2026: 50.40}
+  "0334": {name: "SPRINGFIELD TWP", county: Burlington, avg: 54.20, lower: 46.07, upper: 62.33, avg_2026: 57.52}
+  "0335": {name: "TABERNACLE TWP", county: Burlington, avg: 53.99, lower: 45.89, upper: 62.09, avg_2026: 56.46}
+  "0336": {name: "WASHINGTON TWP", county: Burlington, avg: 55.30, lower: 47.01, upper: 63.60, avg_2026: 62.49}
+  "0337": {name: "WESTAMPTON TWP", county: Burlington, avg: 64.79, lower: 55.07, upper: 74.51, avg_2026: 63.33}
+  "0338": {name: "WILLINGBORO TWP", county: Burlington, avg: 53.14, lower: 45.17, upper: 61.11, avg_2026: 56.46}
+  "0339": {name: "WOODLAND TWP", county: Burlington, avg: 62.42, lower: 53.06, upper: 71.78, avg_2026: 67.58}
+  "0340": {name: "WRIGHTSTOWN BORO", county: Burlington, avg: 49.70, lower: 42.25, upper: 57.16, avg_2026: 47.59}
   "0401": {name: "AUDUBON BORO", county: Camden, avg: 53.79, lower: 45.72, upper: 61.86, avg_2026: 61.01}
   "0402": {name: "AUDUBON PARK BORO", county: Camden, avg: 99.89, lower: 84.91, upper: 114.87, avg_2026: 99.89}
   "0403": {name: "BARRINGTON BORO", county: Camden, avg: 50.93, lower: 43.29, upper: 58.57, avg_2026: 56.47}

@@ -228,3 +228,11 @@ def test_a_state_named_without_a_zip_still_never_matches_a_lead_in_another_state
     oh, created = lead_seed.upsert_lead(db, _spec2(city="Franklin", county="Warren", state="OH"), gis=NoParcel(),
                                         underwriter=NoUnderwrite())
     assert created and oh.id != nj.id and oh.property.state_code == "OH" and db.query(Lead).count() == 2
+
+
+def test_a_no_assignment_spec_locks_the_lead_and_marks_it_no_assignment(live):
+    db = live
+    lead, _ = lead_seed.upsert_lead(db, {**SPEC, "address": "14 Example Rd", "no_assignment": True, "human_only": True},
+                                    gis=NoParcel(), underwriter=NoUnderwrite())
+    db.commit()
+    assert dl.human_only(db, lead_id=lead.id) and dl.no_assignment(db, lead.id)

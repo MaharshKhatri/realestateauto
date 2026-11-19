@@ -196,6 +196,9 @@ def upsert_lead(session: Session, spec: dict[str, Any], *, gis: Any = None, unde
                               notes="listing agent given by the operator")
     if spec.get("human_only") or spec.get("skip_direct_offer"):
         dl.lock(session, lead_id=lead.id)
+    if spec.get("no_assignment"):
+        dl.lock(session, lead_id=lead.id)
+        dl.mark_no_assignment(session, lead.id)      # the listing says no wholesalers: direct purchase / double close only
     if (note := str(spec.get("notes") or "").strip()):
         lead.notes = f"{lead.notes or ''}\n{note[:600]}".strip()[-4000:]
     session.flush()

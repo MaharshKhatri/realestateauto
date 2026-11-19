@@ -2191,6 +2191,24 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     B >= $75K), partial-payoff guard (payoff < 25% of equalized value = tier C), condo / townhouse unit guard, FRFPA queue split
     (presumed exempt vs letters only), adjournments left, and the internal "[njw-sheriff]" digest (counts only in the run log).
   - The public-repo guard now scans code, config and docs for live streets, names and figures; CLAUDE.md and docs use invented ones.
+- **Sprint 2 patch, 2026-11-19** (`tests/test_burst_and_crossaddr_1119.py`, `test_statutory_disclosures_1119.py`):
+  - **Burst holds**: `deal_locks.send_alerts` / `gv_bridge` coalesce every unannounced message from one contact on one deal into ONE
+    "[njw-hold]" e-mail (their words oldest first with times, the draft for the last); a later burst inside
+    `deal_locks.hold_coalesce_minutes` (30) waits and leaves as a new e-mail. Run log `hold_coalesced`. Nothing goes to the counterparty.
+  - **Cross-address replies**: a reply from another address of the same agent matches by thread headers, else by our subject plus
+    the display / signature name (`match_method` `subject_name`, always waits for approval); the warm / human-only hold applies;
+    `analysis_json["reply_to_address"]` makes `approve()` answer the address that wrote; the card's e-mail is never rewritten.
+  - **Recipient bounces**: a recipient-side 5.7.0 ("envelope blocked", "user block") is a HARD bounce, every bounced address is
+    recorded once (`bounced_emails`, so the desk never retries it), and it never counts as a Google block (no global pause).
+  - **Statutory disclosures** (`config/statutory_disclosures.yaml`, `state_rules.statutory_disclosure`): the verbatim Ohio R.C.
+    5301.95 form and the Texas Occ. Code 1101.0045 / Prop. Code 5.0205 texts (transcribed from a research file; an Ohio / Texas
+    attorney must confirm). An Ohio offer generates a separate standalone one-page 12-pt boldface `oh_disclosure` document and
+    `contract_gate` refuses an Ohio LOI / PSA until it exists; Texas gets a second document `tx_disclosure` beside the LOI;
+    `seller_guard` never rewrites those texts. Georgia stays refused. Nothing auto-sends (`outreach_cleared` false).
+  - **Ingester** reads the scout's second-sprint names (`list_price`, `est_rehab`, `max_seller_offer`, `target_wholesale_fee`,
+    `company`); a listing that says "no wholesalers" becomes human-only, `no_assignment`, double close / direct purchase only.
+  - **Burlington**: its 40 Chapter 123 ratios are in `config/streams/nj_chapter123_ratios.yaml` and `sheriff_sales.extra_counties`
+    makes the sheriff agent read it (tiers and the "[njw-sheriff]" digest follow).
 - **Chat approvals go out through the connectors** (operator 2026-11-17): a YES or a dictated reply in a Claude chat is
   sent at once with the Gmail connector in the agent's own thread (business Gmail), calendar changes with the Calendar
   connector; the cloud desk's `sync_sent` imports it from Sent and closes the waiting reply, so nothing is sent twice.

@@ -388,3 +388,14 @@ def test_digest_module_has_no_person_name_fields():
     """The row type has no defendant / owner field at all."""
     fields = set(sd.DigestRow.__dataclass_fields__)
     assert not {"defendant", "owner", "owner_name", "contact_name"} & fields
+
+
+def test_burlington_has_chapter123_ratios_and_is_an_extra_sheriff_county():
+    import yaml
+    from core.config import settings
+    from agents.scrapers.sheriff_sale_agent import NJ_COUNTY_IDS
+    ratios = yaml.safe_load(open("config/streams/nj_chapter123_ratios.yaml"))["ratios"]
+    burl = {k: v for k, v in ratios.items() if v["county"] == "Burlington"}
+    assert len(burl) == 40 and all(k.startswith("03") for k in burl)
+    assert all(v["lower"] < v["avg"] < v["upper"] for v in burl.values())
+    assert "Burlington" in NJ_COUNTY_IDS and "Burlington" in (settings().get("sheriff_sales") or {}).get("extra_counties", [])

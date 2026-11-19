@@ -240,7 +240,7 @@ def test_the_sms_launchpad_texts_no_buyer_about_a_pennsylvania_deal(live, monkey
     _world(db)
     ld = _our_offer(db)
     _qualifying(monkeypatch)
-    fo.upsert_target(db, kind="flipper", stream="s1", email="buyer@x.example", name="Will Scott", county="Monmouth",
+    fo.upsert_target(db, kind="flipper", stream="s1", email="buyer@x.example", name="Pat Partner", county="Monmouth",
                      phone="(732) 555-0100", data={"state": "NJ"})
     db.commit()
     when = datetime(2026, 11, 19, 10, 0, tzinfo=SAT_ET.tzinfo)
@@ -293,7 +293,7 @@ def test_a_no_assignment_deal_is_not_marketed_to_buyers(live, monkeypatch):
     _world(db)
     ld = _our_offer(db)
     _qualifying(monkeypatch)
-    fo.upsert_target(db, kind="flipper", stream="s1", email="buyer@x.example", name="Will Scott", county="Monmouth",
+    fo.upsert_target(db, kind="flipper", stream="s1", email="buyer@x.example", name="Pat Partner", county="Monmouth",
                      phone="(732) 555-0100", data={"state": "NJ"})
     db.commit()
     when = datetime(2026, 11, 19, 10, 0, tzinfo=SAT_ET.tzinfo)
