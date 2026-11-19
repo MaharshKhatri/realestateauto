@@ -610,7 +610,7 @@ def cmd_cloud(args: argparse.Namespace) -> None:
         except Exception as exc:               # noqa: BLE001 - one line, no message text (it may hold addresses)
             print(_json.dumps({"state": "error", "error": type(exc).__name__}))
             raise SystemExit(1) from None
-        print(_json.dumps({k: v for k, v in r.items() if isinstance(v, (int, float, str, bool))}))
+        print(_json.dumps(cloud_desk.public_line(r)))
         return
     if args.handoff:
         init_db()

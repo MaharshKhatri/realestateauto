@@ -2094,6 +2094,20 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     paths that never exist, before `core.config` loads): `settings.local.yaml` no longer fails six tests locally.
     `test_pii_and_spread_guard.py` fails if a tracked `docs/*.md` or `CLAUDE.md` carries a buyer fee ladder (two exact prices
     on a "locked / default / stretch / tier" line) or a maximum-offer / walk-away / seller-floor figure.
+  - **Revenue sprint, 2026-11-18** (`tests/test_sms_launchpad_1118.py`, `test_lead_seed_1118.py`):
+    - **Launchpad sections**: `scripts/sms_launchpad.py` page = Section 1 (buyers / builders for the deals that have a confirmed
+      walkthrough, else every deal with an offer; `priority` phones first in the order given; the walkthrough day and time in the
+      text; a buyer who agreed not to go around us and was pitched that house gets a check-in instead of the teaser) and Section 2
+      (the listing agents of the houses scouted by hand, `primary_source == "operator"`, availability text with no price, an
+      `agents_window` label). The sealed-note item `{"launchpad": {"priority": [...], "agents_window": "9:15-10:00 AM", "limit"}}`
+      builds it on the desk and mails it to the operator's own inbox as "[njw-launchpad] <date>" (it holds phone numbers; the run log
+      has `launchpad_rows` only). Nothing in it is ever sent by the desk.
+    - **`cloud_desk.public_line`**: `manage.py cloud --run` prints scalar counts plus `item_status` (index / action / ok-or-error
+      code), never a street, name or e-mail.
+    - **Blank-buyer JV agreement**: `build_partner_buyout_agreement` with no buyer prints a fill-in line for the buyer / LLC, so
+      the agreement can be pre-generated for the next partner to say yes (NJ / NY only). `upsert_lead` also takes `sqft`.
+    - `docs/nj_closing_team.md` lists five transactional funders and five HUD NAID brokers as operator-supplied and unverified
+      (no source URL on file; verification starting points only, no deal numbers).
 - **Chat approvals go out through the connectors** (operator 2026-11-17): a YES or a dictated reply in a Claude chat is
   sent at once with the Gmail connector in the agent's own thread (business Gmail), calendar changes with the Calendar
   connector; the cloud desk's `sync_sent` imports it from Sent and closes the waiting reply, so nothing is sent twice.

@@ -126,6 +126,8 @@ def upsert_lead(session: Session, spec: dict[str, Any], *, gis: Any = None, unde
                                          "listing_agent": spec.get("agent_name") or ""})
     if mls:
         raw["mls_number"] = mls
+    if (sf := _num(spec.get("sqft"))) and not prop.sqft and 300 <= sf <= 15000:
+        prop.sqft, prop.sqft_source = int(sf), "listing"
     if (arv := _num(spec.get("arv"))):
         raw["operator_arv"] = arv
     if (rehab := _num(spec.get("est_rehab"))):

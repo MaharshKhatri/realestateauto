@@ -85,6 +85,13 @@ def private_key(desk_key: str) -> X25519PrivateKey:
     return X25519PrivateKey.from_private_bytes(_hkdf(desk_key.encode(), b"handoff x25519"))
 
 
+def public_line(r: dict[str, Any]) -> dict[str, Any]:
+    """What the (public) run log may print: scalars, plus `item_status`, the per-item list of "index:action:ok|err=Class/code"
+    strings (no street, name or e-mail). Everything else (lists of ids, text) stays out."""
+    return {k: v for k, v in r.items() if isinstance(v, (int, float, str, bool))
+            or (k == "item_status" and isinstance(v, list) and all(isinstance(x, str) for x in v))}
+
+
 def public_hex(desk_key: str) -> str:
     return private_key(desk_key).public_key().public_bytes(serialization.Encoding.Raw,
                                                            serialization.PublicFormat.Raw).hex()
@@ -220,7 +227,10 @@ def _send_self_files(user: str, password: str, subject: str, body: str, files: l
     msg["From"], msg["To"], msg["Subject"] = user, user, subject
     msg.set_content(body)
     for f in files:
-        msg.add_attachment(Path(f).read_bytes(), maintype="application", subtype="pdf", filename=Path(f).name)
+        if Path(f).suffix.lower() == ".html":
+            msg.add_attachment(Path(f).read_bytes(), maintype="text", subtype="html", filename=Path(f).name)
+        else:
+            msg.add_attachment(Path(f).read_bytes(), maintype="application", subtype="pdf", filename=Path(f).name)
     with _smtp(smtp_factory) as smtp:
         smtp.login(user, clean_app_password(password))
         smtp.send_message(msg)
@@ -749,7 +759,7 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
     done, errors, facts, firmed, priced, fallbacks = 0, [], 0, 0, 0, 0
     dead_marked, quiet_checkbacks, tabled_marked, purged_n = 0, 0, 0, 0
     why: list[str] = []
-    upserted = created_n = 0
+    upserted = created_n = launchpad_rows = 0
     original = list(items)
     status: dict[int, str] = {}
 
@@ -1118,6 +1128,31 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
         except Exception as exc:                   # noqa: BLE001 - reported by name only
             _fail(item, exc)
         items = [i for i in items if i is not item]
+    for item in [i for i in items if isinstance(i, dict) and isinstance(i.get("launchpad"), dict)]:
+        # {"launchpad": {"priority": ["(609) 462-9031", ...], "agents_window": "9:15-10:00 AM"}} (2026-11-18): the one-click
+        # first-touch text page built on THIS database (the live one) and mailed to the operator's own inbox as
+        # "[njw-launchpad] <date>" (it holds phone numbers; the run log gets counts only). After every item above, so the
+        # leads and buyers this note just saved are on it.
+        try:
+            import os as _os
+            import tempfile
+            from scripts import sms_launchpad as _sl
+            lp = dict(item["launchpad"])
+            with session_scope() as s:
+                rows = _sl.build_rows(s, now, int(lp.get("limit") or 80), priority=[str(p) for p in lp.get("priority") or []],
+                                      agents_window=str(lp.get("agents_window") or ""))
+            path = Path(tempfile.mkdtemp(prefix="launchpad-")) / "sms_launchpad.html"
+            path.write_text(_sl.render(rows, (now or datetime.now()).replace(tzinfo=None), str(lp.get("agents_window") or "")),
+                            encoding="utf-8")
+            user, pw = _os.environ.get("SMTP_USER", "").strip(), _os.environ.get("SMTP_APP_PASSWORD", "")
+            _send_self_files(user, pw, f"[njw-launchpad] {(now or datetime.now()):%Y-%m-%d}",
+                             "Open the attached page in a browser: one click per text (Copy Text, then Open Google Voice).",
+                             [path], smtp_factory)
+            launchpad_rows = len(rows)
+            done += 1
+        except Exception as exc:                   # noqa: BLE001 - reported by class + reason code only
+            _fail(item, exc)
+        items = [i for i in items if i is not item]
     codes = [i for i in items if isinstance(i, dict) and i.get("code")]
     if codes:
         # Call-block results ("A07 vm", "A04 340"): resolved on that day's frozen call sheet.
@@ -1338,6 +1373,8 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
         out["desk_fallback_why"] = ",".join(why)          # short codes only (the public log names no house)
     if upserted:
         out["leads_upserted"], out["leads_created"] = upserted, created_n
+    if launchpad_rows:
+        out["launchpad_rows"] = launchpad_rows
     if errors:
         out["note_errors"] = ",".join(errors)
     skip = {"street", "lead", "not_before", "_i"}

@@ -88,3 +88,9 @@ def test_the_note_runner_logs_every_item_by_index_and_action_without_a_street(li
     assert st[3].startswith("3:human_only:err=") and "no_lead_match" in st[3]
     text = " ".join(st).lower()
     assert "nowhere" not in text and "white oak" not in text and "missing" not in text and "@" not in text
+
+
+def test_the_public_run_line_carries_the_per_item_status_and_nothing_else_listy():
+    line = cd.public_line({"note_done": 2, "item_status": ["0:upsert_lead:ok", "1:notes:err=ApprovalError/no_lead_match"],
+                           "ids": [1, 2, 3], "text": "x", "nested": {"a": 1}})
+    assert line == {"note_done": 2, "text": "x", "item_status": ["0:upsert_lead:ok", "1:notes:err=ApprovalError/no_lead_match"]}

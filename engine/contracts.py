@@ -886,7 +886,8 @@ def build_partner_buyout_agreement(property_address: str, county: str, state: st
         raise ValueError("all-in buyer price must equal the seller contract price plus the buyout fee")
     today = today or date.today()
     me = principal_name()
-    funder = (partner_entity or partner_name).strip()
+    # an empty buyer leaves a blank to fill in by hand (a pre-generated agreement for the next buyer to say yes)
+    funder = (partner_entity or partner_name or "").strip() or "______________________________ (buyer name / LLC)"
     fee, contract, all_in = money(buyout_fee), money(seller_contract_price), money(all_in_buyer_price)
     review = ("the New Jersey three-business-day attorney review" if st == "NJ" else
               "the pre-contract physical inspection and the Buyer's attorney's review of the formal contract of sale")
@@ -939,7 +940,7 @@ def generate_partner_buyout_agreement_pdf(property_address: str, county: str, st
                                          seller_contract_price, buyout_fee, all_in_buyer_price, keep_tenant)
     folder = out_dir or (Path(__file__).resolve().parents[1] / "deals" / "partners")
     folder.mkdir(parents=True, exist_ok=True)
-    slug = re.sub(r"[^A-Za-z0-9]+", "-", f"{property_address}-{partner_entity or partner_name}").strip("-")[:90]
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", f"{property_address}-{partner_entity or partner_name or 'new-buyer'}").strip("-")[:90]
     path = folder / f"jv-buyout-{slug}.pdf"
     to_pdf(doc, path)
     return path

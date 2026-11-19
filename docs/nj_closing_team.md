@@ -37,3 +37,40 @@ operator's note, not an endorsement. Nothing here is legal advice.
 
 The 3-business-day attorney-review clock runs from delivery of the fully signed contract to both parties; the buyer's
 attorney (not the desk) decides whether to approve or disapprove it.
+
+## Transactional funders (same-day double closes; operator-supplied 2026-11-18, not verified)
+
+No source URL is on file for any of these: the operator gave the names and contact details, and a web check on 2026-11-18
+could not confirm a firm's own page for them, so none is quoted as an endorsement or has a fee, state coverage or lending
+term listed here. Before first use: find the firm's own page, ask in writing which New Jersey counties and which loan
+amounts it funds, the fee for a same-day funding of leg A, whether it needs its own title agent or closing attorney, and
+that the second closing's title policy and the realty transfer fee on leg B are priced in (the desk's `compare_structures`
+net check charges both). Check the company on the NJ Department of Banking and Insurance license lookup if it lends in
+its own name.
+
+| Firm | Phone | E-mail | Source URL on file |
+|---|---|---|---|
+| DoubleClose.com | (866) 901-4046 | kelsey@doubleclose.com | none yet |
+| Roth Capital | (980) 600-3839 | | none yet |
+| Axelrad Capital | (832) 925-4751 | loans@axelradcapital.com | none yet |
+| Oakstone Lending | | funding@oakstonelending.com | none yet |
+| Worldwide Properties | (240) 232-5884 | | none yet |
+
+## HUD (HUDHomeStore) NAID-registered listing brokers, New Jersey (operator-supplied 2026-11-18, not verified)
+
+A HUD home is bid only through a broker registered with HUD for the bidding system (an "NAID" number); an investor cannot
+bid on their own. These five were supplied by the operator with their NAID numbers; none has been checked, and the desk
+holds no phone or e-mail for them. Before a bid: confirm the broker and NAID number on HUDHomeStore's own broker page,
+that the number is active, and the property's current bid period and owner-occupant priority window (the first days of a
+listing are owner-occupant only, so an investor bid waits for the open period). The desk never bids for anyone.
+
+| Broker | NAID number (as supplied) |
+|---|---|
+| Carla Elfeld | DMNDRL4183 |
+| John Tyler McLain | RLBRKR9515 |
+| Jeffrey Kist | EXPRLT9434 |
+| Evduza Ramaj | not supplied |
+| Ronnie Glomb | not supplied |
+
+Verification starting points (official, not firm-specific): https://www.hudhomestore.gov (broker and bid-period rules) and
+https://www.hud.gov/sites/documents/realestatefaq.pdf (HUD's real-estate-owned FAQ).
