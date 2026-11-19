@@ -165,6 +165,33 @@ def unlock(session: Session, lead_id: int | None = None, email: str | None = Non
 DEAD_STAGES = {"DEAD", "DO_NOT_CONTACT"}
 
 
+def status_check(session: Session | None, lead_id: int | None) -> dict[str, Any] | None:
+    """A listing the operator flagged as unconfirmed (operator 2026-11-18: 1708 Heck Ave "Pending" since 11/14,
+    139 Aycrigg Ave "removed" 11/4): {"status", "since", "source"} or None. While flagged the desk pitches it to no partner
+    (memo, teaser, sweep), sends no cold e-mail about it and spends no live re-value on it; answers to an agent who
+    wrote back still go. Cleared with a note's `{"status_check": false}` once the listing is confirmed live."""
+    if session is None or lead_id is None:
+        return None
+    return (_state(session).get("status_checks") or {}).get(str(int(lead_id)))
+
+
+def set_status_check(session: Session, lead_id: int, status: str, since: str | None = None,
+                     source: str = "operator") -> None:
+    data = _state(session)
+    rows = dict(data.get("status_checks") or {})
+    rows[str(int(lead_id))] = {"status": str(status)[:24], "since": since, "source": source[:40]}
+    data["status_checks"] = rows
+    _save(session, data)
+
+
+def clear_status_check(session: Session, lead_id: int) -> None:
+    data = _state(session)
+    rows = dict(data.get("status_checks") or {})
+    if rows.pop(str(int(lead_id)), None) is not None:
+        data["status_checks"] = rows
+        _save(session, data)
+
+
 def locked_fee(session: Session | None, lead_id: int | None, email: str | None = None) -> float | None:
     """The buyout fee for this deal: the one already quoted to this partner (`partner_fees.locked`), else the deal's
     default for new partners (`partner_fees.default`, 2026-11-18: $20,000 on 1102 4th Ave once the contract arrived),

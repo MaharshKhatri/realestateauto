@@ -573,6 +573,9 @@ def trickle(session: Any, *, limit: int = 25, budget_seconds: float = 90, daily_
         status = str(getattr(lst, "status", "") or "").lower()
         if listing_off_market(lead.property) or any(w in status for w in ("pending", "contingent", "under contract")):
             continue                                  # 2026-11-18: no live re-value on a house that is off the table
+        from engine import deal_locks as _dl
+        if _dl.status_check(session, lead.id):
+            continue                                  # flagged pending / removed by the operator until confirmed
         dom = int(getattr(lst, "days_on_market", 0) or 0)
         todo.append((0 if condition(session, lead) == "fixer" else 1, -dom, lead))
     todo.sort(key=lambda x: (x[0], x[1], -(x[2].priority_rank_score or 0)))

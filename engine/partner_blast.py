@@ -89,6 +89,12 @@ def blocked(session: Session, county: str, now: datetime, recent_days: float, ke
                     domains.add(_domain(c.email))
     emails |= {(e or "").lower() for (e,) in session.execute(select(FirmReply.from_email).where(
         FirmReply.status == "new", FirmReply.from_email.is_not(None)))}
+    # a buyer or agent who passed (flag, LOST, or a reply that says so) never hears from a blast again (2026-11-18)
+    from engine import firm_outbox as _fo
+    emails |= {(t.email or "").lower() for t in session.scalars(select(FirmTarget).where(
+        FirmTarget.email.is_not(None), FirmTarget.data_json.is_not(None))) if _fo.passed(session, t, flags_only=True)}
+    emails |= {(e or "").lower() for e, body in session.execute(select(FirmReply.from_email, FirmReply.body_text).where(
+        FirmReply.from_email.is_not(None), FirmReply.body_text.is_not(None))) if _fo._NOT.search((body or "")[:600])}
     # already in a conversation with us (they replied, said yes, are on a trial / paying): never a cold note
     emails |= {(e or "").lower() for (e,) in session.execute(select(FirmTarget.email).where(
         FirmTarget.email.is_not(None), FirmTarget.stage.notin_(("NEW", "CONTACTED"))))}
@@ -500,7 +506,8 @@ def auto_spec(lead: Any, stage: str) -> dict[str, Any] | None:
         from engine import firm_outbox as fo
         e = deal_economics(lead)
         s = object_session(lead)
-        if not qualifies(e) or (s is not None and (dl.tabled(s, lead.id) or fo._stepped_back(s, lead, e["basis"]))):
+        if not qualifies(e) or (s is not None and (dl.tabled(s, lead.id) or dl.status_check(s, lead.id)
+                                                   or fo._stepped_back(s, lead, e["basis"]))):
             return None
     product = PRODUCT.get(int(p.dwellings or 1), "multi-family")
     where = {"accepted": "with the seller's yes on price", "close": "where the seller is close on price",

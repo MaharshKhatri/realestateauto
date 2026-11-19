@@ -859,6 +859,12 @@ def deliver(packet: AgentPacket, *, session: Session, now: datetime | None = Non
             zone = cold_hold(lead_row.property) if lead_row is not None else None
             if zone:                               # operator 2026-11-15: no cold e-mail into Philadelphia city
                 raise RuntimeError(f"blocked: {zone}")
+        if packet.lead_id:
+            from engine import deal_locks as _dl
+            flagged = _dl.status_check(session, packet.lead_id)
+            if flagged:                            # operator 2026-11-18: a listing flagged pending / removed gets no cold mail
+                raise RuntimeError(f"blocked: listing flagged {flagged['status']} since {flagged.get('since') or '?'}; "
+                                   "confirm it is live first")
         risky = cold_guard.risky_address(packet.agent_email)
         if risky:                                  # 2026-11-18 deliverability shield (cold only)
             raise RuntimeError(f"blocked: {packet.agent_email}: {risky}")

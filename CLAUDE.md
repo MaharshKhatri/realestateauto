@@ -2008,6 +2008,19 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   clientservices@foxroach.com at 4:26 PM). A bounce DSN is recorded by the next desk run's inbox check
   (`agent_outreach.record_bounce` -> swarm_state `bounced_emails`; `firm_outbox.stop_reason` and `deliver` refuse it), so a
   dead address needs no sealed note.
+- **Passed partners, dead addresses and unconfirmed listings, 2026-11-18** (`tests/test_passed_and_status_1118.py`):
+  - **A pass is final** (`firm_outbox.passed`): a firm_target `data_json` flag (`passed`, `passed_<house>`, `disposition` =
+    pass), stage LOST, or one of the partner's own stored replies that reads as a pass ("I am going to pass", "I'll pass,
+    thanks"; "I'll pass this along" is NOT one: the pass wording needs a stop after it). `stop_reason` blocks every outbox
+    row and `enqueue` for them (the operator's own `reply:` answers are only stopped by a flag or LOST, never by a pass the
+    desk read from text), `queue_memo` / `dispatch_corridor_memos` skip them (corridor dispatch also skips a
+    `human_thread` target the operator handles by hand), and `partner_blast.blocked` keeps them out of every blast.
+    (2026-11-18 7:34 PM: a corridor memo went to Josh Starner 32 minutes after his pass; his `passed_1102` flag had been
+    stored but nothing read it.) A note's firm_target `data: {"passed_1102": ""}` clears a flag.
+  - **Dead address** (`{"dead_email": [..]}` note item, or the DSN read by the next inbox check): `record_bounce`, and its
+    queued rows are skipped. **Unconfirmed listing** (`{"status_check": {"status": "pending", "since": "2026-11-14"}}`,
+    `false` clears; `deal_locks.status_check`): no partner memo / teaser / sweep, no cold e-mail (`deliver`), no live
+    re-value (`offer_math.trickle`) until the operator confirms it is live; answers to an agent who wrote back still go.
 - **Chat approvals go out through the connectors** (operator 2026-11-17): a YES or a dictated reply in a Claude chat is
   sent at once with the Gmail connector in the agent's own thread (business Gmail), calendar changes with the Calendar
   connector; the cloud desk's `sync_sent` imports it from Sent and closes the waiting reply, so nothing is sent twice.

@@ -880,7 +880,7 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
             errors.append(type(exc).__name__)
         items = [i for i in items if i is not item]
     for item in [i for i in items if isinstance(i, dict) and (i.get("release_held") or i.get("purge_outbox")
-                                                                or i.get("manual_sent"))]:
+                                                                or i.get("manual_sent") or i.get("dead_email"))]:
         # Prompt 4 (2026-11-18):
         # {"release_held": <id>}: the operator's one-click release of a held JV agreement (firm_outbox.release_held);
         # {"purge_outbox": ["106 Rockland", "$1,210,000"]}: every unsent outbox row whose subject / body has any of the
@@ -895,6 +895,14 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
             with session_scope() as s:
                 if item.get("release_held"):
                     fo.release_held(s, int(item["release_held"]))
+                for dead in ([item["dead_email"]] if isinstance(item.get("dead_email"), str) else
+                             list(item.get("dead_email") or [])):
+                    # {"dead_email": ["a@b.com"]}: a bounced / dead address (550 5.1.1) kept off every list for good
+                    from engine import agent_outreach as _ao
+                    _ao.record_bounce(s, str(dead))
+                    for q in s.scalars(_select(FirmOutbox).where(FirmOutbox.to_email == fo.norm_email(str(dead)),
+                                                                 FirmOutbox.status.in_(("queued", "held")))):
+                        q.status, q.reason, q.attachments_json = "skipped", "dead address", []
                 if item.get("purge_outbox"):
                     words = [str(w) for w in item["purge_outbox"] if str(w).strip()]
                     for ob in s.scalars(_select(FirmOutbox).where(FirmOutbox.status.in_(("queued", "held")), _or(
@@ -1203,6 +1211,15 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
                         pf = {**pf, "stretch": tiers["stretch"]["fee"]}
                     dl.set_partner_fees(s, lead.id, default=pf.get("default"), locked=locked,
                                         stretch=pf.get("stretch"))
+                if "status_check" in item:
+                    # {"status_check": {"status": "pending", "since": "2026-11-14"}} flags a listing the operator saw go
+                    # pending / removed (no partner pitch, cold mail or live re-value until confirmed); false clears it
+                    from engine import deal_locks as dl
+                    sc = item["status_check"]
+                    if isinstance(sc, dict) and sc.get("status"):
+                        dl.set_status_check(s, lead.id, str(sc["status"]), sc.get("since"), str(sc.get("source") or "operator"))
+                    else:
+                        dl.clear_status_check(s, lead.id)
                 if item.get("locked_fee"):
                     # {"locked_fee": 10000} (Prompt 4 item 4.2): the buyout fee already quoted to a partner stays fixed
                     from engine import deal_locks as dl

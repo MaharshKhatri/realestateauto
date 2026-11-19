@@ -92,8 +92,33 @@ def upsert_target(session: Session, *, kind: str, stream: str, email: str | None
     return row
 
 
-def stop_reason(session: Session, email: str, target: FirmTarget | None = None) -> str | None:
-    """Why nothing may go to this address (None = it may)."""
+def passed(session: Session | None, t: FirmTarget | None, *, flags_only: bool = False) -> str | None:
+    """Why this partner / buyer has passed (None = they haven't), so no blast, memo or note goes to them again
+    (operator 2026-11-18: Josh Starner got an automatic 1102 4th Ave memo at 7:34 PM, 32 minutes after "I have already
+    been in it. I am going to pass."). A disposition flag in `data_json` (`passed`, `passed_<house>`, or
+    `disposition` = pass / passed), the target stage LOST, or, unless `flags_only`, one of their own stored replies that
+    reads as a pass. A note's firm_target data `{"passed": 0}` clears the flag."""
+    if t is None:
+        return None
+    d = t.data_json or {}
+    for k, v in d.items():
+        if v and (k == "passed" or k.startswith("passed_")):
+            return f"passed ({k})"
+    if str(d.get("disposition") or "").lower() in ("pass", "passed"):
+        return "passed (disposition)"
+    if flags_only or session is None or not t.id or d.get("passed") == 0:
+        return None
+    for body in session.scalars(select(FirmReply.body_text).where(FirmReply.target_id == t.id,
+                                                                   FirmReply.body_text.is_not(None))
+                                .order_by(FirmReply.id.desc()).limit(5)):
+        if _NOT.search((body or "")[:600]):
+            return "their reply says they pass"
+    return None
+
+
+def stop_reason(session: Session, email: str, target: FirmTarget | None = None, *, human: bool = False) -> str | None:
+    """Why nothing may go to this address (None = it may). `human`: the operator's own answer in a thread: only the
+    flagged passes and closed stages stop it, never a pass the desk merely read out of a reply."""
     from engine import agent_outreach as ao
     e = norm_email(email)
     if not e:
@@ -103,6 +128,9 @@ def stop_reason(session: Session, email: str, target: FirmTarget | None = None) 
     t = target or session.scalar(select(FirmTarget).where(FirmTarget.email == e))
     if t is not None and t.stage in CLOSED:
         return f"target {t.stage.lower()}"
+    why_passed = passed(session, t, flags_only=human)
+    if why_passed:
+        return why_passed
     if session.scalar(select(Contact.id).where(func.lower(Contact.email) == e, Contact.dnc_status == "dnc").limit(1)):
         return "on a stop list"
     from engine.gmail_autopilot import credentials
@@ -470,6 +498,8 @@ def warm_deals(session: Session, target: FirmTarget, limit: int = 3, now: dateti
             continue
         if _closed_deal(session, lead):
             continue                                  # a no, a polite close or a hard pass: never pitched again
+        if dl.status_check(session, lead.id):
+            continue                                  # listing flagged pending / removed: not pitched until confirmed
         if state and property_state(p) != state:
             continue                                  # an NY partner hears about NY houses, an NJ partner about NJ
         buyer = dl.direct_buyer(session, lead.id)
@@ -517,6 +547,8 @@ def queue_memo(session: Session, t: FirmTarget, message_id: str, to: str, subjec
     memo by itself, unless `force` (a watched house just got its price: `notify_priced`)."""
     if (t.data_json or {}).get("memo_sent") and not force:
         return False
+    if passed(session, t):
+        return False                        # they passed: no memo, however it was triggered
     memo = waterfall_memo(session, t, now=_now(now), lead_ids=lead_ids)
     if not memo:
         return False
@@ -618,7 +650,7 @@ def enqueue(session: Session, ob: Outbound, now: datetime | None = None) -> Firm
             ob.sample_attachments = [sample_path(a) if sample_path(a).exists() else Path(a) for a in ob.attachments]
         ob.attachments = []
     target = session.get(FirmTarget, ob.target_id) if ob.target_id else None
-    why = stop_reason(session, ob.to, target)
+    why = stop_reason(session, ob.to, target, human=bool(ob.human))
     if why is None and ob.commercial and ob.kind in COLD_PITCH_KINDS and ob.stream in frozen():
         why = "stream frozen: no cold pitches (research_firm.frozen_streams)"
     if why is None and ob.kind == "pitch" and target is not None:
@@ -1099,7 +1131,7 @@ def send_due(session_factory: Any = None, *, now: datetime | None = None, smtp_f
             if row is None:
                 break
             target = s.get(FirmTarget, row.target_id) if row.target_id else None
-            why = stop_reason(s, row.to_email, target)
+            why = stop_reason(s, row.to_email, target, human=row.key.startswith("reply:"))
             if why is None and row.kind in COLD_KINDS and target is not None and \
                     target.stage not in ("NEW", "CONTACTED"):
                 why = f"target {target.stage.lower()}"
@@ -1202,7 +1234,9 @@ _OPT_OUT = re.compile(r"\b(no more|unsubscribe|remove me|take me off|stop (e-?ma
 _NOT = re.compile(r"\b(not interested|no thanks|no thank you|we'?re (all )?set|not at this time|not right now|"
                   r"pass on this|we('ll| will) pass|not for us|no need|"
                   # "I have already been in it. I am going to pass." (2026-11-18, Josh Starner)
-                  r"(?:i|we)(?:'m| am|'re| are)? (?:going to|gonna) pass|i(?:'ll| will) pass|i'?m passing|i pass)\b", re.I)
+                  r"(?:i|we)(?:'m| am|'re| are)? (?:going to|gonna) pass(?=\s*(?:[.,!;]|$|on\b|thanks?\b|thank\b))|"
+                  r"i(?:'ll| will) pass(?=\s*(?:[.,!;]|$|on\b|thanks?\b|thank\b))|i'?m passing(?=\s*(?:[.,!;]|$|on\b))|"
+                  r"i pass(?=\s*(?:[.,!;]|$|on\b)))", re.I)
 _YES = re.compile(r"(^\s*(yes|yep|yeah|sure|absolutely|definitely|ok|okay|please)\b|"
                   r"\b(i'?m|we'?re|we are|i am) interested\b|\bplease send\b|\bsend (it |that |them |this )?over\b|"
                   r"\bgo ahead\b|\bwould (love|like) (to see|it|that|a copy)\b|\bplease do\b|\bshare it\b|"
@@ -1503,6 +1537,8 @@ def dispatch_corridor_memos(session: Session, now: datetime | None = None, limit
     for t in session.scalars(select(FirmTarget).where(FirmTarget.stage.notin_(("OPTED_OUT", "LOST")))):
         if queued >= limit or not nda_signed(t):
             continue
+        if passed(session, t) or (t.data_json or {}).get("human_thread"):
+            continue                        # passed, or the operator handles this thread by hand
         lanes = {corridor(c) for c in _target_counties(session, t)} - {None}
         pitched = {ld.id for ld in _pitched_leads(session, t)} if (t.data_json or {}).get("pitched_leads") or \
             session.scalar(select(FirmOutbox.id).where(FirmOutbox.target_id == t.id, FirmOutbox.key.like("memo:%"))
