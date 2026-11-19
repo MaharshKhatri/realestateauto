@@ -2048,6 +2048,11 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   (`firm_outbox.stop_reason`). `contracts.principal_name` signs with the fuller of the operator's name and company ("Maharsh" /
   "Maharsh Khatri" -> "Maharsh Khatri"): the LOIs and JV agreement had printed just "Maharsh". The 1102 JV agreement is
   tested exact and complete at $485,900 / $10,000, $495,900 / $20,000 and $500,900 / $25,000.
+- **Public repository, no negotiating numbers** (2026-11-18): files under `docs/` and `config/` are public; they carry listing facts
+  and business contacts only, never our ARV, rehab, maximum offer, fee or any seller-side ceiling (those live in the desk
+  database and the operator's chat). `docs/hot_acquisition_queue_1118.md` follows that. The desk cannot create a lead from a
+  note (`ApprovalError`: no lead matched the street, `[njw-brief]` never arrives); leads come from the listing harvest and the
+  parcel lookup. `builder_deal` tolerates partial economics (CI failure on 3054b7d: a test's stub had no `arv`).
 - **Chat approvals go out through the connectors** (operator 2026-11-17): a YES or a dictated reply in a Claude chat is
   sent at once with the Gmail connector in the agent's own thread (business Gmail), calendar changes with the Calendar
   connector; the cloud desk's `sync_sent` imports it from Sent and closes the waiting reply, so nothing is sent twice.

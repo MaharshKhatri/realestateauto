@@ -456,8 +456,8 @@ def builder_deal(lead: Any) -> bool:
     if not e:
         return False
     c = auto_cfg()
-    return float(e["arv"]) >= float(c.get("builder_min_arv", 600_000)) or \
-        float(e["rehab"]) >= float(c.get("builder_min_rehab", 120_000))
+    return float(e.get("arv") or 0) >= float(c.get("builder_min_arv", 600_000)) or \
+        float(e.get("rehab") or 0) >= float(c.get("builder_min_rehab", 120_000))
 
 
 def buyer_tiers(lead: Any, partner_email: str | None = None) -> dict[str, Any] | None:
