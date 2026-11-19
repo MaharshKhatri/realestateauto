@@ -174,7 +174,7 @@ def test_the_texas_equitable_interest_line_survives_the_seller_guard_while_other
     from engine.state_rules import TX_EQUITABLE_LINE
     text = (f"I may assign the contract to another investor. {TX_EQUITABLE_LINE} The assignment rider is short.")
     out = hc.seller_guard(text)
-    assert TX_EQUITABLE_LINE in out and "may assign this contract or resell that interest" in out
+    assert TX_EQUITABLE_LINE in out and "intends to assign this contract or resell that interest" in out
     assert "assignment rider" not in out and "I may assign the contract" not in out
     line = cs.contract_terms_line("TX")
     assert hc.seller_guard(line) == line                                    # the whole terms sentence, disclosure included

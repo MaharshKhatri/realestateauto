@@ -129,6 +129,9 @@ DEAL_KEYS = {"address", "city", "state", "zip", "county", "ask", "mls_number", "
 BUYER_KEYS = {"company", "name", "org", "email", "phone", "state", "county", "counties", "kind", "price_band", "source_url", "notes"}
 DEAL_HINT_KEYS = {"address", "ask", "arv", "rehab", "mls_number", "max_offer", "list_price"}
 BUYER_KINDS = ("flipper", "investor_agent", "investor_friendly_broker")
+# active cash buyers the scout labels by business type: filed as flippers (2026-11-19, operator). buy_and_hold and landlord
+# stay separate (they are not rehab buyers) and are still rejected as a kind.
+KIND_MAP = {"we_buy_houses": "flipper", "builder": "flipper", "spec_builder": "flipper"}
 # A risk flag blocks contact when any of these words is inside it ("do_not_contact_seller", "hard_pass_owner", ...), whether
 # the scout wrote underscores, spaces or nothing at all ("donotcall").
 BLOCKING_FLAG_WORDS = ("do_not_contact", "do_not_call", "hard_pass", "no_contact")
@@ -718,6 +721,7 @@ def check_buyer(raw: Raw, n: int, known: Known, dns_check: DnsCheck | None) -> R
     if not name:
         r.append("missing required key: name")
     kind = re.sub(r"[\s-]+", "_", _s(b.get("kind")).lower()) or "flipper"
+    kind = KIND_MAP.get(kind, kind)
     if kind not in BUYER_KINDS:
         r.append(f"kind is not a buyer kind ({', '.join(BUYER_KINDS)})")
     raw_state = _s(b.get("state"))

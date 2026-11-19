@@ -603,3 +603,14 @@ def test_sprint_two_field_names_are_read_and_a_no_wholesalers_listing_is_double_
     assert spec["no_assignment"] is True and spec["human_only"] is True and "double_close_only" in spec["risk_flags"]
     assert spec["est_rehab"] and spec["list_price"]
     assert out.results[0].ok                                         # the buyer's "company" became its org
+
+
+def test_we_buy_houses_builder_and_spec_builder_are_filed_as_flippers_but_landlords_are_not():
+    out = run_items(buyers=[buyer(kind="we_buy_houses", email="a@bizexample.com", org="A LLC"),
+                            buyer(kind="spec_builder", email="b@bizexample.com", org="B LLC", name="Bee Example"),
+                            buyer(kind="builder", email="c@bizexample.com", org="C LLC", name="Cee Example"),
+                            buyer(kind="landlord", email="d@bizexample.com", org="D LLC", name="Dee Example"),
+                            buyer(kind="buy_and_hold", email="e@bizexample.com", org="E LLC", name="Eee Example")])
+    ok = [r.ok for r in out.results]
+    assert ok == [True, True, True, False, False]
+    assert all(i["firm_target"]["kind"] == "flipper" for i in out.items)

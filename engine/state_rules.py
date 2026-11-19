@@ -45,7 +45,7 @@ STATUTORY_STATES = ("OH", "TX")
 # Occupations Code asks for the nature of the interest in writing), so this is the operator's plain-English statement; the
 # verbatim statute text travels beside it in the separate tx_disclosure document (2026-11-19, statutory_disclosures.yaml).
 TX_EQUITABLE_LINE = ("Texas disclosure: Buyer holds only an equitable interest under this contract and does not own the "
-                     "property; Buyer may assign this contract or resell that interest, and Buyer is not acting as the "
+                     "property; Buyer intends to assign this contract or resell that interest, and Buyer is not acting as the "
                      "Seller's broker or agent.")
 
 
