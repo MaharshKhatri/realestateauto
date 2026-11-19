@@ -165,6 +165,25 @@ def unlock(session: Session, lead_id: int | None = None, email: str | None = Non
 DEAD_STAGES = {"DEAD", "DO_NOT_CONTACT"}
 
 
+def walkthrough(session: Session | None, lead_id: int | None) -> dict[str, Any] | None:
+    """A confirmed walkthrough kept on the deal (operator 2026-11-18, 1102 4th Ave: Thursday 2:00 PM with Stacy Stefani,
+    confirmed by her at 4:22 PM): {"when", "with", "confirmed", "source"}. Shown in `[njw-brief]` and the hold alert;
+    nothing automatic ever reschedules, cancels or re-asks it (a human-only deal sends nothing by itself)."""
+    if session is None or lead_id is None:
+        return None
+    return (_state(session).get("walkthroughs") or {}).get(str(int(lead_id)))
+
+
+def set_walkthrough(session: Session, lead_id: int, when: str, with_name: str, confirmed: str | None = None,
+                    source: str = "operator") -> None:
+    data = _state(session)
+    rows = dict(data.get("walkthroughs") or {})
+    rows[str(int(lead_id))] = {"when": str(when)[:32], "with": str(with_name)[:80], "confirmed": confirmed,
+                               "source": source[:40]}
+    data["walkthroughs"] = rows
+    _save(session, data)
+
+
 def status_check(session: Session | None, lead_id: int | None) -> dict[str, Any] | None:
     """A listing the operator flagged as unconfirmed (operator 2026-11-18: 1708 Heck Ave "Pending" since 11/14,
     139 Aycrigg Ave "removed" 11/4): {"status", "since", "source"} or None. While flagged the desk pitches it to no partner

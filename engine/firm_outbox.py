@@ -92,33 +92,78 @@ def upsert_target(session: Session, *, kind: str, stream: str, email: str | None
     return row
 
 
-def passed(session: Session | None, t: FirmTarget | None, *, flags_only: bool = False) -> str | None:
-    """Why this partner / buyer has passed (None = they haven't), so no blast, memo or note goes to them again
-    (operator 2026-11-18: Josh Starner got an automatic 1102 4th Ave memo at 7:34 PM, 32 minutes after "I have already
-    been in it. I am going to pass."). A disposition flag in `data_json` (`passed`, `passed_<house>`, or
-    `disposition` = pass / passed), the target stage LOST, or, unless `flags_only`, one of their own stored replies that
-    reads as a pass. A note's firm_target data `{"passed": 0}` clears the flag."""
+def _street_token(prop: Any) -> str:
+    return ((getattr(prop, "street_address", "") or "").lower().split() or [""])[0]
+
+
+def pitched_lead_ids(session: Session, t: FirmTarget, before: datetime | None = None) -> set[int]:
+    """The houses this partner was told about: `data_json.pitched_leads` (every memo records its houses),
+    `pitched_<street number / name>` flags a note set for a hand-sent pitch (operator 2026-11-18: `pitched_1102`), and the
+    lead-scoped memo rows we sent (`memo:<message>:<ids>`, only those sent before `before` when given)."""
+    from db.models import Lead, Property
+    d = t.data_json or {}
+    ids = {int(x) for x in d.get("pitched_leads") or [] if str(x).isdigit()}
+    for k, v in d.items():
+        if v and k.startswith("pitched_") and k != "pitched_leads":
+            token = k[len("pitched_"):].replace("_", " ")
+            ids |= set(session.scalars(select(Lead.id).join(Property, Property.id == Lead.property_id).where(
+                func.lower(Property.street_address).like(f"{token.lower()}%"))))
+    q = select(FirmOutbox.key, FirmOutbox.sent_at).where(FirmOutbox.target_id == t.id, FirmOutbox.status == "sent",
+                                                         FirmOutbox.key.like("memo:%"))
+    for key, sent_at in session.execute(q):
+        if before is not None and sent_at is not None and sent_at > before:
+            continue
+        tail = key.rsplit(":", 1)[-1]
+        ids |= {int(x) for x in tail.split("-") if x.isdigit() and len(x) < 8}
+    return ids
+
+
+def _text_pass_leads(session: Session, t: FirmTarget) -> set[int]:
+    """The houses a partner's own reply passed on: those pitched to them before their earliest reply that reads as a pass
+    ("I have already been in it. I am going to pass." answers the pitch it came after, not every house we ever send)."""
+    cut = None
+    for body, at in session.execute(select(FirmReply.body_text, FirmReply.created_at).where(
+            FirmReply.target_id == t.id, FirmReply.body_text.is_not(None)).order_by(FirmReply.id).limit(8)):
+        if _NOT.search((body or "")[:600]):
+            cut = at if cut is None or at < cut else cut
+    return pitched_lead_ids(session, t, before=cut) if cut is not None else set()
+
+
+def passed(session: Session | None, t: FirmTarget | None, lead_id: int | None = None, *,
+           flags_only: bool = False) -> str | None:
+    """Why this partner / buyer won't hear about this deal (None = they will). Per deal (operator 2026-11-18: Josh Starner
+    passing on 1102 4th Ave must not erase him for the next house; he got an automatic 1102 memo 32 minutes after his
+    pass): `data_json.passed_leads` {lead id: date}, a `passed_<street number>` flag (`passed_1102`), or, unless
+    `flags_only`, a reply of theirs that reads as a pass, for the houses pitched to them before it. Blanket (every deal,
+    `lead_id` None or not): `data_json.passed` truthy or `disposition` pass. A note's firm_target data
+    `{"passed_1102": ""}` / `{"passed": 0}` clears a flag."""
     if t is None:
         return None
     d = t.data_json or {}
-    for k, v in d.items():
-        if v and (k == "passed" or k.startswith("passed_")):
-            return f"passed ({k})"
-    if str(d.get("disposition") or "").lower() in ("pass", "passed"):
-        return "passed (disposition)"
-    if flags_only or session is None or not t.id or d.get("passed") == 0:
+    if d.get("passed") or str(d.get("disposition") or "").lower() in ("pass", "passed"):
+        return "passed on everything"
+    if lead_id is None:
         return None
-    for body in session.scalars(select(FirmReply.body_text).where(FirmReply.target_id == t.id,
-                                                                   FirmReply.body_text.is_not(None))
-                                .order_by(FirmReply.id.desc()).limit(5)):
-        if _NOT.search((body or "")[:600]):
-            return "their reply says they pass"
+    if str(int(lead_id)) in (d.get("passed_leads") or {}):
+        return "passed on this deal"
+    tokens = {k[len("passed_"):].replace("_", " ").lower() for k, v in d.items()
+              if v and k.startswith("passed_") and k != "passed_leads"}
+    if tokens and session is not None:
+        from db.models import Lead
+        lead = session.get(Lead, int(lead_id))
+        street = (getattr(getattr(lead, "property", None), "street_address", "") or "").lower()
+        if lead is not None and any(street.startswith(tok) for tok in tokens if tok):
+            return "passed on this deal"
+    if not flags_only and session is not None and t.id and int(lead_id) in _text_pass_leads(session, t):
+        return "their reply passes on this deal"
     return None
 
 
-def stop_reason(session: Session, email: str, target: FirmTarget | None = None, *, human: bool = False) -> str | None:
+def stop_reason(session: Session, email: str, target: FirmTarget | None = None, *, human: bool = False,
+                lead_id: int | None = None) -> str | None:
     """Why nothing may go to this address (None = it may). `human`: the operator's own answer in a thread: only the
-    flagged passes and closed stages stop it, never a pass the desk merely read out of a reply."""
+    flagged passes and closed stages stop it, never a pass the desk merely read out of a reply. `lead_id`: the deal the
+    e-mail is about, so a partner who passed on it hears nothing more about it (and about nothing else is affected)."""
     from engine import agent_outreach as ao
     e = norm_email(email)
     if not e:
@@ -128,7 +173,7 @@ def stop_reason(session: Session, email: str, target: FirmTarget | None = None, 
     t = target or session.scalar(select(FirmTarget).where(FirmTarget.email == e))
     if t is not None and t.stage in CLOSED:
         return f"target {t.stage.lower()}"
-    why_passed = passed(session, t, flags_only=human)
+    why_passed = passed(session, t, lead_id, flags_only=human)
     if why_passed:
         return why_passed
     if session.scalar(select(Contact.id).where(func.lower(Contact.email) == e, Contact.dnc_status == "dnc").limit(1)):
@@ -500,6 +545,8 @@ def warm_deals(session: Session, target: FirmTarget, limit: int = 3, now: dateti
             continue                                  # a no, a polite close or a hard pass: never pitched again
         if dl.status_check(session, lead.id):
             continue                                  # listing flagged pending / removed: not pitched until confirmed
+        if passed(session, target, lead.id):
+            continue                                  # this partner passed on this deal (and only this one)
         if state and property_state(p) != state:
             continue                                  # an NY partner hears about NY houses, an NJ partner about NJ
         buyer = dl.direct_buyer(session, lead.id)
@@ -548,8 +595,9 @@ def queue_memo(session: Session, t: FirmTarget, message_id: str, to: str, subjec
     if (t.data_json or {}).get("memo_sent") and not force:
         return False
     if passed(session, t):
-        return False                        # they passed: no memo, however it was triggered
-    memo = waterfall_memo(session, t, now=_now(now), lead_ids=lead_ids)
+        return False                        # they passed on everything: no memo, however it was triggered
+    t._memo_leads = []
+    memo = waterfall_memo(session, t, now=_now(now), lead_ids=lead_ids)     # passed deals are filtered inside (warm_deals)
     if not memo:
         return False
     subj = re.sub(r"(?i)^\s*(re|fwd?):\s*", "", subject or "").strip()
@@ -562,7 +610,9 @@ def queue_memo(session: Session, t: FirmTarget, message_id: str, to: str, subjec
                             target_id=t.id, in_reply_to=message_id, commercial=False), now)
     if sent is None or sent.status != "queued":
         return False
-    t.data_json = {**(t.data_json or {}), "memo_sent": _now(now).isoformat(timespec="minutes")}
+    pitched = sorted({*((t.data_json or {}).get("pitched_leads") or []), *getattr(t, "_memo_leads", [])})
+    t.data_json = {**(t.data_json or {}), "memo_sent": _now(now).isoformat(timespec="minutes"),
+                   **({"pitched_leads": pitched} if pitched else {})}
     return True
 
 
@@ -582,6 +632,7 @@ def waterfall_memo(session: Session, target: FirmTarget, limit: int = 3, now: da
         deals = [d for d in deals if d.id in lead_ids]
     if not deals:
         return None
+    target._memo_leads = [d.id for d in deals]          # queue_memo records the houses this memo carried
     hello = greeting(target.name) if target.name and target.kind not in ("flipper",) else "Hello,"
     n = len(deals)
     lines = [f"{hello} thank you. {CO_PRINCIPAL} Here {'is the deal' if n == 1 else f'are the {n} deals'} I'm "
@@ -650,7 +701,7 @@ def enqueue(session: Session, ob: Outbound, now: datetime | None = None) -> Firm
             ob.sample_attachments = [sample_path(a) if sample_path(a).exists() else Path(a) for a in ob.attachments]
         ob.attachments = []
     target = session.get(FirmTarget, ob.target_id) if ob.target_id else None
-    why = stop_reason(session, ob.to, target, human=bool(ob.human))
+    why = stop_reason(session, ob.to, target, human=bool(ob.human), lead_id=ob.lead_id)
     if why is None and ob.commercial and ob.kind in COLD_PITCH_KINDS and ob.stream in frozen():
         why = "stream frozen: no cold pitches (research_firm.frozen_streams)"
     if why is None and ob.kind == "pitch" and target is not None:
@@ -1131,7 +1182,7 @@ def send_due(session_factory: Any = None, *, now: datetime | None = None, smtp_f
             if row is None:
                 break
             target = s.get(FirmTarget, row.target_id) if row.target_id else None
-            why = stop_reason(s, row.to_email, target, human=row.key.startswith("reply:"))
+            why = stop_reason(s, row.to_email, target, human=row.key.startswith("reply:"), lead_id=row.lead_id)
             if why is None and row.kind in COLD_KINDS and target is not None and \
                     target.stage not in ("NEW", "CONTACTED"):
                 why = f"target {target.stage.lower()}"
@@ -1350,6 +1401,15 @@ def handle_reply(session: Session, mail: Any, target_id: int, now: datetime | No
     if t is not None and intent != "auto":
         first_yes = intent == "interested" and not sample_sent(session, t, stream)
         t.stage = {"opt_out": "OPTED_OUT", "not_interested": "LOST", "interested": "INTERESTED"}.get(intent, "REPLIED")
+        if intent == "not_interested" and partner_thread(session, t):
+            # a partner's pass answers the houses we pitched, not every house we will ever send (2026-11-18): those
+            # deals are recorded as passed, the contact stays open for the next one
+            pitched = pitched_lead_ids(session, t)
+            if pitched:
+                today = _now(now).date().isoformat()
+                t.data_json = {**(t.data_json or {}), "passed_leads": {
+                    **((t.data_json or {}).get("passed_leads") or {}), **{str(i): today for i in pitched}}}
+                t.stage = "REPLIED"
         t.next_touch_at = None
         if intent == "off_market_only":
             # not a no: an off-market-only buyer (partner notes about MLS listings skip it from now on)

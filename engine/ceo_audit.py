@@ -380,6 +380,13 @@ def brief(session: Session, lead: Lead, prices: list[float] | None = None) -> st
                          f"{', ' + str(c.get('sqft')) + ' sq ft' if c.get('sqft') else ''}"
                          f"{', ' + str(round(float(c.get('distance_mi')), 2)) + ' mi' if c.get('distance_mi') else ''}"
                          f"{', ' + str(c.get('bucket')) if c.get('bucket') else ''}")
+    from engine import deal_locks as _dl
+    wt = _dl.walkthrough(session, lead.id)
+    if wt:
+        lines += ["", f"Walkthrough: {wt.get('when')} with {wt.get('with')}"
+                      + (f" (confirmed {wt['confirmed']})" if wt.get("confirmed") else "")]
+    if _dl.human_only(session, lead_id=lead.id):
+        lines += ["Human-only: nothing goes to this deal's agent by itself."]
     agent = next((c for c in lead.contacts if c.contact_type == "LISTING_AGENT"), None)
     if agent is not None:
         lines += ["", f"Listing agent: {agent.name or ''} {('(' + agent.company + ')') if agent.company else ''} "

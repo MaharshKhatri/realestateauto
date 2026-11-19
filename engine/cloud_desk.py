@@ -1211,6 +1211,12 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
                         pf = {**pf, "stretch": tiers["stretch"]["fee"]}
                     dl.set_partner_fees(s, lead.id, default=pf.get("default"), locked=locked,
                                         stretch=pf.get("stretch"))
+                if isinstance(item.get("walkthrough"), dict):
+                    # {"walkthrough": {"when": "Thu 2026-11-19 14:00", "with": "Stacy Stefani", "confirmed": "..."}}
+                    from engine import deal_locks as dl
+                    w = item["walkthrough"]
+                    dl.set_walkthrough(s, lead.id, str(w.get("when") or ""), str(w.get("with") or ""),
+                                       w.get("confirmed"), str(w.get("source") or "operator"))
                 if "status_check" in item:
                     # {"status_check": {"status": "pending", "since": "2026-11-14"}} flags a listing the operator saw go
                     # pending / removed (no partner pitch, cold mail or live re-value until confirmed); false clears it

@@ -2009,14 +2009,22 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   (`agent_outreach.record_bounce` -> swarm_state `bounced_emails`; `firm_outbox.stop_reason` and `deliver` refuse it), so a
   dead address needs no sealed note.
 - **Passed partners, dead addresses and unconfirmed listings, 2026-11-18** (`tests/test_passed_and_status_1118.py`):
-  - **A pass is final** (`firm_outbox.passed`): a firm_target `data_json` flag (`passed`, `passed_<house>`, `disposition` =
-    pass), stage LOST, or one of the partner's own stored replies that reads as a pass ("I am going to pass", "I'll pass,
-    thanks"; "I'll pass this along" is NOT one: the pass wording needs a stop after it). `stop_reason` blocks every outbox
-    row and `enqueue` for them (the operator's own `reply:` answers are only stopped by a flag or LOST, never by a pass the
-    desk read from text), `queue_memo` / `dispatch_corridor_memos` skip them (corridor dispatch also skips a
-    `human_thread` target the operator handles by hand), and `partner_blast.blocked` keeps them out of every blast.
-    (2026-11-18 7:34 PM: a corridor memo went to Josh Starner 32 minutes after his pass; his `passed_1102` flag had been
-    stored but nothing read it.) A note's firm_target `data: {"passed_1102": ""}` clears a flag.
+  - **A pass is per deal** (`firm_outbox.passed(session, target, lead_id)`, operator 2026-11-18: passing on 1102 4th Ave must
+    not erase the contact for the next house): `data_json.passed_leads` {lead id: date}, a `passed_<street number>` flag
+    (`passed_1102`), or, for the houses pitched to them before it, a stored reply of theirs that reads as a pass ("I am going
+    to pass", "I'll pass, thanks"; "I'll pass this along" is NOT one). A partner-thread "not interested" now records the houses
+    pitched to that partner (`pitched_lead_ids`: `data_json.pitched_leads`, which every memo writes, `pitched_<street>` flags,
+    sent memo rows) as passed and leaves the stage REPLIED, not LOST. Blanket (every deal): `data_json.passed` truthy or
+    `disposition` = pass; a firm_target data `{"passed": 0}` / `{"passed_1102": ""}` clears. Enforced by `warm_deals` (no
+    memo / corridor / price memo for that deal), `stop_reason(..., lead_id)` on every outbox row and `enqueue` (the operator's
+    own `reply:` answers are stopped only by a flag or LOST), and `partner_blast.blocked(..., lead_id)` (`auto-<lead>` /
+    `pof-<lead>` / `sweep-<lead>` blast keys; `auto_spec` carries `lead_id`). The corridor dispatch also skips a
+    `human_thread` target the operator handles by hand. (2026-11-18 7:34 PM: a corridor memo went to Josh Starner 32 minutes
+    after his pass; a stored flag had been written but nothing read it.)
+  - **Human-only deals keep their walkthrough**: `{"walkthrough": {"when", "with", "confirmed"}}` on a lead item
+    (`deal_locks.walkthrough`: 1102 4th Ave, Thu 11/19 2:00 PM with Stacy Stefani, confirmed by her 11/18 4:22 PM) is shown in
+    `[njw-brief]` with "Human-only"; a human-only deal is skipped by `pick_cards` (batch, drip, Day-3 / Day-7 nudges) and
+    refused by `enqueue` (stream notes such as s8 fallout), `auto_approve` and Touch 2.
   - **Dead address** (`{"dead_email": [..]}` note item, or the DSN read by the next inbox check): `record_bounce`, and its
     queued rows are skipped. **Unconfirmed listing** (`{"status_check": {"status": "pending", "since": "2026-11-14"}}`,
     `false` clears; `deal_locks.status_check`): no partner memo / teaser / sweep, no cold e-mail (`deliver`), no live

@@ -70,8 +70,17 @@ def brokerage_key(name: str | None) -> str:
     return re.sub(r"[^a-z0-9]+", "", n.lower())
 
 
+_KEY_LEAD = re.compile(r"^(?:auto|pof|sweep)-(\d+)")
+
+
+def lead_of_key(key: str | None) -> int | None:
+    """The deal an automatic blast key names (`auto-<lead>`, `pof-<lead>`, `sweep-<lead>-<day>`)."""
+    m = _KEY_LEAD.match(key or "")
+    return int(m.group(1)) if m else None
+
+
 def blocked(session: Session, county: str, now: datetime, recent_days: float, key: str,
-            partner_gap_days: float = 0) -> tuple[set[str], set[str], set[str]]:
+            partner_gap_days: float = 0, lead_id: int | None = None) -> tuple[set[str], set[str], set[str]]:
     """(addresses, domains, brokerages) this note never goes to: our live-offer agents' own office is out by its
     domain AND by its name (an agent there may write from a gmail.com address)."""
     from engine.streams import s1_acquisitions as s1
@@ -89,12 +98,14 @@ def blocked(session: Session, county: str, now: datetime, recent_days: float, ke
                     domains.add(_domain(c.email))
     emails |= {(e or "").lower() for (e,) in session.execute(select(FirmReply.from_email).where(
         FirmReply.status == "new", FirmReply.from_email.is_not(None)))}
-    # a buyer or agent who passed (flag, LOST, or a reply that says so) never hears from a blast again (2026-11-18)
+    # a buyer or agent who passed never hears about that deal again (2026-11-18); one who passed on everything hears
+    # nothing. A pass on one house leaves them open for the next.
     from engine import firm_outbox as _fo
-    emails |= {(t.email or "").lower() for t in session.scalars(select(FirmTarget).where(
-        FirmTarget.email.is_not(None), FirmTarget.data_json.is_not(None))) if _fo.passed(session, t, flags_only=True)}
-    emails |= {(e or "").lower() for e, body in session.execute(select(FirmReply.from_email, FirmReply.body_text).where(
-        FirmReply.from_email.is_not(None), FirmReply.body_text.is_not(None))) if _fo._NOT.search((body or "")[:600])}
+    lead_id = lead_id if lead_id is not None else lead_of_key(key)
+    replied = set(session.scalars(select(FirmReply.target_id).where(FirmReply.target_id.is_not(None)).distinct()))
+    for t in session.scalars(select(FirmTarget).where(FirmTarget.email.is_not(None))):
+        if (t.data_json or t.id in replied) and _fo.passed(session, t, lead_id):
+            emails.add((t.email or "").lower())
     # already in a conversation with us (they replied, said yes, are on a trial / paying): never a cold note
     emails |= {(e or "").lower() for (e,) in session.execute(select(FirmTarget.email).where(
         FirmTarget.email.is_not(None), FirmTarget.stage.notin_(("NEW", "CONTACTED"))))}
@@ -125,7 +136,7 @@ def off_market_only_emails(session: Session) -> set[str]:
 def pick(session: Session, county: str, limit: int, *, now: datetime | None = None, recent_days: float = 3,
          key: str = "blast", exclude: list[str] | None = None, buyer_share: float = 0.5,
          include: list[str] | None = None, partner_gap_days: float = 0,
-         off_market: bool = False, state: str | None = None) -> list[Candidate]:
+         off_market: bool = False, state: str | None = None, lead_id: int | None = None) -> list[Candidate]:
     """The best `limit` buyers and investor agents in the county, buyers first (about `buyer_share` of the list).
     `include` (addresses Claude researched for this note) go first when they pass every rule below. A buyer who told us
     they buy off-market only (`FirmTarget.data_json["off_market_only"]`) hears only about an off-market house
@@ -135,7 +146,7 @@ def pick(session: Session, county: str, limit: int, *, now: datetime | None = No
     from engine.streams import s1_acquisitions as s1
     now = now or utcnow()
     county = _county(county)
-    no_mail, no_domain, no_office = blocked(session, county, now, recent_days, key, partner_gap_days)
+    no_mail, no_domain, no_office = blocked(session, county, now, recent_days, key, partner_gap_days, lead_id)
     no_mail |= {(e or "").strip().lower() for e in exclude or [] if e}
     if not off_market:
         no_mail |= off_market_only_emails(session)
@@ -284,7 +295,8 @@ def queue(session: Session, spec: dict[str, Any], now: datetime | None = None) -
                  recent_days=float(spec.get("recent_days", 3)), exclude=list(spec.get("exclude") or []),
                  buyer_share=float(spec.get("buyer_share", 0.5)), include=list(spec.get("include") or []),
                  partner_gap_days=float(spec.get("partner_gap_days", 0) or 0),
-                 off_market=bool(spec.get("off_market")), state=spec.get("state"))
+                 off_market=bool(spec.get("off_market")), state=spec.get("state"),
+                 lead_id=int(spec["lead_id"]) if spec.get("lead_id") else None)
     op_first = hc.operator().get("first") or ""
     out = {"blast_picked": len(cands), "blast_buyers": sum(c.audience == "buyer" for c in cands),
            "blast_agents": sum(c.audience == "agent" for c in cands), "blast_queued": 0}
@@ -525,7 +537,7 @@ def auto_spec(lead: Any, stage: str) -> dict[str, Any] | None:
         summary = f"{summary} {numbers}"
     from core.states import property_state
     return {"county": county, "state": property_state(p), "limit": int(auto_cfg().get("limit", 10)),
-            "key": f"auto-{lead.id}",
+            "key": f"auto-{lead.id}", "lead_id": lead.id,
             "town": town or f"{county} County",
             "summary": summary,
             "subject": f"As-is {product} in {county} County", "buyer_body": f"{head} {ask}",
