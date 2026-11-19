@@ -1,0 +1,289 @@
+# Per-state operating profiles for the national fast-close engine (engine/state_rules.py, 2026-11-19).
+#
+# Operating-rule data, NOT legal advice: every legal characterization below is what the cited page says on the date
+# checked, and is to be confirmed by a licensed attorney in that state before the desk contacts anyone there.
+# Checked 2026-11-19 (web search; most state summaries are secondary sources, the primary statute is cited where the
+# page was readable). `verify:` lines are things that could NOT be confirmed and must be checked before relying on them.
+#
+# Conventions
+#   close_days: [min, max]    typical contract-to-close days for an all-cash investor purchase (OPERATOR'S numbers: a
+#                             timeline is a market custom, not a statute; no authoritative per-state source exists)
+#   attorney_review           a statutory / customary attorney-review window exists (review_days = its length in days;
+#                             NJ counts 3 business days; NY: attorney drafts the contract, no fixed window = 0)
+#   resale_cost_pct           FRACTION (0.06 = 6.0%): the end buyer's TOTAL seller-side cost when reselling the renovated
+#                             house = 5% commission + 0.5% seller closing + the state's transfer tax / other fees.
+#                             Used as written for the states without their own tax table (FL TX GA OH IN); NJ / PA / NY
+#                             are priced from their exact statutory tables in config/nj_deal_costs.yaml (the percent here
+#                             is the nominal figure those tables land near).
+#   assignable                the purchase contract may be assigned to another investor, disclosed (PA never: Act 52 of 2024)
+#   double_close_default      the safe default structure is a same-day double close (TX)
+#   blocked_regulatory        anti-wholesaling state: the engine never scouts, prices, pitches or accepts a deal there
+#   live                      the state has a live harvest / pricing path (a profile flag: flip it as each state goes live)
+#   loi_disclosure            (TX OH IN) the plain-words required-disclosure sentence every offer / LOI to a seller carries: what
+#                             the 2026-11-19 review found, NOT statutory text; the state's attorney supplies the formal form.
+#                             Written without the word "assign": seller e-mails rewrite that word (human_copy.seller_guard).
+#   loi_disclosure_verify     true = the required disclosure could not be stated with confidence: engine/state_rules.
+#                             check_disclosure refuses every offer / LOI / contract document (contract_gate, contracts.require_state)
+#                             until a state attorney supplies the text and this flag is cleared. Scouting and pricing continue.
+#   hold_months               end-buyer hold (acquisition to resale) used for carry; the NJ default is 6, NY 7
+
+version: 2026-11-19
+
+# verify_deal floors (the operator's numbers, 2026-11-19): the end buyer must clear 18% ROI and $45,000 profit, the
+# operator keeps a spread (offer - contract price = the fee) of at least $20,000, and an ARV above 1.6 x the ask needs
+# 3+ comps (the pre-flight HOLD rule).
+deal_floors:
+  min_roi: 0.18
+  min_profit: 45000
+  min_spread: 20000
+  default_fee: 20000
+  arv_to_ask_max: 1.6
+  min_comps: 3
+
+states:
+  NJ:
+    name: New Jersey
+    close_days: [25, 40]
+    attorney_review: true
+    review_days: 3                # business days (N.J. State Bar v. N.J. Ass'n of Realtor Boards, 93 N.J. 470)
+    resale_cost_pct: 0.065
+    contract_type: "New Jersey residential contract of sale with the 3-business-day attorney-review clause (municipal CO / resale certificate of occupancy where the town requires one)"
+    assignable: true              # disclosed; A4278 (2026, pending) would require a license
+    double_close_default: false
+    blocked_regulatory: false
+    live: true
+    hold_months: 6
+    compliance_notes:
+      - "Attorney review: 3 business days after the fully signed contract is delivered to both parties; either attorney may disapprove for any reason. Nothing is marketed or charged until it ends."
+      - "No wholesaling statute; repeated assignments for fees can look like unlicensed brokerage (N.J.S.A. 45:15-1 / -3). Market only the contract interest, after attorney review; disclose investor / assignment status (Consumer Fraud Act)."
+      - "Foreclosure Rescue Fraud Prevention Act (N.J.S.A. 46:10B-53 ff.) covers owner-occupied 1-4 family homes in foreclosure; the 82% floor and 10-business-day cancellation apply."
+      - "Seller pays the Realty Transfer Fee and, over $1M, the graduated fee (P.L.2025, c.69)."
+    verify:
+      - "The operator's note says 'CO / TOT'. The municipal certificate of occupancy (CO) is confirmed; 'TOT' could not be identified and is kept verbatim here: ask the operator what it stands for."
+    sources:
+      - https://www.nj.gov/treasury/taxation/realty.shtml
+
+  NY:
+    name: New York
+    close_days: [30, 45]
+    attorney_review: true         # the seller's attorney drafts the contract and the buyer's attorney approves it
+    review_days: 0                # no statutory review window: approval is a condition of the contract of sale
+    resale_cost_pct: 0.07
+    contract_type: "New York contract of sale drafted by the seller's attorney, reviewed and approved by the buyer's attorney"
+    assignable: true              # no NY wholesaling statute; the attorney-drafted contract must allow assignment
+    double_close_default: false
+    blocked_regulatory: false
+    live: true
+    hold_months: 7
+    compliance_notes:
+      - "Attorney-closing state: offers are subject to a formal contract drafted by the seller's attorney and a 10-business-day physical inspection before contract execution."
+      - "Home Equity Theft Prevention Act (Real Property Law 265-a): owner-occupied 1-4 family homes in default or foreclosure; treated like NJ's FRFPA."
+      - "Seller pays the state transfer tax (0.4%) and any city tax; the 1% mansion tax at $1M+ is the buyer's."
+    verify: []
+    sources:
+      - https://www.nysenate.gov/legislation/laws/RPP/265-A
+
+  PA:
+    name: Pennsylvania
+    close_days: [14, 21]
+    attorney_review: false
+    review_days: 0
+    resale_cost_pct: 0.065        # 1% state + 1% local transfer tax split 50/50 = 1% on the seller's half
+    resale_cost_pct_max: 0.075    # operator's range; higher-tax places (Reading 4%, Scranton 2.7%) land here
+    contract_type: "Pennsylvania agreement of sale (PAR standard form) with a due-diligence / inspection contingency"
+    assignable: false             # Act 52 of 2024 (RELRA): marketing an equitable interest for a fee is a licensed activity
+    double_close_default: false
+    blocked_regulatory: false
+    live: true
+    hold_months: 6
+    compliance_notes:
+      - "Never assigned or sold for a fee: Act 52 of 2024 (effective 2025-01-04) makes wholesaling an equitable interest a licensed activity. The operator buys directly, alone or through a disclosed joint-venture entity it is a member of."
+      - "Philadelphia also requires a Residential Property Wholesaler License; city ZIPs 191xx are on cold hold."
+      - "Local transfer tax table (Philadelphia 3.578% city + 1% state, Allentown 1.5%, Reading 4%, ...) stays in config/nj_deal_costs.yaml states.PA."
+    verify:
+      - "Philadelphia's all-in resale cost (about 7.8% with 4.578% transfer tax split 50/50) is above the operator's 7.5% upper figure; kept as the exact table says."
+    sources:
+      - https://www.parealtors.org/?p=17330
+      - https://www.pa.gov/agencies/revenue/resources/tax-types-and-information/realty-transfer-tax
+      - https://www.phila.gov/services/permits-violations-licenses/get-a-license/business-licenses/real-estate/get-a-residential-property-wholesaler-license
+
+  FL:
+    name: Florida
+    close_days: [7, 14]
+    attorney_review: false
+    review_days: 0
+    resale_cost_pct: 0.06
+    contract_type: "FAR/BAR \"As Is\" Residential Contract for Sale and Purchase"
+    assignable: true              # disclosed; no wholesaling statute, assignment is contract law
+    double_close_default: false
+    blocked_regulatory: false
+    live: true
+    hold_months: 6
+    compliance_notes:
+      - "No Florida wholesaling statute was found; the licensing question is Chapter 475 (brokerage). Market the contract interest, never the house as if owned; disclose investor / assignment status."
+      - "Seller pays documentary stamps on the deed (0.70%); title insurance custom varies by county."
+      - "Insurance and hurricane-season carry are higher for a vacant house than in the NJ model (see states.FL in config/nj_deal_costs.yaml)."
+    verify:
+      - "Resale 6.0% (operator) = 5% commission + 0.5% closing + 0.5% transfer / other. Deed documentary stamps alone are 0.70% and owner's title policy is the seller's cost in many counties, so the real figure is likely about 6.2%-6.7%. Kept at 6.0%."
+      - "Typical all-cash close is 14-21 days in Florida-focused sources; 7-14 (operator) is the fast end and needs clean title."
+      - "Confirm with a Florida real estate attorney that Fla. Stat. 475.011 (own-property exemption) covers repeated assignments."
+    sources:
+      - https://www.flsenate.gov/Laws/Statutes/2025/Chapter475
+
+  TX:
+    name: Texas
+    close_days: [7, 14]
+    attorney_review: false
+    review_days: 0
+    resale_cost_pct: 0.06
+    contract_type: "TREC promulgated One to Four Family Residential Contract (Resale)"
+    assignable: true              # only with the written equitable-interest disclosure
+    double_close_default: true    # the safe default structure in Texas (operator rule)
+    blocked_regulatory: false
+    live: true
+    hold_months: 6
+    compliance_notes:
+      - "Equitable-interest disclosure required: selling or assigning an option or contract interest without a license is allowed only if the person is not engaged in brokerage and gives the seller / any potential buyer a written disclosure of the nature of the equitable interest (Tex. Occ. Code 1101.0045; amended eff. 2024-01-01 by SB 1577). Failure is treated as unlicensed brokerage."
+      - "A written disclosure to the seller before the contract is the practice (Tex. Prop. Code 5.0205, formerly 5.086; TREC rule 535.6 per secondary sources). The offer carries a plain sentence that the buyer holds an equitable interest only, may assign it and does not own the property."
+      - "Double close is the safe default: the operator takes title for one closing, then resells, so nothing is marketed that the operator does not own."
+      - "No state transfer tax; seller pays the owner's title policy by custom."
+    verify:
+      - "The exact statutory disclosure wording was NOT retrieved (the legislature's pages did not render): use the TREC / Texas attorney's form text, the sentence in the LOI is a plain-English placeholder, not the statutory text."
+      - "Property Code 5.0205 vs 5.086 and TAC 535.6 citations come from secondary sources and differ between them."
+      - "Resale 6.0% fits Texas (no transfer tax): 5% commission + 0.5% closing + 0.5% title / other."
+    sources:
+      - https://codes.findlaw.com/tx/occupations-code/occ-sect-1101-0045/
+      - https://capitol.texas.gov/tlodocs/88R/billtext/html/SB01577F.htm
+
+  GA:
+    name: Georgia
+    close_days: [10, 14]
+    attorney_review: false
+    review_days: 0
+    resale_cost_pct: 0.06
+    contract_type: "Georgia Association of Realtors purchase and sale agreement; closing conducted by a Georgia attorney"
+    assignable: true
+    double_close_default: false
+    blocked_regulatory: false
+    live: true
+    hold_months: 6
+    loi_disclosure_verify: true   # no confirmed disclosure text (SB 485 status unknown): no offer paper until a Georgia attorney supplies it
+    compliance_notes:
+      - "Attorney-closing custom: closings in Georgia are conducted by an attorney (no statutory attorney-review window)."
+      - "No standalone wholesaling statute was found as of 2026-11-19; a buyer's disclosure-of-interest form (GAR F279) is standard practice in wholesale deals."
+      - "Seller pays the real estate transfer tax ($1 per $1,000, 0.10%)."
+    verify:
+      - "Georgia SB 485 (2026) would add a wholesaler disclosure; it advanced in a Senate committee on 2026-03-16 but whether it was signed and when it takes effect could NOT be confirmed. Check legis.ga.gov before any outreach."
+      - "Resale 6.0% (operator) vs ~5.6% implied by 5% commission + 0.5% closing + 0.10% transfer; kept at 6.0% (attorney fee and title are extra costs)."
+    sources:
+      - https://www.legis.ga.gov/
+      - https://www.propstream.com/real-estate-investor-blog/wholesaling-real-estate-in-georgia-all-you-need-to-know
+
+  OH:
+    name: Ohio
+    close_days: [10, 14]
+    attorney_review: false
+    review_days: 0
+    resale_cost_pct: 0.06
+    contract_type: "Ohio residential purchase agreement (Ohio REALTORS form); title-company closing"
+    assignable: true              # with the written wholesaler disclosure
+    double_close_default: false
+    blocked_regulatory: false
+    live: true
+    hold_months: 6
+    loi_disclosure: "Ohio disclosure: Buyer is not the Seller's agent and does not represent the Seller; Buyer may transfer its rights under this contract to another buyer for a profit; the price offered may be below market value; and the Seller may get legal advice before signing. Before any binding contract Buyer will give the Seller the signed written wholesaler disclosure Ohio law requires, and the Seller may be able to cancel if it is not given."
+    compliance_notes:
+      - "Ohio SB 155 (became law, effective 2026-03-02; R.C. 5301.95, amends 4735.18 and 4735.24): before a binding contract on a 1-4 unit residential property the wholesaler gives the owner a signed written disclosure (not an agent of the owner; may assign for a profit; the price may be below market; the owner may get legal advice). Without it the owner can cancel before closing, and it is an unfair or deceptive practice enforced by the Attorney General."
+      - "Wholesaling is regulated, not banned, and no license is required by SB 155 per secondary sources."
+      - "Seller pays the state conveyance fee (0.10% = $1 per $1,000) plus any county permissive fee."
+    verify:
+      - "The statute's exact disclosure text and its exemptions (blood relative / affiliate) were not confirmed against R.C. 5301.95 itself."
+      - "County permissive conveyance fees raise the total above 0.10% in many counties (a 2010 Tax Department summary was the only primary page found): confirm the county before pricing."
+    sources:
+      - https://codes.ohio.gov/assets/laws/revised-code/authenticated/53/5301/5301.95/3-2-2026/5301.95-3-2-2026.pdf
+      - https://www.ohiorealtors.org/blog/2306/real-estate-wholesaling-legislation-takes-effect/
+      - https://www.legislature.ohio.gov/legislation/136/SB155
+
+  IN:
+    name: Indiana
+    close_days: [7, 14]
+    attorney_review: false
+    review_days: 0
+    resale_cost_pct: 0.06
+    contract_type: "Indiana purchase agreement (Indiana Association of Realtors form); title-company closing"
+    assignable: true              # with the unlicensed-solicitor disclosure
+    double_close_default: false
+    blocked_regulatory: false
+    live: true
+    hold_months: 6
+    loi_disclosure: "Indiana disclosure: This offer is not from a licensed real estate broker or salesperson. Buyer is a real estate investor acting as a principal, may transfer its rights under this contract to another buyer or resell the property for a profit, and will give the Seller any further written disclosure Indiana law requires before a contract is signed."
+    compliance_notes:
+      - "Indiana HEA 1068 (effective 2024-07-01; IC 32-21-16.5): an unlicensed person soliciting the sale or purchase of a residential single-family home must say the solicitation is not from a licensed real estate professional; assignment marketing carries its own disclosures. It is a deceptive act to omit them."
+      - "No state transfer tax."
+    verify:
+      - "The statute text and Real Estate Commission guidance were not retrieved: the HEA 1068 summary is from secondary sources."
+      - "No Indiana-specific cash-closing timeline source was found: 7-14 days is the operator's figure."
+      - "Resale 6.0% (operator) vs ~5.5% implied with no transfer tax; kept at 6.0%."
+    sources:
+      - https://flatratewholesale.pages.dev/compliance/indiana
+
+  # ---- anti-wholesaling states (the engine never scouts, prices, pitches or accepts a deal here) --------------------
+  IL:
+    name: Illinois
+    close_days: [0, 0]
+    attorney_review: false
+    review_days: 0
+    resale_cost_pct: 0.0
+    contract_type: ""
+    assignable: false
+    double_close_default: false
+    blocked_regulatory: true
+    live: false
+    hold_months: 6
+    blocked_reason: "Illinois: the Real Estate License Act (225 ILCS 454/1-10, as amended by P.A. 101-0357, 2019) treats two or more deals in 12 months as a pattern of brokerage that needs a broker license; unlicensed brokerage is a Class A misdemeanor."
+    compliance_notes:
+      - "BLOCKED: no scouting, pricing, pitching or acceptance in Illinois."
+    verify:
+      - "Secondary sources disagree on whether one deal a year is safe; the engine blocks the state regardless (operator rule)."
+    sources:
+      - https://thechicagolandlawyer.com/2023/02/19/wholesaling-houses/
+
+  OK:
+    name: Oklahoma
+    close_days: [0, 0]
+    attorney_review: false
+    review_days: 0
+    resale_cost_pct: 0.0
+    contract_type: ""
+    assignable: false
+    double_close_default: false
+    blocked_regulatory: true
+    live: false
+    hold_months: 6
+    blocked_reason: "Oklahoma: SB 1075 (effective 2025-11-01) regulates residential wholesalers (written disclosures, a 2-business-day cancellation form, contracts without them unenforceable, no cloud on title, earnest money in an Oklahoma FDIC bank); blocked by operator rule."
+    compliance_notes:
+      - "BLOCKED: no scouting, pricing, pitching or acceptance in Oklahoma."
+    verify:
+      - "DISCREPANCY: the operator calls Oklahoma an anti-wholesaling trap state; the Oklahoma Real Estate Commission page describes SB 1075 as REGULATING wholesaling (disclosure + cancellation), not banning it. Kept blocked as the operator configured."
+    sources:
+      - https://oklahoma.gov/orec/scam-awareness/real-estate-and-property-scams/wholesale-transaction-scams.html
+
+  SC:
+    name: South Carolina
+    close_days: [0, 0]
+    attorney_review: false
+    review_days: 0
+    resale_cost_pct: 0.0
+    contract_type: ""
+    assignable: false
+    double_close_default: false
+    blocked_regulatory: true
+    live: false
+    hold_months: 6
+    blocked_reason: "South Carolina: the 2024 Real Estate Practice Act revision (H. 4754, S.C. Code 40-57-30(44), 40-57-135) prohibits wholesaling (marketing residential property for sale before taking title, with an expectation of compensation, needs a broker license); the Real Estate Commission's advisory opinion of 2024-11-14 applies it."
+    compliance_notes:
+      - "BLOCKED: no scouting, pricing, pitching or acceptance in South Carolina."
+    verify: []
+    sources:
+      - https://www.llr.sc.gov/re/News/Wholesaling-Assignment-of-Contracts-Guidance.pdf
+      - https://llr.sc.gov/re/News/2024-PracticeActChanges.pdf

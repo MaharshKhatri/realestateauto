@@ -6,13 +6,20 @@
 * clean_app_password(): Google shows the app password as "abcd efgh ijkl mnop"; spaces and hyphens are not part of it.
 * explain(): the plain-English reason behind an SMTP / IMAP / network failure. The dashboard shows it instead of a
   bare 500. The password is never part of the text.
+* Multi-inbox pool (engine/sender_pool.py): every helper here takes the mailbox's own (user, password) where it needs
+  one; with no argument it means the primary mailbox (SMTP_USER / SMTP_APP_PASSWORD), exactly as before.
+  `primary_credentials()`, `format_address()`, `sign_in_failed()`, `hard_bounce_text()` and `redact()` are the small
+  pieces the pool uses. A sign-in failure on a pool mailbox is never fatal for a batch (`is_fatal(pool=True)`): the pool
+  trips that mailbox and the next e-mail leaves from another one.
 """
 from __future__ import annotations
 
+import os
 import re
 import smtplib
 import socket
 import ssl
+from email.utils import formataddr
 from typing import Any
 
 
@@ -20,9 +27,10 @@ class GmailSendError(RuntimeError):
     """Gmail did not take the message; str() is the sentence to show the operator. fatal: every other e-mail
     would fail the same way (sign-in, certificates, network), so a batch stops instead of trying the rest."""
 
-    def __init__(self, message: str, *, fatal: bool = False):
+    def __init__(self, message: str, *, fatal: bool = False, account: str | None = None):
         super().__init__(message)
         self.fatal = fatal
+        self.account = account             # the pool mailbox id that failed (None = the primary / not tracked)
 
 
 def domain_missing(addr: str | None) -> bool:
@@ -31,9 +39,18 @@ def domain_missing(addr: str | None) -> bool:
     return dead_domain(addr) is not None
 
 
-def is_fatal(exc: BaseException) -> bool:
+def sign_in_failed(exc: BaseException) -> bool:
+    """Gmail refused the mailbox's own sign-in (a wrong or revoked app password)."""
+    return isinstance(exc, smtplib.SMTPAuthenticationError)
+
+
+def is_fatal(exc: BaseException, *, pool: bool = False) -> bool:
+    """Every other e-mail would fail the same way. pool=True: the failing mailbox is one of the extra pool mailboxes,
+    so a sign-in failure is that mailbox's problem only (the pool trips it and the batch goes on from another one)."""
     if isinstance(exc, (smtplib.SMTPRecipientsRefused, smtplib.SMTPDataError)):
         return False                       # this one address / message only
+    if pool and sign_in_failed(exc):
+        return False
     return isinstance(exc, (smtplib.SMTPAuthenticationError, smtplib.SMTPSenderRefused, ssl.SSLError, OSError,
                             smtplib.SMTPServerDisconnected))
 
@@ -64,6 +81,55 @@ def clean_app_password(password: str | None) -> str:
     return re.sub(r"[\s\-]", "", password or "").strip()
 
 
+def primary_credentials() -> tuple[str, str]:
+    """The primary mailbox (the one the desk reads over IMAP): (SMTP_USER, cleaned SMTP_APP_PASSWORD)."""
+    return (os.environ.get("SMTP_USER") or "").strip(), clean_app_password(os.environ.get("SMTP_APP_PASSWORD"))
+
+
+def format_address(display_name: str | None, email: str) -> str:
+    """`Name <e-mail>` for a From header (RFC 2047 for non-ASCII names); the bare address when there is no name."""
+    name = (display_name or "").strip()
+    return formataddr((name, email)) if name else email
+
+
+def redact(text: str, *extra: str | None) -> str:
+    """Remove every app password we know (SMTP_APP_PASSWORD, each pool mailbox's password variable, `extra`) from a
+    message before it is logged, stored or shown. Raw and cleaned forms are both removed."""
+    secrets: list[str] = [os.environ.get("SMTP_APP_PASSWORD") or "", *(x or "" for x in extra)]
+    try:
+        from engine import sender_pool
+        secrets.extend(os.environ.get(n) or "" for n in sender_pool.password_env_names())
+    except Exception:                      # noqa: BLE001 - redaction must never be the thing that fails
+        pass
+    out = text
+    for raw in secrets:
+        for form in {raw.strip(), clean_app_password(raw)}:
+            if len(form) >= 8:
+                out = out.replace(form, "***")
+    return out
+
+
+_STATUS = re.compile(r"\b([245])\.(\d{1,3})\.(\d{1,3})\b")
+_HARD_WORDS = re.compile(r"(?i)\b(user unknown|no such user|address not found|couldn'?t be found|does not exist|"
+                         r"invalid (?:recipient|address|mailbox)|mailbox unavailable|recipient (?:address )?rejected|"
+                         r"unable to receive mail|domain (?:not found|does not exist))\b")
+
+
+def hard_bounce_text(text: str | None) -> bool:
+    """A permanent "this address is invalid" failure (5.1.x such as 5.1.1, 5.4.1, or the plain words for it), from an
+    SMTP error or a bounce body. Not a hard bounce: a delay or temporary failure (4.x.x, 4.4.x), a full inbox (5.2.2),
+    or Gmail's own block (5.7.x); those never count against a mailbox's invalid-address rate."""
+    flat = text or ""
+    statuses = [(int(c), int(sub), int(det)) for c, sub, det in _STATUS.findall(flat)]
+    if any(c == 4 for c, _, _ in statuses):
+        return False
+    if any((c, sub, det) == (5, 2, 2) for c, sub, det in statuses) or any(c == 5 and sub == 7 for c, sub, _ in statuses):
+        return False
+    if any(c == 5 and (sub == 1 or (sub, det) == (4, 1)) for c, sub, det in statuses):
+        return True
+    return bool(_HARD_WORDS.search(flat[:8000])) and not any(c == 5 and sub in (2, 7) for c, sub, _ in statuses)
+
+
 def _google_text(exc: Any) -> str:
     raw = getattr(exc, "smtp_error", b"") or b""
     text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
@@ -72,8 +138,17 @@ def _google_text(exc: Any) -> str:
     return f"{getattr(exc, 'smtp_code', '')} {text}".strip()[:160]
 
 
-def explain(exc: BaseException, user: str = "", host: str = "smtp.gmail.com") -> str:
-    """One or two sentences the operator can act on."""
+def explain(exc: BaseException, user: str = "", host: str = "smtp.gmail.com", *, pool: bool = False) -> str:
+    """One or two sentences the operator can act on. Known app passwords are removed from the text."""
+    return redact(_explain(exc, user, host, pool))
+
+
+def _explain(exc: BaseException, user: str, host: str, pool: bool) -> str:
+    if pool and isinstance(exc, smtplib.SMTPAuthenticationError):
+        return (f"Gmail refused the sign-in for the extra sending mailbox {user or '(unnamed)'} ({_google_text(exc)}). "
+                "That mailbox is paused and the other mailboxes keep sending. Create a new 16-letter app password "
+                "on that Google account and put it in the environment variable named in its sender_accounts entry, "
+                "then reset it (sender pool reset).")
     if isinstance(exc, smtplib.SMTPAuthenticationError):
         return (f"Gmail refused the sign-in for {user or 'your Gmail address'} ({_google_text(exc)}). In ⚙️ My Setup use a "
                 "16-letter app password created on that same Google account (Google Account > Security > 2-Step "

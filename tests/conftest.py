@@ -113,3 +113,17 @@ def _no_real_waits(monkeypatch):
     import engine.gmail_autopilot as gm
     monkeypatch.setattr(ao, "_sleep", lambda s: None)
     monkeypatch.setattr(gm, "_sleep", lambda s: None)
+
+
+@pytest.fixture(autouse=True)
+def _pre_throughput(monkeypatch, request):
+    """The 2026-11-19 throughput rules (cold limit = openers + nudge room, a higher Gmail ceiling, a scaled cold gap, six
+    follow-ups per drip run, deck-pick reuse, the in-run cold drain) are off for the older fixtures, which were written for
+    the plain limits; tests/test_throughput_1119.py (marked `live_throughput`) runs them live. The skip counters, the
+    external-only accounting and the backfill are always on."""
+    from core.config import settings
+    from engine import gmail_autopilot
+    gmail_autopilot.reset_pick_cache()
+    if request.node.get_closest_marker("live_throughput"):
+        return
+    monkeypatch.setitem(settings(), "throughput", {**(settings().get("throughput") or {}), "enabled": False})

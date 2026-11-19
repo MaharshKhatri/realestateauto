@@ -46,3 +46,6 @@ site_dist/
 
 # generated local pages with phone numbers (scripts/sms_launchpad.py)
 output/
+
+# overnight scout drops hold negotiating numbers and contacts
+data/overnight_drops/

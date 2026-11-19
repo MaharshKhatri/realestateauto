@@ -2108,6 +2108,67 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
       the agreement can be pre-generated for the next partner to say yes (NJ / NY only). `upsert_lead` also takes `sqft`.
     - `docs/nj_closing_team.md` lists five transactional funders and five HUD NAID brokers as operator-supplied and unverified
       (no source URL on file; verification starting points only, no deal numbers).
+- **Director mega-sprint, 2026-11-19** (`tests/test_throughput_1119.py`, `test_sender_pool_1119.py`, `test_virtual_mode_copy.py`,
+  `test_state_rules_1119.py`, `test_ingest_scout_batch.py`, `test_harvest_nj_civilview.py`, `test_pipeline_health_audit.py`,
+  `test_dispatch_note_1119.py`):
+  - **A note run can be cancelled by the desk's own hand-off** (2026-11-19 12:07 AM, note12: the note run and the chain's next
+    run were created 2 s apart and the newer replaced the older, so the note never ran and nothing said so). desk.yml's run
+    title is now "Deal desk (<task>)"; `dispatch()` in desk.yml settles 6 s and looks for a queued run again before it
+    dispatches; `scripts/dispatch_note.py` watches for its own run for `--verify-seconds` (60) and dispatches again (3 tries)
+    when that run was cancelled (`note_outcome`).
+  - **Throughput** (`engine/throughput.py`): internal self-mails (`[njw-...]` subjects, mail to the operator's own address) are
+    never counted against any cap, pace, clock or limit (`is_external_send`, `external_interaction_rows`,
+    `firm_external_clause`); a skipped row or card never takes a send slot (`drip_openers` prechecks and backfills from the
+    next clean card in the same run; `send_due` carries on); skips are counted by short code only (swarm_state `skip_counts`,
+    never an address). Pacing spreads the daily caps over the 8:30 AM-6:30 PM cold window, the cold clock is scaled so 110 fit,
+    the cold limit / Gmail ceiling / follow-ups per run rise with `throughput.enabled`, and a desk run keeps draining cold mail
+    whenever the clock opens (up to 720 s, after the inbox, replies and supply lanes; `COLD_DRAIN=off` turns it off). The
+    2026-11-18 loss (about 55 external e-mails, none cold before ~1:40 PM, then ~6 an hour) came from a morning cold-mail pause
+    that left partner notes out of its denominator, one cold e-mail per ~19-minute run, a head-of-line card that was refused
+    and picked again every run, and pacing over 12 hours while cold mail stops after 10. A plain Gmail 5.7.1 bounce now
+    pauses cold mail 7 days (it never did before). `throughput_report` / `render_lines` (counts and codes only) are appended to
+    the "[njw-brief]" and "[njw-launchpad]" mail bodies and the run log.
+  - **Sender pool** (`engine/sender_pool.py`, `config/sender_accounts.yaml`): with ONE mailbox nothing changes. With more, cold
+    sends rotate round-robin over enabled, untripped mailboxes under their own daily cap; a pool mailbox sends with
+    `Reply-To:` the primary (the one inbox the desk reads); a thread's replies and nudges leave from the mailbox that started it;
+    a mailbox trips at a 7-day hard-bounce rate of 2.0% or more with 20+ sends (recovers under 1.5%) or on a Gmail block code
+    (only that mailbox), a refused pool sign-in trips it 24 h and the e-mail goes once from the next one. Passwords come only
+    from env vars named in the YAML. `record_bounce` is fed by the inbox check's DSN handler. Operator tasks the code cannot do:
+    SPF / DKIM / DMARC per Workspace domain, two weeks of warm-up per new mailbox, a Gmail filter forwarding each pool
+    mailbox's mailer-daemon mail to the primary.
+  - **100% virtual walkthroughs** (`human_copy.WALKER`, `VERIFIED_WALKER`, `VIDEO_WALK`, `buyer_walk_line`, `agent_showing_line`,
+    `ATTENDANCE_RE`, also in `hc.lint`): no copy says the operator walks, visits or attends a property. Agents hear "my local
+    partner investor or a third-party field inspector will walk the property" or "a quick 5-minute FaceTime / video walkthrough"
+    (a partner is named only when `jv_partner_vault.best_partner` has a verified, willing-to-walk one; WeGoLook only as
+    "a third-party field inspection (a service like WeGoLook) arranged for this deal"); buyers hear "Our walkthrough window is
+    confirmed for <day and time>. Let me know if you or your contractor can walk it on-site during that slot."
+    `tests/virtual_mode_allowlist.txt` lists the reviewed source lines that may keep a banned-looking phrase.
+  - **Multi-state engine** (`config/state_profiles.yaml`, `engine/state_rules.py`): sellable states NJ, NY, PA, FL, TX, GA, OH,
+    IN (close days, attorney review, resale percent as a fraction of the sale for ALL seller costs, contract type, assignable,
+    double-close default, sources, `verify:` notes); `blocked_regulatory` IL, OK, SC are refused by `check_state`,
+    `verify_deal`, LOI / PSA generation and the partner picker. `verify_deal(deal)` re-computes buyer ROI (>= 18%), profit
+    (>= $45K) and the operator spread (>= $20K) from first principles and gives `buyer_max`. `offer_math.velocity_score` /
+    `partner_blast.velocity_rank` only RE-ORDER candidates (fast-close states, vacant, big spread, days on market, low flood) and
+    never admit a deal that fails a gate. NJ / NY / PA prices are unchanged (parity tests). The operator's numbers are kept where
+    research disagrees (Oklahoma regulates rather than bans wholesaling; Florida's 6.0% resale is likely low) and each
+    discrepancy is in the YAML's `verify` notes: check Georgia SB 485, Ohio R.C. 5301.95 and the Texas equitable-interest
+    wording with an attorney before any outreach there.
+  - **Scout batches** (`scripts/ingest_scout_batch.py`): reads `data/overnight_drops/*.json` (git-ignored) in the deals and
+    buyers schemas, re-verifies every deal with `state_rules.verify_deal`, screens every e-mail (role inbox, AOL, retired
+    domains, bounced, live DNS), writes `note_overnight.json` (buyers' `firm_target` items, then the deals' `upsert_lead` items,
+    human-only by default) and an audit report with reasons and no contact details. A real US state with no profile (NC, VA ...) is
+    reported as HAND-HANDLED (never in the note); a deal that fails only on our fee / spread floor ($20,000 unless the operator
+    passes `--min-spread`) is listed as `fee_below_floor` with its numbers.
+  - **CivilView harvester** (`scripts/harvest_nj_civilview.py`): active residential sheriff sales per county id to
+    `data/overnight_drops/nj_civilview_leads.csv` (no defendant names; plaintiff by lender / association label). Only 17 NJ
+    counties are on CivilView (verified 2026-11-18; Monmouth 8, Middlesex 73); Mercer, Somerset, Sussex and Warren are not.
+    robots.txt, one request per second, stop at the first refusal.
+  - **Pipeline health audit** (`python scripts/pipeline_health_audit.py [--json]`): daily-cap reachability, can_contact coverage of
+    every send entrypoint (an unmapped send site fails), no seller price in buyer copy, no attendance wording, blocked-state
+    refusal, JV PDF fee accuracy, public-doc leak guard, sender-pool no-op, self-mail exclusion. `agent_outreach.deliver` now calls
+    `contact_guard.can_contact` for cold first touches (the listing-agent path had hand-rolled gates only); `pick_cards` remains a
+    named WARN (it selects, `deliver` gates).
+  - Operational: the Mac's disk was at 100% on 2026-11-19 (agents' tools failed with ENOSPC); keep several GB free.
 - **Chat approvals go out through the connectors** (operator 2026-11-17): a YES or a dictated reply in a Claude chat is
   sent at once with the Gmail connector in the agent's own thread (business Gmail), calendar changes with the Calendar
   connector; the cloud desk's `sync_sent` imports it from Sent and closes the waiting reply, so nothing is sent twice.

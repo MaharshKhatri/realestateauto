@@ -49,6 +49,44 @@ class ContractBlocked(Exception):
         super().__init__(f"{doc_type}: " + "; ".join(reasons))
 
 
+class StateBlocked(ContractBlocked, ValueError):
+    """A blocked (IL / OK / SC) or unknown state: no offer document is generated (engine/state_rules.py, 2026-11-19).
+    A ValueError carrying the reason, and still a ContractBlocked so callers that catch the latter keep working."""
+
+
+def require_state(lead: Lead, doc_type: str = "loi") -> str:
+    """The lead's state code, or StateBlocked (ValueError with the reason) when the desk may not deal there."""
+    from core.states import lead_state
+    from engine import state_rules
+    st = lead_state(lead)
+    ok, reason = state_rules.check_state(st)
+    if not ok:
+        raise StateBlocked(doc_type, [reason])
+    ok, reason = state_rules.check_disclosure(st)
+    if not ok:
+        raise StateBlocked(doc_type, [reason])      # the state's required seller disclosure is unconfirmed: no paper
+    return st
+
+
+def assignment_refusal(state: str) -> str | None:
+    """Why no assignment document may be drafted in this state, or None. Pennsylvania (and any profile with assignable
+    false) never assigns a contract for a fee (Act 52 of 2024): the route is a direct purchase or a disclosed joint venture.
+    A state whose profile makes the same-day double close the default (Texas) never gets an assignment either."""
+    from core.states import assignable, name as state_name
+    from engine import state_rules
+    if not assignable(state):
+        return (f"A {state_name(state)} contract is never assigned for a fee (the profile says assignable: false): buy "
+                "directly in the operator's own name or a disclosed joint-venture entity (the JV agreement), one deed.")
+    try:
+        double = state_rules.profile(state).double_close_default
+    except ValueError:
+        double = False
+    if double:
+        return (f"{state_name(state)}: the safe structure is a same-day double close (profile double_close_default), so no "
+                "assignment document is drafted. Take title for one closing and resell (manage.py structure <id>).")
+    return None
+
+
 @dataclass
 class Gate:
     allowed: bool
@@ -215,6 +253,17 @@ def contract_gate(lead: Lead, doc_type: str, price: float | None, explicit_price
     v = lead.property.current_valuation
     gate = Gate(True)
     from core.states import lead_state, name as state_name
+    from engine import state_rules
+    state_ok, state_why = state_rules.check_state(lead_state(lead))
+    if not state_ok:
+        return Gate(False, [state_why])          # 2026-11-19: blocked / unknown state: no document of any kind
+    disc_ok, disc_why = state_rules.check_disclosure(lead_state(lead))
+    if not disc_ok:
+        return Gate(False, [disc_why])           # the state's seller disclosure is unconfirmed: no offer paper of any kind
+    if doc_type == "assignment":
+        refusal = assignment_refusal(lead_state(lead))
+        if refusal:
+            return Gate(False, [refusal])
     if doc_type in ("psa", "rider") and lead_state(lead) != "NJ":
         # the PSA draft and the Item 14 / Section 37 rider are New Jersey forms; a Pennsylvania agreement of sale and a
         # New York contract (drafted by the seller's attorney) come from the parties' attorneys
@@ -325,9 +374,12 @@ def build_loi(lead: Lead, price: float, today: date | None = None, *, keep_tenan
     review_end = nj_business_days_after(today, 3)
     from sqlalchemy.orm import object_session
 
-    from core.states import lead_state
+    from core.states import NEW_STATES
     from engine import deal_locks as dl
-    state = lead_state(lead)
+    state = require_state(lead)
+    if state in NEW_STATES:
+        return _build_loi_profile(lead, price, today, state, keep_tenant=keep_tenant, short_sale=short_sale,
+                                  deposit=deposit)
     if state != "NJ":
         return _build_loi_state(lead, price, today, state, keep_tenant=keep_tenant, short_sale=short_sale,
                                 deposit=deposit)
@@ -390,6 +442,85 @@ def build_loi(lead: Lead, price: float, today: date | None = None, *, keep_tenan
                             "title company's office."))
     blocks += [("p", f"This proposal expires at 5:00 p.m. on {valid:%B %d, %Y} unless accepted in writing."),
                ("sig", [signer, "Seller (acknowledging receipt; not binding)"])]
+    return Doc("loi", "Letter of Intent", blocks, price=price)
+
+
+def _build_loi_profile(lead: Lead, price: float, today: date, state: str, *, keep_tenant: bool | None = None,
+                       short_sale: bool | None = None, deposit: float | None = None) -> Doc:
+    """The LOI for FL / TX / GA / OH / IN (2026-11-19 national fast-close engine; config/state_profiles.yaml).
+
+    No attorney-review language (the profile says none exists); a short inspection (7-10 days) with the deposit fully
+    refunded if the Buyer cancels inside it; a fast close at a title company (a closing attorney in Georgia); the Buyer is
+    the operator or its designated purchasing entity (the 2026-11-18 principal wording, so no "and/or assigns"); Texas adds
+    the equitable-interest disclosure sentence. One page like every LOI."""
+    from sqlalchemy.orm import object_session
+
+    from engine import deal_locks as dl
+    from engine import state_rules
+    prof = state_rules.profile(state)
+    cfg = _cfg()
+    f = lead_facts(lead)
+    legal = property_legal(lead)
+    seller, _, estate = seller_parties(lead)
+    agent = next((c for c in lead.contacts if c.contact_type == ContactType.LISTING_AGENT and c.name), None)
+    valid = today + timedelta(days=int(cfg.get("loi_valid_days", 5)))
+    direct = dl.direct_buyer(object_session(lead), lead.id)
+    em = money(deposit_for(price, deposit))
+    ss = is_short_sale(lead) if short_sale is None else short_sale
+    days = prof.inspection_days
+    closer = "a Georgia closing attorney" if state == "GA" else f"a {prof.name} title company"
+    window = f"{prof.close_days_min}-{prof.close_days_max} days"
+    from_line = (f"From: {direct} (\"Buyer\")" if direct else
+                 f"From: {principal_name()} (\"Buyer\")" if ss else
+                 f"From: {principal_name()} (or designated purchasing entity, \"Buyer\")")
+    assign_line = principal_disclosure(state, ss, direct)
+    disclosures = ["Buyer is a real estate investor acting as a principal — **not a licensed real estate broker or agent** "
+                   "— and does not represent the Seller.", assign_line]
+    state_line = state_rules.disclosure_line(state)
+    if state_line:
+        disclosures.append(state_line)
+    disclosures.append("The Seller is free to consult an attorney or other advisor of its choice before signing. There is "
+                       "no obligation and no pressure to accept.")
+    rows = [["Deposit", f"{em}, held in escrow by {closer}, fully refundable if Buyer cancels during the inspection period"],
+            ["Inspection", f"{days} days from the effective date of the contract. Buyer may inspect and terminate for any "
+                           "reason in that time with a full refund of the deposit"],
+            ["Contract", f"Written on the {prof.contract_type}"],
+            ["Closing", (_net_close("after the effective date of the contract") if _net_on() else
+                         f"Within {window} after the effective date of the contract, or on the Seller's preferred date")
+                        + f", at {closer}; Seller's liens paid from the proceeds"],
+            ["Closing costs", f"Each party pays its customary {prof.name} closing costs; Seller pays the transfer taxes and "
+                              "fees the state imposes on the seller"]]
+    blocks: list[tuple[str, Any]] = [
+        ("h1", "Letter of Intent to Purchase Real Estate"),
+        ("p", f"Date: {today:%B %d, %Y}"),
+        ("p", f"To: {seller}" + (f", c/o {agent.name}{' — ' + agent.company if agent.company else ''} (listing agent)"
+                                 if agent else "")),
+        ("p", from_line),
+        ("p", f"Re: {legal['address']}" + (f", {legal['county']}" if legal.get("county") else "")),
+        ("p", "This letter states the main terms on which Buyer proposes to purchase the property. It is **not a binding "
+              "contract**: neither party is bound until a written contract is signed by everyone on title."),
+        ("table", [["Term", "Proposal"],
+                   ["Purchase price", money(price)],
+                   ["Payment", "All cash at closing; no mortgage or appraisal contingency"],
+                   ["Condition", "As-is, where-is; Seller makes no repairs; Buyer may remove left-behind items"],
+                   *rows,
+                   ["Possession", possession_line(lead, f, keep_tenant)],
+                   ["Title", f"Marketable and insurable title, insured by a {prof.name} title insurer"],
+                   *_net_rows()]),
+        ("h2", "Disclosures"),
+        ("ul", disclosures),
+    ]
+    if estate:
+        blocks.append(("p", "Estate sale: the agreement is signed by the court-appointed personal representative (Letters "
+                            "Testamentary or of Administration); any estate clearance is delivered at closing, and Buyer "
+                            "will work to the estate's timeline."))
+    if in_foreclosure(lead):
+        blocks.append(("p", "The property is the subject of a foreclosure action. The mortgage and any other liens are paid "
+                            "from the sale proceeds at closing. Buyer is not offering to stop, delay or negotiate the "
+                            "foreclosure and is not acting as the Seller's advisor; free counseling is available from "
+                            "HUD-approved housing counselors (1-800-569-4287)."))
+    blocks += [("p", f"This proposal expires at 5:00 p.m. on {valid:%B %d, %Y} unless accepted in writing."),
+               ("sig", [direct or f"{principal_name()}, Principal", "Seller (acknowledging receipt; not binding)"])]
     return Doc("loi", "Letter of Intent", blocks, price=price)
 
 
@@ -503,6 +634,7 @@ def _build_loi_state(lead: Lead, price: float, today: date, state: str, *, keep_
 
 
 def build_psa(lead: Lead, price: float, today: date | None = None) -> Doc:
+    require_state(lead, "psa")
     today = today or date.today()
     cfg = _cfg()
     f = lead_facts(lead)
@@ -604,6 +736,10 @@ def build_psa(lead: Lead, price: float, today: date | None = None) -> Doc:
 
 def build_assignment(lead: Lead, buyer: CashBuyer | None, assignee_price: float | None,
                      today: date | None = None) -> Doc:
+    st = require_state(lead, "assignment")
+    refusal = assignment_refusal(st)
+    if refusal:
+        raise StateBlocked("assignment", [refusal])
     from engine.deal_structure import correa_acknowledgment
     today = today or date.today()
     cfg = _cfg()
@@ -645,6 +781,7 @@ def build_assignment(lead: Lead, buyer: CashBuyer | None, assignee_price: float 
 
 
 def build_jv(lead: Lead, partner: str | None = None, split_pct: float | None = None) -> Doc:
+    require_state(lead, "jv")
     split = float(split_pct if split_pct is not None else _cfg().get("jv_split_pct", 50))
     legal = property_legal(lead)
     partner = partner or "________________________"
@@ -916,7 +1053,8 @@ def build_partner_buyout_agreement(property_address: str, county: str, state: st
              "and the review period, and funds 100% of the purchase and closing costs. Originating Principal has no "
              "personal liability for any deposit, purchase price or closing cost."),
             ("Walkthrough and review exit",
-             f"This Agreement is subject to Funding Principal approving a physical walkthrough and to {review}; if "
+             f"This Agreement is subject to Funding Principal approving a walkthrough of the Property (by Funding Principal or "
+             f"its contractor) and to {review}; if "
              "either party disapproves within that period, this Agreement ends with no penalty to either party."),
             ("Non-circumvention",
              f"For 12 months from the date above, Funding Principal and its affiliates will not contact the seller or "
@@ -973,6 +1111,7 @@ def generate(session: Session, lead: Lead, doc_type: str, *, price: float | None
              out_root: Path | None = None, today: date | None = None) -> Generated:
     if doc_type not in DOC_TYPES:
         raise ValueError(f"unknown document type {doc_type!r}; choose from {', '.join(DOC_TYPES)}")
+    require_state(lead, doc_type)          # 2026-11-19: a blocked / unknown state raises StateBlocked (a ValueError)
     explicit = price is not None
     if doc_type in ("loi", "psa", "rider"):
         price = price if explicit else default_price(lead)

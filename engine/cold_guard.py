@@ -125,17 +125,19 @@ def bounces_since(session: Session, since: datetime, *, strict: bool = False) ->
 
 
 def cold_sent_since(session: Session, since: datetime) -> int:
-    """Cold e-mails since a naive-UTC time: B2B pitches / nudges and listing-agent e-mails to agents who never wrote
-    back (interactions are stored in Eastern time)."""
-    from db.models import FirmOutbox, Interaction
+    """Cold e-mails since a naive-UTC time: B2B pitches / nudges, partner / buyer notes and listing-agent e-mails to agents
+    who never wrote back (interactions are stored in Eastern time). External sends only (`throughput.is_external_send`:
+    a self-mail never counts). Partner notes are in the count because their bounces are in the bounce log: leaving them
+    out made the bounce RATE (bounces / sends) read high enough to pause every cold e-mail (2026-11-18)."""
+    from db.models import FirmOutbox
+    from engine import throughput
     from engine.gmail_autopilot import now_eastern
     firm = int(session.scalar(select(func.count(FirmOutbox.id)).where(
-        FirmOutbox.status == "sent", FirmOutbox.sent_at >= since,
-        FirmOutbox.kind.in_(("pitch", "followup", "buyer_note")))) or 0)
+        FirmOutbox.status == "sent", FirmOutbox.sent_at >= since, throughput.firm_external_clause(),
+        FirmOutbox.kind.in_(("pitch", "followup", "buyer_note", "partner_note")))) or 0)
     since_et = now_eastern(since.replace(tzinfo=timezone.utc)).replace(tzinfo=None)
-    rows = session.execute(select(Interaction.debrief_json).where(
-        Interaction.channel.in_(("email_smtp", "email_gmail")), Interaction.occurred_at >= since_et)).all()
-    return firm + sum(1 for (d,) in rows if not (d or {}).get("engaged"))
+    rows = throughput.external_interaction_rows(session, since_et)
+    return firm + sum(1 for _i, d in rows if not d.get("engaged"))
 
 
 # -- the gate -------------------------------------------------------------------------------------------------------
@@ -179,8 +181,9 @@ def reset(session: Session, now: datetime | None = None) -> str:
 # -- ramp -----------------------------------------------------------------------------------------------------------
 def first_b2b_day(session: Session) -> date | None:
     from db.models import FirmOutbox
-    first = session.scalar(select(func.min(FirmOutbox.sent_at)).where(FirmOutbox.status == "sent",
-                                                                       FirmOutbox.kind == "pitch"))
+    from engine import throughput
+    first = session.scalar(select(func.min(FirmOutbox.sent_at)).where(
+        FirmOutbox.status == "sent", FirmOutbox.kind == "pitch", throughput.firm_external_clause()))
     return first.date() if first else None
 
 
@@ -200,6 +203,7 @@ def first_touch_cap(session: Session, ceiling: int, today: date | None = None) -
 def quiet_inbox(session: Session, now: datetime | None = None) -> str | None:
     """No B2B reply in 5 business days with 25+ first touches out: likely the spam folder (a seed test tells)."""
     from db.models import FirmOutbox, FirmReply
+    from engine import throughput
     t = _utc(now)
     since, d = t, 0
     while d < 5:
@@ -207,7 +211,8 @@ def quiet_inbox(session: Session, now: datetime | None = None) -> str | None:
         if since.weekday() < 5:
             d += 1
     sent = int(session.scalar(select(func.count(FirmOutbox.id)).where(
-        FirmOutbox.status == "sent", FirmOutbox.kind == "pitch", FirmOutbox.sent_at >= since)) or 0)
+        FirmOutbox.status == "sent", FirmOutbox.kind == "pitch", FirmOutbox.sent_at >= since,
+        throughput.firm_external_clause())) or 0)
     first = first_b2b_day(session)
     if sent < 25 or first is None or first > since.date():
         return None
@@ -312,19 +317,20 @@ def delayed(session: Session, addr: str | None, now: datetime | None = None, day
 
 
 def bounce_split(session: Session, now: datetime | None = None, days: float = 7) -> dict[str, str]:
-    """7-day bounce rate for listing-agent openers and for partner / buyer notes, kept apart (run log, counts only)."""
-    from db.models import FirmOutbox, Interaction
+    """7-day bounce rate for listing-agent openers and for partner / buyer notes, kept apart (run log, counts only).
+    External sends only (`throughput.is_external_send`)."""
+    from db.models import FirmOutbox
+    from engine import throughput
     from engine.gmail_autopilot import now_eastern
     since = _utc(now) - timedelta(days=days)
     bounced = set(bounces_since(session, since))
     partner_kinds = ("partner_note", "buyer_note", "pitch", "followup")
     firm_rows = session.execute(select(FirmOutbox.to_email).where(
-        FirmOutbox.status == "sent", FirmOutbox.sent_at >= since, FirmOutbox.kind.in_(partner_kinds))).all()
+        FirmOutbox.status == "sent", FirmOutbox.sent_at >= since, throughput.firm_external_clause(),
+        FirmOutbox.kind.in_(partner_kinds))).all()
     firm_to = {str(e or "").lower() for (e,) in firm_rows}
     since_et = now_eastern(since.replace(tzinfo=timezone.utc)).replace(tzinfo=None)
-    rows = session.execute(select(Interaction.debrief_json).where(
-        Interaction.channel.in_(("email_smtp", "email_gmail")), Interaction.occurred_at >= since_et)).all()
-    openers = sum(1 for (d,) in rows if not (d or {}).get("engaged"))
+    openers = sum(1 for _i, d in throughput.external_interaction_rows(session, since_et) if not d.get("engaged"))
     b_partner = len([b for b in bounced if b in firm_to])
     b_open = len(bounced) - b_partner
     return {"openers": f"{b_open}/{openers}", "partners": f"{b_partner}/{len(firm_rows)}"}
@@ -368,8 +374,38 @@ CLOCK_KEY = "cold_clock"
 
 
 def gap_minutes() -> tuple[float, float]:
+    """The shared clock's gap range in minutes: the configured range, shrunk by `throughput.gap_scale()` just enough that
+    the 110 cold e-mails of the plan fit the cold window (the configured mean of 5.5 minutes caps a 10-hour window at ~109)."""
+    from engine import throughput
     lo, hi = (float(x) for x in ((settings().get("outreach") or {}).get("cold_gap_minutes") or [4.5, 6.5])[:2])
-    return lo, hi
+    k = throughput.gap_scale()
+    return lo * k, hi * k
+
+
+def floor_minutes() -> float:
+    """Never sooner than this after the last cold e-mail: the configured `cold_gap_floor_minutes` (3.5), NOT scaled with
+    the gap (2026-11-19 review: scaling it by 0.79 let cold mail go every ~2.8 minutes, under the documented floor)."""
+    out = settings().get("outreach") or {}
+    return float(out.get("cold_gap_floor_minutes", (out.get("cold_gap_minutes") or [4.5])[0]))
+
+
+def seconds_until_ok(session: Session, now: datetime | None = None) -> float:
+    """Seconds until `cold_gap_ok` opens (0 = now). Used by the in-run cold drain to sleep exactly as long as needed."""
+    if cold_gap_ok(session, now):
+        return 0.0
+    st = _state(session, CLOCK_KEY)
+    try:
+        target = datetime.fromisoformat(st["next_ok"])
+    except (KeyError, ValueError):
+        return 0.0
+    out = settings().get("outreach") or {}
+    target -= timedelta(minutes=float(out.get("cold_gap_slack_minutes", 1.5)))
+    try:
+        if st.get("last"):
+            target = max(target, datetime.fromisoformat(st["last"]) + timedelta(minutes=floor_minutes()))
+    except ValueError:
+        pass
+    return max(0.0, (target - _utc(now)).total_seconds())
 
 
 def shared_clock() -> bool:
@@ -394,7 +430,7 @@ def cold_gap_ok(session: Session, now: datetime | None = None) -> bool:
     out = settings().get("outreach") or {}
     slack = float(out.get("cold_gap_slack_minutes", 1.5))
     target -= timedelta(minutes=slack)
-    floor_min = float(out.get("cold_gap_floor_minutes", gap_minutes()[0]))
+    floor_min = floor_minutes()
     try:
         floor = datetime.fromisoformat(st["last"]) + timedelta(minutes=floor_min) if st.get("last") else None
     except ValueError:
@@ -456,7 +492,8 @@ def on_pace(sent_today: int, daily_cap: int, t: datetime, slack: int = 1) -> boo
     the day's sends never bunch up in the morning; whatever an earlier hour didn't use is made up later."""
     if daily_cap <= 0 or sent_today >= daily_cap:
         return False
-    start, end = send_window()
+    from engine import throughput
+    start, end = throughput.pace_window()          # the cold window (8:30-6:30 with quiet hours), not 8-8
     hours = (t.hour + t.minute / 60) - start
     frac = min(1.0, max(0.0, hours / max(end - start, 1)))
     allowed = -(-daily_cap * frac // 1) + slack                # ceil(cap x elapsed share) + slack

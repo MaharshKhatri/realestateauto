@@ -444,7 +444,7 @@ def lead_ids_on(session: Session, day: date) -> set[int]:
 def block_script(letter: str, session: Session | None = None) -> list[str]:
     """One word-for-word script for every row in a block (the operator is new to real estate: spoken lines, not
     hints). The row says which number to use. "Proof of funds?" is answered from the vault (`pof_answer`)."""
-    from engine.human_copy import operator
+    from engine.human_copy import operator, walk_sentence
     from engine.jv_partner_vault import pof_answer
     op = operator()
     full = op["name"] or op["first"] or "your name"
@@ -469,7 +469,7 @@ def block_script(letter: str, session: Session | None = None) -> list[str]:
         '5) "Are you a wholesaler?" / "Will you assign?": "I\'m an investor. I may buy it myself or assign the contract '
         'to a partner investor. That\'s in writing, and the seller\'s attorney reviews everything."',
         f'6) "Proof of funds?": "{pof_answer(session)}"  7) "Want to see it?": "Photos or a short video '
-        'first, please. My partner walks it during the inspection period."',
+        f'first, please. {walk_sentence()}"',
         '8) Anything else: "Good question. Let me check and get back to you."',
         f'Voicemail: "Hi [first name], this is {full}, {phone}, about [street]. Please call me back at {phone}. '
         'Thanks."',

@@ -1,0 +1,11 @@
+# 100% virtual operation (operator 2026-11-18): the source scan in tests/test_virtual_mode_copy.py flags any string in
+# engine/, scripts/, agents/, web/, swarm/, core/, site/, config/ and .claude/commands/ that says the operator walks, drives
+# to, meets at, visits or attends a property in person ("I'll meet you there", "we're walking it Thursday", "I'll stop by",
+# "see you at 2", ...). A line that has to say such a thing for a legitimate reason is listed here:
+#
+#   <repo-relative path> TAB <exact text that appears in the flagged string> TAB <reason>
+#
+# Lines starting with # are comments. Every entry must still match a flagged string, or the test fails (no stale entries).
+# Never list a template that a counterparty reads.
+engine/gv_bridge.py	i'?ll be there|i will be there	A regex that READS a buyer's text confirming a walkthrough ("I'll be there"); nothing here is sent
+scripts/pipeline_health_audit.py	I'd like to walk it, POF attached.	A simulated PARTNER reply text the audit feeds to the JV-hold reader (a buyer saying he wants to walk it); nothing here is sent

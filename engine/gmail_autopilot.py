@@ -60,6 +60,7 @@ from db.models import Contact, ContactType, InboundReply, Interaction, Lead, Swa
 from engine import agent_outreach as ao
 from engine import daniels_law as dl
 from engine import human_copy as hc
+from engine import throughput as tp
 
 log = logging.getLogger(__name__)
 
@@ -937,6 +938,23 @@ def writer_contact(lead: Lead, from_email: str | None, from_name: str | None,
     return Contact(lead_id=card.lead_id, contact_type=card.contact_type, name=name, email=addr, company=card.company)
 
 
+def _charge_pool_mailbox(session: Session, mail: Mail, now: datetime | None) -> None:
+    """Tell the sender pool which mailbox a delivery failure belongs to (engine/sender_pool.py): a hard bounce counts toward
+    that mailbox's rate, a Gmail block code trips it, a soft failure counts nothing. By the sent Message-ID in the notice,
+    else (no id in it) by the address the last mailbox wrote to. A no-op with one mailbox; never breaks the inbox check."""
+    try:
+        from engine import sender_pool
+        if not sender_pool.pool_active():
+            return
+        keys = list(mail.bounced_ids) or ([*mail.bounced_addresses, *mail.delayed_addresses] if mail.block_code
+                                          else list(mail.bounced_addresses))
+        hard = not mail.soft_bounce and not mail.delayed_addresses          # a delay notice is never a hard bounce
+        for key in dict.fromkeys(keys):
+            sender_pool.record_bounce(session, key, hard=hard, block_code=mail.block_code, now=now)
+    except Exception as exc:                    # noqa: BLE001 - the bounce is already handled; the pool is telemetry
+        log.warning("sender pool: could not record a bounce: %s", type(exc).__name__)
+
+
 def handle(session: Session, mail: Mail, known: Known, now: datetime | None = None) -> InboundReply | None:
     """Store one matched message and act on it. Raises IntegrityError when another process got it first."""
     from engine import reply_negotiator as rn
@@ -947,7 +965,9 @@ def handle(session: Session, mail: Mail, known: Known, now: datetime | None = No
             cold_guard.record_delayed(session, mail.delayed_addresses, now)
         if mail.block_code:
             from engine import cold_guard
-            cold_guard.note_error(session, f"bounce {mail.block_code}", now)   # spam / rate block: cold mail stops
+            # spam / rate block: cold mail stops 7 days. The pause is set from the code itself: note_error("bounce 5.7.1")
+            # could not recognise a plain 5.7.1 (it needs the spam words that sit next to it in the notice's own text)
+            cold_guard.pause(session, float(cold_guard.cfg().get("block_pause_days", 7)), f"Gmail {mail.block_code}", now)
         leads = {known.thread[m] for m in mail.bounced_ids if m in known.thread}
         q = select(Contact).where(Contact.contact_type == ContactType.LISTING_AGENT, Contact.email.is_not(None))
         hit = [c for c in session.scalars(q.where(func.lower(Contact.email).in_(mail.bounced_addresses)))] \
@@ -955,6 +975,7 @@ def handle(session: Session, mail: Mail, known: Known, now: datetime | None = No
         if not hit and leads:
             hit = [c for c in session.scalars(q.where(Contact.lead_id.in_(leads)))]
         firm_bounced(session, mail)
+        _charge_pool_mailbox(session, mail, now)
         if not hit:
             return None
         row = InboundReply(message_id=mail.message_id, lead_id=hit[0].lead_id, contact_id=hit[0].id,
@@ -1893,14 +1914,17 @@ def pick_cards(session: Session, limit: int, now: datetime | None = None) -> tup
     from engine import deal_locks as dl
     global last_pick_stats
     last_pick_stats = {"deck": len(deck["cards"]), "locked": 0}
+    refused_today = tp.skipped_leads(session, now)        # cards the drip refused today (they must not head every run)
     for c in deck["cards"]:
         if c.get("lead_id") and (dl.human_only(session, lead_id=c["lead_id"]) or dl.dead_reason(session, c["lead_id"])):
             last_pick_stats["locked"] += 1
             continue                               # human-only / dead deal: nothing automatic to this agent
         why = auto_sendable(c)
-        item = {"lead_id": c["lead_id"], "address": c["address"], "kind": c["kind"], "touch": c["touch"],
-                "agent": (c.get("agent") or {}).get("name")}
         addr = str((c.get("agent") or {}).get("email") or "").strip().lower()
+        item = {"lead_id": c["lead_id"], "address": c["address"], "kind": c["kind"], "touch": c["touch"],
+                "agent": (c.get("agent") or {}).get("name"), "email": addr}
+        if why is None and c["lead_id"] in refused_today and int(c.get("touch") or 1) <= 1:
+            why = "refused earlier today by a cold-mail check: the next card goes instead"
         if why is None and addr and int(c.get("touch") or 1) <= 1 and addr in busy:
             why = ("this agent already got a new e-mail from us in the last "
                    + (f"{int(gap // 24)} days" if gap % 24 == 0 else f"{gap:g} hours"))
@@ -1956,7 +1980,7 @@ def run_daily_outbound_autopilot(limit: int | None = None, *, now: datetime | No
     if picked is None:
         limit = limit or autopilot.daily_goal()
         with session_scope() as s:
-            room = int((settings().get("outreach", {}) or {}).get("daily_email_limit", 25)) - ao.sent_last_24h(
+            room = tp.cold_limit() - ao.sent_last_24h(
                 s, now, cold_only=True)
             picked, skipped = pick_cards(s, max(0, min(limit, room)), now)
         campaign.skipped = skipped[:30]
@@ -2014,7 +2038,7 @@ def start_campaign(limit: int | None = None, *, now: datetime | None = None, smt
             raise CampaignError("Already sending today's batch.")
         limit = limit or autopilot.daily_goal()
         with session_scope() as s:
-            room = int((settings().get("outreach", {}) or {}).get("daily_email_limit", 25)) - ao.sent_last_24h(
+            room = tp.cold_limit() - ao.sent_last_24h(
                 s, now, cold_only=True)
             if room <= 0:
                 raise CampaignError("You've sent 25 e-mails in the last 24 hours (Gmail's safe pace); the next "
@@ -2319,7 +2343,7 @@ last_drip_skip = ""    # why the last drip_openers() call sent nothing (run log 
 
 
 def drip_openers(limit: int, *, now: datetime | None = None, smtp_factory: Any = None,
-                 sleep: Callable[[float], Any] | None = None) -> dict[str, Any] | None:
+                 sleep: Callable[[float], Any] | None = None, follow_cap: int | None = None) -> dict[str, Any] | None:
     """The scale-up drip (operator 2026-11-14: 80 listing-agent openers a day, 4.5-6.5 minutes apart, every day 8-8).
 
     Called on every desk run. At most ONE new cold opener per run, and only when (1) today's openers are under `limit`,
@@ -2327,6 +2351,8 @@ def drip_openers(limit: int, *, now: datetime | None = None, smtp_factory: Any =
     cold clock allows it (`cold_guard.cold_gap_ok`; partner notes share it). Day-3 / Day-7 nudges on unanswered threads
     and Touch 2 cards ride along in the same run (up to `outreach.drip_followups_per_run`, 25-60 s apart): they are
     "on top" of the 80 and don't move the clock. The same picks, gates, caps and logging as the 🚀 batch.
+    `follow_cap` = how many nudges / Touch 2 cards ride along (None = `throughput.followups_per_run()`; the in-run cold
+    drain passes 0 so it sends only clock-gated openers).
     None = nothing due (off day, outside send hours, cold mail paused, nothing to send)."""
     from engine import cold_guard
     global last_drip_skip
@@ -2344,7 +2370,7 @@ def drip_openers(limit: int, *, now: datetime | None = None, smtp_factory: Any =
         last_drip_skip = "smtp"
         return None
     today = t.date().isoformat()
-    follow_cap = int((settings().get("outreach") or {}).get("drip_followups_per_run", 3))
+    follow_cap = tp.followups_per_run() if follow_cap is None else max(0, int(follow_cap))
     with session_scope() as s:
         why_paused = cold_guard.paused(s, now)
         if why_paused:
@@ -2366,21 +2392,31 @@ def drip_openers(limit: int, *, now: datetime | None = None, smtp_factory: Any =
                                          note_share=n_sent / max(n_cap, 1), notes_waiting=waiting and n_sent < n_cap,
                                          priority=fo.pof_note_waiting(s)):
                 opener_ok, yielded = False, True
-        room = int((settings().get("outreach", {}) or {}).get("daily_email_limit", 25)) - ao.sent_last_24h(
-            s, now, cold_only=True)
+        room = tp.cold_limit() - ao.sent_last_24h(s, now, cold_only=True)
         # a wide pick window: due nudges come first in deck order and must not crowd out the opener (2026-11-14: the
-        # first drip run found 7 nudges and no opener in a 7-card window)
-        picked, _skipped = pick_cards(s, max(0, min(room, follow_cap + 30)), now)
-    chosen, opener = [], None
-    for item in picked:
-        if item["kind"] in ("followup", "touch2"):
-            if sum(1 for c in chosen if c["kind"] in ("followup", "touch2")) < follow_cap:
-                chosen.append(item)
-        elif opener is None and opener_ok:
-            opener = item
-    if opener is not None:
-        chosen.append(opener)                      # the new cold e-mail goes last, after the thread follow-ups
-    if not chosen:
+        # first drip run found 7 nudges and no opener in a 7-card window). The deck takes ~2.5 minutes to build, so a
+        # run's later calls reuse its picks (`tp.pick_cache_minutes`) instead of building it again.
+        picked, _skipped = _drip_picks(s, max(0, min(room, follow_cap + 30)), now)
+    followups = [c for c in picked if c["kind"] in ("followup", "touch2")][:follow_cap]
+    # Every opener candidate in deck order. A card the cold-mail checks refuse (role inbox, dead domain, bounced / delayed
+    # address, unconfirmed listing, cold-hold ZIP) costs NO slot: it is counted by reason and the next clean card goes
+    # (2026-11-19: only the first opener card was ever tried, so one refused card at the head of the deck blocked every run).
+    candidates: list[dict[str, Any]] = []
+    clean = 0
+    if opener_ok:
+        with session_scope() as s:
+            for item in picked:
+                if item["kind"] in ("followup", "touch2"):
+                    continue
+                code = tp.precheck(s, item, now)
+                if code:
+                    tp.count_skip(s, code, now=now)
+                    tp.remember_skip(s, item["lead_id"], now, code)
+                    continue
+                clean += 1
+                candidates.append(item)
+            tp.note_clean(s, clean, now)
+    if not followups and not candidates:
         # why nothing went (counts-only run log): over the day's limit / a note's turn / the 24-hour cap / no card to
         # pick / no opener card / off pace / the cold clock
         last_drip_skip = ("limit" if sent_today >= limit else "yield_note" if yielded
@@ -2397,21 +2433,53 @@ def drip_openers(limit: int, *, now: datetime | None = None, smtp_factory: Any =
             last_drip_skip += f" deck={last_pick_stats.get('deck', 0)} locked={last_pick_stats.get('locked', 0)} " + \
                 " ".join(f"{k}={v}" for k, v in sorted(codes.items()))
         return None
+    sent_ids: set[int] = set()
+    opener: dict[str, Any] | None = None
+    attempts = 0
     with _campaign_lock:
         if campaign.running:
             last_drip_skip = "busy"
             return None
         campaign.__init__()
-        campaign.running, campaign.total = True, len(chosen)
+        campaign.running, campaign.total = True, len(followups) + min(1, len(candidates))
         campaign.started_at = datetime.now().isoformat(timespec="seconds")
     try:
-        run_daily_outbound_autopilot(now=now, smtp_factory=smtp_factory, sleep=sleep, picked=chosen)
+        # first pass: the thread follow-ups, then the first clean opener; if that opener is refused at send time, the next
+        # clean candidate goes in the same run (a skip never uses the slot), up to `backfill_attempts`
+        todo = [*([*followups, candidates[0]] if candidates else followups)]
+        rest = candidates[1:]
+        max_tries = int(tp.cfg().get("backfill_attempts", 6))
+        while todo:
+            run_daily_outbound_autopilot(now=now, smtp_factory=smtp_factory, sleep=sleep, picked=todo)
+            sent_ids = {x["lead_id"] for x in campaign.log if x.get("status") == "sent"}
+            cand = todo[-1] if todo[-1] in candidates else None
+            attempts += 1 if cand is not None else 0
+            if cand is not None and cand["lead_id"] in sent_ids:
+                opener = cand
+                break
+            if cand is not None:
+                entry = next((x for x in reversed(campaign.log)
+                              if x.get("lead_id") == cand["lead_id"] and x.get("status") != "sent"), None)
+                if entry is None:
+                    break                                 # never tried (a stop or a fatal Gmail error came first): no skip
+                why = str(entry.get("reason") or "")
+                with session_scope() as s:
+                    code = tp.reason_code(why)
+                    tp.count_skip(s, code, now=now)
+                    if code not in tp.TRANSIENT_CODES:        # a card-specific refusal keeps the card out of today's picks
+                        tp.remember_skip(s, cand["lead_id"], now, code)
+                if (code in tp.TRANSIENT_CODES or "limit" in why or "paused" in why or "quiet hours" in why
+                        or getattr(campaign, "message", "").startswith(("Stopped", "Gmail daily"))):
+                    break                                 # every candidate would be refused the same way: stop here
+            if not rest or attempts >= max_tries:
+                break
+            todo = [rest.pop(0)]
+            campaign.total += 1
     finally:
         campaign.running = False
         campaign.finished_at = datetime.now().isoformat(timespec="seconds")
-    sent_ids = {x["lead_id"] for x in campaign.log if x.get("status") == "sent"}
-    opened = int(opener is not None and opener["lead_id"] in sent_ids)
-    nudged = sum(1 for c in chosen if c is not opener and c["lead_id"] in sent_ids)
+    opened = int(opener is not None)
+    nudged = sum(1 for c in followups if c["lead_id"] in sent_ids)
     with session_scope() as s:
         ai = 0
         if opened:
@@ -2427,9 +2495,43 @@ def drip_openers(limit: int, *, now: datetime | None = None, smtp_factory: Any =
         ai_today = int(state.get("ai_openers") or 0) + ai
         row.value_json = {**state, "sent_total": sent_today + opened, "nudges": int(state.get("nudges") or 0) + nudged,
                           "ai_openers": ai_today, "limit": limit, "last": t.isoformat(timespec="seconds")}
+    if not opened and not nudged:
+        last_drip_skip = "all_refused" if attempts else "nothing_sent"
     return {"started": True, "sent": opened + nudged, "openers": opened, "followups": nudged,
             "openers_today": sent_today + opened, "openers_ai_today": ai_today, "yielded": int(yielded),
-            "message": campaign.message}
+            "refused": attempts - opened, "message": campaign.message}
+
+
+_PICKS: dict[str, Any] = {}
+
+
+def reset_pick_cache() -> None:
+    _PICKS.clear()
+
+
+def _drip_picks(session: Session, limit: int, now: datetime | None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """pick_cards, reusing this process's last deck picks for `pick_cache_minutes` inside a desk run (live clock only:
+    a test or a replay passes `now` and always builds fresh). Cards already sent or refused leave the cache."""
+    import time as _t
+    if now is not None or not tp.enabled():
+        return pick_cards(session, limit, now)
+    ttl = float(tp.cfg().get("pick_cache_minutes", 20)) * 60
+    key = now_eastern(None).date().isoformat()
+    hit = _PICKS.get("v")
+    if hit and hit["day"] == key and _t.monotonic() - hit["at"] < ttl and hit["limit"] >= limit:
+        gone = tp.skipped_leads(session, None) | _contacted_since(session, hit["stamp"])
+        left = [c for c in hit["picked"] if c["lead_id"] not in gone]
+        if any(c["kind"] not in ("followup", "touch2") for c in left):
+            return left[:limit], hit["skipped"]
+    picked, skipped = pick_cards(session, limit, now)
+    _PICKS["v"] = {"day": key, "at": _t.monotonic(), "limit": limit, "picked": list(picked), "skipped": skipped,
+                   "stamp": now_eastern(None)}
+    return picked, skipped
+
+
+def _contacted_since(session: Session, stamp: datetime) -> set[int]:
+    return {int(i) for (i,) in session.execute(select(Interaction.lead_id).where(
+        Interaction.occurred_at >= stamp, Interaction.channel.in_(("email_smtp", "email_gmail", "email"))).distinct())}
 
 
 def send_custom_reply(session: Session, lead_id: int, text: str, *, subject: str | None = None,
@@ -2707,7 +2809,7 @@ def status(session: Session, now: datetime | None = None) -> dict[str, Any]:
             "auto_send_touch2": bool(_cfg().get("auto_send_touch2", True)),
             "goal": autopilot.daily_goal(),
             "sent_24h": ao.sent_last_24h(session, now),
-            "daily_email_limit": int((settings().get("outreach", {}) or {}).get("daily_email_limit", 25)),
+            "daily_email_limit": tp.cold_limit(),
             "today": {"emails_sent": emails, "replies_found": replies, "offers_delivered": offers},
             "poll": {"running": poller.running, "last": poller.last, "last_poll": st.get("last_poll"),
                      "next_at": nxt.isoformat(timespec="seconds") if nxt else None,

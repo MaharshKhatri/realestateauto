@@ -304,6 +304,11 @@ def firm_offer(lead: Any, session: Any = None, *, today: date | None = None,
                check_certainty: bool = True) -> FirmOffer:
     from engine.underwriter import asking_price, known_debt
     p = lead.property
+    from core.states import property_state
+    from engine import state_rules
+    ok_state, why_state = state_rules.check_state(property_state(p))      # 2026-11-19: IL / OK / SC never get a number
+    if not ok_state:
+        return FirmOffer("skip", reasons=[why_state])
     v = p.current_valuation
     if v is None or not v.arv_estimate:
         return FirmOffer("skip", reasons=["not underwritten"])
@@ -366,6 +371,57 @@ def firm_offer(lead: Any, session: Any = None, *, today: date | None = None,
         return out
     out.tier = "firm"
     return out
+
+
+# -- deal velocity (2026-11-19, national fast-close engine) ----------------------------------------------
+VELOCITY_SPREAD_FLOOR = 45_000.0       # the end buyer's profit floor: spread above it earns points
+VELOCITY_SPREAD_SPAN = 105_000.0       # ...up to a $150,000 spread
+VELOCITY_SLOWEST_CLOSE = 40.0          # days: the midpoint of a close this slow earns no speed points
+
+
+def _fact(facts: Any, key: str) -> Any:
+    if isinstance(facts, dict):
+        return facts.get(key)
+    return getattr(facts, key, None)
+
+
+def velocity_score(facts: Any) -> float:
+    """How fast and how fat a deal is, 0-100 (a higher score closes sooner). Pure; it ONLY re-orders candidates and breaks
+    ties: it never admits a deal that fails the economics gate, a blocked state, a human-only lock or a pass.
+
+    `facts` is a dict (or an object with these attributes): state (code, name or ZIP), vacant (bool), spread (dollars: the
+    end buyer's profit or the deal spread), dom (days on market), flood (1-10, 1 = safest, None = unknown). Points:
+    35 closing speed (the profile's midpoint close: 7-14 day states top out, NJ 25-40 earns about a quarter, NY about
+    a tenth), 25 spread above the $45,000 floor (full at $150,000), 15 days on market (full at 180 days), 15 vacant,
+    10 flood (1-3 full, 4-10 falling to 0, unknown = 5, neutral). A blocked / unsupported state scores 0."""
+    from engine import state_rules
+    state = state_rules.normalize_state(_fact(facts, "state")) or None
+    if state is None or not state_rules.check_state(state)[0]:
+        return 0.0
+    p = state_rules.profile(state)
+    mid = (p.close_days_min + p.close_days_max) / 2.0
+    speed = 35.0 * min(1.0, max(0.0, (VELOCITY_SLOWEST_CLOSE - mid) / (VELOCITY_SLOWEST_CLOSE - 10.5)))
+
+    def _f(key: str) -> float | None:
+        try:
+            x = float(_fact(facts, key))
+        except (TypeError, ValueError):
+            return None
+        return x if math.isfinite(x) else None
+
+    spread = _f("spread")
+    fat = 25.0 * min(1.0, max(0.0, (spread - VELOCITY_SPREAD_FLOOR) / VELOCITY_SPREAD_SPAN)) if spread is not None else 0.0
+    dom = _f("dom")
+    stale = 15.0 * min(1.0, max(0.0, dom / 180.0)) if dom is not None else 0.0
+    vacant = 15.0 if _fact(facts, "vacant") in (True, 1, "1", "true", "True", "yes") else 0.0
+    flood = _f("flood")
+    if flood is None or not 1 <= flood <= 10:
+        water = 5.0
+    elif flood <= 3:
+        water = 10.0
+    else:
+        water = 10.0 * (10.0 - flood) / 7.0
+    return round(speed + fat + stale + vacant + water, 2)
 
 
 def store(session: Any, lead: Any, f: FirmOffer | None = None) -> FirmOffer:

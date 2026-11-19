@@ -148,7 +148,10 @@ def pick(session: Session, county: str, limit: int, *, now: datetime | None = No
     (`off_market=True`); every automatic note today is about an MLS listing."""
     from engine import deal_desk as dd
     from engine import firm_outbox as fo
+    from engine import state_rules
     from engine.streams import s1_acquisitions as s1
+    if state and not state_rules.check_state(state)[0]:
+        return []                          # 2026-11-19: a blocked (IL OK SC) or unknown state is never pitched
     now = now or utcnow()
     county = _county(county)
     no_mail, no_domain, no_office = blocked(session, county, now, recent_days, key, partner_gap_days, lead_id)
@@ -544,6 +547,11 @@ def auto_spec(lead: Any, stage: str) -> dict[str, Any] | None:
     price = float(lead.offer_amount or 0)
     if not county or not price:
         return None
+    if p is not None:
+        from core.states import property_state
+        from engine import state_rules
+        if not state_rules.check_state(property_state(p))[0]:
+            return None                    # 2026-11-19: no automatic partner note on a blocked / unknown state
     if auto_cfg().get("economics_gate", True):
         # 4.3: never a generic note on a deal with blank or sub-threshold economics, a tabled deal, or one we stepped
         # back from at the seller's floor
@@ -577,6 +585,54 @@ def auto_spec(lead: Any, stage: str) -> dict[str, Any] | None:
             "subject": f"As-is {product} in {county} County", "buyer_body": f"{head} {ask}",
             "agent_body": f"{head} {ask}",
             "partner_gap_days": float(auto_cfg().get("recipient_gap_days", 14)), "ai_openers": True}
+
+
+# -- deal velocity (2026-11-19): fast-close deals rise in the day's send queue ---------------------------------
+def velocity_facts(lead: Any) -> dict[str, Any]:
+    """The facts `offer_math.velocity_score` reads, from a lead: its state, vacancy, days on market, the end buyer's profit
+    at our price (the spread over the $45,000 floor) and a flood score when the property record carries one. Never raises:
+    a lead with missing facts scores on what it has."""
+    from sqlalchemy.orm import object_session
+
+    from core.states import property_state
+    out: dict[str, Any] = {"state": None, "vacant": None, "dom": None, "flood": None, "spread": None}
+    p = getattr(lead, "property", None) if lead is not None else None
+    if p is None:
+        return out
+    out["state"] = property_state(p)
+    try:
+        sig = {str(getattr(s.signal_type, "value", s.signal_type)) for s in p.active_signals}
+        out["vacant"] = "VACANT" in sig or str(getattr(lead, "occupancy_status", "") or "").upper() == "VACANT"
+        from engine import offer_math as om
+        lst = om.listing_for(object_session(lead), lead)
+        out["dom"] = getattr(lst, "days_on_market", None) if lst is not None else None
+        raw = getattr(p, "raw_json", None) or {}
+        out["flood"] = raw.get("flood_score") if isinstance(raw, dict) else None
+        e = deal_economics(lead)
+        out["spread"] = e["profit"] if e else None
+    except Exception:                                      # noqa: BLE001 - ranking facts are best effort
+        log.exception("velocity facts failed")
+    return out
+
+
+def velocity_rank(items: Any, facts_of: Any = None) -> list[Any]:
+    """Re-order candidates (deals, replies, leads), fastest-closing first. STABLE: equal scores keep their input order, so
+    NJ-only data with equal facts is untouched. It only re-orders: nothing is dropped and nothing is admitted, so every
+    existing gate (economics, blocked state, human-only, passed) still decides who goes. `facts_of(item)` returns the facts
+    dict (or the item itself is one); `partner_auto.velocity_rank: false` turns the re-ordering off."""
+    from engine import offer_math as om
+    seq = list(items)
+    if not auto_cfg().get("velocity_rank", True) or len(seq) < 2:
+        return seq
+    scored = []
+    for i, it in enumerate(seq):
+        try:
+            facts = facts_of(it) if facts_of else it
+            scored.append((-om.velocity_score(facts), i, it))
+        except Exception:                                  # noqa: BLE001 - an unscorable item keeps its place at score 0
+            scored.append((0.0, i, it))
+    scored.sort(key=lambda t: (t[0], t[1]))
+    return [t[2] for t in scored]
 
 
 def warm_stage(session: Session, lead: Any, reply: Any) -> str | None:
@@ -630,6 +686,7 @@ def auto_run(session: Session, now: datetime | None = None) -> dict[str, int]:
     replies = session.scalars(select(InboundReply).where(
         InboundReply.created_at >= since, InboundReply.lead_id.is_not(None),
         InboundReply.status.notin_(("bounce", "auto_reply"))).order_by(InboundReply.created_at.desc())).all()
+    replies = velocity_rank(replies, lambda rep: velocity_facts(session.get(Lead, rep.lead_id)))
     pof_today = 0
     pof_tags = pof_priority(session)
     for rep in replies:
@@ -677,9 +734,9 @@ def auto_run(session: Session, now: datetime | None = None) -> dict[str, int]:
         from db.models import Lead as _Lead
         from engine.scoring import listing_off_market
         live = ref - timedelta(days=int(c.get("live_days", 21)))
-        for lead in session.scalars(select(_Lead).where(
+        for lead in velocity_rank(session.scalars(select(_Lead).where(
                 _Lead.offer_amount.is_not(None), _Lead.last_contact_at >= live,
-                _Lead.status_stage.notin_(("DEAD", "DO_NOT_CONTACT", "CLOSED", "ASSIGNED")))):
+                _Lead.status_stage.notin_(("DEAD", "DO_NOT_CONTACT", "CLOSED", "ASSIGNED")))).all(), velocity_facts):
             if used_today >= int(c.get("max_per_day", 2)):
                 break
             last = done.get(str(lead.id))

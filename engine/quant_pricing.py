@@ -71,18 +71,33 @@ def costs_for(state: str | None = None, *, city: str | None = None, county: str 
     """The cost profile for a house: New Jersey = costs() itself; PA / NY = the NJ defaults with the state's
     `states:` block laid over them, the local transfer-tax rate resolved for the city / county, and `state_code` set.
     A fresh dict each call (cheap), so a test that patches costs() still flows through."""
-    from core.states import normalize
-    st = normalize(state) or "NJ"
+    from engine import state_rules
+    raw = str(state or "").strip()
+    st = state_rules.normalize_state(raw) if raw else "NJ"
+    if st is None:
+        # a non-blank state the engine cannot read ("CA", "ZZ", "Ill.") is never priced as New Jersey
+        raise ValueError(state_rules.check_state(raw)[1])
+    if st not in ("NJ", "PA", "NY"):
+        # 2026-11-19 national engine: a blocked (IL OK SC) state is never priced, and never silently NJ
+        ok, why = state_rules.check_state(st)
+        if not ok:
+            raise ValueError(why)
     base = costs()
     block = (base.get("states") or {}).get(st)
     if st == "NJ" or not block:
         return base
     cfg = {k: (dict(v) if isinstance(v, dict) else v) for k, v in base.items()}
     cfg["end_buyer"] = {**base["end_buyer"], **(block.get("end_buyer") or {})}
+    if block.get("resale_from_profile"):
+        from engine import state_rules
+        cfg["end_buyer"]["holding_months"] = state_rules.profile(st).hold_months
     tax_by_county = block.get("tax_rate_by_county") or {}
     if county and _key(county) in tax_by_county:
         cfg["end_buyer"]["default_effective_tax_rate"] = float(tax_by_county[_key(county)])
     tt = dict(block.get("transfer_tax") or {})
+    if block.get("resale_from_profile"):
+        from engine import state_rules
+        tt = state_rules.resale_transfer_block(st)
     local = float(tt.get("local_default_pct", 0.0))
     by_city, by_county = tt.get("local_by_city") or {}, tt.get("local_by_county") or {}
     if county and _key(county) in by_county:

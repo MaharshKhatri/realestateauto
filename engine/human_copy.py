@@ -211,6 +211,95 @@ def busy_line() -> str:
     return EMAIL_ONLY_LINE if email_only() else BUSY_LINE
 
 
+# -- 100% virtual operation (operator 2026-11-18: Maharsh never walks, drives to or attends a property) ----------------------
+# Who walks a house when a listing agent asks: never the operator. Without a verified partner in the vault the copy says
+# only what is true: "a local partner investor or a third-party field inspector" (a field-inspection service such as
+# WeGoLook is something arranged for the deal, never an account or partner we already have: Consumer Fraud Act).
+WALKER = "a local partner investor or a third-party field inspector"
+VERIFIED_WALKER = "my local acquisition partner"
+VIDEO_WALK = "a quick 5-minute FaceTime / video walkthrough"
+FIELD_INSPECTION_FALLBACK = "a third-party field inspection (a service like WeGoLook) arranged for this deal"
+
+# First-person wording that says the operator is physically at, driving to or attending a property. "I'll walk through the
+# numbers" (a walk through the math) and "walk away" are not attendance. Buyer wording ("let me know if you or your
+# contractor can walk it on-site") has no first-person subject and never matches.
+_I = (r"(?:I['’]ll|I will|I['’]m|I am|I['’]d|I would|we['’]re|we are|we['’]ll|we will|we['’]d|we would|let['’]s|I could|we could|"
+      r"I can|we can|I may|we may|I might|we might|I should|we should|happy to|I plan to|we plan to|I want to|we want to|"
+      r"I need to|we need to|I have to|we have to)")
+_FILL = (r"(?:just|also|personally|actually|then|be|am|going to|gonna|will|still|go|go and|head over to|head out to|"
+         r"love to|like to|plan to|want to|need to|have to|try to|be able to|able to|to)")
+_PLACE = r"(?:it|there|the (?:house|property|home|site|unit|listing)|this (?:house|property|home))"
+# a walk "through" the deal is not attendance ("I'll walk you through the paperwork")
+_WALK_THROUGH_OK = (r"(?:you\s+)?through\s+(?:the\s+|both\s+|my\s+|our\s+|your\s+)?"
+                    r"(?:numbers|math|figures|offer|options|both|terms|details|contract|agreement|process|paperwork|loi|"
+                    r"next steps|steps|everything|what|how|timeline|changes)")
+# meet / visit / tour / be there need an attendance OBJECT: "meet you there" is attendance, "meet your deadline" and "meet in
+# the middle" are negotiation, "be there for you" is a pleasantry
+_ATTEND_VERB = (rf"(?:walk(?:ing|ed|s)?\b(?!\s+away)(?!\s+{_WALK_THROUGH_OK})|"
+                r"meet(?:ing)?\s+(?:you|him|her|them|the (?:seller|agent|buyer|owner|inspector|contractor|tenant)s?|"
+                r"at|there|up|on[- ]?site)\b|"
+                rf"visit(?:ing)?\s+{_PLACE}\b|tour(?:ing)?\s+{_PLACE}\b|"
+                r"be there(?!\s+for\b)\b|be (?:on[- ]?site|at the (?:house|property|home)|onsite)\b|"
+                r"stop(?:ping)? (?:by|over)\b|swing(?:ing)? by\b|drop(?:ping)? by\b|driv(?:e|ing) (?:by|to|out|over)\b|"
+                r"come (?:see|by|out|over|look)\b|coming (?:to see|by|out|over)\b|come (?:take|have) a look\b|"
+                r"go(?:ing)? (?:there|see|out|to the (?:house|property|home))\b|head(?:ing)? (?:over|out|there)\b|"
+                rf"see {_PLACE} in person\b|look at {_PLACE} in person\b|"
+                r"(?:attend|join)\s+(?:the|a|our|this)\s+(?:walk-?through|showing|inspection|tour|visit)\b|"
+                r"do (?:the|a|our) (?:walk-?through|showing|inspection|tour)\b|on[- ]?site\b|onsite\b)")
+ATTENDANCE_RE = re.compile(
+    r"(?i)\b" + _I + r"\s+(?:" + _FILL + r"\s+){0,2}" + _ATTEND_VERB
+    # past tense: "I walked it", "we toured the house", "I went by", "I drove out"
+    + r"|\b(?:I|we)\s+(?:(?:just|also|personally|actually|already)\s+)?(?:walked|toured|visited|went (?:by|to|over|out)|"
+      r"drove (?:by|to|out|over))\b(?!\s+(?:you|him|her|them)\s+through)"
+    # no first-person subject needed: "can I swing by", "come take a look"
+    + r"|\b(?:swing|stop|drop)(?:ping)? by\b|\bcome (?:take|have) a look\b|\bcome see (?:it|the (?:house|property|home))\b"
+    + r"|\bmeet you (?:there|at|on)\b|\bsee you (?:at|there|on|then|tomorrow|thursday|friday|monday|tuesday|wednesday|"
+      r"saturday|sunday|this|next)\b|\bmy walk-?through\b|\bwalk (?:it|through) with you\b|\bwalking it\b|"
+      r"\bI['’]ll be there(?!\s+for\b)\b|\bdrive by\b|\bdoor-?knock")
+
+
+def attendance_words(*texts: str | None) -> str | None:
+    """The first phrase in the texts that says the operator attends a property in person, or None."""
+    for t in texts:
+        m = ATTENDANCE_RE.search(t or "")
+        if m:
+            return m.group(0)
+    return None
+
+
+def walk_clause(verified: bool = False, *, video: bool = True) -> str:
+    """Who walks the property for a listing agent, and the video fallback, as one clause (no capital, no period):
+    "a local partner investor or a third-party field inspector can walk it during the inspection period, or we could do a
+    quick 5-minute FaceTime / video walkthrough". `verified` = an active partner in the vault will walk properties;
+    `video=False` drops the fallback where the word budget is tight (the written Touch 2 and the fact-check note)."""
+    who = f"{VERIFIED_WALKER} will walk the property" if verified else f"{WALKER} can walk it"
+    return f"{who} during the inspection period" + (f", or we could do {VIDEO_WALK}" if video else "")
+
+
+def walk_sentence(verified: bool = False) -> str:
+    """walk_clause as a capitalised sentence ("A local partner investor or a third-party field inspector can walk it ...")."""
+    clause = walk_clause(verified)
+    return clause[0].upper() + clause[1:] + "."
+
+
+def agent_showing_line(verified: bool = False) -> str:
+    """The answer to a listing agent's "interested in seeing it / a tour?" (photos or video first, then the walker)."""
+    return "As for seeing it, a few interior photos or a short video would help first, and " + walk_clause(
+        verified, video=False) + "."
+
+
+def buyer_walk_line(when: str) -> str:
+    """To a buyer (SMS or e-mail) once a walkthrough window is confirmed. Never "I'm walking it" / "we're walking it"."""
+    return (f"Our walkthrough window is confirmed for {when}. Let me know if you or your contractor can walk it on-site "
+            "during that slot.")
+
+
+def buyer_walk_tentative_line(when: str) -> str:
+    """To a buyer when the walkthrough time is not confirmed by the listing agent yet (never "confirmed")."""
+    return (f"A walkthrough is penciled in for {when}; I'll confirm once the agent does. Let me know if you or your "
+            "contractor can walk it on-site.")
+
+
 def personal_words(*texts: str | None) -> str | None:
     """The first personal-schedule word in the texts (subject, body), or None."""
     for t in texts:
@@ -335,6 +424,9 @@ def lint(text: str, *, max_words: int = MAX_WORDS, sms: bool = False) -> list[st
     problems: list[str] = []
     if "—" in text:
         problems.append("em-dash")
+    attend = attendance_words(text)
+    if attend:
+        problems.append(f"physical-attendance wording: {attend!r} (the operator works 100% remotely)")
     if "**" in text or re.search(r"(^|\s)__\w", text) or re.search(r"^#{1,6}\s", text, re.M):
         problems.append("markdown")
     for m in sorted({m.group(1).lower() for m in _FORBIDDEN_RE.finditer(text)}):

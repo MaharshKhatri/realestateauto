@@ -353,8 +353,8 @@ def call_brief(session: Session, lead: Lead, agent: Contact | None, place: _Plac
     questions, the answers to what agents ask (offer, wholesaler / assign, proof of funds, a showing), the close and
     what to tell Claude after. Business facts only: the street (or "lead #N" when suppressed), the ask, our numbers,
     the agent's first name."""
-    from engine import preflight
-    from engine.human_copy import operator
+    from engine import preflight, virtual_inspector
+    from engine.human_copy import operator, walk_sentence
     from engine.jv_partner_vault import pof_answer
     from engine.reply_negotiator import fact_check_issue
     try:
@@ -476,8 +476,7 @@ def call_brief(session: Session, lead: Lead, agent: Contact | None, place: _Plac
         'telling me. I\'d rather be upfront about how I buy. If anything changes, I\'d still be glad to make an '
         'offer." Then end the call politely; don\'t argue and don\'t promise to close in your own name.',
         f'6) "Do you have proof of funds?": "{pof_answer(session)}"',
-        '7) "Do you want to see it?": "Photos or a short video first, please. My partner can walk it during the '
-        'inspection period."',
+        '7) "Do you want to see it?": "Photos or a short video first, please. ' + walk_sentence(virtual_inspector.verified_walker(session, lead)) + '"',
         '8) Anything else: "Good question. Let me check and get back to you."',
         f'9) End: "Thanks, {first}. I\'ll send it over in writing. Have a good one."',
         f'No answer? Leave this voicemail: "Hi {first}, this is {full}, {phone}, about {place.street}. Please give me a '

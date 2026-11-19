@@ -16,6 +16,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,31 @@ def waiting_runs(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [r for r in runs if str(r.get("status") or "").lower() in WAITING]
 
 
+NOTE_TITLE = "(note)"          # desk.yml's run-name is "Deal desk (<task>)"
+ALIVE = ("pending", "queued", "waiting", "requested", "in_progress")
+
+
+def note_outcome(runs: list[dict[str, Any]], known_ids: set[int]) -> str:
+    """What happened to the note run we just dispatched. `runs` = recent desk runs (databaseId, status, conclusion,
+    displayTitle); `known_ids` = the ids that existed before the dispatch. Returns "running" (our note run is alive or
+    finished), "cancelled" (it was replaced in the concurrency group and never ran: dispatch again) or "unknown" (no new
+    note run is visible yet)."""
+    mine = [r for r in runs if int(r.get("databaseId") or 0) not in known_ids
+            and NOTE_TITLE in str(r.get("displayTitle") or "")]
+    if not mine:
+        return "unknown"
+    if any(str(r.get("status") or "").lower() in ALIVE or str(r.get("conclusion") or "").lower() == "success" for r in mine):
+        return "running"
+    if all(str(r.get("conclusion") or "").lower() == "cancelled" for r in mine):
+        return "cancelled"
+    return "running"                         # failed after starting: it ran; the log has the reason
+
+
+def _runs() -> list[dict[str, Any]]:
+    return json.loads(_gh("run", "list", "--workflow=desk.yml", "--limit", "15", "--json",
+                          "databaseId,status,conclusion,displayTitle"))
+
+
 def _gh(*args: str) -> str:
     return subprocess.run(["gh", *args], check=True, capture_output=True, text=True).stdout
 
@@ -38,6 +64,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--pub", default=os.environ.get("NJW_DESK_PUB", ""), help="the desk's X25519 public key (hex)")
     ap.add_argument("--ref", default="")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--verify-seconds", type=int, default=60,
+                    help="after dispatching, wait up to this long to see the note run start (0 = don't check)")
     args = ap.parse_args(argv)
     runs = json.loads(_gh("run", "list", "--workflow=desk.yml", "--limit", "10", "--json", "databaseId,status"))
     waiting = waiting_runs(runs)
@@ -58,9 +86,30 @@ def main(argv: list[str] | None = None) -> int:
     cmd = ["workflow", "run", "desk.yml", "-f", "task=note", "-f", f"note={sealed}"]
     if ref:
         cmd += ["--ref", ref]
-    _gh(*cmd)
-    print("dispatched")
-    return 0
+    # The desk's own hand-off can create a run in the same second as the note and replace it (2026-11-19 12:07 AM, note12:
+    # the note run and the chain's run were created 2 s apart, the note was cancelled and never ran). So after dispatching,
+    # look for the note run for up to `--verify-seconds`; a cancelled one is dispatched again (up to 3 tries in all).
+    for attempt in range(1, 4):
+        known = {int(r["databaseId"]) for r in json.loads(_gh("run", "list", "--workflow=desk.yml", "--limit", "15",
+                                                               "--json", "databaseId"))}
+        _gh(*cmd)
+        if args.verify_seconds <= 0:
+            print("dispatched (not verified)")
+            return 0
+        outcome = "unknown"
+        deadline = time.monotonic() + args.verify_seconds
+        while time.monotonic() < deadline:
+            time.sleep(10)
+            outcome = note_outcome(_runs(), known)
+            if outcome == "cancelled":
+                break
+        if outcome == "cancelled":
+            print(f"attempt {attempt}: the note run was replaced before it started; dispatching again")
+            continue
+        print("dispatched" + (" and running" if outcome == "running" else " (the run is not visible yet; check gh run list)"))
+        return 0
+    print("NOT applied: the note run was replaced three times; try again when the desk is between runs")
+    return 3
 
 
 if __name__ == "__main__":

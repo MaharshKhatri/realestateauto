@@ -115,6 +115,20 @@ def occupancy_hint(flags: list[dict[str, str]]) -> str | None:
     return None
 
 
+def verified_walker(session: Session | None, lead: Lead | None) -> bool:
+    """True only when an active partner in the JV vault covers this deal AND is recorded as willing to walk properties
+    with a verified proof of funds (`jv_partner_vault.best_partner`). Otherwise copy says "a local partner investor or a
+    third-party field inspector" (never a partner or account we don't have: Consumer Fraud Act)."""
+    if session is None or lead is None:
+        return False
+    try:
+        from engine.jv_partner_vault import best_partner
+        p = best_partner(session, lead)
+        return bool(p is not None and p.will_walk_properties and p.pof_verified)
+    except Exception:                                  # noqa: BLE001 - a copy choice never breaks a reply
+        return False
+
+
 def request_messages(address: str, who: str = "seller") -> dict[str, str]:
     """Photo / video-walkthrough requests (instead of a visit) to the seller, tenant or listing agent."""
     from engine import human_copy as hc

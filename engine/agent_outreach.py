@@ -240,6 +240,13 @@ def _state_words(text: str, lead: Lead | None) -> str:
             .replace("go into attorney review", "go under contract").replace("in attorney review", "under contract"))
 
 
+def _virtual_walker(session: Session | None, lead: Lead) -> bool:
+    """A verified partner in the vault will walk this house (else the copy says "a local partner investor or a
+    third-party field inspector"; the operator never attends a property)."""
+    from engine import virtual_inspector
+    return virtual_inspector.verified_walker(session, lead)
+
+
 def agent_terms_line(state: str | None = None) -> str:
     """Unrepresented-buyer wording: the agent may handle both sides only as the listing agreement and the state's
     rules allow."""
@@ -399,8 +406,7 @@ def build_packet(lead: Lead, agent: Contact | None = None, generate_loi: bool = 
         showing = ""
         if "ASKS_SHOWING" in flags:
             # the operator works without a car: photos / video first, a walkthrough during the inspection period
-            showing = ("As for seeing it, a few interior photos or a short video would help first, and it can be walked "
-                       "during the inspection period once the seller is in that range. ")
+            showing = hc.agent_showing_line(_virtual_walker(session, lead)) + " "
             who = "I'm an investor buying for myself or a partner investor, with no buyer's agent. " if who else ""
         closing_line = "" if (answered and hc.net_to_seller_on() and "BACKUP" not in flags) else (
             LOI_ATTACHED_LINE if attach else LOI_LATER_LINE)
@@ -452,8 +458,7 @@ def build_packet(lead: Lead, agent: Contact | None = None, generate_loi: bool = 
                            "I'm an investor buying for myself or a partner investor, with no buyer's agent. ")
                         + "If it's a number I can do, I'll send the written offer the same day."
                         # "would you be interested in showing it?" (2026-11-10, 26 Plains Gap Road): answered here too
-                        + (" As for seeing it, a few interior photos or a short video would help first, and it can be "
-                           "walked during the inspection period once we agree on a price." if "ASKS_SHOWING" in flags
+                        + (" " + hc.agent_showing_line(_virtual_walker(session, lead)) if "ASKS_SHOWING" in flags
                            else "")]
         terms = [("That's a ballpark from public sales and my repair estimate, not a written offer; the written offer "
                   "follows once the seller is in that range." if "ballpark" in reasons else
@@ -677,10 +682,11 @@ def _eastern(now: datetime | None) -> datetime:
 
 def sent_last_24h(session: Session, now: datetime | None = None, *, cold_only: bool = False) -> int:
     """SMTP e-mails in the last 24 hours. cold_only: just the ones to agents who haven't written back (the daily cap
-    is for cold outreach; answering an agent who replied is never held back by it)."""
+    is for cold outreach; answering an agent who replied is never held back by it). External sends only: a self-mail
+    ([njw-...] report, hold, brief; anything to the operator's own address) never counts (`throughput.is_external_send`)."""
+    from engine import throughput
     since = _eastern(now) - timedelta(hours=24)
-    rows = session.execute(select(Interaction.id, Interaction.debrief_json).where(
-        Interaction.channel.in_(("email_smtp", "email_gmail")), Interaction.occurred_at >= since)).all()
+    rows = throughput.external_interaction_rows(session, since)
     return sum(1 for _, d in rows if not (cold_only and (d or {}).get("engaged")))
 
 
@@ -845,7 +851,8 @@ def deliver(packet: AgentPacket, *, session: Session, now: datetime | None = Non
         raise RuntimeError(why)
     if engaged or in_reply_to:
         # Answering an agent who wrote back is never cold outreach: only Gmail's own ceiling (reply_daily_limit).
-        cap = int(_cfg().get("reply_daily_limit", 150))
+        from engine import throughput
+        cap = throughput.gmail_ceiling()
         if sent_last_24h(session, now) >= cap:
             raise RuntimeError(f"Gmail safety ceiling reached ({cap} e-mails in 24 hours); replies resume tomorrow")
     else:
@@ -873,13 +880,32 @@ def deliver(packet: AgentPacket, *, session: Session, now: datetime | None = Non
         risky = cold_guard.risky_address(packet.agent_email)
         if risky:                                  # 2026-11-18 deliverability shield (cold only)
             raise RuntimeError(f"blocked: {packet.agent_email}: {risky}")
+        # The one gate for automated contact (contact_guard.can_contact): dead address / domain, a pass, a hand-handled
+        # thread, a human-only deal, quiet hours. A cold first touch is never the operator's own send (those are answers).
+        from types import SimpleNamespace as _NS
+        _agent = _NS(email=packet.agent_email, phone=None, stage="")
+        _lead = session.get(Lead, packet.lead_id) if packet.lead_id else None
+        # human=True: the human-only / warm-deal holds and quiet hours are enforced where cards are PICKED (pick_cards, the
+        # drip, the outbox) and by the inline checks above; deliver itself also serves the operator's own first touches,
+        # so here the gate adds only what is never allowed: a dead address, a closed target, a pass on this deal.
+        _dec = contact_guard.can_contact(session, _agent, _lead, "email", now, is_reply=False, human=True,
+                                         resolver=lambda _e: None)   # the DNS check below records its own bounce
+        if not _dec:
+            raise RuntimeError(f"blocked: {_dec.reason}")
         if cold_guard.delayed(session, packet.agent_email, now):
             raise RuntimeError(f"blocked: Gmail reported delivery to {packet.agent_email} delayed; no cold follow-up "
                                "for 14 days")
-        limit = int(_cfg().get("daily_email_limit", 25))
+        from engine import throughput
+        limit = throughput.cold_limit()
         if sent_last_24h(session, now, cold_only=True) >= limit:
             raise RuntimeError(f"daily limit reached ({limit} cold e-mails in 24 hours); replies to agents who wrote "
                                "back still go out")
+        if throughput.cold_ceiling_reached(sent_last_24h(session, now)):
+            # cold mail never eats the reply headroom: answers, Touch 2 and thread replies keep the last
+            # `throughput.reply_reserve` slots under Gmail's ceiling
+            raise RuntimeError(f"Gmail safety ceiling nearly reached ({throughput.gmail_ceiling()} e-mails in 24 hours, "
+                               f"{throughput.reply_reserve()} kept for replies); cold e-mail resumes tomorrow, replies "
+                               "still go out")
     if not packet.agent_email:
         raise RuntimeError("agent has no e-mail address")
     from engine import deal_locks as dl
@@ -893,6 +919,11 @@ def deliver(packet: AgentPacket, *, session: Session, now: datetime | None = Non
         # operator 2026-11-14: never a personal schedule ("in classes", "after my exam") in a business e-mail
         raise RuntimeError(f'blocked: "{word}" is personal-schedule wording; say "I\'m tied up in meetings and '
                            'property reviews" instead')
+    word = hc.attendance_words(packet.subject, packet.email_body)
+    if word:
+        # operator 2026-11-18: 100% virtual, the operator never attends a property
+        raise RuntimeError(f'blocked: "{word}" says the operator attends the property; use the standard virtual wording '
+                           '(a local partner investor or a third-party field inspector walks it, or a video walkthrough)')
     ceiling = bool(packet.lead_id) and bool(dl.CEILING.search(packet.email_body or ""))
     if ceiling and dl.ceiling_sent(session, packet.lead_id):
         # Rule C: one ceiling / best-and-final e-mail per house (1534 Asbury Ave got the same one twice)
@@ -936,8 +967,15 @@ def deliver(packet: AgentPacket, *, session: Session, now: datetime | None = Non
                                filename=f"Offer - {packet.address}.pdf")
     except OSError as exc:                 # an unreadable PDF must not stop the e-mail (the text stands on its own)
         log.warning("offer PDF not attached for lead %s: %s", packet.lead_id, exc)
-    user = os.environ["SMTP_USER"].strip()
-    password = clean_app_password(os.environ["SMTP_APP_PASSWORD"])
+    from core.mail import redact as _redact
+    from engine import sender_pool as sp   # multi-inbox pool: a no-op with one mailbox (engine/sender_pool.py)
+    sp_kind, sp_tried = ("reply" if (engaged or in_reply_to) else "cold"), set()
+    sp_thread = sp.thread_account(session, in_reply_to, references)
+    acct = sp.pick_sender(session, sp_kind, thread_sender=sp_thread, now=now)
+    if acct is None:
+        raise RuntimeError("no sender capacity: every sending mailbox is paused or at its daily cap; cold e-mail waits")
+    sp.apply_headers(msg, acct)
+    user, password = acct.user, acct.password
     waits = [float(w) for w in _cfg().get("smtp_retry_waits", [5, 20])]
     for attempt in range(len(waits) + 1):
         phase = "connect"
@@ -949,10 +987,11 @@ def deliver(packet: AgentPacket, *, session: Session, now: datetime | None = Non
                 smtp.send_message(msg)
             if ceiling:
                 dl.record_ceiling(session, packet.lead_id)
+            sp.record_send(session, acct.id, message_id, to=packet.agent_email, now=now)
             return message_id
         except Exception as exc:           # noqa: BLE001 - every Gmail / network failure becomes a plain sentence
             retry = attempt < len(waits) and is_transient(exc)
-            log.warning("SMTP send to %s failed: %s: %s%s", packet.agent_email, type(exc).__name__, exc,
+            log.warning("SMTP send to %s failed: %s: %s%s", packet.agent_email, type(exc).__name__, _redact(str(exc)),
                         f" (trying again in {waits[attempt]:.0f} s)" if retry else "")
             if retry:
                 _sleep(waits[attempt])
@@ -964,6 +1003,7 @@ def deliver(packet: AgentPacket, *, session: Session, now: datetime | None = Non
                         log.info("SMTP: the message to %s is in Gmail's Sent folder after all", packet.agent_email)
                         if ceiling:
                             dl.record_ceiling(session, packet.lead_id)
+                        sp.record_send(session, acct.id, message_id, to=packet.agent_email, now=now)
                         return message_id
                     if there is None:
                         raise GmailSendError(
@@ -971,13 +1011,22 @@ def deliver(packet: AgentPacket, *, session: Session, now: datetime | None = Non
                             "couldn't be checked. Look in Gmail's Sent folder: if it isn't there, run the same "
                             "command again.", fatal=True) from exc
                 continue
+            fo_ = sp.on_error(session, acct, exc, kind=sp_kind, thread_sender=sp_thread, now=now, tried=sp_tried,
+                              can_retry=attempt < len(waits))
+            if fo_.next is not None:       # a pool mailbox's sign-in was refused: once more, from the next mailbox
+                acct = fo_.next
+                sp.apply_headers(msg, acct)
+                user, password = acct.user, acct.password
+                continue
             try:
                 from engine import cold_guard
-                cold_guard.note_error(session, exc, now)  # Gmail's spam / rate codes stop cold mail for 7 days
+                if not fo_.handled:        # a block code on a pool mailbox pauses that mailbox only (sender_pool)
+                    cold_guard.note_error(session, exc, now)  # Gmail's spam / rate codes stop cold mail for 7 days
             except Exception:              # noqa: BLE001 - the send error below is what the caller needs
                 log.exception("cold guard: could not record the SMTP error")
-            raise GmailSendError(explain(exc, user, str(_cfg().get("smtp_host", "smtp.gmail.com"))),
-                                 fatal=is_fatal(exc)) from exc
+            raise GmailSendError(explain(exc, user, str(_cfg().get("smtp_host", "smtp.gmail.com")), pool=acct.is_pool),
+                                 fatal=is_fatal(exc, pool=acct.is_pool),
+                                 account=acct.id if acct.is_pool else None) from exc
     raise AssertionError("unreachable")  # pragma: no cover
 
 

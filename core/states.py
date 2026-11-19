@@ -18,30 +18,48 @@ What differs, and why (sources in config/nj_deal_costs.yaml `states:` and CLAUDE
 """
 from __future__ import annotations
 
+import re
 from typing import Any
 
 STATES = ("NJ", "PA", "NY")
-NAMES = {"NJ": "New Jersey", "PA": "Pennsylvania", "NY": "New York"}
+# 2026-11-19 national fast-close engine (engine/state_rules.py, config/state_profiles.yaml): five more sellable states
+# and three blocked ones (IL, OK, SC: anti-wholesaling). `STATES` stays the original tri-state set.
+NEW_STATES = ("FL", "TX", "GA", "OH", "IN")
+BLOCKED_STATES = ("IL", "OK", "SC")
+ALL_STATES = STATES + NEW_STATES + BLOCKED_STATES
+NAMES = {"NJ": "New Jersey", "PA": "Pennsylvania", "NY": "New York", "FL": "Florida", "TX": "Texas", "GA": "Georgia",
+         "OH": "Ohio", "IN": "Indiana", "IL": "Illinois", "OK": "Oklahoma", "SC": "South Carolina"}
+# USPS 3-digit ZIP prefixes (inclusive ranges). 733 is the IRS Austin center (TX, inside the Oklahoma block); 885 is
+# El Paso (TX); 340 is the Armed Forces Americas block (not Florida). Source: USPS ZIP prefix assignments.
+_ZIP_RANGES: tuple[tuple[int, int, str], ...] = (
+    (70, 89, "NJ"), (100, 149, "NY"), (150, 196, "PA"),
+    (290, 299, "SC"), (300, 319, "GA"), (398, 399, "GA"),
+    (320, 339, "FL"), (341, 342, "FL"), (344, 344, "FL"), (346, 347, "FL"), (349, 349, "FL"),
+    (430, 459, "OH"), (460, 479, "IN"), (600, 629, "IL"),
+    (730, 732, "OK"), (734, 749, "OK"), (733, 733, "TX"), (750, 799, "TX"), (885, 885, "TX"),
+)
+
+_ZIP_RE = re.compile(r"^(\d{5})(?:-?\d{4})?$")
 
 
 def state_for_zip(zip_code: Any) -> str | None:
-    """USPS ZIP prefix -> NJ / PA / NY (None for anything else or no ZIP)."""
-    z = str(zip_code or "").strip()[:5]
-    if len(z) < 3 or not z[:3].isdigit():
+    """USPS ZIP prefix -> state code for NJ / NY / PA and the national set (FL TX GA OH IN, blocked IL OK SC); None for
+    anything else or no ZIP. Exactly five digits (ZIP+4 is stripped): a NJ ZIP that lost its leading zero ("7501") is
+    unknown, never Texas. NJ / NY / PA results are unchanged from the tri-state release."""
+    m = _ZIP_RE.match(str(zip_code or "").strip())
+    if not m:
         return None
-    p = int(z[:3])
-    if 70 <= p <= 89:
-        return "NJ"
-    if 150 <= p <= 196:
-        return "PA"
-    if 100 <= p <= 149:
-        return "NY"
+    p = int(m.group(1)[:3])
+    for lo, hi, st in _ZIP_RANGES:
+        if lo <= p <= hi:
+            return st
     return None
 
 
 def normalize(code: Any) -> str | None:
+    """Two-letter code from a code or a state name (any of the 11 states the desk knows); None otherwise."""
     c = str(code or "").strip().upper()
-    if c in STATES:
+    if c in ALL_STATES:
         return c
     for k, v in NAMES.items():
         if c == v.upper():
@@ -50,11 +68,17 @@ def normalize(code: Any) -> str | None:
 
 
 def property_state(prop: Any) -> str:
-    """The state a property is in: its stored state_code, else its ZIP, else New Jersey."""
+    """The state a property is in: its stored state_code, else its ZIP, else New Jersey (legacy records: blank state_code and
+    no known ZIP). An explicit state_code the desk does not know (CA, "Ill.", ...) is returned as is, never silently treated
+    as New Jersey: engine/state_rules.check_state then refuses it."""
     if prop is None:
         return "NJ"
-    return (normalize(getattr(prop, "state_code", None)) or state_for_zip(getattr(prop, "zip_code", None))
-            or state_for_zip(getattr(prop, "_listing_zip", None)) or "NJ")
+    raw = str(getattr(prop, "state_code", None) or "").strip().upper()
+    if raw:
+        # an explicit state_code the desk does not recognise ("Ill.", "Okla", "S.C.", "CA") is returned as typed, whatever the
+        # ZIP says: engine/state_rules.check_state refuses it. Only a blank state_code falls back to the ZIP, then to NJ.
+        return normalize(raw) or raw
+    return (state_for_zip(getattr(prop, "zip_code", None)) or state_for_zip(getattr(prop, "_listing_zip", None)) or "NJ")
 
 
 def lead_state(lead: Any) -> str:
@@ -66,8 +90,15 @@ def name(state: str | None) -> str:
 
 
 def assignable(state: str | None) -> bool:
-    """May the purchase contract be assigned (disclosed)? Not in Pennsylvania (Act 52 of 2024: a licensed activity)."""
-    return (normalize(state) or "NJ") != "PA"
+    """May the purchase contract be assigned (disclosed)? Not in Pennsylvania (Act 52 of 2024: a licensed activity),
+    never in a blocked state, and elsewhere as the state's profile says."""
+    st = normalize(state) or "NJ"
+    if st == "PA" or st in BLOCKED_STATES:
+        return False
+    if st in NEW_STATES:
+        from engine import state_rules
+        return state_rules.profile(st).assignable
+    return True
 
 
 def review_words(state: str | None) -> str:
@@ -91,7 +122,24 @@ def follow_terms(state: str | None) -> tuple[str, ...]:
                 "Subject to a formal contract drafted by the seller's attorney and reviewed and approved by my attorney, "
                 "and a 10-business-day physical inspection before contract execution.",
                 "Closing at a New York title closing on the seller's timeline, as soon as the attorneys finish.")
+    if st in NEW_STATES:
+        return _profile_terms(st, cash)
     return ()
+
+
+def _profile_terms(st: str, cash: str) -> tuple[str, ...]:
+    """The terms lines for FL / TX / GA / OH / IN (config/state_profiles.yaml): no attorney review, a short inspection
+    with the deposit refunded, a title-company / closing-attorney close inside the state's fast window."""
+    from engine import state_rules
+    p = state_rules.profile(st)
+    closer = "a Georgia closing attorney" if st == "GA" else f"a {p.name} title company"
+    lines = [cash,
+             f"A {p.inspection_days}-day inspection period with the deposit fully refunded if I cancel inside it.",
+             f"Closing at {closer} in {p.close_days_min}-{p.close_days_max} days, or on the seller's date."]
+    disclosure = state_rules.disclosure_line(st)
+    if disclosure:
+        lines.append(disclosure)
+    return tuple(lines)
 
 
 def contract_terms_line(state: str | None) -> str:
@@ -103,6 +151,13 @@ def contract_terms_line(state: str | None) -> str:
     if st == "NY":
         return ("Subject to a formal contract drafted by the seller's attorney and reviewed and approved by my attorney, "
                 "and a 10-business-day physical inspection before contract execution.")
+    if st in NEW_STATES:
+        from engine import state_rules
+        p = state_rules.profile(st)
+        disclosure = state_rules.disclosure_line(st)
+        return (f"The purchase contract is the {p.contract_type}, with a {p.inspection_days}-day inspection period and a "
+                "refund of the deposit if I cancel inside it; there is no attorney-review period." +
+                (" " + disclosure if disclosure else ""))
     return "The agreement of sale includes a 3-business-day attorney review and a 10-business-day inspection period."
 
 

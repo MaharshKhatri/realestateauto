@@ -3,6 +3,7 @@
 # repository has three secrets (Settings > Secrets and variables > Actions): SMTP_USER, SMTP_APP_PASSWORD, DESK_KEY.
 # The repository is public: the run prints counts only, and the state it keeps between runs is encrypted.
 name: Deal desk
+run-name: Deal desk (${{ github.event.inputs.task || 'run' }})   # scripts/dispatch_note.py finds its own run by this title
 
 # Runs only by dispatch: each run starts the next one a few minutes later (the last step), 7 AM-9 PM Eastern, so the
 # inbox is read about every 6 minutes. After 9 PM the last run hands over to night.yml, which waits and starts the
@@ -163,6 +164,13 @@ jobs:
           # evening). Retry with backoff; a run that got queued anyway counts as done, so nothing is dispatched twice.
           dispatch() {
             wf="$1"; shift
+            # A note dispatched in the same second as this hand-off would be replaced by it (2026-11-19 12:07 AM: the note
+            # run and the chain's run were created 2 s apart and the note was cancelled). Look again after a short settle:
+            # a run queued meanwhile hands off the chain itself.
+            sleep 6
+            if [ "$(count_queued 2>/dev/null || echo 0)" != "0" ]; then
+              echo "A run was queued while this one was finishing: it continues the chain."; return 0
+            fi
             for w in 0 15 45 90 180; do
               sleep "$w"
               if gh workflow run "$wf" -R "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" "$@"; then return 0; fi

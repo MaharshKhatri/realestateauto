@@ -162,6 +162,7 @@ def choose_playbook(lead: Lead, contact: Contact | None) -> str:
 
 # -- objection matrix -------------------------------------------------------------------------------
 def objection_matrix(f: dict[str, Any], playbook: str) -> list[Objection]:
+    from engine import human_copy
     op = settings().operator
     offer_line = (f"my number is based on what similar homes need and sell for — around {money(f.get('arv'))} after "
                   f"about {money(f.get('repairs'))} of work" if f.get("arv") else
@@ -213,6 +214,9 @@ def objection_matrix(f: dict[str, Any], playbook: str) -> list[Objection]:
         Objection("assign", "Are you going to flip it / sell my contract?",
                   "Possibly — I'm upfront about that. I may buy it myself or assign the contract to another investor I "
                   "work with. Your price and terms don't change either way, and the contract says so in writing."),
+        Objection("see_it", "Are you coming to see the house? / Can you come by?",
+                  "I work remotely, so I don't visit houses myself. Photos or a short video first, please. "
+                  + human_copy.walk_sentence()),
         Objection("need_time", "I need more time to think",
                   "Totally fair. What would you need to see to feel good about it? I'll follow up on a day that works "
                   "for you — would Thursday be okay?"),
@@ -242,7 +246,7 @@ def objection_matrix(f: dict[str, Any], playbook: str) -> list[Objection]:
             Objection("other_offers_agent", "We have other offers",
                       "Great — is the seller still taking offers? What would make ours stand out: price, close date, "
                       "or no contingencies?"),
-        ] + [o for o in items if o.key in ("realtor", "prove_close", "assign")]
+        ] + [o for o in items if o.key in ("realtor", "prove_close", "assign", "see_it")]
     return items
 
 

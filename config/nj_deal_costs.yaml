@@ -194,3 +194,46 @@ states:
       no price to an owner-occupant in foreclosure; the homeowner's attorney drafts.
     sources:
       - https://www.nysenate.gov/legislation/laws/RPP/265-A
+
+  # ---- national fast-close states (2026-11-19, engine/state_rules.py, config/state_profiles.yaml) -------------------
+  # Profile-priced: `resale_from_profile` makes quant_pricing.costs_for take the resale transfer / other-fees share and the
+  # hold months from the state's profile (resale_cost_pct = commission 5% + seller closing 0.5% + transfer / other), so
+  # only the assumptions below live here. All are operating ASSUMPTIONS (no recorded-purchase calibration outside NJ:
+  # alpha = 0.70); verify a house's real tax rate and insurance with the local title company / carrier before a contract.
+  FL:
+    name: Florida
+    resale_from_profile: true
+    end_buyer:
+      default_effective_tax_rate: 0.010   # assumption: annual taxes / value when the listing states none
+      insurance_per_month: 300            # assumption: vacant-dwelling / wind policy, above the NJ $200
+    alpha_default: 0.70
+    assignable: true
+  TX:
+    name: Texas
+    resale_from_profile: true
+    end_buyer:
+      default_effective_tax_rate: 0.018   # assumption: Texas property taxes run about 1.6-2.2% of value
+      insurance_per_month: 250
+    alpha_default: 0.70
+    assignable: true
+  GA:
+    name: Georgia
+    resale_from_profile: true
+    end_buyer:
+      default_effective_tax_rate: 0.009   # assumption
+    alpha_default: 0.70
+    assignable: true
+  OH:
+    name: Ohio
+    resale_from_profile: true
+    end_buyer:
+      default_effective_tax_rate: 0.015   # assumption
+    alpha_default: 0.70
+    assignable: true
+  IN:
+    name: Indiana
+    resale_from_profile: true
+    end_buyer:
+      default_effective_tax_rate: 0.009   # assumption (Indiana caps homestead taxes at 1% of assessed value)
+    alpha_default: 0.70
+    assignable: true

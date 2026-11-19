@@ -1240,8 +1240,8 @@ def _fact_note(an: Analysis, kind: str, intents: set[str], st: str, first: str, 
     if "BACKUP" in intents and len(lead_in) < 2:
         lead_in.append("Thanks, and yes, I'd be glad to be the backup.")
     if "ASKS_SHOWING" in intents and len(lead_in) < 2:
-        lead_in.append("Yes, I'm interested; a few photos or a short video would help first, and it can be walked during "
-                       "the inspection period.")
+        lead_in.append("Yes, I'm interested; a few photos or a short video would help first, and "
+                       + hc.walk_clause(video=False) + ".")
     if not lead_in:
         lead_in.append(f"Thanks for getting back to me on {st}.")
     ask = [x.format(st=st) for x in _FACT_ASK[kind]]
@@ -1341,13 +1341,17 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
         an.kind = "walkthrough_logistics"
         an.headline = "WALKTHROUGH LOGISTICS: CONFIRM A DAY, NO NUMBER"
         hours = re.search(r"\b(\d+)\s*(?:hours?|hrs?)'?\s*notice", text or "", re.I)
-        notice = f"{hours.group(1)} hours notice for the tenant" if hours else "Giving notice for the visit"
+        notice = f"{hours.group(1)} hours notice for the tenant" if hours else "Giving notice for the walkthrough"
+        from engine import virtual_inspector as vi       # the operator never attends: a partner / field inspector walks it
+        walker = hc.VERIFIED_WALKER if vi.verified_walker(session, lead) else hc.WALKER
         sentences = ([f"Sounds great, {notice} works completely fine for us." if hours else
                       f"Sounds great, thank you. {notice} works completely fine for us.",
-                      "I'll confirm which day this week works best so you have plenty of notice."]
+                      f"I'll confirm which day this week works best for the walkthrough, which {walker} will handle "
+                      "on-site, so you have plenty of notice."]
                      if _WALKTHROUGH.search(text or "") else
                      ["Thanks, no problem at all.",
-                      "I'll confirm a day and time for the walkthrough so you have plenty of notice."])
+                      f"I'll confirm a day and time for the walkthrough, which {walker} will handle on-site, so you "
+                      "have plenty of notice."])
         if "DEPOSIT_Q" in intents:
             sentences = sentences[:1] + [deposit_line(lead)] + sentences[1:2]
         an.reply_text, an.style = _compose(an.reply_subject, first, sentences, [], op, hc.DETAILS)
@@ -1541,7 +1545,7 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
             sentences = [f"{hc.money(c)} works.",
                          "I'll send the written offer at that number today, on your contract with a short attorney-review rider, "
                          "so the seller's attorney can start review.",
-                         "We'll need one walkthrough during the inspection period and that's it."]
+                         f"We'll need one walkthrough during the inspection period, which {hc.WALKER} can do, and that's it."]
             priced_reply(c, sentences, [])
             an.sms_text = f"Hi {first}, it's {me}. {hc.money(c)} works on {st}; written offer coming today." + sms_tail
             an.followup_at = ao._eastern(now)

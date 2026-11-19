@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<title>Sales Listing</title>
+</head>
+<body>
+<div>
+<main class="search-container">
+<table style="width:100%">
+<tr>
+<th>
+<h1>Bergen County, NJ - Foreclosure Sales Listing <span style="color:#595959; font-size:large;">(last updated: 11/18/2026 9:05:00 AM)</span></h1>
+<span class="btn-danger" id="ErrorLabel" style="visibility:hidden"></span>
+</th>
+</tr>
+</table>
+<form action="/Sales/SalesSearch" class="form-horizontal" id="search_form" method="post" role="form">
+<h2><span class="hidden-print" style="color:#595959; font-size: large;">Click the Details link next to the property to view additional information. (4 search results)</span></h2>
+</div>
+<div>
+<table class="table table-striped">
+<thead>
+<tr>
+<th aria-label="Property Link" class="hidden-print"></th>
+<th>Sheriff #</th>
+<th>Sales Date</th>
+<th>Plaintiff</th>
+<th>Defendant</th>
+<th>Address</th>
+</tr>
+</thead>
+<tr>
+<td class="hidden-print"><a href="/Sales/SaleDetails?PropertyId=9100001" style="color: #255783;">View Details</a></td>
+<td>F-26000201</td>
+<td>12/4/2026</td>
+<td>EXAMPLE BANK, N.A.</td>
+<td>WHISKEY ECHO, ET ALS.</td>
+<td>10 SAMPLE AVENUE GARFIELD NJ 07026</td>
+</tr>
+<tr>
+<td class="hidden-print"><a href="/Sales/SaleDetails?PropertyId=9100002" style="color: #255783;">View Details</a></td>
+<td>F-26000202</td>
+<td>12/4/2026</td>
+<td>EXAMPLE MORTGAGE TRUST 2026-B</td>
+<td>VICTOR UNIFORM</td>
+<td>20 SAMPLE AVENUE OAKLAND NJ 07436</td>
+</tr>
+<tr>
+<td class="hidden-print"><a href="/Sales/SaleDetails?PropertyId=9100003" style="color: #255783;">View Details</a></td>
+<td>F-26000203</td>
+<td>12/11/2026</td>
+<td>SAMPLE FEDERAL CREDIT UNION</td>
+<td>TANGO SIERRA</td>
+<td>30 SAMPLE AVENUE MAHWAH NJ 07430</td>
+</tr>
+<tr>
+<td class="hidden-print"><a href="/Sales/SaleDetails?PropertyId=9100004" style="color: #255783;">View Details</a></td>
+<td>F-26000204</td>
+<td>11/2/2026</td>
+<td>EXAMPLE BANK, N.A.</td>
+<td>ROMEO QUEBEC</td>
+<td>40 SAMPLE AVENUE FAIR LAWN NJ 07410</td>
+</tr>
+</table>
+</div>
+</form>
+</main>
+</div>
+</body>
+</html>

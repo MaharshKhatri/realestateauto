@@ -43,6 +43,28 @@ def _zip_of(spec: dict[str, Any]) -> str | None:
     return z or None
 
 
+def _resolve_state(spec: dict[str, Any], zip5: str | None) -> str:
+    """The seeded house's state: the spec's own (code or name), else the ZIP's, else New Jersey (a spec with neither is a NJ
+    house, as before). A state and a ZIP that name different states are refused, and so is a blocked (IL OK SC) or unknown
+    state, so a house outside the desk's states can never become a lead (ValueError -> the note runner's `bad_value`)."""
+    from core.states import normalize, state_for_zip
+    from engine import state_rules
+    raw = str(spec.get("state") or "").strip()
+    named = normalize(raw) if raw else None
+    if raw and named is None:
+        raise ValueError(state_rules.check_state(raw)[1])
+    by_zip = state_for_zip(zip5)
+    if named and by_zip and named != by_zip:
+        raise ValueError("state and ZIP disagree")
+    if not named and zip5 and by_zip is None and re.fullmatch(r"\d{5}", zip5):
+        raise ValueError(f"ZIP {zip5} is not in a state the desk operates in")
+    state = named or by_zip or "NJ"
+    ok, why = state_rules.check_state(state)
+    if not ok:
+        raise ValueError(why)
+    return state
+
+
 def _existing(session: Session, street: str, town: str | None) -> Any:
     from engine import gmail_autopilot as gm
     try:
@@ -71,9 +93,9 @@ def upsert_lead(session: Session, spec: dict[str, Any], *, gis: Any = None, unde
         raise ValueError("upsert_lead needs an address")
     street = re.sub(r",.*$", "", street).strip()
     city = (str(spec.get("city") or "").strip() or None)
-    state = str(spec.get("state") or "NJ").strip().upper()
     county = (str(spec.get("county") or "").strip().title() or None)
     zip5 = _zip_of(spec)
+    state = _resolve_state(spec, zip5)
     lead = _existing(session, street, city)
     created = lead is None
     if created:

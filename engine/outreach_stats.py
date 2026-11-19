@@ -90,8 +90,8 @@ def funnel(session: Session, now: datetime | None = None) -> dict[str, Any]:
             out["conv_never_emailed"] += 1
             out["conv_never_emailed_with_email"] += int(has_email)
     since7 = now - timedelta(days=7)
-    sent7 = session.scalar(select(func.count(Interaction.id)).where(Interaction.channel.in_(EMAIL_CHANNELS),
-                                                                    Interaction.occurred_at >= since7)) or 0
+    from engine import throughput
+    sent7 = len(throughput.external_interaction_rows(session, since7, throughput.EMAIL_CHANNELS))     # a self-mail never counts as a send
     bounces7 = session.scalar(select(func.count(InboundReply.id)).where(InboundReply.status == "bounce",
                                                                         InboundReply.created_at >= since7)) or 0
     replies7 = session.scalar(select(func.count(InboundReply.id)).where(

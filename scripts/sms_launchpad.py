@@ -18,7 +18,7 @@ import argparse
 import html
 import sys
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -52,27 +52,64 @@ def _digits(v: str | None) -> str:
 
 
 def build_text(first: str, product: str, town: str, county: str, basis: float, rehab: float, arv: float,
-               op_first: str, walkthrough: str = "") -> str:
-    """<= 480 characters, plain text, no street, no seller price, no fee."""
+               op_first: str, walkthrough: str = "", tentative: str = "") -> str:
+    """<= 480 characters, plain text, no street, no seller price, no fee. `walkthrough` = a CONFIRMED window,
+    `tentative` = a window the listing agent has not confirmed yet."""
+    from engine import human_copy as hc
     rnd = lambda x, step: int(round(float(x) / step) * step)      # noqa: E731
-    walk = f" We're walking it {walkthrough}." if walkthrough else ""
+    # the operator never attends: the buyer (or their contractor) walks it on-site in the confirmed window
+    walk = (f" {hc.buyer_walk_line(walkthrough)}" if walkthrough else
+            f" {hc.buyer_walk_tentative_line(tentative)}" if tentative else "")
     return (f"Hi {first}, it's {op_first}. As-is {product} in {town}, {county} County: all-in cash price about "
             f"${rnd(basis, 1000):,}, est. rehab ~${rnd(rehab, 5000):,}, ARV ~${rnd(arv, 5000):,}.{walk} Want the address and "
             "the full numbers? Reply STOP to opt out.")
 
 
-def _walk_words(wt: dict | None) -> str:
-    """"Thu 2026-11-19 14:00" -> "Thursday at 2:00 PM" (empty when the record has no parseable time)."""
+def _when(wt: dict | None) -> datetime | None:
     try:
-        when = datetime.strptime(str((wt or {}).get("when") or "")[:20].strip(), "%a %Y-%m-%d %H:%M")
+        return datetime.strptime(str((wt or {}).get("when") or "")[:20].strip(), "%a %Y-%m-%d %H:%M")
     except ValueError:
-        return ""
+        return None
+
+
+def _today(today: date | None = None) -> date:
+    from zoneinfo import ZoneInfo
+    return today or datetime.now(ZoneInfo("America/New_York")).date()
+
+
+def _local_date(now: datetime | None) -> date | None:
+    from zoneinfo import ZoneInfo
+    if now is None:
+        return None
+    return now.astimezone(ZoneInfo("America/New_York")).date() if now.tzinfo else now.date()
+
+
+def _words(when: datetime) -> str:
     return f"{when:%A} at {when.hour % 12 or 12}:{when:%M} {'AM' if when.hour < 12 else 'PM'}"
 
 
-def _checkin(first: str, street: str, walkthrough: str, op_first: str) -> str:
+def _walk_words(wt: dict | None, today: date | None = None) -> str:
+    """"Thu 2026-11-19 14:00" -> "Thursday at 2:00 PM", only for a CONFIRMED record (a truthy `confirmed`) whose date is
+    today or later. Empty for an unconfirmed, unparseable or past record (see `_tentative_words`)."""
+    when = _when(wt)
+    if when is None or not (wt or {}).get("confirmed") or when.date() < _today(today):
+        return ""
+    return _words(when)
+
+
+def _tentative_words(wt: dict | None, today: date | None = None) -> str:
+    """The same words for a record the listing agent has not confirmed (empty when confirmed, unparseable or past)."""
+    when = _when(wt)
+    if when is None or (wt or {}).get("confirmed") or when.date() < _today(today):
+        return ""
+    return _words(when)
+
+
+def _checkin(first: str, street: str, walkthrough: str, op_first: str, tentative: str = "") -> str:
     """For a buyer who already has the address and the numbers (agreed not to go around us, pitched this house)."""
-    walk = f" Walkthrough is {walkthrough}." if walkthrough else ""
+    from engine import human_copy as hc
+    walk = (f" {hc.buyer_walk_line(walkthrough)}" if walkthrough else
+            f" {hc.buyer_walk_tentative_line(tentative)}" if tentative else "")
     return (f"Hi {first}, it's {op_first}. Checking in on {street}.{walk} Have you had a chance to run the numbers? "
             "Reply STOP to opt out.")
 
@@ -114,7 +151,9 @@ def build_rows(session: Session, now: datetime | None = None, limit: int = 60, *
         county = pb._county(p.county)
         product = pb.PRODUCT.get(int(p.dwellings or 1), "multi-family")
         mls = str((p.raw_json or {}).get("mls_number") or "") or "not on record"
-        walk = _walk_words(dl.walkthrough(session, lead.id))
+        wt = dl.walkthrough(session, lead.id)
+        today = _today(_local_date(now))
+        walk, pencil = _walk_words(wt, today), _tentative_words(wt, today)
         street = hc.street(p.street_address)
         for t in targets:
             d = t.data_json or {}
@@ -134,8 +173,9 @@ def build_rows(session: Session, now: datetime | None = None, limit: int = 60, *
                                                        k[len("pitched_"):].replace("_", " ")) for k, v in d.items()))
             phone10 = _digits(t.phone)
             first = _first(t.name)
-            text = (_checkin(first, street, walk, op_first) if known else
-                    build_text(first, product, town, county, mine["basis"], mine["rehab"], mine["arv"], op_first, walk))
+            text = (_checkin(first, street, walk, op_first, pencil) if known else
+                    build_text(first, product, town, county, mine["basis"], mine["rehab"], mine["arv"], op_first, walk,
+                               pencil))
             rows.append(Row(
                 name=t.name or t.org or phone10, org=t.org or "", phone10=phone10, deal=f"{product} in {town}, {county} County",
                 mls=mls, tier=f"${int(mine['fee'] / 1000)}K fee tier (price ${mine['basis']:,.0f})", text=text,

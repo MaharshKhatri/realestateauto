@@ -1145,8 +1145,12 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
             path.write_text(_sl.render(rows, (now or datetime.now()).replace(tzinfo=None), str(lp.get("agents_window") or "")),
                             encoding="utf-8")
             user, pw = _os.environ.get("SMTP_USER", "").strip(), _os.environ.get("SMTP_APP_PASSWORD", "")
+            from engine import throughput
+            with session_scope() as s:
+                block = throughput.report_block(s, now)          # in the e-mail body only, never in the HTML page file
             _send_self_files(user, pw, f"[njw-launchpad] {(now or datetime.now()):%Y-%m-%d}",
-                             "Open the attached page in a browser: one click per text (Copy Text, then Open Google Voice).",
+                             "Open the attached page in a browser: one click per text (Copy Text, then Open Google Voice)."
+                             + (f"\n\n{block}" if block else ""),
                              [path], smtp_factory)
             launchpad_rows = len(rows)
             done += 1
@@ -1349,6 +1353,10 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
                 lead_id = gm.resolve_lead(s, str(item["brief"]))
                 prices = [float(str(x).replace(",", "").replace("$", "")) for x in (item.get("prices") or [])]
                 text = ceo_audit.brief(s, s.get(Lead, lead_id), prices=prices)
+                from engine import throughput
+                block = throughput.report_block(s, now)          # the day's throughput and deliverability, counts and codes
+                if block:
+                    text = f"{text}\n\n{block}"
             if ceo_audit.mail(text, now or datetime.now(), smtp_factory,
                               subject=f"[njw-brief] {str(item['brief'])[:60]}"):
                 blast["briefs_mailed"] = blast.get("briefs_mailed", 0) + 1
@@ -1930,6 +1938,32 @@ def _work(task: str, *, approve_id: int | None, now: datetime | None, smtp_facto
         except Exception as exc:                   # noqa: BLE001 - the second slot never stops the desk
             out["slot2_error"] = type(exc).__name__
     mark("slot2")
+    if (task == "run" and now is None and os.environ.get("OPENER_DRIP", "off").strip().lower() == "on"
+            and os.environ.get("COLD_DRAIN", "on").strip().lower() == "on"):
+        # The cold drain (engine/throughput.py::cold_drain, 2026-11-19): a run used to send one or two cold e-mails and
+        # spend the rest of its ~19-minute cycle on other work (~6 an hour against the ~11 an hour the 110 plan needs).
+        # It now keeps sending one each time the shared cold clock opens, for up to COLD_DRAIN_SECONDS (default 270, about one cycle); never with FIRM=off.
+        try:
+            if gm.in_send_hours(None):
+                from engine import throughput
+                got = throughput.cold_drain(out, smtp_factory=smtp_factory)
+                if got.get("openers"):
+                    out["openers"] = int(out.get("openers") or 0) + got["openers"]
+                if got.get("notes"):
+                    out["firm_sent"] = int(out.get("firm_sent") or 0) + got["notes"]
+                if got.get("nudges"):
+                    out["nudges"] = int(out.get("nudges") or 0) + got["nudges"]
+        except Exception as exc:                   # noqa: BLE001 - the drain never stops the desk
+            out["drain_error"] = type(exc).__name__
+    mark("drain")
+    if task in ("run", "stats") and 8 <= t.hour < 21:
+        # the day's outbound picture (engine/throughput.py): counts and short codes only (the log is public)
+        try:
+            from engine import throughput
+            with session_scope() as s:
+                out.update(throughput.flat(throughput.throughput_report(s, now)))
+        except Exception as exc:                   # noqa: BLE001 - reported by name only
+            out["throughput_error"] = type(exc).__name__
     if t.hour >= 20 and _state_get("backup_day") != t.date().isoformat():
         parts = send_bundle(user, pw, seal(make_bundle(root, db=True), public_hex(desk_key)), "db", now=t,
                             smtp_factory=smtp_factory)

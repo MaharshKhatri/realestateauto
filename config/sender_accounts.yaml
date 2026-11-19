@@ -1,0 +1,100 @@
+# Sender pool: the Google Workspace mailboxes the desk sends cold e-mail from (engine/sender_pool.py).
+#
+# PUBLIC FILE. It holds no secrets and no real operator mailboxes. The password of each mailbox is read from an
+# environment variable whose NAME is listed here (the value lives in .env on the desk / a repository secret, never here).
+#
+# How the desk uses it
+#   * One mailbox (this file as shipped): the pool is off. Every e-mail leaves from the primary mailbox exactly as
+#     before (SMTP_USER / SMTP_APP_PASSWORD), with the same From header and no extra headers.
+#   * Two or more usable mailboxes: cold sends rotate round-robin over the enabled mailboxes that are under their own
+#     daily_cap (an Eastern calendar day). An answer or nudge inside an existing thread leaves from the mailbox that
+#     started the thread. Answers to people who wrote to us leave from the primary.
+#   * The desk reads ONE inbox over IMAP: the primary. So every pool mailbox sends with
+#       From:     <display_name> <that mailbox>
+#       Reply-To: the primary address (SMTP_USER)
+#     and replies land where the desk looks. Bounce notices (DSNs) go to the mailbox that sent the message, not to the
+#     primary: in each pool mailbox add a Gmail filter "from:(mailer-daemon@googlemail.com OR postmaster) -> forward
+#     to the primary" (or the circuit breaker cannot see their hard bounces; it still sees refusals at send time).
+#
+# Where the operator's real mailboxes go (on the desk, never committed)
+#   settings.local.yaml (git-ignored, merged over this file by account id, field by field):
+#     sender_accounts:
+#       accounts:
+#         - {id: pool2, email: name2@yourdomain.com, display_name: "Your Name", password_env: SMTP_APP_PASSWORD_2,
+#            daily_cap: 100, enabled: true, role: pool}
+#       breaker: {trip_rate: 0.02}
+#   .env (git-ignored) or the repository secret store:
+#     SMTP_APP_PASSWORD_2=abcdefghijklmnop
+#   A listed mailbox whose password variable is empty is ignored (and the pool stays off if none is usable).
+#
+# Fields
+#   id            short unique name (letters, digits, - and _). Stored in the pool's state; never an address.
+#   email         the mailbox. For role primary the address always comes from SMTP_USER (the mailbox the desk polls).
+#   display_name  the From name; empty = the operator's name from My Setup.
+#   password_env  NAME of the environment variable holding the Google app password. Primary: SMTP_APP_PASSWORD.
+#   daily_cap     external cold sends per Eastern day from this mailbox. Warm each new mailbox up first (see below).
+#   enabled       false = out of the cold rotation (the primary still answers replies).
+#   role          primary (exactly one: the mailbox the desk reads) | pool.
+#
+# Circuit breaker (per mailbox, additional to cold_guard's account-wide pause, which is unchanged and stricter overall)
+#   A mailbox whose 7-day hard-bounce rate (invalid address: 5.1.1 / 5.1.x / 5.4.1; never delays, 4.4.x or a full inbox)
+#   is >= trip_rate with at least min_sends sends in the window is skipped until the rate is under recover_rate.
+#   A Gmail block code (550 5.7.1 unsolicited, 421 4.7.28, 550 5.7.28) pauses only the mailbox that got it, 7 days.
+#   A refused sign-in pauses only that pool mailbox (auth_pause_hours); the next e-mail leaves from another one.
+#   With every mailbox tripped or capped, cold sends wait (no capacity); answers still go from the primary.
+#
+# Things no code can do for you (do them before enabling a mailbox)
+#   * SPF, DKIM and DMARC for each Workspace domain (Admin console > Apps > Gmail > Authenticate email; DMARC TXT record).
+#   * Warm every new mailbox for about two weeks (a handful of real, replied-to e-mails a day, then raise daily_cap).
+#   * Gmail's ceiling is about 500 messages a day per mailbox (2,000 on Workspace); keep daily_cap far below it.
+#   * Reply-To changes reply routing: an agent who hits Reply writes to the primary, not to the mailbox that sent.
+#   * Message-IDs keep the primary's domain (agent_outreach.new_message_id): harmless, but if the pool mailboxes are on
+#     another domain a strict spam filter may notice the mismatch.
+
+breaker:
+  trip_rate: 0.02          # 2.0% hard bounces
+  recover_rate: 0.015      # back in rotation below 1.5%
+  min_sends: 20            # sends in the window before a rate counts
+  window_days: 7
+  block_pause_days: 7      # a Gmail block code
+  auth_pause_hours: 24     # a refused sign-in
+primary_overflow: true     # every pool mailbox tripped or capped: cold sends may still use the primary when it is not tripped
+
+accounts:
+  - id: primary
+    email: ""              # taken from SMTP_USER
+    display_name: ""
+    password_env: SMTP_APP_PASSWORD
+    daily_cap: 110         # only enforced once the pool has a second mailbox
+    enabled: true
+    role: primary
+
+  # Examples, left off on purpose. Copy into settings.local.yaml (see above), fill in, and set the password variable.
+  # - id: pool2
+  #   email: sender2@example.com
+  #   display_name: ""
+  #   password_env: SMTP_APP_PASSWORD_2
+  #   daily_cap: 100
+  #   enabled: true
+  #   role: pool
+  # - id: pool3
+  #   email: sender3@example.com
+  #   display_name: ""
+  #   password_env: SMTP_APP_PASSWORD_3
+  #   daily_cap: 100
+  #   enabled: true
+  #   role: pool
+  # - id: pool4
+  #   email: sender4@example.com
+  #   display_name: ""
+  #   password_env: SMTP_APP_PASSWORD_4
+  #   daily_cap: 100
+  #   enabled: true
+  #   role: pool
+  # - id: pool5
+  #   email: sender5@example.com
+  #   display_name: ""
+  #   password_env: SMTP_APP_PASSWORD_5
+  #   daily_cap: 100
+  #   enabled: true
+  #   role: pool

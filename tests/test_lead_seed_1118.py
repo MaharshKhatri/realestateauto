@@ -94,3 +94,52 @@ def test_the_public_run_line_carries_the_per_item_status_and_nothing_else_listy(
     line = cd.public_line({"note_done": 2, "item_status": ["0:upsert_lead:ok", "1:notes:err=ApprovalError/no_lead_match"],
                            "ids": [1, 2, 3], "text": "x", "nested": {"a": 1}})
     assert line == {"note_done": 2, "text": "x", "item_status": ["0:upsert_lead:ok", "1:notes:err=ApprovalError/no_lead_match"]}
+
+
+# -- state resolution (2026-11-19 review): no house outside the desk's states becomes a lead -------------------------
+def _spec(**kw):
+    return {"address": "1 Main St", "city": "Chicago", "county": "Cook", "list_price": 250000, **kw}
+
+
+@pytest.mark.parametrize("kw, words", [
+    ({"zip": "60601"}, "Illinois is blocked"),                    # no state, an Illinois ZIP: never defaulted to NJ
+    ({"state": "IL"}, "Illinois is blocked"),
+    ({"state": "illinois", "zip": "60601"}, "Illinois is blocked"),
+    ({"state": "OK", "zip": "74103"}, "Oklahoma is blocked"),
+    ({"zip": "29201"}, "South Carolina is blocked"),
+    ({"state": "Ill.", "zip": "07102"}, "not a state the desk operates in"),
+    ({"state": "CA"}, "not a state the desk operates in"),
+    ({"zip": "94103"}, "not in a state the desk operates in"),
+    ({"state": "NJ", "zip": "60601"}, "state and ZIP disagree"),
+    ({"state": "FL", "zip": "07102"}, "state and ZIP disagree"),
+])
+def test_upsert_lead_refuses_a_blocked_unknown_or_contradictory_state(live, kw, words):
+    db = live
+    from db.models import Lead, Property
+    with pytest.raises(ValueError, match=words):
+        lead_seed.upsert_lead(db, _spec(**kw), gis=NoParcel(), underwriter=NoUnderwrite())
+    assert db.query(Lead).count() == 0 and db.query(Property).count() == 0
+
+
+def test_upsert_lead_takes_the_state_from_the_zip_or_defaults_to_jersey(live):
+    db = live
+    fl, _ = lead_seed.upsert_lead(db, _spec(address="9 Bay St", city="Tampa", county="Hillsborough", zip="33602"),
+                                  gis=NoParcel(), underwriter=NoUnderwrite())
+    assert fl.property.state_code == "FL"
+    named, _ = lead_seed.upsert_lead(db, _spec(address="2 Elm St", city="Houston", county="Harris", state="Texas", zip="77002"),
+                                     gis=NoParcel(), underwriter=NoUnderwrite())
+    assert named.property.state_code == "TX"
+    nj, _ = lead_seed.upsert_lead(db, _spec(address="3 Oak St", city="Lodi", county="Bergen"),
+                                  gis=NoParcel(), underwriter=NoUnderwrite())
+    assert nj.property.state_code == "NJ"                          # neither a state nor a ZIP: a New Jersey house, as before
+    zip_nj, _ = lead_seed.upsert_lead(db, _spec(address="4 Oak St", city="Lodi", county="Bergen", zip="07644"),
+                                      gis=NoParcel(), underwriter=NoUnderwrite())
+    assert zip_nj.property.state_code == "NJ"
+
+
+def test_the_note_runner_reports_a_blocked_state_as_bad_value_without_the_street(live):
+    db = live
+    out = cd.apply_note(cd.seal_note([{"upsert_lead": _spec(state="IL", zip="60601")}], cd.public_hex(KEY)), KEY)
+    assert out["item_status"] == ["0:upsert_lead:err=ValueError/bad_value"]
+    assert out.get("leads_created", 0) == 0
+    assert "main st" not in " ".join(out["item_status"]).lower()

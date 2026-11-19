@@ -38,39 +38,41 @@ operator's note, not an endorsement. Nothing here is legal advice.
 The 3-business-day attorney-review clock runs from delivery of the fully signed contract to both parties; the buyer's
 attorney (not the desk) decides whether to approve or disapprove it.
 
-## Transactional funders (same-day double closes; operator-supplied 2026-11-18, not verified)
+## Transactional funders (same-day double closes and proof of funds)
 
-No source URL is on file for any of these: the operator gave the names and contact details, and a web check on 2026-11-18
-could not confirm a firm's own page for them, so none is quoted as an endorsement or has a fee, state coverage or lending
-term listed here. Before first use: find the firm's own page, ask in writing which New Jersey counties and which loan
-amounts it funds, the fee for a same-day funding of leg A, whether it needs its own title agent or closing attorney, and
-that the second closing's title policy and the realty transfer fee on leg B are priced in (the desk's `compare_structures`
-net check charges both). Check the company on the NJ Department of Banking and Insurance license lookup if it lends in
-its own name.
+Source of these pages: the operator's research file `nj_deal_closer_sprint_nov2026.md` (2026-11-18), which lists each firm's own
+page. **The desk has not opened or verified these pages itself**: treat every row as a lead to check, not an endorsement. No fee,
+turnaround or loan term is repeated here: read them on the firm's own page before relying on them. Before first use: ask which
+New Jersey counties and loan amounts it funds, whether the same title company must close both legs, the fee for funding leg A,
+that the second closing's title policy and the realty transfer fee on leg B are priced in (the desk's `compare_structures` net
+check charges both), and check the company on the NJ Department of Banking and Insurance license lookup if it lends in its own name.
 
-| Firm | Phone | E-mail | Source URL on file |
+| Firm | Phone | E-mail | Source URL (firm's own page, per the operator's research file) |
 |---|---|---|---|
-| DoubleClose.com | (866) 901-4046 | kelsey@doubleclose.com | none yet |
-| Roth Capital | (980) 600-3839 | | none yet |
-| Axelrad Capital | (832) 925-4751 | loans@axelradcapital.com | none yet |
-| Oakstone Lending | | funding@oakstonelending.com | none yet |
-| Worldwide Properties | (240) 232-5884 | | none yet |
+| DoubleClose.com | (866) 901-4046 | kelsey@doubleclose.com | https://www.doubleclose.com/how-it-works/ |
+| Axelrad Capital | (832) 925-4751 | loans@axelradcapital.com | https://axelradcapital.com/loan-products/transactional |
+| Quicker Home Loans LLC (Jersey City) | (551) 375-6403 | info@quickerhomeloans.com | https://quickerhomeloans.com/loans/transactional-funding |
+| Asset Based Lending (Jersey City) | (201) 942-9089 | POF@ablfunding.com | https://www.ablfunding.com/proof-of-funds/ |
+| New Silver Lending | (855) 844-5626 | sales@newsilver.com | https://newsilver.com/hard-money-lending/new-jersey/ |
+| Roth Capital | (980) 600-3839 | | none on file |
+| Oakstone Lending | | funding@oakstonelending.com | none on file |
+| Worldwide Properties | (240) 232-5884 | | none on file |
 
-## HUD (HUDHomeStore) NAID-registered listing brokers, New Jersey (operator-supplied 2026-11-18, not verified)
+## HUD (HUDHomeStore) NAID-registered listing brokers, New Jersey (operator research, not verified)
 
-A HUD home is bid only through a broker registered with HUD for the bidding system (an "NAID" number); an investor cannot
-bid on their own. These five were supplied by the operator with their NAID numbers; none has been checked, and the desk
-holds no phone or e-mail for them. Before a bid: confirm the broker and NAID number on HUDHomeStore's own broker page,
-that the number is active, and the property's current bid period and owner-occupant priority window (the first days of a
-listing are owner-occupant only, so an investor bid waits for the open period). The desk never bids for anyone.
+A HUD home is bid only through a broker registered with HUD for the bidding system (an "NAID" number); an investor cannot bid on
+their own. The five below come from the operator's research file `nj_triple_sprint_master_nov2026.md` (2026-11-18) with the page
+that file cites; none has been checked by the desk. Before a bid: confirm the broker and NAID number on HUDHomeStore's own
+broker page, that the number is active, and the property's current bid period and owner-occupant priority window (the first
+days of a listing are owner-occupant only, so an investor bid waits for the open period). The desk never bids for anyone.
 
-| Broker | NAID number (as supplied) |
-|---|---|
-| Carla Elfeld | DMNDRL4183 |
-| John Tyler McLain | RLBRKR9515 |
-| Jeffrey Kist | EXPRLT9434 |
-| Evduza Ramaj | not supplied |
-| Ronnie Glomb | not supplied |
+| Broker | Brokerage | NAID (as supplied) | Source URL cited by the research file |
+|---|---|---|---|
+| Carla Elfeld | Diamond Realty Associates, Inc. (Metuchen) | DMNDRL4183 | https://www.diamondnj.com/ |
+| John Tyler McLain | Real Broker, LLC | RLBRKR9515 | https://njbrokerdesk.com/john-mclain/ |
+| Jeffrey Kist | eXp Realty, LLC (Montclair) | EXPRLT9434 | https://www.expuniversity.com/new-jersey-training-library |
+| Evduza Ramaj | Your Town Realty, LLC (Morristown) | not posted; confirm at bid | https://www.yourtownrealty.com/default.asp.pg-BuyHUDHomes |
+| Ronnie Glomb | Your Town Realty, LLC (Morristown) | registered to the brokerage; confirm at bid | https://www.yourtownrealty.com/default.asp.pg-BuyHUDHomes |
 
-Verification starting points (official, not firm-specific): https://www.hudhomestore.gov (broker and bid-period rules) and
+Official verification starting points: https://www.hudhomestore.gov (broker and bid-period rules) and
 https://www.hud.gov/sites/documents/realestatefaq.pdf (HUD's real-estate-owned FAQ).

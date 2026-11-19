@@ -32,6 +32,7 @@ from sqlalchemy.orm import Session
 
 from core.config import settings
 from db.models import Contact, ContactType, FirmOutbox, FirmReply, FirmTarget, utcnow
+from engine import throughput as tp
 from engine.streams.base import PRIORITY_PITCH, PRIORITY_REPLY, PRIORITY_SPECIALTY, Outbound
 
 log = logging.getLogger(__name__)
@@ -700,6 +701,13 @@ def waterfall_memo(session: Session, target: FirmTarget, limit: int = 3, now: da
     return "\n".join(lines)
 
 
+def _drop(session: Session, row: FirmOutbox, status: str, reason: str | None) -> None:
+    """Close a queued row as skipped / blocked and count it by short reason code (swarm_state `skip_counts`). A dropped row
+    is not a send: it takes no per-run, pace, clock or daily-cap slot, and the caller goes on to the next row."""
+    row.status, row.reason, row.attachments_json = status, reason, []
+    tp.count_skip(session, tp.reason_code(reason))
+
+
 def enqueue(session: Session, ob: Outbound, now: datetime | None = None) -> FirmOutbox | None:
     """Store one proposed e-mail under its key. Returns None when the key was already used (never twice).
 
@@ -736,7 +744,7 @@ def enqueue(session: Session, ob: Outbound, now: datetime | None = None) -> Firm
                      attachments_json=_attachments(ob.attachments) if why is None else [],
                      status="skipped" if why else "queued", reason=why)
     if why is None and blocked:
-        row.status, row.reason, row.attachments_json = "blocked", blocked, []
+        _drop(session, row, "blocked", blocked)
     if not ob.commercial and row.kind in ("pitch", "followup"):
         row.kind = "notice"                       # a non-commercial note (no ad line), still logged and gated
     session.add(row)
@@ -745,6 +753,8 @@ def enqueue(session: Session, ob: Outbound, now: datetime | None = None) -> Firm
     except IntegrityError:
         session.rollback()
         return None
+    if row.status == "skipped":
+        tp.count_skip(session, tp.reason_code(row.reason))
     if row.status == "queued" and ob.sample_attachments and ob.target_id:
         files = _attachments(ob.sample_attachments)
         if files and not session.scalar(select(FirmOutbox.id).where(FirmOutbox.key == f"{ob.key}:sample")):
@@ -913,7 +923,8 @@ def queue_nudges(session: Session, now: datetime | None = None, limit: int = 40)
 # -- sending ------------------------------------------------------------------------------------------------------
 def sent_24h(session: Session, now: datetime | None = None, priority: int | None = None) -> int:
     since = utcnow() - timedelta(hours=24)
-    q = select(func.count(FirmOutbox.id)).where(FirmOutbox.status == "sent", FirmOutbox.sent_at >= since)
+    q = select(func.count(FirmOutbox.id)).where(FirmOutbox.status == "sent", FirmOutbox.sent_at >= since,
+                                                tp.firm_external_clause())      # a self-mail never counts
     if priority is not None:
         q = q.where(FirmOutbox.priority == priority)
     return int(session.scalar(q) or 0)
@@ -962,7 +973,7 @@ def rewrite_queued(session: Session) -> int:
 def pitches_24h(session: Session, priority: int) -> int:
     """First touches sent in the last 24 hours at that priority (nudges have their own `caps.nudges`)."""
     return int(session.scalar(select(func.count(FirmOutbox.id)).where(
-        FirmOutbox.status == "sent", FirmOutbox.sent_at >= utcnow() - timedelta(hours=24),
+        FirmOutbox.status == "sent", FirmOutbox.sent_at >= utcnow() - timedelta(hours=24), tp.firm_external_clause(),
         FirmOutbox.priority == priority, FirmOutbox.kind.in_(FIRST_TOUCH_KINDS))) or 0)
 
 
@@ -976,7 +987,8 @@ def note_share(session: Session, now: datetime | None = None) -> tuple[int, int,
     allowed = int(cold_guard.first_touch_cap(session, ceiling, t.date()))
     midnight = cold_guard._utc(t.replace(hour=0, minute=0, second=0, microsecond=0))
     sent = int(session.scalar(select(func.count(FirmOutbox.id)).where(
-        FirmOutbox.status == "sent", FirmOutbox.sent_at >= midnight, FirmOutbox.kind.in_(FIRST_TOUCH_KINDS))) or 0)
+        FirmOutbox.status == "sent", FirmOutbox.sent_at >= midnight, tp.firm_external_clause(),
+        FirmOutbox.kind.in_(FIRST_TOUCH_KINDS))) or 0)
     kinds = ("partner_note", "buyer_note") if in_business_hours(now) else ("partner_note",)
     waiting = bool(session.scalar(select(FirmOutbox.id).where(
         FirmOutbox.status == "queued", FirmOutbox.kind.in_(kinds)).limit(1)))
@@ -1124,25 +1136,31 @@ def send_due(session_factory: Any = None, *, now: datetime | None = None, smtp_f
         out["cold_paused"] = held
     threads_done: set[int] = set()                 # 4.1: one e-mail per partner thread per run
     deferred: set[int] = set()                     # rows held by quiet hours this run (they stay queued)
+    max_skips = int(tp.cfg().get("max_skips_per_run", 300))
+    scanned = 0
     while out["sent"] < per_run:
+        scanned += 1
+        if scanned > per_run + max_skips:            # skipped rows cost no slot; this only stops a runaway scan
+            out["skip_scan_capped"] = 1
+            break
         with scope() as s:
             used = {p: pitches_24h(s, p) for p in (PRIORITY_PITCH, PRIORITY_SPECIALTY)}
             used[PRIORITY_REPLY] = sent_24h(s, now, PRIORITY_REPLY)
             nudges_used = int(s.scalar(select(func.count(FirmOutbox.id)).where(
                 FirmOutbox.status == "sent", FirmOutbox.sent_at >= utcnow() - timedelta(hours=24),
-                FirmOutbox.kind.in_(("followup", "notice")))) or 0)
+                tp.firm_external_clause(), FirmOutbox.kind.in_(("followup", "notice")))) or 0)
             total = sent_24h(s, now) + ao.sent_last_24h(s, now)
-            if total >= int((settings().get("outreach") or {}).get("reply_daily_limit", 150)):
+            if total >= tp.gmail_ceiling():
                 out["blocked"] = "gmail ceiling"
                 break
             # cold touches are spread out (one every 8-15 minutes, 2026-11-10: "spaced naturally"), so a run sends at
             # most one; replies and released samples are never held back by the gap or by a pause
             last_cold = s.scalar(select(func.max(FirmOutbox.sent_at)).where(
-                FirmOutbox.status == "sent", FirmOutbox.priority > PRIORITY_REPLY))
+                FirmOutbox.status == "sent", FirmOutbox.priority > PRIORITY_REPLY, tp.firm_external_clause()))
             cold_ok = biz and not held and not (last_cold and utcnow() - last_cold < cold_gap)
             # the operator's partner notes: any day, 45-90 s apart, inside the day's first-touch ceiling
             last_partner = s.scalar(select(func.max(FirmOutbox.sent_at)).where(
-                FirmOutbox.status == "sent", FirmOutbox.kind == "partner_note"))
+                FirmOutbox.status == "sent", FirmOutbox.kind == "partner_note", tp.firm_external_clause()))
             partner_ok = (biz_any and not held and used[PRIORITY_PITCH] + used[PRIORITY_SPECIALTY]
                           < cap[PRIORITY_PITCH] + cap[PRIORITY_SPECIALTY]
                           and not (last_partner and utcnow() - last_partner < partner_gap * 0.9))
@@ -1153,15 +1171,15 @@ def send_due(session_factory: Any = None, *, now: datetime | None = None, smtp_f
                 clock_ok = cold_guard.cold_gap_ok(s, now)
                 midnight = cold_guard._utc(t_now.replace(hour=0, minute=0, second=0, microsecond=0))
                 firsts_today = int(s.scalar(select(func.count(FirmOutbox.id)).where(
-                    FirmOutbox.status == "sent", FirmOutbox.sent_at >= midnight,
+                    FirmOutbox.status == "sent", FirmOutbox.sent_at >= midnight, tp.firm_external_clause(),
                     FirmOutbox.kind.in_(FIRST_TOUCH_KINDS))) or 0)
                 paced = cold_guard.on_pace(firsts_today, cap[PRIORITY_PITCH] + cap[PRIORITY_SPECIALTY], t_now)
                 cold_ok = biz and not held and clock_ok
                 partner_ok = (biz_any and not held and clock_ok and paced and used[PRIORITY_PITCH]
                               + used[PRIORITY_SPECIALTY] < cap[PRIORITY_PITCH] + cap[PRIORITY_SPECIALTY])
                 first_ok = paced
-            if replies_only:
-                cold_ok = partner_ok = False
+            if replies_only or tp.cold_ceiling_reached(total):
+                cold_ok = partner_ok = False          # cold mail keeps out of the reply headroom under Gmail's ceiling
             from engine import contact_guard as _cg_hours
             if _cg_hours.quiet(now) is not None:
                 cold_ok = partner_ok = False          # 8:30 AM - 6:30 PM Eastern: cold notes and nudges wait (replies keep 8-8)
@@ -1208,15 +1226,19 @@ def send_due(session_factory: Any = None, *, now: datetime | None = None, smtp_f
             if why is None and not row.key.startswith("reply:"):
                 from engine import deal_locks as dl
                 if dl.human_only(s, lead_id=row.lead_id, email=row.to_email):
-                    row.status, row.reason, row.attachments_json = "blocked", "human-only deal", []
+                    _drop(s, row, "blocked", "human-only deal")
                     continue
             if why is None:
                 blocked = address_block(s, target, row.kind, f"{row.subject}\n{row.body}")
                 word = hc.personal_words(row.subject, row.body)
                 if word and not blocked:
                     blocked = f'personal-schedule wording "{word}"'   # never "class" / "exam" in a business e-mail
+                walk = hc.attendance_words(row.subject, row.body)
+                if walk and not blocked:
+                    blocked = (f'physical-attendance wording "{walk}": use the standard virtual wording (a local partner '
+                               'investor or a third-party field inspector walks it, or a video walkthrough)')
                 if blocked:
-                    row.status, row.reason, row.attachments_json = "blocked", blocked, []
+                    _drop(s, row, "blocked", blocked)
                     continue
             if why is None and row.priority > PRIORITY_REPLY:
                 # 1.1 (2026-11-18: a pre-queued note drained to sales@newagainhouses.com): every row that isn't an
@@ -1224,7 +1246,7 @@ def send_due(session_factory: Any = None, *, now: datetime | None = None, smtp_f
                 from engine import cold_guard as _cg0
                 bad = _cg0.risky_address(row.to_email)
                 if bad:
-                    row.status, row.reason, row.attachments_json = "skipped", f"role_or_dead: {bad}", []
+                    _drop(s, row, "skipped", f"role_or_dead: {bad}")
                     continue
             if why is None and row.kind in COLD_KINDS:
                 from engine import cold_guard as _cg
@@ -1234,7 +1256,7 @@ def send_due(session_factory: Any = None, *, now: datetime | None = None, smtp_f
             if why is None:
                 wrong = thread_recipient_ok(s, row.in_reply_to, row.to_email)   # 4.6
                 if wrong:
-                    row.status, row.reason, row.attachments_json = "blocked", wrong, []
+                    _drop(s, row, "blocked", wrong)
                     continue
             if why is None and target is not None:
                 from db.models import Lead as _Lead
@@ -1245,11 +1267,11 @@ def send_due(session_factory: Any = None, *, now: datetime | None = None, smtp_f
                     resolver=None if cfg().get("check_recipient_domain", True) else (lambda _e: None))
                 if not dec.ok:
                     if dec.retry_at is not None:
-                        deferred.add(row.id)           # quiet hours: stays queued, resumes at the window
-                        continue
+                        deferred.add(row.id)           # quiet hours: stays queued, resumes at the window (not a skip:
+                        continue                       # the same row would be counted again by every run)
                     if dec.reason and dec.reason.startswith("dead domain"):
                         ao.record_bounce(s, row.to_email, sent=False)     # kept off every list, never counted as a bounce
-                    row.status, row.reason, row.attachments_json = "skipped", dec.reason, []
+                    _drop(s, row, "skipped", dec.reason)
                     continue
             if why is None and cfg().get("check_recipient_domain", True):
                 from engine.cold_guard import dead_domain
@@ -1258,17 +1280,29 @@ def send_due(session_factory: Any = None, *, now: datetime | None = None, smtp_f
                     ao.record_bounce(s, row.to_email, sent=False)
                     why = dead
             if why:
-                row.status, row.reason, row.attachments_json = "skipped", why, []
+                _drop(s, row, "skipped", why)
                 continue
             mid = ao.new_message_id()
             msg = compose(row, op, mid, user)
+            from engine import sender_pool as sp      # multi-inbox pool: a no-op with one mailbox
+            sp_kind = "reply" if row.priority == PRIORITY_REPLY else row.kind
+            sp_thread = sp.thread_account(s, row.in_reply_to)
+            acct = sp.pick_sender(s, sp_kind, thread_sender=sp_thread, now=now)
+            if acct is None:                           # every mailbox paused or capped: cold mail waits, answers still go
+                deferred.add(row.id)
+                out["no_sender_capacity"] = int(out.get("no_sender_capacity", 0)) + 1
+                continue
+            sp.apply_headers(msg, acct)
             rid, sent_kind = row.id, row.kind
             if row.priority == PRIORITY_REPLY and row.target_id:
                 threads_done.add(row.target_id)
         try:
-            with (smtp_factory or ao.smtp_connection)() as smtp:
-                smtp.login(user, password)
-                smtp.send_message(msg)
+            acct = sp.smtp_send(msg, acct, smtp_factory or ao.smtp_connection, scope=scope, kind=sp_kind,
+                                thread_sender=sp_thread, now=now)
+        except sp.NoSenderCapacity:                     # a pool mailbox's sign-in failed and no other is free: stays queued
+            deferred.add(rid)
+            out["no_sender_capacity"] = int(out.get("no_sender_capacity", 0)) + 1
+            continue
         except Exception as exc:                        # noqa: BLE001 - recorded by name, the batch stops
             with scope() as s:
                 r = s.get(FirmOutbox, rid)
@@ -1277,12 +1311,13 @@ def send_due(session_factory: Any = None, *, now: datetime | None = None, smtp_f
                 if r.attempts >= int(cfg().get("max_attempts", 3)):
                     r.status, r.attachments_json = "failed", []
                 from engine import cold_guard
-                code = cold_guard.note_error(s, exc, now)   # Gmail's spam / rate codes stop cold mail for 7 days
+                code = None if getattr(exc, "pool_handled", False) else cold_guard.note_error(s, exc, now)   # Gmail's spam / rate codes stop cold mail for 7 days (a pool mailbox's block code pauses that mailbox only)
             out["error"] = type(exc).__name__ + (f" {code}" if code else "")
             break                                       # one failure stops this run's batch; the next run retries
         with scope() as s:
             r = s.get(FirmOutbox, rid)
             r.status, r.message_id, r.sent_at, r.attachments_json = "sent", mid, utcnow(), []
+            sp.record_send(s, acct.id, mid, to=r.to_email, now=now)
             if r.priority > PRIORITY_REPLY and cold_guard.shared_clock():
                 # the next cold e-mail (opener or note) waits 4.5-6.5 min
                 cold_guard.note_cold_send(s, now, who="note" if r.kind in FIRST_TOUCH_KINDS else "nudge")
@@ -1567,7 +1602,8 @@ def deal_match(session: Session, t: FirmTarget, row: FirmReply, mail: Any, now: 
     subj = re.sub(r"(?i)^\s*(re|fwd?):\s*", "", getattr(mail, "subject", "") or "").strip()
     body = (f"Great. Attached is the 1-page co-principal JV agreement for {address}: the Target All-In Acquisition "
             f"Price of {_money(e['basis'])} and my release at the closing table, so nobody is exposed before attorney "
-            "review ends. Once it's signed I'll set the walkthrough time with the listing agent.")
+            "review ends. Once it's signed I'll confirm our walkthrough window with the listing agent. Let me know if you or "
+            "your contractor can walk it on-site during that slot.")
     session.add(FirmOutbox(key=f"jvdoc:{mail.message_id}"[:200], stream=t.stream or "s1", priority=PRIORITY_REPLY,
                            kind="reply", to_email=mail.from_email, subject=f"Re: {subj}"[:250], body=body,
                            target_id=t.id, lead_id=pick.id, in_reply_to=mail.message_id, attachments_json=_attachments([pdf]),
@@ -1698,6 +1734,10 @@ def answer_reply(session: Session, reply_id: int, text: str, *, stage: str | Non
     word = hc.personal_words(text)
     if word:
         raise AddressBlocked(f'personal-schedule wording "{word}": say "tied up in meetings and property reviews"')
+    walk = hc.attendance_words(text, subject)
+    if walk:
+        raise AddressBlocked(f'physical-attendance wording "{walk}": use the standard virtual wording (a local partner '
+                             'investor or a third-party field inspector walks it, or a video walkthrough)')
     subj = r.subject or "Re:"
     if subject and subject.strip():
         # a sealed note's own subject (2026-11-16: "a brand-new e-mail, not buried in the 7-message thread")
