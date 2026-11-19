@@ -148,6 +148,7 @@ class Mail:
     bounced_addresses: list[str] = field(default_factory=list)
     delayed_addresses: list[str] = field(default_factory=list)   # a Delay notice: no cold follow-up for 14 days
     block_code: str | None = None                  # a bounce carrying Gmail's spam / rate code (engine/cold_guard.py)
+    block_strong: bool = False                     # Google's OWN account-level wording (not a recipient's policy filter)
     soft_bounce: bool = False                      # the server never answered / the mailbox is full (not counted)
 
 
@@ -304,6 +305,7 @@ def parse_message(raw: bytes, uid: int, uidvalidity: int = 0) -> Mail:
             r"(?im)^\s*(?:Final|Original)-Recipient:\s*rfc822;\s*<?([^\s<>;]+@[^\s<>;]+)>?", flat)})
         from engine import cold_guard
         mail.block_code = cold_guard.block_code(flat[:20000])
+        mail.block_strong = cold_guard.google_own_block(flat[:20000])
         mail.soft_bounce = soft_bounce(flat)
         if delay_only(flat, mail.subject):
             # "Delivery incomplete ... Gmail will retry for 47 more hours" (2026-11-11: two of these were counted as
@@ -963,7 +965,7 @@ def handle(session: Session, mail: Mail, known: Known, now: datetime | None = No
         if mail.delayed_addresses:
             from engine import cold_guard
             cold_guard.record_delayed(session, mail.delayed_addresses, now)
-        if mail.block_code:
+        if mail.block_code and mail.block_strong:
             from engine import cold_guard
             # spam / rate block: cold mail stops 7 days. The pause is set from the code itself: note_error("bounce 5.7.1")
             # could not recognise a plain 5.7.1 (it needs the spam words that sit next to it in the notice's own text)
@@ -2627,7 +2629,7 @@ def send_custom_reply(session: Session, lead_id: int, text: str, *, subject: str
                                 debrief_json={"packet": {"kind": "reply"}, "engaged": True}, occurred_at=when))
         lead.last_contact_at, lead.next_followup_at = when, ao.followup_time(now)
     resolve_open_replies(session, lead.id, "answered with your own words (/reply)")
-    session.flush()
+    session.commit()          # the e-mail is out: its record must survive a later failure in the same note item
     return {"lead_id": lead.id, "to": to, "subject": subj, "threaded": bool(thread), "price": price,
             "loi_attached": bool(files.get("pdf")), "warnings": warnings}
 

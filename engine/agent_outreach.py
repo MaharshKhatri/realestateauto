@@ -892,6 +892,9 @@ def deliver(packet: AgentPacket, *, session: Session, now: datetime | None = Non
                                          resolver=lambda _e: None)   # the DNS check below records its own bounce
         if not _dec:
             raise RuntimeError(f"blocked: {_dec.reason}")
+        from engine import deal_locks as _dl2
+        if _dl2.human_only(session, email=packet.agent_email):      # an address the operator holds is held on every lead
+            raise RuntimeError("blocked: human-only address")
         if cold_guard.delayed(session, packet.agent_email, now):
             raise RuntimeError(f"blocked: Gmail reported delivery to {packet.agent_email} delayed; no cold follow-up "
                                "for 14 days")

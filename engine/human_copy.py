@@ -236,8 +236,9 @@ _WALK_THROUGH_OK = (r"(?:you\s+)?through\s+(?:the\s+|both\s+|my\s+|our\s+|your\s
 # meet / visit / tour / be there need an attendance OBJECT: "meet you there" is attendance, "meet your deadline" and "meet in
 # the middle" are negotiation, "be there for you" is a pleasantry
 _ATTEND_VERB = (rf"(?:walk(?:ing|ed|s)?\b(?!\s+away)(?!\s+{_WALK_THROUGH_OK})|"
-                r"meet(?:ing)?\s+(?:you|him|her|them|the (?:seller|agent|buyer|owner|inspector|contractor|tenant)s?|"
-                r"at|there|up|on[- ]?site)\b|"
+                r"meet(?:ing)?\s+(?:(?:you|him|her|them)\b(?!\s+(?:halfway|half[- ]way|in the middle|on (?:price|terms)))|"
+                r"the (?:seller|agent|buyer|owner|inspector|contractor|tenant)s?\b|"
+                r"at\b(?!\s+\$)(?!\s+\d{3,})(?!\s+(?:a|that|your|the|this) (?:price|number|figure))|there\b|up\b|on[- ]?site\b)|"
                 rf"visit(?:ing)?\s+{_PLACE}\b|tour(?:ing)?\s+{_PLACE}\b|"
                 r"be there(?!\s+for\b)\b|be (?:on[- ]?site|at the (?:house|property|home)|onsite)\b|"
                 r"stop(?:ping)? (?:by|over)\b|swing(?:ing)? by\b|drop(?:ping)? by\b|driv(?:e|ing) (?:by|to|out|over)\b|"

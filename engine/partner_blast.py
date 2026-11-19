@@ -552,6 +552,9 @@ def auto_spec(lead: Any, stage: str) -> dict[str, Any] | None:
         from engine import state_rules
         if not state_rules.check_state(property_state(p))[0]:
             return None                    # 2026-11-19: no automatic partner note on a blocked / unknown state
+        from core.states import assignable
+        if not assignable(property_state(p)):
+            return None                    # PA: a fee for the equitable interest is licensed activity (Act 52 of 2024)
     if auto_cfg().get("economics_gate", True):
         # 4.3: never a generic note on a deal with blank or sub-threshold economics, a tabled deal, or one we stepped
         # back from at the seller's floor

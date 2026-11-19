@@ -59,9 +59,15 @@ def test_a_locked_lead_holds_a_plain_still_available_too(live):
     db = live
     lead = listed(db)
     db.commit()
+    first = opener(db, lead)                    # the opener went out before the operator locked the deal
     dl.lock(db, lead_id=lead.id)
     db.commit()
-    row = _poll(db, lead, 63, "Yes, it's still available. What's your offer?")
+    reply = mail(63, "Yes, it's still available. What's your offer?", subject=f"Re: {first['Subject']}",
+                 in_reply_to=first["Message-ID"])
+    gm.set_imap_factory(lambda: FakeIMAP({63: reply}))
+    gm.poll_gmail_replies(now=T0 + timedelta(minutes=45), smtp_factory=FakeSMTP)
+    db.expire_all()
+    row = db.query(InboundReply).filter_by(lead_id=lead.id).one()
     assert row.status == "needs_approval" and "human-only" in row.note
     assert gm.send_due(now=T0 + timedelta(minutes=58), smtp_factory=FakeSMTP) == 0
 
