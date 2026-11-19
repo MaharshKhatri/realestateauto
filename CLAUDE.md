@@ -2029,6 +2029,16 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     queued rows are skipped. **Unconfirmed listing** (`{"status_check": {"status": "pending", "since": "2026-11-14"}}`,
     `false` clears; `deal_locks.status_check`): no partner memo / teaser / sweep, no cold e-mail (`deliver`), no live
     re-value (`offer_math.trickle`) until the operator confirms it is live; answers to an agent who wrote back still go.
+- **JV agreement fee, AOL, soft-dead addresses and the closing team, 2026-11-18** (`tests/test_jv_fee_and_aol_1118.py`): the held
+  Stage-6 JV agreement (`firm_outbox.deal_match`) prices with `deal_economics(lead, <the replying partner's e-mail>)`, so a
+  partner locked at $10,000 gets $485,900 / $10,000 on 1102 4th Ave and a new buyer the $20,000 default ($495,900). `@aol.com`
+  is a cold-mail-blocked domain (`cold_guard.RISKY_DOMAIN`: no opener, nudge, partner note or B2B pitch; a reply from an
+  AOL address is still answered). `{"dead_email": [...], "soft": true}` keeps a DNS / server-failure address (4.4.x) off every
+  list without counting toward the cold-mail pause. `docs/nj_closing_team.md` holds the operator's attorney / title list for
+  attorney review, LLC-nominee riders, JV disbursements and double closes: **operator-supplied, not verified** (no source
+  URLs), so it is not in `config/nj_closing_partners.yaml`. Builders / contractors imported from the operator's lists are kind
+  `builder_developer` (stream s13, never in a partner blast: they aren't cash buyers or investor agents), flippers and
+  investor-friendly agents kind `flipper` / `investor_agent` (stream s1).
 - **Chat approvals go out through the connectors** (operator 2026-11-17): a YES or a dictated reply in a Claude chat is
   sent at once with the Gmail connector in the agent's own thread (business Gmail), calendar changes with the Calendar
   connector; the cloud desk's `sync_sent` imports it from Sent and closes the waiting reply, so nothing is sent twice.

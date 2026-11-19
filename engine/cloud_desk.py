@@ -899,7 +899,8 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
                              list(item.get("dead_email") or [])):
                     # {"dead_email": ["a@b.com"]}: a bounced / dead address (550 5.1.1) kept off every list for good
                     from engine import agent_outreach as _ao
-                    _ao.record_bounce(s, str(dead))
+                    # "soft": a DNS / server failure (4.4.x): kept off every list but not counted toward the pause
+                    _ao.record_bounce(s, str(dead), sent=not item.get("soft"))
                     for q in s.scalars(_select(FirmOutbox).where(FirmOutbox.to_email == fo.norm_email(str(dead)),
                                                                  FirmOutbox.status.in_(("queued", "held")))):
                         q.status, q.reason, q.attachments_json = "skipped", "dead address", []

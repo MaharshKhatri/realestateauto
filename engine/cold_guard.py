@@ -264,7 +264,10 @@ def _probe(rtype: str) -> bool:
 
 
 RISKY_DOMAIN = re.compile(r"(?:^|\.)(?:[\w-]+\.)?leadrouter\.com$|(?:^|\.)cendant\.|(?:^|\.)rr\.com$|"
-                          r"(?:^|\.)optonline\.net$|(?:^|\.)earthlink\.net$", re.I)
+                          r"(?:^|\.)optonline\.net$|(?:^|\.)earthlink\.net$|"
+                          # 2026-11-18: AOL mailboxes got two cold notes in a day; AOL's filters are strict and we have no
+                          # reply history there. Cold only: a reply FROM an @aol.com address is always answered.
+                          r"(?:^|\.)aol\.com$", re.I)
 RISKY_LOCAL = re.compile(r"^(?:info|office|admin|support|leads?|noreply|no-reply|donotreply|sales|contact|hello|"
                          r"inquiries|enquiries|clientservices?|customerservices?|clientcare|marketing|operations)$|^[0-9]{4,}", re.I)
 # Retired brokerage domains (2026-11-18: twanita.bragg@coldwellbankermoves.com bounced "550 5.1.1 Address not found";

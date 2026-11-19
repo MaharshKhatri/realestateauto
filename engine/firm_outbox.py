@@ -1515,7 +1515,9 @@ def deal_match(session: Session, t: FirmTarget, row: FirmReply, mail: Any, now: 
         return False
     p = pick.property
     state = property_state(p)
-    e = pb.deal_economics(pick)
+    # the fee THIS partner was quoted ($10,000 locked on 1102 4th Ave, else the deal's default for new buyers), so the
+    # agreement prints the price they were told (2026-11-18: a locked $485,900 partner's PDF showed $495,900)
+    e = pb.deal_economics(pick, norm_email(getattr(mail, "from_email", None)) or norm_email(t.email))
     if state not in ("NJ", "NY") or not e:
         return False
     from engine.human_copy import street as _st
