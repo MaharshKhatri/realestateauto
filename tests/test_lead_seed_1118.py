@@ -236,3 +236,24 @@ def test_a_no_assignment_spec_locks_the_lead_and_marks_it_no_assignment(live):
                                     gis=NoParcel(), underwriter=NoUnderwrite())
     db.commit()
     assert dl.human_only(db, lead_id=lead.id) and dl.no_assignment(db, lead.id)
+
+
+def test_a_do_not_contact_item_closes_the_target_the_phone_and_the_agent_card(live):
+    from db.models import FirmTarget
+    from engine import compliance
+    db = live
+    lead, _ = lead_seed.upsert_lead(db, {**SPEC, "address": "16 Example Rd", "agent_email": "stopper@example.com",
+                                         "agent_phone": "(201) 555-0199"}, gis=NoParcel(), underwriter=NoUnderwrite())
+    db.commit()
+    out = cd.apply_note(cd.seal_note([{"do_not_contact": {"email": "stopper@example.com", "phone": "(201) 555-0199",
+                                                          "name": "Sam Stop", "org": "Example Buyers LLC",
+                                                          "reason": "texted stop"}}], cd.public_hex(KEY)), KEY)
+    assert out["item_status"] == ["0:do_not_contact:ok"]
+    db.expire_all()
+    t = db.query(FirmTarget).filter_by(email="stopper@example.com").one()
+    assert t.stage == "OPTED_OUT" and t.data_json["do_not_cold_email"] == 1
+    assert compliance.dnc_sources(db, "2015550199")
+    agent = next(c for c in lead.contacts if c.email == "stopper@example.com")
+    assert agent.dnc_status == "dnc"
+    bad = cd.apply_note(cd.seal_note([{"do_not_contact": {"name": "Nobody"}}], cd.public_hex(KEY)), KEY)
+    assert bad["item_status"][0].startswith("0:do_not_contact:err=ValueError")

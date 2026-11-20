@@ -948,3 +948,15 @@ def test_attendance_wording_blocks_a_queued_outbox_row_and_a_typed_answer(live):
     db.expire_all()
     assert db.get(type(row), row.id).status == "blocked" and "physical-attendance" in db.get(type(row), row.id).reason
     assert db.get(type(ok), ok.id).status == "sent"
+
+
+def test_pause_stats_are_counts_only_and_say_how_far_the_pause_is_from_its_rule(live):
+    from engine import cold_guard
+    db = live
+    for i in range(6):
+        cold_guard.log_bounce(db, f"gone{i}@example.com")
+    db.commit()
+    st = cold_guard.pause_stats(db)
+    assert st["pause_bounced"] == 6 and st["pause_cold_sent"] == 0 and st["pause_rate_pct"] == 600.0
+    assert st["pause_rule"] == "5+ and >8%" and st["pause_window_days"] == 7
+    assert "example.com" not in str(st)

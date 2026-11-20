@@ -903,6 +903,39 @@ def apply_items(items: list[Any], *, now: datetime | None = None, smtp_factory: 
         except Exception as exc:                   # noqa: BLE001 - reported by name only
             _fail(item, exc)
         items = [i for i in items if i is not item]
+    for item in [i for i in items if isinstance(i, dict) and isinstance(i.get("do_not_contact"), dict)]:
+        # {"do_not_contact": {"email", "phone", "name", "org", "reason"}} (2026-11-19, a buyer who texted "stop"): permanent.
+        # The number goes on the internal stop list, every contact / firm target at that e-mail or phone is closed
+        # (firm target OPTED_OUT + do_not_cold_email; listing-agent cards dnc), and nothing is ever sent to them again.
+        try:
+            from sqlalchemy import func, select
+            from db.models import Contact
+            from engine import compliance
+            from engine import firm_outbox as fo
+            spec = dict(item["do_not_contact"])
+            mail = str(spec.get("email") or "").strip().lower()
+            phone = str(spec.get("phone") or "").strip()
+            if not (mail or phone):
+                raise ValueError("do_not_contact needs an e-mail or a phone")
+            why = str(spec.get("reason") or "asked to stop")[:80]
+            with session_scope() as s:
+                if phone:
+                    compliance.add_internal(s, phone, source="stop_request", notes=f"{why} ({(now or datetime.now()):%Y-%m-%d})")
+                if mail:
+                    row = fo.upsert_target(s, kind=str(spec.get("kind") or "flipper"), stream="s1", email=mail,
+                                           org=spec.get("org"), name=spec.get("name"), phone=phone or None,
+                                           data={"do_not_cold_email": 1, "do_not_cold_email_reason": why,
+                                                 "do_not_contact": 1})
+                    if row is not None:
+                        fo.set_stage(s, row, "OPTED_OUT")
+                    for c in s.scalars(select(Contact).where(func.lower(Contact.email) == mail)):
+                        c.dnc_status = "dnc"
+                if phone:
+                    compliance.refresh_contact_dnc(s)
+            done += 1
+        except Exception as exc:                   # noqa: BLE001 - reported by name only
+            _fail(item, exc)
+        items = [i for i in items if i is not item]
     for item in [i for i in items if isinstance(i, dict) and isinstance(i.get("prospect"), dict)]:
         # A flipper's public business contacts or where the Deal Desk pitch stands (engine/deal_desk.py).
         try:
@@ -1899,6 +1932,13 @@ def _work(task: str, *, approve_id: int | None, now: datetime | None, smtp_facto
                                    openers_ai_today=int(d.get("openers_ai_today") or 0))
                     elif gm.last_drip_skip:
                         out["drip_skip"] = gm.last_drip_skip
+                        if str(gm.last_drip_skip).startswith("paused"):
+                            try:                    # the numbers behind the pause (counts only, no address)
+                                from engine import cold_guard as _cg
+                                with session_scope() as _ps:
+                                    out.update(_cg.pause_stats(_ps))
+                            except Exception as _exc:   # noqa: BLE001 - the pause itself is what matters
+                                out["pause_stats_error"] = type(_exc).__name__
                 else:
                     d = gm.daily_openers(int(os.environ.get("DAILY_OPENERS", "30")),
                                          at=os.environ.get("OPENER_WAVES", "10:30,14:00,16:30"), now=now,

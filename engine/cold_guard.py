@@ -191,6 +191,24 @@ def paused(session: Session, now: datetime | None = None) -> str | None:
     return None
 
 
+def pause_stats(session: Session, now: datetime | None = None) -> dict[str, Any]:
+    """The numbers behind the bounce pause, scalars only (the run log is public): bounces counted, cold sends, the rate, the
+    window and the rule. 2026-11-19: "paused:bounces" alone could not say whether 5 bounces or 50 were counted."""
+    t = _utc(now)
+    c = cfg()
+    days = float(c.get("bounce_window_days", 7))
+    window, reset = t - timedelta(days=days), reset_at(session)
+    since = max(window, reset) if reset else window
+    bounced = bounces_since(session, since, strict=bool(reset and reset >= window))
+    sent = cold_sent_since(session, since)
+    p = _state(session, PAUSE_KEY)
+    return {"pause_bounced": len(bounced), "pause_cold_sent": sent,
+            "pause_rate_pct": round(100 * len(bounced) / max(sent, 1), 1),
+            "pause_rule": f"{int(c.get('bounce_pause_count', 5))}+ and >{float(c.get('bounce_pause_rate', 0.08)):.0%}",
+            "pause_window_days": days, "pause_reset": bool(reset),
+            "pause_block_until": str(p.get("until") or "")[:16], "pause_block_why": str(p.get("why") or "")[:40]}
+
+
 def reset_at(session: Session) -> datetime | None:
     try:
         return datetime.fromisoformat(str(_state(session, RESET_KEY).get("at")))
