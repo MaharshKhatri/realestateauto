@@ -24,13 +24,24 @@ Rules (all enforced in code, `tests/test_national_autopilot.py`):
   * `--daemon`: every 5 minutes 8 AM - 9 PM ET read the INBOX read-only (BODY.PEEK) for replies to any sent national deal and
     for bounce notices, record bounces, and mail the operator "[DEAL-REPLY] <street>" for each new reply.
 
+Two tracks, one clock, one cap (2026-11-21): Track 2 = high-spread deals (`national_send_queue.json`, every day) and Track 1 =
+co-principal partner outreach (`partner_outreach_queue.json`, Monday-Saturday). Up to 8 of the 25 daily slots are reserved for
+partners and 17 for deals; when one queue has nothing left that can ever go (empty, held, refused) the other takes all 25. Both go
+through the same guards (live MX, Gmail Sent duplicates, 8-12 minute gaps, bounce brake) and the same poller: a reply to a deal
+mails "[DEAL-REPLY] <street>", a reply to a partner note mails "[PARTNER-REPLY] <name>".
+
+Watchdog: 8:00 AM ET `--health-check` (free disk under 3 GB trims rotated logs and old scratch files, never *.md / *.json / *.pdf or
+signed packets; "[AUTOPILOT-WARN]" when the disk stays low or a queue holds fewer than 10 unsent items) and a 6:35 PM ET
+"[AUTOPILOT-DAILY]" digest (partner sends, deal sends, bounces, replies, queue left, free disk).
+
 Commands:  --build-queue [--skip TEXT]... [--alt TEXT]...   --dry-run [--now ISO]   --once   --daemon [--start-at ISO]
-           --status   --resume   --dnc EMAIL
+           --status   --resume   --dnc EMAIL   --hold TEXT / --release TEXT   --health-check   --daily-digest
 """
 from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
 import email
 import email.policy
 import email.utils
@@ -66,6 +77,8 @@ LOG_PATH = DROPS / "chat3_send_log.json"
 WAVE_DOC = DROPS / "SEND_WAVE4_AUDITED.md"
 DNC_PATH = DROPS / "do_not_contact.json"
 LOCK_PATH = DROPS / ".national_autopilot.lock"
+PARTNER_QUEUE_PATH = DROPS / "partner_outreach_queue.json"         # Track 1: co-principal partner outreach
+LOGS_DIR = Path(os.environ.get("NATIONAL_AUTOPILOT_LOGS") or ROOT / "logs")
 
 # -- tunables (the operator's numbers) ---------------------------------------------------------------------------------------
 DAILY_CAP = 25                          # cold national sends per rolling 24 h (was 45 until 2026-11-21: week-1 warm-up)
@@ -88,6 +101,21 @@ CENTRAL = {"TX", "OK", "IL", "MO", "AR", "LA", "MS", "AL", "WI", "MN", "IA", "KS
 MOUNTAIN = {"CO", "NM", "UT", "WY", "MT", "ID", "AZ"}
 PACIFIC = {"CA", "WA", "OR", "NV"}
 SELF_TAG = "[DEAL-REPLY]"
+PARTNER_TAG = "[PARTNER-REPLY]"
+WARN_TAG = "[AUTOPILOT-WARN]"
+DAILY_TAG = "[AUTOPILOT-DAILY]"
+PARTNER_RESERVE = 8                     # of DAILY_CAP: Track 1 gets up to this many while Track 2 has deals left to send
+PARTNER_DAYS_OFF = {6}                  # Sunday (datetime.weekday()): partner notes go Monday-Saturday
+OVERFLOW_AFTER = (16, 30)               # from here a track with nothing sendable right now no longer holds back the other
+HEALTH_AT = (8, 0)                      # the daemon runs the health check once a day from here (until the window closes)
+DIGEST_AT = (18, 35)                    # ... and mails the daily digest from here (until 11:30 PM)
+DIGEST_UNTIL = (23, 30)
+LOW_DISK_BYTES = 3 * 1024 ** 3          # under 3 GB free: trim, then warn if it stays under
+LOW_QUEUE = 10                          # a queue under this many unsent items = "time to refill"
+SCRATCH_DAYS = 7
+# never trimmed, whatever their age: the operator's documents and data (and anything under a signed / packet folder)
+PROTECTED_SUFFIXES = {".md", ".json", ".pdf", ".docx", ".doc", ".xlsx", ".csv"}
+PROTECTED_WORDS = ("signed", "packet")
 
 
 # -- small utilities -------------------------------------------------------------------------------------------------------
@@ -229,8 +257,10 @@ def build_queue(doc_text: str, skip: Iterable[str] = (), alternates: Iterable[st
 
 
 def _matches(item: dict[str, Any], needles: Iterable[str]) -> bool:
-    hay = f"{item.get('id', '')} {item.get('street', '')} {item.get('to', '')}".lower()
-    return any(n.lower() in hay for n in needles if n)
+    """An id matches exactly ("W5-1" never catches W5-10); anything else is a substring of the street or the address."""
+    ident = str(item.get("id", "")).lower()
+    hay = f"{item.get('street', '')} {item.get('to', '')}".lower()
+    return any(n.lower() == ident or n.lower() in hay for n in needles if n)
 
 
 def load_queue(queue_path: Path = QUEUE_PATH, doc_path: Path = WAVE_DOC) -> list[dict[str, Any]]:
@@ -267,13 +297,46 @@ def load_queue(queue_path: Path = QUEUE_PATH, doc_path: Path = WAVE_DOC) -> list
     return rank_items(out)
 
 
+def _slug(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-")[:40]
+
+
+def load_partner_queue(path: Path | None = None) -> list[dict[str, Any]]:
+    """Track 1: the partner outreach file ({"items": [{"to", "subject", "body", optional "id", "name", "company", "state",
+    "priority"}], "skip": [...], "hold": [...]}). File order = send order (a lower "priority" number first); one item per address.
+    A missing or empty file is simply no partner track (all 25 slots go to deals)."""
+    q = read_json(path or PARTNER_QUEUE_PATH, {}) or {}
+    skip, hold = list(q.get("skip") or []), list(q.get("hold") or [])
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for n, raw in enumerate(q.get("items") or []):
+        it = dict(raw)
+        to = str(it.get("to") or "").strip().lower()
+        if not to or to in seen:
+            continue
+        it["to"] = to
+        it["id"] = str(it.get("id") or f"P-{_slug(to)}")
+        it["track"] = "partner"
+        it["street"] = str(it.get("name") or it.get("company") or to)          # the label in logs and alerts
+        it["street_key"] = f"partner-{_slug(it['id'])}"                          # never matches a deal street
+        it["state"] = str(it.get("state") or "").upper()
+        it["clears_70_rule"], it["fee_at_ask"] = False, None
+        it["_order"] = (float(it.get("priority", 100)), n)
+        if _matches(it, skip):
+            continue
+        seen.add(to)
+        it["held"] = _matches(it, hold)
+        out.append(it)
+    return sorted(out, key=lambda i: i["_order"])
+
+
 # -- state --------------------------------------------------------------------------------------------------------------------
 def load_state(path: Path = STATE_PATH) -> dict[str, Any]:
     st = read_json(path, {}) or {}
     st.setdefault("version", 1)
     for key, default in (("sends", []), ("bounced", {}), ("do_not_contact", []), ("paused", None), ("next_send_after", None),
                          ("attempts", {}), ("skipped", {}), ("idle_check_after", None), ("replies_seen", {}), ("poll", {}), ("bounce_events", []),
-                         ("notified_pause", None)):
+                         ("notified_pause", None), ("reply_events", []), ("health", {}), ("digest", {})):
         st.setdefault(key, default)
     return st
 
@@ -321,15 +384,21 @@ def is_warm(rec: dict[str, Any]) -> bool:
             or str(rec.get("kind") or "").lower() in WARM_WAVES or bool(rec.get("warm")))
 
 
-def sent_in_last(st: dict[str, Any], now: datetime, hours: float = 24.0, log_path: Path = LOG_PATH) -> int:
+def is_partner(rec: dict[str, Any]) -> bool:
+    return rec.get("track") == "partner" or rec.get("wave") == "partner"
+
+
+def sent_in_last(st: dict[str, Any], now: datetime, hours: float = 24.0, log_path: Path = LOG_PATH, track: str | None = None) -> int:
     """Cold sends in the rolling window: this script's + the operator's log, accepted by SMTP (the "sending" intent rows and
-    bounced / failed ones are separate: a bounced message was still sent and still counts)."""
+    bounced / failed ones are separate: a bounced message was still sent and still counts). `track` "partner" counts only Track 1
+    notes, "deal" everything else (the operator's own cold sends are deals), None both."""
     since = now.astimezone(timezone.utc) - timedelta(hours=hours)
     n = 0
     for r in all_sends(st, log_path):
         status = str(r.get("status") or "")
         if r["_ts"] >= since and (_is_sent_status(status) or status.startswith("bounced")) and not is_warm(r):
-            n += 1
+            if track is None or (track == "partner") == is_partner(r):
+                n += 1
     return n
 
 
@@ -340,7 +409,7 @@ def known_recipients(st: dict[str, Any], queue: list[dict[str, Any]], log_path: 
         to = (r.get("to") or "").lower()
         if to and (_is_sent_status(str(r.get("status") or "")) or str(r.get("status") or "").startswith("bounced")):
             book[to] = {"subject": r.get("subject") or "", "street": r.get("street") or street_of_subject(r.get("subject")),
-                        "ts": r.get("timestamp") or r.get("ts") or ""}
+                        "ts": r.get("timestamp") or r.get("ts") or "", "track": "partner" if is_partner(r) else "deal"}
     return book
 
 
@@ -500,6 +569,29 @@ def copy_problems(body: str) -> list[str]:
     return problems
 
 
+_STREET_ADDR = re.compile(r"\b\d{1,6}\s+(?:[NSEW]\.?\s+)?(?:[A-Za-z0-9'.-]+\s+){1,3}"
+                         r"(?:St|Street|Ave|Avenue|Rd|Road|Dr|Drive|Ln|Lane|Blvd|Boulevard|Ct|Court|Pl|Place|Way|Ter|Terrace|Cir|Circle|Hwy|Pkwy)\b\.?")
+
+
+def partner_copy_problems(body: str) -> list[str]:
+    """Track 1 notes: lint, the CAN-SPAM footer and the "no more" line like every cold note, no property street address (the exact
+    address waits for the non-circumvention agreement) and no assignment wording; a rounded price band is fine."""
+    problems: list[str] = []
+    if not body.strip():
+        return ["empty body"]
+    if re.search(r"\bassign\w*", body, re.I):
+        problems.append("assignment wording (partners buy directly)")
+    above_footer = "\n".join(ln for ln in body.splitlines() if not _FOOTER_ADDRESS.search(ln))
+    if _STREET_ADDR.search(above_footer):
+        problems.append("a street address (held until the partner agrees not to go around us)")
+    problems.extend(hc.lint(body))
+    if not _FOOTER_ADDRESS.search(body):
+        problems.append("no postal address in the footer (CAN-SPAM)")
+    if not _OPT_OUT.search(body):
+        problems.append('no "no more" opt-out line')
+    return problems
+
+
 def earliest_et(item: dict[str, Any], day: datetime) -> datetime:
     """The first moment (Eastern) this item may go out on `day`: the window start, or 8:30 AM in the recipient's time zone."""
     st = (item.get("state") or "").upper()
@@ -569,7 +661,8 @@ def refusal(item: dict[str, Any], ctx: Context, now: datetime) -> tuple[str, str
         return "permanent", "no recipient address"
     if item.get("held"):
         return "hold", "held by the operator (--release to let it go)"
-    if state in NEVER_NJ:
+    partner = item.get("track") == "partner"
+    if state in NEVER_NJ and not partner:
         return "permanent", "New Jersey cold sends are off"
     if to in ctx.dnc:
         return "permanent", "on the do-not-contact list"
@@ -580,7 +673,7 @@ def refusal(item: dict[str, Any], ctx: Context, now: datetime) -> tuple[str, str
     why = cold_guard.risky_address(to)
     if why:
         return "permanent", why
-    problems = copy_problems(item.get("body") or "")
+    problems = (partner_copy_problems if partner else copy_problems)(item.get("body") or "")
     if problems:
         return "permanent", "copy: " + "; ".join(problems[:3])
     if now.astimezone(ET) < earliest_et(item, now):
@@ -677,12 +770,69 @@ def pick_next(queue: list[dict[str, Any]], ctx: Context, now: datetime,
     return None, refused
 
 
+def live_count(queue: list[dict[str, Any]], ctx: Context, now: datetime) -> int:
+    """Items that could still go out some day: not held by the operator, not given up on, not refused for good (already written to,
+    bounced, risky, bad copy). A timing hold (Texas before 9:30) still counts. DNS is not asked here: it is a cheap census."""
+    cheap = dataclasses.replace(ctx, check_dns=False)
+    attempts = ctx.st.get("attempts") or {}
+    n = 0
+    for it in queue:
+        key = it.get("id") or it["street_key"]
+        if it.get("held") or attempts.get(key, 0) >= MAX_ATTEMPTS:
+            continue
+        why = refusal(it, cheap, now)
+        if why is None or why[0] == "hold":
+            n += 1
+    return n
+
+
+def allocate(*, deal_live: int, partner_live: int, deal_ready: bool, partner_ready: bool, deal_used: int, partner_used: int,
+             now: datetime) -> str | None:
+    """Which track sends next: "deal", "partner" or None. Partners are reserved up to PARTNER_RESERVE of the 25 slots (Monday-Saturday)
+    and deals the rest; a track with nothing left that could ever go gives ALL its slots to the other, and from OVERFLOW_AFTER a
+    track with nothing sendable right now no longer holds back the other. The track further behind its share goes first."""
+    n = now.astimezone(ET)
+    partner_on = partner_live > 0 and n.weekday() not in PARTNER_DAYS_OFF
+    deal_on = deal_live > 0
+    partner_cap = PARTNER_RESERVE if deal_on else DAILY_CAP
+    deal_cap = DAILY_CAP - PARTNER_RESERVE if partner_on else DAILY_CAP
+    if (n.hour, n.minute) >= OVERFLOW_AFTER:
+        if not (partner_on and partner_ready):
+            deal_cap = DAILY_CAP
+        if not (deal_on and deal_ready):
+            partner_cap = DAILY_CAP
+    options: list[tuple[float, int, str]] = []
+    if deal_ready and deal_used < deal_cap:
+        options.append((deal_used / deal_cap, 0, "deal"))
+    if partner_on and partner_ready and partner_used < partner_cap:
+        options.append((partner_used / partner_cap, 1, "partner"))
+    return min(options)[2] if options else None
+
+
+def choose(queue: list[dict[str, Any]], partner_queue: list[dict[str, Any]], ctx: Context, now: datetime, *, total_used: int,
+           partner_used: int, skipped: dict[str, str] | None = None
+           ) -> tuple[str | None, dict[str, Any] | None, list[tuple[dict[str, Any], str, str]]]:
+    """(track, item, refusals met) for this moment: each track's first eligible item, then the slot allocation between them."""
+    deal_pick, deal_refused = pick_next(queue, ctx, now, skipped)
+    partner_pick, partner_refused = pick_next(partner_queue, ctx, now, skipped) if partner_queue else (None, [])
+    refused = deal_refused + partner_refused
+    if deal_pick is None and partner_pick is None:
+        return None, None, refused
+    track = allocate(deal_live=live_count(queue, ctx, now), partner_live=live_count(partner_queue, ctx, now),
+                     deal_ready=deal_pick is not None, partner_ready=partner_pick is not None,
+                     deal_used=max(0, total_used - partner_used), partner_used=partner_used, now=now)
+    if track is None:                                           # something could go, but not in its track's share right now
+        refused.append(({}, "hold", "each track's share of the 25 slots is used for now (the other has items waiting on their time)"))
+    return track, (partner_pick if track == "partner" else deal_pick if track == "deal" else None), refused
+
+
 def next_gap_seconds(rng: random.Random | None = None) -> float:
     return (rng or random).uniform(*GAP_SECONDS)
 
 
 def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: dict[str, Any] | None = None,
-              start_at: datetime | None = None, rng: random.Random | None = None) -> dict[str, Any]:
+              start_at: datetime | None = None, rng: random.Random | None = None,
+              partner_queue: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """One send decision. Returns {"action": ..., ...}; sends at most one e-mail. Every refusal is a reason, never a silent skip."""
     now = now.astimezone(ET)
     st = st if st is not None else load_state()
@@ -702,6 +852,7 @@ def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: d
     if recheck and now.astimezone(timezone.utc) < recheck:        # Gmail is not logged in to every 20 s while nothing can go
         return {"action": "wait", "why": f"nothing could go at the last look; next look {recheck.astimezone(ET).strftime('%-I:%M %p')} ET"}
     queue = queue if queue is not None else load_queue()
+    partner_queue = partner_queue if partner_queue is not None else load_partner_queue()
     try:
         sent = read_sent_index(now=now)
     except Exception as exc:                                    # noqa: BLE001 - fail closed: no Gmail, no send
@@ -715,7 +866,8 @@ def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: d
     if sent_in_last(st, now) >= DAILY_CAP:
         return {"action": "wait", "why": f"{DAILY_CAP} cold sends already in the rolling 24 hours"}
     ctx = Context.build(st, sent)
-    item, refused = pick_next(queue, ctx, now, st["skipped"])
+    track, item, refused = choose(queue, partner_queue, ctx, now, total_used=sent_in_last(st, now),
+                                  partner_used=sent_in_last(st, now, track="partner"), skipped=st["skipped"])
     if item is None:
         st["idle_check_after"] = utc_iso(now + timedelta(minutes=5))
         save_state(st)
@@ -730,7 +882,8 @@ def send_item(item: dict[str, Any], st: dict[str, Any], now: datetime, rng: rand
     key = item.get("id") or item["street_key"]
     msg, mid = build_message(item["to"], item["subject"], item["body"])
     rec = {"timestamp": utc_iso(now), "to": item["to"], "subject": item["subject"], "street": item["street"],
-           "state": item.get("state"), "item": key, "message_id": mid, "status": "sending"}
+           "state": item.get("state"), "item": key, "message_id": mid, "status": "sending",
+           "track": "partner" if item.get("track") == "partner" else "deal"}
     st["sends"].append(rec)
     st["idle_check_after"] = None
     save_state(st)                                             # intent on disk BEFORE the network call
@@ -767,8 +920,8 @@ def commit_sent(item: dict[str, Any], st: dict[str, Any], rec: dict[str, Any], n
     if not isinstance(raw, dict):
         raw = {}
     sends = list(raw.get("sends") or [])
-    sends.append({"timestamp": rec["timestamp"], "sent_order": len(sends), "wave": "national", "to": rec["to"],
-                  "subject": rec["subject"], "status": "sent", "message_id": rec["message_id"]})
+    sends.append({"timestamp": rec["timestamp"], "sent_order": len(sends), "wave": "partner" if is_partner(rec) else "national",
+                  "to": rec["to"], "subject": rec["subject"], "status": "sent", "message_id": rec["message_id"]})
     raw["sends"] = sends
     atomic_write_json(log_path, raw)                            # 2. the operator's log, atomically, keys preserved
     log(f"SENT {item['street']} ({item.get('state')}) -> {item['to']}")
@@ -791,8 +944,8 @@ def resolve_pending(st: dict[str, Any], now: datetime, log_path: Path = LOG_PATH
             raw = read_json(log_path, {}) or {}
             sends = list((raw.get("sends") if isinstance(raw, dict) else None) or [])
             if not any(s.get("message_id") == rec["message_id"] for s in sends):
-                sends.append({"timestamp": rec["timestamp"], "sent_order": len(sends), "wave": "national", "to": rec["to"],
-                              "subject": rec["subject"], "status": "sent", "message_id": rec["message_id"]})
+                sends.append({"timestamp": rec["timestamp"], "sent_order": len(sends), "wave": "partner" if is_partner(rec) else "national",
+                              "to": rec["to"], "subject": rec["subject"], "status": "sent", "message_id": rec["message_id"]})
                 raw = raw if isinstance(raw, dict) else {}
                 raw["sends"] = sends
                 atomic_write_json(log_path, raw)
@@ -806,19 +959,23 @@ def resolve_pending(st: dict[str, Any], now: datetime, log_path: Path = LOG_PATH
 
 # -- the plan (dry run) ---------------------------------------------------------------------------------------------------------------
 def plan(queue: list[dict[str, Any]], st: dict[str, Any], sent: SentIndex, start: datetime, *, check_dns: bool = True,
-         mean_gap_minutes: float = 10.0, log_path: Path = LOG_PATH) -> dict[str, Any]:
+         mean_gap_minutes: float = 10.0, log_path: Path = LOG_PATH, partner_queue: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Simulate the next window with the same picker the daemon uses: one slot every ~10 minutes from the window start, the
     first rank-ordered eligible item taking each slot, holds (TX before 9:30) honored, the cap enforced. Sends nothing."""
     ctx = Context.build(st, sent, log_path=log_path, check_dns=check_dns)
     end = start.astimezone(ET).replace(hour=WINDOW_END[0], minute=WINDOW_END[1], second=0, microsecond=0)
     t = start.astimezone(ET)
     already = sent_in_last(st, t, 24, log_path)
+    partner_before = sent_in_last(st, t, 24, log_path, track="partner")
+    partner_queue = partner_queue or []
     slots: list[tuple[datetime, dict[str, Any]]] = []
     taken: set[str] = set()
     refused_final: dict[str, str] = {}
     while t < end and already + len(slots) < DAILY_CAP:
         remaining = [i for i in queue if (i.get("id") or i["street_key"]) not in taken]
-        item, refused = pick_next(remaining, ctx, t)
+        p_remaining = [i for i in partner_queue if (i.get("id") or i["street_key"]) not in taken]
+        partner_now = partner_before + sum(1 for _t, it in slots if it.get("track") == "partner")
+        _track, item, refused = choose(remaining, p_remaining, ctx, t, total_used=already + len(slots), partner_used=partner_now)
         for it, kind, why in refused:
             if kind == "permanent":
                 refused_final[it.get("id") or it["street_key"]] = why
@@ -837,16 +994,18 @@ def plan(queue: list[dict[str, Any]], st: dict[str, Any], sent: SentIndex, start
         ctx.emails.add(item["to"])
         t = t + timedelta(minutes=mean_gap_minutes)
     refused_ids = {k: v for k, v in refused_final.items() if k not in taken}
-    return {"slots": slots, "refused": refused_ids, "cap_used_before": already}
+    return {"slots": slots, "refused": refused_ids, "cap_used_before": already, "partner_used_before": partner_before}
 
 
-def print_plan(result: dict[str, Any], queue: list[dict[str, Any]], st: dict[str, Any], start: datetime) -> None:
+def print_plan(result: dict[str, Any], queue: list[dict[str, Any]], st: dict[str, Any], start: datetime,
+               partner_queue: list[dict[str, Any]] | None = None) -> None:
+    queue = list(queue) + list(partner_queue or [])
     by_id = {(i.get("id") or i["street_key"]): i for i in queue}
     print(f"\nNational queue for {start.astimezone(ET).strftime('%A %b %-d, %Y')}, window opens {start.astimezone(ET).strftime('%-I:%M %p')} ET "
           f"(DRY RUN: nothing is sent)\n")
     print(f"{'#':>2}  {'ETA (ET)':<9} {'id':<4} {'st':<3} {'70%':<4} {'spread':>8}  {'street':<28} to")
     for n, (t, it) in enumerate(result["slots"], 1):
-        spread = f"${it['fee_at_ask']:,.0f}" if it.get("fee_at_ask") is not None else "?"
+        spread = f"${it['fee_at_ask']:,.0f}" if it.get("fee_at_ask") is not None else ("partner" if it.get("track") == "partner" else "?")
         print(f"{n:>2}  {t.strftime('%-I:%M %p'):<9} {str(it.get('id', '')):<4} {it.get('state', ''):<3} "
               f"{'yes' if it.get('clears_70_rule') else 'no':<4} {spread:>8}  {it['street']:<28} {it['to']}")
     if result["refused"]:
@@ -858,7 +1017,8 @@ def print_plan(result: dict[str, Any], queue: list[dict[str, Any]], st: dict[str
             and (i.get("id") or i["street_key"]) not in result["refused"]]
     if left:
         print("\nStill queued after tomorrow's slots: " + ", ".join(i["street"] for i in left))
-    print(f"\nCold sends already in the rolling 24 h before the window: {result['cap_used_before']} of {DAILY_CAP}.")
+    print(f"\nCold sends already in the rolling 24 h before the window: {result['cap_used_before']} of {DAILY_CAP} "
+          f"({result.get('partner_used_before', 0)} partner).")
     p = pause_active(st, start)
     print(f"Pause: {p['why'] if p else 'none'}.\n")
 
@@ -918,8 +1078,9 @@ def _text_of(msg: email.message.Message) -> str:
     return text
 
 
-def deal_reply_body(street: str, sender: str, when: str, theirs: str, our_subject: str, sent_at: str) -> tuple[str, str]:
-    subject = f"{SELF_TAG} {street}"
+def deal_reply_body(street: str, sender: str, when: str, theirs: str, our_subject: str, sent_at: str,
+                    tag: str = SELF_TAG) -> tuple[str, str]:
+    subject = f"{tag} {street}"
     body = (f"New reply on {street}\n\nFrom: {sender}\nWhen: {when}\nOur note: \"{our_subject}\" (sent {sent_at or 'earlier'})\n\n"
             f"--- their words (quoted history removed) ---\n{theirs or '(no text; open the thread in Gmail)'}\n---\n\n"
             "Answer it in the same Gmail thread. This summary was written by the national autopilot; nothing was sent to them.")
@@ -968,7 +1129,8 @@ def poll_inbox(st: dict[str, Any], book: dict[str, dict[str, Any]], now: datetim
             refs = f"{hdr.get('In-Reply-To') or ''} {hdr.get('References') or ''}"
             ours = any((r.get("message_id") or "") and (r.get("message_id") in refs) for r in st["sends"])
             from_known = sender in book
-            street_hit = next((a for a, info in book.items() if street_in(subject, normalize_street(info.get("street")))), None)
+            street_hit = next((a for a, info in book.items()
+                               if info.get("track") != "partner" and street_in(subject, normalize_street(info.get("street")))), None)
             if not (is_bounce or from_known or ours or street_hit):
                 continue
             typ, blob = conn.uid("fetch", str(uid), "(BODY.PEEK[]<0.60000>)")
@@ -998,9 +1160,13 @@ def poll_inbox(st: dict[str, Any], book: dict[str, dict[str, Any]], now: datetim
             who = sender if from_known else (street_hit or sender)
             info = book.get(who) or book.get(sender) or {}
             street = info.get("street") or street_of_subject(subject)
-            subj, body = deal_reply_body(street, sender, str(hdr.get("Date") or ""), strip_quoted(text), info.get("subject", ""), info.get("ts", ""))
+            partner = info.get("track") == "partner"
+            subj, body = deal_reply_body(street, sender, str(hdr.get("Date") or ""), strip_quoted(text), info.get("subject", ""),
+                                         info.get("ts", ""), tag=PARTNER_TAG if partner else SELF_TAG)
             summarize(subj, body)
             counts["replies"] += 1
+            counts["partner_replies"] = counts.get("partner_replies", 0) + (1 if partner else 0)
+            st["reply_events"] = (st.get("reply_events") or [])[-299:] + [{"ts": utc_iso(now), "track": "partner" if partner else "deal"}]
             if mid:
                 st["replies_seen"][mid] = utc_iso(now)
         st["replies_seen"] = dict(list(st["replies_seen"].items())[-1000:])
@@ -1044,6 +1210,182 @@ def tick_poll(now: datetime, st: dict[str, Any] | None = None, queue: list[dict[
     return counts
 
 
+# -- watchdog: disk, queues, daily digest --------------------------------------------------------------------------------------
+def free_bytes(path: Path | None = None) -> int:
+    try:
+        probe = path or ROOT
+        return shutil.disk_usage(probe if probe.exists() else probe.parent).free
+    except OSError:
+        return 1 << 62
+
+
+def gb(n: int | float) -> float:
+    return round(n / 1024 ** 3, 1)
+
+
+def _protected(path: Path) -> bool:
+    name = path.name.lower()
+    if path.suffix.lower() in PROTECTED_SUFFIXES or ".json" in name or ".md" in name or ".pdf" in name:
+        return True
+    return any(w in part.lower() for part in path.parts for w in PROTECTED_WORDS)
+
+
+def trim_candidates(now: datetime, logs_dir: Path | None = None, drops: Path | None = None) -> list[Path]:
+    """What a low disk may delete: rotated logs (name.log.1, .gz, .old) in logs/, and scratch files older than SCRATCH_DAYS under
+    data/overnight_drops (temp / cache / compiled / log / text / image / zip files, never a .md / .json / .pdf / Word / Excel / CSV
+    file and nothing under a folder named like a signed packet). Live logs and the queue / state / send-log files are never listed."""
+    logs_dir, drops = logs_dir or LOGS_DIR, drops or DROPS
+    out: list[Path] = []
+    rotated = re.compile(r"\.(?:log|out)\.(?:\d+|gz|old|bak)$|\.gz$|\.old$", re.I)
+    if logs_dir.is_dir():
+        out.extend(p for p in logs_dir.iterdir() if p.is_file() and rotated.search(p.name) and not _protected(p))
+    cutoff = now.timestamp() - SCRATCH_DAYS * 86400
+    if drops.is_dir():
+        for p in drops.rglob("*"):
+            try:
+                if (p.is_file() and not p.is_symlink() and p.stat().st_mtime < cutoff and not _protected(p)
+                        and p.name not in (LOCK_PATH.name,) and not p.name.startswith("national_send_")):
+                    out.append(p)
+            except OSError:
+                continue
+    return out
+
+
+def trim_disk(now: datetime, *, apply: bool = True, logs_dir: Path | None = None, drops: Path | None = None) -> dict[str, int]:
+    files, freed = 0, 0
+    for p in trim_candidates(now, logs_dir, drops):
+        try:
+            size = p.stat().st_size
+            if apply:
+                p.unlink()
+            files += 1
+            freed += size
+        except OSError:
+            continue
+    return {"files": files, "bytes": freed}
+
+
+def queue_status(queue: list[dict[str, Any]], st: dict[str, Any], sent: SentIndex, now: datetime) -> int:
+    """Unsent items that could still go (not held, not refused for good, not written to). No DNS."""
+    return live_count(queue, Context.build(st, sent, check_dns=False), now)
+
+
+def health_check(now: datetime, st: dict[str, Any] | None = None, *, send_mail: bool = True, sent: SentIndex | None = None) -> dict[str, Any]:
+    """The 8:00 AM watchdog: free disk (trim when under 3 GB), both queues; one "[AUTOPILOT-WARN]" line when something needs you."""
+    st = st if st is not None else load_state()
+    before = free_bytes()
+    trimmed = {"files": 0, "bytes": 0}
+    if before < LOW_DISK_BYTES:
+        trimmed = trim_disk(now)
+    after = free_bytes()
+    if sent is None:
+        try:
+            sent = read_sent_index(now=now)
+        except Exception:                                       # noqa: BLE001 - the state + log still tell the duplicates
+            sent = SentIndex()
+    deals, partners = queue_status(load_queue(), st, sent, now), queue_status(load_partner_queue(), st, sent, now)
+    warns: list[str] = []
+    if after < LOW_DISK_BYTES:
+        warns.append(f"free disk {gb(after)} GB (under {gb(LOW_DISK_BYTES):.0f} GB after trimming {trimmed['files']} files)")
+    if deals < LOW_QUEUE:
+        warns.append(f"deal queue {deals} unsent (under {LOW_QUEUE})")
+    if partners < LOW_QUEUE:
+        warns.append(f"partner queue {partners} unsent (under {LOW_QUEUE})")
+    result = {"free_gb": gb(after), "free_gb_before": gb(before), "trimmed_files": trimmed["files"], "trimmed_mb": round(trimmed["bytes"] / 1e6, 1),
+              "deal_queue": deals, "partner_queue": partners, "warn": warns}
+    if warns and send_mail:
+        mail_self(f"{WARN_TAG} " + "; ".join(warns)[:150],
+                  "; ".join(warns) + ".\nRun Claude #2 to refill the queue(s) and free some disk; sending continues meanwhile with what is left.")
+    st["health"] = {"day": now.astimezone(ET).strftime("%Y-%m-%d"), "at": utc_iso(now), **{k: v for k, v in result.items() if k != "warn"}}
+    return result
+
+
+def health_due(st: dict[str, Any], now: datetime) -> bool:
+    n = now.astimezone(ET)
+    lo = n.replace(hour=HEALTH_AT[0], minute=HEALTH_AT[1], second=0, microsecond=0)
+    hi = n.replace(hour=WINDOW_END[0], minute=WINDOW_END[1], second=0, microsecond=0)
+    return lo <= n < hi and (st.get("health") or {}).get("day") != n.strftime("%Y-%m-%d")
+
+
+def _today(ts: str | None, now: datetime) -> bool:
+    d = parse_iso(ts)
+    return bool(d) and d.astimezone(ET).date() == now.astimezone(ET).date()
+
+
+def daily_numbers(st: dict[str, Any], now: datetime, sent: SentIndex | None = None) -> dict[str, Any]:
+    """Today's (Eastern calendar day) counts: partner sends, deal sends, bounces, replies found, queue left, free disk."""
+    today = [r for r in (st.get("sends") or []) if _today(r.get("timestamp"), now)
+             and (_is_sent_status(str(r.get("status"))) or str(r.get("status", "")).startswith("bounced"))]
+    partner_sends = sum(1 for r in today if is_partner(r))
+    bounces = sum(1 for ev in st.get("bounce_events") or [] if _today(ev.get("ts"), now))
+    replies = [ev for ev in st.get("reply_events") or [] if _today(ev.get("ts"), now)]
+    sent = sent or SentIndex()
+    return {"partner_sends": partner_sends, "deal_sends": len(today) - partner_sends, "bounces": bounces,
+            "replies": len(replies), "partner_replies": sum(1 for ev in replies if ev.get("track") == "partner"),
+            "deal_queue": queue_status(load_queue(), st, sent, now), "partner_queue": queue_status(load_partner_queue(), st, sent, now),
+            "free_gb": gb(free_bytes()), "paused": (pause_active(st, now) or {}).get("why")}
+
+
+def digest_text(n: dict[str, Any], now: datetime) -> tuple[str, str]:
+    subject = (f"{DAILY_TAG} {now.astimezone(ET).strftime('%a %b %-d')}: {n['partner_sends']} partner + {n['deal_sends']} deal sends, "
+               f"{n['replies']} replies, {n['bounces']} bounces")
+    body = (f"National autopilot, {now.astimezone(ET).strftime('%A %b %-d')} (Eastern day so far)\n\n"
+            f"Partner sends today: {n['partner_sends']}\nDeal sends today:    {n['deal_sends']}\nBounces:            {n['bounces']}\n"
+            f"Replies found:      {n['replies']} ({n['partner_replies']} from partners)\n"
+            f"Queue remaining:    {n['deal_queue']} deals, {n['partner_queue']} partners\nFree disk:          {n['free_gb']} GB\n"
+            f"Status:             {('PAUSED: ' + n['paused']) if n['paused'] else 'running'}\n")
+    if n["deal_queue"] < LOW_QUEUE or n["partner_queue"] < LOW_QUEUE:
+        body += f"\nA queue is under {LOW_QUEUE} unsent items: time to run Claude #2 to refill.\n"
+    return subject, body
+
+
+def digest_due(st: dict[str, Any], now: datetime) -> bool:
+    n = now.astimezone(ET)
+    lo = n.replace(hour=DIGEST_AT[0], minute=DIGEST_AT[1], second=0, microsecond=0)
+    hi = n.replace(hour=DIGEST_UNTIL[0], minute=DIGEST_UNTIL[1], second=0, microsecond=0)
+    return lo <= n < hi and (st.get("digest") or {}).get("day") != n.strftime("%Y-%m-%d")
+
+
+def send_digest(now: datetime, st: dict[str, Any] | None = None, *, send_mail: bool = True) -> dict[str, Any]:
+    st = st if st is not None else load_state()
+    try:
+        sent = read_sent_index(now=now)
+    except Exception:                                           # noqa: BLE001
+        sent = SentIndex()
+    numbers = daily_numbers(st, now, sent)
+    if send_mail:
+        subject, body = digest_text(numbers, now)
+        mail_self(subject, body)
+    st["digest"] = {"day": now.astimezone(ET).strftime("%Y-%m-%d"), "at": utc_iso(now)}
+    return numbers
+
+
+def tick_watchdog(now: datetime, st: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """Daemon hook: the health check once a day from 8:00 AM, the digest once a day from 6:35 PM. A failed mail is retried next
+    cycle (the day is marked done only after the work ran); nothing here can stop the sender."""
+    st = st if st is not None else load_state()
+    out: dict[str, Any] = {}
+    if health_due(st, now):
+        try:
+            out["health"] = health_check(now, st)
+        except Exception as exc:                                # noqa: BLE001
+            log(f"health check failed: {type(exc).__name__}: {mail.redact(str(exc))[:160]}")
+            out["health_error"] = type(exc).__name__
+        else:
+            save_state(st)
+            log(f"health: {out['health']}")
+    if digest_due(st, now):
+        try:
+            out["digest"] = send_digest(now, st)
+        except Exception as exc:                                # noqa: BLE001
+            log(f"daily digest failed: {type(exc).__name__}: {mail.redact(str(exc))[:160]}")
+            out["digest_error"] = type(exc).__name__
+        else:
+            save_state(st)
+            log(f"digest sent: {out['digest']}")
+    return out or None
+
+
 # -- commands ----------------------------------------------------------------------------------------------------------------------------
 def cmd_build_queue(args: argparse.Namespace) -> int:
     text = WAVE_DOC.read_text(encoding="utf-8")
@@ -1060,29 +1402,45 @@ def cmd_dry_run(args: argparse.Namespace) -> int:
     now = parse_et(args.now) if args.now else now_et()
     start = next_window_start(now)
     st = load_state()
-    queue = load_queue()
+    queue, partners = load_queue(), load_partner_queue()
     try:
         sent = read_sent_index(now=now)
     except Exception as exc:                                    # noqa: BLE001
         print(f"Could not read Gmail Sent ({type(exc).__name__}): {mail.redact(str(exc))[:160]}. The daemon would send nothing until it can.")
         sent = SentIndex()
-    result = plan(queue, st, sent, start, check_dns=not args.no_dns)
-    print_plan(result, queue, st, start)
+    result = plan(queue, st, sent, start, check_dns=not args.no_dns, partner_queue=partners)
+    print_plan(result, queue, st, start, partner_queue=partners)
     return 0
 
 
 def cmd_hold(args: argparse.Namespace) -> int:
-    q = read_json(QUEUE_PATH, {}) or {}
-    hold = list(q.get("hold") or [])
-    for needle in args.hold or []:
-        if needle not in hold:
-            hold.append(needle)
-    for needle in args.release or []:
-        hold = [h for h in hold if h.lower() != needle.lower()]
-    q["hold"] = hold
-    atomic_write_json(QUEUE_PATH, q)
-    print(f"hold list: {hold}")
-    print("held now: " + ", ".join(f"{i['id']} {i['street']}" for i in load_queue() if i.get("held")))
+    for path in (QUEUE_PATH, PARTNER_QUEUE_PATH):              # the needle is matched against the deal file and the partner file
+        if path is PARTNER_QUEUE_PATH and not path.exists():
+            continue
+        q = read_json(path, {}) or {}
+        hold = list(q.get("hold") or [])
+        for needle in args.hold or []:
+            if needle not in hold:
+                hold.append(needle)
+        for needle in args.release or []:
+            hold = [h for h in hold if h.lower() != needle.lower()]
+        q["hold"] = hold
+        atomic_write_json(path, q)
+        print(f"{path.name} hold list: {hold}")
+    print("held now: " + ", ".join(f"{i['id']} {i['street']}" for i in load_queue() + load_partner_queue() if i.get("held")))
+    return 0
+
+
+def cmd_watchdog(args: argparse.Namespace) -> int:
+    now, st = now_et(), load_state()
+    if args.health_check:
+        res = health_check(now, st, send_mail=not args.no_mail)
+        print(json.dumps(res, indent=1))
+    if args.daily_digest:
+        res = send_digest(now, st, send_mail=not args.no_mail)
+        print(json.dumps(res, indent=1, default=str))
+    if not args.no_mail:                                        # a --no-mail look never writes the state the daemon is using
+        save_state(st)
     return 0
 
 
@@ -1093,7 +1451,9 @@ def cmd_status(_args: argparse.Namespace) -> int:
     print(json.dumps({"now_et": now.strftime("%Y-%m-%d %H:%M"), "window_open": window_open(now), "paused": p,
                       "sent_24h": sent_in_last(st, now), "own_sends": len(st["sends"]), "bounced": len(st["bounced"]),
                       "next_send_after": st.get("next_send_after"), "last_poll": st["poll"].get("last_poll"),
-                      "disk_ok": disk_ok(), "queue": len(load_queue())}, indent=1))
+                      "disk_ok": disk_ok(), "queue": len(load_queue()), "partner_queue": len(load_partner_queue()),
+                      "partner_sent_24h": sent_in_last(st, now, track="partner"), "free_gb": gb(free_bytes()),
+                      "last_health": st.get("health") or None}, indent=1))
     return 0
 
 
@@ -1136,11 +1496,12 @@ def single_instance():
 def one_cycle(start_at: datetime | None) -> dict[str, Any]:
     now = now_et()
     st = load_state()
-    queue = load_queue()
+    queue, partners = load_queue(), load_partner_queue()
     out: dict[str, Any] = {}
-    out["poll"] = tick_poll(now, st, queue)
+    out["poll"] = tick_poll(now, st, queue + partners)
     st = load_state()                                           # the poll saved its own changes
-    out["send"] = tick_send(now, queue=queue, st=st, start_at=start_at)
+    out["watchdog"] = tick_watchdog(now, st)
+    out["send"] = tick_send(now, queue=queue, st=st, start_at=start_at, partner_queue=partners)
     p = pause_active(st, now)
     if p and st.get("notified_pause") != p.get("set"):
         with contextlib.suppress(Exception):
@@ -1197,9 +1558,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--hold", action="append", help="keep a queued deal out of sends (street / id / address text); repeatable")
     ap.add_argument("--release", action="append", help="release a held deal; repeatable")
     ap.add_argument("--dnc", help="add an e-mail address to the do-not-contact list")
+    ap.add_argument("--health-check", action="store_true", help="disk + queue watchdog now (the daemon runs it at 8:00 AM ET); trims "
+                                                                "scratch files only when under 3 GB free")
+    ap.add_argument("--daily-digest", action="store_true", help="mail the [AUTOPILOT-DAILY] digest now (the daemon does at 6:35 PM ET)")
+    ap.add_argument("--no-mail", action="store_true", help="with --health-check / --daily-digest: print, do not e-mail")
     args = ap.parse_args(argv)
     if args.hold or args.release:
         return cmd_hold(args)
+    if args.health_check or args.daily_digest:
+        return cmd_watchdog(args)
     if args.build_queue:
         return cmd_build_queue(args)
     if args.dry_run:

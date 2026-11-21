@@ -716,3 +716,351 @@ def test_a_soft_bounce_never_trips_the_brake_but_the_next_hard_one_does(na):
     assert na.pause_active(st, SAT) is None
     na.record_bounce(st, "u1@a.example.com", "hard", SAT)
     assert na.pause_active(st, SAT)["until"] is None
+
+
+# -- two tracks: partners + deals inside one 25-slot cap ------------------------------------------------------------------------------
+PARTNER_BODY = """Hi {first},
+
+I'm looking for one co-buyer on a San Antonio 3/2 fixer: target price around $70K, ARV estimate about $190K. We'd both be named buyers and split the profit. Do you buy there, and what's your buy box?
+
+Thanks,
+Maharsh
+
+A business solicitation from Maharsh Khatri.
+Maharsh Khatri, 25 Hillcrest Ave, Iselin, NJ 08830
+If you'd rather not hear from me, reply "no more"."""
+
+
+def partner_item(n: int, **over):
+    base = {"id": f"P{n}", "to": f"buyer{n}@investor{n}.example.com", "name": f"Buyer {n}", "state": "OH",
+            "subject": "co-buy: San Antonio fixer", "body": PARTNER_BODY.format(first=f"B{n}")}
+    base.update(over)
+    return base
+
+
+def write_partners(na, n: int, **kw):
+    na.atomic_write_json(na.PARTNER_QUEUE_PATH, {"items": [partner_item(i, **kw) for i in range(n)], "skip": [], "hold": []})
+
+
+def write_deals(na, n: int):
+    items = [na.finish_item({"id": f"D{i}", "street": f"{100 + i} Pine Rd", "state": "OH", "to": f"agent{i}@brokerage{i}.example.com",
+                             "subject": f"{100 + i} Pine Rd", "body": BODY.format(first="Sam", street=f"{100 + i} Pine Rd"),
+                             "ask": 80_000 - i, "cash_buyer_max": 120_000, "check70": 90_000}) for i in range(n)]
+    na.atomic_write_json(na.QUEUE_PATH, {"items": items, "skip": [], "use_alternates": []})
+    (na.DROPS / "SEND_WAVE4_AUDITED.md").write_text("# empty wave\n", encoding="utf-8")
+
+
+def run_day(na, start=SAT, step=13, ticks=80):
+    """Tick every 13 minutes through one window; return the sent items' tracks in order."""
+    order = []
+    rng = random.Random(7)
+    t = start
+    for _ in range(ticks):
+        out = na.tick_send(t, rng=rng)
+        if out["action"] == "sent":
+            order.append("partner" if na.json.loads(na.STATE_PATH.read_text())["sends"][-1]["track"] == "partner" else "deal")
+        t += timedelta(minutes=step)
+    return order
+
+
+def test_a_missing_partner_file_is_no_partner_track_and_the_file_is_ordered_deduped_and_holdable(na):
+    assert na.load_partner_queue() == []
+    na.atomic_write_json(na.PARTNER_QUEUE_PATH, {"items": [partner_item(2, priority=5), partner_item(1), partner_item(3, to="buyer1@investor1.example.com"),
+                                                          partner_item(4)], "skip": ["buyer4@"], "hold": ["P2"]})
+    q = na.load_partner_queue()
+    assert [i["id"] for i in q] == ["P2", "P1"]                            # priority first; duplicate address and skip dropped
+    assert q[0]["held"] is True and q[1]["held"] is False and all(i["track"] == "partner" for i in q)
+    assert q[0]["street_key"].startswith("partner-") and q[1]["street"] == "Buyer 1"
+
+
+def test_partner_copy_may_name_a_price_band_but_never_a_street_or_assignment(na):
+    assert na.partner_copy_problems(PARTNER_BODY.format(first="B")) == []                 # the operator's own footer address is not a property
+    bad = PARTNER_BODY.format(first="B").replace("San Antonio 3/2 fixer", "house at 1701 N 12th St")
+    assert any("street address" in p for p in na.partner_copy_problems(bad))
+    assert any("assignment" in p for p in na.partner_copy_problems(PARTNER_BODY.format(first="B") + "\nI may assign the contract."))
+    assert any("no more" in p for p in na.partner_copy_problems(PARTNER_BODY.format(first="B").replace('reply "no more"', "tell me")))
+    assert any("postal address" in p for p in na.partner_copy_problems("Hi B,\n\nLooking for a co-buyer. Interested?\n\nThanks,\nM\nreply \"no more\""))
+    assert na.copy_problems(PARTNER_BODY.format(first="B"))                                # a deal Touch 1 still must be price-free
+
+
+def test_a_partner_note_goes_through_the_same_guards_as_a_deal(na, monkeypatch):
+    write_partners(na, 1)
+    p = na.load_partner_queue()[0]
+    ctx = ctx_for(na)
+    assert na.refusal(p, ctx, SAT) is None
+    ctx.emails.add(p["to"])
+    assert na.refusal(p, ctx, SAT)[1].startswith("already written")                        # Gmail Sent duplicate
+    assert na.refusal(partner_item(9, to="info@investor9.example.com") | {"track": "partner", "street_key": "x"}, ctx_for(na), SAT)[0] == "permanent"
+    monkeypatch.setattr(na.cold_guard, "dead_domain", lambda addr: "no mail server")
+    assert "DNS" in na.refusal(p, ctx_for(na), SAT)[1]                                     # live MX check
+    ctx2 = ctx_for(na, dnc=[p["to"]])
+    monkeypatch.setattr(na.cold_guard, "dead_domain", lambda addr: None)
+    assert "do-not-contact" in na.refusal(p, ctx2, SAT)[1]
+    st = na.load_state()
+    na.record_bounce(st, p["to"], "hard", SAT)
+    assert "bounced" in na.refusal(p, ctx_for(na, st), SAT)[1]
+
+
+def test_both_queues_share_the_25_slots_eight_partners_and_seventeen_deals(na):
+    write_deals(na, 30)
+    write_partners(na, 15)
+    order = run_day(na)
+    assert len(order) == 25 and order.count("partner") == 8 and order.count("deal") == 17
+    assert order[:3] == ["deal", "partner", "deal"] or "partner" in order[:3]            # interleaved, not 17 deals then 8 partners
+    assert na.sent_in_last(na.load_state(), SAT + timedelta(hours=10)) == 25
+    assert na.sent_in_last(na.load_state(), SAT + timedelta(hours=10), track="partner") == 8
+    out = na.tick_send(SAT + timedelta(hours=12), rng=random.Random(1))                  # 25 sent: the cap holds for both tracks
+    assert out["action"] == "wait"
+
+
+def test_an_empty_partner_queue_gives_all_25_slots_to_deals(na):
+    write_deals(na, 40)
+    order = run_day(na, ticks=90)
+    assert len(order) == 25 and set(order) == {"deal"}
+
+
+def test_an_empty_deal_queue_gives_all_25_slots_to_partners(na):
+    write_deals(na, 0)
+    write_partners(na, 40)
+    order = run_day(na, ticks=90)
+    assert len(order) == 25 and set(order) == {"partner"}
+
+
+def test_a_held_or_refused_queue_counts_as_empty_so_no_capacity_is_wasted(na):
+    write_deals(na, 40)
+    na.atomic_write_json(na.PARTNER_QUEUE_PATH, {"items": [partner_item(i) for i in range(12)], "hold": ["investor"]})   # everything held
+    order = run_day(na, ticks=90)
+    assert len(order) == 25 and set(order) == {"deal"}
+
+
+def test_partners_rest_on_sunday_and_deals_take_the_whole_day(na):
+    sunday = datetime(2026, 11, 22, 9, 0, tzinfo=ET)
+    write_deals(na, 40)
+    write_partners(na, 40)
+    order = run_day(na, start=sunday, ticks=90)
+    assert len(order) == 25 and set(order) == {"deal"}
+
+
+def test_the_late_afternoon_overflow_lets_one_track_use_what_the_other_cannot(na):
+    morning = datetime(2026, 11, 21, 10, 0, tzinfo=ET)
+    late = datetime(2026, 11, 21, 17, 0, tzinfo=ET)
+    args = dict(deal_live=10, partner_live=10, deal_used=2, partner_used=8)
+    assert na.allocate(deal_ready=False, partner_ready=True, now=morning, **args) is None          # partners are at their 8, deals not ready yet
+    assert na.allocate(deal_ready=False, partner_ready=True, now=late, **args) == "partner"        # ... but not at 5 PM
+    assert na.allocate(deal_ready=True, partner_ready=True, now=morning, **args) == "deal"
+    assert na.allocate(deal_ready=True, partner_ready=False, deal_live=10, partner_live=10, deal_used=17, partner_used=3, now=morning) is None
+    assert na.allocate(deal_ready=True, partner_ready=False, deal_live=10, partner_live=10, deal_used=17, partner_used=3, now=late) == "deal"
+
+
+def test_a_partner_send_is_tagged_in_state_and_log_and_counts_against_the_cap(na):
+    write_deals(na, 0)
+    write_partners(na, 3)
+    out = na.tick_send(SAT, rng=random.Random(3))
+    assert out["action"] == "sent" and out["to"].startswith("buyer")
+    rec = json.loads(na.STATE_PATH.read_text())["sends"][0]
+    assert rec["track"] == "partner" and rec["street"].startswith("Buyer")
+    assert json.loads(na.LOG_PATH.read_text())["sends"][-1]["wave"] == "partner"
+    assert na.sent_in_last(na.load_state(), SAT) == 1 and na.sent_in_last(na.load_state(), SAT, track="partner") == 1
+    assert na.sent_in_last(na.load_state(), SAT, track="deal") == 0
+    assert na.known_recipients(na.load_state(), [])[out["to"]]["track"] == "partner"
+
+
+def test_the_dry_run_plans_both_tracks_without_sending(na, monkeypatch, capsys):
+    write_deals(na, 30)
+    write_partners(na, 15)
+    res = na.plan(na.load_queue(), na.load_state(), na.SentIndex(), SAT, check_dns=False, partner_queue=na.load_partner_queue())
+    tracks = [it.get("track") for _t, it in res["slots"]]
+    assert len(tracks) == 25 and tracks.count("partner") == 8
+    na.print_plan(res, na.load_queue(), na.load_state(), SAT, partner_queue=na.load_partner_queue())
+    out = capsys.readouterr().out
+    assert "partner" in out and "8 partner" not in out and na.sent_mail == []
+
+
+def test_a_partner_reply_mails_partner_reply_and_a_deal_reply_still_mails_deal_reply(na, inbox):
+    st = na.load_state()
+    book = {"buyer1@investor1.example.com": {"street": "Buyer 1", "subject": "co-buy: San Antonio fixer", "ts": "2026-11-21T14:00:00Z", "track": "partner"},
+            "agent@agentnine.example.com": {"street": "900 Fir Ln", "subject": "900 Fir Ln", "ts": "", "track": "deal"}}
+    na.poll_inbox(st, book, SAT, lambda s, b: None)
+    inbox.messages[2] = raw("Buyer One <buyer1@investor1.example.com>", "Re: co-buy: San Antonio fixer", "Interested. What is the buy box?", "<p1@x>")
+    inbox.messages[3] = raw("Sam Agent <agent@agentnine.example.com>", "Re: 900 Fir Ln", "Still available.", "<d1@x>")
+    inbox.messages[4] = raw("someone@else.example.com", "Re: co-buy: San Antonio fixer", "not from a partner we wrote", "<p2@x>")   # no street match for partners
+    seen = []
+    counts = na.poll_inbox(st, book, SAT, lambda s, b: seen.append(s))
+    assert seen == ["[PARTNER-REPLY] Buyer 1", "[DEAL-REPLY] 900 Fir Ln"]
+    assert counts["replies"] == 2 and counts["partner_replies"] == 1
+    assert [e["track"] for e in st["reply_events"]] == ["partner", "deal"]
+
+
+# -- watchdog: disk trim, queue warnings, daily digest ---------------------------------------------------------------------------------
+def make_scratch(tmp_path, now):
+    import os
+    logs, drops = tmp_path / "logs", tmp_path / "drops"
+    (drops / "_work" / "w9").mkdir(parents=True)
+    (drops / "signed_packets").mkdir()
+    logs.mkdir()
+    old = now.timestamp() - 10 * 86400
+    files = {
+        logs / "national_autopilot.log": "live", logs / "daemon.log.1": "rotated", logs / "x.log.2.gz": "rotated", logs / "agent.log": "live",
+        drops / "_work" / "w9" / "scratch.tmp": "t", drops / "_work" / "w9" / "run.log": "t", drops / "_work" / "w9" / "shot.png": "t",
+        drops / "_work" / "w9" / "data.json": "{}", drops / "_work" / "w9" / "notes.md": "n", drops / "_work" / "w9" / "memo.pdf": "p",
+        drops / "signed_packets" / "scan.png": "signed", drops / "national_send_state.json": "{}", drops / "fresh.tmp": "new",
+    }
+    for path, text in files.items():
+        path.write_text(text)
+        if path.name != "fresh.tmp":
+            os.utime(path, (old, old))
+    return logs, drops
+
+
+def test_the_trimmer_deletes_only_rotated_logs_and_old_scratch_never_documents_or_signed_packets(na, tmp_path):
+    logs, drops = make_scratch(tmp_path, SAT)
+    victims = {p.name for p in na.trim_candidates(SAT, logs, drops)}
+    assert victims == {"daemon.log.1", "x.log.2.gz", "scratch.tmp", "run.log", "shot.png"}
+    res = na.trim_disk(SAT, logs_dir=logs, drops=drops)
+    assert res["files"] == 5
+    for keep in (logs / "national_autopilot.log", logs / "agent.log", drops / "_work" / "w9" / "data.json", drops / "_work" / "w9" / "notes.md",
+                 drops / "_work" / "w9" / "memo.pdf", drops / "signed_packets" / "scan.png", drops / "national_send_state.json", drops / "fresh.tmp"):
+        assert keep.exists(), keep
+    assert na.trim_disk(SAT, apply=False, logs_dir=logs, drops=drops)["files"] == 0
+
+
+def test_health_check_with_plenty_of_disk_and_full_queues_is_silent(na, monkeypatch):
+    write_deals(na, 12)
+    write_partners(na, 12)
+    monkeypatch.setattr(na, "free_bytes", lambda path=None: 50 * 1024 ** 3)
+    trimmed = []
+    monkeypatch.setattr(na, "trim_disk", lambda now, **kw: trimmed.append(1) or {"files": 0, "bytes": 0})
+    res = na.health_check(SAT, na.load_state())
+    assert res["warn"] == [] and res["free_gb"] == 50.0 and not trimmed and na.sent_mail == []
+    assert res["deal_queue"] == 12 and res["partner_queue"] == 12
+
+
+def test_a_low_disk_trims_then_warns_in_one_line_when_it_stays_low_or_a_queue_runs_short(na, monkeypatch):
+    write_deals(na, 12)
+    write_partners(na, 3)                                                     # partner queue under 10
+    free = iter([2 * 1024 ** 3, 2 * 1024 ** 3])                               # before and after the trim: still under 3 GB
+    monkeypatch.setattr(na, "free_bytes", lambda path=None: next(free))
+    monkeypatch.setattr(na, "trim_disk", lambda now, **kw: {"files": 4, "bytes": 5_000_000})
+    res = na.health_check(SAT, na.load_state())
+    assert len(res["warn"]) == 2 and res["trimmed_files"] == 4
+    assert len(na.sent_mail) == 1
+    msg = na.sent_mail[0]
+    assert msg["Subject"].startswith("[AUTOPILOT-WARN]") and "free disk 2.0 GB" in msg["Subject"] and "partner queue 3 unsent" in msg["Subject"]
+    assert "\n" not in msg["Subject"] and msg["To"] == "operator@example.com" and "List-Unsubscribe" not in msg
+
+
+def test_a_trim_that_frees_enough_space_does_not_warn_about_the_disk(na, monkeypatch):
+    write_deals(na, 12)
+    write_partners(na, 12)
+    free = iter([2 * 1024 ** 3, 6 * 1024 ** 3])
+    monkeypatch.setattr(na, "free_bytes", lambda path=None: next(free))
+    monkeypatch.setattr(na, "trim_disk", lambda now, **kw: {"files": 9, "bytes": 4 * 1024 ** 3})
+    res = na.health_check(SAT, na.load_state())
+    assert res["warn"] == [] and na.sent_mail == [] and res["free_gb"] == 6.0 and res["free_gb_before"] == 2.0
+
+
+def test_a_deal_queue_under_ten_unsent_warns_and_held_or_sent_items_do_not_count(na, monkeypatch):
+    write_deals(na, 12)
+    write_partners(na, 12)
+    monkeypatch.setattr(na, "free_bytes", lambda path=None: 50 * 1024 ** 3)
+    q = na.read_json(na.QUEUE_PATH, {})
+    q["hold"] = ["D0", "D1", "D2"]
+    na.atomic_write_json(na.QUEUE_PATH, q)
+    res = na.health_check(SAT, na.load_state())
+    assert res["deal_queue"] == 9 and res["warn"] == ["deal queue 9 unsent (under 10)"]
+    st = na.load_state()
+    st["sends"].append({"timestamp": "2026-11-21T14:00:00Z", "to": "agent5@brokerage5.example.com", "subject": "105 Pine Rd", "street": "105 Pine Rd",
+                        "status": "sent"})
+    assert na.health_check(SAT, st, send_mail=False)["deal_queue"] == 8
+
+
+def test_the_daily_digest_reports_partner_and_deal_sends_bounces_replies_queue_and_disk(na, monkeypatch):
+    write_deals(na, 14)
+    write_partners(na, 11)
+    monkeypatch.setattr(na, "free_bytes", lambda path=None: 7 * 1024 ** 3)
+    now = datetime(2026, 11, 21, 18, 35, tzinfo=ET)
+    iso = lambda h: na.utc_iso(datetime(2026, 11, 21, h, 0, tzinfo=ET))
+    st = na.load_state()
+    st["sends"] = [{"timestamp": iso(9), "to": "agent0@brokerage0.example.com", "subject": "100 Pine Rd", "street": "100 Pine Rd", "status": "sent", "track": "deal"},
+                   {"timestamp": iso(10), "to": "agent1@brokerage1.example.com", "subject": "101 Pine Rd", "street": "101 Pine Rd", "status": "bounced_hard", "track": "deal"},
+                   {"timestamp": iso(11), "to": "buyer0@investor0.example.com", "subject": "co-buy", "street": "Buyer 0", "status": "sent", "track": "partner"},
+                   {"timestamp": "2026-11-20T15:00:00Z", "to": "old@old.example.com", "subject": "old", "street": "old", "status": "sent", "track": "deal"}]
+    st["bounce_events"] = [{"email": "agent1@brokerage1.example.com", "kind": "hard", "ts": iso(10), "code": ""}]
+    st["reply_events"] = [{"ts": iso(12), "track": "deal"}, {"ts": iso(13), "track": "partner"}, {"ts": "2026-11-20T15:00:00Z", "track": "deal"}]
+    nums = na.send_digest(now, st)
+    assert nums["partner_sends"] == 1 and nums["deal_sends"] == 2 and nums["bounces"] == 1 and nums["replies"] == 2 and nums["partner_replies"] == 1
+    assert nums["free_gb"] == 7.0 and nums["deal_queue"] == 12 and nums["partner_queue"] == 10          # sent / bounced addresses leave the queue count
+    msg = na.sent_mail[0]
+    assert msg["Subject"].startswith("[AUTOPILOT-DAILY]") and msg["To"] == "operator@example.com"
+    body = msg.get_content()
+    for needle in ("Partner sends today: 1", "Deal sends today:    2", "Bounces:            1", "Replies found:      2 (1 from partners)",
+                   "Queue remaining:    12 deals, 10 partners", "Free disk:          7.0 GB", "running"):
+        assert needle in body, needle
+    assert st["digest"]["day"] == "2026-11-21"
+
+
+def test_the_daemon_runs_the_health_check_from_8_am_and_the_digest_from_6_35_pm_once_a_day(na, monkeypatch):
+    write_deals(na, 12)
+    write_partners(na, 12)
+    monkeypatch.setattr(na, "free_bytes", lambda path=None: 50 * 1024 ** 3)
+    st = na.load_state()
+    at = lambda h, m: datetime(2026, 11, 21, h, m, tzinfo=ET)
+    assert na.tick_watchdog(at(7, 59), st) is None                            # before 8:00
+    first = na.tick_watchdog(at(8, 0), st)
+    assert first and "health" in first and "digest" not in first
+    assert na.tick_watchdog(at(9, 0), st) is None                             # once a day
+    assert na.tick_watchdog(at(18, 34), st) is None
+    eve = na.tick_watchdog(at(18, 35), st)
+    assert eve and "digest" in eve and "health" not in eve
+    assert na.tick_watchdog(at(19, 0), st) is None
+    assert na.tick_watchdog(datetime(2026, 11, 22, 8, 5, tzinfo=ET), st)["health"]          # the next day it runs again
+
+
+def test_a_failed_digest_mail_is_retried_next_cycle_and_never_stops_the_sender(na, monkeypatch):
+    write_deals(na, 12)
+    write_partners(na, 12)
+    calls = []
+
+    def boom(msg):
+        calls.append(1)
+        raise OSError("network down")
+    monkeypatch.setattr(na, "send_smtp", boom)
+    st = na.load_state()
+    now = datetime(2026, 11, 21, 18, 40, tzinfo=ET)
+    out = na.tick_watchdog(now, st)
+    assert out["digest_error"] == "OSError" and not (st.get("digest") or {}).get("day")
+    monkeypatch.setattr(na, "send_smtp", lambda msg: na.sent_mail.append(msg))
+    assert "digest" in na.tick_watchdog(now + timedelta(minutes=5), st) and len(na.sent_mail) == 1
+
+
+def test_one_cycle_runs_poll_watchdog_and_send_and_the_cli_flags_exist(na, monkeypatch, capsys):
+    write_deals(na, 12)
+    write_partners(na, 12)
+    monkeypatch.setattr(na, "free_bytes", lambda path=None: 50 * 1024 ** 3)
+    monkeypatch.setattr(na, "now_et", lambda: SAT)
+    monkeypatch.setattr(na, "tick_poll", lambda now, st=None, queue=None: None)
+    out = na.one_cycle(None)
+    assert set(out) == {"poll", "watchdog", "send"} and out["watchdog"]["health"]["deal_queue"] == 12
+    assert na.main(["--health-check", "--no-mail"]) == 0
+    assert '"partner_queue": 12' in capsys.readouterr().out
+    assert na.main(["--daily-digest", "--no-mail"]) == 0
+    assert '"partner_sends"' in capsys.readouterr().out
+    assert na.main(["--status"]) == 0 and '"partner_queue": 12' in capsys.readouterr().out
+
+
+def test_hold_and_release_reach_the_partner_file_too(na, capsys):
+    write_deals(na, 3)
+    write_partners(na, 3)
+    assert na.main(["--hold", "P1", "--hold", "D0"]) == 0
+    assert [i["id"] for i in na.load_partner_queue() if i["held"]] == ["P1"]
+    assert [i["id"] for i in na.load_queue() if i.get("held")] == ["D0"]
+    na.main(["--release", "P1"])
+    assert not [i for i in na.load_partner_queue() if i["held"]]
+
+
+def test_a_hold_on_an_id_is_exact_so_w5_1_never_holds_w5_10(na):
+    items = [na.finish_item({"id": i, "street": f"{n} Oak Rd", "state": "OH", "to": f"a{n}@b{n}.example.com", "subject": "s", "body": "b"})
+             for n, i in ((100, "W5-1"), (200, "W5-10"), (300, "W5-11"))]
+    na.atomic_write_json(na.QUEUE_PATH, {"items": items, "hold": ["W5-1"]})
+    (na.DROPS / "SEND_WAVE4_AUDITED.md").write_text("# none\n", encoding="utf-8")
+    assert {i["id"] for i in na.load_queue() if i["held"]} == {"W5-1"}

@@ -2298,6 +2298,24 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   - **launchd**: `~/Library/LaunchAgents/com.khatri.wholesale.national.plist` (RunAtLoad, KeepAlive, `caffeinate -is`, log
     `logs/national_autopilot.log`, `--start-at` arming time). The Mac must be on power with the lid open: `caffeinate -s` does nothing
     on battery and a closed lid sleeps the Mac.
+- **Two tracks + watchdog on the Mac sender** (operator 2026-11-21; `tests/test_national_autopilot.py`):
+  - **Track 1 partners** (`data/overnight_drops/partner_outreach_queue.json`, `load_partner_queue`) and **Track 2 deals**
+    (`national_send_queue.json`) share ONE 25-slot rolling-24 h cap, one 8-12 minute clock and one set of guards (live MX, Gmail Sent
+    address / street duplicates, role / AOL / retired domains, bounced and do-not-contact lists, the bounce brake, TX 9:30 AM ET).
+    Partners are reserved up to 8 slots Monday-Saturday, deals the other 17; the track further behind its share goes first
+    (`allocate` / `choose`). A track with nothing that could ever go (empty, all held, all refused for good: `live_count`) gives all
+    25 slots to the other; from 4:30 PM a track with nothing sendable right now no longer holds the other back; partners rest on Sunday.
+    Partner copy (`partner_copy_problems`): lint, CAN-SPAM footer, "no more" line, a price band is fine, no street address and no
+    assignment wording (the address waits for the non-circumvention agreement). Sends carry `track` in the state and `wave: "partner"`
+    in the log; the cap counts both. A hold or skip needle matches an item id exactly ("W5-1" never catches "W5-10"), else a substring
+    of the street / address; `--hold` / `--release` write to both queue files.
+  - **Pollers**: a reply to a deal mails `[DEAL-REPLY] <street>`, a reply to a partner note `[PARTNER-REPLY] <name>` (partners match by
+    address or thread only, never by a shared subject).
+  - **Watchdog** (daemon, once a day each, `tick_watchdog`): `--health-check` at 8:00 AM ET (free disk under 3 GB trims rotated logs in
+    `logs/` and scratch files older than 7 days under `data/overnight_drops`, never *.md / *.json / *.pdf / Word / Excel / CSV or anything
+    under a "signed" / "packet" folder; one `[AUTOPILOT-WARN]` line when the disk stays under 3 GB or either queue has fewer than 10
+    unsent items) and `[AUTOPILOT-DAILY]` at 6:35 PM ET (partner sends, deal sends, bounces, replies, queue left, free disk, pause).
+    `--health-check` / `--daily-digest` run them now (`--no-mail` prints only). A failed mail is retried next cycle.
 - **Tests never touch Gmail**: tests/conftest.py points IMAP at a closed local port (WHOLESALING_IMAP_HOST / _PORT),
   and tests/test_gmail_autopilot.py serves messages from a fake IMAP connection and records sends on a fake SMTP.
 
