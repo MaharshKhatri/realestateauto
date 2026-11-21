@@ -677,3 +677,42 @@ def test_new_deals_appended_to_the_queue_file_are_picked_up_without_a_restart(na
     na.atomic_write_json(na.QUEUE_PATH, {"skip": [], "use_alternates": [], "items": [first, late]})       # appended while the daemon runs
     out = na.one_cycle(None)["send"]
     assert out["action"] == "sent" and out["street"] == "920 Oak Ct"
+
+
+def test_a_held_deal_stays_in_the_queue_but_is_never_sent_until_released(na, monkeypatch, capsys):
+    queue_of(na, skip=[], alternates=[])
+    na.cmd_hold(type("A", (), {"hold": ["100 Alder", "pat@agenttwo"], "release": None})())
+    q = na.load_queue()
+    assert {i["id"] for i in q if i["held"]} == {"1", "2"} and len(q) == 4
+    assert na.refusal(next(i for i in q if i["id"] == "1"), ctx_for(na), SAT)[0] == "hold"
+    out = na.tick_send(SAT, queue=q, rng=random.Random(3))
+    assert out["action"] == "sent" and out["street"] not in ("100 Alder Way", "200 Birch Rd")
+    na.cmd_build_queue(type("A", (), {"skip": [], "alt": []})())               # a rebuild keeps the holds
+    assert {i["id"] for i in na.load_queue() if i["held"]} == {"1", "2"}
+    na.cmd_hold(type("A", (), {"hold": None, "release": ["100 Alder"]})())
+    assert {i["id"] for i in na.load_queue() if i["held"]} == {"2"}
+
+
+def test_warm_replies_never_use_a_cold_slot(na):
+    now = SAT.astimezone(timezone.utc)
+    stamp = lambda h: (now - timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    na.atomic_write_json(na.LOG_PATH, {"sends": [
+        {"timestamp": stamp(1), "to": "a@x.example.com", "subject": "Re: 100 Alder Way", "status": "sent"},
+        {"timestamp": stamp(2), "to": "b@x.example.com", "subject": "300 Cedar St backup offer", "wave": "warm", "status": "sent"},
+        {"timestamp": stamp(3), "to": "c@x.example.com", "subject": "400 Dune Ave", "kind": "followup", "status": "sent"},
+        {"timestamp": stamp(4), "to": "d@x.example.com", "subject": "Fwd: 500 Elm Ct", "status": "sent"},
+        {"timestamp": stamp(5), "to": "e@x.example.com", "subject": "600 Fir Ln", "wave": 4, "status": "sent"}]})        # the one cold send
+    assert na.sent_in_last(na.load_state(), SAT) == 1
+
+
+def test_a_soft_bounce_never_trips_the_brake_but_the_next_hard_one_does(na):
+    st = na.load_state()
+    now = SAT.astimezone(timezone.utc)
+    st["sends"] = [{"timestamp": (now - timedelta(hours=2 + i)).strftime("%Y-%m-%dT%H:%M:%SZ"), "to": f"u{i}@a.example.com",
+                    "subject": f"s{i}", "status": "sent"} for i in range(25)]
+    st["bounce_events"] = [{"email": "h1@a.example.com", "kind": "hard", "ts": na.utc_iso(now), "code": ""},
+                           {"email": "h2@a.example.com", "kind": "hard", "ts": na.utc_iso(now), "code": ""}]      # 2 of 25 = 8%
+    na.record_bounce(st, "full@a.example.com", "soft", SAT)
+    assert na.pause_active(st, SAT) is None
+    na.record_bounce(st, "u1@a.example.com", "hard", SAT)
+    assert na.pause_active(st, SAT)["until"] is None

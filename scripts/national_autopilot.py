@@ -238,6 +238,7 @@ def load_queue(queue_path: Path = QUEUE_PATH, doc_path: Path = WAVE_DOC) -> list
     minus alternates nobody asked for, in rank order. One item per recipient address and per street."""
     q = read_json(queue_path, {}) or {}
     skip, alts = list(q.get("skip") or []), list(q.get("use_alternates") or [])
+    hold = list(q.get("hold") or [])                        # kept in the queue, never sent until released (`--release`)
     items = [finish_item(dict(i)) for i in (q.get("items") or [])]
     try:
         doc = [finish_item(i) for i in parse_wave_doc(doc_path.read_text(encoding="utf-8"))]
@@ -261,6 +262,7 @@ def load_queue(queue_path: Path = QUEUE_PATH, doc_path: Path = WAVE_DOC) -> list
             continue
         to_seen.add(it["to"])
         st_seen.add(it["street_key"])
+        it["held"] = _matches(it, hold)
         out.append(it)
     return rank_items(out)
 
@@ -308,6 +310,17 @@ def all_sends(st: dict[str, Any], log_path: Path = LOG_PATH) -> list[dict[str, A
     return sorted(out, key=lambda r: r["_ts"])
 
 
+WARM_WAVES = {"warm", "reply", "thread", "live", "followup"}
+
+
+def is_warm(rec: dict[str, Any]) -> bool:
+    """A reply or a live negotiation, never a cold first touch: a "Re:" / "Fwd:" subject, a warm wave / kind tag, or a `warm` flag.
+    Warm sends never use a cold slot against DAILY_CAP, so live deals can't starve cold outreach (and the reverse)."""
+    subject = str(rec.get("subject") or "").lstrip().lower()
+    return (subject.startswith(("re:", "fwd:", "fw:")) or str(rec.get("wave") or "").lower() in WARM_WAVES
+            or str(rec.get("kind") or "").lower() in WARM_WAVES or bool(rec.get("warm")))
+
+
 def sent_in_last(st: dict[str, Any], now: datetime, hours: float = 24.0, log_path: Path = LOG_PATH) -> int:
     """Cold sends in the rolling window: this script's + the operator's log, accepted by SMTP (the "sending" intent rows and
     bounced / failed ones are separate: a bounced message was still sent and still counts)."""
@@ -315,8 +328,7 @@ def sent_in_last(st: dict[str, Any], now: datetime, hours: float = 24.0, log_pat
     n = 0
     for r in all_sends(st, log_path):
         status = str(r.get("status") or "")
-        if r["_ts"] >= since and (_is_sent_status(status) or status.startswith("bounced")) \
-                and not str(r.get("subject") or "").lstrip().lower().startswith("re:"):     # an answer in a thread is not cold
+        if r["_ts"] >= since and (_is_sent_status(status) or status.startswith("bounced")) and not is_warm(r):
             n += 1
     return n
 
@@ -555,6 +567,8 @@ def refusal(item: dict[str, Any], ctx: Context, now: datetime) -> tuple[str, str
     state = (item.get("state") or "").upper()
     if not to or "@" not in to:
         return "permanent", "no recipient address"
+    if item.get("held"):
+        return "hold", "held by the operator (--release to let it go)"
     if state in NEVER_NJ:
         return "permanent", "New Jersey cold sends are off"
     if to in ctx.dnc:
@@ -638,7 +652,7 @@ def record_bounce(st: dict[str, Any], email_addr: str, kind: str, now: datetime,
             rec["status"] = f"bounced_{kind}"
     if kind == "block":
         set_pause(st, f"Google block {code or ''}".strip(), now, BLOCK_PAUSE_DAYS)
-    rule = check_bounce_rules(st, now)
+    rule = check_bounce_rules(st, now) if kind in ("hard", "block") else None      # a full inbox / dead server never trips the brake
     if rule:
         set_pause(st, rule, now, None)
 
@@ -1034,9 +1048,10 @@ def tick_poll(now: datetime, st: dict[str, Any] | None = None, queue: list[dict[
 def cmd_build_queue(args: argparse.Namespace) -> int:
     text = WAVE_DOC.read_text(encoding="utf-8")
     q = build_queue(text, skip=args.skip or [], alternates=args.alt or [])
+    q["hold"] = list((read_json(QUEUE_PATH, {}) or {}).get("hold") or [])       # a rebuild never drops the holds
     atomic_write_json(QUEUE_PATH, q)
     items = load_queue()
-    print(f"wrote {QUEUE_PATH.relative_to(ROOT)}: {len(q['items'])} parsed, {len(items)} in the active queue "
+    print(f"wrote {QUEUE_PATH}: {len(q['items'])} parsed, {len(items)} in the active queue "
           f"(skip {args.skip or []}, alternates {args.alt or []})")
     return 0
 
@@ -1053,6 +1068,21 @@ def cmd_dry_run(args: argparse.Namespace) -> int:
         sent = SentIndex()
     result = plan(queue, st, sent, start, check_dns=not args.no_dns)
     print_plan(result, queue, st, start)
+    return 0
+
+
+def cmd_hold(args: argparse.Namespace) -> int:
+    q = read_json(QUEUE_PATH, {}) or {}
+    hold = list(q.get("hold") or [])
+    for needle in args.hold or []:
+        if needle not in hold:
+            hold.append(needle)
+    for needle in args.release or []:
+        hold = [h for h in hold if h.lower() != needle.lower()]
+    q["hold"] = hold
+    atomic_write_json(QUEUE_PATH, q)
+    print(f"hold list: {hold}")
+    print("held now: " + ", ".join(f"{i['id']} {i['street']}" for i in load_queue() if i.get("held")))
     return 0
 
 
@@ -1164,8 +1194,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--start-at", help="never send before this Eastern time (ISO); polling is unaffected")
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--resume", action="store_true", help="clear a pause (after you looked at why)")
+    ap.add_argument("--hold", action="append", help="keep a queued deal out of sends (street / id / address text); repeatable")
+    ap.add_argument("--release", action="append", help="release a held deal; repeatable")
     ap.add_argument("--dnc", help="add an e-mail address to the do-not-contact list")
     args = ap.parse_args(argv)
+    if args.hold or args.release:
+        return cmd_hold(args)
     if args.build_queue:
         return cmd_build_queue(args)
     if args.dry_run:
