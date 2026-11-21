@@ -12,7 +12,7 @@ Zero GitHub Actions, zero cloud desk, zero NJ database: it needs only the Mac's 
 Rules (all enforced in code, `tests/test_national_autopilot.py`):
   * Touch 1 only: a price-free availability / condition opener. A body with a price, a contract term, an assignment word,
     a lint problem (`human_copy.lint`) or no CAN-SPAM footer is refused, never sent.
-  * 45 cold sends per rolling 24 h (this script's own + the operator's log), NO New Jersey cold sends, window 8:30 AM - 6:30 PM
+  * 25 cold sends per rolling 24 h (week-1 warm-up of the personal Gmail; operator steps it to 35-40 after the first 50 sends stay under 2% bounces) (this script's own + the operator's log), NO New Jersey cold sends, window 8:30 AM - 6:30 PM
     Eastern every day, central-time states not before 9:30 AM ET, mountain 10:30, pacific 11:30 (8:30 local).
   * 8-12 minutes (random) between sends and never within 4 minutes of ANY message in Gmail Sent (a manual / warm send counts).
   * Duplicate guard: Gmail Sent is read first (read-only); an address or a normalized street already written to is skipped. If
@@ -68,7 +68,7 @@ DNC_PATH = DROPS / "do_not_contact.json"
 LOCK_PATH = DROPS / ".national_autopilot.lock"
 
 # -- tunables (the operator's numbers) ---------------------------------------------------------------------------------------
-DAILY_CAP = 45                          # cold national sends per rolling 24 h
+DAILY_CAP = 25                          # cold national sends per rolling 24 h (was 45 until 2026-11-21: week-1 warm-up)
 WINDOW_START = (8, 30)                  # ET, every day
 WINDOW_END = (18, 30)
 GAP_SECONDS = (480, 720)                # 8-12 minutes between this script's sends

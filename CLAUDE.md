@@ -2282,7 +2282,7 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     `--build-queue --skip <text> --alt <text>` from `SEND_WAVE4_AUDITED.md`; deals in that document that the file lacks are
     imported at load time), state = `national_send_state.json`, log = `chat3_send_log.json` (appended atomically after SMTP accepts).
   - **Rules**: Touch 1 only (price-free; a price, contract / assignment wording, lint problem or missing CAN-SPAM footer is
-    refused); 45 cold sends per rolling 24 h (this script's + the operator's log; "Re:" answers don't count); no NJ; window 8:30 AM
+    refused); 25 cold sends per rolling 24 h (week-1 warm-up, 2026-11-21; was 45; step to 35-40 after 50 sends under 2% bounces; this script's + the operator's log; "Re:" answers don't count); no NJ; window 8:30 AM
     - 6:30 PM ET every day; central states not before 9:30 AM ET (mountain 10:30, pacific 11:30); 8-12 minutes apart and never within
     4 minutes of anything in Gmail Sent; ranked by clearing the 70% rule, then the cash-buyer spread; Gmail Sent (read-only, headers)
     is read before each send for a duplicate address or normalized street and a tick with an unreadable Gmail sends nothing; live DNS,

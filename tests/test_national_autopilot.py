@@ -262,16 +262,16 @@ def test_nothing_goes_outside_the_window_or_before_the_arming_time(na):
     assert na.sent_mail == []
 
 
-def test_the_daily_cap_is_45_in_a_rolling_24_hours(na):
+def test_the_daily_cap_is_25_in_a_rolling_24_hours(na):
     queue = queue_of(na, skip=[], alternates=[])
     now = SAT.astimezone(timezone.utc)
-    na.atomic_write_json(na.LOG_PATH, {"sends": [{"timestamp": (now - timedelta(hours=1 + i * 0.4)).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                                                  "to": f"u{i}@old.example.com", "subject": f"s{i}", "status": "sent"} for i in range(45)]})
+    na.atomic_write_json(na.LOG_PATH, {"sends": [{"timestamp": (now - timedelta(hours=1 + i * 0.3)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                                  "to": f"u{i}@old.example.com", "subject": f"s{i}", "status": "sent"} for i in range(na.DAILY_CAP)]})
     out = na.tick_send(SAT, queue=queue)
-    assert out["action"] == "wait" and "45" in out["why"] and na.sent_mail == []
+    assert na.DAILY_CAP == 25 and out["action"] == "wait" and "25 cold sends" in out["why"] and na.sent_mail == []
     # replies inside a thread are not cold sends
-    na.atomic_write_json(na.LOG_PATH, {"sends": [{"timestamp": (now - timedelta(hours=1 + i * 0.4)).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                                                  "to": f"u{i}@old.example.com", "subject": f"Re: s{i}", "status": "sent"} for i in range(45)]})
+    na.atomic_write_json(na.LOG_PATH, {"sends": [{"timestamp": (now - timedelta(hours=1 + i * 0.3)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                                  "to": f"u{i}@old.example.com", "subject": f"Re: s{i}", "status": "sent"} for i in range(na.DAILY_CAP)]})
     assert na.tick_send(SAT, queue=queue)["action"] == "sent"
 
 
@@ -660,3 +660,20 @@ def test_desk_yml_keeps_nj_cold_openers_off_for_good():
     assert str(env["DAILY_OPENERS"]) == "0"
     text = (ROOT / ".github" / "workflows" / "desk.yml").read_text(encoding="utf-8")
     assert 'CYCLE_SECONDS: "900"' in text
+
+
+def test_new_deals_appended_to_the_queue_file_are_picked_up_without_a_restart(na, monkeypatch):
+    """The daemon re-reads national_send_queue.json every cycle (`one_cycle` -> `load_queue`), so a merge by another chat needs no reload."""
+    monkeypatch.setattr(na, "now_et", lambda: SAT)
+    monkeypatch.setattr(na, "tick_poll", lambda now, st=None, queue=None: None)
+    first = item(na, id="N1", street="910 Pine Ct", to="a@agentnew.example.com", subject="910 Pine Ct", body=BODY.format(first="Sam", street="910 Pine Ct"))
+    na.atomic_write_json(na.QUEUE_PATH, {"skip": [], "use_alternates": [], "items": [first]})
+    (na.DROPS / "SEND_WAVE4_AUDITED.md").write_text("", encoding="utf-8")
+    assert na.one_cycle(None)["send"]["street"] == "910 Pine Ct"
+    st = na.load_state()
+    st["next_send_after"] = None
+    na.save_state(st)
+    late = item(na, id="N2", street="920 Oak Ct", to="b@agentnew.example.com", subject="920 Oak Ct", body=BODY.format(first="Sam", street="920 Oak Ct"))
+    na.atomic_write_json(na.QUEUE_PATH, {"skip": [], "use_alternates": [], "items": [first, late]})       # appended while the daemon runs
+    out = na.one_cycle(None)["send"]
+    assert out["action"] == "sent" and out["street"] == "920 Oak Ct"
