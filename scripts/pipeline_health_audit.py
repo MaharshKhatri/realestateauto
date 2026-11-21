@@ -50,8 +50,10 @@ sys.path.insert(0, str(ROOT))
 
 PASS, WARN, FAIL = "PASS", "WARN", "FAIL"
 
-# The plan (CLAUDE.md "The scale-up: 110 cold e-mails a day"): 80 listing-agent openers + 30 partner / buyer notes.
-PLAN = {"openers": 80, "partners": 30, "total": 110}
+# The plan. Until 2026-11-20 (CLAUDE.md "The scale-up: 110 cold e-mails a day") it was 80 listing-agent openers + 30 partner /
+# buyer notes. The operator turned the NJ cold openers off for good (desk.yml DAILY_OPENERS "0"); national cold mail runs on the
+# Mac (scripts/national_autopilot.py, its own 45-a-day cap), so the cloud desk's plan is the partner / buyer notes only.
+PLAN = {"openers": 0, "partners": 30, "total": 30}
 
 # Invented numbers for the throwaway world. Chosen so no rounded figure in a buyer text can equal the seller price or a fee.
 SELLER_PRICE = 473_900
@@ -671,6 +673,9 @@ TRANSPORTS = {"engine/gv_bridge.py::send_via_gmail": "engine/gv_bridge.py::queue
 # Self-mails: From = To = the operator's own address (reports, "[njw-...]" holds, bundles, a connection test).
 SELF_MAILS = ("engine/cloud_desk.py::_send_self", "engine/cloud_desk.py::_send_self_files",
               "engine/gmail_autopilot.py::test_connection")
+# Standalone Mac-local sender (2026-11-20): no database, so no contact_guard.can_contact. Its transport is exempt only while the
+# file still calls every gate listed here (checked below); its own tests are tests/test_national_autopilot.py.
+STANDALONE = {"scripts/national_autopilot.py::send_smtp": ("risky_address", "dead_domain", "lint", "google_block_code")}
 # What a hand-rolled gate looks like inside an entrypoint that does not call can_contact.
 INLINE_GATES = ("quiet", "risky_address", "bounced_emails", "dead_domain", "human_only", "dead_reason", "status_check",
                 "stop_reason", "paused", "cold_hold", "delayed", "passed", "domain_dead", "card_locked")
@@ -790,7 +795,16 @@ def check_can_contact(read: Callable[[str], str] | None = None, files: list[str]
         else:
             fails.append(f"{short}: no can_contact and no usable inline gate ({', '.join(inline) or 'none'})")
     # every send site must be mapped
-    known = {e.ref for e in ENTRYPOINTS} | set(TRANSPORTS) | set(SELF_MAILS)
+    known = {e.ref for e in ENTRYPOINTS} | set(TRANSPORTS) | set(SELF_MAILS) | set(STANDALONE)
+    for ref, needed in STANDALONE.items():                 # an exemption is only as good as the gates the file still calls
+        rel = ref.partition("::")[0]
+        try:
+            names = _call_names(ast.parse(read(rel), filename=rel))
+        except (OSError, SyntaxError):
+            names = set()
+        missing = [g for g in needed if g not in names]
+        if missing:
+            fails.append(f"standalone sender {rel} lost its gate(s): {', '.join(missing)}")
     for rel in files:
         if rel in TRANSPORT_FILES or rel.startswith("tests/") or rel == "scripts/pipeline_health_audit.py":
             continue
@@ -811,7 +825,7 @@ def check_can_contact(read: Callable[[str], str] | None = None, files: list[str]
         return FAIL, "; ".join(fails[:4]) + (f" (+{len(fails) - 4} more)" if len(fails) > 4 else "") + " | " + ev
     if partial:
         return WARN, "no can_contact: " + "; ".join(partial) + " | " + ev
-    return PASS, ev + f"; {len(SELF_MAILS)} self-mail and {len(TRANSPORTS)} transport sites mapped"
+    return PASS, ev + f"; {len(SELF_MAILS)} self-mail, {len(TRANSPORTS)} transport and {len(STANDALONE)} standalone sites mapped"
 
 
 # =====================================================================================================================

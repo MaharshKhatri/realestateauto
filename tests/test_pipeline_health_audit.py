@@ -122,10 +122,19 @@ def test_the_checks_name_and_the_letters_resolve():
 def test_caps_pass_on_the_live_config_even_when_a_test_pinned_throughput_off():
     with live():
         status, ev = audit.check_caps()
-    assert status == PASS and "openers 80/80" in ev and "partners 30/30" in ev, ev
+    # 2026-11-20: NJ openers are off for good (desk.yml DAILY_OPENERS "0"); the cloud desk's plan is the 30 partner / buyer notes
+    assert status == PASS and "openers 0/0 (desk.yml)" in ev and "partners 30/30" in ev, ev
+
+
+OLD_PLAN = {"openers": 80, "partners": 30, "total": 110}      # the 2026-11-14 scale-up the checks below were written against
+
+
+def test_the_plan_is_the_partner_notes_only_now_that_nj_openers_are_off():
+    assert audit.PLAN == {"openers": 0, "partners": 30, "total": 30}
 
 
 def test_caps_fail_when_the_openers_are_set_below_the_plan(monkeypatch):
+    monkeypatch.setattr(audit, "PLAN", OLD_PLAN)
     monkeypatch.setenv("DAILY_OPENERS", "30")
     with live():
         status, ev = audit.check_caps()
@@ -138,7 +147,9 @@ def test_caps_fail_when_the_partner_ramp_is_below_the_plan():
     assert status == FAIL and "partner notes cap 10 < plan 30" in ev
 
 
-def test_caps_fail_when_the_cold_clock_cannot_reach_110_in_the_window():
+def test_caps_fail_when_the_cold_clock_cannot_reach_110_in_the_window(monkeypatch):
+    monkeypatch.setattr(audit, "PLAN", OLD_PLAN)
+    monkeypatch.setenv("DAILY_OPENERS", "80")
     # the pre-2026-11-19 state: no gap scaling, a 5.5-minute mean gap over a 10-hour window sends at most 109
     with live(throughput={"enabled": False}):
         status, ev = audit.check_caps()
@@ -148,7 +159,9 @@ def test_caps_fail_when_the_cold_clock_cannot_reach_110_in_the_window():
     assert status == FAIL and "cold clock capacity" in ev
 
 
-def test_caps_warn_within_ten_percent_of_the_plan():
+def test_caps_warn_within_ten_percent_of_the_plan(monkeypatch):
+    monkeypatch.setattr(audit, "PLAN", OLD_PLAN)
+    monkeypatch.setenv("DAILY_OPENERS", "80")
     with live(throughput={"gmail_ceiling_max": 115}):
         status, ev = audit.check_caps()
     assert status == WARN and "Gmail ceiling 115 is within 10% of plan 110" in ev
@@ -161,7 +174,7 @@ def test_openers_come_from_the_environment_then_desk_yml(monkeypatch):
     assert audit.effective_openers() == (61, "env")
     monkeypatch.delenv("DAILY_OPENERS")
     n, src = audit.effective_openers()
-    assert (n, src) == (80, "desk.yml")                                # .github/workflows/desk.yml sets DAILY_OPENERS "80"
+    assert (n, src) == (0, "desk.yml")                                 # .github/workflows/desk.yml sets DAILY_OPENERS "0" (2026-11-20)
 
 
 # -- (b) can_contact coverage --------------------------------------------------------------------------------------------------

@@ -243,6 +243,7 @@ data/snapshots/               ← the ENCRYPTED database snapshot (wholesaling.d
 deals/<property_id>/          ← generated LOI/PSA/assignment/JV/deal sheets — git-ignored (names sellers)
 deals/agent_blast/, deals/mail_batches/ ← agent review pages and letter batches — git-ignored
 logs/                         ← swarm_intelligence.md (committed); *.log (ignored)
+scripts/national_autopilot.py ← standalone Mac-local national sender + reply / bounce poller (launchd; see "The national sender runs on the Mac")
 scripts/install_desktop_shortcut.py ← writes the three launchers + a Desktop copy (`manage.py install-shortcut`)
 .github/workflows/            ← ci.yml (pytest); desk.yml (the cloud desk, self-chaining) + night.yml (overnight hand-off:
                                 5:17 AM refresh, 7:00 start) + kicker.yml (cron net, unreliable here); deploy_site.yml (GitHub Pages: pii-scan + site tests + build-site
@@ -2271,6 +2272,32 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     opener copied), and `agent_outreach.prewritten_body` lower-cases such ordinals in openers written before the fix.
     `deal_desk.OFFICE_MAILBOX` also treats clientservices@ / customerservice@ / inquiries@ / marketing@ / operations@ as
     a brokerage inbox (a partner note had gone to one).
+- **The national sender runs on the Mac, not in Actions** (operator 2026-11-20, after the self-chaining desk used ~5,700 Actions
+  minutes in November and hit the spending limit; `scripts/national_autopilot.py`, `tests/test_national_autopilot.py`):
+  - **desk.yml**: `DAILY_OPENERS: "0"` (NJ cold openers off for good, also after Dec 1) and `CYCLE_SECONDS: "900"`; the health
+    audit's PLAN is now the 30 partner / buyer notes only, and the audit maps the standalone sender (`STANDALONE`) only while the
+    file still calls `risky_address`, `dead_domain`, `lint` and `google_block_code`.
+  - **Standalone**: needs only `.env`, `core/mail.py`, `engine/cold_guard.py` and `engine/human_copy.py`; no database, no
+    `data/runtime_cloud.json`, no cloud desk. Queue = git-ignored `data/overnight_drops/national_send_queue.json` (built with
+    `--build-queue --skip <text> --alt <text>` from `SEND_WAVE4_AUDITED.md`; deals in that document that the file lacks are
+    imported at load time), state = `national_send_state.json`, log = `chat3_send_log.json` (appended atomically after SMTP accepts).
+  - **Rules**: Touch 1 only (price-free; a price, contract / assignment wording, lint problem or missing CAN-SPAM footer is
+    refused); 45 cold sends per rolling 24 h (this script's + the operator's log; "Re:" answers don't count); no NJ; window 8:30 AM
+    - 6:30 PM ET every day; central states not before 9:30 AM ET (mountain 10:30, pacific 11:30); 8-12 minutes apart and never within
+    4 minutes of anything in Gmail Sent; ranked by clearing the 70% rule, then the cash-buyer spread; Gmail Sent (read-only, headers)
+    is read before each send for a duplicate address or normalized street and a tick with an unreadable Gmail sends nothing; live DNS,
+    role / AOL / retired-domain / bounced / do-not-contact refusals; the intent is written as "sending" before SMTP and settled
+    against Gmail Sent by Message-ID after a crash; a single-instance lock; a 300 MB free-disk guard.
+  - **Pauses**: Google's own 5.7.1 / 4.7.28 / 5.7.28 / 5.4.5 pause 7 days; more than 4% hard bounces over 20+ of the script's own
+    sends in 7 days, or 3 hard bounces in 24 h, pause until `--resume`. (The operator's hand-sent log is context, not counted.)
+  - **Poller** (`--daemon`, 8 AM - 9 PM ET every 5 minutes): INBOX read-only, BODY.PEEK, UIDs above the cursor (the first pass only
+    sets it), replies from anyone we sent a deal to (or naming its street) become one "[DEAL-REPLY] <street>" e-mail to the operator,
+    bounce notices are recorded, out-of-office replies ignored.
+  - **Gotcha (2026-11-20)**: Python 3.12+ `email.utils.getaddresses([to, "", ""])` returns nothing; the Sent index found 6 of 509
+    recipients until empty headers were dropped (`test_the_sent_index_reads_every_recipient_even_without_cc_and_bcc`).
+  - **launchd**: `~/Library/LaunchAgents/com.khatri.wholesale.national.plist` (RunAtLoad, KeepAlive, `caffeinate -is`, log
+    `logs/national_autopilot.log`, `--start-at` arming time). The Mac must be on power with the lid open: `caffeinate -s` does nothing
+    on battery and a closed lid sleeps the Mac.
 - **Tests never touch Gmail**: tests/conftest.py points IMAP at a closed local port (WHOLESALING_IMAP_HOST / _PORT),
   and tests/test_gmail_autopilot.py serves messages from a fake IMAP connection and records sends on a fake SMTP.
 
