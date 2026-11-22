@@ -111,6 +111,7 @@ HEALTH_AT = (8, 0)                      # the daemon runs the health check once 
 DIGEST_AT = (18, 35)                    # ... and mails the daily digest from here (until 11:30 PM)
 DIGEST_UNTIL = (23, 30)
 LOW_DISK_BYTES = 3 * 1024 ** 3          # under 3 GB free: trim, then warn if it stays under
+STUCK_AFTER = 3                         # consecutive failed cycles before the daemon mails "[AUTOPILOT-WARN] sender is stuck"
 LOW_QUEUE = 10                          # a queue under this many unsent items = "time to refill"
 SCRATCH_DAYS = 7
 # never trimmed, whatever their age: the operator's documents and data (and anything under a signed / packet folder)
@@ -301,15 +302,28 @@ def _slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-")[:40]
 
 
+def partner_file(path: Path | None = None) -> dict[str, Any]:
+    """The partner file as {"items", "skip", "hold"}: the file may be that object or just a bare JSON list of items (Claude #2 writes the
+    list form; 2026-11-22 a list crashed every tick for 16 hours because only the object form was read)."""
+    raw = read_json(path or PARTNER_QUEUE_PATH, {})
+    if isinstance(raw, list):
+        return {"items": raw, "skip": [], "hold": []}
+    if not isinstance(raw, dict):
+        return {"items": [], "skip": [], "hold": []}
+    return {**raw, "items": raw.get("items") if isinstance(raw.get("items"), list) else []}
+
+
 def load_partner_queue(path: Path | None = None) -> list[dict[str, Any]]:
     """Track 1: the partner outreach file ({"items": [{"to", "subject", "body", optional "id", "name", "company", "state",
     "priority"}], "skip": [...], "hold": [...]}). File order = send order (a lower "priority" number first); one item per address.
     A missing or empty file is simply no partner track (all 25 slots go to deals)."""
-    q = read_json(path or PARTNER_QUEUE_PATH, {}) or {}
+    q = partner_file(path)
     skip, hold = list(q.get("skip") or []), list(q.get("hold") or [])
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
     for n, raw in enumerate(q.get("items") or []):
+        if not isinstance(raw, dict):
+            continue
         it = dict(raw)
         to = str(it.get("to") or "").strip().lower()
         if not to or to in seen:
@@ -318,6 +332,7 @@ def load_partner_queue(path: Path | None = None) -> list[dict[str, Any]]:
         it["id"] = str(it.get("id") or f"P-{_slug(to)}")
         it["track"] = "partner"
         it["street"] = str(it.get("name") or it.get("company") or to)          # the label in logs and alerts
+        it.setdefault("agent_name", it.get("contact_name"))
         it["street_key"] = f"partner-{_slug(it['id'])}"                          # never matches a deal street
         it["state"] = str(it.get("state") or "").upper()
         it["clears_70_rule"], it["fee_at_ask"] = False, None
@@ -573,7 +588,7 @@ _STREET_ADDR = re.compile(r"\b\d{1,6}\s+(?:[NSEW]\.?\s+)?(?:[A-Za-z0-9'.-]+\s+){
                          r"(?:St|Street|Ave|Avenue|Rd|Road|Dr|Drive|Ln|Lane|Blvd|Boulevard|Ct|Court|Pl|Place|Way|Ter|Terrace|Cir|Circle|Hwy|Pkwy)\b\.?")
 
 
-def partner_copy_problems(body: str) -> list[str]:
+def partner_copy_problems(body: str, company: str = "") -> list[str]:
     """Track 1 notes: lint, the CAN-SPAM footer and the "no more" line like every cold note, no property street address (the exact
     address waits for the non-circumvention agreement) and no assignment wording; a rounded price band is fine."""
     problems: list[str] = []
@@ -584,7 +599,8 @@ def partner_copy_problems(body: str) -> list[str]:
     above_footer = "\n".join(ln for ln in body.splitlines() if not _FOOTER_ADDRESS.search(ln))
     if _STREET_ADDR.search(above_footer):
         problems.append("a street address (held until the partner agrees not to go around us)")
-    problems.extend(hc.lint(body))
+    # a proper noun is not a stock phrase: "Synergy Group Properties" must not trip the linter's "synergy"
+    problems.extend(hc.lint(body.replace(company, "COMPANY") if company.strip() else body))
     if not _FOOTER_ADDRESS.search(body):
         problems.append("no postal address in the footer (CAN-SPAM)")
     if not _OPT_OUT.search(body):
@@ -673,7 +689,8 @@ def refusal(item: dict[str, Any], ctx: Context, now: datetime) -> tuple[str, str
     why = cold_guard.risky_address(to)
     if why:
         return "permanent", why
-    problems = (partner_copy_problems if partner else copy_problems)(item.get("body") or "")
+    problems = (partner_copy_problems(item.get("body") or "", str(item.get("company") or "")) if partner
+                else copy_problems(item.get("body") or ""))
     if problems:
         return "permanent", "copy: " + "; ".join(problems[:3])
     if now.astimezone(ET) < earliest_et(item, now):
@@ -1417,7 +1434,7 @@ def cmd_hold(args: argparse.Namespace) -> int:
     for path in (QUEUE_PATH, PARTNER_QUEUE_PATH):              # the needle is matched against the deal file and the partner file
         if path is PARTNER_QUEUE_PATH and not path.exists():
             continue
-        q = read_json(path, {}) or {}
+        q = partner_file(path) if path is PARTNER_QUEUE_PATH else (read_json(path, {}) or {})
         hold = list(q.get("hold") or [])
         for needle in args.hold or []:
             if needle not in hold:
@@ -1472,6 +1489,8 @@ def cmd_dnc(args: argparse.Namespace) -> int:
     if addr not in st["do_not_contact"]:
         st["do_not_contact"].append(addr)
     save_state(st)
+    listed = sorted(load_dnc() | {addr})                       # also the plain file, which a running daemon never overwrites
+    atomic_write_json(DNC_PATH, listed)
     print(f"{addr} added to the do-not-contact list")
     return 0
 
@@ -1496,7 +1515,12 @@ def single_instance():
 def one_cycle(start_at: datetime | None) -> dict[str, Any]:
     now = now_et()
     st = load_state()
-    queue, partners = load_queue(), load_partner_queue()
+    queue = load_queue()
+    try:
+        partners = load_partner_queue()
+    except Exception as exc:                                    # noqa: BLE001 - a bad partner file never stops deals, polling or the watchdog
+        partners = []
+        log(f"partner queue unreadable ({type(exc).__name__}): partners skipped this cycle")
     out: dict[str, Any] = {}
     out["poll"] = tick_poll(now, st, queue + partners)
     st = load_state()                                           # the poll saved its own changes
@@ -1539,6 +1563,11 @@ def cmd_daemon(args: argparse.Namespace) -> int:
             except Exception as exc:                            # noqa: BLE001 - the daemon never dies on one bad tick
                 failures += 1
                 log(f"tick error #{failures}: {type(exc).__name__}: {mail.redact(str(exc))[:200]}")
+                if failures == STUCK_AFTER:                     # a crash loop must reach the operator (2026-11-22: 16 hours of silence)
+                    with contextlib.suppress(Exception):
+                        mail_self(f"{WARN_TAG} sender is stuck: {type(exc).__name__} x{failures}",
+                                  f"The national autopilot has failed {failures} cycles in a row ({type(exc).__name__}). Nothing is being sent or "
+                                  "polled until it is fixed; see logs/national_autopilot.log.")
             time.sleep(min(300, 20 * (1 + failures)))
 
 
