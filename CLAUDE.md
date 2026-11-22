@@ -2337,6 +2337,11 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     "remove me" / "do not contact" puts the sender on the do-not-contact list for EVERY mailbox at once (`is_opt_out`, subject "(OPT-OUT)").
   - **Time zones**: an item's own `timezone` can only make its earliest send LATER than the state rule; Indiana's Central cities (Gary, Hammond,
     East Chicago, Crown Point, Merrillville, Evansville, Valparaiso ...) wait until 9:30 AM ET (`IN_CENTRAL_CITIES`).
+  - **Brokerage-sounding mailbox** (operator 2026-11-22: keep `maharshkhatrirealestate@gmail.com`): every message sent from a mailbox whose address
+    contains `realestate` or `realty` carries "Private investor / principal; not a licensed real estate agent or broker." above the opt-out
+    line (`with_principal_line`; the semicolon replaces the dash because copy has no em-dashes). That mailbox (`POOL_PARTNER_FIRST`, default pool
+    slot 2, or any such address) serves partner notes first and takes deals last (`choose_mailbox`). `--hold` writes one hold list to BOTH queue
+    files and the partner loader reads both, so a hold survives the partner file being rewritten as a plain list.
   - `--test-mailboxes [--imap-only]` signs in to every mailbox (never prints a password); the 8 AM health check also checks each pool sign-in.
 - **Tests never touch Gmail**: tests/conftest.py points IMAP at a closed local port (WHOLESALING_IMAP_HOST / _PORT),
   and tests/test_gmail_autopilot.py serves messages from a fake IMAP connection and records sends on a fake SMTP.

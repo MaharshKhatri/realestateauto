@@ -108,6 +108,9 @@ PARTNER_RESERVE = 12                    # partner slots a day across all mailbox
 PARTNER_PER_ACCOUNT = 5                 # ... and never more than this many partner notes a day from any ONE mailbox
 POOL_MAX_SLOT = 10                      # POOL_SMTP_n_USER / POOL_SMTP_n_PASS in .env, n = 1..10, found dynamically; a half-filled pair is skipped
 POOL_RAMP = ((3, 5), (6, 10), (10, 15))  # (last day of the account's life, sends / 24 h): day 1-3 -> 5, 4-6 -> 10, 7-10 -> 15
+PARTNER_FIRST_SLOTS = {n.strip() for n in (os.environ.get("POOL_PARTNER_FIRST") or "2").split(",") if n.strip()}   # pool slots that serve partner notes first
+OPTICS_WORDS = ("realestate", "realty")  # a mailbox whose address contains one of these carries the principal-not-agent line
+PRINCIPAL_LINE = "Private investor / principal; not a licensed real estate agent or broker."
 POOL_CAP_AFTER = 20                     # day 11 and on
 POOL_EARLY_BRAKE = 2                    # a brand-new mailbox pauses on 2 hard bounces in 24 h (the primary: EARLY_BRAKE 3)
 POOL_MIN_SENDS_FOR_RATE = 10            # ... and applies the 4% rule after 10 sends (the primary: 20)
@@ -331,7 +334,9 @@ def load_partner_queue(path: Path | None = None) -> list[dict[str, Any]]:
     "priority"}], "skip": [...], "hold": [...]}). File order = send order (a lower "priority" number first); one item per address.
     A missing or empty file is simply no partner track (all 25 slots go to deals)."""
     q = partner_file(path)
-    skip, hold = list(q.get("skip") or []), list(q.get("hold") or [])
+    shared = (read_json(QUEUE_PATH, {}) or {}) if path is None else {}
+    skip = list(q.get("skip") or [])
+    hold = list(q.get("hold") or []) + list(shared.get("hold") or [] if isinstance(shared, dict) else [])    # the one hold list `--hold` writes to both files
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
     for n, raw in enumerate(q.get("items") or []):
@@ -453,6 +458,26 @@ class Account:
     @property
     def label(self) -> str:
         return self.user.partition("@")[0]
+
+    @property
+    def optics(self) -> bool:
+        """The address itself reads like a brokerage ("...realestate@", "...realty@"): every e-mail from it says it is a principal."""
+        return any(w in self.user.lower() for w in OPTICS_WORDS)
+
+    @property
+    def partner_first(self) -> bool:
+        """Serves partner notes first and takes deals last (POOL_PARTNER_FIRST, default pool slot 2; and any brokerage-sounding address)."""
+        m = re.fullmatch(r"pool(\d+)", self.id)
+        return self.optics or bool(m and m.group(1) in PARTNER_FIRST_SLOTS)
+
+
+def with_principal_line(body: str, account: Account | None) -> str:
+    """From a brokerage-sounding mailbox, put the principal-not-agent sentence above the opt-out line of the footer (once)."""
+    if account is None or not account.optics or PRINCIPAL_LINE in body:
+        return body
+    lines = body.rstrip("\n").split("\n")
+    at = next((i for i, ln in enumerate(lines) if _OPT_OUT.search(ln)), len(lines))
+    return "\n".join(lines[:at] + [PRINCIPAL_LINE] + lines[at:])
 
 
 def load_accounts() -> list[Account]:
@@ -1024,8 +1049,9 @@ def choose_mailbox(track: str | None, usable: list[Account], used: dict[str, int
         cands = [a for a in cands if a.primary]
         if not cands:
             return None
-    prefer_primary = track != "partner"
-    return min(cands, key=lambda a: (a.primary != prefer_primary, used[a.id] / caps[a.id]))
+    if track == "partner":      # pool mailboxes first, the partner-first ones before the others, the personal Gmail last
+        return min(cands, key=lambda a: (a.primary, not a.partner_first, used[a.id] / caps[a.id]))
+    return min(cands, key=lambda a: (not a.primary, a.partner_first, used[a.id] / caps[a.id]))      # deals: primary first, partner-first mailboxes last
 
 
 def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: dict[str, Any] | None = None,
@@ -1118,7 +1144,7 @@ def send_item(item: dict[str, Any], st: dict[str, Any], now: datetime, rng: rand
     start resolves against Gmail's Sent folder (`resolve_pending`), so an e-mail is never sent twice and never lost."""
     account = account or load_accounts()[0]
     key = item.get("id") or item["street_key"]
-    msg, mid = build_message(item["to"], item["subject"], item["body"], **_kw(account))
+    msg, mid = build_message(item["to"], item["subject"], with_principal_line(item["body"], account), **_kw(account))
     rec = {"timestamp": utc_iso(now), "to": item["to"], "subject": item["subject"], "street": item["street"],
            "state": item.get("state"), "item": key, "message_id": mid, "status": "sending",
            "track": "partner" if item.get("track") == "partner" else "deal", "account": account.id}

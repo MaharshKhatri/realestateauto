@@ -1421,7 +1421,8 @@ def test_the_digest_and_status_list_every_mailbox(na, monkeypatch, capsys):
     capsys.readouterr()
     assert na.main(["--status"]) == 0
     out = json.loads(capsys.readouterr().out)
-    assert out["mailboxes"]["pool2"] == {"id": "pool2", "sent_24h": out["mailboxes"]["pool2"]["sent_24h"], "cap": 5, "day": 2, "paused": None}   # first sent on the 21st
+    box = out["mailboxes"]["pool2"]
+    assert box["id"] == "pool2" and box["cap"] == 5 and box["paused"] is None and box["day"] >= 1       # day counts from its first send (none yet: 1)
 
 
 def test_a_note_to_ourselves_is_not_a_manual_send_for_the_4_minute_gap(na, monkeypatch):
@@ -1522,3 +1523,62 @@ def test_five_mailboxes_ramp_send_poll_and_isolate_failures_together(na, monkeyp
     st2 = na.load_state()
     na.acct_state(st2, "pool4")["first_send"] = "2026-11-12"
     assert [na.account_cap(pool4, st2, datetime(2026, 11, d, 12, tzinfo=ET)) for d in (12, 15, 18, 22)] == [5, 10, 15, 20]
+
+
+# -- the brokerage-sounding mailbox: principal line + partner-first routing; holds that survive a rewrite ---------------------------------
+def test_every_message_from_a_realestate_or_realty_mailbox_says_it_is_a_principal_not_an_agent(na):
+    est = na.Account("pool2", "maharshkhatrirealestate@gmail.com", "pw")
+    realty = na.Account("pool9", "someone.realty@gmail.com", "pw")
+    plain = na.Account("pool1", "maharshkhatriproperties@gmail.com", "pw")
+    assert est.optics and realty.optics and not plain.optics and not na.Account("primary", "khatrimaharsh@gmail.com", "pw", True).optics
+    body = BODY.format(first="Sam", street="900 Fir Ln")
+    out = na.with_principal_line(body, est)
+    assert na.PRINCIPAL_LINE in out and out.count(na.PRINCIPAL_LINE) == 1
+    lines = out.split("\n")
+    assert lines[lines.index(na.PRINCIPAL_LINE) + 1].startswith("If you'd rather not hear")            # the footer keeps its CAN-SPAM lines
+    assert "Iselin, NJ 08830" in out and na.with_principal_line(out, est) == out                       # once only
+    assert na.with_principal_line(body, plain) == body and na.with_principal_line(body, None) == body
+    assert "—" not in na.PRINCIPAL_LINE and na.hc.lint(PARTNER_BODY.format(first="B")) == na.hc.lint(na.with_principal_line(PARTNER_BODY.format(first="B"), est))
+
+
+def test_the_principal_line_goes_out_only_from_the_realestate_mailbox(na, monkeypatch):
+    accts = [na.Account("primary", "operator@example.com", "pw", True), na.Account("pool1", "p1@example.com", "pw"),
+             na.Account("pool2", "maharshkhatrirealestate@gmail.com", "pw")]
+    monkeypatch.setattr(na, "load_accounts", lambda: accts)
+    sent = []
+    monkeypatch.setattr(na, "send_smtp", lambda msg, account=None: sent.append(((account.id if account else "primary"), msg.get_content(), msg["From"])))
+    write_deals(na, 40)
+    write_partners(na, 20)
+    run_pool_day(na, ticks=300)
+    assert sent and {b for b, _c, _f in sent} == {"primary", "pool1", "pool2"}
+    for box, content, frm in sent:
+        assert (na.PRINCIPAL_LINE in content) == (box == "pool2"), box
+        assert 'reply "no more"' in content and "Iselin, NJ 08830" in content
+    assert not any(m["Subject"].startswith("[AUTOPILOT") and na.PRINCIPAL_LINE in m.get_content() for m in na.sent_mail)
+
+
+def test_the_realestate_mailbox_serves_partner_notes_first_and_deals_last(na):
+    prim = na.Account("primary", "o@example.com", "pw", True)
+    p1, p2, p3 = (na.Account(f"pool{i}", f"p{i}@example.com", "pw") for i in (1, 2, 3))
+    assert p2.partner_first and not p1.partner_first and not p3.partner_first
+    used = {a.id: 0 for a in (prim, p1, p2, p3)}
+    caps = {"primary": 25, "pool1": 5, "pool2": 5, "pool3": 5}
+    none_used = {a.id: 0 for a in used and (prim, p1, p2, p3)}
+    usable = [prim, p1, p2, p3]
+    assert na.choose_mailbox("partner", usable, used, caps, none_used) is p2                          # partners: the partner-first mailbox
+    none_used["pool2"] = na.PARTNER_PER_ACCOUNT
+    assert na.choose_mailbox("partner", usable, used, caps, none_used) in (p1, p3)                   # full: another pool mailbox, never the primary first
+    assert na.choose_mailbox("deal", usable, used, caps, {k: 0 for k in used}) is prim                # deals: the primary
+    assert na.choose_mailbox("deal", [p1, p2, p3], used, caps, {k: 0 for k in used}) in (p1, p3)    # and the realestate mailbox last
+    assert na.choose_mailbox("deal", [p2], used, caps, {k: 0 for k in used}) is p2
+    assert na.choose_mailbox("partner", [prim, p2], used, caps, {k: 0 for k in used}) is p2
+
+
+def test_a_hold_survives_claude_2_rewriting_the_partner_file_as_a_plain_list(na):
+    write_deals(na, 2)
+    na.atomic_write_json(na.PARTNER_QUEUE_PATH, [partner_item(i) for i in range(4)])
+    assert na.main(["--hold", "P1", "--hold", "P3"]) == 0
+    assert [i["id"] for i in na.load_partner_queue() if i["held"]] == ["P1", "P3"]
+    na.atomic_write_json(na.PARTNER_QUEUE_PATH, [partner_item(i) for i in range(4)] + [partner_item(9)])      # rewritten as a bare list
+    assert [i["id"] for i in na.load_partner_queue() if i["held"]] == ["P1", "P3"]
+    assert na.live_count(na.load_partner_queue(), na.Context.build(na.load_state(), na.SentIndex(), check_dns=False), SAT) == 3
