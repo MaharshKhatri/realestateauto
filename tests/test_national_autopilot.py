@@ -62,9 +62,10 @@ def na(tmp_path, monkeypatch):
     finally:
         sys.path.remove(str(ROOT / "scripts"))
     mod.real_read_sent_index = mod.read_sent_index              # the fixture stubs it; one test exercises the real parser
+    mod.SENT_CACHE_SECONDS = 0                                   # no Sent-index cache in tests
     mod.sent_mail = []                                           # what the fake SMTP "sent"
     monkeypatch.setattr(mod, "send_smtp", lambda msg: mod.sent_mail.append(msg))
-    monkeypatch.setattr(mod, "read_sent_index", lambda days=45, now=None: mod.SentIndex())
+    monkeypatch.setattr(mod, "read_sent_index", lambda days=45, now=None, account=None: mod.SentIndex())
     monkeypatch.setattr(mod.cold_guard, "dead_domain", lambda addr: None)
     monkeypatch.setattr(mod, "disk_ok", lambda path=None: True)
     (tmp_path / "SEND_WAVE4_AUDITED.md").write_text(DOC, encoding="utf-8")
@@ -672,6 +673,7 @@ def test_new_deals_appended_to_the_queue_file_are_picked_up_without_a_restart(na
     assert na.one_cycle(None)["send"]["street"] == "910 Pine Ct"
     st = na.load_state()
     st["next_send_after"] = None
+    st["accounts"]["primary"]["next_send_after"] = None
     na.save_state(st)
     late = item(na, id="N2", street="920 Oak Ct", to="b@agentnew.example.com", subject="920 Oak Ct", body=BODY.format(first="Sam", street="920 Oak Ct"))
     na.atomic_write_json(na.QUEUE_PATH, {"skip": [], "use_alternates": [], "items": [first, late]})       # appended while the daemon runs
@@ -801,14 +803,14 @@ def test_a_partner_note_goes_through_the_same_guards_as_a_deal(na, monkeypatch):
     assert "bounced" in na.refusal(p, ctx_for(na, st), SAT)[1]
 
 
-def test_both_queues_share_the_25_slots_eight_partners_and_seventeen_deals(na):
+def test_one_mailbox_shares_its_25_slots_five_partner_notes_and_twenty_deals(na):
     write_deals(na, 30)
     write_partners(na, 15)
     order = run_day(na)
-    assert len(order) == 25 and order.count("partner") == 8 and order.count("deal") == 17
-    assert order[:3] == ["deal", "partner", "deal"] or "partner" in order[:3]            # interleaved, not 17 deals then 8 partners
+    assert len(order) == 25 and order.count("partner") == na.PARTNER_PER_ACCOUNT == 5 and order.count("deal") == 20
+    assert "partner" in order[:4]                                                         # interleaved, not 20 deals then 5 partners
     assert na.sent_in_last(na.load_state(), SAT + timedelta(hours=10)) == 25
-    assert na.sent_in_last(na.load_state(), SAT + timedelta(hours=10), track="partner") == 8
+    assert na.sent_in_last(na.load_state(), SAT + timedelta(hours=10), track="partner") == 5
     out = na.tick_send(SAT + timedelta(hours=12), rng=random.Random(1))                  # 25 sent: the cap holds for both tracks
     assert out["action"] == "wait"
 
@@ -819,11 +821,11 @@ def test_an_empty_partner_queue_gives_all_25_slots_to_deals(na):
     assert len(order) == 25 and set(order) == {"deal"}
 
 
-def test_an_empty_deal_queue_gives_all_25_slots_to_partners(na):
+def test_an_empty_deal_queue_gives_the_partners_every_slot_their_mailbox_allows(na):
     write_deals(na, 0)
     write_partners(na, 40)
     order = run_day(na, ticks=90)
-    assert len(order) == 25 and set(order) == {"partner"}
+    assert order == ["partner"] * 5                                                       # one mailbox never sends more than 5 partner notes a day
 
 
 def test_a_held_or_refused_queue_counts_as_empty_so_no_capacity_is_wasted(na):
@@ -844,12 +846,19 @@ def test_partners_rest_on_sunday_and_deals_take_the_whole_day(na):
 def test_the_late_afternoon_overflow_lets_one_track_use_what_the_other_cannot(na):
     morning = datetime(2026, 11, 21, 10, 0, tzinfo=ET)
     late = datetime(2026, 11, 21, 17, 0, tzinfo=ET)
-    args = dict(deal_live=10, partner_live=10, deal_used=2, partner_used=8)
-    assert na.allocate(deal_ready=False, partner_ready=True, now=morning, **args) is None          # partners are at their 8, deals not ready yet
+    args = dict(deal_live=10, partner_live=10, deal_used=2, partner_used=12)
+    assert na.allocate(deal_ready=False, partner_ready=True, now=morning, **args) is None          # partners are at their 12, deals not ready yet
     assert na.allocate(deal_ready=False, partner_ready=True, now=late, **args) == "partner"        # ... but not at 5 PM
     assert na.allocate(deal_ready=True, partner_ready=True, now=morning, **args) == "deal"
-    assert na.allocate(deal_ready=True, partner_ready=False, deal_live=10, partner_live=10, deal_used=17, partner_used=3, now=morning) is None
-    assert na.allocate(deal_ready=True, partner_ready=False, deal_live=10, partner_live=10, deal_used=17, partner_used=3, now=late) == "deal"
+    assert na.allocate(deal_ready=True, partner_ready=False, deal_live=10, partner_live=10, deal_used=13, partner_used=3, now=morning) is None
+    assert na.allocate(deal_ready=True, partner_ready=False, deal_live=10, partner_live=10, deal_used=13, partner_used=3, now=late) == "deal"
+    # 4 mailboxes: 40 slots, 12 reserved for partners (the mailboxes could take 20)
+    big = dict(deal_live=50, partner_live=50, total_cap=40, partner_ceiling=20, now=morning)
+    assert na.allocate(deal_ready=True, partner_ready=True, deal_used=28, partner_used=11, **big) == "partner"
+    assert na.allocate(deal_ready=True, partner_ready=True, deal_used=28, partner_used=12, **big) is None
+    assert na.allocate(deal_ready=True, partner_ready=True, deal_used=3, partner_used=12, **big) == "deal"
+    assert na.allocate(deal_ready=False, partner_ready=True, deal_live=0, partner_live=50, deal_used=0, partner_used=19, total_cap=40,
+                       partner_ceiling=20, now=morning) == "partner"                          # an empty deal queue: partners take what the mailboxes allow
 
 
 def test_a_partner_send_is_tagged_in_state_and_log_and_counts_against_the_cap(na):
@@ -870,10 +879,10 @@ def test_the_dry_run_plans_both_tracks_without_sending(na, monkeypatch, capsys):
     write_partners(na, 15)
     res = na.plan(na.load_queue(), na.load_state(), na.SentIndex(), SAT, check_dns=False, partner_queue=na.load_partner_queue())
     tracks = [it.get("track") for _t, it in res["slots"]]
-    assert len(tracks) == 25 and tracks.count("partner") == 8
+    assert len(tracks) == 25 and tracks.count("partner") == 5
     na.print_plan(res, na.load_queue(), na.load_state(), SAT, partner_queue=na.load_partner_queue())
     out = capsys.readouterr().out
-    assert "partner" in out and "8 partner" not in out and na.sent_mail == []
+    assert "partner" in out and "(0 partner)" in out and na.sent_mail == []
 
 
 def test_a_partner_reply_mails_partner_reply_and_a_deal_reply_still_mails_deal_reply(na, inbox):
@@ -1064,3 +1073,452 @@ def test_a_hold_on_an_id_is_exact_so_w5_1_never_holds_w5_10(na):
     na.atomic_write_json(na.QUEUE_PATH, {"items": items, "hold": ["W5-1"]})
     (na.DROPS / "SEND_WAVE4_AUDITED.md").write_text("# none\n", encoding="utf-8")
     assert {i["id"] for i in na.load_queue() if i["held"]} == {"W5-1"}
+
+
+# -- the hotfix: a bare-list partner file, Central Indiana, opt-outs -------------------------------------------------------------------
+def test_a_bare_json_list_partner_file_loads_every_item_and_a_bad_file_never_stops_deals(na, monkeypatch):
+    items = [partner_item(i, kind="partner_outreach", market="Columbus", contact_name="Pat", company=f"Co {i} LLC", phone="(614) 555-0100",
+                          timezone="America/New_York", verified={"email_found_on_source": "yes"}, evidence={"activity": "x"},
+                          source={"email": "https://x.example.com"}, status="queued", body_words=61) for i in range(17)]
+    na.atomic_write_json(na.PARTNER_QUEUE_PATH, items)                                    # the list form Claude #2 writes
+    q = na.load_partner_queue()
+    assert len(q) == 17 and [i["id"] for i in q][:2] == ["P0", "P1"]
+    assert all(i["track"] == "partner" and i["street"].startswith("Buyer") and i["agent_name"] == "Pat" for i in q)
+    assert na.partner_file()["hold"] == [] and len(na.partner_file()["items"]) == 17
+    na.atomic_write_json(na.PARTNER_QUEUE_PATH, "garbage")
+    assert na.load_partner_queue() == []
+    na.PARTNER_QUEUE_PATH.write_text("{not json")
+    assert na.load_partner_queue() == []
+    write_deals(na, 3)
+    monkeypatch.setattr(na, "load_partner_queue", lambda path=None: (_ for _ in ()).throw(ValueError("bad file")))
+    monkeypatch.setattr(na, "now_et", lambda: SAT)
+    monkeypatch.setattr(na, "tick_poll", lambda now, st=None, queue=None: None)
+    assert na.one_cycle(None)["send"]["action"] == "sent"                                 # deals keep going
+
+
+def test_hold_converts_a_bare_list_partner_file_without_losing_an_item(na):
+    na.atomic_write_json(na.PARTNER_QUEUE_PATH, [partner_item(i) for i in range(3)])
+    write_deals(na, 1)
+    assert na.main(["--hold", "P1"]) == 0
+    raw = json.loads(na.PARTNER_QUEUE_PATH.read_text())
+    assert len(raw["items"]) == 3 and raw["hold"] == ["P1"]
+    assert [i["id"] for i in na.load_partner_queue() if i["held"]] == ["P1"]
+
+
+def test_a_partner_company_name_is_not_a_stock_phrase_for_the_linter(na):
+    body = PARTNER_BODY.format(first="Roger").replace("a San Antonio 3/2 fixer", "a fixer").replace("Do you buy there", "I saw Synergy Group Properties. Do you buy there")
+    assert na.partner_copy_problems(body)
+    assert na.partner_copy_problems(body, "Synergy Group Properties") == []
+
+
+@pytest.mark.parametrize("city,state,tz,hour,minute", [
+    ("Gary", "IN", "America/Indiana/Indianapolis", 9, 30), ("Hammond", "IN", "America/Indiana/Indianapolis", 9, 30),
+    ("East Chicago", "IN", None, 9, 30), ("Crown Point", "IN", "America/Indiana/Indianapolis", 9, 30),
+    ("Merrillville", "IN", "America/Indiana/Indianapolis", 9, 30), ("Evansville", "IN", "America/Indiana/Indianapolis", 9, 30),
+    ("Indianapolis", "IN", "America/Indiana/Indianapolis", 8, 30), ("Fort Wayne", "IN", None, 8, 30),
+    ("Columbus", "OH", "America/New_York", 8, 30), ("Waco", "TX", "America/Chicago", 9, 30),
+    ("Denver", "CO", "America/Denver", 10, 30), ("Dayton", "OH", "America/Chicago", 9, 30),        # an item zone can only make it later
+    ("Dallas", "TX", "America/New_York", 9, 30),                                                  # a wrong zone never makes it earlier
+    ("Nowhere", "OH", "Not/AZone", 8, 30)])
+def test_the_item_timezone_and_central_indiana_cities_set_the_earliest_send(na, city, state, tz, hour, minute):
+    it = {"state": state, "city": city, "timezone": tz}
+    e = na.earliest_et(it, SAT)
+    assert (e.hour, e.minute) == (hour, minute) and e.tzinfo is not None
+
+
+def test_a_gary_deal_waits_until_9_30_et_in_a_tick(na):
+    write_deals(na, 0)
+    gary = na.finish_item({"id": "G1", "street": "500 Broadway", "city": "Gary", "state": "IN", "timezone": "America/Indiana/Indianapolis",
+                           "to": "agent@garybroker.example.com", "subject": "500 Broadway", "body": BODY.format(first="Sam", street="500 Broadway"),
+                           "ask": 50_000, "cash_buyer_max": 90_000, "check70": 70_000})
+    na.atomic_write_json(na.QUEUE_PATH, {"items": [gary], "skip": [], "use_alternates": []})
+    early = datetime(2026, 11, 22, 8, 45, tzinfo=ET)
+    assert na.tick_send(early, rng=random.Random(1))["action"] == "idle" and na.sent_mail == []
+    assert na.tick_send(datetime(2026, 11, 22, 9, 31, tzinfo=ET), rng=random.Random(1))["action"] == "sent"
+
+
+def test_an_opt_out_reply_is_suppressed_for_every_mailbox_and_flagged(na, inbox):
+    st = na.load_state()
+    book = {"bfc@agentnine.example.com": {"street": "900 Fir Ln", "subject": "900 Fir Ln", "ts": "", "track": "deal"}}
+    na.poll_inbox(st, book, SAT, lambda s, b: None)
+    inbox.messages[2] = raw("Brian <bfc@agentnine.example.com>", "Re: 900 Fir Ln", "No more.\r\n\r\nOn Sat, Nov 21 wrote:\r\n> hi", "<o1@x>")
+    inbox.messages[3] = raw("Lee <lee@agentnine.example.com>", "Re: 900 Fir Ln", "I have no more questions, still available", "<o2@x>")
+    seen = []
+    counts = na.poll_inbox(st, book, SAT, lambda s, b: seen.append((s, b)))
+    assert counts["opt_outs"] == 1 and "bfc@agentnine.example.com" in st["do_not_contact"]
+    assert seen[0][0] == "[DEAL-REPLY] 900 Fir Ln (OPT-OUT)" and "do-not-contact list for EVERY mailbox" in seen[0][1]
+    assert seen[1][0] == "[DEAL-REPLY] 900 Fir Ln"                                         # "no more questions" is a reply, not an opt-out
+    ctx = ctx_for(na, st)
+    assert na.refusal(item(na, to="bfc@agentnine.example.com", id="X"), ctx, SAT)[1].startswith("on the do-not-contact")
+    for phrase, yes in (("Unsubscribe", 1), ("Stop emailing me", 1), ("please remove me from your list", 1), ("Do not contact me again", 1),
+                        ("Don't email me", 1), ("Take me off", 1), ("Yes still available", 0), ("Not interested, thanks", 0)):
+        assert na.is_opt_out(phrase) == bool(yes), phrase
+
+
+def test_dnc_cli_writes_the_plain_file_too(na, capsys):
+    assert na.main(["--dnc", "BFC@Example.com"]) == 0
+    assert json.loads(na.DNC_PATH.read_text()) == ["bfc@example.com"] and "bfc@example.com" in na.load_state()["do_not_contact"]
+
+
+# -- the 4-mailbox pool ------------------------------------------------------------------------------------------------------------------
+def make_pool(na, monkeypatch, n_pool=3):
+    accts = [na.Account("primary", "operator@example.com", "pw", True)] + [
+        na.Account(f"pool{i}", f"pool{i}@example.com", "pw") for i in range(1, n_pool + 1)]
+    monkeypatch.setattr(na, "load_accounts", lambda: accts)
+    na.sent_by = []                                                                           # (mailbox, to, track)
+
+    def smtp(msg, account=None):
+        na.sent_mail.append(msg)
+        na.sent_by.append(((account.id if account else "primary"), msg["To"]))
+    monkeypatch.setattr(na, "send_smtp", smtp)
+    return accts
+
+
+def run_pool_day(na, start=SAT, step=2, ticks=400):
+    t = start
+    rng = random.Random(11)
+    for _ in range(ticks):
+        na.tick_send(t, rng=rng)
+        t += timedelta(minutes=step)
+
+
+def test_only_filled_in_pool_slots_become_mailboxes(na, monkeypatch):
+    monkeypatch.setenv("POOL_SMTP_1_USER", "P1@Example.com")
+    monkeypatch.setenv("POOL_SMTP_1_PASS", "abcd efgh ijkl mnop")
+    monkeypatch.setenv("POOL_SMTP_2_USER", "p2@example.com")                                 # no password yet: skipped
+    monkeypatch.setenv("POOL_SMTP_3_USER", "operator@example.com")                           # the primary's own address: never twice
+    monkeypatch.setenv("POOL_SMTP_3_PASS", "x")
+    accts = na.load_accounts()
+    assert [a.id for a in accts] == ["primary", "pool1"] and accts[1].user == "P1@Example.com" and accts[1].password == "abcdefghijklmnop"
+    assert accts[1].label == "P1" and not accts[1].primary and "abcd" not in repr(accts[1])  # a password never shows in a repr
+
+
+def test_the_pool_warm_up_ramp_is_5_10_15_then_20(na):
+    pool = na.Account("pool1", "p1@example.com", "pw")
+    st = na.load_state()
+    now = SAT
+    assert na.account_cap(na.Account("primary", "o@example.com", "pw", True), st, now) == 25
+    assert na.account_cap(pool, st, now) == 5 and na.account_day(st, pool, now) == 1           # nothing sent yet: day 1
+    first = datetime(2026, 11, 1, 10, 0, tzinfo=ET)
+    na.acct_state(st, "pool1")["first_send"] = "2026-11-01"
+    expect = {1: 5, 3: 5, 4: 10, 6: 10, 7: 15, 10: 15, 11: 20, 30: 20}
+    for day, cap in expect.items():
+        assert na.account_cap(pool, st, first + timedelta(days=day - 1)) == cap, day
+    assert [na.account_cap(pool, st, first + timedelta(days=d)) for d in (0, 3, 6, 10)] == [5, 10, 15, 20]
+
+
+def test_the_first_send_date_is_recorded_once_and_starts_the_ramp(na, monkeypatch):
+    make_pool(na, monkeypatch)
+    write_deals(na, 6)
+    run_pool_day(na, ticks=15)
+    st = na.load_state()
+    assert na.acct_state(st, "pool1")["first_send"] == "2026-11-21" and na.account_day(st, na.load_accounts()[1], SAT) == 1
+    later = SAT + timedelta(days=4)
+    assert na.account_cap(na.load_accounts()[1], st, later) == 10
+
+
+def test_four_mailboxes_send_40_a_day_with_12_partner_notes_never_more_than_5_per_mailbox(na, monkeypatch):
+    make_pool(na, monkeypatch)
+    write_deals(na, 80)
+    write_partners(na, 30)
+    run_pool_day(na)
+    by_box: dict[str, int] = {}
+    for box, _to in na.sent_by:
+        by_box[box] = by_box.get(box, 0) + 1
+    st = na.load_state()
+    t_end = SAT + timedelta(hours=10)
+    assert len(na.sent_by) == 40 and by_box == {"primary": 25, "pool1": 5, "pool2": 5, "pool3": 5}, by_box
+    assert na.sent_in_last(st, t_end, track="partner") == 12
+    for acct in ("primary", "pool1", "pool2", "pool3"):
+        assert na.sent_in_last(st, t_end, track="partner", account=acct) <= na.PARTNER_PER_ACCOUNT
+        assert na.sent_in_last(st, t_end, account=acct) == by_box[acct]
+    froms = {m["From"].split("<")[-1].strip(">") for m in na.sent_mail}
+    assert froms == {"operator@example.com", "pool1@example.com", "pool2@example.com", "pool3@example.com"}
+    assert all(m["Reply-To"] is None for m in na.sent_mail)                                  # no cross-account Reply-To
+    assert all(f"mailto:{m['From'].split('<')[-1].strip('>')}" in m["List-Unsubscribe"] for m in na.sent_mail)    # each opt-out is its own mailbox
+
+
+def test_each_mailbox_keeps_its_own_8_to_12_minute_gap_and_the_whole_pool_a_short_one(na, monkeypatch):
+    make_pool(na, monkeypatch)
+    write_deals(na, 30)
+    rng = random.Random(3)
+    assert na.tick_send(SAT, rng=rng)["action"] == "sent"
+    st = na.load_state()
+    first = na.sent_by[0][0]
+    g = (na.parse_iso(st["next_send_after"]) - SAT.astimezone(timezone.utc)).total_seconds()
+    a = (na.parse_iso(na.acct_state(st, first)["next_send_after"]) - SAT.astimezone(timezone.utc)).total_seconds()
+    assert 60 <= g <= 150 and 480 <= a <= 720
+    assert na.tick_send(SAT + timedelta(seconds=30))["action"] == "wait"                       # the global gap
+    out = na.tick_send(SAT + timedelta(minutes=3), rng=rng)
+    assert out["action"] == "sent" and out["account"] != first                                 # another mailbox is free, this one is resting
+    sent_boxes = [b for b, _ in na.sent_by]
+    for _ in range(40):
+        na.tick_send(SAT + timedelta(minutes=3, seconds=45 * _ + 45), rng=rng)
+    times = {}
+    st = na.load_state()
+    for r in st["sends"]:
+        times.setdefault(rec_acct(r), []).append(na.parse_iso(r["timestamp"]))
+    for box, ts in times.items():
+        ts.sort()
+        assert all((b - a).total_seconds() >= 480 for a, b in zip(ts, ts[1:])), box
+
+
+def rec_acct(r):
+    return r.get("account") or "primary"
+
+
+def test_one_shared_dedupe_index_across_every_mailbox(na, monkeypatch):
+    make_pool(na, monkeypatch)
+    write_deals(na, 6)
+    write_partners(na, 4)
+    seen_by_pool2 = na.SentIndex(to={"agent0@brokerage0.example.com", "buyer0@investor0.example.com"},
+                                 subjects=[na.normalize_street("101 Pine Rd")])               # the operator wrote these by hand from pool2
+    monkeypatch.setattr(na, "read_sent_index", lambda days=45, now=None, account=None: seen_by_pool2 if account and account.id == "pool2" else na.SentIndex())
+    run_pool_day(na, ticks=60)
+    sent_to = {to for _b, to in na.sent_by}
+    assert "agent0@brokerage0.example.com" not in sent_to and "buyer0@investor0.example.com" not in sent_to
+    assert not any("101 Pine Rd" in m["Subject"] for m in na.sent_mail)                         # the street, from ANOTHER mailbox's Sent
+    assert len(sent_to) == len(na.sent_by)                                                      # nobody got two e-mails, from any mailbox
+    # a partner company or its domain is never written to twice from different mailboxes
+    st = na.load_state()
+    st["sends"].append({"timestamp": na.utc_iso(SAT), "to": "ceo@sharedco.example.com", "subject": "x", "street": "Shared Co", "status": "sent",
+                        "account": "pool3", "track": "partner", "company": "Shared Co LLC"})
+    ctx = na.Context.build(st, na.SentIndex(), check_dns=False)
+    colleague = {"track": "partner", "to": "pat@sharedco.example.com", "company": "Other Name", "street_key": "partner-x", "body": PARTNER_BODY.format(first="P")}
+    same_name = {"track": "partner", "to": "pat@elsewhere.example.com", "company": "Shared Co, LLC", "street_key": "partner-y", "body": PARTNER_BODY.format(first="P")}
+    free = {"track": "partner", "to": "someone@gmail.com", "company": "Another", "street_key": "partner-z", "body": PARTNER_BODY.format(first="P")}
+    assert "company" in na.refusal(colleague, ctx, SAT)[1] and "company" in na.refusal(same_name, ctx, SAT)[1]
+    assert na.refusal(free, ctx, SAT) is None                                                    # a free-mail domain says nothing about the company
+
+
+def test_a_mailbox_whose_gmail_cannot_be_read_sends_nothing_but_the_others_do(na, monkeypatch):
+    make_pool(na, monkeypatch)
+    write_deals(na, 12)
+
+    def sent(days=45, now=None, account=None):
+        if account and account.id == "pool2":
+            raise OSError("login refused")
+        return na.SentIndex()
+    monkeypatch.setattr(na, "read_sent_index", sent)
+    run_pool_day(na, ticks=120)
+    boxes = {b for b, _ in na.sent_by}
+    assert boxes == {"primary", "pool1", "pool3"}
+    assert any(m["Subject"].startswith("[AUTOPILOT-WARN] mailbox pool2") for m in na.sent_mail)   # one alert, through the primary
+
+
+def test_a_block_or_bounce_pauses_only_that_mailbox_and_alerts_once(na, monkeypatch):
+    make_pool(na, monkeypatch)
+    write_deals(na, 40)
+    st = na.load_state()
+    na.save_state(st)
+    # pool1's own 2 hard bounces in 24 h (the pool brake): only pool1
+    for i in range(2):
+        st["sends"].append({"timestamp": na.utc_iso(SAT - timedelta(hours=3)), "to": f"gone{i}@dead.example.com", "subject": f"s{i}", "status": "sent",
+                            "account": "pool1", "track": "deal"})
+        na.record_bounce(st, f"gone{i}@dead.example.com", "hard", SAT)
+    assert na.pause_active(st, SAT, "pool1") and "2 hard bounces in 24 hours" in na.pause_active(st, SAT, "pool1")["why"]
+    assert na.pause_active(st, SAT, "primary") is None and na.pause_active(st, SAT, "pool2") is None
+    na.save_state(st)
+    run_pool_day(na, ticks=100)
+    boxes = {b for b, _ in na.sent_by}
+    assert "pool1" not in boxes and {"primary", "pool2", "pool3"} <= boxes
+    st = na.load_state()
+    na.one_cycle_alerts = None
+    monkeypatch.setattr(na, "now_et", lambda: SAT)
+    monkeypatch.setattr(na, "tick_poll", lambda now, st=None, queue=None: None)
+    n0 = len(na.sent_mail)
+    na.one_cycle(None)
+    na.one_cycle(None)
+    warns = [m for m in na.sent_mail[n0:] if "mailbox pool1 paused" in m["Subject"]]
+    assert len(warns) == 1 and warns[0]["Subject"].startswith("[AUTOPILOT-WARN]")
+
+
+def test_a_google_block_code_on_a_pool_send_pauses_only_that_mailbox(na, monkeypatch):
+    make_pool(na, monkeypatch)
+    write_deals(na, 10)
+
+    def smtp(msg, account=None):
+        if account and account.id == "pool1":
+            raise smtplib.SMTPDataError(550, b"5.7.1 Our system has detected that this message is likely unsolicited mail")
+        na.sent_mail.append(msg)
+        na.sent_by.append(((account.id if account else "primary"), msg["To"]))
+    monkeypatch.setattr(na, "send_smtp", smtp)
+    rng = random.Random(5)
+    t = SAT
+    for _ in range(80):
+        na.tick_send(t, rng=rng)
+        t += timedelta(minutes=2)
+    st = na.load_state()
+    assert na.pause_active(st, SAT + timedelta(hours=1), "pool1") and "5.7.1" in na.pause_active(st, SAT + timedelta(hours=1), "pool1")["why"]
+    assert na.pause_active(st, SAT, "primary") is None and na.pause_active(st, SAT, "pool2") is None and na.pause_active(st, SAT, "pool3") is None
+    assert {"primary", "pool2", "pool3"} <= {b for b, _ in na.sent_by} and "pool1" not in {b for b, _ in na.sent_by}
+    assert not any(v >= na.MAX_ATTEMPTS for v in st["attempts"].values())                      # the mailbox's fault never burns a deal's tries
+
+
+def test_one_mailboxs_bounces_never_count_against_another(na, monkeypatch):
+    make_pool(na, monkeypatch)
+    st = na.load_state()
+    for i in range(30):                                                                          # the primary: 30 sends, 0 bounces
+        st["sends"].append({"timestamp": na.utc_iso(SAT - timedelta(hours=1)), "to": f"ok{i}@x.example.com", "subject": f"s{i}", "status": "sent"})
+    for i in range(12):
+        st["sends"].append({"timestamp": na.utc_iso(SAT - timedelta(hours=1)), "to": f"p{i}@x.example.com", "subject": f"q{i}", "status": "sent",
+                            "account": "pool2"})
+    na.record_bounce(st, "p0@x.example.com", "hard", SAT)                                        # 1 of 12 = 8.3% for pool2 (> 4%, 10+ sends)
+    assert na.pause_active(st, SAT, "pool2") and na.pause_active(st, SAT, "primary") is None
+    assert na.check_bounce_rules(st, SAT, "primary") is None and na.hard_bounces_in(st, SAT, 24, "pool2") == 1
+    assert na.hard_bounces_in(st, SAT, 24, "primary") == 0
+
+
+def test_a_pool_replies_come_with_the_mailbox_and_own_cursor(na, monkeypatch):
+    accts = make_pool(na, monkeypatch, 1)
+    boxes = {"operator@example.com": FakeIMAP({1: raw("old@x.example.com", "old", "old", "<old@x>")}),
+             "pool1@example.com": FakeIMAP({1: raw("old@x.example.com", "old", "old", "<old2@x>")})}
+    monkeypatch.setattr(na, "imap_connect", lambda account=None: (boxes[account.user if account else "operator@example.com"],
+                                                                    account.user if account else "operator@example.com"))
+    st = na.load_state()
+    book = {"buyer7@investor7.example.com": {"street": "Buyer 7", "subject": "co-buy", "ts": "", "track": "partner"},
+            "agent3@brokerage3.example.com": {"street": "103 Pine Rd", "subject": "103 Pine Rd", "ts": "", "track": "deal"}}
+    monkeypatch.setattr(na, "poll_due", lambda st, now: True)
+    na.tick_poll(SAT, st, [])                                                                    # first pass: both cursors set, nothing summarized
+    boxes["pool1@example.com"].messages[2] = raw("Buyer <buyer7@investor7.example.com>", "Re: co-buy", "Interested, what is the buy box?", "<pr1@x>")
+    boxes["operator@example.com"].messages[2] = raw("Agent <agent3@brokerage3.example.com>", "Re: 103 Pine Rd", "Still available.", "<dr1@x>")
+    monkeypatch.setattr(na, "known_recipients", lambda st, q, log_path=None: book)
+    st["poll"]["last_poll"] = None
+    out = na.tick_poll(SAT, st, [])
+    assert out["replies"] == 2 and out["partner_replies"] == 1
+    subjects = sorted(m["Subject"] for m in na.sent_mail)
+    assert subjects == ["[DEAL-REPLY] 103 Pine Rd", "[PARTNER-REPLY] Buyer 7 [via pool1]"]
+    pool_body = next(m for m in na.sent_mail if "pool1" in m["Subject"]).get_content()
+    assert "To mailbox: pool1@example.com" in pool_body and "(pool1@example.com)" in pool_body
+    assert all(m["To"] == "operator@example.com" for m in na.sent_mail)                          # every alert goes to the primary
+    assert st["poll"]["last_uid"] == 2 and na.acct_state(st, "pool1")["poll"]["last_uid"] == 2
+
+
+def test_a_failing_pool_inbox_never_stops_the_primarys_poll(na, monkeypatch):
+    make_pool(na, monkeypatch, 1)
+    ok = FakeIMAP({1: raw("old@x.example.com", "old", "old", "<old@x>")})
+
+    def connect(account=None):
+        if account:
+            raise OSError("imap refused")
+        return ok, "operator@example.com"
+    monkeypatch.setattr(na, "imap_connect", connect)
+    monkeypatch.setattr(na, "poll_due", lambda st, now: True)
+    out = na.tick_poll(SAT, na.load_state(), [])
+    assert out["error"] == 1 and na.load_state()["poll"]["last_uid"] == 1
+    assert any(m["Subject"].startswith("[AUTOPILOT-WARN] mailbox pool1") for m in na.sent_mail)
+
+
+def test_the_digest_and_status_list_every_mailbox(na, monkeypatch, capsys):
+    make_pool(na, monkeypatch)
+    write_deals(na, 3)
+    monkeypatch.setattr(na, "free_bytes", lambda path=None: 9 * 1024 ** 3)
+    run_pool_day(na, ticks=20)
+    nums = na.daily_numbers(na.load_state(), SAT + timedelta(hours=8))
+    assert set(nums["mailboxes"]) == {"operator", "pool1", "pool2", "pool3"} and nums["mailboxes"]["pool1"]["cap"] == 5
+    subject, body = na.digest_text(nums, SAT)
+    assert "Mailboxes (sends today / 24-hour cap):" in body and "pool1" in body and "/25" in body
+    capsys.readouterr()
+    assert na.main(["--status"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["mailboxes"]["pool2"] == {"id": "pool2", "sent_24h": out["mailboxes"]["pool2"]["sent_24h"], "cap": 5, "day": 2, "paused": None}   # first sent on the 21st
+
+
+def test_a_note_to_ourselves_is_not_a_manual_send_for_the_4_minute_gap(na, monkeypatch):
+    box = FakeIMAP({1: sent_raw("agent1@agentnine.example.com", "1 Oak Ave", "Sat, 21 Nov 2026 13:50:00 -0500", "<m1@x>"),
+                    2: sent_raw("operator@example.com", "[AUTOPILOT-WARN] x", "Sat, 21 Nov 2026 14:58:00 -0500", "<m2@x>")})
+    monkeypatch.setattr(na, "imap_connect", lambda account=None: (box, "operator@example.com"))
+    idx = na.real_read_sent_index(now=datetime(2026, 11, 21, 20, 0, tzinfo=timezone.utc))
+    assert idx.latest == datetime(2026, 11, 21, 18, 50, tzinfo=timezone.utc)                   # the self-mail at 14:58 ET is ignored
+
+
+def test_test_mailboxes_reports_each_mailbox_without_printing_a_password(na, monkeypatch, capsys):
+    make_pool(na, monkeypatch, 1)
+
+    def connect(account=None):
+        if account and not account.primary:
+            raise imaplib_error("AUTHENTICATIONFAILED")
+        return FakeIMAP({}), "operator@example.com"
+
+    class FakeSMTP:
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def login(self, user, pw):
+            if user.startswith("pool"):
+                raise smtplib.SMTPAuthenticationError(535, b"5.7.8 Username and Password not accepted")
+    imaplib_error = __import__("imaplib").IMAP4.error
+    monkeypatch.setattr(na, "imap_connect", connect)
+    monkeypatch.setattr(na.smtplib, "SMTP_SSL", FakeSMTP)
+    assert na.main(["--test-mailboxes"]) == 1
+    out = capsys.readouterr().out
+    rows = [json.loads(line) for line in out.strip().splitlines()]
+    assert rows[0]["imap"] == "ok" and rows[0]["smtp"] == "ok" and rows[1]["imap"].startswith("FAILED") and rows[1]["smtp"].startswith("FAILED")
+    assert "pw" not in out.replace("password", "")
+
+
+def test_the_daemon_alerts_once_when_every_cycle_fails(na, monkeypatch):
+    import contextlib as _c
+    calls = {"n": 0}
+
+    def boom(start_at):
+        calls["n"] += 1
+        if calls["n"] > 5:
+            raise KeyboardInterrupt
+        raise ValueError("bad file")
+    monkeypatch.setattr(na, "one_cycle", boom)
+    monkeypatch.setattr(na.time, "sleep", lambda s: None)
+    with _c.suppress(KeyboardInterrupt):
+        na.cmd_daemon(type("A", (), {"start_at": None})())
+    warns = [m for m in na.sent_mail if m["Subject"].startswith("[AUTOPILOT-WARN] sender is stuck")]
+    assert len(warns) == 1 and "ValueError" in warns[0]["Subject"]
+
+
+def test_pool_slots_are_discovered_dynamically_1_to_10_in_numeric_order(na, monkeypatch):
+    for n in (10, 2, 4, 1, 3, 7):
+        monkeypatch.setenv(f"POOL_SMTP_{n}_USER", f"pool{n}@example.com")
+        monkeypatch.setenv(f"POOL_SMTP_{n}_PASS", "abcd efgh ijkl mnop")
+    monkeypatch.setenv("POOL_SMTP_5_USER", "half@example.com")                    # no password: skipped
+    monkeypatch.setenv("POOL_SMTP_11_USER", "toofar@example.com")                 # beyond slot 10: ignored
+    monkeypatch.setenv("POOL_SMTP_11_PASS", "abcdabcdabcdabcd")
+    monkeypatch.setenv("POOL_SMTP_0_USER", "zero@example.com")
+    monkeypatch.setenv("POOL_SMTP_0_PASS", "abcdabcdabcdabcd")
+    accts = na.load_accounts()
+    assert [a.id for a in accts] == ["primary", "pool1", "pool2", "pool3", "pool4", "pool7", "pool10"]
+    assert all(a.password == "abcdefghijklmnop" for a in accts[1:])
+
+
+def test_five_mailboxes_ramp_send_poll_and_isolate_failures_together(na, monkeypatch):
+    make_pool(na, monkeypatch, n_pool=4)                                           # primary + 4 aged pool mailboxes
+    write_deals(na, 120)
+    write_partners(na, 40)
+    run_pool_day(na)
+    st = na.load_state()
+    t_end = SAT + timedelta(hours=10)
+    per = {a.id: na.sent_in_last(st, t_end, account=a.id) for a in na.load_accounts()}
+    assert per == {"primary": 25, "pool1": 5, "pool2": 5, "pool3": 5, "pool4": 5}, per       # day 1: 25 + 4 x 5 = 45
+    assert na.sent_in_last(st, t_end, track="partner") == 12
+    assert all(na.sent_in_last(st, t_end, track="partner", account=a.id) <= na.PARTNER_PER_ACCOUNT for a in na.load_accounts())
+    assert len({to for _b, to in na.sent_by}) == len(na.sent_by) == 45                      # nobody twice, from any mailbox
+    # per-mailbox isolation holds for the 4th pool mailbox too
+    for i in range(2):
+        st["sends"].append({"timestamp": na.utc_iso(SAT), "to": f"gone{i}@dead.example.com", "subject": f"s{i}", "status": "sent", "account": "pool4"})
+        na.record_bounce(st, f"gone{i}@dead.example.com", "hard", SAT)
+    assert na.pause_active(st, SAT, "pool4") and not any(na.pause_active(st, SAT, a) for a in ("primary", "pool1", "pool2", "pool3"))
+    # every discovered mailbox is polled
+    polled = []
+    monkeypatch.setattr(na, "poll_inbox", lambda st_, book, now, summarize, account=None: polled.append(account.id if account else "primary") or {})
+    monkeypatch.setattr(na, "poll_due", lambda st_, now: True)
+    na.tick_poll(SAT, st, [])
+    assert polled == ["primary", "pool1", "pool2", "pool3", "pool4"]
+    # the ramp is the same for the 4th pool mailbox
+    pool4 = na.load_accounts()[4]
+    st2 = na.load_state()
+    na.acct_state(st2, "pool4")["first_send"] = "2026-11-12"
+    assert [na.account_cap(pool4, st2, datetime(2026, 11, d, 12, tzinfo=ET)) for d in (12, 15, 18, 22)] == [5, 10, 15, 20]

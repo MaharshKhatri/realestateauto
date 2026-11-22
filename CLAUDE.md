@@ -2316,6 +2316,28 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     under a "signed" / "packet" folder; one `[AUTOPILOT-WARN]` line when the disk stays under 3 GB or either queue has fewer than 10
     unsent items) and `[AUTOPILOT-DAILY]` at 6:35 PM ET (partner sends, deal sends, bounces, replies, queue left, free disk, pause).
     `--health-check` / `--daily-digest` run them now (`--no-mail` prints only). A failed mail is retried next cycle.
+- **Mailbox pool + hotfixes on the Mac sender** (operator 2026-11-22; `tests/test_national_autopilot.py`):
+  - **2026-11-22 stall (my bug)**: Claude #2 wrote `partner_outreach_queue.json` as a bare JSON list; the loader only read the object form, so
+    every cycle raised from 8:21 PM Nov 21 to noon (nothing sent, polled, digested). `partner_file()` reads both forms; a bad partner file
+    never stops deals / polling; the daemon mails `[AUTOPILOT-WARN] sender is stuck` after 3 failed cycles in a row (`STUCK_AFTER`).
+  - **Mailboxes** (`load_accounts`): the primary (`SMTP_USER`) + every `POOL_SMTP_<n>_USER` / `_PASS` pair found in the environment, n = 1..10
+    in numeric order (a half-filled pair is skipped; one address never twice). Primary cap 25 / 24 h; a pool mailbox ramps by days since its
+    first send (`state.accounts[id].first_send`): days 1-3 -> 5, 4-6 -> 10, 7-10 -> 15, 11+ -> 20. Per mailbox: its own 8-12 minute gap
+    (and 60-150 s between ANY two sends), its own pause and bounce brake (primary: 3 hard bounces in 24 h or > 4% over 20+ sends; a pool
+    mailbox: 2 / > 4% over 10+), its own IMAP cursor. A Google block code, bounce brake or refused sign-in pauses ONLY that mailbox
+    and mails one `[AUTOPILOT-WARN] mailbox <name> paused`. Each message is sent From its mailbox with its own List-Unsubscribe and NO Reply-To.
+  - **One dedupe index**: every mailbox's Gmail Sent (cached 60 s), the state and the log feed one `Context`: an address, a street or a partner
+    company (same non-free-mail domain or same company name) written to from any mailbox is never written to again. A mailbox whose Sent can't
+    be read sends nothing (one warning a day) while the others carry on. A note to ourselves is not a "manual send" for the 4-minute gap.
+  - **Allocation**: up to 12 partner notes a day (Mon-Sat) across the pool, at most 5 per mailbox, the rest deals; partners go out of POOL
+    mailboxes first (the personal Gmail stays clean), deals out of the primary first and spill into a pool mailbox only when the primary is full or
+    paused or no partner notes are waiting (`choose_mailbox`). With one mailbox: 5 partner + 20 deal slots.
+  - **Reply poller**: every mailbox's INBOX, read-only; an alert always goes to the primary and says which mailbox got it
+    (`[PARTNER-REPLY] <name> [via <mailbox>]`, "To mailbox:" line). A reply that begins "no more" / "unsubscribe" / "stop emailing" /
+    "remove me" / "do not contact" puts the sender on the do-not-contact list for EVERY mailbox at once (`is_opt_out`, subject "(OPT-OUT)").
+  - **Time zones**: an item's own `timezone` can only make its earliest send LATER than the state rule; Indiana's Central cities (Gary, Hammond,
+    East Chicago, Crown Point, Merrillville, Evansville, Valparaiso ...) wait until 9:30 AM ET (`IN_CENTRAL_CITIES`).
+  - `--test-mailboxes [--imap-only]` signs in to every mailbox (never prints a password); the 8 AM health check also checks each pool sign-in.
 - **Tests never touch Gmail**: tests/conftest.py points IMAP at a closed local port (WHOLESALING_IMAP_HOST / _PORT),
   and tests/test_gmail_autopilot.py serves messages from a fake IMAP connection and records sends on a fake SMTP.
 

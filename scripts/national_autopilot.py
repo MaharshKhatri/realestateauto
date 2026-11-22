@@ -104,7 +104,20 @@ SELF_TAG = "[DEAL-REPLY]"
 PARTNER_TAG = "[PARTNER-REPLY]"
 WARN_TAG = "[AUTOPILOT-WARN]"
 DAILY_TAG = "[AUTOPILOT-DAILY]"
-PARTNER_RESERVE = 8                     # of DAILY_CAP: Track 1 gets up to this many while Track 2 has deals left to send
+PARTNER_RESERVE = 12                    # partner slots a day across all mailboxes (Mon-Sat) while Track 2 has deals left to send
+PARTNER_PER_ACCOUNT = 5                 # ... and never more than this many partner notes a day from any ONE mailbox
+POOL_MAX_SLOT = 10                      # POOL_SMTP_n_USER / POOL_SMTP_n_PASS in .env, n = 1..10, found dynamically; a half-filled pair is skipped
+POOL_RAMP = ((3, 5), (6, 10), (10, 15))  # (last day of the account's life, sends / 24 h): day 1-3 -> 5, 4-6 -> 10, 7-10 -> 15
+POOL_CAP_AFTER = 20                     # day 11 and on
+POOL_EARLY_BRAKE = 2                    # a brand-new mailbox pauses on 2 hard bounces in 24 h (the primary: EARLY_BRAKE 3)
+POOL_MIN_SENDS_FOR_RATE = 10            # ... and applies the 4% rule after 10 sends (the primary: 20)
+GLOBAL_GAP_SECONDS = (60, 150)          # with several mailboxes: at least this long between ANY two sends (each mailbox keeps 8-12 min)
+SENT_CACHE_SECONDS = 60                 # a mailbox's Sent index is re-read at most this often (tests set 0)
+IN_CENTRAL_CITIES = {"gary", "hammond", "east chicago", "crown point", "merrillville", "evansville", "valparaiso", "portage",
+                     "michigan city", "la porte", "laporte", "munster", "highland", "dyer", "schererville", "griffith", "lake station",
+                     "hobart", "chesterton", "whiting", "newburgh", "boonville", "mount vernon", "lowell", "cedar lake", "st john", "saint john"}
+FREE_MAIL = {"gmail.com", "yahoo.com", "outlook.com", "hotmail.com", "icloud.com", "me.com", "live.com", "msn.com", "proton.me",
+             "protonmail.com", "comcast.net", "att.net", "sbcglobal.net", "verizon.net", "mac.com", "ymail.com", "gmx.com"}
 PARTNER_DAYS_OFF = {6}                  # Sunday (datetime.weekday()): partner notes go Monday-Saturday
 OVERFLOW_AFTER = (16, 30)               # from here a track with nothing sendable right now no longer holds back the other
 HEALTH_AT = (8, 0)                      # the daemon runs the health check once a day from here (until the window closes)
@@ -351,7 +364,7 @@ def load_state(path: Path = STATE_PATH) -> dict[str, Any]:
     st.setdefault("version", 1)
     for key, default in (("sends", []), ("bounced", {}), ("do_not_contact", []), ("paused", None), ("next_send_after", None),
                          ("attempts", {}), ("skipped", {}), ("idle_check_after", None), ("replies_seen", {}), ("poll", {}), ("bounce_events", []),
-                         ("notified_pause", None), ("reply_events", []), ("health", {}), ("digest", {})):
+                         ("notified_pause", None), ("reply_events", []), ("health", {}), ("digest", {}), ("accounts", {})):
         st.setdefault(key, default)
     return st
 
@@ -403,7 +416,8 @@ def is_partner(rec: dict[str, Any]) -> bool:
     return rec.get("track") == "partner" or rec.get("wave") == "partner"
 
 
-def sent_in_last(st: dict[str, Any], now: datetime, hours: float = 24.0, log_path: Path = LOG_PATH, track: str | None = None) -> int:
+def sent_in_last(st: dict[str, Any], now: datetime, hours: float = 24.0, log_path: Path = LOG_PATH, track: str | None = None,
+                 account: str | None = None) -> int:
     """Cold sends in the rolling window: this script's + the operator's log, accepted by SMTP (the "sending" intent rows and
     bounced / failed ones are separate: a bounced message was still sent and still counts). `track` "partner" counts only Track 1
     notes, "deal" everything else (the operator's own cold sends are deals), None both."""
@@ -412,7 +426,7 @@ def sent_in_last(st: dict[str, Any], now: datetime, hours: float = 24.0, log_pat
     for r in all_sends(st, log_path):
         status = str(r.get("status") or "")
         if r["_ts"] >= since and (_is_sent_status(status) or status.startswith("bounced")) and not is_warm(r):
-            if track is None or (track == "partner") == is_partner(r):
+            if (track is None or (track == "partner") == is_partner(r)) and (account is None or rec_account(r) == account):
                 n += 1
     return n
 
@@ -428,6 +442,74 @@ def known_recipients(st: dict[str, Any], queue: list[dict[str, Any]], log_path: 
     return book
 
 
+# -- mailboxes (the primary + up to 3 pool accounts) ----------------------------------------------------------------------------------
+@dataclass(frozen=True)
+class Account:
+    id: str                                    # "primary", "pool1" .. "pool3"
+    user: str
+    password: str = field(default="", repr=False)
+    primary: bool = False
+
+    @property
+    def label(self) -> str:
+        return self.user.partition("@")[0]
+
+
+def load_accounts() -> list[Account]:
+    """The primary mailbox first (SMTP_USER / SMTP_APP_PASSWORD), then every pool slot whose user AND password are set in .env.
+    Slots are discovered from the environment (POOL_SMTP_<n>_USER, n = 1..POOL_MAX_SLOT, in numeric order: 2 before 10). A slot that isn't
+    filled in yet is skipped, so the daemon runs cleanly with one mailbox. Never two entries for one address."""
+    from core.config import load_dotenv
+    load_dotenv()
+    user, password = mail.primary_credentials()
+    out = [Account("primary", user, password, True)]
+    seen = {user.lower()}
+    slots = sorted({int(m.group(1)) for k in os.environ if (m := re.fullmatch(r"POOL_SMTP_(\d+)_USER", k))
+                    if 1 <= int(m.group(1)) <= POOL_MAX_SLOT})
+    for n in slots:
+        u = (os.environ.get(f"POOL_SMTP_{n}_USER") or "").strip()
+        pw = mail.clean_app_password(os.environ.get(f"POOL_SMTP_{n}_PASS"))
+        if u and pw and "@" in u and u.lower() not in seen:
+            seen.add(u.lower())
+            out.append(Account(f"pool{n}", u, pw))
+    return out
+
+
+def account_by_id(account_id: str | None) -> Account | None:
+    wanted = account_id or "primary"
+    return next((a for a in load_accounts() if a.id == wanted), None)
+
+
+def _kw(account: Account | None) -> dict[str, Any]:
+    """The primary mailbox is the default everywhere, so only a pool mailbox is passed explicitly."""
+    return {} if account is None or account.primary else {"account": account}
+
+
+def acct_state(st: dict[str, Any], account_id: str) -> dict[str, Any]:
+    return st.setdefault("accounts", {}).setdefault(account_id, {})
+
+
+def rec_account(rec: dict[str, Any]) -> str:
+    return str(rec.get("account") or "primary")           # the operator's log and every pre-pool record are the primary's
+
+
+def account_day(st: dict[str, Any], account: Account, now: datetime) -> int:
+    """Day of the mailbox's sending life, 1 on its first-send date (ET); 1 before it has sent anything."""
+    first = acct_state(st, account.id).get("first_send")
+    try:
+        return max(1, (now.astimezone(ET).date() - datetime.fromisoformat(str(first)).date()).days + 1) if first else 1
+    except ValueError:
+        return 1
+
+
+def account_cap(account: Account, st: dict[str, Any], now: datetime) -> int:
+    """Cold sends per rolling 24 h: the primary DAILY_CAP; a pool mailbox ramps 5 -> 10 -> 15 -> 20 by days since its first send."""
+    if account.primary:
+        return DAILY_CAP
+    day = account_day(st, account, now)
+    return next((cap for last, cap in POOL_RAMP if day <= last), POOL_CAP_AFTER)
+
+
 # -- Gmail: Sent index (read-only) ---------------------------------------------------------------------------------------------
 @dataclass
 class SentIndex:
@@ -438,10 +520,10 @@ class SentIndex:
     count_24h_external: int = 0
 
 
-def imap_connect() -> tuple[imaplib.IMAP4_SSL, str]:
+def imap_connect(account: Account | None = None) -> tuple[imaplib.IMAP4_SSL, str]:
     from core.config import load_dotenv
     load_dotenv()
-    user, password = mail.primary_credentials()
+    user, password = (account.user, account.password) if account else mail.primary_credentials()
     if not user or not password:
         raise RuntimeError("SMTP_USER / SMTP_APP_PASSWORD are not set in .env")
     conn = imaplib.IMAP4_SSL("imap.gmail.com", 993, ssl_context=mail.ssl_context(), timeout=60)
@@ -479,11 +561,11 @@ def _fetch_headers(conn: imaplib.IMAP4_SSL, ids: list[bytes], fields: str, uid: 
     return out
 
 
-def read_sent_index(days: int = 45, now: datetime | None = None) -> SentIndex:
+def read_sent_index(days: int = 45, now: datetime | None = None, account: Account | None = None) -> SentIndex:
     """Gmail Sent, headers only, BODY.PEEK, read-only: everyone and every subject we already wrote, and when we last sent."""
     now = now or datetime.now(timezone.utc)
     idx = SentIndex()
-    conn, user = imap_connect()
+    conn, user = imap_connect(account) if account else imap_connect()
     try:
         typ, _ = conn.select(f'"{_sent_folder(conn)}"', readonly=True)
         if typ != "OK":
@@ -507,10 +589,10 @@ def read_sent_index(days: int = 45, now: datetime | None = None) -> SentIndex:
             mid = str(msg.get("Message-ID") or "").strip()
             if mid:
                 idx.ids.add(mid)
-            if when:
+            if when and any(a != user.lower() for a in addrs):             # a note to ourselves ([AUTOPILOT-*], [DEAL-REPLY]) is no "manual send"
                 if idx.latest is None or when > idx.latest:
                     idx.latest = when
-                if when >= day_ago and any(a != user.lower() for a in addrs):
+                if when >= day_ago:
                     idx.count_24h_external += 1
     finally:
         with contextlib.suppress(Exception):
@@ -518,9 +600,9 @@ def read_sent_index(days: int = 45, now: datetime | None = None) -> SentIndex:
     return idx
 
 
-def sent_has_message_id(message_id: str) -> bool:
+def sent_has_message_id(message_id: str, account: Account | None = None) -> bool:
     """After a connection drop mid-send: did Gmail keep the message? (read-only HEADER search of Sent)"""
-    conn, _ = imap_connect()
+    conn, _ = imap_connect(account) if account else imap_connect()
     try:
         conn.select(f'"{_sent_folder(conn)}"', readonly=True)
         typ, data = conn.search(None, "HEADER", "Message-ID", message_id.strip("<>"))
@@ -531,9 +613,10 @@ def sent_has_message_id(message_id: str) -> bool:
 
 
 # -- SMTP -----------------------------------------------------------------------------------------------------------------------
-def build_message(to: str, subject: str, body: str, *, cold: bool = True, in_reply_to: str | None = None) -> tuple[Any, str]:
+def build_message(to: str, subject: str, body: str, *, cold: bool = True, in_reply_to: str | None = None,
+                  account: Account | None = None) -> tuple[Any, str]:
     from email.message import EmailMessage
-    user, _pw = mail.primary_credentials()
+    user = account.user if account else mail.primary_credentials()[0]      # no Reply-To: every mailbox gets its own replies
     op = hc.operator()
     msg = EmailMessage()
     msg["From"] = mail.format_address(op.get("name"), user)
@@ -550,10 +633,10 @@ def build_message(to: str, subject: str, body: str, *, cold: bool = True, in_rep
     return msg, mid
 
 
-def send_smtp(msg: Any) -> None:
+def send_smtp(msg: Any, account: Account | None = None) -> None:
     from core.config import load_dotenv
     load_dotenv()
-    user, password = mail.primary_credentials()
+    user, password = (account.user, account.password) if account else mail.primary_credentials()
     with smtplib.SMTP_SSL("smtp.gmail.com", 465, context=mail.ssl_context(), timeout=60) as smtp:
         smtp.login(user, password)
         smtp.send_message(msg)
@@ -618,7 +701,16 @@ def earliest_et(item: dict[str, Any], day: datetime) -> datetime:
         h, mnt = 10, 30
     elif st in PACIFIC:
         h, mnt = 11, 30
-    return day.astimezone(ET).replace(hour=h, minute=mnt, second=0, microsecond=0)
+    first = day.astimezone(ET).replace(hour=h, minute=mnt, second=0, microsecond=0)
+    # the item's own time zone (its 8:30 AM local, in Eastern) can only make it LATER; northwest / southwest Indiana is Central
+    tz_name = "America/Chicago" if st == "IN" and str(item.get("city") or "").strip().lower() in IN_CENTRAL_CITIES else item.get("timezone")
+    if tz_name:
+        try:
+            local = day.astimezone(ZoneInfo(str(tz_name))).replace(hour=WINDOW_START[0], minute=WINDOW_START[1], second=0, microsecond=0)
+            first = max(first, local.astimezone(ET))
+        except Exception:                                       # noqa: BLE001 - an unknown zone name falls back to the state rule
+            pass
+    return first
 
 
 def window_open(now: datetime) -> bool:
@@ -660,6 +752,17 @@ class Context:
         dnc = {e.lower() for e in (st.get("do_not_contact") or [])} | load_dnc()
         return cls(st=st, sent=sent, log_path=log_path, check_dns=check_dns, emails=emails, bounced=bounced, dnc=dnc)
 
+    def company_seen(self, item: dict[str, Any]) -> bool:
+        """A partner company is never written to twice, from any mailbox: another person at its own (non-free-mail) domain, or the
+        same company name, already got a note."""
+        dom = str(item.get("to") or "").rpartition("@")[2].lower()
+        name = re.sub(r"[^a-z0-9]+", "", str(item.get("company") or "").lower())
+        if dom and dom not in FREE_MAIL and any(e.rpartition("@")[2] == dom for e in self.emails if e != str(item.get("to") or "").lower()):
+            return True
+        return bool(name) and any(re.sub(r"[^a-z0-9]+", "", str(r.get("company") or "").lower()) == name
+                                  for r in all_sends(self.st, self.log_path)
+                                  if _is_sent_status(str(r.get("status") or "")) or str(r.get("status") or "").startswith("bounced"))
+
     def street_seen(self, item: dict[str, Any]) -> bool:
         key = item.get("street_key") or normalize_street(item.get("street"))
         if any(key and re.search(rf"(?<![a-z0-9]){re.escape(key)}(?![a-z0-9])", s) for s in self.sent.subjects):
@@ -686,6 +789,8 @@ def refusal(item: dict[str, Any], ctx: Context, now: datetime) -> tuple[str, str
         return "permanent", "that address already bounced"
     if to in ctx.emails or ctx.street_seen(item):
         return "permanent", "already written to (address or street found in sent mail)"
+    if partner and ctx.company_seen(item):
+        return "permanent", "already written to (the same company was e-mailed from some mailbox)"
     why = cold_guard.risky_address(to)
     if why:
         return "permanent", why
@@ -703,8 +808,19 @@ def refusal(item: dict[str, Any], ctx: Context, now: datetime) -> tuple[str, str
 
 
 # -- pause rules --------------------------------------------------------------------------------------------------------------------
-def pause_active(st: dict[str, Any], now: datetime) -> dict[str, Any] | None:
-    p = st.get("paused")
+def _pause_get(st: dict[str, Any], account: str) -> dict[str, Any] | None:
+    return st.get("paused") if account == "primary" else acct_state(st, account).get("paused")
+
+
+def _pause_put(st: dict[str, Any], account: str, value: dict[str, Any] | None) -> None:
+    if account == "primary":
+        st["paused"] = value
+    else:
+        acct_state(st, account)["paused"] = value
+
+
+def pause_active(st: dict[str, Any], now: datetime, account: str = "primary") -> dict[str, Any] | None:
+    p = _pause_get(st, account)
     if not p:
         return None
     until = parse_iso(p.get("until"))
@@ -713,58 +829,66 @@ def pause_active(st: dict[str, Any], now: datetime) -> dict[str, Any] | None:
     return p if now.astimezone(timezone.utc) < until else None
 
 
-def set_pause(st: dict[str, Any], why: str, now: datetime, days: float | None) -> None:
+def set_pause(st: dict[str, Any], why: str, now: datetime, days: float | None, account: str = "primary") -> None:
+    """Pause ONE mailbox (its own block code, bounce brake or refused sign-in); the others keep sending."""
     until = utc_iso(now + timedelta(days=days)) if days else None
-    cur = st.get("paused") or {}
+    cur = _pause_get(st, account) or {}
     if cur and cur.get("until") and until and str(cur["until"]) > until:
         return
-    st["paused"] = {"until": until, "why": why[:140], "set": utc_iso(now)}
+    _pause_put(st, account, {"until": until, "why": why[:140], "set": utc_iso(now)})
 
 
-def own_sends(st: dict[str, Any], now: datetime, hours: float) -> list[dict[str, Any]]:
+def own_sends(st: dict[str, Any], now: datetime, hours: float, account: str | None = None) -> list[dict[str, Any]]:
     since = now.astimezone(timezone.utc) - timedelta(hours=hours)
     out = []
     for rec in st.get("sends") or []:
         ts = parse_iso(rec.get("timestamp"))
-        if ts and ts >= since and (_is_sent_status(str(rec.get("status"))) or str(rec.get("status", "")).startswith("bounced")):
+        if (ts and ts >= since and (_is_sent_status(str(rec.get("status"))) or str(rec.get("status", "")).startswith("bounced"))
+                and (account is None or rec_account(rec) == account)):
             out.append(rec)
     return out
 
 
-def hard_bounces_in(st: dict[str, Any], now: datetime, hours: float) -> int:
+def hard_bounces_in(st: dict[str, Any], now: datetime, hours: float, account: str | None = None) -> int:
     since = now.astimezone(timezone.utc) - timedelta(hours=hours)
     return len({ev["email"] for ev in st.get("bounce_events") or []
-                if ev.get("kind") == "hard" and (parse_iso(ev.get("ts")) or since) >= since})
+                if ev.get("kind") == "hard" and (parse_iso(ev.get("ts")) or since) >= since
+                and (account is None or rec_account(ev) == account)})
 
 
-def check_bounce_rules(st: dict[str, Any], now: datetime) -> str | None:
-    """Pause rules on hard bounces among THIS script's sends: >4% over 20+ sends in 7 days, or 3 in 24 hours."""
-    week = len(own_sends(st, now, 24 * 7))
-    hard_week = hard_bounces_in(st, now, 24 * 7)
-    if week >= MIN_SENDS_FOR_RATE and hard_week / week > BOUNCE_RATE_LIMIT:
+def check_bounce_rules(st: dict[str, Any], now: datetime, account: str = "primary") -> str | None:
+    """Pause rules on hard bounces among ONE mailbox's sends: >4% over 20+ sends in 7 days (a pool mailbox: 10+), or 3 in 24 hours (a
+    pool mailbox: 2). Another mailbox's bounces never count against this one."""
+    primary = account == "primary"
+    week = len(own_sends(st, now, 24 * 7, account))
+    hard_week = hard_bounces_in(st, now, 24 * 7, account)
+    if week >= (MIN_SENDS_FOR_RATE if primary else POOL_MIN_SENDS_FOR_RATE) and hard_week / week > BOUNCE_RATE_LIMIT:
         return f"hard bounces {hard_week}/{week} ({100 * hard_week / week:.1f}%) in 7 days is over {BOUNCE_RATE_LIMIT:.0%}"
-    if hard_bounces_in(st, now, 24) >= EARLY_BRAKE:
-        return f"{hard_bounces_in(st, now, 24)} hard bounces in 24 hours"
+    early = hard_bounces_in(st, now, 24, account)
+    if early >= (EARLY_BRAKE if primary else POOL_EARLY_BRAKE):
+        return f"{early} hard bounces in 24 hours"
     return None
 
 
-def record_bounce(st: dict[str, Any], email_addr: str, kind: str, now: datetime, code: str = "") -> None:
-    """kind: hard (counts, address dead), block (Google's own: pauses), soft (full inbox / server down: address kept off, not counted)."""
+def record_bounce(st: dict[str, Any], email_addr: str, kind: str, now: datetime, code: str = "", account: str | None = None) -> None:
+    """kind: hard (counts, address dead), block (Google's own: pauses), soft (full inbox / server down: address kept off, not counted).
+    The bounce belongs to the mailbox that sent to that address (its send record), so only THAT mailbox can be paused by it."""
     addr = (email_addr or "").strip().lower()
     if not addr:
         return
+    acct = account or next((rec_account(r) for r in reversed(st["sends"]) if (r.get("to") or "").lower() == addr), "primary")
     if not any(ev["email"] == addr for ev in st["bounce_events"]):
-        st["bounce_events"].append({"email": addr, "kind": kind, "ts": utc_iso(now), "code": code})
+        st["bounce_events"].append({"email": addr, "kind": kind, "ts": utc_iso(now), "code": code, "account": acct})
     st["bounce_events"] = st["bounce_events"][-300:]
     st["bounced"][addr] = utc_iso(now)
     for rec in st["sends"]:
         if (rec.get("to") or "").lower() == addr and rec.get("status") == "sent":
             rec["status"] = f"bounced_{kind}"
     if kind == "block":
-        set_pause(st, f"Google block {code or ''}".strip(), now, BLOCK_PAUSE_DAYS)
-    rule = check_bounce_rules(st, now) if kind in ("hard", "block") else None      # a full inbox / dead server never trips the brake
+        set_pause(st, f"Google block {code or ''}".strip(), now, BLOCK_PAUSE_DAYS, acct)
+    rule = check_bounce_rules(st, now, acct) if kind in ("hard", "block") else None      # a full inbox / dead server never trips the brake
     if rule:
-        set_pause(st, rule, now, None)
+        set_pause(st, rule, now, None, acct)
 
 
 # -- choosing and sending ------------------------------------------------------------------------------------------------------------
@@ -804,42 +928,47 @@ def live_count(queue: list[dict[str, Any]], ctx: Context, now: datetime) -> int:
 
 
 def allocate(*, deal_live: int, partner_live: int, deal_ready: bool, partner_ready: bool, deal_used: int, partner_used: int,
-             now: datetime) -> str | None:
-    """Which track sends next: "deal", "partner" or None. Partners are reserved up to PARTNER_RESERVE of the 25 slots (Monday-Saturday)
-    and deals the rest; a track with nothing left that could ever go gives ALL its slots to the other, and from OVERFLOW_AFTER a
-    track with nothing sendable right now no longer holds back the other. The track further behind its share goes first."""
+             now: datetime, total_cap: int = DAILY_CAP, partner_ceiling: int | None = None) -> str | None:
+    """Which track sends next: "deal", "partner" or None. Partners are reserved up to PARTNER_RESERVE of the day's slots (Monday-Saturday;
+    never more than `partner_ceiling`, the sum of the mailboxes' own partner caps) and deals the rest; a track with nothing left that
+    could ever go gives ALL its slots to the other, and from OVERFLOW_AFTER a track with nothing sendable right now no longer holds the
+    other back. The track further behind its share goes first."""
     n = now.astimezone(ET)
     partner_on = partner_live > 0 and n.weekday() not in PARTNER_DAYS_OFF
     deal_on = deal_live > 0
-    partner_cap = PARTNER_RESERVE if deal_on else DAILY_CAP
-    deal_cap = DAILY_CAP - PARTNER_RESERVE if partner_on else DAILY_CAP
+    ceiling = total_cap if partner_ceiling is None else min(total_cap, partner_ceiling)
+    reserve = min(PARTNER_RESERVE, ceiling)
+    partner_cap = reserve if deal_on else ceiling
+    deal_cap = total_cap - reserve if partner_on else total_cap
     if (n.hour, n.minute) >= OVERFLOW_AFTER:
         if not (partner_on and partner_ready):
-            deal_cap = DAILY_CAP
+            deal_cap = total_cap
         if not (deal_on and deal_ready):
-            partner_cap = DAILY_CAP
+            partner_cap = ceiling
     options: list[tuple[float, int, str]] = []
-    if deal_ready and deal_used < deal_cap:
+    if deal_ready and deal_cap > 0 and deal_used < deal_cap:
         options.append((deal_used / deal_cap, 0, "deal"))
-    if partner_on and partner_ready and partner_used < partner_cap:
+    if partner_on and partner_ready and partner_cap > 0 and partner_used < partner_cap:
         options.append((partner_used / partner_cap, 1, "partner"))
     return min(options)[2] if options else None
 
 
 def choose(queue: list[dict[str, Any]], partner_queue: list[dict[str, Any]], ctx: Context, now: datetime, *, total_used: int,
-           partner_used: int, skipped: dict[str, str] | None = None
-           ) -> tuple[str | None, dict[str, Any] | None, list[tuple[dict[str, Any], str, str]]]:
-    """(track, item, refusals met) for this moment: each track's first eligible item, then the slot allocation between them."""
+           partner_used: int, skipped: dict[str, str] | None = None, total_cap: int = DAILY_CAP, partner_ceiling: int | None = None,
+           partner_possible: bool = True) -> tuple[str | None, dict[str, Any] | None, list[tuple[dict[str, Any], str, str]]]:
+    """(track, item, refusals met) for this moment: each track's first eligible item, then the slot allocation between them.
+    `partner_possible` False = no mailbox has partner room left right now (a partner item is then "not ready", not "empty")."""
     deal_pick, deal_refused = pick_next(queue, ctx, now, skipped)
-    partner_pick, partner_refused = pick_next(partner_queue, ctx, now, skipped) if partner_queue else (None, [])
+    partner_pick, partner_refused = pick_next(partner_queue, ctx, now, skipped) if partner_queue and partner_possible else (None, [])
     refused = deal_refused + partner_refused
     if deal_pick is None and partner_pick is None:
         return None, None, refused
     track = allocate(deal_live=live_count(queue, ctx, now), partner_live=live_count(partner_queue, ctx, now),
                      deal_ready=deal_pick is not None, partner_ready=partner_pick is not None,
-                     deal_used=max(0, total_used - partner_used), partner_used=partner_used, now=now)
+                     deal_used=max(0, total_used - partner_used), partner_used=partner_used, now=now,
+                     total_cap=total_cap, partner_ceiling=partner_ceiling)
     if track is None:                                           # something could go, but not in its track's share right now
-        refused.append(({}, "hold", "each track's share of the 25 slots is used for now (the other has items waiting on their time)"))
+        refused.append(({}, "hold", "each track's share of the day's slots is used for now (the other has items waiting on their time)"))
     return track, (partner_pick if track == "partner" else deal_pick if track == "deal" else None), refused
 
 
@@ -847,17 +976,72 @@ def next_gap_seconds(rng: random.Random | None = None) -> float:
     return (rng or random).uniform(*GAP_SECONDS)
 
 
+_SENT_CACHE: dict[str, tuple[float, SentIndex]] = {}
+
+
+def sent_index_for(account: Account, now: datetime) -> SentIndex:
+    """One mailbox's Sent index, re-read at most every SENT_CACHE_SECONDS (four IMAP logins every 20-second tick would be rude)."""
+    hit = _SENT_CACHE.get(account.id)
+    if SENT_CACHE_SECONDS > 0 and hit and time.monotonic() - hit[0] < SENT_CACHE_SECONDS:
+        return hit[1]
+    idx = read_sent_index(now=now, **_kw(account))
+    _SENT_CACHE[account.id] = (time.monotonic(), idx)
+    return idx
+
+
+def merge_sent(indexes: Iterable[SentIndex]) -> SentIndex:
+    """ONE dedupe index across every mailbox: an address or a street written to from any of them is written to."""
+    out = SentIndex()
+    for ix in indexes:
+        out.to |= ix.to
+        out.subjects += ix.subjects
+        out.ids |= ix.ids
+        out.count_24h_external += ix.count_24h_external
+        if ix.latest and (out.latest is None or ix.latest > out.latest):
+            out.latest = ix.latest
+    return out
+
+
+def warn_account(st: dict[str, Any], account: Account, text: str, now: datetime) -> None:
+    """One [AUTOPILOT-WARN] a day per mailbox and reason (sent through the primary: the one inbox the operator reads)."""
+    key = f"{now.astimezone(ET).strftime('%Y-%m-%d')}:{text[:40]}"
+    state = acct_state(st, account.id)
+    if state.get("warned") == key:
+        return
+    state["warned"] = key
+    with contextlib.suppress(Exception):
+        mail_self(f"{WARN_TAG} mailbox {account.label}: {text}"[:150], f"Mailbox {account.user}: {text}. The other mailboxes keep sending.")
+
+
+def choose_mailbox(track: str | None, usable: list[Account], used: dict[str, int], caps: dict[str, int],
+                partner_used_by: dict[str, int], hold_pools: bool = False) -> Account | None:
+    """Which ready mailbox sends this item. A partner note goes out of a POOL mailbox first (so the personal Gmail stays clean) and only
+    from one with partner room left (PARTNER_PER_ACCOUNT); a deal goes out of the primary first and spills to a pool mailbox only when
+    the primary is full / paused, or when no partner notes are waiting for those slots (`hold_pools`: then a deal waits for the primary,
+    or None). Inside each group the mailbox furthest under its own cap goes first."""
+    cands = [a for a in usable if track != "partner" or partner_used_by[a.id] < PARTNER_PER_ACCOUNT] or usable
+    if track != "partner" and hold_pools:
+        cands = [a for a in cands if a.primary]
+        if not cands:
+            return None
+    prefer_primary = track != "partner"
+    return min(cands, key=lambda a: (a.primary != prefer_primary, used[a.id] / caps[a.id]))
+
+
 def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: dict[str, Any] | None = None,
               start_at: datetime | None = None, rng: random.Random | None = None,
               partner_queue: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-    """One send decision. Returns {"action": ..., ...}; sends at most one e-mail. Every refusal is a reason, never a silent skip."""
+    """One send decision. Returns {"action": ..., ...}; sends at most one e-mail, from the mailbox that is furthest under its own cap.
+    Every refusal is a reason, never a silent skip."""
     now = now.astimezone(ET)
     st = st if st is not None else load_state()
     if start_at and now < start_at.astimezone(ET):
         return {"action": "wait", "why": f"armed to start {start_at.astimezone(ET).strftime('%a %b %-d %-I:%M %p')} ET"}
-    p = pause_active(st, now)
-    if p:
-        return {"action": "paused", "why": p.get("why", "")}
+    accounts = load_accounts()
+    unpaused = [a for a in accounts if not pause_active(st, now, a.id)]
+    if not unpaused:
+        return {"action": "paused", "why": "; ".join(f"{a.label}: {(pause_active(st, now, a.id) or {}).get('why', '')}" for a in accounts)
+                if len(accounts) > 1 else (pause_active(st, now) or {}).get("why", "")}
     if not window_open(now):
         return {"action": "wait", "why": f"outside the {WINDOW_START[0]}:{WINDOW_START[1]:02d} AM - 6:30 PM ET window"}
     if not disk_ok():
@@ -868,62 +1052,104 @@ def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: d
     recheck = parse_iso(st.get("idle_check_after"))
     if recheck and now.astimezone(timezone.utc) < recheck:        # Gmail is not logged in to every 20 s while nothing can go
         return {"action": "wait", "why": f"nothing could go at the last look; next look {recheck.astimezone(ET).strftime('%-I:%M %p')} ET"}
+    caps = {a.id: account_cap(a, st, now) for a in unpaused}
+    used = {a.id: sent_in_last(st, now, account=a.id) for a in unpaused}
+    partner_used_by = {a.id: sent_in_last(st, now, track="partner", account=a.id) for a in unpaused}
+    gap_wait = {a.id: parse_iso(acct_state(st, a.id).get("next_send_after")) for a in unpaused}
+    ready = [a for a in unpaused if used[a.id] < caps[a.id]
+             and not (gap_wait[a.id] and now.astimezone(timezone.utc) < gap_wait[a.id])]
+    if not ready:
+        if all(used[a.id] >= caps[a.id] for a in unpaused):
+            why = (f"{caps[unpaused[0].id]} cold sends already in the rolling 24 hours" if len(accounts) == 1
+                   else "every mailbox is at its 24-hour cap (" + ", ".join(f"{a.label} {used[a.id]}/{caps[a.id]}" for a in unpaused) + ")")
+        else:
+            soon = min(g for g in gap_wait.values() if g)
+            why = f"every mailbox with room is inside its 8-12 minute gap (next one ready {soon.astimezone(ET).strftime('%-I:%M:%S %p')} ET)"
+        return {"action": "wait", "why": why}
     queue = queue if queue is not None else load_queue()
     partner_queue = partner_queue if partner_queue is not None else load_partner_queue()
-    try:
-        sent = read_sent_index(now=now)
-    except Exception as exc:                                    # noqa: BLE001 - fail closed: no Gmail, no send
+    indexes: dict[str, SentIndex] = {}
+    errors: dict[str, str] = {}
+    for a in accounts:                                          # EVERY mailbox's Sent feeds the one dedupe index
+        try:
+            indexes[a.id] = sent_index_for(a, now)
+        except Exception as exc:                                # noqa: BLE001 - fail closed per mailbox: no Gmail, no send from it
+            errors[a.id] = type(exc).__name__
+            if not a.primary:
+                warn_account(st, a, f"could not read its Gmail ({type(exc).__name__}): check the app password and that IMAP is on", now)
+    usable = [a for a in ready if a.id in indexes]
+    if not usable:
         st["idle_check_after"] = utc_iso(now + timedelta(minutes=2))
         save_state(st)
-        return {"action": "wait", "why": f"Gmail Sent unreadable ({type(exc).__name__}); nothing sent this tick"}
-    if sent.latest and (now.astimezone(timezone.utc) - sent.latest).total_seconds() < MANUAL_GAP_SECONDS:
-        resume = sent.latest + timedelta(seconds=MANUAL_GAP_SECONDS)
-        return {"action": "wait", "why": f"a message left Gmail at {sent.latest.astimezone(ET).strftime('%-I:%M %p')} ET: "
+        first = next(iter(errors.values()), "unknown")
+        return {"action": "wait", "why": f"Gmail Sent unreadable ({first}); nothing sent this tick"}
+    manual = [a for a in usable if indexes[a.id].latest and (now.astimezone(timezone.utc) - indexes[a.id].latest).total_seconds() < MANUAL_GAP_SECONDS]
+    usable = [a for a in usable if a not in manual]
+    if not usable:
+        latest = max(indexes[a.id].latest for a in manual)
+        resume = latest + timedelta(seconds=MANUAL_GAP_SECONDS)
+        return {"action": "wait", "why": f"a message left Gmail at {latest.astimezone(ET).strftime('%-I:%M %p')} ET: "
                                          f"4-minute gap until {resume.astimezone(ET).strftime('%-I:%M:%S %p')}"}
-    if sent_in_last(st, now) >= DAILY_CAP:
-        return {"action": "wait", "why": f"{DAILY_CAP} cold sends already in the rolling 24 hours"}
+    sent = merge_sent(indexes.values())
     ctx = Context.build(st, sent)
-    track, item, refused = choose(queue, partner_queue, ctx, now, total_used=sent_in_last(st, now),
-                                  partner_used=sent_in_last(st, now, track="partner"), skipped=st["skipped"])
+    total_cap = sum(caps.values())
+    partner_room = any(partner_used_by[a.id] < PARTNER_PER_ACCOUNT for a in usable)
+    track, item, refused = choose(queue, partner_queue, ctx, now, total_used=sum(used.values()), partner_used=sum(partner_used_by.values()),
+                                  skipped=st["skipped"], total_cap=total_cap, partner_ceiling=PARTNER_PER_ACCOUNT * len(unpaused),
+                                  partner_possible=partner_room)
     if item is None:
         st["idle_check_after"] = utc_iso(now + timedelta(minutes=5))
         save_state(st)
         holds = [r for _i, k, r in refused if k == "hold"]
         return {"action": "idle", "why": holds[0] if holds else "nothing eligible left in the queue", "refused": len(refused)}
-    return send_item(item, st, now, rng=rng)
+    primary_resting = any(a.primary and used[a.id] < caps[a.id] and a not in usable for a in unpaused)       # in its gap, not full
+    partner_hungry = (bool(partner_queue) and now.weekday() not in PARTNER_DAYS_OFF and partner_room
+                      and sum(partner_used_by.values()) < min(PARTNER_RESERVE, PARTNER_PER_ACCOUNT * len(unpaused))
+                      and live_count(partner_queue, ctx, now) > 0)
+    sender = choose_mailbox(track, usable, used, caps, partner_used_by, hold_pools=partner_hungry and primary_resting)
+    if sender is None:
+        return {"action": "wait", "why": "the pool mailboxes' slots are held for partner notes; this deal waits for the primary mailbox"}
+    return send_item(item, st, now, rng=rng, account=sender)
 
 
-def send_item(item: dict[str, Any], st: dict[str, Any], now: datetime, rng: random.Random | None = None) -> dict[str, Any]:
+def send_item(item: dict[str, Any], st: dict[str, Any], now: datetime, rng: random.Random | None = None,
+              account: Account | None = None) -> dict[str, Any]:
     """Write the intent, send, then commit the result: a crash between SMTP and the commit leaves a "sending" row that the next
     start resolves against Gmail's Sent folder (`resolve_pending`), so an e-mail is never sent twice and never lost."""
+    account = account or load_accounts()[0]
     key = item.get("id") or item["street_key"]
-    msg, mid = build_message(item["to"], item["subject"], item["body"])
+    msg, mid = build_message(item["to"], item["subject"], item["body"], **_kw(account))
     rec = {"timestamp": utc_iso(now), "to": item["to"], "subject": item["subject"], "street": item["street"],
            "state": item.get("state"), "item": key, "message_id": mid, "status": "sending",
-           "track": "partner" if item.get("track") == "partner" else "deal"}
+           "track": "partner" if item.get("track") == "partner" else "deal", "account": account.id}
+    if item.get("company"):
+        rec["company"] = item["company"]
     st["sends"].append(rec)
     st["idle_check_after"] = None
     save_state(st)                                             # intent on disk BEFORE the network call
     try:
-        send_smtp(msg)
+        send_smtp(msg, **_kw(account))
     except Exception as exc:                                    # noqa: BLE001
         text = f"{type(exc).__name__}: {mail.redact(str(exc))}"
         if isinstance(exc, (smtplib.SMTPServerDisconnected, TimeoutError, ConnectionError)):
             with contextlib.suppress(Exception):
-                if sent_has_message_id(mid):                    # the line dropped AFTER Gmail took it
+                if sent_has_message_id(mid, **_kw(account)):    # the line dropped AFTER Gmail took it
                     return commit_sent(item, st, rec, now, rng)
         st["sends"].remove(rec)
-        st["attempts"][key] = st["attempts"].get(key, 0) + 1
         code = cold_guard.google_block_code(text)
+        account_fault = bool(code) or mail.sign_in_failed(exc)
+        if not (account_fault and not account.primary):         # a pool mailbox's own fault never burns the deal's three tries
+            st["attempts"][key] = st["attempts"].get(key, 0) + 1
         if code:
-            set_pause(st, f"Gmail {code} on send", now, BLOCK_PAUSE_DAYS)
+            set_pause(st, f"Gmail {code} on send", now, BLOCK_PAUSE_DAYS, account.id)
         elif mail.sign_in_failed(exc):
-            set_pause(st, "Gmail refused the sign-in: run `python manage.py set-gmail`", now, 1)
+            set_pause(st, "Gmail refused the sign-in: run `python manage.py set-gmail`" if account.primary
+                      else "Gmail refused this mailbox's sign-in: check its app password in .env", now, 1, account.id)
         elif isinstance(exc, smtplib.SMTPRecipientsRefused):
-            record_bounce(st, item["to"], "hard", now, "refused")
+            record_bounce(st, item["to"], "hard", now, "refused", account=account.id)
         save_state(st)
-        log(f"SEND FAILED {item['street']}: {mail.explain(exc, mail.primary_credentials()[0])[:200]}")
-        return {"action": "failed", "street": item["street"], "why": text[:200]}
+        log(f"SEND FAILED {item['street']} via {account.label}: {mail.explain(exc, account.user)[:200]}")
+        return {"action": "failed", "street": item["street"], "why": text[:200], "account": account.id}
     return commit_sent(item, st, rec, now, rng)
 
 
@@ -931,29 +1157,38 @@ def commit_sent(item: dict[str, Any], st: dict[str, Any], rec: dict[str, Any], n
                 log_path: Path = LOG_PATH) -> dict[str, Any]:
     rec["status"] = "sent"
     rec["timestamp"] = utc_iso(now)
-    st["next_send_after"] = utc_iso(now + timedelta(seconds=next_gap_seconds(rng)))
+    acct_id = rec_account(rec)
+    gap = next_gap_seconds(rng)
+    state = acct_state(st, acct_id)
+    state["next_send_after"] = utc_iso(now + timedelta(seconds=gap))                  # this mailbox: 8-12 minutes
+    state.setdefault("first_send", now.astimezone(ET).strftime("%Y-%m-%d"))          # the pool warm-up ramp counts days from here
+    multi = len(load_accounts()) > 1
+    st["next_send_after"] = utc_iso(now + timedelta(seconds=(rng or random).uniform(*GLOBAL_GAP_SECONDS) if multi else gap))
     save_state(st)                                              # 1. the state file, atomically, right after SMTP accepts
     raw = read_json(log_path, {}) or {}
     if not isinstance(raw, dict):
         raw = {}
     sends = list(raw.get("sends") or [])
     sends.append({"timestamp": rec["timestamp"], "sent_order": len(sends), "wave": "partner" if is_partner(rec) else "national",
-                  "to": rec["to"], "subject": rec["subject"], "status": "sent", "message_id": rec["message_id"]})
+                  "to": rec["to"], "subject": rec["subject"], "status": "sent", "message_id": rec["message_id"], "account": acct_id})
     raw["sends"] = sends
     atomic_write_json(log_path, raw)                            # 2. the operator's log, atomically, keys preserved
-    log(f"SENT {item['street']} ({item.get('state')}) -> {item['to']}")
-    return {"action": "sent", "street": item["street"], "to": item["to"], "message_id": rec["message_id"]}
+    log(f"SENT {item['street']} ({item.get('state')}) -> {item['to']} via {acct_id}")
+    return {"action": "sent", "street": item["street"], "to": item["to"], "message_id": rec["message_id"], "account": acct_id}
 
 
 def resolve_pending(st: dict[str, Any], now: datetime, log_path: Path = LOG_PATH) -> int:
-    """At start-up: a "sending" row left by a crash is checked against Gmail Sent by Message-ID. Found = sent; not found = a
-    failed attempt (safe to try again). If Gmail can't be read the row stays and the item is NOT picked again (street guard)."""
+    """At start-up: a "sending" row left by a crash is checked against Gmail Sent by Message-ID (in the mailbox that was sending). Found =
+    sent; not found = a failed attempt (safe to try again). If Gmail can't be read the row stays and the item is NOT picked again."""
     fixed = 0
     for rec in list(st["sends"]):
         if rec.get("status") != "sending":
             continue
+        acct = account_by_id(rec.get("account"))
+        if acct is None:
+            continue
         try:
-            found = sent_has_message_id(rec["message_id"])
+            found = sent_has_message_id(rec["message_id"], **_kw(acct))
         except Exception:                                       # noqa: BLE001
             continue
         if found:
@@ -962,7 +1197,8 @@ def resolve_pending(st: dict[str, Any], now: datetime, log_path: Path = LOG_PATH
             sends = list((raw.get("sends") if isinstance(raw, dict) else None) or [])
             if not any(s.get("message_id") == rec["message_id"] for s in sends):
                 sends.append({"timestamp": rec["timestamp"], "sent_order": len(sends), "wave": "partner" if is_partner(rec) else "national",
-                              "to": rec["to"], "subject": rec["subject"], "status": "sent", "message_id": rec["message_id"]})
+                              "to": rec["to"], "subject": rec["subject"], "status": "sent", "message_id": rec["message_id"],
+                              "account": rec_account(rec)})
                 raw = raw if isinstance(raw, dict) else {}
                 raw["sends"] = sends
                 atomic_write_json(log_path, raw)
@@ -982,17 +1218,21 @@ def plan(queue: list[dict[str, Any]], st: dict[str, Any], sent: SentIndex, start
     ctx = Context.build(st, sent, log_path=log_path, check_dns=check_dns)
     end = start.astimezone(ET).replace(hour=WINDOW_END[0], minute=WINDOW_END[1], second=0, microsecond=0)
     t = start.astimezone(ET)
-    already = sent_in_last(st, t, 24, log_path)
-    partner_before = sent_in_last(st, t, 24, log_path, track="partner")
+    accts = [a for a in load_accounts() if not pause_active(st, t, a.id)] or load_accounts()[:1]
+    total_cap = sum(account_cap(a, st, t) for a in accts)
+    ceiling = PARTNER_PER_ACCOUNT * len(accts)
+    already = sum(sent_in_last(st, t, 24, log_path, account=a.id) for a in accts)
+    partner_before = sum(sent_in_last(st, t, 24, log_path, track="partner", account=a.id) for a in accts)
     partner_queue = partner_queue or []
     slots: list[tuple[datetime, dict[str, Any]]] = []
     taken: set[str] = set()
     refused_final: dict[str, str] = {}
-    while t < end and already + len(slots) < DAILY_CAP:
+    while t < end and already + len(slots) < total_cap:
         remaining = [i for i in queue if (i.get("id") or i["street_key"]) not in taken]
         p_remaining = [i for i in partner_queue if (i.get("id") or i["street_key"]) not in taken]
         partner_now = partner_before + sum(1 for _t, it in slots if it.get("track") == "partner")
-        _track, item, refused = choose(remaining, p_remaining, ctx, t, total_used=already + len(slots), partner_used=partner_now)
+        _track, item, refused = choose(remaining, p_remaining, ctx, t, total_used=already + len(slots), partner_used=partner_now,
+                                       total_cap=total_cap, partner_ceiling=ceiling)
         for it, kind, why in refused:
             if kind == "permanent":
                 refused_final[it.get("id") or it["street_key"]] = why
@@ -1011,7 +1251,7 @@ def plan(queue: list[dict[str, Any]], st: dict[str, Any], sent: SentIndex, start
         ctx.emails.add(item["to"])
         t = t + timedelta(minutes=mean_gap_minutes)
     refused_ids = {k: v for k, v in refused_final.items() if k not in taken}
-    return {"slots": slots, "refused": refused_ids, "cap_used_before": already, "partner_used_before": partner_before}
+    return {"slots": slots, "refused": refused_ids, "cap_used_before": already, "partner_used_before": partner_before, "total_cap": total_cap}
 
 
 def print_plan(result: dict[str, Any], queue: list[dict[str, Any]], st: dict[str, Any], start: datetime,
@@ -1034,7 +1274,7 @@ def print_plan(result: dict[str, Any], queue: list[dict[str, Any]], st: dict[str
             and (i.get("id") or i["street_key"]) not in result["refused"]]
     if left:
         print("\nStill queued after tomorrow's slots: " + ", ".join(i["street"] for i in left))
-    print(f"\nCold sends already in the rolling 24 h before the window: {result['cap_used_before']} of {DAILY_CAP} "
+    print(f"\nCold sends already in the rolling 24 h before the window: {result['cap_used_before']} of {result.get('total_cap', DAILY_CAP)} "
           f"({result.get('partner_used_before', 0)} partner).")
     p = pause_active(st, start)
     print(f"Pause: {p['why'] if p else 'none'}.\n")
@@ -1095,21 +1335,35 @@ def _text_of(msg: email.message.Message) -> str:
     return text
 
 
+_OPT_OUT_REPLY = re.compile(r"(?i)^\W*(?:please\s+)?(?:no\s+more|unsubscribe|stop(?:\s+(?:e-?mailing|contacting|sending|writing))?|remove\s+me|"
+                            r"take\s+me\s+off|do\s*n.?o?t\s+(?:contact|e-?mail|write)|don'?t\s+(?:contact|e-?mail|write))\b")
+
+
+def is_opt_out(theirs: str) -> bool:
+    """A reply that begins with the opt-out words our footer asks for ("no more", "unsubscribe", "stop emailing me", "remove me")."""
+    return bool(_OPT_OUT_REPLY.search((theirs or "").strip()[:200]))
+
+
 def deal_reply_body(street: str, sender: str, when: str, theirs: str, our_subject: str, sent_at: str,
-                    tag: str = SELF_TAG) -> tuple[str, str]:
-    subject = f"{tag} {street}"
-    body = (f"New reply on {street}\n\nFrom: {sender}\nWhen: {when}\nOur note: \"{our_subject}\" (sent {sent_at or 'earlier'})\n\n"
+                    tag: str = SELF_TAG, mailbox: str = "", opted_out: bool = False) -> tuple[str, str]:
+    subject = f"{tag} {street}" + (" (OPT-OUT)" if opted_out else "")
+    body = (f"New reply on {street}\n\nFrom: {sender}\nTo mailbox: {mailbox or 'primary'}\nWhen: {when}\nOur note: \"{our_subject}\" (sent {sent_at or 'earlier'})\n\n"
             f"--- their words (quoted history removed) ---\n{theirs or '(no text; open the thread in Gmail)'}\n---\n\n"
-            "Answer it in the same Gmail thread. This summary was written by the national autopilot; nothing was sent to them.")
+            + ("They asked to stop: the address is on the do-not-contact list for EVERY mailbox. Nothing more will be sent to them.\n\n" if opted_out else "")
+            + "Answer it in the same Gmail thread" + (f" ({mailbox})" if mailbox else "")
+            + ". This summary was written by the national autopilot; nothing was sent to them.")
     return subject, body
 
 
 def poll_inbox(st: dict[str, Any], book: dict[str, dict[str, Any]], now: datetime,
-               summarize: Callable[[str, str], None]) -> dict[str, int]:
+               summarize: Callable[[str, str], None], account: Account | None = None) -> dict[str, int]:
     """One read-only pass over the INBOX (BODY.PEEK, UIDs above the last seen). Replies from anyone we wrote to -> `summarize`
     (subject, body) once per Message-ID; bounce notices -> recorded. The very first pass only sets the cursor (no back-fill)."""
     counts = {"checked": 0, "replies": 0, "bounces": 0, "hard": 0, "auto": 0}
-    conn, user = imap_connect()
+    conn, user = imap_connect(account) if account else imap_connect()
+    slot = st["poll"] if account is None or account.primary else acct_state(st, account.id).setdefault("poll", {})     # one cursor per mailbox
+    primary_mailbox = account is None or account.primary
+    own_addresses = {a.user.lower() for a in load_accounts()} | {user.lower()}
     try:
         typ, _ = conn.select("INBOX", readonly=True)
         if typ != "OK":
@@ -1118,11 +1372,11 @@ def poll_inbox(st: dict[str, Any], book: dict[str, dict[str, Any]], now: datetim
         typ, resp = conn.response("UIDVALIDITY")
         if resp and resp[0]:
             validity = resp[0].decode() if isinstance(resp[0], bytes) else str(resp[0])
-        cursor = st["poll"].get("last_uid")
-        if st["poll"].get("validity") != validity or cursor is None:
+        cursor = slot.get("last_uid")
+        if slot.get("validity") != validity or cursor is None:
             typ, data = conn.uid("search", None, "ALL")
             uids = [int(x) for x in (data[0].split() if typ == "OK" and data and data[0] else [])]
-            st["poll"].update({"validity": validity, "last_uid": max(uids) if uids else 0})
+            slot.update({"validity": validity, "last_uid": max(uids) if uids else 0})
             return counts
         typ, data = conn.uid("search", None, f"UID {int(cursor) + 1}:*")
         uids = sorted(int(x) for x in (data[0].split() if typ == "OK" and data and data[0] else []) if int(x) > int(cursor))
@@ -1132,7 +1386,7 @@ def poll_inbox(st: dict[str, Any], book: dict[str, dict[str, Any]], now: datetim
         keys = {u: next((m for k, m in heads if k == str(u).encode()), None) for u in uids}
         for uid in uids:
             hdr = keys.get(uid)
-            st["poll"]["last_uid"] = max(int(st["poll"].get("last_uid") or 0), uid)
+            slot["last_uid"] = max(int(slot.get("last_uid") or 0), uid)
             if hdr is None:
                 continue
             counts["checked"] += 1
@@ -1140,7 +1394,7 @@ def poll_inbox(st: dict[str, Any], book: dict[str, dict[str, Any]], now: datetim
             sender = sender.lower()
             subject = str(hdr.get("Subject") or "")
             mid = str(hdr.get("Message-ID") or "").strip()
-            if not sender or sender == user.lower() or (mid and mid in st["replies_seen"]):
+            if not sender or sender in own_addresses or (mid and mid in st["replies_seen"]):
                 continue
             is_bounce = bool(_REAL_BOUNCE_SENDER.match(sender)) or bool(re.search(r"(?i)delivery status notification|undeliverable|mail delivery", subject))
             refs = f"{hdr.get('In-Reply-To') or ''} {hdr.get('References') or ''}"
@@ -1178,8 +1432,18 @@ def poll_inbox(st: dict[str, Any], book: dict[str, dict[str, Any]], now: datetim
             info = book.get(who) or book.get(sender) or {}
             street = info.get("street") or street_of_subject(subject)
             partner = info.get("track") == "partner"
-            subj, body = deal_reply_body(street, sender, str(hdr.get("Date") or ""), strip_quoted(text), info.get("subject", ""),
-                                         info.get("ts", ""), tag=PARTNER_TAG if partner else SELF_TAG)
+            theirs = strip_quoted(text)
+            opted_out = is_opt_out(theirs)
+            if opted_out:                                       # CAN-SPAM: honored at once, for EVERY mailbox (the list is by address)
+                for addr in {sender, who}:
+                    if addr and "@" in addr and addr not in st["do_not_contact"]:
+                        st["do_not_contact"].append(addr)
+                counts["opt_outs"] = counts.get("opt_outs", 0) + 1
+                log(f"OPT-OUT {sender}: added to do-not-contact")
+            subj, body = deal_reply_body(street, sender, str(hdr.get("Date") or ""), theirs, info.get("subject", ""),
+                                         info.get("ts", ""), tag=PARTNER_TAG if partner else SELF_TAG, mailbox=user, opted_out=opted_out)
+            if not primary_mailbox:
+                subj = f"{subj} [via {user.partition('@')[0]}]"
             summarize(subj, body)
             counts["replies"] += 1
             counts["partner_replies"] = counts.get("partner_replies", 0) + (1 if partner else 0)
@@ -1210,21 +1474,29 @@ def poll_due(st: dict[str, Any], now: datetime) -> bool:
 
 
 def tick_poll(now: datetime, st: dict[str, Any] | None = None, queue: list[dict[str, Any]] | None = None) -> dict[str, int] | None:
+    """Every configured mailbox's INBOX, read-only, each with its own cursor; a failing mailbox never stops the others. Alerts about a reply
+    in any mailbox go to the primary (the one the operator reads) and say which mailbox got it."""
     st = st if st is not None else load_state()
     if not poll_due(st, now):
         return None
     st["poll"]["last_poll"] = utc_iso(now)
     book = known_recipients(st, queue or [])
-    try:
-        counts = poll_inbox(st, book, now, mail_self)
-    except Exception as exc:                                    # noqa: BLE001 - one bad poll never stops the daemon
-        log(f"poll failed: {type(exc).__name__}: {mail.redact(str(exc))[:160]}")
-        save_state(st)
-        return {"error": 1}
+    total: dict[str, int] = {}
+    for acct in load_accounts():
+        try:
+            counts = poll_inbox(st, book, now, mail_self, **_kw(acct))
+        except Exception as exc:                                # noqa: BLE001 - one bad poll never stops the daemon
+            log(f"poll failed ({acct.label}): {type(exc).__name__}: {mail.redact(str(exc))[:160]}")
+            total["error"] = total.get("error", 0) + 1
+            if not acct.primary:
+                warn_account(st, acct, f"inbox could not be read ({type(exc).__name__})", now)
+            continue
+        for k, v in counts.items():
+            total[k] = total.get(k, 0) + v
     save_state(st)
-    if counts["replies"] or counts["bounces"]:
-        log(f"poll: {counts}")
-    return counts
+    if total.get("replies") or total.get("bounces"):
+        log(f"poll: {total}")
+    return total
 
 
 # -- watchdog: disk, queues, daily digest --------------------------------------------------------------------------------------
@@ -1302,6 +1574,15 @@ def health_check(now: datetime, st: dict[str, Any] | None = None, *, send_mail: 
             sent = SentIndex()
     deals, partners = queue_status(load_queue(), st, sent, now), queue_status(load_partner_queue(), st, sent, now)
     warns: list[str] = []
+    for a in load_accounts():
+        if a.primary:
+            continue
+        try:
+            conn, _u = imap_connect(a)
+            with contextlib.suppress(Exception):
+                conn.logout()
+        except Exception as exc:                                # noqa: BLE001
+            warns.append(f"mailbox {a.label} sign-in failed ({type(exc).__name__})")
     if after < LOW_DISK_BYTES:
         warns.append(f"free disk {gb(after)} GB (under {gb(LOW_DISK_BYTES):.0f} GB after trimming {trimmed['files']} files)")
     if deals < LOW_QUEUE:
@@ -1337,7 +1618,11 @@ def daily_numbers(st: dict[str, Any], now: datetime, sent: SentIndex | None = No
     bounces = sum(1 for ev in st.get("bounce_events") or [] if _today(ev.get("ts"), now))
     replies = [ev for ev in st.get("reply_events") or [] if _today(ev.get("ts"), now)]
     sent = sent or SentIndex()
-    return {"partner_sends": partner_sends, "deal_sends": len(today) - partner_sends, "bounces": bounces,
+    boxes = {}
+    for a in load_accounts():
+        boxes[a.label] = {"sends": sum(1 for r in today if rec_account(r) == a.id), "cap": account_cap(a, st, now),
+                          "day": account_day(st, a, now), "paused": (pause_active(st, now, a.id) or {}).get("why")}
+    return {"mailboxes": boxes, "partner_sends": partner_sends, "deal_sends": len(today) - partner_sends, "bounces": bounces,
             "replies": len(replies), "partner_replies": sum(1 for ev in replies if ev.get("track") == "partner"),
             "deal_queue": queue_status(load_queue(), st, sent, now), "partner_queue": queue_status(load_partner_queue(), st, sent, now),
             "free_gb": gb(free_bytes()), "paused": (pause_active(st, now) or {}).get("why")}
@@ -1351,6 +1636,9 @@ def digest_text(n: dict[str, Any], now: datetime) -> tuple[str, str]:
             f"Replies found:      {n['replies']} ({n['partner_replies']} from partners)\n"
             f"Queue remaining:    {n['deal_queue']} deals, {n['partner_queue']} partners\nFree disk:          {n['free_gb']} GB\n"
             f"Status:             {('PAUSED: ' + n['paused']) if n['paused'] else 'running'}\n")
+    if len(n.get("mailboxes") or {}) > 1:
+        body += "\nMailboxes (sends today / 24-hour cap):\n" + "".join(
+            f"  {label:<34} {b['sends']}/{b['cap']}" + (f"  PAUSED: {b['paused']}" if b["paused"] else "") + "\n" for label, b in n["mailboxes"].items())
     if n["deal_queue"] < LOW_QUEUE or n["partner_queue"] < LOW_QUEUE:
         body += f"\nA queue is under {LOW_QUEUE} unsent items: time to run Claude #2 to refill.\n"
     return subject, body
@@ -1461,6 +1749,34 @@ def cmd_watchdog(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_test_mailboxes(args: argparse.Namespace) -> int:
+    """Sign in to every configured mailbox (IMAP read-only + SMTP login, no mail sent) and say which work. Never prints a password."""
+    rc = 0
+    for a in load_accounts():
+        row = {"mailbox": a.user, "id": a.id}
+        try:
+            conn, _u = imap_connect(a)
+            typ, _ = conn.select("INBOX", readonly=True)
+            row["imap"] = "ok" if typ == "OK" else f"select {typ}"
+            with contextlib.suppress(Exception):
+                conn.logout()
+        except Exception as exc:                                # noqa: BLE001
+            row["imap"] = f"FAILED {type(exc).__name__}: {mail.explain(exc, a.user)[:120]}"
+            rc = 1
+        if getattr(args, "imap_only", False):
+            print(json.dumps(row))
+            continue
+        try:
+            with smtplib.SMTP_SSL("smtp.gmail.com", 465, context=mail.ssl_context(), timeout=60) as smtp:
+                smtp.login(a.user, a.password)
+            row["smtp"] = "ok"
+        except Exception as exc:                                # noqa: BLE001
+            row["smtp"] = f"FAILED {type(exc).__name__}: {mail.explain(exc, a.user)[:120]}"
+            rc = 1
+        print(json.dumps(row))
+    return rc
+
+
 def cmd_status(_args: argparse.Namespace) -> int:
     st = load_state()
     now = now_et()
@@ -1470,6 +1786,9 @@ def cmd_status(_args: argparse.Namespace) -> int:
                       "next_send_after": st.get("next_send_after"), "last_poll": st["poll"].get("last_poll"),
                       "disk_ok": disk_ok(), "queue": len(load_queue()), "partner_queue": len(load_partner_queue()),
                       "partner_sent_24h": sent_in_last(st, now, track="partner"), "free_gb": gb(free_bytes()),
+                      "mailboxes": {a.label: {"id": a.id, "sent_24h": sent_in_last(st, now, account=a.id), "cap": account_cap(a, st, now),
+                                              "day": account_day(st, a, now), "paused": (pause_active(st, now, a.id) or {}).get("why")}
+                                    for a in load_accounts()},
                       "last_health": st.get("health") or None}, indent=1))
     return 0
 
@@ -1477,6 +1796,8 @@ def cmd_status(_args: argparse.Namespace) -> int:
 def cmd_resume(_args: argparse.Namespace) -> int:
     st = load_state()
     st["paused"] = None
+    for state in (st.get("accounts") or {}).values():
+        state["paused"] = None
     st["bounce_events"] = []
     save_state(st)
     print("pause cleared (the bounced addresses stay off the list; the bounce count starts again)")
@@ -1530,9 +1851,21 @@ def one_cycle(start_at: datetime | None) -> dict[str, Any]:
     if p and st.get("notified_pause") != p.get("set"):
         with contextlib.suppress(Exception):
             mail_self("[NATIONAL-PAUSED] national autopilot paused", f"Paused: {p.get('why')}.\nUntil: {p.get('until') or 'you run --resume'}.\n"
-                      "No cold e-mail goes out until then; replies and bounces are still read.")
+                      "No cold e-mail goes out from this mailbox until then; replies and bounces are still read.")
         st["notified_pause"] = p.get("set")
         save_state(st)
+    for acct in load_accounts():                                # a pool mailbox's pause: ONE [AUTOPILOT-WARN], the others keep going
+        if acct.primary:
+            continue
+        pp = pause_active(st, now, acct.id)
+        state = acct_state(st, acct.id)
+        if pp and state.get("notified_pause") != pp.get("set"):
+            with contextlib.suppress(Exception):
+                mail_self(f"{WARN_TAG} mailbox {acct.label} paused: {pp.get('why')}"[:150],
+                          f"Mailbox {acct.user} is paused: {pp.get('why')}.\nUntil: {pp.get('until') or 'you run --resume'}.\n"
+                          "Every other mailbox keeps sending; replies and bounces in this one are still read.")
+            state["notified_pause"] = pp.get("set")
+            save_state(st)
     return out
 
 
@@ -1590,10 +1923,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--health-check", action="store_true", help="disk + queue watchdog now (the daemon runs it at 8:00 AM ET); trims "
                                                                 "scratch files only when under 3 GB free")
     ap.add_argument("--daily-digest", action="store_true", help="mail the [AUTOPILOT-DAILY] digest now (the daemon does at 6:35 PM ET)")
+    ap.add_argument("--test-mailboxes", action="store_true", help="sign in to every configured mailbox (IMAP + SMTP login, nothing sent)")
+    ap.add_argument("--imap-only", action="store_true", help="with --test-mailboxes: only the read-only IMAP login, no SMTP login")
     ap.add_argument("--no-mail", action="store_true", help="with --health-check / --daily-digest: print, do not e-mail")
     args = ap.parse_args(argv)
     if args.hold or args.release:
         return cmd_hold(args)
+    if args.test_mailboxes:
+        return cmd_test_mailboxes(args)
     if args.health_check or args.daily_digest:
         return cmd_watchdog(args)
     if args.build_queue:
