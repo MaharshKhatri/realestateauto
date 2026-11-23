@@ -1582,3 +1582,25 @@ def test_a_hold_survives_claude_2_rewriting_the_partner_file_as_a_plain_list(na)
     na.atomic_write_json(na.PARTNER_QUEUE_PATH, [partner_item(i) for i in range(4)] + [partner_item(9)])      # rewritten as a bare list
     assert [i["id"] for i in na.load_partner_queue() if i["held"]] == ["P1", "P3"]
     assert na.live_count(na.load_partner_queue(), na.Context.build(na.load_state(), na.SentIndex(), check_dns=False), SAT) == 3
+
+
+def test_an_operator_hold_keeps_one_mailbox_off_cold_sends_and_survives_resume(na, monkeypatch, capsys):
+    make_pool(na, monkeypatch, 2)
+    write_deals(na, 40)
+    assert na.main(["--hold-mailbox", "primary", "--reason", "warm replies only"]) == 0
+    st = na.load_state()
+    p = na.pause_active(st, SAT, "primary")
+    assert p["until"] is None and "held by the operator: warm replies only" in p["why"]
+    assert na.pause_active(st, SAT, "pool1") is None and na.pause_active(st, SAT, "pool2") is None
+    run_pool_day(na, ticks=200)
+    boxes = {b for b, _ in na.sent_by}
+    assert boxes == {"pool1", "pool2"}                                                   # nothing cold from the primary
+    assert na.main(["--resume"]) == 0                                                     # --resume clears brakes, never an operator hold
+    assert na.pause_active(na.load_state(), SAT, "primary") is not None
+    capsys.readouterr()
+    assert na.main(["--hold-mailbox", "nobody@x.example.com"]) == 2
+    assert na.main(["--release-mailbox", "operator@example.com"]) == 0                    # by address too
+    assert na.pause_active(na.load_state(), SAT, "primary") is None and na.held_mailboxes() == {}
+    n = len(na.sent_by)
+    run_pool_day(na, start=SAT + timedelta(days=1), ticks=100)
+    assert "primary" in {b for b, _ in na.sent_by[n:]}                                    # released: it sends again

@@ -76,6 +76,7 @@ STATE_PATH = DROPS / "national_send_state.json"
 LOG_PATH = DROPS / "chat3_send_log.json"
 WAVE_DOC = DROPS / "SEND_WAVE4_AUDITED.md"
 DNC_PATH = DROPS / "do_not_contact.json"
+MAILBOX_HOLDS_PATH = DROPS / "mailbox_holds.json"                   # {"primary": "reason"}: a mailbox held off cold sends by the operator
 LOCK_PATH = DROPS / ".national_autopilot.lock"
 PARTNER_QUEUE_PATH = DROPS / "partner_outreach_queue.json"         # Track 1: co-principal partner outreach
 LOGS_DIR = Path(os.environ.get("NATIONAL_AUTOPILOT_LOGS") or ROOT / "logs")
@@ -844,7 +845,17 @@ def _pause_put(st: dict[str, Any], account: str, value: dict[str, Any] | None) -
         acct_state(st, account)["paused"] = value
 
 
+def held_mailboxes() -> dict[str, str]:
+    """Mailboxes the OPERATOR keeps off cold sends (`--hold-mailbox`). A separate file, so no state write can lose it, and `--resume` (which only
+    clears a brake) never releases it: only `--release-mailbox` does."""
+    raw = read_json(MAILBOX_HOLDS_PATH, {})
+    return {str(k): str(v) for k, v in raw.items()} if isinstance(raw, dict) else {}
+
+
 def pause_active(st: dict[str, Any], now: datetime, account: str = "primary") -> dict[str, Any] | None:
+    hold = held_mailboxes().get(account)
+    if hold is not None:
+        return {"until": None, "why": f"held by the operator: {hold}"[:140], "set": "operator-hold"}
     p = _pause_get(st, account)
     if not p:
         return None
@@ -1819,6 +1830,22 @@ def cmd_status(_args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_hold_mailbox(args: argparse.Namespace) -> int:
+    holds = held_mailboxes()
+    wanted = (args.hold_mailbox or args.release_mailbox or "").strip().lower()
+    acct = next((a for a in load_accounts() if wanted in (a.id, a.user.lower(), a.label.lower())), None)
+    if acct is None:
+        print(f"no such mailbox: {wanted!r} (known: {', '.join(a.id for a in load_accounts())})")
+        return 2
+    if args.hold_mailbox:
+        holds[acct.id] = args.reason or "operator hold"
+    else:
+        holds.pop(acct.id, None)
+    atomic_write_json(MAILBOX_HOLDS_PATH, holds)
+    print(f"mailbox holds: {holds or 'none'}")
+    return 0
+
+
 def cmd_resume(_args: argparse.Namespace) -> int:
     st = load_state()
     st["paused"] = None
@@ -1951,10 +1978,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--daily-digest", action="store_true", help="mail the [AUTOPILOT-DAILY] digest now (the daemon does at 6:35 PM ET)")
     ap.add_argument("--test-mailboxes", action="store_true", help="sign in to every configured mailbox (IMAP + SMTP login, nothing sent)")
     ap.add_argument("--imap-only", action="store_true", help="with --test-mailboxes: only the read-only IMAP login, no SMTP login")
+    ap.add_argument("--hold-mailbox", metavar="ID", help="keep a mailbox (primary, pool1 ... or its address) off cold sends until --release-mailbox")
+    ap.add_argument("--release-mailbox", metavar="ID", help="let a held mailbox send cold e-mail again")
+    ap.add_argument("--reason", help="with --hold-mailbox: why (shown in the pause alert and the status)")
     ap.add_argument("--no-mail", action="store_true", help="with --health-check / --daily-digest: print, do not e-mail")
     args = ap.parse_args(argv)
     if args.hold or args.release:
         return cmd_hold(args)
+    if args.hold_mailbox or args.release_mailbox:
+        return cmd_hold_mailbox(args)
     if args.test_mailboxes:
         return cmd_test_mailboxes(args)
     if args.health_check or args.daily_digest:
