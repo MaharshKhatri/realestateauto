@@ -53,6 +53,7 @@ import random
 import re
 import shutil
 import smtplib
+import ssl
 import sys
 import time
 from dataclasses import dataclass, field
@@ -116,6 +117,10 @@ POOL_CAP_AFTER = 20                     # day 11 and on
 POOL_EARLY_BRAKE = 2                    # a brand-new mailbox pauses on 2 hard bounces in 24 h (the primary: EARLY_BRAKE 3)
 POOL_MIN_SENDS_FOR_RATE = 10            # ... and applies the 4% rule after 10 sends (the primary: 20)
 GLOBAL_GAP_SECONDS = (60, 150)          # with several mailboxes: at least this long between ANY two sends (each mailbox keeps 8-12 min)
+RETRY_WAITS = (3, 10)                   # seconds between tries of a transient network failure (DNS, timeout, dropped IMAP line); tests set ()
+POLL_WARN_AFTER = 3                     # consecutive failed polls of one mailbox before one [AUTOPILOT-WARN] (5-minute polls: ~15 minutes)
+SENT_WARN_AFTER_MINUTES = 15            # ... and how long a mailbox's Sent must stay unreadable before one
+POLL_GIVE_UP = 3                        # a message that fails for a NON-network reason this many polls running is skipped, loudly
 SENT_CACHE_SECONDS = 60                 # a mailbox's Sent index is re-read at most this often (tests set 0)
 IN_CENTRAL_CITIES = {"gary", "hammond", "east chicago", "crown point", "merrillville", "evansville", "valparaiso", "portage",
                      "michigan city", "la porte", "laporte", "munster", "highland", "dyer", "schererville", "griffith", "lake station",
@@ -668,6 +673,22 @@ def send_smtp(msg: Any, account: Account | None = None) -> None:
         smtp.send_message(msg)
 
 
+def is_transient(exc: BaseException) -> bool:
+    """A network hiccup, not a logic error: DNS failure, timeout, dropped / desynced IMAP line, TLS reset."""
+    return isinstance(exc, (OSError, EOFError, imaplib.IMAP4.abort, ssl.SSLError)) or type(exc).__name__ in ("NoResolverConfiguration", "LifetimeTimeout")
+
+
+def with_retry(fn: Callable[[], Any]) -> Any:
+    """Run `fn`, trying again after each of RETRY_WAITS on a transient network failure (a new connection each time)."""
+    for n in range(len(RETRY_WAITS) + 1):
+        try:
+            return fn()
+        except Exception as exc:                                # noqa: BLE001
+            if not is_transient(exc) or n == len(RETRY_WAITS):
+                raise
+            time.sleep(RETRY_WAITS[n])
+
+
 # -- the per-item guards ----------------------------------------------------------------------------------------------------------
 _PRICE = re.compile(r"\$\s?\d|\b\d{1,3},\d{3}\b|\b\d{2,3}\s?[kK]\b|\bper (?:month|sq)", re.I)
 _TERMS = re.compile(r"\b(?:my offer|cash offer|offer of|assign\w*|earnest|deposit|closing costs?|purchase price|price of)\b", re.I)
@@ -827,7 +848,10 @@ def refusal(item: dict[str, Any], ctx: Context, now: datetime) -> tuple[str, str
     if now.astimezone(ET) < earliest_et(item, now):
         return "hold", f"{state or 'this state'} recipients wait until {earliest_et(item, now).strftime('%-I:%M %p')} ET"
     if ctx.check_dns:
-        dead = cold_guard.dead_domain(to)
+        try:
+            dead = cold_guard.dead_domain(to)
+        except Exception as exc:                                # noqa: BLE001 - no resolver / network down: try later, never crash the tick
+            return "hold", f"DNS lookup unavailable ({type(exc).__name__}); will retry"
         if dead:
             return "permanent", f"DNS: {dead}"
     return None
@@ -1040,13 +1064,19 @@ def merge_sent(indexes: Iterable[SentIndex]) -> SentIndex:
 
 def warn_account(st: dict[str, Any], account: Account, text: str, now: datetime) -> None:
     """One [AUTOPILOT-WARN] a day per mailbox and reason (sent through the primary: the one inbox the operator reads)."""
-    key = f"{now.astimezone(ET).strftime('%Y-%m-%d')}:{text[:40]}"
+    day = now.astimezone(ET).strftime("%Y-%m-%d")
     state = acct_state(st, account.id)
-    if state.get("warned") == key:
+    warned = state.get("warned")
+    warned = dict(warned) if isinstance(warned, dict) else {}
+    kind = re.sub(r"\(.*?\)|\d+", "", text)[:40]                # "unreadable for 3 polls (TimeoutError)" and "5 polls (gaierror)" are one problem
+    if warned.get(kind) == day:
         return
-    state["warned"] = key
-    with contextlib.suppress(Exception):
+    try:
         mail_self(f"{WARN_TAG} mailbox {account.label}: {text}"[:150], f"Mailbox {account.user}: {text}. The other mailboxes keep sending.")
+    except Exception:                                           # noqa: BLE001 - the network is down: the alert is tried again next time
+        return
+    warned[kind] = day
+    state["warned"] = warned
 
 
 def choose_mailbox(track: str | None, usable: list[Account], used: dict[str, int], caps: dict[str, int],
@@ -1112,8 +1142,13 @@ def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: d
             indexes[a.id] = sent_index_for(a, now)
         except Exception as exc:                                # noqa: BLE001 - fail closed per mailbox: no Gmail, no send from it
             errors[a.id] = type(exc).__name__
-            if not a.primary:
-                warn_account(st, a, f"could not read its Gmail ({type(exc).__name__}): check the app password and that IMAP is on", now)
+            astate = acct_state(st, a.id)
+            since = parse_iso(astate.get("sent_fail_since")) or now.astimezone(timezone.utc)
+            astate["sent_fail_since"] = utc_iso(since)
+            if not a.primary and (now.astimezone(timezone.utc) - since).total_seconds() >= SENT_WARN_AFTER_MINUTES * 60:
+                warn_account(st, a, f"could not read its Gmail for {SENT_WARN_AFTER_MINUTES}+ minutes ({type(exc).__name__}): check the app password and that IMAP is on", now)
+        else:
+            acct_state(st, a.id).pop("sent_fail_since", None)
     usable = [a for a in ready if a.id in indexes]
     if not usable:
         st["idle_check_after"] = utc_iso(now + timedelta(minutes=2))
@@ -1421,18 +1456,17 @@ def poll_inbox(st: dict[str, Any], book: dict[str, dict[str, Any]], now: datetim
             return counts
         heads = _fetch_headers(conn, [str(u).encode() for u in uids], "FROM TO SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES AUTO-SUBMITTED", uid=True)
         keys = {u: next((m for k, m in heads if k == str(u).encode()), None) for u in uids}
-        for uid in uids:
+        def handle(uid: int) -> None:
             hdr = keys.get(uid)
-            slot["last_uid"] = max(int(slot.get("last_uid") or 0), uid)
             if hdr is None:
-                continue
+                return
             counts["checked"] += 1
             _name, sender = email.utils.parseaddr(str(hdr.get("From") or ""))
             sender = sender.lower()
             subject = str(hdr.get("Subject") or "")
             mid = str(hdr.get("Message-ID") or "").strip()
             if not sender or sender in own_addresses or (mid and mid in st["replies_seen"]):
-                continue
+                return
             is_bounce = bool(_REAL_BOUNCE_SENDER.match(sender)) or bool(re.search(r"(?i)delivery status notification|undeliverable|mail delivery", subject))
             refs = f"{hdr.get('In-Reply-To') or ''} {hdr.get('References') or ''}"
             ours = any((r.get("message_id") or "") and (r.get("message_id") in refs) for r in st["sends"])
@@ -1440,7 +1474,7 @@ def poll_inbox(st: dict[str, Any], book: dict[str, dict[str, Any]], now: datetim
             street_hit = next((a for a, info in book.items()
                                if info.get("track") != "partner" and street_in(subject, normalize_street(info.get("street")))), None)
             if not (is_bounce or from_known or ours or street_hit):
-                continue
+                return
             typ, blob = conn.uid("fetch", str(uid), "(BODY.PEEK[]<0.60000>)")
             raw = b""
             for part in blob or []:
@@ -1458,13 +1492,13 @@ def poll_inbox(st: dict[str, Any], book: dict[str, dict[str, Any]], now: datetim
                     log(f"BOUNCE {kind} {who}")
                 if mid:
                     st["replies_seen"][mid] = utc_iso(now)
-                continue
+                return
             auto = _AUTO.search(subject) or str(hdr.get("Auto-Submitted") or "").lower().startswith("auto")
             if auto:
                 counts["auto"] += 1
                 if mid:
                     st["replies_seen"][mid] = utc_iso(now)
-                continue
+                return
             who = sender if from_known else (street_hit or sender)
             info = book.get(who) or book.get(sender) or {}
             street = info.get("street") or street_of_subject(subject)
@@ -1487,6 +1521,25 @@ def poll_inbox(st: dict[str, Any], book: dict[str, dict[str, Any]], now: datetim
             st["reply_events"] = (st.get("reply_events") or [])[-299:] + [{"ts": utc_iso(now), "track": "partner" if partner else "deal"}]
             if mid:
                 st["replies_seen"][mid] = utc_iso(now)
+
+        for uid in uids:
+            try:
+                handle(uid)
+            except Exception as exc:                            # noqa: BLE001
+                # the cursor has NOT moved past this message: the next poll reads it again (2026-11-23: a read timeout on a reply's body
+                # used to move the cursor first, so Sheila's second reply was never alerted)
+                fails = slot.get("fail") if isinstance(slot.get("fail"), dict) else {}
+                n = (fails.get("n", 0) + 1) if fails.get("uid") == uid else 1
+                slot["fail"] = {"uid": uid, "n": n}
+                if not is_transient(exc) and n >= POLL_GIVE_UP:
+                    log(f"GAVE UP on message uid {uid} after {n} polls ({type(exc).__name__}); moving on")
+                    counts["skipped"] = counts.get("skipped", 0) + 1
+                    slot["last_uid"] = max(int(slot.get("last_uid") or 0), uid)
+                    slot["fail"] = None
+                    continue
+                raise
+            slot["last_uid"] = max(int(slot.get("last_uid") or 0), uid)
+            slot["fail"] = None
         st["replies_seen"] = dict(list(st["replies_seen"].items())[-1000:])
     finally:
         with contextlib.suppress(Exception):
@@ -1520,14 +1573,17 @@ def tick_poll(now: datetime, st: dict[str, Any] | None = None, queue: list[dict[
     book = known_recipients(st, queue or [])
     total: dict[str, int] = {}
     for acct in load_accounts():
+        astate = acct_state(st, acct.id)
         try:
-            counts = poll_inbox(st, book, now, mail_self, **_kw(acct))
+            counts = with_retry(lambda acct=acct: poll_inbox(st, book, now, mail_self, **_kw(acct)))
         except Exception as exc:                                # noqa: BLE001 - one bad poll never stops the daemon
             log(f"poll failed ({acct.label}): {type(exc).__name__}: {mail.redact(str(exc))[:160]}")
             total["error"] = total.get("error", 0) + 1
-            if not acct.primary:
-                warn_account(st, acct, f"inbox could not be read ({type(exc).__name__})", now)
+            astate["poll_fail"] = int(astate.get("poll_fail") or 0) + 1
+            if not acct.primary and astate["poll_fail"] >= POLL_WARN_AFTER:        # a one-off blip is not an alert
+                warn_account(st, acct, f"inbox unreadable for {astate['poll_fail']} polls in a row ({type(exc).__name__})", now)
             continue
+        astate["poll_fail"] = 0
         for k, v in counts.items():
             total[k] = total.get(k, 0) + v
     save_state(st)

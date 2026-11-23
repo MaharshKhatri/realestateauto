@@ -62,6 +62,7 @@ def na(tmp_path, monkeypatch):
     finally:
         sys.path.remove(str(ROOT / "scripts"))
     mod.real_read_sent_index = mod.read_sent_index              # the fixture stubs it; one test exercises the real parser
+    mod.RETRY_WAITS = ()                                         # no real sleeping between retries in tests
     mod.SENT_CACHE_SECONDS = 0                                   # no Sent-index cache in tests
     mod.sent_mail = []                                           # what the fake SMTP "sent"
     monkeypatch.setattr(mod, "send_smtp", lambda msg: mod.sent_mail.append(msg))
@@ -1404,9 +1405,11 @@ def test_a_failing_pool_inbox_never_stops_the_primarys_poll(na, monkeypatch):
         return ok, "operator@example.com"
     monkeypatch.setattr(na, "imap_connect", connect)
     monkeypatch.setattr(na, "poll_due", lambda st, now: True)
-    out = na.tick_poll(SAT, na.load_state(), [])
-    assert out["error"] == 1 and na.load_state()["poll"]["last_uid"] == 1
-    assert any(m["Subject"].startswith("[AUTOPILOT-WARN] mailbox pool1") for m in na.sent_mail)
+    st = na.load_state()
+    for _ in range(na.POLL_WARN_AFTER):                                                  # a failing pool inbox warns only when it stays down
+        out = na.tick_poll(SAT, st, [])
+        assert out["error"] == 1 and st["poll"]["last_uid"] == 1
+    assert len([m for m in na.sent_mail if m["Subject"].startswith("[AUTOPILOT-WARN] mailbox pool1")]) == 1
 
 
 def test_the_digest_and_status_list_every_mailbox(na, monkeypatch, capsys):
@@ -1604,3 +1607,183 @@ def test_an_operator_hold_keeps_one_mailbox_off_cold_sends_and_survives_resume(n
     n = len(na.sent_by)
     run_pool_day(na, start=SAT + timedelta(days=1), ticks=100)
     assert "primary" in {b for b, _ in na.sent_by[n:]}                                    # released: it sends again
+
+
+# -- network hiccups: retries, a cursor that never skips a message, quiet alerts ------------------------------------------------------------
+class FlakyIMAP(FakeIMAP):
+    """Fails the BODY fetch of chosen uids (a read timeout, 2026-11-23) a set number of times."""
+    def __init__(self, messages, fail=None, exc=TimeoutError):
+        super().__init__(messages)
+        self.fail = dict(fail or {})
+        self.exc = exc
+
+    def uid(self, cmd, *args):
+        if cmd == "fetch" and "HEADER.FIELDS" not in args[1] and self.fail.get(int(args[0]), 0) > 0:
+            self.fail[int(args[0])] -= 1
+            raise self.exc("The read operation timed out")
+        return super().uid(cmd, *args)
+
+
+def test_a_timeout_while_reading_a_reply_never_moves_the_cursor_past_it(na, monkeypatch):
+    box = FlakyIMAP({1: raw("old@x.example.com", "old", "old", "<old@x>")}, fail={3: 1})
+    monkeypatch.setattr(na, "imap_connect", lambda account=None: (box, "operator@example.com"))
+    st = na.load_state()
+    book = {"sheila@brokerage.example.com": {"street": "5368 W Hanna Ave", "subject": "5368 W Hanna Ave", "ts": "", "track": "deal"}}
+    na.poll_inbox(st, book, SAT, lambda s, b: None)                                           # cursor = 1
+    box.messages[2] = raw("Sheila <sheila@brokerage.example.com>", "Fw: 5368 W Hanna Ave", "First reply", "<s1@x>")
+    box.messages[3] = raw("Sheila <sheila@brokerage.example.com>", "Re: Fw: 5368 W Hanna Ave", "Second reply: call me", "<s2@x>")
+    box.messages[4] = raw("news@spam.example.com", "sale", "buy now", "<n1@x>")
+    seen = []
+    with pytest.raises(TimeoutError):
+        na.poll_inbox(st, book, SAT, lambda s, b: seen.append(b))
+    assert st["poll"]["last_uid"] == 2 and len(seen) == 1                                     # uid 3 NOT passed: it will be read again
+    counts = na.poll_inbox(st, book, SAT, lambda s, b: seen.append(b))                        # the next poll
+    assert counts["replies"] == 1 and len(seen) == 2 and "Second reply" in seen[1] and st["poll"]["last_uid"] == 4
+    assert na.poll_inbox(st, book, SAT, lambda s, b: seen.append(b))["replies"] == 0          # and never twice
+
+
+def test_a_failed_alert_mail_leaves_the_reply_to_be_alerted_again(na, monkeypatch):
+    box = FakeIMAP({1: raw("old@x.example.com", "old", "old", "<old@x>")})
+    monkeypatch.setattr(na, "imap_connect", lambda account=None: (box, "operator@example.com"))
+    st = na.load_state()
+    book = {"a@brokerage.example.com": {"street": "900 Fir Ln", "subject": "900 Fir Ln", "ts": "", "track": "deal"}}
+    na.poll_inbox(st, book, SAT, lambda s, b: None)
+    box.messages[2] = raw("A <a@brokerage.example.com>", "Re: 900 Fir Ln", "Still available", "<a1@x>")
+
+    def down(s, b):
+        raise OSError("network down")
+    with pytest.raises(OSError):
+        na.poll_inbox(st, book, SAT, down)
+    assert st["poll"]["last_uid"] == 1 and "<a1@x>" not in st["replies_seen"]
+    got = []
+    assert na.poll_inbox(st, book, SAT, lambda s, b: got.append(s))["replies"] == 1 and got == ["[DEAL-REPLY] 900 Fir Ln"]
+
+
+def test_a_message_that_breaks_the_reader_is_skipped_loudly_after_three_polls_but_a_network_failure_never_is(na, monkeypatch, capsys):
+    box = FakeIMAP({1: raw("old@x.example.com", "old", "old", "<old@x>")})
+    monkeypatch.setattr(na, "imap_connect", lambda account=None: (box, "operator@example.com"))
+    st = na.load_state()
+    book = {"a@brokerage.example.com": {"street": "900 Fir Ln", "subject": "900 Fir Ln", "ts": "", "track": "deal"}}
+    na.poll_inbox(st, book, SAT, lambda s, b: None)
+    box.messages[2] = raw("A <a@brokerage.example.com>", "Re: 900 Fir Ln", "x", "<a1@x>")
+
+    def broken(s, b):
+        raise ValueError("unparseable")
+    for _ in range(2):
+        with pytest.raises(ValueError):
+            na.poll_inbox(st, book, SAT, broken)
+        assert st["poll"]["last_uid"] == 1
+    out = na.poll_inbox(st, book, SAT, broken)                                                 # the 3rd failure: skipped, loudly, no raise
+    assert out["skipped"] == 1 and st["poll"]["last_uid"] == 2 and "GAVE UP on message uid 2" in capsys.readouterr().out
+    # a transient failure is never counted toward giving up, however often it repeats
+    st2 = na.load_state()
+    box2 = FlakyIMAP({1: raw("old@x.example.com", "old", "old", "<old@x>")}, exc=TimeoutError)
+    monkeypatch.setattr(na, "imap_connect", lambda account=None: (box2, "operator@example.com"))
+    na.poll_inbox(st2, book, SAT, lambda s, b: None)
+    box2.messages[2] = raw("A <a@brokerage.example.com>", "Re: 900 Fir Ln", "x", "<z@x>")
+    box2.fail[2] = 20
+    for _ in range(8):
+        with pytest.raises(TimeoutError):
+            na.poll_inbox(st2, book, SAT, lambda s, b: None)
+    assert st2["poll"]["last_uid"] == 1
+
+
+def test_with_retry_tries_again_on_network_errors_only(na, monkeypatch):
+    monkeypatch.setattr(na, "RETRY_WAITS", (0, 0))
+    calls = {"n": 0}
+
+    def flaky():
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise __import__("socket").gaierror(8, "nodename nor servname provided")
+        return "ok"
+    assert na.with_retry(flaky) == "ok" and calls["n"] == 3
+    calls["n"] = 0
+
+    def always():
+        calls["n"] += 1
+        raise TimeoutError("read timed out")
+    with pytest.raises(TimeoutError):
+        na.with_retry(always)
+    assert calls["n"] == 3
+    calls["n"] = 0
+
+    def logic():
+        calls["n"] += 1
+        raise ValueError("bug")
+    with pytest.raises(ValueError):
+        na.with_retry(logic)
+    assert calls["n"] == 1
+    assert na.is_transient(__import__("imaplib").IMAP4.abort("x")) and na.is_transient(__import__("ssl").SSLError("x")) and not na.is_transient(KeyError("k"))
+
+
+def test_a_blip_is_not_an_alert_but_three_failed_polls_in_a_row_are_one(na, monkeypatch):
+    make_pool(na, monkeypatch, 1)
+    monkeypatch.setattr(na, "poll_due", lambda st, now: True)
+    state = {"fail": True}
+
+    def connect(account=None):
+        if account and not account.primary and state["fail"]:
+            raise __import__("socket").gaierror(8, "nodename nor servname provided")
+        return FakeIMAP({1: raw("old@x.example.com", "old", "old", "<old@x>")}), (account.user if account else "operator@example.com")
+    monkeypatch.setattr(na, "imap_connect", connect)
+    st = na.load_state()
+    for _ in range(2):
+        na.tick_poll(SAT, st, [])
+    assert not [m for m in na.sent_mail if "[AUTOPILOT-WARN]" in m["Subject"]]                 # 2 failures: only logged
+    na.tick_poll(SAT, st, [])
+    warns = [m for m in na.sent_mail if m["Subject"].startswith("[AUTOPILOT-WARN] mailbox pool1")]
+    assert len(warns) == 1 and "3 polls in a row" in warns[0]["Subject"]
+    for _ in range(3):
+        na.tick_poll(SAT, st, [])
+    assert len([m for m in na.sent_mail if m["Subject"].startswith("[AUTOPILOT-WARN] mailbox pool1")]) == 1      # one a day, not one per failure
+    state["fail"] = False
+    na.tick_poll(SAT, st, [])
+    assert na.acct_state(st, "pool1")["poll_fail"] == 0                                         # a good poll resets the count
+
+
+def test_an_alert_that_could_not_be_mailed_is_tried_again_not_forgotten(na, monkeypatch):
+    acct = na.Account("pool1", "p1@example.com", "pw")
+    st = na.load_state()
+    monkeypatch.setattr(na, "send_smtp", lambda msg, account=None: (_ for _ in ()).throw(OSError("network down")))
+    na.warn_account(st, acct, "inbox unreadable (TimeoutError)", SAT)
+    assert not na.acct_state(st, "pool1").get("warned")
+    monkeypatch.setattr(na, "send_smtp", lambda msg, account=None: na.sent_mail.append(msg))
+    na.warn_account(st, acct, "inbox unreadable (gaierror)", SAT)
+    na.warn_account(st, acct, "inbox unreadable (TimeoutError)", SAT)                           # the same problem, another exception name
+    assert len(na.sent_mail) == 1
+
+
+def test_an_unreadable_sent_folder_warns_only_after_fifteen_minutes(na, monkeypatch):
+    make_pool(na, monkeypatch, 1)
+    write_deals(na, 20)
+
+    def sent(days=45, now=None, account=None):
+        if account and account.id == "pool1":
+            raise TimeoutError("read timed out")
+        return na.SentIndex()
+    monkeypatch.setattr(na, "read_sent_index", sent)
+    rng = random.Random(1)
+    na.tick_send(SAT, rng=rng)
+    na.tick_send(SAT + timedelta(minutes=5), rng=rng)
+    assert not [m for m in na.sent_mail if "[AUTOPILOT-WARN]" in m["Subject"]]
+    na.tick_send(SAT + timedelta(minutes=16), rng=rng)
+    assert len([m for m in na.sent_mail if m["Subject"].startswith("[AUTOPILOT-WARN] mailbox pool1")]) == 1
+    monkeypatch.setattr(na, "read_sent_index", lambda days=45, now=None, account=None: na.SentIndex())
+    na.tick_send(SAT + timedelta(minutes=40), rng=rng)
+    assert "sent_fail_since" not in na.acct_state(na.load_state(), "pool1")
+
+
+def test_a_dns_resolver_failure_holds_the_item_instead_of_crashing_the_tick(na, monkeypatch):
+    write_deals(na, 3)
+
+    def no_resolver(addr):
+        raise type("NoResolverConfiguration", (Exception,), {})("no nameservers")
+    monkeypatch.setattr(na.cold_guard, "dead_domain", no_resolver)
+    out = na.tick_send(SAT, rng=random.Random(1))
+    assert out["action"] == "idle" and "DNS lookup unavailable" in out["why"] and na.sent_mail == []
+    monkeypatch.setattr(na.cold_guard, "dead_domain", lambda addr: None)
+    st = na.load_state()
+    st["idle_check_after"] = None
+    na.save_state(st)
+    assert na.tick_send(SAT + timedelta(minutes=1), rng=random.Random(1))["action"] == "sent"
