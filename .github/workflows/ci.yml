@@ -1,8 +1,10 @@
 name: CI
 
+# MANUAL ONLY since 2026-11-23: every push and pull request died in 2-3 seconds on GitHub billing ("recent account payments have failed or your
+# spending limit needs to be increased") and mailed a failure alert. The Mac runs the sender and the operator runs `pytest` locally before each push.
+# After GitHub billing is fixed, restore the triggers:  on: { push: , pull_request: }
 on:
-  push:
-  pull_request:
+  workflow_dispatch:
 
 jobs:
   test:

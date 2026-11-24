@@ -269,3 +269,10 @@ def test_the_kicker_workflow_has_no_schedule_so_it_stops_mailing_billing_failure
     for name in ("desk.yml", "night.yml"):                                                        # the others never had a cron of their own
         other = yaml.safe_load((ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8"))
         assert "schedule" not in (other.get("on") or other.get(True))
+
+
+def test_ci_is_manual_only_so_pushes_stop_mailing_billing_failures():
+    import yaml
+    wf = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
+    triggers = wf.get("on") or wf.get(True)
+    assert set(triggers) == {"workflow_dispatch"}
