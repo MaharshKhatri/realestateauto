@@ -279,7 +279,24 @@ def deal_gate(item: dict[str, Any], *, live: bool = True, require_verified: bool
         return Gate(False, "unverified_brokerage", why)
     state, why2 = stored_reo(item)
     if state == "reo":
+        if item.get("allow_reo_double_close") is True:          # an explicit, per-item operator decision: a high-spread REO we mean to double-close
+            return Gate(True, "ok", f"REO allowed by allow_reo_double_close ({why2[:60]}); brokerage domain and MX clear")
         return Gate(False, "reo", why2)
-    if state == "missing" and require_verified:
+    if state == "missing" and require_verified and item.get("allow_reo_double_close") is not True:
         return Gate(False, "unverified_reo", why2)
     return Gate(True, "ok", "brokerage domain and REO checks clear")
+
+
+def followup_gate(item: dict[str, Any], *, live: bool = True, timeout: float = NET_TIMEOUT) -> Gate:
+    """A bump to an address that already took our first e-mail without bouncing: role inbox and MX again, plus the evidence the item DOES carry
+    (a stale brokerage domain or REO still stops it). Missing evidence passes: the first e-mail was delivered."""
+    base = mx_gate(str(item.get("to") or ""), live=live, timeout=timeout)
+    if not base.ok:
+        return base
+    state, why = stored_brokerage(item)
+    if state == "stale":
+        return Gate(False, "stale_brokerage", why)
+    state, why = stored_reo(item)
+    if state == "reo" and item.get("allow_reo_double_close") is not True:
+        return Gate(False, "reo", why)
+    return Gate(True, "ok", "follow-up gate clear")

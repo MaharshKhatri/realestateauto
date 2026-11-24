@@ -111,6 +111,15 @@ PARTNER_RESERVE = 12                    # partner slots a day across all mailbox
 PARTNER_PER_ACCOUNT = 5                 # ... and never more than this many partner notes a day from any ONE mailbox
 POOL_MAX_SLOT = 10                      # POOL_SMTP_n_USER / POOL_SMTP_n_PASS in .env, n = 1..10, found dynamically; a half-filled pair is skipped
 POOL_RAMP = ((3, 5), (6, 10), (10, 15))  # (last day of the account's life, sends / 24 h): day 1-3 -> 5, 4-6 -> 10, 7-10 -> 15
+TOUCH2_ENABLED = True                   # the one-time in-thread bump of a deal e-mail nobody answered (tests turn it off)
+TOUCH2_AFTER_HOURS = 72                 # ... after 72 hours AND 3 weekdays (a Friday e-mail is bumped on Wednesday, not Monday)
+TOUCH2_MIN_WEEKDAYS = 3
+TOUCH2_MAX_AGE_DAYS = 14                # an e-mail older than this is stale, not "buried"
+TOUCH2_SHARE = 0.30                     # at most this share of the day's slots (and never twice in a row while fresh deals wait)
+INBOUND_CACHE_SECONDS = 300
+TOUCH2_TEXT = ("Hi {first}, just floating this back to the top in case it got buried. Is {address} still available? Happy to review any "
+               "interior photos or put an as-is offer together if the seller is motivated.")
+AD_LINE = re.compile(r"(?im)^[ \t]*A business solicitation from .*$\n?")
 GATE_REQUIRE_VERIFIED = True            # a deal with a custom-domain e-mail or listing nobody verified is refused (tests turn this off)
 PARTNER_FIRST_SLOTS = {n.strip() for n in (os.environ.get("POOL_PARTNER_FIRST") or "2").split(",") if n.strip()}   # pool slots that serve partner notes first
 OPTICS_WORDS = ("realestate", "realty")  # a mailbox whose address contains one of these carries the principal-not-agent line
@@ -420,6 +429,8 @@ WARM_WAVES = {"warm", "reply", "thread", "live", "followup"}
 def is_warm(rec: dict[str, Any]) -> bool:
     """A reply or a live negotiation, never a cold first touch: a "Re:" / "Fwd:" subject, a warm wave / kind tag, or a `warm` flag.
     Warm sends never use a cold slot against DAILY_CAP, so live deals can't starve cold outreach (and the reverse)."""
+    if str(rec.get("kind") or "") == "touch2":                  # an in-thread bump of an unanswered cold e-mail is still a cold send
+        return False
     subject = str(rec.get("subject") or "").lstrip().lower()
     return (subject.startswith(("re:", "fwd:", "fw:")) or str(rec.get("wave") or "").lower() in WARM_WAVES
             or str(rec.get("kind") or "").lower() in WARM_WAVES or bool(rec.get("warm")))
@@ -647,7 +658,7 @@ def sent_has_message_id(message_id: str, account: Account | None = None) -> bool
 
 # -- SMTP -----------------------------------------------------------------------------------------------------------------------
 def build_message(to: str, subject: str, body: str, *, cold: bool = True, in_reply_to: str | None = None,
-                  account: Account | None = None) -> tuple[Any, str]:
+                  account: Account | None = None, references: str | None = None) -> tuple[Any, str]:
     from email.message import EmailMessage
     user = account.user if account else mail.primary_credentials()[0]      # no Reply-To: every mailbox gets its own replies
     op = hc.operator()
@@ -662,6 +673,7 @@ def build_message(to: str, subject: str, body: str, *, cold: bool = True, in_rep
         msg["List-Unsubscribe"] = f"<mailto:{user}?subject=no%20more>"
     if in_reply_to:
         msg["In-Reply-To"] = in_reply_to
+        msg["References"] = references or in_reply_to
     msg.set_content(body)
     return msg, mid
 
@@ -1170,6 +1182,10 @@ def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: d
     track, item, refused = choose(queue, partner_queue, ctx, now, total_used=sum(used.values()), partner_used=sum(partner_used_by.values()),
                                   skipped=st["skipped"], total_cap=total_cap, partner_ceiling=PARTNER_PER_ACCOUNT * len(unpaused),
                                   partner_possible=partner_room)
+    if TOUCH2_ENABLED and (item is None or track == "deal") and touch2_turn(st, now, total_cap, fresh_waiting=item is not None):
+        bump = pick_touch2(st, queue, ctx, usable, now)
+        if bump is not None:
+            return send_item(bump[0], st, now, rng=rng, account=bump[1])
     if item is None:
         st["idle_check_after"] = utc_iso(now + timedelta(minutes=5))
         save_state(st)
@@ -1191,12 +1207,17 @@ def send_item(item: dict[str, Any], st: dict[str, Any], now: datetime, rng: rand
     start resolves against Gmail's Sent folder (`resolve_pending`), so an e-mail is never sent twice and never lost."""
     account = account or load_accounts()[0]
     key = item.get("id") or item["street_key"]
-    msg, mid = build_message(item["to"], item["subject"], with_principal_line(item["body"], account), **_kw(account))
+    body = with_principal_line(clean_footer(item["body"]), account)
+    msg, mid = build_message(item["to"], item["subject"], body, in_reply_to=item.get("in_reply_to"), **_kw(account))
     rec = {"timestamp": utc_iso(now), "to": item["to"], "subject": item["subject"], "street": item["street"],
            "state": item.get("state"), "item": key, "message_id": mid, "status": "sending",
            "track": "partner" if item.get("track") == "partner" else "deal", "account": account.id}
     if item.get("company"):
         rec["company"] = item["company"]
+    if item.get("kind"):
+        rec["kind"] = item["kind"]
+        rec["touch2_of"] = item.get("touch2_of")
+        rec["street_key"] = item.get("street_key")
     st["sends"].append(rec)
     st["idle_check_after"] = None
     save_state(st)                                             # intent on disk BEFORE the network call
@@ -1237,13 +1258,19 @@ def commit_sent(item: dict[str, Any], st: dict[str, Any], rec: dict[str, Any], n
     state.setdefault("first_send", now.astimezone(ET).strftime("%Y-%m-%d"))          # the pool warm-up ramp counts days from here
     multi = len(load_accounts()) > 1
     st["next_send_after"] = utc_iso(now + timedelta(seconds=(rng or random).uniform(*GLOBAL_GAP_SECONDS) if multi else gap))
+    if rec.get("kind") == "touch2":                             # this listing is never bumped again
+        st.setdefault("touch2_sent", {})[rec.get("street_key") or normalize_street(rec.get("street"))] = rec["timestamp"]
+        for orig in st["sends"]:
+            if orig.get("message_id") == rec.get("touch2_of"):
+                orig["touch2_sent_at"] = rec["timestamp"]
     save_state(st)                                              # 1. the state file, atomically, right after SMTP accepts
     raw = read_json(log_path, {}) or {}
     if not isinstance(raw, dict):
         raw = {}
     sends = list(raw.get("sends") or [])
     sends.append({"timestamp": rec["timestamp"], "sent_order": len(sends), "wave": "partner" if is_partner(rec) else "national",
-                  "to": rec["to"], "subject": rec["subject"], "status": "sent", "message_id": rec["message_id"], "account": acct_id})
+                  "to": rec["to"], "subject": rec["subject"], "status": "sent", "message_id": rec["message_id"], "account": acct_id,
+                  **({"kind": "touch2"} if rec.get("kind") == "touch2" else {})})
     raw["sends"] = sends
     atomic_write_json(log_path, raw)                            # 2. the operator's log, atomically, keys preserved
     log(f"SENT {item['street']} ({item.get('state')}) -> {item['to']} via {acct_id}")
@@ -1593,6 +1620,352 @@ def tick_poll(now: datetime, st: dict[str, Any] | None = None, queue: list[dict[
     return total
 
 
+# -- the INBOX as data (read-only) -------------------------------------------------------------------------------------------------
+_INBOUND_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+
+
+def inbound_messages(account: Account, now: datetime, days: int = 14) -> list[dict[str, Any]]:
+    """Headers only (BODY.PEEK, INBOX read-only) of the last `days` of one mailbox: sender, subject, time, Message-ID and a kind: "bounce",
+    "auto" (out of office) or "mail". Cached for INBOUND_CACHE_SECONDS. Raises when the mailbox can't be read (callers then do nothing)."""
+    hit = _INBOUND_CACHE.get(account.id)
+    if INBOUND_CACHE_SECONDS > 0 and hit and time.monotonic() - hit[0] < INBOUND_CACHE_SECONDS:
+        return hit[1]
+    conn, _user = imap_connect(account) if not account.primary else imap_connect()
+    out: list[dict[str, Any]] = []
+    try:
+        typ, _ = conn.select("INBOX", readonly=True)
+        if typ != "OK":
+            raise RuntimeError("could not open INBOX read-only")
+        since = (now - timedelta(days=days)).strftime("%d-%b-%Y")
+        typ, data = conn.search(None, "SINCE", since)
+        ids = (data[0].split() if typ == "OK" and data and data[0] else [])[-1500:]
+        for _uid, msg in _fetch_headers(conn, ids, "FROM SUBJECT DATE MESSAGE-ID AUTO-SUBMITTED"):
+            sender = email.utils.parseaddr(str(msg.get("From") or ""))[1].lower()
+            subject = str(msg.get("Subject") or "")
+            try:
+                when = email.utils.parsedate_to_datetime(str(msg.get("Date") or ""))
+                when = (when if when.tzinfo else when.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
+            except (TypeError, ValueError):
+                continue
+            bounce = bool(_REAL_BOUNCE_SENDER.match(sender)) or bool(re.search(r"(?i)delivery status notification|undeliverable|mail delivery", subject))
+            auto = bool(_AUTO.search(subject)) or str(msg.get("Auto-Submitted") or "").lower().startswith("auto")
+            out.append({"from": sender, "subject": subject, "ts": when, "mid": str(msg.get("Message-ID") or "").strip(),
+                        "kind": "bounce" if bounce else "auto" if auto else "mail"})
+    finally:
+        with contextlib.suppress(Exception):
+            conn.logout()
+    _INBOUND_CACHE[account.id] = (time.monotonic(), out)
+    return out
+
+
+# -- Touch 2: ONE in-thread bump of a deal e-mail nobody answered ---------------------------------------------------------------------
+def clean_footer(body: str) -> str:
+    """Drop the stock "A business solicitation from <name>." line (it reads as boilerplate); the postal address and the opt-out line stay."""
+    return re.sub(r"\n{3,}", "\n\n", AD_LINE.sub("", body))
+
+
+def weekdays_between(a: datetime, b: datetime) -> int:
+    d, end, n = a.astimezone(ET).date(), b.astimezone(ET).date(), 0
+    while d < end:
+        d += timedelta(days=1)
+        n += d.weekday() < 5
+    return n
+
+
+def touch2_due(st: dict[str, Any], now: datetime) -> list[dict[str, Any]]:
+    """This script's own sent DEAL e-mails that are 72+ hours and 3+ weekdays old (and under TOUCH2_MAX_AGE_DAYS) and were never bumped: oldest first.
+    A listing already bumped (`touch2_sent`, the send record's `touch2_sent_at`, or any Touch-2 record, even an unfinished "sending" one) never is again."""
+    done_streets = set((st.get("touch2_sent") or {}).keys())
+    done_ids = {r.get("touch2_of") for r in st["sends"] if r.get("kind") == "touch2"}
+    done_streets |= {r.get("street_key") or normalize_street(r.get("street")) for r in st["sends"] if r.get("kind") == "touch2"}
+    now_utc = now.astimezone(timezone.utc)
+    out = []
+    for r in st["sends"]:
+        if r.get("kind") == "touch2" or is_partner(r) or r.get("status") != "sent":
+            continue
+        ts = parse_iso(r.get("timestamp"))
+        if ts is None:
+            continue
+        age = now_utc - ts
+        if age < timedelta(hours=TOUCH2_AFTER_HOURS) or age > timedelta(days=TOUCH2_MAX_AGE_DAYS) or weekdays_between(ts, now) < TOUCH2_MIN_WEEKDAYS:
+            continue
+        if r.get("touch2_sent_at") or r.get("message_id") in done_ids or normalize_street(r.get("street")) in done_streets:
+            continue
+        out.append(r)
+    return sorted(out, key=lambda r: r["timestamp"])
+
+
+def touch2_item(rec: dict[str, Any], qitem: dict[str, Any] | None) -> dict[str, Any]:
+    """The bump as a queue-shaped item: "Re: <the original subject>", the original Message-ID as In-Reply-To / References, the original footer."""
+    qitem = qitem or {}
+    key = normalize_street(rec.get("street"))
+    subject = str(rec.get("subject") or rec.get("street") or "")
+    subject = subject if re.match(r"(?i)^\s*re:", subject) else f"Re: {subject}"
+    m = re.search(r"\n[ \t]*\n(Thanks,\n.*)$", str(qitem.get("body") or ""), re.S)
+    op = hc.operator()
+    tail = m.group(1) if m else f"Thanks,\n{op.get('first') or 'Maharsh'}\n\n{op.get('name')}, {op.get('postal')}\nIf you'd rather not hear from me, reply \"no more\"."
+    body = clean_footer(TOUCH2_TEXT.format(first=hc.first_name(qitem.get("agent_name")), address=rec.get("street")) + "\n\n" + tail)
+    return {"id": f"T2-{key}", "track": "deal", "kind": "touch2", "to": rec["to"], "subject": subject, "body": body, "street": rec.get("street"),
+            "street_key": key, "state": rec.get("state") or qitem.get("state"), "city": qitem.get("city"), "timezone": qitem.get("timezone"),
+            "in_reply_to": rec.get("message_id"), "touch2_of": rec.get("message_id")}
+
+
+def responded(rec: dict[str, Any], inbound: list[dict[str, Any]], own: set[str]) -> bool:
+    """Any message (reply, auto-reply or bounce) in the sending mailbox since the send, from that agent or naming that street."""
+    sent_at = parse_iso(rec.get("timestamp")) or datetime.min.replace(tzinfo=timezone.utc)
+    key = normalize_street(rec.get("street"))
+    to = str(rec.get("to") or "").lower()
+    return any(m["ts"] >= sent_at - timedelta(minutes=1) and m["from"] not in own and (m["from"] == to or street_in(m["subject"], key)) for m in inbound)
+
+
+def touch2_turn(st: dict[str, Any], now: datetime, total_cap: int, *, fresh_waiting: bool) -> bool:
+    """May the next free slot be a bump? Under TOUCH2_SHARE of the rolling day's slots, and never twice in a row while a fresh deal waits."""
+    used = sum(1 for r in all_sends(st) if r.get("kind") == "touch2" and r["_ts"] >= now.astimezone(timezone.utc) - timedelta(hours=24)
+               and (_is_sent_status(str(r.get("status") or "")) or str(r.get("status") or "").startswith("bounced")))
+    if used >= max(1, int(TOUCH2_SHARE * total_cap)):
+        return False
+    if fresh_waiting:
+        cold = [r for r in all_sends(st) if not is_warm(r) and (_is_sent_status(str(r.get("status") or "")) or str(r.get("status") or "").startswith("bounced"))]
+        if cold and cold[-1].get("kind") == "touch2":
+            return False
+    return True
+
+
+def pick_touch2(st: dict[str, Any], queue: list[dict[str, Any]], ctx: Context, usable: list[Account], now: datetime
+                ) -> tuple[dict[str, Any], Account] | None:
+    """The first due bump that passes every check: its own mailbox is ready, nobody answered (its inbox is read: unreadable = no bump), the
+    address isn't stopped or bounced, nobody already followed up in Sent, the follow-up gate (MX, no stale domain, no REO) and the copy rules."""
+    due = touch2_due(st, now)
+    if not due:
+        return None
+    by_id = {a.id: a for a in usable}
+    own = {a.user.lower() for a in load_accounts()}
+    logged = st.setdefault("touch2_skips", {})
+    for rec in due[:25]:
+        acct = by_id.get(rec_account(rec))
+        to = str(rec["to"]).lower()
+        key = normalize_street(rec.get("street"))
+        if acct is None or to in ctx.dnc or to in ctx.bounced:
+            continue
+        qitem = next((i for i in queue if i.get("street_key") == key or i.get("to") == to), None)
+        if qitem and qitem.get("held"):
+            continue
+        if any(s.startswith("re ") and street_in(s, key) for s in ctx.sent.subjects):
+            continue                                            # a follow-up (ours or the operator's) is already in Sent
+        try:
+            inbound = inbound_messages(acct, now)
+        except Exception as exc:                                # noqa: BLE001 - can't tell whether they answered: no bump
+            if logged.get("inbox") != utc_iso(now)[:13]:
+                logged["inbox"] = utc_iso(now)[:13]
+                log(f"touch 2 waits: {acct.label} inbox unreadable ({type(exc).__name__})")
+            continue
+        if responded(rec, inbound, own):
+            continue
+        gate = pg.followup_gate(qitem or {"to": to}, live=True)
+        if not gate.ok:
+            if not gate.hold and logged.get(key) != gate.reason:
+                logged[key] = gate.reason
+                log(f"SKIP touch 2 for {rec.get('street')}: {gate.text()}")
+            continue
+        item = touch2_item(rec, qitem)
+        problems = copy_problems(item["body"])
+        if problems:
+            log(f"SKIP touch 2 for {rec.get('street')}: copy: {'; '.join(problems[:2])}")
+            continue
+        if now.astimezone(ET) < earliest_et({**(qitem or {}), "state": item["state"], "city": item["city"], "timezone": item["timezone"]}, now):
+            continue
+        return item, acct
+    return None
+
+
+# -- the pipeline board (read-only) ---------------------------------------------------------------------------------------------------
+CRM_PATH = DROPS / "pipeline_crm.md"
+WARM_DAYS = 14                         # a thread whose last touch is older than this is cold, not "active"
+
+
+def first_address(text: str | None) -> str:
+    m = _EMAIL.search(text or "")
+    return m.group(0).lower() if m else ""
+
+
+def crm_snapshot(st: dict[str, Any], now: datetime, inbound: dict[str, Any], queue: list[dict[str, Any]], partners: list[dict[str, Any]],
+                 log_path: Path = LOG_PATH) -> dict[str, Any]:
+    """Everything the board shows, from the state, the operator's send log and each mailbox's INBOX headers (`inbound`: mailbox id -> list of
+    `inbound_messages`, or an error string). Pure: reads nothing itself, writes nothing."""
+    now_utc = now.astimezone(timezone.utc)
+    accounts = load_accounts()
+    own = {a.user.lower() for a in accounts}
+    dnc = {e.lower() for e in (st.get("do_not_contact") or [])} | load_dnc()
+    # every touch of ours: this script's sends and the operator's own log (warm replies typed in Gmail included)
+    touches: list[dict[str, Any]] = []
+    for r in all_sends(st, log_path):
+        status = str(r.get("status") or "")
+        if not (_is_sent_status(status) or status.startswith("bounced")):
+            continue
+        addr = first_address(r.get("to"))
+        subj = str(r.get("subject") or "")
+        touches.append({"addr": addr, "ts": r["_ts"], "subject": subj, "street": r.get("street") or street_of_subject(subj),
+                        "partner": is_partner(r), "account": rec_account(r), "bounced": status.startswith("bounced"), "kind": r.get("kind") or ""})
+    q_by_addr = {i["to"]: i for i in list(queue) + list(partners)}
+    threads: dict[tuple[str, str], dict[str, Any]] = {}
+    street_keys: dict[str, tuple[str, str]] = {}
+    for t in touches:
+        if not t["addr"]:
+            continue
+        key = ("partner", t["addr"]) if t["partner"] else ("deal", normalize_street(t["street"]))
+        th = threads.setdefault(key, {"kind": key[0], "label": t["street"], "addr": t["addr"], "account": t["account"], "last_out": t["ts"], "last_in": None,
+                                      "replies": 0, "bounced": False, "opted_out": t["addr"] in dnc})
+        th["last_out"] = max(th["last_out"], t["ts"])
+        th["bounced"] = th["bounced"] or t["bounced"]
+        if key[0] == "deal":
+            street_keys[key[1]] = key
+    by_addr = {th["addr"]: k for k, th in threads.items()}
+    for acct_id, msgs in inbound.items():
+        if isinstance(msgs, str):
+            continue
+        for m in msgs:
+            if m["from"] in own or m["kind"] != "mail":
+                continue
+            key = by_addr.get(m["from"]) or next((k for sk, k in street_keys.items() if street_in(m["subject"], sk)), None)
+            if key is None:
+                continue
+            th = threads[key]
+            th["replies"] += 1
+            if th["last_in"] is None or m["ts"] > th["last_in"]:
+                th["last_in"], th["last_from"], th["last_subject"] = m["ts"], m["from"], m["subject"]
+            th["opted_out"] = th["opted_out"] or m["from"] in dnc
+    for tt in touches:                                          # the operator's own warm replies (typed in Gmail) are touches on the thread too
+        if tt["addr"]:
+            k = by_addr.get(tt["addr"]) or next((k for sk, k in street_keys.items() if street_in(tt["subject"], sk)), None)
+            if k:
+                threads[k]["last_out"] = max(threads[k]["last_out"], tt["ts"])
+    warm = []
+    for th in threads.values():
+        last = max(x for x in (th["last_out"], th["last_in"]) if x)
+        th["hours_since_touch"] = round((now_utc - last).total_seconds() / 3600, 1)
+        th["ball"] = "you" if th["last_in"] and th["last_in"] > th["last_out"] else "them"
+        if th["replies"] and not th["bounced"] and not th["opted_out"] and th["hours_since_touch"] <= WARM_DAYS * 24:
+            warm.append(th)
+    sellers = sorted((t for t in warm if t["kind"] == "deal"), key=lambda t: (t["ball"] != "you", -t["hours_since_touch"]))
+    buyers: dict[str, list[dict[str, Any]]] = {}
+    for th in warm:
+        if th["kind"] == "partner":
+            qi = q_by_addr.get(th["addr"]) or {}
+            buyers.setdefault(str(qi.get("market") or qi.get("state") or "unknown hub"), []).append(th)
+    # Touch 2: due now (and unanswered), and still waiting
+    inbound_ok = {k: v for k, v in inbound.items() if not isinstance(v, str)}
+    due = touch2_due(st, now)
+    eligible = [r for r in due if not responded(r, inbound_ok.get(rec_account(r), []), own) and rec_account(r) in inbound_ok]
+    waiting = []
+    for r in st["sends"]:
+        if r.get("kind") == "touch2" or is_partner(r) or r.get("status") != "sent" or r.get("touch2_sent_at") or r in due:
+            continue
+        ts = parse_iso(r.get("timestamp"))
+        if ts is None or now_utc - ts > timedelta(days=TOUCH2_MAX_AGE_DAYS) or normalize_street(r.get("street")) in (st.get("touch2_sent") or {}):
+            continue
+        eta = ts + timedelta(hours=TOUCH2_AFTER_HOURS)
+        while weekdays_between(ts, eta) < TOUCH2_MIN_WEEKDAYS:
+            eta += timedelta(days=1)
+        waiting.append({"street": r.get("street"), "eta": eta})
+    # mailboxes
+    boxes = []
+    for a in accounts:
+        used, cap = sent_in_last(st, now, account=a.id), account_cap(a, st, now)
+        p = pause_active(st, now, a.id)
+        events = [e for e in st.get("bounce_events") or [] if rec_account(e) == a.id]
+        week = len(own_sends(st, now, 168, a.id))
+        hard7 = hard_bounces_in(st, now, 168, a.id)
+        recs = sorted([r for r in all_sends(st) if rec_account(r) == a.id and not is_warm(r) and r["_ts"] >= now_utc - timedelta(hours=24)
+                       and (_is_sent_status(str(r.get("status") or "")) or str(r.get("status") or "").startswith("bounced"))], key=lambda r: r["_ts"])
+        nxt = (recs[len(recs) - cap]["_ts"] + timedelta(hours=24)) if len(recs) >= cap else None
+        early = POOL_EARLY_BRAKE if not a.primary else EARLY_BRAKE
+        boxes.append({"label": a.label, "primary": a.primary, "cap": cap, "used": used, "open": max(0, cap - used), "day": account_day(st, a, now),
+                      "paused": (p or {}).get("why"), "hard24": hard_bounces_in(st, now, 24, a.id), "hard7": hard7,
+                      "soft7": sum(1 for e in events if e.get("kind") == "soft"), "sends7": week, "next_open": nxt, "early": early,
+                      "inbox_error": inbound.get(a.id) if isinstance(inbound.get(a.id), str) else None})
+    ctx = Context.build(st, SentIndex(), log_path=log_path, check_dns=False)
+    supply = {"deals": live_count(queue, ctx, now), "partners": live_count(partners, ctx, now)}
+    return {"now": now, "sellers": sellers, "buyers": buyers, "touch2_eligible": eligible, "touch2_waiting": sorted(waiting, key=lambda w: w["eta"]),
+            "boxes": boxes, "supply": supply}
+
+
+def crm_actions(snap: dict[str, Any]) -> list[str]:
+    """The five-line top-priority list (the daily digest's first lines and the board's header)."""
+    sellers, buyers, boxes = snap["sellers"], snap["buyers"], snap["boxes"]
+    lines = []
+    owed = [t for t in sellers if t["ball"] == "you"]
+    lines.append(f"1. Reply to {len(owed)} warm seller thread(s) waiting on YOU; longest {owed[0]['label']} ({owed[0]['hours_since_touch']:.0f} h)." if owed
+                 else f"1. No seller thread is waiting on you ({len(sellers)} warm).")
+    bowed = [(hub, t) for hub, ts in buyers.items() for t in ts if t["ball"] == "you"]
+    lines.append(f"2. {len(bowed)} warm buyer(s) waiting on you ({', '.join(sorted({h for h, _ in bowed}))})." if bowed
+                 else f"2. No buyer is waiting on you ({sum(len(v) for v in buyers.values())} warm across {len(buyers)} hub(s)).")
+    n2, w2 = len(snap["touch2_eligible"]), snap["touch2_waiting"]
+    lines.append(f"3. Touch 2: {n2} unanswered deal e-mail(s) due for the one-time bump" + (f"; next {w2[0]['street']} on {w2[0]['eta'].astimezone(ET).strftime('%a %-I %p')}." if w2 else "."))
+    bad = [b for b in boxes if b["paused"] or b["hard24"] >= b["early"] - 1 or b["inbox_error"]]
+    lines.append("4. Mailbox watch: " + "; ".join(f"{b['label']} {('PAUSED: ' + b['paused'][:50]) if b['paused'] else ('inbox unreadable' if b['inbox_error'] else str(b['hard24']) + ' hard bounce(s) in 24 h, one from the brake')}"
+                                                   for b in bad) + "." if bad else f"4. All {len(boxes)} mailboxes unpaused and clear of the brake ({sum(b['open'] for b in boxes)} slots open).")
+    sup = snap["supply"]
+    lines.append(f"5. Supply: {sup['deals']} deals and {sup['partners']} partners can still go" + (" (refill the queue)." if min(sup.values()) < LOW_QUEUE else "."))
+    return lines
+
+
+def crm_markdown(snap: dict[str, Any]) -> str:
+    now = snap["now"].astimezone(ET)
+    out = [f"# Pipeline board, {now.strftime('%A %b %-d, %-I:%M %p')} ET", "", "_Read-only: built from the sender's state, the operator's send log and each mailbox's INBOX headers. Nothing here sends mail._", "",
+           "## Top priorities", *crm_actions(snap), "", "## (a) Active warm seller threads", ""]
+    if snap["sellers"]:
+        out += ["| Hours since last touch | Ball | Property | Agent | Mailbox | Replies |", "|---:|---|---|---|---|---:|"]
+        out += [f"| {t['hours_since_touch']:.0f} | {'YOU' if t['ball'] == 'you' else 'them'} | {t['label']} | {t['addr']} | {t['account']} | {t['replies']} |" for t in snap["sellers"]]
+    else:
+        out.append("None yet.")
+    out += ["", "## (b) Active warm buyers by hub", ""]
+    if snap["buyers"]:
+        for hub in sorted(snap["buyers"]):
+            out.append(f"**{hub}**")
+            out += [f"- {t['label']} ({t['addr']}): {t['hours_since_touch']:.0f} h since last touch, ball with {'YOU' if t['ball'] == 'you' else 'them'}" for t in snap["buyers"][hub]]
+    else:
+        out.append("None yet.")
+    out += ["", "## (c) Unanswered deals eligible for Touch 2", ""]
+    if snap["touch2_eligible"]:
+        out += [f"- {r.get('street')} to {r['to']} (sent {parse_iso(r['timestamp']).astimezone(ET).strftime('%a %-I:%M %p')}, from {rec_account(r)})" for r in snap["touch2_eligible"]]
+    else:
+        out.append("Nothing due right now.")
+    if snap["touch2_waiting"]:
+        out += ["", "Waiting for the 72-hour / 3-weekday mark:"] + [f"- {w['street']}: eligible {w['eta'].astimezone(ET).strftime('%a %b %-d %-I %p')}" for w in snap["touch2_waiting"][:15]]
+    out += ["", "## (d) Mailbox capacity and bounce health", "", "| Mailbox | Day | Used / cap | Open | Next slot | Hard 24 h | Hard / sends 7 d | Soft 7 d | Status |", "|---|---:|---:|---:|---|---:|---|---:|---|"]
+    for b in snap["boxes"]:
+        rate = f"{b['hard7']}/{b['sends7']}" + (f" ({100 * b['hard7'] / b['sends7']:.0f}%)" if b["sends7"] else "")
+        status = ("PAUSED: " + b["paused"][:60]) if b["paused"] else ("inbox unreadable" if b["inbox_error"] else "ok")
+        nxt = b["next_open"].astimezone(ET).strftime("%a %-I:%M %p") if b["next_open"] else "now"
+        out.append(f"| {b['label']} | {b['day']} | {b['used']}/{b['cap']} | {b['open']} | {nxt if not b['open'] else 'now'} | {b['hard24']} | {rate} | {b['soft7']} | {status} |")
+    return "\n".join(out) + "\n"
+
+
+def export_crm(now: datetime | None = None, *, path: Path | None = None) -> dict[str, Any]:
+    """Write the board. Each mailbox's INBOX is read headers-only and read-only; a mailbox that can't be read is shown as such, never fatal."""
+    now = now or now_et()
+    st = load_state()
+    inbound: dict[str, Any] = {}
+    for a in load_accounts():
+        try:
+            inbound[a.id] = inbound_messages(a, now)
+        except Exception as exc:                                # noqa: BLE001
+            inbound[a.id] = f"{type(exc).__name__}"
+    snap = crm_snapshot(st, now, inbound, load_queue(), load_partner_queue())
+    atomic_write_json_text(path or CRM_PATH, crm_markdown(snap))
+    return snap
+
+
+def atomic_write_json_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(text)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
 # -- watchdog: disk, queues, daily digest --------------------------------------------------------------------------------------
 def free_bytes(path: Path | None = None) -> int:
     try:
@@ -1683,6 +2056,8 @@ def health_check(now: datetime, st: dict[str, Any] | None = None, *, send_mail: 
         warns.append(f"deal queue {deals} unsent (under {LOW_QUEUE})")
     if partners < LOW_QUEUE:
         warns.append(f"partner queue {partners} unsent (under {LOW_QUEUE})")
+    with contextlib.suppress(Exception):
+        export_crm(now)                                         # the morning board
     result = {"free_gb": gb(after), "free_gb_before": gb(before), "trimmed_files": trimmed["files"], "trimmed_mb": round(trimmed["bytes"] / 1e6, 1),
               "deal_queue": deals, "partner_queue": partners, "warn": warns}
     if warns and send_mail:
@@ -1725,7 +2100,8 @@ def daily_numbers(st: dict[str, Any], now: datetime, sent: SentIndex | None = No
 def digest_text(n: dict[str, Any], now: datetime) -> tuple[str, str]:
     subject = (f"{DAILY_TAG} {now.astimezone(ET).strftime('%a %b %-d')}: {n['partner_sends']} partner + {n['deal_sends']} deal sends, "
                f"{n['replies']} replies, {n['bounces']} bounces")
-    body = (f"National autopilot, {now.astimezone(ET).strftime('%A %b %-d')} (Eastern day so far)\n\n"
+    top = ("Top priorities\n" + "\n".join(n["actions"]) + "\n\n") if n.get("actions") else ""
+    body = (top + f"National autopilot, {now.astimezone(ET).strftime('%A %b %-d')} (Eastern day so far)\n\n"
             f"Partner sends today: {n['partner_sends']}\nDeal sends today:    {n['deal_sends']}\nBounces:            {n['bounces']}\n"
             f"Replies found:      {n['replies']} ({n['partner_replies']} from partners)\n"
             f"Queue remaining:    {n['deal_queue']} deals, {n['partner_queue']} partners\nFree disk:          {n['free_gb']} GB\n"
@@ -1752,6 +2128,10 @@ def send_digest(now: datetime, st: dict[str, Any] | None = None, *, send_mail: b
     except Exception:                                           # noqa: BLE001
         sent = SentIndex()
     numbers = daily_numbers(st, now, sent)
+    try:                                                        # the pipeline board is rebuilt with every digest; its top five lines head the e-mail
+        numbers["actions"] = crm_actions(export_crm(now))
+    except Exception as exc:                                    # noqa: BLE001 - the digest never depends on the board
+        log(f"pipeline board failed: {type(exc).__name__}")
     if send_mail:
         subject, body = digest_text(numbers, now)
         mail_self(subject, body)
@@ -2089,11 +2469,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--hold-mailbox", metavar="ID", help="keep a mailbox (primary, pool1 ... or its address) off cold sends until --release-mailbox")
     ap.add_argument("--release-mailbox", metavar="ID", help="let a held mailbox send cold e-mail again")
     ap.add_argument("--reason", help="with --hold-mailbox: why (shown in the pause alert and the status)")
+    ap.add_argument("--export-crm", action="store_true", help="write data/overnight_drops/pipeline_crm.md (warm threads, buyers by hub, Touch-2 queue, mailbox health); read-only")
     ap.add_argument("--presend-audit", action="store_true", help="dry-run the whole queue (deals + partners) through the pre-send gate; sends nothing")
     ap.add_argument("--no-mail", action="store_true", help="with --health-check / --daily-digest: print, do not e-mail")
     args = ap.parse_args(argv)
     if args.hold or args.release:
         return cmd_hold(args)
+    if args.export_crm:
+        snap = export_crm()
+        print(f"wrote {CRM_PATH}")
+        print("\n".join(crm_actions(snap)))
+        return 0
     if args.presend_audit:
         return cmd_presend_audit(args)
     if args.hold_mailbox or args.release_mailbox:

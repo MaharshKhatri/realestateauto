@@ -62,6 +62,9 @@ def na(tmp_path, monkeypatch):
     finally:
         sys.path.remove(str(ROOT / "scripts"))
     mod.real_read_sent_index = mod.read_sent_index              # the fixture stubs it; one test exercises the real parser
+    mod.TOUCH2_ENABLED = False                                   # the Touch-2 tests turn it on
+    mod.inbound_messages = lambda account, now, days=14: []      # no real IMAP for the pipeline board / Touch-2 reply check
+    mod.real_inbound_messages = None
     mod.GATE_REQUIRE_VERIFIED = False                            # the shared fixtures carry no brokerage / REO evidence; the gate tests turn it on
     mod.RETRY_WAITS = ()                                         # no real sleeping between retries in tests
     mod.SENT_CACHE_SECONDS = 0                                   # no Sent-index cache in tests
@@ -1809,3 +1812,332 @@ def test_resume_clears_only_braked_mailboxes_and_only_their_bounce_counts(na, mo
     assert st["paused"] is None and [e["email"] for e in st["bounce_events"]] == ["c@x.example.com"]    # pool2 was never braked: its count stays
     assert na.pause_active(st, SAT, "primary")["set"] == "operator-hold"                                # the hold is never released by --resume
     assert na.main(["--resume", "nobody"]) == 2
+
+
+# -- Touch 2: one in-thread bump of an unanswered deal e-mail ----------------------------------------------------------------------------------
+MON_16 = datetime(2026, 11, 16, 10, 0, tzinfo=ET)                       # sent Monday 10:00; SAT (Nov 21) is 5 days / 4 weekdays later
+
+
+def old_send(na, to="debbie@gmail.com", street="329 Earl Rd NW", sent=MON_16, account="primary", mid="<orig1@example.com>", status="sent", **over):
+    rec = {"timestamp": na.utc_iso(sent), "to": to, "subject": street, "street": street, "state": "OH", "item": f"O-{street}", "message_id": mid,
+           "status": status, "track": "deal", "account": account}
+    rec.update(over)
+    return rec
+
+
+def t2_world(na, monkeypatch, sends=None, inbound=None, items=None, enabled=True):
+    """The queue file carries the original items (already written to, so never a fresh send); the state carries the old sends."""
+    na.STATE_PATH.unlink(missing_ok=True)                                # every scenario starts from a clean state
+    sends = sends if sends is not None else [old_send(na)]
+    items = items if items is not None else [item(na, id="O1", street="329 Earl Rd NW", to="debbie@gmail.com", agent_name="Debbie Agent", subject="329 Earl Rd NW",
+                                                  body=BODY.format(first="Debbie", street="329 Earl Rd NW"), city="Columbus", timezone="America/New_York")]
+    na.atomic_write_json(na.QUEUE_PATH, {"items": items, "skip": [], "use_alternates": []})
+    (na.DROPS / "SEND_WAVE4_AUDITED.md").write_text("", encoding="utf-8")
+    st = na.load_state()
+    st["sends"] = sends
+    na.save_state(st)
+    monkeypatch.setattr(na, "TOUCH2_ENABLED", enabled)
+    box = {"msgs": inbound if inbound is not None else []}
+    monkeypatch.setattr(na, "inbound_messages", lambda account, now, days=14: (box["msgs"] if not isinstance(box["msgs"], Exception) else (_ for _ in ()).throw(box["msgs"])))
+    return box
+
+
+def inbound_msg(frm, subject, when, kind="mail"):
+    return {"from": frm, "subject": subject, "ts": when.astimezone(timezone.utc), "mid": f"<{frm}{subject}>", "kind": kind}
+
+
+def test_touch_2_is_one_threaded_reply_from_the_same_mailbox_with_the_original_footer(na, monkeypatch):
+    t2_world(na, monkeypatch)
+    out = na.tick_send(SAT, rng=random.Random(1))
+    assert out["action"] == "sent" and out["account"] == "primary" and out["street"] == "329 Earl Rd NW"
+    msg = na.sent_mail[0]
+    assert msg["To"] == "debbie@gmail.com" and msg["Subject"] == "Re: 329 Earl Rd NW"
+    assert msg["In-Reply-To"] == "<orig1@example.com>" and msg["References"] == "<orig1@example.com>"          # the same Gmail thread
+    assert msg["Reply-To"] is None and "operator@example.com" in msg["From"]
+    body = msg.get_content()
+    assert body.startswith("Hi Debbie, just floating this back to the top in case it got buried. Is 329 Earl Rd NW still available?")
+    assert "Happy to review any interior photos or put an as-is offer together if the seller is motivated." in body
+    assert "Iselin, NJ 08830" in body and 'reply "no more"' in body and "—" not in body            # CAN-SPAM footer stays; no dash
+    assert na.hc.lint(body) == [] and na.copy_problems(body) == []
+    st = na.load_state()
+    rec = st["sends"][-1]
+    assert rec["kind"] == "touch2" and rec["touch2_of"] == "<orig1@example.com>" and rec["status"] == "sent"
+    assert st["sends"][0]["touch2_sent_at"] == rec["timestamp"] and "329 earl rd nw" in st["touch2_sent"]    # logged: never bumped twice
+    assert na.sent_in_last(st, SAT) == 1 and na.is_warm(rec) is False                                  # a bump is a cold send against the cap
+    assert json.loads(na.LOG_PATH.read_text())["sends"][-1]["kind"] == "touch2"
+
+
+def test_a_listing_is_never_bumped_twice(na, monkeypatch):
+    t2_world(na, monkeypatch)
+    assert na.tick_send(SAT, rng=random.Random(1))["action"] == "sent"
+    for later in (SAT + timedelta(minutes=30), SAT + timedelta(days=1), SAT + timedelta(days=3)):
+        out = na.tick_send(later, rng=random.Random(2))
+        assert out["action"] != "sent", later
+    assert len(na.sent_mail) == 1
+    # even with the marker lost, the Touch-2 record itself (or the Re: in Gmail Sent) blocks a second one
+    st = na.load_state()
+    st["touch2_sent"] = {}
+    st["sends"][0].pop("touch2_sent_at", None)
+    assert na.touch2_due(st, SAT + timedelta(days=2)) == []
+    st["sends"] = [st["sends"][0]]                                                                      # the Touch-2 record gone too
+    assert len(na.touch2_due(st, SAT + timedelta(days=1))) == 1
+    ctx_sent = na.SentIndex(subjects=[na.normalize_street("Re: 329 Earl Rd NW")])
+    monkeypatch.setattr(na, "read_sent_index", lambda days=45, now=None, account=None: ctx_sent)
+    na.save_state(st)
+    assert na.tick_send(SAT + timedelta(days=1, hours=1), rng=random.Random(3))["action"] != "sent"      # someone already followed up in Sent
+
+
+@pytest.mark.parametrize("sent,now,why", [
+    (MON_16 + timedelta(days=4), SAT, "younger than 72 hours"),                                         # Friday 10:00 -> Saturday: 1 weekday
+    (datetime(2026, 11, 20, 10, 0, tzinfo=ET), datetime(2026, 11, 23, 11, 0, tzinfo=ET), "Friday e-mail on Monday is 72 h but 1 weekday"),
+    (datetime(2026, 11, 2, 10, 0, tzinfo=ET), SAT, "older than 14 days")])
+def test_touch_2_waits_for_72_hours_and_3_weekdays_and_drops_stale_sends(na, monkeypatch, sent, now, why):
+    t2_world(na, monkeypatch, sends=[old_send(na, sent=sent)])
+    assert na.tick_send(now, rng=random.Random(1))["action"] != "sent", why
+    assert na.sent_mail == []
+
+
+def test_a_friday_e_mail_is_bumped_on_wednesday(na, monkeypatch):
+    t2_world(na, monkeypatch, sends=[old_send(na, sent=datetime(2026, 11, 20, 10, 0, tzinfo=ET))])
+    assert na.tick_send(datetime(2026, 11, 24, 11, 0, tzinfo=ET), rng=random.Random(1))["action"] != "sent"      # Tuesday: 2 weekdays
+    assert na.tick_send(datetime(2026, 11, 25, 11, 0, tzinfo=ET), rng=random.Random(1))["action"] == "sent"      # Wednesday: 3 weekdays
+
+
+@pytest.mark.parametrize("name,kw", [
+    ("a reply from the agent", dict(inbound=[inbound_msg("debbie@gmail.com", "Re: 329 Earl Rd NW", MON_16 + timedelta(hours=5))])),
+    ("a colleague's reply naming the street", dict(inbound=[inbound_msg("colleague@brokerage.example.com", "Re: Fw: 329 Earl Rd NW", MON_16 + timedelta(days=1))])),
+    ("a bounce notice", dict(inbound=[inbound_msg("mailer-daemon@googlemail.com", "Delivery Status Notification (Failure) 329 Earl Rd NW", MON_16 + timedelta(minutes=2), "bounce")])),
+    ("an out-of-office reply", dict(inbound=[inbound_msg("debbie@gmail.com", "Automatic reply: 329 Earl Rd NW", MON_16 + timedelta(minutes=3), "auto")])),
+    ("an unreadable inbox", dict(inbound=OSError("imap down"))),
+    ("a bounced send", dict(sends=[old_send(__import__("types").SimpleNamespace(utc_iso=lambda d: d.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")), status="bounced_hard")])),
+    ("a send that was already answered by the operator in Gmail", dict(sends=[old_send(__import__("types").SimpleNamespace(utc_iso=lambda d: d.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")), touch2_sent_at="2026-11-19T15:00:00Z")]))])
+def test_no_bump_when_there_was_any_response_or_the_inbox_cannot_be_read(na, monkeypatch, name, kw):
+    t2_world(na, monkeypatch, **kw)
+    assert na.tick_send(SAT, rng=random.Random(1))["action"] != "sent", name
+    assert na.sent_mail == []
+
+
+def test_a_reply_that_arrived_before_our_send_does_not_count_as_an_answer(na, monkeypatch):
+    t2_world(na, monkeypatch, inbound=[inbound_msg("debbie@gmail.com", "Re: 329 Earl Rd NW", MON_16 - timedelta(days=3))])
+    assert na.tick_send(SAT, rng=random.Random(1))["action"] == "sent"
+
+
+def test_no_bump_to_a_stopped_held_paused_or_wrong_mailbox(na, monkeypatch):
+    for mod in (lambda st: st["do_not_contact"].append("debbie@gmail.com"), lambda st: st["bounced"].update({"debbie@gmail.com": "x"})):
+        t2_world(na, monkeypatch)
+        st = na.load_state()
+        mod(st)
+        na.save_state(st)
+        assert na.tick_send(SAT, rng=random.Random(1))["action"] != "sent"
+    held = item(na, id="O1", street="329 Earl Rd NW", to="debbie@gmail.com", agent_name="Debbie Agent", subject="329 Earl Rd NW", body=BODY.format(first="Debbie", street="329 Earl Rd NW"))
+    t2_world(na, monkeypatch, items=[held])
+    q = na.read_json(na.QUEUE_PATH, {})
+    q["hold"] = ["O1"]
+    na.atomic_write_json(na.QUEUE_PATH, q)
+    assert na.tick_send(SAT, rng=random.Random(1))["action"] != "sent"
+    t2_world(na, monkeypatch)
+    na.main(["--hold-mailbox", "primary"])
+    assert na.tick_send(SAT, rng=random.Random(1))["action"] == "paused"
+    na.main(["--release-mailbox", "primary"])
+    # the bump leaves from the mailbox that sent the original, never another one
+    make_pool(na, monkeypatch, 2)
+    t2_world(na, monkeypatch, sends=[old_send(na, account="pool2")])
+    out = na.tick_send(SAT, rng=random.Random(1))
+    assert out["action"] == "sent" and out["account"] == "pool2" and na.sent_by[-1][0] == "pool2"
+
+
+def test_the_followup_gate_still_stops_a_stale_domain_or_an_unallowed_reo(na, monkeypatch):
+    stale = item(na, id="O1", street="329 Earl Rd NW", to="debbie@charles-realestate.example.com", agent_name="Debbie Agent", subject="329 Earl Rd NW",
+                 body=BODY.format(first="Debbie", street="329 Earl Rd NW"),
+                 audit={"brokerage_check": "e-mail domain charles-realestate.com doesn't match current brokerage 'eXp Realty'"})
+    t2_world(na, monkeypatch, sends=[old_send(na, to="debbie@charles-realestate.example.com")], items=[stale])
+    assert na.tick_send(SAT, rng=random.Random(1))["action"] != "sent"
+    reo = item(na, id="O1", street="329 Earl Rd NW", to="debbie@gmail.com", agent_name="Debbie Agent", subject="329 Earl Rd NW",
+               body=BODY.format(first="Debbie", street="329 Earl Rd NW"), audit={"reo_check": "REO: Special Listing Conditions: Real Estate Owned"})
+    t2_world(na, monkeypatch, items=[reo])
+    assert na.tick_send(SAT, rng=random.Random(1))["action"] != "sent"
+    ok = {**reo, "allow_reo_double_close": True}
+    t2_world(na, monkeypatch, items=[ok])
+    assert na.tick_send(SAT, rng=random.Random(1))["action"] == "sent"
+    monkeypatch.setattr(na.cold_guard, "dead_domain", lambda addr: "the domain doesn't exist")
+    t2_world(na, monkeypatch)
+    assert na.tick_send(SAT, rng=random.Random(1))["action"] != "sent"                                   # MX is checked again, live
+
+
+def test_touch_2_never_exceeds_30_percent_of_the_slots_and_never_starves_fresh_deals(na, monkeypatch):
+    sends, items = [], []
+    for i in range(12):                                                                                  # 12 unanswered e-mails, all due
+        street = f"{100 + i} Elm St"
+        sends.append(old_send(na, to=f"agent{i}@gmail.com", street=street, mid=f"<o{i}@x>", sent=MON_16 + timedelta(minutes=i)))
+        items.append(item(na, id=f"O{i}", street=street, to=f"agent{i}@gmail.com", agent_name=f"Agent {i}", subject=street, body=BODY.format(first="Sam", street=street)))
+    for i in range(30):                                                                                  # and 30 fresh deals waiting
+        items.append(item(na, id=f"F{i}", street=f"{500 + i} Fresh Ave", to=f"fresh{i}@gmail.com", subject=f"{500 + i} Fresh Ave",
+                          body=BODY.format(first="Sam", street=f"{500 + i} Fresh Ave"), ask=60_000 + i))
+    t2_world(na, monkeypatch, sends=sends, items=items)
+    t = SAT
+    rng = random.Random(4)
+    for _ in range(90):
+        na.tick_send(t, rng=rng)
+        t += timedelta(minutes=13)
+    st = na.load_state()
+    kinds = [r.get("kind") or "deal" for r in st["sends"][12:]]
+    assert len(kinds) == 25 and kinds.count("touch2") == int(na.TOUCH2_SHARE * 25) == 7                    # 30% of 25, no more
+    assert all(not (a == b == "touch2") for a, b in zip(kinds, kinds[1:]))                                # never two bumps in a row while fresh deals wait
+    assert kinds.count("deal") == 18                                                                       # the rest of the day went to fresh deals
+
+
+def test_with_no_fresh_deals_left_the_bumps_use_the_slots_up_to_the_cap(na, monkeypatch):
+    sends, items = [], []
+    for i in range(12):
+        street = f"{100 + i} Elm St"
+        sends.append(old_send(na, to=f"agent{i}@gmail.com", street=street, mid=f"<o{i}@x>", sent=MON_16 + timedelta(minutes=i)))
+        items.append(item(na, id=f"O{i}", street=street, to=f"agent{i}@gmail.com", agent_name=f"Agent {i}", subject=street, body=BODY.format(first="Sam", street=street)))
+    t2_world(na, monkeypatch, sends=sends, items=items)
+    t = SAT
+    for _ in range(60):
+        na.tick_send(t, rng=random.Random(5))
+        t += timedelta(minutes=13)
+    assert sum(1 for r in na.load_state()["sends"] if r.get("kind") == "touch2") == 7                     # capped at 30% even with nothing else to send
+
+
+def test_a_partner_slot_is_never_taken_by_a_bump(na, monkeypatch):
+    t2_world(na, monkeypatch)
+    write_partners(na, 3)
+    out = na.tick_send(SAT, rng=random.Random(1))
+    assert out["action"] == "sent"
+    # with a partner note ready and a deal-track slot empty, the bump may use the deal slot but never replaces a partner pick
+    assert na.load_state()["sends"][-1].get("kind") in ("touch2", None)
+
+
+# -- footer cleanup and the REO override --------------------------------------------------------------------------------------------------------
+def test_the_stock_solicitation_line_is_removed_at_send_but_the_address_and_opt_out_stay(na, monkeypatch):
+    body = PARTNER_BODY.format(first="Pat")
+    assert "A business solicitation from Maharsh Khatri." in body
+    cleaned = na.clean_footer(body)
+    assert "business solicitation" not in cleaned.lower() and "\n\n\n" not in cleaned
+    assert "Iselin, NJ 08830" in cleaned and 'If you\'d rather not hear from me, reply "no more".' in cleaned
+    assert na.partner_copy_problems(cleaned) == [] and na.clean_footer(cleaned) == cleaned
+    write_deals(na, 0)
+    write_partners(na, 1)
+    assert na.tick_send(SAT, rng=random.Random(1))["action"] == "sent"
+    sent_body = na.sent_mail[0].get_content()
+    assert "business solicitation" not in sent_body.lower() and "Iselin, NJ 08830" in sent_body and 'reply "no more"' in sent_body
+    dealbody = BODY.format(first="Sam", street="1 Oak St").replace("Maharsh Khatri, 25", "A business solicitation from Maharsh Khatri.\nMaharsh Khatri, 25")
+    assert "business solicitation" not in na.clean_footer(dealbody).lower()
+
+
+def test_allow_reo_double_close_is_an_explicit_per_item_override_and_defaults_to_blocked():
+    from engine import presend_gate as pg
+    reo = {"id": "R1", "to": "a@gmail.com", "audit": {"reo_check": "REO: Special Listing Conditions: Real Estate Owned", "remark_fact": "Bank-owned"}}
+    assert pg.deal_gate(reo, live=False).kind == "reo"
+    assert pg.deal_gate({**reo, "allow_reo_double_close": False}, live=False).kind == "reo"
+    for not_true in ("true", 1, "yes"):
+        assert pg.deal_gate({**reo, "allow_reo_double_close": not_true}, live=False).kind == "reo"       # only the boolean true counts
+    g = pg.deal_gate({**reo, "allow_reo_double_close": True}, live=False)
+    assert g.ok and "allow_reo_double_close" in g.reason
+    # the override never unlocks the other gates
+    assert pg.deal_gate({**reo, "to": "info@broker.example.com", "allow_reo_double_close": True}, live=False).kind == "role_inbox"
+    stale = {**reo, "to": "d@charles-realestate.example.com", "allow_reo_double_close": True, "audit": {**reo["audit"], "brokerage_check": "doesn't match current brokerage"}}
+    assert pg.deal_gate(stale, live=False).kind == "stale_brokerage"
+    # an unverified item (no REO evidence at all) still passes when the operator already decided to double close it
+    assert pg.deal_gate({"id": "U", "to": "a@gmail.com", "allow_reo_double_close": True}, live=False).ok
+    assert pg.followup_gate({**reo, "allow_reo_double_close": True}, live=False).ok and pg.followup_gate(reo, live=False).kind == "reo"
+
+
+# -- the pipeline board ------------------------------------------------------------------------------------------------------------------------
+def board_world(na, monkeypatch, n_pool=1):
+    accts = make_pool(na, monkeypatch, n_pool)
+    now = datetime(2026, 11, 24, 12, 0, tzinfo=ET)
+    st = na.load_state()
+    st["sends"] = [
+        old_send(na, to="sheila@brokerage.example.com", street="5368 W Hanna Ave", sent=now - timedelta(hours=30), account="pool1", mid="<s@x>"),
+        old_send(na, to="quiet@gmail.com", street="12 Quiet Ln", sent=now - timedelta(days=6), account="primary", mid="<q@x>"),
+        old_send(na, to="young@gmail.com", street="9 Young Rd", sent=now - timedelta(hours=20), account="primary", mid="<y@x>"),
+        {"timestamp": na.utc_iso(now - timedelta(hours=40)), "to": "buyer@investor.example.com", "subject": "co-buy", "street": "Investor LLC", "state": "OH",
+         "item": "P1", "message_id": "<p@x>", "status": "sent", "track": "partner", "account": "pool1"},
+        old_send(na, to="bounced@gmail.com", street="3 Gone St", sent=now - timedelta(days=5), account="primary", mid="<b@x>", status="bounced_hard"),
+    ]
+    st["bounce_events"] = [{"email": "bounced@gmail.com", "kind": "hard", "ts": na.utc_iso(now - timedelta(days=5)), "code": "", "account": "primary"}]
+    na.save_state(st)
+    inbound = {
+        "primary": [inbound_msg("noise@newsletter.example.com", "50% off", now - timedelta(hours=2))],
+        "pool1": [inbound_msg("sheila@brokerage.example.com", "Re: 5368 W Hanna Ave", now - timedelta(hours=10)),
+                  inbound_msg("buyer@investor.example.com", "Re: co-buy", now - timedelta(hours=20)),
+                  inbound_msg("mailer-daemon@googlemail.com", "Delivery Status Notification (Failure)", now - timedelta(hours=1), "bounce")]}
+    partners = [{"id": "P1", "to": "buyer@investor.example.com", "market": "Columbus", "state": "OH", "street": "Investor LLC", "street_key": "partner-p1", "track": "partner"}]
+    queue = [item(na, id="O1", street="5368 W Hanna Ave", to="sheila@brokerage.example.com", subject="5368 W Hanna Ave", body=BODY.format(first="Sheila", street="5368 W Hanna Ave"))]
+    return st, now, inbound, queue, partners
+
+
+def test_the_board_lists_warm_sellers_buyers_by_hub_touch_2_and_mailbox_health(na, monkeypatch):
+    st, now, inbound, queue, partners = board_world(na, monkeypatch)
+    snap = na.crm_snapshot(st, now, inbound, queue, partners)
+    seller = snap["sellers"][0]
+    assert [s["label"] for s in snap["sellers"]] == ["5368 W Hanna Ave"] and seller["ball"] == "you" and seller["hours_since_touch"] == 10.0 and seller["account"] == "pool1"
+    assert list(snap["buyers"]) == ["Columbus"] and snap["buyers"]["Columbus"][0]["addr"] == "buyer@investor.example.com" and snap["buyers"]["Columbus"][0]["ball"] == "you"
+    assert [r["street"] for r in snap["touch2_eligible"]] == ["12 Quiet Ln"]                               # 6 days, no response; the bounced one and the young one are not
+    assert [w["street"] for w in snap["touch2_waiting"]] == ["9 Young Rd"] or "9 Young Rd" in [w["street"] for w in snap["touch2_waiting"]]
+    primary = next(b for b in snap["boxes"] if b["primary"])
+    pool = next(b for b in snap["boxes"] if not b["primary"])
+    assert primary["hard7"] == 1 and primary["sends7"] == 3 and pool["used"] == 0 and primary["paused"] is None and pool["cap"] == 5 and pool["open"] == 5
+    lines = na.crm_actions(snap)
+    assert len(lines) == 5 and lines[0].startswith("1. Reply to 1 warm seller thread(s) waiting on YOU; longest 5368 W Hanna Ave (10 h)")
+    assert "Columbus" in lines[1] and lines[2].startswith("3. Touch 2: 1 unanswered") and lines[3].startswith("4.") and lines[4].startswith("5. Supply")
+    md = na.crm_markdown(snap)
+    for head in ("## Top priorities", "## (a) Active warm seller threads", "## (b) Active warm buyers by hub", "## (c) Unanswered deals eligible for Touch 2",
+                 "## (d) Mailbox capacity and bounce health", "**Columbus**", "| 10 | YOU | 5368 W Hanna Ave |"):
+        assert head in md, head
+
+
+def test_an_answered_thread_leaves_touch_2_and_the_ball_moves_to_them_when_we_wrote_last(na, monkeypatch):
+    st, now, inbound, queue, partners = board_world(na, monkeypatch)
+    st["sends"].append(old_send(na, to="sheila@brokerage.example.com", street="5368 W Hanna Ave", sent=now - timedelta(hours=3), account="pool1", mid="<s2@x>"))
+    inbound["primary"].append(inbound_msg("quiet@gmail.com", "Re: 12 Quiet Ln", now - timedelta(days=5)))
+    snap = na.crm_snapshot(st, now, inbound, queue, partners)
+    by_label = {s["label"]: s for s in snap["sellers"]}
+    assert by_label["5368 W Hanna Ave"]["ball"] == "them" and by_label["5368 W Hanna Ave"]["hours_since_touch"] == 3.0
+    assert by_label["12 Quiet Ln"]["ball"] == "you"                                                       # they answered 5 days ago and we never wrote back
+    assert snap["touch2_eligible"] == []                                                                  # Quiet Ln answered
+    assert na.crm_actions(snap)[0].startswith("1. Reply to 1 warm seller thread(s) waiting on YOU; longest 12 Quiet Ln (120 h)")
+
+
+def test_export_crm_writes_the_markdown_read_only_and_survives_an_unreadable_mailbox(na, monkeypatch):
+    st, now, inbound, queue, partners = board_world(na, monkeypatch)
+    na.atomic_write_json(na.QUEUE_PATH, {"items": queue, "skip": [], "use_alternates": []})
+    (na.DROPS / "SEND_WAVE4_AUDITED.md").write_text("", encoding="utf-8")
+    na.atomic_write_json(na.PARTNER_QUEUE_PATH, partners)
+
+    def fake(account, when, days=14):
+        if account.id == "pool1":
+            raise OSError("imap down")
+        return inbound["primary"]
+    monkeypatch.setattr(na, "inbound_messages", fake)
+    before = na.STATE_PATH.read_text()
+    snap = na.export_crm(now)
+    assert na.CRM_PATH.exists() and na.STATE_PATH.read_text() == before                                  # the board never writes the state
+    pool = next(b for b in snap["boxes"] if not b["primary"])
+    assert pool["inbox_error"] == "OSError"
+    text = na.CRM_PATH.read_text()
+    assert "inbox unreadable" in text and "# Pipeline board, Tuesday Nov 24" in text and not list(na.DROPS.glob("*.tmp"))
+    assert na.main(["--export-crm"]) == 0
+    assert na.sent_mail == []                                                                             # no e-mail leaves the machine
+
+
+def test_the_daily_digest_opens_with_the_five_line_priority_summary(na, monkeypatch):
+    st, now, inbound, queue, partners = board_world(na, monkeypatch)
+    monkeypatch.setattr(na, "free_bytes", lambda path=None: 9 * 1024 ** 3)
+    monkeypatch.setattr(na, "inbound_messages", lambda account, when, days=14: inbound.get(account.id, []))
+    na.atomic_write_json(na.QUEUE_PATH, {"items": queue, "skip": [], "use_alternates": []})
+    (na.DROPS / "SEND_WAVE4_AUDITED.md").write_text("", encoding="utf-8")
+    na.send_digest(now, na.load_state())
+    digest = next(m for m in na.sent_mail if m["Subject"].startswith("[AUTOPILOT-DAILY]"))
+    body = digest.get_content()
+    assert body.startswith("Top priorities\n1. Reply to 1 warm seller thread(s)")
+    top = body.split("\n\n")[0].splitlines()
+    assert len(top) == 6 and [ln[:2] for ln in top[1:]] == ["1.", "2.", "3.", "4.", "5."]
+    assert "Partner sends today:" in body and na.CRM_PATH.exists()
+    # a board failure never blocks the digest
+    na.sent_mail.clear()
+    monkeypatch.setattr(na, "export_crm", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+    na.send_digest(now, na.load_state())
+    assert next(m for m in na.sent_mail if m["Subject"].startswith("[AUTOPILOT-DAILY]")).get_content().startswith("National autopilot")

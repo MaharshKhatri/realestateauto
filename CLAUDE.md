@@ -2356,6 +2356,21 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   - **IMAP reader** (2026-11-23): the poll cursor moves only AFTER a message is handled (a read timeout used to skip the reply forever); transient network
     errors retry after 3 and 10 s; a message that breaks the reader for a non-network reason is skipped loudly after 3 polls; a mailbox warns only after 3
     failed polls in a row, once a day per problem. `.github/workflows/kicker.yml` has no schedule (every run died in seconds on GitHub billing and mailed an alert).
+  - **Touch 2 bump** (operator 2026-11-23, `touch2_due` / `pick_touch2`; `TOUCH2_ENABLED`): a DEAL e-mail this script sent that is 72+ hours AND 3+ weekdays old
+    (and under 14 days), with no response in the sending mailbox's INBOX (any reply, out-of-office or bounce from that agent or naming that street; an
+    unreadable inbox = no bump), not bounced / DNC / held, no `Re:` of that street already in any Sent, gets ONE in-thread reply from the SAME mailbox
+    (`In-Reply-To` and `References` = the original Message-ID, subject `Re: <original>`, "Hi <first>, just floating this back to the top in case it got buried.
+    Is <street> still available? Happy to review any interior photos or put an as-is offer together if the seller is motivated.", the original footer). It goes
+    through the same gap / cap / window rules and counts as a cold send (`kind: touch2`, so its `Re:` subject is not read as a warm reply), at most 30% of the
+    day's slots (`TOUCH2_SHARE`) and never twice in a row while a fresh deal waits; `touch2_sent` (state), `touch2_sent_at` (the send record) and any Touch-2
+    record keep a listing from ever being bumped twice. `pg.followup_gate`: role inbox + live MX, a stale-domain or REO verdict on the item still stops it.
+  - **Footer** (`clean_footer`, applied in `send_item`): the stock line "A business solicitation from <name>." is dropped from every message; the postal address and
+    the "no more" opt-out stay. **REO override**: `"allow_reo_double_close": true` on a queue item (the boolean only) lets a REO we mean to double close pass the REO
+    gate; role inbox, MX and stale-brokerage checks still apply (default false).
+  - **Pipeline board** (`--export-crm` -> `data/overnight_drops/pipeline_crm.md`, rebuilt at the 8 AM health check and with every digest; read-only: INBOX headers via
+    BODY.PEEK, never the state): (a) warm seller threads with hours since the last touch and who has the ball, (b) warm buyers by hub (the partner item's `market`),
+    (c) deals eligible for / waiting for Touch 2, (d) mailbox capacity and bounce health. "Our last touch" = this script's sends plus the operator's own log
+    (`chat3_send_log.json`), so a reply typed straight into Gmail is only seen if it is in that log. The first five lines (`crm_actions`) head the `[AUTOPILOT-DAILY]` e-mail.
   - `--test-mailboxes [--imap-only]` signs in to every mailbox (never prints a password); the 8 AM health check also checks each pool sign-in.
 - **Tests never touch Gmail**: tests/conftest.py points IMAP at a closed local port (WHOLESALING_IMAP_HOST / _PORT),
   and tests/test_gmail_autopilot.py serves messages from a fake IMAP connection and records sends on a fake SMTP.
