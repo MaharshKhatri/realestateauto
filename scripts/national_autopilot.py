@@ -69,6 +69,7 @@ if str(ROOT) not in sys.path:
 from core import mail                                      # noqa: E402  (the Mac's Gmail helpers)
 from engine import cold_guard                              # noqa: E402  (risky_address, dead_domain, block codes)
 from engine import human_copy as hc                        # noqa: E402  (copy linter)
+from engine import presend_gate as pg                      # noqa: E402  (role inbox / MX / brokerage domain / REO gate, 30 s time box)
 
 ET = ZoneInfo("America/New_York")
 DROPS = Path(os.environ.get("NATIONAL_AUTOPILOT_DROPS") or ROOT / "data" / "overnight_drops")   # tests point this at a scratch folder
@@ -110,6 +111,7 @@ PARTNER_RESERVE = 12                    # partner slots a day across all mailbox
 PARTNER_PER_ACCOUNT = 5                 # ... and never more than this many partner notes a day from any ONE mailbox
 POOL_MAX_SLOT = 10                      # POOL_SMTP_n_USER / POOL_SMTP_n_PASS in .env, n = 1..10, found dynamically; a half-filled pair is skipped
 POOL_RAMP = ((3, 5), (6, 10), (10, 15))  # (last day of the account's life, sends / 24 h): day 1-3 -> 5, 4-6 -> 10, 7-10 -> 15
+GATE_REQUIRE_VERIFIED = True            # a deal with a custom-domain e-mail or listing nobody verified is refused (tests turn this off)
 PARTNER_FIRST_SLOTS = {n.strip() for n in (os.environ.get("POOL_PARTNER_FIRST") or "2").split(",") if n.strip()}   # pool slots that serve partner notes first
 OPTICS_WORDS = ("realestate", "realty")  # a mailbox whose address contains one of these carries the principal-not-agent line
 PRINCIPAL_LINE = "Private investor / principal; not a licensed real estate agent or broker."
@@ -847,13 +849,10 @@ def refusal(item: dict[str, Any], ctx: Context, now: datetime) -> tuple[str, str
         return "permanent", "copy: " + "; ".join(problems[:3])
     if now.astimezone(ET) < earliest_et(item, now):
         return "hold", f"{state or 'this state'} recipients wait until {earliest_et(item, now).strftime('%-I:%M %p')} ET"
-    if ctx.check_dns:
-        try:
-            dead = cold_guard.dead_domain(to)
-        except Exception as exc:                                # noqa: BLE001 - no resolver / network down: try later, never crash the tick
-            return "hold", f"DNS lookup unavailable ({type(exc).__name__}); will retry"
-        if dead:
-            return "permanent", f"DNS: {dead}"
+    gate = (pg.partner_gate(item, live=ctx.check_dns) if partner
+            else pg.deal_gate(item, live=ctx.check_dns, require_verified=GATE_REQUIRE_VERIFIED))     # every live check under a 30 s time box
+    if not gate.ok:
+        return ("hold" if gate.hold else "permanent"), gate.text()
     return None
 
 
@@ -965,6 +964,8 @@ def pick_next(queue: list[dict[str, Any]], ctx: Context, now: datetime,
         if why:
             refused.append((it, why[0], why[1]))
             if why[0] == "permanent" and skipped is not None:
+                if why[1].startswith("pre-send gate") and skipped.get(key) != why[1]:
+                    log(f"SKIP {it.get('street')}: {why[1]}")            # a gate refusal is logged once, with its reason
                 skipped[key] = why[1]
             continue
         return it, refused
@@ -1870,6 +1871,45 @@ def cmd_test_mailboxes(args: argparse.Namespace) -> int:
     return rc
 
 
+def cmd_presend_audit(args: argparse.Namespace) -> int:
+    """Dry run of the whole current queue (deals + partners) through the pre-send gate, with live MX checks. Sends nothing, writes nothing."""
+    now = now_et().replace(hour=14, minute=0, second=0, microsecond=0) + timedelta(days=1 if now_et().hour >= 14 else 0)
+    st = load_state()
+    try:
+        sent = merge_sent(sent_index_for(a, now_et()) for a in load_accounts())
+    except Exception as exc:                                    # noqa: BLE001
+        print(f"(Gmail Sent unreadable: {type(exc).__name__}; using the state and the log only)")
+        sent = SentIndex()
+    ctx = Context.build(st, sent)
+    report: dict[str, Any] = {}
+    detail: list[dict[str, str]] = []
+    for track, items in (("deals", load_queue()), ("partners", load_partner_queue())):
+        buckets: dict[str, int] = {}
+        for it in items:
+            if it.get("held"):
+                cat = "held"
+            else:
+                why = refusal(it, ctx, now)
+                if why is None:
+                    cat = "SENDABLE"
+                elif why[1].startswith("pre-send gate"):
+                    cat = re.match(r"pre-send gate \[(\w+)\]", why[1]).group(1)
+                    detail.append({"track": track, "id": str(it.get("id")), "item": str(it.get("street"))[:40], "to": it["to"], "why": why[1][:150]})
+                elif "role or machine address" in why[1] or "relay / strict-filter" in why[1] or "retired brokerage domain" in why[1]:
+                    cat = "role_inbox"
+                elif why[1].startswith(("already written", "that address already bounced", "on the do-not-contact")):
+                    cat = "already_sent_or_suppressed"
+                else:
+                    cat = "other: " + why[1][:50]
+            buckets[cat] = buckets.get(cat, 0) + 1
+        report[track] = {"total": len(items), **dict(sorted(buckets.items()))}
+    print(json.dumps(report, indent=1))
+    if getattr(args, "verbose", False) or detail:
+        for d in detail:
+            print(f"  BLOCKED {d['track']:<8} {d['id']:<34} {d['item']:<40} {d['to']:<40} {d['why']}")
+    return 0
+
+
 def cmd_status(_args: argparse.Namespace) -> int:
     st = load_state()
     now = now_et()
@@ -1902,14 +1942,25 @@ def cmd_hold_mailbox(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_resume(_args: argparse.Namespace) -> int:
+def cmd_resume(args: argparse.Namespace) -> int:
+    """Clear the BRAKE pause of every mailbox that has one (or only `--resume ID`), and restart that mailbox's bounce count; another mailbox's
+    count is untouched, an operator hold (`--hold-mailbox`) is never released here, and the bounced addresses stay off every list."""
     st = load_state()
-    st["paused"] = None
-    for state in (st.get("accounts") or {}).values():
-        state["paused"] = None
-    st["bounce_events"] = []
+    wanted = (getattr(args, "resume", None) or "all")
+    wanted = None if wanted in ("all", True) else str(wanted).strip().lower()
+    ids = []
+    for a in load_accounts():
+        if wanted and wanted not in (a.id, a.user.lower(), a.label.lower()):
+            continue
+        if _pause_get(st, a.id) or wanted:
+            ids.append(a.id)
+            _pause_put(st, a.id, None)
+    if wanted and not ids:
+        print(f"no such mailbox: {wanted!r}")
+        return 2
+    st["bounce_events"] = [ev for ev in st["bounce_events"] if rec_account(ev) not in ids] if ids else st["bounce_events"]
     save_state(st)
-    print("pause cleared (the bounced addresses stay off the list; the bounce count starts again)")
+    print(f"brake pause cleared for: {', '.join(ids) or 'none (nothing was braked)'} (their bounce count starts again; bounced addresses stay off the list)")
     return 0
 
 
@@ -2025,7 +2076,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--daemon", action="store_true", help="run forever: send inside the window, poll every 5 minutes")
     ap.add_argument("--start-at", help="never send before this Eastern time (ISO); polling is unaffected")
     ap.add_argument("--status", action="store_true")
-    ap.add_argument("--resume", action="store_true", help="clear a pause (after you looked at why)")
+    ap.add_argument("--resume", nargs="?", const="all", metavar="MAILBOX",
+                    help="clear a bounce-brake pause (after you looked at why): every braked mailbox, or just the one named; never an operator hold")
     ap.add_argument("--hold", action="append", help="keep a queued deal out of sends (street / id / address text); repeatable")
     ap.add_argument("--release", action="append", help="release a held deal; repeatable")
     ap.add_argument("--dnc", help="add an e-mail address to the do-not-contact list")
@@ -2037,10 +2089,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--hold-mailbox", metavar="ID", help="keep a mailbox (primary, pool1 ... or its address) off cold sends until --release-mailbox")
     ap.add_argument("--release-mailbox", metavar="ID", help="let a held mailbox send cold e-mail again")
     ap.add_argument("--reason", help="with --hold-mailbox: why (shown in the pause alert and the status)")
+    ap.add_argument("--presend-audit", action="store_true", help="dry-run the whole queue (deals + partners) through the pre-send gate; sends nothing")
     ap.add_argument("--no-mail", action="store_true", help="with --health-check / --daily-digest: print, do not e-mail")
     args = ap.parse_args(argv)
     if args.hold or args.release:
         return cmd_hold(args)
+    if args.presend_audit:
+        return cmd_presend_audit(args)
     if args.hold_mailbox or args.release_mailbox:
         return cmd_hold_mailbox(args)
     if args.test_mailboxes:

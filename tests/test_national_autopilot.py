@@ -62,6 +62,7 @@ def na(tmp_path, monkeypatch):
     finally:
         sys.path.remove(str(ROOT / "scripts"))
     mod.real_read_sent_index = mod.read_sent_index              # the fixture stubs it; one test exercises the real parser
+    mod.GATE_REQUIRE_VERIFIED = False                            # the shared fixtures carry no brokerage / REO evidence; the gate tests turn it on
     mod.RETRY_WAITS = ()                                         # no real sleeping between retries in tests
     mod.SENT_CACHE_SECONDS = 0                                   # no Sent-index cache in tests
     mod.sent_mail = []                                           # what the fake SMTP "sent"
@@ -183,7 +184,7 @@ def test_an_address_or_street_already_in_sent_mail_is_a_duplicate(na):
 def test_a_dead_domain_is_refused_after_a_live_dns_check(na, monkeypatch):
     monkeypatch.setattr(na.cold_guard, "dead_domain", lambda addr: "the domain doesn't exist")
     kind, why = na.refusal(item(na), ctx_for(na), SAT)
-    assert kind == "permanent" and why.startswith("DNS:")
+    assert kind == "permanent" and "DNS: the domain doesn't exist" in why
 
 
 @pytest.mark.parametrize("body, needle", [
@@ -1787,3 +1788,24 @@ def test_a_dns_resolver_failure_holds_the_item_instead_of_crashing_the_tick(na, 
     st["idle_check_after"] = None
     na.save_state(st)
     assert na.tick_send(SAT + timedelta(minutes=1), rng=random.Random(1))["action"] == "sent"
+
+
+def test_resume_clears_only_braked_mailboxes_and_only_their_bounce_counts(na, monkeypatch, capsys):
+    make_pool(na, monkeypatch, 2)
+    st = na.load_state()
+    for acct, addr in (("primary", "a@x.example.com"), ("pool1", "b@x.example.com"), ("pool2", "c@x.example.com")):
+        st["sends"].append({"timestamp": na.utc_iso(SAT), "to": addr, "subject": addr, "status": "sent", "account": acct})
+        na.record_bounce(st, addr, "hard", SAT)
+    na.set_pause(st, "brake", SAT, None, "primary")
+    na.set_pause(st, "brake", SAT, None, "pool1")
+    na.save_state(st)
+    na.main(["--hold-mailbox", "primary"])
+    assert na.main(["--resume", "pool1"]) == 0
+    st = na.load_state()
+    assert na.pause_active(st, SAT, "pool1") is None and na.pause_active(st, SAT, "primary") is not None
+    assert {e["email"] for e in st["bounce_events"]} == {"a@x.example.com", "c@x.example.com"}          # only pool1's count restarted
+    assert na.main(["--resume"]) == 0                                                                    # no argument: every braked mailbox
+    st = na.load_state()
+    assert st["paused"] is None and [e["email"] for e in st["bounce_events"]] == ["c@x.example.com"]    # pool2 was never braked: its count stays
+    assert na.pause_active(st, SAT, "primary")["set"] == "operator-hold"                                # the hold is never released by --resume
+    assert na.main(["--resume", "nobody"]) == 2

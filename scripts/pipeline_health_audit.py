@@ -675,7 +675,7 @@ SELF_MAILS = ("engine/cloud_desk.py::_send_self", "engine/cloud_desk.py::_send_s
               "engine/gmail_autopilot.py::test_connection")
 # Standalone Mac-local sender (2026-11-20): no database, so no contact_guard.can_contact. Its transport is exempt only while the
 # file still calls every gate listed here (checked below); its own tests are tests/test_national_autopilot.py.
-STANDALONE = {"scripts/national_autopilot.py::send_smtp": ("risky_address", "dead_domain", "lint", "google_block_code")}
+STANDALONE = {"scripts/national_autopilot.py::send_smtp": ("risky_address", "deal_gate", "partner_gate", "lint", "google_block_code")}
 # What a hand-rolled gate looks like inside an entrypoint that does not call can_contact.
 INLINE_GATES = ("quiet", "risky_address", "bounced_emails", "dead_domain", "human_only", "dead_reason", "status_check",
                 "stop_reason", "paused", "cold_hold", "delayed", "passed", "domain_dead", "card_locked")

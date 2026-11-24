@@ -2342,6 +2342,20 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     line (`with_principal_line`; the semicolon replaces the dash because copy has no em-dashes). That mailbox (`POOL_PARTNER_FIRST`, default pool
     slot 2, or any such address) serves partner notes first and takes deals last (`choose_mailbox`). `--hold` writes one hold list to BOTH queue
     files and the partner loader reads both, so a hold survives the partner file being rewritten as a plain list.
+  - **Pre-send gate** (`engine/presend_gate.py`, ported from the research script `premerge.py`; operator 2026-11-23 after 329 Earl Rd NW bounced 550 5.4.1
+    on a stale brokerage domain and was bank-owned): `refusal()` runs it on every item before any send. Deals: role inbox / relay -> MX -> the agent's
+    custom-domain e-mail must match the CURRENT brokerage (`brokerage_email`; free webmail can't be checked and passes; an `office` record is computed
+    and, when it fails, the domain's own site is asked live; otherwise the merge-time `audit.brokerage_check` verdict is read) -> structured REO /
+    bank-owned / short-sale evidence (`reo_reasons`: special-listing-conditions fields, tags, flags, remarks; "Short Sale - No" / "Not a short sale" are
+    not hits, "Short Sale: Yes" is). An item with no brokerage or REO evidence on record is `unverified` and refused (fail closed,
+    `GATE_REQUIRE_VERIFIED`). Partners: role inbox and MX only. Every live check (DNS, the one-page site fetch with an honest User-Agent) runs under a
+    hard 30 s time box (`NET_TIMEOUT`, `run_timeboxed`); a timeout or resolver failure is a HOLD (retry later), never a send. A refusal is logged once with
+    its reason (`SKIP <street>: pre-send gate [kind]: ...`) before anything is sent, so it can't bounce. `--presend-audit` dry-runs the whole queue.
+  - **Resume and holds**: `--resume [MAILBOX]` clears the bounce-brake pause of every braked mailbox (or the one named) and restarts only THEIR bounce count;
+    an operator hold (`--hold-mailbox` / `--release-mailbox`, file `mailbox_holds.json`) is never released by `--resume`.
+  - **IMAP reader** (2026-11-23): the poll cursor moves only AFTER a message is handled (a read timeout used to skip the reply forever); transient network
+    errors retry after 3 and 10 s; a message that breaks the reader for a non-network reason is skipped loudly after 3 polls; a mailbox warns only after 3
+    failed polls in a row, once a day per problem. `.github/workflows/kicker.yml` has no schedule (every run died in seconds on GitHub billing and mailed an alert).
   - `--test-mailboxes [--imap-only]` signs in to every mailbox (never prints a password); the 8 AM health check also checks each pool sign-in.
 - **Tests never touch Gmail**: tests/conftest.py points IMAP at a closed local port (WHOLESALING_IMAP_HOST / _PORT),
   and tests/test_gmail_autopilot.py serves messages from a fake IMAP connection and records sends on a fake SMTP.

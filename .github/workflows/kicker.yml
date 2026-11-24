@@ -4,10 +4,12 @@
 # or queued, so it can never cancel a queued note or approval (desk.yml's concurrency group replaces queued runs).
 name: Desk kicker
 
+# DISABLED 2026-11-23: every scheduled run died in 3-5 seconds ("The job was not started because recent account payments have failed or your
+# spending limit needs to be increased") and mailed a failure alert each time. Outbound mail now runs on the Mac (scripts/national_autopilot.py),
+# so the cloud desk's safety net has nothing to restart. To bring the cloud desk back: fix GitHub billing, then restore these two cron lines:
+#   - cron: "*/20 * * * *"     # restart the desk chain when it stopped
+#   - cron: "17 10 * * *"      # ~5:17 AM Eastern: the daily data refresh
 on:
-  schedule:
-    - cron: "*/20 * * * *"      # GitHub may skip or delay these; the desk's own chain is what runs every few minutes
-    - cron: "17 10 * * *"       # ~5:17 AM Eastern: the daily data refresh (sheriff sales, listings, comps)
   workflow_dispatch:
 
 permissions:
