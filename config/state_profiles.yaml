@@ -65,8 +65,8 @@ deal_floors:
   thin_comps: 3
   thin_arv_as_cash_spec: true
 
-# SEND-TIME STATE GATE (2026-11-26; engine/send_state_gate.py, enforced by scripts/national_autopilot.py in refusal(), pick_touch2() and
-# send_item(): the last one is the choke point every automated e-mail passes, so a blocked state can never reach SMTP).
+# SEND-TIME STATE GATE (2026-11-26, explicit and fail-closed 2026-11-27; engine/send_state_gate.py, enforced by scripts/national_autopilot.py in refusal(),
+# pick_touch2() and send_item(): the last one is the choke point every automated e-mail passes, so a refused state can never reach SMTP).
 # The sender does not trust the ingester: a queue file can be edited, appended or restored from a backup at any time.
 #
 #   Two kinds of automated e-mail are told apart (track "partner" = buyer-side marketing; every other track = a listing-agent / seller inquiry):
@@ -74,32 +74,203 @@ deal_floors:
 #                      contract wording, no offer; copy_problems() already refuses a number that looks like a price.
 #     BUYER MARKETING  a note to a cash buyer / investor / investor-friendly agent that markets deal flow (partner notes, waterfall memos).
 #
-#   1. BLOCKED  (always_blocked_states, plus every state with blocked_regulatory: true): NOTHING automated goes out, of either kind.
-#   2. NOT CLEARED  (a state whose profile says outreach_cleared: false, written explicitly): BUYER MARKETING is refused; a price-free
-#                   LISTING INQUIRY still goes (low risk: it asks one availability question and states no price or terms), but a body
-#                   that carries a dollar amount is refused there too.
-#   3. UNSET  (a state whose profile has no outreach_cleared line, or a state with no profile at all, e.g. TN / MI): allowed, and listed as
-#             "unreviewed" by `--presend-audit` so the operator sees which states are being mailed without an explicit clearance.
-#   4. "US" or an empty state (national buyers with no home state): not a state, never blocked by state.
-#   5. REQUIRED DISCLOSURE (required_disclosures below): an e-mail to a state listed there may go only if its FINAL body (after every
-#      footer / principal-line edit, i.e. the text that reaches SMTP) holds the statutory sentence EXACTLY and the solicitor's legal name
-#      in the disclosure block (within 400 characters after the sentence: a name in the signature alone does not count). Indiana, IC
-#      32-21-16.5-4 (HEA 1068, 2024; the enrolled text was read 2026-11-26): the sentence must be in ALL written solicitations to sell or
-#      buy a single-family home, "legible and in plain sight", with the legal name of the solicitor and, when different, of the expected
-#      purchaser. The statute exempts a person who only inquires whether a home is available without presenting or entering into any
-#      agreement with the owner (sec. 3(5)(A)); the operator chose to require the lines on EVERY automated Indiana e-mail, listing-agent
-#      inquiries included. To narrow it, edit `kinds` here; an offer, LOI or priced reply always needs the lines.
-#   If this file cannot be read, the built-in minimum applies (blocked: NJ IL OK SC; not cleared: NC; Indiana disclosure required): the
-#   gate fails closed.
+#   EVERY STATE IS EXPLICIT. A state may be mailed only when `send_gate.states` below holds a COMPLETE entry for it:
+#       status    allowed       both kinds may go
+#                 inquiry_only  price-free listing inquiries only (no buyer marketing, no dollar amount)
+#                 blocked       nothing automated
+#       reviewed  the date the evidence was read (YYYY-MM-DD)
+#       basis     what was read and why the state is clean for these e-mails (20+ characters)
+#       sources   at least one statute, agency page or file the basis rests on
+#       attorney  pending | cleared (a licensed attorney in that state agreed): shown by `--presend-audit` for every state being mailed
+#       deny_zip_prefixes / deny_cities   optional: places INSIDE the state that are not clean (e.g. a city with its own license)
+#       disclosure   optional: {sentence, legal_name, kinds, citation}: a statutory sentence every e-mail to the state must carry, checked on the final text
+#   A state with NO entry, an INCOMPLETE entry, or a state when this file cannot be read, is REFUSED. NJ, IL, OK and SC are always refused
+#   (always_blocked_states plus every state with blocked_regulatory: true below). "US" or an empty state (national buyers with no home state) is not a state.
+#   Add a market with one command, which refuses to write an entry that has no basis or source:
+#       python scripts/state_gate.py --add MO --status allowed --basis "..." --source <url or citation> [--source ...] [--deny-zip 63 ...]
+#       python scripts/state_gate.py --list | --check MO | --queues      (what each state allows; which queued items a state blocks)
+#   The profiles under `states:` further down (outreach_cleared, blocked_regulatory ...) still feed contracts and pricing; a profile that says
+#   blocked_regulatory: true or outreach_cleared: false overrides an entry here (the stricter one wins).
+#
+#   Indiana (required_disclosures below), IC 32-21-16.5-4 (HEA 1068, 2024; the enrolled text was read 2026-11-26): the sentence must be in ALL written
+#   solicitations to sell or buy a single-family home, "legible and in plain sight", with the legal name of the solicitor and, when different, of the
+#   expected purchaser. The statute exempts a person who only inquires whether a home is available without presenting or entering into any agreement
+#   with the owner (sec. 3(5)(A)); the operator chose to require the lines on EVERY automated Indiana e-mail, listing-agent inquiries included. To narrow
+#   it, edit `kinds`; an offer, LOI or priced reply always needs the lines. The final body must hold the sentence EXACTLY and the solicitor's legal
+#   name within 400 characters after it: a name in the signature alone does not count.
 send_gate:
-  version: 1
-  always_blocked_states: [NJ]       # IL / OK / SC come from blocked_regulatory below; NJ is the operator's own rule (no NJ cold sends)
+  version: 2
+  always_blocked_states: [NJ]       # IL / OK / SC come from blocked_regulatory below; NJ is the operator's own rule; the 2026-11-27 matrix blocks 12 more as entries below
   required_disclosures:
     IN:
       citation: "IC 32-21-16.5-4 (HEA 1068, 2024)"
       sentence: "This solicitation is not from a licensed real estate professional."
       legal_name: "Maharsh Khatri"
       kinds: [buyer_marketing, listing_inquiry]
+      exempt_classes: [commercial, land]    # an item flagged property_class: commercial / land is not a single-family home
+  states:
+    OH:
+      status: allowed
+      reviewed: 2026-11-26
+      attorney: pending
+      basis: "Price-free availability questions and buy-box inquiries engage no Ohio statute; R.C. 5301.95 governs 1-4 family residential offers and contracts (its standalone form is wired into every Ohio LOI, engine/contracts.py); commercial 5+ units and land are outside it (item property_class)."
+      sources:
+        - "Ohio R.C. 5301.95 (Am. S.B. 155), enrolled text transcribed in config/statutory_disclosures.yaml"
+    IN:
+      status: allowed
+      reviewed: 2026-11-26
+      attorney: pending
+      basis: "IC 32-21-16.5 (HEA 1068, 2024) enrolled text read: every single-family e-mail carries the statutory sentence and the legal names (send_gate.required_disclosures); commercial and land items (property_class) are exempt; an offer, LOI or priced reply always needs them."
+      sources:
+        - "HEA 1068 (2024) enrolled act, IC 32-21-16.5-2 to -6 (data/overnight_drops/_work/s1127/dl/HB1068.05.ENRS.txt)"
+    TX:
+      status: inquiry_only
+      reviewed: 2026-11-27
+      attorney: pending
+      basis: "Price-free seller / listing-agent inquiries ONLY: no buyer marketing at all, and never an uncontracted property's address, price or photo to a buyer (Texas Penal Code 32.57; Occ. Code 1101.0045 and Prop. Code 5.0205 govern marketing a contract interest). Operator's late-2026 statutory matrix (2026-11-27 directive); not independently verified in this repo."
+      sources:
+        - "Operator statutory matrix, 2026-11-27 directive; Tex. Occ. Code 1101.0045 and Prop. Code 5.0205 texts in config/statutory_disclosures.yaml"
+    TN:
+      status: allowed
+      reviewed: 2026-11-26
+      attorney: pending
+      basis: "Public Chapter 72 is triggered only by assigning a contract; these e-mails name no house and offer no assignment (operator research 2026-11-26, compliance_standing_order_playbook.md Part 3b)."
+      sources:
+        - "Tennessee Public Chapter 72 (2023), summary in data/overnight_drops/compliance_standing_order_playbook.md Part 3b"
+    AL:
+      status: allowed
+      reviewed: 2026-11-27
+      attorney: pending
+      basis: "Tier-2 disclosure state in the operator's matrix: price-free inquiries and pure buy-box questions only; nothing about an uncontracted property. Operator's late-2026 statutory matrix (2026-11-27 directive); not independently verified in this repo."
+      sources:
+        - "Operator statutory matrix, 2026-11-27 directive"
+      no_property_marketing: true
+    MI:
+      status: allowed
+      reviewed: 2026-11-27
+      attorney: pending
+      basis: "Michigan has no wholesaling statute (Mich. Admin. Code R 339.22319 rescinded 2017, no deal cap per the operator's matrix; operator research 2026-11-26 found none). Price-free seller / listing-agent inquiries and pure buy-box notes only: no uncontracted property address, price or photo in a buyer e-mail."
+      sources:
+        - "Operator statutory matrix, 2026-11-27 directive"
+        - "data/overnight_drops/compliance_standing_order_playbook.md Part 3c (no statute found; not attorney-confirmed)"
+      no_property_marketing: true
+    FL:
+      status: allowed
+      reviewed: 2026-11-27
+      attorney: pending
+      basis: "No Florida wholesaling statute per the operator's matrix; STRICT red line: never advertise an uncontracted property (Fla. Stat. 475.43 is treated as a felony risk), so only price-free listing-agent inquiries and pure buy-box standing-order notes may go. I did not verify the statute independently."
+      sources:
+        - "Operator statutory matrix, 2026-11-27 directive; Fla. Stat. ch. 475 (not independently read)"
+      no_property_marketing: true
+    KS:
+      status: allowed
+      reviewed: 2026-11-27
+      attorney: pending
+      basis: "No Kansas wholesaling statute and no transfer tax per the operator's matrix. Red lines: never cross State Line Road into Missouri (MO SB 973 14-day pre-contract trap), never use option contracts (K.S.A. 58-3035, so the word 'option' is refused in every Kansas e-mail), no uncontracted property in buyer e-mails. I did not verify the statutes independently."
+      sources:
+        - "Operator statutory matrix, 2026-11-27 directive; K.S.A. 58-3035 (not independently read)"
+      no_property_marketing: true
+      forbidden_words: ["option"]
+      require_zip_prefixes: ["66", "67"]
+    NC:
+      status: inquiry_only
+      reviewed: 2026-11-19
+      attorney: pending
+      basis: "Marketing the property rather than the contract may be unlicensed brokerage under G.S. 93A-2 (unverified, practitioner source): only a price-free listing inquiry may go; the profile's outreach_cleared stays false."
+      sources:
+        - "N.C. Gen. Stat. 93A-2 (see config/state_profiles.yaml NC verify notes)"
+    NY:
+      status: allowed
+      reviewed: 2026-11-19
+      attorney: pending
+      basis: "An original market (profile outreach_cleared: true): contracts are drafted by the seller's attorney and offers are subject to buyer's-attorney review; inquiries and buy-box notes name no contract."
+      sources:
+        - "config/state_profiles.yaml NY profile; config/nj_deal_costs.yaml states.NY"
+    PA:
+      status: blocked
+      reviewed: 2026-11-27
+      attorney: pending
+      basis: "Act 52 of 2024 (RELRA) makes marketing an equitable interest a licensed activity and Philadelphia licenses wholesalers. Operator's late-2026 statutory matrix (2026-11-27 directive); not independently verified in this repo."
+      sources:
+        - "Operator statutory matrix, 2026-11-27 directive"
+    KY:
+      status: blocked
+      reviewed: 2026-11-27
+      attorney: pending
+      basis: "Hard-blocked by the operator's matrix. Operator's late-2026 statutory matrix (2026-11-27 directive); not independently verified in this repo."
+      sources:
+        - "Operator statutory matrix, 2026-11-27 directive"
+    IA:
+      status: blocked
+      reviewed: 2026-11-27
+      attorney: pending
+      basis: "Hard-blocked by the operator's matrix. Operator's late-2026 statutory matrix (2026-11-27 directive); not independently verified in this repo."
+      sources:
+        - "Operator statutory matrix, 2026-11-27 directive"
+    VA:
+      status: blocked
+      reviewed: 2026-11-27
+      attorney: pending
+      basis: "Hard-blocked by the operator's matrix. Operator's late-2026 statutory matrix (2026-11-27 directive); not independently verified in this repo."
+      sources:
+        - "Operator statutory matrix, 2026-11-27 directive"
+    DE:
+      status: blocked
+      reviewed: 2026-11-27
+      attorney: pending
+      basis: "Hard-blocked by the operator's matrix. Operator's late-2026 statutory matrix (2026-11-27 directive); not independently verified in this repo."
+      sources:
+        - "Operator statutory matrix, 2026-11-27 directive"
+    RI:
+      status: blocked
+      reviewed: 2026-11-27
+      attorney: pending
+      basis: "Hard-blocked by the operator's matrix. Operator's late-2026 statutory matrix (2026-11-27 directive); not independently verified in this repo."
+      sources:
+        - "Operator statutory matrix, 2026-11-27 directive"
+    OR:
+      status: blocked
+      reviewed: 2026-11-27
+      attorney: pending
+      basis: "Hard-blocked by the operator's matrix. Operator's late-2026 statutory matrix (2026-11-27 directive); not independently verified in this repo."
+      sources:
+        - "Operator statutory matrix, 2026-11-27 directive"
+    CT:
+      status: blocked
+      reviewed: 2026-11-27
+      attorney: pending
+      basis: "Hard-blocked by the operator's matrix. Operator's late-2026 statutory matrix (2026-11-27 directive); not independently verified in this repo."
+      sources:
+        - "Operator statutory matrix, 2026-11-27 directive"
+    MO:
+      status: blocked
+      reviewed: 2026-11-27
+      attorney: pending
+      basis: "Missouri SB 973: a 14-day pre-contract trap makes any Missouri contact unsafe. Operator's late-2026 statutory matrix (2026-11-27 directive); not independently verified in this repo."
+      sources:
+        - "Operator statutory matrix, 2026-11-27 directive"
+    LA:
+      status: blocked
+      reviewed: 2026-11-27
+      attorney: pending
+      basis: "Louisiana requires a mandatory 1% earnest-money deposit, which a zero-dollar desk cannot meet. Operator's late-2026 statutory matrix (2026-11-27 directive); not independently verified in this repo."
+      sources:
+        - "Operator statutory matrix, 2026-11-27 directive"
+    WA:
+      status: blocked
+      reviewed: 2026-11-27
+      attorney: pending
+      basis: "Hard-blocked by the operator's matrix. Operator's late-2026 statutory matrix (2026-11-27 directive); not independently verified in this repo."
+      sources:
+        - "Operator statutory matrix, 2026-11-27 directive"
+    AR:
+      status: blocked
+      reviewed: 2026-11-27
+      attorney: pending
+      basis: "Active Arkansas Real Estate Commission enforcement against wholesalers. Operator's late-2026 statutory matrix (2026-11-27 directive); not independently verified in this repo."
+      sources:
+        - "Operator statutory matrix, 2026-11-27 directive"
+    # --- new states go above this line (python scripts/state_gate.py --add XX --status ... --basis ... --source ...) ---
 
 states:
   NJ:

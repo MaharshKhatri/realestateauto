@@ -2431,6 +2431,32 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   - **Reachability**: the watchdog's network probe is a TLS handshake to `imap.gmail.com:993` (DNS alone said "fine" on 2026-11-26 while every Gmail mail
     port, 993 / 465 / 587 / 143, accepted the connection and dropped it: nothing could be read or sent although web pages loaded).
   - **Where the ingester still matters**: `scripts/ingest_scout_batch.py` keeps marking out-of-state deals human-only; the sender no longer relies on it.
+- **Mission sprint, 2026-11-26** (MI / FL / KS focus; `tests/test_national_autopilot.py`, `tests/test_presend_gate.py`):
+  - **One Touch-2 plan** (`touch2_plan` / `touch2_skip_reason`): the sender and the pipeline board use the same eligibility, so the board can no
+    longer list a bump the sender would skip. Replies are matched across ALL five mailboxes (INBOX + Spam) by address, by the normalized street in the
+    subject, and by our Message-ID in `In-Reply-To` / `References`; `operator_engaged` treats any Sent message of the operator's own on that
+    thread as engagement. The thread-status ledger (`data/overnight_drops/thread_status.json`, `--thread STREET --thread-status
+    under_contract|sold|dead|active`, `--list-threads`) suppresses bumps on a deal that is under contract or sold; an operator mark is never
+    overwritten by a reply-derived one. Reply text is classified by `engine/hot_reply_alerts.classify_thread_status`.
+  - **State matrix** (`config/state_profiles.yaml` `send_gate.states`, `engine/send_state_gate.py`, `scripts/state_gate.py`): fail-closed. Hard blocked:
+    NJ IL OK SC PA KY IA VA DE RI OR CT MO LA WA AR. Tier 1 `MI` / `FL` / `KS` allowed with `no_property_marketing` (no street address, price or photo in
+    buyer copy: Florida never advertises uncontracted property, Fla. Stat. 475.43); KS also `forbidden_words: [option]` and `require_zip_prefixes:
+    [66, 67]` (a Missouri ZIP or city is refused: MO SB 973). Tier 2 `OH` (R.C. 5301.95 form), `IN` (exact IC 32-21-16.5-4 sentence + legal name; commercial / land
+    exempt only by `property_class`), `TX` is `inquiry_only` (price-free seller inquiries; no buyer marketing, no uncontracted address / price / photo),
+    `TN`, `AL`. The statutory bases are the operator's, not independently verified by this code; every entry says so and names the attorney clearance
+    still pending. `scripts/state_gate.py --list | --check | --queues | --add`.
+  - **Hot replies** (`engine/hot_reply_alerts.py`): a human reply in any mailbox sends `[CALL-NOW] <street> (<hub>): <name>` to the operator at once
+    (name, phone from the signature or listing record, 3-line excerpt, recommended action; out-of-office and bounces filtered) plus an optional desktop
+    notification; the poller runs every 3 minutes.
+  - **Price-drop / BOM sniper** (`scripts/bom_price_drop_sniper.py`, `config/sniper_targets.yaml`; daemon hook off until `--daily on`): robots.txt-
+    checked (fail closed), photo fields stripped (no `ap.rdcpix.com`), 22 ZIPs in Detroit / Jacksonville (SFH + $15K-$55K land) / Kansas City KS / Wichita;
+    detects 10%+ drops, back-on-market in 72 h, 60+ DOM below the ZIP benchmark; verifies MX, brokerage domain, non-role inbox, no duplicates; stages
+    price-free condition / photo openers HELD. `--dry-run`, `--stage-queue`, `--release-staged`. A Realtor.com refusal pauses it (ToS risk is the operator's).
+  - **Mailbox health**: a mailbox over 2.5% hard bounces in 7 days (5+ sends) is "fragile" (2-3 sends a day, free-mail recipients only; custom domains
+    routed to healthy mailboxes); `--reserve-primary N --until WHEN` keeps primary slots for the operator's manual sends. A company-domain opt-out
+    (`"@domain"` in the DNC, never free webmail or a national franchise domain) covers every address there.
+  - **No lost writes**: `file_lock` (flock) around queue / state / thread-ledger writes, `save_state` merges the CLI's DNC and `--resume` changes
+    (`cli_epoch`), the sniper stages under the queue lock. Tests never open a real IMAP login.
 - **Tests never touch Gmail**: tests/conftest.py points IMAP at a closed local port (WHOLESALING_IMAP_HOST / _PORT),
   and tests/test_gmail_autopilot.py serves messages from a fake IMAP connection and records sends on a fake SMTP.
 

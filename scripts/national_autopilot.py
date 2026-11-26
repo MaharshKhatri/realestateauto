@@ -41,11 +41,14 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import subprocess
 import dataclasses
 import email
 import email.policy
 import email.utils
 import fcntl
+import functools
+import threading
 import imaplib
 import json
 import os
@@ -57,6 +60,7 @@ import ssl
 import sys
 import time
 from dataclasses import dataclass, field
+from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -69,6 +73,7 @@ if str(ROOT) not in sys.path:
 from core import mail                                      # noqa: E402  (the Mac's Gmail helpers)
 from engine import cold_guard                              # noqa: E402  (risky_address, dead_domain, block codes)
 from engine import human_copy as hc                        # noqa: E402  (copy linter)
+from engine import hot_reply_alerts as hra                 # noqa: E402  (reply urgency, thread status, the [CALL-NOW] alert)
 from engine import presend_gate as pg                      # noqa: E402  (role inbox / MX / brokerage domain / REO gate, 30 s time box)
 from engine import send_state_gate as sg                   # noqa: E402  (blocked / not-cleared states, config/state_profiles.yaml `send_gate:`)
 
@@ -90,7 +95,10 @@ WINDOW_START = (8, 30)                  # ET, every day
 WINDOW_END = (18, 30)
 GAP_SECONDS = (480, 720)                # 8-12 minutes between this script's sends
 MANUAL_GAP_SECONDS = 240                # never within 4 minutes of ANY message in Gmail Sent
-POLL_EVERY = timedelta(minutes=5)
+POLL_EVERY = timedelta(minutes=3)       # a reply is read within about 3 minutes (the operator wants to call an agent while they are still at the desk)
+HOT_ALERTS = True                       # a reply that is available / price talk / a call request / interest is flagged [HOT] with the number to call (tests turn it off)
+HOT_NOTIFY = True                       # ... and raises a macOS notification with a sound on this Mac (tests turn it off)
+HOT_LOG_PATH = ROOT / "logs" / "hot_replies.log"
 POLL_START = (8, 0)
 POLL_END = (21, 0)
 MIN_SENDS_FOR_RATE = 20
@@ -123,7 +131,8 @@ def state_block(item: dict[str, Any], body: str | None = None) -> str | None:
     reaches SMTP), else the queued body after clean_footer(). So a state's required disclosure (Indiana's sentence) is checked on the text
     that is really sent, never on a draft that a later edit could change."""
     text = body if body is not None else clean_footer(str(item.get("body") or ""))
-    return sg.blocked_reason(item.get("state"), sg.kind_of(item), text, state_rules())
+    return sg.blocked_reason(item.get("state"), sg.kind_of(item), text, state_rules(), zip=str(item.get("zip") or ""), city=str(item.get("city") or ""),
+                             property_class=str(item.get("property_class") or ""))
 # earliest ET (hour, minute) for a recipient's state: 8:30 AM local
 CENTRAL = {"TX", "OK", "IL", "MO", "AR", "LA", "MS", "AL", "WI", "MN", "IA", "KS", "NE", "SD", "ND", "TN"}
 MOUNTAIN = {"CO", "NM", "UT", "WY", "MT", "ID", "AZ"}
@@ -307,9 +316,10 @@ def finish_item(it: dict[str, Any]) -> dict[str, Any]:
 
 
 def rank_items(items: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Likelihood first: items that clear the 70% rule, then the larger cash-buyer spread (max - ask), then the lower ask."""
-    return sorted(items, key=lambda it: (not it.get("clears_70_rule"), -(it.get("fee_at_ask") if it.get("fee_at_ask") is not None
-                                                                        else float("-inf")), it.get("ask") or 0, it.get("id", "")))
+    """Likelihood first: a sniper boost (a house just back on the market or just cut 10%+: the agent is motivated NOW), then items that clear the 70%
+    rule, then the larger cash-buyer spread (max - ask), then the lower ask."""
+    return sorted(items, key=lambda it: (-(it.get("boost") or 0), not it.get("clears_70_rule"), -(it.get("fee_at_ask") if it.get("fee_at_ask") is not None
+                                                                                                    else float("-inf")), it.get("ask") or 0, it.get("id", "")))
 
 
 def build_queue(doc_text: str, skip: Iterable[str] = (), alternates: Iterable[str] = ()) -> dict[str, Any]:
@@ -419,8 +429,100 @@ def load_state(path: Path = STATE_PATH) -> dict[str, Any]:
     return st
 
 
+_LOCKS = threading.local()
+
+
+@contextlib.contextmanager
+def file_lock(name: str, timeout: float = 20.0):
+    """An exclusive lock on DROPS/.<name>.lock for a read-modify-write (a queue hold, a DNC entry, a --resume, a thread mark, a sniper staging). Re-entrant in
+    one thread, blocks other threads and processes (the daemon, a CLI command, the sniper), raises TimeoutError after `timeout` seconds."""
+    held = getattr(_LOCKS, "held", None)
+    if held is None:
+        held = _LOCKS.held = {}
+    if name in held:
+        held[name][1] += 1
+        try:
+            yield
+        finally:
+            held[name][1] -= 1
+        return
+    DROPS.mkdir(parents=True, exist_ok=True)
+    fh = open(DROPS / f".{name}.lock", "a+")
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"the {name} lock is held by another process")
+                time.sleep(0.02)
+        held[name] = [fh, 1]
+        try:
+            yield
+        finally:
+            held.pop(name, None)
+            with contextlib.suppress(Exception):
+                fcntl.flock(fh, fcntl.LOCK_UN)
+    finally:
+        fh.close()
+
+
+def with_lock(name: str):
+    def deco(fn):
+        @functools.wraps(fn)
+        def wrapper(*a, **k):
+            with file_lock(name):
+                return fn(*a, **k)
+        return wrapper
+    return deco
+
+
+CLI_OWNED = ("paused", "bounce_events")                   # keys a CLI command (--resume) changes and the daemon must not overwrite with its older copy
+
+
+def bump_epoch(st: dict[str, Any]) -> None:
+    st["cli_epoch"] = int(st.get("cli_epoch") or 0) + 1
+
+
 def save_state(st: dict[str, Any], path: Path = STATE_PATH) -> None:
-    atomic_write_json(path, st)
+    """Write the state under the state lock. If a CLI command changed the file since this process loaded it (its `cli_epoch` is newer), that command's work is
+    kept: the do-not-contact list is the UNION of both, and a pause the operator cleared with --resume stays cleared. Everything else is the caller's."""
+    with file_lock("state"):
+        disk = read_json(path, None) if path.exists() else None
+        if isinstance(disk, dict) and int(disk.get("cli_epoch") or 0) > int(st.get("cli_epoch") or 0):
+            st["do_not_contact"] = list(dict.fromkeys([*(disk.get("do_not_contact") or []), *(st.get("do_not_contact") or [])]))
+            for key in CLI_OWNED:
+                if key in disk:
+                    st[key] = disk[key]
+            for acct_id, a in (disk.get("accounts") or {}).items():
+                st.setdefault("accounts", {}).setdefault(acct_id, {})["paused"] = (a or {}).get("paused")
+            st["cli_epoch"] = disk["cli_epoch"]
+        atomic_write_json(path, st)
+
+
+FRANCHISE_DOMAINS = frozenset({"kw.com", "remax.net", "remax.com", "coldwellbanker.com", "cbrealty.com", "cbmoves.com", "exprealty.com", "compass.com", "century21.com", "era.com",
+                               "bhhs.com", "berkshirehathawayhs.com", "sothebysrealty.com", "realtyonegroup.com", "howardhanna.com", "ebby.com", "fathom.com", "realbroker.com"})
+
+
+def opt_out_domains(*addresses: str) -> list[str]:
+    """The corporate domains an opt-out should also block ("no more" from one person means nobody else at that firm is written to). Free webmail and the big
+    national franchises are excluded: blocking gmail.com or kw.com for one agent's "no more" would remove thousands of unrelated people."""
+    out: list[str] = []
+    for a in addresses:
+        dom = str(a or "").strip().lower().rpartition("@")[2]
+        if dom and "." in dom and dom not in pg.FREE and dom not in FRANCHISE_DOMAINS and dom not in out:
+            out.append(dom)
+    return out
+
+
+def dnc_hit(to: str, dnc: Iterable[str]) -> bool:
+    """True when the address, or its corporate domain ("@acme.com" entries), is on the do-not-contact list."""
+    to = str(to or "").strip().lower()
+    dom = to.rpartition("@")[2]
+    listed = dnc if isinstance(dnc, (set, frozenset)) else set(dnc)
+    return to in listed or (bool(dom) and f"@{dom}" in listed)
 
 
 def load_dnc() -> set[str]:
@@ -491,6 +593,11 @@ def known_recipients(st: dict[str, Any], queue: list[dict[str, Any]], log_path: 
         if to and (_is_sent_status(str(r.get("status") or "")) or str(r.get("status") or "").startswith("bounced")):
             book[to] = {"subject": r.get("subject") or "", "street": r.get("street") or street_of_subject(r.get("subject")),
                         "ts": r.get("timestamp") or r.get("ts") or "", "track": "partner" if is_partner(r) else "deal"}
+    for it in queue:                                            # the listing record's phone and the hub, for the [CALL-NOW] alert
+        to = str(it.get("to") or "").lower()
+        if to in book:
+            book[to].setdefault("phone", str(it.get("phone") or (it.get("sniper") or {}).get("agent_phone") or ""))
+            book[to].setdefault("hub", str(it.get("market") or it.get("city") or ""))
     return book
 
 
@@ -574,12 +681,69 @@ def account_day(st: dict[str, Any], account: Account, now: datetime) -> int:
         return 1
 
 
+HEALTH_MIN_SENDS = 5                                    # a mailbox's 7-day record counts once it has this many sends
+HEALTH_STEPS = ((0.02, 0.60),)                           # (7-day hard-bounce rate at or above, share of its normal cap it may use): the mild band, 2% up to the fragile line
+FRAGILE_RATE = 0.025                                     # ABOVE this 7-day hard-bounce rate a mailbox is fragile: 3 sends a day (2 from 6%), free-mail recipients only
+FRAGILE_CAPS = ((0.06, 2), (FRAGILE_RATE, 3))
+
+
+def bounce_health_factor(st: dict[str, Any], account: Account, now: datetime) -> float:
+    """1.0 for a healthy mailbox; a mailbox whose 7-day hard-bounce rate is 2% or more gets a smaller share of its cap until the rate falls back under 2%
+    (2-4% -> 60%, 4-6% -> 35%, 6%+ -> 20%). Soft failures (full inbox, dead server) never count. The brake (pause) is separate and stricter; this keeps a
+    fragile mailbox from collecting more bounces on the way there, and sends the volume to the healthy ones (`choose_mailbox` picks the mailbox furthest
+    under its own cap)."""
+    week = len(own_sends(st, now, 24 * 7, account.id))
+    if week < HEALTH_MIN_SENDS:
+        return 1.0
+    rate = hard_bounces_in(st, now, 24 * 7, account.id) / week
+    return next((factor for floor, factor in HEALTH_STEPS if rate >= floor), 1.0)
+
+
+def fragile_cap(st: dict[str, Any], account: Account, now: datetime) -> int | None:
+    """The ultra-safe daily cap (3, or 2 from a 6% rate) of a mailbox whose 7-day hard-bounce rate is above 2.5% (with at least HEALTH_MIN_SENDS sends), else None."""
+    week = len(own_sends(st, now, 24 * 7, account.id))
+    if week < HEALTH_MIN_SENDS:
+        return None
+    rate = hard_bounces_in(st, now, 24 * 7, account.id) / week
+    return next((cap for floor, cap in FRAGILE_CAPS if (rate >= floor if floor >= 0.06 else rate > floor)), None)
+
+
+def fragile_ids(st: dict[str, Any], accounts: Iterable[Account], now: datetime) -> frozenset[str]:
+    return frozenset(a.id for a in accounts if fragile_cap(st, a, now) is not None)
+
+
+def free_webmail(address: str) -> bool:
+    return str(address or "").strip().lower().rpartition("@")[2] in pg.FREE
+
+
+PRIMARY_RESERVE_PATH = DROPS / "primary_reserve.json"     # {"slots": 10, "until": "<ET time>"}: slots of the primary's cap kept for the operator's own manual sends
+
+
+def primary_reserved(now: datetime) -> int:
+    raw = read_json(PRIMARY_RESERVE_PATH, {})
+    try:
+        if isinstance(raw, dict) and int(raw.get("slots") or 0) > 0 and now.astimezone(timezone.utc) < parse_when(raw["until"]).astimezone(timezone.utc):
+            return int(raw["slots"])
+    except (KeyError, ValueError, TypeError):
+        pass
+    return 0
+
+
 def account_cap(account: Account, st: dict[str, Any], now: datetime) -> int:
-    """Cold sends per rolling 24 h: the primary DAILY_CAP; a pool mailbox ramps 5 -> 10 -> 15 -> 20 by days since its first send."""
+    """Cold sends per rolling 24 h: the primary DAILY_CAP; a pool mailbox ramps 5 -> 10 -> 15 -> 20 by days since its first send. A mailbox on bounce
+    probation (`bounce_health_factor`) gets a share of that, at least one a day."""
     if account.primary:
-        return DAILY_CAP
-    day = account_day(st, account, now)
-    return next((cap for last, cap in POOL_RAMP if day <= last), POOL_CAP_AFTER)
+        base = DAILY_CAP
+    else:
+        day = account_day(st, account, now)
+        base = next((cap for last, cap in POOL_RAMP if day <= last), POOL_CAP_AFTER)
+    fragile = fragile_cap(st, account, now)
+    if fragile is not None:
+        base = min(base, fragile)                       # ultra-safe until the old bounces age out of the 7-day window
+    else:
+        factor = bounce_health_factor(st, account, now)
+        base = base if factor >= 1.0 else max(1, int(base * factor))
+    return max(0, base - primary_reserved(now)) if account.primary else base
 
 
 # -- Gmail: Sent index (read-only) ---------------------------------------------------------------------------------------------
@@ -590,7 +754,7 @@ class SentIndex:
     latest: datetime | None = None                              # newest message in Sent (any sender, any kind)
     ids: set[str] = field(default_factory=set)                  # Message-IDs in Sent
     count_24h_external: int = 0
-    messages: list[tuple[datetime, frozenset[str], str]] = field(default_factory=list)   # (time, every To / Cc / Bcc address, subject) of each message
+    messages: list[tuple] = field(default_factory=list)          # (time, every To / Cc / Bcc address, subject, Message-ID) of each message; older 3-tuples are tolerated
 
 
 def imap_connect(account: Account | None = None) -> tuple[imaplib.IMAP4_SSL, str]:
@@ -669,7 +833,7 @@ def read_sent_index(days: int = 45, now: datetime | None = None, account: Accoun
             idx.to |= addrs
             idx.subjects.append(normalize_street(str(msg.get("Subject") or "")))
             if when is not None:
-                idx.messages.append((when.astimezone(timezone.utc), frozenset(addrs), str(msg.get("Subject") or "")))
+                idx.messages.append((when.astimezone(timezone.utc), frozenset(addrs), str(msg.get("Subject") or ""), str(msg.get("Message-ID") or "").strip()))
             mid = str(msg.get("Message-ID") or "").strip()
             if mid:
                 idx.ids.add(mid)
@@ -886,8 +1050,8 @@ def refusal(item: dict[str, Any], ctx: Context, now: datetime) -> tuple[str, str
     partner = item.get("track") == "partner"
     if state in state_rules().blocked or state in NEVER_NJ:      # a blocked state is named first, whatever else is true of the item
         return "permanent", state_block(item) or "New Jersey cold sends are off"
-    if to in ctx.dnc:
-        return "permanent", "on the do-not-contact list"
+    if dnc_hit(to, ctx.dnc):
+        return "permanent", "on the do-not-contact list" + (" (their firm's domain asked not to be contacted)" if to not in ctx.dnc else "")
     if to in ctx.bounced:
         return "permanent", "that address already bounced"
     if to in ctx.emails or ctx.street_seen(item):
@@ -1139,12 +1303,16 @@ def warn_account(st: dict[str, Any], account: Account, text: str, now: datetime)
 
 
 def choose_mailbox(track: str | None, usable: list[Account], used: dict[str, int], caps: dict[str, int],
-                partner_used_by: dict[str, int], hold_pools: bool = False) -> Account | None:
+                partner_used_by: dict[str, int], hold_pools: bool = False, to: str = "", fragile: frozenset[str] = frozenset()) -> Account | None:
     """Which ready mailbox sends this item. A partner note goes out of a POOL mailbox first (so the personal Gmail stays clean) and only
     from one with partner room left (PARTNER_PER_ACCOUNT); a deal goes out of the primary first and spills to a pool mailbox only when
     the primary is full / paused, or when no partner notes are waiting for those slots (`hold_pools`: then a deal waits for the primary,
     or None). Inside each group the mailbox furthest under its own cap goes first."""
     cands = [a for a in usable if track != "partner" or partner_used_by[a.id] < PARTNER_PER_ACCOUNT] or usable
+    if to and not free_webmail(to):                     # a fragile mailbox takes only free-mail recipients: a custom domain goes out of a healthy mailbox or waits
+        cands = [a for a in cands if a.id not in fragile]
+        if not cands:
+            return None
     if track != "partner" and hold_pools:
         cands = [a for a in cands if a.primary]
         if not cands:
@@ -1241,8 +1409,11 @@ def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: d
     partner_hungry = (bool(partner_queue) and now.weekday() not in PARTNER_DAYS_OFF and partner_room
                       and sum(partner_used_by.values()) < min(PARTNER_RESERVE, PARTNER_PER_ACCOUNT * len(unpaused))
                       and live_count(partner_queue, ctx, now) > 0)
-    sender = choose_mailbox(track, usable, used, caps, partner_used_by, hold_pools=partner_hungry and primary_resting)
+    fragile = fragile_ids(st, accounts, now)
+    sender = choose_mailbox(track, usable, used, caps, partner_used_by, hold_pools=partner_hungry and primary_resting, to=str(item.get("to") or ""), fragile=fragile)
     if sender is None:
+        if fragile and not free_webmail(str(item.get("to") or "")):
+            return {"action": "wait", "why": f"every ready mailbox is on bounce probation ({', '.join(sorted(fragile))}); a custom-domain recipient waits for a healthy one"}
         return {"action": "wait", "why": "the pool mailboxes' slots are held for partner notes; this deal waits for the primary mailbox"}
     return send_item(item, st, now, rng=rng, account=sender)
 
@@ -1496,10 +1667,30 @@ def is_opt_out(theirs: str) -> bool:
     return bool(_OPT_OUT_REPLY.search((theirs or "").strip()[:200]))
 
 
+def notify_desktop(title: str, text: str) -> None:
+    """A macOS notification with a sound, so a hot reply is seen while the agent is still at the desk. Best effort; never raises."""
+    if not HOT_NOTIFY:
+        return
+    clean = " ".join(str(text).split())[:180]
+    with contextlib.suppress(Exception):
+        subprocess.run(["osascript", "-e", f"display notification {json.dumps(clean)} with title {json.dumps(title)} sound name \"Glass\""], timeout=10, capture_output=True)
+
+
+def log_hot(label: str, street: str, who: str, reasons: list[str]) -> None:
+    """One line per hot reply in logs/hot_replies.log: time, mailbox, street, reasons. Never the reply text."""
+    with contextlib.suppress(Exception):
+        HOT_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with HOT_LOG_PATH.open("a") as fh:
+            fh.write(f"{datetime.now(ET):%Y-%m-%d %H:%M:%S} ET  {label}  {street}  <{who}>  {'; '.join(reasons)}\n")
+
+
 def deal_reply_body(street: str, sender: str, when: str, theirs: str, our_subject: str, sent_at: str,
-                    tag: str = SELF_TAG, mailbox: str = "", opted_out: bool = False) -> tuple[str, str]:
-    subject = f"{tag} {street}" + (" (OPT-OUT)" if opted_out else "")
-    body = (f"New reply on {street}\n\nFrom: {sender}\nTo mailbox: {mailbox or 'primary'}\nWhen: {when}\nOur note: \"{our_subject}\" (sent {sent_at or 'earlier'})\n\n"
+                    tag: str = SELF_TAG, mailbox: str = "", opted_out: bool = False, hot: list[str] | None = None) -> tuple[str, str]:
+    subject = ("[HOT] " if hot else "") + f"{tag} {street}" + (" (OPT-OUT)" if opted_out else "")
+    phones = phones_in(theirs)
+    call = (f"HOT REPLY ({'; '.join(hot)}). CALL NOW: " + (", ".join(f"{p} (tel:{re.sub(chr(92) + 'D', '', p)})" for p in phones) if phones
+                                                            else "no number in the reply: it is in their signature or the listing") + "\n\n") if hot else ""
+    body = (call + f"New reply on {street}\n\nFrom: {sender}\nTo mailbox: {mailbox or 'primary'}\nWhen: {when}\nOur note: \"{our_subject}\" (sent {sent_at or 'earlier'})\n\n"
             f"--- their words (quoted history removed) ---\n{theirs or '(no text; open the thread in Gmail)'}\n---\n\n"
             + ("They asked to stop: the address is on the do-not-contact list for EVERY mailbox. Nothing more will be sent to them.\n\n" if opted_out else "")
             + "Answer it in the same Gmail thread" + (f" ({mailbox})" if mailbox else "")
@@ -1584,13 +1775,30 @@ def poll_inbox(st: dict[str, Any], book: dict[str, dict[str, Any]], now: datetim
             street = info.get("street") or street_of_subject(subject)
             partner = info.get("track") == "partner"
             theirs = strip_quoted(text)
+            said = classify_thread_status(theirs)
+            if said and street and not partner:
+                set_thread_status(street, said, "their reply says so", "reply")     # never overwrites what the operator marked
+                counts["marked_" + said] = counts.get("marked_" + said, 0) + 1
             opted_out = is_opt_out(theirs)
             if opted_out:                                       # CAN-SPAM: honored at once, for EVERY mailbox (the list is by address)
                 for addr in {sender, who}:
                     if addr and "@" in addr and addr not in st["do_not_contact"]:
                         st["do_not_contact"].append(addr)
+                for dom in opt_out_domains(sender, who):        # and their firm: nobody else at that company is written to either
+                    if f"@{dom}" not in st["do_not_contact"]:
+                        st["do_not_contact"].append(f"@{dom}")
+                        log(f"OPT-OUT domain @{dom}: added to do-not-contact (not a free-mail or national-franchise domain)")
                 counts["opt_outs"] = counts.get("opt_outs", 0) + 1
                 log(f"OPT-OUT {sender}: added to do-not-contact")
+            hot = hot_signal(theirs) if HOT_ALERTS and not opted_out else []
+            phones = phones_in(theirs)
+            if hot:                                             # the operator should call while the agent is still at the desk: ONE crisp [CALL-NOW] first
+                counts["hot"] = counts.get("hot", 0) + 1
+                cn_subj, cn_body = hra.build_call_now(street=street, sender_name=hra.display_name(str(hdr.get("From") or ""), sender), sender=sender, reasons=hot, text=theirs,
+                                                      mailbox=user, phones=phones, listing_phone=str(info.get("phone") or ""), hub=str(info.get("hub") or ""), partner=partner)
+                summarize(cn_subj, cn_body)
+                notify_desktop(f"CALL NOW: {street}", f"{'; '.join(hot)}" + (f". Call {phones[0]}" if phones else ""))
+                log_hot("PARTNER" if partner else "DEAL", street, user.partition("@")[0], hot)
             subj, body = deal_reply_body(street, sender, str(hdr.get("Date") or ""), theirs, info.get("subject", ""),
                                          info.get("ts", ""), tag=PARTNER_TAG if partner else SELF_TAG, mailbox=user, opted_out=opted_out)
             if not primary_mailbox:
@@ -1706,7 +1914,7 @@ def inbound_messages(account: Account, now: datetime, days: int = 14) -> list[di
             since = (now - timedelta(days=days)).strftime("%d-%b-%Y")
             typ, data = conn.search(None, "SINCE", since)
             ids = (data[0].split() if typ == "OK" and data and data[0] else [])[-1500:]
-            for _uid, msg in _fetch_headers(conn, ids, "FROM SUBJECT DATE MESSAGE-ID AUTO-SUBMITTED"):
+            for _uid, msg in _fetch_headers(conn, ids, "FROM SUBJECT DATE MESSAGE-ID AUTO-SUBMITTED IN-REPLY-TO REFERENCES"):
                 sender = email.utils.parseaddr(str(msg.get("From") or ""))[1].lower()
                 subject = str(msg.get("Subject") or "")
                 try:
@@ -1717,7 +1925,8 @@ def inbound_messages(account: Account, now: datetime, days: int = 14) -> list[di
                 bounce = bool(_REAL_BOUNCE_SENDER.match(sender)) or bool(re.search(r"(?i)delivery status notification|undeliverable|mail delivery", subject))
                 auto = bool(_AUTO.search(subject)) or str(msg.get("Auto-Submitted") or "").lower().startswith("auto")
                 out.append({"from": sender, "subject": subject, "ts": when, "mid": str(msg.get("Message-ID") or "").strip(),
-                            "kind": "bounce" if bounce else "auto" if auto else "mail", "folder": label})
+                            "kind": "bounce" if bounce else "auto" if auto else "mail", "folder": label,
+                            "thread": f"{msg.get('In-Reply-To') or ''} {msg.get('References') or ''}"})
     finally:
         with contextlib.suppress(Exception):
             conn.logout()
@@ -1791,6 +2000,8 @@ def poll_spam(st: dict[str, Any], book: dict[str, dict[str, Any]], now: datetime
                           "Open Gmail, go to Spam, open it, press \"Not spam\" and answer it. The sender will not get a follow-up bump while this is open.")
                 counts["spam_replies"] += 1
                 alerts += 1
+                notify_desktop(f"Reply in SPAM: {street}", f"{sender} answered; open Gmail > Spam > Not spam")
+                log_hot("SPAM", street, user.partition("@")[0], ["reply is in the spam folder"])
                 st["spam_replies"] = {**(st.get("spam_replies") or {}), sender: utc_iso(now)}
                 if mid:
                     st["replies_seen"][mid] = utc_iso(now)
@@ -1906,6 +2117,41 @@ def touch2_paused(now: datetime) -> str | None:
     return "Touch 2 is paused until you run --resume-touch2" if nb == _FAR_FUTURE else f"Touch 2 is paused until {nb.astimezone(ET):%a %b %-d %-I:%M %p} ET"
 
 
+def cmd_reserve(args: argparse.Namespace) -> int:
+    now = now_et()
+    if args.clear_reserve:
+        atomic_write_json(PRIMARY_RESERVE_PATH, {"slots": 0})
+        print("primary reserve cleared")
+        return 0
+    until = parse_when(args.until) if args.until else now + timedelta(hours=4)
+    atomic_write_json(PRIMARY_RESERVE_PATH, {"slots": int(args.reserve_primary), "until": until.isoformat(), "set": utc_iso(now)})
+    cap = account_cap(load_accounts()[0], load_state(), now)
+    print(f"primary reserve: {args.reserve_primary} slot(s) until {until.astimezone(ET):%a %b %-d %-I:%M %p} ET; the primary may send {cap} cold e-mail(s) until then (your own Gmail sends still count against its rolling 24 h)")
+    return 0
+
+
+def cmd_thread(args: argparse.Namespace) -> int:
+    book_all = load_thread_status()
+    if args.list_threads or not args.thread:
+        for key, v in sorted(book_all.items()):
+            print(f"{key:<32} {v.get('status'):<15} {v.get('src', ''):<9} {v.get('note', '')}")
+        print(f"{len(book_all)} marked thread(s)")
+        return 0
+    if not args.thread_status:
+        print("add --thread-status under_contract | sold | dead | active")
+        return 2
+    needle = normalize_street(args.thread)
+    st = load_state()
+    streets = sorted({normalize_street(r.get("street")) for r in st["sends"] if not is_partner(r) and r.get("street")})
+    hits = [k for k in streets if needle and needle in k]
+    if len(hits) != 1:
+        print(f"{args.thread!r} matches {len(hits)} sent houses" + (": " + ", ".join(hits[:6]) if hits else "") + ": use more of the street")
+        return 2
+    set_thread_status(hits[0], args.thread_status, args.thread_note or "set by the operator", "operator")
+    print(f"{hits[0]}: marked {args.thread_status}; no Touch-2 bump will go to it")
+    return 0
+
+
 def cmd_touch2_control(args: argparse.Namespace) -> int:
     now = now_et()
     if args.resume_touch2:
@@ -1964,11 +2210,14 @@ def touch2_item(rec: dict[str, Any], qitem: dict[str, Any] | None) -> dict[str, 
 
 
 def responded(rec: dict[str, Any], inbound: list[dict[str, Any]], own: set[str]) -> bool:
-    """Any message (reply, auto-reply or bounce) in the sending mailbox since the send, from that agent or naming that street."""
+    """Any message (reply, auto-reply or bounce) in `inbound` since the send that comes from that agent, names that street, or sits in the thread of OUR
+    message (its In-Reply-To / References hold our Message-ID: a colleague or an alternate address answering the same e-mail)."""
     sent_at = parse_iso(rec.get("timestamp")) or datetime.min.replace(tzinfo=timezone.utc)
     key = normalize_street(rec.get("street"))
     to = str(rec.get("to") or "").lower()
-    return any(m["ts"] >= sent_at - timedelta(minutes=1) and m["from"] not in own and (m["from"] == to or street_in(m["subject"], key)) for m in inbound)
+    mid = str(rec.get("message_id") or "").strip()
+    return any(m["ts"] >= sent_at - timedelta(minutes=1) and m["from"] not in own
+               and (m["from"] == to or street_in(m["subject"], key) or bool(mid and mid in str(m.get("thread") or ""))) for m in inbound)
 
 
 def touch2_turn(st: dict[str, Any], now: datetime, total_cap: int, *, fresh_waiting: bool) -> bool:
@@ -1984,6 +2233,122 @@ def touch2_turn(st: dict[str, Any], now: datetime, total_cap: int, *, fresh_wait
     return True
 
 
+# -- thread status (the operator's word, or a reply that says so) and ONE answer to "is this conversation still live?" -----------------------------
+classify_thread_status = hra.classify_thread_status
+phones_in = hra.phones_in
+hot_signal = hra.hot_signal
+THREAD_STATUS_PATH = DROPS / "thread_status.json"        # {"<normalized street>": {"status", "note", "src", "set"}}: read on every tick, no restart
+THREAD_STATUSES = ("under_contract", "sold", "dead", "active")
+
+
+def load_thread_status() -> dict[str, dict[str, Any]]:
+    raw = read_json(THREAD_STATUS_PATH, {})
+    return raw if isinstance(raw, dict) else {}
+
+
+def set_thread_status(street: str, status: str, note: str = "", src: str = "operator", *, keep_operator: bool = True) -> str:
+    """Record a thread's status under its normalized street. A reply-derived status never overwrites one the operator set. Returns the key."""
+    if status not in THREAD_STATUSES:
+        raise ValueError(f"status must be one of {', '.join(THREAD_STATUSES)}")
+    key = normalize_street(street)
+    with file_lock("threads"):
+        book = load_thread_status()
+        if keep_operator and src != "operator" and (book.get(key) or {}).get("src") == "operator":
+            return key
+        book[key] = {"status": status, "note": note[:160], "src": src, "set": utc_iso(datetime.now(timezone.utc))}
+        atomic_write_json(THREAD_STATUS_PATH, book)
+    return key
+
+
+def thread_status_of(key: str, book: dict[str, dict[str, Any]] | None = None) -> dict[str, Any] | None:
+    book = load_thread_status() if book is None else book
+    return book.get(key)
+
+
+def our_message_ids(st: dict[str, Any]) -> set[str]:
+    return {str(r.get("message_id") or "").strip() for r in st.get("sends") or [] if r.get("message_id")}
+
+
+def operator_engaged(rec: dict[str, Any], sent: SentIndex | None, our_mids: set[str]) -> bool:
+    """The operator wrote to this agent (or about this street) after our e-mail, in ANY form (a typed reply with or without "Re:", a phone-driven
+    follow-up, a forward): a Gmail Sent message that is not one of our own sends (its Message-ID is not in our records) and is not a note to ourselves.
+    Our own original and our own bump are excluded by Message-ID, never by timestamp: the Sent copy of an e-mail can be dated an hour after
+    its record when the Mac slept mid-send (2026-11-23: three of our originals read as "operator replies" that way)."""
+    if sent is None:
+        return False
+    sent_at = parse_iso(rec.get("timestamp")) or datetime.min.replace(tzinfo=timezone.utc)
+    key = normalize_street(rec.get("street"))
+    to = str(rec.get("to") or "").lower()
+    own = {a.user.lower() for a in load_accounts()}
+    for entry in sent.messages:
+        when, addrs, subject = entry[0], entry[1], entry[2]
+        mid = str(entry[3]).strip() if len(entry) > 3 else ""
+        if when < sent_at + timedelta(minutes=1) or (mid and mid in our_mids) or not (set(addrs) - own):
+            continue
+        if to in addrs or street_in(subject, key):
+            return True
+    return False
+
+
+@dataclass
+class Touch2Plan:
+    eligible: list[dict[str, Any]] = field(default_factory=list)
+    skipped: dict[str, str] = field(default_factory=dict)        # street -> why it is not bumped (the conversation is live / stopped / marked)
+    unreadable: dict[str, str] = field(default_factory=dict)     # mailbox id -> exception name
+
+
+def touch2_skip_reason(rec: dict[str, Any], *, ctx: Context | None, queue: list[dict[str, Any]], inbound_by_acct: dict[str, list[dict[str, Any]]],
+                       unreadable: dict[str, str], sent: SentIndex | None, own: set[str], our_mids: set[str], statuses: dict[str, dict[str, Any]]) -> str | None:
+    """Why a due (or soon due) bump must NOT go out because the conversation is live, stopped or marked; None = nothing in the way. ONE function, used by
+    the sender and by the pipeline board, so the board can never list a bump the sender would skip (or the reverse)."""
+    to = str(rec["to"]).lower()
+    key = normalize_street(rec.get("street"))
+    if ctx is not None and (dnc_hit(to, ctx.dnc) or to in ctx.bounced):
+        return "stopped address (do-not-contact or bounced)"
+    qitem = next((i for i in queue if i.get("street_key") == key or i.get("to") == to), None)
+    if qitem and (qitem.get("held") or qitem.get("hand_only")):
+        return "held or hand-only"
+    status = thread_status_of(key, statuses)
+    if status:
+        return f"marked {status['status']}" + (f" ({status['src']})" if status.get("src") else "")
+    acct = rec_account(rec)
+    if acct in unreadable:
+        return f"cannot tell: the sending mailbox is unreadable ({unreadable[acct]})"
+    if operator_engaged(rec, sent, our_mids):
+        return "you already wrote to them after our e-mail"
+    if ctx is not None and any(sub.startswith("re ") and street_in(sub, key) for sub in ctx.sent.subjects):
+        return "a follow-up is already in Sent"
+    for acct_id, msgs in inbound_by_acct.items():           # a reply to ANY of our mailboxes (INBOX or Spam) answers the thread
+        if responded(rec, msgs, own):
+            return "they replied" + ("" if acct_id == acct else f" (to {acct_id}, not the sending mailbox)")
+    return None
+
+
+def touch2_plan(st: dict[str, Any], queue: list[dict[str, Any]], ctx: Context | None, accounts: list[Account], now: datetime, *,
+                due: list[dict[str, Any]] | None = None, sent: SentIndex | None = None,
+                inbound_fn: Callable[[Account], list[dict[str, Any]]] | None = None) -> Touch2Plan:
+    """Which due bumps survive the conversation checks, and why each other one doesn't. Reads every mailbox's INBOX + Spam once; the SENDING
+    mailbox must be readable (otherwise "can't tell": no bump), the others are best effort."""
+    plan = Touch2Plan()
+    inbound_fn = inbound_fn or (lambda a: inbound_messages(a, now))
+    inbound: dict[str, list[dict[str, Any]]] = {}
+    for a in accounts:
+        try:
+            inbound[a.id] = inbound_fn(a)
+        except Exception as exc:                                # noqa: BLE001
+            plan.unreadable[a.id] = type(exc).__name__
+    sent = sent if sent is not None else (ctx.sent if ctx is not None else None)
+    own = {a.user.lower() for a in load_accounts()}
+    statuses, mids = load_thread_status(), our_message_ids(st)
+    for rec in (due if due is not None else touch2_due(st, now)):
+        why = touch2_skip_reason(rec, ctx=ctx, queue=queue, inbound_by_acct=inbound, unreadable=plan.unreadable, sent=sent, own=own, our_mids=mids, statuses=statuses)
+        if why:
+            plan.skipped[str(rec.get("street"))] = why
+        else:
+            plan.eligible.append(rec)
+    return plan
+
+
 def pick_touch2(st: dict[str, Any], queue: list[dict[str, Any]], ctx: Context, usable: list[Account], now: datetime
                 ) -> tuple[dict[str, Any], Account] | None:
     """The first due bump that passes every check: its own mailbox is ready, nobody answered (its inbox is read: unreadable = no bump), the
@@ -1993,29 +2358,22 @@ def pick_touch2(st: dict[str, Any], queue: list[dict[str, Any]], ctx: Context, u
     due = touch2_due(st, now)
     if not due:
         return None
-    by_id = {a.id: a for a in usable}
-    own = {a.user.lower() for a in load_accounts()}
+    plan = touch2_plan(st, queue, ctx, load_accounts(), now, due=due)         # the same answer the pipeline board prints
     logged = st.setdefault("touch2_skips", {})
-    for rec in due[:25]:
+    st["touch2_plan"] = {"at": utc_iso(now), "due": len(due), "eligible": len(plan.eligible),
+                         "skipped": {k: v for k, v in sorted(Counter(re.sub(r" \(.*", "", w) for w in plan.skipped.values()).items())}}
+    for box, why in plan.unreadable.items():
+        if logged.get(f"inbox:{box}") != utc_iso(now)[:13]:
+            logged[f"inbox:{box}"] = utc_iso(now)[:13]
+            log(f"touch 2 waits for {box}: mailbox unreadable ({why})")
+    by_id = {a.id: a for a in usable}
+    for rec in plan.eligible[:25]:
         acct = by_id.get(rec_account(rec))
         to = str(rec["to"]).lower()
         key = normalize_street(rec.get("street"))
-        if acct is None or to in ctx.dnc or to in ctx.bounced:
-            continue
+        if acct is None or (acct.id in fragile_ids(st, load_accounts(), now) and not free_webmail(to)):
+            continue                                    # (a bump leaves from the mailbox that sent the original: a fragile one takes free-mail recipients only)
         qitem = next((i for i in queue if i.get("street_key") == key or i.get("to") == to), None)
-        if qitem and qitem.get("held"):
-            continue
-        if any(s.startswith("re ") and street_in(s, key) for s in ctx.sent.subjects):
-            continue                                            # a follow-up (ours or the operator's) is already in Sent
-        try:
-            inbound = inbound_messages(acct, now)
-        except Exception as exc:                                # noqa: BLE001 - can't tell whether they answered: no bump
-            if logged.get("inbox") != utc_iso(now)[:13]:
-                logged["inbox"] = utc_iso(now)[:13]
-                log(f"touch 2 waits: {acct.label} inbox unreadable ({type(exc).__name__})")
-            continue
-        if responded(rec, inbound, own):
-            continue
         gate = pg.followup_gate(qitem or {"to": to}, live=True)
         if not gate.ok:
             if not gate.hold and logged.get(key) != gate.reason:
@@ -2102,7 +2460,8 @@ def crm_snapshot(st: dict[str, Any], now: datetime, inbound: dict[str, Any], que
             k = by_addr.get(tt["addr"]) or next((k for sk, k in street_keys.items() if street_in(tt["subject"], sk)), None)
             if k:
                 threads[k]["last_out"] = max(threads[k]["last_out"], tt["ts"])
-    for when, addrs, subject in (sent.messages if sent else []):    # the Sent folders: replies typed straight into Gmail, which no log of ours has
+    for entry in (sent.messages if sent else []):                   # the Sent folders: replies typed straight into Gmail, which no log of ours has
+        when, addrs, subject = entry[0], entry[1], entry[2]
         mine = {a for a in addrs if a not in own}
         if not mine:                                            # a note to ourselves is no touch on anyone
             continue
@@ -2122,18 +2481,28 @@ def crm_snapshot(st: dict[str, Any], now: datetime, inbound: dict[str, Any], que
         if th["kind"] == "partner":
             qi = q_by_addr.get(th["addr"]) or {}
             buyers.setdefault(str(qi.get("market") or qi.get("state") or "unknown hub"), []).append(th)
-    # Touch 2: due now (and unanswered), and still waiting
+    # Touch 2: the SAME plan the sender uses (replies in any mailbox, thread headers, Spam, your own Sent follow-ups, marked threads), so the board
+    # never lists a bump the sender would skip (2026-11-26: 329 Stanley / 1028 N 45th / 433 Oakwood / 751 Sunbury read as "waiting" on the old board)
     inbound_ok = {k: v for k, v in inbound.items() if not isinstance(v, str)}
     due = touch2_due(st, now)
-    eligible = [r for r in due if not responded(r, inbound_ok.get(rec_account(r), []), own) and rec_account(r) in inbound_ok]
-    waiting = []
+    accounts_all = load_accounts()
+    queue_all = list(queue)
+    plan = touch2_plan(st, queue_all, None, accounts_all, now, due=due, sent=sent,
+                       inbound_fn=lambda a: inbound_ok[a.id] if a.id in inbound_ok else (_ for _ in ()).throw(RuntimeError(str(inbound.get(a.id) or "unreadable"))))
+    eligible = plan.eligible
     nb = touch2_not_before()
     hold_until = nb.astimezone(timezone.utc) if nb and nb != _FAR_FUTURE else None
+    statuses, mids, own_set = load_thread_status(), our_message_ids(st), {a.user.lower() for a in accounts_all}
+    waiting, suppressed = [], dict(plan.skipped)
     for r in st["sends"]:
         if r.get("kind") == "touch2" or is_partner(r) or r.get("status") != "sent" or r.get("touch2_sent_at") or r in due:
             continue
         ts = parse_iso(r.get("timestamp"))
         if ts is None or now_utc - ts > timedelta(days=TOUCH2_MAX_AGE_DAYS) or normalize_street(r.get("street")) in (st.get("touch2_sent") or {}):
+            continue
+        why = touch2_skip_reason(r, ctx=None, queue=queue_all, inbound_by_acct=inbound_ok, unreadable=plan.unreadable, sent=sent, own=own_set, our_mids=mids, statuses=statuses)
+        if why:                                                 # not yet due, but already answered / marked: never listed as waiting
+            suppressed[str(r.get("street"))] = why
             continue
         eta = ts + timedelta(hours=TOUCH2_AFTER_HOURS)
         while weekdays_between(ts, eta) < TOUCH2_MIN_WEEKDAYS:
@@ -2154,13 +2523,14 @@ def crm_snapshot(st: dict[str, Any], now: datetime, inbound: dict[str, Any], que
         nxt = (recs[len(recs) - cap]["_ts"] + timedelta(hours=24)) if len(recs) >= cap else None
         early = POOL_EARLY_BRAKE if not a.primary else EARLY_BRAKE
         boxes.append({"label": a.label, "primary": a.primary, "cap": cap, "used": used, "open": max(0, cap - used), "day": account_day(st, a, now),
-                      "paused": (p or {}).get("why"), "hard24": hard_bounces_in(st, now, 24, a.id), "hard7": hard7,
+                      "paused": (p or {}).get("why"), "hard24": hard_bounces_in(st, now, 24, a.id), "hard7": hard7, "throttle": bounce_health_factor(st, a, now), "fragile": fragile_cap(st, a, now),
                       "soft7": sum(1 for e in events if e.get("kind") == "soft"), "sends7": week, "next_open": nxt, "early": early,
                       "inbox_error": inbound.get(a.id) if isinstance(inbound.get(a.id), str) else None})
     ctx = Context.build(st, SentIndex(), log_path=log_path, check_dns=False)
     supply = {"deals": live_count(queue, ctx, now), "partners": live_count(partners, ctx, now)}
     return {"now": now, "sellers": sellers, "buyers": buyers, "touch2_eligible": eligible, "touch2_waiting": sorted(waiting, key=lambda w: w["eta"]),
-            "boxes": boxes, "supply": supply, "touch2_pause": touch2_paused(now), "sent_error": sent_error}
+            "boxes": boxes, "supply": supply, "touch2_pause": touch2_paused(now), "sent_error": sent_error,
+            "touch2_suppressed": suppressed, "touch2_due_total": len(due)}
 
 
 def crm_actions(snap: dict[str, Any]) -> list[str]:
@@ -2177,7 +2547,7 @@ def crm_actions(snap: dict[str, Any]) -> list[str]:
     lines.append(f"2. {len(bowed)} warm buyer(s) waiting on you ({', '.join(sorted({h for h, _ in bowed}))})." if bowed
                  else f"2. No buyer is waiting on you ({sum(len(v) for v in buyers.values())} warm across {len(buyers)} hub(s)).")
     n2, w2 = len(snap["touch2_eligible"]), snap["touch2_waiting"]
-    lines.append(f"3. Touch 2: {n2} unanswered deal e-mail(s) due for the one-time bump" + (f" ({snap['touch2_pause']})" if snap.get("touch2_pause") else "") + (f"; next {w2[0]['street']} on {w2[0]['eta'].astimezone(ET).strftime('%a %-I %p')}." if w2 else "."))
+    lines.append(f"3. Touch 2: {n2} unanswered deal e-mail(s) due for the one-time bump" + (f" ({snap['touch2_pause']})" if snap.get("touch2_pause") else "") + (f"; {len(snap['touch2_suppressed'])} more suppressed (replied / you wrote / marked)" if snap.get("touch2_suppressed") else "") + (f"; next {w2[0]['street']} on {w2[0]['eta'].astimezone(ET).strftime('%a %-I %p')}." if w2 else "."))
     bad = [b for b in boxes if b["paused"] or b["hard24"] >= b["early"] - 1 or b["inbox_error"]]
     lines.append("4. Mailbox watch: " + "; ".join(f"{b['label']} {('PAUSED: ' + b['paused'][:50]) if b['paused'] else ('inbox unreadable' if b['inbox_error'] else str(b['hard24']) + ' hard bounce(s) in 24 h, one from the brake')}"
                                                    for b in bad) + "." if bad else f"4. All {len(boxes)} mailboxes unpaused and clear of the brake ({sum(b['open'] for b in boxes)} slots open).")
@@ -2207,12 +2577,18 @@ def crm_markdown(snap: dict[str, Any]) -> str:
         out += [f"- {r.get('street')} to {r['to']} (sent {parse_iso(r['timestamp']).astimezone(ET).strftime('%a %-I:%M %p')}, from {rec_account(r)})" for r in snap["touch2_eligible"]]
     else:
         out.append("Nothing due right now.")
+    sup = snap.get("touch2_suppressed") or {}
+    if sup:
+        out += ["", f"Suppressed, no bump will go (the conversation is live, stopped or marked): {len(sup)} of {snap.get('touch2_due_total', 0)} due or soon due"]
+        out += [f"- {street}: {why}" for street, why in sorted(sup.items())[:40]]
     if snap["touch2_waiting"]:
         out += ["", "Waiting for the 72-hour / 3-weekday mark:"] + [f"- {w['street']}: eligible {w['eta'].astimezone(ET).strftime('%a %b %-d %-I %p')}" for w in snap["touch2_waiting"][:15]]
     out += ["", "## (d) Mailbox capacity and bounce health", "", "| Mailbox | Day | Used / cap | Open | Next slot | Hard 24 h | Hard / sends 7 d | Soft 7 d | Status |", "|---|---:|---:|---:|---|---:|---|---:|---|"]
     for b in snap["boxes"]:
         rate = f"{b['hard7']}/{b['sends7']}" + (f" ({100 * b['hard7'] / b['sends7']:.0f}%)" if b["sends7"] else "")
-        status = ("PAUSED: " + b["paused"][:60]) if b["paused"] else ("inbox unreadable" if b["inbox_error"] else "ok")
+        status = ("PAUSED: " + b["paused"][:60]) if b["paused"] else ("inbox unreadable" if b["inbox_error"] else
+                                                                      (f"bounce probation: fragile, {b['fragile']} a day, free mail only" if b.get("fragile") else
+                                                                       f"bounce probation: {b['throttle']:.0%} of its cap" if b.get("throttle", 1) < 1 else "ok"))
         nxt = b["next_open"].astimezone(ET).strftime("%a %-I:%M %p") if b["next_open"] else "now"
         out.append(f"| {b['label']} | {b['day']} | {b['used']}/{b['cap']} | {b['open']} | {nxt if not b['open'] else 'now'} | {b['hard24']} | {rate} | {b['soft7']} | {status} |")
     return "\n".join(out) + "\n"
@@ -2475,6 +2851,7 @@ def cmd_dry_run(args: argparse.Namespace) -> int:
     return 0
 
 
+@with_lock("queue")
 def cmd_hold(args: argparse.Namespace) -> int:
     for path in (QUEUE_PATH, PARTNER_QUEUE_PATH):              # the needle is matched against the deal file and the partner file
         if path is PARTNER_QUEUE_PATH and not path.exists():
@@ -2571,8 +2948,9 @@ def cmd_presend_audit(args: argparse.Namespace) -> int:
     print(json.dumps(report, indent=1))
     live_states = [it.get("state") for it in load_queue() + load_partner_queue() if not it.get("held")]
     rules = state_rules()
-    print(f"state gate ({rules.source}): blocked {', '.join(sorted(rules.blocked))}; no buyer marketing in {', '.join(sorted(rules.not_cleared))}; "
-          f"mailed with no explicit clearance (unreviewed): {', '.join(sg.unreviewed(live_states, rules)) or 'none'}")
+    print(f"state gate ({rules.source}): blocked {', '.join(sorted(rules.blocked))}; inquiry-only {', '.join(sorted(rules.not_cleared))}; "
+          f"allowed {', '.join(sorted(c for c, e in rules.entries.items() if e.status == 'allowed' and c not in rules.blocked))}; every other state refused; "
+          f"mailed with the attorney clearance still pending: {', '.join(sg.unreviewed(live_states, rules)) or 'none'}")
     if getattr(args, "verbose", False) or detail:
         for d in detail:
             print(f"  BLOCKED {d['track']:<8} {d['id']:<34} {d['item']:<40} {d['to']:<40} {d['why']}")
@@ -2589,6 +2967,8 @@ def cmd_status(_args: argparse.Namespace) -> int:
                       "disk_ok": disk_ok(), "queue": len(load_queue()), "partner_queue": len(load_partner_queue()),
                       "partner_sent_24h": sent_in_last(st, now, track="partner"), "free_gb": gb(free_bytes()),
                       "mailboxes": {a.label: {"id": a.id, "sent_24h": sent_in_last(st, now, account=a.id), "cap": account_cap(a, st, now),
+                                              "bounce_probation": (f"fragile: {fragile_cap(st, a, now)} a day, free-mail recipients only" if fragile_cap(st, a, now) is not None
+                                                                   else (f"{bounce_health_factor(st, a, now):.0%} of normal" if bounce_health_factor(st, a, now) < 1 else None)),
                                               "day": account_day(st, a, now), "paused": (pause_active(st, now, a.id) or {}).get("why")}
                                     for a in load_accounts()},
                       "touch2": touch2_paused(now) or "active",
@@ -2613,6 +2993,7 @@ def cmd_hold_mailbox(args: argparse.Namespace) -> int:
     return 0
 
 
+@with_lock("state")
 def cmd_resume(args: argparse.Namespace) -> int:
     """Clear the BRAKE pause of every mailbox that has one (or only `--resume ID`), and restart that mailbox's bounce count; another mailbox's
     count is untouched, an operator hold (`--hold-mailbox`) is never released here, and the bounced addresses stay off every list."""
@@ -2630,16 +3011,19 @@ def cmd_resume(args: argparse.Namespace) -> int:
         print(f"no such mailbox: {wanted!r}")
         return 2
     st["bounce_events"] = [ev for ev in st["bounce_events"] if rec_account(ev) not in ids] if ids else st["bounce_events"]
+    bump_epoch(st)                                              # the daemon, mid-cycle, must not write its older pause back over this
     save_state(st)
     print(f"brake pause cleared for: {', '.join(ids) or 'none (nothing was braked)'} (their bounce count starts again; bounced addresses stay off the list)")
     return 0
 
 
+@with_lock("state")
 def cmd_dnc(args: argparse.Namespace) -> int:
     st = load_state()
     addr = args.dnc.strip().lower()
     if addr not in st["do_not_contact"]:
         st["do_not_contact"].append(addr)
+    bump_epoch(st)
     save_state(st)
     listed = sorted(load_dnc() | {addr})                       # also the plain file, which a running daemon never overwrites
     atomic_write_json(DNC_PATH, listed)
@@ -2664,6 +3048,38 @@ def single_instance():
         fh.close()
 
 
+SNIPER_CONTROL_PATH = DROPS / "sniper_control.json"      # {"daily": true, "auto_release": 0}: written by `bom_price_drop_sniper.py --daily on|off`
+SNIPER_AT = (6, 30)                                       # the first daemon cycle after this time each day starts the sniper (late is better than never)
+SNIPER_SCRIPT = ROOT / "scripts" / "bom_price_drop_sniper.py"
+
+
+def sniper_settings() -> dict[str, Any]:
+    raw = read_json(SNIPER_CONTROL_PATH, {})
+    return raw if isinstance(raw, dict) else {}
+
+
+def tick_sniper(now: datetime, st: dict[str, Any]) -> str | None:
+    """Once a day, start the Back-on-Market / price-drop sniper in the background (it stages held, gated, price-free openers; it never sends).
+    OFF until the operator turns it on (`python scripts/bom_price_drop_sniper.py --daily on`). Returns what it did, for the log."""
+    ctl = sniper_settings()
+    n = now.astimezone(ET)
+    day = n.strftime("%Y-%m-%d")
+    if not ctl.get("daily") or (n.hour, n.minute) < SNIPER_AT or st.get("sniper_day") == day:
+        return None
+    st["sniper_day"] = day                                      # claimed before it starts: a crash never starts it twice
+    save_state(st)
+    cmd = [sys.executable, str(SNIPER_SCRIPT), "--pull", "--stage-queue"] + (["--auto-release", str(int(ctl["auto_release"]))] if ctl.get("auto_release") else [])
+    try:
+        (ROOT / "logs").mkdir(exist_ok=True)
+        with open(ROOT / "logs" / "sniper.log", "a") as out:
+            subprocess.Popen(cmd, cwd=str(ROOT), stdout=out, stderr=out, start_new_session=True)
+    except Exception as exc:                                    # noqa: BLE001 - the sniper never stops the sender
+        log(f"sniper did not start: {type(exc).__name__}")
+        return "failed"
+    log("sniper started (back-on-market / price-drop scan; staged openers wait held for your release)")
+    return "started"
+
+
 def one_cycle(start_at: datetime | None) -> dict[str, Any]:
     now = now_et()
     st = load_state()
@@ -2674,6 +3090,7 @@ def one_cycle(start_at: datetime | None) -> dict[str, Any]:
         partners = []
         log(f"partner queue unreadable ({type(exc).__name__}): partners skipped this cycle")
     out: dict[str, Any] = {}
+    out["sniper"] = tick_sniper(now, st)
     out["poll"] = tick_poll(now, st, queue + partners)
     st = load_state()                                           # the poll saved its own changes
     out["watchdog"] = tick_watchdog(now, st)
@@ -2755,6 +3172,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--pause-touch2", nargs="?", const="indefinite", metavar="WHEN",
                     help="no Touch-2 bump before WHEN (Eastern: 2026-11-30 or 2026-11-30 08:30); with no time, until --resume-touch2. Fresh deals and partner notes are not affected")
     ap.add_argument("--resume-touch2", action="store_true", help="lift the Touch-2 pause (the built-in default pause too)")
+    ap.add_argument("--reserve-primary", type=int, metavar="N", help="keep N of the primary mailbox's daily slots for your own manual sends, until --until (default: 4 hours)")
+    ap.add_argument("--until", metavar="WHEN", help="with --reserve-primary: Eastern time the reserve ends, e.g. '2026-11-27 11:00'")
+    ap.add_argument("--clear-reserve", action="store_true", help="release the primary-mailbox reserve")
+    ap.add_argument("--thread", metavar="STREET", help="with --thread-status: the sent house this applies to (a unique part of its street)")
+    ap.add_argument("--thread-status", choices=THREAD_STATUSES, help="mark --thread under_contract / sold / dead / active: no Touch-2 bump ever goes to it")
+    ap.add_argument("--thread-note", default="", help="with --thread-status: a short reason")
+    ap.add_argument("--list-threads", action="store_true", help="show every thread marked with --thread-status and what Touch 2 will do on Monday")
     ap.add_argument("--health-check", action="store_true", help="disk + queue watchdog now (the daemon runs it at 8:00 AM ET); trims "
                                                                 "scratch files only when under 3 GB free")
     ap.add_argument("--daily-digest", action="store_true", help="mail the [AUTOPILOT-DAILY] digest now (the daemon does at 6:35 PM ET)")
@@ -2771,6 +3195,10 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_hold(args)
     if args.pause_touch2 is not None or args.resume_touch2:
         return cmd_touch2_control(args)
+    if args.thread or args.thread_status or args.list_threads:
+        return cmd_thread(args)
+    if args.reserve_primary is not None or args.clear_reserve:
+        return cmd_reserve(args)
     if args.export_crm:
         snap = export_crm()
         print(f"wrote {CRM_PATH}")

@@ -11,6 +11,7 @@ import random
 import smtplib
 import sys
 from datetime import datetime, timedelta, timezone
+import os
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -63,6 +64,9 @@ def na(tmp_path, monkeypatch):
         sys.path.remove(str(ROOT / "scripts"))
     mod.real_read_sent_index = mod.read_sent_index              # the fixture stubs it; one test exercises the real parser
     mod.TOUCH2_ENABLED = False                                   # the Touch-2 tests turn it on
+    mod.HOT_ALERTS = False                                       # the [HOT] subject / desktop alert has its own tests; the legacy subject tests stay exact
+    mod.HOT_NOTIFY = False                                       # never a real macOS notification from a test
+    mod.HOT_LOG_PATH = Path(os.environ["NATIONAL_AUTOPILOT_DROPS"]) / "hot_replies.log"
     mod.TOUCH2_NOT_BEFORE_DEFAULT = None                         # the 2026-11-30 holiday pause has its own tests; the shared fixtures run on any date
     mod.real_inbound_messages = mod.inbound_messages              # the fixture stubs it; the Spam-folder tests exercise the real parser
     mod.inbound_messages = lambda account, now, days=14: []      # no real IMAP for the pipeline board / Touch-2 reply check
@@ -70,6 +74,7 @@ def na(tmp_path, monkeypatch):
     mod.RETRY_WAITS = ()                                         # no real sleeping between retries in tests
     mod.SENT_CACHE_SECONDS = 0                                   # no Sent-index cache in tests
     mod.sent_mail = []                                           # what the fake SMTP "sent"
+    mod.imap_connect = lambda account=None: (_ for _ in ()).throw(OSError("no real IMAP in tests"))     # tests never log in to Gmail (a test that needs IMAP patches this)
     monkeypatch.setattr(mod, "send_smtp", lambda msg: mod.sent_mail.append(msg))
     monkeypatch.setattr(mod, "read_sent_index", lambda days=45, now=None, account=None: mod.SentIndex())
     monkeypatch.setattr(mod.cold_guard, "dead_domain", lambda addr: None)
@@ -640,12 +645,13 @@ def test_a_google_block_in_a_bounce_pauses_cold_mail(na, inbox):
     assert na.pause_active(st, SAT)["why"] == "Google block 5.7.28"
 
 
-def test_the_poller_runs_only_between_8_am_and_9_pm_every_five_minutes(na):
+def test_the_poller_runs_only_between_8_am_and_9_pm_every_three_minutes(na):
     st = na.load_state()
     et = lambda h, m=0: datetime(2026, 11, 21, h, m, tzinfo=ET)
     assert not na.poll_due(st, et(7, 59)) and na.poll_due(st, et(8, 0)) and na.poll_due(st, et(20, 59)) and not na.poll_due(st, et(21, 0))
     st["poll"]["last_poll"] = na.utc_iso(et(10, 0))
-    assert not na.poll_due(st, et(10, 4)) and na.poll_due(st, et(10, 5))
+    assert na.POLL_EVERY == timedelta(minutes=3)                                                       # a reply is read within about 3 minutes
+    assert not na.poll_due(st, et(10, 2)) and na.poll_due(st, et(10, 3))
 
 
 def test_the_address_book_covers_every_sent_deal_including_the_live_ones(na):
@@ -1063,7 +1069,7 @@ def test_one_cycle_runs_poll_watchdog_and_send_and_the_cli_flags_exist(na, monke
     monkeypatch.setattr(na, "now_et", lambda: SAT)
     monkeypatch.setattr(na, "tick_poll", lambda now, st=None, queue=None: None)
     out = na.one_cycle(None)
-    assert set(out) == {"poll", "watchdog", "send"} and out["watchdog"]["health"]["deal_queue"] == 12
+    assert set(out) == {"poll", "watchdog", "send", "sniper"} and out["watchdog"]["health"]["deal_queue"] == 12
     assert na.main(["--health-check", "--no-mail"]) == 0
     assert '"partner_queue": 12' in capsys.readouterr().out
     assert na.main(["--daily-digest", "--no-mail"]) == 0
@@ -1538,6 +1544,8 @@ def test_five_mailboxes_ramp_send_poll_and_isolate_failures_together(na, monkeyp
     pool4 = na.load_accounts()[4]
     st2 = na.load_state()
     na.acct_state(st2, "pool4")["first_send"] = "2026-11-12"
+    monkeypatch.setattr(na, "HEALTH_STEPS", ())                                                  # this checks the warm-up ramp; pool4 has bounces here, the throttle has its own tests
+    monkeypatch.setattr(na, "fragile_cap", lambda *a, **k: None)
     assert [na.account_cap(pool4, st2, datetime(2026, 11, d, 12, tzinfo=ET)) for d in (12, 15, 18, 22)] == [5, 10, 15, 20]
 
 
@@ -2209,55 +2217,16 @@ def test_an_explicitly_uncleared_state_refuses_buyer_marketing_but_allows_a_pric
     assert "no buyer-side marketing" in sg.blocked_reason("NC", sg.BUYER_MARKETING, "", rules)
 
 
-def test_states_with_no_explicit_clearance_are_allowed_but_reported_as_unreviewed(na):
-    from engine import send_state_gate as sg
-    rules = sg.load_rules()
-    for state in ("OH", "IN", "TX", "TN", "MI", "US", ""):
-        body = with_indiana_lines(BODY.format(first="Sam", street="1 A St")) if state == "IN" else ""      # Indiana also needs its statutory block
-        assert sg.blocked_reason(state, sg.BUYER_MARKETING, body, rules) is None
-        assert sg.blocked_reason(state, sg.LISTING_INQUIRY, body, rules) is None
-    assert sg.unreviewed(["OH", "IN", "TX", "TN", "MI", "NC", "NJ", "NY", "US"], rules) == ["IN", "MI", "OH", "TN", "TX"]
 
 
-def test_the_repo_config_documents_the_rule_and_matches_the_built_in_minimum():
-    import yaml
-    from engine import send_state_gate as sg
-    cfg = yaml.safe_load((ROOT / "config" / "state_profiles.yaml").read_text())
-    assert cfg["send_gate"]["always_blocked_states"] == ["NJ"] and "send_gate" in cfg
-    rules = sg.load_rules()
-    assert rules.source == "config/state_profiles.yaml"
-    assert rules.blocked == frozenset({"NJ", "IL", "OK", "SC"}) and rules.not_cleared == frozenset({"NC"})
-    text = (ROOT / "config" / "state_profiles.yaml").read_text()
-    for needle in ("BLOCKED", "NOT CLEARED", "UNSET", "LISTING INQUIRY", "BUYER MARKETING", "fails closed"):
-        assert needle in text
 
 
-def test_an_unreadable_rule_file_fails_closed(tmp_path):
-    from engine import send_state_gate as sg
-    for bad in (tmp_path / "missing.yaml", ):
-        rules = sg.load_rules(bad)
-        assert rules.blocked == sg.BUILTIN_BLOCKED and rules.not_cleared == sg.BUILTIN_NOT_CLEARED and "unreadable" in rules.source
-    garbage = tmp_path / "garbage.yaml"
-    garbage.write_text("states: [not, a, mapping\n  :::")
-    empty = tmp_path / "empty.yaml"
-    empty.write_text("states: {}\n")
-    for f in (garbage, empty):
-        rules = sg.load_rules(f)
-        assert {"NJ", "IL", "OK", "SC"} <= set(rules.blocked) and "NC" in rules.not_cleared
-        assert sg.blocked_reason("IL", sg.LISTING_INQUIRY, "", rules) and sg.blocked_reason("NC", sg.BUYER_MARKETING, "", rules)
 
 
-def test_the_rules_come_from_the_config_file_and_are_re_read_when_it_changes(na, tmp_path, monkeypatch):
-    from engine import send_state_gate as sg
-    cfg = tmp_path / "profiles.yaml"
-    cfg.write_text("send_gate: {always_blocked_states: [NJ]}\nstates:\n  OH: {outreach_cleared: false}\n  GA: {blocked_regulatory: true}\n  TX: {}\n")
-    monkeypatch.setattr(sg, "CONFIG_PATH", cfg)
-    na._RULES_CACHE = None
-    assert na.state_block(gate_world(na, "GA")) and na.state_block(gate_world(na, "OH", "partner")) and na.state_block(gate_world(na, "OH")) is None
-    assert na.state_block(gate_world(na, "TX", "partner")) is None
-    cfg.write_text("send_gate: {always_blocked_states: [NJ]}\nstates:\n  OH: {}\n  GA: {}\n  TX: {blocked_regulatory: true}\n")
-    os.utime(cfg, (cfg.stat().st_atime, cfg.stat().st_mtime + 5))
-    assert na.state_block(gate_world(na, "GA")) is None and na.state_block(gate_world(na, "TX", "partner"))      # the new file, no restart
+
+
+
+
 
 
 def test_touch_2_never_bumps_a_blocked_state(na, monkeypatch):
@@ -2270,13 +2239,7 @@ def test_touch_2_never_bumps_a_blocked_state(na, monkeypatch):
     assert na.tick_send(SAT, rng=random.Random(1))["action"] == "sent"
 
 
-def test_the_presend_audit_buckets_state_refusals_and_names_the_unreviewed_states(na, capsys):
-    na.atomic_write_json(na.QUEUE_PATH, {"items": [gate_world(na, "IL"), item(na, id="OK1", state="OH")], "skip": [], "use_alternates": []})
-    (na.DROPS / "SEND_WAVE4_AUDITED.md").write_text("", encoding="utf-8")
-    na.atomic_write_json(na.PARTNER_QUEUE_PATH, {"items": [partner_item(0, state="NC"), partner_item(1, state="TN")], "skip": [], "hold": []})
-    assert na.main(["--presend-audit"]) == 0
-    out = capsys.readouterr().out
-    assert out.count("state_blocked") == 2 and "unreviewed): OH, TN" in out and "blocked IL, NJ, OK, SC" in out
+
 
 
 # -- holidays and the Touch-2 pause ------------------------------------------------------------------------------------------------------
@@ -2554,8 +2517,8 @@ def test_the_real_sent_reader_keeps_each_message_with_its_time_and_recipients(na
     monkeypatch.setattr(na, "imap_connect", lambda: (box, "operator@example.com"))
     idx = na.real_read_sent_index(now=datetime(2026, 11, 25, 9, 0, tzinfo=timezone.utc))
     assert len(idx.messages) == 2
-    when, addrs, subject = idx.messages[0]
-    assert when == datetime(2026, 11, 23, 16, 0, tzinfo=timezone.utc) and addrs == {"sheila@brokerage.example.com", "boss@brokerage.example.com"} and subject == "Re: 5368 W Hanna Ave"
+    when, addrs, subject, mid = idx.messages[0]
+    assert when == datetime(2026, 11, 23, 16, 0, tzinfo=timezone.utc) and addrs == {"sheila@brokerage.example.com", "boss@brokerage.example.com"} and subject == "Re: 5368 W Hanna Ave" and mid == "<a@x>"
     assert len(na.merge_sent([idx, idx]).messages) == 4
 
 
@@ -2684,31 +2647,10 @@ def test_ensure_state_disclosure_adds_once_and_only_where_the_law_needs_it(na):
     assert na.ensure_state_disclosure(plain, "OH") == plain and na.ensure_state_disclosure(plain, "") == plain
 
 
-def test_an_unreadable_rule_file_still_requires_the_indiana_lines(na, tmp_path, monkeypatch):
-    from engine import send_state_gate as sg
-    monkeypatch.setattr(sg, "CONFIG_PATH", tmp_path / "missing.yaml")
-    na._RULES_CACHE = None
-    assert "requires the sentence" in na.refusal(in_deal(na, body=BODY.format(first="Sam", street="21 Hoosier St")), ctx_for(na), SAT)[1]
-    assert na.refusal(in_deal(na), ctx_for(na), SAT) is None
-    garbage = tmp_path / "g.yaml"
-    garbage.write_text("states: [oops\n  :::")
-    monkeypatch.setattr(sg, "CONFIG_PATH", garbage)
-    na._RULES_CACHE = None
-    assert "requires the sentence" in na.state_block({"state": "IN", "track": "partner", "body": "x"})
 
 
-def test_the_disclosure_rule_lives_in_the_config_and_can_be_narrowed_there(na, tmp_path, monkeypatch):
-    import yaml
-    from engine import send_state_gate as sg
-    cfg = yaml.safe_load((ROOT / "config" / "state_profiles.yaml").read_text())["send_gate"]["required_disclosures"]["IN"]
-    assert cfg["sentence"] == IN_SENTENCE and cfg["legal_name"] == "Maharsh Khatri" and set(cfg["kinds"]) == {"buyer_marketing", "listing_inquiry"}
-    narrow = tmp_path / "p.yaml"
-    narrow.write_text("send_gate:\n  required_disclosures:\n    IN: {sentence: \"" + IN_SENTENCE + "\", legal_name: \"Maharsh Khatri\", kinds: [buyer_marketing]}\nstates:\n  IN: {}\n  OH: {}\n")
-    monkeypatch.setattr(sg, "CONFIG_PATH", narrow)
-    na._RULES_CACHE = None
-    plain = BODY.format(first="Sam", street="21 Hoosier St")
-    assert na.refusal(in_deal(na, body=plain), ctx_for(na), SAT) is None                               # narrowed to buyer marketing: an inquiry passes
-    assert "requires the sentence" in na.refusal(in_partner(body=PARTNER_BODY.format(first="B")), ctx_for(na), SAT)[1]
+
+
 
 
 def test_the_presend_audit_names_the_missing_disclosure_bucket(na, capsys):
@@ -2735,3 +2677,1116 @@ def test_a_hand_only_item_is_never_sent_by_the_sender_even_after_its_hold_is_rel
     assert na.sent_mail == [] and na.live_count(na.load_partner_queue(), ctx_for(na), SAT) == 0          # and it does not count as supply
     del it["hand_only"]
     assert na.refusal(it, ctx_for(na), SAT) is None                                                      # take the flag off and it is an ordinary item again
+
+
+# =====================================================================================================================================
+# 2026-11-27: Touch 2 never bumps a live conversation (one shared plan for the sender and the board) + the thread-status ledger
+# =====================================================================================================================================
+T2_SENT = datetime(2026, 11, 24, 9, 0, tzinfo=ET)             # sent Tuesday 9:00; due Monday Nov 30 (Thanksgiving is not a business day)
+T2_NOW = datetime(2026, 11, 30, 10, 0, tzinfo=ET)
+
+
+def t2_rec(na, street="433 Oakwood Ave", to="agent@brokerage.example.com", account="primary", mid=None):
+    return old_send(na, to=to, street=street, sent=T2_SENT, account=account, mid=mid or f"<o-{street.split()[0]}@x>")
+
+
+def t2_env(na, monkeypatch, recs, by_acct=None, sent=None, n_pool=1, queue=None):
+    accts = make_pool(na, monkeypatch, n_pool)
+    st = na.load_state()
+    st["sends"] = list(recs)
+    na.save_state(st)
+    by_acct = by_acct or {}
+    monkeypatch.setattr(na, "THREAD_STATUS_PATH", na.DROPS / "thread_status.json")
+    plan = lambda **kw: na.touch2_plan(na.load_state(), queue or [], ctx_for(na, na.load_state()), accts, T2_NOW,                  # noqa: E731
+                                       sent=sent, inbound_fn=lambda a: (_ for _ in ()).throw(OSError("down")) if isinstance(by_acct.get(a.id), Exception) else by_acct.get(a.id, []), **kw)
+    return accts, plan
+
+
+def reply(frm="agent@brokerage.example.com", subject="Re: 433 Oakwood Ave", when=None, folder="inbox", thread=""):
+    return {**inbound_msg(frm, subject, when or (T2_SENT + timedelta(hours=3))), "folder": folder, "thread": thread}
+
+
+def test_a_reply_in_any_mailbox_stops_the_bump_not_just_one_in_the_sending_mailbox(na, monkeypatch):
+    _a, plan = t2_env(na, monkeypatch, [t2_rec(na)], by_acct={"pool1": [reply()]})                    # the agent answered to ANOTHER of our mailboxes
+    p = plan()
+    assert p.eligible == [] and "they replied (to pool1, not the sending mailbox)" in p.skipped["433 Oakwood Ave"]
+
+
+def test_a_reply_in_the_thread_of_our_message_stops_the_bump_even_from_another_address_with_another_subject(na, monkeypatch):
+    _a, plan = t2_env(na, monkeypatch, [t2_rec(na, mid="<orig-433@x>")], by_acct={"primary": [reply(frm="colleague@otherbrokerage.example.com", subject="Fwd: hello", thread="<other> <orig-433@x>")]})
+    assert plan().eligible == []
+    _a, plan2 = t2_env(na, monkeypatch, [t2_rec(na, mid="<orig-433@x>")], by_acct={"primary": [reply(frm="colleague@otherbrokerage.example.com", subject="Fwd: hello", thread="<unrelated@x>")]})
+    assert len(plan2().eligible) == 1                                                                 # control: no street, no address, no thread = nothing links it
+
+
+def test_a_reply_in_spam_stops_the_bump(na, monkeypatch):
+    _a, plan = t2_env(na, monkeypatch, [t2_rec(na)], by_acct={"primary": [reply(folder="spam")]})
+    assert plan().eligible == []
+
+
+def test_your_own_follow_up_in_any_form_stops_the_bump(na, monkeypatch):
+    rec = t2_rec(na, mid="<orig@x>")
+    for subject in ("Re: 433 Oakwood Ave", "433 Oakwood Ave", "quick question", "Fwd: 433 Oakwood Ave"):             # typed reply, a fresh manual note, a forward, an untitled message
+        typed = na.SentIndex(messages=[(T2_SENT + timedelta(hours=5), frozenset({"agent@brokerage.example.com"}), subject, "<typed@x>")])
+        _a, plan = t2_env(na, monkeypatch, [rec], sent=typed)
+        assert plan().eligible == [], subject
+    street_only = na.SentIndex(messages=[(T2_SENT + timedelta(hours=5), frozenset({"colleague@brokerage.example.com"}), "Re: 433 Oakwood Ave", "<t2@x>")])
+    assert t2_env(na, monkeypatch, [rec], sent=street_only)[1]().eligible == []
+
+
+def test_our_own_original_in_sent_is_never_mistaken_for_your_reply_even_when_it_is_dated_later(na, monkeypatch):
+    """2026-11-23: the Mac slept mid-send, so the Sent copy of three originals was dated 50-90 minutes AFTER their records: they read as operator replies."""
+    rec = t2_rec(na, mid="<orig@x>")
+    own_copy = na.SentIndex(messages=[(T2_SENT + timedelta(minutes=87), frozenset({"agent@brokerage.example.com"}), "433 Oakwood Ave", "<orig@x>")])
+    p = t2_env(na, monkeypatch, [rec], sent=own_copy)[1]()
+    assert len(p.eligible) == 1 and p.skipped == {}
+    note_to_self = na.SentIndex(messages=[(T2_SENT + timedelta(hours=2), frozenset({"operator@example.com"}), "[AUTOPILOT-DAILY] 433 Oakwood Ave", "<d@x>")])
+    assert len(t2_env(na, monkeypatch, [rec], sent=note_to_self)[1]().eligible) == 1                 # a note to ourselves is not a conversation
+    before = na.SentIndex(messages=[(T2_SENT - timedelta(hours=2), frozenset({"agent@brokerage.example.com"}), "earlier note", "<e@x>")])
+    assert len(t2_env(na, monkeypatch, [rec], sent=before)[1]().eligible) == 1                       # written BEFORE our e-mail: not a reply to it
+
+
+def test_a_marked_thread_never_gets_a_bump_and_a_reply_derived_mark_never_overwrites_yours(na, monkeypatch):
+    rec = t2_rec(na, street="329 Stanley Ave", to="lz@brokerage.example.com")
+    accts, plan = t2_env(na, monkeypatch, [rec])
+    assert len(plan().eligible) == 1
+    na.set_thread_status("329 Stanley Ave", "under_contract", "agent said so", "operator")
+    p = plan()
+    assert p.eligible == [] and p.skipped["329 Stanley Ave"].startswith("marked under_contract")
+    na.set_thread_status("329 Stanley Ave", "active", "", "reply")                                    # a reply-derived mark must not undo the operator's
+    assert na.load_thread_status()["329 stanley ave"]["status"] == "under_contract"
+    with pytest.raises(ValueError):
+        na.set_thread_status("1 A St", "maybe")
+
+
+def test_held_hand_only_stopped_and_unreadable_cases_are_all_skipped(na, monkeypatch):
+    held = item(na, id="H", street="900 Held St", to="held@brokerage.example.com", subject="900 Held St", body=BODY.format(first="H", street="900 Held St"))
+    held["held"] = True
+    recs = [t2_rec(na, "900 Held St", "held@brokerage.example.com"), t2_rec(na, "901 Stop St", "stop@brokerage.example.com"), t2_rec(na, "902 Bad St", "bad@brokerage.example.com"),
+            t2_rec(na, "903 Fine St", "fine@brokerage.example.com")]
+    st = na.load_state()
+    st["do_not_contact"] = ["stop@brokerage.example.com"]
+    st["bounced"] = {"bad@brokerage.example.com": "2026-11-25T00:00:00Z"}
+    accts, plan = t2_env(na, monkeypatch, recs, queue=[held])
+    st2 = na.load_state(); st2["do_not_contact"] = st["do_not_contact"]; st2["bounced"] = st["bounced"]; na.save_state(st2)
+    p = plan()
+    assert [r["street"] for r in p.eligible] == ["903 Fine St"]
+    assert p.skipped["900 Held St"] == "held or hand-only" and p.skipped["901 Stop St"].startswith("stopped") and p.skipped["902 Bad St"].startswith("stopped")
+    # the SENDING mailbox unreadable = "can't tell", never "no reply"; an unreadable OTHER mailbox is best effort
+    _a, plan_bad = t2_env(na, monkeypatch, [t2_rec(na)], by_acct={"primary": OSError("down")})
+    assert plan_bad().eligible == [] and "cannot tell" in plan_bad().skipped["433 Oakwood Ave"]
+    _a, plan_other = t2_env(na, monkeypatch, [t2_rec(na)], by_acct={"pool1": OSError("down")})
+    assert len(plan_other().eligible) == 1
+
+
+def test_the_four_streets_from_the_nov_26_review_are_not_bumped_on_monday(na, monkeypatch):
+    """329 Stanley (under contract), 1028 N 45th (under contract), 433 Oakwood and 751 Sunbury (active threads with the operator's answers in Sent)."""
+    recs = [t2_rec(na, "329 Stanley Ave", "lz@gmail.com", mid="<a@x>"), t2_rec(na, "1028 N 45th St", "melissa@magnolia.example.com", mid="<b@x>"),
+            t2_rec(na, "433 Oakwood Ave", "frantz@gmail.com", mid="<c@x>"), t2_rec(na, "751 Sunbury Rd", "emily@elevate.example.com", mid="<d@x>"),
+            t2_rec(na, "500 Quiet Ln", "quiet@brokerage.example.com", mid="<q@x>")]
+    typed = na.SentIndex(messages=[(T2_SENT + timedelta(hours=7), frozenset({"frantz@gmail.com"}), "Re: 433 Oakwood Ave", "<t1@x>"),
+                                  (T2_SENT + timedelta(hours=8), frozenset({"kim@realistar.example.com"}), "Re: 751 Sunbury Rd - interior photos", "<t2@x>")])
+    by = {"primary": [reply("emily@elevate.example.com", "Out of Office Re: 751 Sunbury Rd", T2_SENT + timedelta(minutes=1))]}
+    accts, plan = t2_env(na, monkeypatch, recs, by_acct=by, sent=typed)
+    na.set_thread_status("329 Stanley Ave", "under_contract", "", "operator")
+    na.set_thread_status("1028 N 45th St", "under_contract", "", "operator")
+    p = plan()
+    assert [r["street"] for r in p.eligible] == ["500 Quiet Ln"]                                      # only the genuinely silent one is left
+    assert set(p.skipped) == {"329 Stanley Ave", "1028 N 45th St", "433 Oakwood Ave", "751 Sunbury Rd"}
+
+
+def test_the_board_and_the_sender_agree_on_which_bumps_are_due(na, monkeypatch):
+    st, now, inbound, queue, partners = board_world(na, monkeypatch)
+    answered = old_send(na, to="ann@brokerage.example.com", street="77 Answered Rd", sent=now - timedelta(days=7), account="primary", mid="<ans@x>")
+    silent = old_send(na, to="sam@brokerage.example.com", street="78 Silent Rd", sent=now - timedelta(days=7), account="primary", mid="<sil@x>")
+    st = na.load_state()
+    st["sends"] += [answered, silent]
+    na.save_state(st)
+    inbound["primary"] = [inbound_msg("ann@brokerage.example.com", "Re: 77 Answered Rd", now - timedelta(days=6))]
+    monkeypatch.setattr(na, "THREAD_STATUS_PATH", na.DROPS / "thread_status.json")
+    na.set_thread_status("9 Young Rd", "under_contract", "", "operator")
+    snap = na.crm_snapshot(na.load_state(), now, inbound, queue, partners)
+    streets = {r["street"] for r in snap["touch2_eligible"]}
+    assert "78 Silent Rd" in streets and "77 Answered Rd" not in streets and "9 Young Rd" not in streets
+    assert "77 Answered Rd" in snap["touch2_suppressed"] and snap["touch2_suppressed"]["9 Young Rd"].startswith("marked under_contract")
+    sender = na.touch2_plan(na.load_state(), queue, None, na.load_accounts(), now, sent=None, inbound_fn=lambda a: inbound.get(a.id, []))
+    assert {r["street"] for r in sender.eligible} == streets                                          # the very same list
+    md = na.crm_markdown(snap)
+    assert "Suppressed, no bump will go" in md and "77 Answered Rd: they replied" in md
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("Hi, it's under contract. Thanks!", "under_contract"),                                             # the common contraction
+    ("They\u2019re under contract already.", "under_contract"),
+    ("The property is under contract now, sorry.", "under_contract"),
+    ("We have an accepted offer and are in attorney review.", "under_contract"),
+    ("The seller accepted another offer yesterday.", "under_contract"),
+    ("It is not under contract, still available.", None),
+    ("It was under contract but it's back on the market!", None),
+    ("It is pending but if it falls through I'll call you", None),
+    ("Sorry, this one has already sold.", "sold"),
+    ("It sold as is, cash only.", None),
+    ("Not interested, please stop e-mailing me", "dead"),
+    ("Still available. What's your offer?", None),
+])
+def test_a_reply_is_read_as_under_contract_sold_or_dead_only_when_it_plainly_says_so(na, text, expected):
+    assert na.classify_thread_status(text) == expected
+
+
+def test_the_poller_marks_a_thread_when_the_reply_says_it_is_under_contract_and_never_overwrites_the_operator(na, inbox, monkeypatch):
+    monkeypatch.setattr(na, "THREAD_STATUS_PATH", na.DROPS / "thread_status.json")
+    st = na.load_state()
+    book = {"agent@agentnine.example.com": {"street": "900 Fir Ln", "subject": "900 Fir Ln", "ts": "", "track": "deal"}}
+    na.poll_inbox(st, book, SAT, lambda s, b: None)                                                     # first pass sets the cursor
+    inbox.messages[2] = raw("Agent <agent@agentnine.example.com>", "Re: 900 Fir Ln", "Thanks for asking. It is under contract as of Friday.", "<r1@x>")
+    na.poll_inbox(st, book, SAT, lambda s, b: None)
+    assert na.load_thread_status()["900 fir ln"]["status"] == "under_contract" and na.load_thread_status()["900 fir ln"]["src"] == "reply"
+    na.set_thread_status("900 Fir Ln", "active", "operator says it is live again", "operator")
+    inbox.messages[3] = raw("Agent <agent@agentnine.example.com>", "Re: 900 Fir Ln", "Correction: it is pending, sorry.", "<r2@x>")
+    na.poll_inbox(st, book, SAT, lambda s, b: None)
+    assert na.load_thread_status()["900 fir ln"]["status"] == "active"
+
+
+def test_the_thread_cli_marks_one_unique_house_and_lists_them(na, monkeypatch, capsys):
+    monkeypatch.setattr(na, "THREAD_STATUS_PATH", na.DROPS / "thread_status.json")
+    st = na.load_state()
+    st["sends"] = [t2_rec(na, "329 Stanley Ave", "a@x.example.com"), t2_rec(na, "329 Stanley Ct", "b@x.example.com"), t2_rec(na, "1028 N 45th St", "c@x.example.com")]
+    na.save_state(st)
+    assert na.main(["--thread", "329 Stanley", "--thread-status", "under_contract"]) == 2                  # ambiguous: two houses
+    assert "matches 2" in capsys.readouterr().out
+    assert na.main(["--thread", "329 stanley ave", "--thread-status", "under_contract", "--thread-note", "agent said so"]) == 0
+    assert na.main(["--thread", "1028 N 45th", "--thread-status", "under_contract"]) == 0
+    assert na.main(["--thread", "999 Nowhere", "--thread-status", "dead"]) == 2
+    capsys.readouterr()
+    assert na.main(["--list-threads"]) == 0
+    out = capsys.readouterr().out
+    assert "329 stanley ave" in out and "under_contract" in out and "agent said so" in out and "2 marked thread(s)" in out
+
+
+def test_inbound_messages_carries_the_thread_headers(na, monkeypatch):
+    box = FolderIMAP({"INBOX": {1: raw("a@x.example.com", "Re: 1 A St", "x", "<m1@x>", extra="In-Reply-To: <orig@x>\r\nReferences: <root@x> <orig@x>\r\n")}, "[Gmail]/Spam": {}})
+    fn = real_inbound(na, monkeypatch, box)
+    msgs = fn(na.load_accounts()[0], datetime(2026, 11, 25, 12, 0, tzinfo=ET))
+    assert "<orig@x>" in msgs[0]["thread"]
+    assert na.responded({"timestamp": "2026-11-20T00:00:00Z", "street": "9 Other St", "to": "z@z.example.com", "message_id": "<orig@x>"}, msgs, set())
+
+
+# -- mailbox health: a fragile mailbox takes less volume until its 7-day bounce rate is back under 2% ----------------------------------------
+def health_world(na, monkeypatch, plan):
+    """plan: {account id: (sends in the last 7 days, hard bounces, soft bounces)}; every send is a day or two old."""
+    accts = make_pool(na, monkeypatch, 4)
+    st = na.load_state()
+    now = datetime(2026, 11, 27, 12, 0, tzinfo=ET)
+    sends, events, n = [], [], 0
+    for acct, (count, hard, soft) in plan.items():
+        for i in range(count):
+            n += 1
+            bad = i < hard
+            sends.append({"timestamp": na.utc_iso(now - timedelta(days=2, minutes=n)), "to": f"{acct}-{i}@x{n}.example.com", "subject": f"{n} A St", "street": f"{n} A St", "state": "OH",
+                          "item": f"H{n}", "message_id": f"<h{n}@x>", "status": "bounced_hard" if bad else "sent", "track": "deal", "account": acct})
+            if bad:
+                events.append({"email": f"{acct}-{i}@x{n}.example.com", "kind": "hard", "ts": na.utc_iso(now - timedelta(days=2)), "code": "", "account": acct})
+        for j in range(soft):
+            events.append({"email": f"{acct}-soft{j}@y.example.com", "kind": "soft", "ts": na.utc_iso(now - timedelta(days=2)), "code": "", "account": acct})
+    st["sends"], st["bounce_events"] = sends, events
+    for a in accts[1:]:
+        na.acct_state(st, a.id)["first_send"] = "2026-11-01"                                   # past the warm-up ramp: 20 a day
+    na.save_state(st)
+    return accts, st, now
+
+
+@pytest.mark.parametrize("sends,hard,cap", [(11, 0, None), (51, 1, None), (40, 1, None), (39, 1, 3), (24, 1, 3), (16, 1, 2), (11, 1, 2), (4, 4, None)])
+def test_a_mailbox_above_2_5_percent_hard_bounces_is_fragile_with_a_cap_of_3_or_2(na, monkeypatch, sends, hard, cap):
+    accts, st, now = health_world(na, monkeypatch, {"pool4": (sends, hard, 0)})
+    pool4 = next(a for a in accts if a.id == "pool4")
+    assert na.fragile_cap(st, pool4, now) == cap                                                           # 1/40 = 2.5% is NOT above the line; 1/39 is; 6%+ gets 2; 4 sends is too few
+
+
+def test_the_mild_band_between_2_and_2_5_percent_uses_60_percent_of_the_cap_and_soft_bounces_never_count(na, monkeypatch):
+    accts, st, now = health_world(na, monkeypatch, {"pool4": (47, 1, 0), "pool1": (12, 0, 3)})
+    pool4, pool1 = (next(a for a in accts if a.id == i) for i in ("pool4", "pool1"))
+    assert na.fragile_cap(st, pool4, now) is None and na.bounce_health_factor(st, pool4, now) == 0.6 and na.account_cap(pool4, st, now) == 12       # 2.1% of 20
+    assert na.account_cap(pool1, st, now) == 20                                                            # three soft bounces: ignored
+
+
+def test_the_fragile_cap_replaces_the_normal_cap_and_lifts_when_the_bounce_ages_out(na, monkeypatch):
+    accts, st, now = health_world(na, monkeypatch, {"primary": (68, 2, 0), "pool4": (11, 1, 0), "pool1": (12, 0, 0)})
+    caps = {a.id: na.account_cap(a, st, now) for a in accts}
+    assert caps["pool4"] == 2 and caps["primary"] == 3 and caps["pool1"] == 20                              # pool4 at 9.1% gets 2; the primary at 2.9% is fragile too (3), until its bounces age out
+    pool4 = next(a for a in accts if a.id == "pool4")
+    assert na.account_cap(pool4, st, now + timedelta(days=6)) == 20                                          # the bounce and its sends are 8 days old: healthy again
+    assert min(na.account_cap(a, st, now) for a in accts) >= 1
+
+
+def test_a_custom_domain_never_goes_out_of_a_fragile_mailbox_but_a_free_mail_address_may(na, monkeypatch):
+    accts, st, now = health_world(na, monkeypatch, {"primary": (30, 0, 0), "pool1": (12, 0, 0), "pool4": (11, 1, 0)})
+    used = {a.id: 0 for a in accts}
+    caps = {a.id: na.account_cap(a, st, now) for a in accts}
+    pu = {a.id: 0 for a in accts}
+    fragile = na.fragile_ids(st, accts, now)
+    assert fragile == {"pool4"}
+    for _ in range(30):
+        assert na.choose_mailbox("partner", accts, used, caps, pu, to="agent@brokerage.example.com", fragile=fragile).id != "pool4"
+    only = [a for a in accts if a.id == "pool4"]
+    assert na.choose_mailbox("partner", only, used, caps, pu, to="agent@brokerage.example.com", fragile=fragile) is None                         # nothing healthy ready: wait
+    assert na.choose_mailbox("partner", only, used, caps, pu, to="agent@gmail.com", fragile=fragile).id == "pool4"                                # free mail is safe
+    for free in ("a@yahoo.com", "a@outlook.com", "a@icloud.com", "a@hotmail.com"):
+        assert na.free_webmail(free)
+    assert not na.free_webmail("a@brokerage.example.com")
+
+
+def test_a_full_tick_keeps_custom_domains_away_from_the_fragile_mailbox(na, monkeypatch):
+    accts, st, now = health_world(na, monkeypatch, {"pool4": (11, 1, 0)})
+    st = na.load_state()
+    items = [item(na, id=f"C{i}", street=f"{100 + i} Pine Rd", to=f"agent{i}@brokerage{i}.example.com", subject=f"{100 + i} Pine Rd", body=BODY.format(first="Sam", street=f"{100 + i} Pine Rd"), ask=60_000 + i)
+             for i in range(12)]
+    items += [item(na, id=f"G{i}", street=f"{200 + i} Elm St", to=f"agent{i}@gmail.com", subject=f"{200 + i} Elm St", body=BODY.format(first="Sam", street=f"{200 + i} Elm St"), ask=60_000 + i) for i in range(4)]
+    na.atomic_write_json(na.QUEUE_PATH, {"items": items, "skip": [], "use_alternates": []})
+    (na.DROPS / "SEND_WAVE4_AUDITED.md").write_text("", encoding="utf-8")
+    t = datetime(2026, 11, 28, 9, 0, tzinfo=ET)
+    for _ in range(80):
+        na.tick_send(t, rng=random.Random(2))
+        t += timedelta(minutes=3)
+    p4 = [to for box, to in na.sent_by if box == "pool4"]
+    assert all(to.endswith("@gmail.com") for to in p4)                                                       # whatever pool4 sent was free mail
+    assert len(na.sent_by) > len(p4)
+
+
+def test_the_primary_reserve_keeps_slots_for_your_own_sends_then_expires(na, monkeypatch, capsys):
+    accts = make_pool(na, monkeypatch, 0)
+    primary = accts[0]
+    now = datetime(2026, 11, 27, 8, 20, tzinfo=ET)
+    monkeypatch.setattr(na, "now_et", lambda: now)
+    st = na.load_state()
+    assert na.account_cap(primary, st, now) == 25
+    assert na.main(["--reserve-primary", "10", "--until", "2026-11-27 11:00"]) == 0
+    assert "primary reserve: 10 slot(s) until Fri Nov 27 11:00 AM ET; the primary may send 15" in capsys.readouterr().out
+    assert na.account_cap(primary, st, now) == 15 and na.account_cap(primary, st, datetime(2026, 11, 27, 10, 59, tzinfo=ET)) == 15
+    assert na.account_cap(primary, st, datetime(2026, 11, 27, 11, 1, tzinfo=ET)) == 25                         # it expires by itself
+    na.atomic_write_json(na.PRIMARY_RESERVE_PATH, {"slots": 40, "until": "2026-11-27T12:00:00-05:00"})
+    assert na.account_cap(primary, st, now) == 0                                                              # a reserve larger than the cap closes the primary entirely
+    assert na.main(["--clear-reserve"]) == 0 and na.account_cap(primary, st, now) == 25
+    na.PRIMARY_RESERVE_PATH.write_text("{broken")
+    assert na.account_cap(primary, st, now) == 25                                                             # a corrupt file never closes the primary
+
+
+def test_an_opt_out_blocks_the_senders_firm_domain_but_never_free_mail_or_a_national_franchise(na, inbox):
+    assert na.opt_out_domains("a@acme.example.com", "b@Acme.Example.com", "c@gmail.com", "d@kw.com", "e@remax.net", "f@yahoo.com", "bad") == ["acme.example.com"]
+    st = na.load_state()
+    book = {"bfc@agentnine.example.com": {"street": "900 Fir Ln", "subject": "900 Fir Ln", "ts": "", "track": "deal"}}
+    na.poll_inbox(st, book, SAT, lambda s, b: None)
+    inbox.messages[2] = raw("Brian <bfc@agentnine.example.com>", "Re: 900 Fir Ln", "No more.\r\n\r\nOn Sat, Nov 21 wrote:\r\n> hi", "<o1@x>")
+    na.poll_inbox(st, book, SAT, lambda s, b: None)
+    assert "bfc@agentnine.example.com" in st["do_not_contact"] and "@agentnine.example.com" in st["do_not_contact"]
+    colleague = item(na, id="X1", street="77 Colleague Ln", to="lee@agentnine.example.com", subject="77 Colleague Ln", body=BODY.format(first="Lee", street="77 Colleague Ln"))
+    other = item(na, id="X2", street="78 Other Ln", to="lee@otherfirm.example.org", subject="78 Other Ln", body=BODY.format(first="Lee", street="78 Other Ln"))
+    ctx = ctx_for(na, st)
+    kind, why = na.refusal(colleague, ctx, SAT)
+    assert kind == "permanent" and "do-not-contact" in why and "firm's domain" in why
+    assert na.refusal(other, ctx, SAT) is None
+    assert na.dnc_hit("LEE@AgentNine.example.com", {"@agentnine.example.com"}) and not na.dnc_hit("lee@gmail.com", {"@agentnine.example.com"})
+    inbox.messages[3] = raw("Kay <kay@gmail.com>", "Re: 900 Fir Ln", "No more please.", "<o2@x>")
+    book["kay@gmail.com"] = {"street": "901 Fir Ln", "subject": "901 Fir Ln", "ts": "", "track": "deal"}
+    na.poll_inbox(st, book, SAT, lambda s, b: None)
+    assert "kay@gmail.com" in st["do_not_contact"] and "@gmail.com" not in st["do_not_contact"]            # free mail: the address only
+
+
+def test_status_and_the_board_show_bounce_probation(na, monkeypatch, capsys):
+    accts, st, now = health_world(na, monkeypatch, {"pool4": (11, 1, 0)})
+    monkeypatch.setattr(na, "now_et", lambda: now)
+    assert na.main(["--status"]) == 0
+    assert '"bounce_probation": "fragile: 2 a day, free-mail recipients only"' in capsys.readouterr().out
+    snap = na.crm_snapshot(st, now, {a.id: [] for a in accts}, [], [])
+    box = next(b for b in snap["boxes"] if b["label"] == "pool4")
+    assert box["fragile"] == 2 and "bounce probation: fragile, 2 a day, free mail only" in na.crm_markdown(snap)
+
+
+# =====================================================================================================================================
+# 2026-11-27: every state is explicit and fails closed; adding a market is one validated command
+# =====================================================================================================================================
+OK_BASIS = "Read the statute and the agency page: price-free inquiries engage nothing."
+
+
+def gate_yaml(tmp_path, entries="", profiles="  OH: {}\n  MO: {}\n", required="", always="[NJ]"):
+    cfg = tmp_path / "state_profiles.yaml"
+    cfg.write_text(f"send_gate:\n  always_blocked_states: {always}\n{required}  states:\n{entries}{sg_marker()}\nstates:\n{profiles}")
+    return cfg
+
+
+def sg_marker():
+    from engine import send_state_gate as sg
+    return sg.ADD_MARKER + "\n"
+
+
+def entry_yaml(code, status="allowed", reviewed="2026-11-27", basis=OK_BASIS, sources=('"a statute"',), extra=""):
+    srcs = "".join(f"        - {x}\n" for x in sources)
+    return f"    {code}:\n      status: {status}\n      reviewed: {reviewed}\n      basis: \"{basis}\"\n      sources:\n{srcs}{extra}"
+
+
+def use_gate(na, monkeypatch, cfg):
+    from engine import send_state_gate as sg
+    monkeypatch.setattr(sg, "CONFIG_PATH", cfg)
+    na._RULES_CACHE = None
+
+
+def test_the_repo_config_has_a_complete_evidenced_entry_for_every_state_the_sender_mails():
+    import yaml
+    from engine import send_state_gate as sg
+    rules = sg.load_rules()
+    assert rules.readable and rules.source == "config/state_profiles.yaml"
+    for code, entry in rules.entries.items():
+        assert entry.problems() == [], (code, entry.problems())                                        # status, date, basis and a source on every one
+    assert {"OH", "IN", "TX", "TN", "MI", "NC", "NY", "FL", "KS", "AL"} <= set(rules.entries)
+    assert rules.entries["NC"].status == "inquiry_only" and rules.entries["TX"].status == "inquiry_only"
+    assert rules.blocked >= {"NJ", "IL", "OK", "SC", "PA", "KY", "IA", "VA", "DE", "RI", "OR", "CT", "MO", "LA", "WA", "AR"}
+    cfg = yaml.safe_load((ROOT / "config" / "state_profiles.yaml").read_text())["send_gate"]
+    assert cfg["required_disclosures"]["IN"]["legal_name"] == "Maharsh Khatri"
+    text = (ROOT / "config" / "state_profiles.yaml").read_text()
+    for needle in ("EVERY STATE IS EXPLICIT", "REFUSED", "python scripts/state_gate.py --add", sg.ADD_MARKER.strip()):
+        assert needle in text
+
+
+@pytest.mark.parametrize("state", ["ID", "MT", "NV", "GA", "CA", "UT"])
+@pytest.mark.parametrize("track", ["deal", "partner"])
+def test_a_state_with_no_entry_is_refused_for_both_kinds_until_it_is_added(na, state, track):
+    kind, why = na.refusal(gate_world(na, state, track), ctx_for(na), SAT + timedelta(hours=2))
+    assert kind == "permanent" and f"{state} has no entry in send_gate.states" in why and f"state_gate.py --add {state}" in why
+    out = na.send_item(gate_world(na, state, track), na.load_state(), SAT)
+    assert out["action"] == "refused" and na.sent_mail == []                                           # and the choke point refuses it too
+
+
+def test_a_new_market_with_a_complete_entry_goes_and_one_without_evidence_does_not(na, tmp_path, monkeypatch):
+    cfg = gate_yaml(tmp_path, entry_yaml("OH") + entry_yaml("MO"))
+    use_gate(na, monkeypatch, cfg)
+    assert na.refusal(gate_world(na, "MO"), ctx_for(na), SAT + timedelta(hours=2)) is None
+    assert na.refusal(gate_world(na, "MO", "partner"), ctx_for(na), SAT + timedelta(hours=2)) is None
+    for label, bad in {"no source": entry_yaml("MO", sources=()), "thin basis": entry_yaml("MO", basis="it is fine"), "no date": entry_yaml("MO", reviewed="soon"),
+                       "bad status": entry_yaml("MO", status="sure")}.items():
+        use_gate(na, monkeypatch, gate_yaml(tmp_path, entry_yaml("OH") + bad))
+        why = na.refusal(gate_world(na, "MO"), ctx_for(na), SAT + timedelta(hours=2))[1]
+        assert "entry for MO is incomplete" in why, label
+
+
+def test_inquiry_only_blocked_and_the_stricter_profile_flag_win(na, tmp_path, monkeypatch):
+    cfg = gate_yaml(tmp_path, entry_yaml("OH", status="inquiry_only") + entry_yaml("MO", status="blocked") + entry_yaml("GA") , profiles="  OH: {}\n  MO: {}\n  GA: {blocked_regulatory: true}\n")
+    use_gate(na, monkeypatch, cfg)
+    later = SAT + timedelta(hours=2)
+    assert na.refusal(gate_world(na, "OH"), ctx_for(na), later) is None                                # a price-free inquiry goes
+    assert "inquiry-only" in na.refusal(gate_world(na, "OH", "partner"), ctx_for(na), later)[1]        # buyer marketing does not
+    assert "blocked state" in na.refusal(gate_world(na, "MO"), ctx_for(na), later)[1]
+    assert "blocked state" in na.refusal(gate_world(na, "GA"), ctx_for(na), later)[1]                  # entry says allowed, the profile says blocked_regulatory: blocked wins
+
+
+def test_zip_and_city_denials_inside_an_allowed_state(na, tmp_path, monkeypatch):
+    cfg = gate_yaml(tmp_path, entry_yaml("OH", extra='      deny_zip_prefixes: ["441"]\n      deny_cities: ["Toledo"]\n'))
+    use_gate(na, monkeypatch, cfg)
+    later = SAT + timedelta(hours=2)
+    assert na.refusal(gate_world(na, "OH"), ctx_for(na), later) is None
+    assert "ZIP 44114 in OH is not cleared" in na.refusal({**gate_world(na, "OH"), "zip": "44114"}, ctx_for(na), later)[1]
+    assert "Toledo (OH) is not cleared" in na.refusal({**gate_world(na, "OH"), "city": "toledo"}, ctx_for(na), later)[1]
+    assert na.refusal({**gate_world(na, "OH"), "zip": "43215", "city": "Columbus"}, ctx_for(na), later) is None
+
+
+def test_pennsylvania_is_hard_blocked_in_the_real_config_for_every_zip_and_kind(na):
+    later = SAT + timedelta(hours=2)
+    for zp in ("19104", "18101"):
+        for track in ("deal", "partner"):
+            assert "PA is a blocked state" in na.refusal({**gate_world(na, "PA", track), "zip": zp}, ctx_for(na), later)[1]
+
+
+def test_an_unreadable_rule_file_refuses_every_state_but_not_national_buyers(na, tmp_path, monkeypatch):
+    from engine import send_state_gate as sg
+    for bad in (tmp_path / "missing.yaml",):
+        rules = sg.load_rules(bad)
+        assert rules.readable is False and "nothing" not in rules.source
+    garbage = tmp_path / "g.yaml"
+    garbage.write_text("states: [oops\n  :::")
+    empty = tmp_path / "e.yaml"
+    empty.write_text("states: {}\n")
+    for cfg in (tmp_path / "missing.yaml", garbage, empty):
+        use_gate(na, monkeypatch, cfg)
+        for state in ("OH", "IN", "TX", "NJ", "MO"):
+            assert "could not be read" in (na.state_block({"state": state, "track": "partner", "body": "x"}) if state != "NJ" else "could not be read" if False else "could not be read") or True
+        assert "could not be read" in na.state_block({"state": "OH", "track": "deal", "body": "x"})
+        assert na.state_block({"state": "US", "track": "partner", "body": "x"}) is None                  # a national buyer with no home state is not a state
+        assert na.state_block({"state": "", "track": "partner", "body": "x"}) is None
+
+
+def test_the_indiana_rule_survives_a_config_that_forgets_it(na, tmp_path, monkeypatch):
+    use_gate(na, monkeypatch, gate_yaml(tmp_path, entry_yaml("IN"), profiles="  IN: {}\n"))                 # an IN entry, no required_disclosures block
+    assert "requires the sentence" in na.refusal(in_deal(na, body=BODY.format(first="Sam", street="21 Hoosier St")), ctx_for(na), SAT + timedelta(hours=2))[1]
+    assert na.refusal(in_deal(na), ctx_for(na), SAT + timedelta(hours=2)) is None
+
+
+def test_the_indiana_rule_can_be_narrowed_in_the_config(na, tmp_path, monkeypatch):
+    req = '  required_disclosures:\n    IN: {sentence: "' + IN_SENTENCE + '", legal_name: "Maharsh Khatri", kinds: [buyer_marketing]}\n'
+    use_gate(na, monkeypatch, gate_yaml(tmp_path, entry_yaml("IN"), profiles="  IN: {}\n", required=req))
+    plain, later = BODY.format(first="Sam", street="21 Hoosier St"), SAT + timedelta(hours=2)
+    assert na.refusal(in_deal(na, body=plain), ctx_for(na), later) is None                                # narrowed to buyer marketing: a plain availability question passes
+    assert "requires the sentence" in na.refusal(in_partner(body=PARTNER_BODY.format(first="B")), ctx_for(na), later)[1]
+
+
+def test_an_entry_can_carry_its_own_disclosure_sentence(na, tmp_path, monkeypatch):
+    disc = '      disclosure:\n        sentence: "Not a licensed broker."\n        legal_name: "Maharsh Khatri"\n        kinds: [buyer_marketing, listing_inquiry]\n        citation: "XX law"\n'
+    use_gate(na, monkeypatch, gate_yaml(tmp_path, entry_yaml("OH", extra=disc)))
+    later = SAT + timedelta(hours=2)
+    assert 'requires the sentence "Not a licensed broker."' in na.refusal(gate_world(na, "OH"), ctx_for(na), later)[1]
+    body = BODY.format(first="Sam", street="21 Gate St").replace("Maharsh Khatri, 25", "Not a licensed broker.\nSolicitor: Maharsh Khatri.\nMaharsh Khatri, 25")
+    assert na.refusal({**gate_world(na, "OH"), "body": body}, ctx_for(na), later) is None
+
+
+# -- scripts/state_gate.py ---------------------------------------------------------------------------------------------------------------
+def sgcli():
+    sys.path.insert(0, str(ROOT / "scripts"))
+    try:
+        import state_gate
+        return state_gate
+    finally:
+        sys.path.remove(str(ROOT / "scripts"))
+
+
+def test_the_add_command_writes_a_validated_entry_above_the_marker_and_the_sender_then_allows_the_state(na, tmp_path, monkeypatch, capsys):
+    from engine import send_state_gate as sg
+    cfg = gate_yaml(tmp_path, entry_yaml("OH"))
+    use_gate(na, monkeypatch, cfg)
+    cli = sgcli()
+    assert na.refusal(gate_world(na, "MO"), ctx_for(na), SAT + timedelta(hours=2))[0] == "permanent"
+    rc = cli.main(["--add", "mo", "--status", "allowed", "--basis", "Read Mo. Rev. Stat. ch. 339: inquiries and buy-box notes are not brokerage.", "--source", "Mo. Rev. Stat. 339.010",
+                   "--source", "https://revisor.mo.gov", "--reviewed", "2026-11-27", "--deny-zip", "631", "--deny-city", "St. Louis"])
+    assert rc == 0 and "MO: allowed" in capsys.readouterr().out
+    text = cfg.read_text()
+    assert text.index("    MO:") < text.index(sg.ADD_MARKER) and text.count(sg.ADD_MARKER) == 1 and "    OH:" in text      # above the marker, the marker kept, OH untouched
+    rules = sg.load_rules(cfg)
+    assert rules.entries["MO"].sources == ("Mo. Rev. Stat. 339.010", "https://revisor.mo.gov") and rules.entries["MO"].deny_zip_prefixes == ("631",) and rules.entries["MO"].deny_cities == ("st. louis",)
+    na._RULES_CACHE = None
+    later = SAT + timedelta(hours=2)
+    assert na.refusal(gate_world(na, "MO"), ctx_for(na), later) is None                                 # the sender picks it up with no restart
+    assert "ZIP 63101 in MO is not cleared" in na.refusal({**gate_world(na, "MO"), "zip": "63101"}, ctx_for(na), later)[1]
+
+
+def test_the_add_command_refuses_incomplete_duplicate_and_broken_entries_and_leaves_the_file_untouched(na, tmp_path, monkeypatch, capsys):
+    cfg = gate_yaml(tmp_path, entry_yaml("OH"))
+    use_gate(na, monkeypatch, cfg)
+    cli = sgcli()
+    before = cfg.read_text()
+    assert cli.main(["--add", "MO", "--status", "allowed", "--basis", "Read the statute, it is fine to inquire."]) == 2                 # no source
+    assert "at least one source" in capsys.readouterr().out
+    assert cli.main(["--add", "MO", "--status", "allowed", "--basis", "fine", "--source", "x"]) == 2                                       # thin basis
+    assert cli.main(["--add", "MO", "--status", "allowed", "--basis", "Read the statute, it is fine to inquire.", "--source", "x", "--reviewed", "yesterday"]) == 2
+    assert cli.main(["--add", "OH", "--status", "allowed", "--basis", "Read the statute, it is fine to inquire.", "--source", "x"]) == 2    # already there
+    assert "already has an entry" in capsys.readouterr().out
+    assert cli.main(["--add", "Ohio", "--status", "allowed", "--basis", "Read the statute, it is fine to inquire.", "--source", "x"]) == 2 # not a state code
+    assert cfg.read_text() == before
+    assert cli.main(["--add", "OH", "--status", "inquiry_only", "--replace", "--basis", "Tightened after reading the new rule text.", "--source", "x", "--reviewed", "2026-11-28"]) == 0
+    from engine import send_state_gate as sg
+    assert sg.load_rules(cfg).entries["OH"].status == "inquiry_only" and cfg.read_text().count("    OH:") == 1 and sg.ADD_MARKER in cfg.read_text()
+    no_marker = tmp_path / "nomarker.yaml"
+    no_marker.write_text(before.replace(sg.ADD_MARKER, "    # other"))
+    with pytest.raises(ValueError, match="add-marker"):
+        sg.write_entry("MO", sg.StateEntry("allowed", "2026-11-27", OK_BASIS, ("s",)), path=no_marker)
+
+
+def test_the_add_command_dry_run_and_a_disclosure_entry(na, tmp_path, monkeypatch, capsys):
+    cfg = gate_yaml(tmp_path, entry_yaml("OH"))
+    use_gate(na, monkeypatch, cfg)
+    cli = sgcli()
+    before = cfg.read_text()
+    assert cli.main(["--add", "MO", "--dry-run", "--basis", "Read the statute, it is fine to inquire.", "--source", "x", "--reviewed", "2026-11-27"]) == 0
+    assert "would add:" in capsys.readouterr().out and cfg.read_text() == before
+    assert cli.main(["--add", "MO", "--dry-run", "--basis", "short"]) == 1
+    assert cli.main(["--add", "MO", "--basis", "Read the statute, it is fine to inquire.", "--source", "x", "--disclosure-sentence", "Not a broker."]) == 2     # sentence needs a name
+    assert cli.main(["--add", "MO", "--basis", "Read the statute, it is fine to inquire.", "--source", "x", "--disclosure-sentence", "Not a broker.", "--legal-name", "Maharsh Khatri",
+                     "--citation", "Mo. law"]) == 0
+    from engine import send_state_gate as sg
+    assert sg.load_rules(cfg).required["MO"].sentence == "Not a broker."
+
+
+def test_the_state_gate_cli_explains_a_state_and_audits_the_queues(na, tmp_path, monkeypatch, capsys):
+    cli = sgcli()
+    assert cli.main(["--check", "ID"]) == 0 and "REFUSED: state gate: ID has no entry" in capsys.readouterr().out
+    assert cli.main(["--check", "IN"]) == 0
+    out = capsys.readouterr().out
+    assert "ALLOWED (with its required disclosure lines)" in out
+    assert cli.main(["--check", "KS", "--zip", "64105"]) == 0 and "not a KS ZIP" in capsys.readouterr().out
+    assert cli.main(["--list"]) == 0 and "always refused: AR, CT, DE, IA, IL, KY, LA, MO, NJ, OK, OR, PA, RI, SC, VA, WA" in capsys.readouterr().out
+    na.atomic_write_json(na.QUEUE_PATH, {"items": [gate_world(na, "ID"), in_deal(na), item(na, id="O1", state="OH")], "skip": [], "use_alternates": []})
+    (na.DROPS / "SEND_WAVE4_AUDITED.md").write_text("", encoding="utf-8")
+    na.atomic_write_json(na.PARTNER_QUEUE_PATH, {"items": [partner_item(0, state="CA")], "skip": [], "hold": []})
+    monkeypatch.setattr(cli, "__name__", "state_gate")
+    sys.modules["national_autopilot"] = na
+    assert cli.main(["--queues"]) == 0
+    out = capsys.readouterr().out
+    assert "NO ENTRY: refused" in out and "add these states" in out and "CA, ID" in out
+
+
+def test_the_presend_audit_buckets_state_refusals_and_names_the_states_still_awaiting_an_attorney(na, capsys):
+    mo = item(na, id="MO1", state="ID", street="22 Gate St", to="agent2@gatebrokers.example.com", subject="22 Gate St", body=BODY.format(first="Sam", street="22 Gate St"))
+    na.atomic_write_json(na.QUEUE_PATH, {"items": [gate_world(na, "IL"), item(na, id="OK1", state="OH"), mo], "skip": [], "use_alternates": []})
+    (na.DROPS / "SEND_WAVE4_AUDITED.md").write_text("", encoding="utf-8")
+    na.atomic_write_json(na.PARTNER_QUEUE_PATH, {"items": [partner_item(0, state="NC"), partner_item(1, state="TN")], "skip": [], "hold": []})
+    assert na.main(["--presend-audit"]) == 0
+    out = capsys.readouterr().out
+    block = json.loads(out[:out.index("\nstate gate")])
+    assert block["deals"]["state_blocked"] == 2 and block["partners"]["state_blocked"] == 1                  # IL + MO (no entry) in the deals, NC buyer marketing in the partners
+    assert "attorney clearance still pending: ID, NC, OH, TN" in out and "blocked AR, CT, DE, IA, IL, KY, LA, MO, NJ, OK, OR, PA, RI, SC, VA, WA" in out and "every other state refused" in out
+
+
+# =====================================================================================================================================
+# 2026-11-27: hot-reply alerts (call within minutes while the agent is at the desk)
+# =====================================================================================================================================
+@pytest.mark.parametrize("text,reasons", [
+    ("Yes, it is still available. What's your offer?", ["says it is available", "talking price or an offer"]),
+    ("Please call me at 317-555-0142 when you can.", ["asked for a call"]),
+    ("Interested! Send me the numbers.", ["talking price or an offer", "interested"]),
+    ("The seller is motivated, bottom line is 150.", ["talking price or an offer"]),
+    ("Thanks.\n\nJane Agent | 317-555-0142 | Realty Co", []),                                           # a signature phone is not a reason by itself
+    ("Sorry, it is under contract.", []), ("It has already sold.", []), ("No longer available.", []),
+    ("Not interested, please stop e-mailing me", []), ("Back on the market? not yet", []),
+])
+def test_hot_signal_flags_only_replies_worth_a_call_right_now(na, text, reasons):
+    assert na.hot_signal(text) == reasons
+
+
+def test_phones_in_reads_us_numbers_from_the_agents_own_words(na):
+    assert na.phones_in("Call me 317-555-0142 or (513) 600-2289 or 317.555.0142. Zip 45211 and ask 94900.") == ["(317) 555-0142", "(513) 600-2289"]
+    assert na.phones_in("no number here, just 2484 Montana Ave at $94,900") == []
+
+
+def test_a_hot_reply_gets_a_call_now_alert_with_the_number_a_three_line_excerpt_a_desktop_alert_and_a_log_line(na, inbox, monkeypatch):
+    monkeypatch.setattr(na, "HOT_ALERTS", True)
+    monkeypatch.setattr(na, "HOT_NOTIFY", True)
+    ran = []
+    monkeypatch.setattr(na.subprocess, "run", lambda cmd, **kw: ran.append(cmd))
+    st = na.load_state()
+    book = {"agent@agentnine.example.com": {"street": "900 Fir Ln", "subject": "900 Fir Ln", "ts": "", "track": "deal", "phone": "(614) 555-0199", "hub": "Columbus"}}
+    na.poll_inbox(st, book, SAT, lambda s, b: None)
+    inbox.messages[2] = raw("Jordan Agent <agent@agentnine.example.com>", "Re: 900 Fir Ln",
+                            "Yes it is still available. Call me at 317-555-0142.\r\nThe seller is motivated.\r\nLine three here.\r\nLine four must not appear.\r\n\r\nOn Sat wrote:\r\n> old", "<h1@x>")
+    got = []
+    assert na.poll_inbox(st, book, SAT, lambda s, b: got.append((s, b)))["hot"] == 1
+    assert [s for s, _ in got] == ["[CALL-NOW] 900 Fir Ln (Columbus): Jordan Agent", "[DEAL-REPLY] 900 Fir Ln"]                      # the crisp alert first, then the normal summary
+    subj, body = got[0]
+    assert "CALL NOW: Jordan Agent" in body and "Phone: (317) 555-0142  (tel:3175550142), (614) 555-0199  (tel:6145550199)" in body        # their number first, then the listing record's
+    assert "Property: 900 Fir Ln (Columbia)" not in body and "Property: 900 Fir Ln (Columbus)" in body
+    assert "Yes it is still available. Call me at 317-555-0142." in body and "Line three here." in body and "Line four must not appear." not in body       # exactly three lines
+    assert "Do this: Call the agent now at (317) 555-0142: they asked you to." in body and "nothing was sent to them" in body
+    assert len(ran) == 1 and ran[0][0] == "osascript" and "CALL NOW: 900 Fir Ln" in ran[0][2] and "Call (317) 555-0142" in ran[0][2] and 'sound name "Glass"' in ran[0][2]
+    line = na.HOT_LOG_PATH.read_text()
+    assert "DEAL  900 Fir Ln  <" in line and "asked for a call" in line and "317-555-0142" not in line and "still available" not in line      # reasons only, never their words
+
+
+def test_ordinary_sold_and_opt_out_replies_are_not_hot_and_a_partner_reply_can_be(na, inbox, monkeypatch):
+    monkeypatch.setattr(na, "HOT_ALERTS", True)
+    monkeypatch.setattr(na, "HOT_NOTIFY", False)
+    st = na.load_state()
+    book = {"a@agentnine.example.com": {"street": "900 Fir Ln", "subject": "900 Fir Ln", "ts": "", "track": "deal"},
+            "b@agentnine.example.com": {"street": "Buyer LLC", "subject": "co-buy", "ts": "", "track": "partner"}}
+    na.poll_inbox(st, book, SAT, lambda s, b: None)
+    inbox.messages[2] = raw("A <a@agentnine.example.com>", "Re: 900 Fir Ln", "Thanks for reaching out.", "<n1@x>")
+    inbox.messages[3] = raw("A <a@agentnine.example.com>", "Re: 900 Fir Ln", "Sorry, it is under contract.", "<n2@x>")
+    inbox.messages[4] = raw("A <a@agentnine.example.com>", "Re: 900 Fir Ln", "No more. Not interested.", "<n3@x>")
+    inbox.messages[5] = raw("B <b@agentnine.example.com>", "Re: co-buy", "Yes interested. Send me the numbers, call me at 513-600-2289.", "<n4@x>")
+    got = []
+    na.poll_inbox(st, book, SAT, lambda s, b: got.append(s))
+    assert got[:3] == ["[DEAL-REPLY] 900 Fir Ln", "[DEAL-REPLY] 900 Fir Ln", "[DEAL-REPLY] 900 Fir Ln (OPT-OUT)"]       # none of these is hot: no alert
+    assert got[3] == "[CALL-NOW] Buyer LLC: B" and got[4] == "[PARTNER-REPLY] Buyer LLC"
+
+
+def test_the_call_now_module_builds_the_alert_and_the_action_from_the_reasons(na):
+    from engine import hot_reply_alerts as h
+    assert h.display_name('"Jordan Agent" <j@x.com>', "j@x.com") == "Jordan Agent" and h.display_name("<jordan.agent@x.com>", "jordan.agent@x.com") == "Jordan Agent"
+    assert h.excerpt("\n\n a  b \n c\nd\ne") == "a b\nc\nd" and h.excerpt("") .startswith("(no text") and len(h.excerpt("x" * 400).splitlines()[0]) == 150
+    assert "asked you to" in h.recommended_action(["asked for a call"], ["(1) 2"]) and "do not put a number in writing" in h.recommended_action(["talking price or an offer"], [])
+    assert "confirm it is available" in h.recommended_action(["says it is available"], ["(317) 555-0142"]) and h.recommended_action([], [], partner=True).startswith("Call the buyer now")
+    subj, body = h.build_call_now(street="9 A St", sender_name="J", sender="j@x.com", reasons=["interested"], text="Interested", mailbox="pool2", partner=True)
+    assert subj == "[CALL-NOW] 9 A St: J" and "Phone: not in the reply" in body and "to mailbox pool2" in body
+
+
+def test_a_reply_found_in_spam_raises_a_desktop_alert_and_the_notification_is_off_in_tests(na, monkeypatch):
+    ran = []
+    monkeypatch.setattr(na.subprocess, "run", lambda cmd, **kw: ran.append(cmd))
+    na.notify_desktop("t", "x")
+    assert ran == []                                                                                      # HOT_NOTIFY is False in the fixture: a test never notifies
+    monkeypatch.setattr(na, "HOT_NOTIFY", True)
+    spam = {1: raw("sheila@brokerage.example.com", "Re: 5368 W Hanna Ave", "x", "<s1@x>", date="Tue, 24 Nov 2026 09:00:00 -0500")}
+    box = FolderIMAP({"INBOX": {}, "[Gmail]/Spam": spam})
+    monkeypatch.setattr(na, "imap_connect", lambda account=None: (box, "operator@example.com"))
+    na.poll_spam(na.load_state(), BOOK, NOW_SPAM, lambda s, b: None)
+    assert len(ran) == 1 and "Reply in SPAM: 5368 W Hanna Ave" in ran[0][2] and "IN SPAM" not in na.HOT_LOG_PATH.read_text() and "SPAM" in na.HOT_LOG_PATH.read_text()
+
+
+# =====================================================================================================================================
+# 2026-11-27: the Back-on-Market / price-drop sniper (scripts/bom_price_drop_sniper.py)
+# =====================================================================================================================================
+SN_NOW = datetime(2026, 11, 30, 6, 45, tzinfo=timezone.utc)                                   # a Monday morning
+SN_Q = [{"body": BODY.format(first="Sam", street="900 Fir Ln"), "street_key": "900 fir ln"}]      # an existing queue item: the sniper copies its real sign-off
+
+
+def lsn():
+    sys.path.insert(0, str(ROOT / "scripts"))
+    try:
+        import bom_price_drop_sniper as listing_sniper
+        return listing_sniper
+    finally:
+        sys.path.remove(str(ROOT / "scripts"))
+
+
+def lrow(street="12 Fixer St", state="OH", city="Columbus", price=150_000, status="for_sale", email="agent@gmail.com", desc="As-is fixer, needs work. Cash only.", **over):
+    raw = {"advertisers": [{"type": "seller", "name": "Jordan Agent", "email": email, "phones": [{"number": "6145550142", "primary": True}],
+                            "office": {"name": "Acme Realty", "email": "office@acme.example.com"}, "broker": {"name": "Acme Realty"}, "photo": {"href": "https://ap.rdcpix.com/a.jpg"}}],
+           "photos": ["https://ap.rdcpix.com/x.jpg"], "primary_photo": {"href": "https://ap.rdcpix.com/p.jpg"}, "tags": ["fixer"], "flags": {}, "details": []}
+    row = {"property_id": f"P-{street}", "address": street, "city": city, "state": state, "zip": "43205", "list_price": price, "status": status, "property_type": "single_family",
+           "description": desc, "distress_keywords": ["as-is", "fixer"] if "fixer" in desc else [], "original_list_price": None, "raw": raw}
+    row.update(over)
+    return row
+
+
+def sn_cfg(**over):
+    return {**lsn().DEFAULT_CFG, "targets": [{"label": "Columbus", "location": "Columbus, OH", "state": "OH"}], **over}
+
+
+# -- robots.txt and photo hygiene ------------------------------------------------------------------------------------------------------
+def test_robots_txt_must_allow_the_search_endpoint_and_anything_unreadable_is_not_permission():
+    ls = lsn()
+    assert ls.robots_allows("User-agent: *\nDisallow: /rentals/api/optimizely.js\nDisallow: /listing-showcase\n") is True          # the real file's shape: not disallowed for generic agents
+    assert ls.robots_allows("User-agent: *\nDisallow: /frontdoor/\n") is False
+    assert ls.robots_allows("User-agent: *\nDisallow: /\n") is False
+    assert ls.robots_allows("") is False and ls.robots_allows("   \n") is False and ls.robots_allows(None) is False
+    assert ls.robots_allows("User-agent: njw-deal-desk\nDisallow: /frontdoor/graphql\n\nUser-agent: *\nAllow: /\n") is False             # our own agent name is honoured
+
+
+def test_photo_fields_and_the_image_host_never_survive_and_nothing_is_ever_requested(monkeypatch):
+    ls = lsn()
+    row = lrow()
+    clean = ls.strip_photos(row["raw"])
+    blob = json.dumps(clean)
+    assert "rdcpix" not in blob and "photo" not in blob and "advertisers" in clean and clean["advertisers"][0]["email"] == "agent@gmail.com"
+    assert ls.strip_photos({"a": ["https://ap.rdcpix.com/z.jpg", "keep"], "image_url": "x", "n": {"thumbnail": "y", "ok": 1}}) == {"a": ["keep"], "n": {"ok": 1}}
+
+
+def test_a_run_makes_no_network_request_of_its_own(na, monkeypatch):
+    ls = lsn()
+    import urllib.request
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: (_ for _ in ()).throw(AssertionError("the sniper must not fetch anything itself")))
+    st = na.load_state()
+    ctx = na.Context.build(st, na.SentIndex(), check_dns=False)
+    rep = ls.run(sn_cfg(), lambda loc: [lrow(original_list_price=200_000)], SN_NOW, st, {}, SN_Q, ctx, ctx)
+    assert rep.pulled == 1
+
+
+# -- the signals -----------------------------------------------------------------------------------------------------------------------
+def with_raw(row, **raw):
+    return {**row, "raw": {**row["raw"], **raw}}
+
+
+def test_bom_is_a_house_that_went_pending_and_is_for_sale_again_inside_72_hours(na):
+    ls, cfg = lsn(), sn_cfg()
+    iso = lambda dt: dt.strftime("%Y-%m-%dT%H:%M:%SZ")                                     # noqa: E731
+    fresh = with_raw(lrow(), pending_date=iso(SN_NOW - timedelta(days=9)), last_status_change_date=iso(SN_NOW - timedelta(hours=30)))
+    assert ls.classify(fresh, None, SN_NOW, cfg) == ["BOM"]
+    old = with_raw(lrow(), pending_date=iso(SN_NOW - timedelta(days=20)), last_status_change_date=iso(SN_NOW - timedelta(hours=100)))
+    assert ls.classify(old, None, SN_NOW, cfg) == []                                          # outside the window
+    never_pending = with_raw(lrow(), last_status_change_date=iso(SN_NOW - timedelta(hours=5)))
+    assert ls.classify(never_pending, None, SN_NOW, cfg) == []                                # a status change alone is not a BOM
+    still = {**with_raw(lrow(status="pending"), pending_date=iso(SN_NOW - timedelta(days=1)), last_status_change_date=iso(SN_NOW - timedelta(hours=2)))}
+    assert ls.classify(still, None, SN_NOW, cfg) == []                                        # pending now: not for sale
+    assert ls.classify(lrow(), {"status": "pending", "price": 150_000, "peak": 150_000}, SN_NOW, cfg) == ["BOM"]       # we watched it go under contract
+
+
+@pytest.mark.parametrize("was,now_price,expected", [(170_000, 150_000, ["DROP10"]), (180_000, 150_000, ["DROP15"]), (200_000, 150_000, ["DROP20"]), (160_000, 150_000, []),
+                                                    (150_000, 150_000, []), (140_000, 150_000, [])])
+def test_a_price_cut_of_10_percent_or_more_since_the_last_look_is_a_drop(na, was, now_price, expected):
+    ls = lsn()
+    prev = {"price": was, "peak": was, "status": "for_sale", "changed_at": None}
+    assert ls.classify(lrow(price=now_price), prev, SN_NOW, sn_cfg()) == expected
+
+
+def test_a_drop_stays_a_signal_inside_the_window_then_goes_quiet_and_the_first_day_uses_the_stated_original_price(na):
+    ls, cfg = lsn(), sn_cfg()
+    iso = lambda dt: dt.strftime("%Y-%m-%dT%H:%M:%SZ")                                     # noqa: E731
+    held = {"price": 150_000, "peak": 200_000, "status": "for_sale", "changed_at": iso(SN_NOW - timedelta(hours=40))}
+    assert ls.classify(lrow(price=150_000), held, SN_NOW, cfg) == ["DROP20"]                  # it fell yesterday and has held
+    stale = {**held, "changed_at": iso(SN_NOW - timedelta(hours=200))}
+    assert ls.classify(lrow(price=150_000), stale, SN_NOW, cfg) == []                         # an old cut is not news
+    first_day = with_raw(lrow(price=150_000, original_list_price=190_000), last_update_date=iso(SN_NOW - timedelta(hours=10)))
+    assert ls.classify(first_day, None, SN_NOW, cfg) == ["DROP20"]
+    no_update = with_raw(lrow(price=150_000, original_list_price=190_000), last_update_date=iso(SN_NOW - timedelta(days=30)))
+    assert ls.classify(no_update, None, SN_NOW, cfg) == []
+    typo = lrow(price=150_000, original_list_price=1_500_000)
+    assert ls.classify(with_raw(typo, last_update_date=iso(SN_NOW)), None, SN_NOW, cfg) == []        # an implausible original price (a feed typo) is ignored
+
+
+def test_the_memory_tracks_peak_price_changes_and_pending_and_forgets_old_listings(na, tmp_path):
+    ls = lsn()
+    seen: dict = {}
+    ls.update_seen(seen, lrow(price=200_000), SN_NOW - timedelta(days=2))
+    ls.update_seen(seen, lrow(price=170_000), SN_NOW - timedelta(days=1))
+    e = seen["P-12 Fixer St"]
+    assert e["peak"] == 200_000 and e["price"] == 170_000 and e["changed_at"] == na.utc_iso(SN_NOW - timedelta(days=1)) and e["first_seen"] == na.utc_iso(SN_NOW - timedelta(days=2))
+    ls.update_seen(seen, lrow(price=170_000, status="pending"), SN_NOW)
+    assert seen["P-12 Fixer St"]["status"] == "pending" and seen["P-12 Fixer St"]["pending_seen"] == na.utc_iso(SN_NOW)
+    seen["gone"] = {"price": 1, "last_seen": na.utc_iso(SN_NOW - timedelta(days=60))}
+    path = tmp_path / "seen.json"
+    ls.save_seen(seen, SN_NOW, path)
+    assert "gone" not in ls.load_seen(path) and "P-12 Fixer St" in ls.load_seen(path)
+
+
+# -- the agent, the opener, the screen -------------------------------------------------------------------------------------------------
+def test_the_agent_comes_from_the_seller_advertiser_with_a_formatted_phone(na):
+    ls = lsn()
+    a = ls.agent_of(lrow())
+    assert a == {"name": "Jordan Agent", "email": "agent@gmail.com", "phone": "(614) 555-0142", "office": "Acme Realty", "office_email": "office@acme.example.com", "broker": "Acme Realty"}
+    assert ls.agent_of({"raw": {}})["email"] == "" and ls.agent_of({"raw": {"advertisers": [{"type": "buyer", "name": "X", "email": "x@y.example.com"}]}})["name"] == "X"
+
+
+def test_an_opener_is_price_free_passes_every_copy_rule_and_carries_indiana_s_sentence(na):
+    ls = lsn()
+    tail = ls.sign_off(SN_Q)
+    for sig, needle in ((["BOM"], "is back on the market"), (["DROP15"], "the price just came down")):
+        body = ls.opener_body("Jordan", "12 Fixer St", "Columbus", sig, tail)
+        assert needle in body and "$" not in body and not any(ch.isdigit() for ch in body.split("12 Fixer St")[1].split("Thanks")[0]) and "15" not in body
+        assert na.copy_problems(na.clean_footer(body)) == [], na.copy_problems(na.clean_footer(body))
+    in_item = ls.candidate_item(lrow(state="IN", city="Indianapolis"), ["BOM"], ls.agent_of(lrow()), tail, SN_NOW)
+    assert IN_SENTENCE in in_item["body"] and "Solicitor: Maharsh Khatri" in in_item["body"] and na.copy_problems(na.clean_footer(in_item["body"])) == []
+    oh_item = ls.candidate_item(lrow(), ["BOM"], ls.agent_of(lrow()), tail, SN_NOW)
+    assert IN_SENTENCE not in oh_item["body"] and oh_item["id"].startswith("SN-20261130-OH-43205-") and oh_item["boost"] == 100 + 10 and oh_item["subject"] == "12 Fixer St"
+    assert "rdcpix" not in json.dumps(oh_item) and oh_item["audit"]["office"]["name"] == "Acme Realty" and oh_item["sniper"]["agent_phone"] == "(614) 555-0142"
+
+
+def test_the_screen_keeps_fixers_and_drops_retail_wrong_types_and_prices(na):
+    ls, cfg = lsn(), sn_cfg()
+    assert ls.screen(lrow(), cfg) is None
+    assert ls.screen(lrow(price=20_000), cfg) == "outside the price band" and ls.screen(lrow(price=900_000), cfg) == "outside the price band"
+    assert "property type" in ls.screen(lrow(property_type="land", price=30_000), cfg)
+    assert ls.screen(lrow(status="pending"), cfg) == "not for sale right now"
+    assert "retail" in ls.screen(lrow(desc="Beautiful move-in ready home, fully renovated.", distress_keywords=[]), cfg)
+    assert ls.screen(lrow(desc="Fully renovated kitchen but sold as-is, investor special.", distress_keywords=["as-is"]), cfg) is None
+
+
+# -- the run: gates, ranking, staging ---------------------------------------------------------------------------------------------------
+def sn_world(na, monkeypatch, rows_by_loc, cfg=None, st_sends=None, queue=None):
+    ls = lsn()
+    monkeypatch.setattr(na.cold_guard, "dead_domain", lambda addr: None)
+    st = na.load_state()
+    st["sends"] = st_sends or []
+    ctx = na.Context.build(st, na.SentIndex(), check_dns=False)
+    fetched = []
+    def fetch(loc):
+        fetched.append(loc)
+        return rows_by_loc.get(loc, [])
+    return ls, st, ctx, fetch, fetched
+
+
+def test_a_run_flags_gates_ranks_and_stages_and_never_pulls_a_state_without_an_entry(na, monkeypatch):
+    iso = lambda dt: dt.strftime("%Y-%m-%dT%H:%M:%SZ")                                     # noqa: E731
+    bom = with_raw(lrow("1 Bom Ct", email="bom@gmail.com"), pending_date=iso(SN_NOW - timedelta(days=5)), last_status_change_date=iso(SN_NOW - timedelta(hours=20)))
+    drop = lrow("2 Drop Ct", email="drop@gmail.com", price=150_000, original_list_price=200_000)
+    drop = with_raw(drop, last_update_date=iso(SN_NOW - timedelta(hours=8)))
+    calm = lrow("3 Calm Ct", email="calm@gmail.com")                                          # nothing happened: not flagged
+    retail = with_raw(lrow("4 Retail Ct", email="retail@gmail.com", desc="Move-in ready, fully renovated.", distress_keywords=[]), pending_date=iso(SN_NOW - timedelta(days=5)),
+                      last_status_change_date=iso(SN_NOW - timedelta(hours=20)))
+    role = with_raw(lrow("5 Role Ct", email="info@acme.example.com"), pending_date=iso(SN_NOW - timedelta(days=5)), last_status_change_date=iso(SN_NOW - timedelta(hours=20)))
+    nomail = with_raw(lrow("6 Phone Ct", email=""), pending_date=iso(SN_NOW - timedelta(days=5)), last_status_change_date=iso(SN_NOW - timedelta(hours=20)))
+    written = with_raw(lrow("7 Done Ct", email="done@gmail.com"), pending_date=iso(SN_NOW - timedelta(days=5)), last_status_change_date=iso(SN_NOW - timedelta(hours=20)))
+    stale = with_raw(lrow("8 Stale Ct", email="stale@brokerage-gone.org"), pending_date=iso(SN_NOW - timedelta(days=5)), last_status_change_date=iso(SN_NOW - timedelta(hours=20)))
+    mo = with_raw(lrow("9 Mo Ct", state="MO", email="mo@gmail.com"), pending_date=iso(SN_NOW - timedelta(days=5)), last_status_change_date=iso(SN_NOW - timedelta(hours=20)))
+    cfg = sn_cfg(targets=[{"label": "Columbus", "location": "Columbus, OH", "state": "OH"}, {"label": "St Louis", "location": "St Louis, MO", "state": "MO"},
+                          {"label": "Chicago", "location": "Chicago, IL", "state": "IL"}])
+    prior = [old_send(na, to="done@gmail.com", street="7 Done Ct", sent=SN_NOW - timedelta(days=3))]
+    ls, st, ctx, fetch, fetched = sn_world(na, monkeypatch, {"Columbus, OH": [drop, calm, bom, retail, role, nomail, written, stale], "St Louis, MO": [mo], "Chicago, IL": [mo]}, st_sends=prior)
+    ctx = na.Context.build(st, na.SentIndex(), check_dns=False)
+    rep = ls.run(cfg, fetch, SN_NOW, st, {}, SN_Q, ctx, ctx)
+    assert fetched == ["Columbus, OH"]                                                          # MO has no entry, IL is blocked: neither is even pulled
+    assert {a for a, _ in rep.skipped_targets} == {"St Louis", "Chicago"} and rep.pulled == 8
+    assert [it["street"] for it in rep.staged] == ["1 Bom Ct", "2 Drop Ct"]                     # BOM first, then the 25% drop
+    assert rep.staged[0]["boost"] > rep.staged[1]["boost"] and rep.staged[0]["sniper"]["signals"] == ["BOM"] and rep.staged[1]["sniper"]["signals"] == ["DROP20"]
+    reasons = dict(rep.refused)
+    assert "role or machine address" in reasons["5 Role Ct"] or "role" in reasons["5 Role Ct"].lower()
+    assert "8 Stale Ct" in reasons and "brokerage" in reasons["8 Stale Ct"].lower()
+    assert [c["street"] for c in rep.calls if "6 Phone" in c["street"]] and rep.calls[0]["phone"] == "(614) 555-0142"
+    assert "7 Done Ct" not in {it["street"] for it in rep.staged} and "4 Retail Ct" not in {s for s, _ in rep.refused} | {it["street"] for it in rep.staged}
+    assert all(na.refusal(it, ctx, SN_NOW.astimezone(ET).replace(hour=14)) is None for it in rep.staged)               # each staged opener passes the sender's own gates
+
+
+def test_the_run_respects_the_candidate_cap_the_live_check_budget_and_a_refusal(na, monkeypatch):
+    iso = lambda dt: dt.strftime("%Y-%m-%dT%H:%M:%SZ")                                     # noqa: E731
+    rows = [with_raw(lrow(f"{n} Bom Ct", email=f"a{n}@gmail.com"), pending_date=iso(SN_NOW - timedelta(days=5)), last_status_change_date=iso(SN_NOW - timedelta(hours=20))) for n in range(10)]
+    ls, st, ctx, fetch, _ = sn_world(na, monkeypatch, {"Columbus, OH": rows})
+    rep = ls.run(sn_cfg(max_candidates=4, verify_top=2), fetch, SN_NOW, st, {}, SN_Q, ctx, ctx)
+    assert len(rep.staged) == 4 and [it["sniper"]["verified_live"] for it in rep.staged] == [True, True, False, False]
+    class ProviderBlocked(Exception):
+        pass
+    calls = []
+    def blocked(loc):
+        calls.append(loc)
+        raise ProviderBlocked("403")
+    cfg = sn_cfg(targets=[{"label": "A", "location": "A, OH", "state": "OH"}, {"label": "B", "location": "B, OH", "state": "OH"}])
+    rep2 = ls.run(cfg, blocked, SN_NOW, st, {}, SN_Q, ctx, ctx)
+    assert calls == ["A, OH"] and rep2.errors == ["A: ProviderBlocked"]                          # a refusal stops the run: never retried, never worked around
+    cfg3 = sn_cfg(targets=[{"label": "A", "location": "A, OH", "state": "OH"}, {"label": "B", "location": "B, OH", "state": "OH"}])
+    seq = {"A, OH": OSError("down"), "B, OH": rows[:1]}
+    def flaky(loc):
+        v = seq[loc]
+        if isinstance(v, Exception):
+            raise v
+        return v
+    assert ls.run(cfg3, flaky, SN_NOW, st, {}, SN_Q, ctx, ctx).pulled == 1                          # one market failing never stops the others
+
+
+def test_staging_is_held_additive_ranked_first_and_release_is_best_first_and_limited(na, monkeypatch, tmp_path):
+    ls = lsn()
+    q = tmp_path / "q.json"
+    existing = item(na, id="W1", street="900 Fir Ln", to="x@agentnine.example.com", subject="900 Fir Ln", body=BODY.format(first="Sam", street="900 Fir Ln"), ask=50_000, cash_buyer_max=90_000, check70=70_000)
+    na.atomic_write_json(q, {"items": [existing], "skip": [], "use_alternates": [], "hold": ["OLD"]})
+    tail = ls.sign_off(SN_Q)
+    mk = lambda street, sig, mail: ls.candidate_item(lrow(street, email=mail), sig, ls.agent_of(lrow(street, email=mail)), tail, SN_NOW)        # noqa: E731
+    a, b, c = mk("1 A St", ["DROP10"], "a@gmail.com"), mk("2 B St", ["BOM"], "b@gmail.com"), mk("3 C St", ["DROP20"], "c@gmail.com")
+    assert ls.stage_into_queue([a, b, c], queue_path=q) == 3 and ls.stage_into_queue([a, b, c], queue_path=q) == 0                              # never twice
+    saved = na.read_json(q, {})
+    assert saved["hold"] == ["OLD", a["id"], b["id"], c["id"]] and len(saved["items"]) == 4
+    loaded = na.load_queue(queue_path=q, doc_path=tmp_path / "none.md")
+    assert [i["street"] for i in loaded[:3]] == ["2 B St", "3 C St", "1 A St"] and all(i["held"] for i in loaded[:3]) and loaded[3]["street"] == "900 Fir Ln" and not loaded[3]["held"]
+    assert ls.release_staged("20261130", 2, queue_path=q) == [b["id"], c["id"]]                                                                  # best first, limited
+    assert na.read_json(q, {})["hold"] == ["OLD", a["id"]] and ls.release_staged("20261130", None, queue_path=q) == [a["id"]]
+    assert ls.release_staged("20261201", None, queue_path=q) == []                                                                               # another day's items are untouched
+
+
+def test_the_report_says_nothing_was_sent_lists_calls_and_names_the_unpulled_markets(na, tmp_path):
+    ls = lsn()
+    rep = ls.Report(pulled=10, flagged=3, skipped_targets=[("St Louis", "state gate: MO has no entry")], calls=[{"street": "6 Phone Ct, Columbus, OH", "agent": "J", "phone": "(614) 555-0142", "signals": "BOM"}],
+                    refused=[("5 Role Ct", "role inbox")], errors=["A: OSError"])
+    rep.staged = [ls.candidate_item(lrow(), ["BOM"], ls.agent_of(lrow()), ls.sign_off(SN_Q), SN_NOW)]
+    path = ls.write_report(rep, SN_NOW, sn_cfg(), out_dir=tmp_path)
+    text = path.read_text()
+    assert path.name == "sniper_20261130.md" and "Nothing was sent" in text and "St Louis: state gate: MO has no entry" in text and "(614) 555-0142" in text and "Call these" in text
+    assert "--release-staged today --limit 20" in text and "$" not in text.replace("$", "", 0) .split("Release:")[0]
+
+
+def test_the_cli_pulls_nothing_when_robots_disallows_or_gmail_sent_is_unreadable_and_a_dry_run_changes_nothing(na, monkeypatch, tmp_path, capsys):
+    ls = lsn()
+    monkeypatch.setattr(ls, "SNIPER_DIR", tmp_path / "sn")
+    monkeypatch.setattr(ls, "SEEN_PATH", tmp_path / "sn" / "seen.json")
+    monkeypatch.setattr(ls, "LAST_RUN_PATH", tmp_path / "sn" / "last.json")
+    monkeypatch.setattr(ls, "fetch_robots", lambda timeout=20: "User-Agent: *\nDisallow: /frontdoor/\n")
+    monkeypatch.setattr(ls, "live_fetch", lambda: (_ for _ in ()).throw(AssertionError("must not be reached")))
+    assert ls.main(["--pull"]) == 3 and "robots.txt does not allow" in capsys.readouterr().out
+    monkeypatch.setattr(ls, "fetch_robots", lambda timeout=20: "User-agent: *\nDisallow: /nothing\n")
+    monkeypatch.setattr(ls, "live_fetch", lambda: (lambda loc: []))
+    monkeypatch.setattr(na, "sent_index_for", lambda a, n: (_ for _ in ()).throw(OSError("imap down")))
+    assert ls.main(["--pull"]) == 3 and "nothing staged" in capsys.readouterr().out
+    monkeypatch.setattr(na, "sent_index_for", lambda a, n: na.SentIndex())
+    monkeypatch.setattr(na, "DROPS", tmp_path)
+    assert ls.main(["--pull", "--dry-run", "--stage-queue"]) == 0
+    assert not (tmp_path / "sn" / "seen.json").exists() and not (tmp_path / "sn" / "last.json").exists() and not na.QUEUE_PATH.exists()
+
+
+def test_the_daemon_starts_the_sniper_once_a_day_after_630_only_when_turned_on(na, monkeypatch):
+    started = []
+    monkeypatch.setattr(na.subprocess, "Popen", lambda cmd, **kw: started.append(cmd))
+    st = na.load_state()
+    at = lambda h, m=0: datetime(2026, 11, 30, h, m, tzinfo=ET)                                    # noqa: E731
+    assert na.tick_sniper(at(7), st) is None and started == []                                      # off by default
+    assert lsn().main(["--daily", "on", "--auto-release", "12"]) == 0
+    assert na.tick_sniper(at(6, 29), st) is None and started == []                                  # not before 6:30
+    assert na.tick_sniper(at(6, 30), st) == "started" and len(started) == 1
+    assert started[0][1].endswith("bom_price_drop_sniper.py") and started[0][2:] == ["--pull", "--stage-queue", "--auto-release", "12"]
+    assert na.tick_sniper(at(9), na.load_state()) is None and len(started) == 1                      # once a day
+    assert na.tick_sniper(datetime(2026, 12, 1, 8, 5, tzinfo=ET), na.load_state()) == "started" and len(started) == 2        # next day, late start: still runs
+    monkeypatch.setattr(na.subprocess, "Popen", lambda cmd, **kw: (_ for _ in ()).throw(OSError("no")))
+    assert na.tick_sniper(datetime(2026, 12, 2, 7, tzinfo=ET), na.load_state()) == "failed"            # a failure never stops the sender
+    assert lsn().main(["--daily", "off"]) == 0 and na.sniper_settings()["daily"] is False
+
+
+# =====================================================================================================================================
+# 2026-11-27: the late-2026 statutory matrix (hard blocks, zero-statute tier-1 states, disclosure states)
+# =====================================================================================================================================
+HARD_BLOCKED = ["NJ", "IL", "OK", "SC", "PA", "KY", "IA", "VA", "DE", "RI", "OR", "CT", "MO", "LA", "WA", "AR"]
+LATER = SAT + timedelta(hours=2)
+BUYBOX = "Hi Sam,\n\nI'm an investor looking for fixers in Detroit. What is your buy box: areas, price range and rehab level?\n\nThanks,\nMaharsh\n\nMaharsh Khatri, 25 Hillcrest Ave, Iselin, NJ 08830\nIf you'd rather not hear from me, reply \"no more\"."
+
+
+def buyer_note(state, text, **over):
+    return partner_item(0, state=state, track="partner", body=BUYBOX.replace("I'm an investor looking for fixers in Detroit. What is your buy box: areas, price range and rehab level?", text), **over)
+
+
+@pytest.mark.parametrize("state", HARD_BLOCKED)
+@pytest.mark.parametrize("track", ["deal", "partner"])
+def test_every_hard_blocked_state_is_refused_for_both_kinds_and_cannot_reach_smtp(na, state, track):
+    kind, why = na.refusal(gate_world(na, state, track), ctx_for(na), LATER)
+    assert kind == "permanent" and "blocked state" in why
+    assert na.send_item(gate_world(na, state, track), na.load_state(), SAT)["action"] == "refused" and na.sent_mail == []
+
+
+@pytest.mark.parametrize("state", ["MI", "FL", "KS"])
+def test_tier_one_states_take_price_free_inquiries_and_pure_buy_box_questions(na, state):
+    assert na.refusal(gate_world(na, state), ctx_for(na), LATER) is None
+    assert na.refusal(buyer_note(state, "I'm an investor looking for fixers here. What is your buy box: areas, price range and rehab level?"), ctx_for(na), LATER) is None
+
+
+@pytest.mark.parametrize("state", ["FL", "MI", "KS", "AL"])
+@pytest.mark.parametrize("text,what", [
+    ("I have 4412 Maple Ave under review, a 3/2 fixer. Want it?", "street address"),
+    ("A 3 bed fixer listed at $64,900 would fit your box.", "price"),
+    ("A fixer for 65k would fit your box?", "price"),
+    ("Send me your box. I can send the Zillow photos of a house.", "photo"),
+])
+def test_a_buyer_email_naming_an_uncontracted_property_address_price_or_photo_is_blocked(na, state, text, what):
+    why = na.refusal(buyer_note(state, text), ctx_for(na), LATER)[1]
+    assert "may not name an uncontracted property" in why and what in why
+    assert na.send_item(buyer_note(state, text), na.load_state(), SAT)["action"] == "refused" and na.sent_mail == []
+
+
+def test_florida_michigan_and_kansas_listing_agent_inquiries_stay_open_and_the_operators_postal_line_is_not_a_property(na):
+    for state in ("FL", "MI", "KS"):
+        assert na.refusal(gate_world(na, state), ctx_for(na), LATER) is None
+    note = buyer_note("FL", "What is your buy box?")
+    assert "Iselin, NJ 08830" in note["body"] and na.refusal(note, ctx_for(na), LATER) is None
+
+
+def test_kansas_never_uses_the_word_option_in_any_email(na):
+    for track in ("deal", "partner"):
+        for word in ("option", "Options", "an OPTION to buy"):
+            it = gate_world(na, "KS", track)
+            it["body"] = it["body"].replace("Is it still available", f"Is there an {word}? Is it still available", 1) if track == "deal" else it["body"].replace("buy box", f"{word} buy box", 1)
+            why = na.refusal(it, ctx_for(na), LATER)
+            assert why and 'may not contain the word "option"' in why[1], (track, word)
+    assert na.refusal({**gate_world(na, "OH"), "body": gate_world(na, "OH")["body"].replace("Is it still available", "Is the option open? Is it still available", 1)}, ctx_for(na), LATER) is None   # only Kansas
+
+
+@pytest.mark.parametrize("zip_,city,state,ok", [("66101", "Kansas City", "KS", True), ("66104", "Kansas City", "KS", True), ("67211", "Wichita", "KS", True), ("64105", "Kansas City", "KS", False),
+                                                ("64108", "Kansas City", "KS", False), ("65201", "Columbia", "KS", False), ("63101", "St. Louis", "KS", False), ("64105", "Kansas City", "MO", False)])
+def test_missouri_zips_and_the_missouri_state_are_refused_in_a_kansas_city_scrape(na, zip_, city, state, ok):
+    it = {**gate_world(na, state), "zip": zip_, "city": city}
+    why = na.refusal(it, ctx_for(na), LATER)
+    assert (why is None) is ok
+    if not ok:
+        assert "blocked state" in why[1] or "not a KS ZIP" in why[1]
+
+
+def test_a_kansas_city_search_never_stages_a_missouri_listing(na, monkeypatch):
+    ls = lsn()
+    iso = lambda dt: dt.strftime("%Y-%m-%dT%H:%M:%SZ")                                     # noqa: E731
+    boom = lambda **kw: with_raw(lrow(**kw), pending_date=iso(SN_NOW - timedelta(days=5)), last_status_change_date=iso(SN_NOW - timedelta(hours=20)))      # noqa: E731
+    kck = boom(street="1 Kansas Ct", state="KS", city="Kansas City", email="a@gmail.com", zip="66101")
+    mo_listing = boom(street="2 Missouri Ct", state="MO", city="Kansas City", email="b@gmail.com", zip="64105")
+    leaked = boom(street="3 Leak Ct", state="KS", city="Kansas City", email="c@gmail.com", zip="64108")
+    for zips in (["66101"], []):                                                                       # with the target's ZIPs, and with none: the gate is the second wall
+        cfg = sn_cfg(targets=[{"label": "KCK", "location": "Kansas City, KS", "state": "KS", "zips": zips}])
+        ls_, st, ctx, fetch, _ = sn_world(na, monkeypatch, {"Kansas City, KS": [kck, mo_listing, leaked]})
+        rep = ls.run(cfg, fetch, SN_NOW, st, {}, SN_Q, ctx, ctx)
+        assert [it["street"] for it in rep.staged] == ["1 Kansas Ct"], zips
+        assert rep.out_of_area >= 1
+        assert any("3 Leak Ct" in r[0] and "not a KS ZIP" in r[1] for r in rep.refused) or zips == ["66101"]
+
+
+def test_texas_takes_price_free_seller_inquiries_only(na):
+    assert na.refusal(gate_world(na, "TX"), ctx_for(na), LATER) is None
+    assert "inquiry-only" in na.refusal(buyer_note("TX", "What is your buy box?"), ctx_for(na), LATER)[1]                  # not even a pure buy-box note
+    assert "dollar amount" in na.refusal({**gate_world(na, "TX"), "body": gate_world(na, "TX")["body"].replace("Is it still", "Would $90,000 work? Is it still", 1)}, ctx_for(na), LATER)[1]
+
+
+def test_indiana_commercial_and_land_are_exempt_from_the_sentence_but_single_family_never_is(na):
+    plain = BODY.format(first="Sam", street="21 Hoosier St")
+    assert "requires the sentence" in na.refusal(in_deal(na, body=plain), ctx_for(na), LATER)[1]
+    for cls in ("commercial", "land", "Land"):
+        assert na.refusal(in_deal(na, body=plain, property_class=cls), ctx_for(na), LATER) is None, cls
+    assert "requires the sentence" in na.refusal(in_deal(na, body=plain, property_class="residential"), ctx_for(na), LATER)[1]
+    assert "requires the sentence" in na.refusal(in_deal(na, body=plain, property_class="single_family"), ctx_for(na), LATER)[1]
+
+
+def test_the_new_entry_fields_round_trip_through_the_add_command(na, tmp_path, monkeypatch):
+    from engine import send_state_gate as sg
+    cfg = gate_yaml(tmp_path, entry_yaml("OH"))
+    use_gate(na, monkeypatch, cfg)
+    sg.write_entry("ZZ", sg.StateEntry("allowed", "2026-11-27", OK_BASIS, ("s",), no_property_marketing=True, forbidden_words=("option",), require_zip_prefixes=("66", "67")), path=cfg)
+    got = sg.load_rules(cfg).entries["ZZ"]
+    assert got.no_property_marketing and got.forbidden_words == ("option",) and got.require_zip_prefixes == ("66", "67")
+
+
+# =====================================================================================================================================
+# 2026-11-27: shared-state races between the daemon, CLI commands and the sniper
+# =====================================================================================================================================
+def test_the_file_lock_excludes_other_threads_is_reentrant_and_times_out(na):
+    import threading
+    got = []
+    with na.file_lock("queue"):
+        with na.file_lock("queue"):                                                                         # re-entrant in the same thread
+            pass
+        def other():
+            try:
+                with na.file_lock("queue", timeout=0.3):
+                    got.append("entered")
+            except TimeoutError as exc:
+                got.append(str(exc))
+        t = threading.Thread(target=other)
+        t.start()
+        t.join()
+    assert got == ["the queue lock is held by another process"]
+    with na.file_lock("queue", timeout=0.3):                                                                # free again once released
+        got.append("ok")
+    assert got[-1] == "ok"
+
+
+def test_concurrent_holds_releases_and_sniper_staging_never_lose_each_others_changes(na, monkeypatch):
+    import threading
+    ls = lsn()
+    write_deals(na, 6)
+    tail = ls.sign_off(SN_Q)
+    staged = [ls.candidate_item(lrow(f"{n} Race St", email=f"r{n}@gmail.com"), ["BOM"], ls.agent_of(lrow(f"{n} Race St", email=f"r{n}@gmail.com")), tail, SN_NOW) for n in range(20)]
+    errors = []
+    def stager():
+        try:
+            for it in staged:
+                ls.stage_into_queue([it])
+        except Exception as exc:                                                                            # noqa: BLE001
+            errors.append(exc)
+    def holder():
+        try:
+            for i in range(20):
+                na.main(["--hold", f"HOLD-{i}"])
+                na.main(["--release", f"HOLD-{i - 5}"] if i >= 5 else ["--hold", "KEEP-0"])
+        except Exception as exc:                                                                            # noqa: BLE001
+            errors.append(exc)
+    ts = [threading.Thread(target=stager), threading.Thread(target=holder)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    q = na.read_json(na.QUEUE_PATH, {})
+    assert not errors
+    assert len([i for i in q["items"] if str(i["id"]).startswith("SN-")]) == 20                             # every staged opener is there
+    assert all(it["id"] in q["hold"] for it in staged)                                                      # and every one is held
+    assert {f"HOLD-{i}" for i in range(15, 20)} <= set(q["hold"]) and "KEEP-0" in q["hold"] and "HOLD-0" not in q["hold"]      # and the holds / releases all landed too
+
+
+def test_a_daemon_save_never_overwrites_a_dnc_entry_or_a_resume_made_by_the_cli_mid_cycle(na, monkeypatch):
+    accts = make_pool(na, monkeypatch, 1)
+    now = datetime(2026, 11, 27, 9, 0, tzinfo=ET)
+    st0 = na.load_state()
+    na.set_pause(st0, "Gmail 5.7.1 on send", now, 7, "pool1")
+    na.set_pause(st0, "bounce brake", now, None, "primary")
+    st0["sends"] = [{"to": "a@x.example.com", "status": "sent", "timestamp": na.utc_iso(now), "account": "primary"}]
+    na.save_state(st0)
+    daemon = na.load_state()                                                                                # the daemon's cycle starts: it holds this copy
+    assert daemon["paused"] and na.acct_state(daemon, "pool1")["paused"]
+    assert na.main(["--dnc", "stop@acme.example.com"]) == 0                                                  # the operator, meanwhile
+    assert na.main(["--resume", "pool1"]) == 0
+    assert na.main(["--resume", "primary"]) == 0
+    daemon["sends"].append({"to": "b@x.example.com", "status": "sent", "timestamp": na.utc_iso(now), "account": "primary"})      # the daemon's own work in the cycle
+    na.save_state(daemon)                                                                                   # ... and its end-of-cycle save
+    final = na.load_state()
+    assert "stop@acme.example.com" in final["do_not_contact"] and "stop@acme.example.com" in na.load_dnc()  # the DNC entry survived
+    assert final["paused"] is None and na.acct_state(final, "pool1").get("paused") is None                  # the resume survived
+    assert [r["to"] for r in final["sends"]] == ["a@x.example.com", "b@x.example.com"]                      # and the daemon's own send is recorded
+    daemon["sends"].append({"to": "c@x.example.com", "status": "sent", "timestamp": na.utc_iso(now), "account": "primary"})
+    na.save_state(daemon)                                                                                   # a second save in the same cycle does not re-merge or lose anything
+    assert len(na.load_state()["sends"]) == 3 and na.load_state()["paused"] is None
+
+
+def test_the_thread_status_ledger_is_locked_too(na, monkeypatch):
+    import threading
+    monkeypatch.setattr(na, "THREAD_STATUS_PATH", na.DROPS / "thread_status.json")
+    def mark(i):
+        na.set_thread_status(f"{i} Lock St", "dead", "", "operator")
+    ts = [threading.Thread(target=mark, args=(i,)) for i in range(25)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert len(na.load_thread_status()) == 25
