@@ -63,8 +63,9 @@ def na(tmp_path, monkeypatch):
         sys.path.remove(str(ROOT / "scripts"))
     mod.real_read_sent_index = mod.read_sent_index              # the fixture stubs it; one test exercises the real parser
     mod.TOUCH2_ENABLED = False                                   # the Touch-2 tests turn it on
+    mod.TOUCH2_NOT_BEFORE_DEFAULT = None                         # the 2026-11-30 holiday pause has its own tests; the shared fixtures run on any date
+    mod.real_inbound_messages = mod.inbound_messages              # the fixture stubs it; the Spam-folder tests exercise the real parser
     mod.inbound_messages = lambda account, now, days=14: []      # no real IMAP for the pipeline board / Touch-2 reply check
-    mod.real_inbound_messages = None
     mod.GATE_REQUIRE_VERIFIED = False                            # the shared fixtures carry no brokerage / REO evidence; the gate tests turn it on
     mod.RETRY_WAITS = ()                                         # no real sleeping between retries in tests
     mod.SENT_CACHE_SECONDS = 0                                   # no Sent-index cache in tests
@@ -159,7 +160,7 @@ def test_role_inboxes_aol_and_retired_domains_are_refused(na, to):
 
 def test_new_jersey_is_never_cold_mailed(na):
     kind, why = na.refusal(item(na, state="NJ"), ctx_for(na), SAT)
-    assert kind == "permanent" and "New Jersey" in why
+    assert kind == "permanent" and "NJ is a blocked state" in why
 
 
 def test_bounced_and_do_not_contact_addresses_are_refused(na):
@@ -2141,3 +2142,409 @@ def test_the_daily_digest_opens_with_the_five_line_priority_summary(na, monkeypa
     monkeypatch.setattr(na, "export_crm", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
     na.send_digest(now, na.load_state())
     assert next(m for m in na.sent_mail if m["Subject"].startswith("[AUTOPILOT-DAILY]")).get_content().startswith("National autopilot")
+
+
+# =====================================================================================================================================
+# 2026-11-26: send-time state gate, holiday-aware Touch 2 + its pause, Spam-folder headers, Sent-fed pipeline board
+# =====================================================================================================================================
+import os  # noqa: E402
+from datetime import date  # noqa: E402
+
+BLOCKED_STATES = ["IL", "OK", "SC", "NJ"]
+
+
+def gate_world(na, state, track="deal"):
+    if track == "partner":
+        return partner_item(0, state=state, track="partner")
+    return item(na, id="G1", state=state, street="21 Gate St", to="agent@gatebrokers.example.com", subject="21 Gate St",
+                body=BODY.format(first="Sam", street="21 Gate St"))
+
+
+@pytest.mark.parametrize("track", ["deal", "partner"])
+@pytest.mark.parametrize("state", BLOCKED_STATES + ["il", " nj "])
+def test_blocked_states_are_refused_for_every_kind_of_automated_email(na, state, track):
+    kind, why = na.refusal(gate_world(na, state, track), ctx_for(na), SAT)
+    assert kind == "permanent" and why.startswith("state gate:") and "blocked state" in why
+
+
+@pytest.mark.parametrize("track", ["deal", "partner"])
+@pytest.mark.parametrize("state", BLOCKED_STATES)
+def test_a_blocked_state_can_never_reach_smtp_even_when_something_picks_the_item_directly(na, state, track):
+    """The choke point itself: refusal() is bypassed here on purpose (a future code path, a queue edited by hand)."""
+    st = na.load_state()
+    out = na.send_item(gate_world(na, state, track), st, SAT)
+    assert out["action"] == "refused" and "blocked state" in out["why"]
+    assert na.sent_mail == [] and na.load_state()["sends"] == []
+    assert any("blocked state" in v for v in na.load_state()["skipped"].values())
+
+
+@pytest.mark.parametrize("state", BLOCKED_STATES)
+def test_a_blocked_state_in_either_queue_never_leaves_the_machine_through_a_full_tick(na, state):
+    na.atomic_write_json(na.QUEUE_PATH, {"items": [gate_world(na, state)], "skip": [], "use_alternates": []})
+    (na.DROPS / "SEND_WAVE4_AUDITED.md").write_text("", encoding="utf-8")
+    na.atomic_write_json(na.PARTNER_QUEUE_PATH, {"items": [gate_world(na, state, "partner")], "skip": [], "hold": []})
+    t = SAT
+    for _ in range(20):
+        assert na.tick_send(t, rng=random.Random(1))["action"] != "sent"
+        t += timedelta(minutes=13)
+    assert na.sent_mail == []
+    assert all("state gate" in why for why in na.load_state()["skipped"].values()) and na.load_state()["skipped"]
+
+
+def test_an_explicitly_uncleared_state_refuses_buyer_marketing_but_allows_a_price_free_listing_inquiry(na):
+    assert "not cleared" in na.refusal(gate_world(na, "NC", "partner"), ctx_for(na), SAT)[1]       # NC: outreach_cleared: false
+    assert na.refusal(gate_world(na, "NC"), ctx_for(na), SAT) is None                              # the price-free "still available?" goes
+    from engine import send_state_gate as sg
+    rules = sg.load_rules()
+    assert sg.blocked_reason("NC", sg.LISTING_INQUIRY, "Is it available?", rules) is None
+    assert "dollar amount" in sg.blocked_reason("NC", sg.LISTING_INQUIRY, "I could pay $90,000 cash", rules)
+    assert "no buyer-side marketing" in sg.blocked_reason("NC", sg.BUYER_MARKETING, "", rules)
+
+
+def test_states_with_no_explicit_clearance_are_allowed_but_reported_as_unreviewed(na):
+    from engine import send_state_gate as sg
+    rules = sg.load_rules()
+    for state in ("OH", "IN", "TX", "TN", "MI", "US", ""):
+        assert sg.blocked_reason(state, sg.BUYER_MARKETING, "", rules) is None
+        assert sg.blocked_reason(state, sg.LISTING_INQUIRY, "", rules) is None
+    assert sg.unreviewed(["OH", "IN", "TX", "TN", "MI", "NC", "NJ", "NY", "US"], rules) == ["IN", "MI", "OH", "TN", "TX"]
+
+
+def test_the_repo_config_documents_the_rule_and_matches_the_built_in_minimum():
+    import yaml
+    from engine import send_state_gate as sg
+    cfg = yaml.safe_load((ROOT / "config" / "state_profiles.yaml").read_text())
+    assert cfg["send_gate"]["always_blocked_states"] == ["NJ"] and "send_gate" in cfg
+    rules = sg.load_rules()
+    assert rules.source == "config/state_profiles.yaml"
+    assert rules.blocked == frozenset({"NJ", "IL", "OK", "SC"}) and rules.not_cleared == frozenset({"NC"})
+    text = (ROOT / "config" / "state_profiles.yaml").read_text()
+    for needle in ("BLOCKED", "NOT CLEARED", "UNSET", "LISTING INQUIRY", "BUYER MARKETING", "fails closed"):
+        assert needle in text
+
+
+def test_an_unreadable_rule_file_fails_closed(tmp_path):
+    from engine import send_state_gate as sg
+    for bad in (tmp_path / "missing.yaml", ):
+        rules = sg.load_rules(bad)
+        assert rules.blocked == sg.BUILTIN_BLOCKED and rules.not_cleared == sg.BUILTIN_NOT_CLEARED and "unreadable" in rules.source
+    garbage = tmp_path / "garbage.yaml"
+    garbage.write_text("states: [not, a, mapping\n  :::")
+    empty = tmp_path / "empty.yaml"
+    empty.write_text("states: {}\n")
+    for f in (garbage, empty):
+        rules = sg.load_rules(f)
+        assert {"NJ", "IL", "OK", "SC"} <= set(rules.blocked) and "NC" in rules.not_cleared
+        assert sg.blocked_reason("IL", sg.LISTING_INQUIRY, "", rules) and sg.blocked_reason("NC", sg.BUYER_MARKETING, "", rules)
+
+
+def test_the_rules_come_from_the_config_file_and_are_re_read_when_it_changes(na, tmp_path, monkeypatch):
+    from engine import send_state_gate as sg
+    cfg = tmp_path / "profiles.yaml"
+    cfg.write_text("send_gate: {always_blocked_states: [NJ]}\nstates:\n  OH: {outreach_cleared: false}\n  GA: {blocked_regulatory: true}\n  TX: {}\n")
+    monkeypatch.setattr(sg, "CONFIG_PATH", cfg)
+    na._RULES_CACHE = None
+    assert na.state_block(gate_world(na, "GA")) and na.state_block(gate_world(na, "OH", "partner")) and na.state_block(gate_world(na, "OH")) is None
+    assert na.state_block(gate_world(na, "TX", "partner")) is None
+    cfg.write_text("send_gate: {always_blocked_states: [NJ]}\nstates:\n  OH: {}\n  GA: {}\n  TX: {blocked_regulatory: true}\n")
+    os.utime(cfg, (cfg.stat().st_atime, cfg.stat().st_mtime + 5))
+    assert na.state_block(gate_world(na, "GA")) is None and na.state_block(gate_world(na, "TX", "partner"))      # the new file, no restart
+
+
+def test_touch_2_never_bumps_a_blocked_state(na, monkeypatch):
+    sends = [old_send(na, state="IL")]
+    items = [item(na, id="O1", state="IL", street="329 Earl Rd NW", to="debbie@gmail.com", agent_name="Debbie Agent", subject="329 Earl Rd NW",
+                  body=BODY.format(first="Debbie", street="329 Earl Rd NW"), city="Columbus", timezone="America/New_York")]
+    t2_world(na, monkeypatch, sends=sends, items=items)
+    assert na.tick_send(SAT, rng=random.Random(1))["action"] != "sent" and na.sent_mail == []
+    t2_world(na, monkeypatch)                                                                       # the same bump in Ohio does go
+    assert na.tick_send(SAT, rng=random.Random(1))["action"] == "sent"
+
+
+def test_the_presend_audit_buckets_state_refusals_and_names_the_unreviewed_states(na, capsys):
+    na.atomic_write_json(na.QUEUE_PATH, {"items": [gate_world(na, "IL"), item(na, id="OK1", state="OH")], "skip": [], "use_alternates": []})
+    (na.DROPS / "SEND_WAVE4_AUDITED.md").write_text("", encoding="utf-8")
+    na.atomic_write_json(na.PARTNER_QUEUE_PATH, {"items": [partner_item(0, state="NC"), partner_item(1, state="TN")], "skip": [], "hold": []})
+    assert na.main(["--presend-audit"]) == 0
+    out = capsys.readouterr().out
+    assert out.count("state_blocked") == 2 and "unreviewed): OH, TN" in out and "blocked IL, NJ, OK, SC" in out
+
+
+# -- holidays and the Touch-2 pause ------------------------------------------------------------------------------------------------------
+def test_us_federal_holidays_include_thanksgiving_and_the_observed_dates():
+    h26 = na_holidays(2026)
+    assert h26[date(2026, 11, 26)] == "Thanksgiving Day" and date(2026, 11, 27) not in h26                  # the day after is NOT a federal holiday
+    assert date(2026, 7, 3) in h26 and date(2026, 7, 4) not in h26                                          # Jul 4 is a Saturday: observed Friday
+    assert {date(2026, 1, 19), date(2026, 2, 16), date(2026, 5, 25), date(2026, 6, 19), date(2026, 9, 7), date(2026, 10, 12),
+            date(2026, 11, 11), date(2026, 12, 25), date(2026, 1, 1)} <= set(h26)
+    assert date(2027, 12, 31) in na_holidays(2028)                                                          # Jan 1 2028 is a Saturday: observed Dec 31, 2027
+
+
+def na_holidays(year):
+    sys.path.insert(0, str(ROOT / "scripts"))
+    try:
+        import national_autopilot as mod
+        return mod.us_federal_holidays(year)
+    finally:
+        sys.path.remove(str(ROOT / "scripts"))
+
+
+def test_thanksgiving_does_not_count_as_a_business_day(na):
+    tue = datetime(2026, 11, 24, 16, 0, tzinfo=ET)
+    assert na.weekdays_between(tue, datetime(2026, 11, 27, 9, 0, tzinfo=ET)) == 2                  # Wed, Fri (Thu is a holiday)
+    assert na.weekdays_between(tue, datetime(2026, 11, 30, 9, 0, tzinfo=ET)) == 3                  # + Mon
+    assert na.weekdays_between(datetime(2026, 11, 23, 10, 0, tzinfo=ET), datetime(2026, 11, 27, 9, 0, tzinfo=ET)) == 3
+    assert na.weekdays_between(SAT, SAT + timedelta(days=2)) == 1 and na.is_business_day(date(2026, 11, 27)) and not na.is_business_day(date(2026, 11, 26))
+
+
+def test_a_tuesday_send_is_not_due_on_black_friday_but_is_due_on_monday(na, monkeypatch):
+    t2_world(na, monkeypatch, sends=[old_send(na, sent=datetime(2026, 11, 24, 16, 0, tzinfo=ET))])
+    st = na.load_state()
+    assert na.touch2_due(st, datetime(2026, 11, 27, 9, 0, tzinfo=ET)) == []                          # 72 h passed, only 2 business days
+    assert len(na.touch2_due(st, datetime(2026, 11, 30, 9, 0, tzinfo=ET))) == 1
+    assert len(na.touch2_due(st, datetime(2026, 11, 27, 9, 0, tzinfo=ET).replace(day=27))) == 0
+
+
+FRI_BF = datetime(2026, 11, 27, 10, 0, tzinfo=ET)                                                         # Black Friday
+MON_NOV30 = datetime(2026, 11, 30, 10, 0, tzinfo=ET)
+MON_NOV23 = datetime(2026, 11, 23, 10, 0, tzinfo=ET)                                                      # due on Black Friday under the holiday rule
+
+
+def test_the_default_pause_holds_every_bump_until_monday_nov_30_but_fresh_deals_still_go(na, monkeypatch):
+    monkeypatch.setattr(na, "TOUCH2_NOT_BEFORE_DEFAULT", "2026-11-30T08:30")
+    fresh = item(na, id="F1", street="500 Fresh Ave", to="fresh@gmail.com", subject="500 Fresh Ave", body=BODY.format(first="Sam", street="500 Fresh Ave"), ask=60_000)
+    t2_world(na, monkeypatch, sends=[old_send(na, sent=MON_NOV23)], items=[
+        item(na, id="O1", street="329 Earl Rd NW", to="debbie@gmail.com", agent_name="Debbie Agent", subject="329 Earl Rd NW",
+             body=BODY.format(first="Debbie", street="329 Earl Rd NW"), city="Columbus", timezone="America/New_York"), fresh])
+    assert len(na.touch2_due(na.load_state(), FRI_BF)) == 1                                           # it IS due on Friday ...
+    assert "paused until Mon Nov 30 8:30 AM ET" in na.touch2_paused(FRI_BF)
+    out = na.tick_send(FRI_BF, rng=random.Random(1))
+    assert out["action"] == "sent" and out["street"] == "500 Fresh Ave"                              # ... but the fresh seller inquiry goes, the bump does not
+    for later in (FRI_BF + timedelta(minutes=30), FRI_BF + timedelta(hours=4), datetime(2026, 11, 29, 12, 0, tzinfo=ET), datetime(2026, 11, 30, 8, 29, tzinfo=ET)):
+        na.tick_send(later, rng=random.Random(2))
+    assert [r.get("kind") for r in na.load_state()["sends"] if r.get("kind")] == []                  # not one bump through Sunday night
+    assert na.touch2_paused(datetime(2026, 11, 30, 8, 31, tzinfo=ET)) is None and na.touch2_paused(MON_NOV30) is None
+
+
+def test_the_bump_goes_out_once_the_pause_ends(na, monkeypatch):
+    monkeypatch.setattr(na, "TOUCH2_NOT_BEFORE_DEFAULT", "2026-11-30T08:30")
+    t2_world(na, monkeypatch, sends=[old_send(na, sent=MON_NOV23)])
+    assert na.tick_send(FRI_BF, rng=random.Random(1))["action"] != "sent" and na.sent_mail == []      # nothing else to send, and the bump is paused
+    out = na.tick_send(MON_NOV30, rng=random.Random(1))
+    assert out["action"] == "sent" and na.sent_mail[0]["Subject"] == "Re: 329 Earl Rd NW"
+
+
+def test_pause_and_resume_touch2_write_the_control_file_and_it_wins_over_the_default(na, monkeypatch, capsys):
+    monkeypatch.setattr(na, "TOUCH2_NOT_BEFORE_DEFAULT", "2026-11-30T08:30")
+    assert na.main(["--pause-touch2", "2026-12-07"]) == 0
+    ctl = json.loads(na.TOUCH2_CONTROL_PATH.read_text())
+    assert ctl["paused"] is False and ctl["not_before"].startswith("2026-12-07T08:30:00-05:00")
+    assert "paused until Mon Dec 7 8:30 AM ET" in na.touch2_paused(MON_NOV30)                         # the file wins: Nov 30 is still paused now
+    assert na.main(["--pause-touch2", "2026-12-07 14:00"]) == 0 and "2:00 PM" in capsys.readouterr().out
+    assert na.main(["--pause-touch2"]) == 0 and "until you run --resume-touch2" in na.touch2_paused(datetime(2027, 6, 1, tzinfo=ET))
+    assert na.main(["--resume-touch2"]) == 0
+    assert na.touch2_paused(FRI_BF) is None and json.loads(na.TOUCH2_CONTROL_PATH.read_text())["not_before"] is None   # resume also lifts the built-in default
+    assert na.main(["--pause-touch2", "not-a-date"]) == 2
+
+
+def test_a_corrupt_control_file_never_lifts_the_pause(na, monkeypatch):
+    monkeypatch.setattr(na, "TOUCH2_NOT_BEFORE_DEFAULT", "2026-11-30T08:30")
+    na.TOUCH2_CONTROL_PATH.write_text("{not json")
+    assert na.touch2_paused(FRI_BF)
+    na.TOUCH2_CONTROL_PATH.write_text(json.dumps({"not_before": "garbage"}))
+    assert na.touch2_paused(FRI_BF)
+
+
+def test_status_and_the_board_show_the_touch_2_pause(na, monkeypatch, capsys):
+    monkeypatch.setattr(na, "TOUCH2_NOT_BEFORE_DEFAULT", "2026-11-30T08:30")
+    st, now, inbound, queue, partners = board_world(na, monkeypatch)
+    fri = datetime(2026, 11, 27, 9, 0, tzinfo=ET)
+    snap = na.crm_snapshot(st, fri, inbound, queue, partners)
+    assert snap["touch2_pause"] and "paused until Mon Nov 30" in na.crm_actions(snap)[2]
+    assert all(w["eta"].astimezone(ET) >= datetime(2026, 11, 30, 8, 30, tzinfo=ET) for w in snap["touch2_waiting"])
+    assert na.main(["--status"]) == 0
+    assert '"touch2": "Touch 2 is paused until Mon Nov 30' in capsys.readouterr().out
+
+
+# -- the Spam folder -----------------------------------------------------------------------------------------------------------------
+class FolderIMAP(FakeIMAP):
+    """FakeIMAP with real folders: INBOX, [Gmail]/Spam (\\Junk) and [Gmail]/Sent Mail (\\Sent)."""
+
+    def __init__(self, folders, fail_select=()):
+        super().__init__({})
+        self.folders = folders
+        self.fail_select = set(fail_select)
+        self.opened = []
+
+    def list(self):
+        return "OK", [b'(\\HasNoChildren) "/" "INBOX"', b'(\\HasNoChildren \\Junk) "/" "[Gmail]/Spam"', b'(\\HasNoChildren \\Sent) "/" "[Gmail]/Sent Mail"']
+
+    def select(self, box, readonly=False):
+        name = box.strip('"')
+        self.opened.append((name, readonly))
+        if name in self.fail_select:
+            return "NO", [b"cannot open"]
+        self.messages = self.folders.get(name, {})
+        self.selected = (box, readonly)
+        return "OK", [b"1"]
+
+
+def agent_reply(frm="debbie@gmail.com", subject="Re: 329 Earl Rd NW", date="Tue, 24 Nov 2026 09:00:00 -0500", mid="<r1@agent>"):
+    return raw(frm, subject, "Yes, it is still available.", mid, date=date)
+
+
+def real_inbound(na, monkeypatch, box):
+    monkeypatch.setattr(na, "imap_connect", lambda account=None: (box, "operator@example.com"))
+    monkeypatch.setattr(na, "INBOUND_CACHE_SECONDS", 0)
+    return na.real_inbound_messages
+
+
+def test_inbound_messages_reads_the_spam_folder_headers_only_and_read_only(na, monkeypatch):
+    box = FolderIMAP({"INBOX": {1: raw("noise@news.example.com", "sale", "x", "<n1@x>")}, "[Gmail]/Spam": {1: agent_reply()}})
+    fn = real_inbound(na, monkeypatch, box)
+    msgs = fn(na.load_accounts()[0], datetime(2026, 11, 25, 12, 0, tzinfo=ET))
+    assert {(m["from"], m["folder"]) for m in msgs} == {("noise@news.example.com", "inbox"), ("debbie@gmail.com", "spam")}
+    assert ("[Gmail]/Spam", True) in box.opened and all(ro for _n, ro in box.opened)                  # found by its \Junk flag, opened read-only
+    assert all("PEEK" in spec for spec in box.fetched)
+
+
+def test_a_reply_that_sits_in_spam_never_triggers_a_touch_2_bump(na, monkeypatch):
+    box = FolderIMAP({"INBOX": {}, "[Gmail]/Spam": {1: agent_reply()}})
+    fn = real_inbound(na, monkeypatch, box)
+    t2_world(na, monkeypatch, sends=[old_send(na, sent=MON_NOV23)])
+    monkeypatch.setattr(na, "inbound_messages", fn)                                                   # the real reader, not the fixture's empty stub
+    assert na.tick_send(MON_NOV30, rng=random.Random(1))["action"] != "sent" and na.sent_mail == []
+    box.folders["[Gmail]/Spam"] = {}                                                                  # control: with the Spam reply gone, the bump goes
+    assert na.tick_send(MON_NOV30 + timedelta(hours=2), rng=random.Random(1))["action"] == "sent"      # (after the idle re-check wait)
+
+
+def test_an_unreadable_spam_folder_means_no_bump_not_an_assumed_no_reply(na, monkeypatch):
+    box = FolderIMAP({"INBOX": {}, "[Gmail]/Spam": {}}, fail_select={"[Gmail]/Spam"})
+    fn = real_inbound(na, monkeypatch, box)
+    with pytest.raises(RuntimeError, match="spam folder"):
+        fn(na.load_accounts()[0], datetime(2026, 11, 25, 12, 0, tzinfo=ET))
+    t2_world(na, monkeypatch, sends=[old_send(na, sent=MON_NOV23)])
+    monkeypatch.setattr(na, "inbound_messages", fn)
+    assert na.tick_send(MON_NOV30, rng=random.Random(1))["action"] != "sent" and na.sent_mail == []
+
+
+BOOK = {"sheila@brokerage.example.com": {"subject": "5368 W Hanna Ave", "street": "5368 W Hanna Ave", "ts": "2026-11-23T15:00:00Z", "track": "deal"},
+        "buyer@investor.example.com": {"subject": "co-buy", "street": "Investor LLC", "ts": "2026-11-23T15:00:00Z", "track": "partner"}}
+NOW_SPAM = datetime(2026, 11, 25, 12, 0, tzinfo=ET)
+
+
+def test_poll_spam_alerts_once_per_known_sender_from_headers_only(na, monkeypatch):
+    spam = {1: raw("sheila@brokerage.example.com", "Re: 5368 W Hanna Ave", "SECRET BODY TEXT", "<s1@x>", date="Tue, 24 Nov 2026 09:00:00 -0500"),
+            2: raw("stranger@pills.example.com", "cheap", "x", "<s2@x>", date="Tue, 24 Nov 2026 09:05:00 -0500"),
+            3: raw("sheila@brokerage.example.com", "Re: 5368 W Hanna Ave", "old", "<s3@x>", date="Thu, 01 Oct 2026 09:00:00 -0400"),
+            4: raw("operator@example.com", "note to self", "x", "<s4@x>", date="Tue, 24 Nov 2026 09:06:00 -0500"),
+            5: raw("buyer@investor.example.com", "Re: co-buy", "x", "<s5@x>", date="Mon, 23 Nov 2026 18:00:00 -0500")}
+    box = FolderIMAP({"INBOX": {}, "[Gmail]/Spam": spam})
+    monkeypatch.setattr(na, "imap_connect", lambda account=None: (box, "operator@example.com"))
+    st, alerts = na.load_state(), []
+    counts = na.poll_spam(st, BOOK, NOW_SPAM, lambda s, b: alerts.append((s, b)))
+    assert counts["spam_replies"] == 2 and counts["spam_checked"] == 5                                # known senders only: not the stranger, not us, not the old one
+    assert sorted(s for s, _b in alerts) == ["[DEAL-REPLY] 5368 W Hanna Ave (IN SPAM)", "[PARTNER-REPLY] Investor LLC (IN SPAM)"]
+    assert all("SPAM folder" in b and "Not spam" in b and "SECRET BODY TEXT" not in b for _s, b in alerts)       # the message text is never read
+    assert box.opened[-1] == ("[Gmail]/Spam", True) and all("HEADER.FIELDS" in spec and "PEEK" in spec for spec in box.fetched)
+    assert st["poll"]["spam_uid"] == 5 and "<s1@x>" in st["replies_seen"] and "sheila@brokerage.example.com" in st["spam_replies"]
+    box.folders["[Gmail]/Spam"][6] = raw("sheila@brokerage.example.com", "Re: 5368 W Hanna Ave", "again", "<s6@x>", date="Wed, 25 Nov 2026 08:00:00 -0500")
+    again = na.poll_spam(st, BOOK, NOW_SPAM + timedelta(minutes=5), lambda s, b: alerts.append((s, b)))
+    assert again["spam_replies"] == 1 and again["spam_checked"] == 1 and len(alerts) == 3               # only the new message, never a repeat
+    assert na.poll_spam(st, BOOK, NOW_SPAM + timedelta(minutes=10), lambda s, b: alerts.append((s, b)))["spam_replies"] == 0 and len(alerts) == 3
+
+
+def test_the_first_spam_pass_is_capped_so_a_full_folder_cannot_flood_the_inbox(na, monkeypatch):
+    spam = {n: raw("sheila@brokerage.example.com", f"Re: 5368 W Hanna Ave #{n}", "x", f"<f{n}@x>", date="Tue, 24 Nov 2026 09:00:00 -0500") for n in range(1, 41)}
+    box = FolderIMAP({"INBOX": {}, "[Gmail]/Spam": spam})
+    monkeypatch.setattr(na, "imap_connect", lambda account=None: (box, "operator@example.com"))
+    alerts = []
+    assert na.poll_spam(na.load_state(), BOOK, NOW_SPAM, lambda s, b: alerts.append(s))["spam_replies"] == na.SPAM_FIRST_PASS_ALERTS == len(alerts)
+
+
+def test_tick_poll_checks_spam_and_a_spam_failure_never_stops_the_inbox_poll(na, monkeypatch):
+    box = FolderIMAP({"INBOX": {1: raw("old@x.example.com", "old", "old", "<old@x>")}, "[Gmail]/Spam": {}}, fail_select={"[Gmail]/Spam"})
+    monkeypatch.setattr(na, "imap_connect", lambda account=None: (box, "operator@example.com"))
+    warned = []
+    monkeypatch.setattr(na, "warn_account", lambda st, acct, text, now: warned.append(text))
+    t = datetime(2026, 11, 25, 10, 0, tzinfo=ET)
+    for n in range(na.POLL_WARN_AFTER):
+        out = na.tick_poll(t + timedelta(minutes=6 * n))
+        assert out is not None and "error" not in out                                                   # the INBOX poll itself was fine
+    st = na.load_state()
+    assert st["accounts"]["primary"]["spam_fail"] == na.POLL_WARN_AFTER and st["accounts"]["primary"].get("poll_fail", 0) == 0
+    assert len(warned) == 1 and "Spam folder unreadable" in warned[0] and "Touch-2 bumps wait" in warned[0]
+    box.fail_select.clear()                                                                             # the folder opens again: the failure counter resets
+    na.tick_poll(t + timedelta(hours=1))
+    assert na.load_state()["accounts"]["primary"]["spam_fail"] == 0 and na.load_state()["poll"]["spam_uid"] == 0
+
+
+# -- the pipeline board reads the Sent folders ------------------------------------------------------------------------------------------
+def sent_ix(*rows):
+    return na_mod().SentIndex(messages=[(when.astimezone(timezone.utc), frozenset(addrs), subj) for when, addrs, subj in rows])
+
+
+def na_mod():
+    sys.path.insert(0, str(ROOT / "scripts"))
+    try:
+        import national_autopilot as mod
+        return mod
+    finally:
+        sys.path.remove(str(ROOT / "scripts"))
+
+
+def test_a_reply_typed_in_gmail_clears_waiting_on_you(na, monkeypatch):
+    st, now, inbound, queue, partners = board_world(na, monkeypatch)
+    before = na.crm_snapshot(st, now, inbound, queue, partners)
+    assert before["sellers"][0]["ball"] == "you" and na.crm_actions(before)[0].startswith("1. Reply to 1 warm seller")      # the log never saw a hand-typed reply
+    typed = na.SentIndex(messages=[(now.astimezone(timezone.utc) - timedelta(hours=3), frozenset({"sheila@brokerage.example.com"}), "Re: 5368 W Hanna Ave")])
+    after = na.crm_snapshot(st, now, inbound, queue, partners, sent=typed)
+    assert after["sellers"][0]["ball"] == "them" and after["sellers"][0]["hours_since_touch"] == 3.0
+    assert na.crm_actions(after)[0].startswith("1. No seller thread is waiting on you")
+
+
+def test_only_real_replies_clear_it(na, monkeypatch):
+    st, now, inbound, queue, partners = board_world(na, monkeypatch)
+    utc = now.astimezone(timezone.utc)
+    for rows, ball in (
+            ([(utc - timedelta(hours=30), {"sheila@brokerage.example.com"}, "Re: 5368 W Hanna Ave")], "you"),          # typed BEFORE her reply: still hers to answer
+            ([(utc - timedelta(hours=3), {"operator@example.com"}, "Re: 5368 W Hanna Ave")], "you"),                   # a note to ourselves is no touch
+            ([(utc - timedelta(hours=3), {"someone.else@example.com"}, "unrelated subject")], "you"),                  # another conversation entirely
+            ([(utc - timedelta(hours=3), {"colleague@brokerage.example.com"}, "Re: 5368 W Hanna Ave")], "them")):      # answered via a colleague: the street in the subject matches
+        snap = na.crm_snapshot(st, now, inbound, queue, partners, sent=sent_ix(*[(w, a, s) for w, a, s in [(r[0].astimezone(ET), r[1], r[2]) for r in rows]]))
+        assert snap["sellers"][0]["ball"] == ball, rows
+
+
+def test_an_unreadable_sent_folder_is_stated_on_the_board_not_silently_wrong(na, monkeypatch):
+    st, now, inbound, queue, partners = board_world(na, monkeypatch)
+    na.atomic_write_json(na.QUEUE_PATH, {"items": queue, "skip": [], "use_alternates": []})
+    (na.DROPS / "SEND_WAVE4_AUDITED.md").write_text("", encoding="utf-8")
+    na.atomic_write_json(na.PARTNER_QUEUE_PATH, partners)
+    monkeypatch.setattr(na, "inbound_messages", lambda account, when, days=14: inbound.get(account.id, []))
+    monkeypatch.setattr(na, "sent_index_for", lambda account, when: (_ for _ in ()).throw(OSError("imap down")))
+    snap = na.export_crm(now)
+    assert snap["sent_error"] == "OSError" and "Sent folders unreadable: OSError" in na.crm_actions(snap)[0]
+    assert "may be too high" in na.CRM_PATH.read_text()
+    monkeypatch.setattr(na, "sent_index_for", lambda account, when: na.SentIndex(messages=[
+        (now.astimezone(timezone.utc) - timedelta(hours=1), frozenset({"sheila@brokerage.example.com"}), "Re: 5368 W Hanna Ave")]))
+    ok = na.export_crm(now)
+    assert ok["sent_error"] is None and ok["sellers"][0]["ball"] == "them" and "No seller thread is waiting on you" in na.CRM_PATH.read_text()
+
+
+def test_a_reply_found_in_spam_is_marked_on_the_board(na, monkeypatch):
+    st, now, inbound, queue, partners = board_world(na, monkeypatch)
+    inbound["pool1"][0] = {**inbound["pool1"][0], "folder": "spam"}
+    snap = na.crm_snapshot(st, now, inbound, queue, partners)
+    assert snap["sellers"][0]["in_spam"] is True and "sit in SPAM" in na.crm_actions(snap)[0]
+    assert "YOU (in SPAM)" in na.crm_markdown(snap)
+
+
+def test_the_real_sent_reader_keeps_each_message_with_its_time_and_recipients(na, monkeypatch):
+    box = FakeIMAP({1: sent_raw("sheila@brokerage.example.com", "Re: 5368 W Hanna Ave", "Mon, 23 Nov 2026 11:00:00 -0500", "<a@x>", cc="boss@brokerage.example.com"),
+                    2: sent_raw("operator@example.com", "[AUTOPILOT-DAILY]", "Tue, 24 Nov 2026 18:35:00 -0500", "<b@x>")})
+    monkeypatch.setattr(na, "imap_connect", lambda: (box, "operator@example.com"))
+    idx = na.real_read_sent_index(now=datetime(2026, 11, 25, 9, 0, tzinfo=timezone.utc))
+    assert len(idx.messages) == 2
+    when, addrs, subject = idx.messages[0]
+    assert when == datetime(2026, 11, 23, 16, 0, tzinfo=timezone.utc) and addrs == {"sheila@brokerage.example.com", "boss@brokerage.example.com"} and subject == "Re: 5368 W Hanna Ave"
+    assert len(na.merge_sent([idx, idx]).messages) == 4

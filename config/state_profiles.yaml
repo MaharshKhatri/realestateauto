@@ -65,6 +65,27 @@ deal_floors:
   thin_comps: 3
   thin_arv_as_cash_spec: true
 
+# SEND-TIME STATE GATE (2026-11-26; engine/send_state_gate.py, enforced by scripts/national_autopilot.py in refusal(), pick_touch2() and
+# send_item(): the last one is the choke point every automated e-mail passes, so a blocked state can never reach SMTP).
+# The sender does not trust the ingester: a queue file can be edited, appended or restored from a backup at any time.
+#
+#   Two kinds of automated e-mail are told apart (track "partner" = buyer-side marketing; every other track = a listing-agent / seller inquiry):
+#     LISTING INQUIRY  a price-free "is it still available?" Touch 1 (or its one in-thread Touch 2 bump) to the listing agent: no price, no
+#                      contract wording, no offer; copy_problems() already refuses a number that looks like a price.
+#     BUYER MARKETING  a note to a cash buyer / investor / investor-friendly agent that markets deal flow (partner notes, waterfall memos).
+#
+#   1. BLOCKED  (always_blocked_states, plus every state with blocked_regulatory: true): NOTHING automated goes out, of either kind.
+#   2. NOT CLEARED  (a state whose profile says outreach_cleared: false, written explicitly): BUYER MARKETING is refused; a price-free
+#                   LISTING INQUIRY still goes (low risk: it asks one availability question and states no price or terms), but a body
+#                   that carries a dollar amount is refused there too.
+#   3. UNSET  (a state whose profile has no outreach_cleared line, or a state with no profile at all, e.g. TN / MI): allowed, and listed as
+#             "unreviewed" by `--presend-audit` so the operator sees which states are being mailed without an explicit clearance.
+#   4. "US" or an empty state (national buyers with no home state): not a state, never blocked by state.
+#   If this file cannot be read, the built-in minimum applies (blocked: NJ IL OK SC; not cleared: NC): the gate fails closed.
+send_gate:
+  version: 1
+  always_blocked_states: [NJ]       # IL / OK / SC come from blocked_regulatory below; NJ is the operator's own rule (no NJ cold sends)
+
 states:
   NJ:
     name: New Jersey

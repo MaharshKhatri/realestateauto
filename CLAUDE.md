@@ -2391,9 +2391,32 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     all-clear, and ONE "OK" a day after 8 AM: no OK mail by 8:30 AM on a weekday = the Mac itself is down. `--heal` bootstraps / kickstarts the
     sender at most every 30 minutes. `--status` / `--check --dry-run` send and change nothing; `--install` writes its plist as `.disabled`;
     `--enable` / `--disable` rename and load / unload BOTH plists (the sender first), skip a service already loaded and refuse an invalid plist.
-  - **State gating the sender actually has**: only `NEVER_NJ` (no NJ deal is sent). It does not read `config/state_profiles.yaml`:
-    `outreach_cleared` / `blocked_regulatory` are enforced where deals are ingested (`scripts/ingest_scout_batch.py`, `engine/state_rules.py`),
-    not at send time, and TN / MI have no profile at all. The queues must therefore only ever hold states the operator has chosen to send in.
+- **Send-time state gate, holiday-aware Touch 2 with a pause, Spam headers, Sent-fed board** (2026-11-26; `engine/send_state_gate.py`,
+  `tests/test_national_autopilot.py` bottom section):
+  - **State gate** (rule written in `config/state_profiles.yaml` under `send_gate:`; `state_block()` runs in `refusal()`, `pick_touch2()` and, as the
+    last line, `send_item()`, so a blocked state can never reach SMTP whatever picked the item). Two kinds are told apart: a LISTING INQUIRY
+    (price-free "still available?" Touch 1 or its Touch-2 bump to a listing agent) and BUYER MARKETING (the partner track). BLOCKED (NJ from
+    `always_blocked_states`, plus every `blocked_regulatory: true` state: IL, OK, SC) = nothing automated of either kind. An explicit
+    `outreach_cleared: false` (NC) = no buyer marketing; a price-free listing inquiry still goes, one with a dollar amount does not. A state with
+    no `outreach_cleared` line, or no profile (OH, IN, TX, PA, FL, GA, TN, MI) is allowed and printed as "unreviewed" by `--presend-audit`;
+    "US" / empty is not a state. An unreadable YAML falls back to the built-in minimum (blocked NJ IL OK SC; NC not cleared): the gate fails closed.
+    `--status` shows it; the health audit requires the sender to keep calling `state_block`.
+  - **Touch 2 and holidays**: the "3 weekdays" counter skips US federal holidays (`us_federal_holidays`, `is_business_day`; observed Friday / Monday rule;
+    Thanksgiving 2026-11-26; the day after is NOT a federal holiday). **Pause**: `--pause-touch2 [WHEN]` (Eastern; no time = until `--resume-touch2`)
+    writes `data/overnight_drops/touch2_control.json`, read on every tick (no restart); the file wins over `TOUCH2_NOT_BEFORE_DEFAULT`
+    ("2026-11-30T08:30"), and a corrupt file falls back to that default, so it never lifts a pause by accident. While paused no bump goes out, fresh
+    deals and partner notes are not affected, and the board / `--status` say so. Set to Mon 2026-11-30 08:30 ET (56 bumps were due Black Friday; 31 with
+    the holiday rule).
+  - **Spam folder** (headers only, BODY.PEEK, read-only, found by the `\Junk` flag): `inbound_messages` reads INBOX and Spam (each message carries its
+    `folder`), so `responded()` treats a reply in Spam as a reply and never bumps it; if Spam can't be opened it raises and the bump waits ("can't tell"
+    is never "no reply"). `poll_spam` (in every `tick_poll`, its own `spam_uid` cursor, failures counted as `spam_fail` and warned after
+    `POLL_WARN_AFTER`, never an INBOX failure) mails ONE "[DEAL-REPLY] / [PARTNER-REPLY] <street> (IN SPAM)" alert per Message-ID for a known recipient
+    (the message text is never read); the first look goes back 14 days for known senders only, at most 15 alerts. Bounce notices that land in Spam
+    are not recorded (headers only).
+  - **Pipeline board**: `SentIndex.messages` keeps every Sent message's time, recipients and subject; the board counts each one (not to ourselves) as OUR
+    touch on that address's thread or on the street in its subject, so a reply typed in Gmail clears "waiting on you". An unreadable Sent folder is
+    stated on the board ("may be too high"). Live check 2026-11-26: waiting on you 15-20 -> 8. A reply found in Spam shows "YOU (in SPAM)".
+  - **Where the ingester still matters**: `scripts/ingest_scout_batch.py` keeps marking out-of-state deals human-only; the sender no longer relies on it.
 - **Tests never touch Gmail**: tests/conftest.py points IMAP at a closed local port (WHOLESALING_IMAP_HOST / _PORT),
   and tests/test_gmail_autopilot.py serves messages from a fake IMAP connection and records sends on a fake SMTP.
 

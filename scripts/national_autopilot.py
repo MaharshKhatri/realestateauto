@@ -57,7 +57,7 @@ import ssl
 import sys
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
 from zoneinfo import ZoneInfo
@@ -70,6 +70,7 @@ from core import mail                                      # noqa: E402  (the Ma
 from engine import cold_guard                              # noqa: E402  (risky_address, dead_domain, block codes)
 from engine import human_copy as hc                        # noqa: E402  (copy linter)
 from engine import presend_gate as pg                      # noqa: E402  (role inbox / MX / brokerage domain / REO gate, 30 s time box)
+from engine import send_state_gate as sg                   # noqa: E402  (blocked / not-cleared states, config/state_profiles.yaml `send_gate:`)
 
 ET = ZoneInfo("America/New_York")
 DROPS = Path(os.environ.get("NATIONAL_AUTOPILOT_DROPS") or ROOT / "data" / "overnight_drops")   # tests point this at a scratch folder
@@ -99,6 +100,26 @@ BLOCK_PAUSE_DAYS = 7
 MAX_ATTEMPTS = 3
 MIN_FREE_BYTES = 300 * 1024 * 1024      # ENOSPC guard: refuse to send / write below 300 MB free
 NEVER_NJ = {"NJ"}
+
+
+_RULES_CACHE: tuple[float, Any] | None = None
+
+
+def state_rules() -> Any:
+    """The send-time state rules (config/state_profiles.yaml), re-read when the file changes; the built-in minimum if it can't be read."""
+    global _RULES_CACHE
+    try:
+        mtime = sg.CONFIG_PATH.stat().st_mtime
+    except OSError:
+        mtime = -1.0
+    if _RULES_CACHE is None or _RULES_CACHE[0] != mtime:
+        _RULES_CACHE = (mtime, sg.load_rules())
+    return _RULES_CACHE[1]
+
+
+def state_block(item: dict[str, Any]) -> str | None:
+    """Why this item's state forbids an automated e-mail of its kind (listing inquiry vs buyer marketing), or None. Fails closed."""
+    return sg.blocked_reason(item.get("state"), sg.kind_of(item), str(item.get("body") or ""), state_rules())
 # earliest ET (hour, minute) for a recipient's state: 8:30 AM local
 CENTRAL = {"TX", "OK", "IL", "MO", "AR", "LA", "MS", "AL", "WI", "MN", "IA", "KS", "NE", "SD", "ND", "TN"}
 MOUNTAIN = {"CO", "NM", "UT", "WY", "MT", "ID", "AZ"}
@@ -115,6 +136,9 @@ TOUCH2_ENABLED = True                   # the one-time in-thread bump of a deal 
 TOUCH2_AFTER_HOURS = 72                 # ... after 72 hours AND 3 weekdays (a Friday e-mail is bumped on Wednesday, not Monday)
 TOUCH2_MIN_WEEKDAYS = 3
 TOUCH2_MAX_AGE_DAYS = 14                # an e-mail older than this is stale, not "buried"
+TOUCH2_NOT_BEFORE_DEFAULT: str | None = "2026-11-30T08:30"   # ET. No Touch-2 bump before this moment (Black Friday, 2026-11-27: the Mac starts with
+                                        # ~56 bumps due and none of them should land on a holiday weekend). Overridden by the control file below.
+TOUCH2_CONTROL_PATH = DROPS / "touch2_control.json"   # {"paused": true} = until --resume-touch2; {"not_before": "<ET time>"}; {"not_before": null} = no pause
 TOUCH2_SHARE = 0.30                     # at most this share of the day's slots (and never twice in a row while fresh deals wait)
 INBOUND_CACHE_SECONDS = 300
 TOUCH2_TEXT = ("Hi {first}, just floating this back to the top in case it got buried. Is {address} still available? Happy to review any "
@@ -562,6 +586,7 @@ class SentIndex:
     latest: datetime | None = None                              # newest message in Sent (any sender, any kind)
     ids: set[str] = field(default_factory=set)                  # Message-IDs in Sent
     count_24h_external: int = 0
+    messages: list[tuple[datetime, frozenset[str], str]] = field(default_factory=list)   # (time, every To / Cc / Bcc address, subject) of each message
 
 
 def imap_connect(account: Account | None = None) -> tuple[imaplib.IMAP4_SSL, str]:
@@ -575,14 +600,23 @@ def imap_connect(account: Account | None = None) -> tuple[imaplib.IMAP4_SSL, str
     return conn, user
 
 
-def _sent_folder(conn: imaplib.IMAP4_SSL) -> str:
+def _special_folder(conn: imaplib.IMAP4_SSL, flag: str, default: str) -> str:
+    """The mailbox carrying an IMAP special-use flag (\\Sent, \\Junk ...): found by the flag, so any interface language works."""
     typ, data = conn.list()
     for raw in data or []:
         line = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
         m = re.match(r'\((?P<flags>[^)]*)\)\s+"?(?P<sep>[^"\s]+)"?\s+(?P<name>.+)$', line)
-        if m and "\\Sent" in m.group("flags"):
+        if m and flag in m.group("flags"):
             return m.group("name").strip().strip('"')
-    return "[Gmail]/Sent Mail"
+    return default
+
+
+def _sent_folder(conn: imaplib.IMAP4_SSL) -> str:
+    return _special_folder(conn, "\\Sent", "[Gmail]/Sent Mail")
+
+
+def _spam_folder(conn: imaplib.IMAP4_SSL) -> str:
+    return _special_folder(conn, "\\Junk", "[Gmail]/Spam")
 
 
 def _header_message(blob: bytes) -> email.message.Message:
@@ -630,6 +664,8 @@ def read_sent_index(days: int = 45, now: datetime | None = None, account: Accoun
             addrs = {a.lower() for _n, a in email.utils.getaddresses(raw_to) if a}
             idx.to |= addrs
             idx.subjects.append(normalize_street(str(msg.get("Subject") or "")))
+            if when is not None:
+                idx.messages.append((when.astimezone(timezone.utc), frozenset(addrs), str(msg.get("Subject") or "")))
             mid = str(msg.get("Message-ID") or "").strip()
             if mid:
                 idx.ids.add(mid)
@@ -842,6 +878,9 @@ def refusal(item: dict[str, Any], ctx: Context, now: datetime) -> tuple[str, str
     if item.get("held"):
         return "hold", "held by the operator (--release to let it go)"
     partner = item.get("track") == "partner"
+    blocked = state_block(item)
+    if blocked:
+        return "permanent", blocked                            # IL / OK / SC / NJ never; an uncleared state: no buyer marketing
     if state in NEVER_NJ and not partner:
         return "permanent", "New Jersey cold sends are off"
     if to in ctx.dnc:
@@ -1068,6 +1107,7 @@ def merge_sent(indexes: Iterable[SentIndex]) -> SentIndex:
     for ix in indexes:
         out.to |= ix.to
         out.subjects += ix.subjects
+        out.messages += ix.messages
         out.ids |= ix.ids
         out.count_24h_external += ix.count_24h_external
         if ix.latest and (out.latest is None or ix.latest > out.latest):
@@ -1182,7 +1222,7 @@ def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: d
     track, item, refused = choose(queue, partner_queue, ctx, now, total_used=sum(used.values()), partner_used=sum(partner_used_by.values()),
                                   skipped=st["skipped"], total_cap=total_cap, partner_ceiling=PARTNER_PER_ACCOUNT * len(unpaused),
                                   partner_possible=partner_room)
-    if TOUCH2_ENABLED and (item is None or track == "deal") and touch2_turn(st, now, total_cap, fresh_waiting=item is not None):
+    if TOUCH2_ENABLED and not touch2_paused(now) and (item is None or track == "deal") and touch2_turn(st, now, total_cap, fresh_waiting=item is not None):
         bump = pick_touch2(st, queue, ctx, usable, now)
         if bump is not None:
             return send_item(bump[0], st, now, rng=rng, account=bump[1])
@@ -1207,6 +1247,12 @@ def send_item(item: dict[str, Any], st: dict[str, Any], now: datetime, rng: rand
     start resolves against Gmail's Sent folder (`resolve_pending`), so an e-mail is never sent twice and never lost."""
     account = account or load_accounts()[0]
     key = item.get("id") or item["street_key"]
+    blocked = state_block(item)                                 # the last line of defence: whatever picked this item, a blocked state never reaches SMTP
+    if blocked:
+        st["skipped"][key] = blocked
+        save_state(st)
+        log(f"REFUSED at the send step {item.get('street')}: {blocked}")
+        return {"action": "refused", "street": item.get("street"), "why": blocked, "account": account.id}
     body = with_principal_line(clean_footer(item["body"]), account)
     msg, mid = build_message(item["to"], item["subject"], body, in_reply_to=item.get("in_reply_to"), **_kw(account))
     rec = {"timestamp": utc_iso(now), "to": item["to"], "subject": item["subject"], "street": item["street"],
@@ -1614,8 +1660,19 @@ def tick_poll(now: datetime, st: dict[str, Any] | None = None, queue: list[dict[
         astate["poll_fail"] = 0
         for k, v in counts.items():
             total[k] = total.get(k, 0) + v
+        try:                                                    # the Spam folder (headers only): a reply Gmail hid is still a reply
+            spam = with_retry(lambda acct=acct: poll_spam(st, book, now, mail_self, **_kw(acct)))
+            astate["spam_fail"] = 0
+            for k, v in spam.items():
+                total[k] = total.get(k, 0) + v
+        except Exception as exc:                                # noqa: BLE001 - a Spam-folder problem never stops the INBOX poll
+            astate["spam_fail"] = int(astate.get("spam_fail") or 0) + 1
+            log(f"spam poll failed ({acct.label}): {type(exc).__name__}: {mail.redact(str(exc))[:160]}")
+            if astate["spam_fail"] >= POLL_WARN_AFTER:
+                warn_account(st, acct, f"Spam folder unreadable for {astate['spam_fail']} polls in a row ({type(exc).__name__}): "
+                                       "replies filed as spam can't be seen, and Touch-2 bumps wait", now)
     save_state(st)
-    if total.get("replies") or total.get("bounces"):
+    if total.get("replies") or total.get("bounces") or total.get("spam_replies"):
         log(f"poll: {total}")
     return total
 
@@ -1625,37 +1682,118 @@ _INBOUND_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 
 
 def inbound_messages(account: Account, now: datetime, days: int = 14) -> list[dict[str, Any]]:
-    """Headers only (BODY.PEEK, INBOX read-only) of the last `days` of one mailbox: sender, subject, time, Message-ID and a kind: "bounce",
-    "auto" (out of office) or "mail". Cached for INBOUND_CACHE_SECONDS. Raises when the mailbox can't be read (callers then do nothing)."""
+    """Headers only (BODY.PEEK, read-only) of the last `days` of one mailbox's INBOX **and its Spam folder**: sender, subject, time, Message-ID, a
+    kind ("bounce", "auto" = out of office, or "mail") and the folder ("inbox" / "spam"). A reply that Gmail filed as spam is still an answer:
+    it must never be bumped as "unanswered". Cached for INBOUND_CACHE_SECONDS. Raises when EITHER folder can't be read (callers then do nothing:
+    "can't tell whether they answered" is never "no")."""
     hit = _INBOUND_CACHE.get(account.id)
     if INBOUND_CACHE_SECONDS > 0 and hit and time.monotonic() - hit[0] < INBOUND_CACHE_SECONDS:
         return hit[1]
     conn, _user = imap_connect(account) if not account.primary else imap_connect()
     out: list[dict[str, Any]] = []
     try:
-        typ, _ = conn.select("INBOX", readonly=True)
-        if typ != "OK":
-            raise RuntimeError("could not open INBOX read-only")
-        since = (now - timedelta(days=days)).strftime("%d-%b-%Y")
-        typ, data = conn.search(None, "SINCE", since)
-        ids = (data[0].split() if typ == "OK" and data and data[0] else [])[-1500:]
-        for _uid, msg in _fetch_headers(conn, ids, "FROM SUBJECT DATE MESSAGE-ID AUTO-SUBMITTED"):
-            sender = email.utils.parseaddr(str(msg.get("From") or ""))[1].lower()
-            subject = str(msg.get("Subject") or "")
-            try:
-                when = email.utils.parsedate_to_datetime(str(msg.get("Date") or ""))
-                when = (when if when.tzinfo else when.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
-            except (TypeError, ValueError):
-                continue
-            bounce = bool(_REAL_BOUNCE_SENDER.match(sender)) or bool(re.search(r"(?i)delivery status notification|undeliverable|mail delivery", subject))
-            auto = bool(_AUTO.search(subject)) or str(msg.get("Auto-Submitted") or "").lower().startswith("auto")
-            out.append({"from": sender, "subject": subject, "ts": when, "mid": str(msg.get("Message-ID") or "").strip(),
-                        "kind": "bounce" if bounce else "auto" if auto else "mail"})
+        for folder, label in (("INBOX", "inbox"), (None, "spam")):
+            name = "INBOX" if folder else f'"{_spam_folder(conn)}"'
+            typ, _ = conn.select(name, readonly=True)
+            if typ != "OK":
+                raise RuntimeError(f"could not open the {label} folder read-only")
+            since = (now - timedelta(days=days)).strftime("%d-%b-%Y")
+            typ, data = conn.search(None, "SINCE", since)
+            ids = (data[0].split() if typ == "OK" and data and data[0] else [])[-1500:]
+            for _uid, msg in _fetch_headers(conn, ids, "FROM SUBJECT DATE MESSAGE-ID AUTO-SUBMITTED"):
+                sender = email.utils.parseaddr(str(msg.get("From") or ""))[1].lower()
+                subject = str(msg.get("Subject") or "")
+                try:
+                    when = email.utils.parsedate_to_datetime(str(msg.get("Date") or ""))
+                    when = (when if when.tzinfo else when.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
+                except (TypeError, ValueError):
+                    continue
+                bounce = bool(_REAL_BOUNCE_SENDER.match(sender)) or bool(re.search(r"(?i)delivery status notification|undeliverable|mail delivery", subject))
+                auto = bool(_AUTO.search(subject)) or str(msg.get("Auto-Submitted") or "").lower().startswith("auto")
+                out.append({"from": sender, "subject": subject, "ts": when, "mid": str(msg.get("Message-ID") or "").strip(),
+                            "kind": "bounce" if bounce else "auto" if auto else "mail", "folder": label})
     finally:
         with contextlib.suppress(Exception):
             conn.logout()
     _INBOUND_CACHE[account.id] = (time.monotonic(), out)
     return out
+
+
+SPAM_FIRST_PASS_DAYS = 14               # the first look at a Spam folder reads this far back (known recipients only) ...
+SPAM_FIRST_PASS_ALERTS = 15             # ... and mails at most this many "a reply is in Spam" alerts at once
+SPAM_FIRST_PASS_SCAN = 400
+
+
+def poll_spam(st: dict[str, Any], book: dict[str, dict[str, Any]], now: datetime, summarize: Callable[[str, str], None],
+              account: Account | None = None) -> dict[str, int]:
+    """One read-only pass over the Spam / Junk folder (found by its \\Junk flag): HEADERS ONLY (BODY.PEEK), UIDs above the cursor. A message from
+    anyone we wrote to (or naming a street we wrote about) becomes ONE alert ("a reply is in your Spam folder: mark it Not spam and answer"),
+    once per Message-ID. Nothing is moved, flagged or downloaded; the message text is never read. The first pass looks back
+    SPAM_FIRST_PASS_DAYS for known senders only (replies already sitting there) and sets the cursor."""
+    counts = {"spam_checked": 0, "spam_replies": 0}
+    conn, user = imap_connect(account) if account else imap_connect()
+    slot = st["poll"] if account is None or account.primary else acct_state(st, account.id).setdefault("poll", {})
+    own_addresses = {a.user.lower() for a in load_accounts()} | {user.lower()}
+    try:
+        typ, _ = conn.select(f'"{_spam_folder(conn)}"', readonly=True)
+        if typ != "OK":
+            raise RuntimeError("could not open the Spam folder read-only")
+        validity = ""
+        typ, resp = conn.response("UIDVALIDITY")
+        if resp and resp[0]:
+            validity = resp[0].decode() if isinstance(resp[0], bytes) else str(resp[0])
+        cursor = slot.get("spam_uid")
+        first = slot.get("spam_validity") != validity or cursor is None
+        crit = "ALL" if first else f"UID {int(cursor) + 1}:*"
+        typ, data = conn.uid("search", None, crit)
+        uids = sorted(int(x) for x in (data[0].split() if typ == "OK" and data and data[0] else []) if first or int(x) > int(cursor))
+        top = max(uids) if uids else (int(cursor) if cursor is not None and not first else 0)
+        if first:
+            uids = uids[-SPAM_FIRST_PASS_SCAN:]
+        if uids:
+            heads = _fetch_headers(conn, [str(u).encode() for u in uids], "FROM SUBJECT DATE MESSAGE-ID", uid=True)
+            horizon = now.astimezone(timezone.utc) - timedelta(days=SPAM_FIRST_PASS_DAYS)
+            alerts = 0
+            for _k, hdr in heads:
+                counts["spam_checked"] += 1
+                sender = email.utils.parseaddr(str(hdr.get("From") or ""))[1].lower()
+                subject = str(hdr.get("Subject") or "")
+                mid = str(hdr.get("Message-ID") or "").strip()
+                if not sender or sender in own_addresses or (mid and mid in st["replies_seen"]):
+                    continue
+                if first:
+                    try:
+                        when = email.utils.parsedate_to_datetime(str(hdr.get("Date") or ""))
+                        if (when if when.tzinfo else when.replace(tzinfo=timezone.utc)).astimezone(timezone.utc) < horizon:
+                            continue
+                    except (TypeError, ValueError):
+                        continue
+                known = sender in book
+                street_hit = next((info.get("street") for _a, info in book.items()
+                                   if info.get("track") != "partner" and street_in(subject, normalize_street(info.get("street")))), None)
+                if not (known or street_hit):
+                    continue
+                if first and alerts >= SPAM_FIRST_PASS_ALERTS:
+                    continue
+                info = book.get(sender) or {}
+                street = info.get("street") or street_hit or street_of_subject(subject)
+                partner = info.get("track") == "partner"
+                tag = PARTNER_TAG if partner else SELF_TAG
+                summarize(f"{tag} {street} (IN SPAM)",
+                          f"A reply from {sender} about {street} is sitting in the SPAM folder of {user}.\n"
+                          f"Subject: {subject[:120]}\nDate: {hdr.get('Date') or 'unknown'}\n\n"
+                          "Open Gmail, go to Spam, open it, press \"Not spam\" and answer it. The sender will not get a follow-up bump while this is open.")
+                counts["spam_replies"] += 1
+                alerts += 1
+                st["spam_replies"] = {**(st.get("spam_replies") or {}), sender: utc_iso(now)}
+                if mid:
+                    st["replies_seen"][mid] = utc_iso(now)
+        slot["spam_validity"] = validity
+        slot["spam_uid"] = max(top, int(cursor) if cursor is not None and not first else 0)     # moved only after every header was handled
+    finally:
+        with contextlib.suppress(Exception):
+            conn.logout()
+    return counts
 
 
 # -- Touch 2: ONE in-thread bump of a deal e-mail nobody answered ---------------------------------------------------------------------
@@ -1664,12 +1802,97 @@ def clean_footer(body: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", AD_LINE.sub("", body))
 
 
+def _nth_weekday(year: int, month: int, weekday: int, n: int) -> date:
+    """The n-th `weekday` (Mon = 0) of a month; n = -1 is the last one."""
+    if n > 0:
+        first = date(year, month, 1)
+        return first + timedelta(days=(weekday - first.weekday()) % 7 + 7 * (n - 1))
+    nxt = date(year + (month == 12), month % 12 + 1, 1)
+    last = nxt - timedelta(days=1)
+    return last - timedelta(days=(last.weekday() - weekday) % 7)
+
+
+def us_federal_holidays(year: int) -> dict[date, str]:
+    """The days the federal government observes in `year` (5 U.S.C. 6103): a fixed-date holiday on a Saturday is observed the Friday before,
+    on a Sunday the Monday after. Thanksgiving 2026 = Thursday Nov 26. (The day AFTER Thanksgiving is not a federal holiday.)"""
+    out: dict[date, str] = {}
+    for (m, d), name in {(1, 1): "New Year's Day", (6, 19): "Juneteenth", (7, 4): "Independence Day", (11, 11): "Veterans Day", (12, 25): "Christmas Day"}.items():
+        day = date(year, m, d)
+        out[day - timedelta(days=1) if day.weekday() == 5 else day + timedelta(days=1) if day.weekday() == 6 else day] = name
+    out[_nth_weekday(year, 1, 0, 3)] = "Martin Luther King Jr. Day"
+    out[_nth_weekday(year, 2, 0, 3)] = "Washington's Birthday"
+    out[_nth_weekday(year, 5, 0, -1)] = "Memorial Day"
+    out[_nth_weekday(year, 9, 0, 1)] = "Labor Day"
+    out[_nth_weekday(year, 10, 0, 2)] = "Columbus Day"
+    out[_nth_weekday(year, 11, 3, 4)] = "Thanksgiving Day"
+    return out
+
+
+def is_business_day(d: date) -> bool:
+    """Monday-Friday and not a federal holiday (next year's New Year's Day can be observed on Dec 31, so next year is checked too)."""
+    return d.weekday() < 5 and d not in us_federal_holidays(d.year) and d not in us_federal_holidays(d.year + 1)
+
+
 def weekdays_between(a: datetime, b: datetime) -> int:
+    """Business days after `a`'s date up to and including `b`'s date: weekends and US federal holidays do not count (Touch 2's "3 weekdays")."""
     d, end, n = a.astimezone(ET).date(), b.astimezone(ET).date(), 0
     while d < end:
         d += timedelta(days=1)
-        n += d.weekday() < 5
+        n += is_business_day(d)
     return n
+
+
+def parse_when(text: str) -> datetime:
+    """"2026-11-30" (08:30 ET), "2026-11-30 08:30" or "2026-11-30T14:00" -> an aware ET datetime; an offset in the text is honoured."""
+    raw = str(text).strip().replace(" ", "T")
+    when = datetime.fromisoformat(raw if "T" in raw else raw + "T08:30")
+    return when if when.tzinfo else when.replace(tzinfo=ET)
+
+
+_FAR_FUTURE = datetime(9999, 1, 1, tzinfo=timezone.utc)
+
+
+def touch2_not_before() -> datetime | None:
+    """No Touch-2 bump before this moment (None = none). The control file wins when it exists (so the pause can change with no code change and
+    no restart); a missing OR unreadable file falls back to TOUCH2_NOT_BEFORE_DEFAULT, so a corrupt file never lifts the pause."""
+    raw = read_json(TOUCH2_CONTROL_PATH, None) if TOUCH2_CONTROL_PATH.exists() else None
+    if isinstance(raw, dict):
+        if raw.get("paused"):
+            return _FAR_FUTURE
+        try:
+            return parse_when(raw["not_before"]) if raw.get("not_before") else None
+        except (ValueError, TypeError):
+            pass                                                # a malformed time: fall through to the default pause
+    try:
+        return parse_when(TOUCH2_NOT_BEFORE_DEFAULT) if TOUCH2_NOT_BEFORE_DEFAULT else None
+    except (ValueError, TypeError):
+        return None
+
+
+def touch2_paused(now: datetime) -> str | None:
+    """The sentence that says why no bump may go right now, else None."""
+    nb = touch2_not_before()
+    if nb is None or now.astimezone(timezone.utc) >= nb.astimezone(timezone.utc):
+        return None
+    return "Touch 2 is paused until you run --resume-touch2" if nb == _FAR_FUTURE else f"Touch 2 is paused until {nb.astimezone(ET):%a %b %-d %-I:%M %p} ET"
+
+
+def cmd_touch2_control(args: argparse.Namespace) -> int:
+    now = now_et()
+    if args.resume_touch2:
+        ctl = {"paused": False, "not_before": None}
+    else:
+        when = args.pause_touch2
+        try:
+            nb = None if when in ("", "indefinite", "forever") else parse_when(when)
+        except ValueError:
+            print(f"can't read {when!r}: use a date like 2026-11-30 or 2026-11-30 08:30 (Eastern)")
+            return 2
+        ctl = {"paused": nb is None, "not_before": nb.isoformat() if nb else None}
+    ctl["set"] = utc_iso(now)
+    atomic_write_json(TOUCH2_CONTROL_PATH, ctl)
+    print(touch2_paused(now) or "Touch 2 is active (no pause)")
+    return 0
 
 
 def touch2_due(st: dict[str, Any], now: datetime) -> list[dict[str, Any]]:
@@ -1735,6 +1958,8 @@ def pick_touch2(st: dict[str, Any], queue: list[dict[str, Any]], ctx: Context, u
                 ) -> tuple[dict[str, Any], Account] | None:
     """The first due bump that passes every check: its own mailbox is ready, nobody answered (its inbox is read: unreadable = no bump), the
     address isn't stopped or bounced, nobody already followed up in Sent, the follow-up gate (MX, no stale domain, no REO) and the copy rules."""
+    if touch2_paused(now):
+        return None
     due = touch2_due(st, now)
     if not due:
         return None
@@ -1768,6 +1993,12 @@ def pick_touch2(st: dict[str, Any], queue: list[dict[str, Any]], ctx: Context, u
                 log(f"SKIP touch 2 for {rec.get('street')}: {gate.text()}")
             continue
         item = touch2_item(rec, qitem)
+        blocked = state_block(item)
+        if blocked:
+            if logged.get(key) != blocked:
+                logged[key] = blocked
+                log(f"SKIP touch 2 for {rec.get('street')}: {blocked}")
+            continue
         problems = copy_problems(item["body"])
         if problems:
             log(f"SKIP touch 2 for {rec.get('street')}: copy: {'; '.join(problems[:2])}")
@@ -1789,9 +2020,10 @@ def first_address(text: str | None) -> str:
 
 
 def crm_snapshot(st: dict[str, Any], now: datetime, inbound: dict[str, Any], queue: list[dict[str, Any]], partners: list[dict[str, Any]],
-                 log_path: Path = LOG_PATH) -> dict[str, Any]:
-    """Everything the board shows, from the state, the operator's send log and each mailbox's INBOX headers (`inbound`: mailbox id -> list of
-    `inbound_messages`, or an error string). Pure: reads nothing itself, writes nothing."""
+                 log_path: Path = LOG_PATH, sent: SentIndex | None = None, sent_error: str | None = None) -> dict[str, Any]:
+    """Everything the board shows, from the state, the operator's send log, each mailbox's INBOX + Spam headers (`inbound`: mailbox id -> list of
+    `inbound_messages`, or an error string) and the Sent folders (`sent`: every message the operator typed in Gmail counts as OUR touch, so a
+    reply answered by hand stops showing as "waiting on you"). Pure: reads nothing itself, writes nothing."""
     now_utc = now.astimezone(timezone.utc)
     accounts = load_accounts()
     own = {a.user.lower() for a in accounts}
@@ -1833,12 +2065,20 @@ def crm_snapshot(st: dict[str, Any], now: datetime, inbound: dict[str, Any], que
             th["replies"] += 1
             if th["last_in"] is None or m["ts"] > th["last_in"]:
                 th["last_in"], th["last_from"], th["last_subject"] = m["ts"], m["from"], m["subject"]
+                th["in_spam"] = m.get("folder") == "spam"
             th["opted_out"] = th["opted_out"] or m["from"] in dnc
     for tt in touches:                                          # the operator's own warm replies (typed in Gmail) are touches on the thread too
         if tt["addr"]:
             k = by_addr.get(tt["addr"]) or next((k for sk, k in street_keys.items() if street_in(tt["subject"], sk)), None)
             if k:
                 threads[k]["last_out"] = max(threads[k]["last_out"], tt["ts"])
+    for when, addrs, subject in (sent.messages if sent else []):    # the Sent folders: replies typed straight into Gmail, which no log of ours has
+        mine = {a for a in addrs if a not in own}
+        if not mine:                                            # a note to ourselves is no touch on anyone
+            continue
+        k = next((by_addr[a] for a in mine if a in by_addr), None) or next((k for sk, k in street_keys.items() if street_in(subject, sk)), None)
+        if k:
+            threads[k]["last_out"] = max(threads[k]["last_out"], when)
     warm = []
     for th in threads.values():
         last = max(x for x in (th["last_out"], th["last_in"]) if x)
@@ -1857,6 +2097,8 @@ def crm_snapshot(st: dict[str, Any], now: datetime, inbound: dict[str, Any], que
     due = touch2_due(st, now)
     eligible = [r for r in due if not responded(r, inbound_ok.get(rec_account(r), []), own) and rec_account(r) in inbound_ok]
     waiting = []
+    nb = touch2_not_before()
+    hold_until = nb.astimezone(timezone.utc) if nb and nb != _FAR_FUTURE else None
     for r in st["sends"]:
         if r.get("kind") == "touch2" or is_partner(r) or r.get("status") != "sent" or r.get("touch2_sent_at") or r in due:
             continue
@@ -1866,6 +2108,8 @@ def crm_snapshot(st: dict[str, Any], now: datetime, inbound: dict[str, Any], que
         eta = ts + timedelta(hours=TOUCH2_AFTER_HOURS)
         while weekdays_between(ts, eta) < TOUCH2_MIN_WEEKDAYS:
             eta += timedelta(days=1)
+        if hold_until and hold_until > eta.astimezone(timezone.utc):
+            eta = hold_until                                    # a paused Touch 2 cannot be "eligible" before the pause ends
         waiting.append({"street": r.get("street"), "eta": eta})
     # mailboxes
     boxes = []
@@ -1886,7 +2130,7 @@ def crm_snapshot(st: dict[str, Any], now: datetime, inbound: dict[str, Any], que
     ctx = Context.build(st, SentIndex(), log_path=log_path, check_dns=False)
     supply = {"deals": live_count(queue, ctx, now), "partners": live_count(partners, ctx, now)}
     return {"now": now, "sellers": sellers, "buyers": buyers, "touch2_eligible": eligible, "touch2_waiting": sorted(waiting, key=lambda w: w["eta"]),
-            "boxes": boxes, "supply": supply}
+            "boxes": boxes, "supply": supply, "touch2_pause": touch2_paused(now), "sent_error": sent_error}
 
 
 def crm_actions(snap: dict[str, Any]) -> list[str]:
@@ -1894,13 +2138,16 @@ def crm_actions(snap: dict[str, Any]) -> list[str]:
     sellers, buyers, boxes = snap["sellers"], snap["buyers"], snap["boxes"]
     lines = []
     owed = [t for t in sellers if t["ball"] == "you"]
-    lines.append(f"1. Reply to {len(owed)} warm seller thread(s) waiting on YOU; longest {owed[0]['label']} ({owed[0]['hours_since_touch']:.0f} h)." if owed
-                 else f"1. No seller thread is waiting on you ({len(sellers)} warm).")
+    caveat = (f" (Sent folders unreadable: {snap['sent_error']}; replies you typed in Gmail are not counted, so this may be too high)" if snap.get("sent_error") else "")
+    spam = [t for t in owed if t.get("in_spam")]
+    lines.append((f"1. Reply to {len(owed)} warm seller thread(s) waiting on YOU; longest {owed[0]['label']} ({owed[0]['hours_since_touch']:.0f} h)"
+                  + (f"; {len(spam)} of them sit in SPAM: mark Not spam" if spam else "") + "." + caveat) if owed
+                 else f"1. No seller thread is waiting on you ({len(sellers)} warm)." + caveat)
     bowed = [(hub, t) for hub, ts in buyers.items() for t in ts if t["ball"] == "you"]
     lines.append(f"2. {len(bowed)} warm buyer(s) waiting on you ({', '.join(sorted({h for h, _ in bowed}))})." if bowed
                  else f"2. No buyer is waiting on you ({sum(len(v) for v in buyers.values())} warm across {len(buyers)} hub(s)).")
     n2, w2 = len(snap["touch2_eligible"]), snap["touch2_waiting"]
-    lines.append(f"3. Touch 2: {n2} unanswered deal e-mail(s) due for the one-time bump" + (f"; next {w2[0]['street']} on {w2[0]['eta'].astimezone(ET).strftime('%a %-I %p')}." if w2 else "."))
+    lines.append(f"3. Touch 2: {n2} unanswered deal e-mail(s) due for the one-time bump" + (f" ({snap['touch2_pause']})" if snap.get("touch2_pause") else "") + (f"; next {w2[0]['street']} on {w2[0]['eta'].astimezone(ET).strftime('%a %-I %p')}." if w2 else "."))
     bad = [b for b in boxes if b["paused"] or b["hard24"] >= b["early"] - 1 or b["inbox_error"]]
     lines.append("4. Mailbox watch: " + "; ".join(f"{b['label']} {('PAUSED: ' + b['paused'][:50]) if b['paused'] else ('inbox unreadable' if b['inbox_error'] else str(b['hard24']) + ' hard bounce(s) in 24 h, one from the brake')}"
                                                    for b in bad) + "." if bad else f"4. All {len(boxes)} mailboxes unpaused and clear of the brake ({sum(b['open'] for b in boxes)} slots open).")
@@ -1911,18 +2158,18 @@ def crm_actions(snap: dict[str, Any]) -> list[str]:
 
 def crm_markdown(snap: dict[str, Any]) -> str:
     now = snap["now"].astimezone(ET)
-    out = [f"# Pipeline board, {now.strftime('%A %b %-d, %-I:%M %p')} ET", "", "_Read-only: built from the sender's state, the operator's send log and each mailbox's INBOX headers. Nothing here sends mail._", "",
+    out = [f"# Pipeline board, {now.strftime('%A %b %-d, %-I:%M %p')} ET", "", "_Read-only: built from the sender's state, the operator's send log and each mailbox's INBOX, Spam and Sent headers. Nothing here sends mail._", "",
            "## Top priorities", *crm_actions(snap), "", "## (a) Active warm seller threads", ""]
     if snap["sellers"]:
         out += ["| Hours since last touch | Ball | Property | Agent | Mailbox | Replies |", "|---:|---|---|---|---|---:|"]
-        out += [f"| {t['hours_since_touch']:.0f} | {'YOU' if t['ball'] == 'you' else 'them'} | {t['label']} | {t['addr']} | {t['account']} | {t['replies']} |" for t in snap["sellers"]]
+        out += [f"| {t['hours_since_touch']:.0f} | {('YOU (in SPAM)' if t.get('in_spam') else 'YOU') if t['ball'] == 'you' else 'them'} | {t['label']} | {t['addr']} | {t['account']} | {t['replies']} |" for t in snap["sellers"]]
     else:
         out.append("None yet.")
     out += ["", "## (b) Active warm buyers by hub", ""]
     if snap["buyers"]:
         for hub in sorted(snap["buyers"]):
             out.append(f"**{hub}**")
-            out += [f"- {t['label']} ({t['addr']}): {t['hours_since_touch']:.0f} h since last touch, ball with {'YOU' if t['ball'] == 'you' else 'them'}" for t in snap["buyers"][hub]]
+            out += [f"- {t['label']} ({t['addr']}): {t['hours_since_touch']:.0f} h since last touch, ball with {('YOU (reply is in SPAM)' if t.get('in_spam') else 'YOU') if t['ball'] == 'you' else 'them'}" for t in snap["buyers"][hub]]
     else:
         out.append("None yet.")
     out += ["", "## (c) Unanswered deals eligible for Touch 2", ""]
@@ -1942,7 +2189,7 @@ def crm_markdown(snap: dict[str, Any]) -> str:
 
 
 def export_crm(now: datetime | None = None, *, path: Path | None = None) -> dict[str, Any]:
-    """Write the board. Each mailbox's INBOX is read headers-only and read-only; a mailbox that can't be read is shown as such, never fatal."""
+    """Write the board. Each mailbox's INBOX, Spam and Sent folders are read headers-only and read-only; a mailbox that can't be read is shown as such, never fatal."""
     now = now or now_et()
     st = load_state()
     inbound: dict[str, Any] = {}
@@ -1951,7 +2198,13 @@ def export_crm(now: datetime | None = None, *, path: Path | None = None) -> dict
             inbound[a.id] = inbound_messages(a, now)
         except Exception as exc:                                # noqa: BLE001
             inbound[a.id] = f"{type(exc).__name__}"
-    snap = crm_snapshot(st, now, inbound, load_queue(), load_partner_queue())
+    sent: SentIndex | None = None
+    sent_error: str | None = None
+    try:                                                        # every mailbox's Sent folder: replies typed straight into Gmail are OUR touches too
+        sent = merge_sent(sent_index_for(a, now) for a in load_accounts())
+    except Exception as exc:                                    # noqa: BLE001 - the board still builds, and says its count may be too high
+        sent_error = type(exc).__name__
+    snap = crm_snapshot(st, now, inbound, load_queue(), load_partner_queue(), sent=sent, sent_error=sent_error)
     atomic_write_json_text(path or CRM_PATH, crm_markdown(snap))
     return snap
 
@@ -2277,6 +2530,8 @@ def cmd_presend_audit(args: argparse.Namespace) -> int:
                     detail.append({"track": track, "id": str(it.get("id")), "item": str(it.get("street"))[:40], "to": it["to"], "why": why[1][:150]})
                 elif "role or machine address" in why[1] or "relay / strict-filter" in why[1] or "retired brokerage domain" in why[1]:
                     cat = "role_inbox"
+                elif why[1].startswith("state gate"):
+                    cat = "state_blocked"
                 elif why[1].startswith(("already written", "that address already bounced", "on the do-not-contact")):
                     cat = "already_sent_or_suppressed"
                 else:
@@ -2284,6 +2539,10 @@ def cmd_presend_audit(args: argparse.Namespace) -> int:
             buckets[cat] = buckets.get(cat, 0) + 1
         report[track] = {"total": len(items), **dict(sorted(buckets.items()))}
     print(json.dumps(report, indent=1))
+    live_states = [it.get("state") for it in load_queue() + load_partner_queue() if not it.get("held")]
+    rules = state_rules()
+    print(f"state gate ({rules.source}): blocked {', '.join(sorted(rules.blocked))}; no buyer marketing in {', '.join(sorted(rules.not_cleared))}; "
+          f"mailed with no explicit clearance (unreviewed): {', '.join(sg.unreviewed(live_states, rules)) or 'none'}")
     if getattr(args, "verbose", False) or detail:
         for d in detail:
             print(f"  BLOCKED {d['track']:<8} {d['id']:<34} {d['item']:<40} {d['to']:<40} {d['why']}")
@@ -2302,6 +2561,8 @@ def cmd_status(_args: argparse.Namespace) -> int:
                       "mailboxes": {a.label: {"id": a.id, "sent_24h": sent_in_last(st, now, account=a.id), "cap": account_cap(a, st, now),
                                               "day": account_day(st, a, now), "paused": (pause_active(st, now, a.id) or {}).get("why")}
                                     for a in load_accounts()},
+                      "touch2": touch2_paused(now) or "active",
+                      "state_gate": {"blocked": sorted(state_rules().blocked), "no_buyer_marketing": sorted(state_rules().not_cleared)},
                       "last_health": st.get("health") or None}, indent=1))
     return 0
 
@@ -2431,7 +2692,7 @@ def cmd_daemon(args: argparse.Namespace) -> int:
                 out = one_cycle(start_at)
                 failures = 0
                 send = out.get("send") or {}
-                if send.get("action") in ("sent", "failed", "paused"):
+                if send.get("action") in ("sent", "failed", "paused", "refused"):
                     log(f"tick: {send}")
             except Exception as exc:                            # noqa: BLE001 - the daemon never dies on one bad tick
                 failures += 1
@@ -2461,6 +2722,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--hold", action="append", help="keep a queued deal out of sends (street / id / address text); repeatable")
     ap.add_argument("--release", action="append", help="release a held deal; repeatable")
     ap.add_argument("--dnc", help="add an e-mail address to the do-not-contact list")
+    ap.add_argument("--pause-touch2", nargs="?", const="indefinite", metavar="WHEN",
+                    help="no Touch-2 bump before WHEN (Eastern: 2026-11-30 or 2026-11-30 08:30); with no time, until --resume-touch2. Fresh deals and partner notes are not affected")
+    ap.add_argument("--resume-touch2", action="store_true", help="lift the Touch-2 pause (the built-in default pause too)")
     ap.add_argument("--health-check", action="store_true", help="disk + queue watchdog now (the daemon runs it at 8:00 AM ET); trims "
                                                                 "scratch files only when under 3 GB free")
     ap.add_argument("--daily-digest", action="store_true", help="mail the [AUTOPILOT-DAILY] digest now (the daemon does at 6:35 PM ET)")
@@ -2475,6 +2739,8 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.hold or args.release:
         return cmd_hold(args)
+    if args.pause_touch2 is not None or args.resume_touch2:
+        return cmd_touch2_control(args)
     if args.export_crm:
         snap = export_crm()
         print(f"wrote {CRM_PATH}")
