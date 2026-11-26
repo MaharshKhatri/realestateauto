@@ -2372,6 +2372,28 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     (c) deals eligible for / waiting for Touch 2, (d) mailbox capacity and bounce health. "Our last touch" = this script's sends plus the operator's own log
     (`chat3_send_log.json`), so a reply typed straight into Gmail is only seen if it is in that log. The first five lines (`crm_actions`) head the `[AUTOPILOT-DAILY]` e-mail.
   - `--test-mailboxes [--imap-only]` signs in to every mailbox (never prints a password); the 8 AM health check also checks each pool sign-in.
+- **Site check fix and the independent watchdog** (2026-11-25; `tests/test_presend_gate.py`, `tests/test_autopilot_watchdog.py`):
+  - **Root cause of the silent "stale brokerage" refusals**: `presend_gate.fetch_page` built its TLS context with
+    `ssl.create_default_context()`, and the python.org build the Mac runs has no CA store, so EVERY site (example.com too) failed with
+    CERTIFICATE_VERIFY_FAILED; `verify_site` reports an unreadable site as "not confirmed", so valid team / personal-domain agents were
+    refused as stale. Now `core.mail.ssl_context()` (certifi, certificate and host name still verified); a test fails if the system-default
+    context is used again. A refusal that survives the fix is a real content verdict (1956 W 50th St: the team site names no brokerage match).
+  - **Why the sender sat dead** (read from `pmset -g log`, plist ctime and the sender's own state, not guessed): the plist was CREATED 2026-11-20
+    23:17 (that is its birth time, not a rename); its rename to `.plist.disabled` was 2026-11-24 23:12:47 ET (ctime); the last poll attempt was
+    20:55:53 ET and the daemon logs nothing outside its 8 AM-9 PM poll window, so there is no evidence of a crash at 8:47 PM. The Mac went to
+    sleep on battery at 19:00 (59%) and clamshell-slept at 26% at 23:26; `caffeinate -is` only blocks sleep on AC power, and a closed lid
+    sleeps the Mac regardless. The sender's own "stuck" warning cannot fire when the daemon is not running.
+  - **`scripts/autopilot_watchdog.py`** (stdlib + `core.mail`'s certifi context only; imports nothing from the sender; its own launchd job
+    `com.khatri.wholesale.watchdog`, every 10 minutes): intent = the live `.plist` exists (`.plist.disabled` = deliberately off: silent, no
+    repair). Checks: loaded, running, last poll attempt older than 25 minutes inside 8 AM-9 PM ET (hung), DNS failing 3 runs in a row, on battery
+    in the window, battery under 35% and not charging, disk under 3 GB, and a gap over 45 minutes between its own runs ("the Mac was asleep for
+    N hours"). It e-mails only the operator's own inbox ("[AUTOPILOT-WATCHDOG] ..."; counts and times only), once per problem per 3 hours, an
+    all-clear, and ONE "OK" a day after 8 AM: no OK mail by 8:30 AM on a weekday = the Mac itself is down. `--heal` bootstraps / kickstarts the
+    sender at most every 30 minutes. `--status` / `--check --dry-run` send and change nothing; `--install` writes its plist as `.disabled`;
+    `--enable` / `--disable` rename and load / unload BOTH plists (the sender first), skip a service already loaded and refuse an invalid plist.
+  - **State gating the sender actually has**: only `NEVER_NJ` (no NJ deal is sent). It does not read `config/state_profiles.yaml`:
+    `outreach_cleared` / `blocked_regulatory` are enforced where deals are ingested (`scripts/ingest_scout_batch.py`, `engine/state_rules.py`),
+    not at send time, and TN / MI have no profile at all. The queues must therefore only ever hold states the operator has chosen to send in.
 - **Tests never touch Gmail**: tests/conftest.py points IMAP at a closed local port (WHOLESALING_IMAP_HOST / _PORT),
   and tests/test_gmail_autopilot.py serves messages from a fake IMAP connection and records sends on a fake SMTP.
 

@@ -15,12 +15,12 @@ from __future__ import annotations
 
 import html as _html
 import re
-import ssl
 import threading
 import urllib.request
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from core import mail
 from engine import cold_guard
 
 NET_TIMEOUT = 30.0                      # seconds: the hard ceiling for every live check
@@ -112,7 +112,9 @@ def fetch_page(dom: str, timeout: float = NET_TIMEOUT) -> str:
     """One page, the domain's home page, with an honest User-Agent, under the hard time box."""
     def go() -> str:
         req = urllib.request.Request(f"https://{dom}", headers={"User-Agent": USER_AGENT})
-        with urllib.request.urlopen(req, timeout=timeout, context=ssl.create_default_context()) as resp:
+        # certifi's bundle (core.mail.ssl_context): the python.org macOS build has no CA store, so ssl.create_default_context() failed every site
+        # with CERTIFICATE_VERIFY_FAILED and the gate then refused valid team / personal-domain agents as "stale brokerage" (2026-11-25).
+        with urllib.request.urlopen(req, timeout=timeout, context=mail.ssl_context()) as resp:
             return resp.read(300_000).decode("utf-8", "replace")
     return run_timeboxed(go, timeout)
 

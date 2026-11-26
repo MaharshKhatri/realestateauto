@@ -672,7 +672,8 @@ ENTRYPOINTS: tuple[Entry, ...] = (
 TRANSPORTS = {"engine/gv_bridge.py::send_via_gmail": "engine/gv_bridge.py::queue_or_send_gv_reply"}
 # Self-mails: From = To = the operator's own address (reports, "[njw-...]" holds, bundles, a connection test).
 SELF_MAILS = ("engine/cloud_desk.py::_send_self", "engine/cloud_desk.py::_send_self_files",
-              "engine/gmail_autopilot.py::test_connection")
+              "engine/gmail_autopilot.py::test_connection",
+              "scripts/autopilot_watchdog.py::send_self")      # the independent watchdog: From = To = the operator's own address, counts / times only
 # Standalone Mac-local sender (2026-11-20): no database, so no contact_guard.can_contact. Its transport is exempt only while the
 # file still calls every gate listed here (checked below); its own tests are tests/test_national_autopilot.py.
 STANDALONE = {"scripts/national_autopilot.py::send_smtp": ("risky_address", "deal_gate", "partner_gate", "lint", "google_block_code")}

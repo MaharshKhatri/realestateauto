@@ -170,6 +170,46 @@ def test_the_default_site_fetch_is_one_honest_request_under_the_time_box(monkeyp
     assert "Mozilla" not in seen["ua"] and "njw-deal-desk" in seen["ua"]                           # never impersonates a browser
 
 
+def test_the_site_fetch_verifies_certificates_with_the_certifi_bundle(monkeypatch):
+    """2026-11-25: ssl.create_default_context() has no CA store on the Mac's python.org build, so EVERY site (example.com too) failed with
+    CERTIFICATE_VERIFY_FAILED and the gate refused valid team-domain agents as stale. The fetch must use core.mail.ssl_context() (certifi),
+    must still verify the certificate and the host name, and must never fall back to an unverified context."""
+    import ssl
+
+    seen = {}
+
+    class Resp:
+        def read(self, n):
+            return b"<html>" + b"x" * 300 + b"</html>"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake_open(req, timeout=None, context=None):
+        seen["ctx"] = context
+        return Resp()
+    monkeypatch.setattr(pg.urllib.request, "urlopen", fake_open)
+    monkeypatch.setattr(ssl, "create_default_context", lambda *a, **k: (_ for _ in ()).throw(AssertionError("the system-default context has no CA store here")), raising=True)
+    from core import mail
+    monkeypatch.setattr(mail, "ssl_context", lambda: ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT))     # a sentinel: the gate must ask core.mail for it
+    assert pg.fetch_page("team.example.com").startswith("<html>")
+    assert isinstance(seen["ctx"], ssl.SSLContext)
+    monkeypatch.undo()
+    real = mail.ssl_context()
+    assert real.verify_mode == ssl.CERT_REQUIRED and real.check_hostname is True
+    assert len(real.get_ca_certs()) > 50                    # certifi's roots are really loaded (the empty-store failure had none)
+
+
+def test_a_certificate_failure_is_reported_by_name_not_as_a_brokerage_mismatch():
+    def boom(_dom):
+        raise OSError("[SSL: CERTIFICATE_VERIFY_FAILED] unable to get local issuer certificate")
+    ok, why = pg.verify_site("team.example.com", {"name": "Realistar"}, fetch=boom)
+    assert ok is False and why.startswith("site unreadable (OSError)")       # an unreadable site is never a pass, and says it was unreadable
+
+
 # wiring into the sender -----------------------------------------------------------------------------------------------------------------------
 @pytest.fixture()
 def na(tmp_path, monkeypatch):
