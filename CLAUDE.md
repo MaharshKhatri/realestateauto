@@ -2416,6 +2416,20 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   - **Pipeline board**: `SentIndex.messages` keeps every Sent message's time, recipients and subject; the board counts each one (not to ourselves) as OUR
     touch on that address's thread or on the street in its subject, so a reply typed in Gmail clears "waiting on you". An unreadable Sent folder is
     stated on the board ("may be too high"). Live check 2026-11-26: waiting on you 15-20 -> 8. A reply found in Spam shows "YOU (in SPAM)".
+  - **Indiana's statutory disclosure** (2026-11-26; IC 32-21-16.5-4(a)-(b), HEA 1068 (2024), enrolled text read 2026-11-26; `send_gate.required_disclosures` in
+    `config/state_profiles.yaml`, `send_state_gate.disclosure_problem`): an Indiana e-mail may go only if the text that reaches SMTP holds
+    "This solicitation is not from a licensed real estate professional." EXACTLY and the legal name "Maharsh Khatri" within 400 characters after it
+    (the "Solicitor: ... Expected purchaser of any house offered to me: ..." line; a name in the signature alone does not count). The check runs in
+    `refusal()` (after the duplicate checks, so sent items keep their "already written" label), on the FINAL body in `send_item()` (after
+    `clean_footer` and the principal line, so a later edit that removes the line is caught), and for Touch 2, which adds the lines itself
+    (`ensure_state_disclosure`). The operator chose to require it on every automated Indiana e-mail, listing-agent inquiries included, although sec. 3(5)(A)
+    exempts a person who only inquires whether a home is available; narrow `kinds` in the YAML to change that. An offer, LOI or priced reply always needs it.
+    `clean_footer()` used to delete the whole "A business solicitation from ..." line, and on 11/24 three Indiana partner notes (P-IN-12/13/14) went out
+    with the sentence on that line, i.e. stripped. It now removes only the stock phrase and keeps any statutory text (the sentence, "Solicitor:",
+    "Expected purchaser") on its own line. An unreadable YAML falls back to a built-in Indiana rule. `hand_only` on a queue item (P-IN-15) is honoured by
+    the sender (`refusal` = hold, not counted as supply), so `--release` can never make it auto-send.
+  - **Reachability**: the watchdog's network probe is a TLS handshake to `imap.gmail.com:993` (DNS alone said "fine" on 2026-11-26 while every Gmail mail
+    port, 993 / 465 / 587 / 143, accepted the connection and dropped it: nothing could be read or sent although web pages loaded).
   - **Where the ingester still matters**: `scripts/ingest_scout_batch.py` keeps marking out-of-state deals human-only; the sender no longer relies on it.
 - **Tests never touch Gmail**: tests/conftest.py points IMAP at a closed local port (WHOLESALING_IMAP_HOST / _PORT),
   and tests/test_gmail_autopilot.py serves messages from a fake IMAP connection and records sends on a fake SMTP.

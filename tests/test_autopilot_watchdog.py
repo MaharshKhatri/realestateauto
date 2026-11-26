@@ -213,3 +213,35 @@ def test_the_watchdog_imports_nothing_from_the_sender():
     src = (ROOT / "scripts" / "autopilot_watchdog.py").read_text()
     code = [ln for ln in src.splitlines() if ln.startswith(("import ", "from ")) or ln.strip().startswith(("from core", "from engine", "import national"))]
     assert not any("national_autopilot" in ln or "from engine" in ln for ln in code)
+
+
+def test_the_network_probe_is_a_real_tls_handshake_to_gmail_not_just_dns(monkeypatch):
+    """2026-11-26: DNS and HTTPS worked while every Gmail mail port dropped the connection at the TLS handshake."""
+    import socket as _s
+    calls = []
+
+    class Raw:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    class Ctx:
+        def wrap_socket(self, raw, server_hostname=None):
+            calls.append(server_hostname)
+            raise OSError("[SSL: UNEXPECTED_EOF_WHILE_READING]")
+    monkeypatch.setattr(_s, "create_connection", lambda addr, timeout=None: Raw())
+    from core import mail
+    monkeypatch.setattr(mail, "ssl_context", lambda: Ctx())
+    assert wd.probe_dns() is False and calls == ["imap.gmail.com"]                       # DNS would have said "fine"
+    monkeypatch.setattr(_s, "getaddrinfo", lambda *a, **k: [("x",)])
+    assert wd.probe_dns() is False
+
+
+def test_three_failed_mail_port_checks_raise_the_network_alert_with_the_real_reason():
+    st: dict = {}
+    for _ in range(2):
+        wd.decide(probes(dns_ok=False), NOW, st)
+    got = wd.decide(probes(dns_ok=False), NOW, st)
+    assert [p.key for p in got] == ["network-down"] and "TLS connection to Gmail's mail server" in got[0].text and "web pages may still load" in got[0].text

@@ -90,6 +90,14 @@ def item(na, **over):
     return na.finish_item(base)
 
 
+def with_indiana_lines(body: str) -> str:
+    """The statutory Indiana block (sentence + legal names) above the postal address, as Claude #2's rewritten notes carry it."""
+    lines = body.rstrip("\n").split("\n")
+    at = next(i for i, ln in enumerate(lines) if "Hillcrest Ave" in ln)
+    return "\n".join(lines[:at] + ["This solicitation is not from a licensed real estate professional.",
+                                  "Solicitor: Maharsh Khatri. Expected purchaser of any house offered to me: Maharsh Khatri."] + lines[at:])
+
+
 # -- parsing and ranking ---------------------------------------------------------------------------------------------------------
 def test_the_wave_document_parses_into_queue_items(na):
     items = na.parse_wave_doc(DOC)
@@ -1135,7 +1143,7 @@ def test_the_item_timezone_and_central_indiana_cities_set_the_earliest_send(na, 
 def test_a_gary_deal_waits_until_9_30_et_in_a_tick(na):
     write_deals(na, 0)
     gary = na.finish_item({"id": "G1", "street": "500 Broadway", "city": "Gary", "state": "IN", "timezone": "America/Indiana/Indianapolis",
-                           "to": "agent@garybroker.example.com", "subject": "500 Broadway", "body": BODY.format(first="Sam", street="500 Broadway"),
+                           "to": "agent@garybroker.example.com", "subject": "500 Broadway", "body": with_indiana_lines(BODY.format(first="Sam", street="500 Broadway")),
                            "ask": 50_000, "cash_buyer_max": 90_000, "check70": 70_000})
     na.atomic_write_json(na.QUEUE_PATH, {"items": [gary], "skip": [], "use_alternates": []})
     early = datetime(2026, 11, 22, 8, 45, tzinfo=ET)
@@ -2205,8 +2213,9 @@ def test_states_with_no_explicit_clearance_are_allowed_but_reported_as_unreviewe
     from engine import send_state_gate as sg
     rules = sg.load_rules()
     for state in ("OH", "IN", "TX", "TN", "MI", "US", ""):
-        assert sg.blocked_reason(state, sg.BUYER_MARKETING, "", rules) is None
-        assert sg.blocked_reason(state, sg.LISTING_INQUIRY, "", rules) is None
+        body = with_indiana_lines(BODY.format(first="Sam", street="1 A St")) if state == "IN" else ""      # Indiana also needs its statutory block
+        assert sg.blocked_reason(state, sg.BUYER_MARKETING, body, rules) is None
+        assert sg.blocked_reason(state, sg.LISTING_INQUIRY, body, rules) is None
     assert sg.unreviewed(["OH", "IN", "TX", "TN", "MI", "NC", "NJ", "NY", "US"], rules) == ["IN", "MI", "OH", "TN", "TX"]
 
 
@@ -2548,3 +2557,181 @@ def test_the_real_sent_reader_keeps_each_message_with_its_time_and_recipients(na
     when, addrs, subject = idx.messages[0]
     assert when == datetime(2026, 11, 23, 16, 0, tzinfo=timezone.utc) and addrs == {"sheila@brokerage.example.com", "boss@brokerage.example.com"} and subject == "Re: 5368 W Hanna Ave"
     assert len(na.merge_sent([idx, idx]).messages) == 4
+
+
+# =====================================================================================================================================
+# 2026-11-26 (b): Indiana's statutory disclosure can never be stripped or skipped (IC 32-21-16.5-4)
+# =====================================================================================================================================
+IN_SENTENCE = "This solicitation is not from a licensed real estate professional."
+IN_SOLICITOR = "Solicitor: Maharsh Khatri. Expected purchaser of any house offered to me: Maharsh Khatri."
+AD = "A business solicitation from Maharsh Khatri."
+
+
+def in_deal(na, body=None, **over):
+    base = dict(id="IN1", street="21 Hoosier St", state="IN", to="agent@hoosierbrokers.example.com", subject="21 Hoosier St",
+                body=body if body is not None else with_indiana_lines(BODY.format(first="Sam", street="21 Hoosier St")))
+    base.update(over)
+    return item(na, **base)
+
+
+def in_partner(n=0, body=None, **over):
+    return partner_item(n, state="IN", track="partner", body=body if body is not None else with_indiana_lines(PARTNER_BODY.format(first="B")), **over)
+
+
+@pytest.mark.parametrize("layout", ["own_lines", "sentence_on_the_ad_line", "sentence_then_ad_line_then_solicitor", "everything_on_the_ad_line"])
+def test_clean_footer_never_deletes_the_indiana_sentence_or_the_legal_names(na, layout):
+    head = "Hi Sam,\n\nIs 21 Hoosier St still available?\n\nThanks,\nMaharsh\n\nMaharsh Khatri\n"
+    tail = '25 Hillcrest Ave, Iselin, NJ 08830\nIf you\'d rather not hear from me, reply "no more".'
+    body = {"own_lines": f"{head}{AD}\n{IN_SENTENCE}\n{IN_SOLICITOR}\n{tail}",
+            "sentence_on_the_ad_line": f"{head}{AD} {IN_SENTENCE}\n{IN_SOLICITOR}\n{tail}",          # the layout that lost it on 11/24
+            "sentence_then_ad_line_then_solicitor": f"{head}{IN_SENTENCE}\n{AD}\n{IN_SOLICITOR}\n{tail}",
+            "everything_on_the_ad_line": f"{head}{AD} {IN_SENTENCE} {IN_SOLICITOR}\n{tail}"}[layout]
+    out = na.clean_footer(body)
+    assert IN_SENTENCE in out and "Solicitor: Maharsh Khatri" in out and "Expected purchaser of any house offered to me: Maharsh Khatri." in out
+    assert "A business solicitation from" not in out                                                   # the stock phrase still goes
+    assert 'reply "no more"' in out and "25 Hillcrest Ave" in out                                      # footer address + opt-out stay
+    assert na.clean_footer(out) == out                                                                 # idempotent
+    assert na.sg.disclosure_problem("IN", "buyer_marketing", out) is None
+
+
+def test_clean_footer_still_drops_a_plain_stock_line_and_leaves_other_text_alone(na):
+    body = f"Hi,\n\nQuestion?\n\nThanks,\nM\n\n{AD}\n25 Hillcrest Ave, Iselin, NJ 08830\nreply \"no more\"."
+    assert na.clean_footer(body) == "Hi,\n\nQuestion?\n\nThanks,\nM\n\n25 Hillcrest Ave, Iselin, NJ 08830\nreply \"no more\"."
+    assert na.clean_footer("no ad line here") == "no ad line here"
+
+
+@pytest.mark.parametrize("make", ["deal", "partner"])
+def test_an_indiana_email_without_the_sentence_is_refused_before_smtp(na, make):
+    plain_deal = BODY.format(first="Sam", street="21 Hoosier St")
+    it = in_deal(na, body=plain_deal) if make == "deal" else in_partner(body=PARTNER_BODY.format(first="B"))
+    kind, why = na.refusal(it, ctx_for(na), SAT)
+    assert kind == "permanent" and 'requires the sentence "' + IN_SENTENCE in why
+    st = na.load_state()
+    out = na.send_item(it, st, SAT)                                                                    # the choke point, bypassing refusal() on purpose
+    assert out["action"] == "refused" and IN_SENTENCE in out["why"] and na.sent_mail == [] and na.load_state()["sends"] == []
+
+
+@pytest.mark.parametrize("make", ["deal", "partner"])
+def test_an_indiana_email_with_both_lines_goes(na, make):
+    if make == "deal":
+        it = in_deal(na)
+    else:
+        na.atomic_write_json(na.PARTNER_QUEUE_PATH, {"items": [in_partner()], "skip": [], "hold": []})
+        it = na.load_partner_queue()[0]                                                                # the loader adds street / street_key like production
+    assert na.refusal(it, ctx_for(na), SAT) is None
+    out = na.send_item(it, na.load_state(), SAT)
+    assert out["action"] == "sent"
+    body = na.sent_mail[0].get_content()
+    assert IN_SENTENCE in body and "Solicitor: Maharsh Khatri" in body and body.index(IN_SENTENCE) < body.index("Hillcrest Ave")
+
+
+def test_the_check_runs_on_the_final_body_so_a_footer_edit_can_never_remove_the_line_unnoticed(na, monkeypatch):
+    it = in_deal(na)
+    assert na.refusal(it, ctx_for(na), SAT) is None
+    # a future bug in the footer step that deletes the sentence from the text that is SENT: the queued body still looks fine
+    monkeypatch.setattr(na, "clean_footer", lambda body: body.replace(IN_SENTENCE, ""))
+    out = na.send_item(it, na.load_state(), SAT)
+    assert out["action"] == "refused" and "requires the sentence" in out["why"] and na.sent_mail == []
+    monkeypatch.setattr(na, "clean_footer", lambda body: body.replace("Maharsh Khatri", "M. K."))
+    out = na.send_item(it, na.load_state(), SAT)
+    assert out["action"] == "refused" and "legal name" in out["why"] and na.sent_mail == []             # the legal name gone from the sent text: refused too
+
+
+@pytest.mark.parametrize("bad", [
+    IN_SENTENCE.replace("licensed", "certified"),                                                      # one word off
+    IN_SENTENCE.lower(),                                                                               # exact means exact
+    IN_SENTENCE.rstrip("."),                                                                           # no full stop
+    "This solicitation is from a licensed real estate professional.",
+])
+def test_the_sentence_must_match_exactly(na, bad):
+    body = with_indiana_lines(BODY.format(first="Sam", street="21 Hoosier St")).replace(IN_SENTENCE, bad)
+    assert "requires the sentence" in na.refusal(in_deal(na, body=body), ctx_for(na), SAT)[1]
+
+
+def test_the_legal_name_must_sit_with_the_disclosure_not_only_in_the_signature(na):
+    only_signature = BODY.format(first="Sam", street="21 Hoosier St").replace("Maharsh Khatri, 25 Hillcrest", f"{IN_SENTENCE}\n" + "x" * 450 + "\nMaharsh Khatri, 25 Hillcrest")
+    why = na.refusal(in_deal(na, body=only_signature), ctx_for(na), SAT)[1]
+    assert 'requires the legal name "Maharsh Khatri"' in why
+    assert na.refusal(in_deal(na, body=only_signature.replace("x" * 450, "Solicitor: Maharsh Khatri.")), ctx_for(na), SAT) is None
+    wrong_name = with_indiana_lines(BODY.format(first="Sam", street="21 Hoosier St")).replace(IN_SOLICITOR, "Solicitor: M. K. Expected purchaser: M. K.").replace("Maharsh Khatri, 25", "M, 25")
+    assert 'legal name' in na.refusal(in_deal(na, body=wrong_name), ctx_for(na), SAT)[1]
+
+
+def test_other_states_are_not_asked_for_the_indiana_lines(na):
+    plain = BODY.format(first="Sam", street="21 Hoosier St")
+    for state in ("OH", "TX", "TN", "MI", "NC"):
+        assert na.refusal(in_deal(na, body=plain, state=state), ctx_for(na), SAT + timedelta(hours=2)) is None, state
+
+
+def test_touch_2_in_indiana_carries_the_disclosure_and_in_ohio_does_not(na, monkeypatch):
+    sends = [old_send(na, state="IN")]
+    items = [item(na, id="O1", state="IN", street="329 Earl Rd NW", to="debbie@gmail.com", agent_name="Debbie Agent", subject="329 Earl Rd NW",
+                  body=BODY.format(first="Debbie", street="329 Earl Rd NW"), city="Indianapolis", timezone="America/New_York")]
+    t2_world(na, monkeypatch, sends=sends, items=items)
+    assert na.tick_send(SAT, rng=random.Random(1))["action"] == "sent"
+    body = na.sent_mail[0].get_content()
+    assert body.startswith("Hi Debbie, just floating this back to the top") and IN_SENTENCE in body and IN_SOLICITOR in body
+    assert body.index(IN_SENTENCE) < body.index("Hillcrest Ave") and na.hc.lint(body) == []
+    na.sent_mail.clear()
+    t2_world(na, monkeypatch)                                                                          # Ohio: the bump is exactly as before
+    assert na.tick_send(SAT, rng=random.Random(1))["action"] == "sent" and IN_SENTENCE not in na.sent_mail[0].get_content()
+
+
+def test_ensure_state_disclosure_adds_once_and_only_where_the_law_needs_it(na):
+    plain = BODY.format(first="Sam", street="21 Hoosier St")
+    once = na.ensure_state_disclosure(plain, "IN")
+    assert once.count(IN_SENTENCE) == 1 and once.index(IN_SENTENCE) < once.index("Hillcrest Ave") and na.ensure_state_disclosure(once, "IN") == once
+    assert na.ensure_state_disclosure(plain, "OH") == plain and na.ensure_state_disclosure(plain, "") == plain
+
+
+def test_an_unreadable_rule_file_still_requires_the_indiana_lines(na, tmp_path, monkeypatch):
+    from engine import send_state_gate as sg
+    monkeypatch.setattr(sg, "CONFIG_PATH", tmp_path / "missing.yaml")
+    na._RULES_CACHE = None
+    assert "requires the sentence" in na.refusal(in_deal(na, body=BODY.format(first="Sam", street="21 Hoosier St")), ctx_for(na), SAT)[1]
+    assert na.refusal(in_deal(na), ctx_for(na), SAT) is None
+    garbage = tmp_path / "g.yaml"
+    garbage.write_text("states: [oops\n  :::")
+    monkeypatch.setattr(sg, "CONFIG_PATH", garbage)
+    na._RULES_CACHE = None
+    assert "requires the sentence" in na.state_block({"state": "IN", "track": "partner", "body": "x"})
+
+
+def test_the_disclosure_rule_lives_in_the_config_and_can_be_narrowed_there(na, tmp_path, monkeypatch):
+    import yaml
+    from engine import send_state_gate as sg
+    cfg = yaml.safe_load((ROOT / "config" / "state_profiles.yaml").read_text())["send_gate"]["required_disclosures"]["IN"]
+    assert cfg["sentence"] == IN_SENTENCE and cfg["legal_name"] == "Maharsh Khatri" and set(cfg["kinds"]) == {"buyer_marketing", "listing_inquiry"}
+    narrow = tmp_path / "p.yaml"
+    narrow.write_text("send_gate:\n  required_disclosures:\n    IN: {sentence: \"" + IN_SENTENCE + "\", legal_name: \"Maharsh Khatri\", kinds: [buyer_marketing]}\nstates:\n  IN: {}\n  OH: {}\n")
+    monkeypatch.setattr(sg, "CONFIG_PATH", narrow)
+    na._RULES_CACHE = None
+    plain = BODY.format(first="Sam", street="21 Hoosier St")
+    assert na.refusal(in_deal(na, body=plain), ctx_for(na), SAT) is None                               # narrowed to buyer marketing: an inquiry passes
+    assert "requires the sentence" in na.refusal(in_partner(body=PARTNER_BODY.format(first="B")), ctx_for(na), SAT)[1]
+
+
+def test_the_presend_audit_names_the_missing_disclosure_bucket(na, capsys):
+    na.atomic_write_json(na.QUEUE_PATH, {"items": [in_deal(na, body=BODY.format(first="Sam", street="21 Hoosier St")), in_deal(na, id="IN2", street="22 Hoosier St", to="b@hoosierbrokers.example.com", subject="22 Hoosier St", body=with_indiana_lines(BODY.format(first="Sam", street="22 Hoosier St")))], "skip": [], "use_alternates": []})
+    (na.DROPS / "SEND_WAVE4_AUDITED.md").write_text("", encoding="utf-8")
+    na.atomic_write_json(na.PARTNER_QUEUE_PATH, {"items": [], "skip": [], "hold": []})
+    assert na.main(["--presend-audit"]) == 0
+    out = capsys.readouterr().out
+    assert '"missing_state_disclosure": 1' in out and '"SENDABLE": 1' in out
+
+
+def test_a_hand_only_item_is_never_sent_by_the_sender_even_after_its_hold_is_released(na):
+    """P-IN-15 (a warm thread answered by hand): `hand_only` in the queue is honoured by the sender, not just by the hold list."""
+    it = in_partner(0)
+    it["hand_only"] = "warm by text: answer by hand after the Friday call; never auto-send"
+    kind, why = na.refusal(it, ctx_for(na), SAT)
+    assert kind == "hold" and why.startswith("hand-only")
+    na.atomic_write_json(na.PARTNER_QUEUE_PATH, {"items": [it], "skip": [], "hold": []})                 # nothing held: --release would leave it like this
+    write_deals(na, 0)
+    t = SAT
+    for _ in range(15):
+        assert na.tick_send(t, rng=random.Random(1))["action"] != "sent"
+        t += timedelta(minutes=13)
+    assert na.sent_mail == [] and na.live_count(na.load_partner_queue(), ctx_for(na), SAT) == 0          # and it does not count as supply
+    del it["hand_only"]
+    assert na.refusal(it, ctx_for(na), SAT) is None                                                      # take the flag off and it is an ordinary item again

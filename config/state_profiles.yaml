@@ -81,10 +81,25 @@ deal_floors:
 #   3. UNSET  (a state whose profile has no outreach_cleared line, or a state with no profile at all, e.g. TN / MI): allowed, and listed as
 #             "unreviewed" by `--presend-audit` so the operator sees which states are being mailed without an explicit clearance.
 #   4. "US" or an empty state (national buyers with no home state): not a state, never blocked by state.
-#   If this file cannot be read, the built-in minimum applies (blocked: NJ IL OK SC; not cleared: NC): the gate fails closed.
+#   5. REQUIRED DISCLOSURE (required_disclosures below): an e-mail to a state listed there may go only if its FINAL body (after every
+#      footer / principal-line edit, i.e. the text that reaches SMTP) holds the statutory sentence EXACTLY and the solicitor's legal name
+#      in the disclosure block (within 400 characters after the sentence: a name in the signature alone does not count). Indiana, IC
+#      32-21-16.5-4 (HEA 1068, 2024; the enrolled text was read 2026-11-26): the sentence must be in ALL written solicitations to sell or
+#      buy a single-family home, "legible and in plain sight", with the legal name of the solicitor and, when different, of the expected
+#      purchaser. The statute exempts a person who only inquires whether a home is available without presenting or entering into any
+#      agreement with the owner (sec. 3(5)(A)); the operator chose to require the lines on EVERY automated Indiana e-mail, listing-agent
+#      inquiries included. To narrow it, edit `kinds` here; an offer, LOI or priced reply always needs the lines.
+#   If this file cannot be read, the built-in minimum applies (blocked: NJ IL OK SC; not cleared: NC; Indiana disclosure required): the
+#   gate fails closed.
 send_gate:
   version: 1
   always_blocked_states: [NJ]       # IL / OK / SC come from blocked_regulatory below; NJ is the operator's own rule (no NJ cold sends)
+  required_disclosures:
+    IN:
+      citation: "IC 32-21-16.5-4 (HEA 1068, 2024)"
+      sentence: "This solicitation is not from a licensed real estate professional."
+      legal_name: "Maharsh Khatri"
+      kinds: [buyer_marketing, listing_inquiry]
 
 states:
   NJ:

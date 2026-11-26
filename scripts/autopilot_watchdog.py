@@ -3,7 +3,7 @@
 
 Why it exists: the sender's own watchdog lives INSIDE the daemon, so it cannot warn when the daemon is not running (Nov 24-25: nothing
 sent for ~20 hours and nothing said so). This is a separate launchd job (every 10 minutes) that imports NOTHING from the sender: it only
-reads launchd, the sender's state file (last poll attempt), the battery, the disk and DNS, and e-mails the operator's own inbox.
+reads launchd, the sender's state file (last poll attempt), the battery, the disk and a TLS handshake to Gmail's mail port, and e-mails the operator's own inbox.
 
 Intent: `~/Library/LaunchAgents/com.khatri.wholesale.national.plist` present = the operator wants the sender ON; only the
 `.plist.disabled` name = deliberately OFF, and this script then stays silent and heals nothing (so a planned pause is never "fixed").
@@ -145,11 +145,14 @@ def probe_last_poll(path: Path = SENDER_STATE) -> datetime | None:
         return None
 
 
-def probe_dns(host: str = "imap.gmail.com") -> bool:
+def probe_dns(host: str = "imap.gmail.com", port: int = 993) -> bool:
+    """Can the sender really reach Gmail's mail server? DNS alone is not enough (2026-11-26: DNS fine, HTTPS fine, but every Gmail mail port
+    accepted the connection and dropped it at the TLS handshake, so nothing could be read or sent). A TCP connect + TLS handshake, no login."""
     try:
-        socket.setdefaulttimeout(8)
-        socket.getaddrinfo(host, 993)
-        return True
+        from core import mail
+        with socket.create_connection((host, port), timeout=8) as raw:
+            with mail.ssl_context().wrap_socket(raw, server_hostname=host):
+                return True
     except Exception:                                           # noqa: BLE001
         return False
 
@@ -184,7 +187,8 @@ def decide(p: Probes, now: datetime, st: dict[str, Any]) -> list[Problem]:
         age = "never" if p.last_poll is None else f"{(now - p.last_poll).total_seconds() / 60:.0f} min ago"
         out.append(Problem("daemon-hung", f"the sender is running (pid {p.daemon.pid}) but its last poll attempt was {age}; it is hung or asleep"))
     if st["dns_fail"] >= DNS_FAILS_BEFORE_ALERT:
-        out.append(Problem("network-down", f"DNS has failed for {st['dns_fail']} checks in a row (~{st['dns_fail'] * 10} min): the sender cannot reach Gmail"))
+        out.append(Problem("network-down", f"the sender cannot open a TLS connection to Gmail's mail server (imap.gmail.com:993) for {st['dns_fail']} checks in a row (~{st['dns_fail'] * 10} min): "
+                                                "nothing can be read or sent (a network, firewall or VPN issue; web pages may still load)"))
     pw = p.power
     if pw.source == "battery" and in_poll_window(now):
         out.append(Problem("on-battery", f"the Mac is on battery ({pw.pct}%): caffeinate -s only prevents sleep on AC, and a closed lid sleeps it"))
@@ -235,7 +239,7 @@ def plan_mail(problems: list[Problem], now: datetime, st: dict[str, Any], probes
         poll = "n/a" if probes.last_poll is None else f"{(now - probes.last_poll).total_seconds() / 60:.0f} min ago"
         mails.append((f"[AUTOPILOT-WATCHDOG] OK {today}",
                       f"Sender running (pid {probes.daemon.pid}); last poll attempt {poll}; battery {probes.power.pct}% "
-                      f"({probes.power.source}); disk {probes.disk_gb:.0f} GB free; DNS ok.\n"
+                      f"({probes.power.source}); disk {probes.disk_gb:.0f} GB free; Gmail reachable.\n"
                       "If this e-mail does not arrive by 8:30 AM ET on a weekday, the Mac itself is down or asleep: check it."))
         st["daily_ok"] = today
     return mails
@@ -400,7 +404,7 @@ def status_text(now: datetime, probes: Probes, st: dict[str, Any]) -> dict[str, 
             "launchd": ("running pid %s" % d.pid) if d.running else ("loaded, no process" if d.loaded else "not loaded"),
             "last_poll_attempt": probes.last_poll.astimezone(ET).strftime("%a %H:%M") if probes.last_poll else None,
             "battery": f"{probes.power.pct}% {probes.power.source}{'' if probes.power.charging is None else (', charging' if probes.power.charging else ', not charging')}",
-            "disk_free_gb": round(probes.disk_gb, 1), "dns": "ok" if probes.dns_ok else "FAILING",
+            "disk_free_gb": round(probes.disk_gb, 1), "gmail_mail_port": "ok" if probes.dns_ok else "UNREACHABLE (TLS to imap.gmail.com:993 fails)",
             "problems": [f"{p.key}: {p.text}" for p in problems] or "none"}
 
 

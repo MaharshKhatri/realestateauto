@@ -117,9 +117,13 @@ def state_rules() -> Any:
     return _RULES_CACHE[1]
 
 
-def state_block(item: dict[str, Any]) -> str | None:
-    """Why this item's state forbids an automated e-mail of its kind (listing inquiry vs buyer marketing), or None. Fails closed."""
-    return sg.blocked_reason(item.get("state"), sg.kind_of(item), str(item.get("body") or ""), state_rules())
+def state_block(item: dict[str, Any], body: str | None = None) -> str | None:
+    """Why this item's state forbids an automated e-mail of its kind (listing inquiry vs buyer marketing), or None. Fails closed. The body
+    checked is the FINAL one: `body` when the caller already built it (send_item: after the footer and principal-line edits, exactly what
+    reaches SMTP), else the queued body after clean_footer(). So a state's required disclosure (Indiana's sentence) is checked on the text
+    that is really sent, never on a draft that a later edit could change."""
+    text = body if body is not None else clean_footer(str(item.get("body") or ""))
+    return sg.blocked_reason(item.get("state"), sg.kind_of(item), text, state_rules())
 # earliest ET (hour, minute) for a recipient's state: 8:30 AM local
 CENTRAL = {"TX", "OK", "IL", "MO", "AR", "LA", "MS", "AL", "WI", "MN", "IA", "KS", "NE", "SD", "ND", "TN"}
 MOUNTAIN = {"CO", "NM", "UT", "WY", "MT", "ID", "AZ"}
@@ -877,12 +881,11 @@ def refusal(item: dict[str, Any], ctx: Context, now: datetime) -> tuple[str, str
         return "permanent", "no recipient address"
     if item.get("held"):
         return "hold", "held by the operator (--release to let it go)"
+    if item.get("hand_only"):                                  # a warm thread the operator answers by hand: `--release` never lets the sender send it
+        return "hold", f"hand-only, the operator sends it: {str(item.get('hand_only'))[:80]}"
     partner = item.get("track") == "partner"
-    blocked = state_block(item)
-    if blocked:
-        return "permanent", blocked                            # IL / OK / SC / NJ never; an uncleared state: no buyer marketing
-    if state in NEVER_NJ and not partner:
-        return "permanent", "New Jersey cold sends are off"
+    if state in state_rules().blocked or state in NEVER_NJ:      # a blocked state is named first, whatever else is true of the item
+        return "permanent", state_block(item) or "New Jersey cold sends are off"
     if to in ctx.dnc:
         return "permanent", "on the do-not-contact list"
     if to in ctx.bounced:
@@ -891,6 +894,9 @@ def refusal(item: dict[str, Any], ctx: Context, now: datetime) -> tuple[str, str
         return "permanent", "already written to (address or street found in sent mail)"
     if partner and ctx.company_seen(item):
         return "permanent", "already written to (the same company was e-mailed from some mailbox)"
+    blocked = state_block(item)                                # an uncleared state (no buyer marketing) or a missing statutory disclosure: only for mail that could still go
+    if blocked:
+        return "permanent", blocked
     why = cold_guard.risky_address(to)
     if why:
         return "permanent", why
@@ -1031,7 +1037,7 @@ def live_count(queue: list[dict[str, Any]], ctx: Context, now: datetime) -> int:
     n = 0
     for it in queue:
         key = it.get("id") or it["street_key"]
-        if it.get("held") or attempts.get(key, 0) >= MAX_ATTEMPTS:
+        if it.get("held") or it.get("hand_only") or attempts.get(key, 0) >= MAX_ATTEMPTS:
             continue
         why = refusal(it, cheap, now)
         if why is None or why[0] == "hold":
@@ -1247,13 +1253,13 @@ def send_item(item: dict[str, Any], st: dict[str, Any], now: datetime, rng: rand
     start resolves against Gmail's Sent folder (`resolve_pending`), so an e-mail is never sent twice and never lost."""
     account = account or load_accounts()[0]
     key = item.get("id") or item["street_key"]
-    blocked = state_block(item)                                 # the last line of defence: whatever picked this item, a blocked state never reaches SMTP
-    if blocked:
+    body = with_principal_line(clean_footer(item["body"]), account)
+    blocked = state_block(item, body)                           # the last line of defence, on the FINAL body: a blocked state, or a state whose required
+    if blocked:                                                 # disclosure (Indiana's sentence + legal name) is missing, never reaches SMTP
         st["skipped"][key] = blocked
         save_state(st)
         log(f"REFUSED at the send step {item.get('street')}: {blocked}")
         return {"action": "refused", "street": item.get("street"), "why": blocked, "account": account.id}
-    body = with_principal_line(clean_footer(item["body"]), account)
     msg, mid = build_message(item["to"], item["subject"], body, in_reply_to=item.get("in_reply_to"), **_kw(account))
     rec = {"timestamp": utc_iso(now), "to": item["to"], "subject": item["subject"], "street": item["street"],
            "state": item.get("state"), "item": key, "message_id": mid, "status": "sending",
@@ -1798,8 +1804,31 @@ def poll_spam(st: dict[str, Any], book: dict[str, dict[str, Any]], now: datetime
 
 # -- Touch 2: ONE in-thread bump of a deal e-mail nobody answered ---------------------------------------------------------------------
 def clean_footer(body: str) -> str:
-    """Drop the stock "A business solicitation from <name>." line (it reads as boilerplate); the postal address and the opt-out line stay."""
-    return re.sub(r"\n{3,}", "\n\n", AD_LINE.sub("", body))
+    """Drop the stock "A business solicitation from <name>." line (it reads as boilerplate); the postal address and the opt-out line stay.
+    Statutory text is NEVER dropped with it: when a state's required sentence (Indiana's "This solicitation is not from a licensed real estate
+    professional.") or a "Solicitor:" / "Expected purchaser" line shares that line, only the stock phrase goes and the statutory text stays on its
+    own line (2026-11-26: the old whole-line delete had silently removed Indiana's sentence from three notes that were sent)."""
+    protected = sg.protected_texts(state_rules())
+
+    def keep_statutory(m: re.Match[str]) -> str:
+        line = m.group(0)
+        at = min((line.find(t) for t in protected if t in line), default=-1)
+        if at < 0:
+            return ""                                           # only the stock phrase: gone, as before
+        return line[at:] if line.endswith("\n") else line[at:] + "\n"
+
+    return re.sub(r"\n{3,}", "\n\n", AD_LINE.sub(keep_statutory, body))
+
+
+def ensure_state_disclosure(body: str, state: Any, kind: str = sg.LISTING_INQUIRY) -> str:
+    """For a body the CODE writes (a Touch-2 bump): add the state's disclosure lines above the postal address when its law needs them and they
+    are missing. Queued items are never edited: they are checked, and refused if they lack the lines."""
+    rules = state_rules()
+    if sg.disclosure_problem(state, kind, body, rules) is None:
+        return body
+    lines = body.rstrip("\n").split("\n")
+    at = next((i for i, ln in enumerate(lines) if _FOOTER_ADDRESS.search(ln)), len(lines))
+    return "\n".join(lines[:at] + sg.disclosure_lines(state, rules) + lines[at:])
 
 
 def _nth_weekday(year: int, month: int, weekday: int, n: int) -> date:
@@ -1928,6 +1957,7 @@ def touch2_item(rec: dict[str, Any], qitem: dict[str, Any] | None) -> dict[str, 
     op = hc.operator()
     tail = m.group(1) if m else f"Thanks,\n{op.get('first') or 'Maharsh'}\n\n{op.get('name')}, {op.get('postal')}\nIf you'd rather not hear from me, reply \"no more\"."
     body = clean_footer(TOUCH2_TEXT.format(first=hc.first_name(qitem.get("agent_name")), address=rec.get("street")) + "\n\n" + tail)
+    body = ensure_state_disclosure(body, rec.get("state") or qitem.get("state"), sg.LISTING_INQUIRY)       # Indiana: the statutory sentence + legal names
     return {"id": f"T2-{key}", "track": "deal", "kind": "touch2", "to": rec["to"], "subject": subject, "body": body, "street": rec.get("street"),
             "street_key": key, "state": rec.get("state") or qitem.get("state"), "city": qitem.get("city"), "timezone": qitem.get("timezone"),
             "in_reply_to": rec.get("message_id"), "touch2_of": rec.get("message_id")}
@@ -2531,7 +2561,7 @@ def cmd_presend_audit(args: argparse.Namespace) -> int:
                 elif "role or machine address" in why[1] or "relay / strict-filter" in why[1] or "retired brokerage domain" in why[1]:
                     cat = "role_inbox"
                 elif why[1].startswith("state gate"):
-                    cat = "state_blocked"
+                    cat = "missing_state_disclosure" if "requires the" in why[1] else "state_blocked"
                 elif why[1].startswith(("already written", "that address already bounced", "on the do-not-contact")):
                     cat = "already_sent_or_suppressed"
                 else:

@@ -25,6 +25,20 @@ BUILTIN_BLOCKED = frozenset({"NJ", "IL", "OK", "SC"})            # the minimum w
 BUILTIN_NOT_CLEARED = frozenset({"NC"})
 LISTING_INQUIRY = "listing_inquiry"
 BUYER_MARKETING = "buyer_marketing"
+NAME_WINDOW = 400                                                # the legal name must sit this close after the sentence (the disclosure block)
+
+
+@dataclass(frozen=True)
+class Disclosure:
+    """A statutory sentence one state requires in an automated e-mail, with the legal name that must accompany it."""
+    sentence: str
+    legal_name: str
+    kinds: tuple[str, ...] = (LISTING_INQUIRY, BUYER_MARKETING)
+    citation: str = ""
+
+
+BUILTIN_REQUIRED = {"IN": Disclosure("This solicitation is not from a licensed real estate professional.", "Maharsh Khatri",
+                                     (LISTING_INQUIRY, BUYER_MARKETING), "IC 32-21-16.5-4 (HEA 1068, 2024)")}
 _NOT_A_STATE = {"", "US", "USA", "NATIONAL"}
 _DOLLARS = re.compile(r"\$\s?\d")
 
@@ -36,6 +50,7 @@ class Rules:
     profiled: frozenset[str] = field(default_factory=frozenset)  # states that have a profile at all
     unset: frozenset[str] = field(default_factory=frozenset)     # profiled states with no outreach_cleared line (allowed, "unreviewed")
     source: str = "builtin (config unreadable)"
+    required: dict[str, Disclosure] = field(default_factory=lambda: dict(BUILTIN_REQUIRED))   # state -> the sentence its e-mails must carry
 
 
 def load_rules(path: Path | None = None) -> Rules:
@@ -59,8 +74,14 @@ def load_rules(path: Path | None = None) -> Rules:
                 not_cleared.add(code)
             elif "outreach_cleared" not in prof or prof.get("outreach_cleared") is None:
                 unset.add(code)
+        required = dict(BUILTIN_REQUIRED)                         # the built-in Indiana rule can be tightened by the file, never dropped
+        for code, d in (gate.get("required_disclosures") or {}).items():
+            sentence, name = str(d.get("sentence") or "").strip(), str(d.get("legal_name") or "").strip()
+            if sentence and name:
+                kinds = tuple(k for k in (d.get("kinds") or (LISTING_INQUIRY, BUYER_MARKETING)) if k in (LISTING_INQUIRY, BUYER_MARKETING))
+                required[str(code).upper()] = Disclosure(sentence, name, kinds or (LISTING_INQUIRY, BUYER_MARKETING), str(d.get("citation") or ""))
         return Rules(frozenset(blocked) | BUILTIN_BLOCKED, frozenset(not_cleared) | BUILTIN_NOT_CLEARED,
-                     frozenset(str(c).upper() for c in states), frozenset(unset - blocked), "config/state_profiles.yaml")
+                     frozenset(str(c).upper() for c in states), frozenset(unset - blocked), "config/state_profiles.yaml", required)
     except Exception:                                            # noqa: BLE001 - an unreadable rule file must never open the gate
         return Rules()
 
@@ -72,6 +93,38 @@ def kind_of(item: dict[str, Any]) -> str:
 
 def norm_state(state: Any) -> str:
     return str(state or "").strip().upper()
+
+
+def disclosure_problem(state: Any, kind: str, body: str, rules: Rules | None = None) -> str | None:
+    """None when the state needs no disclosure for this kind, or `body` carries it; else what is missing. The check is on the text that will
+    reach SMTP: the sentence EXACTLY, and the legal name within NAME_WINDOW characters after it (a name in the signature alone is not enough)."""
+    rules = rules or load_rules()
+    st = norm_state(state)
+    rule = rules.required.get(st)
+    if rule is None or kind not in rule.kinds:
+        return None
+    text = body or ""
+    at = text.find(rule.sentence)
+    if at < 0:
+        return f'state gate: {st} requires the sentence "{rule.sentence}" in this e-mail ({rule.citation or "state law"}); it is missing'
+    if rule.legal_name not in text[at:at + len(rule.sentence) + NAME_WINDOW]:
+        return f'state gate: {st} requires the legal name "{rule.legal_name}" with the disclosure ({rule.citation or "state law"}); it is missing'
+    return None
+
+
+def protected_texts(rules: Rules | None = None) -> list[str]:
+    """Statutory text no footer cleaner may ever delete: each required sentence and the solicitor / expected-purchaser lines."""
+    rules = rules or load_rules()
+    return [d.sentence for d in rules.required.values()] + ["Solicitor:", "Expected purchaser"]
+
+
+def disclosure_lines(state: Any, rules: Rules | None = None) -> list[str]:
+    """The two lines to put above the postal address for a state that requires the sentence (empty for any other state)."""
+    rules = rules or load_rules()
+    rule = rules.required.get(norm_state(state))
+    if rule is None:
+        return []
+    return [rule.sentence, f"Solicitor: {rule.legal_name}. Expected purchaser of any house offered to me: {rule.legal_name}."]
 
 
 def blocked_reason(state: Any, kind: str, body: str = "", rules: Rules | None = None) -> str | None:
@@ -87,7 +140,7 @@ def blocked_reason(state: Any, kind: str, body: str = "", rules: Rules | None = 
             return f"state gate: {st} is not cleared for outreach (outreach_cleared: false): no buyer-side marketing"
         if _DOLLARS.search(body or ""):
             return f"state gate: {st} is not cleared for outreach: only a price-free listing inquiry may go, and this body carries a dollar amount"
-    return None
+    return disclosure_problem(st, kind, body, rules)
 
 
 def unreviewed(states: Any, rules: Rules | None = None) -> list[str]:
