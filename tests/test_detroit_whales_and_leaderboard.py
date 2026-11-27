@@ -98,6 +98,19 @@ def test_family_matches_by_name_and_by_mailing_street_and_labels_the_basis(mods)
     assert rows["1"].basis == "NAME" and rows["2"].basis == "NAME" and rows["3"].basis == "BOTH" and rows["4"].basis == "MAIL"
 
 
+def test_via_umberto_matches_the_company_never_an_individual_named_humberto_or_umberto(mods):
+    wh, _ = mods
+    fam = fam_of(wh, "UMBERTO")
+    company = [parcel("1", taxpayer_1="VIA UMBERTO I LLC", taxpayer_address="9 Elsewhere"), parcel("2", taxpayer_1="VIA UMBERTO 1, LLC", taxpayer_address="9 Elsewhere")]
+    people = [parcel("3", taxpayer_1="HUMBERTO, SAMPLE", taxpayer_address="9 Elsewhere"), parcel("4", taxpayer_1="SAMPLE UMBERTO", taxpayer_address="9 Elsewhere"),
+              parcel("5", taxpayer_1="UMBERTO PEREZ SAMPLE", taxpayer_address="9 Elsewhere")]
+    fx = FakeFetcher(company + people)
+    got = {r.parcel_id for r in wh.fetch_family(fx, fam)}
+    assert got == {"1", "2"}
+    assert "LIKE '%VIA UMBERTO%'" in wh.where_for(fam) and "LIKE '%UMBERTO%'" not in wh.where_for(fam)
+    assert wh.classify_basis(fam, people[0]) == "" and wh.classify_basis(fam, company[0]) in ("NAME", "BOTH")
+
+
 def test_mailing_only_owner_prints_redacted_when_not_an_entity(mods):
     wh, _ = mods
     assert wh.redact("QUINN Q SAMPLE", "") == "[individual]"

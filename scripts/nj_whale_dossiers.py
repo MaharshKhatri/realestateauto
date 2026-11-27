@@ -63,8 +63,9 @@ FAMILIES: tuple[Family, ...] = (
     Family("VFMT", "VFMT Realty Investment Group LLC", ("VFMT", "VFTM", "VMFT"), (), ("VFMT Realty Investment Group LLC", "VFMT Realty Investments Group LLC"),
            "Woodbridge Twp / Colonia", ("07067", "07095"), "15 blighted parcels, $38,030 unpaid + '109 Detroit buys' (operator's figures)",
            name_regex=r"VFMT|VFTM|VMFT"),
-    Family("UMBERTO", "Via Umberto I LLC", ("UMBERTO",), (), ("Via Umberto I LLC",), "Woodbridge Twp / Colonia", ("07067",),
-           "8 blighted parcels, $17,422 unpaid + '20 cash buys' (operator's figures)"),
+    Family("UMBERTO", "Via Umberto I LLC", ("VIA UMBERTO",), (), ("Via Umberto I LLC",), "Woodbridge Twp / Colonia", ("07067",),
+           "8 blighted parcels, $17,422 unpaid + '20 cash buys' (operator's figures)",
+           name_regex=r"\bVIA\s+UMBERTO\b"),            # never a bare UMBERTO: "HUMBERTO" / "UMBERTO" are first names of unrelated individual owners
     Family("RUPA", "Rupa Investments LLC", ("RUPA INVEST",), (), ("Rupa Investments LLC",), "Manalapan", ("07726",),
            "8 blighted parcels, $28,808 unpaid (operator's figures)", name_regex=r"\bRUPA\s+INVEST"),
     Family("NEWMILFORD", "Bonjour LLC / Brazi Realty LLC / Venice Realty LLC", ("BONJOUR", "BRAZI REALTY", "VENICE REALTY"), (),

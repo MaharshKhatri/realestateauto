@@ -24,18 +24,18 @@ from typing import Any
 STATES = ("NJ", "PA", "NY")
 # 2026-11-19 national fast-close engine (engine/state_rules.py, config/state_profiles.yaml): five more sellable states
 # and three blocked ones (IL, OK, SC: anti-wholesaling). `STATES` stays the original tri-state set.
-NEW_STATES = ("FL", "TX", "GA", "OH", "IN", "NC")
+NEW_STATES = ("FL", "TX", "GA", "OH", "IN", "NC", "WI", "MS")      # WI, MS added 2026-11-27 (send gate: WI allowed / MS inquiry-only, attorney pending)
 BLOCKED_STATES = ("IL", "OK", "SC")
 ALL_STATES = STATES + NEW_STATES + BLOCKED_STATES
 NAMES = {"NJ": "New Jersey", "PA": "Pennsylvania", "NY": "New York", "FL": "Florida", "TX": "Texas", "GA": "Georgia",
-         "OH": "Ohio", "IN": "Indiana", "NC": "North Carolina", "IL": "Illinois", "OK": "Oklahoma", "SC": "South Carolina"}
+         "OH": "Ohio", "IN": "Indiana", "NC": "North Carolina", "WI": "Wisconsin", "MS": "Mississippi", "IL": "Illinois", "OK": "Oklahoma", "SC": "South Carolina"}
 # USPS 3-digit ZIP prefixes (inclusive ranges). 733 is the IRS Austin center (TX, inside the Oklahoma block); 885 is
 # El Paso (TX); 340 is the Armed Forces Americas block (not Florida). Source: USPS ZIP prefix assignments.
 _ZIP_RANGES: tuple[tuple[int, int, str], ...] = (
     (70, 89, "NJ"), (100, 149, "NY"), (150, 196, "PA"),
     (270, 289, "NC"), (290, 299, "SC"), (300, 319, "GA"), (398, 399, "GA"),
     (320, 339, "FL"), (341, 342, "FL"), (344, 344, "FL"), (346, 347, "FL"), (349, 349, "FL"),
-    (430, 459, "OH"), (460, 479, "IN"), (600, 629, "IL"),
+    (430, 459, "OH"), (460, 479, "IN"), (530, 549, "WI"), (386, 397, "MS"), (600, 629, "IL"),
     (730, 732, "OK"), (734, 749, "OK"), (733, 733, "TX"), (750, 799, "TX"), (885, 885, "TX"),
 )
 

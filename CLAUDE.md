@@ -2565,6 +2565,20 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   - **First pass is bounded**: the engine's baseline is 12 hours back, and a reply the operator (or another session) already answered in that mailbox is never queued.
   - **Wiring**: `national_autopilot.tick_auto_negotiator` starts `mail_hub.py --auto-run` as a detached process every 3 minutes, 8 AM-9 PM ET (tests set `AUTO_NEG_ENABLED = False`);
     a lock keeps passes from overlapping and a crash never stops the sender. Control file `auto_negotiator_control.json` ({"enabled", "mode"}).
+- **Sunday-eve build, 2026-11-27 PM** (`tests/test_autonomous_brain.py` 16, `test_milwaukee_distress_engine.py` 82, `test_indy_distress_engine.py` 45):
+  - **`scripts/autonomous_brain.py`**: five scheduled `claude -p` jobs (nightly-scout, morning-underwrite, inbox-strategist, nightly-dream, weekly-ceo-audit) that can only READ: `dontAsk` + `--permission-prompts none`,
+    allow-list of Read / Glob / Grep (+ web for the scout only) and exact read-only commands; Write / Edit and every send / reply / release / queue command are denied, and a test fails if an allowed pattern could match one.
+    The script writes `data/brain/<job>_latest.md` and the memory (size cap, backup, refused if it holds an e-mail or phone), e-mails digests to the operator's own inbox, and enforces a monthly cap (default $35) from a
+    ledger. Worst case at the per-run caps is about $101 a month, so the cap, not the caps, is the real limit. **Not signed in on this Mac** (`claude auth status`: loggedIn false, no API key): the launchd file
+    `com.khatri.wholesale.brain.plist.disabled` is installed, NOT loaded; enable only after `claude auth login`. The claim that a Max plan includes API credits for `claude -p` was not verifiable here.
+  - **WI and MS**: send gate WI = allowed but `outreach_cleared: false` (so price-free listing inquiries only), MS = inquiry_only; `core/states.py` knows both (ZIP 530-549 / 386-397). Wis. Stat. 710.13 text read: it IS a wholesaler
+    statute (written wholesaler notice before the purchase agreement, seller / assignee rescission, no waiver); chapter 452 still licenses brokering. Mississippi: no wholesaling statute found, 73-35-3 text not read.
+  - **Milwaukee / Indianapolis open-data engines** (`scripts/milwaukee_distress_engine.py`, `scripts/indy_distress_engine.py`, read-only): Milwaukee's robots.txt disallows the CKAN datastore API, so it uses the allowed file downloads (MPROP,
+    vacant-building registry, delinquent tax workbook, absentee list); its MPROP delinquency / raze fields are placeholders. Indianapolis: ArcGIS layers 10 / 16 / 27 plus tax-sale and 311; no sale date, price or year built exists there.
+    The sniper now also targets 8 Milwaukee and 9 Indianapolis ZIPs.
+  - **Throughput**: there is no global 25-a-day cap in `tick_send` (its total is the SUM of per-mailbox caps; `DAILY_CAP` is only the primary's base cap), so it was not raised. The limits are the per-mailbox caps
+    (pool1 / pool3 10, pool2 / pool4 / primary fragile 2-3) and the warm-up ramp (pools go to 15 on day 7).
+  - `nj_whale_dossiers`: Via Umberto now matches `VIA UMBERTO` only (individuals named Humberto / Umberto were counted): corrected VFMT + Via Umberto cluster 164 parcels, 76 blighted, $97,597 unpaid.
 - **Tests never touch Gmail**: tests/conftest.py points IMAP at a closed local port (WHOLESALING_IMAP_HOST / _PORT),
   and tests/test_gmail_autopilot.py serves messages from a fake IMAP connection and records sends on a fake SMTP.
 

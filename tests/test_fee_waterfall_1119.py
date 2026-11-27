@@ -189,7 +189,7 @@ def test_the_offer_path_refuses_a_cash_buyer_only_lead(db):
 
 # -- (4) North Carolina --------------------------------------------------------------------------------------------
 def test_nc_is_a_supported_attorney_closing_state_with_the_matrix_rules():
-    assert sr.supported_states() == ["NJ", "NY", "PA", "FL", "TX", "GA", "OH", "IN", "NC"]
+    assert sr.supported_states() == ["NJ", "NY", "PA", "FL", "TX", "GA", "OH", "IN", "NC", "WI", "MS"]
     assert sr.blocked_states() == ["IL", "OK", "SC"]                          # still blocked
     p = sr.profile("NC")
     assert (p.code, p.name, p.attorney_review, p.review_days) == ("NC", "North Carolina", False, 0)
@@ -208,7 +208,7 @@ def test_nc_is_a_supported_attorney_closing_state_with_the_matrix_rules():
 def test_outreach_cleared_is_true_only_for_nj_and_ny_and_market_contract_only_only_for_nc():
     cleared = {c: sr.profile(c).outreach_cleared for c in sr.supported_states()}
     assert cleared == {"NJ": True, "NY": True, "PA": False, "FL": False, "TX": False, "GA": False, "OH": False, "IN": False,
-                       "NC": False}
+                       "NC": False, "WI": False, "MS": False}
     assert {c for c in sr.supported_states() if sr.profile(c).market_contract_only} == {"NC"}
     assert not any(sr.profile(c).outreach_cleared for c in sr.blocked_states())
 

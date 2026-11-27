@@ -1,4 +1,4 @@
-# Back-on-Market (BOM) and big-price-drop sniper (scripts/bom_price_drop_sniper.py). Refocused 2026-11-26 on Detroit / Wayne County, Metro Detroit and Ohio:
+# Back-on-Market (BOM) and big-price-drop sniper (scripts/bom_price_drop_sniper.py). Refocused 2026-11-26 on Detroit / Wayne County, Metro Detroit and Ohio; Milwaukee WI and Indianapolis IN added 2026-11-27:
 # Florida and Kansas targets were REMOVED (the state gate now requires explicit attorney clearance for any FL / KS e-mail and refuses buyer marketing there).
 # Every morning it pulls the active listings of the places below, remembers each listing's price and status from day to day, and flags the two moments an
 # agent is most willing to talk: a house that just fell out of contract and came back (BOM), and a house whose price just came down 10% or more.
@@ -56,4 +56,23 @@ targets:                      # a ZIP per target (location is exactly what the s
   - {label: "Columbus 43219", location: "43219", state: OH, zips: ["43219"], ask_min: 40000, ask_max: 300000}
   - {label: "Columbus 43224", location: "43224", state: OH, zips: ["43224"], ask_min: 40000, ask_max: 300000}
   - {label: "Cincinnati 45227", location: "45227", state: OH, zips: ["45227"], ask_min: 40000, ask_max: 300000}
+  # Milwaukee, Wisconsin (added 2026-11-27: Wis. Stat. 710.13 wholesaler notice applies to any offer; the price-free opener is a plain availability question)
+  - {label: "Milwaukee 53206", location: "53206", state: WI, zips: ["53206"], ask_min: 30000, ask_max: 250000}
+  - {label: "Milwaukee 53208", location: "53208", state: WI, zips: ["53208"], ask_min: 30000, ask_max: 250000}
+  - {label: "Milwaukee 53209", location: "53209", state: WI, zips: ["53209"], ask_min: 30000, ask_max: 250000}
+  - {label: "Milwaukee 53210", location: "53210", state: WI, zips: ["53210"], ask_min: 30000, ask_max: 250000}
+  - {label: "Milwaukee 53212", location: "53212", state: WI, zips: ["53212"], ask_min: 30000, ask_max: 250000}
+  - {label: "Milwaukee 53215", location: "53215", state: WI, zips: ["53215"], ask_min: 30000, ask_max: 250000}
+  - {label: "Milwaukee 53216", location: "53216", state: WI, zips: ["53216"], ask_min: 30000, ask_max: 250000}
+  - {label: "Milwaukee 53218", location: "53218", state: WI, zips: ["53218"], ask_min: 30000, ask_max: 250000}
+  # Indianapolis, Indiana (added 2026-11-27: every opener carries IC 32-21-16.5-4's sentence and the legal name, enforced by the send-time gate)
+  - {label: "Indianapolis 46201", location: "46201", state: IN, zips: ["46201"], ask_min: 40000, ask_max: 250000}
+  - {label: "Indianapolis 46203", location: "46203", state: IN, zips: ["46203"], ask_min: 40000, ask_max: 250000}
+  - {label: "Indianapolis 46205", location: "46205", state: IN, zips: ["46205"], ask_min: 40000, ask_max: 250000}
+  - {label: "Indianapolis 46208", location: "46208", state: IN, zips: ["46208"], ask_min: 40000, ask_max: 250000}
+  - {label: "Indianapolis 46218", location: "46218", state: IN, zips: ["46218"], ask_min: 40000, ask_max: 250000}
+  - {label: "Indianapolis 46219", location: "46219", state: IN, zips: ["46219"], ask_min: 40000, ask_max: 250000}
+  - {label: "Indianapolis 46221", location: "46221", state: IN, zips: ["46221"], ask_min: 40000, ask_max: 250000}
+  - {label: "Indianapolis 46222", location: "46222", state: IN, zips: ["46222"], ask_min: 40000, ask_max: 250000}
+  - {label: "Indianapolis 46226", location: "46226", state: IN, zips: ["46226"], ask_min: 40000, ask_max: 250000}
   # Removed 2026-11-26 (the gate refuses them without attorney clearance): Jacksonville FL 32206 32208 32209 32210 32211 32218 32254; Kansas City KS / Wichita 66101-66106 67211 67213 67216

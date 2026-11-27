@@ -54,3 +54,8 @@ data/attachments/
 # Owner / ticket research output (names, mailing addresses) and the sniper seen-list: never tracked
 data/detroit/
 data/sniper/
+
+# city open-data research output (owner names, mailing addresses) and the brain's memory: never tracked
+data/milwaukee/
+data/indy/
+data/brain/

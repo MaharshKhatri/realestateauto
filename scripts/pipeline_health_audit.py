@@ -16,7 +16,7 @@ Checks (id, letter):
   can_contact (b)    every outbound send entrypoint reaches `contact_guard.can_contact` (or is mapped, with a reason)
   seller_leak (c)    no seller contract price or fee in any buyer-facing copy (teaser, memos, launchpad texts)
   attendance (d)     no "I will walk / meet / visit it" wording in any template the desk renders
-  states (e)         IL / OK / SC refused everywhere; the supported states are exactly NJ NY PA FL TX GA OH IN
+  states (e)         IL / OK / SC refused everywhere; the supported states are exactly NJ NY PA FL TX GA OH IN (NC WI MS)
   jv_pdf (f)         the JV buyout PDF prints the exact fee, contract price and all-in for each partner
   public_docs (g)    no fee ladder / maximum-offer figure in tracked docs, config, CLAUDE.md; private folders ignored
   sender_pool (h)    with one mailbox configured the sender pool is a no-op
@@ -928,7 +928,7 @@ def check_attendance(w: World, real: "RealDeals | None" = None) -> tuple[str, st
 # (e) blocked / unverified states
 # =====================================================================================================================
 BLOCKED = ("IL", "OK", "SC")
-SUPPORTED = ["NJ", "NY", "PA", "FL", "TX", "GA", "OH", "IN", "NC"]
+SUPPORTED = ["NJ", "NY", "PA", "FL", "TX", "GA", "OH", "IN", "NC", "WI", "MS"]
 
 
 def check_states(w: World) -> tuple[str, str]:

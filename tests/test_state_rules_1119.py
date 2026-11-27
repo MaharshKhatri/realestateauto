@@ -39,7 +39,7 @@ EXPECT = {      # code: (close min, close max, attorney review, review days, res
 
 
 def test_supported_and_blocked_lists_in_order():
-    assert sr.supported_states() == ["NJ", "NY", "PA", "FL", "TX", "GA", "OH", "IN", "NC"]
+    assert sr.supported_states() == ["NJ", "NY", "PA", "FL", "TX", "GA", "OH", "IN", "NC", "WI", "MS"]
     assert sr.blocked_states() == ["IL", "OK", "SC"]
 
 

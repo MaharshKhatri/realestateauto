@@ -288,6 +288,23 @@ send_gate:
       basis: "Active Arkansas Real Estate Commission enforcement against wholesalers. Operator's late-2026 statutory matrix (2026-11-27 directive); not independently verified in this repo."
       sources:
         - "Operator statutory matrix, 2026-11-27 directive"
+    WI:
+      status: allowed
+      reviewed: 2026-11-27
+      attorney: pending
+      basis: "Wis. Stat. 710.13 (2023 Act 208, 2025 Act 60), text read 2026-11-27: a real property wholesaler (a buyer who intends to assign a 1-4 unit residential purchase agreement for consideration) must give the seller WRITTEN notice that the buyer is a wholesaler no later than entering the purchase agreement, and the assignee written notice that it holds an equitable interest only; a late notice lets the seller rescind any time before closing and keep the deposit, and the rights cannot be waived. This is a disclosure-and-rescission regime, NOT 'no statute': Chapter 452 still licenses brokering (negotiating or marketing for others for pay). These e-mails name no house to a buyer and make no offer; the 710.13 notice belongs in every WI offer / LOI (config/state_profiles.yaml states.WI.loi_disclosure). Operator's 2026-11-27 directive; attorney review pending."
+      sources:
+        - "https://docs.legis.wisconsin.gov/statutes/statutes/710/13"
+        - "https://docs.legis.wisconsin.gov/2023/related/acts/208"
+    MS:
+      status: inquiry_only
+      reviewed: 2026-11-27
+      attorney: pending
+      basis: "Mississippi: no wholesaling-specific statute was found (secondary source realestateskills.com; Miss. Code 73-35-3 broker definition and the MREC License Law pages exist but their text was NOT read here), so licensing turns on whether the activity is acting for others for compensation. No state transfer tax. Only price-free listing inquiries may go automatically until an attorney has read 73-35-3; no buyer-side marketing. Operator's 2026-11-27 directive asked for MS to be 'formally supported': it is, as inquiry-only, not fully allowed."
+      sources:
+        - "https://www.mrec.ms.gov/license-law/mrec_license_law_march_14_2023"
+        - "https://www.realestateskills.com/blog/wholesaling-real-estate-legal-mississippi"
+      no_property_marketing: true
     # --- new states go above this line (python scripts/state_gate.py --add XX --status ... --basis ... --source ...) ---
 
 states:
@@ -571,3 +588,53 @@ states:
     sources:
       - https://www.llr.sc.gov/re/News/Wholesaling-Assignment-of-Contracts-Guidance.pdf
       - https://llr.sc.gov/re/News/2024-PracticeActChanges.pdf
+
+  WI:
+    name: Wisconsin
+    close_days: [14, 30]
+    attorney_review: false
+    review_days: 0
+    resale_cost_pct: 0.058            # 5% commission + 0.5% seller closing + 0.30% state transfer fee ($3 per $1,000, Wis. Stat. 77.22; seller pays)
+    contract_type: "Wisconsin residential offer to purchase (WB-11 style) with the Wis. Stat. 710.13 wholesaler notice; title-company closing"
+    assignable: true                  # only with the written 710.13(2) notices
+    double_close_default: false
+    blocked_regulatory: false
+    outreach_cleared: false           # send-time gate: allowed, attorney pending; no automatic offer / LOI
+    live: false
+    hold_months: 6
+    loi_disclosure: "Wisconsin notice (Wis. Stat. 710.13(2)(a)): Buyer is a real property wholesaler: Buyer intends to assign its rights as buyer under this purchase agreement to a third party for consideration."
+    loi_disclosure_verify: true       # the statute requires written notice but prescribes no wording: a Wisconsin attorney supplies the form before any offer document is generated
+    compliance_notes:
+      - "Wis. Stat. 710.13 (text read 2026-11-27): written notice to the seller that the buyer is a real property wholesaler no later than entering the purchase agreement; written notice to the assignee that the assignor holds an equitable interest only; seller / assignee may rescind any time before closing if the notice is late; waiver prohibited."
+      - "Chapter 452 licenses brokers and salespersons: marketing or negotiating for others for pay can be brokering. Marketing the CONTRACT (not the property) after signing is the conservative line."
+      - "Seller pays the state transfer fee of $3 per $1,000 (0.30%)."
+    verify:
+      - "The operator's note says 'NO license / cap / wait'. The disclosure-and-rescission duty in 710.13 is real and the licensing line in chapter 452 is not settled by it: a Wisconsin attorney should confirm before any offer goes out."
+    sources:
+      - https://docs.legis.wisconsin.gov/statutes/statutes/710/13
+      - https://docs.legis.wisconsin.gov/2023/related/acts/208
+      - https://docs.legis.wisconsin.gov/statutes/statutes/452
+
+  MS:
+    name: Mississippi
+    close_days: [14, 30]
+    attorney_review: false
+    review_days: 0
+    resale_cost_pct: 0.055            # 5% commission + 0.5% seller closing; Mississippi levies no state transfer tax
+    contract_type: "Mississippi residential purchase contract; title-company or attorney closing"
+    assignable: true
+    double_close_default: false
+    blocked_regulatory: false
+    outreach_cleared: false
+    live: false
+    hold_months: 6
+    loi_disclosure: ""
+    loi_disclosure_verify: true       # nothing about a required disclosure could be confirmed: no offer / LOI is generated until a Mississippi attorney has read Miss. Code 73-35-3
+    compliance_notes:
+      - "No wholesaling-specific statute found; whether wholesaling needs a license depends on the broker definition in Miss. Code 73-35-3 (text not read here)."
+      - "Send-time gate: inquiry_only. Price-free listing inquiries only; no buyer-side marketing."
+    verify:
+      - "Read Miss. Code 73-35-3 and the MREC License Law (2026 revision, 2026-07-01) before moving the gate entry from inquiry_only to allowed."
+    sources:
+      - https://www.mrec.ms.gov/license-law/mrec_license_law_march_14_2023
+      - https://www.realestateskills.com/blog/wholesaling-real-estate-legal-mississippi

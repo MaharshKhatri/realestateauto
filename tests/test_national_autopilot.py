@@ -3980,11 +3980,13 @@ def test_the_sniper_refuses_florida_and_kansas_targets_unless_the_operator_marke
     assert "blocked state" in ls.target_blocked("NJ") and "blocked state" in ls.target_blocked("MO", True)             # a clearance never opens a hard-blocked state
 
 
-def test_the_shipped_sniper_config_is_detroit_metro_detroit_and_ohio_only():
+def test_the_shipped_sniper_config_is_detroit_metro_detroit_ohio_milwaukee_and_indianapolis_only():
     cfg = lsn().load_config()
     states = {t["state"] for t in cfg["targets"]}
     zips = {z for t in cfg["targets"] for z in t["zips"]}
-    assert states == {"MI", "OH"}
+    assert states == {"MI", "OH", "WI", "IN"}
+    assert {"53206", "53208", "53209", "53210", "53212", "53215", "53216", "53218"} <= zips and {"46201", "46203", "46205", "46208", "46218", "46219", "46221", "46222", "46226"} <= zips
+    assert all(z.startswith("53") for t in cfg["targets"] if t["state"] == "WI" for z in t["zips"]) and all(z.startswith("46") for t in cfg["targets"] if t["state"] == "IN" for z in t["zips"])
     assert {"48219", "48228", "48227", "48224", "48234", "48235", "48238", "48221", "48223", "48212", "48204", "48205"} <= zips          # the 12 Detroit ZIPs
     assert {"48340", "48341", "48342", "48125", "48127", "48239", "48240", "48225", "48021", "48089", "48091", "48141"} <= zips          # the metro suburbs
     assert {"43205", "43206", "43219", "43224", "45227"} <= zips                                                                         # Ohio
