@@ -12,6 +12,17 @@ Access rules (CLAUDE.md "Data-source access rules"): the services live on servic
 `Crawl-delay: 60` for its own pages and is never requested here); every request goes through `core.http.PoliteSession` (per-host interval,
 retries, disk cache) with a generic User-Agent; a host that refuses (403 / 429 after retries) stops the run; nothing is worked around.
 
+Filters added 2026-11-27: RealToken / RealT entities are excluded outright (an operator-reported court-supervised proceeding over hundreds of their parcels:
+nothing closes in December; unverified by this code, so it is a config list, `EXCLUDED_OWNERS`); an EMERGENCY demolition is tagged `LOT_VALUE_ONLY` and kept out of
+the ranked rehab list (the City is tearing the structure down on its own schedule and a seller cannot defer it: only the lot has value); every parcel whose taxpayer
+mailing state is NJ is printed in its own `NJ_TO_DETROIT` table (the operator is in New Jersey: those owners can be reached by letter or phone from here).
+
+LIENS (statute text read on legislature.mi.gov, current through PA 114 of 2026): MCL 117.4r lets a city obtain a lien on the parcel for an unpaid blight fine (30+ days past
+due) by RECORDING the final order with the county register of deeds; it is effective on recording and expires 10 years after recording unless an action to enforce it is
+started; it is not automatic, and a principal-residence-exempt parcel can't be foreclosed for blight fines alone. MCL 141.121(3) lets water / sewer charges delinquent 6+
+months be certified to the tax roll as a lien (a tenant-notice exception exists); whether DWSD uses it on a given parcel is a title question. NEITHER shows in this data:
+order a title search, and every contract must require the seller to pay off recorded liens at closing.
+
 Output hygiene: this repository is public. Individuals' names are never printed or stored in tracked files; the printed table shows LLC /
 corporation names (a free Michigan LARA lookup resolves them) and parcel ids, and the git-ignored CSV in data/detroit/ keeps the full owner
 and mailing address for the operator's own use. First contact with an individual owner is a letter (FRFPA / Michigan rules; the sender never
@@ -50,6 +61,14 @@ OUT_DIR = ROOT / "data" / "detroit"
 TARGET_ZIPS = ("48219", "48228", "48227", "48224", "48234", "48235", "48238", "48221", "48223", "48212", "48204", "48205")
 LIQUID_ZIPS = frozenset({"48219", "48228", "48227", "48224", "48235", "48221", "48223", "48234", "48238"})
 DEFAULT_DISPOSITIONS = ("Responsible by Default", "Responsible - Compl/Adj by Default")
+
+# Owners nothing can be closed with in December. Operator-reported, NOT verified by this code: RealToken / RealT entities are the subject of a Wayne County Circuit Court
+# proceeding with a court-appointed special fiduciary over roughly 700 homes and hundreds of lis pendens. Remove an entry only after an attorney says it is closable.
+EXCLUDED_OWNERS = (("RealToken / RealT (court-supervised proceeding, operator-reported)", re.compile(r"\bREAL\s*TOKEN\b|\bREALTOKEN\b|\bREAL\s?T\b|\bREALT\b")),)
+LIEN_NOTE = ("LIENS: a blight fine becomes a lien only when the City RECORDS the order (MCL 117.4r: after 30+ days unpaid; effective on recording; expires 10 years after "
+             "recording unless enforced; a principal-residence-exempt parcel can't be foreclosed for blight fines alone). Water / sewer charges 6+ months late MAY be certified to the "
+             "tax roll as a lien (MCL 141.121(3)). Neither shows in this data: order a title search, and every contract must require the SELLER to pay recorded liens off at closing.")
+_GROUP_DATE = re.compile(r"(\d{1,2})\.(\d{1,2})\.(\d{4})")
 
 POINTS = {"pipeline": 30, "absentee": 25, "tickets": 20, "zip": 15, "llc": 10}
 MIN_TICKETS = 3
@@ -91,6 +110,26 @@ def owner_kind(name1: str | None, name2: str | None = None) -> str:
     return "INDIVIDUAL"
 
 
+def excluded_owner(name1: str | None, name2: str | None = None) -> str | None:
+    """The reason this owner is off the list (a proceeding nothing can close through), or None."""
+    text = f"{name1 or ''} {name2 or ''}".upper().replace(",", " ").replace(".", " ")
+    for reason, pat in EXCLUDED_OWNERS:
+        if pat.search(text):
+            return reason
+    return None
+
+
+def group_date(group: str | None) -> str:
+    """The date in a contract-group name ("Emergency 10.15.2026 A" -> 2026-10-15), "" when it has none."""
+    m = _GROUP_DATE.search(str(group or ""))
+    if not m:
+        return ""
+    try:
+        return date(int(m.group(3)), int(m.group(1)), int(m.group(2))).isoformat()
+    except ValueError:
+        return ""
+
+
 def norm_street(text: str | None) -> str:
     words = re.sub(r"[^A-Z0-9 ]", " ", (text or "").upper()).split()
     return " ".join(_STREET_SUFFIX.get(w, w) for w in words)
@@ -130,6 +169,11 @@ class Target:
     mailing_kind: str = "UNKNOWN"
     mailing_label: str = ""
     mailing_address: str = ""
+    mailing_city: str = ""
+    mailing_state: str = ""
+    mailing_zip: str = ""
+    demo_group: str = ""
+    track: str = "REHAB_OR_RESELL"                       # LOT_VALUE_ONLY for an emergency demolition (the City tears it down on its own schedule)
     year_built: int | None = None
     floor_area: float | None = None
     assessed: float | None = None
@@ -166,6 +210,9 @@ def eligible_parcel(p: dict[str, Any]) -> tuple[bool, str]:
         return False, f"class {p.get('property_class')} ({p.get('property_class_description')})"
     if not (p.get("is_improved") or (p.get("num_buildings") or 0) >= 1):
         return False, "not improved"
+    why_out = excluded_owner(p.get("taxpayer_1"), p.get("taxpayer_2"))
+    if why_out:
+        return False, f"owner excluded: {why_out}"
     kind = owner_kind(p.get("taxpayer_1"), p.get("taxpayer_2"))
     if kind in ("GOV", "LENDER"):
         return False, f"owner is {kind.lower()}"
@@ -320,8 +367,13 @@ def build(fx: Fetcher, cfg: Config, log: Callable[[str], None] = lambda s: None)
         mk, ml = mailing_class(p)
         mailing = ", ".join(x for x in (p.get("taxpayer_address"), p.get("taxpayer_city"), p.get("taxpayer_state"), p.get("taxpayer_zip_code")) if x)
         sale = p.get("sale_date")
+        emergency = bool(pipe and (str(pipe.get("is_emergency_demolition")) in ("Yes", "Y", "TRUE", "true", "True")
+                                   or str(pipe.get("demolition_contract_group") or "").strip().lower().startswith("emergency")))
         t = Target(parcel_id=pid, address=str(p.get("address") or "").title(), zip_code=str(p.get("zip_code") or (pipe or {}).get("zip_code") or st.get("zip") or ""),
-                   in_pipeline=bool(pipe), emergency_demo=bool(pipe and pipe.get("is_emergency_demolition") in ("Yes", "Y", "TRUE", "true")),
+                   in_pipeline=bool(pipe), emergency_demo=emergency,
+                   mailing_city=str(p.get("taxpayer_city") or "").strip().title(), mailing_state=str(p.get("taxpayer_state") or "").strip().upper(),
+                   mailing_zip=str(p.get("taxpayer_zip_code") or "").strip(), demo_group=str((pipe or {}).get("demolition_contract_group") or ""),
+                   track="LOT_VALUE_ONLY" if emergency else "REHAB_OR_RESELL",
                    tickets=st.get("tickets", 0), balance=st.get("balance", 0.0),
                    owner_kind=owner_kind(p.get("taxpayer_1"), p.get("taxpayer_2")), owner_name=str(p.get("taxpayer_1") or ""),
                    mailing_kind=mk, mailing_label=ml, mailing_address=mailing,
@@ -337,7 +389,10 @@ def build(fx: Fetcher, cfg: Config, log: Callable[[str], None] = lambda s: None)
     dropped["already demolished / under demolition contract"] += sum(1 for t in survivors if t.parcel_id in gone)
     survivors = [t for t in survivors if t.parcel_id not in gone]
     survivors.sort(key=lambda t: (-t.score, -int(t.in_pipeline), -t.balance, -t.tickets, t.parcel_id))
-    return {"targets": survivors, "dropped": dict(dropped), "requests": fx.requests,
+    main_list = [t for t in survivors if t.track != "LOT_VALUE_ONLY"]
+    return {"targets": main_list, "lot_value_only": [t for t in survivors if t.track == "LOT_VALUE_ONLY"],
+            "nj": sorted((t for t in survivors if t.mailing_state == "NJ"), key=lambda t: (-t.score, -t.balance, t.parcel_id)),
+            "dropped": dict(dropped), "requests": fx.requests,
             "pipeline_total": len(pipeline), "pipeline_private_open": sum(1 for t in survivors if t.in_pipeline)}
 
 
@@ -361,7 +416,7 @@ def render_table(targets: list[Target], top: int) -> str:
     for i, t in enumerate(targets[:top], 1):
         sig = []
         if t.in_pipeline:
-            sig.append("DEMOLITION PIPELINE" + (" (emergency)" if t.emergency_demo else ""))
+            sig.append("DEMOLITION PIPELINE" + (f" (emergency, group {t.demo_group})" if t.emergency_demo else ""))
         sig.append(f"{t.tickets} unpaid default tickets, ${t.balance:,.0f}" if t.tickets else "no default tickets")
         facts = f"{int(t.floor_area) if t.floor_area else '?'} sqft, built {t.year_built or '?'}" + (f", assessed ${int(t.assessed):,}" if t.assessed else "")
         lines += [f"{i:>2}. {t.score:>3} pts | {t.address}, Detroit {t.zip_code} | parcel {t.parcel_id}",
@@ -371,17 +426,42 @@ def render_table(targets: list[Target], top: int) -> str:
     return "\n".join(lines)
 
 
+def render_lot_table(targets: list[Target]) -> str:
+    """Emergency demolitions: LOT_VALUE_ONLY. The City is tearing the structure down on its own schedule; a seller cannot defer it, so only the lot has value."""
+    lines = []
+    for i, t in enumerate(targets, 1):
+        lines += [f"{i:>2}. LOT_VALUE_ONLY | {t.address}, Detroit {t.zip_code} | parcel {t.parcel_id} | City contract group: {t.demo_group or 'n/a'}"
+                  + (f" ({group_date(t.demo_group)})" if group_date(t.demo_group) else ""),
+                  f"      owner: {display_owner(t)} [{t.owner_kind}] | mail: {t.mailing_label or 'n/a'} | {t.tickets} unpaid default tickets, ${t.balance:,.0f}"]
+    return "\n".join(lines)
+
+
+def render_nj_table(targets: list[Target]) -> str:
+    """NJ_TO_DETROIT: every ranked private parcel whose taxpayer mailing state is NJ. Entity names print; an individual's name and street never do (the full mailing
+    address is in the local CSV), and an individual with a New Jersey address is flagged for a Daniel's Law / do-not-mail check before any letter."""
+    lines = []
+    for i, t in enumerate(targets, 1):
+        sig = ("EMERGENCY DEMOLITION (LOT_VALUE_ONLY); " if t.track == "LOT_VALUE_ONLY" else ("DEMOLITION PIPELINE; " if t.in_pipeline else "")) + \
+              (f"{t.tickets} unpaid default tickets, ${t.balance:,.0f}" if t.tickets else "no default tickets")
+        flag = "" if t.owner_kind == "LLC" else "  [individual NJ address: Daniel's Law / do-not-mail check before any letter]"
+        lines += [f"{i:>2}. {t.score:>3} pts | {t.address}, Detroit {t.zip_code} | parcel {t.parcel_id}",
+                  f"      {sig}",
+                  f"      owner: {display_owner(t)} [{t.owner_kind}] | mailing: {t.mailing_city or 'n/a'}, NJ {t.mailing_zip}{flag}",
+                  f"      {int(t.floor_area) if t.floor_area else '?'} sqft, built {t.year_built or '?'}"]
+    return "\n".join(lines)
+
+
 def write_csv(targets: list[Target], path: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    cols = ["rank", "score", "parcel_id", "address", "zip", "in_pipeline", "emergency_demo", "tickets", "balance", "owner_kind", "owner_name",
-            "mailing_kind", "mailing_address", "year_built", "floor_area", "assessed", "last_sale", "reasons"]
+    cols = ["rank", "score", "track", "parcel_id", "address", "zip", "in_pipeline", "emergency_demo", "demo_group", "tickets", "balance", "owner_kind", "owner_name",
+            "mailing_kind", "mailing_state", "mailing_city", "mailing_zip", "mailing_address", "year_built", "floor_area", "assessed", "last_sale", "reasons"]
     with path.open("w", newline="") as fh:
         w = csv.writer(fh)
         w.writerow(cols)
         for i, t in enumerate(targets, 1):
-            w.writerow([i, t.score, t.parcel_id, t.address, t.zip_code, int(t.in_pipeline), int(t.emergency_demo), t.tickets, round(t.balance, 2),
-                        t.owner_kind, t.owner_name, t.mailing_kind, t.mailing_address, t.year_built or "", t.floor_area or "", t.assessed or "",
-                        t.last_sale, "; ".join(t.reasons)])
+            w.writerow([i, t.score, t.track, t.parcel_id, t.address, t.zip_code, int(t.in_pipeline), int(t.emergency_demo), t.demo_group, t.tickets, round(t.balance, 2),
+                        t.owner_kind, t.owner_name, t.mailing_kind, t.mailing_state, t.mailing_city, t.mailing_zip, t.mailing_address, t.year_built or "", t.floor_area or "",
+                        t.assessed or "", t.last_sale, "; ".join(t.reasons)])
     path.chmod(0o600)
     return path
 
@@ -393,6 +473,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--zips", nargs="*", help="override the target ZIPs")
     ap.add_argument("--refresh", action="store_true", help="ignore the 12-hour response cache")
     ap.add_argument("--blight-since", default=None, help="only tickets issued on or after this date (YYYY-MM-DD, default 2021-01-01)")
+    ap.add_argument("--show-nj", action="store_true", help="print the NJ_TO_DETROIT table in full (every ranked parcel whose taxpayer mailing state is NJ)")
+    ap.add_argument("--show-lot", action="store_true", help="print the LOT_VALUE_ONLY list (emergency demolitions) in full")
     ap.add_argument("--csv", default=None, help="where to write the full local CSV (default data/detroit/targets_<date>.csv, git-ignored)")
     args = ap.parse_args(argv)
     if not args.run:
@@ -406,9 +488,15 @@ def main(argv: list[str] | None = None) -> int:
     except Refused as exc:
         print(f"STOPPED: {exc}", file=sys.stderr)
         return 3
-    path = write_csv(res["targets"], Path(args.csv) if args.csv else OUT_DIR / f"targets_{date.today():%Y%m%d}.csv")
+    path = write_csv(res["targets"] + res["lot_value_only"], Path(args.csv) if args.csv else OUT_DIR / f"targets_{date.today():%Y%m%d}.csv")
+    print(LIEN_NOTE + "\n")
     print(render_table(res["targets"], cfg.top))
-    print(f"\n{len(res['targets'])} ranked privately owned targets ({res['pipeline_private_open']} on the open demolition pipeline of {res['pipeline_total']}); "
+    if args.show_lot:
+        print(f"\n=== LOT_VALUE_ONLY: {len(res['lot_value_only'])} emergency demolitions (not rehab targets) ===\n" + render_lot_table(res["lot_value_only"]))
+    if args.show_nj:
+        print(f"\n=== NJ_TO_DETROIT: {len(res['nj'])} ranked private parcels with a New Jersey taxpayer mailing address ===\n" + render_nj_table(res["nj"]))
+    print(f"\n{len(res['targets'])} ranked privately owned rehab / resell targets + {len(res['lot_value_only'])} emergency demolitions (LOT_VALUE_ONLY) + {len(res['nj'])} with an NJ mailing address "
+          f"({res['pipeline_private_open']} private cases on the demolition pipeline of {res['pipeline_total']}); "
           f"{res['requests']} requests in {time.time() - started:.0f}s; dropped: {json.dumps(res['dropped'])}; full local CSV (git-ignored): {path}")
     return 0
 

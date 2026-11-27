@@ -100,3 +100,38 @@ def test_florida_and_kansas_entries_require_item_clearance_and_michigan_does_not
     rules = sg.load_rules()
     assert rules.entries["FL"].requires_item_clearance and rules.entries["KS"].requires_item_clearance and not rules.entries["MI"].requires_item_clearance
     assert {"FL", "KS"} <= rules.not_cleared and "MI" not in rules.not_cleared                              # buyer / assignment marketing never goes automatically in FL / KS
+
+
+# -- the statute's three triggers (MCL 339.2502b(1), text read 2026-11-27) ----------------------------------------------------------
+def test_status_lists_all_the_statutory_triggers_and_the_broker_exception(path):
+    st = mc.status(None, path=path, today=TODAY)
+    assert st["statutory_max"] == 5 and st["operating_max"] == 4 and "2016 PA 502" in st["statute"] and "2026-11-27" in st["statute_text_checked"]
+    kinds = [t[:3] for t in st["triggers"]]
+    assert kinds == ["(a)", "(b)", "(c)", "(d)"] and "more than 5" in st["triggers"][0] and "principally engaged" in st["triggers"][1]
+    assert "50%" in st["triggers"][2] and "15 hours per week" in st["triggers"][2] and "6-month" in st["triggers"][2]
+    assert "licensed real estate broker" in st["broker_exception"] and "assigning a contract" in st["attorney_questions"]
+
+
+def test_the_cli_prints_the_three_triggers_in_plain_words(path, monkeypatch, capsys):
+    monkeypatch.setattr(mc, "COUNTER_PATH", path)
+    assert mc.main(["--status"]) == 0
+    out = capsys.readouterr().out
+    assert "principally engaged" in out and "(c) TIME" in out and "(b) HOLDING OUT" in out and "Exception:" in out and "Ask an attorney:" in out
+
+
+def test_the_shipped_config_documents_the_triggers_and_the_text_check_and_blocks_pennsylvania():
+    rules = sg.load_rules()
+    lim = rules.entries["MI"].principal_deal_limit
+    assert len(lim["triggers"]) == 4 and "2026-11-27" in lim["statute_text_checked"] and lim["statutory_max"] == 5 and lim["operating_max"] == 4
+    assert "PA" in rules.blocked and "Act 52 of 2024" in rules.entries["PA"].basis and "30th day" in rules.entries["PA"].basis and "ten business days" in rules.entries["PA"].basis
+    assert "no waiver language" in rules.entries["PA"].basis
+
+
+@pytest.mark.parametrize("phrase", ["I'm a full-time real estate investor", "we are principally engaged in buying homes", "As a professional real estate investor I", "a real estate professional like me",
+                                    "FULL TIME INVESTOR here"])
+def test_michigan_e_mail_never_holds_the_sender_out_as_principally_engaged_in_selling_real_estate(phrase, path):
+    rules = sg.load_rules()
+    why = sg.blocked_reason("MI", sg.LISTING_INQUIRY, f"Hi Sam, {phrase}. Is it available?", rules, counter_path=path, today=TODAY)
+    assert why and "forbidden_words" in why
+    assert sg.blocked_reason("MI", sg.LISTING_INQUIRY, "Hi Sam, I'm an individual buyer. Is it available?", rules, counter_path=path, today=TODAY) is None
+    assert sg.blocked_reason("OH", sg.LISTING_INQUIRY, f"Hi Sam, {phrase}. Is it available?", rules, counter_path=path, today=TODAY) is None or "forbidden_words" not in sg.blocked_reason("OH", sg.LISTING_INQUIRY, f"Hi Sam, {phrase}. Is it available?", rules, counter_path=path, today=TODAY)

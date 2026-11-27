@@ -147,14 +147,28 @@ send_gate:
       no_property_marketing: true
     MI:
       status: allowed
-      reviewed: 2026-11-26
+      reviewed: 2026-11-27
       attorney: pending
-      basis: "Tier-1 fast-close state. Michigan has no wholesaling statute per the operator's research (HB 5366 stalled since 12/2025, not independently checked), but MCL 339.2502b is understood to limit an unlicensed principal to a handful of deals in 12 months: the sender tracks the count (principal_deal_limit) and refuses ALL new Michigan outreach once the operating limit is reached. Price-free seller / listing-agent inquiries and pure buy-box notes only: no uncontracted property address, price or photo in a buyer e-mail."
+      basis: "Tier-1 fast-close state. MCL 339.2502b(1) (statute text read 2026-11-27 on legislature.mi.gov, current through PA 114 of 2026) says an INDIVIDUAL who owns real estate needs a real estate broker license to sell it as a principal vocation unless the owner engages a licensed broker for those sales; three triggers make a sale 'a principal vocation': more than 5 sales in any 12-month period, representing to the public that he or she is principally engaged in the sale of real estate, or devoting over 50% of working time or more than 15 hours a week in any 6-month period to the sale of real estate. The sender counts the first trigger (principal_deal_limit) and refuses all new Michigan outreach at the hard stop; the other two are about the operator's own conduct and cannot be counted by software (see triggers). No wholesaling statute was found (HB 5366 stalled since 12/2025, operator-reported). Price-free seller / listing-agent inquiries and pure buy-box notes only: no uncontracted property address, price or photo in a buyer e-mail."
       sources:
-        - "Operator statutory matrix, 2026-11-26 directive (Claude 2 primary-source audit; statute NOT independently read by this code)"
-        - "data/overnight_drops/compliance_standing_order_playbook.md Part 3c (no wholesaling statute found; not attorney-confirmed)"
+        - "MCL 339.2502b, 2016 PA 502, eff. 2017-03-29: https://www.legislature.mi.gov/Laws/MCL?objectName=mcl-339-2502b (text read 2026-11-27)"
+        - "Operator statutory matrix, 2026-11-26 directive (Claude 2 primary-source audit); data/overnight_drops/compliance_standing_order_playbook.md Part 3c"
       no_property_marketing: true
-      principal_deal_limit: {statute: "MCL 339.2502b (operator-supplied, not independently verified; the operator's prompts say 4 in one line and 5 in another)", statutory_max: 5, operating_max: 4, window_months: 12, warn_at_remaining: 1}
+      forbidden_words: ["principally engaged", "full-time investor", "full time investor", "full-time real estate", "full time real estate", "professional real estate investor", "real estate professional"]
+      principal_deal_limit:
+        statute: "MCL 339.2502b(1), 2016 PA 502, eff. 2017-03-29"
+        statute_text_checked: "2026-11-27, legislature.mi.gov (complete through PA 114 of 2026)"
+        statutory_max: 5
+        operating_max: 4
+        window_months: 12
+        warn_at_remaining: 1
+        triggers:
+          - "(a) VOLUME: engaging in more than 5 real estate sales in any 12-month period. Counted here; the sender stops all new Michigan outreach at the operating limit of 4."
+          - "(b) HOLDING OUT: representing to the public that he or she is principally engaged in the sale of real estate. Not countable by software; the Michigan copy rule refuses 'principally engaged', 'full-time investor', 'real estate professional' and similar phrases in any automated e-mail."
+          - "(c) TIME: devoting over 50% of working time, or more than 15 hours per week in any 6-month period, to the sale of real estate. Not countable by software: the operator must track their own hours."
+          - "(d) applies only to a real estate salesperson (a sale other than the principal residence): not applicable unless the operator becomes a licensee."
+        broker_exception: "None of the triggers applies if the owner engages the services of a licensed real estate broker in connection with those sales (subsection (1) opening clause)."
+        attorney_questions: "Whether assigning a contract (an equitable interest), a double close, or a sale by an LLC counts as a 'sale of real estate' by 'an individual who is the owner'; whether the operator's present activity already meets (c)."
     FL:
       status: inquiry_only
       reviewed: 2026-11-26
@@ -193,8 +207,9 @@ send_gate:
       status: blocked
       reviewed: 2026-11-27
       attorney: pending
-      basis: "Act 52 of 2024 (RELRA) makes marketing an equitable interest a licensed activity and Philadelphia licenses wholesalers. Operator's late-2026 statutory matrix (2026-11-27 directive); not independently verified in this repo."
+      basis: "Hard blocked. Act 52 of 2024 (enacted from SB 1173 on 2024-07-08, effective in 180 days = 2025-01-04; title: Real Estate Licensing and Registration Act - exclusions, right to cancel sales agreements or sales contracts for wholesale transactions; read 2026-11-27 on palegis.us): it amends the broker / salesperson definitions, says the owner exclusion shall not apply to a wholesale transaction, and adds Section 610 (the consumer may cancel until midnight of the 30th day, refund within ten business days of the notice). Read from the bill text (SB 1173 PN 1782), not the codified act; no waiver language was found in that text, so the operator's 'non-waivable' point is unconfirmed. Also Philadelphia's wholesaler license (operator-reported)."
       sources:
+        - "Act 52 of 2024 / SB 1173 PN 1782: https://www.palegis.us/statutes/unconsolidated/law-information?sessYr=2024&sessInd=0&actNum=52 (read 2026-11-27)"
         - "Operator statutory matrix, 2026-11-27 directive"
     KY:
       status: blocked

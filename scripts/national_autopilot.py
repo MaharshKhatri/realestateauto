@@ -73,6 +73,7 @@ if str(ROOT) not in sys.path:
 from core import mail                                      # noqa: E402  (the Mac's Gmail helpers)
 from engine import cold_guard                              # noqa: E402  (risky_address, dead_domain, block codes)
 from engine import human_copy as hc                        # noqa: E402  (copy linter)
+from engine import gv_reply_matcher as gv                  # noqa: E402  (Google Voice texts / voicemails: who texted, Touch-2 suppression)
 from engine import hot_reply_alerts as hra                 # noqa: E402  (reply urgency, thread status, the [CALL-NOW] alert)
 from engine import presend_gate as pg                      # noqa: E402  (role inbox / MX / brokerage domain / REO gate, 30 s time box)
 from engine import send_state_gate as sg                   # noqa: E402  (blocked / not-cleared states, config/state_profiles.yaml `send_gate:`)
@@ -99,6 +100,7 @@ POLL_EVERY = timedelta(minutes=3)       # a reply is read within about 3 minutes
 HOT_ALERTS = True                       # a reply that is available / price talk / a call request / interest is flagged [HOT] with the number to call (tests turn it off)
 HOT_NOTIFY = True                       # ... and raises a macOS notification with a sound on this Mac (tests turn it off)
 HOT_LOG_PATH = ROOT / "logs" / "hot_replies.log"
+GV_PATH = DROPS / "gv_texts.json"                      # Google Voice: {"phones": {phone10: [agent...]}, "events": [...]}; numbers, street keys and Message-IDs only, never text
 POLL_START = (8, 0)
 POLL_END = (21, 0)
 MIN_SENDS_FOR_RATE = 20
@@ -598,6 +600,7 @@ def known_recipients(st: dict[str, Any], queue: list[dict[str, Any]], log_path: 
         if to in book:
             book[to].setdefault("phone", str(it.get("phone") or (it.get("sniper") or {}).get("agent_phone") or ""))
             book[to].setdefault("hub", str(it.get("market") or it.get("city") or ""))
+            book[to].setdefault("name", str(it.get("agent_name") or it.get("name") or ""))
     return book
 
 
@@ -1698,6 +1701,93 @@ def deal_reply_body(street: str, sender: str, when: str, theirs: str, our_subjec
     return subject, body
 
 
+def gv_events() -> list[dict[str, Any]]:
+    return gv.load(GV_PATH)["events"]
+
+
+def process_voice(hdr: Any, raw_text: str, st: dict[str, Any], book: dict[str, dict[str, Any]], now: datetime, summarize: Callable[[str, str], None], *,
+                  mailbox: str = "", quiet: bool = False) -> dict[str, Any]:
+    """One Google Voice relay message (a text or a voicemail) from the operator's own Gmail: who sent it, which house, and what that changes. Records the event
+    (Touch 2 then skips that house), links the number when it was recognised by name or by what the text says, applies the sender's own words the way an e-mail
+    reply is applied (under contract / sold / dead marks, a stop request), and sends ONE [CALL-NOW] alert (attributed or not). `quiet` = a back-fill: no alert."""
+    sender = email.utils.parseaddr(str(hdr.get("From") or ""))[1].lower()
+    subject = str(hdr.get("Subject") or "")
+    mid = str(hdr.get("Message-ID") or "").strip()
+    vk = gv.kind(sender, subject) or "text"
+    phone = gv.relay_phone(sender, subject)
+    theirs = gv.strip_voice(raw_text)
+    name = gv.display_name(str(hdr.get("From") or ""))
+    try:
+        when = email.utils.parsedate_to_datetime(str(hdr.get("Date") or ""))
+        when = when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        when = now
+    alert_ok = True
+    with file_lock("gv"):
+        store = gv.load(GV_PATH)
+        if gv.is_ignored(store, phone):                         # a number the operator marked personal: not read further, not recorded, not alerted
+            return {"mid": mid, "kind": vk, "phone": phone, "how": "ignored", "matches": [], "new": False, "name": name, "ignored": True}
+        att = gv.attribute(phone=phone, name=name, text=theirs, phone_book=gv.book_from(store, load_partner_queue()), recipients=book, normalize=normalize_street)
+        deals = [m for m in att.matches if not m.get("partner")]
+        if phone and att.how in ("name", "text"):
+            for m in deals:
+                gv.link(store, phone, street_key=m["street_key"], street=m["street"], to=m["to"], name=m.get("name", ""), src=att.how)
+        new = gv.record(store, mid=mid, ts=when, phone=phone, kind_=vk, how=att.how or "none", matches=att.matches)
+        if new and not quiet and not att.attributed:
+            alert_ok = gv.alert_due(store, phone, now)          # one alert per unattributed number per 6 hours
+        gv.save(GV_PATH, store)
+    out = {"mid": mid, "kind": vk, "phone": phone, "how": att.how, "matches": att.matches, "new": new, "name": name}
+    if not new:
+        return out
+    said = classify_thread_status(theirs)
+    for m in deals:
+        if said and m.get("street"):
+            set_thread_status(m["street"], said, "their text says so", "reply")        # never overwrites what the operator marked
+    stop = bool(att.attributed and is_opt_out(theirs))                # "STOP" / "no more" by text: the same promise as by e-mail
+    out["stop"] = [m["to"] for m in att.matches if m.get("to") and "@" in m["to"]] if stop else []
+    if quiet:                                                       # a back-fill: marks are applied, nothing is alerted, the state is not rewritten (the CLI says what to run)
+        return out
+    if stop:
+        for addr in out["stop"]:
+            if addr not in st["do_not_contact"]:
+                st["do_not_contact"].append(addr)
+        log(f"OPT-OUT by text from {gv.fmt_phone(phone or '')}: {len(att.matches)} address(es) added to do-not-contact")
+    if HOT_ALERTS and alert_ok:
+        streets = [m["street"] for m in att.matches if m.get("street")]
+        place = (streets[0] if len(streets) == 1 else f"{len(streets)} houses ({streets[0]} ...)") if streets else ("buyer text" if att.attributed else "unattributed text")
+        who = name or next((m.get("name") for m in att.matches if m.get("name")), "") or gv.fmt_phone(phone or "") or "unknown number"
+        reasons = (["left you a voicemail"] if vk == "voicemail" else ["texted you"]) + hot_signal(theirs)
+        partner = bool(att.matches) and all(m.get("partner") for m in att.matches)
+        subj, body = hra.build_call_now(street=place, sender_name=who, sender=f"{gv.fmt_phone(phone or '')} by Google Voice", reasons=reasons, text=theirs, mailbox=mailbox,
+                                        phones=[gv.fmt_phone(phone)] if phone else [], hub=str((book.get(deals[0]["to"]) or {}).get("hub") or "") if deals else "", partner=partner)
+        if not att.attributed:
+            body += (f"\n\nNobody matched this number, name or text. If it is an agent we wrote to, link it so Touch 2 stays quiet and the next text is recognised:\n"
+                     f"  python scripts/national_autopilot.py --gv-link \"{gv.fmt_phone(phone or '')}\" --street \"<their street>\"")
+        elif att.how != "phone":
+            body += f"\n\n(Matched by {'the contact name' if att.how == 'name' else 'what the text says'}; the number is now linked to it.)"
+        summarize(subj, body)
+        notify_desktop(f"CALL NOW: {place}", f"{who} {'; '.join(reasons)}" + (f". Call {gv.fmt_phone(phone)}" if phone else ""))
+        log_hot("VOICE", place, mailbox.partition("@")[0], reasons)
+    return out
+
+
+def learn_agent_phones(book: dict[str, dict[str, Any]], who: str, theirs: str, street: str) -> None:
+    """A phone number in the signature of an agent's e-mail reply is how that agent's later TEXT is recognised: remember it for that house."""
+    if not street or not who:
+        return
+    nums = [gv.norm_phone(p) for p in phones_in(theirs)]
+    nums = [n for n in nums if n]
+    if not nums:
+        return
+    with file_lock("gv"):
+        store = gv.load(GV_PATH)
+        added = False
+        for n in nums:
+            added |= gv.link(store, n, street_key=normalize_street(street), street=street, to=who, name=str((book.get(who) or {}).get("name") or ""), src="reply signature")
+        if added:
+            gv.save(GV_PATH, store)
+
+
 def poll_inbox(st: dict[str, Any], book: dict[str, dict[str, Any]], now: datetime,
                summarize: Callable[[str, str], None], account: Account | None = None) -> dict[str, int]:
     """One read-only pass over the INBOX (BODY.PEEK, UIDs above the last seen). Replies from anyone we wrote to -> `summarize`
@@ -1738,6 +1828,24 @@ def poll_inbox(st: dict[str, Any], book: dict[str, dict[str, Any]], now: datetim
             mid = str(hdr.get("Message-ID") or "").strip()
             if not sender or sender in own_addresses or (mid and mid in st["replies_seen"]):
                 return
+            if gv.is_relay(sender):                             # a Google Voice text / voicemail on the operator's own phone: who sent it, which house
+                vk = gv.kind(sender, subject)
+                if vk in ("text", "voicemail") and gv.is_ignored(gv.load(GV_PATH), gv.relay_phone(sender, subject)):
+                    vk = None                                   # a personal number: the body is never even fetched
+                if vk in ("text", "voicemail"):
+                    typ, blob = conn.uid("fetch", str(uid), "(BODY.PEEK[]<0.60000>)")
+                    raw = b""
+                    for part in blob or []:
+                        if isinstance(part, tuple):
+                            raw = part[1]
+                    full = email.message_from_bytes(raw, policy=email.policy.default) if raw else hdr
+                    res = process_voice(hdr, _text_of(full), st, book, now, summarize, mailbox=user)
+                    if res["new"]:
+                        counts["gv_texts"] = counts.get("gv_texts", 0) + 1
+                        counts["gv_attributed" if res["matches"] else "gv_unattributed"] = counts.get("gv_attributed" if res["matches"] else "gv_unattributed", 0) + 1
+                if mid:
+                    st["replies_seen"][mid] = utc_iso(now)
+                return
             is_bounce = bool(_REAL_BOUNCE_SENDER.match(sender)) or bool(re.search(r"(?i)delivery status notification|undeliverable|mail delivery", subject))
             refs = f"{hdr.get('In-Reply-To') or ''} {hdr.get('References') or ''}"
             ours = any((r.get("message_id") or "") and (r.get("message_id") in refs) for r in st["sends"])
@@ -1775,6 +1883,8 @@ def poll_inbox(st: dict[str, Any], book: dict[str, dict[str, Any]], now: datetim
             street = info.get("street") or street_of_subject(subject)
             partner = info.get("track") == "partner"
             theirs = strip_quoted(text)
+            if not partner:
+                learn_agent_phones(book, who if who in book else sender, theirs, street)
             said = classify_thread_status(theirs)
             if said and street and not partner:
                 set_thread_status(street, said, "their reply says so", "reply")     # never overwrites what the operator marked
@@ -1925,6 +2035,7 @@ def inbound_messages(account: Account, now: datetime, days: int = 14) -> list[di
                 bounce = bool(_REAL_BOUNCE_SENDER.match(sender)) or bool(re.search(r"(?i)delivery status notification|undeliverable|mail delivery", subject))
                 auto = bool(_AUTO.search(subject)) or str(msg.get("Auto-Submitted") or "").lower().startswith("auto")
                 out.append({"from": sender, "subject": subject, "ts": when, "mid": str(msg.get("Message-ID") or "").strip(),
+                            "voice_phone": gv.relay_phone(sender, subject) if gv.kind(sender, subject) in ("text", "voicemail") else None,
                             "kind": "bounce" if bounce else "auto" if auto else "mail", "folder": label,
                             "thread": f"{msg.get('In-Reply-To') or ''} {msg.get('References') or ''}"})
     finally:
@@ -2321,7 +2432,25 @@ def touch2_skip_reason(rec: dict[str, Any], *, ctx: Context | None, queue: list[
     for acct_id, msgs in inbound_by_acct.items():           # a reply to ANY of our mailboxes (INBOX or Spam) answers the thread
         if responded(rec, msgs, own):
             return "they replied" + ("" if acct_id == acct else f" (to {acct_id}, not the sending mailbox)")
+    if gv_texted(rec, key, to, inbound_by_acct):
+        return "they texted you (Google Voice)"
     return None
+
+
+def gv_texted(rec: dict[str, Any], key: str, to: str, inbound_by_acct: dict[str, list[dict[str, Any]]]) -> bool:
+    """A Google Voice text or voicemail from this agent after our e-mail: an event the poller / --gv-scan attributed to this house, or a relay message in any inbox
+    whose number is one we know for this house (a text that arrived before the poller saw it)."""
+    sent_at = parse_iso(rec.get("timestamp")) or datetime.min.replace(tzinfo=timezone.utc)
+    store = gv.load(GV_PATH)
+    if gv.responded(store["events"], street_key=key, to=to, since=sent_at):
+        return True
+    book = gv.book_from(store)
+    for msgs in inbound_by_acct.values():
+        for m in msgs:
+            p = m.get("voice_phone")
+            if p and m["ts"] >= sent_at - timedelta(minutes=1) and any((key and r.get("street_key") == key) or r.get("to") == to for r in book.get(p, [])):
+                return True
+    return False
 
 
 def touch2_plan(st: dict[str, Any], queue: list[dict[str, Any]], ctx: Context | None, accounts: list[Account], now: datetime, *,
@@ -2997,8 +3126,102 @@ def cmd_status(_args: argparse.Namespace) -> int:
                                               "day": account_day(st, a, now), "paused": (pause_active(st, now, a.id) or {}).get("why")}
                                     for a in load_accounts()},
                       "touch2": touch2_paused(now) or "active",
+                      "google_voice": {"linked_numbers": len(gv.load(GV_PATH)["phones"]), "texts_recorded": len(gv.load(GV_PATH)["events"])},
                       "state_gate": {"blocked": sorted(state_rules().blocked), "no_buyer_marketing": sorted(state_rules().not_cleared)},
                       "last_health": st.get("health") or None}, indent=1))
+    return 0
+
+
+def cmd_gv(args: argparse.Namespace) -> int:
+    """Google Voice texts: `--gv-link PHONE --street STREET` (or `--email`) tells the sender whose number it is; `--gv-scan [--gv-days N]` reads the last N days of
+    Voice relay mail in every mailbox (read-only, BODY.PEEK), attributes each text / voicemail and records it (so Touch 2 skips that house); `--gv-list` shows what is
+    recorded. Nothing is sent. The printout holds numbers, houses and how each was matched, never the text."""
+    st = load_state()
+    book = known_recipients(st, load_queue())
+    if args.gv_link:
+        phone = gv.norm_phone(args.gv_link)
+        if not phone:
+            print(f"{args.gv_link!r} is not a US phone number")
+            return 2
+        want = normalize_street(args.street or "")
+        cands = ([(args.email.lower(), book.get(args.email.lower()) or {"street": args.street or ""})] if args.email
+                 else [(to, info) for to, info in book.items() if want and normalize_street(info.get("street")).startswith(want)])
+        streets_found = sorted({str(i.get("street")) for _t, i in cands})
+        if not cands:
+            print(f"no house we wrote about matches {args.street!r}: give the street as it appears in the e-mail subject, or --email")
+            return 2
+        if len({normalize_street(i.get("street")) for _t, i in cands}) > 1:
+            print(f"more than one house matches {args.street or args.email!r}: " + "; ".join(streets_found[:8]) + " (be more specific)")
+            return 2
+        with file_lock("gv"):
+            store = gv.load(GV_PATH)
+            added = [gv.link(store, phone, street_key=normalize_street(i.get("street")), street=str(i.get("street") or ""), to=t, name=str(i.get("name") or ""))
+                     for t, i in cands]
+            gv.save(GV_PATH, store)
+        print(f"{gv.fmt_phone(phone)} -> {', '.join(sorted({str(i.get('street')) for _t, i in cands}))} ({sum(added)} new link(s)); its texts now count as an answer and raise [CALL-NOW]")
+        return 0
+    if args.gv_ignore:
+        try:
+            with file_lock("gv"):
+                store = gv.load(GV_PATH)
+                added = gv.ignore(store, args.gv_ignore)
+                gv.save(GV_PATH, store)
+        except ValueError as exc:
+            print(str(exc))
+            return 2
+        print(f"{gv.fmt_phone(gv.norm_phone(args.gv_ignore) or '')}: {'now ignored' if added else 'was already ignored'}: its texts are not read, recorded or alerted")
+        return 0
+    if args.gv_scan:
+        days = max(1, int(args.gv_days or 14))
+        since = (now_et() - timedelta(days=days)).strftime("%d-%b-%Y")
+        rows, errors = [], []
+        for acct in load_accounts():
+            try:
+                conn, user = imap_connect(acct) if not acct.primary else imap_connect()
+            except Exception as exc:                            # noqa: BLE001
+                errors.append(f"{acct.label}: {type(exc).__name__}")
+                continue
+            try:
+                typ, _ = conn.select("INBOX", readonly=True)
+                if typ != "OK":
+                    errors.append(f"{acct.label}: INBOX not readable")
+                    continue
+                typ, data = conn.uid("search", None, "SINCE", since, "OR", "FROM", gv.RELAY_DOMAIN, "FROM", gv.VOICEMAIL_SENDER)
+                ids = [x for x in (data[0].split() if typ == "OK" and data and data[0] else [])][-300:]
+                for uid_b, hdr in _fetch_headers(conn, ids, "FROM SUBJECT DATE MESSAGE-ID", uid=True):
+                    sender = email.utils.parseaddr(str(hdr.get("From") or ""))[1].lower()
+                    if gv.kind(sender, str(hdr.get("Subject") or "")) not in ("text", "voicemail"):
+                        continue
+                    mid = str(hdr.get("Message-ID") or "").strip()
+                    gstore = gv.load(GV_PATH)
+                    if gv.is_ignored(gstore, gv.relay_phone(sender, str(hdr.get("Subject") or ""))) or (mid and any(e.get("mid") == mid for e in gstore["events"])):
+                        continue
+                    typ2, blob = conn.uid("fetch", uid_b.decode(), "(BODY.PEEK[]<0.60000>)")
+                    raw = b"".join(part[1] for part in (blob or []) if isinstance(part, tuple))
+                    text = _text_of(email.message_from_bytes(raw, policy=email.policy.default)) if raw else ""
+                    res = process_voice(hdr, text, st, book, now_et(), lambda *_a: None, mailbox=user, quiet=True)
+                    rows.append((acct.label, hdr.get("Date"), res))
+            finally:
+                with contextlib.suppress(Exception):
+                    conn.logout()
+        print(f"Google Voice back-fill, last {days} days: {len(rows)} new text / voicemail message(s)")
+        for label, date_, r in rows:
+            where = "; ".join(sorted({m['street'] or m['to'] for m in r['matches']})) or "UNATTRIBUTED"
+            print(f"  {str(date_)[:25]:<26} {gv.fmt_phone(r['phone'] or ''):<15} {r['kind']:<9} via {r['how'] or 'none':<5} -> {where}  [{label}]")
+        for _l, _d, r in rows:
+            for addr in r.get("stop") or []:
+                print(f"  STOP request by text from {gv.fmt_phone(r['phone'] or '')}: honor it with  python scripts/national_autopilot.py --dnc {addr}")
+        unattributed = [r for _l, _d, r in rows if not r["matches"]]
+        if unattributed:
+            print(f"{len(unattributed)} unattributed: if one is an agent we wrote to, run  --gv-link \"<number>\" --street \"<their street>\"")
+        for e in errors:
+            print(f"  (could not read {e})")
+        return 1 if errors and not rows else 0
+    store = gv.load(GV_PATH)
+    print(f"{len(store['phones'])} linked number(s), {len(store['events'])} recorded text / voicemail event(s), {len(store.get('ignored') or [])} ignored (personal) number(s)")
+    for e in store["events"][-15:]:
+        print(f"  {e.get('ts')}  {gv.fmt_phone(e.get('phone') or ''):<15} {e.get('kind'):<9} via {e.get('how'):<5} -> "
+              + ("; ".join(sorted({m['street_key'] or m['to'] for m in e.get('matches') or []})) or "unattributed"))
     return 0
 
 
@@ -3205,6 +3428,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--thread-status", choices=THREAD_STATUSES, help="mark --thread under_contract / sold / dead / active: no Touch-2 bump ever goes to it")
     ap.add_argument("--thread-note", default="", help="with --thread-status: a short reason")
     ap.add_argument("--list-threads", action="store_true", help="show every thread marked with --thread-status and what Touch 2 will do on Monday")
+    ap.add_argument("--gv-scan", action="store_true", help="read the last --gv-days of Google Voice text / voicemail mail in every mailbox (read-only), attribute each to a house, record it (Touch 2 then skips that house)")
+    ap.add_argument("--gv-days", type=int, default=14, help="with --gv-scan: how many days back (default 14)")
+    ap.add_argument("--gv-link", metavar="PHONE", help="tell the sender whose number this is: with --street STREET (a house we wrote about) or --email")
+    ap.add_argument("--street", help="with --gv-link: the house, as in our e-mail subject (e.g. '1043 Seymour')")
+    ap.add_argument("--email", help="with --gv-link: the agent's e-mail address")
+    ap.add_argument("--gv-ignore", metavar="PHONE", help="a number that is NOT business (family, friends): its texts are never read, recorded or alerted")
+    ap.add_argument("--gv-list", action="store_true", help="show the linked Google Voice numbers and the last recorded texts (numbers and houses, never text)")
     ap.add_argument("--health-check", action="store_true", help="disk + queue watchdog now (the daemon runs it at 8:00 AM ET); trims "
                                                                 "scratch files only when under 3 GB free")
     ap.add_argument("--daily-digest", action="store_true", help="mail the [AUTOPILOT-DAILY] digest now (the daemon does at 6:35 PM ET)")
@@ -3223,6 +3453,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_touch2_control(args)
     if args.thread or args.thread_status or args.list_threads:
         return cmd_thread(args)
+    if args.gv_scan or args.gv_link or args.gv_list or args.gv_ignore:
+        return cmd_gv(args)
     if args.reserve_primary is not None or args.clear_reserve:
         return cmd_reserve(args)
     if args.export_crm:

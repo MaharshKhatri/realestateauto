@@ -3989,3 +3989,256 @@ def test_the_shipped_sniper_config_is_detroit_metro_detroit_and_ohio_only():
     assert {"43205", "43206", "43219", "43224", "45227"} <= zips                                                                         # Ohio
     assert not any(z.startswith(("32", "66", "67")) for z in zips)                                                                        # no Jacksonville, no Kansas
     assert not any(t.get("attorney_cleared") for t in cfg["targets"])                                                                      # no target ships pre-cleared
+
+
+# =====================================================================================================================================
+# 2026-11-27: Google Voice texts (engine/gv_reply_matcher.py): who texted, Touch-2 suppression, [CALL-NOW], --gv-scan / --gv-link
+# =====================================================================================================================================
+GV_FROM = "12125550001.16145550142.TokenAbc@txt.voice.google.com"
+JOY_BOOK = {"joy.marshall@kingthompson.example.com": {"street": "1043 Seymour Ave", "subject": "1043 Seymour Ave", "ts": "", "track": "deal", "name": "Joy Marshall", "hub": "Columbus"}}
+
+
+def gv_raw(text, mid, name="Joy Marshall", subject=None, num="16145550142", date="Fri, 27 Nov 2026 09:00:00 -0500", sender=None):
+    frm = f"{name} <{sender or f'12125550001.{num}.TokenAbc@txt.voice.google.com'}>" if name else (sender or f"12125550001.{num}.TokenAbc@txt.voice.google.com")
+    return raw(frm, subject or (f"New text message from {name}" if name else f"New text message from ({num[1:4]}) {num[4:7]}-{num[7:]}"),
+               f"{text}\r\n\r\nYOUR ACCOUNT\r\nhttps://voice.google.com\r\nHelp Center", mid, date=date)
+
+
+def gv_poll(na, inbox, monkeypatch, *msgs, book=None, alerts=True):
+    monkeypatch.setattr(na, "HOT_ALERTS", alerts)
+    monkeypatch.setattr(na, "HOT_NOTIFY", False)
+    st = na.load_state()
+    book = JOY_BOOK if book is None else book
+    na.poll_inbox(st, book, SAT, lambda s, b: None)                                   # the first pass only sets the cursor
+    for i, m in enumerate(msgs, start=max(inbox.messages) + 1):
+        inbox.messages[i] = m
+    got = []
+    counts = na.poll_inbox(st, book, SAT, lambda s, b: got.append((s, b)))
+    return st, got, counts
+
+
+def test_a_google_voice_text_is_attributed_by_the_contact_name_recorded_linked_and_alerted_once(na, inbox, monkeypatch):
+    st, got, counts = gv_poll(na, inbox, monkeypatch, gv_raw("Yes still available. The seller wants to talk.", "<g1@x>"))
+    assert [s for s, _ in got] == ["[CALL-NOW] 1043 Seymour Ave (Columbus): Joy Marshall"]                    # one crisp alert, no "[DEAL-REPLY]" summary of relay mail
+    body = got[0][1]
+    assert "Phone: (614) 555-0142  (tel:6145550142)" in body and "Why: texted you; says it is available" in body and "Matched by the contact name" in body
+    assert "YOUR ACCOUNT" not in body and "voice.google.com" not in body and "Help Center" not in body
+    assert counts["gv_texts"] == 1 and counts["gv_attributed"] == 1 and "replies" in counts and counts["replies"] == 0
+    store = na.gv.load(na.GV_PATH)
+    assert store["phones"]["6145550142"][0]["to"] == "joy.marshall@kingthompson.example.com" and store["phones"]["6145550142"][0]["src"] == "name"
+    assert len(store["events"]) == 1 and store["events"][0]["matches"][0]["street_key"] == "1043 seymour ave"
+    assert "Yes still available" not in na.GV_PATH.read_text()                                                # the store never holds their words
+    assert "texted you" in na.HOT_LOG_PATH.read_text() and "VOICE" in na.HOT_LOG_PATH.read_text() and "still available" not in na.HOT_LOG_PATH.read_text()
+    again = []
+    na.poll_inbox(st, JOY_BOOK, SAT, lambda s, b: again.append(s))                                           # the same Message-ID is never alerted twice
+    assert again == [] and len(na.gv.load(na.GV_PATH)["events"]) == 1
+
+
+def test_the_next_text_from_a_linked_number_is_recognised_by_number_alone(na, inbox, monkeypatch):
+    st, got, _ = gv_poll(na, inbox, monkeypatch, gv_raw("hi", "<g1@x>"))
+    inbox.messages[3] = gv_raw("ok sounds good, call me", "<g2@x>", name="")                                  # no contact name this time: only the number
+    got.clear()
+    na.poll_inbox(st, JOY_BOOK, SAT, lambda s, b: got.append((s, b)))
+    assert got[0][0].startswith("[CALL-NOW] 1043 Seymour Ave") and "Matched by" not in got[0][1] and na.gv.load(na.GV_PATH)["events"][-1]["how"] == "phone"
+
+
+def test_a_text_that_names_the_house_is_attributed_by_what_it_says(na, inbox, monkeypatch):
+    st, got, counts = gv_poll(na, inbox, monkeypatch, gv_raw("Hello, about 1043 Seymour: still open?", "<g1@x>", name=""))
+    assert got[0][0].startswith("[CALL-NOW] 1043 Seymour Ave") and "Matched by what the text says" in got[0][1] and counts["gv_attributed"] == 1
+
+
+def test_an_unattributed_text_still_alerts_and_says_exactly_how_to_link_the_number(na, inbox, monkeypatch):
+    st, got, counts = gv_poll(na, inbox, monkeypatch, gv_raw("who is this?", "<g1@x>", name="", num="13125559999"))
+    assert got[0][0] == "[CALL-NOW] unattributed text: (312) 555-9999" and counts["gv_unattributed"] == 1 and "gv_attributed" not in counts
+    assert '--gv-link "(312) 555-9999" --street "<their street>"' in got[0][1] and na.gv.load(na.GV_PATH)["phones"] == {}
+
+
+def test_a_text_that_says_it_is_under_contract_marks_the_thread_and_is_not_hot(na, inbox, monkeypatch):
+    st, got, _ = gv_poll(na, inbox, monkeypatch, gv_raw("Sorry, 1043 Seymour is under contract.", "<g1@x>"))
+    assert "Why: texted you" in got[0][1] and "available" not in got[0][1].split("Why:")[1].split("\n")[0]
+    assert na.load_thread_status()["1043 seymour ave"]["status"] == "under_contract" and na.load_thread_status()["1043 seymour ave"]["src"] == "reply"
+
+
+def test_a_stop_text_from_an_attributed_agent_puts_the_address_on_the_do_not_contact_list(na, inbox, monkeypatch):
+    st, got, _ = gv_poll(na, inbox, monkeypatch, gv_raw("Stop texting me", "<g1@x>"))
+    assert "joy.marshall@kingthompson.example.com" in st["do_not_contact"]
+    st2, _g, _c = gv_poll(na, inbox, monkeypatch, gv_raw("hello there", "<g9@x>", name="", num="13125550001"), book={})            # unattributed: nobody is stopped by a stranger's text
+    assert st2["do_not_contact"] == []
+
+
+def test_voicemails_alert_and_missed_calls_do_not(na, inbox, monkeypatch):
+    vm = raw("Joy Marshall <voice-noreply@google.com>", "New voicemail from (614) 555-0142", "Transcript: Hi this is Joy Marshall about Seymour, call me. (91% confidence)\r\n\r\nPlay message\r\nhttps://voice.google.com/x",
+             "<v1@x>")
+    miss = raw("Voice <voice-noreply@google.com>", "Missed call from (614) 555-0142", "You missed a call.", "<v2@x>")
+    st, got, counts = gv_poll(na, inbox, monkeypatch, vm, miss)
+    assert len(got) == 1 and got[0][0] == "[CALL-NOW] 1043 Seymour Ave (Columbus): Joy Marshall" and "left you a voicemail" in got[0][1]
+    assert "Hi this is Joy Marshall about Seymour, call me." in got[0][1] and "confidence" not in got[0][1] and counts["gv_texts"] == 1
+    assert [e["kind"] for e in na.gv.load(na.GV_PATH)["events"]] == ["voicemail"]
+    assert "<v2@x>" in st["replies_seen"]                                                                      # read once, never again
+
+
+def test_events_are_recorded_even_with_alerts_off_and_a_partner_number_alerts_as_a_partner(na, inbox, monkeypatch):
+    st, got, _ = gv_poll(na, inbox, monkeypatch, gv_raw("hi", "<g1@x>"), alerts=False)
+    assert got == [] and len(na.gv.load(na.GV_PATH)["events"]) == 1
+    na.atomic_write_json(na.PARTNER_QUEUE_PATH, {"items": [partner_item(0, phone="(513) 555-0188", name="Pat Buyer")], "skip": [], "hold": []})
+    st2, got2, _c = gv_poll(na, inbox, monkeypatch, gv_raw("Yes interested", "<g7@x>", name="", num="15135550188"), book={})
+    assert got2 and got2[0][0] == "[CALL-NOW] buyer text: Pat Buyer" and "unattributed" not in got2[0][0] and "Nobody matched" not in got2[0][1]
+    assert na.gv.load(na.GV_PATH)["events"][-1]["matches"][0]["to"] == "buyer0@investor0.example.com"
+
+
+def test_an_agents_email_signature_number_is_learned_so_her_later_text_is_recognised(na, inbox, monkeypatch):
+    reply = raw("Joy Marshall <joy.marshall@kingthompson.example.com>", "Re: 1043 Seymour Ave", "Yes it is available.\r\n\r\nJoy Marshall | King Thompson\r\nCell: 614-555-0142", "<e1@x>")
+    st, got, _ = gv_poll(na, inbox, monkeypatch, reply)
+    assert na.gv.load(na.GV_PATH)["phones"]["6145550142"][0]["src"] == "reply signature"
+    inbox.messages[3] = gv_raw("call me back", "<g1@x>", name="")
+    got.clear()
+    na.poll_inbox(st, JOY_BOOK, SAT, lambda s, b: got.append(s))
+    assert got and got[0].startswith("[CALL-NOW] 1043 Seymour Ave") and na.gv.load(na.GV_PATH)["events"][-1]["how"] == "phone"
+
+
+# -- Touch 2 -----------------------------------------------------------------------------------------------------------------------------
+def gv_event(na, street="329 Earl Rd NW", to="debbie@gmail.com", when=MON_16 + timedelta(days=2), kind_="text"):
+    with na.file_lock("gv"):
+        store = na.gv.load(na.GV_PATH)
+        na.gv.record(store, mid=f"<ev{when.timestamp()}>", ts=when, phone="6145550142", kind_=kind_, how="phone",
+                     matches=[{"street_key": na.normalize_street(street), "street": street, "to": to, "name": ""}])
+        na.gv.save(na.GV_PATH, store)
+
+
+def test_an_agent_who_texted_after_our_email_is_never_bumped_but_an_old_text_does_not_block_it(na, monkeypatch):
+    t2_world(na, monkeypatch)
+    gv_event(na, when=MON_16 - timedelta(days=3))                                                            # a text from BEFORE our e-mail
+    assert na.tick_send(SAT, rng=random.Random(1))["action"] == "sent"
+    t2_world(na, monkeypatch)
+    na.sent_mail.clear()
+    gv_event(na, when=MON_16 + timedelta(days=2))                                                            # a text AFTER it
+    assert na.tick_send(SAT, rng=random.Random(1))["action"] != "sent" and na.sent_mail == []
+
+
+def test_the_board_and_the_sender_give_the_same_text_reason(na, monkeypatch):
+    t2_world(na, monkeypatch)
+    gv_event(na)
+    st = na.load_state()
+    plan = na.touch2_plan(st, na.load_queue(), na.Context.build(st, na.SentIndex()), na.load_accounts(), SAT)
+    assert plan.eligible == [] and plan.skipped["329 Earl Rd NW"] == "they texted you (Google Voice)"
+
+
+def test_a_relay_message_from_a_known_number_in_any_inbox_counts_before_the_poller_ever_saw_it(na, monkeypatch):
+    msg = {"from": GV_FROM, "subject": "New text message from (614) 555-0142", "ts": (MON_16 + timedelta(days=1)).astimezone(timezone.utc), "mid": "<gx>", "kind": "mail",
+           "voice_phone": "6145550142"}
+    t2_world(na, monkeypatch, inbound=[msg])
+    assert na.tick_send(SAT, rng=random.Random(1))["action"] == "sent"                                      # number unknown: nothing to attribute, the bump goes
+    t2_world(na, monkeypatch, inbound=[msg])
+    na.sent_mail.clear()
+    with na.file_lock("gv"):
+        store = na.gv.load(na.GV_PATH)
+        na.gv.link(store, "(614) 555-0142", street_key="329 earl rd nw", street="329 Earl Rd NW", to="debbie@gmail.com")
+        na.gv.save(na.GV_PATH, store)
+    assert na.tick_send(SAT, rng=random.Random(1))["action"] != "sent" and na.sent_mail == []                # linked: that header is an answer
+
+
+def test_a_missed_call_is_not_an_answer(na, monkeypatch):
+    t2_world(na, monkeypatch)
+    gv_event(na, kind_="missed_call")
+    assert na.tick_send(SAT, rng=random.Random(1))["action"] == "sent"
+
+
+def test_inbound_messages_carry_the_texters_number_for_relay_mail_only(na, monkeypatch):
+    box = FolderIMAP({"INBOX": {1: gv_raw("hi", "<g1@x>", name=""), 2: raw("debbie@gmail.com", "Re: x", "hello", "<m2@x>")}, "[Gmail]/Spam": {}})
+    fn = real_inbound(na, monkeypatch, box)
+    msgs = {m["mid"]: m for m in fn(na.load_accounts()[0], datetime(2026, 11, 27, 12, 0, tzinfo=ET))}
+    assert msgs["<g1@x>"]["voice_phone"] == "6145550142" and msgs["<m2@x>"]["voice_phone"] is None
+
+
+# -- the CLI ------------------------------------------------------------------------------------------------------------------------------
+def test_gv_link_needs_a_unique_house_we_wrote_about_and_a_real_number(na, monkeypatch, capsys):
+    t2_world(na, monkeypatch)
+    assert na.main(["--gv-link", "(614) 555-0142", "--street", "329 Earl"]) == 0
+    assert "(614) 555-0142 -> 329 Earl Rd NW" in capsys.readouterr().out and na.gv.load(na.GV_PATH)["phones"]["6145550142"][0]["to"] == "debbie@gmail.com"
+    assert na.main(["--gv-link", "555-0142", "--street", "329 Earl"]) == 2                                   # not a phone number
+    assert na.main(["--gv-link", "(614) 555-0143", "--street", "999 Nowhere"]) == 2                          # no such house
+    assert "no house we wrote about" in capsys.readouterr().out
+    assert na.main(["--gv-link", "(614) 555-0144", "--email", "debbie@gmail.com"]) == 0
+
+
+def test_gv_list_and_status_show_counts_never_words(na, monkeypatch, capsys):
+    t2_world(na, monkeypatch)
+    gv_event(na)
+    assert na.main(["--gv-list"]) == 0
+    out = capsys.readouterr().out
+    assert "1 recorded text" in out and "329 earl rd nw" in out
+    assert na.main(["--status"]) == 0 and '"texts_recorded": 1' in capsys.readouterr().out
+
+
+class VoiceIMAP(FakeIMAP):
+    def uid(self, cmd, *args):
+        if cmd == "search":
+            return "OK", [b" ".join(str(u).encode() for u in sorted(self.messages))]
+        return super().uid(cmd, *args)
+
+
+def test_gv_scan_backfills_recent_texts_read_only_records_them_and_alerts_nobody(na, monkeypatch, capsys):
+    t2_world(na, monkeypatch)
+    box = VoiceIMAP({1: gv_raw("Yes still available, 329 Earl Rd NW", "<g1@x>", name="Debbie Agent", num="16145550142"),
+                     2: gv_raw("who is this", "<g2@x>", name="", num="13125559999"),
+                     3: raw("debbie@gmail.com", "Re: 329 Earl Rd NW", "an ordinary e-mail", "<m3@x>")})
+    monkeypatch.setattr(na, "imap_connect", lambda account=None: (box, "operator@example.com"))
+    monkeypatch.setattr(na, "HOT_ALERTS", True)
+    sent = []
+    monkeypatch.setattr(na, "send_smtp", lambda msg: sent.append(msg))
+    assert na.main(["--gv-scan", "--gv-days", "14"]) == 0
+    out = capsys.readouterr().out
+    assert "2 new text / voicemail message(s)" in out and "329 Earl Rd NW" in out and "UNATTRIBUTED" in out and "(312) 555-9999" in out and "--gv-link" in out
+    assert "still available" not in out and "who is this" not in out                                         # numbers and houses, never words
+    assert sent == [] and all("PEEK" in spec or "HEADER" in spec for spec in box.fetched)                      # nothing sent; PEEK only
+    assert not na.HOT_LOG_PATH.exists()                                                                      # a back-fill raises no alert: no [CALL-NOW], no log line, no notification
+    assert len(na.gv.load(na.GV_PATH)["events"]) == 2 and na.gv.load(na.GV_PATH)["phones"]["6145550142"][0]["src"] == "name"
+    assert na.main(["--gv-scan"]) == 0 and "0 new text" in capsys.readouterr().out                           # again: nothing new
+    assert na.tick_send(SAT, rng=random.Random(1))["action"] != "sent"                                       # the scanned text now keeps Touch 2 quiet
+
+
+def test_a_back_fill_marks_an_under_contract_text_and_reports_a_stop_request_without_rewriting_the_state(na, monkeypatch, capsys):
+    t2_world(na, monkeypatch)
+    box = VoiceIMAP({1: gv_raw("Sorry, 329 Earl Rd NW is under contract", "<g1@x>", name="Debbie Agent"),
+                     2: gv_raw("Please stop texting me", "<g2@x>", name="Debbie Agent", num="16145550199", date="Fri, 27 Nov 2026 09:05:00 -0500")})
+    monkeypatch.setattr(na, "imap_connect", lambda account=None: (box, "operator@example.com"))
+    monkeypatch.setattr(na, "HOT_ALERTS", True)
+    before = na.load_state()["do_not_contact"]
+    assert na.main(["--gv-scan"]) == 0
+    out = capsys.readouterr().out
+    assert na.load_thread_status()["329 earl rd nw"]["status"] == "under_contract"                           # the mark is applied: it keeps Touch 2 away
+    assert "STOP request by text" in out and "--dnc debbie@gmail.com" in out and na.load_state()["do_not_contact"] == before   # reported, never silently applied from a CLI scan
+    assert not na.HOT_LOG_PATH.exists()
+
+
+def test_an_ignored_personal_number_is_never_fetched_recorded_or_alerted(na, inbox, monkeypatch):
+    with na.file_lock("gv"):
+        store = na.gv.load(na.GV_PATH)
+        na.gv.ignore(store, "(614) 555-0142")
+        na.gv.save(na.GV_PATH, store)
+    st, got, counts = gv_poll(na, inbox, monkeypatch, gv_raw("dinner tonight?", "<g1@x>"))
+    assert got == [] and "gv_texts" not in counts and na.gv.load(na.GV_PATH)["events"] == []
+    assert "<g1@x>" in st["replies_seen"] and not any("BODY.PEEK[]" in spec and "<0.60000>" in spec for spec in inbox.fetched[-1:])        # read once, never downloaded
+    assert na.main(["--gv-ignore", "(312) 555-0000"]) == 0 and na.main(["--gv-ignore", "nope"]) == 2
+
+
+def test_an_unattributed_number_that_texts_fourteen_times_raises_one_alert_but_is_recorded_every_time(na, inbox, monkeypatch):
+    msgs = [gv_raw(f"hello {i}", f"<g{i}@x>", name="", num="16465994311") for i in range(14)]
+    st, got, counts = gv_poll(na, inbox, monkeypatch, *msgs)
+    assert len(got) == 1 and got[0][0] == "[CALL-NOW] unattributed text: (646) 599-4311" and counts["gv_unattributed"] == 14
+    assert len(na.gv.load(na.GV_PATH)["events"]) == 14
+    attributed = gv_poll(na, inbox, monkeypatch, gv_raw("again", "<ga@x>", name="Joy Marshall", num="16145550142"), gv_raw("and again", "<gb@x>", name="Joy Marshall", num="16145550142"))[1]
+    assert len(attributed) == 2                                                                              # attributed texts are never throttled
+
+
+def test_process_voice_itself_refuses_an_ignored_number_even_when_called_directly(na, monkeypatch):
+    import email as _email
+    monkeypatch.setattr(na, "HOT_ALERTS", True)
+    with na.file_lock("gv"):
+        store = na.gv.load(na.GV_PATH)
+        na.gv.ignore(store, "6145550142")
+        na.gv.save(na.GV_PATH, store)
+    hdr = _email.message_from_bytes(gv_raw("hi", "<gz@x>"))
+    sent = []
+    out = na.process_voice(hdr, "hi", na.load_state(), JOY_BOOK, SAT, lambda s, b: sent.append(s))
+    assert out["ignored"] is True and out["new"] is False and sent == [] and na.gv.load(na.GV_PATH)["events"] == []

@@ -12,6 +12,10 @@ Window: a deal counts from its date through its 12-month anniversary inclusive a
 What counts: every Michigan deal recorded with `record()` (an assignment, a double close or a purchase for resale), counted from its date for
 `window_months`. A deal that is signed but not yet closed still counts (record it when you sign, not when it closes).
 
+The statute (MCL 339.2502b(1)) has THREE principal-vocation triggers, not one: volume (more than 5 sales in 12 months), holding yourself out as principally engaged in
+selling real estate, and time (over 50% of working time or more than 15 hours a week in any 6-month period); only the first can be counted by software, so status output
+prints all three and the Michigan e-mail copy rule refuses holding-out phrases.
+
 The gate (engine.send_state_gate) refuses ALL automated Michigan outreach, listing inquiries and buyer notes alike (a new inquiry is a new potential
 deal), once `remaining() == 0`. A missing counter file is an empty counter; a corrupt one fails closed (treated as exhausted).
 
@@ -34,7 +38,15 @@ ROOT = Path(__file__).resolve().parents[1]
 COUNTER_PATH = ROOT / "data" / "overnight_drops" / "mi_principal_deals.json"          # git-ignored (data/overnight_drops/)
 KINDS = ("assignment", "double_close", "purchase")
 DEFAULT_LIMIT = {"statutory_max": 5, "operating_max": 4, "window_months": 12, "warn_at_remaining": 1,
-                 "statute": "MCL 339.2502b (operator-supplied, not independently verified)"}
+                 "statute": "MCL 339.2502b(1), 2016 PA 502, eff. 2017-03-29",
+                 "statute_text_checked": "2026-11-27, legislature.mi.gov (complete through PA 114 of 2026)",
+                 "triggers": [
+                     "(a) VOLUME: engaging in more than 5 real estate sales in any 12-month period (counted here; hard stop at the operating limit)",
+                     "(b) HOLDING OUT: representing to the public that he or she is principally engaged in the sale of real estate (not countable by software; the Michigan copy rule refuses such phrases)",
+                     "(c) TIME: devoting over 50% of working time, or more than 15 hours per week in any 6-month period, to the sale of real estate (not countable by software: track your own hours)",
+                     "(d) applies only to a real estate salesperson (not applicable unless the operator becomes a licensee)"],
+                 "broker_exception": "None of the triggers applies if the owner engages the services of a licensed real estate broker in connection with those sales.",
+                 "attorney_questions": "Whether assigning a contract, a double close, or a sale by an LLC counts as a sale of real estate by an individual owner; whether current activity already meets (c)."}
 
 
 class CounterCorrupt(RuntimeError):
@@ -105,7 +117,8 @@ def status(cfg: dict[str, Any] | None = None, *, path: Path | None = None, today
     oldest = min((date.fromisoformat(d["date"]) for d in deals), default=None)
     frees = _shift_months(oldest, int(lim["window_months"])) + timedelta(days=1) if oldest and left == 0 else None
     return {"ok": True, "count": len(deals), "operating_max": lim["operating_max"], "statutory_max": lim["statutory_max"], "window_months": lim["window_months"],
-            "remaining": left, "next_slot_frees_on": frees.isoformat() if frees else None, "statute": lim["statute"],
+            "remaining": left, "next_slot_frees_on": frees.isoformat() if frees else None, "statute": lim["statute"], "statute_text_checked": lim["statute_text_checked"],
+            "triggers": list(lim["triggers"]), "broker_exception": lim["broker_exception"], "attorney_questions": lim["attorney_questions"],
             "state": "STOP: limit reached, no new Michigan outreach" if left == 0 else ("WARN: one deal left before the limit" if left <= int(lim["warn_at_remaining"]) else "ok")}
 
 
@@ -165,7 +178,13 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(record(args.record, when=args.date, kind=args.kind, note=args.note)))
     elif args.remove:
         print("removed" if remove(args.remove) else "no such deal")
-    print(json.dumps(status(cfg), indent=1))
+    st = status(cfg)
+    print(json.dumps({k: v for k, v in st.items() if k not in ("triggers", "broker_exception", "attorney_questions")}, indent=1))
+    if st.get("ok"):
+        print(f"\nThe three ways an individual owner becomes a principal-vocation seller under {st['statute']} (statute text checked {st['statute_text_checked']}):")
+        for t in st["triggers"]:
+            print("  " + t)
+        print(f"  Exception: {st['broker_exception']}\n  Ask an attorney: {st['attorney_questions']}")
     return 0
 
 

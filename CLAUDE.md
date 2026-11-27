@@ -2448,8 +2448,8 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     land exempt only by `property_class`), `TX` is `inquiry_only` (price-free seller inquiries only), `TN`, `AL`. `scripts/state_gate.py --list | --check |
     --queues | --add`; `scripts/queue_ops.py set ID attorney_cleared true --json` is the one way to set the flag (boolean only).
   - **Michigan principal-deal counter** (`engine/mi_deal_counter.py`, `data/overnight_drops/mi_principal_deals.json`, `send_gate.states.MI.principal_deal_limit`):
-    a rolling-12-month count of deals the operator closes as an unlicensed principal. `statutory_max` 5 is the figure the operator was told (MCL 339.2502b, NOT
-    independently read; the operator's own prompts say 4 once and 5 once), `operating_max` 4 is the hard stop; a deal counts through its 12-month anniversary and
+    a rolling-12-month count of deals the operator closes as an unlicensed principal. `statutory_max` 5 is the statute's volume figure ("more than 5 sales in any 12-month period", MCL 339.2502b(1)(a), text read 2026-11-27),
+    `operating_max` 4 is the hard stop; a deal counts through its 12-month anniversary and
     frees the day after. At the limit the gate refuses ALL automated Michigan outreach (listing inquiries and buyer notes), and an unreadable counter fails
     closed. `python -m engine.mi_deal_counter --status | --record "<label>" [--date] [--kind assignment|double_close|purchase] | --remove "<label>"`: record a deal
     when it is SIGNED. A Michigan attorney must confirm both numbers and what counts.
@@ -2481,6 +2481,42 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     (`"@domain"` in the DNC, never free webmail or a national franchise domain) covers every address there.
   - **No lost writes**: `file_lock` (flock) around queue / state / thread-ledger writes, `save_state` merges the CLI's DNC and `--resume` changes
     (`cli_epoch`), the sniper stages under the queue lock. Tests never open a real IMAP login.
+- **Mission sprint 2, 2026-11-27** (`tests/test_gv_reply_matcher.py`, `tests/test_national_autopilot.py` bottom section, `tests/test_mi_deal_counter.py`, `tests/test_detroit_blight_demo_engine.py`):
+  - **Michigan has THREE principal-vocation triggers** (MCL 339.2502b(1), 2016 PA 502, eff. 2017-03-29; statute text read 2026-11-27 on legislature.mi.gov, current
+    through PA 114 of 2026): more than 5 sales in any 12-month period; representing to the public that one is principally engaged in selling real estate; devoting over
+    50% of working time or more than 15 hours a week in any 6-month period to it (a fourth, (d), is for licensed salespersons). All apply to "an individual who is the
+    owner" and fall away if the owner engages a licensed broker for those sales. Software counts only the first (`engine/mi_deal_counter.py`, operating hard stop 4);
+    the second is enforced as a copy rule (`send_gate.states.MI.forbidden_words`: "principally engaged", "full-time investor", "real estate professional" ... refuse an
+    automated e-mail); the third is the operator's own hours and cannot be counted: `--status` prints all three. Open attorney questions: whether assigning a contract,
+    a double close or an LLC's sale counts as a sale of real estate by an individual owner, and whether current activity already meets the time trigger.
+  - **Pennsylvania stays hard blocked.** Act 52 of 2024 (SB 1173, enacted 2024-07-08, effective in 180 days = 2025-01-04; read on palegis.us): the bill text (PN 1782)
+    amends the broker / salesperson definitions, says the owner exclusion "shall not apply to a wholesale transaction", and adds Section 610 (the consumer may cancel
+    until midnight of the 30th day; refund within ten business days). No waiver language was found in that text, so "non-waivable" is unconfirmed.
+  - **Detroit engine filters**: RealToken / RealT entities are excluded outright (`EXCLUDED_OWNERS`, an operator-reported court-supervised proceeding, unverified here:
+    100 parcels on 2026-11-27); an EMERGENCY demolition (the pipeline flag, or a contract group named "Emergency ...") is tagged `LOT_VALUE_ONLY` and kept out of the
+    ranked rehab list (all 20 private pipeline cases were emergencies on 2026-11-27; a group dated in the past, e.g. "Emergency 10.15.2026", is already in the City's hands);
+    every parcel whose taxpayer mailing state is NJ prints in its own `NJ_TO_DETROIT` table (individuals' names and streets withheld, flagged for a Daniel's Law /
+    do-not-mail check before any letter). LIENS: MCL 117.4r lets a city obtain a lien for an unpaid blight fine (30+ days past due) only by RECORDING the order with the
+    register of deeds (effective on recording, expires 10 years after recording unless enforced; a principal-residence-exempt parcel can't be foreclosed for blight fines
+    alone); MCL 141.121(3) lets water / sewer charges 6+ months delinquent be certified to the tax roll as a lien. Neither shows in the data: order a title search and
+    require the seller to pay recorded liens off at closing. `--show-nj`, `--show-lot`.
+  - **Google Voice text replies** (`engine/gv_reply_matcher.py`, `process_voice`, `cmd_gv`): the operator's Voice number forwards texts / voicemails to Gmail
+    (`<mine>.<theirs>.<token>@txt.voice.google.com`, `voice-noreply@google.com`). The deal queue carries no agent phone numbers, so a text is attributed by (1) the phone
+    book (numbers linked with `--gv-link`, learned from the signature of an agent's e-mail reply, partner-queue phones), (2) the contact name Voice shows (full first +
+    last name only), (3) a house number + street word or a full agent name in the text; several matches are all kept (a wrongly quiet bump costs a day, a wrong bump
+    costs the relationship). An attributed text or voicemail after our e-mail is an answer: Touch 2 skips that house ("they texted you (Google Voice)", the board and the
+    sender share `touch2_skip_reason`), a relay header from a known number in any inbox counts even before the poller saw it, an "under contract" text marks the thread,
+    a "STOP" text puts the agent on the do-not-contact list, and one [CALL-NOW] alert goes out (unattributed ones at most once per number per 6 hours and with the exact
+    `--gv-link` command). `--gv-ignore PHONE` marks a personal number: its body is never fetched. `--gv-scan [--gv-days N]` is the read-only back-fill (marks applied, no
+    alerts, STOP requests printed as the `--dnc` command to run). The store `data/overnight_drops/gv_texts.json` holds numbers, street keys and Message-IDs, never
+    words. Live back-fill 2026-11-27: 89 messages in 9 days, 22 attributed, 21 numbers unattributed.
+  - **`_work/` and the disk** (2026-11-27): `data/overnight_drops/_work/` is 3.3 GB of scout scratch (w7 0.5 GB, w11 0.75 GB, ...); the live queue references `_work/s1125`
+    (a photo folder of a 9:30 TX release), `_work/w5` and `_work/w6`, so those stay; `buyers_batch.json` references `_work/buyers_R3.json` / `buyers_R5.json`. The Mac was at
+    11 GB free (95% used) after falling about 2 GB overnight; Docker Desktop's data (18 GB), `~/.cache` (5 GB: uv, huggingface, torch) and `~/Library/Caches` (3.6 GB) are
+    the larger regenerable items.
+  - **zsh does not split an unquoted `$VAR` into words** (the Mac's Terminal is zsh): a mutation harness built on `for f in $FILES` silently copied nothing and left
+    24 mutations stacked in the code until it was caught by the final test run and reversed. The harness is now a Python script that restores every file from memory in a
+    `finally` block and verifies the hashes at the end. Friday commands use literal arguments for the same reason.
 - **Tests never touch Gmail**: tests/conftest.py points IMAP at a closed local port (WHOLESALING_IMAP_HOST / _PORT),
   and tests/test_gmail_autopilot.py serves messages from a fake IMAP connection and records sends on a fake SMTP.
 
