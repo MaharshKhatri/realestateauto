@@ -155,7 +155,12 @@ IRON = [
     ("My lawyer will be in touch about this unsolicited email.", "OPT_OUT"),
     ("Is it still available?", "AMBIGUOUS"),
     ("Yes, are you a buyer or a realtor?", "AMBIGUOUS"),
-    ("Thanks.", "AMBIGUOUS"),
+    ("Thanks.", "COURTESY_CLOSE"),
+    ("Understandable. Thank you very much. Have a great Thanksgiving as well.", "COURTESY_CLOSE"),
+    ("Sounds good, will do.", "COURTESY_CLOSE"),
+    ("Yes it is available. What day and time work best for you?", "AMBIGUOUS"),
+    ("Available. Lockbox is on the door, go any time.", "AMBIGUOUS"),
+    ("Thanks, but it sold last week.", "UNDER_CONTRACT"),
     ("Let me check with the seller.", "AMBIGUOUS"),
     ("Not available anymore, it is not available.", "AMBIGUOUS"),
 ]
@@ -165,6 +170,14 @@ IRON = [
 def test_everything_else_is_iron_gate_with_a_named_scenario(hub, text, scenario):
     v = verdict(hub, text)
     assert not v.auto_ok and v.scenario == scenario, (v.scenario, v.reasons)
+
+
+def test_sold_as_is_and_being_sold_describe_the_condition_and_back_on_the_market_is_availability(hub):
+    assert verdict(hub, "Yes, it is back on the market. It is being sold as-is and will need work.").auto_ok
+    assert verdict(hub, "Available. Sold as is.").auto_ok
+    assert verdict(hub, "Back on the market.").auto_ok
+    assert verdict(hub, "It was sold last week.").scenario == "UNDER_CONTRACT"
+    assert verdict(hub, "Sold.").scenario == "UNDER_CONTRACT"
 
 
 def test_a_street_number_a_phone_a_license_and_a_zip_are_not_money(hub):
@@ -655,6 +668,40 @@ def test_noise_is_ignored_bounces_ooo_newsletters_voice_relays_unknown_senders_a
     io = FakeIO(hub, {("pool3", "inbox"): mail})
     out = engine(hub, io)
     assert out["auto_scheduled"] == out["queued_iron"] == out["queued_shadow"] == 0 and hub.an.load_approvals()["items"] == [] and io.selfmail == []
+
+
+def test_a_courtesy_close_is_kept_on_file_without_a_draft_or_an_alert(hub):
+    seed(hub)
+    io = FakeIO(hub, {("pool3", "inbox"): [inb(hub, "Understood, thank you. Have a great Thanksgiving.", uid=1)]})
+    out = engine(hub, io)
+    item, = hub.an.load_approvals()["items"]
+    assert out["queued_iron"] == 1 and item["scenario"] == "COURTESY_CLOSE" and item["status"] == "info" and item["body"] == ""
+    assert io.selfmail == [] and io.drafts == [] and io.sent == []
+    assert hub.mh.cmd_approvals.__name__                           # `--approvals list` shows pending only: an info entry is not a task
+
+
+def test_an_opt_out_from_someone_already_on_the_do_not_contact_list_raises_no_alert(hub):
+    seed(hub)
+    hub.na.atomic_write_json(hub.na.DNC_PATH, ["agent@brokerage.example.com"])
+    io = FakeIO(hub, {("pool3", "inbox"): [inb(hub, "no more", uid=1)]})
+    out = engine(hub, io)
+    assert out["already_stopped"] == 1 and out["queued_iron"] == 0 and io.selfmail == [] and hub.an.load_approvals()["items"] == []
+    other = FakeIO(hub, {("pool3", "inbox"): [inb(hub, "Please stop emailing me.", uid=2, sender="agent@brokerage.example.com")]})
+    hub.na.atomic_write_json(hub.na.DNC_PATH, [])
+    assert engine(hub, other)["queued_iron"] == 1                # not stopped yet: the operator is told
+
+
+def test_the_do_not_contact_list_in_the_senders_state_file_and_whole_domain_entries_count(hub):
+    st = seed(hub)
+    st["do_not_contact"] = ["@brokerage.example.com"]
+    assert hub.an.stopped(st, "agent@brokerage.example.com") and not hub.an.stopped(st, "x@other.example.com")
+    st["do_not_contact"] = ["agent@brokerage.example.com"]
+    io = FakeIO(hub, {("pool3", "inbox"): [inb(hub, "no more", uid=1)]})
+    out = hub.an.run_once(MON_10, io=io, st_main=st, queue=[], partners=[], rng=random.Random(1))
+    assert out["already_stopped"] == 1 and io.selfmail == []
+    m = inb(hub, "Yes available.")
+    res = hub.an.check_reply(m, good_body(hub), rec=index(hub, st).relate(m), io=io, st=st, now=MON_10, auto=False, state="MI")
+    assert not res.ok and any("do-not-contact" in p for p in res.problems)
 
 
 def test_a_mailbox_that_cannot_be_read_never_stops_the_others(hub):

@@ -54,7 +54,7 @@ RECEIPT_TAG = "[AUTO-QUAL-SENT]"
 ET_NAME = "America/New_York"
 
 SCENARIOS = ("AUTO_QUAL", "PRICE_FLOOR", "ATTACHMENT_RECEIVED", "BUYER_REPLY", "NO_ASSIGNMENTS", "POF_REQUEST", "UNDER_CONTRACT", "TITLE_LIEN", "OPT_OUT",
-             "AMBIGUOUS", "STATE_HOLD", "SPAM_FOLDER")
+             "AMBIGUOUS", "STATE_HOLD", "SPAM_FOLDER", "COURTESY_CLOSE")
 
 
 def drops() -> Path:
@@ -230,7 +230,7 @@ _NOISE = re.compile(r"(?i)\b(?:lic(?:ense)?|mls|nmls|dre|id|bre)\s*#?\s*:?\s*[a-
 _OPT_WORDS = re.compile(r"(?im)\b(?:stop|spam|harass\w*|unsolicited|lawyer|attorney general|legal action|sue you|cease and desist|report you|do not (?:contact|e-?mail|call|text|write)|"
                         r"don'?t (?:contact|e-?mail|call|text|write)|remove me|unsubscribe|opt[- ]?out|take me off|scam|fraud|illegal|never contact|leave me alone|"
                         r"not interested|no thanks|no thank you|wrong person|wrong number|block(?:ed)? you)\b|^\W*no more\W*$")
-_UNDER_CONTRACT = re.compile(r"(?i)\b(?:under contract|pending|contingen\w*|accepted (?:an )?offer|has an offer|have an offer|multiple offers|sold|closed|off (?:the )?market|"
+_UNDER_CONTRACT = re.compile(r"(?i)\b(?:under contract|pending|contingen\w*|accepted (?:an )?offer|has an offer|have an offer|multiple offers|(?<!being\s)(?<!be\s)sold(?!\s+as[- ]?is)|closed|off (?:the )?market|"
                              r"withdrawn|expired|back-?up|attorney(?: review)?|in review|taken|no longer)\b")
 _NO_ASSIGN = re.compile(r"(?i)\b(?:no assign\w*|assignments?|wholesal\w*|double[- ]?clos\w*|cash only|no (?:contract )?flip\w*|end[- ]buyer|assignable)\b")
 _POF = re.compile(r"(?i)\b(?:proof of funds|pof|emd|earnest|deposit|pre-?approv\w*|lender letter|bank statement|funds|financing)\b")
@@ -238,10 +238,13 @@ _TITLE = re.compile(r"(?i)\b(?:liens?|title (?:issue|problem|defect|company)|pro
 _PRICE_WORDS = re.compile(r"(?i)\b(?:asking|list(?:ed)? price|price|net|bottom line|lowest|minimum|floor|counter\w*|firm|best and final|highest and best|best offer|"
                           r"seller wants|wants at least|needs? to net|comps?|arv|appraisal|per square|per sq)\b")
 _MONEY = re.compile(r"\$\s?\d|\b\d{1,3}(?:,\d{3})+\b|\b\d{2,3}\s?[kK]\b|\b\d+(?:\.\d+)?\s?(?:k|grand|thousand|million|mil)\b|\b\d{4,7}\b")
-_AVAILABLE = re.compile(r"(?im)\b(?:still available|is available|it['’]?s available|currently available|available|still active|is active|active|on the market|still on the market|still open)\b|"
+_AVAILABLE = re.compile(r"(?im)\b(?:back on (?:the )?market|still available|is available|it['’]?s available|currently available|available|still active|is active|active|on the market|still on the market|still open)\b|"
                         r"\bmake (?:me |us )?an offer\b|\bsubmit (?:an|your) offer\b|\bsend (?:me |us )?(?:an|your) offer\b|\bwhat['’]?s your offer\b|"
                         r"\bhappy to (?:review|consider|look at)\b|\bsend (?:it|them) over\b|^\W*yes\b")
 _HARD_STOP = re.compile(r"(?im)\b(?:stop (?:e-?mailing|contacting|sending|writing)|unsubscribe|remove me|do not (?:contact|e-?mail|call)|don'?t (?:contact|e-?mail|call)|not interested|take me off|leave me alone)\b|^\W*no more\W*$")
+_SCHEDULE = re.compile(r"(?i)\b(?:what (?:day|time)|day and time|schedule|showing|appointment|tour|walk[- ]?through|lockbox|combo)\b")
+_COURTESY = re.compile(r"(?i)^\W*(?:thanks|thank you|thx|understood|understandable|sounds good|will do|noted|ok(?:ay)?|got it|great|perfect|no problem|you['’]?re welcome|"
+                       r"have a (?:great|good|wonderful|nice)|best of luck|take care)\b")
 _NEG_AVAILABLE = re.compile(r"(?i)\b(?:no longer available|not available|unavailable|isn['’]?t available|is not available|not active|no longer active)\b")
 
 
@@ -308,6 +311,8 @@ def classify(inb: Inbound, *, track: str = "deal", state: str | None = None, sta
         hit("ATTACHMENT_RECEIVED", "attachment: " + ", ".join(a.filename for a in real_attachments[:3]))
     if "?" in core:
         hit("AMBIGUOUS", "contains a question")
+    if _SCHEDULE.search(core):
+        hit("AMBIGUOUS", "a showing / scheduling / access request: the operator answers")
     if len(core) > 450:
         hit("AMBIGUOUS", "longer than a simple reply")
     positive = bool(_AVAILABLE.search(core)) and not _NEG_AVAILABLE.search(core)
@@ -320,12 +325,22 @@ def classify(inb: Inbound, *, track: str = "deal", state: str | None = None, sta
         hit("SPAM_FOLDER", "found in the Spam folder")
     if not iron:
         return Verdict("AUTO_QUAL", True, ["simple positive availability reply, nothing else in it"], core)
+    soft = {"not a plain positive availability / make-an-offer message"}
+    if all(why in soft or s in ("STATE_HOLD", "SPAM_FOLDER") for s, why in iron) and "?" not in core and len(core) <= 160 and _COURTESY.search(core):
+        return Verdict("COURTESY_CLOSE", False, ["a courtesy close (thanks / understood): nothing to answer"], core)
     order = {"OPT_OUT": 0, "BUYER_REPLY": 1, "UNDER_CONTRACT": 2, "NO_ASSIGNMENTS": 3, "POF_REQUEST": 4, "TITLE_LIEN": 5, "PRICE_FLOOR": 6, "ATTACHMENT_RECEIVED": 7,
              "STATE_HOLD": 8, "SPAM_FOLDER": 9, "AMBIGUOUS": 10}
     scenario = sorted((s for s, _ in iron), key=lambda s: order.get(s, 99))[0]
     if scenario in ("STATE_HOLD", "SPAM_FOLDER", "AMBIGUOUS") and any(s in order and order[s] < 8 for s, _ in iron):
         scenario = sorted((s for s, _ in iron if order[s] < 8), key=lambda s: order[s])[0]
     return Verdict(scenario, False, list(dict.fromkeys(reasons)), core)
+
+
+def stopped(st: dict[str, Any], address: str) -> bool:
+    """On the do-not-contact list: the sender's state file (the poller writes opt-outs there, incl. whole "@domain" entries) or the hand-kept do_not_contact.json."""
+    na = _na()
+    listed = {str(e).lower() for e in (st.get("do_not_contact") or [])} | na.load_dnc()
+    return na.dnc_hit(address, listed)
 
 
 def na_is_opt_out(core: str) -> bool:
@@ -383,6 +398,7 @@ TEMPLATES: dict[str, Callable[[str, str, str], str]] = {
     "STATE_HOLD": lambda first, street, state: _tpl(first, "Thanks for the reply. Let me read it carefully and get back to you today."),
     "SPAM_FOLDER": lambda first, street, state: _tpl(first, "Thanks for the reply. Let me read it carefully and get back to you today."),
     "OPT_OUT": lambda first, street, state: "",
+    "COURTESY_CLOSE": lambda first, street, state: "",
 }
 
 
@@ -679,7 +695,7 @@ def check_reply(inb: Inbound, body: str, *, rec: dict[str, Any] | None, io: Any,
     if rec is None:
         bad.append("the sender is not someone we wrote to (no matching record): replies go only to known recipients")
     to = inb.sender
-    if na.dnc_hit(to, na.load_dnc()):
+    if stopped(st, to):
         bad.append("the address is on the do-not-contact list")
     bounced = st.get("bounced") or {}
     if to in {str(b).lower() for b in (bounced.keys() if isinstance(bounced, dict) else bounced)}:
@@ -809,6 +825,8 @@ def queue_for_approval(inb: Inbound, verdict: Verdict, rec: dict[str, Any] | Non
              "date": inb.date.isoformat(), "attachments": [a.filename for a in inb.attachments],
              "expires": na.utc_iso(now + timedelta(hours=SHADOW_HOURS)) if mode == "shadow" else None}
     item = add_approval(entry)
+    if verdict.scenario == "COURTESY_CLOSE":                     # nothing to answer: kept on file for the record, no draft, no alert
+        return update_approval(item["id"], status="info")
     if item.get("alerted") or item.get("status") != "pending":
         return item
     if body:
@@ -840,7 +858,7 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
     """One pass over all five mailboxes. Returns counts only (never an address or a street)."""
     na = _na()
     rng = rng or random.Random()
-    out = {"read": 0, "matched": 0, "auto_scheduled": 0, "auto_sent": 0, "queued_iron": 0, "queued_shadow": 0, "cancelled": 0, "expired": 0, "errors": 0, "old": 0, "answered": 0}
+    out = {"read": 0, "matched": 0, "auto_scheduled": 0, "auto_sent": 0, "queued_iron": 0, "queued_shadow": 0, "cancelled": 0, "expired": 0, "errors": 0, "old": 0, "answered": 0, "already_stopped": 0}
     ctl = control()
     if not ctl["enabled"]:
         return out
@@ -892,6 +910,9 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
                 key = thread_key(rec, inb)
                 status = na.thread_status_of(na.normalize_street(rec.get("street")), None)
                 verdict = classify(inb, track=rec.get("track") or "deal", state=rec.get("state"), status=(status or {}).get("status"))
+                if verdict.scenario == "OPT_OUT" and stopped(st_main, inb.sender):
+                    out["already_stopped"] += 1                  # the poller already put them on the do-not-contact list: no alert
+                    continue
                 age_h = (now.astimezone(timezone.utc) - inb.date).total_seconds() / 3600
                 if verdict.auto_ok and key in st["auto_qual_sent_at"]:
                     verdict = Verdict("AMBIGUOUS", False, ["an automatic reply already went out on this thread (max 1)"], verdict.core)
