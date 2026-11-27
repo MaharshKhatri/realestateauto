@@ -4242,3 +4242,24 @@ def test_process_voice_itself_refuses_an_ignored_number_even_when_called_directl
     sent = []
     out = na.process_voice(hdr, "hi", na.load_state(), JOY_BOOK, SAT, lambda s, b: sent.append(s))
     assert out["ignored"] is True and out["new"] is False and sent == [] and na.gv.load(na.GV_PATH)["events"] == []
+
+
+# 2026-11-27: the sniper report prints the numbers behind each flag (ask, DOM, cut from the stated original, $/sf against the same-ZIP median)
+def test_sniper_metrics_state_only_what_the_listing_states_and_ignore_a_typo_original_price():
+    m = lsn().metrics({"list_price": 80_000, "sqft": 1000, "zip": "48228", "days_on_market": 13, "original_list_price": 100_000}, {"48228": 100.0})
+    assert m == {"ask": 80_000, "dom": 13, "orig": 100_000, "cut_pct": 20.0, "ppsf": 80.0, "zip_median_ppsf": 100.0, "ratio": 0.8}
+    typo = lsn().metrics({"list_price": 80_000, "sqft": 1000, "zip": "48228", "original_list_price": 400_000}, {})
+    assert typo["cut_pct"] is None and typo["orig"] is None and typo["ratio"] is None and typo["zip_median_ppsf"] is None
+    tiny = lsn().metrics({"list_price": 80_000, "sqft": 250, "zip": "48228"}, {"48228": 100.0})
+    assert tiny["ppsf"] is None and tiny["ratio"] is None                       # a sq-ft figure under 300 is not trusted
+    up = lsn().metrics({"list_price": 100_000, "sqft": 1000, "zip": "x", "original_list_price": 90_000}, {})
+    assert up["cut_pct"] is None                                              # a price above the stated original is not a cut
+
+
+def test_sniper_report_has_the_top_15_numbers_table(na, tmp_path):
+    sn = lsn()
+    item = {"address": "1 A St, Detroit, MI 48228", "street": "1 A St", "zip": "48228", "agent_name": "Pat", "sniper": {"signals": ["DROP10"], "office": "Acme", "agent_phone": "(313) 555-0100",
+            "verified_live": True, "metrics": {"ask": 79_000, "dom": 13, "cut_pct": 12.1, "ppsf": 52.5, "zip_median_ppsf": 83.2, "ratio": 0.63}}}
+    rep = sn.Report(pulled=1, flagged=1, staged=[item])
+    text = sn.write_report(rep, SN_NOW, {"price_drop_pct": 10, "price_drop_hours": 72}, out_dir=tmp_path).read_text()
+    assert "Top 15 with the numbers" in text and "| 1 | 1 A St | 48228 | DROP10 | $79,000 | 13 | 12.1% | 52.5 | 83.2 | 0.63 |" in text

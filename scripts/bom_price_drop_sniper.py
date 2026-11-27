@@ -188,6 +188,18 @@ def classify(row: dict[str, Any], prev: dict[str, Any] | None, now: datetime, cf
     return signals
 
 
+def metrics(row: dict[str, Any], bench: dict[str, float] | None) -> dict[str, Any]:
+    """The numbers behind a flag, for the report: ask, days on market, the stated original price and the cut from it (only when plausible: the feed has typos), ask per sq ft,
+    and that against the same-ZIP median of this pull (ratio 0.70 = priced 30% under its ZIP). None where the listing does not state the input."""
+    price, sqft, z = row.get("list_price"), row.get("sqft"), str(row.get("zip") or "")
+    orig = row.get("original_list_price")
+    cut = round((orig - price) / orig * 100, 1) if price and orig and 0.5 <= price / orig <= 1.0 and price < orig else None
+    ppsf = round(float(price) / float(sqft), 1) if price and sqft and sqft > 300 else None
+    ref = (bench or {}).get(z)
+    return {"ask": price, "dom": row.get("days_on_market"), "orig": orig if cut is not None else None, "cut_pct": cut, "ppsf": ppsf,
+            "zip_median_ppsf": round(ref, 1) if ref else None, "ratio": round(ppsf / ref, 2) if ppsf and ref else None}
+
+
 def update_seen(seen: dict[str, dict[str, Any]], row: dict[str, Any], now: datetime) -> None:
     key = listing_key(row)
     prev = seen.get(key) or {}
@@ -256,7 +268,8 @@ def candidate_item(row: dict[str, Any], signals: list[str], agent: dict[str, str
     item = {"id": f"SN-{now.astimezone(ET):%Y%m%d}-{state}-{row.get('zip')}-{slug}", "tier": "S", "state": state, "city": city, "zip": str(row.get("zip") or ""), "street": street,
             "address": f"{street}, {city}, {state} {row.get('zip')}", "ask": row.get("list_price"), "to": agent["email"], "agent_name": agent["name"], "subject": street, "status": "queued",
             "body": body, "boost": rank_boost(signals, row), "source": "listing_sniper",
-            "sniper": {"signals": signals, "listing_id": listing_key(row), "agent_phone": agent["phone"], "office": agent["office"], "staged": na.utc_iso(now)},
+            "sniper": {"signals": signals, "listing_id": listing_key(row), "agent_phone": agent["phone"], "office": agent["office"], "staged": na.utc_iso(now),
+                       "metrics": row.get("_metrics") or {}},
             "audit": {"office": {"name": agent["office"], "email": agent["office_email"]}, "broker": {"name": agent["broker"]}, "raw": pruned}}
     if state in na.CENTRAL:
         item["timezone"] = "America/Chicago"
@@ -332,6 +345,7 @@ def run(cfg: dict[str, Any], fetch: Callable[[str], list[dict[str, Any]]], now: 
             signals = classify(row, prev, now, tcfg, bench)
             update_seen(seen, row, now)
             if signals and not screen(row, tcfg):
+                row = {**row, "_metrics": metrics(row, bench)}
                 flagged.append((row, signals + (["LAND"] if str(row.get("property_type") or "") == "land" else [])))
     flagged.sort(key=lambda x: -rank_boost(x[1], x[0]))
     rep.flagged = len(flagged)
@@ -418,6 +432,12 @@ def write_report(rep: Report, now: datetime, cfg: dict[str, Any], *, out_dir: Pa
     for n, it in enumerate(rep.staged, 1):
         s = it["sniper"]
         lines.append(f"| {n} | {it['address']} | {'+'.join(s['signals'])} | {it['agent_name']} | {s['office']} | {'yes' if s.get('verified_live') else 'offline only'} | {s['agent_phone']} |")
+    lines += ["", "## Top 15 with the numbers (ask, days on market, cut from the stated original price, ask $/sq ft vs the same-ZIP median of this pull)", "",
+              "| # | Street | ZIP | Signal | Ask | DOM | Cut | $/sf | ZIP median $/sf | Ratio |", "|---:|---|---|---|---:|---:|---:|---:|---:|---:|"]
+    for n, it in enumerate(rep.staged[:15], 1):
+        m = (it["sniper"].get("metrics") or {})
+        lines.append(f"| {n} | {it['street']} | {it['zip']} | {'+'.join(it['sniper']['signals'])} | {'$' + format(m['ask'], ',.0f') if m.get('ask') else '-'} | {m.get('dom') if m.get('dom') is not None else '-'} | "
+                     f"{str(m['cut_pct']) + '%' if m.get('cut_pct') is not None else '-'} | {m.get('ppsf') or '-'} | {m.get('zip_median_ppsf') or '-'} | {m.get('ratio') or '-'} |")
     if rep.calls:
         lines += ["", "## Call these (no e-mail we may use)", "", "| Street | Agent | Phone | Signal |", "|---|---|---|---|"]
         lines += [f"| {c['street']} | {c['agent']} | {c['phone']} | {c['signals']} |" for c in rep.calls]
