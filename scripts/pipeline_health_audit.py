@@ -324,7 +324,10 @@ def build_world(session: Any, tmp: Path) -> World:
         t = w.targets[key]
         session.add(FirmReply(message_id=f"<{key}@audit-buyers.example>", target_id=t.id, stream="s1", from_email=t.email,
                               subject="As-is deals", status="answered", body_text="I agree to the terms."))
-    dl.set_walkthrough(session, lead.id, "Thu 2026-11-19 14:00", "Stacy Lister", "2026-11-18 16:22")
+    # a CONFIRMED window the launchpad still counts: the next Thursday after today (a fixed date goes stale: 2026-11-19 passed and the audit then "lost" the buyer walkthrough line)
+    from datetime import date as _d, timedelta as _td
+    _thu = _d.today() + _td(days=(3 - _d.today().weekday()) % 7 or 7)
+    dl.set_walkthrough(session, lead.id, f"Thu {_thu.isoformat()} 14:00", "Stacy Lister", f"{(_thu - _td(days=1)).isoformat()} 16:22")
     w.set_fees(20_000, locked={w.targets["locked"].email: 10_000})
     session.flush()
     return w
