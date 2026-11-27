@@ -361,7 +361,8 @@ def run(cfg: dict[str, Any], fetch: Callable[[str], list[dict[str, Any]]], now: 
             continue
         if not agent["email"]:
             if agent["phone"]:
-                rep.calls.append({"street": f"{street}, {row.get('city')}, {row.get('state')}", "agent": agent["name"], "phone": agent["phone"], "signals": "+".join(signals)})
+                rep.calls.append({"street": f"{street}, {row.get('city')}, {row.get('state')}", "agent": agent["name"], "phone": agent["phone"], "signals": "+".join(signals),
+                                  "zip": str(row.get("zip") or ""), "office": agent["office"], "metrics": row.get("_metrics") or {}})
             else:
                 rep.refused.append((street, "no agent e-mail or phone on the listing"))
             continue
@@ -373,8 +374,10 @@ def run(cfg: dict[str, Any], fetch: Callable[[str], list[dict[str, Any]]], now: 
         problems = na.copy_problems(na.clean_footer(item["body"]))
         if why and why[0] == "permanent":
             rep.refused.append((street, why[1][:150]))
-            if agent["phone"]:
-                rep.calls.append({"street": f"{street}, {row.get('city')}, {row.get('state')}", "agent": agent["name"], "phone": agent["phone"], "signals": "+".join(signals) + " (e-mail refused)"})
+            if agent["phone"] and not str(why[1]).startswith("pre-send gate [reo]") and "do-not-contact" not in str(why[1]):
+                # a bank-owned (REO) house is not called (not a wholesale seller) and neither is an agent who asked us to stop (the stop covers the person, not only the address)
+                rep.calls.append({"street": f"{street}, {row.get('city')}, {row.get('state')}", "agent": agent["name"], "phone": agent["phone"], "signals": "+".join(signals) + " (e-mail refused)",
+                                  "zip": str(row.get("zip") or ""), "office": agent["office"], "metrics": row.get("_metrics") or {}})
             continue
         if problems:
             rep.refused.append((street, "copy: " + "; ".join(problems[:2])))
@@ -439,8 +442,12 @@ def write_report(rep: Report, now: datetime, cfg: dict[str, Any], *, out_dir: Pa
         lines.append(f"| {n} | {it['street']} | {it['zip']} | {'+'.join(it['sniper']['signals'])} | {'$' + format(m['ask'], ',.0f') if m.get('ask') else '-'} | {m.get('dom') if m.get('dom') is not None else '-'} | "
                      f"{str(m['cut_pct']) + '%' if m.get('cut_pct') is not None else '-'} | {m.get('ppsf') or '-'} | {m.get('zip_median_ppsf') or '-'} | {m.get('ratio') or '-'} |")
     if rep.calls:
-        lines += ["", "## Call these (no e-mail we may use)", "", "| Street | Agent | Phone | Signal |", "|---|---|---|---|"]
-        lines += [f"| {c['street']} | {c['agent']} | {c['phone']} | {c['signals']} |" for c in rep.calls]
+        lines += ["", "## Call these (no e-mail we may use; bank-owned houses left out)", "",
+                  "| # | Street | ZIP | Signal | Ask | DOM | Cut | Ratio | Agent | Brokerage | Published phone |", "|---:|---|---|---|---:|---:|---:|---:|---|---|---|"]
+        for n, c in enumerate(rep.calls, 1):
+            m = c.get("metrics") or {}
+            lines.append(f"| {n} | {c['street']} | {c.get('zip', '')} | {c['signals']} | {'$' + format(m['ask'], ',.0f') if m.get('ask') else '-'} | {m.get('dom') if m.get('dom') is not None else '-'} | "
+                         f"{str(m['cut_pct']) + '%' if m.get('cut_pct') is not None else '-'} | {m.get('ratio') or '-'} | {c['agent']} | {c.get('office', '')} | {c['phone']} |")
     if rep.refused:
         lines += ["", "## Refused by a gate"] + [f"- {a}: {b}" for a, b in rep.refused[:60]]
     path = out_dir / f"sniper_{day}.md"

@@ -36,7 +36,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import detroit_blight_demo_engine as eng  # noqa: E402  (the same fetcher, filters and field list)
 
-LARA_URL = "https://cofs.lara.state.mi.us/CorpWeb/CorpSearch/CorpSearch.aspx"            # Michigan LARA Corporations Online Filing System: search by entity name
+LARA_URL = "https://mibusinessregistry.lara.state.mi.us/search/business"                  # Michigan LARA Business Registry: search by entity name (replaced the retired cofs.lara.state.mi.us on 2026-11-27)
 NJ_DORES_URL = "https://www.njportal.com/DOR/BusinessNameSearch/Search/BusinessName"      # NJ Division of Revenue and Enterprise Services business-name search
 OUT_DIR = ROOT / "data" / "detroit"
 FIELDS = eng.PARCEL_FIELDS

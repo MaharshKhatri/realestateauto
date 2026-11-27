@@ -154,7 +154,7 @@ def test_build_end_to_end_and_the_where_clause_is_read_only_and_escaped(mods):
 
 def test_registry_urls_and_every_family_have_a_name_to_search(mods):
     wh, _ = mods
-    assert wh.LARA_URL.startswith("https://cofs.lara.state.mi.us/") and wh.NJ_DORES_URL.startswith("https://www.njportal.com/")
+    assert wh.LARA_URL.startswith("https://mibusinessregistry.lara.state.mi.us/") and wh.NJ_DORES_URL.startswith("https://www.njportal.com/")
     assert {f.key for f in wh.FAMILIES} == {"VFMT", "UMBERTO", "RUPA", "NEWMILFORD", "GRAND"}
     assert all(f.registry_names for f in wh.FAMILIES)
     assert all(not f.mail_streets for f in wh.FAMILIES)                                        # no mailing street (possibly a home) is committed

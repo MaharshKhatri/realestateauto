@@ -2536,6 +2536,14 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   - **Disk**: the "3 GB creep" was macOS swap (10 GB in use, a new 1 GB swapfile created at 12:20 PM when the sender started), not the project (2 GB in all). A restart after the
     6:30 PM send window frees it. The disk is a swap-bound number: do not chase it with deletions.
   - **Reserve file**: `data/overnight_drops/primary_reserve.json` ({"slots", "until", "set"}), read by `primary_reserved()` in `account_cap`; another session must read that file or `--status`.
+- **Sniper in production, 2026-11-27 2 PM**: `--stage-queue` staged 80 openers HELD (55 distinct agent addresses: the queue keeps one opener per recipient, so an agent with nine
+  listings gets one note). Release is explicit and manual (`--release <ids>`); before releasing, every candidate was run through `na.refusal` (live MX, brokerage match, REO, state gate)
+  and `copy_problems`, and read for what the ratio hides: a multifamily's ratio uses ONE unit's sq ft (15836 Normandy is a real fire-damaged 2-unit fixer, not a lot); Detroit Land Bank,
+  "Government Owned", a 50% / tenant-in-common interest and condos are left out. `--daily on` (done) starts the sniper once a day after 6:30 AM ET with no `--auto-release`, so it
+  only stages and never releases; it stages every flag (BOM, DROP and STALE), all HELD. The phone-only list (a table with ask / DOM / cut / ratio / brokerage / published phone)
+  leaves out bank-owned houses and any agent on the do-not-contact list. The first released opener used the primary mailbox (free-mail recipient, inside its 3-a-day probation cap);
+  the rolling 24-hour cap of 25 is the real limit on how many of the released openers go today. The Michigan LARA search moved to
+  `https://mibusinessregistry.lara.state.mi.us/search/business` (the old `cofs.lara.state.mi.us` fails its TLS handshake; the new portal answers automated requests 403, so open it in a browser).
 - **Tests never touch Gmail**: tests/conftest.py points IMAP at a closed local port (WHOLESALING_IMAP_HOST / _PORT),
   and tests/test_gmail_autopilot.py serves messages from a fake IMAP connection and records sends on a fake SMTP.
 

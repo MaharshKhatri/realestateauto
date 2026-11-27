@@ -4263,3 +4263,15 @@ def test_sniper_report_has_the_top_15_numbers_table(na, tmp_path):
     rep = sn.Report(pulled=1, flagged=1, staged=[item])
     text = sn.write_report(rep, SN_NOW, {"price_drop_pct": 10, "price_drop_hours": 72}, out_dir=tmp_path).read_text()
     assert "Top 15 with the numbers" in text and "| 1 | 1 A St | 48228 | DROP10 | $79,000 | 13 | 12.1% | 52.5 | 83.2 | 0.63 |" in text
+
+
+def test_sniper_phone_list_leaves_out_bank_owned_houses_and_agents_who_asked_us_to_stop(na):
+    sn = lsn()
+    src = Path(sn.__file__).read_text()
+    assert 'not str(why[1]).startswith("pre-send gate [reo]") and "do-not-contact" not in str(why[1])' in src
+    assert src.count('"metrics": row.get("_metrics") or {}') >= 3            # both phone-only paths and the staged item carry the numbers
+    text = sn.write_report(sn.Report(pulled=1, flagged=1, calls=[{"street": "9 B St, Detroit, MI", "agent": "Pat", "phone": "(313) 555-0100", "signals": "STALE (e-mail refused)", "zip": "48227",
+           "office": "Acme Realty", "metrics": {"ask": 45000, "dom": 90, "cut_pct": None, "ratio": 0.5}}]), SN_NOW, {"price_drop_pct": 10, "price_drop_hours": 72}, out_dir=Path(__file__).parent / "_tmp_sniper").read_text()
+    import shutil
+    shutil.rmtree(Path(__file__).parent / "_tmp_sniper", ignore_errors=True)
+    assert "| 1 | 9 B St, Detroit, MI | 48227 | STALE (e-mail refused) | $45,000 | 90 | - | 0.5 | Pat | Acme Realty | (313) 555-0100 |" in text
