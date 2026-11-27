@@ -5,11 +5,14 @@ address below is invented.
 """
 from __future__ import annotations
 
+import contextlib
 import importlib
 import json
 import random
 import smtplib
 import sys
+import threading
+from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
@@ -62,6 +65,8 @@ def na(tmp_path, monkeypatch):
         mod = importlib.reload(mod)
     finally:
         sys.path.remove(str(ROOT / "scripts"))
+    from engine import mi_deal_counter
+    monkeypatch.setattr(mi_deal_counter, "COUNTER_PATH", tmp_path / "mi_principal_deals.json")      # a test never reads the operator's real Michigan counter
     mod.real_read_sent_index = mod.read_sent_index              # the fixture stubs it; one test exercises the real parser
     mod.TOUCH2_ENABLED = False                                   # the Touch-2 tests turn it on
     mod.HOT_ALERTS = False                                       # the [HOT] subject / desktop alert has its own tests; the legacy subject tests stay exact
@@ -3617,13 +3622,27 @@ def test_every_hard_blocked_state_is_refused_for_both_kinds_and_cannot_reach_smt
     assert na.send_item(gate_world(na, state, track), na.load_state(), SAT)["action"] == "refused" and na.sent_mail == []
 
 
-@pytest.mark.parametrize("state", ["MI", "FL", "KS"])
-def test_tier_one_states_take_price_free_inquiries_and_pure_buy_box_questions(na, state):
+@pytest.mark.parametrize("state", ["MI"])
+def test_michigan_the_tier_one_fast_close_state_takes_price_free_inquiries_and_pure_buy_box_questions(na, state):
     assert na.refusal(gate_world(na, state), ctx_for(na), LATER) is None
     assert na.refusal(buyer_note(state, "I'm an investor looking for fixers here. What is your buy box: areas, price range and rehab level?"), ctx_for(na), LATER) is None
 
 
-@pytest.mark.parametrize("state", ["FL", "MI", "KS", "AL"])
+@pytest.mark.parametrize("state", ["FL", "KS"])
+def test_florida_and_kansas_need_explicit_attorney_clearance_and_never_take_buyer_marketing(na, state):
+    deal = gate_world(na, state)
+    assert "needs explicit attorney clearance" in na.refusal(deal, ctx_for(na), LATER)[1]                      # a price-free inquiry waits for the flag
+    assert na.send_item(gate_world(na, state), na.load_state(), SAT)["action"] == "refused" and na.sent_mail == []
+    cleared = {**deal, "attorney_cleared": True, **({"zip": "66101"} if state == "KS" else {})}
+    assert na.refusal(cleared, ctx_for(na), LATER) is None                                                      # the explicit flag, and only it
+    for bad in ("yes", 1, "true", None, "True"):                                                                # only the boolean true counts
+        assert na.refusal({**cleared, "attorney_cleared": bad}, ctx_for(na), LATER) is not None, bad
+    note = buyer_note(state, "I'm an investor looking for fixers here. What is your buy box: areas, price range and rehab level?")
+    assert "inquiry-only" in na.refusal(note, ctx_for(na), LATER)[1]                                            # buyer / assignment marketing: never automated
+    assert "inquiry-only" in na.refusal({**note, "attorney_cleared": True}, ctx_for(na), LATER)[1]              # not even with the flag
+
+
+@pytest.mark.parametrize("state", ["MI", "AL"])
 @pytest.mark.parametrize("text,what", [
     ("I have 4412 Maple Ave under review, a 3/2 fixer. Want it?", "street address"),
     ("A 3 bed fixer listed at $64,900 would fit your box.", "price"),
@@ -3636,27 +3655,25 @@ def test_a_buyer_email_naming_an_uncontracted_property_address_price_or_photo_is
     assert na.send_item(buyer_note(state, text), na.load_state(), SAT)["action"] == "refused" and na.sent_mail == []
 
 
-def test_florida_michigan_and_kansas_listing_agent_inquiries_stay_open_and_the_operators_postal_line_is_not_a_property(na):
-    for state in ("FL", "MI", "KS"):
-        assert na.refusal(gate_world(na, state), ctx_for(na), LATER) is None
-    note = buyer_note("FL", "What is your buy box?")
+def test_michigan_inquiries_stay_open_and_the_operators_postal_line_is_not_a_property(na):
+    assert na.refusal(gate_world(na, "MI"), ctx_for(na), LATER) is None
+    note = buyer_note("MI", "What is your buy box?")
     assert "Iselin, NJ 08830" in note["body"] and na.refusal(note, ctx_for(na), LATER) is None
 
 
-def test_kansas_never_uses_the_word_option_in_any_email(na):
-    for track in ("deal", "partner"):
-        for word in ("option", "Options", "an OPTION to buy"):
-            it = gate_world(na, "KS", track)
-            it["body"] = it["body"].replace("Is it still available", f"Is there an {word}? Is it still available", 1) if track == "deal" else it["body"].replace("buy box", f"{word} buy box", 1)
-            why = na.refusal(it, ctx_for(na), LATER)
-            assert why and 'may not contain the word "option"' in why[1], (track, word)
+def test_kansas_never_uses_the_word_option_in_any_email_even_when_attorney_cleared(na):
+    for word in ("option", "Options", "an OPTION to buy"):
+        it = gate_world(na, "KS")
+        it["body"] = it["body"].replace("Is it still available", f"Is there an {word}? Is it still available", 1)
+        why = na.refusal({**it, "attorney_cleared": True, "zip": "66101"}, ctx_for(na), LATER)
+        assert why and 'may not contain the word "option"' in why[1], word
     assert na.refusal({**gate_world(na, "OH"), "body": gate_world(na, "OH")["body"].replace("Is it still available", "Is the option open? Is it still available", 1)}, ctx_for(na), LATER) is None   # only Kansas
 
 
 @pytest.mark.parametrize("zip_,city,state,ok", [("66101", "Kansas City", "KS", True), ("66104", "Kansas City", "KS", True), ("67211", "Wichita", "KS", True), ("64105", "Kansas City", "KS", False),
                                                 ("64108", "Kansas City", "KS", False), ("65201", "Columbia", "KS", False), ("63101", "St. Louis", "KS", False), ("64105", "Kansas City", "MO", False)])
 def test_missouri_zips_and_the_missouri_state_are_refused_in_a_kansas_city_scrape(na, zip_, city, state, ok):
-    it = {**gate_world(na, state), "zip": zip_, "city": city}
+    it = {**gate_world(na, state), "zip": zip_, "city": city, "attorney_cleared": True}
     why = na.refusal(it, ctx_for(na), LATER)
     assert (why is None) is ok
     if not ok:
@@ -3671,7 +3688,7 @@ def test_a_kansas_city_search_never_stages_a_missouri_listing(na, monkeypatch):
     mo_listing = boom(street="2 Missouri Ct", state="MO", city="Kansas City", email="b@gmail.com", zip="64105")
     leaked = boom(street="3 Leak Ct", state="KS", city="Kansas City", email="c@gmail.com", zip="64108")
     for zips in (["66101"], []):                                                                       # with the target's ZIPs, and with none: the gate is the second wall
-        cfg = sn_cfg(targets=[{"label": "KCK", "location": "Kansas City, KS", "state": "KS", "zips": zips}])
+        cfg = sn_cfg(targets=[{"label": "KCK", "location": "Kansas City, KS", "state": "KS", "zips": zips, "attorney_cleared": True}])
         ls_, st, ctx, fetch, _ = sn_world(na, monkeypatch, {"Kansas City, KS": [kck, mo_listing, leaked]})
         rep = ls.run(cfg, fetch, SN_NOW, st, {}, SN_Q, ctx, ctx)
         assert [it["street"] for it in rep.staged] == ["1 Kansas Ct"], zips
@@ -3790,3 +3807,185 @@ def test_the_thread_status_ledger_is_locked_too(na, monkeypatch):
     [t.start() for t in ts]
     [t.join() for t in ts]
     assert len(na.load_thread_status()) == 25
+
+
+
+# =====================================================================================================================================
+# 2026-11-26: --release / --hold syntax, locked queue operations, Michigan counter, FL / KS clearance, primary reserve vs the fragile cap
+# =====================================================================================================================================
+def _write_held_partners(na, ids, held):
+    na.atomic_write_json(na.PARTNER_QUEUE_PATH, {"items": [partner_item(n, id=i) for n, i in enumerate(ids)], "skip": [], "hold": list(held)})
+
+
+IDS = ["P-AG-OH-01", "P-AG-OH-02", "P-AG-IN-03", "P-OH-16", "P-IN-15"]
+
+
+def test_release_takes_space_separated_ids_and_repeated_flags_alike(na, capsys):
+    for argv in (["--release", "P-AG-OH-01", "P-AG-OH-02", "P-AG-IN-03"], ["--release", "P-AG-OH-01", "--release", "P-AG-OH-02", "--release", "P-AG-IN-03"],
+                 ["--release", "P-AG-OH-01", "P-AG-OH-02", "--release", "P-AG-IN-03"]):
+        write_deals(na, 1)
+        _write_held_partners(na, IDS, IDS)
+        assert na.main(argv) == 0
+        out = capsys.readouterr().out
+        assert {i["id"] for i in na.load_partner_queue() if i["held"]} == {"P-OH-16", "P-IN-15"}, argv
+        assert all(f"released: {i}" in out for i in ("P-AG-OH-01", "P-AG-OH-02", "P-AG-IN-03")), argv
+    write_deals(na, 1)
+    _write_held_partners(na, IDS, [])
+    assert na.main(["--hold", "P-OH-16", "P-IN-15"]) == 0                                    # --hold takes both forms too
+    assert {i["id"] for i in na.load_partner_queue() if i["held"]} == {"P-OH-16", "P-IN-15"}
+
+
+def test_release_dry_run_writes_nothing_and_reports_what_it_would_do(na, capsys):
+    write_deals(na, 1)
+    _write_held_partners(na, IDS, IDS)
+    before = na.PARTNER_QUEUE_PATH.read_bytes(), na.QUEUE_PATH.read_bytes()
+    assert na.main(["--release", "P-AG-OH-01", "P-AG-OH-02", "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "DRY RUN" in out and "released: P-AG-OH-01" in out
+    assert (na.PARTNER_QUEUE_PATH.read_bytes(), na.QUEUE_PATH.read_bytes()) == before
+    assert len([i for i in na.load_partner_queue() if i["held"]]) == 5
+
+
+def test_release_says_when_an_id_is_not_in_a_hold_list_or_is_still_covered_or_hand_only(na, capsys):
+    write_deals(na, 1)
+    items = [partner_item(0, id="P-AG-OH-01"), partner_item(1, id="P-IN-15", hand_only="warm by text: answer by hand"), partner_item(2, id="P-COVERED", name="Covered Co")]
+    items[2]["to"] = "buyer2@sameoffice.example.com"
+    na.atomic_write_json(na.PARTNER_QUEUE_PATH, {"items": items, "skip": [], "hold": ["P-AG-OH-01", "P-IN-15", "P-COVERED", "sameoffice.example.com"]})
+    assert na.main(["--release", "P-AG-OH-01", "P-IN-15", "P-COVERED", "NOPE-99"]) == 0
+    out = capsys.readouterr().out
+    assert "released: P-AG-OH-01" in out
+    assert "STILL HELD: P-IN-15 (hand-only" in out
+    assert "STILL HELD: P-COVERED (also covered by hold entry: sameoffice.example.com)" in out
+    assert "NOT IN ANY HOLD LIST: NOPE-99" in out
+    assert {i["id"] for i in na.load_partner_queue() if i["held"]} == {"P-COVERED"}
+
+
+def _qops():
+    sys.path.insert(0, str(ROOT / "scripts"))
+    try:
+        import queue_ops
+        return importlib.reload(queue_ops)
+    finally:
+        sys.path.remove(str(ROOT / "scripts"))
+
+
+def test_queue_ops_changes_happen_under_the_queue_lock_and_reread_the_file_inside_it(na, monkeypatch):
+    q = _qops()
+    write_deals(na, 2)
+    _write_held_partners(na, ["P-A", "P-B"], [])
+    took = []
+    real = na.file_lock
+
+    @contextlib.contextmanager
+    def spy(name, timeout=20.0):
+        took.append(name)
+        with real(name, timeout):
+            if len(took) == 1:                                              # another writer changes the file AFTER we asked for the lock but before we read
+                doc = na.read_json(na.PARTNER_QUEUE_PATH, {})
+                doc["hold"] = ["P-B"]
+                na.atomic_write_json(na.PARTNER_QUEUE_PATH, doc)
+            yield
+    monkeypatch.setattr(na, "file_lock", spy)
+    assert "P-A.note" in q.op_set("P-A", "note", "x")
+    assert took[0] == "queue"
+    doc = na.read_json(na.PARTNER_QUEUE_PATH, {})
+    assert doc["hold"] == ["P-B"] and [i for i in doc["items"] if i["id"] == "P-A"][0]["note"] == "x"      # the other writer's hold survived
+    q.op_append([{"id": "P-NEW", "to": "n@new.example.com"}], "partners")
+    assert "removed 1" in q.op_remove(["P-NEW"], "partners")
+    assert took.count("queue") == 3
+
+
+def test_queue_ops_validates_protected_fields_and_dry_runs(na, capsys):
+    q = _qops()
+    write_deals(na, 1)
+    _write_held_partners(na, ["P-A"], [])
+    before = na.PARTNER_QUEUE_PATH.read_bytes()
+    for field, value in (("held", False), ("id", "x"), ("attorney_cleared", "yes"), ("attorney_cleared", 1), ("hand_only", "x")):
+        with pytest.raises(ValueError):
+            q.op_set("P-A", field, value)
+    assert "attorney_cleared" in q.op_set("P-A", "attorney_cleared", True, dry=True) and na.PARTNER_QUEUE_PATH.read_bytes() == before
+    q.op_set("P-A", "attorney_cleared", True)
+    assert [i for i in na.load_partner_queue() if i["id"] == "P-A"][0]["attorney_cleared"] is True
+    with pytest.raises(ValueError):
+        q.op_set("NO-SUCH", "note", "x")
+    assert q.main(["set", "P-A", "hand_only", "x"]) == 2                                          # the CLI turns a refusal into an exit code, never a traceback
+    assert "appended 0, skipped 1" in q.op_append([{"id": "P-A", "to": "a@b.example.com"}], "partners")
+    with pytest.raises(ValueError):
+        q.op_append([{"id": "P-X"}], "partners")                                                  # no recipient
+
+
+def test_concurrent_queue_ops_and_holds_lose_nothing(na):
+    q = _qops()
+    write_deals(na, 1)
+    _write_held_partners(na, [f"P-{n}" for n in range(30)], [])
+    errors = []
+
+    def worker(k):
+        try:
+            for n in range(k, 30, 3):
+                q.op_set(f"P-{n}", "tag", f"t{n}")
+                na.main(["--hold", f"HOLD-{n}"])
+        except Exception as exc:                                                                  # noqa: BLE001
+            errors.append(exc)
+    ts = [threading.Thread(target=worker, args=(k,)) for k in range(3)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert not errors
+    doc = na.read_json(na.PARTNER_QUEUE_PATH, {})
+    assert {i["tag"] for i in doc["items"]} == {f"t{n}" for n in range(30)}
+    assert len(doc["hold"]) == 30
+
+
+def test_michigan_outreach_stops_at_the_principal_deal_limit_in_a_rolling_window(na):
+    from engine import mi_deal_counter as mc
+    today = datetime.now().date()
+    assert na.refusal(gate_world(na, "MI"), ctx_for(na), LATER) is None                              # no deals recorded: open
+    for n in range(3):
+        mc.record(f"deal-{n}", when=(today - timedelta(days=30 * n)).isoformat())
+    assert na.refusal(gate_world(na, "MI"), ctx_for(na), LATER) is None                              # one left: still open
+    assert mc.status(na.state_rules().entries["MI"].principal_deal_limit)["state"].startswith("WARN")
+    mc.record("deal-3", when=(today - timedelta(days=90)).isoformat())
+    for it in (gate_world(na, "MI"), buyer_note("MI", "What is your buy box?")):                       # at the limit: BOTH kinds stop
+        kind, why = na.refusal(it, ctx_for(na), LATER)
+        assert kind == "permanent" and "principal-deal limit is reached" in why
+    assert na.send_item(gate_world(na, "MI"), na.load_state(), SAT)["action"] == "refused" and na.sent_mail == []
+    assert na.refusal(gate_world(na, "OH"), ctx_for(na), LATER) is None                              # other states are not touched
+    mc.remove("deal-3")
+    mc.record("deal-old", when=(today - timedelta(days=400)).isoformat())                            # a deal older than the window does not count
+    assert na.refusal(gate_world(na, "MI"), ctx_for(na), LATER) is None
+    mc.COUNTER_PATH.write_text("{not json", encoding="utf-8")                                        # an unreadable counter fails CLOSED
+    assert "unreadable" in na.refusal(gate_world(na, "MI"), ctx_for(na), LATER)[1]
+
+
+def test_a_primary_reserve_larger_than_the_fragile_cap_just_means_zero_primary_sends(na, monkeypatch):
+    now = datetime(2026, 11, 27, 8, 35, tzinfo=ET)
+    st = na.load_state()
+    prim = SimpleNamespace(id="primary", primary=True, partner_first=False, label="primary", user="p@gmail.com")
+    monkeypatch.setattr(na, "fragile_cap", lambda st_, acct, now_: 3 if acct.primary else None)
+    monkeypatch.setattr(na, "primary_reserved", lambda now_: 10)
+    assert na.account_cap(prim, st, now) == 0                                                         # max(0, 3 - 10): no error, no negative
+    monkeypatch.setattr(na, "primary_reserved", lambda now_: 3)
+    assert na.account_cap(prim, st, now) == 0                                                         # reserving the whole fragile cap is the same thing, stated plainly
+    monkeypatch.setattr(na, "primary_reserved", lambda now_: 0)
+    assert na.account_cap(prim, st, now) == 3
+
+
+def test_the_sniper_refuses_florida_and_kansas_targets_unless_the_operator_marked_them_attorney_cleared(na):
+    ls = lsn()
+    for st in ("FL", "KS"):
+        assert "needs explicit attorney clearance" in ls.target_blocked(st)
+        assert ls.target_blocked(st, True) is None
+    assert ls.target_blocked("MI") is None and ls.target_blocked("OH") is None
+    assert "blocked state" in ls.target_blocked("NJ") and "blocked state" in ls.target_blocked("MO", True)             # a clearance never opens a hard-blocked state
+
+
+def test_the_shipped_sniper_config_is_detroit_metro_detroit_and_ohio_only():
+    cfg = lsn().load_config()
+    states = {t["state"] for t in cfg["targets"]}
+    zips = {z for t in cfg["targets"] for z in t["zips"]}
+    assert states == {"MI", "OH"}
+    assert {"48219", "48228", "48227", "48224", "48234", "48235", "48238", "48221", "48223", "48212", "48204", "48205"} <= zips          # the 12 Detroit ZIPs
+    assert {"48340", "48341", "48342", "48125", "48127", "48239", "48240", "48225", "48021", "48089", "48091", "48141"} <= zips          # the metro suburbs
+    assert {"43205", "43206", "43219", "43224", "45227"} <= zips                                                                         # Ohio
+    assert not any(z.startswith(("32", "66", "67")) for z in zips)                                                                        # no Jacksonville, no Kansas
+    assert not any(t.get("attorney_cleared") for t in cfg["targets"])                                                                      # no target ships pre-cleared

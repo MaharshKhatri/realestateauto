@@ -1,4 +1,5 @@
-# Back-on-Market (BOM) and big-price-drop sniper (scripts/bom_price_drop_sniper.py), 2026-11-27.
+# Back-on-Market (BOM) and big-price-drop sniper (scripts/bom_price_drop_sniper.py). Refocused 2026-11-26 on Detroit / Wayne County, Metro Detroit and Ohio:
+# Florida and Kansas targets were REMOVED (the state gate now requires explicit attorney clearance for any FL / KS e-mail and refuses buyer marketing there).
 # Every morning it pulls the active listings of the places below, remembers each listing's price and status from day to day, and flags the two moments an
 # agent is most willing to talk: a house that just fell out of contract and came back (BOM), and a house whose price just came down 10% or more.
 # It then stages a price-free "is it still available?" opener for the listing agent, held until the operator releases it.
@@ -13,16 +14,17 @@ version: 1
 bom_hours: 72                 # a house that went back to for-sale this recently
 price_drop_pct: 10            # priced at least this far under the highest price we have seen (or its stated original price) ...
 price_drop_hours: 72          # ... when the drop became visible inside this window
-ask_min: 50000
-ask_max: 450000
+ask_min: 15000                # Detroit's distressed houses list low; the suburb and Ohio targets below set their own floor
+ask_max: 350000
 property_types: [single_family, multi_family, duplex_triplex]
-max_candidates: 60            # staged per run, best first (BOM, then the biggest drops)
+max_candidates: 80            # staged per run, best first (BOM, then the biggest drops)
 verify_top: 40                # the best N get the live checks (MX record + the agent's own brokerage site); the rest only the offline checks
 max_minutes: 40               # stop pulling after this long
-land_ask_min: 15000        # vacant land (Jacksonville targets only) must sit in this band
+land_ask_min: 15000        # vacant land (a target that lists `land` in its property_types) must sit in this band
 land_ask_max: 55000
 stale_dom: 60                 # a listing 60+ days on the market AND priced under 80% of its ZIP's median ($ per sq ft; land: the price) is a signal too
 targets:                      # a ZIP per target (location is exactly what the search takes; state decides the gate; a result outside `zips` or the state is dropped)
+  # Detroit (Wayne County): the 12 ZIPs the blight / demolition engine ranks (scripts/detroit_blight_demo_engine.py)
   - {label: "Detroit 48219", location: "48219", state: MI, zips: ["48219"]}
   - {label: "Detroit 48228", location: "48228", state: MI, zips: ["48228"]}
   - {label: "Detroit 48227", location: "48227", state: MI, zips: ["48227"]}
@@ -30,18 +32,28 @@ targets:                      # a ZIP per target (location is exactly what the s
   - {label: "Detroit 48234", location: "48234", state: MI, zips: ["48234"]}
   - {label: "Detroit 48235", location: "48235", state: MI, zips: ["48235"]}
   - {label: "Detroit 48238", location: "48238", state: MI, zips: ["48238"]}
-  - {label: "Jacksonville 32206", location: "32206", state: FL, zips: ["32206"], property_types: [single_family, multi_family, duplex_triplex, land]}
-  - {label: "Jacksonville 32208", location: "32208", state: FL, zips: ["32208"], property_types: [single_family, multi_family, duplex_triplex, land]}
-  - {label: "Jacksonville 32209", location: "32209", state: FL, zips: ["32209"], property_types: [single_family, multi_family, duplex_triplex, land]}
-  - {label: "Jacksonville 32210", location: "32210", state: FL, zips: ["32210"], property_types: [single_family, multi_family, duplex_triplex, land]}
-  - {label: "Jacksonville 32211", location: "32211", state: FL, zips: ["32211"], property_types: [single_family, multi_family, duplex_triplex, land]}
-  - {label: "Jacksonville 32218", location: "32218", state: FL, zips: ["32218"], property_types: [single_family, multi_family, duplex_triplex, land]}
-  - {label: "Jacksonville 32254", location: "32254", state: FL, zips: ["32254"], property_types: [single_family, multi_family, duplex_triplex, land]}
-  - {label: "Kansas City KS / Wichita 66101", location: "66101", state: KS, zips: ["66101"]}
-  - {label: "Kansas City KS / Wichita 66102", location: "66102", state: KS, zips: ["66102"]}
-  - {label: "Kansas City KS / Wichita 66103", location: "66103", state: KS, zips: ["66103"]}
-  - {label: "Kansas City KS / Wichita 66104", location: "66104", state: KS, zips: ["66104"]}
-  - {label: "Kansas City KS / Wichita 66106", location: "66106", state: KS, zips: ["66106"]}
-  - {label: "Kansas City KS / Wichita 67211", location: "67211", state: KS, zips: ["67211"]}
-  - {label: "Kansas City KS / Wichita 67213", location: "67213", state: KS, zips: ["67213"]}
-  - {label: "Kansas City KS / Wichita 67216", location: "67216", state: KS, zips: ["67216"]}
+  - {label: "Detroit 48221", location: "48221", state: MI, zips: ["48221"]}
+  - {label: "Detroit 48223", location: "48223", state: MI, zips: ["48223"]}
+  - {label: "Detroit 48212", location: "48212", state: MI, zips: ["48212"]}
+  - {label: "Detroit 48204", location: "48204", state: MI, zips: ["48204"]}
+  - {label: "Detroit 48205", location: "48205", state: MI, zips: ["48205"]}
+  # Metro Detroit suburbs with strong spreads and no Detroit-city licensing questions
+  - {label: "Pontiac 48340", location: "48340", state: MI, zips: ["48340"], ask_min: 40000}
+  - {label: "Pontiac 48341", location: "48341", state: MI, zips: ["48341"], ask_min: 40000}
+  - {label: "Pontiac 48342", location: "48342", state: MI, zips: ["48342"], ask_min: 40000}
+  - {label: "Dearborn Heights 48125", location: "48125", state: MI, zips: ["48125"], ask_min: 40000}
+  - {label: "Dearborn Heights 48127", location: "48127", state: MI, zips: ["48127"], ask_min: 40000}
+  - {label: "Redford 48239", location: "48239", state: MI, zips: ["48239"], ask_min: 40000}
+  - {label: "Redford 48240", location: "48240", state: MI, zips: ["48240"], ask_min: 40000}
+  - {label: "Harper Woods 48225", location: "48225", state: MI, zips: ["48225"], ask_min: 40000}
+  - {label: "Eastpointe 48021", location: "48021", state: MI, zips: ["48021"], ask_min: 40000}
+  - {label: "Warren 48089", location: "48089", state: MI, zips: ["48089"], ask_min: 40000}
+  - {label: "Warren 48091", location: "48091", state: MI, zips: ["48091"], ask_min: 40000}
+  - {label: "Inkster 48141", location: "48141", state: MI, zips: ["48141"], ask_min: 40000}
+  # Ohio (R.C. 5301.95 form applies; Columbus + Cincinnati)
+  - {label: "Columbus 43205", location: "43205", state: OH, zips: ["43205"], ask_min: 40000, ask_max: 300000}
+  - {label: "Columbus 43206", location: "43206", state: OH, zips: ["43206"], ask_min: 40000, ask_max: 300000}
+  - {label: "Columbus 43219", location: "43219", state: OH, zips: ["43219"], ask_min: 40000, ask_max: 300000}
+  - {label: "Columbus 43224", location: "43224", state: OH, zips: ["43224"], ask_min: 40000, ask_max: 300000}
+  - {label: "Cincinnati 45227", location: "45227", state: OH, zips: ["45227"], ask_min: 40000, ask_max: 300000}
+  # Removed 2026-11-26 (the gate refuses them without attorney clearance): Jacksonville FL 32206 32208 32209 32210 32211 32218 32254; Kansas City KS / Wichita 66101-66106 67211 67213 67216

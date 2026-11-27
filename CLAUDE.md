@@ -2439,19 +2439,43 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     under_contract|sold|dead|active`, `--list-threads`) suppresses bumps on a deal that is under contract or sold; an operator mark is never
     overwritten by a reply-derived one. Reply text is classified by `engine/hot_reply_alerts.classify_thread_status`.
   - **State matrix** (`config/state_profiles.yaml` `send_gate.states`, `engine/send_state_gate.py`, `scripts/state_gate.py`): fail-closed. Hard blocked:
-    NJ IL OK SC PA KY IA VA DE RI OR CT MO LA WA AR. Tier 1 `MI` / `FL` / `KS` allowed with `no_property_marketing` (no street address, price or photo in
-    buyer copy: Florida never advertises uncontracted property, Fla. Stat. 475.43); KS also `forbidden_words: [option]` and `require_zip_prefixes:
-    [66, 67]` (a Missouri ZIP or city is refused: MO SB 973). Tier 2 `OH` (R.C. 5301.95 form), `IN` (exact IC 32-21-16.5-4 sentence + legal name; commercial / land
-    exempt only by `property_class`), `TX` is `inquiry_only` (price-free seller inquiries; no buyer marketing, no uncontracted address / price / photo),
-    `TN`, `AL`. The statutory bases are the operator's, not independently verified by this code; every entry says so and names the attorney clearance
-    still pending. `scripts/state_gate.py --list | --check | --queues | --add`.
+    NJ IL OK SC PA KY IA VA DE RI OR CT MO LA WA AR. **Michigan is the Tier-1 fast-close state** (`allowed`, `no_property_marketing`: no street address, price
+    or photo in a buyer e-mail) with a tracked principal-deal counter (below). **Florida and Kansas were downgraded 2026-11-26** (Claude 2's primary-source
+    audit, operator-supplied and not independently read here: Fla. Stat. 475.43, KREC April 2026 newsletter, K.S.A. 58-3035): both are `inquiry_only` (buyer
+    or assignment marketing is never automated) with `requires_item_clearance: true`, so even a price-free listing inquiry goes only when the queue item carries
+    the boolean `attorney_cleared: true` (or the entry says `attorney: cleared`); Kansas also keeps `forbidden_words: [option]` and `require_zip_prefixes:
+    [66, 67]` (a Missouri ZIP or city is refused: MO SB 973). Tier 2 `OH` (R.C. 5301.95 form), `IN` (exact IC 32-21-16.5-4 sentence + legal name; commercial /
+    land exempt only by `property_class`), `TX` is `inquiry_only` (price-free seller inquiries only), `TN`, `AL`. `scripts/state_gate.py --list | --check |
+    --queues | --add`; `scripts/queue_ops.py set ID attorney_cleared true --json` is the one way to set the flag (boolean only).
+  - **Michigan principal-deal counter** (`engine/mi_deal_counter.py`, `data/overnight_drops/mi_principal_deals.json`, `send_gate.states.MI.principal_deal_limit`):
+    a rolling-12-month count of deals the operator closes as an unlicensed principal. `statutory_max` 5 is the figure the operator was told (MCL 339.2502b, NOT
+    independently read; the operator's own prompts say 4 once and 5 once), `operating_max` 4 is the hard stop; a deal counts through its 12-month anniversary and
+    frees the day after. At the limit the gate refuses ALL automated Michigan outreach (listing inquiries and buyer notes), and an unreadable counter fails
+    closed. `python -m engine.mi_deal_counter --status | --record "<label>" [--date] [--kind assignment|double_close|purchase] | --remove "<label>"`: record a deal
+    when it is SIGNED. A Michigan attorney must confirm both numbers and what counts.
+  - **Detroit blight + demolition + parcel-owner engine** (`scripts/detroit_blight_demo_engine.py`, read-only, sends nothing): joins the City of Detroit Open Data
+    ArcGIS services on services2.arcgis.com (`city_demolition_pipeline`, `blight_tickets`, `parcel_file_current`, `city_contracted_demolitions`,
+    `city_completed_demolitions`; the portal host data.detroitmi.gov, robots `Crawl-delay: 60`, is never requested) through `core.http.PoliteSession` with a generic
+    User-Agent. Unpaid "Responsible by Default" tickets since 2021 are paged per ZIP and summed client-side (the server-side group-by + sort times out); only
+    parcels with 3+ tickets or $1,500+ (or on the pipeline) are joined to the Assessor layer. Dropped: city / land-bank / government / lender owners, anything not
+    improved class-401 residential, parcels demolished (completed layer, asked only about survivors) or under a demolition contract. 100-point score: 30 open
+    pipeline case + 25 out-of-state or non-Detroit-Michigan mailing + 20 (3+ tickets or $1,500+) + 15 liquid ZIP + 10 entity owner. Printed output shows entity names
+    (a free Michigan LARA lookup resolves them) and withholds individuals' and estates' names; the full local CSV is `data/detroit/targets_<date>.csv` (git-ignored,
+    chmod 600). First contact with an individual is a letter, never the sender. 2026-11-26 first run: 12,435 ranked private targets, 20 on the open demolition
+    pipeline of 38, 430 requests in 443 s.
+  - **Release / hold syntax and the locked queue helper**: `--hold` / `--release` take `A B C` or repeated flags and print `released` / `STILL HELD (another hold
+    entry covers it | hand-only)` / `NOT IN ANY HOLD LIST` per id; `--dry-run` writes nothing. `scripts/queue_ops.py` (list / show / hold / release / set / append /
+    remove) is the only safe way for another Claude session to change the queue JSONs: it takes the `queue` file lock, re-reads inside it and writes atomically;
+    `held` and `id` cannot be set, `attorney_cleared` only to a boolean, `hand_only` needs a reason. `--reserve-primary N` larger than the primary's fragile cap is
+    not an error: the primary's automated cap is `max(0, cap - N)`, i.e. zero (the operator's manual primary sends are not counted against it).
   - **Hot replies** (`engine/hot_reply_alerts.py`): a human reply in any mailbox sends `[CALL-NOW] <street> (<hub>): <name>` to the operator at once
     (name, phone from the signature or listing record, 3-line excerpt, recommended action; out-of-office and bounces filtered) plus an optional desktop
     notification; the poller runs every 3 minutes.
   - **Price-drop / BOM sniper** (`scripts/bom_price_drop_sniper.py`, `config/sniper_targets.yaml`; daemon hook off until `--daily on`): robots.txt-
-    checked (fail closed), photo fields stripped (no `ap.rdcpix.com`), 22 ZIPs in Detroit / Jacksonville (SFH + $15K-$55K land) / Kansas City KS / Wichita;
+    checked (fail closed), photo fields stripped (no `ap.rdcpix.com`), originally 22 ZIPs in Detroit / Jacksonville (SFH + $15K-$55K land) / Kansas City KS / Wichita (refocused below);
     detects 10%+ drops, back-on-market in 72 h, 60+ DOM below the ZIP benchmark; verifies MX, brokerage domain, non-role inbox, no duplicates; stages
-    price-free condition / photo openers HELD. `--dry-run`, `--stage-queue`, `--release-staged`. A Realtor.com refusal pauses it (ToS risk is the operator's).
+    price-free condition / photo openers HELD. Refocused 2026-11-26 on 29 targets: the 12 Detroit ZIPs, Metro Detroit suburbs (Pontiac, Dearborn Heights, Redford,
+    Harper Woods, Eastpointe, Warren, Inkster) and Columbus / Cincinnati; no Florida or Kansas targets (a target may carry `attorney_cleared: true`). `--dry-run`, `--stage-queue`, `--release-staged`. A Realtor.com refusal pauses it (ToS risk is the operator's).
   - **Mailbox health**: a mailbox over 2.5% hard bounces in 7 days (5+ sends) is "fragile" (2-3 sends a day, free-mail recipients only; custom domains
     routed to healthy mailboxes); `--reserve-primary N --until WHEN` keeps primary slots for the operator's manual sends. A company-domain opt-out
     (`"@domain"` in the DNC, never free webmail or a national franchise domain) covers every address there.

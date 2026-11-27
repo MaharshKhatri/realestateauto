@@ -147,31 +147,34 @@ send_gate:
       no_property_marketing: true
     MI:
       status: allowed
-      reviewed: 2026-11-27
+      reviewed: 2026-11-26
       attorney: pending
-      basis: "Michigan has no wholesaling statute (Mich. Admin. Code R 339.22319 rescinded 2017, no deal cap per the operator's matrix; operator research 2026-11-26 found none). Price-free seller / listing-agent inquiries and pure buy-box notes only: no uncontracted property address, price or photo in a buyer e-mail."
+      basis: "Tier-1 fast-close state. Michigan has no wholesaling statute per the operator's research (HB 5366 stalled since 12/2025, not independently checked), but MCL 339.2502b is understood to limit an unlicensed principal to a handful of deals in 12 months: the sender tracks the count (principal_deal_limit) and refuses ALL new Michigan outreach once the operating limit is reached. Price-free seller / listing-agent inquiries and pure buy-box notes only: no uncontracted property address, price or photo in a buyer e-mail."
       sources:
-        - "Operator statutory matrix, 2026-11-27 directive"
-        - "data/overnight_drops/compliance_standing_order_playbook.md Part 3c (no statute found; not attorney-confirmed)"
+        - "Operator statutory matrix, 2026-11-26 directive (Claude 2 primary-source audit; statute NOT independently read by this code)"
+        - "data/overnight_drops/compliance_standing_order_playbook.md Part 3c (no wholesaling statute found; not attorney-confirmed)"
       no_property_marketing: true
+      principal_deal_limit: {statute: "MCL 339.2502b (operator-supplied, not independently verified; the operator's prompts say 4 in one line and 5 in another)", statutory_max: 5, operating_max: 4, window_months: 12, warn_at_remaining: 1}
     FL:
-      status: allowed
-      reviewed: 2026-11-27
+      status: inquiry_only
+      reviewed: 2026-11-26
       attorney: pending
-      basis: "No Florida wholesaling statute per the operator's matrix; STRICT red line: never advertise an uncontracted property (Fla. Stat. 475.43 is treated as a felony risk), so only price-free listing-agent inquiries and pure buy-box standing-order notes may go. I did not verify the statute independently."
+      basis: "Downgraded 2026-11-26 on Claude 2's primary-source audit (operator-supplied, statutes not independently read here): Fla. Stat. 475.43 voids contracts that lack substantial consideration (a $0 refundable inspection-out assignment) and unlicensed marketing is treated as a third-degree felony with no land exception. No automated buyer or assignment marketing at all; a price-free listing inquiry goes only on an item carrying attorney_cleared: true."
       sources:
-        - "Operator statutory matrix, 2026-11-27 directive; Fla. Stat. ch. 475 (not independently read)"
+        - "Operator statutory matrix + Claude 2 primary-source legal audit, 2026-11-26; Fla. Stat. 475.43 (not independently read)"
       no_property_marketing: true
+      requires_item_clearance: true
     KS:
-      status: allowed
-      reviewed: 2026-11-27
+      status: inquiry_only
+      reviewed: 2026-11-26
       attorney: pending
-      basis: "No Kansas wholesaling statute and no transfer tax per the operator's matrix. Red lines: never cross State Line Road into Missouri (MO SB 973 14-day pre-contract trap), never use option contracts (K.S.A. 58-3035, so the word 'option' is refused in every Kansas e-mail), no uncontracted property in buyer e-mails. I did not verify the statutes independently."
+      basis: "Downgraded 2026-11-26 on Claude 2's primary-source audit (operator-supplied, not independently read here): the KREC April 14, 2026 newsletter says selling a contract interest requires a Kansas real estate license, and KREC has had cease-and-desist power since July 1, 2024. No automated buyer or assignment marketing; a price-free listing inquiry goes only on an item carrying attorney_cleared: true. Red lines kept: never cross State Line Road into Missouri (MO SB 973), the word 'option' is refused in every Kansas e-mail (K.S.A. 58-3035)."
       sources:
-        - "Operator statutory matrix, 2026-11-27 directive; K.S.A. 58-3035 (not independently read)"
+        - "Operator statutory matrix + Claude 2 primary-source legal audit (KREC newsletter 2026-04-14), 2026-11-26; K.S.A. 58-3035 (not independently read)"
       no_property_marketing: true
       forbidden_words: ["option"]
       require_zip_prefixes: ["66", "67"]
+      requires_item_clearance: true
     NC:
       status: inquiry_only
       reviewed: 2026-11-19

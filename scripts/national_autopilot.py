@@ -132,7 +132,7 @@ def state_block(item: dict[str, Any], body: str | None = None) -> str | None:
     that is really sent, never on a draft that a later edit could change."""
     text = body if body is not None else clean_footer(str(item.get("body") or ""))
     return sg.blocked_reason(item.get("state"), sg.kind_of(item), text, state_rules(), zip=str(item.get("zip") or ""), city=str(item.get("city") or ""),
-                             property_class=str(item.get("property_class") or ""))
+                             property_class=str(item.get("property_class") or ""), item_cleared=item.get("attorney_cleared") is True)
 # earliest ET (hour, minute) for a recipient's state: 8:30 AM local
 CENTRAL = {"TX", "OK", "IL", "MO", "AR", "LA", "MS", "AL", "WI", "MN", "IA", "KS", "NE", "SD", "ND", "TN"}
 MOUNTAIN = {"CO", "NM", "UT", "WY", "MT", "ID", "AZ"}
@@ -2853,20 +2853,45 @@ def cmd_dry_run(args: argparse.Namespace) -> int:
 
 @with_lock("queue")
 def cmd_hold(args: argparse.Namespace) -> int:
+    """`--hold` / `--release` accept `A B C` or `--release A --release B`. Everything is verified and printed: what was released, what is STILL held
+    (another hold entry covers it), and any id that is not in a hold list at all. `--dry-run` writes nothing."""
+    dry = bool(getattr(args, "dry_run", False))
+    want_hold, want_release = list(args.hold or []), list(args.release or [])
+    listed: set[str] = set()
+    after: dict[str, list[str]] = {}
     for path in (QUEUE_PATH, PARTNER_QUEUE_PATH):              # the needle is matched against the deal file and the partner file
         if path is PARTNER_QUEUE_PATH and not path.exists():
             continue
         q = partner_file(path) if path is PARTNER_QUEUE_PATH else (read_json(path, {}) or {})
         hold = list(q.get("hold") or [])
-        for needle in args.hold or []:
+        for needle in want_hold:
             if needle not in hold:
                 hold.append(needle)
-        for needle in args.release or []:
+        for needle in want_release:
+            if any(h.lower() == needle.lower() for h in hold):
+                listed.add(needle.lower())
             hold = [h for h in hold if h.lower() != needle.lower()]
+        after[path.name] = hold
         q["hold"] = hold
-        atomic_write_json(path, q)
-        print(f"{path.name} hold list: {hold}")
-    print("held now: " + ", ".join(f"{i['id']} {i['street']}" for i in load_queue() + load_partner_queue() if i.get("held")))
+        if not dry:
+            atomic_write_json(path, q)
+        print(f"{path.name} hold list{' (DRY RUN, nothing written)' if dry else ''}: {len(hold)} entries")
+    every_needle = [h for lst in after.values() for h in lst]   # the partner loader also reads the deal file's list
+    items = load_queue() + load_partner_queue()
+    by_id = {str(i["id"]): i for i in items}
+    for needle in want_release:
+        item = by_id.get(needle)
+        covering = [h for h in every_needle if item and _matches(item, [h])]
+        if needle.lower() not in listed:
+            print(f"  NOT IN ANY HOLD LIST: {needle}" + ("  (already sendable)" if item and not covering and not item.get("hand_only") else ""))
+        elif item and item.get("hand_only"):
+            print(f"  STILL HELD: {needle} (hand-only: the operator sends it)")
+        elif covering:
+            print(f"  STILL HELD: {needle} (also covered by hold entry: {', '.join(covering)})")
+        else:
+            print(f"  released: {needle}")
+    if not dry:
+        print("held now: " + ", ".join(f"{i['id']} {i['street']}" for i in items if i.get("held")))
     return 0
 
 
@@ -3166,8 +3191,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--resume", nargs="?", const="all", metavar="MAILBOX",
                     help="clear a bounce-brake pause (after you looked at why): every braked mailbox, or just the one named; never an operator hold")
-    ap.add_argument("--hold", action="append", help="keep a queued deal out of sends (street / id / address text); repeatable")
-    ap.add_argument("--release", action="append", help="release a held deal; repeatable")
+    ap.add_argument("--hold", nargs="+", action="extend", metavar="ID", help="keep queued items out of sends (id / street / address text): `--hold A B` or `--hold A --hold B`")
+    ap.add_argument("--release", nargs="+", action="extend", metavar="ID", help="release held items by id: `--release A B` or `--release A --release B`; "
+                                                                               "add --dry-run to see what would change and write nothing")
     ap.add_argument("--dnc", help="add an e-mail address to the do-not-contact list")
     ap.add_argument("--pause-touch2", nargs="?", const="indefinite", metavar="WHEN",
                     help="no Touch-2 bump before WHEN (Eastern: 2026-11-30 or 2026-11-30 08:30); with no time, until --resume-touch2. Fresh deals and partner notes are not affected")

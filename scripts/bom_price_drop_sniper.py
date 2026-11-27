@@ -292,10 +292,11 @@ def screen(row: dict[str, Any], cfg: dict[str, Any]) -> str | None:
     return None
 
 
-def target_blocked(state: str) -> str | None:
-    """A target whose state could not be sent to at all is not pulled."""
+def target_blocked(state: str, cleared: bool = False) -> str | None:
+    """A target whose state could not be sent to at all is not pulled. A target the operator marked `attorney_cleared: true` (after a licensed attorney in that
+    state agreed in writing: Florida and Kansas need it) passes the clearance rule; every other state rule still applies."""
     lines = "\n".join(sg.disclosure_lines(state, na.state_rules()))
-    return sg.blocked_reason(state, sg.LISTING_INQUIRY, lines, na.state_rules())
+    return sg.blocked_reason(state, sg.LISTING_INQUIRY, lines, na.state_rules(), item_cleared=cleared)
 
 
 def run(cfg: dict[str, Any], fetch: Callable[[str], list[dict[str, Any]]], now: datetime, st: dict[str, Any], seen: dict[str, dict[str, Any]], queue: list[dict[str, Any]],
@@ -303,7 +304,8 @@ def run(cfg: dict[str, Any], fetch: Callable[[str], list[dict[str, Any]]], now: 
     rep = Report()
     flagged: list[tuple[dict[str, Any], list[str]]] = []
     for t in cfg.get("targets") or []:
-        why = target_blocked(str(t.get("state") or ""))
+        tcleared = t.get("attorney_cleared") is True
+        why = target_blocked(str(t.get("state") or ""), tcleared)
         if why:
             rep.skipped_targets.append((str(t.get("label") or t.get("location")), why))
             continue
@@ -325,7 +327,7 @@ def run(cfg: dict[str, Any], fetch: Callable[[str], list[dict[str, Any]]], now: 
         bench = zip_benchmarks(keep)
         for row in keep:
             rep.pulled += 1
-            row = {**row, "raw": strip_photos(row.get("raw") or {})}
+            row = {**row, "raw": strip_photos(row.get("raw") or {}), "attorney_cleared": tcleared}
             prev = seen.get(listing_key(row))
             signals = classify(row, prev, now, tcfg, bench)
             update_seen(seen, row, now)
@@ -350,6 +352,8 @@ def run(cfg: dict[str, Any], fetch: Callable[[str], list[dict[str, Any]]], now: 
                 rep.refused.append((street, "no agent e-mail or phone on the listing"))
             continue
         item = candidate_item(row, signals, agent, tail, now)
+        if row.get("attorney_cleared") is True:
+            item["attorney_cleared"] = True                       # only a target the operator marked cleared; the gate still applies every other rule
         live = len(rep.staged) < int(cfg["verify_top"])
         why = na.refusal(item, ctx_live if live else ctx_cheap, noon)
         problems = na.copy_problems(na.clean_footer(item["body"]))

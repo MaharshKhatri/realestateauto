@@ -61,6 +61,8 @@ class StateEntry:
     no_property_marketing: bool = False                          # buyer e-mails may not name an uncontracted property: no street address, price or photo (FL, MI, KS, TX)
     forbidden_words: tuple[str, ...] = ()                        # a word no e-mail to this state may contain (Kansas: "option", K.S.A. 58-3035)
     require_zip_prefixes: tuple[str, ...] = ()                   # an item with a ZIP outside these prefixes is refused (Kansas: 66 / 67, never the Missouri side)
+    requires_item_clearance: bool = False                        # FL / KS: even a price-free listing inquiry goes only when the item carries `attorney_cleared: true` (or attorney: cleared)
+    principal_deal_limit: dict = field(default_factory=dict)     # MI: the rolling-window count of principal deals (engine.mi_deal_counter); at the limit nothing new goes
 
     def problems(self) -> list[str]:
         out = []
@@ -99,7 +101,8 @@ def parse_entry(d: Any) -> StateEntry:
                       sources=_tuple(d.get("sources") if d.get("sources") is not None else d.get("source")), attorney=str(d.get("attorney") or "pending").strip().lower(),
                       deny_zip_prefixes=_tuple(d.get("deny_zip_prefixes")), deny_cities=tuple(c.lower() for c in _tuple(d.get("deny_cities"))),
                       no_property_marketing=bool(d.get("no_property_marketing")), forbidden_words=tuple(w.lower() for w in _tuple(d.get("forbidden_words"))),
-                      require_zip_prefixes=_tuple(d.get("require_zip_prefixes")))
+                      require_zip_prefixes=_tuple(d.get("require_zip_prefixes")), requires_item_clearance=bool(d.get("requires_item_clearance")),
+                      principal_deal_limit=dict(d.get("principal_deal_limit") or {}) if isinstance(d.get("principal_deal_limit"), dict) else {})
 
 
 def load_rules(path: Path | None = None) -> Rules:
@@ -208,7 +211,8 @@ def property_marketing_problem(body: str) -> str | None:
     return None
 
 
-def blocked_reason(state: Any, kind: str, body: str = "", rules: Rules | None = None, *, zip: str = "", city: str = "", property_class: str = "") -> str | None:
+def blocked_reason(state: Any, kind: str, body: str = "", rules: Rules | None = None, *, zip: str = "", city: str = "", property_class: str = "",
+                   item_cleared: bool = False, counter_path: Path | None = None, today: Any = None) -> str | None:
     """None = this state (and, when the entry names them, this ZIP / city) may be mailed this kind of e-mail; otherwise why not. "US" / empty is not a state."""
     rules = rules or load_rules()
     st = norm_state(state)
@@ -232,6 +236,14 @@ def blocked_reason(state: Any, kind: str, body: str = "", rules: Rules | None = 
         return f"state gate: ZIP {zp} in {st} is not cleared ({st} entry: deny_zip_prefixes)"
     if city and str(city).strip().lower() in entry.deny_cities:
         return f"state gate: {str(city).strip().title()} ({st}) is not cleared ({st} entry: deny_cities)"
+    if entry.principal_deal_limit:                              # Michigan: a tracked count of principal deals; at the limit no new outreach of either kind
+        from engine import mi_deal_counter
+        why = mi_deal_counter.limit_problem(entry.principal_deal_limit, path=counter_path, today=today)
+        if why:
+            return f"state gate: {st}: {why}"
+    if entry.requires_item_clearance and kind != BUYER_MARKETING and entry.attorney != "cleared" and item_cleared is not True:
+        return (f"state gate: {st} needs explicit attorney clearance before any deal e-mail goes: set attorney_cleared: true on the item (or attorney: cleared on the "
+                f"{st} entry) once a licensed {st} attorney has agreed in writing")
     if st in rules.not_cleared:
         if kind == BUYER_MARKETING:
             return f"state gate: {st} is inquiry-only (not cleared for outreach): no buyer-side marketing"
@@ -270,6 +282,10 @@ def render_entry(code: str, entry: StateEntry, disclosure: Disclosure | None = N
         lines.append("      forbidden_words: [" + ", ".join(q(w) for w in entry.forbidden_words) + "]")
     if entry.require_zip_prefixes:
         lines.append("      require_zip_prefixes: [" + ", ".join(q(p) for p in entry.require_zip_prefixes) + "]")
+    if entry.requires_item_clearance:
+        lines.append("      requires_item_clearance: true")
+    if entry.principal_deal_limit:
+        lines.append("      principal_deal_limit: {" + ", ".join(f"{k}: {q(v) if isinstance(v, str) else v}" for k, v in entry.principal_deal_limit.items()) + "}")
     if disclosure:
         lines += ["      disclosure:", f"        sentence: {q(disclosure.sentence)}", f"        legal_name: {q(disclosure.legal_name)}",
                   "        kinds: [" + ", ".join(disclosure.kinds) + "]", f"        citation: {q(disclosure.citation)}"]
