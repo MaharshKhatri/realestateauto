@@ -78,6 +78,7 @@ def na(tmp_path, monkeypatch):
     mod.GATE_REQUIRE_VERIFIED = False                            # the shared fixtures carry no brokerage / REO evidence; the gate tests turn it on
     mod.RETRY_WAITS = ()                                         # no real sleeping between retries in tests
     mod.SENT_CACHE_SECONDS = 0                                   # no Sent-index cache in tests
+    mod.AUTO_NEG_ENABLED = False                                 # the reply engine's daemon hook has its own test; the shared fixtures never start a process
     mod.sent_mail = []                                           # what the fake SMTP "sent"
     mod.imap_connect = lambda account=None: (_ for _ in ()).throw(OSError("no real IMAP in tests"))     # tests never log in to Gmail (a test that needs IMAP patches this)
     monkeypatch.setattr(mod, "send_smtp", lambda msg: mod.sent_mail.append(msg))
@@ -1074,7 +1075,7 @@ def test_one_cycle_runs_poll_watchdog_and_send_and_the_cli_flags_exist(na, monke
     monkeypatch.setattr(na, "now_et", lambda: SAT)
     monkeypatch.setattr(na, "tick_poll", lambda now, st=None, queue=None: None)
     out = na.one_cycle(None)
-    assert set(out) == {"poll", "watchdog", "send", "sniper"} and out["watchdog"]["health"]["deal_queue"] == 12
+    assert set(out) == {"poll", "watchdog", "send", "sniper", "auto_negotiator"} and out["watchdog"]["health"]["deal_queue"] == 12
     assert na.main(["--health-check", "--no-mail"]) == 0
     assert '"partner_queue": 12' in capsys.readouterr().out
     assert na.main(["--daily-digest", "--no-mail"]) == 0

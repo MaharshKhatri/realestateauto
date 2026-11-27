@@ -49,6 +49,7 @@ output/
 
 # overnight scout drops hold negotiating numbers and contacts
 data/overnight_drops/
+data/attachments/
 
 # Owner / ticket research output (names, mailing addresses) and the sniper seen-list: never tracked
 data/detroit/

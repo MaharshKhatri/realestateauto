@@ -1490,15 +1490,16 @@ def commit_sent(item: dict[str, Any], st: dict[str, Any], rec: dict[str, Any], n
             if orig.get("message_id") == rec.get("touch2_of"):
                 orig["touch2_sent_at"] = rec["timestamp"]
     save_state(st)                                              # 1. the state file, atomically, right after SMTP accepts
-    raw = read_json(log_path, {}) or {}
-    if not isinstance(raw, dict):
-        raw = {}
-    sends = list(raw.get("sends") or [])
-    sends.append({"timestamp": rec["timestamp"], "sent_order": len(sends), "wave": "partner" if is_partner(rec) else "national",
-                  "to": rec["to"], "subject": rec["subject"], "status": "sent", "message_id": rec["message_id"], "account": acct_id,
-                  **({"kind": "touch2"} if rec.get("kind") == "touch2" else {})})
-    raw["sends"] = sends
-    atomic_write_json(log_path, raw)                            # 2. the operator's log, atomically, keys preserved
+    with file_lock("log"):                                      # mail_hub.py / the reply engine append to this same file from other processes
+        raw = read_json(log_path, {}) or {}
+        if not isinstance(raw, dict):
+            raw = {}
+        sends = list(raw.get("sends") or [])
+        sends.append({"timestamp": rec["timestamp"], "sent_order": len(sends), "wave": "partner" if is_partner(rec) else "national",
+                      "to": rec["to"], "subject": rec["subject"], "status": "sent", "message_id": rec["message_id"], "account": acct_id,
+                      **({"kind": "touch2"} if rec.get("kind") == "touch2" else {})})
+        raw["sends"] = sends
+        atomic_write_json(log_path, raw)                        # 2. the operator's log, atomically, keys preserved
     log(f"SENT {item['street']} ({item.get('state')}) -> {item['to']} via {acct_id}")
     return {"action": "sent", "street": item["street"], "to": item["to"], "message_id": rec["message_id"], "account": acct_id}
 
@@ -3328,6 +3329,36 @@ def tick_sniper(now: datetime, st: dict[str, Any]) -> str | None:
     return "started"
 
 
+AUTO_NEG_SCRIPT = ROOT / "scripts" / "mail_hub.py"
+AUTO_NEG_ENABLED = True                                   # tests turn it off (a test must never start a real process)
+AUTO_NEG_EVERY = timedelta(minutes=3)                     # the five-mailbox reply engine (engine/auto_negotiator.py) runs as its own short process this often
+
+
+def tick_auto_negotiator(now: datetime, st: dict[str, Any]) -> str | None:
+    """Start one pass of the reply engine (`mail_hub.py --auto-run`) in the background every few minutes, 8 AM-9 PM ET. It classifies replies in ALL five mailboxes and
+    queues them for approval (default `shadow_approval`) or, only when the operator turned `--auto-qual on`, sends the one allow-listed first reply. A pass never blocks
+    the sender, never starts twice (its own lock) and a crash is logged, not raised."""
+    ctl = read_json(DROPS / "auto_negotiator_control.json", {})
+    if not AUTO_NEG_ENABLED or (isinstance(ctl, dict) and ctl.get("enabled") is False):
+        return None
+    n = now.astimezone(ET)
+    if not (POLL_START <= (n.hour, n.minute) < POLL_END):
+        return None
+    last = parse_iso(st.get("auto_neg_at"))
+    if last and now.astimezone(timezone.utc) - last < AUTO_NEG_EVERY:
+        return None
+    st["auto_neg_at"] = utc_iso(now)
+    save_state(st)
+    try:
+        LOGS_DIR.mkdir(exist_ok=True)
+        with open(LOGS_DIR / "auto_negotiator.log", "a") as out:
+            subprocess.Popen([sys.executable, str(AUTO_NEG_SCRIPT), "--auto-run"], cwd=str(ROOT), stdout=out, stderr=out, start_new_session=True)
+    except Exception as exc:                                    # noqa: BLE001 - the reply engine never stops the sender
+        log(f"reply engine did not start: {type(exc).__name__}")
+        return "failed"
+    return "started"
+
+
 def one_cycle(start_at: datetime | None) -> dict[str, Any]:
     now = now_et()
     st = load_state()
@@ -3339,6 +3370,8 @@ def one_cycle(start_at: datetime | None) -> dict[str, Any]:
         log(f"partner queue unreadable ({type(exc).__name__}): partners skipped this cycle")
     out: dict[str, Any] = {}
     out["sniper"] = tick_sniper(now, st)
+    st = load_state()                                           # tick_sniper saved its own claim
+    out["auto_negotiator"] = tick_auto_negotiator(now, st)
     out["poll"] = tick_poll(now, st, queue + partners)
     st = load_state()                                           # the poll saved its own changes
     out["watchdog"] = tick_watchdog(now, st)

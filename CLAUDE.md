@@ -2544,6 +2544,27 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   leaves out bank-owned houses and any agent on the do-not-contact list. The first released opener used the primary mailbox (free-mail recipient, inside its 3-a-day probation cap);
   the rolling 24-hour cap of 25 is the real limit on how many of the released openers go today. The Michigan LARA search moved to
   `https://mibusinessregistry.lara.state.mi.us/search/business` (the old `cofs.lara.state.mi.us` fails its TLS handshake; the new portal answers automated requests 403, so open it in a browser).
+- **The five-mailbox reply engine, 2026-11-27 PM** (`engine/auto_negotiator.py`, `scripts/mail_hub.py`, `tests/test_auto_negotiator.py`, 89 tests, 46 of 48 mutations caught; the two
+  survivors are redundant defences): the Claude connector reaches only the primary Gmail, so this uses the repo's own IMAP / SMTP logins for `primary` and `pool1` .. `pool4`. No model, no paid API.
+  - **`mail_hub.py`** (read-only on mailboxes: BODY.PEEK, INBOX + Spam readonly): `--inbox [--mailbox all|id] [--days N] [--json]` (human replies only: bounces, out-of-office, bulk, Voice relays
+    and our own `[...]` alerts left out; each row says whether it is on one of OUR threads and what the engine reads it as); `--thread --mailbox M --uid U [--folder spam]` (the whole thread across
+    INBOX / Sent / Spam; attachments saved to git-ignored `data/attachments/<street>/`, mode 600); `--reply` (threaded, FROM the owning mailbox, `--dry-run`); `--draft` (IMAP APPEND to that
+    mailbox's Gmail Drafts); `--approvals list|send ID|edit ID [--body-file]|reject ID`; `--auto-qual on|off|status`; `--auto-run` (what the daemon starts). UIDs are per mailbox and per folder.
+  - **Every reply passes** (`auto_negotiator.check_reply`): a known recipient (never a stranger), not do-not-contact / bounced / opted out ("no more than 48 hours" is NOT an opt-out; a bare "no more" is),
+    the state gate (blocked states, Indiana's sentence + legal name, Michigan's holding-out words and principal-deal limit, inquiry-only / clearance states), copy lint (em-dash, markdown, stock
+    phrases), the buyer guard on a partner thread (no street, no assignment wording), the mailbox's 30-replies-a-day cap, a 3-minute gap since that mailbox's last real message, the 8 AM-8 PM ET window by
+    hand (8:30-6:30 automatic); automatic replies must also be price-free and the mailbox unpaused. Sent replies are logged warm (`kind: reply`) in `chat3_send_log.json` (`commit_sent` now takes the
+    same `log` lock) and land in Gmail Sent, which is what stops a Touch-2 bump (`operator_engaged`).
+  - **Classifier** (deterministic): one scenario per reply: AUTO_QUAL (only a plain positive availability / "make an offer" message with nothing else), PRICE_FLOOR, ATTACHMENT_RECEIVED, BUYER_REPLY,
+    NO_ASSIGNMENTS, POF_REQUEST, UNDER_CONTRACT, TITLE_LIEN, OPT_OUT, AMBIGUOUS (any question, anything long), STATE_HOLD, SPAM_FOLDER. Phone numbers, links, license / MLS ids, ZIPs, years and the
+    property's own street number are not money. Each iron scenario has a vetted template (no number, no street to a buyer, no claim of funds or a partner we do not have).
+  - **Auto-qualifier**: default mode `shadow_approval` (even a clean reply is queued with a Gmail draft for 24 h); `--auto-qual on` = live: ONE price-free discovery reply per thread, only to a Track-2
+    agent in MI / OH / IN / TX / TN / AL, from the mailbox that wrote to them, 12-25 minutes after the reply, inside 8:30-6:30, re-checked at send time (a newer message from them or an answer from the
+    operator cancels it into the approval queue), claimed before SMTP (a crash can never send twice), never from Spam, never for a reply older than 36 hours; Michigan's reply asks for the lowest as-is
+    net by the end of December. A receipt `[AUTO-QUAL-SENT]` goes to the primary. Every iron reply: one `[APPROVE-REPLY #id]` alert + an entry in `pending_reply_approvals.json`.
+  - **First pass is bounded**: the engine's baseline is 12 hours back, and a reply the operator (or another session) already answered in that mailbox is never queued.
+  - **Wiring**: `national_autopilot.tick_auto_negotiator` starts `mail_hub.py --auto-run` as a detached process every 3 minutes, 8 AM-9 PM ET (tests set `AUTO_NEG_ENABLED = False`);
+    a lock keeps passes from overlapping and a crash never stops the sender. Control file `auto_negotiator_control.json` ({"enabled", "mode"}).
 - **Tests never touch Gmail**: tests/conftest.py points IMAP at a closed local port (WHOLESALING_IMAP_HOST / _PORT),
   and tests/test_gmail_autopilot.py serves messages from a fake IMAP connection and records sends on a fake SMTP.
 

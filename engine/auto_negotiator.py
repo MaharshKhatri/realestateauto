@@ -1,0 +1,976 @@
+"""Five-mailbox reply engine: a deterministic reply classifier, a vetted template arsenal, an approval queue and a strictly allow-listed first-reply auto-qualifier.
+
+Zero model calls, zero paid API: everything here is regular expressions, templates and the same Gmail IMAP / SMTP logins the national sender already uses
+(scripts/national_autopilot.py: `primary`, `pool1` .. `pool4`). It exists so that a reply that lands in ANY of the five mailboxes is read, classified and either
+answered (the one narrow case) or put in front of the operator with a ready draft, instead of being copied and pasted between mailboxes by hand.
+
+Layers
+  1. scripts/mail_hub.py        the CLI: inbox / thread / reply / draft / approvals / auto-qual (it uses `send_reply` below, which runs every gate)
+  2. this module                classify(), the templates, the approvals file, run_once() (the daemon starts `mail_hub.py --auto-run` every few minutes)
+  3. the approval queue         data/overnight_drops/pending_reply_approvals.json (+ a draft in the owning mailbox's Gmail Drafts + ONE [APPROVE-REPLY #id] alert)
+
+What may go out BY ITSELF (mode `live`, never in the default `shadow_approval` mode): ONE price-free discovery reply to a listing agent we cold-wrote on Track 2, from the
+mailbox that wrote to them, only when ALL of these hold: the sender is a known Track-2 recipient (never a buyer / partner), the state is in AUTO_STATES, the reply is a simple
+positive availability / "make an offer" message with no price, counter, question, attachment, contract / pending / sold word, assignment or proof-of-funds objection, lien /
+title word, hostility or opt-out, it is not from the Spam folder, the thread has no autonomous reply yet (MAX 1, so it can never loop), the operator has not written to them
+since, a 12-25 minute human-paced delay has passed, no newer message from them has arrived, and every send-time gate passes (state gate incl. Indiana's statutory sentence and
+Michigan's holding-out words, copy lint, price-free, mailbox cap and pause, 3-minute gap, 8:30 AM-6:30 PM ET window).
+
+Everything else (a price, a counter, an attachment, a buyer, "no assignments", a proof-of-funds ask, under contract, an opt-out, anything ambiguous) is classified into a named scenario,
+gets the matching vetted template (never an invented number or an uncontracted address) and waits for the operator. Nothing here ever negotiates a price.
+"""
+from __future__ import annotations
+
+import contextlib
+import email
+import email.policy
+import email.utils
+import json
+import os
+import random
+import re
+import sys
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable, Iterable
+
+ROOT = Path(__file__).resolve().parents[1]
+
+# -- settings -----------------------------------------------------------------------------------------------------------------------
+AUTO_STATES = frozenset({"MI", "OH", "IN", "TX", "TN", "AL"})       # states where a price-free inquiry reply may go automatically (the state gate still decides each one)
+DELAY_MINUTES = (12.0, 25.0)                                          # human-paced wait between the reply and our answer
+SHADOW_HOURS = 24                                                     # a shadow-mode entry waits this long, then expires
+REPLY_CAP_24H = 30                                                    # replies one mailbox may send in a rolling 24 hours
+REPLY_GAP_SECONDS = 180                                               # at least this long since the mailbox's last message in Gmail Sent
+LOOKBACK_DAYS = 3
+BASELINE_HOURS = 12                                                   # the first pass looks back this far only
+AUTO_MAX_AGE_HOURS = 36                                               # a reply older than this is never auto-answered (it goes to the operator)
+HUMAN_HOURS = ((8, 0), (20, 0))                                       # a reply the operator sends by hand: 8 AM to 8 PM ET (replies to someone who wrote to us)
+MAX_PENDING_TRIES = 3
+ALERT_TAG = "[APPROVE-REPLY"
+RECEIPT_TAG = "[AUTO-QUAL-SENT]"
+ET_NAME = "America/New_York"
+
+SCENARIOS = ("AUTO_QUAL", "PRICE_FLOOR", "ATTACHMENT_RECEIVED", "BUYER_REPLY", "NO_ASSIGNMENTS", "POF_REQUEST", "UNDER_CONTRACT", "TITLE_LIEN", "OPT_OUT",
+             "AMBIGUOUS", "STATE_HOLD", "SPAM_FOLDER")
+
+
+def drops() -> Path:
+    return Path(os.environ.get("NATIONAL_AUTOPILOT_DROPS") or ROOT / "data" / "overnight_drops")
+
+
+def approvals_path() -> Path:
+    return drops() / "pending_reply_approvals.json"
+
+
+def state_path() -> Path:
+    return drops() / "auto_negotiator_state.json"
+
+
+def control_path() -> Path:
+    return drops() / "auto_negotiator_control.json"
+
+
+def _na() -> Any:
+    """The national sender's module (its IMAP / SMTP, state gate, caps and logs). Imported lazily: the daemon starts this engine as a separate process."""
+    mod = sys.modules.get("national_autopilot")
+    if mod is None:
+        sys.path.insert(0, str(ROOT / "scripts"))
+        try:
+            import national_autopilot as mod                     # noqa: PLC0415
+        finally:
+            with contextlib.suppress(ValueError):
+                sys.path.remove(str(ROOT / "scripts"))
+    return mod
+
+
+def _et(now: datetime) -> datetime:
+    from zoneinfo import ZoneInfo
+    return now.astimezone(ZoneInfo(ET_NAME))
+
+
+# -- control (shadow / live) ---------------------------------------------------------------------------------------------------------
+def control() -> dict[str, Any]:
+    raw = _na().read_json(control_path(), {})
+    raw = raw if isinstance(raw, dict) else {}
+    return {"enabled": raw.get("enabled", True) is not False, "mode": "live" if raw.get("mode") == "live" else "shadow_approval", "set": raw.get("set")}
+
+
+def set_mode(mode: str) -> dict[str, Any]:
+    if mode not in ("live", "shadow_approval"):
+        raise ValueError("mode must be live or shadow_approval")
+    na = _na()
+    ctl = {"enabled": True, "mode": mode, "set": na.utc_iso()}
+    na.atomic_write_json(control_path(), ctl)
+    return ctl
+
+
+# -- inbound messages ----------------------------------------------------------------------------------------------------------------
+@dataclass
+class Attachment:
+    filename: str
+    ctype: str
+    size: int
+    inline: bool = False
+    data: bytes | None = field(default=None, repr=False)
+
+
+@dataclass
+class Inbound:
+    mailbox: str                       # "primary" / "pool1" ..
+    folder: str                        # "inbox" / "spam"
+    uid: int
+    message_id: str
+    sender: str
+    sender_name: str
+    subject: str
+    date: datetime
+    text: str
+    in_reply_to: str = ""
+    references: list[str] = field(default_factory=list)
+    reply_to: str = ""
+    attachments: list[Attachment] = field(default_factory=list)
+    bulk: bool = False
+    auto: bool = False
+    bounce: bool = False
+    voice: bool = False
+    own: bool = False
+
+    @property
+    def human(self) -> bool:
+        return not (self.bulk or self.auto or self.bounce or self.voice or self.own)
+
+    @property
+    def thread_root(self) -> str:
+        return (self.references[0] if self.references else self.in_reply_to) or self.message_id
+
+
+_NOREPLY = re.compile(r"(?i)(?:^|[._-])(?:no-?reply|do-?not-?reply|donotreply|notifications?|newsletter|mailer|marketing|alerts?|updates?|news|digest|bounce)(?:[._@-]|$)")
+_AUTO_SUBJECT = re.compile(r"(?i)\b(?:out of office|automatic reply|auto-?reply|autoreply|vacation|away from (?:my )?(?:desk|office)|undeliverable|delivery status notification|mail delivery)\b")
+_DSN_SENDER = re.compile(r"(?i)^(?:mailer-daemon|postmaster)@")
+_VOICE_SENDER = re.compile(r"(?i)(?:@txt\.voice\.google\.com$|^voice-noreply@google\.com$)")
+
+
+def body_text(msg: email.message.Message) -> str:
+    """The message text: the plain part, or the HTML part with its tags removed when the plain part is empty (some clients send a blank plain part)."""
+    text = ""
+    for kind in ("plain", "html"):
+        try:
+            part = msg.get_body(preferencelist=(kind,))
+            got = part.get_content() if part else ""
+        except Exception:                                        # noqa: BLE001 - truncated MIME is fine
+            got = ""
+        if got and got.strip():
+            text = got
+            break
+    if not text.strip():
+        for p in msg.walk():
+            if p.get_content_maintype() == "text":
+                with contextlib.suppress(Exception):
+                    text += p.get_payload(decode=True).decode("utf-8", "replace")
+    if "<html" in text.lower() or re.search(r"(?i)</?(?:p|div|br|span|b)\b", text):
+        text = re.sub(r"(?is)<(?:style|script).*?</(?:style|script)>", " ", text)
+        text = re.sub(r"<br\s*/?>|</p>|</div>", "\n", text, flags=re.I)
+        text = re.sub(r"<[^>]+>", " ", text)
+    return text
+
+
+def _attachments(msg: email.message.Message, keep_data: bool) -> list[Attachment]:
+    out: list[Attachment] = []
+    for part in msg.walk():
+        if part.is_multipart():
+            continue
+        name = part.get_filename() or ""
+        disp = str(part.get("Content-Disposition") or "").lower()
+        ctype = part.get_content_type()
+        if not name and not disp.startswith("attachment") and not (part.get_content_maintype() == "image" and part.get("Content-ID")):
+            continue
+        if ctype in ("text/plain", "text/html") and not name:
+            continue
+        try:
+            data = part.get_payload(decode=True) or b""
+        except Exception:                                        # noqa: BLE001
+            data = b""
+        out.append(Attachment(name or f"attachment.{ctype.rpartition('/')[2]}", ctype, len(data),
+                              inline=disp.startswith("inline") or (not disp and bool(part.get("Content-ID"))), data=data if keep_data else None))
+    return out
+
+
+def parse_inbound(raw: bytes, mailbox: str, folder: str, uid: int, *, own_addresses: Iterable[str] = (), keep_data: bool = False) -> Inbound:
+    msg = email.message_from_bytes(raw, policy=email.policy.default)
+    name, sender = email.utils.parseaddr(str(msg.get("From") or ""))
+    sender = sender.lower()
+    subject = str(msg.get("Subject") or "")
+    try:
+        when = email.utils.parsedate_to_datetime(str(msg.get("Date") or ""))
+        when = when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        when = datetime.now(timezone.utc)
+    refs = re.findall(r"<[^>]+>", str(msg.get("References") or ""))
+    own = {a.lower() for a in own_addresses}
+    local = sender.partition("@")[0]
+    bulk = bool(msg.get("List-Unsubscribe")) or str(msg.get("Precedence") or "").lower() in ("bulk", "list", "junk") or bool(_NOREPLY.search(local))
+    auto = bool(_AUTO_SUBJECT.search(subject)) or str(msg.get("Auto-Submitted") or "no").lower().startswith("auto")
+    bounce = bool(_DSN_SENDER.match(sender)) or bool(re.search(r"(?i)delivery status notification|undeliverable|mail delivery (?:failed|subsystem)", subject))
+    return Inbound(mailbox=mailbox, folder=folder, uid=int(uid), message_id=str(msg.get("Message-ID") or "").strip(), sender=sender, sender_name=name or "",
+                   subject=subject, date=when.astimezone(timezone.utc), text=body_text(msg), in_reply_to=str(msg.get("In-Reply-To") or "").strip(), references=refs,
+                   reply_to=email.utils.parseaddr(str(msg.get("Reply-To") or ""))[1].lower(), attachments=_attachments(msg, keep_data), bulk=bulk, auto=auto,
+                   bounce=bounce, voice=bool(_VOICE_SENDER.search(sender)), own=sender in own)
+
+
+# -- classification (deterministic) --------------------------------------------------------------------------------------------------
+_SIGNOFF = re.compile(r"(?im)^[ \t]*(?:thanks|thank you|thx|best|best regards|regards|sincerely|warm regards|kind regards|cheers|respectfully|talk soon|have a great day)[,!. \t]*$|^--[ \t]*$")
+_PHONE = re.compile(r"(?<!\d)(?:\+?1[\s.\-]?)?\(?\d{3}\)?[\s.\-]?\d{3}[\s.\-]?\d{4}(?!\d)")
+_URL = re.compile(r"(?i)https?://\S+|www\.\S+|\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+_ADDRESS = re.compile(r"\b\d{1,6}\s+(?:[NSEW]\.?\s+)?(?:[A-Za-z0-9'.-]+\s+){0,3}(?:St|Street|Ave|Avenue|Rd|Road|Dr|Drive|Ln|Lane|Blvd|Boulevard|Ct|Court|Pl|Place|Way|Ter|Terrace|Cir|Circle|Hwy|Pkwy)\b\.?", re.I)
+_NOISE = re.compile(r"(?i)\b(?:lic(?:ense)?|mls|nmls|dre|id|bre)\s*#?\s*:?\s*[a-z]{0,3}\d[\w-]*|#\s?\d+|\b\d{5}(?:-\d{4})?\b|\b(?:19|20)\d{2}\b|\b\d{1,2}:\d{2}\b")
+
+_OPT_WORDS = re.compile(r"(?im)\b(?:stop|spam|harass\w*|unsolicited|lawyer|attorney general|legal action|sue you|cease and desist|report you|do not (?:contact|e-?mail|call|text|write)|"
+                        r"don'?t (?:contact|e-?mail|call|text|write)|remove me|unsubscribe|opt[- ]?out|take me off|scam|fraud|illegal|never contact|leave me alone|"
+                        r"not interested|no thanks|no thank you|wrong person|wrong number|block(?:ed)? you)\b|^\W*no more\W*$")
+_UNDER_CONTRACT = re.compile(r"(?i)\b(?:under contract|pending|contingen\w*|accepted (?:an )?offer|has an offer|have an offer|multiple offers|sold|closed|off (?:the )?market|"
+                             r"withdrawn|expired|back-?up|attorney(?: review)?|in review|taken|no longer)\b")
+_NO_ASSIGN = re.compile(r"(?i)\b(?:no assign\w*|assignments?|wholesal\w*|double[- ]?clos\w*|cash only|no (?:contract )?flip\w*|end[- ]buyer|assignable)\b")
+_POF = re.compile(r"(?i)\b(?:proof of funds|pof|emd|earnest|deposit|pre-?approv\w*|lender letter|bank statement|funds|financing)\b")
+_TITLE = re.compile(r"(?i)\b(?:liens?|title (?:issue|problem|defect|company)|probate|foreclos\w*|short sale|bankruptcy|judgment|encumbr\w*|tax sale|quiet title|cloud)\b")
+_PRICE_WORDS = re.compile(r"(?i)\b(?:asking|list(?:ed)? price|price|net|bottom line|lowest|minimum|floor|counter\w*|firm|best and final|highest and best|best offer|"
+                          r"seller wants|wants at least|needs? to net|comps?|arv|appraisal|per square|per sq)\b")
+_MONEY = re.compile(r"\$\s?\d|\b\d{1,3}(?:,\d{3})+\b|\b\d{2,3}\s?[kK]\b|\b\d+(?:\.\d+)?\s?(?:k|grand|thousand|million|mil)\b|\b\d{4,7}\b")
+_AVAILABLE = re.compile(r"(?im)\b(?:still available|is available|it['’]?s available|currently available|available|still active|is active|active|on the market|still on the market|still open)\b|"
+                        r"\bmake (?:me |us )?an offer\b|\bsubmit (?:an|your) offer\b|\bsend (?:me |us )?(?:an|your) offer\b|\bwhat['’]?s your offer\b|"
+                        r"\bhappy to (?:review|consider|look at)\b|\bsend (?:it|them) over\b|^\W*yes\b")
+_HARD_STOP = re.compile(r"(?im)\b(?:stop (?:e-?mailing|contacting|sending|writing)|unsubscribe|remove me|do not (?:contact|e-?mail|call)|don'?t (?:contact|e-?mail|call)|not interested|take me off|leave me alone)\b|^\W*no more\W*$")
+_NEG_AVAILABLE = re.compile(r"(?i)\b(?:no longer available|not available|unavailable|isn['’]?t available|is not available|not active|no longer active)\b")
+
+
+def core_text(text: str) -> str:
+    """Only the sender's new words: quoted history, signature block and "Sent from my iPhone" cut off."""
+    na = _na()
+    t = na.strip_quoted(text or "", limit=4000)
+    lines = t.splitlines()
+    for i, ln in enumerate(lines):
+        if i > 0 and any(x.strip() for x in lines[:i]) and _SIGNOFF.match(ln):
+            lines = lines[:i]
+            break
+    return "\n".join(lines).strip()
+
+
+def scrub(core: str) -> str:
+    """The core text with phone numbers, links, e-mails, license / MLS ids, ZIP codes, years and clock times removed (none of them is money)."""
+    t = _URL.sub(" ", core)
+    t = _ADDRESS.sub(" ", t)
+    t = _PHONE.sub(" ", t)
+    return _NOISE.sub(" ", t)
+
+
+@dataclass
+class Verdict:
+    scenario: str
+    auto_ok: bool
+    reasons: list[str]
+    core: str = ""
+
+    @property
+    def iron(self) -> bool:
+        return not self.auto_ok
+
+
+def classify(inb: Inbound, *, track: str = "deal", state: str | None = None, status: str | None = None) -> Verdict:
+    """One scenario per reply and whether it is eligible for the auto-qualifier. Iron-Gate (not eligible) is the default: only a clean, simple, positive
+    availability / "make an offer" message from a Track-2 agent in an allowed state, with nothing else in it, is `auto_ok`."""
+    core = core_text(inb.text)
+    flat = scrub(core)
+    reasons: list[str] = []
+    iron: list[tuple[str, str]] = []
+
+    def hit(scenario: str, why: str) -> None:
+        iron.append((scenario, why))
+        reasons.append(why)
+
+    if _OPT_WORDS.search(core) or na_is_opt_out(core):
+        hit("OPT_OUT", "opt-out / hostility / hard pass words")
+    if track == "partner":
+        hit("BUYER_REPLY", "reply from a buyer / partner (Track 1)")
+    if _UNDER_CONTRACT.search(core) or (status or "") in ("under_contract", "sold", "dead"):
+        hit("UNDER_CONTRACT", "under contract / pending / sold / attorney review / backup" + (f" (thread marked {status})" if status else ""))
+    if _NO_ASSIGN.search(core):
+        hit("NO_ASSIGNMENTS", "assignment / wholesaler / cash-only objection")
+    if _POF.search(core):
+        hit("POF_REQUEST", "proof of funds / deposit / financing")
+    if _TITLE.search(core):
+        hit("TITLE_LIEN", "lien / title / probate / foreclosure wording")
+    if _MONEY.search(flat) or _PRICE_WORDS.search(core):
+        hit("PRICE_FLOOR", "a price, number or price-negotiation word")
+    real_attachments = [a for a in inb.attachments if not (a.inline and a.size < 25_000)]
+    if real_attachments:
+        hit("ATTACHMENT_RECEIVED", "attachment: " + ", ".join(a.filename for a in real_attachments[:3]))
+    if "?" in core:
+        hit("AMBIGUOUS", "contains a question")
+    if len(core) > 450:
+        hit("AMBIGUOUS", "longer than a simple reply")
+    positive = bool(_AVAILABLE.search(core)) and not _NEG_AVAILABLE.search(core)
+    if not positive:
+        hit("AMBIGUOUS", "not a plain positive availability / make-an-offer message")
+    st = (state or "").upper()
+    if st not in AUTO_STATES:
+        hit("STATE_HOLD", f"state {st or 'unknown'} is not on the auto-reply list")
+    if inb.folder == "spam":
+        hit("SPAM_FOLDER", "found in the Spam folder")
+    if not iron:
+        return Verdict("AUTO_QUAL", True, ["simple positive availability reply, nothing else in it"], core)
+    order = {"OPT_OUT": 0, "BUYER_REPLY": 1, "UNDER_CONTRACT": 2, "NO_ASSIGNMENTS": 3, "POF_REQUEST": 4, "TITLE_LIEN": 5, "PRICE_FLOOR": 6, "ATTACHMENT_RECEIVED": 7,
+             "STATE_HOLD": 8, "SPAM_FOLDER": 9, "AMBIGUOUS": 10}
+    scenario = sorted((s for s, _ in iron), key=lambda s: order.get(s, 99))[0]
+    if scenario in ("STATE_HOLD", "SPAM_FOLDER", "AMBIGUOUS") and any(s in order and order[s] < 8 for s, _ in iron):
+        scenario = sorted((s for s, _ in iron if order[s] < 8), key=lambda s: order[s])[0]
+    return Verdict(scenario, False, list(dict.fromkeys(reasons)), core)
+
+
+def na_is_opt_out(core: str) -> bool:
+    return bool(_na().is_opt_out(core))
+
+
+# -- templates (the vetted arsenal: no invented number, no uncontracted address, no claim we cannot prove) -----------------------------
+def first_name(sender_name: str, fallback: str = "there") -> str:
+    na = _na()
+    name = (sender_name or "").strip()
+    if not name or "@" in name:
+        return fallback
+    try:
+        got = na.hc.first_name(name)
+    except Exception:                                            # noqa: BLE001
+        got = name.split()[0]
+    return got or fallback
+
+
+def street_of(rec: dict[str, Any] | None, inb: Inbound | None = None) -> str:
+    na = _na()
+    if rec and rec.get("street"):
+        return str(rec["street"])
+    return na.street_of_subject(inb.subject) if inb else ""
+
+
+def discovery_core(state: str, first: str, street: str) -> str:
+    """The price-free discovery reply (Layer 2). Michigan asks for the lowest as-is net by the end of December; other states ask for the seller's timeline."""
+    where = f" on {street}" if street else ""
+    tail = ("What is the lowest as-is net the seller would take by the end of December?" if (state or "").upper() == "MI"
+            else "What timeline is the seller working with, and what would they need to net as-is?")
+    return (f"Hi {first},\n\nThanks for getting back to me{where}. To see if it fits, could you tell me whether it is vacant or occupied and how access works "
+            "for a walkthrough or video? What shape are the roof, furnace, plumbing and electrical in, and are any water bills, taxes or blight tickets outstanding? "
+            f"Interior photos or a short video would help. {tail}")
+
+
+def _tpl(first: str, body: str) -> str:
+    return f"Hi {first},\n\n{body}"
+
+
+TEMPLATES: dict[str, Callable[[str, str, str], str]] = {
+    "PRICE_FLOOR": lambda first, street, state: _tpl(first, "Thank you for the number, I appreciate you being direct. I will run it against the repair scope and come back to you today. "
+                                                    "In the meantime, could you send interior photos or a short video, and tell me the age of the roof, furnace and plumbing and whether it is occupied?"),
+    "ATTACHMENT_RECEIVED": lambda first, street, state: _tpl(first, "Thanks for sending that over. I am going through the attachment now and will reply shortly with any questions."),
+    "BUYER_REPLY": lambda first, street, state: _tpl(first, "Thanks for getting back to me. So I can send the right deals, what is your buy box (areas, price range and rehab level) "
+                                                    "and how quickly can you close?"),
+    "NO_ASSIGNMENTS": lambda first, street, state: _tpl(first, "Understood, and thank you for being direct. If the seller would consider a direct purchase by me, or by an entity I name "
+                                                       "before closing, I would like to look at it. Otherwise I will step aside."),
+    "POF_REQUEST": lambda first, street, state: _tpl(first, "Thanks for asking. I do not have a proof-of-funds letter in hand today. If the numbers and timeline fit, I will confirm funding "
+                                                    "before we sign anything. Could you share the seller's timeline?"),
+    "UNDER_CONTRACT": lambda first, street, state: _tpl(first, "Thank you for letting me know. If it comes back on the market, I would appreciate a note, and I would be glad to be a backup."),
+    "TITLE_LIEN": lambda first, street, state: _tpl(first, "Thanks for flagging that. Could you tell me what is recorded against the property and whether the seller expects to clear it at closing? "
+                                                   "I will have a title company look before I go further."),
+    "AMBIGUOUS": lambda first, street, state: _tpl(first, "Thanks for the reply. Let me read it carefully and get back to you today."),
+    "STATE_HOLD": lambda first, street, state: _tpl(first, "Thanks for the reply. Let me read it carefully and get back to you today."),
+    "SPAM_FOLDER": lambda first, street, state: _tpl(first, "Thanks for the reply. Let me read it carefully and get back to you today."),
+    "OPT_OUT": lambda first, street, state: "",
+}
+
+
+def compose(scenario: str, *, state: str, first: str, street: str) -> str:
+    """The core text (no sign-off / footer) for a scenario; "" means no reply is drafted (an opt-out)."""
+    if scenario == "AUTO_QUAL":
+        return discovery_core(state, first, street)
+    return TEMPLATES.get(scenario, TEMPLATES["AMBIGUOUS"])(first, street, state)
+
+
+def with_footer(core: str, *, state: str, account: Any = None) -> str:
+    """Sign-off, the postal line and the opt-out line, then the state's statutory lines (Indiana) and the principal-not-agent line for a brokerage-sounding mailbox."""
+    na = _na()
+    if not core.strip():
+        return ""
+    op = na.hc.operator()
+    body = (f"{core.rstrip()}\n\nThanks,\n{op.get('first') or 'Maharsh'}\n\n{op.get('company') or op.get('name')}, {op.get('postal')}\n"
+            "If you'd rather not hear from me, reply \"no more\".")
+    body = na.ensure_state_disclosure(body, state, na.sg.LISTING_INQUIRY)
+    return na.with_principal_line(body, account)
+
+
+# -- the thread index: who we wrote to, from which mailbox, in which state ---------------------------------------------------------
+@dataclass
+class ThreadIndex:
+    by_to: dict[str, dict[str, Any]] = field(default_factory=dict)
+    by_mid: dict[str, dict[str, Any]] = field(default_factory=dict)
+    streets: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    def relate(self, inb: Inbound) -> dict[str, Any] | None:
+        na = _na()
+        for mid in [inb.in_reply_to, *inb.references]:
+            if mid and mid in self.by_mid:
+                return self.by_mid[mid]
+        if inb.sender in self.by_to:
+            return self.by_to[inb.sender]
+        for key, rec in self.streets.items():
+            if na.street_in(inb.subject, key):
+                return rec
+        return None
+
+
+def build_index(st: dict[str, Any], queue: list[dict[str, Any]], partners: list[dict[str, Any]] | None = None) -> ThreadIndex:
+    na = _na()
+    idx = ThreadIndex()
+    items = {str(i.get("to") or "").lower(): i for i in list(queue) + list(partners or [])}
+    for rec in na.all_sends(st):
+        to = str(rec.get("to") or "").lower()
+        if not to or not (na._is_sent_status(str(rec.get("status") or "")) or str(rec.get("status") or "").startswith("bounced")):
+            continue
+        if rec.get("kind") in ("reply", "touch2") and to in idx.by_to:
+            merged = {**idx.by_to[to]}
+        else:
+            q = items.get(to) or {}
+            merged = {"to": to, "street": rec.get("street") or na.street_of_subject(rec.get("subject")), "state": rec.get("state") or q.get("state"), "zip": q.get("zip"),
+                      "city": q.get("city"), "account": na.rec_account(rec), "message_id": rec.get("message_id") or "", "subject": rec.get("subject") or "",
+                      "track": "partner" if na.is_partner(rec) else "deal", "agent_name": q.get("agent_name") or q.get("name") or "", "company": rec.get("company") or q.get("company") or "",
+                      "timestamp": rec.get("timestamp") or rec.get("ts") or ""}
+        idx.by_to[to] = merged
+        if rec.get("message_id"):
+            idx.by_mid[str(rec["message_id"]).strip()] = merged
+        key = na.normalize_street(merged["street"])
+        if key and merged["track"] == "deal":
+            idx.streets[key] = merged
+    return idx
+
+
+# -- the approvals file ---------------------------------------------------------------------------------------------------------------
+def load_approvals() -> dict[str, Any]:
+    raw = _na().read_json(approvals_path(), {})
+    raw = raw if isinstance(raw, dict) else {}
+    raw.setdefault("next_id", 1)
+    raw.setdefault("items", [])
+    return raw
+
+
+def _save_approvals(data: dict[str, Any]) -> None:
+    _na().atomic_write_json(approvals_path(), data)
+
+
+def add_approval(entry: dict[str, Any]) -> dict[str, Any]:
+    na = _na()
+    with na.file_lock("approvals"):
+        data = load_approvals()
+        mid = entry.get("message_id")
+        if mid and any(i.get("message_id") == mid and i.get("status") in ("pending", "sent") for i in data["items"]):
+            return next(i for i in data["items"] if i.get("message_id") == mid and i.get("status") in ("pending", "sent"))
+        entry = {**entry, "id": data["next_id"], "status": "pending", "created": na.utc_iso()}
+        data["next_id"] += 1
+        data["items"].append(entry)
+        _save_approvals(data)
+        return entry
+
+
+def update_approval(approval_id: int, **changes: Any) -> dict[str, Any]:
+    na = _na()
+    with na.file_lock("approvals"):
+        data = load_approvals()
+        for item in data["items"]:
+            if int(item["id"]) == int(approval_id):
+                item.update(changes)
+                _save_approvals(data)
+                return item
+    raise KeyError(f"no approval #{approval_id}")
+
+
+def get_approval(approval_id: int) -> dict[str, Any]:
+    for item in load_approvals()["items"]:
+        if int(item["id"]) == int(approval_id):
+            return item
+    raise KeyError(f"no approval #{approval_id}")
+
+
+def expire_approvals(now: datetime) -> int:
+    na = _na()
+    n = 0
+    with na.file_lock("approvals"):
+        data = load_approvals()
+        for item in data["items"]:
+            exp = na.parse_iso(item.get("expires"))
+            if item.get("status") == "pending" and exp and exp <= now:
+                item["status"] = "expired"
+                n += 1
+        if n:
+            _save_approvals(data)
+    return n
+
+
+# -- the engine's own state (processed messages, pending autos, MAX-1 marker) ------------------------------------------------------
+def load_state() -> dict[str, Any]:
+    raw = _na().read_json(state_path(), {})
+    raw = raw if isinstance(raw, dict) else {}
+    raw.setdefault("processed", [])
+    raw.setdefault("pending", {})
+    raw.setdefault("auto_qual_sent_at", {})
+    return raw
+
+
+def save_state(data: dict[str, Any]) -> None:
+    data["processed"] = list(dict.fromkeys(data.get("processed") or []))[-3000:]
+    _na().atomic_write_json(state_path(), data)
+
+
+def thread_key(rec: dict[str, Any] | None, inb: Inbound) -> str:
+    na = _na()
+    return (na.normalize_street(rec.get("street")) if rec and rec.get("street") else "") or inb.thread_root
+
+
+# -- I/O (real Gmail, replaceable in tests) --------------------------------------------------------------------------------------------
+class GmailIO:
+    """The only place that touches the network: IMAP read-only (BODY.PEEK), SMTP send, IMAP APPEND of a draft, the self-alert."""
+
+    def __init__(self) -> None:
+        self.na = _na()
+        self.accounts = {a.id: a for a in self.na.load_accounts()}
+
+    def account(self, mailbox: str) -> Any:
+        if mailbox not in self.accounts:
+            raise KeyError(f"unknown mailbox {mailbox!r}; known: {', '.join(self.accounts)}")
+        return self.accounts[mailbox]
+
+    def own_addresses(self) -> list[str]:
+        return [a.user.lower() for a in self.accounts.values()]
+
+    def fetch(self, mailbox: str, folder: str, days: int, *, keep_data: bool = False, relevant: Callable[[dict[str, Any]], bool] | None = None,
+              only_uid: int | None = None) -> list[Inbound]:
+        na = self.na
+        acct = self.account(mailbox)
+        own = self.own_addresses()
+
+        def run() -> list[Inbound]:
+            conn, _user = na.imap_connect(acct)
+            out: list[Inbound] = []
+            try:
+                name = "INBOX" if folder == "inbox" else f'"{na._spam_folder(conn)}"'
+                typ, _ = conn.select(name, readonly=True)
+                if typ != "OK":
+                    raise RuntimeError(f"could not open the {folder} folder read-only")
+                if only_uid is not None:
+                    uids = [str(only_uid).encode()]
+                else:
+                    since = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%d-%b-%Y")
+                    typ, data = conn.uid("search", None, "SINCE", since)
+                    uids = (data[0].split() if typ == "OK" and data and data[0] else [])[-1200:]
+                if only_uid is None:
+                    heads = na._fetch_headers(conn, uids, "FROM SUBJECT MESSAGE-ID IN-REPLY-TO REFERENCES LIST-UNSUBSCRIBE PRECEDENCE AUTO-SUBMITTED", uid=True)
+                    wanted = []
+                    for uid, msg in heads:
+                        sender = email.utils.parseaddr(str(msg.get("From") or ""))[1].lower()
+                        info = {"sender": sender, "subject": str(msg.get("Subject") or ""), "in_reply_to": str(msg.get("In-Reply-To") or ""),
+                                "references": str(msg.get("References") or ""), "bulk": bool(msg.get("List-Unsubscribe")) or bool(_NOREPLY.search(sender.partition("@")[0]))}
+                        if sender in own and info["subject"].startswith("["):
+                            continue                                  # our own alert / digest
+                        if relevant is None or relevant(info):
+                            wanted.append(uid)
+                    uids = wanted
+                for uid in uids:
+                    typ, data = conn.uid("fetch", uid, "(BODY.PEEK[])")
+                    if typ != "OK" or not data or not isinstance(data[0], tuple):
+                        continue
+                    out.append(parse_inbound(data[0][1], mailbox, folder, int(uid), own_addresses=own, keep_data=keep_data))
+            finally:
+                with contextlib.suppress(Exception):
+                    conn.logout()
+            return out
+
+        return na.with_retry(run)
+
+    def sent_messages(self, mailbox: str, days: int = 3) -> list[tuple]:
+        return list(self.na.read_sent_index(days=days, account=self.account(mailbox)).messages)
+
+    def send(self, msg: Any, mailbox: str) -> None:
+        self.na.send_smtp(msg, **self.na._kw(self.account(mailbox)))
+
+    def append_draft(self, mailbox: str, msg: Any) -> None:
+        import imaplib
+        na = self.na
+        conn, _user = na.imap_connect(self.account(mailbox))
+        try:
+            folder = na._special_folder(conn, "\\Drafts", "[Gmail]/Drafts")
+            typ, _ = conn.append(f'"{folder}"', "\\Draft", imaplib.Time2Internaldate(time.time()), msg.as_bytes())
+            if typ != "OK":
+                raise RuntimeError("Gmail refused the draft")
+        finally:
+            with contextlib.suppress(Exception):
+                conn.logout()
+
+    def mail_self(self, subject: str, body: str) -> None:
+        self.na.mail_self(subject, body)
+
+    def thread_messages(self, mailbox: str, inb: Inbound, keep_data: bool = False) -> list[Inbound]:
+        """Everything in this mailbox (INBOX, Sent, Spam) that belongs to the thread of `inb`: matched by Message-ID / References, read-only."""
+        na = self.na
+        acct = self.account(mailbox)
+        own = self.own_addresses()
+        ids = {inb.message_id, inb.in_reply_to, *inb.references} - {""}
+        out: dict[str, Inbound] = {inb.message_id: inb}
+        conn, _user = na.imap_connect(acct)
+        try:
+            for label, name in (("inbox", "INBOX"), ("sent", f'"{na._sent_folder(conn)}"'), ("spam", f'"{na._spam_folder(conn)}"')):
+                typ, _ = conn.select(name, readonly=True)
+                if typ != "OK":
+                    continue
+                found: set[bytes] = set()
+                for needle in ids:
+                    bare = needle.strip("<>")
+                    for hdr in ("Message-ID", "References", "In-Reply-To"):
+                        typ, data = conn.uid("search", None, "HEADER", hdr, bare)
+                        if typ == "OK" and data and data[0]:
+                            found |= set(data[0].split())
+                for uid in sorted(found, key=int)[:30]:
+                    typ, data = conn.uid("fetch", uid, "(BODY.PEEK[])")
+                    if typ == "OK" and data and isinstance(data[0], tuple):
+                        m = parse_inbound(data[0][1], mailbox, label, int(uid), own_addresses=own, keep_data=keep_data)
+                        out.setdefault(m.message_id or f"{label}:{uid!r}", m)
+        finally:
+            with contextlib.suppress(Exception):
+                conn.logout()
+        return sorted(out.values(), key=lambda m: m.date)
+
+
+# -- sending a reply: EVERY gate -------------------------------------------------------------------------------------------------------
+@dataclass
+class ReplyResult:
+    ok: bool
+    problems: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    retry: bool = False                                          # the only problems are timing ones (gap / window): try again later
+    message_id: str = ""
+    subject: str = ""
+    to: str = ""
+    body: str = ""
+
+
+TIMING = ("3-minute gap", "outside the send window")
+
+
+def reply_subject(subject: str) -> str:
+    s = re.sub(r"^(?:\s*re\s*:\s*)+", "", subject or "", flags=re.I).strip()
+    return f"Re: {s}" if s else "Re:"
+
+
+def check_reply(inb: Inbound, body: str, *, rec: dict[str, Any] | None, io: Any, st: dict[str, Any], now: datetime, auto: bool, state: str | None = None) -> ReplyResult:
+    """Every send-time gate for one reply. `auto` makes it stricter (price-free, send window, mailbox not paused); a manual reply keeps 8 AM-8 PM ET."""
+    na = _na()
+    res = ReplyResult(True, to=inb.sender, subject=reply_subject(inb.subject), body=body)
+    bad: list[str] = []
+    warn: list[str] = []
+    acct = io.account(inb.mailbox)
+    if not body.strip():
+        bad.append("empty reply body")
+    if inb.voice or inb.bounce or inb.own or inb.auto or inb.bulk:
+        bad.append("not a human e-mail thread (Voice text, bounce, automatic or our own message): no e-mail reply")
+    if rec is None:
+        bad.append("the sender is not someone we wrote to (no matching record): replies go only to known recipients")
+    to = inb.sender
+    if na.dnc_hit(to, na.load_dnc()):
+        bad.append("the address is on the do-not-contact list")
+    bounced = st.get("bounced") or {}
+    if to in {str(b).lower() for b in (bounced.keys() if isinstance(bounced, dict) else bounced)}:
+        bad.append("the address bounced")
+    theirs = core_text(inb.text)
+    if na.is_opt_out(theirs) or _HARD_STOP.search(theirs):
+        bad.append("their message is an opt-out / hard pass: no reply")
+    status = na.thread_status_of(na.normalize_street((rec or {}).get("street")), None) if rec and rec.get("street") else None
+    if status and status.get("status") in ("under_contract", "sold", "dead"):
+        (bad if auto else warn).append(f"thread is marked {status['status']}")
+    track = (rec or {}).get("track") or "deal"
+    stt = (state or (rec or {}).get("state") or "").upper()
+    if not stt:
+        bad.append("state unknown for this thread: the state gate cannot clear it")
+    item = {"state": stt, "zip": (rec or {}).get("zip") or "", "city": (rec or {}).get("city") or "", "track": track, "body": body}
+    why = na.state_block(item, body) if stt else None
+    if why:
+        bad.append(why)
+    problems = [p for p in na.hc.lint(body) if "words above the signature" not in p]
+    if auto:
+        problems = na.hc.lint(body)
+    bad.extend(f"copy lint: {p}" for p in problems)
+    if auto and re.search(r"\$\s?\d|\b\d{1,3},\d{3}\b|\b\d{2,3}\s?[kK]\b", body):
+        bad.append("an automatic reply must be price-free")
+    if track == "partner":
+        bad.extend(f"buyer guard: {p}" for p in na.partner_copy_problems(body, (rec or {}).get("company") or ""))
+    if auto and acct and na.pause_active(st, now, acct.id):
+        bad.append("the mailbox is paused")
+    msgs = io.sent_messages(inb.mailbox)
+    since = now.astimezone(timezone.utc) - timedelta(hours=24)
+    own = set(io.own_addresses())
+    external = [m for m in msgs if (set(m[1]) - own)]
+    replies = [m for m in external if m[0] >= since and re.match(r"(?i)\s*re\s*:", str(m[2] or ""))]
+    if len(replies) >= REPLY_CAP_24H:
+        bad.append(f"mailbox reply cap reached ({len(replies)} replies in 24 h, limit {REPLY_CAP_24H})")
+    last = max((m[0] for m in external), default=None)
+    if last is not None and (now.astimezone(timezone.utc) - last).total_seconds() < REPLY_GAP_SECONDS:
+        wait = int(REPLY_GAP_SECONDS - (now.astimezone(timezone.utc) - last).total_seconds())
+        bad.append(f"3-minute gap: this mailbox sent a message {int(REPLY_GAP_SECONDS - wait)} s ago, wait {wait} s")
+    n = _et(now)
+    if auto:
+        if not na.window_open(now):
+            bad.append("outside the send window (8:30 AM-6:30 PM ET)")
+    else:
+        lo = n.replace(hour=HUMAN_HOURS[0][0], minute=HUMAN_HOURS[0][1], second=0, microsecond=0)
+        hi = n.replace(hour=HUMAN_HOURS[1][0], minute=HUMAN_HOURS[1][1], second=0, microsecond=0)
+        if not lo <= n < hi:
+            bad.append("outside the send window (8 AM-8 PM ET for a reply)")
+    res.problems, res.warnings = bad, warn
+    res.ok = not bad
+    res.retry = bool(bad) and all(any(t in p for t in TIMING) for p in bad)
+    return res
+
+
+def build_reply_message(inb: Inbound, body: str, account: Any) -> tuple[Any, str]:
+    na = _na()
+    refs = " ".join(dict.fromkeys([*inb.references, inb.message_id])) if inb.message_id else ""
+    return na.build_message(inb.sender, reply_subject(inb.subject), body, cold=False, in_reply_to=inb.message_id or None, references=refs or None,
+                            **na._kw(account))
+
+
+def log_reply(inb: Inbound, rec: dict[str, Any] | None, mid: str, subject: str, now: datetime, *, auto: bool, scenario: str = "") -> None:
+    """Append to chat3_send_log.json (atomic, locked): the operator's log of everything sent. A "Re:" reply is a warm send (no cold slot); the message also lands in
+    Gmail Sent, which is what suppresses the Touch-2 bump (the operator-engaged test reads Sent)."""
+    na = _na()
+    with na.file_lock("log"):
+        raw = na.read_json(na.LOG_PATH, {}) or {}
+        raw = raw if isinstance(raw, dict) else {}
+        sends = list(raw.get("sends") or [])
+        sends.append({"timestamp": na.utc_iso(now), "sent_order": len(sends), "wave": "reply", "kind": "reply", "to": inb.sender, "subject": subject, "status": "sent",
+                      "message_id": mid, "account": inb.mailbox, "street": (rec or {}).get("street") or "", "state": (rec or {}).get("state") or "",
+                      "track": (rec or {}).get("track") or "deal", "auto": bool(auto), **({"scenario": scenario} if scenario else {})})
+        raw["sends"] = sends
+        na.atomic_write_json(na.LOG_PATH, raw)
+
+
+def send_reply(inb: Inbound, body: str, *, io: Any, st: dict[str, Any], idx: ThreadIndex, now: datetime, auto: bool = False, dry_run: bool = False,
+               scenario: str = "", state: str | None = None) -> ReplyResult:
+    """Check every gate, then (unless dry-run) send one threaded reply FROM the mailbox that owns the thread and log it."""
+    rec = idx.relate(inb)
+    res = check_reply(inb, body, rec=rec, io=io, st=st, now=now, auto=auto, state=state)
+    if dry_run or not res.ok:
+        return res
+    acct = io.account(inb.mailbox)
+    msg, mid = build_reply_message(inb, body, acct)
+    res.message_id = mid
+    try:
+        io.send(msg, inb.mailbox)
+    except Exception as exc:                                     # noqa: BLE001 - reported, never retried blindly: a half-sent reply would double up
+        res.ok = False
+        res.problems.append(f"SMTP failed: {type(exc).__name__}: {_na().mail.redact(str(exc))[:160]}")
+        return res
+    log_reply(inb, rec, mid, res.subject, now, auto=auto, scenario=scenario)
+    return res
+
+
+# -- alerts and drafts -------------------------------------------------------------------------------------------------------------------
+def alert_text(item: dict[str, Any]) -> tuple[str, str]:
+    subject = f"{ALERT_TAG} #{item['id']}] {item['scenario']}: {item.get('street') or item.get('subject') or item['from']} ({item['mailbox']})"[:150]
+    lines = [f"Scenario: {item['scenario']}  ({'SHADOW: would have gone out by itself' if item.get('mode') == 'shadow' else 'needs your decision'})",
+             f"Mailbox: {item['mailbox']}   Folder: {item.get('folder')}   UID: {item.get('uid')}",
+             f"From: {item['from']}   State: {item.get('state') or '?'}   Track: {item.get('track')}",
+             f"Why: {'; '.join(item.get('reasons') or [])}", "", "THEIR WORDS:", item.get("their", "")[:700], ""]
+    if item.get("body"):
+        lines += ["DRAFT REPLY:", item["body"], ""]
+    else:
+        lines += ["No reply is drafted for this one.", ""]
+    lines += ["Send it:   .venv/bin/python scripts/mail_hub.py --approvals send %d" % item["id"],
+              "Edit it:   .venv/bin/python scripts/mail_hub.py --approvals edit %d --body-file <file>" % item["id"],
+              "Reject it: .venv/bin/python scripts/mail_hub.py --approvals reject %d" % item["id"]]
+    if item.get("draft"):
+        lines.append("A draft is also waiting in that mailbox's Gmail Drafts folder.")
+    return subject, "\n".join(lines)
+
+
+def queue_for_approval(inb: Inbound, verdict: Verdict, rec: dict[str, Any] | None, *, io: Any, now: datetime, mode: str, state: str | None,
+                       account: Any = None, notify: bool = True) -> dict[str, Any]:
+    na = _na()
+    stt = (state or (rec or {}).get("state") or "").upper()
+    first = first_name(inb.sender_name or (rec or {}).get("agent_name") or "")
+    street = street_of(rec, inb)
+    core = compose(verdict.scenario, state=stt, first=first, street=street)
+    body = with_footer(core, state=stt, account=account or io.account(inb.mailbox))
+    entry = {"mailbox": inb.mailbox, "folder": inb.folder, "uid": inb.uid, "message_id": inb.message_id, "references": list(inb.references), "from": inb.sender,
+             "from_name": inb.sender_name, "subject": inb.subject, "street": street, "state": stt, "track": (rec or {}).get("track") or "unknown",
+             "scenario": verdict.scenario, "reasons": verdict.reasons, "their": verdict.core[:900], "body": body, "mode": mode,
+             "date": inb.date.isoformat(), "attachments": [a.filename for a in inb.attachments],
+             "expires": na.utc_iso(now + timedelta(hours=SHADOW_HOURS)) if mode == "shadow" else None}
+    item = add_approval(entry)
+    if item.get("alerted") or item.get("status") != "pending":
+        return item
+    if body:
+        try:
+            msg, _mid = build_reply_message(inb, body, account or io.account(inb.mailbox))
+            io.append_draft(inb.mailbox, msg)
+            item = update_approval(item["id"], draft=True)
+        except Exception as exc:                                 # noqa: BLE001 - a draft that cannot be filed never loses the approval entry
+            item = update_approval(item["id"], draft=False, draft_error=type(exc).__name__)
+    if notify:
+        try:
+            io.mail_self(*alert_text(item))
+            item = update_approval(item["id"], alerted=na.utc_iso(now))
+        except Exception as exc:                                 # noqa: BLE001
+            item = update_approval(item["id"], alert_error=type(exc).__name__)
+    return item
+
+
+def inbound_from_approval(item: dict[str, Any]) -> Inbound:
+    na = _na()
+    return Inbound(mailbox=item["mailbox"], folder=item.get("folder") or "inbox", uid=int(item.get("uid") or 0), message_id=item.get("message_id") or "", sender=item["from"],
+                   sender_name=item.get("from_name") or "", subject=item.get("subject") or "", date=na.parse_iso(item.get("date")) or datetime.now(timezone.utc),
+                   text=item.get("their") or "", references=list(item.get("references") or []))
+
+
+# -- the run: read, classify, queue or schedule, send what is due ----------------------------------------------------------------------
+def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dict[str, Any]], partners: list[dict[str, Any]] | None = None,
+             rng: random.Random | None = None, days: int = LOOKBACK_DAYS) -> dict[str, int]:
+    """One pass over all five mailboxes. Returns counts only (never an address or a street)."""
+    na = _na()
+    rng = rng or random.Random()
+    out = {"read": 0, "matched": 0, "auto_scheduled": 0, "auto_sent": 0, "queued_iron": 0, "queued_shadow": 0, "cancelled": 0, "expired": 0, "errors": 0, "old": 0, "answered": 0}
+    ctl = control()
+    if not ctl["enabled"]:
+        return out
+    st = load_state()
+    if not st.get("baseline"):                                   # the first pass never floods the operator with old threads: it starts BASELINE_HOURS back
+        st["baseline"] = na.utc_iso(now - timedelta(hours=BASELINE_HOURS))
+    baseline = na.parse_iso(st["baseline"]) or now
+    idx = build_index(st_main, queue, partners)
+    done = set(st["processed"])
+    own_set = set(io.own_addresses())
+    sent_cache: dict[str, list[tuple]] = {}
+
+    def relevant(info: dict[str, Any]) -> bool:
+        if info["bulk"]:
+            return False
+        if info["sender"] in idx.by_to:
+            return True
+        for mid in re.findall(r"<[^>]+>", f"{info['in_reply_to']} {info['references']}"):
+            if mid in idx.by_mid:
+                return True
+        return any(na.street_in(info["subject"], key) for key in idx.streets)
+
+    for acct_id in io.accounts:
+        for folder in ("inbox", "spam"):
+            try:
+                msgs = io.fetch(acct_id, folder, days, relevant=relevant)
+            except Exception as exc:                              # noqa: BLE001 - one mailbox / folder failing never stops the others
+                out["errors"] += 1
+                na.log(f"auto-negotiator: {acct_id} {folder} unreadable ({type(exc).__name__})")
+                continue
+            for inb in sorted(msgs, key=lambda m: m.date):
+                out["read"] += 1
+                if not inb.message_id or inb.message_id in done or not inb.human:
+                    done.add(inb.message_id) if inb.message_id else None
+                    continue
+                rec = idx.relate(inb)
+                done.add(inb.message_id)
+                if rec is None:
+                    continue
+                out["matched"] += 1
+                if inb.date < baseline:
+                    out["old"] += 1                              # before the engine's baseline: already the operator's business
+                    continue
+                if acct_id not in sent_cache:
+                    sent_cache[acct_id] = io.sent_messages(acct_id)
+                if any(m[0] > inb.date and inb.sender in m[1] and (set(m[1]) - own_set) for m in sent_cache[acct_id]):
+                    out["answered"] += 1                         # the operator (or another session) already wrote back in this mailbox
+                    continue
+                key = thread_key(rec, inb)
+                status = na.thread_status_of(na.normalize_street(rec.get("street")), None)
+                verdict = classify(inb, track=rec.get("track") or "deal", state=rec.get("state"), status=(status or {}).get("status"))
+                age_h = (now.astimezone(timezone.utc) - inb.date).total_seconds() / 3600
+                if verdict.auto_ok and key in st["auto_qual_sent_at"]:
+                    verdict = Verdict("AMBIGUOUS", False, ["an automatic reply already went out on this thread (max 1)"], verdict.core)
+                if verdict.auto_ok and age_h > AUTO_MAX_AGE_HOURS:
+                    verdict = Verdict("AMBIGUOUS", False, [f"reply is {int(age_h)} h old: the operator decides"], verdict.core)
+                if verdict.auto_ok and ctl["mode"] == "live":
+                    delay = rng.uniform(*DELAY_MINUTES)
+                    st["pending"][key] = {"mailbox": inb.mailbox, "folder": inb.folder, "uid": inb.uid, "message_id": inb.message_id, "from": inb.sender, "from_name": inb.sender_name,
+                                          "subject": inb.subject, "date": inb.date.isoformat(), "references": inb.references, "street": rec.get("street"),
+                                          "send_after": na.utc_iso(now + timedelta(minutes=delay)), "tries": 0, "text": verdict.core[:400]}
+                    out["auto_scheduled"] += 1
+                elif verdict.auto_ok:
+                    queue_for_approval(inb, verdict, rec, io=io, now=now, mode="shadow", state=rec.get("state"))
+                    out["queued_shadow"] += 1
+                else:
+                    queue_for_approval(inb, verdict, rec, io=io, now=now, mode="iron", state=rec.get("state"))
+                    out["queued_iron"] += 1
+    st["processed"] = list(done)
+    save_state(st)
+    if ctl["mode"] == "live":
+        _send_due(now, io=io, st=st, st_main=st_main, idx=idx, out=out)
+    out["expired"] = expire_approvals(now)
+    save_state(st)
+    return out
+
+
+def _cancel_to_approval(item: dict[str, Any], why: str, *, io: Any, now: datetime, idx: ThreadIndex, st: dict[str, Any], key: str, out: dict[str, int]) -> None:
+    inb = inbound_from_approval({**item, "their": item.get("text", "")})
+    rec = idx.relate(inb)
+    queue_for_approval(inb, Verdict("AMBIGUOUS", False, [why], item.get("text", "")), rec, io=io, now=now, mode="iron", state=(rec or {}).get("state"))
+    st["pending"].pop(key, None)
+    out["cancelled"] += 1
+
+
+def _send_due(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[str, Any], idx: ThreadIndex, out: dict[str, int]) -> None:
+    na = _na()
+    for key, item in list(st["pending"].items()):
+        due = na.parse_iso(item.get("send_after"))
+        if due is None or due > now:
+            continue
+        if key in st["auto_qual_sent_at"]:
+            st["pending"].pop(key, None)
+            continue
+        inb = inbound_from_approval({**item, "their": item.get("text", "")})
+        rec = idx.relate(inb)
+        if rec is None:
+            _cancel_to_approval(item, "the thread no longer matches a record", io=io, now=now, idx=idx, st=st, key=key, out=out)
+            continue
+        if not na.window_open(now):
+            continue                                             # wait for 8:30 AM
+        newer = [m for m in io.fetch(inb.mailbox, "inbox", 2, relevant=lambda i: i["sender"] == inb.sender)
+                 if m.human and m.message_id != inb.message_id and m.date > inb.date]
+        if newer:
+            _cancel_to_approval(item, "a newer message from them arrived before our delayed reply", io=io, now=now, idx=idx, st=st, key=key, out=out)
+            continue
+        own = set(io.own_addresses())
+        if any(m[0] > inb.date and inb.sender in m[1] for m in io.sent_messages(inb.mailbox) if (set(m[1]) - own)):
+            st["pending"].pop(key, None)
+            out["cancelled"] += 1                                # the operator already answered by hand: nothing to add
+            continue
+        first = first_name(inb.sender_name or rec.get("agent_name") or "")
+        acct = io.account(inb.mailbox)
+        body = with_footer(compose("AUTO_QUAL", state=rec.get("state") or "", first=first, street=street_of(rec, inb)), state=rec.get("state") or "", account=acct)
+        # claim the thread BEFORE sending: a crash after SMTP can never produce a second automatic reply
+        st["auto_qual_sent_at"][key] = na.utc_iso(now)
+        save_state(st)
+        res = send_reply(inb, body, io=io, st=st_main, idx=idx, now=now, auto=True, scenario="AUTO_QUAL", state=rec.get("state"))
+        if res.ok:
+            st["pending"].pop(key, None)
+            out["auto_sent"] += 1
+            with contextlib.suppress(Exception):
+                io.mail_self(f"{RECEIPT_TAG} {rec.get('street') or inb.subject} ({inb.mailbox})"[:150],
+                             f"An automatic price-free discovery reply went out.\nMailbox: {inb.mailbox}\nTo: {inb.sender}\nState: {rec.get('state')}\n\nTHEIR WORDS:\n{item.get('text', '')[:500]}\n\n"
+                             f"WE SENT:\n{body}\n\nNothing else will be sent automatically on this thread.")
+            continue
+        st["auto_qual_sent_at"].pop(key, None)                    # nothing went out: release the claim
+        item["tries"] = int(item.get("tries") or 0) + 1
+        if res.retry and item["tries"] < MAX_PENDING_TRIES + 20:
+            item["send_after"] = na.utc_iso(now + timedelta(minutes=4))
+        elif item["tries"] >= MAX_PENDING_TRIES or not res.retry:
+            _cancel_to_approval(item, "automatic send blocked: " + "; ".join(res.problems)[:300], io=io, now=now, idx=idx, st=st, key=key, out=out)
+        save_state(st)
