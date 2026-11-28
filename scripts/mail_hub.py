@@ -12,7 +12,10 @@ INBOX / Spam selected read-only); the only writes are a sent reply (SMTP), a dra
     python scripts/mail_hub.py --approvals list [--all] | send ID | edit ID [--body-file F] | reject ID
     python scripts/mail_hub.py --auto-qual on|off|status                                       on = live hands-free first replies; off = shadow_approval (default)
     python scripts/mail_hub.py --auto-run                                                      one pass of the engine (the daemon starts this every few minutes)
-    python scripts/mail_hub.py --auto-mode full_autonomous|live|shadow_approval|status         full_autonomous = Claude API negotiator (needs the API key in .env; verified live first)
+    python scripts/mail_hub.py --auto-mode full_autonomous|live|shadow_approval|status         full_autonomous = Claude API negotiator (needs the API key in .env; verified live first);
+                                                                                               turning it on also sets llm_mode price_free_live when no llm_mode was chosen yet
+    python scripts/mail_hub.py --llm-mode off|shadow|price_free_live|priced_live|status         what the LLM engine may DO: shadow (default) = every draft to the approval queue, nothing sent;
+                                                                                               price_free_live = price-free replies go by themselves (auto states); priced_live = numbers too (MI / OH / IN / TN only)
     python scripts/mail_hub.py --live-check                                                    one real $0.0001 API call: proves the key, the model ids and the request shape
 
 A reply passes EVERY gate before it leaves: a known recipient, not do-not-contact / bounced / opted out, the state gate (blocked states, Indiana's statutory sentence + legal name,
@@ -324,13 +327,39 @@ def cmd_auto_mode(args: argparse.Namespace) -> int:
             print("REFUSED: no Anthropic API key on this machine. Run: .venv/bin/python scripts/set_anthropic_key.py")
             return 1
         try:
-            proof = ac.ping()
+            proof = ac.ping(ac.SONNET)
         except ac.ApiError as exc:
             print(f"REFUSED: the live API check failed ({exc.kind or 'error'}): {ac.redact(str(exc))}")
             return 1
         print(f"live API check OK: {proof}")
     ctl = an.set_mode(choice)
-    print(f"mode is now {ctl['mode']} ({ctl['set']})")
+    if choice == "full_autonomous" and not an.control()["llm_mode_set"]:
+        an.set_llm_mode("price_free_live")                         # the operator flipping the engine on is the flip: price-free replies only; numbers need priced_live
+        print("llm_mode was not chosen yet: set to price_free_live (price-free replies only; numbers need --llm-mode priced_live)")
+    print(f"mode is now {ctl['mode']} ({ctl['set']}); llm_mode {an.control()['llm_mode']}")
+    return 0
+
+
+def cmd_llm_mode(args: argparse.Namespace) -> int:
+    from engine import anthropic_client as ac
+    choice = args.llm_mode
+    if choice == "status":
+        ctl = an.control()
+        print(json.dumps({**ctl, "api_key_present": ac.has_key(), "budget": ac.budget_report()}, indent=1))
+        print({"off": "OFF: the LLM engine is skipped; replies go to the approval queue as templates",
+               "shadow": "SHADOW: the model runs and every decision + draft goes to the approval queue; nothing is sent by itself",
+               "price_free_live": "PRICE-FREE LIVE: price-free replies (questions, net ask, pivot, backup) go by themselves in the auto states; numbers wait for you",
+               "priced_live": "PRICED LIVE: numbers also go by themselves, only in MI / OH / IN / TN; READY-TO-SIGN, CALL-REQUIRED, THIN-DEAL and REVIEW are always yours"}[ctl["llm_mode"]])
+        if ctl["mode"] != "full_autonomous":
+            print("note: the LLM engine runs only while the control mode is full_autonomous (python scripts/mail_hub.py --auto-mode full_autonomous)")
+        return 0
+    if choice in ("price_free_live", "priced_live") and not ac.has_key():
+        print("REFUSED: no Anthropic API key on this machine. Run: .venv/bin/python scripts/set_anthropic_key.py")
+        return 1
+    ctl = an.set_llm_mode(choice)
+    print(f"llm_mode is now {ctl['llm_mode']} ({ctl['set']})")
+    if choice != "off" and an.control()["mode"] != "full_autonomous":
+        print("note: the LLM engine runs only while the control mode is full_autonomous (python scripts/mail_hub.py --auto-mode full_autonomous)")
     return 0
 
 
@@ -385,6 +414,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--auto-qual", choices=("on", "off", "status"))
     ap.add_argument("--auto-run", action="store_true")
     ap.add_argument("--auto-mode", choices=("full_autonomous", "live", "shadow_approval", "status"))
+    ap.add_argument("--llm-mode", choices=("off", "shadow", "price_free_live", "priced_live", "status"))
     ap.add_argument("--live-check", action="store_true")
     ap.add_argument("--send-at", help='with --reply: Eastern "YYYY-MM-DD HH:MM"')
     ap.add_argument("--mailbox", default="all")
@@ -407,6 +437,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_approvals(args)
     if args.auto_mode:
         return cmd_auto_mode(args)
+    if args.llm_mode:
+        return cmd_llm_mode(args)
     if args.live_check:
         return cmd_live_check(args)
     if args.auto_qual:

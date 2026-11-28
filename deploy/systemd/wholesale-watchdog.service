@@ -6,6 +6,7 @@ After=network-online.target
 Wants=network-online.target
 ConditionPathExists=@HOME@/realestateauto/data/CLOUD_ACTIVE
 
+# Restart= is not used on purpose (systemd refuses Restart=always on a oneshot): the 10-minute timer is the retry.
 [Service]
 Type=oneshot
 User=@USER@

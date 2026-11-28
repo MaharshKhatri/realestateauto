@@ -21,7 +21,8 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 DEPLOY = ROOT / "deploy"
-SETUP = DEPLOY / "gcp_e2_micro_setup.sh"
+SETUP = DEPLOY / "gcp_vm_setup.sh"
+SHIM = DEPLOY / "gcp_e2_micro_setup.sh"
 SYNC = DEPLOY / "sync_to_cloud.sh"
 SYSTEMD = DEPLOY / "systemd"
 GS = DEPLOY / "apps_script_fallback.gs"
@@ -57,13 +58,13 @@ def values(unit: list[tuple[str, str, str]], key: str, section: str | None = Non
 
 
 # -- (a) shell syntax ----------------------------------------------------------------------------------------------------------------------------
-@pytest.mark.parametrize("script", [SETUP, SYNC], ids=lambda p: p.name)
+@pytest.mark.parametrize("script", [SETUP, SYNC, SHIM], ids=lambda p: p.name)
 def test_shell_scripts_pass_bash_n(script):
     res = subprocess.run([BASH, "-n", str(script)], capture_output=True, text=True)
     assert res.returncode == 0, res.stderr
 
 
-@pytest.mark.parametrize("script", [SETUP, SYNC], ids=lambda p: p.name)
+@pytest.mark.parametrize("script", [SETUP, SYNC, SHIM], ids=lambda p: p.name)
 def test_shell_scripts_pass_shellcheck_when_installed(script):
     sc = shutil.which("shellcheck")
     if not sc:
@@ -81,26 +82,30 @@ def test_setup_script_help_and_unknown_option():
 
 def test_setup_script_content_guards():
     text = SETUP.read_text()
-    for needle in ("python3-venv", "python3-pip", "git", "rsync", "ca-certificates", "tzdata", "America/New_York", "/swapfile", "2G", "vm.swappiness=10",
+    for needle in ("python3-venv", "python3-pip", "git", "rsync", "ca-certificates", "tzdata", "America/New_York", "/swapfile", "SWAP_SIZE_GB=2", "vm.swappiness=10",
                    "--no-cache-dir", "deploy/requirements-cloud.txt", "chmod 600", "data/overnight_drops data/brain data/sniper logs", "imap.gmail.com", "smtp.gmail.com",
                    "daemon-reload", "enable", "data/MAC_ACTIVE", "--force", "--check", "git -C \"$REPO_DIR\" pull -q --ff-only", "github.com/MaharshKhatri/realestateauto.git",
-                   "@USER@", "@HOME@", "visudo -cf"):
+                   "@USER@", "@HOME@", "visudo -cf", "python3.12", "unattended-upgrades", "adduser --disabled-password", "timedatectl", "e2-medium", "evaluate_gmail",
+                   "Ubuntu 24.04", "authorized_keys"):
         assert needle in text, needle
     assert "set -euo pipefail" in text
     # the Gmail test is a handshake only: no login, no send
     assert ".login(" not in text and "sendmail" not in text and "send_message" not in text
     # a refused start must leave the sender enabled-but-not-started
     assert 'sender_now=""' in text and "REFUSING to start the sender" in text
+    # nothing is enabled when Gmail's ports are not usable, and unattended upgrades are never switched off
+    assert "REFUSING to enable any service" in text and "unattended-upgrades" in text and "Unattended-Upgrade \"0\"" not in text and "disable --now unattended" not in text
+    assert "e2-micro" not in text
 
 
 # -- (b) systemd units ---------------------------------------------------------------------------------------------------------------------------
 def test_autopilot_unit_directives():
     u = parse_unit(SYSTEMD / "wholesale-autopilot.service")
     assert values(u, "Restart") == ["always"]
-    assert values(u, "RestartSec") == ["30"]
+    assert values(u, "RestartSec") == ["15"]
     assert values(u, "WorkingDirectory") == ["@HOME@/realestateauto"]
     assert values(u, "User") == ["@USER@"]
-    assert values(u, "MemoryMax") == ["700M"]
+    assert values(u, "MemoryMax") == ["2G"]            # e2-medium: 4 GB of RAM
     assert values(u, "Nice") == ["5"]
     env = values(u, "Environment")
     assert "TZ=America/New_York" in env and "PYTHONUNBUFFERED=1" in env
@@ -113,6 +118,8 @@ def test_autopilot_unit_directives():
     assert "@HOME@/realestateauto/data/overnight_drops/national_send_state.json" in cond, "no state = no sender"
     assert values(u, "WantedBy", "Install") == ["multi-user.target"]
     assert values(u, "StartLimitIntervalSec") == ["0"]
+    pre = values(u, "ExecStartPre", "Service")
+    assert len(pre) == 1 and "data/MAC_ACTIVE" in pre[0] and "exit 1" in pre[0], "a start-time lock must refuse loudly while the Mac's marker exists"
 
 
 def test_watchdog_and_brain_units_and_timers():
@@ -148,6 +155,15 @@ def test_units_render_without_leftover_placeholders(tmp_path):
         assert "/home/operator" in res.stdout or p.suffix == ".timer" or p.name == "sudoers-wholesale", p.name
     sudoers = (DEPLOY / "sudoers-wholesale").read_text()
     assert "systemctl restart wholesale-autopilot.service" in sudoers and "ALL=(root) NOPASSWD:" in sudoers and "ALL=(ALL)" not in sudoers
+    # the dedicated user may run exactly the commands sync_to_cloud.sh runs over ssh, nothing broader
+    rules = [ln for ln in sudoers.splitlines() if ln.startswith("@USER@")]
+    assert len(rules) == 4 and all(ln.split("NOPASSWD:")[1].strip().startswith("/usr/bin/systemctl ") for ln in rules)
+    assert not any("ALL" in ln.split("NOPASSWD:")[1] or "*" in ln for ln in rules)
+    sync_text = SYNC.read_text()
+    for needle in ("sudo systemctl daemon-reload", "sudo systemctl start wholesale-autopilot.service wholesale-watchdog.timer wholesale-brain.timer",
+                   "sudo systemctl stop wholesale-brain.timer wholesale-watchdog.timer wholesale-autopilot.service wholesale-brain.service wholesale-watchdog.service"):
+        assert needle in sync_text, needle
+        assert "/usr/bin/systemctl " + needle.split("systemctl ", 1)[1] in sudoers, needle      # sudoers matches the arguments literally, in this order
 
 
 # -- (c) cloud_watchdog --------------------------------------------------------------------------------------------------------------------------
@@ -346,13 +362,21 @@ def test_last_poll_probe_reads_the_senders_state_key(tmp_path):
 LABELS = ("com.khatri.wholesale.national", "com.khatri.wholesale.watchdog", "com.khatri.wholesale.brain")
 
 
-def make_fake_world(tmp_path: Path, *, brain_live: bool = False, cloud_active: bool = False, env: bool = True):
+SENTINEL = "SENTINEL" + "VALUE1234"          # a fake secret: it must never be printed by any script
+
+
+def make_fake_world(tmp_path: Path, *, brain_live: bool = False, cloud_active: bool = False, env: bool = True, nc_ok: bool = True, gcloud: bool = False,
+                    restricted_path: bool = False, ssh_key: bool = False, smtp_password: bool = True):
     root, agents, bindir = tmp_path / "repo", tmp_path / "LaunchAgents", tmp_path / "bin"
     home = tmp_path / "home"
     for d in (root / "data" / "overnight_drops" / "_work" / "w5", root / "data" / "overnight_drops" / "_work" / "scratch", root / "config", agents, bindir, home):
         d.mkdir(parents=True, exist_ok=True)
     if env:
-        (root / ".env").write_text("SMTP_USER=x\n")
+        lines = ["SMTP_USER=x", "ANTHROPIC_API_" + "KEY=" + SENTINEL]
+        if smtp_password:
+            lines.append("SMTP_APP_" + "PASSWORD=" + SENTINEL)
+        (root / ".env").write_text("\n".join(lines) + "\n")
+        (root / ".env").chmod(0o600)
     drops = root / "data" / "overnight_drops"
     (drops / "national_send_state.json").write_text('{"poll": {}}')
     (drops / "chat3_send_log.json").write_text("[]")
@@ -369,12 +393,19 @@ def make_fake_world(tmp_path: Path, *, brain_live: bool = False, cloud_active: b
         "rsync": '#!/bin/sh\necho "rsync $*" >> "$FAKE_LOG"\nexit 0\n',
         "launchctl": '#!/bin/sh\necho "launchctl $*" >> "$FAKE_LOG"\nexit 0\n',
         "pgrep": '#!/bin/sh\necho "pgrep $*" >> "$FAKE_LOG"\nexit 1\n',
+        "nc": '#!/bin/sh\necho "nc $*" >> "$FAKE_LOG"\nexit %d\n' % (0 if nc_ok else 1),
     }
+    if gcloud:
+        scripts["gcloud"] = '#!/bin/sh\necho "gcloud $*" >> "$FAKE_LOG"\nexit 0\n'
+    if ssh_key:
+        (home / ".ssh").mkdir()
+        (home / ".ssh" / "wholesale_gcp").write_text("not a real key\n")
     for name, body in scripts.items():
         f = bindir / name
         f.write_text(body)
         f.chmod(f.stat().st_mode | stat.S_IEXEC)
-    environ = dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}", FAKE_LOG=str(log), SYNC_REPO_ROOT=str(root), SYNC_AGENTS_DIR=str(agents), SYNC_WAIT_SECONDS="2",
+    base_path = "/usr/bin:/bin:/usr/sbin:/sbin" if restricted_path else os.environ["PATH"]          # restricted: no Homebrew, so `gcloud` really is absent
+    environ = dict(os.environ, PATH=f"{bindir}:{base_path}", FAKE_LOG=str(log), SYNC_REPO_ROOT=str(root), SYNC_AGENTS_DIR=str(agents), SYNC_WAIT_SECONDS="2",
                    HOME=str(home))
     return {"root": root, "agents": agents, "log": log, "env": environ, "home": home}
 
@@ -431,8 +462,8 @@ def test_sync_real_run_order_markers_and_rsync_flags(tmp_path):
     rs = first_index(out, "+ rsync")
     mv = first_index(out, "+ mv")
     assert max(boot) < pg < rs < mv, "order must be: bootout x3 -> no process left -> rsync -> rename plists"
-    assert first_index(out, "+ ssh me@vm cd realestateauto && deploy/gcp_e2_micro_setup.sh --check") > mv
-    assert first_index(out, "systemctl start wholesale-autopilot.service") > first_index(out, "gcp_e2_micro_setup.sh --check", mv)
+    assert first_index(out, "+ ssh me@vm cd realestateauto && deploy/gcp_vm_setup.sh --check") > mv
+    assert first_index(out, "systemctl start wholesale-autopilot.service") > first_index(out, "gcp_vm_setup.sh --check", mv)
     # the same order in what the fakes saw
     fake = world["log"].read_text().splitlines()
     assert first_index(fake, "launchctl bootout") < first_index(fake, "pgrep") < first_index(fake, "rsync")
@@ -516,6 +547,170 @@ def test_sync_rollback_dry_run_changes_nothing(tmp_path):
     assert not (w["root"] / "data" / "MAC_ACTIVE").exists()
     fake = w["log"].read_text()
     assert "launchctl" not in fake and "rsync" not in fake and "systemctl" not in fake
+
+
+# -- the renamed setup script, its Gmail verdict, and the new sync modes ---------------------------------------------------------------------------
+def test_old_setup_name_is_a_shim_that_runs_the_new_script():
+    text = SHIM.read_text()
+    assert len(text.splitlines()) <= 5 and "exec " in text and "gcp_vm_setup.sh" in text
+    assert os.access(SHIM, os.X_OK) and os.access(SETUP, os.X_OK)
+    ok = subprocess.run([BASH, str(SHIM), "--help"], capture_output=True, text=True)
+    assert ok.returncode == 0 and "gcp_vm_setup.sh" in ok.stdout and "--check" in ok.stdout
+    assert subprocess.run([BASH, str(SHIM), "--bogus"], capture_output=True, text=True).returncode == 2
+
+
+def gmail_verdict(lines: str) -> dict[str, str]:
+    """Source the setup script (it runs main only when executed) and feed evaluate_gmail the probe's output lines."""
+    code = f'source "{SETUP}"; evaluate_gmail <<\'EOF_PROBE\'\n{lines}\nEOF_PROBE\necho "GMAIL_OK=$GMAIL_OK FAILS=$FAILS WARNS=$WARNS"'
+    res = subprocess.run([BASH, "-c", code], capture_output=True, text=True, timeout=30)
+    assert res.returncode == 0, res.stderr
+    tail = res.stdout.strip().splitlines()[-1]
+    return {**dict(kv.split("=") for kv in tail.split()), "out": res.stdout}
+
+
+PASS993, PASS465, PASS587 = ("PASS|imap.gmail.com:993|TLS handshake ok", "PASS|smtp.gmail.com:465|TLS handshake ok", "PASS|smtp.gmail.com:587|STARTTLS ok")
+FAIL993, FAIL465, FAIL587 = ("FAIL|imap.gmail.com:993|TimeoutError: timed out", "FAIL|smtp.gmail.com:465|TimeoutError: timed out", "FAIL|smtp.gmail.com:587|TimeoutError: timed out")
+
+
+@pytest.mark.parametrize("probe,ok,fails", [
+    ([PASS993, PASS465, PASS587], "1", "0"),
+    ([PASS993, PASS465, FAIL587], "1", "0"),         # one SMTP port is enough
+    ([PASS993, FAIL465, PASS587], "1", "0"),
+    ([PASS993, FAIL465, FAIL587], "0", "2"),         # both SMTP ports down = no sending
+    ([FAIL993, PASS465, PASS587], "0", "2"),         # IMAP down = no replies read
+    ([FAIL993, FAIL465, FAIL587], "0", "1"),
+    (["FAIL|python|could not run the probe"], "0", "1"),
+    ([""], "0", "1"),
+])
+def test_gmail_probe_verdict_993_and_one_of_465_587(probe, ok, fails):
+    v = gmail_verdict("\n".join(probe))
+    assert v["GMAIL_OK"] == ok, v["out"]
+    assert (v["FAILS"] != "0") == (fails != "0"), v["out"]
+    if ok == "0":
+        assert "will NOT be enabled" in v["out"] or "NEITHER" in v["out"], v["out"]
+
+
+def test_setup_check_mode_is_the_only_mode_that_changes_nothing_and_enable_needs_gmail():
+    text = SETUP.read_text()
+    # step_enable returns before touching systemd when the probe failed, in install mode only
+    enable = text[text.index("step_enable() {"):text.index("# -- final status")]
+    assert enable.index('"$GMAIL_OK" -ne 1') < enable.index("systemctl enable")
+    assert "FAILS=$((FAILS + 1))" in enable
+    assert text.count("sudo") > 3 and "rm -rf" not in text and "--delete" not in text
+
+
+def run_sync_raw(world, *args):
+    return subprocess.run([BASH, str(SYNC), *args], capture_output=True, text=True, env=world["env"], timeout=60)
+
+
+def test_sync_defaults_to_the_wholesale_engine_vm_and_env_overrides_them(tmp_path):
+    w = make_fake_world(tmp_path / "a")
+    res = run_sync_raw(w, "--dry-run")
+    assert res.returncode == 0, res.stderr + res.stdout
+    assert "wholesale@136.115.127.37" in res.stdout and "gcp_vm_setup.sh --check" in res.stdout and "gcp_e2_micro" not in res.stdout
+    assert not any(ln.strip().startswith("[dry-run] rsync") and "--delete" in ln for ln in res.stdout.splitlines())
+    w2 = make_fake_world(tmp_path / "b")
+    w2["env"].update(IP="203.0.113.9", VM_USER="alice", INSTANCE="other-vm", ZONE="us-east1-b")
+    res2 = run_sync_raw(w2, "--dry-run")
+    assert "alice@203.0.113.9" in res2.stdout and "136.115.127.37" not in res2.stdout
+    res3 = run_sync_raw(w2, "--dry-run", "--gcloud")
+    assert "alice@other-vm (gcloud, zone us-east1-b)" in res3.stdout
+
+
+def test_sync_gcloud_mode_uses_gcloud_for_commands_rsync_for_files_in_the_same_order(tmp_path):
+    w = make_fake_world(tmp_path, gcloud=True)
+    res = run_sync_raw(w, "--gcloud", "--yes")
+    assert res.returncode == 0, res.stderr + res.stdout
+    fake = w["log"].read_text().splitlines()
+    gc = [ln for ln in fake if ln.startswith("gcloud")]
+    assert gc and all("compute ssh wholesale@wholesale-engine --zone us-central1-a" in ln for ln in gc)
+    assert any("deploy/gcp_vm_setup.sh --check" in ln for ln in gc) and any("systemctl start wholesale-autopilot.service" in ln for ln in gc)
+    assert not any(ln.startswith("ssh ") and "systemctl" in ln for ln in fake), "in gcloud mode remote commands go through gcloud"
+    rs = [ln for ln in fake if ln.startswith("rsync")]
+    assert rs and all("wholesale@136.115.127.37:realestateauto" in ln and "--delete" not in ln for ln in rs)
+    boot, pg, first_rsync = first_index(fake, "launchctl bootout"), first_index(fake, "pgrep"), first_index(fake, "rsync")
+    start = first_index(fake, "systemctl start wholesale-autopilot.service")
+    rename_seen = sorted(p.name for p in w["agents"].iterdir())
+    assert boot < pg < first_rsync < start and any(n.endswith(".disabled") for n in rename_seen)
+    assert "gcloud" in res.stdout and SENTINEL not in res.stdout + w["log"].read_text()
+
+
+def test_sync_gcloud_rollback_hint_names_the_flag(tmp_path):
+    w = make_fake_world(tmp_path, gcloud=True)
+    res = run_sync_raw(w, "--gcloud", "--yes")
+    assert res.returncode == 0 and "deploy/sync_to_cloud.sh --gcloud --rollback" in res.stdout
+
+
+def test_readiness_without_gcloud_or_key_is_no_go_only_because_of_the_key(tmp_path):
+    w = make_fake_world(tmp_path, restricted_path=True)
+    before = sorted(p.name for p in w["agents"].iterdir())
+    res = run_sync_raw(w, "--readiness")
+    assert res.returncode == 1, res.stdout
+    out = res.stdout
+    assert "WARN     gcloud CLI is not installed" in out and "BLOCKER  gcloud" not in out, "a missing gcloud is a warning: plain ssh works"
+    assert "brew install --cask google-cloud-sdk" in out and "gcloud auth login" in out and "gcloud config set project" in out
+    assert "gcloud compute ssh wholesale-engine --zone us-central1-a" in out
+    assert "BLOCKER  no ssh key for the VM" in out and "NO-GO: 1 blocker(s)" in out
+    assert "136.115.127.37:22 accepts a TCP connection" in out
+    # names only, never values; nothing changed; nothing risky ran
+    assert SENTINEL not in out + res.stderr and "SMTP_USER" in out and "ANTHROPIC_API_KEY" in out
+    fake = w["log"].read_text()
+    assert [ln for ln in fake.splitlines() if ln.startswith("rsync")] == ["rsync --version"], "readiness may only ask rsync for its version"
+    assert "launchctl bootout" not in fake and "launchctl bootstrap" not in fake and "systemctl" not in fake and "--rollback" not in fake
+    assert sorted(p.name for p in w["agents"].iterdir()) == before
+    assert not (w["root"] / "data" / "CLOUD_ACTIVE").exists()
+    assert not any(ln.startswith("ssh") for ln in fake.splitlines()), "no key: no ssh login attempt"
+
+
+def test_readiness_with_key_and_open_port_is_go_with_warnings_only(tmp_path):
+    w = make_fake_world(tmp_path, restricted_path=True, ssh_key=True)
+    res = run_sync_raw(w, "--readiness")
+    assert res.returncode == 0, res.stdout
+    out = res.stdout
+    assert out.rstrip().splitlines()[-1].startswith("GO:") and "BLOCKER" not in out and "WARN     gcloud CLI is not installed" in out
+    assert "PASS     ssh login as wholesale works" in out and "ssh key found:" in out
+    fake = w["log"].read_text().splitlines()
+    ssh_cmds = [ln for ln in fake if ln.startswith("ssh")]
+    assert ssh_cmds and all("-i " in ln and "wholesale_gcp" in ln for ln in ssh_cmds)
+    assert all(("systemctl" not in ln and "mkdir" not in ln and "rm " not in ln and "chmod" not in ln and "date -u" not in ln) for ln in ssh_cmds), "readiness may only read on the VM"
+    assert any("--check" in ln for ln in ssh_cmds) and not any(ln.startswith("rsync") and "--version" not in ln for ln in fake)
+    assert SENTINEL not in out
+
+
+def test_readiness_blockers_port_closed_missing_env_password_state_and_moved_marker(tmp_path):
+    w = make_fake_world(tmp_path / "a", restricted_path=True, ssh_key=True, nc_ok=False)
+    res = run_sync_raw(w, "--readiness")
+    assert res.returncode == 1 and "BLOCKER  cannot reach 136.115.127.37:22" in res.stdout and "ssh login not tried" not in res.stdout
+    assert not any(ln.startswith("ssh") for ln in w["log"].read_text().splitlines()), "a closed port: no ssh attempt"
+    w2 = make_fake_world(tmp_path / "b", restricted_path=True, ssh_key=True, smtp_password=False, cloud_active=True)
+    (w2["root"] / "data" / "overnight_drops" / "national_send_state.json").unlink()
+    res2 = run_sync_raw(w2, "--readiness")
+    assert res2.returncode == 1
+    for needle in ("SMTP_APP_PASSWORD is missing or empty", "data/CLOUD_ACTIVE already exists", "national_send_state.json is missing"):
+        assert needle in res2.stdout, needle
+    assert "NO-GO: 3 blocker(s)" in res2.stdout and SENTINEL not in res2.stdout
+    w3 = make_fake_world(tmp_path / "c", restricted_path=True, ssh_key=True, env=False)
+    res3 = run_sync_raw(w3, "--readiness")
+    assert res3.returncode == 1 and "BLOCKER  no .env" in res3.stdout
+
+
+def test_readiness_gcloud_mode_without_a_key_is_only_a_warning(tmp_path):
+    w = make_fake_world(tmp_path, restricted_path=True, gcloud=True)
+    res = run_sync_raw(w, "--readiness", "--gcloud")
+    assert res.returncode == 0, res.stdout
+    assert "PASS     gcloud CLI installed" in res.stdout and "WARN     no ssh key yet" in res.stdout
+    gc = [ln for ln in w["log"].read_text().splitlines() if ln.startswith("gcloud")]
+    assert gc and all("systemctl" not in ln and "mkdir" not in ln for ln in gc)
+
+
+def test_readiness_queue_sizes_are_counts_only(tmp_path):
+    w = make_fake_world(tmp_path, restricted_path=True, ssh_key=True)
+    drops = w["root"] / "data" / "overnight_drops"
+    (drops / "national_send_queue.json").write_text(json.dumps({"items": [{"id": "a", "street": "14 Example Ave"}, {"id": "b", "held": True}]}))
+    (drops / "partner_outreach_queue.json").write_text(json.dumps([{"id": "p1"}, {"id": "p2"}, {"id": "p3", "held": True}]))
+    res = run_sync_raw(w, "--readiness")
+    assert "national_send_queue.json: 2 items (1 held)" in res.stdout and "partner_outreach_queue.json: 3 items (1 held)" in res.stdout
+    assert "Example Ave" not in res.stdout
 
 
 # -- dependencies --------------------------------------------------------------------------------------------------------------------------------

@@ -9,3 +9,4 @@
 # Never list a template that a counterparty reads.
 engine/gv_bridge.py	i'?ll be there|i will be there	A regex that READS a buyer's text confirming a walkthrough ("I'll be there"); nothing here is sent
 scripts/pipeline_health_audit.py	I'd like to walk it, POF attached.	A simulated PARTNER reply text the audit feeds to the JV-hold reader (a buyer saying he wants to walk it); nothing here is sent
+engine/ai_negotiator.py	(?:come|stop) by	V10 forbidden-claim regex that REJECTS model text promising a visit; nothing here is sent

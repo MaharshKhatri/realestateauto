@@ -473,7 +473,7 @@ def engine(hub, io, now=MON_10, st=None, rng=None):
 
 
 def test_default_mode_is_shadow_and_a_clean_reply_is_queued_with_a_draft_and_one_alert_but_not_sent(hub):
-    assert hub.an.control() == {"enabled": True, "mode": "shadow_approval", "set": None}
+    assert hub.an.control() == {"enabled": True, "mode": "shadow_approval", "set": None, "llm_mode": "shadow", "llm_mode_set": False}
     seed(hub)
     io = FakeIO(hub, {("pool3", "inbox"): [inb(hub, "Yes, still available.")]})
     out = engine(hub, io)

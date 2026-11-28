@@ -133,7 +133,7 @@ def test_every_request_has_no_tool_but_web_search_and_the_right_model_effort_and
         assert out.status == "ran", (name, out.detail)
         assert len(tr.bodies) == 1
         body = tr.bodies[0]
-        assert set(body) <= {"model", "max_tokens", "messages", "system", "output_config", "tools"}
+        assert set(body) <= {"model", "max_tokens", "messages", "system", "output_config", "tools", "fallbacks"}
         assert body["model"] == job.model and body["max_tokens"] == job.max_tokens and body["output_config"] == {"effort": job.effort}
         assert body.get("tools") == ([br.WEB_SEARCH_TOOL] if job.web else None), name
         assert [m["role"] for m in body["messages"]] == ["user"]

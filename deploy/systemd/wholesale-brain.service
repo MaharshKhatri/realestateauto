@@ -8,6 +8,7 @@ ConditionPathExists=@HOME@/realestateauto/data/CLOUD_ACTIVE
 ConditionPathExists=!@HOME@/realestateauto/data/MAC_ACTIVE
 ConditionPathExists=@HOME@/realestateauto/.env
 
+# Restart= is not used on purpose: systemd refuses Restart=always on a oneshot, and the 15-minute timer already starts the next tick (a failed tick is retried by it).
 [Service]
 Type=oneshot
 User=@USER@
@@ -16,7 +17,7 @@ Environment=TZ=America/New_York
 Environment=PYTHONUNBUFFERED=1
 ExecStart=@HOME@/realestateauto/.venv/bin/python @HOME@/realestateauto/scripts/autonomous_brain.py --tick
 TimeoutStartSec=1800
-MemoryMax=300M
+MemoryMax=800M
 Nice=10
 NoNewPrivileges=true
 SyslogIdentifier=wholesale-brain

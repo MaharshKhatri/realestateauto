@@ -1,5 +1,5 @@
 # The standalone national sender (scripts/national_autopilot.py --daemon), ported from the Mac's launchd job
-# com.khatri.wholesale.national. Rendered by deploy/gcp_e2_micro_setup.sh (@USER@ and @HOME@ are filled in by sed).
+# com.khatri.wholesale.national. Rendered by deploy/gcp_vm_setup.sh (@USER@ and @HOME@ are filled in by sed).
 #
 # Safety gates (systemd skips the unit silently when a condition fails, so there is no restart loop):
 #   * data/CLOUD_ACTIVE must exist   (written by deploy/sync_to_cloud.sh after the state was copied here)
@@ -21,13 +21,18 @@ User=@USER@
 WorkingDirectory=@HOME@/realestateauto
 Environment=TZ=America/New_York
 Environment=PYTHONUNBUFFERED=1
+# Start-time lock (two senders = double e-mails): the Conditions above already skip the unit while the Mac's marker exists; this refuses loudly if the marker
+# appeared between that check and the start (Restart=always then tries again, and the Condition stops it silently).
+ExecStartPre=/bin/sh -c 'if [ -e @HOME@/realestateauto/data/MAC_ACTIVE ]; then echo "refusing to start: data/MAC_ACTIVE exists (the Mac owns the state)" >&2; exit 1; fi'
+# The sender daemon itself starts the 6:30 AM sniper, the 6:35 PM digest and the reply engine (mail_hub.py --auto-run every 3 minutes, which sends the 6:45 PM
+# [AI-DIGEST]): there are no separate timers for them, so nothing runs twice.
 # The sender prints to stdout only. tee keeps the same lines in the journal AND in logs/national_autopilot.log (like the Mac's StandardOutPath).
 # pipefail makes the pipeline fail when python fails, so Restart=always sees it. (launchd's --start-at 2026-11-21T08:30 is long past and is not carried over.)
 ExecStart=/bin/bash -c 'set -o pipefail; @HOME@/realestateauto/.venv/bin/python @HOME@/realestateauto/scripts/national_autopilot.py --daemon 2>&1 | tee -a @HOME@/realestateauto/logs/national_autopilot.log'
 Restart=always
-RestartSec=30
+RestartSec=15
 TimeoutStopSec=60
-MemoryMax=700M
+MemoryMax=2G
 Nice=5
 NoNewPrivileges=true
 SyslogIdentifier=wholesale-autopilot

@@ -9,6 +9,16 @@ Spend control (the credits expire 2026-12-17 7:00 PM ET, so the ledger refuses e
   * a call that fails in transit is booked at its reservation only when the request may have been processed (read timeout), else released.
 The ledger is a JSON file (`data/brain/api_ledger.json`, git-ignored; `AI_LEDGER_PATH` overrides it, which is what the tests do), written atomically under an flock.
 
+Prices (USD per MTok, checked 2026-11-28 against the operator's rates and the claude-api skill's tables): Sonnet 5.5 $2 in / $10 out, cache read $0.10, cache write $2.50 (5 min) /
+$4.00 (1 h); Haiku 5.5 $0.10 / $0.50, read $0.02 (kept at the earlier, higher table value; the operator and the skill say $0.01), write $0.125 / $0.20; Opus 5.5 $4 / $20, read $0.20, write $5.00 / $8.00;
+the Message Batches API is 50% off everything. A cached block marked ttl "1h" is RESERVED at the 1-hour write rate and BOOKED by `usage.cache_creation` (ephemeral_5m / ephemeral_1h) when the
+response carries that breakdown. Batch callers (engine/ai_batch.py keeps its own database ledger, which expired 2026-11-19; anything new books here): `reserve_batch()` before submitting,
+`book_batch()` with each result's usage after, `settle(rid, None)` to release.
+
+Server-side refusal fallback: Sonnet 5.5 and Opus 5.5 (never Haiku 5.5, which has none) send `anthropic-beta: server-side-fallback-2026-07-01` and `"fallbacks": "default"` (the claude-api skill's
+documented shape, checked 2026-11-28; the Message Batches API rejects the field, and build_body leaves it out unless asked). If the API answers 400 and names the field / beta, the request is sent once
+more without it and the process remembers (`_fallbacks_rejected`). A response served by another model is booked at FALLBACK_COST_MULT times the requested model's rates (the fallback targets cost up to 1.25x).
+
 Request shape follows the current API for Sonnet 5.5 / Haiku 5.5 / Opus 5.5: no `temperature` / `top_p` / `top_k`, no prefill, no forced `tool_choice`, no `budget_tokens`; thinking is left on
 adaptive and bounded with `output_config.effort`; JSON answers use `output_config.format` (structured outputs). A `refusal` stop reason is an error here: nothing is ever sent to anybody on it.
 """
@@ -45,8 +55,16 @@ PRICES: dict[str, tuple[float, float, float, float]] = {
     SONNET: (2.00, 10.00, 0.10, 2.50),
     OPUS: (4.00, 20.00, 0.20, 5.00),
 }
+WRITE_1H: dict[str, float] = {HAIKU: 0.20, SONNET: 4.00, OPUS: 8.00}       # cache write, 1-hour TTL (2x the input price)
 LONG_PROMPT_TOKENS = 100_000
 HAIKU_LONG = (0.50, 2.50, 0.05, 0.625)
+HAIKU_LONG_1H = 1.00
+BATCH_FACTOR = 0.5                                               # Message Batches API: half price on every token class
+FALLBACKS_ENABLED = True                                         # server-side refusal fallback (see the module docstring)
+FALLBACK_MODELS = frozenset({SONNET, OPUS})                      # NEVER Haiku 5.5: it has no fallback and a list for it is a 400
+FALLBACK_BETA = "server-side-fallback-2026-07-01"
+FALLBACK_COST_MULT = 1.25                                        # a fallback model's list price is at most 1.25x the requested model's
+_fallbacks_rejected = False                                      # set (per process) when the API answered 400 about the fallbacks field / beta
 
 DAILY_CAP_USD = 4.50                                             # across every group, per Eastern calendar day
 SPRINT_CAP_USD = 85.00                                           # the whole sprint (of $98.76 in expiring credit)
@@ -166,19 +184,60 @@ def price_for(model: str, prompt_tokens: int = 0) -> tuple[float, float, float, 
     return PRICES[model]
 
 
-def worst_case(model: str, input_chars: int, max_tokens: int) -> float:
+def write_1h_price(model: str, prompt_tokens: int = 0) -> float:
+    if model == HAIKU and prompt_tokens > LONG_PROMPT_TOKENS:
+        return HAIKU_LONG_1H
+    if model not in WRITE_1H:
+        raise ApiError(f"no 1-hour cache-write price on file for {model}: refusing to spend blind", kind="no_price")
+    return WRITE_1H[model]
+
+
+def worst_case(model: str, input_chars: int, max_tokens: int, *, one_hour: bool = False, batch: bool = False) -> float:
+    """The most a request can cost: every input token at the dearest rate (the 1-hour write rate when a block asks for 1 h) plus every `max_tokens` at the output rate."""
     est_in = int(input_chars / CHARS_PER_TOKEN) + 500
     p_in, p_out, _cr, cw = price_for(model, est_in)
-    return round((est_in * max(p_in, cw) + max_tokens * p_out) / 1_000_000, 6)
+    if one_hour:
+        cw = write_1h_price(model, est_in)
+    cost = (est_in * max(p_in, cw) + max_tokens * p_out) / 1_000_000
+    return round(cost * (BATCH_FACTOR if batch else 1.0), 6)
 
 
-def actual_cost(model: str, usage: dict[str, Any]) -> float:
+def actual_cost(model: str, usage: dict[str, Any], *, batch: bool = False, served: str | None = None, assume_1h: bool = False) -> float:
+    """What the response really cost. Cache writes are booked by `usage.cache_creation` (5 min / 1 h) when given; without that breakdown the writes are 5-minute unless the
+    request carried a 1-hour block (`assume_1h`), and any write tokens the breakdown does not account for are booked at the 1-hour rate (the dearer side)."""
     inp = int(usage.get("input_tokens") or 0)
     out = int(usage.get("output_tokens") or 0)
     cr = int(usage.get("cache_read_input_tokens") or 0)
     cw = int(usage.get("cache_creation_input_tokens") or 0)
-    p_in, p_out, p_cr, p_cw = price_for(model, inp + cr + cw)
-    return round((inp * p_in + out * p_out + cr * p_cr + cw * p_cw) / 1_000_000, 6)
+    p_in, p_out, p_cr, p_cw5 = price_for(model, inp + cr + cw)
+    p_cw1 = write_1h_price(model, inp + cr + cw)
+    cc = usage.get("cache_creation") if isinstance(usage.get("cache_creation"), dict) else None
+    if cc:
+        w5 = int(cc.get("ephemeral_5m_input_tokens") or 0)
+        w1 = int(cc.get("ephemeral_1h_input_tokens") or 0)
+        w1 += max(0, cw - w5 - w1)
+    elif assume_1h:
+        w5, w1 = 0, cw
+    else:
+        w5, w1 = cw, 0
+    cost = (inp * p_in + out * p_out + cr * p_cr + w5 * p_cw5 + w1 * p_cw1) / 1_000_000
+    if batch:
+        cost *= BATCH_FACTOR
+    if served and served != model:
+        cost *= FALLBACK_COST_MULT                                # a fallback model ran: its list price is at most 1.25x
+    return round(cost, 6)
+
+
+def has_1h_cache(obj: Any) -> bool:
+    """True when any block in a request body asks for the 1-hour cache TTL."""
+    if isinstance(obj, dict):
+        cc = obj.get("cache_control")
+        if isinstance(cc, dict) and cc.get("ttl") == "1h":
+            return True
+        return any(has_1h_cache(v) for v in obj.values())
+    if isinstance(obj, list):
+        return any(has_1h_cache(v) for v in obj)
+    return False
 
 
 def reserve(model: str, group: str, job: str, worst: float, now: datetime | None = None) -> str:
@@ -222,6 +281,18 @@ def settle(rid: str, cost: float | None, *, usage: dict[str, Any] | None = None,
         _write(raw)
 
 
+def reserve_batch(model: str, group: str, job: str, input_chars: int, max_tokens: int, *, n: int = 1, one_hour: bool = False, now: datetime | None = None) -> str:
+    """Reserve the worst case of `n` requests that will be submitted through the Message Batches API (50% rates). Returns the reservation id for `book_batch` / `settle`."""
+    return reserve(model, group, job, round(worst_case(model, input_chars, max_tokens, one_hour=one_hour, batch=True) * n, 6), now)
+
+
+def book_batch(rid: str, model: str, usages: list[dict[str, Any]], *, note: str = "message batch") -> float:
+    """Book a finished batch: the sum of each result's real usage at the batch rate replaces the reservation. Returns the cost. A batch that never ran: `settle(rid, None)`."""
+    cost = round(sum(actual_cost(model, u, batch=True) for u in usages), 6)
+    settle(rid, cost, usage={k: sum(int(u.get(k) or 0) for u in usages) for k in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")}, note=note)
+    return cost
+
+
 def budget_report(now: datetime | None = None) -> dict[str, Any]:
     tot = spent(now)
     return {"today_usd": tot["day"], "daily_cap_usd": DAILY_CAP_USD, "sprint_usd": tot["sprint"], "sprint_cap_usd": SPRINT_CAP_USD,
@@ -261,7 +332,9 @@ class Result:
 
 
 def build_body(model: str, system: list[dict[str, Any]] | str, messages: list[dict[str, Any]], *, max_tokens: int, schema: dict[str, Any] | None = None,
-               effort: str | None = None, tools: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+               effort: str | None = None, tools: list[dict[str, Any]] | None = None, fallbacks: bool = False) -> dict[str, Any]:
+    """The request body. Never sampling parameters, never `thinking` / `budget_tokens`, never a prefill (the last message is always the user's), never a forced tool choice.
+    `fallbacks` adds the server-side refusal fallback, and only for models that have one (Sonnet 5.5, Opus 5.5): a Message Batches request must not carry it."""
     body: dict[str, Any] = {"model": model, "max_tokens": int(max_tokens), "messages": messages}
     if system:
         body["system"] = [{"type": "text", "text": system}] if isinstance(system, str) else system
@@ -274,61 +347,96 @@ def build_body(model: str, system: list[dict[str, Any]] | str, messages: list[di
         body["output_config"] = out_cfg
     if tools:
         body["tools"] = tools
+    if fallbacks and model in FALLBACK_MODELS:
+        body["fallbacks"] = "default"
     return body
 
 
-def cached(text: str) -> dict[str, Any]:
-    return {"type": "text", "text": text, "cache_control": {"type": "ephemeral"}}
+def cached(text: str, ttl: str | None = None) -> dict[str, Any]:
+    """A system / content block marked for caching: 5 minutes by default, `ttl="1h"` for the 1-hour cache (written at 2x the input price, so use it for a prompt reused over hours)."""
+    if ttl not in (None, "5m", "1h"):
+        raise ValueError('ttl must be None, "5m" or "1h"')
+    return {"type": "text", "text": text, "cache_control": {"type": "ephemeral", **({"ttl": ttl} if ttl else {})}}
+
+
+def uses_fallbacks(model: str) -> bool:
+    return FALLBACKS_ENABLED and not _fallbacks_rejected and model in FALLBACK_MODELS
+
+
+_FALLBACK_COMPLAINT = re.compile(r"(?i)fallback|beta|unknown (?:field|parameter)|extra inputs|unexpected (?:field|keyword)|not permitted|unrecognized")
+
+
+def _send_with_retries(send: Transport, headers: dict[str, str], payload: bytes, timeout: float, retries: int, sleep: Callable[[float], None]) -> tuple[int, dict[str, str], bytes]:
+    """POST with retries on 429 / 5xx and on a transport error; raises ApiError(kind="network") after the last try."""
+    last: ApiError | None = None
+    for attempt in range(retries + 1):
+        try:
+            status, hdrs, raw_bytes = send(API_URL, headers, payload, timeout)
+        except (TimeoutError, OSError, urllib.error.URLError) as exc:
+            last = ApiError(f"network: {type(exc).__name__}", kind="network", retryable=True)
+            if attempt < retries:
+                sleep(2.0 * (attempt + 1))
+                continue
+            raise last from None
+        if status in (429, 500, 502, 503, 504, 529) and attempt < retries:
+            wait = float(hdrs.get("retry-after") or 0) or 3.0 * (attempt + 1)
+            sleep(min(wait, 30.0))
+            continue
+        return status, hdrs, raw_bytes
+    raise last or ApiError("network: no answer", kind="network", retryable=True)
 
 
 def call(model: str, *, system: list[dict[str, Any]] | str, messages: list[dict[str, Any]], max_tokens: int, group: str, job: str, schema: dict[str, Any] | None = None,
          effort: str | None = None, tools: list[dict[str, Any]] | None = None, timeout: float = 120.0, transport: Transport | None = None, now: datetime | None = None,
          retries: int = 2, sleep: Callable[[float], None] = time.sleep) -> Result:
     """One Messages API call under the spend ledger. Raises ApiError / BudgetExceeded / NoKey; never returns a refusal or a truncated answer."""
+    global _fallbacks_rejected
     key = api_key()
     if not key.startswith("sk-ant-"):
         raise NoKey("no ANTHROPIC_API_KEY on this machine (add it to .env with scripts/set_anthropic_key.py)", kind="no_key")
-    body = build_body(model, system, messages, max_tokens=max_tokens, schema=schema, effort=effort, tools=tools)
+    use_fb = uses_fallbacks(model)
+    body = build_body(model, system, messages, max_tokens=max_tokens, schema=schema, effort=effort, tools=tools, fallbacks=use_fb)
     payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
-    worst = worst_case(model, len(payload), max_tokens)
+    one_hour = has_1h_cache(body)
+    worst = worst_case(model, len(payload), max_tokens, one_hour=one_hour)
     rid = reserve(model, group, job, worst, now)
-    headers = {"content-type": "application/json", "x-api-key": key, "anthropic-version": API_VERSION, "user-agent": "njw-desk/1.0"}
+    base = {"content-type": "application/json", "x-api-key": key, "anthropic-version": API_VERSION, "user-agent": "njw-desk/1.0"}
     send = transport or https_transport
-    last: ApiError | None = None
     try:
-        for attempt in range(retries + 1):
+        for round_ in (0, 1):
+            headers = {**base, **({"anthropic-beta": FALLBACK_BETA} if use_fb else {})}
             try:
-                status, hdrs, raw_bytes = send(API_URL, headers, payload, timeout)
-            except (TimeoutError, OSError, urllib.error.URLError) as exc:
+                status, hdrs, raw_bytes = _send_with_retries(send, headers, payload, timeout, retries, sleep)
+            except ApiError as exc:
                 # a read timeout may mean the request was processed: keep the reservation booked, the safe direction for a budget
-                last = ApiError(f"network: {type(exc).__name__}", kind="network", retryable=True)
-                if attempt < retries:
-                    sleep(2.0 * (attempt + 1))
-                    continue
                 settle(rid, worst, note="transport failed after sending")
                 rid = ""
-                raise last from None
-            if status in (429, 500, 502, 503, 504, 529) and attempt < retries:
-                wait = float(hdrs.get("retry-after") or 0) or 3.0 * (attempt + 1)
-                sleep(min(wait, 30.0))
+                raise exc from None
+            text_raw = raw_bytes.decode("utf-8", "replace")
+            try:
+                data = json.loads(text_raw)
+            except ValueError:
+                settle(rid, None)
+                rid = ""
+                raise ApiError(f"HTTP {status}: unreadable response", status=status, kind="bad_json", retryable=status >= 500) from None
+            err = (data.get("error") or {}) if isinstance(data, dict) else {}
+            if round_ == 0 and use_fb and status == 400 and _FALLBACK_COMPLAINT.search(str(err.get("message") or "")):
+                _fallbacks_rejected = True                      # remembered for this process: the fallback field / beta is not accepted, never sent again
+                use_fb = False
+                body = build_body(model, system, messages, max_tokens=max_tokens, schema=schema, effort=effort, tools=tools, fallbacks=False)
+                payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
                 continue
             break
-        text_raw = raw_bytes.decode("utf-8", "replace")
-        try:
-            data = json.loads(text_raw)
-        except ValueError:
-            settle(rid, None)
-            rid = ""
-            raise ApiError(f"HTTP {status}: unreadable response", status=status, kind="bad_json", retryable=status >= 500) from None
         if status != 200 or data.get("type") == "error":
-            err = (data.get("error") or {}) if isinstance(data, dict) else {}
             settle(rid, None)
             rid = ""
             raise ApiError(f"HTTP {status} {err.get('type', '')}: {redact(str(err.get('message', ''))[:300])}", status=status, kind=str(err.get("type") or "http"),
                            retryable=status in (408, 409, 429) or status >= 500)
         usage = data.get("usage") or {}
-        cost = actual_cost(model, usage)
-        settle(rid, cost, usage={k: usage.get(k) for k in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")})
+        served = str(data.get("model") or model)
+        cost = actual_cost(model, usage, served=served, assume_1h=one_hour)
+        keep = {k: usage.get(k) for k in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "cache_creation")}
+        settle(rid, cost, usage=keep, note=f"served by {served}" if served != model else "")
         rid = ""
         stop = str(data.get("stop_reason") or "")
         text = "".join(b.get("text", "") for b in data.get("content", []) if isinstance(b, dict) and b.get("type") == "text")
@@ -342,7 +450,7 @@ def call(model: str, *, system: list[dict[str, Any]] | str, messages: list[dict[
                 parsed = json.loads(text)
             except ValueError:
                 raise ApiError("the structured answer was not valid JSON: discarded", kind="bad_schema") from None
-        return Result(text=text, data=parsed, stop_reason=stop, usage=usage, cost=cost, model=str(data.get("model") or model), request_id=hdrs.get("request-id", ""), raw=data)
+        return Result(text=text, data=parsed, stop_reason=stop, usage=usage, cost=cost, model=served, request_id=hdrs.get("request-id", ""), raw=data)
     finally:
         if rid:
             settle(rid, None)

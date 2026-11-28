@@ -53,6 +53,9 @@ ALERT_TAG = "[APPROVE-REPLY"
 RECEIPT_TAG = "[AUTO-QUAL-SENT]"
 ET_NAME = "America/New_York"
 
+LLM_MODES = ("off", "shadow", "price_free_live", "priced_live")      # control file key `llm_mode` (engine/ai_negotiator.py): shadow is the default, so nothing is sent until the operator flips it
+LLM_MODE_DEFAULT = "shadow"
+
 SCENARIOS = ("AUTO_QUAL", "PRICE_FLOOR", "ATTACHMENT_RECEIVED", "BUYER_REPLY", "NO_ASSIGNMENTS", "POF_REQUEST", "UNDER_CONTRACT", "TITLE_LIEN", "OPT_OUT",
              "AMBIGUOUS", "STATE_HOLD", "SPAM_FOLDER", "COURTESY_CLOSE")
 
@@ -96,16 +99,32 @@ def control() -> dict[str, Any]:
     raw = _na().read_json(control_path(), {})
     raw = raw if isinstance(raw, dict) else {}
     mode = raw.get("mode") if raw.get("mode") in ("live", "full_autonomous") else "shadow_approval"
-    return {"enabled": raw.get("enabled", True) is not False, "mode": mode, "set": raw.get("set")}
+    llm = raw.get("llm_mode") if raw.get("llm_mode") in LLM_MODES else LLM_MODE_DEFAULT
+    return {"enabled": raw.get("enabled", True) is not False, "mode": mode, "set": raw.get("set"), "llm_mode": llm, "llm_mode_set": "llm_mode" in raw and raw.get("llm_mode") in LLM_MODES}
+
+
+def _write_control(**changes: Any) -> dict[str, Any]:
+    na = _na()
+    with na.file_lock("auto_negotiator_control"):
+        raw = na.read_json(control_path(), {})
+        raw = raw if isinstance(raw, dict) else {}
+        ctl = {"enabled": raw.get("enabled", True) is not False, "mode": raw.get("mode") or "shadow_approval", "set": raw.get("set"),
+               **({"llm_mode": raw["llm_mode"]} if raw.get("llm_mode") in LLM_MODES else {}), **changes}
+        na.atomic_write_json(control_path(), ctl)
+        return ctl
 
 
 def set_mode(mode: str) -> dict[str, Any]:
     if mode not in ("live", "shadow_approval", "full_autonomous"):
         raise ValueError("mode must be live, shadow_approval or full_autonomous")
-    na = _na()
-    ctl = {"enabled": True, "mode": mode, "set": na.utc_iso()}
-    na.atomic_write_json(control_path(), ctl)
-    return ctl
+    return _write_control(enabled=True, mode=mode, set=_na().utc_iso())
+
+
+def set_llm_mode(mode: str) -> dict[str, Any]:
+    """off | shadow | price_free_live | priced_live. The LLM engine runs only while the control mode is full_autonomous; this key decides what it may DO with a decision."""
+    if mode not in LLM_MODES:
+        raise ValueError(f"llm_mode must be one of {', '.join(LLM_MODES)}")
+    return _write_control(llm_mode=mode, set=_na().utc_iso())
 
 
 # -- inbound messages ----------------------------------------------------------------------------------------------------------------
@@ -816,7 +835,10 @@ def alert_text(item: dict[str, Any]) -> tuple[str, str]:
     lines = [f"Scenario: {item['scenario']}  ({'SHADOW: would have gone out by itself' if item.get('mode') == 'shadow' else 'needs your decision'})",
              f"Mailbox: {item['mailbox']}   Folder: {item.get('folder')}   UID: {item.get('uid')}",
              f"From: {item['from']}   State: {item.get('state') or '?'}   Track: {item.get('track')}",
-             f"Why: {'; '.join(item.get('reasons') or [])}", "", "THEIR WORDS:", item.get("their", "")[:700], ""]
+             f"Why: {'; '.join(item.get('reasons') or [])}"]
+    if item.get("llm"):
+        lines.append("AI decision: " + "; ".join(f"{k}={v}" for k, v in item["llm"].items() if v not in (None, "", [])))
+    lines += ["", "THEIR WORDS:", item.get("their", "")[:700], ""]
     if item.get("body"):
         lines += ["DRAFT REPLY:", item["body"], ""]
     else:
@@ -830,18 +852,19 @@ def alert_text(item: dict[str, Any]) -> tuple[str, str]:
 
 
 def queue_for_approval(inb: Inbound, verdict: Verdict, rec: dict[str, Any] | None, *, io: Any, now: datetime, mode: str, state: str | None,
-                       account: Any = None, notify: bool = True) -> dict[str, Any]:
+                       account: Any = None, notify: bool = True, body_core: str | None = None, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    """`body_core` (the LLM engine's own draft, before the footer) replaces the scenario template; `extra` is stored on the entry as `llm` and shown in the alert."""
     na = _na()
     stt = (state or (rec or {}).get("state") or "").upper()
     first = first_name(inb.sender_name or (rec or {}).get("agent_name") or "")
     street = street_of(rec, inb)
-    core = compose(verdict.scenario, state=stt, first=first, street=street)
+    core = body_core if body_core is not None else compose(verdict.scenario, state=stt, first=first, street=street)
     body = with_footer(core, state=stt, account=account or io.account(inb.mailbox))
     entry = {"mailbox": inb.mailbox, "folder": inb.folder, "uid": inb.uid, "message_id": inb.message_id, "references": list(inb.references), "from": inb.sender,
              "from_name": inb.sender_name, "subject": inb.subject, "street": street, "state": stt, "track": (rec or {}).get("track") or "unknown",
              "scenario": verdict.scenario, "reasons": verdict.reasons, "their": verdict.core[:900], "body": body, "mode": mode,
              "date": inb.date.isoformat(), "attachments": [a.filename for a in inb.attachments],
-             "expires": na.utc_iso(now + timedelta(hours=SHADOW_HOURS)) if mode == "shadow" else None}
+             "expires": na.utc_iso(now + timedelta(hours=SHADOW_HOURS)) if mode == "shadow" else None, **({"llm": extra} if extra else {})}
     item = add_approval(entry)
     if verdict.scenario == "COURTESY_CLOSE":                     # nothing to answer: kept on file for the record, no draft, no alert
         return update_approval(item["id"], status="info")

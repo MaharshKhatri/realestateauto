@@ -1,3 +1,7 @@
-# Installed as /etc/sudoers.d/wholesale-watchdog by deploy/gcp_e2_micro_setup.sh after `visudo -cf` accepts it.
-# The watchdog (running as @USER@) may restart ONLY the sender, nothing else, without a password.
+# Installed as /etc/sudoers.d/wholesale-watchdog by deploy/gcp_vm_setup.sh after `visudo -cf` accepts it.
+# The dedicated user (@USER@) may start / stop / restart ONLY the wholesale units, nothing else, without a password. The first line is the watchdog's own heal;
+# the next three are the exact commands deploy/sync_to_cloud.sh runs over ssh as @USER@ (sudoers matches the arguments literally).
 @USER@ ALL=(root) NOPASSWD: /usr/bin/systemctl restart wholesale-autopilot.service
+@USER@ ALL=(root) NOPASSWD: /usr/bin/systemctl start wholesale-autopilot.service wholesale-watchdog.timer wholesale-brain.timer
+@USER@ ALL=(root) NOPASSWD: /usr/bin/systemctl stop wholesale-brain.timer wholesale-watchdog.timer wholesale-autopilot.service wholesale-brain.service wholesale-watchdog.service
+@USER@ ALL=(root) NOPASSWD: /usr/bin/systemctl daemon-reload
