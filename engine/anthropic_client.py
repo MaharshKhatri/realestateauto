@@ -192,6 +192,23 @@ def write_1h_price(model: str, prompt_tokens: int = 0) -> float:
     return WRITE_1H[model]
 
 
+IMAGE_TOKENS_RESERVED = 1_600                                    # one image block (documented maximum is about 1,600 tokens; a 640x480 photo is about 410-830)
+
+
+def request_chars(obj: Any) -> int:
+    """The input size of a request body in characters for `worst_case`: JSON text as sent, except that a base64 (or URL) image block counts as IMAGE_TOKENS_RESERVED tokens
+    instead of its base64 characters (a 500 KB photo is about 1,600 tokens, not 330,000)."""
+    def strip(o: Any) -> Any:
+        if isinstance(o, dict):
+            if o.get("type") == "image" and isinstance(o.get("source"), dict):
+                return {"type": "image", "_estimate": "x" * int(IMAGE_TOKENS_RESERVED * CHARS_PER_TOKEN)}
+            return {k: strip(v) for k, v in o.items()}
+        if isinstance(o, list):
+            return [strip(v) for v in o]
+        return o
+    return len(json.dumps(strip(obj), ensure_ascii=False))
+
+
 def worst_case(model: str, input_chars: int, max_tokens: int, *, one_hour: bool = False, batch: bool = False) -> float:
     """The most a request can cost: every input token at the dearest rate (the 1-hour write rate when a block asks for 1 h) plus every `max_tokens` at the output rate."""
     est_in = int(input_chars / CHARS_PER_TOKEN) + 500
@@ -398,7 +415,7 @@ def call(model: str, *, system: list[dict[str, Any]] | str, messages: list[dict[
     body = build_body(model, system, messages, max_tokens=max_tokens, schema=schema, effort=effort, tools=tools, fallbacks=use_fb)
     payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
     one_hour = has_1h_cache(body)
-    worst = worst_case(model, len(payload), max_tokens, one_hour=one_hour)
+    worst = worst_case(model, request_chars(body), max_tokens, one_hour=one_hour)
     rid = reserve(model, group, job, worst, now)
     base = {"content-type": "application/json", "x-api-key": key, "anthropic-version": API_VERSION, "user-agent": "njw-desk/1.0"}
     send = transport or https_transport

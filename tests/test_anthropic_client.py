@@ -434,3 +434,45 @@ def test_only_the_three_current_model_ids_appear_anywhere_in_tracked_files():
             if tok not in allowed:
                 bad.append(f"{f}: {tok}")
     assert not bad, bad[:10]
+
+
+# -- image blocks are reserved at an image-token estimate, never at their base64 characters (2026-11-28) ------------------------------------
+def _image_message(n_bytes: int) -> list[dict]:
+    import base64
+    data = base64.standard_b64encode(b"\xff" * n_bytes).decode("ascii")
+    return [{"role": "user", "content": [{"type": "text", "text": "Describe the house."},
+                                         {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": data}}]}]
+
+
+def test_request_chars_counts_an_image_as_about_1600_tokens_not_its_base64():
+    body = ac.build_body(ac.SONNET, "sys", _image_message(500_000), max_tokens=500)
+    assert len(json.dumps(body)) > 600_000                                  # the base64 alone is ~667,000 characters
+    est = ac.request_chars(body)
+    assert est < 10_000                                                      # 1,600 tokens x 1.5 characters + a few hundred of JSON
+    assert est == pytest.approx(ac.IMAGE_TOKENS_RESERVED * ac.CHARS_PER_TOKEN, abs=600)
+    twice = _image_message(1000)
+    twice[0]["content"].append(twice[0]["content"][1])
+    assert ac.request_chars(ac.build_body(ac.SONNET, "sys", twice, max_tokens=5)) - ac.request_chars(ac.build_body(ac.SONNET, "sys", _image_message(1000), max_tokens=5)) == \
+        pytest.approx(ac.IMAGE_TOKENS_RESERVED * ac.CHARS_PER_TOKEN, abs=40)
+    assert ac.request_chars({"a": "text only"}) == len(json.dumps({"a": "text only"}))      # text is counted as sent
+
+
+def test_a_500kb_image_reserves_the_image_token_estimate(tmp_path):
+    seen = {}
+
+    def transport(url, headers, body, timeout):
+        led = json.loads(ac.ledger_path().read_text())
+        seen["reserve"] = list(led["open"].values())[0]["reserve"]
+        return reply({"ok": True}, usage={"input_tokens": 2000, "output_tokens": 100})
+    go(transport, messages=_image_message(500_000), max_tokens=500)
+    expected = ac.worst_case(ac.SONNET, ac.request_chars(ac.build_body(ac.SONNET, "sys", _image_message(500_000), max_tokens=500)), 500)
+    naive = ac.worst_case(ac.SONNET, 667_000, 500)                           # what counting the base64 as text used to reserve
+    assert seen["reserve"] == pytest.approx(expected, abs=1e-4)             # (the live request also carries the fallbacks field)
+    assert seen["reserve"] < 0.02 and naive > 0.5
+
+
+def test_the_image_estimate_is_the_documented_1600_tokens():
+    assert ac.IMAGE_TOKENS_RESERVED == 1_600
+    one = ac.request_chars(ac.build_body(ac.SONNET, "s", _image_message(2000), max_tokens=5))
+    none = ac.request_chars(ac.build_body(ac.SONNET, "s", [{"role": "user", "content": [{"type": "text", "text": "Describe the house."}]}], max_tokens=5))
+    assert one - none == pytest.approx(1600 * 1.5, abs=60)

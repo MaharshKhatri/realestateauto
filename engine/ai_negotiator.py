@@ -434,11 +434,14 @@ def build_deal_facts(c: Ctx) -> tuple[dict[str, Any], Ladder, tuple[int | None, 
     allowed = compute_allowed_actions(c.track, lad, ls, si, hard_pass_before=flags["hard_pass_before"], human_only=flags["operator_engaged"])
     vis = EXPOSE_NUMBERS_TO_MODEL
     pricing = {"numbers_allowed": lad.numbers_allowed and not si["price_free_only"], "why_not": lad.why or ("this state allows price-free e-mail only" if si["price_free_only"] else ""),
-               "arv_verified": arv_verified(inputs), "arv_low": arv_range(lad)[0] if vis and lad.numbers_allowed else None, "arv_high": arv_range(lad)[1] if vis and lad.numbers_allowed else None,
-               "rehab": int(lad.rehab) if vis and lad.numbers_allowed else None, "buyer_max": lad.buyer_max if vis and lad.numbers_allowed else None,
-               "opening": lad.opening if vis and lad.numbers_allowed else None, "ceiling": lad.ceiling if vis and lad.numbers_allowed else None,
-               "last_number_sent": (ls["numbers_sent"][-1] if ls["numbers_sent"] else None) if vis else (True if ls["numbers_sent"] else None),
-               "lowball_guard": lad.lowball_guard if lad.numbers_allowed else False, "gap_class": lad.gap, "placeholders_available": avail}
+               "arv_verified": arv_verified(inputs), "lowball_guard": lad.lowball_guard if lad.numbers_allowed else False, "gap_class": lad.gap, "placeholders_available": avail}
+    if vis:                                                            # the spec's DEAL_FACTS verbatim; with the flag off these KEYS do not exist in the payload at all
+        shown = lad.numbers_allowed
+        pricing.update({"arv_low": arv_range(lad)[0] if shown else None, "arv_high": arv_range(lad)[1] if shown else None, "rehab": int(lad.rehab) if shown else None,
+                        "buyer_max": lad.buyer_max if shown else None, "opening": lad.opening if shown else None, "ceiling": lad.ceiling if shown else None,
+                        "last_number_sent": ls["numbers_sent"][-1] if ls["numbers_sent"] else None})
+    else:
+        pricing["number_sent_before"] = bool(ls["numbers_sent"])
     facts = {
         "facts_version": FACTS_VERSION, "thread_key": hashlib.sha1(c.key.encode()).hexdigest()[:12], "mailbox": c.inb.mailbox, "track": c.track,
         "agent_first_name": "" if an.first_name(c.inb.sender_name or rec.get("agent_name") or "") == "there" else an.first_name(c.inb.sender_name or rec.get("agent_name") or ""),
@@ -584,7 +587,7 @@ def v3_confidence(decision: dict[str, Any]) -> Gate:
     c = d["confidence"]
     if not (0 <= c <= 1):
         return False, "V3", f"confidence {c} is outside 0..1"
-    if c < MIN_CONFIDENCE and d["action"] not in SILENT_ACTIONS:
+    if c < MIN_CONFIDENCE and d["action"] not in SILENT_ACTIONS and d["action"] != "ESCALATE_REVIEW":       # REVIEW is what low confidence forces: choosing it is correct
         return False, "V3", f"confidence {c:.2f} is below {MIN_CONFIDENCE:.2f}: REVIEW"
     return True, "V3", ""
 
@@ -676,8 +679,8 @@ def v6_their_number(decision: dict[str, Any], new_message: str, ask: float | Non
     q = _norm_ws(r["their_number_quote"])
     if not q or q not in _norm_ws(new_message):
         return False, "V6", "their_number_quote is empty or not found in their message"
-    if r["their_number_kind"] in ("none", "unclear"):
-        return False, "V6", "a number is reported but its kind is none / unclear"
+    if r["their_number_kind"] == "none":                               # "unclear" is an honest report: rederive() lets it drive no price, and the model is told to ask or escalate
+        return False, "V6", "a number is reported but its kind is none"
     return True, "V6", ""
 
 
@@ -793,19 +796,26 @@ def v8_packet(state: str, packet: str) -> Gate:
 
 
 _SENT_END = re.compile(r"[.!?]+(?:\s+|$)")
-_GREETING = re.compile(r"^\s*(?:hi|hello|hey)\b[^\n,]{0,40},\s*$", re.I)
+_GREETING = re.compile(r"^\s*(?:hi|hello|hey)\b[^\n,]{0,40},[ \t]*", re.I)       # "Hi Pat," alone on its line or leading the first sentence ("Hi Pat, thanks for ...")
+
+
+def strip_greeting(body: str) -> str:
+    return _GREETING.sub("", (body or "").lstrip(), count=1)
 
 
 def sentences_above_signoff(body: str) -> int:
-    lines = [ln for ln in (body or "").strip().splitlines()]
-    if lines and _GREETING.match(lines[0]):
-        lines = lines[1:]
-    text = " ".join(ln.strip() for ln in lines if ln.strip())
+    text = " ".join(ln.strip() for ln in strip_greeting(body).splitlines() if ln.strip())
     return len([s for s in _SENT_END.split(text) if s.strip()])
 
 
 def word_count(body: str) -> int:
-    return len(re.findall(r"\b[\w'’-]+\b", body or ""))
+    """Words after the greeting (a placeholder counts as one word)."""
+    return len(re.findall(r"\b[\w'’-]+\b", strip_greeting(body)))
+
+
+def split_greeting(text: str) -> str:
+    """"Hi Pat, thanks for ..." becomes "Hi Pat,\n\nthanks for ...": the greeting always stands alone in what is sent."""
+    return re.sub(r"^(\s*(?:hi|hello|hey)\b[^\n,]{0,40},)[ \t]+(?=\S)", r"\1\n\n", text, count=1, flags=re.I)
 
 
 def v9_copy(raw_body: str, final_body: str, *, track: str = "seller_agent", street: str = "") -> Gate:
@@ -820,7 +830,7 @@ def v9_copy(raw_body: str, final_body: str, *, track: str = "seller_agent", stre
         probs.append("a link or e-mail address")
     if re.search(r"[—–]", raw_body):
         probs.append("em-dash")
-    if not _GREETING.match((raw_body or "").strip().splitlines()[0] if (raw_body or "").strip() else ""):
+    if not _GREETING.match(raw_body or ""):
         probs.append("no greeting ('Hi <name>,' or 'Hi there,')")
     n = sentences_above_signoff(raw_body)
     if n > 4:
@@ -946,6 +956,20 @@ def placeholder_values(facts: dict[str, Any], derived: Derived, ls: dict[str, An
     return vals
 
 
+_REP_RE = re.compile(r"(?i)\bbuyers?['’]?s?[ -]agent\b|\bagent for (?:the )?buyer\b|\brepresent(?:ed|ation|ing)\b|\b(?:are you|you are|you['’]re) (?:an? |the )?(?:real ?tor|agent|broker)\b|"
+                     r"\bwork(?:ing)? with (?:an? )?(?:agent|realtor)\b|\byour own agent\b")
+
+
+def ensure_required_lines(text: str, new_message: str, facts: dict[str, Any]) -> tuple[str, list[str]]:
+    """When they raise representation (a buyer's agent, "are you an agent") the approved unrepresented-buyer line must be in the answer: appended verbatim when the model left it out."""
+    added: list[str] = []
+    line = facts["copy"]["unrepresented_line"]
+    if facts["track"] == "seller_agent" and _REP_RE.search(new_message or "") and "unrepresented" not in text.lower():
+        text = f"{text}\n\n{line}"
+        added.append("unrepresented_line")
+    return text, added
+
+
 def render(decision: dict[str, Any], vals: dict[str, str]) -> tuple[str, list[int]]:
     """The body with every placeholder replaced by CODE's value, plus the non-binding sentence when it states one of OUR numbers. Returns (text, our numbers stated)."""
     body = decision["reply"]["body"].strip()
@@ -953,7 +977,7 @@ def render(decision: dict[str, Any], vals: dict[str, str]) -> tuple[str, list[in
     for ph in ("{OPENING}", "{CEILING}", "{RESTATE_LAST}"):
         if ph in body and ph in vals:
             ours.append(int(re.sub(r"\D", "", vals[ph])))
-    out = _PH.sub(lambda m: vals.get(m.group(0), m.group(0)), body)
+    out = split_greeting(_PH.sub(lambda m: vals.get(m.group(0), m.group(0)), body))
     if ours:
         out = f"{out}\n\n{NON_BINDING}"
     return out, ours
@@ -967,6 +991,7 @@ class Validation:
     numbers: list[int] = field(default_factory=list)
     derived: Derived | None = None
     final_text: str = ""
+    appended: list[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -1004,6 +1029,7 @@ def validate(decision: Any, facts: dict[str, Any], new_message: str, *, c: Ctx, 
     if sends and not any(g["code"] in ("V2", "V4", "V5", "V6", "V7") for g in v.failed):
         vals = placeholder_values(facts, derived, ls)
         v.rendered, v.numbers = render(decision, vals)
+        v.rendered, v.appended = ensure_required_lines(v.rendered, new_message, facts)
         acct = c.io.account(c.inb.mailbox)
         v.final_text = an.with_footer(v.rendered, state=c.state, account=acct)
         _record(v, v8_state_gate(v.final_text, c.state, c.rec, c.item, c.track, action=action, priced="$" in v.rendered, si=None))
@@ -1126,8 +1152,6 @@ def packet_review(c: Ctx, decision: dict[str, Any] | None, v: Validation | None,
     lines = [f"WHY IT STOPPED: {gates}", "", "DRAFT (nothing was sent):", draft or "(no draft)", "", "THEIR WORDS:", c.core[:700]]
     if decision:
         lines += ["", "DECISION JSON:", json.dumps(decision, indent=1, ensure_ascii=False)[:3500]]
-    if approval_id:
-        lines += ["", f"Send the draft: .venv/bin/python scripts/mail_hub.py --approvals send {approval_id}", f"Reject it: .venv/bin/python scripts/mail_hub.py --approvals reject {approval_id}"]
     return subject, "\n".join(lines)
 
 
@@ -1140,11 +1164,62 @@ def log_event(st: dict[str, Any], now: datetime, rec: dict[str, Any] | None, inb
 
 
 def to_approval(inb: an.Inbound, verdict: an.Verdict, rec: dict[str, Any] | None, *, io: Any, now: datetime, why: str, st: dict[str, Any], intent: str = "", body_core: str | None = None,
-                extra: dict[str, Any] | None = None, notify: bool = True) -> dict[str, Any]:
+                extra: dict[str, Any] | None = None, notify: bool = True, scenario: str | None = None, kind: str | None = None) -> dict[str, Any]:
     reasons = [*verdict.reasons, why]
     item = an.queue_for_approval(inb, an.Verdict(verdict.scenario if verdict.scenario not in ("AUTO_QUAL", "COURTESY_CLOSE") else "AMBIGUOUS", False, list(dict.fromkeys(reasons)), verdict.core), rec, io=io, now=now,
-                                 mode="iron", state=(rec or {}).get("state"), body_core=body_core, extra=extra, notify=notify)
+                                 mode="iron", state=(rec or {}).get("state"), body_core=body_core, extra=extra, notify=notify, scenario=scenario, kind=kind)
     log_event(st, now, rec, inb, intent or verdict.scenario, "queued_for_operator", note=why)
+    return item
+
+
+def row_exists(inb: an.Inbound) -> bool:
+    """An approvals row (pending or sent) already holds this message: the dedup key of the one-packet-one-row rule."""
+    return bool(inb.message_id) and any(i.get("message_id") == inb.message_id and i.get("status") in ("pending", "sent") for i in an.load_approvals()["items"])
+
+
+def fallback_core(c: Ctx, verdict: an.Verdict) -> str:
+    """The deterministic draft for the verdict's scenario ("" for an opt-out or a courtesy close: nothing to say)."""
+    return an.compose(verdict.scenario, state=c.state, first=an.first_name(c.inb.sender_name or c.rec.get("agent_name") or ""), street=c.street)
+
+
+def decision_summary(decision: Any, v: Validation | None) -> str:
+    if not isinstance(decision, dict):
+        return "no usable decision"
+    d, r = decision.get("decision") or {}, decision.get("read") or {}
+    bits = [f"{d.get('action')} {d.get('escalation_tag')}", f"confidence {d.get('confidence')}", f"intent {r.get('primary_intent')}", f"tone {r.get('tone')}"]
+    if r.get("their_number") is not None:
+        bits.append(f"their number {r.get('their_number')} ({r.get('their_number_kind')})")
+    if v is not None and v.failed:
+        bits.append("failed " + ",".join(g["code"] for g in v.failed))
+    return (", ".join(bits) + ": " + str(d.get("reasoning_short") or ""))[:300]
+
+
+def approval_footer(item: dict[str, Any]) -> list[str]:
+    i = item.get("id")
+    if not i:
+        return []
+    if item.get("kind") == "escalation":
+        return ["", f"Approvals row #{i} (kind escalation, nothing to send): acknowledge it with .venv/bin/python scripts/mail_hub.py --approvals reject {i}"]
+    if (item.get("body") or "").strip():
+        return ["", f"Approvals row #{i} holds a deterministic draft:", f"Send it: .venv/bin/python scripts/mail_hub.py --approvals send {i}", f"Edit it: .venv/bin/python scripts/mail_hub.py --approvals edit {i} --body-file <file>",
+                f"Reject it: .venv/bin/python scripts/mail_hub.py --approvals reject {i}"]
+    return ["", f"Approvals row #{i} has NO draft (nothing safe to say automatically): write one with .venv/bin/python scripts/mail_hub.py --approvals edit {i} --body-file <file>, then --approvals send {i}; or reject it: --approvals reject {i}"]
+
+
+def record_escalation(c: Ctx, verdict: an.Verdict, *, tag: str, subject: str, packet: str, decision: Any, v: Validation | None, why: str, intent: str,
+                      draft_core: str | None = None) -> dict[str, Any] | None:
+    """ONE packet e-mail + ONE approvals row per message (dedup by message id; the packet e-mail is the only alert, the row is not alerted separately).
+    REVIEW rows (scenario REVIEW, kind review) carry the deterministic fallback draft when one exists, else an empty draft the operator can edit; READY-TO-SIGN / CALL-REQUIRED /
+    THIN-DEAL rows (kind escalation) carry no draft and `--approvals reject` acknowledges them."""
+    if row_exists(c.inb):
+        log_event(c.st, c.now, c.rec, c.inb, intent, "escalation_deduped", note=tag)
+        return None
+    review = tag == "REVIEW"
+    core = (draft_core if draft_core is not None else fallback_core(c, verdict)) if review else ""
+    extra = {"tag": tag, "action": (decision.get("decision") or {}).get("action") if isinstance(decision, dict) else "", "decision": decision_summary(decision, v)}
+    item = to_approval(c.inb, verdict, c.rec, io=c.io, now=c.now, why=f"{tag}: {why}"[:300], st=c.st, intent=intent, body_core=core, extra=extra, notify=False,
+                       scenario="REVIEW" if review else tag, kind="review" if review else "escalation")
+    alert_operator(c.io, subject, packet + "\n".join(["", *approval_footer(item)]))
     return item
 
 
@@ -1260,7 +1335,7 @@ def handle(inb: an.Inbound, rec: dict[str, Any], verdict: an.Verdict, *, io: Any
         decision, res = decide(facts, c.history, inb, core, transport=transport, now=now)
         v = validate(decision, facts, core, c=c)
         entry = {"ts": na.utc_iso(now), "mailbox": inb.mailbox, "state": c.state, "thread": facts["thread_key"], "facts_hash": facts_hash(facts), "decision": decision,
-                 "rendered_body": v.rendered, "gates": v.gates, "usage": res.usage, "cost_usd": res.cost, "model": res.model, "request_id": res.request_id, "llm_mode": c.mode}
+                 "rendered_body": v.rendered, "appended": v.appended, "gates": v.gates, "usage": res.usage, "cost_usd": res.cost, "model": res.model, "request_id": res.request_id, "llm_mode": c.mode}
         v14_log(entry)
         if v.derived is not None and v.derived.their_number:
             seen = st.setdefault("ai_ladder", {}).setdefault(key, {}).setdefault("their_numbers", [])
@@ -1312,10 +1387,9 @@ def _route(c: Ctx, decision: dict[str, Any], v: Validation, facts: dict[str, Any
     if not v.ok:
         draft = v.rendered or (decision.get("reply", {}).get("body", "") if isinstance(decision, dict) else "")
         why = "; ".join(f"{g['code']}: {g['detail'] or 'failed'}" for g in v.failed)[:240]
-        item = to_approval(inb, verdict, rec, io=io, now=now, why=f"AI draft refused by validators: {why}", st=st, intent=intent, body_core=(v.rendered or None),
-                           extra={"action": action, "intent": intent, "gates": ",".join(g["code"] for g in v.failed)}, notify=False)
-        subject, body = packet_review(c, decision if isinstance(decision, dict) else None, v, why, draft, item.get("id"))
-        alert_operator(io, subject, body)
+        subject, packet = packet_review(c, decision if isinstance(decision, dict) else None, v, why, draft, None)
+        record_escalation(c, verdict, tag="REVIEW", subject=subject, packet=packet, decision=decision, v=v, why=f"AI draft refused by validators: {why}", intent=intent,
+                          draft_core=(v.rendered or None))
         return "ai_queued"
     if action == "STOP_NO_REPLY":
         if intent == "OPT_OUT_OR_HOSTILE" or decision["read"]["tone"] == "hostile":
@@ -1344,7 +1418,7 @@ def _route(c: Ctx, decision: dict[str, Any], v: Validation, facts: dict[str, Any
         else:
             subject, body = packet_review(c, decision, v, d.get("reasoning_short", ""), decision["reply"]["body"] if decision["reply"]["body"].strip() else "", None)
             tag, act = "REVIEW", "review"
-        alert_operator(io, subject, body)
+        record_escalation(c, verdict, tag=tag, subject=subject, packet=body, decision=decision, v=v, why=d.get("reasoning_short", "") or tag, intent=intent)
         if tag != "REVIEW":
             mark_human_only(st, c.key, now)
         log_event(st, now, rec, inb, intent, act, note=tag)

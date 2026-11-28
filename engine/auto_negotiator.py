@@ -852,8 +852,10 @@ def alert_text(item: dict[str, Any]) -> tuple[str, str]:
 
 
 def queue_for_approval(inb: Inbound, verdict: Verdict, rec: dict[str, Any] | None, *, io: Any, now: datetime, mode: str, state: str | None,
-                       account: Any = None, notify: bool = True, body_core: str | None = None, extra: dict[str, Any] | None = None) -> dict[str, Any]:
-    """`body_core` (the LLM engine's own draft, before the footer) replaces the scenario template; `extra` is stored on the entry as `llm` and shown in the alert."""
+                       account: Any = None, notify: bool = True, body_core: str | None = None, extra: dict[str, Any] | None = None, scenario: str | None = None,
+                       kind: str | None = None) -> dict[str, Any]:
+    """`body_core` (the LLM engine's own draft, before the footer) replaces the scenario template; `extra` is stored on the entry as `llm` and shown in the alert. `scenario` names the row (the LLM engine's REVIEW / READY-TO-SIGN ...; the template still follows the verdict); `kind` marks
+    a row that is not a reply to send ("escalation": the operator's packet e-mail is the alert and `--approvals reject` acknowledges it, "review": a REVIEW with an editable draft)."""
     na = _na()
     stt = (state or (rec or {}).get("state") or "").upper()
     first = first_name(inb.sender_name or (rec or {}).get("agent_name") or "")
@@ -862,9 +864,9 @@ def queue_for_approval(inb: Inbound, verdict: Verdict, rec: dict[str, Any] | Non
     body = with_footer(core, state=stt, account=account or io.account(inb.mailbox))
     entry = {"mailbox": inb.mailbox, "folder": inb.folder, "uid": inb.uid, "message_id": inb.message_id, "references": list(inb.references), "from": inb.sender,
              "from_name": inb.sender_name, "subject": inb.subject, "street": street, "state": stt, "track": (rec or {}).get("track") or "unknown",
-             "scenario": verdict.scenario, "reasons": verdict.reasons, "their": verdict.core[:900], "body": body, "mode": mode,
+             "scenario": scenario or verdict.scenario, "reasons": verdict.reasons, "their": verdict.core[:900], "body": body, "mode": mode,
              "date": inb.date.isoformat(), "attachments": [a.filename for a in inb.attachments],
-             "expires": na.utc_iso(now + timedelta(hours=SHADOW_HOURS)) if mode == "shadow" else None, **({"llm": extra} if extra else {})}
+             "expires": na.utc_iso(now + timedelta(hours=SHADOW_HOURS)) if mode == "shadow" else None, **({"llm": extra} if extra else {}), **({"kind": kind} if kind else {})}
     item = add_approval(entry)
     if verdict.scenario == "COURTESY_CLOSE":                     # nothing to answer: kept on file for the record, no draft, no alert
         return update_approval(item["id"], status="info")

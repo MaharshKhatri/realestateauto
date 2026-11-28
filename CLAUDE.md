@@ -2632,62 +2632,28 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     `@detroitinvestmentco.com` is on the do-not-contact list after a hard bounce; a Fullerton walkthrough reply is scheduled for 8:05 AM ET from pool2. **Shared scratchpad gotcha**: two workers wrote
     `mutate.py` in one scratchpad folder, one killed the other's harness mid-mutation and a mutation (book $0 instead of the real cost) was left in `anthropic_client.py` until the tests caught it.
     Give every mutation harness its own folder, restore on SIGTERM too, and diff against a hash before trusting a green run.
-- **Michigan Street View + open-data vision underwriter, 2026-11-28** (`scripts/mi_auto_underwrite.py`, `tests/test_mi_auto_underwrite.py`; no model writes a dollar):
-  - **Flow** per MI queue item (state MI, status queued): Google Geocoding (cached in git-ignored `data/cache/geocode.json`, a counter that stops at 9,000 a calendar month) -> City of Detroit
-    open data (subject parcel by point-in-polygon + street-number match, floor area / year / class, unpaid blight tickets, demolition pipeline / contracted / completed layers, recorded sales
-    within 0.75 mi) -> Street View metadata (free) and two 640x480 images (facade toward the parcel by computed bearing, and +90 degrees along the block) in `data/cache/streetview/`
-    (chmod 600, 30-day TTL, `--purge-images [--all]`; never committed or e-mailed) -> `engine.anthropic_client.call` (Sonnet, strict JSON schema, effort medium, 1-hour cached system block;
-    `--batch` = Message Batches at half price, worst case booked at submit and trued up on ingest in the shared `data/brain/api_ledger.json`).
-  - **The model returns only** 0-5 scores (roof, windows, siding, board-ups, block vacancy), a rehab scope (light / medium / heavy / gut), a retail flag and usable-imagery flags. **Code computes every number**:
-    rehab = scope $/sqft x sqft (+ fixed roof / window / siding items at light / medium scope), the code may raise the model's scope from its own scores, never lower it;
-    ARV = median $/sqft of valid comps x subject sqft, capped at the highest comp price; buyer_max = floor_1000(min(0.70 x ARV - rehab, cash_buyer_max)); opening = min(floor_500(buyer_max - gap),
-    floor_500(0.90 x ask)); ceiling = min(floor_500(buyer_max - smaller gap), ask); `lowball_guard` = opening < 0.50 x ask (also `needs_review`).
+- **Michigan open-data + listing-text underwriter, 2026-11-28** (`scripts/mi_auto_underwrite.py`, `tests/test_mi_auto_underwrite.py`; no model writes a dollar). Google Maps Platform terms
+  (3.2.3: no pre-fetching, caching or storing Google content, no use outside a Google map, no Street View imagery to another service) rule out geocoding, Street View downloads and any
+  Google imagery in a prompt, so the script makes no Google request at all; a plain clickable `streetview_url` (a Google Maps pano link built from the open-data centroid) is the only
+  Google thing, and nothing ever fetches it.
+  - **Flow** per MI queue item (state MI, status queued): the subject parcel is found in the City of Detroit open data by street number + street name (centroid, floor area, year, class,
+    unpaid blight tickets, demolition pipeline / contracted / completed layers, recorded sales within 0.75 mi) -> `engine.anthropic_client` (Sonnet, strict JSON schema, effort medium, 1-hour
+    cached system block; `--live --batch` = Message Batches at half price, worst case booked at submit and trued up on ingest in the shared `data/brain/api_ledger.json`). The model reads
+    the listing's own description and details (contact details stripped), the open-data records and any photos an AGENT e-mailed to us (only `data/attachments/<street>/`, resized locally,
+    none = text only). It returns 0-5 condition scores, a rehab scope (light / medium / heavy / gut), a retail flag and a confidence.
+  - **Code computes every number**: rehab = scope $/sqft x sqft (+ fixed roof / window / siding items at light / medium scope); the code may raise the model's scope from its own scores, and with no
+    photos lifts a light scope to medium unless the model is highly confident, never lowers it; ARV = median $/sqft of valid comps x subject sqft, capped at the highest comp price;
+    buyer_max = floor_1000(min(0.70 x ARV - rehab, cash_buyer_max)); opening = min(floor_500(buyer_max - gap), floor_500(0.90 x ask)); ceiling = min(floor_500(buyer_max - smaller gap), ask);
+    `lowball_guard` = opening < 0.50 x ask (also `needs_review`).
   - **Valid comp**: class 401, price >= $500 (nominal deeds out), not a bulk package deed (one price on 2+ parcels the same day, counted over every priced candidate), floor area within +/-20%,
-    within 0.75 mi, sold <= 18 months (12 preferred when 3+ qualify), at or above a renovated-resale $/sqft floor (the Assessor has no renovation field: this is a proxy, stated in the code).
-  - **`arv_verified`** only with >= 3 valid comps, a parcel on no demolition layer, a model that does not read the house as retail, usable imagery <= 36 months old, a subject matched by street
-    number and ARV <= 1.5 x ask. Emergency / open / contracted / completed demolition = `record_state` "demo_kill"; retail = "dead_retail"; outside Detroit city (no open data) or fewer than 3 comps =
-    "needs_comps" (no model call, nothing invented); no imagery = "needs_images"; invalid model JSON = the item is left untouched (attempt remembered for the day).
-  - **Queue writes** only through `national_autopilot.file_lock("queue")` + `atomic_write_json` using `queue_ops` readers / validators, only these fields: comps, arv, rehab, buyer_max, opening, ceiling,
-    lowball_guard, arv_verified, record_state, needs_review, uw_source, uw_date, uw_notes. Never held / id / attorney_cleared / state; an operator-typed ARV is kept (`--overwrite-operator`); an item underwritten
-    in the last 7 days is skipped (`--force`). The sender does not read these flags yet: nothing here holds or releases an item. Default run = dry plan, no network at all.
-- **Single-call LLM negotiator, spec reconciliation, 2026-11-28** (operator spec `data/overnight_drops/negotiator_llm_spec_v1.md`, git-ignored; `engine/ai_negotiator.py`,
-  `engine/negotiator_spec.py`, `scripts/replay_golden.py`; tests `test_ai_negotiator.py`, `test_negotiator_golden.py`, `test_anthropic_client.py`):
-  - **One call per reply**: claude-sonnet-5-5, `output_config.effort` medium, `output_config.format` = the spec's DECISION_SCHEMA (copied byte for byte into `negotiator_spec.py`, which a test
-    compares with the spec when the spec file is present), the spec's system prompt as ONE 1-hour cached block, max_tokens 3000, group `negotiator`, job `negotiate`. The Haiku
-    classifier of the first version is gone from the main path. Deterministic tripwires still run BEFORE the model: opt-out / "no more" / do-not-contact (no call), a bare thank-you of 25
-    characters or fewer (WAIT, no call), Spam folder, human-only thread, 4 autonomous e-mails per thread, one per 4 hours, thread marked sold / dead (all approval queue or silence).
-  - **The model never writes a dollar figure**: its body carries placeholders only ({OPENING} {CEILING} {RESTATE_LAST} {THEIR_NUMBER} {ARV_LOW} {ARV_HIGH} {REHAB} {COMP_1..3} {CLOSE_DAYS}),
-    filled by code after validation; any stated offer gets the non-binding sentence from code. By default the model does not even see the buyer maximum, opening, ceiling, ARV or rehab
-    (`EXPOSE_NUMBERS_TO_MODEL = False`; flags, gap class and allowed actions only; True = the spec's DEAL_FACTS verbatim).
-  - **Ladder** (`price_ladder`, Python only): Buyer Max = floor_1000(min(0.70 x ARV - rehab, cash_buyer_max)); Opening = min(floor_500(Buyer Max - the opening gap), floor_500(0.90 x ask));
-    Ceiling = min(floor_500(Buyer Max - the ceiling gap), ask, the operator ceiling); the opening is clamped to the ceiling; an opening below 50% of the ask is never stated
-    (ASK_SELLER_NET first, `lowball_guard`); a seller NET becomes a price by net / (1 - the state's seller-cost share) (`SELLER_COST_PCT`); at most two numbers per thread (opening, then best and
-    final), never lower than one already sent, never above the ceiling, an acceptance priced at THEIR number. Numbers exist only when the record has `arv_verified` true AND 3+ comps
-    (or the operator's `operator_verified` flag) AND a rehab figure; the live queue items carry `arv` and `rehab_all_in` but no `comps` list or `arv_verified` flag yet, so until the ingest
-    sets them every live thread is price-free (`numbers_allowed` false).
-  - **Validators** (separate functions returning (ok, code, detail); `validate()` runs them in order and any failure is an approval-queue draft plus a `[REVIEW]` mail, never a send):
-    V1 schema, V2 action in `allowed_actions` + tag match, V3 confidence >= 0.70, V4 number firewall (no `$`, no k / m amounts, no hundred / thousand / grand / million, no percent, no digit group
-    of 3+ digits except the house number; `STRICT_DIGITS` = every digit), V5 placeholders (available, per action, `{OPENING}` only with SEND_OPENING, `{CEILING}` only with best and final,
-    `{RESTATE_LAST}` only after a number, `{COMP_n}` only if on file, declared = used), V6 their number found in their message (181k / $190,000 / bare 190) with its quote and plausible
-    next to the ask, V7 ladder invariants + the move fits the re-derived gap, V8 state gate on the FINAL text (Indiana sentence, Michigan words and deal counter, FL / KS clearance, price-free-only
-    states, READY-TO-SIGN packet lines), V9 copy (lint, no personal-schedule words, no phone / link / e-mail, greeting, <= 4 sentences and 90 words, no street to a buyer), V10 forbidden claims
-    ("non-binding" is the one allowed use of "binding"), V11 recipient and track, V12 pace, V13 budget, V14 log (`negotiator_llm_log.jsonl`: decision, facts hash, rendered body, gates, usage,
-    cost; never the key).
-  - **Modes** (control file `llm_mode`, `mail_hub.py --llm-mode off|shadow|price_free_live|priced_live|status`; the engine runs only while the control mode is `full_autonomous`): `shadow` is the
-    default (every decision and draft goes to the approval queue with an "AI decision" line, nothing sends); `price_free_live` sends price-free replies by themselves in MI / OH / IN / TN / TX / AL /
-    WI / MS / NC (FL / KS only on an item with `attorney_cleared: true`); `priced_live` also sends numbers, only in MI / OH / IN / TN; `off` skips the engine. `--auto-mode full_autonomous` sets
-    `price_free_live` only when no `llm_mode` was chosen yet. Replies go out 12-25 minutes after theirs, 8:30 AM-6:30 PM ET, and the mode, the 4-hour gap, newer inbound mail and an operator
-    answer are re-checked at send time; the turn and the ladder state are claimed before SMTP and rolled back when the send fails.
-  - **Always the operator's**: `[READY-TO-SIGN]` (their exact words, price at THEIR number, ask, ARV + comps, rehab, buyer max, fee if assigned at buyer max, terms to write, the state packet line for
-    OH / IN / WI / AL / TX, the MI counter status with the record-it command, up to three named buyers on file, an optional holding reply), `[CALL-REQUIRED]` (phone from the signature or listing with a
-    do-not-contact check, a 5-line call script, no phone in any reply), `[THIN-DEAL]`, `[REVIEW]`. They are internal self-mail to the primary mailbox, so they count against no cap.
-  - **Client** (`engine/anthropic_client.py`): `cached(text, ttl="1h")`; prices per MTok Sonnet 5.5 $2 / $10 (read $0.10, write $2.50 for 5 minutes and $4.00 for 1 hour), Haiku 5.5 $0.10 / $0.50
-    (read $0.02 kept from the older table, write $0.125 / $0.20), Opus 5.5 $4 / $20 (read $0.20, write $5.00 / $8.00), Batch API half price; writes are booked by `usage.cache_creation`, a 1-hour
-    block is reserved at the 1-hour rate; `reserve_batch` / `book_batch` book batch work through the same ledger; the server-side refusal fallback (`anthropic-beta: server-side-fallback-2026-07-01`
-    + `"fallbacks": "default"`) goes to Sonnet 5.5 and Opus 5.5 only, never Haiku, and a 400 that names it is retried once without it and remembered (`FALLBACKS_ENABLED`); no request ever carries
-    temperature / top_p / top_k / thinking / budget_tokens / a prefill (tests inspect every body); a test fails if any tracked file names a model id other than the three current ones.
-  - **Golden replay** (`python scripts/replay_golden.py [--live] [--only case]`): the spec's ten cases plus injection, fake-agreement, signature-number, "sold as-is" and "back on the market"
-    cases, all with invented streets and figures; offline uses a scripted transport (what the tests run), `--live` needs the key and the ledger and refuses without one. Nothing is ever sent.
+    within 0.75 mi, sold <= 18 months (12 preferred when 3+ qualify), at or above a renovated-resale $/sqft floor (the Assessor has no renovation field: a proxy, stated in the code).
+  - **`arv_verified`** needs >= 3 valid comps, a parcel on no demolition layer, a listing and model that do not read as retail, a subject matched by street number and ARV <= 1.5 x ask; it does
+    not depend on photos. Emergency / open / contracted / completed demolition = `record_state` "demo_kill"; strong retail wording with no distress words in the listing, or a model retail
+    reading = "dead_retail"; outside Detroit city (no open data) or fewer than 3 comps = "needs_comps" (no model call, nothing invented); invalid model JSON = the item is left untouched.
+  - **Queue writes** only through `national_autopilot.file_lock("queue")` + `atomic_write_json` using `queue_ops` readers / validators, only these fields: comps, arv, rehab, buyer_max, opening,
+    ceiling, lowball_guard, arv_verified, record_state, needs_review, streetview_url, uw_source, uw_date, uw_notes. Never id / attorney_cleared / state; an operator-typed ARV is kept
+    (`--overwrite-operator`); an item underwritten in the last 7 days is skipped (`--force`). After the write, every item written as demo_kill or dead_retail is put on the hold list with
+    `national_autopilot.cmd_hold` (the function `queue_ops.py hold` calls): that is the only thing the script ever adds to the hold list. Default run = dry plan, no network at all.
 - **Tests never touch Gmail**: tests/conftest.py points IMAP at a closed local port (WHOLESALING_IMAP_HOST / _PORT),
   and tests/test_gmail_autopilot.py serves messages from a fake IMAP connection and records sends on a fake SMTP.
 

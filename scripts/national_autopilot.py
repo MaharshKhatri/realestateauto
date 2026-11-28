@@ -481,6 +481,22 @@ def with_lock(name: str):
     return deco
 
 
+@with_lock("state")
+def cmd_undnc(args: argparse.Namespace) -> int:
+    """Take an address OFF the do-not-contact list (the state's list and the plain file). For a mistaken opt-out only: the running daemon's older copy is not allowed to
+    write the address back (`dnc_removed` is honoured by the next save_state, then cleared)."""
+    st = load_state()
+    addr = args.undnc.strip().lower()
+    was = addr in {str(e).strip().lower() for e in st["do_not_contact"]} or addr in load_dnc()
+    st["do_not_contact"] = [e for e in st["do_not_contact"] if str(e).strip().lower() != addr]
+    st["dnc_removed"] = sorted({*(st.get("dnc_removed") or []), addr})
+    bump_epoch(st)
+    save_state(st)
+    atomic_write_json(DNC_PATH, sorted(load_dnc() - {addr}))
+    print(f"{addr} " + ("taken off the do-not-contact list (the next daemon save keeps it off)" if was else "was not on the do-not-contact list"))
+    return 0
+
+
 CLI_OWNED = ("paused", "bounce_events")                   # keys a CLI command (--resume) changes and the daemon must not overwrite with its older copy
 
 
@@ -494,7 +510,9 @@ def save_state(st: dict[str, Any], path: Path = STATE_PATH) -> None:
     with file_lock("state"):
         disk = read_json(path, None) if path.exists() else None
         if isinstance(disk, dict) and int(disk.get("cli_epoch") or 0) > int(st.get("cli_epoch") or 0):
-            st["do_not_contact"] = list(dict.fromkeys([*(disk.get("do_not_contact") or []), *(st.get("do_not_contact") or [])]))
+            removed = {str(x).strip().lower() for x in (disk.get("dnc_removed") or [])}        # an address the operator took OFF the list (--undnc): the running daemon's older copy must not put it back
+            st["do_not_contact"] = [e for e in dict.fromkeys([*(disk.get("do_not_contact") or []), *(st.get("do_not_contact") or [])]) if str(e).strip().lower() not in removed]
+            st["dnc_removed"] = []
             for key in CLI_OWNED:
                 if key in disk:
                     st[key] = disk[key]
@@ -3455,6 +3473,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--release", nargs="+", action="extend", metavar="ID", help="release held items by id: `--release A B` or `--release A --release B`; "
                                                                                "add --dry-run to see what would change and write nothing")
     ap.add_argument("--dnc", help="add an e-mail address to the do-not-contact list")
+    ap.add_argument("--undnc", metavar="EMAIL", help="take an address OFF the do-not-contact list (a mistaken opt-out)")
     ap.add_argument("--pause-touch2", nargs="?", const="indefinite", metavar="WHEN",
                     help="no Touch-2 bump before WHEN (Eastern: 2026-11-30 or 2026-11-30 08:30); with no time, until --resume-touch2. Fresh deals and partner notes are not affected")
     ap.add_argument("--resume-touch2", action="store_true", help="lift the Touch-2 pause (the built-in default pause too)")
@@ -3517,6 +3536,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_resume(args)
     if args.dnc:
         return cmd_dnc(args)
+    if args.undnc:
+        return cmd_undnc(args)
     if args.once:
         return cmd_once(args)
     if args.daemon:

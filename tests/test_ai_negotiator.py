@@ -105,11 +105,23 @@ def test_the_static_text_matches_the_operators_spec_when_the_spec_is_present():
         pytest.skip("the spec file is git-ignored and not on this machine")
     text = path.read_text()
     prompt = text.split("## 3. System prompt", 1)[1].split("## 4. User message", 1)[0].split("\n", 1)[1].strip("\n")
-    assert spec.SYSTEM_PROMPT == prompt
+    assert spec.SPEC_SYSTEM_PROMPT == prompt and spec.SYSTEM_PROMPT.startswith(prompt)
     schema = json.loads(text.split("## 5. DECISION_SCHEMA", 1)[1].split("```json\n", 1)[1].split("```", 1)[0])
     assert spec.DECISION_SCHEMA == schema
     for line in spec.COPY_LINES.values():
         assert line in text
+
+
+def test_the_prompt_addendum_is_appended_after_the_verbatim_spec_text_and_states_the_rules_the_code_checks(ai):
+    sp = spec.SYSTEM_PROMPT
+    assert sp == spec.SPEC_SYSTEM_PROMPT + "\n\n" + spec.PROMPT_ADDENDUM and sp.endswith("do not guess.") and spec.PROMPT_ADDENDUM.startswith("LENGTH AND FORM")
+    add = spec.PROMPT_ADDENDUM
+    for needle in ('"Hi <first name>," alone on the first line', "at most 4 sentences and 90 words", "reach out", "price-free: use no placeholder that stands for money", "OFFER_BACKUP", "KILL_AND_PIVOT",
+                   "copy.unrepresented_line word for word", "choose ESCALATE_REVIEW"):
+        assert needle in add, needle
+    from engine import human_copy as hc
+    assert "reach out" in hc.FORBIDDEN                                                                    # the phrase the addendum names is one the linter refuses
+    assert ai.mod.ACTION_PLACEHOLDERS["BUYER_REPLY"] == set() and "{OPENING}" not in ai.mod.ACTION_PLACEHOLDERS["OFFER_BACKUP"]
 
 
 def test_the_schema_has_the_defs_and_every_action_and_placeholder_the_code_knows(ai):
@@ -283,7 +295,7 @@ def test_v2_action_and_tag(ai):
 
 
 @pytest.mark.parametrize("conf,action,ok", [(0.70, "ASK_FACTS", True), (0.69, "ASK_FACTS", False), (0.69, "WAIT_NO_REPLY", True), (0.1, "STOP_NO_REPLY", True), (1.0, "ASK_FACTS", True),
-                                            (1.01, "ASK_FACTS", False), (-0.1, "ASK_FACTS", False), (0.5, "ESCALATE_REVIEW", False)])
+                                            (1.01, "ASK_FACTS", False), (-0.1, "ASK_FACTS", False), (0.5, "ESCALATE_REVIEW", True), (0.0, "ESCALATE_REVIEW", True), (0.5, "ESCALATE_CALL_REQUIRED", False), (0.5, "ACCEPT_AND_ESCALATE", False)])
 def test_v3_confidence(ai, conf, action, ok):
     assert ai.mod.v3_confidence(D(action, GOOD if action == "ASK_FACTS" else "", confidence=conf))[0] is ok
 
@@ -367,6 +379,10 @@ def test_v6_their_number_must_be_in_their_message_and_plausible(ai):
     assert not v6(D("ASK_FACTS", GOOD, their_number=181000, kind="seller_net", quote="not in the message"), "The seller needs $181K net.", 150000)[0]
     assert not v6(D("ASK_FACTS", GOOD, their_number=181000, kind="seller_net", quote=""), "The seller needs $181K net.", 150000)[0]
     assert not v6(D("ASK_FACTS", GOOD, their_number=181000, kind="none", quote="$181K"), "The seller needs $181K net.", 150000)[0]
+    unclear = D("ESCALATE_REVIEW", "", their_number=181000, kind="unclear", quote="$181K")
+    assert v6(unclear, "The seller needs $181K net.", 150000)[0]                                          # honest: price or net, cannot tell
+    der, _ls = _derived(ai, unclear)
+    assert der.their_number is None and der.their_price is None and der.ladder.gap == "none"           # and an unclear number can never drive a price
     assert v6(D("ASK_FACTS", GOOD, their_number=190000, kind="seller_floor_or_counter", quote="firm at 190"), "The seller is firm at 190.", 150000)[0]      # bare 190 = 190,000
     assert v6(D("ASK_FACTS", GOOD), "anything")[0]                                                           # no number claimed
     big = D("ASK_FACTS", GOOD, their_number=20000000, kind="seller_floor_or_counter", quote="20 Million")
@@ -536,6 +552,39 @@ def test_v9_copy_rules(ai, raw, why):
     assert not ai.mod.v9_copy(raw, final)[0], why
 
 
+def test_v9_accepts_the_greeting_alone_or_leading_the_first_sentence_and_counts_after_it(ai):
+    one = "Hi Pat, thanks for confirming it's available. What does the seller need to net?"
+    assert ai.mod.v9_copy(one, one)[0] and ai.mod.strip_greeting(one).startswith("thanks") and ai.mod.sentences_above_signoff(one) == 2 and ai.mod.word_count(one) == 12
+    assert ai.mod.sentences_above_signoff("Hi there,\n\nOne. Two? Three!") == 3
+    assert ai.mod.sentences_above_signoff("Hi Dr. Pat,\n\nOne. Two. Three. Four.") == 4 and ai.mod.v9_copy("Hi Dr. Pat,\n\nOne. Two. Three. Four.", "Hi Dr. Pat,\n\nOne. Two. Three. Four.")[0]
+    assert not ai.mod.v9_copy("Thanks Pat, is it vacant?", "Thanks Pat, is it vacant?")[0]
+    assert not ai.mod.v9_copy("Pat, Hi there is it vacant?", "x")[0]
+    assert ai.mod.split_greeting(one) == "Hi Pat,\n\nthanks for confirming it's available. What does the seller need to net?"
+    assert ai.mod.split_greeting("Hi Pat,\n\nAlready alone.") == "Hi Pat,\n\nAlready alone." and ai.mod.split_greeting("Hello there, ok.").startswith("Hello there,\n\n")
+    d = D("ASK_FACTS", one)
+    assert ai.mod.render(d, {"{CLOSE_DAYS}": "x"})[0].startswith("Hi Pat,\n\nthanks")
+
+
+def test_the_unrepresented_line_is_appended_when_they_raise_representation_and_the_model_left_it_out(ai):
+    c, facts, _ = facts_for(ai)
+    line = facts["copy"]["unrepresented_line"]
+    ensure = ai.mod.ensure_required_lines
+    for msg in ("Please reach out to a buyer's agent.", "The seller wants buyers represented.", "Are you an agent or a realtor?", "do you have your own agent?", "you need a buyers agent"):
+        out, added = ensure("Hi Pat,\n\nThanks.", msg, facts)
+        assert added == ["unrepresented_line"] and out.endswith(line), msg
+    assert ensure("Hi Pat,\n\nI'm an unrepresented buyer, no commission asked.", "buyer's agent?", facts) == ("Hi Pat,\n\nI'm an unrepresented buyer, no commission asked.", [])
+    assert ensure("Hi Pat,\n\nThanks.", "Yes it is available.", facts) == ("Hi Pat,\n\nThanks.", [])
+    assert ensure("Hi Pat,\n\nThanks.", "buyer's agent", {**facts, "track": "buyer_partner"}) == ("Hi Pat,\n\nThanks.", [])
+    api, io = setup(ai, "Thanks, but the seller would like you to reach out to a buyer's agent.", lambda f, q: D("SEND_PRICE_FREE_REPLY", "Hi Pat,\n\nUnderstood. Is it vacant?"))
+    run(ai, io)
+    (p,) = pending(ai).values()
+    assert p["body"].endswith(line) and failed_codes(ai) == [] and line not in p["raw_body"]
+    assert llm_log(ai)[-1]["appended"] == ["unrepresented_line"]
+    c2, f2, _ = facts_for(ai)
+    v = ai.mod.validate(D("SEND_PRICE_FREE_REPLY", "Hi Pat,\n\nUnderstood. Is it vacant?"), f2, "Please use a buyer's agent.", c=c2)
+    assert v.ok and v.appended == ["unrepresented_line"] and v.rendered.endswith(line)
+
+
 def test_v9_passes_a_clean_note_and_guards_buyers(ai):
     io = FakeIO(ai.hub, {})
     raw = "Hi Pat,\n\nThanks for getting back to me. Is it vacant? What would the seller need to net?"
@@ -545,7 +594,9 @@ def test_v9_passes_a_clean_note_and_guards_buyers(ai):
     assert not ai.mod.v9_copy(buyer, buyer, track="buyer_partner", street=STREET)[0]
     assert not ai.mod.v9_copy("Hi Sam,\n\nWe can assign it to you.", "Hi Sam,\n\nWe can assign it to you.", track="buyer_partner")[0]
     assert ai.mod.v9_copy("Hi Pat,\n\nOne. Two. Three. Four.", "Hi Pat,\n\nOne. Two. Three. Four.")[0]                  # exactly 4 sentences
-    assert ai.mod.v9_copy("Hi Pat,\n\n" + "word " * 88, "Hi Pat,\n\n" + "word " * 88)[0]                              # 90 words with the greeting
+    assert ai.mod.v9_copy("Hi Pat,\n\n" + "word " * 90, "Hi Pat,\n\n" + "word " * 90)[0]                              # 90 words after the greeting
+    assert not ai.mod.v9_copy("Hi Pat,\n\n" + "word " * 91, "Hi Pat,\n\n" + "word " * 91)[0]
+    assert ai.mod.v9_copy("Hi Pat, " + "word " * 90, "Hi Pat, " + "word " * 90)[0] and not ai.mod.v9_copy("Hi Pat, " + "word " * 91, "Hi Pat, " + "word " * 91)[0]
 
 
 @pytest.mark.parametrize("body", ["proof of funds is attached", "Funds are ready", "funds available", "cash on hand", "I'm a cash buyer", "I am pre-approved", "my lender will confirm", "my partners are ready",
@@ -638,7 +689,7 @@ def test_facts_follow_the_spec_and_hide_our_numbers_from_the_model_by_default(ai
     assert set(facts) >= {"facts_version", "thread_key", "mailbox", "track", "agent_first_name", "property", "listing", "pricing", "comps", "ladder", "state_rules", "copy", "history_flags", "allowed_actions"}
     assert facts["property"]["house_number"] == "14" and facts["agent_first_name"] == "Pat" and facts["listing"]["ask"] == 100000
     p = facts["pricing"]
-    assert p["numbers_allowed"] and p["arv_verified"] and p["buyer_max"] is None and p["opening"] is None and p["ceiling"] is None and p["rehab"] is None and p["gap_class"] == "none"
+    assert p["numbers_allowed"] and p["arv_verified"] and p["gap_class"] == "none" and not {"buyer_max", "opening", "ceiling", "rehab", "arv_low", "arv_high", "last_number_sent"} & set(p)
     assert "{OPENING}" in p["placeholders_available"] and "{COMP_3}" in p["placeholders_available"] and "{RESTATE_LAST}" not in p["placeholders_available"]
     assert [x["placeholder"] for x in facts["comps"]] == ["{COMP_1}", "{COMP_2}", "{COMP_3}"] and facts["copy"]["close_days_text"].startswith("21 to 30 days")
     blob = json.dumps(facts)
@@ -1252,6 +1303,139 @@ def test_the_send_time_pace_recheck_cancels_a_pending_draft_that_now_sits_inside
     ai.hub.an.save_state(st)
     run(ai, io, now=MON_10 + timedelta(minutes=30))
     assert io.sent == [] and pending(ai) == {} and "less than 4 hours" in " ".join(ai.hub.an.load_approvals()["items"][0]["reasons"])
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------
+# 2026-11-28 (operator): the numbers stay out of the model's payload; every escalation / review leaves ONE approvals row and ONE packet e-mail
+# ---------------------------------------------------------------------------------------------------------------------------------
+HIDDEN_KEYS = {"buyer_max", "opening", "ceiling", "arv", "arv_low", "arv_high", "rehab", "rehab_all_in", "cash_buyer_max", "operator_ceiling", "last_number_sent"}
+
+
+def _keys(obj):
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            yield k
+            yield from _keys(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from _keys(v)
+
+
+def test_the_flag_that_hides_our_numbers_from_the_model_is_off_by_default_and_the_live_payload_has_neither_their_keys_nor_their_values(ai, monkeypatch):
+    from engine import ai_negotiator as live
+    assert live.EXPOSE_NUMBERS_TO_MODEL is False                                          # the module default, read without the fixture's patch
+    item = {"arv": 237000, "rehab_all_in": 41000, "cash_buyer_max": 123456, "operator_ceiling": 97500, "ask": 111000, "numbers_sent": [88500]}
+    api, io = setup(ai, "Yes it is available. Make me an offer.", item=item)
+    run(ai, io)
+    assert len(api.calls) == 1
+    req = api.calls[0]
+    text = req["messages"][0]["content"]
+    facts = json.loads(text.split("DEAL_FACTS:\n", 1)[1].split("\n\nTHREAD", 1)[0])
+    assert not HIDDEN_KEYS & set(_keys(facts)) and not HIDDEN_KEYS & set(_keys(req))                    # no key, at any depth, anywhere in the request
+    lad = ai.mod.price_ladder(ai.mod.ladder_inputs({**ITEM, **item}, "MI"))
+    blob = json.dumps(req)
+    for number in (237000, 41000, 123456, 97500, lad.buyer_max, lad.opening, lad.ceiling, 88500):
+        assert str(number) not in blob, number
+    assert facts["pricing"]["numbers_allowed"] and facts["pricing"]["number_sent_before"] is True
+    monkeypatch.setattr(ai.mod, "EXPOSE_NUMBERS_TO_MODEL", True)
+    c = ctx_for(ai, item=item)
+    shown, _, _ = ai.mod.build_deal_facts(c)
+    assert {"buyer_max", "opening", "ceiling", "rehab"} <= set(shown["pricing"])                      # the toggle still gives the spec's DEAL_FACTS
+
+
+def row_for(ai_, scenario=None):
+    rows = ai_.hub.an.load_approvals()["items"]
+    return [r for r in rows if scenario is None or r["scenario"] == scenario]
+
+
+def test_a_model_review_leaves_one_review_row_with_the_fallback_draft_and_one_packet_and_the_cli_handles_it(ai, monkeypatch, capsys):
+    from test_auto_negotiator import cli
+    api, io = setup(ai, "The seller wants $96,000 for this one.", lambda f, q: D("ESCALATE_REVIEW", "", confidence=0.8, reasoning="unclear whose number this is"))
+    assert run(ai, io).get("ai_escalated") == 1
+    (r,) = row_for(ai)
+    assert r["scenario"] == "REVIEW" and r["kind"] == "review" and r["status"] == "pending" and "The seller wants $96,000" in r["their"] and "decision" in r["llm"] and "ESCALATE_REVIEW" in r["llm"]["decision"]
+    assert "thank you for the number" in r["body"].lower() and r["body"].startswith("Hi Pat,")                            # the deterministic PRICE_FLOOR template, never the model's text
+    packets = [m for m in io.selfmail if m[0].startswith("[REVIEW]")]
+    assert len(packets) == 1 and not [m for m in io.selfmail if m[0].startswith("[APPROVE-REPLY")]       # one packet e-mail, one row, no second alert
+    assert f"--approvals send {r['id']}" in packets[0][1] and "DECISION JSON" in packets[0][1]
+    assert cli(ai.hub, monkeypatch, io, "--approvals", "reject", str(r["id"])) == 0 and row_for(ai)[0]["status"] == "rejected"
+
+
+def test_a_review_without_any_deterministic_draft_is_an_empty_row_the_operator_can_edit_and_send_refuses_it(ai, monkeypatch, capsys):
+    from test_auto_negotiator import cli
+    # a REVIEW whose scenario has no template: a courtesy close of more than 25 characters reaches the model, which asks for a review
+    api, io = setup(ai, "Thank you so much for the update, I appreciate it. Have a great week!", lambda f, q: D("ESCALATE_REVIEW", "", confidence=0.8), street="9 Demo Ct", uid=4)
+    assert run(ai, io).get("ai_escalated") == 1
+    (r,) = [x for x in row_for(ai, "REVIEW") if x["street"] == "9 Demo Ct"]
+    assert r["body"] == "" and r["status"] == "pending"
+    assert f"has NO draft" in [m for m in io.selfmail if m[0].startswith("[REVIEW]") and "9 Demo Ct" in m[0]][0][1]
+    with pytest.raises(SystemExit) as e:
+        cli(ai.hub, monkeypatch, io, "--approvals", "send", str(r["id"]))
+    assert "no reply drafted" in str(e.value)
+    assert cli(ai.hub, monkeypatch, io, "--approvals", "edit", str(r["id"])) == 0 and (ai.hub.na.DROPS / "approvals" / f"{r['id']}.txt").read_text() == ""
+    bf = ai.tmp / "body.txt"
+    bf.write_text("Hi Pat,\n\nThanks for the update.")
+    assert cli(ai.hub, monkeypatch, io, "--approvals", "edit", str(r["id"]), "--body-file", str(bf)) == 0
+    assert "Thanks for the update." in [x for x in row_for(ai, "REVIEW") if x["id"] == r["id"]][0]["body"]
+    assert cli(ai.hub, monkeypatch, io, "--approvals", "reprocess", str(r["id"])) == 0 and [x for x in row_for(ai) if x["id"] == r["id"]][0]["status"] == "superseded"
+
+
+def test_a_validator_failure_with_no_usable_draft_leaves_a_review_row_and_one_packet(ai):
+    api, io = setup(ai, "The seller wants $96,000 net.", lambda f, q: D("SEND_OPENING", "Hi Pat,\n\nMy offer is {OPENING}. My max is $99,000."))
+    assert run(ai, io).get("ai_queued") == 1
+    (r,) = row_for(ai)
+    assert r["scenario"] == "REVIEW" and r["kind"] == "review" and "$99,000" not in r["body"] and "{OPENING}" not in r["body"] and "V4" in r["llm"]["decision"]
+    assert len([m for m in io.selfmail if m[0].startswith("[REVIEW]")]) == 1 and not [m for m in io.selfmail if m[0].startswith("[APPROVE-REPLY")]
+
+
+@pytest.mark.parametrize("tag,script,text", [
+    ("READY-TO-SIGN", lambda f, q: D("ACCEPT_AND_ESCALATE", "", intent="STATES_THEIR_NUMBER", their_number=70000, kind="seller_floor_or_counter", quote="will take $70,000"), "The seller will take $70,000."),
+    ("CALL-REQUIRED", lambda f, q: D("ESCALATE_CALL_REQUIRED", "", intent="ASKS_FOR_CALL", call=True), "Can you call me? My cell is (313) 555-0142."),
+])
+def test_ready_to_sign_and_call_required_leave_one_draftless_escalation_row_that_reject_acknowledges(ai, monkeypatch, tag, script, text):
+    from test_auto_negotiator import cli
+    api, io = setup(ai, text, script)
+    assert run(ai, io).get("ai_escalated") == 1
+    (r,) = row_for(ai)
+    assert r["scenario"] == tag and r["kind"] == "escalation" and r["body"] == "" and r["status"] == "pending" and r["message_id"] == "<m1@brokerage.example.com>"
+    packets = [m for m in io.selfmail if m[0].startswith(f"[{tag}]")]
+    assert len(packets) == 1 and not [m for m in io.selfmail if m[0].startswith("[APPROVE-REPLY")] and f"--approvals reject {r['id']}" in packets[0][1]
+    with pytest.raises(SystemExit) as e:
+        cli(ai.hub, monkeypatch, io, "--approvals", "send", str(r["id"]))
+    assert "is an escalation" in str(e.value) and io.sent == []
+    assert cli(ai.hub, monkeypatch, io, "--approvals", "reject", str(r["id"])) == 0
+    assert row_for(ai)[0]["status"] == "rejected" and row_for(ai)[0]["note"] == "acknowledged by the operator"
+
+
+def test_a_thin_deal_leaves_an_escalation_row_and_a_second_pass_never_doubles_the_row_or_the_packet(ai):
+    seed(ai.hub, street=STREET)
+    st = ai.hub.an.load_state()
+    st["ai_ladder"] = {ai.hub.na.normalize_street(STREET): {"numbers_sent": [85000, 92000], "opening_sent": True, "best_final_sent": True}}
+    ai.hub.an.save_state(st)
+    ai.set(rg.Scripted(lambda f, q: D("ESCALATE_THIN_DEAL", "", intent="STATES_THEIR_NUMBER", their_number=96000, kind="seller_floor_or_counter", quote="needs $96,000")))
+    io = FakeIO(ai.hub, {("pool3", "inbox"): [inb(ai.hub, "The seller needs $96,000.", subject=f"Re: {STREET}")]})
+    io.item = {**ITEM, "numbers_sent": [85000, 92000], "asked_net_before": True}
+    assert run(ai, io).get("ai_escalated") == 1
+    (r,) = row_for(ai)
+    assert r["scenario"] == "THIN-DEAL" and r["kind"] == "escalation"
+    # the same message read again (a second poller, a lost processed list): the row exists, so no second row and no second packet
+    st = ai.hub.an.load_state()
+    st["processed"] = []
+    st["ai_human_only"] = {}
+    ai.hub.an.save_state(st)
+    run(ai, io, now=MON_10 + timedelta(minutes=1))
+    assert len(row_for(ai)) == 1 and len([m for m in io.selfmail if m[0].startswith("[THIN-DEAL]")]) == 1
+    assert "escalation_deduped" in [e["action"] for e in events(ai)]
+
+
+def test_a_superseded_review_row_can_be_raised_again_after_reprocess(ai, monkeypatch):
+    from test_auto_negotiator import cli
+    api, io = setup(ai, "The seller wants $96,000.", lambda f, q: D("ESCALATE_REVIEW", "", confidence=0.8))
+    run(ai, io)
+    (r,) = row_for(ai)
+    assert cli(ai.hub, monkeypatch, io, "--approvals", "reprocess", str(r["id"])) == 0
+    run(ai, io, now=MON_10 + timedelta(minutes=1))
+    assert [x["status"] for x in row_for(ai)] == ["superseded", "pending"]
 
 
 def test_the_negotiator_has_one_send_path_and_gives_the_model_no_tools_and_no_phone_path():

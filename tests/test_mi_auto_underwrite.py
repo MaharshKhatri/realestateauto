@@ -1,21 +1,23 @@
-"""Michigan Street View + open-data vision underwriter (scripts/mi_auto_underwrite.py): bearing math, the geocode cache and its monthly cap, Street View metadata, the comp
-filter, the demolition / retail kills, the ladder, the model-JSON checks, the queue write (lock, protected fields), the dry run's silence and the batch bookkeeping.
-Everything uses invented streets and numbers, fake HTTP senders, a fake Anthropic transport, a tmp queue and a tmp cache. Nothing touches the network."""
+"""Michigan open-data + listing-text underwriter (scripts/mi_auto_underwrite.py): the comp filter, the demolition / retail kills, the ladder, the model-JSON checks, the queue write
+(lock, protected fields), the automatic hold of kills, the agent-photo reader, the Google-free guarantees (no request to Google, no Google cache files, `streetview_url` is only a
+link), the dry run's silence and the batch bookkeeping. Invented streets and numbers, fake feature servers, a fake Anthropic transport, a tmp queue and a tmp cache. No network."""
 from __future__ import annotations
 
 import argparse
+import base64
+import contextlib
+import io
 import json
+import os
 import socket
 import sys
-import time
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 TODAY = date(2026, 11, 28)
-FAKE_GOOGLE = "AIzaSyFAKEFAKEFAKE0123456789abcdefgh"
 FAKE_ANTHROPIC = "sk-ant-api03-FAKEFAKEFAKEFAKE0123456789"
 
 
@@ -35,15 +37,13 @@ def uw(tmp_path, monkeypatch):
     monkeypatch.setattr(na, "PARTNER_QUEUE_PATH", drops / "partner_outreach_queue.json")
     cache = tmp_path / "cache"
     monkeypatch.setattr(mod, "CACHE_DIR", cache)
-    monkeypatch.setattr(mod, "GEOCODE_PATH", cache / "geocode.json")
-    monkeypatch.setattr(mod, "IMAGE_DIR", cache / "streetview")
     monkeypatch.setattr(mod, "ATTEMPTS_PATH", cache / "mi_uw_attempts.json")
     monkeypatch.setattr(mod, "BATCH_STATE_PATH", cache / "mi_uw_batch.json")
+    monkeypatch.setattr(mod, "ATTACH_ROOT", tmp_path / "attachments")
     monkeypatch.setattr(mod, "TRANSPORT", None)
     monkeypatch.setattr(mod, "BATCH_SENDER", None)
     monkeypatch.setenv("AI_LEDGER_PATH", str(tmp_path / "ledger.json"))
     monkeypatch.setenv("WHOLESALING_ENV_FILE", str(tmp_path / "no.env"))
-    monkeypatch.delenv("GOOGLE_MAPS_API_KEY", raising=False)
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     mod.na_for_tests = na
     return mod
@@ -52,9 +52,14 @@ def uw(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------------------------------------------------------------
 # builders (invented data)
 # ---------------------------------------------------------------------------------------------------------------------------------
-def item(i="T1", *, city="Detroit", ask=60000, **over):
+DESC = "Dated duplex sold as-is, needs updating. Call 313-555-0101 or agent@example.com."
+
+
+def item(i="T1", *, city="Detroit", ask=100000, desc=DESC, **over):
     base = {"id": i, "state": "MI", "status": "queued", "tier": "S", "city": city, "zip": "48201", "street": "100 Example St", "address": f"100 Example St, {city}, MI 48201",
-            "ask": ask, "to": "agent@example.com", "agent_name": "Pat Sample", "subject": "100 Example St", "body": "hello"}
+            "ask": ask, "to": "agent@example.com", "agent_name": "Pat Sample", "subject": "100 Example St", "body": "hello",
+            "audit": {"raw": {"description": {"text": desc}, "details": [{"category": "Building", "text": ["Year Built: 1925", "Roof: Asphalt", "Directions: turn left at the bank"]},
+                                                                      {"category": "Private Data", "text": ["Listing Agreement: Exclusive"]}]}}}
     base.update(over)
     return base
 
@@ -69,7 +74,7 @@ def read_queue(uw):
     return json.loads(uw.na_for_tests.QUEUE_PATH.read_text(encoding="utf-8"))
 
 
-SUBJ = {"parcel_id": "P-1", "street_number": "100", "street_name": "EXAMPLE", "address": "100 EXAMPLE", "property_class": "401", "total_floor_area": 1100,
+SUBJ = {"parcel_id": "P-1", "street_number": 100, "street_name": "EXAMPLE", "address": "100 EXAMPLE", "property_class": "401", "total_floor_area": 1100,
         "year_built": 1925, "_lat": 42.3500, "_lng": -83.1000}
 
 
@@ -85,9 +90,13 @@ def three_comps():
     return [comp("C1", 110000), comp("C2", 121000, dlat=0.003), comp("C3", 132000, dlat=0.004)]
 
 
-GOOD_VISION = {"imagery_usable": True, "imagery_issues": ["none"], "roof": {"score": 2, "notes": "worn shingles"}, "windows": {"score": 1, "notes": "ok"},
-               "siding": {"score": 2, "notes": "faded"}, "board_ups": {"score": 0, "notes": "none"}, "block_vacancy": {"score": 1, "notes": "mostly occupied"},
-               "rehab_tier": "medium", "retail_condition": False, "summary": "Dated but sound exterior."}
+def score(n, note="ok"):
+    return {"score": n, "notes": note}
+
+
+GOOD_VISION = {"roof": score(2, "worn shingles"), "windows": score(1), "siding": score(2, "faded"), "board_ups": score(0, "none"), "interior": score(2, "dated"),
+               "systems": score(2, "older furnace"), "rehab_tier": "medium", "retail_condition": False, "confidence": "medium", "evidence_notes": "listing says as-is",
+               "summary": "Dated but sound house."}
 
 
 def vision(**over):
@@ -97,186 +106,19 @@ def vision(**over):
 
 
 def fixture(uw, **over):
-    entry = {"geocode": [42.3500, -83.1000], "subject": dict(SUBJ), "comps": three_comps(), "demolition": None, "images": {"status": "OK", "date": "2026-05"}, "vision": vision()}
+    entry = {"subject": dict(SUBJ), "comps": three_comps(), "demolition": None, "photos": 0, "vision": vision()}
     entry.update(over)
     return uw.FixtureBackend({"items": {"T1": entry}})
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------
-# bearing, distance, headings
+# distance and the comp filter
 # ---------------------------------------------------------------------------------------------------------------------------------
-def test_bearing_math_cardinal_points(uw):
-    assert uw.bearing_degrees(42.0, -83.0, 42.01, -83.0) == pytest.approx(0.0, abs=0.01)
-    assert uw.bearing_degrees(42.0, -83.0, 42.0, -82.99) == pytest.approx(90.0, abs=0.2)
-    assert uw.bearing_degrees(42.0, -83.0, 41.99, -83.0) == pytest.approx(180.0, abs=0.01)
-    assert uw.bearing_degrees(42.0, -83.0, 42.0, -83.01) == pytest.approx(270.0, abs=0.2)
-    assert uw.bearing_degrees(42.0, -83.0, 42.01, -82.99) == pytest.approx(36.6, abs=0.3)        # north-east: less than 45 at this latitude (atan of cos 42 deg)
-    assert 0 <= uw.bearing_degrees(42.0, -83.0, 41.9, -83.2) < 360
-
-
-def test_headings_face_the_parcel_and_run_along_the_block(uw):
-    face, along = uw.headings(42.0, -83.0, 42.01, -83.0)          # parcel due north of the camera
-    assert face == 0 and along == 90
-    face, along = uw.headings(42.0, -83.0, 42.0, -83.01)          # parcel due west
-    assert face in (270, 269, 271) and along == (face + 90) % 360
-    face, along = uw.headings(42.0, -83.0, 41.99, -83.0)
-    assert face == 180 and along == 270
-
-
 def test_haversine_one_degree_of_latitude_is_about_69_miles(uw):
     assert uw.haversine_miles(42.0, -83.0, 43.0, -83.0) == pytest.approx(69.1, abs=0.3)
     assert uw.haversine_miles(42.0, -83.0, 42.0, -83.0) == 0
 
 
-# ---------------------------------------------------------------------------------------------------------------------------------
-# geocode cache + monthly cap
-# ---------------------------------------------------------------------------------------------------------------------------------
-class FakeSender:
-    def __init__(self, replies):
-        self.replies, self.calls = list(replies), []
-
-    def __call__(self, url, params, timeout, headers):
-        self.calls.append((url, dict(params)))
-        r = self.replies.pop(0) if len(self.replies) > 1 else self.replies[0]
-        if isinstance(r, Exception):
-            raise r
-        status, body = r
-        return status, body if isinstance(body, bytes) else json.dumps(body).encode()
-
-
-def geo_ok(lat=42.35, lng=-83.1, ltype="ROOFTOP"):
-    return 200, {"status": "OK", "results": [{"geometry": {"location": {"lat": lat, "lng": lng}, "location_type": ltype}}]}
-
-
-def backend_with(uw, sender, tmp_path, cap=9000):
-    http = uw.Http(min_interval=0, sender=sender, sleep=lambda s: None)
-    geo = uw.GeoCache(tmp_path / "g.json", cap=cap, today=lambda: TODAY)
-    return uw.LiveBackend(http=http, geocache=geo, fetcher=object(), google_key=FAKE_GOOGLE, image_dir=tmp_path / "sv", today=lambda: TODAY), geo
-
-
-def test_geocode_miss_then_hit_makes_one_request(uw, tmp_path):
-    s = FakeSender([geo_ok()])
-    be, geo = backend_with(uw, s, tmp_path)
-    assert be.geocode(item()) == (42.35, -83.1)
-    assert be.geocode(item()) == (42.35, -83.1)
-    assert len(s.calls) == 1 and geo.count == 1
-    again = uw.GeoCache(tmp_path / "g.json", today=lambda: TODAY)               # persisted
-    assert again.get("100 Example St, Detroit, MI 48201")["lat"] == 42.35
-    assert FAKE_GOOGLE not in (tmp_path / "g.json").read_text()
-
-
-def test_geocode_skips_the_network_when_the_item_has_a_point(uw, tmp_path):
-    s = FakeSender([geo_ok()])
-    be, geo = backend_with(uw, s, tmp_path)
-    assert be.geocode(item(lat=42.1, lng=-83.2)) == (42.1, -83.2)
-    assert s.calls == [] and geo.count == 0
-
-
-def test_geocode_monthly_cap_stops_before_the_request(uw, tmp_path):
-    s = FakeSender([geo_ok()])
-    be, geo = backend_with(uw, s, tmp_path, cap=2)
-    be.geocode(item(address="1 A St, Detroit, MI 48201"))
-    be.geocode(item(address="2 A St, Detroit, MI 48201"))
-    assert geo.room() == 0
-    with pytest.raises(uw.GeocodeCapReached):
-        be.geocode(item(address="3 A St, Detroit, MI 48201"))
-    assert len(s.calls) == 2
-    be.geocode(item(address="1 A St, Detroit, MI 48201"))                       # a cache hit still works at the cap
-    assert len(s.calls) == 2
-
-
-def test_geocode_counter_resets_in_a_new_month(uw, tmp_path):
-    g = uw.GeoCache(tmp_path / "m.json", cap=5, today=lambda: date(2026, 10, 30))
-    g.charge()
-    g.charge()
-    assert g.count == 2
-    g2 = uw.GeoCache(tmp_path / "m.json", cap=5, today=lambda: date(2026, 11, 1))
-    assert g2.count == 0 and g2.room() == 5
-
-
-def test_geocode_zero_results_and_imprecise_answers_are_cached_as_misses(uw, tmp_path):
-    s = FakeSender([(200, {"status": "ZERO_RESULTS", "results": []})])
-    be, geo = backend_with(uw, s, tmp_path)
-    assert be.geocode(item()) is None and be.geocode(item()) is None and len(s.calls) == 1
-    s2 = FakeSender([geo_ok(ltype="APPROXIMATE")])
-    be2, _ = backend_with(uw, s2, tmp_path / "x")
-    assert be2.geocode(item()) is None
-    s3 = FakeSender([geo_ok(lat=30.0, lng=-97.0)])                             # a Texas point for a Michigan listing
-    be3, _ = backend_with(uw, s3, tmp_path / "y")
-    assert be3.geocode(item()) is None
-
-
-def test_a_denied_key_is_a_code_never_a_message_with_the_key(uw, tmp_path):
-    s = FakeSender([(200, {"status": "REQUEST_DENIED", "error_message": f"The provided API key {FAKE_GOOGLE} is invalid"})])
-    be, _ = backend_with(uw, s, tmp_path)
-    with pytest.raises(uw.UwError) as e:
-        be.geocode(item())
-    assert e.value.code == "geocode_request_denied" and FAKE_GOOGLE not in str(e.value)
-    boom = FakeSender([RuntimeError(f"https://maps.googleapis.com/x?key={FAKE_GOOGLE}")])
-    be2, _ = backend_with(uw, boom, tmp_path / "z")
-    with pytest.raises(uw.UwError) as e2:
-        be2.geocode(item(address="9 B St, Detroit, MI 48201"))
-    assert FAKE_GOOGLE not in str(e2.value) and e2.value.code == "http_RuntimeError"
-
-
-# ---------------------------------------------------------------------------------------------------------------------------------
-# Street View
-# ---------------------------------------------------------------------------------------------------------------------------------
-JPEG = b"\xff\xd8\xff\xe0fakejpeg"
-
-
-def test_streetview_zero_results_downloads_nothing(uw, tmp_path):
-    s = FakeSender([(200, {"status": "ZERO_RESULTS"})])
-    be, _ = backend_with(uw, s, tmp_path)
-    im = be.images(item(), 42.35, -83.1)
-    assert im.status == "ZERO_RESULTS" and im.paths == []
-    assert len(s.calls) == 1 and "metadata" in s.calls[0][0]
-    assert not (tmp_path / "sv").exists() or not list((tmp_path / "sv").glob("*"))
-
-
-def test_streetview_ok_downloads_two_640x480_images_with_computed_headings_and_private_mode(uw, tmp_path):
-    meta = (200, {"status": "OK", "pano_id": "PANO1", "date": "2026-06", "location": {"lat": 42.349, "lng": -83.1}})
-    s = FakeSender([meta, (200, JPEG), (200, JPEG)])
-    be, _ = backend_with(uw, s, tmp_path)
-    im = be.images(item("A9"), 42.35, -83.1)
-    assert im.status == "OK" and im.date == "2026-06" and len(im.paths) == 2
-    img_calls = [c for c in s.calls if c[0].endswith("/streetview")]
-    assert len(img_calls) == 2
-    assert all(c[1]["size"] == "640x480" and c[1]["pano"] == "PANO1" for c in img_calls)
-    face = img_calls[0][1]["heading"]
-    assert face in (0, 359, 1) and img_calls[1][1]["heading"] == (face + 90) % 360
-    for p in im.paths:
-        assert p.stat().st_mode & 0o777 == 0o600
-    s2 = FakeSender([meta, (200, JPEG), (200, JPEG)])
-    be2, _ = backend_with(uw, s2, tmp_path)
-    be2.images(item("A9"), 42.35, -83.1)                                       # cached images: only the (free) metadata call is repeated
-    assert len([c for c in s2.calls if c[0].endswith("/streetview")]) == 0
-
-
-def test_streetview_non_jpeg_body_is_refused(uw, tmp_path):
-    s = FakeSender([(200, {"status": "OK", "pano_id": "P", "date": "2026-06", "location": {"lat": 42.35, "lng": -83.1}}), (200, b"<html>quota</html>")])
-    be, _ = backend_with(uw, s, tmp_path)
-    with pytest.raises(uw.UwError) as e:
-        be.images(item(), 42.35, -83.1)
-    assert e.value.code == "image_not_jpeg"
-
-
-def test_purge_images_removes_expired_or_all(uw, tmp_path):
-    d = tmp_path / "sv"
-    d.mkdir()
-    old, new = d / "old.jpg", d / "new.jpg"
-    old.write_bytes(JPEG)
-    new.write_bytes(JPEG)
-    t = time.time()
-    import os
-    os.utime(old, (t - 31 * 86400, t - 31 * 86400))
-    assert uw.purge_images(d, expired_only=True) == 1 and not old.exists() and new.exists()
-    assert uw.purge_images(d, expired_only=False) == 1 and not new.exists()
-
-
-# ---------------------------------------------------------------------------------------------------------------------------------
-# comps filter
-# ---------------------------------------------------------------------------------------------------------------------------------
 SUBJECT = {"parcel_id": "P-1", "lat": 42.35, "lng": -83.10, "sqft": 1000}
 
 
@@ -347,8 +189,7 @@ def test_arv_is_median_ppsf_times_sqft_capped_at_the_top_comp(uw):
 # the ladder
 # ---------------------------------------------------------------------------------------------------------------------------------
 def test_ladder_matches_the_worked_example(uw):
-    lad = uw.ladder(205000, 25000, 189900)
-    assert lad == {"buyer_max": 118000, "opening": 103000, "ceiling": 110000, "lowball_guard": False}
+    assert uw.ladder(205000, 25000, 189900) == {"buyer_max": 118000, "opening": 103000, "ceiling": 110000, "lowball_guard": False}
 
 
 def test_ladder_caps_and_guards(uw):
@@ -360,6 +201,11 @@ def test_ladder_caps_and_guards(uw):
     assert cheap_ask["opening"] == 90000 and cheap_ask["ceiling"] == 100000
     dead = uw.ladder(50000, 40000, 100000)
     assert dead["buyer_max"] == 0 and dead["opening"] is None and dead["ceiling"] is None
+
+
+def test_a_boundary_lowball_ratio(uw):
+    assert uw.ladder(205000, 25000, 230000)["lowball_guard"] is True       # opening 103,000 is 44.8% of the ask
+    assert uw.ladder(205000, 25000, 200000)["lowball_guard"] is False      # 51.5%
 
 
 def test_floor_helpers(uw):
@@ -381,11 +227,24 @@ def test_rehab_is_scope_psf_times_sqft_plus_fixed_items_for_light_and_medium_onl
 
 def test_the_code_can_raise_the_models_scope_never_lower_it(uw):
     zero = dict.fromkeys(uw.SCORE_KEYS, 0)
-    assert uw.final_scope("light", zero) == "light"
-    assert uw.final_scope("light", {**zero, "roof": 4}) == "medium"
-    assert uw.final_scope("light", {**zero, "board_ups": 3}) == "medium"
-    assert uw.final_scope("light", {**zero, "board_ups": 4}) == "heavy"
-    assert uw.final_scope("gut", zero) == "gut" and uw.final_scope("heavy", {**zero, "roof": 4}) == "heavy"
+    kw = {"photos": 2, "confidence": "high"}
+    assert uw.final_scope("light", zero, **kw) == "light"
+    assert uw.final_scope("light", {**zero, "roof": 4}, **kw) == "medium"
+    assert uw.final_scope("light", {**zero, "interior": 4}, **kw) == "medium"
+    assert uw.final_scope("light", {**zero, "systems": 4}, **kw) == "medium"
+    assert uw.final_scope("light", {**zero, "board_ups": 3}, **kw) == "medium"
+    assert uw.final_scope("light", {**zero, "board_ups": 4}, **kw) == "heavy"
+    assert uw.final_scope("light", {**zero, "interior": 5}, **kw) == "heavy" and uw.final_scope("light", {**zero, "systems": 5}, **kw) == "heavy"
+    assert uw.final_scope("gut", zero, **kw) == "gut" and uw.final_scope("heavy", {**zero, "roof": 4}, **kw) == "heavy"
+
+
+def test_text_alone_cannot_prove_a_light_scope(uw):
+    zero = dict.fromkeys(uw.SCORE_KEYS, 0)
+    assert uw.final_scope("light", zero, photos=0, confidence="medium") == "medium"
+    assert uw.final_scope("light", zero, photos=0, confidence="low") == "medium"
+    assert uw.final_scope("light", zero, photos=0, confidence="high") == "light"
+    assert uw.final_scope("light", zero, photos=1, confidence="low") == "light"
+    assert uw.final_scope("heavy", zero, photos=0, confidence="low") == "heavy"
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------
@@ -398,10 +257,11 @@ def test_the_code_can_raise_the_models_scope_never_lower_it(uw):
     lambda v: v.update(roof={"score": -1, "notes": "x"}),
     lambda v: v.update(roof={"score": True, "notes": "x"}),
     lambda v: v.update(roof={"score": "3", "notes": "x"}),
-    lambda v: v.update(imagery_usable="yes"),
-    lambda v: v.update(imagery_issues=["fog"]),
+    lambda v: v.pop("interior"),
+    lambda v: v.update(confidence="certain"),
     lambda v: v.update(retail_condition=1),
     lambda v: v.update(summary=None),
+    lambda v: v.update(evidence_notes=5),
 ])
 def test_invalid_model_json_is_refused(uw, mutate):
     v = vision()
@@ -415,12 +275,14 @@ def test_invalid_model_json_is_refused(uw, mutate):
 
 def test_retail_next_to_a_failing_element_is_inconsistent(uw):
     with pytest.raises(uw.UwError) as e:
-        uw.validate_vision(vision(retail_condition=True, roof={"score": 4, "notes": "bad"}))
+        uw.validate_vision(vision(retail_condition=True, roof=score(4, "bad")))
     assert e.value.code == "inconsistent"
+    with pytest.raises(uw.UwError):
+        uw.validate_vision(vision(retail_condition=True, interior=score(3)))
 
 
 def test_model_notes_are_scrubbed_before_they_reach_the_queue(uw):
-    ok = uw.validate_vision(vision(summary="Call me at 3135551234 or a@b.com, $90,000 flip http://x.y", roof={"score": 1, "notes": "email x@y.org"}))
+    ok = uw.validate_vision(vision(summary="Call me at 3135551234 or a@b.com, $90,000 flip http://x.y", roof=score(1, "email x@y.org")))
     assert "313" not in ok["summary"] and "@" not in ok["summary"] and "$" not in ok["summary"] and "http" not in ok["summary"]
     assert "@" not in ok["notes"]["roof"]
 
@@ -429,16 +291,15 @@ def test_model_notes_are_scrubbed_before_they_reach_the_queue(uw):
 # prepare / finalize
 # ---------------------------------------------------------------------------------------------------------------------------------
 def test_a_clean_parcel_is_underwritten_and_verified(uw):
-    be = fixture(uw)
+    be = fixture(uw, photos=1)
     it = item(ask=100000)
     prep = uw.prepare(it, be, TODAY)
     assert prep.final is None and prep.request["max_tokens"] == uw.MAX_TOKENS and prep.request["effort"] == "medium"
-    sys_block = prep.request["system"][0]
-    assert sys_block["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
-    kinds = [b["type"] for b in prep.request["messages"][0]["content"]]
-    assert kinds.count("image") == 2
-    assert "$" not in json.dumps(prep.facts) and "ask" not in prep.facts                        # the model is never told the ask or any price
-    oc = uw.finalize(it, prep, vision(rehab_tier="light"), TODAY)
+    assert prep.request["system"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+    content = prep.request["messages"][0]["content"]
+    assert [b["type"] for b in content].count("image") == 1
+    assert "ask" not in prep.facts and "100000" not in json.dumps(prep.facts)                  # the model is never told the ask or any price
+    oc = uw.finalize(it, prep, vision(rehab_tier="light", confidence="high"), TODAY)
     f = oc.fields
     assert oc.record_state == "underwritten" and f["arv"] == 121000 and f["rehab"] == 16500
     assert f["buyer_max"] == 68000 and f["opening"] == 53000 and f["ceiling"] == 60000 and f["lowball_guard"] is False
@@ -446,6 +307,23 @@ def test_a_clean_parcel_is_underwritten_and_verified(uw):
     assert f["uw_source"] == "mi_auto_underwrite" and f["uw_date"] == "2026-11-28"
     assert len(f["comps"]) == 3 and set(f["comps"][0]) == {"address", "sold_price", "sold_date", "sqft", "distance_mi"}
     assert set(f) <= set(uw.ALLOWED_FIELDS)
+    assert "1 agent photo" in f["uw_notes"]
+
+
+def test_without_photos_the_scope_floor_is_medium_and_notes_say_text_only(uw):
+    it = item(ask=100000)
+    prep = uw.prepare(it, fixture(uw, photos=0), TODAY)
+    assert [b["type"] for b in prep.request["messages"][0]["content"]].count("image") == 0
+    f = uw.finalize(it, prep, vision(rehab_tier="light", confidence="high"), TODAY).fields
+    assert f["rehab"] == 38500 and "no photos" in f["uw_notes"] and "confidence medium" in f["uw_notes"]
+    assert f["arv_verified"] is True                                                          # verification never depends on photos
+
+
+def test_the_listing_text_reaches_the_model_without_contact_details(uw):
+    prep = uw.prepare(item(), fixture(uw), TODAY)
+    text = prep.request["messages"][0]["content"][0]["text"]
+    assert "sold as-is" in text and "Year Built: 1925" in text
+    assert "555-0101" not in text and "agent@example.com" not in text and "turn left" not in text and "Exclusive" not in text
 
 
 def test_arv_verified_needs_three_valid_comps_and_no_model_call_is_made_without_them(uw):
@@ -454,15 +332,13 @@ def test_arv_verified_needs_three_valid_comps_and_no_model_call_is_made_without_
     assert prep.request is None and prep.final.record_state == "needs_comps"
     f = prep.final.fields
     assert f["arv_verified"] is False and f["needs_review"] is True and "arv" not in f and "opening" not in f
-    # two good comps plus two nominal deeds is still two
-    be2 = fixture(uw, comps=three_comps()[:2] + [comp("N1", 10, dlat=0.0012), comp("N2", 20, dlat=0.0013)])
+    be2 = fixture(uw, comps=three_comps()[:2] + [comp("N1", 10, dlat=0.0012), comp("N2", 20, dlat=0.0013)])    # two good comps plus two nominal deeds is still two
     assert uw.prepare(item(), be2, TODAY).final.record_state == "needs_comps"
 
 
 def test_arv_far_above_the_ask_is_not_verified(uw):
     it = item(ask=70000)
-    prep = uw.prepare(it, fixture(uw), TODAY)
-    f = uw.finalize(it, prep, vision(), TODAY).fields
+    f = uw.finalize(it, uw.prepare(it, fixture(uw), TODAY), vision(), TODAY).fields
     assert f["arv"] == 121000 and f["arv_verified"] is False and f["needs_review"] is True      # 121,000 > 1.5 x 70,000
 
 
@@ -481,24 +357,46 @@ def test_demolition_layers_kill_the_parcel(uw, kind):
     assert not ({"arv", "rehab", "buyer_max", "opening", "ceiling", "comps"} & set(f))
 
 
-def test_a_retail_condition_house_is_dead_retail(uw):
+class NoCompsBackend(object):
+    """A backend that fails the test if comps are requested (a kill decided from the text must not spend open-data requests)."""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    def comps(self, *a, **k):
+        raise AssertionError("comps requested for an item the listing text already killed")
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+
+def test_retail_listing_wording_kills_before_any_comp_request(uw):
+    it = item(desc="Fully renovated and move-in ready! New kitchen, new roof.")
+    prep = uw.prepare(it, NoCompsBackend(fixture(uw)), TODAY)
+    assert prep.final.record_state == "dead_retail" and prep.request is None
+    assert prep.final.fields["arv_verified"] is False and prep.final.fields["needs_review"] is True and not ({"arv", "opening"} & set(prep.final.fields))
+
+
+def test_distress_words_save_a_listing_that_also_says_renovated(uw):
+    it = item(desc="Fully renovated kitchen but the rest is sold as-is, needs work.")
+    prep = uw.prepare(it, fixture(uw), TODAY)
+    assert prep.final is None and prep.request is not None
+
+
+def test_weaker_wording_is_left_to_the_model(uw):
+    assert uw.retail_wording("A well maintained, updated bungalow") is False
+    assert uw.retail_wording("Turnkey rental, pristine inside") is True
+    assert uw.retail_wording("turnkey, but sold as-is") is False
+    assert uw.retail_wording("") is False
+
+
+def test_a_retail_reading_by_the_model_is_dead_retail(uw):
     it = item()
     prep = uw.prepare(it, fixture(uw), TODAY)
-    clean = vision(retail_condition=True, roof={"score": 0, "notes": "new"}, windows={"score": 0, "notes": "new"}, siding={"score": 1, "notes": "clean"}, rehab_tier="light")
+    clean = vision(retail_condition=True, roof=score(0), windows=score(0), siding=score(1), interior=score(1), systems=score(1), rehab_tier="light", confidence="high")
     oc = uw.finalize(it, prep, clean, TODAY)
     assert oc.record_state == "dead_retail" and oc.fields["arv_verified"] is False and oc.fields["needs_review"] is True
     assert not ({"arv", "buyer_max", "opening", "ceiling"} & set(oc.fields))
-
-
-def test_unusable_imagery_and_old_captures_are_never_underwritten(uw):
-    it = item()
-    prep = uw.prepare(it, fixture(uw), TODAY)
-    oc = uw.finalize(it, prep, vision(imagery_usable=False, imagery_issues=["night"]), TODAY)
-    assert oc.record_state == "needs_images" and "arv" not in oc.fields and oc.fields["needs_review"] is True
-    old = uw.prepare(it, fixture(uw, images={"status": "OK", "date": "2022-01"}), TODAY)
-    assert old.request is None and old.final.record_state == "needs_images"
-    none = uw.prepare(it, fixture(uw, images={"status": "ZERO_RESULTS"}), TODAY)
-    assert none.request is None and none.final.record_state == "needs_images"
 
 
 def test_outside_detroit_is_needs_comps_with_no_lookup_at_all(uw):
@@ -507,23 +405,20 @@ def test_outside_detroit_is_needs_comps_with_no_lookup_at_all(uw):
             raise AssertionError(f"{name} must not be called for a suburb")
     prep = uw.prepare(item(city="Warren"), Boom(), TODAY)
     assert prep.final.record_state == "needs_comps" and prep.final.fields["arv_verified"] is False and "arv" not in prep.final.fields
+    assert "streetview_url" not in prep.final.fields
 
 
-def test_subject_must_match_the_street_number(uw):
-    be = fixture(uw, subject={**SUBJ, "street_number": "102", "address": "102 EXAMPLE"}, )
-    be.data["T1"]["subject"] = None                                            # the live backend returns None for a parcel whose number differs
+def test_an_unmatched_subject_is_needs_data_without_a_link(uw):
+    be = fixture(uw)
+    be.data["T1"]["subject"] = None
     prep = uw.prepare(item(), be, TODAY)
-    assert prep.final.record_state == "needs_data"
-    assert uw.address_matches("100 Example St", {"street_number": "100", "street_name": "EXAMPLE"})
-    assert not uw.address_matches("100 Example St", {"street_number": "102", "street_name": "EXAMPLE"})
-    assert not uw.address_matches("100 Example St", {"street_number": "100", "street_name": "OTHER"})
+    assert prep.final.record_state == "needs_data" and "streetview_url" not in prep.final.fields
 
 
 def test_missing_area_falls_back_to_the_listing_or_stops(uw):
     no_area = {**SUBJ, "total_floor_area": None}
-    be = fixture(uw, subject=no_area)
-    assert uw.prepare(item(), be, TODAY).final.record_state == "needs_data"
-    audit = {"raw": {"details": [{"text": ["Total Square Feet Living: 1,100"]}]}}
+    assert uw.prepare(item(), fixture(uw, subject=no_area), TODAY).final.record_state == "needs_data"
+    audit = {"raw": {"description": {"text": DESC}, "details": [{"text": ["Total Square Feet Living: 1,100"]}]}}
     prep = uw.prepare(item(audit=audit), fixture(uw, subject=no_area), TODAY)
     assert prep.request is not None and prep.context["sqft_source"] == "listing"
 
@@ -533,17 +428,91 @@ def test_non_residential_class_is_not_underwritten(uw):
     assert prep.final.record_state == "needs_data" and prep.request is None
 
 
+def test_address_matching(uw):
+    assert uw.address_matches("100 Example St", {"street_number": 100, "street_name": "EXAMPLE"})
+    assert not uw.address_matches("100 Example St", {"street_number": 102, "street_name": "EXAMPLE"})
+    assert not uw.address_matches("100 Example St", {"street_number": 100, "street_name": "OTHER"})
+    assert uw.street_name_word("4357 W Philadelphia St") == "PHILADELPHIA" and uw.street_name_word("16845-7 Dolphin St") == "DOLPHIN"
+    assert uw.street_number("16845-7 Dolphin St") == "16845"
+
+
 # ---------------------------------------------------------------------------------------------------------------------------------
-# the queue write
+# streetview_url: a link, never a request
+# ---------------------------------------------------------------------------------------------------------------------------------
+def test_streetview_url_is_the_plain_google_maps_pano_link_from_the_open_data_centroid(uw):
+    assert uw.streetview_url(42.35, -83.1) == "https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=42.350000,-83.100000"
+    assert uw.streetview_url(42.123456789, -83.987654321).endswith("viewpoint=42.123457,-83.987654")
+    it = item(ask=100000)
+    prep = uw.prepare(it, fixture(uw), TODAY)
+    ok = uw.finalize(it, prep, vision(), TODAY).fields
+    assert ok["streetview_url"] == "https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=42.350000,-83.100000"
+    for kind in ("emergency", "contracted"):
+        assert uw.prepare(item(), fixture(uw, demolition=kind), TODAY).final.fields["streetview_url"] == ok["streetview_url"]
+    assert uw.prepare(item(), fixture(uw, comps=[]), TODAY).final.fields["streetview_url"] == ok["streetview_url"]
+    assert uw.prepare(item(desc="Fully renovated, move-in ready"), fixture(uw), TODAY).final.fields["streetview_url"] == ok["streetview_url"]
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------
+# agent-emailed photos: local files in data/attachments/<street>/ only
+# ---------------------------------------------------------------------------------------------------------------------------------
+def make_image(path: Path, size=(2000, 1500), fmt="JPEG"):
+    from PIL import Image
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", size, (120, 80, 60)).save(path, fmt)
+
+
+def test_agent_photos_are_read_only_from_the_street_folder_resized_and_reencoded(uw, tmp_path):
+    from PIL import Image
+    root = tmp_path / "attachments"
+    folder = root / "100-example-st"
+    make_image(folder / "11_front.jpg")
+    make_image(folder / "11_side.PNG", fmt="PNG")
+    make_image(folder / "11_logo.jpg", size=(60, 60))                       # a signature logo
+    (folder / "11_lease.pdf").write_bytes(b"%PDF-1.4")
+    (folder / "11_broken.jpg").write_bytes(b"not an image")
+    make_image(root / "102-example-st" / "12_other.jpg")                      # another house
+    make_image(tmp_path / "elsewhere" / "100-example-st" / "x.jpg")            # not under data/attachments
+    photos = uw.agent_photos("100 Example St")
+    assert len(photos) == 2
+    for blob in photos:
+        im = Image.open(io.BytesIO(blob))
+        assert im.format == "JPEG" and max(im.size) <= uw.PHOTO_SIDE
+    assert uw.agent_photos("999 Nowhere Rd") == []                             # no folder: skipped silently
+    assert uw.slug("100 Example St") == "100-example-st" and uw.slug("3807 Pine Breeze Dr") == "3807-pine-breeze-dr"
+
+
+def test_at_most_four_photos_and_the_request_carries_them_as_base64_jpegs(uw, tmp_path):
+    folder = tmp_path / "attachments" / "100-example-st"
+    for i in range(6):
+        make_image(folder / f"{i}_p.jpg", size=(800, 600))
+    be = uw.LiveBackend(fetcher=object())
+    assert len(be.photos(item())) == uw.PHOTO_MAX
+    be.fx = None
+    fx = fixture(uw, photos=4)
+    prep = uw.prepare(item(), fx, TODAY)
+    imgs = [b for b in prep.request["messages"][0]["content"] if b["type"] == "image"]
+    assert len(imgs) == 4 and all(b["source"]["type"] == "base64" and b["source"]["media_type"] == "image/jpeg" for b in imgs)
+    assert prep.context["photos"] == 4 and prep.facts["photos_attached"] == 4
+
+
+def test_the_script_reads_photos_from_one_place_only_and_has_no_google_api_code(uw):
+    src = (ROOT / "scripts" / "mi_auto_underwrite.py").read_text(encoding="utf-8")
+    assert src.count('"data" / "attachments"') == 1
+    assert "maps.googleapis.com" not in src and "GOOGLE_MAPS_API_KEY" not in src and "geocod" not in src.lower()
+    assert "streetview" not in src.replace("streetview_url", "").replace("STREETVIEW_URL", "").lower()      # the only Google thing is the link builder
+    assert src.count("https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=") == 1
+    assert "requests.get" not in src and "urlopen(" in src and src.count("urlopen(") == 1                    # the one HTTPS call out is the Anthropic batch API
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------
+# the queue write and the automatic hold of kills
 # ---------------------------------------------------------------------------------------------------------------------------------
 def test_write_goes_through_the_queue_lock_and_never_touches_protected_fields(uw, monkeypatch):
-    held_item = item("T1", attorney_cleared=True, hand_only="operator hand-handled", to="agent@example.com")
-    write_queue(uw, [held_item, item("T2")], hold=["T2"], other_key={"keep": 1})
+    write_queue(uw, [item("T1", attorney_cleared=True, hand_only="operator hand-handled"), item("T2")], hold=["T2"], other_key={"keep": 1})
     before = read_queue(uw)
     na = uw.na_for_tests
     names = []
     real = na.file_lock
-    import contextlib
 
     @contextlib.contextmanager
     def spy(name, timeout=20.0):
@@ -551,17 +520,17 @@ def test_write_goes_through_the_queue_lock_and_never_touches_protected_fields(uw
         with real(name, timeout):
             yield
     monkeypatch.setattr(na, "file_lock", spy)
-    it = item("T1", ask=60000)
+    it = item("T1", ask=100000)
     oc = uw.finalize(it, uw.prepare(it, fixture(uw), TODAY), vision(), TODAY)
     counts = uw.write_outcomes([oc])
     after = read_queue(uw)
-    assert names == ["queue"] and counts["written"] == 1
+    assert names == ["queue"] and counts["written"] == 1 and counts["ids"] == ["T1"]
     a1, b1 = after["items"][0], before["items"][0]
     for k in ("id", "state", "attorney_cleared", "hand_only", "to", "status", "subject", "body"):
         assert a1[k] == b1[k]
-    assert a1["arv"] == 121000 and a1["uw_source"] == "mi_auto_underwrite"
-    assert after["items"][1] == before["items"][1]                                              # the other item is untouched
-    assert after["hold"] == ["T2"] and after["other_key"] == {"keep": 1}                       # the hold list and unknown keys survive
+    assert a1["arv"] == 121000 and a1["uw_source"] == "mi_auto_underwrite" and a1["streetview_url"].startswith("https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=")
+    assert after["items"][1] == before["items"][1]
+    assert after["hold"] == ["T2"] and after["other_key"] == {"keep": 1}
     assert "held" not in a1
 
 
@@ -579,7 +548,7 @@ def test_failures_leave_the_item_untouched_and_operator_numbers_are_kept(uw):
                                 uw.Outcome("T2", "underwritten", {"arv": 1, "uw_source": uw.SOURCE}),
                                 uw.Outcome("T9", "underwritten", {"arv": 1})])
     q = read_queue(uw)
-    assert counts == {"written": 0, "untouched": 1, "missing": 1, "operator_kept": 1}
+    assert (counts["written"], counts["untouched"], counts["missing"], counts["operator_kept"]) == (0, 1, 1, 1)
     assert q["items"][0] == item("T1") and q["items"][1]["arv"] == 250000 and "uw_source" not in q["items"][1]
     uw.write_outcomes([uw.Outcome("T2", "underwritten", {"arv": 1, "uw_source": uw.SOURCE})], overwrite_operator=True)
     assert read_queue(uw)["items"][1]["arv"] == 1
@@ -588,9 +557,58 @@ def test_failures_leave_the_item_untouched_and_operator_numbers_are_kept(uw):
 def test_queue_is_written_atomically_under_the_real_lock(uw):
     write_queue(uw, [item("T1")])
     with uw.na_for_tests.file_lock("queue"):
-        # re-entrant in one thread: a write inside the lock still works
         assert uw.write_outcomes([uw.Outcome("T1", "needs_comps", {"needs_review": True, "record_state": "needs_comps"})])["written"] == 1
     assert not list(uw.na_for_tests.DROPS.glob("*.tmp"))
+
+
+def kill(uw, iid, state):
+    return uw.Outcome(iid, state, {"record_state": state, "needs_review": True, "arv_verified": False, "uw_source": uw.SOURCE, "uw_date": "2026-11-28", "uw_notes": "x"})
+
+
+def test_kills_are_held_automatically_and_nothing_else_is(uw, monkeypatch):
+    write_queue(uw, [item("T1"), item("T2"), item("T3"), item("T4")], hold=["A-1"])
+    names = []
+    real = uw.na_for_tests.file_lock
+
+    @contextlib.contextmanager
+    def spy(name, timeout=20.0):
+        names.append(name)
+        with real(name, timeout):
+            yield
+    monkeypatch.setattr(uw.na_for_tests, "file_lock", spy)
+    ok = uw.Outcome("T3", "underwritten", {"record_state": "underwritten", "arv": 1, "uw_source": uw.SOURCE})
+    nc = uw.Outcome("T4", "needs_comps", {"record_state": "needs_comps", "needs_review": True, "uw_source": uw.SOURCE})
+    outcomes = [kill(uw, "T1", "demo_kill"), kill(uw, "T2", "dead_retail"), ok, nc]
+    counts = uw.write_outcomes(outcomes)
+    holds = uw.apply_kill_holds(counts["ids"], outcomes)
+    assert holds == {"kills": 2, "newly_held": 2, "already_held": 0}
+    q = read_queue(uw)
+    assert q["hold"] == ["A-1", "T1", "T2"]                                    # the operator's hold survives; only the two kills were added
+    assert all("held" not in i for i in q["items"])
+    assert "queue" in names
+    # a second run holds nothing new and counts the kills as already held
+    again = uw.apply_kill_holds(["T1", "T2"], outcomes)
+    assert again == {"kills": 2, "newly_held": 0, "already_held": 2}
+    assert read_queue(uw)["hold"] == ["A-1", "T1", "T2"]
+
+
+def test_a_kill_that_was_not_written_is_not_held(uw):
+    write_queue(uw, [item("T1", arv=250000), item("T2")])
+    outcomes = [kill(uw, "T1", "demo_kill"), kill(uw, "T2", "dead_retail"), uw.Outcome("T3", "demo_kill", {"record_state": "demo_kill"}, touch=False)]
+    counts = uw.write_outcomes(outcomes)                                       # T1 has an operator ARV (kept), T3 is untouched
+    holds = uw.apply_kill_holds(counts["ids"], outcomes)
+    assert counts["ids"] == ["T2"] and holds["kills"] == 1 and read_queue(uw)["hold"] == ["A-1", "T2"]
+    assert uw.apply_kill_holds(["T2"], outcomes, dry=True) == {"kills": 1, "newly_held": 0, "already_held": 0}
+
+
+def test_the_held_item_is_not_sendable_through_the_senders_own_loader(uw):
+    na = uw.na_for_tests
+    write_queue(uw, [item("T1"), item("T2")])
+    outcomes = [kill(uw, "T1", "demo_kill")]
+    counts = uw.write_outcomes(outcomes)
+    uw.apply_kill_holds(counts["ids"], outcomes)
+    held = {str(i["id"]): bool(i.get("held")) for i in na.load_queue(queue_path=na.QUEUE_PATH, doc_path=na.DROPS / "none.md")}
+    assert held.get("T1") is True and held.get("T2") in (False, None)
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------
@@ -618,48 +636,56 @@ def test_select_items_filters_only_and_limit(uw):
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------
-# CLI: dry run is silent, live goes through the ledger, keys never printed
+# CLI: dry run is silent, nothing ever goes to Google, keys never printed
 # ---------------------------------------------------------------------------------------------------------------------------------
 def args(**over):
-    base = dict(dry_run=False, live=False, batch=False, wait=0.0, limit=None, only=None, force=False, overwrite_operator=False, offline_fixture=None, purge_images=False, all=False)
+    base = dict(dry_run=False, live=False, batch=False, wait=0.0, limit=None, only=None, force=False, overwrite_operator=False, offline_fixture=None)
     base.update(over)
     return argparse.Namespace(**base)
 
 
-def block_network(monkeypatch):
-    def boom(*a, **k):
-        raise AssertionError("network used during a dry run")
-    monkeypatch.setattr(socket.socket, "connect", boom)
-    monkeypatch.setattr(socket, "getaddrinfo", boom)
-    monkeypatch.setattr(socket, "create_connection", boom)
+class NetSpy:
+    """Records every host any socket, urllib or requests call tries to reach, and refuses them all."""
+
+    def __init__(self, monkeypatch):
+        self.hosts = []
+        spy = self
+
+        def refuse(*a, **k):
+            spy.hosts.append(str(a[0] if a else ""))
+            raise AssertionError("network used")
+        monkeypatch.setattr(socket.socket, "connect", refuse)
+        monkeypatch.setattr(socket, "getaddrinfo", lambda host, *a, **k: (spy.hosts.append(str(host)), (_ for _ in ()).throw(AssertionError("dns")))[1])
+        monkeypatch.setattr(socket, "create_connection", refuse)
 
 
 def test_dry_run_makes_no_network_call_and_writes_nothing(uw, monkeypatch, capsys):
     write_queue(uw, [item("T1"), item("T2", city="Warren"), item("T3", arv=1000)])
     before = uw.na_for_tests.QUEUE_PATH.read_bytes()
-    block_network(monkeypatch)
+    spy = NetSpy(monkeypatch)
     assert uw.main([]) == 0
     out = capsys.readouterr().out
-    assert "Michigan items in the queue: 3 (2 in Detroit city)" in out and "geocodes needed: 1" in out and "dry run: no network" in out
-    assert uw.na_for_tests.QUEUE_PATH.read_bytes() == before and not uw.GEOCODE_PATH.exists()
+    assert "Michigan items in the queue: 3 (2 in Detroit city)" in out and "model calls at most: 1" in out and "Google Maps Platform: no request is ever made" in out
+    assert uw.na_for_tests.QUEUE_PATH.read_bytes() == before and spy.hosts == []
+    assert not uw.CACHE_DIR.exists()
 
 
 def test_dry_run_with_a_fixture_runs_the_whole_pipeline_offline(uw, monkeypatch, capsys, tmp_path):
-    write_queue(uw, [item("T1", ask=60000)])
+    write_queue(uw, [item("T1", ask=100000)])
     fx = tmp_path / "fx.json"
-    fx.write_text(json.dumps({"items": {"T1": {"geocode": [42.35, -83.1], "subject": SUBJ, "comps": three_comps(), "images": {"status": "OK", "date": "2026-05"}, "vision": vision()}}}))
+    fx.write_text(json.dumps({"items": {"T1": {"subject": SUBJ, "comps": three_comps(), "photos": 1, "vision": vision(rehab_tier="light", confidence="high")}}}))
     before = uw.na_for_tests.QUEUE_PATH.read_bytes()
-    block_network(monkeypatch)
+    spy = NetSpy(monkeypatch)
     assert uw.main(["--dry-run", "--offline-fixture", str(fx)]) == 0
     out = capsys.readouterr().out
-    assert "underwritten" in out and "ARV 121000" in out and "buyer_max 46000" in out and "nothing written" in out
-    assert uw.na_for_tests.QUEUE_PATH.read_bytes() == before
+    assert "underwritten" in out and "ARV 121000" in out and "buyer_max 68000" in out and "nothing written" in out
+    assert uw.na_for_tests.QUEUE_PATH.read_bytes() == before and spy.hosts == []
 
 
-def test_live_run_refuses_without_keys_and_names_neither_key_value(uw, capsys):
+def test_live_run_refuses_without_the_anthropic_key(uw, capsys):
     write_queue(uw, [item("T1")])
     assert uw.main(["--live"]) == 2
-    assert "GOOGLE_MAPS_API_KEY is not set" in capsys.readouterr().out
+    assert "ANTHROPIC_API_KEY is not set" in capsys.readouterr().out
 
 
 def fake_anthropic(replies):
@@ -667,7 +693,7 @@ def fake_anthropic(replies):
     seen = []
 
     def transport(url, headers, body, timeout):
-        seen.append(json.loads(body))
+        seen.append({"url": url, "body": json.loads(body)})
         r = replies.pop(0) if len(replies) > 1 else replies[0]
         msg = {"type": "message", "model": "claude-sonnet-5-5", "stop_reason": "end_turn", "content": [{"type": "text", "text": r if isinstance(r, str) else json.dumps(r)}],
                "usage": {"input_tokens": 2400, "output_tokens": 600, "cache_read_input_tokens": 1300}}
@@ -676,32 +702,47 @@ def fake_anthropic(replies):
     return transport
 
 
-def test_standard_live_run_end_to_end_with_fakes_and_keys_never_printed(uw, monkeypatch, capsys):
+def test_standard_live_run_end_to_end_never_touches_google_or_creates_google_files(uw, monkeypatch, capsys):
     write_queue(uw, [item("T1", ask=100000), item("T2", city="Warren")])
-    monkeypatch.setenv("GOOGLE_MAPS_API_KEY", FAKE_GOOGLE)
     monkeypatch.setenv("ANTHROPIC_API_KEY", FAKE_ANTHROPIC)
-    tr = fake_anthropic([vision(rehab_tier="light")])
+    tr = fake_anthropic([vision(rehab_tier="light", confidence="high")])
     monkeypatch.setattr(uw, "TRANSPORT", tr)
-    rc = uw.run(args(live=True), backend=fixture(uw))
+    spy = NetSpy(monkeypatch)
+    rc = uw.run(args(live=True), backend=fixture(uw, photos=1))
     out = capsys.readouterr()
-    assert rc == 0
-    assert FAKE_GOOGLE not in out.out + out.err and FAKE_ANTHROPIC not in out.out + out.err
+    assert rc == 0 and spy.hosts == []
+    assert FAKE_ANTHROPIC not in out.out + out.err
     q = read_queue(uw)
     t1, t2 = q["items"]
-    assert t1["arv"] == 121000 and t1["arv_verified"] is True and t1["record_state"] == "underwritten"
-    assert t2["record_state"] == "needs_comps" and t2["arv_verified"] is False and "arv" not in t2
-    assert len(tr.seen) == 1                                                                   # one model call: the suburb needed none
-    body = tr.seen[0]
+    assert t1["arv"] == 121000 and t1["arv_verified"] is True and t1["record_state"] == "underwritten" and t1["streetview_url"].startswith("https://www.google.com/maps/@?api=1")
+    assert t2["record_state"] == "needs_comps" and t2["arv_verified"] is False and "arv" not in t2 and "streetview_url" not in t2
+    assert len(tr.seen) == 1 and tr.seen[0]["url"] == "https://api.anthropic.com/v1/messages"
+    body = tr.seen[0]["body"]
     assert body["model"] == "claude-sonnet-5-5" and body["output_config"]["effort"] == "medium" and body["output_config"]["format"]["type"] == "json_schema"
     assert body["system"][0]["cache_control"]["ttl"] == "1h"
-    assert sum(1 for b in body["messages"][0]["content"] if b["type"] == "image") == 2
-    assert FAKE_GOOGLE not in json.dumps(q) and FAKE_ANTHROPIC not in json.dumps(q)
-    ledger = json.loads(Path(__import__("os").environ["AI_LEDGER_PATH"]).read_text())
+    assert json.dumps(body).count("maps.googleapis") == 0 and "google" not in json.dumps(body).lower()
+    assert FAKE_ANTHROPIC not in json.dumps(q)
+    ledger = json.loads(Path(os.environ["AI_LEDGER_PATH"]).read_text())
     assert ledger["events"] and ledger["events"][0]["group"] == "underwrite"
+    cache = uw.CACHE_DIR
+    leftovers = sorted(p.name for p in cache.rglob("*")) if cache.exists() else []
+    assert not any("geocode" in n or "streetview" in n or n.endswith((".jpg", ".png")) for n in leftovers)
+    assert not (ROOT / "data" / "cache" / "geocode.json").exists() and not (ROOT / "data" / "cache" / "streetview").exists()
+
+
+def test_a_live_run_holds_its_kills(uw, monkeypatch, capsys):
+    write_queue(uw, [item("T1")], hold=["A-1"])
+    monkeypatch.setenv("ANTHROPIC_API_KEY", FAKE_ANTHROPIC)
+    be = fixture(uw, demolition="emergency")
+    assert uw.run(args(live=True), backend=be) == 0
+    out = capsys.readouterr().out
+    q = read_queue(uw)
+    assert q["items"][0]["record_state"] == "demo_kill" and q["hold"] == ["A-1", "T1"]
+    assert "1 kills (1 newly held, 0 already held)" in out
 
 
 def test_invalid_model_json_leaves_the_queue_untouched_and_is_not_retried_today(uw, monkeypatch, capsys):
-    write_queue(uw, [item("T1", ask=60000)])
+    write_queue(uw, [item("T1", ask=100000)])
     before = uw.na_for_tests.QUEUE_PATH.read_bytes()
     monkeypatch.setenv("ANTHROPIC_API_KEY", FAKE_ANTHROPIC)
     monkeypatch.setattr(uw, "TRANSPORT", fake_anthropic([vision(rehab_tier="rebuild")]))
@@ -714,8 +755,8 @@ def test_invalid_model_json_leaves_the_queue_untouched_and_is_not_retried_today(
     assert todo == [] and skipped == {"tried_today": 1}
 
 
-def test_a_model_refusal_or_api_failure_leaves_the_queue_untouched(uw, monkeypatch, capsys):
-    write_queue(uw, [item("T1", ask=60000)])
+def test_a_model_refusal_leaves_the_queue_untouched(uw, monkeypatch):
+    write_queue(uw, [item("T1", ask=100000)])
     before = uw.na_for_tests.QUEUE_PATH.read_bytes()
     monkeypatch.setenv("ANTHROPIC_API_KEY", FAKE_ANTHROPIC)
 
@@ -727,7 +768,7 @@ def test_a_model_refusal_or_api_failure_leaves_the_queue_untouched(uw, monkeypat
 
 
 def test_live_run_stops_when_the_ledger_has_no_room(uw, monkeypatch, capsys):
-    write_queue(uw, [item("T1", ask=60000)])
+    write_queue(uw, [item("T1", ask=100000)])
     monkeypatch.setenv("ANTHROPIC_API_KEY", FAKE_ANTHROPIC)
     ac = uw.ac
     rid = ac.reserve(ac.SONNET, "x", "y", 4.49)
@@ -760,22 +801,30 @@ class FakeBatchApi:
         return 200, json.dumps({"id": "msgbatch_test", "processing_status": "ended"}).encode()
 
 
-def test_batch_submit_ingest_books_real_batch_cost_and_writes_the_queue(uw, monkeypatch, capsys):
-    write_queue(uw, [item("T1", ask=60000)])
+def test_batch_submit_ingest_books_real_batch_cost_writes_the_queue_and_holds_kills(uw, monkeypatch, capsys):
+    kill_item = item("T9", street="9 Kill St", desc="Fully renovated and move-in ready.")
+    write_queue(uw, [item("T1", ask=100000), kill_item])
     monkeypatch.setenv("ANTHROPIC_API_KEY", FAKE_ANTHROPIC)
     api = FakeBatchApi([vision()])
     monkeypatch.setattr(uw, "BATCH_SENDER", api)
-    rc = uw.run(args(batch=True, wait=0.0), backend=fixture(uw))
-    assert rc == 0
+    be = uw.FixtureBackend({"items": {"T1": {"subject": SUBJ, "comps": three_comps(), "photos": 0, "vision": vision()},
+                                      "T9": {"subject": {**SUBJ, "parcel_id": "P-9"}, "comps": three_comps()}}})
+    spy = NetSpy(monkeypatch)
+    rc = uw.run(args(live=True, batch=True, wait=0.0), backend=be)
+    assert rc == 0 and spy.hosts == []
+    assert len(api.created["requests"]) == 1                                    # the retail kill needed no model call
     sub = api.created["requests"][0]["params"]
     assert sub["model"] == "claude-sonnet-5-5" and "fallbacks" not in sub and sub["output_config"]["effort"] == "medium"
     assert sub["system"][0]["cache_control"]["ttl"] == "1h"
-    assert read_queue(uw)["items"][0]["arv"] == 121000
+    q = read_queue(uw)
+    assert q["items"][0]["arv"] == 121000 and q["items"][1]["record_state"] == "dead_retail" and q["hold"] == ["A-1", "T9"]
     assert not uw.BATCH_STATE_PATH.exists()
-    ledger = json.loads(Path(__import__("os").environ["AI_LEDGER_PATH"]).read_text())
+    ledger = json.loads(Path(os.environ["AI_LEDGER_PATH"]).read_text())
     total = round(sum(e["cost"] for e in ledger["events"]), 6)
     assert total == pytest.approx(uw.batch_cost({"input_tokens": 2400, "output_tokens": 600}), abs=1e-6) and 0 < total < 0.02
     assert ledger["open"] == {}
+    out = capsys.readouterr().out
+    assert "msgbatch_test" in out and "1 kills (1 newly held" in out
 
 
 def test_batch_that_cannot_be_created_releases_its_reservation(uw, monkeypatch):
@@ -783,53 +832,26 @@ def test_batch_that_cannot_be_created_releases_its_reservation(uw, monkeypatch):
     prep = uw.prepare(item(), fixture(uw), TODAY)
     with pytest.raises(uw.UwError):
         uw.submit_batch([prep], sender=lambda *a: (400, b"{}"))
-    ledger = json.loads(Path(__import__("os").environ["AI_LEDGER_PATH"]).read_text())
+    ledger = json.loads(Path(os.environ["AI_LEDGER_PATH"]).read_text())
     assert round(sum(e["cost"] for e in ledger["events"]), 6) == 0
     assert not uw.BATCH_STATE_PATH.exists()
 
 
-def test_batch_failure_rows_become_untouched_items(uw, monkeypatch):
-    write_queue(uw, [item("T1", ask=60000)])
+def test_batch_failure_rows_become_untouched_items_with_a_code(uw, monkeypatch):
+    write_queue(uw, [item("T1", ask=100000)])
     monkeypatch.setenv("ANTHROPIC_API_KEY", FAKE_ANTHROPIC)
-    prep = uw.prepare(item(ask=60000), fixture(uw), TODAY)
+    prep = uw.prepare(item(ask=100000), fixture(uw), TODAY)
     state = uw.submit_batch([prep], sender=FakeBatchApi([vision()]))
 
     def sender(method, url, headers, body, timeout):
-        row = {"custom_id": "uw-0000", "result": {"type": "errored", "error": {"type": "x"}}}
+        row = {"custom_id": "uw-0000", "result": {"type": "errored", "error": {"type": "error", "error": {"type": "invalid_request_error"}}}}
         return 200, json.dumps(row).encode()
     res = uw.collect_batch(state, {"results_url": "https://example.invalid/r"}, sender=sender)
-    assert res == {"T1": (None, "batch_errored")}
+    assert res == {"T1": (None, "batch_errored_invalid_request_error")}
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------
-# estimate, plan, source hygiene
-# ---------------------------------------------------------------------------------------------------------------------------------
-def test_estimate_for_94_parcels_is_about_a_dollar_standard_and_half_that_in_batch(uw):
-    e = uw.estimate(94)
-    assert 0.9 <= e["standard"] <= 1.3 and 0.4 <= e["batch"] <= 0.75 and e["batch"] < e["standard"]
-    assert uw.estimate(0) == {"standard": 0.0, "batch": 0.0, "per_parcel_standard": 0.0}
-
-
-def test_plan_counts(uw, tmp_path):
-    items = [item("A"), item("B", comps=[{}]), item("C", city="Lansing"), item("D", arv=5), item("E", state="NJ")]
-    geo = uw.GeoCache(tmp_path / "g.json", today=lambda: TODAY)
-    geo.put("100 Example St, Detroit, MI 48201", {"lat": 1.0, "lng": 2.0})
-    todo, skipped = uw.select_items(items, TODAY, only=None, limit=None, force=False, overwrite_operator=False, attempts={})
-    p = uw.plan(items, todo, skipped, geo)
-    assert p["mi_items"] == 4 and p["already_have_comps"] == 1 and p["operator_arv"] == 1 and p["to_process"] == 3 and p["vision_calls_max"] == 2
-    assert p["geocodes_needed"] == 0 and p["outside_detroit_flagged"] == 1
-
-
-def test_the_script_has_one_queue_writer_and_no_release_or_send_path():
-    src = (ROOT / "scripts" / "mi_auto_underwrite.py").read_text(encoding="utf-8")
-    assert src.count("atomic_write_json(na.QUEUE_PATH") == 1 and src.count('file_lock("queue")') == 1
-    for banned in ("smtplib", "send_item", "cmd_hold", "op_release", "release("):
-        assert banned not in src
-    assert "data/cache/" in (ROOT / ".gitignore").read_text().splitlines()
-
-
-# ---------------------------------------------------------------------------------------------------------------------------------
-# the live open-data backend against a fake feature server (request shapes; field names were checked live on 2026-11-28)
+# the live open-data backend against a fake feature server (field names and request shapes were checked live on 2026-11-28)
 # ---------------------------------------------------------------------------------------------------------------------------------
 class FakeFx:
     def __init__(self, by_layer):
@@ -843,26 +865,38 @@ class FakeFx:
         return {"features": [{"attributes": {k: v for k, v in r.items() if not k.startswith("_")}, "centroid": {"x": r.get("_lng"), "y": r.get("_lat")}} for r in rows]}
 
 
-def live(uw, tmp_path, by_layer):
-    be, _ = backend_with(uw, FakeSender([geo_ok()]), tmp_path)
-    be.fx = FakeFx(by_layer)
+def live(by_layer, uw):
+    be = uw.LiveBackend(fetcher=FakeFx(by_layer), blight=True)
     return be
 
 
-def test_subject_lookup_matches_the_street_number_and_widens_to_forty_metres(uw, tmp_path):
-    other = {**SUBJ, "parcel_id": "P-2", "street_number": 102, "address": "102 EXAMPLE"}
-    near = {**SUBJ, "street_number": 100}                                                 # the Assessor returns the number as an integer
-    be = live(uw, tmp_path, {"parcels": lambda p: [] if "distance" not in p else [other, near]})
-    got = be.subject(42.35, -83.10, item())
+def test_subject_lookup_is_by_street_number_and_name_and_prefers_the_listing_zip(uw):
+    wrong_zip = {**SUBJ, "parcel_id": "P-2", "zip_code": "48206"}
+    right = {**SUBJ, "zip_code": "48201"}
+    be = live({"parcels": [wrong_zip, right]}, uw)
+    got = be.subject(item())
     assert got["parcel_id"] == "P-1" and got["_lat"] == 42.35
-    assert [c[1].get("distance") for c in be.fx.calls] == [None, 40]
-    assert be.fx.calls[0][1]["geometry"] == "-83.1,42.35" and be.fx.calls[0][1]["returnCentroid"] == "true" and be.fx.calls[0][1]["inSR"] == "4326"
-    only_other = live(uw, tmp_path / "b", {"parcels": [other]})
-    assert only_other.subject(42.35, -83.10, item()) is None                              # the point landed on the neighbour: refused, never guessed
+    layer, p = be.fx.calls[0]
+    assert layer == "parcels" and p["where"] == "street_number=100 AND street_name LIKE 'EXAMPLE%'" and p["returnCentroid"] == "true" and p["outSR"] == "4326"
+    assert "geometry" not in p                                                  # no coordinates are needed (or asked of anyone) to find the parcel
+    other = {**SUBJ, "street_number": 102}
+    assert live({"parcels": [other]}, uw).subject(item()) is None               # a different house number is never guessed
+    assert live({"parcels": []}, uw).subject(item()) is None
 
 
-def test_comp_query_asks_for_class_401_priced_recent_sales_within_the_radius(uw, tmp_path):
-    be = live(uw, tmp_path, {"parcels": [comp("C1", 100000)]})
+def test_subject_lookup_handles_ranges_directions_and_injection(uw):
+    be = live({"parcels": [{**SUBJ, "street_number": 4357, "street_name": "PHILADELPHIA"}]}, uw)
+    assert be.subject(item(street="4357 W Philadelphia St")) is not None and "street_number=4357 AND street_name LIKE 'PHILADELPHIA%'" in be.fx.calls[0][1]["where"]
+    be2 = live({"parcels": []}, uw)
+    be2.subject(item(street="16845-7 Dolphin St"))
+    assert "street_number=16845 AND" in be2.fx.calls[0][1]["where"]
+    be3 = live({"parcels": []}, uw)
+    be3.subject(item(street="1 O'Brien'; DROP TABLE x --"))
+    assert "'" not in be3.fx.calls[0][1]["where"].split("LIKE")[1].replace("%'", "").replace("'", "", 1)
+
+
+def test_comp_query_asks_for_class_401_priced_recent_sales_within_the_radius(uw):
+    be = live({"parcels": [comp("C1", 100000)]}, uw)
     rows = be.comps({"lat": 42.35, "lng": -83.1}, date(2025, 6, 1))
     p = be.fx.calls[0][1]
     assert len(rows) == 1 and rows[0]["_lat"] == pytest.approx(42.352)
@@ -870,17 +904,75 @@ def test_comp_query_asks_for_class_401_priced_recent_sales_within_the_radius(uw,
     assert p["distance"] == 1300 and p["units"] == "esriSRUnit_Meter" and p["returnCentroid"] == "true"
 
 
-def test_blight_and_demolition_lookups(uw, tmp_path):
-    be = live(uw, tmp_path, {"tickets": [{"amt_balance_due": 100.5}, {"amt_balance_due": 50}], "pipeline": [{"is_emergency_demolition": "No", "demolition_contract_group": "Residential 5"},
-                                                                                                         {"is_emergency_demolition": "Yes", "demolition_contract_group": "Emergency 9.1.2026"}]})
+def test_blight_and_demolition_lookups_read_the_small_layers_once(uw):
+    layers = {"tickets": [{"amt_balance_due": 100.5}, {"amt_balance_due": 50}],
+              "pipeline": [{"parcel_id": "P-1", "is_emergency_demolition": "No", "demolition_contract_group": "Residential 5"},
+                           {"parcel_id": "P-1", "is_emergency_demolition": "Yes", "demolition_contract_group": "Emergency 9.1.2026"},
+                           {"parcel_id": "P-7", "is_emergency_demolition": "No", "demolition_contract_group": "Residential 5"}],
+              "contracted": [{"parcel_id": "P-8"}], "completed": lambda p: [{"parcel_id": "P-9"}] if "'P-9'" in p["where"] else []}
+    be = live(layers, uw)
     assert be.blight("P-1") == {"unpaid_tickets": 2, "unpaid_balance": 150.5}
     assert be.demolition("P-1") == "emergency"
-    assert live(uw, tmp_path / "c", {"pipeline": [{"is_emergency_demolition": "No", "demolition_contract_group": "Residential 5"}]}).demolition("P-1") == "pipeline_open"
-    assert live(uw, tmp_path / "d", {"completed": [{"parcel_id": "P-1"}]}).demolition("P-1") == "completed"
-    assert live(uw, tmp_path / "e", {"contracted": [{"parcel_id": "P-1"}]}).demolition("P-1") == "contracted"
-    assert live(uw, tmp_path / "f", {}).demolition("P-1") is None
+    assert be.demolition("P-7") == "pipeline_open" and be.demolition("P-8") == "contracted" and be.demolition("P-9") == "completed" and be.demolition("P-0") is None
+    assert [c[0] for c in be.fx.calls].count("pipeline") == 1 and [c[0] for c in be.fx.calls].count("contracted") == 1       # read once, not per parcel
 
 
-def test_a_boundary_lowball_ratio(uw):
-    assert uw.ladder(205000, 25000, 230000)["lowball_guard"] is True       # opening 103,000 is 44.8% of the ask
-    assert uw.ladder(205000, 25000, 200000)["lowball_guard"] is False      # 51.5%
+def test_the_slow_ticket_layer_is_off_unless_asked_for(uw):
+    be = uw.LiveBackend(fetcher=FakeFx({"tickets": [{"amt_balance_due": 5}]}))
+    assert be.blight("P-1") == {"unpaid_tickets": None, "unpaid_balance": None} and be.fx.calls == []
+
+
+def test_a_failing_ticket_layer_is_skipped_for_the_rest_of_the_run_not_the_parcel(uw):
+    class Flaky(FakeFx):
+        def _post(self, layer, params):
+            if layer == "tickets":
+                self.calls.append((layer, params))
+                raise TimeoutError("read timed out")
+            return super()._post(layer, params)
+    be = uw.LiveBackend(fetcher=Flaky({"parcels": [SUBJ]}), blight=True)
+    assert be.blight("P-1") == {"unpaid_tickets": None, "unpaid_balance": None}
+    assert be.blight("P-2") == {"unpaid_tickets": None, "unpaid_balance": None}
+    assert [c[0] for c in be.fx.calls].count("tickets") == 1                    # one try, then the layer is left alone
+    prep = uw.prepare(item(), uw.FixtureBackend({"items": {"T1": {"subject": SUBJ, "comps": three_comps(), "blight": {"unpaid_tickets": None, "unpaid_balance": None}, "vision": vision()}}}), TODAY)
+    assert prep.request is not None and prep.facts["unpaid_blight_tickets"] is None
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------
+# estimate, plan, source hygiene
+# ---------------------------------------------------------------------------------------------------------------------------------
+def test_estimate_is_cents_per_parcel_and_batch_is_about_half(uw):
+    e = uw.estimate(132)
+    assert 0.007 <= e["per_parcel_standard"] <= 0.02 and e["batch"] < e["standard"] and 0.4 * e["standard"] <= e["batch"] <= 0.6 * e["standard"]
+    assert uw.estimate(0) == {"standard": 0.0, "batch": 0.0, "per_parcel_standard": 0.0}
+    assert uw.estimate(10, photos_per_call=2)["standard"] > uw.estimate(10)["standard"]
+
+
+def test_plan_counts(uw, tmp_path):
+    make_image(tmp_path / "attachments" / "100-example-st" / "1_a.jpg", size=(600, 400))
+    items = [item("A"), item("B", comps=[{}], street="2 Beta St"), item("C", city="Lansing"), item("D", arv=5), item("E", state="NJ")]
+    todo, skipped = uw.select_items(items, TODAY, only=None, limit=None, force=False, overwrite_operator=False, attempts={})
+    p = uw.plan(items, todo, skipped)
+    assert p["mi_items"] == 4 and p["already_have_comps"] == 1 and p["operator_arv"] == 1 and p["to_process"] == 3 and p["model_calls_max"] == 2
+    assert p["outside_detroit_flagged"] == 1 and p["with_agent_photos"] == 1 and p["with_listing_text"] == 2
+
+
+def test_the_script_has_one_queue_writer_and_no_send_path():
+    src = (ROOT / "scripts" / "mi_auto_underwrite.py").read_text(encoding="utf-8")
+    assert src.count("atomic_write_json(na.QUEUE_PATH") == 1
+    for banned in ("smtplib", "send_item", "op_release", "release=["):
+        assert banned not in src
+    assert "release=None" in src                                                 # the only hold call is a hold, never a release
+    assert "data/cache/" in (ROOT / ".gitignore").read_text().splitlines()
+
+
+def test_a_full_size_batch_reserves_less_than_the_daily_cap_and_more_than_it_will_cost(uw):
+    long = "Sold as-is, needs work. " * 105                                         # about 2,500 characters of listing text
+    it = item(desc=long)
+    it["audit"]["raw"]["details"] = [{"category": "Building", "text": [f"Detail line number {i}: some value" for i in range(60)]}]
+    prep = uw.prepare(it, fixture(uw), TODAY)
+    one = uw.request_reserve(prep.request, batch=True)
+    assert 132 * one < uw.ac.DAILY_CAP_USD                                         # 132 parcels can be reserved in one batch
+    assert one > uw.batch_cost({"input_tokens": 3500, "output_tokens": 800, "cache_read_input_tokens": 1400})
+    assert uw.request_reserve(prep.request, batch=False) > 2 * one * 0.5
+    with_photos = uw.request_reserve(uw.prepare(it, fixture(uw, photos=4), TODAY).request, batch=True)
+    assert with_photos - one == pytest.approx(4 * uw.IMAGE_RESERVE_TOKENS * uw.BATCH_PRICES["input"] / 1e6, abs=3e-4)

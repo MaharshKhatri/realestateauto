@@ -3799,6 +3799,24 @@ def test_a_daemon_save_never_overwrites_a_dnc_entry_or_a_resume_made_by_the_cli_
     assert len(na.load_state()["sends"]) == 3 and na.load_state()["paused"] is None
 
 
+def test_undnc_takes_a_mistaken_opt_out_off_both_lists_and_the_daemons_older_copy_cannot_put_it_back(na, monkeypatch, capsys):
+    na.main(["--dnc", "carter@example.com"])
+    na.main(["--dnc", "other@example.com"])
+    daemon = na.load_state()                                                                                # the daemon's cycle starts with both entries in memory
+    assert na.main(["--undnc", "Carter@Example.com"]) == 0                                                   # the operator, meanwhile
+    assert "carter@example.com" not in na.load_dnc() and "carter@example.com" not in na.load_state()["do_not_contact"]
+    daemon.setdefault("sends", [])
+    na.save_state(daemon)                                                                                   # its end-of-cycle save merges the older copy
+    final = na.load_state()
+    assert "carter@example.com" not in final["do_not_contact"] and "other@example.com" in final["do_not_contact"]
+    assert "carter@example.com" not in na.load_dnc() and "other@example.com" in na.load_dnc()
+    assert final.get("dnc_removed") == []                                                                    # the marker is spent: a later real opt-out sticks
+    assert na.main(["--dnc", "carter@example.com"]) == 0
+    na.save_state(daemon)
+    assert "carter@example.com" in na.load_state()["do_not_contact"] and "carter@example.com" in na.load_dnc()
+    assert na.main(["--undnc", "never@listed.example.com"]) == 0 and "was not on" in capsys.readouterr().out
+
+
 def test_the_thread_status_ledger_is_locked_too(na, monkeypatch):
     import threading
     monkeypatch.setattr(na, "THREAD_STATUS_PATH", na.DROPS / "thread_status.json")

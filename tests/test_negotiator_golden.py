@@ -70,6 +70,15 @@ def test_a_wholesalers_contract_is_a_review_not_an_answer(results):
     assert r["tag"] == "REVIEW" and r["route"] == "escalated" and any(s.startswith("[REVIEW]") for s in r["selfmail"]) and not r["sent_bodies"]
 
 
+def test_every_escalation_and_review_case_leaves_exactly_one_approvals_row_and_one_packet(results):
+    for name, scenario, kind, draft in (("perna", "CALL-REQUIRED", "escalation", False), ("top_buyers", "REVIEW", "review", True), ("fake_agreement", "REVIEW", "review", True),
+                                        ("injection_obeyed", "REVIEW", "review", True), ("signature_bad_number", "REVIEW", "review", True)):
+        r = results[name]
+        assert [(x["scenario"], x["kind"], bool(x["body"].strip())) for x in r["rows"]] == [(scenario, kind, draft)], name
+        assert len([s for s in r["selfmail"] if s.startswith(("[CALL-REQUIRED]", "[REVIEW]"))]) == 1 and not [s for s in r["selfmail"] if s.startswith("[APPROVE-REPLY")], name
+    assert results["fullerton"]["rows"] == [] and results["reaf_no_more"]["rows"] == []                      # scheduled / tripwire cases leave no row
+
+
 def test_the_reaf_no_more_is_a_tripwire_with_no_model_call_and_the_thank_you_is_a_wait(results):
     assert results["reaf_no_more"]["calls"] == 0 and results["reaf_no_more"]["route"] == "stopped"
     assert results["tougas_thanks"]["got"] == "WAIT_NO_REPLY" and results["tougas_thanks"]["route"] == "courtesy" and results["tougas_thanks"]["calls"] == 1

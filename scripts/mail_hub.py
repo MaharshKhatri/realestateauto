@@ -246,7 +246,7 @@ def cmd_approvals(args: argparse.Namespace) -> int:
         shown = items if args.all else [i for i in items if i.get("status") == "pending"]
         print(f"{len(shown)} approval(s){'' if args.all else ' pending'} (mode now: {an.control()['mode']}):\n")
         for i in shown:
-            print(f"#{i['id']:<4} {i['status']:<9} {i['scenario']:<20} {i.get('mode', ''):<7} [{i['mailbox']}] {i.get('state') or '?'} {i.get('street') or i.get('subject')}\n      from {i['from']}   created {i.get('created')}"
+            print(f"#{i['id']:<4} {i['status']:<9} {i['scenario']:<20} {i.get('mode', ''):<7}{' [' + i['kind'] + ']' if i.get('kind') else ''} [{i['mailbox']}] {i.get('state') or '?'} {i.get('street') or i.get('subject')}\n      from {i['from']}   created {i.get('created')}"
                   f"{'   expires ' + i['expires'] if i.get('expires') else ''}\n      why: {'; '.join(i.get('reasons') or [])}")
             if args.all or args.full:
                 print(textwrap.indent("THEIR WORDS: " + (i.get("their") or "")[:500], "      "))
@@ -256,6 +256,10 @@ def cmd_approvals(args: argparse.Namespace) -> int:
         raise SystemExit(f"--approvals {action} needs an id, e.g. --approvals {action} 12")
     item = an.get_approval(ident)
     if action == "reject":
+        if item.get("kind") == "escalation":
+            an.update_approval(ident, status="rejected", decided=na.utc_iso(), note="acknowledged by the operator")
+            print(f"#{ident} ({item['scenario']}) acknowledged; nothing was sent")
+            return 0
         an.update_approval(ident, status="rejected", decided=na.utc_iso())
         print(f"#{ident} rejected; nothing was sent")
         return 0
@@ -284,6 +288,9 @@ def cmd_approvals(args: argparse.Namespace) -> int:
     if action == "send":
         if item.get("status") != "pending":
             raise SystemExit(f"#{ident} is {item.get('status')}, not pending")
+        if item.get("kind") == "escalation" and not item.get("edited"):
+            raise SystemExit(f"#{ident} is an escalation ({item['scenario']}), not a draft: nothing is sent from it. Call or write to them yourself, or write a reply first "
+                             f"(--approvals edit {ident} --body-file F), or acknowledge it (--approvals reject {ident})")
         if not (item.get("body") or "").strip():
             raise SystemExit(f"#{ident} ({item['scenario']}) has no reply drafted; edit it first (--approvals edit {ident} --body-file F) or reject it")
         na_, st, idx, io = _ctx()
