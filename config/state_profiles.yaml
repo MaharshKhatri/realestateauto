@@ -296,6 +296,24 @@ send_gate:
       sources:
         - "https://docs.legis.wisconsin.gov/statutes/statutes/710/13"
         - "https://docs.legis.wisconsin.gov/2023/related/acts/208"
+        - "https://docs.legis.wisconsin.gov/statutes/statutes/452/01 (s. 452.01(2)(b), 'pattern of sales or exchanges', text read 2026-11-28)"
+      principal_deal_limit:
+        statute: "Wis. Stat. 452.01(2)(b)"
+        statute_text_checked: "2026-11-28, docs.legis.wisconsin.gov"
+        statutory_max: 5
+        operating_max: 4
+        window_months: 12
+        statutory_max_long: 10
+        operating_max_long: 8
+        window_months_long: 60
+        warn_at_remaining: 1
+        triggers:
+          - "(a) ONE YEAR: five sales or exchanges in one year is presumptive evidence of a pattern of sales (counted here; hard stop at the operating limit of 4)."
+          - "(b) FIVE YEARS: ten sales or exchanges in five years is presumptive evidence of a pattern (counted here; hard stop at the operating limit of 8)."
+          - "(c) OWNERSHIP IS NO DEFENSE: a person engaged wholly or in part in the business of selling interests in real estate is a broker to the extent a pattern is established, whether or not the person owns the real estate."
+          - "(d) Wis. Stat. 710.13 (written wholesaler notice to the seller, equitable-interest notice to the assignee, rescission rights) applies whatever the count."
+        presumption_note: "Presumptive evidence is rebuttable only by evidence, and staying under these numbers is NOT a safe harbor: a pattern can be found on fewer sales."
+        attorney_questions: "A Wisconsin attorney must confirm what counts as a 'sale or exchange' (an assignment of a contract, a double close, a sale by an LLC), whether the operator's activity already establishes a pattern, and how the Wis. Stat. 710.13 notices interact with a license."
     MS:
       status: inquiry_only
       reviewed: 2026-11-27

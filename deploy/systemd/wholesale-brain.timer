@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the wholesale autonomous brain every 15 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=15min
+AccuracySec=30s
+Unit=wholesale-brain.service
+
+[Install]
+WantedBy=timers.target

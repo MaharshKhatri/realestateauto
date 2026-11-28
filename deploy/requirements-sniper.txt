@@ -1,0 +1,3 @@
+# Only for the daily back-on-market / price-drop sniper (scripts/bom_price_drop_sniper.py --pull), which imports homeharvest lazily.
+# Pulls in pandas and numpy (about 150 MB on disk). Installed by `gcp_e2_micro_setup.sh --with-sniper`; the sender does not need it.
+homeharvest>=0.8

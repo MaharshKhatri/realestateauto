@@ -95,12 +95,13 @@ def _et(now: datetime) -> datetime:
 def control() -> dict[str, Any]:
     raw = _na().read_json(control_path(), {})
     raw = raw if isinstance(raw, dict) else {}
-    return {"enabled": raw.get("enabled", True) is not False, "mode": "live" if raw.get("mode") == "live" else "shadow_approval", "set": raw.get("set")}
+    mode = raw.get("mode") if raw.get("mode") in ("live", "full_autonomous") else "shadow_approval"
+    return {"enabled": raw.get("enabled", True) is not False, "mode": mode, "set": raw.get("set")}
 
 
 def set_mode(mode: str) -> dict[str, Any]:
-    if mode not in ("live", "shadow_approval"):
-        raise ValueError("mode must be live or shadow_approval")
+    if mode not in ("live", "shadow_approval", "full_autonomous"):
+        raise ValueError("mode must be live, shadow_approval or full_autonomous")
     na = _na()
     ctl = {"enabled": True, "mode": mode, "set": na.utc_iso()}
     na.atomic_write_json(control_path(), ctl)
@@ -538,8 +539,18 @@ def load_state() -> dict[str, Any]:
 
 
 def save_state(data: dict[str, Any]) -> None:
+    na = _na()
     data["processed"] = list(dict.fromkeys(data.get("processed") or []))[-3000:]
-    _na().atomic_write_json(state_path(), data)
+    # a reply scheduled by `mail_hub.py --reply --send-at` while this pass was running must survive this pass's save
+    disk = na.read_json(state_path(), {})
+    disk = disk if isinstance(disk, dict) else {}
+    mem_next = int(data.get("scheduled_next") or 1)
+    have = {int(i.get("id", 0)) for i in data.get("scheduled") or []}
+    extra = [i for i in disk.get("scheduled") or [] if int(i.get("id", 0)) >= mem_next and int(i.get("id", 0)) not in have]
+    if extra:
+        data.setdefault("scheduled", []).extend(extra)
+    data["scheduled_next"] = max(mem_next, int(disk.get("scheduled_next") or 1))
+    na.atomic_write_json(state_path(), data)
 
 
 def thread_key(rec: dict[str, Any] | None, inb: Inbound) -> str:
@@ -681,7 +692,8 @@ def reply_subject(subject: str) -> str:
     return f"Re: {s}" if s else "Re:"
 
 
-def check_reply(inb: Inbound, body: str, *, rec: dict[str, Any] | None, io: Any, st: dict[str, Any], now: datetime, auto: bool, state: str | None = None) -> ReplyResult:
+def check_reply(inb: Inbound, body: str, *, rec: dict[str, Any] | None, io: Any, st: dict[str, Any], now: datetime, auto: bool, state: str | None = None,
+                price_ok: bool = False, phone_ok: bool = False) -> ReplyResult:
     """Every send-time gate for one reply. `auto` makes it stricter (price-free, send window, mailbox not paused); a manual reply keeps 8 AM-8 PM ET."""
     na = _na()
     res = ReplyResult(True, to=inb.sender, subject=reply_subject(inb.subject), body=body)
@@ -718,12 +730,18 @@ def check_reply(inb: Inbound, body: str, *, rec: dict[str, Any] | None, io: Any,
     if auto:
         problems = na.hc.lint(body)
     bad.extend(f"copy lint: {p}" for p in problems)
-    if auto and re.search(r"\$\s?\d|\b\d{1,3},\d{3}\b|\b\d{2,3}\s?[kK]\b", body):
+    if auto and not price_ok and re.search(r"\$\s?\d|\b\d{1,3},\d{3}\b|\b\d{2,3}\s?[kK]\b", body):
         bad.append("an automatic reply must be price-free")
+    if auto and not phone_ok and _PHONE.search(body):
+        bad.append("an automatic reply may not contain a phone number")
     if track == "partner":
         bad.extend(f"buyer guard: {p}" for p in na.partner_copy_problems(body, (rec or {}).get("company") or ""))
-    if auto and acct and na.pause_active(st, now, acct.id):
-        bad.append("the mailbox is paused")
+    paused = na.pause_active(st, now, acct.id) if auto and acct else None
+    if paused:
+        if "hard bounce" in str((paused or {}).get("why", "")).lower() and rec is not None:
+            warn.append("the mailbox's bounce brake is on (cold mail); a reply inside a live thread cannot bounce a new address, so it may go")
+        else:
+            bad.append("the mailbox is paused")
     msgs = io.sent_messages(inb.mailbox)
     since = now.astimezone(timezone.utc) - timedelta(hours=24)
     own = set(io.own_addresses())
@@ -773,10 +791,10 @@ def log_reply(inb: Inbound, rec: dict[str, Any] | None, mid: str, subject: str, 
 
 
 def send_reply(inb: Inbound, body: str, *, io: Any, st: dict[str, Any], idx: ThreadIndex, now: datetime, auto: bool = False, dry_run: bool = False,
-               scenario: str = "", state: str | None = None) -> ReplyResult:
+               scenario: str = "", state: str | None = None, price_ok: bool = False, phone_ok: bool = False) -> ReplyResult:
     """Check every gate, then (unless dry-run) send one threaded reply FROM the mailbox that owns the thread and log it."""
     rec = idx.relate(inb)
-    res = check_reply(inb, body, rec=rec, io=io, st=st, now=now, auto=auto, state=state)
+    res = check_reply(inb, body, rec=rec, io=io, st=st, now=now, auto=auto, state=state, price_ok=price_ok, phone_ok=phone_ok)
     if dry_run or not res.ok:
         return res
     acct = io.account(inb.mailbox)
@@ -858,7 +876,7 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
     """One pass over all five mailboxes. Returns counts only (never an address or a street)."""
     na = _na()
     rng = rng or random.Random()
-    out = {"read": 0, "matched": 0, "auto_scheduled": 0, "auto_sent": 0, "queued_iron": 0, "queued_shadow": 0, "cancelled": 0, "expired": 0, "errors": 0, "old": 0, "answered": 0, "already_stopped": 0}
+    out = {"read": 0, "matched": 0, "auto_scheduled": 0, "auto_sent": 0, "queued_iron": 0, "queued_shadow": 0, "cancelled": 0, "expired": 0, "errors": 0, "old": 0, "answered": 0, "already_stopped": 0, "scheduled_sent": 0}
     ctl = control()
     if not ctl["enabled"]:
         return out
@@ -867,6 +885,7 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
         st["baseline"] = na.utc_iso(now - timedelta(hours=BASELINE_HOURS))
     baseline = na.parse_iso(st["baseline"]) or now
     idx = build_index(st_main, queue, partners)
+    run_scheduled(now, io=io, st=st, st_main=st_main, idx=idx, out=out)
     done = set(st["processed"])
     own_set = set(io.own_addresses())
     sent_cache: dict[str, list[tuple]] = {}
@@ -913,6 +932,12 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
                 if verdict.scenario == "OPT_OUT" and stopped(st_main, inb.sender):
                     out["already_stopped"] += 1                  # the poller already put them on the do-not-contact list: no alert
                     continue
+                if ctl["mode"] == "full_autonomous":
+                    from engine import ai_negotiator as ai       # noqa: PLC0415 - imported late: ai_negotiator imports this module
+                    if ai.available():
+                        outcome = ai.handle(inb, rec, verdict, io=io, st=st, st_main=st_main, now=now, rng=rng, queue=queue, partners=partners)
+                        out[outcome] = out.get(outcome, 0) + 1
+                        continue                                  # no key: falls through to the approval queue below, exactly like shadow mode
                 age_h = (now.astimezone(timezone.utc) - inb.date).total_seconds() / 3600
                 if verdict.auto_ok and key in st["auto_qual_sent_at"]:
                     verdict = Verdict("AMBIGUOUS", False, ["an automatic reply already went out on this thread (max 1)"], verdict.core)
@@ -932,11 +957,66 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
                     out["queued_iron"] += 1
     st["processed"] = list(done)
     save_state(st)
-    if ctl["mode"] == "live":
+    if ctl["mode"] in ("live", "full_autonomous"):
         _send_due(now, io=io, st=st, st_main=st_main, idx=idx, out=out)
+    if ctl["mode"] == "full_autonomous":
+        from engine import ai_negotiator as ai                   # noqa: PLC0415
+        ai.send_due(now, io=io, st=st, st_main=st_main, idx=idx, out=out)
+        ai.run_followups(now, io=io, st=st, st_main=st_main, idx=idx, out=out)
+        if ai.maybe_digest(now, io=io, st=st):
+            out["digest"] = out.get("digest", 0) + 1
     out["expired"] = expire_approvals(now)
     save_state(st)
     return out
+
+
+# -- replies the operator (or a Claude session) wrote now and wants sent later, inside the 8 AM-8 PM reply window ------------------------------
+def schedule_reply(inb: Inbound, body: str, not_before: datetime, *, note: str = "") -> dict[str, Any]:
+    """Store a manual reply to go out at/after `not_before` (the daemon's next pass inside the window sends it through the same gates as `--reply`)."""
+    na = _na()
+    with na.file_lock("auto_negotiator_state"):
+        st = load_state()
+        sched = st.setdefault("scheduled", [])
+        mid = inb.message_id
+        if any(i.get("message_id") == mid and i.get("body") == body for i in sched):
+            return next(i for i in sched if i.get("message_id") == mid and i.get("body") == body)
+        entry = {"id": int(st.get("scheduled_next") or 1), "mailbox": inb.mailbox, "folder": inb.folder, "uid": inb.uid, "message_id": mid, "from": inb.sender, "from_name": inb.sender_name,
+                 "subject": inb.subject, "date": inb.date.isoformat(), "references": list(inb.references), "body": body, "not_before": na.utc_iso(not_before), "tries": 0,
+                 "text": core_text(inb.text)[:400], "note": note}
+        st["scheduled_next"] = entry["id"] + 1
+        sched.append(entry)
+        save_state(st)
+        return entry
+
+
+def run_scheduled(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[str, Any], idx: ThreadIndex, out: dict[str, int]) -> None:
+    na = _na()
+    for item in list(st.get("scheduled") or []):
+        due = na.parse_iso(item.get("not_before"))
+        if due is None or due > now:
+            continue
+        inb = inbound_from_approval({**item, "their": item.get("text", "")})
+        newer = [m for m in io.fetch(inb.mailbox, "inbox", 2, relevant=lambda i: i["sender"] == inb.sender) if m.human and m.message_id != inb.message_id and m.date > inb.date]
+        if newer:
+            st["scheduled"].remove(item)
+            with contextlib.suppress(Exception):
+                io.mail_self(f"[SCHEDULED-HELD] reply #{item['id']} not sent: a newer message arrived",
+                             f"The reply you scheduled for {item.get('subject')} ({inb.mailbox}) was NOT sent because {inb.sender} wrote again first. Read it and decide.")
+            continue
+        res = send_reply(inb, item["body"], io=io, st=st_main, idx=idx, now=now, auto=False, scenario="SCHEDULED_MANUAL")
+        if res.ok:
+            st["scheduled"].remove(item)
+            out["scheduled_sent"] = out.get("scheduled_sent", 0) + 1
+            with contextlib.suppress(Exception):
+                io.mail_self(f"[SCHEDULED-SENT] reply #{item['id']} went out ({inb.mailbox})", f"To: {inb.sender}\nSubject: {res.subject}\nMessage-ID: {res.message_id}\n\n{item['body']}")
+            continue
+        item["tries"] = int(item.get("tries") or 0) + 1
+        if res.retry and item["tries"] < 60:
+            continue                                             # timing only (gap / window): the next pass tries again
+        if item["tries"] >= 3:
+            st["scheduled"].remove(item)
+            with contextlib.suppress(Exception):
+                io.mail_self(f"[SCHEDULED-FAILED] reply #{item['id']} was refused", "; ".join(res.problems)[:600])
 
 
 def _cancel_to_approval(item: dict[str, Any], why: str, *, io: Any, now: datetime, idx: ThreadIndex, st: dict[str, Any], key: str, out: dict[str, int]) -> None:

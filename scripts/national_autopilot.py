@@ -3297,7 +3297,7 @@ def single_instance():
         fh.close()
 
 
-SNIPER_CONTROL_PATH = DROPS / "sniper_control.json"      # {"daily": true, "auto_release": 0}: written by `bom_price_drop_sniper.py --daily on|off`
+SNIPER_CONTROL_PATH = DROPS / "sniper_control.json"      # {"daily": true, "auto_release": 0, "auto_release_clean": false}: written by `bom_price_drop_sniper.py --daily on|off` / `--auto-release-clean on|off`
 SNIPER_AT = (6, 30)                                       # the first daemon cycle after this time each day starts the sniper (late is better than never)
 SNIPER_SCRIPT = ROOT / "scripts" / "bom_price_drop_sniper.py"
 
@@ -3317,7 +3317,11 @@ def tick_sniper(now: datetime, st: dict[str, Any]) -> str | None:
         return None
     st["sniper_day"] = day                                      # claimed before it starts: a crash never starts it twice
     save_state(st)
-    cmd = [sys.executable, str(SNIPER_SCRIPT), "--pull", "--stage-queue"] + (["--auto-release", str(int(ctl["auto_release"]))] if ctl.get("auto_release") else [])
+    cmd = [sys.executable, str(SNIPER_SCRIPT), "--pull", "--stage-queue"]
+    if ctl.get("auto_release_clean") is True and n.weekday() < 5:       # the clean release (only the clean, strong openers; the script re-checks every gate) runs Monday-Friday; staging runs daily
+        cmd += ["--auto-release-clean", "--limit", str(int(ctl.get("auto_release_limit") or 25))]
+    elif ctl.get("auto_release_clean") is not True and ctl.get("auto_release"):
+        cmd += ["--auto-release", str(int(ctl["auto_release"]))]
     try:
         (ROOT / "logs").mkdir(exist_ok=True)
         with open(ROOT / "logs" / "sniper.log", "a") as out:

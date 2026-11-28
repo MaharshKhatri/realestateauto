@@ -62,7 +62,7 @@ class StateEntry:
     forbidden_words: tuple[str, ...] = ()                        # a word no e-mail to this state may contain (Kansas: "option", K.S.A. 58-3035)
     require_zip_prefixes: tuple[str, ...] = ()                   # an item with a ZIP outside these prefixes is refused (Kansas: 66 / 67, never the Missouri side)
     requires_item_clearance: bool = False                        # FL / KS: even a price-free listing inquiry goes only when the item carries `attorney_cleared: true` (or attorney: cleared)
-    principal_deal_limit: dict = field(default_factory=dict)     # MI: the rolling-window count of principal deals (engine.mi_deal_counter); at the limit nothing new goes
+    principal_deal_limit: dict = field(default_factory=dict)     # MI / WI: the rolling-window count of principal deals (engine.mi_deal_counter / wi_deal_counter); at a limit nothing new goes
 
     def problems(self) -> list[str]:
         out = []
@@ -236,9 +236,12 @@ def blocked_reason(state: Any, kind: str, body: str = "", rules: Rules | None = 
         return f"state gate: ZIP {zp} in {st} is not cleared ({st} entry: deny_zip_prefixes)"
     if city and str(city).strip().lower() in entry.deny_cities:
         return f"state gate: {str(city).strip().title()} ({st}) is not cleared ({st} entry: deny_cities)"
-    if entry.principal_deal_limit:                              # Michigan: a tracked count of principal deals; at the limit no new outreach of either kind
-        from engine import mi_deal_counter
-        why = mi_deal_counter.limit_problem(entry.principal_deal_limit, path=counter_path, today=today)
+    if entry.principal_deal_limit:                              # MI / WI: a tracked count of principal deals; at a limit no new outreach of either kind
+        from engine import mi_deal_counter, wi_deal_counter
+        counter = {"MI": mi_deal_counter, "WI": wi_deal_counter}.get(st)
+        if counter is None:                                     # a limit configured for a state with no counter module can't be checked: fail closed
+            return f"state gate: {st} has a principal_deal_limit but no counter module is wired for it: refused until one is"
+        why = counter.limit_problem(entry.principal_deal_limit, path=counter_path, today=today)
         if why:
             return f"state gate: {st}: {why}"
     if entry.requires_item_clearance and kind != BUYER_MARKETING and entry.attorney != "cleared" and item_cleared is not True:

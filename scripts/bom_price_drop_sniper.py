@@ -9,6 +9,8 @@ available?" opener for the listing agent. It never sends anything: staged items 
     python scripts/bom_price_drop_sniper.py --from-file snapshot.json [--stage-queue]                the same from a saved list (tests, another approved feed)
     python scripts/bom_price_drop_sniper.py --release-staged [today|YYYYMMDD] [--limit N]            let staged openers go (the sender still re-checks every gate)
     python scripts/bom_price_drop_sniper.py --daily on|off [--auto-release N]                        the daemon starts it once a day after 6:30 AM ET (default off)
+    python scripts/bom_price_drop_sniper.py --pull --stage-queue --auto-release-clean [--limit 25] [--dry-run]    after staging, release ONLY the clean, strong ones
+    python scripts/bom_price_drop_sniper.py --auto-release-clean on|off|status [--limit N]           let the daemon pass --auto-release-clean on weekdays (default off)
     python scripts/bom_price_drop_sniper.py --status                                                 the last run
 
 What it does and does not do:
@@ -253,7 +255,7 @@ def sign_off(queue: list[dict[str, Any]]) -> str:
 
 
 def rank_boost(signals: list[str], row: dict[str, Any]) -> int:
-    base = max([SIGNAL_BOOST[s] for s in signals] or [0])
+    base = max([SIGNAL_BOOST.get(s, 0) for s in signals] or [0])      # "LAND" is a tag, not a signal
     return base + (10 if row.get("distress_keywords") else 0) + (5 if str(row.get("property_type") or "") in ("multi_family", "duplex_triplex") else 0)
 
 
@@ -269,7 +271,7 @@ def candidate_item(row: dict[str, Any], signals: list[str], agent: dict[str, str
             "address": f"{street}, {city}, {state} {row.get('zip')}", "ask": row.get("list_price"), "to": agent["email"], "agent_name": agent["name"], "subject": street, "status": "queued",
             "body": body, "boost": rank_boost(signals, row), "source": "listing_sniper",
             "sniper": {"signals": signals, "listing_id": listing_key(row), "agent_phone": agent["phone"], "office": agent["office"], "staged": na.utc_iso(now),
-                       "metrics": row.get("_metrics") or {}},
+                       "metrics": row.get("_metrics") or {}, "property_type": str(row.get("property_type") or "")},
             "audit": {"office": {"name": agent["office"], "email": agent["office_email"]}, "broker": {"name": agent["broker"]}, "raw": pruned}}
     if state in na.CENTRAL:
         item["timezone"] = "America/Chicago"
@@ -420,6 +422,172 @@ def release_staged(day: str, limit: int | None, queue_path: Path | None = None) 
     return pick
 
 
+# -- the clean release (2026-11-28) -----------------------------------------------------------------------------------------------------------
+RELEASE_RATIO_MAX = 0.70                                    # ask $/sq ft vs the same-ZIP median of the pull: the operator's hand rule of 2026-11-27
+STALE_MAX_ASK = 100_000                                     # a STALE signal alone qualifies only under this ask
+DEFAULT_RELEASE_LIMIT = 25
+STRONG_SIGNALS = ("BOM", "DROP10", "DROP15", "DROP20")
+_NOT_A_WHOLESALE_SELLER = re.compile(
+    r"(?i)land[- ]?bank|government[- ]?owned|(?:city|county|state|municipal|municipality)[- ]owned|\bhud\b|\bfannie mae\b|\bfreddie mac\b|\bhomepath\b|\bhomesteps\b|"
+    r"bank[- ]?owned|lender[- ]?owned|real\s*estate\s*owned|\breo\b|short[- ]?sale|\bforeclos|\bauction\b|"
+    r"\b(?:50\s?%|fifty percent|one[- ]half|1/2|half)\s+(?:undivided\s+)?(?:interest|share|ownership)|\bundivided\s+(?:50|fifty|one[- ]half|1/2)|"
+    r"tenants?[- ]in[- ]common|\bcondo(?:minium)?s?\b")
+_NEGATED = re.compile(r"(?i)short\s*sale\s*[-:]?\s*no\b|not\s+a\s+short\s*sale|no\s+short\s*sale|not\s+(?:a\s+)?(?:bank|lender)[- ]owned|no\s+hud")
+
+
+def _item_text(item: dict[str, Any]) -> str:
+    raw = (item.get("audit") or {}).get("raw") or {}
+    bits = [str(((raw.get("description") or {}).get("text")) or ""), str(item.get("agent_name") or ""), str((item.get("sniper") or {}).get("office") or ""),
+            " ".join(str(t) for t in raw.get("tags") or []), str((item.get("sniper") or {}).get("property_type") or "")]
+    bits += [str(t) for d in raw.get("details") or [] for t in (d.get("text") or [])]
+    return _NEGATED.sub(" ", " | ".join(bits))
+
+
+def ownership_problem(item: dict[str, Any]) -> str | None:
+    """Why this is not a house we can buy from an ordinary seller: Land Bank / government / lender-owned / bank-owned / short sale / a partial interest / a condo."""
+    from engine import presend_gate as pg
+    m = _NOT_A_WHOLESALE_SELLER.search(_item_text(item))
+    if m:
+        return f"'{m.group(0).strip()[:30]}' in the listing"
+    raw = (item.get("audit") or {}).get("raw") or {}
+    reo = pg.reo_reasons(raw)
+    return f"REO / short-sale evidence: {reo[0][:50]}" if reo else None
+
+
+def strength_problem(item: dict[str, Any]) -> tuple[str, str] | None:
+    """(code, why) when the numbers are not strong enough, else None: a BOM, a 10%+ drop or a STALE listing under $100,000, AND ask $/sq ft at or under 0.70 of its ZIP."""
+    sn = item.get("sniper") or {}
+    sig = set(sn.get("signals") or [])
+    m = sn.get("metrics") or {}
+    ask = m.get("ask") or item.get("ask")
+    if not (sig & set(STRONG_SIGNALS)) and not ("STALE" in sig and ask and float(ask) < STALE_MAX_ASK):
+        return "signal", f"no qualifying signal ({'+'.join(sorted(sig)) or 'none'}; STALE needs an ask under ${STALE_MAX_ASK:,})"
+    ratio = m.get("ratio")
+    if ratio is None:
+        return "ratio", "no $/sq ft ratio on record (living area or ZIP benchmark missing)"
+    if float(ratio) > RELEASE_RATIO_MAX:
+        return "ratio", f"ratio {ratio} is above {RELEASE_RATIO_MAX}"
+    return None
+
+
+def _signal_rank(item: dict[str, Any]) -> int:
+    sig = (item.get("sniper") or {}).get("signals") or []
+    return 0 if "BOM" in sig else 1 if any(x.startswith("DROP") for x in sig) else 2
+
+
+def release_capacity(st: dict[str, Any], queue: list[dict[str, Any]], ctx: Any, now: datetime) -> dict[str, int]:
+    """How many MORE openers may be released today: the mailboxes' remaining rolling-24-hour slots (account_cap less what each already sent; a paused mailbox
+    has none) minus the openers already released and still waiting (`live_count` on the sender's own queue)."""
+    slots = 0
+    for a in na.load_accounts():
+        if na.pause_active(st, now, a.id):
+            continue
+        slots += max(0, na.account_cap(a, st, now) - na.sent_in_last(st, now, account=a.id))
+    backlog = na.live_count([i for i in queue if not i.get("held")], ctx, now)
+    return {"slots": slots, "backlog": backlog, "room": max(0, slots - backlog)}
+
+
+def release_ids(ids: list[str], queue_path: Path | None = None) -> None:
+    """Take exactly these ids off the hold list, under the same queue lock `--hold` / `--release` take."""
+    path = queue_path or na.QUEUE_PATH
+    with na.file_lock("queue"):
+        q = na.read_json(path, {}) or {}
+        q["hold"] = [h for h in q.get("hold") or [] if h not in set(ids)]
+        na.atomic_write_json(path, q)
+
+
+def auto_release_clean(day: str, *, limit: int = DEFAULT_RELEASE_LIMIT, now: datetime, st: dict[str, Any], ctx: Any, queue_path: Path | None = None,
+                       extra: list[dict[str, Any]] | None = None, dry_run: bool = False, weekdays_only: bool = True) -> dict[str, Any]:
+    """Release ONLY the clean, strong openers staged on `day`, best first, never more than `limit` and never more than the mailboxes can send.
+
+    Clean = every rule: not NJ, not hand-only, not on a dead / sold / under-contract thread, not Land Bank / government / lender-owned / bank-owned / short sale /
+    partial interest / condo, a BOM or a 10%+ drop or a STALE under $100,000 AND ask $/sq ft <= 0.70 of the same-ZIP median, one opener per recipient, and the sender's own
+    full pre-send gate (`refusal`: live MX, current brokerage, REO, role / AOL / retired / bounced / do-not-contact, already written to from any mailbox, the state gate
+    with its attorney-clearance flag) says go. Everything else stays held, with the reason. `extra` = items staged in memory (a dry run); `dry_run` writes nothing.
+    Mon-Fri only (`weekdays_only`)."""
+    n = now.astimezone(ET)
+    out: dict[str, Any] = {"day": day, "limit": limit, "dry_run": dry_run, "released": [], "stayed": [], "counts": {}, "capacity": {}, "skipped": None}
+    if weekdays_only and n.weekday() >= 5:
+        out["skipped"] = "weekend: openers are released Monday-Friday only"
+        return out
+    queue = na.load_queue(queue_path=queue_path or na.QUEUE_PATH) if (queue_path or na.QUEUE_PATH).exists() else []
+    cands = [i for i in queue if str(i.get("id", "")).startswith(f"SN-{day}-") and i.get("held")]
+    have = {i["id"] for i in cands}
+    cands += [{**i, "held": True} for i in (extra or []) if i["id"] not in have and str(i.get("id", "")).startswith(f"SN-{day}-")]
+    book = na.load_thread_status()
+    stay: list[tuple[dict[str, Any], str, str]] = []
+    ok: list[dict[str, Any]] = []
+    for it in cands:
+        state = str(it.get("state") or "").upper()
+        ts = na.thread_status_of(it.get("street_key") or na.normalize_street(it.get("street")), book)
+        if state in na.NEVER_NJ:
+            stay.append((it, "nj", "New Jersey is never released"))
+        elif it.get("hand_only"):
+            stay.append((it, "hand_only", f"hand-only: {str(it['hand_only'])[:60]}"))
+        elif ts and ts.get("status") in ("under_contract", "sold", "dead"):
+            stay.append((it, "thread", f"thread marked {ts['status']}"))
+        elif (why := ownership_problem(it)):
+            stay.append((it, "ownership", why))
+        elif (bad := strength_problem(it)):
+            stay.append((it, bad[0], bad[1]))
+        else:
+            ok.append(it)
+    ok.sort(key=lambda i: (float(((i.get("sniper") or {}).get("metrics") or {}).get("ratio")), _signal_rank(i), -(i.get("boost") or 0), str(i.get("id"))))
+    cap = release_capacity(st, queue, ctx, now)
+    quota = min(int(limit), cap["room"])
+    noon = n.replace(hour=14, minute=0, second=0, microsecond=0)               # staging's own trick: a timing hold (Texas 9:30) is the sender's to enforce, not a reason to stay held
+    pick: list[dict[str, Any]] = []
+    to_seen: set[str] = set()
+    for it in ok:
+        if len(pick) >= quota:
+            stay.append((it, "over_capacity" if cap["room"] <= int(limit) else "over_limit",
+                         f"the day's room is used (limit {limit}, capacity room {cap['room']})"))
+            continue
+        if it.get("to") in to_seen:
+            stay.append((it, "duplicate_recipient", "one opener per recipient address"))
+            continue
+        why = na.refusal({**it, "held": False}, ctx, noon)
+        if why:
+            stay.append((it, f"gate_{why[0]}", why[1][:110]))
+            continue
+        pick.append(it)
+        to_seen.add(it.get("to"))
+    if pick and not dry_run:
+        release_ids([i["id"] for i in pick], queue_path)
+        after = {i["id"]: i for i in na.load_queue(queue_path=queue_path or na.QUEUE_PATH)}
+        still = [i for i in pick if (after.get(i["id"]) or {}).get("held")]
+        for i in still:                                                         # another hold entry (a street / address needle) still covers it: not released
+            stay.append((i, "still_held", "another hold entry still covers it"))
+        pick = [i for i in pick if i not in still]
+    out["released"] = [{"id": i["id"], "street": i.get("street"), "signals": "+".join((i.get("sniper") or {}).get("signals") or []),
+                        "ratio": ((i.get("sniper") or {}).get("metrics") or {}).get("ratio"), "ask": ((i.get("sniper") or {}).get("metrics") or {}).get("ask") or i.get("ask")} for i in pick]
+    out["stayed"] = [{"id": i["id"], "street": i.get("street"), "code": code, "why": why} for i, code, why in stay]
+    for _i, code, _w in stay:
+        out["counts"][code] = out["counts"].get(code, 0) + 1
+    out["capacity"] = cap
+    return out
+
+
+def print_release(res: dict[str, Any]) -> None:
+    tag = " (DRY RUN, nothing written)" if res["dry_run"] else ""
+    if res.get("skipped"):
+        print(f"clean release{tag}: {res['skipped']}")
+        return
+    cap = res["capacity"]
+    print(f"clean release{tag}: {len(res['released'])} released of {len(res['released']) + len(res['stayed'])} held candidates "
+          f"(limit {res['limit']}; mailbox slots left {cap.get('slots')}, already released and waiting {cap.get('backlog')}, room {cap.get('room')})")
+    if res["released"]:
+        print("\nReleased:\n  id | street | signal | ratio | ask")
+        for r in res["released"]:
+            print(f"  {r['id']} | {r['street']} | {r['signals']} | {r['ratio']} | {('$' + format(r['ask'], ',.0f')) if r.get('ask') else '-'}")
+    if res["counts"]:
+        print("\nStayed held, by reason: " + ", ".join(f"{k} {v}" for k, v in sorted(res["counts"].items(), key=lambda kv: -kv[1])))
+        for s in res["stayed"][:15]:
+            print(f"  {s['id']} | {s['street']} | {s['code']}: {s['why']}")
+        if len(res["stayed"]) > 15:
+            print(f"  ... and {len(res['stayed']) - 15} more")
+
+
 def write_report(rep: Report, now: datetime, cfg: dict[str, Any], *, out_dir: Path | None = None) -> Path:
     out_dir = out_dir or na.DROPS
     day = now.astimezone(ET).strftime("%Y%m%d")
@@ -471,6 +639,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--targets", metavar="FILE", help="a different targets file (default config/sniper_targets.yaml)")
     ap.add_argument("--stage-queue", action="store_true", help="add the verified openers to the sender's queue, HELD")
     ap.add_argument("--auto-release", type=int, default=0, metavar="N", help="with --stage-queue: release the best N right away (still re-checked at send time)")
+    ap.add_argument("--auto-release-clean", nargs="?", const="run", choices=("run", "on", "off", "status"), metavar="[on|off|status]",
+                    help="no value: after staging (or on today's held openers) release ONLY the clean, strong ones, at most --limit (default 25) and never more than the mailboxes can send; "
+                         "on / off / status: let the daemon pass it on weekdays (default off)")
+    ap.add_argument("--release-weekends", action="store_true", help="let --auto-release-clean run on a Saturday or Sunday (the daemon never does)")
     ap.add_argument("--release-staged", nargs="?", const="today", metavar="DAY", help="release staged openers of DAY (today or YYYYMMDD)")
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--daily", choices=("on", "off"), help="let the daemon start the sniper once a day after 6:30 AM ET")
@@ -486,15 +658,32 @@ def main(argv: list[str] | None = None) -> int:
         na.atomic_write_json(na.SNIPER_CONTROL_PATH, ctl)
         print(f"daily sniper: {a.daily}" + (f" (auto-release {ctl.get('auto_release', 0)})" if ctl.get("auto_release") else ""))
         return 0
+    if a.auto_release_clean in ("on", "off", "status"):
+        ctl = na.sniper_settings()
+        if a.auto_release_clean != "status":
+            ctl["auto_release_clean"] = a.auto_release_clean == "on"
+            if a.auto_release_clean == "on" and a.limit:
+                ctl["auto_release_limit"] = int(a.limit)
+            na.atomic_write_json(na.SNIPER_CONTROL_PATH, ctl)
+        print(f"auto-release-clean: {'on' if ctl.get('auto_release_clean') is True else 'off'} (limit {int(ctl.get('auto_release_limit') or DEFAULT_RELEASE_LIMIT)}; weekdays only; "
+              f"daily sniper {'on' if ctl.get('daily') else 'off'})")
+        return 0
+    clean = a.auto_release_clean == "run"
+    if clean and a.auto_release:
+        print("use either --auto-release N (releases the best N unconditionally) or --auto-release-clean (releases only the clean, strong ones), not both")
+        return 2
+    release_limit = int(a.limit) if a.limit is not None else DEFAULT_RELEASE_LIMIT
     if a.release_staged:
         day = now.astimezone(ET).strftime("%Y%m%d") if a.release_staged == "today" else a.release_staged
         picked = release_staged(day, a.limit)
         print(f"released {len(picked)} staged opener(s) of {day}: " + ", ".join(picked[:8]) + (" ..." if len(picked) > 8 else ""))
         return 0
-    if a.status or not (a.pull or a.from_file):
+    if (a.status or not (a.pull or a.from_file)) and not clean:
         print(json.dumps(na.read_json(LAST_RUN_PATH, {"last_run": None}), indent=1))
         return 0
     cfg = load_config(Path(a.targets) if a.targets else None)
+    if not (a.pull or a.from_file):                          # --auto-release-clean on its own: today's held openers
+        return _clean_only(now, release_limit, a.dry_run, a.release_weekends)
     if a.from_file:
         rows = json.loads(Path(a.from_file).read_text(encoding="utf-8"))
         fetch = lambda location: [r for r in rows if (r.get("_target") in (None, location))]          # noqa: E731
@@ -529,9 +718,32 @@ def main(argv: list[str] | None = None) -> int:
             summary["added_to_queue"] = stage_into_queue(rep.staged, hold=True)
             if a.auto_release:
                 summary["released"] = len(release_staged(now.astimezone(ET).strftime("%Y%m%d"), a.auto_release))
+        if clean:
+            res = auto_release_clean(now.astimezone(ET).strftime("%Y%m%d"), limit=release_limit, now=now, st=st, ctx=ctx_live, dry_run=False, weekdays_only=not a.release_weekends)
+            summary["released_clean"] = len(res["released"])
+            summary["stayed_held"] = res["counts"]
         SNIPER_DIR.mkdir(parents=True, exist_ok=True)
         na.atomic_write_json(LAST_RUN_PATH, summary)
+    if clean and a.dry_run:                                  # the dry run judges the openers it would have staged, in memory, and writes nothing
+        res = auto_release_clean(now.astimezone(ET).strftime("%Y%m%d"), limit=release_limit, now=now, st=st, ctx=ctx_live, extra=rep.staged, dry_run=True, weekdays_only=not a.release_weekends)
+        print_release(res)
     print(json.dumps(summary, indent=1))
+    if clean and not a.dry_run:
+        print_release(res)
+    return 0
+
+
+def _clean_only(now: datetime, limit: int, dry_run: bool, weekends: bool) -> int:
+    """`--auto-release-clean` with no pull: judge and release today's held sniper openers already in the queue."""
+    st = na.load_state()
+    try:
+        sent = na.merge_sent(na.sent_index_for(acct, na.now_et()) for acct in na.load_accounts())
+    except Exception as exc:                                    # noqa: BLE001 - without Sent we cannot tell what was already written: release nothing
+        print(f"Gmail Sent unreadable ({type(exc).__name__}): nothing released")
+        return 3
+    ctx = na.Context.build(st, sent, check_dns=True)
+    res = auto_release_clean(now.astimezone(ET).strftime("%Y%m%d"), limit=limit, now=now, st=st, ctx=ctx, dry_run=dry_run, weekdays_only=not weekends)
+    print_release(res)
     return 0
 
 

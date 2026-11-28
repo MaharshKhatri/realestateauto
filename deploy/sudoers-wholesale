@@ -1,0 +1,3 @@
+# Installed as /etc/sudoers.d/wholesale-watchdog by deploy/gcp_e2_micro_setup.sh after `visudo -cf` accepts it.
+# The watchdog (running as @USER@) may restart ONLY the sender, nothing else, without a password.
+@USER@ ALL=(root) NOPASSWD: /usr/bin/systemctl restart wholesale-autopilot.service

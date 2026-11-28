@@ -2579,6 +2579,56 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   - **Throughput**: there is no global 25-a-day cap in `tick_send` (its total is the SUM of per-mailbox caps; `DAILY_CAP` is only the primary's base cap), so it was not raised. The limits are the per-mailbox caps
     (pool1 / pool3 10, pool2 / pool4 / primary fragile 2-3) and the warm-up ramp (pools go to 15 on day 7).
   - `nj_whale_dossiers`: Via Umberto now matches `VIA UMBERTO` only (individuals named Humberto / Umberto were counted): corrected VFMT + Via Umberto cluster 164 parcels, 76 blighted, $97,597 unpaid.
+- **Claude API negotiator, cloud package and the Wisconsin counter, 2026-11-28** (`tests/test_ai_negotiator.py`, `test_anthropic_client.py`, `test_wi_deal_counter.py`,
+  `test_sniper_auto_release.py`, `test_deploy_package.py`, `test_autonomous_brain.py`; 36 of 36 mutations of the negotiator / client walls caught):
+  - **`engine/anthropic_client.py`**: stdlib HTTPS client for the Messages API (no SDK, no `claude auth login`: it needs only `ANTHROPIC_API_KEY` from the environment or the git-ignored
+    `.env`, so it runs the same on the Mac and on a headless Linux VM). Request shape for Sonnet 5.5 / Haiku 5.5 / Opus 5.5: no sampling parameters, no prefill, no forced `tool_choice`,
+    no `budget_tokens`; thinking stays adaptive and is bounded with `output_config.effort`; JSON answers use `output_config.format`. A `refusal` or `max_tokens` stop is an error, never a
+    result. **Spend ledger** (`data/brain/api_ledger.json`, flock, git-ignored): every call reserves its worst case first and books the real usage after; caps are $4.50 a day, $85 for the
+    sprint, with the negotiator's $2.75 and the brain's $1.75 as daily shares; nothing runs after the credit expires (2026-12-17 7:00 PM ET); a reservation older than 20 minutes (a
+    crashed process) is booked, not forgotten. `scripts/set_anthropic_key.py` saves the key from a hidden prompt (chmod 600, other .env lines kept) and verifies it with one cheap
+    call; the key is never pasted into a chat.
+  - **`engine/ai_negotiator.py`** (control mode `full_autonomous`, set with `mail_hub.py --auto-mode full_autonomous`, which refuses without a key and runs a live check first; without a
+    key the engine behaves exactly like shadow mode): Haiku classifies each inbound reply (13 intents), Sonnet writes the answer, and CODE decides everything that matters. Stage 1 and
+    stage 2 see the thread (quoted history cut, e-mails / phones / links redacted), public listing facts and `data/brain/strategy_memory.md`; never our ARV, rehab or ceiling.
+    - Silence: opt-out, hostile / legal threat (the sender goes on the do-not-contact list and the operator is alerted), already-stopped senders, dead threads, the Spam folder, human-only
+      threads and the sixth autonomous turn on a thread are never answered by the model (the last three go to the approval queue).
+    - Numbers: the model's text may contain no dollar figure (checked). A non-binding anchor is appended by code only when the stored record has a verified ARV, a rehab figure and the comp
+      basis, the state's own gate accepts a price (Texas / Mississippi inquiry-only never), the thread has had no anchor, and the seller's stated number (it must literally appear in their words)
+      is not above the pass line; anchor = 0.70 x ARV - rehab - the target fee, floored to $1,000 and never above 90% of the ask, with the sentence "non-binding as-is range ... subject to a
+      written purchase agreement, inspection, and review". A stated number above 0.75 x ARV - rehab becomes a polite pass plus a request for pocket / probate / tired-landlord leads, no number.
+    - Claims: no proof-of-funds / cash-ready / pre-approved claim, no "licensed", no binding commitment, no link, no phone but the operator's own (code adds it), no assignment wording the
+      other side did not use, no street or price to a buyer, no em-dash; the same checks run again at send time.
+    - Escalation: a seller who agrees to terms gets `[READY-TO-SIGN]`, one who asks for a call or our number gets `[CALL-REQUIRED]` (plus a code-written reply with the operator's number):
+      the operator receives the numbers, the agent's phone and a word-for-word call script and the thread becomes human-only. "Under contract" gets a backup reply and one code-written
+      check-in 7 days later (dropped if anyone wrote since). An attachment alerts the operator and gets a short acknowledgement only.
+    - Timing and gates: 8-18 minutes after their reply, inside 8:30 AM-6:30 PM ET, from the owning mailbox, claimed before SMTP, re-checked for a newer message or an operator answer, through
+      `send_reply` / `check_reply` (known recipient, do-not-contact, state gate, lint, caps, gap). `check_reply(price_ok=, phone_ok=)` keeps the price-free and phone-free rules for every
+      other automatic path. A mailbox under the BOUNCE brake (cold mail) may still answer a live thread; a Google-block pause may not.
+    - Any API failure, refusal, truncation, invalid JSON or budget refusal ends the same way: the deterministic draft goes to the operator's approval queue and nothing is sent. A bare
+      "Thanks!" (25 characters or fewer) skips the model; anything longer is read by Haiku (a "Thanks, the seller is flexible" is news). `ai_negotiator.TRANSPORT` is the test seam.
+    - 6:45 PM ET executive digest `[AI-DIGEST] <date>` (counts, needs-you list, progress, API spend). `mail_hub.py --approvals reprocess ID` puts a queued message back through the engine.
+  - **Scheduled manual replies** (`mail_hub.py --reply ... --send-at "YYYY-MM-DD HH:MM"` Eastern; `auto_negotiator.schedule_reply` / `run_scheduled`, state key `scheduled`): non-timing gates are
+    checked at scheduling time and again at the send time (8 AM-8 PM reply window, gap, do-not-contact); a newer message from the agent holds it (`[SCHEDULED-HELD]`); a send mails
+    `[SCHEDULED-SENT]` with the Message-ID. The daemon sends it on its first pass inside the window, so the Mac must be awake and on power.
+  - **`scripts/autonomous_brain.py` now calls the API directly** (Sonnet daily jobs, Opus for the Sunday audit, web search only for the scout and the audit): the model has no file or shell
+    tools; the script runs a fixed allow-list of read-only commands itself, redacts e-mails and phones before anything leaves the machine, writes only `data/brain/*` and never lets a
+    model-named command run. The old `claude -p` path and the monthly cap are gone (the ledger is the cap). `--check-auth [--live]`, `--budget`, `--tick`, `--install|--enable|--disable` unchanged.
+  - **`engine/wi_deal_counter.py`**: Wis. Stat. 452.01(2)(b) (verified 2026-11-28 on docs.legis.wisconsin.gov; (1m) is only the agency-agreement definition) makes five sales in one year or
+    ten in five years presumptive evidence of a pattern of sales "whether or not the person owns the real estate". Two rolling counters with hard stops at 4 in 12 months and 8 in 60 months
+    (the second is our addition), a deal counts through its anniversary, an unreadable file fails closed, and the send gate refuses all automated Wisconsin outreach at either stop
+    (`send_gate.states.WI.principal_deal_limit`; `send_state_gate` dispatches per state). An attorney must confirm what counts as a sale; the presumption is not a safe harbor.
+  - **Sniper `--auto-release-clean [--limit N]`** (control `--auto-release-clean on|off|status`, default OFF): after staging, releases only clean candidates (full pre-send gate, not bank-owned / Land
+    Bank / government / short sale / partial interest / condo, ratio <= 0.70 with a BOM, 10%+ drop or STALE under $100K, one opener per recipient, not already written to), at most the limit and
+    never more than the mailboxes' remaining capacity; the daemon passes it at 6:30 AM ET Monday-Friday only when on (staging still runs daily); the old unconditional `--auto-release` is never passed then.
+  - **Cloud package** (`deploy/`, nothing run on GCP yet): `gcp_e2_micro_setup.sh` (swap, venv with only the sender's dependencies, Gmail TLS test, systemd units; `--check`), `sync_to_cloud.sh`
+    (stops the Mac services BEFORE copying state, never `--delete`, then renames the Mac plists; `--dry-run`, `--rollback`), `cloud_watchdog.py` (Linux watchdog, mails only the operator),
+    systemd units for the sender, watchdog and brain (they start only while `data/CLOUD_ACTIVE` exists and `data/MAC_ACTIVE` does not, so the Mac and the VM can never both send),
+    `apps_script_fallback.gs` (alerts and DRAFT-only replies, no auto-send) and `README.md`. GCP terms, regions and open ports are unverified: the setup script tests the ports at run time.
+  - **Live fixes this sprint**: four Detroit buyer notes released (recipients changed by the operator; the new Tri County and Silver Capital addresses could not be confirmed on the firms' pages);
+    `@detroitinvestmentco.com` is on the do-not-contact list after a hard bounce; a Fullerton walkthrough reply is scheduled for 8:05 AM ET from pool2. **Shared scratchpad gotcha**: two workers wrote
+    `mutate.py` in one scratchpad folder, one killed the other's harness mid-mutation and a mutation (book $0 instead of the real cost) was left in `anthropic_client.py` until the tests caught it.
+    Give every mutation harness its own folder, restore on SIGTERM too, and diff against a hash before trusting a green run.
 - **Tests never touch Gmail**: tests/conftest.py points IMAP at a closed local port (WHOLESALING_IMAP_HOST / _PORT),
   and tests/test_gmail_autopilot.py serves messages from a fake IMAP connection and records sends on a fake SMTP.
 

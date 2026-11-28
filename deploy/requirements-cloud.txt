@@ -1,0 +1,11 @@
+# Dependencies of the standalone 24/7 sender on the e2-micro VM (found by importing every entry point in a throwaway venv, 2026-11-28).
+# scripts/national_autopilot.py, mail_hub.py, autonomous_brain.py, bom_price_drop_sniper.py and the engine/ modules they pull in
+# need exactly these four third-party packages; everything else they import is the Python standard library.
+#   pyyaml      core/config.py, engine/send_state_gate.py, engine/mi_deal_counter.py (config/state_profiles.yaml)
+#   certifi     core/mail.py ssl_context() (TLS to Gmail / the Anthropic API with a known CA bundle)
+#   dnspython   engine/cold_guard.py dead_domain() (MX / A check before every cold send)
+#   sqlalchemy  engine/cold_guard.py imports it at module level (the sender never opens a database)
+pyyaml>=6.0
+certifi>=2024.2.2
+dnspython>=2.6
+sqlalchemy>=2.0

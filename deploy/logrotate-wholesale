@@ -1,0 +1,13 @@
+# Installed as /etc/logrotate.d/wholesale by deploy/gcp_e2_micro_setup.sh (@HOME@ is filled in by sed).
+# copytruncate: the sender's `tee -a` keeps its file handle open, so the file is truncated in place instead of renamed.
+@HOME@/realestateauto/logs/*.log {
+    daily
+    rotate 7
+    maxsize 20M
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+    su @USER@ @USER@
+}

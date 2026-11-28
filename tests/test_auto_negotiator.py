@@ -739,6 +739,11 @@ def test_shadow_entries_expire_after_24_hours_and_iron_entries_do_not(hub):
 
 
 def cli(hub, monkeypatch, io, *argv):
+    class _Monday10(datetime):                                       # the manual reply window is 8 AM-8 PM ET: freeze the hub's clock so the suite passes at any hour
+        @classmethod
+        def now(cls, tz=None):
+            return MON_10.astimezone(tz) if tz else MON_10.replace(tzinfo=None)
+    monkeypatch.setattr(hub.mh, "datetime", _Monday10)
     monkeypatch.setattr(hub.an, "GmailIO", lambda: io)
     monkeypatch.setattr(hub.mh.an, "GmailIO", lambda: io)
     return hub.mh.main(list(argv))
@@ -893,10 +898,12 @@ def test_one_cycle_runs_the_hook(hub):
 
 
 def test_zero_model_calls_and_the_hub_never_uses_a_paid_api(hub):
+    # the shadow / live engine makes no model call of its own; only engine/ai_negotiator.py (mode full_autonomous) reaches the API, through engine/anthropic_client.py
     for path in (ROOT / "engine" / "auto_negotiator.py", ROOT / "scripts" / "mail_hub.py"):
         src = path.read_text()
-        for banned in ("anthropic", "openai", "api.claude", "ANTHROPIC_API_KEY", "requests.post(", "urllib.request", "subprocess"):
+        for banned in ("openai", "api.claude", "ANTHROPIC_API_KEY", "requests.post(", "urllib.request", "subprocess", "messages.create", "api.anthropic.com"):
             assert banned not in src, (path.name, banned)
+    assert "anthropic" not in (ROOT / "engine" / "auto_negotiator.py").read_text().replace("ai_negotiator", "")
 
 
 def test_commit_sent_takes_the_log_lock(hub):

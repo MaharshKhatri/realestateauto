@@ -7,11 +7,13 @@ INBOX / Spam selected read-only); the only writes are a sent reply (SMTP), a dra
 
     python scripts/mail_hub.py --inbox [--mailbox all|primary|pool1..pool4] [--days 7] [--json]
     python scripts/mail_hub.py --thread --mailbox pool2 --uid 123 [--folder inbox|spam]       full thread text; attachments saved to data/attachments/<street>/
-    python scripts/mail_hub.py --reply  --mailbox pool2 --uid 123 --body-file reply.txt [--dry-run]
+    python scripts/mail_hub.py --reply  --mailbox pool2 --uid 123 --body-file reply.txt [--dry-run] [--send-at "2026-11-28 08:05"]   (Eastern; the daemon sends it then)
     python scripts/mail_hub.py --draft  --mailbox pool2 --uid 123 --body-file reply.txt        a threaded draft in that mailbox's Gmail Drafts
     python scripts/mail_hub.py --approvals list [--all] | send ID | edit ID [--body-file F] | reject ID
     python scripts/mail_hub.py --auto-qual on|off|status                                       on = live hands-free first replies; off = shadow_approval (default)
     python scripts/mail_hub.py --auto-run                                                      one pass of the engine (the daemon starts this every few minutes)
+    python scripts/mail_hub.py --auto-mode full_autonomous|live|shadow_approval|status         full_autonomous = Claude API negotiator (needs the API key in .env; verified live first)
+    python scripts/mail_hub.py --live-check                                                    one real $0.0001 API call: proves the key, the model ids and the request shape
 
 A reply passes EVERY gate before it leaves: a known recipient, not do-not-contact / bounced / opted out, the state gate (blocked states, Indiana's statutory sentence + legal name,
 Michigan's holding-out words and principal-deal limit, inquiry-only states), copy lint (no em-dash, markdown, stock phrases), the buyer guard (no uncontracted street address to a
@@ -177,12 +179,37 @@ def _read_body(path: str | None) -> str:
     return Path(path).read_text(encoding="utf-8")
 
 
+def parse_send_at(text: str) -> datetime:
+    from zoneinfo import ZoneInfo
+    try:
+        when = datetime.strptime(text.strip(), "%Y-%m-%d %H:%M")
+    except ValueError:
+        raise SystemExit('--send-at wants Eastern time like "2026-11-28 08:05"') from None
+    return when.replace(tzinfo=ZoneInfo("America/New_York")).astimezone(timezone.utc)
+
+
 def cmd_reply(args: argparse.Namespace) -> int:
     na, st, idx, io = _ctx()
     inb = _fetch_one(io, args.mailbox, args.uid, args.folder)
     rec = idx.relate(inb)
     acct = io.account(args.mailbox)
     body = finalize_body(_read_body(args.body_file), state=((rec or {}).get("state") or ""), account=acct)
+    if args.send_at:
+        when = parse_send_at(args.send_at)
+        res = an.send_reply(inb, body, io=io, st=st, idx=idx, now=when, auto=False, dry_run=True, state=(rec or {}).get("state"))
+        print(f"SCHEDULE from {args.mailbox} to {res.to} for {args.send_at} ET\nSubject: {res.subject}\n\n{res.body}\n")
+        hard = [p for p in res.problems if not any(t in p for t in an.TIMING)]
+        for w in res.warnings:
+            print(f"WARNING: {w}")
+        if hard:
+            print("NOT SCHEDULED, these would refuse it at the send time:\n  - " + "\n  - ".join(hard))
+            return 1
+        if args.dry_run:
+            print("every non-timing gate passes; nothing was scheduled (dry run)")
+            return 0
+        entry = an.schedule_reply(inb, res.body, when, note="mail_hub --send-at")
+        print(f"SCHEDULED as #{entry['id']}: the daemon sends it on its first pass at or after {args.send_at} ET (gates are re-run then: window, 3-minute gap, do-not-contact, state gate).")
+        return 0
     res = an.send_reply(inb, body, io=io, st=st, idx=idx, now=datetime.now(timezone.utc), auto=False, dry_run=args.dry_run, state=(rec or {}).get("state"))
     print(f"{'DRY RUN' if args.dry_run else 'REPLY'} from {args.mailbox} to {res.to}\nSubject: {res.subject}\nThread: {inb.thread_root}\n\n{res.body}\n")
     for w in res.warnings:
@@ -242,6 +269,15 @@ def cmd_approvals(args: argparse.Namespace) -> int:
         path.write_text(item.get("body") or "", encoding="utf-8")
         print(f"#{ident} draft written to {path}\nEdit it, then: python scripts/mail_hub.py --approvals edit {ident} --body-file {path}\n\nCurrent draft:\n{item.get('body') or '(none)'}")
         return 0
+    if action == "reprocess":
+        if item.get("status") not in ("pending", "expired"):
+            raise SystemExit(f"#{ident} is {item.get('status')}, not pending")
+        st_ = an.load_state()
+        st_["processed"] = [m for m in st_.get("processed", []) if m != item.get("message_id")]
+        an.save_state(st_)
+        an.update_approval(ident, status="superseded", decided=na.utc_iso(), note="reprocessed by the engine on its next pass")
+        print(f"#{ident} superseded; the engine reads that message again on its next pass (mode now: {an.control()['mode']})")
+        return 0
     if action == "send":
         if item.get("status") != "pending":
             raise SystemExit(f"#{ident} is {item.get('status')}, not pending")
@@ -260,7 +296,7 @@ def cmd_approvals(args: argparse.Namespace) -> int:
             an.update_approval(ident, status="sent", decided=na.utc_iso(), sent_message_id=res.message_id)
         print("every gate passed" + ("; nothing was sent (dry run)" if args.dry_run else f"; SENT, Message-ID {res.message_id}"))
         return 0
-    raise SystemExit("--approvals takes list | send ID | edit ID | reject ID")
+    raise SystemExit("--approvals takes list | send ID | edit ID | reject ID | reprocess ID")
 
 
 # -- --auto-qual / --auto-run ---------------------------------------------------------------------------------------------------------
@@ -274,6 +310,38 @@ def cmd_auto_qual(args: argparse.Namespace) -> int:
         return 0
     ctl = an.set_mode("live" if choice == "on" else "shadow_approval")
     print(f"auto-qual {'ON: LIVE hands-free first replies' if choice == 'on' else 'OFF: shadow_approval (queue + Gmail draft, nothing sent by itself)'}  ({ctl['set']})")
+    return 0
+
+
+def cmd_auto_mode(args: argparse.Namespace) -> int:
+    from engine import anthropic_client as ac
+    choice = args.auto_mode
+    if choice == "status":
+        print(json.dumps({**an.control(), "api_key_present": ac.has_key(), "budget": ac.budget_report()}, indent=1))
+        return 0
+    if choice == "full_autonomous":
+        if not ac.has_key():
+            print("REFUSED: no Anthropic API key on this machine. Run: .venv/bin/python scripts/set_anthropic_key.py")
+            return 1
+        try:
+            proof = ac.ping()
+        except ac.ApiError as exc:
+            print(f"REFUSED: the live API check failed ({exc.kind or 'error'}): {ac.redact(str(exc))}")
+            return 1
+        print(f"live API check OK: {proof}")
+    ctl = an.set_mode(choice)
+    print(f"mode is now {ctl['mode']} ({ctl['set']})")
+    return 0
+
+
+def cmd_live_check(_args: argparse.Namespace) -> int:
+    from engine import anthropic_client as ac
+    try:
+        print(json.dumps(ac.ping(), indent=1))
+        print(json.dumps(ac.ping(ac.SONNET), indent=1))
+    except ac.ApiError as exc:
+        print(f"FAILED ({exc.status} {exc.kind}): {ac.redact(str(exc))}")
+        return 1
     return 0
 
 
@@ -316,6 +384,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--approvals", nargs="*", metavar="ACTION", help="list | send ID | edit ID | reject ID")
     ap.add_argument("--auto-qual", choices=("on", "off", "status"))
     ap.add_argument("--auto-run", action="store_true")
+    ap.add_argument("--auto-mode", choices=("full_autonomous", "live", "shadow_approval", "status"))
+    ap.add_argument("--live-check", action="store_true")
+    ap.add_argument("--send-at", help='with --reply: Eastern "YYYY-MM-DD HH:MM"')
     ap.add_argument("--mailbox", default="all")
     ap.add_argument("--uid", type=int)
     ap.add_argument("--folder", choices=("inbox", "spam"), default="inbox")
@@ -334,6 +405,10 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_thread(args) if args.thread else cmd_reply(args) if args.reply else cmd_draft(args)
     if args.approvals is not None:
         return cmd_approvals(args)
+    if args.auto_mode:
+        return cmd_auto_mode(args)
+    if args.live_check:
+        return cmd_live_check(args)
     if args.auto_qual:
         return cmd_auto_qual(args)
     if args.auto_run:

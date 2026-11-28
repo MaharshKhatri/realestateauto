@@ -100,6 +100,13 @@ def db(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_real_wisconsin_counter(monkeypatch, tmp_path):
+    """A test never reads the operator's real Wisconsin principal-deal counter (data/overnight_drops/wi_principal_deals.json)."""
+    from engine import wi_deal_counter
+    monkeypatch.setattr(wi_deal_counter, "COUNTER_PATH", tmp_path / "wi_principal_deals.json")
+
+
+@pytest.fixture(autouse=True)
 def _not_on_github(monkeypatch):
     """CI runs on GitHub Actions, where the cloud desk's behavior switches on (GITHUB_ACTIONS: no dashboard links,
     'by the cloud desk'). Tests run the same everywhere; the cloud-desk tests set it themselves."""

@@ -1,0 +1,36 @@
+# The standalone national sender (scripts/national_autopilot.py --daemon), ported from the Mac's launchd job
+# com.khatri.wholesale.national. Rendered by deploy/gcp_e2_micro_setup.sh (@USER@ and @HOME@ are filled in by sed).
+#
+# Safety gates (systemd skips the unit silently when a condition fails, so there is no restart loop):
+#   * data/CLOUD_ACTIVE must exist   (written by deploy/sync_to_cloud.sh after the state was copied here)
+#   * data/MAC_ACTIVE must NOT exist (the Mac owns the state: never run two senders)
+#   * .env and the sender's state file must exist (an empty state could re-send inside the 24 h window)
+[Unit]
+Description=Wholesale national sender (standalone, 24/7)
+After=network-online.target time-sync.target
+Wants=network-online.target
+ConditionPathExists=@HOME@/realestateauto/data/CLOUD_ACTIVE
+ConditionPathExists=!@HOME@/realestateauto/data/MAC_ACTIVE
+ConditionPathExists=@HOME@/realestateauto/.env
+ConditionPathExists=@HOME@/realestateauto/data/overnight_drops/national_send_state.json
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=@USER@
+WorkingDirectory=@HOME@/realestateauto
+Environment=TZ=America/New_York
+Environment=PYTHONUNBUFFERED=1
+# The sender prints to stdout only. tee keeps the same lines in the journal AND in logs/national_autopilot.log (like the Mac's StandardOutPath).
+# pipefail makes the pipeline fail when python fails, so Restart=always sees it. (launchd's --start-at 2026-11-21T08:30 is long past and is not carried over.)
+ExecStart=/bin/bash -c 'set -o pipefail; @HOME@/realestateauto/.venv/bin/python @HOME@/realestateauto/scripts/national_autopilot.py --daemon 2>&1 | tee -a @HOME@/realestateauto/logs/national_autopilot.log'
+Restart=always
+RestartSec=30
+TimeoutStopSec=60
+MemoryMax=700M
+Nice=5
+NoNewPrivileges=true
+SyslogIdentifier=wholesale-autopilot
+
+[Install]
+WantedBy=multi-user.target

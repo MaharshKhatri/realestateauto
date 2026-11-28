@@ -1,0 +1,19 @@
+# One run of the independent Linux watchdog (deploy/cloud_watchdog.py). Fired every 10 minutes by wholesale-watchdog.timer.
+# It mails only the operator's own inbox, and restarts the sender (at most every 30 minutes) when it is dead or hung.
+[Unit]
+Description=Wholesale cloud watchdog (one check)
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=@HOME@/realestateauto/data/CLOUD_ACTIVE
+
+[Service]
+Type=oneshot
+User=@USER@
+WorkingDirectory=@HOME@/realestateauto
+Environment=TZ=America/New_York
+Environment=PYTHONUNBUFFERED=1
+ExecStart=@HOME@/realestateauto/.venv/bin/python @HOME@/realestateauto/deploy/cloud_watchdog.py --check --heal
+TimeoutStartSec=120
+MemoryMax=150M
+Nice=10
+SyslogIdentifier=wholesale-watchdog

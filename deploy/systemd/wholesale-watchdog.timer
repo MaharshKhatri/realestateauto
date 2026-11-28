@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the wholesale cloud watchdog every 10 minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=10min
+AccuracySec=30s
+Unit=wholesale-watchdog.service
+
+[Install]
+WantedBy=timers.target

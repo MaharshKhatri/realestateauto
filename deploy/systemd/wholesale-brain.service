@@ -1,0 +1,22 @@
+# One tick of the autonomous brain (scripts/autonomous_brain.py --tick): scheduled read-only jobs, capped by the spend ledger
+# (data/brain/api_ledger.json). The job runner may call the Anthropic API directly; the key lives only in .env on this VM.
+[Unit]
+Description=Wholesale autonomous brain (one tick)
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=@HOME@/realestateauto/data/CLOUD_ACTIVE
+ConditionPathExists=!@HOME@/realestateauto/data/MAC_ACTIVE
+ConditionPathExists=@HOME@/realestateauto/.env
+
+[Service]
+Type=oneshot
+User=@USER@
+WorkingDirectory=@HOME@/realestateauto
+Environment=TZ=America/New_York
+Environment=PYTHONUNBUFFERED=1
+ExecStart=@HOME@/realestateauto/.venv/bin/python @HOME@/realestateauto/scripts/autonomous_brain.py --tick
+TimeoutStartSec=1800
+MemoryMax=300M
+Nice=10
+NoNewPrivileges=true
+SyslogIdentifier=wholesale-brain
