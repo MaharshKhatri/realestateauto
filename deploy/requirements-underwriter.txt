@@ -1,3 +1,7 @@
-# Only for scripts/mi_auto_underwrite.py (Detroit open-data comps via core/http.py) on the VM; the sender, watchdog and brain do not need it.
+# Only for the Detroit tools run by hand on the VM: scripts/mi_auto_underwrite.py (open-data comps via core/http.py) and
+# scripts/mi_live_verify.py (re-checks held Michigan sniper items against the live listing); the sender, watchdog and brain do not need it.
 # Install by hand after gcp_vm_setup.sh:  .venv/bin/pip install -r deploy/requirements-underwriter.txt
+# homeharvest pulls in pandas and numpy (~150 MB) and is also listed in requirements-sniper.txt; it is deliberately NOT in
+# requirements-cloud.txt (tests/test_deploy_package.py fails if that file lists a package the sender never imports).
 requests>=2.31
+homeharvest>=0.8

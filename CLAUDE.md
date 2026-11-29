@@ -2695,13 +2695,29 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   - `--reserve-primary 3 --until "2026-11-30 09:15"` keeps the primary's automated cap at 0 (cold sends and Touch-2 bumps only; `account_cap` is the one place it is read). The reply engine and
     `mail_hub` scheduled replies never call it, so a scheduled reply from the primary is unaffected (the engine's own 3-minute gap since a mailbox's last real message still applies).
   - `wholesale-release-deals.timer` (a one-shot, Mon 2026-11-30 08:20 ET, systemd unit files in /etc/systemd/system) runs `data/overnight_drops/release_if_clean.py` on the VM: it re-runs the sender's own
-    `refusal()` gate on the 15 ids in `data/overnight_drops/monday_release_ids.json` and releases (through `queue_ops.py release`) only those that still pass; it fails closed (nothing released) when Gmail Sent
+    `refusal()` gate on the ids in `data/overnight_drops/monday_release_ids.json` (15 at first, trimmed to 12 on 2026-11-29 at the operator's word; the three removed stay held, one of them
+    permanently with `hand_only`, because its listing agent is a buyer-agent route the operator does not want burned) and releases (through `queue_ops.py release`) only those that still pass; it fails closed (nothing released) when Gmail Sent
     cannot be read, and logs to `logs/release_deals.log`. It was timed for Monday on purpose: deals send any day, and a release on Sunday afternoon would have used pool1 / pool3's rolling 24-hour caps
     before Monday morning. `--dry-run [--as-of "2026-11-30 08:20"]` prints what it would release. Cancel with `sudo systemctl disable --now wholesale-release-deals.timer`.
   - **What the held pool really holds** (192 held after the loader's one-item-per-recipient rule): a deal is releasable only if the sender's gate passes (live MX, brokerage match, REO, state gate, no duplicate
-    recipient or street). Michigan sniper items also need `sniper.verified_live` (the sniper had no live listing check for 62 of them), an `arv_verified` single-family record and no operator mark. Indiana /
+    recipient or street). Michigan sniper items also need `sniper.verified_live` (the sniper ran its full live gate only for the first `verify_top` openers of a pull, and staged the rest offline-only: 59 held Michigan items on 2026-11-29), an `arv_verified` single-family record and no operator mark. Indiana /
     Ohio items need the scout's own 70% rule and a brokerage + REO record on file (fail closed). On 2026-11-29 that left 16 items (all Michigan); 14 of them carry `lowball_guard` (our opening would be under
-    half the ask). `verified_live` is a coarse filter, not proof: a listing that had gone pending carried `True`. The brokerage lookup behind `verified_live` needs homeharvest, which the VM does not have.
+    half the ask). `verified_live` is a coarse filter, not proof: a listing that had gone pending carried `True` (it records that the full gate ran with live DNS, not that the listing was re-read).
+    homeharvest is now installed on the VM (`deploy/requirements-underwriter.txt`, 2026-11-29).
+  - **`scripts/mi_live_verify.py` (2026-11-29, read-only, `tests/test_mi_live_verify.py`, 12 of 13 mutations caught; the survivor is a redundant status guard)**: re-reads every HELD, still-queued,
+    never-live-checked Michigan sniper item from Realtor.com through `engine.homeharvest_provider` (2 s throttle + 3-6 s jitter, a time limit, one request per item), after `robots.txt` was read and allowed
+    `/frontdoor/graphql` (unreadable or disallowed = nothing requested). The first 403 stops the run and every later item is `NOT_CHECKED`. A verdict is `LIVE` only when a row for that exact street came back
+    plainly for sale (not pending / contingent / coming soon / sold), with no bank-owned / short-sale evidence (`presend_gate.reo_reasons`), AND the sender's own `refusal()` (run on a copy with the hold flag
+    cleared, since every item is held on purpose) passes: live MX, brokerage match, state gate, no duplicate recipient or street. The MLS's own wording also counts (`BAD_MLS`: "Active Under Contract",
+    "Contingent", "Kick Out", "Hold", "Temp Off Market" ... are never LIVE). No row or any error is `NOT_FOUND` / `ERROR`, never `LIVE`. It changes NOTHING in the queue or the hold list; the verdicts go to
+    `data/sniper/live_verify_<day>.json` (chmod 600) and a table that ranks only CANDIDATES (the underwriter verified the ARV: 6+ comps, ARV <= 2.5x the ask, and the record is not dead_retail / no_deal /
+    under_contract / off_market), opening-not-under-half-the-ask first, then the smallest shortfall of buyer max to ask; live items with no verified ARV are counted under the table, never ranked
+    (the first draft ranked an unverified ARV of 3.6x the ask first). `--ids FILE` re-checks chosen items (held or not, live-checked before or not). Releasing anything stays a separate human decision.
+    First run 2026-11-29: 59 held offline-only Michigan items (the earlier "62" was a miscount: one carries the dead_retail mark and 26 more sniper items are hidden by the sender's one-item-per-recipient
+    dedupe) -> 56 live, 1 pending, 1 not on the market, 1 refused by the do-not-contact list; only 20 of the 56 had a verified ARV (the rest were unpriced, needs_comps in suburbs the City's open data does not cover,
+    or killed). The listing's own private data (`audit.raw` details: "Occupant Type", "Annual Tax Amount") is NOT in the verdict: scan it before choosing (several live candidates are tenant-occupied). `--plan` lists what would be checked with no network. Exclusions (agents or streets kept out of automated outreach) come
+    from the git-ignored `data/sniper/verify_exclusions.json` ({"streets": [...], "agents": [...]}), never from code (the public-repo guard forbids live streets in tracked files).
+  - **`queue_ops.py set <id> hand_only "<reason>"` plus `hold` is how an item is held permanently**: the sender honours `hand_only`, so `--release` can never auto-send it.
 - **Tests never touch Gmail**: tests/conftest.py points IMAP at a closed local port (WHOLESALING_IMAP_HOST / _PORT),
   and tests/test_gmail_autopilot.py serves messages from a fake IMAP connection and records sends on a fake SMTP.
 
