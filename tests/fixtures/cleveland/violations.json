@@ -1,0 +1,173 @@
+[
+ {
+  "V_PERMIT_ID": "V1",
+  "FILE_DATE": 1790899200000,
+  "RECORD_STATUS": "Open",
+  "ACTIVE_VIOLATION": "Yes",
+  "PARCEL_NUMBER": "90000001",
+  "TYPE_OF_VIOLATION": "Exterior Maintenance",
+  "OCCUPANCY_OR_USE": "1DU Single Family Residence"
+ },
+ {
+  "V_PERMIT_ID": "V2",
+  "FILE_DATE": 1736380800000,
+  "RECORD_STATUS": "Open",
+  "ACTIVE_VIOLATION": "Yes",
+  "PARCEL_NUMBER": "90000001",
+  "TYPE_OF_VIOLATION": "Interior Maintenance",
+  "OCCUPANCY_OR_USE": "1DU Single Family Residence"
+ },
+ {
+  "V_PERMIT_ID": "V3",
+  "FILE_DATE": 1790899200000,
+  "RECORD_STATUS": "Open",
+  "ACTIVE_VIOLATION": "Yes",
+  "PARCEL_NUMBER": "90000001",
+  "TYPE_OF_VIOLATION": "Fire Damage",
+  "OCCUPANCY_OR_USE": "1DU Single Family Residence"
+ },
+ {
+  "V_PERMIT_ID": "V3",
+  "FILE_DATE": 1790899200000,
+  "RECORD_STATUS": "Open",
+  "ACTIVE_VIOLATION": "Yes",
+  "PARCEL_NUMBER": "90000001",
+  "TYPE_OF_VIOLATION": "Fire Damage",
+  "OCCUPANCY_OR_USE": "1DU Single Family Residence"
+ },
+ {
+  "V_PERMIT_ID": "V4",
+  "FILE_DATE": 1790899200000,
+  "RECORD_STATUS": "Open",
+  "ACTIVE_VIOLATION": "Yes",
+  "PARCEL_NUMBER": "90000001",
+  "TYPE_OF_VIOLATION": "Condemnation - Main Structure",
+  "OCCUPANCY_OR_USE": "1DU Single Family Residence"
+ },
+ {
+  "V_PERMIT_ID": "V5",
+  "FILE_DATE": 1790899200000,
+  "RECORD_STATUS": "Closed",
+  "ACTIVE_VIOLATION": "No",
+  "PARCEL_NUMBER": "90000001",
+  "TYPE_OF_VIOLATION": "Exterior Maintenance",
+  "OCCUPANCY_OR_USE": "1DU Single Family Residence"
+ },
+ {
+  "V_PERMIT_ID": "V6",
+  "FILE_DATE": 1790899200000,
+  "RECORD_STATUS": "Open",
+  "ACTIVE_VIOLATION": "Yes",
+  "PARCEL_NUMBER": "90000002",
+  "TYPE_OF_VIOLATION": "Exterior Maintenance",
+  "OCCUPANCY_OR_USE": "1DU Single Family Residence"
+ },
+ {
+  "V_PERMIT_ID": "V7",
+  "FILE_DATE": 1790899200000,
+  "RECORD_STATUS": "Open",
+  "ACTIVE_VIOLATION": "Yes",
+  "PARCEL_NUMBER": "90000002",
+  "TYPE_OF_VIOLATION": "Failure to Register",
+  "OCCUPANCY_OR_USE": "1DU Single Family Residence"
+ },
+ {
+  "V_PERMIT_ID": "V8",
+  "FILE_DATE": 1790899200000,
+  "RECORD_STATUS": "Open",
+  "ACTIVE_VIOLATION": "Yes",
+  "PARCEL_NUMBER": "90000007",
+  "TYPE_OF_VIOLATION": "Failure to Register",
+  "OCCUPANCY_OR_USE": "1DU Single Family Residence"
+ },
+ {
+  "V_PERMIT_ID": "V9",
+  "FILE_DATE": 1790899200000,
+  "RECORD_STATUS": "Open",
+  "ACTIVE_VIOLATION": "Yes",
+  "PARCEL_NUMBER": "90000005",
+  "TYPE_OF_VIOLATION": "Exterior Maintenance",
+  "OCCUPANCY_OR_USE": "1DU Single Family Residence"
+ },
+ {
+  "V_PERMIT_ID": "V10",
+  "FILE_DATE": 1790899200000,
+  "RECORD_STATUS": "Open",
+  "ACTIVE_VIOLATION": "Yes",
+  "PARCEL_NUMBER": "90000005",
+  "TYPE_OF_VIOLATION": "Hazardous Conditions",
+  "OCCUPANCY_OR_USE": "1DU Single Family Residence"
+ },
+ {
+  "V_PERMIT_ID": "V11",
+  "FILE_DATE": 1790899200000,
+  "RECORD_STATUS": "Open",
+  "ACTIVE_VIOLATION": "Yes",
+  "PARCEL_NUMBER": "90000005",
+  "TYPE_OF_VIOLATION": "Exterior Maintenance",
+  "OCCUPANCY_OR_USE": "1DU Single Family Residence"
+ },
+ {
+  "V_PERMIT_ID": "V12",
+  "FILE_DATE": 1790899200000,
+  "RECORD_STATUS": "Open",
+  "ACTIVE_VIOLATION": "Yes",
+  "PARCEL_NUMBER": "90000013",
+  "TYPE_OF_VIOLATION": "Condemnation - Garage",
+  "OCCUPANCY_OR_USE": "1DU Single Family Residence"
+ },
+ {
+  "V_PERMIT_ID": "V13",
+  "FILE_DATE": 1790899200000,
+  "RECORD_STATUS": "Open",
+  "ACTIVE_VIOLATION": "Yes",
+  "PARCEL_NUMBER": "6000011",
+  "TYPE_OF_VIOLATION": "Plumbing",
+  "OCCUPANCY_OR_USE": "1DU Single Family Residence"
+ },
+ {
+  "V_PERMIT_ID": "V14",
+  "FILE_DATE": 1790899200000,
+  "RECORD_STATUS": "Open",
+  "ACTIVE_VIOLATION": "Yes",
+  "PARCEL_NUMBER": "00000000",
+  "TYPE_OF_VIOLATION": "Exterior Maintenance",
+  "OCCUPANCY_OR_USE": "1DU Single Family Residence"
+ },
+ {
+  "V_PERMIT_ID": "V15",
+  "FILE_DATE": 1790899200000,
+  "RECORD_STATUS": "Open",
+  "ACTIVE_VIOLATION": "Yes",
+  "PARCEL_NUMBER": null,
+  "TYPE_OF_VIOLATION": "Exterior Maintenance",
+  "OCCUPANCY_OR_USE": "1DU Single Family Residence"
+ },
+ {
+  "V_PERMIT_ID": "V16",
+  "FILE_DATE": 1790899200000,
+  "RECORD_STATUS": "Open",
+  "ACTIVE_VIOLATION": "Yes",
+  "PARCEL_NUMBER": "90000012",
+  "TYPE_OF_VIOLATION": "Exterior Maintenance",
+  "OCCUPANCY_OR_USE": "1DU Single Family Residence"
+ },
+ {
+  "V_PERMIT_ID": "V17",
+  "FILE_DATE": 1790899200000,
+  "RECORD_STATUS": "Open",
+  "ACTIVE_VIOLATION": "Yes",
+  "PARCEL_NUMBER": "90000003",
+  "TYPE_OF_VIOLATION": "Exterior Maintenance",
+  "OCCUPANCY_OR_USE": "1DU Single Family Residence"
+ },
+ {
+  "V_PERMIT_ID": "V18",
+  "FILE_DATE": 1790899200000,
+  "RECORD_STATUS": "Open",
+  "ACTIVE_VIOLATION": "Yes",
+  "PARCEL_NUMBER": "90000017",
+  "TYPE_OF_VIOLATION": "Vacate",
+  "OCCUPANCY_OR_USE": "1DU Single Family Residence"
+ }
+]

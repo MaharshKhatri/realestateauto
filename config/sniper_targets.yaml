@@ -19,7 +19,7 @@ ask_max: 350000
 property_types: [single_family, multi_family, duplex_triplex]
 max_candidates: 80            # staged per run, best first (BOM, then the biggest drops)
 verify_top: 40                # the best N get the live checks (MX record + the agent's own brokerage site); the rest only the offline checks
-max_minutes: 40               # stop pulling after this long
+max_minutes: 60               # stop pulling after this long (about 110 ZIPs at ~4 s each; targets are pulled in file order)
 land_ask_min: 15000        # vacant land (a target that lists `land` in its property_types) must sit in this band
 land_ask_max: 55000
 stale_dom: 60                 # a listing 60+ days on the market AND priced under 80% of its ZIP's median ($ per sq ft; land: the price) is a signal too
@@ -56,6 +56,70 @@ targets:                      # a ZIP per target (location is exactly what the s
   - {label: "Columbus 43219", location: "43219", state: OH, zips: ["43219"], ask_min: 40000, ask_max: 300000}
   - {label: "Columbus 43224", location: "43224", state: OH, zips: ["43224"], ask_min: 40000, ask_max: 300000}
   - {label: "Cincinnati 45227", location: "45227", state: OH, zips: ["45227"], ask_min: 40000, ask_max: 300000}
+  # Ohio expansion (2026-11-29, operator: uncapped OH / AL supply). ZIPs are the investor-heavy areas of each metro from general knowledge, NOT from data in this repo;
+  # the sender's state gate and R.C. 5301.95 wording still apply to anything sent. Cleveland, Dayton and Akron list low, so their floor is $25,000.
+  - {label: "Cleveland 44102", location: "44102", state: OH, zips: ["44102"], ask_min: 25000, ask_max: 250000}
+  - {label: "Cleveland 44103", location: "44103", state: OH, zips: ["44103"], ask_min: 25000, ask_max: 250000}
+  - {label: "Cleveland 44104", location: "44104", state: OH, zips: ["44104"], ask_min: 25000, ask_max: 250000}
+  - {label: "Cleveland 44105", location: "44105", state: OH, zips: ["44105"], ask_min: 25000, ask_max: 250000}
+  - {label: "Cleveland 44108", location: "44108", state: OH, zips: ["44108"], ask_min: 25000, ask_max: 250000}
+  - {label: "Cleveland 44109", location: "44109", state: OH, zips: ["44109"], ask_min: 25000, ask_max: 250000}
+  - {label: "Cleveland 44110", location: "44110", state: OH, zips: ["44110"], ask_min: 25000, ask_max: 250000}
+  - {label: "Cleveland 44111", location: "44111", state: OH, zips: ["44111"], ask_min: 25000, ask_max: 250000}
+  - {label: "Cleveland 44112", location: "44112", state: OH, zips: ["44112"], ask_min: 25000, ask_max: 250000}
+  - {label: "Cleveland 44119", location: "44119", state: OH, zips: ["44119"], ask_min: 25000, ask_max: 250000}
+  - {label: "Cleveland 44120", location: "44120", state: OH, zips: ["44120"], ask_min: 25000, ask_max: 250000}
+  - {label: "Cleveland 44127", location: "44127", state: OH, zips: ["44127"], ask_min: 25000, ask_max: 250000}
+  - {label: "Cleveland 44128", location: "44128", state: OH, zips: ["44128"], ask_min: 25000, ask_max: 250000}
+  - {label: "Cleveland 44135", location: "44135", state: OH, zips: ["44135"], ask_min: 25000, ask_max: 250000}
+  - {label: "Columbus 43201", location: "43201", state: OH, zips: ["43201"], ask_min: 40000, ask_max: 300000}
+  - {label: "Columbus 43207", location: "43207", state: OH, zips: ["43207"], ask_min: 40000, ask_max: 300000}
+  - {label: "Columbus 43211", location: "43211", state: OH, zips: ["43211"], ask_min: 40000, ask_max: 300000}
+  - {label: "Columbus 43223", location: "43223", state: OH, zips: ["43223"], ask_min: 40000, ask_max: 300000}
+  - {label: "Columbus 43227", location: "43227", state: OH, zips: ["43227"], ask_min: 40000, ask_max: 300000}
+  - {label: "Columbus 43228", location: "43228", state: OH, zips: ["43228"], ask_min: 40000, ask_max: 300000}
+  - {label: "Columbus 43229", location: "43229", state: OH, zips: ["43229"], ask_min: 40000, ask_max: 300000}
+  - {label: "Columbus 43232", location: "43232", state: OH, zips: ["43232"], ask_min: 40000, ask_max: 300000}
+  - {label: "Cincinnati 45205", location: "45205", state: OH, zips: ["45205"], ask_min: 40000, ask_max: 300000}
+  - {label: "Cincinnati 45211", location: "45211", state: OH, zips: ["45211"], ask_min: 40000, ask_max: 300000}
+  - {label: "Cincinnati 45214", location: "45214", state: OH, zips: ["45214"], ask_min: 40000, ask_max: 300000}
+  - {label: "Cincinnati 45216", location: "45216", state: OH, zips: ["45216"], ask_min: 40000, ask_max: 300000}
+  - {label: "Cincinnati 45217", location: "45217", state: OH, zips: ["45217"], ask_min: 40000, ask_max: 300000}
+  - {label: "Cincinnati 45223", location: "45223", state: OH, zips: ["45223"], ask_min: 40000, ask_max: 300000}
+  - {label: "Cincinnati 45224", location: "45224", state: OH, zips: ["45224"], ask_min: 40000, ask_max: 300000}
+  - {label: "Cincinnati 45225", location: "45225", state: OH, zips: ["45225"], ask_min: 40000, ask_max: 300000}
+  - {label: "Cincinnati 45229", location: "45229", state: OH, zips: ["45229"], ask_min: 40000, ask_max: 300000}
+  - {label: "Cincinnati 45237", location: "45237", state: OH, zips: ["45237"], ask_min: 40000, ask_max: 300000}
+  - {label: "Cincinnati 45238", location: "45238", state: OH, zips: ["45238"], ask_min: 40000, ask_max: 300000}
+  - {label: "Dayton 45402", location: "45402", state: OH, zips: ["45402"], ask_min: 25000, ask_max: 250000}
+  - {label: "Dayton 45403", location: "45403", state: OH, zips: ["45403"], ask_min: 25000, ask_max: 250000}
+  - {label: "Dayton 45404", location: "45404", state: OH, zips: ["45404"], ask_min: 25000, ask_max: 250000}
+  - {label: "Dayton 45405", location: "45405", state: OH, zips: ["45405"], ask_min: 25000, ask_max: 250000}
+  - {label: "Dayton 45406", location: "45406", state: OH, zips: ["45406"], ask_min: 25000, ask_max: 250000}
+  - {label: "Dayton 45410", location: "45410", state: OH, zips: ["45410"], ask_min: 25000, ask_max: 250000}
+  - {label: "Dayton 45414", location: "45414", state: OH, zips: ["45414"], ask_min: 25000, ask_max: 250000}
+  - {label: "Dayton 45417", location: "45417", state: OH, zips: ["45417"], ask_min: 25000, ask_max: 250000}
+  - {label: "Dayton 45420", location: "45420", state: OH, zips: ["45420"], ask_min: 25000, ask_max: 250000}
+  - {label: "Akron 44301", location: "44301", state: OH, zips: ["44301"], ask_min: 25000, ask_max: 250000}
+  - {label: "Akron 44302", location: "44302", state: OH, zips: ["44302"], ask_min: 25000, ask_max: 250000}
+  - {label: "Akron 44305", location: "44305", state: OH, zips: ["44305"], ask_min: 25000, ask_max: 250000}
+  - {label: "Akron 44306", location: "44306", state: OH, zips: ["44306"], ask_min: 25000, ask_max: 250000}
+  - {label: "Akron 44307", location: "44307", state: OH, zips: ["44307"], ask_min: 25000, ask_max: 250000}
+  - {label: "Akron 44310", location: "44310", state: OH, zips: ["44310"], ask_min: 25000, ask_max: 250000}
+  - {label: "Akron 44311", location: "44311", state: OH, zips: ["44311"], ask_min: 25000, ask_max: 250000}
+  - {label: "Akron 44312", location: "44312", state: OH, zips: ["44312"], ask_min: 25000, ask_max: 250000}
+  # Birmingham, Alabama (Ala. Code 8-42-2 notices apply to an offer or assignment marketing; the price-free availability opener is not marketing, the packet says the statute text is not on file)
+  - {label: "Birmingham 35204", location: "35204", state: AL, zips: ["35204"], ask_min: 25000, ask_max: 250000}
+  - {label: "Birmingham 35207", location: "35207", state: AL, zips: ["35207"], ask_min: 25000, ask_max: 250000}
+  - {label: "Birmingham 35208", location: "35208", state: AL, zips: ["35208"], ask_min: 25000, ask_max: 250000}
+  - {label: "Birmingham 35210", location: "35210", state: AL, zips: ["35210"], ask_min: 25000, ask_max: 250000}
+  - {label: "Birmingham 35211", location: "35211", state: AL, zips: ["35211"], ask_min: 25000, ask_max: 250000}
+  - {label: "Birmingham 35212", location: "35212", state: AL, zips: ["35212"], ask_min: 25000, ask_max: 250000}
+  - {label: "Birmingham 35217", location: "35217", state: AL, zips: ["35217"], ask_min: 25000, ask_max: 250000}
+  - {label: "Birmingham 35218", location: "35218", state: AL, zips: ["35218"], ask_min: 25000, ask_max: 250000}
+  - {label: "Birmingham 35224", location: "35224", state: AL, zips: ["35224"], ask_min: 25000, ask_max: 250000}
+  - {label: "Birmingham 35228", location: "35228", state: AL, zips: ["35228"], ask_min: 25000, ask_max: 250000}
+  - {label: "Birmingham 35235", location: "35235", state: AL, zips: ["35235"], ask_min: 25000, ask_max: 250000}
   # Milwaukee, Wisconsin (added 2026-11-27: Wis. Stat. 710.13 wholesaler notice applies to any offer; the price-free opener is a plain availability question)
   - {label: "Milwaukee 53206", location: "53206", state: WI, zips: ["53206"], ask_min: 30000, ask_max: 250000}
   - {label: "Milwaukee 53208", location: "53208", state: WI, zips: ["53208"], ask_min: 30000, ask_max: 250000}

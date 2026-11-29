@@ -430,9 +430,10 @@ RELEASE_DAYS = na.SNIPER_RELEASE_DAYS                       # Tuesday-Saturday: 
 EXCLUDE_PATH = SNIPER_DIR / "release_exclusions.json"       # git-ignored DATA, never code: {"streets": ["<street key>"...], "agents": ["<e-mail>" | "@domain" ...]}
 KILLED_RECORDS = {"demo_kill", "dead_retail", "no_deal", "under_contract", "off_market"}
 BAD_MLS = re.compile(r"contract|contingen|pending|kick|hold|option|backup|back[_ -]?up|offer|sold|closed|withdraw|cancel|expire|off[_ -]?market|temp|coming|delay", re.I)
-# An occupied house is not a clean opener: tenants, Section 8, a lease, month-to-month, "occupied", squatters, no showings / no access. Owner-occupant MARKETING copy
-# ("owner-occupant or investor") and "unoccupied" / "not occupied" are neutral. The structured field "Occupant Type" (Tenant / Owner) counts on its own.
-_OCC_NEUTRAL = re.compile(r"(?i)\bowner[- /]?occup\w*|\bun-?occupied\b|\bnot\s+(?:currently\s+)?occupied\b|\bnon[- ]?occupied\b|\bvacant\s+and\s+unoccupied\b")
+# A tenant-occupied house is not a clean opener: tenants, Section 8, a lease, month-to-month, a non-owner "occupied", squatters, no showings / no access / do not disturb. An
+# OWNER-occupied house IS allowed (operator 2026-11-29; the reply engine asks the seller's preferred move-out timing), and so are owner-occupant marketing copy and
+# "unoccupied" / "not occupied". The structured field "Occupant Type" counts when it says Tenant / squatter / partial.
+_OCC_NEUTRAL = re.compile(r"(?i)\b(?:owner|seller|homeowner)[- /]?occup\w*|\boccupied\s+by\s+(?:the\s+)?(?:owner|seller|homeowner)\b|\bun-?occupied\b|\bnot\s+(?:currently\s+)?occupied\b|\bnon[- ]?occupied\b|\bvacant\s+and\s+unoccupied\b")
 _OCC_WORDS = re.compile(r"(?i)\btenants?\b|\boccupied\b|\bsection\s*8\b|\bhousing\s+choice\b|\bleases?\b|\bleased\b|\bmonth[- ]to[- ]month\b|\brented\b|\bsquatters?\b|"
                         r"\bno\s+showings?\b|\bshowings?\s+(?:are\s+)?(?:not\s+allowed|on\s+hold|suspended)\b|\bdo\s+not\s+disturb\b|\bno\s+(?:interior\s+)?access\b")
 _OCC_KEYS = re.compile(r"(?i)possession|showing|occupan|access|tenant|lease")
@@ -442,7 +443,8 @@ _NOT_A_WHOLESALE_SELLER = re.compile(
     r"bank[- ]?owned|lender[- ]?owned|real\s*estate\s*owned|\breo\b|short[- ]?sale|\bforeclos|\bauction\b|"
     r"\b(?:50\s?%|fifty percent|one[- ]half|1/2|half)\s+(?:undivided\s+)?(?:interest|share|ownership)|\bundivided\s+(?:50|fifty|one[- ]half|1/2)|"
     r"tenants?[- ]in[- ]common|\bcondo(?:minium)?s?\b")
-_NEGATED = re.compile(r"(?i)short\s*sale\s*[-:]?\s*no\b|not\s+a\s+short\s*sale|no\s+short\s*sale|not\s+(?:a\s+)?(?:bank|lender)[- ]owned|no\s+hud")
+_NEGATED = re.compile(r"(?i)short\s*sale\s*[-:]?\s*(?:no|standard|none|n/?a|not\s+applicable|false)\b|not\s+a\s+short\s*sale|no\s+short\s*sale|not\s+(?:a\s+)?(?:bank|lender)[- ]owned|no\s+hud")
+# "Short Sale: Standard" (a Cleveland / Indianapolis MLS field) means an ordinary sale: 34 of 36 "ownership" holds on 2026-11-29's Ohio pass were this one phrase. "Short Sale: ThirdPartyApproval" / "Yes" still match.
 
 
 def _item_text(item: dict[str, Any]) -> str:
@@ -480,8 +482,44 @@ def exclusion_problem(item: dict[str, Any], ex: dict[str, list[str]]) -> str | N
     return None
 
 
+MULTI_TYPES = ("multi_family", "duplex_triplex")
+_MULTI_WORDS = re.compile(r"(?i)\b(?:duplex|triplex|fourplex|quadplex|quad-?plex|(?:2|two|3|three|4|four)[- ]?(?:family|unit|flat)s?|multi[- ]?family)\b")
+MIN_BUYER_MAX = 15_000                                      # an underwritten deal whose buyer maximum is under this is unworkable ...
+MIN_BUYER_MAX_SHARE = 0.55                                  # ... and so is one whose buyer maximum is under this share of the ask (operator 2026-11-29)
+
+
+def multi_unit_problem(item: dict[str, Any]) -> str | None:
+    """A Michigan 2-4 unit house is never auto-released: the Detroit duplex comps run about 27.5% high and the rent roll decides the number."""
+    if str(item.get("state") or "").upper() != "MI":
+        return None
+    raw = (item.get("audit") or {}).get("raw") or {}
+    desc = str(((raw.get("description") or {}).get("text")) or "")
+    ptype = str((item.get("sniper") or {}).get("property_type") or ((raw.get("description") or {}).get("type")) or "")
+    if item.get("unit_branch") == "multi" or ptype in MULTI_TYPES:
+        return f"2-4 unit house ({item.get('unit_branch') or ptype})"
+    if re.search(r"(?i)\b2-4 unit house\b", str(item.get("uw_notes") or "")):                  # the underwriter read the ASSESSOR's use code: a duplex listed as "single family", priced with no comps (needs_comps, no unit_branch)
+        return "2-4 unit house (the underwriter's note)"
+    m = _MULTI_WORDS.search(desc)
+    return f"'{m.group(0)}' in the listing" if m else None
+
+
+def underwater_problem(item: dict[str, Any]) -> str | None:
+    """An underwritten deal that cannot work: the buyer maximum is under $15,000 or under 55% of the ask. Not underwritten (no buyer maximum on record) = no verdict, so it passes;
+    an unverified ARV alone is NOT a reason (a real gem can read 2.5x its ask)."""
+    bm, ask = item.get("buyer_max"), item.get("ask") or ((item.get("sniper") or {}).get("metrics") or {}).get("ask")
+    if bm is None or not isinstance(bm, (int, float)):
+        return None
+    if bm < MIN_BUYER_MAX:
+        return f"buyer maximum ${bm:,.0f} is under ${MIN_BUYER_MAX:,}"
+    if ask and bm < MIN_BUYER_MAX_SHARE * float(ask):
+        return f"buyer maximum ${bm:,.0f} is under {MIN_BUYER_MAX_SHARE:.0%} of the ${float(ask):,.0f} ask"
+    return None
+
+
 def record_problem(item: dict[str, Any]) -> str | None:
-    """A killed underwriting record (dead_retail, demo_kill, no_deal ...) or an operator mark: never auto-released."""
+    """A killed underwriting record (dead_retail, demo_kill, no_deal ...), an operator mark, or the operator's own MLS check that says REO (`reo_manual_dc`): never auto-released."""
+    if item.get("reo_manual_dc"):
+        return "reo_manual_dc: the operator's MLS check shows REO / bank-owned (a manual double-close deal, never auto-released)"
     if item.get("record_state") in KILLED_RECORDS:
         return f"underwriting record is {item['record_state']}"
     if item.get("operator_state"):
@@ -510,7 +548,7 @@ def occupancy_problem(item: dict[str, Any]) -> str | None:
         for t in d.get("text") or []:
             k, _, v = str(t).partition(":")
             if re.search(r"(?i)occupant\s*type", k):
-                if re.search(r"(?i)tenant|owner|squatter|partial", v):
+                if re.search(r"(?i)tenant|squatter|partial", v):                  # Occupant Type: Owner is allowed (operator 2026-11-29); the reply engine asks about move-out timing
                     return f"Occupant Type: {v.strip()[:20]}"
             elif _OCC_KEYS.search(k):
                 texts.append(v)
@@ -566,7 +604,7 @@ def auto_release_clean(day: str, *, limit: int = DEFAULT_RELEASE_LIMIT, now: dat
     """Release ONLY the clean, strong openers staged on `day`, best first, never more than `limit` and never more than the mailboxes can send.
 
     Clean = every rule: not NJ, not hand-only, not on a dead / sold / under-contract thread, not Land Bank / government / lender-owned / bank-owned / short sale /
-    partial interest / condo, not tenant-occupied / occupied / Section 8 / leased / no-showing, not pending, not a killed underwriting record (dead_retail, demo_kill ...), not on the
+    partial interest / condo, not tenant-occupied / Section 8 / leased / no-showing (owner-occupied is allowed), not pending, not a Michigan 2-4 unit, not an underwritten deal whose buyer maximum is under $15,000 or 55% of the ask, not a killed underwriting record (dead_retail, demo_kill ...) or an operator `reo_manual_dc` flag, not on the
     operator's exclusion list, a BOM or a 10%+ drop or a STALE under $100,000 AND ask $/sq ft <= 0.70 of the same-ZIP median, one opener per recipient, and the sender's own
     full pre-send gate (`refusal`: live MX, current brokerage, REO, role / AOL / retired / bounced / do-not-contact, already written to from any mailbox, the state gate
     with its attorney-clearance flag) says go. Everything else stays held, with the reason. `extra` = items staged in memory (a dry run); `dry_run` writes nothing.
@@ -599,6 +637,10 @@ def auto_release_clean(day: str, *, limit: int = DEFAULT_RELEASE_LIMIT, now: dat
             stay.append((it, "status", why))
         elif (why := ownership_problem(it)):
             stay.append((it, "ownership", why))
+        elif (why := multi_unit_problem(it)):
+            stay.append((it, "multi_unit", why))
+        elif (why := underwater_problem(it)):
+            stay.append((it, "underwater", why))
         elif (why := occupancy_problem(it)):
             stay.append((it, "occupied", why))
         elif (why := exclusion_problem(it, ex)):

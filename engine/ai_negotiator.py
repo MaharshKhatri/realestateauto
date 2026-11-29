@@ -402,6 +402,19 @@ def compute_allowed_actions(track: str, lad: Ladder, ls: dict[str, Any], si: dic
     return [a for a in ALL_ACTIONS if a in acts]
 
 
+def owner_occupied(item: dict[str, Any]) -> bool:
+    """The seller lives there: the operator's own flag, or the listing's structured `Occupant Type: Owner` (never a tenant: that has its own playbook line)."""
+    if item.get("owner_occupied") is True:
+        return True
+    raw = (item.get("audit") or {}).get("raw") or {}
+    for d in raw.get("details") or []:
+        for t in d.get("text") or []:
+            k, _, v = str(t).partition(":")
+            if re.search(r"(?i)occupant\s*type", k):
+                return bool(re.search(r"(?i)\bowner\b", v)) and not re.search(r"(?i)tenant", v)
+    return False
+
+
 def copy_lines(item: dict[str, Any]) -> dict[str, str]:
     c = dict(spec.COPY_LINES)
     pof = c.pop("pof_line_with_letter")
@@ -449,7 +462,8 @@ def build_deal_facts(c: Ctx) -> tuple[dict[str, Any], Ladder, tuple[int | None, 
                      "beds": neg.get("beds"), "baths": neg.get("baths"), "sqft": neg.get("sqft"), "year_built": neg.get("year_built"), "units": neg.get("units") or item.get("units"),
                      "condition_tier": item.get("condition_tier") or "unknown", "condition_notes": [str((item.get("audit") or {}).get("condition") or neg.get("condition") or "")][:1] if ((item.get("audit") or {}).get("condition") or neg.get("condition")) else []},
         "listing": {"ask": item.get("ask"), "days_on_market": neg.get("dom") or (item.get("sniper") or {}).get("metrics", {}).get("dom"), "status": item.get("listing_status") or "active",
-                    "price_history": list(item.get("price_history") or [])[:5], "occupancy": item.get("occupancy") or ("vacant" if neg.get("vacant") else "unknown"), "access": item.get("access") or ""},
+                    "price_history": list(item.get("price_history") or [])[:5], "occupancy": item.get("occupancy") or ("owner_occupied" if owner_occupied(item) else "vacant" if neg.get("vacant") else "unknown"),
+                    "owner_occupied": owner_occupied(item), "access": item.get("access") or ""},
         "pricing": pricing,
         "comps": comps if can_cite else [],
         "ladder": {"stage": ("best_final_sent" if ls["best_final_sent"] else "opening_sent" if ls["opening_sent"] else "none"), "opening_sent": ls["opening_sent"], "best_final_sent": ls["best_final_sent"],
@@ -1090,6 +1104,34 @@ def mi_status_line(state: str) -> str | None:
             ".venv/bin/python -m engine.mi_deal_counter --record \"<short label>\" --kind assignment|double_close|purchase")
 
 
+def _contract_packet_lines(c: Ctx, price: int | None, derived: Derived, facts: dict[str, Any]) -> list[str]:
+    """Build the contract + statutory-disclosure packet (scripts/contract_packet_builder.py) the second a price inside the ceiling is agreed, and return its short summary for the
+    e-mail. Drafts only: nothing is signed or sent. Any failure here is a line in the e-mail, never a stopped alert."""
+    if not price:
+        return ["PACKET: no agreed price was stated, so none was built."]
+    try:
+        import sys as _sys
+        _scripts = str(Path(__file__).resolve().parent.parent / "scripts")
+        if _scripts not in _sys.path:
+            _sys.path.insert(0, _scripts)
+        import contract_packet_builder as cpb
+        lad, item = derived.ladder, c.item
+        inp = cpb.inputs_from_item(item, int(price), c.state)
+        inp.deal_id = str(item.get("id") or c.key)
+        inp.street, inp.city, inp.zip_ = c.street, str(item.get("city") or c.rec.get("city") or ""), str(item.get("zip") or c.rec.get("zip") or "")
+        if lad.numbers_allowed:
+            inp.ask, inp.arv, inp.rehab, inp.buyer_max, inp.ceiling = int(lad.ask or 0) or inp.ask, int(lad.arv), int(lad.rehab), int(lad.buyer_max), int(lad.ceiling)
+        inp.owner_occupied = owner_occupied(item)
+        inp.partners = list(c.partners or [])
+        inp.agent_name = c.inb.sender_name or inp.agent_name
+        mi = mi_status_line(c.state)
+        inp.mi_counter = mi or ""
+        res = cpb.build_packet(inp)
+        return list(res["summary"])
+    except Exception as exc:                                           # noqa: BLE001 - the alert always goes out
+        return [f"PACKET NOT BUILT ({type(exc).__name__}): write the agreement by hand from the terms above."]
+
+
 def packet_ready_to_sign(c: Ctx, decision: dict[str, Any], derived: Derived, facts: dict[str, Any]) -> tuple[str, str]:
     item, lad = c.item, derived.ladder
     price = derived.their_price
@@ -1108,6 +1150,7 @@ def packet_ready_to_sign(c: Ctx, decision: dict[str, Any], derived: Derived, fac
     if c.state not in STATE_PACKET and not mi:
         lines.append(f"{c.state}: no extra statutory packet line on file; confirm with your attorney.")
     buyers = top_buyers(c.partners, c.state, str(item.get("city") or c.rec.get("city") or ""), str(item.get("zip") or ""))
+    lines += ["", *_contract_packet_lines(c, price, derived, facts)]
     lines += ["", "TOP BUYERS ON FILE: " + ("; ".join(buyers) if buyers else "none on file for this ZIP"), "",
               "ONE-TAP HOLDING REPLY (optional, non-binding; nothing was sent):", HOLDING_REPLY, "",
               f"Reasoning (AI): {decision['decision']['reasoning_short']}", "The AI has stopped on this thread: it is yours now. Nothing binding was sent."]

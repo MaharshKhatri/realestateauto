@@ -2730,14 +2730,41 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     - **Self-feeding supply** (`bom_price_drop_sniper.auto_release_clean`, control `--auto-release-clean on --limit 15`): Tuesday-Saturday only (`RELEASE_DAYS`; Monday is the operator's own timer, Sunday is closed
       to cold mail), at most `MAX_AUTO_RELEASE` 15 a day (the daemon clamps any larger `--limit`; a hand run may ask for more). New filters on top of the old ones: a killed record (`dead_retail`, `demo_kill`,
       `no_deal`, `under_contract`, `off_market`) or an operator mark (`record_problem`); pending / contingent / "Active Under Contract" wording (`status_problem`, `BAD_MLS`, shared with `mi_live_verify`);
-      occupancy (`occupancy_problem`): the structured `Occupant Type` of Tenant / Owner / squatter, or remarks / possession / showing fields that say tenant, occupied, Section 8, lease, month-to-month, rented,
-      no showings, do not disturb, no access (owner-occupant marketing copy, "unoccupied" and "not occupied" are neutral); and the git-ignored `data/sniper/release_exclusions.json` (`{"streets", "agents"}`,
+      occupancy (`occupancy_problem`): the structured `Occupant Type` of Tenant / squatter / partial, or remarks / possession / showing fields that say tenant, a non-owner "occupied", Section 8, lease, month-to-month, rented,
+      no showings, do not disturb, no access (OWNER-occupied is allowed since 2026-11-29, and so are owner-occupant marketing copy, "unoccupied" and "not occupied"); and the git-ignored `data/sniper/release_exclusions.json` (`{"streets", "agents"}`,
       read by `release_exclusions`; never in code: it holds one agent's listings the operator keeps out and a buyer-agent route the operator protects). REO / short sale / Land Bank / condo / partial
       interest stay out as before.
     - **`llm_mode`** (`mail_hub.py --llm-mode off|shadow|price_free_live|priced_live|status`, control file key in `auto_negotiator_control.json`) stays `price_free_live`: price-free replies go by themselves in the auto
       states, numbers never. To let numbers go (MI / OH / IN / TN only): `.venv/bin/python scripts/mail_hub.py --llm-mode priced_live`; back: `--llm-mode price_free_live`. READY-TO-SIGN, CALL-REQUIRED, THIN-DEAL
       and REVIEW always stay the operator's.
     - **Installing homeharvest on the VM made the daily sniper real there**: before it, the VM's 6:30 AM sniper could not pull; from 2026-11-30 it stages (held) every morning and, Tuesday-Saturday, releases the clean ones.
+  - **Autonomy upgrades 2, 2026-11-29 PM** (`tests/test_sniper_auto_release.py`, `test_ai_negotiator.py -k owner`, `test_contract_packet_builder.py`, `test_cleveland_distress_engine.py`, `test_sniper_targets_config.py`):
+    - **Clean-release decisions**: NOT `arv_verified` (a real Detroit gem can read about 2.5x its ask); instead deterministic skips: a killed record or the operator's `reo_manual_dc` flag (a REO the operator
+      handles by hand as a double close; set with `queue_ops.py set <id> reo_manual_dc true --json`, a boolean: without `--json` the CLI stores the STRING "true"), a Michigan 2-4 unit (`multi_unit_problem`, the Detroit duplex
+      comps run about 27.5% high), and an underwritten deal whose `buyer_max` is under $15,000 or under 55% of the ask (`underwater_problem`; no `buyer_max` on record = no verdict, it passes). Owner-occupied houses are
+      allowed; `DEAL_FACTS.listing.owner_occupied` (`ai_negotiator.owner_occupied`: the operator flag or the listing's `Occupant Type: Owner`) makes the reply engine ask ONCE, politely, about move-out timing (one line in
+      `negotiator_spec.PROMPT_ADDENDUM`; the operator's verbatim spec prompt is pinned by a test and untouched). The flag adds no number to what the model sees.
+    - **`Short Sale: Standard` is an ordinary sale** (`_NEGATED`): that one MLS phrase made 34 of 36 "ownership" holds on the first Ohio pass and had held the Indianapolis items; `Short Sale: ThirdPartyApproval` / `Yes` still hold.
+    - **`scripts/contract_packet_builder.py`** (wired into `ai_negotiator.packet_ready_to_sign` through `_contract_packet_lines`): the second a seller agrees to a price inside the ceiling the READY-TO-SIGN alert also writes
+      `data/ready_to_sign/<deal id>/` (git-ignored, chmod 700 / 600): `psa_draft.md` (one-page as-is agreement: 10 business days of inspection, earnest money after the inspection or by the assignee, seller pays liens and the statutory
+      transfer tax, close by `CLOSE_BY` 2026-12-30, "NOT SIGNED"), `disclosure_<ST>.md`, `analysis.md` (comps, rehab tier, assignment vs a no-LLC double close with transactional funding, top 3 buyers) and `summary.txt` (the
+      block that goes into the e-mail). It NEVER signs, sends or binds anything (a test fails on any send or signing code): the binding signature is the operator's own act. Statute text is used only where the repo holds it:
+      Ohio R.C. 5301.95 and Texas verbatim from `config/statutory_disclosures.yaml` (hash-checked; a failed check = "TEXT NOT AVAILABLE", fail closed), Indiana's exact sentence and name lines from the send gate, Wisconsin 710.13
+      as a labeled paraphrase of the repo's notes, Michigan's assignment disclosure plus Seller Disclosure and pre-1978 lead-paint CHECKLISTS (not statute text), and Alabama 8-42-2: the packet says the text is NOT on file and
+      invents none. The Michigan UETA citation in the operator's brief (MCL 450.844(b)) was NOT verified and appears nowhere. Every rate in the double-close table is labeled with its source: funding 1.5% of the first purchase
+      (the operator's note for the transactional lender listed in `docs/nj_closing_team.md`), a flat second settlement, and APPROXIMATE transfer-tax rates from general knowledge (not verified; title confirms). Buyers: Detroit
+      leaderboard CSVs by ZIP (`data/detroit/buyer_leaderboard_*.csv`, copied to the VM by hand: git-ignored data) then the buyer queue by market. A failure to build is a line in the alert ("PACKET NOT BUILT"), never a stopped alert.
+    - **`scripts/cleveland_distress_engine.py`** (read-only; Top 25 private absentee-LLC targets): ONE layer carries owner, mailing address, tax delinquency and violation counts together, the City's "Property Insights Dataset"
+      (`Parcel_Analytics_(PUBLIC_DRAFT_)` FeatureServer on services3.arcgis.com, 162,816 parcels); violations (`Complaint_Violation_Notices`) and condemnations (`Current_Condemnations`) join by parcel number; liquid ZIPs are
+      measured from the layer's own company purchases, not guessed; 100-point score (condemnation 20, open physical violations 20, tax delinquency 20, absentee 20, entity 10, liquid ZIP 10). It never requests the portal host
+      (robots `Crawl-delay: 60`); services3.arcgis.com answers robots.txt with HTTP 403 (an API gateway), which the engine reads as "no restrictions" per RFC 9309, the Detroit engine's stance: `--strict-robots` makes it refuse
+      instead. Output: `data/cleveland/targets_<date>.csv` (git-ignored). Limits: "open" is the City's flag, not a court record; several condemnations are years old and the layer has no demolition check; county market values
+      are not our value; no pre-foreclosure or Board of Revision data, no Secretary of State lookup.
+    - **Metro coverage** (`config/sniper_targets.yaml`, 107 ZIP targets, `max_minutes` 60): added Cleveland, Dayton, Akron, more Columbus and Cincinnati, and Birmingham AL (the ZIPs are the investor areas of each metro from general
+      knowledge, not from data in this repo). The first Cleveland / Columbus pass staged 80 openers HELD (6,004 listings pulled, no refusal, about 3 minutes). Alabama's statutory text is not on file: the price-free opener only.
+    - **`mi_live_verify.py` writes one results file per run** (`live_verify_<day>_<HHMMSS>.json`): a one-item re-check had overwritten a 32-item result.
+    - **The brain's Opus audit cost $0.73 against a modeled worst case of $0.40**: its input was 127,760 tokens, above the 100,000-token long-prompt tier (`anthropic_client.LONG_PROMPT_TOKENS`), which the worst-case model priced
+      at the standard rate. The audit is weekly and inside every cap; trim its input or model the long tier before adding more Opus jobs.
 - **Tests never touch Gmail**: tests/conftest.py points IMAP at a closed local port (WHOLESALING_IMAP_HOST / _PORT),
   and tests/test_gmail_autopilot.py serves messages from a fake IMAP connection and records sends on a fake SMTP.
 

@@ -81,6 +81,7 @@ PROMPT_ADDENDUM = """LENGTH AND FORM (software rules, checked in code)
 - Never use these words or phrases: reach out, reaching out, touch base, circle back, opportunity, excited, kindly, formal, leverage, hope this finds you well.
 - SEND_PRICE_FREE_REPLY, ASK_FACTS, ASK_SELLER_NET, OFFER_BACKUP, KILL_AND_PIVOT and BUYER_REPLY are price-free: use no placeholder that stands for money in them ({OPENING}, {CEILING}, {RESTATE_LAST}, {THEIR_NUMBER}, {ARV_LOW}, {ARV_HIGH}, {REHAB}, {COMP_1}, {COMP_2}, {COMP_3}). To state our number, choose SEND_OPENING or SEND_BEST_AND_FINAL.
 - When they raise representation (a buyer's agent, "are you an agent or a realtor", "do you have an agent"): choose SEND_PRICE_FREE_REPLY, use DEAL_FACTS.copy.unrepresented_line word for word, then ask the one next question. This is a clear case, so it needs no hesitation.
+- When DEAL_FACTS.listing.owner_occupied is true (the seller lives there): in your next reply, politely ask once what move-out or possession timing the seller would prefer (a flexible closing date is a term we can give). Do not ask again after they answered, and never press.
 - If you are unsure what the sender means, choose ESCALATE_REVIEW and say why in reasoning_short; do not guess."""
 
 SYSTEM_PROMPT = SPEC_SYSTEM_PROMPT + "\n\n" + PROMPT_ADDENDUM

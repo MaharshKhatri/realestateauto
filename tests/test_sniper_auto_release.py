@@ -396,7 +396,7 @@ def with_details(item, *lines):
     return item
 
 
-@pytest.mark.parametrize("line,hit", [("Occupant Type: Tenant", True), ("Occupant Type: Owner", True), ("Occupant Type: Vacant", False), ("Possession: Subject to tenant rights", True),
+@pytest.mark.parametrize("line,hit", [("Occupant Type: Tenant", True), ("Occupant Type: Owner", False), ("Occupant Type: Vacant", False), ("Possession: Subject to tenant rights", True),
                                       ("Showing Instructions: Call agent, lockbox on door", False), ("Possession: At Close", False)])
 def test_occupancy_reads_the_structured_fields(line, hit):
     it = with_details({"audit": {"raw": {"description": {"text": "A solid house."}}}}, line)
@@ -406,7 +406,8 @@ def test_occupancy_reads_the_structured_fields(line, hit):
 @pytest.mark.parametrize("text,hit", [("Tenant occupied, month to month.", True), ("Currently occupied, 24 hour notice.", True), ("Section 8 tenants in place.", True), ("Lease runs to June.", True),
                                       ("No showings until further notice.", True), ("Please do not disturb the occupants.", True), ("Do not disturb the tenant.", True),
                                       ("Great for an owner-occupant or an investor.", False), ("Investor or Owner Occupied opportunity!", False), ("Vacant and unoccupied, easy access.", False),
-                                      ("The house is not occupied.", False), ("Fixer upper, cash only, as-is.", False)])
+                                      ("The house is not occupied.", False), ("Fixer upper, cash only, as-is.", False),
+                                      ("Currently occupied by the owner, 48 hours notice.", False), ("Seller occupied, flexible closing.", False), ("Currently occupied, call first.", True)])
 def test_occupancy_reads_remarks_but_not_owner_occupant_marketing(text, hit):
     assert bool(lsn().occupancy_problem({"audit": {"raw": {"description": {"text": text}}}})) is hit
 
@@ -446,3 +447,70 @@ def test_the_clean_release_keeps_occupied_pending_killed_and_excluded_openers_he
     assert [r["street"] for r in res["released"]] == ["1 Vacant Ct"]
     assert codes(res) == {"2 Tenant Ct": "occupied", "3 Eight Ct": "occupied", "4 Quiet Ct": "occupied", "5 Pend Ct": "status", "6 Dead Ct": "record", "7 Barred Ct": "excluded"}
     assert held_ids(na) == {i["id"] for i in (tenant, s8, noshow, pending, killed, barred)}
+
+
+# -- 2026-11-29 (2): owner-occupied is allowed; REO flag; Michigan 2-4 units; unworkable underwriting ---------------------------------------
+def test_an_owner_occupied_house_is_released_and_a_tenant_one_is_not(na):
+    ls = lsn()
+    owner = with_details(staged(ls, street="1 Owner Ct"), "Occupant Type: Owner")
+    tenant = with_details(staged(ls, street="2 Tenant Ct"), "Occupant Type: Tenant")
+    put(ls, owner, tenant)
+    res = go(na, ls, exclusions={"streets": [], "agents": []})
+    assert [r["street"] for r in res["released"]] == ["1 Owner Ct"] and codes(res) == {"2 Tenant Ct": "occupied"}
+
+
+@pytest.mark.parametrize("ptype,desc,hit", [("multi_family", "Fixer.", True), ("duplex_triplex", "Fixer.", True), ("single_family", "Great duplex for an investor.", True),
+                                            ("single_family", "A 3 unit building, as-is.", True), ("single_family", "Two-family brick, needs work.", True),
+                                            ("single_family", "Fixer bungalow, cash only.", False), ("single_family", "Duplex-style windows are new.", True)])
+def test_a_michigan_2_to_4_unit_is_never_auto_released(ptype, desc, hit):
+    it = {"state": "MI", "sniper": {"property_type": ptype}, "audit": {"raw": {"description": {"text": desc}}}}
+    assert bool(lsn().multi_unit_problem(it)) is hit
+    assert lsn().multi_unit_problem({**it, "state": "OH"}) is None                                      # the +27.5% Detroit comp bias is a Michigan fact
+    assert lsn().multi_unit_problem({"state": "MI", "unit_branch": "multi", "audit": {"raw": {}}})
+
+
+@pytest.mark.parametrize("bm,ask,hit", [(9_000, 18_500, True), (14_999, 20_000, True), (15_000, 20_000, False), (37_000, 39_000, False), (25_000, 60_000, True),
+                                        (32_000, 65_000, True), (33_000, 60_000, False), (None, 50_000, False), (0, 50_000, True), (45_000, 80_000, False), (43_999, 80_000, True)])
+def test_an_underwritten_deal_with_a_tiny_buyer_max_is_unworkable_and_an_unpriced_one_has_no_verdict(bm, ask, hit):
+    it = {"ask": ask} | ({"buyer_max": bm} if bm is not None else {})
+    assert bool(lsn().underwater_problem(it)) is hit
+
+
+def test_an_unverified_arv_alone_is_not_a_reason_to_hold(na):
+    ls = lsn()
+    gem = staged(ls, street="3 Gem Ct", ask=39_000)
+    gem.update({"arv": 98_000, "arv_verified": False, "buyer_max": 37_000, "record_state": "underwritten"})            # ARV about 2.5x the ask: the gate says unverified, the deal is real
+    put(ls, gem)
+    assert [r["street"] for r in go(na, ls, exclusions={"streets": [], "agents": []})["released"]] == ["3 Gem Ct"]
+
+
+def test_the_operators_reo_flag_a_duplex_and_an_underwater_deal_stay_held_with_their_own_codes(na):
+    ls = lsn()
+    clean = staged(ls, street="1 Fine Ct", ask=50_000)
+    clean.update({"buyer_max": 45_000, "record_state": "underwritten"})
+    reo = staged(ls, street="2 Reo Ct")
+    reo["reo_manual_dc"] = True
+    duplex = staged(ls, street="3 Plex Ct", state="MI")
+    duplex["sniper"]["property_type"] = "multi_family"
+    under = staged(ls, street="4 Deep Ct", ask=18_500)
+    under.update({"buyer_max": 9_000, "record_state": "underwritten"})
+    put(ls, clean, reo, duplex, under)
+    res = go(na, ls, exclusions={"streets": [], "agents": []})
+    assert [r["street"] for r in res["released"]] == ["1 Fine Ct"]
+    assert codes(res) == {"2 Reo Ct": "record", "3 Plex Ct": "multi_unit", "4 Deep Ct": "underwater"}
+    assert "reo_manual_dc" in next(x["why"] for x in res["stayed"] if x["street"] == "2 Reo Ct")
+
+
+@pytest.mark.parametrize("line,hit", [("Short Sale: Standard", False), ("Short Sale: No", False), ("Short Sale - None", False), ("Short Sale: N/A", False), ("Short Sale: ThirdPartyApproval", True),
+                                      ("Short Sale: Yes", True), ("Special Listing Conditions: Short Sale", True), ("Bank owned REO, as-is", True), ("Not a short sale. Fixer.", False)])
+def test_short_sale_standard_is_an_ordinary_sale_but_a_real_short_sale_is_still_held(line, hit):
+    it = {"audit": {"raw": {"description": {"text": "A fixer."}, "details": [{"text": [line]}]}}, "sniper": {}}
+    assert bool(lsn().ownership_problem(it)) is hit
+
+
+def test_a_duplex_the_underwriter_found_in_the_assessor_data_is_held_even_when_the_listing_says_single_family_and_no_unit_branch_was_set():
+    it = {"state": "MI", "sniper": {"property_type": "single_family"}, "audit": {"raw": {"description": {"text": "Fixer."}}}, "record_state": "needs_comps",
+          "uw_notes": "2-4 unit house: only 2 valid 2-4 unit comps within 1.5 mi (need 6); never auto-priced"}
+    assert "underwriter" in lsn().multi_unit_problem(it)
+    assert lsn().multi_unit_problem({**it, "uw_notes": "medium scope (model medium), confidence low"}) is None
+    assert lsn().multi_unit_problem({**it, "state": "OH"}) is None

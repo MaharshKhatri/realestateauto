@@ -188,10 +188,11 @@ def run(items: list[dict[str, Any]], fetch: Callable[[str], list[dict[str, Any]]
     return results
 
 
-def write_sidecar(results: list[dict[str, Any]], day: str, out_dir: Path | None = None) -> Path:
+def write_sidecar(results: list[dict[str, Any]], day: str, out_dir: Path | None = None, stamp: str | None = None) -> Path:
+    """One file per RUN (live_verify_<day>_<HHMMSS>.json): a second run the same day never overwrites the first (2026-11-29 a one-item check replaced a 32-item result)."""
     d = out_dir or OUT_DIR
     d.mkdir(parents=True, exist_ok=True)
-    path = d / f"live_verify_{day}.json"
+    path = d / f"live_verify_{day}_{stamp or datetime.now(timezone.utc).strftime('%H%M%S')}.json"
     na.atomic_write_json(path, {"day": day, "results": results})
     os.chmod(path, 0o600)
     return path

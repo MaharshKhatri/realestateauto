@@ -195,3 +195,9 @@ def test_the_gate_is_asked_about_a_copy_without_the_hold_flag_and_the_item_itsel
     r = mv.judge(it, [row(1)], None, NOON)
     assert seen == [False] and r["verdict"] == "LIVE"                            # a held-on-purpose item is judged on the gate's other rules
     assert it["held"] is True                                                    # the caller's item (and so the queue) is never edited
+
+
+def test_a_second_run_the_same_day_never_overwrites_the_first(tmp_path):
+    a = mv.write_sidecar([{"id": "a", "verdict": "LIVE"}], "20261129", tmp_path, stamp="101010")
+    b = mv.write_sidecar([{"id": "b", "verdict": "LIVE"}], "20261129", tmp_path, stamp="101011")
+    assert a != b and json.loads(a.read_text())["results"][0]["id"] == "a" and json.loads(b.read_text())["results"][0]["id"] == "b"

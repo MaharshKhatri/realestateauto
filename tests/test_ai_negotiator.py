@@ -41,6 +41,7 @@ def ai(hub, monkeypatch, tmp_path):                                             
     monkeypatch.setenv("ANTHROPIC_API_KEY", KEY)
     monkeypatch.setenv("AI_LEDGER_PATH", str(tmp_path / "ledger.json"))
     monkeypatch.setenv("AI_MEMORY_PATH", str(tmp_path / "memory.md"))
+    monkeypatch.setenv("READY_TO_SIGN_DIR", str(tmp_path / "rts"))               # a test never writes packets into the real data folder
     from engine import ai_negotiator
     monkeypatch.setattr(ai_negotiator, "TRANSPORT", None)
     monkeypatch.setattr(ai_negotiator, "STRICT_DIGITS", False)
@@ -1577,3 +1578,64 @@ def test_the_send_gate_itself_refuses_a_phone_number_in_an_automatic_reply_unles
     body = ai.hub.an.with_footer("Hi Pat,\n\nThanks. Call me on 313-555-0142 whenever.", state="MI", account=io.account("pool3"))
     res = ai.hub.an.send_reply(m, body, io=io, st=st, idx=idx, now=MON_10, auto=True, dry_run=True, state="MI")
     assert not res.ok and any("phone number" in p for p in res.problems)
+
+
+# -- 2026-11-29: owner-occupied sellers (DEAL_FACTS.listing.owner_occupied + the one-time move-out question) -----------------------------------
+OWNER_RAW = {"audit": {"raw": {"details": [{"category": "Private Data", "text": ["Occupant Type: Owner", "Possession: At Close"]}]}}}
+TENANT_RAW = {"audit": {"raw": {"details": [{"category": "Private Data", "text": ["Occupant Type: Tenant"]}]}}}
+
+
+def test_deal_facts_say_when_the_seller_lives_there_and_only_then(ai):
+    _, owner, _ = facts_for(ai, item=OWNER_RAW)
+    assert owner["listing"]["owner_occupied"] is True and owner["listing"]["occupancy"] == "owner_occupied"
+    _, tenant, _ = facts_for(ai, item=TENANT_RAW)
+    assert tenant["listing"]["owner_occupied"] is False and tenant["listing"]["occupancy"] != "owner_occupied"
+    _, plain, _ = facts_for(ai)
+    assert plain["listing"]["owner_occupied"] is False
+    _, flagged, _ = facts_for(ai, item={"owner_occupied": True})
+    assert flagged["listing"]["owner_occupied"] is True                                                    # the operator's own flag works too
+
+
+def test_the_owner_occupied_flag_adds_no_number_to_what_the_model_sees(ai):
+    _, owner, _ = facts_for(ai, item=OWNER_RAW)
+    _, plain, _ = facts_for(ai)
+    strip = lambda f: {k: v for k, v in f.items() if k not in ("listing", "thread_key")}                    # noqa: E731
+    assert strip(owner) == strip(plain)
+    assert set(owner["listing"]) - set(plain["listing"]) == set()                                           # the same keys: only the values differ
+    for secret in ("200000", "40000", "85000", "92000"):
+        assert secret not in json.dumps(owner)
+
+
+def test_the_prompt_addendum_asks_once_about_move_out_timing_and_the_spec_text_is_untouched(ai):
+    sp = spec.SYSTEM_PROMPT
+    assert "listing.owner_occupied is true" in sp and "move-out or possession timing" in sp and "Do not ask again" in sp
+    assert sp.endswith("do not guess.") and sp == spec.SPEC_SYSTEM_PROMPT + "\n\n" + spec.PROMPT_ADDENDUM        # the operator's verbatim spec is unchanged
+    assert "owner_occupied" not in spec.SPEC_SYSTEM_PROMPT
+
+
+# -- 2026-11-29: the contract + statutory packet that rides with every [READY-TO-SIGN] ---------------------------------------------------------
+def test_ready_to_sign_builds_the_packet_and_puts_its_summary_in_the_email_without_leaking_the_ceiling(ai):
+    api, io = setup(ai, "The seller will take $70,000. Please send the contract.", accept_script())
+    run(ai, io)
+    (subj, text), = [m for m in io.selfmail if m[0].startswith("[READY-TO-SIGN]")]
+    assert "PACKET BUILT (drafts only, nothing signed or sent)" in text and "psa_draft.md" in text and "disclosure_MI.md: deliver it to the seller BEFORE" in text
+    assert "Net if assigned" in text and "no-LLC double close" in text and "$92,000" not in text and io.sent == []             # nothing was sent to the seller
+    folders = list((ai.tmp / "rts").iterdir())
+    assert len(folders) == 1 and {f.name for f in folders[0].iterdir()} == {"psa_draft.md", "disclosure_MI.md", "analysis.md", "summary.txt"}
+    assert "$70,000" in (folders[0] / "psa_draft.md").read_text() and "NOT SIGNED" in (folders[0] / "psa_draft.md").read_text()
+
+
+def test_a_packet_that_cannot_be_built_never_stops_the_alert(ai, monkeypatch):
+    import contract_packet_builder as cpb
+    monkeypatch.setattr(cpb, "build_packet", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
+    api, io = setup(ai, "The seller will take $70,000. Please send the contract.", accept_script())
+    out = run(ai, io)
+    (subj, text), = [m for m in io.selfmail if m[0].startswith("[READY-TO-SIGN]")]
+    assert out.get("ai_escalated") == 1 and "PACKET NOT BUILT (OSError)" in text and "PRICE: $70,000" in text
+
+
+def test_an_owner_occupied_accept_tells_the_operator_to_agree_the_move_out_timing(ai):
+    api, io = setup(ai, "The seller will take $70,000. Please send the contract.", accept_script(), item=OWNER_RAW)
+    run(ai, io)
+    (subj, text), = [m for m in io.selfmail if m[0].startswith("[READY-TO-SIGN]")]
+    assert "The seller lives there: agree the move-out timing before you sign." in text

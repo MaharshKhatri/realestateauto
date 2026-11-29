@@ -1,0 +1,22 @@
+[
+ {
+  "Parcel_Number": "90000013",
+  "Active_Condemnation": "Yes",
+  "Condemnation_Date": 1787184000000
+ },
+ {
+  "Parcel_Number": "00000000",
+  "Active_Condemnation": "Yes",
+  "Condemnation_Date": 1446422400000
+ },
+ {
+  "Parcel_Number": "90000001",
+  "Active_Condemnation": "Yes",
+  "Condemnation_Date": 1788220800000
+ },
+ {
+  "Parcel_Number": "90000099",
+  "Active_Condemnation": "No",
+  "Condemnation_Date": 1788220800000
+ }
+]
