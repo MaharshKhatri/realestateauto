@@ -70,9 +70,17 @@ ATTACH_ROOT = ROOT / "data" / "attachments"         # mail_hub --thread saves ag
 
 FRESH_DAYS = 7
 RADIUS_MILES = 0.75
-SQFT_BAND = 0.20
+RADIUS_EXPAND_MILES = 1.0                           # widen to this when fewer than ARV_PERCENTILE_MIN_POOL valid comps sit inside RADIUS_MILES
+SQFT_BAND = 0.25
+ARV_PERCENTILE_MIN_POOL = 6
+# Calibration (2026-11-29, live open data, the operator's 4 verified Detroit deals: Joann ~$125K, Lauder ~$150K, Fullerton ~$131K, Trinity ~$185K).
+# Mean absolute error of the ARV over those four: median of sales >= $70/sqft 6.0% (bias +5.1%); 75th percentile of ALL arm's-length sales 15.5% (bias -15.5%: Detroit pools hold
+# 80-390 sales a house and most are $1-$50/sqft auction / land-bank / ruin sales); 75th percentile with a $20 floor 9.6%; with a $30 floor 17.1% (a cliff: Fullerton jumps $162K -> $201K);
+# a floor relative to the pool's 90th percentile 14-25%. The $70 floor + median over the WHOLE 18-month pool is the best of the grid (5.8%, bias +4.9%) and the least cliff-prone, so it stays;
+# ARV_PERCENTILE is the one knob. Four deals cannot tell 5.8% from 9.6%: re-run the calibration when more verified deals exist.
+ARV_PERCENTILE = 0.50
 MAX_COMP_MONTHS = 18
-PREFERRED_COMP_MONTHS = 12
+PREFERRED_COMP_MONTHS = MAX_COMP_MONTHS             # no separate 12-month preference: on the four calibration deals it cut the pool from 20-91 comps to 8-51 and moved the mean error from 5.8% to 14.2%
 MIN_COMPS = 3
 MAX_COMPS_KEPT = 8
 NOMINAL_PRICE = 500.0                               # a recorded price under this is a nominal-consideration deed (same rule as the low-basis goldmine script)
@@ -363,6 +371,17 @@ def agent_photos(street: str, root: Path | None = None, *, limit: int = PHOTO_MA
 # ---------------------------------------------------------------------------------------------------------------------------------
 # comps
 # ---------------------------------------------------------------------------------------------------------------------------------
+# The Assessor layer carries no grantor or deed type, so a sheriff's / land-bank / government / lender-REO transfer is recognised by who holds the parcel NOW: a house whose current
+# taxpayer is a land bank, a public body or a lender / servicer was last sold INTO that owner, not at arm's-length retail.
+INSTITUTIONAL_OWNER = re.compile(r"(?i)land bank|city of detroit|detroit land|wayne county|county treasurer|state of michigan|secretary of|housing and urban|\bhud\b|fannie|federal national|"
+                                 r"freddie|federal home loan|dept of veterans|veterans affairs|\bbank\b|trustee|mortgage|servicing|financial|deutsche|nationstar|ocwen|pennymac|"
+                                 r"wells fargo|lakeview|carrington|rocket|mr\.? cooper|\bsheriff\b")
+
+
+def institutional_owner(row: dict[str, Any]) -> bool:
+    return bool(INSTITUTIONAL_OWNER.search(f"{row.get('taxpayer_1') or ''} {row.get('taxpayer_2') or ''}"))
+
+
 def filter_comps(subject: dict[str, Any], candidates: list[dict[str, Any]], today: date) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """The valid comps for `subject` ({lat, lng, sqft}) out of raw Assessor rows (each with parcel_id, address, property_class, total_floor_area, sale_date, amt_sale_price,
     _lat, _lng). Returns (kept comps, drop counts by reason). Pure: no network."""
@@ -398,6 +417,9 @@ def filter_comps(subject: dict[str, Any], candidates: list[dict[str, Any]], toda
         if (price, day.isoformat()) in bulk:
             drop("bulk_deed")
             continue
+        if institutional_owner(c):
+            drop("institutional_owner")
+            continue
         area = float(c.get("total_floor_area") or 0)
         if area <= 0 or not (lo <= area <= hi):
             drop("sqft_band")
@@ -406,7 +428,7 @@ def filter_comps(subject: dict[str, Any], candidates: list[dict[str, Any]], toda
             drop("no_location")
             continue
         miles = haversine_miles(subject["lat"], subject["lng"], float(c["_lat"]), float(c["_lng"]))
-        if miles > RADIUS_MILES:
+        if miles > RADIUS_EXPAND_MILES:
             drop("radius")
             continue
         age = months_between(day, today)
@@ -419,22 +441,41 @@ def filter_comps(subject: dict[str, Any], candidates: list[dict[str, Any]], toda
             continue
         out.append({"address": title_street(str(c.get("address") or "")), "sold_price": int(round(price)), "sold_date": day.isoformat(), "sqft": int(round(area)),
                     "distance_mi": round(miles, 2), "_months": age, "_ppsf": ppsf})
+    near = [c for c in out if c["distance_mi"] <= RADIUS_MILES]
+    if len(near) >= ARV_PERCENTILE_MIN_POOL:
+        out = near                                    # a full pool inside 0.75 mi; otherwise widen to 1.0 mi
+    else:
+        for c in out:
+            if c["distance_mi"] > RADIUS_MILES:
+                drops["radius_widened"] = drops.get("radius_widened", 0) + 1
     recent = [c for c in out if c["_months"] <= PREFERRED_COMP_MONTHS]
     pool = recent if len(recent) >= MIN_COMPS else out
     pool.sort(key=lambda c: (c["distance_mi"], c["_months"]))
-    return pool[:MAX_COMPS_KEPT], drops
+    return pool, drops                                # the WHOLE valid pool, nearest first: the ARV uses all of it, the queue keeps the nearest MAX_COMPS_KEPT
 
 
 def public_comps(comps: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [{k: v for k, v in c.items() if not k.startswith("_")} for c in comps]
 
 
+def percentile(values: list[float], q: float) -> float:
+    v = sorted(values)
+    if len(v) == 1:
+        return v[0]
+    k = (len(v) - 1) * q
+    f = int(k)
+    c = min(f + 1, len(v) - 1)
+    return v[f] + (v[c] - v[f]) * (k - f)
+
+
 def arv_from_comps(comps: list[dict[str, Any]], sqft: float) -> int | None:
-    """Median $/sqft x subject sqft, capped at the highest comp price, to the nearest $500. None without comps."""
+    """$/sqft x subject sqft, capped at the highest comp price, to the nearest $500: the ARV_PERCENTILE of the pool's $/sqft when it holds ARV_PERCENTILE_MIN_POOL or more comps, the
+    median of a thinner pool. None without comps."""
     if not comps or sqft <= 0:
         return None
-    med = statistics.median(c["sold_price"] / c["sqft"] for c in comps)
-    capped = min(med * sqft, max(c["sold_price"] for c in comps))
+    ppsf = [c["sold_price"] / c["sqft"] for c in comps]
+    rate = percentile(ppsf, ARV_PERCENTILE) if len(comps) >= ARV_PERCENTILE_MIN_POOL else statistics.median(ppsf)
+    capped = min(rate * sqft, max(c["sold_price"] for c in comps))
     return int(round(capped / 500.0) * 500)
 
 
@@ -539,7 +580,8 @@ def ask_of(item: dict[str, Any]) -> float:
 # backends: the City of Detroit open data (live) and canned JSON (fixture). Neither contacts Google.
 # ---------------------------------------------------------------------------------------------------------------------------------
 class LiveBackend:
-    PARCEL_FIELDS = "parcel_id,address,street_number,street_prefix,street_name,zip_code,property_class,total_floor_area,year_built,sale_date,amt_sale_price,building_style"
+    PARCEL_FIELDS = ("parcel_id,address,street_number,street_prefix,street_name,zip_code,property_class,total_floor_area,year_built,sale_date,amt_sale_price,building_style,"
+                     "taxpayer_1,taxpayer_2")
 
     def __init__(self, *, fetcher: Any = None, attach_root: Path | None = None, blight: bool = False):
         if fetcher is None:
@@ -583,7 +625,7 @@ class LiveBackend:
 
     def comps(self, subject: dict[str, Any], cutoff: date) -> list[dict[str, Any]]:
         params = {"geometry": f"{subject['lng']},{subject['lat']}", "geometryType": "esriGeometryPoint", "inSR": "4326", "outSR": "4326", "spatialRel": "esriSpatialRelIntersects",
-                  "distance": 1300, "units": "esriSRUnit_Meter", "returnGeometry": "false", "returnCentroid": "true", "outFields": self.PARCEL_FIELDS,
+                  "distance": 1609, "units": "esriSRUnit_Meter", "returnGeometry": "false", "returnCentroid": "true", "outFields": self.PARCEL_FIELDS,
                   "where": f"property_class='401' AND amt_sale_price>=1 AND sale_date >= DATE '{cutoff.isoformat()}'"}
         return self._query("parcels", params)
 
@@ -732,16 +774,18 @@ def prepare(item: dict[str, Any], backend: Any, today: date) -> Prep:
     if sqft <= 0:
         return Prep(iid, final=flag_outcome(item, "needs_data", "no floor area on the assessor record or in the listing", today, url=url))
     subject = {"parcel_id": pid, "lat": lat, "lng": lng, "sqft": sqft}
-    comps, drops = filter_comps(subject, backend.comps(subject, today - timedelta(days=int(MAX_COMP_MONTHS * 30.5))), today)
-    if len(comps) < MIN_COMPS:
-        return Prep(iid, final=flag_outcome(item, "needs_comps", f"only {len(comps)} valid renovated comps within {RADIUS_MILES} mi (need {MIN_COMPS})", today, url=url))
+    pool, drops = filter_comps(subject, backend.comps(subject, today - timedelta(days=int(MAX_COMP_MONTHS * 30.5))), today)
+    if len(pool) < MIN_COMPS:
+        return Prep(iid, final=flag_outcome(item, "needs_comps", f"only {len(pool)} valid renovated comps within {RADIUS_EXPAND_MILES} mi (need {MIN_COMPS})", today, url=url))
+    pool_arv = arv_from_comps(pool, sqft)
+    comps = pool[:MAX_COMPS_KEPT]
     blight = backend.blight(pid)
     photos = backend.photos(item)[:PHOTO_MAX]
     facts = {"floor_area_sqft": int(sqft), "year_built": subj.get("year_built"), "building_style": subj.get("building_style"), "assessor_class": subj.get("property_class"),
              "unpaid_blight_tickets": blight.get("unpaid_tickets"), "on_demolition_list": False, "listing_description": text or None, "listing_details": listing_details(item),
              "photos_attached": len(photos)}
     request = build_request(facts, photos)
-    ctx = {"comps": public_comps(comps), "sqft": sqft, "sqft_source": sqft_src, "drops": drops, "blight": blight, "photos": len(photos), "parcel_id": pid,
+    ctx = {"comps": public_comps(comps), "pool_n": len(pool), "pool_arv": pool_arv, "sqft": sqft, "sqft_source": sqft_src, "drops": drops, "blight": blight, "photos": len(photos), "parcel_id": pid,
            "year_built": subj.get("year_built"), "url": url}
     return Prep(iid, facts=facts, request=request, context=ctx)
 
@@ -764,15 +808,15 @@ def finalize(item: dict[str, Any], prep: Prep, vision_obj: Any, today: date) -> 
     sqft = float(ctx["sqft"])
     rehab = rehab_dollars(scope, sqft, scores)
     comps = [dict(c) for c in ctx["comps"]]
-    arv = arv_from_comps([{**c} for c in comps], sqft)
+    arv = ctx.get("pool_arv") or arv_from_comps([{**c} for c in comps], sqft)       # the ARV comes from the whole valid pool; the queue keeps only the nearest few
     if not arv:
         return flag_outcome(item, "needs_comps", "ARV could not be computed from the comps", today, url=url)
     ask = ask_of(item)
     lad = ladder(arv, rehab, ask, item.get("cash_buyer_max") or None)
     evidence = f"{photos} agent photo(s) + listing text" if photos else "listing text + records only (no photos)"
     summary = (f"{scope} scope (model {v['tier']}), confidence {confidence}; {evidence}; roof {scores['roof']} windows {scores['windows']} siding {scores['siding']} "
-               f"boards {scores['board_ups']} interior {scores['interior']} systems {scores['systems']}; {len(comps)} comps; sqft {ctx['sqft_source']}. {v['summary']}")
-    verified = len(comps) >= MIN_COMPS and not (ask and arv > ARV_OVER_ASK * ask)
+               f"boards {scores['board_ups']} interior {scores['interior']} systems {scores['systems']}; {ctx.get('pool_n') or len(comps)} comps; sqft {ctx['sqft_source']}. {v['summary']}")
+    verified = int(ctx.get('pool_n') or len(comps)) >= MIN_COMPS and not (ask and arv > ARV_OVER_ASK * ask)
     fields: dict[str, Any] = {"comps": comps, "arv": arv, "rehab": rehab, "buyer_max": lad["buyer_max"], "arv_verified": bool(verified), "record_state": "underwritten"}
     if url:
         fields["streetview_url"] = url

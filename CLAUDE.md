@@ -2654,6 +2654,24 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     ceiling, lowball_guard, arv_verified, record_state, needs_review, streetview_url, uw_source, uw_date, uw_notes. Never id / attorney_cleared / state; an operator-typed ARV is kept
     (`--overwrite-operator`); an item underwritten in the last 7 days is skipped (`--force`). After the write, every item written as demo_kill or dead_retail is put on the hold list with
     `national_autopilot.cmd_hold` (the function `queue_ops.py hold` calls): that is the only thing the script ever adds to the hold list. Default run = dry plan, no network at all.
+- **Cloud cutover and comp calibration, 2026-11-29** (`tests/test_national_autopilot.py -k legal_footer`, `tests/test_mi_auto_underwrite.py`, `deploy/`):
+  - **The sender, watchdog and brain now run on the VM `wholesale-engine`** (us-central1-a, e2-medium, Ubuntu 24.04, user `wholesale`, key `~/.ssh/wholesale_gcp`). `deploy/sync_to_cloud.sh` stopped all
+    three Mac launchd jobs (watchdog, brain, sender), copied `.env` + `data/overnight_drops` + `data/brain` (so the spend ledger travels), wrote `data/CLOUD_ACTIVE` and renamed the Mac plists to
+    `.disabled`; both state hashes matched. The repository is private and the VM has no GitHub login, so the code is rsynced from the Mac (tracked files only, never `data/`): after a code fix,
+    `git ls-files | rsync --files-from=- ./ wholesale@<ip>:realestateauto/` then `sudo systemctl restart wholesale-autopilot`. `gcp_vm_setup.sh` cannot be piped into bash (`BASH_SOURCE`): scp it. The
+    brain's systemd output goes to journald (`journalctl -u wholesale-brain`), not `logs/brain.log`. All five Gmail mailboxes pass IMAP and SMTP sign-in from the VM's Iowa IP. Rollback:
+    `deploy/sync_to_cloud.sh wholesale@<ip> --rollback`. The Mac's queue / state files are stale after the move; the VM's are the record.
+  - **Legal footers are not facts**: a broker's disclaimer ("... nor create a binding contract until and unless a written contract is signed by the parties") matched the under-contract pattern and
+    marked a live listing under_contract, which then made the reply engine draft a backup note to an agent who had only asked how showings would work. `hot_reply_alerts._BOILERPLATE` strips such
+    sentences (binding contract, confidentiality, wiring-fraud notices) before `classify_thread_status` reads a reply.
+  - **launchd / systemd start with no `.env`**: `scripts/autonomous_brain.py` now calls `core.config.load_dotenv()` first, because `mail_self` takes the operator's address from `SMTP_USER` and the first
+    nightly digest died on an empty recipient (the job itself had run and cost $0.08).
+  - **Detroit comp selector, calibrated on four operator-verified deals** (live open data, 2026-11-29): the Assessor layer carries no grantor or deed type, so sheriff / land-bank / government / lender
+    deals are recognised by the parcel's CURRENT taxpayer (`INSTITUTIONAL_OWNER`); comps are arm's-length class-401 sales within 0.75 mi (1.0 mi when fewer than 6), size within 25%, 18 months, not nominal
+    or bulk deeds, at or above the $70 / sqft renovated proxy; the ARV uses the WHOLE valid pool (the queue keeps the nearest 8). Measured mean error on the four deals: median of the whole 18-month pool
+    5.8% (bias +4.9%, the choice); the same with a 12-month preference 14.2%; the 75th percentile with no floor 15.5% (bias -15.5%: Detroit pools hold 80-390 sales a house, most at $1-$50 / sqft);
+    75th percentile with a $20 floor 9.6%, with $30 17.1% (a cliff); a floor relative to the pool's 90th percentile 14-25%. `ARV_PERCENTILE` (0.50) is the knob; four deals cannot separate 5.8% from
+    9.6%, so re-run the calibration when more are verified. Gotcha: the `ARV > 1.5 x ask` verification gate was written for New Jersey; a Detroit fixer at half of its ARV fails it.
 - **Tests never touch Gmail**: tests/conftest.py points IMAP at a closed local port (WHOLESALING_IMAP_HOST / _PORT),
   and tests/test_gmail_autopilot.py serves messages from a fake IMAP connection and records sends on a fake SMTP.
 

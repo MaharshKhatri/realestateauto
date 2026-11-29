@@ -146,27 +146,44 @@ def test_bulk_package_deeds_are_dropped_even_when_one_parcel_is_outside_the_size
     assert ids2 == {"B1", "B3"}
 
 
-def test_square_footage_band_is_plus_minus_twenty_percent(uw):
-    cands = [comp("S1", 95000, area=800), comp("S2", 95100, area=1200, dlat=0.0021), comp("S3", 95200, area=799, dlat=0.0022), comp("S4", 95300, area=1201, dlat=0.0023),
+def test_square_footage_band_is_plus_minus_twenty_five_percent(uw):
+    cands = [comp("S1", 95000, area=750), comp("S2", 95100, area=1250, dlat=0.0021), comp("S3", 95200, area=749, dlat=0.0022), comp("S4", 95300, area=1251, dlat=0.0023),
              comp("S5", 96000, area=1000, dlat=0.0024)]
     ids, drops = kept(uw, cands)
     assert ids == {"S1", "S2", "S5"} and drops["sqft_band"] == 2
 
 
-def test_radius_is_three_quarters_of_a_mile(uw):
+def test_radius_is_three_quarters_of_a_mile_and_widens_to_one_only_for_a_thin_pool(uw):
     near = comp("R1", 95000, area=1000, dlat=0.0105)                           # ~0.72 mi
     far = comp("R2", 95001, area=1000, dlat=0.0115)                            # ~0.79 mi
     ids, drops = kept(uw, [near, far])
-    assert ids == {"R1"} and drops["radius"] == 1
+    assert ids == {"R1", "R2"} and drops["radius_widened"] == 1                # fewer than 6 inside 0.75 mi: the ring out to 1.0 mi joins
+    beyond = comp("R3", 95002, area=1000, dlat=0.0150)                         # ~1.04 mi: never
+    ids2, drops2 = kept(uw, [near, far, beyond])
+    assert ids2 == {"R1", "R2"} and drops2["radius"] == 1
+    full = [comp(f"N{i}", 96000 + i * 10, area=1000, dlat=0.0005 * i) for i in range(1, 7)]       # six inside 0.75 mi: the ring is not used
+    ids3, drops3 = kept(uw, full + [far])
+    assert ids3 == {f"N{i}" for i in range(1, 7)} and "radius_widened" not in drops3
 
 
-def test_recency_prefers_twelve_months_and_never_exceeds_eighteen(uw):
+def test_lenders_land_banks_and_public_bodies_are_not_arms_length_comps(uw):
+    base = [comp("A1", 95000, area=1000, dlat=0.001), comp("A2", 96000, area=1000, dlat=0.002)]
+    owned = []
+    for i, who in enumerate(["DETROIT LAND BANK AUTHORITY", "WELLS FARGO BANK NA", "WAYNE COUNTY TREASURER", "US BANK TRUST", "SECRETARY OF HOUSING AND URBAN DEV", "NATIONSTAR MORTGAGE LLC"]):
+        row = comp(f"L{i}", 97000 + i * 100, area=1000, dlat=0.0031 + i * 0.0001)
+        row["taxpayer_1"] = who
+        owned.append(row)
+    llc = comp("LLC", 98000, area=1000, dlat=0.0045)
+    llc["taxpayer_1"] = "SMITH PROPERTY HOLDINGS LLC"
+    ids, drops = kept(uw, base + owned + [llc])
+    assert ids == {"A1", "A2", "LLC"} and drops["institutional_owner"] == 6
+
+
+def test_recency_uses_the_whole_eighteen_month_window_and_never_more(uw):
     fresh = [comp(f"F{i}", 95000 + i * 1000, area=1000, dlat=0.001 * i, days=100) for i in range(1, 4)]
     older = comp("O1", 99000, area=1000, dlat=0.0005, days=14 * 30)            # 14 months
     ids, _ = kept(uw, fresh + [older])
-    assert ids == {"F1", "F2", "F3"}                                           # three fresh ones are enough: the 14-month sale is left out
-    ids2, _ = kept(uw, fresh[:2] + [older])
-    assert ids2 == {"F1", "F2", "O1"}                                          # fewer than three fresh: fall back to the 18-month window
+    assert ids == {"F1", "F2", "F3", "O1"}                                     # no 12-month preference: a bigger pool fits the calibration deals better (5.8% vs 14.2%)
     too_old = comp("X1", 99000, area=1000, days=19 * 30)
     ids3, drops3 = kept(uw, fresh[:2] + [too_old])
     assert "X1" not in ids3 and drops3["recency"] == 1
@@ -176,6 +193,25 @@ def test_class_subject_and_renovated_floor_are_enforced(uw):
     cands = [comp("P-1", 95000, area=1000), comp("K1", 95000, area=1000, cls="402"), comp("K2", 40000, area=1000, dlat=0.0031), comp("K3", 95500, area=1000, dlat=0.0032)]
     ids, drops = kept(uw, cands)
     assert ids == {"K3"} and drops["subject"] == 1 and drops["class"] == 1 and drops["not_renovated_ppsf"] == 1
+
+
+def test_a_pool_of_six_or_more_uses_the_configured_percentile_and_a_thin_pool_the_median(uw, monkeypatch):
+    pool = [{"sold_price": 80000 + 10000 * i, "sqft": 1000} for i in range(6)]          # $80K .. $130K, 1,000 sqft each
+    assert uw.arv_from_comps(pool, 1000) == 105000                                       # default ARV_PERCENTILE 0.50 = median
+    monkeypatch.setattr(uw, "ARV_PERCENTILE", 0.75)
+    assert uw.arv_from_comps(pool, 1000) == 117500                                       # linear 75th percentile of 80, 90 .. 130K
+    assert uw.arv_from_comps(pool[:5], 1000) == 100000                                   # five comps: median, whatever the percentile
+
+
+def test_arv_uses_the_whole_pool_but_the_queue_keeps_only_the_nearest_eight(uw):
+    many = [comp(f"M{i}", 90000 + 1000 * i, area=1000, dlat=0.0005 * (i + 1)) for i in range(12)]
+    comps, _ = uw.filter_comps(SUBJECT, many, TODAY)
+    assert len(comps) == 12                                                              # the pool is whole; prepare() slices MAX_COMPS_KEPT for storage
+    fx = uw.FixtureBackend({"items": {"T1": {"subject": {"parcel_id": "P-1", "_lat": 42.35, "_lng": -83.1, "property_class": "401", "total_floor_area": 1000, "year_built": 1925,
+                                              "building_style": "Single Family"}, "comps": many, "demolition": None, "photos": 0, "vision": vision()}}})
+    prep = uw.prepare({"id": "T1", "street": "1 Test St", "city": "Detroit", "zip": "48205", "ask": 80000, "description": "as-is investor special"}, fx, TODAY)
+    assert prep.context["pool_n"] == 12 and len(prep.context["comps"]) == uw.MAX_COMPS_KEPT
+    assert prep.context["pool_arv"] == uw.arv_from_comps(comps, 1000)
 
 
 def test_arv_is_median_ppsf_times_sqft_capped_at_the_top_comp(uw):
@@ -901,7 +937,7 @@ def test_comp_query_asks_for_class_401_priced_recent_sales_within_the_radius(uw)
     p = be.fx.calls[0][1]
     assert len(rows) == 1 and rows[0]["_lat"] == pytest.approx(42.352)
     assert "property_class='401'" in p["where"] and "DATE '2025-06-01'" in p["where"] and "amt_sale_price>=1" in p["where"]
-    assert p["distance"] == 1300 and p["units"] == "esriSRUnit_Meter" and p["returnCentroid"] == "true"
+    assert p["distance"] == 1609 and p["units"] == "esriSRUnit_Meter" and p["returnCentroid"] == "true"
 
 
 def test_blight_and_demolition_lookups_read_the_small_layers_once(uw):
