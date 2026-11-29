@@ -425,7 +425,17 @@ def release_staged(day: str, limit: int | None, queue_path: Path | None = None) 
 # -- the clean release (2026-11-28) -----------------------------------------------------------------------------------------------------------
 RELEASE_RATIO_MAX = 0.70                                    # ask $/sq ft vs the same-ZIP median of the pull: the operator's hand rule of 2026-11-27
 STALE_MAX_ASK = 100_000                                     # a STALE signal alone qualifies only under this ask
-DEFAULT_RELEASE_LIMIT = 25
+DEFAULT_RELEASE_LIMIT = na.MAX_AUTO_RELEASE                 # 15 openers a day (operator 2026-11-29); a hand-run --limit may ask for more
+RELEASE_DAYS = na.SNIPER_RELEASE_DAYS                       # Tuesday-Saturday: Monday's list is the operator's own timer, Sunday is closed to cold mail
+EXCLUDE_PATH = SNIPER_DIR / "release_exclusions.json"       # git-ignored DATA, never code: {"streets": ["<street key>"...], "agents": ["<e-mail>" | "@domain" ...]}
+KILLED_RECORDS = {"demo_kill", "dead_retail", "no_deal", "under_contract", "off_market"}
+BAD_MLS = re.compile(r"contract|contingen|pending|kick|hold|option|backup|back[_ -]?up|offer|sold|closed|withdraw|cancel|expire|off[_ -]?market|temp|coming|delay", re.I)
+# An occupied house is not a clean opener: tenants, Section 8, a lease, month-to-month, "occupied", squatters, no showings / no access. Owner-occupant MARKETING copy
+# ("owner-occupant or investor") and "unoccupied" / "not occupied" are neutral. The structured field "Occupant Type" (Tenant / Owner) counts on its own.
+_OCC_NEUTRAL = re.compile(r"(?i)\bowner[- /]?occup\w*|\bun-?occupied\b|\bnot\s+(?:currently\s+)?occupied\b|\bnon[- ]?occupied\b|\bvacant\s+and\s+unoccupied\b")
+_OCC_WORDS = re.compile(r"(?i)\btenants?\b|\boccupied\b|\bsection\s*8\b|\bhousing\s+choice\b|\bleases?\b|\bleased\b|\bmonth[- ]to[- ]month\b|\brented\b|\bsquatters?\b|"
+                        r"\bno\s+showings?\b|\bshowings?\s+(?:are\s+)?(?:not\s+allowed|on\s+hold|suspended)\b|\bdo\s+not\s+disturb\b|\bno\s+(?:interior\s+)?access\b")
+_OCC_KEYS = re.compile(r"(?i)possession|showing|occupan|access|tenant|lease")
 STRONG_SIGNALS = ("BOM", "DROP10", "DROP15", "DROP20")
 _NOT_A_WHOLESALE_SELLER = re.compile(
     r"(?i)land[- ]?bank|government[- ]?owned|(?:city|county|state|municipal|municipality)[- ]owned|\bhud\b|\bfannie mae\b|\bfreddie mac\b|\bhomepath\b|\bhomesteps\b|"
@@ -452,6 +462,60 @@ def ownership_problem(item: dict[str, Any]) -> str | None:
     raw = (item.get("audit") or {}).get("raw") or {}
     reo = pg.reo_reasons(raw)
     return f"REO / short-sale evidence: {reo[0][:50]}" if reo else None
+
+
+def release_exclusions(path: Path | None = None) -> dict[str, list[str]]:
+    data = na.read_json(path or EXCLUDE_PATH, {}) or {}
+    return {"streets": [str(x).lower() for x in data.get("streets") or []], "agents": [str(x).lower() for x in data.get("agents") or []]}
+
+
+def exclusion_problem(item: dict[str, Any], ex: dict[str, list[str]]) -> str | None:
+    """An agent or street the operator keeps out of every automatic release (from the git-ignored exclusions file)."""
+    key = str(item.get("street_key") or na.normalize_street(item.get("street")) or "").lower()
+    to = str(item.get("to") or "").lower()
+    if key and any(x and x in key for x in ex["streets"]):
+        return "street on the operator's exclusion list"
+    if to and any(x and (to == x or (x.startswith("@") and to.endswith(x))) for x in ex["agents"]):
+        return "agent on the operator's exclusion list"
+    return None
+
+
+def record_problem(item: dict[str, Any]) -> str | None:
+    """A killed underwriting record (dead_retail, demo_kill, no_deal ...) or an operator mark: never auto-released."""
+    if item.get("record_state") in KILLED_RECORDS:
+        return f"underwriting record is {item['record_state']}"
+    if item.get("operator_state"):
+        return f"operator mark: {item['operator_state']}"
+    return None
+
+
+def status_problem(item: dict[str, Any]) -> str | None:
+    """The stored listing says pending / contingent / under contract / coming soon / a hold (its flags, status and MLS status wording)."""
+    raw = (item.get("audit") or {}).get("raw") or {}
+    flags = raw.get("flags") or {}
+    if flags.get("is_pending") or flags.get("is_contingent"):
+        return "listing flags say pending / contingent"
+    for k in ("status", "mls_status"):
+        v = str(raw.get(k) or "")
+        if v and BAD_MLS.search(v):
+            return f"listing {k} reads \"{v}\""
+    return None
+
+
+def occupancy_problem(item: dict[str, Any]) -> str | None:
+    """Tenant / occupied / Section 8 / lease / no-showing evidence in the listing's occupancy fields or remarks (not a vacant house we can walk)."""
+    raw = (item.get("audit") or {}).get("raw") or {}
+    texts = [str(((raw.get("description") or {}).get("text")) or "")]
+    for d in raw.get("details") or []:
+        for t in d.get("text") or []:
+            k, _, v = str(t).partition(":")
+            if re.search(r"(?i)occupant\s*type", k):
+                if re.search(r"(?i)tenant|owner|squatter|partial", v):
+                    return f"Occupant Type: {v.strip()[:20]}"
+            elif _OCC_KEYS.search(k):
+                texts.append(v)
+    m = _OCC_WORDS.search(_OCC_NEUTRAL.sub(" ", " | ".join(texts)))
+    return f"'{m.group(0).strip()[:30]}' in the listing" if m else None
 
 
 def strength_problem(item: dict[str, Any]) -> tuple[str, str] | None:
@@ -497,19 +561,22 @@ def release_ids(ids: list[str], queue_path: Path | None = None) -> None:
 
 
 def auto_release_clean(day: str, *, limit: int = DEFAULT_RELEASE_LIMIT, now: datetime, st: dict[str, Any], ctx: Any, queue_path: Path | None = None,
-                       extra: list[dict[str, Any]] | None = None, dry_run: bool = False, weekdays_only: bool = True) -> dict[str, Any]:
+                       extra: list[dict[str, Any]] | None = None, dry_run: bool = False, weekdays_only: bool = True,
+                       exclusions: dict[str, list[str]] | None = None) -> dict[str, Any]:
     """Release ONLY the clean, strong openers staged on `day`, best first, never more than `limit` and never more than the mailboxes can send.
 
     Clean = every rule: not NJ, not hand-only, not on a dead / sold / under-contract thread, not Land Bank / government / lender-owned / bank-owned / short sale /
-    partial interest / condo, a BOM or a 10%+ drop or a STALE under $100,000 AND ask $/sq ft <= 0.70 of the same-ZIP median, one opener per recipient, and the sender's own
+    partial interest / condo, not tenant-occupied / occupied / Section 8 / leased / no-showing, not pending, not a killed underwriting record (dead_retail, demo_kill ...), not on the
+    operator's exclusion list, a BOM or a 10%+ drop or a STALE under $100,000 AND ask $/sq ft <= 0.70 of the same-ZIP median, one opener per recipient, and the sender's own
     full pre-send gate (`refusal`: live MX, current brokerage, REO, role / AOL / retired / bounced / do-not-contact, already written to from any mailbox, the state gate
     with its attorney-clearance flag) says go. Everything else stays held, with the reason. `extra` = items staged in memory (a dry run); `dry_run` writes nothing.
-    Mon-Fri only (`weekdays_only`)."""
+    Tuesday-Saturday only (`weekdays_only`, `RELEASE_DAYS`): Monday's list is the operator's own timer; at most 15 a day from the daemon."""
     n = now.astimezone(ET)
     out: dict[str, Any] = {"day": day, "limit": limit, "dry_run": dry_run, "released": [], "stayed": [], "counts": {}, "capacity": {}, "skipped": None}
-    if weekdays_only and n.weekday() >= 5:
-        out["skipped"] = "weekend: openers are released Monday-Friday only"
+    if weekdays_only and n.weekday() not in RELEASE_DAYS:
+        out["skipped"] = "openers are released Tuesday-Saturday only (Monday's list is the operator's own release; Sunday is closed to cold mail)"
         return out
+    ex = exclusions if exclusions is not None else release_exclusions()
     queue = na.load_queue(queue_path=queue_path or na.QUEUE_PATH) if (queue_path or na.QUEUE_PATH).exists() else []
     cands = [i for i in queue if str(i.get("id", "")).startswith(f"SN-{day}-") and i.get("held")]
     have = {i["id"] for i in cands}
@@ -526,8 +593,16 @@ def auto_release_clean(day: str, *, limit: int = DEFAULT_RELEASE_LIMIT, now: dat
             stay.append((it, "hand_only", f"hand-only: {str(it['hand_only'])[:60]}"))
         elif ts and ts.get("status") in ("under_contract", "sold", "dead"):
             stay.append((it, "thread", f"thread marked {ts['status']}"))
+        elif (why := record_problem(it)):
+            stay.append((it, "record", why))
+        elif (why := status_problem(it)):
+            stay.append((it, "status", why))
         elif (why := ownership_problem(it)):
             stay.append((it, "ownership", why))
+        elif (why := occupancy_problem(it)):
+            stay.append((it, "occupied", why))
+        elif (why := exclusion_problem(it, ex)):
+            stay.append((it, "excluded", why))
         elif (bad := strength_problem(it)):
             stay.append((it, bad[0], bad[1]))
         else:
@@ -642,7 +717,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--auto-release-clean", nargs="?", const="run", choices=("run", "on", "off", "status"), metavar="[on|off|status]",
                     help="no value: after staging (or on today's held openers) release ONLY the clean, strong ones, at most --limit (default 25) and never more than the mailboxes can send; "
                          "on / off / status: let the daemon pass it on weekdays (default off)")
-    ap.add_argument("--release-weekends", action="store_true", help="let --auto-release-clean run on a Saturday or Sunday (the daemon never does)")
+    ap.add_argument("--release-weekends", action="store_true", help="let --auto-release-clean run on a Sunday or Monday too (the daemon runs it Tuesday-Saturday only)")
     ap.add_argument("--release-staged", nargs="?", const="today", metavar="DAY", help="release staged openers of DAY (today or YYYYMMDD)")
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--daily", choices=("on", "off"), help="let the daemon start the sniper once a day after 6:30 AM ET")

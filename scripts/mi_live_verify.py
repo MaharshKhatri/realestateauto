@@ -40,7 +40,7 @@ OUT_DIR = ROOT / "data" / "sniper"
 EXCLUDE_PATH = OUT_DIR / "verify_exclusions.json"          # git-ignored data: {"streets": ["<street key>"...], "agents": ["<e-mail or @domain>"...]}
 KILL_STATES = {"demo_kill", "dead_retail", "no_deal", "under_contract", "off_market"}
 NOT_FOR_SALE = {"pending", "contingent", "coming_soon", "sold", "off_market", "withdrawn", "canceled", "cancelled"}
-BAD_MLS = re.compile(r"contract|contingen|pending|kick|hold|option|backup|back[_ -]?up|offer|sold|closed|withdraw|cancel|expire|off[_ -]?market|temp|coming|delay", re.I)   # an MLS status that says "not plainly active"
+BAD_MLS = bom.BAD_MLS                                   # one definition of "the MLS status is not plainly active", shared with the sniper's clean release
 JITTER = (3.0, 6.0)
 DEFAULT_MINUTES = 25
 

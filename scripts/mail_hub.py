@@ -316,7 +316,7 @@ def cmd_auto_qual(args: argparse.Namespace) -> int:
         ctl = an.control()
         print(json.dumps(ctl, indent=1))
         print("shadow_approval: even a simple reply is queued for your approval (no automatic send)" if ctl["mode"] != "live"
-              else "LIVE: ONE price-free discovery reply per thread goes out by itself 12-25 minutes after a clean availability reply, inside 8:30 AM-6:30 PM ET")
+              else "LIVE: ONE price-free discovery reply per thread goes out by itself 12-25 minutes after a clean availability reply, inside 8 AM-8 PM ET (any day)")
         return 0
     ctl = an.set_mode("live" if choice == "on" else "shadow_approval")
     print(f"auto-qual {'ON: LIVE hands-free first replies' if choice == 'on' else 'OFF: shadow_approval (queue + Gmail draft, nothing sent by itself)'}  ({ctl['set']})")

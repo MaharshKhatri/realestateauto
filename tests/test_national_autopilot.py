@@ -79,6 +79,8 @@ def na(tmp_path, monkeypatch):
     mod.RETRY_WAITS = ()                                         # no real sleeping between retries in tests
     mod.SENT_CACHE_SECONDS = 0                                   # no Sent-index cache in tests
     mod.AUTO_NEG_ENABLED = False                                 # the reply engine's daemon hook has its own test; the shared fixtures never start a process
+    mod.REAL_COLD_HOURS = dict(mod.COLD_HOURS)                   # the real Mon-Fri 8:30-5:30 / Sat 8:30-11:30 / no-Sunday hours: the cold-hours tests switch them back on
+    mod.COLD_HOURS = {d: ((8, 30), (18, 30)) for d in range(7)}  # the shared scheduling fixtures keep the old every-day 8:30-6:30 window (they run on a Saturday and a Sunday)
     mod.sent_mail = []                                           # what the fake SMTP "sent"
     mod.imap_connect = lambda account=None: (_ for _ in ()).throw(OSError("no real IMAP in tests"))     # tests never log in to Gmail (a test that needs IMAP patches this)
     monkeypatch.setattr(mod, "send_smtp", lambda msg: mod.sent_mail.append(msg))
@@ -229,15 +231,45 @@ def test_the_sample_opener_is_clean(na):
 
 
 # -- window, time zones -----------------------------------------------------------------------------------------------------------
-def test_the_window_is_8_30_am_to_6_30_pm_eastern_every_day(na):
-    def at(h, m, day=21):
-        return datetime(2026, 11, day, h, m, tzinfo=ET)
+def test_the_shared_fixture_keeps_the_old_every_day_window_for_the_scheduling_tests(na):
+    at = lambda h, m, day=21: datetime(2026, 11, day, h, m, tzinfo=ET)                  # noqa: E731
     assert not na.window_open(at(8, 29)) and na.window_open(at(8, 30)) and na.window_open(at(18, 29)) and not na.window_open(at(18, 30))
-    assert na.window_open(at(10, 0, 22))                                           # a Sunday
-    assert na.window_open(datetime(2026, 11, 21, 14, 0, tzinfo=timezone.utc))      # 9:00 AM ET given as UTC
-    assert na.next_window_start(at(23, 0)) == at(8, 30, 22)
-    assert na.next_window_start(at(7, 0)) == at(8, 30)
-    assert na.next_window_start(at(12, 0)) == at(8, 30)
+    assert na.window_open(at(10, 0, 22)) and na.window_open(datetime(2026, 11, 21, 14, 0, tzinfo=timezone.utc))      # a Sunday; 9:00 AM ET given as UTC
+    assert na.next_window_start(at(23, 0)) == at(8, 30, 22) and na.next_window_start(at(7, 0)) == at(8, 30) and na.next_window_start(at(12, 0)) == at(8, 30)
+
+
+def test_cold_mail_goes_monday_to_friday_830_to_530_saturday_830_to_1130_and_never_on_sunday(na):
+    na.COLD_HOURS = na.REAL_COLD_HOURS                                                    # the real rule (operator 2026-11-29)
+    at = lambda d, h, m=0: datetime(2026, 11, d, h, m, tzinfo=ET)                         # noqa: E731  (23 = Mon ... 27 = Fri, 28 = Sat, 29 = Sun, 30 = Mon)
+    for d in (23, 24, 25, 26, 27, 30):
+        assert not na.window_open(at(d, 8, 29)) and na.window_open(at(d, 8, 30)) and na.window_open(at(d, 17, 29)) and not na.window_open(at(d, 17, 30)), d
+    assert not na.window_open(at(28, 8, 29)) and na.window_open(at(28, 8, 30)) and na.window_open(at(28, 11, 29)) and not na.window_open(at(28, 11, 30)) and not na.window_open(at(28, 14))
+    assert not any(na.window_open(at(29, h)) for h in range(0, 24))                       # Sunday: no cold e-mail at any hour
+    assert na.window_open(datetime(2026, 11, 30, 14, 0, tzinfo=timezone.utc)) is True     # 9:00 AM ET Monday given as UTC
+
+
+def test_the_next_cold_window_skips_sunday_and_the_afternoon_after_saturday_morning(na):
+    na.COLD_HOURS = na.REAL_COLD_HOURS
+    at = lambda d, h, m=0: datetime(2026, 11, d, h, m, tzinfo=ET)                         # noqa: E731
+    assert na.next_window_start(at(27, 18)) == at(28, 8, 30)                              # Friday evening -> Saturday morning
+    assert na.next_window_start(at(28, 12)) == at(30, 8, 30)                              # Saturday after 11:30 -> Monday (Sunday is skipped)
+    assert na.next_window_start(at(29, 10)) == at(30, 8, 30)                              # Sunday -> Monday
+    assert na.next_window_start(at(30, 7)) == at(30, 8, 30) and na.next_window_start(at(30, 9)) == at(30, 8, 30) and na.next_window_start(at(30, 17, 31)) == datetime(2026, 12, 1, 8, 30, tzinfo=ET)
+
+
+def test_replies_may_go_8_to_8_every_day_including_sunday_even_though_cold_mail_may_not(na):
+    na.COLD_HOURS = na.REAL_COLD_HOURS
+    at = lambda d, h, m=0: datetime(2026, 11, d, h, m, tzinfo=ET)                         # noqa: E731
+    for d in range(23, 31):                                                              # Monday 23 through Monday 30, Saturday and Sunday included
+        assert not na.reply_window_open(at(d, 7, 59)) and na.reply_window_open(at(d, 8, 0)) and na.reply_window_open(at(d, 19, 59)) and not na.reply_window_open(at(d, 20, 0)), d
+    assert na.reply_window_open(at(29, 12)) and not na.window_open(at(29, 12))            # Sunday noon: a reply yes, a cold e-mail no
+
+
+def test_a_cold_tick_waits_on_sunday_and_after_saturday_noon_with_the_new_reason(na):
+    na.COLD_HOURS = na.REAL_COLD_HOURS
+    for when in (datetime(2026, 11, 29, 10, 0, tzinfo=ET), datetime(2026, 11, 28, 12, 0, tzinfo=ET), datetime(2026, 11, 27, 17, 45, tzinfo=ET)):
+        res = na.tick_send(when, queue=[item(na)], st=na.load_state())
+        assert res["action"] == "wait" and "cold-send hours" in res["why"] and "never Sunday" in res["why"], when
 
 
 def test_texas_waits_for_9_30_am_eastern(na):

@@ -14,7 +14,7 @@ mailbox that wrote to them, only when ALL of these hold: the sender is a known T
 positive availability / "make an offer" message with no price, counter, question, attachment, contract / pending / sold word, assignment or proof-of-funds objection, lien /
 title word, hostility or opt-out, it is not from the Spam folder, the thread has no autonomous reply yet (MAX 1, so it can never loop), the operator has not written to them
 since, a 12-25 minute human-paced delay has passed, no newer message from them has arrived, and every send-time gate passes (state gate incl. Indiana's statutory sentence and
-Michigan's holding-out words, copy lint, price-free, mailbox cap and pause, 3-minute gap, 8:30 AM-6:30 PM ET window).
+Michigan's holding-out words, copy lint, price-free, mailbox cap and pause, 3-minute gap, 8 AM-8 PM ET reply window, any day).
 
 Everything else (a price, a counter, an attachment, a buyer, "no assignments", a proof-of-funds ask, under contract, an opt-out, anything ambiguous) is classified into a named scenario,
 gets the matching vetted template (never an invented number or an uncontracted address) and waits for the operator. Nothing here ever negotiates a price.
@@ -774,8 +774,8 @@ def check_reply(inb: Inbound, body: str, *, rec: dict[str, Any] | None, io: Any,
         bad.append(f"3-minute gap: this mailbox sent a message {int(REPLY_GAP_SECONDS - wait)} s ago, wait {wait} s")
     n = _et(now)
     if auto:
-        if not na.window_open(now):
-            bad.append("outside the send window (8:30 AM-6:30 PM ET)")
+        if not na.reply_window_open(now):
+            bad.append("outside the send window (8 AM-8 PM ET, any day)")
     else:
         lo = n.replace(hour=HUMAN_HOURS[0][0], minute=HUMAN_HOURS[0][1], second=0, microsecond=0)
         hi = n.replace(hour=HUMAN_HOURS[1][0], minute=HUMAN_HOURS[1][1], second=0, microsecond=0)
@@ -1066,8 +1066,8 @@ def _send_due(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[str, 
         if rec is None:
             _cancel_to_approval(item, "the thread no longer matches a record", io=io, now=now, idx=idx, st=st, key=key, out=out)
             continue
-        if not na.window_open(now):
-            continue                                             # wait for 8:30 AM
+        if not na.reply_window_open(now):
+            continue                                             # wait for 8:00 AM
         newer = [m for m in io.fetch(inb.mailbox, "inbox", 2, relevant=lambda i: i["sender"] == inb.sender)
                  if m.human and m.message_id != inb.message_id and m.date > inb.date]
         if newer:

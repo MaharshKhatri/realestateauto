@@ -402,9 +402,13 @@ def test_hours_window_and_paused_mailbox(hub):
     night = datetime(2026, 11, 30, 21, 0, tzinfo=ET)
     early = datetime(2026, 11, 30, 8, 10, tzinfo=ET)
     assert not check(hub, now=night)[0].ok
-    assert check(hub, now=early)[0].ok and not check(hub, now=early, auto=True)[0].ok           # by hand from 8:00, automatic only from 8:30
+    assert check(hub, now=early)[0].ok and check(hub, now=early, auto=True)[0].ok               # by hand and automatic alike: from 8:00 AM (replies go 8 AM-8 PM ET)
     evening = datetime(2026, 11, 30, 19, 0, tzinfo=ET)
-    assert check(hub, now=evening)[0].ok and not check(hub, now=evening, auto=True)[0].ok
+    assert check(hub, now=evening)[0].ok and check(hub, now=evening, auto=True)[0].ok
+    after = datetime(2026, 11, 30, 20, 0, tzinfo=ET)
+    assert not check(hub, now=after)[0].ok and not check(hub, now=after, auto=True)[0].ok       # 8:00 PM sharp is closed
+    sunday = datetime(2026, 11, 29, 12, 0, tzinfo=ET)
+    assert check(hub, now=sunday)[0].ok and check(hub, now=sunday, auto=True)[0].ok             # Sunday is a reply day (cold mail is not)
     st = seed(hub)
     hub.na.set_pause(st, "Gmail block", MON_10, 7, "pool3")
     m = inb(hub, "Yes available.")
@@ -565,7 +569,7 @@ def test_live_send_waits_for_the_window_and_cancels_on_a_newer_reply_or_an_opera
     io = FakeIO(hub, {("pool3", "inbox"): [m]})
     evening = MON_10 + timedelta(hours=8, minutes=5)                   # 6:05 PM: scheduled, due at 6:17-6:30
     engine(hub, io, now=evening)
-    late = datetime(2026, 11, 30, 19, 30, tzinfo=ET)                  # due, but the window closed at 6:30 PM
+    late = datetime(2026, 11, 30, 20, 30, tzinfo=ET)                  # due, but the reply window closed at 8:00 PM
     assert engine(hub, io, now=late)["auto_sent"] == 0 and io.sent == [] and len(hub.an.load_state()["pending"]) == 1
     # next morning a NEWER message from the same agent: the delayed reply is cancelled into the operator's queue
     io.mail[("pool3", "inbox")].append(inb(hub, "Actually, can you send your best number?", uid=2, when=datetime(2026, 12, 1, 8, 40, tzinfo=ET).astimezone(timezone.utc)))

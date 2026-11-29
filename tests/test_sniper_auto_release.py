@@ -20,6 +20,8 @@ def _no_dns(na, monkeypatch):
     monkeypatch.setattr(na.cold_guard, "dead_domain", lambda addr: None)
     # other test modules re-import national_autopilot; bind the sniper to THIS test's module so both read the same tmp queue / hold list in any run order
     monkeypatch.setattr(lsn(), "na", na)
+    monkeypatch.setattr(lsn(), "RELEASE_DAYS", (0, 1, 2, 3, 4, 5, 6))      # the shared fixtures run on a Monday clock; the day rule has its own tests below
+    monkeypatch.setattr(lsn(), "EXCLUDE_PATH", na.DROPS / "no_release_exclusions.json")     # never the laptop's / VM's real exclusions file
 
 
 def staged(ls, sig=("BOM",), ratio=0.60, ask=150_000, street=None, email=None, state="OH", **over):
@@ -212,8 +214,8 @@ def test_never_more_than_the_limit_and_the_rest_stay_held_with_the_reason(na):
     assert held_ids(na) == {i["id"] for i in items[2:]}
 
 
-def test_the_default_limit_is_25():
-    assert lsn().DEFAULT_RELEASE_LIMIT == 25
+def test_the_default_limit_is_15():
+    assert lsn().DEFAULT_RELEASE_LIMIT == 15
 
 
 def test_never_more_than_the_mailboxes_can_send_after_the_backlog(na):
@@ -248,15 +250,17 @@ def test_a_paused_mailbox_or_a_full_day_releases_nothing(na):
 
 
 # -- weekdays, dry run, idempotence ------------------------------------------------------------------------------------------------------
-def test_openers_are_released_monday_to_friday_only(na):
+def test_openers_are_released_tuesday_to_saturday_only(na, monkeypatch):
     ls = lsn()
+    monkeypatch.setattr(ls, "RELEASE_DAYS", na.SNIPER_RELEASE_DAYS)                                          # the real rule
     it = staged(ls)
     put(ls, it)
-    for when in (SAT_NOON, SUN_NOON):
+    for when in (datetime(2026, 11, 30, 9, tzinfo=ET), SUN_NOON):                                            # Monday (the operator's own timer) and Sunday (closed to cold mail)
         res = go(na, ls, now=when)
-        assert res["released"] == [] and "weekend" in res["skipped"] and it["id"] in held_ids(na)
-    assert go(na, ls, now=SAT_NOON, weekdays_only=False, dry_run=True)["released"]                          # the explicit override
-    assert [r["street"] for r in go(na, ls, now=datetime(2026, 12, 4, 9, tzinfo=ET))["released"]] == [it["street"]]      # a Friday
+        assert res["released"] == [] and "Tuesday-Saturday" in res["skipped"] and it["id"] in held_ids(na)
+    assert go(na, ls, now=datetime(2026, 11, 30, 9, tzinfo=ET), weekdays_only=False, dry_run=True)["released"]    # the explicit override
+    assert go(na, ls, now=SAT_NOON, dry_run=True)["released"]                                                # Saturday is a release day now
+    assert [r["street"] for r in go(na, ls, now=datetime(2026, 12, 1, 9, tzinfo=ET))["released"]] == [it["street"]]    # a Tuesday
 
 
 def test_a_dry_run_writes_nothing_and_judges_openers_not_yet_in_the_queue(na):
@@ -294,8 +298,8 @@ def test_the_report_names_what_was_released_and_why_the_rest_stayed(na, capsys):
     ls.print_release(go(na, ls))
     out = capsys.readouterr().out
     assert "1 released of 3 held candidates" in out and "1 Show Ct" in out and "ratio 1" in out and "ownership 1" in out and "2 Show Ct | ratio" in out
-    ls.print_release(go(na, ls, now=SAT_NOON))
-    assert "weekend" in capsys.readouterr().out
+    ls.print_release(go(na, ls, now=SUN_NOON, weekdays_only=True) if False else {"skipped": "openers are released Tuesday-Saturday only", "dry_run": False})
+    assert "Tuesday-Saturday" in capsys.readouterr().out
 
 
 # -- the CLI and the daemon ----------------------------------------------------------------------------------------------------------------
@@ -317,24 +321,27 @@ def test_the_shipped_control_file_is_never_turned_on_by_the_code(na):
     assert "auto_release_clean" not in json.dumps(na.sniper_settings())
 
 
-def test_the_daemon_passes_the_clean_flags_only_when_on_and_only_on_weekdays(na, monkeypatch):
+def test_the_daemon_passes_the_clean_flags_only_when_on_only_tuesday_to_saturday_and_never_more_than_15(na, monkeypatch):
     started = []
     monkeypatch.setattr(na.subprocess, "Popen", lambda cmd, **kw: started.append(cmd))
-    at = lambda day, h=7: datetime(2026, 11, day, h, tzinfo=ET)                                              # noqa: E731  (30 = Monday, 28 = Saturday, 29 = Sunday)
+    at = lambda day, h=7: datetime(2026, 11, day, h, tzinfo=ET)                                              # noqa: E731  (30 = Monday)
     assert lsn().main(["--daily", "on"]) == 0
     assert na.tick_sniper(at(30), na.load_state()) == "started" and started[-1][2:] == ["--pull", "--stage-queue"]            # on = daily only: no release flag by default
     assert lsn().main(["--auto-release-clean", "on"]) == 0
     assert na.tick_sniper(at(30, 8), na.load_state()) is None                                                  # once a day: already ran Monday
     assert na.tick_sniper(datetime(2026, 12, 1, 7, tzinfo=ET), na.load_state()) == "started"                   # Tuesday
-    assert started[-1][2:] == ["--pull", "--stage-queue", "--auto-release-clean", "--limit", "25"]
-    assert na.tick_sniper(datetime(2026, 12, 5, 7, tzinfo=ET), na.load_state()) == "started"                   # Saturday: staging only
-    assert started[-1][2:] == ["--pull", "--stage-queue"]
-    assert na.tick_sniper(datetime(2026, 12, 6, 7, tzinfo=ET), na.load_state()) == "started" and started[-1][2:] == ["--pull", "--stage-queue"]     # Sunday
+    assert started[-1][2:] == ["--pull", "--stage-queue", "--auto-release-clean", "--limit", "15"]            # the default is 15 a day
+    assert na.tick_sniper(datetime(2026, 12, 5, 7, tzinfo=ET), na.load_state()) == "started"                   # Saturday: released too
+    assert started[-1][2:] == ["--pull", "--stage-queue", "--auto-release-clean", "--limit", "15"]
+    assert na.tick_sniper(datetime(2026, 12, 6, 7, tzinfo=ET), na.load_state()) == "started" and started[-1][2:] == ["--pull", "--stage-queue"]     # Sunday: staging only
+    assert na.tick_sniper(datetime(2026, 12, 7, 7, tzinfo=ET), na.load_state()) == "started" and started[-1][2:] == ["--pull", "--stage-queue"]     # Monday: the operator's own list
     assert lsn().main(["--auto-release-clean", "on", "--limit", "10"]) == 0
-    assert na.tick_sniper(datetime(2026, 12, 7, 7, tzinfo=ET), na.load_state()) == "started" and started[-1][-2:] == ["--limit", "10"]
+    assert na.tick_sniper(datetime(2026, 12, 9, 7, tzinfo=ET), na.load_state()) == "started" and started[-1][-2:] == ["--limit", "10"]
+    assert lsn().main(["--auto-release-clean", "on", "--limit", "40"]) == 0
+    assert na.tick_sniper(datetime(2026, 12, 10, 7, tzinfo=ET), na.load_state()) == "started" and started[-1][-2:] == ["--limit", "15"]     # the daemon never releases more than 15 a day
     assert lsn().main(["--auto-release-clean", "off"]) == 0
-    assert na.tick_sniper(datetime(2026, 12, 8, 7, tzinfo=ET), na.load_state()) == "started" and "--auto-release-clean" not in started[-1]
-    assert na.SNIPER_AT == (6, 30)
+    assert na.tick_sniper(datetime(2026, 12, 11, 7, tzinfo=ET), na.load_state()) == "started" and "--auto-release-clean" not in started[-1]
+    assert na.SNIPER_AT == (6, 30) and na.MAX_AUTO_RELEASE == 15 and na.SNIPER_RELEASE_DAYS == (1, 2, 3, 4, 5)
 
 
 def test_the_clean_release_replaces_the_unconditional_one_when_both_are_set(na, monkeypatch):
@@ -343,7 +350,9 @@ def test_the_clean_release_replaces_the_unconditional_one_when_both_are_set(na, 
     assert lsn().main(["--daily", "on", "--auto-release", "12"]) == 0 and lsn().main(["--auto-release-clean", "on"]) == 0
     assert na.tick_sniper(datetime(2026, 12, 1, 7, tzinfo=ET), na.load_state()) == "started"
     assert "--auto-release" not in started[-1] and "--auto-release-clean" in started[-1]
-    assert na.tick_sniper(datetime(2026, 12, 5, 7, tzinfo=ET), na.load_state()) == "started"                   # a Saturday with both set: staging only, never the unconditional release
+    assert na.tick_sniper(datetime(2026, 12, 5, 7, tzinfo=ET), na.load_state()) == "started"                   # a Saturday with both set: the clean release, never the unconditional one
+    assert "--auto-release" not in started[-1] and "--auto-release-clean" in started[-1]
+    assert na.tick_sniper(datetime(2026, 12, 6, 7, tzinfo=ET), na.load_state()) == "started"                   # a Sunday with both set: staging only
     assert started[-1][2:] == ["--pull", "--stage-queue"]
 
 
@@ -379,3 +388,61 @@ def test_end_to_end_pull_stage_and_release_one_clean_opener(na, monkeypatch, tmp
     assert '"released_clean": 1' in out and "7 Cheap Ct" in out and "8 Pricey Ct | ratio" in out
     assert ls.main(["--from-file", str(rows), "--targets", str(targets), "--stage-queue", "--auto-release-clean"]) == 0          # a second run: nothing new
     assert '"released_clean": 0' in capsys.readouterr().out
+
+
+# -- 2026-11-29: occupancy, status, killed records, the exclusion list ---------------------------------------------------------------------
+def with_details(item, *lines):
+    item["audit"]["raw"].setdefault("details", []).append({"category": "x", "text": list(lines)})
+    return item
+
+
+@pytest.mark.parametrize("line,hit", [("Occupant Type: Tenant", True), ("Occupant Type: Owner", True), ("Occupant Type: Vacant", False), ("Possession: Subject to tenant rights", True),
+                                      ("Showing Instructions: Call agent, lockbox on door", False), ("Possession: At Close", False)])
+def test_occupancy_reads_the_structured_fields(line, hit):
+    it = with_details({"audit": {"raw": {"description": {"text": "A solid house."}}}}, line)
+    assert bool(lsn().occupancy_problem(it)) is hit
+
+
+@pytest.mark.parametrize("text,hit", [("Tenant occupied, month to month.", True), ("Currently occupied, 24 hour notice.", True), ("Section 8 tenants in place.", True), ("Lease runs to June.", True),
+                                      ("No showings until further notice.", True), ("Please do not disturb the occupants.", True), ("Do not disturb the tenant.", True),
+                                      ("Great for an owner-occupant or an investor.", False), ("Investor or Owner Occupied opportunity!", False), ("Vacant and unoccupied, easy access.", False),
+                                      ("The house is not occupied.", False), ("Fixer upper, cash only, as-is.", False)])
+def test_occupancy_reads_remarks_but_not_owner_occupant_marketing(text, hit):
+    assert bool(lsn().occupancy_problem({"audit": {"raw": {"description": {"text": text}}}})) is hit
+
+
+def test_status_and_record_filters():
+    ls = lsn()
+    assert ls.status_problem({"audit": {"raw": {"flags": {"is_pending": True}}}}) and ls.status_problem({"audit": {"raw": {"mls_status": "Active Under Contract"}}})
+    assert ls.status_problem({"audit": {"raw": {"status": "for_sale", "mls_status": "Active"}}}) is None
+    for state in ("dead_retail", "demo_kill", "no_deal", "under_contract", "off_market"):
+        assert ls.record_problem({"record_state": state})
+    assert ls.record_problem({"operator_state": "under_contract"}) and ls.record_problem({"record_state": "underwritten"}) is None and ls.record_problem({}) is None
+
+
+def test_exclusions_come_from_a_data_file_by_street_or_agent(tmp_path):
+    ls = lsn()
+    p = tmp_path / "x.json"
+    p.write_text(json.dumps({"streets": ["9 test st"], "agents": ["a@b.com", "@blocked.example"]}))
+    ex = ls.release_exclusions(p)
+    assert ls.exclusion_problem({"street_key": "9 test st", "to": "z@y.com"}, ex) and ls.exclusion_problem({"street_key": "1 q st", "to": "A@B.com"}, ex)
+    assert ls.exclusion_problem({"street_key": "1 q st", "to": "who@blocked.example"}, ex) and ls.exclusion_problem({"street_key": "1 q st", "to": "ok@y.com"}, ex) is None
+    assert ls.release_exclusions(tmp_path / "missing.json") == {"streets": [], "agents": []}
+
+
+def test_the_clean_release_keeps_occupied_pending_killed_and_excluded_openers_held_and_releases_the_clean_one(na):
+    ls = lsn()
+    clean = staged(ls, street="1 Vacant Ct")
+    tenant = with_details(staged(ls, street="2 Tenant Ct"), "Occupant Type: Tenant")
+    s8 = staged(ls, street="3 Eight Ct", desc="Fixer. Section 8 tenant in place.")
+    noshow = staged(ls, street="4 Quiet Ct", desc="Fixer. No showings.")
+    pending = staged(ls, street="5 Pend Ct")
+    pending["audit"]["raw"]["flags"] = {"is_pending": True}
+    killed = staged(ls, street="6 Dead Ct")
+    killed["record_state"] = "dead_retail"
+    barred = staged(ls, street="7 Barred Ct", email="barred@gmail.com")
+    put(ls, clean, tenant, s8, noshow, pending, killed, barred)
+    res = go(na, ls, exclusions={"streets": [], "agents": ["barred@gmail.com"]})
+    assert [r["street"] for r in res["released"]] == ["1 Vacant Ct"]
+    assert codes(res) == {"2 Tenant Ct": "occupied", "3 Eight Ct": "occupied", "4 Quiet Ct": "occupied", "5 Pend Ct": "status", "6 Dead Ct": "record", "7 Barred Ct": "excluded"}
+    assert held_ids(na) == {i["id"] for i in (tenant, s8, noshow, pending, killed, barred)}

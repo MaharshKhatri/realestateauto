@@ -92,8 +92,16 @@ LOGS_DIR = Path(os.environ.get("NATIONAL_AUTOPILOT_LOGS") or ROOT / "logs")
 
 # -- tunables (the operator's numbers) ---------------------------------------------------------------------------------------
 DAILY_CAP = 25                          # cold national sends per rolling 24 h (was 45 until 2026-11-21: week-1 warm-up)
-WINDOW_START = (8, 30)                  # ET, every day
+WINDOW_START = (8, 30)                  # ET: the outer bounds (health check, digests); COLD_HOURS below decides when a COLD e-mail may go
 WINDOW_END = (18, 30)
+# Cold hours (operator 2026-11-29: protect the Gmail sender reputation): Monday-Friday 8:30 AM-5:30 PM ET, Saturday morning 8:30-11:30 AM, NEVER Sunday.
+# datetime.weekday(): Mon=0 ... Sun=6; None = closed all day. This is for cold first touches, partner notes and Touch-2 bumps only.
+COLD_HOURS: dict[int, tuple[tuple[int, int], tuple[int, int]] | None] = {0: ((8, 30), (17, 30)), 1: ((8, 30), (17, 30)), 2: ((8, 30), (17, 30)), 3: ((8, 30), (17, 30)),
+                                                                        4: ((8, 30), (17, 30)), 5: ((8, 30), (11, 30)), 6: None}
+# Replies to someone who wrote to us are not cold mail: the reply engine may answer 8 AM-8 PM ET on every day of the week, Sunday included.
+REPLY_HOURS = ((8, 0), (20, 0))
+SNIPER_RELEASE_DAYS = (1, 2, 3, 4, 5)   # the daily clean release runs Tuesday-Saturday; Monday's list is the operator's own timer
+MAX_AUTO_RELEASE = 15                   # openers the daemon may release by itself in one day
 GAP_SECONDS = (480, 720)                # 8-12 minutes between this script's sends
 MANUAL_GAP_SECONDS = 240                # never within 4 minutes of ANY message in Gmail Sent
 POLL_EVERY = timedelta(minutes=3)       # a reply is read within about 3 minutes (the operator wants to call an agent while they are still at the desk)
@@ -999,20 +1007,38 @@ def earliest_et(item: dict[str, Any], day: datetime) -> datetime:
     return first
 
 
+def cold_hours(day: datetime) -> tuple[datetime, datetime] | None:
+    """(open, close) in Eastern for the weekday of `day` (COLD_HOURS), or None when cold mail is closed that day (Sunday)."""
+    n = day.astimezone(ET)
+    h = COLD_HOURS.get(n.weekday())
+    if not h:
+        return None
+    return (n.replace(hour=h[0][0], minute=h[0][1], second=0, microsecond=0), n.replace(hour=h[1][0], minute=h[1][1], second=0, microsecond=0))
+
+
 def window_open(now: datetime) -> bool:
+    """May a COLD e-mail go now? (Mon-Fri 8:30 AM-5:30 PM ET, Saturday 8:30-11:30 AM, never Sunday.) Replies use `reply_window_open`."""
     n = now.astimezone(ET)
-    start = n.replace(hour=WINDOW_START[0], minute=WINDOW_START[1], second=0, microsecond=0)
-    end = n.replace(hour=WINDOW_END[0], minute=WINDOW_END[1], second=0, microsecond=0)
-    return start <= n < end
+    w = cold_hours(n)
+    return bool(w) and w[0] <= n < w[1]
+
+
+def reply_window_open(now: datetime) -> bool:
+    """May a REPLY to someone who wrote to us go now? 8 AM-8 PM ET, every day of the week."""
+    n = now.astimezone(ET)
+    lo = n.replace(hour=REPLY_HOURS[0][0], minute=REPLY_HOURS[0][1], second=0, microsecond=0)
+    hi = n.replace(hour=REPLY_HOURS[1][0], minute=REPLY_HOURS[1][1], second=0, microsecond=0)
+    return lo <= n < hi
 
 
 def next_window_start(now: datetime) -> datetime:
+    """The next moment cold mail may start: today's open when it is before it or inside it, else the next open day's start (Sunday is skipped)."""
     n = now.astimezone(ET)
-    start = n.replace(hour=WINDOW_START[0], minute=WINDOW_START[1], second=0, microsecond=0)
-    if n < start:
-        return start
-    end = n.replace(hour=WINDOW_END[0], minute=WINDOW_END[1], second=0, microsecond=0)
-    return start if start <= n < end else start + timedelta(days=1)
+    for add in range(8):
+        w = cold_hours(n + timedelta(days=add))
+        if w and (w[0] > n or w[0] <= n < w[1]):
+            return w[0]
+    return n.replace(hour=WINDOW_START[0], minute=WINDOW_START[1], second=0, microsecond=0) + timedelta(days=1)
 
 
 @dataclass
@@ -1358,7 +1384,7 @@ def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: d
         return {"action": "paused", "why": "; ".join(f"{a.label}: {(pause_active(st, now, a.id) or {}).get('why', '')}" for a in accounts)
                 if len(accounts) > 1 else (pause_active(st, now) or {}).get("why", "")}
     if not window_open(now):
-        return {"action": "wait", "why": f"outside the {WINDOW_START[0]}:{WINDOW_START[1]:02d} AM - 6:30 PM ET window"}
+        return {"action": "wait", "why": "outside the cold-send hours (Mon-Fri 8:30 AM-5:30 PM ET, Saturday 8:30-11:30 AM, never Sunday)"}
     if not disk_ok():
         return {"action": "wait", "why": "less than 300 MB free on the disk (ENOSPC guard)"}
     nxt = parse_iso(st.get("next_send_after"))
@@ -1561,7 +1587,8 @@ def plan(queue: list[dict[str, Any]], st: dict[str, Any], sent: SentIndex, start
     """Simulate the next window with the same picker the daemon uses: one slot every ~10 minutes from the window start, the
     first rank-ordered eligible item taking each slot, holds (TX before 9:30) honored, the cap enforced. Sends nothing."""
     ctx = Context.build(st, sent, log_path=log_path, check_dns=check_dns)
-    end = start.astimezone(ET).replace(hour=WINDOW_END[0], minute=WINDOW_END[1], second=0, microsecond=0)
+    day_hours = cold_hours(start)
+    end = day_hours[1] if day_hours else start.astimezone(ET).replace(hour=WINDOW_END[0], minute=WINDOW_END[1], second=0, microsecond=0)
     t = start.astimezone(ET)
     accts = [a for a in load_accounts() if not pause_active(st, t, a.id)] or load_accounts()[:1]
     total_cap = sum(account_cap(a, st, t) for a in accts)
@@ -3336,8 +3363,8 @@ def tick_sniper(now: datetime, st: dict[str, Any]) -> str | None:
     st["sniper_day"] = day                                      # claimed before it starts: a crash never starts it twice
     save_state(st)
     cmd = [sys.executable, str(SNIPER_SCRIPT), "--pull", "--stage-queue"]
-    if ctl.get("auto_release_clean") is True and n.weekday() < 5:       # the clean release (only the clean, strong openers; the script re-checks every gate) runs Monday-Friday; staging runs daily
-        cmd += ["--auto-release-clean", "--limit", str(int(ctl.get("auto_release_limit") or 25))]
+    if ctl.get("auto_release_clean") is True and n.weekday() in SNIPER_RELEASE_DAYS:       # the clean release (only the clean, strong openers; the script re-checks every gate) runs Tuesday-Saturday; staging runs daily
+        cmd += ["--auto-release-clean", "--limit", str(min(int(ctl.get("auto_release_limit") or MAX_AUTO_RELEASE), MAX_AUTO_RELEASE))]
     elif ctl.get("auto_release_clean") is not True and ctl.get("auto_release"):
         cmd += ["--auto-release", str(int(ctl["auto_release"]))]
     try:
@@ -3431,7 +3458,7 @@ def cmd_once(args: argparse.Namespace) -> int:
 def cmd_daemon(args: argparse.Namespace) -> int:
     start_at = parse_et(args.start_at) if args.start_at else None
     with single_instance():
-        log(f"national autopilot started (cap {DAILY_CAP}/24h, window 8:30 AM-6:30 PM ET, start_at={start_at})")
+        log(f"national autopilot started (cap {DAILY_CAP}/24h, cold hours Mon-Fri 8:30-5:30 / Sat 8:30-11:30 ET, replies 8-8 daily, start_at={start_at})")
         with contextlib.suppress(Exception):
             n = resolve_pending(load_state(), now_et())
             if n:

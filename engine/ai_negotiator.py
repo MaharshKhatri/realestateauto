@@ -4,7 +4,7 @@ that returns a structured decision, inside a deterministic shell the model canno
 The split
   * The MODEL decides what the reply means and which move to make (an action from `allowed_actions`), and drafts the WORDS. Its draft never contains a dollar figure: every number is
     a placeholder ({OPENING} {CEILING} {RESTATE_LAST} {THEIR_NUMBER} {ARV_LOW} {ARV_HIGH} {REHAB} {COMP_1..3} {CLOSE_DAYS}) that CODE fills in after validation.
-  * CODE decides the numbers (the pricing ladder below), whether a message may go at all (14 validators, V1-V14), when it goes (12-25 minutes after their reply, 8:30 AM-6:30 PM ET,
+  * CODE decides the numbers (the pricing ladder below), whether a message may go at all (14 validators, V1-V14), when it goes (12-25 minutes after their reply, 8 AM-8 PM ET any day of the week,
     at most 4 autonomous e-mails per thread and one per 4 hours), and what waits for the operator. Nothing here has a send path of its own: every send is `an.send_reply`
     (known recipient, do-not-contact, state gate, copy lint, mailbox cap, 3-minute gap, send window).
 
@@ -1468,8 +1468,8 @@ def send_due(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[str, A
         if rec is None:
             _cancel(item, "the thread no longer matches a record", io=io, now=now, idx=idx, st=st, key=key, out=out)
             continue
-        if not na.window_open(now):
-            continue                                                   # wait for 8:30 AM
+        if not na.reply_window_open(now):
+            continue                                                   # wait for 8:00 AM (replies go 8 AM-8 PM ET, any day)
         if key in (st.get("ai_human_only") or {}) and not item.get("allow_phone"):
             (st["ai_pending"]).pop(key, None)
             continue
@@ -1544,7 +1544,7 @@ def run_followups(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[s
     na = _na()
     for key, item in list((st.get("ai_followups") or {}).items()):
         due = na.parse_iso(item.get("due"))
-        if due is None or due > now or not na.window_open(now):
+        if due is None or due > now or not na.reply_window_open(now):
             continue
         inb = an.inbound_from_approval({**item, "their": ""})
         rec = idx.relate(inb)

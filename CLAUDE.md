@@ -2282,8 +2282,8 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     `--build-queue --skip <text> --alt <text>` from `SEND_WAVE4_AUDITED.md`; deals in that document that the file lacks are
     imported at load time), state = `national_send_state.json`, log = `chat3_send_log.json` (appended atomically after SMTP accepts).
   - **Rules**: Touch 1 only (price-free; a price, contract / assignment wording, lint problem or missing CAN-SPAM footer is
-    refused); 25 cold sends per rolling 24 h (week-1 warm-up, 2026-11-21; was 45; step to 35-40 after 50 sends under 2% bounces; this script's + the operator's log; "Re:" answers don't count); no NJ; window 8:30 AM
-    - 6:30 PM ET every day; central states not before 9:30 AM ET (mountain 10:30, pacific 11:30); 8-12 minutes apart and never within
+    refused); 25 cold sends per rolling 24 h (week-1 warm-up, 2026-11-21; was 45; step to 35-40 after 50 sends under 2% bounces; this script's + the operator's log; "Re:" answers don't count); no NJ; cold hours Mon-Fri 8:30 AM-5:30 PM ET,
+    Saturday 8:30-11:30 AM, never Sunday (changed 2026-11-29); central states not before 9:30 AM ET (mountain 10:30, pacific 11:30); 8-12 minutes apart and never within
     4 minutes of anything in Gmail Sent; ranked by clearing the 70% rule, then the cash-buyer spread; Gmail Sent (read-only, headers)
     is read before each send for a duplicate address or normalized street and a tick with an unreadable Gmail sends nothing; live DNS,
     role / AOL / retired-domain / bounced / do-not-contact refusals; the intent is written as "sending" before SMTP and settled
@@ -2553,13 +2553,13 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   - **Every reply passes** (`auto_negotiator.check_reply`): a known recipient (never a stranger), not do-not-contact / bounced / opted out ("no more than 48 hours" is NOT an opt-out; a bare "no more" is),
     the state gate (blocked states, Indiana's sentence + legal name, Michigan's holding-out words and principal-deal limit, inquiry-only / clearance states), copy lint (em-dash, markdown, stock
     phrases), the buyer guard on a partner thread (no street, no assignment wording), the mailbox's 30-replies-a-day cap, a 3-minute gap since that mailbox's last real message, the 8 AM-8 PM ET window by
-    hand (8:30-6:30 automatic); automatic replies must also be price-free and the mailbox unpaused. Sent replies are logged warm (`kind: reply`) in `chat3_send_log.json` (`commit_sent` now takes the
+    hand AND automatic (8 AM-8 PM ET, any day, changed 2026-11-29); automatic replies must also be price-free and the mailbox unpaused. Sent replies are logged warm (`kind: reply`) in `chat3_send_log.json` (`commit_sent` now takes the
     same `log` lock) and land in Gmail Sent, which is what stops a Touch-2 bump (`operator_engaged`).
   - **Classifier** (deterministic): one scenario per reply: AUTO_QUAL (only a plain positive availability / "make an offer" message with nothing else), PRICE_FLOOR, ATTACHMENT_RECEIVED, BUYER_REPLY,
     NO_ASSIGNMENTS, POF_REQUEST, UNDER_CONTRACT, TITLE_LIEN, OPT_OUT, AMBIGUOUS (any question, anything long), STATE_HOLD, SPAM_FOLDER. Phone numbers, links, license / MLS ids, ZIPs, years and the
     property's own street number are not money. Each iron scenario has a vetted template (no number, no street to a buyer, no claim of funds or a partner we do not have).
   - **Auto-qualifier**: default mode `shadow_approval` (even a clean reply is queued with a Gmail draft for 24 h); `--auto-qual on` = live: ONE price-free discovery reply per thread, only to a Track-2
-    agent in MI / OH / IN / TX / TN / AL, from the mailbox that wrote to them, 12-25 minutes after the reply, inside 8:30-6:30, re-checked at send time (a newer message from them or an answer from the
+    agent in MI / OH / IN / TX / TN / AL, from the mailbox that wrote to them, 12-25 minutes after the reply, inside 8 AM-8 PM ET any day, re-checked at send time (a newer message from them or an answer from the
     operator cancels it into the approval queue), claimed before SMTP (a crash can never send twice), never from Spam, never for a reply older than 36 hours; Michigan's reply asks for the lowest as-is
     net by the end of December. A receipt `[AUTO-QUAL-SENT]` goes to the primary. Every iron reply: one `[APPROVE-REPLY #id]` alert + an entry in `pending_reply_approvals.json`.
   - **First pass is bounded**: the engine's baseline is 12 hours back, and a reply the operator (or another session) already answered in that mailbox is never queued.
@@ -2603,7 +2603,7 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     - Escalation: a seller who agrees to terms gets `[READY-TO-SIGN]`, one who asks for a call or our number gets `[CALL-REQUIRED]` (plus a code-written reply with the operator's number):
       the operator receives the numbers, the agent's phone and a word-for-word call script and the thread becomes human-only. "Under contract" gets a backup reply and one code-written
       check-in 7 days later (dropped if anyone wrote since). An attachment alerts the operator and gets a short acknowledgement only.
-    - Timing and gates: 8-18 minutes after their reply, inside 8:30 AM-6:30 PM ET, from the owning mailbox, claimed before SMTP, re-checked for a newer message or an operator answer, through
+    - Timing and gates: 12-25 minutes after their reply (`DELAY_MINUTES`, spec V12), inside 8 AM-8 PM ET any day of the week (2026-11-29; was 8:30-6:30), from the owning mailbox, claimed before SMTP, re-checked for a newer message or an operator answer, through
       `send_reply` / `check_reply` (known recipient, do-not-contact, state gate, lint, caps, gap). `check_reply(price_ok=, phone_ok=)` keeps the price-free and phone-free rules for every
       other automatic path. A mailbox under the BOUNCE brake (cold mail) may still answer a live thread; a Google-block pause may not.
     - Any API failure, refusal, truncation, invalid JSON or budget refusal ends the same way: the deterministic draft goes to the operator's approval queue and nothing is sent. A bare
@@ -2621,7 +2621,7 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     (`send_gate.states.WI.principal_deal_limit`; `send_state_gate` dispatches per state). An attorney must confirm what counts as a sale; the presumption is not a safe harbor.
   - **Sniper `--auto-release-clean [--limit N]`** (control `--auto-release-clean on|off|status`, default OFF): after staging, releases only clean candidates (full pre-send gate, not bank-owned / Land
     Bank / government / short sale / partial interest / condo, ratio <= 0.70 with a BOM, 10%+ drop or STALE under $100K, one opener per recipient, not already written to), at most the limit and
-    never more than the mailboxes' remaining capacity; the daemon passes it at 6:30 AM ET Monday-Friday only when on (staging still runs daily); the old unconditional `--auto-release` is never passed then.
+    never more than the mailboxes' remaining capacity; the daemon passes it at 6:30 AM ET Tuesday-Saturday only when on, 15 a day at most (2026-11-29; staging still runs daily); the old unconditional `--auto-release` is never passed then.
   - **Cloud package** (`deploy/`, nothing run on GCP yet; target VM `wholesale-engine`, e2-medium 2 vCPU / 4 GB, Ubuntu 24.04, us-central1-a, user `wholesale`; the operator's credits are unverified):
     `gcp_vm_setup.sh` (was `gcp_e2_micro_setup.sh`, now a shim: python3.12, 2 GB swap cushion, America/New_York, dedicated user, venv with only the sender's dependencies, live Gmail probe that
     enables nothing when 993 or both 465 / 587 fail, systemd units, unattended-upgrades left on; `--check`), `sync_to_cloud.sh`
@@ -2718,6 +2718,26 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     or killed). The listing's own private data (`audit.raw` details: "Occupant Type", "Annual Tax Amount") is NOT in the verdict: scan it before choosing (several live candidates are tenant-occupied). `--plan` lists what would be checked with no network. Exclusions (agents or streets kept out of automated outreach) come
     from the git-ignored `data/sniper/verify_exclusions.json` ({"streets": [...], "agents": [...]}), never from code (the public-repo guard forbids live streets in tracked files).
   - **`queue_ops.py set <id> hand_only "<reason>"` plus `hold` is how an item is held permanently**: the sender honours `hand_only`, so `--release` can never auto-send it.
+  - **Autonomy upgrades, 2026-11-29** (operator Prompt "5 autonomy upgrades"; `tests/test_national_autopilot.py -k cold_mail`, `tests/test_sniper_auto_release.py`, `tests/test_auto_negotiator.py -k hours`):
+    - **Monday's release list is 16 ids** (the four occupied-house items swapped for eight vacant or unstated-occupancy ones that the live check passed; the removed four stay held). The three
+      Indiana shells the operator killed are `hold` + `hand_only` ("dead_shell"), so no release can ever touch them.
+    - **Cold hours** (`national_autopilot.COLD_HOURS`, `cold_hours`, `window_open`, `next_window_start`): Monday-Friday 8:30 AM-5:30 PM ET, Saturday 8:30-11:30 AM, NEVER Sunday, for every cold first
+      touch, partner note and Touch-2 bump (the Gmail sender reputation; a Saturday now holds about 12 sends at the 8-12 minute gap, so the day's cap is not reachable on a Saturday by design).
+      `WINDOW_START` / `WINDOW_END` remain only the outer bounds for the health check and digests.
+    - **Reply hours** (`REPLY_HOURS`, `reply_window_open`): the reply engine (`auto_negotiator.check_reply`, the `ai_negotiator` pending sends and 7-day check-ins) may answer 8 AM-8 PM ET on every day of the
+      week, Sunday included; it must NOT share the cold window (narrowing the cold window had silently closed Sundays to replies until they got their own function). The engine's own delay stays 12-25 minutes
+      (the operator's earlier 8-18 was superseded by spec V12), and `tick_auto_negotiator` already polled 8 AM-9 PM seven days a week.
+    - **Self-feeding supply** (`bom_price_drop_sniper.auto_release_clean`, control `--auto-release-clean on --limit 15`): Tuesday-Saturday only (`RELEASE_DAYS`; Monday is the operator's own timer, Sunday is closed
+      to cold mail), at most `MAX_AUTO_RELEASE` 15 a day (the daemon clamps any larger `--limit`; a hand run may ask for more). New filters on top of the old ones: a killed record (`dead_retail`, `demo_kill`,
+      `no_deal`, `under_contract`, `off_market`) or an operator mark (`record_problem`); pending / contingent / "Active Under Contract" wording (`status_problem`, `BAD_MLS`, shared with `mi_live_verify`);
+      occupancy (`occupancy_problem`): the structured `Occupant Type` of Tenant / Owner / squatter, or remarks / possession / showing fields that say tenant, occupied, Section 8, lease, month-to-month, rented,
+      no showings, do not disturb, no access (owner-occupant marketing copy, "unoccupied" and "not occupied" are neutral); and the git-ignored `data/sniper/release_exclusions.json` (`{"streets", "agents"}`,
+      read by `release_exclusions`; never in code: it holds one agent's listings the operator keeps out and a buyer-agent route the operator protects). REO / short sale / Land Bank / condo / partial
+      interest stay out as before.
+    - **`llm_mode`** (`mail_hub.py --llm-mode off|shadow|price_free_live|priced_live|status`, control file key in `auto_negotiator_control.json`) stays `price_free_live`: price-free replies go by themselves in the auto
+      states, numbers never. To let numbers go (MI / OH / IN / TN only): `.venv/bin/python scripts/mail_hub.py --llm-mode priced_live`; back: `--llm-mode price_free_live`. READY-TO-SIGN, CALL-REQUIRED, THIN-DEAL
+      and REVIEW always stay the operator's.
+    - **Installing homeharvest on the VM made the daily sniper real there**: before it, the VM's 6:30 AM sniper could not pull; from 2026-11-30 it stages (held) every morning and, Tuesday-Saturday, releases the clean ones.
 - **Tests never touch Gmail**: tests/conftest.py points IMAP at a closed local port (WHOLESALING_IMAP_HOST / _PORT),
   and tests/test_gmail_autopilot.py serves messages from a fake IMAP connection and records sends on a fake SMTP.
 
