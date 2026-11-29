@@ -23,20 +23,31 @@ THE MONEY RULES (all code, all tested):
   buyer_max    = floor_1000(min(0.70 x ARV - rehab, cash_buyer_max when the item carries one))
   opening      = min(floor_500(buyer_max - open_gap), floor_500(0.90 x ask))      ceiling = min(floor_500(buyer_max - ceiling_gap), ask)
   lowball_guard = opening < 0.50 x ask
-  arv_verified = at least 3 valid comps AND parcel on no demolition layer (open, emergency, contracted or completed) AND the listing / model do not read the house as retail /
-                 move-in ready AND the subject matched by street number AND ARV not above 1.5 x ask. It does not depend on photos. Outside Detroit city the open data has no coverage:
-                 `needs_comps`, never invented comps.
+  arv_verified = a SINGLE-FAMILY house with at least 6 valid comps (3 give a number, 6 verify it) AND parcel on no demolition layer (open, emergency, contracted or completed) AND the
+                 listing / model do not read the house as retail / move-in ready AND the subject matched by street number AND ARV not above 2.5 x ask (Detroit fixers sell for 2-3x
+                 their as-is asks; the old 1.5x gate was written for New Jersey and rejected the operator's own verified Fullerton deal). It does not depend on photos. Outside Detroit
+                 city the open data has no coverage: `needs_comps`, never invented comps.
+  low_tier_caution = the median $/sqft of ALL arm's-length sales near the house (before the renovated-$/sqft floor) is under $45: in those areas the single-family selector ran about
+                 7.6% high in a 494-resale backtest (2026-11-29), so the number is a ceiling to check, not a price
+  2-4 UNITS    = a parcel whose assessor use code reads TWO / THREE / FOUR FAMILY or INCOME BUNGALOW, or whose building style is a FLAT, takes a separate branch (the single-family
+                 selector ran about 27.5% high on duplexes): ARV = 80th percentile $/sqft of the arm's-length 2-4 unit sales within 1.5 mi (same size band and 18 months, at least 6,
+                 no renovated floor) x the assessor floor area, capped at the top comp. It is ALWAYS needs_review and NEVER arv_verified: a duplex is never auto-priced.
 KILLS: an emergency demolition or any open / contracted / completed pipeline case = record_state "demo_kill"; strong retail wording with no distress words in the listing, or a model
 reading of retail condition = "dead_retail". Neither gets a price, and both are put on the queue's hold list.
 
-The script only fills these queue fields: comps, arv, rehab, buyer_max, opening, ceiling, lowball_guard, arv_verified, record_state, needs_review, streetview_url, uw_source, uw_date,
-uw_notes. It never touches id, attorney_cleared, state or anything else, and the ONLY thing it ever adds to the hold list is a demo_kill / dead_retail item. An operator's own arv / rehab
-on an item is never overwritten (`--overwrite-operator`). Idempotent: an item underwritten in the last 7 days is skipped (`--force`).
+The script only fills these queue fields: comps, arv, rehab, buyer_max, opening, ceiling, lowball_guard, arv_verified, record_state, needs_review, streetview_url, low_tier_caution,
+area_ppsf, unit_branch, uw_source, uw_date, uw_notes (and, for `--mark`, operator_state). It never touches id, attorney_cleared, state or anything else, and the ONLY things it ever adds
+to the hold list are a demo_kill / dead_retail item and an item the operator marks with `--mark`. An operator's own arv / rehab on an item is never overwritten
+(`--overwrite-operator`), and an item carrying `operator_state` (under_contract / dead_retail / off_market, set with `--mark` from the operator's own MLS check) is never re-priced.
+Idempotent: an item underwritten in the last 7 days is skipped (`--force`).
 
     python scripts/mi_auto_underwrite.py                       # DEFAULT = dry run: the plan and the cost estimate, no network at all
     python scripts/mi_auto_underwrite.py --dry-run --offline-fixture sample.json   # run the pipeline on canned data, still no network, no queue write
     python scripts/mi_auto_underwrite.py --live [--limit N] [--only "<street>"] [--force]       # one standard Sonnet call per parcel
     python scripts/mi_auto_underwrite.py --live --batch [--wait 60]   # the same calls through the Message Batches API at 50% (poll / ingest; re-run --batch to ingest later)
+    python scripts/mi_auto_underwrite.py --live --redo needs_comps   # one standard call for each item currently flagged needs_comps (e.g. after a wider radius)
+    python scripts/mi_auto_underwrite.py --reprice [--dry-run]       # NO model call: re-run the open-data comps and the money rules on each item's SAVED rehab
+    python scripts/mi_auto_underwrite.py --mark "<street>" --state under_contract --reason "Pending 11/18"   # the operator's own MLS check: flag + hold, never re-priced
 """
 from __future__ import annotations
 
@@ -86,7 +97,13 @@ MAX_COMPS_KEPT = 8
 NOMINAL_PRICE = 500.0                               # a recorded price under this is a nominal-consideration deed (same rule as the low-basis goldmine script)
 RENOVATED_MIN_PPSF = 70.0                           # proxy: the Assessor layer has no renovation flag, so a comp must sell at or above this $/sqft
 COMP_MAX_PPSF = 450.0
-ARV_OVER_ASK = 1.5                                  # an ARV above this multiple of the ask is not verified (the desk's own pre-flight guard)
+ARV_OVER_ASK = 2.5                                  # an ARV above this multiple of the ask is not verified (Detroit single-family; was 1.5 = a New Jersey figure, 2026-11-29)
+VERIFY_MIN_COMPS = 6                                # a single-family ARV is verified only with at least this many valid comps (MIN_COMPS = 3 is enough to show a number)
+LOW_TIER_PPSF = 45.0                                # an area whose median arm's-length $/sqft is under this is `low_tier_caution`
+MULTI_RADIUS_MILES = 1.5                            # the 2-4 unit branch looks this far for comps
+MULTI_PERCENTILE = 0.80
+MULTI_MIN_COMPS = 6
+UNIT_BRANCHES = ("sfh", "multi")
 BUYER_FRACTION = 0.70
 OPEN_GAP = 15_000
 CEILING_GAP = 8_000
@@ -122,9 +139,14 @@ TRANSPORT: Callable[..., Any] | None = None           # test seam for the Messag
 BATCH_SENDER: Callable[..., Any] | None = None        # test seam for the Message Batches API
 
 ALLOWED_FIELDS = ("comps", "arv", "rehab", "buyer_max", "opening", "ceiling", "lowball_guard", "arv_verified", "record_state", "needs_review", "streetview_url",
-                  "uw_source", "uw_date", "uw_notes")
-RECORD_STATES = ("underwritten", "demo_kill", "dead_retail", "needs_comps", "needs_data", "no_deal")
+                  "low_tier_caution", "area_ppsf", "unit_branch", "operator_state", "uw_source", "uw_date", "uw_notes")
+RECORD_STATES = ("underwritten", "demo_kill", "dead_retail", "needs_comps", "needs_data", "no_deal", "under_contract", "off_market")
 KILL_STATES = ("demo_kill", "dead_retail")
+OPERATOR_STATES = ("under_contract", "dead_retail", "off_market")     # set with --mark from the operator's own MLS check; never re-priced, always held
+MULTI_USE = re.compile(r"(?i)\b(?:two|three|four)[ -]?family\b|income bungalow")
+MULTI_STYLE = re.compile(r"(?i)flat")
+# the same test as a server-side where clause for the comps query (Assessor use_code_description / building_style values seen on 2026-11-29)
+MULTI_WHERE = ("(use_code_description IN ('TWO FAMILY','THREE FAMILY','FOUR FAMILY','INCOME BUNGALOW') OR building_style IN ('Two Family Flat','Large Flats','Multi Dwelling','Income Bungalow'))")
 
 # Listing wording. STRONG_RETAIL kills a house on its own when the listing has no distress words; weaker wording ("updated", "well maintained") is left to the model.
 STRONG_RETAIL = re.compile(r"\b(move[- ]in[- ]ready|fully renovated|newly renovated|completely renovated|recently renovated|totally renovated|gut renovated|fully remodeled|"
@@ -382,9 +404,14 @@ def institutional_owner(row: dict[str, Any]) -> bool:
     return bool(INSTITUTIONAL_OWNER.search(f"{row.get('taxpayer_1') or ''} {row.get('taxpayer_2') or ''}"))
 
 
-def filter_comps(subject: dict[str, Any], candidates: list[dict[str, Any]], today: date) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """The valid comps for `subject` ({lat, lng, sqft}) out of raw Assessor rows (each with parcel_id, address, property_class, total_floor_area, sale_date, amt_sale_price,
-    _lat, _lng). Returns (kept comps, drop counts by reason). Pure: no network."""
+def is_multi_family(row: dict[str, Any]) -> bool:
+    """A 2-4 unit parcel by the Assessor's own words: the use code reads TWO / THREE / FOUR FAMILY or INCOME BUNGALOW, or the building style is a flat."""
+    return bool(MULTI_USE.search(str(row.get("use_code_description") or "")) or MULTI_STYLE.search(str(row.get("building_style") or "")))
+
+
+def _screen(subject: dict[str, Any], candidates: list[dict[str, Any]], today: date, *, radius: float, floor: float, multi: bool = False) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Arm's-length class-401 sales near `subject` ({lat, lng, sqft}) out of raw Assessor rows: not the subject, not a nominal or bulk package deed, not held by a land bank / lender /
+    public body, within the size band, `radius` miles and 18 months, at or above `floor` $/sqft (0 = no renovated floor), and (multi=True) only 2-4 unit parcels. Pure: no network."""
     drops: dict[str, int] = {}
 
     def drop(why: str) -> None:
@@ -407,6 +434,9 @@ def filter_comps(subject: dict[str, Any], candidates: list[dict[str, Any]], toda
         if str(c.get("property_class") or "") != "401":
             drop("class")
             continue
+        if multi and not is_multi_family(c):
+            drop("not_multi")
+            continue
         price, day = float(c.get("amt_sale_price") or 0), parse_day(c.get("sale_date"))
         if price < NOMINAL_PRICE:
             drop("nominal_deed")
@@ -428,7 +458,7 @@ def filter_comps(subject: dict[str, Any], candidates: list[dict[str, Any]], toda
             drop("no_location")
             continue
         miles = haversine_miles(subject["lat"], subject["lng"], float(c["_lat"]), float(c["_lng"]))
-        if miles > RADIUS_EXPAND_MILES:
+        if miles > radius:
             drop("radius")
             continue
         age = months_between(day, today)
@@ -436,11 +466,18 @@ def filter_comps(subject: dict[str, Any], candidates: list[dict[str, Any]], toda
             drop("recency")
             continue
         ppsf = price / area
-        if ppsf < RENOVATED_MIN_PPSF or ppsf > COMP_MAX_PPSF:
+        if ppsf < floor or ppsf > COMP_MAX_PPSF:
             drop("not_renovated_ppsf")
             continue
         out.append({"address": title_street(str(c.get("address") or "")), "sold_price": int(round(price)), "sold_date": day.isoformat(), "sqft": int(round(area)),
                     "distance_mi": round(miles, 2), "_months": age, "_ppsf": ppsf})
+    return out, drops
+
+
+def filter_comps(subject: dict[str, Any], candidates: list[dict[str, Any]], today: date) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """The valid single-family comps for `subject` ({lat, lng, sqft}) out of raw Assessor rows (each with parcel_id, address, property_class, total_floor_area, sale_date, amt_sale_price,
+    _lat, _lng). Returns (kept comps, drop counts by reason). Pure: no network."""
+    out, drops = _screen(subject, candidates, today, radius=RADIUS_EXPAND_MILES, floor=RENOVATED_MIN_PPSF)
     near = [c for c in out if c["distance_mi"] <= RADIUS_MILES]
     if len(near) >= ARV_PERCENTILE_MIN_POOL:
         out = near                                    # a full pool inside 0.75 mi; otherwise widen to 1.0 mi
@@ -452,6 +489,23 @@ def filter_comps(subject: dict[str, Any], candidates: list[dict[str, Any]], toda
     pool = recent if len(recent) >= MIN_COMPS else out
     pool.sort(key=lambda c: (c["distance_mi"], c["_months"]))
     return pool, drops                                # the WHOLE valid pool, nearest first: the ARV uses all of it, the queue keeps the nearest MAX_COMPS_KEPT
+
+
+def filter_multi_comps(subject: dict[str, Any], candidates: list[dict[str, Any]], today: date) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """The valid 2-4 unit comps: arm's-length 2-4 unit sales within MULTI_RADIUS_MILES, the size band and 18 months, with NO renovated floor (Detroit duplex sales are too few and
+    too mixed for one). Nearest first."""
+    out, drops = _screen(subject, candidates, today, radius=MULTI_RADIUS_MILES, floor=0.0, multi=True)
+    out.sort(key=lambda c: (c["distance_mi"], c["_months"]))
+    return out, drops
+
+
+def area_median_ppsf(subject: dict[str, Any], candidates: list[dict[str, Any]], today: date) -> float | None:
+    """The median $/sqft of every arm's-length class-401 sale within RADIUS_MILES, the size band and 18 months, BEFORE the renovated-$/sqft floor (that floor would make every area look
+    healthy). None under ARV_PERCENTILE_MIN_POOL sales: too few to call an area."""
+    sales, _ = _screen(subject, candidates, today, radius=RADIUS_MILES, floor=0.0)
+    if len(sales) < ARV_PERCENTILE_MIN_POOL:
+        return None
+    return round(statistics.median(c["_ppsf"] for c in sales), 1)
 
 
 def public_comps(comps: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -468,13 +522,13 @@ def percentile(values: list[float], q: float) -> float:
     return v[f] + (v[c] - v[f]) * (k - f)
 
 
-def arv_from_comps(comps: list[dict[str, Any]], sqft: float) -> int | None:
+def arv_from_comps(comps: list[dict[str, Any]], sqft: float, q: float | None = None) -> int | None:
     """$/sqft x subject sqft, capped at the highest comp price, to the nearest $500: the ARV_PERCENTILE of the pool's $/sqft when it holds ARV_PERCENTILE_MIN_POOL or more comps, the
-    median of a thinner pool. None without comps."""
+    median of a thinner pool; `q` forces that percentile whatever the pool size (the 2-4 unit branch passes MULTI_PERCENTILE). None without comps."""
     if not comps or sqft <= 0:
         return None
     ppsf = [c["sold_price"] / c["sqft"] for c in comps]
-    rate = percentile(ppsf, ARV_PERCENTILE) if len(comps) >= ARV_PERCENTILE_MIN_POOL else statistics.median(ppsf)
+    rate = percentile(ppsf, q) if q is not None else percentile(ppsf, ARV_PERCENTILE) if len(comps) >= ARV_PERCENTILE_MIN_POOL else statistics.median(ppsf)
     capped = min(rate * sqft, max(c["sold_price"] for c in comps))
     return int(round(capped / 500.0) * 500)
 
@@ -557,6 +611,8 @@ def skip_reason(item: dict[str, Any], today: date, *, force: bool = False, overw
         return "not_mi"
     if str(item.get("status") or "queued") != "queued":
         return "not_queued"
+    if item.get("operator_state") in OPERATOR_STATES and not overwrite_operator:
+        return "operator_state"
     if item.get("uw_source") == SOURCE:
         day = parse_day(item.get("uw_date"))
         if day and (today - day).days < FRESH_DAYS and not force:
@@ -581,7 +637,7 @@ def ask_of(item: dict[str, Any]) -> float:
 # ---------------------------------------------------------------------------------------------------------------------------------
 class LiveBackend:
     PARCEL_FIELDS = ("parcel_id,address,street_number,street_prefix,street_name,zip_code,property_class,total_floor_area,year_built,sale_date,amt_sale_price,building_style,"
-                     "taxpayer_1,taxpayer_2")
+                     "taxpayer_1,taxpayer_2,use_code,use_code_description")
 
     def __init__(self, *, fetcher: Any = None, attach_root: Path | None = None, blight: bool = False):
         if fetcher is None:
@@ -627,6 +683,13 @@ class LiveBackend:
         params = {"geometry": f"{subject['lng']},{subject['lat']}", "geometryType": "esriGeometryPoint", "inSR": "4326", "outSR": "4326", "spatialRel": "esriSpatialRelIntersects",
                   "distance": 1609, "units": "esriSRUnit_Meter", "returnGeometry": "false", "returnCentroid": "true", "outFields": self.PARCEL_FIELDS,
                   "where": f"property_class='401' AND amt_sale_price>=1 AND sale_date >= DATE '{cutoff.isoformat()}'"}
+        return self._query("parcels", params)
+
+    def comps_multi(self, subject: dict[str, Any], cutoff: date) -> list[dict[str, Any]]:
+        """2-4 unit sales within MULTI_RADIUS_MILES (the where clause asks the server for multi-unit parcels only)."""
+        params = {"geometry": f"{subject['lng']},{subject['lat']}", "geometryType": "esriGeometryPoint", "inSR": "4326", "outSR": "4326", "spatialRel": "esriSpatialRelIntersects",
+                  "distance": int(MULTI_RADIUS_MILES * 1609.34), "units": "esriSRUnit_Meter", "returnGeometry": "false", "returnCentroid": "true", "outFields": self.PARCEL_FIELDS,
+                  "where": f"property_class='401' AND amt_sale_price>=1 AND sale_date >= DATE '{cutoff.isoformat()}' AND {MULTI_WHERE}"}
         return self._query("parcels", params)
 
     def blight(self, parcel_id: str) -> dict[str, Any]:
@@ -683,6 +746,9 @@ class FixtureBackend:
 
     def comps(self, subject, cutoff):
         return [dict(c) for c in self.current.get("comps", [])]
+
+    def comps_multi(self, subject, cutoff):
+        return [dict(c) for c in self.current.get("comps_multi", self.current.get("comps", []))]
 
     def blight(self, parcel_id):
         return {"unpaid_tickets": 0, "unpaid_balance": 0.0, **(self.current.get("blight") or {})}
@@ -774,10 +840,22 @@ def prepare(item: dict[str, Any], backend: Any, today: date) -> Prep:
     if sqft <= 0:
         return Prep(iid, final=flag_outcome(item, "needs_data", "no floor area on the assessor record or in the listing", today, url=url))
     subject = {"parcel_id": pid, "lat": lat, "lng": lng, "sqft": sqft}
-    pool, drops = filter_comps(subject, backend.comps(subject, today - timedelta(days=int(MAX_COMP_MONTHS * 30.5))), today)
-    if len(pool) < MIN_COMPS:
-        return Prep(iid, final=flag_outcome(item, "needs_comps", f"only {len(pool)} valid renovated comps within {RADIUS_EXPAND_MILES} mi (need {MIN_COMPS})", today, url=url))
-    pool_arv = arv_from_comps(pool, sqft)
+    cutoff = today - timedelta(days=int(MAX_COMP_MONTHS * 30.5))
+    branch = "multi" if is_multi_family(subj) else "sfh"
+    area_ppsf: float | None = None
+    if branch == "multi":
+        pool, drops = filter_multi_comps(subject, backend.comps_multi(subject, cutoff), today)
+        if len(pool) < MULTI_MIN_COMPS:
+            return Prep(iid, final=flag_outcome(item, "needs_comps", f"2-4 unit house: only {len(pool)} valid 2-4 unit comps within {MULTI_RADIUS_MILES} mi (need {MULTI_MIN_COMPS}); never auto-priced",
+                                                today, url=url))
+        pool_arv = arv_from_comps(pool, sqft, q=MULTI_PERCENTILE)
+    else:
+        raw = backend.comps(subject, cutoff)
+        pool, drops = filter_comps(subject, raw, today)
+        if len(pool) < MIN_COMPS:
+            return Prep(iid, final=flag_outcome(item, "needs_comps", f"only {len(pool)} valid renovated comps within {RADIUS_EXPAND_MILES} mi (need {MIN_COMPS})", today, url=url))
+        pool_arv = arv_from_comps(pool, sqft)
+        area_ppsf = area_median_ppsf(subject, raw, today)
     comps = pool[:MAX_COMPS_KEPT]
     blight = backend.blight(pid)
     photos = backend.photos(item)[:PHOTO_MAX]
@@ -785,7 +863,7 @@ def prepare(item: dict[str, Any], backend: Any, today: date) -> Prep:
              "unpaid_blight_tickets": blight.get("unpaid_tickets"), "on_demolition_list": False, "listing_description": text or None, "listing_details": listing_details(item),
              "photos_attached": len(photos)}
     request = build_request(facts, photos)
-    ctx = {"comps": public_comps(comps), "pool_n": len(pool), "pool_arv": pool_arv, "sqft": sqft, "sqft_source": sqft_src, "drops": drops, "blight": blight, "photos": len(photos), "parcel_id": pid,
+    ctx = {"comps": public_comps(comps), "pool_n": len(pool), "pool_arv": pool_arv, "unit_branch": branch, "area_ppsf": area_ppsf, "sqft": sqft, "sqft_source": sqft_src, "drops": drops, "blight": blight, "photos": len(photos), "parcel_id": pid,
            "year_built": subj.get("year_built"), "url": url}
     return Prep(iid, facts=facts, request=request, context=ctx)
 
@@ -805,30 +883,70 @@ def finalize(item: dict[str, Any], prep: Prep, vision_obj: Any, today: date) -> 
     scores = v["scores"]
     confidence = v["confidence"] if photos else ("medium" if v["confidence"] == "high" else v["confidence"])     # no photos: never more than medium
     scope = final_scope(v["tier"], scores, photos=photos, confidence=confidence)
+    rehab = rehab_dollars(scope, float(ctx["sqft"]), scores)
+    evidence = f"{photos} agent photo(s) + listing text" if photos else "listing text + records only (no photos)"
+    summary = (f"{scope} scope (model {v['tier']}), confidence {confidence}; {evidence}; roof {scores['roof']} windows {scores['windows']} siding {scores['siding']} "
+               f"boards {scores['board_ups']} interior {scores['interior']} systems {scores['systems']}; {ctx.get('pool_n') or len(ctx['comps'])} comps; sqft {ctx['sqft_source']}. {v['summary']}")
+    return price_outcome(item, ctx, rehab, summary, today)
+
+
+def price_outcome(item: dict[str, Any], ctx: dict[str, Any], rehab: int, summary: str, today: date) -> Outcome:
+    """Everything that is money, from the comps context and a rehab figure: ARV, ladder, verification, review flags and the single-family / 2-4 unit tags."""
+    iid = str(item.get("id"))
+    url = ctx.get("url")
     sqft = float(ctx["sqft"])
-    rehab = rehab_dollars(scope, sqft, scores)
+    branch = ctx.get("unit_branch") or "sfh"
+    pool_n = int(ctx.get("pool_n") or len(ctx["comps"]))
     comps = [dict(c) for c in ctx["comps"]]
-    arv = ctx.get("pool_arv") or arv_from_comps([{**c} for c in comps], sqft)       # the ARV comes from the whole valid pool; the queue keeps only the nearest few
+    arv = ctx.get("pool_arv") or arv_from_comps([{**c} for c in comps], sqft, q=MULTI_PERCENTILE if branch == "multi" else None)   # the ARV comes from the whole valid pool; the queue keeps only the nearest few
     if not arv:
         return flag_outcome(item, "needs_comps", "ARV could not be computed from the comps", today, url=url)
     ask = ask_of(item)
     lad = ladder(arv, rehab, ask, item.get("cash_buyer_max") or None)
-    evidence = f"{photos} agent photo(s) + listing text" if photos else "listing text + records only (no photos)"
-    summary = (f"{scope} scope (model {v['tier']}), confidence {confidence}; {evidence}; roof {scores['roof']} windows {scores['windows']} siding {scores['siding']} "
-               f"boards {scores['board_ups']} interior {scores['interior']} systems {scores['systems']}; {ctx.get('pool_n') or len(comps)} comps; sqft {ctx['sqft_source']}. {v['summary']}")
-    verified = int(ctx.get('pool_n') or len(comps)) >= MIN_COMPS and not (ask and arv > ARV_OVER_ASK * ask)
-    fields: dict[str, Any] = {"comps": comps, "arv": arv, "rehab": rehab, "buyer_max": lad["buyer_max"], "arv_verified": bool(verified), "record_state": "underwritten"}
+    why_not: list[str] = []
+    if branch == "multi":
+        why_not.append("2-4 unit house: ARV is the 80th percentile of 2-4 unit sales, never auto-priced, operator review")
+    else:
+        if pool_n < VERIFY_MIN_COMPS:
+            why_not.append(f"only {pool_n} comps (need {VERIFY_MIN_COMPS} to verify)")
+        if ask and arv > ARV_OVER_ASK * ask:
+            why_not.append(f"ARV above {ARV_OVER_ASK:g}x ask")
+    verified = not why_not
+    fields: dict[str, Any] = {"comps": comps, "arv": arv, "rehab": int(rehab), "buyer_max": lad["buyer_max"], "arv_verified": bool(verified), "record_state": "underwritten",
+                              "unit_branch": branch}
+    area = ctx.get("area_ppsf")
+    if branch == "sfh" and area is not None:
+        fields["area_ppsf"] = area
+        fields["low_tier_caution"] = bool(area < LOW_TIER_PPSF)
+        if area < LOW_TIER_PPSF:
+            summary = f"LOW-TIER AREA (median ${area:.0f}/sqft, under ${LOW_TIER_PPSF:.0f}): this ARV ran about 7.6% high in backtests; check it. " + summary
+    elif branch == "sfh":
+        fields["low_tier_caution"] = False
     if url:
         fields["streetview_url"] = url
+    if why_not:
+        summary = "Not verified: " + "; ".join(why_not) + ". " + summary
     if lad["opening"] is None:
         fields.update(record_state="no_deal", needs_review=True)
         return Outcome(iid, "no_deal", stamp(fields, today, "buyer max is not positive at this ARV and rehab. " + summary), notes=summary)
     fields.update(opening=lad["opening"], ceiling=lad["ceiling"], lowball_guard=lad["lowball_guard"])
     if lad["lowball_guard"] or not verified:
         fields["needs_review"] = True
-    if not verified:
-        summary = "ARV above 1.5x ask: not verified. " + summary
     return Outcome(iid, "underwritten", stamp(fields, today, summary), notes=summary)
+
+
+def reprice_item(item: dict[str, Any], backend: Any, today: date) -> Outcome | None:
+    """Zero model calls: the open-data comps and every money rule re-run on the item's SAVED rehab. None when there is nothing to re-price (no saved rehab)."""
+    if item.get("rehab") in (None, "") or item.get("record_state") not in ("underwritten", "no_deal"):
+        return None
+    prep = prepare(item, backend, today)
+    if prep.final:
+        return prep.final
+    old = str(item.get("uw_notes") or "")
+    # keep the old condition summary but drop any earlier "Not verified" / "LOW-TIER" / "REPRICED" prefixes
+    old = re.sub(r"^(?:(?:REPRICED|RESCORED)[^.]*\.\s*|Not verified:[^.]*\.\s*|ARV above[^.]*\.\s*|LOW-TIER AREA[^.]*\.[^.]*\.\s*)+", "", old)
+    summary = f"REPRICED {today.isoformat()} on the saved rehab (no model call). {len(prep.context['comps'])} nearest of {prep.context['pool_n']} comps. {old}"
+    return price_outcome(item, prep.context, int(float(item["rehab"])), summary, today)
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------
@@ -1024,7 +1142,7 @@ def write_outcomes(outcomes: list[Outcome], *, overwrite_operator: bool = False,
             if not o.touch:
                 counts["untouched"] += 1
                 continue
-            if it.get("arv") and it.get("uw_source") != SOURCE and not overwrite_operator:
+            if (it.get("arv") and it.get("uw_source") != SOURCE and not overwrite_operator) or (it.get("operator_state") in OPERATOR_STATES and not overwrite_operator):
                 counts["operator_kept"] += 1
                 continue
             guard = {k: json.dumps(it.get(k), sort_keys=True, default=str) for k in ("id", "state", "attorney_cleared", "held", "hand_only", "to", "status")}
@@ -1065,7 +1183,8 @@ def apply_kill_holds(written_ids: list[str], outcomes: list[Outcome], *, dry: bo
 # plan / run
 # ---------------------------------------------------------------------------------------------------------------------------------
 def select_items(items: list[dict[str, Any]], today: date, *, only: str | None, limit: int | None, force: bool, overwrite_operator: bool,
-                 attempts: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, int]]:
+                 attempts: dict[str, Any], redo: str | None = None) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """The items to underwrite now. `redo` = a record_state: only items currently in that state, re-done even if done this week (an operator mark and operator numbers still stand)."""
     skipped: dict[str, int] = {}
     todo: list[dict[str, Any]] = []
     for it in items:
@@ -1073,7 +1192,9 @@ def select_items(items: list[dict[str, Any]], today: date, *, only: str | None, 
             continue
         if only and only.lower() not in f"{it.get('street', '')} {it.get('address', '')}".lower():
             continue
-        why = skip_reason(it, today, force=force, overwrite_operator=overwrite_operator, attempts=attempts)
+        if redo and it.get("record_state") != redo:
+            continue
+        why = skip_reason(it, today, force=force or bool(redo), overwrite_operator=overwrite_operator, attempts=attempts)
         if why:
             skipped[why] = skipped.get(why, 0) + 1
             continue
@@ -1134,7 +1255,12 @@ def run(args: argparse.Namespace, *, out: Callable[[str], None] = print, today: 
     items = read_queue_items() if na.QUEUE_PATH.exists() else []
     attempts = load_json(ATTEMPTS_PATH)
     attempts = attempts if isinstance(attempts, dict) else {}
-    todo, skipped = select_items(items, today, only=args.only, limit=args.limit, force=args.force, overwrite_operator=args.overwrite_operator, attempts=attempts)
+    if getattr(args, "mark", None):
+        return _run_mark(args, out, today)
+    if getattr(args, "reprice", False):
+        return _run_reprice(items, args, out, today, backend)
+    todo, skipped = select_items(items, today, only=args.only, limit=args.limit, force=args.force, overwrite_operator=args.overwrite_operator, attempts=attempts,
+                                 redo=getattr(args, "redo", None))
     fixture = FixtureBackend(json.loads(Path(args.offline_fixture).read_text(encoding="utf-8"))) if args.offline_fixture else None
     live = bool(args.live or args.batch)
     p = plan(items, todo, skipped)
@@ -1157,6 +1283,76 @@ def run(args: argparse.Namespace, *, out: Callable[[str], None] = print, today: 
     if args.batch:
         return _run_batch(todo, backend, today, args, out)
     return _run_standard(todo, backend, today, args, out)
+
+
+def mark_item(needle: str, state: str, reason: str, today: date, *, dry: bool = False) -> dict[str, Any]:
+    """The operator's own MLS check ("went Pending Nov 18", "actually a remodeled listing"): flag one Michigan queue item (a unique id / street match) as `state`, never re-priced
+    by this script again (`operator_state`), review-flagged, not verified, and put on the queue's hold list with the locked hold. Returns {"id", "street", "held"}."""
+    if state not in OPERATOR_STATES:
+        raise ValueError(f"--state must be one of {', '.join(OPERATOR_STATES)}")
+    if len((reason or "").strip()) < 8:
+        raise ValueError("--reason needs a few words (it is kept on the item)")
+    na, qo = _na(), _qo()
+    want = needle.strip().lower()
+    hits = [it for it in read_queue_items() if str(it.get("state") or "").upper() == STATE
+            and (str(it.get("id")).lower() == want or want in f"{it.get('street', '')} {it.get('address', '')}".lower())]
+    if len(hits) != 1:
+        raise ValueError(f"{len(hits)} Michigan queue items match {needle!r}; need exactly one (use the id)")
+    it = hits[0]
+    iid = str(it.get("id"))
+    if dry:
+        return {"id": iid, "street": it.get("street"), "held": True}
+    fields = {"record_state": state, "operator_state": state, "needs_review": True, "arv_verified": False,
+              "uw_notes": f"OPERATOR MARK {today.isoformat()} ({state}): {clean_note(reason, 200)}"[:400]}
+    # the one queue writer: flags only (no number changes), so it may pass an operator-typed ARV, and it may re-mark an item that is already marked
+    counts = write_outcomes([Outcome(iid, state, fields, notes=fields["uw_notes"])], overwrite_operator=True)
+    if counts["written"] != 1:
+        raise ValueError(f"{needle!r} was not written (the queue changed while marking)")
+    with na.file_lock("queue"):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            na.cmd_hold(argparse.Namespace(hold=[iid], release=None, dry_run=False))
+        held = iid in set((qo._read(na.QUEUE_PATH).get("hold") or []))
+    return {"id": iid, "street": it.get("street"), "held": held}
+
+
+def _run_mark(args: argparse.Namespace, out: Callable[[str], None], today: date) -> int:
+    try:
+        r = mark_item(args.mark, args.state or "", args.reason or "", today, dry=bool(args.dry_run))
+    except ValueError as exc:
+        out(f"refused: {exc}")
+        return 2
+    out(f"{'(dry run) ' if args.dry_run else ''}marked {r['street']} ({r['id']}) {args.state}; held: {r['held']}; it is never re-priced and never sent")
+    return 0
+
+
+def _run_reprice(items: list[dict[str, Any]], args: argparse.Namespace, out: Callable[[str], None], today: date, backend: Any = None) -> int:
+    """No model call at all: re-run the comps and the money rules on every Detroit item this script underwrote, using the rehab it saved."""
+    todo = [it for it in items if str(it.get("state") or "").upper() == STATE and str(it.get("status") or "queued") == "queued" and it.get("uw_source") == SOURCE
+            and it.get("operator_state") not in OPERATOR_STATES and it.get("rehab") not in (None, "") and (not args.only or args.only.lower() in f"{it.get('street', '')}".lower())]
+    if args.limit:
+        todo = todo[:args.limit]
+    out(f"reprice: {len(todo)} item(s) with a saved rehab; no model call, no Google request, cost $0")
+    if args.dry_run and backend is None:
+        out("dry run: nothing fetched, nothing written (drop --dry-run to re-run the open-data comps and write)")
+        return 0
+    backend = backend or LiveBackend()
+    outcomes: list[Outcome] = []
+    for n, it in enumerate(todo, 1):
+        try:
+            oc = reprice_item(it, backend, today)
+        except Exception as exc:                          # noqa: BLE001 - one parcel never stops the run; only the exception type is logged
+            out(f"[{n}/{len(todo)}] {str(it.get('id'))[:34]:<34} error_{type(exc).__name__}: left as it was")
+            continue
+        if oc is not None:
+            outcomes.append(oc)
+        if n % 10 == 0:
+            out(f"  repriced {n}/{len(todo)}")
+    counts = write_outcomes(outcomes, overwrite_operator=False, dry=bool(args.dry_run))
+    holds = apply_kill_holds(counts["ids"], outcomes, dry=bool(args.dry_run))
+    for line in summarize(outcomes, counts, holds):
+        out(line)
+    return 0
 
 
 def _dry_fixture(todo: list[dict[str, Any]], fixture: FixtureBackend, today: date, out: Callable[[str], None]) -> int:
@@ -1290,6 +1486,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--blight", action="store_true", help="also ask the (slow) blight-ticket layer per parcel; off by default, tickets are context only")
     ap.add_argument("--force", action="store_true", help="re-underwrite items done in the last 7 days / tried today")
     ap.add_argument("--overwrite-operator", action="store_true", help="also replace an ARV the operator typed in (never the default)")
+    ap.add_argument("--redo", default=None, metavar="STATE", help="only items currently in this record_state (e.g. needs_comps), re-done even if done this week")
+    ap.add_argument("--reprice", action="store_true", help="NO model call: re-run the open-data comps and the money rules on each item's saved rehab")
+    ap.add_argument("--mark", default=None, metavar="STREET_OR_ID", help="flag one Michigan item from the operator's own MLS check (with --state and --reason); held and never re-priced")
+    ap.add_argument("--state", default=None, choices=OPERATOR_STATES, help="with --mark: under_contract | dead_retail | off_market")
+    ap.add_argument("--reason", default=None, help="with --mark: what the MLS check showed")
     ap.add_argument("--offline-fixture", default=None, help="canned data (JSON) to run the pipeline with no network; with the default dry run nothing is written")
     args = ap.parse_args(argv)
     try:

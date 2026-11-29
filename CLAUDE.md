@@ -2672,6 +2672,23 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     5.8% (bias +4.9%, the choice); the same with a 12-month preference 14.2%; the 75th percentile with no floor 15.5% (bias -15.5%: Detroit pools hold 80-390 sales a house, most at $1-$50 / sqft);
     75th percentile with a $20 floor 9.6%, with $30 17.1% (a cliff); a floor relative to the pool's 90th percentile 14-25%. `ARV_PERCENTILE` (0.50) is the knob; four deals cannot separate 5.8% from
     9.6%, so re-run the calibration when more are verified. Gotcha: the `ARV > 1.5 x ask` verification gate was written for New Jersey; a Detroit fixer at half of its ARV fails it.
+- **Detroit gate, 2-4 unit branch, operator marks and the ledger date, 2026-11-29** (`tests/test_mi_auto_underwrite.py`, `tests/test_negotiator_golden.py -k real_day`; 14 of 14 mutations of the new rules caught):
+  - **Single family** (`scripts/mi_auto_underwrite.py`, selector unchanged: whole 18-month pool, median, $70 floor): `arv_verified` now needs at least 6 valid comps (`VERIFY_MIN_COMPS`; 3 still
+    give a number) and ARV <= 2.5x the ask (`ARV_OVER_ASK`, was the New Jersey 1.5x that rejected normal Detroit fixers). `low_tier_caution` (with `area_ppsf`) is set when the median $/sqft of
+    ALL arm's-length sales within 0.75 mi, BEFORE the $70 renovated floor, is under $45 (`area_median_ppsf`; None under 6 sales): a tag, never a haircut (the selector ran about 7.6% high there
+    in a 494-resale backtest by another worker; not re-measured here).
+  - **2-4 units** (`is_multi_family`: assessor `use_code_description` TWO / THREE / FOUR FAMILY or INCOME BUNGALOW, or a FLAT building style; new parcel fields `use_code`,
+    `use_code_description`): ARV = 80th percentile $/sqft of arm's-length 2-4 unit sales within 1.5 mi (size band, 18 months, no renovated floor, at least 6 or `needs_comps` with no model call)
+    x assessor floor area, capped at the top comp. ALWAYS `needs_review`, NEVER `arv_verified` (`unit_branch` "multi"; the selector ran about 27.5% high on duplexes). The p80 rule is the
+    other worker's recommendation and has no verified Detroit duplex in our own data to check it against.
+  - **`--mark "<street>" --state under_contract|dead_retail|off_market --reason "..."`**: the operator's own MLS check (a listing that went pending, or is really a remodeled retail listing)
+    flags one unique Michigan item, sets `operator_state`, holds it with the locked hold and the script never re-prices it (`skip_reason`, `write_outcomes`); `--overwrite-operator` is the only way
+    past it. **`--reprice`** re-runs the open-data comps and every money rule on each item's SAVED rehab with no model call (cost $0); **`--redo needs_comps`** re-underwrites only the items in that
+    record_state. The VM's venv needs `requests` for the open-data client (installed 2026-11-29).
+  - **Ledger**: a live golden replay once booked 72 negotiator calls ($0.70) under the harness's fixed Monday 2026-11-30; they were moved to 2026-11-28 on both ledgers (ts shifted two days under
+    the ledger's own lock) so Monday's cap starts at $0. `replay_golden.run_case` already used the real clock for `--live`; a regression test now fails if it ever uses the fixed one.
+  - **Thread state**: a thread the operator started by hand (not from the queue) has no state, and the reply engine refuses to schedule an answer to it ("state unknown for this thread: the state
+    gate cannot clear it"). Answer such a thread from Gmail yourself or register its state first; never bypass the gate.
 - **Tests never touch Gmail**: tests/conftest.py points IMAP at a closed local port (WHOLESALING_IMAP_HOST / _PORT),
   and tests/test_gmail_autopilot.py serves messages from a fake IMAP connection and records sends on a fake SMTP.
 

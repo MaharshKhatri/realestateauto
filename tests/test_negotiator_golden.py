@@ -151,3 +151,29 @@ def test_a_wrong_decision_is_reported_as_a_failed_case(tmp_path):
     finally:
         hx.restore()
     assert not r["ok"] and any("expected SEND_PRICE_FREE_REPLY" in p for p in r["problems"])
+
+
+def test_a_live_replay_books_its_calls_on_the_real_day_never_on_the_fixed_monday(tmp_path, monkeypatch):
+    """2026-11-28: a live replay stamped $0.70 under the harness's fixed Monday 2026-11-30 10:00 and ate that day's cap. The live path must hand the real clock to every
+    ledger reservation. No network: the reservation is intercepted and refused, which sends the case to the approvals queue and nothing is sent."""
+    from datetime import datetime
+    from engine import anthropic_client as ac
+    seen: list[datetime] = []
+
+    def spy(model, group, job, worst, now=None):
+        seen.append(now)
+        raise ac.BudgetExceeded("test: intercepted before any network call", kind="daily_cap")
+
+    monkeypatch.setattr(ac, "reserve", spy)
+    monkeypatch.setenv("AI_LEDGER_PATH", str(tmp_path / "ledger.json"))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", rg.FAKE_KEY)
+    hx = rg.Harness(tmp_path / "live", live=True)
+    try:
+        r = rg.run_case(hx, next(c for c in rg.build_cases() if c.name == "stoepel"))
+    finally:
+        hx.restore()
+    assert seen, "the live path never reached the ledger"
+    today = datetime.now(rg.ET).date()
+    assert all(n is not None and n.astimezone(rg.ET).date() == today for n in seen), seen
+    assert all(n.astimezone(rg.ET) != rg.NOW for n in seen)
+    assert r["sent"] == "no"

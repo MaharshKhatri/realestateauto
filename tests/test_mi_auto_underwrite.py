@@ -90,6 +90,11 @@ def three_comps():
     return [comp("C1", 110000), comp("C2", 121000, dlat=0.003), comp("C3", 132000, dlat=0.004)]
 
 
+def six_comps():
+    """Six valid comps, $100-$120 a sqft, median $110 -> ARV 121,000 on a 1,100 sqft subject (enough to VERIFY a single-family ARV)."""
+    return [*three_comps(), comp("C4", 115500, dlat=0.005, days=100), comp("C5", 126500, dlat=0.006, days=110), comp("C6", 121000, dlat=0.007, days=120)]
+
+
 def score(n, note="ok"):
     return {"score": n, "notes": note}
 
@@ -106,7 +111,7 @@ def vision(**over):
 
 
 def fixture(uw, **over):
-    entry = {"subject": dict(SUBJ), "comps": three_comps(), "demolition": None, "photos": 0, "vision": vision()}
+    entry = {"subject": dict(SUBJ), "comps": six_comps(), "demolition": None, "photos": 0, "vision": vision()}
     entry.update(over)
     return uw.FixtureBackend({"items": {"T1": entry}})
 
@@ -341,7 +346,8 @@ def test_a_clean_parcel_is_underwritten_and_verified(uw):
     assert f["buyer_max"] == 68000 and f["opening"] == 53000 and f["ceiling"] == 60000 and f["lowball_guard"] is False
     assert f["arv_verified"] is True and "needs_review" not in f
     assert f["uw_source"] == "mi_auto_underwrite" and f["uw_date"] == "2026-11-28"
-    assert len(f["comps"]) == 3 and set(f["comps"][0]) == {"address", "sold_price", "sold_date", "sqft", "distance_mi"}
+    assert len(f["comps"]) == 6 and set(f["comps"][0]) == {"address", "sold_price", "sold_date", "sqft", "distance_mi"}
+    assert f["unit_branch"] == "sfh" and f["low_tier_caution"] is False and f["area_ppsf"] == 110.0      # the six sales are also the whole area picture: median $110 a sqft
     assert set(f) <= set(uw.ALLOWED_FIELDS)
     assert "1 agent photo" in f["uw_notes"]
 
@@ -372,10 +378,127 @@ def test_arv_verified_needs_three_valid_comps_and_no_model_call_is_made_without_
     assert uw.prepare(item(), be2, TODAY).final.record_state == "needs_comps"
 
 
-def test_arv_far_above_the_ask_is_not_verified(uw):
-    it = item(ask=70000)
+def test_arv_above_two_and_a_half_times_the_ask_is_not_verified_and_below_it_is(uw):
+    it = item(ask=40000)
     f = uw.finalize(it, uw.prepare(it, fixture(uw), TODAY), vision(), TODAY).fields
-    assert f["arv"] == 121000 and f["arv_verified"] is False and f["needs_review"] is True      # 121,000 > 1.5 x 70,000
+    assert f["arv"] == 121000 and f["arv_verified"] is False and f["needs_review"] is True      # 121,000 > 2.5 x 40,000
+    assert "ARV above 2.5x ask" in f["uw_notes"]
+    it = item(ask=70000)                                                                         # 1.73x: the old 1.5x New Jersey gate rejected this; Detroit fixers sell at 2-3x
+    assert uw.finalize(it, uw.prepare(it, fixture(uw), TODAY), vision(), TODAY).fields["arv_verified"] is True
+    it = item(ask=48400)                                                                         # exactly 2.5x is still verified
+    assert uw.finalize(it, uw.prepare(it, fixture(uw), TODAY), vision(), TODAY).fields["arv_verified"] is True
+    it = item(ask=48000)
+    assert uw.finalize(it, uw.prepare(it, fixture(uw), TODAY), vision(), TODAY).fields["arv_verified"] is False
+
+
+def test_three_to_five_comps_give_a_number_but_never_verify_it(uw):
+    for n in (3, 4, 5):
+        it = item(ask=100000)
+        oc = uw.finalize(it, uw.prepare(it, fixture(uw, comps=six_comps()[:n]), TODAY), vision(), TODAY)
+        f = oc.fields
+        assert oc.record_state == "underwritten" and f["arv"] and f["arv_verified"] is False and f["needs_review"] is True
+        assert f"only {n} comps (need 6 to verify)" in f["uw_notes"]
+    it = item(ask=100000)
+    assert uw.finalize(it, uw.prepare(it, fixture(uw, comps=six_comps()), TODAY), vision(), TODAY).fields["arv_verified"] is True
+
+
+def low_area_sales(n=8):
+    """Arm's-length class-401 sales at about $30 a sqft nearby (the kind the $70 renovated floor drops from the comps but not from the area picture)."""
+    return [comp(f"L{i}", 33000 + i * 100, dlat=0.0005 * (i + 1), days=40 + i) for i in range(n)]
+
+
+def test_an_area_whose_median_sale_is_under_45_a_sqft_is_low_tier_caution(uw):
+    raw = [*six_comps(), *low_area_sales(8)]                                  # 6 sales near $110 and 8 near $30: the median of all 14 is about $30
+    subj = {"parcel_id": "P-1", "lat": 42.35, "lng": -83.1, "sqft": 1100}
+    assert uw.area_median_ppsf(subj, raw, TODAY) < 45
+    assert uw.area_median_ppsf(subj, six_comps(), TODAY) == pytest.approx(110.0)           # a healthy area is not flagged
+    assert uw.area_median_ppsf(subj, six_comps()[:5], TODAY) is None                        # under six sales: too few to call an area
+    it = item(ask=100000)
+    be = fixture(uw)
+    be.data["T1"]["comps"] = raw
+    prep = uw.prepare(it, be, TODAY)
+    assert prep.context["area_ppsf"] < 45 and prep.context["pool_n"] == 6                  # the $30 sales never became comps
+    f = uw.finalize(it, prep, vision(), TODAY).fields
+    assert f["low_tier_caution"] is True and f["area_ppsf"] < 45 and "LOW-TIER AREA" in f["uw_notes"] and set(f) <= set(uw.ALLOWED_FIELDS)
+    assert f["arv"] == 121000                                                                # a tag, not a haircut
+    be2 = fixture(uw)
+    f2 = uw.finalize(it, uw.prepare(it, be2, TODAY), vision(), TODAY).fields
+    assert f2["low_tier_caution"] is False
+
+
+DUPLEX = {**SUBJ, "use_code_description": "TWO FAMILY", "building_style": "Two Family Flat"}
+
+
+def multi(pid, price, area=1100, dlat=0.002, days=90, use="TWO FAMILY", **over):
+    return comp(pid, price, area=area, dlat=dlat, days=days, use_code_description=use, building_style="Two Family Flat", **over)
+
+
+def six_multi():
+    return [multi("M1", 66000, dlat=0.004), multi("M2", 77000, dlat=0.005), multi("M3", 88000, dlat=0.006, use="THREE FAMILY"), multi("M4", 99000, dlat=0.007, use="INCOME BUNGALOW"),
+            multi("M5", 110000, dlat=0.008), multi("M6", 121000, dlat=0.009)]
+
+
+@pytest.mark.parametrize("row,expected", [
+    ({"use_code_description": "TWO FAMILY"}, True), ({"use_code_description": "THREE FAMILY"}, True), ({"use_code_description": "FOUR FAMILY"}, True),
+    ({"use_code_description": "INCOME BUNGALOW"}, True), ({"building_style": "Two Family Flat", "use_code_description": "SINGLE FAMILY"}, True), ({"building_style": "Large Flats"}, True),
+    ({"use_code_description": "SINGLE FAMILY", "building_style": "Single Family"}, False), ({"use_code_description": "HALF DUPLEX", "building_style": "1/2 Duplex"}, False),
+    ({}, False)])
+def test_two_to_four_unit_parcels_are_recognised_by_use_code_or_building_style(uw, row, expected):
+    assert uw.is_multi_family(row) is expected
+
+
+def test_a_duplex_takes_the_multi_branch_80th_percentile_over_one_and_a_half_miles_and_is_never_verified(uw):
+    be = fixture(uw, subject=dict(DUPLEX), comps=[], comps_multi=six_multi())
+    it = item(ask=60000)
+    prep = uw.prepare(it, be, TODAY)
+    assert prep.final is None and prep.context["unit_branch"] == "multi" and prep.context["pool_n"] == 6
+    ppsf = sorted([60.0, 70.0, 80.0, 90.0, 100.0, 110.0])
+    assert prep.context["pool_arv"] == int(round(uw.percentile(ppsf, 0.80) * 1100 / 500.0) * 500) == 110000    # 80th percentile of $60-$110 = $100/sqft x 1,100, nearest $500
+    oc = uw.finalize(it, prep, vision(), TODAY)
+    f = oc.fields
+    assert f["unit_branch"] == "multi" and f["arv_verified"] is False and f["needs_review"] is True and f["arv"] == 110000
+    assert "low_tier_caution" not in f and "2-4 unit house" in f["uw_notes"]
+    ok_ask = item(ask=39000)                                                                     # even an ARV far inside any ask multiple is never verified for a duplex
+    assert uw.finalize(ok_ask, uw.prepare(ok_ask, be, TODAY), vision(), TODAY).fields["arv_verified"] is False
+
+
+def test_the_multi_branch_filters_unit_type_radius_size_and_has_no_renovated_floor(uw):
+    subj = {"parcel_id": "P-1", "lat": 42.35, "lng": -83.1, "sqft": 1100}
+    far_ok = multi("F1", 70000, dlat=0.021)                                    # about 1.45 mi north: inside 1.5
+    too_far = multi("F2", 70000, dlat=0.023, days=91)                          # about 1.6 mi: out
+    sfh = comp("S1", 91000, dlat=0.004, use_code_description="SINGLE FAMILY", building_style="Single Family")
+    big = multi("B1", 90000, area=1500, dlat=0.004)
+    cheap = multi("K1", 55000, dlat=0.004, days=95)                            # $50 a sqft: below the single-family $70 floor, kept here
+    old = multi("O1", 80000, dlat=0.004, days=700)
+    nominal = multi("N1", 100, dlat=0.004)
+    pool, drops = uw.filter_multi_comps(subj, [far_ok, too_far, sfh, big, cheap, old, nominal], TODAY)
+    assert {c["address"].split()[0] for c in pool} == {"F1", "K1"}
+    assert drops["radius"] == 1 and drops["not_multi"] == 1 and drops["sqft_band"] == 1 and drops["recency"] == 1 and drops["nominal_deed"] == 1
+    sfh_pool, _ = uw.filter_comps(subj, [cheap], TODAY)
+    assert sfh_pool == []                                                       # the single-family selector's $70 floor still drops it
+    assert uw.MULTI_RADIUS_MILES == 1.5 and uw.MULTI_PERCENTILE == 0.80 and uw.MULTI_MIN_COMPS == 6
+
+
+def test_a_duplex_with_fewer_than_six_multi_comps_needs_comps_and_makes_no_model_call(uw):
+    be = fixture(uw, subject=dict(DUPLEX), comps=[], comps_multi=six_multi()[:5])
+    prep = uw.prepare(item(), be, TODAY)
+    assert prep.request is None and prep.final.record_state == "needs_comps" and "never auto-priced" in prep.final.notes
+    assert prep.final.fields["arv_verified"] is False and prep.final.fields["needs_review"] is True and "arv" not in prep.final.fields
+
+
+def test_the_live_backend_asks_the_server_for_multi_unit_parcels_within_one_and_a_half_miles(uw):
+    be = live({"parcels": [multi("M1", 90000)]}, uw)
+    rows = be.comps_multi({"lat": 42.35, "lng": -83.1}, date(2025, 6, 1))
+    p = be.fx.calls[0][1]
+    assert len(rows) == 1 and p["distance"] == 2414 and "use_code_description IN ('TWO FAMILY','THREE FAMILY','FOUR FAMILY','INCOME BUNGALOW')" in p["where"]
+    assert "'Two Family Flat'" in p["where"] and "property_class='401'" in p["where"] and "DATE '2025-06-01'" in p["where"]
+    assert "use_code_description" in be.PARCEL_FIELDS and "use_code" in be.PARCEL_FIELDS and "taxpayer_1" in be.PARCEL_FIELDS
+
+
+
+def test_the_new_queue_fields_are_allowed_and_the_new_states_are_known(uw):
+    assert {"low_tier_caution", "area_ppsf", "unit_branch"} <= set(uw.ALLOWED_FIELDS)
+    assert {"under_contract", "off_market"} <= set(uw.RECORD_STATES) and set(uw.OPERATOR_STATES) == {"under_contract", "dead_retail", "off_market"}
 
 
 def test_a_lowball_ladder_is_flagged_for_review(uw):
@@ -661,6 +784,95 @@ def test_skip_rules(uw):
     assert s(stale) is None
     assert s(item("Z"), attempts={"Z": {"date": TODAY.isoformat()}}) == "tried_today"
     assert s(item("Z"), attempts={"Z": {"date": (TODAY - timedelta(days=1)).isoformat()}}) is None
+
+
+def test_an_operator_marked_item_is_never_repriced(uw):
+    marked = item(operator_state="under_contract", uw_source="mi_auto_underwrite", uw_date=(TODAY - timedelta(days=30)).isoformat())
+    assert uw.skip_reason(marked, TODAY) == "operator_state" and uw.skip_reason(marked, TODAY, force=True) == "operator_state"
+    assert uw.skip_reason(marked, TODAY, overwrite_operator=True) is None
+    write_queue(uw, [dict(marked, id="T1")])
+    counts = uw.write_outcomes([uw.Outcome("T1", "underwritten", {"arv": 5, "uw_source": uw.SOURCE, "record_state": "underwritten"})])
+    assert counts["written"] == 0 and counts["operator_kept"] == 1 and "arv" not in read_queue(uw)["items"][0]
+
+
+def test_redo_selects_only_items_in_that_state_even_if_done_this_week(uw):
+    done = (TODAY - timedelta(days=1)).isoformat()
+    items = [item("A", record_state="needs_comps", uw_source=uw.SOURCE, uw_date=done), item("B", record_state="underwritten", uw_source=uw.SOURCE, uw_date=done),
+             item("C", record_state="needs_comps", uw_source=uw.SOURCE, uw_date=done, operator_state="dead_retail")]
+    todo, skipped = uw.select_items(items, TODAY, only=None, limit=None, force=False, overwrite_operator=False, attempts={}, redo="needs_comps")
+    assert [i["id"] for i in todo] == ["A"] and skipped == {"operator_state": 1}
+    todo2, skipped2 = uw.select_items(items, TODAY, only=None, limit=None, force=False, overwrite_operator=False, attempts={})
+    assert todo2 == [] and skipped2 == {"fresh": 2, "operator_state": 1}
+
+
+def test_mark_flags_holds_and_protects_one_unique_item(uw):
+    write_queue(uw, [item("T1", street="3709 Haverhill St", address="3709 Haverhill St, Detroit, MI 48224", to="a1@example.com", arv_verified=True, needs_review=False),
+                     item("T2", street="14859 Greenfield Rd", address="14859 Greenfield Rd, Detroit, MI 48227", to="a2@example.com"), item("T3", street="14860 Greenfield Rd", to="a3@example.com")],
+                hold=["A-1"])
+    r = uw.mark_item("3709 Haverhill", "under_contract", "went Pending Nov 18", TODAY)
+    q = read_queue(uw)
+    t1 = q["items"][0]
+    assert r == {"id": "T1", "street": "3709 Haverhill St", "held": True}
+    assert t1["record_state"] == "under_contract" and t1["operator_state"] == "under_contract" and t1["needs_review"] is True and t1["arv_verified"] is False
+    assert t1["uw_notes"].startswith("OPERATOR MARK 2026-11-28 (under_contract)") and "Pending Nov 18" in t1["uw_notes"]
+    assert q["hold"] == ["A-1", "T1"] and q["items"][1] == item("T2", street="14859 Greenfield Rd", address="14859 Greenfield Rd, Detroit, MI 48227", to="a2@example.com")
+    for bad, state, why in (("Greenfield", "dead_retail", "remodeled listing"), ("zzz", "dead_retail", "no such street"), ("T2", "retired", "bad state"), ("T2", "dead_retail", "x")):
+        with pytest.raises(ValueError):
+            uw.mark_item(bad, state, why, TODAY)                                            # two matches / no match / unknown state / no reason
+    assert read_queue(uw)["hold"] == ["A-1", "T1"]
+    uw.mark_item("T2", "dead_retail", "remodeled 99,000 listing cut Nov 23", TODAY)
+    assert read_queue(uw)["hold"] == ["A-1", "T1", "T2"] and read_queue(uw)["items"][1]["operator_state"] == "dead_retail"
+    sendable = {str(i["id"]): bool(i.get("held")) for i in uw.na_for_tests.load_queue(queue_path=uw.na_for_tests.QUEUE_PATH, doc_path=uw.na_for_tests.DROPS / "none.md")}
+    assert sendable["T1"] is True and sendable["T2"] is True
+
+
+def test_the_mark_command_prints_one_line_and_a_dry_run_changes_nothing(uw, capsys):
+    write_queue(uw, [item("T1", street="3709 Haverhill St")])
+    args = argparse.Namespace(mark="Haverhill", state="under_contract", reason="went Pending Nov 18", dry_run=True)
+    assert uw._run_mark(args, print, TODAY) == 0
+    assert "(dry run) marked 3709 Haverhill St" in capsys.readouterr().out and "operator_state" not in read_queue(uw)["items"][0] and read_queue(uw)["hold"] == ["A-1"]
+    args.dry_run = False
+    assert uw._run_mark(args, print, TODAY) == 0 and read_queue(uw)["items"][0]["operator_state"] == "under_contract"
+    args.reason = "x"
+    assert uw._run_mark(args, print, TODAY) == 2 and "refused" in capsys.readouterr().out
+
+
+def test_reprice_uses_the_saved_rehab_makes_no_model_call_and_applies_the_new_gate(uw, monkeypatch):
+    monkeypatch.setattr(uw, "call_model", lambda *a, **k: (_ for _ in ()).throw(AssertionError("reprice must never call the model")))
+    old = item("T1", ask=70000, record_state="underwritten", uw_source=uw.SOURCE, uw_date="2026-11-20", rehab=30000, arv=121000, arv_verified=False,
+               uw_notes="ARV above 1.5x ask: not verified. medium scope, confidence medium; 3 comps. Dated but sound house.")
+    oc = uw.reprice_item(old, fixture(uw), TODAY)
+    f = oc.fields
+    assert f["rehab"] == 30000 and f["arv"] == 121000 and f["arv_verified"] is True and f["unit_branch"] == "sfh"       # 1.73x ask now passes the 2.5x gate
+    assert f["uw_notes"].startswith("REPRICED 2026-11-28 on the saved rehab (no model call)") and "ARV above 1.5x" not in f["uw_notes"] and "Dated but sound house." in f["uw_notes"]
+    assert uw.reprice_item(item("T2", record_state="needs_comps"), fixture(uw), TODAY) is None          # nothing saved to re-price
+    assert uw.reprice_item(item("T3", record_state="underwritten"), fixture(uw), TODAY) is None         # no rehab on file
+    dup = item("T1", ask=60000, record_state="underwritten", uw_source=uw.SOURCE, rehab=30000, arv_verified=True)
+    oc2 = uw.reprice_item(dup, fixture(uw, subject=dict(DUPLEX), comps=[], comps_multi=six_multi()), TODAY)
+    assert oc2.fields["unit_branch"] == "multi" and oc2.fields["arv_verified"] is False and oc2.fields["needs_review"] is True
+
+
+def test_the_reprice_run_writes_only_unmarked_underwritten_items_and_costs_nothing(uw, capsys, monkeypatch):
+    be = fixture(uw)
+    be.data["T1"] = be.data["T1"]
+    be.data["T2"] = dict(be.data["T1"])
+    be.data["T3"] = dict(be.data["T1"])
+    be.current = {}
+    class Back:
+        def __getattr__(self, name):
+            return getattr(be, name)
+
+        def subject(self, it):
+            be.begin(it)
+            return be.subject(it)
+    mk = lambda i, **k: item(i, record_state="underwritten", uw_source=uw.SOURCE, uw_date="2026-11-20", rehab=30000, arv=1, **k)       # noqa: E731
+    write_queue(uw, [mk("T1", ask=70000), mk("T2", ask=70000, operator_state="under_contract"), mk("T3", ask=70000, status="sent")], hold=[])
+    args = argparse.Namespace(only=None, limit=None, dry_run=False)
+    assert uw._run_reprice(read_queue(uw)["items"], args, print, TODAY, Back()) == 0
+    out = capsys.readouterr().out
+    assert "reprice: 1 item(s)" in out and "cost $0" in out
+    q = read_queue(uw)
+    assert q["items"][0]["arv"] == 121000 and q["items"][0]["arv_verified"] is True and q["items"][1]["arv"] == 1 and q["items"][2]["arv"] == 1
 
 
 def test_select_items_filters_only_and_limit(uw):
