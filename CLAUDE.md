@@ -2684,7 +2684,9 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   - **`--mark "<street>" --state under_contract|dead_retail|off_market --reason "..."`**: the operator's own MLS check (a listing that went pending, or is really a remodeled retail listing)
     flags one unique Michigan item, sets `operator_state`, holds it with the locked hold and the script never re-prices it (`skip_reason`, `write_outcomes`); `--overwrite-operator` is the only way
     past it. **`--reprice`** re-runs the open-data comps and every money rule on each item's SAVED rehab with no model call (cost $0); **`--redo needs_comps`** re-underwrites only the items in that
-    record_state. The VM's venv needs `requests` for the open-data client (installed 2026-11-29).
+    record_state. The VM's venv needs `requests` for the open-data client (`deploy/requirements-underwriter.txt`, installed by hand on 2026-11-29; `gcp_vm_setup.sh` does not install it).
+    The 2026-11-29 run on the VM: 102 items re-priced at $0, 64 single-family ARVs verified; only 9 of the 32 `needs_comps` items are inside Detroit city (the other 23 are suburbs the City's open
+    data does not cover), and the live redo of those 9 cost $0.05.
   - **Ledger**: a live golden replay once booked 72 negotiator calls ($0.70) under the harness's fixed Monday 2026-11-30; they were moved to 2026-11-28 on both ledgers (ts shifted two days under
     the ledger's own lock) so Monday's cap starts at $0. `replay_golden.run_case` already used the real clock for `--live`; a regression test now fails if it ever uses the fixed one.
   - **Thread state**: a thread the operator started by hand (not from the queue) has no state, and the reply engine refuses to schedule an answer to it ("state unknown for this thread: the state

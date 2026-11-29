@@ -1,0 +1,3 @@
+# Only for scripts/mi_auto_underwrite.py (Detroit open-data comps via core/http.py) on the VM; the sender, watchdog and brain do not need it.
+# Install by hand after gcp_vm_setup.sh:  .venv/bin/pip install -r deploy/requirements-underwriter.txt
+requests>=2.31
