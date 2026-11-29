@@ -19,9 +19,15 @@ _SOLD = re.compile(r"(?i)\b(?:has|have|was|is|already|just)\s+(?:been\s+)?(?:sol
 _DEAD = re.compile(r"(?i)not interested|no longer available|off (?:the )?market|taken off|withdrawn|expired|stop (?:e-?mailing|contacting)")
 
 
+# Legal footers and wire-fraud notices ("... nor create a binding contract until and unless a written contract is signed by the parties")
+# say nothing about the house; one of them read as "contract is signed" and marked a live listing under_contract (2026-11-28, Stoepel).
+_BOILERPLATE = re.compile(r"(?i)[^.!?]*\b(?:binding contract|constitute acceptance|conducting transactions|intended solely for|confidential(?:ity)?\b|"
+                          r"privileged|wiring instructions|wire money|do not (?:read|copy|disseminate)|if you (?:are not|have received))[^.!?]*[.!?]?")
+
+
 def classify_thread_status(text: str) -> str | None:
     """What a reply plainly says about the house, or None. Conservative: any hint that the deal may fall through or is back on the market means None."""
-    t = " ".join(str(text or "").split())
+    t = " ".join(_BOILERPLATE.sub(" ", str(text or "")).split())
     if not t or _NOT_UNDER_CONTRACT.search(t):
         return None
     if _UNDER_CONTRACT.search(t):

@@ -696,6 +696,8 @@ def disable(plist_dir: Path = PLIST_DIR, *, run: Callable[..., Any] = subprocess
 
 
 def main(argv: list[str] | None = None) -> int:
+    from core.config import load_dotenv                       # launchd starts with no .env: the digest mailer needs SMTP_USER (2026-11-29: the first digest died on an empty recipient)
+    load_dotenv()
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--check-auth", action="store_true")
     ap.add_argument("--live", action="store_true", help="with --check-auth: make the one-cent ping call")

@@ -2839,6 +2839,14 @@ def test_a_reply_is_read_as_under_contract_sold_or_dead_only_when_it_plainly_say
     assert na.classify_thread_status(text) == expected
 
 
+def test_a_legal_footer_about_a_binding_contract_never_marks_a_listing_under_contract(na):
+    """2026-11-28, Stoepel: "...nor create a binding contract until and unless a written contract is signed by the parties" read as 'contract is signed'."""
+    footer = ('E-mails sent or received shall neither constitute acceptance of conducting transactions via electronic means nor create a binding contract '
+              'until and unless a written contract is signed by the parties. IMPORTANT NOTICE: Never trust wiring instructions sent via email.')
+    assert na.classify_thread_status("You're welcome. A licensed agent has to be present for all showings. " + footer) is None
+    assert na.classify_thread_status("Sorry, it is under contract. " + footer) == "under_contract"      # a real statement still counts
+
+
 def test_the_poller_marks_a_thread_when_the_reply_says_it_is_under_contract_and_never_overwrites_the_operator(na, inbox, monkeypatch):
     monkeypatch.setattr(na, "THREAD_STATUS_PATH", na.DROPS / "thread_status.json")
     st = na.load_state()
