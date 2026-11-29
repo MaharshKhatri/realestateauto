@@ -2691,6 +2691,17 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     the ledger's own lock) so Monday's cap starts at $0. `replay_golden.run_case` already used the real clock for `--live`; a regression test now fails if it ever uses the fixed one.
   - **Thread state**: a thread the operator started by hand (not from the queue) has no state, and the reply engine refuses to schedule an answer to it ("state unknown for this thread: the state
     gate cannot clear it"). Answer such a thread from Gmail yourself or register its state first; never bypass the gate.
+- **Monday release timer, primary reserve and the held-deal pool, 2026-11-29** (operational state on the VM, not code; nothing here is in git except this note):
+  - `--reserve-primary 3 --until "2026-11-30 09:15"` keeps the primary's automated cap at 0 (cold sends and Touch-2 bumps only; `account_cap` is the one place it is read). The reply engine and
+    `mail_hub` scheduled replies never call it, so a scheduled reply from the primary is unaffected (the engine's own 3-minute gap since a mailbox's last real message still applies).
+  - `wholesale-release-deals.timer` (a one-shot, Mon 2026-11-30 08:20 ET, systemd unit files in /etc/systemd/system) runs `data/overnight_drops/release_if_clean.py` on the VM: it re-runs the sender's own
+    `refusal()` gate on the 15 ids in `data/overnight_drops/monday_release_ids.json` and releases (through `queue_ops.py release`) only those that still pass; it fails closed (nothing released) when Gmail Sent
+    cannot be read, and logs to `logs/release_deals.log`. It was timed for Monday on purpose: deals send any day, and a release on Sunday afternoon would have used pool1 / pool3's rolling 24-hour caps
+    before Monday morning. `--dry-run [--as-of "2026-11-30 08:20"]` prints what it would release. Cancel with `sudo systemctl disable --now wholesale-release-deals.timer`.
+  - **What the held pool really holds** (192 held after the loader's one-item-per-recipient rule): a deal is releasable only if the sender's gate passes (live MX, brokerage match, REO, state gate, no duplicate
+    recipient or street). Michigan sniper items also need `sniper.verified_live` (the sniper had no live listing check for 62 of them), an `arv_verified` single-family record and no operator mark. Indiana /
+    Ohio items need the scout's own 70% rule and a brokerage + REO record on file (fail closed). On 2026-11-29 that left 16 items (all Michigan); 14 of them carry `lowball_guard` (our opening would be under
+    half the ask). `verified_live` is a coarse filter, not proof: a listing that had gone pending carried `True`. The brokerage lookup behind `verified_live` needs homeharvest, which the VM does not have.
 - **Tests never touch Gmail**: tests/conftest.py points IMAP at a closed local port (WHOLESALING_IMAP_HOST / _PORT),
   and tests/test_gmail_autopilot.py serves messages from a fake IMAP connection and records sends on a fake SMTP.
 
