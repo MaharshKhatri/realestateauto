@@ -101,18 +101,21 @@ def seed_ledger(day_et: str, **group_costs):
 # -- the jobs, the allow-list and the request shape ----------------------------------------------------------------------------------
 def test_jobs_models_effort_tokens_and_sources(br):
     want = {"nightly-scout": (ac.SONNET, "medium", True), "morning-underwrite": (ac.SONNET, "medium", False), "inbox-strategist": (ac.SONNET, "medium", False),
-            "nightly-dream": (ac.SONNET, "medium", False), "weekly-ceo-audit": (ac.OPUS, "high", True)}
+            "nightly-dream": (ac.SONNET, "medium", False), "weekly-ceo-audit": (ac.OPUS, "high", False)}
     assert set(br.JOBS) == set(want) and br.GROUP == "brain"
     for name, (model, effort, web) in want.items():
         j = br.JOBS[name]
         assert (j.model, j.effort, j.web) == (model, effort, web) and 1000 <= j.max_tokens <= 12000
         assert all(s in br.SOURCES for s in j.sources), name
     assert br.WEB_SEARCH_TOOL == {"type": "web_search_20260209", "name": "web_search", "max_uses": 5}
-    assert [j.name for j in br.JOBS.values() if j.web] == ["nightly-scout", "weekly-ceo-audit"]
+    assert [j.name for j in br.JOBS.values() if j.web] == ["nightly-scout"]            # the audit lost web search on 2026-11-29: its one call billed 127,760 input tokens, mostly search results
 
 
 def test_the_command_allow_list_is_read_only_and_a_mutation_is_caught(br):
     assert br.allowlist_problems() == []
+    assert br.COMMANDS["telemetry"] == ("engine/telemetry.py", "--summary", "--days", "7") and "engine/telemetry.py" in br.ALLOWED_SCRIPTS
+    assert br.allowlist_problems({"x": ("engine/telemetry.py", "--backfill")}) == []                                    # not on the denied-token list ...
+    assert "--backfill" not in br.COMMANDS["telemetry"]                                                                 # ... so the fixed argument list is what keeps it read-only
     for key, spec in br.COMMANDS.items():
         assert (ROOT / spec[0]).exists(), key
         assert not set(spec[1:]) & set(br.DENIED_TOKENS), key
@@ -157,7 +160,7 @@ def test_the_module_imports_no_send_or_release_function_and_names_no_other_tool(
     assert src.count("mail_self") == 1 and "na.mail_self(subject, body)" in src
     assert src.count('"type": "web_search_20260209"') == 1
     assert br.request_tools(br.JOBS["nightly-dream"]) is None and br.request_tools(br.JOBS["inbox-strategist"]) is None
-    assert br.request_tools(br.JOBS["nightly-scout"]) == [br.WEB_SEARCH_TOOL] and br.request_tools(br.JOBS["weekly-ceo-audit"]) == [br.WEB_SEARCH_TOOL]
+    assert br.request_tools(br.JOBS["nightly-scout"]) == [br.WEB_SEARCH_TOOL] and br.request_tools(br.JOBS["weekly-ceo-audit"]) is None
 
 
 def test_every_email_and_phone_is_redacted_before_the_api_and_no_secret_is_sent(br, tmp_path):
@@ -538,3 +541,87 @@ def test_the_launchd_job_is_installed_disabled_and_enabling_it_is_a_separate_ste
     assert path.exists() and ran[1][:2] == ["launchctl", "bootout"]
     with pytest.raises(SystemExit):
         br.enable(tmp_path / "empty", run=lambda *a, **k: None)
+
+
+
+# -- the weekly audit's input trim (operator 2026-11-29: 127,760 billed input tokens -> under 30,000) -----------------------------------------------------------------------------
+def _fat_drops(drops: Path, logs: Path, brain: Path, br) -> None:
+    """Data far larger than any real week: 4,000 sends, 400 approvals, a 300-item queue, 12 K of memory, 50 K of notes and sender logs."""
+    sends = [{"timestamp": f"2026-11-{27 + i % 3}T1{i % 10}:00:00Z", "kind": "reply" if i % 5 == 0 else "", "wave": "national" if i % 2 else "partner", "state": "MI" if i % 3 else "OH",
+              "account": f"pool{i % 4}", "to": f"agent{i}@brokerage{i}.example.com", "street": f"{i} Example St", "subject": "x" * 80, "message_id": f"<{i}@x>"} for i in range(4000)]
+    (drops / "chat3_send_log.json").write_text(json.dumps({"sends": sends}))
+    (drops / "pending_reply_approvals.json").write_text(json.dumps({"items": [{"id": i, "scenario": "PRICE_FLOOR" if i % 2 else "AMBIGUOUS", "status": "pending", "their": "seller words " * 40} for i in range(400)]}))
+    (drops / "national_send_queue.json").write_text(json.dumps({"items": [{"id": f"SN-{i}", "state": "MI", "status": "queued", "street": f"{i} Example St"} for i in range(300)], "hold": [f"SN-{i}" for i in range(0, 300, 2)]}))
+    (drops / "national_send_state.json").write_text(json.dumps({"sends": sends[:300], "bounce_events": [{"email": f"b{i}@x.example.com", "kind": "hard", "ts": "2026-11-28T10:00:00Z", "code": "5.1.1", "account": "pool1"} for i in range(60)],
+                                                                 "do_not_contact": [f"d{i}@x.example.com" for i in range(40)], "reply_events": [{"ts": "2026-11-28T11:00:00Z"}] * 30, "paused": {"pool2": {"why": "x"}}}))
+    br.memory_path(brain).parent.mkdir(parents=True, exist_ok=True)
+    br.memory_path(brain).write_text("lesson. " * 3000)
+    for name in br.JOBS:
+        br.latest_path(brain, name).write_text("note line.\n" * 9000)
+    (logs / "national_autopilot.log").write_text("log line\n" * 20000)
+
+
+def test_the_weekly_audit_request_stays_under_30k_tokens_even_with_huge_data_and_has_no_tool(br, tmp_path):
+    brain, drops, logs = tmp_path / "b", Path(br.drops_dir()), Path(br.logs_dir())
+    brain.mkdir()
+    _fat_drops(drops, logs, brain, br)
+    huge = "status line with numbers 12345 and 67890\n" * 5000
+    tr = Fake(msg("battle plan", inp=14000, out=2000))
+    out = br.run_job("weekly-ceo-audit", now=at(*SUN, 18, 2), brain=brain, run=fake_run(out=huge), transport=tr)
+    assert out.status == "ran", out.detail
+    body = tr.bodies[0]
+    assert "tools" not in body or not body.get("tools")
+    chars = len(body["system"]) if isinstance(body["system"], str) else sum(len(b.get("text", "")) for b in body["system"])
+    chars += sum(len(m["content"]) for m in body["messages"])
+    assert chars <= 41_000, chars                                                                                      # = 28,000 tokens at the client's conservative 1.5 characters per token
+    est = br.estimated_input_tokens(br.build_messages(br.JOBS["weekly-ceo-audit"], br.gather(br.JOBS["weekly-ceo-audit"], brain, br.Ctx(br.JOBS["weekly-ceo-audit"], brain, fake_run(out=huge), execute=True)))[0],
+                                    [{"role": "user", "content": body["messages"][0]["content"]}])
+    assert est <= br.AUDIT_MAX_INPUT_TOKENS < 30_000
+    assert "input tokens" in br.latest_path(brain, "weekly-ceo-audit").read_text().splitlines()[0]                     # the note's header shows the billed figure, so drift is visible
+
+
+def test_the_old_audit_shape_would_have_been_far_over_the_limit_so_the_trim_is_real(br):
+    assert br.MAX_CONTEXT_CHARS == 60_000 and br.AUDIT_CONTEXT_CHARS == 36_000 and br.JOBS["weekly-ceo-audit"].context_chars == br.AUDIT_CONTEXT_CHARS
+    assert br.JOBS["weekly-ceo-audit"].memory_chars == br.AUDIT_MEMORY_CHARS and br.JOBS["weekly-ceo-audit"].max_input_tokens == 28_000
+    assert all(j.context_chars == br.MAX_CONTEXT_CHARS and j.max_input_tokens is None for n, j in br.JOBS.items() if n != "weekly-ceo-audit")      # nothing else changed
+    assert br.JOBS["weekly-ceo-audit"].sources == ("kpi_digest", "telemetry", "sender_status_short", "all_latest_short")
+    assert "web" not in br.JOBS["weekly-ceo-audit"].task.lower().replace("no web access", "")
+
+
+def test_the_kpi_digest_is_counts_only_and_computed_in_python(br, tmp_path):
+    drops, logs = Path(br.drops_dir()), Path(br.logs_dir())
+    brain = tmp_path / "b"
+    brain.mkdir()
+    _fat_drops(drops, logs, brain, br)
+    from datetime import timezone
+    text = br.kpi_digest(drops, datetime(2026, 11, 29, 23, 0, tzinfo=timezone.utc))
+    assert len(text) < 6500 and "KPI DIGEST" in text
+    assert not EMAIL_RE.search(text) and not PHONE_RE.search(text) and "Example St" not in text and "seller words" not in text
+    for needle in ("sends by wave", "sends by state", "sends by mailbox", "bounces in window by mailbox", "reply approvals on file: 400", "deal queue: 300 items, 150 held", "do-not-contact entries: 40"):
+        assert needle in text, needle
+    assert "pool1=60/" in text                                                                                          # 60 bounces on pool1, over that mailbox's sends in the window
+    ctx = br.Ctx(br.JOBS["weekly-ceo-audit"], brain, fake_run(), execute=False)
+    assert "would compute" in br.SOURCES["kpi_digest"](ctx)
+
+
+def test_an_over_budget_audit_is_refused_before_any_api_call(br, tmp_path, monkeypatch):
+    big = br.Job("weekly-ceo-audit", br.OPUS, "high", 1000, (18,), 0, (6,), ("kpi_digest",), "task", context_chars=200_000, max_input_tokens=5_000)
+    monkeypatch.setitem(br.JOBS, "weekly-ceo-audit", big)
+    drops, logs = Path(br.drops_dir()), Path(br.logs_dir())
+    brain = tmp_path / "b"
+    brain.mkdir()
+    _fat_drops(drops, logs, brain, br)
+    br.memory_path(brain).write_text("m" * 11_000)
+    monkeypatch.setattr(br, "gather", lambda job, b, ctx: [("a", "x" * 40_000)])
+    tr = Fake()
+    out = br.run_job("weekly-ceo-audit", now=at(*SUN, 18, 2), brain=brain, run=fake_run(), transport=tr)
+    assert out.status == "refused" and "over this job's 5,000 limit" in out.detail and tr.bodies == []
+    assert br.error_path(brain, "weekly-ceo-audit").exists() and "InputTooLarge" in br.error_path(brain, "weekly-ceo-audit").read_text()
+
+
+def test_the_telemetry_summary_command_is_read_only_and_creates_no_ledger(tmp_path, monkeypatch):
+    from engine import telemetry as tm
+    db = tmp_path / "none" / "t.sqlite"
+    monkeypatch.setenv("WHOLESALE_TELEMETRY_DB", str(db))
+    assert tm.main(["--summary", "--days", "7"]) == 0
+    assert not db.exists() and not db.parent.exists()

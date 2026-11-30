@@ -1,0 +1,79 @@
+# Track 2 rental-yield valuation head (engine/rental_yield.py): what a LANDLORD could pay for a house instead of a flipper.
+#
+#   rental_buyer_max = min(arv_factor x ARV, NOI / cap_rate) - rehab - compliance_buffer x units
+#
+# Every value below is an OPERATOR ASSUMPTION. Nothing here was checked against a source by the code author; the `source` of each entry
+# says who supplied it. Replace a value and its source together. Entries whose source starts with "PLACEHOLDER" are NOT operator values: the
+# code adds a `placeholder:<key>` flag to every result that used one, so a number built on a placeholder never looks verified.
+#
+# Rent comes from the HUD Small Area Fair Market Rent table (data/hud/safmr_fy2027.csv, git-ignored, supplied separately), which is a
+# payment standard and NOT a market rent comp. The result records that in `assumptions.rent_basis`.
+
+arv_factor:
+  value: 0.78
+  source: "operator-supplied, unverified"
+  note: "a landlord pays at most this share of the after-repair value"
+
+cap_rate:
+  value: 0.09
+  source: "operator-supplied, unverified"
+  note: "NOI / price the landlord requires"
+
+opex_ratio:
+  value: 0.47
+  source: "operator-supplied, unverified"
+  note: "Midwest operating-expense ratio, applied to effective gross rent"
+
+opex_includes_taxes:
+  value: false
+  source: "operator-supplied, unverified"
+  note: >-
+    false (conservative, the default): the 47% covers insurance, repairs, management and the like but NOT property taxes, so the post-sale
+    taxes are subtracted on top of it. true: the 47% already contains taxes and nothing more is subtracted for them.
+
+compliance_buffer_per_unit:
+  value: 3000
+  source: "operator-supplied, unverified"
+  note: "dollars per unit held back for rental certificate / lead / inspection items"
+
+vacancy_rate:
+  value: 0.0
+  source: "operator-supplied, unverified"
+  note: >-
+    0.0 = not applied separately; the 47% ratio is assumed to cover vacancy. Set it above 0 only if the operator's 47% excludes vacancy
+    (it would otherwise be counted twice).
+
+millage:
+  value: 0.080
+  source: "PLACEHOLDER chosen by the code author as a round figure; the operator did not supply a Detroit millage and it is NOT verified"
+  note: "total non-homestead tax rate per $1 of taxable value (0.080 = 80 mills). Replace with the operator's figure."
+
+# Michigan's Proposal A cap resets to the new owner's taxable value at transfer, so the post-sale tax base is the State Equalized Value (SEV),
+# never the seller's capped taxable value. SEV is read from the queue item (`sev` or `state_equalized_value`); when it is unknown the base falls back
+# to this share of the ARV and the result carries the `sev_unknown` flag.
+sev_fallback_arv_fraction:
+  value: 0.5
+  source: "operator-supplied, unverified"
+  note: "SEV is about 50% of market value in Michigan"
+
+# Defaults used only when the listing does not say, each of them flagged in the result.
+assumed_beds:
+  value: 3
+  source: "operator-supplied, unverified"
+  note: "single-family bedroom count when unknown (flag beds_assumed)"
+
+assumed_unit_beds:
+  value: 2
+  source: "operator-supplied, unverified"
+  note: "per-unit bedroom count for a 2-4 unit building when the unit mix is unknown (flag unit_beds_assumed)"
+
+# Exit-track hint thresholds (hint only; it changes nothing the desk sends or prices).
+hint_margin:
+  value: 5000
+  source: "operator-supplied, unverified"
+  note: "rental is hinted when the rental maximum beats the flip buyer max by this much; within it (and both viable) = both"
+
+hint_min_buyer_max:
+  value: 15000
+  source: "operator-supplied, unverified"
+  note: "a maximum under this is not a deal on that track"

@@ -48,6 +48,7 @@ import email.policy
 import email.utils
 import fcntl
 import functools
+import hashlib
 import threading
 import imaplib
 import json
@@ -76,6 +77,7 @@ from engine import human_copy as hc                        # noqa: E402  (copy l
 from engine import gv_reply_matcher as gv                  # noqa: E402  (Google Voice texts / voicemails: who texted, Touch-2 suppression)
 from engine import hot_reply_alerts as hra                 # noqa: E402  (reply urgency, thread status, the [CALL-NOW] alert)
 from engine import presend_gate as pg                      # noqa: E402  (role inbox / MX / brokerage domain / REO gate, 30 s time box)
+from engine import telemetry as tm                         # noqa: E402  (immutable event ledger; record() never raises)
 from engine import send_state_gate as sg                   # noqa: E402  (blocked / not-cleared states, config/state_profiles.yaml `send_gate:`)
 
 ET = ZoneInfo("America/New_York")
@@ -1206,6 +1208,11 @@ def record_bounce(st: dict[str, Any], email_addr: str, kind: str, now: datetime,
     acct = account or next((rec_account(r) for r in reversed(st["sends"]) if (r.get("to") or "").lower() == addr), "primary")
     if not any(ev["email"] == addr for ev in st["bounce_events"]):
         st["bounce_events"].append({"email": addr, "kind": kind, "ts": utc_iso(now), "code": code, "account": acct})
+        prior = next((r for r in reversed(st["sends"]) if (r.get("to") or "").lower() == addr), {})
+        tm.record("bounce", event_ts=now, mailbox_id=acct, channel="email", smtp_code=code, detail=f"kind={kind}",
+                  dedupe=f"bounce:{hashlib.sha1(addr.encode()).hexdigest()[:12]}:{kind}",
+                  **tm.fields_from_item({"id": prior.get("item"), "state": prior.get("state"), "kind": prior.get("kind"), "track": prior.get("track")},
+                                        normalized_street=normalize_street(prior.get("street_key") or prior.get("street"))))
     st["bounce_events"] = st["bounce_events"][-300:]
     st["bounced"][addr] = utc_iso(now)
     for rec in st["sends"]:
@@ -1545,6 +1552,9 @@ def commit_sent(item: dict[str, Any], st: dict[str, Any], rec: dict[str, Any], n
         raw["sends"] = sends
         atomic_write_json(log_path, raw)                        # 2. the operator's log, atomically, keys preserved
     log(f"SENT {item['street']} ({item.get('state')}) -> {item['to']} via {acct_id}")
+    tm.record("send", event_ts=now, mailbox_id=acct_id, channel="email", dedupe=f"send:{tm.mid_key(rec['message_id'])}",
+              **tm.fields_from_item({**item, "state": item.get("state") or rec.get("state"), "track": rec.get("track"), "kind": item.get("kind")},
+                                    normalized_street=normalize_street(item.get("street_key") or item.get("street"))))
     return {"action": "sent", "street": item["street"], "to": item["to"], "message_id": rec["message_id"], "account": acct_id}
 
 
@@ -1798,6 +1808,8 @@ def process_voice(hdr: Any, raw_text: str, st: dict[str, Any], book: dict[str, d
             if addr not in st["do_not_contact"]:
                 st["do_not_contact"].append(addr)
         log(f"OPT-OUT by text from {gv.fmt_phone(phone or '')}: {len(att.matches)} address(es) added to do-not-contact")
+        tm.record("opt_out", event_ts=now, channel="sms", mailbox_id=mailbox.partition("@")[0] if mailbox else None, dedupe=f"optout:{tm.mid_key(mid)}",
+                  thread_key=tm.thread_key(normalize_street(next((m.get("street") for m in att.matches if m.get("street")), ""))))
     if HOT_ALERTS and alert_ok:
         streets = [m["street"] for m in att.matches if m.get("street")]
         place = (streets[0] if len(streets) == 1 else f"{len(streets)} houses ({streets[0]} ...)") if streets else ("buyer text" if att.attributed else "unattributed text")
@@ -1961,6 +1973,12 @@ def poll_inbox(st: dict[str, Any], book: dict[str, dict[str, Any]], now: datetim
                 subj = f"{subj} [via {user.partition('@')[0]}]"
             summarize(subj, body)
             counts["replies"] += 1
+            tkey = tm.thread_key(normalize_street(street))
+            tm.record("reply", event_ts=now, thread_key=tkey, mailbox_id=(account.id if account else "primary"), state=info.get("state"), channel="email",
+                      distress_segment=("buyer" if partner else None), detail=("optout" if opted_out else None), dedupe=f"reply:{tm.mid_key(mid)}")
+            if opted_out:
+                tm.record("opt_out", event_ts=now, thread_key=tkey, mailbox_id=(account.id if account else "primary"), state=info.get("state"), channel="email",
+                          dedupe=f"optout:{tm.mid_key(mid)}")
             counts["partner_replies"] = counts.get("partner_replies", 0) + (1 if partner else 0)
             st["reply_events"] = (st.get("reply_events") or [])[-299:] + [{"ts": utc_iso(now), "track": "partner" if partner else "deal"}]
             if mid:
@@ -3494,6 +3512,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--daemon", action="store_true", help="run forever: send inside the window, poll every 5 minutes")
     ap.add_argument("--start-at", help="never send before this Eastern time (ISO); polling is unaffected")
     ap.add_argument("--status", action="store_true")
+    ap.add_argument("--telemetry-report", action="store_true", help="print the event ledger report (reply / bounce / opt-out rates by state, script, segment, mailbox); read-only")
+    ap.add_argument("--telemetry-days", type=int, default=30, help="window for --telemetry-report")
     ap.add_argument("--resume", nargs="?", const="all", metavar="MAILBOX",
                     help="clear a bounce-brake pause (after you looked at why): every braked mailbox, or just the one named; never an operator hold")
     ap.add_argument("--hold", nargs="+", action="extend", metavar="ID", help="keep queued items out of sends (id / street / address text): `--hold A B` or `--hold A --hold B`")
@@ -3557,6 +3577,9 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_build_queue(args)
     if args.dry_run:
         return cmd_dry_run(args)
+    if args.telemetry_report:
+        print(tm.render_report(tm.report(args.telemetry_days)))
+        return 0
     if args.status:
         return cmd_status(args)
     if args.resume:

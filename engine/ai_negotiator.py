@@ -34,6 +34,7 @@ from typing import Any
 from engine import anthropic_client as ac
 from engine import auto_negotiator as an
 from engine import negotiator_spec as spec
+from engine import telemetry as tm
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -1204,6 +1205,25 @@ def log_event(st: dict[str, Any], now: datetime, rec: dict[str, Any] | None, inb
     ev.append({"ts": _na().utc_iso(now), "day": ac.et_day(now), "street": (rec or {}).get("street") or "", "mailbox": inb.mailbox, "intent": intent, "action": action,
                "numbers": [int(n) for n in (numbers or [])], "note": note[:160]})
     st["ai_events"] = ev[-400:]
+    _telemetry_event(now, rec, inb, intent, action, numbers or [], note)
+
+
+_AI_EVENT_TYPE = {"ready_to_sign": "ready_to_sign", "call_required": "escalation", "thin_deal": "escalation", "review": "escalation", "stopped": "opt_out"}
+
+
+def _telemetry_event(now: datetime, rec: dict[str, Any] | None, inb: an.Inbound, intent: str, action: str, numbers: list[int], note: str) -> None:
+    """The AI engine's decisions into the immutable ledger: the inbound reply (once per Message-ID), escalations / READY-TO-SIGN / a stop, and a written number."""
+    na = _na()
+    street = (rec or {}).get("street") or ""
+    base = {"event_ts": now, "thread_key": tm.thread_key(na.normalize_street(street)), "mailbox_id": inb.mailbox, "state": (rec or {}).get("state"), "channel": "email",
+            "distress_segment": ("buyer" if (rec or {}).get("track") == "partner" else None)}
+    mk = tm.mid_key(inb.message_id) or f"u{inb.mailbox}{inb.uid}"
+    tm.record("reply", detail=f"ai_intent={intent}"[:100], dedupe=f"reply:{mk}", **{**base, "event_ts": inb.date or now})
+    kind = _AI_EVENT_TYPE.get(action)
+    if kind:
+        tm.record(kind, detail=f"ai:{action}:{intent}"[:120], dedupe=f"ai:{mk}:{action}", **base)
+    elif action == "sent" and numbers:                                  # a number we put in writing (opening, best and final, restated)
+        tm.record("offer", detail=f"ai:{note}"[:120], dedupe=f"offer:{mk}:{note}", **base)
 
 
 def to_approval(inb: an.Inbound, verdict: an.Verdict, rec: dict[str, Any] | None, *, io: Any, now: datetime, why: str, st: dict[str, Any], intent: str = "", body_core: str | None = None,
@@ -1466,6 +1486,12 @@ def _route(c: Ctx, decision: dict[str, Any], v: Validation, facts: dict[str, Any
             mark_human_only(st, c.key, now)
         log_event(st, now, rec, inb, intent, act, note=tag)
         return "ai_escalated"
+    der = getattr(v, "derived", None)
+    if der is not None and getattr(der, "their_number", None):          # the seller / agent stated a number: record it as a ratio, never the amount
+        ask = _num(c.item.get("ask"))
+        ratio = f"{float(der.their_number) / float(ask):.2f}" if ask else "?"
+        tm.record("net_floor", event_ts=now, thread_key=tm.thread_key(_na().normalize_street((rec or {}).get("street") or "")), mailbox_id=inb.mailbox, state=(rec or {}).get("state"),
+                  channel="email", detail=f"kind={getattr(der, 'their_kind', '')};ratio_to_ask={ratio}", dedupe=f"floor:{tm.mid_key(inb.message_id) or inb.uid}")
     # a reply
     text, numbers = v.rendered, v.numbers
     return _deliver(c, text, decision["reply"]["body"], numbers, action, intent, rng, verdict, decision=decision, v=v)

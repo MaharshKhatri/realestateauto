@@ -26,6 +26,10 @@ os.environ["WHOLESALING_IMAP_PORT"] = "9"
 # themselves). Must be set before core.config is imported (it reads them at import time).
 os.environ["WHOLESALING_LOCAL_SETTINGS"] = str(ROOT / "tests" / ".no-local-settings.yaml")
 os.environ["WHOLESALING_ENV_FILE"] = str(ROOT / "tests" / ".no-env-file")
+# ... and no test may write the real event ledger (data/telemetry.sqlite): every test session gets its own scratch file (tests/test_telemetry.py points it
+# at a per-test file of its own).
+import tempfile  # noqa: E402
+os.environ["WHOLESALE_TELEMETRY_DB"] = str(Path(tempfile.mkdtemp(prefix="njw-telemetry-")) / "telemetry.sqlite")
 
 
 @pytest.fixture(autouse=True)

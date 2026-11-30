@@ -482,6 +482,30 @@ def exclusion_problem(item: dict[str, Any], ex: dict[str, list[str]]) -> str | N
     return None
 
 
+# Cleveland-area suburbs with a municipal point-of-sale (POS) inspection / certificate requirement, which an as-is investor purchase cannot skip (operator 2026-11-29: "block
+# automated release"). THE LIST IS THE OPERATOR'S, UNVERIFIED: it was not checked against each city's ordinance, and it is exact-match on the listing's city (so "Bedford Heights",
+# "Warrensville Heights" and "Cleveland" itself are NOT covered; Cleveland proper and Franklin County / Columbus stay open). East Cleveland is also matched by its ZIP, 44112.
+OH_POS_SUBURB_BLOCK: dict[str, tuple[str, ...]] = {
+    "cities": ("east cleveland", "cleveland heights", "shaker heights", "euclid", "garfield heights", "maple heights", "bedford", "university heights", "south euclid"),
+    "zips": ("44112",),
+}
+POS_REASON = "oh_pos_suburb"
+
+
+def oh_pos_suburb_problem(item: dict[str, Any]) -> str | None:
+    """An Ohio house in a point-of-sale-inspection suburb (`OH_POS_SUBURB_BLOCK`): never auto-released. Matches the item's city exactly (case and punctuation ignored) or its ZIP."""
+    if str(item.get("state") or "").upper() != "OH":
+        return None
+    city = re.sub(r"[^a-z ]", "", str(item.get("city") or "").lower()).strip()
+    city = re.sub(r"\s+", " ", city)
+    zip5 = re.sub(r"\D", "", str(item.get("zip") or ""))[:5]
+    if city in OH_POS_SUBURB_BLOCK["cities"]:
+        return f"{str(item.get('city')).strip()}, OH is a point-of-sale inspection suburb on the operator's block list"
+    if zip5 in OH_POS_SUBURB_BLOCK["zips"]:
+        return f"ZIP {zip5} (East Cleveland) is on the operator's point-of-sale block list"
+    return None
+
+
 MULTI_TYPES = ("multi_family", "duplex_triplex")
 _MULTI_WORDS = re.compile(r"(?i)\b(?:duplex|triplex|fourplex|quadplex|quad-?plex|(?:2|two|3|three|4|four)[- ]?(?:family|unit|flat)s?|multi[- ]?family)\b")
 MIN_BUYER_MAX = 15_000                                      # an underwritten deal whose buyer maximum is under this is unworkable ...
@@ -604,7 +628,7 @@ def auto_release_clean(day: str, *, limit: int = DEFAULT_RELEASE_LIMIT, now: dat
     """Release ONLY the clean, strong openers staged on `day`, best first, never more than `limit` and never more than the mailboxes can send.
 
     Clean = every rule: not NJ, not hand-only, not on a dead / sold / under-contract thread, not Land Bank / government / lender-owned / bank-owned / short sale /
-    partial interest / condo, not tenant-occupied / Section 8 / leased / no-showing (owner-occupied is allowed), not pending, not a Michigan 2-4 unit, not an underwritten deal whose buyer maximum is under $15,000 or 55% of the ask, not a killed underwriting record (dead_retail, demo_kill ...) or an operator `reo_manual_dc` flag, not on the
+    partial interest / condo, not tenant-occupied / Section 8 / leased / no-showing (owner-occupied is allowed), not pending, not an Ohio point-of-sale-inspection suburb (`OH_POS_SUBURB_BLOCK`), not a Michigan 2-4 unit, not an underwritten deal whose buyer maximum is under $15,000 or 55% of the ask, not a killed underwriting record (dead_retail, demo_kill ...) or an operator `reo_manual_dc` flag, not on the
     operator's exclusion list, a BOM or a 10%+ drop or a STALE under $100,000 AND ask $/sq ft <= 0.70 of the same-ZIP median, one opener per recipient, and the sender's own
     full pre-send gate (`refusal`: live MX, current brokerage, REO, role / AOL / retired / bounced / do-not-contact, already written to from any mailbox, the state gate
     with its attorney-clearance flag) says go. Everything else stays held, with the reason. `extra` = items staged in memory (a dry run); `dry_run` writes nothing.
@@ -637,6 +661,8 @@ def auto_release_clean(day: str, *, limit: int = DEFAULT_RELEASE_LIMIT, now: dat
             stay.append((it, "status", why))
         elif (why := ownership_problem(it)):
             stay.append((it, "ownership", why))
+        elif (why := oh_pos_suburb_problem(it)):
+            stay.append((it, POS_REASON, why))
         elif (why := multi_unit_problem(it)):
             stay.append((it, "multi_unit", why))
         elif (why := underwater_problem(it)):

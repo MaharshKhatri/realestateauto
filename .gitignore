@@ -62,4 +62,5 @@ data/brain/
 
 # 2026-11-29: contract packets (seller price, agent contact) and the Cleveland engine output are private data
 data/ready_to_sign/
+data/telemetry.sqlite*
 data/cleveland/

@@ -514,3 +514,39 @@ def test_a_duplex_the_underwriter_found_in_the_assessor_data_is_held_even_when_t
     assert "underwriter" in lsn().multi_unit_problem(it)
     assert lsn().multi_unit_problem({**it, "uw_notes": "medium scope (model medium), confidence low"}) is None
     assert lsn().multi_unit_problem({**it, "state": "OH"}) is None
+
+
+# -- Ohio point-of-sale suburbs (operator 2026-11-29): never auto-released; Cleveland proper and Columbus stay open --------------------------------------------------------
+@pytest.mark.parametrize("city,zip5,hit", [("East Cleveland", "44112", True), ("Cleveland Heights", "44118", True), ("Shaker Heights", "44120", True), ("Euclid", "44123", True),
+                                           ("Garfield Heights", "44125", True), ("Maple Heights", "44137", True), ("Bedford", "44146", True), ("University Heights", "44118", True),
+                                           ("South Euclid", "44121", True), ("  cleveland   HEIGHTS ", "44106", True), ("Cleveland", "44112", True),
+                                           ("Cleveland", "44108", False), ("Cleveland", "44105", False), ("Columbus", "43205", False), ("Euclid Beach", "44110", False),
+                                           ("Bedford Heights", "44146", False), ("Euclid", None, True), ("", "", False)])
+def test_ohio_point_of_sale_suburbs_are_blocked_by_exact_city_or_the_east_cleveland_zip(city, zip5, hit):
+    it = {"state": "OH", "city": city, "zip": zip5}
+    assert bool(lsn().oh_pos_suburb_problem(it)) is hit
+
+
+def test_the_pos_block_is_ohio_only_and_the_operators_list_is_exactly_this():
+    ls = lsn()
+    assert ls.oh_pos_suburb_problem({"state": "MI", "city": "Euclid", "zip": "44112"}) is None
+    assert ls.oh_pos_suburb_problem({"state": "TX", "city": "Shaker Heights"}) is None
+    assert set(ls.OH_POS_SUBURB_BLOCK["cities"]) == {"east cleveland", "cleveland heights", "shaker heights", "euclid", "garfield heights", "maple heights", "bedford",
+                                                      "university heights", "south euclid"}
+    assert ls.OH_POS_SUBURB_BLOCK["zips"] == ("44112",) and ls.POS_REASON == "oh_pos_suburb"
+
+
+def test_a_clean_ohio_opener_in_a_pos_suburb_stays_held_with_its_own_code_while_cleveland_and_columbus_release(na):
+    ls = lsn()
+    cle = staged(ls, street="1 Lake Ct", city="Cleveland", zip="44108")
+    col = staged(ls, street="2 Short Ct", city="Columbus", zip="43205")
+    ech = staged(ls, street="3 Heights Ct", city="Cleveland Heights", zip="44118")
+    east = staged(ls, street="4 Elm Ct", city="Cleveland", zip="44112")                  # a Cleveland-mailed listing in the East Cleveland ZIP
+    put(ls, cle, col, ech, east)
+    res = go(na, ls, exclusions={"streets": [], "agents": []})
+    assert sorted(r["street"] for r in res["released"]) == ["1 Lake Ct", "2 Short Ct"]
+    assert codes(res) == {"3 Heights Ct": "oh_pos_suburb", "4 Elm Ct": "oh_pos_suburb"}
+    assert res["counts"] == {"oh_pos_suburb": 2}
+    assert "point-of-sale" in next(x["why"] for x in res["stayed"] if x["street"] == "3 Heights Ct")
+    still = held_ids(na)
+    assert any("heights-ct" in i for i in still) and any("elm-ct" in i for i in still)            # still on the hold list: nothing but a hand release can send them

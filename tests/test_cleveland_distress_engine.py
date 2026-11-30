@@ -4,10 +4,13 @@
 from __future__ import annotations
 
 import csv
+import datetime as dt
 import importlib
 import json
+import os
 import re
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -249,17 +252,25 @@ def test_the_fixtures_hold_only_invented_names_and_streets():
 PATHS = ["/dty2kHktVXHrqO8i/arcgis/rest/services/Complaint_Violation_Notices/FeatureServer/0/query"]
 
 
-def test_robots_verdicts_follow_rfc_9309_and_fail_closed(ce):
-    assert ce.robots_verdict(200, "User-agent: *\nCrawl-delay: 60\nDisallow: /sites/\n", PATHS) == (True, "robots.txt read, paths allowed (Crawl-delay 60)")
+def test_robots_verdicts_are_strict_by_default_and_fail_closed(ce):
+    ok, note = ce.robots_verdict(200, "User-agent: *\nCrawl-delay: 60\nDisallow: /sites/\n", PATHS)
+    assert ok and "Crawl-delay 60 s honored" in note
     ok, note = ce.robots_verdict(200, "User-agent: *\nDisallow: /dty2kHktVXHrqO8i/\n", PATHS)
     assert not ok and "disallows" in note
-    ok, note = ce.robots_verdict(403, "Invalid URL", PATHS)
-    assert ok and "HTTP 403" in note and "RFC 9309" in note
-    ok, note = ce.robots_verdict(403, "Invalid URL", PATHS, strict=True)
-    assert not ok and "--strict-robots" in note
+    for status in (403, 404, 401, 410):                                                    # strict (the default): no readable robots.txt = nothing is requested
+        ok, note = ce.robots_verdict(status, "Invalid URL", PATHS)
+        assert not ok and f"HTTP {status}" in note and "strict robots is the default" in note
     for status in (500, 503, None):
         ok, note = ce.robots_verdict(status, "", PATHS)
-        assert not ok and "fail closed" in note
+        assert not ok and ("fail closed" in note) and ("unreadable" in note)
+
+
+def test_lenient_robots_reads_only_a_4xx_as_no_restrictions(ce):
+    ok, note = ce.robots_verdict(403, "Invalid URL", PATHS, strict=False)
+    assert ok and "HTTP 403" in note and "RFC 9309" in note
+    for status in (500, 503, None):                                                        # a server error or a timeout still refuses, lenient or not
+        assert ce.robots_verdict(status, "", PATHS, strict=False)[0] is False
+    assert ce.robots_verdict(200, "User-agent: *\nDisallow: /dty2kHktVXHrqO8i/\n", PATHS, strict=False)[0] is False       # and a readable Disallow is obeyed
 
 
 class RobotsSession:
@@ -281,11 +292,24 @@ def test_check_robots_reads_the_host_uncached_and_honors_a_disallow(ce):
     with pytest.raises(ce.Refused):
         ce.Fetcher(session=sess).check_robots()
     assert sess.urls == ["https://services3.arcgis.com/robots.txt"] and sess.cache_flags == [False]
-    assert "robots.txt" in ce.Fetcher(session=RobotsSession(404)).check_robots()
-    with pytest.raises(ce.Refused):
-        ce.Fetcher(session=RobotsSession(403), strict_robots=True).check_robots()
-    with pytest.raises(ce.Refused):
-        ce.Fetcher(session=RobotsSession(503)).check_robots()
+    assert "HTTP 200" in ce.Fetcher(session=RobotsSession(200, "User-agent: *\nDisallow: /sites/\n")).check_robots()
+
+
+def test_strict_is_the_default_and_refuses_403_404_5xx_and_a_timeout(ce):
+    assert ce.Fetcher(session=RobotsSession(200)).strict_robots is True
+    for status in (403, 404, 503):
+        with pytest.raises(ce.Refused, match="robots.txt"):
+            ce.Fetcher(session=RobotsSession(status)).check_robots()
+
+    class Timeout(RobotsSession):
+        def get(self, url, **kw):
+            raise TimeoutError("read timed out")
+    with pytest.raises(ce.Refused, match="timeout / network error"):
+        ce.Fetcher(session=Timeout(200)).check_robots()
+    with pytest.raises(ce.Refused):                                                        # a timeout refuses even under --lenient-robots
+        ce.Fetcher(session=Timeout(200), strict_robots=False).check_robots()
+    assert "HTTP 403" in ce.Fetcher(session=RobotsSession(403), strict_robots=False).check_robots()
+    assert "HTTP 404" in ce.Fetcher(session=RobotsSession(404), strict_robots=False).check_robots()
 
 
 def test_requests_use_a_generic_user_agent_and_never_the_portal_host(ce):
@@ -325,17 +349,18 @@ def test_a_refusal_stops_the_run_and_nothing_is_worked_around(ce, monkeypatch, t
     with pytest.raises(ce.Refused):
         fx.query("parcels", {"where": "1=1"})
     assert sess.posts == 1                                                                    # no retry around it
-    fx.check_robots = lambda: "fake: ok"
+    fx.check_robots = lambda *a, **k: "fake: ok"
     monkeypatch.setattr(ce, "Fetcher", lambda **kw: fx)
-    assert ce.main(["--run", "--csv", str(tmp_path / "x.csv")]) == 3 and not (tmp_path / "x.csv").exists()
+    assert ce.main(["--run", "--source", "arcgis", "--lenient-robots", "--csv", str(tmp_path / "x.csv")]) == 3 and not (tmp_path / "x.csv").exists()
 
 
 def test_a_robots_refusal_stops_before_any_data_request(ce, monkeypatch, tmp_path, capsys):
     sess = RobotsSession(503)
     real = ce.Fetcher(session=sess)
     monkeypatch.setattr(ce, "Fetcher", lambda **kw: real)
-    assert ce.main(["--run", "--csv", str(tmp_path / "x.csv")]) == 3
-    assert real.requests == 0 and "fail closed" in capsys.readouterr().err and not (tmp_path / "x.csv").exists()
+    for argv in (["--run", "--source", "arcgis"], ["--run", "--source", "arcgis", "--lenient-robots"], ["--run"]):       # arcgis strict, arcgis lenient, default bulk
+        assert ce.main([*argv, "--csv", str(tmp_path / "x.csv"), "--bulk-dir", str(tmp_path / "empty")]) == 3
+        assert real.requests == 0 and "fail closed" in capsys.readouterr().err and not (tmp_path / "x.csv").exists()
 
 
 def test_paging_follows_the_exceeded_transfer_limit_flag(ce):
@@ -357,11 +382,274 @@ def test_paging_follows_the_exceeded_transfer_limit_flag(ce):
 
 def test_the_cli_prints_the_ranked_table_and_writes_the_csv(ce, monkeypatch, tmp_path, capsys):
     fx = FakeFetcher(ce)
-    fx.check_robots = lambda: "fake host: robots.txt read, paths allowed"
+    fx.check_robots = lambda *a, **k: "fake host: robots.txt read, paths allowed"
     monkeypatch.setattr(ce, "Fetcher", lambda **kw: fx)
     out_csv = tmp_path / "out" / "t.csv"
-    assert ce.main(["--run", "--top", "3", "--csv", str(out_csv)]) == 0
+    assert ce.main(["--run", "--source", "arcgis", "--lenient-robots", "--top", "3", "--csv", str(out_csv)]) == 0
     out = capsys.readouterr().out
     assert out.startswith("NOTES:") and "Quagga Holdings Llc" in out and " 3. " in out and " 4. " not in out and "6 ranked absentee-entity targets" in out and str(out_csv) in out
     assert out_csv.exists() and "title search" in out and "SELLER to pay recorded liens" in out
     assert ce.main([]) == 0
+
+
+# -- the bulk source (CSV files) ------------------------------------------------------------------------------------------------------
+PORTAL_ROBOTS = ("User-agent: *\nCrawl-delay: 60\nDisallow: /sites/\nDisallow: /admin/\nDisallow: /sessions/\nDisallow: /groups/\nDisallow: /people/\n"
+                 "Disallow: /workspace/\nSitemap: https://data.example-portal.test/sitemap.xml\n")
+FILE_URL = "https://files.example-host.test/org/arcgis/rest/services/Invented_Layer/FeatureServer/0/replicafilescache/Invented_1.csv"
+
+
+def _csv_text(rows, upper_headers=False):
+    """Fixture dicts -> CSV text the way a portal export looks: date columns as 'YYYY/MM/DD HH:MM:SS+00' strings, blanks for None, one unknown extra column."""
+    import io
+    cols = []
+    for r in rows:
+        for k in r:
+            if k not in cols:
+                cols.append(k)
+
+    def cell(v):
+        if v is None:
+            return ""
+        if isinstance(v, int) and not isinstance(v, bool) and v > 10**11:
+            return dt.datetime.fromtimestamp(v / 1000, dt.timezone.utc).strftime("%Y/%m/%d %H:%M:%S+00")
+        return str(v)
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow([c.upper() if upper_headers else c for c in cols] + ["Extra_Column_Not_Ours"])
+    for r in rows:
+        w.writerow([cell(r.get(c)) for c in cols] + ["x"])
+    return buf.getvalue()
+
+
+def write_bulk(directory, ce, *, upper=False):
+    directory.mkdir(parents=True, exist_ok=True)
+    parcels = load("parcels")
+    parcels.append({**parcels[0], "parcelpin": "90000099", "property_class": "E"})            # not class R: never an entity 1-3 family row
+    (directory / ce.BULK_FILES["parcels"]).write_text(_csv_text(parcels, upper))
+    (directory / ce.BULK_FILES["violations"]).write_text(_csv_text(load("violations"), upper))
+    (directory / ce.BULK_FILES["condemnations"]).write_text(_csv_text(load("condemnations"), upper))
+
+
+class NoNetwork:
+    """A session that fails the test on any request: the fresh bulk files must need none."""
+    def __init__(self):
+        self.session = type("S", (), {"headers": {}})()
+
+    def get(self, *a, **kw):
+        raise AssertionError("network used")
+    post = get
+
+
+def test_bulk_csv_files_run_end_to_end_with_no_network_and_match_the_arcgis_result(ce, tmp_path):
+    for upper in (False, True):                                                            # header case does not matter
+        d = tmp_path / ("up" if upper else "lo")
+        write_bulk(d, ce, upper=upper)
+        fx = ce.Fetcher(session=NoNetwork())
+        src = ce.BulkSource(fx, d)
+        src.prepare()
+        assert src.used_files == {"parcels": "cached file", "violations": "cached file", "condemnations": "cached file"} and fx.requests == 0
+        cfg = ce.Config(liquid_zips=("44105", "44120", "44128", "44102"))
+        res = ce.build(src, cfg)
+        ref = ce.build(FakeFetcher(ce), cfg)
+        assert [(t.parcel_pin, t.score) for t in res["targets"]] == [(t.parcel_pin, t.score) for t in ref["targets"]]
+        assert [(t.parcel_pin, t.score) for t in res["targets"]] == [("90000001", 100), ("90000017", 87), ("90000013", 67), ("90000002", 51), ("06000011", 44), ("90000007", 30)]
+        by = {t.parcel_pin: t for t in res["targets"]}
+        assert by["90000001"].tax_owed == 5200.0 and by["90000001"].portfolio == 6 and by["90000001"].last_sale_date == "2025-03-14" and by["90000001"].year_built == 1920
+        assert by["90000013"].mailing_label == "Toronto, Canada" and by["90000017"].tax_flags == "tax foreclosure, tax certificate sold"
+        assert res["violation_rows"] == 18 and res["condemnation_rows"] == 3 and res["source"] == "bulk" and res["requests"] == 0
+        assert res["parcels_pulled"] == 16                                                 # the class E row and the vacant-land row are filtered out of the parcel list, like the server-side query does
+
+
+def test_coerce_row_matches_names_case_insensitively_and_types_the_numbers(ce):
+    row = ce.coerce_row({"PARCELPIN": "06000011", "Parcel_Owner": "X LLC", "total_res_liv_area": "1,200", "ISCORPORATEOWNER": "1.0", "taxDelinquencyAmount": "",
+                         "Last_Transfer_Date": "2025/03/14 00:00:00+00", "nonsense": "drop me", "mail_state": " oh "})
+    assert row["parcelpin"] == "06000011" and row["parcel_owner"] == "X LLC" and row["mail_state"] == "oh"
+    assert row["total_res_liv_area"] == 1200.0 and row["isCorporateOwner"] == 1 and row["taxDelinquencyAmount"] is None and "nonsense" not in row
+    assert row["last_transfer_date"] == "2025/03/14 00:00:00+00"
+    assert ce.coerce_row({"PARCEL_NUMBER": "1", "Active_Violation": "Yes"}, "violations") == {"PARCEL_NUMBER": "1", "ACTIVE_VIOLATION": "Yes"}      # per-dataset names: case-only twins stay apart
+    assert ce.coerce_row({"PARCEL_NUMBER": "1", "Parcel_Number": "2"}, "condemnations") == {"Parcel_Number": "2"}
+    assert ce.epoch_date("2025/03/14 00:00:00+00") == "2025-03-14" and ce.epoch_date("2025-03-14T00:00:00") == "2025-03-14"
+
+
+def test_bulk_liquid_zips_come_from_the_rows_with_the_same_price_and_window_rules(ce):
+    rows = [{"ZIPCTA": "44105", "last_sales_amount": 18000.0, "last_transfer_date": "2025/03/14 00:00:00+00"},
+            {"ZIPCTA": "44105", "last_sales_amount": 18000.0, "last_transfer_date": "2023/03/14 00:00:00+00"},       # before the window
+            {"ZIPCTA": "44105", "last_sales_amount": 1.0, "last_transfer_date": "2025/03/14 00:00:00+00"},           # a $1 family deed
+            {"ZIPCTA": "44105", "last_sales_amount": 900000.0, "last_transfer_date": "2025/03/14 00:00:00+00"},      # above the band
+            {"ZIPCTA": "44120", "last_sales_amount": 50000.0, "last_transfer_date": "2025/06/01 00:00:00+00"},
+            {"ZIPCTA": "44120", "last_sales_amount": 50000.0, "last_transfer_date": "2025/06/02 00:00:00+00"},
+            {"ZIPCTA": "44110", "last_sales_amount": 50000.0, "last_transfer_date": "2025/06/02 00:00:00+00"}]
+    counts = ce.liquid_counts_from_rows(rows, "2024-11-29")
+    assert counts == {"44105": 1, "44120": 2, "44110": 1}
+    assert ce.liquid_from_counts(counts, n=2, min_buys=1) == ["44120", "44105"] and ce.liquid_from_counts(counts, min_buys=2) == ["44120"]
+
+
+def test_a_fresh_bulk_file_is_used_a_stale_one_is_requested_again(ce, tmp_path):
+    write_bulk(tmp_path, ce)
+    old = time.time() - 8 * 86400
+    os.utime(tmp_path / ce.BULK_FILES["violations"], (old, old))
+    src = ce.BulkSource(ce.Fetcher(session=NoNetwork()), tmp_path)
+    assert src.fresh("parcels") and src.fresh("condemnations") and not src.fresh("violations")
+    assert not ce.BulkSource(ce.Fetcher(session=NoNetwork()), tmp_path, refresh=True).fresh("parcels")
+    assert not ce.BulkSource(ce.Fetcher(session=NoNetwork()), tmp_path / "nothing").fresh("parcels")
+    with pytest.raises(ce.Refused):                                                        # the stale file triggers a robots.txt request, which the offline session cannot answer
+        src.prepare()
+
+
+class Net:
+    """A scripted network: routes url -> (status, body | dict | Exception). Records every request."""
+    def __init__(self, routes):
+        self.routes, self.log = routes, []
+        self.session = type("S", (), {"headers": {"User-Agent": "NJWholesaleResearch/0.1 (operator@example.com)"}})()
+
+    def get(self, url, **kw):
+        from core.http import FetchError
+        self.log.append(url)
+        status, body = self.routes[url]
+        if isinstance(body, Exception):
+            raise body
+        if status >= 400:
+            raise FetchError("x", status)
+        data = json.dumps(body).encode() if isinstance(body, dict) else body.encode()
+        return type("R", (), {"status_code": status, "text": data.decode(), "json": lambda self_: json.loads(data), "iter_content": lambda self_, n: iter([data[:10], data[10:]])})()
+
+
+def make_fx(ce, net, strict=True):
+    clock = [1000.0]
+    sleeps: list[float] = []
+
+    def sleep(s):
+        sleeps.append(s)
+        clock[0] += s
+    return ce.Fetcher(session=net, strict_robots=strict, clock=lambda: clock[0], sleep=sleep), sleeps
+
+
+def portal_routes(ce, name="parcels", file_robots=(403, "Invalid URL")):
+    api = f"https://{ce.PORTAL}/api/download/v1/items/{ce.BULK_ITEMS[name]}/csv?layers=0&redirect=false"
+    return {f"https://{ce.PORTAL}/robots.txt": (200, PORTAL_ROBOTS),
+            api: (200, {"message": "Download is available at the result url.", "status": "Completed", "resultUrl": FILE_URL}),
+            "https://files.example-host.test/robots.txt": file_robots, FILE_URL: (200, "parcelpin,parcel_owner\n1,X LLC\n")}, api
+
+
+def test_crawl_delay_is_honored_one_request_per_delay_robots_included(ce):
+    routes, api = portal_routes(ce)
+    net = Net(routes)
+    fx, sleeps = make_fx(ce, net)
+    note = fx.check_robots(ce.PORTAL, ["/api/download/v1/items/x/csv"])
+    assert "Crawl-delay 60 s honored" in note and fx.delays[ce.PORTAL] == 60.0 and sleeps == []        # the robots.txt request itself is the first one
+    fx.get_json(api)
+    fx.get_json(api)
+    assert sleeps == [60.0, 60.0]                                                           # 60 s before each later request to the portal host
+    assert net.log == [f"https://{ce.PORTAL}/robots.txt", api, api]
+    assert ce.crawl_delay(PORTAL_ROBOTS) == 60.0 and ce.crawl_delay("User-agent: *\nDisallow: /x\n") == 0.0
+
+
+def test_a_host_with_no_crawl_delay_is_not_slowed(ce):
+    net = Net({"https://h.example-host.test/robots.txt": (200, "User-agent: *\nDisallow: /private/\n"), "https://h.example-host.test/x": (200, {"ok": 1})})
+    fx, sleeps = make_fx(ce, net)
+    fx.check_robots("h.example-host.test", ["/x"])
+    fx.get_json("https://h.example-host.test/x")
+    assert sleeps == [] and fx.delays["h.example-host.test"] == 0.0
+
+
+def test_bulk_download_in_strict_mode_passes_the_portal_and_is_refused_at_the_file_host(ce, tmp_path):
+    routes, api = portal_routes(ce)
+    net = Net(routes)
+    fx, sleeps = make_fx(ce, net)
+    src = ce.BulkSource(fx, tmp_path / "bulk")
+    with pytest.raises(ce.Refused) as exc:
+        src.prepare()
+    msg = str(exc.value)
+    assert "files.example-host.test" in msg and "HTTP 403" in msg and "download it by hand" in msg and str(tmp_path / "bulk" / ce.BULK_FILES["parcels"]) in msg
+    assert net.log == [f"https://{ce.PORTAL}/robots.txt", api, "https://files.example-host.test/robots.txt"]       # the FILE URL itself is never requested
+    assert sleeps == [60.0] and not (tmp_path / "bulk" / ce.BULK_FILES["parcels"]).exists()
+    assert fx.requests == 1                                                                  # the one API status call; robots.txt reads are not counted and no file was requested
+
+
+def test_bulk_download_under_lenient_robots_streams_the_file_and_locks_it_down(ce, tmp_path):
+    routes, api = portal_routes(ce)
+    net = Net(routes)
+    fx, sleeps = make_fx(ce, net, strict=False)
+    ce.BulkSource(fx, tmp_path / "bulk").fetch("parcels")
+    dest = tmp_path / "bulk" / ce.BULK_FILES["parcels"]
+    assert dest.read_text() == "parcelpin,parcel_owner\n1,X LLC\n" and oct(dest.stat().st_mode & 0o777) == "0o600"
+    assert (tmp_path / "bulk" / ".gitignore").read_text().strip().splitlines()[-1] == "*" and not list((tmp_path / "bulk").glob("*.part"))
+    assert net.log[-1] == FILE_URL
+
+
+def test_bulk_download_honors_a_disallow_on_the_portal_api_path(ce, tmp_path):
+    routes, api = portal_routes(ce)
+    routes[f"https://{ce.PORTAL}/robots.txt"] = (200, "User-agent: *\nCrawl-delay: 60\nDisallow: /api/\n")
+    net = Net(routes)
+    fx, _ = make_fx(ce, net, strict=False)
+    with pytest.raises(ce.Refused, match="disallows /api/download/v1/items/"):
+        ce.BulkSource(fx, tmp_path / "bulk").fetch("parcels")
+    assert net.log == [f"https://{ce.PORTAL}/robots.txt"]
+
+
+def test_a_hub_file_still_being_prepared_is_not_downloaded(ce, tmp_path):
+    routes, api = portal_routes(ce)
+    routes[api] = (200, {"status": "InProgress"})
+    net = Net(routes)
+    fx, sleeps = make_fx(ce, net, strict=False)
+    with pytest.raises(ce.Refused, match="not finished"):
+        ce.BulkSource(fx, tmp_path / "bulk").fetch("parcels")
+    assert net.log.count(api) == ce.DOWNLOAD_POLLS and all(s == 60.0 for s in sleeps)
+
+
+def test_bulk_item_ids_and_the_download_urls_are_the_documented_ones(ce):
+    assert ce.BULK_ITEMS == {"parcels": "44bd466d14ce4d90bc0671c524bf16c2", "violations": "3fbae9a4d11f4af0be19912109c0cbff", "condemnations": "bd47abc2adc242f789313af4191610ae"}
+    src = ce.BulkSource(ce.Fetcher(session=NoNetwork()))
+    assert src.download_api("condemnations") == "https://data.clevelandohio.gov/api/download/v1/items/bd47abc2adc242f789313af4191610ae/csv?layers=0&redirect=false"
+    assert ce.BULK_DIR == ce.OUT_DIR / "bulk" and ce.PORTAL == "data.clevelandohio.gov"
+
+
+def test_the_cli_runs_strict_by_default_end_to_end_from_bulk_files_with_no_network(ce, tmp_path, capsys, monkeypatch):
+    d = tmp_path / "bulk"
+    write_bulk(d, ce)
+    real, seen = ce.Fetcher, {}
+
+    def factory(**kw):
+        seen.update(kw)
+        return real(session=NoNetwork(), **kw)
+    monkeypatch.setattr(ce, "Fetcher", factory)
+    assert ce.main(["--run", "--bulk-dir", str(d), "--top", "2", "--csv", str(tmp_path / "o" / "t.csv")]) == 0
+    out = capsys.readouterr()
+    assert seen["strict_robots"] is True                                                     # strict is the CLI default
+    assert "source bulk" in out.out and "0 network requests" in out.out and "no network (cached bulk files)" in out.err and "Quagga Holdings Llc" in out.out
+    assert (tmp_path / "o" / "t.csv").exists() and (tmp_path / "o" / ".gitignore").exists()
+    monkeypatch.setattr(ce, "Fetcher", lambda **kw: (seen.update(kw), real(session=NoNetwork(), **kw))[1])
+    ce.main(["--run", "--lenient-robots", "--bulk-dir", str(d), "--csv", str(tmp_path / "o" / "u.csv")])
+    assert seen["strict_robots"] is False                                                    # only the explicit flag turns it off
+
+
+def test_parcels_only_mode_needs_just_the_parcel_file_and_uses_the_6_month_count(ce, tmp_path):
+    d = tmp_path / "bulk"
+    d.mkdir()
+    parcels = load("parcels")
+    (d / ce.BULK_FILES["parcels"]).write_text(_csv_text(parcels))
+    fx = ce.Fetcher(session=NoNetwork())
+    src = ce.BulkSource(fx, d, parcels_only=True)
+    src.prepare()                                                                          # no violations / condemnations file and no network: nothing is asked for
+    assert src.used_files == {"parcels": "cached file"} and src.violations() == [] and src.condemnations() == []
+    res = ce.build(src, ce.Config(liquid_zips=("44105", "44120", "44128", "44102")))
+    by = {t.parcel_pin: t for t in res["targets"]}
+    assert res["parcels_only"] is True and res["violation_rows"] == 0 and res["condemnation_rows"] == 0 and res["requests"] == 0
+    assert set(by) == {"90000001", "90000002", "90000017"}                                   # only parcels with a recent violation count or tax evidence rank
+    assert by["90000001"].open_condition == 2 and by["90000001"].violation_types == ce.RECENT_LABEL + " x2" and not by["90000001"].condemned
+    assert by["90000001"].score == 72 and by["90000017"].score == 55 and by["90000002"].score == 39
+    assert max(t.score for t in res["targets"]) <= 80                                        # the condemnation points can never be earned
+    assert ce.parcel_layer_evidence([{"parcelpin": "1", "numBuildingCodeViolationsLast6Mo": 0}]) == {}
+    text = ce.render_table([by["90000001"]], 5)
+    assert "2 code violations in the last 6 months (open status unknown)" in text and "open violations" not in text and any("last 6 months" in r for r in by["90000001"].reasons)
+
+
+def test_the_cli_marks_a_parcels_only_result_as_partial(ce, tmp_path, capsys, monkeypatch):
+    d = tmp_path / "bulk"
+    d.mkdir()
+    (d / ce.BULK_FILES["parcels"]).write_text(_csv_text(load("parcels")))
+    real = ce.Fetcher
+    monkeypatch.setattr(ce, "Fetcher", lambda **kw: real(session=NoNetwork(), **kw))
+    assert ce.main(["--run", "--parcels-only", "--bulk-dir", str(d), "--csv", str(tmp_path / "o" / "t.csv")]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("NOTES:") and "PARTIAL RESULT (--parcels-only)" in out and "best possible 80" in out and "source bulk" in out

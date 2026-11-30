@@ -423,6 +423,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--auto-mode", choices=("full_autonomous", "live", "shadow_approval", "status"))
     ap.add_argument("--llm-mode", choices=("off", "shadow", "price_free_live", "priced_live", "status"))
     ap.add_argument("--live-check", action="store_true")
+    ap.add_argument("--telemetry-report", action="store_true", help="the immutable event ledger: reply / bounce / opt-out rates by state, script, segment, mailbox (read-only; --days N)")
     ap.add_argument("--send-at", help='with --reply: Eastern "YYYY-MM-DD HH:MM"')
     ap.add_argument("--mailbox", default="all")
     ap.add_argument("--uid", type=int)
@@ -434,6 +435,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--all", action="store_true")
     ap.add_argument("--full", action="store_true")
     args = ap.parse_args(argv)
+    if args.telemetry_report:
+        from engine import telemetry as tm                        # noqa: PLC0415
+        print(json.dumps(tm.report(args.days), indent=1) if args.json else tm.render_report(tm.report(args.days)))
+        return 0
     if args.inbox:
         return cmd_inbox(args)
     if args.thread or args.reply or args.draft:

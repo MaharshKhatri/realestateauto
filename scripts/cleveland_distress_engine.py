@@ -5,7 +5,7 @@ Ranks privately owned, improved one-to-three-family parcels in the City of Cleve
 taxpayer mailing address is outside Cleveland (or outside Ohio) and that carry public evidence of distress: an active condemnation, open building-and-housing
 code violations, delinquent property tax.
 
-Sources, all free public records on the City of Cleveland open-data ArcGIS organization (services3.arcgis.com/dty2kHktVXHrqO8i), found 2026-11-29 through the
+Datasets, all free public records on the City of Cleveland open-data ArcGIS organization (services3.arcgis.com/dty2kHktVXHrqO8i), found 2026-11-29 through the
 public ArcGIS item search (www.arcgis.com/sharing/rest/search, owner opendataCLE) and verified with live requests the same day:
 
   parcels       Parcel_Analytics_(PUBLIC_DRAFT_)/FeatureServer/0   item 44bd466d14ce4d90bc0671c524bf16c2, title "Property Insights Dataset" (layer name
@@ -28,11 +28,27 @@ delinquency is not a lien search; the owner flag `isCorporateOwner` is the City'
 ownersTotalParcels counts parcels under the same owner name in Cuyahoga County data, not under a common principal; the Cuyahoga County Fiscal Officer parcel
 service (gis.cuyahogacounty.us .../Open_Data_Combined_Parcels_WGS84) answered "Service ... not started" on 2026-11-29 and is not used.
 
-Access rules (CLAUDE.md "Data-source access rules"): robots.txt of the host is fetched and honored before any data request (`check_robots`); every request goes
-through `core.http.PoliteSession` (per-host interval, retries, disk cache) with a generic User-Agent; a 401 / 403 / 429 on a data request stops the run and nothing
-is retried around it. The portal host data.clevelandohio.gov (robots: `Crawl-delay: 60`, Disallow /sites/, /admin/ ...) is never requested by this script. Robots
-rule (RFC 9309): 200 = parsed and obeyed; 4xx = "unavailable", no restrictions; 5xx or a network failure = disallowed (fail closed). `--strict-robots` also treats a
-4xx as disallowed (services3.arcgis.com answers robots.txt with HTTP 403 "Invalid URL" because it is an API gateway, not a web site, so strict mode refuses to run).
+Access rules (CLAUDE.md "Data-source access rules"), STRICT BY DEFAULT (operator ruling 2026-11-30): before the first request to ANY host the engine fetches that
+host's robots.txt (`Fetcher.check_robots`, uncached) and runs only if it came back HTTP 200 and allows the path; a 4xx (403 / 404), a 5xx, a timeout or a network failure
+refuses the run with a one-line reason and exit status 3. `--lenient-robots` is the explicit opt-out: it reads a 4xx as "no restrictions" (RFC 9309) and nothing else
+(a 5xx or timeout still refuses). A Crawl-delay in a robots.txt is honored for that host (one request per delay, robots.txt included); every request goes through
+`core.http.PoliteSession` (per-host interval, retries, disk cache) with a generic User-Agent; a 401 / 403 / 429 on a data request stops the run, never retried.
+
+TWO SOURCES (`--source`, default `bulk`):
+  bulk     the three datasets as CSV files in data/cleveland/bulk/ (git-ignored): property_insights.csv, issued_violations.csv, active_condemnations.csv. A file younger than
+           7 days is used with no network at all. A missing one is requested through the City's Hub download API on the portal host (checked 2026-11-30):
+             https://data.clevelandohio.gov/api/download/v1/items/<item id>/csv?layers=0&redirect=false   (items 44bd466d14ce4d90bc0671c524bf16c2 Property Insights,
+             3fbae9a4d11f4af0be19912109c0cbff Issued Building Violations, bd47abc2adc242f789313af4191610ae Active Condemnations)
+           robots.txt of data.clevelandohio.gov: HTTP 200, `User-agent: *`, `Crawl-delay: 60`, Disallow /sites/ /admin/ /sessions/ /groups/ /people/ /workspace/ (so /api/ is
+           allowed; the engine waits 60 s between requests to it). The API answers {"status": "Completed", "resultUrl": ...}, and the FILE is served from the resultUrl on
+           services3.arcgis.com (.../FeatureServer/<n>/replicafilescache/<name>.csv), the same host whose robots.txt is HTTP 403. hub.arcgis.com returns the identical
+           resultUrl. So in strict mode the portal call succeeds and the download is refused at the file host; the refusal message names the item and the folder. To run
+           strict end to end the operator downloads the three CSVs by hand in a browser (dataset page, Download, CSV) into data/cleveland/bulk/ under those three names.
+           Not verified here: the column headers of a real export (the parser matches names case-insensitively against the layer's field names, parses ArcGIS date
+           strings and epoch milliseconds, and has only been tested on invented fixtures).
+  arcgis   the FeatureServer query endpoints above on services3.arcgis.com, only with `--lenient-robots` (that host answers robots.txt with HTTP 403).
+No other free host carries these datasets: Cuyahoga County publishes parcel layers on gis.cuyahogacounty.gov / .us (robots.txt 404, services "not started" or without
+violations), with no code-violation or condemnation data.
 
 Score (100 points, `POINTS`): active condemnation 20 (a Current_Condemnations row, an open "Condemnation - Main Structure" or an open "Vacate") + open
 physical-condition violations 20 (3+ = 20, 1-2 = 12; only administrative ones such as registration / permit / elevator = 5) + tax delinquency 20 (a tax-foreclosure
@@ -44,7 +60,7 @@ Output hygiene: this repository is public. Only company names are printed; an in
 outright). The mailing STREET of a company stays in the git-ignored CSV (data/cleveland/targets_<date>.csv, chmod 600; the folder holds its own `.gitignore`), the
 table prints the mailing city and state only. Not legal advice: order a title search before any contract.
 
-    python scripts/cleveland_distress_engine.py --run [--top 25] [--refresh] [--strict-robots] [--csv PATH]
+    python scripts/cleveland_distress_engine.py --run [--source bulk|arcgis] [--parcels-only] [--lenient-robots] [--bulk-dir DIR] [--refresh-bulk] [--top 25] [--refresh] [--csv PATH]
 """
 from __future__ import annotations
 
@@ -74,6 +90,12 @@ LAYERS = {
 }
 GENERIC_UA = "cleveland-opendata-research/1.0 (public records research)"
 OUT_DIR = ROOT / "data" / "cleveland"
+BULK_DIR = OUT_DIR / "bulk"
+PORTAL = "data.clevelandohio.gov"
+BULK_ITEMS = {"parcels": "44bd466d14ce4d90bc0671c524bf16c2", "violations": "3fbae9a4d11f4af0be19912109c0cbff", "condemnations": "bd47abc2adc242f789313af4191610ae"}
+BULK_FILES = {"parcels": "property_insights.csv", "violations": "issued_violations.csv", "condemnations": "active_condemnations.csv"}
+BULK_MAX_AGE_DAYS = 7
+DOWNLOAD_POLLS = 5
 
 ONE_TO_THREE_FAMILY = ("1-FAMILY PLATTED LOT", "2-FAMILY PLATTED LOT", "3-FAMILY PLATTED LOT", "ONE FAMILY LIHTC", "TWO FAMILY LIHTC", "THREE FAMILY LIHTC")
 ENTITY_WHERE = ("(isCorporateOwner=1 OR UPPER(parcel_owner) LIKE '%LLC%' OR UPPER(parcel_owner) LIKE '% INC%' OR UPPER(parcel_owner) LIKE '%CORP%' "
@@ -150,8 +172,8 @@ def epoch_date(value: Any) -> str:
     """ArcGIS dates arrive as epoch milliseconds (an ISO string is accepted too); "" when empty."""
     if isinstance(value, (int, float)) and value > 0:
         return (datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(milliseconds=value)).date().isoformat()
-    if isinstance(value, str) and re.match(r"\d{4}-\d{2}-\d{2}", value):
-        return value[:10]
+    if isinstance(value, str) and re.match(r"\d{4}[-/]\d{2}[-/]\d{2}", value):
+        return value[:10].replace("/", "-")
     return ""
 
 
@@ -193,6 +215,13 @@ def package_price(price: float | None, market: float | None) -> bool:
     """A recorded price far above the parcel's own county market value is a portfolio / package deed with the whole price on every parcel in it (one portfolio buyer's
     $4.3M on dozens of houses): it is not this house's price and is never printed as one."""
     return bool(price and market and price >= PACKAGE_MIN_PRICE and price > PACKAGE_MARKET_MULTIPLE * market)
+
+
+def ignore_folder(folder: Path) -> None:
+    """The folder ignores itself, whatever the repository .gitignore says (owner names and mailing addresses are never tracked)."""
+    keep = folder / ".gitignore"
+    if not keep.exists():
+        keep.write_text("# owner names, mailing addresses and bulk downloads: never tracked\n*\n")
 
 
 def title_street(text: str | None) -> str:
@@ -333,8 +362,11 @@ def score(t: Target, liquid_zips: Iterable[str] = ()) -> Target:
     vp = violation_points(t.open_condition, t.open_admin)
     if vp:
         pts += vp
-        why.append(f"{t.open_condition} open condition violation{'s' if t.open_condition != 1 else ''}" + (f" + {t.open_admin} administrative" if t.open_admin else "")
-                   + f" ({t.violation_types or 'n/a'})")
+        if RECENT_LABEL in t.violation_types:
+            why.append(f"{t.open_condition} {RECENT_LABEL}")
+        else:
+            why.append(f"{t.open_condition} open condition violation{'s' if t.open_condition != 1 else ''}" + (f" + {t.open_admin} administrative" if t.open_admin else "")
+                       + f" ({t.violation_types or 'n/a'})")
     tp = tax_points(t.tax_owed, t.tax_flags)
     if tp:
         pts += tp
@@ -405,9 +437,16 @@ class Refused(RuntimeError):
     pass
 
 
-def robots_verdict(status: int | None, body: str, paths: Iterable[str], *, strict: bool = False, agent: str = GENERIC_UA) -> tuple[bool, str]:
-    """(allowed, note). 200: parsed, every path must be fetchable. 4xx: no robots file (RFC 9309: unavailable = no restrictions) unless `strict`. 5xx / None
-    (network failure): disallowed, fail closed."""
+def crawl_delay(body: str, agent: str = GENERIC_UA) -> float:
+    rp = RobotFileParser()
+    rp.parse(body.splitlines())
+    d = rp.crawl_delay(agent)
+    return float(d) if d else 0.0
+
+
+def robots_verdict(status: int | None, body: str, paths: Iterable[str], *, strict: bool = True, agent: str = GENERIC_UA) -> tuple[bool, str]:
+    """(allowed, note). STRICT (the default): only HTTP 200 with the paths allowed passes; any 4xx, 5xx, timeout or network failure refuses. LENIENT (`strict=False`):
+    a 4xx is read as "no robots file, no restrictions" (RFC 9309); a 5xx or a network failure still refuses."""
     if status == 200:
         rp = RobotFileParser()
         rp.parse(body.splitlines())
@@ -415,12 +454,12 @@ def robots_verdict(status: int | None, body: str, paths: Iterable[str], *, stric
         if blocked:
             return False, f"robots.txt disallows {', '.join(blocked)}"
         delay = rp.crawl_delay(agent)
-        return True, "robots.txt read, paths allowed" + (f" (Crawl-delay {delay})" if delay else "")
+        return True, "robots.txt read (HTTP 200), paths allowed" + (f", Crawl-delay {int(delay)} s honored" if delay else "")
     if status is not None and 400 <= status < 500:
         if strict:
-            return False, f"robots.txt unavailable (HTTP {status}) and --strict-robots is on"
-        return True, f"robots.txt unavailable (HTTP {status}): no restrictions per RFC 9309"
-    return False, f"robots.txt unreadable (HTTP {status if status is not None else 'network error'}): fail closed"
+            return False, f"robots.txt is not readable (HTTP {status}); strict robots is the default, so nothing is requested (--lenient-robots reads a 4xx as no restrictions)"
+        return True, f"robots.txt unavailable (HTTP {status}): no restrictions per RFC 9309 (--lenient-robots)"
+    return False, f"robots.txt unreadable ({'HTTP ' + str(status) if status is not None else 'timeout / network error'}): fail closed"
 
 
 def layer_path(layer: str) -> str:
@@ -428,44 +467,74 @@ def layer_path(layer: str) -> str:
 
 
 class Fetcher:
-    """`query(layer, params)` -> list of attribute dicts (pages through resultOffset). Tests replace this with a fake."""
+    """HTTP for the engine. `check_robots(host, paths)` before the first request to a host; `pace(host)` waits out that host's Crawl-delay; `query(layer, params)` pages
+    through the FeatureServer; `get_json` / `download` serve the bulk path. Tests replace the session, `sleep` and `clock`."""
 
-    def __init__(self, *, min_interval: float = 1.5, cache_hours: float = 12.0, session=None, strict_robots: bool = False):
+    def __init__(self, *, min_interval: float = 1.5, cache_hours: float = 12.0, session=None, strict_robots: bool = True,
+                 sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic):
         if session is None:
             from core.http import PoliteSession
             session = PoliteSession(min_interval=min_interval, cache_ttl_hours=cache_hours)
             session.session.headers["User-Agent"] = GENERIC_UA          # never the operator's contact details
         self.session = session
         self.strict_robots = strict_robots
+        self.sleep, self.clock = sleep, clock
         self.requests = 0
-        self.robots_note = ""
+        self.delays: dict[str, float] = {}
+        self._last: dict[str, float] = {}
+        self._robots: dict[str, str] = {}
+        self.robots_notes: list[str] = []
 
-    def check_robots(self) -> str:
-        """Fetch https://<host>/robots.txt (uncached) and obey it for every layer path before the first data request."""
+    @property
+    def robots_note(self) -> str:
+        return "; ".join(self.robots_notes)
+
+    def pace(self, host: str) -> None:
+        """One request per Crawl-delay to `host` (robots.txt counts as a request). Hosts with no Crawl-delay are paced by the session only."""
+        delay, last = self.delays.get(host, 0.0), self._last.get(host)
+        if delay and last is not None:
+            wait = last + delay - self.clock()
+            if wait > 0:
+                self.sleep(wait)
+        self._last[host] = self.clock()
+
+    def check_robots(self, host: str = HOST, paths: Iterable[str] | None = None) -> str:
+        """Fetch https://<host>/robots.txt (uncached) and obey it for `paths` (default: the three FeatureServer query paths) before any request to that host."""
         from core.http import FetchError
-        url = f"https://{HOST}/robots.txt"
+        paths = list(paths if paths is not None else [layer_path(k) for k in LAYERS])
         status, body = None, ""
+        self.pace(host)
         try:
-            resp = self.session.get(url, cache=False)
+            resp = self.session.get(f"https://{host}/robots.txt", cache=False)
             status, body = resp.status_code, resp.text
         except FetchError as exc:
             status = exc.status
-        ok, note = robots_verdict(status, body, [layer_path(k) for k in LAYERS], strict=self.strict_robots)
-        self.robots_note = f"{HOST}: {note}"
+        except Exception:                                                  # timeout / connection failure: unreadable = refuse
+            status = None
+        self._last[host] = self.clock()
+        ok, note = robots_verdict(status, body, paths, strict=self.strict_robots)
+        line = f"{host}: {note}"
+        self.robots_notes.append(line)
         if not ok:
-            raise Refused(self.robots_note)
-        return self.robots_note
+            raise Refused(line)
+        if status == 200:
+            self.delays[host] = crawl_delay(body)
+        return line
 
-    def _post(self, layer: str, params: dict[str, Any]) -> dict[str, Any]:
+    def _guard(self, url: str, call: Callable[[], Any]) -> Any:
         from core.http import FetchError
-        url = f"{BASE}/{LAYERS[layer]}/FeatureServer/0/query"
         self.requests += 1
         try:
-            resp = self.session.post(url, data={**params, "f": "json"})
+            return call()
         except FetchError as exc:
             if exc.status in (401, 403, 429):
                 raise Refused(f"{url} refused ({exc.status}); stopping, nothing is worked around") from exc
             raise
+
+    def _post(self, layer: str, params: dict[str, Any]) -> dict[str, Any]:
+        url = f"{BASE}/{LAYERS[layer]}/FeatureServer/0/query"
+        self.pace(HOST)
+        resp = self._guard(url, lambda: self.session.post(url, data={**params, "f": "json"}))
         data = resp.json()
         if "error" in data:
             raise RuntimeError(f"{layer}: {data['error'].get('message')} {data['error'].get('details')}")
@@ -483,13 +552,37 @@ class Fetcher:
                 return rows
             offset += len(got)
 
+    def get_json(self, url: str) -> dict[str, Any]:
+        self.pace(urlparse(url).netloc)
+        return self._guard(url, lambda: self.session.get(url, cache=False)).json()
 
-# -- the pipeline ----------------------------------------------------------------------------------------------------------------
+    def download(self, url: str, dest: Path) -> int:
+        """Stream `url` to `dest` (written as a temp file, then renamed; chmod 600). Returns the byte count."""
+        self.pace(urlparse(url).netloc)
+        resp = self._guard(url, lambda: self.session.get(url, cache=False, stream=True))
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        ignore_folder(dest.parent)
+        tmp = dest.with_suffix(dest.suffix + ".part")
+        size = 0
+        with tmp.open("wb") as fh:
+            for chunk in resp.iter_content(1 << 20):
+                fh.write(chunk)
+                size += len(chunk)
+        tmp.chmod(0o600)
+        tmp.replace(dest)
+        return size
+
+
+# -- the two sources ------------------------------------------------------------------------------------------------------------------
 @dataclass
 class Config:
     top: int = 25
     liquid_since: str = ""                  # YYYY-MM-DD; default = today - LIQUID_WINDOW_DAYS
-    liquid_zips: tuple[str, ...] | None = None    # tests / operator override; None = measure from the layer
+    liquid_zips: tuple[str, ...] | None = None    # tests / operator override; None = measure from the data
+
+
+def liquid_from_counts(counts: dict[str, int], n: int = LIQUID_ZIP_COUNT, min_buys: int = LIQUID_ZIP_MIN_BUYS) -> list[str]:
+    return [z for z, c in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])) if c >= min_buys][:n]
 
 
 def measure_liquid_zips(fx: Fetcher, since: str, n: int = LIQUID_ZIP_COUNT, min_buys: int = LIQUID_ZIP_MIN_BUYS) -> tuple[list[str], dict[str, int]]:
@@ -499,25 +592,220 @@ def measure_liquid_zips(fx: Fetcher, since: str, n: int = LIQUID_ZIP_COUNT, min_
     rows = fx.query("parcels", {"where": where, "groupByFieldsForStatistics": "ZIPCTA", "orderByFields": "n DESC",
                                 "outStatistics": json.dumps([{"statisticType": "count", "onStatisticField": "OBJECTID", "outStatisticFieldName": "n"}])})
     counts = {str(r.get("ZIPCTA")): int(r.get("n") or 0) for r in rows if r.get("ZIPCTA")}
-    ranked = [z for z, c in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])) if c >= min_buys][:n]
-    return ranked, counts
+    return liquid_from_counts(counts, n, min_buys), counts
 
 
-def build(fx: Fetcher, cfg: Config, log: Callable[[str], None] = lambda s: None) -> dict[str, Any]:
+class ArcGISSource:
+    """The FeatureServer query endpoints (needs `--lenient-robots` today: services3.arcgis.com answers robots.txt with HTTP 403)."""
+    name = "arcgis"
+
+    def __init__(self, fx: Fetcher):
+        self.fx = fx
+
+    def prepare(self) -> None:
+        self.fx.check_robots(HOST, [layer_path(k) for k in LAYERS])
+
+    @property
+    def requests(self) -> int:
+        return self.fx.requests
+
+    @property
+    def robots_note(self) -> str:
+        return self.fx.robots_note
+
+    def liquid(self, since: str) -> tuple[list[str], dict[str, int]]:
+        return measure_liquid_zips(self.fx, since)
+
+    def parcels(self) -> list[dict[str, Any]]:
+        return self.fx.query("parcels", {"where": PARCEL_WHERE, "outFields": PARCEL_FIELDS, "orderByFields": "OBJECTID"}, page=2000)
+
+    def violations(self) -> list[dict[str, Any]]:
+        return self.fx.query("violations", {"where": "ACTIVE_VIOLATION='Yes'", "outFields": VIOLATION_FIELDS, "orderByFields": "OBJECTID"})
+
+    def condemnations(self) -> list[dict[str, Any]]:
+        return self.fx.query("condemnations", {"where": "Active_Condemnation='Yes'", "outFields": CONDEMNATION_FIELDS, "orderByFields": "OBJECTID"})
+
+
+# one name map per dataset: PARCEL_NUMBER (violations) and Parcel_Number (condemnations) differ only in case, so a shared map would mix them up
+_CANON = {"parcels": {f.lower(): f for f in PARCEL_FIELDS.split(",")}, "violations": {f.lower(): f for f in VIOLATION_FIELDS.split(",")},
+          "condemnations": {f.lower(): f for f in CONDEMNATION_FIELDS.split(",")}}
+_FLOAT_FIELDS = {"total_res_liv_area", "residentialYearBuilt", "mostRecentYearBuilt", "tax_market_total", "tax_assessed_total", "last_sales_amount", "taxDelinquencyAmount",
+                 "res_bldg_count"}
+_INT_FIELDS = {"ownersTotalParcels", "isCorporateOwner", "isOutOfStateOwner", "isCityOwned", "isCityLandBank", "isCountyLandBank", "isTaxDelinquent", "foreclosure_flag",
+               "cert_sold_flag", "cert_pend_flag", "numBuildingCodeViolations", "numBuildingCodeViolationsLast6Mo"}
+
+
+def _number(text: str | None) -> float | None:
+    t = (text or "").strip().replace(",", "")
+    if not t:
+        return None
+    try:
+        return float(t)
+    except ValueError:
+        return None
+
+
+def coerce_row(raw: dict[str, str | None], dataset: str = "parcels") -> dict[str, Any]:
+    """One CSV row -> the attribute dict the FeatureServer would have returned: canonical field names (matched case-insensitively, unknown columns dropped), numbers as
+    numbers, empty cells as None. Dates stay strings (`epoch_date` reads both these and epoch milliseconds)."""
+    out: dict[str, Any] = {}
+    for key, value in raw.items():
+        name = _CANON[dataset].get((key or "").strip().lower())
+        if not name:
+            continue
+        if name in _FLOAT_FIELDS:
+            out[name] = _number(value)
+        elif name in _INT_FIELDS:
+            n = _number(value)
+            out[name] = int(n) if n is not None else None
+        else:
+            v = (value or "").strip() if isinstance(value, str) else value
+            out[name] = v if v not in ("", None) else None
+    return out
+
+
+def read_csv(path: Path, dataset: str = "parcels") -> Iterable[dict[str, Any]]:
+    with path.open(newline="", encoding="utf-8-sig") as fh:
+        for raw in csv.DictReader(fh):
+            yield coerce_row(raw, dataset)
+
+
+def is_entity_parcel_row(p: dict[str, Any]) -> bool:
+    """The same selection the FeatureServer `PARCEL_WHERE` makes: class R, a 1-3 family land use, and a company owner (the City's flag or LLC / INC / CORP / LTD in the name)."""
+    if p.get("property_class") != "R" or p.get("tax_luc_description") not in ONE_TO_THREE_FAMILY:
+        return False
+    name = (p.get("parcel_owner") or "").upper()
+    return int(p.get("isCorporateOwner") or 0) == 1 or "LLC" in name or " INC" in name or "CORP" in name or " LTD" in name
+
+
+def liquid_counts_from_rows(rows: Iterable[dict[str, Any]], since: str) -> dict[str, int]:
+    lo, hi = LIQUID_PRICE_BAND
+    counts: dict[str, int] = defaultdict(int)
+    for p in rows:
+        price = p.get("last_sales_amount")
+        if p.get("ZIPCTA") and price is not None and lo <= price <= hi and epoch_date(p.get("last_transfer_date")) >= since:
+            counts[str(p["ZIPCTA"])] += 1
+    return dict(counts)
+
+
+class BulkSource:
+    """The three datasets as CSV files in `directory` (git-ignored). Missing or stale files are requested through the Hub download API on the portal host under the
+    same strict robots rule; the file itself comes from the API's resultUrl host, which is checked too (and refuses today)."""
+    name = "bulk"
+
+    def __init__(self, fx: Fetcher, directory: Path = BULK_DIR, *, max_age_days: float = BULK_MAX_AGE_DAYS, refresh: bool = False,
+                 log: Callable[[str], None] = lambda s: None, now: Callable[[], float] = time.time, parcels_only: bool = False):
+        self.fx, self.dir, self.max_age, self.refresh, self.log, self.now = fx, directory, max_age_days * 86400, refresh, log, now
+        self.parcels_only = parcels_only
+        self._parcel_rows: list[dict[str, Any]] | None = None
+        self.used_files: dict[str, str] = {}
+
+    def path(self, name: str) -> Path:
+        return self.dir / BULK_FILES[name]
+
+    def fresh(self, name: str) -> bool:
+        p = self.path(name)
+        return p.exists() and p.stat().st_size > 0 and not self.refresh and (self.now() - p.stat().st_mtime) <= self.max_age
+
+    def download_api(self, name: str) -> str:
+        return f"https://{PORTAL}/api/download/v1/items/{BULK_ITEMS[name]}/csv?layers=0&redirect=false"
+
+    def fetch(self, name: str) -> None:
+        dest, api = self.path(name), self.download_api(name)
+        self.fx.check_robots(PORTAL, [urlparse(api).path])
+        status: dict[str, Any] = {}
+        for _ in range(DOWNLOAD_POLLS):
+            status = self.fx.get_json(api)
+            if status.get("resultUrl") and str(status.get("status")).lower() == "completed":
+                break
+        else:
+            raise Refused(f"the Hub has not finished preparing the {name} file ({status.get('status')}); try again later")
+        url = status["resultUrl"]
+        host, path = urlparse(url).netloc, urlparse(url).path
+        try:
+            self.fx.check_robots(host, [path])
+        except Refused as exc:
+            raise Refused(f"{exc}. The City serves the {name} file from {host}. To run in strict mode, download it by hand in a browser (the dataset's page on {PORTAL}: "
+                          f"Download, CSV) and save it as {dest}") from exc
+        size = self.fx.download(url, dest)
+        self.log(f"downloaded {name}: {size:,} bytes -> {dest}")
+
+    def prepare(self) -> None:
+        for name in (["parcels"] if self.parcels_only else BULK_FILES):
+            if self.fresh(name):
+                self.used_files[name] = "cached file"
+                continue
+            self.fetch(name)
+            self.used_files[name] = "downloaded"
+
+    @property
+    def requests(self) -> int:
+        return self.fx.requests
+
+    @property
+    def robots_note(self) -> str:
+        return self.fx.robots_note or "no network (cached bulk files)"
+
+    def _parcels(self) -> list[dict[str, Any]]:
+        if self._parcel_rows is None:
+            self._parcel_rows = [p for p in read_csv(self.path("parcels"), "parcels") if is_entity_parcel_row(p)]
+        return self._parcel_rows
+
+    def liquid(self, since: str) -> tuple[list[str], dict[str, int]]:
+        counts = liquid_counts_from_rows(self._parcels(), since)
+        return liquid_from_counts(counts), counts
+
+    def parcels(self) -> list[dict[str, Any]]:
+        return self._parcels()
+
+    def violations(self) -> list[dict[str, Any]]:
+        if self.parcels_only:
+            return []
+        return [r for r in read_csv(self.path("violations"), "violations") if str(r.get("ACTIVE_VIOLATION") or "").strip().lower() == "yes"]
+
+    def condemnations(self) -> list[dict[str, Any]]:
+        if self.parcels_only:
+            return []
+        return [r for r in read_csv(self.path("condemnations"), "condemnations") if str(r.get("Active_Condemnation") or "").strip().lower() == "yes"]
+
+
+RECENT_LABEL = "code violations in the last 6 months (open status not in the parcel file)"
+
+
+def parcel_layer_evidence(parcels: Iterable[dict[str, Any]]) -> dict[str, Evidence]:
+    """PARCELS-ONLY mode: the parcel layer's own `numBuildingCodeViolationsLast6Mo` stands in for open violations (a recent violation may be closed by now); no condemnation
+    is known, so the 20 condemnation points are never earned and the best possible score is 80."""
+    out: dict[str, Evidence] = {}
+    for p in parcels:
+        n = int(p.get("numBuildingCodeViolationsLast6Mo") or 0)
+        k = pin(p.get("parcelpin"))
+        if n > 0 and k:
+            out[k] = Evidence(open_total=n, open_condition=n, types=Counter({RECENT_LABEL: n}))
+    return out
+
+
+def build(src: Any, cfg: Config, log: Callable[[str], None] = lambda s: None) -> dict[str, Any]:
+    """`src` is a source (ArcGISSource / BulkSource); anything with a `query` method is wrapped as the FeatureServer source."""
+    if not hasattr(src, "liquid"):
+        src = ArcGISSource(src)
     since = cfg.liquid_since or (date.today() - timedelta(days=LIQUID_WINDOW_DAYS)).isoformat()
     if cfg.liquid_zips is not None:
         liquid, zip_counts = list(cfg.liquid_zips), {}
     else:
-        liquid, zip_counts = measure_liquid_zips(fx, since)
+        liquid, zip_counts = src.liquid(since)
     shown = ", ".join(z + (f" ({zip_counts[z]})" if z in zip_counts else "") for z in liquid) or "none"
     log(f"liquid ZIPs (company purchases of 1-3 family houses since {since}): {shown}")
-    parcels = fx.query("parcels", {"where": PARCEL_WHERE, "outFields": PARCEL_FIELDS, "orderByFields": "OBJECTID"}, page=2000)
+    parcels = src.parcels()
     log(f"entity-named 1-3 family parcels: {len(parcels)}")
-    violations = fx.query("violations", {"where": "ACTIVE_VIOLATION='Yes'", "outFields": VIOLATION_FIELDS, "orderByFields": "OBJECTID"})
+    violations = src.violations()
     evidence = aggregate_violations(violations)
-    condemnations = fx.query("condemnations", {"where": "Active_Condemnation='Yes'", "outFields": CONDEMNATION_FIELDS, "orderByFields": "OBJECTID"})
+    condemnations = src.condemnations()
     merge_condemnations(evidence, condemnations)
-    log(f"open violation rows: {len(violations)} on {sum(1 for e in evidence.values() if e.open_total)} parcels; active condemnation rows: {len(condemnations)}")
+    parcels_only = bool(getattr(src, "parcels_only", False))
+    if parcels_only:
+        evidence = parcel_layer_evidence(parcels)
+    log(f"open violation rows: {len(violations)} on {sum(1 for e in evidence.values() if e.open_total)} parcels; active condemnation rows: {len(condemnations)}"
+        + ("  [PARCELS ONLY: no open-violation or condemnation file; the parcel layer's last-6-month violation count stands in]" if parcels_only else ""))
     dropped: dict[str, int] = defaultdict(int)
     flag_mismatch = 0
     ranked: list[Target] = []
@@ -540,9 +828,9 @@ def build(fx: Fetcher, cfg: Config, log: Callable[[str], None] = lambda s: None)
             continue
         ranked.append(t)
     ranked.sort(key=lambda t: (-t.score, -int(t.condemned), -t.open_condition, -t.tax_owed, t.parcel_pin))
-    return {"targets": ranked, "dropped": dict(dropped), "requests": fx.requests, "parcels_pulled": len(parcels), "violation_rows": len(violations),
+    return {"targets": ranked, "dropped": dict(dropped), "requests": src.requests, "parcels_pulled": len(parcels), "violation_rows": len(violations),
             "condemnation_rows": len(condemnations), "liquid_zips": liquid, "liquid_counts": zip_counts, "evidence_matches": matched_pins,
-            "outofstate_flag_mismatch": flag_mismatch, "robots": fx.robots_note}
+            "outofstate_flag_mismatch": flag_mismatch, "robots": src.robots_note, "source": getattr(src, "name", "arcgis"), "parcels_only": parcels_only}
 
 
 # -- output ----------------------------------------------------------------------------------------------------------------------
@@ -557,7 +845,10 @@ def render_table(targets: list[Target], top: int) -> str:
         if t.condemned:
             sig.append(f"CONDEMNED ({t.condemn_source}" + (f", {t.condemn_date}" if t.condemn_date else "") + ")")
         if t.open_total:
-            sig.append(f"{t.open_total} open violations ({t.open_condition} condition, {t.open_admin} admin): {t.violation_types}")
+            if RECENT_LABEL in t.violation_types:
+                sig.append(f"{t.open_total} code violation{'s' if t.open_total != 1 else ''} in the last 6 months (open status unknown)")
+            else:
+                sig.append(f"{t.open_total} open violations ({t.open_condition} condition, {t.open_admin} admin): {t.violation_types}")
         if t.tax_owed > 0 or t.tax_flags:
             sig.append(f"tax owed ${t.tax_owed:,.0f}" + (f" [{t.tax_flags}]" if t.tax_flags else ""))
         if t.last_sale_price and package_price(t.last_sale_price, t.market_value):
@@ -573,9 +864,7 @@ def render_table(targets: list[Target], top: int) -> str:
 
 def write_csv(targets: list[Target], path: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    keep = path.parent / ".gitignore"
-    if not keep.exists():
-        keep.write_text("# owner names and mailing addresses: never tracked\n*\n")           # the folder ignores itself, whatever the repository .gitignore says
+    ignore_folder(path.parent)
     cols = ["rank", "score", "parcel_pin", "address", "zip", "neighborhood", "owner_name", "owner_kind", "mailing_kind", "mailing_street", "mailing_city", "mailing_state",
             "mailing_zip", "portfolio_parcels", "open_violations", "open_condition", "open_admin", "violation_types", "lifetime_violations", "violations_6mo", "condemned",
             "condemn_source", "condemn_date", "tax_owed", "tax_flags", "year_built", "living_area", "market_value", "assessed", "last_sale_price", "last_sale_date", "reasons"]
@@ -598,31 +887,42 @@ NOTE = ("NOTES: 'open' = the City's ACTIVE_VIOLATION flag on Issued Building Vio
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--run", action="store_true", help="query the City of Cleveland open-data ArcGIS services (read-only) and rank the targets")
+    ap.add_argument("--run", action="store_true", help="rank the targets (read-only; strict robots.txt rule unless --lenient-robots)")
+    ap.add_argument("--source", choices=("bulk", "arcgis"), default="bulk", help="bulk = the three CSV files in data/cleveland/bulk/ (default); arcgis = FeatureServer queries (needs --lenient-robots)")
+    ap.add_argument("--lenient-robots", action="store_true", help="explicit opt-out of strict robots.txt: read an unavailable (4xx) robots.txt as 'no restrictions' (a 5xx / timeout still refuses)")
+    ap.add_argument("--bulk-dir", default=str(BULK_DIR), help="folder of the three bulk CSV files (default data/cleveland/bulk, git-ignored)")
+    ap.add_argument("--parcels-only", action="store_true", help="bulk source with only the Property Insights file (the one file a strict run can download today): the parcel layer's "
+                    "last-6-month violation count stands in for open violations and no condemnations are known (best score 80)")
+    ap.add_argument("--refresh-bulk", action="store_true", help="ignore the 7-day age of the bulk files and request them again")
     ap.add_argument("--top", type=int, default=25)
-    ap.add_argument("--refresh", action="store_true", help="ignore the 12-hour response cache")
-    ap.add_argument("--strict-robots", action="store_true", help="treat a robots.txt that is unavailable (any 4xx) as disallowed")
+    ap.add_argument("--refresh", action="store_true", help="ignore the 12-hour response cache (arcgis source)")
     ap.add_argument("--csv", default=None, help="where to write the full local CSV (default data/cleveland/targets_<date>.csv, git-ignored)")
     args = ap.parse_args(argv)
     if not args.run:
         ap.print_help()
         return 0
     cfg = Config(top=args.top)
-    fx = Fetcher(cache_hours=0.0 if args.refresh else 12.0, strict_robots=args.strict_robots)
+    log = lambda s: print(s, file=sys.stderr, flush=True)                       # noqa: E731
+    fx = Fetcher(cache_hours=0.0 if args.refresh else 12.0, strict_robots=not args.lenient_robots)
+    src = ArcGISSource(fx) if args.source == "arcgis" else BulkSource(fx, Path(args.bulk_dir), refresh=args.refresh_bulk, log=log, parcels_only=args.parcels_only)
     started = time.time()
     try:
-        print(f"robots: {fx.check_robots()}", file=sys.stderr, flush=True)
-        res = build(fx, cfg, log=lambda s: print(s, file=sys.stderr, flush=True))
+        src.prepare()
+        log(f"robots: {src.robots_note}")
+        res = build(src, cfg, log=log)
     except Refused as exc:
         print(f"STOPPED: {exc}", file=sys.stderr)
         return 3
     path = write_csv(res["targets"], Path(args.csv) if args.csv else OUT_DIR / f"targets_{date.today():%Y%m%d}.csv")
     print(NOTE + "\n")
+    if res["parcels_only"]:
+        print("PARTIAL RESULT (--parcels-only): no open-violation list and no condemnation list were read. 'Violations' below are the parcel layer's count for the last 6 months "
+              "(open status unknown) and no parcel can score the condemnation points (best possible 80).\n")
     print(render_table(res["targets"], cfg.top))
     print(f"\n{len(res['targets'])} ranked absentee-entity targets with distress evidence (top {min(cfg.top, len(res['targets']))} shown) from {res['parcels_pulled']} entity-named 1-3 family parcels; "
-          f"{res['violation_rows']} open violation rows, {res['condemnation_rows']} condemnation rows; liquid ZIPs {', '.join(res['liquid_zips'])}; {res['requests']} data requests in "
-          f"{time.time() - started:.0f}s; robots: {res['robots']}; dropped: {json.dumps(res['dropped'])}; out-of-state flag disagreed with the mailing state on "
-          f"{res['outofstate_flag_mismatch']} ranked-candidate parcels; full local CSV (git-ignored): {path}")
+          f"{res['violation_rows']} open violation rows, {res['condemnation_rows']} condemnation rows; liquid ZIPs {', '.join(res['liquid_zips'])}; source {res['source']}, "
+          f"{res['requests']} network requests in {time.time() - started:.0f}s; robots: {res['robots']}; dropped: {json.dumps(res['dropped'])}; out-of-state flag disagreed with the "
+          f"mailing state on {res['outofstate_flag_mismatch']} ranked-candidate parcels; full local CSV (git-ignored): {path}")
     return 0
 
 

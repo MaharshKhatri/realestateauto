@@ -1,0 +1,12 @@
+# Only for scripts/train_spatial_avm.py (the spatial AVM training scaffold). The sender, watchdog, brain and the underwriter do not need it, and it is deliberately NOT
+# in requirements-cloud.txt (tests/test_deploy_package.py pins that file to what the sender imports). Install by hand:  .venv/bin/pip install -r deploy/requirements-avm.txt
+#
+# Checked 2026-11-29 with `python -m pip index versions <pkg>`: every version below exists on PyPI, and the index lists a CPython 3.12 manylinux_2_28 x86_64 wheel for each
+# (the VM is Ubuntu 24.04, Python 3.12). The selftest was run with exactly these versions on macOS / Python 3.14; it was NOT run on the VM or on Python 3.12.
+# lightgbm pulls in scipy; scikit-learn is needed by lightgbm's sklearn API (LGBMRegressor).
+lightgbm==4.7.0
+numpy==2.5.5
+scikit-learn==1.9.1
+h3==4.5.1
+# pandas is not imported by the scaffold itself (the csv is read with the standard library); it is listed so ad-hoc analysis of the exported reports matches.
+pandas==3.1.1

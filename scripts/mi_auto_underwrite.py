@@ -35,8 +35,16 @@ THE MONEY RULES (all code, all tested):
 KILLS: an emergency demolition or any open / contracted / completed pipeline case = record_state "demo_kill"; strong retail wording with no distress words in the listing, or a model
 reading of retail condition = "dead_retail". Neither gets a price, and both are put on the queue's hold list.
 
+RENTAL HEAD (Track 2, additional and NON-BINDING; engine/rental_yield.py, config/rental_yield.yaml): beside the flip numbers every priced item gets what a LANDLORD could pay:
+  rental_buyer_max = min(0.78 x ARV, NOI / 0.09) - rehab - compliance buffer, from the HUD SAFMR rent for the ZIP and bedroom count (data/hud/safmr_fy2027.csv; a payment standard,
+  not a market comp), a 47% operating-expense ratio and the post-sale UNCAPPED taxes (millage x SEV; Proposal A's cap resets at the sale). All of those are operator assumptions in
+  the YAML, each marked unverified. It writes three queue fields and changes nothing else: `rental_buyer_max` (floored to $1,000; None when it cannot be computed), `rental_notes`
+  (one short line: the rent used, NOI, what binds, the flags, or why it is off: no_safmr_table, zip_not_in_safmr, ...) and `exit_track_hint` ("flip" | "rental" | "both" | "neither" or
+  None; "rental" when it beats the flip buyer_max by $5,000 or more, "both" when within $5,000 and both reach $15,000). A 2-4 unit house still gets a rental figure, flagged
+  `multi_unit_unverified`; it stays needs_review and never arv_verified. opening / ceiling / buyer_max / arv_verified / lowball_guard never read these fields.
+
 The script only fills these queue fields: comps, arv, rehab, buyer_max, opening, ceiling, lowball_guard, arv_verified, record_state, needs_review, streetview_url, low_tier_caution,
-area_ppsf, unit_branch, uw_source, uw_date, uw_notes (and, for `--mark`, operator_state). It never touches id, attorney_cleared, state or anything else, and the ONLY things it ever adds
+area_ppsf, unit_branch, rental_buyer_max, rental_notes, exit_track_hint, uw_source, uw_date, uw_notes (and, for `--mark`, operator_state). It never touches id, attorney_cleared, state or anything else, and the ONLY things it ever adds
 to the hold list are a demo_kill / dead_retail item and an item the operator marks with `--mark`. An operator's own arv / rehab on an item is never overwritten
 (`--overwrite-operator`), and an item carrying `operator_state` (under_contract / dead_retail / off_market, set with `--mark` from the operator's own MLS check) is never re-priced.
 Idempotent: an item underwritten in the last 7 days is skipped (`--force`).
@@ -72,6 +80,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from engine import anthropic_client as ac  # noqa: E402
+from engine import rental_yield as ry  # noqa: E402
 
 SOURCE = "mi_auto_underwrite"
 CACHE_DIR = ROOT / "data" / "cache"
@@ -139,7 +148,7 @@ TRANSPORT: Callable[..., Any] | None = None           # test seam for the Messag
 BATCH_SENDER: Callable[..., Any] | None = None        # test seam for the Message Batches API
 
 ALLOWED_FIELDS = ("comps", "arv", "rehab", "buyer_max", "opening", "ceiling", "lowball_guard", "arv_verified", "record_state", "needs_review", "streetview_url",
-                  "low_tier_caution", "area_ppsf", "unit_branch", "operator_state", "uw_source", "uw_date", "uw_notes")
+                  "low_tier_caution", "area_ppsf", "unit_branch", "operator_state", "rental_buyer_max", "rental_notes", "exit_track_hint", "uw_source", "uw_date", "uw_notes")
 RECORD_STATES = ("underwritten", "demo_kill", "dead_retail", "needs_comps", "needs_data", "no_deal", "under_contract", "off_market")
 KILL_STATES = ("demo_kill", "dead_retail")
 OPERATOR_STATES = ("under_contract", "dead_retail", "off_market")     # set with --mark from the operator's own MLS check; never re-priced, always held
@@ -864,7 +873,8 @@ def prepare(item: dict[str, Any], backend: Any, today: date) -> Prep:
              "photos_attached": len(photos)}
     request = build_request(facts, photos)
     ctx = {"comps": public_comps(comps), "pool_n": len(pool), "pool_arv": pool_arv, "unit_branch": branch, "area_ppsf": area_ppsf, "sqft": sqft, "sqft_source": sqft_src, "drops": drops, "blight": blight, "photos": len(photos), "parcel_id": pid,
-           "year_built": subj.get("year_built"), "url": url}
+           "year_built": subj.get("year_built"), "url": url,
+           "use_code_description": subj.get("use_code_description"), "zip": item.get("zip") or subj.get("zip_code")}
     return Prep(iid, facts=facts, request=request, context=ctx)
 
 
@@ -888,6 +898,20 @@ def finalize(item: dict[str, Any], prep: Prep, vision_obj: Any, today: date) -> 
     summary = (f"{scope} scope (model {v['tier']}), confidence {confidence}; {evidence}; roof {scores['roof']} windows {scores['windows']} siding {scores['siding']} "
                f"boards {scores['board_ups']} interior {scores['interior']} systems {scores['systems']}; {ctx.get('pool_n') or len(ctx['comps'])} comps; sqft {ctx['sqft_source']}. {v['summary']}")
     return price_outcome(item, ctx, rehab, summary, today)
+
+
+def rental_fields(item: dict[str, Any], ctx: dict[str, Any], arv: float, rehab: float, flip_buyer_max: float, branch: str, *, safmr: dict[str, dict[int, int]] | None = None) -> dict[str, Any]:
+    """The three NON-BINDING Track 2 queue fields (rental_buyer_max, rental_notes, exit_track_hint) from engine.rental_yield. Never raises and never reads or changes any flip field:
+    a failure becomes rental_buyer_max None with a note naming the reason (or the exception class)."""
+    try:
+        cfg = ry.load_config()
+        units = item.get("units") or ry.units_from_use_code(ctx.get("use_code_description"))
+        res = ry.rental_yield(zip_code=item.get("zip") or ctx.get("zip"), arv=arv, rehab=rehab, beds=ry.beds_from_item(item), units=units, unit_beds=item.get("unit_beds"),
+                              sev=ry.sev_from_item(item), multi_unit=(branch == "multi"), safmr=safmr, config=cfg)
+        hint = ry.exit_track_hint(flip_buyer_max, res["rental_buyer_max"], cfg)
+        return {"rental_buyer_max": res["rental_buyer_max"], "rental_notes": ry.rental_notes(res), "exit_track_hint": hint}
+    except Exception as exc:                          # noqa: BLE001 - a hint must never break an underwrite
+        return {"rental_buyer_max": None, "rental_notes": f"rental head error: {type(exc).__name__}", "exit_track_hint": None}
 
 
 def price_outcome(item: dict[str, Any], ctx: dict[str, Any], rehab: int, summary: str, today: date) -> Outcome:
@@ -924,6 +948,7 @@ def price_outcome(item: dict[str, Any], ctx: dict[str, Any], rehab: int, summary
         fields["low_tier_caution"] = False
     if url:
         fields["streetview_url"] = url
+    fields.update(rental_fields(item, ctx, arv, rehab, lad["buyer_max"], branch))          # Track 2 hint: additional, never read by the flip ladder above
     if why_not:
         summary = "Not verified: " + "; ".join(why_not) + ". " + summary
     if lad["opening"] is None:

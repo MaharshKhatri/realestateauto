@@ -36,6 +36,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+from engine import telemetry as tm                                  # immutable event ledger (stdlib only; record() never raises)
+
 ROOT = Path(__file__).resolve().parents[1]
 
 # -- settings -----------------------------------------------------------------------------------------------------------------------
@@ -807,6 +809,9 @@ def log_reply(inb: Inbound, rec: dict[str, Any] | None, mid: str, subject: str, 
                       "track": (rec or {}).get("track") or "deal", "auto": bool(auto), **({"scenario": scenario} if scenario else {})})
         raw["sends"] = sends
         na.atomic_write_json(na.LOG_PATH, raw)
+    tm.record("send", event_ts=now, mailbox_id=inb.mailbox, state=(rec or {}).get("state"), channel="email", script_variant=f"reply:{scenario or 'manual'}",
+              thread_key=tm.thread_key(na.normalize_street(street_of(rec, inb))), distress_segment=("buyer" if (rec or {}).get("track") == "partner" else None),
+              detail=("auto" if auto else "operator"), dedupe=f"send:{tm.mid_key(mid)}")
 
 
 def send_reply(inb: Inbound, body: str, *, io: Any, st: dict[str, Any], idx: ThreadIndex, now: datetime, auto: bool = False, dry_run: bool = False,
@@ -851,6 +856,18 @@ def alert_text(item: dict[str, Any]) -> tuple[str, str]:
     return subject, "\n".join(lines)
 
 
+def _telemetry_inbound(inb: Inbound, scenario: str, rec: dict[str, Any] | None, state: str, street: str, now: datetime) -> None:
+    """Ledger rows for one inbound reply the engine read: the reply itself (once per Message-ID, whichever reader saw it first), a seller price floor, an opt-out."""
+    mk = tm.mid_key(inb.message_id) or f"u{inb.mailbox}{inb.uid}"
+    common = {"event_ts": inb.date or now, "thread_key": tm.thread_key(_na().normalize_street(street)), "mailbox_id": inb.mailbox, "state": state or (rec or {}).get("state"),
+              "channel": "email", "distress_segment": ("buyer" if (rec or {}).get("track") == "partner" else None)}
+    tm.record("reply", detail=f"scenario={scenario}", dedupe=f"reply:{mk}", **common)
+    if scenario == "PRICE_FLOOR":
+        tm.record("net_floor", detail="scenario=PRICE_FLOOR", dedupe=f"floor:{mk}", **common)
+    elif scenario == "OPT_OUT":
+        tm.record("opt_out", detail="scenario=OPT_OUT", dedupe=f"optout:{mk}", **common)
+
+
 def queue_for_approval(inb: Inbound, verdict: Verdict, rec: dict[str, Any] | None, *, io: Any, now: datetime, mode: str, state: str | None,
                        account: Any = None, notify: bool = True, body_core: str | None = None, extra: dict[str, Any] | None = None, scenario: str | None = None,
                        kind: str | None = None) -> dict[str, Any]:
@@ -868,6 +885,7 @@ def queue_for_approval(inb: Inbound, verdict: Verdict, rec: dict[str, Any] | Non
              "date": inb.date.isoformat(), "attachments": [a.filename for a in inb.attachments],
              "expires": na.utc_iso(now + timedelta(hours=SHADOW_HOURS)) if mode == "shadow" else None, **({"llm": extra} if extra else {}), **({"kind": kind} if kind else {})}
     item = add_approval(entry)
+    _telemetry_inbound(inb, verdict.scenario, rec, stt, street, now)
     if verdict.scenario == "COURTESY_CLOSE":                     # nothing to answer: kept on file for the record, no draft, no alert
         return update_approval(item["id"], status="info")
     if item.get("alerted") or item.get("status") != "pending":
