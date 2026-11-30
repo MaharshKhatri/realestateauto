@@ -346,7 +346,8 @@ def kpi_digest(drops: Path, now: datetime, *, days: int = 7) -> str:
     for field_, label in (("wave", "wave"), ("state", "state"), ("account", "mailbox"), ("kind", "kind")):
         c = Counter(str(r.get(field_)) for r in recent if r.get(field_) not in (None, ""))
         if c:
-            lines.append(f"sends by {label}: " + ", ".join(f"{k}={v}" for k, v in c.most_common(12)))
+            cover = "" if sum(c.values()) == len(recent) else f" (only {sum(c.values())} of {len(recent)} log rows carry this field: use the ledger for rates)"
+            lines.append(f"sends by {label}{cover}: " + ", ".join(f"{k}={v}" for k, v in c.most_common(12)))
     per_day = Counter(_day_of(r.get("timestamp")) for r in recent)
     if per_day:
         lines.append("sends per day: " + ", ".join(f"{d}={n}" for d, n in sorted(per_day.items())))
