@@ -121,8 +121,11 @@ def _clean(value: Any) -> str | None:
 
 
 def _iso(ts: datetime | str | None) -> str:
-    if isinstance(ts, str) and ts.strip():
-        return ts.strip()[:40]
+    if isinstance(ts, str) and ts.strip():                     # any ISO form ("...Z", "...+00:00", naive = UTC) becomes one form, so string order is time order
+        try:
+            ts = datetime.fromisoformat(ts.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return ts.strip()[:40]
     dt = ts if isinstance(ts, datetime) else datetime.now(timezone.utc)
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)

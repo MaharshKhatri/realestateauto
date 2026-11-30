@@ -271,3 +271,11 @@ def test_the_cli_report_runs(db, capsys):
     assert tm.main(["--report", "--days", "30"]) == 0
     assert "TELEMETRY REPORT" in capsys.readouterr().out
     assert tm.main(["--verify"]) == 0
+
+
+def test_every_timestamp_form_is_stored_in_one_utc_form_so_string_order_is_time_order(db):
+    for i, ts in enumerate(["2026-11-28T10:00:00Z", "2026-11-28T11:00:00+00:00", "2026-11-28T07:30:00-05:00", datetime(2026, 11, 28, 13, 0), "2026-11-28T14:00:00"]):
+        tm.record("send", event_ts=ts, dedupe=f"ts{i}")
+    got = [r["event_ts"] for r in rows(db)]
+    assert got == ["2026-11-28T10:00:00Z", "2026-11-28T11:00:00Z", "2026-11-28T12:30:00Z", "2026-11-28T13:00:00Z", "2026-11-28T14:00:00Z"]
+    assert got == sorted(got)
