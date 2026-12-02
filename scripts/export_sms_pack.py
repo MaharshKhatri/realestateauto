@@ -340,16 +340,21 @@ def sms_text(row: dict[str, Any], state: str, rules: Any) -> str:
     return " ".join(ssg.disclosure_lines(state, rules) + [body])
 
 
-def psa_deposit_note(asks: list[int]) -> str:
-    """What the repo's PSA draft would put as earnest money on these asks (scripts/contract_packet_builder.py), for the mismatch warning."""
+def psa_deposit_note(asks: list[int]) -> tuple[bool, str]:
+    """(matches, note): does the PSA draft (scripts/contract_packet_builder.py) carry what the texts promise, earnest money inside the
+    EMD_LEAD range due within 3 business days? The asks stand in for the agreed prices."""
     try:
         import contract_packet_builder as cpb
         amounts = sorted({int(cpb.earnest_money(a)) for a in asks if a})
-    except Exception:                                   # noqa: BLE001 - the warning still goes out, without the figure
-        amounts = []
-    shown = " / ".join(f"${a:,}" for a in amounts) or "its own amount"
-    return (f"the texts promise {EMD_LEAD.split(' + ')[0]}, but the PSA draft (scripts/contract_packet_builder.py) sets {shown} for "
-            "these asks, due within 3 business days AFTER the inspection period ends: make the agreement match the text before anyone signs")
+        due = str(getattr(cpb, "EARNEST_DUE", ""))
+    except Exception:                                   # noqa: BLE001 - the note still goes out, as a mismatch to check by hand
+        amounts, due = [], ""
+    low, high = (int(x.replace(",", "")) for x in re.findall(r"\$([\d,]+)", EMD_LEAD)[:2])
+    shown = " / ".join(f"${a:,}" for a in amounts) or "an unknown amount"
+    if amounts and all(low <= a <= high for a in amounts) and "within 3 business days" in due:
+        return True, f"the PSA draft matches the texts ({shown} for these asks, due {due}, refundable during the inspection)"
+    return False, (f"the texts promise {EMD_LEAD.split(' + ')[0]}, but the PSA draft (scripts/contract_packet_builder.py) sets {shown}"
+                   f"{', due ' + due if due else ''} for these asks: make the agreement match the text before anyone signs")
 
 
 def git_ignored(path: Path) -> bool | None:
@@ -490,7 +495,7 @@ def main(argv: list[str] | None = None) -> int:
         ready.append(c)
         rank_of_phone[c["digits"]] = len(ready)
 
-    emd_note = psa_deposit_note([money(c["row"].get("AskingPrice")) or 0 for c in ready])
+    emd_ok, emd_note = psa_deposit_note([money(c["row"].get("AskingPrice")) or 0 for c in ready])
     write_pack(now, ready, skipped, rec, args.drops, emd_note)
     EXPORT.parent.mkdir(parents=True, exist_ok=True)
     EXPORT.write_text(json.dumps({
@@ -530,7 +535,7 @@ def main(argv: list[str] | None = None) -> int:
             lines.append(f"  {i + 1}. [{c['state']} {c['priority']}] {c['row'].get('Address')} -> {c['phone']}: {c['text']}")
         else:
             lines.append(f"  {i + 1}. (no more ready texts)")
-    lines.append(f"CHECK: {emd_note}")
+    lines.append(("EMD OK: " if emd_ok else "CHECK: ") + emd_note)
     lines.append(f"Warm list: {matched} of {len(WARM_HASHES) + len(own)} entries match rows in this file (flagged {SKIP_ACTIVE}); {git_note}")
     print("\n".join(lines))
     return 0

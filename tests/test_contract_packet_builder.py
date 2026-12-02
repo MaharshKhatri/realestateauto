@@ -49,10 +49,14 @@ def test_the_packet_has_the_four_files_private_and_unsigned(_out):
 
 def test_the_agreement_draft_carries_the_operators_terms():
     psa = cb.psa_draft(inputs(price=70_000))
-    for needle in ("$70,000, all cash", "$2,500", "10 business days", "AFTER the inspection period ends", "As-is", "statutory transfer tax or conveyance fee", "December 30, 2026", "must be delivered to the Seller **before**"):
+    for needle in ("$70,000, all cash", "**Earnest money.** $500,", "within 3 business days of the Effective Date", "100% refundable", "10 business days from the Effective Date",
+                   "As-is", "statutory transfer tax or conveyance fee", "December 30, 2026", "must be delivered to the Seller **before**"):
         assert needle in psa, needle
     assert "were delivered" not in psa                                                                                           # never claims a delivery that has not happened
-    assert "$5,000" in cb.psa_draft(inputs(price=300_000)) and "$10,000" in cb.psa_draft(inputs(price=700_000))                    # the tiered deposit
+    assert "AFTER the inspection" not in psa and "by the assignee at assignment" not in psa                                      # the old post-inspection / assignee deposit is gone
+    assert [cb.earnest_money(p) for p in (149_999, 150_000, 700_000)] == [500, 1_000, 1_000]                                    # Dec 2026 policy, split at a $150,000 price
+    assert "**Earnest money.** $1,000," in cb.psa_draft(inputs(price=150_000))
+    assert "**Title Company (holds the earnest money and closes):** Example Title LLC" in cb.psa_draft(inputs(title_company="Example Title LLC"))
     assert "move-out timing" in cb.psa_draft(inputs(owner_occupied=True)) and "move-out timing" not in psa
 
 

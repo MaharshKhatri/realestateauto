@@ -64,3 +64,6 @@ data/brain/
 data/ready_to_sign/
 data/telemetry.sqlite*
 data/cleveland/
+state/
+logs/
+data/dec2_verified_ready.json

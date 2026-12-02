@@ -3,7 +3,7 @@
 
 This module NEVER signs, sends or binds anything. It writes DRAFTS for the operator's own review into data/ready_to_sign/<deal id>/ (git-ignored, private):
 
-  psa_draft.md              a one-page as-is purchase agreement draft (10-business-day inspection, delayed / assignee earnest money, seller pays liens and the statutory
+  psa_draft.md              a one-page as-is purchase agreement draft (10-business-day inspection, $500 / $1,000 refundable earnest money to the named title company within 3 business days of the Effective Date, seller pays liens and the statutory
                             transfer tax, closing on or before the cut-off date), clearly marked NOT SIGNED
   disclosure_<ST>.md        the state's statutory attachment: Ohio R.C. 5301.95 and Texas verbatim from config/statutory_disclosures.yaml (hash-checked, 12-pt boldface DRAFT);
                             Indiana's exact sentence + solicitor / purchaser lines from the send gate; Wisconsin's 710.13 notices as the repo has them (marked "verify against the
@@ -34,6 +34,11 @@ sys.path.insert(0, str(ROOT))
 
 CLOSE_BY = date(2026, 12, 30)                         # the operator's year-end closing cut-off; update it when a later date is wanted
 INSPECTION_BUSINESS_DAYS = 10
+# Refundable earnest money, the operator's funded Dec 2026 policy: EARNEST_UNDER below a purchase price of EARNEST_BREAK, EARNEST_FROM at or
+# above it, due to the named title company within EARNEST_DUE_DAYS business days of the Effective Date (the day the last party signs).
+EARNEST_UNDER, EARNEST_FROM, EARNEST_BREAK = 500.0, 1_000.0, 150_000
+EARNEST_DUE_DAYS = 3
+EARNEST_DUE = f"within {EARNEST_DUE_DAYS} business days of the Effective Date"
 FUNDING_PCT = 0.015                                   # transactional funding fee as a share of the funded (first) purchase: the operator's note for the Axelrad Capital product
 SECOND_CLOSING_FLAT = 1_200.0                         # an ASSUMPTION for the second settlement's title / escrow fees
 # Seller-side transfer tax / conveyance fee on a deed, as a share of the price. APPROXIMATE, from general knowledge, NOT verified against a primary source: title confirms.
@@ -82,6 +87,7 @@ class PacketInputs:
     partners: list[dict[str, Any]] = field(default_factory=list)
     buyer_name: str = ""
     mi_counter: str = ""
+    title_company: str = ""                           # holds the earnest money and closes (blank = a fill-in line on the draft)
 
 
 # -- who is buying / the numbers ---------------------------------------------------------------------------------------------------------
@@ -94,11 +100,9 @@ def buyer_label() -> str:
 
 
 def earnest_money(price: float) -> float:
-    try:
-        from engine import contracts
-        return contracts.deposit_for(price)
-    except Exception:                                 # noqa: BLE001
-        return 2500.0 if price < 250_000 else 5000.0 if price <= 600_000 else 10_000.0
+    """The refundable earnest money for an agreed purchase price (the operator's funded Dec 2026 policy, constants above). It replaced the
+    post-inspection engine.contracts.deposit_for amount here; deposit_for stays the New Jersey LOI deposit."""
+    return EARNEST_UNDER if float(price or 0) < EARNEST_BREAK else EARNEST_FROM
 
 
 def transfer_tax(state: str, amount: float) -> tuple[float, str, bool]:
@@ -280,12 +284,14 @@ def psa_draft(inp: PacketInputs) -> str:
 **Seller (record owner, confirm on the county record):** {inp.seller_name or '____________________________'}
 **Buyer:** {buyer}, a private investor acting as a principal, or a purchasing entity or assignee the Buyer names in writing before closing.
 **Property:** {addr}   Parcel / tax ID: ______________
+**Title Company (holds the earnest money and closes):** {inp.title_company or '____________________________'}
+**Effective Date:** the date the last of the Seller and the Buyer signs this agreement.
 
 1. **Price.** {money(inp.price)}, all cash. No financing, appraisal or sale-of-other-property contingency.
-2. **Earnest money.** {money(em)}, delivered to the title or escrow company within 3 business days AFTER the inspection period ends (or by the assignee at assignment), and fully refundable until then.
-3. **Inspection.** {INSPECTION_BUSINESS_DAYS} business days from the date both sides have signed. Buyer, its inspectors, contractors, lenders and assignees may enter. Buyer may cancel for any reason during this period and the earnest money is returned.
+2. **Earnest money.** {money(em)}, delivered to the Title Company {EARNEST_DUE} and held in escrow. It is 100% refundable to the Buyer if the Buyer cancels during the inspection period (section 3), and it is credited toward the price at closing.
+3. **Inspection.** {INSPECTION_BUSINESS_DAYS} business days from the Effective Date. Buyer, its inspectors, contractors, lenders and assignees may enter. Buyer may cancel for any reason during this period by written notice, and the Title Company returns all of the earnest money to the Buyer.
 4. **As-is.** Sold as-is, where-is. No repairs, credits or concessions. The Seller may leave unwanted items.
-5. **Title, liens and taxes.** The Seller delivers marketable title through a title company the Buyer chooses. The Seller pays, from the proceeds at closing, every lien, judgment, mortgage payoff, delinquent tax, water and municipal charge, and **the statutory transfer tax or conveyance fee** the law places on the seller in {inp.state}.
+5. **Title, liens and taxes.** The Seller delivers marketable title through the Title Company named above. The Seller pays, from the proceeds at closing, every lien, judgment, mortgage payoff, delinquent tax, water and municipal charge, and **the statutory transfer tax or conveyance fee** the law places on the seller in {inp.state}.
 6. **Closing.** On or before **{CLOSE_BY:%B %d, %Y}**, or sooner by agreement. {possession}
 7. **Assignment and designation.** The Buyer may assign this agreement or name another purchaser. The state notice(s) in the attached disclosure (disclosure_{inp.state}.md) must be delivered to the Seller **before** this agreement is signed. Seller received them on: ________ (initials ____).
 8. **Whole agreement.** This is the whole agreement and changes must be in writing and signed by both sides.
@@ -325,7 +331,7 @@ def analysis_md(inp: PacketInputs, cmp_: dict[str, Any] | None, buyers: list[str
 
 
 def summary_lines(inp: PacketInputs, cmp_: dict[str, Any] | None, buyers: list[str], folder: Path, disclosure_file: str, warnings: list[str]) -> list[str]:
-    out = [f"PACKET BUILT (drafts only, nothing signed or sent): {folder}", f"  psa_draft.md: as-is, {INSPECTION_BUSINESS_DAYS}-business-day inspection, earnest money {money(earnest_money(inp.price))} after the inspection, "
+    out = [f"PACKET BUILT (drafts only, nothing signed or sent): {folder}", f"  psa_draft.md: as-is, {INSPECTION_BUSINESS_DAYS}-business-day inspection, earnest money {money(earnest_money(inp.price))} to the title company {EARNEST_DUE} (refundable during the inspection), "
            f"seller pays liens and transfer tax, close by {CLOSE_BY:%b %d, %Y}", f"  {disclosure_file}: deliver it to the seller BEFORE the agreement is signed"]
     if cmp_:
         out.append(f"  Net if assigned {money(cmp_['assignment_net'])} vs no-LLC double close {money(cmp_['double_close_net'])} (funding {cmp_['funding_pct']:.1%}; rates unverified): {cmp_['better']} nets more")
