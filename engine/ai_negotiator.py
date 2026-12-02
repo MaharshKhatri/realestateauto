@@ -1218,7 +1218,7 @@ def _telemetry_event(now: datetime, rec: dict[str, Any] | None, inb: an.Inbound,
     """The AI engine's decisions into the immutable ledger: the inbound reply (once per Message-ID), escalations / READY-TO-SIGN / a stop, and a written number."""
     na = _na()
     street = (rec or {}).get("street") or ""
-    base = {"event_ts": now, "thread_key": tm.thread_key(na.normalize_street(street)), "mailbox_id": inb.mailbox, "state": (rec or {}).get("state"), "channel": "email",
+    base = {"event_ts": now, "thread_key": tm.thread_key(na.normalize_street(street), (rec or {}).get("canonical_property_id")), "mailbox_id": inb.mailbox, "state": (rec or {}).get("state"), "channel": "email",
             "distress_segment": ("buyer" if (rec or {}).get("track") == "partner" else None)}
     mk = tm.mid_key(inb.message_id) or f"u{inb.mailbox}{inb.uid}"
     tm.record("reply", detail=f"ai_intent={intent}"[:100], dedupe=f"reply:{mk}", **{**base, "event_ts": inb.date or now})
@@ -1493,7 +1493,7 @@ def _route(c: Ctx, decision: dict[str, Any], v: Validation, facts: dict[str, Any
     if der is not None and getattr(der, "their_number", None):          # the seller / agent stated a number: record it as a ratio, never the amount
         ask = _num(c.item.get("ask"))
         ratio = f"{float(der.their_number) / float(ask):.2f}" if ask else "?"
-        tm.record("net_floor", event_ts=now, thread_key=tm.thread_key(_na().normalize_street((rec or {}).get("street") or "")), mailbox_id=inb.mailbox, state=(rec or {}).get("state"),
+        tm.record("net_floor", event_ts=now, thread_key=tm.thread_key(_na().normalize_street((rec or {}).get("street") or ""), (rec or {}).get("canonical_property_id")), mailbox_id=inb.mailbox, state=(rec or {}).get("state"),
                   channel="email", detail=f"kind={getattr(der, 'their_kind', '')};ratio_to_ask={ratio}", dedupe=f"floor:{tm.mid_key(inb.message_id) or inb.uid}")
     # a reply
     text, numbers = v.rendered, v.numbers
@@ -1531,10 +1531,13 @@ def _commit_numbers(st: dict[str, Any], key: str, numbers: list[int], action: st
 
 def send_due(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[str, Any], idx: an.ThreadIndex, out: dict[str, int]) -> None:
     na = _na()
+    sent_this_pass = 0
     for key, item in list((st.get("ai_pending") or {}).items()):
         due = na.parse_iso(item.get("send_after"))
         if due is None or due > now:
             continue
+        if sent_this_pass and na.woke_recently(st_main, now):          # after a sleep the due replies go one per pass, never all at once
+            break
         inb = an.inbound_from_approval({**item, "their": item.get("text", "")})
         rec = idx.relate(inb)
         if rec is None:
@@ -1592,7 +1595,13 @@ def send_due(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[str, A
         an.save_state(st)
         res = an.send_reply(inb, body, io=io, st=st_main, idx=idx, now=now, auto=True, scenario="AI_" + str(item.get("action") or item.get("intent") or "REPLY"), state=state,
                             price_ok=bool(numbers), phone_ok=bool(item.get("allow_phone")))
+        if res.ambiguous:                                              # it may be gone: keep every claim (turn, numbers), never send it again
+            st["ai_pending"].pop(key, None)
+            log_event(st, now, rec, inb, str(item.get("intent") or ""), "send_unconfirmed", numbers=numbers, note=str(item.get("action") or ""))
+            an.save_state(st)
+            continue
         if res.ok:
+            sent_this_pass += 1
             st["ai_pending"].pop(key, None)
             log_event(st, now, rec, inb, str(item.get("intent") or ""), "sent", numbers=numbers, note=str(item.get("action") or ""))
             out["auto_sent"] = out.get("auto_sent", 0) + 1

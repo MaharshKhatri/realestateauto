@@ -72,14 +72,39 @@ def failures() -> dict[str, Any]:
     return dict(_failures)
 
 
+def _open(p: Path) -> sqlite3.Connection:
+    con = sqlite3.connect(str(p), timeout=30)
+    try:
+        con.row_factory = sqlite3.Row
+        con.execute("PRAGMA journal_mode=WAL")
+        con.executescript(SCHEMA)
+    except sqlite3.DatabaseError:
+        con.close()
+        raise
+    return con
+
+
 def connect(path: Path | None = None) -> sqlite3.Connection:
     p = Path(path) if path else db_path()
     new = not p.exists()
     p.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(str(p), timeout=30)
-    con.row_factory = sqlite3.Row
-    con.execute("PRAGMA journal_mode=WAL")
-    con.executescript(SCHEMA)
+    try:
+        con = _open(p)
+    except sqlite3.OperationalError:                         # busy / permissions: not damage
+        raise
+    except sqlite3.DatabaseError as exc:                     # "file is not a database" / malformed: keep it aside, start a fresh ledger, say so loudly
+        aside = p.with_name(f"{p.name}.corrupt.{datetime.now(timezone.utc):%Y%m%dT%H%M%S%f}")
+        os.replace(p, aside)
+        for tail in ("-wal", "-shm"):
+            Path(str(p) + tail).unlink(missing_ok=True)
+        print(f"telemetry: the ledger was damaged ({type(exc).__name__}); moved to {aside.name} and restarted", file=sys.stderr, flush=True)
+        try:
+            from engine import push_notify
+            push_notify.red("telemetry-ledger", "The event ledger was damaged and has been set aside; a fresh one was started.", episode=aside.name)
+        except Exception:                                    # noqa: BLE001 - the alert never stops the writer
+            pass
+        con = _open(p)
+        new = True
     if new:
         try:
             p.chmod(0o600)
@@ -98,10 +123,69 @@ def connect_ro(path: Path | None = None) -> sqlite3.Connection | None:
     return con
 
 
+# -- canonical property identity (state | county | address | unit) -----------------------------------------------------------------------
+# A street alone names different houses in different counties ("100 Main St" is in most of them). Every send stores its identity on the send record
+# (`canonical_property_id`, plus parcel_id / geoid when the queue knows them), and every later writer reads it from there, so one deal keeps one key.
+_UNIT = re.compile(r"(?i)(?:\s*,)?\s*(?:\b(?:unit|apt|apartment|suite|ste)\.?\s*#?|#)\s*([A-Za-z0-9-]{1,8})\s*$")
+_ZIP5 = re.compile(r"^\s*(\d{5})(?:-\d{4})?\s*$")
+
+
+def split_unit(street: str | None) -> tuple[str, str]:
+    """("12 Oak St Unit 2B") -> ("12 Oak St", "2b")."""
+    text = str(street or "").strip()
+    m = _UNIT.search(text)
+    return (text[:m.start()].strip(" ,"), m.group(1).lower()) if m and m.start() else (text, "")
+
+
+def _word(value: Any) -> str:
+    return " ".join(str(value or "").lower().split())
+
+
+def locality_of(rec: dict[str, Any]) -> dict[str, str]:
+    """The parts of a record that say WHERE the street is: county (FIPS or name), ZIP, city."""
+    county = _word(rec.get("county_fips") or rec.get("county")).removesuffix(" county").strip()
+    m = _ZIP5.match(str(rec.get("zip") or ""))
+    return {"county": county, "zip": m.group(1) if m else "", "city": _word(rec.get("city"))}
+
+
+def canonical_property_id(rec: dict[str, Any] | None, normalize: Any = None) -> str | None:
+    """"state|locality|normalized address|unit", locality = county (FIPS or name), else zip:NNNNN, else city:name. None without a state and a street.
+    `normalize` is the sender's `normalize_street` (passed in: this module imports nothing of the sender's)."""
+    it = rec or {}
+    state = _word(it.get("state"))
+    street, unit = split_unit(it.get("street") or it.get("address"))
+    address = normalize(street) if normalize else _word(street)
+    if not re.fullmatch(r"[a-z]{2}", state) or state == "us" or not address:
+        return None
+    loc = locality_of(it)
+    locality = loc["county"] or (f"zip:{loc['zip']}" if loc["zip"] else "") or (f"city:{loc['city']}" if loc["city"] else "")
+    return f"{state}|{locality}|{address}|{_word(it.get('unit')) or unit}"
+
+
+def different_property(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """True only when two records that share a street are PROVABLY two different houses: another state, another ZIP, another county, another city or another
+    unit, comparing only what both of them state. "Can't tell" is False, so a duplicate guard stays on the careful side."""
+    sa, sb = _word(a.get("state")), _word(b.get("state"))
+    if len(sa) == 2 and len(sb) == 2 and "us" not in (sa, sb) and sa != sb:
+        return True
+    ua = _word(a.get("unit")) or split_unit(a.get("street"))[1]
+    ub = _word(b.get("unit")) or split_unit(b.get("street"))[1]
+    if ua and ub and ua != ub:
+        return True
+    la, lb = locality_of(a), locality_of(b)
+    for part in ("zip", "county", "city"):                   # the most precise part BOTH state decides
+        if la[part] and lb[part]:
+            return la[part] != lb[part]
+    return False
+
+
 # -- helpers for callers ---------------------------------------------------------------------------------------------------------------
-def thread_key(normalized_street: str | None) -> str | None:
-    """A stable, non-reversible handle for a house's thread: the same street always gives the same key, in every writer."""
-    text = " ".join(str(normalized_street or "").lower().split())
+def thread_key(normalized_street: str | None, canonical: str | None = None) -> str | None:
+    """A stable, non-reversible handle for a house's thread. With a canonical property id (state|county|address|unit) the key names that house only; without
+    one (records written before 2026-12-02) it is the street-only key those events already carry, so their sends and replies still join."""
+    if canonical:
+        return "c:" + hashlib.sha1(_word(canonical).encode("utf-8")).hexdigest()[:12]
+    text = _word(normalized_street)
     return ("t:" + hashlib.sha1(text.encode("utf-8")).hexdigest()[:12]) if text else None
 
 
@@ -158,7 +242,8 @@ def exit_of(item: dict[str, Any] | None) -> str | None:
 def fields_from_item(item: dict[str, Any] | None, *, normalized_street: str | None = None) -> dict[str, Any]:
     """deal_id / thread_key / state / county / segment / variant / exit track of a queue item or send record, in one dict for `record(**...)`."""
     it = item or {}
-    return {"deal_id": it.get("id") or it.get("item"), "thread_key": thread_key(normalized_street if normalized_street is not None else it.get("street_key") or it.get("street")),
+    return {"deal_id": it.get("id") or it.get("item"),
+            "thread_key": thread_key(normalized_street if normalized_street is not None else it.get("street_key") or it.get("street"), it.get("canonical_property_id")),
             "state": it.get("state"), "county": it.get("county"), "distress_segment": segment_of(it), "script_variant": variant_of(it), "exit_track": exit_of(it)}
 
 
@@ -303,6 +388,24 @@ def compact_summary(days: int = 7, path: Path | None = None, max_chars: int = 45
     return out
 
 
+# -- the one-screen mailbox table (used by the sender's --status and the Mac watchdog's --status) ------------------------------------------
+TABLE_COLUMNS = (("mailbox", "mailbox"), ("last_auth_read_ok", "last_auth_read_ok"), ("last_smtp_accept", "last_smtp_accept"), ("bounce7", "7d_hard_bounce_%"),
+                 ("sent_cap", "sent/cap"), ("eligible", "eligible"), ("held", "held"), ("ambiguous", "ambiguous"), ("writer_host", "writer_host"), ("health", "health"))
+
+
+def render_mailbox_table(rows: list[dict[str, Any]]) -> str:
+    """One aligned line per mailbox. A value that is unknown prints as "-"."""
+    def cell(row: dict[str, Any], key: str) -> str:
+        value = row.get(key)
+        return "-" if value is None or value == "" else str(value)
+
+    widths = [max([len(title)] + [len(cell(r, key)) for r in rows]) for key, title in TABLE_COLUMNS]
+    lines = [" | ".join(title.ljust(w) for (_k, title), w in zip(TABLE_COLUMNS, widths)),
+             "-+-".join("-" * w for w in widths)]
+    lines += [" | ".join(cell(r, key).ljust(w) for (key, _t), w in zip(TABLE_COLUMNS, widths)) for r in rows]
+    return "\n".join(line.rstrip() for line in lines)
+
+
 # -- backfill: only what the existing state files can honestly say -----------------------------------------------------------------------
 def _load(path: Path) -> Any:
     try:
@@ -336,13 +439,15 @@ def backfill(drops: Path | None = None, *, dry_run: bool = False, path: Path | N
             continue
         it = items.get(str(rec.get("item") or "")) or rec
         base = fields_from_item({**it, "state": rec.get("state") or it.get("state"), "id": rec.get("item") or it.get("id"), "kind": rec.get("kind") or it.get("kind"),
-                                 "track": rec.get("track") or it.get("track")}, normalized_street=norm(rec.get("street") or it.get("street")))
+                                 "track": rec.get("track") or it.get("track"), "canonical_property_id": rec.get("canonical_property_id")},
+                                normalized_street=norm(rec.get("street") or it.get("street")))
         put("send", event_ts=rec.get("timestamp"), mailbox_id=rec.get("account") or "primary", channel="email", dedupe=f"send:{mid_key(rec.get('message_id')) or rec.get('item')}", **base)
     for ev in state.get("bounce_events") or []:
         match = next((r for r in reversed(state.get("sends") or []) if str(r.get("to") or "").lower() == str(ev.get("email") or "").lower()), {})
         it = items.get(str(match.get("item") or "")) or match
         put("bounce", event_ts=ev.get("ts"), mailbox_id=ev.get("account") or match.get("account"), state=match.get("state") or it.get("state"), channel="email",
-            thread_key=thread_key(norm(match.get("street") or it.get("street"))), deal_id=match.get("item"), smtp_code=ev.get("code"), detail=f"kind={ev.get('kind')}",
+            thread_key=thread_key(norm(match.get("street") or it.get("street")), match.get("canonical_property_id")), deal_id=match.get("item"), smtp_code=ev.get("code"),
+            detail=f"kind={ev.get('kind')}",
             script_variant=variant_of({**it, "kind": match.get("kind")}), distress_segment=segment_of(it), exit_track=exit_of(it),
             dedupe=f"bounce:{hashlib.sha1(str(ev.get('email')).encode()).hexdigest()[:12]}:{ev.get('kind')}")
     log_raw = _load(drops / "chat3_send_log.json") or {}

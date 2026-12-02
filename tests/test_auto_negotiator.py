@@ -6,6 +6,7 @@ from __future__ import annotations
 import importlib
 import json
 import random
+import smtplib
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -52,6 +53,7 @@ class FakeIO:
         self.accounts = {i: na.Account(i, u, "pw", i == "primary") for i, u in ACCTS}
         self.mail = mail or {}
         self.sent, self.drafts, self.selfmail, self.sent_msgs, self.fail_send = [], [], [], {}, False
+        self.fail_exc = smtplib.SMTPDataError(554, b"5.0.0 rejected")                # a definitive refusal; tests of doubt set OSError / TimeoutError
 
     def account(self, mb):
         return self.accounts[mb]
@@ -74,7 +76,7 @@ class FakeIO:
 
     def send(self, msg, mailbox):
         if self.fail_send:
-            raise OSError("boom")
+            raise self.fail_exc
         self.sent.append((mailbox, msg))
 
     def append_draft(self, mailbox, msg):
@@ -505,10 +507,11 @@ def test_iron_gate_replies_get_a_scenario_template_an_entry_a_draft_and_one_aler
     mail = []
     for i, text in enumerate(cases.values()):                         # one conversation each: a second message on the SAME conversation would supersede the first draft
         n = i + 1
-        seed(hub, to=f"agent{n}@brokerage.example.com", street=f"{n} Case Ave", mid=f"<case{n}@x>")
-        mail.append(inb(hub, text, uid=n, sender=f"agent{n}@brokerage.example.com", subject=f"Re: {n} Case Ave", in_reply_to=f"<case{n}@x>"))
-    seed(hub, to="agent20@brokerage.example.com", street="20 Case Ave", mid="<case20@x>")
-    mail.append(inb(hub, "See attached.", uid=20, sender="agent20@brokerage.example.com", subject="Re: 20 Case Ave", in_reply_to="<case20@x>",
+        who = f"agent{n}@firm{n}.example.com"                          # a different firm each: an opt-out blocks its whole company domain
+        seed(hub, to=who, street=f"{n} Case Ave", mid=f"<case{n}@x>")
+        mail.append(inb(hub, text, uid=n, sender=who, subject=f"Re: {n} Case Ave", in_reply_to=f"<case{n}@x>"))
+    seed(hub, to="agent20@firm20.example.com", street="20 Case Ave", mid="<case20@x>")
+    mail.append(inb(hub, "See attached.", uid=20, sender="agent20@firm20.example.com", subject="Re: 20 Case Ave", in_reply_to="<case20@x>",
                     attachments=[hub.an.Attachment("terms.pdf", "application/pdf", 50_000)]))
     io = FakeIO(hub, {("pool3", "inbox"): mail})
     out = engine(hub, io)
@@ -924,4 +927,4 @@ def test_zero_model_calls_and_the_hub_never_uses_a_paid_api(hub):
 
 def test_commit_sent_takes_the_log_lock(hub):
     import inspect
-    assert 'with file_lock("log")' in inspect.getsource(hub.na.commit_sent)
+    assert 'with file_lock("log")' in inspect.getsource(hub.na._append_log) and "_append_log(" in inspect.getsource(hub.na.commit_sent)

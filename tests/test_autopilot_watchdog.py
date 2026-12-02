@@ -141,7 +141,7 @@ def test_heal_runs_launchctl_at_most_every_30_minutes():
         ran.append(cmd)
         return ok
     r1 = wd.run_check(NOW, bad, st, do_heal=True, send=lambda s, b: None, run=run)
-    assert r1["healed"] == "bootstrap: ok" and ran[0][:2] == ["launchctl", "bootstrap"] and ran[0][-1].endswith("com.khatri.wholesale.national.plist")
+    assert r1["healed"] == "bootstrap: ok" and ran[0][:2] == ["launchctl", "bootstrap"] and ran[0][-1].endswith("com.maharsh.wholesale.plist")
     wd.run_check(NOW + timedelta(minutes=10), bad, st, do_heal=True, send=lambda s, b: None, run=run)
     assert len(ran) == 1                                                                          # a crash loop never turns into a launchctl loop
     wd.run_check(NOW + timedelta(minutes=31), bad, st, do_heal=True, send=lambda s, b: None, run=run)
@@ -212,7 +212,9 @@ def test_the_watchdog_plist_runs_ten_minute_checks_and_the_installer_writes_it_d
 def test_the_watchdog_imports_nothing_from_the_sender():
     src = (ROOT / "scripts" / "autopilot_watchdog.py").read_text()
     code = [ln for ln in src.splitlines() if ln.startswith(("import ", "from ")) or ln.strip().startswith(("from core", "from engine", "import national"))]
-    assert not any("national_autopilot" in ln or "from engine" in ln for ln in code)
+    assert not any("national_autopilot" in ln for ln in code)
+    engine_imports = {name.strip() for ln in code if "from engine" in ln for name in ln.split("import", 1)[1].split("#")[0].split(" as ")[0].split(",")}
+    assert engine_imports <= {"push_notify", "telemetry"}, engine_imports          # leaf modules only (stdlib + core): a sender bug can't take the watchdog down
 
 
 def test_the_network_probe_is_a_real_tls_handshake_to_gmail_not_just_dns(monkeypatch):

@@ -3,12 +3,15 @@
 
 Why it exists: the sender's own watchdog lives INSIDE the daemon, so it cannot warn when the daemon is not running (Nov 24-25: nothing
 sent for ~20 hours and nothing said so). This is a separate launchd job (every 10 minutes) that imports NOTHING from the sender: it only
-reads launchd, the sender's state file (last poll attempt), the battery, the disk and a TLS handshake to Gmail's mail port, and e-mails the operator's own inbox.
+reads launchd, the sender's state file (last poll attempt, each mailbox's authenticated-read checkpoint), the battery, the disk and a TLS handshake
+to Gmail's mail port. It matches deploy/cloud_watchdog.py: `mailbox-auth` after 2 failed reads in a row, `mailbox-stale` after 25 minutes without a
+successful authenticated read. A RED problem (sender down / hung, a mailbox, two owners) is pushed to the phone (engine/push_notify.py), a dead or hung
+sender also pings HEALTHCHECKS_PING_URL/fail, and every problem is e-mailed to the operator's own inbox.
 
-Intent: `~/Library/LaunchAgents/com.khatri.wholesale.national.plist` present = the operator wants the sender ON; only the
-`.plist.disabled` name = deliberately OFF, and this script then stays silent and heals nothing (so a planned pause is never "fixed").
+Intent: `~/Library/LaunchAgents/com.maharsh.wholesale.plist` present (deploy/install_mac_runner.sh installs it) = the operator wants the sender ON; only
+the `.plist.disabled` name = deliberately OFF, and this script then stays silent and heals nothing (so a planned pause is never "fixed").
 
-    python scripts/autopilot_watchdog.py --status          # what it sees, no mail, no repair
+    python scripts/autopilot_watchdog.py --status [--json]  # the per-mailbox health table and what it sees; no mail, no repair
     python scripts/autopilot_watchdog.py --check [--dry-run] [--heal]   # one run (what launchd does)
     python scripts/autopilot_watchdog.py --install                      # write the watchdog's plist as .plist.disabled (nothing loads)
     python scripts/autopilot_watchdog.py --enable  [--dry-run]          # rename both plists, bootstrap sender + watchdog  (Friday)
@@ -39,17 +42,23 @@ from zoneinfo import ZoneInfo
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-SENDER_LABEL = "com.khatri.wholesale.national"
+SENDER_LABEL = "com.maharsh.wholesale"
 WATCHDOG_LABEL = "com.khatri.wholesale.watchdog"
 AGENTS = Path.home() / "Library" / "LaunchAgents"
 SENDER_STATE = ROOT / "data" / "overnight_drops" / "national_send_state.json"
+WRITER_LOCK = ROOT / "state" / "writer.lock"
+CLOUD_MARK = ROOT / "data" / "CLOUD_ACTIVE"
 STATE_PATH = ROOT / "data" / "watchdog_state.json"
 LOG_DIR = ROOT / "logs"
 ET = ZoneInfo("America/New_York")
 
-POLL_HOURS = (8, 21)            # the sender polls (and stamps last_poll) inside this window only
-POLL_STALE_MINUTES = 25         # polls are due every 5 minutes: this many minutes with no attempt = hung
+POLL_HOURS = (8, 21)            # an older sender polled inside this window only; the 24/7 runner (state runner.mode "continuous") polls around the clock
+POLL_STALE_MINUTES = 25         # polls are due every 5 minutes (15 at night): this many minutes with no attempt, or no successful read, = stale
+MAILBOX_FAILS_BEFORE_ALERT = 2  # consecutive failed authenticated reads of ONE mailbox (as deploy/cloud_watchdog.py)
+RED_KEYS = ("daemon-not-loaded", "daemon-not-running", "daemon-hung", "double-owner", "mailbox-auth", "mailbox-stale")
+DAEMON_KEYS = ("daemon-not-loaded", "daemon-not-running", "daemon-hung", "double-owner")       # these also ping the health check /fail
 ASLEEP_GAP_MINUTES = 45         # this watchdog runs every 10 minutes: a longer gap = the Mac was asleep / off
+RESUME_GRACE_MINUTES = 15       # ... and after any gap this long, stale checks wait one run (the sender needs a moment to read again)
 MIN_DISK_GB = 3.0
 LOW_BATTERY_PCT = 35
 REPEAT_HOURS = 3                # the same problem is mailed at most this often
@@ -81,6 +90,9 @@ class Probes:
     power: Power = field(default_factory=Power)
     disk_gb: float = 100.0
     dns_ok: bool = True
+    mailbox_reads: list[dict[str, Any]] = field(default_factory=list)      # per mailbox {id, fails, last_ok, error}: the AUTHENTICATED-read checkpoint
+    continuous: bool = False        # the 24/7 runner: it reads at night too
+    cloud_active: bool = False      # data/CLOUD_ACTIVE: the VM owns the queue
 
 
 @dataclass
@@ -145,6 +157,25 @@ def probe_last_poll(path: Path = SENDER_STATE) -> datetime | None:
         return None
 
 
+def _sender_state(path: Path) -> dict[str, Any]:
+    try:
+        raw = json.loads(path.read_text())
+        return raw if isinstance(raw, dict) else {}
+    except Exception:                                           # noqa: BLE001 - unreadable: the hung-sender check still covers a dead sender
+        return {}
+
+
+def probe_mailbox_reads(path: Path = SENDER_STATE) -> list[dict[str, Any]]:
+    """Each mailbox's consecutive failed authenticated reads and last successful one (national_autopilot.tick_poll writes them only after a real read)."""
+    accounts = _sender_state(path).get("accounts") or {}
+    return [{"id": k, "fails": int((v or {}).get("poll_fail") or 0), "last_ok": (v or {}).get("last_auth_read_ok"), "error": (v or {}).get("last_auth_error")}
+            for k, v in sorted(accounts.items()) if isinstance(v, dict) and ("poll_fail" in v or "last_auth_read_ok" in v)]
+
+
+def probe_continuous(path: Path = SENDER_STATE) -> bool:
+    return (_sender_state(path).get("runner") or {}).get("mode") == "continuous"
+
+
 def probe_dns(host: str = "imap.gmail.com", port: int = 993) -> bool:
     """Can the sender really reach Gmail's mail server? DNS alone is not enough (2026-11-26: DNS fine, HTTPS fine, but every Gmail mail port
     accepted the connection and dropped it at the TLS handshake, so nothing could be read or sent). A TCP connect + TLS handshake, no login."""
@@ -159,7 +190,8 @@ def probe_dns(host: str = "imap.gmail.com", port: int = 993) -> bool:
 
 def collect() -> Probes:
     return Probes(daemon=probe_daemon(), last_poll=probe_last_poll(), power=probe_power(),
-                  disk_gb=shutil.disk_usage(Path.home()).free / 1e9, dns_ok=probe_dns())
+                  disk_gb=shutil.disk_usage(Path.home()).free / 1e9, dns_ok=probe_dns(), mailbox_reads=probe_mailbox_reads(),
+                  continuous=probe_continuous(), cloud_active=CLOUD_MARK.exists())
 
 
 # -- the decision (pure) ------------------------------------------------------------------------------------------------------------------------
@@ -173,19 +205,34 @@ def decide(p: Probes, now: datetime, st: dict[str, Any]) -> list[Problem]:
     out: list[Problem] = []
     st["dns_fail"] = 0 if p.dns_ok else int(st.get("dns_fail") or 0) + 1
     last_run = _iso(st.get("last_run"))
-    if last_run and now - last_run > timedelta(minutes=ASLEEP_GAP_MINUTES) and p.daemon.intent:
+    asleep = bool(last_run and now - last_run > timedelta(minutes=ASLEEP_GAP_MINUTES))
+    if asleep and p.daemon.intent:
         gap = (now - last_run).total_seconds() / 3600
         out.append(Problem("mac-was-asleep", f"this Mac was asleep or off for {gap:.1f} hours (no watchdog run since "
                            f"{last_run.astimezone(ET):%a %I:%M %p} ET); nothing was sent or read meanwhile"))
     if not p.daemon.intent:
         return out
+    if p.cloud_active and p.daemon.loaded:
+        out.append(Problem("double-owner", "data/CLOUD_ACTIVE exists but the Mac sender is loaded: the VM and the Mac must never both own the queue "
+                                           "(`scripts/autopilot_watchdog.py --disable`, or finish the move with deploy/install_mac_runner.sh install --adopt-local-state)"))
+    polling_now = p.continuous or in_poll_window(now)
+    # right after a sleep the sender has not had time to read yet: that run's stale checks are skipped, the next one (10 minutes on) judges
+    judge_stale = polling_now and not (last_run and now - last_run > timedelta(minutes=RESUME_GRACE_MINUTES))
     if not p.daemon.loaded:
         out.append(Problem("daemon-not-loaded", "the sender is not loaded in launchd (the plist is in place but nothing runs it)", "bootstrap"))
     elif not p.daemon.running:
         out.append(Problem("daemon-not-running", "the sender is loaded but has no process", "kickstart"))
-    elif in_poll_window(now) and (p.last_poll is None or now - p.last_poll > timedelta(minutes=POLL_STALE_MINUTES)):
+    elif judge_stale and (p.last_poll is None or now - p.last_poll > timedelta(minutes=POLL_STALE_MINUTES)):
         age = "never" if p.last_poll is None else f"{(now - p.last_poll).total_seconds() / 60:.0f} min ago"
-        out.append(Problem("daemon-hung", f"the sender is running (pid {p.daemon.pid}) but its last poll attempt was {age}; it is hung or asleep"))
+        out.append(Problem("daemon-hung", f"the sender is running (pid {p.daemon.pid}) but its last poll attempt was {age}; it is hung or asleep", "kickstart" if p.continuous else None))
+    for mb in p.mailbox_reads:                                  # a mailbox that can no longer authenticate is unhealthy even while the sender "polls" on schedule
+        last = _iso(mb.get("last_ok"))
+        if int(mb.get("fails") or 0) >= MAILBOX_FAILS_BEFORE_ALERT:
+            seen = "never" if last is None else f"{int((now - last).total_seconds() // 60)} min ago"
+            out.append(Problem(f"mailbox-auth:{mb['id']}", f"mailbox {mb['id']} failed its authenticated read {mb['fails']} polls in a row ({mb.get('error') or 'error'}); "
+                                                           f"last good read {seen}: replies there are not being seen (check its app password / 2-step sign-in)"))
+        elif judge_stale and last is not None and now - last > timedelta(minutes=POLL_STALE_MINUTES):
+            out.append(Problem(f"mailbox-stale:{mb['id']}", f"mailbox {mb['id']} has had no successful authenticated read for {int((now - last).total_seconds() // 60)} min"))
     if st["dns_fail"] >= DNS_FAILS_BEFORE_ALERT:
         out.append(Problem("network-down", f"the sender cannot open a TLS connection to Gmail's mail server (imap.gmail.com:993) for {st['dns_fail']} checks in a row (~{st['dns_fail'] * 10} min): "
                                                 "nothing can be read or sent (a network, firewall or VPN issue; web pages may still load)"))
@@ -303,10 +350,53 @@ def log(text: str) -> None:
         fh.write(f"{datetime.now(ET):%Y-%m-%d %H:%M:%S} ET  {text}\n")
 
 
+def is_red(key: str) -> bool:
+    return key.split(":")[0] in RED_KEYS
+
+
+def push_red(key: str, text: str, episode: str) -> bool:
+    from engine import push_notify                               # a leaf module (stdlib + core): the watchdog still imports nothing of the sender's
+    return push_notify.red(key, text, episode=episode)
+
+
+def ping_fail(body: str) -> bool:
+    from engine import push_notify
+    return push_notify.ping_healthcheck("fail", body)
+
+
+def alert_red(problems: list[Problem], now: datetime, st: dict[str, Any], *, push: Callable[[str, str, str], bool],
+              ping: Callable[[str], bool]) -> dict[str, Any]:
+    """One push per RED problem per episode (from when it first appears until it clears), and a /fail ping while the sender itself is down."""
+    episodes = st.setdefault("episodes", {})
+    keys = {p.key for p in problems if is_red(p.key)}
+    for gone in [k for k in episodes if k not in keys]:
+        episodes.pop(gone)
+    pushed = []
+    for pr in problems:
+        if pr.key in keys:
+            episode = episodes.setdefault(pr.key, iso(now))
+            try:
+                if push(pr.key, pr.text, episode):
+                    pushed.append(pr.key)
+            except Exception:                                   # noqa: BLE001 - the e-mail alert still goes
+                pass
+    dead = [p.key for p in problems if p.key.split(":")[0] in DAEMON_KEYS]
+    failed = False
+    if dead:
+        try:
+            failed = bool(ping("watchdog: " + ", ".join(dead)))
+        except Exception:                                       # noqa: BLE001
+            pass
+    return {"pushed": pushed, "pinged_fail": failed}
+
+
 def run_check(now: datetime, probes: Probes, st: dict[str, Any], *, dry_run: bool = False, do_heal: bool = False,
-              send: Callable[[str, str], None] = send_self, run: Callable[[list[str]], subprocess.CompletedProcess] = sh) -> dict[str, Any]:
+              send: Callable[[str, str], None] = send_self, run: Callable[[list[str]], subprocess.CompletedProcess] = sh,
+              push: Callable[[str, str, str], bool] = push_red, ping: Callable[[str], bool] = ping_fail) -> dict[str, Any]:
     problems = decide(probes, now, st)
-    report: dict[str, Any] = {"problems": [p.key for p in problems], "mails": [], "healed": None, "mail_error": None}
+    report: dict[str, Any] = {"problems": [p.key for p in problems], "mails": [], "healed": None, "mail_error": None, "pushed": [], "pinged_fail": False}
+    if not dry_run:
+        report.update(alert_red(problems, now, st, push=push, ping=ping))
     if do_heal and not dry_run and heal_due(st, now):
         fixable = next((p for p in problems if p.heal), None)
         if fixable:
@@ -408,10 +498,54 @@ def status_text(now: datetime, probes: Probes, st: dict[str, Any]) -> dict[str, 
             "problems": [f"{p.key}: {p.text}" for p in problems] or "none"}
 
 
+def table_rows(now: datetime, path: Path = SENDER_STATE, lock: Path = WRITER_LOCK) -> tuple[list[dict[str, Any]], str | None]:
+    """The sender's last health table (it writes a snapshot every 15 minutes), with the read / send checkpoints and the lock holder read fresh. Returns
+    (rows, snapshot time). The watchdog computes no caps or queues of its own: that is the sender's code."""
+    state = _sender_state(path)
+    snapshot = state.get("status_snapshot") or {}
+    accounts = state.get("accounts") or {}
+    try:
+        holder = json.loads(lock.read_text())
+        host = str(holder.get("host") or "none").split(".")[0]
+    except Exception:                                           # noqa: BLE001
+        host = "none"
+    rows = [dict(r) for r in snapshot.get("rows") or []] or [{"mailbox": k, "id": k} for k in sorted(accounts)]
+    for row in rows:
+        a = accounts.get(row.get("id")) or {}
+        for key, source in (("last_auth_read_ok", "last_auth_read_ok"), ("last_smtp_accept", "last_smtp_accept")):
+            dt = _iso(a.get(source))
+            row[key] = f"{dt.astimezone(ET):%a %H:%M}" if dt else row.get(key)
+        row["writer_host"] = host
+        fails, last = int(a.get("poll_fail") or 0), _iso(a.get("last_auth_read_ok"))
+        if fails >= MAILBOX_FAILS_BEFORE_ALERT:
+            row["health"] = f"RED: {fails} failed reads"
+        elif last is not None and now - last > timedelta(minutes=POLL_STALE_MINUTES):
+            row["health"] = f"RED: stale {int((now - last).total_seconds() // 60)} min"
+        elif not row.get("health"):
+            row["health"] = "ok"
+    return rows, snapshot.get("at")
+
+
+def render_status(now: datetime, probes: Probes, st: dict[str, Any]) -> str:
+    from engine import telemetry as tm                          # the shared table layout (stdlib only)
+    info = status_text(now, probes, st)
+    rows, at = table_rows(now)
+    snap = _iso(at)
+    lines = [f"MAC WATCHDOG  {info['now_et']} ET  intent {info['intent']}  sender {info['launchd']}",
+             tm.render_mailbox_table(rows) if rows else "(no mailbox state yet: the sender has not run here)",
+             f"table as of {snap.astimezone(ET):%a %H:%M} ET" if snap else "no snapshot yet", "",
+             f"last poll attempt {info['last_poll_attempt']}; battery {info['battery']}; disk {info['disk_free_gb']} GB; Gmail {info['gmail_mail_port']}",
+             "problems: " + ("none" if info["problems"] == "none" else "")]
+    if info["problems"] != "none":
+        lines += [f"  - {p}" for p in info["problems"]]
+    return "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--check", action="store_true", help="one run: probe, decide, e-mail the operator, optionally repair")
-    ap.add_argument("--status", action="store_true", help="print what the watchdog sees; sends nothing, repairs nothing, writes nothing")
+    ap.add_argument("--status", action="store_true", help="the per-mailbox table and what the watchdog sees; sends nothing, repairs nothing, writes nothing")
+    ap.add_argument("--json", action="store_true", help="with --status: machine-readable")
     ap.add_argument("--install", action="store_true", help="write the watchdog's plist as .plist.disabled (launchd ignores it); loads nothing")
     ap.add_argument("--enable", action="store_true", help="rename both .disabled plists and bootstrap the sender + this watchdog")
     ap.add_argument("--disable", action="store_true", help="bootout both and rename them to .disabled")
@@ -429,7 +563,7 @@ def main(argv: list[str] | None = None) -> int:
     probes = collect()
     st = load_state()
     if args.status or not args.check:
-        print(json.dumps(status_text(now, probes, st), indent=1))
+        print(json.dumps({**status_text(now, probes, st), "table": table_rows(now)[0]}, indent=1) if args.json else render_status(now, probes, st))
         return 0
     report = run_check(now, probes, st, dry_run=args.dry_run, do_heal=args.heal)
     if not args.dry_run:

@@ -79,9 +79,12 @@ def na(tmp_path, monkeypatch):
     mod.RETRY_WAITS = ()                                         # no real sleeping between retries in tests
     mod.SENT_CACHE_SECONDS = 0                                   # no Sent-index cache in tests
     mod.AUTO_NEG_ENABLED = False                                 # the reply engine's daemon hook has its own test; the shared fixtures never start a process
+    mod.HOOKS_ENABLED = False                                    # optional runner hooks have their own tests; never a subprocess from the shared fixtures
+    mod.CAFFEINE_ENABLED = False                                 # never a real caffeinate from a test
     mod.REAL_COLD_HOURS = dict(mod.COLD_HOURS)                   # the real Mon-Fri 8:30-5:30 / Sat 8:30-11:30 / no-Sunday hours: the cold-hours tests switch them back on
     mod.COLD_HOURS = {d: ((8, 30), (18, 30)) for d in range(7)}  # the shared scheduling fixtures keep the old every-day 8:30-6:30 window (they run on a Saturday and a Sunday)
     mod.sent_mail = []                                           # what the fake SMTP "sent"
+    mod.REAL_SEND_SMTP = mod.send_smtp                            # the SMTP tests drive the real function against a fake smtplib
     mod.imap_connect = lambda account=None: (_ for _ in ()).throw(OSError("no real IMAP in tests"))     # tests never log in to Gmail (a test that needs IMAP patches this)
     monkeypatch.setattr(mod, "send_smtp", lambda msg: mod.sent_mail.append(msg))
     monkeypatch.setattr(mod, "read_sent_index", lambda days=45, now=None, account=None: mod.SentIndex())
@@ -419,7 +422,7 @@ def test_a_recipients_own_5_7_1_filter_is_not_a_google_pause(na):
     assert kind == "hard" and code == ""                                                       # a bad address for us, no account pause
     assert na.classify_bounce("550 5.7.1 Our system has detected that this message is likely unsolicited. support.google.com/mail")[0] == "block"
     assert na.classify_bounce("Delivery incomplete: Gmail will retry", "Delivery Status Notification (Delay)")[0] == "delay"
-    assert na.classify_bounce("452 4.2.2 the recipient's mailbox is full")[0] == "soft"
+    assert na.classify_bounce("452 4.2.2 the recipient's mailbox is full")[0] == "full"          # a 7-day backoff, never a bounce count
 
 
 def test_more_than_four_percent_hard_bounces_over_twenty_sends_pauses_until_resume(na):
@@ -481,10 +484,16 @@ def test_a_crash_after_smtp_is_settled_against_gmail_sent(na, monkeypatch):
                     "message_id": "<m2@example.com>", "status": "sending"}]
     na.save_state(st)
     monkeypatch.setattr(na, "sent_has_message_id", lambda mid: mid == "<m1@example.com>")
-    assert na.resolve_pending(na.load_state(), SAT) == 2
+    assert na.resolve_pending(na.load_state(), SAT) == 1                       # found in Sent; the other stays in doubt
     st = na.load_state()
-    assert [(r["to"], r["status"]) for r in st["sends"]] == [("a@agentnine.example.com", "sent")]
+    assert [(r["to"], r["status"]) for r in st["sends"]] == [("a@agentnine.example.com", "sent"), ("b@agentnine.example.com", "ambiguous")]
     assert [s["message_id"] for s in json.loads(na.LOG_PATH.read_text())["sends"]] == ["<m1@example.com>"]
+    later = SAT
+    for _ in range(6):                                                         # repeated, spaced "not there" looks over more than two hours
+        later += timedelta(hours=1)
+        na.reconcile_outbox(later)
+    assert [(r["to"], r["status"]) for r in na.load_state()["sends"]] == [("a@agentnine.example.com", "sent")]
+    assert {i["rfc_message_id"]: i["status"] for i in na.outbox_load()["intents"]} == {"<m1@example.com>": "CONFIRMED_SENT", "<m2@example.com>": "CONFIRMED_FAILED"}
 
 
 def test_a_dropped_line_after_gmail_took_the_message_counts_as_sent(na, monkeypatch):
@@ -683,13 +692,21 @@ def test_a_google_block_in_a_bounce_pauses_cold_mail(na, inbox):
     assert na.pause_active(st, SAT)["why"] == "Google block 5.7.28"
 
 
-def test_the_poller_runs_only_between_8_am_and_9_pm_every_three_minutes(na):
+def test_the_poller_runs_around_the_clock_every_five_minutes_by_day_and_fifteen_at_night(na):
     st = na.load_state()
-    et = lambda h, m=0: datetime(2026, 11, 21, h, m, tzinfo=ET)
-    assert not na.poll_due(st, et(7, 59)) and na.poll_due(st, et(8, 0)) and na.poll_due(st, et(20, 59)) and not na.poll_due(st, et(21, 0))
+    et = lambda h, m=0, day=21: datetime(2026, 11, day, h, m, tzinfo=ET)       # the 21st is a Saturday, the 22nd a Sunday
+    assert na.poll_due(st, et(3, 0)) and na.poll_due(st, et(22, 0))            # nothing polled yet: due at any hour
+    assert na.POLL_EVERY == timedelta(minutes=5) and na.POLL_EVERY_OFF == timedelta(minutes=15)
     st["poll"]["last_poll"] = na.utc_iso(et(10, 0))
-    assert na.POLL_EVERY == timedelta(minutes=3)                                                       # a reply is read within about 3 minutes
-    assert not na.poll_due(st, et(10, 2)) and na.poll_due(st, et(10, 3))
+    assert not na.poll_due(st, et(10, 4)) and na.poll_due(st, et(10, 5))
+    st["poll"]["last_poll"] = na.utc_iso(et(23, 0))
+    assert not na.poll_due(st, et(23, 14)) and na.poll_due(st, et(23, 15))
+    st["poll"]["last_poll"] = na.utc_iso(et(10, 0, day=22))
+    assert not na.poll_due(st, et(10, 10, day=22)) and na.poll_due(st, et(10, 15, day=22))      # Sunday is an off day
+    assert na.regime(et(8, 29)) == "off" and na.regime(et(8, 30)) == "business" and na.regime(et(18, 0)) == "off" and na.regime(et(12, 0, day=22)) == "off"
+    for hours in na.REAL_COLD_HOURS.values():                                   # cold mail can only ever happen inside business hours, and never on Sunday
+        assert hours is None or (hours[0] >= na.BUSINESS_HOURS[0] and hours[1] <= na.BUSINESS_HOURS[1])
+    assert na.REAL_COLD_HOURS[6] is None
 
 
 def test_the_address_book_covers_every_sent_deal_including_the_live_ones(na):
@@ -1112,7 +1129,7 @@ def test_one_cycle_runs_poll_watchdog_and_send_and_the_cli_flags_exist(na, monke
     assert '"partner_queue": 12' in capsys.readouterr().out
     assert na.main(["--daily-digest", "--no-mail"]) == 0
     assert '"partner_sends"' in capsys.readouterr().out
-    assert na.main(["--status"]) == 0 and '"partner_queue": 12' in capsys.readouterr().out
+    assert na.main(["--status", "--json"]) == 0 and '"partner_queue": 12' in capsys.readouterr().out
 
 
 def test_hold_and_release_reach_the_partner_file_too(na, capsys):
@@ -1479,7 +1496,7 @@ def test_the_digest_and_status_list_every_mailbox(na, monkeypatch, capsys):
     subject, body = na.digest_text(nums, SAT)
     assert "Mailboxes (sends today / 24-hour cap):" in body and "pool1" in body and "/25" in body
     capsys.readouterr()
-    assert na.main(["--status"]) == 0
+    assert na.main(["--status", "--json"]) == 0
     out = json.loads(capsys.readouterr().out)
     box = out["mailboxes"]["pool2"]
     assert box["id"] == "pool2" and box["cap"] == 5 and box["paused"] is None and box["day"] >= 1       # day counts from its first send (none yet: 1)
@@ -1536,7 +1553,7 @@ def test_the_daemon_alerts_once_when_every_cycle_fails(na, monkeypatch):
     monkeypatch.setattr(na, "one_cycle", boom)
     monkeypatch.setattr(na.time, "sleep", lambda s: None)
     with _c.suppress(KeyboardInterrupt):
-        na.cmd_daemon(type("A", (), {"start_at": None})())
+        na.cmd_daemon(type("A", (), {"start_at": None, "log_file": None})())
     warns = [m for m in na.sent_mail if m["Subject"].startswith("[AUTOPILOT-WARN] sender is stuck")]
     assert len(warns) == 1 and "ValueError" in warns[0]["Subject"]
 
@@ -1882,7 +1899,8 @@ def old_send(na, to="debbie@gmail.com", street="329 Earl Rd NW", sent=MON_16, ac
 
 def t2_world(na, monkeypatch, sends=None, inbound=None, items=None, enabled=True):
     """The queue file carries the original items (already written to, so never a fresh send); the state carries the old sends."""
-    na.STATE_PATH.unlink(missing_ok=True)                                # every scenario starts from a clean state
+    for p in (na.STATE_PATH, na.safe_state.bak_path(na.STATE_PATH), na.safe_state.sha_path(na.STATE_PATH), na.OUTBOX_PATH):
+        p.unlink(missing_ok=True)                                        # every scenario starts from a clean state (a deleted state alone is restored from backup)
     sends = sends if sends is not None else [old_send(na)]
     items = items if items is not None else [item(na, id="O1", street="329 Earl Rd NW", to="debbie@gmail.com", agent_name="Debbie Agent", subject="329 Earl Rd NW",
                                                   body=BODY.format(first="Debbie", street="329 Earl Rd NW"), city="Columbus", timezone="America/New_York")]
@@ -2372,8 +2390,13 @@ def test_status_and_the_board_show_the_touch_2_pause(na, monkeypatch, capsys):
     snap = na.crm_snapshot(st, fri, inbound, queue, partners)
     assert snap["touch2_pause"] and "paused until Mon Nov 30" in na.crm_actions(snap)[2]
     assert all(w["eta"].astimezone(ET) >= datetime(2026, 11, 30, 8, 30, tzinfo=ET) for w in snap["touch2_waiting"])
-    assert na.main(["--status"]) == 0
+    # the status is read at the SAME instant as the board (2026-12-02: it used the wall clock, so the test failed once Nov 30 had passed)
+    assert na.main(["--status", "--json", "--now", "2026-11-27T09:00"]) == 0
     assert '"touch2": "Touch 2 is paused until Mon Nov 30' in capsys.readouterr().out
+    monkeypatch.setattr(na, "now_et", lambda: fri)
+    assert na.main(["--status"]) == 0
+    text = capsys.readouterr().out
+    assert "2026-11-27 09:00 ET" in text and "Touch 2: Touch 2 is paused until Mon Nov 30" in text
 
 
 # -- the Spam folder -----------------------------------------------------------------------------------------------------------------
@@ -3040,7 +3063,7 @@ def test_an_opt_out_blocks_the_senders_firm_domain_but_never_free_mail_or_a_nati
 def test_status_and_the_board_show_bounce_probation(na, monkeypatch, capsys):
     accts, st, now = health_world(na, monkeypatch, {"pool4": (11, 1, 0)})
     monkeypatch.setattr(na, "now_et", lambda: now)
-    assert na.main(["--status"]) == 0
+    assert na.main(["--status", "--json"]) == 0
     assert '"bounce_probation": "fragile: 2 a day, free-mail recipients only"' in capsys.readouterr().out
     snap = na.crm_snapshot(st, now, {a.id: [] for a in accts}, [], [])
     box = next(b for b in snap["boxes"] if b["label"] == "pool4")
@@ -4127,6 +4150,9 @@ def test_a_stop_text_from_an_attributed_agent_puts_the_address_on_the_do_not_con
     fresh = na.load_state()                                                                                                   # the stop above is now SAVED at once (P0 2026-12-01): start the next text from a clean list
     fresh["do_not_contact"], fresh["do_not_contact_phones"] = [], []
     na.save_state(fresh)
+    assert "joy.marshall@kingthompson.example.com" in na.load_state()["do_not_contact"]                                          # a save can never drop a stop request
+    fresh["do_not_contact"], fresh["do_not_contact_phones"] = [], []
+    na.atomic_write_json(na.STATE_PATH, fresh)
     st2, _g, _c = gv_poll(na, inbox, monkeypatch, gv_raw("hello there", "<g9@x>", name="", num="13125550001"), book={})            # unattributed: nobody is stopped by a stranger's text
     assert st2["do_not_contact"] == []
 
@@ -4232,7 +4258,7 @@ def test_gv_list_and_status_show_counts_never_words(na, monkeypatch, capsys):
     assert na.main(["--gv-list"]) == 0
     out = capsys.readouterr().out
     assert "1 recorded text" in out and "329 earl rd nw" in out
-    assert na.main(["--status"]) == 0 and '"texts_recorded": 1' in capsys.readouterr().out
+    assert na.main(["--status", "--json"]) == 0 and '"texts_recorded": 1' in capsys.readouterr().out
 
 
 class VoiceIMAP(FakeIMAP):

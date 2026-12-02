@@ -30,6 +30,13 @@ os.environ["WHOLESALING_ENV_FILE"] = str(ROOT / "tests" / ".no-env-file")
 # at a per-test file of its own).
 import tempfile  # noqa: E402
 os.environ["WHOLESALE_TELEMETRY_DB"] = str(Path(tempfile.mkdtemp(prefix="njw-telemetry-")) / "telemetry.sqlite")
+# ... and no test may see this laptop's ownership markers (data/CLOUD_ACTIVE), take the real writer lock, send a phone push or ping the real health check.
+_SCRATCH_RUNTIME = Path(tempfile.mkdtemp(prefix="njw-runtime-"))
+os.environ["NATIONAL_AUTOPILOT_OWNER_DIR"] = str(_SCRATCH_RUNTIME / "owner")
+os.environ["WHOLESALE_PUSH_LEDGER"] = str(_SCRATCH_RUNTIME / "push_ledger.sqlite")
+os.environ["WHOLESALE_PUSH"] = "off"
+for _name in ("NTFY_TOPIC", "HEALTHCHECKS_PING_URL"):
+    os.environ.pop(_name, None)
 
 
 @pytest.fixture(autouse=True)

@@ -243,7 +243,9 @@ data/snapshots/               ← the ENCRYPTED database snapshot (wholesaling.d
 deals/<property_id>/          ← generated LOI/PSA/assignment/JV/deal sheets — git-ignored (names sellers)
 deals/agent_blast/, deals/mail_batches/ ← agent review pages and letter batches — git-ignored
 logs/                         ← swarm_intelligence.md (committed); *.log (ignored)
-scripts/national_autopilot.py ← standalone Mac-local national sender + reply / bounce poller (launchd; see "The national sender runs on the Mac")
+scripts/national_autopilot.py ← standalone Mac-local national sender + reply / bounce poller (launchd; see "The national sender runs on the Mac"
+                                and "24/7 Mac runner"); deploy/install_mac_runner.sh + com.maharsh.wholesale.plist install it;
+                                engine/safe_state.py (checksummed state) and engine/push_notify.py (ntfy + Healthchecks) serve it
 scripts/install_desktop_shortcut.py ← writes the three launchers + a Desktop copy (`manage.py install-shortcut`)
 .github/workflows/            ← ci.yml (pytest); desk.yml (the cloud desk, self-chaining) + night.yml (overnight hand-off:
                                 5:17 AM refresh, 7:00 start) + kicker.yml (cron net, unreliable here); deploy_site.yml (GitHub Pages: pii-scan + site tests + build-site
@@ -2785,6 +2787,48 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   [READY-TO-SIGN] alert) says the same; the operator's pinned verbatim spec (`negotiator_spec`) still says "prompt deposit after review".
   `data/dec2_seed_pack.md` is git-ignored too. An explicit stop goes on the global list with `national_autopilot.suppress_global` (a reason code, never the
   contact in a tracked file); the VM is the live sender, so it needs the same entry there.
+- **24/7 Mac runner, zero duplicate sends** (operator 2026-12-02: the cloud VM is stopped, $0/month on this MacBook;
+  `tests/test_runner_hardening.py`). This replaces the daemon rules above wherever they differ.
+  - **Install**: `deploy/install_mac_runner.sh install` (launchd `com.maharsh.wholesale`, template `deploy/com.maharsh.wholesale.plist`, KeepAlive,
+    60 s throttle, wrapper reads `.env` without `source`, structured rotating `logs/mac_runner.log`; also `uninstall` / `status` / `run`). It
+    stops the legacy `com.khatri.wholesale.national` job and enables the Mac watchdog. **It refuses while `data/CLOUD_ACTIVE` exists** (the VM's
+    bounces and stop requests would be lost): first `deploy/sync_to_cloud.sh --rollback`; `--adopt-local-state` only if the VM is gone.
+    `ownership_block()` also stops every send on the machine that doesn't own the queue.
+  - **One writer**: `state/writer.lock` {host, machine, pid, git_sha, started_at_utc, heartbeat_utc, token}, taken and checked under an flock. A live
+    runner is never displaced (whatever its heartbeat says); a dead / reused pid or another machine's stale lock is taken over; every send
+    re-verifies the lock right before SMTP.
+  - **Regimes**: business = Mon-Sat 8:30 AM-6:00 PM ET (poll all mailboxes every 5 minutes; cold mail only inside the narrower `COLD_HOURS`, which are
+    unchanged); off = nights and Sundays (no cold SMTP, poll every 15 minutes). Replies keep 8 AM-8 PM.
+  - **Sleep / restart**: a clock jump, a gap over 10 minutes since the last cycle, or a first start sets a 3-10 minute settling pause; each mailbox
+    sends only after its inbox was read since waking; auto and scheduled replies go one per pass for an hour. `caffeinate -i -s` only on AC
+    power; a closed lid still sleeps the Mac.
+  - **Hooks** (optional, own processes, never block sending): `brain_30m`, `emd_check` (business), `enrich`, `queue_refill` (off-hours),
+    `brain_strategy` (10:00 PM and 5:30 AM). A module among `ceo_negotiator`, `ceo_research_tools`, `emd_tracker`, `executive_digest`,
+    `public_data_enricher`, `free_lead_sourcing` takes part by defining `RUNNER_HOOKS = {"kind": fn(now)}`; or set `RUNNER_HOOK_<KIND>="scripts/x.py --flag"`
+    in .env. None configured = nothing runs (the old brain timer is not re-enabled by default: it spends API credit).
+  - **Outbox** (`data/overnight_drops/outbox.json`): PENDING_SEND is on disk before SMTP, for cold sends and replies. A refusal is CONFIRMED_FAILED; a
+    timeout / dropped line is AMBIGUOUS_PENDING: never retried, never from another mailbox, nothing else to that person or house until Gmail Sent
+    (that mailbox, exact Message-ID) settles it (found = sent; not found after 4 looks over 2+ hours = failed; unreadable = still in doubt).
+    `mail_hub.py --outbox [--reconcile]`.
+  - **One stop list**: `suppress_global` writes the ledger on disk under the state lock; `save_state` only ever grows suppressions (only `--undnc`
+    removes); re-read right before every SMTP DATA and every draft; Gmail dot / +tag spellings are one person. DSN: 550 5.1.1 / 5.4.1 = permanent
+    global quarantine; 5.2.2 / 4.2.2 full mailbox = `bounced_full` + 7-day `backoff`, never counted toward a pause.
+  - **One identity per house**: `state|county-or-zip-or-city|address|unit` (`telemetry.canonical_property_id`) stored on each send record with parcel_id /
+    geoid when known; telemetry `thread_key`, thread-status marks, Touch-2 one-per-house and the duplicate guard use it, so the same street
+    elsewhere never collides (older records keep street keys). Replies route by In-Reply-To / References first, then the sender's one house, then a
+    street named; two possible houses are never guessed (no automatic send). Fixed: a Touch-2 / reply Message-ID used to map to the agent's latest
+    house. "read N matched 0" in the engine log meant re-reading processed mail; the counts now say `already_processed` / `unmatched`.
+  - **Fail-closed state** (`engine/safe_state.py`): every write keeps `<file>.bak` + `.bak.sha256`; a damaged file is moved to `.corrupt.<time>`, restored
+    only from a checksum-verified backup (stop-list addresses salvaged), else `StateCorrupt` stops the cycle; RED push; cold mail waits 30 minutes
+    after a restore (a restored partner file holds partner notes only).
+  - **Phone + dead-man's switch** (`engine/push_notify.py`, .env `NTFY_TOPIC`, `HEALTHCHECKS_PING_URL`): pushes only for RED failures, hot replies /
+    competing-offer deadlines, [READY-TO-SIGN], and `emd_kill_switch(deal, 7|8)` (nothing calls it until an EMD tracker does); every push is scrubbed
+    of e-mails, phones, street addresses and dollar amounts (ntfy.sh is public) and deduped in `state/push_ledger.sqlite`. The runner pings ok every
+    5 minutes while every mailbox reads, `/fail` otherwise; both watchdogs push RED and ping `/fail`; the Mac one now has the cloud one's
+    `mailbox-auth` / `mailbox-stale` checks.
+  - **Status**: `national_autopilot.py --status` (one table per mailbox; `--json`, `--now`) and `autopilot_watchdog.py --status`.
+  - A queue item carrying an `email_verdict` other than SAFE_TO_EMAIL is held.
+  - Tests: conftest points ownership markers, push and the lock at scratch paths and turns push off.
 - **Tests never touch Gmail**: tests/conftest.py points IMAP at a closed local port (WHOLESALING_IMAP_HOST / _PORT),
   and tests/test_gmail_autopilot.py serves messages from a fake IMAP connection and records sends on a fake SMTP.
 
@@ -2889,5 +2933,7 @@ python manage.py gmail --find "14 Example"    # leads by street / town / agent; 
 python manage.py call-sheet --script        # today's 100 calls in blocks of 25; --report "A01 vm, A02 340" logs results
 python manage.py autopilot-daemon           # hands-free inbox loop 8 AM-9 PM; install-daemon puts it in macOS launchd (--uninstall)
 python -m swarm.orchestrator run gmail_replies  # one inbox check (the dashboard also checks every 5 minutes)
+deploy/install_mac_runner.sh install        # the 24/7 national sender on this Mac (uninstall | status)
+python scripts/national_autopilot.py --status   # per-mailbox health table (--json); scripts/autopilot_watchdog.py --status
 pytest                                      # tests
 ```

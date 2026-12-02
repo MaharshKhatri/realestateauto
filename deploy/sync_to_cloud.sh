@@ -43,8 +43,14 @@ WAIT_SECONDS="${SYNC_WAIT_SECONDS:-90}"
 LABEL_WATCHDOG="com.khatri.wholesale.watchdog"
 LABEL_BRAIN="com.khatri.wholesale.brain"
 LABEL_SENDER="com.khatri.wholesale.national"
+LABEL_RUNNER="com.maharsh.wholesale"                           # the 24/7 Mac runner (deploy/install_mac_runner.sh, 2026-12-02)
 STOP_ORDER="$LABEL_WATCHDOG $LABEL_BRAIN $LABEL_SENDER"        # the watchdog first: it would otherwise bootstrap the sender again
 START_ORDER="$LABEL_SENDER $LABEL_WATCHDOG $LABEL_BRAIN"
+# the 24/7 runner is stopped and restored too, wherever it is installed: leaving it running while the VM sends would mean two senders
+if [ -f "$AGENTS_DIR/$LABEL_RUNNER.plist" ] || [ -f "$AGENTS_DIR/$LABEL_RUNNER.plist.disabled" ]; then
+  STOP_ORDER="$LABEL_WATCHDOG $LABEL_BRAIN $LABEL_RUNNER $LABEL_SENDER"
+  START_ORDER="$LABEL_RUNNER $LABEL_SENDER $LABEL_WATCHDOG $LABEL_BRAIN"
+fi
 # processes that may still be mid-send on the Mac when its launchd jobs are stopped
 PROC_PATTERNS="national_autopilot.py --daemon|mail_hub.py --auto-run|bom_price_drop_sniper.py|autonomous_brain.py"
 

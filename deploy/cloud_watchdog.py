@@ -11,7 +11,8 @@ What it checks (every outside fact comes through `collect()`, so the decision lo
   * a TLS handshake (no login) to imap.gmail.com:993 and smtp.gmail.com:465 works
   * the Mac does not also own the state (data/MAC_ACTIVE next to a running sender = two senders = double sends)
 
-What it does: e-mails ONLY the operator's own inbox (subject prefix "[CLOUD-WATCHDOG]", counts and times only, never a street, name or price), the same
+What it does: pushes each RED problem (sender down / hung, a mailbox, two owners) to the phone once per episode (engine/push_notify.py), pings
+HEALTHCHECKS_PING_URL/fail while the sender itself is down, and e-mails ONLY the operator's own inbox (subject prefix "[CLOUD-WATCHDOG]", counts and times only, never a street, name or price), the same
 problem at most once per 3 hours, one all-clear when it clears, and ONE "OK" mail a day after 8 AM. With --heal it restarts the sender when it is dead or
 hung, at most every 30 minutes.
 
@@ -61,6 +62,8 @@ MIN_DISK_GB = 3.0
 MIN_AVAILABLE_MB = 150          # MemAvailable + SwapFree below this = about to be OOM-killed
 REPEAT_HOURS = 3                # the same problem is mailed at most this often
 NET_FAILS_BEFORE_ALERT = 3      # consecutive runs (~30 minutes)
+RED_KEYS = ("service-down", "service-hung", "double-owner", "mailbox-auth", "mailbox-stale")
+DAEMON_KEYS = ("service-down", "service-hung", "double-owner")     # these also ping the health check /fail
 HEAL_EVERY_MINUTES = 30
 DAILY_OK_FROM_HOUR = 8
 GMAIL_PROBES = (("imap.gmail.com", 993), ("smtp.gmail.com", 465))
@@ -83,6 +86,7 @@ class Probes:
     available_mb: float = 10_000.0  # MemAvailable + SwapFree
     net_ok: bool = True
     mailbox_reads: list[dict[str, Any]] = field(default_factory=list)   # per mailbox: {id, fails, last_ok}: the AUTHENTICATED-read checkpoint, not the pre-loop attempt stamp
+    continuous: bool = False        # the 24/7 runner reads at night too (state runner.mode "continuous")
 
 
 @dataclass
@@ -132,6 +136,13 @@ def probe_mailbox_reads(path: Path = SENDER_STATE) -> list[dict[str, Any]]:
         return []
 
 
+def probe_continuous(path: Path = SENDER_STATE) -> bool:
+    try:
+        return (json.loads(path.read_text()).get("runner") or {}).get("mode") == "continuous"
+    except Exception:                                           # noqa: BLE001
+        return False
+
+
 def parse_meminfo(text: str) -> float:
     """MemAvailable + SwapFree in MB from /proc/meminfo text."""
     kb: dict[str, int] = {}
@@ -162,7 +173,7 @@ def probe_tls(host: str, port: int) -> bool:
 
 def collect() -> Probes:
     return Probes(unit=probe_unit(), mac_active=MAC_MARK.exists(), last_poll=probe_last_poll(), mailbox_reads=probe_mailbox_reads(), disk_gb=shutil.disk_usage(ROOT).free / 1e9,
-                  available_mb=probe_memory(), net_ok=all(probe_tls(h, p) for h, p in GMAIL_PROBES))
+                  available_mb=probe_memory(), net_ok=all(probe_tls(h, p) for h, p in GMAIL_PROBES), continuous=probe_continuous())
 
 
 # -- the decision (pure) ------------------------------------------------------------------------------------------------------------------------
@@ -197,7 +208,7 @@ def decide(p: Probes, now: datetime, st: dict[str, Any]) -> list[Problem]:
         return out
     if p.unit.state != "active":
         out.append(Problem("service-down", f"the sender service is {p.unit.state}", "restart"))
-    elif in_poll_window(now) and (p.last_poll is None or now - p.last_poll > timedelta(minutes=POLL_STALE_MINUTES)):
+    elif (p.continuous or in_poll_window(now)) and (p.last_poll is None or now - p.last_poll > timedelta(minutes=POLL_STALE_MINUTES)):
         young = p.unit.age_seconds is not None and p.unit.age_seconds < SERVICE_GRACE_MINUTES * 60
         if not young:
             age = "never" if p.last_poll is None else f"{(now - p.last_poll).total_seconds() / 60:.0f} min ago"
@@ -207,7 +218,7 @@ def decide(p: Probes, now: datetime, st: dict[str, Any]) -> list[Problem]:
         if int(mb.get("fails") or 0) >= MAILBOX_FAILS_BEFORE_ALERT:
             out.append(Problem(f"mailbox-auth:{mb['id']}", f"mailbox {mb['id']} failed its authenticated read {mb['fails']} polls in a row "
                                                            f"({mb.get('error') or 'error'}); last good read {iso_age(last, now)}: replies there are not being seen (check its app password / 2-step sign-in)"))
-        elif in_poll_window(now) and last is not None and now - last > timedelta(minutes=POLL_STALE_MINUTES):
+        elif (p.continuous or in_poll_window(now)) and last is not None and now - last > timedelta(minutes=POLL_STALE_MINUTES):
             out.append(Problem(f"mailbox-stale:{mb['id']}", f"mailbox {mb['id']} has had no successful authenticated read for {iso_age(last, now)}"))
     if st["net_fail"] >= NET_FAILS_BEFORE_ALERT:
         out.append(Problem("network-down", f"a TLS handshake to Gmail's mail ports (imap.gmail.com:993 / smtp.gmail.com:465) failed {st['net_fail']} checks in a row "
@@ -299,12 +310,49 @@ def log(text: str) -> None:
         fh.write(f"{datetime.now(ET):%Y-%m-%d %H:%M:%S} ET  {text}\n")
 
 
+def push_red(key: str, text: str, episode: str) -> bool:
+    from engine import push_notify                               # a leaf module (stdlib + core): the watchdog imports nothing of the sender's
+    return push_notify.red(key, text, episode=episode)
+
+
+def ping_fail(body: str) -> bool:
+    from engine import push_notify
+    return push_notify.ping_healthcheck("fail", body)
+
+
+def alert_red(problems: list[Problem], now: datetime, st: dict[str, Any], *, push: Callable[[str, str, str], bool], ping: Callable[[str], bool]) -> dict[str, Any]:
+    """One push per RED problem per episode (first seen until cleared), and a /fail ping while the sender itself is down."""
+    episodes = st.setdefault("episodes", {})
+    red = [p for p in problems if p.key.split(":")[0] in RED_KEYS]
+    for gone in [k for k in episodes if k not in {p.key for p in red}]:
+        episodes.pop(gone)
+    pushed = []
+    for pr in red:
+        episode = episodes.setdefault(pr.key, iso(now))
+        try:
+            if push(pr.key, pr.text, episode):
+                pushed.append(pr.key)
+        except Exception:                                       # noqa: BLE001 - the e-mail alert still goes
+            pass
+    dead = [p.key for p in problems if p.key.split(":")[0] in DAEMON_KEYS]
+    failed = False
+    if dead:
+        try:
+            failed = bool(ping("cloud watchdog: " + ", ".join(dead)))
+        except Exception:                                       # noqa: BLE001
+            pass
+    return {"pushed": pushed, "pinged_fail": failed}
+
+
 def run_check(now: datetime, probes: Probes, st: dict[str, Any], *, dry_run: bool = False, do_heal: bool = False,
-              send: Callable[[str, str], None] = send_self, run: Callable[[list[str]], subprocess.CompletedProcess] = sh) -> dict[str, Any]:
+              send: Callable[[str, str], None] = send_self, run: Callable[[list[str]], subprocess.CompletedProcess] = sh,
+              push: Callable[[str, str, str], bool] = push_red, ping: Callable[[str], bool] = ping_fail) -> dict[str, Any]:
     """One watchdog run. With dry_run nothing is sent, restarted or recorded in `st` that would change the next run."""
     work = copy.deepcopy(st) if dry_run else st
     problems = decide(probes, now, work)
-    report: dict[str, Any] = {"problems": [p.key for p in problems], "mails": [], "healed": None, "mail_error": None}
+    report: dict[str, Any] = {"problems": [p.key for p in problems], "mails": [], "healed": None, "mail_error": None, "pushed": [], "pinged_fail": False}
+    if not dry_run:
+        report.update(alert_red(problems, now, work, push=push, ping=ping))
     if do_heal and not dry_run and heal_due(work, now):
         fixable = next((p for p in problems if p.heal), None)
         if fixable:

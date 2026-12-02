@@ -366,9 +366,10 @@ def classify(inb: Inbound, *, track: str = "deal", state: str | None = None, sta
 
 
 def stopped(st: dict[str, Any], address: str) -> bool:
-    """On the do-not-contact list: the sender's state file (the poller writes opt-outs there, incl. whole "@domain" entries) or the hand-kept do_not_contact.json."""
+    """On the do-not-contact list: this caller's copy, the sender's state ON DISK (another process may have just recorded a stop, incl. whole "@domain"
+    entries) or the hand-kept do_not_contact.json."""
     na = _na()
-    listed = {str(e).lower() for e in (st.get("do_not_contact") or [])} | na.load_dnc()
+    listed = {str(e).lower() for e in [*(st.get("do_not_contact") or []), *(na.load_state().get("do_not_contact") or [])]} | na.load_dnc()
     return na.dnc_hit(address, listed)
 
 
@@ -453,23 +454,71 @@ def with_footer(core: str, *, state: str, account: Any = None) -> str:
 
 
 # -- the thread index: who we wrote to, from which mailbox, in which state ---------------------------------------------------------
+def house_key(rec: dict[str, Any]) -> str:
+    """One house: its canonical identity (state|county|address|unit) when the record has one, else its normalized street."""
+    return str(rec.get("canonical_property_id") or "") or _na().normalize_street(rec.get("street"))
+
+
+def _ambiguous(houses: list[dict[str, Any]]) -> dict[str, Any]:
+    """Several houses stay possible: no street is guessed, the state only when every candidate shares it, and nothing automatic may go."""
+    latest = houses[-1]
+    states = {str(h.get("state") or "").upper() for h in houses}
+    out = {**latest, "street": "", "canonical_property_id": None, "state": latest.get("state") if len(states) == 1 else "", "ambiguous": True,
+           "candidates": [str(h.get("street") or "") for h in houses]}
+    return out
+
+
 @dataclass
 class ThreadIndex:
-    by_to: dict[str, dict[str, Any]] = field(default_factory=dict)
-    by_mid: dict[str, dict[str, Any]] = field(default_factory=dict)
-    streets: dict[str, dict[str, Any]] = field(default_factory=dict)
+    by_to: dict[str, dict[str, Any]] = field(default_factory=dict)                    # address -> the latest record
+    by_mid: dict[str, dict[str, Any]] = field(default_factory=dict)                   # our Message-ID -> exactly that house's record
+    streets: dict[str, dict[str, dict[str, Any]]] = field(default_factory=dict)       # street -> {house key: record}
+    houses: dict[str, dict[str, dict[str, Any]]] = field(default_factory=dict)        # normalized counterparty -> {house key: record}
+
+    def knows(self, sender: str) -> bool:
+        return sender in self.by_to or _na().normalize_counterparty(sender) in self.houses
+
+    def add(self, rec: dict[str, Any]) -> None:
+        na = _na()
+        to, key = rec["to"], house_key(rec)
+        self.by_to[to] = rec
+        mine = self.houses.setdefault(na.normalize_counterparty(to), {})
+        street = na.normalize_street(rec.get("street"))
+        if rec.get("canonical_property_id"):                    # the same house first recorded without an identity: one house, not two
+            mine.pop(street, None)
+        else:
+            same = next((k for k, h in mine.items() if na.normalize_street(h.get("street")) == street
+                         and str(h.get("state") or "").upper() in (str(rec.get("state") or "").upper(), "")), None)
+            if same is not None:                                # keep the identity the house already has
+                key = same
+                rec["canonical_property_id"] = mine[same].get("canonical_property_id")
+                rec["state"] = rec.get("state") or mine[same].get("state")
+        mine.pop(key, None)
+        mine[key] = rec                                         # the most recent last
+        if rec.get("message_id"):
+            self.by_mid[str(rec["message_id"]).strip()] = rec
+        if street and rec.get("track") == "deal":
+            self.streets.setdefault(street, {})[key] = rec
 
     def relate(self, inb: Inbound) -> dict[str, Any] | None:
+        """RFC thread headers first (exactly our Message-ID), then the one house this sender can mean, then the street in the subject."""
         na = _na()
-        for mid in [inb.in_reply_to, *inb.references]:
+        for mid in [inb.in_reply_to, *reversed(inb.references)]:
             if mid and mid in self.by_mid:
                 return self.by_mid[mid]
-        if inb.sender in self.by_to:
-            return self.by_to[inb.sender]
-        for key, rec in self.streets.items():
-            if na.street_in(inb.subject, key):
-                return rec
-        return None
+        mine = list((self.houses.get(na.normalize_counterparty(inb.sender)) or {}).values())
+        if len(mine) == 1:
+            return mine[0]
+        if mine:
+            for words in (inb.subject, core_text(inb.text)):
+                named = [r for r in mine if na.street_in(words, na.normalize_street(r.get("street")))]
+                if len(named) == 1:
+                    return named[0]
+            return _ambiguous(mine)
+        named = [rec for key, recs in self.streets.items() if na.street_in(inb.subject, key) for rec in recs.values()]
+        if len(named) == 1:
+            return named[0]
+        return _ambiguous(named) if named else None
 
 
 def build_index(st: dict[str, Any], queue: list[dict[str, Any]], partners: list[dict[str, Any]] | None = None) -> ThreadIndex:
@@ -480,20 +529,24 @@ def build_index(st: dict[str, Any], queue: list[dict[str, Any]], partners: list[
         to = str(rec.get("to") or "").lower()
         if not to or not (na._is_sent_status(str(rec.get("status") or "")) or str(rec.get("status") or "").startswith("bounced")):
             continue
-        if rec.get("kind") in ("reply", "touch2") and to in idx.by_to:
-            merged = {**idx.by_to[to]}
+        street = rec.get("street") or na.street_of_subject(rec.get("subject"))
+        earlier = None
+        if rec.get("kind") in ("reply", "touch2"):              # a follow-up in a thread: the facts of THAT house's first record, not of the latest house
+            earlier = next((h for h in (idx.houses.get(na.normalize_counterparty(to)) or {}).values()
+                            if na.normalize_street(h.get("street")) == na.normalize_street(street)), None)
+        if earlier is not None:
+            merged = dict(earlier)
         else:
             q = items.get(to) or {}
-            merged = {"to": to, "street": rec.get("street") or na.street_of_subject(rec.get("subject")), "state": rec.get("state") or q.get("state"), "zip": q.get("zip"),
-                      "city": q.get("city"), "account": na.rec_account(rec), "message_id": rec.get("message_id") or "", "subject": rec.get("subject") or "",
-                      "track": "partner" if na.is_partner(rec) else "deal", "agent_name": q.get("agent_name") or q.get("name") or "", "company": rec.get("company") or q.get("company") or "",
-                      "timestamp": rec.get("timestamp") or rec.get("ts") or ""}
-        idx.by_to[to] = merged
-        if rec.get("message_id"):
-            idx.by_mid[str(rec["message_id"]).strip()] = merged
-        key = na.normalize_street(merged["street"])
-        if key and merged["track"] == "deal":
-            idx.streets[key] = merged
+            if q and na.normalize_street(q.get("street")) != na.normalize_street(street):
+                q = {k: q.get(k) for k in ("agent_name", "name", "company")}         # another house of this agent: only who they are carries over
+            merged = {"to": to, "street": street, "state": rec.get("state") or q.get("state"), "zip": rec.get("zip") or q.get("zip"),
+                      "city": rec.get("city") or q.get("city"), "county": rec.get("county") or q.get("county"),
+                      "canonical_property_id": rec.get("canonical_property_id"), "account": na.rec_account(rec), "subject": rec.get("subject") or "",
+                      "track": "partner" if na.is_partner(rec) else "deal", "agent_name": q.get("agent_name") or q.get("name") or "",
+                      "company": rec.get("company") or q.get("company") or "", "timestamp": rec.get("timestamp") or rec.get("ts") or ""}
+        merged["message_id"] = rec.get("message_id") or ""
+        idx.add(merged)
     return idx
 
 
@@ -590,8 +643,7 @@ def save_state(data: dict[str, Any]) -> None:
 
 
 def thread_key(rec: dict[str, Any] | None, inb: Inbound) -> str:
-    na = _na()
-    return (na.normalize_street(rec.get("street")) if rec and rec.get("street") else "") or inb.thread_root
+    return (house_key(rec) if rec and rec.get("street") else "") or inb.thread_root
 
 
 # -- I/O (real Gmail, replaceable in tests) --------------------------------------------------------------------------------------------
@@ -713,14 +765,15 @@ class ReplyResult:
     ok: bool
     problems: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
-    retry: bool = False                                          # the only problems are timing ones (gap / window): try again later
+    retry: bool = False                                          # the only problems are timing ones (gap / window / waking): try again later
+    ambiguous: bool = False                                      # SMTP may have taken it: the outbox settles it; never send it again
     message_id: str = ""
     subject: str = ""
     to: str = ""
     body: str = ""
 
 
-TIMING = ("3-minute gap", "outside the send window")
+TIMING = ("3-minute gap", "outside the send window", "waking from sleep")
 
 
 def reply_subject(subject: str) -> str:
@@ -748,10 +801,18 @@ def check_reply(inb: Inbound, body: str, *, rec: dict[str, Any] | None, io: Any,
     bounced = st.get("bounced") or {}
     if to in {str(b).lower() for b in (bounced.keys() if isinstance(bounced, dict) else bounced)}:
         bad.append("the address bounced")
+    if na.backoff_until(st, to, now) or na.backoff_until(na.load_state(), to, now):
+        bad.append("their mailbox is full: backing off")
+    if any(na.normalize_counterparty(i.get("recipient")) == na.normalize_counterparty(to) for i in na.outbox_unresolved()):
+        bad.append("an earlier send to them is still unconfirmed (checking Gmail Sent): nothing more until it is settled")
+    if auto and na.wake_hold(st, now):
+        bad.append("waking from sleep: automatic replies wait for the settling pause")
+    if auto and rec is not None and rec.get("ambiguous"):
+        bad.append("it is not clear which house they mean: the operator answers")
     theirs = core_text(inb.text)
     if na.is_opt_out(theirs) or _HARD_STOP.search(theirs):
         bad.append("their message is an opt-out / hard pass: no reply")
-    status = na.thread_status_of(na.normalize_street((rec or {}).get("street")), None) if rec and rec.get("street") else None
+    status = na.status_for(rec) if rec and rec.get("street") else None
     if status and status.get("status") in ("under_contract", "sold", "dead"):
         (bad if auto else warn).append(f"thread is marked {status['status']}")
     track = (rec or {}).get("track") or "deal"
@@ -811,40 +872,66 @@ def build_reply_message(inb: Inbound, body: str, account: Any) -> tuple[Any, str
                             **na._kw(account))
 
 
+def reply_log_entry(inb: Inbound, rec: dict[str, Any] | None, mid: str, subject: str, now: datetime, *, auto: bool, scenario: str = "") -> dict[str, Any]:
+    na = _na()
+    r = rec or {}
+    return {"timestamp": na.utc_iso(now), "wave": "reply", "kind": "reply", "to": inb.sender, "subject": subject, "status": "sent", "message_id": mid,
+            "account": inb.mailbox, "street": r.get("street") or "", "state": r.get("state") or "", "track": r.get("track") or "deal", "auto": bool(auto),
+            **({k: r[k] for k in ("canonical_property_id", "zip", "city") if r.get(k)}), **({"scenario": scenario} if scenario else {})}
+
+
 def log_reply(inb: Inbound, rec: dict[str, Any] | None, mid: str, subject: str, now: datetime, *, auto: bool, scenario: str = "") -> None:
     """Append to chat3_send_log.json (atomic, locked): the operator's log of everything sent. A "Re:" reply is a warm send (no cold slot); the message also lands in
     Gmail Sent, which is what suppresses the Touch-2 bump (the operator-engaged test reads Sent)."""
     na = _na()
-    with na.file_lock("log"):
-        raw = na.read_json(na.LOG_PATH, {}) or {}
-        raw = raw if isinstance(raw, dict) else {}
-        sends = list(raw.get("sends") or [])
-        sends.append({"timestamp": na.utc_iso(now), "sent_order": len(sends), "wave": "reply", "kind": "reply", "to": inb.sender, "subject": subject, "status": "sent",
-                      "message_id": mid, "account": inb.mailbox, "street": (rec or {}).get("street") or "", "state": (rec or {}).get("state") or "",
-                      "track": (rec or {}).get("track") or "deal", "auto": bool(auto), **({"scenario": scenario} if scenario else {})})
-        raw["sends"] = sends
-        na.atomic_write_json(na.LOG_PATH, raw)
+    na._append_log(reply_log_entry(inb, rec, mid, subject, now, auto=auto, scenario=scenario), na.LOG_PATH)
     tm.record("send", event_ts=now, mailbox_id=inb.mailbox, state=(rec or {}).get("state"), channel="email", script_variant=f"reply:{scenario or 'manual'}",
-              thread_key=tm.thread_key(na.normalize_street(street_of(rec, inb))), distress_segment=("buyer" if (rec or {}).get("track") == "partner" else None),
-              detail=("auto" if auto else "operator"), dedupe=f"send:{tm.mid_key(mid)}")
+              thread_key=tm.thread_key(na.normalize_street(street_of(rec, inb)), (rec or {}).get("canonical_property_id")),
+              distress_segment=("buyer" if (rec or {}).get("track") == "partner" else None), detail=("auto" if auto else "operator"), dedupe=f"send:{tm.mid_key(mid)}")
 
 
 def send_reply(inb: Inbound, body: str, *, io: Any, st: dict[str, Any], idx: ThreadIndex, now: datetime, auto: bool = False, dry_run: bool = False,
                scenario: str = "", state: str | None = None, price_ok: bool = False, phone_ok: bool = False) -> ReplyResult:
-    """Check every gate, then (unless dry-run) send one threaded reply FROM the mailbox that owns the thread and log it."""
+    """Check every gate, then (unless dry-run) send one threaded reply FROM the mailbox that owns the thread and log it. The intent is on disk before SMTP;
+    an uncertain failure (dropped line, timeout) is settled by the outbox against Gmail Sent and is never retried or sent from another mailbox."""
     rec = idx.relate(inb)
     res = check_reply(inb, body, rec=rec, io=io, st=st, now=now, auto=auto, state=state, price_ok=price_ok, phone_ok=phone_ok)
     if dry_run or not res.ok:
         return res
+    na = _na()
     acct = io.account(inb.mailbox)
     msg, mid = build_reply_message(inb, body, acct)
     res.message_id = mid
+    entry = reply_log_entry(inb, rec, mid, res.subject, now, auto=auto, scenario=scenario)
     try:
-        io.send(msg, inb.mailbox)
-    except Exception as exc:                                     # noqa: BLE001 - reported, never retried blindly: a half-sent reply would double up
+        intent = na.outbox_add(message_id=mid, mailbox=inb.mailbox, recipient=inb.sender, kind="reply", now=now, canonical_property_id=(rec or {}).get("canonical_property_id"),
+                               subject=res.subject, extra={"log_entry": entry})
+    except na.DispatchBlocked as exc:
         res.ok = False
-        res.problems.append(f"SMTP failed: {type(exc).__name__}: {_na().mail.redact(str(exc))[:160]}")
+        res.problems.append(str(exc))
         return res
+    try:
+        with na.dispatch_guard(inb.sender, now):
+            io.send(msg, inb.mailbox)
+    except na.DispatchBlocked as exc:                            # a stop request landed between the gates and the send
+        na.outbox_update(intent["intent_id"], now, status="CONFIRMED_FAILED", last_error=str(exc)[:120])
+        res.ok = False
+        res.problems.append(str(exc))
+        return res
+    except Exception as exc:                                     # noqa: BLE001
+        res.ok = False
+        what = f"{type(exc).__name__}: {na.mail.redact(str(exc))[:160]}"
+        if na.classify_send_failure(exc) == "ambiguous":
+            res.ambiguous = True
+            na.outbox_update(intent["intent_id"], now, status="AMBIGUOUS_PENDING", last_error=type(exc).__name__,
+                             next_check_at=na.utc_iso(now + timedelta(seconds=na.RECONCILE_BACKOFF[0])))
+            res.problems.append(f"SMTP unconfirmed ({what}): checking Gmail Sent; it is NOT sent again")
+            return res
+        na.outbox_update(intent["intent_id"], now, status="CONFIRMED_FAILED", last_error=type(exc).__name__)
+        res.problems.append(f"SMTP failed: {what}")
+        return res
+    na.outbox_update(intent["intent_id"], now, status="CONFIRMED_SENT", resolved_at_utc=na.utc_iso(now))
+    na.touch_account(inb.mailbox, last_smtp_accept=na.utc_iso(now))
     log_reply(inb, rec, mid, res.subject, now, auto=auto, scenario=scenario)
     return res
 
@@ -902,7 +989,7 @@ def invalidate_stale_drafts(io: Any, now: datetime) -> int:
 def _telemetry_inbound(inb: Inbound, scenario: str, rec: dict[str, Any] | None, state: str, street: str, now: datetime) -> None:
     """Ledger rows for one inbound reply the engine read: the reply itself (once per Message-ID, whichever reader saw it first), a seller price floor, an opt-out."""
     mk = tm.mid_key(inb.message_id) or f"u{inb.mailbox}{inb.uid}"
-    common = {"event_ts": inb.date or now, "thread_key": tm.thread_key(_na().normalize_street(street)), "mailbox_id": inb.mailbox, "state": state or (rec or {}).get("state"),
+    common = {"event_ts": inb.date or now, "thread_key": tm.thread_key(_na().normalize_street(street), (rec or {}).get("canonical_property_id")), "mailbox_id": inb.mailbox, "state": state or (rec or {}).get("state"),
               "channel": "email", "distress_segment": ("buyer" if (rec or {}).get("track") == "partner" else None)}
     tm.record("reply", detail=f"scenario={scenario}", dedupe=f"reply:{mk}", **common)
     if scenario == "PRICE_FLOOR":
@@ -922,6 +1009,9 @@ def queue_for_approval(inb: Inbound, verdict: Verdict, rec: dict[str, Any] | Non
     street = street_of(rec, inb)
     core = body_core if body_core is not None else compose(verdict.scenario, state=stt, first=first, street=street)
     body = with_footer(core, state=stt, account=account or io.account(inb.mailbox))
+    barred = verdict.scenario != "OPT_OUT" and stopped({}, inb.sender)       # read fresh: a stop may have landed a second ago
+    if barred:
+        body, notify = "", False
     entry = {"mailbox": inb.mailbox, "folder": inb.folder, "uid": inb.uid, "message_id": inb.message_id, "references": list(inb.references), "from": inb.sender,
              "from_name": inb.sender_name, "subject": inb.subject, "street": street, "state": stt, "track": (rec or {}).get("track") or "unknown",
              "conv": conv_key(inb, street), "scenario": scenario or verdict.scenario, "reasons": verdict.reasons, "their": verdict.core[:900], "body": body, "mode": mode,
@@ -929,8 +1019,8 @@ def queue_for_approval(inb: Inbound, verdict: Verdict, rec: dict[str, Any] | Non
              "expires": na.utc_iso(now + timedelta(hours=SHADOW_HOURS)) if mode == "shadow" else None, **({"llm": extra} if extra else {}), **({"kind": kind} if kind else {})}
     item = add_approval(entry)
     _telemetry_inbound(inb, verdict.scenario, rec, stt, street, now)
-    if verdict.scenario == "COURTESY_CLOSE":                     # nothing to answer: kept on file for the record, no draft, no alert
-        return update_approval(item["id"], status="info")
+    if verdict.scenario == "COURTESY_CLOSE" or barred:           # nothing to answer (or they asked us to stop): kept on file, no draft, no alert
+        return update_approval(item["id"], status="info", **({"note": "on the do-not-contact list"} if barred else {}))
     if item.get("alerted") or item.get("status") != "pending":
         return item
     if body:
@@ -962,7 +1052,7 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
     """One pass over all five mailboxes. Returns counts only (never an address or a street)."""
     na = _na()
     rng = rng or random.Random()
-    out = {"read": 0, "matched": 0, "auto_scheduled": 0, "auto_sent": 0, "queued_iron": 0, "queued_shadow": 0, "cancelled": 0, "expired": 0, "errors": 0, "old": 0, "answered": 0, "already_stopped": 0, "scheduled_sent": 0}
+    out = {"read": 0, "matched": 0, "already_processed": 0, "not_human": 0, "unmatched": 0, "auto_scheduled": 0, "auto_sent": 0, "queued_iron": 0, "queued_shadow": 0, "cancelled": 0, "expired": 0, "errors": 0, "old": 0, "answered": 0, "already_stopped": 0, "scheduled_sent": 0}
     ctl = control()
     if not ctl["enabled"]:
         return out
@@ -980,7 +1070,7 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
     def relevant(info: dict[str, Any]) -> bool:
         if info["bulk"]:
             return False
-        if info["sender"] in idx.by_to:
+        if idx.knows(info["sender"]):
             return True
         for mid in re.findall(r"<[^>]+>", f"{info['in_reply_to']} {info['references']}"):
             if mid in idx.by_mid:
@@ -997,12 +1087,17 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
                 continue
             for inb in sorted(msgs, key=lambda m: m.date):
                 out["read"] += 1
-                if not inb.message_id or inb.message_id in done or not inb.human:
+                if inb.message_id and inb.message_id in done:
+                    out["already_processed"] += 1                # re-read from the lookback window: handled on an earlier pass
+                    continue
+                if not inb.message_id or not inb.human:
+                    out["not_human"] += 1
                     done.add(inb.message_id) if inb.message_id else None
                     continue
                 rec = idx.relate(inb)
                 done.add(inb.message_id)
                 if rec is None:
+                    out["unmatched"] += 1
                     continue
                 out["matched"] += 1
                 if inb.date < baseline:
@@ -1014,14 +1109,17 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
                     out["answered"] += 1                         # the operator (or another session) already wrote back in this mailbox
                     continue
                 key = thread_key(rec, inb)
-                status = na.thread_status_of(na.normalize_street(rec.get("street")), None)
+                status = na.status_for(rec)
                 verdict = classify(inb, track=rec.get("track") or "deal", state=rec.get("state"), status=(status or {}).get("status"))
+                if rec.get("ambiguous") and verdict.scenario != "OPT_OUT":
+                    houses = "; ".join(rec.get("candidates") or [])
+                    verdict = Verdict("AMBIGUOUS", False, [f"they have more than one house with us ({houses}) and the message names none"], verdict.core)
                 if verdict.scenario == "OPT_OUT" and stopped(st_main, inb.sender):
                     out["already_stopped"] += 1                  # the poller already put them on the do-not-contact list: no alert
                     continue
                 if na.is_opt_out(verdict.core):                  # an explicit stop (stop / no more / unsubscribe / remove me): suppressed for EVERY mailbox and SAVED before any queue row, alert or draft
                     na.suppress_global(st_main, addresses=[inb.sender], domains=na.opt_out_domains(inb.sender), reason="opt_out:engine", now=now)
-                if ctl["mode"] == "full_autonomous":
+                if ctl["mode"] == "full_autonomous" and not rec.get("ambiguous"):
                     from engine import ai_negotiator as ai       # noqa: PLC0415 - imported late: ai_negotiator imports this module
                     if ai.available():
                         outcome = ai.handle(inb, rec, verdict, io=io, st=st, st_main=st_main, now=now, rng=rng, queue=queue, partners=partners)
@@ -1080,9 +1178,10 @@ def schedule_reply(inb: Inbound, body: str, not_before: datetime, *, note: str =
 
 def run_scheduled(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[str, Any], idx: ThreadIndex, out: dict[str, int]) -> None:
     na = _na()
+    sent_this_pass = 0
     for item in list(st.get("scheduled") or []):
         due = na.parse_iso(item.get("not_before"))
-        if due is None or due > now:
+        if due is None or due > now or na.wake_hold(st_main, now) or (sent_this_pass and na.woke_recently(st_main, now)):
             continue
         inb = inbound_from_approval({**item, "their": item.get("text", "")})
         newer = [m for m in io.fetch(inb.mailbox, "inbox", 2, relevant=lambda i: i["sender"] == inb.sender) if m.human and m.message_id != inb.message_id and m.date > inb.date]
@@ -1093,7 +1192,14 @@ def run_scheduled(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[s
                              f"The reply you scheduled for {item.get('subject')} ({inb.mailbox}) was NOT sent because {inb.sender} wrote again first. Read it and decide.")
             continue
         res = send_reply(inb, item["body"], io=io, st=st_main, idx=idx, now=now, auto=False, scenario="SCHEDULED_MANUAL")
+        if res.ambiguous:                                        # it may be gone: never scheduled again
+            st["scheduled"].remove(item)
+            with contextlib.suppress(Exception):
+                io.mail_self(f"[SCHEDULED-UNCONFIRMED] reply #{item['id']} ({inb.mailbox})", "SMTP did not confirm it. The sender is checking Gmail Sent and will "
+                             "record it or tell you it did not go. It will not be sent again by itself.")
+            continue
         if res.ok:
+            sent_this_pass += 1
             st["scheduled"].remove(item)
             out["scheduled_sent"] = out.get("scheduled_sent", 0) + 1
             with contextlib.suppress(Exception):
@@ -1118,10 +1224,13 @@ def _cancel_to_approval(item: dict[str, Any], why: str, *, io: Any, now: datetim
 
 def _send_due(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[str, Any], idx: ThreadIndex, out: dict[str, int]) -> None:
     na = _na()
+    sent_this_pass = 0
     for key, item in list(st["pending"].items()):
         due = na.parse_iso(item.get("send_after"))
         if due is None or due > now:
             continue
+        if sent_this_pass and na.woke_recently(st_main, now):    # after a sleep the due replies go one per pass, never all at once
+            break
         if key in st["auto_qual_sent_at"]:
             st["pending"].pop(key, None)
             continue
@@ -1149,7 +1258,13 @@ def _send_due(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[str, 
         st["auto_qual_sent_at"][key] = na.utc_iso(now)
         save_state(st)
         res = send_reply(inb, body, io=io, st=st_main, idx=idx, now=now, auto=True, scenario="AUTO_QUAL", state=rec.get("state"))
+        if res.ambiguous:                                        # keep the claim: whether it left is settled by the outbox, never by sending again
+            st["pending"].pop(key, None)
+            out["errors"] += 1
+            save_state(st)
+            continue
         if res.ok:
+            sent_this_pass += 1
             st["pending"].pop(key, None)
             out["auto_sent"] += 1
             with contextlib.suppress(Exception):

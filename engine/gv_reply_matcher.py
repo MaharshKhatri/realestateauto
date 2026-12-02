@@ -21,13 +21,13 @@ inbox; the store holds numbers, street keys and Message-IDs, never message text.
 """
 from __future__ import annotations
 
-import json
-import os
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
+
+from engine import safe_state
 
 RELAY_DOMAIN = "txt.voice.google.com"
 VOICEMAIL_SENDER = "voice-noreply@google.com"
@@ -208,23 +208,16 @@ def _unique(matches: list[dict[str, str]]) -> list[dict[str, str]]:
 
 # -- the store (numbers, street keys and Message-IDs: never message text) ------------------------------------------------------------
 def load(path: Path) -> dict[str, Any]:
-    try:
-        raw = json.loads(Path(path).read_text(encoding="utf-8"))
-        if isinstance(raw, dict):
-            return {"phones": dict(raw.get("phones") or {}), "events": list(raw.get("events") or []), "ignored": [str(x) for x in (raw.get("ignored") or [])],
-                    "alerted": dict(raw.get("alerted") or {})}
-    except (OSError, ValueError):
-        pass
-    return {"phones": {}, "events": [], "ignored": [], "alerted": {}}
+    """The store; empty only when it was never written. A damaged one is restored from its checksummed backup or raises `safe_state.StateCorrupt`: reading it
+    as empty would forget the personal numbers whose texts must never be read."""
+    raw = safe_state.load_json(Path(path), {}, validate=lambda v: isinstance(v, dict), restore_missing=True)
+    return {"phones": dict(raw.get("phones") or {}), "events": list(raw.get("events") or []), "ignored": [str(x) for x in (raw.get("ignored") or [])],
+            "alerted": dict(raw.get("alerted") or {})}
 
 
 def save(path: Path, store: dict[str, Any]) -> None:
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps({"phones": store["phones"], "events": store["events"][-KEEP_EVENTS:], "ignored": sorted(set(store.get("ignored") or [])),
-                               "alerted": dict(list((store.get("alerted") or {}).items())[-300:])}, indent=1), encoding="utf-8")
-    os.replace(tmp, path)
+    safe_state.write_json(Path(path), {"phones": store["phones"], "events": store["events"][-KEEP_EVENTS:], "ignored": sorted(set(store.get("ignored") or [])),
+                                       "alerted": dict(list((store.get("alerted") or {}).items())[-300:])})
 
 
 def book_from(store: dict[str, Any], partners: Iterable[dict[str, Any]] = ()) -> dict[str, list[dict[str, str]]]:

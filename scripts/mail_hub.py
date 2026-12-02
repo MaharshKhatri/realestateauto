@@ -12,6 +12,7 @@ INBOX / Spam selected read-only); the only writes are a sent reply (SMTP), a dra
     python scripts/mail_hub.py --approvals list [--all] | send ID | edit ID [--body-file F] | reject ID
     python scripts/mail_hub.py --auto-qual on|off|status                                       on = live hands-free first replies; off = shadow_approval (default)
     python scripts/mail_hub.py --auto-run                                                      one pass of the engine (the daemon starts this every few minutes)
+    python scripts/mail_hub.py --outbox [--all] [--reconcile]                                  sends SMTP never confirmed (settled against Gmail Sent, never re-sent)
     python scripts/mail_hub.py --auto-mode full_autonomous|live|shadow_approval|status         full_autonomous = Claude API negotiator (needs the API key in .env; verified live first);
                                                                                                turning it on also sets llm_mode price_free_live when no llm_mode was chosen yet
     python scripts/mail_hub.py --llm-mode off|shadow|price_free_live|priced_live|status         what the LLM engine may DO: shadow (default) = every draft to the approval queue, nothing sent;
@@ -217,6 +218,9 @@ def cmd_reply(args: argparse.Namespace) -> int:
     print(f"{'DRY RUN' if args.dry_run else 'REPLY'} from {args.mailbox} to {res.to}\nSubject: {res.subject}\nThread: {inb.thread_root}\n\n{res.body}\n")
     for w in res.warnings:
         print(f"WARNING: {w}")
+    if res.ambiguous:
+        print("UNCONFIRMED: SMTP did not say whether it went. The sender checks Gmail Sent and records it or tells you it did not. Do not send it again.")
+        return 1
     if not res.ok:
         print("REFUSED:\n  - " + "\n  - ".join(res.problems))
         return 1
@@ -299,6 +303,10 @@ def cmd_approvals(args: argparse.Namespace) -> int:
         print(f"{'DRY RUN' if args.dry_run else 'SEND'} #{ident} from {item['mailbox']} to {res.to}\nSubject: {res.subject}\n\n{res.body}\n")
         for w in res.warnings:
             print(f"WARNING: {w}")
+        if res.ambiguous:                                        # no longer pending: approving it again could send it twice
+            an.update_approval(ident, status="unconfirmed", decided=na.utc_iso(), sent_message_id=res.message_id)
+            print("UNCONFIRMED: SMTP did not say whether it went. The sender checks Gmail Sent and records it or tells you it did not. Do not send it again.")
+            return 1
         if not res.ok:
             print("REFUSED:\n  - " + "\n  - ".join(res.problems))
             return 1
@@ -307,6 +315,21 @@ def cmd_approvals(args: argparse.Namespace) -> int:
         print("every gate passed" + ("; nothing was sent (dry run)" if args.dry_run else f"; SENT, Message-ID {res.message_id}"))
         return 0
     raise SystemExit("--approvals takes list | send ID | edit ID | reject ID | reprocess ID")
+
+
+# -- --outbox ----------------------------------------------------------------------------------------------------------------------
+def cmd_outbox(args: argparse.Namespace) -> int:
+    """Every send intent that is not settled yet (with --all: the recent settled ones too). Read-only unless --reconcile looks them up in Gmail Sent now."""
+    na = _na()
+    if args.reconcile:
+        print(f"settled {na.reconcile_outbox(na.now_et())} intent(s) against Gmail Sent")
+    intents = na.outbox_load()["intents"]
+    shown = intents[-30:] if args.all else [i for i in intents if i.get("status") in na.UNRESOLVED]
+    print(f"{len(shown)} send intent(s){' (recent)' if args.all else ' unconfirmed'}:")
+    for i in shown:
+        print(f"  {i.get('created_at_utc')}  {i.get('status'):<18} {i.get('kind'):<6} {i.get('mailbox'):<8} -> {i.get('recipient')}  checks {i.get('checks', 0)}"
+              + (f"  last: {i.get('last_error')}" if i.get("last_error") else ""))
+    return 0
 
 
 # -- --auto-qual / --auto-run ---------------------------------------------------------------------------------------------------------
@@ -383,6 +406,10 @@ def cmd_live_check(_args: argparse.Namespace) -> int:
 
 def cmd_auto_run(_args: argparse.Namespace) -> int:
     na = _na()
+    elsewhere = na.ownership_block()
+    if elsewhere:
+        print(json.dumps({"skipped": elsewhere}))
+        return 0
     now = na.now_et()
     start = now.replace(hour=na.POLL_START[0], minute=na.POLL_START[1], second=0, microsecond=0)
     end = now.replace(hour=na.POLL_END[0], minute=na.POLL_END[1], second=0, microsecond=0)
@@ -405,7 +432,7 @@ def cmd_auto_run(_args: argparse.Namespace) -> int:
         counts = an.run_once(datetime.now(timezone.utc), io=an.GmailIO(), st_main=st, queue=queue, partners=partners)
     finally:
         lock.__exit__(None, None, None)
-    if any(v for k, v in counts.items() if k not in ("read", "matched")):
+    if any(v for k, v in counts.items() if k not in ("read", "matched", "already_processed", "not_human", "unmatched")):
         na.log(f"auto-negotiator: {counts}")
     print(json.dumps(counts))
     return 0
@@ -414,6 +441,8 @@ def cmd_auto_run(_args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--inbox", action="store_true")
+    ap.add_argument("--outbox", action="store_true", help="unconfirmed send intents (--all: recent ones; --reconcile: look them up in Gmail Sent now)")
+    ap.add_argument("--reconcile", action="store_true", help="with --outbox: settle against Gmail Sent now (read-only on the mailbox)")
     ap.add_argument("--thread", action="store_true")
     ap.add_argument("--reply", action="store_true")
     ap.add_argument("--draft", action="store_true")
@@ -439,6 +468,8 @@ def main(argv: list[str] | None = None) -> int:
         from engine import telemetry as tm                        # noqa: PLC0415
         print(json.dumps(tm.report(args.days), indent=1) if args.json else tm.render_report(tm.report(args.days)))
         return 0
+    if args.outbox:
+        return cmd_outbox(args)
     if args.inbox:
         return cmd_inbox(args)
     if args.thread or args.reply or args.draft:

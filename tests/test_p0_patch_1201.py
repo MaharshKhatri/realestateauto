@@ -167,7 +167,7 @@ def test_status_reports_red_when_any_mailbox_fails_authenticated_reads(na, monke
     na.acct_state(st, "pool1")["poll_fail"] = 3
     na.acct_state(st, "pool1")["last_auth_error"] = "IMAP4error"
     na.save_state(st)
-    na.cmd_status(SimpleNamespace())
+    na.cmd_status(SimpleNamespace(json=True))
     out = capsys.readouterr().out
     assert '"health": "RED: pool1' in out and "failed authenticated reads" in out
 

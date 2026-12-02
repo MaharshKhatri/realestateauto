@@ -52,11 +52,16 @@ import hashlib
 import threading
 import imaplib
 import json
+import logging
+import logging.handlers
 import os
 import random
 import re
+import shlex
 import shutil
+import signal
 import smtplib
+import socket
 import ssl
 import sys
 import time
@@ -79,6 +84,8 @@ from engine import hot_reply_alerts as hra                 # noqa: E402  (reply 
 from engine import presend_gate as pg                      # noqa: E402  (role inbox / MX / brokerage domain / REO gate, 30 s time box)
 from engine import telemetry as tm                         # noqa: E402  (immutable event ledger; record() never raises)
 from engine import send_state_gate as sg                   # noqa: E402  (blocked / not-cleared states, config/state_profiles.yaml `send_gate:`)
+from engine import safe_state                                # noqa: E402  (checksummed state files; a damaged one is never read as empty)
+from engine import push_notify                               # noqa: E402  (ntfy pushes and the Healthchecks dead-man's switch)
 
 ET = ZoneInfo("America/New_York")
 DROPS = Path(os.environ.get("NATIONAL_AUTOPILOT_DROPS") or ROOT / "data" / "overnight_drops")   # tests point this at a scratch folder
@@ -91,6 +98,10 @@ MAILBOX_HOLDS_PATH = DROPS / "mailbox_holds.json"                   # {"primary"
 LOCK_PATH = DROPS / ".national_autopilot.lock"
 PARTNER_QUEUE_PATH = DROPS / "partner_outreach_queue.json"         # Track 1: co-principal partner outreach
 LOGS_DIR = Path(os.environ.get("NATIONAL_AUTOPILOT_LOGS") or ROOT / "logs")
+OUTBOX_PATH = DROPS / "outbox.json"                                # one durable intent per message handed to SMTP (never sent twice on doubt)
+# the writer lock (git-ignored state/); a scratch drops folder (tests) keeps its own, so a test can never touch the real one
+STATE_DIR = Path(os.environ.get("NATIONAL_AUTOPILOT_STATE_DIR") or (DROPS / "state" if os.environ.get("NATIONAL_AUTOPILOT_DROPS") else ROOT / "state"))
+OWNER_DIR = Path(os.environ.get("NATIONAL_AUTOPILOT_OWNER_DIR") or ROOT / "data")   # data/CLOUD_ACTIVE / data/MAC_ACTIVE: which machine owns the queue
 
 # -- tunables (the operator's numbers) ---------------------------------------------------------------------------------------
 DAILY_CAP = 25                          # cold national sends per rolling 24 h (was 45 until 2026-11-21: week-1 warm-up)
@@ -106,7 +117,12 @@ SNIPER_RELEASE_DAYS = (1, 2, 3, 4, 5)   # the daily clean release runs Tuesday-S
 MAX_AUTO_RELEASE = 15                   # openers the daemon may release by itself in one day
 GAP_SECONDS = (480, 720)                # 8-12 minutes between this script's sends
 MANUAL_GAP_SECONDS = 240                # never within 4 minutes of ANY message in Gmail Sent
-POLL_EVERY = timedelta(minutes=3)       # a reply is read within about 3 minutes (the operator wants to call an agent while they are still at the desk)
+# Two regimes, 24/7 (operator 2026-12-02). Business: Mon-Sat 8:30 AM-6:00 PM ET (poll every 5 minutes; cold mail only inside COLD_HOURS, which sit within it).
+# Off-hours: evenings, nights and Sundays (zero cold SMTP; poll every 15 minutes; hooks for enrichment, queue refill and the overnight strategy cycle).
+BUSINESS_HOURS = ((8, 30), (18, 0))
+POLL_EVERY = timedelta(minutes=5)       # business hours: every inbox every 5 minutes
+POLL_EVERY_OFF = timedelta(minutes=15)  # nights and Sundays: every 15 minutes (replies and opt-outs are still read within a quarter hour)
+HOT_MAX_AGE_HOURS = 72                  # an older reply (a first read after a long gap or a takeover) is summarized, never alerted as "call now"
 HOT_ALERTS = True                       # a reply that is available / price talk / a call request / interest is flagged [HOT] with the number to call (tests turn it off)
 HOT_NOTIFY = True                       # ... and raises a macOS notification with a sound on this Mac (tests turn it off)
 HOT_LOG_PATH = ROOT / "logs" / "hot_replies.log"
@@ -226,27 +242,123 @@ def parse_et(text: str) -> datetime:
     return dt if dt.tzinfo else dt.replace(tzinfo=ET)
 
 
-def log(msg: str) -> None:
-    line = f"{datetime.now(ET).strftime('%Y-%m-%d %H:%M:%S')} ET  {mail.redact(msg)}"
-    print(line, flush=True)
+_FILE_LOGGER: logging.Logger | None = None
+
+
+def setup_file_logging(path: Path, max_bytes: int = 5 * 1024 * 1024, backups: int = 5) -> logging.Logger:
+    """Structured (one JSON object per line), size-rotated log for the 24/7 runner (logs/mac_runner.log)."""
+    global _FILE_LOGGER
+    path.parent.mkdir(parents=True, exist_ok=True)
+    logger = logging.getLogger("wholesale.runner")
+    for h in list(logger.handlers):
+        logger.removeHandler(h)
+        h.close()
+    handler = logging.handlers.RotatingFileHandler(path, maxBytes=max_bytes, backupCount=backups, encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    _FILE_LOGGER = logger
+    return logger
+
+
+def log(msg: str, level: str = "info") -> None:
+    now = datetime.now(ET)
+    text = mail.redact(msg)
+    if _FILE_LOGGER is not None:
+        _FILE_LOGGER.info(json.dumps({"ts": now.isoformat(timespec="seconds"), "level": level, "pid": os.getpid(), "msg": text}, ensure_ascii=False))
+        return
+    print(f"{now.strftime('%Y-%m-%d %H:%M:%S')} ET  {text}", flush=True)
 
 
 def atomic_write_json(path: Path, data: Any) -> None:
-    """Write a JSON file so a crash never leaves it half-written: temp file in the same folder, fsync, rename."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, indent=1, ensure_ascii=False)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
+    """Write a JSON file so a crash never leaves it half-written (temp file, fsync, rename), with a checksummed backup next to it."""
+    safe_state.write_json(path, data)
+
+
+_DNC_BLOCK = re.compile(r'"do_not_contact"\s*:\s*\[(.*?)\]', re.S)
+_ANY_STOP = re.compile(r'"(@?[A-Za-z0-9._%+\'-]*@[A-Za-z0-9.-]+\.[A-Za-z]{2,})"')
+
+
+def _salvage_dnc_list(damaged: str, restored: Any) -> Any:
+    """Every address in a damaged hand-kept stop list is kept (one too many only blocks mail; one too few breaks a promise)."""
+    found = [a.lower() for a in _ANY_STOP.findall(damaged)] + [a.lower() for a in re.findall(r"[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", damaged)]
+    base = restored if isinstance(restored, list) else list((restored or {}).get("emails") or []) if isinstance(restored, dict) else []
+    merged = sorted({str(a).strip().lower() for a in [*base, *found] if a})
+    return merged if merged else restored
+
+
+def _salvage_state(damaged: str, restored: Any) -> Any:
+    """From a damaged sender state, only the do-not-contact entries are salvaged (never anything that could allow a send)."""
+    block = _DNC_BLOCK.search(damaged)
+    if not block or not isinstance(restored, dict):
+        return restored
+    found = [a.lower() for a in _ANY_STOP.findall(block.group(1))]
+    restored["do_not_contact"] = list(dict.fromkeys([*(restored.get("do_not_contact") or []), *found]))
+    return restored
+
+
+def _is_dict(value: Any) -> bool:
+    return isinstance(value, dict)
+
+
+def _loader_for(path: Path) -> dict[str, Any]:
+    name = path.name
+    if name == STATE_PATH.name:
+        return {"validate": _is_dict, "restore_missing": True, "salvage": _salvage_state}
+    if name in (LOG_PATH.name, OUTBOX_PATH.name):
+        return {"validate": _is_dict, "restore_missing": True}
+    if name in (THREAD_STATUS_PATH.name, MAILBOX_HOLDS_PATH.name):      # a wrong shape here would silently lift a "never bump" mark or a mailbox hold
+        return {"validate": _is_dict}
+    if name == DNC_PATH.name:
+        return {"validate": lambda v: isinstance(v, (list, dict)), "restore_missing": True, "salvage": _salvage_dnc_list}
+    return {}
 
 
 def read_json(path: Path, default: Any) -> Any:
+    """Missing = `default`. Damaged = quarantined and restored from the checksummed backup, or `safe_state.StateCorrupt` (never an empty default)."""
+    return safe_state.load_json(path, default, **_loader_for(path))
+
+
+RESTORE_HOLD_MINUTES = 30                       # after a file was restored from backup, cold mail waits and the inboxes are re-read first
+
+
+def _on_corrupt(path: Path, what: str) -> None:
+    """A damaged state file is always loud: a log line, a RED push, and (for the send records) a pause of cold mail while it is looked at."""
+    log(f"STATE FILE {path.name} {what}", "error")
+    push_notify.red(f"state-file:{path.name}", f"{path.name} {what}.", episode=datetime.now(ET).strftime("%Y%m%d%H"))
+    if path.name in (STATE_PATH.name, LOG_PATH.name, OUTBOX_PATH.name, DNC_PATH.name, QUEUE_PATH.name, PARTNER_QUEUE_PATH.name, THREAD_STATUS_PATH.name):
+        with contextlib.suppress(OSError):
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            marks = {**_restored_marks(), path.name: utc_iso()}
+            (STATE_DIR / "restored.json").write_text(json.dumps(marks), encoding="utf-8")
+
+
+safe_state.on_corrupt(_on_corrupt)
+
+
+def _restored_marks() -> dict[str, str]:
+    """{file name: when it was last found damaged}. An unreadable note counts as "just now" for everything (careful side)."""
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads((STATE_DIR / "restored.json").read_text(encoding="utf-8"))
+        return {str(k): str(v) for k, v in raw.items()} if isinstance(raw, dict) else {"a state file": utc_iso()}
+    except FileNotFoundError:
+        return {}
     except (OSError, ValueError):
-        return default
+        return {"a state file": utc_iso()}
+
+
+def _recently_restored(now: datetime, name: str) -> bool:
+    at = parse_iso(_restored_marks().get(name))
+    return bool(at) and now.astimezone(timezone.utc) - at < timedelta(minutes=RESTORE_HOLD_MINUTES)
+
+
+def restore_hold(now: datetime) -> str | None:
+    """Why NO cold mail may go: a file every send depends on was just restored from its backup. (A restored partner file holds only the partner notes.)"""
+    name = next((n for n in _restored_marks() if n != PARTNER_QUEUE_PATH.name and _recently_restored(now, n)), None)
+    if name:
+        return f"{name} was restored from backup: cold mail waits {RESTORE_HOLD_MINUTES} minutes while the inboxes are re-read"
+    return None
 
 
 def disk_ok(path: Path = DROPS) -> bool:
@@ -436,7 +548,7 @@ def load_state(path: Path = STATE_PATH) -> dict[str, Any]:
     st.setdefault("version", 1)
     for key, default in (("sends", []), ("bounced", {}), ("do_not_contact", []), ("paused", None), ("next_send_after", None),
                          ("attempts", {}), ("skipped", {}), ("idle_check_after", None), ("replies_seen", {}), ("poll", {}), ("bounce_events", []),
-                         ("notified_pause", None), ("reply_events", []), ("health", {}), ("digest", {}), ("accounts", {})):
+                         ("notified_pause", None), ("reply_events", []), ("health", {}), ("digest", {}), ("accounts", {}), ("backoff", {})):
         st.setdefault(key, default)
     return st
 
@@ -499,7 +611,7 @@ def cmd_undnc(args: argparse.Namespace) -> int:
     addr = args.undnc.strip().lower()
     was = addr in {str(e).strip().lower() for e in st["do_not_contact"]} or addr in load_dnc()
     st["do_not_contact"] = [e for e in st["do_not_contact"] if str(e).strip().lower() != addr]
-    st["dnc_removed"] = sorted({*(st.get("dnc_removed") or []), addr})
+    st["dnc_removed"] = sorted({*(st.get("dnc_removed") or []), addr})        # save_state filters it out of every merge
     bump_epoch(st)
     save_state(st)
     atomic_write_json(DNC_PATH, sorted(load_dnc() - {addr}))
@@ -514,21 +626,41 @@ def bump_epoch(st: dict[str, Any]) -> None:
     st["cli_epoch"] = int(st.get("cli_epoch") or 0) + 1
 
 
+def _union(a: Iterable[Any] | None, b: Iterable[Any] | None) -> list[Any]:
+    return list(dict.fromkeys([*(a or []), *(b or [])]))
+
+
 def save_state(st: dict[str, Any], path: Path = STATE_PATH) -> None:
-    """Write the state under the state lock. If a CLI command changed the file since this process loaded it (its `cli_epoch` is newer), that command's work is
-    kept: the do-not-contact list is the UNION of both, and a pause the operator cleared with --resume stays cleared. Everything else is the caller's."""
+    """Write the state under the state lock. Suppressions only ever grow here: the do-not-contact addresses and numbers, the bounced addresses, the temporary
+    backoffs and each mailbox's last accepted send are MERGED with what is on disk, so a process holding an older copy (the daemon, the reply engine) can
+    never drop a stop request another process recorded. If a CLI command changed the file since this process loaded it (`cli_epoch` newer), its pause changes
+    and its --undnc removals win."""
     with file_lock("state"):
         disk = read_json(path, None) if path.exists() else None
-        if isinstance(disk, dict) and int(disk.get("cli_epoch") or 0) > int(st.get("cli_epoch") or 0):
-            removed = {str(x).strip().lower() for x in (disk.get("dnc_removed") or [])}        # an address the operator took OFF the list (--undnc): the running daemon's older copy must not put it back
-            st["do_not_contact"] = [e for e in dict.fromkeys([*(disk.get("do_not_contact") or []), *(st.get("do_not_contact") or [])]) if str(e).strip().lower() not in removed]
-            st["dnc_removed"] = []
-            for key in CLI_OWNED:
-                if key in disk:
-                    st[key] = disk[key]
+        if isinstance(disk, dict):
+            newer_cli = int(disk.get("cli_epoch") or 0) > int(st.get("cli_epoch") or 0)
+            removed = {str(x).strip().lower() for x in [*(st.get("dnc_removed") or []), *((disk.get("dnc_removed") or []) if newer_cli else [])]}
+            merged = _union(disk.get("do_not_contact"), st.get("do_not_contact"))
+            st["do_not_contact"] = [e for e in merged if str(e).strip().lower() not in removed]
+            st["do_not_contact_phones"] = _union(disk.get("do_not_contact_phones"), st.get("do_not_contact_phones"))
+            st["bounced"] = {**(disk.get("bounced") or {}), **(st.get("bounced") or {})}
+            backoff = dict(disk.get("backoff") or {})
+            for k, v in (st.get("backoff") or {}).items():
+                backoff[k] = max(str(backoff.get(k) or ""), str(v))
+            st["backoff"] = backoff
             for acct_id, a in (disk.get("accounts") or {}).items():
-                st.setdefault("accounts", {}).setdefault(acct_id, {})["paused"] = (a or {}).get("paused")
-            st["cli_epoch"] = disk["cli_epoch"]
+                accept = (a or {}).get("last_smtp_accept")
+                mine = st.setdefault("accounts", {}).setdefault(acct_id, {})
+                if accept and str(accept) > str(mine.get("last_smtp_accept") or ""):
+                    mine["last_smtp_accept"] = accept
+            if newer_cli:
+                st["dnc_removed"] = []
+                for key in CLI_OWNED:
+                    if key in disk:
+                        st[key] = disk[key]
+                for acct_id, a in (disk.get("accounts") or {}).items():
+                    st.setdefault("accounts", {}).setdefault(acct_id, {})["paused"] = (a or {}).get("paused")
+                st["cli_epoch"] = disk["cli_epoch"]
         atomic_write_json(path, st)
 
 
@@ -547,17 +679,65 @@ def opt_out_domains(*addresses: str) -> list[str]:
     return out
 
 
+def normalize_counterparty(address: str | None) -> str:
+    """One mailbox, one spelling: lower case; Gmail ignores dots and +tags ("a.b+x@googlemail.com" is "ab@gmail.com")."""
+    a = str(address or "").strip().lower()
+    local, _, dom = a.partition("@")
+    if dom in ("gmail.com", "googlemail.com") and local:
+        local, dom = local.split("+")[0].replace(".", ""), "gmail.com"
+    return f"{local}@{dom}" if dom else a
+
+
 def dnc_hit(to: str, dnc: Iterable[str]) -> bool:
     """True when the address, or its corporate domain ("@acme.com" entries), is on the do-not-contact list."""
     to = str(to or "").strip().lower()
     dom = to.rpartition("@")[2]
     listed = dnc if isinstance(dnc, (set, frozenset)) else set(dnc)
-    return to in listed or (bool(dom) and f"@{dom}" in listed)
+    if to in listed or (bool(dom) and f"@{dom}" in listed):
+        return True
+    norm = normalize_counterparty(to)
+    return norm.endswith("@gmail.com") and any(normalize_counterparty(e) == norm for e in listed if e.endswith(("gmail.com", "googlemail.com")))
 
 
 def load_dnc() -> set[str]:
     raw = read_json(DNC_PATH, [])
     return {str(x).strip().lower() for x in (raw if isinstance(raw, list) else raw.get("emails", []))}
+
+
+def backoff_until(st: dict[str, Any], address: str, now: datetime) -> datetime | None:
+    """A full mailbox (5.2.2): nothing goes to it before this moment (7 days), and it never counts toward a bounce pause."""
+    until = parse_iso((st.get("backoff") or {}).get(str(address or "").strip().lower()))
+    return until if until and until > now.astimezone(timezone.utc) else None
+
+
+def suppression_reason(address: str, now: datetime | None = None) -> str | None:
+    """Why this address may not get anything RIGHT NOW, read fresh from disk (the one ledger all five mailboxes, the reply engine and Google Voice write):
+    the do-not-contact list (state and the hand-kept file), a hard bounce, or a full-mailbox backoff."""
+    to = str(address or "").strip().lower()
+    disk = load_state()
+    if dnc_hit(to, {str(e).strip().lower() for e in disk.get("do_not_contact") or []} | load_dnc()):
+        return "on the do-not-contact list"
+    if to in {str(e).strip().lower() for e in (disk.get("bounced") or {})}:
+        return "that address already bounced"
+    if backoff_until(disk, to, now or datetime.now(timezone.utc)):
+        return "their mailbox is full: backing off"
+    return None
+
+
+def property_fields(item: dict[str, Any]) -> dict[str, Any]:
+    """The identity fields a send record keeps, so every later reader (replies, bounces, telemetry) names the same house. Partner notes have no house."""
+    if item.get("track") == "partner":
+        return {}
+    out = {k: item.get(k) for k in ("county", "county_fips", "zip", "city", "parcel_id", "geoid") if item.get(k)}
+    canonical = item.get("canonical_property_id") if item.get("kind") == "touch2" else tm.canonical_property_id(item, normalize_street)
+    if canonical:
+        out["canonical_property_id"] = canonical
+    return out
+
+
+def property_key(rec: dict[str, Any]) -> str:
+    """The key a one-per-house rule uses: the canonical identity when the record has one, else the street (records before 2026-12-02)."""
+    return str(rec.get("canonical_property_id") or "") or normalize_street(rec.get("street"))
 
 
 def log_sends(log_path: Path = LOG_PATH) -> list[dict[str, Any]]:
@@ -566,7 +746,7 @@ def log_sends(log_path: Path = LOG_PATH) -> list[dict[str, Any]]:
 
 
 def _is_sent_status(status: str) -> bool:
-    return status in ("sent", "sent_by_other")
+    return status in ("sent", "sent_by_other", "ambiguous")          # an unconfirmed send counts as sent for every cap and duplicate rule
 
 
 def all_sends(st: dict[str, Any], log_path: Path = LOG_PATH) -> list[dict[str, Any]]:
@@ -622,7 +802,8 @@ def known_recipients(st: dict[str, Any], queue: list[dict[str, Any]], log_path: 
         to = (r.get("to") or "").lower()
         if to and (_is_sent_status(str(r.get("status") or "")) or str(r.get("status") or "").startswith("bounced")):
             book[to] = {"subject": r.get("subject") or "", "street": r.get("street") or street_of_subject(r.get("subject")),
-                        "ts": r.get("timestamp") or r.get("ts") or "", "track": "partner" if is_partner(r) else "deal"}
+                        "ts": r.get("timestamp") or r.get("ts") or "", "track": "partner" if is_partner(r) else "deal",
+                        **{k: r[k] for k in ("state", "zip", "city", "county", "county_fips", "canonical_property_id") if r.get(k)}}
     for it in queue:                                            # the listing record's phone and the hub, for the [CALL-NOW] alert
         to = str(it.get("to") or "").lower()
         if to in book:
@@ -786,6 +967,7 @@ class SentIndex:
     ids: set[str] = field(default_factory=set)                  # Message-IDs in Sent
     count_24h_external: int = 0
     messages: list[tuple] = field(default_factory=list)          # (time, every To / Cc / Bcc address, subject, Message-ID) of each message; older 3-tuples are tolerated
+    subject_mids: list[tuple[str, str]] = field(default_factory=list)      # (normalized subject, Message-ID) of EVERY message
 
 
 def imap_connect(account: Account | None = None) -> tuple[imaplib.IMAP4_SSL, str]:
@@ -863,6 +1045,7 @@ def read_sent_index(days: int = 45, now: datetime | None = None, account: Accoun
             addrs = {a.lower() for _n, a in email.utils.getaddresses(raw_to) if a}
             idx.to |= addrs
             idx.subjects.append(normalize_street(str(msg.get("Subject") or "")))
+            idx.subject_mids.append((idx.subjects[-1], str(msg.get("Message-ID") or "").strip()))
             if when is not None:
                 idx.messages.append((when.astimezone(timezone.utc), frozenset(addrs), str(msg.get("Subject") or ""), str(msg.get("Message-ID") or "").strip()))
             mid = str(msg.get("Message-ID") or "").strip()
@@ -913,13 +1096,267 @@ def build_message(to: str, subject: str, body: str, *, cold: bool = True, in_rep
     return msg, mid
 
 
+class DispatchBlocked(RuntimeError):
+    """The last check before DATA refused this message (stop request, bounce, writer lock): nothing was submitted."""
+
+
+_PRE_DISPATCH = threading.local()
+ACTIVE_WRITER: "WriterLock | None" = None                    # set by the daemon / --once: every send re-verifies it still owns the queue
+
+
+@contextlib.contextmanager
+def dispatch_guard(recipient: str, now: datetime | None = None):
+    """Check suppression (read fresh from disk) and the writer lock now, and again inside `send_smtp` after the login, right before the message goes."""
+    def check() -> None:
+        if recipient:
+            why = suppression_reason(recipient, now)
+            if why:
+                raise DispatchBlocked(why)
+        if ACTIVE_WRITER is not None and not ACTIVE_WRITER.verify():
+            raise DispatchBlocked("this process no longer holds the writer lock")
+    check()
+    _PRE_DISPATCH.check = check
+    try:
+        yield
+    finally:
+        _PRE_DISPATCH.check = None
+
+
 def send_smtp(msg: Any, account: Account | None = None) -> None:
+    """One message. A failure while connecting or signing in is marked `smtp_phase = "connect"` (nothing was submitted). After Gmail accepted the message,
+    a problem while saying goodbye is not a failure."""
     from core.config import load_dotenv
     load_dotenv()
     user, password = (account.user, account.password) if account else mail.primary_credentials()
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465, context=mail.ssl_context(), timeout=60) as smtp:
-        smtp.login(user, password)
+    smtp = None
+    try:
+        try:
+            smtp = smtplib.SMTP_SSL("smtp.gmail.com", 465, context=mail.ssl_context(), timeout=60)
+            smtp.login(user, password)
+        except Exception as exc:
+            with contextlib.suppress(Exception):
+                exc.smtp_phase = "connect"                     # type: ignore[attr-defined]
+            raise
+        check = getattr(_PRE_DISPATCH, "check", None)
+        if check:
+            check()
         smtp.send_message(msg)
+    finally:
+        if smtp is not None:
+            try:
+                smtp.quit()
+            except Exception:                                   # noqa: BLE001 - the message's fate was decided before QUIT
+                with contextlib.suppress(Exception):
+                    smtp.close()
+
+
+def classify_send_failure(exc: BaseException) -> str:
+    """"failed" = Gmail certainly did not take the message (never connected, refused the sign-in, answered with an error code). Anything else is
+    "ambiguous": the line dropped or timed out while the message was going out, and it may well be in Sent."""
+    if getattr(exc, "smtp_phase", None) == "connect" or isinstance(exc, DispatchBlocked):
+        return "failed"
+    if isinstance(exc, (smtplib.SMTPAuthenticationError, smtplib.SMTPSenderRefused, smtplib.SMTPRecipientsRefused, smtplib.SMTPHeloError,
+                        smtplib.SMTPNotSupportedError, socket.gaierror, ConnectionRefusedError, ssl.SSLCertVerificationError, UnicodeError)):
+        return "failed"
+    code = getattr(exc, "smtp_code", None)
+    if isinstance(code, int) and 400 <= code < 600:            # an explicit refusal from the server (SMTPDataError, SMTPResponseException)
+        return "failed"
+    return "ambiguous"
+
+
+# -- the outbox: the intent is on disk before SMTP, and doubt is settled against Gmail Sent --------------------------------------
+UNRESOLVED = ("PENDING_SEND", "AMBIGUOUS_PENDING")
+RECONCILE_BACKOFF = (60, 300, 900, 1800, 3600)        # seconds between looks at Sent
+RECONCILE_MIN_CHECKS = 4                              # successful "not there" looks ...
+RECONCILE_MIN_AGE = timedelta(hours=2)                # ... spread over at least this long before it counts as never sent
+PENDING_STALE = timedelta(minutes=5)                  # a PENDING_SEND this old belongs to a process that died mid-send
+UNREADABLE_ALERT_AFTER = timedelta(hours=6)
+OUTBOX_KEEP = 300
+
+
+def outbox_load() -> dict[str, Any]:
+    data = read_json(OUTBOX_PATH, {"intents": []}) or {}
+    data.setdefault("intents", [])
+    return data
+
+
+def _outbox_save(data: dict[str, Any]) -> None:
+    done = [i for i in data["intents"] if i.get("status") not in UNRESOLVED]
+    if len(done) > OUTBOX_KEEP:
+        drop = {i["intent_id"] for i in done[:-OUTBOX_KEEP]}
+        data["intents"] = [i for i in data["intents"] if i["intent_id"] not in drop]
+    atomic_write_json(OUTBOX_PATH, data)
+
+
+def outbox_unresolved(account: str | None = None) -> list[dict[str, Any]]:
+    return [i for i in outbox_load()["intents"] if i.get("status") in UNRESOLVED and (account is None or i.get("mailbox") == account)]
+
+
+def outbox_add(*, message_id: str, mailbox: str, recipient: str, kind: str, now: datetime, canonical_property_id: str | None = None,
+               subject: str = "", item: str = "", extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Persist PENDING_SEND before SMTP is touched. Raises DispatchBlocked when an unresolved intent already exists for this recipient from any mailbox, or
+    about this house: two sends can never be in doubt at once, and a doubt is never "solved" by sending again from another mailbox."""
+    with file_lock("outbox"):
+        data = outbox_load()
+        to = normalize_counterparty(recipient)
+        for i in data["intents"]:
+            if i.get("status") not in UNRESOLVED:
+                continue
+            if normalize_counterparty(i.get("recipient")) == to or (canonical_property_id and kind == "cold" and i.get("canonical_property_id") == canonical_property_id):
+                raise DispatchBlocked("an earlier send to them or about this house is still unconfirmed")
+        intent = {"intent_id": hashlib.sha1(f"{message_id}|{to}|{utc_iso(now)}".encode()).hexdigest()[:20], "rfc_message_id": message_id,
+                  "mailbox": mailbox, "recipient": str(recipient).strip().lower(), "canonical_property_id": canonical_property_id, "subject": subject,
+                  "item": item, "kind": kind, "status": "PENDING_SEND", "created_at_utc": utc_iso(now), "updated_at_utc": utc_iso(now), "checks": 0,
+                  **(extra or {})}
+        data["intents"].append(intent)
+        _outbox_save(data)
+    return intent
+
+
+def outbox_update(intent_id: str, now: datetime | None = None, **changes: Any) -> dict[str, Any] | None:
+    with file_lock("outbox"):
+        data = outbox_load()
+        for i in data["intents"]:
+            if i.get("intent_id") == intent_id:
+                i.update(changes, updated_at_utc=utc_iso(now))
+                _outbox_save(data)
+                return i
+    return None
+
+
+def outbox_by_message_id(message_id: str) -> dict[str, Any] | None:
+    return next((i for i in outbox_load()["intents"] if i.get("rfc_message_id") == message_id), None)
+
+
+def touch_account(account_id: str, **values: Any) -> None:
+    """A small read-modify-write of one mailbox's entry in the state on disk (safe from any process)."""
+    with file_lock("state"):
+        disk = load_state()
+        disk.setdefault("accounts", {}).setdefault(account_id, {}).update(values)
+        atomic_write_json(STATE_PATH, disk)
+
+
+def _append_log(entry: dict[str, Any], log_path: Path = LOG_PATH) -> None:
+    with file_lock("log"):                                      # mail_hub.py / the reply engine append to this same file from other processes
+        raw = read_json(log_path, {}) or {}
+        if not isinstance(raw, dict):
+            raw = {}
+        sends = list(raw.get("sends") or [])
+        if entry.get("message_id") and any(s.get("message_id") == entry["message_id"] for s in sends):
+            return
+        sends.append({**entry, "sent_order": len(sends)})
+        raw["sends"] = sends
+        atomic_write_json(log_path, raw)                        # atomically, other keys preserved
+
+
+def _log_entry(rec: dict[str, Any]) -> dict[str, Any]:
+    return {"timestamp": rec["timestamp"], "wave": "partner" if is_partner(rec) else "national", "to": rec["to"], "subject": rec["subject"], "status": "sent",
+            "message_id": rec["message_id"], "account": rec_account(rec), **({"kind": "touch2"} if rec.get("kind") == "touch2" else {})}
+
+
+def _mark_touch2(st: dict[str, Any], rec: dict[str, Any]) -> None:
+    if rec.get("kind") != "touch2":                             # this listing is never bumped again
+        return
+    st.setdefault("touch2_sent", {})[property_key(rec) if rec.get("canonical_property_id") else rec.get("street_key") or normalize_street(rec.get("street"))] = rec["timestamp"]
+    for orig in st["sends"]:
+        if orig.get("message_id") == rec.get("touch2_of"):
+            orig["touch2_sent_at"] = rec["timestamp"]
+
+
+def _alert_self(subject: str, body: str) -> None:
+    try:
+        mail_self(subject[:150], body)
+    except Exception as exc:                                    # noqa: BLE001 - the alert never changes the outcome
+        log(f"alert mail failed ({type(exc).__name__}): {subject[:60]}", "warning")
+
+
+def reconcile_outbox(now: datetime, st: dict[str, Any] | None = None, *, startup: bool = False, log_path: Path = LOG_PATH) -> int:
+    """Settle unconfirmed sends by their exact Message-ID in the ORIGINAL mailbox's Gmail Sent. Found = CONFIRMED_SENT (recorded as any send). Not found
+    after several looks spread over hours = CONFIRMED_FAILED. Sent unreadable = nothing changes. Nothing is ever re-sent from here, and never from
+    another mailbox. `startup` (a new process): every PENDING_SEND belongs to a dead process. Returns how many were settled."""
+    st = st if st is not None else load_state()
+    known = {i.get("rfc_message_id") for i in outbox_load()["intents"]}
+    for rec in st.get("sends") or []:                          # a "sending" row without an intent (written before the outbox existed)
+        if rec.get("status") == "sending" and rec.get("message_id") not in known:
+            try:
+                outbox_add(message_id=rec["message_id"], mailbox=rec_account(rec), recipient=rec["to"], kind="cold", now=parse_iso(rec.get("timestamp")) or now,
+                           canonical_property_id=None, subject=str(rec.get("subject") or ""), item=str(rec.get("item") or ""))
+            except DispatchBlocked:
+                pass
+    settled = 0
+    changed = False
+    for intent in outbox_unresolved():
+        created = parse_iso(intent.get("created_at_utc")) or now
+        if intent["status"] == "PENDING_SEND":
+            if not (startup and intent.get("kind") != "reply") and now.astimezone(timezone.utc) - created < PENDING_STALE:
+                continue                                        # someone may still be inside SMTP with it
+            outbox_update(intent["intent_id"], now, status="AMBIGUOUS_PENDING")
+            for rec in st.get("sends") or []:
+                if rec.get("message_id") == intent["rfc_message_id"] and rec.get("status") == "sending":
+                    rec["status"] = "ambiguous"
+                    changed = True
+        due = parse_iso(intent.get("next_check_at"))
+        if due and now.astimezone(timezone.utc) < due:
+            continue
+        acct = account_by_id(intent.get("mailbox"))
+        rec = next((r for r in st.get("sends") or [] if r.get("message_id") == intent["rfc_message_id"]), None)
+        found: bool | None = None
+        error = "that mailbox is not configured"
+        if acct is not None:
+            try:
+                found = sent_has_message_id(intent["rfc_message_id"], **_kw(acct))
+            except Exception as exc:                            # noqa: BLE001 - "can't tell" is not "not sent"
+                error = type(exc).__name__
+        if found is None:
+            if now.astimezone(timezone.utc) - created >= UNREADABLE_ALERT_AFTER and not intent.get("alerted"):
+                push_notify.red("outbox-unreadable", "A send has been unconfirmed for hours and Gmail Sent cannot be read.", episode=intent["intent_id"])
+                _alert_self(f"{WARN_TAG} unconfirmed send cannot be checked ({error})",
+                            f"A message from mailbox {intent.get('mailbox')} on {intent.get('created_at_utc')} is still unconfirmed and its Sent folder could not "
+                            "be read. Nothing is re-sent. Check the mailbox's sign-in.")
+                outbox_update(intent["intent_id"], now, alerted=True)
+            outbox_update(intent["intent_id"], now, last_error=error, next_check_at=utc_iso(now + timedelta(seconds=RECONCILE_BACKOFF[1])))
+            continue
+        if found:
+            outbox_update(intent["intent_id"], now, status="CONFIRMED_SENT", resolved_at_utc=utc_iso(now))
+            settled += 1
+            if rec is not None and rec.get("status") in ("sending", "ambiguous"):
+                rec["status"] = "sent"
+                _mark_touch2(st, rec)
+                changed = True
+                _append_log(_log_entry(rec), log_path)
+                tm.record("send", event_ts=parse_iso(rec.get("timestamp")) or now, mailbox_id=rec_account(rec), channel="email", dedupe=f"send:{tm.mid_key(rec['message_id'])}",
+                          **tm.fields_from_item({**rec, "id": rec.get("item")}, normalized_street=normalize_street(rec.get("street"))))
+            elif intent.get("log_entry"):                       # a reply: record it as sent now
+                _append_log(intent["log_entry"], log_path)
+            if acct is not None:
+                accept = intent.get("created_at_utc")
+                state = acct_state(st, acct.id)
+                if str(accept) > str(state.get("last_smtp_accept") or ""):
+                    state["last_smtp_accept"] = accept
+                    changed = True
+            log(f"outbox: confirmed in Sent, {intent.get('kind')} from {intent.get('mailbox')}")
+            continue
+        checks = int(intent.get("checks") or 0) + 1
+        if checks >= RECONCILE_MIN_CHECKS and now.astimezone(timezone.utc) - created >= RECONCILE_MIN_AGE:
+            outbox_update(intent["intent_id"], now, status="CONFIRMED_FAILED", checks=checks, resolved_at_utc=utc_iso(now))
+            settled += 1
+            if rec is not None and rec.get("status") in ("sending", "ambiguous"):
+                st["sends"].remove(rec)
+                key = str(rec.get("item") or "")
+                if key:
+                    st.setdefault("attempts", {})[key] = int(st["attempts"].get(key) or 0) + 1
+                changed = True
+            log(f"outbox: not in Sent after {checks} checks, {intent.get('kind')} from {intent.get('mailbox')} did not go", "warning")
+            if intent.get("kind") == "reply":
+                _alert_self(f"{WARN_TAG} a reply did not go out ({intent.get('mailbox')})",
+                            f"A reply to {intent.get('recipient')} ({intent.get('subject')}) from {intent.get('mailbox')} is not in Gmail Sent: it did not go. "
+                            "Send it again by hand if it is still wanted.")
+        else:
+            wait = RECONCILE_BACKOFF[min(checks, len(RECONCILE_BACKOFF) - 1)]
+            outbox_update(intent["intent_id"], now, checks=checks, next_check_at=utc_iso(now + timedelta(seconds=wait)), last_error=None)
+    if changed:
+        save_state(st)
+    return settled
 
 
 def is_transient(exc: BaseException) -> bool:
@@ -1052,6 +1489,7 @@ class Context:
     emails: set[str] = field(default_factory=set)               # addresses already written to (state + log + Gmail Sent)
     bounced: set[str] = field(default_factory=set)
     dnc: set[str] = field(default_factory=set)
+    unresolved: list[dict[str, Any]] = field(default_factory=list)       # outbox intents not yet confirmed either way
 
     @classmethod
     def build(cls, st: dict[str, Any], sent: SentIndex, log_path: Path = LOG_PATH, check_dns: bool = True) -> "Context":
@@ -1061,10 +1499,10 @@ class Context:
             to = (rec.get("to") or "").lower()
             if to:
                 emails.add(to)
-            if str(rec.get("status") or "").startswith("bounced") and to:
+            if str(rec.get("status") or "").startswith("bounced") and rec.get("status") != "bounced_full" and to:   # a full inbox is a backoff, not dead
                 bounced.add(to)
         dnc = {e.lower() for e in (st.get("do_not_contact") or [])} | load_dnc()
-        return cls(st=st, sent=sent, log_path=log_path, check_dns=check_dns, emails=emails, bounced=bounced, dnc=dnc)
+        return cls(st=st, sent=sent, log_path=log_path, check_dns=check_dns, emails=emails, bounced=bounced, dnc=dnc, unresolved=outbox_unresolved())
 
     def company_seen(self, item: dict[str, Any]) -> bool:
         """A partner company is never written to twice, from any mailbox: another person at its own (non-free-mail) domain, or the
@@ -1078,12 +1516,27 @@ class Context:
                                   if _is_sent_status(str(r.get("status") or "")) or str(r.get("status") or "").startswith("bounced"))
 
     def street_seen(self, item: dict[str, Any]) -> bool:
+        """Was THIS house already written about? The same street in another state / county / ZIP / city / unit is another house. Our own sends are judged by
+        their records (which know where they were); any other Sent message naming the street counts, since nothing says which house it meant."""
         key = item.get("street_key") or normalize_street(item.get("street"))
-        if any(key and re.search(rf"(?<![a-z0-9]){re.escape(key)}(?![a-z0-9])", s) for s in self.sent.subjects):
+        if not key:
+            return False
+        records = [rec for rec in all_sends(self.st, self.log_path)
+                   if _is_sent_status(str(rec.get("status") or "")) or str(rec.get("status") or "").startswith("bounced")]
+        ours = {str(r.get("message_id") or "").strip() for r in records if r.get("state")} - {""}
+        if self.sent.subject_mids:
+            subjects = [s for s, mid in self.sent.subject_mids if not (mid and mid in ours)]
+        else:
+            subjects = self.sent.subjects
+        if any(re.search(rf"(?<![a-z0-9]){re.escape(key)}(?![a-z0-9])", s) for s in subjects):
             return True
-        return any(street_in(rec.get("subject"), key) or street_in(rec.get("street"), key)
-                   for rec in all_sends(self.st, self.log_path)
-                   if _is_sent_status(str(rec.get("status") or "")) or str(rec.get("status") or "").startswith("bounced"))
+        return any((street_in(rec.get("subject"), key) or street_in(rec.get("street"), key)) and not tm.different_property(rec, item) for rec in records)
+
+    def unconfirmed(self, item: dict[str, Any]) -> bool:
+        """An earlier send to this recipient, or about this house, is still unconfirmed: nothing new until Gmail Sent settles it."""
+        to = normalize_counterparty(item.get("to"))
+        canonical = tm.canonical_property_id(item, normalize_street) if item.get("track") != "partner" else None
+        return any(normalize_counterparty(i.get("recipient")) == to or (canonical and i.get("canonical_property_id") == canonical) for i in self.unresolved)
 
 
 def refusal(item: dict[str, Any], ctx: Context, now: datetime) -> tuple[str, str] | None:
@@ -1103,6 +1556,11 @@ def refusal(item: dict[str, Any], ctx: Context, now: datetime) -> tuple[str, str
         return "permanent", "on the do-not-contact list" + (" (their firm's domain asked not to be contacted)" if to not in ctx.dnc else "")
     if to in ctx.bounced:
         return "permanent", "that address already bounced"
+    until = backoff_until(ctx.st, to, now)
+    if until:
+        return "hold", f"their mailbox is full: nothing before {until.astimezone(ET):%a %b %-d}"
+    if ctx.unconfirmed(item):                                  # before the duplicate rule: it may yet turn out never to have been sent
+        return "hold", "an earlier send to them or about this house is unconfirmed (checking Gmail Sent)"
     if to in ctx.emails or ctx.street_seen(item):
         return "permanent", "already written to (address or street found in sent mail)"
     if partner and ctx.company_seen(item):
@@ -1113,6 +1571,9 @@ def refusal(item: dict[str, Any], ctx: Context, now: datetime) -> tuple[str, str
     why = cold_guard.risky_address(to)
     if why:
         return "permanent", why
+    verdict = str(item.get("email_verdict") or "")             # engine/email_verifier.py: nothing but SAFE_TO_EMAIL may be cold-mailed
+    if verdict and verdict != "SAFE_TO_EMAIL":
+        return "hold", f"the address is not verified safe to e-mail ({verdict[:40]})"
     problems = (partner_copy_problems(item.get("body") or "", str(item.get("company") or "")) if partner
                 else copy_problems(item.get("body") or ""))
     if problems:
@@ -1200,23 +1661,28 @@ def check_bounce_rules(st: dict[str, Any], now: datetime, account: str = "primar
 
 
 def record_bounce(st: dict[str, Any], email_addr: str, kind: str, now: datetime, code: str = "", account: str | None = None) -> None:
-    """kind: hard (counts, address dead), block (Google's own: pauses), soft (full inbox / server down: address kept off, not counted).
-    The bounce belongs to the mailbox that sent to that address (its send record), so only THAT mailbox can be paused by it."""
+    """kind: hard (counts, address dead for every mailbox), block (Google's own: pauses), soft (server down / misconfigured: address kept off, not counted),
+    full (mailbox full: a 7-day backoff only, not counted, not "bounced"). The bounce belongs to the mailbox that sent to that address (its send record),
+    so only THAT mailbox can be paused by it."""
     addr = (email_addr or "").strip().lower()
     if not addr:
         return
     acct = account or next((rec_account(r) for r in reversed(st["sends"]) if (r.get("to") or "").lower() == addr), "primary")
-    if not any(ev["email"] == addr for ev in st["bounce_events"]):
+    if not any(ev["email"] == addr and ev.get("kind") == kind for ev in st["bounce_events"]):      # a full inbox that later dies still counts once as hard
         st["bounce_events"].append({"email": addr, "kind": kind, "ts": utc_iso(now), "code": code, "account": acct})
         prior = next((r for r in reversed(st["sends"]) if (r.get("to") or "").lower() == addr), {})
         tm.record("bounce", event_ts=now, mailbox_id=acct, channel="email", smtp_code=code, detail=f"kind={kind}",
                   dedupe=f"bounce:{hashlib.sha1(addr.encode()).hexdigest()[:12]}:{kind}",
-                  **tm.fields_from_item({"id": prior.get("item"), "state": prior.get("state"), "kind": prior.get("kind"), "track": prior.get("track")},
+                  **tm.fields_from_item({"id": prior.get("item"), "state": prior.get("state"), "kind": prior.get("kind"), "track": prior.get("track"),
+                                         "canonical_property_id": prior.get("canonical_property_id")},
                                         normalized_street=normalize_street(prior.get("street_key") or prior.get("street"))))
     st["bounce_events"] = st["bounce_events"][-300:]
-    st["bounced"][addr] = utc_iso(now)
+    if kind == "full":
+        st.setdefault("backoff", {})[addr] = utc_iso(now + timedelta(days=FULL_BACKOFF_DAYS))
+    else:
+        st["bounced"][addr] = utc_iso(now)
     for rec in st["sends"]:
-        if (rec.get("to") or "").lower() == addr and rec.get("status") == "sent":
+        if (rec.get("to") or "").lower() == addr and rec.get("status") in ("sent", "ambiguous"):       # a bounce also proves an unconfirmed one left
             rec["status"] = f"bounced_{kind}"
     if kind == "block":
         set_pause(st, f"Google block {code or ''}".strip(), now, BLOCK_PAUSE_DAYS, acct)
@@ -1331,6 +1797,7 @@ def merge_sent(indexes: Iterable[SentIndex]) -> SentIndex:
     for ix in indexes:
         out.to |= ix.to
         out.subjects += ix.subjects
+        out.subject_mids += ix.subject_mids or [(s, "") for s in ix.subjects]
         out.messages += ix.messages
         out.ids |= ix.ids
         out.count_24h_external += ix.count_24h_external
@@ -1383,6 +1850,12 @@ def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: d
     Every refusal is a reason, never a silent skip."""
     now = now.astimezone(ET)
     st = st if st is not None else load_state()
+    elsewhere = ownership_block()
+    if elsewhere:
+        return {"action": "wait", "why": elsewhere}
+    woke = wake_hold(st, now) or restore_hold(now)
+    if woke:
+        return {"action": "wait", "why": woke}
     if start_at and now < start_at.astimezone(ET):
         return {"action": "wait", "why": f"armed to start {start_at.astimezone(ET).strftime('%a %b %-d %-I:%M %p')} ET"}
     accounts = load_accounts()
@@ -1404,18 +1877,23 @@ def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: d
     used = {a.id: sent_in_last(st, now, account=a.id) for a in unpaused}
     partner_used_by = {a.id: sent_in_last(st, now, track="partner", account=a.id) for a in unpaused}
     gap_wait = {a.id: parse_iso(acct_state(st, a.id).get("next_send_after")) for a in unpaused}
-    ready = [a for a in unpaused if used[a.id] < caps[a.id]
+    unread = {a.id for a in unpaused if not read_since_wake(st, a.id, now)}
+    ready = [a for a in unpaused if used[a.id] < caps[a.id] and a.id not in unread
              and not (gap_wait[a.id] and now.astimezone(timezone.utc) < gap_wait[a.id])]
     if not ready:
+        if unread and all(a.id in unread or used[a.id] >= caps[a.id] for a in unpaused):
+            return {"action": "wait", "why": f"the Mac just woke: each inbox is read before it sends again (waiting on {', '.join(sorted(unread))})"}
         if all(used[a.id] >= caps[a.id] for a in unpaused):
             why = (f"{caps[unpaused[0].id]} cold sends already in the rolling 24 hours" if len(accounts) == 1
                    else "every mailbox is at its 24-hour cap (" + ", ".join(f"{a.label} {used[a.id]}/{caps[a.id]}" for a in unpaused) + ")")
         else:
-            soon = min(g for g in gap_wait.values() if g)
+            soon = min((g for g in gap_wait.values() if g), default=now.astimezone(timezone.utc))
             why = f"every mailbox with room is inside its 8-12 minute gap (next one ready {soon.astimezone(ET).strftime('%-I:%M:%S %p')} ET)"
         return {"action": "wait", "why": why}
     queue = queue if queue is not None else load_queue()
     partner_queue = partner_queue if partner_queue is not None else load_partner_queue()
+    if _recently_restored(now, PARTNER_QUEUE_PATH.name):        # an older copy might have lost a hold: partner notes wait, deals carry on
+        partner_queue = []
     indexes: dict[str, SentIndex] = {}
     errors: dict[str, str] = {}
     for a in accounts:                                          # EVERY mailbox's Sent feeds the one dedupe index
@@ -1474,8 +1952,8 @@ def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: d
 
 def send_item(item: dict[str, Any], st: dict[str, Any], now: datetime, rng: random.Random | None = None,
               account: Account | None = None) -> dict[str, Any]:
-    """Write the intent, send, then commit the result: a crash between SMTP and the commit leaves a "sending" row that the next
-    start resolves against Gmail's Sent folder (`resolve_pending`), so an e-mail is never sent twice and never lost."""
+    """Check, write the intent, send, commit. A crash or a dropped line between SMTP and the commit leaves an unconfirmed intent that `reconcile_outbox`
+    settles against Gmail Sent, so an e-mail is never sent twice and never lost."""
     account = account or load_accounts()[0]
     key = item.get("id") or item["street_key"]
     body = with_principal_line(clean_footer(item["body"]), account)
@@ -1486,27 +1964,53 @@ def send_item(item: dict[str, Any], st: dict[str, Any], now: datetime, rng: rand
         log(f"REFUSED at the send step {item.get('street')}: {blocked}")
         return {"action": "refused", "street": item.get("street"), "why": blocked, "account": account.id}
     msg, mid = build_message(item["to"], item["subject"], body, in_reply_to=item.get("in_reply_to"), **_kw(account))
+    identity = property_fields(item)
     rec = {"timestamp": utc_iso(now), "to": item["to"], "subject": item["subject"], "street": item["street"],
            "state": item.get("state"), "item": key, "message_id": mid, "status": "sending",
-           "track": "partner" if item.get("track") == "partner" else "deal", "account": account.id}
+           "track": "partner" if item.get("track") == "partner" else "deal", "account": account.id, **identity}
     if item.get("company"):
         rec["company"] = item["company"]
     if item.get("kind"):
         rec["kind"] = item["kind"]
         rec["touch2_of"] = item.get("touch2_of")
         rec["street_key"] = item.get("street_key")
+    try:
+        why = suppression_reason(item["to"], now)               # a stop request that arrived after this item was picked
+        if why:
+            raise DispatchBlocked(why)
+        intent = outbox_add(message_id=mid, mailbox=account.id, recipient=item["to"], kind="cold", now=now, canonical_property_id=identity.get("canonical_property_id"),
+                            subject=item["subject"], item=key)
+    except DispatchBlocked as exc:
+        log(f"REFUSED at the send step {item.get('street')}: {exc}")
+        return {"action": "refused", "street": item.get("street"), "why": str(exc), "account": account.id}
     st["sends"].append(rec)
     st["idle_check_after"] = None
-    save_state(st)                                             # intent on disk BEFORE the network call
+    save_state(st)                                             # intent and record on disk BEFORE the network call
     try:
-        send_smtp(msg, **_kw(account))
+        with dispatch_guard(item["to"], now):
+            send_smtp(msg, **_kw(account))
+    except DispatchBlocked as exc:
+        st["sends"].remove(rec)
+        outbox_update(intent["intent_id"], now, status="CONFIRMED_FAILED", last_error=str(exc)[:120])
+        save_state(st)
+        log(f"REFUSED at the last check {item.get('street')}: {exc}")
+        return {"action": "refused", "street": item.get("street"), "why": str(exc), "account": account.id}
     except Exception as exc:                                    # noqa: BLE001
         text = f"{type(exc).__name__}: {mail.redact(str(exc))}"
-        if isinstance(exc, (smtplib.SMTPServerDisconnected, TimeoutError, ConnectionError)):
-            with contextlib.suppress(Exception):
-                if sent_has_message_id(mid, **_kw(account)):    # the line dropped AFTER Gmail took it
-                    return commit_sent(item, st, rec, now, rng)
+        if classify_send_failure(exc) == "ambiguous":
+            if isinstance(exc, (smtplib.SMTPServerDisconnected, TimeoutError, ConnectionError)):
+                with contextlib.suppress(Exception):
+                    if sent_has_message_id(mid, **_kw(account)):    # the line dropped AFTER Gmail took it
+                        return commit_sent(item, st, rec, now, rng, intent=intent)
+            rec["status"] = "ambiguous"
+            outbox_update(intent["intent_id"], now, status="AMBIGUOUS_PENDING", last_error=type(exc).__name__,
+                          next_check_at=utc_iso(now + timedelta(seconds=RECONCILE_BACKOFF[0])))
+            _pace(st, rec_account(rec), now, rng)               # counted as sent for pacing; it may well be gone
+            save_state(st)
+            log(f"SEND UNCONFIRMED {item['street']} via {account.label}: {type(exc).__name__}; checking Gmail Sent, never re-sending", "warning")
+            return {"action": "ambiguous", "street": item["street"], "why": text[:200], "account": account.id}
         st["sends"].remove(rec)
+        outbox_update(intent["intent_id"], now, status="CONFIRMED_FAILED", last_error=type(exc).__name__)
         code = cold_guard.google_block_code(text)
         account_fault = bool(code) or mail.sign_in_failed(exc)
         if not (account_fault and not account.primary):         # a pool mailbox's own fault never burns the deal's three tries
@@ -1521,74 +2025,42 @@ def send_item(item: dict[str, Any], st: dict[str, Any], now: datetime, rng: rand
         save_state(st)
         log(f"SEND FAILED {item['street']} via {account.label}: {mail.explain(exc, account.user)[:200]}")
         return {"action": "failed", "street": item["street"], "why": text[:200], "account": account.id}
-    return commit_sent(item, st, rec, now, rng)
+    return commit_sent(item, st, rec, now, rng, intent=intent)
 
 
-def commit_sent(item: dict[str, Any], st: dict[str, Any], rec: dict[str, Any], now: datetime, rng: random.Random | None = None,
-                log_path: Path = LOG_PATH) -> dict[str, Any]:
-    rec["status"] = "sent"
-    rec["timestamp"] = utc_iso(now)
-    acct_id = rec_account(rec)
+def _pace(st: dict[str, Any], acct_id: str, now: datetime, rng: random.Random | None) -> None:
+    """The random 8-12 minute gap of this mailbox (and the short global gap between any two sends)."""
     gap = next_gap_seconds(rng)
     state = acct_state(st, acct_id)
     state["next_send_after"] = utc_iso(now + timedelta(seconds=gap))                  # this mailbox: 8-12 minutes
     state.setdefault("first_send", now.astimezone(ET).strftime("%Y-%m-%d"))          # the pool warm-up ramp counts days from here
     multi = len(load_accounts()) > 1
     st["next_send_after"] = utc_iso(now + timedelta(seconds=(rng or random).uniform(*GLOBAL_GAP_SECONDS) if multi else gap))
-    if rec.get("kind") == "touch2":                             # this listing is never bumped again
-        st.setdefault("touch2_sent", {})[rec.get("street_key") or normalize_street(rec.get("street"))] = rec["timestamp"]
-        for orig in st["sends"]:
-            if orig.get("message_id") == rec.get("touch2_of"):
-                orig["touch2_sent_at"] = rec["timestamp"]
+
+
+def commit_sent(item: dict[str, Any], st: dict[str, Any], rec: dict[str, Any], now: datetime, rng: random.Random | None = None,
+                log_path: Path = LOG_PATH, intent: dict[str, Any] | None = None) -> dict[str, Any]:
+    rec["status"] = "sent"
+    rec["timestamp"] = utc_iso(now)
+    acct_id = rec_account(rec)
+    _pace(st, acct_id, now, rng)
+    acct_state(st, acct_id)["last_smtp_accept"] = rec["timestamp"]
+    _mark_touch2(st, rec)
     save_state(st)                                              # 1. the state file, atomically, right after SMTP accepts
-    with file_lock("log"):                                      # mail_hub.py / the reply engine append to this same file from other processes
-        raw = read_json(log_path, {}) or {}
-        if not isinstance(raw, dict):
-            raw = {}
-        sends = list(raw.get("sends") or [])
-        sends.append({"timestamp": rec["timestamp"], "sent_order": len(sends), "wave": "partner" if is_partner(rec) else "national",
-                      "to": rec["to"], "subject": rec["subject"], "status": "sent", "message_id": rec["message_id"], "account": acct_id,
-                      **({"kind": "touch2"} if rec.get("kind") == "touch2" else {})})
-        raw["sends"] = sends
-        atomic_write_json(log_path, raw)                        # 2. the operator's log, atomically, keys preserved
+    if intent:
+        outbox_update(intent["intent_id"], now, status="CONFIRMED_SENT", resolved_at_utc=utc_iso(now))
+    _append_log(_log_entry(rec), log_path)                      # 2. the operator's log
     log(f"SENT {item['street']} ({item.get('state')}) -> {item['to']} via {acct_id}")
     tm.record("send", event_ts=now, mailbox_id=acct_id, channel="email", dedupe=f"send:{tm.mid_key(rec['message_id'])}",
-              **tm.fields_from_item({**item, "state": item.get("state") or rec.get("state"), "track": rec.get("track"), "kind": item.get("kind")},
+              **tm.fields_from_item({**item, "state": item.get("state") or rec.get("state"), "track": rec.get("track"), "kind": item.get("kind"),
+                                     "canonical_property_id": rec.get("canonical_property_id")},
                                     normalized_street=normalize_street(item.get("street_key") or item.get("street"))))
     return {"action": "sent", "street": item["street"], "to": item["to"], "message_id": rec["message_id"], "account": acct_id}
 
 
 def resolve_pending(st: dict[str, Any], now: datetime, log_path: Path = LOG_PATH) -> int:
-    """At start-up: a "sending" row left by a crash is checked against Gmail Sent by Message-ID (in the mailbox that was sending). Found =
-    sent; not found = a failed attempt (safe to try again). If Gmail can't be read the row stays and the item is NOT picked again."""
-    fixed = 0
-    for rec in list(st["sends"]):
-        if rec.get("status") != "sending":
-            continue
-        acct = account_by_id(rec.get("account"))
-        if acct is None:
-            continue
-        try:
-            found = sent_has_message_id(rec["message_id"], **_kw(acct))
-        except Exception:                                       # noqa: BLE001
-            continue
-        if found:
-            rec["status"] = "sent"
-            raw = read_json(log_path, {}) or {}
-            sends = list((raw.get("sends") if isinstance(raw, dict) else None) or [])
-            if not any(s.get("message_id") == rec["message_id"] for s in sends):
-                sends.append({"timestamp": rec["timestamp"], "sent_order": len(sends), "wave": "partner" if is_partner(rec) else "national",
-                              "to": rec["to"], "subject": rec["subject"], "status": "sent", "message_id": rec["message_id"],
-                              "account": rec_account(rec)})
-                raw = raw if isinstance(raw, dict) else {}
-                raw["sends"] = sends
-                atomic_write_json(log_path, raw)
-        else:
-            st["sends"].remove(rec)
-        fixed += 1
-    if fixed:
-        save_state(st)
-    return fixed
+    """At start-up: every send a dead process left unfinished becomes an unconfirmed intent and is looked up in Gmail Sent. Returns how many were settled."""
+    return reconcile_outbox(now, st, startup=True, log_path=log_path)
 
 
 # -- the plan (dry run) ---------------------------------------------------------------------------------------------------------------
@@ -1667,7 +2139,10 @@ _QUOTE_CUT = re.compile(r"(?im)^(?:>.*|on .{5,120} wrote:\s*|-{2,}\s*original me
                         r"get outlook for .*)$")
 _AUTO = re.compile(r"(?i)\b(?:out of office|automatic reply|auto-?reply|autoreply|vacation|away from (?:my )?(?:desk|office))\b")
 _REAL_BOUNCE_SENDER = re.compile(r"(?i)^(?:mailer-daemon|postmaster)@")
-_SOFT = re.compile(r"\b4\.\d\.\d\b|\b5\.2\.2\b|did not accept our requests to connect|misconfigured|mailbox (?:is )?full|over quota", re.I)
+_SOFT = re.compile(r"\b4\.\d\.\d\b|did not accept our requests to connect|misconfigured", re.I)
+# a full inbox (552 5.2.2 / 452 4.2.2 / over quota) is temporary: 7 days of backoff, never counted toward a bounce pause
+_FULL = re.compile(r"\b[45]\.2\.2\b|mailbox (?:is )?full|inbox (?:is )?full|over quota|quota exceeded", re.I)
+FULL_BACKOFF_DAYS = 7
 _DELAY = re.compile(r"(?i)delivery status notification \(delay\)|delivery incomplete|action:\s*delayed|will retry")
 
 
@@ -1678,13 +2153,15 @@ def strip_quoted(text: str, limit: int = 1500) -> str:
 
 
 def classify_bounce(text: str, subject: str = "") -> tuple[str, str]:
-    """(kind, code): "delay" (not a bounce), "block" (Google's own), "soft" (not counted), "hard" (counts)."""
+    """(kind, code): "delay" (not a bounce), "block" (Google's own), "full" (mailbox full: 7-day backoff), "soft" (not counted), "hard" (counts; permanent)."""
     full = f"{subject}\n{text}"
     if _DELAY.search(full) and not re.search(r"(?i)action:\s*failed|wasn'?t delivered|undeliverable|failure", full):
         return "delay", ""
     code = cold_guard.google_block_code(full)
     if code:
         return "block", code
+    if _FULL.search(full) and not mail.hard_bounce_text(full):
+        return "full", "5.2.2" if "5.2.2" in full else "4.2.2" if "4.2.2" in full else ""
     if _SOFT.search(full) and not mail.hard_bounce_text(full):
         return "soft", ""
     return "hard", ""
@@ -1751,34 +2228,40 @@ def suppress_global(st: dict[str, Any], *, addresses: Any = (), domains: Any = (
     Voice path) and, when anything was new, SAVE the state before returning: every caller does this BEFORE it creates an alert, a queue row or a draft, so a later "send it" /
     a crash / a second process can never act on a suppressed contact. Phones go to `do_not_contact_phones` (the operator's own numbers never do). Returns how many entries
     were new."""
-    new = 0
-    dnc = st.setdefault("do_not_contact", [])
-    have = {str(e).strip().lower() for e in dnc}
-    for a in addresses:
-        a = str(a or "").strip().lower()
-        if a and "@" in a and a not in have:
-            dnc.append(a)
-            have.add(a)
-            new += 1
-    for d in domains:
-        d = f"@{str(d).strip().lower().lstrip('@')}"
-        if len(d) > 1 and d not in have:
-            dnc.append(d)
-            have.add(d)
-            new += 1
-    book = st.setdefault("do_not_contact_phones", [])
-    for ph in phones:
-        digits = gv.norm_phone(ph)
-        if digits and not hra.is_operator_phone(digits) and digits not in book:
-            book.append(digits)
-            new += 1
-    if new:
-        log_ = st.setdefault("suppression_log", [])
-        log_.append({"ts": utc_iso(now), "reason": reason, "new": new})            # counts and a reason code only
-        st["suppression_log"] = log_[-200:]
-        if save:
-            save_state(st)
-    return new
+    entries = [a for a in (str(a or "").strip().lower() for a in addresses) if a and "@" in a]
+    entries += [d for d in (f"@{str(d).strip().lower().lstrip('@')}" for d in domains) if len(d) > 1]
+    numbers = [n for n in (gv.norm_phone(p) for p in phones) if n and not hra.is_operator_phone(n)]
+
+    def apply(target: dict[str, Any]) -> int:
+        added = 0
+        dnc = target.setdefault("do_not_contact", [])
+        have = {str(e).strip().lower() for e in dnc}
+        for e in entries:
+            if e not in have:
+                dnc.append(e)
+                have.add(e)
+                added += 1
+        book = target.setdefault("do_not_contact_phones", [])
+        for n in numbers:
+            if n not in book:
+                book.append(n)
+                added += 1
+        if target.get("dnc_removed"):                           # a new stop request beats an earlier --undnc of the same address
+            target["dnc_removed"] = [e for e in target["dnc_removed"] if str(e).strip().lower() not in set(entries)]
+        if added:
+            target.setdefault("suppression_log", []).append({"ts": utc_iso(now), "reason": reason, "new": added})      # counts and a reason code only
+            target["suppression_log"] = target["suppression_log"][-200:]
+        return added
+
+    if not save:
+        return apply(st)
+    with file_lock("state"):                                    # the ledger on disk first (another process may be mid-cycle), then this caller's copy
+        disk = load_state()
+        on_disk = apply(disk)
+        if on_disk:
+            atomic_write_json(STATE_PATH, disk)
+        in_memory = apply(st)
+    return max(on_disk, in_memory)
 
 
 def notify_desktop(title: str, text: str) -> None:
@@ -1883,7 +2366,102 @@ def process_voice(hdr: Any, raw_text: str, st: dict[str, Any], book: dict[str, d
         summarize(subj, body)
         notify_desktop(f"CALL NOW: {place}", f"{who} {'; '.join(reasons)}" + (f". Call {gv.fmt_phone(phone)}" if phone else ""))
         log_hot("VOICE", place, mailbox.partition("@")[0], reasons)
+        if competing_deadline(theirs):
+            reasons = [*reasons, "competing-offer deadline"]
+        push_hot(mid=mid, mailbox=mailbox or "primary", partner=partner, state="", reasons=reasons)
     return out
+
+
+def match_inbound(st: dict[str, Any], book: dict[str, dict[str, Any]], sender: str, refs: str, subject: str, text: str = "",
+                  log_path: Path = LOG_PATH) -> dict[str, Any] | None:
+    """Which send is this message an answer to? {"who": recipient address, "info": record facts, "candidates": [streets] when it can't be told}, or None
+    when it is not ours. Order: the RFC thread headers (our exact Message-ID in In-Reply-To / References); then the one house this sender was written
+    about (Gmail dots and +tags ignored), narrowed by a street in the subject or their words; then a street in the subject. Two houses that stay possible
+    are never guessed between."""
+    records = [r for r in all_sends(st, log_path) if r.get("to") and (_is_sent_status(str(r.get("status") or "")) or str(r.get("status") or "").startswith("bounced"))]
+    by_mid = {str(r.get("message_id") or "").strip(): r for r in records if r.get("message_id")}
+    sender_norm = normalize_counterparty(sender)
+
+    def info_of(rec: dict[str, Any]) -> dict[str, Any]:
+        to = str(rec.get("to") or "").lower()
+        base = dict(book.get(to) or {})
+        base.update({"subject": rec.get("subject") or base.get("subject") or "", "street": rec.get("street") or street_of_subject(rec.get("subject")),
+                     "ts": rec.get("timestamp") or rec.get("ts") or "", "track": "partner" if is_partner(rec) else "deal"})
+        for k in ("state", "zip", "city", "county", "canonical_property_id"):
+            if rec.get(k):
+                base[k] = rec[k]
+            elif k == "canonical_property_id":
+                base.pop(k, None)
+        return base
+
+    def house(rec: dict[str, Any]) -> str:
+        return property_key({**rec, "street": rec.get("street") or street_of_subject(rec.get("subject"))})
+
+    def pick(cands: list[dict[str, Any]], who_default: str) -> dict[str, Any] | None:
+        houses: dict[str, dict[str, Any]] = {}
+        for r in cands:
+            houses[house(r)] = r                                # the latest record of each house
+        # records of the same street where one has no canonical id are the same house
+        for key in [k for k in houses if "|" not in k]:
+            if any("|" in other and other.split("|")[2] == key for other in houses):
+                houses.pop(key)
+        if len(houses) > 1:
+            for words in (subject, text):
+                named = [r for r in houses.values() if street_in(words, normalize_street(r.get("street") or street_of_subject(r.get("subject"))))]
+                if len(named) == 1:
+                    houses = {house(named[0]): named[0]}
+                    break
+        if len(houses) == 1:
+            rec = next(iter(houses.values()))
+            who = sender if sender in book else str(rec.get("to") or "").lower()
+            return {"who": who, "info": info_of(rec), "candidates": []}
+        if houses:
+            streets = sorted({str(r.get("street") or street_of_subject(r.get("subject"))) for r in houses.values()})
+            latest = list(houses.values())[-1]
+            info = info_of(latest)
+            info.pop("canonical_property_id", None)
+            info["street"] = ""
+            return {"who": who_default, "info": info, "candidates": streets}
+        return None
+
+    tokens = re.findall(r"<[^<>\s]+>", refs or "")
+    tokens = tokens[:1] + tokens[:0:-1]                          # In-Reply-To (given first), then References from the newest back
+    for mid in tokens:                                           # In-Reply-To is given first, then References: take the most specific that is ours
+        rec = by_mid.get(mid)
+        if rec is not None:
+            who = sender if sender in book else str(rec.get("to") or "").lower()
+            return {"who": who, "info": info_of(rec), "candidates": []}
+    mine = [r for r in records if normalize_counterparty(r.get("to")) == sender_norm]
+    if mine:
+        return pick(mine, sender)
+    if sender in book:                                          # known from the operator's log only
+        return {"who": sender, "info": dict(book[sender]), "candidates": []}
+    named = [r for r in records if not is_partner(r) and street_in(subject, normalize_street(r.get("street") or street_of_subject(r.get("subject"))))]
+    if named:
+        return pick(named, sender)
+    for addr, info in book.items():
+        if info.get("track") != "partner" and street_in(subject, normalize_street(info.get("street"))):
+            return {"who": addr, "info": dict(info), "candidates": []}
+    return None
+
+
+# A competing-offer deadline is the one reply that cannot wait for the evening: the agent is collecting offers now.
+_COMPETING = re.compile(r"(?i)highest (?:and|&) best|best (?:and|&) final|multiple offers|competing offer|other offers? (?:on the table|coming|in)|"
+                        r"offers? (?:are |is )?due|offer deadline|deadline (?:for|to submit) (?:all )?offers|all offers (?:must be )?(?:in|submitted) by")
+
+
+def competing_deadline(text: str) -> bool:
+    return bool(_COMPETING.search(" ".join(str(text or "").split())))
+
+
+def push_hot(*, mid: str, mailbox: str, partner: bool, state: str, reasons: list[str]) -> None:
+    """One phone push per hot reply. No name, address or number: those stay in the [CALL-NOW] e-mail."""
+    deadline = "competing-offer deadline" in reasons
+    who = "buyer" if partner else f"{state} seller-side".strip()
+    push_notify.send_push("Competing-offer deadline" if deadline else "Hot reply: call now",
+                          f"A {who} reply is in mailbox {mailbox.partition('@')[0] or 'primary'}: {'; '.join(reasons)}. Details are in your [CALL-NOW] e-mail.",
+                          priority="urgent" if deadline else "high", dedup_key=f"hot:{hashlib.sha1((mid or mailbox + '|'.join(reasons)).encode()).hexdigest()[:20]}",
+                          click_url=push_notify.gmail_search("CALL-NOW"), tags=["telephone_receiver"])
 
 
 def learn_agent_phones(book: dict[str, dict[str, Any]], who: str, theirs: str, street: str) -> None:
@@ -1963,11 +2541,8 @@ def poll_inbox(st: dict[str, Any], book: dict[str, dict[str, Any]], now: datetim
                 return
             is_bounce = bool(_REAL_BOUNCE_SENDER.match(sender)) or bool(re.search(r"(?i)delivery status notification|undeliverable|mail delivery", subject))
             refs = f"{hdr.get('In-Reply-To') or ''} {hdr.get('References') or ''}"
-            ours = any((r.get("message_id") or "") and (r.get("message_id") in refs) for r in st["sends"])
-            from_known = sender in book
-            street_hit = next((a for a, info in book.items()
-                               if info.get("track") != "partner" and street_in(subject, normalize_street(info.get("street")))), None)
-            if not (is_bounce or from_known or ours or street_hit):
+            found = None if is_bounce else match_inbound(st, book, sender, refs, subject)
+            if not (is_bounce or found):
                 return
             typ, blob = conn.uid("fetch", str(uid), "(BODY.PEEK[]<0.60000>)")
             raw = b""
@@ -1982,7 +2557,7 @@ def poll_inbox(st: dict[str, Any], book: dict[str, dict[str, Any]], now: datetim
                 counts["bounces"] += 1
                 if kind != "delay" and who:
                     record_bounce(st, who, kind, now, code)
-                    if kind in ("hard", "block"):               # a permanent failure is a global suppression (st["bounced"] is by address, read by every mailbox): saved NOW
+                    if kind in ("hard", "block", "full"):       # a global quarantine / backoff (read by every mailbox): saved NOW
                         save_state(st)
                     counts["hard"] += 1 if kind == "hard" else 0
                     log(f"BOUNCE {kind} {who}")
@@ -1995,19 +2570,20 @@ def poll_inbox(st: dict[str, Any], book: dict[str, dict[str, Any]], now: datetim
                 if mid:
                     st["replies_seen"][mid] = utc_iso(now)
                 return
-            who = sender if from_known else (street_hit or sender)
-            info = book.get(who) or book.get(sender) or {}
-            street = info.get("street") or street_of_subject(subject)
-            partner = info.get("track") == "partner"
             theirs = strip_quoted(text)
-            if not partner:
+            found = match_inbound(st, book, sender, refs, subject, theirs) or found
+            who, info, candidates = found["who"], found["info"], found["candidates"]
+            street = info.get("street") or ("" if candidates else street_of_subject(subject))
+            label = street or (f"one of {len(candidates)} houses: {'; '.join(candidates[:4])}" if candidates else street_of_subject(subject))
+            partner = info.get("track") == "partner"
+            if not partner and street:
                 learn_agent_phones(book, who if who in book else sender, theirs, street)
             said = classify_thread_status(theirs)
             if said and street and not partner:
-                set_thread_status(street, said, "their reply says so", "reply")     # never overwrites what the operator marked
+                set_thread_status(street, said, "their reply says so", "reply", canonical=info.get("canonical_property_id"))   # never overwrites the operator's mark
                 counts["marked_" + said] = counts.get("marked_" + said, 0) + 1
             opted_out = is_opt_out(theirs)
-            was_suppressed = is_suppressed(st, sender, who, domain=False)     # stopped earlier (by e-mail, by text, on any mailbox): a later "send it" never raises a [CALL-NOW]
+            was_suppressed = is_suppressed(st, sender, who, domain=False) or is_suppressed(load_state(), sender, who, domain=False)   # fresh: another process too
             if opted_out:                                       # CAN-SPAM: honored at once, for EVERY mailbox (the list is by address) and SAVED before any alert is built
                 doms = opt_out_domains(sender, who)             # and their firm: nobody else at that company is written to either
                 suppress_global(st, addresses={sender, who}, domains=doms, reason="opt_out:email", now=now)
@@ -2015,22 +2591,31 @@ def poll_inbox(st: dict[str, Any], book: dict[str, dict[str, Any]], now: datetim
                     log(f"OPT-OUT domain @{dom}: added to do-not-contact (not a free-mail or national-franchise domain)")
                 counts["opt_outs"] = counts.get("opt_outs", 0) + 1
                 log(f"OPT-OUT {sender}: added to do-not-contact")
-            hot = hot_signal(theirs) if HOT_ALERTS and not opted_out and not was_suppressed else []
+            try:
+                sent_at = email.utils.parsedate_to_datetime(str(hdr.get("Date") or ""))
+                sent_at = sent_at if sent_at.tzinfo else sent_at.replace(tzinfo=timezone.utc)
+            except (TypeError, ValueError):
+                sent_at = now
+            fresh = now.astimezone(timezone.utc) - sent_at.astimezone(timezone.utc) <= timedelta(hours=HOT_MAX_AGE_HOURS)
+            hot = hot_signal(theirs) if HOT_ALERTS and fresh and not opted_out and not was_suppressed else []
+            if HOT_ALERTS and fresh and not opted_out and not was_suppressed and competing_deadline(theirs):
+                hot = [*hot, "competing-offer deadline"]
             phones = phones_in(theirs)
             if hot:                                             # the operator should call while the agent is still at the desk: ONE crisp [CALL-NOW] first
                 counts["hot"] = counts.get("hot", 0) + 1
-                cn_subj, cn_body = hra.build_call_now(street=street, sender_name=hra.display_name(str(hdr.get("From") or ""), sender), sender=sender, reasons=hot, text=theirs,
+                cn_subj, cn_body = hra.build_call_now(street=label, sender_name=hra.display_name(str(hdr.get("From") or ""), sender), sender=sender, reasons=hot, text=theirs,
                                                       mailbox=user, phones=phones, listing_phone=str(info.get("phone") or ""), hub=str(info.get("hub") or ""), partner=partner)
                 summarize(cn_subj, cn_body)
-                notify_desktop(f"CALL NOW: {street}", f"{'; '.join(hot)}" + (f". Call {phones[0]}" if phones else ""))
-                log_hot("PARTNER" if partner else "DEAL", street, user.partition("@")[0], hot)
-            subj, body = deal_reply_body(street, sender, str(hdr.get("Date") or ""), theirs, info.get("subject", ""),
+                notify_desktop(f"CALL NOW: {label}", f"{'; '.join(hot)}" + (f". Call {phones[0]}" if phones else ""))
+                log_hot("PARTNER" if partner else "DEAL", label, user.partition("@")[0], hot)
+                push_hot(mid=mid, mailbox=user, partner=partner, state=str(info.get("state") or ""), reasons=hot)
+            subj, body = deal_reply_body(label, sender, str(hdr.get("Date") or ""), theirs, info.get("subject", ""),
                                          info.get("ts", ""), tag=PARTNER_TAG if partner else SELF_TAG, mailbox=user, opted_out=opted_out)
             if not primary_mailbox:
                 subj = f"{subj} [via {user.partition('@')[0]}]"
             summarize(subj, body)
             counts["replies"] += 1
-            tkey = tm.thread_key(normalize_street(street))
+            tkey = tm.thread_key(normalize_street(street), info.get("canonical_property_id"))
             tm.record("reply", event_ts=now, thread_key=tkey, mailbox_id=(account.id if account else "primary"), state=info.get("state"), channel="email",
                       distress_segment=("buyer" if partner else None), detail=("optout" if opted_out else None), dedupe=f"reply:{tm.mid_key(mid)}")
             if opted_out:
@@ -2070,16 +2655,25 @@ def mail_self(subject: str, body: str) -> None:
     user, _pw = mail.primary_credentials()
     msg, _mid = build_message(user, subject, body, cold=False)
     send_smtp(msg)
+    if subject.startswith("[READY-TO-SIGN]"):                  # a binding offer is waiting for the operator's yes
+        push_notify.send_push("Offer ready for your approval", "A seller agreed to terms: review the [READY-TO-SIGN] e-mail. Nothing is signed or sent without you.",
+                              priority="high", dedup_key=f"ready:{hashlib.sha1(subject.encode()).hexdigest()[:20]}", click_url=push_notify.gmail_search("READY-TO-SIGN"),
+                              tags=["memo"])
+
+
+def regime(now: datetime) -> str:
+    """"business" (Monday-Saturday 8:30 AM-6:00 PM ET) or "off" (evenings, nights, Sundays)."""
+    n = now.astimezone(ET)
+    lo = n.replace(hour=BUSINESS_HOURS[0][0], minute=BUSINESS_HOURS[0][1], second=0, microsecond=0)
+    hi = n.replace(hour=BUSINESS_HOURS[1][0], minute=BUSINESS_HOURS[1][1], second=0, microsecond=0)
+    return "business" if n.weekday() < 6 and lo <= n < hi else "off"
 
 
 def poll_due(st: dict[str, Any], now: datetime) -> bool:
-    n = now.astimezone(ET)
-    lo = n.replace(hour=POLL_START[0], minute=POLL_START[1], second=0, microsecond=0)
-    hi = n.replace(hour=POLL_END[0], minute=POLL_END[1], second=0, microsecond=0)
-    if not (lo <= n < hi):
-        return False
+    """Every inbox, around the clock: every 5 minutes in business hours, every 15 minutes at night and on Sundays."""
     last = parse_iso(st["poll"].get("last_poll"))
-    return last is None or now.astimezone(timezone.utc) - last >= POLL_EVERY
+    every = POLL_EVERY if regime(now) == "business" else POLL_EVERY_OFF
+    return last is None or now.astimezone(timezone.utc) - last >= every
 
 
 READ_FAIL_RED = 2                       # consecutive failed authenticated reads of one mailbox before it is RED
@@ -2091,7 +2685,8 @@ def mailbox_read_health(st: dict[str, Any], now: datetime, accounts: list[Accoun
     healthy; this reads the per-account checkpoint `tick_poll` writes only after a successful read (`last_auth_read_ok`) and the consecutive failure count."""
     out: dict[str, dict[str, Any]] = {}
     n = now.astimezone(ET)
-    in_window = POLL_START <= (n.hour, n.minute) < POLL_END
+    continuous = (st.get("runner") or {}).get("mode") == "continuous"     # the 24/7 runner reads at night too
+    in_window = continuous or POLL_START <= (n.hour, n.minute) < POLL_END
     attempt = parse_iso((st.get("poll") or {}).get("last_poll"))
     for a in accounts if accounts is not None else load_accounts():
         astate = (st.get("accounts") or {}).get(a.id) or {}
@@ -2357,7 +2952,10 @@ _FAR_FUTURE = datetime(9999, 1, 1, tzinfo=timezone.utc)
 def touch2_not_before() -> datetime | None:
     """No Touch-2 bump before this moment (None = none). The control file wins when it exists (so the pause can change with no code change and
     no restart); a missing OR unreadable file falls back to TOUCH2_NOT_BEFORE_DEFAULT, so a corrupt file never lifts the pause."""
-    raw = read_json(TOUCH2_CONTROL_PATH, None) if TOUCH2_CONTROL_PATH.exists() else None
+    try:
+        raw = read_json(TOUCH2_CONTROL_PATH, None) if TOUCH2_CONTROL_PATH.exists() else None
+    except safe_state.StateCorrupt:
+        raw = None                                              # fail closed: the default pause below
     if isinstance(raw, dict):
         if raw.get("paused"):
             return _FAR_FUTURE
@@ -2437,7 +3035,7 @@ def touch2_due(st: dict[str, Any], now: datetime) -> list[dict[str, Any]]:
     A listing already bumped (`touch2_sent`, the send record's `touch2_sent_at`, or any Touch-2 record, even an unfinished "sending" one) never is again."""
     done_streets = set((st.get("touch2_sent") or {}).keys())
     done_ids = {r.get("touch2_of") for r in st["sends"] if r.get("kind") == "touch2"}
-    done_streets |= {r.get("street_key") or normalize_street(r.get("street")) for r in st["sends"] if r.get("kind") == "touch2"}
+    done_streets |= {r.get("canonical_property_id") or r.get("street_key") or normalize_street(r.get("street")) for r in st["sends"] if r.get("kind") == "touch2"}
     now_utc = now.astimezone(timezone.utc)
     out = []
     for r in st["sends"]:
@@ -2449,7 +3047,8 @@ def touch2_due(st: dict[str, Any], now: datetime) -> list[dict[str, Any]]:
         age = now_utc - ts
         if age < timedelta(hours=TOUCH2_AFTER_HOURS) or age > timedelta(days=TOUCH2_MAX_AGE_DAYS) or weekdays_between(ts, now) < TOUCH2_MIN_WEEKDAYS:
             continue
-        if r.get("touch2_sent_at") or r.get("message_id") in done_ids or normalize_street(r.get("street")) in done_streets:
+        keys = {normalize_street(r.get("street")), r.get("canonical_property_id")} - {None, ""}
+        if r.get("touch2_sent_at") or r.get("message_id") in done_ids or keys & done_streets:
             continue
         out.append(r)
     return sorted(out, key=lambda r: r["timestamp"])
@@ -2467,7 +3066,8 @@ def touch2_item(rec: dict[str, Any], qitem: dict[str, Any] | None) -> dict[str, 
     body = clean_footer(TOUCH2_TEXT.format(first=hc.first_name(qitem.get("agent_name")), address=rec.get("street")) + "\n\n" + tail)
     body = ensure_state_disclosure(body, rec.get("state") or qitem.get("state"), sg.LISTING_INQUIRY)       # Indiana: the statutory sentence + legal names
     return {"id": f"T2-{key}", "track": "deal", "kind": "touch2", "to": rec["to"], "subject": subject, "body": body, "street": rec.get("street"),
-            "street_key": key, "state": rec.get("state") or qitem.get("state"), "city": qitem.get("city"), "timezone": qitem.get("timezone"),
+            "street_key": key, "state": rec.get("state") or qitem.get("state"), "city": rec.get("city") or qitem.get("city"), "timezone": qitem.get("timezone"),
+            "zip": rec.get("zip") or qitem.get("zip"), "county": rec.get("county"), "canonical_property_id": rec.get("canonical_property_id"),
             "in_reply_to": rec.get("message_id"), "touch2_of": rec.get("message_id")}
 
 
@@ -2508,14 +3108,16 @@ def load_thread_status() -> dict[str, dict[str, Any]]:
     return raw if isinstance(raw, dict) else {}
 
 
-def set_thread_status(street: str, status: str, note: str = "", src: str = "operator", *, keep_operator: bool = True) -> str:
-    """Record a thread's status under its normalized street. A reply-derived status never overwrites one the operator set. Returns the key."""
+def set_thread_status(street: str, status: str, note: str = "", src: str = "operator", *, keep_operator: bool = True, canonical: str | None = None) -> str:
+    """Record a thread's status: under the house's canonical identity when it is known (the same street elsewhere is not touched), else under the
+    normalized street. A reply-derived status never overwrites one the operator set (by street or by house). Returns the key."""
     if status not in THREAD_STATUSES:
         raise ValueError(f"status must be one of {', '.join(THREAD_STATUSES)}")
-    key = normalize_street(street)
+    street_key = normalize_street(street)
+    key = canonical or street_key
     with file_lock("threads"):
         book = load_thread_status()
-        if keep_operator and src != "operator" and (book.get(key) or {}).get("src") == "operator":
+        if keep_operator and src != "operator" and any((book.get(k) or {}).get("src") == "operator" for k in (key, street_key)):
             return key
         book[key] = {"status": status, "note": note[:160], "src": src, "set": utc_iso(datetime.now(timezone.utc))}
         atomic_write_json(THREAD_STATUS_PATH, book)
@@ -2525,6 +3127,16 @@ def set_thread_status(street: str, status: str, note: str = "", src: str = "oper
 def thread_status_of(key: str, book: dict[str, dict[str, Any]] | None = None) -> dict[str, Any] | None:
     book = load_thread_status() if book is None else book
     return book.get(key)
+
+
+def status_for(rec: dict[str, Any] | None, book: dict[str, dict[str, Any]] | None = None) -> dict[str, Any] | None:
+    """The status of THIS house: its own canonical entry, else a street entry (what the operator marks, and older reply marks)."""
+    book = load_thread_status() if book is None else book
+    it = rec or {}
+    canonical = it.get("canonical_property_id")
+    if canonical and canonical in book:
+        return book[canonical]
+    return book.get(normalize_street(it.get("street"))) if it.get("street") else None
 
 
 def our_message_ids(st: dict[str, Any]) -> set[str]:
@@ -2570,7 +3182,7 @@ def touch2_skip_reason(rec: dict[str, Any], *, ctx: Context | None, queue: list[
     qitem = next((i for i in queue if i.get("street_key") == key or i.get("to") == to), None)
     if qitem and (qitem.get("held") or qitem.get("hand_only")):
         return "held or hand-only"
-    status = thread_status_of(key, statuses)
+    status = status_for(rec, statuses)
     if status:
         return f"marked {status['status']}" + (f" ({status['src']})" if status.get("src") else "")
     acct = rec_account(rec)
@@ -2778,7 +3390,7 @@ def crm_snapshot(st: dict[str, Any], now: datetime, inbound: dict[str, Any], que
         if r.get("kind") == "touch2" or is_partner(r) or r.get("status") != "sent" or r.get("touch2_sent_at") or r in due:
             continue
         ts = parse_iso(r.get("timestamp"))
-        if ts is None or now_utc - ts > timedelta(days=TOUCH2_MAX_AGE_DAYS) or normalize_street(r.get("street")) in (st.get("touch2_sent") or {}):
+        if ts is None or now_utc - ts > timedelta(days=TOUCH2_MAX_AGE_DAYS) or {normalize_street(r.get("street")), r.get("canonical_property_id")} & set(st.get("touch2_sent") or {}):
             continue
         why = touch2_skip_reason(r, ctx=None, queue=queue_all, inbound_by_acct=inbound_ok, unreadable=plan.unreadable, sent=sent, own=own_set, our_mids=mids, statuses=statuses)
         if why:                                                 # not yet due, but already answered / marked: never listed as waiting
@@ -2897,7 +3509,7 @@ def export_crm(now: datetime | None = None, *, path: Path | None = None) -> dict
 
 def atomic_write_json_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     with open(tmp, "w", encoding="utf-8") as fh:
         fh.write(text)
         fh.flush()
@@ -3104,6 +3716,419 @@ def tick_watchdog(now: datetime, st: dict[str, Any] | None = None) -> dict[str, 
     return out or None
 
 
+# -- the 24/7 runtime: one owner, wake-up safety, hooks, the dead-man's switch ------------------------------------------------------
+def ownership_block() -> str | None:
+    """Why THIS machine must not send at all: the other one holds the queue (data/CLOUD_ACTIVE on the Mac, data/MAC_ACTIVE on the VM)."""
+    if sys.platform == "darwin" and (OWNER_DIR / "CLOUD_ACTIVE").exists():
+        return "the cloud VM owns the send queue (data/CLOUD_ACTIVE): bring its state back with deploy/sync_to_cloud.sh --rollback, or deploy/install_mac_runner.sh install --adopt-local-state"
+    if sys.platform.startswith("linux") and (OWNER_DIR / "MAC_ACTIVE").exists():
+        return "the Mac owns the send queue (data/MAC_ACTIVE)"
+    return None
+
+
+WRITER_STALE = timedelta(minutes=15)
+
+
+class WriterBusy(RuntimeError):
+    """Another live runner owns the queue."""
+
+
+class WriterLost(RuntimeError):
+    """The lock no longer names this process: stop at once."""
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _pid_command(pid: int) -> str:
+    try:
+        return subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=10).stdout.strip()
+    except Exception:                                           # noqa: BLE001 - can't tell: the caller treats a live pid as a live runner
+        return "national_autopilot"
+
+
+def machine_id() -> str:
+    """A stable id of this computer (the macOS hostname changes with the network, so it is never used to decide)."""
+    raw = ""
+    try:
+        if sys.platform == "darwin":
+            out = subprocess.run(["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"], capture_output=True, text=True, timeout=10).stdout
+            m = re.search(r'"IOPlatformUUID" = "([^"]+)"', out)
+            raw = m.group(1) if m else ""
+        else:
+            raw = Path("/etc/machine-id").read_text().strip()
+    except Exception:                                           # noqa: BLE001
+        raw = ""
+    return hashlib.sha1((raw or socket.gethostname()).encode()).hexdigest()[:16]
+
+
+def git_sha() -> str:
+    try:
+        return subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=str(ROOT), capture_output=True, text=True, timeout=10).stdout.strip() or "unknown"
+    except Exception:                                           # noqa: BLE001
+        return "unknown"
+
+
+class WriterLock:
+    """state/writer.lock = {host, machine, pid, git_sha, started_at_utc, heartbeat_utc, token}: who owns the send queue. Taking it, and every check, happens
+    under an flock, so two processes can never both win. A lock whose process is alive and is a runner is NEVER taken, whatever its heartbeat says (a hung
+    runner must be killed, not doubled). A dead pid, a pid reused by another program, or another machine's lock with a stale heartbeat is taken over."""
+
+    def __init__(self, directory: Path | None = None, *, pid: int | None = None, alive: Callable[[int], bool] = _pid_alive,
+                 command: Callable[[int], str] = _pid_command, machine: str | None = None):
+        self.dir = Path(directory or STATE_DIR)
+        self.path = self.dir / "writer.lock"
+        self.pid = pid or os.getpid()
+        self.alive, self.command = alive, command
+        self.machine = machine or machine_id()
+        self.token = hashlib.sha1(f"{self.pid}|{time.time_ns()}|{random.random()}".encode()).hexdigest()[:16]
+
+    @contextlib.contextmanager
+    def _guard(self):
+        self.dir.mkdir(parents=True, exist_ok=True)
+        with open(self.dir / ".writer.guard", "a+") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh, fcntl.LOCK_UN)
+
+    def read(self) -> dict[str, Any] | None:
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            return raw if isinstance(raw, dict) else {"damaged": True}
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError):
+            return {"damaged": True}
+
+    def _write(self, info: dict[str, Any]) -> None:
+        tmp = self.path.with_name(f"writer.lock.{self.pid}.tmp")
+        tmp.write_text(json.dumps(info), encoding="utf-8")
+        os.replace(tmp, self.path)
+
+    def holder_is_live(self, info: dict[str, Any], now: datetime) -> bool:
+        if info.get("damaged"):                                 # unreadable: assume someone holds it until it has been untouched for a while
+            try:
+                return now.timestamp() - self.path.stat().st_mtime < WRITER_STALE.total_seconds()
+            except OSError:
+                return False
+        pid = int(info.get("pid") or 0)
+        if info.get("machine") == self.machine:
+            return pid != self.pid and pid > 0 and self.alive(pid) and "national_autopilot" in self.command(pid)
+        beat = parse_iso(info.get("heartbeat_utc"))
+        return bool(beat) and now.astimezone(timezone.utc) - beat < WRITER_STALE
+
+    def acquire(self, now: datetime | None = None) -> dict[str, Any]:
+        now = now or datetime.now(timezone.utc)
+        with self._guard():
+            info = self.read()
+            if info is not None and self.holder_is_live(info, now):
+                raise WriterBusy(f"held by pid {info.get('pid')} on {info.get('host')} since {info.get('started_at_utc')}"
+                                 if not info.get("damaged") else "the lock file is unreadable and was written minutes ago")
+            if info is not None:
+                log(f"taking over a stale writer lock (pid {info.get('pid')} on {info.get('host')}, last heartbeat {info.get('heartbeat_utc')})", "warning")
+            mine = {"host": socket.gethostname(), "machine": self.machine, "pid": self.pid, "git_sha": git_sha(), "started_at_utc": utc_iso(now),
+                    "heartbeat_utc": utc_iso(now), "token": self.token}
+            self._write(mine)
+        return mine
+
+    def verify(self) -> bool:
+        info = self.read() or {}
+        return info.get("token") == self.token and int(info.get("pid") or 0) == self.pid and info.get("machine") == self.machine
+
+    def heartbeat(self, now: datetime | None = None) -> None:
+        with self._guard():
+            if not self.verify():
+                raise WriterLost("the writer lock now names someone else")
+            self._write({**(self.read() or {}), "heartbeat_utc": utc_iso(now)})
+
+    def release(self) -> None:
+        with self._guard():
+            if self.verify():
+                self.path.unlink(missing_ok=True)
+
+
+# Sleep and wake: after the lid was closed, nothing is sent until the inboxes have been read again (an opt-out may be waiting) and a settling pause has passed.
+WAKE_SKEW_SECONDS = 90                  # wall clock ran this much further than the process clock: the Mac slept
+WAKE_GAP_SECONDS = 600                  # ... or a cycle came back this much later than expected
+WAKE_SETTLE_SECONDS = (180, 600)        # no cold mail for 3-10 minutes after waking; then the normal random spacing
+
+
+class WakeClock:
+    def __init__(self, wall: Callable[[], float] = time.time, mono: Callable[[], float] = time.monotonic):
+        self.wall, self.mono = wall, mono
+        self.last: tuple[float, float] | None = None
+
+    def tick(self, expected: float) -> float:
+        """Seconds slept since the last tick (0.0 = no jump)."""
+        w, m = self.wall(), self.mono()
+        prev, self.last = self.last, (w, m)
+        if prev is None:
+            return 0.0
+        wall_gap, mono_gap = w - prev[0], m - prev[1]
+        return wall_gap if (wall_gap - mono_gap > WAKE_SKEW_SECONDS or wall_gap > expected + WAKE_GAP_SECONDS) else 0.0
+
+
+def note_wake(st: dict[str, Any], now: datetime, slept_seconds: float, rng: random.Random | None = None) -> None:
+    """Backlogged sends never burst out: every mailbox waits out a random settling pause, then keeps its normal spacing; each inbox must be read first."""
+    hold = utc_iso(now + timedelta(seconds=(rng or random).uniform(*WAKE_SETTLE_SECONDS)))
+    st["wake"] = {"at": utc_iso(now), "hold_until": hold, "slept_minutes": round(slept_seconds / 60)}
+    st["next_send_after"] = max(str(st.get("next_send_after") or ""), hold)
+    for a in load_accounts():
+        state = acct_state(st, a.id)
+        state["next_send_after"] = max(str(state.get("next_send_after") or ""), hold)
+    st["idle_check_after"] = None
+    st["poll"]["last_poll"] = None                              # read every inbox on this very cycle
+
+
+def wake_hold(st: dict[str, Any], now: datetime) -> str | None:
+    wake = st.get("wake") or {}
+    until = parse_iso(wake.get("hold_until"))
+    if until and now.astimezone(timezone.utc) < until:
+        why = f"waking from sleep ({wake.get('slept_minutes')} minutes)" if wake.get("slept_minutes") else "waking from sleep or a restart"
+        return f"{why}: settling until {until.astimezone(ET):%-I:%M %p} ET"
+    return None
+
+
+def woke_recently(st: dict[str, Any], now: datetime, within: timedelta = timedelta(hours=1)) -> bool:
+    at = parse_iso((st.get("wake") or {}).get("at"))
+    return bool(at) and now.astimezone(timezone.utc) - at < within
+
+
+def read_since_wake(st: dict[str, Any], account_id: str, now: datetime) -> bool:
+    at = parse_iso((st.get("wake") or {}).get("at"))
+    if not at or now.astimezone(timezone.utc) - at > timedelta(hours=24):
+        return True
+    last = parse_iso(((st.get("accounts") or {}).get(account_id) or {}).get("last_auth_read_ok"))
+    return bool(last) and last >= at
+
+
+CAFFEINE_ENABLED = True                  # tests turn it off (a test must never start a real caffeinate)
+
+
+class Caffeine:
+    """`caffeinate -i -s -w <our pid>` while on AC power; released on battery (a closed lid still sleeps the Mac: keep it open and plugged in)."""
+
+    def __init__(self, run: Callable[..., Any] = subprocess.run, popen: Callable[..., Any] = subprocess.Popen):
+        self.run, self.popen = run, popen
+        self.proc: Any = None
+        self.checked = 0.0
+
+    def on_ac(self) -> bool:
+        try:
+            return "'AC Power'" in self.run(["pmset", "-g", "batt"], capture_output=True, text=True, timeout=10).stdout
+        except Exception:                                       # noqa: BLE001
+            return False
+
+    def update(self, *, force: bool = False) -> None:
+        if not CAFFEINE_ENABLED or sys.platform != "darwin" or (not force and time.monotonic() - self.checked < 60):
+            return
+        self.checked = time.monotonic()
+        alive = self.proc is not None and self.proc.poll() is None
+        if self.on_ac():
+            if not alive:
+                with contextlib.suppress(Exception):
+                    self.proc = self.popen(["/usr/bin/caffeinate", "-i", "-s", "-w", str(os.getpid())])
+                    log("on AC power: caffeinate holds the Mac awake")
+        elif alive:
+            self.stop()
+            log("on battery: caffeinate released (the Mac may idle-sleep; sends pause and resume safely)", "warning")
+
+    def stop(self) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            with contextlib.suppress(Exception):
+                self.proc.terminate()
+        self.proc = None
+
+
+# Optional hooks: other modules (the CEO brain, public-data enrichment, queue refill, the EMD tracker) plug in without this file naming their functions.
+# A module takes part by defining  RUNNER_HOOKS = {"brain_30m": fn, ...}  with fn(now: datetime) -> None, or an operator sets RUNNER_HOOK_<KIND> in .env to a
+# command (`RUNNER_HOOK_BRAIN_30M=scripts/autonomous_brain.py --tick`). Each hook runs as its own process: a crash or a hang never touches the sender.
+HOOK_MODULES = ("engine/ceo_negotiator.py", "engine/ceo_research_tools.py", "engine/emd_tracker.py", "engine/executive_digest.py",
+                "engine/public_data_enricher.py", "engine/free_lead_sourcing.py")
+HOOKS: dict[str, dict[str, Any]] = {
+    "brain_30m": {"regime": "business", "every": 30},
+    "emd_check": {"regime": "business", "every": 60},
+    "enrich": {"regime": "off", "every": 240},
+    "queue_refill": {"regime": "off", "every": 240},
+    "brain_strategy": {"at": ((22, 0), (5, 30))},               # the overnight strategy cycle
+}
+STRATEGY_WINDOW = timedelta(minutes=90)
+HOOKS_ENABLED = True                    # tests turn it off
+_HOOK_PROCS: dict[str, Any] = {}
+
+
+def hook_modules() -> list[str]:
+    out = []
+    for rel in HOOK_MODULES:
+        with contextlib.suppress(OSError):
+            if "RUNNER_HOOKS" in (ROOT / rel).read_text(encoding="utf-8"):
+                out.append(rel)
+    return out
+
+
+def hook_argv(kind: str) -> list[str] | None:
+    command = (os.environ.get(f"RUNNER_HOOK_{kind.upper()}") or "").strip()
+    if command:
+        parts = shlex.split(command)
+        if parts and (ROOT / parts[0]).exists():
+            return [sys.executable, str(ROOT / parts[0]), *parts[1:]]
+        return None
+    return [sys.executable, str(Path(__file__).resolve()), "--run-hook", kind] if hook_modules() else None
+
+
+def hook_slot(kind: str, now: datetime, ran: str | None) -> str | None:
+    """The key of the run that is due now (None = nothing due)."""
+    spec = HOOKS[kind]
+    n = now.astimezone(ET)
+    if "at" in spec:
+        for h, m in spec["at"]:
+            for day in (n, n - timedelta(days=1)):
+                at = day.replace(hour=h, minute=m, second=0, microsecond=0)
+                key = f"{at:%Y-%m-%dT%H:%M}"
+                if at <= n < at + STRATEGY_WINDOW and ran != key:
+                    return key
+        return None
+    if regime(now) != spec["regime"]:
+        return None
+    last = parse_iso(ran)
+    return utc_iso(now) if last is None or now.astimezone(timezone.utc) - last >= timedelta(minutes=spec["every"]) else None
+
+
+def tick_hooks(now: datetime, st: dict[str, Any]) -> dict[str, str] | None:
+    if not HOOKS_ENABLED:
+        return None
+    from core.config import load_dotenv
+    load_dotenv()
+    started: dict[str, str] = {}
+    ran = st.setdefault("hooks", {})
+    changed = False
+    for kind in HOOKS:
+        key = hook_slot(kind, now, ran.get(kind))
+        if key is None:
+            continue
+        running = _HOOK_PROCS.get(kind)
+        if running is not None and running.poll() is None:
+            continue
+        argv = hook_argv(kind)
+        ran[kind] = key
+        changed = True
+        if argv is None:
+            continue                                            # not merged / not configured: nothing to do, quietly
+        try:
+            LOGS_DIR.mkdir(parents=True, exist_ok=True)
+            target = LOGS_DIR / "hooks.log"
+            if target.exists() and target.stat().st_size > 5 * 1024 * 1024:
+                os.replace(target, target.with_name("hooks.log.1"))
+            with open(target, "a") as out:
+                _HOOK_PROCS[kind] = subprocess.Popen(argv, cwd=str(ROOT), stdout=out, stderr=out, start_new_session=True)
+            started[kind] = "started"
+            log(f"hook {kind} started")
+        except Exception as exc:                                # noqa: BLE001 - a hook never stops the sender
+            log(f"hook {kind} did not start: {type(exc).__name__}", "warning")
+            started[kind] = "failed"
+    if changed:
+        save_state(st)
+    return started or None
+
+
+def run_hook(kind: str) -> int:
+    """`--run-hook KIND` (its own process): call every module's RUNNER_HOOKS[KIND]. One failing module never skips the next."""
+    import importlib
+    rc = 0
+    for rel in hook_modules():
+        name = rel[:-3].replace("/", ".")
+        try:
+            fn = getattr(importlib.import_module(name), "RUNNER_HOOKS", {}).get(kind)
+            if fn:
+                fn(now_et())
+                log(f"hook {kind}: {name} done")
+        except Exception as exc:                                # noqa: BLE001
+            log(f"hook {kind}: {name} failed ({type(exc).__name__}: {mail.redact(str(exc))[:160]})", "error")
+            rc = 1
+    return rc
+
+
+PING_EVERY = timedelta(minutes=5)
+_PINGED: dict[str, datetime] = {}
+
+
+def heartbeat_ping(now: datetime, *, ok: bool, why: str = "") -> bool:
+    """The external dead-man's switch: `ok` every few minutes while healthy (a silent Mac trips it), `/fail` on a critical failure."""
+    status = "ok" if ok else "fail"
+    last = _PINGED.get(status)
+    if last and now - last < PING_EVERY:
+        return False
+    if not push_notify.ping_healthcheck(status, why or f"runner ok, {regime(now)} regime"):
+        return False
+    _PINGED[status] = now
+    _PINGED.pop("fail" if ok else "ok", None)                   # a change of state is reported at once next time
+    return True
+
+
+def pass_health(st: dict[str, Any], now: datetime) -> tuple[bool, str]:
+    red = {k: v for k, v in mailbox_read_health(st, now).items() if not v["healthy"]}
+    return (False, "mailbox reads failing: " + ", ".join(red)) if red else (True, "")
+
+
+# -- the one-screen health table -----------------------------------------------------------------------------------------------------
+SNAPSHOT_EVERY = timedelta(minutes=15)
+
+
+def _short_et(ts: str | None) -> str | None:
+    dt = parse_iso(ts)
+    return f"{dt.astimezone(ET):%a %H:%M}" if dt else None
+
+
+def status_rows(st: dict[str, Any], now: datetime, *, queue: list[dict[str, Any]] | None = None,
+                partner_queue: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """mailbox | last authenticated read | last accepted send | 7-day hard bounces | sent/cap | items it could send now | held | unconfirmed | writer | health.
+    Reads files only (no network, no DNS)."""
+    queue = load_queue() if queue is None else queue
+    partner_queue = load_partner_queue() if partner_queue is None else partner_queue
+    ctx = Context.build(st, SentIndex(), check_dns=False)
+    attempts = st.get("attempts") or {}
+
+    def sendable(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [i for i in items if attempts.get(i.get("id") or i["street_key"], 0) < MAX_ATTEMPTS and refusal(i, ctx, now) is None]
+
+    deals, partners = sendable(queue), sendable(partner_queue)
+    held = sum(1 for i in [*queue, *partner_queue] if i.get("held") or i.get("hand_only"))
+    reads = mailbox_read_health(st, now)
+    holder = WriterLock().read() or {}
+    rows = []
+    for a in load_accounts():
+        cap, used = account_cap(a, st, now), sent_in_last(st, now, account=a.id)
+        week, hard = len(own_sends(st, now, 168, a.id)), hard_bounces_in(st, now, 168, a.id)
+        paused = pause_active(st, now, a.id)
+        mine = deals + (partners if sent_in_last(st, now, track="partner", account=a.id) < PARTNER_PER_ACCOUNT else [])
+        if fragile_cap(st, a, now) is not None:
+            mine = [i for i in mine if free_webmail(str(i.get("to") or ""))]
+        ambiguous = len(outbox_unresolved(a.id))
+        state = (st.get("accounts") or {}).get(a.id) or {}
+        if not reads[a.id]["healthy"]:
+            health = "RED: " + str(reads[a.id]["why"])[:44]
+        elif paused:
+            health = "PAUSED: " + str(paused.get("why"))[:40]
+        elif fragile_cap(st, a, now) is not None:
+            health = "fragile (bounces)"
+        else:
+            health = "ok" if not ambiguous else "ok (confirming a send)"
+        rows.append({"mailbox": a.label, "id": a.id, "last_auth_read_ok": _short_et(state.get("last_auth_read_ok")),
+                     "last_smtp_accept": _short_et(state.get("last_smtp_accept")), "bounce7": f"{100 * hard / week:.1f}" if week else "-",
+                     "sent_cap": f"{used}/{cap}", "eligible": 0 if paused or used >= cap else len(mine), "held": held, "ambiguous": ambiguous,
+                     "writer_host": str(holder.get("host") or "none").split(".")[0], "health": health})
+    return rows
+
+
 # -- commands ----------------------------------------------------------------------------------------------------------------------------
 def cmd_build_queue(args: argparse.Namespace) -> int:
     text = WAVE_DOC.read_text(encoding="utf-8")
@@ -3262,27 +4287,51 @@ def cmd_presend_audit(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_status(_args: argparse.Namespace) -> int:
-    st = load_state()
-    now = now_et()
+def status_report(st: dict[str, Any], now: datetime) -> dict[str, Any]:
+    """Every figure of --status at one instant `now` (the clock is passed in, so the report and the pipeline board can never disagree about the time)."""
     p = pause_active(st, now)
-    print(json.dumps({"now_et": now.strftime("%Y-%m-%d %H:%M"), "window_open": window_open(now), "paused": p,
-                      "sent_24h": sent_in_last(st, now), "own_sends": len(st["sends"]), "bounced": len(st["bounced"]),
-                      "next_send_after": st.get("next_send_after"), "last_poll": st["poll"].get("last_poll"),
-                      "disk_ok": disk_ok(), "queue": len(load_queue()), "partner_queue": len(load_partner_queue()),
-                      "partner_sent_24h": sent_in_last(st, now, track="partner"), "free_gb": gb(free_bytes()),
-                      "mailboxes": {a.label: {"id": a.id, "sent_24h": sent_in_last(st, now, account=a.id), "cap": account_cap(a, st, now),
-                                              "bounce_probation": (f"fragile: {fragile_cap(st, a, now)} a day, free-mail recipients only" if fragile_cap(st, a, now) is not None
-                                                                   else (f"{bounce_health_factor(st, a, now):.0%} of normal" if bounce_health_factor(st, a, now) < 1 else None)),
-                                              "day": account_day(st, a, now), "paused": (pause_active(st, now, a.id) or {}).get("why")}
-                                    for a in load_accounts()},
-                      "mailbox_reads": mailbox_read_health(st, now),
-                      "health": ("RED: " + "; ".join(f"{k}: {v['why']}" for k, v in mailbox_read_health(st, now).items() if not v["healthy"])
-                                 if not all(v["healthy"] for v in mailbox_read_health(st, now).values()) else "ok"),
-                      "touch2": touch2_paused(now) or "active",
-                      "google_voice": {"linked_numbers": len(gv.load(GV_PATH)["phones"]), "texts_recorded": len(gv.load(GV_PATH)["events"])},
-                      "state_gate": {"blocked": sorted(state_rules().blocked), "no_buyer_marketing": sorted(state_rules().not_cleared)},
-                      "last_health": st.get("health") or None}, indent=1))
+    reads = mailbox_read_health(st, now)
+    return {"now_et": now.astimezone(ET).strftime("%Y-%m-%d %H:%M"), "regime": regime(now), "window_open": window_open(now), "paused": p,
+            "owner": ownership_block() or "this machine", "wake": wake_hold(st, now), "writer": WriterLock().read(),
+            "sent_24h": sent_in_last(st, now), "own_sends": len(st["sends"]), "bounced": len(st["bounced"]),
+            "unconfirmed_sends": len(outbox_unresolved()), "next_send_after": st.get("next_send_after"), "last_poll": st["poll"].get("last_poll"),
+            "disk_ok": disk_ok(), "queue": len(load_queue()), "partner_queue": len(load_partner_queue()),
+            "partner_sent_24h": sent_in_last(st, now, track="partner"), "free_gb": gb(free_bytes()),
+            "mailboxes": {a.label: {"id": a.id, "sent_24h": sent_in_last(st, now, account=a.id), "cap": account_cap(a, st, now),
+                                    "bounce_probation": (f"fragile: {fragile_cap(st, a, now)} a day, free-mail recipients only" if fragile_cap(st, a, now) is not None
+                                                         else (f"{bounce_health_factor(st, a, now):.0%} of normal" if bounce_health_factor(st, a, now) < 1 else None)),
+                                    "day": account_day(st, a, now), "paused": (pause_active(st, now, a.id) or {}).get("why")}
+                          for a in load_accounts()},
+            "mailbox_reads": reads,
+            "health": ("RED: " + "; ".join(f"{k}: {v['why']}" for k, v in reads.items() if not v["healthy"])
+                       if not all(v["healthy"] for v in reads.values()) else "ok"),
+            "touch2": touch2_paused(now) or "active",
+            "alerts": push_notify.configured(),
+            "google_voice": {"linked_numbers": len(gv.load(GV_PATH)["phones"]), "texts_recorded": len(gv.load(GV_PATH)["events"])},
+            "state_gate": {"blocked": sorted(state_rules().blocked), "no_buyer_marketing": sorted(state_rules().not_cleared)},
+            "last_health": st.get("health") or None}
+
+
+def status_text(st: dict[str, Any], now: datetime) -> str:
+    r = status_report(st, now)
+    writer = r["writer"] or {}
+    lines = [f"WHOLESALE RUNNER  {r['now_et']} ET  {r['regime']} regime  cold window {'open' if r['window_open'] else 'closed'}",
+             tm.render_mailbox_table(status_rows(st, now)), "",
+             f"owner: {r['owner']}",
+             f"writer: " + (f"pid {writer.get('pid')} on {writer.get('host')} ({writer.get('git_sha')}), heartbeat {_short_et(writer.get('heartbeat_utc'))} ET" if writer else "no runner holds the lock"),
+             f"cold sends in 24 h: {r['sent_24h']} (partner {r['partner_sent_24h']}); unconfirmed sends: {r['unconfirmed_sends']}; queue: {r['queue']} deals, {r['partner_queue']} partners",
+             f"Touch 2: {r['touch2']}; free disk {r['free_gb']} GB; phone alerts: ntfy {'on' if r['alerts']['ntfy'] else 'NOT SET'}, healthchecks {'on' if r['alerts']['healthchecks'] else 'NOT SET'}",
+             f"health: {r['health']}" + (f"; paused: {r['paused'].get('why')}" if r["paused"] else "") + (f"; {r['wake']}" if r["wake"] else "")]
+    return "\n".join(lines)
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    st = load_state()
+    now = parse_et(args.now) if getattr(args, "now", None) else now_et()
+    if getattr(args, "json", False):
+        print(json.dumps({**status_report(st, now), "table": status_rows(st, now)}, indent=1))
+    else:
+        print(status_text(st, now))
     return 0
 
 
@@ -3425,6 +4474,7 @@ def cmd_dnc(args: argparse.Namespace) -> int:
     addr = args.dnc.strip().lower()
     if addr not in st["do_not_contact"]:
         st["do_not_contact"].append(addr)
+    st["dnc_removed"] = [e for e in st.get("dnc_removed") or [] if str(e).strip().lower() != addr]     # a new stop beats an earlier --undnc
     bump_epoch(st)
     save_state(st)
     listed = sorted(load_dnc() | {addr})                       # also the plain file, which a running daemon never overwrites
@@ -3456,7 +4506,10 @@ SNIPER_SCRIPT = ROOT / "scripts" / "bom_price_drop_sniper.py"
 
 
 def sniper_settings() -> dict[str, Any]:
-    raw = read_json(SNIPER_CONTROL_PATH, {})
+    try:
+        raw = read_json(SNIPER_CONTROL_PATH, {})
+    except safe_state.StateCorrupt:
+        return {}                                               # fail closed: no daily sniper until it is fixed
     return raw if isinstance(raw, dict) else {}
 
 
@@ -3495,7 +4548,10 @@ def tick_auto_negotiator(now: datetime, st: dict[str, Any]) -> str | None:
     """Start one pass of the reply engine (`mail_hub.py --auto-run`) in the background every few minutes, 8 AM-9 PM ET. It classifies replies in ALL five mailboxes and
     queues them for approval (default `shadow_approval`) or, only when the operator turned `--auto-qual on`, sends the one allow-listed first reply. A pass never blocks
     the sender, never starts twice (its own lock) and a crash is logged, not raised."""
-    ctl = read_json(DROPS / "auto_negotiator_control.json", {})
+    try:
+        ctl = read_json(DROPS / "auto_negotiator_control.json", {})
+    except safe_state.StateCorrupt:
+        return None                                             # fail closed: no reply engine until it is fixed
     if not AUTO_NEG_ENABLED or (isinstance(ctl, dict) and ctl.get("enabled") is False):
         return None
     n = now.astimezone(ET)
@@ -3532,7 +4588,22 @@ def one_cycle(start_at: datetime | None) -> dict[str, Any]:
     out["poll"] = tick_poll(now, st, queue + partners)
     st = load_state()                                           # the poll saved its own changes
     out["watchdog"] = tick_watchdog(now, st)
-    out["send"] = tick_send(now, queue=queue, st=st, start_at=start_at, partner_queue=partners)
+    settled = reconcile_outbox(now, st)
+    if settled:
+        out["outbox"] = settled
+    if regime(now) == "business":
+        out["send"] = tick_send(now, queue=queue, st=st, start_at=start_at, partner_queue=partners)
+    else:                                                       # nights and Sundays: not one cold e-mail
+        out["send"] = {"action": "off_hours", "why": "evenings, nights and Sundays: no cold mail; replies and opt-outs are still read"}
+    st = load_state()
+    hooks = tick_hooks(now, st)
+    if hooks:
+        out["hooks"] = hooks
+    snap = parse_iso((st.get("status_snapshot") or {}).get("at"))
+    if snap is None or now.astimezone(timezone.utc) - snap >= SNAPSHOT_EVERY:      # the independent watchdog's --status reads this
+        with contextlib.suppress(Exception):
+            st["status_snapshot"] = {"at": utc_iso(now), "rows": status_rows(st, now, queue=queue, partner_queue=partners)}
+            save_state(st)
     p = pause_active(st, now)
     if p and st.get("notified_pause") != p.get("set"):
         with contextlib.suppress(Exception):
@@ -3555,39 +4626,152 @@ def one_cycle(start_at: datetime | None) -> dict[str, Any]:
     return out
 
 
+REFUSE_SLEEP_SECONDS = 300          # a runner that may not run waits before exiting, so launchd's KeepAlive does not spin
+MARK_EVERY = timedelta(seconds=60)
+
+
+def _refused(why: str, *, wait: bool) -> int:
+    log(f"NOT RUNNING: {why}", "error")
+    push_notify.red("runner-refused", "The sender refused to start: " + why.split(":")[0], episode=now_et().strftime("%Y%m%d"))
+    if wait:
+        time.sleep(REFUSE_SLEEP_SECONDS)
+    return 3
+
+
+@contextlib.contextmanager
+def owning_the_queue():
+    """The writer lock for as long as this block runs; every send inside re-verifies it."""
+    global ACTIVE_WRITER
+    writer = WriterLock()
+    writer.acquire()
+    ACTIVE_WRITER = writer
+    try:
+        yield writer
+    finally:
+        ACTIVE_WRITER = None
+        writer.release()
+
+
 def cmd_once(args: argparse.Namespace) -> int:
     start_at = parse_et(args.start_at) if args.start_at else None
+    elsewhere = ownership_block()
+    if elsewhere:
+        print(f"not running: {elsewhere}")
+        return 3
     with single_instance():
-        resolve_pending(load_state(), now_et())
-        print(json.dumps(one_cycle(start_at), default=str, indent=1))
+        try:
+            with owning_the_queue():
+                resolve_pending(load_state(), now_et())
+                print(json.dumps(one_cycle(start_at), default=str, indent=1))
+        except WriterBusy as exc:
+            print(f"not running: another runner owns the queue ({exc})")
+            return 3
+    return 0
+
+
+def mark_runner(now: datetime, writer: "WriterLock") -> None:
+    st = load_state()
+    st["runner"] = {"mode": "continuous", "last_tick": utc_iso(now), "host": socket.gethostname(), "pid": writer.pid, "git_sha": git_sha()}
+    save_state(st)
+
+
+def run_forever(start_at: datetime | None, writer: "WriterLock", *, clock: WakeClock | None = None, caffeine: Caffeine | None = None,
+                sleep: Callable[[float], None] | None = None, cycles: int | None = None) -> int:
+    """The loop: wake check, lock heartbeat, caffeinate, one cycle, the dead-man's ping. `cycles` bounds it for tests."""
+    clock = clock or WakeClock()
+    caffeine = caffeine or Caffeine()
+    sleep = sleep or time.sleep                                 # looked up now, not when the module was defined
+    now = now_et()
+    st = load_state()
+    last = parse_iso((st.get("runner") or {}).get("last_tick"))
+    away = (now.astimezone(timezone.utc) - last).total_seconds() if last else None
+    if away is None or away > WAKE_GAP_SECONDS:                 # first start, or off / asleep before this one: the same care as after a sleep
+        note_wake(st, now, away or 0)
+        save_state(st)
+        log(("first start" if away is None else f"back after {away / 60:.0f} minutes away") + ": inboxes first, sends after a settling pause", "warning")
+    failures, expected, done, marked = 0, 20.0, 0, None
+    clock.tick(expected)
+    try:
+        while cycles is None or done < cycles:
+            done += 1
+            slept = clock.tick(expected)
+            now = now_et()
+            if slept:
+                with contextlib.suppress(Exception):
+                    st = load_state()
+                    note_wake(st, now, slept)
+                    save_state(st)
+                    log(f"woke after {slept / 60:.0f} minutes asleep: inboxes first, sends after a settling pause", "warning")
+            try:
+                writer.heartbeat(now)
+            except WriterLost as exc:
+                log(f"STOPPING: {exc}", "error")
+                push_notify.red("writer-lock-lost", "The sender lost its writer lock and stopped.", episode=utc_iso(now))
+                heartbeat_ping(now, ok=False, why="writer lock lost")
+                return 4
+            caffeine.update()
+            try:
+                out = one_cycle(start_at)
+                failures = 0
+                send = out.get("send") or {}
+                if send.get("action") in ("sent", "failed", "paused", "refused", "ambiguous"):
+                    log(f"tick: {send}")
+                if marked is None or now - marked >= MARK_EVERY:
+                    mark_runner(now, writer)
+                    marked = now
+                ok, why = pass_health(load_state(), now)
+                heartbeat_ping(now, ok=ok, why=why)
+            except Exception as exc:                            # noqa: BLE001 - the daemon never dies on one bad tick
+                failures += 1
+                log(f"tick error #{failures}: {type(exc).__name__}: {mail.redact(str(exc))[:200]}", "error")
+                if isinstance(exc, safe_state.StateCorrupt):
+                    heartbeat_ping(now, ok=False, why="a state file is damaged with no verified backup")
+                if failures == STUCK_AFTER:                     # a crash loop must reach the operator (2026-11-22: 16 hours of silence)
+                    push_notify.red("sender-stuck", f"The sender failed {failures} cycles in a row ({type(exc).__name__}). Nothing is sent or read.", episode=utc_iso(now))
+                    with contextlib.suppress(Exception):
+                        mail_self(f"{WARN_TAG} sender is stuck: {type(exc).__name__} x{failures}",
+                                  f"The national autopilot has failed {failures} cycles in a row ({type(exc).__name__}). Nothing is being sent or "
+                                  "polled until it is fixed; see logs/mac_runner.log.")
+                if failures >= STUCK_AFTER:
+                    heartbeat_ping(now, ok=False, why=f"{failures} failed cycles ({type(exc).__name__})")
+            expected = float(min(300, 20 * (1 + failures)))
+            if cycles is None or done < cycles:
+                sleep(expected)
+    finally:
+        caffeine.stop()
     return 0
 
 
 def cmd_daemon(args: argparse.Namespace) -> int:
     start_at = parse_et(args.start_at) if args.start_at else None
-    with single_instance():
-        log(f"national autopilot started (cap {DAILY_CAP}/24h, cold hours Mon-Fri 8:30-5:30 / Sat 8:30-11:30 ET, replies 8-8 daily, start_at={start_at})")
-        with contextlib.suppress(Exception):
-            n = resolve_pending(load_state(), now_et())
-            if n:
-                log(f"resolved {n} unfinished send(s) against Gmail Sent")
-        failures = 0
-        while True:
-            try:
-                out = one_cycle(start_at)
-                failures = 0
-                send = out.get("send") or {}
-                if send.get("action") in ("sent", "failed", "paused", "refused"):
-                    log(f"tick: {send}")
-            except Exception as exc:                            # noqa: BLE001 - the daemon never dies on one bad tick
-                failures += 1
-                log(f"tick error #{failures}: {type(exc).__name__}: {mail.redact(str(exc))[:200]}")
-                if failures == STUCK_AFTER:                     # a crash loop must reach the operator (2026-11-22: 16 hours of silence)
-                    with contextlib.suppress(Exception):
-                        mail_self(f"{WARN_TAG} sender is stuck: {type(exc).__name__} x{failures}",
-                                  f"The national autopilot has failed {failures} cycles in a row ({type(exc).__name__}). Nothing is being sent or "
-                                  "polled until it is fixed; see logs/national_autopilot.log.")
-            time.sleep(min(300, 20 * (1 + failures)))
+    if args.log_file:
+        setup_file_logging(Path(args.log_file))
+    elsewhere = ownership_block()
+    if elsewhere:
+        return _refused(elsewhere, wait=True)
+
+    def stop(_signum: int, _frame: Any) -> None:                # launchctl bootout / kickstart: leave cleanly, releasing the lock
+        log("stop signal: releasing the writer lock")
+        raise SystemExit(0)
+
+    previous = signal.signal(signal.SIGTERM, stop)
+    try:
+        with single_instance():
+            with owning_the_queue() as writer:
+                log(f"national autopilot started (cap {DAILY_CAP}/24h, cold hours Mon-Fri 8:30-5:30 / Sat 8:30-11:30 ET, polls 24/7, replies 8-8 daily, start_at={start_at})")
+                with contextlib.suppress(Exception):
+                    n = resolve_pending(load_state(), now_et())
+                    if n:
+                        log(f"resolved {n} unfinished send(s) against Gmail Sent")
+                return run_forever(start_at, writer)
+    except WriterBusy as exc:
+        return _refused(f"another runner owns the queue: {exc}", wait=True)
+    except SystemExit as exc:
+        if isinstance(exc.code, str):                           # single_instance: another daemon of this checkout holds the lock
+            return _refused(exc.code, wait=True)
+        raise
+    finally:
+        signal.signal(signal.SIGTERM, previous or signal.SIG_DFL)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -3597,11 +4781,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--alt", action="append", help="with --build-queue: use an alternate (A1 ...) in place of a skipped deal")
     ap.add_argument("--dry-run", action="store_true", help="print the ranked queue for the next window; send nothing")
     ap.add_argument("--no-dns", action="store_true", help="dry run without the live DNS check")
-    ap.add_argument("--now", help="dry run as of this Eastern time (ISO)")
+    ap.add_argument("--now", help="dry run / --status / --export-crm as of this Eastern time (ISO)")
     ap.add_argument("--once", action="store_true", help="one poll + one send decision, then exit")
     ap.add_argument("--daemon", action="store_true", help="run forever: send inside the window, poll every 5 minutes")
     ap.add_argument("--start-at", help="never send before this Eastern time (ISO); polling is unaffected")
-    ap.add_argument("--status", action="store_true")
+    ap.add_argument("--status", action="store_true", help="the one-screen health table (--json for every figure; --now to see it as of a given time)")
+    ap.add_argument("--json", action="store_true", help="with --status: machine-readable")
+    ap.add_argument("--log-file", help="with --daemon: write structured, rotating JSON-line logs there instead of stdout")
+    ap.add_argument("--run-hook", choices=tuple(HOOKS), help="run the registered hooks of one kind (the daemon starts this as its own process)")
     ap.add_argument("--telemetry-report", action="store_true", help="print the event ledger report (reply / bounce / opt-out rates by state, script, segment, mailbox); read-only")
     ap.add_argument("--telemetry-days", type=int, default=30, help="window for --telemetry-report")
     ap.add_argument("--resume", nargs="?", const="all", metavar="MAILBOX",
@@ -3640,6 +4827,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--presend-audit", action="store_true", help="dry-run the whole queue (deals + partners) through the pre-send gate; sends nothing")
     ap.add_argument("--no-mail", action="store_true", help="with --health-check / --daily-digest: print, do not e-mail")
     args = ap.parse_args(argv)
+    if args.run_hook:
+        return run_hook(args.run_hook)
     if args.hold or args.release:
         return cmd_hold(args)
     if args.pause_touch2 is not None or args.resume_touch2:
@@ -3651,7 +4840,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.reserve_primary is not None or args.clear_reserve:
         return cmd_reserve(args)
     if args.export_crm:
-        snap = export_crm()
+        snap = export_crm(parse_et(args.now) if args.now else None)
         print(f"wrote {CRM_PATH}")
         print("\n".join(crm_actions(snap)))
         return 0

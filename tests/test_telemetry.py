@@ -113,7 +113,8 @@ def test_a_send_writes_one_event_with_the_deal_facts(na, db):
     e = sends[0]
     assert (e["deal_id"], e["state"], e["mailbox_id"], e["channel"], e["distress_segment"], e["exit_track"], e["script_variant"], e["source"]) == (
         "SN-1", "MI", "primary", "email", "BOM+DROP", "rental", "opener", "live")
-    assert e["thread_key"] == tm.thread_key(na.normalize_street("900 Fir Ln")) and e["smtp_code"] is None
+    key = tm.thread_key(na.normalize_street("900 Fir Ln"), tm.canonical_property_id(it, na.normalize_street))
+    assert e["thread_key"] == key and key.startswith("c:") and e["smtp_code"] is None
     assert e["dedupe_key"].startswith("send:") and e["event_ts"].endswith("Z")
 
 
@@ -135,7 +136,8 @@ def test_a_bounce_records_the_smtp_code_and_the_mailbox_that_sent(na, db):
     b = rows(db, "SELECT * FROM events WHERE event_type='bounce'")
     assert len(b) == 1
     assert (b[0]["smtp_code"], b[0]["mailbox_id"], b[0]["state"], b[0]["deal_id"], b[0]["detail"]) == ("5.1.1", "primary", "MI", "B-1", "kind=hard")
-    assert b[0]["thread_key"] == tm.thread_key(na.normalize_street("900 Fir Ln"))
+    assert b[0]["thread_key"] == tm.thread_key(na.normalize_street("900 Fir Ln"), tm.canonical_property_id(it, na.normalize_street))
+    assert b[0]["thread_key"] == rows(db, "SELECT thread_key FROM events WHERE event_type='send'")[0]["thread_key"]      # the send and its bounce join
 
 
 # -- the reply engines' hooks ---------------------------------------------------------------------------------------------------------------

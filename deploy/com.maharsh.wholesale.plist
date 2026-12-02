@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  The 24/7 sender on this Mac (replaces the stopped cloud VM). A template: deploy/install_mac_runner.sh fills in @REPO@ and @HOME@ and writes it to
+  ~/Library/LaunchAgents/com.maharsh.wholesale.plist. Do not load this file directly.
+
+  KeepAlive restarts the runner after a crash; ThrottleInterval keeps a crash loop (or a refusal to start) from spinning. The runner itself keeps the Mac
+  awake with `caffeinate -i -s` while on AC power (a closed lid still sleeps a Mac: leave it open and plugged in). The wrapper reads .env, then logs
+  structured, rotating JSON lines to logs/mac_runner.log; anything printed before that goes to logs/mac_runner.launchd.log.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.maharsh.wholesale</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>@REPO@/deploy/install_mac_runner.sh</string>
+        <string>run</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>@REPO@</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>60</integer>
+    <key>ExitTimeOut</key>
+    <integer>90</integer>
+    <key>ProcessType</key>
+    <string>Standard</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>TZ</key>
+        <string>America/New_York</string>
+        <key>PYTHONUNBUFFERED</key>
+        <string>1</string>
+        <key>HOME</key>
+        <string>@HOME@</string>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>@REPO@/logs/mac_runner.launchd.log</string>
+    <key>StandardErrorPath</key>
+    <string>@REPO@/logs/mac_runner.launchd.log</string>
+</dict>
+</plist>
