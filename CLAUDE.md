@@ -2781,7 +2781,10 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   `send_state_gate.disclosure_lines`, every text through `blocked_reason`) and `state/email_ready_export.json`. The PSA draft's earnest money
   (`contract_packet_builder.earnest_money`, the operator's funded Dec 2026 policy) is $500 under a $150,000 price and $1,000 from $150,000, due to the named title
   company within 3 business days of the Effective Date and fully refundable during the 10-business-day inspection; `engine.contracts.deposit_for` is still the New
-  Jersey LOI deposit, and `ai_negotiator.TERMS_TO_WRITE` still says "deposit after attorney review" (not aligned yet).
+  Jersey LOI deposit, and `ai_negotiator.TERMS_TO_WRITE` (the terms line of the
+  [READY-TO-SIGN] alert) says the same; the operator's pinned verbatim spec (`negotiator_spec`) still says "prompt deposit after review".
+  `data/dec2_seed_pack.md` is git-ignored too. An explicit stop goes on the global list with `national_autopilot.suppress_global` (a reason code, never the
+  contact in a tracked file); the VM is the live sender, so it needs the same entry there.
 - **Tests never touch Gmail**: tests/conftest.py points IMAP at a closed local port (WHOLESALING_IMAP_HOST / _PORT),
   and tests/test_gmail_autopilot.py serves messages from a fake IMAP connection and records sends on a fake SMTP.
 

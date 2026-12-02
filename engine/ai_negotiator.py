@@ -95,7 +95,10 @@ STATE_PACKET = {
     "TX": "TX: the Occ. Code 1101.0045 / Prop. Code 5.0205 disclosures before the contract is marketed.",
 }
 HOLDING_REPLY = "Thank you. I'm putting the written agreement together now and will send it shortly for the seller's review."
-TERMS_TO_WRITE = "as-is; close 21-30 days after the inspection period or on the seller's date; inspection 10 business days; deposit after attorney review"
+# The operator's funded Dec 2026 earnest-money policy, the same terms scripts/contract_packet_builder.py (earnest_money, EARNEST_DUE) writes into the PSA draft.
+TERMS_TO_WRITE = ("as-is; close 21-30 days after the inspection period or on the seller's date; $500 refundable EMD under $150,000 or $1,000 at "
+                  "$150,000+, wired to the named title company within 3 business days of the Effective Date, 100% refundable during a "
+                  "10-business-day inspection contingency")
 
 
 def _na() -> Any:
