@@ -274,11 +274,11 @@ def _refused(br, tmp_path, now, kind, name="inbox-strategist"):
 def test_the_daily_cap_the_brain_share_and_the_sprint_cap_each_refuse_cleanly(br, tmp_path):
     now = at(*MON, 9, 2)
     day = ac.et_day(now)
-    seed_ledger(day, negotiator=4.499)
+    seed_ledger(day, negotiator=5.499)
     _refused(br, tmp_path, now, "daily_cap")
-    seed_ledger(day, brain=1.749)
+    seed_ledger(day, brain=2.249)
     _refused(br, tmp_path, now, "group_cap")
-    seed_ledger("2026-11-01", brain=84.999)
+    seed_ledger("2026-11-01", brain=91.999)
     _refused(br, tmp_path, now, "sprint_cap")
     seed_ledger("2026-11-01", brain=10.0)
     tr = Fake()
@@ -289,7 +289,7 @@ def test_the_daily_cap_the_brain_share_and_the_sprint_cap_each_refuse_cleanly(br
 def test_the_ledger_layer_refuses_even_when_the_script_precheck_is_skipped(br, tmp_path, monkeypatch):
     monkeypatch.setattr(br, "budget_blocker", lambda job, now: None)
     now = at(*MON, 9, 2)
-    seed_ledger(ac.et_day(now), negotiator=4.499)
+    seed_ledger(ac.et_day(now), negotiator=5.499)
     tr = Fake()
     out = br.run_job("inbox-strategist", now=now, brain=tmp_path, run=fake_run(), transport=tr)
     assert out.status == "skipped" and out.detail.startswith("daily_cap") and tr.bodies == []
@@ -299,28 +299,28 @@ def test_the_ledger_layer_refuses_even_when_the_script_precheck_is_skipped(br, t
 
 
 def test_nothing_runs_at_or_after_the_credit_expiry_and_the_last_minute_still_does(br, tmp_path):
-    expired = datetime(2026, 12, 17, 19, 0, tzinfo=ET)
+    expired = datetime(2026, 12, 17, 18, 30, tzinfo=ET)
     _refused(br, tmp_path, expired, "expired")
     _refused(br, tmp_path, at(2026, 12, 20, 9, 5), "expired")
     with pytest.raises(ac.BudgetExceeded) as exc:
         br.call_model(br.JOBS["nightly-scout"], "s", [{"role": "user", "content": "x"}], now=expired, transport=Fake())
     assert exc.value.kind == "expired"
-    assert br.run_job("inbox-strategist", now=datetime(2026, 12, 17, 18, 59, tzinfo=ET), brain=tmp_path / "ok", run=fake_run(), transport=Fake()).status == "ran"
+    assert br.run_job("inbox-strategist", now=datetime(2026, 12, 17, 18, 29, tzinfo=ET), brain=tmp_path / "ok", run=fake_run(), transport=Fake()).status == "ran"
     b = br.modeled_budget(expired)
-    assert b["credit_expired"] is True and b["credit_expires_et"].startswith("2026-12-17T19:00")
+    assert b["credit_expired"] is True and b["credit_expires_et"].startswith("2026-12-17T18:30")
 
 
 def test_budget_report_has_today_sprint_caps_expiry_and_modeled_worst_case(br, capsys):
     now = at(*MON, 9, 2)
     seed_ledger(ac.et_day(now), brain=0.5)
     b = br.modeled_budget(now)
-    assert b["ledger"]["today_usd"] == 0.5 and b["ledger"]["sprint_cap_usd"] == 85.0 and b["ledger"]["daily_cap_usd"] == 4.5 and b["brain_daily_share_usd"] == 1.75
+    assert b["ledger"]["today_usd"] == 0.5 and b["ledger"]["sprint_cap_usd"] == 92.0 and b["ledger"]["daily_cap_usd"] == 5.5 and b["brain_daily_share_usd"] == 2.25
     assert b["credit_expired"] is False and b["days_until_expiry"] > 0
     assert {r["job"] for r in b["jobs"]} == set(br.JOBS) and all(r["worst_case_per_run_usd"] > 0 for r in b["jobs"])
-    assert 0 < b["modeled_worst_case_brain_weekday_usd"] < 1.75
+    assert 0 < b["modeled_worst_case_brain_weekday_usd"] < 2.25
     assert br.main(["--budget"]) == 0
     out = json.loads(capsys.readouterr().out)
-    assert out["credit_expires_et"].startswith("2026-12-17T19:00") and "ledger" in out and out["ledger"]["groups_today"]["brain"] >= 0
+    assert out["credit_expires_et"].startswith("2026-12-17T18:30") and "ledger" in out and out["ledger"]["groups_today"]["brain"] >= 0
 
 
 # -- pause_turn, refusal, truncation, transport errors -------------------------------------------------------------------------------
@@ -481,7 +481,7 @@ def test_check_auth_reports_booleans_never_a_secret(br, tmp_path, monkeypatch):
     text = json.dumps(out)
     assert KEY not in text and "sk-ant" not in text
     assert out["api_key_in_environment"] is True and out["key_format_ok"] is True and out["ledger_writable"] is True and out["can_run"] is True
-    assert out["budget"]["sprint_cap_usd"] == 85.0 and out["credit_expires_et"].startswith("2026-12-17T19:00") and out["credit_expired"] is False
+    assert out["budget"]["sprint_cap_usd"] == 92.0 and out["credit_expires_et"].startswith("2026-12-17T18:30") and out["credit_expired"] is False
     env = tmp_path / "k.env"
     env.write_text(f"ANTHROPIC_API_KEY={KEY}\n")
     monkeypatch.delenv("ANTHROPIC_API_KEY")

@@ -2829,6 +2829,22 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   - **Status**: `national_autopilot.py --status` (one table per mailbox; `--json`, `--now`) and `autopilot_watchdog.py --status`.
   - A queue item carrying an `email_verdict` other than SAFE_TO_EMAIL is held.
   - Tests: conftest points ownership markers, push and the lock at scratch paths and turns push off.
+- **CEO brain, 2026-12-02** (`engine/ceo_negotiator.py`, `ceo_research_tools.py`, `emd_tracker.py`, `executive_digest.py`; `tests/test_ceo_brain.py`):
+  - **Budget** (`engine/anthropic_client.py`, replaces the earlier caps): $5.50 a day, negotiator $3.25 / brain $2.25, $92 sprint, cutoff 2026-12-17 6:30 PM ET; after it only
+    with `AI_ALLOW_PURCHASED_BALANCE=1` (cap $8.82). `AI_PRIOR_SPEND_USD` counts promo credit spent on another machine's ledger. Hard wall-clock deadline per request.
+    `model_for`: Haiku for extraction and routine, Opus only for underwriting critique, counter strategy, priority shifts, strategy review. Other people's text goes in
+    `untrusted()` tags.
+  - **Hooks**: Claude 1's runner imports the engine modules (`brain_30m`, `brain_strategy`, `emd_check`); `scripts/autonomous_brain.py` keeps matching wrappers and its five jobs.
+    Nothing runs while the runner isn't installed.
+  - **Negotiator**: facts need an exact quote; one draft per conversation; asks only unknown, never-asked facts; no bare acknowledgment; money, offers, contracts, calls and
+    questions are the operator's. No-wholesaler / no-assignment-without-a-working-double-close / REO / floor above ceiling / opt-out = ARCHIVED_DEAD.
+  - **Auto-send is OFF** until `state/ceo_control.json` is `{"auto_send": true}`, and only while the mail engine is in shadow_approval (one sender per thread), through
+    every `check_reply` gate. The negotiator's EMD wording is "within three business days", never an amount.
+  - **Dispo surge** only stages buy-box notes (area name only, state gate, never sent). A buyer demand gap is a written recommendation: software does not re-split the send queue.
+  - **EMD**: `state/emd_ledger.json` ($1,500 capital, $1,250 pool); Business Day 7 and 8 noon push unless the buyer's assignment AND non-refundable deposit are both
+    confirmed; the notice is pre-staged, never sent. `python -m engine.emd_tracker --open|--confirm|--close|--status`.
+  - **Research**: caps per month in `state/research_usage.db` (RentCast 45 hard; 2 per deal). Portals, people-search sites and action links are never fetched. Provider
+    request shapes are unverified live.
 - **Tests never touch Gmail**: tests/conftest.py points IMAP at a closed local port (WHOLESALING_IMAP_HOST / _PORT),
   and tests/test_gmail_autopilot.py serves messages from a fake IMAP connection and records sends on a fake SMTP.
 

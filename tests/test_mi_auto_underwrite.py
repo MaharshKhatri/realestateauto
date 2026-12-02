@@ -1019,8 +1019,8 @@ def test_live_run_stops_when_the_ledger_has_no_room(uw, monkeypatch, capsys):
     write_queue(uw, [item("T1", ask=100000)])
     monkeypatch.setenv("ANTHROPIC_API_KEY", FAKE_ANTHROPIC)
     ac = uw.ac
-    rid = ac.reserve(ac.SONNET, "x", "y", 4.49)
-    ac.settle(rid, 4.49)
+    rid = ac.reserve(ac.SONNET, "x", "y", 5.49)
+    ac.settle(rid, 5.49)
     called = []
     monkeypatch.setattr(uw, "TRANSPORT", lambda *a: called.append(1))
     rc = uw.run(args(live=True), backend=fixture(uw))

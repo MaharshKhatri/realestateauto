@@ -109,9 +109,9 @@ def test_the_key_is_read_from_the_env_file_and_never_printed(monkeypatch, tmp_pa
 
 
 def test_daily_cap_is_enforced_with_a_worst_case_reservation():
-    # one huge-output request cannot start when its worst case would cross the $4.50 day
+    # one huge-output request cannot start when its worst case would cross the $5.50 day
     with pytest.raises(ac.BudgetExceeded) as e:
-        go(Fake(reply("x")), model=ac.OPUS, max_tokens=240_000, group="brain")
+        go(Fake(reply("x")), model=ac.OPUS, max_tokens=300_000, group="brain")
     assert e.value.kind == "daily_cap"
     assert ac.spent(NOON)["sprint"] == 0 and _open() == {}
 
@@ -122,8 +122,8 @@ def _open():
 
 def test_group_caps_split_the_daily_budget():
     fake = Fake(reply("x", usage={"input_tokens": 10, "output_tokens": 10}))
-    for _ in range(3):                                                  # 3 x $1.00 of the brain's $1.75 share
-        ac.settle(ac.reserve(ac.SONNET, "brain", "seed", 0.01, NOON), 0.60)
+    for _ in range(3):                                                  # 3 x $0.70 of the brain's $2.25 share
+        ac.settle(ac.reserve(ac.SONNET, "brain", "seed", 0.01, NOON), 0.70)
     with pytest.raises(ac.BudgetExceeded) as e:
         ac.reserve(ac.SONNET, "brain", "x", 0.2, NOON)
     assert e.value.kind == "group_cap"
@@ -131,26 +131,26 @@ def test_group_caps_split_the_daily_budget():
     assert fake.calls == []
 
 
-def test_sprint_cap_85_dollars():
+def test_sprint_cap_92_dollars():
     d1 = NOON
-    for i in range(18):                                                 # 18 days x $4.50 = $81 booked
+    for i in range(18):                                                 # 18 days x $4.90 = $88.20 booked
         day = d1 - timedelta(days=i + 1)
-        ac.settle(ac.reserve(ac.SONNET, "misc", "seed", 0.01, day), 4.50)
-    assert ac.spent(NOON)["sprint"] == pytest.approx(81.0)
+        ac.settle(ac.reserve(ac.SONNET, "misc", "seed", 0.01, day), 4.90)
+    assert ac.spent(NOON)["sprint"] == pytest.approx(88.2)
     with pytest.raises(ac.BudgetExceeded) as e:
         ac.reserve(ac.SONNET, "misc", "x", 4.2, NOON)
     assert e.value.kind == "sprint_cap"
-    ac.reserve(ac.SONNET, "misc", "x", 3.9, NOON)
+    ac.reserve(ac.SONNET, "misc", "x", 3.7, NOON)
 
 
-def test_nothing_runs_after_the_credit_expires_dec_17_7pm_et():
-    before = datetime(2026, 12, 17, 18, 59, tzinfo=ET)
-    after = datetime(2026, 12, 17, 19, 0, tzinfo=ET)
+def test_nothing_runs_after_the_sprint_cutoff_dec_17_630pm_et():
+    before = datetime(2026, 12, 17, 18, 29, tzinfo=ET)
+    after = datetime(2026, 12, 17, 18, 30, tzinfo=ET)
     ac.settle(ac.reserve(ac.SONNET, "negotiator", "x", 0.01, before), 0.0)
     with pytest.raises(ac.BudgetExceeded) as e:
         ac.reserve(ac.SONNET, "negotiator", "x", 0.01, after)
     assert e.value.kind == "expired"
-    assert ac.budget_report(after)["credit_expires_et"].startswith("2026-12-17T19:00")
+    assert ac.budget_report(after)["credit_expires_et"].startswith("2026-12-17T18:30")
 
 
 def test_a_crashed_process_reservation_is_booked_not_forgotten():

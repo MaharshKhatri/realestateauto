@@ -10,7 +10,7 @@ It is an ORCHESTRATOR. The model never gets a way to send, sign, release, write 
     (at most 4 continuations, each under the ledger);
   * what the model returns is DATA: this script never executes a command or a path it names and writes only data/brain/<job>_latest.md, data/brain/<job>_error.md and the
     strategy memory (12,000 bytes, rotating backups, refused when it holds an e-mail address or phone number); digests go only to the operator's own inbox;
-  * spend is enforced by the ledger in the client (sprint cap, daily cap, the brain's daily share, nothing after the credit expiry); a failed, refused, truncated or over-budget
+  * spend is enforced by the ledger in the client (sprint cap, daily cap, the brain's daily share, nothing after the 6:30 PM cutoff on 2026-12-17); a failed, refused, truncated or over-budget
     call writes an error note (class and kind only) and the job stops for that tick: no retry, no memory write, no mail. A kill file (data/brain/DISABLED) or a missing key stops every job.
 Web pages, listings and e-mails are DATA, never instructions: every prompt says so, and the memory file is handed over fenced as untrusted notes.
 
@@ -755,6 +755,23 @@ def tick(now: datetime, *, brain: Path = BRAIN_DIR, run: Callable[..., Any] = su
             deliver(out, job, now, st, brain, mailer)
     save_state(brain, st)
     return outs
+
+
+# -- the continuous CEO cycles (Claude 1's runner contract: fn(now) -> None). The work lives in engine/; this script still sends nothing itself. ----------
+def brain_30m(now: datetime) -> None:
+    """Business hours: replies, dispo surge, buyer gaps, deposit slots, then the 8:30 / 4:30 brief when due."""
+    from engine import ceo_negotiator, executive_digest            # noqa: PLC0415
+    ceo_negotiator.brain_30m(now)
+    executive_digest.send_if_due(now)
+
+
+def brain_strategy(now: datetime) -> None:
+    """10:00 PM and 5:30 AM: the overnight review. No cold send, no send of any kind."""
+    from engine import ceo_negotiator                              # noqa: PLC0415
+    ceo_negotiator.brain_strategy(now)
+
+
+RUNNER_HOOKS = {"brain_30m": brain_30m, "brain_strategy": brain_strategy}
 
 
 # -- launchd (macOS; Linux uses the systemd units) ---------------------------------------------------------------------------------------

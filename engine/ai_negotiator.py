@@ -923,7 +923,7 @@ def v12_pace(st: dict[str, Any], key: str, now: datetime) -> Gate:
 
 
 def v13_budget(now: datetime | None = None, *, reserve_usd: float = 0.08) -> Gate:
-    """The shared ledger's caps ($4.50 a day, the negotiator's $2.75 share, $85 for the sprint); at the cap the deterministic template goes to the operator."""
+    """The shared ledger's caps ($5.50 a day, the negotiator's $3.25 share, $92 for the sprint); at the cap the deterministic template goes to the operator."""
     rep = ac.budget_report(now)
     if rep["today_usd"] + reserve_usd > rep["daily_cap_usd"]:
         return False, "V13", "the daily API cap is reached"

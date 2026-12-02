@@ -653,21 +653,21 @@ def test_v12_pace_turns_and_four_hour_gap(ai):
 
 def test_v13_budget(ai):
     assert ai.mod.v13_budget(MON_10)[0]
-    ac.settle(ac.reserve(ac.SONNET, "negotiator", "seed", 0.01, MON_10), 2.74)
+    ac.settle(ac.reserve(ac.SONNET, "negotiator", "seed", 0.01, MON_10), 3.24)
     ok, code, detail = ai.mod.v13_budget(MON_10)
     assert not ok and "negotiator's daily share" in detail
 
 
 def test_v13_the_whole_daily_cap_and_the_sprint_cap_each_alone(ai):
-    ac.settle(ac.reserve(ac.SONNET, "misc", "seed", 0.01, MON_10), 4.45)                          # another group's spend: the negotiator's own share is untouched
+    ac.settle(ac.reserve(ac.SONNET, "misc", "seed", 0.01, MON_10), 5.45)                          # another group's spend: the negotiator's own share is untouched
     ok, code, detail = ai.mod.v13_budget(MON_10)
     assert not ok and "daily API cap" in detail and ac.spent(MON_10, group="negotiator")["day"] == 0
 
 
 def test_v13_the_sprint_cap(ai):
     for i in range(18):
-        ac.settle(ac.reserve(ac.SONNET, "misc", "seed", 0.01, MON_10 - timedelta(days=i + 1)), 4.50)
-    ac.settle(ac.reserve(ac.SONNET, "misc", "seed", 0.01, MON_10 - timedelta(days=30)), 3.95)
+        ac.settle(ac.reserve(ac.SONNET, "misc", "seed", 0.01, MON_10 - timedelta(days=i + 1)), 4.90)
+    ac.settle(ac.reserve(ac.SONNET, "misc", "seed", 0.01, MON_10 - timedelta(days=30)), 3.75)
     ok, code, detail = ai.mod.v13_budget(MON_10)
     assert not ok and "sprint cap" in detail
 
@@ -962,7 +962,7 @@ def test_any_api_failure_falls_back_to_the_operators_queue_and_sends_nothing(ai,
     if fail == "nokey":
         monkeypatch.setenv("ANTHROPIC_API_KEY", "")
     if fail == "budget":
-        ac.settle(ac.reserve(ac.SONNET, "negotiator", "seed", 0.01, MON_10), 2.74)
+        ac.settle(ac.reserve(ac.SONNET, "negotiator", "seed", 0.01, MON_10), 3.24)
     monkeypatch.setattr(ac.time, "sleep", lambda s: None)
     out = run(ai, io)
     if fail == "nokey":
@@ -977,7 +977,7 @@ def test_any_api_failure_falls_back_to_the_operators_queue_and_sends_nothing(ai,
 
 
 def test_a_budget_cap_mails_one_warning_a_day(ai):
-    ac.settle(ac.reserve(ac.SONNET, "negotiator", "seed", 0.01, MON_10), 2.74)
+    ac.settle(ac.reserve(ac.SONNET, "negotiator", "seed", 0.01, MON_10), 3.24)
     api, io = setup(ai)
     run(ai, io)
     io.mail[("pool3", "inbox")].append(inb(ai.hub, "Any news?", uid=2, subject=f"Re: {STREET}", when=(MON_10 + timedelta(minutes=1)).astimezone(UTC)))
