@@ -316,7 +316,7 @@ def test_texas_loi_references_a_second_document_with_the_verbatim_statutes(db, o
     loi = (folder / "loi.md").read_text()
     assert "Texas equitable-interest disclosure (Occupations Code 1101.0045; Property Code 5.0205) accompanies this " \
            "letter as a separate document." in loi
-    assert sr.TX_EQUITABLE_LINE in loi                                                   # the operator's own sentence stays
+    assert sr.TX_PRECONTRACT_LINE in loi and sr.TX_EQUITABLE_LINE not in loi              # no contract yet: the LOI never says an interest is already held (P0 2026-12-01)
     pages, _, _ = _pdf_text_and_fonts(folder / "loi.pdf")
     assert pages == 1
     pages, text, _ = _pdf_text_and_fonts(folder / "tx_disclosure.pdf")
@@ -324,7 +324,7 @@ def test_texas_loi_references_a_second_document_with_the_verbatim_statutes(db, o
     body = _norm(text)
     for _, section in sr.statutory_disclosure("TX").sections:
         assert _norm(section) in body
-    assert _norm(sr.TX_EQUITABLE_LINE) in body
+    assert _norm(sr.TX_PRECONTRACT_LINE) in body and _norm(sr.TX_EQUITABLE_LINE) not in body
     assert "Texas Occupations Code section 1101.0045" in body and "Texas Property Code section 5.0205" in body
     assert "Date: __________" not in body and "acknowledging" not in body                # no signature line is invented
 

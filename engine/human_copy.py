@@ -431,7 +431,7 @@ def mandatory_disclosures() -> list[str]:
         from core.states import ALL_STATES
         from engine import state_rules
         out = [x for x in (state_rules.disclosure_line(st) for st in ALL_STATES) if x]
-        out.append(state_rules.TX_EQUITABLE_LINE)
+        out.extend([state_rules.TX_EQUITABLE_LINE, state_rules.TX_PRECONTRACT_LINE])
     except Exception:                                      # noqa: BLE001 - no profiles: the lead-in pattern still protects
         pass
     return sorted({x for x in out if x}, key=len, reverse=True)

@@ -58,7 +58,7 @@ ET_NAME = "America/New_York"
 LLM_MODES = ("off", "shadow", "price_free_live", "priced_live")      # control file key `llm_mode` (engine/ai_negotiator.py): shadow is the default, so nothing is sent until the operator flips it
 LLM_MODE_DEFAULT = "shadow"
 
-SCENARIOS = ("AUTO_QUAL", "PRICE_FLOOR", "ATTACHMENT_RECEIVED", "BUYER_REPLY", "NO_ASSIGNMENTS", "POF_REQUEST", "UNDER_CONTRACT", "TITLE_LIEN", "OPT_OUT",
+SCENARIOS = ("AUTO_QUAL", "PRICE_REQUEST", "PRICE_FLOOR", "ATTACHMENT_RECEIVED", "BUYER_REPLY", "NO_ASSIGNMENTS", "POF_REQUEST", "UNDER_CONTRACT", "TITLE_LIEN", "OPT_OUT",
              "AMBIGUOUS", "STATE_HOLD", "SPAM_FOLDER", "COURTESY_CLOSE")
 
 
@@ -259,6 +259,9 @@ _POF = re.compile(r"(?i)\b(?:proof of funds|pof|emd|earnest|deposit|pre-?approv\
 _TITLE = re.compile(r"(?i)\b(?:liens?|title (?:issue|problem|defect|company)|probate|foreclos\w*|short sale|bankruptcy|judgment|encumbr\w*|tax sale|quiet title|cloud)\b")
 _PRICE_WORDS = re.compile(r"(?i)\b(?:asking|list(?:ed)? price|price|net|bottom line|lowest|minimum|floor|counter\w*|firm|best and final|highest and best|best offer|"
                           r"seller wants|wants at least|needs? to net|comps?|arv|appraisal|per square|per sq)\b")
+# A terse invitation to make an offer ("what is your best offer?") asks for OUR number: it is the operator's decision, not a seller's price floor.
+_OFFER_INVITE = re.compile(r"(?i)\b(?:what(?:['\u2019]?s| is| are)\s+(?:your|ur)\s+(?:best\s+|highest\s+)?(?:offer|number|price)|what\s+(?:can|would|will)\s+you\s+(?:offer|pay|do)|"
+                           r"what\s+are\s+you\s+(?:offering|looking\s+to\s+pay)|(?:send|give)\s+(?:me\s+|us\s+)your\s+best\s+(?:offer|number))\b")
 _MONEY = re.compile(r"\$\s?\d|\b\d{1,3}(?:,\d{3})+\b|\b\d{2,3}\s?[kK]\b|\b\d+(?:\.\d+)?\s?(?:k|grand|thousand|million|mil)\b|\b\d{4,7}\b")
 _AVAILABLE = re.compile(r"(?im)\b(?:back on (?:the )?market|still available|is available|it['’]?s available|currently available|available|still active|is active|active|on the market|still on the market|still open)\b|"
                         r"\bmake (?:me |us )?an offer\b|\bsubmit (?:an|your) offer\b|\bsend (?:me |us )?(?:an|your) offer\b|\bwhat['’]?s your offer\b|"
@@ -279,7 +282,7 @@ def core_text(text: str) -> str:
         if i > 0 and any(x.strip() for x in lines[:i]) and _SIGNOFF.match(ln):
             lines = lines[:i]
             break
-    return "\n".join(lines).strip()
+    return _na().hra.strip_signature("\n".join(lines).strip())        # a broker's credentials ("Short Sales and Foreclosure Resource") are not the message
 
 
 def scrub(core: str) -> str:
@@ -326,7 +329,11 @@ def classify(inb: Inbound, *, track: str = "deal", state: str | None = None, sta
         hit("POF_REQUEST", "proof of funds / deposit / financing")
     if _TITLE.search(core):
         hit("TITLE_LIEN", "lien / title / probate / foreclosure wording")
-    if _MONEY.search(flat) or _PRICE_WORDS.search(core):
+    invite = bool(_OFFER_INVITE.search(core))
+    seller_price = bool(_MONEY.search(flat)) or bool(_PRICE_WORDS.search(_OFFER_INVITE.sub(" ", core)))      # the invitation's own words ("best offer") are not a seller's number
+    if invite and not seller_price:
+        hit("PRICE_REQUEST", "they invite our offer (\"what is your best offer?\"): the operator decides the number, nothing is drafted as a price reply")
+    elif _MONEY.search(flat) or _PRICE_WORDS.search(core):
         hit("PRICE_FLOOR", "a price, number or price-negotiation word")
     real_attachments = [a for a in inb.attachments if not (a.inline and a.size < 25_000)]
     if real_attachments:
@@ -350,11 +357,11 @@ def classify(inb: Inbound, *, track: str = "deal", state: str | None = None, sta
     soft = {"not a plain positive availability / make-an-offer message"}
     if all(why in soft or s in ("STATE_HOLD", "SPAM_FOLDER") for s, why in iron) and "?" not in core and len(core) <= 160 and _COURTESY.search(core):
         return Verdict("COURTESY_CLOSE", False, ["a courtesy close (thanks / understood): nothing to answer"], core)
-    order = {"OPT_OUT": 0, "BUYER_REPLY": 1, "UNDER_CONTRACT": 2, "NO_ASSIGNMENTS": 3, "POF_REQUEST": 4, "TITLE_LIEN": 5, "PRICE_FLOOR": 6, "ATTACHMENT_RECEIVED": 7,
-             "STATE_HOLD": 8, "SPAM_FOLDER": 9, "AMBIGUOUS": 10}
+    order = {"OPT_OUT": 0, "BUYER_REPLY": 1, "UNDER_CONTRACT": 2, "NO_ASSIGNMENTS": 3, "POF_REQUEST": 4, "TITLE_LIEN": 5, "PRICE_REQUEST": 6, "PRICE_FLOOR": 7, "ATTACHMENT_RECEIVED": 8,
+             "STATE_HOLD": 9, "SPAM_FOLDER": 10, "AMBIGUOUS": 11}
     scenario = sorted((s for s, _ in iron), key=lambda s: order.get(s, 99))[0]
-    if scenario in ("STATE_HOLD", "SPAM_FOLDER", "AMBIGUOUS") and any(s in order and order[s] < 8 for s, _ in iron):
-        scenario = sorted((s for s, _ in iron if order[s] < 8), key=lambda s: order[s])[0]
+    if scenario in ("STATE_HOLD", "SPAM_FOLDER", "AMBIGUOUS") and any(s in order and order[s] < 9 for s, _ in iron):
+        scenario = sorted((s for s, _ in iron if order[s] < 9), key=lambda s: order[s])[0]
     return Verdict(scenario, False, list(dict.fromkeys(reasons)), core)
 
 
@@ -406,6 +413,8 @@ def _tpl(first: str, body: str) -> str:
 TEMPLATES: dict[str, Callable[[str, str, str], str]] = {
     "PRICE_FLOOR": lambda first, street, state: _tpl(first, "Thank you for the number, I appreciate you being direct. I will run it against the repair scope and come back to you today. "
                                                     "In the meantime, could you send interior photos or a short video, and tell me the age of the roof, furnace and plumbing and whether it is occupied?"),
+    "PRICE_REQUEST": lambda first, street, state: _tpl(first, "Thanks for asking. I want to run the numbers carefully before I put an offer in writing. "
+                                                      "Could you share what the seller needs to net, and the condition of the roof, furnace and plumbing?"),
     "ATTACHMENT_RECEIVED": lambda first, street, state: _tpl(first, "Thanks for sending that over. I am going through the attachment now and will reply shortly with any questions."),
     "BUYER_REPLY": lambda first, street, state: _tpl(first, "Thanks for getting back to me. So I can send the right deals, what is your buy box (areas, price range and rehab level) "
                                                     "and how quickly can you close?"),
@@ -508,7 +517,13 @@ def add_approval(entry: dict[str, Any]) -> dict[str, Any]:
         mid = entry.get("message_id")
         if mid and any(i.get("message_id") == mid and i.get("status") in ("pending", "sent") for i in data["items"]):
             return next(i for i in data["items"] if i.get("message_id") == mid and i.get("status") in ("pending", "sent"))
-        entry = {**entry, "id": data["next_id"], "status": "pending", "created": na.utc_iso()}
+        new_id = data["next_id"]
+        conv = entry.get("conv")
+        if conv and entry.get("kind") != "escalation":              # ONE active system draft per conversation: a newer inbound message supersedes the older draft
+            for old in data["items"]:
+                if old.get("conv") == conv and old.get("status") == "pending" and old.get("kind") != "escalation":
+                    old.update(status="superseded", superseded_by=new_id, superseded_at=na.utc_iso(), superseded_why="a newer message arrived on the same conversation")
+        entry = {**entry, "id": new_id, "status": "pending", "created": na.utc_iso()}
         data["next_id"] += 1
         data["items"].append(entry)
         _save_approvals(data)
@@ -744,7 +759,7 @@ def check_reply(inb: Inbound, body: str, *, rec: dict[str, Any] | None, io: Any,
     if not stt:
         bad.append("state unknown for this thread: the state gate cannot clear it")
     item = {"state": stt, "zip": (rec or {}).get("zip") or "", "city": (rec or {}).get("city") or "", "track": track, "body": body}
-    why = na.state_block(item, body) if stt else None
+    why = na.state_block(item, body)                      # always: an empty / generic state fails closed inside the gate for anything property-specific
     if why:
         bad.append(why)
     problems = [p for p in na.hc.lint(body) if "words above the signature" not in p]
@@ -856,6 +871,34 @@ def alert_text(item: dict[str, Any]) -> tuple[str, str]:
     return subject, "\n".join(lines)
 
 
+def conv_key(inb: Inbound, street: str) -> str:
+    """The canonical conversation: this mailbox, this sender, this house (a new thread from the same agent about the same house is the same conversation)."""
+    return f"{inb.mailbox}|{str(inb.sender).lower()}|{_na().normalize_street(street)}"
+
+
+def invalidate_stale_drafts(io: Any, now: datetime) -> int:
+    """A pending system draft whose conversation the operator (or another session) already answered by hand in Gmail is stale: supersede it so it can never be approved
+    on top of the manual reply. Sent mail is read per mailbox once."""
+    na = _na()
+    own = set(io.own_addresses())
+    cache: dict[str, list[tuple]] = {}
+    n = 0
+    for item in load_approvals()["items"]:
+        if item.get("status") != "pending" or item.get("kind") == "escalation" or not item.get("from"):
+            continue
+        box = str(item.get("mailbox") or "")
+        if box not in cache:
+            try:
+                cache[box] = io.sent_messages(box)
+            except Exception:                                    # noqa: BLE001 - "can't tell" never invalidates a draft
+                cache[box] = []
+        when = na.parse_iso(item.get("date"))
+        if when and any(m[0] > when and str(item["from"]).lower() in m[1] and (set(m[1]) - own) for m in cache[box]):
+            update_approval(item["id"], status="superseded", superseded_by="manual_reply", superseded_at=na.utc_iso(now), superseded_why="answered by hand in Gmail")
+            n += 1
+    return n
+
+
 def _telemetry_inbound(inb: Inbound, scenario: str, rec: dict[str, Any] | None, state: str, street: str, now: datetime) -> None:
     """Ledger rows for one inbound reply the engine read: the reply itself (once per Message-ID, whichever reader saw it first), a seller price floor, an opt-out."""
     mk = tm.mid_key(inb.message_id) or f"u{inb.mailbox}{inb.uid}"
@@ -881,7 +924,7 @@ def queue_for_approval(inb: Inbound, verdict: Verdict, rec: dict[str, Any] | Non
     body = with_footer(core, state=stt, account=account or io.account(inb.mailbox))
     entry = {"mailbox": inb.mailbox, "folder": inb.folder, "uid": inb.uid, "message_id": inb.message_id, "references": list(inb.references), "from": inb.sender,
              "from_name": inb.sender_name, "subject": inb.subject, "street": street, "state": stt, "track": (rec or {}).get("track") or "unknown",
-             "scenario": scenario or verdict.scenario, "reasons": verdict.reasons, "their": verdict.core[:900], "body": body, "mode": mode,
+             "conv": conv_key(inb, street), "scenario": scenario or verdict.scenario, "reasons": verdict.reasons, "their": verdict.core[:900], "body": body, "mode": mode,
              "date": inb.date.isoformat(), "attachments": [a.filename for a in inb.attachments],
              "expires": na.utc_iso(now + timedelta(hours=SHADOW_HOURS)) if mode == "shadow" else None, **({"llm": extra} if extra else {}), **({"kind": kind} if kind else {})}
     item = add_approval(entry)
@@ -929,6 +972,7 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
     baseline = na.parse_iso(st["baseline"]) or now
     idx = build_index(st_main, queue, partners)
     run_scheduled(now, io=io, st=st, st_main=st_main, idx=idx, out=out)
+    out["superseded"] = out.get("superseded", 0) + invalidate_stale_drafts(io, now)
     done = set(st["processed"])
     own_set = set(io.own_addresses())
     sent_cache: dict[str, list[tuple]] = {}
@@ -975,6 +1019,8 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
                 if verdict.scenario == "OPT_OUT" and stopped(st_main, inb.sender):
                     out["already_stopped"] += 1                  # the poller already put them on the do-not-contact list: no alert
                     continue
+                if na.is_opt_out(verdict.core):                  # an explicit stop (stop / no more / unsubscribe / remove me): suppressed for EVERY mailbox and SAVED before any queue row, alert or draft
+                    na.suppress_global(st_main, addresses=[inb.sender], domains=na.opt_out_domains(inb.sender), reason="opt_out:engine", now=now)
                 if ctl["mode"] == "full_autonomous":
                     from engine import ai_negotiator as ai       # noqa: PLC0415 - imported late: ai_negotiator imports this module
                     if ai.available():

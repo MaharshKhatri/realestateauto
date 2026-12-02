@@ -1721,9 +1721,64 @@ _OPT_OUT_REPLY = re.compile(r"(?i)^\W*(?:please\s+)?(?:no\s+more|unsubscribe|sto
                             r"take\s+me\s+off|do\s*n.?o?t\s+(?:contact|e-?mail|write)|don'?t\s+(?:contact|e-?mail|write))\b")
 
 
+_OPT_OUT_LAST = re.compile(r"(?i)^\W*(?:please\s+)?(?:no\s+more|unsubscribe|stop(?:\s+(?:e-?mailing|contacting|texting|sending|writing|calling)(?:\s+me)?)?|remove\s+me(?:\s+from.*)?|"
+                           r"take\s+me\s+off.*|do\s*n.?o?t\s+(?:contact|e-?mail|text|call|write)(?:\s+me)?)\W*$")
+
+
 def is_opt_out(theirs: str) -> bool:
-    """A reply that begins with the opt-out words our footer asks for ("no more", "unsubscribe", "stop emailing me", "remove me")."""
-    return bool(_OPT_OUT_REPLY.search((theirs or "").strip()[:200]))
+    """A reply whose NEWEST words are an opt-out: it begins with the words our footer asks for ("no more", "unsubscribe", "stop emailing me", "remove me"), or ends with a short
+    line that is nothing but one ("Send it over.\nStop"): a later "stop" supersedes an earlier "send it". The text is the newest human segment (quoted history and signature
+    already cut by the caller)."""
+    t = (theirs or "").strip()
+    if _OPT_OUT_REPLY.search(t[:200]):
+        return True
+    lines = [ln.strip() for ln in t.splitlines() if ln.strip()]
+    return bool(lines) and len(lines[-1]) <= 60 and bool(_OPT_OUT_LAST.match(lines[-1]))
+
+
+def is_suppressed(st: dict[str, Any], *addresses: str, domain: bool = True) -> bool:
+    """On the global do-not-contact list (state + the hand-kept file), by address or by whole "@domain": the ONE list every mailbox and the Voice path read."""
+    listed = {str(e).strip().lower() for e in (st.get("do_not_contact") or [])} | {str(e).strip().lower() for e in load_dnc()}
+    for a in addresses:
+        a = (a or "").strip().lower()
+        if a and (a in listed or (domain and "@" in a and "@" + a.rsplit("@", 1)[1] in listed)):
+            return True
+    return False
+
+
+def suppress_global(st: dict[str, Any], *, addresses: Any = (), domains: Any = (), phones: Any = (), reason: str, now: datetime, save: bool = True) -> int:
+    """Record a stop request or a permanent bounce on the ONE global list (`do_not_contact`: by address and "@domain", read by all five mailboxes, the reply engine and the
+    Voice path) and, when anything was new, SAVE the state before returning: every caller does this BEFORE it creates an alert, a queue row or a draft, so a later "send it" /
+    a crash / a second process can never act on a suppressed contact. Phones go to `do_not_contact_phones` (the operator's own numbers never do). Returns how many entries
+    were new."""
+    new = 0
+    dnc = st.setdefault("do_not_contact", [])
+    have = {str(e).strip().lower() for e in dnc}
+    for a in addresses:
+        a = str(a or "").strip().lower()
+        if a and "@" in a and a not in have:
+            dnc.append(a)
+            have.add(a)
+            new += 1
+    for d in domains:
+        d = f"@{str(d).strip().lower().lstrip('@')}"
+        if len(d) > 1 and d not in have:
+            dnc.append(d)
+            have.add(d)
+            new += 1
+    book = st.setdefault("do_not_contact_phones", [])
+    for ph in phones:
+        digits = gv.norm_phone(ph)
+        if digits and not hra.is_operator_phone(digits) and digits not in book:
+            book.append(digits)
+            new += 1
+    if new:
+        log_ = st.setdefault("suppression_log", [])
+        log_.append({"ts": utc_iso(now), "reason": reason, "new": new})            # counts and a reason code only
+        st["suppression_log"] = log_[-200:]
+        if save:
+            save_state(st)
+    return new
 
 
 def notify_desktop(title: str, text: str) -> None:
@@ -1771,6 +1826,8 @@ def process_voice(hdr: Any, raw_text: str, st: dict[str, Any], book: dict[str, d
     mid = str(hdr.get("Message-ID") or "").strip()
     vk = gv.kind(sender, subject) or "text"
     phone = gv.relay_phone(sender, subject)
+    if phone and hra.is_operator_phone(phone):                 # the operator's own Voice / cell number is never a counterparty: no record, no link, no alert
+        return {"mid": mid, "kind": vk, "phone": None, "how": "operator", "matches": [], "new": False, "name": ""}
     theirs = gv.strip_voice(raw_text)
     name = gv.display_name(str(hdr.get("From") or ""))
     try:
@@ -1799,18 +1856,18 @@ def process_voice(hdr: Any, raw_text: str, st: dict[str, Any], book: dict[str, d
     for m in deals:
         if said and m.get("street"):
             set_thread_status(m["street"], said, "their text says so", "reply")        # never overwrites what the operator marked
-    stop = bool(att.attributed and is_opt_out(theirs))                # "STOP" / "no more" by text: the same promise as by e-mail
+    stop_text = is_opt_out(theirs)                                  # "STOP" / "no more" by text, attributed or not: the same promise as by e-mail
+    stop = bool(att.attributed and stop_text)
     out["stop"] = [m["to"] for m in att.matches if m.get("to") and "@" in m["to"]] if stop else []
     if quiet:                                                       # a back-fill: marks are applied, nothing is alerted, the state is not rewritten (the CLI says what to run)
         return out
-    if stop:
-        for addr in out["stop"]:
-            if addr not in st["do_not_contact"]:
-                st["do_not_contact"].append(addr)
-        log(f"OPT-OUT by text from {gv.fmt_phone(phone or '')}: {len(att.matches)} address(es) added to do-not-contact")
+    already = is_suppressed(st, *[m["to"] for m in att.matches if m.get("to")], domain=False) or bool(phone and phone in (st.get("do_not_contact_phones") or []))
+    if stop_text:                                                   # recorded and SAVED before any alert exists: a later "stop" supersedes an earlier "send it"
+        suppress_global(st, addresses=out["stop"], phones=[phone] if phone else [], reason="opt_out:text", now=now)
+        log(f"OPT-OUT by text from {gv.fmt_phone(phone or '')}: {len(out['stop'])} address(es) and the number added to do-not-contact; no [CALL-NOW]")
         tm.record("opt_out", event_ts=now, channel="sms", mailbox_id=mailbox.partition("@")[0] if mailbox else None, dedupe=f"optout:{tm.mid_key(mid)}",
                   thread_key=tm.thread_key(normalize_street(next((m.get("street") for m in att.matches if m.get("street")), ""))))
-    if HOT_ALERTS and alert_ok:
+    if HOT_ALERTS and alert_ok and not stop_text and not already:
         streets = [m["street"] for m in att.matches if m.get("street")]
         place = (streets[0] if len(streets) == 1 else f"{len(streets)} houses ({streets[0]} ...)") if streets else ("buyer text" if att.attributed else "unattributed text")
         who = name or next((m.get("name") for m in att.matches if m.get("name")), "") or gv.fmt_phone(phone or "") or "unknown number"
@@ -1925,6 +1982,8 @@ def poll_inbox(st: dict[str, Any], book: dict[str, dict[str, Any]], now: datetim
                 counts["bounces"] += 1
                 if kind != "delay" and who:
                     record_bounce(st, who, kind, now, code)
+                    if kind in ("hard", "block"):               # a permanent failure is a global suppression (st["bounced"] is by address, read by every mailbox): saved NOW
+                        save_state(st)
                     counts["hard"] += 1 if kind == "hard" else 0
                     log(f"BOUNCE {kind} {who}")
                 if mid:
@@ -1948,17 +2007,15 @@ def poll_inbox(st: dict[str, Any], book: dict[str, dict[str, Any]], now: datetim
                 set_thread_status(street, said, "their reply says so", "reply")     # never overwrites what the operator marked
                 counts["marked_" + said] = counts.get("marked_" + said, 0) + 1
             opted_out = is_opt_out(theirs)
-            if opted_out:                                       # CAN-SPAM: honored at once, for EVERY mailbox (the list is by address)
-                for addr in {sender, who}:
-                    if addr and "@" in addr and addr not in st["do_not_contact"]:
-                        st["do_not_contact"].append(addr)
-                for dom in opt_out_domains(sender, who):        # and their firm: nobody else at that company is written to either
-                    if f"@{dom}" not in st["do_not_contact"]:
-                        st["do_not_contact"].append(f"@{dom}")
-                        log(f"OPT-OUT domain @{dom}: added to do-not-contact (not a free-mail or national-franchise domain)")
+            was_suppressed = is_suppressed(st, sender, who, domain=False)     # stopped earlier (by e-mail, by text, on any mailbox): a later "send it" never raises a [CALL-NOW]
+            if opted_out:                                       # CAN-SPAM: honored at once, for EVERY mailbox (the list is by address) and SAVED before any alert is built
+                doms = opt_out_domains(sender, who)             # and their firm: nobody else at that company is written to either
+                suppress_global(st, addresses={sender, who}, domains=doms, reason="opt_out:email", now=now)
+                for dom in doms:
+                    log(f"OPT-OUT domain @{dom}: added to do-not-contact (not a free-mail or national-franchise domain)")
                 counts["opt_outs"] = counts.get("opt_outs", 0) + 1
                 log(f"OPT-OUT {sender}: added to do-not-contact")
-            hot = hot_signal(theirs) if HOT_ALERTS and not opted_out else []
+            hot = hot_signal(theirs) if HOT_ALERTS and not opted_out and not was_suppressed else []
             phones = phones_in(theirs)
             if hot:                                             # the operator should call while the agent is still at the desk: ONE crisp [CALL-NOW] first
                 counts["hot"] = counts.get("hot", 0) + 1
@@ -2025,6 +2082,32 @@ def poll_due(st: dict[str, Any], now: datetime) -> bool:
     return last is None or now.astimezone(timezone.utc) - last >= POLL_EVERY
 
 
+READ_FAIL_RED = 2                       # consecutive failed authenticated reads of one mailbox before it is RED
+READ_STALE_MINUTES = 25                 # inside the 8 AM-9 PM poll window, a mailbox whose last successful authenticated read is older than this is RED
+
+
+def mailbox_read_health(st: dict[str, Any], now: datetime, accounts: list[Account] | None = None) -> dict[str, dict[str, Any]]:
+    """Per mailbox: did its last AUTHENTICATED read succeed? `poll.last_poll` is stamped before the loop (an ATTEMPT), so a mailbox whose login was revoked still looked
+    healthy; this reads the per-account checkpoint `tick_poll` writes only after a successful read (`last_auth_read_ok`) and the consecutive failure count."""
+    out: dict[str, dict[str, Any]] = {}
+    n = now.astimezone(ET)
+    in_window = POLL_START <= (n.hour, n.minute) < POLL_END
+    attempt = parse_iso((st.get("poll") or {}).get("last_poll"))
+    for a in accounts if accounts is not None else load_accounts():
+        astate = (st.get("accounts") or {}).get(a.id) or {}
+        fails = int(astate.get("poll_fail") or 0)
+        last_ok = parse_iso(astate.get("last_auth_read_ok"))
+        why = None
+        if fails >= READ_FAIL_RED:
+            why = f"{fails} failed authenticated reads in a row ({astate.get('last_auth_error') or 'error'})"
+        elif in_window and last_ok is not None and now - last_ok > timedelta(minutes=READ_STALE_MINUTES):
+            why = f"last successful authenticated read {int((now - last_ok).total_seconds() // 60)} min ago"
+        elif in_window and last_ok is None and attempt is not None and now - attempt > timedelta(minutes=READ_STALE_MINUTES):
+            why = "no successful authenticated read on record"
+        out[a.id] = {"healthy": why is None, "fails": fails, "last_auth_read_ok": astate.get("last_auth_read_ok"), "why": why}
+    return out
+
+
 def tick_poll(now: datetime, st: dict[str, Any] | None = None, queue: list[dict[str, Any]] | None = None) -> dict[str, int] | None:
     """Every configured mailbox's INBOX, read-only, each with its own cursor; a failing mailbox never stops the others. Alerts about a reply
     in any mailbox go to the primary (the one the operator reads) and say which mailbox got it."""
@@ -2042,10 +2125,14 @@ def tick_poll(now: datetime, st: dict[str, Any] | None = None, queue: list[dict[
             log(f"poll failed ({acct.label}): {type(exc).__name__}: {mail.redact(str(exc))[:160]}")
             total["error"] = total.get("error", 0) + 1
             astate["poll_fail"] = int(astate.get("poll_fail") or 0) + 1
+            astate["last_auth_fail"] = utc_iso(now)
+            astate["last_auth_error"] = type(exc).__name__                          # the class only: never the server's message
             if not acct.primary and astate["poll_fail"] >= POLL_WARN_AFTER:        # a one-off blip is not an alert
                 warn_account(st, acct, f"inbox unreadable for {astate['poll_fail']} polls in a row ({type(exc).__name__})", now)
             continue
         astate["poll_fail"] = 0
+        astate["last_auth_read_ok"] = utc_iso(now)                                  # the checkpoint: written ONLY after this mailbox's authenticated read succeeded
+        astate.pop("last_auth_error", None)
         for k, v in counts.items():
             total[k] = total.get(k, 0) + v
         try:                                                    # the Spam folder (headers only): a reply Gmail hid is still a reply
@@ -3189,6 +3276,9 @@ def cmd_status(_args: argparse.Namespace) -> int:
                                                                    else (f"{bounce_health_factor(st, a, now):.0%} of normal" if bounce_health_factor(st, a, now) < 1 else None)),
                                               "day": account_day(st, a, now), "paused": (pause_active(st, now, a.id) or {}).get("why")}
                                     for a in load_accounts()},
+                      "mailbox_reads": mailbox_read_health(st, now),
+                      "health": ("RED: " + "; ".join(f"{k}: {v['why']}" for k, v in mailbox_read_health(st, now).items() if not v["healthy"])
+                                 if not all(v["healthy"] for v in mailbox_read_health(st, now).values()) else "ok"),
                       "touch2": touch2_paused(now) or "active",
                       "google_voice": {"linked_numbers": len(gv.load(GV_PATH)["phones"]), "texts_recorded": len(gv.load(GV_PATH)["events"])},
                       "state_gate": {"blocked": sorted(state_rules().blocked), "no_buyer_marketing": sorted(state_rules().not_cleared)},

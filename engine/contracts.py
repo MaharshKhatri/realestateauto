@@ -520,7 +520,7 @@ def _build_loi_profile(lead: Lead, price: float, today: date, state: str, *, kee
     assign_line = principal_disclosure(state, ss, direct)
     disclosures = ["Buyer is a real estate investor acting as a principal — **not a licensed real estate broker or agent** "
                    "— and does not represent the Seller.", assign_line]
-    state_line = state_rules.disclosure_line(state)
+    state_line = state_rules.disclosure_line(state, executed=state_rules.acquisition_executed(lead))   # TX: pre-contract wording unless a contract is executed
     if state_line:
         disclosures.append(state_line)
     if state in STATUTORY_REFERENCE:
@@ -746,7 +746,7 @@ def build_tx_disclosure(lead: Lead, today: date | None = None) -> Doc:
         ("p", f"Owner: {seller}"),
         ("p", f"Buyer: {principal_name()}"),
         ("h2", "Buyer's written disclosure"),
-        ("p", state_rules.TX_EQUITABLE_LINE),
+        ("p", state_rules.tx_equitable_line(state_rules.acquisition_executed(lead))),
         ("h2", "The statutes, verbatim"),
     ]
     for citation, text in disc.sections:

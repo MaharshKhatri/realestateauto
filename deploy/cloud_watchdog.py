@@ -53,6 +53,7 @@ LOG_DIR = ROOT / "logs"
 ET = ZoneInfo("America/New_York")
 SUBJECT = "[CLOUD-WATCHDOG]"
 
+MAILBOX_FAILS_BEFORE_ALERT = 2   # consecutive failed authenticated reads of ONE mailbox before the watchdog calls it unhealthy
 POLL_HOURS = (8, 21)            # the sender polls (and stamps last_poll) inside this window only
 POLL_STALE_MINUTES = 25         # polls are due every 5 minutes: this long with no attempt = hung
 SERVICE_GRACE_MINUTES = 10      # a service that started less than this long ago has not had time to poll yet
@@ -81,6 +82,7 @@ class Probes:
     disk_gb: float = 100.0
     available_mb: float = 10_000.0  # MemAvailable + SwapFree
     net_ok: bool = True
+    mailbox_reads: list[dict[str, Any]] = field(default_factory=list)   # per mailbox: {id, fails, last_ok}: the AUTHENTICATED-read checkpoint, not the pre-loop attempt stamp
 
 
 @dataclass
@@ -119,6 +121,17 @@ def probe_last_poll(path: Path = SENDER_STATE) -> datetime | None:
         return None
 
 
+def probe_mailbox_reads(path: Path = SENDER_STATE) -> list[dict[str, Any]]:
+    """Each mailbox's consecutive failed authenticated reads and the time of its last successful one (written by national_autopilot.tick_poll only after a successful
+    read). The primary's state lives in the same `accounts` map. Unreadable state = [] (the hung-poll check still covers a dead sender)."""
+    try:
+        accounts = json.loads(path.read_text()).get("accounts") or {}
+        return [{"id": k, "fails": int((v or {}).get("poll_fail") or 0), "last_ok": (v or {}).get("last_auth_read_ok"), "error": (v or {}).get("last_auth_error")}
+                for k, v in sorted(accounts.items()) if isinstance(v, dict) and ("poll_fail" in v or "last_auth_read_ok" in v)]
+    except Exception:                                           # noqa: BLE001
+        return []
+
+
 def parse_meminfo(text: str) -> float:
     """MemAvailable + SwapFree in MB from /proc/meminfo text."""
     kb: dict[str, int] = {}
@@ -148,7 +161,7 @@ def probe_tls(host: str, port: int) -> bool:
 
 
 def collect() -> Probes:
-    return Probes(unit=probe_unit(), mac_active=MAC_MARK.exists(), last_poll=probe_last_poll(), disk_gb=shutil.disk_usage(ROOT).free / 1e9,
+    return Probes(unit=probe_unit(), mac_active=MAC_MARK.exists(), last_poll=probe_last_poll(), mailbox_reads=probe_mailbox_reads(), disk_gb=shutil.disk_usage(ROOT).free / 1e9,
                   available_mb=probe_memory(), net_ok=all(probe_tls(h, p) for h, p in GMAIL_PROBES))
 
 
@@ -163,6 +176,10 @@ def _iso(raw: Any) -> datetime | None:
         return datetime.fromisoformat(str(raw).replace("Z", "+00:00")) if raw else None
     except ValueError:
         return None
+
+
+def iso_age(then: datetime | None, now: datetime) -> str:
+    return "never" if then is None else f"{int((now - then).total_seconds() // 60)} min ago"
 
 
 def iso(now: datetime) -> str:
@@ -185,6 +202,13 @@ def decide(p: Probes, now: datetime, st: dict[str, Any]) -> list[Problem]:
         if not young:
             age = "never" if p.last_poll is None else f"{(now - p.last_poll).total_seconds() / 60:.0f} min ago"
             out.append(Problem("service-hung", f"the sender service is active but its last poll attempt was {age}; it is hung", "restart"))
+    for mb in p.mailbox_reads:                                  # an active mailbox that can no longer authenticate is unhealthy even while the daemon "polls" on schedule
+        last = _iso(mb.get("last_ok"))
+        if int(mb.get("fails") or 0) >= MAILBOX_FAILS_BEFORE_ALERT:
+            out.append(Problem(f"mailbox-auth:{mb['id']}", f"mailbox {mb['id']} failed its authenticated read {mb['fails']} polls in a row "
+                                                           f"({mb.get('error') or 'error'}); last good read {iso_age(last, now)}: replies there are not being seen (check its app password / 2-step sign-in)"))
+        elif in_poll_window(now) and last is not None and now - last > timedelta(minutes=POLL_STALE_MINUTES):
+            out.append(Problem(f"mailbox-stale:{mb['id']}", f"mailbox {mb['id']} has had no successful authenticated read for {iso_age(last, now)}"))
     if st["net_fail"] >= NET_FAILS_BEFORE_ALERT:
         out.append(Problem("network-down", f"a TLS handshake to Gmail's mail ports (imap.gmail.com:993 / smtp.gmail.com:465) failed {st['net_fail']} checks in a row "
                                            f"(~{st['net_fail'] * 10} min): nothing can be read or sent (firewall, VM network or Google blocking this IP range)"))
@@ -314,6 +338,7 @@ def status_text(now: datetime, probes: Probes, st: dict[str, Any]) -> dict[str, 
             "mac_active_marker": probes.mac_active,
             "last_poll_attempt": probes.last_poll.astimezone(ET).strftime("%a %H:%M") if probes.last_poll else None,
             "disk_free_gb": round(probes.disk_gb, 1), "ram_plus_swap_free_mb": round(probes.available_mb),
+            "mailbox_reads": {m["id"]: ("ok" if int(m.get("fails") or 0) < MAILBOX_FAILS_BEFORE_ALERT else f"FAILING x{m['fails']}") for m in probes.mailbox_reads},
             "gmail_mail_ports": "ok" if probes.net_ok else "UNREACHABLE (TLS to imap.gmail.com:993 / smtp.gmail.com:465 fails)",
             "problems": [f"{p.key}: {p.text}" for p in problems] or "none"}
 

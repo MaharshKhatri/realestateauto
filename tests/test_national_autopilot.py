@@ -4124,6 +4124,9 @@ def test_a_text_that_says_it_is_under_contract_marks_the_thread_and_is_not_hot(n
 def test_a_stop_text_from_an_attributed_agent_puts_the_address_on_the_do_not_contact_list(na, inbox, monkeypatch):
     st, got, _ = gv_poll(na, inbox, monkeypatch, gv_raw("Stop texting me", "<g1@x>"))
     assert "joy.marshall@kingthompson.example.com" in st["do_not_contact"]
+    fresh = na.load_state()                                                                                                   # the stop above is now SAVED at once (P0 2026-12-01): start the next text from a clean list
+    fresh["do_not_contact"], fresh["do_not_contact_phones"] = [], []
+    na.save_state(fresh)
     st2, _g, _c = gv_poll(na, inbox, monkeypatch, gv_raw("hello there", "<g9@x>", name="", num="13125550001"), book={})            # unattributed: nobody is stopped by a stranger's text
     assert st2["do_not_contact"] == []
 

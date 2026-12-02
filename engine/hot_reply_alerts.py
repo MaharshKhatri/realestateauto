@@ -48,14 +48,50 @@ _HOT_INTEREST = re.compile(r"(?i)\b(?:interested|send (?:me )?(?:the |your )?(?:
 _NEG_AVAIL = re.compile(r"(?i)\b(?:no longer available|not available|unavailable|isn'?t available|is not available|already sold)\b")
 
 
+# The operator's OWN numbers (Google Voice and cell): never a counterparty's callback number, however often they appear in a quoted signature or a relay header
+# (operator P0, 2026-12-01). More can be added with OPERATOR_PHONES="9085550100,7325550101" in the environment / .env.
+OPERATOR_PHONES = frozenset({"9087202505", "7326309417"})
+
+
+def operator_phones() -> frozenset[str]:
+    import os
+    extra = {re.sub(r"\D", "", x)[-10:] for x in os.environ.get("OPERATOR_PHONES", "").split(",") if re.sub(r"\D", "", x)}
+    return OPERATOR_PHONES | frozenset(extra)
+
+
+def is_operator_phone(number: Any) -> bool:
+    digits = re.sub(r"\D", "", str(number or ""))[-10:]
+    return bool(digits) and digits in operator_phones()
+
+
 def phones_in(text: str) -> list[str]:
-    """US phone numbers written in a reply (the agent's own signature number), formatted (317) 555-0100, at most two."""
+    """US phone numbers written in a reply (the agent's own signature number), formatted (317) 555-0100, at most two. The operator's own numbers are never returned."""
     out: list[str] = []
     for m in _PHONE.finditer(text or ""):
+        if is_operator_phone(f"{m.group(1)}{m.group(2)}{m.group(3)}"):
+            continue
         num = f"({m.group(1)}) {m.group(2)}-{m.group(3)}"
         if num not in out:
             out.append(num)
     return out[:2]
+
+
+# A signature block is not the message: it carries the broker's credentials ("Short Sales and Foreclosure Resource"), so the classifier must never read it. The block starts at the
+# first line that is a labelled contact line (Office: / Cell: / Fax: / License #), a name + role line ("Shane Parker-Broker"), or a credential string (SFR(...), CRS, GRI ...).
+_SIG_LINE = re.compile(
+    r"(?i:^\W*(?:office|cell|mobile|direct|phone|tel|fax|e-?mail|website|web|lic(?:ense)?(?:\s*(?:no|number|#))?|dre|mls|nmls)\b\s*[:#.])"
+    r"|(?i:^\W*(?:sent from my|get outlook|sent via)\b)"
+    r"|^[A-Z][A-Za-z.'\u2019]+(?:\s+[A-Z][A-Za-z.'\u2019\-]+){0,3}\s*[-\u2013|,]\s*(?i:licensed\s+)?(?i:real\s+estate\s+)?(?i:broker|realtor|agent|associate|owner|principal|team\s+lead|sales)\b"
+    r"|\b(?:SFR|CRS|ABR|GRI|RSPS|CBOR|EPRO|SRES|CDPE|CIPS)\b\s*[(\[,:]")
+
+
+def strip_signature(text: str) -> str:
+    """The message without its signature block (never the whole message: a signature-looking FIRST line is kept)."""
+    lines = str(text or "").splitlines()
+    for i, ln in enumerate(lines):
+        if i > 0 and any(x.strip() for x in lines[:i]) and _SIG_LINE.search(ln.strip()):
+            return "\n".join(lines[:i]).strip()
+    return "\n".join(lines).strip()
 
 
 def hot_signal(text: str) -> list[str]:

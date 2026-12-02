@@ -47,6 +47,27 @@ STATUTORY_STATES = ("OH", "TX")
 TX_EQUITABLE_LINE = ("Texas disclosure: Buyer holds only an equitable interest under this contract and does not own the "
                      "property; Buyer intends to assign this contract or resell that interest, and Buyer is not acting as the "
                      "Seller's broker or agent.")
+# BEFORE an acquisition contract is executed the buyer holds NO interest, so no draft may say it does (operator P0, 2026-12-01). The line above is the
+# executed-contract wording; this one is what every pre-contract LOI / e-mail carries.
+TX_PRECONTRACT_LINE = ("Texas disclosure: Buyer holds no interest in the property today. If the parties sign a contract, Buyer would hold only an equitable "
+                       "interest under it and not ownership of the property; Buyer may assign or resell that interest, and Buyer is not acting as the "
+                       "Seller's broker or agent.")
+_EXECUTED_STAGES = {"UNDER_CONTRACT", "ASSIGNED", "CLOSED", "CLOSING"}
+
+
+def acquisition_executed(deal: Any) -> bool:
+    """True only when the deal record shows an executed acquisition contract: a recorded contract date, a contract / closing stage, or an explicit
+    `contract_executed` flag. A lead object or a dict; anything else (None, an offer stage, a queue item) is NOT executed."""
+    if deal is None:
+        return False
+    get = (lambda k: deal.get(k)) if isinstance(deal, dict) else (lambda k: getattr(deal, k, None))
+    if get("contract_executed") is True or bool(get("contract_date")):
+        return True
+    return str(get("stage") or "").upper() in _EXECUTED_STAGES
+
+
+def tx_equitable_line(executed: bool = False) -> str:
+    return TX_EQUITABLE_LINE if executed else TX_PRECONTRACT_LINE
 
 
 @dataclass(frozen=True)
@@ -498,12 +519,12 @@ def statutory_texts() -> list[str]:
     return sorted({_norm_text(t) for t in out if t}, key=len, reverse=True)
 
 
-def disclosure_line(state: Any) -> str:
+def disclosure_line(state: Any, executed: bool = False) -> str:
     """The plain-words required-disclosure sentence an offer to a seller in this state carries ("" when none applies).
     Texas keeps its equitable-interest sentence; OH / IN come from config/state_profiles.yaml `loi_disclosure`."""
     st = normalize_state(state)
     if st == "TX":
-        return TX_EQUITABLE_LINE
+        return tx_equitable_line(executed)
     p = _profiles().get(st or "")
     return p.loi_disclosure if (p is not None and not p.loi_disclosure_verify) else ""
 

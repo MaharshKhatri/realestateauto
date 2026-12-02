@@ -199,6 +199,12 @@ _PHOTO_WORDS = re.compile(r"(?i)\b(?:photos?|pictures?|images?|zillow|realtor\.c
 _POSTAL_LINE = re.compile(r"\b[A-Z]{2}\s+\d{5}\b")                 # the operator's own postal line ("Iselin, NJ 08830") is not a property
 
 
+def names_a_property(body: str) -> bool:
+    """Does the e-mail name a specific property (a street address, or a photo / listing reference)? A price BAND alone does not (a partner note may carry one)."""
+    text = "\n".join(ln for ln in (body or "").splitlines() if not _POSTAL_LINE.search(ln))
+    return bool(_STREET_ADDR.search(text) or _PHOTO_WORDS.search(text))
+
+
 def property_marketing_problem(body: str) -> str | None:
     """Why a buyer e-mail names an uncontracted property: a street address, a price or a photo / listing reference (the postal footer line is ignored)."""
     text = "\n".join(ln for ln in (body or "").splitlines() if not _POSTAL_LINE.search(ln))
@@ -217,7 +223,12 @@ def blocked_reason(state: Any, kind: str, body: str = "", rules: Rules | None = 
     rules = rules or load_rules()
     st = norm_state(state)
     if st in _NOT_A_STATE:
-        return None
+        # FAIL CLOSED (operator P0, 2026-12-01): an empty / missing / generic "US" state can't be cleared against any state's rule, so nothing property-specific may go. A listing
+        # inquiry always names a house; buyer marketing is allowed only while it names no property (a national buyer with no home state), exactly as before.
+        if kind == BUYER_MARKETING and not names_a_property(body):
+            return None
+        return ('state gate: the item has no real state (empty, missing or generic "US"), so no state rule can clear property-specific outreach: '
+                "set the item's state (two-letter code) before it can go")
     if not rules.readable:
         return "state gate: the state rule file (config/state_profiles.yaml) could not be read: no state may be mailed until it is fixed"
     if st in rules.blocked:

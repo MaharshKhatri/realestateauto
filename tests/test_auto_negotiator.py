@@ -101,6 +101,12 @@ def seed(hub, *, to="agent@brokerage.example.com", street="4357 W Philadelphia S
     return st
 
 
+def second_conversation(hub):
+    """A second agent on a second house: its own conversation, so its draft does not supersede the first one's (one active draft per conversation, P0 2026-12-01)."""
+    seed(hub, to="agent2@brokerage.example.com", street="12 Other Ave", mid="<our2@x>")
+    return {"sender": "agent2@brokerage.example.com", "subject": "Re: 12 Other Ave", "in_reply_to": "<our2@x>"}
+
+
 def index(hub, st):
     return hub.an.build_index(st, [], [])
 
@@ -496,8 +502,14 @@ def test_iron_gate_replies_get_a_scenario_template_an_entry_a_draft_and_one_aler
     seed(hub)
     cases = {"PRICE_FLOOR": "Available, seller wants $120,000.", "NO_ASSIGNMENTS": "Yes but no assignments.", "POF_REQUEST": "Available. Proof of funds first.",
              "UNDER_CONTRACT": "It's under contract.", "OPT_OUT": "Stop emailing me.", "TITLE_LIEN": "Available, there's a lien."}
-    mail = [inb(hub, text, uid=i + 1) for i, text in enumerate(cases.values())]
-    mail.append(inb(hub, "See attached.", uid=20, attachments=[hub.an.Attachment("terms.pdf", "application/pdf", 50_000)]))
+    mail = []
+    for i, text in enumerate(cases.values()):                         # one conversation each: a second message on the SAME conversation would supersede the first draft
+        n = i + 1
+        seed(hub, to=f"agent{n}@brokerage.example.com", street=f"{n} Case Ave", mid=f"<case{n}@x>")
+        mail.append(inb(hub, text, uid=n, sender=f"agent{n}@brokerage.example.com", subject=f"Re: {n} Case Ave", in_reply_to=f"<case{n}@x>"))
+    seed(hub, to="agent20@brokerage.example.com", street="20 Case Ave", mid="<case20@x>")
+    mail.append(inb(hub, "See attached.", uid=20, sender="agent20@brokerage.example.com", subject="Re: 20 Case Ave", in_reply_to="<case20@x>",
+                    attachments=[hub.an.Attachment("terms.pdf", "application/pdf", 50_000)]))
     io = FakeIO(hub, {("pool3", "inbox"): mail})
     out = engine(hub, io)
     assert out["queued_iron"] == 7 and out["queued_shadow"] == 0 and io.sent == []
@@ -735,7 +747,7 @@ def test_engine_off_does_nothing(hub):
 # ---------------------------------------------------------------------------------------------------------------------------------
 def test_shadow_entries_expire_after_24_hours_and_iron_entries_do_not(hub):
     seed(hub)
-    io = FakeIO(hub, {("pool3", "inbox"): [inb(hub, "Yes, still available.", uid=1), inb(hub, "Available at $90,000.", uid=2)]})
+    io = FakeIO(hub, {("pool3", "inbox"): [inb(hub, "Yes, still available.", uid=1), inb(hub, "Available at $90,000.", uid=2, **second_conversation(hub))]})
     engine(hub, io)
     out = hub.an.expire_approvals(MON_10 + timedelta(hours=25))
     status = {i["scenario"]: i["status"] for i in hub.an.load_approvals()["items"]}
@@ -755,7 +767,7 @@ def cli(hub, monkeypatch, io, *argv):
 
 def test_cli_approvals_list_edit_send_reject(hub, monkeypatch, capsys):
     seed(hub)
-    io = FakeIO(hub, {("pool3", "inbox"): [inb(hub, "Yes, still available.", uid=1), inb(hub, "Available at $90,000.", uid=2)]})
+    io = FakeIO(hub, {("pool3", "inbox"): [inb(hub, "Yes, still available.", uid=1), inb(hub, "Available at $90,000.", uid=2, **second_conversation(hub))]})
     engine(hub, io)
     assert cli(hub, monkeypatch, io, "--approvals", "list") == 0
     listing = capsys.readouterr().out
