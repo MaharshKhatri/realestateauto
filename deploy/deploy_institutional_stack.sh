@@ -252,6 +252,18 @@ UNITEOF
     rm -f "${temporary}"
 }
 
+install_campaign_timer() {
+    local unit rendered
+    for unit in telnyx-campaign.service telnyx-campaign.timer; do
+        rendered="$(mktemp)"
+        sed -e "s|@HOME@|$(dirname "${REPO_ROOT}")|g" -e "s|@USER@|${SERVICE_USER}|g" "${REPO_ROOT}/deploy/systemd/${unit}" >"${rendered}"
+        run_root install -m 0644 -o root -g root "${rendered}" "/etc/systemd/system/${unit}"
+        rm -f "${rendered}"
+    done
+    run_root systemctl daemon-reload
+    run_root systemctl enable --now telnyx-campaign.timer
+}
+
 verify_http_surface() {
     local health_json=""
     local attempt
@@ -321,6 +333,7 @@ main() {
     install_env_template
     install_launcher
     install_systemd_unit
+    install_campaign_timer
 
     log "Reloading systemd and enabling ${SERVICE_NAME}"
     run_root systemctl daemon-reload

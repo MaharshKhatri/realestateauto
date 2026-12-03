@@ -117,3 +117,31 @@ def test_a_text_stop_goes_on_the_global_phone_list_and_other_texts_only_alert(mo
     ceo.handle_sms_inbound({"from_phone": "+15550001234", "text": "STOP", "message_id": "m1"})
     ceo.handle_sms_inbound({"from_phone": "+15550001234", "text": "Is Friday ok for photos?", "message_id": "m2"})
     assert seen["suppressed"] == [["+15550001234"]] and seen["mail"] == ["[SMS-REPLY] +15550001234"] and seen["push"] == 1
+
+
+def test_texts_queue_until_the_carriers_provision_the_campaign(tmp_path, monkeypatch):
+    import telnyx_campaign_check as tc
+
+    from engine.sms_gateway import campaign_open
+
+    assert campaign_open(tmp_path)                                              # no gate file: nothing is held
+    monkeypatch.setenv("SMS_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("TELNYX_CAMPAIGN_ID", "c-1")
+    monkeypatch.setenv("SMS_FROM_NUMBER", "+15550001234")
+    calls = []
+
+    def api(status, links):
+        def call(method, path, data=None):
+            calls.append(method)
+            if "phone_number_campaigns" not in path:
+                return 200, {"campaignStatus": status}
+            return (200, {"records": links}) if method == "GET" else (201, {"assignmentStatus": "ASSIGNED"})
+        return call
+
+    gate = tc.check(api("MNO_PENDING", []))
+    tc.write_gate(gate)
+    assert not gate["provisioned"] and not campaign_open(tmp_path) and "POST" not in calls      # never linked while pending
+    gate = tc.check(api("MNO_PROVISIONED", []))
+    tc.write_gate(gate)
+    assert gate["provisioned"] and campaign_open(tmp_path) and calls.count("POST") == 1
+    assert tc.check(lambda *a, **k: (0, {}))["provisioned"]                     # an unreachable API changes nothing

@@ -543,6 +543,15 @@ def _next_allowed_local(
     return target_local.astimezone(UTC), local_date, False
 
 
+def campaign_open(state_dir: Path | str) -> bool:
+    """False only while the activation checker's gate file says the campaign is not provisioned (no file = no gate)."""
+    try:
+        gate = json.loads((Path(state_dir) / "telnyx_campaign.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True
+    return bool(gate.get("provisioned"))
+
+
 class ComplianceLedger:
     """SQLite-backed DNC, consent, rate, idempotency, and outbox ledger."""
 
@@ -1346,6 +1355,14 @@ class SMSGateway:
         if not body:
             raise SMSConfigurationError("SMS body cannot be empty")
         key = idempotency_key or f"sms-{uuid4().hex}"
+        if not campaign_open(self.config.state_dir):
+            # 10DLC gate: the carriers have not provisioned the campaign yet. Keep the text; scripts/telnyx_campaign_check.py
+            # links the number and flushes the outbox once they do.
+            if not queue_if_unavailable:
+                raise QuietHoursError(now + timedelta(minutes=30))
+            self.ledger.queue_outbox(outbox_id=key, contact=contact, from_number=sender, body=body,
+                                     send_after=now + timedelta(minutes=10), now=now, last_error="10DLC campaign pending")
+            return SendResult(status="queued", idempotency_key=key, send_after=now + timedelta(minutes=10), detail="10DLC campaign pending")
         # The opt-out notice goes on the first program-initiated text to a number only (the registered 10DLC campaign requires it
         # there); never in a conversation, never twice. STOP / UNSUBSCRIBE / CANCEL / QUIT is honored on every message either way.
         if OPT_OUT_TEXT not in body and self.ledger.needs_opt_out_notice(contact.phone, now=now, idempotency_key=key):

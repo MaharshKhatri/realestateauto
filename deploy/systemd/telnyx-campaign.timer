@@ -1,0 +1,11 @@
+[Unit]
+Description=Check the 10DLC campaign every 10 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=10min
+AccuracySec=30s
+Unit=telnyx-campaign.service
+
+[Install]
+WantedBy=timers.target
