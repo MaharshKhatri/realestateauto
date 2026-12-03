@@ -739,3 +739,12 @@ def test_the_sniper_stages_the_shared_touch1_copy_and_falls_back_to_its_own(na, 
     monkeypatch.setitem(sys.modules, "engine.free_lead_sourcing", None)                                    # the module can't load
     fallback = ls.candidate_item(lrow(), ["DROP15"], ls.agent_of(lrow()), tail, SN_NOW)
     assert fallback["sniper"]["copy"] == "sniper" and "the price just came down" in fallback["body"]
+
+
+def test_a_pack_that_names_only_the_city_gets_the_pilot_state():
+    import import_research_pack as irp
+
+    assert irp.with_market_state({"Market": "Columbus"})["Market"] == "Columbus, OH"
+    assert irp.with_market_state({"Market": "Indianapolis"})["Market"] == "Indianapolis, IN"
+    assert irp.with_market_state({"Market": "Cincinnati, OH"})["Market"] == "Cincinnati, OH"
+    assert irp.with_market_state({"Market": "Toledo"})["Market"] == "Toledo"

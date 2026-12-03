@@ -365,12 +365,22 @@ def row_verdict(cell: str, results: dict[str, dict[str, Any]]) -> tuple[str, lis
     return ev.FAIL_CLOSED, checks
 
 
+MARKET_STATES = {"cincinnati": "OH", "columbus": "OH", "indianapolis": "IN"}
+
+
+def with_market_state(row: dict[str, Any]) -> dict[str, Any]:
+    """Some packs write the market as "Columbus" with no state: the pilot cities get theirs, so the state gate can judge the row."""
+    market = " ".join(str(row.get("Market") or "").split())
+    state = MARKET_STATES.get(market.lower())
+    return {**row, "Market": f"{market}, {state}"} if state else row
+
+
 def sections_from_markdown(text: str, *, verify: Callable[[str], dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
     """A research pack in markdown (the dec2 seed-pack layout: listings, buyers, title companies) -> the same sections verify_dec2_pack
     writes. Tables are found by their columns, so a pack that lists them in another order still parses."""
     tables = vdp.parse_tables(text)
-    listings = _table(tables, ("Address", "Agent_Verified_Email"))
-    buyers = _table(tables, ("Contact_or_Company", "Verified_Email"))
+    listings = [with_market_state(r) for r in _table(tables, ("Address", "Agent_Verified_Email"))]
+    buyers = [with_market_state(r) for r in _table(tables, ("Contact_or_Company", "Verified_Email"))]
     title = _table(tables, ("TitleCompany", "Email"))
     if not listings and not buyers:
         raise InputError("the markdown pack has no listing table (Address, Agent_Verified_Email) and no buyer table (Contact_or_Company, Verified_Email)")
