@@ -26,6 +26,7 @@ from sqlalchemy.orm import Session
 
 from core.config import settings
 from db.models import DistressSignal, Lead, Property, SignalType, Valuation
+from engine.deal_priority import priority as deal_priority  # noqa: F401 - live conversations: close probability x spread / days
 
 TENANTS = re.compile(r"(?i)\b(tenants?|tenant[- ]occupied|occupied|leases?d?|rented|income[- ]producing|rent roll|"
                      r"month[- ]to[- ]month|section 8|cash flow)\b")

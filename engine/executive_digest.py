@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+from engine.deal_priority import reply_weight
 from engine import anthropic_client as ac                           # noqa: E402
 from engine import auto_negotiator as an                            # noqa: E402
 from engine import ceo_negotiator as ceo                            # noqa: E402
@@ -59,7 +60,8 @@ def build(now: datetime) -> str:
     for e in data["active_escrows"]:
         d = emd_tracker.deadlines(e["effective_date"])
         out.append(f"  {e['id']}: day 7 {d[7]:%a %m/%d}, day 8 {d[8]:%a %m/%d} noon" + ("" if not emd_tracker.protected(e) else " (backed by buyer)"))
-    pending = [i for i in an.load_approvals()["items"] if i.get("status") == "pending"]
+    pending = sorted((i for i in an.load_approvals()["items"] if i.get("status") == "pending"),      # the likeliest money first
+                     key=lambda i: -(i.get("weight") or reply_weight(i.get("scenario"))))
     out += ["", f"2. DECISIONS WAITING ON YOU ({len(pending)})"]
     out += [f"#{i['id']} {i.get('scenario')} {i.get('street') or ''} ({i.get('state') or '?'}) [{i.get('mailbox')}]" for i in pending[:7]] or ["none"]
     if len(pending) > 7:

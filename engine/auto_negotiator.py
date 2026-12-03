@@ -36,6 +36,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+from engine.deal_priority import reply_weight
 from engine import telemetry as tm                                  # immutable event ledger (stdlib only; record() never raises)
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -781,6 +782,10 @@ def reply_subject(subject: str) -> str:
     return f"Re: {s}" if s else "Re:"
 
 
+# A signature or detail nobody filled in. 2026-12-02/03: three replies went out signed "Operator / Your Company LLC".
+_UNFILLED = re.compile(r"(?i)\byour company\b|^[ \t]*operator[ \t]*,?[ \t]*$|\[[^\]\n]{0,40}\b(?:name|phone|number|e-?mail|company|address|date|price|amount)\b[^\]\n]{0,40}\]|\{\{.*?\}\}", re.M)
+
+
 def check_reply(inb: Inbound, body: str, *, rec: dict[str, Any] | None, io: Any, st: dict[str, Any], now: datetime, auto: bool, state: str | None = None,
                 price_ok: bool = False, phone_ok: bool = False) -> ReplyResult:
     """Every send-time gate for one reply. `auto` makes it stricter (price-free, send window, mailbox not paused); a manual reply keeps 8 AM-8 PM ET."""
@@ -791,6 +796,8 @@ def check_reply(inb: Inbound, body: str, *, rec: dict[str, Any] | None, io: Any,
     acct = io.account(inb.mailbox)
     if not body.strip():
         bad.append("empty reply body")
+    if _UNFILLED.search(body):
+        bad.append("the text holds an unfilled placeholder (signature, name or contact detail): fix the operator settings")
     if inb.voice or inb.bounce or inb.own or inb.auto or inb.bulk:
         bad.append("not a human e-mail thread (Voice text, bounce, automatic or our own message): no e-mail reply")
     if rec is None:
@@ -1016,7 +1023,7 @@ def queue_for_approval(inb: Inbound, verdict: Verdict, rec: dict[str, Any] | Non
     entry = {"mailbox": inb.mailbox, "folder": inb.folder, "uid": inb.uid, "message_id": inb.message_id, "references": list(inb.references), "from": inb.sender,
              "from_name": inb.sender_name, "subject": inb.subject, "street": street, "state": stt, "track": (rec or {}).get("track") or "unknown",
              "conv": conv_key(inb, street), "scenario": scenario or verdict.scenario, "reasons": verdict.reasons, "their": verdict.core[:900], "body": body, "mode": mode,
-             "date": inb.date.isoformat(), "attachments": [a.filename for a in inb.attachments],
+             "date": inb.date.isoformat(), "weight": reply_weight(scenario or verdict.scenario), "attachments": [a.filename for a in inb.attachments],
              "expires": na.utc_iso(now + timedelta(hours=SHADOW_HOURS)) if mode == "shadow" else None, **({"llm": extra} if extra else {}), **({"kind": kind} if kind else {})}
     item = add_approval(entry)
     _telemetry_inbound(inb, verdict.scenario, rec, stt, street, now)
