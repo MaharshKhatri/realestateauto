@@ -809,3 +809,14 @@ def test_a_failed_send_record_that_is_removed_is_not_a_rollback(tmp_path, monkey
     na.write_mark(st)
     st["sends"].pop()
     assert na.history_rolled_back(st) is None
+
+
+def test_a_bounce_on_the_newest_send_is_not_a_rollback(tmp_path, monkeypatch):
+    import national_autopilot as na
+
+    monkeypatch.setenv(na.HIGHWATER_ENV, str(tmp_path / "mark.json"))
+    st = {"sends": [{"message_id": "<a@x>", "status": "sent", "timestamp": "2026-12-01T15:00:00Z"},
+                    {"message_id": "<b@x>", "status": "sent", "timestamp": "2026-12-02T15:00:00Z"}]}
+    na.write_mark(st)
+    st["sends"][1]["status"] = "bounced_hard"
+    assert na.history_rolled_back(st) is None

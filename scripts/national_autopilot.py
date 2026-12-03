@@ -548,7 +548,6 @@ def load_partner_queue(path: Path | None = None) -> list[dict[str, Any]]:
 # send history got and every suppression, so a history that went backwards stops cold mail and no stop request is ever forgotten.
 HIGHWATER_ENV = "NATIONAL_AUTOPILOT_HIGHWATER"
 ROLLBACK_SLACK = 0            # confirmed sends the history may be behind the mark before cold mail stops
-_CONFIRMED = ("sent", "sent_by_other")
 
 
 def highwater_path() -> Path:
@@ -571,7 +570,8 @@ def _mark() -> dict[str, Any]:
 
 
 def _history(st: dict[str, Any]) -> tuple[int, str]:
-    stamps = [str(r.get("timestamp") or "") for r in st.get("sends") or [] if str(r.get("status")) in _CONFIRMED]
+    # every record but an unconfirmed one: a later bounce changes a record's status and must not read as a lost send
+    stamps = [str(r.get("timestamp") or "") for r in st.get("sends") or [] if str(r.get("status")) != "sending"]
     latest = max((parse_iso(s) for s in stamps if parse_iso(s)), default=None)
     return len(stamps), utc_iso(latest) if latest else ""
 
