@@ -35,6 +35,7 @@
 #   hold_months               end-buyer hold (acquisition to resale) used for carry; the NJ default is 6, NY 7
 
 version: 2026-11-19
+pilot_policy: dec_2026_funded_sprint    # the active pilot rules (EMD, fees, markets, deed costs): config/pilot_policy.yaml, read by engine/quant_pricing.pilot_policy()
 
 # verify_deal floors (the operator's numbers, revised 2026-11-19 for the descending fee waterfall):
 #   min_roi        the end buyer must clear 18% ROI at the contract price + our fee

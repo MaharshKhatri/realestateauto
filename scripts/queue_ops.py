@@ -11,6 +11,8 @@ it, write it atomically (temp file + fsync + rename), release. Nothing is sent a
     python scripts/queue_ops.py set ID FIELD VALUE [--json]  (VALUE is text; with --json it is parsed: true, 3, ["a"], null)
     python scripts/queue_ops.py append FILE.json [--queue deals|partners]   (a JSON list of items, or {"items": [...]}; an id already present is skipped)
     python scripts/queue_ops.py remove ID [ID ...] [--queue ...]            (deletes the items; use hold when you only want them paused)
+    python scripts/queue_ops.py pacing [--apply] [--dry-run] [--json]       (per-mailbox pacing from engine/free_lead_sourcing.py; --apply writes
+                                                                              mailbox_holds.json / primary_reserve.json, --dry-run shows what it would)
 
 Fields that decide whether a state may be mailed (`attorney_cleared`) and the do-not-send flags (`held`, `hand_only`) are checked: `attorney_cleared` may only
 be set to the boolean true, `hand_only` needs a reason string, and `held` is changed with hold / release (it is derived from the hold list).
@@ -18,6 +20,7 @@ be set to the boolean true, `hand_only` needs a reason string, and `held` is cha
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import sys
 from pathlib import Path
@@ -108,6 +111,47 @@ def op_remove(ids: list[str], which: str | None, *, dry: bool = False) -> str:
     return "; ".join(out)
 
 
+def op_pacing(now: Any, *, apply: bool = False, dry: bool = False) -> dict[str, Any]:
+    """Per-mailbox pacing from engine/free_lead_sourcing.py: `pacing_status(now)` always; `apply_pacing(now, dry=True)` with --dry-run (what
+    --apply would change, nothing written) and `apply_pacing(now)` with --apply alone. The module is loaded here, not when queue_ops starts,
+    so every other subcommand works without it; a failure inside it is a plain error (exit 2) naming only the exception type."""
+    try:
+        fls = importlib.import_module("engine.free_lead_sourcing")
+    except Exception as exc:                                    # noqa: BLE001 - reported as a plain error (exit 2), never a traceback
+        raise ValueError(f"pacing needs engine/free_lead_sourcing.py, which could not be loaded ({type(exc).__name__})") from exc
+    try:
+        rows = [dict(r) for r in (fls.pacing_status(now) or []) if isinstance(r, dict)]
+        applied = fls.apply_pacing(now, dry=dry) if (apply or dry) else None
+    except (ValueError, TimeoutError, OSError):
+        raise                                                   # already plain (e.g. the holds lock timed out): main() prints it
+    except Exception as exc:                                    # noqa: BLE001 - a bug there is reported by type, never as a traceback
+        raise ValueError(f"pacing failed inside engine/free_lead_sourcing.py ({type(exc).__name__})") from exc
+    return {"status": rows, "applied": applied}
+
+
+def _pacing_cell(value: Any) -> str:
+    if value is None:
+        return "-"
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    if isinstance(value, float):
+        return f"{value:g}"
+    if isinstance(value, (dict, list, tuple)):
+        value = json.dumps(value, default=str, separators=(",", ":"))
+    text = " ".join(str(value).split())
+    return text if len(text) <= 40 else text[:39] + "~"
+
+
+def pacing_table(rows: list[dict[str, Any]]) -> list[str]:
+    """One line per mailbox, the columns in the order pacing_status gives them."""
+    if not rows:
+        return ["(pacing_status returned no rows)"]
+    cols = list(dict.fromkeys(str(k) for r in rows for k in r))
+    cells = [[_pacing_cell(r.get(c)) for c in cols] for r in rows]
+    widths = [max([len(c)] + [len(row[i]) for row in cells]) for i, c in enumerate(cols)]
+    return ["  ".join(c.ljust(w) for c, w in zip(cols, widths)).rstrip()] + ["  ".join(v.ljust(w) for v, w in zip(row, widths)).rstrip() for row in cells]
+
+
 def op_list(which: str | None, held_only: bool, state: str | None) -> list[str]:
     rows = []
     for name, loader in (("deals", na.load_queue), ("partners", na.load_partner_queue)):
@@ -150,6 +194,10 @@ def main(argv: list[str] | None = None) -> int:
     rm.add_argument("ids", nargs="+")
     rm.add_argument("--queue", choices=("deals", "partners"))
     rm.add_argument("--dry-run", action="store_true")
+    pc = sub.add_parser("pacing")
+    pc.add_argument("--apply", action="store_true", help="apply the pacing plan")
+    pc.add_argument("--dry-run", action="store_true", help="show what --apply would change; write nothing")
+    pc.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     try:
         if a.cmd == "list":
@@ -173,6 +221,16 @@ def main(argv: list[str] | None = None) -> int:
             print(op_append(raw["items"] if isinstance(raw, dict) else raw, a.queue, dry=a.dry_run))
         elif a.cmd == "remove":
             print(op_remove(a.ids, a.queue, dry=a.dry_run))
+        elif a.cmd == "pacing":
+            res = op_pacing(na.now_et(), apply=a.apply, dry=a.dry_run)
+            if a.json:
+                print(json.dumps(res, indent=1, default=str))
+            else:
+                print("\n".join(pacing_table(res["status"])))
+                if res["applied"] is not None:
+                    applied = res["applied"]
+                    shown = (", ".join(f"{k}={_pacing_cell(v)}" for k, v in applied.items()) if isinstance(applied, dict) else _pacing_cell(applied))
+                    print(f"(dry run) would apply: {shown}" if a.dry_run else f"applied: {shown}")
     except (ValueError, TimeoutError, OSError) as exc:
         print(f"queue_ops: {exc}", file=sys.stderr)
         return 2

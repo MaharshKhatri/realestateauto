@@ -1,0 +1,3393 @@
+"""Free lead sourcing for the Dec 2026 funded sprint: keeps the live deal queue stocked with price-free Touch-1 openers on stale or
+price-cut listings in the pilot markets. It never sends anything; the sender (scripts/national_autopilot.py) re-checks every gate
+before any e-mail goes, and every text in the SMS copy-paste queue is sent by the operator by hand.
+
+What runs here (agent B of the 2026-12-02 build; the policy numbers come from engine.quant_pricing.pilot_policy(), with the
+equivalent FALLBACK_* constants below when that file is missing or unreadable):
+
+  * pull_listings: for-sale houses in the pilot ZIPs from Realtor.com through engine.homeharvest_provider (robots.txt checked
+    once per process first; a refusal is honored for the provider's whole pause, blocked_cooldown_hours, by this and every later
+    process through the run state's "provider_block", never retried around): asks inside the policy band,
+    45+ days on the market or a price cut, single family or 2-4 units; never condo / townhome / land / mobile / new construction
+    / pending / contingent, never REO / bank-owned / auction / short sale / foreclosure (engine.presend_gate.reo_reasons on the
+    listing's own fields) and never an institutional seller or iBuyer.
+  * refill: dedupe against the queue, the stop list, bounces and every send on record; enrich (engine.public_data_enricher),
+    hard-block (its block_reason or offer_math.pilot_block_reason), underwrite (offer_math.dec2026_dual_exit), find and verify
+    the agent's e-mail, build the item and run the sender's own refusal() on it (with its pre-send gate even when refusal() stops at
+    the time of day first: gated_refusal). Only an item that passes (or waits only for the time of day or a DNS retry) is appended,
+    UNHELD. A catch-all address goes to the SMS copy-paste queue, an invalid one to
+    quarantine. Rehab: the listing's condition words (engine.rehab.description_tier) priced with the Midwest $ per sq ft scopes of
+    scripts/mi_auto_underwrite.py (SCOPE_PSF / rehab_dollars), at least the medium scope because text alone never proves a
+    cosmetic-only house (the same floor mi_auto_underwrite applies with no photos).
+  * ARV (comps_arv, SoldComps): the AFTER-repair value from sold listings near the house: the median $ per sq ft of 3+ renovated
+    resales (finished renovation or retail wording, no distress word outside it: finished_wording), else the 70th percentile of 5+ sales
+    (the MLS closings alone when 5 of them survive the trim), within half a mile, else a mile; held to the highest comp used, to the
+    highest of 5+ sales within half a mile when the value came from farther off, and to 2.5x the ask. One sold pull per ZIP per refill
+    (180 days, up to 600 rows), kept 3 days in the ledger's cache; a house its own ZIP leaves without a value (the ZIP read, not failed)
+    may add a neighbouring ZIP of its market (capped per run); a 429 or 2 failed provider requests in a row stop every later request of
+    the process, and failed / cut-short / skipped pulls are counted. Realtor.com's estimate on an active listing and a county's market
+    value are AS-IS numbers (about the ask) and are never the ARV: no comps value = needs_comps, a value the comps put at 2.5x the ask =
+    needs_comps, a 2-4 unit house (its unit count, its own words such as "side-by-side double" or "2 flat", or the county's two / three
+    family class) = needs_comps (the operator prices those), a listing that reads as a finished house = not_viable ("retail"). Every
+    valuation detail stays inside item["underwriting"]; nothing here ever sets a queue item's top-level arv_verified / comps /
+    operator_verified (the operator verifies before any number reaches an agent).
+  * contacts: Hunter (only an address Hunter saw on a public page, provenance "found" with a source and a score of 70+; a pattern
+    guess, "inferred", is never used) and then one Serper search (an address printed in a result whose local part spells the agent's
+    FULL name, on free webmail or on the listing office's own e-mail domain; never a domain-only match, a franchise-wide brand domain
+    or a shared inbox, which would greet the listing agent by name in a stranger's mailbox). Each provider sits behind a monthly budget
+    in state/lead_sourcing_cache.db (Hunter 45, Serper 300, results cached 30 days), and every candidate is verified by
+    engine.email_verifier before it is used.
+  * Apify: apify_run refuses every actor not in ALLOWED_ACTORS, which ships EMPTY, and any run that could take the month past
+    the $4.50 ceiling.
+  * pacing (the policy's `pacing:` plan): pacing_status per mailbox against the sprint's desired caps; apply_pacing puts pool2 /
+    pool3 on a reply-only mailbox hold while their 7-day hard-bounce rate is 2% or more (lifting only its own hold) and keeps the
+    primary reserved for live negotiations (primary_reserve.json), never lowering an operator's reserve that runs longer. The
+    sender's own na.account_cap still decides every real cap; an 18-a-day cap and the pool5+ warm-up need a change there.
+  * run_queue_refill_hook (RUNNER_HOOKS["queue_refill"], off-hours every 240 minutes): its own lock, the pacing first, then a live
+    refill sized by the policy's `queue:` numbers inside 25 minutes, then one line of counts.
+
+State files (git-ignored state/, LEAD_SOURCING_STATE_DIR for tests; the ledger LEAD_SOURCING_DB) are written atomically, mode 600.
+Logs and the hook's line carry counts and codes only, never a contact, an address or a message.
+"""
+from __future__ import annotations
+
+import contextlib
+import copy
+import fcntl
+import json
+import math
+import os
+import re
+import sqlite3
+import statistics
+import sys
+import tempfile
+import threading
+import time
+import warnings
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable, Iterator
+from zoneinfo import ZoneInfo
+
+import requests
+
+ROOT = Path(__file__).resolve().parents[1]
+ET = ZoneInfo("America/New_York")
+
+# -- the sprint policy (engine.quant_pricing.pilot_policy() wins; these are the equivalent fallbacks) ----------------------
+POLICY_NAME = "dec_2026_funded_sprint"
+FALLBACK_PRICE_MIN = 60_000
+FALLBACK_PRICE_MAX = 230_000
+FALLBACK_MIN_DOM = 45
+FALLBACK_UNITS = (1, 4)            # non-institutional residential, 1-4 units (listing.units); a policy may narrow it, never widen it
+MAX_UNITS = FALLBACK_UNITS[1]      # the screen's unit cap when a caller's policy dict states none (normalize_policy always does)
+FALLBACK_QUEUE = {"target_depth": 40, "max_new": 15}
+MAX_NEW_CAP = 100                  # a refill never appends more than this, whatever the policy says (the senders' whole day is smaller)
+FALLBACK_MARKETS: dict[str, dict[str, Any]] = {
+    "cincinnati": {"label": "Cincinnati", "state": "OH", "county": "Hamilton", "county_fips": "39061",
+                   "zips": ["45205", "45211", "45214", "45216", "45217", "45223", "45224", "45225", "45227", "45229", "45237", "45238"]},
+    "columbus": {"label": "Columbus", "state": "OH", "county": "Franklin", "county_fips": "39049",
+                 "zips": ["43201", "43205", "43206", "43207", "43211", "43219", "43223", "43224", "43227", "43228", "43229", "43232"]},
+    "indianapolis": {"label": "Indianapolis", "state": "IN", "county": "Marion", "county_fips": "18097",
+                     "zips": ["46201", "46203", "46205", "46208", "46218", "46219", "46221", "46222", "46226"]},
+}
+# The sprint's mailbox pacing (config/pilot_policy.yaml `pacing:` wins; these are the same numbers): the primary reserved for the
+# operator's live negotiations, closings and requested follow-ups; pool1 / pool4 a steady 18 a day; pool2 / pool3 reply-only while
+# the 7-day hard-bounce rate is 2% or more, then 12 a day ramping to 18; pool5 and up a 14-day warm-up 3, 5, 10, 15, 20, 30.
+STEADY_DAILY = 18                  # pool1 / pool4: cold first touches a day
+REPLY_ONLY_RATE = 0.02             # pool2 / pool3: reply-only while the 7-day hard-bounce rate is at or above this ...
+RECOVERY_THEN = 12                 # ... then this many a day once it is under it ...
+RECOVERY_RAMP_TO = 18              # ... ramping up to this
+RECOVERY_STEP_DAYS = 3             # a recovered mailbox: "then" for 3 days, the midpoint for 3 more, then "ramp_to"
+WARMUP_STEPS = (3, 5, 10, 15, 20, 30)   # pool5 and up: a new mailbox's daily caps, one step after another ...
+WARMUP_DAYS = 14                   # ... over its first 14 days of sending (the last step holds after that)
+FALLBACK_PACING: dict[str, Any] = {
+    "reserved": ["primary"], "steady": {"pool1": STEADY_DAILY, "pool4": STEADY_DAILY},
+    "recovery": {a: {"rate": REPLY_ONLY_RATE, "then": RECOVERY_THEN, "ramp_to": RECOVERY_RAMP_TO} for a in ("pool2", "pool3")},
+    "warmup": list(WARMUP_STEPS), "warmup_days": WARMUP_DAYS,
+}
+
+# -- paid-provider budgets (calendar month, UTC) ----------------------------------------------------------------------------
+HUNTER_MONTHLY_CAP = 45            # searches; the free plan has 50, five kept back
+SERPER_MONTHLY_CAP = 300           # searches
+APIFY_MONTHLY_CEILING_USD = 4.50   # the whole Apify account's monthly usage, this run included
+HUNTER_MIN_SCORE = 70
+CACHE_DAYS = 30
+HTTP_TIMEOUT = 20
+MAX_VERIFY_PER_SOURCE = 3
+GENERIC_UA = "acq-opendata-research/1.0 (public records research)"
+HUNTER_BASE = "https://api.hunter.io/v2"
+SERPER_URL = "https://google.serper.dev/search"
+APIFY_BASE = "https://api.apify.com/v2"
+# Actors apify_run may start. EMPTY on purpose: the Zillow, Redfin and Google Maps scrapers are not enabled, because the repo
+# forbids bot-detection evasion and Google's terms forbid caching or storing its content. Add an actor only after reading its
+# terms and the source site's robots.txt.
+ALLOWED_ACTORS: frozenset[str] = frozenset()
+
+# -- pacing (the sender's own na.account_cap decides what is really allowed; these only report and place holds / the reserve) --
+AUTO_HOLD_PREFIX = "auto-pacing"
+RESERVE_DAYS = 7
+RESERVE_REFRESH_DAYS = 6           # the primary reserve is extended once fewer than this many days of it are left
+WEEK_HOURS = 24 * 7
+
+# -- refill -------------------------------------------------------------------------------------------------------------------
+ID_PREFIX = "FLS"
+SOURCE = "free_lead_sourcing"
+REFILL_BUDGET_SECONDS = 25 * 60
+ENRICH_SECONDS = 60.0
+PER_ZIP_LIMIT = 200
+DEFAULT_SQFT_PER_UNIT = 1_400      # rehab is priced on this when the living area is not stated (settings rehab.default_sqft_per_unit)
+SAFE = "SAFE_TO_EMAIL"
+CATCH_ALL = "CATCH_ALL_OR_SMS_ONLY"
+INVALID = "INVALID_BLOCKED"
+FAIL_CLOSED = "UNVERIFIED_FAIL_CLOSED"
+REALTOR_SEARCH_URL = "https://www.realtor.com/frontdoor/graphql"
+HH_TYPES = ("single_family", "multi_family", "duplex_triplex")
+OHIO_NOTE = ("Ohio note: before any agreement is signed, the seller gets the R.C. 5301.95 disclosure on its own 12-point page.")
+
+# -- after-repair value from sold comps (comps_arv / SoldComps; calibrated on the 2026-12-02 probe of Cincinnati, Columbus, Indianapolis) --
+SOLD_DAYS = 180                    # sold comps from the last 180 days
+SOLD_PULL_LIMIT = 600              # rows a ZIP's sold pull may return (3 result pages at most): homeharvest returns the newest first, and 200
+                                   # rows covered only 110-159 of the 180 days in 3 of the 6 probed ZIPs
+SOLD_CACHE_DAYS = 3                # a ZIP's sold rows are reused this long (the ledger's cache table), then pulled again
+SOLD_CACHE_KEY = "sold:v3:"        # + the ZIP; bump the version whenever _slim_sold's row shape, units_of or finished_wording changes
+SOLD_PULLS_PER_RUN = 16            # new sold pulls one refill may make, a house's own ZIP and its neighbours together ...
+NEIGHBOR_PULLS_PER_RUN = 4         # ... of which at most this many for a neighbouring ZIP of the market (only for a house its own ZIP
+NEIGHBOR_ZIPS_PER_HOUSE = 2        # leaves without a value), at most this many for one house, and only for a ZIP where this run saw a
+NEIGHBOR_MILES = 2.0               # listing within this distance of the house (a ZIP farther off holds no comp within the mile)
+COMP_NEAR_MILES = 0.5              # comps within half a mile first ...
+COMP_MAX_MILES = 1.0               # ... widened to a mile when too few sit that close
+COMP_SQFT_BAND = 0.25              # a comp's living area within 25% of the subject's
+COMP_MIN_SQFT = 400                # a smaller stated area is a record error or one unit, never a house (engine/listing_comps uses 400 too)
+COMP_MIN_PRICE = 40_000            # engine.comps.CompHygiene's price band ...
+COMP_MAX_PRICE = 2_500_000
+COMP_PPSF_MIN = 25.0               # ... and $ per sq ft: these markets' fixers sell from about $25 (CompHygiene's New Jersey floor is 60)
+COMP_PPSF_MAX = 850.0
+MIN_RENOVATED_COMPS = 3            # renovated resales the renovated median needs
+MIN_SOLD_COMPS = 5                 # sold comps the percentile fallback needs (and the local-market ceiling: 5+ sales within half a mile)
+SOLD_PERCENTILE = 0.70             # the fallback's $ per sq ft percentile of every valid nearby sale
+ARV_ASK_CAP = 2.5                  # an ARV is never above this multiple of the ask, and a value the comps put there is left to the operator
+PACKAGE_MILES = 2.0                # a bulk deed's (price, date) pair is counted among the sales within this distance of the house (or with no
+                                   # map point): wider than the comp radius, so a deed straddling the mile still marks its rows; an MLS
+                                   # closing at the same price on the same day miles away is another house's sale (public-record rows are
+                                   # counted wherever they sit: _package_keys)
+PROVIDER_FAIL_STOP = 2             # failed provider requests in a row (after homeharvest's own retries) after which nothing more is asked
+                                   # this process; a 429 stops it at once, a refusal (403) also for the pause
+RENOVATED_METHOD = "renovated_comps"
+SOLD_METHOD = "sold_comps_p70"
+ARV_METHODS = (RENOVATED_METHOD, SOLD_METHOD)
+# The order comps_arv tries: renovated resales within half a mile, then a mile; only then the percentile of every sale within half a mile,
+# then a mile. The radius that answered is recorded.
+ARV_STEPS: tuple[tuple[str, float], ...] = (("renovated", COMP_NEAR_MILES), ("renovated", COMP_MAX_MILES),
+                                            ("sold", COMP_NEAR_MILES), ("sold", COMP_MAX_MILES))
+NEAREST_COMP_KEYS = ("address", "sold_price", "sold_date", "sqft", "distance_mi")    # what the operator sees of the 3 nearest comps
+
+_FREE_DOMAINS = {"gmail.com", "googlemail.com", "yahoo.com", "ymail.com", "outlook.com", "hotmail.com", "live.com", "msn.com",
+                 "icloud.com", "me.com", "mac.com", "aol.com", "comcast.net", "att.net", "sbcglobal.net", "bellsouth.net",
+                 "protonmail.com", "proton.me", "verizon.net", "gmx.com"}
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+'-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
+_TEAM_NAME = re.compile(r"(?i)^the(?:\s|$)|\b(?:team|group|office|realty|realtors?|real estate|associates|llc|inc|partners|"
+                        r"properties|homes|brokerage|company)\b")
+_NAME_SUFFIX = {"jr", "sr", "ii", "iii", "iv", "v"}
+# The only holds that still count as "eligible", anchored on the exact text na.refusal() writes for them: the time of day
+# ("OH recipients wait until 8:30 AM ET") and a DNS lookup to retry ("pre-send gate [mx_unavailable]: ...").
+_TIME_HOLD = re.compile(r"^(?:[A-Z]{2}|this state) recipients wait until \d")
+_SOFT_HOLD = re.compile(_TIME_HOLD.pattern + r"|^pre-send gate \[mx_unavailable\]:")
+_GUT_WORDS = re.compile(r"(?i)\b(?:gut(?:ted)?|fire damage|shell|tear ?down|uninhabitable|total rehab|full rehab|needs everything|"
+                        r"down to the studs)\b")
+_NEW_BUILD = re.compile(r"(?i)\bnew construction\b|\bnewly built\b|\bto be built\b|\bunder construction\b|\bbuilder'?s? (?:spec|warranty)\b")
+# A SOLD comp's own words for a new build, beyond _NEW_BUILD: "Brand new home!" (mi_auto_underwrite.STRONG_RETAIL would even count it a
+# renovated resale), "newly constructed", "new build". Never "brand new home warranty".
+_NEW_BUILD_SOLD = re.compile(r"(?i)\bbrand[- ]new (?:home|construction|build)\b(?!\s+warrant)|\bnewly constructed\b|\bnew[- ]build\b")
+# Institutional sellers and iBuyers, matched on the advertiser, office and broker names ...
+_INSTITUTIONAL_NAME = re.compile(
+    r"(?i)\b(?:opendoor|offerpad|redfin\s*now|zillow\s+offers|invitation\s+homes|american\s+homes\s+4\s+rent|tricon|"
+    r"progress\s+residential|first\s*key\s+homes|firstkey|main\s+street\s+renewal|amherst\s+(?:holdings|residential)|vinebrook|"
+    r"pretium|home\s+partners\s+of\s+america|roofstock|auction\.com|hubzu|xome|fannie\s*mae|homepath|freddie\s*mac|homesteps|"
+    r"land\s*bank|hud)\b")
+# ... and on what the listing itself says about its seller
+_INSTITUTIONAL_TEXT = re.compile(
+    r"(?i)\b(?:opendoor|offerpad|redfin\s*now|invitation\s+homes|american\s+homes\s+4\s+rent|tricon|progress\s+residential|"
+    r"firstkey|main\s+street\s+renewal|vinebrook|home\s+partners\s+of\s+america|auction\.com|hubzu|xome|homepath|homesteps|"
+    r"land\s*bank|government[- ]owned|(?:city|county|state)[- ]owned|corporate[- ]owned|relocation\s+(?:company|property)|"
+    r"bank[- ]owned|lender[- ]owned|real\s+estate\s+owned)\b")
+# Unit counts the listing states ("2 family rooms" is a single family; a year such as "1950 family home" is not a unit count)
+_UNIT_WORDS = (
+    (4, re.compile(r"(?i)\bfour-?plex\b|\bquad(?:ru)?-?plex\b|\b(?:four|4)[- ]family\b(?!\s+rooms?)|\b(?:four|4)[- ]units?\b")),
+    (3, re.compile(r"(?i)\btri-?plex\b|\b(?:three|3)[- ]family\b(?!\s+rooms?)|\b(?:three|3)[- ]units?\b")),
+    (2, re.compile(r"(?i)\bduplex\b|\b(?:two|2)[- ]family\b(?!\s+rooms?)|\b(?:two|2)[- ]units?\b|\bdouble\s+(?:house|home)\b")),
+)
+_MANY_UNITS = re.compile(r"(?i)\b([5-9]|[1-4]\d)[- ](?:units|unit building|family)\b(?!\s+rooms?)")
+# A building of 2+ units described without a count (Realtor.com often types these "single_family"): a multi-family, a side-by-side or
+# up / down double, duplex or units, "each unit", "both units", "two separate living units", "both sides rented", a 2 flat, an upper /
+# lower unit, a double in the building sense ("a brick double", "this double offers", "full double", "double near campus"). Read on the
+# 2026-12-02 probe's listing texts, these never fire on a double garage, lot, corner lot, vanity, oven, door, window or fence, double-hung
+# or double-sized anything, "hardwoods up and down", a side-by-side refrigerator, an AC / HVAC / storage / window unit, two flat-screen
+# TVs, "zoned multi-family" or "residential and multifamily properties", nor on a "half double" (one side of a double: one unit).
+_MULTI_TEXT = re.compile(
+    r"(?i)(?<!zoned )(?<!zoning )(?<!and )(?<!or )\bmulti[- ]?family\b(?![\s-]+(?:zon\w*|propert\w*|portfolio|potential|conversion|lots?|"
+    r"areas?|neighbo\w*))|"
+    r"\bside[- ]by[- ]side\s+(?:doubles?|duplex|units?|two[- ]family|2[- ]family|multi)|"
+    r"\bup(?:per)?\s*(?:/|and|&)\s*(?:down|lower)\s+(?:units?|flats?|apartments?|doubles?|duplex)\b|"
+    r"\b(?:both|each|two|2|three|3|four|4|separate)\s+(?:(?!(?:a/?c|ac|hvac|storage|window|heating|cooling|furnace|laundry|parking|"
+    r"garage|condenser|mini)\b)[\w-]+\s+){0,2}units\b|\beach\s+unit\b|"
+    r"\b(?:2|two|3|three|4|four)[- ]?flats?\b(?![\s-]*(?:screens?|panels?|roofs?|tops?|irons?|rates?|fees?|lots?))|"
+    r"\b(?:upper|lower)[- ](?:level\s+)?unit\b|"
+    r"\b(?:full|whole|entire|brick|frame|up/down|investment|investor|income|rental)\s+double\b|"
+    r"\b(?:a|this|the|great|nice|solid|large|spacious)\s+double\b(?=\s*[.,;:!)]|\s*$|\s+(?:with|in|on|near|located|that|which|offers?|"
+    r"offering|features?|featuring|has|is|was|for|close|across|just|currently)\b)|"
+    r"\bdouble\s+(?:units?|flats?|occupancy)\b|"
+    r"\b(?:each|both|either)\s+sides?\s+(?:of\s+(?:the|this)\s+double|ha[sv]e?\s+(?:its|their|a|an|\d|one|two|three)\b|features?|offers?|"
+    r"includes?|rent(?:s|ed)?|leased|occupied|currently)\b")
+# The county's own record of a building of 2+ units: the Ohio / Indiana land-use class 520 / 530 (two / three family; Indiana's unplatted
+# 521-535 too) or 401 (apartments, 4-19 units), or the class description ("TWO-FAMILY DWLG", "Res 2 fam dwelling platted lot").
+_PARCEL_MULTI_CODE = re.compile(r"^(?:5[23]\d|401)$")
+_PARCEL_MULTI_TEXT = re.compile(r"(?i)\b(?:two|three|four|2|3|4)[- ]?fam(?:ily)?\b|\bduplex\b|\btriplex\b|\bmulti[- ]?family\b")
+_RENOVATED = re.compile(
+    r"(?i)\b(?:fully|completely|totally|newly|recently|beautifully|tastefully|professionally)\s+(?:renovated|remodeled|rehabbed|"
+    r"restored|updated)\b|\b(?:total|full|complete|gut)\s+(?:rehab|renovation|remodel)\b|\bflipped\b|\bnew\s+everything\b")
+
+_LOCAL = threading.local()
+_ROBOTS: tuple[bool, str] | None = None            # Realtor.com robots.txt verdict, once per process
+_PROVIDER_STOP: str | None = None                  # a refusal, a 429 or a failing streak from the listing provider: no more requests
+_PROVIDER_FAILS = 0                                # the listing provider's failed requests in a row (reset by any answer)
+_STOPPED: dict[str, str] = {}                      # paid providers that answered 401 / 403 / 429 this process: not asked again
+_TAIL_CACHE: dict[tuple[Any, ...], str] = {}
+
+
+class SentUnreadable(RuntimeError):
+    """Gmail Sent could not be read: nobody can tell what was already written, so nothing is appended (fail closed)."""
+
+
+class QueueShapeError(RuntimeError):
+    """The deal queue is not the object the sender reads: it is never written as anything else."""
+
+
+def reset_run_state() -> None:
+    """Forget the per-process verdicts (robots, provider stop and failure streak, stopped providers, the sign-off cache). Tests call it."""
+    global _ROBOTS, _PROVIDER_STOP, _PROVIDER_FAILS
+    _ROBOTS = None
+    _PROVIDER_STOP = None
+    _PROVIDER_FAILS = 0
+    _STOPPED.clear()
+    _TAIL_CACHE.clear()
+
+
+# =============================================================================================================================
+# lazy imports (one module failing never breaks another; the sender is a script module, loaded the way auto_negotiator does)
+# =============================================================================================================================
+def _script(name: str) -> Any:
+    mod = sys.modules.get(name)
+    if mod is None:
+        sys.path.insert(0, str(ROOT / "scripts"))
+        try:
+            import importlib
+            mod = importlib.import_module(name)
+        finally:
+            with contextlib.suppress(ValueError):
+                sys.path.remove(str(ROOT / "scripts"))
+    return mod
+
+
+def _na() -> Any:
+    """The national sender's module (its loader, refusal(), locks, atomic writer, state and caps)."""
+    return _script("national_autopilot")
+
+
+def _sniper() -> Any:
+    _na()
+    return _script("bom_price_drop_sniper")
+
+
+def _sg() -> Any:
+    from engine import send_state_gate as sg
+    return sg
+
+
+def _hc() -> Any:
+    from engine import human_copy as hc
+    return hc
+
+
+def _rules() -> Any:
+    return _na().state_rules()
+
+
+def _aware(now: datetime | None) -> datetime:
+    if now is None:
+        return datetime.now(ET)
+    return now if now.tzinfo else now.replace(tzinfo=ET)
+
+
+def _month(now: datetime | None = None) -> str:
+    return _aware(now).astimezone(timezone.utc).strftime("%Y-%m")
+
+
+def _env_key(name: str) -> str:
+    if not os.environ.get(name):
+        from core.config import load_dotenv
+        load_dotenv()
+    return (os.environ.get(name) or "").strip()
+
+
+# =============================================================================================================================
+# policy
+# =============================================================================================================================
+def _num(v: Any) -> float | None:
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return float(v) if math.isfinite(float(v)) else None
+    try:
+        f = float(str(v).replace(",", "").replace("$", "").strip())
+    except ValueError:
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _at(raw: dict[str, Any], *paths: tuple[str, ...]) -> Any:
+    for path in paths:
+        cur: Any = raw
+        for key in path:
+            cur = cur.get(key) if isinstance(cur, dict) else None
+        if cur is not None:
+            return cur
+    return None
+
+
+def _band(raw: dict[str, Any]) -> tuple[float | None, float | None]:
+    price = _at(raw, ("listing", "price"), ("price",))                 # config/pilot_policy.yaml: listing.price {min, max}
+    if isinstance(price, dict):
+        return _num(price.get("min")), _num(price.get("max"))
+    for key in ("listing_price_band", "price_band", "listing_band"):
+        v = _at(raw, (key,), ("listing", key))
+        if isinstance(v, (list, tuple)) and len(v) == 2:
+            return _num(v[0]), _num(v[1])
+        if isinstance(v, dict):
+            return _num(v.get("min", v.get("low"))), _num(v.get("max", v.get("high")))
+    lo = _num(_at(raw, ("listing", "price_min"), ("listing", "min_price"), ("price_min",), ("listing_price_min",), ("min_price",)))
+    hi = _num(_at(raw, ("listing", "price_max"), ("listing", "max_price"), ("price_max",), ("listing_price_max",), ("max_price",)))
+    return lo, hi
+
+
+def _market_key(text: Any) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", str(text or "").strip().lower()).strip("_")
+
+
+def _markets(raw: Any) -> dict[str, dict[str, Any]]:
+    pairs: list[tuple[str, Any]] = []
+    if isinstance(raw, dict):
+        pairs = [(str(k), v) for k, v in raw.items()]
+    elif isinstance(raw, list):
+        pairs = [(str(v.get("key") or v.get("city") or v.get("name") or v.get("label") or ""), v) for v in raw if isinstance(v, dict)]
+    out: dict[str, dict[str, Any]] = {}
+    for key, v in pairs:
+        if not isinstance(v, dict):
+            continue
+        k = _market_key(key or v.get("city") or v.get("label"))
+        fb = FALLBACK_MARKETS.get(k, {})
+        state = str(v.get("state") or fb.get("state") or "").strip().upper()
+        zips = [z for z in (re.sub(r"\D", "", str(x))[:5] for x in (v.get("zips") or v.get("zip_codes") or v.get("zip") or [])) if len(z) == 5]
+        zips = zips or list(fb.get("zips") or [])
+        fips = re.sub(r"\D", "", str(v.get("county_fips") or v.get("fips") or fb.get("county_fips") or ""))
+        county = re.sub(r"(?i)\s+county$", "", str(v.get("county") or fb.get("county") or "").strip())
+        label = str(v.get("label") or v.get("city") or v.get("name") or fb.get("label") or key).strip()
+        if k and len(state) == 2 and zips:
+            out[k] = {"key": k, "label": label, "state": state, "county": county, "county_fips": fips if len(fips) == 5 else "",
+                      "zips": zips}
+    return out
+
+
+def _budget_value(raw: Any, *names: str) -> float | None:
+    for name in names:
+        v = raw.get(name) if isinstance(raw, dict) else None
+        if isinstance(v, dict):
+            v = v.get("monthly", v.get("cap", v.get("limit")))
+        n = _num(v)
+        if n is not None and n >= 0:
+            return n
+    return None
+
+
+def _whole(v: Any, lo: float, hi: float) -> int | None:
+    """A whole number inside [lo, hi], else None (a fraction, a bool, text or an out-of-range value is not a count)."""
+    n = _num(v)
+    return int(n) if n is not None and n == int(n) and lo <= n <= hi else None
+
+
+def _units(raw: dict[str, Any]) -> tuple[int, int]:
+    """listing.units {min, max} (or [min, max]); the pilot's 1-4 when absent or outside 1 <= min <= max <= 4."""
+    v = _at(raw, ("listing", "units"), ("units",))
+    pair = (v.get("min"), v.get("max")) if isinstance(v, dict) else tuple(v) if isinstance(v, (list, tuple)) and len(v) == 2 else (None, None)
+    lo, hi = _whole(pair[0], 1, 4), _whole(pair[1], 1, 4)
+    return (lo, hi) if lo is not None and hi is not None and lo <= hi else FALLBACK_UNITS
+
+
+def _queue_knobs(raw: dict[str, Any]) -> dict[str, int]:
+    """queue.target_depth and queue.max_new_per_refill (max_new accepted too); the fallbacks when missing or out of range."""
+    q = raw.get("queue") if isinstance(raw.get("queue"), dict) else {}
+    depth = _whole(q.get("target_depth"), 0, 1_000)
+    new = _whole(q.get("max_new_per_refill", q.get("max_new")), 0, MAX_NEW_CAP)
+    return {"target_depth": FALLBACK_QUEUE["target_depth"] if depth is None else depth,
+            "max_new": FALLBACK_QUEUE["max_new"] if new is None else new}
+
+
+def _warmup(raw: dict[str, Any]) -> tuple[list[int], int]:
+    steps = raw.get("pool5_plus_ramp")
+    caps = [_whole(s, 1, 500) for s in steps] if isinstance(steps, (list, tuple)) and steps else []
+    days = _whole(raw.get("pool5_plus_ramp_days"), 1, 365)
+    return ([c for c in caps if c is not None] if caps and None not in caps else list(WARMUP_STEPS)), (days or WARMUP_DAYS)
+
+
+def _pacing_plan(raw: Any) -> dict[str, Any]:
+    """config/pilot_policy.yaml `pacing:` -> {"reserved": [account...], "steady": {account: daily}, "recovery": {account: {"rate", "then",
+    "ramp_to"}}, "warmup": [daily...], "warmup_days": n}. A mailbox entry is "reserved", a number (a steady daily cap) or
+    {reply_only_until_bounce_below, then, ramp_to}; pool5_plus_ramp / pool5_plus_ramp_days set the warm-up. Mailboxes the section does not
+    name get no sprint rule; an entry that cannot be read keeps that mailbox's FALLBACK_PACING rule. No section at all = FALLBACK_PACING."""
+    if not isinstance(raw, dict) or not raw:
+        return copy.deepcopy(FALLBACK_PACING)
+    fb = FALLBACK_PACING
+    plan: dict[str, Any] = {"reserved": [], "steady": {}, "recovery": {}}
+    plan["warmup"], plan["warmup_days"] = _warmup(raw)
+    for key, v in raw.items():
+        acct = str(key).strip().lower()
+        if not re.fullmatch(r"primary|pool\d+", acct):
+            continue
+        if isinstance(v, str) and v.strip().lower() == "reserved":
+            plan["reserved"].append(acct)
+            continue
+        if isinstance(v, dict):
+            rate = _num(v.get("reply_only_until_bounce_below", v.get("rate")))
+            then, top = _whole(v.get("then"), 0, 500), _whole(v.get("ramp_to"), 0, 500)
+            if rate is not None and 0 < rate < 1 and then is not None and top is not None and then <= top:
+                plan["recovery"][acct] = {"rate": rate, "then": then, "ramp_to": top}
+                continue
+        else:
+            n = _whole(v, 0, 500)
+            if n is not None:
+                plan["steady"][acct] = n
+                continue
+        if acct in fb["reserved"]:                                       # unreadable: that mailbox's built-in rule, never a looser guess
+            plan["reserved"].append(acct)
+        elif acct in fb["steady"]:
+            plan["steady"][acct] = fb["steady"][acct]
+        elif acct in fb["recovery"]:
+            plan["recovery"][acct] = dict(fb["recovery"][acct])
+    return plan
+
+
+def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
+    """The pilot policy in one shape, whatever keys config/pilot_policy.yaml uses: a band (listing.price {min, max}; also
+    "listing_price_band": [lo, hi] or {"min", "max"}, or price_min / price_max), min_days_on_market (or listing.min_dom), units
+    (listing.units {min, max}), "markets" (a mapping or a list of {key / city, state, county, county_fips or fips, zips}), "budgets"
+    (hunter_searches_month / serper_queries_month / apify_usd_month, or hunter / serper / apify_usd), "queue" (target_depth,
+    max_new_per_refill) and "pacing" (see _pacing_plan). Anything missing or out of a sane range falls back to the FALLBACK_* constants;
+    budgets never exceed the hard caps here. The listing screen is the one the policy's `listing:` block states for every market."""
+    raw = raw if isinstance(raw, dict) else {}
+    lo, hi = _band(raw)
+    if not (lo and hi and 10_000 <= lo < hi <= 2_000_000):
+        lo, hi = float(FALLBACK_PRICE_MIN), float(FALLBACK_PRICE_MAX)
+    dom = _num(_at(raw, ("listing", "min_days_on_market"), ("listing", "min_dom"), ("min_days_on_market",), ("min_dom",),
+                   ("dom_min",), ("days_on_market_min",)))
+    if dom is None or not 0 <= dom <= 365:
+        dom = float(FALLBACK_MIN_DOM)
+    units_min, units_max = _units(raw)
+    markets = _markets(raw.get("markets")) or copy.deepcopy({k: {"key": k, **v} for k, v in FALLBACK_MARKETS.items()})
+    budgets_raw = raw.get("budgets") or raw.get("api_budgets") or {}
+    hunter = _budget_value(budgets_raw, "hunter_searches_month", "hunter", "hunter_monthly", "hunter_searches_per_month", "hunter_searches")
+    serper = _budget_value(budgets_raw, "serper_queries_month", "serper", "serper_monthly", "serper_searches_per_month", "serper_searches")
+    apify = _budget_value(budgets_raw, "apify_usd_month", "apify_usd", "apify_monthly_usd", "apify")
+    return {"name": str(raw.get("name") or POLICY_NAME), "price_min": int(lo), "price_max": int(hi), "min_dom": int(dom),
+            "units_min": units_min, "units_max": units_max, "markets": markets,
+            "budgets": {"hunter": int(min(hunter if hunter is not None else HUNTER_MONTHLY_CAP, HUNTER_MONTHLY_CAP)),
+                        "serper": int(min(serper if serper is not None else SERPER_MONTHLY_CAP, SERPER_MONTHLY_CAP)),
+                        "apify_usd": float(min(apify if apify is not None else APIFY_MONTHLY_CEILING_USD, APIFY_MONTHLY_CEILING_USD))},
+            "queue": _queue_knobs(raw), "pacing": _pacing_plan(raw.get("pacing"))}
+
+
+def policy() -> dict[str, Any]:
+    """engine.quant_pricing.pilot_policy(), normalized; the fallbacks when it is missing, unreadable or empty."""
+    raw: Any = {}
+    try:
+        from engine import quant_pricing as qp
+        fn = getattr(qp, "pilot_policy", None)
+        raw = fn() if callable(fn) else {}
+    except Exception:                                           # noqa: BLE001 - a broken policy file falls back, never stops the refill
+        raw = {}
+    return normalize_policy(raw if isinstance(raw, dict) else {})
+
+
+def band_text(pol: dict[str, Any] | None = None) -> str:
+    """"$60K-$230K" from the policy band (rounded to thousands)."""
+    pol = pol or policy()
+    return f"${int(pol['price_min']) // 1000}K-${int(pol['price_max']) // 1000}K"
+
+
+# =============================================================================================================================
+# Touch-1 copy (e-mail and the operator's hand-sent texts)
+# =============================================================================================================================
+def greeting_name(name: Any) -> str:
+    """The person's first name for "Hi <First>,"; "there" for a team, office or brokerage name, or anything that is not plainly a name."""
+    raw = " ".join(re.sub(r"\(.*?\)", " ", str(name or "")).replace(",", " ").split())
+    if not raw or _TEAM_NAME.search(raw):
+        return "there"
+    tok = re.split(r"[\s/&]+", raw)[0].strip(".")
+    if len(tok) < 2 or tok.lower() in {"mr", "mrs", "ms", "dr"} or not tok.replace("-", "").replace("'", "").isalpha():
+        return "there"
+    return tok.capitalize() if tok.isupper() or tok.islower() else tok
+
+
+def sign_off_tail() -> str:
+    """The sign-off exactly as scripts/bom_price_drop_sniper.py builds its openers' (sign_off: the "Thanks," block of an existing queue
+    item through the sender's clean_footer, else "Thanks," / first name / "<name>, <postal>" / the "no more" line from the operator's
+    settings), with any statutory disclosure lines taken out: those are added per state at the top of the body, never copied from
+    another state's item."""
+    na = _na()
+    hc = _hc()
+    try:
+        mtime = na.QUEUE_PATH.stat().st_mtime_ns
+    except OSError:
+        mtime = -1
+    op = hc.operator()
+    key = (str(na.QUEUE_PATH), mtime, tuple(sorted(op.items())))
+    if key in _TAIL_CACHE:
+        return _TAIL_CACHE[key]
+    try:
+        doc = na.read_json(na.QUEUE_PATH, {}) or {}
+    except Exception:                                           # noqa: BLE001 - a damaged queue: the operator's settings build the tail
+        doc = {}
+    items = [i for i in ((doc.get("items") if isinstance(doc, dict) else None) or []) if isinstance(i, dict)]
+    protected = _sg().protected_texts(_rules())
+
+    def clean(tail: Any) -> str:
+        lines = [ln for ln in str(tail).split("\n") if not any(t in ln for t in protected)]
+        return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).rstrip()
+    out = clean(_sniper().sign_off(items))
+    if not _tail_complete(out):                                 # a copied tail without the postal line or the opt-out: the sniper's own
+        out = clean(_sniper().sign_off([]))                     # settings-built tail instead (the refill checks that one before sourcing)
+    _TAIL_CACHE.clear()
+    _TAIL_CACHE[key] = out
+    return out
+
+
+_POSTAL_LINE = re.compile(r"\b[A-Z]{2}\s+\d{5}\b")
+
+
+def _tail_complete(tail: str) -> bool:
+    """The parts the sender's copy rules require of every cold body's tail: the "Thanks," sign-off, a postal line and the "no more" opt-out."""
+    return tail.startswith("Thanks,") and bool(_POSTAL_LINE.search(tail)) and bool(re.search(r"(?i)\bno more\b", tail))
+
+
+def _disclosure_block(state: str) -> list[str]:
+    lines = _sg().disclosure_lines(state, _rules())
+    return [*lines, ""] if lines else []
+
+
+def touch1_listing_body(c: dict[str, Any]) -> str:
+    """The price-free Touch-1 opener to a listing agent. c: {"agent_name", "street", "city", "state", "zip"[, "property_class"]}.
+    Statutory lines first for a state that requires them (Indiana), the Ohio pre-contract note for Ohio, the sniper's sign-off last.
+    No money, no contract wording, no assignment wording: it passes the sender's copy_problems, the linter and the state gate. A lot
+    (property_class "land") gets the same note with lot questions in place of the systems question."""
+    hc = _hc()
+    state = str(c.get("state") or "").strip().upper()
+    raw_street = str(c.get("street") or "").strip()
+    street = hc.street(raw_street) or raw_street
+    land = str(c.get("property_class") or "").strip().lower() == "land"
+    lines = _disclosure_block(state)
+    lines += [f"Hi {greeting_name(c.get('agent_name'))},", "",
+              f"I'm an individual investor buying {street} as a principal, unrepresented and not an agent. I can sign quickly: "
+              "10-business-day inspection, 14-21 day close.", ""]
+    if land:
+        lines += ["(1) Is it an estate / probate sale?",
+                  "(2) Is there a survey, and are water and sewer at the street? Any lot photos?"]
+    else:
+        lines += ["(1) Is it vacant, or an estate / probate?",
+                  "(2) Ages of the roof, furnace and water heater? Interior photos or a short video?"]
+    lines += ["(3) What does the seller need to net in cash?",
+              "(4) Open to closing through an investor-friendly title company, including a double close?"]
+    if state == "OH":
+        lines += ["", OHIO_NOTE]
+    lines += ["", sign_off_tail()]
+    return "\n".join(lines)
+
+
+def band_allowed(state: str) -> bool:
+    """A rounded price band may go in a buyer note only for a state whose send-gate entry exists and does not forbid naming a property's
+    price (no_property_marketing). No entry (an unlisted state, "US", an unreadable rule file) = no band: the cautious choice."""
+    entry = getattr(_rules(), "entries", {}).get(str(state or "").strip().upper())
+    return entry is not None and not getattr(entry, "no_property_marketing", False)
+
+
+def touch1_partner_body(b: dict[str, Any]) -> str:
+    """The Touch-1 buy-box question to a cash buyer. b: {"contact_name" or "company", "market", "state"}. No street, no assignment
+    wording; the policy's price band only where the state allows a price in buyer marketing."""
+    state = str(b.get("state") or "").strip().upper()
+    market = str(b.get("market") or "").strip() or "your market"
+    band = f", mostly {band_text()}" if band_allowed(state) else ""
+    lines = _disclosure_block(state)
+    lines += [f"Hi {greeting_name(b.get('contact_name'))},", "",
+              f"I'm sourcing as-is houses that need work in {market}{band}, and I'd like to send the ones that fit you first. What's "
+              "your buy box: areas, price range, rehab level, and how fast you can close?", "", sign_off_tail()]
+    return "\n".join(lines)
+
+
+def legal_name() -> str:
+    """The operator's legal name, from the statutory-disclosure rule (the same source scripts/export_sms_pack.signer uses)."""
+    names = [d.legal_name for d in getattr(_rules(), "required", {}).values() if getattr(d, "legal_name", "")]
+    if not names:
+        raise RuntimeError("no legal name in send_gate.required_disclosures: texts are never written unsigned")
+    return names[0]
+
+
+def sms_listing_text(c: dict[str, Any]) -> str:
+    """The hand-sent text to a listing agent: scripts/export_sms_pack.sms_text (EMD terms first, Indiana lines prepended)."""
+    esp = _script("export_sms_pack")
+    state = str(c.get("state") or "").strip().upper()
+    row = {"ListingAgent_Name": c.get("agent_name") or "", "Address": _hc().street(str(c.get("street") or "")) or str(c.get("street") or ""),
+           "Market": f"{str(c.get('city') or '').strip()}, {state}"}
+    try:
+        return esp.sms_text(row, state, _rules())
+    except SystemExit as exc:                                   # its signer() exits when no legal name is configured: an error here, not an exit
+        raise RuntimeError("no legal name in send_gate.required_disclosures: texts are never written unsigned") from exc
+
+
+def sms_buyer_text(b: dict[str, Any]) -> str:
+    """The hand-sent buy-box text to a cash buyer (Indiana lines first; the band only where buyer marketing may name a price)."""
+    state = str(b.get("state") or "").strip().upper()
+    market = str(b.get("market") or "").strip() or "your market"
+    band = f" ({band_text()})" if band_allowed(state) else ""
+    body = (f"Hi {greeting_name(b.get('contact_name'))}, I'm sourcing as-is houses in {market}{band}. What's your buy box: areas, "
+            f"price range, rehab level, how fast you close? {legal_name()}. Reply STOP to opt out.")
+    return " ".join([*_sg().disclosure_lines(state, _rules()), body])
+
+
+# =============================================================================================================================
+# private state files (atomic, mode 600) and their lock
+# =============================================================================================================================
+def state_dir() -> Path:
+    return Path(os.environ.get("LEAD_SOURCING_STATE_DIR") or ROOT / "state")
+
+
+def sms_queue_path() -> Path:
+    return state_dir() / "sms_copy_paste_queue.json"
+
+
+def quarantine_path() -> Path:
+    return state_dir() / "quarantine.json"
+
+
+def flip_agents_path() -> Path:
+    return state_dir() / "flip_agents.json"
+
+
+def run_state_path() -> Path:
+    return state_dir() / "lead_sourcing_state.json"
+
+
+def ledger_path() -> Path:
+    return Path(os.environ.get("LEAD_SOURCING_DB") or state_dir() / "lead_sourcing_cache.db")
+
+
+def _write_private_json(path: Path, data: Any) -> None:
+    """temp file in the same folder (mode 600 from mkstemp), fsync, os.replace: a crash never leaves a half-written file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=1, ensure_ascii=False, default=str)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def _read_private_json(path: Path, default: Any, *, set_aside: bool = False) -> Any:
+    """Missing = a copy of `default`. Unreadable or the wrong shape = a copy of `default`; with `set_aside` (a read-modify-write that is
+    about to replace the file) the damaged file is first moved to <name>.corrupt-<time> (kept, never deleted), so the rewrite never loses
+    it. A plain read changes nothing on disk (a dry run writes nothing)."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return copy.deepcopy(default)
+    except (OSError, ValueError):
+        data = None
+    if isinstance(data, type(default)) and not (isinstance(default, dict) and "rows" in default and not isinstance(data.get("rows", []), list)):
+        return data
+    if set_aside:
+        with contextlib.suppress(OSError):
+            os.replace(path, path.with_name(f"{path.name}.corrupt-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"))
+    return copy.deepcopy(default)
+
+
+@contextlib.contextmanager
+def _state_lock(name: str = "lead_sourcing", timeout: float = 20.0) -> Iterator[None]:
+    """An exclusive flock on <state_dir>/.<name>.lock around a read-modify-write of one of this module's files; re-entrant per thread."""
+    held = getattr(_LOCAL, "held", None)
+    if held is None:
+        held = _LOCAL.held = {}
+    if held.get(name):
+        held[name] += 1
+        try:
+            yield
+        finally:
+            held[name] -= 1
+        return
+    state_dir().mkdir(parents=True, exist_ok=True)
+    fh = open(state_dir() / f".{name}.lock", "a+")
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"the {name} lock is held by another process")
+                time.sleep(0.02)
+        held[name] = 1
+        try:
+            yield
+        finally:
+            held.pop(name, None)
+            with contextlib.suppress(Exception):
+                fcntl.flock(fh, fcntl.LOCK_UN)
+    finally:
+        fh.close()
+
+
+def _run_state() -> dict[str, Any]:
+    return _read_private_json(run_state_path(), {})
+
+
+def _update_run_state(fn: Callable[[dict[str, Any]], None]) -> None:
+    with _state_lock():
+        doc = _read_private_json(run_state_path(), {}, set_aside=True)
+        fn(doc)
+        _write_private_json(run_state_path(), doc)
+
+
+# =============================================================================================================================
+# the paid-provider ledger (monthly budgets, 30-day cache, Apify spend)
+# =============================================================================================================================
+def _ledger() -> sqlite3.Connection:
+    path = ledger_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(path, timeout=10, isolation_level=None)
+    con.execute("CREATE TABLE IF NOT EXISTS usage (provider TEXT, month TEXT, calls INTEGER, PRIMARY KEY (provider, month))")
+    con.execute("CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, at TEXT, value TEXT)")
+    con.execute("CREATE TABLE IF NOT EXISTS spend (provider TEXT, month TEXT, usd REAL, PRIMARY KEY (provider, month))")
+    with contextlib.suppress(OSError):
+        os.chmod(path, 0o600)
+    return con
+
+
+@contextlib.contextmanager
+def _ledger_read() -> Iterator[sqlite3.Connection | None]:
+    """The ledger opened read-only (None when it does not exist yet): a read never creates or changes it."""
+    path = ledger_path()
+    try:
+        con = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10) if path.exists() else None
+    except sqlite3.Error:
+        con = None
+    try:
+        yield con
+    finally:
+        if con is not None:
+            con.close()
+
+
+def _ledger_value(sql: str, args: tuple[Any, ...]) -> Any:
+    """One value from the ledger, read-only; None when the ledger or its table is not there yet."""
+    with _ledger_read() as con:
+        if con is None:
+            return None
+        try:
+            row = con.execute(sql, args).fetchone()
+        except sqlite3.Error:
+            return None
+    return row[0] if row else None
+
+
+def provider_caps() -> dict[str, int]:
+    b = policy()["budgets"]
+    return {"hunter": int(min(b["hunter"], HUNTER_MONTHLY_CAP)), "serper": int(min(b["serper"], SERPER_MONTHLY_CAP))}
+
+
+def used(provider: str, now: datetime | None = None) -> int:
+    """This month's calls on record for a provider (read-only)."""
+    return int(_ledger_value("SELECT calls FROM usage WHERE provider=? AND month=?", (provider, _month(now))) or 0)
+
+
+def claim(provider: str, cap: int, now: datetime | None = None) -> bool:
+    """Atomically take one call from this month's allowance BEFORE the call (a crash can never overrun it). False = the budget is spent."""
+    con = _ledger()
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        row = con.execute("SELECT calls FROM usage WHERE provider=? AND month=?", (provider, _month(now))).fetchone()
+        calls = int(row[0]) if row else 0
+        if calls >= int(cap):
+            con.execute("ROLLBACK")
+            return False
+        con.execute("INSERT OR REPLACE INTO usage VALUES (?,?,?)", (provider, _month(now), calls + 1))
+        con.execute("COMMIT")
+        return True
+    finally:
+        con.close()
+
+
+def _cached(key: str, now: datetime | None = None, *, max_age_days: float | None = None) -> Any:
+    """A provider answer stored under `key` less than CACHE_DAYS (or `max_age_days`) old, else None (read-only)."""
+    limit = CACHE_DAYS if max_age_days is None else max_age_days
+    with _ledger_read() as con:
+        try:
+            row = con.execute("SELECT at, value FROM cache WHERE key=?", (key,)).fetchone() if con is not None else None
+        except sqlite3.Error:
+            row = None
+    if not row:
+        return None
+    try:
+        at = datetime.fromisoformat(row[0])
+        if _aware(now).astimezone(timezone.utc) - at.astimezone(timezone.utc) >= timedelta(days=limit):
+            return None
+        return json.loads(row[1])
+    except (TypeError, ValueError):                             # a damaged cache row is a miss, never an answer
+        return None
+
+
+def _store(key: str, value: Any, now: datetime | None = None) -> None:
+    con = _ledger()
+    try:
+        con.execute("INSERT OR REPLACE INTO cache VALUES (?,?,?)", (key, _aware(now).astimezone(timezone.utc).isoformat(), json.dumps(value)))
+    finally:
+        con.close()
+
+
+def _book_spend(provider: str, usd: float, now: datetime | None = None) -> None:
+    con = _ledger()
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        row = con.execute("SELECT usd FROM spend WHERE provider=? AND month=?", (provider, _month(now))).fetchone()
+        con.execute("INSERT OR REPLACE INTO spend VALUES (?,?,?)", (provider, _month(now), float(row[0] if row else 0.0) + float(usd)))
+        con.execute("COMMIT")
+    finally:
+        con.close()
+
+
+def budget_status(now: datetime | None = None) -> dict[str, Any]:
+    """This month's use against each budget (counts and dollars only)."""
+    caps = provider_caps()
+    booked = _ledger_value("SELECT usd FROM spend WHERE provider='apify' AND month=?", (_month(now),))
+    return {"hunter": {"used": used("hunter", now), "cap": caps["hunter"]}, "serper": {"used": used("serper", now), "cap": caps["serper"]},
+            "apify_usd": {"booked": round(float(booked or 0.0), 4), "ceiling": policy()["budgets"]["apify_usd"]}}
+
+
+def _http(method: str, url: str, **kw: Any) -> Any:
+    """Every outbound API request (the one seam tests replace). A timeout is always set."""
+    kw.setdefault("timeout", HTTP_TIMEOUT)
+    return requests.request(method, url, **kw)
+
+
+# =============================================================================================================================
+# contacts: verify, discover (Hunter found-only, then one Serper search)
+# =============================================================================================================================
+def verify_email(email: str) -> str:
+    """The engine.email_verifier verdict for an address (SAFE_TO_EMAIL, CATCH_ALL_OR_SMS_ONLY, INVALID_BLOCKED, UNVERIFIED_FAIL_CLOSED).
+    Its own 30-day cache (state/email_verify_cache.db; env EMAIL_VERIFY_CACHE points it elsewhere, for tests)."""
+    try:
+        from engine import email_verifier as ev
+        cache = os.environ.get("EMAIL_VERIFY_CACHE")
+        return str((ev.verify(email, cache_path=Path(cache) if cache else None) or {}).get("verdict") or FAIL_CLOSED)
+    except Exception:                                           # noqa: BLE001 - a verifier failure is never "safe"
+        return FAIL_CLOSED
+
+
+def _name_parts(name: Any) -> tuple[str, str]:
+    toks = [t for t in re.findall(r"[A-Za-z][A-Za-z'\-]*", re.sub(r"\(.*?\)", " ", str(name or ""))) if t.lower().strip(".") not in _NAME_SUFFIX]
+    toks = [t for t in toks if len(t) > 1]
+    if len(toks) < 2:
+        return "", ""
+    return toks[0].lower(), toks[-1].lower()
+
+
+def _clean_domain(domain: Any) -> str:
+    d = str(domain or "").strip().lower()
+    if "@" in d:
+        d = d.rsplit("@", 1)[1]
+    d = re.sub(r"^https?://", "", d).split("/")[0]
+    return re.sub(r"^www\.", "", d)
+
+
+def hunter_acceptable(entry: Any) -> bool:
+    """Only an address Hunter SAW on a public page: provenance "found", at least one source, a score / confidence of 70+.
+    "inferred" (a pattern guess from the name and the company's format) is never used."""
+    if not isinstance(entry, dict):
+        return False
+    email = entry.get("email") or entry.get("value")
+    if not email or "@" not in str(email):
+        return False
+    if str(entry.get("provenance") or "").strip().lower() != "found":
+        return False
+    sources = entry.get("sources")
+    if not isinstance(sources, list) or not sources:
+        return False
+    score = _num(entry.get("score") if entry.get("score") is not None else entry.get("confidence"))
+    return score is not None and score >= HUNTER_MIN_SCORE
+
+
+def _hunter_get(path: str, params: dict[str, Any], now: datetime | None = None) -> dict[str, Any] | None:
+    if "hunter" in _STOPPED:
+        return None
+    key = _env_key("HUNTER_API_KEY")
+    if not key:
+        return None
+    ck = f"hunter:{path}:" + json.dumps(params, sort_keys=True).lower()
+    hit = _cached(ck, now)
+    if hit is not None:
+        return hit
+    if not claim("hunter", provider_caps()["hunter"], now):
+        return None
+    try:
+        resp = _http("GET", f"{HUNTER_BASE}/{path}", params=params, headers={"X-API-KEY": key, "User-Agent": GENERIC_UA, "Accept": "application/json"})
+    except requests.RequestException:
+        return None
+    if resp.status_code in (401, 403, 429):
+        _STOPPED["hunter"] = f"http_{resp.status_code}"
+        return None
+    if resp.status_code != 200:
+        if resp.status_code in (400, 404, 422):
+            _store(ck, {"data": None}, now)                     # a definite "nothing there" is not paid for twice
+        return None
+    try:
+        data = resp.json()
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    _store(ck, data, now)
+    return data
+
+
+def _serper_search(query: str, now: datetime | None = None) -> dict[str, Any] | None:
+    if "serper" in _STOPPED:
+        return None
+    key = _env_key("SERPER_API_KEY")
+    if not key or not query.strip():
+        return None
+    ck = "serper:" + query.strip().lower()
+    hit = _cached(ck, now)
+    if hit is not None:
+        return hit
+    if not claim("serper", provider_caps()["serper"], now):
+        return None
+    try:
+        resp = _http("POST", SERPER_URL, headers={"X-API-KEY": key, "Content-Type": "application/json", "User-Agent": GENERIC_UA},
+                     data=json.dumps({"q": query}))
+    except requests.RequestException:
+        return None
+    if resp.status_code in (401, 403, 429):
+        _STOPPED["serper"] = f"http_{resp.status_code}"
+        return None
+    if resp.status_code != 200:
+        return None
+    try:
+        data = resp.json()
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    _store(ck, data, now)
+    return data
+
+
+# Local parts a brokerage routes to several people (cold_guard.risky_address already refuses info@ / office@ / admin@ / sales@ ...): an
+# address carrying one of these words is never taken for one agent's own, even when the agent's name is in it too.
+_SHARED_LOCAL = frozenset({"desk", "frontdesk", "frontoffice", "listings", "listing", "team", "teams", "reception", "receptionist", "agents",
+                           "staff", "admin", "showings", "closings", "transactions"})
+
+
+def _letters(text: Any) -> str:
+    return re.sub(r"[^a-z]", "", str(text or "").lower())
+
+
+def name_local_match(local: str, first: str, last: str) -> bool:
+    """Does an e-mail local part spell this agent's FULL name? The last name as its own token together with the first name or the first
+    initial (sam.tester, s.tester, tester.sam, sam_tester, sam-tester.realtor), or the two run together (samtester, stester,
+    testersam); trailing digits are fine (samtester2). Never a first name or a surname alone, never a name inside a longer word
+    ("joanne" is not "ann"), never a shared inbox (desk, listings, team ...)."""
+    first, last = _letters(first), _letters(last)
+    if len(first) < 2 or len(last) < 2:
+        return False
+    local = str(local or "").lower().split("+", 1)[0]               # sub-addressing (name+tag@) is the same mailbox
+    toks = [t for t in (_letters(p) for p in re.split(r"[._-]+", local)) if t]
+    if not toks or any(t in _SHARED_LOCAL for t in toks):
+        return False
+    if last in toks and (first in toks or first[0] in toks):
+        return True
+    return _letters(local) in {first + last, first[0] + last, last + first}
+
+
+def office_domain_match(edom: str, domain: str) -> bool:
+    """Is this address on the listing office's OWN e-mail domain (or a subdomain of it)? Never a brand alias: kw.com belongs to every
+    Keller Williams agent in the country, so a franchise-wide domain proves nothing about whose address it is."""
+    edom, dom = _clean_domain(edom), _clean_domain(domain)
+    return bool(dom) and dom not in _FREE_DOMAINS and (edom == dom or edom.endswith("." + dom))
+
+
+def extract_serper_emails(data: Any, *, first: str, last: str, domain: str = "", brokerage: str = "") -> list[str]:
+    """E-mail addresses printed in the organic results' titles and snippets that are THIS agent's: the local part spells the agent's
+    full name (name_local_match), and the domain is free webmail or the listing office's own e-mail domain (`domain`, from the
+    listing's office record; office_domain_match). A domain alone never makes an address the agent's (a colleague, the front desk or
+    a stranger at the same brokerage), and neither does a first name or a surname alone. Role inboxes and relays never.
+    `brokerage` (the office's name) is not used for matching: a brand's domain is shared by every office of the brand."""
+    from engine import cold_guard
+    out: list[str] = []
+    for o in (data or {}).get("organic") or [] if isinstance(data, dict) else []:
+        if not isinstance(o, dict):
+            continue
+        text = f"{o.get('title') or ''} {o.get('snippet') or ''}"
+        for m in _EMAIL_RE.finditer(text):
+            e = m.group(0).strip(".").lower()
+            local, _, edom = e.rpartition("@")
+            if not local or "." not in edom or cold_guard.risky_address(e) or not name_local_match(local, first, last):
+                continue
+            if edom in _FREE_DOMAINS or office_domain_match(edom, domain):
+                out.append(e)
+    return list(dict.fromkeys(out))
+
+
+_RANK = {SAFE: 0, CATCH_ALL: 1, FAIL_CLOSED: 2, INVALID: 3}
+
+
+def discover_email(name: str, *, brokerage: str | None = None, domain: str | None = None) -> dict[str, Any]:
+    """{"email", "verdict", "provenance", "source"} for a listing agent with no e-mail on the listing (email None when nothing usable).
+    Hunter's email finder (the brokerage domain, else the brokerage name) and, for a known domain, its domain search matched on the
+    agent's full name, accepting only found-on-a-page results; then ONE Serper search ("<full name>" <brokerage> email), keeping only
+    addresses whose local part spells the agent's full name on free webmail or on `domain` (extract_serper_emails: never a colleague's
+    or a shared inbox at the same brokerage). Every candidate is verified; a SAFE_TO_EMAIL address wins, else the best of catch-all /
+    unverified / invalid is returned so the caller can route it (SMS, skip, quarantine). Nothing found = email None, so the listing goes
+    to the SMS queue (a phone on it) or is skipped. Spends nothing once a budget is reached or a provider refused us."""
+    out: dict[str, Any] = {"email": None, "verdict": None, "provenance": None, "source": None, "checked": 0}
+    first, last = _name_parts(name)
+    if not first or not last:
+        return out                                              # a full name is needed: nothing is ever guessed from a first name
+    dom = _clean_domain(domain)
+    if dom in _FREE_DOMAINS:
+        dom = ""
+    best: tuple[int, str, str, str] | None = None               # (rank, email, verdict, source)
+    tried: set[str] = set()
+
+    def consider(cands: list[str], source: str) -> bool:
+        nonlocal best
+        for e in cands[:MAX_VERIFY_PER_SOURCE]:
+            if e in tried:
+                continue
+            tried.add(e)
+            verdict = verify_email(e)
+            out["checked"] += 1
+            rank = _RANK.get(verdict, 2)
+            if best is None or rank < best[0]:
+                best = (rank, e, verdict, source)
+            if verdict == SAFE:
+                return True
+        return False
+
+    hunter_cands: list[str] = []
+    if dom or brokerage:
+        params: dict[str, Any] = {"first_name": first, "last_name": last}
+        params.update({"domain": dom} if dom else {"company": str(brokerage).strip()})
+        found = ((_hunter_get("email-finder", params) or {}).get("data")) or {}
+        if hunter_acceptable(found):
+            hunter_cands.append(str(found.get("email")).strip().lower())
+        elif dom:
+            emails = (((_hunter_get("domain-search", {"domain": dom, "limit": 10}) or {}).get("data")) or {}).get("emails") or []
+            for e in emails:
+                if (isinstance(e, dict) and str(e.get("first_name") or "").strip().lower() == first and str(e.get("last_name") or "").strip().lower() == last
+                        and str(e.get("type") or "personal").lower() != "generic" and hunter_acceptable(e)):
+                    hunter_cands.append(str(e.get("value")).strip().lower())
+    if not consider(hunter_cands, "hunter"):
+        query = f'"{first.title()} {last.title()}" {str(brokerage or "").strip() or "real estate agent"} email'
+        consider(extract_serper_emails(_serper_search(query), first=first, last=last, domain=dom, brokerage=str(brokerage or "")), "serper")
+    if best is not None:
+        out.update(email=best[1], verdict=best[2], provenance="found", source=best[3])
+    return out
+
+
+def route_contact(email: str | None, verdict: str | None, phone: str | None) -> str:
+    """Where a candidate goes: "queue" (a verified-safe address), "sms" (catch-all or unverifiable, or no address, with a phone the
+    operator can text by hand), "quarantine" (an invalid address), or "skip" (nothing usable)."""
+    if email and verdict == SAFE:
+        return "queue"
+    if email and verdict == INVALID:
+        return "quarantine"
+    return "sms" if phone else "skip"
+
+
+# =============================================================================================================================
+# Apify (never enabled for a scraper; a hard ceiling on the month's spend)
+# =============================================================================================================================
+def apify_run(actor_id: str, run_input: dict[str, Any], *, max_charge_usd: float, timeout_s: int, memory_mb: int) -> dict[str, Any]:
+    """Start one Apify actor run, only when the actor is in ALLOWED_ACTORS (EMPTY: see the comment there) and the account's month so
+    far plus this run's maximum charge stays within APIFY_MONTHLY_CEILING_USD. The run carries maxTotalChargeUsd, timeout and memory,
+    and its usageTotalUsd is booked in the ledger. Returns {"ok", "reason", "run"}; never raises."""
+    actor = str(actor_id or "").strip()
+    if actor not in ALLOWED_ACTORS:
+        return {"ok": False, "reason": "actor_not_allowed", "run": None}
+    charge = _num(max_charge_usd)
+    if charge is None or charge <= 0:
+        return {"ok": False, "reason": "bad_max_charge", "run": None}
+    try:
+        mem, secs = int(memory_mb), int(timeout_s)
+    except (TypeError, ValueError):
+        return {"ok": False, "reason": "bad_limits", "run": None}
+    if mem < 128 or mem & (mem - 1):
+        return {"ok": False, "reason": "bad_memory", "run": None}
+    if secs <= 0:
+        return {"ok": False, "reason": "bad_timeout", "run": None}
+    token = _env_key("APIFY_API_TOKEN")
+    if not token:
+        return {"ok": False, "reason": "no_token", "run": None}
+    headers = {"Authorization": f"Bearer {token}", "User-Agent": GENERIC_UA}
+    try:
+        resp = _http("GET", f"{APIFY_BASE}/users/me/limits", headers=headers)
+        current = _num((((resp.json() or {}).get("data") or {}).get("current") or {}).get("monthlyUsageUsd")) if resp.status_code == 200 else None
+    except (requests.RequestException, ValueError, AttributeError):
+        current = None
+    if current is None:
+        return {"ok": False, "reason": "limits_unreadable", "run": None}
+    ceiling = min(policy()["budgets"]["apify_usd"], APIFY_MONTHLY_CEILING_USD)
+    if current + charge > ceiling + 1e-9:
+        return {"ok": False, "reason": "over_budget", "run": None, "monthly_usage_usd": round(current, 4)}
+    params = {"timeout": secs, "memory": mem, "maxTotalChargeUsd": charge, "waitForFinish": min(60, secs)}
+    try:
+        resp = _http("POST", f"{APIFY_BASE}/acts/{actor.replace('/', '~')}/runs", params=params, data=json.dumps(run_input or {}),
+                     headers={**headers, "Content-Type": "application/json"}, timeout=max(HTTP_TIMEOUT, min(60, secs) + 15))
+        run = (resp.json() or {}).get("data") if resp.status_code in (200, 201) else None
+    except (requests.RequestException, ValueError, AttributeError):
+        run = None
+    if not isinstance(run, dict):
+        return {"ok": False, "reason": "run_failed", "run": None}
+    usage = _num(run.get("usageTotalUsd")) or 0.0
+    _book_spend("apify", usage)
+    return {"ok": True, "reason": "started", "run": {"id": run.get("id"), "status": run.get("status"),
+                                                      "defaultDatasetId": run.get("defaultDatasetId"), "usageTotalUsd": usage}}
+
+
+# =============================================================================================================================
+# listings (Realtor.com through engine.homeharvest_provider)
+# =============================================================================================================================
+PROVIDER_BLOCK_KEY = "provider_block"   # run state: {"until": ISO UTC, "reason": short code, "at"}: a refusal every later process honors
+
+
+def _parse_utc(text: Any) -> datetime | None:
+    try:
+        when = datetime.fromisoformat(str(text or "").strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+
+
+def _remembered_refusal(now: datetime | None = None) -> tuple[str, datetime] | None:
+    """(reason code, end of the pause) for a listing-provider refusal an earlier process recorded and that is still in force, else None."""
+    rec = _run_state().get(PROVIDER_BLOCK_KEY)
+    if not isinstance(rec, dict):
+        return None
+    until = _parse_utc(rec.get("until"))
+    if until is None or until <= _aware(now).astimezone(timezone.utc):
+        return None
+    return str(rec.get("reason") or "refused")[:80], until
+
+
+def _remember_refusal(code: str) -> None:
+    """Record a refusal (ProviderBlocked) in the run state for homeharvest_provider.pause_hours() (blocked_cooldown_hours, 12): the refill
+    hook starts in a fresh process every 240 minutes and the research-pack importer is its own process, so a refusal kept only in
+    memory would be asked again inside the pause the provider module promises is never evaded. Written even by a dry run: honoring a
+    refusal is not optional. An existing pause is only ever extended, never shortened. Best effort: an unwritable state file never turns
+    the refusal into a crash (this process still honors it in memory)."""
+    try:
+        from engine import homeharvest_provider as hh
+        hours = float(hh.pause_hours())
+    except Exception:                                           # noqa: BLE001 - the provider module's own default
+        hours = 12.0
+    if hours <= 0:
+        return
+    now = datetime.now(timezone.utc)
+    until = now + timedelta(hours=hours)
+
+    def put(doc: dict[str, Any]) -> None:
+        old = doc.get(PROVIDER_BLOCK_KEY)
+        prior = _parse_utc(old.get("until")) if isinstance(old, dict) else None
+        end = max(until, prior) if prior else until
+        doc[PROVIDER_BLOCK_KEY] = {"until": end.strftime("%Y-%m-%dT%H:%M:%SZ"), "reason": re.sub(r"[^A-Za-z0-9_:.-]+", "_", str(code))[:80],
+                                   "at": now.strftime("%Y-%m-%dT%H:%M:%SZ")}
+    with contextlib.suppress(OSError, TimeoutError):
+        _update_run_state(put)
+
+
+def provider_blocked() -> str | None:
+    """Why the listing provider is not asked now, else None: a refusal (or robots.txt) seen in this process, or a refusal an earlier
+    process recorded whose pause has not ended (the refill hook, the research-pack importer's listing_audit and pull_recent_flips all
+    read it). A remembered refusal is also handed to homeharvest_provider.mark_blocked, so nothing in this process can reach the
+    provider before the pause ends."""
+    if _PROVIDER_STOP:
+        return _PROVIDER_STOP
+    try:
+        from engine import homeharvest_provider as hh
+    except Exception:                                           # noqa: BLE001 - the provider module missing is not a refusal
+        hh = None
+    held = _remembered_refusal()
+    if held:
+        reason, until = held
+        if hh is not None:
+            with contextlib.suppress(Exception):
+                hh.mark_blocked(f"provider refused earlier ({reason})", until=until.timestamp())
+        return f"provider refused earlier ({reason}): paused until {until:%Y-%m-%dT%H:%MZ}"
+    try:
+        return hh.blocked() if hh is not None else None
+    except Exception:                                           # noqa: BLE001
+        return None
+
+
+def _realtor_robots() -> tuple[bool, str]:
+    """Realtor.com's robots.txt, read once per process (engine.public_data_enricher.robots_ok, the one strict policy; the sniper's own
+    check when that module is not available). Unreadable is never permission."""
+    global _ROBOTS
+    if _ROBOTS is None:
+        verdict: tuple[bool, str]
+        try:
+            from engine import public_data_enricher as pde
+            ok, why = pde.robots_ok(REALTOR_SEARCH_URL)
+            verdict = (bool(ok), str(why or ""))
+        except (ImportError, AttributeError):
+            try:
+                bpd = _sniper()
+                ok = bpd.robots_allows(bpd.fetch_robots())
+                verdict = (bool(ok), "allowed" if ok else "robots.txt does not allow the search path")
+            except Exception as exc:                            # noqa: BLE001
+                verdict = (False, f"robots.txt unreadable ({type(exc).__name__})")
+        except Exception as exc:                                # noqa: BLE001
+            verdict = (False, f"robots check failed ({type(exc).__name__})")
+        _ROBOTS = verdict
+    return _ROBOTS
+
+
+def _fetch_for_sale(zip_code: str, lo: int, hi: int, limit: int) -> list[dict[str, Any]]:
+    """One server-side filtered search (for sale, our types, the band, pending left out) for a ZIP; normalized, one row per property."""
+    from engine import homeharvest_provider as hh
+    raw_rows = hh._scrape(location=zip_code, listing_type="for_sale", property_type=list(HH_TYPES), price_min=int(lo), price_max=int(hi),
+                          exclude_pending=True, limit=int(limit))
+    best: dict[str, dict[str, Any]] = {}
+    for r in (hh._normalize(x, "for_sale") for x in raw_rows):
+        k = str(r.get("property_id") or r.get("url") or r.get("address"))
+        if k not in best or hh._richness(r) > hh._richness(best[k]):
+            best[k] = r
+    return list(best.values())
+
+
+class SoldPullIncomplete(RuntimeError):
+    """homeharvest stopped a multi-page sold search early (a later page failed after its own retries) and kept the pages it had: `rows`
+    may value houses this run but are never cached as the ZIP's pull. `kind` is the failure's exception name (or "StoppedEarly");
+    `rate_limited` is True when that failure was a 429, which stops every later request of this process."""
+
+    def __init__(self, rows: list[dict[str, Any]], why: str, *, kind: str = "StoppedEarly", rate_limited: bool = False) -> None:
+        super().__init__(why)
+        self.rows = rows
+        self.kind = kind
+        self.rate_limited = rate_limited
+
+
+_PAGE_REFUSED = re.compile(r"AuthenticationError|\b403 Forbidden\b")     # homeharvest's own words for a 403 on a later page
+SOLD_PAGE = 200                    # homeharvest's result page: a sold pull asks one page per call, so each passes the provider's throttle
+
+
+def _fetch_sold(zip_code: str, days: int, limit: int) -> list[dict[str, Any]]:
+    """A ZIP's sold rows of our types from the last `days` days (normalized, newest first; at most `limit`). One SOLD_PAGE page per
+    homeharvest_provider._scrape call (offset 0, 200, 400 ...), until a short page or `limit`: every request waits out the provider's
+    throttle and meets its own 403 check, never a burst of pages inside one call. The first page is the very call this module always
+    made (no `offset` argument), so a homeharvest that takes no `offset` still answers it; later pages pass `offset`. A refusal on any
+    page is ProviderBlocked (honored by the caller like any other); any other failure after the first page raises SoldPullIncomplete
+    with the rows that did arrive (its `rate_limited` set for a 429, which the caller turns into a stop for the process). Should
+    homeharvest itself ever stop a search early, it only WARNS ("HomeHarvest stopped early: ..."): a refusal in such a warning is a
+    refusal here (homeharvest_provider.mark_blocked, then ProviderBlocked), and any other such warning makes the pull incomplete."""
+    from engine import homeharvest_provider as hh
+    rows: list[dict[str, Any]] = []
+    offset = 0
+    while offset < int(limit):
+        size = min(SOLD_PAGE, int(limit) - offset)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            try:
+                page = hh._scrape(location=zip_code, listing_type="sold", past_days=int(days), property_type=list(HH_TYPES), limit=size,
+                                  **({"offset": offset} if offset else {}))
+            except Exception as exc:
+                if rows and not _blocked_exc(exc):
+                    kind = _exc_kind(exc)
+                    raise SoldPullIncomplete(rows, f"page {offset // SOLD_PAGE + 1} of the sold search failed ({kind})", kind=kind,
+                                             rate_limited=_rate_limited(exc)) from exc
+                raise
+        rows += [hh._normalize(x, "sold") for x in page]
+        early = [str(w.message) for w in caught if "stopped early" in str(w.message)]
+        if any(_PAGE_REFUSED.search(text) for text in early):
+            why = "Realtor.com refused a page of the sold search"
+            hh.mark_blocked(why)
+            raise hh.ProviderBlocked(why)
+        if early:
+            limited = any(_RATE_LIMITED.search(text) for text in early)
+            raise SoldPullIncomplete(rows, "homeharvest stopped the sold search early", kind="RateLimitError" if limited else "StoppedEarly",
+                                     rate_limited=limited)
+        if len(page) < size:
+            break
+        offset += size
+    return rows
+
+
+def _fetch_address(location: str) -> list[dict[str, Any]]:
+    from engine import homeharvest_provider as hh
+    return [hh._normalize(x, "for_sale") for x in hh._scrape(location=location, listing_type="for_sale", limit=10)]
+
+
+def _blocked_exc(exc: BaseException) -> bool:
+    return type(exc).__name__ == "ProviderBlocked"
+
+
+# homeharvest's RateLimitError (a 429 still answered after its own back-off and retries), raised by its scrape or named in its "stopped
+# early" warning; homeharvest_provider._scrape wraps it as ProviderError("RateLimitError: ...").
+_RATE_LIMITED = re.compile(r"\bRateLimitError\b|\b429 Too Many Requests\b")
+_EXC_NAME = re.compile(r"^([A-Z][A-Za-z0-9_]{2,60}):")
+_IDENT = re.compile(r"[A-Z][A-Za-z0-9_]{2,60}")
+
+
+def _rate_limited(exc: BaseException) -> bool:
+    return (getattr(exc, "rate_limited", False) is True or type(exc).__name__ == "RateLimitError"
+            or bool(_RATE_LIMITED.search(str(exc))))
+
+
+def _exc_kind(exc: BaseException) -> str:
+    """The failure's exception name, never its message: a SoldPullIncomplete's own `kind`, and homeharvest_provider's
+    ProviderError("NetworkError: ...") wrapper names the error it wrapped, so that inner name is the kind (RateLimitError,
+    HTTPStatusError, NetworkError, TypeError ...)."""
+    kind = getattr(exc, "kind", None)
+    if isinstance(kind, str) and _IDENT.fullmatch(kind):
+        return kind
+    name = type(exc).__name__
+    if name == "ProviderError":
+        m = _EXC_NAME.match(str(exc))
+        if m:
+            return m.group(1)
+    return name
+
+
+def _stop_provider(why: str, *, refusal_code: str = "") -> None:
+    """No more provider requests in this process. A refusal (a ProviderBlocked: `refusal_code`) is also remembered for the next processes
+    (_remember_refusal); a robots.txt answer, a 429 or a failing streak is not (it is read again by each process)."""
+    global _PROVIDER_STOP
+    _PROVIDER_STOP = why[:200]
+    if refusal_code:
+        _remember_refusal(refusal_code)
+
+
+def _refused(exc: BaseException) -> None:
+    """The provider refused us (ProviderBlocked): stop for this process and remember it for the pause."""
+    _stop_provider(f"provider refused ({type(exc).__name__})", refusal_code=f"refused:{type(exc).__name__}")
+
+
+# Failure kinds of our own call, not of the provider: a homeharvest without the `offset` keyword raises TypeError before it sends the
+# later page's request, so a sold pull cut short that way says nothing about Realtor.com (_provider_cut_short).
+_CLIENT_SIDE = frozenset({"TypeError", "AttributeError", "KeyError", "ValueError", "IndexError", "NameError", "NotImplementedError"})
+
+
+def _provider_answered() -> None:
+    """A provider request was answered (an empty answer included): the failure streak starts over."""
+    global _PROVIDER_FAILS
+    _PROVIDER_FAILS = 0
+
+
+def _provider_cut_short(exc: SoldPullIncomplete) -> None:
+    """A sold pull whose first pages arrived and whose later page failed: a 429 stops the process, a provider-side failure (5xx, the
+    network, homeharvest stopping early) counts as one failed request, and a failure of our own call (_CLIENT_SIDE) counts as answered."""
+    if _rate_limited(exc) or _exc_kind(exc) not in _CLIENT_SIDE:
+        _provider_failed(exc)
+    else:
+        _provider_answered()
+
+
+def _provider_failed(exc: BaseException) -> None:
+    """One provider request (a for-sale, sold or address search) failed after homeharvest's own retries. A refusal (ProviderBlocked)
+    stops this process and is remembered for the pause (_refused); a 429 stops this process at once (asking again only digs the hole
+    deeper, and a 403 would also stop the daily sniper); any other failure (a 5xx, the network, a homeharvest shape change) counts toward
+    PROVIDER_FAIL_STOP in a row, after which nothing more is asked this process. The next process starts afresh."""
+    global _PROVIDER_FAILS
+    if _blocked_exc(exc):
+        _refused(exc)
+        return
+    if _rate_limited(exc):
+        _stop_provider("provider rate-limited (429)")
+        return
+    _PROVIDER_FAILS += 1
+    if _PROVIDER_FAILS >= PROVIDER_FAIL_STOP:
+        _stop_provider(f"provider failing ({_PROVIDER_FAILS} failed requests in a row, last {_exc_kind(exc)})")
+
+
+def provider_stop_code(why: str | None) -> str | None:
+    """The short code of a provider_blocked() answer for a log line: refused | robots | rate_limited | failing | paused."""
+    if not why:
+        return None
+    if "refused" in why:
+        return "refused"
+    if why.startswith("robots"):
+        return "robots"
+    if "rate-limited" in why:
+        return "rate_limited"
+    if "failing" in why:
+        return "failing"
+    return "paused"
+
+
+def _prune_raw(raw: dict[str, Any], description: Any) -> dict[str, Any]:
+    """The listing evidence the sender's pre-send gate reads (audit.raw), shaped like the sniper's: details, tags, flags, description."""
+    return {"details": raw.get("details") or [], "tags": raw.get("tags") or [], "flags": raw.get("flags") or {},
+            "description": {"text": description if isinstance(description, str) else None}}
+
+
+def price_cut(row: dict[str, Any]) -> bool:
+    """The listing's own evidence of a cut: the provider's flag, a negative last price change, a plausible stated original price, or the tag."""
+    if row.get("price_reduced") is True:
+        return True
+    raw = row.get("raw") or {}
+    amt = _num(raw.get("last_price_change_amount"))
+    if amt is not None and amt < 0:
+        return True
+    orig, price = _num(row.get("original_list_price")), _num(row.get("list_price"))
+    if orig and price and 0.5 <= price / orig < 1.0:
+        return True
+    return "price_reduced" in [str(t) for t in raw.get("tags") or []]
+
+
+def units_of(row: dict[str, Any]) -> int | None:
+    """Units from the type and the listing's own words: 1 for a single family, 2-4 from duplex / triplex / fourplex / "3 unit" wording,
+    the stated number for 5+ (screened out), 2 for a multi-family that states no count, and 2 for a "single family" whose own words
+    describe a building of 2+ units without a count (_MULTI_TEXT: a side-by-side or up / down double, "each unit", a 2 flat ...):
+    Realtor.com types many of those single_family, and a 2-4 unit house is never priced off single-family sales."""
+    text = str(row.get("description") or "")
+    many = _MANY_UNITS.search(text)
+    if many:
+        return int(many.group(1))
+    stated = next((n for n, rx in _UNIT_WORDS if rx.search(text)), None)
+    ptype = str(row.get("property_type") or "").lower()
+    if ptype == "single_family":
+        return stated or (2 if _MULTI_TEXT.search(text) else 1)
+    if ptype in ("multi_family", "duplex_triplex"):
+        return stated or 2
+    return stated
+
+
+def screen_listing(row: dict[str, Any], pol: dict[str, Any], *, now: datetime | None = None) -> str | None:
+    """Why a normalized listing is not a pilot candidate (a short code), else None. Pure: reads the row and the policy."""
+    ptype = str(row.get("property_type") or "").lower()
+    if ptype not in HH_TYPES:
+        return f"type:{ptype or 'unknown'}"
+    raw = row.get("raw") or {}
+    flags = raw.get("flags") or {}
+    status = str(row.get("status") or "").lower()
+    if status in ("pending", "contingent", "sold", "off_market", "coming_soon") or flags.get("is_pending") or flags.get("is_contingent") \
+            or flags.get("is_coming_soon"):
+        return "status"
+    mls = str(row.get("mls_status") or "")
+    if mls and _sniper().BAD_MLS.search(mls):
+        return "status"
+    price = _num(row.get("list_price"))
+    if not price or price < pol["price_min"] or price > pol["price_max"]:
+        return "price"
+    year = _num(row.get("year_built"))
+    this_year = _aware(now).year
+    if flags.get("is_new_construction") or _NEW_BUILD.search(str(row.get("description") or "")) or (year and year >= this_year - 1):
+        return "new_construction"
+    if int(_num(row.get("days_on_market")) or 0) < int(pol["min_dom"]) and not price_cut(row):
+        return "fresh"
+    units = units_of(row)
+    if units is None or units < int(pol.get("units_min", FALLBACK_UNITS[0])) or units > int(pol.get("units_max", MAX_UNITS)):
+        return "units"
+    from engine import presend_gate as pg
+    if pg.reo_reasons(_prune_raw(raw, row.get("description"))):
+        return "reo"
+    agent = _sniper().agent_of(row)
+    names = " ".join(str(agent.get(k) or "") for k in ("name", "office", "broker"))
+    if _INSTITUTIONAL_NAME.search(names) or _INSTITUTIONAL_TEXT.search(str(row.get("description") or "")):
+        return "institutional"
+    return None
+
+
+def _candidate(row: dict[str, Any], market: dict[str, Any]) -> dict[str, Any]:
+    """A normalized listing -> the candidate shape refill and build_deal_item read (photo fields dropped, the gate's evidence kept)."""
+    bpd = _sniper()
+    raw = bpd.strip_photos(row.get("raw") or {})
+    agent = bpd.agent_of({**row, "raw": raw})
+    location = raw.get("location") if isinstance(raw.get("location"), dict) else {}
+    county = location.get("county") if isinstance(location.get("county"), dict) else {}
+    fips = re.sub(r"\D", "", str(county.get("fips_code") or ""))
+    return {
+        "street": _hc().street(str(row.get("address") or "")), "city": str(row.get("city") or "").strip(),
+        "state": str(row.get("state") or "").strip().upper(), "zip": re.sub(r"\D", "", str(row.get("zip") or ""))[:5],
+        "county_fips": fips if len(fips) == 5 else market.get("county_fips") or "", "county": market.get("county") or "",
+        "ask": _num(row.get("list_price")), "dom": row.get("days_on_market"), "price_cut": price_cut({**row, "raw": raw}),
+        "beds": row.get("beds"), "baths": row.get("baths"), "sqft": row.get("sqft"), "year_built": row.get("year_built"),
+        "units": units_of(row), "property_type": row.get("property_type"),
+        "agent_name": agent.get("name") or "", "agent_email": agent.get("email") or "", "agent_phone": agent.get("phone") or "",
+        "office": {"name": agent.get("office") or "", "email": agent.get("office_email") or ""}, "broker": {"name": agent.get("broker") or ""},
+        "raw": _prune_raw(raw, row.get("description")),
+        "listing_id": str(row.get("property_id") or row.get("mls") or ""), "url": row.get("url"),
+        "property_id": str(row.get("property_id") or ""), "lat": _num(row.get("lat")), "lon": _num(row.get("lon")),
+        "estimated_value": _num(row.get("estimated_value")), "original_list_price": _num(row.get("original_list_price")),
+        "description": row.get("description") if isinstance(row.get("description"), str) else "",
+        "distress": list(row.get("distress_keywords") or []), "market": market.get("key"), "market_label": market.get("label"),
+        "last_sale_price": _num(row.get("last_sale_price")), "last_sale_date": row.get("last_sale_date"),
+    }
+
+
+def _rank_key(c: dict[str, Any]) -> tuple[Any, ...]:
+    return (not c.get("price_cut"), -(int(_num(c.get("dom")) or 0)), -len(c.get("distress") or []), c.get("ask") or 0, c.get("street") or "")
+
+
+def _zip_order(market: dict[str, Any]) -> list[str]:
+    zips = list(market.get("zips") or [])
+    if not zips:
+        return []
+    start = int((_run_state().get("zip_cursor") or {}).get(market["key"], 0)) % len(zips)
+    return zips[start:] + zips[:start]
+
+
+def pull_listings(market_key: str, *, limit: int = 60, deadline: float | None = None, advance_cursor: bool = True) -> list[dict[str, Any]]:
+    """Pilot candidates in one market, best first (a price cut, then the longest on the market): ZIP by ZIP from a rotating cursor
+    until `limit` candidates or the ZIP list is done. Robots.txt first; a ProviderBlocked, a 429 or PROVIDER_FAIL_STOP failed requests
+    in a row (_provider_failed) stop this and every later pull in the process. Rows from another state or another ZIP than the market's
+    are dropped."""
+    pol = policy()
+    market = pol["markets"].get(_market_key(market_key))
+    if not market or provider_blocked():
+        return []
+    ok, why = _realtor_robots()
+    if not ok:
+        _stop_provider(f"robots: {why}")
+        return []
+    zips = set(market["zips"])
+    out: dict[str, dict[str, Any]] = {}
+    pulled = 0
+    for z in _zip_order(market):
+        if len(out) >= limit or (deadline is not None and time.monotonic() > deadline) or provider_blocked():
+            break
+        try:
+            rows = _fetch_for_sale(z, pol["price_min"], pol["price_max"], PER_ZIP_LIMIT)
+        except Exception as exc:                                # noqa: BLE001 - one ZIP failing never stops the market; a refusal does
+            _provider_failed(exc)
+            if _blocked_exc(exc):
+                break
+            pulled += 1
+            continue
+        _provider_answered()
+        pulled += 1
+        for row in rows:
+            if str(row.get("state") or "").upper() != market["state"] or re.sub(r"\D", "", str(row.get("zip") or ""))[:5] not in zips:
+                continue
+            if screen_listing(row, pol) is None:
+                c = _candidate(row, market)
+                key = _na().normalize_street(c["street"]) + "|" + c["zip"]
+                if c["street"] and key not in out:
+                    out[key] = c
+    if advance_cursor and pulled:
+        mk = market["key"]
+        n = len(market["zips"])
+
+        def bump(doc: dict[str, Any]) -> None:
+            cur = doc.setdefault("zip_cursor", {})
+            cur[mk] = (int(cur.get(mk, 0)) + pulled) % n
+        with contextlib.suppress(OSError, TimeoutError):
+            _update_run_state(bump)
+    return sorted(out.values(), key=_rank_key)[:limit]
+
+
+def flip_evidence(row: dict[str, Any]) -> str | None:
+    """Why a SOLD listing reads as a renovated flip: renovation words in its description, or a prior sale within 18 months at no more
+    than 80% of this price (from the listing's own property history, when the provider returned one)."""
+    m = _RENOVATED.search(str(row.get("description") or ""))
+    if m:
+        return "renovation words"
+    price, sold = _num(row.get("sold_price")), str(row.get("sold_date") or "")
+    hist = (row.get("raw") or {}).get("property_history") or []
+    try:
+        sold_day = date.fromisoformat(sold[:10])
+    except ValueError:
+        return None
+    for ev in hist if isinstance(hist, list) and price else []:
+        if not isinstance(ev, dict) or "sold" not in str(ev.get("event_name") or "").lower():
+            continue
+        try:
+            d = date.fromisoformat(str(ev.get("date") or "")[:10])
+        except ValueError:
+            continue
+        p = _num(ev.get("price"))
+        if p and timedelta(days=30) <= sold_day - d <= timedelta(days=548) and p <= 0.80 * price:
+            return "prior sale within 18 months at 80% or less"
+    return None
+
+
+def pull_recent_flips(market_key: str, *, days: int = 180, limit: int = 200) -> dict[str, Any]:
+    """Sold listings in the market that read as flips -> the flip-active listing agents in state/flip_agents.json (name, email, phone,
+    office, count, last_seen). A registry for the operator's own buyer outreach; nothing here is ever enqueued."""
+    pol = policy()
+    market = pol["markets"].get(_market_key(market_key))
+    result: dict[str, Any] = {"flips": 0, "agents": 0}
+    if not market or provider_blocked():
+        return result
+    ok, why = _realtor_robots()
+    if not ok:
+        _stop_provider(f"robots: {why}")
+        return result
+    bpd = _sniper()
+    seen: dict[str, dict[str, Any]] = {}
+    flips = 0
+    for z in market["zips"]:
+        if flips >= limit or provider_blocked():
+            break
+        try:
+            rows = _fetch_sold(z, days, PER_ZIP_LIMIT)
+        except SoldPullIncomplete as exc:                       # the pages that did arrive still name flips; the failed page counts
+            rows = exc.rows
+            _provider_cut_short(exc)
+        except Exception as exc:                                # noqa: BLE001
+            _provider_failed(exc)
+            continue
+        else:
+            _provider_answered()
+        for row in rows:
+            if flips >= limit or str(row.get("state") or "").upper() != market["state"] or not flip_evidence(row):
+                continue
+            agent = bpd.agent_of({**row, "raw": bpd.strip_photos(row.get("raw") or {})})
+            if not (agent.get("name") or agent.get("email")):
+                continue
+            flips += 1
+            key = (agent.get("email") or f"{agent.get('name')}|{agent.get('office')}").lower()
+            e = seen.setdefault(key, {"name": agent.get("name") or "", "email": agent.get("email") or "", "phone": agent.get("phone") or "",
+                                      "office": agent.get("office") or "", "count": 0, "last_seen": "", "listings": []})
+            lid = str(row.get("property_id") or row.get("url") or "")
+            if lid and lid not in e["listings"]:
+                e["listings"].append(lid)
+                e["count"] += 1
+            e["last_seen"] = max(e["last_seen"], str(row.get("sold_date") or ""))
+    if seen:
+        def merge(doc: dict[str, Any]) -> None:
+            agents = doc.setdefault("agents", {})
+            for key, new in seen.items():
+                cur = agents.get(key) or {"name": new["name"], "email": new["email"], "phone": new["phone"], "office": new["office"],
+                                          "count": 0, "last_seen": "", "listings": []}
+                for lid in new["listings"]:
+                    if lid not in cur["listings"]:
+                        cur["listings"].append(lid)
+                        cur["count"] = int(cur.get("count") or 0) + 1
+                cur["listings"] = cur["listings"][-50:]
+                for f in ("name", "email", "phone", "office"):
+                    cur[f] = cur.get(f) or new[f]
+                cur["last_seen"] = max(str(cur.get("last_seen") or ""), new["last_seen"])
+                cur["market"] = market["key"]
+                agents[key] = cur
+            doc["updated"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with _state_lock():
+            doc = _read_private_json(flip_agents_path(), {}, set_aside=True)
+            merge(doc)
+            _write_private_json(flip_agents_path(), doc)
+    result.update(flips=flips, agents=len(seen))
+    return result
+
+
+def listing_audit(street: str, city: str, state: str, zip_code: str) -> dict[str, Any] | None:
+    """One provider search for the address, matched by normalized street and ZIP -> the sniper-style evidence {office, broker, raw,
+    listing}. None when it is not found, the provider refused, or robots.txt does not allow it."""
+    if provider_blocked():
+        return None
+    ok, why = _realtor_robots()
+    if not ok:
+        _stop_provider(f"robots: {why}")
+        return None
+    zip5 = re.sub(r"\D", "", str(zip_code or ""))[:5]
+    try:
+        rows = _fetch_address(f"{street}, {city}, {state} {zip5}".strip())
+    except Exception as exc:                                    # noqa: BLE001
+        _provider_failed(exc)
+        return None
+    _provider_answered()
+    na, bpd = _na(), _sniper()
+    key = na.normalize_street(street)
+    for row in rows:
+        if na.normalize_street(row.get("address")) != key or (zip5 and re.sub(r"\D", "", str(row.get("zip") or ""))[:5] != zip5):
+            continue
+        raw = bpd.strip_photos(row.get("raw") or {})
+        agent = bpd.agent_of({**row, "raw": raw})
+        return {"office": {"name": agent.get("office") or "", "email": agent.get("office_email") or ""}, "broker": {"name": agent.get("broker") or ""},
+                "raw": _prune_raw(raw, row.get("description")),
+                "listing": {"listing_id": str(row.get("property_id") or row.get("mls") or ""), "url": row.get("url"), "status": row.get("status"),
+                            "mls_status": row.get("mls_status"), "list_price": row.get("list_price"), "days_on_market": row.get("days_on_market"),
+                            "agent_name": agent.get("name") or "", "agent_email": agent.get("email") or "", "agent_phone": agent.get("phone") or ""}}
+    return None
+
+
+# =============================================================================================================================
+# rehab (condition words + the Midwest scopes of scripts/mi_auto_underwrite.py)
+# =============================================================================================================================
+_SCOPES = ("light", "medium", "heavy", "gut")
+
+
+def estimate_rehab(sqft: Any, text: str | None, *, units: int = 1) -> dict[str, Any]:
+    """Rehab dollars from the living area and the listing's condition words: engine.rehab.description_tier reads the words, the scope
+    is priced with scripts/mi_auto_underwrite.rehab_dollars (light 15 / medium 35 / heavy 60 / gut 85 $ per sq ft, at least $8,000).
+    Never under the medium scope: with no photos, text alone cannot prove a cosmetic-only house."""
+    from engine import rehab as rh
+    mi = _script("mi_auto_underwrite")
+    tier, why = rh.description_tier(text or "")
+    scope = {"LIGHT": "light", "MEDIUM": "medium", "HEAVY": "heavy"}.get(str(getattr(tier, "value", tier) or ""), "medium")
+    if _GUT_WORDS.search(text or ""):
+        scope = "gut"
+    if _SCOPES.index(scope) < _SCOPES.index("medium"):
+        scope = "medium"
+    area = _num(sqft)
+    assumed = not (area and area > 300)
+    if assumed:
+        area = float(DEFAULT_SQFT_PER_UNIT * max(1, int(units or 1)))
+    return {"rehab": int(mi.rehab_dollars(scope, float(area), {})), "scope": scope, "sqft_used": int(area), "sqft_assumed": assumed,
+            "basis": why or "no condition words (text alone: medium)", "helper": "mi_auto_underwrite.rehab_dollars + rehab.description_tier"}
+
+
+# =============================================================================================================================
+# after-repair value from sold comps (comps_arv is pure; SoldComps holds one refill's sold rows: one pull per ZIP, cached 3 days)
+# =============================================================================================================================
+# Why: Realtor.com's estimate on an ACTIVE listing is an as-is number (0.98-1.15x the ask on the 2026-12-02 probe, median 1.01), so with
+# ARV = that estimate the flip exit reached 0.70 of the ask on 9 of 255 pilot houses, all of them at an estimate of 1.40x the ask or more
+# (more likely a data error than a bargain). Renovated resales near the house are the after-repair price. Valued leave-one-out from the
+# other sales of their market, the probe's renovated resales came out 1.4% low at the median with a median error of 12.5% under the first
+# rules (the renovated median alone -0.6% / 11.5%, the 70th-percentile fallback -4.1% / 19.8%), where the every-sale median ran 9% low and
+# engine/listing_comps' top-30% median 10% high. Re-run offline on the same probe rows after the 2026-12-02 review's fixes (the
+# local-market ceiling, the MLS switch after the trim, package deeds near the house, the wording rules below, doubles and 2 flats typed
+# single family): 175 of the 195 renovated single-family resales valued, -2.3% at the median with a median error of 11.2% (renovated
+# median -2.3% / 10.8%, 70th percentile -2.3% / 16.0%; before the fixes 168 of 194, -1.7% / 12.5%, the 70th percentile -5.8% / 20.1%).
+# On the 9 the local-market ceiling held, the value without it ran 12.7% high at the median (median error 12.7%), with it 8.6% low (10.4%):
+# a conservative cap. The candidates: 28 of 267 viable, 84 read as retail, 50 left to the operator (2-4 units, no living area, too few
+# comps, comps at 2.5x the ask; before the fixes 29 / 82 / 52, 4 of the 29 viable only at that cap).
+#
+# A renovation or retail phrase (_RENOVATED, scripts/mi_auto_underwrite.STRONG_RETAIL) is finished work only when nothing around it reads
+# it as work still to do (_done):
+#   * the last three words before it (no sentence or clause break, a dash included, in between): work to do ("needs a full rehab", "ready
+#     for a total renovation", "calls for a full renovation"), a negation ("is not move-in ready", "hasn't been fully updated", "won't be
+#     move-in ready", "doesn't qualify as turnkey", "far from / nowhere near / anything but move-in ready", "almost turnkey") or a
+#     hypothetical ("could easily be move-in ready", "must be fully renovated", "has to be completely remodeled", "make it turnkey", never
+#     "must be the most ..."); "will be" right before it ("will be move-in ready"); "needs ... to be" earlier in its sentence;
+#   * what follows it: "needed / required / necessary" ("full rehab needed"), a condition ("move-in ready once the furnace is replaced"),
+#     a system ("recently updated roof and furnace": the systems were updated, not the house; also a system right before it, "the furnace
+#     was recently updated") and, after a rehab / renovation / remodel NOUN, "opportunity / project / potential / candidate / special";
+#   * a rehab / renovation / remodel noun counts only with a word in its sentence that says it was done ("completed", "new", a year,
+#     "move-in", "turnkey" ...): "Full rehab." alone or "with a full remodel you could double the value" is not finished work, while
+#     "full rehab completed", "after a full renovation in 2025" and "with a fully renovated kitchen" are.
+# Distress words count only OUTSIDE those phrases ("full rehab completed" is finished, "needs a full rehab" is not), and a listing that
+# negates any such phrase outright ("Not move-in ready, but the kitchen was fully renovated in 2010") is not a finished house.
+_W = r"[\w'’][^\s.,;:!?()\[\]–—]*"      # one word: it starts with a letter, digit or apostrophe and holds no sentence or clause break
+_NEGATION = (r"not(?!\s+(?:only|just|merely|simply)\b)|(?:is|was|are|were|has|have|had)n['’]?t|"
+             r"(?:wo|ca|do|does|did)n['’]?t\s+(?:be|been|qualify|count|look|seem|feel|come)|never|no longer|far from|nowhere near|"
+             r"anything but|almost|nearly")
+_NOT_DONE_BEFORE = re.compile(
+    r"(?i)\b(?:needs?|needing|in need of|requires?|ready for|perfect for|great for|ideal for|candidate for|awaiting|waiting for|bring your|"
+    r"could use|calls for|without|make it|" + _NEGATION + r"|"
+    r"(?:could|can|would|must|should|has to|have to)(?:\s+\w+ly)?\s+be(?!\s+(?:the\s+)?(?:most|best|more|better|one|among)\b))\b"
+    r"(?:\s+" + _W + r"){0,3}\s*$|"
+    r"\bwill\s+be\s*$|\b(?:needs?|needing|requires?)\b[^.!?;]{0,60}\bto\s+be\s*$")
+_NEGATED_BEFORE = re.compile(r"(?i)\b(?:" + _NEGATION + r")\b(?:\s+" + _W + r"){0,3}\s*$")
+_NOT_DONE_AFTER = re.compile(r"(?i)^\s*(?:is\s+|are\s+|was\s+)?(?:needed|required|necessary)\b|"
+                             r"^[^.,;:!?]{0,40}\bonce\b(?![\s-]+(?:again|more|in)\b)")
+_NOUN_NOT_DONE_AFTER = re.compile(r"(?i)^\s*(?:" + _W + r"\s+)?(?:opportunity|project|potential|candidate|special)\b")
+_COMPONENTS = (r"roofs?|furnaces?|hvac|a/c|ac|air conditioning|electrical|electric|panel|plumbing|windows?|water heaters?|siding|"
+               r"gutters?|porch|deck|driveway|fence|boiler|sewer")
+_COMPONENT_AFTER = re.compile(r"(?i)^\s+(?:" + _W + r"\s+){0,2}?(?:" + _COMPONENTS + r")\b")
+_COMPONENT_BEFORE = re.compile(r"(?i)\b(?:" + _COMPONENTS + r")\s+(?:(?:was|were|is|are|has been|have been|had been)\s+)?$")
+_NOUN_FORM = re.compile(r"(?i)\b(?:rehab|renovation|remodel)$")
+_DONE_CUE = re.compile(r"(?i)\b(?:completed?|done|finished|just|recent(?:ly)?|new(?:ly)?|updated|(?:19|20)\d\d|throughout|top to bottom|"
+                       r"move[- ]in|turn[- ]?key)\b")
+_SENTENCE_END = re.compile(r"[.!?;]")
+WORDING_WINDOW = 80                # characters of text before a phrase that the before-rules read
+# Distress words beyond scripts/mi_auto_underwrite.DISTRESS (as-is, TLC, fixer, rehab, gut, fire damage, estate sale ...): on the probe the
+# renovation hits that also said "investor" sold at a median $117 per sq ft against $175 for the rest. A bare "fire" is a fire pit.
+_MORE_DISTRESS = re.compile(r"(?i)\binvestors?\b|\bfire[- ]?damaged?\b|\bsmoke[- ]?damaged?\b|\b(?:after|from) (?:a|the) fire\b|"
+                            r"\bburn(?:ed|t)[- ](?:out|down)\b|\bfire (?:loss|sale|restoration)\b")
+# A sold lot or teardown is the land's price, not a house's.
+_LOT_SOLD = re.compile(r"(?i)\b(?:vacant lot|lot only|land only|buildable lot|empty lot|value (?:is )?in the land|land value|lot value|"
+                       r"tear[- ]?down)\b")
+
+
+def _zip5(value: Any) -> str:
+    return re.sub(r"\D", "", str(value or ""))[:5]
+
+
+def _day(value: Any) -> date | None:
+    try:
+        return date.fromisoformat(str(value or "")[:10])
+    except ValueError:
+        return None
+
+
+def _addr_key(street: Any, zip_code: Any) -> str:
+    """"123 EXAMPLE ST|45205" (core.text.normalize_street: "Street" and "St" alike), "" without a street."""
+    from core.text import normalize_street
+    s = normalize_street(str(street or ""))
+    return f"{s}|{_zip5(zip_code)}" if s else ""
+
+
+def _unit_class(units: Any) -> str | None:
+    """"1" for a single family, "2-4" for a 2-4 unit building, None for anything else (5+, a fraction, unknown)."""
+    n = _num(units)
+    if n is None or n != int(n):
+        return None
+    return "1" if n == 1 else "2-4" if 2 <= n <= 4 else None
+
+
+def _parcel_multi(parcel: Any) -> bool:
+    """Does the county's parcel record (engine.public_data_enricher: class_code / land_use) describe a building of 2+ units?"""
+    if not isinstance(parcel, dict):
+        return False
+    code = re.match(r"\s*(\d{3})(?:\.0+)?\s*$", str(parcel.get("class_code") or ""))
+    return bool(code and _PARCEL_MULTI_CODE.match(code.group(1))) or bool(_PARCEL_MULTI_TEXT.search(str(parcel.get("land_use") or "")))
+
+
+def _distress(text: str) -> bool:
+    return bool(_script("mi_auto_underwrite").DISTRESS.search(text) or _MORE_DISTRESS.search(text))
+
+
+def _distress_outside_phrases(text: str) -> bool:
+    """A distress word (mi_auto_underwrite.DISTRESS, _MORE_DISTRESS) outside the renovation / retail phrases themselves: DISTRESS holds a
+    bare "rehab" and "gut", which would otherwise void "full rehab completed" and "gut renovated". "Needs a full rehab" is left to _done."""
+    mi = _script("mi_auto_underwrite")
+    return _distress(mi.STRONG_RETAIL.sub(" ", _RENOVATED.sub(" ", text)))
+
+
+def _sentence_around(text: str, start: int, end: int) -> str:
+    """The rest of the sentence a phrase sits in (text[start:end] left out): from the last . ! ? or ; before it to the next one after it."""
+    lo = max((m.end() for m in _SENTENCE_END.finditer(text, 0, start)), default=0)
+    nxt = _SENTENCE_END.search(text, end)
+    return text[lo:start] + " " + text[end:nxt.start() if nxt else len(text)]
+
+
+def _done(text: str, m: re.Match[str]) -> bool:
+    """Does this match of a renovation / retail phrase read as work already done (the rules above the patterns)?"""
+    before, after = text[max(0, m.start() - WORDING_WINDOW):m.start()], text[m.end():m.end() + 60]
+    if (_NOT_DONE_BEFORE.search(before) or _NOT_DONE_AFTER.search(after) or _COMPONENT_AFTER.search(after)
+            or _COMPONENT_BEFORE.search(before)):
+        return False
+    if _NOUN_FORM.search(m.group(0)):
+        return not _NOUN_NOT_DONE_AFTER.search(after) and bool(_DONE_CUE.search(_sentence_around(text, m.start(), m.end())))
+    return True
+
+
+def finished_wording(text: Any) -> str | None:
+    """"renovation words" (fully / beautifully / recently renovated, remodeled, updated, a full rehab completed, flipped ...) or "retail
+    wording" (scripts/mi_auto_underwrite.STRONG_RETAIL: move-in ready, turnkey, gut renovated, brand new kitchen ...) when listing text
+    reads as FINISHED work, else None: no distress word outside those phrases (mi_auto_underwrite.DISTRESS plus investor and fire / smoke
+    damage), none of them negated outright, and at least one of them that reads as work already done (_done: not work still to do, not
+    negated, not hypothetical, not a system alone; a rehab noun only with a word in its sentence that says it was done). The one reading of
+    a listing's words for both a sold comp (renovated_evidence) and the house itself (subject_reads_retail)."""
+    t = str(text or "")
+    if not t or _distress_outside_phrases(t):
+        return None
+    mi = _script("mi_auto_underwrite")
+    found = [*_RENOVATED.finditer(t), *mi.STRONG_RETAIL.finditer(t)]
+    if any(_NEGATED_BEFORE.search(t[max(0, m.start() - WORDING_WINDOW):m.start()]) for m in found):
+        return None
+    if any(_done(t, m) for m in _RENOVATED.finditer(t)):
+        return "renovation words"
+    if any(_done(t, m) for m in mi.STRONG_RETAIL.finditer(t)):
+        return "retail wording"
+    return None
+
+
+def renovated_evidence(row: dict[str, Any]) -> str | None:
+    """Why a SOLD listing's price is an after-repair price, else None: finished_wording on its description, else (its description holds
+    no distress word and no renovation / retail phrase at all: a phrase that did not read as done is work still to do) a prior sale within
+    18 months at 80% or less of this one (flip_evidence's history branch, when the provider returned a history; a fixer resold at a
+    wholesale markup carries that history too). On the probe, renovation words also fired on houses sold still needing the work (about $70
+    per sq ft against $172 for the clean ones): the negation and distress rules are what leave those out."""
+    text = str(row.get("description") or "")
+    words = finished_wording(text)
+    if words:
+        return words
+    if text and (_distress(text) or _RENOVATED.search(text) or _script("mi_auto_underwrite").STRONG_RETAIL.search(text)):
+        return None
+    return flip_evidence({**row, "description": ""})
+
+
+def subject_reads_retail(text: Any) -> bool:
+    """Does a FOR-SALE listing read as an already-finished house (finished_wording: renovated / move-in-ready wording, not negated or
+    hypothetical, and no distress word)? A renovated house is a retail sale, not a wholesale deal: it is never priced or pulled for."""
+    return finished_wording(text) is not None
+
+
+def _slim_sold(row: dict[str, Any]) -> dict[str, Any]:
+    """A normalized homeharvest sold row -> the facts comps_arv reads (the ledger caches these): no description text, no advertiser, no
+    raw payload. The unit count (units_of: a "single family" whose words describe 2+ units is a 2-4 unit sale), the renovated evidence,
+    the lot and the new-construction flags (its flag, _NEW_BUILD or _NEW_BUILD_SOLD wording) are read from the listing here, once."""
+    desc = row.get("description") if isinstance(row.get("description"), str) else ""
+    raw = row.get("raw") if isinstance(row.get("raw"), dict) else {}
+    flags = raw.get("flags") if isinstance(raw.get("flags"), dict) else {}
+    return {"address": str(row.get("address") or "").strip(), "zip": _zip5(row.get("zip")), "state": str(row.get("state") or "").strip().upper(),
+            "lat": _num(row.get("lat")), "lon": _num(row.get("lon")), "property_type": str(row.get("property_type") or "").strip().lower(),
+            "units": units_of(row), "sqft": _num(row.get("sqft")), "year_built": _num(row.get("year_built")),
+            "sold_price": _num(row.get("sold_price")), "sold_date": str(row.get("sold_date") or "")[:10], "mls": bool(row.get("mls")),
+            "property_id": str(row.get("property_id") or ""), "evidence": renovated_evidence(row) or "", "lot": bool(_LOT_SOLD.search(desc)),
+            "new_build": bool(_NEW_BUILD.search(desc) or _NEW_BUILD_SOLD.search(desc) or flags.get("is_new_construction"))}
+
+
+def _slimmed(rows: Any) -> list[dict[str, Any]]:
+    """Sold rows in the _slim_sold shape (rows already in it, e.g. from the cache, are kept as they are)."""
+    return [r if "evidence" in r else _slim_sold(r) for r in (rows or []) if isinstance(r, dict)]
+
+
+def _package_keys(rows: list[dict[str, Any]]) -> set[tuple[float, str]]:
+    """(price, sold date) pairs recorded on 2+ different addresses: one bulk deed whose total is printed on every parcel it covered (on the
+    probe one deed's total sat on 52 Cincinnati public-record rows up to 3.5 miles apart). screen_comps hands in, before any other filter,
+    the rows near the house (within PACKAGE_MILES, or with no map point) and, separately, every public-record (non-MLS) row: a package
+    that is partly outside the size band or the comp radius still marks the rows inside it, while an MLS closing at one house's round
+    price on the same day as another's miles away marks nothing (engine.comps.package_deed_keys for these rows)."""
+    seen: dict[tuple[float, str], set[str]] = {}
+    for r in rows:
+        price, day = _num(r.get("sold_price")), _day(r.get("sold_date"))
+        if price and day:
+            key = _addr_key(r.get("address"), r.get("zip")) or f"pid:{r.get('property_id') or id(r)}"
+            seen.setdefault((float(price), day.isoformat()), set()).add(key)
+    return {k for k, addrs in seen.items() if len(addrs) >= 2}
+
+
+def _subject_problem(subject: dict[str, Any], *, need_ask: bool = True) -> str | None:
+    """Why no comps value can be had for this house at all (so no sold pull is made for it), else None."""
+    sqft = _num(subject.get("sqft"))
+    if not sqft:
+        return "no living area on record (a value per sq ft is never invented)"
+    if sqft < COMP_MIN_SQFT:
+        return f"a stated living area under {COMP_MIN_SQFT} sq ft is no house's"
+    if _unit_class(subject.get("units") if subject.get("units") is not None else 1) is None:
+        return "not a 1-4 unit house"
+    if _num(subject.get("lat")) is None or _num(subject.get("lon")) is None:
+        return "no map point for the house: comps can't be held to a radius"
+    ask = _num(subject.get("ask"))
+    if need_ask and (not ask or ask <= 0):
+        return f"no ask: the {ARV_ASK_CAP:g}x-ask cap can't be held"
+    return None
+
+
+def screen_comps(subject: dict[str, Any], sold_rows: list[dict[str, Any]], *, today: date) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """(the valid comps for `subject`, nearest first; the drop counts by reason). subject: {sqft, units, lat, lon, street, zip[, state,
+    year_built, property_id]}; sold_rows: normalized homeharvest sold rows or _slim_sold rows. A comp is a residential sale (HH_TYPES:
+    never a condo, townhome, lot or mobile home) of the subject's unit class (single family vs 2-4 units), in its state, never the
+    subject's own address or record, $40K-$2.5M and $25-$850 per sq ft (engine.comps.CompHygiene with this market's floor), a stated
+    living area of 400+ sq ft within 25% of the subject's, sold in the last SOLD_DAYS days (never a future date), not a row of a package
+    deed (_package_keys: over the sales within PACKAGE_MILES, and over the public-record sales anywhere), not a lot or teardown, not new
+    construction (its own words or flag; engine.comps.kind_mismatch for an older house by year; built in the last
+    engine.comps.NEW_BUILD_YEARS when the subject's year is unknown), at a known point within COMP_MAX_MILES, counted once. Pure: no
+    network, no files."""
+    from core.geo import haversine_miles
+    from engine.comps import NEW_BUILD_YEARS, CompHygiene, SubjectKind, kind_mismatch
+    rows = _slimmed(sold_rows)
+    drops: dict[str, int] = {}
+    if _subject_problem(subject, need_ask=False):
+        return [], drops
+    hygiene = CompHygiene(min_price=COMP_MIN_PRICE, max_price=COMP_MAX_PRICE, ppsf_min=COMP_PPSF_MIN, ppsf_max=COMP_PPSF_MAX)
+    sqft, lat, lon = float(_num(subject["sqft"]) or 0), float(_num(subject["lat"]) or 0), float(_num(subject["lon"]) or 0)
+    cls = _unit_class(subject.get("units") if subject.get("units") is not None else 1)
+    state = str(subject.get("state") or "").strip().upper()
+    own, own_pid = _addr_key(subject.get("street"), subject.get("zip")), str(subject.get("property_id") or "")
+    year = _num(subject.get("year_built"))
+    kind = SubjectKind(year_built=int(year) if year and year >= 1750 else None)
+    recent = today.year - NEW_BUILD_YEARS                # a comp built this year or later is new construction for a house of unknown age
+
+    def near(r: dict[str, Any]) -> bool:
+        clat, clon = _num(r.get("lat")), _num(r.get("lon"))
+        return clat is None or clon is None or haversine_miles(lat, lon, clat, clon) <= PACKAGE_MILES
+    # a bulk deed: its (price, date) on 2+ addresses near the house, or on 2+ public-record (non-MLS) rows anywhere (a deed's total is a
+    # public-record artifact; MLS closings miles apart at one round price on one day are two flips, not one deed)
+    packages = _package_keys([r for r in rows if near(r)]) | _package_keys([r for r in rows if not r.get("mls")])
+    lo, hi = sqft * (1 - COMP_SQFT_BAND), sqft * (1 + COMP_SQFT_BAND)
+    seen: set[tuple[str, str, float]] = set()
+    out: list[dict[str, Any]] = []
+
+    def drop(why: str) -> None:
+        drops[why] = drops.get(why, 0) + 1
+    for r in rows:
+        ptype = str(r.get("property_type") or "").lower()
+        if ptype not in HH_TYPES:
+            drop("type")
+            continue
+        if _unit_class(r.get("units")) != cls:
+            drop("unit_class")
+            continue
+        if state and str(r.get("state") or "").strip().upper() != state:
+            drop("state")
+            continue
+        key = _addr_key(r.get("address"), r.get("zip"))
+        if (own and key == own) or (own_pid and str(r.get("property_id") or "") == own_pid):
+            drop("subject")
+            continue
+        price, day, area = _num(r.get("sold_price")), _day(r.get("sold_date")), _num(r.get("sqft"))
+        if not price or not hygiene.price_ok(price):
+            drop("price")
+            continue
+        if day is None or day > today or (today - day).days > SOLD_DAYS:
+            drop("sold_date")
+            continue
+        if not area or area < COMP_MIN_SQFT:
+            drop("no_sqft")
+            continue
+        if not hygiene.ppsf_ok(price, area):
+            drop("ppsf")
+            continue
+        if not lo <= area <= hi:
+            drop("sqft_band")
+            continue
+        if (float(price), day.isoformat()) in packages:
+            drop("package_deed")
+            continue
+        if r.get("lot"):
+            drop("lot")
+            continue
+        built = _num(r.get("year_built"))
+        built_year = int(built) if built and built >= 1750 else None
+        if r.get("new_build") or kind_mismatch(kind, ptype, built_year, today=today) or (
+                kind.year_built is None and built_year is not None and built_year >= recent):
+            drop("new_construction")
+            continue
+        clat, clon = _num(r.get("lat")), _num(r.get("lon"))
+        if clat is None or clon is None:
+            drop("no_location")
+            continue
+        miles = haversine_miles(lat, lon, clat, clon)
+        if miles > COMP_MAX_MILES:
+            drop("radius")
+            continue
+        once = (key or f"pid:{r.get('property_id') or id(r)}", day.isoformat(), float(price))
+        if once in seen:
+            drop("duplicate")
+            continue
+        seen.add(once)
+        out.append({"address": str(r.get("address") or ""), "zip": _zip5(r.get("zip")), "sold_price": int(round(price)),
+                    "sold_date": day.isoformat(), "sqft": int(round(area)), "distance_mi": miles, "ppsf": price / area,
+                    "renovated": bool(r.get("evidence")), "mls": bool(r.get("mls"))})
+    out.sort(key=lambda c: (c["distance_mi"], c["sold_date"]))
+    return out, drops
+
+
+def _trim(comps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """engine/listing_comps' trimming of a comp set by $ per sq ft: the IQR fence (5+ comps), nothing under 0.4x the median, then the
+    0.6-1.6x band around the median (3+ comps; it catches the one outlier in four that an IQR can't see)."""
+    from engine.comps import iqr_filter, ppsf_outliers
+    if not comps:
+        return []
+    vals = [c["ppsf"] for c in comps]
+    lo, hi = iqr_filter(vals)
+    med = sorted(vals)[len(vals) // 2]
+    kept = [c for c in comps if lo <= c["ppsf"] <= hi and c["ppsf"] >= 0.4 * med]
+    band_lo, band_hi = ppsf_outliers([c["ppsf"] for c in kept])
+    return [c for c in kept if band_lo <= c["ppsf"] <= band_hi]
+
+
+def _local_ceiling(comps: list[dict[str, Any]], used: list[dict[str, Any]]) -> float | None:
+    """The highest price the house's own pocket supports when the value came from beyond half a mile: the highest of the MIN_SOLD_COMPS+
+    trimmed valid sales within COMP_NEAR_MILES, never under a comp the value itself used within that distance (the trim drops a pocket's
+    few renovated resales as outliers among its fixers). None when fewer than MIN_SOLD_COMPS sold that close: no local market to hold to."""
+    near = [c for c in comps if c["distance_mi"] <= COMP_NEAR_MILES]
+    local = _trim(near)
+    if len(local) < MIN_SOLD_COMPS:
+        return None
+    return float(max([c["sold_price"] for c in local] + [c["sold_price"] for c in used if c["distance_mi"] <= COMP_NEAR_MILES]))
+
+
+def _public_comp(c: dict[str, Any]) -> dict[str, Any]:
+    return {"address": c["address"], "zip": c["zip"], "sold_price": c["sold_price"], "sold_date": c["sold_date"], "sqft": c["sqft"],
+            "distance_mi": round(float(c["distance_mi"]), 2), "price_per_sqft": round(float(c["ppsf"]), 1), "renovated": c["renovated"],
+            "mls": c["mls"]}
+
+
+def comps_arv(subject: dict[str, Any], sold_rows: list[dict[str, Any]], *, today: date | None = None) -> dict[str, Any]:
+    """The after-repair value of one house from sold comps. Pure: no network, no files.
+    subject: {sqft, units, lat, lon, ask, street, zip[, state, year_built, property_id]}; sold_rows: normalized homeharvest sold rows (or
+    _slim_sold rows). -> {"arv": float | None, "method": RENOVATED_METHOD | SOLD_METHOD | None, "comps_used": [...] nearest first,
+    "radius": 0.5 | 1.0 | None, "notes": [...], "caps": [...], "drops": {reason: count}, "rate": $ per sq ft | None}.
+
+    The comps are screen_comps'. ARV_STEPS are tried in order and the first with enough comps after engine/listing_comps' $ per sq ft
+    trimming (_trim) answers: renovated resales (renovated_evidence; MIN_RENOVATED_COMPS) within half a mile, then a mile, at their MEDIAN
+    $ per sq ft; else every valid sale (the trimmed MLS closings alone when MIN_SOLD_COMPS of them remain, else every trimmed sale;
+    MIN_SOLD_COMPS) within half a mile, then a mile, at their SOLD_PERCENTILE. The rate times the living area (never more than
+    engine.comps.SQFT_SCALE_CAP x the comps' median area) is held to the highest comp price used; when the answer came from beyond half a
+    mile, to the local market too ("local_market": the highest price among the 5+ trimmed sales within half a mile, or a comp used there,
+    when that many sold there: renovated resales a mile off never value a pocket where nothing near sold that high); and to ARV_ASK_CAP x
+    the ask ("ask_multiple": a disagreement _underwrite leaves to the operator). Each cap that bites is listed in "caps"; the value is
+    floored to the $500. No living area, no map point, no ask or too few comps = no value (arv None): nothing is invented."""
+    from engine.comps import SQFT_SCALE_CAP, percentile
+    today = today or datetime.now(ET).date()
+    out: dict[str, Any] = {"arv": None, "method": None, "comps_used": [], "radius": None, "notes": [], "caps": [], "drops": {}, "rate": None}
+    notes, caps = out["notes"], out["caps"]
+    problem = _subject_problem(subject)
+    if problem:
+        notes.append(f"no comps value: {problem}")
+        return out
+    comps, out["drops"] = screen_comps(subject, sold_rows, today=today)
+    chosen: tuple[str, float, list[dict[str, Any]]] | None = None
+    misses: list[str] = []
+    for kind, radius in ARV_STEPS:
+        need = MIN_RENOVATED_COMPS if kind == "renovated" else MIN_SOLD_COMPS
+        pool = [c for c in comps if c["distance_mi"] <= radius and (kind == "sold" or c["renovated"])]
+        if kind == "sold":                                      # the MLS closings alone only when enough of them survive the trim
+            mls = _trim([c for c in pool if c["mls"]])
+            pool = mls if len(mls) >= need else _trim(pool)
+        else:
+            pool = _trim(pool)
+        if len(pool) >= need:
+            chosen = (kind, radius, pool)
+            break
+        misses.append(f"{len(pool)} {kind} comp{'' if len(pool) == 1 else 's'} within {radius:g} mi (need {need})")
+    if chosen is None:
+        notes.append("no comps value: " + "; ".join(misses))
+        return out
+    kind, radius, used = chosen
+    sqft, ask = float(_num(subject["sqft"]) or 0), float(_num(subject["ask"]) or 0)
+    rates = [c["ppsf"] for c in used]
+    rate = statistics.median(rates) if kind == "renovated" else percentile(rates, SOLD_PERCENTILE)
+    area = min(sqft, SQFT_SCALE_CAP * statistics.median(c["sqft"] for c in used))
+    if area < sqft:
+        caps.append("living_area")
+        notes.append(f"living area held to {SQFT_SCALE_CAP:g}x the comps' median ({area:,.0f} of {sqft:,.0f} sq ft)")
+    arv = rate * area
+    top = float(max(c["sold_price"] for c in used))
+    if arv > top:
+        arv = top
+        caps.append("highest_comp_price")
+    local_top = _local_ceiling(comps, used) if radius > COMP_NEAR_MILES else None
+    if local_top is not None and arv > local_top:
+        arv = local_top
+        caps.append("local_market")
+    if arv > ARV_ASK_CAP * ask:
+        arv = ARV_ASK_CAP * ask
+        caps.append("ask_multiple")
+    arv = float(math.floor(arv / 500) * 500)
+    method = RENOVATED_METHOD if kind == "renovated" else SOLD_METHOD
+    label = "renovated resales, median" if kind == "renovated" else f"sales, {round(SOLD_PERCENTILE * 100)}th percentile"
+    notes.append(f"{len(used)} {label} within {radius:g} mi: ${rate:,.0f} per sq ft x {area:,.0f} sq ft"
+                 + (", held to the highest comp price" if "highest_comp_price" in caps else "")
+                 + (f", held to the highest of the sales within {COMP_NEAR_MILES:g} mi" if "local_market" in caps else "")
+                 + (f", held to {ARV_ASK_CAP:g}x the ask" if "ask_multiple" in caps else "") + f" = ${arv:,.0f}")
+    out.update(arv=arv, method=method, radius=radius, rate=round(rate, 2),
+               comps_used=[_public_comp(c) for c in sorted(used, key=lambda c: (c["distance_mi"], c["sold_date"]))])
+    return out
+
+
+class SoldComps:
+    """The sold rows one refill values its candidates with. A ZIP is pulled at most ONCE per run (_fetch_sold: SOLD_DAYS, SOLD_PULL_LIMIT)
+    and kept in the ledger's cache (state/lead_sourcing_cache.db, key SOLD_CACHE_KEY + ZIP, _slim_sold rows) for SOLD_CACHE_DAYS, so every
+    candidate in that ZIP, this run and the next runs inside the window, is valued from that one pull. Before a pull: the refill's deadline,
+    provider_blocked(), the per-run caps and robots.txt (_realtor_robots). A failed pull goes through _provider_failed() exactly as
+    pull_listings' does: a ProviderBlocked stops the process and the pause is remembered, a 429 stops the process, and PROVIDER_FAIL_STOP
+    failures in a row stop it too. Failures are counted by kind (`failed`, exception names only) and cut-short pulls in `incomplete`, so the
+    refill's counts tell a broken provider from a thin market. A `dry` run reads the cache but never writes it (the ledger is this module's
+    own file); an empty or incomplete answer is used for this run only.
+
+    value(): a house's pool is its own ZIP's rows plus those of its market's other ZIPs already on hand (this run or the cache: no request);
+    only when that leaves no comps value AND the house's own ZIP was read (pulled, even empty, or cached: a failed or skipped pull says
+    nothing about the ZIP) are neighbouring ZIPs of the market pulled, nearest first: a ZIP where this run saw a listing within
+    NEIGHBOR_MILES of the house (note_points), at most NEIGHBOR_ZIPS_PER_HOUSE for one house and NEIGHBOR_PULLS_PER_RUN in all. comps_arv's
+    radius keeps only the sales within a mile."""
+
+    def __init__(self, now: datetime, *, dry: bool = False, deadline: float | None = None,
+                 markets: dict[str, dict[str, Any]] | None = None) -> None:
+        self.now, self.dry, self.deadline, self.markets = _aware(now), dry, deadline, markets or {}
+        self.pulls = 0                                  # provider requests for sold rows this run (a failed one counts: it was asked)
+        self.neighbor_pulls = 0                         # of those, a neighbouring ZIP pulled for a house its own ZIP left without a value
+        self.cache_hits = 0                             # ZIPs served from the ledger's cache
+        self.skipped: dict[str, int] = {}               # pulls not made, by reason (deadline, provider, robots, cap, neighbor_cap)
+        self.failed: dict[str, int] = {}                # pulls that returned nothing, by exception name (_exc_kind: never a message)
+        self.incomplete = 0                             # pulls cut short after some pages (used this run, never cached)
+        self.incomplete_kinds: dict[str, int] = {}      # ... by the failed page's exception name
+        self._rows: dict[str, list[dict[str, Any]]] = {}
+        self._looked: set[str] = set()                  # ZIPs whose cache row was read this run
+        self._asked: set[str] = set()                   # ZIPs pulled this run (once each, whatever the answer)
+        self._points: dict[str, list[tuple[float, float]]] = {}     # where this run's listings sit, by ZIP
+
+    def note_points(self, cands: list[dict[str, Any]]) -> None:
+        """Remember where this run's listings sit, by ZIP: the only way a neighbouring ZIP is known to be near a house."""
+        for c in cands or []:
+            lat, lon, z = _num(c.get("lat")), _num(c.get("lon")), _zip5(c.get("zip"))
+            if lat is not None and lon is not None and len(z) == 5:
+                self._points.setdefault(z, []).append((lat, lon))
+
+    def _skip(self, neighbor: bool) -> str | None:
+        if self.deadline is not None and time.monotonic() > self.deadline:
+            return "deadline"
+        if provider_blocked():
+            return "provider"
+        if self.pulls >= SOLD_PULLS_PER_RUN:
+            return "cap"
+        if neighbor and self.neighbor_pulls >= NEIGHBOR_PULLS_PER_RUN:
+            return "neighbor_cap"
+        return None
+
+    def rows(self, zip_code: Any, *, fetch: bool = True, neighbor: bool = False) -> list[dict[str, Any]]:
+        """A ZIP's sold rows: this run's, else the cache's, else (`fetch`) its one pull this run; [] when they can't be had."""
+        z = _zip5(zip_code)
+        if len(z) != 5:
+            return []
+        if z in self._rows:
+            return self._rows[z]
+        if z not in self._looked:
+            self._looked.add(z)
+            hit = _cached(SOLD_CACHE_KEY + z, self.now, max_age_days=SOLD_CACHE_DAYS)
+            rows = _slimmed(hit) if isinstance(hit, list) else []
+            if rows:
+                self._rows[z] = rows
+                self.cache_hits += 1
+                return rows
+        if not fetch or z in self._asked:
+            return []
+        why = self._skip(neighbor)
+        if why is None:
+            ok, robots_why = _realtor_robots()
+            if not ok:
+                _stop_provider(f"robots: {robots_why}")
+                why = "robots"
+        if why:
+            self.skipped[why] = self.skipped.get(why, 0) + 1
+            return []
+        self._asked.add(z)
+        self.pulls += 1
+        self.neighbor_pulls += int(neighbor)
+        complete = True
+        try:
+            raw = _fetch_sold(z, SOLD_DAYS, SOLD_PULL_LIMIT)
+        except SoldPullIncomplete as exc:                       # the pages that arrived value houses this run; the failed page counts
+            raw, complete = exc.rows, False
+            kind = _exc_kind(exc)
+            self.incomplete += 1
+            self.incomplete_kinds[kind] = self.incomplete_kinds.get(kind, 0) + 1
+            _provider_cut_short(exc)
+        except Exception as exc:                                # noqa: BLE001 - this ZIP's houses wait for the next run; a refusal, a 429
+            kind = _exc_kind(exc)                               # or a failing streak stops every later request (_provider_failed)
+            self.failed[kind] = self.failed.get(kind, 0) + 1
+            _provider_failed(exc)
+            return []
+        else:
+            _provider_answered()
+        rows = _slimmed(raw)
+        self._rows[z] = rows
+        if rows and complete and not self.dry:
+            with contextlib.suppress(sqlite3.Error, OSError):
+                _store(SOLD_CACHE_KEY + z, rows, self.now)
+        return rows
+
+    def _neighbors(self, subject: dict[str, Any], zips: list[str]) -> list[str]:
+        """The market's other ZIPs not on hand and not asked yet, where this run saw a listing within NEIGHBOR_MILES of the house, nearest first."""
+        from core.geo import haversine_miles
+        lat, lon = float(_num(subject.get("lat")) or 0), float(_num(subject.get("lon")) or 0)
+        ranked: list[tuple[float, str]] = []
+        for z in zips:
+            pts = self._points.get(z) or []
+            if z in self._rows or z in self._asked or not pts:
+                continue
+            near = min(haversine_miles(lat, lon, a, b) for a, b in pts)
+            if near <= NEIGHBOR_MILES:
+                ranked.append((near, z))
+        return [z for _near, z in sorted(ranked)]
+
+    def value(self, subject: dict[str, Any], market: Any, *, today: date) -> dict[str, Any]:
+        """comps_arv for one house over its own ZIP's rows and the market's ZIPs on hand; neighbours pulled only when that leaves no value
+        and the house's own ZIP was read (a failed or skipped own pull is no sign of a thin ZIP: no more requests for it)."""
+        own = _zip5(subject.get("zip"))
+        spec = self.markets.get(str(market or "")) or {}
+        others = [z for z in dict.fromkeys(_zip5(x) for x in spec.get("zips") or []) if len(z) == 5 and z != own]
+        pool = list(self.rows(own))
+        for z in others:
+            pool += self.rows(z, fetch=False)
+        res = comps_arv(subject, pool, today=today)
+        if res["arv"] is not None or _subject_problem(subject) or own not in self._rows:
+            return res
+        for z in self._neighbors(subject, others)[:NEIGHBOR_ZIPS_PER_HOUSE]:
+            got = self.rows(z, neighbor=True)
+            if not got:
+                continue
+            pool += got
+            res = comps_arv(subject, pool, today=today)
+            if res["arv"] is not None:
+                res["notes"].append(f"a neighbouring ZIP of the market ({z}) was pulled: the house's own ZIP held too few comps")
+                break
+        return res
+
+
+# =============================================================================================================================
+# queue items
+# =============================================================================================================================
+def opener_boost(c: dict[str, Any]) -> int:
+    """The sender ranks by `boost` first; this mirrors the sniper's scale: a price cut 40 (its DROP10), a stale listing 30 (its STALE),
+    +5 at 90+ days, +10 for distress words in the listing, +5 for 2-4 units."""
+    base = 40 if c.get("price_cut") else 30
+    if int(_num(c.get("dom")) or 0) >= 90:
+        base += 5
+    if c.get("distress"):
+        base += 10
+    if int(_num(c.get("units")) or 1) >= 2:
+        base += 5
+    return base
+
+
+def _timezone_for(state: str, city: str) -> str:
+    na = _na()
+    if state in na.CENTRAL or (state == "IN" and city.strip().lower() in na.IN_CENTRAL_CITIES):
+        return "America/Chicago"
+    return "America/New_York"
+
+
+def build_deal_item(c: dict[str, Any], *, source: str, id_prefix: str, now: datetime, public_data: dict[str, Any] | None = None,
+                    underwriting: dict[str, Any] | None = None) -> dict[str, Any]:
+    """A Track-2 queue item in the sender's schema: a never-reused id "<prefix>-<YYYYMMDD>-<ST>-<ZIP>-<slug>", lower-case `to`, a
+    non-empty street that is also the subject, the Touch-1 body, state / city / zip / county_fips, a numeric ask, and the gate's
+    evidence (audit.office / broker / raw) ONLY from the listing record itself; no brokerage or REO verdict is ever written here,
+    the sender computes those. `email_verdict` is the verifier's verdict as given (so "SAFE_TO_EMAIL" only when the address was
+    verified so, and any other verdict makes the sender hold the item). `public_data` and `underwriting` ride along as keys the
+    sender never reads."""
+    na, hc = _na(), _hc()
+    state = str(c.get("state") or "").strip().upper()
+    zip5 = re.sub(r"\D", "", str(c.get("zip") or ""))[:5]
+    raw_street = str(c.get("street") or "").strip()
+    street = hc.street(raw_street) or raw_street
+    if not street or not re.search(r"[A-Za-z]", street):
+        raise ValueError("a deal item needs a street")
+    city = str(c.get("city") or "").strip()
+    when = _aware(now).astimezone(ET)
+    slug = re.sub(r"[^a-z0-9]+", "-", street.lower()).strip("-")[:28]
+    item: dict[str, Any] = {
+        "id": f"{id_prefix}-{when:%Y%m%d}-{state}-{zip5}-{slug}", "tier": "F", "state": state, "city": city, "zip": zip5,
+        "street": street, "address": f"{street}, {city}, {state} {zip5}".strip(),
+        "to": str(c.get("agent_email") or c.get("to") or "").strip().lower(), "agent_name": str(c.get("agent_name") or "").strip(),
+        "subject": street, "body": touch1_listing_body({**c, "street": street, "state": state, "city": city, "zip": zip5}),
+        "status": "queued", "kind": "cold_opener", "source": source, "market": str(c.get("market_label") or c.get("market") or city),
+        "timezone": _timezone_for(state, city), "boost": opener_boost(c), "added": na.utc_iso(_aware(now)),
+    }
+    if c.get("county_fips"):
+        item["county_fips"] = str(c["county_fips"])
+    if c.get("county"):
+        item["county"] = str(c["county"])
+    ask = _num(c.get("ask"))
+    if ask:
+        item["ask"] = int(ask) if float(ask).is_integer() else ask
+    if c.get("email_verdict"):                                  # the verifier's own verdict, never one made up here: SAFE_TO_EMAIL only when
+        item["email_verdict"] = str(c["email_verdict"])         # it verified so, and any other verdict makes the sender hold the item
+    if c.get("agent_phone"):
+        item["phone"] = str(c["agent_phone"])
+    if c.get("property_class"):
+        item["property_class"] = str(c["property_class"])
+    audit: dict[str, Any] = {}
+    office = c.get("office")
+    if isinstance(office, dict) and (office.get("name") or office.get("email")):
+        audit["office"] = {"name": str(office.get("name") or ""), "email": str(office.get("email") or "").lower()}
+    broker = c.get("broker")
+    if isinstance(broker, dict) and broker.get("name"):
+        audit["broker"] = {"name": str(broker["name"])}
+    raw = c.get("raw")
+    if isinstance(raw, dict) and any(raw.get(k) for k in ("details", "tags", "flags")) or (isinstance(raw, dict) and (raw.get("description") or {}).get("text")):
+        audit["raw"] = {"details": raw.get("details") or [], "tags": raw.get("tags") or [], "flags": raw.get("flags") or {},
+                        "description": {"text": (raw.get("description") or {}).get("text")}}
+    if audit:
+        item["audit"] = audit
+    for k in ("listing_id", "url"):
+        if c.get(k):
+            item[k] = c[k]
+    if underwriting:
+        item["underwriting"] = underwriting
+        bm = _num(underwriting.get("buyer_max"))
+        if bm and bm > 0:
+            item["cash_buyer_max"] = bm
+        arv, rehab = _num(underwriting.get("arv")), _num(underwriting.get("rehab"))
+        if arv and rehab is not None:
+            item["check70"] = round(0.70 * arv - rehab, 2)
+    if public_data:
+        item["public_data"] = public_data
+    return na.finish_item(item)
+
+
+def build_partner_item(b: dict[str, Any], *, source: str, now: datetime) -> dict[str, Any]:
+    """A Track-1 partner item: id "P-<slug of the e-mail>", the buy-box subject and body, kind cash_buyer, track partner, a NUMERIC
+    priority (the sender's float() would drop the whole partner track on a string)."""
+    na = _na()
+    to = str(b.get("to") or b.get("email") or "").strip().lower()
+    if "@" not in to:
+        raise ValueError("a partner item needs an e-mail address")
+    state = str(b.get("state") or "").strip().upper()
+    market = str(b.get("market") or "").strip()
+    priority = _num(b.get("priority"))
+    item: dict[str, Any] = {
+        "id": f"P-{na._slug(to)}", "to": to, "subject": f"Your buy box in {market}?" if market else "Your buy box?",
+        "body": touch1_partner_body(b), "state": state, "market": market, "company": str(b.get("company") or "").strip(),
+        "contact_name": str(b.get("contact_name") or "").strip(), "kind": "cash_buyer", "track": "partner",
+        "priority": int(priority) if priority is not None and float(priority).is_integer() else (priority if priority is not None else 100),
+        "status": "queued", "source": source, "added": _aware(now).astimezone(ET).strftime("%Y-%m-%d"),
+    }
+    if b.get("email_verdict"):
+        item["email_verdict"] = str(b["email_verdict"])
+    for k in ("phone", "timezone", "property_class"):
+        if b.get(k):
+            item[k] = str(b[k])
+    return item
+
+
+# =============================================================================================================================
+# the sender's own per-item gate, shaped like its loader
+# =============================================================================================================================
+def _hold_lists() -> dict[str, list[str]]:
+    na = _na()
+    q = na.read_json(na.QUEUE_PATH, {}) or {}
+    q = q if isinstance(q, dict) else {}
+    p = na.partner_file()
+    return {"deal_hold": list(q.get("hold") or []), "deal_skip": list(q.get("skip") or []),
+            "partner_hold": list(p.get("hold") or []), "partner_skip": list(p.get("skip") or [])}
+
+
+def _is_partner(track: str) -> bool:
+    return str(track or "").strip().lower() in ("partner", "partners")
+
+
+def _shape(item: dict[str, Any], partner: bool, lists: dict[str, list[str]]) -> tuple[dict[str, Any], bool]:
+    """(the item as the loader would hand it to refusal(), whether the loader's skip list drops it)."""
+    na = _na()
+    if partner:
+        it = dict(item)
+        to = str(it.get("to") or "").strip().lower()
+        it["to"] = to
+        it["id"] = str(it.get("id") or f"P-{na._slug(to)}")
+        it["track"] = "partner"
+        it["street"] = str(it.get("name") or it.get("company") or to)
+        it.setdefault("agent_name", it.get("contact_name"))
+        it["street_key"] = f"partner-{na._slug(it['id'])}"
+        it["state"] = str(it.get("state") or "").upper()
+        it["clears_70_rule"], it["fee_at_ask"] = False, None
+        it["held"] = na._matches(it, lists["partner_hold"] + lists["deal_hold"])
+        return it, na._matches(it, lists["partner_skip"])
+    it = na.finish_item(dict(item))
+    it["to"] = str(it.get("to") or "").strip().lower()
+    it["held"] = na._matches(it, lists["deal_hold"])
+    return it, na._matches(it, lists["deal_skip"])
+
+
+def _context(live: bool) -> Any:
+    """The sender's Context: offline (no Gmail, no DNS), or with every mailbox's Sent index and live DNS. Sent unreadable = SentUnreadable."""
+    na = _na()
+    st = na.load_state()
+    if not live:
+        return na.Context.build(st, na.SentIndex(), check_dns=False)
+    try:
+        sent = na.merge_sent([na.sent_index_for(a, na.now_et()) for a in na.load_accounts()])
+    except Exception as exc:                                    # noqa: BLE001 - without Sent nobody can tell what was already written
+        raise SentUnreadable(type(exc).__name__) from exc
+    return na.Context.build(st, sent, check_dns=True)
+
+
+def _check(items: list[dict[str, Any]], partner: bool, ctx: Any, when: datetime, lists: dict[str, list[str]]) -> list[tuple[dict[str, Any], tuple[str, str] | None]]:
+    na = _na()
+    out: list[tuple[dict[str, Any], tuple[str, str] | None]] = []
+    for raw in items:
+        it, skipped = _shape(raw, partner, lists)
+        out.append((it, ("permanent", "on the queue's skip list (the loader drops it)") if skipped else na.refusal(it, ctx, when)))
+    return out
+
+
+def check_items(items: list[dict[str, Any]], *, track: str, live: bool = False) -> list[tuple[dict[str, Any], tuple[str, str] | None]]:
+    """[(item shaped like the sender's loader, refusal)] for each item: na.refusal(item, ctx, na.now_et()), with an offline context
+    (live False) or every mailbox's Gmail Sent and live DNS (live True; Sent unreadable raises SentUnreadable). None = it passes
+    every per-item rule; ("hold", reason) = later; ("permanent", reason) = never."""
+    na = _na()
+    return _check(list(items), _is_partner(track), _context(live), na.now_et(), _hold_lists())
+
+
+def eligible_refusal(why: tuple[str, str] | None) -> bool:
+    """Eligible = no refusal, or a hold whose only reason is the time of day or a DNS retry."""
+    return why is None or (why[0] == "hold" and bool(_SOFT_HOLD.search(str(why[1]))))
+
+
+def gated_refusal(item: dict[str, Any], ctx: Any, now: datetime) -> tuple[str, str] | None:
+    """na.refusal(), plus the pre-send gate when refusal() stopped at the time-of-day hold. refusal() returns that hold BEFORE its gate
+    (role inbox, MX, current brokerage, REO) runs, so before the morning window opens (the refill hook runs evenings, nights and Sundays)
+    the hold alone says nothing about the gate. Here the gate runs the way refusal() runs it (the same call, its own 30-second time box):
+    a failing gate's refusal wins; a passing gate leaves the time-of-day hold, which is eligible ("later today"). The research-pack
+    importer (scripts/import_research_pack.gate_after_time_hold) does the same."""
+    na = _na()
+    why = na.refusal(item, ctx, now)
+    if why is None or why[0] != "hold" or not _TIME_HOLD.search(str(why[1])):
+        return why
+    from engine import presend_gate as pg
+    gate = (pg.partner_gate(item, live=ctx.check_dns) if item.get("track") == "partner"
+            else pg.deal_gate(item, live=ctx.check_dns, require_verified=na.GATE_REQUIRE_VERIFIED))
+    return why if gate.ok else (("hold" if gate.hold else "permanent"), gate.text())
+
+
+# A permanent refusal about the ADDRESS (every listing of that agent would meet it) rather than about one listing (its state, its copy,
+# its REO or brokerage evidence): na.refusal()'s own wording, cold_guard.risky_address's and the pre-send gate's kinds.
+_ADDRESS_REFUSAL = re.compile(r"do-not-contact|already bounced|already written to|retired brokerage domain|relay / strict-filter|"
+                              r"role or machine address|\[(?:role_inbox|dead_mx|stale_brokerage)\]")
+# A stale-brokerage verdict whose live site check never READ the agent's site (engine.presend_gate.verify_site's wording for a fetch
+# error or an empty page): a network blip or a slow site, not a verdict about the address. Retried on the next run, never quarantined.
+_SITE_UNREAD = re.compile(r"\[stale_brokerage\].*\bsite (?:unreadable|empty / unreadable)\b")
+
+
+def site_unverified(reason: str) -> bool:
+    """Is this refusal a stale-brokerage verdict reached only because the agent's own site could not be read?"""
+    return bool(_SITE_UNREAD.search(str(reason or "")))
+
+
+def refusal_scope(reason: str) -> str:
+    """"address" when a permanent refusal concerns the recipient (the refill then skips that address for good), else "listing". A
+    brokerage check whose site could not be read is "listing" at most (site_unverified: the refill retries it instead)."""
+    if site_unverified(reason):
+        return "listing"
+    return "address" if _ADDRESS_REFUSAL.search(str(reason or "")) else "listing"
+
+
+# =============================================================================================================================
+# writing the queues and this module's own lists
+# =============================================================================================================================
+_REQUIRED_DEAL = ("id", "to", "street", "subject", "body", "state")
+
+
+def _company_key(name: Any) -> str:
+    return re.sub(r"[^a-z0-9]+", "", str(name or "").lower())
+
+
+def append_items(items: list[dict[str, Any]], *, queue: str, hold: bool = False) -> dict[str, Any]:
+    """Append to the live queue under the sender's own queue lock, re-reading the file inside it and writing it atomically.
+    Deals (the sniper's stage_into_queue pattern): never twice by id, recipient or normalized street, never a bare list, every other
+    top-level key kept. Partners (queue_ops.op_append semantics): object form (a bare list becomes one), never twice by id, recipient or
+    company. A file of any other shape (or whose "items" is not a list) raises QueueShapeError and nothing is written.
+    `hold` adds the new ids to that file's hold list. -> {"added", "skipped_dupes", "added_ids", "skipped_ids"}."""
+    na = _na()
+    partner = _is_partner(queue)
+    if not partner and str(queue).strip().lower() not in ("deal", "deals"):
+        raise ValueError("queue must be 'deals' or 'partners'")
+    need = ("id", "to") if partner else _REQUIRED_DEAL
+    bad = [i for i in items if not isinstance(i, dict) or any(not str(i.get(k) or "").strip() for k in need)]
+    if bad:
+        raise ValueError(f"{len(bad)} item(s) lack one of: {', '.join(need)}")
+    if any(str(i["id"]).upper().startswith("T2-") for i in items):
+        raise ValueError("T2- ids are the sender's own Touch-2 records")
+    added: list[dict[str, Any]] = []
+    skipped: list[str] = []
+    with na.file_lock("queue"):
+        if partner:
+            path = na.PARTNER_QUEUE_PATH
+            raw_doc = na.read_json(path, {})                    # the file as it is: partner_file() would turn a damaged "items" into []
+            raw_doc = {} if raw_doc is None else raw_doc
+            if isinstance(raw_doc, list):
+                doc = {"items": raw_doc, "skip": [], "hold": []}    # the bare-list form the sender also reads (na.partner_file)
+            elif isinstance(raw_doc, dict):
+                if raw_doc.get("items") is not None and not isinstance(raw_doc.get("items"), list):
+                    raise QueueShapeError("the partner queue's items are not a list: nothing written")
+                doc = {**raw_doc, "items": raw_doc.get("items") or []}
+            else:
+                raise QueueShapeError("the partner queue file is neither a list nor an object: nothing written")
+        else:
+            path = na.QUEUE_PATH
+            doc = na.read_json(path, {})
+            doc = {} if doc is None else doc
+            if not isinstance(doc, dict):
+                raise QueueShapeError("the deal queue file is not an object: nothing written")
+        current = doc.get("items") or []
+        if not isinstance(current, list):
+            raise QueueShapeError("the queue's items are not a list: nothing written")
+        have_ids = {str(i.get("id")) for i in current if isinstance(i, dict)}
+        have_to = {str(i.get("to") or "").strip().lower() for i in current if isinstance(i, dict)} - {""}
+        have_st = set() if partner else {na.normalize_street(i.get("street")) for i in current if isinstance(i, dict)} - {""}
+        have_co = {_company_key(i.get("company")) for i in current if isinstance(i, dict)} - {""} if partner else set()
+        for raw in items:
+            it = dict(raw)
+            it["to"] = str(it["to"]).strip().lower()
+            ident = str(it["id"])
+            st_key = "" if partner else na.normalize_street(it.get("street"))
+            co = _company_key(it.get("company")) if partner else ""
+            if ident in have_ids or it["to"] in have_to or (st_key and st_key in have_st) or (co and co in have_co):
+                skipped.append(ident)
+                continue
+            if not partner:
+                it = na.finish_item(it)
+                it.pop("held", None)
+            added.append(it)
+            have_ids.add(ident)
+            have_to.add(it["to"])
+            if st_key:
+                have_st.add(st_key)
+            if co:
+                have_co.add(co)
+        if added:
+            doc["items"] = list(current) + added
+            if hold:
+                doc["hold"] = list(dict.fromkeys(list(doc.get("hold") or []) + [str(i["id"]) for i in added]))
+            na.atomic_write_json(path, doc)
+    return {"added": len(added), "skipped_dupes": len(skipped), "added_ids": [str(i["id"]) for i in added], "skipped_ids": skipped}
+
+
+def _stop_lists() -> tuple[set[str], set[str]]:
+    """(e-mail / @domain stop entries, stopped phones as ten digits) from the sender's state and the hand-kept stop list."""
+    na = _na()
+    st = na.load_state()
+    emails = {str(e).strip().lower() for e in st.get("do_not_contact") or []} | na.load_dnc()
+    phones = {p for p in (na.gv.norm_phone(x) for x in (st.get("do_not_contact_phones") or [])) if p}
+    return emails, phones
+
+
+def sms_queue_add(rows: list[dict[str, Any]]) -> dict[str, int]:
+    """Add rows to state/sms_copy_paste_queue.json {"rows": [...]} for the operator to text by hand: never twice for one phone and
+    street, never a phone on the stop list (do_not_contact_phones) and never a row whose e-mail is on it. Atomic, mode 600."""
+    na = _na()
+    emails, phones = _stop_lists()
+    counts = {"added": 0, "skipped_stop": 0, "skipped_dupes": 0, "skipped_invalid": 0}
+    with _state_lock():
+        doc = _read_private_json(sms_queue_path(), {"rows": []}, set_aside=True)
+        existing = doc.setdefault("rows", [])
+        keys = {(str(r.get("phone10") or ""), na.normalize_street(r.get("street"))) for r in existing if isinstance(r, dict)}
+        changed = False
+        for raw in rows:
+            if not isinstance(raw, dict):
+                counts["skipped_invalid"] += 1
+                continue
+            p10 = na.gv.norm_phone(raw.get("phone"))
+            if not p10:
+                counts["skipped_invalid"] += 1
+                continue
+            email = str(raw.get("email") or "").strip().lower()
+            if p10 in phones or (email and na.dnc_hit(email, emails)):
+                counts["skipped_stop"] += 1
+                continue
+            key = (p10, na.normalize_street(raw.get("street")))
+            if key in keys:
+                counts["skipped_dupes"] += 1
+                continue
+            keys.add(key)
+            existing.append({**raw, "phone10": p10, "added": raw.get("added") or na.utc_iso()})
+            counts["added"] += 1
+            changed = True
+        if changed:
+            _write_private_json(sms_queue_path(), doc)
+    return counts
+
+
+def quarantine_add(rows: list[dict[str, Any]]) -> dict[str, int]:
+    """Add rows to state/quarantine.json {"rows": [...]} with their reasons (an invalid address, a permanent refusal): checked once,
+    never again by the refill. One row per recipient and street. Atomic, mode 600."""
+    na = _na()
+    counts = {"added": 0, "skipped_dupes": 0}
+    with _state_lock():
+        doc = _read_private_json(quarantine_path(), {"rows": []}, set_aside=True)
+        existing = doc.setdefault("rows", [])
+        keys = {(str(r.get("to") or "").lower(), na.normalize_street(r.get("street"))) for r in existing if isinstance(r, dict)}
+        changed = False
+        for raw in rows:
+            if not isinstance(raw, dict):
+                continue
+            key = (str(raw.get("to") or "").strip().lower(), na.normalize_street(raw.get("street")))
+            if key in keys or key == ("", ""):
+                counts["skipped_dupes"] += 1
+                continue
+            keys.add(key)
+            existing.append({**raw, "to": key[0], "reason": str(raw.get("reason") or "unspecified")[:200], "at": raw.get("at") or na.utc_iso()})
+            counts["added"] += 1
+            changed = True
+        if changed:
+            _write_private_json(quarantine_path(), doc)
+    return counts
+
+
+# =============================================================================================================================
+# pacing
+# =============================================================================================================================
+def _week(st: dict[str, Any], account_id: str, now: datetime) -> tuple[int, int, float]:
+    """(own sends in 7 days, hard bounces in 7 days, rate) the way the sender counts them (own_sends / hard_bounces_in)."""
+    na = _na()
+    sends = len(na.own_sends(st, now, WEEK_HOURS, account_id))
+    hard = int(na.hard_bounces_in(st, now, WEEK_HOURS, account_id))
+    rate = hard / sends if sends else (1.0 if hard else 0.0)
+    return sends, hard, rate
+
+
+def recovery_cap(day: int, then: int, ramp_to: int) -> int:
+    """A recovered mailbox's daily cap on its `day`-th day under the bounce line: `then` for RECOVERY_STEP_DAYS days, the midpoint for as
+    many more, then `ramp_to` (12, 15, then 18 with the sprint's numbers)."""
+    if day <= RECOVERY_STEP_DAYS:
+        return int(then)
+    if day <= 2 * RECOVERY_STEP_DAYS:
+        return (int(then) + int(ramp_to)) // 2
+    return int(ramp_to)
+
+
+def warmup_cap(day: int, steps: list[int] | tuple[int, ...], days: int) -> int:
+    """A new mailbox's daily cap on its `day`-th day of sending: the steps spread evenly over `days` (step k runs through day
+    ceil((k + 1) x days / number of steps)) and the last step holds after that. 3, 5, 10, 15, 20, 30 over 14 days: days 1-3, 4-5, 6-7,
+    8-10, 11-12, then 30 from day 13."""
+    caps = [int(s) for s in steps] or list(WARMUP_STEPS)
+    for k, cap in enumerate(caps[:-1]):
+        if day <= math.ceil((k + 1) * max(1, int(days)) / len(caps)):
+            return cap
+    return caps[-1]
+
+
+def pacing_plan() -> dict[str, Any]:
+    """The active policy's pacing plan (normalize_policy / _pacing_plan shape); FALLBACK_PACING when the policy carries none."""
+    plan = policy().get("pacing")
+    return plan if isinstance(plan, dict) and plan else copy.deepcopy(FALLBACK_PACING)
+
+
+def desired_policy(account_id: str, *, rate: float, life_day: int, clean_day: int | None,
+                   plan: dict[str, Any] | None = None) -> dict[str, Any]:
+    """The sprint's wish for one mailbox, from the policy's pacing plan (`plan`, else the active one). A reserved mailbox (the primary: live
+    negotiations, closings, requested follow-ups) takes no automated cold mail; a steady one its daily number (pool1 / pool4: 18); a
+    recovering one (pool2 / pool3) is reply-only while its 7-day hard-bounce rate is at or above its line (2%), then ramps 12, 15, 18 from
+    its first day under the line (`clean_day`); pool5 and up warm up over their first days of sending (`life_day`: 3, 5, 10, 15, 20, 30
+    over 14 days). -> {"mode": "reserved" | "cold" | "reply_only", "daily": the cap (None = no sprint rule), "basis": why}."""
+    plan = plan if isinstance(plan, dict) and plan else pacing_plan()
+    aid = str(account_id or "").strip().lower()
+    if aid in (plan.get("reserved") or []):
+        return {"mode": "reserved", "daily": 0, "basis": "kept for live negotiations, closings and requested follow-ups"}
+    steady = plan.get("steady") or {}
+    if aid in steady:
+        return {"mode": "cold", "daily": int(steady[aid]), "basis": f"steady {int(steady[aid])} a day"}
+    rec = (plan.get("recovery") or {}).get(aid)
+    if rec:
+        line = float(rec["rate"])
+        if rate >= line:
+            return {"mode": "reply_only", "daily": 0, "basis": f"7-day hard-bounce rate {rate:.1%} is at or above {line:.1%}"}
+        day = clean_day or 1
+        return {"mode": "cold", "daily": recovery_cap(day, int(rec["then"]), int(rec["ramp_to"])),
+                "basis": f"day {day} under {line:.1%}: {int(rec['then'])} a day, ramping to {int(rec['ramp_to'])}"}
+    m = re.fullmatch(r"pool(\d+)", aid)
+    if m and int(m.group(1)) >= 5:
+        steps, days = list(plan.get("warmup") or WARMUP_STEPS), int(plan.get("warmup_days") or WARMUP_DAYS)
+        return {"mode": "cold", "daily": warmup_cap(life_day, steps, days),
+                "basis": f"warm-up day {life_day} of {days}: {', '.join(str(s) for s in steps)}"}
+    return {"mode": "cold", "daily": None, "basis": "no sprint rule: the sender's own cap"}
+
+
+def _clean_day(account_id: str, now: datetime, clean_since: dict[str, Any] | None = None) -> int | None:
+    """The mailbox's day under its bounce line (1 on the first day apply_pacing saw it there), or None when it is not under it."""
+    since = (clean_since if clean_since is not None else (_run_state().get("clean_since") or {})).get(account_id)
+    try:
+        d = date.fromisoformat(str(since)[:10])
+    except ValueError:
+        return None
+    return max(1, (_aware(now).astimezone(ET).date() - d).days + 1)
+
+
+def pacing_status(now: datetime) -> list[dict[str, Any]]:
+    """One row per mailbox (primary, pool1..pool4, any pool5+): the mailbox's local part only, the sender's own cap (na.account_cap),
+    its 7-day sends / hard bounces / rate (counted by the sender's own own_sends / hard_bounces_in), any hold, brake pause or primary
+    reserve, the sprint's desired cap and whether the sender enforces it, with a note when it cannot (an 18-a-day cap and the pool5+
+    ramp need a change in na.account_cap, which belongs to the sender's owner). Read-only."""
+    na = _na()
+    now = _aware(now)
+    plan = pacing_plan()
+    st = na.load_state()
+    holds = na.held_mailboxes()
+    reserved = na.primary_reserved(now)
+    clean_since = _run_state().get("clean_since") or {}
+    rows: list[dict[str, Any]] = []
+    for a in na.load_accounts():
+        sends, hard, rate = _week(st, a.id, now)
+        cap = int(na.account_cap(a, st, now))
+        want = desired_policy(a.id, rate=rate, life_day=int(na.account_day(st, a, now)),
+                              clean_day=_clean_day(a.id, now, clean_since if isinstance(clean_since, dict) else {}), plan=plan)
+        try:
+            brake = na._pause_get(st, a.id)
+        except Exception:                                       # noqa: BLE001 - a state without that mailbox's record: no brake
+            brake = None
+        paused = brake.get("why") if isinstance(brake, dict) else None
+        held = holds.get(a.id)
+        stopped = bool(held or paused)
+        if want["mode"] == "reserved":
+            enforced = stopped or cap == 0
+            note = "" if enforced else (
+                f"the sender still allows {cap} automated cold e-mail(s) a day: apply_pacing reserves the primary in primary_reserve.json "
+                "(a longer reserve already set is left as it is)" if a.primary else
+                f"the sender allows {cap} a day: a reserved pool mailbox needs an operator hold (--hold-mailbox)")
+        elif want["mode"] == "reply_only":
+            enforced = stopped
+            note = "" if enforced else "apply_pacing adds the reply-only mailbox hold"
+        elif want["daily"] is None:
+            enforced, note = True, ""
+        else:
+            enforced = stopped or cap <= want["daily"]
+            note = ("held or paused: no cold mail from it now" if stopped else "" if cap <= want["daily"] else
+                    f"the sender allows {cap} a day; {want['daily']} needs a change in na.account_cap (the sender's owner)")
+        rows.append({"account": a.id, "mailbox": a.label, "mode": want["mode"], "desired_cap": want["daily"], "sender_cap": cap,
+                     "enforced": enforced, "sends_7d": sends, "hard_bounces_7d": hard, "hard_bounce_rate_7d": round(rate, 4),
+                     "held": held, "paused": paused, "reserved": reserved if a.primary else None, "basis": want["basis"], "note": note})
+    return rows
+
+
+def _auto_hold_reason(rate: float, hard: int, sends: int, line: float) -> str:
+    """Starts with "auto-pacing reply-only:" (how apply_pacing knows its own hold) and says "hard bounce" early: the reply engine still
+    answers known threads under a hold whose reason says so (the sender shows the first 140 characters of "held by the operator: ...")."""
+    return (f"{AUTO_HOLD_PREFIX} reply-only: 7-day hard bounce rate {rate:.1%} ({hard}/{sends}) is at or above {line:.1%}; "
+            "cold mail waits, replies in known threads still go")
+
+
+def apply_pacing(now: datetime, *, dry: bool = False) -> dict[str, Any]:
+    """Put the pacing plan where the sender reads it, changing nothing else:
+    (a) every recovering mailbox (pool2 / pool3): a mailbox hold "auto-pacing reply-only: ... hard bounce ..." while its 7-day hard-bounce
+        rate is at or above its line (2%; the reply engine still answers known threads under a hold whose reason says "hard bounce").
+        Only holds whose reason starts with "auto-pacing" are ever changed or lifted: when the rate falls under the line, or when the
+        plan no longer makes that mailbox reply-only. An operator's hold is never touched or overwritten. mailbox_holds.json is
+        re-read inside a lock and written atomically by the sender's own writer;
+    (b) the primary, when the plan reserves it: primary_reserve.json {"slots": the sender's DAILY_CAP, "until": now + 7 days (ET),
+        "set": UTC}, the shape the sender's --reserve-primary writes, refreshed once fewer than 6 days are left and never shortening or
+        lowering a reserve that already runs longer.
+    Never --resume, never a cap change. `dry` takes no lock and writes nothing. -> what changed (or would change)."""
+    na = _na()
+    now = _aware(now)
+    plan = pacing_plan()
+    recovery = plan.get("recovery") or {}
+    st = na.load_state()
+    accounts = [a.id for a in na.load_accounts()]
+    out: dict[str, Any] = {"dry": dry, "holds_added": [], "holds_updated": [], "holds_removed": [], "reserve": None, "reserve_kept": None}
+    rates = {aid: _week(st, aid, now) for aid in accounts if aid in recovery}
+    with (contextlib.nullcontext() if dry else na.file_lock("mailbox_holds")):
+        holds = na.held_mailboxes()                              # re-read inside the lock, immediately before the write
+        new = dict(holds)
+        for aid in accounts:
+            cur = holds.get(aid)
+            ours = cur is not None and str(cur).startswith(AUTO_HOLD_PREFIX)
+            if aid not in rates:
+                if ours:                                         # our own hold on a mailbox the plan no longer makes reply-only
+                    new.pop(aid, None)
+                    out["holds_removed"].append(aid)
+                continue
+            sends, hard, rate = rates[aid]
+            line = float(recovery[aid]["rate"])
+            if rate >= line:
+                reason = _auto_hold_reason(rate, hard, sends, line)
+                if cur is None:
+                    new[aid] = reason
+                    out["holds_added"].append(aid)
+                elif ours and cur != reason:
+                    new[aid] = reason
+                    out["holds_updated"].append(aid)
+            elif ours:
+                new.pop(aid, None)
+                out["holds_removed"].append(aid)
+        if new != holds and not dry:
+            na.atomic_write_json(na.MAILBOX_HOLDS_PATH, new)
+    if rates and not dry:
+        def clean(doc: dict[str, Any]) -> None:
+            cs = doc.setdefault("clean_since", {})
+            for aid, (_s, _h, rate) in rates.items():
+                if rate >= float(recovery[aid]["rate"]):
+                    cs.pop(aid, None)
+                else:
+                    cs.setdefault(aid, now.astimezone(ET).date().isoformat())
+        with contextlib.suppress(OSError, TimeoutError):
+            _update_run_state(clean)
+    if "primary" not in (plan.get("reserved") or []):
+        out["reserve_kept"] = "the policy does not reserve the primary"
+        return out
+    with (contextlib.nullcontext() if dry else na.file_lock("primary_reserve")):
+        cur = na.read_json(na.PRIMARY_RESERVE_PATH, {}) or {}
+        cur = cur if isinstance(cur, dict) else {}
+        until_new = now.astimezone(ET) + timedelta(days=RESERVE_DAYS)
+        try:
+            cur_until = na.parse_when(cur["until"]) if cur.get("until") else None
+            cur_slots = int(cur.get("slots") or 0)
+        except (KeyError, ValueError, TypeError):
+            cur_until, cur_slots = None, 0
+        active = bool(cur_until and cur_slots > 0 and cur_until.astimezone(timezone.utc) > now.astimezone(timezone.utc))
+        if active and cur_until >= until_new:
+            out["reserve_kept"] = "a longer reserve is already set"
+        elif active and cur_slots >= na.DAILY_CAP and cur_until - now >= timedelta(days=RESERVE_REFRESH_DAYS):
+            out["reserve_kept"] = "fresh"
+        else:
+            doc = {"slots": max(int(na.DAILY_CAP), cur_slots if active else 0), "until": until_new.isoformat(), "set": na.utc_iso(now)}
+            out["reserve"] = doc
+            if not dry:
+                na.atomic_write_json(na.PRIMARY_RESERVE_PATH, doc)
+    return out
+
+
+# =============================================================================================================================
+# refill
+# =============================================================================================================================
+def _enrich(record: dict[str, Any], budget_seconds: float) -> dict[str, Any] | None:
+    """engine.public_data_enricher.enrich -> its public_data dict (None on any failure: the refill goes on without it)."""
+    from engine import public_data_enricher as pde
+    res = pde.enrich(record, budget_seconds=budget_seconds)
+    if not isinstance(res, dict):
+        return None
+    return res["public_data"] if isinstance(res.get("public_data"), dict) else res
+
+
+def _pilot_block(**kw: Any) -> str | None:
+    from engine import offer_math as om
+    fn = getattr(om, "pilot_block_reason", None)
+    return fn(**kw) if callable(fn) else None
+
+
+def _dual_exit(**kw: Any) -> dict[str, Any]:
+    from engine import offer_math as om
+    return om.dec2026_dual_exit(**kw)
+
+
+def _underwriter_ready() -> bool:
+    """Is offer_math.dec2026_dual_exit installed? Without it nothing can be called viable, so no listing is pulled at all."""
+    try:
+        from engine import offer_math as om
+        return callable(getattr(om, "dec2026_dual_exit", None))
+    except Exception:                                           # noqa: BLE001
+        return False
+
+
+def _usable_address(email: str) -> str:
+    """The address, or "" when the sender would never cold-mail it (a role inbox, a relay, a retired or strict-filter domain)."""
+    from engine import cold_guard
+    e = str(email or "").strip().lower()
+    return "" if not e or "@" not in e or cold_guard.risky_address(e) else e
+
+
+def _office_domain(c: dict[str, Any]) -> str:
+    dom = _clean_domain((c.get("office") or {}).get("email"))
+    return "" if dom in _FREE_DOMAINS else dom
+
+
+def _thin(raw: Any) -> bool:
+    return not (isinstance(raw, dict) and (raw.get("details") or (raw.get("description") or {}).get("text")))
+
+
+def _seen_sets(ctx: Any) -> dict[str, set[Any]]:
+    """Everything a new candidate is deduped against: the queues, every send on record (state + the operator's log + Gmail Sent when
+    live), bounces, the stop list, and this module's own quarantine and SMS queue."""
+    na = _na()
+    q = na.read_json(na.QUEUE_PATH, {}) or {}
+    deal_items = [i for i in ((q.get("items") if isinstance(q, dict) else None) or []) if isinstance(i, dict)]
+    partner_items = [i for i in na.partner_file().get("items") or [] if isinstance(i, dict)]
+    emails = {str(i.get("to") or "").strip().lower() for i in deal_items + partner_items} | set(ctx.emails)
+    streets = {na.normalize_street(i.get("street")) for i in deal_items}
+    for rec in na.all_sends(ctx.st):
+        streets.add(na.normalize_street(rec.get("street")))
+        streets.add(na.normalize_street(na.street_of_subject(rec.get("subject"))))
+    for subj in getattr(ctx.sent, "subjects", []) or []:
+        streets.add(na.normalize_street(na.street_of_subject(subj)))
+    quar = _read_private_json(quarantine_path(), {"rows": []}).get("rows") or []
+    sms = _read_private_json(sms_queue_path(), {"rows": []}).get("rows") or []
+    for r in quar + sms:
+        if isinstance(r, dict):
+            streets.add(na.normalize_street(r.get("street")))
+            if r.get("to") and r.get("scope") != "listing":      # an invalid / stopped address is skipped for every listing
+                emails.add(str(r["to"]).strip().lower())
+    _emails_stop, phones_stop = _stop_lists()
+    return {"emails": emails - {""}, "streets": streets - {""}, "bounced": set(ctx.bounced), "dnc": set(ctx.dnc), "phones_stop": phones_stop}
+
+
+def _contact_ok(email: str, seen: dict[str, set[Any]]) -> str | None:
+    na = _na()
+    if email in seen["emails"]:
+        return "duplicates"
+    if email in seen["bounced"] or na.dnc_hit(email, seen["dnc"]):
+        return "stopped"
+    return None
+
+
+def _sms_row(c: dict[str, Any], reason: str, email: str | None) -> dict[str, Any] | None:
+    """A hand-sent text for this listing, only when the sender's own state gate would clear it as a listing inquiry."""
+    sg = _sg()
+    try:
+        text = sms_listing_text(c)
+    except Exception:                                           # noqa: BLE001 - no signer / no helper: no text
+        return None
+    if sg.blocked_reason(c.get("state"), sg.LISTING_INQUIRY, text, _rules(), zip=str(c.get("zip") or ""), city=str(c.get("city") or "")):
+        return None
+    return {"kind": "listing", "phone": c.get("agent_phone"), "email": email or "", "street": c.get("street"), "city": c.get("city"),
+            "state": c.get("state"), "zip": c.get("zip"), "agent_name": c.get("agent_name"), "market": c.get("market_label") or c.get("market"),
+            "listing_id": c.get("listing_id"), "url": c.get("url"), "text": text, "reason": reason, "source": SOURCE}
+
+
+def _underwrite(c: dict[str, Any], pdata: dict[str, Any] | None, *, sold: SoldComps | None = None,
+                today: date | None = None) -> tuple[str, dict[str, Any] | None]:
+    """("ok", underwriting) | ("needs_comps", None) | ("not_viable", underwriting) | ("error", None).
+    A listing that reads as a finished house (subject_reads_retail) is ("not_viable", {"reason": "retail", ...}): a renovated house is no
+    wholesale deal, and nothing is pulled for it. A 2-4 unit house is "needs_comps" (no automatic price: most such listings state no
+    living area, and 2-4 unit comps ran about 27.5% high in Detroit; the operator prices those), whether its unit count, its own words
+    (_MULTI_TEXT: Realtor.com types many doubles and 2 flats "single_family") or the county's record (_parcel_multi: a two / three family
+    class) says so. Otherwise the ARV is the after-repair value from sold comps (SoldComps.value -> comps_arv) for the house's living area
+    (the listing's, else the county parcel's) at its map point (the listing's, else the enrichment's Census point); no comps value, or one
+    the comps put at ARV_ASK_CAP x the ask or more ("ask_multiple": the comps and the market's own price for the house disagree, the
+    disagreement scripts/mi_auto_underwrite.py's ARV_OVER_ASK never verifies), is "needs_comps". The listing's own estimate and the
+    county's market value are AS-IS figures and are never the ARV: the estimate rides along as `avm_as_is`, for the operator only. The
+    underwriting adds arv_source (RENOVATED_METHOD | SOLD_METHOD), arv_comps_count, arv_radius_mi, arv_caps, arv_notes and the 3 nearest
+    comps used (arv_nearest_comps: NEAREST_COMP_KEYS) to offer_math.dec2026_dual_exit's result, whose viable flag decides "ok" /
+    "not_viable"."""
+    avm = _num(c.get("estimated_value"))
+    if subject_reads_retail(c.get("description")):
+        return "not_viable", {"viable": False, "reason": "retail", "arv": None, "arv_source": None, "avm_as_is": avm,
+                              "notes": ["the listing reads as a finished house (renovated / move-in-ready wording, no distress word): a "
+                                        "retail sale, not a wholesale deal"]}
+    units = int(_num(c.get("units")) or 1)
+    parcel = (pdata or {}).get("parcel") or {}
+    if units >= 2 or _MULTI_TEXT.search(str(c.get("description") or "")) or _parcel_multi(parcel):
+        return "needs_comps", None
+    geo = (pdata or {}).get("geo") if isinstance((pdata or {}).get("geo"), dict) else {}
+    sqft = c.get("sqft") or parcel.get("sqft")
+    lat, lon = c.get("lat"), c.get("lon")
+    if _num(lat) is None or _num(lon) is None:
+        lat, lon = geo.get("lat"), geo.get("lon")
+    subject = {"sqft": sqft, "units": units, "lat": lat, "lon": lon, "ask": c.get("ask"), "street": c.get("street"), "zip": c.get("zip"),
+               "state": c.get("state"), "year_built": c.get("year_built") or parcel.get("year_built"), "property_id": c.get("property_id")}
+    if sold is None or _subject_problem(subject):
+        return "needs_comps", None
+    comps = sold.value(subject, c.get("market"), today=today or datetime.now(ET).date())
+    if comps["arv"] is None or "ask_multiple" in comps["caps"]:
+        return "needs_comps", None
+    arv = float(comps["arv"])
+    try:
+        rehab = estimate_rehab(sqft, c.get("description"), units=units)
+    except Exception:                                           # noqa: BLE001 - the rehab helper missing: no number, no item
+        return "error", None
+    fmr = (pdata or {}).get("fmr") or {}
+    velocity = (pdata or {}).get("velocity") or {}
+    try:
+        uw = _dual_exit(arv=arv, rehab=float(rehab["rehab"]), ask=float(c["ask"]), state=c["state"], county=c.get("county") or None,
+                        units=units, beds=int(_num(c.get("beds") or parcel.get("beds")) or 0) or None,
+                        fmr_rents=fmr.get("rents") if isinstance(fmr.get("rents"), dict) else None,
+                        annual_taxes=_num(parcel.get("annual_taxes")), flood=(pdata or {}).get("flood") or None,
+                        velocity_haircut_pct=float(_num(velocity.get("haircut_pct")) or 0.0))
+    except Exception:                                           # noqa: BLE001 - an unsupported state or a missing underwriter: skipped
+        return "error", None
+    if not isinstance(uw, dict):
+        return "error", None
+    used = list(comps["comps_used"])
+    uw = {**uw, "arv": arv, "arv_source": comps["method"], "arv_comps_count": len(used), "arv_radius_mi": comps["radius"],
+          "arv_caps": list(comps["caps"]), "arv_notes": list(comps["notes"])[:6],
+          "arv_nearest_comps": [{k: comp[k] for k in NEAREST_COMP_KEYS} for comp in used[:3]], "avm_as_is": avm,
+          "rehab": rehab["rehab"], "rehab_scope": rehab["scope"], "rehab_basis": rehab["basis"], "sqft_assumed": rehab["sqft_assumed"]}
+    return ("ok" if uw.get("viable") else "not_viable"), uw
+
+
+_PROBE_STREET = "123 Example St"                               # a made-up street: the copy check needs one, never a real house
+
+
+def _probe_body(m: dict[str, Any]) -> tuple[str, str, str]:
+    zip5, city = (list(m.get("zips") or []) or [""])[0], str(m.get("label") or "")
+    return touch1_listing_body({"agent_name": "Test Agent", "street": _PROBE_STREET, "city": city, "state": m["state"], "zip": zip5}), zip5, city
+
+
+def _copy_preflight(markets: list[dict[str, Any]]) -> str | None:
+    """None when the Touch-1 opener, built for each market's state, passes the sender's copy rules and the linter; else a short code.
+    A failure here is our copy's (a sign-off without the postal line or the opt-out), not the listing's: the refill stops before
+    sourcing instead of quarantining every candidate it finds."""
+    na, hc = _na(), _hc()
+    try:
+        if not _tail_complete(sign_off_tail()):
+            return "copy_check_failed:sign_off"
+        for m in markets:
+            body = _probe_body(m)[0]
+            if na.copy_problems(na.clean_footer(body)) or hc.lint(body):
+                return "copy_check_failed:copy"
+    except Exception as exc:                                    # noqa: BLE001 - no copy can be checked: nothing is sourced
+        return f"copy_check_failed:{type(exc).__name__}"
+    return None
+
+
+def _market_gated(m: dict[str, Any]) -> bool:
+    """Does the sender's state gate refuse this market's openers today (a blocked or uncleared state, a principal-deal counter at its
+    limit, an unreadable rule file)? Such a market is skipped for the run: its listings are never pulled, let alone quarantined."""
+    try:
+        body, zip5, city = _probe_body(m)
+        return bool(_na().state_block({"state": m["state"], "zip": zip5, "city": city, "body": body}))
+    except Exception:                                           # noqa: BLE001 - cannot tell: skip the market (fail closed)
+        return True
+
+
+def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bool = False, dry: bool = False,
+           budget_seconds: float | None = None) -> dict[str, Any]:
+    """Top the deal queue up to `target_depth` eligible items (counted up to that depth), at most `max_new` new ones per run (never
+    above MAX_NEW_CAP). `live` reads every mailbox's Gmail Sent and checks DNS (Sent unreadable = nothing appended). Before any listing
+    is pulled: the underwriter must be installed and our own Touch-1 copy must pass the sender's copy rules (else nothing is sourced,
+    so no candidate is ever quarantined for our copy's fault); a market whose state the send gate refuses today is skipped.
+    `dry` writes nothing of this module's own (queues, holds, the SMS / quarantine lists, the ZIP cursor, budget claims) and makes no
+    paid search; the lookups it still makes (listings, enrichment, e-mail verification) fill their own caches as usual, and a refusal
+    from the listing provider is still remembered for its pause (honoring a refusal is not optional).
+    Each candidate's ARV is the after-repair value from sold comps (_underwrite through SoldComps: one sold pull per ZIP per run, cached
+    SOLD_CACHE_DAYS, never cached by a dry run); a listing that reads as a finished house is counted "retail" before any lookup is spent
+    on it, and a house with no comps value (or 2-4 units) is "needs_comps" and is tried again on a later run.
+    Returns counts only (each candidate lands in one of them): {eligible_before, sourced, enriched, blocked, retail, not_viable,
+    needs_comps, appended, sms_only, quarantined, eligible_after, budget, markets_gated, duplicates, stopped, no_contact, unverified,
+    sms_refused, held_back, errors, arv_comps (houses priced from sold comps), sold_pulls (provider requests for sold comps this run),
+    sold_neighbor_pulls (of those, a neighbouring ZIP's), sold_cache_hits (ZIPs served from the ledger's cache), sold_failed (pulls that
+    returned nothing), sold_incomplete (pulls cut short), sold_skipped (pulls not made: the deadline, the caps, a provider stop, robots),
+    sold_fail_kinds / sold_skip_kinds (exception names / skip reasons, only when there were any), provider (refused | robots |
+    rate_limited | failing | paused, when the provider was stopped), ...}. A broken sold pull never looks like a thin market."""
+    na = _na()
+    now = _aware(now)
+    started = time.monotonic()
+    deadline = started + float(budget_seconds) if budget_seconds else None
+    counts: dict[str, Any] = {"eligible_before": 0, "sourced": 0, "enriched": 0, "blocked": 0, "not_viable": 0, "needs_comps": 0,
+                              "appended": 0, "sms_only": 0, "quarantined": 0, "eligible_after": 0, "budget": {},
+                              "duplicates": 0, "stopped": 0, "no_contact": 0, "unverified": 0, "sms_refused": 0, "held_back": 0, "errors": 0,
+                              "retail": 0, "arv_comps": 0, "sold_pulls": 0, "sold_neighbor_pulls": 0, "sold_cache_hits": 0, "sold_failed": 0,
+                              "sold_incomplete": 0, "sold_skipped": 0, "dry": dry}
+    try:
+        ctx = _context(live)
+    except SentUnreadable:
+        counts["error"] = "sent_unreadable"
+        counts["budget"] = budget_status(now)
+        return counts
+    lists = _hold_lists()
+    attempts = (ctx.st.get("attempts") or {})
+    target, cap_new = max(0, int(target_depth)), max(0, min(int(max_new), MAX_NEW_CAP))
+    eligible = 0
+    for it in na.load_queue():                                  # counted only up to the target: past it nothing is sourced anyway
+        if eligible >= target:
+            break
+        if (attempts.get(it.get("id") or it.get("street_key")) or 0) < na.MAX_ATTEMPTS and eligible_refusal(gated_refusal(it, ctx, now)):
+            eligible += 1
+    counts["eligible_before"] = counts["eligible_after"] = eligible
+    room = max(0, min(cap_new, target - eligible))
+    if room <= 0:
+        counts["budget"] = budget_status(now)
+        return counts
+    if not _underwriter_ready():
+        counts["error"] = "underwriter_unavailable"              # nothing could be called viable: no listing is pulled for nothing
+        counts["budget"] = budget_status(now)
+        return counts
+    pol = policy()
+    why_copy = _copy_preflight(list(pol["markets"].values()))
+    if why_copy:                                                # our own copy would fail the sender: never burn a candidate on it
+        counts["error"] = why_copy
+        counts["budget"] = budget_status(now)
+        return counts
+    seen = _seen_sets(ctx)
+    markets = [m for m in pol["markets"].values() if not _market_gated(m)]
+    counts["markets_gated"] = len(pol["markets"]) - len(markets)
+    quota = max(1, math.ceil(room / max(1, len(markets))))
+    pending: dict[str, list[dict[str, Any]]] = {}
+    new_count = 0
+    sold = SoldComps(now, dry=dry, deadline=deadline, markets=pol["markets"])
+    today = now.astimezone(ET).date()
+
+    def out_of_time() -> bool:
+        return deadline is not None and time.monotonic() > deadline
+
+    def process(c: dict[str, Any]) -> str:
+        nonlocal new_count
+        st_key = na.normalize_street(c.get("street"))
+        if not st_key or st_key in seen["streets"]:
+            return "duplicates"
+        if ctx.street_seen({"street": c.get("street"), "street_key": st_key, "state": c.get("state"), "zip": c.get("zip"),
+                            "city": c.get("city"), "county_fips": c.get("county_fips")}):
+            seen["streets"].add(st_key)                         # written about already (any mailbox's Sent, our records): before any lookup
+            return "duplicates"
+        to0 = _usable_address(str(c.get("agent_email") or ""))
+        if to0:
+            why = _contact_ok(to0, seen)
+            if why:
+                return why
+        if subject_reads_retail(c.get("description")):
+            return "retail"                                     # a finished house is no wholesale deal: no enrichment, no comps, no lookup
+        pdata: dict[str, Any] | None = None
+        try:
+            remaining = (deadline - time.monotonic()) if deadline is not None else ENRICH_SECONDS
+            pdata = _enrich({"street": c["street"], "city": c["city"], "state": c["state"], "zip": c["zip"], "county_fips": c.get("county_fips") or None,
+                             "beds": c.get("beds"), "units": c.get("units")}, max(5.0, min(ENRICH_SECONDS, remaining)))
+        except Exception:                                       # noqa: BLE001 - enrichment is optional; the refill goes on without it
+            pdata = None
+        if pdata is not None:
+            counts["enriched"] += 1
+        parcel = (pdata or {}).get("parcel") or {}
+        try:
+            why = (pdata or {}).get("block_reason") or _pilot_block(owner_name=parcel.get("owner_entity"), owner_kind=parcel.get("owner_kind"),
+                                                                    listing_text=c.get("description"), flags=(c.get("raw") or {}).get("flags"),
+                                                                    parcel_id=parcel.get("parcel_id"))
+        except Exception:                                       # noqa: BLE001 - a broken block check fails closed
+            why = "block_check_failed"
+        if why:
+            return "blocked"
+        verdict_uw, uw = _underwrite(c, pdata, sold=sold, today=today)
+        if isinstance(uw, dict) and uw.get("arv_source") in ARV_METHODS:
+            counts["arv_comps"] += 1
+        if verdict_uw != "ok":
+            return {"needs_comps": "needs_comps", "not_viable": "not_viable"}.get(verdict_uw, "errors")
+        email, verdict = to0, None
+        if email:
+            verdict = verify_email(email)
+        elif not dry and c.get("agent_name"):
+            found = discover_email(str(c["agent_name"]), brokerage=(c.get("office") or {}).get("name") or None, domain=_office_domain(c) or None)
+            email = _usable_address(str(found.get("email") or ""))
+            verdict = found.get("verdict") if email else None
+            if email:
+                why = _contact_ok(email, seen)
+                if why:
+                    return why
+        phone = c.get("agent_phone") or ""
+        if phone and na.gv.norm_phone(phone) in seen["phones_stop"]:
+            phone = ""
+        route = route_contact(email or None, verdict, phone or None)
+        seen["streets"].add(st_key)
+        if route == "skip":
+            return "unverified" if email else "no_contact"
+        if route == "quarantine":
+            row = {"to": email, "street": c["street"], "city": c["city"], "state": c["state"], "zip": c["zip"], "reason": "invalid_email",
+                   "scope": "address", "verdict": verdict, "source": SOURCE, "listing_id": c.get("listing_id")}
+            if not dry:
+                counts["quarantined"] += quarantine_add([row])["added"]
+            else:
+                counts["quarantined"] += 1
+            seen["emails"].add(email)
+            return "routed"
+        if route == "sms":
+            row = _sms_row(c, "catch_all" if verdict == CATCH_ALL else ("unverified" if email else "no_email"), email or None)
+            if row is None:
+                return "sms_refused"
+            if not dry:
+                counts["sms_only"] += sms_queue_add([row])["added"]
+            else:
+                counts["sms_only"] += 1
+            return "routed"
+        cand = {**c, "agent_email": email, "email_verdict": verdict}
+        if _thin(cand.get("raw")):
+            audit = listing_audit(c["street"], c["city"], c["state"], c["zip"])
+            if audit:
+                cand.update(office=audit["office"], broker=audit["broker"], raw=audit["raw"])
+        try:
+            item = build_deal_item(cand, source=SOURCE, id_prefix=ID_PREFIX, now=now, public_data=pdata, underwriting=uw)
+        except Exception:                                       # noqa: BLE001 - copy or shape trouble: never queued
+            return "errors"
+        shaped, skipped = _shape(item, False, lists)
+        why_ref = ("permanent", "on the queue's skip list") if skipped else gated_refusal(shaped, ctx, now)
+        if not eligible_refusal(why_ref):
+            if why_ref and why_ref[0] == "permanent" and site_unverified(str(why_ref[1])):
+                seen["emails"].add(email)                       # not again THIS run (each try can wait out the site's time box) ...
+                return "held_back"                              # ... but nothing is written: the next run asks the site again
+            if why_ref and why_ref[0] == "permanent":
+                row = {"to": email, "street": c["street"], "city": c["city"], "state": c["state"], "zip": c["zip"],
+                       "reason": f"refusal: {str(why_ref[1])[:160]}", "scope": refusal_scope(str(why_ref[1])), "source": SOURCE,
+                       "listing_id": c.get("listing_id")}
+                if not dry:
+                    counts["quarantined"] += quarantine_add([row])["added"]
+                else:
+                    counts["quarantined"] += 1
+                seen["emails"].add(email)
+                return "routed"
+            return "held_back"
+        seen["emails"].add(email)
+        if dry:
+            counts["appended"] += 1
+            new_count += 1
+            return "routed"
+        res = append_items([item], queue="deals", hold=False)
+        counts["appended"] += res["added"]
+        new_count += res["added"]
+        if not res["added"]:
+            return "duplicates"
+        return "routed"
+
+    def take(c: dict[str, Any]) -> None:
+        try:
+            code = process(c)
+        except Exception:                                       # noqa: BLE001 - one candidate failing (a lock timeout, a helper) never stops the run
+            code = "errors"
+        if code in counts and code not in ("appended", "sms_only", "quarantined"):
+            counts[code] += 1
+
+    for m in markets:
+        if new_count >= room or out_of_time() or provider_blocked():
+            break
+        try:
+            cands = pull_listings(m["key"], limit=max(20, 4 * quota), deadline=deadline, advance_cursor=not dry)
+        except Exception:                                       # noqa: BLE001 - one market failing never stops the others
+            counts["errors"] += 1
+            continue
+        counts["sourced"] += len(cands)
+        sold.note_points(cands)                                 # where this run's listings sit: how a neighbouring ZIP is known to be near
+        taken = 0
+        rest: list[dict[str, Any]] = []
+        for c in cands:
+            if new_count >= room or out_of_time():
+                rest.append(c)
+                continue
+            if taken >= quota:
+                rest.append(c)
+                continue
+            before = new_count
+            take(c)
+            taken += new_count - before
+        pending[m["key"]] = rest
+    for m in markets:                                           # leftover room: the other candidates already pulled, best first
+        for c in pending.get(m["key"], []):
+            if new_count >= room or out_of_time():
+                break
+            take(c)
+    counts.update(sold_pulls=sold.pulls, sold_neighbor_pulls=sold.neighbor_pulls, sold_cache_hits=sold.cache_hits,
+                  sold_failed=sum(sold.failed.values()), sold_incomplete=sold.incomplete, sold_skipped=sum(sold.skipped.values()))
+    fail_kinds = sorted(set(sold.failed) | set(sold.incomplete_kinds))
+    if fail_kinds:                                              # exception names only (_exc_kind): never a message, an address or a URL
+        counts["sold_fail_kinds"] = ",".join(fail_kinds)
+    if sold.skipped:
+        counts["sold_skip_kinds"] = ",".join(sorted(sold.skipped))
+    stop = provider_stop_code(provider_blocked())
+    if stop:
+        counts["provider"] = stop
+    counts["eligible_after"] = eligible + counts["appended"]
+    counts["seconds"] = round(time.monotonic() - started, 1)
+    counts["budget"] = budget_status(now)
+    return counts
+
+
+# =============================================================================================================================
+# the runner hook
+# =============================================================================================================================
+def _flat(counts: dict[str, Any], pacing: dict[str, Any] | None) -> str:
+    parts = [f"{k}={v}" for k, v in counts.items() if isinstance(v, (int, float, str)) and not isinstance(v, bool)]
+    b = counts.get("budget") or {}
+    for p in ("hunter", "serper"):
+        if isinstance(b.get(p), dict):
+            parts.append(f"{p}={b[p].get('used')}/{b[p].get('cap')}")
+    if pacing:
+        parts += [f"holds_added={len(pacing.get('holds_added') or [])}", f"holds_removed={len(pacing.get('holds_removed') or [])}",
+                  f"reserve={'written' if pacing.get('reserve') else 'kept'}"]
+    return "queue_refill " + " ".join(parts)
+
+
+def run_queue_refill_hook(now: datetime) -> None:
+    """RUNNER_HOOKS["queue_refill"] (the sender starts it off-hours every 240 minutes, in its own process): its own non-blocking lock
+    (state/.queue_refill.lock: a second copy just says so and returns), the pacing plan first, then a live refill inside 25 minutes,
+    then ONE line of counts. Never a contact, an address or a message in the output."""
+    from core.config import load_dotenv
+    load_dotenv()
+    state_dir().mkdir(parents=True, exist_ok=True)
+    fh = open(state_dir() / ".queue_refill.lock", "a+")
+    try:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print("queue_refill skipped=another_run_holds_the_lock", flush=True)
+            return
+        pacing: dict[str, Any] | None = None
+        pacing_error = ""
+        try:
+            pacing = apply_pacing(now)
+        except Exception as exc:                                # noqa: BLE001 - pacing trouble never stops the refill
+            pacing_error = type(exc).__name__
+        try:
+            knobs = policy()["queue"]                           # config/pilot_policy.yaml queue: target_depth, max_new_per_refill
+            counts = refill(now, target_depth=knobs["target_depth"], max_new=knobs["max_new"], live=True,
+                            budget_seconds=REFILL_BUDGET_SECONDS)
+        except Exception as exc:                                # noqa: BLE001 - the exception's name only, never its message
+            counts = {"error": type(exc).__name__}
+        if pacing_error:
+            counts = {**counts, "pacing_error": pacing_error}
+        print(_flat(counts, pacing), flush=True)
+    finally:
+        with contextlib.suppress(Exception):
+            fcntl.flock(fh, fcntl.LOCK_UN)
+        fh.close()
+
+
+RUNNER_HOOKS = {"queue_refill": run_queue_refill_hook}

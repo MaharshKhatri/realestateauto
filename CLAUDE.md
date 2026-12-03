@@ -2845,6 +2845,93 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     confirmed; the notice is pre-staged, never sent. `python -m engine.emd_tracker --open|--confirm|--close|--status`.
   - **Research**: caps per month in `state/research_usage.db` (RentCast 45 hard; 2 per deal). Portals, people-search sites and action links are never fetched. Provider
     request shapes are unverified live.
+- **Ohio / Indiana acquisition engine, 2026-12-02** (operator mission for this session: Cincinnati / Hamilton OH, Columbus / Franklin OH, Indianapolis /
+  Marion IN at $0 data cost; `engine/public_data_enricher.py`, `engine/free_lead_sourcing.py`, `scripts/import_research_pack.py`, `config/pilot_policy.yaml`; tests
+  `test_public_data_enricher.py`, `test_free_lead_sourcing.py`, `test_import_research_pack.py`, `test_pilot_policy_dec2026.py`, `test_docuseal_filler.py`):
+  - **Pilot policy** (`config/pilot_policy.yaml`, chosen by the top-level `pilot_policy:` line of `config/state_profiles.yaml`, so the send gate's `states:` are
+    untouched; read and checked by `quant_pricing.pilot_policy()` / `pilot_policy_problems()`, and a broken file falls back to the built-in copy, never stopping the
+    sender): `dec_2026_funded_sprint` = refundable EMD (`offer_math.pilot_emd`: $500 under $150,000, $1,000 from it, due in 3 business days, refundable through the
+    10-business-day inspection, kill switch on business day 8), $1,500 capital, a $2,500 fee floor and a fee target of 5% of the buyer max held to $3,500-$8,000,
+    a 14-21 day close, reach of at least 70%, the three markets' ZIPs, the listing screen ($60K-$230K, 45+ days or a price cut, 1-4 units, no institutional
+    seller), the data budgets, the queue depth and the pacing plan.
+  - **Dual exit** (`offer_math.dec2026_dual_exit`): flip = 0.70 x the ARV after the FRED velocity haircut (`quant_pricing.pilot_velocity_haircut`, at most 5%) and
+    a 5% flood haircut when the parcel is flagged, less rehab; rental = min(0.78 x ARV, NOI / 0.09) less rehab and $3,000 a unit, on HUD FMR rents (8% vacancy,
+    47% operating costs, taxes separate, flood insurance when flagged); the buyer max is the larger exit and the contract leaves at least the fee floor. Deed
+    costs (`quant_pricing.closing_drag_2026`, `double_close_costs`; every rate with its source under `closing:` in the policy): Ohio's conveyance fee (state 1 +
+    county up to 3 per 1,000, the seller pays; R.C. 319.54, 322.02, 319.202) and recording (R.C. 317.32; the dealer exemption is not relied on, so a double close
+    pays both deeds), Indiana's $20 sales-disclosure form fee and Marion's recording and endorsement fees (no transfer tax), Michigan 0.86% (MCL 207.525 / 207.504).
+    A double close is funded by CLOSED Title at 0% where the deal qualifies, else 1.5% of leg A (operator-supplied, not verified).
+  - **Hard blocks** (`offer_math.pilot_block_reason`): bank / lender (REO), land bank, institutional single-family landlords, iBuyers, government and receivers by
+    owner-name patterns in the policy; REO / short sale / auction / receivership flags or words in the listing (negation-aware); parcels in the git-ignored
+    `state/blocked_parcels.json` (env `PILOT_BLOCKED_PARCELS`). An unreadable list blocks every parcel (fail closed), and the importer and both hooks then hold
+    rows back for a retry instead of quarantining them.
+  - **Public data** (`engine/public_data_enricher.py`, cache `state/public_data_cache.db`: 14 days, errors never cached, mode 600): Census geocoder (one-line and
+    batch), Hamilton CAGIS parcels, Franklin Auditor parcels (the owner's own mailing lines only: the tax-bill mailing fields can be a servicer's), Cincinnati
+    code violations (Socrata), Columbus code enforcement, Indianapolis tax-sale and MapIndyProperty layers, HUD FMR / SAFMR (token; the SAFMR CSV is written only
+    under state/ or a temp folder), FRED velocity series. Robots: strict by default; a 404 / 410 means "no rules" only for the five public GIS hosts; keyed APIs
+    skip robots; hazards.fema.gov is never requested (its robots.txt disallows /arcgis), so flood is the parcel's own flag (Franklin) or "unknown", and the Living
+    Atlas copy only on an operator opt-in (`LENIENT_403_OPT_IN`, empty). RentCast (`enrich_hot_reply_avm`) only for a Stage-2 hot reply, through the one monthly
+    counter in `state/research_usage.db` shared with `engine/ceo_research_tools.py` (45). Hook `RUNNER_HOOKS["enrich"]`: up to 40 queue items with no public data
+    or data older than 14 days, written under the queue lock; a hard block adds a hold needle (never a `skip`).
+  - **Lead sourcing** (`engine/free_lead_sourcing.py`): homeharvest pulls per market ZIP (robots-checked; a Realtor.com refusal pauses the provider across
+    processes through `state/lead_sourcing_state.json`), the pilot screen, a retail check (a listing that reads finished is not_viable before any lookup),
+    enrichment, block check and dual-exit underwriting on the comps ARV below (only a viable deal is appended),
+    then the agent's e-mail: the listing's own, else Hunter (only an address seen on a public page, provenance "found", score 70+, 45 searches a month), else
+    Serper (an address whose local part spells the agent's full name, on the listing office's own domain or free webmail; 300 a month). Apify runs only actors in
+    `ALLOWED_ACTORS`, which ships empty, inside $4.50 a month for the whole account (no Zillow / Redfin / Google Maps scraping). `engine/email_verifier.py` (unchanged)
+    routes: SAFE to the deal queue, unheld (the sender re-checks every gate), CATCH_ALL / unverified with a phone to `state/sms_copy_paste_queue.json` (texts the
+    operator sends by hand), INVALID to `state/quarantine.json` (scope "address" closes the agent, "listing" only that house). `refill(now, target_depth=40,
+    max_new=15, live=)` counts eligible depth with the sender's own `refusal()` plus its pre-send gate even before 8:30 AM. Hook `RUNNER_HOOKS["queue_refill"]` =
+    `apply_pacing`, then a live refill inside 25 minutes, one line of counts.
+  - **Comps ARV** (the refill's after-repair value: `comps_arv` / `screen_comps` / `SoldComps`, calibrated 2026-12-02 on 958 live sold rows and 267
+    candidates in six pilot ZIPs): the Realtor.com estimate and the county market value are AS-IS figures (the estimate ran at a median 1.01x the ask, so
+    the first live refill found 43 of 45 listings not viable and appended none) and are never the ARV. Sold comps: the house's own ZIP (one paged pull of
+    up to 600 rows, 200 a call, cached 3 days in `state/lead_sourcing_cache.db`), the market's other ZIPs already on hand at no cost, and, only when the
+    own ZIP was read and left no value, at most 2 neighbouring ZIPs where this run saw a listing within 2 miles (4 a run; 16 sold pulls a run in all). A
+    comp: residential, same unit class and state, not the house itself, sold in 180 days, $40K-$2.5M, $25-$850 a sq ft, 400+ sq ft within +/-25%,
+    within 1.0 mile (0.5 first), no package deed (one price and date on 2+ nearby or public-record rows), no lot, teardown or new build, IQR-trimmed.
+    ARV = the median $/sq ft of 3+ RENOVATED comps (finished wording, negation-aware: "needs a full rehab", "not move-in ready", a distress word or
+    "investor" cancel it) x the living area, else the 70th percentile of 5+ comps (MLS closings alone when 5+ survive the trim), else needs_comps; held
+    to 1.2x the comps' median area, the highest comp used, the highest of 5+ sales within half a mile when the value came from farther
+    (`local_market`), and 2.5x the ask (a value the comps put there is needs_comps, for the operator). 2-4 units (by type, words such as "up and down
+    units" / "two-flat", or a county two- / three-family class) and a house with no stated living area are needs_comps. Leave-one-out on 195 real
+    renovated resales: -2.3% median bias, 11.2% median error; on the probe's 267 candidates 28 viable, 84 retail, 50 needs_comps (the estimate made
+    9 viable). Rehab is now the binding risk: 98% of candidates get the medium $35 a sq ft floor. Items keep the method, counts, caps, the as-is
+    estimate and the 3 nearest comps inside `underwriting` only (never a top-level `arv_verified` / `comps`, so no number reaches an agent by
+    itself). Provider: one sold page = one homeharvest call (a suggestions lookup + one search page), so a full pull is up to 6 Realtor.com requests
+    and a refill at most about 96 for comps; a 429 stops the process, 2 failures in a row stop it, a 403 pauses it across processes; homeharvest sends
+    its own browser headers (the existing Realtor.com terms caveat). Refill counts add arv_comps, retail, sold_pulls, sold_cache_hits,
+    sold_neighbor_pulls, sold_failed, sold_incomplete, sold_skipped (exception names only).
+  - **Pacing** (`apply_pacing` / `pacing_status`, `scripts/queue_ops.py pacing [--apply | --dry-run] [--json]`): the primary stays reserved (a 7-day
+    `primary_reserve.json` of the sender's daily cap), pool2 / pool3 get an "auto-pacing reply-only ... hard bounce" hold in `mailbox_holds.json` while their 7-day
+    hard-bounce rate is 2% or more (the reply engine still answers) and lose it when the rate drops; only holds with that prefix are ever removed. The 18 a day
+    (pool1 / pool4), 12 ramping to 18 (recovered pool2 / pool3) and the pool5+ warm-up (3, 5, 10, 15, 20, 30 over 14 days) are reported, NOT enforced:
+    `national_autopilot.account_cap` would have to read them.
+  - **Touch 1** (`touch1_listing_body`, also the sniper's opener through `shared_touch1`, with the sniper's own copy as the fallback): Indiana's statutory lines
+    first, "I'm an individual investor buying <street> as a principal, unrepresented and not an agent. I can sign quickly: 10-business-day inspection, 14-21 day
+    close.", four numbered questions (vacant or estate / probate; roof, furnace and water-heater ages, photos or a video; what the seller needs to net in cash; a
+    double close through an investor-friendly title company), the Ohio R.C. 5301.95 note on an Ohio house, the sniper's sign-off. No dollar figure, EMD or
+    assignment wording: the sender's `copy_problems` refuses "$", "earnest", "deposit" and "assign" in a cold body, so the EMD terms go in the hand-sent texts
+    (`export_sms_pack`) and the LOI / PSA. A buyer's Touch 1 asks for the buy box, with the policy's price band only where the state allows a price.
+  - **Importer** (`scripts/import_research_pack.py`; `--dry-run`, `--offline`, `--live-check`, `--max-lookups 30`, `--add-buyer JSON`, `--buyers-file`,
+    `--suppress-phone` / `--suppress-email` with `--reason`, `--json`): reads `data/dec2_verified_ready.json` and `data/dec2_wave2_pack.md` when present (both
+    git-ignored); SAFE listings (net-new, inside the listing screen, one live listing lookup each) become "RP-" deal items, SAFE STANDARD buyers become partner
+    items, both appended unheld after the sender's `refusal()`; SIGNED_DEALS_ONLY buyers never enter a queue or the registry; CATCH_ALL rows become texts. Buyer
+    registry `state/verified_buyers.json` (what `ceo_negotiator.load_buyers` reads; a bounce keeps the buyer and drops only the dead address); ledger
+    `state/research_pack_import.json` (hashed keys and outcome codes) makes a rerun add nothing. An underwritten listing that is not viable at the pack's
+    conservative ARV is still appended: Touch 1 has no price, and the agent's answer to "what does the seller need to net?" decides.
+  - **DocuSeal filler** (`contract_packet_builder.fill_docuseal_docx`, `--docx --deal-json PATH`): fills the operator's templates in `templates/docuseal/` (01 Ohio
+    disclosure, 02 as-is purchase agreement, 03 assignment, 04 cancellation / EMD refund, 05 JV) for the Buyer / Assignor / Venture Partner tags and checkboxes,
+    strips the tag braces, leaves signature and date lines blank and writes only under `state/packets/`. Template 04 says "Day-8 kill switch" on a seller-facing
+    notice: reword it before use.
+  - **Where it runs**: the two hooks run only where the runner runs AND these modules exist. At 3:56 PM on 2026-12-02 the live sender moved to the Oracle VM
+    (`data/CLOUD_ACTIVE` "oracle-ashburn-live", ssh `wholesale-vm`), which does not have these files, so none of this runs in production until it is deployed
+    there. The first staging run (the night of 2026-12-02) wrote the Mac's copy of the queues only: the Dec 2 pack gave 6 deals and 5 buyer notes,
+    unheld (all 6 deals not viable at the pack's conservative ARV low end; appended because Touch 1 has no price), 20 texts, 10 verified buyers (22
+    registry rows), 9 blocked, 16 already contacted, 1 needing verification; the comps-ARV refill then added 2 viable Columbus deals and 2 texts (60
+    listings pulled, 20 retail, 20 priced from comps, 4 sold pulls, 112 s). Those 13 items are also in the git-ignored
+    `data/overnight_drops/vm_handoff_20261202_{deals,partners}.json` for `scripts/queue_ops.py append FILE --queue deals|partners` on whichever
+    machine sends.
 - **Tests never touch Gmail**: tests/conftest.py points IMAP at a closed local port (WHOLESALING_IMAP_HOST / _PORT),
   and tests/test_gmail_autopilot.py serves messages from a fake IMAP connection and records sends on a fake SMTP.
 
@@ -2951,5 +3038,7 @@ python manage.py autopilot-daemon           # hands-free inbox loop 8 AM-9 PM; i
 python -m swarm.orchestrator run gmail_replies  # one inbox check (the dashboard also checks every 5 minutes)
 deploy/install_mac_runner.sh install        # the 24/7 national sender on this Mac (uninstall | status)
 python scripts/national_autopilot.py --status   # per-mailbox health table (--json); scripts/autopilot_watchdog.py --status
+python scripts/import_research_pack.py --live-check --json   # a verified research pack -> queues, buyer registry, texts (sends nothing)
+python scripts/queue_ops.py pacing --dry-run       # the per-mailbox pacing plan (--apply writes the holds / primary reserve)
 pytest                                      # tests
 ```

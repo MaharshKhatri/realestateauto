@@ -24,8 +24,12 @@ Costs and thresholds live in config/nj_deal_costs.yaml (statutory sources inside
 """
 from __future__ import annotations
 
+import copy
 import logging
 import math
+import numbers
+import re
+import threading
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field
 from datetime import date
@@ -675,3 +679,558 @@ def recalibrate_all(session: Any, *, limit: int | None = None, progress: Any = N
     after = striking_metrics(session)
     return {"repriced": done, "errors": errors, "before": before, "after": after,
             "delta": {k: (after.get(k, 0) - before.get(k, 0)) for k in before if isinstance(before.get(k), (int, float))}}
+
+
+# -- Dec 2026 funded sprint (2026-12-02): the pilot policy, 2026 deed costs and the double close -------------------------
+# config/pilot_policy.yaml holds the sprint's numbers and config/state_profiles.yaml's top-level `pilot_policy:` line switches
+# it on. Everything below is pure arithmetic over those two files: no network, no database, nothing sent, and nothing above
+# changes (costs_for("NJ") is still costs() itself; the cost dicts are never mutated).
+PILOT_POLICY_FILE = CONFIG_DIR / "pilot_policy.yaml"
+PILOT_SELECTOR_FILE = CONFIG_DIR / "state_profiles.yaml"      # its top-level `pilot_policy:` line names the active policy
+FUNDING_MODES = ("closed_title", "transactional")
+
+# Every numeric pilot setting: dotted key -> (the value shipped in config/pilot_policy.yaml, lowest sane, highest sane,
+# required in the file). The value is what callers fall back on while no policy is active; a test pins it to the file.
+PILOT_KNOBS: dict[str, tuple[float, float, float, bool]] = {
+    "capital": (1500, 0, 1e7, True),
+    "emd.small": (500, 1, 1e5, True),
+    "emd.large": (1000, 1, 1e5, True),
+    "emd.break_price": (150000, 1, 1e8, True),
+    "emd.due_business_days": (3, 0, 30, True),
+    "emd.refundable_inspection_business_days": (10, 0, 60, True),
+    "emd.kill_switch_business_day": (8, 0, 60, True),
+    "fees.floor": (2500, 0, 1e6, True),
+    "fees.target_low": (3500, 0, 1e6, True),
+    "fees.target_high": (8000, 0, 1e6, True),
+    "fees.target_share_of_buyer_max": (0.05, 0, 0.5, False),
+    "close_days.min": (14, 1, 365, True),
+    "close_days.max": (21, 1, 365, True),
+    "reach_min": (0.70, 0.05, 1.5, True),
+    "flip.arv_multiple": (0.70, 0.3, 1.0, False),
+    "velocity.dom_free_yoy": (0.10, 0, 5, True),
+    "velocity.dom_slope": (0.10, 0, 1, True),
+    "velocity.dom_cap": (0.04, 0, 0.5, True),
+    "velocity.reduced_free_pts": (5, 0, 100, True),
+    "velocity.reduced_slope": (0.002, 0, 0.1, True),
+    "velocity.reduced_cap": (0.02, 0, 0.5, True),
+    "velocity.total_cap": (0.05, 0, 0.5, True),
+    "flood.flip_arv_haircut": (0.05, 0, 0.5, True),
+    "flood.rental_insurance_per_year": (1500, 0, 1e5, True),
+    "rental.cap_rate": (0.09, 0.01, 0.5, True),
+    "rental.arv_ceiling": (0.78, 0.1, 1.0, True),
+    "rental.opex_share": (0.47, 0, 0.95, True),
+    "rental.vacancy": (0.08, 0, 0.6, True),
+    "rental.per_unit_reserve": (3000, 0, 1e5, True),
+    "rental.tax_rate_when_unknown": (0.025, 0, 0.2, False),
+    "rental.beds_when_unknown": (3, 0, 4, False),
+    "rental.unit_beds_when_unknown": (2, 0, 4, False),
+    "funding.closed_title_fee_pct": (0.0, 0, 0.2, True),
+    "funding.fallback_fee_pct": (0.015, 0, 0.2, True),
+    "budgets.apify_usd_month": (4.50, 0, 1e4, True),
+    "budgets.hunter_searches_month": (45, 0, 1e6, True),
+    "budgets.serper_queries_month": (300, 0, 1e6, True),
+    "budgets.rentcast_calls_month": (45, 0, 1e6, True),
+    "queue.target_depth": (40, 0, 1e4, True),
+    "queue.max_new_per_refill": (15, 0, 1e4, True),
+}
+_PILOT_SECTIONS = ("emd", "fees", "close_days", "markets", "velocity", "flood", "rental", "funding", "budgets", "queue",
+                   "pacing", "blocks", "closing")
+_CLOSING_NUMBERS = ("unit", "state_rate_per_unit", "county_rate_per_unit", "county_rate_per_unit_max", "total_rate_per_unit",
+                    "seller_per_parcel", "buyer_recording", "buyer_per_parcel", "buyer_per_form", "minimum", "extra_page")
+_CLOSING_MISSING_LABELS = {"buyer_recording": "deed recording", "buyer_per_parcel": "the per-parcel endorsement fee",
+                           "buyer_per_form": "the sales disclosure form fee", "seller_per_parcel": "the per-parcel fee"}
+_STATE_NAMES = {
+    "ALABAMA": "AL", "ALASKA": "AK", "ARIZONA": "AZ", "ARKANSAS": "AR", "CALIFORNIA": "CA", "COLORADO": "CO",
+    "CONNECTICUT": "CT", "DELAWARE": "DE", "DISTRICT OF COLUMBIA": "DC", "FLORIDA": "FL", "GEORGIA": "GA", "HAWAII": "HI",
+    "IDAHO": "ID", "ILLINOIS": "IL", "INDIANA": "IN", "IOWA": "IA", "KANSAS": "KS", "KENTUCKY": "KY", "LOUISIANA": "LA",
+    "MAINE": "ME", "MARYLAND": "MD", "MASSACHUSETTS": "MA", "MICHIGAN": "MI", "MINNESOTA": "MN", "MISSISSIPPI": "MS",
+    "MISSOURI": "MO", "MONTANA": "MT", "NEBRASKA": "NE", "NEVADA": "NV", "NEW HAMPSHIRE": "NH", "NEW JERSEY": "NJ",
+    "NEW MEXICO": "NM", "NEW YORK": "NY", "NORTH CAROLINA": "NC", "NORTH DAKOTA": "ND", "OHIO": "OH", "OKLAHOMA": "OK",
+    "OREGON": "OR", "PENNSYLVANIA": "PA", "RHODE ISLAND": "RI", "SOUTH CAROLINA": "SC", "SOUTH DAKOTA": "SD",
+    "TENNESSEE": "TN", "TEXAS": "TX", "UTAH": "UT", "VERMONT": "VT", "VIRGINIA": "VA", "WASHINGTON": "WA",
+    "WEST VIRGINIA": "WV", "WISCONSIN": "WI", "WYOMING": "WY",
+}
+_STATE_CODES = frozenset(_STATE_NAMES.values())
+_PILOT_LOCK = threading.Lock()
+_PILOT_CACHE: dict[str, Any] = {"key": None, "policy": {}, "problems": []}
+
+
+def _finite_number(value: Any) -> float | None:
+    """A real, finite number (int / float / numpy scalar), never a bool or a string; None otherwise."""
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        return None
+    f = float(value)
+    return f if math.isfinite(f) else None
+
+
+def _dig(data: Any, dotted: str) -> Any:
+    """data["a"]["b"] for "a.b"; None when any step is missing or not a mapping."""
+    cur = data
+    for part in dotted.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return None
+        cur = cur[part]
+    return cur
+
+
+def _pattern_problems(where: str, patterns: Any) -> list[str]:
+    if not isinstance(patterns, list) or not all(isinstance(p, str) and p.strip() for p in patterns):
+        return [f"{where}: expected a list of regular expressions"]
+    out = []
+    for i, p in enumerate(patterns):
+        try:
+            re.compile(p, re.I)
+        except re.error as exc:
+            out.append(f"{where}[{i}]: not a valid regular expression ({exc.msg})")
+    return out
+
+
+def _market_problems(markets: Any) -> list[str]:
+    if not isinstance(markets, dict) or not markets:
+        return ["markets: none listed"]
+    out: list[str] = []
+    for key, m in markets.items():
+        where = f"markets.{key}"
+        if not isinstance(m, dict):
+            out.append(f"{where}: not a mapping")
+            continue
+        if not re.fullmatch(r"[A-Z]{2}", str(m.get("state") or "")):
+            out.append(f"{where}.state: not a two-letter state code")
+        if not str(m.get("county") or "").strip():
+            out.append(f"{where}.county: missing")
+        if not (isinstance(m.get("fips"), str) and re.fullmatch(r"\d{5}", m["fips"])):
+            out.append(f"{where}.fips: not a quoted 5-digit county FIPS code")
+        zips = m.get("zips")
+        if not (isinstance(zips, list) and zips and all(isinstance(z, str) and re.fullmatch(r"\d{5}", z) for z in zips)):
+            out.append(f"{where}.zips: not a list of quoted 5-digit ZIP codes")
+        price = m.get("price") if isinstance(m.get("price"), dict) else {}
+        lo, hi = _finite_number(price.get("min")), _finite_number(price.get("max"))
+        if lo is None or hi is None or not 0 < lo < hi:
+            out.append(f"{where}.price: needs min < max, both above 0")
+        dom = _finite_number(m.get("min_dom"))
+        if dom is None or dom < 0:
+            out.append(f"{where}.min_dom: not a number of days")
+        units = m.get("units") if isinstance(m.get("units"), dict) else {}
+        u_lo, u_hi = _finite_number(units.get("min")), _finite_number(units.get("max"))
+        if u_lo is None or u_hi is None or not 1 <= u_lo <= u_hi <= 4:
+            out.append(f"{where}.units: needs 1 <= min <= max <= 4")
+    return out
+
+
+def _block_problems(blocks: Any) -> list[str]:
+    if not isinstance(blocks, dict):
+        return ["blocks: not a mapping"]
+    out: list[str] = []
+    kinds = blocks.get("owner_kinds")
+    if not (isinstance(kinds, list) and all(isinstance(k, str) and k.strip() for k in kinds)):
+        out.append("blocks.owner_kinds: expected a list of owner kinds")
+    for section in ("owner_patterns", "listing_patterns"):
+        cats = blocks.get(section)
+        if not isinstance(cats, dict) or not cats:
+            out.append(f"blocks.{section}: expected categories of patterns")
+            continue
+        for cat, pats in cats.items():
+            out += _pattern_problems(f"blocks.{section}.{cat}", pats)
+    if blocks.get("listing_negations") is not None:
+        out += _pattern_problems("blocks.listing_negations", blocks["listing_negations"])
+    flags = blocks.get("flags")
+    if flags is not None and not (isinstance(flags, list) and all(isinstance(f, str) and f.strip() for f in flags)):
+        out.append("blocks.flags: expected a list of flag names")
+    return out
+
+
+def _closing_block_problems(where: str, block: dict[str, Any]) -> list[str]:
+    out: list[str] = []
+    for key in _CLOSING_NUMBERS:
+        if block.get(key) is None:
+            continue
+        n = _finite_number(block[key])
+        if n is None or n < 0:
+            out.append(f"{where}.{key}: not a number of 0 or more")
+    if block.get("unit") is not None and not (_finite_number(block["unit"]) or 0) > 0:
+        out.append(f"{where}.unit: must be above 0")
+    for key in ("sources", "notes", "expected"):
+        val = block.get(key)
+        if val is not None and not (isinstance(val, list) and all(isinstance(x, str) for x in val)):
+            out.append(f"{where}.{key}: expected a list of text lines")
+    return out
+
+
+def _closing_problems(closing: Any) -> list[str]:
+    if not isinstance(closing, dict) or not closing:
+        return ["closing: no states listed"]
+    out: list[str] = []
+    for st, block in closing.items():
+        where = f"closing.{st}"
+        if not re.fullmatch(r"[A-Z]{2}", str(st)):
+            out.append(f"{where}: not a two-letter state code")
+        if not isinstance(block, dict):
+            out.append(f"{where}: not a mapping")
+            continue
+        out += _closing_block_problems(where, block)
+        if not block.get("nj_realty_transfer_fee") and block.get("unit") is None:
+            out.append(f"{where}.unit: missing")
+        if "double_close_viable" in block and not isinstance(block["double_close_viable"], bool):
+            out.append(f"{where}.double_close_viable: must be true or false")
+        counties = block.get("counties")
+        if counties is not None:
+            if not isinstance(counties, dict):
+                out.append(f"{where}.counties: not a mapping")
+                counties = {}
+            for ck, cb in counties.items():
+                if not isinstance(cb, dict):
+                    out.append(f"{where}.counties.{ck}: not a mapping")
+                    continue
+                if not (isinstance(cb.get("fips"), str) and re.fullmatch(r"\d{5}", cb["fips"])):
+                    out.append(f"{where}.counties.{ck}.fips: not a quoted 5-digit county FIPS code")
+                out += _closing_block_problems(f"{where}.counties.{ck}", cb)
+        premium = block.get("owner_title_premium")
+        if premium is not None:
+            p = premium if isinstance(premium, dict) else {}
+            base, at_base = _finite_number(p.get("base_amount")), _finite_number(p.get("at_base"))
+            rate, top = _finite_number(p.get("rate_over_base")), _finite_number(p.get("schedule_top"))
+            if base is None or base <= 0 or at_base is None or at_base < 0 or rate is None or not 0 <= rate <= 0.1 \
+                    or (top is not None and top < base):
+                out.append(f"{where}.owner_title_premium: needs base_amount, at_base, rate_over_base (0-0.1), schedule_top")
+    return out
+
+
+def _pilot_problems(policy: dict[str, Any]) -> list[str]:
+    """Everything wrong with a parsed policy file (an empty list = valid)."""
+    out = [f"{s}: missing" for s in _PILOT_SECTIONS if s not in policy]
+    for key, (_value, lo, hi, required) in PILOT_KNOBS.items():
+        raw = _dig(policy, key)
+        if raw is None:
+            if required:
+                out.append(f"{key}: missing")
+            continue
+        n = _finite_number(raw)
+        if n is None or not lo <= n <= hi:
+            out.append(f"{key}={raw!r} is outside {lo:g}..{hi:g}")
+    if not out:
+        if _dig(policy, "emd.small") > _dig(policy, "emd.large"):
+            out.append("emd.small is above emd.large")
+        if not _dig(policy, "fees.floor") <= _dig(policy, "fees.target_low") <= _dig(policy, "fees.target_high"):
+            out.append("fees: needs floor <= target_low <= target_high")
+        if _dig(policy, "close_days.min") > _dig(policy, "close_days.max"):
+            out.append("close_days.min is above close_days.max")
+    if "markets" in policy:
+        out += _market_problems(policy["markets"])
+    if "pacing" in policy and not (isinstance(policy["pacing"], dict) and policy["pacing"]):
+        out.append("pacing: expected a mapping of mailboxes")
+    if "blocks" in policy:
+        out += _block_problems(policy["blocks"])
+    bpf = policy.get("blocked_parcels_file")
+    if not (isinstance(bpf, str) and bpf.strip()):
+        out.append("blocked_parcels_file: missing")
+    if "closing" in policy:
+        out += _closing_problems(policy["closing"])
+    return out
+
+
+def _read_pilot(policy_path: Path, selector_path: Path) -> tuple[dict[str, Any], list[str]]:
+    """(the active policy with its name, []) or ({}, why it is off)."""
+    docs: list[Any] = []
+    for path in (selector_path, policy_path):
+        try:
+            docs.append(yaml.safe_load(path.read_text(encoding="utf-8")))
+        except FileNotFoundError:
+            return {}, [f"{path.name} is missing"]
+        except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+            return {}, [f"{path.name} is unreadable ({type(exc).__name__})"]
+    selector, policy = docs
+    if not isinstance(selector, dict):
+        return {}, [f"{selector_path.name}: not a mapping"]
+    name = str(selector.get("pilot_policy") or "").strip()
+    if not name:
+        return {}, [f"{selector_path.name} names no pilot_policy: the pilot is off"]
+    if not isinstance(policy, dict):
+        return {}, [f"{policy_path.name}: not a mapping"]
+    own = str(policy.get("name") or "").strip()
+    if own != name:
+        return {}, [f"{selector_path.name} names {name!r} but {policy_path.name} holds {own or 'no name'!r}"]
+    problems = _pilot_problems(policy)
+    return ({**policy, "name": name}, []) if not problems else ({}, problems)
+
+
+def _file_stamp(path: Path) -> tuple[str, int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (str(path), st.st_mtime_ns, st.st_size)
+
+
+def _pilot_cached() -> tuple[dict[str, Any], list[str]]:
+    key = (str(PILOT_POLICY_FILE), _file_stamp(PILOT_POLICY_FILE), str(PILOT_SELECTOR_FILE), _file_stamp(PILOT_SELECTOR_FILE))
+    with _PILOT_LOCK:
+        if _PILOT_CACHE["key"] != key:
+            policy, problems = _read_pilot(PILOT_POLICY_FILE, PILOT_SELECTOR_FILE)
+            if problems:
+                log.warning("pilot policy off: %s", "; ".join(problems[:6]))
+            _PILOT_CACHE.update(key=key, policy=policy, problems=problems)
+        return _PILOT_CACHE["policy"], list(_PILOT_CACHE["problems"])
+
+
+def pilot_policy() -> dict[str, Any]:
+    """The active pilot policy: config/pilot_policy.yaml as parsed, with "name" set from config/state_profiles.yaml's
+    top-level `pilot_policy:` line. {} when either file is missing or unreadable, when that line is absent (the pilot is
+    off), when the two names differ, or when any value fails its check (pilot_policy_problems() says which): the policy is
+    applied whole or not at all.
+
+    Reads both files itself (never through state_rules._raw, which tests replace), re-reads them when either file changes
+    (mtime and size), and returns a fresh deep copy each call, so a caller can never change what the next one reads."""
+    return copy.deepcopy(_pilot_cached()[0])
+
+
+def pilot_policy_problems() -> list[str]:
+    """Why pilot_policy() is {} (an empty list = the policy is valid and active)."""
+    return _pilot_cached()[1]
+
+
+def pilot_knob(dotted: str, policy: dict[str, Any] | None = None) -> float:
+    """One numeric pilot setting ("fees.floor", "rental.cap_rate" ...): the active policy's value, else the shipped value in
+    PILOT_KNOBS (used only while no policy is active). `policy` saves a re-read when the caller already holds one."""
+    if dotted not in PILOT_KNOBS:
+        raise KeyError(f"unknown pilot setting {dotted!r}")
+    pol = pilot_policy() if policy is None else policy
+    n = _finite_number(_dig(pol, dotted))
+    return n if n is not None else float(PILOT_KNOBS[dotted][0])
+
+
+def pilot_velocity_haircut(dom_yoy: float | None, reduced_share_yoy_pts: float | None, *,
+                           policy: dict[str, Any] | None = None) -> float:
+    """The market-velocity haircut on a flip ARV (a fraction: 0.03 = 3%), by the rule written in config/pilot_policy.yaml:
+    days-on-market part min(dom_cap, max(0, dom_yoy - dom_free_yoy) x dom_slope) plus price-cut part min(reduced_cap,
+    max(0, reduced_share_yoy_pts - reduced_free_pts) x reduced_slope), held to total_cap.
+
+    dom_yoy is a fraction (0.25 = median days on market 25% above a year earlier); reduced_share_yoy_pts is the change, in
+    percentage points, of the share of listings with a price cut. A missing input adds nothing."""
+    pol = pilot_policy() if policy is None else policy
+
+    def knob(key: str) -> float:
+        return pilot_knob("velocity." + key, pol)
+
+    dom, cut = _finite_number(dom_yoy), _finite_number(reduced_share_yoy_pts)
+    dom_part = min(knob("dom_cap"), max(0.0, dom - knob("dom_free_yoy")) * knob("dom_slope")) if dom is not None else 0.0
+    cut_part = (min(knob("reduced_cap"), max(0.0, cut - knob("reduced_free_pts")) * knob("reduced_slope"))
+                if cut is not None else 0.0)
+    return round(min(knob("total_cap"), dom_part + cut_part), 6)
+
+
+def _pilot_state(state: Any) -> str | None:
+    """A two-letter US state code from a code or a state name ("oh", "Ohio"); None when it is neither."""
+    s = " ".join(str(state or "").upper().replace(".", " ").split())
+    if s in _STATE_CODES:
+        return s
+    return _STATE_NAMES.get(s)
+
+
+def _positive_amount(value: Any, what: str) -> float:
+    n = _finite_number(value)
+    if n is None or n <= 0:
+        raise ValueError(f"{what} must be a positive number")
+    return n
+
+
+def funding_mode(funding: Any) -> str:
+    """'closed_title' or 'transactional' (case, spaces and hyphens ignored); ValueError for anything else."""
+    mode = re.sub(r"[\s-]+", "_", str(funding or "").strip().lower())
+    if mode not in FUNDING_MODES:
+        raise ValueError(f"funding must be one of {', '.join(FUNDING_MODES)}, not {funding!r}")
+    return mode
+
+
+def _county_name_key(value: Any) -> str:
+    """'Hamilton County, OH' -> 'hamilton'."""
+    s = str(value or "").lower().split(",")[0]
+    s = re.sub(r"\b(?:county|parish)\b", " ", s)
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", s).split())
+
+
+def _closing_county(block: dict[str, Any], county: Any) -> tuple[str | None, dict[str, Any]]:
+    """(the county key, its entry) from a name ('Hamilton', 'Hamilton County, OH') or a FIPS code ('39061', 39061, '061').
+    ({key}, {}) when the county is not listed, (None, {}) when none was given."""
+    counties = block.get("counties") if isinstance(block.get("counties"), dict) else {}
+    raw = "" if county is None else str(county).strip()
+    if not raw:
+        return None, {}
+    if raw.isdigit():
+        code = raw.zfill(3) if len(raw) <= 3 else raw
+        for key, entry in counties.items():
+            fips = str((entry or {}).get("fips") or "")
+            if (len(code) == 5 and fips == code) or (len(code) == 3 and fips[-3:] == code):
+                return str(key), dict(entry)
+        return raw, {}
+    key = _county_name_key(raw)
+    entry = counties.get(key)
+    return (key or None), (dict(entry) if isinstance(entry, dict) else {})
+
+
+def _owner_title_premium(price: float, spec: dict[str, Any]) -> tuple[float, str | None]:
+    """The promulgated owner's title premium on `price` (Texas): at_base up to base_amount, then rate_over_base on the
+    excess. Below base_amount the table is not transcribed, so the base premium stands in as an upper estimate."""
+    base, at_base = float(spec["base_amount"]), float(spec["at_base"])
+    rate, top = float(spec["rate_over_base"]), float(spec.get("schedule_top") or 0)
+    if price <= base:
+        why = None if price == base else (f"below {base:,.0f} the promulgated premium table is not transcribed: the "
+                                          f"{base:,.0f} premium ({at_base:,.0f}) is used as an upper estimate")
+        return round(at_base, 2), why
+    why = f"above {top:,.0f} the transcribed schedule ends: its rate is extended" if top and price > top else None
+    return round(at_base + rate * (price - base), 2), why
+
+
+def closing_drag_2026(state: str, county: str | None, price: float, *, parcels: int = 1) -> dict[str, Any]:
+    """2026 deed costs on ONE deed at `price`, from config/pilot_policy.yaml `closing:` (each figure with its source).
+
+    -> seller_tax    the deed transfer tax / conveyance fee the seller of this deed pays (a rate per `unit` of the price; a
+                     partial unit counts as a whole one; a county minimum applies)
+       seller_fixed  the seller's other charges on the deed (per-parcel fees, the Texas owner's title premium)
+       buyer_fixed   the buyer's recording and filing charges
+       total, sources, double_close_viable (False for New Jersey: its fee is charged on each deed), complete (every
+       expected charge is on file), items (each line: who pays, what, amount), missing, notes, state, county, price.
+
+    A state with no figures on file (or no active policy) gets None amounts and a note: never a guess. A county not listed
+    uses its state's figures (Ohio: the R.C. 322.02 maximum county rate, the most it can be). Raises ValueError only for
+    a price that is not a positive number or a parcel count under 1."""
+    p = _positive_amount(price, "price")
+    if isinstance(parcels, bool) or not isinstance(parcels, int) or parcels < 1:
+        raise ValueError("parcels must be a whole number, 1 or more")
+    st = _pilot_state(state)
+    out: dict[str, Any] = {"state": st, "county": None, "price": round(p, 2), "seller_tax": None, "seller_fixed": None,
+                           "buyer_fixed": None, "total": None, "sources": [], "double_close_viable": False,
+                           "complete": False, "items": [], "missing": [], "notes": []}
+    table = pilot_policy().get("closing")
+    if not isinstance(table, dict):
+        out["notes"].append("no active pilot policy (config/pilot_policy.yaml): no 2026 deed costs on file")
+        return out
+    block = table.get(st) if st else None
+    if not isinstance(block, dict):
+        out["notes"].append(f"no 2026 deed costs on file for {st or 'an unrecognized state'}: nothing is estimated")
+        return out
+    ck, cb = _closing_county(block, county)
+    out["county"] = ck
+
+    def pick(key: str) -> Any:
+        return cb[key] if cb.get(key) is not None else block.get(key)
+
+    label = str(block.get("tax_label") or "transfer tax")
+    items: list[dict[str, Any]] = []
+    notes: list[str] = []
+    # 1. the seller's transfer tax / conveyance fee on this deed
+    if block.get("nj_realty_transfer_fee"):
+        try:
+            nj = costs()
+            tax = round(realty_transfer_fee(p, nj) + graduated_percent_fee(p, nj), 2)
+        except Exception as exc:                # noqa: BLE001 - an unreadable nj_deal_costs.yaml: no figure, never a guess
+            out["notes"].append(f"the NJ realty transfer fee table is unreadable ({type(exc).__name__}): no figure")
+            return out
+        items.append({"who": "seller", "what": label, "amount": tax})
+    else:
+        unit = float(block.get("unit") or 0)
+        if cb.get("total_rate_per_unit") is not None:
+            rate = float(cb["total_rate_per_unit"])
+        else:
+            county_rate = block.get("county_rate_per_unit")
+            if county_rate is None:
+                county_rate = float(block.get("county_rate_per_unit_max") or 0)
+                if county_rate:
+                    who = f"county {ck!r} not on file" if ck else "no county given"
+                    notes.append(f"{who}: the statutory maximum county rate is used")
+            rate = float(block.get("state_rate_per_unit") or 0) + float(county_rate)
+        units = math.ceil(p / unit - 1e-9) if unit > 0 and rate > 0 else 0
+        tax = round(units * rate, 2)
+        minimum = pick("minimum")
+        if minimum is not None and rate > 0 and tax < float(minimum):
+            tax = round(float(minimum), 2)
+            notes.append(f"the {label} minimum of {tax:,.2f} applies")
+        what = f"{label} ({rate:g} per {unit:,.0f})" if rate > 0 else f"no {label}"
+        items.append({"who": "seller", "what": what, "amount": tax})
+    # 2. the seller's other charges on the deed
+    per_parcel = pick("seller_per_parcel")
+    if per_parcel:
+        items.append({"who": "seller", "what": f"per-parcel fee x {parcels}", "amount": round(float(per_parcel) * parcels, 2)})
+    premium_spec = block.get("owner_title_premium")
+    if isinstance(premium_spec, dict):
+        premium, why = _owner_title_premium(p, premium_spec)
+        items.append({"who": "seller", "what": "owner's title policy premium (promulgated)", "amount": premium})
+        if why:
+            notes.append(why)
+    # 3. the buyer's recording and filing charges
+    recording = pick("buyer_recording")
+    if recording is not None:
+        extra = pick("extra_page")
+        what = "deed recording" + (f" (two pages; {float(extra):g} per extra page)" if extra else "")
+        items.append({"who": "buyer", "what": what, "amount": round(float(recording), 2)})
+    per_parcel_b = pick("buyer_per_parcel")
+    if per_parcel_b:
+        items.append({"who": "buyer", "what": f"endorsement fee x {parcels}", "amount": round(float(per_parcel_b) * parcels, 2)})
+    per_form = pick("buyer_per_form")
+    if per_form:
+        items.append({"who": "buyer", "what": "sales disclosure form", "amount": round(float(per_form), 2)})
+    missing = [_CLOSING_MISSING_LABELS.get(k, k) for k in (block.get("expected") or ["buyer_recording"])
+               if pick(k) is None]
+    if missing:
+        notes.append(f"not on file, left out of the totals: {', '.join(missing)}")
+    seller_tax = float(items[0]["amount"])
+    seller_fixed = round(float(sum(i["amount"] for i in items[1:] if i["who"] == "seller")), 2)
+    buyer_fixed = round(float(sum(i["amount"] for i in items if i["who"] == "buyer")), 2)
+    sources = [str(s) for s in (block.get("sources") or [])] + ([str(cb["source"])] if cb.get("source") else [])
+    out.update(seller_tax=seller_tax, seller_fixed=seller_fixed, buyer_fixed=buyer_fixed,
+               total=round(seller_tax + seller_fixed + buyer_fixed, 2), sources=sources,
+               double_close_viable=block.get("double_close_viable") is True, complete=not missing, items=items,
+               missing=missing, notes=notes + [str(n) for n in (block.get("notes") or [])])
+    return out
+
+
+def double_close_costs(state: str, county: str | None, a_price: float, b_price: float, *,
+                       funding: str = "closed_title") -> dict[str, Any]:
+    """Our costs in a same-day double close: we buy at `a_price` (leg A) and sell to the end buyer at `b_price` (leg B).
+
+    leg_a        what we pay as the BUYER on leg A: its recording and filing charges (the original seller pays its own
+                 transfer tax / conveyance fee on A)
+    leg_b        what we pay as the SELLER on leg B: its transfer tax / conveyance fee and seller charges
+    funding_fee  "closed_title": CLOSED Title passes the funding through at the policy's closed_title_fee_pct (0%) where the
+                 deal is eligible (operator-confirmed 2026-12-02, not independently verified); "transactional":
+                 fallback_fee_pct (1.5%) of leg A
+    total        leg_a + leg_b + funding_fee; None when the state has no deed costs on file
+    -> also funding, viable (False for New Jersey, whose fee is charged on each deed), complete, notes.
+    Raises ValueError for a price that is not positive or a funding name other than the two above."""
+    a = _positive_amount(a_price, "a_price")
+    b = _positive_amount(b_price, "b_price")
+    mode = funding_mode(funding)
+    pol = pilot_policy()
+    pct = pilot_knob("funding.closed_title_fee_pct" if mode == "closed_title" else "funding.fallback_fee_pct", pol)
+    fee = round(a * pct, 2)
+    leg_a_drag = closing_drag_2026(state, county, a)
+    leg_b_drag = closing_drag_2026(state, county, b)
+    leg_a = leg_a_drag["buyer_fixed"]
+    leg_b = (round(leg_b_drag["seller_tax"] + leg_b_drag["seller_fixed"], 2)
+             if leg_b_drag["seller_tax"] is not None and leg_b_drag["seller_fixed"] is not None else None)
+    total = round(leg_a + leg_b + fee, 2) if leg_a is not None and leg_b is not None else None
+    notes: list[str] = []
+    if leg_a is not None:
+        notes.append(f"leg A (we buy at {a:,.0f}): the original seller pays its own transfer charges; we pay the buyer's "
+                     f"recording and filing charges, {leg_a:,.2f}")
+    if leg_b is not None:
+        notes.append(f"leg B (we sell at {b:,.0f}): we pay the seller's transfer tax / conveyance fee and charges, {leg_b:,.2f}")
+    source = str(_dig(pol, "funding.source") or "operator-confirmed 2026-12-02, not independently verified")
+    if mode == "closed_title":
+        notes.append(f"funding: CLOSED Title passes it through at {pct:.1%} where the deal is eligible ({source}); "
+                     "when it is not eligible, price it with funding='transactional'")
+    else:
+        notes.append(f"funding: transactional, {pct:.1%} of leg A = {fee:,.2f}")
+    if not pol:
+        notes.append("no active pilot policy: the built-in funding rates are used")
+    if total is None:
+        notes.append("no deed costs on file for this state: no double-close total")
+    elif not (leg_a_drag["complete"] and leg_b_drag["complete"]):
+        notes.append("some charges are not on file and are left out: the total is a floor")
+    viable = bool(leg_b_drag["double_close_viable"])
+    if total is not None and not viable:
+        notes.append("a double close is not viable in this state")
+    for n in leg_a_drag["notes"] + leg_b_drag["notes"]:
+        if n not in notes:
+            notes.append(n)
+    return {"leg_a": leg_a, "leg_b": leg_b, "funding_fee": fee, "total": total, "funding": mode, "viable": viable,
+            "complete": bool(leg_a_drag["complete"] and leg_b_drag["complete"]), "notes": notes}

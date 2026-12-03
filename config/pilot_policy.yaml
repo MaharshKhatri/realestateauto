@@ -1,0 +1,358 @@
+# Dec 2026 funded sprint: the one pilot policy the acquisitions modules read (engine/quant_pricing.pilot_policy()).
+#
+# Active only while config/state_profiles.yaml carries the top-level line `pilot_policy: dec_2026_funded_sprint` and the
+# `name` below matches it. Remove that line, or break this file, and pilot_policy() returns {}: the pricing functions then
+# fall back to the built-in copies of the numbers (engine/quant_pricing.PILOT_KNOBS, the values shipped here), the deed
+# costs below are treated as not on file, and the block screen keeps only its built-in minimum.
+# Every value is checked when the file is read (engine/quant_pricing.pilot_policy_problems()): one bad value turns the whole
+# policy off instead of half-applying it.
+#
+# Read by engine/quant_pricing.py and engine/offer_math.py (EMD, fees, dual-exit pricing, deed costs, block screen) and by the
+# sourcing and public-data modules (markets, listing screen, velocity, flood, budgets, queue, pacing).
+#
+# Amounts are plain numbers (no currency sign, no thousands separator) and rates are fractions (0.05 = 5%). This file is
+# public: it holds policy numbers and public statutes only, never a live deal, a person or a negotiating figure.
+
+name: dec_2026_funded_sprint
+capital: 1500                             # liquid capital for the sprint
+
+# Earnest money: refundable, the small amount under break_price (the contract price), the large one at or above it.
+emd:
+  small: 500
+  large: 1000
+  break_price: 150000
+  due_business_days: 3                    # wired to the named title company within 3 business days of the Effective Date
+  refundable_inspection_business_days: 10 # 100% refundable during the 10-business-day inspection contingency
+  kill_switch_business_day: 8             # cancel by business day 8 when the deal is not working
+  wired_to: named title company
+
+# Our net wholesale fee: never below `floor`; the target is target_share_of_buyer_max x the end buyer's maximum,
+# held inside target_low .. target_high (engine/offer_math.dec2026_dual_exit).
+fees:
+  floor: 2500
+  target_low: 3500
+  target_high: 8000
+  target_share_of_buyer_max: 0.05
+
+close_days:
+  min: 14
+  max: 21
+
+# A deal is viable only when (the end buyer's maximum less the fee floor) divided by the ask reaches this share.
+reach_min: 0.70
+
+# The listing screen every pilot market shares (written once here, repeated in each market below by YAML anchors).
+listing:
+  price: &pilot_price {min: 60000, max: 230000}
+  min_dom: &pilot_min_dom 45
+  price_reduced_qualifies: true           # 45+ days on market OR a price cut
+  units: &pilot_units {min: 1, max: 4}
+  non_institutional: true                 # engine/offer_math.pilot_block_reason screens the seller
+
+# The three pilot markets. ZIPs are the investor ZIPs config/sniper_targets.yaml already lists for each city.
+markets:
+  cincinnati:
+    state: OH
+    county: Hamilton
+    fips: "39061"
+    zips: ["45205", "45211", "45214", "45216", "45217", "45223", "45224", "45225", "45227", "45229", "45237", "45238"]
+    price: *pilot_price
+    min_dom: *pilot_min_dom
+    units: *pilot_units
+  columbus:
+    state: OH
+    county: Franklin
+    fips: "39049"
+    zips: ["43201", "43205", "43206", "43207", "43211", "43219", "43223", "43224", "43227", "43228", "43229", "43232"]
+    price: *pilot_price
+    min_dom: *pilot_min_dom
+    units: *pilot_units
+  indianapolis:
+    state: IN
+    county: Marion
+    fips: "18097"
+    zips: ["46201", "46203", "46205", "46208", "46218", "46219", "46221", "46222", "46226"]
+    price: *pilot_price
+    min_dom: *pilot_min_dom
+    units: *pilot_units
+
+# The flip exit: arv_multiple x the haircut ARV, less rehab, floored to the 1,000.
+flip:
+  arv_multiple: 0.70
+
+# Market-velocity haircut on the flip ARV, from the county's realtor.com series on FRED
+# (engine/quant_pricing.pilot_velocity_haircut applies it):
+#   days-on-market part = min(dom_cap, max(0, dom_yoy - dom_free_yoy) x dom_slope)
+#                         dom_yoy is a fraction: 0.25 = median days on market 25% above the same month a year earlier
+#   price-cut part      = min(reduced_cap, max(0, reduced_pts - reduced_free_pts) x reduced_slope)
+#                         reduced_pts = the change, in percentage points, of the share of listings with a price cut
+#   haircut             = min(total_cap, days-on-market part + price-cut part)
+velocity:
+  dom_free_yoy: 0.10
+  dom_slope: 0.10
+  dom_cap: 0.04
+  reduced_free_pts: 5
+  reduced_slope: 0.002
+  reduced_cap: 0.02
+  total_cap: 0.05
+
+# A house in a flagged flood zone: the flip ARV loses flip_arv_haircut and a landlord pays flood insurance. FEMA's map
+# service is never automated (hazards.fema.gov's robots.txt disallows it), so an unknown status changes nothing.
+flood:
+  flip_arv_haircut: 0.05
+  rental_insurance_per_year: 1500
+
+# The rental exit, the engine/rental_yield.py formula:
+#   min(arv_ceiling x ARV, NOI / cap_rate) - rehab - per_unit_reserve x units          (floored to the 1,000)
+#   rent = the HUD FMR for the bedroom count x units x 12; NOI = rent less vacancy, less opex_share of it, less taxes
+#   (the listing's annual taxes, else tax_rate_when_unknown x ARV) and flood insurance when flagged.
+# cap_rate, arv_ceiling, opex_share and per_unit_reserve are the values config/rental_yield.yaml already holds (cap_rate,
+# arv_factor, opex_ratio, compliance_buffer_per_unit), as is unit_beds_when_unknown (assumed_unit_beds). vacancy is NOT:
+# rental_yield.yaml uses 0 because it reads its 47% as covering vacancy; this pilot takes 8% off the rent first (more
+# conservative: if the 47% already covers vacancy, vacancy is counted twice here).
+rental:
+  cap_rate: 0.09
+  arv_ceiling: 0.78
+  opex_share: 0.47                        # of the rent after vacancy; taxes are NOT inside it (rental_yield.yaml opex_includes_taxes: false)
+  vacancy: 0.08
+  per_unit_reserve: 3000
+  tax_rate_when_unknown: 0.025
+  beds_when_unknown: 3                    # a single-family house
+  unit_beds_when_unknown: 2               # each unit of a 2-4 unit building
+
+# Double-close funding: CLOSED Title passes it through at 0% third-party fee where the deal is eligible; otherwise
+# transactional funding at fallback_fee_pct of leg A.
+funding:
+  closed_title_fee_pct: 0.0
+  fallback_fee_pct: 0.015
+  source: "operator-confirmed 2026-12-02, not independently verified"
+
+# Monthly ceilings for the metered research APIs; the code that calls each one keeps its own counter.
+budgets:
+  apify_usd_month: 4.50
+  hunter_searches_month: 45               # only results seen on a public page (provenance "found") are used
+  serper_queries_month: 300
+  rentcast_calls_month: 45                # ONE monthly counter shared with engine/ceo_research_tools.py (state/research_usage.db)
+
+queue:
+  target_depth: 40                        # unsent pilot deals kept in the queue
+  max_new_per_refill: 15
+
+# Cold first touches a day per mailbox.
+pacing:
+  primary: reserved                       # the operator's own sends
+  pool1: 18
+  pool4: 18
+  pool2: {reply_only_until_bounce_below: 0.02, then: 12, ramp_to: 18}   # answers only, until its 7-day bounce rate is under 2%
+  pool3: {reply_only_until_bounce_below: 0.02, then: 12, ramp_to: 18}
+  pool5_plus_ramp: [3, 5, 10, 15, 20, 30] # a new mailbox's daily caps, one step after another ...
+  pool5_plus_ramp_days: 14                # ... over its first 14 days
+
+# Sellers the pilot never pursues (engine/offer_math.pilot_block_reason): bank / REO, auction, court receivership, land bank
+# covenants, institutional rental operators and iBuyers, government. Patterns are case-insensitive regular expressions, read on
+# top of a small built-in minimum the file can add to but never remove. Owner patterns run on an ENTITY name; a block reason
+# names the category, never the owner. They are written so a plain LLC or a person's name matches none of them.
+blocks:
+  owner_kinds: [bank, land_bank, institutional, ibuyer, government, receiver]
+  owner_patterns:
+    bank_or_lender:
+      - '\bbank\b(?!\s+(?:st|street|rd|road|ave|avenue|dr|drive|ln|lane|holdings|homes|properties|investments?|capital|realty|rentals?|group|llc)\b)'
+      - '\bkeybank\b'
+      - '\bnational\s+(?:association|assn|assoc|trust)\b'
+      - '\bfsb\b'
+      - '\bsavings\s+(?:bank|fund|society|and\s+loan)\b'
+      - '\bcredit\s+union\b'
+      - '\bfederal\s+(?:national|home\s+loan)\s+mortgage\b'
+      - '\b(?:fannie\s+mae|freddie\s+mac|fnma|fhlmc|ginnie\s+mae|gnma)\b'
+      - '\bmortgage\s+(?:electronic\s+registration|corp|corporation|company|co|llc|lp|inc|servicing|association|assoc)\b'
+      - '\b(?:loan|mortgage)\s+servicing\b'
+      - '\b(?:asset[- ]backed|pass[- ]through)\s+certificates\b'
+      - '\bmortgage\s+(?:loan\s+)?trust\b'
+      - '\b(?:nationstar|ocwen|newrez|shellpoint|pennymac|selene\s+finance|rushmore\s+loan|carrington\s+mortgage|lakeview\s+loan|phh\s+mortgage)\b'
+    land_bank:
+      - '\bland\s*bank\b'
+      - '\bland\s+reutilization\b'
+      - '\bcommunity\s+improvement\s+corp(?:oration)?\b'
+      - '\brenew\s+indianapolis\b'
+      - '\bport\s+of\s+greater\s+cincinnati\b'
+    institutional_sfr:
+      - '\binvitation\s+homes\b'
+      - '\bih[2-6]\s+property\b'
+      - '\bamerican\s+homes\s+4\s+rent\b'
+      - '\bamh\s+20\d\d\b'
+      - '\bprogress\s+residential\b'
+      - '\btricon\b'
+      - '\bfirst\s*key\s+homes\b'
+      - '\bfkh\s+sfr\b'
+      - '\bmain\s+street\s+renewal\b'
+      - '\bvinebrook\b'
+      - '\bpretium\b'
+      - '\bhome\s+partners\s+of\s+america\b'
+      - '\bcerberus\b'
+      - '\bhavenbrook\b'
+      - '\bresicap\b'
+      - '\bsfr\s+(?:investments?|borrower|jv|owner|holdings?|propco)\b'
+    ibuyer:
+      - '\bopendoor\b'
+      - '\bofferpad\b'
+      - '\bredfin\s*now\b'
+      - '\bzillow\s+(?:homes|offers)\b'
+    government:
+      - '\b(?:city|village|town|township|county|state|commonwealth)\s+of\b'
+      - '\bboard\s+of\s+(?:county\s+)?commissioners\b'
+      - '\b(?:metropolitan\s+)?housing\s+authority\b'
+      - '\bsecretary\s+of\s+(?:housing|veterans)\b'
+      - '\bhousing\s+and\s+urban\s+development\b'
+      - '\bveterans\s+affairs\b'
+      - '\bunited\s+states\s+of\s+america\b'
+      - '\bdepartment\s+of\b'
+      - '\bschool\s+district\b'
+      - '\bboard\s+of\s+education\b'
+      - '\bcounty\s+treasurer\b'
+      - '\bsheriff\b'
+    receiver:
+      - '\breceiver\b'
+      - '\breceivership\b'
+  listing_patterns:
+    reo:
+      - '\breo\b'
+      - '\breal\s+estate\s+owned\b'
+      - '\b(?:bank|lender)[- ]?owned\b'
+      - '\bforeclosed\s+(?:home|house|property)\b'
+      - '\bhud[- ]owned\b'
+      - '\bhud\s+homes?\b'
+      - '\bhomepath\b'
+      - '\bhomesteps\b'
+    auction:
+      - '\bauction\b'
+      - '\bauction\.com\b'
+      - '\bxome\b'
+      - '\bhubzu\b'
+      - '\bonline\s+bidding\b'
+      - '\bbid(?:ding)?\s+(?:deadline|ends|closes|opens|starts)\b'
+    receivership:
+      - '\breceivership\b'
+      - '\bcourt[- ]appointed\s+receiver\b'
+      - '\breceiver.?s\s+sale\b'
+      - '\bsold\s+by\s+(?:the\s+)?receiver\b'
+    land_bank_covenant:
+      - '\bland\s*bank\b'
+      - '\bland\s+reutilization\b'
+      - '\b(?:rehab|rehabilitation|renovation)\s+(?:agreement|covenant)s?\b'
+      - '\bowner[- ]occupan(?:cy|t)\s+(?:covenant|requirement|restriction)s?\b'
+      - '\bmust\s+be\s+owner[- ]occupied\b'
+      - '\b(?:enforcement|recapture)\s+mortgage\b'
+    short_sale:
+      - '\bshort[\s-]*sale\b'
+      - '\bthird[- ]party\s+approval\b'
+      - '\bsubject\s+to\s+(?:lender|bank|mortgagee)\s+approval\b'
+      - '\blender\s+approval\s+(?:required|needed)\b'
+  # removed from the listing text before the patterns run, on top of the built-in negations ("not a short sale or REO",
+  # "Short Sale: No", "Special Listing Conditions: Standard")
+  listing_negations:
+    - '\bnot\s+(?:in\s+)?(?:a\s+)?receivership\b'
+    - '\bno\s+(?:third[- ]party|lender|bank)\s+approval\s+(?:needed|required)\b'
+  flags: [reo, bank_owned, is_foreclosure, is_short_sale, short_sale, auction, is_auction, receivership, land_bank, government_owned, institutional, ibuyer]
+
+# The operator's own never-pursue list (git-ignored): parcel ids, matched without punctuation or case. A missing file blocks
+# nothing; an unreadable one blocks every parcel until it is fixed. Env PILOT_BLOCKED_PARCELS points a run or a test elsewhere.
+blocked_parcels_file: state/blocked_parcels.json
+
+# 2026 deed costs on ONE deed (engine/quant_pricing.closing_drag_2026 and double_close_costs). Checked on the cited sources on
+# 2026-12-02 for this sprint; recheck every January. A rate applies per `unit` of the price and a partial unit counts as a whole
+# one (conservative: the county's own calculator is authoritative). seller_* is paid by the seller of that deed, buyer_* by its
+# buyer. A county not listed uses its state's figures (Ohio: the statutory maximum county rate). States not listed here have no
+# figures on file and get none (never a guess).
+closing:
+  OH:
+    tax_label: conveyance fee
+    unit: 1000
+    state_rate_per_unit: 1                # mandatory conveyance fee, R.C. 319.54(G)(3)
+    county_rate_per_unit_max: 3           # county permissive fee cap, R.C. 322.02 (an Ohio county not listed below)
+    seller_per_parcel: 0.50               # per parcel, shown with the conveyance fee by each county calculator below
+    buyer_recording: 34                   # deed recording, two pages, R.C. 317.32 (the buyer pays by custom)
+    extra_page: 8                         # each page past two
+    double_close_viable: true
+    counties:
+      hamilton:
+        fips: "39061"
+        total_rate_per_unit: 3
+        source: "https://hcauditor.org/transfercalcii (verified 2026-12-02)"
+      franklin:
+        fips: "39049"
+        total_rate_per_unit: 3
+        minimum: 3
+        source: "https://audr-apps.franklincountyohio.gov/calc/conveyancefee (verified 2026-12-02)"
+      cuyahoga:
+        fips: "39035"
+        total_rate_per_unit: 4
+        minimum: 4
+        buyer_recording: 39
+        source: "Cuyahoga County Fiscal Officer conveyance fee page, cuyahogacounty.gov (verified 2026-12-02)"
+    sources:
+      - "R.C. 319.54(G)(3): mandatory conveyance fee, 1 per 1,000 (verified 2026-12-02)"
+      - "R.C. 322.02: county permissive conveyance fee, up to 3 per 1,000 more (verified 2026-12-02)"
+      - "R.C. 319.202(D): the seller pays the conveyance fee (verified 2026-12-02)"
+      - "R.C. 317.32: deed recording 34 for two pages, 8 per extra page (verified 2026-12-02)"
+    notes:
+      - "Double close: R.C. 319.54(G)(3)(l) exempts a prompt-resale deed only for a grantee who is not a dealer in real property; a repeat wholesaler is likely a dealer, so the exemption is not relied on and both deeds pay."
+  IN:
+    tax_label: transfer tax
+    unit: 1000
+    state_rate_per_unit: 0                # Indiana has no deed transfer tax
+    county_rate_per_unit: 0
+    buyer_per_form: 20                    # sales disclosure form fee, IC 6-1.1-5.5-4 (since 2021-07-01)
+    # an Indiana county other than Marion: its recording and endorsement fees are not on file (reported as missing)
+    expected: [buyer_recording, buyer_per_parcel, buyer_per_form]
+    double_close_viable: true
+    counties:
+      marion:
+        fips: "18097"
+        buyer_recording: 35
+        buyer_per_parcel: 10              # auditor endorsement fee per parcel, IC 36-2-9-18(e)
+        source: "Marion County recorder and auditor fee schedules (verified 2026-12-02)"
+    sources:
+      - "No Indiana deed transfer tax (verified 2026-12-02)"
+      - "IC 6-1.1-5.5-4: sales disclosure form fee, 20 per form since 2021-07-01 (verified 2026-12-02)"
+      - "IC 36-2-9-18(e): auditor endorsement fee, 10 per parcel (verified 2026-12-02)"
+    notes:
+      - "The disclosure-form, recording and endorsement fees are paid at recording; this model puts them on the buyer's side (the purchase contract decides who pays)."
+  MI:
+    tax_label: state and county transfer tax
+    unit: 500
+    state_rate_per_unit: 3.75             # state real estate transfer tax, MCL 207.525 (0.75%)
+    county_rate_per_unit: 0.55            # county real property transfer tax, MCL 207.504 (0.11%)
+    buyer_recording: 30                   # MCL 600.2567
+    double_close_viable: true
+    sources:
+      - "MCL 207.525: state transfer tax, 3.75 per 500 (verified 2026-12-02)"
+      - "MCL 207.504: county transfer tax, 0.55 per 500 (verified 2026-12-02)"
+      - "MCL 600.2567: deed recording 30 (verified 2026-12-02)"
+    notes:
+      - "The seller pays both transfer taxes (0.86% together)."
+  TX:
+    tax_label: transfer tax
+    unit: 1000
+    state_rate_per_unit: 0                # no transfer tax, Tex. Const. art. VIII sec. 29
+    county_rate_per_unit: 0
+    # TDI promulgated basic premium, effective 2026-03-01. Below base_amount the table was not transcribed, so the base
+    # premium stands in as an upper estimate.
+    owner_title_premium:
+      base_amount: 100000
+      at_base: 780
+      rate_over_base: 0.00494             # 0.494% of the amount over base_amount ...
+      schedule_top: 1000000               # ... up to this amount
+    double_close_viable: true
+    sources:
+      - "Tex. Const. art. VIII sec. 29: no real estate transfer tax (verified 2026-12-02)"
+      - "https://tdi.texas.gov/title/titlerates2026.html: basic premium 780 at 100,000, plus 0.494% of the amount over 100,000 up to 1,000,000, effective 2026-03-01 (verified 2026-12-02)"
+    notes:
+      - "The seller pays the owner's title policy by custom (config/state_profiles.yaml, Texas)."
+  NJ:
+    tax_label: realty transfer fee
+    nj_realty_transfer_fee: true          # computed from config/nj_deal_costs.yaml realty_transfer_fee (N.J.S.A. 46:15-7), seller pays
+    double_close_viable: false
+    sources:
+      - "N.J.S.A. 46:15-7 realty transfer fee and the P.L.2025 c.69 graduated fee (config/nj_deal_costs.yaml, checked 2026-10-28)"
+    notes:
+      - "New Jersey charges the realty transfer fee on EACH deed, so a same-day double close pays it on both legs: not viable."

@@ -28,10 +28,13 @@ confirmed occupancy.
 """
 from __future__ import annotations
 
+import json
 import math
+import os
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import select
@@ -742,3 +745,449 @@ def convertible(session: Any, lead: Any, f: FirmOffer | None = None) -> tuple[bo
             (dom >= int(_cfg().get("stale_days", 120)) or cut):
         return True, f"{dom} days on the market" + (" and a price cut" if cut else "") + ", our final near the ask"
     return False, "no sign this seller will take an investor price yet"
+
+
+# -- Dec 2026 funded sprint (2026-12-02): earnest money, the seller screen and the dual-exit price ------------------------
+# The numbers live in config/pilot_policy.yaml (engine/quant_pricing.pilot_policy). Pure arithmetic and text screens: no
+# network, no database, nothing sent. Nothing above changes (firm_offer and the NJ-era gates are untouched).
+DUAL_EXIT_KEYS = ("flip_buyer_max", "rental_buyer_max", "buyer_max", "exit", "fee_floor", "fee_target", "max_contract",
+                  "target_contract", "emd", "reach", "viable", "drag", "assignment_net", "double_close_net", "notes")
+BLOCKED_PARCELS_ENV = "PILOT_BLOCKED_PARCELS"          # points a run (or a test) at another never-pursue list
+PILOT_BLOCK_OWNER_KINDS = frozenset({"bank", "land_bank", "institutional", "ibuyer", "government", "receiver"})
+# The seller screen's built-in minimum: config/pilot_policy.yaml `blocks:` adds to it and never removes it, so an
+# unreadable policy still screens out the plain cases (the send gate's built-in rules work the same way).
+_BUILTIN_OWNER_PATTERNS: dict[str, tuple[str, ...]] = {
+    "bank_or_lender": (r"\bbank\b(?!\s+(?:st|street|rd|road|ave|avenue|dr|drive|ln|lane|holdings|homes|properties|"
+                       r"investments?|capital|realty|rentals?|group|llc)\b)",
+                       r"\bnational\s+(?:association|assn|assoc|trust)\b",
+                       r"\bfederal\s+(?:national|home\s+loan)\s+mortgage\b",
+                       r"\b(?:fannie\s+mae|freddie\s+mac|fnma|fhlmc)\b"),
+    "land_bank": (r"\bland\s*bank\b", r"\bland\s+reutilization\b"),
+    "government": (r"\bsecretary\s+of\s+(?:housing|veterans)\b", r"\bhousing\s+and\s+urban\s+development\b"),
+    "receiver": (r"\breceiver(?:ship)?\b",),
+    "institutional_sfr": (r"\binvitation\s+homes\b", r"\bprogress\s+residential\b", r"\bamerican\s+homes\s+4\s+rent\b"),
+    "ibuyer": (r"\bopendoor\b", r"\bofferpad\b"),
+}
+_BUILTIN_LISTING_PATTERNS: dict[str, tuple[str, ...]] = {
+    "reo": (r"\breo\b", r"\breal\s+estate\s+owned\b", r"\b(?:bank|lender)[- ]?owned\b"),
+    "short_sale": (r"\bshort[\s-]*sale\b",),
+    "auction": (r"\bauction\b",),
+    "receivership": (r"\breceivership\b", r"\bcourt[- ]appointed\s+receiver\b"),
+    "land_bank_covenant": (r"\bland\s*bank\b",),
+}
+_BUILTIN_BLOCK_FLAGS = ("reo", "bank_owned", "is_foreclosure", "is_short_sale", "short_sale", "auction", "receivership",
+                        "land_bank")
+_NEG_TERM = (r"(?:short[\s-]*sales?|auctions?|reo|real\s+estate\s+owned|(?:bank|lender)[- ]?owned|foreclosures?|"
+             r"receivership|land\s*bank)")
+# Removed from listing text before the patterns run: "not a short sale or REO", "non-REO", "never been bank owned",
+# "not in receivership", "Short Sale: No", "Bank Owned - No", "Special Listing Conditions: Standard".
+_LISTING_NEGATION = re.compile(
+    r"\b(?:not|no|non|never|isn'?t)(?:[\s-]+(?:a|an|been|in|in\s+a))?[\s-]+" + _NEG_TERM
+    + r"(?:\s*(?:,|/|\bor\b|\band\b|\bnor\b)\s*(?:an?\s+)?" + _NEG_TERM + r")*"
+    + r"|\b" + _NEG_TERM + r"\s*[-:=]\s*(?:no|none|n/?a|false|standard)\b"
+    + r"|\b(?:special\s+)?(?:listing|sale)\s+(?:conditions?|type)\s*[-:=]\s*(?:none|standard|regular|normal|no)\b", re.I)
+_BLOCK_LABELS = {"bank_or_lender": "a bank or mortgage lender (REO)", "land_bank": "a land bank",
+                 "government": "a government body", "receiver": "a court receiver",
+                 "institutional_sfr": "an institutional rental operator", "ibuyer": "an iBuyer",
+                 "reo": "a bank-owned (REO) sale", "short_sale": "a short sale", "auction": "an auction sale",
+                 "receivership": "a receivership sale", "land_bank_covenant": "a land bank sale with covenants"}
+_OWNER_KIND_LABELS = {"bank": "a bank", "land_bank": "a land bank", "institutional": "an institutional owner",
+                      "ibuyer": "an iBuyer", "government": "a government body", "receiver": "a court receiver"}
+_BLOCK_CACHE: dict[str, Any] = {"key": None, "rules": None}
+_PARCEL_CACHE: dict[str, Any] = {"key": None, "ids": frozenset(), "error": None}
+
+
+def _norm_word(value: Any) -> str:
+    """'Land Bank' / 'land-bank' -> 'land_bank'."""
+    return re.sub(r"[\s-]+", "_", str(value or "").strip().lower())
+
+
+def _compile_all(patterns: Any) -> list[re.Pattern[str]]:
+    out: list[re.Pattern[str]] = []
+    for p in patterns if isinstance(patterns, (list, tuple)) else ():
+        try:
+            out.append(re.compile(str(p), re.I))
+        except re.error:
+            continue                # the policy loader refuses a file with a bad pattern; this only guards a hand-made dict
+    return out
+
+
+def _block_rules(policy: dict[str, Any]) -> dict[str, Any]:
+    """The compiled seller screen: the built-in minimum plus the policy's `blocks:` (cached per policy content)."""
+    blocks = policy.get("blocks") if isinstance(policy.get("blocks"), dict) else {}
+    key = json.dumps(blocks, sort_keys=True, default=str)
+    if _BLOCK_CACHE["key"] == key:
+        return _BLOCK_CACHE["rules"]
+
+    def merge(builtin: dict[str, tuple[str, ...]], extra: Any) -> list[tuple[str, list[re.Pattern[str]]]]:
+        cats: dict[str, list[str]] = {cat: list(pats) for cat, pats in builtin.items()}
+        for cat, pats in (extra.items() if isinstance(extra, dict) else ()):
+            have = cats.setdefault(str(cat), [])
+            have += [str(p) for p in (pats if isinstance(pats, list) else []) if str(p) not in have]
+        return [(cat, _compile_all(pats)) for cat, pats in cats.items()]
+
+    kinds = set(PILOT_BLOCK_OWNER_KINDS) | {_norm_word(k) for k in (blocks.get("owner_kinds") or []) if isinstance(k, str)}
+    flags = set(_BUILTIN_BLOCK_FLAGS) | {_norm_word(f) for f in (blocks.get("flags") or []) if isinstance(f, str)}
+    rules = {"kinds": frozenset(kinds), "flags": frozenset(flags),
+             "owner": merge(_BUILTIN_OWNER_PATTERNS, blocks.get("owner_patterns")),
+             "listing": merge(_BUILTIN_LISTING_PATTERNS, blocks.get("listing_patterns")),
+             "negations": [_LISTING_NEGATION, *_compile_all(blocks.get("listing_negations"))]}
+    _BLOCK_CACHE.update(key=key, rules=rules)
+    return rules
+
+
+def _flag_value(value: Any) -> bool:
+    """A flag's truth: True / 1 / "Y" / "yes" / "true"; "N", "no", "0", "" and None are off."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    return str(value or "").strip().lower() in ("1", "y", "yes", "true", "t")
+
+
+def _flags_on(flags: Any) -> list[str]:
+    if isinstance(flags, dict):
+        return [_norm_word(k) for k, v in flags.items() if _flag_value(v)]
+    if isinstance(flags, (list, tuple, set, frozenset)):
+        return [_norm_word(f) for f in flags if isinstance(f, str)]
+    return []
+
+
+def _parcel_key(value: Any) -> str:
+    """A parcel id without case or punctuation ('999-000001' and '999000001' are one parcel)."""
+    return re.sub(r"[^A-Z0-9]", "", str(value or "").upper())
+
+
+def _parcel_ids(data: Any) -> frozenset[str]:
+    """Parcel ids from the never-pursue file: a list (of ids or {"parcel_id": ...} rows), {"parcels": [...]}, or a mapping
+    whose keys are the ids. ValueError for anything else."""
+    if isinstance(data, dict):
+        rows = next((data[k] for k in ("parcels", "blocked", "items") if isinstance(data.get(k), list)), None)
+        if rows is None:
+            return frozenset(k for k in map(_parcel_key, data) if k)
+        data = rows
+    if not isinstance(data, list):
+        raise ValueError("expected a list of parcel ids")
+    ids = {_parcel_key(row.get("parcel_id") or row.get("id")) if isinstance(row, dict) else _parcel_key(row)
+           for row in data}
+    return frozenset(i for i in ids if i)
+
+
+def _blocked_parcels_path(policy: dict[str, Any]) -> Path:
+    from core.config import ROOT
+    env = os.environ.get(BLOCKED_PARCELS_ENV, "").strip()
+    if env:
+        return Path(env)
+    rel = Path(str(policy.get("blocked_parcels_file") or "state/blocked_parcels.json"))
+    return rel if rel.is_absolute() else ROOT / rel
+
+
+def _blocked_parcels(policy: dict[str, Any]) -> tuple[frozenset[str], str | None]:
+    """(the blocked parcel ids, None) or (empty, why the file can't be read). A missing file blocks nothing."""
+    path = _blocked_parcels_path(policy)
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return frozenset(), None
+    except OSError as exc:
+        return frozenset(), f"unreadable ({type(exc).__name__})"
+    key = (str(path), st.st_mtime_ns, st.st_size)
+    if _PARCEL_CACHE["key"] != key:
+        try:
+            ids, err = _parcel_ids(json.loads(path.read_text(encoding="utf-8"))), None
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            ids, err = frozenset(), f"unreadable ({type(exc).__name__})"
+        _PARCEL_CACHE.update(key=key, ids=ids, error=err)
+    return _PARCEL_CACHE["ids"], _PARCEL_CACHE["error"]
+
+
+def pilot_block_reason(*, owner_name: str | None = None, owner_kind: str | None = None, listing_text: str | None = None,
+                       flags: dict | None = None, parcel_id: str | None = None) -> str | None:
+    """Why the pilot never pursues this seller, or None. Checked in order:
+
+    1. owner_kind bank / land_bank / institutional / ibuyer / government / receiver (plus any the policy adds);
+    2. the owner's ENTITY name against the bank / lender, land bank, government, receiver, institutional-rental and iBuyer
+       patterns (config/pilot_policy.yaml `blocks.owner_patterns` on top of the built-in minimum);
+    3. a listing / parcel flag that is on (reo, bank_owned, is_foreclosure, is_short_sale, auction, receivership, land_bank
+       ...; "N", "no", 0 and False are off);
+    4. the listing text: REO / bank-owned, short sale, auction, receivership, land bank covenants, read after negations are
+       removed ("not a short sale", "Short Sale: No", "Special Listing Conditions: Standard");
+    5. the parcel id on the operator's never-pursue list (state/blocked_parcels.json, env PILOT_BLOCKED_PARCELS); an
+       unreadable list blocks every parcel until it is fixed.
+
+    An ordinary LLC or a person is not blocked. The reason names the category, never the owner, so it can be logged."""
+    from engine import quant_pricing as qp
+    policy = qp.pilot_policy()
+    rules = _block_rules(policy)
+    kind = _norm_word(owner_kind)
+    if kind and kind in rules["kinds"]:
+        return f"the owner is {_OWNER_KIND_LABELS.get(kind, kind.replace('_', ' '))}: not a pilot seller"
+    name = " ".join(str(owner_name or "").split())
+    if name:
+        for cat, pats in rules["owner"]:
+            if any(p.search(name) for p in pats):
+                return f"the owner's name reads as {_BLOCK_LABELS.get(cat, cat.replace('_', ' '))}: not a pilot seller"
+    for flag in _flags_on(flags):
+        if flag in rules["flags"]:
+            return f"the record is flagged {flag}: not a pilot seller"
+    text = " ".join(str(listing_text or "").split())
+    if text:
+        for neg in rules["negations"]:
+            text = neg.sub(" ", text)
+        for cat, pats in rules["listing"]:
+            for p in pats:
+                m = p.search(text)
+                if m:
+                    return f'the listing says "{m.group(0)[:40]}": {_BLOCK_LABELS.get(cat, cat.replace("_", " "))}'
+    if parcel_id is not None and str(parcel_id).strip():
+        ids, err = _blocked_parcels(policy)
+        if err:
+            return f"the blocked-parcel list is {err}: no parcel is pursued until it is fixed"
+        if _parcel_key(parcel_id) in ids:
+            return "the parcel is on the operator's blocked-parcel list"
+    return None
+
+
+def pilot_blocked_parcels_problem() -> str | None:
+    """Why the operator's never-pursue list (state/blocked_parcels.json, env PILOT_BLOCKED_PARCELS) can't be read, or None (it reads, or
+    there is no list). While it can't, pilot_block_reason blocks every parcel it is given, so a caller that records a block as final (a
+    quarantine) holds the row back and tries it again later instead: a list caught mid-edit never becomes a permanent refusal."""
+    from engine import quant_pricing as qp
+    return _blocked_parcels(qp.pilot_policy())[1]
+
+
+def _pilot_num(value: Any) -> float | None:
+    """A finite number from a number or a numeric string ("1,250", "$900"); None otherwise (a bool is not a number)."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        f = float(value)
+    else:
+        try:
+            f = float(re.sub(r"[\s$,]", "", str(value)))
+        except ValueError:
+            return None
+    return f if math.isfinite(f) else None
+
+
+def pilot_emd(price: float) -> int:
+    """The refundable earnest money on a contract at `price` (Dec 2026 policy, config/pilot_policy.yaml `emd:`): the small
+    amount (500) under the break price (150,000), the large one (1,000) at or above it; wired to the named title company
+    within 3 business days of the Effective Date. ValueError for a price that is not a positive number."""
+    p = _pilot_num(price)
+    if p is None or p <= 0:
+        raise ValueError("pilot_emd needs a positive contract price")
+    from engine import quant_pricing as qp
+    pol = qp.pilot_policy()
+    small, large = qp.pilot_knob("emd.small", pol), qp.pilot_knob("emd.large", pol)
+    return int(round(small if p < qp.pilot_knob("emd.break_price", pol) else large))
+
+
+def _fmr_rents(fmr: Any, low: float, high: float) -> dict[int, float]:
+    """{bedrooms 0-4: monthly rent} from {"0": 900, ...}, {0: 900, ...}, {"3BR": ...} or a whole hud_fmr() result
+    ({"rents": {...}}). A rent outside low..high (engine/rental_yield's sanity band) is left out."""
+    if isinstance(fmr, dict) and isinstance(fmr.get("rents"), dict):
+        fmr = fmr["rents"]
+    out: dict[int, float] = {}
+    for key, value in (fmr.items() if isinstance(fmr, dict) else ()):
+        m = re.fullmatch(r"\s*([0-4])\s*(?:br|bd|bed|beds|bedrooms?)?\s*", str(key), re.I)
+        n = _pilot_num(value)
+        if m and n is not None and low <= n <= high:
+            out[int(m.group(1))] = n
+    return out
+
+
+def _flood_status(flood: Any) -> tuple[str, str]:
+    """("flagged" | "clear" | "unknown", the zone) from the flood_zone() result; anything else is unknown."""
+    if not isinstance(flood, dict):
+        return "unknown", ""
+    status = str(flood.get("status") or "").strip().lower()
+    return (status if status in ("flagged", "clear") else "unknown"), str(flood.get("zone") or "").strip()
+
+
+def _dec2026_rental(arv: float, rehab: float, units: int, beds: Any, fmr_rents: Any, annual_taxes: Any,
+                    flood_flagged: bool, policy: dict[str, Any]) -> tuple[int | None, dict[str, Any] | None, list[str]]:
+    """The rental exit. Source formula: engine/rental_yield.rental_yield (min(arv_ceiling x ARV, NOI / cap_rate) - rehab -
+    reserve x units, floored to the 1,000), replicated because its inputs differ here: a HUD FMR by bedroom count instead of
+    a SAFMR table by ZIP, the listing's annual taxes instead of millage x SEV, a vacancy deduction and flood insurance."""
+    from engine import quant_pricing as qp
+    from engine.rental_yield import MAX_RENT, MIN_RENT, floor_1000
+
+    def knob(key: str) -> float:
+        return qp.pilot_knob(key, policy)
+
+    rents = _fmr_rents(fmr_rents, MIN_RENT, MAX_RENT)
+    if not rents:
+        return None, None, ["rental exit: no HUD FMR rents, so no rental number"]
+    notes: list[str] = []
+    b = _pilot_num(beds)
+    if b is None or b < 0:
+        per_unit = int(knob("rental.beds_when_unknown" if units == 1 else "rental.unit_beds_when_unknown"))
+        notes.append(f"bedrooms unknown: {per_unit} assumed" + (" per unit" if units > 1 else ""))
+    elif units == 1:
+        per_unit = int(b)
+    else:
+        per_unit = int(b) // units
+        notes.append(f"{int(b)} bedrooms over {units} units: {per_unit} per unit")
+    if per_unit > 4:
+        notes.append(f"{per_unit} bedrooms priced at the 4-bedroom rent")
+        per_unit = 4
+    rent = rents.get(per_unit)
+    if rent is None:
+        return None, None, notes + [f"rental exit: no {per_unit}-bedroom FMR, so no rental number"]
+    vacancy, opex_share, cap_rate = knob("rental.vacancy"), knob("rental.opex_share"), knob("rental.cap_rate")
+    arv_ceiling, reserve = knob("rental.arv_ceiling"), knob("rental.per_unit_reserve")
+    gross = rent * units * 12
+    effective = gross * (1 - vacancy)
+    opex = opex_share * effective
+    t = _pilot_num(annual_taxes)
+    if t is not None and t > 0:
+        taxes, tax_note = t, "the listing's annual taxes"
+    else:
+        rate = knob("rental.tax_rate_when_unknown")
+        taxes, tax_note = rate * arv, f"taxes unknown: {rate:.1%} of ARV assumed"
+    insurance = knob("flood.rental_insurance_per_year") if flood_flagged else 0.0
+    noi = effective - opex - taxes - insurance
+    cap_value = max(noi, 0.0) / cap_rate
+    arv_cap = arv_ceiling * arv
+    raw = min(cap_value, arv_cap) - rehab - reserve * units
+    rental_max = floor_1000(raw) if raw > 0 else 0
+    detail = {"bedrooms_per_unit": per_unit, "monthly_rent": round(rent, 2), "units": units, "gross_rent": round(gross, 2),
+              "vacancy": vacancy, "operating_costs": round(opex, 2), "taxes": round(taxes, 2),
+              "flood_insurance": round(insurance, 2), "noi": round(noi, 2), "cap_rate": cap_rate,
+              "cap_value": round(cap_value, 2), "arv_ceiling_value": round(arv_cap, 2),
+              "binding": "cap" if cap_value < arv_cap else "arv", "reserve": round(reserve * units, 2)}
+    notes.append(f"rental exit: {per_unit}-bedroom FMR {rent:,.0f} x {units} unit(s) x 12 = {gross:,.0f}; less {vacancy:.0%} "
+                 f"vacancy, {opex_share:.0%} operating costs (taxes not inside), taxes {taxes:,.0f} ({tax_note})"
+                 + (f", flood insurance {insurance:,.0f}" if insurance else "")
+                 + f": NOI {noi:,.0f}; at a {cap_rate:.0%} cap {cap_value:,.0f}, held to {arv_ceiling:.0%} of ARV "
+                 f"({arv_cap:,.0f}); less rehab {rehab:,.0f} and a {reserve:,.0f}-per-unit reserve = {rental_max:,}")
+    return rental_max, detail, notes
+
+
+def dec2026_dual_exit(*, arv: float, rehab: float, ask: float, state: str, county: str | None = None, units: int = 1,
+                      beds: int | None = None, fmr_rents: dict | None = None, annual_taxes: float | None = None,
+                      flood: dict | None = None, velocity_haircut_pct: float = 0.0,
+                      funding: str = "closed_title") -> dict[str, Any]:
+    """Two exits for one house under the Dec 2026 policy, and the contract prices that leave our fee.
+
+    flip      flip_arv = ARV x (1 - velocity_haircut_pct - the flood haircut when flood["status"] is "flagged");
+              flip_buyer_max = 0.70 x flip_arv - rehab, floored to the 1,000 (0 when negative)
+    rental    rent = the HUD FMR for the bedroom count x units x 12 (bedrooms: `beds`, a 2-4 unit building's total split
+              evenly per unit and rounded down; 3 for a house / 2 a unit when unknown; capped at 4), less vacancy, less
+              the operating-cost share (taxes not inside), less taxes (annual_taxes, else 2.5% of ARV, noted) and flood
+              insurance when flagged = NOI; rental_buyer_max = min(0.78 x ARV, NOI / 0.09) - rehab - 3,000 x units,
+              floored to the 1,000 (the engine/rental_yield.py formula); None without FMR rents
+    buyer_max = the larger exit (exit "flip" or "rental"; a tie is "flip"; None when neither is above 0);
+    fee_target = 5% of buyer_max held to 3,500 .. 8,000; max_contract = buyer_max - the 2,500 fee floor and
+    target_contract = buyer_max - fee_target (never below 0); emd = pilot_emd(target_contract); reach = max_contract / ask;
+    viable = max_contract > 0, target_contract > 0 and reach >= reach_min (0.70); drag = closing_drag_2026 on the target
+    contract; assignment_net = buyer_max - target_contract; double_close_net = assignment_net - double_close_costs(target
+    contract to buyer_max, `funding`)["total"] (None when the state has no deed costs on file).
+
+    Every number comes from config/pilot_policy.yaml (its built-in copies while no policy is active) and every assumption is
+    a line in `notes`. Never raises on missing data (no ARV, rehab, ask or rents: the affected numbers are None and viable is
+    False); a funding name other than closed_title / transactional is a caller's bug (ValueError). Works for any state:
+    nothing here reads the state profiles (a state without deed costs on file has no drag and no double-close net)."""
+    from engine import quant_pricing as qp
+    from engine.rental_yield import floor_1000
+    mode = qp.funding_mode(funding)
+    pol = qp.pilot_policy()
+
+    def knob(key: str) -> float:
+        return qp.pilot_knob(key, pol)
+
+    notes: list[str] = []
+    out: dict[str, Any] = {key: None for key in DUAL_EXIT_KEYS}
+    out.update(viable=False, notes=notes, policy=str(pol.get("name") or "built-in"), flip_arv=None, rental_detail=None,
+               double_close=None)
+    if not pol:
+        notes.append("no active pilot policy (config/pilot_policy.yaml): the built-in Dec 2026 numbers are used")
+    a, r, ask_n = _pilot_num(arv), _pilot_num(rehab), _pilot_num(ask)
+    if a is None or a <= 0:
+        notes.append("no ARV: nothing to price")
+        return out
+    if r is None or r < 0:
+        notes.append("no rehab figure: nothing to price")
+        return out
+    u = _pilot_num(units)
+    if u is None or u < 1 or u != int(u):
+        n_units = 1
+        notes.append("unit count unknown: 1 assumed")
+    else:
+        n_units = int(u)
+        if n_units > 4:
+            notes.append(f"{n_units} units is outside the pilot's 1-4 unit houses")
+    # the flip exit, after the market-velocity and flood haircuts
+    cap = knob("velocity.total_cap")
+    vh_in = _pilot_num(velocity_haircut_pct)
+    vh = min(max(vh_in or 0.0, 0.0), cap)
+    if vh_in is None:
+        notes.append("no market-velocity figure: no velocity haircut")
+    elif vh != vh_in:
+        notes.append(f"velocity haircut {vh_in:g} held to {vh:.1%} (0 to the {cap:.0%} cap)")
+    status, zone = _flood_status(flood)
+    fh = knob("flood.flip_arv_haircut") if status == "flagged" else 0.0
+    if status == "flagged":
+        notes.append(f"flood zone flagged{f' (zone {zone})' if zone else ''}: flip ARV less {fh:.0%}, rental flood insurance "
+                     f"{knob('flood.rental_insurance_per_year'):,.0f} a year")
+    elif status == "clear":
+        notes.append("flood zone clear: no flood adjustment")
+    else:
+        notes.append("flood status unknown: no flood adjustment (FEMA's map is never automated; check it by hand)")
+    flip_arv = a * (1 - vh - fh)
+    multiple = knob("flip.arv_multiple")
+    flip_max = max(floor_1000(multiple * flip_arv - r), 0)
+    out["flip_arv"] = round(flip_arv, 2)
+    notes.append(f"flip exit: {multiple:.0%} x ARV {a:,.0f} less a {vh:.1%} market-velocity haircut"
+                 + (f" and the {fh:.0%} flood haircut" if fh else "")
+                 + f" = {multiple * flip_arv:,.0f}, less rehab {r:,.0f} = {flip_max:,}")
+    # the rental exit
+    rental_max, detail, rental_notes = _dec2026_rental(a, r, n_units, beds, fmr_rents, annual_taxes, status == "flagged", pol)
+    notes += rental_notes
+    out["rental_detail"] = detail
+    buyer_max = max(flip_max, rental_max if rental_max is not None else 0)
+    exit_name = None if buyer_max <= 0 else ("rental" if rental_max is not None and rental_max > flip_max else "flip")
+    out.update(flip_buyer_max=flip_max, rental_buyer_max=rental_max, buyer_max=buyer_max, exit=exit_name)
+    notes.append(f"exit: {exit_name or 'none'} (buyer max {buyer_max:,}: flip {flip_max:,}, rental "
+                 f"{'none' if rental_max is None else format(rental_max, ',')})")
+    # our fee and the contract prices
+    fee_floor = int(round(knob("fees.floor")))
+    low, high, share = knob("fees.target_low"), knob("fees.target_high"), knob("fees.target_share_of_buyer_max")
+    fee_target = int(round(min(max(share * buyer_max, low), high)))
+    max_contract, target_contract = max(buyer_max - fee_floor, 0), max(buyer_max - fee_target, 0)
+    out.update(fee_floor=fee_floor, fee_target=fee_target, max_contract=max_contract, target_contract=target_contract)
+    notes.append(f"fee: floor {fee_floor:,}; target {share:.0%} of the buyer max held to {low:,.0f}-{high:,.0f} = "
+                 f"{fee_target:,}; max contract {max_contract:,}, target contract {target_contract:,}")
+    reach_min = knob("reach_min")
+    reach = max_contract / ask_n if ask_n and ask_n > 0 else None
+    if reach is None:
+        notes.append("no ask: no reach, so not viable")
+    else:
+        out["reach"] = round(reach, 4)
+        notes.append(f"reach: max contract {max_contract:,} / ask {ask_n:,.0f} = {reach:.1%} (viable from {reach_min:.0%})")
+    out["viable"] = bool(max_contract > 0 and target_contract > 0 and reach is not None and reach + 1e-9 >= reach_min)
+    if target_contract <= 0:
+        notes.append("no contract price leaves the fee: nothing to sign")
+        return out
+    out["emd"] = pilot_emd(target_contract)
+    notes.append(f"earnest money {out['emd']:,} on a {target_contract:,} contract (refundable, due within "
+                 f"{knob('emd.due_business_days'):.0f} business days of the Effective Date)")
+    drag = qp.closing_drag_2026(state, county, target_contract)
+    out["drag"] = drag
+    if drag["total"] is None:
+        notes.append(f"deed costs: none on file for {drag['state'] or 'this state'}")
+    else:
+        notes.append(f"deed costs on the {target_contract:,} contract: seller {drag['seller_tax'] + drag['seller_fixed']:,.2f}, "
+                     f"buyer {drag['buyer_fixed']:,.2f}" + ("" if drag["complete"] else " (some charges not on file)"))
+    out["assignment_net"] = buyer_max - target_contract
+    dc = qp.double_close_costs(state, county, target_contract, buyer_max, funding=mode)
+    out["double_close"] = dc
+    if dc["total"] is None:
+        notes.append("double close: no deed costs on file for this state, so no net")
+    else:
+        out["double_close_net"] = round(out["assignment_net"] - dc["total"], 2)
+        notes.append(f"assignment nets {out['assignment_net']:,}; a {mode.replace('_', ' ')} double close nets "
+                     f"{out['double_close_net']:,.2f} after {dc['total']:,.2f} in deed costs and funding"
+                     + ("" if dc["viable"] else " (not viable in this state)"))
+    return out

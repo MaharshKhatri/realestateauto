@@ -21,11 +21,14 @@ What it does and does not do:
   * it remembers each listing's price and status in data/sniper/seen.json, so a BOM or a drop is seen the day it happens. The first day it can only use what
     the listing itself states (a pending date, an original list price); the memory fills in from the second day;
   * an opener carries no price, no offer and no number; an Indiana opener carries the statutory sentence; every gate (state, role inbox, MX, current
-    brokerage, REO, already-written) runs before anything is staged.
+    brokerage, REO, already-written) runs before anything is staged;
+  * the opener text is the shared Touch-1 copy (engine/free_lead_sourcing.py, loaded only when an item is built); when that module or its text is
+    unavailable, or the text would fail a send gate, the sniper's own opener is used (the item's `sniper.copy` says which).
 """
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import re
 import sys
@@ -230,8 +233,30 @@ def agent_of(row: dict[str, Any]) -> dict[str, str]:
             "office_email": str(office.get("email") or "").strip().lower(), "broker": str(broker.get("name") or "").strip()}
 
 
+def shared_touch1(agent_name: str, street: str, city: str, state: str, zip_code: str, signals: list[str], *, cleared: bool = False) -> str | None:
+    """The shared Touch-1 listing copy (engine/free_lead_sourcing.touch1_listing_body), the same opener the research-pack importer and the
+    queue refill stage. Imported here and not at load, so a problem in that module never stops the sniper. None when the module or its text
+    is unavailable, or when the text (with any state disclosure added) would fail the sender's copy rules or state gate: the caller then uses
+    `opener_body`, the sniper's own copy, exactly as before. `cleared` is the target's attorney clearance (FL / KS), which the staged item
+    carries too, so a cleared target is judged on its text and never loses the shared copy to a rule about the item."""
+    try:
+        fls = importlib.import_module("engine.free_lead_sourcing")
+        body = fls.touch1_listing_body({"agent_name": agent_name, "street": street, "city": city, "state": state, "zip": zip_code,
+                                        **({"property_class": "land"} if "LAND" in signals else {})})
+    except Exception:                                           # noqa: BLE001 - any failure there means "use the sniper's own opener"
+        return None
+    if not isinstance(body, str) or not body.strip():
+        return None
+    body = na.ensure_state_disclosure(body, state, sg.LISTING_INQUIRY)
+    probe = {"state": state, "zip": zip_code, "city": city, "body": body, **({"attorney_cleared": True} if cleared else {})}
+    if na.copy_problems(na.clean_footer(body)) or na.state_block(probe):
+        return None
+    return body
+
+
 def opener_body(first: str, street: str, city: str, signals: list[str], tail: str) -> str:
-    """Two sentences and a question, no price: what the listing's own history says, who we are, and "is it still available". `tail` is the sign-off."""
+    """Two sentences and a question, no price: what the listing's own history says, who we are, and "is it still available". `tail` is the sign-off.
+    The fallback copy: `candidate_item` uses it only when `shared_touch1` has no usable text."""
     land = "LAND" in signals
     what = "the lot" if land else "it"
     if "BOM" in signals:
@@ -263,7 +288,9 @@ def candidate_item(row: dict[str, Any], signals: list[str], agent: dict[str, str
     state = str(row.get("state") or "").upper()
     street, city = str(row.get("address") or "").strip(), str(row.get("city") or "").strip()
     raw = strip_photos(row.get("raw") or {})
-    body = opener_body(hc.first_name(agent["name"]) or "there", street, city, signals, tail)
+    body, copy = shared_touch1(agent["name"], street, city, state, str(row.get("zip") or ""), signals, cleared=row.get("attorney_cleared") is True), "touch1"
+    if body is None:
+        body, copy = opener_body(hc.first_name(agent["name"]) or "there", street, city, signals, tail), "sniper"
     body = na.ensure_state_disclosure(body, state, sg.LISTING_INQUIRY)
     slug = re.sub(r"[^a-z0-9]+", "-", f"{street}".lower()).strip("-")[:28]
     pruned = {"details": raw.get("details"), "tags": raw.get("tags"), "flags": raw.get("flags"), "description": {"text": row.get("description")}}
@@ -271,7 +298,7 @@ def candidate_item(row: dict[str, Any], signals: list[str], agent: dict[str, str
             "address": f"{street}, {city}, {state} {row.get('zip')}", "ask": row.get("list_price"), "to": agent["email"], "agent_name": agent["name"], "subject": street, "status": "queued",
             "body": body, "boost": rank_boost(signals, row), "source": "listing_sniper",
             "sniper": {"signals": signals, "listing_id": listing_key(row), "agent_phone": agent["phone"], "office": agent["office"], "staged": na.utc_iso(now),
-                       "metrics": row.get("_metrics") or {}, "property_type": str(row.get("property_type") or "")},
+                       "metrics": row.get("_metrics") or {}, "property_type": str(row.get("property_type") or ""), "copy": copy},
             "audit": {"office": {"name": agent["office"], "email": agent["office_email"]}, "broker": {"name": agent["broker"]}, "raw": pruned}}
     if state in na.CENTRAL:
         item["timezone"] = "America/Chicago"
