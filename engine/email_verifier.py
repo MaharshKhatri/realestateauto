@@ -85,6 +85,8 @@ def classify_campaignkit(d: dict) -> str:
         row = d["data"][0]
     elif isinstance(d.get("data"), dict):
         row = d["data"]
+    if isinstance(row.get("result"), dict):                       # the live shape: results[0].result.{classifier, score, description}
+        row = row["result"]
     classifier = str(row.get("classifier", "")).lower()
     desc = row.get("description", "")
     desc = " ".join(map(str, desc)) if isinstance(desc, (list, tuple)) else str(desc)

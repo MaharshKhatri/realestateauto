@@ -4438,3 +4438,14 @@ def test_millionverifier_answers_map_to_our_verdicts_and_errors_fall_through():
     with pytest.raises(v.ProviderError):
         v.classify_millionverifier({"result": "error", "error": "insufficient credits"})
     assert [name for name, _env, _fn in v.PROVIDERS] == ["myemailverifier", "emailable", "campaignkit", "millionverifier"]
+
+
+def test_campaignkit_is_read_from_its_live_response_shape():
+    from engine import email_verifier as v
+
+    live = {"creditsUsed": 1, "results": [{"email": "a@x.test", "result": {"classifier": "risky", "score": 7, "description": ["catchAll", "role"]}}]}
+    assert v.classify_campaignkit(live) == v.CATCH_ALL
+    live["results"][0]["result"] = {"classifier": "valid", "score": 10, "description": []}
+    assert v.classify_campaignkit(live) == v.SAFE
+    live["results"][0]["result"] = {"classifier": "invalid", "score": 0, "description": ["mailboxNotFound"]}
+    assert v.classify_campaignkit(live) == v.INVALID
