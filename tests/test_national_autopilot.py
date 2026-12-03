@@ -69,6 +69,9 @@ def na(tmp_path, monkeypatch):
     monkeypatch.setattr(mi_deal_counter, "COUNTER_PATH", tmp_path / "mi_principal_deals.json")      # a test never reads the operator's real Michigan counter
     mod.real_read_sent_index = mod.read_sent_index              # the fixture stubs it; one test exercises the real parser
     mod.TOUCH2_ENABLED = False                                   # the Touch-2 tests turn it on
+    # the scheduling tests were written for the earlier numbers; the 2026-12-03 ramp / bounce rules have their own tests at the end
+    mod.DAILY_CAP, mod.BOUNCE_RATE_LIMIT, mod.MIN_SENDS_FOR_RATE = 25, 0.04, 20
+    mod.BRAKE_COOLDOWN_HOURS, mod.GLOBAL_GAP_SECONDS = (), (60, 150)
     mod.HOT_ALERTS = False                                       # the [HOT] subject / desktop alert has its own tests; the legacy subject tests stay exact
     mod.HOT_NOTIFY = False                                       # never a real macOS notification from a test
     mod.HOT_LOG_PATH = Path(os.environ["NATIONAL_AUTOPILOT_DROPS"]) / "hot_replies.log"
@@ -4366,3 +4369,72 @@ def test_sniper_phone_list_leaves_out_bank_owned_houses_and_agents_who_asked_us_
     import shutil
     shutil.rmtree(Path(__file__).parent / "_tmp_sniper", ignore_errors=True)
     assert "| 1 | 9 B St, Detroit, MI | 48227 | STALE (e-mail refused) | $45,000 | 90 | - | 0.5 | Pat | Acme Realty | (313) 555-0100 |" in text
+
+
+# -- 2026-12-03: the Workspace ramp, the 2% brake that lifts by itself, and the verification gate -----------------------------------
+def _new_rules(na):
+    na.DAILY_CAP, na.BOUNCE_RATE_LIMIT, na.MIN_SENDS_FOR_RATE, na.BRAKE_COOLDOWN_HOURS = 20, 0.02, 10, (48, 120)
+
+
+def test_a_workspace_seat_ramps_by_sending_day_and_gmail_stays_at_twenty(na):
+    _new_rules(na)
+    seat = na.Account("pool5", "maharsh@khatriacquisitions.com", "pw")
+    st, start = {"sends": [], "accounts": {}}, datetime(2026, 12, 3, 9, 0, tzinfo=ET)
+    caps, day = [], start
+    while len(caps) < 15:
+        if day.weekday() != 6:                                     # Sunday: nothing goes, and the seat doesn't age
+            caps.append(na.account_cap(seat, st, day))
+            st["sends"].append({"account": "pool5", "timestamp": na.utc_iso(day), "status": "sent", "to": f"a{len(caps)}@x.test"})
+        day += timedelta(days=1)
+    assert caps == [8, 9, 10, 18, 19, 20, 22, 30, 31, 32, 33, 34, 35, 35, 35]
+    assert na.account_cap(na.Account("primary", "o@gmail.com", "pw", True), {"sends": [], "accounts": {}}, start) == 20
+
+
+def test_over_two_percent_bounces_pauses_one_mailbox_and_it_comes_back_by_itself(na):
+    _new_rules(na)
+    now = datetime(2026, 12, 7, 12, 0, tzinfo=ET)
+    sends = [{"account": "pool1", "timestamp": na.utc_iso(now - timedelta(hours=30 + i)), "status": "sent", "to": f"a{i}@x.test"} for i in range(19)]
+    st = {"sends": sends, "bounce_events": [], "bounced": {}, "accounts": {}, "paused": None, "backoff": {}}
+    na.record_bounce(st, "a0@x.test", "hard", now, account="pool1")
+    assert "hard bounces" in na.pause_active(st, now, "pool1")["why"]
+    assert na.pause_active(st, now + timedelta(hours=47), "pool1")
+    assert na.pause_active(st, now + timedelta(hours=49), "pool1") is None                    # 48-hour cooldown
+    assert na.check_bounce_rules(st, now + timedelta(hours=49), "pool1") is None              # the count started again
+    old = {"until": None, "why": "hard bounces 1/19 (5.3%) in 7 days is over 4%", "set": na.utc_iso(now - timedelta(days=6))}
+    st["accounts"]["pool2"] = {"paused": old}
+    assert na.pause_active(st, now, "pool2") is None                                          # a brake from before cooldowns expires too
+
+
+def test_the_third_brake_in_two_weeks_waits_for_the_operator(na):
+    _new_rules(na)
+    st = {"sends": [], "accounts": {}, "paused": None}
+    now = datetime(2026, 12, 7, 12, 0, tzinfo=ET)
+    for days in (0, 3, 9):
+        na.set_brake(st, "hard bounces 1/20", now + timedelta(days=days), "pool3")
+    assert na.pause_active(st, now + timedelta(days=40), "pool3")["manual"] is True
+
+
+def test_a_workspace_seat_never_writes_to_an_unverified_address(na, monkeypatch):
+    from engine import email_verifier
+
+    verdicts = {"bad@x.test": email_verifier.INVALID, "maybe@x.test": email_verifier.CATCH_ALL, "good@x.test": email_verifier.SAFE}
+    monkeypatch.setattr(na, "VERIFY_AT_SEND", True)
+    monkeypatch.setattr(email_verifier, "verify", lambda to, cache_path=None: {"verdict": verdicts[to]})
+    assert na.recipient_verdict({"to": "bad@x.test"}) == na.VERDICT_INVALID == email_verifier.INVALID
+    assert na.VERDICT_SAFE == email_verifier.SAFE
+    ctx = na.Context(st={}, sent=na.SentIndex(), need_safe=True)
+    monkeypatch.setattr(na, "refusal", lambda it, c, now: None)
+    queue = [{"id": "1", "to": "maybe@x.test", "street_key": "a"}, {"id": "2", "to": "good@x.test", "street_key": "b"}]
+    item, refused = na.pick_next(queue, ctx, datetime(2026, 12, 7, 12, 0, tzinfo=ET), {})
+    assert item["id"] == "2" and refused[0][1] == "hold"
+
+
+def test_millionverifier_answers_map_to_our_verdicts_and_errors_fall_through():
+    from engine import email_verifier as v
+
+    assert v.classify_millionverifier({"result": "ok"}) == v.SAFE
+    assert v.classify_millionverifier({"result": "catch_all"}) == v.CATCH_ALL
+    assert v.classify_millionverifier({"result": "invalid"}) == v.INVALID
+    with pytest.raises(v.ProviderError):
+        v.classify_millionverifier({"result": "error", "error": "insufficient credits"})
+    assert [name for name, _env, _fn in v.PROVIDERS] == ["myemailverifier", "emailable", "campaignkit", "millionverifier"]

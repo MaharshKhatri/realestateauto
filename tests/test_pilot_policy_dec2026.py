@@ -74,9 +74,9 @@ def test_the_policy_loads_whole_and_is_named_by_the_state_profiles_line():
                               "rentcast_calls_month": 45}
     assert pol["queue"] == {"target_depth": 40, "max_new_per_refill": 15}
     pacing = pol["pacing"]
-    assert (pacing["pool1"], pacing["pool4"], pacing["primary"]) == (18, 18, "reserved")
-    assert pacing["pool2"] == pacing["pool3"] == {"reply_only_until_bounce_below": 0.02, "then": 12, "ramp_to": 18}
-    assert pacing["pool5_plus_ramp"] == [3, 5, 10, 15, 20, 30] and pacing["pool5_plus_ramp_days"] == 14
+    assert [pacing[k] for k in ("primary", "pool1", "pool2", "pool3", "pool4")] == [20] * 5          # 2026-12-03: nothing reserved or held
+    from scripts import national_autopilot as na
+    assert tuple(pacing["pool5_plus_ramp"]) == na.WORKSPACE_RAMP and pacing["pool5_plus_ramp_days"] == 14
     assert pol["blocked_parcels_file"] == "state/blocked_parcels.json"
     assert set(pol["blocks"]["owner_kinds"]) == set(om.PILOT_BLOCK_OWNER_KINDS)
     assert set(pol["closing"]) == {"OH", "IN", "MI", "TX", "NJ"}

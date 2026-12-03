@@ -82,6 +82,8 @@ def check(api: Callable[..., tuple[int, dict[str, Any]]] = call, *, now: datetim
 
 
 def main() -> int:
+    from core.config import load_dotenv
+    load_dotenv()                                              # the ntfy topic lives in the project .env, not the webhook's env file
     missing = [k for k in ("TELNYX_API_KEY", "SMS_FROM_NUMBER", "TELNYX_CAMPAIGN_ID") if not os.environ.get(k)]
     if missing:
         print("not configured:", ", ".join(missing))

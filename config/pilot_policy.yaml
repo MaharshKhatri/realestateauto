@@ -138,15 +138,16 @@ queue:
   target_depth: 40                        # unsent pilot deals kept in the queue
   max_new_per_refill: 15
 
-# Cold first touches a day per mailbox.
+# Cold first touches a day per mailbox (operator 2026-12-03). The sender enforces its own caps and bounce brake
+# (scripts/national_autopilot.py: DAILY_CAP, WORKSPACE_RAMP, BOUNCE_RATE_LIMIT); no mailbox is reserved or held by this file.
 pacing:
-  primary: reserved                       # the operator's own sends
-  pool1: 18
-  pool4: 18
-  pool2: {reply_only_until_bounce_below: 0.02, then: 12, ramp_to: 18}   # answers only, until its 7-day bounce rate is under 2%
-  pool3: {reply_only_until_bounce_below: 0.02, then: 12, ramp_to: 18}
-  pool5_plus_ramp: [3, 5, 10, 15, 20, 30] # a new mailbox's daily caps, one step after another ...
-  pool5_plus_ramp_days: 14                # ... over its first 14 days
+  primary: 20
+  pool1: 20
+  pool2: 20
+  pool3: 20
+  pool4: 20
+  pool5_plus_ramp: [8, 9, 10, 18, 19, 20, 22, 30, 31, 32, 33, 34, 35, 35]  # by sending day on the Workspace seats
+  pool5_plus_ramp_days: 14
 
 # Sellers the pilot never pursues (engine/offer_math.pilot_block_reason): bank / REO, auction, court receivership, land bank
 # covenants, institutional rental operators and iBuyers, government. Patterns are case-insensitive regular expressions, read on

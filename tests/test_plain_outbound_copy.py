@@ -145,3 +145,28 @@ def test_texts_queue_until_the_carriers_provision_the_campaign(tmp_path, monkeyp
     tc.write_gate(gate)
     assert gate["provisioned"] and campaign_open(tmp_path) and calls.count("POST") == 1
     assert tc.check(lambda *a, **k: (0, {}))["provisioned"]                     # an unreachable API changes nothing
+
+
+def test_the_text_follow_up_list_is_agents_a_day_old_who_have_not_answered(monkeypatch):
+    from datetime import datetime, timedelta
+
+    import sms_followups as sf
+
+    now = datetime(2026, 12, 4, 11, 0, tzinfo=sf.na.ET)
+    account = sf.na.Account("primary", "o@gmail.com", "pw", True)
+    monkeypatch.setattr(sf.na, "load_accounts", lambda: [account])
+    monkeypatch.setattr(sf.na, "suppression_reason", lambda to, when: None)
+
+    def rec(n, hours, **extra):
+        return {"item": str(n), "to": f"a{n}@x.test", "street": f"{n} Oak St", "state": "OH", "track": "deal", "status": "sent",
+                "account": "primary", "message_id": f"<{n}@x>", "timestamp": sf.na.utc_iso(now - timedelta(hours=hours)), **extra}
+
+    st = {"sends": [rec(1, 30), rec(2, 5), rec(3, 60), rec(4, 30), rec(5, 30, kind="touch2")], "do_not_contact_phones": []}
+    queue = [{"id": str(n), "agent_name": "Pat Sample", "phone": f"(555) 000-000{n}"} for n in range(1, 6)]
+    answered = [{"kind": "mail", "from": "a4@x.test", "subject": "Re: 4 Oak St", "date": now - timedelta(hours=2), "folder": "inbox",
+                 "message_id": "<r@x>", "in_reply_to": "<4@x>", "references": "<4@x>"}]
+    monkeypatch.setattr(sf.na, "responded", lambda r, box, own: r["item"] == "4" and bool(box))
+    rows = sf.due(now, st, queue, {"primary": answered})
+    assert [r["street"] for r in rows] == ["1 Oak St"]
+    assert rows[0]["text"].startswith("Hi Pat,") and "STOP" not in rows[0]["text"] and "$" not in rows[0]["text"]
+    assert sf.due(now, st, queue, {}) == []                       # an unreadable inbox: nobody is listed

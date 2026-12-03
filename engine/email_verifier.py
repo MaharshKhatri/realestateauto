@@ -1,6 +1,6 @@
 """Fail-closed e-mail verifier with a 30-day SQLite cache.
 
-Providers (in order): MyEmailVerifier, Emailable, CampaignKit. A provider that
+Providers (in order): MyEmailVerifier, Emailable, CampaignKit, MillionVerifier. A provider that
 errors, times out or is out of quota falls through to the next one; if none
 answers the result is UNVERIFIED_FAIL_CLOSED. Nothing but SAFE_TO_EMAIL may be
 cold-mailed.
@@ -116,10 +116,29 @@ def _campaignkit(email: str, key: str) -> str:
     return classify_campaignkit(_get_json(r))
 
 
+def classify_millionverifier(d: dict) -> str:
+    result = str(d.get("result", "")).strip().lower()
+    if str(d.get("error") or "").strip():
+        raise ProviderError("millionverifier error")                  # no credits / bad key -> next provider
+    if result in {"invalid", "disposable"}:
+        return INVALID
+    if result in {"catch_all", "unknown"}:
+        return CATCH_ALL
+    if result == "ok":
+        return SAFE
+    raise ProviderError(f"unrecognised result {result!r}")
+
+
+def _millionverifier(email: str, key: str) -> str:
+    r = requests.get("https://api.millionverifier.com/api/v3/", params={"api": key, "email": email, "timeout": 10}, timeout=TIMEOUT)
+    return classify_millionverifier(_get_json(r))
+
+
 PROVIDERS: list[tuple[str, str, Callable[[str, str], str]]] = [
     ("myemailverifier", "MEV_API_KEY", _mev),
     ("emailable", "EMAILABLE_API_KEY", _emailable),
     ("campaignkit", "CAMPAIGNKIT_API_KEY", _campaignkit),
+    ("millionverifier", "MILLIONVERIFIER_API_KEY", _millionverifier),
 ]
 
 

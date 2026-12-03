@@ -104,7 +104,7 @@ STATE_DIR = Path(os.environ.get("NATIONAL_AUTOPILOT_STATE_DIR") or (DROPS / "sta
 OWNER_DIR = Path(os.environ.get("NATIONAL_AUTOPILOT_OWNER_DIR") or ROOT / "data")   # data/CLOUD_ACTIVE / data/MAC_ACTIVE: which machine owns the queue
 
 # -- tunables (the operator's numbers) ---------------------------------------------------------------------------------------
-DAILY_CAP = 25                          # cold national sends per rolling 24 h (was 45 until 2026-11-21: week-1 warm-up)
+DAILY_CAP = 20                          # cold sends per rolling 24 h from an established Gmail mailbox (operator 2026-12-03: 15-20 each)
 WINDOW_START = (8, 30)                  # ET: the outer bounds (health check, digests); COLD_HOURS below decides when a COLD e-mail may go
 WINDOW_END = (18, 30)
 # Cold hours (operator 2026-11-29: protect the Gmail sender reputation): Monday-Friday 8:30 AM-5:30 PM ET, Saturday morning 8:30-11:30 AM, NEVER Sunday.
@@ -129,8 +129,8 @@ HOT_LOG_PATH = ROOT / "logs" / "hot_replies.log"
 GV_PATH = DROPS / "gv_texts.json"                      # Google Voice: {"phones": {phone10: [agent...]}, "events": [...]}; numbers, street keys and Message-IDs only, never text
 POLL_START = (8, 0)
 POLL_END = (21, 0)
-MIN_SENDS_FOR_RATE = 20
-BOUNCE_RATE_LIMIT = 0.04                # more than 4% hard bounces over 20+ sends
+MIN_SENDS_FOR_RATE = 10
+BOUNCE_RATE_LIMIT = 0.02                # more than 2% hard bounces over 10+ sends in 7 days pauses that mailbox (operator 2026-12-03)
 EARLY_BRAKE = 3                         # or this many hard bounces inside 24 h
 BLOCK_PAUSE_DAYS = 7
 MAX_ATTEMPTS = 3
@@ -190,9 +190,18 @@ PARTNER_FIRST_SLOTS = {n.strip() for n in (os.environ.get("POOL_PARTNER_FIRST") 
 OPTICS_WORDS = ("realestate", "realty")  # a mailbox whose address contains one of these carries the principal-not-agent line
 PRINCIPAL_LINE = "Private investor / principal; not a licensed real estate agent or broker."
 POOL_CAP_AFTER = 20                     # day 11 and on
+# The Google Workspace seats on the operator's own domains (2026-12-03). Cap by SENDING day (a day with no send doesn't age a seat):
+# days 1-3: 8-10, days 4-7: 18-22, day 8 on: 30-35. POOL_WORKSPACE_DOMAINS (comma separated) overrides the list.
+WORKSPACE_DOMAINS = frozenset(d.strip().lower() for d in (os.environ.get("POOL_WORKSPACE_DOMAINS")
+                              or "khatriacquisitions.com,khatriinvestments.com,khatrimidwest.com").split(",") if d.strip())
+WORKSPACE_RAMP = (8, 9, 10, 18, 19, 20, 22, 30, 31, 32, 33, 34, 35, 35)
+# A bounce brake lifts by itself: 48 hours the first time, 5 days the second inside two weeks; a third stays until --resume. After it
+# lifts, the bounce count starts again, and the fragile-mailbox cap still throttles it while old bounces are inside 7 days.
+BRAKE_COOLDOWN_HOURS = (48, 120)
+BRAKE_HISTORY_DAYS = 14
 POOL_EARLY_BRAKE = 2                    # a brand-new mailbox pauses on 2 hard bounces in 24 h (the primary: EARLY_BRAKE 3)
 POOL_MIN_SENDS_FOR_RATE = 10            # ... and applies the 4% rule after 10 sends (the primary: 20)
-GLOBAL_GAP_SECONDS = (60, 150)          # with several mailboxes: at least this long between ANY two sends (each mailbox keeps 8-12 min)
+GLOBAL_GAP_SECONDS = (45, 100)          # with several mailboxes: at least this long between ANY two sends (each mailbox keeps 8-12 min)
 RETRY_WAITS = (3, 10)                   # seconds between tries of a transient network failure (DNS, timeout, dropped IMAP line); tests set ()
 POLL_WARN_AFTER = 3                     # consecutive failed polls of one mailbox before one [AUTOPILOT-WARN] (5-minute polls: ~15 minutes)
 SENT_WARN_AFTER_MINUTES = 15            # ... and how long a mailbox's Sent must stay unreadable before one
@@ -979,6 +988,21 @@ def account_day(st: dict[str, Any], account: Account, now: datetime) -> int:
         return 1
 
 
+def is_workspace(account: Account) -> bool:
+    return str(account.user).rpartition("@")[2].strip().lower() in WORKSPACE_DOMAINS
+
+
+def sending_day(st: dict[str, Any], account: Account, now: datetime) -> int:
+    """1 on the mailbox's first day with a send; it grows by one for each later day that had a send."""
+    today = now.astimezone(ET).date()
+    days = set()
+    for rec in st.get("sends") or []:
+        ts = parse_iso(rec.get("timestamp"))
+        if ts and rec_account(rec) == account.id and str(rec.get("status")) != "sending":
+            days.add(ts.astimezone(ET).date())
+    return len({d for d in days if d < today}) + 1
+
+
 HEALTH_MIN_SENDS = 5                                    # a mailbox's 7-day record counts once it has this many sends
 HEALTH_STEPS = ((0.02, 0.60),)                           # (7-day hard-bounce rate at or above, share of its normal cap it may use): the mild band, 2% up to the fragile line
 FRAGILE_RATE = 0.025                                     # ABOVE this 7-day hard-bounce rate a mailbox is fragile: 3 sends a day (2 from 6%), free-mail recipients only
@@ -1028,9 +1052,11 @@ def primary_reserved(now: datetime) -> int:
 
 
 def account_cap(account: Account, st: dict[str, Any], now: datetime) -> int:
-    """Cold sends per rolling 24 h: the primary DAILY_CAP; a pool mailbox ramps 5 -> 10 -> 15 -> 20 by days since its first send. A mailbox on bounce
-    probation (`bounce_health_factor`) gets a share of that, at least one a day."""
-    if account.primary:
+    """Cold sends per rolling 24 h: an established Gmail primary DAILY_CAP; a Gmail pool mailbox ramps 5 -> 10 -> 15 -> 20 by days since its first
+    send; a Workspace seat follows WORKSPACE_RAMP by sending day. A mailbox on bounce probation (`bounce_health_factor`) gets a share of that, at least one a day."""
+    if is_workspace(account):
+        base = WORKSPACE_RAMP[min(sending_day(st, account, now), len(WORKSPACE_RAMP)) - 1]
+    elif account.primary:
         base = DAILY_CAP
     else:
         day = account_day(st, account, now)
@@ -1577,6 +1603,7 @@ class Context:
     bounced: set[str] = field(default_factory=set)
     dnc: set[str] = field(default_factory=set)
     unresolved: list[dict[str, Any]] = field(default_factory=list)       # outbox intents not yet confirmed either way
+    need_safe: bool = False                                      # only a Workspace seat can send: only a verified address may be picked
 
     @classmethod
     def build(cls, st: dict[str, Any], sent: SentIndex, log_path: Path = LOG_PATH, check_dns: bool = True) -> "Context":
@@ -1701,8 +1728,12 @@ def pause_active(st: dict[str, Any], now: datetime, account: str = "primary") ->
     if not p:
         return None
     until = parse_iso(p.get("until"))
-    if until is None:                                          # manual pause: stays until --resume
-        return p
+    if until is None:
+        set_at = parse_iso(p.get("set"))
+        if set_at and BRAKE_COOLDOWN_HOURS and "hard bounce" in str(p.get("why", "")).lower() and not p.get("manual"):
+            until = set_at + timedelta(hours=BRAKE_COOLDOWN_HOURS[0])     # a brake recorded before cooldowns existed
+        else:
+            return p                                           # manual pause: stays until --resume
     return p if now.astimezone(timezone.utc) < until else None
 
 
@@ -1713,6 +1744,22 @@ def set_pause(st: dict[str, Any], why: str, now: datetime, days: float | None, a
     if cur and cur.get("until") and until and str(cur["until"]) > until:
         return
     _pause_put(st, account, {"until": until, "why": why[:140], "set": utc_iso(now)})
+
+
+def set_brake(st: dict[str, Any], why: str, now: datetime, account: str = "primary") -> None:
+    """A bounce brake with its own end (BRAKE_COOLDOWN_HOURS); the third inside BRAKE_HISTORY_DAYS stays until --resume."""
+    state = acct_state(st, account)
+    recent = [t for t in state.get("brake_history") or []
+              if (parse_iso(t) or now) > now.astimezone(timezone.utc) - timedelta(days=BRAKE_HISTORY_DAYS)]
+    if _pause_get(st, account) and pause_active(st, now, account):
+        return                                                 # already braked: one history entry per brake
+    recent.append(utc_iso(now))
+    hours = BRAKE_COOLDOWN_HOURS[len(recent) - 1] if len(recent) <= len(BRAKE_COOLDOWN_HOURS) else None
+    set_pause(st, why, now, hours / 24 if hours else None, account)
+    if not hours:
+        (_pause_get(st, account) or {})["manual"] = True
+    state["brake_history"] = recent
+    state["brake_since"] = utc_iso(now + timedelta(hours=hours)) if hours else None
 
 
 def own_sends(st: dict[str, Any], now: datetime, hours: float, account: str | None = None) -> list[dict[str, Any]]:
@@ -1737,11 +1784,15 @@ def check_bounce_rules(st: dict[str, Any], now: datetime, account: str = "primar
     """Pause rules on hard bounces among ONE mailbox's sends: >4% over 20+ sends in 7 days (a pool mailbox: 10+), or 3 in 24 hours (a
     pool mailbox: 2). Another mailbox's bounces never count against this one."""
     primary = account == "primary"
-    week = len(own_sends(st, now, 24 * 7, account))
-    hard_week = hard_bounces_in(st, now, 24 * 7, account)
+    span = 24.0 * 7
+    since = parse_iso(acct_state(st, account).get("brake_since"))
+    if since:                                                  # after a brake lifts, the count starts again
+        span = max(0.0, min(span, (now.astimezone(timezone.utc) - since).total_seconds() / 3600))
+    week = len(own_sends(st, now, span, account))
+    hard_week = hard_bounces_in(st, now, span, account)
     if week >= (MIN_SENDS_FOR_RATE if primary else POOL_MIN_SENDS_FOR_RATE) and hard_week / week > BOUNCE_RATE_LIMIT:
         return f"hard bounces {hard_week}/{week} ({100 * hard_week / week:.1f}%) in 7 days is over {BOUNCE_RATE_LIMIT:.0%}"
-    early = hard_bounces_in(st, now, 24, account)
+    early = hard_bounces_in(st, now, min(24.0, span), account)
     if early >= (EARLY_BRAKE if primary else POOL_EARLY_BRAKE):
         return f"{early} hard bounces in 24 hours"
     return None
@@ -1775,10 +1826,25 @@ def record_bounce(st: dict[str, Any], email_addr: str, kind: str, now: datetime,
         set_pause(st, f"Google block {code or ''}".strip(), now, BLOCK_PAUSE_DAYS, acct)
     rule = check_bounce_rules(st, now, acct) if kind in ("hard", "block") else None      # a full inbox / dead server never trips the brake
     if rule:
-        set_pause(st, rule, now, None, acct)
+        set_brake(st, rule, now, acct)
 
 
 # -- choosing and sending ------------------------------------------------------------------------------------------------------------
+# -- the verification gate (2026-12-03): an address the verifiers call invalid is never written to; the new Workspace domains write only to
+# addresses verified deliverable (a catch-all or unverifiable one goes out of a Gmail mailbox instead).
+VERIFY_AT_SEND = os.environ.get("NATIONAL_AUTOPILOT_VERIFY") != "off"
+VERDICT_SAFE = "SAFE_TO_EMAIL"                              # engine/email_verifier.SAFE / INVALID (imported only when an address is checked:
+VERDICT_INVALID = "INVALID_BLOCKED"                         # it needs `requests`, which the sender must not need just to start)
+
+
+def recipient_verdict(item: dict[str, Any]) -> str:
+    """engine/email_verifier's verdict for this recipient (cached 30 days; four providers; never raises)."""
+    if not VERIFY_AT_SEND:
+        return VERDICT_SAFE
+    from engine import email_verifier
+    return email_verifier.verify(str(item.get("to") or ""))["verdict"]
+
+
 def pick_next(queue: list[dict[str, Any]], ctx: Context, now: datetime,
               skipped: dict[str, str] | None = None) -> tuple[dict[str, Any] | None, list[tuple[dict[str, Any], str, str]]]:
     """The first rank-ordered item that may go now, plus every (item, kind, reason) refusal met on the way."""
@@ -1795,6 +1861,9 @@ def pick_next(queue: list[dict[str, Any]], ctx: Context, now: datetime,
                 if why[1].startswith("pre-send gate") and skipped.get(key) != why[1]:
                     log(f"SKIP {it.get('street')}: {why[1]}")            # a gate refusal is logged once, with its reason
                 skipped[key] = why[1]
+            continue
+        if ctx.need_safe and recipient_verdict(it) != VERDICT_SAFE:
+            refused.append((it, "hold", "not verified deliverable: it waits for a Gmail mailbox"))
             continue
         return it, refused
     return None, refused
@@ -2038,6 +2107,23 @@ def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: d
         if fragile and not free_webmail(str(item.get("to") or "")):
             return {"action": "wait", "why": f"every ready mailbox is on bounce probation ({', '.join(sorted(fragile))}); a custom-domain recipient waits for a healthy one"}
         return {"action": "wait", "why": "the pool mailboxes' slots are held for partner notes; this deal waits for the primary mailbox"}
+    verdict = recipient_verdict(item)
+    if verdict == VERDICT_INVALID:
+        st["skipped"][item.get("id") or item["street_key"]] = "the verifiers call this address invalid"
+        save_state(st)
+        return {"action": "refused", "street": item.get("street"), "why": "the verifiers call this address invalid", "account": sender.id}
+    if is_workspace(sender) and verdict != VERDICT_SAFE:
+        gmail = [a for a in usable if not is_workspace(a)]
+        sender = choose_mailbox(track, gmail, used, caps, partner_used_by, to=str(item.get("to") or ""), fragile=fragile) if gmail else None
+        if sender is None:                                      # only Workspace seats are free: pick something they may send
+            track, item, _refused = choose(queue, partner_queue, dataclasses.replace(ctx, need_safe=True), now, total_used=sum(used.values()),
+                                           partner_used=sum(partner_used_by.values()), skipped=st["skipped"], total_cap=total_cap,
+                                           partner_ceiling=PARTNER_PER_ACCOUNT * len(unpaused), partner_possible=partner_room)
+            sender = choose_mailbox(track, usable, used, caps, partner_used_by, to=str(item.get("to") or ""), fragile=fragile) if item else None
+            if sender is None:
+                st["idle_check_after"] = utc_iso(now + timedelta(minutes=5))
+                save_state(st)
+                return {"action": "idle", "why": "only the new domains are free and nothing queued is verified deliverable for them"}
     return send_item(item, st, now, rng=rng, account=sender)
 
 
@@ -4049,7 +4135,7 @@ class Caffeine:
 # A module takes part by defining  RUNNER_HOOKS = {"brain_30m": fn, ...}  with fn(now: datetime) -> None, or an operator sets RUNNER_HOOK_<KIND> in .env to a
 # command (`RUNNER_HOOK_BRAIN_30M=scripts/autonomous_brain.py --tick`). Each hook runs as its own process: a crash or a hang never touches the sender.
 HOOK_MODULES = ("engine/ceo_negotiator.py", "engine/ceo_research_tools.py", "engine/emd_tracker.py", "engine/executive_digest.py",
-                "engine/public_data_enricher.py", "engine/free_lead_sourcing.py")
+                "engine/public_data_enricher.py", "engine/free_lead_sourcing.py", "scripts/sms_followups.py")
 HOOKS: dict[str, dict[str, Any]] = {
     "brain_30m": {"regime": "business", "every": 30},
     "emd_check": {"regime": "business", "every": 60},

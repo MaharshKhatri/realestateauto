@@ -35,6 +35,7 @@ _SCRATCH_RUNTIME = Path(tempfile.mkdtemp(prefix="njw-runtime-"))
 os.environ["NATIONAL_AUTOPILOT_OWNER_DIR"] = str(_SCRATCH_RUNTIME / "owner")
 os.environ["WHOLESALE_PUSH_LEDGER"] = str(_SCRATCH_RUNTIME / "push_ledger.sqlite")
 os.environ["NATIONAL_AUTOPILOT_HIGHWATER"] = "off"          # the send-history mark; its own tests point it at a scratch file
+os.environ["NATIONAL_AUTOPILOT_VERIFY"] = "off"             # no live address checks; the gate has its own tests
 os.environ["WHOLESALE_PUSH"] = "off"
 for _name in ("NTFY_TOPIC", "HEALTHCHECKS_PING_URL"):
     os.environ.pop(_name, None)

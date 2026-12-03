@@ -2950,6 +2950,14 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     `deploy/deploy_institutional_stack.sh`): consent first; the carrier "Reply STOP" notice goes only on the first program text to a number;
     inbound stops go on the global phone list, other texts reach the operator as "[SMS-REPLY]" (nothing is answered by itself).
     `telnyx-campaign.timer` holds outbound texts until the 10DLC campaign is MNO_PROVISIONED, then links the number and flushes the outbox.
+  - **Mailboxes** (2026-12-03): the primary + 4 Gmail (`POOL_SMTP_1..4`) + 6 Google Workspace seats (`POOL_SMTP_5..10`), 11 mailboxes. Established Gmail 20 cold
+    a day; Workspace seats follow `WORKSPACE_RAMP` by SENDING day (8, 9, 10, 18, 19, 20, 22, then 30 to 35). More than 2% hard bounces over 10+
+    sends in 7 days brakes one mailbox; it lifts after 48 h (5 days the second time in two weeks, the third waits for `--resume`) and the
+    fragile cap (3 a day, free webmail only) throttles it while old bounces are inside 7 days. Nothing reserves or holds a mailbox by policy.
+  - **Verification gate**: `engine/email_verifier.py` (MyEmailVerifier, Emailable, CampaignKit, MillionVerifier; 30-day cache). An address called
+    invalid is never written to; a Workspace seat writes only to a SAFE address (catch-all / unverifiable ones go from Gmail).
+  - **Texts to listing agents are never automated** (no consent): `scripts/sms_followups.py` e-mails the operator a daily "[SMS-FOLLOWUPS]" list
+    (agents e-mailed 24-48 h ago, no reply) to send by hand. `www.khatriacquisitions.com` 301-redirects to the apex (Cloudflare redirect rule).
   - **VM services**: `wholesale-autopilot`, `wholesale-watchdog.timer`, `wholesale-brain.timer`, `autonomous-sms`, `telnyx-campaign.timer`,
     `cloudflared`. The compliance site is a Cloudflare Worker with static assets (`khatri-acquisitions-site`, dashboard upload of `index.html`).
 
