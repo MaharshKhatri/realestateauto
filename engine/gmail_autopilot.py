@@ -1596,8 +1596,8 @@ def approve(session: Session, reply_id: int, *, subject: str | None = None, body
     if not hc.conversational():                  # a live thread carries no postal / opt-out block (operator 2026-11-14)
         if op["postal"] and op["postal"] not in text:
             raise ApprovalError("Keep the summary block under your signature: it carries your mailing address (CAN-SPAM).")
-        if not any(x in text for x in ('"no more"', "STOP")):
-            raise ApprovalError('Keep the opt-out line (reply "no more") in the e-mail.')
+        if not hc.has_opt_out_line(text):
+            raise ApprovalError(f"Keep the opt-out line in the e-mail: {hc.OPT_OUT_LINE}")
     agent = (session.get(Contact, row.contact_id) if row.contact_id else None) or ao.agent_contact(lead)
     if agent is not None and agent.dnc_status == "dnc":
         raise ApprovalError("this agent asked to stop: nothing more goes to them")

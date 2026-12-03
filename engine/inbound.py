@@ -192,11 +192,10 @@ def response_drafts(name: str, address: str, phone_ok: bool) -> tuple[str, str]:
         "3-business-day attorney review.",
         "If the home is in foreclosure: free help is available from a HUD-approved housing counselor "
         "(1-800-569-4287) and Legal Services of New Jersey (1-888-576-5529). We can't stop or postpone a sale.",
-        *hc.footer_lines(op, "Reply STOP if you'd rather not hear from us."),
+        *hc.footer_lines(op),
     ]
     email = hc.compose(f"about {st}", f"Hi {first},", paragraphs, summary, summary_title="--- About Us ---", op=op)
-    sms = (f"Hi {first}, it's {me}. Thanks for your request about {st}. Is now a good time for a quick call? "
-           "Reply STOP to opt out.") if phone_ok else ""
+    sms = (f"Hi {first}, it's {me}. Thanks for your request about {st}. Is now a good time for a quick call?") if phone_ok else ""
     return f"Subject: {email.subject}\n\n{email.text}", sms
 
 

@@ -173,7 +173,7 @@ def test_launchpad_buyer_texts_and_checkins_use_the_buyer_wording(live, fees):
     line = hc.buyer_walk_line("Thursday at 2:00 PM")
     for r in rows:
         assert_virtual(r.text, r.note, r.deal, r.tier)
-        assert len(r.text) <= 480 and r.text.endswith("Reply STOP to opt out.")
+        assert len(r.text) <= 480 and "STOP" not in r.text
     for r in buyers:
         assert line in r.text, r.text                       # first text and check-in alike
     assert any("Checking in" in r.text for r in buyers) and any("Checking in" not in r.text for r in buyers)
@@ -226,7 +226,7 @@ def test_launchpad_builders_say_nothing_about_a_walkthrough_when_there_is_none()
     assert "walk" not in text.lower() and len(text) <= 480
     with_walk = sl.build_text("Will", "2-family", "Asbury Park", "Monmouth", 480_000, 60_000, 700_000, "Maharsh",
                               "Thursday at 2:00 PM")
-    assert hc.buyer_walk_line("Thursday at 2:00 PM") in with_walk and len(with_walk) <= 480 and "STOP" in with_walk
+    assert hc.buyer_walk_line("Thursday at 2:00 PM") in with_walk and len(with_walk) <= 480 and "STOP" not in with_walk
     check = sl._checkin("Will", "14 Example Ave", "Thursday at 2:00 PM", "Maharsh")
     assert hc.buyer_walk_line("Thursday at 2:00 PM") in check and len(check) <= 480
     assert "walk" not in sl._checkin("Will", "14 Example Ave", "", "Maharsh").lower()

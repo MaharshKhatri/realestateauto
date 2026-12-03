@@ -336,7 +336,7 @@ def sms_text(row: dict[str, Any], state: str, rules: Any) -> str:
     street = str(row.get("Address") or "").strip().rstrip(".")
     body = (f"Hi {first_name(row.get('ListingAgent_Name'))}, {EMD_LEAD}: is {street} in {city} still available? "
             f"I'm a private investor buying as a principal (not a licensed agent) and can put an as-is offer in writing if the "
-            f"seller is motivated. {signer(rules)}. Reply STOP to opt out.")
+            f"seller is motivated. {signer(rules)}.")
     return " ".join(ssg.disclosure_lines(state, rules) + [body])
 
 

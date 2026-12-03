@@ -540,7 +540,7 @@ def greeting_name(name: Any) -> str:
 
 def sign_off_tail() -> str:
     """The sign-off exactly as scripts/bom_price_drop_sniper.py builds its openers' (sign_off: the "Thanks," block of an existing queue
-    item through the sender's clean_footer, else "Thanks," / first name / "<name>, <postal>" / the "no more" line from the operator's
+    item through the sender's clean_footer, else "Thanks," / first name / "<name>, <postal>" / the opt-out line from the operator's
     settings), with any statutory disclosure lines taken out: those are added per state at the top of the body, never copied from
     another state's item."""
     na = _na()
@@ -575,8 +575,8 @@ _POSTAL_LINE = re.compile(r"\b[A-Z]{2}\s+\d{5}\b")
 
 
 def _tail_complete(tail: str) -> bool:
-    """The parts the sender's copy rules require of every cold body's tail: the "Thanks," sign-off, a postal line and the "no more" opt-out."""
-    return tail.startswith("Thanks,") and bool(_POSTAL_LINE.search(tail)) and bool(re.search(r"(?i)\bno more\b", tail))
+    """The parts the sender's copy rules require of every cold body's tail: the "Thanks," sign-off, a postal line and an opt-out line."""
+    return tail.startswith("Thanks,") and bool(_POSTAL_LINE.search(tail)) and _hc().has_opt_out_line(tail)
 
 
 def _disclosure_block(state: str) -> list[str]:
@@ -658,7 +658,7 @@ def sms_buyer_text(b: dict[str, Any]) -> str:
     market = str(b.get("market") or "").strip() or "your market"
     band = f" ({band_text()})" if band_allowed(state) else ""
     body = (f"Hi {greeting_name(b.get('contact_name'))}, I'm sourcing as-is houses in {market}{band}. What's your buy box: areas, "
-            f"price range, rehab level, how fast you close? {legal_name()}. Reply STOP to opt out.")
+            f"price range, rehab level, how fast you close? {legal_name()}.")
     return " ".join([*_sg().disclosure_lines(state, _rules()), body])
 
 

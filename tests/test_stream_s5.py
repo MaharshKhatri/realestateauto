@@ -184,7 +184,7 @@ def test_stream_pdf_privacy_and_pitches(db, tmp_path):
     for secret in ("QUINN", "Owner @", "HIDDEN", "OFFICE PARK", "Office Park", "BETA PLAZA", "1 A St", "1 A ST",
                    "ONE DEAL"):
         assert secret not in text, secret
-    assert "not a consumer or credit report" in text and "no more" in text
+    assert "not a consumer or credit report" in text and "rather not get these" in text
     blob = repr(res.metrics) + repr(res.notes)
     assert "ACME" not in blob and "Newark" not in blob
     y, w, _ = datetime.now().isocalendar()

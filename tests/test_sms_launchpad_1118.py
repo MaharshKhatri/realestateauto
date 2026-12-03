@@ -45,7 +45,7 @@ def test_the_page_has_one_click_rows_the_fee_tier_the_mls_and_never_the_seller_p
     assert "$20K fee tier" in by["7325550101"].tier and by["7325550101"].mls == "22632788"
     page = sl.render(rows, datetime(2026, 11, 19, 10, 0))
     assert page.count("Copy Text") == 2 and "https://voice.google.com/u/0/messages?itemId=t.%2B17325550100" in page
-    assert "MLS # 22632788" in page and "470,000" not in page and "STOP" in page
+    assert "MLS # 22632788" in page and "470,000" not in page and "Reply STOP" not in page
     for r in rows:
         assert len(r.text) <= 480 and not fo.names_street(r.text) and "470" not in r.text
 

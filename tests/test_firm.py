@@ -81,7 +81,7 @@ def test_every_message_carries_the_signature_postal_address_opt_out_and_ad_line(
     from engine import human_copy as hc
     msg = fo.compose(row, hc.operator(), "<x@y>", ME)
     text = msg.get_body(preferencelist=("plain",)).get_content()
-    assert "PO Box 10, Edison, NJ 08817" in text and 'Reply "no more"' in text
+    assert "PO Box 10, Edison, NJ 08817" in text and "rather I not email you again" in text
     assert "A business solicitation from Garden State Home Buyers LLC." in text and "Jordan Operator" in text
     # 2026-11-10: a cold first touch never carries an attachment; the PDF waits as the held sample
     assert list(msg.iter_attachments()) == [] and msg["List-Unsubscribe"]

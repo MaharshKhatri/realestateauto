@@ -34,6 +34,7 @@ os.environ["WHOLESALE_TELEMETRY_DB"] = str(Path(tempfile.mkdtemp(prefix="njw-tel
 _SCRATCH_RUNTIME = Path(tempfile.mkdtemp(prefix="njw-runtime-"))
 os.environ["NATIONAL_AUTOPILOT_OWNER_DIR"] = str(_SCRATCH_RUNTIME / "owner")
 os.environ["WHOLESALE_PUSH_LEDGER"] = str(_SCRATCH_RUNTIME / "push_ledger.sqlite")
+os.environ["NATIONAL_AUTOPILOT_HIGHWATER"] = "off"          # the send-history mark; its own tests point it at a scratch file
 os.environ["WHOLESALE_PUSH"] = "off"
 for _name in ("NTFY_TOPIC", "HEALTHCHECKS_PING_URL"):
     os.environ.pop(_name, None)
@@ -69,6 +70,7 @@ def _pre_ceo_engine(monkeypatch):
                                                       "ramp": [30], "waterfall_memo": False, "dispatch_since": ""})
     # the 2026-11-14 master fixes (conversational replies, warm-thread hold, 75% floor, polite close) have their own tests
     monkeypatch.setitem(settings(), "outreach", {**settings()["outreach"], "conversational_replies": False,
+                                                    "signature_brand": "",
                                                  "shared_cold_clock": False, "nudge_days": [],
                                                  "daily_email_limit": 40, "reply_daily_limit": 150,
                                                  "email_only_until": ""})

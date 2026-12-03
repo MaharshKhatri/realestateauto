@@ -542,6 +542,84 @@ def load_partner_queue(path: Path | None = None) -> list[dict[str, Any]]:
     return sorted(out, key=lambda i: i["_order"])
 
 
+# -- the high-water mark --------------------------------------------------------------------------------------------------------
+# 2026-12-03: a file copy from the Mac overwrote the VM's history with a five-day-old one: 37 sends and a stop request vanished and
+# nothing noticed. The mark lives OUTSIDE the repository folder (a copy of the project can't carry it along). It keeps how far the
+# send history got and every suppression, so a history that went backwards stops cold mail and no stop request is ever forgotten.
+HIGHWATER_ENV = "NATIONAL_AUTOPILOT_HIGHWATER"
+ROLLBACK_SLACK = 0            # confirmed sends the history may be behind the mark before cold mail stops
+_CONFIRMED = ("sent", "sent_by_other")
+
+
+def highwater_path() -> Path:
+    env = os.environ.get(HIGHWATER_ENV)
+    if env:
+        return Path(env)
+    if DROPS == ROOT / "data" / "overnight_drops":
+        return Path.home() / ".wholesale_highwater.json"
+    return DROPS / ".highwater.json"                              # a scratch queue folder keeps its own mark
+
+
+def _mark() -> dict[str, Any]:
+    if os.environ.get(HIGHWATER_ENV) == "off":
+        return {}
+    try:
+        data = json.loads(highwater_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _history(st: dict[str, Any]) -> tuple[int, str]:
+    stamps = [str(r.get("timestamp") or "") for r in st.get("sends") or [] if str(r.get("status")) in _CONFIRMED]
+    latest = max((parse_iso(s) for s in stamps if parse_iso(s)), default=None)
+    return len(stamps), utc_iso(latest) if latest else ""
+
+
+def write_mark(st: dict[str, Any], *, reset: bool = False) -> None:
+    """Move the mark forward (never back, unless `reset`: the operator's --accept-state)."""
+    if os.environ.get(HIGHWATER_ENV) == "off":
+        return
+    old = {} if reset else _mark()
+    count, latest = _history(st)
+    removed = {str(x).strip().lower() for x in st.get("dnc_removed") or []}
+    mark = {"sends": max(int(old.get("sends") or 0), count), "latest_send": max(str(old.get("latest_send") or ""), latest),
+            "do_not_contact": [e for e in _union(old.get("do_not_contact"), st.get("do_not_contact")) if str(e).strip().lower() not in removed],
+            "do_not_contact_phones": _union(old.get("do_not_contact_phones"), st.get("do_not_contact_phones")),
+            "bounced": {**(old.get("bounced") or {}), **(st.get("bounced") or {})}}
+    try:
+        path = highwater_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(mark), encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except OSError as exc:                                        # the mark is a second line of defence: it never breaks a save
+        log(f"could not write the high-water mark ({type(exc).__name__})")
+
+
+def history_rolled_back(st: dict[str, Any]) -> str | None:
+    """Why the send history looks older than what this machine has already done (None = fine)."""
+    mark = _mark()
+    if not mark:
+        return None
+    count, latest = _history(st)
+    if int(mark.get("sends") or 0) - count > ROLLBACK_SLACK and str(mark.get("latest_send") or "") > latest:
+        return (f"the send history went backwards ({count} confirmed sends on file, {mark['sends']} recorded before): a file was overwritten or "
+                "restored. Cold mail is stopped; recover the history, or accept it with --accept-state")
+    return None
+
+
+def restore_suppressions(st: dict[str, Any]) -> None:
+    """Every stop request and dead address in the mark is put back (an --undnc takes its address out of the mark first)."""
+    mark = _mark()
+    removed = {str(x).strip().lower() for x in st.get("dnc_removed") or []}
+    st["do_not_contact"] = [e for e in _union(st.get("do_not_contact"), mark.get("do_not_contact")) if str(e).strip().lower() not in removed]
+    if mark.get("do_not_contact_phones"):
+        st["do_not_contact_phones"] = _union(st.get("do_not_contact_phones"), mark["do_not_contact_phones"])
+    st["bounced"] = {**(mark.get("bounced") or {}), **(st.get("bounced") or {})}
+
+
 # -- state --------------------------------------------------------------------------------------------------------------------
 def load_state(path: Path = STATE_PATH) -> dict[str, Any]:
     st = read_json(path, {}) or {}
@@ -550,6 +628,8 @@ def load_state(path: Path = STATE_PATH) -> dict[str, Any]:
                          ("attempts", {}), ("skipped", {}), ("idle_check_after", None), ("replies_seen", {}), ("poll", {}), ("bounce_events", []),
                          ("notified_pause", None), ("reply_events", []), ("health", {}), ("digest", {}), ("accounts", {}), ("backoff", {})):
         st.setdefault(key, default)
+    if path == STATE_PATH:
+        restore_suppressions(st)
     return st
 
 
@@ -613,6 +693,10 @@ def cmd_undnc(args: argparse.Namespace) -> int:
     st["do_not_contact"] = [e for e in st["do_not_contact"] if str(e).strip().lower() != addr]
     st["dnc_removed"] = sorted({*(st.get("dnc_removed") or []), addr})        # save_state filters it out of every merge
     bump_epoch(st)
+    mark = _mark()
+    if mark:                                                      # the operator's own removal: out of the mark too
+        mark["do_not_contact"] = [e for e in mark.get("do_not_contact") or [] if str(e).strip().lower() != addr]
+        highwater_path().write_text(json.dumps(mark), encoding="utf-8")
     save_state(st)
     atomic_write_json(DNC_PATH, sorted(load_dnc() - {addr}))
     print(f"{addr} " + ("taken off the do-not-contact list (the next daemon save keeps it off)" if was else "was not on the do-not-contact list"))
@@ -662,6 +746,8 @@ def save_state(st: dict[str, Any], path: Path = STATE_PATH) -> None:
                     st.setdefault("accounts", {}).setdefault(acct_id, {})["paused"] = (a or {}).get("paused")
                 st["cli_epoch"] = disk["cli_epoch"]
         atomic_write_json(path, st)
+        if path == STATE_PATH:
+            write_mark(st)
 
 
 FRANCHISE_DOMAINS = frozenset({"kw.com", "remax.net", "remax.com", "coldwellbanker.com", "cbrealty.com", "cbmoves.com", "exprealty.com", "compass.com", "century21.com", "era.com",
@@ -1379,7 +1465,7 @@ def with_retry(fn: Callable[[], Any]) -> Any:
 _PRICE = re.compile(r"\$\s?\d|\b\d{1,3},\d{3}\b|\b\d{2,3}\s?[kK]\b|\bper (?:month|sq)", re.I)
 _TERMS = re.compile(r"\b(?:my offer|cash offer|offer of|assign\w*|earnest|deposit|closing costs?|purchase price|price of)\b", re.I)
 _FOOTER_ADDRESS = re.compile(r"\b[A-Z]{2}\s+\d{5}\b")
-_OPT_OUT = re.compile(r"\bno more\b", re.I)
+_OPT_OUT = re.compile(r"\bno more\b|rather I not e-?mail you again", re.I)
 
 
 def copy_problems(body: str) -> list[str]:
@@ -1396,7 +1482,7 @@ def copy_problems(body: str) -> list[str]:
     if not _FOOTER_ADDRESS.search(body):
         problems.append("no postal address in the footer (CAN-SPAM)")
     if not _OPT_OUT.search(body):
-        problems.append('no "no more" opt-out line')
+        problems.append("no opt-out line (CAN-SPAM)")
     return problems
 
 
@@ -1404,9 +1490,10 @@ _STREET_ADDR = re.compile(r"\b\d{1,6}\s+(?:[NSEW]\.?\s+)?(?:[A-Za-z0-9'.-]+\s+){
                          r"(?:St|Street|Ave|Avenue|Rd|Road|Dr|Drive|Ln|Lane|Blvd|Boulevard|Ct|Court|Pl|Place|Way|Ter|Terrace|Cir|Circle|Hwy|Pkwy)\b\.?")
 
 
-def partner_copy_problems(body: str, company: str = "") -> list[str]:
-    """Track 1 notes: lint, the CAN-SPAM footer and the "no more" line like every cold note, no property street address (the exact
-    address waits for the non-circumvention agreement) and no assignment wording; a rounded price band is fine."""
+def partner_copy_problems(body: str, company: str = "", cold: bool = True) -> list[str]:
+    """Track 1 notes: lint, no property street address (the exact address waits for the non-circumvention agreement) and no
+    assignment wording; a rounded price band is fine. A cold note also needs the CAN-SPAM footer and opt-out line; a reply in a
+    live thread (cold=False) carries neither."""
     problems: list[str] = []
     if not body.strip():
         return ["empty body"]
@@ -1417,10 +1504,10 @@ def partner_copy_problems(body: str, company: str = "") -> list[str]:
         problems.append("a street address (held until the partner agrees not to go around us)")
     # a proper noun is not a stock phrase: "Synergy Group Properties" must not trip the linter's "synergy"
     problems.extend(hc.lint(body.replace(company, "COMPANY") if company.strip() else body))
-    if not _FOOTER_ADDRESS.search(body):
+    if cold and not _FOOTER_ADDRESS.search(body):
         problems.append("no postal address in the footer (CAN-SPAM)")
-    if not _OPT_OUT.search(body):
-        problems.append('no "no more" opt-out line')
+    if cold and not _OPT_OUT.search(body):
+        problems.append("no opt-out line (CAN-SPAM)")
     return problems
 
 
@@ -1853,6 +1940,10 @@ def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: d
     elsewhere = ownership_block()
     if elsewhere:
         return {"action": "wait", "why": elsewhere}
+    behind = history_rolled_back(st)
+    if behind:
+        push_notify.red("history-rolled-back", "The send history went backwards. Cold mail is stopped.", episode=now.strftime("%Y%m%d"))
+        return {"action": "wait", "why": behind}
     woke = wake_hold(st, now) or restore_hold(now)
     if woke:
         return {"action": "wait", "why": woke}
@@ -2194,8 +2285,12 @@ def _text_of(msg: email.message.Message) -> str:
     return text
 
 
+# Silent stop requests (no footer asks for these words): STOP / UNSUBSCRIBE / CANCEL / QUIT, and natural answers to our opt-out sentence
+_OPT_OUT_PHRASE = re.compile(r"(?i)^\W*(?:stopall|cancel|quit|end|revoke|opt[- ]?out)\W*$|\b(?:i(?:'d| would) rather you (?:not|didn'?t) (?:e-?mail|contact|text|write)|"
+                             r"(?:please\s+)?(?:do\s*not|don'?t) (?:e-?mail|text) (?:me|us)\b|stop (?:e-?mailing|texting|contacting) (?:me|us)\b)|"
+                             r"^\W*(?:yes\W+)?please\s+(?:do\s*n.?o?t|stop)\W*$")
 _OPT_OUT_REPLY = re.compile(r"(?i)^\W*(?:please\s+)?(?:no\s+more|unsubscribe|stop(?:\s+(?:e-?mailing|contacting|sending|writing))?|remove\s+me|"
-                            r"take\s+me\s+off|do\s*n.?o?t\s+(?:contact|e-?mail|write)|don'?t\s+(?:contact|e-?mail|write))\b")
+                            r"take\s+me\s+off|do\s*n.?o?t\s+(?:contact|e-?mail|write)(?!\s+(?:the|my|our|her|his|their)\b)|don'?t\s+(?:contact|e-?mail|write)(?!\s+(?:the|my|our|her|his|their)\b))\b")
 
 
 _OPT_OUT_LAST = re.compile(r"(?i)^\W*(?:please\s+)?(?:no\s+more|unsubscribe|stop(?:\s+(?:e-?mailing|contacting|texting|sending|writing|calling)(?:\s+me)?)?|remove\s+me(?:\s+from.*)?|"
@@ -2203,11 +2298,11 @@ _OPT_OUT_LAST = re.compile(r"(?i)^\W*(?:please\s+)?(?:no\s+more|unsubscribe|stop
 
 
 def is_opt_out(theirs: str) -> bool:
-    """A reply whose NEWEST words are an opt-out: it begins with the words our footer asks for ("no more", "unsubscribe", "stop emailing me", "remove me"), or ends with a short
+    """A reply whose NEWEST words are an opt-out: it begins with a stop request ("no more", "unsubscribe", "stop emailing me", "remove me", a bare "cancel" / "quit"), or ends with a short
     line that is nothing but one ("Send it over.\nStop"): a later "stop" supersedes an earlier "send it". The text is the newest human segment (quoted history and signature
     already cut by the caller)."""
     t = (theirs or "").strip()
-    if _OPT_OUT_REPLY.search(t[:200]):
+    if _OPT_OUT_REPLY.search(t[:200]) or _OPT_OUT_PHRASE.search(t[:200]):
         return True
     lines = [ln.strip() for ln in t.splitlines() if ln.strip()]
     return bool(lines) and len(lines[-1]) <= 60 and bool(_OPT_OUT_LAST.match(lines[-1]))
@@ -2872,7 +2967,8 @@ def poll_spam(st: dict[str, Any], book: dict[str, dict[str, Any]], now: datetime
 
 # -- Touch 2: ONE in-thread bump of a deal e-mail nobody answered ---------------------------------------------------------------------
 def clean_footer(body: str) -> str:
-    """Drop the stock "A business solicitation from <name>." line (it reads as boilerplate); the postal address and the opt-out line stay.
+    """Drop the stock "A business solicitation from <name>." line (it reads as boilerplate) and rewrite an older robotic opt-out line as
+    the plain sentence; the postal address and the opt-out stay, and the trade name goes under the first name.
     Statutory text is NEVER dropped with it: when a state's required sentence (Indiana's "This solicitation is not from a licensed real estate
     professional.") or a "Solicitor:" / "Expected purchaser" line shares that line, only the stock phrase goes and the statutory text stays on its
     own line (2026-11-26: the old whole-line delete had silently removed Indiana's sentence from three notes that were sent)."""
@@ -2885,7 +2981,7 @@ def clean_footer(body: str) -> str:
             return ""                                           # only the stock phrase: gone, as before
         return line[at:] if line.endswith("\n") else line[at:] + "\n"
 
-    return re.sub(r"\n{3,}", "\n\n", AD_LINE.sub(keep_statutory, body))
+    return hc.branded(hc.plain_opt_out(re.sub(r"\n{3,}", "\n\n", AD_LINE.sub(keep_statutory, body))))
 
 
 def ensure_state_disclosure(body: str, state: Any, kind: str = sg.LISTING_INQUIRY) -> str:
@@ -3062,7 +3158,7 @@ def touch2_item(rec: dict[str, Any], qitem: dict[str, Any] | None) -> dict[str, 
     subject = subject if re.match(r"(?i)^\s*re:", subject) else f"Re: {subject}"
     m = re.search(r"\n[ \t]*\n(Thanks,\n.*)$", str(qitem.get("body") or ""), re.S)
     op = hc.operator()
-    tail = m.group(1) if m else f"Thanks,\n{op.get('first') or 'Maharsh'}\n\n{op.get('name')}, {op.get('postal')}\nIf you'd rather not hear from me, reply \"no more\"."
+    tail = m.group(1) if m else f"Thanks,\n{op.get('first') or 'Maharsh'}\n\n{op.get('name')}, {op.get('postal')}\n{hc.OPT_OUT_LINE}"
     body = clean_footer(TOUCH2_TEXT.format(first=hc.first_name(qitem.get("agent_name")), address=rec.get("street")) + "\n\n" + tail)
     body = ensure_state_disclosure(body, rec.get("state") or qitem.get("state"), sg.LISTING_INQUIRY)       # Indiana: the statutory sentence + legal names
     return {"id": f"T2-{key}", "track": "deal", "kind": "touch2", "to": rec["to"], "subject": subject, "body": body, "street": rec.get("street"),
@@ -4798,6 +4894,7 @@ def main(argv: list[str] | None = None) -> int:
                                                                                "add --dry-run to see what would change and write nothing")
     ap.add_argument("--dnc", help="add an e-mail address to the do-not-contact list")
     ap.add_argument("--undnc", metavar="EMAIL", help="take an address OFF the do-not-contact list (a mistaken opt-out)")
+    ap.add_argument("--accept-state", action="store_true", help="accept the current send history as the true one (after a rollback stop)")
     ap.add_argument("--pause-touch2", nargs="?", const="indefinite", metavar="WHEN",
                     help="no Touch-2 bump before WHEN (Eastern: 2026-11-30 or 2026-11-30 08:30); with no time, until --resume-touch2. Fresh deals and partner notes are not affected")
     ap.add_argument("--resume-touch2", action="store_true", help="lift the Touch-2 pause (the built-in default pause too)")
@@ -4867,6 +4964,12 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_dnc(args)
     if args.undnc:
         return cmd_undnc(args)
+    if args.accept_state:
+        st = load_state()
+        write_mark(st, reset=True)
+        count, latest = _history(st)
+        print(f"accepted: {count} confirmed sends on file, latest {latest or 'none'}")
+        return 0
     if args.once:
         return cmd_once(args)
     if args.daemon:

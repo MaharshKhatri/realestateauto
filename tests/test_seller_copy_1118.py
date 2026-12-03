@@ -67,7 +67,7 @@ def test_a_follow_up_builds_a_fresh_signature_without_the_old_details_block(db, 
                             sms_text="", mailto=None)
         body = autopilot.followup_packet(lead, pk).email_body
         assert "--- Details ---" not in body and "and/or assigns" not in body and "555-0100" not in body
-        assert "PO Box 10, Edison, NJ 08817" in body and "no more" in body and "Rd.." not in body
+        assert "PO Box 10, Edison, NJ 08817" in body and "rather I not email you again" in body and "Rd.." not in body
         if anchor:
             assert "around $301,000" in body and " to $" not in body
 

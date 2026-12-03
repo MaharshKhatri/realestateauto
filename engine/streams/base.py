@@ -264,5 +264,5 @@ def operator_footer(op: dict[str, str], *, research_only: bool = True) -> list[s
         lines.append(f"{op.get('name') or 'The sender'} provides research data only: not a licensed real estate broker, "
                      "appraiser, attorney or tax adviser; no referral fees and no pay tied to any transaction. Figures "
                      "come from public records, listings and stated formulas: verify before relying on them.")
-    lines.append(f"{contact} · Reply \"no more\" and you won't get these again.")
+    lines.append(f"{contact} · If you'd rather not get these, just let me know.")
     return lines

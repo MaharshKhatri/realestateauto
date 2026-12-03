@@ -1075,7 +1075,7 @@ def footer(op: dict[str, str], commercial: bool) -> str:
         lines.append(str(cfg().get("ad_line") or "A business solicitation from {who}.").format(who=who))
     if op.get("postal"):
         lines.append(f"Mail: {op['postal']}")
-    lines.append('Reply "no more" and I won\'t e-mail you again.')
+    lines.append(hc.OPT_OUT_LINE)
     return "\n".join(lines)
 
 
@@ -1392,7 +1392,8 @@ def expire_samples(session: Session, now: datetime | None = None) -> int:
 
 
 # -- replies from targets -----------------------------------------------------------------------------------------
-_OPT_OUT = re.compile(r"\b(no more|unsubscribe|remove me|take me off|stop (e-?mailing|sending|contacting)|"
+_OPT_OUT = re.compile(r"(?:^\W*(?:stop|stopall|cancel|quit|end|revoke)\W*$)|rather you (?:not|didn'?t) (?:e-?mail|contact)|"
+                      r"\b(no more|unsubscribe|remove me|take me off|stop (e-?mailing|sending|contacting)|"
                       r"do not (e-?mail|contact)|don't (e-?mail|contact) (me|us))\b", re.I)
 _NOT = re.compile(r"\b(not interested|no thanks|no thank you|we'?re (all )?set|not at this time|not right now|"
                   r"pass on this|we('ll| will) pass|not for us|no need|"

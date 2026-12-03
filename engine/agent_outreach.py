@@ -42,6 +42,7 @@ from core.config import settings
 from core.mail import GmailSendError, clean_app_password, explain, is_fatal, is_transient, ssl_context
 from core.text import format_phone
 from db.models import Contact, ContactType, DistressSignal, Interaction, Lead, Property, SignalType, Valuation
+from engine import human_copy as hc
 from engine.contracts import DEALS_DIR
 from engine.scripts import lead_facts, money
 
@@ -60,7 +61,7 @@ OPENER_BODIES = (
     "Is your listing at {place} still available? I wasn't sure if it's already in attorney review.",
 )
 OPENER_SUBJECTS = ("{st}", "question on {st}", "{st} - still available?", "{place}")
-OPENER_OPT_OUT = 'If you\'d rather not hear from me, reply "no more".'
+OPENER_OPT_OUT = hc.OPT_OUT_LINE
 LOI_LATER_LINE = "Let me know if that works and I'll send over the written offer today."
 LOI_ATTACHED_LINE = "The 1-page written offer is attached; let me know if that works for the seller."
 OUTREACH_DIR = DEALS_DIR / "agent_blast"
@@ -478,7 +479,7 @@ def build_packet(lead: Lead, agent: Contact | None = None, generate_loi: bool = 
     summary = [f"Property: {addr}" + (f" (asking {hc.money(ask)})" if ask else ""), *terms,
                agent_terms_line(lead_state(lead)),
                _who_line(lead, op),
-               *hc.footer_lines(op, 'Reply "no more" and I won\'t send you offers on other listings.')]
+               *hc.footer_lines(op)]
     # no "--- Details ---" header on a no-price note (2026-11-18); the lines themselves (CAN-SPAM postal + opt-out) stay
     title = hc.DIVIDER if kind == "offer" else ""
     if answered and hc.conversational():
@@ -503,7 +504,7 @@ def build_packet(lead: Lead, agent: Contact | None = None, generate_loi: bool = 
            if kind == "ask_first" else
            f"Hi {first}, it's {me}. Quick question on {st}: is the seller living there, or is it vacant or rented? "
            "I'm an investor looking at a cash offer. ")
-    sms += "Reply STOP to opt out."
+    sms = sms.strip()
     phone = [f"Hi {first}, this is {me}; I'm an investor calling about your listing at {st}.",
              (f"{_why_now(f)} think the seller would look at a clean as-is cash offer of "
               f"{hc.money(anchor)} with a quick close?" if kind == "offer" else
@@ -634,8 +635,7 @@ def build_opener(lead: Lead, agent: Contact | None = None) -> AgentPacket:
     footer = [x for x in ((f"{who}, {op['postal']}" if op["postal"] else who), OPENER_OPT_OUT) if x]
     text = f"Hi {first},\n\n{body}\n\n" + "\n".join(signature) + "\n\n" + "\n".join(footer)
     me = " ".join(x for x in (op["first"], "with " + op["company"] if op["company"] else "") if x) or "an investor"
-    sms = _state_words(f"Hi {first}, it's {me}. Is {place} still available, or already in attorney review? "
-                       "Reply STOP to opt out.", lead)
+    sms = _state_words(f"Hi {first}, it's {me}. Is {place} still available, or already in attorney review?".rstrip(), lead)
     phone = [f"Hi {first}, this is {me}, calling about your listing at {st}.",
              _state_words("Is it still available, or are you already in attorney review?", lead),
              "Good to know. I'm an investor and I can e-mail you a written offer today; is this the best address for it?"]

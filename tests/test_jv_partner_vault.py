@@ -72,9 +72,9 @@ def test_phase0_outreach_copy_is_true_plain_and_compliant(db, operator):
     assert body.startswith("Hi Sam,") and "county deed records" in body and "81 Westfield Ave in Newark" in body
     assert "two active local rehabbers" in body and "buy box" in body and "joint venture" in body
     assert "not a licensed agent" in body and "attorney review" in body and "no referral fees" in body
-    assert "PO Box 10" in body and "STOP" in body and card.style == [] and hc.lint(body) == []
+    assert "PO Box 10" in body and "rather I not email you again" in body and "STOP" not in body and card.style == [] and hc.lint(body) == []
     assert "Rutgers" in body        # the operator's own true intro line from settings
-    assert "STOP" in card.sms and len(card.phone_script) == 3 and card.mailto is None
+    assert "STOP" not in card.sms and len(card.phone_script) == 3 and card.mailto is None
     for phrase in ("drive by", "door-knock", "stop by the house", "cash buyer"):
         assert phrase not in body.lower()
     # Most deals the desk finds are on the MLS: never call them "off-market" (subject, e-mail, text or script).

@@ -32,6 +32,8 @@ dependencies = [
   "homeharvest>=0.8",                  # MLS listings + recent sold comps (the cloud desk's harvest and firm-up need it)
   "pypdf>=4.0",                        # research packets: one-page checks (engine/streams) and their tests
   "dnspython>=2.6",                    # MX / A check on every recipient domain before a send (engine/cold_guard.py)
+  "PyNaCl>=1.5,<2",                     # Telnyx webhook Ed25519 verification (engine/sms_gateway.py)
+  "httpx>=0.27,<1",                     # SMS provider API calls
 ]
 
 [project.optional-dependencies]

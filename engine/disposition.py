@@ -414,7 +414,7 @@ def buyer_invite(lead: Lead, buyer: CashBuyer, slots: list[datetime] | None = No
     sms = (f"Hi {name}, it's {op['first'] or op['name']}" + (f" with {op['company']}" if op["company"] else "")
            + f". I have a {units} under contract in {town} that looks like what you've been buying. "
            + (f"Price to you {hc.money(price)}. " if price else "")
-           + f"Walkthrough {walk_first}. Want a slot? Reply STOP to opt out.")
+           + f"Walkthrough {walk_first}. Want a slot?")
     paragraphs = [
         f"I have a {units} in {town} under contract that looks like what you've been buying"
         + (f" ({detail})" if detail else "") + f". {numbers} The walkthrough is {walk}, and you're "
@@ -430,7 +430,7 @@ def buyer_invite(lead: Lead, buyer: CashBuyer, slots: list[datetime] | None = No
         "What you're buying: I'm a real estate investor acting as a principal, not a licensed agent, and I'm offering "
         "my contract (equitable interest) in the property, not the property itself. All figures are estimates; rely on "
         "your own inspection, valuation and title review.",
-        *hc.footer_lines(op, "Reply STOP or \"remove me\" and I won't send you deals again."),
+        *hc.footer_lines(op),
     ]
     email = hc.compose(subject, f"Hi {name},", paragraphs, summary, summary_title="--- Deal Summary ---", op=op)
     return {"sms": hc.plain(sms), "email": f"Subject: {email.subject}\n\n{email.text}", "subject": email.subject,

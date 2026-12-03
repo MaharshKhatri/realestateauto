@@ -8,7 +8,9 @@ read like a quick note from a person, so every message this system drafts is bui
   * a plain signature: first name, then ``Full Name | Company``, then the phone number;
   * everything the law or our own rules require (investor / may-assign disclosure, unrepresented-buyer wording,
     offer terms, CAN-SPAM postal address and opt-out) under a ``--- Offer Summary ---`` divider below the
-    signature, where it is complete and easy to find without turning the note into a form letter.
+    signature, where it is complete and easy to find without turning the note into a form letter;
+  * the opt-out is one sentence a person would write (``OPT_OUT_LINE``), on cold commercial e-mail only. Replies in a
+    live thread and text messages carry none; stop requests are honored silently by the reply readers.
 
 `lint()` rejects stock phrases ("I hope this email finds you well", "opportunity", "synergy", ...), em-dashes,
 markdown, bullet lists and long bodies. tests/test_human_copy.py runs it over every template and offer track.
@@ -31,6 +33,58 @@ SMS_MAX_CHARS = 320      # two SMS segments
 DIVIDER = "--- Offer Summary ---"
 DETAILS = "--- Details ---"            # same block for a no-price inquiry
 SIGNOFFS = ("Thanks,", "Best,", "Thank you,")
+
+# The opt-out on cold commercial e-mail (CAN-SPAM 15 U.S.C. 7704(a)(3), (a)(5): a cold message needs a way to say stop, plus a
+# postal address). Operator 2026-12-03: no "Reply STOP" / reply "no more" boilerplate anywhere; replies and texts carry no
+# opt-out line at all. STOP / UNSUBSCRIBE / CANCEL / QUIT / "please don't e-mail me" still suppresses the sender.
+OPT_OUT_LINE = "If you'd rather I not email you again, just let me know."
+_OPT_OUT_PRESENT = re.compile(r"(?i)rather I not e-?mail you again|\bno more\b")
+# whole footer lines that older code wrote and queued bodies still hold
+_BOT_LINE = re.compile(r"(?im)^[ \t]*(?:If you'd rather not hear from me, reply \"no more\"\.?|Reply \"no more\"[^\n]*|Reply STOP[^\n]*)[ \t]*$")
+_BOT_SENTENCE = re.compile(r"(?i)[ \t]*\bReply STOP\b[^.\n]*\.?")
+_AD_LINE = re.compile(r"(?im)^A business solicitation from [^\n]*\n?")
+_ZIP_LINE = re.compile(r"\b[A-Z]{2}\s+\d{5}\b")
+
+
+def has_opt_out_line(text: str | None) -> bool:
+    return bool(_OPT_OUT_PRESENT.search(text or ""))
+
+
+def plain_opt_out(text: str) -> str:
+    """A cold e-mail about to go out: any robotic opt-out line becomes the one plain sentence."""
+    return _BOT_LINE.sub(OPT_OUT_LINE, text)
+
+
+def brand() -> str:
+    """The trade name under the first name in live sign-offs (`outreach.signature_brand`); empty = none."""
+    return str((settings().get("outreach", {}) or {}).get("signature_brand") or "").strip()
+
+
+def branded(text: str, op: dict[str, str] | None = None) -> str:
+    """Add the trade name under "Thanks,\n<first name>" (once)."""
+    name = brand()
+    if not name or name in text:
+        return text
+    first = ((op or operator()).get("first") or "").strip()
+    if not first:
+        return text
+    pattern = rf"(?m)^((?:{'|'.join(re.escape(s) for s in SIGNOFFS)})\n{re.escape(first)})[ \t]*(?=\n|$)"
+    return re.sub(pattern, lambda m: f"{m.group(1)}\n{name}", text, count=1)
+
+
+def strip_reply_footer(text: str, op: dict[str, str] | None = None) -> str:
+    """A reply in a live thread reads like a person wrote it: no opt-out line, no solicitation line and no postal footer under
+    the sign-off. Statutory disclosure lines stay."""
+    op = op or operator()
+    owner = [x for x in (op.get("name"), op.get("company"), brand()) if x]
+    out = []
+    for line in _AD_LINE.sub("", text).split("\n"):
+        if line.strip() == OPT_OUT_LINE or _BOT_LINE.match(line):
+            continue
+        if _ZIP_LINE.search(line) and any(line.strip().startswith(o) for o in owner):
+            continue
+        out.append(_BOT_SENTENCE.sub("", line))
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).rstrip()
 
 # Phrases that mark a message as mass-produced (or as legalese) the moment an agent opens it.
 FORBIDDEN = (
@@ -175,9 +229,8 @@ def compose(subject: str, greeting: str, paragraphs: list[str], summary: list[st
                  summary=[plain(s) for s in (summary or []) if s], summary_title=summary_title)
 
 
-def footer_lines(op: dict[str, str] | None = None, opt_out: str = 'Reply "no more" and I won\'t e-mail you again.'
-                 ) -> list[str]:
-    """CAN-SPAM: the sender's postal address and a working opt-out on every commercial e-mail."""
+def footer_lines(op: dict[str, str] | None = None, opt_out: str = OPT_OUT_LINE) -> list[str]:
+    """CAN-SPAM: the sender's postal address and a working opt-out on every cold commercial e-mail."""
     op = op or operator()
     return [x for x in (op["email"] and f"E-mail: {op['email']}", op["postal"] and f"Mail: {op['postal']}", opt_out)
             if x]
@@ -508,6 +561,8 @@ def lint(text: str, *, max_words: int = MAX_WORDS, sms: bool = False) -> list[st
     attend = attendance_words(text)
     if attend:
         problems.append(f"physical-attendance wording: {attend!r} (the operator works 100% remotely)")
+    if re.search(r"(?i)\breply\s+(?:stop\b|\"no more\")", text) and sms:
+        problems.append("opt-out boilerplate")
     if "**" in text or re.search(r"(^|\s)__\w", text) or re.search(r"^#{1,6}\s", text, re.M):
         problems.append("markdown")
     for m in sorted({m.group(1).lower() for m in _FORBIDDEN_RE.finditer(text)}):
@@ -515,8 +570,6 @@ def lint(text: str, *, max_words: int = MAX_WORDS, sms: bool = False) -> list[st
     if sms:
         if len(text) > SMS_MAX_CHARS:
             problems.append(f"SMS is {len(text)} characters (max {SMS_MAX_CHARS})")
-        if "STOP" not in text:
-            problems.append("SMS has no STOP opt-out")
         return problems
     head, _ = split_signature(text)
     if any(_BULLET_RE.match(line) for line in head.splitlines()):

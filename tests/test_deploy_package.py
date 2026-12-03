@@ -414,6 +414,24 @@ def run_sync(world, *args):
     return subprocess.run([BASH, str(SYNC), "me@vm", *args], capture_output=True, text=True, env=world["env"], timeout=60)
 
 
+def test_code_only_copies_code_and_touches_no_service_state_or_marker(tmp_path):
+    world = make_fake_world(tmp_path)
+    done = run_sync(world, "--code-only", "--dry-run")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "tracked code only" in done.stdout and "STEP" not in done.stdout
+    assert "launchctl" not in world["log"].read_text() and not (world["root"] / "data" / "CLOUD_ACTIVE").exists()
+
+
+def test_a_move_onto_a_vm_that_already_owns_the_queue_is_refused(tmp_path):
+    world = make_fake_world(tmp_path)
+    ssh = Path(world["env"]["PATH"].split(":")[0]) / "ssh"
+    ssh.write_text('#!/bin/sh\necho "ssh $*" >> "$FAKE_LOG"\ncase "$*" in *VM_OWNS*) echo VM_OWNS;; *"is-active --quiet"*) exit 1;; esac\nexit 0\n')
+    done = run_sync(world, "--yes")
+    assert done.returncode != 0 and "already owns the queue" in done.stdout + done.stderr
+    log = world["log"].read_text()
+    assert "rsync " not in log and "bootout" not in log
+
+
 def first_index(lines: list[str], needle: str, start: int = 0) -> int:
     for i in range(start, len(lines)):
         if needle in lines[i]:

@@ -163,7 +163,7 @@ def test_the_report_is_one_page_of_aggregates_with_no_address_name_or_single_sal
                  s12.money(rep.long.median_price), f"${rep.long.median_ppsf:,.0f}", "Bulletin 13-05", "45:14F", "never from MLS statistics",
                  "Condo units (MOD-IV qualifier C)", "fewer than 5 recorded sales", "not tracked for Essex County",
                  "Chapter 123 average ratio", "35.83%", "$4.500 per $100 of assessed value", "Ready-to-send e-mail text",
-                 "Source: NJ public records via Sample Research LLC.", "1 Main St, Iselin", "no more"):
+                 "Source: NJ public records via Sample Research LLC.", "1 Main St, Iselin", "rather not get these"):
         assert must in text, must
     for never in ("QUINN", "SAMPLE HOLDINGS", "SAMPLE BANK", "Sample St", "SAMPLE ST", "Never St", "Sample Ct",
                   "$900,000", "$250,000", "ARV", "worth", "under-valued", "below market"):

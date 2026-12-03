@@ -1,0 +1,31 @@
+INDIANA IC 32-21-16.5 — COVERED UNLICENSED-SOLICITOR DISCLOSURE
+
+Use only after confirming that the sender is an "unlicensed real estate solicitor"
+and that no statutory exclusion applies. The written disclosure must be legible
+and in plain sight in every covered solicitation. An aural solicitation must make
+it clearly and audibly. The disclosure must include the solicitor's legal name
+and, if different, the expected purchaser's legal name.
+
+VERBATIM REQUIRED SENTENCE
+This solicitation is not from a licensed real estate professional.
+
+SAME SOLICITOR AND EXPECTED PURCHASER
+This solicitation is not from a licensed real estate professional. Solicitor and expected purchaser: {{solicitor_legal_name}}.
+
+DIFFERENT EXPECTED PURCHASER
+This solicitation is not from a licensed real estate professional. Unlicensed solicitor: {{solicitor_legal_name}}. Expected purchaser: {{expected_purchaser_legal_name}}.
+
+PHONE OPENING (only when the solicitor is unlicensed and the chapter applies)
+"This solicitation is not from a licensed real estate professional. I am {{solicitor_legal_name}}, and the expected purchaser is {{expected_purchaser_legal_name}}."
+
+If the disclosure does not satisfy IC 32-21-16.5-4, IC 32-21-16.5-6 gives the
+homeowner a two-day written-rescission right and treats a violation as a
+deceptive act enforceable by the attorney general. IC 32-21-16.5-3 contains
+exclusions, including certain people who inquire without presenting an agreement
+and certain people offering to buy or buying with the intent to take title,
+record the deed, and use the home as a residence or investment. Do not assume a
+wholesale assignment structure qualifies for an exclusion; have Indiana counsel
+confirm the actual structure.
+
+Official 2026 Indiana Code, Title 32, Article 21:
+https://iga.in.gov/ic/2026/Title_32/Article_21/Chapter_16.5.pdf

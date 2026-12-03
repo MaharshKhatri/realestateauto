@@ -179,7 +179,7 @@ def _fresh_tail(op: dict[str, str]) -> str:
     phone during an email-first week) and, because a nudge goes to an agent who never wrote back, the CAN-SPAM postal
     address and opt-out line. No summary block, no who's-buying line."""
     sign = "\n".join(["Thanks,", *hc.signature_lines(op)])
-    foot = [x for x in hc.footer_lines(op, 'Reply "no more" and I won\'t send you offers on other listings.')
+    foot = [x for x in hc.footer_lines(op)
             if not x.startswith("E-mail:")]
     return sign + ("\n\n" + "\n".join(foot) if foot else "")
 
@@ -205,7 +205,7 @@ def followup_packet(lead: Lead, packet: ao.AgentPacket) -> ao.AgentPacket:
                         f"Checking back on {st}: still available, or already in attorney review?",
                         f"Quick follow-up on {st}: is it still available?"], lead.id)
         body = f"Hi {first},\n\n{note}\n\n{_fresh_tail(op)}"
-        sms = f"Hi {first}, it's {me}. Is {st} still available? Reply STOP to opt out."
+        sms = f"Hi {first}, it's {me}. Is {st} still available?"
         script = [f"Hi {first}, it's {me}; I e-mailed you about {st} a couple of days ago.",
                   "Is it still available, or already in attorney review?",
                   "Great, I can e-mail you a written offer today."]
@@ -217,7 +217,7 @@ def followup_packet(lead: Lead, packet: ao.AgentPacket) -> ao.AgentPacket:
             + (f" around {hc.money(_around(packet.anchor, packet.best))}" if priced else "")
             + "? If it helps, I can send the written offer over today.")
     body = f"Hi {first},\n\n{note}\n\n{_fresh_tail(op)}"
-    sms = f"Hi {first}, it's {me} following up on {st}. Is the seller open to a cash offer? Reply STOP to opt out."
+    sms = f"Hi {first}, it's {me} following up on {st}. Is the seller open to a cash offer?"
     script = [f"Hi {first}, it's {me}, following up on what I sent over for {st}.",
               "Did the seller get a chance to look at it, and is there a number that would work for them?",
               "If it helps I can adjust the closing date or the inspection period; can I send the written offer again "
@@ -399,8 +399,8 @@ def send(session: Session, lead_id: int, channel: str, *, subject: str | None = 
             if op["postal"] and op["postal"] not in body:
                 raise AutopilotError("Keep the summary block under your signature: it carries your mailing address "
                                      "(CAN-SPAM).")
-            if not any(x in body for x in ('"no more"', "STOP")):
-                raise AutopilotError("Keep the opt-out line (reply \"no more\") in the e-mail.")
+            if not hc.has_opt_out_line(body):
+                raise AutopilotError(f"Keep the opt-out line in the e-mail: {hc.OPT_OUT_LINE}")
         packet = replace(packet, email_body=body.strip())
     if subject is not None and subject.strip():
         packet = replace(packet, subject=subject.strip())

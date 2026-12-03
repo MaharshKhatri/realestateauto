@@ -140,7 +140,7 @@ def request_messages(address: str, who: str = "seller") -> dict[str, str]:
              "and electric panel, and anything that needs work")
     sms = (f"Hi, this is {me} about {st}. Instead of a visit, could you text me 6 quick photos (front, back, kitchen, "
            "baths, basement with the boiler and panel)? Or a 3-minute FaceTime video works too."
-           f"{callback} Reply STOP and I won't text again.")
+           f"{callback}").rstrip()
     agent_sms = (f"Hi, it's {me}. I'm working on a cash offer for your listing at {st}. Could you send any extra "
                  "interior photos (basement, mechanicals, roof) or do a 3-minute video walk-through next time you're "
                  "there? I'll turn an offer around the same day.")
@@ -150,7 +150,7 @@ def request_messages(address: str, who: str = "seller") -> dict[str, str]:
          f"({shots})? If it's easier, a short FaceTime, WhatsApp or Zoom call works too and takes about three "
          "minutes. If the house is rented, please don't disturb your tenants; outside photos plus whatever you have "
          "on file are fine."],
-        hc.footer_lines(op, "Reply STOP and I won't contact you again."), summary_title="---", op=op)
+        hc.footer_lines(op), summary_title="---", op=op)
     out = {"sms_owner": hc.plain(sms), "sms_agent": hc.plain(agent_sms),
            "email": f"Subject: {email.subject}\n\n{email.text}"}
     return out if who != "agent" else {"sms_agent": out["sms_agent"]}

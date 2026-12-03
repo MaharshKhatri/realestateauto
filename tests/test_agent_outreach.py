@@ -76,8 +76,8 @@ def test_packet_wording_and_loi(db, tmp_path, postal):
     assert "cash offer of $280,000" in body and "on the market about 140 days" in body
     assert "not represented by a buyer's agent" in body and "$0 brokerage fee owed by the Buyer" in body
     assert "designated purchasing entity" in body and "not a licensed agent" in body
-    assert "attorney review" in body and "PO Box 10" in body and "no more" in body
-    assert "STOP" in p.sms_text and p.mailto.startswith("mailto:pat@broker.test?subject=")
+    assert "attorney review" in body and "PO Box 10" in body and "rather I not email you again" in body
+    assert "STOP" not in p.sms_text and p.mailto.startswith("mailto:pat@broker.test?subject=")
     assert p.loi_files["pdf"].endswith("loi.pdf")
     for phrase in ("drive by", "stop by the house", "door-knock", "I'll come see it"):
         assert phrase not in body.lower()
@@ -160,9 +160,9 @@ def test_opener_is_two_lines_with_only_the_required_footer(db, postal):
     assert question.startswith("Hi Pat,") and "attorney review" in question and "available" in question
     assert "$" not in body and "http" not in body and "--- " not in body and "*" not in body
     assert len(question.split()) <= 32                     # the question itself stays short
-    assert "PO Box 10" in footer and '"no more"' in footer and "Jordan" in footer
+    assert "PO Box 10" in footer and "rather I not email you again" in footer and "Jordan" in footer
     assert hc.lint(body) == []
-    assert "STOP" in p.sms_text and "available" in p.sms_text and len(p.sms_text) <= 160
+    assert "STOP" not in p.sms_text and "available" in p.sms_text and len(p.sms_text) <= 160
     assert len(p.phone_script) == 3 and p.mailto.startswith("mailto:pat@broker.test?subject=")
     # structure varies per lead, subject too
     others = {ao.build_opener(listed(db)[0]).email_body.split("\n")[2] for _ in range(6)}

@@ -114,7 +114,7 @@ def test_packets_offer_vs_inquiry_and_agent_blast_delegation(db, tmp_path, opera
                          f"quick question re: {hc.street(p.address)}")
     assert "can't stop or postpone the sale" in p.email_body and hc.lint(p.email_body) == []
     assert "paid solely by the Seller" in p.email_body and "$0 brokerage fee owed by the Buyer" in p.email_body
-    assert "STOP" in p.sms_text and len(p.phone_script) == 3
+    assert "STOP" not in p.sms_text and len(p.phone_script) == 3
     confirm = listed(db, absentee=True)
     q = ft.build_packet(db, confirm, generate_loi=False)
     assert q.kind == "inquiry" and q.anchor is None and "living there" in q.email_body

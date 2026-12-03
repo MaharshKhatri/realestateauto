@@ -276,7 +276,7 @@ def sign_off(queue: list[dict[str, Any]]) -> str:
         if m:
             return na.clean_footer(m.group(1)).rstrip()
     op = hc.operator()
-    return f"Thanks,\n{op.get('first') or 'Maharsh'}\n\n{op.get('name')}, {op.get('postal')}\nIf you'd rather not hear from me, reply \"no more\"."
+    return f"Thanks,\n{op.get('first') or 'Maharsh'}\n\n{op.get('name')}, {op.get('postal')}\n{hc.OPT_OUT_LINE}"
 
 
 def rank_boost(signals: list[str], row: dict[str, Any]) -> int:

@@ -46,6 +46,9 @@ ai:
   timeout_seconds: 60
 
 outreach:
+  # Trade name under the first name in live sign-offs (operator 2026-12-03: messages read as Maharsh at Khatri Acquisitions).
+  # Contracts, LOIs and state disclosures keep the legal name.
+  signature_brand: "Khatri Acquisitions"
   email_only_until: "2026-11-22"   # email-first week (operator 2026-11-15): no call invites; call asks answered by e-mail
   # B2B listing-agent offers (engine/agent_outreach.py). SMTP is optional: set SMTP_USER / SMTP_APP_PASSWORD
   # (a Gmail app password) in .env; mailto:/copy work without it.

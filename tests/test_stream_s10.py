@@ -299,7 +299,7 @@ def test_an_agent_gets_a_plain_touch1_and_the_masked_town_sheet_waits_as_the_sam
     streets = [postal_title(x.property.street_address) for x in leads]
     for must in ("Assessed value (public record)", "Sheriff's published upset: $187,500", "$200,000", "46:10B-53",
                  "contact homeowners only as NJ law and your brokerage allow", "no rescue promises",
-                 "not a market value, an appraisal or an opinion of value", "1 Main St, Iselin", "no more",
+                 "not a market value, an appraisal or an opinion of value", "1 Main St, Iselin", "rather not get these",
                  "$250 a month per town", *streets):
         assert must in full, must
     for never in ("QUINN", "BIG BANK", "234,567", "$235K", "equity", "ARV", "as-is", "payoff"):

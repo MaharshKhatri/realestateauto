@@ -254,7 +254,7 @@ def test_sheet_rows_order_exclusions_and_privacy(db, tmp_path):
                  "Order a title search from a licensed title producer before bidding.",
                  "This sheet is not a title search, title insurance, legal advice or an appraisal.",
                  "Owner-occupied homes in foreclosure are protected by the Foreclosure Rescue Fraud Prevention Act; "
-                 "this sheet is for auction bidders only.", "N.J.S.A. 2A:17-36", "Sources:", "Sam Operator", "no more"):
+                 "this sheet is for auction bidders only.", "N.J.S.A. 2A:17-36", "Sources:", "Sam Operator", "rather not get these"):
         assert line in flat, line
     low = flat.lower()
     for bad in ("arv", "worth", "below market", "equity of", "under-valued", "undervalued", "savings"):

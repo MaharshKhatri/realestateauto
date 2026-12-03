@@ -1,0 +1,234 @@
+{
+  "version": "2026-12-03",
+  "description": "Plain-text acquisitions copy. Render every merge field before send; unresolved fields are a hard failure.",
+  "sample_context": {
+    "agent_first_name": "Jordan",
+    "buyer_first_name": "Taylor",
+    "property_address": "123 Example St, Columbus, OH 43215",
+    "listing_address": "456 Sample Ave, Carmel, IN 46032",
+    "renovated_zip": "46032",
+    "market": "Indianapolis",
+    "current_list_price": "$149,900",
+    "target_offer": "$119,500",
+    "days_on_market": "87",
+    "emd_amount": "$1,000",
+    "close_date": "January 15, 2027",
+    "sender_name": "Avery Stone",
+    "sender_legal_name": "Northline Residential Partners LLC",
+    "solicitor_legal_name": "Northline Residential Partners LLC",
+    "expected_purchaser_legal_name": "Northline Residential Partners LLC",
+    "sender_phone": "+1 614-555-0100",
+    "sender_email": "avery@example.test",
+    "postal_address": "100 Example Plaza, Suite 200, Columbus, OH 43215",
+    "buyer_llc": "Taylor Sample Homes LLC",
+    "recent_acquisition": "789 Synthetic Ct, Fishers, IN 46038",
+    "missing_fact_short": "the net floor"
+  },
+  "email_footer": "{{sender_legal_name}}\n{{postal_address}}\nIf you'd rather I not email you again, just let me know.",
+  "email_sequences": {
+    "listing_agent_high_dom": {
+      "name": "Listing agent — on-market high-DOM / price-cut fixer",
+      "cadence": "Day 1, 4, 9, 16; stop on reply, opt-out, or contract",
+      "touches": [
+        {
+          "touch": 1,
+          "day": 1,
+          "subject": "{{property_address}}: terms and four facts",
+          "body": "Hi {{agent_first_name}},\n\nI am a principal investor, not a broker seeking a listing. I will state in the offer whether I will take title or assign the contract, and I will not market the property before I control it.\n\nFor {{property_address}}, my written terms are:\n- {{emd_amount}} refundable earnest money, deposited within three business days of acceptance;\n- a 10-business-day inspection period, with access coordinated through you;\n- no financing contingency;\n- closing on {{close_date}} through the seller's preferred title company.\n\nFour facts would let me underwrite it today:\n1. Is the property vacant, owner-occupied, tenant-occupied, or an estate/probate sale? If probate, has the fiduciary been appointed?\n2. What is known about the roof, HVAC, electrical, plumbing, water heater, and foundation? Can you share the seller disclosure, interior photos, or a walkthrough video?\n3. Is the current guidance a gross contract price or a net-to-seller floor after commission and concessions? What is that exact number?\n4. Would the seller require me to take title, or is a documented assignment or simultaneous double close acceptable?\n\nIf the seller does not work with assignors, say so and I will respond with a principal-purchase structure or close the file.\n\n{{sender_name}}\n{{sender_phone}}"
+        },
+        {
+          "touch": 2,
+          "day": 4,
+          "subject": "Re: {{property_address}}: terms and four facts",
+          "body": "Hi {{agent_first_name}} — bumping this once in case the disclosure or photo request got buried.\nIf {{property_address}} is still available, the net floor and access details are the only items I need to decide.\n\n{{sender_name}}"
+        },
+        {
+          "touch": 3,
+          "day": 9,
+          "subject": "Re: {{property_address}}: terms and four facts",
+          "body": "Hi {{agent_first_name}},\n\nThe move to {{current_list_price}} after {{days_on_market}} days is why I rechecked the file. I rebuilt the number from closed renovated sales, not competing active listings.\n\nI can offer {{target_offer}} with the same deposit, inspection, and closing terms. Is there a documented net floor between that number and the current ask, or a seller repair credit that would change the math?\n\n{{sender_name}}"
+        },
+        {
+          "touch": 4,
+          "day": 16,
+          "subject": "Re: {{property_address}}: terms and four facts",
+          "body": "Hi {{agent_first_name}},\n\nI will close my file on {{property_address}} after this note. If the seller's position has changed, send the net floor and I will give you a yes or no.\n\nSeparately, if you have a coming-soon or pocket listing in {{renovated_zip}} with a dated roof and HVAC, I will review it on the same written terms. Only share it if your brokerage and MLS rules permit; I do not need confidential seller information to start.\n\n{{sender_name}}"
+        }
+      ],
+      "state_variants": {
+        "OH": {
+          "touches": [
+            {
+              "touch": 1,
+              "day": 1,
+              "subject": "{{property_address}}: Ohio terms and four facts",
+              "body": "Hi {{agent_first_name}},\n\nI am a principal investor, not a broker seeking a listing. I will state in the offer whether I will take title or assign the contract, and I will not market the property before I control it.\n\nFor {{property_address}}, my written terms are:\n- {{emd_amount}} refundable earnest money, deposited within three business days of acceptance;\n- a 10-business-day inspection period, with access coordinated through you;\n- no financing contingency;\n- closing on {{close_date}} through the seller's preferred title company.\n\nFour facts would let me underwrite it today:\n1. Is the property vacant, owner-occupied, tenant-occupied, or an estate/probate sale? If probate, has the fiduciary been appointed?\n2. What is known about the roof, HVAC, electrical, plumbing, water heater, and foundation? Can you share the seller disclosure, interior photos, or a walkthrough video?\n3. Is the current guidance a gross contract price or a net-to-seller floor after commission and concessions? What is that exact number?\n4. Would the seller require me to take title, or is a documented assignment or simultaneous double close acceptable?\n\nOhio process: if this is a one-to-four-unit residential property and I am a wholesaler acting as grantee under R.C. 5301.95, I will deliver the separate statutory disclosure in boldface type of at least 12 points and obtain the record owner's and wholesaler's signatures before any binding contract. If that required disclosure was not made, the owner may cancel before escrow closes without penalty.\n\n{{sender_name}}\n{{sender_phone}}"
+            }
+          ]
+        },
+        "IN": {
+          "touches": [
+            {
+              "touch": 1,
+              "day": 1,
+              "subject": "{{property_address}}: Indiana terms and four facts",
+              "body": "This solicitation is not from a licensed real estate professional. Unlicensed solicitor: {{solicitor_legal_name}}. Expected purchaser: {{expected_purchaser_legal_name}}.\n\nHi {{agent_first_name}},\n\nI am a principal investor, not a broker seeking a listing. I will state in the offer whether I will take title or assign the contract, and I will not market the property before I control it.\n\nFor {{property_address}}, my written terms are:\n- {{emd_amount}} refundable earnest money, deposited within three business days of acceptance;\n- a 10-business-day inspection period, with access coordinated through you;\n- no financing contingency;\n- closing on {{close_date}} through the seller's preferred title company.\n\nFour facts would let me underwrite it today:\n1. Is the property vacant, owner-occupied, tenant-occupied, or an estate/probate sale? If probate, has the personal representative been appointed?\n2. What is known about the roof, HVAC, electrical, plumbing, water heater, and foundation? Can you share the seller disclosure, interior photos, or a walkthrough video?\n3. Is the current guidance a gross contract price or a net-to-seller floor after commission and concessions? What is that exact number?\n4. Would the seller require me to take title, or is a documented assignment or simultaneous double close acceptable?\n\n{{sender_name}}\n{{sender_phone}}"
+            },
+            {
+              "touch": 2,
+              "day": 4,
+              "subject": "Re: {{property_address}}: Indiana terms and four facts",
+              "body": "This solicitation is not from a licensed real estate professional. Unlicensed solicitor: {{solicitor_legal_name}}. Expected purchaser: {{expected_purchaser_legal_name}}.\n\nHi {{agent_first_name}} — bumping this once in case the disclosure or photo request got buried.\nIf {{property_address}} is still available, the net floor and access details are the only items I need to decide.\n\n{{sender_name}}"
+            },
+            {
+              "touch": 3,
+              "day": 9,
+              "subject": "Re: {{property_address}}: Indiana terms and four facts",
+              "body": "This solicitation is not from a licensed real estate professional. Unlicensed solicitor: {{solicitor_legal_name}}. Expected purchaser: {{expected_purchaser_legal_name}}.\n\nHi {{agent_first_name}},\n\nThe move to {{current_list_price}} after {{days_on_market}} days is why I rechecked the file. I rebuilt the number from closed renovated sales, not competing active listings.\n\nI can offer {{target_offer}} with the same deposit, inspection, and closing terms. Is there a documented net floor between that number and the current ask, or a seller repair credit that would change the math?\n\n{{sender_name}}"
+            },
+            {
+              "touch": 4,
+              "day": 16,
+              "subject": "Re: {{property_address}}: Indiana terms and four facts",
+              "body": "This solicitation is not from a licensed real estate professional. Unlicensed solicitor: {{solicitor_legal_name}}. Expected purchaser: {{expected_purchaser_legal_name}}.\n\nHi {{agent_first_name}},\n\nI will close my file on {{property_address}} after this note. If the seller's position has changed, send the net floor and I will give you a yes or no.\n\nSeparately, if you have a coming-soon or pocket listing in {{renovated_zip}} with a dated roof and HVAC, I will review it on the same written terms. Only share it if your brokerage and MLS rules permit; I do not need confidential seller information to start.\n\n{{sender_name}}"
+            }
+          ]
+        }
+      }
+    },
+    "reverse_wholesale_flip_agents": {
+      "name": "Reverse-wholesaling — active 2026 flip listing agents",
+      "cadence": "Day 1, 5, 11; never send an uncontracted address",
+      "touches": [
+        {
+          "touch": 1,
+          "day": 1,
+          "subject": "Buyer criteria behind {{listing_address}}",
+          "body": "Hi {{agent_first_name}},\n\nYour active 2026 renovated listing at {{listing_address}} matches the finish level the repeat-buyer bench I am building tracks in {{renovated_zip}}. I am not asking for seller information.\n\nI would rather learn your buyers' criteria before I have a contracted property. Which renovated homes are hardest for them to find: ZIPs, year built, bed/bath count, rehab tier, maximum price, and close speed?\n\nIf a buyer missed out on {{listing_address}}, I can keep that buy box for future contracted matches. I will state the assignment fee and access terms up front and will never send an address I do not control.\n\n{{sender_name}}\n{{sender_phone}}"
+        },
+        {
+          "touch": 2,
+          "day": 5,
+          "subject": "Re: Buyer criteria behind {{listing_address}}",
+          "body": "Hi {{agent_first_name}},\n\nOne useful filter: are your buyers looking for turnkey retail-finish flips, light-rehab value-add, or full-gut projects?\n\nMy underwriting starts with closed renovated sales, then subtracts repairs, buyer costs, and the assignment fee. I do not use active list prices as ARV. Send one buyer's buy box and I will score only contracted files against it.\n\n{{sender_name}}"
+        },
+        {
+          "touch": 3,
+          "day": 11,
+          "subject": "Re: Buyer criteria behind {{listing_address}}",
+          "body": "Hi {{agent_first_name}},\n\nI will close the loop after this note. If you or a buyer client wants a first look at contracted assignments in {{renovated_zip}}, reply with ZIPs, year built, rehab tier, ARV formula, maximum price, proof-of-funds contact, and close speed.\n\nI only circulate properties under a signed contract, with marketing permitted by the contract and all required disclosures delivered. No uncontracted addresses and no confidential seller details.\n\n{{sender_name}}"
+        }
+      ]
+    },
+    "repeat_cash_buyer_llc": {
+      "name": "Repeat local cash-buyer LLC — institutional buy-box onboarding",
+      "cadence": "Day 1, 4, 10; stop on reply or opt-out",
+      "touches": [
+        {
+          "touch": 1,
+          "day": 1,
+          "subject": "{{buyer_llc}} buy box for {{market}}",
+          "body": "Hi {{buyer_first_name}},\n\nI saw {{buyer_llc}}'s acquisition at {{recent_acquisition}} and am updating my local buyer bench. I send only properties under signed contract, with no daisy-chained addresses.\n\nBefore I send a match, please confirm:\n- ZIPs and any exclusions;\n- minimum year built and bed/bath count;\n- rehab tier: turnkey, light, medium, or full gut;\n- ARV formula and data source;\n- maximum assignment price and acceptable assignment fee;\n- close speed, earnest money, and proof-of-funds contact.\n\nMy file includes the seller contract, my assignment agreement, the fee, access terms, title contact, and the repair assumptions. My ARV starts with closed renovated comps, not active listings.\n\n{{sender_name}}\n{{sender_phone}}"
+        },
+        {
+          "touch": 2,
+          "day": 4,
+          "subject": "Re: {{buyer_llc}} buy box for {{market}}",
+          "body": "Hi {{buyer_first_name}},\n\nYou can reply in this exact format:\nZIPs:\nYear built:\nRehab tier:\nARV formula:\nMaximum assignment price:\nClose speed and EMD:\nProof-of-funds contact:\n\nI will score each contracted file against those fields and send only matches. If the file does not clear your formula, you will not receive a follow-up asking you to stretch.\n\n{{sender_name}}"
+        },
+        {
+          "touch": 3,
+          "day": 10,
+          "subject": "Re: {{buyer_llc}} buy box for {{market}}",
+          "body": "Hi {{buyer_first_name}},\n\nI will close the onboarding loop after this note. Should I keep {{buyer_llc}} on the contracted-file list for {{market}}, pause it, or remove it?\n\nIf your criteria changed, the same seven-line buy-box reply is enough. I will not add your team to a general blast list.\n\n{{sender_name}}"
+        }
+      ]
+    }
+  },
+  "sms_sequences": {
+    "agent_oh": {
+      "name": "Ohio listing-agent business-line sequence",
+      "consent_gate": "Send only to a business line with recorded SMS permission or an active inbound SMS session.",
+      "touches": [
+        {
+          "touch": 1,
+          "day": 1,
+          "body": "Hi {{agent_first_name}}, {{sender_name}} with {{sender_legal_name}}. Is {{property_address}} still available? After commission and concessions, what net floor should I underwrite? I can keep the thread by email or text."
+        },
+        {
+          "touch": 2,
+          "day": 4,
+          "body": "Hi {{agent_first_name}}, following up on {{property_address}}. Can you share the seller disclosure and the roof/HVAC ages, or tell me who can? I will keep the rest of the diligence in the email thread."
+        },
+        {
+          "touch": 3,
+          "day": 9,
+          "body": "Hi {{agent_first_name}}, I can close my file on {{property_address}} if the numbers no longer fit. Is there a revised net floor, or should I mark it passed? A one-line answer is enough."
+        }
+      ]
+    },
+    "agent_in_verbatim_lead": {
+      "name": "Indiana listing-agent sequence with verbatim statutory lead",
+      "consent_gate": "Send only to a business line with recorded SMS permission or an active inbound SMS session. The disclosure is included in every touch.",
+      "touches": [
+        {
+          "touch": 1,
+          "day": 1,
+          "body": "This solicitation is not from a licensed real estate professional. Unlicensed solicitor: {{solicitor_legal_name}}; expected purchaser: {{expected_purchaser_legal_name}}. Is {{property_address}} available, and what net floor should I underwrite?"
+        },
+        {
+          "touch": 2,
+          "day": 4,
+          "body": "This solicitation is not from a licensed real estate professional. Unlicensed solicitor: {{solicitor_legal_name}}; expected purchaser: {{expected_purchaser_legal_name}}. For {{property_address}}, can you share the disclosure and roof/HVAC ages?"
+        },
+        {
+          "touch": 3,
+          "day": 9,
+          "body": "This solicitation is not from a licensed real estate professional. Unlicensed solicitor: {{solicitor_legal_name}}; expected purchaser: {{expected_purchaser_legal_name}}. Should I keep {{property_address}} active at a revised floor or close my file?"
+        }
+      ]
+    },
+    "cash_buyer_buy_box": {
+      "name": "Repeat cash-buyer LLC buy-box check",
+      "consent_gate": "Send only after the buyer opts into text updates or starts an SMS conversation.",
+      "touches": [
+        {
+          "touch": 1,
+          "day": 1,
+          "body": "Hi {{buyer_first_name}}, {{sender_name}} with {{sender_legal_name}}. Are you still buying in {{renovated_zip}}? Reply with year built, rehab tier, ARV formula, max price, and close speed. I only send contracted files."
+        },
+        {
+          "touch": 2,
+          "day": 4,
+          "body": "Hi {{buyer_first_name}}, one buy-box check for {{buyer_llc}}: turnkey, light rehab, or full gut? My underwriting uses closed renovated comps, then subtracts repairs, buyer costs, and the assignment fee."
+        },
+        {
+          "touch": 3,
+          "day": 10,
+          "body": "Hi {{buyer_first_name}}, should I keep {{buyer_llc}} on the contracted-file list for {{renovated_zip}}, pause it, or close it? A one-line reply is enough."
+        }
+      ]
+    },
+    "warm_thread_nudge": {
+      "name": "Warm-thread SMS nudge after an email reply stalls for 24 hours",
+      "consent_gate": "An email reply alone is not SMS consent. Send only when the contact has separately opted into SMS or started the SMS thread.",
+      "touches": [
+        {
+          "touch": 1,
+          "day": 2,
+          "body": "Hi {{agent_first_name}}, following up on your email about {{property_address}}. Would you like me to keep the file active, revise the number, or close it? We can stay on email if easier."
+        },
+        {
+          "touch": 2,
+          "day": 3,
+          "body": "Hi {{agent_first_name}}, the open item on {{property_address}} is {{missing_fact_short}}. Can you answer here, or should I keep the thread on email and check back tomorrow?"
+        },
+        {
+          "touch": 3,
+          "day": 5,
+          "body": "Hi {{agent_first_name}}, I will close the loop on {{property_address}} after this note. Reply keep, revise, or pass and I will update the file accordingly."
+        }
+      ]
+    }
+  }
+}

@@ -181,7 +181,7 @@ def test_still_available_reply_sends_touch2_in_thread_by_itself(live):
     assert ours in sent["References"] and "<agent-41@broker.test>" in sent["References"]
     assert sent["Subject"].startswith("Re: ") and sent["To"] == "pat@broker.test"
     text = sent.get_body(preferencelist=("plain",)).get_content()
-    assert "--- Offer Summary ---" in text and "PO Box 10, Edison" in text and '"no more"' in text
+    assert "--- Offer Summary ---" in text and "PO Box 10, Edison" in text and "rather I not email you again" in text
     assert any(p.get_filename().endswith(".pdf") for p in sent.iter_attachments())
     db.expire_all()
     row = db.get(InboundReply, row.id)
@@ -499,7 +499,7 @@ def test_broker_signature_is_not_read_as_a_20_million_counter(live):
     assert row.headline == "SEND A BACKUP OFFER NOW (Touch 2)"
     draft = row.analysis_json["reply_text"]
     assert "backup offer in case the current contract doesn't go through" in draft and "congratulations" not in draft.lower()
-    assert '"no more"' in draft and "PO Box 10" in draft
+    assert "rather I not email you again" in draft and "PO Box 10" in draft
 
 
 @pytest.mark.parametrize("text, counter", [

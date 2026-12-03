@@ -251,7 +251,7 @@ _NOISE = re.compile(r"(?i)\b(?:lic(?:ense)?|mls|nmls|dre|id|bre)\s*#?\s*:?\s*[a-
 
 _OPT_WORDS = re.compile(r"(?im)\b(?:stop|spam|harass\w*|unsolicited|lawyer|attorney general|legal action|sue you|cease and desist|report you|do not (?:contact|e-?mail|call|text|write)|"
                         r"don'?t (?:contact|e-?mail|call|text|write)|remove me|unsubscribe|opt[- ]?out|take me off|scam|fraud|illegal|never contact|leave me alone|"
-                        r"not interested|no thanks|no thank you|wrong person|wrong number|block(?:ed)? you)\b|^\W*no more\W*$")
+                        r"not interested|no thanks|no thank you|wrong person|wrong number|block(?:ed)? you)\b|^\W*(?:no more|cancel|quit|end|stopall|revoke)\W*$")
 _UNDER_CONTRACT = re.compile(r"(?i)\b(?:under contract|pending|contingen\w*|accepted (?:an )?offer|has an offer|have an offer|multiple offers|(?<!being\s)(?<!be\s)sold(?!\s+as[- ]?is)|closed|off (?:the )?market|"
                              r"withdrawn|expired|back-?up|attorney(?: review)?|in review|taken|no longer)\b")
 _NO_ASSIGN = re.compile(r"(?i)\b(?:no assign\w*|assignments?|wholesal\w*|double[- ]?clos\w*|cash only|no (?:contract )?flip\w*|end[- ]buyer|assignable)\b")
@@ -266,7 +266,7 @@ _MONEY = re.compile(r"\$\s?\d|\b\d{1,3}(?:,\d{3})+\b|\b\d{2,3}\s?[kK]\b|\b\d+(?:
 _AVAILABLE = re.compile(r"(?im)\b(?:back on (?:the )?market|still available|is available|it['’]?s available|currently available|available|still active|is active|active|on the market|still on the market|still open)\b|"
                         r"\bmake (?:me |us )?an offer\b|\bsubmit (?:an|your) offer\b|\bsend (?:me |us )?(?:an|your) offer\b|\bwhat['’]?s your offer\b|"
                         r"\bhappy to (?:review|consider|look at)\b|\bsend (?:it|them) over\b|^\W*yes\b")
-_HARD_STOP = re.compile(r"(?im)\b(?:stop (?:e-?mailing|contacting|sending|writing)|unsubscribe|remove me|do not (?:contact|e-?mail|call)|don'?t (?:contact|e-?mail|call)|not interested|take me off|leave me alone)\b|^\W*no more\W*$")
+_HARD_STOP = re.compile(r"(?im)\b(?:stop (?:e-?mailing|contacting|sending|writing)|unsubscribe|remove me|do not (?:contact|e-?mail|call)|don'?t (?:contact|e-?mail|call)|not interested|take me off|leave me alone)\b|^\W*(?:no more|cancel|quit|stopall|revoke)\W*$")
 _SCHEDULE = re.compile(r"(?i)\b(?:what (?:day|time)|day and time|schedule|showing|appointment|tour|walk[- ]?through|lockbox|combo)\b")
 _COURTESY = re.compile(r"(?i)^\W*(?:thanks|thank you|thx|understood|understandable|sounds good|will do|noted|ok(?:ay)?|got it|great|perfect|no problem|you['’]?re welcome|"
                        r"have a (?:great|good|wonderful|nice)|best of luck|take care)\b")
@@ -442,13 +442,13 @@ def compose(scenario: str, *, state: str, first: str, street: str) -> str:
 
 
 def with_footer(core: str, *, state: str, account: Any = None) -> str:
-    """Sign-off, the postal line and the opt-out line, then the state's statutory lines (Indiana) and the principal-not-agent line for a brokerage-sounding mailbox."""
+    """The sign-off of a reply in a live thread (no opt-out line or postal footer), then the state's statutory lines (Indiana) and the principal-not-agent line
+    for a brokerage-sounding mailbox."""
     na = _na()
     if not core.strip():
         return ""
     op = na.hc.operator()
-    body = (f"{core.rstrip()}\n\nThanks,\n{op.get('first') or 'Maharsh'}\n\n{op.get('company') or op.get('name')}, {op.get('postal')}\n"
-            "If you'd rather not hear from me, reply \"no more\".")
+    body = na.hc.branded(f"{core.rstrip()}\n\nThanks,\n{op.get('first') or 'Maharsh'}", op)
     body = na.ensure_state_disclosure(body, state, na.sg.LISTING_INQUIRY)
     return na.with_principal_line(body, account)
 
@@ -832,7 +832,7 @@ def check_reply(inb: Inbound, body: str, *, rec: dict[str, Any] | None, io: Any,
     if auto and not phone_ok and _PHONE.search(body):
         bad.append("an automatic reply may not contain a phone number")
     if track == "partner":
-        bad.extend(f"buyer guard: {p}" for p in na.partner_copy_problems(body, (rec or {}).get("company") or ""))
+        bad.extend(f"buyer guard: {p}" for p in na.partner_copy_problems(body, (rec or {}).get("company") or "", cold=False))
     paused = na.pause_active(st, now, acct.id) if auto and acct else None
     if paused:
         if "hard bounce" in str((paused or {}).get("why", "")).lower() and rec is not None:
@@ -895,6 +895,7 @@ def send_reply(inb: Inbound, body: str, *, io: Any, st: dict[str, Any], idx: Thr
     """Check every gate, then (unless dry-run) send one threaded reply FROM the mailbox that owns the thread and log it. The intent is on disk before SMTP;
     an uncertain failure (dropped line, timeout) is settled by the outbox against Gmail Sent and is never retried or sent from another mailbox."""
     rec = idx.relate(inb)
+    body = _na().hc.strip_reply_footer(body)          # drafts queued earlier still hold the old footer
     res = check_reply(inb, body, rec=rec, io=io, st=st, now=now, auto=auto, state=state, price_ok=price_ok, phone_ok=phone_ok)
     if dry_run or not res.ok:
         return res

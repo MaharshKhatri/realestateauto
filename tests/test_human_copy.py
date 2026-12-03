@@ -56,8 +56,8 @@ def test_lint_catches_spam_tells():
     assert "bullet list above the signature" in hc.lint("Hi,\n\n• 3 bed\n• 2 bath\n\nThanks,\nJordan")
     long = "Hi,\n\n" + "word " * 120 + "\n\nThanks,\nJordan"
     assert any(p.startswith("121 words") for p in hc.lint(long))
-    assert hc.lint("Hi Pat, quick question on 12 Main St. Reply STOP to opt out.", sms=True) == []
-    assert hc.lint("Hi Pat, quick question.", sms=True) == ["SMS has no STOP opt-out"]
+    assert hc.lint("Hi Pat, quick question on 12 Main St. Reply STOP to opt out.", sms=True) == ["opt-out boilerplate"]
+    assert hc.lint("Hi Pat, quick question.", sms=True) == []
     assert hc.lint("We are excited to offer this formal letter of intent.") == [
         "forbidden phrase: 'excited'", "forbidden phrase: 'formal'", "forbidden phrase: 'letter of intent'"]
 
@@ -84,7 +84,7 @@ def test_stale_listing_offer_follows_the_template(db, tmp_path):
     # Everything required, under the line: terms, unrepresented-buyer wording, may-assign, postal address, opt-out.
     for needed in ("Offer: $280,000 cash, as-is.", "oil-tank sweep", "3-business-day attorney review",
                    "$0 brokerage fee owed by the Buyer", "not a licensed agent", "designated purchasing entity",
-                   "PO Box 10, Newark", 'Reply "no more"'):
+                   "PO Box 10, Newark", "rather I not email you again"):
         assert needed in tail, needed
     assert tail.index(hc.DIVIDER) > tail.index("Jordan Operator")
     check_sms(p.sms_text)
@@ -151,7 +151,7 @@ def test_buyer_invite_walkthrough_and_followup(db):
     head, tail = check_email(inv["body"], summary="--- Deal Summary ---")
     assert head.startswith("Hi Sam,") and "2-family in Newark under contract" in head and "Want a slot?" in head
     assert "Tuesday November 3 at 11am" in head
-    for needed in ("not a licensed agent", "my contract (equitable interest)", "proof of funds", "PO Box 10", "STOP"):
+    for needed in ("not a licensed agent", "my contract (equitable interest)", "proof of funds", "PO Box 10", "rather I not email you again"):
         assert needed in tail, needed
     assert inv["email"].startswith(f"Subject: {inv['subject']}\n\n")
     check_sms(inv["sms"])

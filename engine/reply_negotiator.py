@@ -314,7 +314,8 @@ PHRASES: dict[str, list[str]] = {
     "SHORT_SALE": [r"short sale", r"bank approval", r"lender approval", r"\bunderwater\b", r"owes? more than", r"third[- ]party approval"],
     "ESTATE": [r"(?<!real )\bestate\b(?! (agent|broker|office|team|group|company|professional))", r"\bprobate\b", r"surrogate", r"executor", r"executrix", r"administrat(or|rix)", r"passed away",
                r"\bdeceased\b", r"\bheirs?\b", r"letters testamentary"],
-    "OPT_OUT": [r"remove me", r"^\s*stop\b", r"please stop", r"\bno more\b", r"unsubscribe", r"do not contact", r"don'?t contact",
+    "OPT_OUT": [r"remove me", r"^\s*stop\b", r"^\W*(?:cancel|quit|stopall|revoke)\W*$", r"rather you (?:not|didn'?t) (?:e-?mail|contact|text)",
+                r"(?:do not|don'?t) (?:e-?mail|text) (?:me|us)\b", r"please stop", r"\bno more\b", r"unsubscribe", r"do not contact", r"don'?t contact",
                 r"take me off", r"don'?t e-?mail", r"stop e-?mailing", r"stop contacting", r"not interested in (any|other|more)"],
     "ASKS_ROLE": [r"are you (a |an )?(buyer|investor|realtor|agent|broker)", r"(buyer|investor) or (a |an )?(realtor|agent|broker)",
                   r"(realtor|agent|broker) or (a |an )?(buyer|investor)", r"do you have a (buyer|client)",
@@ -841,7 +842,7 @@ def _terms(price: float, f: dict[str, Any], op: dict[str, str], extra: list[str]
     lines = [f"Property: {f['address']}", *price_lines,
              _contract_line(session, lead_id),
              *extra, ao.agent_terms_line(_state(session, lead_id)), _who(session, lead_id, op),
-             *hc.footer_lines(op, 'Reply "no more" and I won\'t send you offers on other listings.')]
+             *hc.footer_lines(op)]
     return lines
 
 
@@ -1269,8 +1270,7 @@ def _fact_note(an: Analysis, kind: str, intents: set[str], st: str, first: str, 
     close = ["I'll get you the written offer the same day."] if len(lead_in) + len(ask) < 3 else []
     an.reply_text, an.style = _compose(an.reply_subject, first, lead_in + ask + close, hc.footer_lines(op), op,
                                        hc.DETAILS)
-    an.sms_text = f"Hi {first}, it's {me}. Thanks on {st}; before I send numbers, can you share {_FACT_SMS[kind]}?" + \
-        " Reply STOP to opt out."
+    an.sms_text = f"Hi {first}, it's {me}. Thanks on {st}; before I send numbers, can you share {_FACT_SMS[kind]}?"
     an.followup_at = _call_slot(now) if "CALL_ME" in intents else _followup(now, 2)
     an.kind = "fact_check"
 
@@ -1306,7 +1306,7 @@ def analyze(session: Session, lead: Lead, text: str, *, now: datetime | None = N
     me = " ".join(x for x in (op["first"], "with " + op["company"] if op["company"] else "") if x) or "an investor"
     an = Analysis(verdict="INFO", headline="", parsed=parsed, numbers=dict(nums), reply_subject=f"re: {st}")
     intents = parsed.intents
-    sms_tail = " Reply STOP to opt out."
+    sms_tail = ""
 
     if courtesy_close(text) and "OPT_OUT" not in intents:
         # 3.5 (operator 2026-11-18): "Please check back" / "keep in touch" / "best of luck with your search" / "I will

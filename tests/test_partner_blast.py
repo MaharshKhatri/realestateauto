@@ -122,7 +122,7 @@ def test_partner_notes_go_on_a_saturday_with_the_ad_line_and_opt_out(live, monke
     r = fo.send_due(now=SAT_ET, smtp_factory=FakeSMTP, pace=False)
     assert r["sent"] == 3 and len(FakeSMTP.sent) == 3                      # cold pitches wait for Monday; these don't
     text = FakeSMTP.sent[0].get_body(preferencelist=("plain",)).get_content()
-    assert "A business solicitation from" in text and 'Reply "no more"' in text
+    assert "A business solicitation from" in text and "rather I not email you again" in text
     assert FakeSMTP.sent[0]["List-Unsubscribe"]
     db.expire_all()
     assert db.query(FirmTarget).filter_by(email="ann@shorerealty.example").one().stage == "CONTACTED"

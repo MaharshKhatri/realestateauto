@@ -51,7 +51,7 @@ def test_ingest_seller_creates_scored_lead_with_consent_and_reply(db):
     inter = db.query(Interaction).filter_by(lead_id=lead.id, outcome="INBOUND_RECEIVED").one()
     reply = inter.debrief_json["response"]["email"]
     assert "not agents" in reply and "assign our contract" in reply and "attorney review" in reply
-    assert "STOP" in inter.debrief_json["response"]["sms"]
+    assert "STOP" not in inter.debrief_json["response"]["sms"]
     again = ib.ingest_seller(db, SELLER, gis=None, now=now)                 # same submission: idempotent
     assert again.lead_id == r.lead_id and not again.created
 

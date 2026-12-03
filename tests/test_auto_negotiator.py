@@ -276,7 +276,7 @@ def test_every_state_discovery_reply_is_price_free_linted_and_passes_its_state_g
         assert na.hc.lint(body) == [], (st, na.hc.lint(body))
         assert na.state_block({"state": st, "zip": "48204", "city": "Detroit", "track": "deal"}, body) is None, st
         assert "$" not in body and "—" not in body and "–" not in body
-        assert "reply \"no more\"" in body and "Maharsh" in body and "Test Way" in body
+        assert "no more" not in body and "rather I not" not in body and "Maharsh" in body and "Test Way" not in body
         assert "partner" not in body.lower() and "proof of funds" not in body.lower()
     mi = an.compose("AUTO_QUAL", state="MI", first="Pat", street="9 B St")
     assert "vacant or occupied" in mi and "roof" in mi and "plumbing" in mi and "blight" in mi and "end of December" in mi and "photos" in mi
@@ -299,7 +299,7 @@ def test_every_iron_template_is_vetted_no_number_no_street_no_false_claim(hub):
     assert an.compose("OPT_OUT", state="OH", first="Pat", street="x") == "" and an.with_footer("", state="OH") == ""
     assert "do not have a proof-of-funds letter" in an.compose("POF_REQUEST", state="OH", first="Pat", street="")
     buyer = an.with_footer(an.compose("BUYER_REPLY", state="OH", first="Pat", street="9 B St"), state="OH", account=acct)
-    assert na.partner_copy_problems(buyer) == [] and not na._STREET_ADDR.search("\n".join(ln for ln in buyer.splitlines() if "Edison" not in ln))
+    assert na.partner_copy_problems(buyer, cold=False) == [] and not na._STREET_ADDR.search("\n".join(ln for ln in buyer.splitlines() if "Edison" not in ln))
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------
@@ -553,7 +553,7 @@ def test_live_mode_schedules_a_delay_of_12_to_25_minutes_then_sends_one_reply_fr
     (box, msg), = io.sent
     assert box == "pool3" and "operator.investments@example.com" in str(msg["From"]) and msg["In-Reply-To"] == "<m1@brokerage.example.com>" and msg["Subject"] == "Re: 4357 W Philadelphia St"
     body = msg.get_content()
-    assert "vacant or occupied" in body and "end of December" in body and "$" not in body and "reply \"no more\"" in body
+    assert "vacant or occupied" in body and "end of December" in body and "$" not in body and "no more" not in body
     key = hub.na.normalize_street("4357 W Philadelphia St")
     assert key in hub.an.load_state()["auto_qual_sent_at"] and hub.an.load_state()["pending"] == {}
     (subject, receipt), = [m for m in io.selfmail if m[0].startswith("[AUTO-QUAL-SENT]")]
@@ -778,7 +778,7 @@ def test_cli_approvals_list_edit_send_reject(hub, monkeypatch, capsys):
     edited = hub.tmp / "edit.txt"
     edited.write_text("Hi Pat,\n\nThanks. Could you send the interior photos today?\n", encoding="utf-8")
     assert cli(hub, monkeypatch, io, "--approvals", "edit", "1", "--body-file", str(edited)) == 0
-    assert "Interior photos" not in hub.an.get_approval(1)["body"] and "interior photos today" in hub.an.get_approval(1)["body"] and "reply \"no more\"" in hub.an.get_approval(1)["body"]
+    assert "Interior photos" not in hub.an.get_approval(1)["body"] and "interior photos today" in hub.an.get_approval(1)["body"] and "no more" not in hub.an.get_approval(1)["body"]
     assert cli(hub, monkeypatch, io, "--approvals", "send", "1", "--dry-run") == 0 and io.sent == []
     assert hub.an.get_approval(1)["status"] == "pending"
     io.sent_msgs.clear()
@@ -873,7 +873,7 @@ def test_finalize_body_is_idempotent_and_adds_the_statutory_and_principal_lines(
     once = mh.finalize_body("Hi Pat,\n\nCould you send photos?", state="IN", account=acct)
     assert mh.finalize_body(once, state="IN", account=acct) == once
     assert once.count("This solicitation is not from a licensed real estate professional.") == 1 and once.count("Private investor / principal") == 1
-    assert once.rstrip().endswith('reply "no more".') and "Thanks,\nMaharsh" in once
+    assert "no more" not in once and "Thanks,\nMaharsh" in once
     plain = mh.finalize_body("Hi Pat,\n\nCould you send photos?\n\nThanks,\nMaharsh", state="OH", account=na.Account("primary", "operator@example.com", "pw", True))
     assert plain.count("Thanks,") == 1 and "Private investor" not in plain
 

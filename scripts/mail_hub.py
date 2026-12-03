@@ -49,17 +49,14 @@ def _na() -> Any:
 
 
 def finalize_body(body: str, *, state: str, account: Any) -> str:
-    """The text of a reply as it will be sent: a sign-off, the postal line and the "no more" line when missing, the state's statutory lines (Indiana) and, from a
-    brokerage-sounding mailbox, the principal-not-agent line. Idempotent."""
+    """The text of a reply as it will be sent: a sign-off (no opt-out line or postal footer: it is a live thread), the state's statutory lines (Indiana) and,
+    from a brokerage-sounding mailbox, the principal-not-agent line. Idempotent."""
     na = _na()
     op = na.hc.operator()
-    text = body.strip("\n")
+    text = na.hc.strip_reply_footer(body.strip("\n"), op)
     if not re.search(r"(?im)^(?:thanks|thank you|best|regards|sincerely)[,!. ]*$", text) and not text.rstrip().endswith(op.get("first") or "Maharsh"):
         text += f"\n\nThanks,\n{op.get('first') or 'Maharsh'}"
-    if not na._FOOTER_ADDRESS.search(text):
-        text += f"\n\n{op.get('company') or op.get('name')}, {op.get('postal')}"
-    if not na._OPT_OUT.search(text):
-        text += "\nIf you'd rather not hear from me, reply \"no more\"."
+    text = na.hc.branded(text, op)
     text = na.ensure_state_disclosure(text, state, na.sg.LISTING_INQUIRY)
     return na.with_principal_line(text, account)
 

@@ -195,7 +195,7 @@ def test_the_county_dossier_is_one_page_names_no_defendant_and_carries_the_law_a
     assert "QUINN" not in text                                          # the defendant, never
     for must in ("NJ Sheriff-Sale Surplus Research: Essex County", "For attorneys only", "not an appraisal",
                  "N.J.S.A. 2A:50-37", "R. 4:64-3", "46:30B-41", "46:30B-106", "We are not finders", "$400/month",
-                 "$150 for a single county report", "eCourts", "1 Main St, Iselin", "no more"):
+                 "$150 for a single county report", "eCourts", "1 Main St, Iselin", "rather not get these"):
         assert must in text, must
     # counts only in the public run log
     assert all(isinstance(v, (int, float)) for v in res.metrics.values())

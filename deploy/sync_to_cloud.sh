@@ -5,7 +5,10 @@
 #   deploy/sync_to_cloud.sh [user@host] [--gcloud] [--ssh-key FILE] [--dry-run] [--yes] [--with-code] [--force]
 #   deploy/sync_to_cloud.sh [user@host] [--gcloud] [--ssh-key FILE] [--dry-run] [--yes] --rollback
 #   deploy/sync_to_cloud.sh [user@host] [--gcloud] [--ssh-key FILE] --readiness
+#   deploy/sync_to_cloud.sh user@host [--ssh-key FILE] [--dry-run] --code-only
 #
+#   --code-only  copy ONLY git-tracked code to the VM (never data/, state/, logs/, .env or an ownership marker). This is the way to ship a fix
+#                to a VM that is already sending.
 #   (no target)  defaults to wholesale@136.115.127.37, the VM's public address. Override with env: INSTANCE, ZONE, IP, VM_USER.
 #   --gcloud     reach the VM with `gcloud compute ssh wholesale@wholesale-engine --zone us-central1-a` (needs the gcloud CLI) instead of plain ssh.
 #                Files still go by rsync over ssh to the external IP. Plain ssh needs no gcloud once your public key is in the VM's metadata for user `wholesale`.
@@ -13,6 +16,7 @@
 #   --yes        skip the "type MOVE" question
 #   --with-code  also rsync the Mac's tracked + untracked-but-not-ignored code to the VM (use when the deploy/ folder is not on GitHub yet)
 #   --force      continue although data/CLOUD_ACTIVE already exists on the Mac (the move was already done once)
+#   --overwrite-vm-state  needed to copy state onto a VM that already owns it (2026-12-03: such a copy destroyed five days of live history)
 #   --rollback   stop the VM services, copy the VM's state BACK to the Mac, re-enable the Mac's launchd jobs, write data/MAC_ACTIVE
 #   --readiness  print a cutover-readiness report and a GO / NO-GO line. Changes NOTHING (read-only probes only). Exit 0 = GO, 1 = NO-GO.
 #
@@ -63,6 +67,8 @@ FORCE=0
 ROLLBACK=0
 READINESS=0
 GCLOUD=0
+CODE_ONLY=0
+OVERWRITE_VM=0
 
 usage() { sed -n '2,19p' "$0"; }
 
@@ -73,6 +79,8 @@ while [ $# -gt 0 ]; do
     --yes) ASSUME_YES=1 ;;
     --with-code) WITH_CODE=1 ;;
     --force) FORCE=1 ;;
+    --code-only) CODE_ONLY=1 ;;
+    --overwrite-vm-state) OVERWRITE_VM=1 ;;
     --rollback) ROLLBACK=1 ;;
     --readiness) READINESS=1 ;;
     --gcloud) GCLOUD=1 ;;
@@ -421,6 +429,23 @@ if [ "$ROLLBACK" -eq 1 ]; then
 fi
 
 # ====================================================================================================================================================
+# tracked files only (never untracked ones: markers and state files under data/ are untracked), and never data/, state/, logs/ or .env
+push_code() {
+  if [ "$DRY_RUN" -eq 1 ]; then
+    say "  [dry-run] git ls-files --cached | rsync --files-from=- (tracked code only)"
+    return 0
+  fi
+  git -C "$REPO_ROOT" ls-files -z --cached -- . ':(exclude)data' ':(exclude)state' ':(exclude)logs' ':(exclude).env' \
+    | rsync -a --checksum --from0 --files-from=- --exclude=.DS_Store -e "$RSYNC_RSH" "$REPO_ROOT/" "$RSYNC_HOST:$REMOTE_DIR/"
+}
+if [ "$CODE_ONLY" -eq 1 ]; then
+  say "Copy the tracked code to $TARGET (no state, no secrets, no markers).$DRY_TAG"
+  push_code
+  say "Done. Restart the services on the VM to run it: sudo systemctl restart wholesale-autopilot"
+  exit 0
+fi
+
+# ====================================================================================================================================================
 say "MOVE the sender to $TARGET (remote folder ~/$REMOTE_DIR).$DRY_TAG"
 [ "$DRY_RUN" -eq 1 ] && say "(dry-run: nothing below changes anything)"
 [ -d "$REPO_ROOT" ] || die "no repository at $REPO_ROOT"
@@ -454,6 +479,16 @@ LIVE="$(live_labels)"
 say "  Mac launchd jobs currently live (will be switched off, and restored by --rollback):${LIVE:- none}"
 confirm "This stops the Mac sender and starts the VM sender."
 
+if [ "$OVERWRITE_VM" -ne 1 ] && [ "$DRY_RUN" -eq 0 ]; then
+  owner="$(rssh "if [ -f $REMOTE_DIR/data/CLOUD_ACTIVE ]; then echo VM_OWNS; fi" 2>/dev/null || true)"
+  case "$owner" in
+    *VM_OWNS*) die "the VM already owns the queue: its history is newer than the Mac's, and this copy would destroy it (nothing has been changed).
+  To ship code:  deploy/sync_to_cloud.sh $TARGET_ARG --code-only
+  To bring the state back first:  deploy/sync_to_cloud.sh $TARGET_ARG --rollback
+  Only if the VM's history is truly disposable:  add --overwrite-vm-state" ;;
+  esac
+fi
+
 step b "STOP the Mac services (watchdog, brain, then the sender) and wait until no process is left"
 for label in $STOP_ORDER; do
   run launchctl bootout "$GUI_DOMAIN/$label" || say "  ($label was not loaded: fine)"
@@ -466,7 +501,8 @@ if [ "$WITH_CODE" -eq 1 ]; then
   if [ "$DRY_RUN" -eq 1 ]; then
     say "  [dry-run] git ls-files --cached --others --exclude-standard | rsync --files-from=- (code only)"
   else
-    git -C "$REPO_ROOT" ls-files -z --cached --others --exclude-standard | rsync -a --checksum --from0 --files-from=- --exclude=.DS_Store -e "$RSYNC_RSH" "$REPO_ROOT/" "$RSYNC_HOST:$REMOTE_DIR/"
+    git -C "$REPO_ROOT" ls-files -z --cached --others --exclude-standard -- . ':(exclude)data' ':(exclude)state' ':(exclude)logs' ':(exclude).env' \
+      | rsync -a --checksum --from0 --files-from=- --exclude=.DS_Store -e "$RSYNC_RSH" "$REPO_ROOT/" "$RSYNC_HOST:$REMOTE_DIR/"
   fi
 fi
 push_state

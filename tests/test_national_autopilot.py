@@ -855,7 +855,7 @@ def test_partner_copy_may_name_a_price_band_but_never_a_street_or_assignment(na)
     bad = PARTNER_BODY.format(first="B").replace("San Antonio 3/2 fixer", "house at 1701 N 12th St")
     assert any("street address" in p for p in na.partner_copy_problems(bad))
     assert any("assignment" in p for p in na.partner_copy_problems(PARTNER_BODY.format(first="B") + "\nI may assign the contract."))
-    assert any("no more" in p for p in na.partner_copy_problems(PARTNER_BODY.format(first="B").replace('reply "no more"', "tell me")))
+    assert any("opt-out" in p for p in na.partner_copy_problems(PARTNER_BODY.format(first="B").replace('reply "no more"', "tell me")))
     assert any("postal address" in p for p in na.partner_copy_problems("Hi B,\n\nLooking for a co-buyer. Interested?\n\nThanks,\nM\nreply \"no more\""))
     assert na.copy_problems(PARTNER_BODY.format(first="B"))                                # a deal Touch 1 still must be price-free
 
@@ -1632,7 +1632,7 @@ def test_the_principal_line_goes_out_only_from_the_realestate_mailbox(na, monkey
     assert sent and {b for b, _c, _f in sent} == {"primary", "pool1", "pool2"}
     for box, content, frm in sent:
         assert (na.PRINCIPAL_LINE in content) == (box == "pool2"), box
-        assert 'reply "no more"' in content and "Iselin, NJ 08830" in content
+        assert 'rather I not email you again' in content and "Iselin, NJ 08830" in content
     assert not any(m["Subject"].startswith("[AUTOPILOT") and na.PRINCIPAL_LINE in m.get_content() for m in na.sent_mail)
 
 
@@ -1930,7 +1930,7 @@ def test_touch_2_is_one_threaded_reply_from_the_same_mailbox_with_the_original_f
     body = msg.get_content()
     assert body.startswith("Hi Debbie, just floating this back to the top in case it got buried. Is 329 Earl Rd NW still available?")
     assert "Happy to review any interior photos or put an as-is offer together if the seller is motivated." in body
-    assert "Iselin, NJ 08830" in body and 'reply "no more"' in body and "—" not in body            # CAN-SPAM footer stays; no dash
+    assert "Iselin, NJ 08830" in body and 'rather I not email you again' in body and "—" not in body            # CAN-SPAM footer stays; no dash
     assert na.hc.lint(body) == [] and na.copy_problems(body) == []
     st = na.load_state()
     rec = st["sends"][-1]
@@ -2088,13 +2088,13 @@ def test_the_stock_solicitation_line_is_removed_at_send_but_the_address_and_opt_
     assert "A business solicitation from Maharsh Khatri." in body
     cleaned = na.clean_footer(body)
     assert "business solicitation" not in cleaned.lower() and "\n\n\n" not in cleaned
-    assert "Iselin, NJ 08830" in cleaned and 'If you\'d rather not hear from me, reply "no more".' in cleaned
+    assert "Iselin, NJ 08830" in cleaned and "rather I not email you again" in cleaned
     assert na.partner_copy_problems(cleaned) == [] and na.clean_footer(cleaned) == cleaned
     write_deals(na, 0)
     write_partners(na, 1)
     assert na.tick_send(SAT, rng=random.Random(1))["action"] == "sent"
     sent_body = na.sent_mail[0].get_content()
-    assert "business solicitation" not in sent_body.lower() and "Iselin, NJ 08830" in sent_body and 'reply "no more"' in sent_body
+    assert "business solicitation" not in sent_body.lower() and "Iselin, NJ 08830" in sent_body and 'rather I not email you again' in sent_body
     dealbody = BODY.format(first="Sam", street="1 Oak St").replace("Maharsh Khatri, 25", "A business solicitation from Maharsh Khatri.\nMaharsh Khatri, 25")
     assert "business solicitation" not in na.clean_footer(dealbody).lower()
 
@@ -2613,14 +2613,14 @@ def test_clean_footer_never_deletes_the_indiana_sentence_or_the_legal_names(na, 
     out = na.clean_footer(body)
     assert IN_SENTENCE in out and "Solicitor: Maharsh Khatri" in out and "Expected purchaser of any house offered to me: Maharsh Khatri." in out
     assert "A business solicitation from" not in out                                                   # the stock phrase still goes
-    assert 'reply "no more"' in out and "25 Hillcrest Ave" in out                                      # footer address + opt-out stay
+    assert 'rather I not email you again' in out and "25 Hillcrest Ave" in out                                      # footer address + opt-out stay
     assert na.clean_footer(out) == out                                                                 # idempotent
     assert na.sg.disclosure_problem("IN", "buyer_marketing", out) is None
 
 
 def test_clean_footer_still_drops_a_plain_stock_line_and_leaves_other_text_alone(na):
     body = f"Hi,\n\nQuestion?\n\nThanks,\nM\n\n{AD}\n25 Hillcrest Ave, Iselin, NJ 08830\nreply \"no more\"."
-    assert na.clean_footer(body) == "Hi,\n\nQuestion?\n\nThanks,\nM\n\n25 Hillcrest Ave, Iselin, NJ 08830\nreply \"no more\"."
+    assert na.clean_footer(body) == "Hi,\n\nQuestion?\n\nThanks,\nM\n\n25 Hillcrest Ave, Iselin, NJ 08830\nIf you'd rather I not email you again, just let me know."
     assert na.clean_footer("no ad line here") == "no ad line here"
 
 

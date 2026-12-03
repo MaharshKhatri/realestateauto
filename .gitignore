@@ -69,3 +69,11 @@ logs/
 data/dec2_verified_ready.json
 data/dec2_seed_pack.md
 data/dec2_wave2_pack.md
+data/dec2_*
+
+# machine-local ownership markers and runtime files: never copied with the code
+data/*ACTIVE*
+data/.cloud_moved_plists
+data/runtime_cloud.json
+data/watchdog_state.json
+.DS_Store

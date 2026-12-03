@@ -773,3 +773,39 @@ def test_scheduled_replies_go_one_per_pass_right_after_a_sleep(hub):
     out = {}
     hub.an.run_scheduled(MON_10, io=io, st=eng, st_main=na.load_state(), idx=hub.an.build_index(na.load_state(), [], []), out=out)
     assert len(io.sent) == 1 and len(eng["scheduled"]) == 1
+
+
+# -- (f) a history that went backwards (2026-12-03: a stale file copy overwrote the live state) ------------------------------------
+def test_a_rolled_back_history_stops_cold_mail_and_keeps_every_stop_request(tmp_path, monkeypatch):
+    import json
+
+    import national_autopilot as na
+
+    monkeypatch.setenv(na.HIGHWATER_ENV, str(tmp_path / "mark.json"))
+    path = tmp_path / "state.json"
+    monkeypatch.setattr(na, "STATE_PATH", path)
+    sent = lambda n, day: {"message_id": f"<m{n}@x>", "status": "sent", "timestamp": f"2026-12-0{day}T15:00:00Z", "to": f"a{n}@example.com"}
+    old = {"sends": [sent(1, 1)], "do_not_contact": []}
+    st = {**old, "sends": [sent(1, 1), sent(2, 2), sent(3, 2)], "do_not_contact": ["stop@example.com"]}
+    na.write_mark(st)
+    assert na.history_rolled_back(st) is None
+    path.write_text(json.dumps(old))                                            # the stale copy lands on top
+    loaded = na.load_state(path)
+    na.restore_suppressions(loaded)
+    assert "stop@example.com" in loaded["do_not_contact"]                       # the stop request comes back
+    assert "went backwards" in (na.history_rolled_back(loaded) or "")
+    na.write_mark(loaded)                                                       # an ordinary save never lowers the mark
+    assert na.history_rolled_back(loaded)
+    na.write_mark(loaded, reset=True)                                           # --accept-state
+    assert na.history_rolled_back(loaded) is None
+
+
+def test_a_failed_send_record_that_is_removed_is_not_a_rollback(tmp_path, monkeypatch):
+    import national_autopilot as na
+
+    monkeypatch.setenv(na.HIGHWATER_ENV, str(tmp_path / "mark.json"))
+    st = {"sends": [{"message_id": "<a@x>", "status": "sent", "timestamp": "2026-12-01T15:00:00Z"},
+                    {"message_id": "<b@x>", "status": "sending", "timestamp": "2026-12-02T15:00:00Z"}]}
+    na.write_mark(st)
+    st["sends"].pop()
+    assert na.history_rolled_back(st) is None

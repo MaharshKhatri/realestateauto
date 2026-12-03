@@ -62,7 +62,7 @@ def build_text(first: str, product: str, town: str, county: str, basis: float, r
             f" {hc.buyer_walk_tentative_line(tentative)}" if tentative else "")
     return (f"Hi {first}, it's {op_first}. As-is {product} in {town}, {county} County: all-in cash price about "
             f"${rnd(basis, 1000):,}, est. rehab ~${rnd(rehab, 5000):,}, ARV ~${rnd(arv, 5000):,}.{walk} Want the address and "
-            "the full numbers? Reply STOP to opt out.")
+            "the full numbers?")
 
 
 def _when(wt: dict | None) -> datetime | None:
@@ -111,7 +111,7 @@ def _checkin(first: str, street: str, walkthrough: str, op_first: str, tentative
     walk = (f" {hc.buyer_walk_line(walkthrough)}" if walkthrough else
             f" {hc.buyer_walk_tentative_line(tentative)}" if tentative else "")
     return (f"Hi {first}, it's {op_first}. Checking in on {street}.{walk} Have you had a chance to run the numbers? "
-            "Reply STOP to opt out.")
+            "")
 
 
 def _priority_key(priority: list[str]):
@@ -200,7 +200,7 @@ def build_rows(session: Session, now: datetime | None = None, limit: int = 60, *
         town = (p.city or p.municipality or "").title()
         phone10 = _digits(agent.phone)
         text = (f"Hi {_first(agent.name)}, it's {op_first}. Is {street} in {town} still available, or already in attorney "
-                "review? I'm an investor buying as a principal, no buyer's agent. Reply STOP to opt out.")
+                "review? I'm an investor buying as a principal, no buyer's agent.")
         rows.append(Row(name=agent.name or phone10, org=agent.company or "", phone10=phone10, deal=f"{street}, {town}",
                         mls=str((p.raw_json or {}).get("mls_number") or "") or "not on record",
                         tier="Touch 1: availability, no price", text=text,

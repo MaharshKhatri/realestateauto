@@ -73,7 +73,7 @@ def test_gate_window_slots_and_scripts(db):
     assert "buying partner" in req and "the investor i may assign the contract to" in req
     assert "may bring their own contractor" in req and not any(x in req for x in BANNED)
     inv = plan["invites"][0]
-    assert inv["sms"].startswith("Hi Sam,") and "STOP" in inv["sms"]
+    assert inv["sms"].startswith("Hi Sam,") and "STOP" not in inv["sms"]
     assert "acting as a principal, not a licensed agent" in inv["email"] and "equitable interest" in inv["email"]
     assert "don't discuss price or terms with the seller" in inv["email"]
 

@@ -258,7 +258,7 @@ def outreach(session: Session, p: JVPartner) -> PartnerCard:
                "contractor walk the house, and we split the net profit under a one-page JV agreement (both of us "
                "as principals; no referral fees).",
                "I'm a real estate investor, not a licensed agent, and every deal gets a 3-business-day attorney "
-               "review.", *hc.footer_lines(op, "Reply STOP and I won't e-mail again.")]
+               "review.", *hc.footer_lines(op)]
     # Not "off-market": most deals the desk finds are listed (stale MLS fixers, listed foreclosures).
     subject = hc.pick([f"deals in {recent['town']}" if recent else "distressed deals", "quick question for a rehabber",
                        f"{recent['town']} buy box" if recent else "your buy box"], p.id)
@@ -266,7 +266,7 @@ def outreach(session: Session, p: JVPartner) -> PartnerCard:
     who = " ".join(x for x in (op["first"] or op["name"], "with " + op["company"] if op["company"] else "") if x)
     sms = (f"Hi {first}, it's {who}. Saw {entity} bought {recent['address']} in {recent['town']}. " if recent else
            f"Hi {first}, it's {who}. ") + ("I find distressed NJ fixers from my desk and I'm looking for a couple "
-                                           "of local rehabbers to JV with. What's your buy box? Reply STOP to opt out.")
+                                           "of local rehabbers to JV with. What's your buy box?")
     script = [f"Hi {first}, this is {who}. {saw}",
               (me + "I find and underwrite distressed NJ deals, so I'm looking for two local "
                     "rehabbers to lock them up with under your LLC and proof of funds, as a joint venture.").strip(),

@@ -799,7 +799,7 @@ def test_price_free_live_schedules_a_price_free_reply_12_to_25_minutes_out_and_s
     assert out["ai_sent"] == 1 and len(io.sent) == 1
     box, msg = io.sent[0]
     body = msg.get_content()
-    assert box == "pool3" and msg["In-Reply-To"] == "<m1@brokerage.example.com>" and msg["Subject"] == f"Re: {STREET}" and "Is it vacant or occupied" in body and 'reply "no more"' in body
+    assert box == "pool3" and msg["In-Reply-To"] == "<m1@brokerage.example.com>" and msg["Subject"] == f"Re: {STREET}" and "Is it vacant or occupied" in body and "no more" not in body
     st = ai.hub.an.load_state()
     assert st["ai_turns"] and st["pending"] == {} and not pending(ai) and st["ai_last_send"]
     log = json.loads(ai.hub.na.LOG_PATH.read_text())["sends"][-1]

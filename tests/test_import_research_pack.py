@@ -148,8 +148,8 @@ def make_fls(na, *, audits=None, refusals=None):
     fake.sms_queue_add = sms_queue_add
     fake.quarantine_add = quarantine_add
     fake.estimate_rehab = estimate_rehab
-    fake.sms_listing_text = lambda c: f"Hi {c['agent_name'].split()[0]}, is {c['street']} in {c['city']} still available? Test Operator. Reply STOP to opt out."
-    fake.sms_buyer_text = lambda b: f"Hi there, what is your buy box in {b['market']}? Test Operator. Reply STOP to opt out."
+    fake.sms_listing_text = lambda c: f"Hi {c['agent_name'].split()[0]}, is {c['street']} in {c['city']} still available? Test Operator."
+    fake.sms_buyer_text = lambda b: f"Hi there, what is your buy box in {b['market']}? Test Operator."
     fake.calls = calls
     return fake
 

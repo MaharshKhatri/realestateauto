@@ -142,7 +142,7 @@ def test_the_listing_opener_passes_the_copy_rules_the_linter_and_the_state_gate(
     above, below = hc.split_signature(body)
     assert below.startswith("Thanks,") and hc.word_count(above) < 110
     assert body.splitlines()[0 if state != "IN" else 3] == "Hi Test,"
-    assert POSTAL in body and 'reply "no more"' in body
+    assert POSTAL in body and "rather I not email you again" in body
 
 
 def test_indiana_opens_with_the_exact_statutory_sentence_and_the_legal_name(env):
@@ -186,11 +186,11 @@ def test_the_sign_off_never_copies_another_states_disclosure_lines(env):
     na, fls = env.na, env.fls
     sentence = na.state_rules().required["IN"].sentence
     indiana_tail = (f"Hi Sam,\n\nIs it still available?\n\nThanks,\nTest\n\n{sentence}\nSolicitor: {_legal(env)}. Expected purchaser of any house offered "
-                    f"to me: {_legal(env)}.\nTest Operator, {POSTAL}\nIf you'd rather not hear from me, reply \"no more\".")
+                    f"to me: {_legal(env)}.\nTest Operator, {POSTAL}\nIf you'd rather I not email you again, just let me know.")
     na.atomic_write_json(na.QUEUE_PATH, {"items": [{"id": "W9-1", "to": "x@agentnine.example.com", "street": "900 Fir Ln", "body": indiana_tail}]})
     body = fls.touch1_listing_body({"agent_name": "Test Agent", "street": "123 Example St", "city": "Columbus", "state": "OH", "zip": "43205"})
     assert sentence not in body and "Solicitor:" not in body
-    assert body.rstrip().endswith('reply "no more".') and POSTAL in body
+    assert body.rstrip().endswith("just let me know.") and POSTAL in body
 
 
 def test_the_partner_note_passes_the_partner_rules_and_the_gate_and_omits_the_band_in_michigan(env):
@@ -218,12 +218,12 @@ def test_the_buyer_text_leads_with_indiana_lines_and_carries_the_stop_line(env):
     ind = fls.sms_buyer_text({"contact_name": "Test Buyer", "market": "Indianapolis", "state": "IN"})
     assert ind.startswith(env.na.state_rules().required["IN"].sentence)
     assert "Hi Test, I'm sourcing as-is houses in Indianapolis ($60K-$230K)." in ind
-    assert ind.rstrip().endswith("Reply STOP to opt out.") and _legal(env) in ind
+    assert "STOP" not in ind and _legal(env) in ind
     oh = fls.sms_buyer_text({"company": "Test Holdings LLC", "market": "Columbus", "state": "OH"})
     assert oh.startswith("Hi there,") and "$60K-$230K" in oh
     assert "$" not in fls.sms_buyer_text({"contact_name": "Test Buyer", "market": "Detroit", "state": "MI"})
     listing = fls.sms_listing_text({"agent_name": "Test Agent", "street": "123 Example St", "city": "Columbus", "state": "OH", "zip": "43205"})
-    assert "123 Example St in Columbus" in listing and "Reply STOP" in listing
+    assert "123 Example St in Columbus" in listing and "Reply STOP" not in listing
 
 
 # =============================================================================================================================

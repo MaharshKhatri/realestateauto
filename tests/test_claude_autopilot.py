@@ -170,7 +170,7 @@ def test_reply_in_plain_words_threads_signs_and_attaches(live):
     msg = FakeSMTP.sent[-1]
     body = msg.get_body(preferencelist=("plain",)).get_content()
     assert out["threaded"] and out["loi_attached"] and msg["In-Reply-To"] == "<agent-61@broker.test>"
-    assert "PO Box 10" in body and '"no more"' in body and "Jordan" in body
+    assert "PO Box 10" in body and "rather I not email you again" in body and "Jordan" in body
     db.expire_all()
     assert db.get(Lead, lead.id).offer_amount == 290000
     assert db.query(InboundReply).one().status == "approved"
@@ -179,7 +179,7 @@ def test_reply_in_plain_words_threads_signs_and_attaches(live):
                          smtp_factory=FakeSMTP)
     body = FakeSMTP.sent[-1].get_body(preferencelist=("plain",)).get_content()
     lines = [x.strip() for x in body.splitlines()]
-    assert lines.count("Jordan") == 1 and "PO Box 10" in body and '"no more"' in body
+    assert lines.count("Jordan") == 1 and "PO Box 10" in body and "rather I not email you again" in body
     assert lines[lines.index("Jordan") + 1] != ""                 # the full name / phone follow right under it
 
 

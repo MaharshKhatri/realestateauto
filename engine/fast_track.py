@@ -386,7 +386,7 @@ def build_packet(session: Session, lead: Lead, generate_loi: bool = True, out_ro
                        + (" A 1-page written offer is attached." if generate_loi else ""))
     summary += ["We can't stop or postpone the sale and we don't negotiate with the lender; that stays with you and "
                 "the seller's attorney.", agent_terms_line(), hc.investor_disclosure(op["company"]),
-                *hc.footer_lines(op, 'Reply "no more" and I won\'t send you offers on other listings.')]
+                *hc.footer_lines(op)]
     email = hc.compose(subject, f"Hi {first},", [_email_paragraph(lf, kind, hc.sig_phone(op))], summary,
                        signoff="Best,", op=op, summary_title=hc.DIVIDER if kind == "offer" else hc.DETAILS)
     me = " ".join(x for x in (op["first"], "with " + op["company"] if op["company"] else "") if x) or "an investor"
@@ -394,8 +394,7 @@ def build_packet(session: Session, lead: Lead, generate_loi: bool = True, out_ro
     sms = (f"Hi {first}, it's {me}. Saw {st} is on the sheriff sale list{when}. "
            + (f"We're investors (no buyer's agent) and can do a clean as-is cash offer around {hc.money(lf.anchor)} "
               "before the sale. OK to e-mail it? " if kind == "offer" else
-              "Is the seller living there, or is it vacant? I'm an investor looking at a cash offer. ")
-           + "Reply STOP to opt out.")
+              "Is the seller living there, or is it vacant? I'm an investor looking at a cash offer. ")).rstrip()
     phone_script = [f"Hi {first}, {script['intro']}",
                     script["questions"][0] if kind == "offer" else script["questions"][1],
                     script["offer"] + " " + script["close"] if kind == "offer" else script["offer"]]

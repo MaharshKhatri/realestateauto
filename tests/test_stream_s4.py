@@ -312,7 +312,7 @@ def test_report_rows_privacy_and_one_page(db, tmp_path):
     for secret in ("QUINN", "Pat Agent", "JOHN Q PUBLIC", "88 Private", "99 Cluster", "66 Old", "555-0100",
                    "samplerealty", "Owner @"):
         assert secret not in text, secret
-    assert "data, not an appraisal" in text and "no more" in text and "Sam Operator" in text
+    assert "data, not an appraisal" in text and "rather not get these" in text and "Sam Operator" in text
     assert "referral fee" not in text.lower().replace("no referral fees", "")
     blob = repr(res.metrics) + repr(res.notes)                           # the public run log: counts only
     assert "Test St" not in blob and "ACME" not in blob and "@" not in blob

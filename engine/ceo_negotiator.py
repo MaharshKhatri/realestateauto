@@ -9,6 +9,7 @@ waits in the normal approvals queue (`scripts/mail_hub.py --approvals list`). RU
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -514,3 +515,28 @@ def _hook_strategy(now: datetime) -> None:
 
 
 RUNNER_HOOKS = {"brain_30m": _hook_30m, "brain_strategy": _hook_strategy}
+
+
+# -- texts to the business number (engine/sms_gateway, Telnyx webhook) ------------------------------------------------------------
+def handle_sms_inbound(envelope: dict[str, Any]) -> None:
+    """A text reached the business number. A stop request also goes on the sender's global phone stop list (the gateway has already
+    suppressed it for texts); anything else is e-mailed and pushed to the operator, who answers. Nothing is sent back by itself."""
+    from core.config import load_dotenv
+    from engine.sms_gateway import classify_inbound_text
+
+    load_dotenv()                                                  # the webhook service has its own environment file
+    na = an._na()
+    sender = str(envelope.get("from_phone") or "").strip()
+    text = str(envelope.get("text") or "").strip()
+    if not sender:
+        return
+    if classify_inbound_text(text) == "stop":
+        na.suppress_global(na.load_state(), phones=[sender], reason="sms_stop", now=datetime.now(timezone.utc))
+        return
+    media = len(envelope.get("media_urls") or [])
+    body = (f"A text came in to the business number.\n\nFrom: {sender}\n" + (f"Attachments: {media}\n" if media else "")
+            + f"\n{text[:1500]}\n\nNothing was sent back. Answer them from the business number or by e-mail.\n")
+    na.mail_self(f"[SMS-REPLY] {sender}", body)
+    digest = hashlib.sha1(f"{envelope.get('message_id')}".encode()).hexdigest()[:20]
+    push_notify.send_push("Text reply on the business number", "Someone texted back: see the [SMS-REPLY] e-mail.",
+                          priority="high", dedup_key=f"sms:{digest}", click_url=push_notify.gmail_search("SMS-REPLY"))

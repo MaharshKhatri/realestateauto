@@ -420,7 +420,7 @@ def render_pdf(d: Digest, path: Path, op: dict[str, str] | None = None, audience
              Spacer(1, 6),
              P(" ".join(pitch_lines(d.profile, op, audience)[:2]), box),
              Spacer(1, 3), P(pitch_lines(d.profile, op, audience)[2], small),
-             P(f"{contact} · Reply \"no more\" and you won't get these again.", small)]
+             P(f"{contact} · If you'd rather not get these, just let me know.", small)]
     path.parent.mkdir(parents=True, exist_ok=True)
     SimpleDocTemplate(str(path), pagesize=landscape(LETTER), title=f"Weekly Deal Digest - {d.profile.entity}",
                       leftMargin=0.45 * inch, rightMargin=0.45 * inch, topMargin=0.4 * inch,

@@ -300,7 +300,7 @@ def test_rows_pdf_facts_and_privacy(db, tmp_path):
     assert "$249/month for one county or $499/month for all eleven, flat plus NJ sales tax" in text
     for secret in ("QUINN", "Pat Agent", "555-0100", "9735550100"):
         assert secret not in text, secret
-    assert "Week of" in text and "no referral fees" in text and "no more" in text
+    assert "Week of" in text and "no referral fees" in text and "rather not get these" in text
     blob = repr(res.metrics) + repr(res.notes)                     # the public run log: counts only
     assert "Sample" not in blob and "@" not in blob
 
