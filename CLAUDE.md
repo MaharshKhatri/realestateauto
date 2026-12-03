@@ -2935,6 +2935,24 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
 - **Tests never touch Gmail**: tests/conftest.py points IMAP at a closed local port (WHOLESALING_IMAP_HOST / _PORT),
   and tests/test_gmail_autopilot.py serves messages from a fake IMAP connection and records sends on a fake SMTP.
 
+- **Production go-live, 2026-12-03** (`tests/test_plain_outbound_copy.py`, `test_runner_hardening.py`). The live system is the Oracle VM
+  `wholesale-vm` (`~/realestateauto`, no git there); the Mac keeps `data/CLOUD_ACTIVE` and never sends.
+  - **Ship code with `deploy/sync_to_cloud.sh wholesale-vm --code-only`, then restart the service.** Never copy `data/` or `state/` onto a VM that owns
+    the queue: on 2026-12-03 such a copy replaced five days of live history (37 sends and a stop request, rebuilt from the outbox, `.bak` files, Gmail Sent
+    and a re-read of the inboxes). The script now refuses without `--overwrite-vm-state`, and ownership markers are git-ignored.
+  - **History high-water mark** (`~/.wholesale_highwater.json`, outside the repo): a send history that went backwards stops cold mail
+    ("history-rolled-back" push) until recovered or `national_autopilot.py --accept-state`; every stop request in the mark is put back on load.
+  - **Copy** (supersedes every older "no more" / "Reply STOP" rule above): a cold commercial e-mail keeps the postal line and one sentence
+    (`human_copy.OPT_OUT_LINE`: "If you'd rather I not email you again, just let me know."); replies in a live thread and texts carry no opt-out line or
+    footer. STOP / UNSUBSCRIBE / CANCEL / QUIT / "please don't email me" still suppress silently. Older queued bodies are rewritten at send
+    (`clean_footer`). `outreach.signature_brand` puts the trade name under the first name; contracts and statutory lines keep the legal name.
+  - **Texts** (`engine/sms_gateway.py`, `autonomous-sms.service` on 127.0.0.1:8107 behind the Cloudflare tunnel `hooks.khatriacquisitions.com`;
+    `deploy/deploy_institutional_stack.sh`): consent first; the carrier "Reply STOP" notice goes only on the first program text to a number;
+    inbound stops go on the global phone list, other texts reach the operator as "[SMS-REPLY]" (nothing is answered by itself).
+    `telnyx-campaign.timer` holds outbound texts until the 10DLC campaign is MNO_PROVISIONED, then links the number and flushes the outbox.
+  - **VM services**: `wholesale-autopilot`, `wholesale-watchdog.timer`, `wholesale-brain.timer`, `autonomous-sms`, `telnyx-campaign.timer`,
+    `cloudflared`. The compliance site is a Cloudflare Worker with static assets (`khatri-acquisitions-site`, dashboard upload of `index.html`).
+
 ## Coding standards
 
 - **No placeholders, mock data or TODO stubs in shipped code.** Every scraper is tested live from
