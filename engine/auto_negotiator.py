@@ -1108,6 +1108,12 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
                     out["unmatched"] += 1
                     continue
                 out["matched"] += 1
+                try:                                             # someone who asks us to text them is SMS-permitted (never a number that said STOP)
+                    from engine import routine_replies as rr     # noqa: PLC0415
+                    if rr.record_sms_consent(core_text(inb.text), inb.text, state=rec.get("state") or "", message_id=inb.message_id):
+                        out["sms_consent"] = out.get("sms_consent", 0) + 1
+                except Exception as exc:                         # noqa: BLE001 - the consent note never stops the reply pass
+                    na.log(f"sms consent hook failed ({type(exc).__name__})")
                 if inb.date < baseline:
                     out["old"] += 1                              # before the engine's baseline: already the operator's business
                     continue
@@ -1158,6 +1164,9 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
         from engine import ai_negotiator as ai                   # noqa: PLC0415
         ai.send_due(now, io=io, st=st, st_main=st_main, idx=idx, out=out)
         ai.run_followups(now, io=io, st=st, st_main=st_main, idx=idx, out=out)
+        from engine import routine_replies as rr                 # noqa: PLC0415
+        if na.reply_window_open(now):
+            rr.release(now, io=io, st=st_main, idx=idx, out=out)
         if ai.maybe_digest(now, io=io, st=st):
             out["digest"] = out.get("digest", 0) + 1
     out["expired"] = expire_approvals(now)

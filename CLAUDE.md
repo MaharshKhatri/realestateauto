@@ -3143,3 +3143,11 @@ python -m engine.buyer_sourcing --dry --rows        # repeat entity cash buyers 
 python -m engine.rentcast_supply --status           # RentCast top-up budget and today's pulls (--clear-stop once a key problem is fixed)
 pytest                                      # tests
 ```
+
+- **Routine replies, text consent, buyer blitz, 2026-12-04** (operator: zero routine phone calls; `engine/routine_replies.py`, `engine/priority_directives.py`,
+  `tests/test_routine_and_directives.py`): in `full_autonomous` mode a queued draft leaves by itself only when every sentence is a thank-you, a media /
+  occupancy / repairs / comps question, the refundable-deposit or 10-business-day-inspection terms, or a plain pass, and their message asks nothing and names
+  no price or terms (one per pass, 12 minutes to 36 hours old, never partner / Spam / escalation, all send gates). A reply asking us to text them marks that
+  number SMS-permitted in the SMS ledger (never one that said STOP); nothing texts by itself because of it. A `P1_BUYER_BLITZ` directive
+  (`state/priority_directives.json`, `python -m engine.priority_directives --add ZIP --market "City, ST"`) stays active under 5 verified buyers: that city's
+  buyer notes go first and the executive brief leads with it.

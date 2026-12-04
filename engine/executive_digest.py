@@ -20,6 +20,7 @@ from engine import anthropic_client as ac                           # noqa: E402
 from engine import auto_negotiator as an                            # noqa: E402
 from engine import ceo_negotiator as ceo                            # noqa: E402
 from engine import emd_tracker                                      # noqa: E402
+from engine import priority_directives                              # noqa: E402
 
 ET = ZoneInfo("America/New_York")
 SLOTS = ((8, 30), (16, 30))
@@ -53,7 +54,7 @@ def build(now: datetime) -> str:
     except Exception as exc:                                     # noqa: BLE001
         health_line = f"mailbox health unknown ({type(exc).__name__})"
     rep = ac.budget_report(now)
-    out = ["EXECUTIVE CEO BRIEF " + now.astimezone(ET).strftime("%a %b %d, %I:%M %p ET"), "",
+    out = ["EXECUTIVE CEO BRIEF " + now.astimezone(ET).strftime("%a %b %d, %I:%M %p ET"), "", *priority_directives.lines(),
            "1. SYSTEM HEALTH AND CAPITAL", health_line,
            f"deposit cash free ${data['available_emd_cash']:,.0f} of ${data['starting_capital']:,.0f}; open escrows {len(data['active_escrows'])}",
            f"API credit used ${rep['sprint_usd']:.2f} of ${rep['sprint_cap_usd']:.2f} (today ${rep['today_usd']:.2f}), cutoff {ac.CREDITS_EXPIRE:%b %d %I:%M %p}"]
