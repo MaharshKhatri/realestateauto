@@ -82,12 +82,13 @@ def test_a_blitz_uses_the_directive_runner_and_falls_back_while_it_has_no_run_fl
     assert len(co.blitz_round("columbus")) == 1 and len(calls) == 1
 
 
-def test_a_hungry_buyer_blitz_pauses_seller_sourcing(world):
+def test_a_hungry_buyer_blitz_goes_before_seller_sourcing_and_never_starves_it(world):
     co.DIRECTIVES_PATH.write_text(json.dumps({"directives": [{"type": "P1_BUYER_BLITZ", "market": "Columbus, OH", "zip": "43206"}]}))
     (world / "state" / "verified_buyers.json").write_text(json.dumps({"buyers": [{"email": "b@x.test", "box": "43206", "market": "Columbus"}] * 3}))
     plan = co.decide(at(11), {}, eligible=0, st={})
     assert (plan["mode"], plan["action"], plan["blitz"]["matched"]) == ("P1_BUYER_BLITZ", "buyer_blitz", 3)
-    assert co.decide(at(11), {"last_blitz_at": na.utc_iso(at(10, 30))}, eligible=0, st={})["action"] == "idle"
+    between = co.decide(at(11), {"last_blitz_at": na.utc_iso(at(10, 30))}, eligible=0, st={})
+    assert (between["action"], between["mode"], between["blitz"]["matched"]) == ("refill", "P3_TOP_UP", 3)
     (world / "state" / "verified_buyers.json").write_text(json.dumps({"buyers": [{"email": "b@x.test", "box": "43206"}] * 5}))
     assert co.decide(at(11), {}, eligible=0, st={})["action"] == "refill"                                 # enough buyers now
     co.DIRECTIVES_PATH.write_text(json.dumps([{"type": "P1_BUYER_BLITZ", "zip": "43206", "status": "done"}]))

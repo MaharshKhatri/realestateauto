@@ -5,9 +5,9 @@ systemd timer (wholesale-orchestrator.timer, every 10 minutes; a run that is sti
 Shifts (Eastern):
   NIGHT 8 PM - 8 AM   heavy sourcing: refill the queue until the verified eligible depth is at least max(300, 2 x the next send day's
                       11-mailbox ceiling), then buyer discovery / enrichment once a night.
-  DAY 8:30 AM - 7:30 PM  the sender and the reply engine own P0 (replies, always first) and P2 (outreach up to the ramp ceiling);
+  DAY 8:30 AM - 7:30 PM  (a blitz round, every 2 hours, comes before sourcing; between rounds the refills go on) the sender and the reply engine own P0 (replies, always first) and P2 (outreach up to the ramp ceiling);
                       this adds P1 and P3: a P1_BUYER_BLITZ directive (state/priority_directives.json) for a deal with fewer than
-                      its wanted buyers pauses seller sourcing and works buyers in that market; otherwise a light refill, at most
+                      its wanted buyers gets a buyer round before any seller sourcing; otherwise a light refill, at most
                       hourly, only while the eligible depth is under what is left of today's ceiling.
   HANDOVER 8:00-8:30 and 7:30-8:00  nothing heavy.
 
@@ -124,8 +124,9 @@ def hungry_blitz(now: datetime) -> dict[str, Any] | None:
     rows = registry.get("buyers") if isinstance(registry, dict) else registry
     for d in blitz_directives(read_json(DIRECTIVES_PATH, None)):
         have = matched_buyers(d, rows or [])
-        if have < int(d.get("min_buyers") or BLITZ_MIN_BUYERS):
-            return {**d, "matched": have}
+        need = int(d.get("min_buyers") or d.get("needed") or BLITZ_MIN_BUYERS)
+        if have < need:
+            return {**d, "matched": have, "min_buyers": need}
     return None
 
 
@@ -243,10 +244,10 @@ def decide(now: datetime, status: dict[str, Any], *, eligible: int, st: dict[str
     if kind == "HANDOVER":
         return {**plan, "mode": "P2_SEND"}
     if blitz:
-        plan.update(mode="P1_BUYER_BLITZ", blitz={k: blitz.get(k) for k in ("market", "zip", "matched", "min_buyers")})
+        plan["blitz"] = {k: blitz.get(k) for k in ("market", "zip", "matched", "min_buyers")}
         if _since(status, "last_blitz_at", now) >= BLITZ_EVERY:
-            plan["action"] = "buyer_blitz"
-        return plan
+            return {**plan, "mode": "P1_BUYER_BLITZ", "action": "buyer_blitz"}      # the round goes first; no sourcing with it
+    # Between blitz rounds the normal work goes on: a blitz that can't find its buyers must never starve the mailboxes.
     plan["mode"] = "NIGHT_RESEARCH" if kind == "NIGHT" else "P2_SEND"
     if eligible < target and not waiting and (kind == "NIGHT" or _since(status, "last_refill_at", now) >= DAY_REFILL_EVERY):
         plan["action"] = "refill"
