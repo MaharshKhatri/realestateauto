@@ -730,11 +730,35 @@ PILOT_KNOBS: dict[str, tuple[float, float, float, bool]] = {
     "budgets.hunter_searches_month": (45, 0, 1e6, True),
     "budgets.serper_queries_month": (300, 0, 1e6, True),
     "budgets.rentcast_calls_month": (45, 0, 1e6, True),
-    "queue.target_depth": (40, 0, 1e4, True),
-    "queue.max_new_per_refill": (15, 0, 1e4, True),
+    "budgets.rentcast_arv_month": (0, 0, 1e6, True),              # a part of rentcast_calls_month, never more (checked below)
+    "budgets.rentcast_listings_month": (8, 0, 1e6, True),         # another part of it (engine/rentcast_supply.py), checked below
+    "budgets.rentcast_hot_reply_reserve": (20, 0, 1e6, True),     # calls sourcing always leaves to the hot replies, checked below
+    "budgets.tavily_searches_month": (300, 0, 1e6, True),
+    "budgets.jina_requests_month": (150, 0, 1e6, True),
+    "budgets.firecrawl_pages_month": (300, 0, 1e6, True),
+    "budgets.millionverifier_checks_month": (200, 0, 1e6, True),
+    "queue.target_depth": (150, 0, 1e4, True),
+    "queue.max_new_per_refill": (40, 0, 1e4, True),
+    "queue.tier1_share": (0.6, 0, 1, True),
+    "queue.contact_lookups_per_refill": (12, 0, 100, True),
+    "listing.price.min": (50000, 1, 1e8, True),
+    "listing.price.max": (230000, 1, 1e8, True),
+    "listing.min_dom": (45, 0, 365, True),
+    "listing.units.min": (1, 1, 4, True),
+    "listing.units.max": (4, 1, 4, True),
 }
-_PILOT_SECTIONS = ("emd", "fees", "close_days", "markets", "velocity", "flood", "rental", "funding", "budgets", "queue",
-                   "pacing", "blocks", "closing")
+_PILOT_SECTIONS = ("emd", "fees", "close_days", "listing", "markets", "velocity", "flood", "rental", "funding", "budgets",
+                   "queue", "ranker", "pacing", "blocks", "closing")
+MARKET_TIERS = (1, 2)                                          # 1 = the original markets, kept at full depth; 2 = the expansion
+# The Close-Probability ranker's section (`ranker:`), read by engine/close_probability.ranker_settings(), which keeps its own default
+# for any key the section leaves out. The checks below are that reader's own ranges, so a policy this loader accepts is one the ranker
+# uses whole; a key the ranker does not know is left to its ranker_problems() (a report, not a refusal).
+_RANKER_BAND_KEYS = ("price_band", "ideal_price", "ideal_price_band", "ideal_band")      # the ideal ask band (the ranker's aliases)
+_RANKER_NUMBERS: dict[str, tuple[float, float]] = {"dom_strong": (1, 3650), "dom_partial": (0, 3650), "buyer_density_full": (1, 1000),
+                                                     "cut_deep_share": (0.01, 0.9), "reach_strong": (0.05, 3.0), "reach_weak": (0.0, 3.0),
+                                                     "price_partial_max": (1000, 3_000_000)}
+_RANKER_REQUIRED = ("dom_strong", "weights")                   # and one of _RANKER_BAND_KEYS
+_RANKER_WEIGHT_NAME = re.compile(r"[a-z][a-z0-9_]{0,39}")
 _CLOSING_NUMBERS = ("unit", "state_rate_per_unit", "county_rate_per_unit", "county_rate_per_unit_max", "total_rate_per_unit",
                     "seller_per_parcel", "buyer_recording", "buyer_per_parcel", "buyer_per_form", "minimum", "extra_page")
 _CLOSING_MISSING_LABELS = {"buyer_recording": "deed recording", "buyer_per_parcel": "the per-parcel endorsement fee",
@@ -785,15 +809,35 @@ def _pattern_problems(where: str, patterns: Any) -> list[str]:
     return out
 
 
+def _text_list(value: Any) -> bool:
+    """A non-empty list of non-blank strings."""
+    return isinstance(value, list) and bool(value) and all(isinstance(x, str) and x.strip() for x in value)
+
+
+def _zip_list(value: Any) -> bool:
+    """A non-empty list of quoted 5-digit ZIP codes."""
+    return isinstance(value, list) and bool(value) and all(isinstance(z, str) and re.fullmatch(r"\d{5}", z) for z in value)
+
+
+def _market_tier(value: Any) -> int | None:
+    """A market's tier (1 or 2: a whole number, never a bool or a string); None for anything else."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value in MARKET_TIERS else None
+
+
 def _market_problems(markets: Any) -> list[str]:
     if not isinstance(markets, dict) or not markets:
         return ["markets: none listed"]
     out: list[str] = []
+    zip_home: dict[str, str] = {}                                # a ZIP belongs to one market only (its tier must be unambiguous)
     for key, m in markets.items():
         where = f"markets.{key}"
+        if not re.fullmatch(r"[a-z][a-z0-9_]*", str(key)):
+            out.append(f"{where}: the market key must be lower-case letters, digits and underscores")
         if not isinstance(m, dict):
             out.append(f"{where}: not a mapping")
             continue
+        if _market_tier(m.get("tier")) is None:
+            out.append(f"{where}.tier: must be one of {', '.join(map(str, MARKET_TIERS))}")
         if not re.fullmatch(r"[A-Z]{2}", str(m.get("state") or "")):
             out.append(f"{where}.state: not a two-letter state code")
         if not str(m.get("county") or "").strip():
@@ -801,8 +845,23 @@ def _market_problems(markets: Any) -> list[str]:
         if not (isinstance(m.get("fips"), str) and re.fullmatch(r"\d{5}", m["fips"])):
             out.append(f"{where}.fips: not a quoted 5-digit county FIPS code")
         zips = m.get("zips")
-        if not (isinstance(zips, list) and zips and all(isinstance(z, str) and re.fullmatch(r"\d{5}", z) for z in zips)):
+        zips_ok = _zip_list(zips)
+        if not zips_ok:
             out.append(f"{where}.zips: not a list of quoted 5-digit ZIP codes")
+        else:
+            for z in zips:
+                if z in zip_home:
+                    out.append(f"{where}.zips: {z} is already listed under markets.{zip_home[z]}")
+                else:
+                    zip_home[z] = str(key)
+        if m.get("exclude_cities") is not None and not _text_list(m["exclude_cities"]):
+            out.append(f"{where}.exclude_cities: expected a list of city names")
+        left_out = m.get("exclude_zips")
+        if left_out is not None:
+            if not _zip_list(left_out):
+                out.append(f"{where}.exclude_zips: not a list of quoted 5-digit ZIP codes")
+            elif zips_ok and set(left_out) & set(zips):
+                out.append(f"{where}.exclude_zips: {', '.join(sorted(set(left_out) & set(zips)))} is also in its zips")
         price = m.get("price") if isinstance(m.get("price"), dict) else {}
         lo, hi = _finite_number(price.get("min")), _finite_number(price.get("max"))
         if lo is None or hi is None or not 0 < lo < hi:
@@ -814,6 +873,69 @@ def _market_problems(markets: Any) -> list[str]:
         u_lo, u_hi = _finite_number(units.get("min")), _finite_number(units.get("max"))
         if u_lo is None or u_hi is None or not 1 <= u_lo <= u_hi <= 4:
             out.append(f"{where}.units: needs 1 <= min <= max <= 4")
+    return out
+
+
+def _listing_problems(listing: Any) -> list[str]:
+    """The shared listing screen's switches (its numbers are PILOT_KNOBS listing.*)."""
+    if not isinstance(listing, dict):
+        return ["listing: not a mapping"]
+    return [f"listing.{key}: must be true or false" for key in ("price_reduced_qualifies", "non_institutional")
+            if key in listing and not isinstance(listing[key], bool)]
+
+
+def _band_pair(raw: Any) -> tuple[float | None, float | None]:
+    """(min, max) from {min, max} (or {low, high}) or a two-item list; Nones when it is neither."""
+    if isinstance(raw, dict):
+        return _finite_number(raw.get("min", raw.get("low"))), _finite_number(raw.get("max", raw.get("high")))
+    if isinstance(raw, (list, tuple)) and len(raw) == 2:
+        return _finite_number(raw[0]), _finite_number(raw[1])
+    return None, None
+
+
+def _ranker_problems(ranker: Any) -> list[str]:
+    """The ranker section: the ideal ask band, the day / density / reach thresholds, the score bands and the points per component
+    (engine/close_probability.ranker_settings reads them; these are its ranges)."""
+    if not isinstance(ranker, dict):
+        return ["ranker: not a mapping"]
+    out = [f"ranker.{key}: missing" for key in _RANKER_REQUIRED if key not in ranker]
+    bands_given = [k for k in _RANKER_BAND_KEYS if k in ranker]
+    if not bands_given:
+        out.append(f"ranker.{_RANKER_BAND_KEYS[0]}: missing (the ideal ask band)")
+    band_max = None
+    for key in bands_given:
+        lo, hi = _band_pair(ranker[key])
+        if lo is None or hi is None or not 1_000 <= lo < hi <= 2_000_000:
+            out.append(f"ranker.{key}: needs min < max between 1,000 and 2,000,000")
+        elif band_max is None:
+            band_max = hi
+    for key, (lo, hi) in _RANKER_NUMBERS.items():
+        if key in ranker:
+            n = _finite_number(ranker[key])
+            if n is None or not lo <= n <= hi:
+                out.append(f"ranker.{key}={ranker[key]!r} is outside {lo:g}..{hi:g}")
+    num = {k: _finite_number(ranker.get(k)) for k in _RANKER_NUMBERS}
+    if num["dom_partial"] is not None and num["dom_strong"] is not None and num["dom_partial"] > num["dom_strong"]:
+        out.append("ranker.dom_partial is above ranker.dom_strong")
+    if num["reach_weak"] is not None and num["reach_strong"] is not None and num["reach_weak"] >= num["reach_strong"]:
+        out.append("ranker.reach_weak is not below ranker.reach_strong")
+    if num["price_partial_max"] is not None and band_max is not None and num["price_partial_max"] < band_max:
+        out.append("ranker.price_partial_max is below the ideal band's max")
+    if "bands" in ranker:
+        b = ranker["bands"] if isinstance(ranker["bands"], dict) else {}
+        vals = [_finite_number(b.get(k)) for k in ("A", "B", "C")]
+        if None in vals or not 100 >= vals[0] > vals[1] > vals[2] >= 0:
+            out.append("ranker.bands: needs 100 >= A > B > C >= 0")
+    weights = ranker.get("weights")
+    if "weights" in ranker and (not isinstance(weights, dict) or not weights):
+        out.append("ranker.weights: expected a mapping of component -> points")
+    elif isinstance(weights, dict):
+        for name, raw in weights.items():
+            n = _finite_number(raw)
+            if not _RANKER_WEIGHT_NAME.fullmatch(str(name)):
+                out.append(f"ranker.weights.{name}: a component name is lower-case letters, digits and underscores")
+            if n is None or not -100 <= n <= 100:
+                out.append(f"ranker.weights.{name}={raw!r} is outside -100..100")
     return out
 
 
@@ -883,6 +1005,8 @@ def _closing_problems(closing: Any) -> list[str]:
                     continue
                 if not (isinstance(cb.get("fips"), str) and re.fullmatch(r"\d{5}", cb["fips"])):
                     out.append(f"{where}.counties.{ck}.fips: not a quoted 5-digit county FIPS code")
+                if cb.get("unit") is not None and cb.get("total_rate_per_unit") is None:
+                    out.append(f"{where}.counties.{ck}.unit: a county's own unit needs its own total_rate_per_unit")
                 out += _closing_block_problems(f"{where}.counties.{ck}", cb)
         premium = block.get("owner_title_premium")
         if premium is not None:
@@ -914,8 +1038,24 @@ def _pilot_problems(policy: dict[str, Any]) -> list[str]:
             out.append("fees: needs floor <= target_low <= target_high")
         if _dig(policy, "close_days.min") > _dig(policy, "close_days.max"):
             out.append("close_days.min is above close_days.max")
+        if _dig(policy, "listing.price.min") >= _dig(policy, "listing.price.max"):
+            out.append("listing.price.min is not below listing.price.max")
+        if _dig(policy, "listing.units.min") > _dig(policy, "listing.units.max"):
+            out.append("listing.units.min is above listing.units.max")
+        if _dig(policy, "budgets.rentcast_arv_month") > _dig(policy, "budgets.rentcast_calls_month"):
+            out.append("budgets.rentcast_arv_month is above budgets.rentcast_calls_month (it is a part of that one counter)")
+        if (_dig(policy, "budgets.rentcast_arv_month") + _dig(policy, "budgets.rentcast_listings_month")
+                + _dig(policy, "budgets.rentcast_hot_reply_reserve") > _dig(policy, "budgets.rentcast_calls_month")):
+            out.append("budgets: rentcast_arv_month + rentcast_listings_month + rentcast_hot_reply_reserve is above rentcast_calls_month "
+                       "(the hot replies' reserve must stay whole)")
+        if _dig(policy, "queue.max_new_per_refill") > _dig(policy, "queue.target_depth"):
+            out.append("queue.max_new_per_refill is above queue.target_depth")
+    if "listing" in policy:
+        out += _listing_problems(policy["listing"])
     if "markets" in policy:
         out += _market_problems(policy["markets"])
+    if "ranker" in policy:
+        out += _ranker_problems(policy["ranker"])
     if "pacing" in policy and not (isinstance(policy["pacing"], dict) and policy["pacing"]):
         out.append("pacing: expected a mapping of mailboxes")
     if "blocks" in policy:
@@ -996,6 +1136,97 @@ def pilot_knob(dotted: str, policy: dict[str, Any] | None = None) -> float:
     pol = pilot_policy() if policy is None else policy
     n = _finite_number(_dig(pol, dotted))
     return n if n is not None else float(PILOT_KNOBS[dotted][0])
+
+
+def _market_key(text: Any) -> str:
+    """'Cincinnati' / 'cincinnati' -> 'cincinnati' (the key engine/free_lead_sourcing gives a market too)."""
+    return re.sub(r"[^a-z0-9]+", "_", str(text or "").strip().lower()).strip("_")
+
+
+def _listed(value: Any) -> list[str]:
+    """The strings of a list (anything else: none), so a hand-made policy can never make a membership test misread."""
+    return [x for x in value if isinstance(x, str)] if isinstance(value, list) else []
+
+
+def _city_key(text: Any) -> str:
+    """A city name without case, punctuation or extra spaces ('Shaker Heights,' -> 'shaker heights')."""
+    return " ".join(re.sub(r"[^a-z ]", " ", str(text or "").lower()).split())
+
+
+def pilot_market_for(*, zip_code: Any = None, city: Any = None, state: Any = None, market: Any = None,
+                     policy: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Which pilot market, and which tier, a house is in (config/pilot_policy.yaml `markets:`).
+
+    -> {"key", "tier", "state", "county", "fips", "matched_by", "excluded"}
+       matched_by  "zip": its 5-digit ZIP is one of a market's zips; else "market": `market` names one ("Cincinnati"). A
+                   `state` (a code or a name), when given, must be the market's state; one that is not a state matches nothing.
+       key / tier  None when nothing matches, when the ZIP is on any market's exclude_zips (a ZIP an Ohio point-of-sale-
+                   inspection suburb covers much of, whatever market the lead names), or when `city` is on the matched market's
+                   exclude_cities: `excluded` then says why. Fail-safe: a house the policy does not place is never a pilot market.
+    No active policy: no market (every field None). Never raises."""
+    out: dict[str, Any] = {"key": None, "tier": None, "state": None, "county": None, "fips": None, "matched_by": None,
+                           "excluded": None}
+    pol = pilot_policy() if policy is None else policy
+    markets = pol.get("markets") if isinstance(pol, dict) and isinstance(pol.get("markets"), dict) else {}
+    st = None
+    if str(state or "").strip():
+        st = _pilot_state(state)
+        if st is None:
+            return out
+    digits = re.sub(r"\D", "", str(zip_code if zip_code is not None else ""))
+    zip5 = digits[:5] if len(digits) >= 5 else ""
+    found, how = None, None
+    for key, m in markets.items():
+        if isinstance(m, dict) and zip5 and zip5 in _listed(m.get("zips")) and st in (None, m.get("state")):
+            found, how = str(key), "zip"
+            break
+    if found is None and zip5:                                  # a ZIP a market leaves out stays out, whatever market a lead names
+        for key, m in markets.items():
+            if isinstance(m, dict) and zip5 in _listed(m.get("exclude_zips")):
+                out["excluded"] = f"ZIP {zip5} is on the {key} market's exclude_zips: not a pilot market"
+                return out
+    if found is None and _market_key(market):
+        for key, m in markets.items():
+            if isinstance(m, dict) and _market_key(key) == _market_key(market) and st in (None, m.get("state")):
+                found, how = str(key), "market"
+                break
+    if found is None:
+        return out
+    m = markets[found]
+    excluded = {_city_key(c) for c in _listed(m.get("exclude_cities"))}
+    if city is not None and _city_key(city) and _city_key(city) in excluded:
+        out["excluded"] = f"{str(city).strip()} is on the {found} market's exclude_cities: not a pilot market"
+        return out
+    out.update(key=found, tier=_market_tier(m.get("tier")), state=m.get("state"), county=m.get("county"), fips=m.get("fips"),
+               matched_by=how)
+    return out
+
+
+def pilot_refill_quota(room: int, market_keys: Any, *, policy: dict[str, Any] | None = None) -> dict[str, int]:
+    """How many new queue items each market may take in one refill (`room` = how many the refill may still add): the tier 1
+    markets share queue.tier1_share of the room (0.6, rounded up), the other markets the rest; each part is split evenly among
+    that tier's markets in play and rounded up. A market the policy does not list counts as tier 2. When only one tier is in
+    play (or no policy is active) the whole room is split evenly: the refill as it was before tiers. The quotas can add up to a
+    little more than the room (rounding up); the refill stops at the room anyway, and leftover room still goes to candidates
+    it already pulled. ValueError for a room that is not a whole number; a negative room is 0."""
+    if isinstance(room, bool) or not isinstance(room, int):
+        raise ValueError("room must be a whole number")
+    keys = [k for k in dict.fromkeys(str(k).strip() for k in (market_keys or ()) if k is not None) if k]
+    n = max(0, room)
+    if n == 0 or not keys:
+        return {k: 0 for k in keys}
+    pol = pilot_policy() if policy is None else policy
+    markets = pol.get("markets") if isinstance(pol, dict) and isinstance(pol.get("markets"), dict) else {}
+    tier1 = {k for k in keys if isinstance(markets.get(k), dict) and _market_tier(markets[k].get("tier")) == 1}
+    rest = [k for k in keys if k not in tier1]
+    if not tier1 or not rest:
+        each = math.ceil(n / len(keys))
+        return {k: each for k in keys}
+    part1 = min(n, math.ceil(n * pilot_knob("queue.tier1_share", pol) - 1e-9))
+    part2 = n - part1
+    q1 = math.ceil(part1 / len(tier1)) if part1 > 0 else 0
+    q2 = math.ceil(part2 / len(rest)) if part2 > 0 else 0
+    return {k: (q1 if k in tier1 else q2) for k in keys}
 
 
 def pilot_velocity_haircut(dom_yoy: float | None, reduced_share_yoy_pts: float | None, *,
@@ -1084,7 +1315,8 @@ def closing_drag_2026(state: str, county: str | None, price: float, *, parcels: 
     """2026 deed costs on ONE deed at `price`, from config/pilot_policy.yaml `closing:` (each figure with its source).
 
     -> seller_tax    the deed transfer tax / conveyance fee the seller of this deed pays (a rate per `unit` of the price; a
-                     partial unit counts as a whole one; a county minimum applies)
+                     partial unit counts as a whole one; a county minimum applies; a county that states its own rate may
+                     state its own unit too: Summit's 4 per 1,000 is charged per 100)
        seller_fixed  the seller's other charges on the deed (per-parcel fees, the Texas owner's title premium)
        buyer_fixed   the buyer's recording and filing charges
        total, sources, double_close_viable (False for New Jersey: its fee is charged on each deed), complete (every
@@ -1127,10 +1359,11 @@ def closing_drag_2026(state: str, county: str | None, price: float, *, parcels: 
             return out
         items.append({"who": "seller", "what": label, "amount": tax})
     else:
-        unit = float(block.get("unit") or 0)
-        if cb.get("total_rate_per_unit") is not None:
+        if cb.get("total_rate_per_unit") is not None:          # the county's own rate, per its own unit when it states one
+            unit = float(pick("unit") or 0)                     # (Summit: per 100); a state rate is only ever per the state's unit
             rate = float(cb["total_rate_per_unit"])
         else:
+            unit = float(block.get("unit") or 0)
             county_rate = block.get("county_rate_per_unit")
             if county_rate is None:
                 county_rate = float(block.get("county_rate_per_unit_max") or 0)

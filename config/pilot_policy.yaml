@@ -7,8 +7,9 @@
 # Every value is checked when the file is read (engine/quant_pricing.pilot_policy_problems()): one bad value turns the whole
 # policy off instead of half-applying it.
 #
-# Read by engine/quant_pricing.py and engine/offer_math.py (EMD, fees, dual-exit pricing, deed costs, block screen) and by the
-# sourcing and public-data modules (markets, listing screen, velocity, flood, budgets, queue, pacing).
+# Read by engine/quant_pricing.py and engine/offer_math.py (EMD, fees, dual-exit pricing, deed costs, block screen, market
+# tiers, the refill split) and by the sourcing, ranking and public-data modules (markets, listing screen, ranker, velocity,
+# flood, budgets, queue, pacing).
 #
 # Amounts are plain numbers (no currency sign, no thousands separator) and rates are fractions (0.05 = 5%). This file is
 # public: it holds policy numbers and public statutes only, never a live deal, a person or a negotiating figure.
@@ -41,17 +42,29 @@ close_days:
 # A deal is viable only when (the end buyer's maximum less the fee floor) divided by the ask reaches this share.
 reach_min: 0.70
 
-# The listing screen every pilot market shares (written once here, repeated in each market below by YAML anchors).
+# The listing screen every pilot market shares (written once here, repeated in each market below by YAML anchors). The floor
+# is 50,000 since 2026-12-03 (was 60,000): a house that cheap still carries the 500 earnest money.
 listing:
-  price: &pilot_price {min: 60000, max: 230000}
+  price: &pilot_price {min: 50000, max: 230000}
   min_dom: &pilot_min_dom 45
   price_reduced_qualifies: true           # 45+ days on market OR a price cut
   units: &pilot_units {min: 1, max: 4}
   non_institutional: true                 # engine/offer_math.pilot_block_reason screens the seller
 
-# The three pilot markets. ZIPs are the investor ZIPs config/sniper_targets.yaml already lists for each city.
+# The pilot markets (engine/quant_pricing.pilot_market_for says which market and tier a house is in).
+#   tier 1  the three original markets, kept at full depth: each refill gives them queue.tier1_share of its room first
+#           (engine/quant_pricing.pilot_refill_quota), and the ranker's tier1_market points
+#   tier 2  the low-earnest-money Midwest markets added 2026-12-03: the rest of each refill's room (the tier2_market points)
+# ZIPs are the investor ZIPs config/sniper_targets.yaml already lists for each city, less the Ohio point-of-sale-inspection
+# suburbs the sniper never auto-releases (scripts/bom_price_drop_sniper.OH_POS_SUBURB_BLOCK): a ZIP those suburbs cover a quarter
+# or more of is left out (exclude_zips), and exclude_cities keeps them out of the ZIPs they share with Cleveland in smaller parts.
+# Land shares: the Census Bureau's 2020 ZCTA-to-place relationship file (tab20_zcta520_place20_natl.txt, read 2026-12-03).
+# Detroit is the City of Detroit's ZIPs (48212 is 68% Detroit and 32% Hamtramck by land), none of the sniper's suburb targets.
+# Every market's state passes the send-time state gate for a price-free listing inquiry (config/state_profiles.yaml send_gate);
+# the gate still decides every e-mail (Wisconsin is inquiry-only; Michigan and Wisconsin stop at their principal-deal limits).
 markets:
   cincinnati:
+    tier: 1
     state: OH
     county: Hamilton
     fips: "39061"
@@ -60,6 +73,7 @@ markets:
     min_dom: *pilot_min_dom
     units: *pilot_units
   columbus:
+    tier: 1
     state: OH
     county: Franklin
     fips: "39049"
@@ -68,10 +82,63 @@ markets:
     min_dom: *pilot_min_dom
     units: *pilot_units
   indianapolis:
+    tier: 1
     state: IN
     county: Marion
     fips: "18097"
     zips: ["46201", "46203", "46205", "46208", "46218", "46219", "46221", "46222", "46226"]
+    price: *pilot_price
+    min_dom: *pilot_min_dom
+    units: *pilot_units
+  cleveland:
+    tier: 2
+    state: OH
+    county: Cuyahoga
+    fips: "39035"
+    zips: ["44102", "44103", "44104", "44105", "44108", "44109", "44110", "44111", "44127", "44128", "44135"]
+    # by land: 44112 East Cleveland 69% and Cleveland Heights 12%, 44120 Shaker Heights 50%, 44119 Euclid 40% (all three left
+    # out); 44105 Garfield Heights 10% and 44128 Garfield Heights 4% (kept: a house there is out by its city, below)
+    exclude_zips: ["44112", "44119", "44120"]
+    # the operator's point-of-sale-inspection suburbs (the sniper's list, unverified against each ordinance): a listing whose
+    # postal city is one of these is not in the market, even inside a ZIP it shares with Cleveland
+    exclude_cities: [East Cleveland, Cleveland Heights, Shaker Heights, Euclid, Garfield Heights, Maple Heights, Bedford,
+                     University Heights, South Euclid]
+    price: *pilot_price
+    min_dom: *pilot_min_dom
+    units: *pilot_units
+  akron:
+    tier: 2
+    state: OH
+    county: Summit
+    fips: "39153"
+    zips: ["44301", "44302", "44305", "44306", "44307", "44310", "44311", "44312"]
+    price: *pilot_price
+    min_dom: *pilot_min_dom
+    units: *pilot_units
+  dayton:
+    tier: 2
+    state: OH
+    county: Montgomery
+    fips: "39113"
+    zips: ["45402", "45403", "45404", "45405", "45406", "45410", "45414", "45417", "45420"]
+    price: *pilot_price
+    min_dom: *pilot_min_dom
+    units: *pilot_units
+  milwaukee:
+    tier: 2
+    state: WI
+    county: Milwaukee
+    fips: "55079"
+    zips: ["53206", "53208", "53209", "53210", "53212", "53215", "53216", "53218"]
+    price: *pilot_price
+    min_dom: *pilot_min_dom
+    units: *pilot_units
+  detroit:
+    tier: 2
+    state: MI
+    county: Wayne
+    fips: "26163"
+    zips: ["48204", "48205", "48212", "48219", "48221", "48223", "48224", "48227", "48228", "48234", "48235", "48238"]
     price: *pilot_price
     min_dom: *pilot_min_dom
     units: *pilot_units
@@ -127,16 +194,84 @@ funding:
   fallback_fee_pct: 0.015
   source: "operator-confirmed 2026-12-02, not independently verified"
 
-# Monthly ceilings for the metered research APIs; the code that calls each one keeps its own counter.
+# Monthly ceilings for the metered research and verification APIs (calendar month, UTC). Each call is claimed BEFORE it is
+# made in the one shared ledger (engine/free_lead_sourcing.claim, state/lead_sourcing_cache.db; RentCast in its own counter,
+# below), and the provider's own remaining-credit answer is checked too where it gives one. Plan sizes: Hunter, Firecrawl and
+# MillionVerifier as their accounts reported them on 2026-12-03; Tavily's published free plan.
 budgets:
   apify_usd_month: 4.50
-  hunter_searches_month: 45               # only results seen on a public page (provenance "found") are used
+  hunter_searches_month: 45               # of the free plan's 50; only results seen on a public page (provenance "found") are used
   serper_queries_month: 300
   rentcast_calls_month: 45                # ONE monthly counter shared with engine/ceo_research_tools.py (state/research_usage.db)
+  rentcast_arv_month: 0                   # the part of those 45 that sold-comp ARV pulls may use; 0 = off
+  rentcast_listings_month: 8              # the part of those 45 that sale-listing pulls may use (engine/rentcast_supply.py: one call a
+                                          # market at most a day, only to top up a thin market or while Realtor.com is paused)
+  rentcast_hot_reply_reserve: 20          # sourcing never claims a call while fewer than this many of the 45 are left (hot replies'
+                                          # AVM and rent calls, engine/ceo_research_tools.py and engine/public_data_enricher.py)
+  tavily_searches_month: 300              # of the free plan's 1,000 credits (a basic search is 1 credit)
+  jina_requests_month: 150                # tokens from the key's allowance, not a monthly plan (a search used 10,000): kept small
+  firecrawl_pages_month: 300              # of the plan's 1,000 credits a month (a page is 1 credit)
+  millionverifier_checks_month: 200       # pay-as-you-go credits (the account showed none): the most a month may use if bought
+# engine/ceo_research_tools.py keeps its own counters for its Stage-2 Tavily, Jina and Firecrawl calls; the providers' own
+# remaining-credit answers are what keep the two from overrunning a free plan together.
 
+# Unsent pilot deals kept in the queue: each refill tops it up to target_depth eligible deals, at most max_new_per_refill new
+# ones, giving the tier 1 markets tier1_share of that room first (engine/quant_pricing.pilot_refill_quota).
 queue:
-  target_depth: 40                        # unsent pilot deals kept in the queue
-  max_new_per_refill: 15
+  target_depth: 150
+  max_new_per_refill: 40
+  tier1_share: 0.6
+  contact_lookups_per_refill: 12          # agent-contact searches (engine/contact_enrichment.py) one refill may start: a listing whose
+                                          # own address is catch-all, unverifiable, invalid or missing
+
+# The Close-Probability Priority Ranker (engine/close_probability.py: score / rerank_queue): which unsent deal the sender writes to
+# first. The score is the sum of the points below (clamped to 0-100), each with its reason line; the sender sorts by it as the item's
+# boost (scripts/queue_ops.py rerank). The scoring rules are in engine/close_probability.py; a key left out here keeps the ranker's
+# own value, and the loader checks the ranker's own ranges. A ranking only re-orders deals: it never admits one the screen or a gate
+# refused.
+ranker:
+  price_band: {min: 50000, max: 195000}   # the ideal ask: the 500 / 1,000 refundable earnest money fits it best (from 195,000 up to
+                                          # the listing screen's top scores price_partial)
+  dom_strong: 60                          # days on the market for the full days points ...
+  dom_partial: 45                         # ... and for part of them (the listing screen's own floor)
+  cut_deep_share: 0.10                    # 10%+ off the original list price counts like two cuts
+  buyer_density_full: 24                  # verified cash buyers in the ZIP for the full density points (log-scaled below it)
+  reach_strong: 0.70                      # the underwriting's reach (max contract / ask) for the exit points, with viable ...
+  reach_weak: 0.55                        # ... and under which the exit costs points
+  bands: {A: 70, B: 50, C: 30}            # the score's letter band (not the market tier)
+  weights:                                # points per component; negative = a penalty; *_cap = the most a group can add
+    price_ideal: 20
+    price_partial: 10
+    price_low: 4                          # an ask under the band (land / demolition risk)
+    days_full: 15                         # dom_strong+ days on the market
+    days_partial: 8                       # dom_partial+ days
+    price_cut: 8
+    price_cuts_multi: 12                  # two or more cuts, or cut_deep_share+ off the original price
+    back_on_market: 5
+    cuts_cap: 15
+    estate: 8                             # estate / probate
+    tax_delinquent: 8                     # tax delinquent or a tax sale
+    tired_landlord: 7                     # tenant-occupied and an absentee owner
+    vacant: 6
+    code_violation: 6
+    distress_wording: 6                   # "as-is", "cash only", "investor special", fixer words
+    out_of_state: 5
+    absentee: 4
+    private_seller: 4                     # a private individual seller
+    entity_seller: 2                      # a company that is not an institution
+    long_held: 2                          # owned 10+ years
+    signals_cap: 25
+    buyer_density: 10
+    exit_strong: 12                       # reach >= reach_strong and viable
+    exit_weak: -10                        # reach under reach_weak
+    contact_safe: 6                       # a SAFE_TO_EMAIL address
+    contact_sms: 2                        # SMS only (a catch-all address with a phone)
+    tier1_market: 3
+    tier2_market: 0
+    retail: -15                           # retail wording with no distress word
+    multi_no_sqft: -8                     # 2-4 units with no living area on record
+    no_wholesale: -10                     # "no wholesalers / no assignments"
+    blocked: -30                          # a blocked seller category on record (REO, short sale, government, an institution)
 
 # Cold first touches a day per mailbox (operator 2026-12-03). The sender enforces its own caps and bounce brake
 # (scripts/national_autopilot.py: DAILY_CAP, WORKSPACE_RAMP, BOUNCE_RATE_LIMIT); no mailbox is reserved or held by this file.
@@ -187,6 +322,7 @@ blocks:
       - '\bfkh\s+sfr\b'
       - '\bmain\s+street\s+renewal\b'
       - '\bvinebrook\b'
+      - '\brealtoken\b'                  # RealT tokenized-rental entities (the Detroit engines exclude them outright)
       - '\bpretium\b'
       - '\bhome\s+partners\s+of\s+america\b'
       - '\bcerberus\b'
@@ -260,10 +396,11 @@ blocks:
 blocked_parcels_file: state/blocked_parcels.json
 
 # 2026 deed costs on ONE deed (engine/quant_pricing.closing_drag_2026 and double_close_costs). Checked on the cited sources on
-# 2026-12-02 for this sprint; recheck every January. A rate applies per `unit` of the price and a partial unit counts as a whole
-# one (conservative: the county's own calculator is authoritative). seller_* is paid by the seller of that deed, buyer_* by its
-# buyer. A county not listed uses its state's figures (Ohio: the statutory maximum county rate). States not listed here have no
-# figures on file and get none (never a guess).
+# 2026-12-02 (Summit, Montgomery and Wisconsin on 2026-12-03) for this sprint; recheck every January. A rate applies per `unit`
+# of the price (a county may state its own unit) and a partial unit counts as a whole one (conservative: the county's own
+# calculator is authoritative). seller_* is paid by the seller of that deed, buyer_* by its buyer. A county not listed uses its
+# state's figures (Ohio: the statutory maximum county rate). States not listed here have no figures on file and get none
+# (never a guess).
 closing:
   OH:
     tax_label: conveyance fee
@@ -290,6 +427,15 @@ closing:
         minimum: 4
         buyer_recording: 39
         source: "Cuyahoga County Fiscal Officer conveyance fee page, cuyahogacounty.gov (verified 2026-12-02)"
+      summit:
+        fips: "39153"
+        unit: 100                         # 4 per 1,000 on the price rounded up to the next 100: 0.40 per 100 or part of 100
+        total_rate_per_unit: 0.40
+        source: "https://fiscaloffice.summitoh.net/recorded-documents/fees: conveyance fee 4.00 per 1,000 rounded up to the next 100 of the sale price, lot fee 0.50 per lot, recording 34 for two pages and 8 per extra page (verified 2026-12-03)"
+      montgomery:
+        fips: "39113"
+        total_rate_per_unit: 3
+        source: "https://www.mcohio.org/653/Deed-Transfer: conveyance fee 3 per 1,000 of the sale price and 0.50 per parcel (verified 2026-12-03)"
     sources:
       - "R.C. 319.54(G)(3): mandatory conveyance fee, 1 per 1,000 (verified 2026-12-02)"
       - "R.C. 322.02: county permissive conveyance fee, up to 3 per 1,000 more (verified 2026-12-02)"
@@ -331,6 +477,23 @@ closing:
       - "MCL 600.2567: deed recording 30 (verified 2026-12-02)"
     notes:
       - "The seller pays both transfer taxes (0.86% together)."
+  WI:
+    tax_label: real estate transfer fee
+    unit: 100
+    state_rate_per_unit: 0.30             # Wis. Stat. 77.22(1): 30 cents for each 100 of value or fraction thereof, on the grantor
+    county_rate_per_unit: 0               # no county transfer fee
+    buyer_recording: 30                   # Wis. Stat. 59.43(2)(ag): 30 to record any document (the buyer pays by custom)
+    double_close_viable: true
+    counties:
+      milwaukee:
+        fips: "55079"
+        source: "Milwaukee County: no county figures of its own; the statewide fees of Wis. Stat. 77.22(1) and 59.43(2)(ag) apply (the county's own fee page was not read)"
+    sources:
+      - "Wis. Stat. 77.22(1): real estate transfer fee imposed on the grantor at 30 cents for each 100 of value or fraction thereof, collected by the register of deeds at recording (verified 2026-12-03: official text read on docs.legis.wisconsin.gov)"
+      - "Wis. Stat. 59.43(2)(ag): every register of deeds receives 30 for recording any document (verified 2026-12-03: official text read on docs.legis.wisconsin.gov)"
+    notes:
+      - "Double close: no exemption is relied on, so both deeds pay the transfer fee."
+      - "Recording is put on the buyer's side by custom; the purchase contract decides who pays."
   TX:
     tax_label: transfer tax
     unit: 1000

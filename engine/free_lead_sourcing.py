@@ -31,12 +31,21 @@ equivalent FALLBACK_* constants below when that file is missing or unreadable):
     family class) = needs_comps (the operator prices those), a listing that reads as a finished house = not_viable ("retail"). Every
     valuation detail stays inside item["underwriting"]; nothing here ever sets a queue item's top-level arv_verified / comps /
     operator_verified (the operator verifies before any number reaches an agent).
-  * contacts: Hunter (only an address Hunter saw on a public page, provenance "found" with a source and a score of 70+; a pattern
-    guess, "inferred", is never used) and then one Serper search (an address printed in a result whose local part spells the agent's
-    FULL name, on free webmail or on the listing office's own e-mail domain; never a domain-only match, a franchise-wide brand domain
-    or a shared inbox, which would greet the listing agent by name in a stranger's mailbox). Each provider sits behind a monthly budget
-    in state/lead_sourcing_cache.db (Hunter 45, Serper 300, results cached 30 days), and every candidate is verified by
-    engine.email_verifier before it is used.
+  * contacts: when the listing's own address is missing or verifies catch-all / unverifiable / invalid and the agent has a full personal
+    name, ONE lookup per listing (at most queue.contact_lookups_per_refill a run, only with 120 s of the run left, never in a dry run):
+    engine.contact_enrichment.find_agent_email (Hunter found-only, one Serper search, Tavily for agents, the agent's own robots-checked
+    pages, the verifier; never a people-search site, data broker, portal or social network), told to skip the catch-all DOMAIN, the
+    invalid address and every bounced / stopped one. Only a SAFE_TO_EMAIL answer is used (the item keeps email_source /
+    email_evidence_url / email_found_at); otherwise the listing routes exactly as before. discover_email is that lookup cut to its old
+    keys, with the direct path (Hunter found-only on a page that is not a denied site, then one Serper search whose denied-site results are
+    never read) only while engine.contact_enrichment can't be imported. Each provider sits behind a monthly budget in
+    state/lead_sourcing_cache.db, claimed before the call, and every candidate is verified (patiently) by engine.email_verifier.
+  * markets (2026-12-03): tier 1 first (the file's order within a tier), each market's first share of the room from
+    engine.quant_pricing.pilot_refill_quota; every candidate is asked engine.quant_pricing.pilot_market_for first and an Ohio
+    point-of-sale suburb (exclude_zips / exclude_cities, and the sniper's own list) is dropped before any lookup or spend; a market whose
+    Realtor.com pull is thin (under 10) or paused is topped up from engine.rentcast_supply when that module is installed.
+  * ranking: candidates are pre-sorted and every item's boost is engine.close_probability.score (close_score / close_reasons ride along),
+    over the run's buyer density (registry, partner queue, engine.buyer_sourcing's cached repeat buyers); opener_boost when it fails.
   * Apify: apify_run refuses every actor not in ALLOWED_ACTORS, which ships EMPTY, and any run that could take the month past
     the $4.50 ceiling.
   * pacing (the policy's `pacing:` plan): pacing_status per mailbox against the sprint's desired caps; apply_pacing puts pool2 /
@@ -44,7 +53,18 @@ equivalent FALLBACK_* constants below when that file is missing or unreadable):
     primary reserved for live negotiations (primary_reserve.json), never lowering an operator's reserve that runs longer. The
     sender's own na.account_cap still decides every real cap; an 18-a-day cap and the pool5+ warm-up need a change there.
   * run_queue_refill_hook (RUNNER_HOOKS["queue_refill"], off-hours every 240 minutes): its own lock, the pacing first, then a live
-    refill sized by the policy's `queue:` numbers inside 25 minutes, then one line of counts.
+    refill sized by the policy's `queue:` numbers inside 40 minutes, the ranker over the unsent queue, the daily "[SMS-QUEUE]" digest
+    of texts to send by hand (to the operator's own inbox), the weekly buyer enrichment once the operator has run it by hand, then one
+    line of counts. run_queue_watch_hook (RUNNER_HOOKS["brain_30m"], business hours): returns at once and, at most hourly, starts a
+    detached `python -m engine.free_lead_sourcing --queue-watch` that refills only while the eligible depth is under the target.
+  * the SMS copy-paste queue: sms_queue_add / sms_queue_rows / sms_queue_mark_upgraded (a text whose contact now has a verified e-mail
+    is marked, never deleted; a street marks only the texts at its place). No text is queued to an agent a found address moved to e-mail,
+    and the digest re-reads the stop list (a contact stopped after the text was queued is marked "stopped", never offered again). Nothing
+    here ever sends a text.
+  * the refill's contact lookups (2026-12-04): a stopped phone stops the listing before any lookup; an address the e-mail verifier can't
+    answer for holds the listing (no lookup, text or quarantine) and stops the run's lookups; each lookup is remembered in the ledger
+    (lookup_memo: 14 days, a day when it could not fully ask; a SAFE address it found is reused); inside refill_pacing each search /
+    page-read provider gets a daily share of 70% of its monthly cap (the rest stays for the importer and the buyer enrichment).
 
 State files (git-ignored state/, LEAD_SOURCING_STATE_DIR for tests; the ledger LEAD_SOURCING_DB) are written atomically, mode 600.
 Logs and the hook's line carry counts and codes only, never a contact, an address or a message.
@@ -60,6 +80,7 @@ import os
 import re
 import sqlite3
 import statistics
+import subprocess
 import sys
 import tempfile
 import threading
@@ -76,6 +97,10 @@ ROOT = Path(__file__).resolve().parents[1]
 ET = ZoneInfo("America/New_York")
 
 # -- the sprint policy (engine.quant_pricing.pilot_policy() wins; these are the equivalent fallbacks) ----------------------
+# The FALLBACK_* values below apply ONLY while the policy is off (config/pilot_policy.yaml missing, unnamed or invalid): the live
+# markets, tiers, Ohio point-of-sale exclusions, screen, queue depth and budgets all come from the file. They are kept as the
+# sprint's original three tier-1 markets on purpose (never widened to the tier-2 markets: an unreadable policy must not open new
+# states or the Cleveland suburbs the file leaves out).
 POLICY_NAME = "dec_2026_funded_sprint"
 FALLBACK_PRICE_MIN = 60_000
 FALLBACK_PRICE_MAX = 230_000
@@ -134,7 +159,7 @@ WEEK_HOURS = 24 * 7
 # -- refill -------------------------------------------------------------------------------------------------------------------
 ID_PREFIX = "FLS"
 SOURCE = "free_lead_sourcing"
-REFILL_BUDGET_SECONDS = 25 * 60
+REFILL_BUDGET_SECONDS = 40 * 60          # hooks have no timeout, and the next off-hours run is 240 minutes later
 ENRICH_SECONDS = 60.0
 PER_ZIP_LIMIT = 200
 DEFAULT_SQFT_PER_UNIT = 1_400      # rehab is priced on this when the living area is not stated (settings rehab.default_sqft_per_unit)
@@ -254,6 +279,9 @@ _PROVIDER_STOP: str | None = None                  # a refusal, a 429 or a faili
 _PROVIDER_FAILS = 0                                # the listing provider's failed requests in a row (reset by any answer)
 _STOPPED: dict[str, str] = {}                      # paid providers that answered 401 / 403 / 429 this process: not asked again
 _TAIL_CACHE: dict[tuple[Any, ...], str] = {}
+_VERIFIER_FAILS = 0                                # verify_email answers this process that were UNVERIFIED_FAIL_CLOSED
+_VERIFY_STREAK = 0                                 # ... of them in a row (a live verdict of any other kind resets it; a cached one doesn't count)
+VERIFIER_DOWN_AFTER = 3                            # live verifications in a row that failed closed: the verifier counts as down for this process
 
 
 class SentUnreadable(RuntimeError):
@@ -266,10 +294,11 @@ class QueueShapeError(RuntimeError):
 
 def reset_run_state() -> None:
     """Forget the per-process verdicts (robots, provider stop and failure streak, stopped providers, the sign-off cache). Tests call it."""
-    global _ROBOTS, _PROVIDER_STOP, _PROVIDER_FAILS
+    global _ROBOTS, _PROVIDER_STOP, _PROVIDER_FAILS, _VERIFY_STREAK
     _ROBOTS = None
     _PROVIDER_STOP = None
     _PROVIDER_FAILS = 0
+    _VERIFY_STREAK = 0
     _STOPPED.clear()
     _TAIL_CACHE.clear()
 
@@ -375,7 +404,18 @@ def _market_key(text: Any) -> str:
     return re.sub(r"[^a-z0-9]+", "_", str(text or "").strip().lower()).strip("_")
 
 
+def _text_items(value: Any) -> list[Any]:
+    """The items of a YAML list (a single string counts as one item; anything else: none)."""
+    if isinstance(value, str):
+        return [value]
+    return list(value) if isinstance(value, (list, tuple)) else []
+
+
 def _markets(raw: Any) -> dict[str, dict[str, Any]]:
+    """config/pilot_policy.yaml `markets:` -> {key: {"key", "label", "state", "county", "county_fips", "zips", "tier", "exclude_zips",
+    "exclude_cities"}}, in the file's order. `tier` is 1 or 2 (a missing or unreadable tier: 1 for the three FALLBACK_MARKETS keys, the
+    sprint's original markets, else 2); exclude_zips / exclude_cities are the Ohio point-of-sale suburbs a market leaves out (the refill
+    asks engine.quant_pricing.pilot_market_for about each candidate, which reads the same lists from the raw policy)."""
     pairs: list[tuple[str, Any]] = []
     if isinstance(raw, dict):
         pairs = [(str(k), v) for k, v in raw.items()]
@@ -392,10 +432,15 @@ def _markets(raw: Any) -> dict[str, dict[str, Any]]:
         zips = zips or list(fb.get("zips") or [])
         fips = re.sub(r"\D", "", str(v.get("county_fips") or v.get("fips") or fb.get("county_fips") or ""))
         county = re.sub(r"(?i)\s+county$", "", str(v.get("county") or fb.get("county") or "").strip())
-        label = str(v.get("label") or v.get("city") or v.get("name") or fb.get("label") or key).strip()
+        label = str(v.get("label") or v.get("city") or v.get("name") or fb.get("label") or key.replace("_", " ").title()).strip()
+        tier = v.get("tier")
+        if isinstance(tier, bool) or not isinstance(tier, int) or tier not in (1, 2):
+            tier = 1 if k in FALLBACK_MARKETS else 2
+        ex_zips = list(dict.fromkeys(z for z in (re.sub(r"\D", "", str(x))[:5] for x in _text_items(v.get("exclude_zips"))) if len(z) == 5))
+        ex_cities = list(dict.fromkeys(" ".join(x.split()) for x in _text_items(v.get("exclude_cities")) if isinstance(x, str) and x.strip()))
         if k and len(state) == 2 and zips:
             out[k] = {"key": k, "label": label, "state": state, "county": county, "county_fips": fips if len(fips) == 5 else "",
-                      "zips": zips}
+                      "zips": zips, "tier": tier, "exclude_zips": ex_zips, "exclude_cities": ex_cities}
     return out
 
 
@@ -493,7 +538,7 @@ def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
     if dom is None or not 0 <= dom <= 365:
         dom = float(FALLBACK_MIN_DOM)
     units_min, units_max = _units(raw)
-    markets = _markets(raw.get("markets")) or copy.deepcopy({k: {"key": k, **v} for k, v in FALLBACK_MARKETS.items()})
+    markets = _markets(raw.get("markets")) or _markets(copy.deepcopy(FALLBACK_MARKETS))
     budgets_raw = raw.get("budgets") or raw.get("api_budgets") or {}
     hunter = _budget_value(budgets_raw, "hunter_searches_month", "hunter", "hunter_monthly", "hunter_searches_per_month", "hunter_searches")
     serper = _budget_value(budgets_raw, "serper_queries_month", "serper", "serper_monthly", "serper_searches_per_month", "serper_searches")
@@ -781,6 +826,7 @@ def _ledger() -> sqlite3.Connection:
     con.execute("CREATE TABLE IF NOT EXISTS usage (provider TEXT, month TEXT, calls INTEGER, PRIMARY KEY (provider, month))")
     con.execute("CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, at TEXT, value TEXT)")
     con.execute("CREATE TABLE IF NOT EXISTS spend (provider TEXT, month TEXT, usd REAL, PRIMARY KEY (provider, month))")
+    con.execute("CREATE TABLE IF NOT EXISTS daily (provider TEXT, day TEXT, scope TEXT, calls INTEGER, PRIMARY KEY (provider, day, scope))")
     with contextlib.suppress(OSError):
         os.chmod(path, 0o600)
     return con
@@ -823,8 +869,58 @@ def used(provider: str, now: datetime | None = None) -> int:
     return int(_ledger_value("SELECT calls FROM usage WHERE provider=? AND month=?", (provider, _month(now))) or 0)
 
 
+# The search and page-read providers a contact lookup spends. Inside refill_pacing() (the refill's own lookups) each is held to a DAILY
+# share of what the refill may take this month, so the hourly business-hours watch can't spend the month's caps in the first days and leave
+# the importer's waterfall and the weekly buyer enrichment (which never pace) with nothing.
+PACED_PROVIDERS = frozenset({"hunter", "serper", "tavily", "jina", "firecrawl"})
+REFILL_RESERVE_SHARE = 0.30            # of each paced provider's monthly cap the refill never takes (kept for the importer and the buyer enrichment)
+
+
+def _day_key(now: datetime | None = None) -> str:
+    return _aware(now).astimezone(timezone.utc).strftime("%Y-%m-%d")      # UTC, like _month: the days add up to the ledger's month
+
+
+def days_left_in_month(now: datetime | None = None) -> int:
+    """Days left in the ledger's (UTC) month, today included (>= 1)."""
+    u = _aware(now).astimezone(timezone.utc)
+    first_next = (u.replace(day=28) + timedelta(days=4)).replace(day=1)
+    return max(1, (first_next.date() - u.date()).days)
+
+
+def refill_allows(month_calls: int, today_all: int, today_refill: int, cap: int, days_left: int) -> bool:
+    """May the refill take one more call of a paced provider now? Never into the reserve (REFILL_RESERVE_SHARE of the month's cap), and
+    never above today's share: what is left of the refill's part of the month at the start of today, spread evenly over the days left
+    (today included, rounded up, so an unspent day leaves more for the next)."""
+    share = int(cap) * (1.0 - REFILL_RESERVE_SHARE)
+    if month_calls >= share:
+        return False
+    before_today = max(0, int(month_calls) - int(today_all))
+    allowance = math.ceil(max(0.0, share - before_today) / max(1, int(days_left)))
+    return int(today_refill) < allowance
+
+
+@contextlib.contextmanager
+def refill_pacing() -> Iterator[dict[str, int]]:
+    """Inside this block (this thread), claim() also holds every PACED_PROVIDERS call to the refill's daily share (refill_allows). Yields
+    {provider: calls refused by the pace} (a refused call is simply not made: contact_enrichment moves on to its next step)."""
+    prev = getattr(_LOCAL, "pace", None)
+    refused: dict[str, int] = {}
+    _LOCAL.pace = refused
+    try:
+        yield refused
+    finally:
+        _LOCAL.pace = prev
+
+
+def _daily_calls(con: sqlite3.Connection, provider: str, day: str, scope: str) -> int:
+    row = con.execute("SELECT calls FROM daily WHERE provider=? AND day=? AND scope=?", (provider, day, scope)).fetchone()
+    return int(row[0]) if row else 0
+
+
 def claim(provider: str, cap: int, now: datetime | None = None) -> bool:
-    """Atomically take one call from this month's allowance BEFORE the call (a crash can never overrun it). False = the budget is spent."""
+    """Atomically take one call from this month's allowance BEFORE the call (a crash can never overrun it). False = the budget is spent.
+    A paced provider's call is also counted for the day ("all"; and "refill" inside refill_pacing, where the refill's daily share is
+    checked in the same transaction)."""
     con = _ledger()
     try:
         con.execute("BEGIN IMMEDIATE")
@@ -833,7 +929,18 @@ def claim(provider: str, cap: int, now: datetime | None = None) -> bool:
         if calls >= int(cap):
             con.execute("ROLLBACK")
             return False
+        paced = provider in PACED_PROVIDERS
+        pace = getattr(_LOCAL, "pace", None) if paced else None
+        day = _day_key(now)
+        if pace is not None and not refill_allows(calls, _daily_calls(con, provider, day, "all"), _daily_calls(con, provider, day, "refill"),
+                                                  int(cap), days_left_in_month(now)):
+            con.execute("ROLLBACK")
+            pace[provider] = pace.get(provider, 0) + 1
+            return False
         con.execute("INSERT OR REPLACE INTO usage VALUES (?,?,?)", (provider, _month(now), calls + 1))
+        if paced:
+            for scope in ("all", "refill") if pace is not None else ("all",):
+                con.execute("INSERT OR REPLACE INTO daily VALUES (?,?,?,?)", (provider, day, scope, _daily_calls(con, provider, day, scope) + 1))
         con.execute("COMMIT")
         return True
     finally:
@@ -895,15 +1002,50 @@ def _http(method: str, url: str, **kw: Any) -> Any:
 # =============================================================================================================================
 # contacts: verify, discover (Hunter found-only, then one Serper search)
 # =============================================================================================================================
+def _verify_patiently(ev: Any, email: str, cache: Path | None) -> Any:
+    """ev.verify(..., patient=True): this module never runs in the sender's send path, so the verifier may wait out a slow provider.
+    A verifier without the keyword (TypeError naming it, raised before any provider is asked) gets the plain call instead."""
+    try:
+        return ev.verify(email, cache_path=cache, patient=True)
+    except TypeError as exc:
+        if "patient" not in str(exc):
+            raise
+        return ev.verify(email, cache_path=cache)
+
+
 def verify_email(email: str) -> str:
     """The engine.email_verifier verdict for an address (SAFE_TO_EMAIL, CATCH_ALL_OR_SMS_ONLY, INVALID_BLOCKED, UNVERIFIED_FAIL_CLOSED).
-    Its own 30-day cache (state/email_verify_cache.db; env EMAIL_VERIFY_CACHE points it elsewhere, for tests)."""
+    Its own 30-day cache (state/email_verify_cache.db; env EMAIL_VERIFY_CACHE points it elsewhere, for tests). Asked patiently.
+    Every UNVERIFIED_FAIL_CLOSED (no provider could answer: out of credit, unfunded, unreachable) is counted for this process
+    (verifier_fail_count), so the refill can tell that the lookups it pays for can no longer be verified."""
+    global _VERIFIER_FAILS, _VERIFY_STREAK
+    cached = False
     try:
         from engine import email_verifier as ev
         cache = os.environ.get("EMAIL_VERIFY_CACHE")
-        return str((ev.verify(email, cache_path=Path(cache) if cache else None) or {}).get("verdict") or FAIL_CLOSED)
+        res = _verify_patiently(ev, email, Path(cache) if cache else None) or {}
+        verdict = str(res.get("verdict") or FAIL_CLOSED)
+        cached = bool(res.get("cached"))
     except Exception:                                           # noqa: BLE001 - a verifier failure is never "safe"
-        return FAIL_CLOSED
+        verdict = FAIL_CLOSED
+    if verdict == FAIL_CLOSED:
+        _VERIFIER_FAILS += 1
+        _VERIFY_STREAK += 1                                     # never cached: always a live answer
+    elif not cached:
+        _VERIFY_STREAK = 0                                      # a provider answered just now: the verifier is up
+    return verdict
+
+
+def verifier_down() -> bool:
+    """Has the e-mail verifier failed closed VERIFIER_DOWN_AFTER times in a row in this process (every provider out of credit or
+    unreachable)? Then nothing found by a paid contact lookup could be verified either: engine.contact_enrichment buys no more steps and the
+    refill starts no lookup until a live verification answers again (a new process starts with a clean count)."""
+    return _VERIFY_STREAK >= VERIFIER_DOWN_AFTER
+
+
+def verifier_fail_count() -> int:
+    """How many verify_email answers in this process were UNVERIFIED_FAIL_CLOSED (the verifier could not answer)."""
+    return _VERIFIER_FAILS
 
 
 def _name_parts(name: Any) -> tuple[str, str]:
@@ -922,8 +1064,59 @@ def _clean_domain(domain: Any) -> str:
     return re.sub(r"^www\.", "", d)
 
 
+# People-search sites, contact-data brokers, real-estate portals and social networks: no contact is ever taken from (or evidenced only
+# on) one of them. engine.contact_enrichment.DENIED_DOMAINS is the full list; this short copy answers only when that module can't load.
+_DENIED_FALLBACK = frozenset({
+    "truepeoplesearch.com", "fastpeoplesearch.com", "cyberbackgroundchecks.com", "whitepages.com", "spokeo.com", "beenverified.com",
+    "radaris.com", "peoplefinders.com", "intelius.com", "instantcheckmate.com", "truthfinder.com", "mylife.com", "thatsthem.com",
+    "nuwber.com", "clustrmaps.com", "usphonebook.com", "searchpeoplefree.com", "fastbackgroundcheck.com", "zoominfo.com", "rocketreach.co",
+    "apollo.io", "lusha.com", "signalhire.com", "contactout.com", "seamless.ai", "zillow.com", "trulia.com", "redfin.com", "realtor.com",
+    "homes.com", "homesnap.com", "movoto.com", "har.com", "fastexpert.com", "homelight.com", "linkedin.com", "facebook.com", "instagram.com",
+    "x.com", "twitter.com", "tiktok.com", "youtube.com", "pinterest.com", "nextdoor.com", "reddit.com", "yelp.com"})
+
+
+def _ce() -> Any | None:
+    """engine.contact_enrichment, or None when it can't be imported (the old Hunter -> one Serper search path answers then). It imports
+    this module at its top, so it is only ever imported here lazily, inside a call."""
+    try:
+        from engine import contact_enrichment as ce
+    except Exception:                                           # noqa: BLE001 - a broken module: the old path, never no check at all
+        return None
+    return ce
+
+
+def denied_host(host: Any) -> bool:
+    """Is this host (or an e-mail's domain) a people-search site, a contact-data broker, a portal or a social network?"""
+    ce = _ce()
+    if ce is not None:
+        with contextlib.suppress(Exception):
+            return bool(ce.denied_host(host))
+    h = str(host or "").strip().lower().rstrip(".").rsplit("@", 1)[-1]
+    return bool(h) and any(h == d or h.endswith("." + d) for d in _DENIED_FALLBACK)
+
+
+def _host_of(url: Any) -> str:
+    from urllib.parse import urlsplit
+    try:
+        return (urlsplit(str(url or "").strip()).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return ""
+
+
+def _source_host(source: Any) -> str:
+    """The host of one Hunter source ({"uri", "domain"} or a bare URL): the page's own host, else the source's domain."""
+    if isinstance(source, str):
+        return _host_of(source) if source.startswith(("http://", "https://")) else _clean_domain(source)
+    if not isinstance(source, dict):
+        return ""
+    uri = str(source.get("uri") or "")
+    host = _host_of(uri) if uri.startswith(("http://", "https://")) else ""
+    return host or _clean_domain(source.get("domain"))
+
+
 def hunter_acceptable(entry: Any) -> bool:
-    """Only an address Hunter SAW on a public page: provenance "found", at least one source, a score / confidence of 70+.
+    """Only an address Hunter SAW on a public page: provenance "found", at least one source on a domain that is not denied (denied_host:
+    a people-search site, a data broker, a portal or a social network proves nothing we may use), a score / confidence of 70+.
     "inferred" (a pattern guess from the name and the company's format) is never used."""
     if not isinstance(entry, dict):
         return False
@@ -934,6 +1127,8 @@ def hunter_acceptable(entry: Any) -> bool:
         return False
     sources = entry.get("sources")
     if not isinstance(sources, list) or not sources:
+        return False
+    if not any((h := _source_host(s)) and not denied_host(h) for s in sources):
         return False
     score = _num(entry.get("score") if entry.get("score") is not None else entry.get("confidence"))
     return score is not None and score >= HUNTER_MIN_SCORE
@@ -1043,11 +1238,15 @@ def extract_serper_emails(data: Any, *, first: str, last: str, domain: str = "",
     full name (name_local_match), and the domain is free webmail or the listing office's own e-mail domain (`domain`, from the
     listing's office record; office_domain_match). A domain alone never makes an address the agent's (a colleague, the front desk or
     a stranger at the same brokerage), and neither does a first name or a surname alone. Role inboxes and relays never.
-    `brokerage` (the office's name) is not used for matching: a brand's domain is shared by every office of the brand."""
+    `brokerage` (the office's name) is not used for matching: a brand's domain is shared by every office of the brand. A result on a
+    denied site (denied_host: people-search, data broker, portal, social network) is never read, not even its snippet."""
     from engine import cold_guard
     out: list[str] = []
     for o in (data or {}).get("organic") or [] if isinstance(data, dict) else []:
         if not isinstance(o, dict):
+            continue
+        link = str(o.get("link") or "").strip()
+        if link and denied_host(_host_of(link if "://" in link else f"https://{link}")):
             continue
         text = f"{o.get('title') or ''} {o.get('snippet') or ''}"
         for m in _EMAIL_RE.finditer(text):
@@ -1064,7 +1263,30 @@ _RANK = {SAFE: 0, CATCH_ALL: 1, FAIL_CLOSED: 2, INVALID: 3}
 
 
 def discover_email(name: str, *, brokerage: str | None = None, domain: str | None = None) -> dict[str, Any]:
-    """{"email", "verdict", "provenance", "source"} for a listing agent with no e-mail on the listing (email None when nothing usable).
+    """{"email", "verdict", "provenance", "source", "checked"} for a listing agent (email None when nothing usable). When
+    engine.contact_enrichment imports, this IS its find_agent_email (Hunter found-only, one Serper search, Tavily for agents, the agent's
+    own robots-checked pages, the verifier; never a denied site), asked for an e-mail only, with its answer cut back to these five keys;
+    otherwise the direct path below (_discover_email_direct). Never raises."""
+    ce = _ce()
+    if ce is None:
+        return _discover_email_direct(name, brokerage=brokerage, domain=domain)
+    out: dict[str, Any] = {"email": None, "verdict": None, "provenance": None, "source": None, "checked": 0}
+    try:
+        res = ce.find_agent_email(str(name or ""), brokerage=brokerage, office_domain=domain, want_phone=False)
+    except Exception:                                           # noqa: BLE001 - its contract is never to raise; if it does: nothing found
+        return out
+    if not isinstance(res, dict):
+        return out
+    out["checked"] = int(_num(res.get("checked")) or 0)
+    email = str(res.get("email") or "").strip().lower()
+    if email:
+        out.update(email=email, verdict=res.get("verdict") or FAIL_CLOSED, provenance=res.get("provenance") or "found", source=res.get("source"))
+    return out
+
+
+def _discover_email_direct(name: str, *, brokerage: str | None = None, domain: str | None = None) -> dict[str, Any]:
+    """The direct path (used only while engine.contact_enrichment can't be imported): {"email", "verdict", "provenance", "source",
+    "checked"} for a listing agent with no e-mail on the listing (email None when nothing usable).
     Hunter's email finder (the brokerage domain, else the brokerage name) and, for a known domain, its domain search matched on the
     agent's full name, accepting only found-on-a-page results; then ONE Serper search ("<full name>" <brokerage> email), keeping only
     addresses whose local part spells the agent's full name on free webmail or on `domain` (extract_serper_emails: never a colleague's
@@ -1521,6 +1743,47 @@ def screen_listing(row: dict[str, Any], pol: dict[str, Any], *, now: datetime | 
     return None
 
 
+def candidate_units(c: dict[str, Any]) -> int | None:
+    """A ready-made candidate's unit count as units_of reads a Realtor.com row: the stated count, else 1 for a single family and 2 for a
+    multi-family / duplex-triplex with no count (a building of 2+ units is never priced off single-family sales)."""
+    n = _num(c.get("units"))
+    if n is not None:
+        return int(n) if n == int(n) else None
+    ptype = str(c.get("property_type") or "").lower()
+    return 1 if ptype == "single_family" else 2 if ptype in ("multi_family", "duplex_triplex") else None
+
+
+def screen_candidate(c: dict[str, Any], pol: dict[str, Any], *, now: datetime | None = None) -> str | None:
+    """screen_listing's checks held against a candidate that arrived already shaped (engine.rentcast_supply's), a short code or None:
+    its type, the ask band, a new build, 45+ days or a cut, the unit range, REO / bank-owned / short-sale / auction evidence in its own
+    fields (engine.presend_gate.reo_reasons) and an institutional seller or iBuyer in its agent, office, broker or words. The same
+    exclusions as a Realtor.com row: no supply ever comes in around them."""
+    if str(c.get("property_type") or "").lower() not in HH_TYPES:
+        return "type"
+    ask = _num(c.get("ask"))
+    if not ask or ask < pol["price_min"] or ask > pol["price_max"]:
+        return "price"
+    text = str(c.get("description") or "")
+    raw = c.get("raw") if isinstance(c.get("raw"), dict) else {}
+    year = _num(c.get("year_built"))
+    if (raw.get("flags") or {}).get("is_new_construction") or _NEW_BUILD.search(text) or (year and year >= _aware(now).year - 1):
+        return "new_construction"
+    if int(_num(c.get("dom")) or 0) < int(pol["min_dom"]) and c.get("price_cut") is not True:
+        return "fresh"
+    units = candidate_units(c)
+    if units is None or units < int(pol.get("units_min", FALLBACK_UNITS[0])) or units > int(pol.get("units_max", MAX_UNITS)):
+        return "units"
+    from engine import presend_gate as pg
+    if pg.reo_reasons(_prune_raw(raw, text or (raw.get("description") or {}).get("text"))):
+        return "reo"
+    office = c.get("office") if isinstance(c.get("office"), dict) else {}
+    broker = c.get("broker") if isinstance(c.get("broker"), dict) else {}
+    names = " ".join(str(x or "") for x in (c.get("agent_name"), office.get("name"), broker.get("name")))
+    if _INSTITUTIONAL_NAME.search(names) or _INSTITUTIONAL_TEXT.search(text):
+        return "institutional"
+    return None
+
+
 def _candidate(row: dict[str, Any], market: dict[str, Any]) -> dict[str, Any]:
     """A normalized listing -> the candidate shape refill and build_deal_item read (photo fields dropped, the gate's evidence kept)."""
     bpd = _sniper()
@@ -1702,35 +1965,152 @@ def pull_recent_flips(market_key: str, *, days: int = 180, limit: int = 200) -> 
     return result
 
 
-def listing_audit(street: str, city: str, state: str, zip_code: str) -> dict[str, Any] | None:
-    """One provider search for the address, matched by normalized street and ZIP -> the sniper-style evidence {office, broker, raw,
-    listing}. None when it is not found, the provider refused, or robots.txt does not allow it."""
+# A unit designator on a street line ("Apt 2", "Unit 3B", "# 2", "Ste 100"): two lines that both carry one must carry the same one.
+_UNIT_TOKEN = re.compile(r"(?i)(?:#\s*|\b(?:apt|apartment|unit|ste|suite|bldg|building|fl|floor|rm|room|lot|trlr|spc)\b\.?\s*#?\s*)([a-z0-9-]+)\b")
+
+
+def _unit_token(text: Any) -> str:
+    """The unit of a street line ("123 Oak St Apt 2B" -> "2b"), "" when it names none (only the part before the first comma is read).
+    A unit holds a digit or is one or two letters ("Apt B"): a word after one of those designators is a street name ("123 Lot Ave"),
+    never a unit."""
+    for m in _UNIT_TOKEN.finditer(str(text or "").split(",")[0]):
+        tok = m.group(1).lower().strip("-")
+        if tok and (re.search(r"\d", tok) or re.fullmatch(r"[a-z]{1,2}", tok)):
+            return tok
+    return ""
+
+
+def _street_line(text: Any) -> str:
+    return str(text or "").split(",")[0].strip()
+
+
+# The whole house number at the start of a street line: digits with a letter suffix ("123A"), a range ("123-125") and a fraction token
+# after it ("123 1/2": the rear house of a Cincinnati, Columbus or Dayton lot). public_data_enricher.parse_street keeps only the leading
+# digits, so the loose match below compares this too.
+_HOUSE_NO = re.compile(r"(?i)^\s*(\d+[a-z]?(?:\s*-\s*\d+[a-z]?)?)(?:\s+(\d+\s*/\s*\d+))?(?![a-z0-9/])")
+
+
+def _house_number(line: Any) -> str:
+    """"123 1/2 Oak St" -> "123 1/2", "123A Oak St" -> "123a", "123-125 Oak St" -> "123-125", "Oak St" -> ""."""
+    m = _HOUSE_NO.match(str(line or ""))
+    if not m:
+        return ""
+    num = re.sub(r"\s+", "", m.group(1)).lower()
+    frac = re.sub(r"\s+", "", m.group(2) or "")
+    return f"{num} {frac}" if frac else num
+
+
+STREET_EXACT, STREET_LOOSE = 2, 1
+
+
+def street_match_level(ours: Any, theirs: Any) -> int:
+    """How surely a provider row's street line is this house's: STREET_EXACT (the sender's normalized street key is the same),
+    STREET_LOOSE (engine.public_data_enricher.same_street on the parsed lines: the same name, spelled or numeric ordinals alike, "123 First
+    St" / "123 1st St", a suffix one side leaves out), else 0. Never 0 < level when the units differ or only one line names a unit (unit 2
+    is not unit 3, and "123 Oak St" may be another unit of the building); the loose match also needs the WHOLE house number ("123 1/2" is
+    the rear house, "123A" and "123-125" are other numbers), the same post-direction (NW is not SW) and a pre-direction both lines state
+    or neither ("123 Oak St" is not "123 N Oak St")."""
+    a, b = _street_line(ours), _street_line(theirs)
+    if not a or not b or _unit_token(a) != _unit_token(b):
+        return 0
+    na = _na()
+    if na.normalize_street(a) == na.normalize_street(b):
+        return STREET_EXACT
+    try:
+        from engine import public_data_enricher as pde
+        pa, pb = pde.parse_street(a), pde.parse_street(b)
+        if pa is None or pb is None or not pde.same_street(pa, pb):
+            return 0
+    except Exception:                                           # noqa: BLE001 - no parser: only the exact normalized key matches
+        return 0
+    if _house_number(a) != _house_number(b) or pa.predir != pb.predir or pa.postdir != pb.postdir:
+        return 0
+    return STREET_LOOSE
+
+
+def same_listing_street(ours: Any, theirs: Any) -> bool:
+    """Is a provider row's street line this house's (street_match_level: exactly, or loosely with the same whole number, directions and
+    unit)?"""
+    return street_match_level(ours, theirs) > 0
+
+
+def _audit_of(row: dict[str, Any]) -> dict[str, Any]:
+    """A provider row -> the sniper-style evidence {office, broker, raw, listing} the sender's pre-send gate reads."""
+    bpd = _sniper()
+    raw = bpd.strip_photos(row.get("raw") or {})
+    agent = bpd.agent_of({**row, "raw": raw})
+    return {"office": {"name": agent.get("office") or "", "email": agent.get("office_email") or ""}, "broker": {"name": agent.get("broker") or ""},
+            "raw": _prune_raw(raw, row.get("description")),
+            "listing": {"listing_id": str(row.get("property_id") or row.get("mls") or ""), "url": row.get("url"), "status": row.get("status"),
+                        "mls_status": row.get("mls_status"), "list_price": row.get("list_price"), "days_on_market": row.get("days_on_market"),
+                        "agent_name": agent.get("name") or "", "agent_email": agent.get("email") or "", "agent_phone": agent.get("phone") or ""}}
+
+
+def listing_lookup(street: str, city: str, state: str, zip_code: str) -> dict[str, Any]:
+    """The listing record for one address -> {"status": "ok" | "no_record" | "error", "audit": dict | None, "error": str | None,
+    "matched": {"city", "state", "zip"} | None}.
+
+    One provider search for "street, city, ST zip"; on a miss, ONE more for "street zip" without the city (the provider's suggestion
+    search resolves a suburb-labelled city to the whole city and answers with unrelated rows, so the postal city can hide the house).
+    A row matches when its street line is this house's (street_match_level: the sender's normalized key, or spelled and numeric ordinals
+    alike with the same whole house number, directions and unit) AND its ZIP is this ZIP (with no ZIP given: the same state and city). In
+    each answer an exact match wins over a loose one, whatever the provider's order (the front house "123 Oak St" listed before the rear
+    house "123 1/2 Oak St" never lends the rear house its evidence). "ok" carries the evidence (_audit_of) and the listing's OWN city /
+    state / ZIP in "matched" (a suburb's postal city the caller may not have had). "no_record" only when every search answered and none
+    matched; a provider exception, a pause after a refusal or a robots.txt refusal is "error" with the exception's name or a short code
+    (retryable: never read as "the listing is gone")."""
+    out: dict[str, Any] = {"status": "error", "audit": None, "error": None, "matched": None}
     if provider_blocked():
-        return None
+        out["error"] = "provider_paused"
+        return out
     ok, why = _realtor_robots()
     if not ok:
         _stop_provider(f"robots: {why}")
-        return None
+        out["error"] = "robots"
+        return out
     zip5 = re.sub(r"\D", "", str(zip_code or ""))[:5]
-    try:
-        rows = _fetch_address(f"{street}, {city}, {state} {zip5}".strip())
-    except Exception as exc:                                    # noqa: BLE001
-        _provider_failed(exc)
-        return None
-    _provider_answered()
-    na, bpd = _na(), _sniper()
-    key = na.normalize_street(street)
-    for row in rows:
-        if na.normalize_street(row.get("address")) != key or (zip5 and re.sub(r"\D", "", str(row.get("zip") or ""))[:5] != zip5):
-            continue
-        raw = bpd.strip_photos(row.get("raw") or {})
-        agent = bpd.agent_of({**row, "raw": raw})
-        return {"office": {"name": agent.get("office") or "", "email": agent.get("office_email") or ""}, "broker": {"name": agent.get("broker") or ""},
-                "raw": _prune_raw(raw, row.get("description")),
-                "listing": {"listing_id": str(row.get("property_id") or row.get("mls") or ""), "url": row.get("url"), "status": row.get("status"),
-                            "mls_status": row.get("mls_status"), "list_price": row.get("list_price"), "days_on_market": row.get("days_on_market"),
-                            "agent_name": agent.get("name") or "", "agent_email": agent.get("email") or "", "agent_phone": agent.get("phone") or ""}}
-    return None
+    st = str(state or "").strip().upper()
+    city_key = " ".join(str(city or "").lower().split())
+    queries = [", ".join(p for p in (str(street or "").strip(), str(city or "").strip(), f"{st} {zip5}".strip()) if p)]
+    if len(zip5) == 5:
+        queries.append(f"{_street_line(street)} {zip5}")
+    for query in dict.fromkeys(queries):
+        try:
+            rows = _fetch_address(query)
+        except Exception as exc:                                # noqa: BLE001 - a failed search says nothing about the listing: retry later
+            _provider_failed(exc)
+            out["error"] = _exc_kind(exc)
+            return out
+        _provider_answered()
+        best: tuple[int, dict[str, Any], str, str] | None = None
+        for row in rows or []:
+            level = street_match_level(street, row.get("address")) if isinstance(row, dict) else 0
+            if not level or (best is not None and level <= best[0]):
+                continue
+            rzip = re.sub(r"\D", "", str(row.get("zip") or ""))[:5]
+            rstate = str(row.get("state") or "").strip().upper()
+            if len(zip5) == 5:
+                if rzip != zip5:
+                    continue
+            elif rstate != st or " ".join(str(row.get("city") or "").lower().split()) != city_key:
+                continue
+            best = (level, row, rzip, rstate)
+            if level == STREET_EXACT:
+                break
+        if best is not None:
+            _level, row, rzip, rstate = best
+            out.update(status="ok", audit=_audit_of(row), error=None,
+                       matched={"city": str(row.get("city") or "").strip(), "state": rstate, "zip": rzip})
+            return out
+    out["status"] = "no_record"
+    return out
+
+
+def listing_audit(street: str, city: str, state: str, zip_code: str) -> dict[str, Any] | None:
+    """listing_lookup's evidence {office, broker, raw, listing}, or None when it found no record or could not ask (a thin wrapper kept for
+    older callers: a caller that must tell "not listed" from "ask again later" reads listing_lookup's status)."""
+    res = listing_lookup(street, city, state, zip_code)
+    return res["audit"] if res.get("status") == "ok" else None
 
 
 # =============================================================================================================================
@@ -2338,6 +2718,87 @@ def opener_boost(c: dict[str, Any]) -> int:
     return base
 
 
+_DENSITY: dict[str, int] | None = None          # verified cash buyers per ZIP: computed once per process (buyer_density)
+_REPEAT_ROWS: list[dict[str, Any]] | None = None
+
+
+def _repeat_buyer_rows(*, refresh: bool = False) -> list[dict[str, Any]]:
+    """engine.buyer_sourcing.discover_repeat_buyers(dry=True): its cache and local files only (no request, no write); [] on any trouble."""
+    global _REPEAT_ROWS
+    if _REPEAT_ROWS is None or refresh:
+        try:
+            from engine import buyer_sourcing as bs
+            rows = bs.discover_repeat_buyers(dry=True)
+        except Exception:                                       # noqa: BLE001 - the buyers component just counts fewer buyers
+            rows = []
+        _REPEAT_ROWS = [r for r in rows or [] if isinstance(r, dict)] if isinstance(rows, list) else []
+    return _REPEAT_ROWS
+
+
+def buyer_density(*, refresh: bool = False) -> dict[str, int]:
+    """{ZIP: verified cash buyers covering it}: engine.close_probability.buyer_density_by_zip over the buyer registry, the partner queue and
+    the repeat company buyers engine.buyer_sourcing already holds (dry: cache only). Computed once per process and reused (`refresh`
+    recomputes: the refill does, once per run); {} when it can't be computed. Counts only, never a name."""
+    global _DENSITY
+    if _DENSITY is not None and not refresh:
+        return _DENSITY
+    try:
+        from engine import close_probability as cp
+        dens = cp.buyer_density_by_zip(extra=_repeat_buyer_rows(refresh=refresh))
+    except Exception:                                           # noqa: BLE001
+        dens = {}
+    _DENSITY = {str(k): int(v) for k, v in dens.items() if isinstance(v, int) and not isinstance(v, bool)} if isinstance(dens, dict) else {}
+    return _DENSITY
+
+
+def reset_buyer_density() -> None:
+    """Forget the process's buyer density (tests; reset_run_state keeps it: it is meant to be computed once per process)."""
+    global _DENSITY, _REPEAT_ROWS
+    _DENSITY = None
+    _REPEAT_ROWS = None
+
+
+def _raw_policy() -> dict[str, Any]:
+    """engine.quant_pricing.pilot_policy() as the file states it (the ranker reads its `ranker:` and markets' tiers), {} when unreadable."""
+    try:
+        from engine import quant_pricing as qp
+        pol = qp.pilot_policy()
+    except Exception:                                           # noqa: BLE001
+        return {}
+    return pol if isinstance(pol, dict) else {}
+
+
+def close_score(c: dict[str, Any], *, density: dict[str, int] | None, now: datetime | None = None,
+                policy: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """engine.close_probability.score for an item or a candidate (one with no source is scored as a refill item), with the RAW pilot
+    policy; None when the ranker can't load or fails (the caller keeps opener_boost)."""
+    try:
+        from engine import close_probability as cp
+        probe = c if c.get("source") else {**c, "source": SOURCE}
+        res = cp.score(probe, buyer_density=density, policy=_raw_policy() if policy is None else policy, now=_aware(now) if now else None)
+    except Exception:                                           # noqa: BLE001 - a ranking problem never stops an item
+        return None
+    return res if isinstance(res, dict) and isinstance(res.get("score"), int) else None
+
+
+def _market_tier(c: dict[str, Any]) -> int | None:
+    """The tier of the market a candidate is in (engine.quant_pricing.pilot_market_for, else this module's own market table)."""
+    try:
+        from engine import quant_pricing as qp
+        tier = qp.pilot_market_for(zip_code=c.get("zip"), city=c.get("city"), state=c.get("state"), market=c.get("market")).get("tier")
+        if isinstance(tier, int) and not isinstance(tier, bool):
+            return tier
+    except Exception:                                           # noqa: BLE001
+        pass
+    m = policy()["markets"].get(_market_key(c.get("market")))
+    return int(m["tier"]) if isinstance(m, dict) and isinstance(m.get("tier"), int) else None
+
+
+# What engine.close_probability.facts reads that a candidate carries and an item would otherwise drop (the listing's evidence and the
+# underwriting already ride along): days on market, the cut, the original price, units, living area, the listing's type and distress words.
+RANK_INPUTS = ("dom", "price_cut", "original_list_price", "units", "sqft", "property_type", "distress")
+
+
 def _timezone_for(state: str, city: str) -> str:
     na = _na()
     if state in na.CENTRAL or (state == "IN" and city.strip().lower() in na.IN_CENTRAL_CITIES):
@@ -2346,13 +2807,18 @@ def _timezone_for(state: str, city: str) -> str:
 
 
 def build_deal_item(c: dict[str, Any], *, source: str, id_prefix: str, now: datetime, public_data: dict[str, Any] | None = None,
-                    underwriting: dict[str, Any] | None = None) -> dict[str, Any]:
+                    underwriting: dict[str, Any] | None = None, buyer_density: dict[str, int] | None = None) -> dict[str, Any]:
     """A Track-2 queue item in the sender's schema: a never-reused id "<prefix>-<YYYYMMDD>-<ST>-<ZIP>-<slug>", lower-case `to`, a
     non-empty street that is also the subject, the Touch-1 body, state / city / zip / county_fips, a numeric ask, and the gate's
     evidence (audit.office / broker / raw) ONLY from the listing record itself; no brokerage or REO verdict is ever written here,
     the sender computes those. `email_verdict` is the verifier's verdict as given (so "SAFE_TO_EMAIL" only when the address was
     verified so, and any other verdict makes the sender hold the item). `public_data` and `underwriting` ride along as keys the
-    sender never reads."""
+    sender never reads; so do a found address's provenance (email_source, email_evidence_url, email_found_at) and the ranker's inputs
+    (RANK_INPUTS, market_key, market_tier).
+
+    The sender writes to the highest `boost` first: boost = close_score = engine.close_probability.score(item)["score"] (0-100, with
+    its reason lines in close_reasons), over `buyer_density` ({ZIP: verified cash buyers}; None = this process's buyer_density(), computed
+    once). When the ranker can't load or fails, boost is opener_boost (the sniper-scaled 30-60) and no close_score is written."""
     na, hc = _na(), _hc()
     state = str(c.get("state") or "").strip().upper()
     zip5 = re.sub(r"\D", "", str(c.get("zip") or ""))[:5]
@@ -2410,7 +2876,51 @@ def build_deal_item(c: dict[str, Any], *, source: str, id_prefix: str, now: date
             item["check70"] = round(0.70 * arv - rehab, 2)
     if public_data:
         item["public_data"] = public_data
+    for k in ("email_source", "email_evidence_url", "email_found_at"):          # where a found address came from (never a key or a message)
+        if c.get(k):
+            item[k] = str(c[k])
+    _rank_inputs(item, c)
+    scored = close_score(item, density=buyer_density if buyer_density is not None else buyer_density_cached(), now=now)
+    if scored is not None:
+        item.update(boost=int(scored["boost"]), close_score=int(scored["score"]), close_reasons=list(scored.get("reasons") or []))
     return na.finish_item(item)
+
+
+def buyer_density_cached() -> dict[str, int]:
+    """This process's buyer density (computed on first use, then reused): build_deal_item's default."""
+    return buyer_density(refresh=False)
+
+
+def _rank_inputs(item: dict[str, Any], c: dict[str, Any]) -> None:
+    """Copy onto the item what engine.close_probability.facts reads and the item would otherwise lose (RANK_INPUTS), plus the market key
+    and tier. Numbers stay numbers; the distress words stay a short list of strings."""
+    dom = _num(c.get("dom", c.get("days_on_market")))
+    if dom is not None and dom >= 0:
+        item["dom"] = int(dom)
+    if isinstance(c.get("price_cut"), bool):
+        item["price_cut"] = c["price_cut"]
+    orig = _num(c.get("original_list_price"))
+    if orig and orig > 0:
+        item["original_list_price"] = int(orig) if float(orig).is_integer() else orig
+    units = _num(c.get("units"))
+    if units and units >= 1 and float(units).is_integer():
+        item["units"] = int(units)
+    sqft = _num(c.get("sqft"))
+    if sqft and sqft > 0:
+        item["sqft"] = int(sqft) if float(sqft).is_integer() else sqft
+    if c.get("property_type"):
+        item["property_type"] = str(c["property_type"])
+    words = c.get("distress")
+    if isinstance(words, (list, tuple)):
+        kept = [" ".join(str(w).split())[:60] for w in words if str(w or "").strip()][:12]
+        if kept:
+            item["distress"] = kept
+    key = _market_key(c.get("market"))
+    if key:
+        item["market_key"] = key
+    tier = _market_tier(c)
+    if tier is not None:
+        item["market_tier"] = tier
 
 
 def build_partner_item(b: dict[str, Any], *, source: str, now: datetime) -> dict[str, Any]:
@@ -2536,6 +3046,11 @@ _ADDRESS_REFUSAL = re.compile(r"do-not-contact|already bounced|already written t
 _SITE_UNREAD = re.compile(r"\[stale_brokerage\].*\bsite (?:unreadable|empty / unreadable)\b")
 
 
+# The pre-send gate's "no evidence on record" refusals (engine.presend_gate.deal_gate with require_verified): a listing whose record could
+# not be read this run (listing_lookup "error") is held back for the next run on these, never quarantined.
+_MISSING_EVIDENCE = re.compile(r"\[unverified_(?:brokerage|reo)\]")
+
+
 def site_unverified(reason: str) -> bool:
     """Is this refusal a stale-brokerage verdict reached only because the agent's own site could not be read?"""
     return bool(_SITE_UNREAD.search(str(reason or "")))
@@ -2641,9 +3156,12 @@ def _stop_lists() -> tuple[set[str], set[str]]:
 
 def sms_queue_add(rows: list[dict[str, Any]]) -> dict[str, int]:
     """Add rows to state/sms_copy_paste_queue.json {"rows": [...]} for the operator to text by hand: never twice for one phone and
-    street, never a phone on the stop list (do_not_contact_phones) and never a row whose e-mail is on it. Atomic, mode 600."""
+    street, never a phone on the stop list (do_not_contact_phones) and never a row whose e-mail is on it. Atomic, mode 600.
+    Nobody gets both a text and an e-mail: a phone a found address moved to e-mail (found_address_phones: the deal queue's upgraded items,
+    the importer's waterfall included) gets no new text ("skipped_emailed", a key present only when it is not 0)."""
     na = _na()
     emails, phones = _stop_lists()
+    emailed = found_address_phones()
     counts = {"added": 0, "skipped_stop": 0, "skipped_dupes": 0, "skipped_invalid": 0}
     with _state_lock():
         doc = _read_private_json(sms_queue_path(), {"rows": []}, set_aside=True)
@@ -2661,6 +3179,9 @@ def sms_queue_add(rows: list[dict[str, Any]]) -> dict[str, int]:
             email = str(raw.get("email") or "").strip().lower()
             if p10 in phones or (email and na.dnc_hit(email, emails)):
                 counts["skipped_stop"] += 1
+                continue
+            if p10 in emailed:
+                counts["skipped_emailed"] = counts.get("skipped_emailed", 0) + 1
                 continue
             key = (p10, na.normalize_street(raw.get("street")))
             if key in keys:
@@ -2975,6 +3496,8 @@ def _seen_sets(ctx: Any) -> dict[str, set[Any]]:
         streets.add(na.normalize_street(na.street_of_subject(rec.get("subject"))))
     for subj in getattr(ctx.sent, "subjects", []) or []:
         streets.add(na.normalize_street(na.street_of_subject(subj)))
+    # "mailed": the addresses being cold e-mailed (queued, or written to on record), before this module's quarantine joins "emails"
+    mailed = set(emails)
     quar = _read_private_json(quarantine_path(), {"rows": []}).get("rows") or []
     sms = _read_private_json(sms_queue_path(), {"rows": []}).get("rows") or []
     for r in quar + sms:
@@ -2983,7 +3506,21 @@ def _seen_sets(ctx: Any) -> dict[str, set[Any]]:
             if r.get("to") and r.get("scope") != "listing":      # an invalid / stopped address is skipped for every listing
                 emails.add(str(r["to"]).strip().lower())
     _emails_stop, phones_stop = _stop_lists()
-    return {"emails": emails - {""}, "streets": streets - {""}, "bounced": set(ctx.bounced), "dnc": set(ctx.dnc), "phones_stop": phones_stop}
+    # "emailed_phones": the phones of agents moved from texts to e-mail by a found address (the refill adds this run's), so no hand-sent
+    # text is queued to an agent who is being e-mailed.
+    return {"emails": emails - {""}, "streets": streets - {""}, "bounced": set(ctx.bounced), "dnc": set(ctx.dnc), "phones_stop": phones_stop,
+            "mailed": mailed - {""}, "emailed_phones": found_address_phones(deal_items)}
+
+
+def found_address_phones(deal_items: list[Any] | None = None) -> set[str]:
+    """The phones (ten digits) of agents a found address moved from texts to e-mail: deal-queue items carrying email_source (the refill's and
+    the importer's waterfall upgrades) and a phone. `deal_items` None = the sender's deal queue as it is on disk (read-only)."""
+    na = _na()
+    if deal_items is None:
+        q = na.read_json(na.QUEUE_PATH, {}) or {}
+        deal_items = q if isinstance(q, list) else ((q.get("items") if isinstance(q, dict) else None) or [])
+    return {p for p in (na.gv.norm_phone(i.get("phone")) for i in deal_items if isinstance(i, dict) and i.get("email_source") and i.get("phone"))
+            if p}
 
 
 def _contact_ok(email: str, seen: dict[str, set[Any]]) -> str | None:
@@ -2993,6 +3530,140 @@ def _contact_ok(email: str, seen: dict[str, set[Any]]) -> str | None:
     if email in seen["bounced"] or na.dnc_hit(email, seen["dnc"]):
         return "stopped"
     return None
+
+
+# The listing's own verdicts (None = no usable address on the listing) after which the refill looks for another address of the same agent.
+# (An own address the verifier could not answer for, UNVERIFIED_FAIL_CLOSED, never gets that far: the refill holds the listing back, since
+# no address a lookup finds could be verified either. See refill.)
+LOOKUP_VERDICTS = (None, CATCH_ALL, FAIL_CLOSED, INVALID)
+DEFAULT_CONTACT_LOOKUPS = 12           # agent-contact lookups per refill when the policy names none (queue.contact_lookups_per_refill)
+CONTACT_LOOKUP_MIN_SECONDS = 120.0     # a lookup is started only while the refill's deadline leaves this long (contact_enrichment's own
+                                       # wall-clock budget per lookup is CALL_SECONDS, 120 s)
+LOOKUP_MEMO_KEY = "lookup:v1:"         # + street key | ZIP | agent: the ledger's record that this listing's agent was looked up, and when
+LOOKUP_RETRY_DAYS = 14                 # a listing looked up is not looked up again for 14 days (the importer's ENRICH_RETRY_DAYS) ...
+LOOKUP_RETRY_DAYS_UNANSWERED = 1       # ... or for a day when the lookup could not fully ask (see lookup_retry_days)
+# contact_enrichment's reason codes for a step it could NOT take: a budget or the refill's daily pace refused the call, the provider had no
+# credit / key or stopped us, its request failed, the lookup ran out of time, or the lookup itself errored. (A page the site refused,
+# robots.txt, a page that errored, the per-lookup page / verification limits: those are answers, the same on a repeat.)
+_LOOKUP_UNANSWERED = re.compile(r"^(?:error:.+|out_of_time|jina_token_cap|"
+                                r"(?:hunter|serper|tavily|jina|firecrawl)_(?:cap|no_credits|stopped|no_key|error))$")
+
+
+def _lookup_memo_key(c: dict[str, Any]) -> str:
+    """The ledger key of this listing's lookup: the street key, the ZIP and the agent's name (a new agent on a relisted house is a new try)."""
+    return LOOKUP_MEMO_KEY + "|".join((_na().normalize_street(c.get("street")), _zip5(c.get("zip")), _letters(c.get("agent_name"))))
+
+
+def lookup_memo(c: dict[str, Any], now: datetime) -> dict[str, Any] | None:
+    """This listing's last contact lookup while it stands (its "retry_days", at most LOOKUP_RETRY_DAYS): {"outcome": "found" | "none",
+    "retry_days", and for "found" the SAFE address with its source, evidence URL and found_at}; None = no lookup on record (or a damaged
+    one, or one too old). Read-only: a dry run reads it and writes nothing."""
+    key = _lookup_memo_key(c)
+    memo = _cached(key, now, max_age_days=LOOKUP_RETRY_DAYS)
+    if not isinstance(memo, dict):
+        return None
+    days = _num(memo.get("retry_days"))
+    days = LOOKUP_RETRY_DAYS if days is None else max(0.0, min(float(days), float(LOOKUP_RETRY_DAYS)))
+    return memo if _cached(key, now, max_age_days=days) is not None else None
+
+
+def lookup_retry_days(res: dict[str, Any], *, verifier_failed: bool = False) -> int:
+    """How long a lookup that found no usable address stands: LOOKUP_RETRY_DAYS when it could ask everything it meant to (a repeat would
+    pay again for the same answer), LOOKUP_RETRY_DAYS_UNANSWERED when a step could not be taken (_LOOKUP_UNANSWERED: a cap, the daily pace,
+    no credit or key, a provider error, out of time, an error) or the e-mail verifier could not answer a candidate: tried again tomorrow,
+    when the budget, the provider or the verifier may be back."""
+    reasons = [str(r) for r in res.get("reasons") or []]
+    if verifier_failed or any(_LOOKUP_UNANSWERED.match(r) for r in reasons):
+        return LOOKUP_RETRY_DAYS_UNANSWERED
+    return LOOKUP_RETRY_DAYS
+
+
+def _remember_lookup(c: dict[str, Any], res: dict[str, Any], now: datetime, *, verifier_failed: bool) -> None:
+    """Record this lookup in the ledger (state/, mode 600, like the provider answers cached there): a SAFE address it found, with where it
+    was found, stands LOOKUP_RETRY_DAYS (a later run uses it again, verified again, instead of paying for the same lookup); "none" stands
+    lookup_retry_days. Never raises (an unwritable ledger only means the next run may look again)."""
+    found = _usable_address(str(res.get("email") or ""))
+    if found and res.get("verdict") == SAFE:
+        memo: dict[str, Any] = {"outcome": "found", "retry_days": LOOKUP_RETRY_DAYS, "email": found,
+                                "source": str(res.get("source") or ""), "evidence_url": str(res.get("evidence_url") or ""),
+                                "found_at": _aware(now).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    else:
+        memo = {"outcome": "none", "retry_days": lookup_retry_days(res, verifier_failed=verifier_failed)}
+    with contextlib.suppress(sqlite3.Error, OSError):
+        _store(_lookup_memo_key(c), memo, now)
+
+
+def _memo_answer(memo: dict[str, Any]) -> dict[str, Any] | None:
+    """A "found" memo as a lookup answer (find_agent_contact's keys), its address verified again (the verifier's own 30-day cache answers
+    for free); None when the memo holds no usable address."""
+    email = _usable_address(str(memo.get("email") or "")) if memo.get("outcome") == "found" else ""
+    if not email:
+        return None
+    return {"email": email, "verdict": verify_email(email), "source": str(memo.get("source") or "") or None,
+            "evidence_url": str(memo.get("evidence_url") or "") or None, "found_at": str(memo.get("found_at") or ""), "spent": {},
+            "checked": 1, "reasons": ["memo"]}
+
+
+def contact_lookup_cap() -> int:
+    """queue.contact_lookups_per_refill (engine.quant_pricing.pilot_knob: the file's value, else the shipped 12)."""
+    try:
+        from engine import quant_pricing as qp
+        n = qp.pilot_knob("queue.contact_lookups_per_refill")
+    except Exception:                                           # noqa: BLE001 - an older pricing module or a broken file: the shipped number
+        n = DEFAULT_CONTACT_LOOKUPS
+    v = _num(n)
+    return max(0, int(v)) if v is not None else DEFAULT_CONTACT_LOOKUPS
+
+
+def _personal_name(name: Any) -> bool:
+    """A full personal name (a first and a last name) that is no team, office or company name: the only name a lookup is made for
+    ("Quinn Sample, REALTOR" and "Quinn Sample - Example Realty" read as the person; "The Sample Team" never)."""
+    person = re.split(r"\s+[-|/–—]\s+|,", str(name or ""))[0]
+    if not person.strip() or _TEAM_NAME.search(person):
+        return False
+    first, last = _name_parts(person)
+    return bool(first and last)
+
+
+def lookup_exclusions(own: str, verdict: str | None, seen: dict[str, set[Any]]) -> list[str]:
+    """What a contact lookup may never return, nor spend a verifier credit on: the listing's own catch-all DOMAIN (catch-all is the
+    domain's property; on free webmail only the address itself), its own invalid or unverifiable address, and every bounced and stopped
+    address we know (a "@domain" stop entry as the bare domain)."""
+    out: list[str] = []
+    own = str(own or "").strip().lower()
+    if "@" in own:
+        dom = _clean_domain(own)
+        if verdict == CATCH_ALL and dom and dom not in _FREE_DOMAINS:
+            out.append(dom)
+        elif verdict in (CATCH_ALL, INVALID, FAIL_CLOSED):
+            out.append(own)
+    for entry in sorted(set(seen.get("bounced") or ()) | set(seen.get("dnc") or ())):
+        e = str(entry or "").strip().lower()
+        if e.startswith("@") and len(e) > 1:
+            out.append(e[1:])
+        elif "@" in e:
+            out.append(e)
+    return list(dict.fromkeys(x for x in out if x))
+
+
+def find_agent_contact(c: dict[str, Any], *, exclude: list[str], now: datetime) -> dict[str, Any]:
+    """engine.contact_enrichment.find_agent_email for this listing's agent (an e-mail only: a phone found on a page is not used here), or
+    the direct Hunter -> Serper path when that module can't load. Always the same keys: email, verdict, source, evidence_url, spent,
+    checked, reasons. Never raises (an error is a reason code)."""
+    office = c.get("office") if isinstance(c.get("office"), dict) else {}
+    name = str(c.get("agent_name") or "")
+    empty: dict[str, Any] = {"email": None, "verdict": None, "source": None, "evidence_url": None, "spent": {}, "checked": 0, "reasons": []}
+    ce = _ce()
+    try:
+        if ce is None:
+            got = _discover_email_direct(name, brokerage=office.get("name") or None, domain=_office_domain(c) or None)
+            return {**empty, **{k: got.get(k) for k in ("email", "verdict", "source", "checked")}, "reasons": ["direct_path"]}
+        res = ce.find_agent_email(name, brokerage=office.get("name") or None, office_domain=_office_domain(c) or None,
+                                  city=str(c.get("city") or "") or None, state=str(c.get("state") or "") or None,
+                                  phone=str(c.get("agent_phone") or "") or None, now=now, exclude=list(exclude), want_phone=False)
+    except Exception as exc:                                    # noqa: BLE001 - a lookup never stops the refill
+        return {**empty, "reasons": [f"error:{type(exc).__name__}"]}
+    return {**empty, **res} if isinstance(res, dict) else empty
 
 
 def _sms_row(c: dict[str, Any], reason: str, email: str | None) -> dict[str, Any] | None:
@@ -3095,6 +3766,26 @@ def _copy_preflight(markets: list[dict[str, Any]]) -> str | None:
     return None
 
 
+def excluded_area(c: dict[str, Any]) -> str | None:
+    """Why a candidate's place is left out of the pilot, as a short code, else None. "policy": engine.quant_pricing.pilot_market_for
+    puts it on a market's exclude_zips or exclude_cities (the Ohio point-of-sale-inspection suburbs; a postal city such as Garfield
+    Heights inside a ZIP the suburb shares with Cleveland). "oh_pos_suburb": the sniper's own list says so
+    (scripts/bom_price_drop_sniper.oh_pos_suburb_problem, the operator's list the policy copies), checked too so the suburbs stay out
+    even while the policy is off. Pure reads, no lookup and no spend: the refill asks this before anything else. An Ohio house that
+    neither check can read is left out (fail closed)."""
+    try:
+        from engine import quant_pricing as qp
+        where = qp.pilot_market_for(zip_code=c.get("zip"), city=c.get("city"), state=c.get("state"), market=c.get("market"))
+        if isinstance(where, dict) and where.get("excluded"):
+            return "policy"
+    except Exception:                                           # noqa: BLE001 - the sniper's list below still answers
+        pass
+    try:
+        return "oh_pos_suburb" if _sniper().oh_pos_suburb_problem({"state": c.get("state"), "city": c.get("city"), "zip": c.get("zip")}) else None
+    except Exception:                                           # noqa: BLE001 - cannot tell: an Ohio house stays out
+        return "check_failed" if str(c.get("state") or "").strip().upper() == "OH" else None
+
+
 def _market_gated(m: dict[str, Any]) -> bool:
     """Does the sender's state gate refuse this market's openers today (a blocked or uncleared state, a principal-deal counter at its
     limit, an unreadable rule file)? Such a market is skipped for the run: its listings are never pulled, let alone quarantined."""
@@ -3105,8 +3796,80 @@ def _market_gated(m: dict[str, Any]) -> bool:
         return True
 
 
+RENTCAST_THIN = 10                     # a market whose Realtor.com pull gave fewer candidates than this is topped up from RentCast
+
+
+def rank_candidates(cands: list[dict[str, Any]], *, density: dict[str, int] | None, now: datetime | None = None) -> list[dict[str, Any]]:
+    """The pulled candidates, likeliest close first: engine.close_probability.score on each candidate read as a refill item (the run's
+    buyer density, the raw policy), ties in the old order (_rank_key: a cut, then the longest on the market). A candidate the ranker
+    can't score sorts as 0 inside that order; a broken ranker leaves the old order."""
+    if not cands:
+        return []
+    pol = _raw_policy()
+    scores: list[int] = []
+    for c in cands:
+        res = close_score({**c, "source": SOURCE}, density=density, now=now, policy=pol)    # read as the refill item it would become
+        scores.append(int(res["score"]) if res else 0)
+    order = sorted(range(len(cands)), key=lambda i: (-scores[i], _rank_key(cands[i])))
+    return [cands[i] for i in order]
+
+
+def rentcast_topup(market: dict[str, Any], *, now: datetime, dry: bool, reason: str) -> list[dict[str, Any]]:
+    """engine.rentcast_supply.pull_market for one market: candidates in _candidate's shape, at most one pull a market a day under the
+    rentcast_listings_month budget (that module's own rules, claimed before the call; a dry run spends nothing). [] when the module isn't
+    installed, has no such function, or fails: RentCast is a top-up, never a dependency."""
+    try:
+        from engine import rentcast_supply as rs
+        fn = rs.pull_market
+    except (ImportError, AttributeError):
+        return []
+    try:
+        rows = fn(market, now=now, dry=dry, reason=reason)
+    except Exception:                                           # noqa: BLE001 - its contract is never to raise; if it does: no top-up
+        return []
+    zips, state = set(market.get("zips") or []), str(market.get("state") or "").upper()
+    return [r for r in rows if isinstance(r, dict) and r.get("street") and str(r.get("state") or "").upper() == state   # the market's own
+            and _zip5(r.get("zip")) in zips] if isinstance(rows, list) else []                                          # state and ZIPs only
+
+
+def refill_quotas(room: int, market_keys: list[str]) -> dict[str, int]:
+    """How many new items each market may take first in one refill: engine.quant_pricing.pilot_refill_quota (the tier 1 markets share
+    queue.tier1_share of the room, the tier 2 markets the rest), else (it raises, returns nothing, or no policy is active and it splits
+    evenly anyway) the even split ceil(room / n) the refill always used. A key it leaves out, or a value that is not a whole number,
+    gets the even share. The refill still stops at the room, and leftover room goes to candidates already pulled from every market."""
+    keys = list(dict.fromkeys(str(k) for k in market_keys if k))
+    even = max(1, math.ceil(max(0, int(room)) / max(1, len(keys))))
+    got: Any = None
+    try:
+        from engine import quant_pricing as qp
+        got = qp.pilot_refill_quota(int(room), keys)
+    except Exception:                                           # noqa: BLE001 - a broken policy reader: the even split
+        got = None
+    if not isinstance(got, dict) or not got:
+        return {k: even for k in keys}
+    out: dict[str, int] = {}
+    for k in keys:
+        v = got.get(k)
+        out[k] = int(v) if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else even
+    return out
+
+
+def eligible_depth(ctx: Any, now: datetime, target: int) -> int:
+    """Queued deals the sender could still write (no refusal, or only the time of day / a DNS retry: gated_refusal + eligible_refusal), not
+    past the sender's attempt limit, counted up to `target` (past it nothing is sourced anyway)."""
+    na = _na()
+    attempts = (ctx.st.get("attempts") or {})
+    eligible = 0
+    for it in na.load_queue():
+        if eligible >= target:
+            break
+        if (attempts.get(it.get("id") or it.get("street_key")) or 0) < na.MAX_ATTEMPTS and eligible_refusal(gated_refusal(it, ctx, now)):
+            eligible += 1
+    return eligible
+
+
 def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bool = False, dry: bool = False,
-           budget_seconds: float | None = None) -> dict[str, Any]:
+           budget_seconds: float | None = None, ctx: Any = None) -> dict[str, Any]:
     """Top the deal queue up to `target_depth` eligible items (counted up to that depth), at most `max_new` new ones per run (never
     above MAX_NEW_CAP). `live` reads every mailbox's Gmail Sent and checks DNS (Sent unreadable = nothing appended). Before any listing
     is pulled: the underwriter must be installed and our own Touch-1 copy must pass the sender's copy rules (else nothing is sourced,
@@ -3123,7 +3886,18 @@ def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bo
     sold_neighbor_pulls (of those, a neighbouring ZIP's), sold_cache_hits (ZIPs served from the ledger's cache), sold_failed (pulls that
     returned nothing), sold_incomplete (pulls cut short), sold_skipped (pulls not made: the deadline, the caps, a provider stop, robots),
     sold_fail_kinds / sold_skip_kinds (exception names / skip reasons, only when there were any), provider (refused | robots |
-    rate_limited | failing | paused, when the provider was stopped), ...}. A broken sold pull never looks like a thin market."""
+    rate_limited | failing | paused, when the provider was stopped), excluded_area (an Ohio point-of-sale suburb, dropped before any
+    lookup), contact_lookups / contact_found (agent-contact lookups started / SAFE addresses they found), contact_spent_<provider> (paid
+    calls those lookups claimed), contact_paced_<provider> (calls the refill's daily share refused: refill_pacing), contact_lookup_reused
+    (a SAFE address an earlier lookup found, used again: lookup_memo), contact_lookup_skipped_dry / _cap / _time / _verifier / _recent (a
+    lookup not started: a dry run, the per-run cap, under 120 s left, the e-mail verifier failed earlier in this run, looked up inside its
+    retry window), verifier_unavailable (the verifier could not answer for the listing's own address, or for the address its last lookup
+    found: held for a later run, nothing written), sms_upgraded (an agent's pending texts marked upgraded when a found address moved them to
+    e-mail), rentcast_candidates (RentCast top-up candidates added to a thin or paused market), ...}. A broken sold pull never looks like a
+    thin market. Markets are worked tier 1 first with refill_quotas; candidates inside a market likeliest close first (rank_candidates).
+    An agent whose phone asked us to stop (do_not_contact_phones) is "stopped" before any lookup, e-mail or text; nobody is texted while
+    the same agent is being e-mailed (a found address already queued or sent, or one this run appended: "duplicates").
+    `ctx`: a sender Context already built for this run (the watch child reuses the one its depth count read Gmail Sent for)."""
     na = _na()
     now = _aware(now)
     started = time.monotonic()
@@ -3132,22 +3906,18 @@ def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bo
                               "appended": 0, "sms_only": 0, "quarantined": 0, "eligible_after": 0, "budget": {},
                               "duplicates": 0, "stopped": 0, "no_contact": 0, "unverified": 0, "sms_refused": 0, "held_back": 0, "errors": 0,
                               "retail": 0, "arv_comps": 0, "sold_pulls": 0, "sold_neighbor_pulls": 0, "sold_cache_hits": 0, "sold_failed": 0,
-                              "sold_incomplete": 0, "sold_skipped": 0, "dry": dry}
-    try:
-        ctx = _context(live)
-    except SentUnreadable:
-        counts["error"] = "sent_unreadable"
-        counts["budget"] = budget_status(now)
-        return counts
+                              "sold_incomplete": 0, "sold_skipped": 0, "excluded_area": 0, "contact_lookups": 0, "contact_found": 0,
+                              "verifier_unavailable": 0, "dry": dry}
+    if ctx is None:
+        try:
+            ctx = _context(live)
+        except SentUnreadable:
+            counts["error"] = "sent_unreadable"
+            counts["budget"] = budget_status(now)
+            return counts
     lists = _hold_lists()
-    attempts = (ctx.st.get("attempts") or {})
     target, cap_new = max(0, int(target_depth)), max(0, min(int(max_new), MAX_NEW_CAP))
-    eligible = 0
-    for it in na.load_queue():                                  # counted only up to the target: past it nothing is sourced anyway
-        if eligible >= target:
-            break
-        if (attempts.get(it.get("id") or it.get("street_key")) or 0) < na.MAX_ATTEMPTS and eligible_refusal(gated_refusal(it, ctx, now)):
-            eligible += 1
+    eligible = eligible_depth(ctx, now, target)
     counts["eligible_before"] = counts["eligible_after"] = eligible
     room = max(0, min(cap_new, target - eligible))
     if room <= 0:
@@ -3166,17 +3936,24 @@ def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bo
     seen = _seen_sets(ctx)
     markets = [m for m in pol["markets"].values() if not _market_gated(m)]
     counts["markets_gated"] = len(pol["markets"]) - len(markets)
-    quota = max(1, math.ceil(room / max(1, len(markets))))
+    markets.sort(key=lambda m: int(m.get("tier") or 2))         # tier 1 first; a stable sort keeps the file's order within a tier
+    quotas = refill_quotas(room, [m["key"] for m in markets])
     pending: dict[str, list[dict[str, Any]]] = {}
     new_count = 0
     sold = SoldComps(now, dry=dry, deadline=deadline, markets=pol["markets"])
     today = now.astimezone(ET).date()
+    lookup_cap = contact_lookup_cap()
+    lookups = {"made": 0}
+    flags = {"verifier_down": False}                            # the e-mail verifier could not answer this run: no more lookups
+    density = buyer_density(refresh=True)                       # once per run: every item and the pre-scoring use the same table
 
     def out_of_time() -> bool:
         return deadline is not None and time.monotonic() > deadline
 
     def process(c: dict[str, Any]) -> str:
         nonlocal new_count
+        if excluded_area(c):                                    # an Ohio point-of-sale suburb: nothing looked up, spent or written
+            return "excluded_area"
         st_key = na.normalize_street(c.get("street"))
         if not st_key or st_key in seen["streets"]:
             return "duplicates"
@@ -3189,6 +3966,9 @@ def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bo
             why = _contact_ok(to0, seen)
             if why:
                 return why
+        p10 = na.gv.norm_phone(c.get("agent_phone")) or ""
+        if p10 and p10 in seen["phones_stop"]:
+            return "stopped"                                    # the agent asked us to stop (a texted STOP): no lookup, no e-mail, no text
         if subject_reads_retail(c.get("description")):
             return "retail"                                     # a finished house is no wholesale deal: no enrichment, no comps, no lookup
         pdata: dict[str, Any] | None = None
@@ -3217,19 +3997,87 @@ def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bo
         email, verdict = to0, None
         if email:
             verdict = verify_email(email)
-        elif not dry and c.get("agent_name"):
-            found = discover_email(str(c["agent_name"]), brokerage=(c.get("office") or {}).get("name") or None, domain=_office_domain(c) or None)
-            email = _usable_address(str(found.get("email") or ""))
-            verdict = found.get("verdict") if email else None
-            if email:
-                why = _contact_ok(email, seen)
-                if why:
-                    return why
+            if verdict == FAIL_CLOSED:
+                # The verifier could not answer at all (every provider out of credit, unfunded or unreachable): the listing's own address
+                # may well be safe, and no address a lookup found could be verified either. Nothing is spent or written (no lookup, no text,
+                # no quarantine): a later run verifies it again. Every later lookup of this run is skipped too.
+                flags["verifier_down"] = True
+                seen["streets"].add(st_key)
+                return "verifier_unavailable"
+        found_meta: dict[str, Any] = {}
+        res: dict[str, Any] | None = None
+        reused = False
+        if verdict in LOOKUP_VERDICTS and p10 and p10 in seen["emailed_phones"]:
+            seen["streets"].add(st_key)                         # this agent is being e-mailed already at an address a lookup found: another
+            return "duplicates"                                 # cold e-mail would be a second one (no lookup bought, never a text on top)
+        if verdict in LOOKUP_VERDICTS and _personal_name(c.get("agent_name")):
+            # The catch-all lever: an address of the SAME agent off the brokerage's catch-all domain (webmail, their own site), found by
+            # engine.contact_enrichment. Only a SAFE_TO_EMAIL answer is ever used; anything else routes exactly as before (the listing's
+            # own address: texts when there is a phone, quarantine when it is invalid, else skipped). A listing looked up inside its retry
+            # window is never looked up again (lookup_memo): a SAFE address that lookup found is used again (verified again, free from the
+            # verifier's cache), and a lookup that found none routes the listing as before.
+            memo = lookup_memo(c, now)
+            reuse = _memo_answer(memo) if memo is not None else None
+            if reuse is not None:
+                counts["contact_lookup_reused"] = counts.get("contact_lookup_reused", 0) + 1
+                if reuse["verdict"] == FAIL_CLOSED:
+                    flags["verifier_down"] = True               # the address the last lookup found can't be checked now: kept for a later
+                    seen["streets"].add(st_key)                 # run, never turned into a text on a non-answer
+                    return "verifier_unavailable"
+                res, reused = reuse, True
+            elif dry:
+                counts["contact_lookup_skipped_dry"] = counts.get("contact_lookup_skipped_dry", 0) + 1
+            elif lookups["made"] >= lookup_cap or (deadline is not None and deadline - time.monotonic() < CONTACT_LOOKUP_MIN_SECONDS):
+                # Deferred, never texted: a street in the text queue is never looked up again (_seen_sets), so routing it now would cost the
+                # agent their e-mail lookup for good. A later run (the hourly watch, the next off-hours refill) looks it up; the listing
+                # becomes a text only once a real lookup found no SAFE address (lookup_memo), or when there is no person to look up.
+                key = "contact_lookup_skipped_cap" if lookups["made"] >= lookup_cap else "contact_lookup_skipped_time"
+                counts[key] = counts.get(key, 0) + 1
+                seen["streets"].add(st_key)
+                return "held_back"
+            elif flags["verifier_down"] or verifier_down():     # nothing found now could be verified SAFE: no money spent, kept for later
+                counts["contact_lookup_skipped_verifier"] = counts.get("contact_lookup_skipped_verifier", 0) + 1
+                flags["verifier_down"] = True
+                seen["streets"].add(st_key)
+                return "verifier_unavailable"
+            elif memo is not None:                              # looked up in its retry window, nothing found: a repeat would pay for nothing
+                counts["contact_lookup_skipped_recent"] = counts.get("contact_lookup_skipped_recent", 0) + 1
+            else:
+                lookups["made"] += 1
+                counts["contact_lookups"] += 1
+                fails_before = verifier_fail_count()
+                with refill_pacing() as paced:                  # each search provider held to the refill's daily share
+                    res = find_agent_contact(c, exclude=lookup_exclusions(to0, verdict, seen), now=now)
+                verifier_failed = verifier_fail_count() > fails_before
+                if verifier_failed:
+                    flags["verifier_down"] = True               # a candidate could not be verified: the rest of this run looks up nothing
+                _remember_lookup(c, res, now, verifier_failed=verifier_failed)
+                for provider, n in sorted(paced.items()):
+                    if re.fullmatch(r"[a-z0-9_]{1,30}", str(provider)) and n > 0:
+                        counts[f"contact_paced_{provider}"] = counts.get(f"contact_paced_{provider}", 0) + int(n)
+                for provider, n in sorted((res.get("spent") or {}).items()):
+                    if re.fullmatch(r"[a-z0-9_]{1,30}", str(provider)) and isinstance(n, (int, float)) and not isinstance(n, bool) and n > 0:
+                        counts[f"contact_spent_{provider}"] = counts.get(f"contact_spent_{provider}", 0) + int(n)
+        ans: dict[str, Any] = res or {}
+        found = _usable_address(str(ans.get("email") or ""))
+        if found:
+            why = _contact_ok(found, seen)
+            if why == "stopped":
+                return why                                      # another spelling of an address that asked us to stop: no e-mail, no text
+            if found in seen["mailed"]:
+                seen["streets"].add(st_key)                     # this agent is being e-mailed already (another listing, a send on record):
+                return "duplicates"                             # never a second cold e-mail, never a text on top of the e-mail
+            if why is None and ans.get("verdict") == SAFE:
+                email, verdict = found, SAFE
+                found_meta = {"email_source": str(ans.get("source") or ""), "email_evidence_url": str(ans.get("evidence_url") or ""),
+                              "email_found_at": str(ans.get("found_at") or "") or now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+                if not reused:
+                    counts["contact_found"] += 1                # found by this run's lookup (a reused one is contact_lookup_reused)
         phone = c.get("agent_phone") or ""
-        if phone and na.gv.norm_phone(phone) in seen["phones_stop"]:
-            phone = ""
         route = route_contact(email or None, verdict, phone or None)
         seen["streets"].add(st_key)
+        if route == "sms" and p10 and p10 in seen["emailed_phones"]:
+            return "duplicates"                                 # this run moved this agent to e-mail (a found address): no text on top
         if route == "skip":
             return "unverified" if email else "no_contact"
         if route == "quarantine":
@@ -3250,13 +4098,16 @@ def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bo
             else:
                 counts["sms_only"] += 1
             return "routed"
-        cand = {**c, "agent_email": email, "email_verdict": verdict}
+        cand = {**c, "agent_email": email, "email_verdict": verdict, **found_meta}
+        lookup_failed = False
         if _thin(cand.get("raw")):
-            audit = listing_audit(c["street"], c["city"], c["state"], c["zip"])
-            if audit:
+            look = listing_lookup(c["street"], c["city"], c["state"], c["zip"])   # an error or no record: it goes on without the audit
+            audit = look.get("audit") if isinstance(look, dict) and look.get("status") == "ok" else None
+            lookup_failed = not isinstance(look, dict) or look.get("status") == "error"
+            if isinstance(audit, dict):
                 cand.update(office=audit["office"], broker=audit["broker"], raw=audit["raw"])
         try:
-            item = build_deal_item(cand, source=SOURCE, id_prefix=ID_PREFIX, now=now, public_data=pdata, underwriting=uw)
+            item = build_deal_item(cand, source=SOURCE, id_prefix=ID_PREFIX, now=now, public_data=pdata, underwriting=uw, buyer_density=density)
         except Exception:                                       # noqa: BLE001 - copy or shape trouble: never queued
             return "errors"
         shaped, skipped = _shape(item, False, lists)
@@ -3265,6 +4116,9 @@ def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bo
             if why_ref and why_ref[0] == "permanent" and site_unverified(str(why_ref[1])):
                 seen["emails"].add(email)                       # not again THIS run (each try can wait out the site's time box) ...
                 return "held_back"                              # ... but nothing is written: the next run asks the site again
+            if why_ref and why_ref[0] == "permanent" and lookup_failed and _MISSING_EVIDENCE.search(str(why_ref[1])):
+                seen["emails"].add(email)                       # the listing record could not be read (a paused or failing provider): the
+                return "held_back"                              # gate's "no evidence" is ours, not the listing's; the next run asks again
             if why_ref and why_ref[0] == "permanent":
                 row = {"to": email, "street": c["street"], "city": c["city"], "state": c["state"], "zip": c["zip"],
                        "reason": f"refusal: {str(why_ref[1])[:160]}", "scope": refusal_scope(str(why_ref[1])), "source": SOURCE,
@@ -3277,15 +4131,27 @@ def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bo
                 return "routed"
             return "held_back"
         seen["emails"].add(email)
+        seen["mailed"].add(email)
+        if found_meta and p10:
+            seen["emailed_phones"].add(p10)                     # moved to e-mail by a found address: no later listing of this run texts them
         if dry:
             counts["appended"] += 1
             new_count += 1
             return "routed"
-        res = append_items([item], queue="deals", hold=False)
-        counts["appended"] += res["added"]
-        new_count += res["added"]
-        if not res["added"]:
+        added = append_items([item], queue="deals", hold=False)["added"]
+        counts["appended"] += added
+        new_count += added
+        if not added:
             return "duplicates"
+        if found_meta:
+            # Nobody gets both a text and an e-mail: this agent's pending hand-sent texts (by phone, or by the listing's own catch-all
+            # address) and the texts about this house at its place are marked upgraded.
+            try:
+                counts["sms_upgraded"] = counts.get("sms_upgraded", 0) + sms_queue_mark_upgraded(
+                    phone=p10 or None, email=to0 or None, street=c.get("street"), zip_code=c.get("zip"), city=c.get("city"),
+                    state=c.get("state"), reason="upgraded_to_email", now=now)
+            except Exception:                                   # noqa: BLE001 - the e-mail is queued already; the text is left to the operator
+                counts["sms_upgrade_errors"] = counts.get("sms_upgrade_errors", 0) + 1
         return "routed"
 
     def take(c: dict[str, Any]) -> None:
@@ -3297,13 +4163,30 @@ def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bo
             counts[code] += 1
 
     for m in markets:
-        if new_count >= room or out_of_time() or provider_blocked():
+        if new_count >= room or out_of_time():                  # a paused Realtor.com no longer ends the loop: RentCast may still top up
             break
-        try:
-            cands = pull_listings(m["key"], limit=max(20, 4 * quota), deadline=deadline, advance_cursor=not dry)
-        except Exception:                                       # noqa: BLE001 - one market failing never stops the others
-            counts["errors"] += 1
-            continue
+        quota = quotas.get(m["key"], 1)
+        cands: list[dict[str, Any]] = []
+        if not provider_blocked():
+            try:
+                cands = pull_listings(m["key"], limit=max(20, 4 * quota), deadline=deadline, advance_cursor=not dry)
+            except Exception:                                   # noqa: BLE001 - one market failing never stops the others
+                counts["errors"] += 1
+                cands = []
+        if not out_of_time() and (len(cands) < RENTCAST_THIN or provider_blocked()):   # never a paid pull the run has no time to work
+            extra = rentcast_topup(m, now=now, dry=dry, reason="paused" if provider_blocked() else "thin")
+            have = {_addr_key(c.get("street"), c.get("zip")) for c in cands}
+            for c in extra:
+                if screen_candidate(c, pol, now=now):           # the listing screen's exclusions hold for this supply too
+                    counts["rentcast_screened_out"] = counts.get("rentcast_screened_out", 0) + 1
+                    continue
+                c = {**c, "units": candidate_units(c)}          # a multi-family with no stated count is 2 units (never priced as a house)
+                k = _addr_key(c.get("street"), c.get("zip"))
+                if k and k not in have:
+                    have.add(k)
+                    cands.append(c)
+                    counts["rentcast_candidates"] = counts.get("rentcast_candidates", 0) + 1
+        cands = rank_candidates(cands, density=density, now=now)   # the likeliest closes take the quota and the contact lookups first
         counts["sourced"] += len(cands)
         sold.note_points(cands)                                 # where this run's listings sit: how a neighbouring ZIP is known to be near
         taken = 0
@@ -3343,7 +4226,7 @@ def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bo
 # =============================================================================================================================
 # the runner hook
 # =============================================================================================================================
-def _flat(counts: dict[str, Any], pacing: dict[str, Any] | None) -> str:
+def _flat(counts: dict[str, Any], pacing: dict[str, Any] | None, *, prefix: str = "queue_refill") -> str:
     parts = [f"{k}={v}" for k, v in counts.items() if isinstance(v, (int, float, str)) and not isinstance(v, bool)]
     b = counts.get("budget") or {}
     for p in ("hunter", "serper"):
@@ -3352,21 +4235,335 @@ def _flat(counts: dict[str, Any], pacing: dict[str, Any] | None) -> str:
     if pacing:
         parts += [f"holds_added={len(pacing.get('holds_added') or [])}", f"holds_removed={len(pacing.get('holds_removed') or [])}",
                   f"reserve={'written' if pacing.get('reserve') else 'kept'}"]
-    return "queue_refill " + " ".join(parts)
+    return f"{prefix} " + " ".join(parts)
 
 
-def run_queue_refill_hook(now: datetime) -> None:
-    """RUNNER_HOOKS["queue_refill"] (the sender starts it off-hours every 240 minutes, in its own process): its own non-blocking lock
-    (state/.queue_refill.lock: a second copy just says so and returns), the pacing plan first, then a live refill inside 25 minutes,
-    then ONE line of counts. Never a contact, an address or a message in the output."""
-    from core.config import load_dotenv
-    load_dotenv()
+@contextlib.contextmanager
+def _refill_lock() -> Iterator[bool]:
+    """state/.queue_refill.lock, non-blocking: True = this process runs the refill, False = another one (the off-hours hook or the
+    business-hours watch) holds it. Two refills never run at once."""
     state_dir().mkdir(parents=True, exist_ok=True)
     fh = open(state_dir() / ".queue_refill.lock", "a+")
     try:
         try:
             fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            with contextlib.suppress(Exception):
+                fcntl.flock(fh, fcntl.LOCK_UN)
+    finally:
+        fh.close()
+
+
+def rerank(now: datetime) -> dict[str, Any]:
+    """engine.close_probability.rerank_queue(now), live, over this process's repeat company buyers too (the density build_deal_item scored
+    with) -> {"reranked": changed items} or {"rerank_error": <exception name>}."""
+    try:
+        from engine import close_probability as cp
+        res = cp.rerank_queue(now, extra_buyers=_repeat_buyer_rows())
+        return {"reranked": int(_num((res or {}).get("changed")) or 0)}
+    except Exception as exc:                                    # noqa: BLE001 - the ranking is an improvement, never a stop
+        return {"rerank_error": type(exc).__name__}
+
+
+# =============================================================================================================================
+# the SMS copy-paste queue (texts the operator sends by hand; nothing here sends a text)
+# =============================================================================================================================
+SMS_DIGEST_DAYS = 14                   # a text is offered in the digest for 14 days after it was queued ...
+SMS_DIGEST_SHOWN = 3                   # ... and in at most 3 digests
+SMS_DIGEST_ROWS = 25                   # texts per digest, oldest first
+SMS_DIGEST_GAP_HOURS = 20              # once a day: the next digest at least 20 hours after the last one (run state "sms_digest_at")
+_ENTITY_WORDS = re.compile(r"(?i)\b(?:llc|l\.l\.c|inc|incorporated|corp|corporation|co|company|lp|llp|ltd|group|holdings?)\b\.?")
+
+
+def _row_kind(r: dict[str, Any]) -> str:
+    """"listing" or "buyer" (a row from before "kind" was written: a listing when it names a street)."""
+    kind = str(r.get("kind") or "").strip().lower()
+    return kind or ("listing" if str(r.get("street") or "").strip() else "buyer")
+
+
+def _sms_pending(r: dict[str, Any]) -> bool:
+    """Still to be texted: not marked upgraded (the contact has a verified e-mail) and not marked stopped (the phone or the address went
+    on the stop list after the row was queued)."""
+    return str(r.get("status") or "").strip().lower() not in ("upgraded", "stopped")
+
+
+def _sms_row_stopped(r: dict[str, Any], emails: set[str], phones: set[str]) -> bool:
+    """Is this row's phone (ten digits) on the stopped phones, or its e-mail (or the e-mail's @domain) on the stop list? A STOP that came
+    in after the row was queued is read here; sms_queue_add only saw the list as it was when the row was added."""
+    na = _na()
+    p10 = str(r.get("phone10") or "") or na.gv.norm_phone(r.get("phone")) or ""
+    email = str(r.get("email") or "").strip().lower()
+    return bool(p10 and p10 in phones) or bool("@" in email and na.dnc_hit(email, emails))
+
+
+def _mark_sms_stopped(emails: set[str], phones: set[str], now: datetime) -> int:
+    """Mark every pending row whose phone or e-mail is on the stop list as status "stopped" (stopped_at), under the module's state lock.
+    Rows are never deleted: sms_queue_add still dedupes on them, so a stopped text never comes back. -> the number marked now."""
+    stamp = _aware(now).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    marked = 0
+    with _state_lock():
+        doc = _read_private_json(sms_queue_path(), {"rows": []}, set_aside=True)
+        for r in doc.get("rows") or []:
+            if isinstance(r, dict) and _sms_pending(r) and _sms_row_stopped(r, emails, phones):
+                r.update(status="stopped", stopped_at=stamp)
+                marked += 1
+        if marked:
+            _write_private_json(sms_queue_path(), doc)
+    return marked
+
+
+def _name_key(text: Any) -> str:
+    """A name or company without case, punctuation or the entity suffix ("Test Holdings, LLC" -> "testholdings")."""
+    return re.sub(r"[^a-z0-9]+", "", _ENTITY_WORDS.sub(" ", str(text or "").lower()))
+
+
+def sms_queue_rows(*, kind: str | None = None, pending_only: bool = True) -> list[dict[str, Any]]:
+    """Copies of the rows in state/sms_copy_paste_queue.json (read only): one `kind` ("listing" / "buyer") or all, and only the pending
+    ones (not marked upgraded: sms_queue_mark_upgraded, nor stopped: sms_digest) unless pending_only=False. A row whose phone or e-mail went
+    on the stop list after it was queued stays pending until the next digest marks it: a caller that offers texts to send re-reads the
+    stop list first, as sms_digest does (_stop_lists, _sms_row_stopped)."""
+    doc = _read_private_json(sms_queue_path(), {"rows": []})
+    want = str(kind).strip().lower() if kind is not None else None
+    out: list[dict[str, Any]] = []
+    for r in doc.get("rows") or []:
+        if not isinstance(r, dict) or (want is not None and _row_kind(r) != want) or (pending_only and not _sms_pending(r)):
+            continue
+        out.append(copy.deepcopy(r))
+    return out
+
+
+def _place(zip_code: Any, city: Any, state: Any) -> tuple[str, str, str]:
+    """(ZIP5, city, state) of an address, each "" when not stated."""
+    return _zip5(zip_code), " ".join(str(city or "").lower().split()), str(state or "").strip().upper()
+
+
+def same_place(a: tuple[str, str, str], b: tuple[str, str, str]) -> bool:
+    """May two (ZIP, city, state) places be the same? The ZIPs decide when both are stated; else states both state must agree, and cities
+    both state must agree. Nothing comparable = can't tell = True."""
+    (za, ca, sa), (zb, cb, sb) = a, b
+    if za and zb:
+        return za == zb
+    if sa and sb and sa != sb:
+        return False
+    return not (ca and cb and ca != cb)
+
+
+def sms_queue_mark_upgraded(*, phone: Any = None, email: Any = None, street: Any = None, name: Any = None, reason: str = "upgraded_to_email",
+                            now: datetime | None = None, dry: bool = False, zip_code: Any = None, city: Any = None, state: Any = None) -> int:
+    """Mark EVERY pending row whose phone (ten digits), e-mail, normalized street or (buyer rows only) normalized name / company matches ANY
+    of the keys given as upgraded (status "upgraded", upgraded_at, upgrade_reason): the contact now has a verified e-mail, so the hand-sent
+    text is no longer needed. At least one usable key is required (else 0). Rows are never deleted: sms_queue_add still dedupes on them,
+    so an upgraded text never comes back. Under the module's state lock; dry counts without writing. -> the number of rows marked now.
+
+    A street names a house only together with its place: with `zip_code` / `city` / `state` given, a row matches by street only at the
+    same place (same_place: "1234 Sample St" in Columbus is never the Cleveland one). With no place given and a phone, e-mail or name as
+    well, the street reaches only the rows at the place of that contact's own rows on the same street (the same house); a street given
+    alone matches it wherever it is, as before."""
+    na = _na()
+    p10 = na.gv.norm_phone(phone) if phone else ""
+    em = str(email or "").strip().lower()
+    em = em if "@" in em else ""
+    st_key = na.normalize_street(street) if street else ""
+    nm = _name_key(name) if name else ""
+    nm = nm if len(nm) >= 3 else ""
+    if not (p10 or em or st_key or nm):
+        return 0
+    stamp = _aware(now).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    loc = _place(zip_code, city, state)
+    others = bool(p10 or em or nm)
+
+    def key_hit(r: dict[str, Any]) -> bool:
+        if p10 and (str(r.get("phone10") or "") or na.gv.norm_phone(r.get("phone")) or "") == p10:
+            return True
+        if em and str(r.get("email") or "").strip().lower() == em:
+            return True
+        return bool(nm) and _row_kind(r) == "buyer" and nm in {_name_key(r.get(k)) for k in ("name", "company", "contact_name")}
+
+    def on_street(r: dict[str, Any]) -> bool:
+        return bool(st_key) and na.normalize_street(r.get("street")) == st_key
+
+    def row_place(r: dict[str, Any]) -> tuple[str, str, str]:
+        return _place(r.get("zip"), r.get("city"), r.get("state"))
+
+    def hitter(rows: list[Any]) -> Callable[[dict[str, Any]], bool]:
+        anchors = [row_place(r) for r in rows if isinstance(r, dict) and on_street(r) and key_hit(r)] if (others and not any(loc)) else []
+
+        def hit(r: dict[str, Any]) -> bool:
+            if key_hit(r):
+                return True
+            if not on_street(r):
+                return False
+            if any(loc):
+                return same_place(loc, row_place(r))
+            if others:
+                return any(same_place(a, row_place(r)) for a in anchors)
+            return True
+        return hit
+
+    if dry:
+        rows = sms_queue_rows(pending_only=False)
+        hit = hitter(rows)
+        return sum(1 for r in rows if _sms_pending(r) and hit(r))
+    marked = 0
+    with _state_lock():
+        doc = _read_private_json(sms_queue_path(), {"rows": []}, set_aside=True)
+        hit = hitter(doc.get("rows") or [])
+        for r in doc.get("rows") or []:
+            if isinstance(r, dict) and _sms_pending(r) and hit(r):
+                r.update(status="upgraded", upgraded_at=stamp, upgrade_reason=re.sub(r"[^a-z0-9_:-]+", "_", str(reason or "").lower())[:60]
+                         or "upgraded_to_email")
+                marked += 1
+        if marked:
+            _write_private_json(sms_queue_path(), doc)
+    return marked
+
+
+def _digest_key(r: dict[str, Any]) -> tuple[str, str, str]:
+    na = _na()
+    return (str(r.get("phone10") or na.gv.norm_phone(r.get("phone")) or ""), na.normalize_street(r.get("street")), _name_key(r.get("name")))
+
+
+def _digest_line(n: int, r: dict[str, Any]) -> str:
+    """"3. Quinn | (513) 555-0101 | 123 Example St, Cincinnati | <the text>": one line per text (the text's own line breaks folded)."""
+    first = greeting_name(r.get("agent_name") or r.get("contact_name") or r.get("name"))
+    place = ", ".join(x for x in (str(r.get("street") or "").strip(), str(r.get("city") or r.get("market") or "").strip()) if x) or "-"
+    text = " ".join(str(r.get("text") or "").split())
+    return f"{n}. {first if first != 'there' else '-'} | {str(r.get('phone') or '').strip() or '-'} | {place} | {text}"
+
+
+def sms_digest(now: datetime, *, dry: bool = False) -> dict[str, Any]:
+    """The "[SMS-QUEUE]" e-mail to the operator's OWN inbox (national_autopilot.mail_self: internal, never counted against any cap): the
+    pending texts queued in the last SMS_DIGEST_DAYS days that were shown in fewer than SMS_DIGEST_SHOWN digests, at most SMS_DIGEST_ROWS,
+    oldest first, one line each (first name, phone, place, the text). Each row's "digests" is counted up under the state lock after the
+    mail went. Nothing is ever texted from here. dry: counts only (no mail, no write). -> counts only (never a phone, name or street).
+    The stop list (the sender's do_not_contact / do_not_contact_phones and the hand-kept DNC file) is read again first: a row whose phone
+    or e-mail went on it after the row was queued is never listed again and is marked "stopped" (sms_digest_stopped, only when there are
+    any). A stop list that can't be read lists nothing ("stop_list_unreadable"): no text is ever offered without that check."""
+    now = _aware(now)
+    try:
+        emails, phones = _stop_lists()
+    except Exception:                                           # noqa: BLE001 - fail closed: never tell the operator to text unchecked
+        return {"sms_digest_rows": 0, "sms_digest_waiting": 0, "sms_digest": "stop_list_unreadable"}
+    cutoff = now.astimezone(timezone.utc) - timedelta(days=SMS_DIGEST_DAYS)
+    due: list[tuple[datetime, dict[str, Any]]] = []
+    stopped = 0
+    for r in sms_queue_rows(pending_only=True):
+        if _sms_row_stopped(r, emails, phones):
+            stopped += 1                                        # asked us to stop since it was queued: never offered again
+            continue
+        added = _parse_utc(r.get("added"))
+        if added is None or added < cutoff or int(_num(r.get("digests")) or 0) >= SMS_DIGEST_SHOWN or not str(r.get("text") or "").strip():
+            continue
+        due.append((added, r))
+    due.sort(key=lambda t: t[0])
+    picked = [r for _added, r in due[:SMS_DIGEST_ROWS]]
+    counts: dict[str, Any] = {"sms_digest_rows": len(picked), "sms_digest_waiting": len(due)}
+    if stopped:
+        counts["sms_digest_stopped"] = stopped
+        if not dry:
+            _mark_sms_stopped(emails, phones, now)              # before any mail: the mark holds even when the mail fails
+    if not picked:
+        counts["sms_digest"] = "nothing_due"
+        return counts
+    if dry:
+        counts["sms_digest"] = "dry"
+        return counts
+    local = now.astimezone(ET)
+    lines = [f"Texts to send by hand, {local:%a %b} {local.day} (oldest first). Send each one yourself from your own phone; nothing is ever",
+             "texted automatically. A text is listed in at most 3 digests and for 14 days after it was queued.", ""]
+    lines += [_digest_line(i, r) for i, r in enumerate(picked, 1)]
+    _na().mail_self(f"[SMS-QUEUE] {len(picked)} texts to send by hand", "\n".join(lines))
+    keys = {_digest_key(r) for r in picked}
+    stamp = now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with _state_lock():
+        doc = _read_private_json(sms_queue_path(), {"rows": []}, set_aside=True)
+        for r in doc.get("rows") or []:
+            if isinstance(r, dict) and _sms_pending(r) and _digest_key(r) in keys:
+                r["digests"] = int(_num(r.get("digests")) or 0) + 1
+                r["last_digest_at"] = stamp
+        _write_private_json(sms_queue_path(), doc)
+    counts["sms_digest"] = "mailed"
+    return counts
+
+
+def _daily_sms_digest(now: datetime) -> dict[str, Any]:
+    """sms_digest at most once a day (run state "sms_digest_at": at least SMS_DIGEST_GAP_HOURS since the last mailed one)."""
+    last = _parse_utc(_run_state().get("sms_digest_at"))
+    if last is not None and _aware(now).astimezone(timezone.utc) - last < timedelta(hours=SMS_DIGEST_GAP_HOURS):
+        return {}
+    try:
+        res = sms_digest(now)
+    except Exception as exc:                                    # noqa: BLE001 - a mail failure is tried again on the next run
+        return {"sms_digest_error": type(exc).__name__}
+    if res.get("sms_digest") == "mailed":
+        stamp = _aware(now).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with contextlib.suppress(OSError, TimeoutError):
+            _update_run_state(lambda doc: doc.update(sms_digest_at=stamp))
+    return {k: v for k, v in res.items() if k in ("sms_digest", "sms_digest_rows", "sms_digest_stopped")}
+
+
+# =============================================================================================================================
+# the weekly buyer enrichment (scripts/enrich_buyers.py), only after the operator's own first --apply run
+# =============================================================================================================================
+BUYER_ENRICH_DAYS = 7
+BUYER_ENRICH_LIMIT = 6
+
+
+def _enrich_ledger(eb: Any) -> dict[str, Any]:
+    try:
+        doc = json.loads(Path(eb.ledger_path()).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+def weekly_buyer_enrichment(now: datetime) -> dict[str, Any]:
+    """scripts/enrich_buyers.run_enrichment(registry, discover, partners, apply, limit 6, source "hook") at most once every 7 days (run
+    state "buyer_enrich_at"), and ONLY once the operator ran it by hand with --apply (its ledger's "manual_apply_at"): the paid lookups and
+    the partner appends start as the operator's own decision. -> counts only (buyers_filled, buyers_discovered, partners_appended) or
+    enrich_buyers_error=<exception name>; {} when not due."""
+    last = _parse_utc(_run_state().get("buyer_enrich_at"))
+    if last is not None and _aware(now).astimezone(timezone.utc) - last < timedelta(days=BUYER_ENRICH_DAYS):
+        return {}
+    try:
+        eb = _script("enrich_buyers")
+        if not _enrich_ledger(eb).get("manual_apply_at"):
+            return {"buyer_enrich": "waiting_for_manual_apply"}
+        stamp = _aware(now).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with contextlib.suppress(OSError, TimeoutError):        # claimed before the run: a crash never repeats it within the week
+            _update_run_state(lambda doc: doc.update(buyer_enrich_at=stamp))
+        kw: dict[str, Any] = {"registry": True, "discover": True, "partners": True, "apply": True, "limit": BUYER_ENRICH_LIMIT}
+        try:
+            opts = eb.Options(**kw, source="hook")
+        except TypeError:                                       # an Options without "source"
+            opts = eb.Options(**kw)
+        res = eb.run_enrichment(opts)
+    except Exception as exc:                                    # noqa: BLE001 - the exception's name only
+        return {"enrich_buyers_error": type(exc).__name__}
+    res = res if isinstance(res, dict) else {}
+    reg, disc, part = (res.get(k) if isinstance(res.get(k), dict) else {} for k in ("registry", "discover", "partners"))
+    return {"buyers_filled": int(_num(reg.get("filled_email")) or 0) + int(_num(reg.get("filled_phone")) or 0),
+            "buyers_discovered": int(_num(disc.get("new_rows")) or 0), "partners_appended": int(_num(part.get("appended")) or 0)}
+
+
+# =============================================================================================================================
+# the runner hooks
+# =============================================================================================================================
+def run_queue_refill_hook(now: datetime) -> None:
+    """RUNNER_HOOKS["queue_refill"] (the sender starts it off-hours every 240 minutes, in its own process, with no timeout): its own
+    non-blocking lock (state/.queue_refill.lock, shared with the business-hours watch: a second copy just says so and returns), the pacing
+    plan first, then a live refill inside REFILL_BUDGET_SECONDS, the ranker over the unsent queue, the daily "[SMS-QUEUE]" digest and (weekly,
+    after the operator's first manual --apply) the buyer enrichment, then ONE line of counts. Never a contact, an address or a message in
+    the output."""
+    from core.config import load_dotenv
+    load_dotenv()
+    with _refill_lock() as mine:
+        if not mine:
             print("queue_refill skipped=another_run_holds_the_lock", flush=True)
             return
         pacing: dict[str, Any] | None = None
@@ -3383,11 +4580,118 @@ def run_queue_refill_hook(now: datetime) -> None:
             counts = {"error": type(exc).__name__}
         if pacing_error:
             counts = {**counts, "pacing_error": pacing_error}
+        counts = {**counts, **rerank(now)}
+        for extra in (_daily_sms_digest, weekly_buyer_enrichment):
+            try:
+                counts = {**counts, **extra(now)}
+            except Exception as exc:                            # noqa: BLE001 - one extra failing never hides the refill's line
+                counts = {**counts, f"{extra.__name__.strip('_')}_error": type(exc).__name__}
         print(_flat(counts, pacing), flush=True)
-    finally:
-        with contextlib.suppress(Exception):
-            fcntl.flock(fh, fcntl.LOCK_UN)
-        fh.close()
 
 
-RUNNER_HOOKS = {"queue_refill": run_queue_refill_hook}
+WATCH_EVERY_MINUTES = 60               # the business-hours depth watch starts a child at most once an hour
+
+
+def _hooks_log() -> Path:
+    """The sender's logs/hooks.log (national_autopilot.LOGS_DIR: NATIONAL_AUTOPILOT_LOGS, else <repo>/logs), without importing the sender:
+    the brain_30m hook must return at once."""
+    mod = sys.modules.get("national_autopilot")
+    logs = getattr(mod, "LOGS_DIR", None)
+    if not isinstance(logs, Path):
+        logs = Path(os.environ.get("NATIONAL_AUTOPILOT_LOGS") or ROOT / "logs")
+    return logs / "hooks.log"
+
+
+def _claim_watch(now: datetime) -> bool:
+    """Take this hour's watch slot (run state "queue_watch_at") under a SHORT lock wait: a busy lock or a slot taken under an hour ago = no."""
+    stamp = _aware(now).astimezone(timezone.utc)
+    try:
+        with _state_lock(timeout=1.5):
+            doc = _read_private_json(run_state_path(), {}, set_aside=True)
+            last = _parse_utc(doc.get("queue_watch_at"))
+            if last is not None and stamp - last < timedelta(minutes=WATCH_EVERY_MINUTES):
+                return False
+            doc["queue_watch_at"] = stamp.strftime("%Y-%m-%dT%H:%M:%SZ")
+            _write_private_json(run_state_path(), doc)
+    except (OSError, TimeoutError):
+        return False
+    return True
+
+
+def run_queue_watch_hook(now: datetime) -> None:
+    """RUNNER_HOOKS["brain_30m"]: the sender runs every module's brain_30m hook in ONE process every 30 minutes in business hours, so this
+    returns within about 2 seconds. At most once an hour it starts a DETACHED child (`python -m engine.free_lead_sourcing --queue-watch`,
+    its own session, output appended to the sender's logs/hooks.log) that tops the queue up when the eligible depth is under the policy's
+    target; otherwise it just returns. Prints at most one short line (counts and codes only)."""
+    try:
+        last = _parse_utc(_run_state().get("queue_watch_at"))
+        if last is not None and _aware(now).astimezone(timezone.utc) - last < timedelta(minutes=WATCH_EVERY_MINUTES):
+            return
+        if not _claim_watch(now):
+            return
+        log_path = _hooks_log()
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(log_path, "a") as out:
+            subprocess.Popen([sys.executable, "-m", "engine.free_lead_sourcing", "--queue-watch"], cwd=str(ROOT), stdin=subprocess.DEVNULL,
+                             stdout=out, stderr=out, start_new_session=True)
+        print("queue_watch started=1", flush=True)
+    except Exception as exc:                                    # noqa: BLE001 - the watch never disturbs the other brain_30m hooks
+        print(f"queue_watch error={type(exc).__name__}", flush=True)
+
+
+def queue_watch(now: datetime, *, budget_seconds: float | None = None) -> dict[str, Any]:
+    """The watch child's work (`--queue-watch`): the refill lock (non-blocking: an off-hours refill or another watch running = skipped),
+    the eligible depth counted the way refill counts it (every mailbox's Gmail Sent, live DNS), a live refill only when that depth is under
+    queue.target_depth, then the ranker. -> counts only."""
+    with _refill_lock() as mine:
+        if not mine:
+            return {"skipped": "another_run_holds_the_lock"}
+        knobs = policy()["queue"]
+        target = int(knobs["target_depth"])
+        try:
+            ctx = _context(True)
+        except SentUnreadable:
+            return {"error": "sent_unreadable"}
+        eligible = eligible_depth(ctx, now, target)
+        counts: dict[str, Any] = {"eligible": eligible, "target": target}
+        if eligible >= target:
+            counts["refill"] = "skipped_deep_enough"
+        else:
+            counts.update(refill(now, target_depth=target, max_new=knobs["max_new"], live=True,
+                                 budget_seconds=REFILL_BUDGET_SECONDS if budget_seconds is None else budget_seconds, ctx=ctx))
+        counts.update(rerank(now))
+        return counts
+
+
+RUNNER_HOOKS = {"queue_refill": run_queue_refill_hook, "brain_30m": run_queue_watch_hook}
+
+
+def main(argv: list[str] | None = None) -> int:
+    """`python -m engine.free_lead_sourcing --queue-watch | --queue-refill | --sms-digest [--dry-run]`: one line of counts on stdout."""
+    import argparse
+    ap = argparse.ArgumentParser(prog="python -m engine.free_lead_sourcing", description="Queue refill, depth watch and the SMS digest.")
+    task = ap.add_mutually_exclusive_group(required=True)
+    task.add_argument("--queue-watch", action="store_true", help="top the queue up when it is under the policy's target (business hours)")
+    task.add_argument("--queue-refill", action="store_true", help="the off-hours hook: pacing, refill, ranker, SMS digest, weekly enrichment")
+    task.add_argument("--sms-digest", action="store_true", help="mail the [SMS-QUEUE] digest of texts to send by hand to the operator")
+    ap.add_argument("--dry-run", action="store_true", help="--sms-digest only: counts, no mail and no write")
+    args = ap.parse_args(argv)
+    from core.config import load_dotenv
+    load_dotenv()
+    now = datetime.now(ET)
+    if args.queue_refill:
+        run_queue_refill_hook(now)
+        return 0
+    try:
+        counts = queue_watch(now) if args.queue_watch else sms_digest(now, dry=args.dry_run)
+    except Exception as exc:                                    # noqa: BLE001 - the exception's name only
+        counts = {"error": type(exc).__name__}
+    print(_flat(counts, None, prefix="queue_watch" if args.queue_watch else "sms_digest"), flush=True)
+    return 1 if "error" in counts else 0
+
+
+if __name__ == "__main__":
+    # Run the CANONICAL module (engine.free_lead_sourcing), never this __main__ copy: engine.contact_enrichment imports
+    # engine.free_lead_sourcing, and two copies of this module would keep two sets of process state (stopped providers, the lock registry).
+    from engine import free_lead_sourcing as _canonical
+    sys.exit(_canonical.main())

@@ -43,10 +43,16 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("LEAD_SOURCING_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setenv("LEAD_SOURCING_DB", str(tmp_path / "state" / "ledger.db"))
     monkeypatch.setenv("EMAIL_VERIFY_CACHE", str(tmp_path / "verify.db"))
+    # 2026-12-03: the refill also reads the buyer registry, the repeat-buyer cache, the enrichment ledger and the sender's log folder
+    for name, sub in (("CEO_STATE_DIR", "ceo"), ("BUYER_SOURCING_STATE_DIR", "bs_state"), ("BUYER_SOURCING_DATA_DIR", "bs_data"),
+                      ("NATIONAL_AUTOPILOT_LOGS", "logs"), ("PUBLIC_DATA_STATE_DIR", "pd_state"), ("RESEARCH_USAGE_DB", "research_usage.db"),
+                      ("PUBLIC_DATA_CACHE_DB", "pd_state/cache.db")):
+        monkeypatch.setenv(name, str(tmp_path / sub))
     for key in list(os.environ):
         if key.startswith("POOL_SMTP_"):
             monkeypatch.delenv(key)
-    for key in ("HUNTER_API_KEY", "SERPER_API_KEY", "APIFY_API_TOKEN", "MEV_API_KEY", "EMAILABLE_API_KEY", "CAMPAIGNKIT_API_KEY"):
+    for key in ("HUNTER_API_KEY", "SERPER_API_KEY", "APIFY_API_TOKEN", "MEV_API_KEY", "EMAILABLE_API_KEY", "CAMPAIGNKIT_API_KEY",
+                "TAVILY_API_KEY", "JINA_API_KEY", "FIRECRAWL_API_KEY", "MILLIONVERIFIER_API_KEY", "RENTCAST_API_KEY"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("SMTP_USER", "operator@example.com")
     monkeypatch.setenv("SMTP_APP_PASSWORD", "abcdabcdabcdabcd")
@@ -69,9 +75,16 @@ def env(tmp_path, monkeypatch):
                                                  "mailing_address": POSTAL})
     from engine import free_lead_sourcing as fls
     fls.reset_run_state()
+    fls.reset_buyer_density()
     monkeypatch.setattr(fls, "policy", lambda: fls.normalize_policy({}))         # independent of config/pilot_policy.yaml
     monkeypatch.setattr(fls, "_http", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no HTTP in tests")))
     monkeypatch.setattr(fls, "_realtor_robots", lambda: (True, "allowed"))     # no robots.txt request from a test
+    # engine/rentcast_supply.py (another module) tops up thin markets: here a stand-in that records the asks and finds nothing
+    import engine
+    rentcast = SimpleNamespace(calls=[], last_report=lambda: {})
+    rentcast.pull_market = lambda market, **kw: rentcast.calls.append((market.get("key"), kw)) or []
+    monkeypatch.setitem(sys.modules, "engine.rentcast_supply", rentcast)
+    monkeypatch.setattr(engine, "rentcast_supply", rentcast, raising=False)
     unstubbed: list = []
     real_fetch_sold = fls._fetch_sold
 
@@ -81,6 +94,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(fls, "_fetch_sold", no_sold_pull)
     yield SimpleNamespace(fls=fls, na=na, tmp=tmp_path, drops=drops, state=tmp_path / "state", real_fetch_sold=real_fetch_sold)
     fls.reset_run_state()
+    fls.reset_buyer_density()
     assert not unstubbed, "a test reached the sold-comps provider without stubbing it"
 
 
@@ -258,6 +272,71 @@ def test_a_deal_item_follows_the_sender_schema_and_passes_refusal(env):
     assert na.refusal({**item, "held": False}, ctx, NOON) is None
 
 
+def test_a_deal_item_carries_the_rankers_inputs_and_its_close_score_as_its_boost(env):
+    """2026-12-03: boost = close_score = engine.close_probability.score(item) over the given buyer density and the raw pilot policy; the
+    item keeps what the ranker reads (days, the cut, units, living area, type, distress words, market and tier), so a later rerank of the
+    queued item scores it the same."""
+    na, fls = env.na, env.fls
+    from engine import close_probability as cp
+    from engine import quant_pricing as qp
+    c = {**_cand(dom=75, price_cut=True, original_list_price=125_000, description="Estate sale, sold as-is, needs TLC."), "email_verdict": fls.SAFE}
+    uw = {"viable": True, "buyer_max": 90_000, "reach": 0.82, "arv": 180_000, "rehab": 40_000}
+    item = fls.build_deal_item(c, source=fls.SOURCE, id_prefix="FLS", now=NOON, underwriting=uw, buyer_density={"45205": 24})
+    assert (item["dom"], item["price_cut"], item["original_list_price"], item["units"], item["sqft"]) == (75, True, 125_000, 1, 1200)
+    assert item["property_type"] == "single_family" and item["distress"] == ["as-is"] and (item["market_key"], item["market_tier"]) == ("cincinnati", 1)
+    want = cp.score(item, buyer_density={"45205": 24}, policy=qp.pilot_policy(), now=NOON)
+    assert item["close_score"] == item["boost"] == want["score"] and item["close_reasons"] == want["reasons"]
+    assert want["parts"]["buyers"] == 10 and want["parts"]["exit"] == 12 and want["parts"]["contact"] == 6
+    empty = fls.build_deal_item({**c, "street": "9 Other St", "agent_email": "other@example-realty.com"}, source=fls.SOURCE, id_prefix="FLS",
+                                now=NOON, underwriting=uw, buyer_density={})
+    fls.append_items([empty], queue="deals")
+    res = cp.rerank_queue(NOON, dry=True)                                       # the same empty registry and partner queue: nothing changes
+    assert (res["scored"], res["changed"], res["unchanged"]) == (1, 0, 1)
+    assert na.refusal({**item, "held": False}, na.Context.build(na.load_state(), na.SentIndex(), check_dns=False), NOON) is None
+
+
+def test_the_opener_boost_stays_when_the_ranker_fails_and_the_default_density_is_computed_once(env, monkeypatch):
+    fls = env.fls
+    from engine import buyer_sourcing as bs
+    from engine import close_probability as cp
+    asked = []
+    monkeypatch.setattr(bs, "discover_repeat_buyers", lambda *a, **kw: asked.append(kw) or [
+        {"entity": "Test Holdings LLC", "market": "cincinnati", "state": "OH", "zips": ["45205"], "purchases": 4}])
+    one = fls.build_deal_item({**_cand(), "email_verdict": fls.SAFE}, source=fls.SOURCE, id_prefix="FLS", now=NOON)
+    two = fls.build_deal_item({**_cand(street="9 Other St"), "email_verdict": fls.SAFE}, source=fls.SOURCE, id_prefix="FLS", now=NOON)
+    assert asked == [{"dry": True}] and one["close_score"] == two["close_score"]                  # once per process, cache only
+    assert any("1 verified cash buyer" in r for r in one["close_reasons"])
+    fls.reset_buyer_density()
+    fls.build_deal_item({**_cand(), "email_verdict": fls.SAFE}, source=fls.SOURCE, id_prefix="FLS", now=NOON)
+    assert len(asked) == 2
+    monkeypatch.setattr(cp, "score", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("ranker broken")))
+    c = _cand(price_cut=True, dom=95)
+    item = fls.build_deal_item({**c, "email_verdict": fls.SAFE}, source=fls.SOURCE, id_prefix="FLS", now=NOON, buyer_density={})
+    assert item["boost"] == fls.opener_boost(c) == 55 and "close_score" not in item and "close_reasons" not in item
+
+
+def test_the_refill_takes_the_likeliest_close_first_not_the_first_cut(env, monkeypatch):
+    """Inside a market the pulled candidates are pre-scored: with room for one, the estate listing 120 days on the market at an ideal ask is
+    taken before a fresh price cut near the top of the band (the old order: a cut first)."""
+    na, fls = env.na, env.fls
+    def raw(text):
+        return {"details": [{"category": "Interior", "text": ["Bedrooms: 3"]}], "tags": [], "flags": {}, "description": {"text": text}}
+    cut = _cand(street="10 Cut St", agent_email="cut@example-realty.com", price_cut=True, dom=50, ask=225_000, description="Price reduced.",
+                raw=raw("Price reduced."), distress=[], listing_id="LC")
+    estate = _cand(street="11 Estate St", agent_email="estate@example-realty.com", dom=120, ask=90_000, distress=["estate sale", "as-is"],
+                   description="Estate sale, sold as-is, cash only.", raw=raw("Estate sale, sold as-is, cash only."), listing_id="LE")
+    assert sorted([estate, cut], key=fls._rank_key)[0]["street"] == "10 Cut St"
+    _mock_sources(env, monkeypatch, [cut, estate])
+    monkeypatch.setattr(fls, "verify_email", lambda e: fls.SAFE)
+    ranked = fls.rank_candidates([cut, estate], density={})
+    assert [c["street"] for c in ranked] == ["11 Estate St", "10 Cut St"]
+    counts = fls.refill(NOON, max_new=1, live=False)
+    assert counts["appended"] == 1 and [i["street"] for i in na.load_queue()] == ["11 Estate St"]
+    from engine import close_probability as cp
+    monkeypatch.setattr(cp, "score", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("ranker broken")))
+    assert [c["street"] for c in fls.rank_candidates([estate, cut], density={})] == ["10 Cut St", "11 Estate St"]   # the old order
+
+
 def test_no_evidence_means_no_invented_verdict_and_the_gate_refuses(env):
     na, fls = env.na, env.fls
     na.GATE_REQUIRE_VERIFIED = True
@@ -374,7 +453,9 @@ def test_hunter_found_on_a_page_is_accepted_and_a_pattern_guess_never(env):
 
 
 def test_discover_rejects_inferred_and_uses_found(env, monkeypatch):
+    """The direct path (engine.contact_enrichment unavailable: discover_email delegates to it otherwise, tested below)."""
     fls = env.fls
+    monkeypatch.setattr(fls, "_ce", lambda: None)
     monkeypatch.setenv("HUNTER_API_KEY", "test-key")
     checked = []
     monkeypatch.setattr(fls, "verify_email", lambda e: checked.append(e) or fls.SAFE)
@@ -426,6 +507,7 @@ def test_serper_never_takes_a_colleagues_or_a_strangers_address_for_the_agents(e
     assert not any(fls.name_local_match(x, "Sam", "Tester") for x in ("sam", "tester", "pat.tester", "listings", "desk", "frontdesk", "team.sam.tester"))
     assert not fls.office_domain_match("kw.com", "") and not fls.office_domain_match("gmail.com", "gmail.com")
     monkeypatch.setenv("SERPER_API_KEY", "serper-key")
+    monkeypatch.setattr(fls, "_ce", lambda: None)                                    # the direct path (contact_enrichment unavailable)
     checked = []
     monkeypatch.setattr(fls, "verify_email", lambda e: checked.append(e) or fls.SAFE)
     _calls(env, monkeypatch, lambda m, url, kw: Resp(200, {"organic": [{"title": "Office", "snippet": "Contact pat.other@kw.com or front desk desk@kw.com"}]}))
@@ -436,6 +518,7 @@ def test_serper_never_takes_a_colleagues_or_a_strangers_address_for_the_agents(e
 
 def test_discover_falls_back_to_one_serper_search(env, monkeypatch):
     fls = env.fls
+    monkeypatch.setattr(fls, "_ce", lambda: None)                                    # the direct path (contact_enrichment unavailable)
     monkeypatch.setenv("SERPER_API_KEY", "serper-key")
     monkeypatch.setattr(fls, "verify_email", lambda e: fls.SAFE if e == "tagent@example-realty.com" else fls.CATCH_ALL)
     calls = _calls(env, monkeypatch, lambda m, url, kw: Resp(200, {"organic": [{"title": "Test Agent", "snippet": "tagent@example-realty.com"}]}))
@@ -449,6 +532,7 @@ def test_discover_falls_back_to_one_serper_search(env, monkeypatch):
 def test_budgets_stop_spending(env, monkeypatch):
     fls = env.fls
     assert fls.claim("serper", 2) and fls.claim("serper", 2) and not fls.claim("serper", 2) and fls.used("serper") == 2
+    monkeypatch.setattr(fls, "_ce", lambda: None)                                    # the direct path (contact_enrichment unavailable)
     monkeypatch.setenv("HUNTER_API_KEY", "test-key")
     monkeypatch.setenv("SERPER_API_KEY", "serper-key")
     monkeypatch.setattr(fls, "HUNTER_MONTHLY_CAP", 1)
@@ -464,11 +548,100 @@ def test_budgets_stop_spending(env, monkeypatch):
 
 def test_a_refusing_provider_is_not_asked_again_this_run(env, monkeypatch):
     fls = env.fls
+    monkeypatch.setattr(fls, "_ce", lambda: None)                                    # the direct path (contact_enrichment unavailable)
     monkeypatch.setenv("HUNTER_API_KEY", "test-key")
     calls = _calls(env, monkeypatch, lambda m, url, kw: Resp(429, {}))
     fls.discover_email("Test Agent", domain="example-realty.com")
     fls.discover_email("Other Agent", domain="example-realty.com")
     assert len(calls) == 1 and fls._STOPPED.get("hunter") == "http_429"
+
+
+def test_a_hunter_source_on_a_denied_site_proves_nothing_and_a_denied_search_result_is_never_read(env, monkeypatch):
+    """2026-12-03: Hunter's "found" needs at least one source page on a domain that is no people-search site, data broker, portal or
+    social network; a Serper result on such a site is skipped whole (its snippet too). Both hold on the direct path's own copy of the
+    deny list as well."""
+    fls = env.fls
+    base = {"email": "tagent@example-realty.com", "provenance": "found", "score": 90}
+    for ce_on in (True, False):
+        if not ce_on:
+            monkeypatch.setattr(fls, "_ce", lambda: None)
+        assert not fls.hunter_acceptable({**base, "sources": [{"domain": "zillow.com", "uri": "https://www.zillow.com/profile/x"}]})
+        assert not fls.hunter_acceptable({**base, "sources": [{"uri": "https://www.linkedin.com/in/x"}, {"domain": "truepeoplesearch.com"}]})
+        assert not fls.hunter_acceptable({**base, "sources": [{"uri": "u"}]})                            # no domain at all: nothing proven
+        assert fls.hunter_acceptable({**base, "sources": [{"domain": "zillow.com"}, {"uri": "https://example-realty.com/team"}]})
+        assert fls.hunter_acceptable({**base, "sources": [{"domain": "example-realty.com"}]})
+        data = {"organic": [{"link": "https://www.zillow.com/profile/test-agent", "title": "Test Agent", "snippet": "tagent@gmail.com"},
+                            {"link": "fastpeoplesearch.com/name/test-agent", "snippet": "test.agent@yahoo.com"},
+                            {"link": "https://example-realty.com/agents/test-agent", "snippet": "Reach test.agent@gmail.com"},
+                            {"title": "no link", "snippet": "t.agent@outlook.com"}]}
+        got = fls.extract_serper_emails(data, first="test", last="agent", domain="example-realty.com")
+        assert got == ["test.agent@gmail.com", "t.agent@outlook.com"], (ce_on, got)
+        assert fls.denied_host("www.Zillow.com") and fls.denied_host("agent@facebook.com") and not fls.denied_host("example-realty.com")
+
+
+def test_discover_email_delegates_to_contact_enrichment_and_keeps_its_five_keys(env, monkeypatch):
+    fls = env.fls
+    from engine import contact_enrichment as ce
+    asked = []
+    answer = {"email": "Test.Agent@Gmail.com", "verdict": fls.SAFE, "phone": "5135550101", "provenance": "found", "source": "serper",
+              "evidence_url": "https://example-realty.com/agents/test", "checked": 2, "spent": {"serper": 1}, "reasons": [],
+              "phone_source": None, "phone_evidence_url": None}
+    monkeypatch.setattr(ce, "find_agent_email", lambda name, **kw: asked.append((name, kw)) or dict(answer))
+    out = fls.discover_email("Test Agent", brokerage="Example Realty", domain="example-realty.com")
+    assert out == {"email": "test.agent@gmail.com", "verdict": fls.SAFE, "provenance": "found", "source": "serper", "checked": 2}
+    assert asked == [("Test Agent", {"brokerage": "Example Realty", "office_domain": "example-realty.com", "want_phone": False})]
+    monkeypatch.setattr(ce, "find_agent_email", lambda name, **kw: {"email": None, "verdict": None, "checked": 1, "reasons": ["no_candidates"]})
+    assert fls.discover_email("Test Agent") == {"email": None, "verdict": None, "provenance": None, "source": None, "checked": 1}
+    monkeypatch.setattr(ce, "find_agent_email", lambda name, **kw: (_ for _ in ()).throw(RuntimeError("never raises, but if it did")))
+    assert fls.discover_email("Test Agent")["email"] is None
+
+
+def test_the_delegated_discovery_never_uses_an_inferred_guess_or_a_denied_page(env, monkeypatch):
+    """End to end through engine.contact_enrichment with the module's request seam faked: Hunter's pattern guesses and an address seen
+    only on a portal are never verified or returned; one seen on the office's own page is."""
+    fls = env.fls
+    monkeypatch.setenv("HUNTER_API_KEY", "test-key")
+    checked: list[str] = []
+    monkeypatch.setattr(fls, "verify_email", lambda e: checked.append(e) or fls.SAFE)
+    finder: dict = {}
+
+    def handler(method, url, kw):
+        if url.endswith("/account"):
+            return Resp(200, {"data": {"requests": {"credits": {"remaining": 40}}}})
+        if url.endswith("email-finder"):
+            return Resp(200, finder)
+        return Resp(200, {"data": {"emails": []}})
+    calls = _calls(env, monkeypatch, handler)
+    finder.update({"data": {"email": "tagent@example-realty.com", "score": 95, "provenance": "inferred", "sources": []}})
+    assert fls.discover_email("Test Agent", brokerage="Example Realty", domain="example-realty.com")["email"] is None and checked == []
+    finder.update({"data": {"email": "tagent@example-homes.com", "score": 95, "provenance": "found",
+                            "sources": [{"domain": "zillow.com", "uri": "https://www.zillow.com/profile/tagent"}]}})
+    assert fls.discover_email("Test Agent", brokerage="Example Homes", domain="example-homes.com")["email"] is None and checked == []
+    finder.update({"data": {"email": "tagent@sample-homes.com", "score": 88, "provenance": "found",
+                            "sources": [{"domain": "sample-homes.com", "uri": "https://sample-homes.com/agents"}]}})
+    out = fls.discover_email("Test Agent", brokerage="Sample Homes", domain="sample-homes.com")
+    assert out == {"email": "tagent@sample-homes.com", "verdict": fls.SAFE, "provenance": "found", "source": "hunter", "checked": 1}
+    assert checked == ["tagent@sample-homes.com"] and all("@" not in kw["headers"]["User-Agent"] for _m, _u, kw in calls)
+
+
+def test_verify_email_asks_the_verifier_patiently_and_falls_back_for_an_older_one(env, monkeypatch):
+    """The refill never runs in the send path, so it asks engine.email_verifier to wait out a slow provider (patient=True). A verifier
+    without the keyword gets the plain call (once); any other TypeError inside the verifier is a failure (fail closed), never a retry."""
+    fls = env.fls
+    from engine import email_verifier as ev
+    seen: list = []
+    monkeypatch.setattr(ev, "verify", lambda email, cache_path=None, *, patient=False: seen.append(patient) or {"verdict": fls.SAFE})
+    assert fls.verify_email("quinn.sample@example-realty.com") == fls.SAFE and seen == [True]
+    plain: list = []
+    monkeypatch.setattr(ev, "verify", lambda email, cache_path=None: plain.append(email) or {"verdict": fls.CATCH_ALL})
+    assert fls.verify_email("quinn.sample@example-realty.com") == fls.CATCH_ALL and plain == ["quinn.sample@example-realty.com"]
+    broken: list = []
+
+    def inner_error(email, cache_path=None, *, patient=False):
+        broken.append(email)
+        raise TypeError("unsupported operand type(s)")
+    monkeypatch.setattr(ev, "verify", inner_error)
+    assert fls.verify_email("quinn.sample@example-realty.com") == fls.FAIL_CLOSED and len(broken) == 1
 
 
 def test_routing_safe_to_queue_catch_all_to_texts_invalid_to_quarantine(env):
@@ -650,6 +823,98 @@ def test_listing_audit_returns_the_sniper_shaped_evidence(env, monkeypatch):
     assert fls.listing_audit("999 Missing St", "Cincinnati", "OH", "45205") is None
 
 
+def test_listing_lookup_retries_once_without_the_city_and_reports_the_listings_own_place(env, monkeypatch):
+    """The 2026-12-03 "no_listing_record" bug: "street, city, ST zip" with a suburb's postal city answered with the whole city's rows. The
+    one retry asks "street zip"; the row is matched by street line AND ZIP, and "matched" carries the listing's own city."""
+    fls = env.fls
+    monkeypatch.setattr(fls, "_realtor_robots", lambda: (True, "allowed"))
+    asked: list[str] = []
+    suburb = hrow("123 Example Street", city="Sampleton")
+
+    def fetch(loc):
+        asked.append(loc)
+        return [hrow("9 Unrelated Ave"), hrow("123 Example St", zip_="45211")] if len(asked) == 1 else [hrow("1 Other St"), suburb]
+    monkeypatch.setattr(fls, "_fetch_address", fetch)
+    res = fls.listing_lookup("123 Example St", "Cincinnati", "OH", "45205")
+    assert asked == ["123 Example St, Cincinnati, OH 45205", "123 Example St 45205"]
+    assert res["status"] == "ok" and res["error"] is None and res["matched"] == {"city": "Sampleton", "state": "OH", "zip": "45205"}
+    assert res["audit"]["office"] == {"name": "Example Realty", "email": "office@example-realty.com"} and set(res["audit"]["raw"]) == {
+        "details", "tags", "flags", "description"}
+    asked.clear()
+    monkeypatch.setattr(fls, "_fetch_address", lambda loc: asked.append(loc) or [hrow("123 Example St")])
+    assert fls.listing_lookup("123 Example St", "Cincinnati", "OH", "45205")["status"] == "ok" and len(asked) == 1     # a hit: no retry
+
+
+def test_listing_lookup_matches_ordinals_and_never_another_unit_or_zip(env, monkeypatch):
+    fls = env.fls
+    monkeypatch.setattr(fls, "_realtor_robots", lambda: (True, "allowed"))
+    rows = [hrow("123 1st Street"), hrow("45 Example Ave Unit 3"), hrow("67 Sample Rd #2B", zip_="45211")]
+    monkeypatch.setattr(fls, "_fetch_address", lambda loc: [dict(r) for r in rows])
+    assert fls.listing_lookup("123 First St", "Cincinnati", "OH", "45205")["status"] == "ok"            # spelled vs numeric ordinal
+    assert fls.listing_lookup("45 Example Ave Apt 2", "Cincinnati", "OH", "45205")["status"] == "no_record"     # unit 2 is not unit 3
+    # 2026-12-04 review (changed on purpose): a unit only one side names may be another unit of the building, so it is no match (it was)
+    assert fls.listing_lookup("45 Example Ave", "Cincinnati", "OH", "45205")["status"] == "no_record"
+    assert fls.listing_lookup("67 Sample Rd # 2b", "Cincinnati", "OH", "45211")["status"] == "ok"
+    assert fls.listing_lookup("67 Sample Rd #2B", "Cincinnati", "OH", "45205")["status"] == "no_record"  # the same street in another ZIP
+    assert fls.same_listing_street("12 Lot Ave", "12 Lot Avenue") and not fls.same_listing_street("12 Oak St", "13 Oak St")
+    assert fls._unit_token("5 Oak St Apt B") == "b" and fls._unit_token("5 Lot Ave") == "" and fls._unit_token("5 Oak St, Unit 9") == ""
+
+
+def test_a_loose_street_match_needs_the_whole_number_the_directions_and_the_unit_and_an_exact_row_wins(env, monkeypatch):
+    """2026-12-04 review: public_data_enricher.same_street keeps only the leading digits, drops a "1/2", ignores the post-direction and
+    lets one side state a direction or a unit, and listing_lookup took the FIRST such row. The rear house's lookup then read the front
+    house's listing (its office, REO / short-sale flags, status): the wrong evidence for the gate. A loose match now needs the whole house
+    number, the same directions and the same unit, and in each answer an exact match beats a loose one whatever the provider's order."""
+    fls = env.fls
+    for ours, theirs in (("123 1/2 Oak St", "123 Oak St"), ("123A Oak St", "123B Oak St"), ("123A Oak St", "123 Oak St"),
+                         ("123 Oak St NW", "123 Oak St SW"), ("123 Oak St NW", "123 Oak St"), ("123-125 Oak St", "123 Oak St"),
+                         ("123 Oak St", "123 N Oak St"), ("123 N Oak St", "123 S Oak St"), ("123 Oak St", "123 Oak St Unit 2"),
+                         ("123 Oak St Apt 1", "123 Oak St")):
+        assert not fls.same_listing_street(ours, theirs) and not fls.same_listing_street(theirs, ours), (ours, theirs)
+    for ours, theirs, level in (("123 First St", "123 1st Street", fls.STREET_LOOSE), ("123 Oak", "123 Oak St", fls.STREET_LOOSE),
+                                ("123 North Oak Street NW", "123 N Oak St Northwest", fls.STREET_EXACT),
+                                ("123 1/2 Oak St", "123 1/2 OAK STREET", fls.STREET_EXACT), ("123A Oak St", "123a Oak St.", fls.STREET_EXACT),
+                                ("123 Oak St #2", "123 Oak St Unit 2", fls.STREET_LOOSE)):
+        assert fls.street_match_level(ours, theirs) == level, (ours, theirs)
+    assert (fls._house_number("123 1/2 Oak St"), fls._house_number("123A Oak"), fls._house_number("123 - 125 Oak"),
+            fls._house_number("1st Ave")) == ("123 1/2", "123a", "123-125", "")
+    monkeypatch.setattr(fls, "_realtor_robots", lambda: (True, "allowed"))
+    front, rear = hrow("123 Example St", office="Front Realty"), hrow("123 1/2 Example St", office="Rear Realty")
+    monkeypatch.setattr(fls, "_fetch_address", lambda loc: [dict(front), dict(rear)])
+    assert fls.listing_lookup("123 1/2 Example St", "Cincinnati", "OH", "45205")["audit"]["office"]["name"] == "Rear Realty"
+    monkeypatch.setattr(fls, "_fetch_address", lambda loc: [dict(front)])
+    assert fls.listing_lookup("123 1/2 Example St", "Cincinnati", "OH", "45205")["status"] == "no_record"        # never the front house
+    loose, exact = hrow("123 1st Street", office="Loose Realty"), hrow("123 First St", office="Exact Realty")
+    monkeypatch.setattr(fls, "_fetch_address", lambda loc: [dict(loose), dict(exact)])
+    assert fls.listing_lookup("123 First St", "Cincinnati", "OH", "45205")["audit"]["office"]["name"] == "Exact Realty"
+    monkeypatch.setattr(fls, "_fetch_address", lambda loc: [dict(loose)])
+    assert fls.listing_lookup("123 First St", "Cincinnati", "OH", "45205")["audit"]["office"]["name"] == "Loose Realty"   # loose still counts
+
+
+def test_listing_lookup_reports_a_provider_failure_as_a_retryable_error_never_no_record(env, monkeypatch):
+    fls = env.fls
+    from engine import homeharvest_provider as hh
+    monkeypatch.setattr(hh, "_block", {"until": 0.0, "reason": None})
+    asked: list[str] = []
+    monkeypatch.setattr(fls, "_realtor_robots", lambda: (False, "robots.txt does not allow the search path"))
+    monkeypatch.setattr(fls, "_fetch_address", lambda loc: asked.append(loc) or [])
+    assert fls.listing_lookup("123 Example St", "Cincinnati", "OH", "45205") == {"status": "error", "audit": None, "error": "robots",
+                                                                                 "matched": None} and asked == []
+    fls.reset_run_state()
+    monkeypatch.setattr(fls, "_realtor_robots", lambda: (True, "allowed"))
+    monkeypatch.setattr(fls, "_fetch_address", lambda loc: asked.append(loc) or (_ for _ in ()).throw(hh.ProviderError("NetworkError: down")))
+    res = fls.listing_lookup("123 Example St", "Cincinnati", "OH", "45205")
+    assert res == {"status": "error", "audit": None, "error": "NetworkError", "matched": None} and len(asked) == 1    # no retry after a failure
+    fls.reset_run_state()
+    assert fls.listing_audit("123 Example St", "Cincinnati", "OH", "45205") is None                  # the wrapper: no evidence, no exception
+    fls.reset_run_state()
+    monkeypatch.setattr(fls, "_fetch_address", lambda loc: asked.append(loc) or (_ for _ in ()).throw(hh.ProviderBlocked("403 refused")))
+    assert fls.listing_lookup("123 Example St", "Cincinnati", "OH", "45205")["error"] == "ProviderBlocked"
+    n = len(asked)
+    res = fls.listing_lookup("123 Example St", "Cincinnati", "OH", "45205")                          # paused after the refusal: nothing asked
+    assert res["status"] == "error" and res["error"] == "provider_paused" and len(asked) == n
+
+
 def test_recent_flips_build_the_agent_registry_and_queue_nothing(env, monkeypatch):
     fls, na = env.fls, env.na
     monkeypatch.setattr(fls, "_realtor_robots", lambda: (True, "allowed"))
@@ -685,7 +950,10 @@ def test_the_policy_normalizes_any_shape_and_falls_back(env):
     pol = fls.normalize_policy({"listing_price_band": {"min": 70_000, "max": 210_000}, "min_days_on_market": 30,
                                 "markets": [{"city": "Columbus", "state": "OH", "zips": ["43205"]}], "budgets": {"hunter": 100, "serper": 50}})
     assert (pol["price_min"], pol["price_max"], pol["min_dom"]) == (70_000, 210_000, 30)
-    assert pol["markets"] == {"columbus": {"key": "columbus", "label": "Columbus", "state": "OH", "county": "Franklin", "county_fips": "39049", "zips": ["43205"]}}
+    # 2026-12-03: every market also carries its tier (1 for the three original markets when the file names none) and its exclude lists
+    assert pol["markets"] == {"columbus": {"key": "columbus", "label": "Columbus", "state": "OH", "county": "Franklin", "county_fips": "39049", "zips": ["43205"],
+                                           "tier": 1, "exclude_zips": [], "exclude_cities": []}}
+    assert {k: m["tier"] for k, m in base["markets"].items()} == {"cincinnati": 1, "columbus": 1, "indianapolis": 1}
     assert pol["budgets"]["hunter"] == 45 and pol["budgets"]["serper"] == 50
     assert fls.normalize_policy({"price_band": [500, 400]})["price_min"] == 60_000
 
@@ -715,6 +983,62 @@ def test_the_policy_reads_the_pilot_policy_yaml_shape(env):
     assert (bad["units_min"], bad["units_max"]) == (1, 4) and bad["queue"] == {"target_depth": 40, "max_new": 15}
     assert bad["budgets"]["hunter"] == 45 and bad["budgets"]["apify_usd"] == 4.50                 # never above the module's hard caps
     assert fls.normalize_policy({})["pacing"] == fls.FALLBACK_PACING
+
+
+def test_markets_keep_their_tier_and_the_point_of_sale_exclusions_in_file_order(env):
+    """A market the file gives no tier: 1 for the three original markets, else 2; a tier that is not 1 or 2 (or a bool / a string) is read
+    the same way. exclude_zips keeps 5-digit ZIPs only, exclude_cities the city names (one string counts as a list of one)."""
+    fls = env.fls
+    pol = fls.normalize_policy({"markets": {
+        "cleveland": {"tier": 2, "state": "OH", "county": "Cuyahoga", "fips": "39035", "zips": ["44102", "44105"],
+                      "exclude_zips": ["44112", "bad", 44120], "exclude_cities": ["Shaker  Heights", "", 7, "Euclid"]},
+        "columbus": {"state": "OH", "zips": ["43205"]},
+        "akron": {"tier": "1", "state": "OH", "zips": ["44301"], "exclude_cities": "Fairlawn"},
+        "cincinnati": {"tier": True, "state": "OH", "zips": ["45205"]},
+        "fort_wayne": {"tier": 3, "state": "IN", "zips": ["46802"]}}})
+    assert list(pol["markets"]) == ["cleveland", "columbus", "akron", "cincinnati", "fort_wayne"]
+    assert {k: m["tier"] for k, m in pol["markets"].items()} == {"cleveland": 2, "columbus": 1, "akron": 2, "cincinnati": 1, "fort_wayne": 2}
+    cle = pol["markets"]["cleveland"]
+    assert cle["exclude_zips"] == ["44112", "44120"] and cle["exclude_cities"] == ["Shaker Heights", "Euclid"] and cle["label"] == "Cleveland"
+    assert pol["markets"]["akron"]["exclude_cities"] == ["Fairlawn"] and pol["markets"]["fort_wayne"]["label"] == "Fort Wayne"
+    assert pol["markets"]["columbus"]["exclude_zips"] == [] and pol["markets"]["columbus"]["exclude_cities"] == []
+
+
+def test_refill_quotas_follow_the_tiers_and_fall_back_to_the_even_split(env, monkeypatch):
+    from engine import quant_pricing as qp
+    fls = env.fls
+    raw = {"queue": {"tier1_share": 0.6}, "markets": {"cincinnati": {"tier": 1}, "columbus": {"tier": 1}, "indianapolis": {"tier": 1},
+                                                      "cleveland": {"tier": 2}, "akron": {"tier": 2}}}
+    monkeypatch.setattr(qp, "pilot_policy", lambda: raw)
+    keys = ["cincinnati", "columbus", "indianapolis", "cleveland", "akron"]
+    assert fls.refill_quotas(40, keys) == {"cincinnati": 8, "columbus": 8, "indianapolis": 8, "cleveland": 8, "akron": 8}
+    assert fls.refill_quotas(10, keys) == {"cincinnati": 2, "columbus": 2, "indianapolis": 2, "cleveland": 2, "akron": 2}
+    assert fls.refill_quotas(15, keys) == {"cincinnati": 3, "columbus": 3, "indianapolis": 3, "cleveland": 3, "akron": 3}
+    assert fls.refill_quotas(20, keys[:3] + ["cleveland"]) == {"cincinnati": 4, "columbus": 4, "indianapolis": 4, "cleveland": 8}
+    monkeypatch.setattr(qp, "pilot_refill_quota", lambda room, keys, **kw: (_ for _ in ()).throw(RuntimeError("broken")))
+    assert fls.refill_quotas(10, keys[:3]) == {"cincinnati": 4, "columbus": 4, "indianapolis": 4}         # the even split, rounded up
+    monkeypatch.setattr(qp, "pilot_refill_quota", lambda room, keys, **kw: {})
+    assert fls.refill_quotas(7, ["cincinnati", "cleveland"]) == {"cincinnati": 4, "cleveland": 4}
+    monkeypatch.setattr(qp, "pilot_refill_quota", lambda room, keys, **kw: {"cincinnati": 5, "cleveland": "x"})
+    assert fls.refill_quotas(7, ["cincinnati", "cleveland"]) == {"cincinnati": 5, "cleveland": 4}
+
+
+def test_the_refill_works_tier_one_markets_first_whatever_the_files_order(env, monkeypatch):
+    from engine import quant_pricing as qp
+    fls = env.fls
+    raw = {"queue": {"tier1_share": 0.6}, "markets": {
+        "akron": {"tier": 2, "state": "OH", "county": "Summit", "fips": "39153", "zips": ["44301"]},
+        "columbus": {"tier": 1, "state": "OH", "county": "Franklin", "fips": "39049", "zips": ["43205"]},
+        "cleveland": {"tier": 2, "state": "OH", "county": "Cuyahoga", "fips": "39035", "zips": ["44102"]},
+        "cincinnati": {"tier": 1, "state": "OH", "county": "Hamilton", "fips": "39061", "zips": ["45205"]}}}
+    monkeypatch.setattr(qp, "pilot_policy", lambda: raw)
+    monkeypatch.setattr(fls, "policy", lambda: fls.normalize_policy(raw))
+    monkeypatch.setattr(fls, "_underwriter_ready", lambda: True)
+    pulled: list[tuple[str, int]] = []
+    monkeypatch.setattr(fls, "pull_listings", lambda key, **kw: pulled.append((key, kw["limit"])) or [])
+    counts = fls.refill(NOON, target_depth=150, max_new=40, live=False, dry=True)
+    assert [k for k, _limit in pulled] == ["columbus", "cincinnati", "akron", "cleveland"] and counts["markets_gated"] == 0
+    assert dict(pulled) == {"columbus": 48, "cincinnati": 48, "akron": 32, "cleveland": 32}          # 4 x each market's own quota (12 / 8)
 
 
 def test_the_fallbacks_are_the_sprint_policy_numbers():
@@ -1714,7 +2038,12 @@ def _mock_sources(env, monkeypatch, cands):
     verdicts = {"agent@example-realty.com": fls.SAFE, "two@example-homes.com": fls.CATCH_ALL, "three@example-group.com": fls.INVALID}
     monkeypatch.setattr(fls, "verify_email", lambda e: verdicts.get(e, fls.FAIL_CLOSED))
     monkeypatch.setattr(fls, "listing_audit", lambda *a: (_ for _ in ()).throw(AssertionError("the listing already carries its evidence")))
+    monkeypatch.setattr(fls, "listing_lookup", lambda *a: (_ for _ in ()).throw(AssertionError("the listing already carries its evidence")))
     monkeypatch.setattr(fls, "discover_email", lambda *a, **k: (_ for _ in ()).throw(AssertionError("every candidate has a listing e-mail")))
+    # the contact lookup a catch-all / invalid listing address starts (2026-12-03): recorded, and it finds nothing unless a test says so
+    env.lookups = []
+    monkeypatch.setattr(fls, "find_agent_contact", lambda c, **kw: env.lookups.append((c["street"], kw)) or {
+        "email": None, "verdict": None, "source": None, "evidence_url": None, "spent": {}, "checked": 0, "reasons": []})
     return seen_uw
 
 
@@ -1755,6 +2084,359 @@ def test_a_refill_appends_unheld_routes_texts_and_quarantine_and_never_twice(env
     assert [(r["to"], r["reason"]) for r in quarantine] == [("three@example-group.com", "invalid_email")]
     again = fls.refill(NOON, live=False)
     assert again["eligible_before"] == 1 and again["appended"] == 0 and again["duplicates"] == 3
+
+
+def _found(email, verdict=None, **over):
+    """A contact_enrichment answer (find_agent_contact's shape)."""
+    from engine import free_lead_sourcing as fls
+    res = {"email": email, "verdict": verdict or fls.SAFE, "source": "serper", "evidence_url": "https://example-homes.com/agents/test-agent",
+           "spent": {"serper": 1, "hunter": 1}, "checked": 1, "reasons": []}
+    res.update(over)
+    return res
+
+
+def test_a_catch_all_listing_address_gets_one_lookup_and_only_a_safe_answer_is_queued(env, monkeypatch):
+    """The catch-all lever (2026-12-03): the listing's own address verifies catch-all, so the same agent's address is looked up OFF that
+    domain (never the domain itself, never a bounced or stopped address); the SAFE webmail answer is queued with where it was found."""
+    na, fls = env.na, env.fls
+    na.GATE_REQUIRE_VERIFIED = True
+    st = na.load_state()
+    st["do_not_contact"] = ["stopped@example-realty.com", "@example-stopco.com"]
+    st["bounced"] = {"dead@example-realty.com": "2026-12-01"}
+    na.atomic_write_json(na.STATE_PATH, st)
+    _mock_sources(env, monkeypatch, CANDS[1:2])                                 # 456 Sample Ave: two@example-homes.com verifies catch-all
+    dry = fls.refill(NOON, live=False, dry=True)
+    assert env.lookups == [] and dry["contact_lookup_skipped_dry"] == 1 and dry["contact_lookups"] == 0 and dry["sms_only"] == 1
+    monkeypatch.setattr(fls, "find_agent_contact", lambda c, **kw: env.lookups.append((c["street"], kw)) or _found("Test.Agent@gmail.com"))
+    counts = fls.refill(NOON, live=False)
+    assert (counts["contact_lookups"], counts["contact_found"], counts["contact_spent_serper"], counts["contact_spent_hunter"]) == (1, 1, 1, 1)
+    assert (counts["appended"], counts["sms_only"], counts["quarantined"]) == (1, 0, 0), counts
+    [(street, kw)] = env.lookups
+    assert street == "456 Sample Ave" and kw["now"] == NOON
+    assert {"example-homes.com", "stopped@example-realty.com", "example-stopco.com", "dead@example-realty.com"} <= set(kw["exclude"])
+    assert "two@example-homes.com" not in kw["exclude"]                         # the domain covers it: catch-all is the domain's
+    [item] = na.load_queue()
+    assert item["to"] == "test.agent@gmail.com" and item["email_verdict"] == fls.SAFE and item["held"] is False
+    assert (item["email_source"], item["email_evidence_url"], item["email_found_at"]) == (
+        "serper", "https://example-homes.com/agents/test-agent", "2026-12-02T17:00:00Z")
+    assert not fls.sms_queue_path().exists() and "@" not in fls._flat(counts, None)
+
+
+def test_a_lookup_answer_that_is_not_safe_never_replaces_the_listings_own_routing(env, monkeypatch):
+    """Catch-all, unverifiable, invalid or role answers are never used: the listing routes exactly as before (its own invalid address is
+    quarantined, a catch-all one goes to texts). An invalid own address is excluded by itself (its domain may still hold the agent)."""
+    na, fls = env.na, env.fls
+    na.GATE_REQUIRE_VERIFIED = True
+    _mock_sources(env, monkeypatch, CANDS[1:])
+    answers = {"456 Sample Ave": _found("test.agent@example-homes.com", fls.CATCH_ALL), "789 Test Rd": _found("info@example-group.com")}
+    monkeypatch.setattr(fls, "find_agent_contact", lambda c, **kw: env.lookups.append((c["street"], kw)) or answers[c["street"]])
+    counts = fls.refill(NOON, live=False)
+    assert (counts["contact_lookups"], counts["contact_found"], counts["appended"], counts["sms_only"], counts["quarantined"]) == (2, 0, 0, 1, 1)
+    ex = dict((s, kw["exclude"]) for s, kw in env.lookups)
+    assert "example-homes.com" in ex["456 Sample Ave"] and "three@example-group.com" in ex["789 Test Rd"] and "example-group.com" not in ex["789 Test Rd"]
+    [row] = json.loads(fls.quarantine_path().read_text())["rows"]
+    assert row["to"] == "three@example-group.com" and row["reason"] == "invalid_email"
+    [sms] = json.loads(fls.sms_queue_path().read_text())["rows"]
+    assert sms["street"] == "456 Sample Ave" and sms["reason"] == "catch_all" and sms["email"] == "two@example-homes.com"
+
+
+def test_a_found_address_already_queued_routes_as_before_and_a_stopped_spelling_stops_the_listing(env, monkeypatch):
+    na, fls = env.na, env.fls
+    na.GATE_REQUIRE_VERIFIED = True
+    st = na.load_state()
+    st["do_not_contact"] = ["t.e.s.t.agent@gmail.com"]                         # Gmail ignores dots: the same person as testagent@gmail.com
+    na.atomic_write_json(na.STATE_PATH, st)
+    _mock_sources(env, monkeypatch, CANDS[1:2])
+    monkeypatch.setattr(fls, "find_agent_contact", lambda c, **kw: env.lookups.append(c["street"]) or _found("testagent@gmail.com"))
+    counts = fls.refill(NOON, live=False, dry=False)
+    assert (counts["stopped"], counts["sms_only"], counts["appended"], counts["contact_found"]) == (1, 0, 0, 0) and not fls.sms_queue_path().exists()
+    queued = fls.build_deal_item({**_cand(street="9 Other St", agent_email="sam.tester@gmail.com"), "email_verdict": fls.SAFE}, source="t",
+                                 id_prefix="FLS", now=NOON)
+    fls.append_items([queued], queue="deals")
+    # 2026-12-04 review (changed on purpose): the found address is already queued for another house, so this agent is being e-mailed; the
+    # listing is a duplicate and gets NO hand-sent text on top of the e-mail (it used to fall back to its catch-all route: a text). Another
+    # listing of the same agent is used: 456 Sample Ave's lookup stands for 14 days (lookup_memo), so it is not looked up again.
+    _mock_sources(env, monkeypatch, [_cand(street="457 Sample Ave", agent_email="two@example-homes.com", agent_phone="(513) 555-0102",
+                                           listing_id="L2b")])
+    monkeypatch.setattr(fls, "find_agent_contact", lambda c, **kw: env.lookups.append(c["street"]) or _found("sam.tester@gmail.com"))
+    counts = fls.refill(NOON, live=False)
+    assert (counts["contact_found"], counts["sms_only"], counts["appended"], counts["duplicates"]) == (0, 0, 0, 1)
+    assert env.lookups == ["457 Sample Ave"] and not fls.sms_queue_path().exists()
+
+
+def test_lookups_stop_at_the_per_refill_cap_the_deadline_and_never_run_for_a_team_name(env, monkeypatch):
+    na, fls = env.na, env.fls
+    cands = [_cand(street=f"{n} Sample Ave", agent_email=f"agent{n}@example-homes.com", agent_phone=f"(513) 555-01{n:02d}", listing_id=f"L{n}")
+             for n in (11, 12, 13)]
+    cands.append(_cand(street="14 Sample Ave", agent_email="team@example-homes.com", agent_name="The Sample Team", listing_id="L14",
+                       agent_phone="(513) 555-0114"))
+    cands.append(_cand(street="15 Sample Ave", agent_email="solo@example-homes.com", agent_name="Quinn", listing_id="L15",
+                       agent_phone="(513) 555-0115"))
+    _mock_sources(env, monkeypatch, cands)
+    monkeypatch.setattr(fls, "verify_email", lambda e: fls.CATCH_ALL)
+    monkeypatch.setattr(fls, "contact_lookup_cap", lambda: 2)
+    counts = fls.refill(NOON, live=False)
+    assert counts["contact_lookups"] == 2 and counts["contact_lookup_skipped_cap"] == 1 and len(env.lookups) == 2
+    assert {s for s, _kw in env.lookups} <= {"11 Sample Ave", "12 Sample Ave", "13 Sample Ave"}            # never the team, never "Quinn"
+    # 2026-12-04: the listing past the cap is DEFERRED (held_back), never texted: a street in the text queue is never looked up again.
+    # The two looked up (no SAFE answer) and the team / first-name-only agents (nobody to look up) are texted as before.
+    assert counts["sms_only"] == 4 and counts["held_back"] == 1
+    texted = {r["street"] for r in json.loads(fls.sms_queue_path().read_text())["rows"]}
+    deferred = ({"11 Sample Ave", "12 Sample Ave", "13 Sample Ave"} - {s for s, _kw in env.lookups}).pop()
+    assert deferred not in texted and {"14 Sample Ave", "15 Sample Ave"} <= texted
+    env.lookups.clear()
+    monkeypatch.setattr(fls, "contact_lookup_cap", lambda: 12)
+    counts = fls.refill(NOON, live=False)                                                    # the next run looks the deferred one up
+    assert [s for s, _kw in env.lookups] == [deferred] and counts["contact_lookups"] == 1 and counts["sms_only"] == 1
+    env.lookups.clear()
+    fls.sms_queue_path().unlink()
+    counts = fls.refill(NOON, live=False, budget_seconds=90)                                 # under 120 s left: no lookup, none of the three texted
+    assert env.lookups == [] and counts["contact_lookups"] == 0 and counts.get("contact_lookup_skipped_time") == 3
+    assert counts["held_back"] == 3 and counts["sms_only"] == 2                              # only the team and the first-name-only agent
+    assert fls._personal_name("Quinn Sample, REALTOR") and fls._personal_name("Quinn Sample - Example Realty")
+    assert not fls._personal_name("The Sample Team") and not fls._personal_name("Quinn") and not fls._personal_name("Sample Realty Group")
+
+
+def test_the_lookup_cap_is_the_policys_queue_knob(env, monkeypatch):
+    from engine import quant_pricing as qp
+    fls = env.fls
+    monkeypatch.setattr(qp, "pilot_knob", lambda key, policy=None: {"queue.contact_lookups_per_refill": 7.0}[key])
+    assert fls.contact_lookup_cap() == 7
+    monkeypatch.setattr(qp, "pilot_knob", lambda key, policy=None: (_ for _ in ()).throw(KeyError(key)))
+    assert fls.contact_lookup_cap() == fls.DEFAULT_CONTACT_LOOKUPS == 12
+
+
+def test_an_agent_whose_phone_asked_us_to_stop_is_never_looked_up_e_mailed_or_texted(env, monkeypatch):
+    """2026-12-04 review: a listing whose agent texted STOP (do_not_contact_phones) only had its phone blanked: the contact lookup still ran
+    and its SAFE answer was cold-mailed at a newly found address. A stopped phone now stops the listing before any lookup, e-mail or text,
+    whatever its own address verifies as (export_sms_pack.listing_check's SKIP_STOP: the importer's and enrich_buyers' rule)."""
+    na, fls = env.na, env.fls
+    na.GATE_REQUIRE_VERIFIED = True
+    na.suppress_global(na.load_state(), phones=["513.555.0101", "(513) 555-0102"], reason="stop_text", now=NOON)
+    _mock_sources(env, monkeypatch, CANDS)      # 123 Example St: SAFE, 555-0101; 456 Sample Ave: catch-all, 555-0102; 789 Test Rd: 555-0103
+    monkeypatch.setattr(fls, "find_agent_contact", lambda c, **kw: env.lookups.append(c["street"]) or _found("test.agent@gmail.com"))
+    counts = fls.refill(NOON, live=False)
+    assert (counts["stopped"], counts["appended"], counts["sms_only"], counts["contact_lookups"]) == (2, 1, 0, 1), counts
+    assert env.lookups == ["789 Test Rd"] and not fls.sms_queue_path().exists()                  # only the agent who never asked to stop
+    assert [(i["street"], i["to"]) for i in na.load_queue()] == [("789 Test Rd", "test.agent@gmail.com")]
+
+
+def test_an_address_the_verifier_cannot_answer_for_is_held_and_no_more_lookups_are_bought_that_run(env, monkeypatch):
+    """2026-12-04 review: UNVERIFIED_FAIL_CLOSED means no verifier provider answered (out of credit, unfunded, unreachable). A listing whose
+    own address got it bought a lookup whose finds could not be verified either, then went to texts for good. Now that listing is held for
+    a later run (no lookup, text or quarantine, nothing written), and once the verifier failed in a run (on a listing's address or on what
+    a lookup found) no further lookup of that run is bought; the lookup that met the failure is tried again the next day, not in 14."""
+    na, fls = env.na, env.fls
+    na.GATE_REQUIRE_VERIFIED = True
+    real_verify = fls.verify_email
+    held = _cand(street="1 Down St", agent_email="agent1@example-down.com", agent_phone="(513) 555-0121", listing_id="D1")
+    _mock_sources(env, monkeypatch, [held, CANDS[1]])         # agent1@example-down.com: no verdict from the stand-in -> FAIL_CLOSED
+    monkeypatch.setattr(fls, "rank_candidates", lambda cs, **kw: list(cs))
+    monkeypatch.setattr(fls, "find_agent_contact", lambda c, **kw: env.lookups.append(c["street"]) or _found("test.agent@gmail.com"))
+    counts = fls.refill(NOON, live=False)
+    # 2026-12-04: the catch-all listing whose lookup the down verifier skipped is held for a later run too (no text): a street in the text
+    # queue is never looked up again, so texting it now would cost the agent their e-mail lookup for good.
+    assert (counts["verifier_unavailable"], counts["contact_lookups"], counts.get("contact_lookup_skipped_verifier"), counts["sms_only"],
+            counts["quarantined"], counts["appended"]) == (2, 0, 1, 0, 0, 0), counts
+    assert env.lookups == [] and fls.lookup_memo(held, NOON) is None and not fls.quarantine_path().exists()
+    assert not fls.sms_queue_path().exists()
+    monkeypatch.setattr(fls, "verify_email", lambda e: fls.SAFE)                                # the verifier is back: both held houses go
+    assert fls.refill(NOON, live=False)["appended"] == 2 and [i["street"] for i in na.load_queue()] == ["1 Down St", "456 Sample Ave"]
+    # the verifier fails on what a lookup found: that lookup stands a day, and the run's next listing is not looked up at all
+    nophone = _cand(street="3 Nophone St", agent_email="three@example-homes.com", agent_phone=None, listing_id="N3")
+    _mock_sources(env, monkeypatch, [nophone, _cand(street="4 Phone St", agent_email="four@example-homes.com", agent_phone="(513) 555-0124",
+                                                    listing_id="N4")])
+    monkeypatch.setattr(fls, "_verify_patiently", lambda ev, email, cache: {"verdict": fls.FAIL_CLOSED})   # no provider answers
+    monkeypatch.setattr(fls, "verify_email", lambda e: fls.CATCH_ALL if e.endswith("@example-homes.com") else real_verify(e))
+
+    def lookup(c, **kw):
+        env.lookups.append(c["street"])
+        return _found("found.agent@example-mail.com", fls.verify_email("found.agent@example-mail.com"), spent={"serper": 1})
+    monkeypatch.setattr(fls, "find_agent_contact", lookup)
+    before = fls.verifier_fail_count()
+    counts = fls.refill(NOON, live=False)
+    assert fls.verifier_fail_count() == before + 1 and env.lookups == ["3 Nophone St"]
+    assert (counts["contact_lookups"], counts["contact_lookup_skipped_verifier"], counts["unverified"], counts["sms_only"]) == (1, 1, 1, 0)
+    assert counts["verifier_unavailable"] == 1                                                   # 4 Phone St: held, not texted
+    assert fls.lookup_memo(nophone, NOON) == {"outcome": "none", "retry_days": 1}
+    assert fls.lookup_memo(nophone, NOON + timedelta(days=1, minutes=1)) is None                 # asked again the next day
+
+
+def test_a_lookup_is_remembered_so_later_refills_neither_repeat_it_nor_pay_for_it_again(env, monkeypatch):
+    """2026-12-04 review: a listing whose lookup routed nowhere that lasts (no phone, a text the state gate refused, held back) came back on
+    every refill and was looked up again, its failed pages paid for again. Each lookup is now remembered in the ledger: one that found no
+    SAFE address stands 14 days (a day when it could not fully ask), and a SAFE address it found is used again, verified again, with no new
+    lookup and its first finding's provenance. A dry run reads the record and writes none."""
+    na, fls = env.na, env.fls
+    na.GATE_REQUIRE_VERIFIED = True
+    nophone = _cand(street="456 Sample Ave", agent_email="two@example-homes.com", agent_phone=None, listing_id="L2")
+    _mock_sources(env, monkeypatch, [nophone])
+    monkeypatch.setattr(fls, "find_agent_contact", lambda c, **kw: env.lookups.append(c["street"]) or _found(
+        None, fls.CATCH_ALL, spent={"serper": 1, "jina": 1, "firecrawl": 1}, reasons=["page_unavailable"]))
+    assert fls.refill(NOON, live=False, dry=True)["contact_lookup_skipped_dry"] == 1 and fls.lookup_memo(nophone, NOON) is None
+    first = fls.refill(NOON, live=False)
+    assert (first["contact_lookups"], first["unverified"], first["contact_spent_jina"], first["contact_spent_firecrawl"]) == (1, 1, 1, 1)
+    assert fls.lookup_memo(nophone, NOON) == {"outcome": "none", "retry_days": 14}
+    again = fls.refill(NOON + timedelta(hours=3), live=False)
+    assert env.lookups == ["456 Sample Ave"] and (again["contact_lookup_skipped_recent"], again["contact_lookups"]) == (1, 0)
+    assert not any(k.startswith("contact_spent_") for k in again) and again["unverified"] == 1
+    assert fls.refill(NOON + timedelta(days=15), live=False)["contact_lookups"] == 1 and len(env.lookups) == 2   # 14 days on: asked again
+    assert fls.lookup_retry_days({"spent": {"serper": 1}, "reasons": ["page_unavailable", "robots_refused", "page_cap", "page_error"]}) == 14
+    assert fls.lookup_retry_days({"spent": {}, "reasons": ["no_candidates"]}) == 14
+    for r in ("serper_cap", "hunter_no_credits", "jina_stopped", "tavily_no_key", "firecrawl_error", "out_of_time", "jina_token_cap",
+              "error:TypeError"):
+        assert fls.lookup_retry_days({"spent": {"serper": 1}, "reasons": [r]}) == 1, r
+    assert fls.lookup_retry_days({"spent": {"serper": 1}, "reasons": []}, verifier_failed=True) == 1
+    # a SAFE address found for a house that was then held back (its listing record could not be read): used again, not looked up again
+    thin = _cand(street="789 Test Rd", agent_email="three@example-group.com", agent_phone="(513) 555-0103", listing_id="L3", raw=None,
+                 office=None, broker=None)
+    _mock_sources(env, monkeypatch, [thin])
+    monkeypatch.setattr(fls, "verify_email", lambda e: {"three@example-group.com": fls.INVALID, "test.agent@gmail.com": fls.SAFE}.get(e, fls.FAIL_CLOSED))
+    monkeypatch.setattr(fls, "find_agent_contact", lambda c, **kw: env.lookups.append(c["street"]) or _found("test.agent@gmail.com"))
+    answer = {"status": "error", "audit": None, "error": "NetworkError", "matched": None}
+    monkeypatch.setattr(fls, "listing_lookup", lambda *a: dict(answer))
+    counts = fls.refill(NOON, live=False)
+    assert (counts["held_back"], counts["contact_lookups"], counts["contact_found"]) == (1, 1, 1) and env.lookups == ["789 Test Rd"]
+    assert fls.lookup_memo(thin, NOON)["email"] == "test.agent@gmail.com"
+    monkeypatch.setattr(fls, "verify_email", lambda e: fls.INVALID if e == "three@example-group.com" else fls.FAIL_CLOSED)   # verifier out
+    counts = fls.refill(NOON + timedelta(hours=1), live=False)
+    assert (counts["verifier_unavailable"], counts["quarantined"], counts["contact_lookups"]) == (1, 0, 0)   # held: never quarantined on
+    assert not fls.quarantine_path().exists()                                                  # its own invalid address for a non-answer
+    monkeypatch.setattr(fls, "verify_email", lambda e: {"three@example-group.com": fls.INVALID, "test.agent@gmail.com": fls.SAFE}.get(e, fls.FAIL_CLOSED))
+    answer.update(status="ok", audit={"office": {"name": "Example Realty", "email": "office@example-realty.com"}, "broker": {"name": "Example Realty"},
+                                      "raw": _cand()["raw"], "listing": {}}, matched={"city": "Cincinnati", "state": "OH", "zip": "45205"})
+    counts = fls.refill(NOON + timedelta(hours=3), live=False)
+    assert (counts["appended"], counts["contact_lookups"], counts["contact_lookup_reused"], counts["contact_found"]) == (1, 0, 1, 0)
+    [item] = na.load_queue()
+    assert (item["to"], item["email_source"], item["email_found_at"]) == ("test.agent@gmail.com", "serper", "2026-12-02T17:00:00Z")
+    assert env.lookups == ["789 Test Rd"] and "@" not in fls._flat(counts, None)
+
+
+def test_the_refills_lookups_spend_a_daily_share_of_each_search_budget_and_leave_a_reserve(env, monkeypatch):
+    """2026-12-04 review: the hourly watch could spend a month's Hunter / Serper / Tavily / Jina / Firecrawl calls in the first days, leaving
+    the importer's waterfall and the weekly buyer enrichment nothing. Inside the refill's lookups (refill_pacing) each of those providers
+    gets what is left of 70% of its monthly cap, spread over the days left (30% stays for the others); outside it only the month's cap
+    holds, and other providers (the verifiers) are never paced."""
+    fls = env.fls
+    assert fls.days_left_in_month(NOON) == 30 and fls.days_left_in_month(datetime(2026, 12, 31, 18, 0, tzinfo=ET)) == 1
+    assert fls.refill_allows(0, 0, 6, 300, 30) and not fls.refill_allows(0, 0, 7, 300, 30)        # 210 / 30 = 7 a day
+    assert not fls.refill_allows(210, 0, 0, 300, 30) and not fls.refill_allows(210, 10, 0, 300, 30)   # never into the 30% reserve
+    assert fls.refill_allows(50, 10, 16, 300, 10) and not fls.refill_allows(50, 10, 17, 300, 10)  # (210 - 40 before today) / 10 days
+    with fls.refill_pacing() as refused:
+        got = [fls.claim("serper", 300, NOON) for _ in range(9)]
+        assert all(fls.claim("millionverifier", 300, NOON) for _ in range(20))
+    assert got == [True] * 7 + [False] * 2 and refused == {"serper": 2} and fls.used("serper", NOON) == 7
+    assert all(fls.claim("serper", 300, NOON) for _ in range(5)) and fls.used("serper", NOON) == 12   # the importer: the month's cap only
+    with fls.refill_pacing():
+        assert not fls.claim("serper", 300, NOON)                                                 # the others' calls count for today too
+        assert fls.claim("serper", 300, NOON + timedelta(days=1))                                 # a new day, a new share
+    assert all(fls.claim("tavily", 300, NOON) for _ in range(60))                                 # the importer spends first today ...
+    with fls.refill_pacing():
+        assert [fls.claim("tavily", 300, NOON) for _ in range(8)] == [True] * 7 + [False]          # ... today's refill share is unchanged
+    # the refill's own lookups run inside it
+    na = env.na
+    na.GATE_REQUIRE_VERIFIED = True
+    _mock_sources(env, monkeypatch, CANDS[1:2])
+    claimed: list[bool] = []
+    monkeypatch.setattr(fls, "find_agent_contact", lambda c, **kw: claimed.extend(fls.claim("hunter", 45, NOON) for _ in range(3)) or _found(
+        None, fls.CATCH_ALL, spent={"hunter": 2}, reasons=["hunter_cap"]))
+    counts = fls.refill(NOON, live=False)
+    assert claimed == [True, True, False] and counts["contact_paced_hunter"] == 1 and counts["contact_spent_hunter"] == 2   # 31.5 / 30 -> 2
+    assert fls.lookup_memo(CANDS[1], NOON) == {"outcome": "none", "retry_days": 1}               # a paced step: asked again tomorrow
+    assert fls.claim("hunter", 45, NOON) and fls.used("hunter", NOON) == 3                       # outside the refill: the month's cap only
+
+
+def test_a_refill_starts_no_lookup_while_the_verifier_breaker_is_open_and_texts_nobody(env, monkeypatch):
+    """2026-12-04: fls.verifier_down() (VERIFIER_DOWN_AFTER live verifications in a row failed closed in this process) holds a catch-all
+    listing for a later run before any lookup is bought, and it is not texted either (a texted street is never looked up again)."""
+    na, fls = env.na, env.fls
+    na.GATE_REQUIRE_VERIFIED = True
+    _mock_sources(env, monkeypatch, [CANDS[1]])                    # 456 Sample Ave: a catch-all own address and a phone
+    monkeypatch.setattr(fls, "find_agent_contact", lambda c, **kw: env.lookups.append(c["street"]) or _found("test.agent@gmail.com"))
+    monkeypatch.setattr(fls, "_VERIFY_STREAK", fls.VERIFIER_DOWN_AFTER)
+    counts = fls.refill(NOON, live=False)
+    assert env.lookups == [] and (counts["verifier_unavailable"], counts["contact_lookup_skipped_verifier"], counts["sms_only"]) == (1, 1, 0)
+    assert not fls.sms_queue_path().exists() and fls.lookup_memo(CANDS[1], NOON) is None
+    monkeypatch.setattr(fls, "_VERIFY_STREAK", 0)                    # the verifier answers again: the next run looks it up
+    counts = fls.refill(NOON, live=False)
+    assert env.lookups == ["456 Sample Ave"] and counts["contact_lookups"] == 1
+
+
+def test_nobody_is_texted_while_the_same_agent_is_being_e_mailed(env, monkeypatch):
+    """2026-12-04 review: two catch-all listings of one agent in one refill. The first got the found SAFE address and was queued; the
+    second's lookup found the same address (a duplicate), fell back to its catch-all route and became a hand-sent text to the agent who
+    had just been cold-e-mailed. Now a found address already queued or sent ends the listing as a duplicate (no text, no second e-mail);
+    a listing whose lookup is skipped never texts an agent that this run, or a queued found address, moved to e-mail; and that agent's
+    pending texts are marked upgraded."""
+    na, fls = env.na, env.fls
+    na.GATE_REQUIRE_VERIFIED = True
+    fls.sms_queue_add([{"kind": "listing", "phone": "(513) 555-0102", "email": "two@example-homes.com", "street": "1 Earlier St",
+                        "city": "Cincinnati", "state": "OH", "zip": "45205", "agent_name": "Test Agent",
+                        "text": "Hi Test, is 1 Earlier St still available?", "added": "2026-12-01T15:00:00Z"}])
+    same = {"agent_email": "two@example-homes.com", "agent_phone": "(513) 555-0102"}
+    cands = [_cand(street=f"45{n} Sample Ave", listing_id=f"S{n}", **same) for n in (6, 7)]
+    cands.append(_cand(street="458 Sample Ave", listing_id="S8", agent_email="two@example-homes.com", agent_phone="(513) 555-0108"))  # 2nd phone
+    cands.append(_cand(street="459 Sample Ave", listing_id="S9", **same))                      # its lookup: past the per-run cap
+    _mock_sources(env, monkeypatch, cands)
+    monkeypatch.setattr(fls, "rank_candidates", lambda cs, **kw: list(cs))
+    monkeypatch.setattr(fls, "contact_lookup_cap", lambda: 3)
+    monkeypatch.setattr(fls, "find_agent_contact", lambda c, **kw: env.lookups.append(c["street"]) or _found("test.agent@gmail.com"))
+    counts = fls.refill(NOON, live=False)
+    # 2026-12-04: once 456's lookup moved the agent (phone 555-0102) to e-mail, 457 and 459 are duplicates before any lookup is bought;
+    # 458 (another phone, same catch-all address) is looked up and finds the address already queued: a duplicate too.
+    assert (counts["appended"], counts["sms_only"], counts["duplicates"], counts["contact_lookups"], counts["sms_upgraded"]) == (1, 0, 3, 2, 1)
+    assert sorted(s for s in env.lookups) == ["456 Sample Ave", "458 Sample Ave"]
+    assert not counts.get("contact_lookup_skipped_cap") and [(i["street"], i["to"]) for i in na.load_queue()] == [("456 Sample Ave", "test.agent@gmail.com")]
+    assert [(r["street"], r.get("status")) for r in json.loads(fls.sms_queue_path().read_text())["rows"]] == [("1 Earlier St", "upgraded")]
+    # a later refill: another listing of that agent: a duplicate before any lookup, whatever the cap, and still no text
+    _mock_sources(env, monkeypatch, [_cand(street="460 Sample Ave", listing_id="S10", **same)])
+    monkeypatch.setattr(fls, "contact_lookup_cap", lambda: 0)
+    env.lookups.clear()
+    counts = fls.refill(NOON, live=False)
+    assert (counts["duplicates"], counts["sms_only"], counts.get("contact_lookup_skipped_cap")) == (1, 0, None) and env.lookups == []
+    assert len(json.loads(fls.sms_queue_path().read_text())["rows"]) == 1
+
+
+def test_the_sms_queue_takes_no_text_for_an_agent_a_found_address_moved_to_e_mail(env):
+    """2026-12-04 review (the importer's side of it): the research-pack import queued a found address for one listing of an agent, then its
+    texts step queued a hand-sent text for that agent's other listing. sms_queue_add itself now refuses a phone whose agent a found address
+    moved to e-mail (a deal-queue item with email_source), whoever calls it; an agent e-mailed at a listing's own address is as before."""
+    fls = env.fls
+    found = fls.build_deal_item({**_cand(street="9 Other St", agent_email="sam.tester@gmail.com", agent_phone="(513) 555-0131"),
+                                 "email_verdict": fls.SAFE, "email_source": "serper"}, source="t", id_prefix="FLS", now=NOON)
+    plain = fls.build_deal_item({**_cand(street="10 Other St", agent_email="pat.tester@example-mail.com", agent_phone="(513) 555-0132"),
+                                 "email_verdict": fls.SAFE}, source="t", id_prefix="FLS", now=NOON)
+    fls.append_items([found, plain], queue="deals")
+    assert fls.found_address_phones() == {"5135550131"}
+    res = fls.sms_queue_add([{"phone": "513.555.0131", "street": "11 Other St", "text": "t"}, {"phone": "(513) 555-0132", "street": "12 Other St", "text": "t"}])
+    assert res == {"added": 1, "skipped_stop": 0, "skipped_dupes": 0, "skipped_invalid": 0, "skipped_emailed": 1}
+    assert [r["phone10"] for r in fls.sms_queue_rows()] == ["5135550132"]
+
+
+def test_an_upgrade_by_street_never_marks_another_citys_text_for_the_same_street(env):
+    """2026-12-04 review: sms_queue_mark_upgraded matched the normalized street alone, so the importer's waterfall upgrade of "1234 Sample St"
+    in Columbus marked a different agent's pending text for "1234 Sample St" in Cleveland: gone from every digest and, its street seen, never
+    sourced again. A street now names a house only at its place: the place given, else the place of the contact's own rows there."""
+    fls = env.fls
+    base = {"kind": "listing", "state": "OH", "text": "Hi, is it still available?", "added": "2026-12-01T15:00:00Z"}
+    fls.sms_queue_add([{**base, "phone": "(614) 555-0110", "email": "old@example-cbus.com", "street": "1234 Sample St", "city": "Columbus",
+                        "zip": "43206"},
+                       {**base, "phone": "(216) 555-0111", "email": "other@example-cle.com", "street": "1234 Sample St", "city": "Cleveland",
+                        "zip": "44102"},
+                       {**base, "phone": "(614) 555-0112", "street": "1234 Sample Street", "city": "Columbus", "zip": "43206"}])
+
+    def status() -> dict:
+        return {r["phone10"]: r.get("status") for r in json.loads(fls.sms_queue_path().read_text())["rows"]}
+    kw = {"phone": "614.555.0110", "email": "old@example-cbus.com", "street": "1234 Sample St"}     # scripts/import_research_pack.py's call
+    assert fls.sms_queue_mark_upgraded(**kw, dry=True) == 2
+    assert fls.sms_queue_mark_upgraded(**kw, now=NOON) == 2 and status() == {"6145550110": "upgraded", "6145550112": "upgraded",
+                                                                             "2165550111": None}
+    assert fls.sms_queue_mark_upgraded(phone="(513) 555-0199", street="1234 Sample St") == 0       # no row of that contact there: no place
+    assert fls.sms_queue_mark_upgraded(street="1234 Sample St", zip_code="45205") == 0              # the refill's call: another ZIP, never
+    assert fls.sms_queue_mark_upgraded(street="1234 Sample St", city="Cleveland", state="OH", dry=True) == 1
+    assert fls.sms_queue_mark_upgraded(street="1234 Sample St", zip_code="44102") == 1 and status()["2165550111"] == "upgraded"
+    assert fls.same_place(("43206", "columbus", "OH"), ("", "columbus", "")) and not fls.same_place(("", "columbus", "OH"), ("", "cleveland", "OH"))
+    assert not fls.same_place(("43206", "", ""), ("44102", "columbus", "OH")) and fls.same_place(("", "", ""), ("44102", "cleveland", "OH"))
 
 
 EARLY = datetime(2026, 12, 2, 6, 0, tzinfo=ET)          # before the 8:30 AM window: refusal() stops at the time of day, before its gate
@@ -1805,6 +2487,33 @@ def test_a_brokerage_site_that_could_not_be_read_is_retried_never_quarantined(en
     counts = fls.refill(NOON, live=True)
     [row] = json.loads(fls.quarantine_path().read_text())["rows"]
     assert counts["quarantined"] == 1 and row["scope"] == "address" and "[stale_brokerage]" in row["reason"]
+
+
+def test_a_listing_whose_record_could_not_be_read_is_held_back_and_one_with_no_record_is_quarantined(env, monkeypatch):
+    """A candidate with no listing evidence (a thin record) asks listing_lookup. "error" (a paused or failing provider) is retryable: the
+    gate's "unverified" refusal is ours, so nothing is written and the next run asks again. "no_record" is an answer: the listing-level
+    quarantine as before. "ok" brings the evidence and the item is appended."""
+    na, fls = env.na, env.fls
+    na.GATE_REQUIRE_VERIFIED = True
+    thin = _cand(raw=None, office=None, broker=None)
+    _mock_sources(env, monkeypatch, [thin])
+    monkeypatch.setattr(fls, "verify_email", lambda e: fls.SAFE)
+    answers = {"status": "error", "audit": None, "error": "NetworkError", "matched": None}
+    looked: list = []
+    monkeypatch.setattr(fls, "listing_lookup", lambda *a: looked.append(a) or dict(answers))
+    counts = fls.refill(NOON, live=False)
+    assert (counts["held_back"], counts["quarantined"], counts["appended"]) == (1, 0, 0) and not fls.quarantine_path().exists()
+    assert looked == [("123 Example St", "Cincinnati", "OH", "45205")]
+    answers.update(status="no_record", error=None)
+    counts = fls.refill(NOON, live=False)
+    [row] = json.loads(fls.quarantine_path().read_text())["rows"]
+    assert counts["quarantined"] == 1 and row["scope"] == "listing" and "[unverified_brokerage]" in row["reason"]
+    fls.quarantine_path().unlink()
+    answers.update(status="ok", audit={"office": {"name": "Example Realty", "email": "office@example-realty.com"},
+                                       "broker": {"name": "Example Realty"}, "raw": _cand()["raw"], "listing": {}},
+                   matched={"city": "Cincinnati", "state": "OH", "zip": "45205"})
+    counts = fls.refill(NOON, live=False)
+    assert counts["appended"] == 1 and na.load_queue()[0]["audit"]["office"]["name"] == "Example Realty"
 
 
 def test_before_the_window_a_queued_item_the_gate_refuses_is_not_counted_eligible(env, monkeypatch):
@@ -1932,8 +2641,11 @@ def test_a_national_buyer_note_carries_no_price_band(env):
 # =============================================================================================================================
 def test_the_hook_is_registered_and_the_sender_finds_it(env):
     fls, na = env.fls, env.na
-    assert fls.RUNNER_HOOKS == {"queue_refill": fls.run_queue_refill_hook}
+    # 2026-12-03: the business-hours depth watch rides the brain_30m slot (no change to scripts/national_autopilot.py)
+    assert fls.RUNNER_HOOKS == {"queue_refill": fls.run_queue_refill_hook, "brain_30m": fls.run_queue_watch_hook}
     assert "engine/free_lead_sourcing.py" in na.hook_modules()
+    assert na.HOOKS["brain_30m"] == {"regime": "business", "every": 30} and na.HOOKS["queue_refill"]["regime"] == "off"
+    assert fls.REFILL_BUDGET_SECONDS == 40 * 60
 
 
 def test_the_hook_prints_one_line_of_counts_and_holds_its_own_lock(env, monkeypatch, capsys):
@@ -1956,6 +2668,284 @@ def test_the_hook_prints_one_line_of_counts_and_holds_its_own_lock(env, monkeypa
     fls.run_queue_refill_hook(EVENING)
     [line] = capsys.readouterr().out.strip().splitlines()
     assert "error=RuntimeError" in line and "pacing_error=TimeoutError" in line and "@" not in line
+
+
+def test_the_hook_reranks_after_the_refill_and_names_a_ranker_failure(env, monkeypatch, capsys):
+    fls = env.fls
+    from engine import close_probability as cp
+    monkeypatch.setattr(fls, "apply_pacing", lambda now: {})
+    order: list[str] = []
+    monkeypatch.setattr(fls, "refill", lambda now, **kw: order.append("refill") or {"appended": 1})
+    monkeypatch.setattr(cp, "rerank_queue", lambda now, **kw: order.append("rerank") or {"changed": 4, "scored": 9})
+    fls.run_queue_refill_hook(EVENING)
+    [line] = capsys.readouterr().out.strip().splitlines()
+    assert order == ["refill", "rerank"] and "reranked=4" in line and "buyer_enrich=waiting_for_manual_apply" in line
+    monkeypatch.setattr(cp, "rerank_queue", lambda now, **kw: (_ for _ in ()).throw(ValueError("queue shape at 123 Example St")))
+    fls.run_queue_refill_hook(EVENING)
+    [line] = capsys.readouterr().out.strip().splitlines()
+    assert "rerank_error=ValueError" in line and "Example" not in line and "appended=1" in line
+
+
+# =============================================================================================================================
+# the SMS copy-paste queue: helpers other modules call, and the daily digest to the operator's own inbox
+# =============================================================================================================================
+def _sms_rows(env):
+    fls = env.fls
+    fls.sms_queue_add([
+        {"kind": "listing", "phone": "(513) 555-0101", "email": "agent@example-homes.com", "street": "123 Example St", "city": "Cincinnati",
+         "agent_name": "Quinn Sample", "text": "Hi Quinn, is 123 Example St still available?", "added": "2026-12-01T15:00:00Z"},
+        {"kind": "listing", "phone": "(513) 555-0101", "street": "456 Sample Ave", "city": "Cincinnati", "agent_name": "Quinn Sample",
+         "text": "Hi Quinn, is 456 Sample Ave still available?", "added": "2026-11-30T15:00:00Z"},
+        {"kind": "buyer", "phone": "(614) 555-0102", "street": "", "name": "Test Holdings, LLC", "market": "Columbus", "text": "Buy box?",
+         "added": "2026-12-02T15:00:00Z"},
+        {"phone": "(317) 555-0103", "street": "789 Test Rd", "city": "Indianapolis", "agent_name": "Pat Tester", "name": "Pat Tester",
+         "text": "Hi Pat", "added": "2026-11-10T15:00:00Z"}])
+    return json.loads(fls.sms_queue_path().read_text())["rows"]
+
+
+def test_sms_queue_rows_filters_by_kind_and_pending_and_returns_copies(env):
+    fls = env.fls
+    _sms_rows(env)
+    assert [r["street"] for r in fls.sms_queue_rows(kind="listing")] == ["123 Example St", "456 Sample Ave", "789 Test Rd"]   # no kind + a street
+    assert [r["name"] for r in fls.sms_queue_rows(kind="buyer")] == ["Test Holdings, LLC"] and len(fls.sms_queue_rows()) == 4
+    rows = fls.sms_queue_rows()
+    rows[0]["text"] = "changed"
+    assert fls.sms_queue_rows()[0]["text"] != "changed"                          # copies: the file is never changed through them
+    fls.sms_queue_mark_upgraded(street="789 Test Rd")
+    assert len(fls.sms_queue_rows()) == 3 and len(fls.sms_queue_rows(pending_only=False)) == 4
+
+
+def test_sms_queue_mark_upgraded_marks_every_match_never_deletes_and_keeps_deduping(env):
+    na, fls = env.na, env.fls
+    _sms_rows(env)
+    assert fls.sms_queue_mark_upgraded() == 0 and fls.sms_queue_mark_upgraded(name="ab", phone="12") == 0      # no usable key: nothing
+    assert fls.sms_queue_mark_upgraded(phone="513.555.0101", dry=True) == 2 and len(fls.sms_queue_rows()) == 4   # dry: counted, not written
+    assert fls.sms_queue_mark_upgraded(phone="513.555.0101", now=NOON, reason="Found SAFE e-mail!") == 2       # both of that agent's texts
+    rows = json.loads(fls.sms_queue_path().read_text())["rows"]
+    up = [r for r in rows if r.get("status") == "upgraded"]
+    assert len(rows) == 4 and [r["street"] for r in up] == ["123 Example St", "456 Sample Ave"]
+    assert up[0]["upgraded_at"] == "2026-12-02T17:00:00Z" and up[0]["upgrade_reason"] == "found_safe_e-mail_"
+    assert fls.sms_queue_mark_upgraded(phone="5135550101") == 0                   # already upgraded: not marked again
+    assert fls.sms_queue_mark_upgraded(name="TEST HOLDINGS") == 1                 # a buyer row by its company, entity suffix and case aside
+    assert fls.sms_queue_mark_upgraded(name="Pat Tester") == 0                    # names match buyer rows only
+    assert fls.sms_queue_mark_upgraded(email="AGENT@example-homes.com") == 0      # its row was upgraded already
+    assert fls.sms_queue_mark_upgraded(street="789 test road") == 1 and fls.sms_queue_rows() == []
+    assert fls.sms_queue_add([{"phone": "(513) 555-0101", "street": "123 EXAMPLE STREET", "text": "again"}])["skipped_dupes"] == 1
+    assert _mode(fls.sms_queue_path()) == 0o600 and na.QUEUE_PATH.exists() is False
+
+
+def test_the_sms_digest_mails_due_texts_oldest_first_at_most_three_times_to_the_operator_only(env, monkeypatch):
+    na, fls = env.na, env.fls
+    _sms_rows(env)
+    mailed: list[tuple[str, str]] = []
+    monkeypatch.setattr(na, "mail_self", lambda subject, body: mailed.append((subject, body)))
+    assert fls.sms_digest(NOON, dry=True) == {"sms_digest_rows": 3, "sms_digest_waiting": 3, "sms_digest": "dry"} and mailed == []
+    before = fls.sms_queue_path().read_text()
+    res = fls.sms_digest(NOON)
+    assert res == {"sms_digest_rows": 3, "sms_digest_waiting": 3, "sms_digest": "mailed"}
+    [(subject, body)] = mailed
+    lines = [ln for ln in body.splitlines() if re.match(r"^\d+\. ", ln)]
+    assert subject == "[SMS-QUEUE] 3 texts to send by hand" and len(lines) == 3                   # 789 Test Rd: queued over 14 days ago
+    assert lines[0] == "1. Quinn | (513) 555-0101 | 456 Sample Ave, Cincinnati | Hi Quinn, is 456 Sample Ave still available?"
+    assert lines[2].startswith("3. - | (614) 555-0102 | Columbus | Buy box?")                       # a company: no first name
+    assert fls.sms_queue_path().read_text() != before
+    rows = {r["street"] or r["name"]: r for r in json.loads(fls.sms_queue_path().read_text())["rows"]}
+    assert rows["456 Sample Ave"]["digests"] == 1 and "digests" not in rows["789 Test Rd"]
+    fls.sms_digest(NOON)
+    fls.sms_digest(NOON)
+    assert fls.sms_digest(NOON) == {"sms_digest_rows": 0, "sms_digest_waiting": 0, "sms_digest": "nothing_due"} and len(mailed) == 3
+    for text in (s + b for s, b in mailed):
+        assert "operator@example.com" not in text
+
+
+def test_the_digest_never_lists_a_text_to_a_phone_or_address_stopped_after_it_was_queued(env, monkeypatch, capsys):
+    """2026-12-04 review: sms_queue_add reads the stop list once, when a row is added. A STOP that comes in later (a text STOP on the phone,
+    a "remove me" on the address or its domain) is read again by every digest: the row is never offered again and is marked "stopped"
+    (never deleted, so it still dedupes). A stop list that can't be read lists nothing at all."""
+    na, fls = env.na, env.fls
+    _sms_rows(env)
+    fls.sms_queue_add([{"kind": "listing", "phone": "(614) 555-0105", "email": "quinn@example-stopco.com", "street": "12 Probe Ln",
+                        "city": "Columbus", "agent_name": "Quinn Sample", "text": "Hi Quinn, is 12 Probe Ln still available?",
+                        "added": "2026-12-02T14:00:00Z"}])
+    mailed: list[tuple[str, str]] = []
+    monkeypatch.setattr(na, "mail_self", lambda subject, body: mailed.append((subject, body)))
+    st = na.load_state()
+    na.suppress_global(st, phones=["513.555.0101"], reason="stop_text", now=NOON)            # the Voice path: the agent texted STOP
+    na.atomic_write_json(na.DNC_PATH, ["@example-stopco.com"])                              # the hand-kept list: that whole domain
+    before = fls.sms_queue_path().read_text()
+    assert fls.sms_digest(NOON, dry=True) == {"sms_digest_rows": 1, "sms_digest_waiting": 1, "sms_digest_stopped": 3, "sms_digest": "dry"}
+    assert mailed == [] and fls.sms_queue_path().read_text() == before                      # dry: nothing mailed, nothing marked
+    assert fls.sms_digest(NOON) == {"sms_digest_rows": 1, "sms_digest_waiting": 1, "sms_digest_stopped": 3, "sms_digest": "mailed"}
+    [(subject, body)] = mailed
+    assert subject == "[SMS-QUEUE] 1 texts to send by hand" and "555-0101" not in body and "555-0105" not in body and "Buy box?" in body
+    rows = {r["street"] or r["name"]: r for r in json.loads(fls.sms_queue_path().read_text())["rows"]}
+    assert {k for k, r in rows.items() if r.get("status") == "stopped"} == {"123 Example St", "456 Sample Ave", "12 Probe Ln"}
+    assert rows["456 Sample Ave"]["stopped_at"] == "2026-12-02T17:00:00Z" and "digests" not in rows["456 Sample Ave"]
+    assert rows["Test Holdings, LLC"]["digests"] == 1 and "status" not in rows["789 Test Rd"]
+    assert len(fls.sms_queue_rows()) == 2 and len(fls.sms_queue_rows(pending_only=False)) == 5      # stopped: not pending, never deleted
+    assert fls.sms_queue_mark_upgraded(phone="5135550101") == 0                                      # a stopped row is never re-marked
+    assert fls.sms_queue_add([{"phone": "(614) 555-0105", "street": "12 Probe Lane", "text": "again"}])["skipped_dupes"] == 1
+    assert fls.sms_digest(NOON)["sms_digest"] == "mailed" and "sms_digest_stopped" not in fls.sms_digest(NOON, dry=True)
+    monkeypatch.setattr(fls, "_stop_lists", lambda: (_ for _ in ()).throw(OSError("state unreadable")))
+    mailed.clear()
+    assert fls.sms_digest(NOON) == {"sms_digest_rows": 0, "sms_digest_waiting": 0, "sms_digest": "stop_list_unreadable"} and mailed == []
+    monkeypatch.setattr(fls, "apply_pacing", lambda now: {})
+    monkeypatch.setattr(fls, "refill", lambda now, **kw: {"appended": 0})
+    fls.run_queue_refill_hook(EVENING)                                                          # the hook: fail closed, tried again next run
+    assert "sms_digest=stop_list_unreadable" in capsys.readouterr().out and mailed == [] and "sms_digest_at" not in fls._run_state()
+
+
+def test_the_hook_mails_the_digest_once_a_day_and_never_on_a_mail_failure(env, monkeypatch, capsys):
+    na, fls = env.na, env.fls
+    _sms_rows(env)
+    monkeypatch.setattr(fls, "apply_pacing", lambda now: {})
+    monkeypatch.setattr(fls, "refill", lambda now, **kw: {"appended": 0})
+    mailed: list[str] = []
+    monkeypatch.setattr(na, "mail_self", lambda subject, body: (_ for _ in ()).throw(OSError("smtp down")))
+    fls.run_queue_refill_hook(EVENING)
+    line = capsys.readouterr().out
+    assert "sms_digest_error=OSError" in line and "sms_digest_at" not in fls._run_state()
+    monkeypatch.setattr(na, "mail_self", lambda subject, body: mailed.append(subject))
+    fls.run_queue_refill_hook(EVENING)
+    assert "sms_digest=mailed" in capsys.readouterr().out and len(mailed) == 1
+    fls.run_queue_refill_hook(EVENING + timedelta(hours=4))                                         # the next off-hours run: not again today
+    assert "sms_digest" not in capsys.readouterr().out and len(mailed) == 1
+    fls.run_queue_refill_hook(EVENING + timedelta(hours=21))
+    assert "sms_digest=mailed" in capsys.readouterr().out and len(mailed) == 2
+
+
+def _fake_enrich_buyers(env, monkeypatch, *, ledger=None, with_source=True):
+    """A stand-in for scripts/enrich_buyers.py (the real one is being edited elsewhere): its ledger under CEO_STATE_DIR, Options, a recorder."""
+    from dataclasses import dataclass, field
+
+    ledger_file = env.tmp / "ceo" / "enrich_buyers_ledger.json"
+    if ledger is not None:
+        ledger_file.parent.mkdir(parents=True, exist_ok=True)
+        ledger_file.write_text(json.dumps(ledger))
+    runs: list = []
+
+    @dataclass
+    class Options:
+        registry: bool = False
+        discover: bool = False
+        partners: bool = False
+        apply: bool = False
+        limit: int = 25
+        extra: dict = field(default_factory=dict)
+
+    if with_source:
+        @dataclass
+        class Options(Options):                                                 # noqa: F811 - the same fields plus "source"
+            source: str = ""
+
+    def run_enrichment(opts):
+        runs.append(opts)
+        return {"registry": {"filled_email": 2, "filled_phone": 1}, "discover": {"new_rows": 3}, "partners": {"appended": 1}}
+    fake = SimpleNamespace(Options=Options, run_enrichment=run_enrichment, ledger_path=lambda: ledger_file)
+    monkeypatch.setitem(sys.modules, "enrich_buyers", fake)
+    return runs
+
+
+def test_the_weekly_buyer_enrichment_waits_for_the_operators_own_apply_then_runs_once_a_week(env, monkeypatch):
+    fls = env.fls
+    runs = _fake_enrich_buyers(env, monkeypatch, ledger={"rows": {}, "updated_at": "2026-12-01T00:00:00Z"})
+    assert fls.weekly_buyer_enrichment(EVENING) == {"buyer_enrich": "waiting_for_manual_apply"} and runs == []
+    runs = _fake_enrich_buyers(env, monkeypatch, ledger={"rows": {}, "manual_apply_at": "2026-12-02T15:00:00Z"})
+    assert fls.weekly_buyer_enrichment(EVENING) == {"buyers_filled": 3, "buyers_discovered": 3, "partners_appended": 1}
+    [opts] = runs
+    assert (opts.registry, opts.discover, opts.partners, opts.apply, opts.limit, opts.source) == (True, True, True, True, 6, "hook")
+    assert fls.weekly_buyer_enrichment(EVENING + timedelta(days=6)) == {} and len(runs) == 1          # once every 7 days
+    runs = _fake_enrich_buyers(env, monkeypatch, ledger={"manual_apply_at": "2026-12-02T15:00:00Z"}, with_source=False)
+    assert fls.weekly_buyer_enrichment(EVENING + timedelta(days=7, minutes=1))["buyers_filled"] == 3
+    assert not hasattr(runs[0], "source")                                                         # an Options without "source"
+
+
+def test_a_failing_buyer_enrichment_is_named_and_still_waits_a_week(env, monkeypatch):
+    fls = env.fls
+    runs = _fake_enrich_buyers(env, monkeypatch, ledger={"manual_apply_at": "2026-12-02T15:00:00Z"})
+    sys.modules["enrich_buyers"].run_enrichment = lambda opts: (_ for _ in ()).throw(TimeoutError("registry lock held by x@example.com"))
+    assert fls.weekly_buyer_enrichment(EVENING) == {"enrich_buyers_error": "TimeoutError"}
+    assert fls.weekly_buyer_enrichment(EVENING + timedelta(days=1)) == {} and runs == []
+
+
+# =============================================================================================================================
+# the business-hours depth watch (brain_30m)
+# =============================================================================================================================
+BUSINESS = datetime(2026, 12, 2, 11, 0, tzinfo=ET)
+
+
+def test_the_watch_hook_returns_at_once_and_starts_one_detached_child_an_hour(env, monkeypatch):
+    fls = env.fls
+    started: list = []
+
+    class FakePopen:
+        def __init__(self, argv, **kw):
+            started.append((argv, kw))
+    monkeypatch.setattr(fls.subprocess, "Popen", FakePopen)
+    t0 = time.monotonic()
+    fls.run_queue_watch_hook(BUSINESS)
+    assert time.monotonic() - t0 < 2.0
+    [(argv, kw)] = started
+    assert argv[1:] == ["-m", "engine.free_lead_sourcing", "--queue-watch"] and kw["start_new_session"] is True
+    assert kw["cwd"] == str(fls.ROOT) and kw["stdout"].name == str(env.tmp / "logs" / "hooks.log") and kw["stdout"] is kw["stderr"]
+    for minutes in (30, 59):                                                    # the next brain_30m slots inside the hour: nothing
+        fls.run_queue_watch_hook(BUSINESS + timedelta(minutes=minutes))
+    assert len(started) == 1
+    fls.run_queue_watch_hook(BUSINESS + timedelta(minutes=61))
+    assert len(started) == 2
+
+
+def test_the_watch_hook_never_waits_on_a_busy_lock_and_never_raises(env, monkeypatch, capsys):
+    fls = env.fls
+    started: list = []
+    monkeypatch.setattr(fls.subprocess, "Popen", lambda argv, **kw: started.append(argv))
+    fls.state_dir().mkdir(parents=True, exist_ok=True)
+    with open(fls.state_dir() / ".lead_sourcing.lock", "a+") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        t0 = time.monotonic()
+        fls.run_queue_watch_hook(BUSINESS)
+        assert time.monotonic() - t0 < 2.5 and started == []
+    monkeypatch.setattr(fls.subprocess, "Popen", lambda argv, **kw: (_ for _ in ()).throw(OSError("no fork")))
+    fls.run_queue_watch_hook(BUSINESS)
+    assert "queue_watch error=OSError" in capsys.readouterr().out
+
+
+def test_the_watch_child_refills_only_under_the_target_and_shares_the_refill_lock(env, monkeypatch):
+    fls = env.fls
+    from engine import close_probability as cp
+    monkeypatch.setattr(fls, "_context", lambda live: SimpleNamespace(st={}, live=live))
+    monkeypatch.setattr(cp, "rerank_queue", lambda now, **kw: {"changed": 0})
+    depth = {"n": 40}
+    monkeypatch.setattr(fls, "eligible_depth", lambda ctx, now, target: min(depth["n"], target))
+    calls: list = []
+    monkeypatch.setattr(fls, "refill", lambda now, **kw: calls.append(kw) or {"appended": 2})
+    res = fls.queue_watch(BUSINESS)
+    assert res == {"eligible": 40, "target": 40, "refill": "skipped_deep_enough", "reranked": 0} and calls == []
+    depth["n"] = 12
+    res = fls.queue_watch(BUSINESS)
+    [kw] = calls
+    assert res["appended"] == 2 and res["eligible"] == 12 and kw["live"] is True and kw["target_depth"] == 40 and kw["max_new"] == 15
+    assert kw["budget_seconds"] == fls.REFILL_BUDGET_SECONDS and kw["ctx"].live is True                    # the depth's own Gmail read reused
+    with open(fls.state_dir() / ".queue_refill.lock", "a+") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert fls.queue_watch(BUSINESS) == {"skipped": "another_run_holds_the_lock"} and len(calls) == 1
+    monkeypatch.setattr(fls, "_context", lambda live: (_ for _ in ()).throw(fls.SentUnreadable("ConnectionError")))
+    assert fls.queue_watch(BUSINESS) == {"error": "sent_unreadable"}
+
+
+def test_the_cli_runs_the_watch_and_the_digest_and_prints_counts_only(env, monkeypatch, capsys):
+    fls = env.fls
+    monkeypatch.setattr(fls, "queue_watch", lambda now: {"eligible": 3, "target": 40, "appended": 1})
+    assert fls.main(["--queue-watch"]) == 0
+    assert capsys.readouterr().out.strip() == "queue_watch eligible=3 target=40 appended=1"
+    _sms_rows(env)
+    real_digest = fls.sms_digest
+    monkeypatch.setattr(fls, "sms_digest", lambda now, dry=False: real_digest(NOON, dry=dry))           # the test's clock, not today's
+    assert fls.main(["--sms-digest", "--dry-run"]) == 0
+    out = capsys.readouterr().out.strip()
+    assert out == "sms_digest sms_digest_rows=3 sms_digest_waiting=3 sms_digest=dry" and "555" not in out
+    with pytest.raises(SystemExit):
+        fls.main([])
 
 
 def test_the_module_never_sends():

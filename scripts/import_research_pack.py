@@ -1,23 +1,48 @@
 #!/usr/bin/env python3
 """Import a verified research pack into the live send queues, the buyer registry and the SMS queue. Sends nothing, ever.
 
-Inputs: --pack PATH (repeatable). By default data/dec2_verified_ready.json (written by scripts/verify_dec2_pack.py) and, when it exists,
-data/dec2_wave2_pack.md. A .md pack is parsed with verify_dec2_pack.parse_tables and its e-mails are checked with engine/email_verifier the
-way verify_dec2_pack does it (each row takes the best verdict among its addresses, same sections). With --offline only the verifier's own
-cache is read, and an address it never checked is "needs verification", never guessed.
+Inputs: --pack PATH (repeatable). By default every one of data/dec2_verified_ready.json (written by scripts/verify_dec2_pack.py),
+data/dec2_wave2_pack.md, data/dec2_wave2_partial.md and data/dec2_wave3_pack.md that exists (all git-ignored; a row two packs share is
+taken once, from the first). A .md pack is parsed with verify_dec2_pack.parse_tables and its e-mails are checked with engine/email_verifier
+(patient: Emailable's "try again" answers retried, a second opinion on an unknown one) the way verify_dec2_pack does it (each row takes the
+best verdict among its addresses, same sections). A row the verifier could not confirm (UNVERIFIED_FAIL_CLOSED) gets one more patient check
+per run and moves to the section its new verdict says. With --offline or --dry-run only the verifier's own cache is read (nothing is spent),
+and an address it never checked is "needs verification", never guessed.
+
+Markets: the pack's MARKET label ("Cincinnati", "Cleveland" ...) gets its state, county and FIPS from config/pilot_policy.yaml `markets:`
+(engine.quant_pricing.pilot_policy(); tier 2 markets included; the three tier-1 cities are the fallback). The label is not always the postal
+city (a Cincinnati-suburb house), so once the listing lookup matched the house its own city / state / ZIP are used from then on (the item,
+the quarantine, the text, the public-data record). A house the policy leaves out (the Ohio point-of-sale-inspection suburbs:
+quant_pricing.pilot_market_for's exclude_zips / exclude_cities, and the sniper's own list) is "excluded_area": final, never queued, never
+texted.
 
 What happens to each row:
   * SAFE_TO_EMAIL listings, net-new only: not in the deal queue by recipient or street, not on the stop list or bounced, not in the
     sender's send records or log, not marked in thread_status.json, not on the operator's warm list (scripts/export_sms_pack.py), and
     inside the sprint's listing screen (price band, days on market or a price cut, 1-4 units). One live listing lookup each
-    (free_lead_sourcing.listing_audit, at most --max-lookups) supplies the office / broker / listing record the sender's pre-send gate
-    needs and shows whether the house is still for sale with the same agent. Public data (engine/public_data_enricher.enrich) and the
-    Dec 2026 dual-exit numbers (offer_math.dec2026_dual_exit on the pack's conservative ARV low end, rehab from
-    free_lead_sourcing.estimate_rehab) ride along. free_lead_sourcing.build_deal_item builds the item (ids "RP-...") and
+    (free_lead_sourcing.listing_lookup, else listing_audit; at most --max-lookups) supplies the office / broker / listing record the
+    sender's pre-send gate needs, shows whether the house is still for sale with the same agent and gives the house's own city / state /
+    ZIP. A lookup that failed ("error": a provider exception) is audit_error and tried again on the next run; "no_record" is
+    no_listing_record. Public data (engine/public_data_enricher.enrich) and the Dec 2026 dual-exit numbers (offer_math.dec2026_dual_exit on
+    the pack's conservative ARV low end, rehab from free_lead_sourcing.estimate_rehab) ride along. free_lead_sourcing.build_deal_item builds
+    the item (ids "RP-...") with the closing-probability ranker's inputs from the pack (days on market, price cuts, units, living area,
+    seller-signal words) and the run's buyer density (engine.close_probability.buyer_density_by_zip, once per run), and
     free_lead_sourcing.check_items judges it with the sender's own refusal(). No refusal, or only a time-of-day / DNS time-out hold,
     means eligible: appended UNHELD (the sender re-checks every gate before it sends). A refusal about the lead itself (stop list,
     bounce, role or relay inbox, dead domain, stale brokerage, bank-owned, a blocked state, an institutional owner) is quarantined with
     its reason and never appended. A listing the lookup can't confirm is "needs_verification".
+  * The contact waterfall (--enrich-contacts N, default 20 tries a run; 0 turns it off): a listing whose own address can't be cold-mailed
+    (CATCH_ALL or none, INVALID, still UNVERIFIED_FAIL_CLOSED after the patient check, a role / relay / strict-filter inbox, or a stale
+    brokerage the sender's gate found) and whose agent is a person named in full with a brokerage or a city to go with the name gets one
+    engine.contact_enrichment.find_agent_email try for an OFF-domain address of the same agent (the catch-all domain and the dead address are
+    excluded, so no verifier credit is spent on them again). The house is confirmed first (the same listing lookup, still for sale, the same
+    agent, the public-data and pilot screens), so nothing is spent on a house that can't be mailed. Only a SAFE_TO_EMAIL answer counts: it is
+    added to the row's email_checks (source "contact_enrichment:<where it was found>") and the row goes down the normal deal path, where the
+    sender's refusal() still decides. Only AFTER that deal item was appended are the agent's / the street's rows in the SMS queue marked
+    upgraded (free_lead_sourcing.sms_queue_mark_upgraded), so nobody gets both a text and an e-mail. A catch-all, unverified or empty
+    answer leaves the row where it was (a text). A row already queued for texting gets one try; the ledger records the date (enrich_tried)
+    and the next try waits 14 days (a found address the deal path could not take yet is fetched again from the cache, for free). Under
+    --dry-run or --offline the waterfall reads its cache only (dry=True: nothing is spent).
   * SAFE_TO_EMAIL, STANDARD buyers, net-new only: partner items (free_lead_sourcing.build_partner_item), judged and appended the same way.
     SIGNED_DEALS_ONLY buyers never enter the partner queue, the SMS queue or the registry: they hear about signed deals only.
   * Every CATCH_ALL_OR_SMS_ONLY listing (inside the same listing screen) and buyer: one text in the SMS queue
@@ -26,25 +51,30 @@ What happens to each row:
     upserted by e-mail (SMS-only buyers by phone, e-mail ""), plus buy-box replies the operator enters with --add-buyer / --buyers-file.
     A field the operator typed in is never overwritten by a pack; a buyer on the stop list (do-not-contact, its @domain, a stopped phone)
     is never kept. A bounce is not a stop: the buyer stays, the dead address moves to "email_bounced" (a phone makes it an SMS-only row).
+    The read-modify-write runs under this importer's run lock and then the registry file's own lock (verified_buyers.json.lock, the lock
+    scripts/enrich_buyers.py and scripts/import_buyer_liquidity_pack.py take, in the same order); a lock another writer keeps for
+    REGISTRY_LOCK_SECONDS stops the run before anything else is written.
 
 Stop list: --suppress-phone / --suppress-email (with --reason CODE) go through national_autopilot.suppress_global before anything else.
 
 Re-running adds nothing new: the queues dedupe by id, recipient and street, and the ledger state/research_pack_import.json (hashed row
-keys and outcome codes, no contact data) remembers what was appended, quarantined or queued for texting. --dry-run writes none of the
-queues, the registry, the SMS queue, the quarantine, the stop list or the ledger (lookups and e-mail checks still run). Output is counts
-and reason codes only.
+keys and outcome codes, no contact data) remembers what was appended, quarantined, excluded or queued for texting. --dry-run writes none
+of the queues, the registry, the SMS queue, the quarantine, the stop list or the ledger and spends nothing (the free listing lookups still
+run; the verifier and the contact waterfall read their caches only). Output is counts and reason codes only.
 
     .venv/bin/python scripts/import_research_pack.py [--pack PATH ...] [--dry-run] [--offline | --live-check] [--no-enrich]
-        [--max-lookups N] [--add-buyer JSON ...] [--buyers-file PATH] [--suppress-phone PHONE ...] [--suppress-email ADDRESS ...]
-        [--reason CODE] [--warm STREET ...] [--json]
+        [--max-lookups N] [--enrich-contacts N] [--add-buyer JSON ...] [--buyers-file PATH] [--suppress-phone PHONE ...]
+        [--suppress-email ADDRESS ...] [--reason CODE] [--warm STREET ...] [--json]
 """
 from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
 import fcntl
 import hashlib
 import importlib
+import inspect
 import json
 import os
 import re
@@ -53,7 +83,7 @@ import sys
 import time
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -73,12 +103,18 @@ from engine import send_state_gate as sg  # noqa: E402
 ET = na.ET
 DEFAULT_PACK = ROOT / "data" / "dec2_verified_ready.json"
 WAVE2_PACK = ROOT / "data" / "dec2_wave2_pack.md"
+WAVE2_PARTIAL = ROOT / "data" / "dec2_wave2_partial.md"
+WAVE3_PACK = ROOT / "data" / "dec2_wave3_pack.md"
+DEFAULT_PACKS = (DEFAULT_PACK, WAVE2_PACK, WAVE2_PARTIAL, WAVE3_PACK)    # read in this order: the first pack that holds a row wins
 ID_PREFIX = "RP"
 SOURCE = "research_pack"
 REGISTRY_NAME = "verified_buyers.json"
 LEDGER_NAME = "research_pack_import.json"
 LOCK_NAME = ".import_research_pack.lock"
+REGISTRY_LOCK_SECONDS = 30.0            # how long the registry write waits for another writer's verified_buyers.json.lock
 MAX_LOOKUPS = 30
+ENRICH_CONTACTS = 20                    # contact-waterfall tries a run (engine.contact_enrichment.find_agent_email); 0 = off
+ENRICH_RETRY_DAYS = 14                  # a row the waterfall tried is not tried again live for this long
 ENRICH_SECONDS = 60.0
 VERIFY_PAUSE = 0.25                     # seconds after each uncached verifier call, as scripts/verify_dec2_pack.py waits
 DEAL_TRACK, PARTNER_TRACK = "deal", "partner"
@@ -91,8 +127,9 @@ SECTIONS = ("safe_listings", "sms_only_listings", "invalid_listings", "safe_buye
 LISTING_SECTIONS = SECTIONS[:3]
 BUYER_SECTIONS = SECTIONS[3:6]
 COMPLIANCE_FLAGS = {"OH": "OH_ORC_5301_95_12PT_PRECONTRACT", "IN": "IN_IC_32_21_16_5_VERBATIM_LEAD"}     # as verify_dec2_pack writes them
-PILOT_COUNTIES = {"cincinnati": ("Hamilton", "39061"), "columbus": ("Franklin", "39049"), "indianapolis": ("Marion", "18097")}
-PILOT_FIPS = {fips: name for name, fips in PILOT_COUNTIES.values()}
+# The sprint's three tier-1 markets: used only while config/pilot_policy.yaml can't be read (MARKET_STATES / PILOT_COUNTIES / PILOT_FIPS
+# below are built from the policy's `markets:`, tier 2 included). Never widened here: an unreadable policy must not open new markets.
+FALLBACK_MARKETS = {"cincinnati": ("OH", "Hamilton", "39061"), "columbus": ("OH", "Franklin", "39049"), "indianapolis": ("IN", "Marion", "18097")}
 REQUIRED_ITEM_KEYS = ("id", "to", "street", "subject", "body", "state")      # a deal: the loader keys on to + street, send_item on subject
 REQUIRED_PARTNER_KEYS = ("id", "to", "subject", "body", "state")            # a partner has no street: the loader labels it by name / company / to
 NUMERIC_KEYS = ("ask", "cash_buyer_max", "check70", "boost", "priority")
@@ -315,13 +352,35 @@ def row_identity(group: str, row: dict[str, Any]) -> str:
 
 
 # -- the packs ------------------------------------------------------------------------------------------------------------------------------
+def patient_verify(email: str, cache_path: Path | None = None) -> dict[str, Any]:
+    """engine.email_verifier.verify(..., patient=True): Emailable's HTTP 249 ("try again") retried, a second opinion on a MyEmailVerifier
+    unknown / grey-listed answer. A verifier without the keyword (an older engine/email_verifier.py) is called the old way."""
+    kwargs: dict[str, Any] = {"cache_path": cache_path} if cache_path is not None else {}
+    try:
+        return ev.verify(email, patient=True, **kwargs)
+    except TypeError as exc:
+        if "patient" not in str(exc):
+            raise
+        return ev.verify(email, **kwargs)
+
+
 def online_verifier(pause: Callable[[float], None] = time.sleep) -> Callable[[str], dict[str, Any]]:
-    """engine/email_verifier.verify with its 30-day cache, pausing after each uncached call as verify_dec2_pack does."""
+    """engine/email_verifier.verify (patient) with its 30-day cache, pausing after each uncached call as verify_dec2_pack does."""
     def check(email: str) -> dict[str, Any]:
-        res = ev.verify(email)
+        res = patient_verify(email, verifier_cache_path())
         if not res.get("cached"):
             pause(VERIFY_PAUSE)
         return res
+    return check
+
+
+def remembered(verify: Callable[[str], dict[str, Any]], memo: dict[str, dict[str, Any]]) -> Callable[[str], dict[str, Any]]:
+    """`verify` asked at most once per address in a run (the answers kept in `memo`): the re-check of unconfirmed rows never pays twice."""
+    def check(email: str) -> dict[str, Any]:
+        key = str(email or "").strip().lower()
+        if key not in memo:
+            memo[key] = verify(email)
+        return memo[key]
     return check
 
 
@@ -332,7 +391,7 @@ def cache_verifier(path: Path | None = None) -> Callable[[str], dict[str, Any]]:
         email = (email or "").strip().lower()
         if "@" not in email:
             return {"email": email, "verdict": ev.INVALID, "provider": "syntax", "cached": False}
-        db = Path(path or ev.CACHE_PATH)
+        db = Path(path or verifier_cache_path())
         row = None
         if db.exists():
             try:
@@ -365,14 +424,103 @@ def row_verdict(cell: str, results: dict[str, dict[str, Any]]) -> tuple[str, lis
     return ev.FAIL_CLOSED, checks
 
 
-MARKET_STATES = {"cincinnati": "OH", "columbus": "OH", "indianapolis": "IN"}
+def market_key(text: Any) -> str:
+    """"Cincinnati" / "cincinnati" / "Cincinnati, OH" -> "cincinnati": the key config/pilot_policy.yaml gives a market."""
+    return re.sub(r"[^a-z0-9]+", "_", str(text or "").split(",")[0].strip().lower()).strip("_")
+
+
+def _qp() -> Any | None:
+    """engine.quant_pricing (the pilot policy and pilot_market_for), or None when it can't be imported."""
+    return engine_module("quant_pricing")
+
+
+def policy_market_tables(policy: Any = None) -> tuple[dict[str, str], dict[str, tuple[str, str]]]:
+    """({market key: state}, {market key: (county, FIPS)}) from config/pilot_policy.yaml `markets:` (tier 1 and tier 2), else the three
+    FALLBACK_MARKETS. `policy` None = engine.quant_pricing.pilot_policy() (the raw policy, which keeps state, county and fips)."""
+    if policy is None:
+        qp = _qp()
+        try:
+            policy = qp.pilot_policy() if qp is not None else {}
+        except Exception:                                       # noqa: BLE001 - an unreadable policy means the fallback markets
+            policy = {}
+    markets = policy.get("markets") if isinstance(policy, dict) and isinstance(policy.get("markets"), dict) else {}
+    states: dict[str, str] = {}
+    counties: dict[str, tuple[str, str]] = {}
+    for key, m in markets.items():
+        if not isinstance(m, dict):
+            continue
+        k, st = market_key(key), str(m.get("state") or "").strip().upper()
+        fips = re.sub(r"\D", "", str(m.get("fips") or m.get("county_fips") or ""))
+        county = re.sub(r"(?i)\s+county$", "", str(m.get("county") or "").strip())
+        if not k or not re.fullmatch(r"[A-Z]{2}", st):
+            continue
+        states[k] = st
+        if county and len(fips) == 5:
+            counties[k] = (county, fips)
+    if not states:
+        states = {k: v[0] for k, v in FALLBACK_MARKETS.items()}
+        counties = {k: (v[1], v[2]) for k, v in FALLBACK_MARKETS.items()}
+    return states, counties
+
+
+MARKET_STATES, PILOT_COUNTIES = policy_market_tables()
+PILOT_FIPS = {fips: name for name, fips in PILOT_COUNTIES.values()}
 
 
 def with_market_state(row: dict[str, Any]) -> dict[str, Any]:
-    """Some packs write the market as "Columbus" with no state: the pilot cities get theirs, so the state gate can judge the row."""
+    """Some packs write the market as "Columbus" with no state: a pilot market (tier 1 or 2) gets its state, so the state gate can judge
+    the row (MARKET_STATES, from the pilot policy)."""
     market = " ".join(str(row.get("Market") or "").split())
-    state = MARKET_STATES.get(market.lower())
+    state = MARKET_STATES.get(market_key(market)) if "," not in market else None
     return {**row, "Market": f"{market}, {state}"} if state else row
+
+
+def place_of(*, zip_code: Any, city: Any, state: Any, market: Any) -> dict[str, Any]:
+    """engine.quant_pricing.pilot_market_for for one house: {"key", "tier", "state", "county", "fips", "matched_by", "excluded"}. When the
+    policy places nothing (or can't be read), the market label alone gives the county from PILOT_COUNTIES (a same-state market only)."""
+    out: dict[str, Any] = {"key": None, "tier": None, "state": None, "county": None, "fips": None, "matched_by": None, "excluded": None}
+    qp = _qp()
+    fn = getattr(qp, "pilot_market_for", None) if qp is not None else None
+    if callable(fn):
+        try:
+            got = fn(zip_code=zip_code, city=city, state=state, market=market)
+        except Exception:                                       # noqa: BLE001 - the label below still names the county
+            got = None
+        if isinstance(got, dict):
+            out.update({k: got.get(k) for k in out})
+        if out["key"] or out["excluded"]:
+            return out
+    k = market_key(market) or market_key(city)
+    st = str(state or "").strip().upper()
+    if k in PILOT_COUNTIES and (not st or MARKET_STATES.get(k) == st):
+        out.update(key=k, state=MARKET_STATES.get(k), county=PILOT_COUNTIES[k][0], fips=PILOT_COUNTIES[k][1], matched_by="label")
+    return out
+
+
+def excluded_area(*, zip_code: Any, city: Any, state: Any, market: Any) -> str | None:
+    """Why a house is left out of the pilot ("policy": quant_pricing.pilot_market_for puts its ZIP on a market's exclude_zips or its
+    postal city on exclude_cities; "oh_pos_suburb": the sniper's own point-of-sale-suburb list, checked too so those suburbs stay out even
+    while the policy is off), else None. An Ohio house neither check can read is left out (fail closed: "check_failed")."""
+    qp = _qp()
+    fn = getattr(qp, "pilot_market_for", None) if qp is not None else None
+    policy_ok = False
+    if callable(fn):
+        try:
+            got = fn(zip_code=zip_code, city=city, state=state, market=market)
+            policy_ok = True
+            if isinstance(got, dict) and got.get("excluded"):
+                return "policy"
+        except Exception:                                       # noqa: BLE001 - the sniper's list below still answers
+            pass
+    try:
+        sniper = sys.modules.get("bom_price_drop_sniper") or importlib.import_module("bom_price_drop_sniper")
+        if sniper.oh_pos_suburb_problem({"state": state, "city": city, "zip": zip_code}):
+            return "oh_pos_suburb"
+        return None
+    except Exception:                                           # noqa: BLE001 - can't tell
+        if not policy_ok and str(state or "").strip().upper() == "OH":
+            return "check_failed"
+        return None
 
 
 def sections_from_markdown(text: str, *, verify: Callable[[str], dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
@@ -468,17 +616,34 @@ class Lead:
     signal: str
     priority: int
     key: str
+    market: str = ""                    # the pack's MARKET label ("Cincinnati"): the pilot market, not always the postal city
+    county_name: str | None = None      # from quant_pricing.pilot_market_for (place_of), refreshed once the lookup matched the house
+    county_fips: str | None = None
+    matched: bool = False               # city / state / ZIP are the listing record's own (the lookup matched the house)
 
     @property
     def county(self) -> tuple[str, str] | None:
-        return PILOT_COUNTIES.get(self.city.strip().lower())
+        if self.county_name and self.county_fips:
+            return self.county_name, self.county_fips
+        for k in (market_key(self.market), market_key(self.city)):
+            if k in PILOT_COUNTIES and MARKET_STATES.get(k) == self.state:      # Columbus, IN is not Columbus, OH
+                return PILOT_COUNTIES[k]
+        return None
 
 
-def parse_lead(row: dict[str, Any], *, email_col: str = "Agent_Verified_Email") -> Lead | None:
-    """A listing row -> Lead, or None when the row lacks a street with a house number, a state, a ZIP or a SAFE address."""
+def placed(lead: Lead) -> Lead:
+    """The lead with its pilot county / FIPS read from its ZIP, city, state and market label (place_of)."""
+    where = place_of(zip_code=lead.zip, city=lead.city, state=lead.state, market=lead.market)
+    if where.get("county") and where.get("fips"):
+        return dataclasses.replace(lead, county_name=str(where["county"]), county_fips=str(where["fips"]))
+    return lead
+
+
+def lead_from(row: dict[str, Any], to: str) -> Lead | None:
+    """A listing row -> Lead with `to` as its address ("" while the contact waterfall still looks for one), or None when the row lacks a
+    street with a house number, a state or a ZIP. Every field is read from the pack's own cells."""
     street, (city, state), zip_code = street_of(row.get("Address")), esp.market(row), esp.zip5(row)
-    to = chosen_email(row, email_col)
-    if not (street and state and zip_code and to):
+    if not (street and state and zip_code):
         return None
     figures = money_all(row.get("Estimated_Conservative_ARV"))
     asks = money_all(row.get("AskingPrice"))
@@ -486,16 +651,51 @@ def parse_lead(row: dict[str, Any], *, email_col: str = "Agent_Verified_Email") 
     sqft, conflict = sqft_of(row.get("SqFt"))
     signal = str(row.get("SellerType_Signal") or "").strip()
     score, _ = esp.priority(row)
-    return Lead(row=row, street=street, city=city, state=state, zip=zip_code, to=to, agent_name=str(row.get("ListingAgent_Name") or "").strip(),
-                phone=esp.textable_phone(row.get("Agent_Phone"))[0], brokerage=str(row.get("Brokerage") or "").strip(),
-                url=str(row.get("Source_URL") or "").strip(), ask=asks[0] if asks else None, arv_low=min(figures) if figures else None,
-                arv_high=max(figures) if figures else None, beds=beds, baths=baths, sqft=sqft, sqft_conflict=conflict,
-                year_built=year_of(row.get("YearBuilt")), units=units_of(row.get("Beds/Baths"), signal), dom=days_listed(row.get("DOM")),
-                cuts=esp.first_int(row.get("PriceCutCount")), signal=signal, priority=score, key=hashed("listing", esp.street_key(street), zip_code, to))
+    return placed(Lead(row=row, street=street, city=city, state=state, zip=zip_code, to=to, agent_name=str(row.get("ListingAgent_Name") or "").strip(),
+                       phone=esp.textable_phone(row.get("Agent_Phone"))[0], brokerage=str(row.get("Brokerage") or "").strip(),
+                       url=str(row.get("Source_URL") or "").strip(), ask=asks[0] if asks else None, arv_low=min(figures) if figures else None,
+                       arv_high=max(figures) if figures else None, beds=beds, baths=baths, sqft=sqft, sqft_conflict=conflict,
+                       year_built=year_of(row.get("YearBuilt")), units=units_of(row.get("Beds/Baths"), signal), dom=days_listed(row.get("DOM")),
+                       cuts=esp.first_int(row.get("PriceCutCount")), signal=signal, priority=score,
+                       key=hashed("listing", esp.street_key(street), zip_code, to), market=city))
+
+
+def parse_lead(row: dict[str, Any], *, email_col: str = "Agent_Verified_Email") -> Lead | None:
+    """A listing row -> Lead, or None when the row lacks a street with a house number, a state, a ZIP or a SAFE address."""
+    to = chosen_email(row, email_col)
+    return lead_from(row, to) if to else None
+
+
+def with_match(lead: Lead, matched: Any) -> Lead:
+    """The lead moved to the listing record's own city / state / ZIP (the lookup's "matched"; the pack's MARKET label is not always the
+    postal city), its county read again. The ledger key stays the pack's, so a rerun finds the row's earlier outcome."""
+    if not isinstance(matched, dict):
+        return lead
+    city = " ".join(str(matched.get("city") or "").split())
+    state = str(matched.get("state") or "").strip().upper()
+    zip_code = re.sub(r"\D", "", str(matched.get("zip") or ""))[:5]
+    changes: dict[str, Any] = {"matched": True}
+    if city:
+        changes["city"] = city
+    if re.fullmatch(r"[A-Z]{2}", state):
+        changes["state"] = state
+    if len(zip_code) == 5:
+        changes["zip"] = zip_code
+    return placed(dataclasses.replace(lead, **changes, county_name=None, county_fips=None))
+
+
+def with_found(row: dict[str, Any], found: dict[str, str]) -> dict[str, Any]:
+    """The row with the contact waterfall's SAFE_TO_EMAIL address first in its email_checks ({email, verdict, provider, source
+    "contact_enrichment:<where it was found>", evidence_url}), so chosen_email / parse_lead take it like any verified address. The
+    pack's own checks stay after it (nothing is deleted)."""
+    entry = {"email": found["email"], "verdict": ev.SAFE, "provider": found.get("provider") or "contact_enrichment",
+             "source": f"contact_enrichment:{found.get('source') or 'unknown'}", "evidence_url": found.get("evidence_url") or None, "cached": True}
+    checks = [c for c in row.get("email_checks") or [] if isinstance(c, dict)]
+    return {**row, "email_checks": [entry, *checks], "email_verdict": ev.SAFE, "email_verdict_before": row.get("email_verdict")}
 
 
 def county_from(geo: dict[str, Any], lead: Lead) -> str | None:
-    """The pilot county's name ("Hamilton") from the geocoder's FIPS (5 digits, or state 2 + county 3), else from the market city."""
+    """The pilot county's name ("Hamilton") from the geocoder's FIPS (5 digits, or state 2 + county 3), else the lead's own county."""
     raw = str(geo.get("county_fips") or "")
     fips = raw if len(raw) == 5 else f"{geo.get('state_fips') or ''}{raw}"
     return PILOT_FIPS.get(fips) or (lead.county[0] if lead.county else None)
@@ -852,9 +1052,12 @@ def upsert(rows: list[dict[str, Any]], incoming: list[tuple[dict[str, Any], str]
 
 # -- the ledger -----------------------------------------------------------------------------------------------------------------------------
 class Ledger:
-    """What earlier runs did with each row: hashed keys and outcome codes only. "appended", "quarantined" and "sms_queued" are final; a
-    "needs_verification" or "blocked" row is tried again on the next run."""
-    FINAL = ("appended", "quarantined", "sms_queued")
+    """What earlier runs did with each row: hashed keys and outcome codes only. "appended", "quarantined", "excluded" and "sms_queued" are
+    final; a "needs_verification" or "blocked" row is tried again on the next run. A row the contact waterfall tried also carries
+    "enrich_tried" (the date) and "enrich_found" ("safe" when it found an address the deal path could not take yet, else "none"); a later
+    mark keeps both."""
+    FINAL = ("appended", "quarantined", "sms_queued", "excluded")
+    ENRICH_FIELDS = ("enrich_tried", "enrich_found")
 
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -872,7 +1075,22 @@ class Ledger:
         return rec if isinstance(rec, dict) and rec.get("outcome") in self.FINAL else None
 
     def mark(self, key: str, outcome: str, code: str, now: datetime) -> None:
-        rec = {"outcome": outcome, "code": code, "at": now.astimezone(ET).strftime("%Y-%m-%d")}
+        old = self.rows.get(key) if isinstance(self.rows.get(key), dict) else {}
+        rec = {"outcome": outcome, "code": code, "at": now.astimezone(ET).strftime("%Y-%m-%d"),
+               **{k: old[k] for k in self.ENRICH_FIELDS if old.get(k)}}
+        if self.rows.get(key) != rec:
+            self.rows[key] = rec
+            self.changed = True
+
+    def enrich_record(self, key: str) -> dict[str, str]:
+        rec = self.rows.get(key)
+        return rec if isinstance(rec, dict) else {}
+
+    def note_enrich(self, key: str, found: bool, now: datetime) -> None:
+        """The contact waterfall tried this row today (found = it returned a SAFE address). A row with no record yet gets a non-final one
+        ("enrich"), so a row the waterfall tried but nothing else finished still waits ENRICH_RETRY_DAYS."""
+        rec = dict(self.enrich_record(key)) or {"outcome": "enrich", "code": "contact_waterfall", "at": now.astimezone(ET).strftime("%Y-%m-%d")}
+        rec.update(enrich_tried=now.astimezone(ET).strftime("%Y-%m-%d"), enrich_found="safe" if found else "none")
         if self.rows.get(key) != rec:
             self.rows[key] = rec
             self.changed = True
@@ -891,6 +1109,7 @@ class Options:
     live_check: bool = False
     enrich: bool = True
     max_lookups: int = MAX_LOOKUPS
+    enrich_contacts: int = ENRICH_CONTACTS
     now: datetime | None = None
     warm: list[str] = field(default_factory=list)
     add_buyers: list[dict[str, Any]] = field(default_factory=list)
@@ -917,11 +1136,12 @@ class Funnel:
     verified_buyers_loaded: int = 0
     stop_list_added: int = 0
     work: Counter = field(default_factory=Counter)
+    waterfall: Counter = field(default_factory=Counter)     # the contact waterfall: tries, what it found, what became of the rows
     errors: Counter = field(default_factory=Counter)
 
     def as_dict(self, opts: Options, now: datetime) -> dict[str, Any]:
         return {"at": now.astimezone(ET).isoformat(timespec="seconds"), "dry_run": opts.dry, "offline": opts.offline, "live_check": opts.live_check,
-                "packs": self.packs, "rows": dict(self.rows),
+                "packs": self.packs, "rows": dict(self.rows), "contact_waterfall": dict(self.waterfall),
                 "eligible_now": {"deals": self.eligible["deals"], "partners": self.eligible["partners"]},
                 "appended": {"deals": self.appended["deals"], "partners": self.appended["partners"]},
                 "sms_only": {"listings": self.sms["listings"], "buyers": self.sms["buyers"], "total": self.sms["listings"] + self.sms["buyers"]},
@@ -931,6 +1151,85 @@ class Funnel:
                 "quarantined": self.quarantined, "verified_buyers_loaded": self.verified_buyers_loaded,
                 "signed_deals_only_excluded": len(self.signed_only), "registry": dict(self.registry), "stop_list_added": self.stop_list_added,
                 "work": dict(self.work), "errors": dict(self.errors)}
+
+
+# -- the contact waterfall --------------------------------------------------------------------------------------------------------------
+WATERFALL_SOURCES = frozenset({"hunter", "serper", "tavily", "jina", "firecrawl"})   # where engine.contact_enrichment may find an address
+LOOKUP_DEFINITIVE = frozenset({"no_listing_record", "no_listing_evidence"})          # a lookup that answered: the try is spent
+HOUSE_STOPS = frozenset({"not_for_sale", "listing_agent_changed"})                  # a text would be wasted too: no text until the retry
+HOLD_CODES = frozenset({"check_failed"})                                            # a judge that failed: the found address waits
+_TEAM_WORDS = re.compile(r"(?i)\b(?:team|group|office|offices|realty|realtors?|properties|property|homes|associates|partners|llc|inc|"
+                         r"brokerage|brokers?|agency|real\s+estate|company|the)\b")
+
+
+def person_name(name: Any) -> str:
+    """The agent's full personal name ("Pat Example, REALTOR" -> "Pat Example"), or "" for a team, an office, two people or a first name
+    alone: the waterfall only ever searches one named person (never a guess from part of a name)."""
+    base = " ".join(re.split(r"\s+[-|/–—]\s+|,|\(", str(name or ""))[0].split())
+    toks = [t for t in re.findall(r"[A-Za-z][A-Za-z.'-]*", base) if len(t.strip(".")) > 1]
+    if len(toks) < 2 or _TEAM_WORDS.search(base) or "&" in base or re.search(r"(?i)\band\b", base):
+        return ""
+    return base
+
+
+def office_domain_of(audit: dict[str, Any] | None) -> str:
+    """The listing office's own e-mail domain from the lookup (never free webmail): Hunter's best key for the agent's address there."""
+    office = (audit or {}).get("office") if isinstance((audit or {}).get("office"), dict) else {}
+    email = str(office.get("email") or "").strip().lower()
+    domain = email.rpartition("@")[2]
+    return domain if "@" in email and "." in domain and domain not in na.FREE_MAIL and domain not in pg.FREE else ""
+
+
+def accepts(fn: Any, name: str) -> bool:
+    """Does `fn` take the keyword `name` (or **kwargs)? An optional argument goes only to a version of the function that has it."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def supported_kwargs(fn: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in kwargs.items() if accepts(fn, k)}
+
+
+def verifier_cache_path() -> Path:
+    """The verifier cache engine.contact_enrichment's checks land in (free_lead_sourcing.verify_email: env EMAIL_VERIFY_CACHE, else the
+    verifier's own CACHE_PATH)."""
+    return Path(os.environ.get("EMAIL_VERIFY_CACHE") or ev.CACHE_PATH)
+
+
+@dataclass
+class Stop:
+    """Why a listing stopped on the deal path: bucket (needs_verification | blocked | quarantine | excluded), code, detail (a quarantine's
+    reason text), mark (False = counted only, the ledger is not told: the build itself failed)."""
+    bucket: str
+    code: str
+    detail: str = ""
+    mark: bool = True
+
+
+@dataclass
+class Upgrade:
+    """A listing whose own address can't be cold-mailed, tried once through the contact waterfall (engine.contact_enrichment)."""
+    row: dict[str, Any]
+    lead: Lead                 # `to` is "" (or the unusable address) until the waterfall found one
+    kind: str                  # catch_all | no_email | unverified | invalid | risky_address | stale_brokerage
+    key: str                   # the ledger key the try is recorded on (the text's key for an SMS-section or invalid row)
+    exclude: list[str]         # what the waterfall must not verify again: the catch-all domain, the dead address
+    old: str                   # the row's own address ("" when it has none)
+    sms: bool                  # an SMS-section row: texts() handles it whenever the waterfall does not settle it
+    mode: str                  # "live", or "cache": an address found earlier is fetched again from the cache (dry=True, free)
+
+
+@dataclass
+class Deal:
+    """One listing on its way to the deal queue: the lead, the lookup's record, the public data, the built item, the waterfall try."""
+    lead: Lead
+    audit: dict[str, Any] | None = None
+    public: dict[str, Any] | None = None
+    item: dict[str, Any] | None = None
+    up: Upgrade | None = None
 
 
 class Importer:
@@ -950,6 +1249,13 @@ class Importer:
         self.pending_marks: list[tuple[str, str, str]] = []
         self.dnc: set[str] = set()                              # the true stop list: addresses and @domains (never the bounce list)
         self.bounced: set[str] = set()                          # addresses that hard-bounced: dead addresses, not stopped buyers
+        self.verified: dict[str, dict[str, Any]] = {}           # this run's verifier answers, by address (asked once each)
+        self.registry_rows: list[dict[str, Any]] | None = None  # the registry as this run left it (buyer density reads it)
+        self.density: dict[str, int] | None = None              # verified cash buyers per ZIP, computed once per run
+        self.consumed: set[int] = set()                         # SMS-section rows the waterfall settled: texts() leaves them alone
+        self.places: dict[int, tuple[str, str, str]] = {}       # a row's matched (city, state, ZIP), for its text when it falls back
+        self.ce: Any = None                                     # engine.contact_enrichment, loaded on the first waterfall try
+        self.tries = 0                                          # waterfall calls this run (--enrich-contacts caps them)
 
     # -- setup ----------------------------------------------------------------------------------------------------------------------------
     def stop_list(self) -> tuple[set[str], set[str]]:
@@ -966,8 +1272,10 @@ class Importer:
 
     def run(self) -> dict[str, Any]:
         extra_emails, extra_phones = self.stop_list()            # first: a stop request stands even if a pack then fails to load
-        verify = self.opts.verify or (cache_verifier() if self.opts.offline else online_verifier())
+        cache_only = self.opts.offline or self.opts.dry           # a dry run spends nothing: the verifier's cache only
+        verify = remembered(self.opts.verify or (cache_verifier() if cache_only else online_verifier()), self.verified)
         sections, dupes = load_packs(self.opts.packs, verify=verify)
+        self.reverify(sections, verify)
         self.fun.packs = [p.name for p in self.opts.packs]
         self.fun.rows.update({k: len(sections[k]) for k in SECTIONS})
         if dupes:
@@ -991,22 +1299,73 @@ class Importer:
         self.screen = listing_screen(self.fls)
         if work and self.fls is None:
             self.fun.errors["free_lead_sourcing_unavailable"] += 1
-        elif work:
+            self.fun.blocked["invalid_email"] += len(sections["invalid_listings"])
+        elif work or sections["invalid_listings"]:
+            self.density = self.buyer_density()
             self.listings(sections)
             self.partners(sections)
             self.texts(sections)
-        if sections["invalid_listings"]:
-            self.fun.blocked["invalid_email"] += len(sections["invalid_listings"])
         if not self.opts.dry:
             self.ledger.save(self.now)
         return self.fun.as_dict(self.opts, self.now)
+
+    def reverify(self, sections: dict[str, list[dict[str, Any]]], verify: Callable[[str], dict[str, Any]]) -> None:
+        """Rows the verifier could not confirm (UNVERIFIED_FAIL_CLOSED) get one more, patient, check of each address (an address already
+        checked in this run is not asked again) and move to the section the new verdict says: SAFE to the safe rows, INVALID to the invalid
+        ones, CATCH_ALL stays a text. Still unconfirmed, the row stays where it was (the contact waterfall may find another address)."""
+        groups = (("sms_only_listings", "Agent_Verified_Email", "safe_listings", "invalid_listings"),
+                  ("sms_only_buyers", "Verified_Email", "safe_buyers", "invalid_buyers"))
+        for sec, col, safe_sec, invalid_sec in groups:
+            keep: list[dict[str, Any]] = []
+            for row in sections.get(sec) or []:
+                found = vdp.emails_in(row.get(col, ""))
+                if row.get("email_verdict") != ev.FAIL_CLOSED or not found or all(e in self.verified for e in found):
+                    keep.append(row)                            # (an address asked already in this run would give the same answer)
+                    continue
+                try:
+                    results = {e: verify(e) for e in found}
+                except Exception as exc:                        # noqa: BLE001 - a verifier failure leaves the row unconfirmed
+                    self.fun.errors[f"reverify:{type(exc).__name__}"] += 1
+                    keep.append(row)
+                    continue
+                verdict, checks = row_verdict(row.get(col, ""), results)
+                self.fun.work["reverified"] += 1
+                if verdict == ev.FAIL_CLOSED:
+                    keep.append(row)
+                    continue
+                label = {ev.SAFE: "safe", ev.CATCH_ALL: "catch_all", ev.INVALID: "invalid"}.get(verdict, "other")
+                self.fun.work[f"reverified_{label}"] += 1
+                moved = {**row, "email_verdict": verdict, "email_checks": checks, "reverified": True}
+                target = {ev.SAFE: safe_sec, ev.INVALID: invalid_sec}.get(verdict)
+                if target:
+                    sections.setdefault(target, []).append(moved)
+                else:
+                    keep.append(moved)
+            sections[sec] = keep
+
+    def buyer_density(self) -> dict[str, int] | None:
+        """engine.close_probability.buyer_density_by_zip on the registry as this run left it (one count a run, passed to every deal item the
+        run builds). None when the module is missing or the count fails (the ranker then scores buyer density 0)."""
+        cp = engine_module("close_probability")
+        fn = getattr(cp, "buyer_density_by_zip", None) if cp is not None else None
+        if not callable(fn):
+            return None
+        try:
+            got = fn(registry=self.registry_rows) if self.registry_rows is not None else fn()
+        except Exception as exc:                                # noqa: BLE001 - no density is not a reason to stop the import
+            self.fun.errors[f"buyer_density:{type(exc).__name__}"] += 1
+            return None
+        if isinstance(got, dict):
+            self.fun.work["buyer_density_zips"] = len(got)
+            return got
+        return None
 
     def earlier(self, key: str) -> bool:
         """A row an earlier run already finished (appended, quarantined or queued for texting): counted, never redone."""
         prior = self.ledger.final(key) if self.ledger is not None else None
         if prior is None:
             return False
-        if prior["outcome"] == "quarantined":
+        if prior["outcome"] in ("quarantined", "excluded"):
             self.fun.blocked[prior.get("code") or "other"] += 1
         elif prior["outcome"] == "sms_queued":
             self.fun.already_contacted["sms_queued_earlier"] += 1
@@ -1070,18 +1429,24 @@ class Importer:
                     drop_bounced_email(entry, now_iso)
                 incoming.append((entry, "operator"))
         path = registry_path()
-        doc = load_registry(path)
-        rows = doc["buyers"]
-        counts = upsert(rows, incoming, now_iso)
-        # Only the true stop list removes a buyer (an address, its @domain or a phone; a dead address the row carries counts too).
-        keep = [r for r in rows if not self.stopped([str(r.get("email") or ""), str(r.get("email_bounced") or "")], str(r.get("phone") or ""))]
-        removed = len(rows) - len(keep)
-        swept = 0
-        for r in keep:                                           # a bounce never deletes a row (the operator's typed fields stay)
-            email = str(r.get("email") or "").strip().lower()
-            if self.bounced_email(email) and drop_bounced_email(r, now_iso):
-                dead.add(email)
-                swept += 1
+        # The read-modify-write under the registry file's own lock (this run's lock is already held): enrich_buyers and the liquidity
+        # importer write the same file. A dry run writes nothing, so it takes no lock (and creates no lock file).
+        with contextlib.nullcontext() if self.opts.dry else registry_file_lock():
+            doc = load_registry(path)
+            rows = doc["buyers"]
+            counts = upsert(rows, incoming, now_iso)
+            # Only the true stop list removes a buyer (an address, its @domain or a phone; a dead address the row carries counts too).
+            keep = [r for r in rows if not self.stopped([str(r.get("email") or ""), str(r.get("email_bounced") or "")], str(r.get("phone") or ""))]
+            removed = len(rows) - len(keep)
+            swept = 0
+            for r in keep:                                       # a bounce never deletes a row (the operator's typed fields stay)
+                email = str(r.get("email") or "").strip().lower()
+                if self.bounced_email(email) and drop_bounced_email(r, now_iso):
+                    dead.add(email)
+                    swept += 1
+            if not self.opts.dry and (counts["added"] or counts["updated"] or removed or swept):
+                write_private_json(path, {**doc, "buyers": keep, "updated_at": now_iso})
+        self.registry_rows = keep
         self.fun.registry.update({k: v for k, v in counts.items() if v})
         if removed:
             self.fun.registry["removed_stop_list"] = removed
@@ -1089,13 +1454,15 @@ class Importer:
             self.fun.registry["email_bounced"] = len(dead)
         self.fun.registry["rows"] = len(keep)
         self.fun.verified_buyers_loaded = sum(1 for r in keep if r.get("email") and str(r.get("outreach_class") or "") != SIGNED)
-        if not self.opts.dry and (counts["added"] or counts["updated"] or removed or swept):
-            write_private_json(path, {**doc, "buyers": keep, "updated_at": now_iso})
 
     # -- listings -> the deal queue -------------------------------------------------------------------------------------------------------
     def listings(self, sections: dict[str, list[dict[str, Any]]]) -> None:
+        """SAFE rows down the deal path; rows whose own address can't be cold-mailed through the contact waterfall first (the house is
+        confirmed before anything is spent); one judge (the sender's refusal()) for every built item. A stale brokerage the gate found
+        is quarantined as before and gets its own waterfall try and one more judge."""
         seen_to: set[str] = set()
-        ready: list[Lead] = []
+        ready: list[Deal] = []
+        tries: list[Upgrade] = []
         for row in sorted(sections["safe_listings"], key=lambda r: -esp.priority(r)[0]):
             lead = parse_lead(row)
             if lead is None:
@@ -1115,72 +1482,122 @@ class Importer:
                 self.fun.blocked["same_agent_in_pack"] += 1
                 continue
             seen_to.add(lead.to)
+            if self.left_out(lead, lead.key):
+                continue
             if lead.state == "NJ" or lead.state in na.state_rules().blocked:
                 self.to_quarantine(lead, "blocked_state", "the state is closed to automated outreach")
             elif cold_guard.risky_address(lead.to):
                 self.to_quarantine(lead, "risky_address", "a role, relay or retired address")
+                up = self.candidate(row, dataclasses.replace(lead, to=""), "risky_address", key=lead.key, old=lead.to, sms=False, mode="live")
+                if up is not None:
+                    tries.append(up)
             else:
-                ready.append(lead)
-        built: list[tuple[Lead, dict[str, Any]]] = []
-        for lead in ready:
-            item = self.prepare(lead)
-            if item is not None:
-                built.append((lead, item))
-        eligible: list[tuple[Lead, dict[str, Any]]] = []
-        for (lead, item), (code, bucket) in zip(built, self.judge([it for _, it in built], partner=False)):
-            if bucket == "eligible":
-                eligible.append((lead, item))
-            elif bucket == "quarantine":
-                self.to_quarantine(lead, code or "other", "refused by the sender's gates", item_id=str(item.get("id") or ""))
-            else:
-                self.count(bucket, code or "other")
-                if bucket in ("blocked", "needs_verification"):
-                    self.mark(lead.key, bucket, code or "other")
+                ready.append(Deal(lead=lead))
+        tries += self.waterfall_rows(sections)
+        built = [deal for deal in ready if self.prepare(deal)]
+        for up in sorted(tries, key=lambda u: -u.lead.priority):
+            deal = self.upgrade(up, seen_to)
+            if deal is not None:
+                built.append(deal)
+        eligible, stale = self.settle(built, retry_stale=True)
+        again: list[Deal] = []
+        for up, base in stale:
+            deal = self.upgrade(up, seen_to, base=base)
+            if deal is not None:
+                again.append(deal)
+        eligible += self.settle(again, retry_stale=False)[0]
         self.fun.eligible["deals"] += len(eligible)
-        self.append([it for _, it in eligible], "deals", [lead.key for lead, _ in eligible])
+        self.append_deals(eligible)
         self.flush_quarantine()
 
-    def prepare(self, lead: Lead) -> dict[str, Any] | None:
-        """Lookup -> still for sale with the same agent -> public data -> the pilot's seller screen -> numbers -> the item. None (counted)
-        when the listing stops on the way."""
-        audit, why = self.audit(lead)
+    def left_out(self, lead: Lead, key: str) -> bool:
+        """A house the pilot leaves out (excluded_area: the Ohio point-of-sale suburbs) is counted and marked final: never queued, never
+        texted."""
+        why = excluded_area(zip_code=lead.zip, city=lead.city, state=lead.state, market=lead.market)
+        if not why:
+            return False
+        self.fun.blocked["excluded_area"] += 1
+        self.fun.work[f"excluded_area:{why}"] += 1
+        self.mark(key, "excluded", "excluded_area")
+        return True
+
+    def prepare(self, deal: Deal) -> bool:
+        """Lookup -> still for sale with the same agent, in the house's own place -> public data -> the pilot's seller screen -> numbers ->
+        the item. False (counted, the ledger told) when the listing stops on the way."""
+        stop = self.confirm(deal) or self.screen_deal(deal) or self.build(deal)
+        if stop is None:
+            return True
+        lead = deal.lead
+        if stop.bucket == "quarantine":
+            self.to_quarantine(lead, stop.code, stop.detail)
+        elif stop.bucket == "excluded":
+            self.fun.blocked["excluded_area"] += 1
+            self.mark(lead.key, "excluded", "excluded_area")
+        else:
+            self.count(stop.bucket, stop.code)
+            if stop.mark:
+                self.mark(lead.key, stop.bucket, stop.code)
+        return False
+
+    def confirm(self, deal: Deal) -> Stop | None:
+        """The listing lookup: the house still for sale with the same agent, moved to the listing record's own city / state / ZIP, and
+        that place checked again (a blocked state, an excluded suburb). Sets deal.lead / deal.audit."""
+        audit, matched, why = self.audit(deal.lead)
         if why:
-            self.fun.needs_verification[why] += 1
-            self.mark(lead.key, "needs_verification", why)
-            return None
+            return Stop("needs_verification", why)
+        deal.lead = with_match(deal.lead, matched)
+        deal.audit = audit
         if not_for_sale(audit):
-            self.fun.blocked["not_for_sale"] += 1
-            self.mark(lead.key, "blocked", "not_for_sale")
-            return None
-        if agent_changed(lead, audit):
-            self.fun.needs_verification["listing_agent_changed"] += 1
-            self.mark(lead.key, "needs_verification", "listing_agent_changed")
-            return None
+            return Stop("blocked", "not_for_sale")
+        if agent_changed(deal.lead, audit):
+            return Stop("needs_verification", "listing_agent_changed")
+        lead = deal.lead
+        if lead.matched and (lead.state == "NJ" or lead.state in na.state_rules().blocked):
+            return Stop("quarantine", "blocked_state", "the state is closed to automated outreach")
+        if lead.matched and excluded_area(zip_code=lead.zip, city=lead.city, state=lead.state, market=lead.market):
+            return Stop("excluded", "excluded_area")
+        return None
+
+    def screen_deal(self, deal: Deal) -> Stop | None:
+        """Public data and the pilot's own seller screen (bank / REO, auction, receiver, land bank, institutional owners, iBuyers,
+        government). Sets deal.public."""
+        lead, audit = deal.lead, deal.audit
         public = self.enrich(lead)
         blocked_by_public = bool(public and public.get("block_reason"))
         pilot = None if blocked_by_public else self.pilot_block(lead, audit, public)
         if pilot == PILOT_CHECK_FAILED or ((blocked_by_public or pilot) and self.parcel_list_problem()):
-            self.fun.blocked[PILOT_CHECK_FAILED] += 1            # the screen itself failed: held back and retried, never quarantined
-            self.mark(lead.key, "blocked", PILOT_CHECK_FAILED)
-            return None
+            return Stop("blocked", PILOT_CHECK_FAILED)           # the screen itself failed: held back and retried, never quarantined
         if blocked_by_public:
-            self.to_quarantine(lead, "public_data", str(public.get("block_reason"))[:80])
-            return None
+            return Stop("quarantine", "public_data", str(public.get("block_reason"))[:80])
         if pilot:
-            self.to_quarantine(lead, "pilot_policy", pilot[:80])
-            return None
+            return Stop("quarantine", "pilot_policy", pilot[:80])
+        deal.public = public
+        return None
+
+    def build(self, deal: Deal) -> Stop | None:
+        """The numbers and the item (free_lead_sourcing.build_deal_item with the ranker's inputs and the run's buyer density), checked for
+        the sender's loader. Sets deal.item."""
+        lead, audit, public = deal.lead, deal.audit, deal.public
         uw = self.underwrite(lead, audit, public)
+        facts = self.deal_facts(lead, audit)
+        build = self.fls.build_deal_item
+        kwargs: dict[str, Any] = {"source": SOURCE, "id_prefix": ID_PREFIX, "now": self.now, "public_data": public, "underwriting": uw}
+        if self.density is not None and accepts(build, "buyer_density"):
+            kwargs["buyer_density"] = self.density
         try:
-            item = self.fls.build_deal_item(self.deal_facts(lead, audit), source=SOURCE, id_prefix=ID_PREFIX, now=self.now, public_data=public,
-                                            underwriting=uw)
+            try:
+                item = build(facts, **kwargs)
+            except TypeError as exc:
+                if "buyer_density" not in str(exc) or "buyer_density" not in kwargs:
+                    raise
+                kwargs.pop("buyer_density")                     # an older builder behind a **kwargs wrapper: built without the density
+                item = build(facts, **kwargs)
         except Exception as exc:                                # noqa: BLE001 - one row's build failure never stops the import
-            self.fun.blocked["build_error"] += 1
             self.fun.errors[f"build_deal_item:{type(exc).__name__}"] += 1
-            return None
+            return Stop("blocked", "build_error", mark=False)
         item, problem = clean_item(item, to=lead.to, kind="deal")
         if problem:
-            self.fun.blocked[problem] += 1
-            return None
+            return Stop("blocked", problem, mark=False)
         aud = dict(item.get("audit") or {}) if isinstance(item.get("audit"), dict) else {}
         for k, v in evidence(audit).items():
             if not aud.get(k):
@@ -1188,18 +1605,55 @@ class Importer:
             elif k == "office" and isinstance(aud[k], dict):    # keep the lookup's office fields the build left out (the gate matches the href too)
                 aud[k] = {**v, **{f: x for f, x in aud[k].items() if str(x or "").strip()}}
         item["audit"] = aud
-        item["email_verdict"] = ev.SAFE                        # the pack's verifier called this address safe (chosen_email)
-        return item
+        item["email_verdict"] = ev.SAFE                        # the verifier called this address safe (chosen_email / the waterfall)
+        added = False
+        for k in ("dom", "price_cuts", "units", "sqft", "seller_signal", "distress"):
+            if item.get(k) in (None, "", []) and facts.get(k) not in (None, "", [], 0):
+                item[k] = facts[k]                              # the ranker's inputs ride along, so a later re-rank scores the same facts
+                added = True
+        if added and "close_score" in item:
+            self.rescore(item)
+        if deal.up is not None:
+            item["email_source"] = str((lead.row.get("email_checks") or [{}])[0].get("source") or "contact_enrichment")
+        deal.item = item
+        return None
+
+    def rescore(self, item: dict[str, Any]) -> None:
+        """The builder scored the item before the pack's price-cut count and seller-signal words were on it (it copies a fixed set of
+        inputs): score it again with the same ranker (engine.close_probability.score) and the same buyer density, setting only boost /
+        close_score / close_reasons, as close_probability.rerank_queue would. Without this run's density the builder's score stands."""
+        if self.density is None:
+            return
+        cp = engine_module("close_probability")
+        fn = getattr(cp, "score", None) if cp is not None else None
+        if not callable(fn):
+            return
+        try:
+            got = fn(item, buyer_density=self.density, now=self.now)
+        except Exception as exc:                                # noqa: BLE001 - the builder's own score stands
+            self.fun.errors[f"close_probability:{type(exc).__name__}"] += 1
+            return
+        score = got.get("score") if isinstance(got, dict) else None
+        if isinstance(score, (int, float)) and not isinstance(score, bool):
+            item.update(boost=int(got.get("boost", score)), close_score=int(score), close_reasons=list(got.get("reasons") or []))
+            self.fun.work["rescored"] += 1
 
     def deal_facts(self, lead: Lead, audit: dict[str, Any] | None) -> dict[str, Any]:
-        """What free_lead_sourcing.build_deal_item reads: the pack's facts, the lookup's evidence at the top level (office / broker / raw),
-        and what ranks the opener (price cut, days on market, the seller-signal words, units)."""
+        """What free_lead_sourcing.build_deal_item reads: the pack's facts (in the house's own place once the lookup matched it), the
+        lookup's evidence at the top level (office / broker / raw), and what the closing-probability ranker reads
+        (engine.close_probability.facts): days on market (the larger of the pack's and the live listing's), price cuts (the count),
+        units, living area, the seller-signal words, the pack's market label (the market, when the postal city is a suburb)."""
         listing = (audit or {}).get("listing") if isinstance((audit or {}).get("listing"), dict) else {}
+        live_dom = listing.get("days_on_market")
+        doms = [d for d in (lead.dom, live_dom) if isinstance(d, (int, float)) and not isinstance(d, bool) and d >= 0]
+        market = lead.market or lead.city
         c: dict[str, Any] = {
             "agent_name": lead.agent_name, "agent_email": lead.to, "to": lead.to, "email_verdict": ev.SAFE, "agent_phone": lead.phone,
-            "street": lead.street, "city": lead.city, "state": lead.state, "zip": lead.zip, "market": lead.city, "ask": lead.ask,
-            "dom": lead.dom, "price_cut": lead.cuts > 0, "distress": signal_words(lead.signal), "units": lead.units, "beds": lead.beds,
-            "baths": lead.baths, "sqft": lead.sqft, "year_built": lead.year_built, "description": " ".join(filter(None, (lead.signal, description_of(audit)))),
+            "street": lead.street, "city": lead.city, "state": lead.state, "zip": lead.zip, "market": market, "market_label": market,
+            "ask": lead.ask, "dom": int(max(doms)) if doms else None, "price_cut": lead.cuts > 0, "price_cuts": lead.cuts,
+            "distress": signal_words(lead.signal), "seller_signal": lead.signal, "units": lead.units, "beds": lead.beds,
+            "baths": lead.baths, "sqft": lead.sqft, "year_built": lead.year_built,
+            "description": " ".join(filter(None, (lead.signal, description_of(audit)))),
             "url": str(listing.get("url") or lead.url or ""), "listing_id": str(listing.get("listing_id") or ""),
         }
         if lead.county:
@@ -1207,25 +1661,480 @@ class Importer:
         c.update(evidence(audit))
         return c
 
-    def audit(self, lead: Lead) -> tuple[dict[str, Any] | None, str | None]:
-        """One live listing lookup for the gate's evidence. Every reason it can't be had is a needs_verification code."""
+    def audit(self, lead: Lead) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str | None]:
+        """One live listing lookup for the gate's evidence -> (record, matched {"city", "state", "zip"} or None, None), or (None, None,
+        code). free_lead_sourcing.listing_lookup when it exists (it retries without the city, matches ordinals, and says "error" for a
+        provider failure: audit_error, tried again next run), else listing_audit. Every reason it can't be had is a needs_verification code."""
         if self.opts.offline:
-            return None, "offline"
+            return None, None, "offline"
         if self.provider_refused():
-            return None, "provider_blocked"                     # the listing source refused us: nothing more is asked this run
+            return None, None, "provider_blocked"               # the listing source refused us: nothing more is asked this run
         if self.fun.work["listing_lookups"] >= self.opts.max_lookups:
-            return None, "lookup_budget"
+            return None, None, "lookup_budget"
         self.fun.work["listing_lookups"] += 1
-        try:
-            found = self.fls.listing_audit(lead.street, lead.city, lead.state, lead.zip)
-        except Exception as exc:                                # noqa: BLE001 - a lookup failure is "can't confirm", never a crash
-            self.fun.errors[f"listing_audit:{type(exc).__name__}"] += 1
-            return None, "audit_error"
+        lookup = getattr(self.fls, "listing_lookup", None)
+        matched = None
+        if callable(lookup):
+            try:
+                res = lookup(lead.street, lead.city, lead.state, lead.zip)
+            except Exception as exc:                            # noqa: BLE001 - a lookup failure is "can't confirm", never a crash
+                self.fun.errors[f"listing_lookup:{type(exc).__name__}"] += 1
+                return None, None, "audit_error"
+            status = str(res.get("status") or "") if isinstance(res, dict) else ""
+            if status == "error":
+                kind = str(res.get("error") or "").strip().lower()
+                self.fun.errors[f"listing_lookup:{kind if REASON_CODE.fullmatch(kind) else 'error'}"] += 1   # a short code only, never text
+                return None, None, "provider_blocked" if self.provider_refused() else "audit_error"     # both retried next run
+            found = res.get("audit") if status == "ok" else None
+            matched = res.get("matched") if status == "ok" and isinstance(res.get("matched"), dict) else None
+        else:
+            try:
+                found = self.fls.listing_audit(lead.street, lead.city, lead.state, lead.zip)
+            except Exception as exc:                            # noqa: BLE001
+                self.fun.errors[f"listing_audit:{type(exc).__name__}"] += 1
+                return None, None, "audit_error"
         if not isinstance(found, dict):
-            return None, "provider_blocked" if self.provider_refused() else "no_listing_record"
+            return None, None, "provider_blocked" if self.provider_refused() else "no_listing_record"
         if not evidence(found):
-            return None, "no_listing_evidence"
-        return found, None
+            return None, None, "no_listing_evidence"
+        return found, matched, None
+
+    # -- the contact waterfall: which rows ------------------------------------------------------------------------------------------------
+    def waterfall_mode(self, key: str) -> str | None:
+        """"live" when the row was never tried or its last try is ENRICH_RETRY_DAYS old; "cache" when a try found a SAFE address the deal
+        path could not take yet (fetched again from the cache, for free); None = wait."""
+        rec = self.ledger.enrich_record(key) if self.ledger is not None else {}
+        try:
+            tried = datetime.strptime(str(rec.get("enrich_tried") or ""), "%Y-%m-%d").date()
+        except ValueError:
+            return "live"
+        if self.now.astimezone(ET).date() - tried >= timedelta(days=ENRICH_RETRY_DAYS):
+            return "live"
+        return "cache" if rec.get("enrich_found") == "safe" else None
+
+    def candidate(self, row: dict[str, Any], lead: Lead, kind: str, *, key: str, old: str, sms: bool, mode: str) -> Upgrade | None:
+        """An Upgrade for a row the waterfall may try: --enrich-contacts on, an agent named in full with a brokerage or a city to go with
+        the name (never a bare name: no people search), and the exclusions (the catch-all domain, the dead address)."""
+        if self.opts.enrich_contacts <= 0:
+            return None
+        if not person_name(lead.agent_name):
+            self.fun.waterfall["skipped:no_full_name"] += 1
+            return None
+        if not (lead.brokerage or lead.city):
+            self.fun.waterfall["skipped:no_context"] += 1
+            return None
+        exclude: list[str] = []
+        for address in vdp.emails_in(row.get("Agent_Verified_Email", "")) + ([old] if old else []):
+            domain = address.rpartition("@")[2]
+            exclude.append(address)
+            if kind in ("catch_all", "stale_brokerage") and domain not in na.FREE_MAIL and domain not in pg.FREE:
+                exclude.append(domain)                          # catch-all (or the old brokerage) is the domain's: never asked again
+        return Upgrade(row=row, lead=lead, kind=kind, key=key, exclude=list(dict.fromkeys(exclude)), old=old, sms=sms, mode=mode)
+
+    def waterfall_rows(self, sections: dict[str, list[dict[str, Any]]]) -> list[Upgrade]:
+        """The SMS-section rows (CATCH_ALL or no address, still UNVERIFIED after the patient check) and the INVALID rows the waterfall may
+        try. A row that is not tried stays where it was: texts() handles the SMS rows, an INVALID row is counted invalid_email."""
+        out: list[Upgrade] = []
+        for sec in ("sms_only_listings", "invalid_listings"):
+            for row in sorted(sections.get(sec) or [], key=lambda r: -esp.priority(r)[0]):
+                up = self.sms_candidate(row, invalid=sec == "invalid_listings")
+                if up is not None:
+                    out.append(up)
+                elif sec == "invalid_listings" and id(row) not in self.consumed:
+                    self.fun.blocked["invalid_email"] += 1
+        return out
+
+    def sms_candidate(self, row: dict[str, Any], *, invalid: bool) -> Upgrade | None:
+        """One SMS-section / INVALID row -> an Upgrade, or None. The text's own screens run first (a row they stop is counted by
+        texts(), as before); a row already queued for texting gets one try, the next after ENRICH_RETRY_DAYS."""
+        verdict = str(row.get("email_verdict") or "")
+        addresses = vdp.emails_in(row.get("Agent_Verified_Email", ""))
+        if invalid or verdict == ev.INVALID:
+            kind = "invalid"
+        elif verdict == ev.CATCH_ALL:
+            kind = "catch_all" if addresses else "no_email"
+        elif verdict == ev.FAIL_CLOSED:
+            kind = "unverified"
+        else:
+            return None
+        lead = lead_from(row, "")
+        if lead is None:
+            return None
+        digits = esp.textable_phone(row.get("Agent_Phone"))[1]
+        key = hashed("sms-listing", esp.street_key(lead.street), lead.zip, digits)
+        sms = kind != "invalid"
+        final = self.ledger.final(key) if self.ledger is not None else None
+        if final is not None and (final["outcome"] != "sms_queued" or not sms):
+            if not sms:                                         # texts() never sees an INVALID row: it is counted here
+                self.earlier(key)
+                self.consumed.add(id(row))
+            return None
+        if self.opts.enrich_contacts <= 0 or esp.listing_check(row, self.rec, self.warm_keys) or screen_problem(row, self.screen):
+            return None
+        if digits and self.stopped([], digits):
+            return None
+        if not sms and self.left_out(lead, key):
+            self.consumed.add(id(row))
+            return None
+        if sms and excluded_area(zip_code=lead.zip, city=lead.city, state=lead.state, market=lead.market):
+            return None                                         # texts() marks it excluded
+        mode = self.waterfall_mode(key)
+        if mode is None:
+            rec = self.ledger.enrich_record(key) if self.ledger is not None else {}
+            if rec.get("outcome") in ("blocked", "needs_verification") and rec.get("code") in HOUSE_STOPS:
+                self.consumed.add(id(row))                      # the last lookup said not for sale / another agent: no text yet
+                self.count(str(rec["outcome"]), str(rec["code"]))
+            return None
+        return self.candidate(row, lead, kind, key=key, old=addresses[0] if addresses else "", sms=sms, mode=mode)
+
+    # -- the contact waterfall: one try ---------------------------------------------------------------------------------------------------
+    def upgrade(self, up: Upgrade, seen_to: set[str], base: Deal | None = None) -> Deal | None:
+        """Confirm the house (unless `base` already did: a stale brokerage the judge found), try the waterfall, build the item with the
+        address it found. None when the try ends here (settled, or the row falls back to what it was)."""
+        if not self.can_try(up):
+            return None
+        deal = base if base is not None else Deal(lead=up.lead)
+        deal.up = up
+        if base is None:
+            stop = self.confirm(deal) or self.screen_deal(deal)
+            if stop is not None:
+                self.house_stopped(up, deal, stop)
+                return None
+        if up.sms:
+            self.places[id(up.row)] = (deal.lead.city, deal.lead.state, deal.lead.zip)
+        found = self.waterfall(up, deal)
+        if found is None:
+            return None
+        row = with_found(up.row, found)
+        lead = dataclasses.replace(deal.lead, row=row, to=found["email"], key=hashed("listing", esp.street_key(deal.lead.street),
+                                                                                       esp.zip5(up.row), found["email"]))
+        prior = self.ledger.final(lead.key) if self.ledger is not None else None
+        if prior is not None:
+            code = str(prior.get("code") or "other")
+            if prior["outcome"] == "quarantined" and quarantine_scope(code) == "address" and code != "stop_list":
+                self.lost(up, f"refused_{code}")                # that address was refused before: the row falls back
+                return None
+            self.earlier(lead.key)                              # this agent + house was finished by an earlier run
+            self.settled(up, found=True)
+            return None
+        hit = esp.email_agent_check({"Agent_Verified_Email": found["email"]}, self.rec)
+        if hit:
+            self.lost(up, f"already_contacted:{contact_skip(hit)[1]}")
+            return None
+        if found["email"] in seen_to:
+            self.lost(up, "same_agent_in_pack")
+            return None
+        seen_to.add(found["email"])
+        deal.lead = lead
+        stop = self.build(deal)
+        if stop is not None:
+            self.hold(up, stop.bucket, stop.code)               # a SAFE address the build could not take yet: tried again from the cache
+            return None
+        return deal
+
+    def waterfall(self, up: Upgrade, deal: Deal) -> dict[str, str] | None:
+        """engine.contact_enrichment.find_agent_email for the agent (dry=True under --dry-run, --offline or a cache recall: nothing is
+        spent). Returns {"email", "source", "evidence_url", "provider"} for a SAFE_TO_EMAIL address found on an allowed page that clears
+        every rule here, else None (the outcome recorded)."""
+        lead = deal.lead
+        fn = self.finder()
+        if fn is None:                                          # can_try checked it; kept so a module that vanished mid-run is safe
+            self.lost(up, "unavailable", note=False)
+            return None
+        dry = bool(self.opts.dry or self.opts.offline or up.mode == "cache")
+        office = office_domain_of(deal.audit)
+        office_name = str(((deal.audit or {}).get("office") or {}).get("name") or "") if isinstance((deal.audit or {}).get("office"), dict) else ""
+        call = supported_kwargs(fn, {"brokerage": lead.brokerage or office_name or None, "office_domain": office or None,
+                                     "city": lead.city or None, "state": lead.state or None, "phone": lead.phone or None, "dry": dry,
+                                     "now": self.now, "exclude": list(up.exclude), "want_email": True, "want_phone": False})
+        if dry and "dry" not in call:
+            self.fun.errors["find_agent_email_has_no_dry_mode"] = 1      # a version with no dry mode is never called when nothing may be spent
+            self.lost(up, "no_dry_mode", note=False)
+            return None
+        self.fun.waterfall["tried_cache_only" if dry else "tried"] += 1
+        live = not dry
+        try:
+            res = fn(person_name(lead.agent_name), **call)
+        except Exception as exc:                                # noqa: BLE001 - one failed try never stops the import
+            self.fun.errors[f"find_agent_email:{type(exc).__name__}"] += 1
+            self.lost(up, "error", note=live)
+            return None
+        for code in (res.get("reasons") if isinstance(res, dict) and isinstance(res.get("reasons"), list) else []):
+            if isinstance(code, str) and REASON_CODE.fullmatch(code.lower()):
+                self.fun.waterfall[f"reason:{code.lower()}"] += 1        # contract A's own codes (caps, a catch-all domain ...): codes only
+        problem = self.found_problem(res, up)
+        if problem is not None:
+            self.fun.waterfall[f"found:{problem}"] += 1
+            verifier_failed = problem == "unverified" or "verifier_unavailable" in (res.get("reasons") or [] if isinstance(res, dict) else [])
+            if problem == "stop_list":
+                self.dead_stop(up)                              # the agent's other address is on the stop list: no text either
+            elif up.mode == "cache":
+                self.lost(up, problem, note=True, keep_date=True)
+            else:
+                self.lost(up, problem, note=live and not verifier_failed)   # the verifier could not answer: not a real try, asked again soon
+            return None
+        self.fun.waterfall["found:safe"] += 1
+        if live:
+            self.ledger_note(up.key, found=True)
+        email = str(res["email"]).strip().lower()
+        source = str(res.get("source") or "").strip().lower()
+        return {"email": email, "source": source, "evidence_url": str(res.get("evidence_url") or "").strip(),
+                "provider": self.verifier_provider(email)}
+
+    def finder(self) -> Callable[..., Any] | None:
+        """engine.contact_enrichment.find_agent_email, loaded once (None, counted, when the module or the function is missing)."""
+        if self.ce is None:
+            self.ce = engine_module("contact_enrichment") or False
+        fn = getattr(self.ce, "find_agent_email", None) if self.ce else None
+        if not callable(fn):
+            self.fun.errors["contact_enrichment_unavailable"] = 1
+            return None
+        return fn
+
+    def can_try(self, up: Upgrade) -> bool:
+        """One of this run's --enrich-contacts tries is left and the waterfall can run: checked BEFORE the listing lookup, so no lookup is
+        spent on a row the waterfall can't try (the row then stays where it was, tried on a later run). Offline no house can be confirmed,
+        so no try is used at all."""
+        why = ("offline" if self.opts.offline else "budget" if self.tries >= self.opts.enrich_contacts
+               else "unavailable" if self.finder() is None
+               else "verifier_down" if not self.opts.dry and self.verifier_down() else "")
+        if why:
+            self.fun.waterfall[f"skipped:{why}"] += 1
+            self.lost(up, why, note=False, count=False)
+            return False
+        self.tries += 1
+        return True
+
+    def verifier_down(self) -> bool:
+        """engine.free_lead_sourcing.verifier_down(): the e-mail verifier failed closed several times in a row in this process (every
+        provider out of credit or unreachable), so nothing a paid search found could be verified SAFE: no try is spent until it answers."""
+        fn = getattr(self.fls, "verifier_down", None)
+        try:
+            return bool(fn()) if callable(fn) else False
+        except Exception:                                       # noqa: BLE001 - an unreadable breaker is not a down verifier
+            return False
+
+    def found_problem(self, res: Any, up: Upgrade) -> str | None:
+        """Why an answer can't be used, as a code (None = a SAFE_TO_EMAIL address found on an allowed page, clear of every rule)."""
+        if not isinstance(res, dict):
+            return "bad_result"
+        email = str(res.get("email") or "").strip().lower()
+        if not email:
+            return "none"
+        verdict = str(res.get("verdict") or "")
+        if verdict != ev.SAFE:
+            return {ev.CATCH_ALL: "catch_all", ev.INVALID: "invalid"}.get(verdict, "unverified")
+        if str(res.get("provenance") or "").strip().lower() != "found":
+            return "not_found_on_a_page"
+        if str(res.get("source") or "").strip().lower() not in WATERFALL_SOURCES:
+            return "source_not_allowed"
+        if not re.fullmatch(vdp.EMAIL_RE, email):
+            return "bad_address"
+        domain = email.rpartition("@")[2]
+        if email == up.old or email in up.exclude or domain in up.exclude:
+            return "same_address"
+        if self.stopped([email]):
+            return "stop_list"
+        if self.bounced_email(email):
+            return "bounced"
+        if cold_guard.risky_address(email):
+            return "risky_address"
+        url = str(res.get("evidence_url") or "").strip()
+        host = re.sub(r"^www\.", "", re.sub(r"^[a-z][a-z0-9+.-]*://", "", url.lower()).split("/")[0].split(":")[0])
+        denied = getattr(self.ce, "denied_host", None) if self.ce else None
+        try:
+            if host and callable(denied) and denied(host):
+                return "denied_evidence"                        # a people-search site, a portal or a social network: never a source
+        except Exception:                                       # noqa: BLE001 - a check that can't run refuses the answer
+            return "denied_evidence"
+        return None
+
+    def verifier_provider(self, email: str) -> str:
+        """Which verifier said SAFE (read from the verifier's cache, nothing asked), else "contact_enrichment"."""
+        got = cache_verifier(verifier_cache_path())(email)
+        return str(got.get("provider") or "contact_enrichment") if got.get("verdict") == ev.SAFE else "contact_enrichment"
+
+    # -- the contact waterfall: what becomes of the row -----------------------------------------------------------------------------------
+    def ledger_note(self, key: str, *, found: bool, keep_date: bool = False) -> None:
+        if self.ledger is None:
+            return
+        if keep_date and self.ledger.enrich_record(key).get("enrich_tried"):
+            rec = dict(self.ledger.enrich_record(key))
+            rec["enrich_found"] = "safe" if found else "none"
+            if self.ledger.rows.get(key) != rec:
+                self.ledger.rows[key] = rec
+                self.ledger.changed = True
+            return
+        self.ledger.note_enrich(key, found, self.now)
+
+    def lost(self, up: Upgrade, why: str, *, note: bool = True, keep_date: bool = False, count: bool = True) -> None:
+        """The try did not settle the row: it falls back to what it was (a text for an SMS-section row, invalid_email for an INVALID row;
+        a risky / stale row stays quarantined under its old address). `note` records the try (enrich_tried) when one was really made;
+        count=False: the reason is counted by the caller already."""
+        if count:
+            self.fun.waterfall[f"fell_back:{why.split(':')[0]}"] += 1
+        if note:
+            self.ledger_note(up.key, found=False, keep_date=keep_date)
+        if up.kind == "invalid":
+            self.fun.blocked["invalid_email"] += 1
+            self.consumed.add(id(up.row))
+
+    def settled(self, up: Upgrade, *, found: bool) -> None:
+        """The row is done with: texts() leaves it alone."""
+        self.consumed.add(id(up.row))
+        if found:
+            self.ledger_note(up.key, found=True, keep_date=True)
+
+    def hold(self, up: Upgrade, bucket: str, code: str) -> None:
+        """A SAFE address the deal path can't take yet (needs verification, a check that failed): no text this run, the ledger keeps
+        "found", and the next run fetches the address again from the cache."""
+        if up.kind in ("risky_address", "stale_brokerage"):
+            self.fun.waterfall[f"lost_after_found:{code}"] += 1          # its old address stays quarantined: one try only
+            return
+        self.consumed.add(id(up.row))
+        self.count(bucket if bucket in ("blocked", "needs_verification") else "needs_verification", code)
+        self.mark(up.key, bucket if bucket in ("blocked", "needs_verification") else "needs_verification", code)
+        self.ledger_note(up.key, found=True, keep_date=True)
+        self.fun.waterfall["held"] += 1
+
+    def dead_stop(self, up: Upgrade) -> None:
+        """The agent's other address is on the stop list: the person asked us to stop, so the row is never e-mailed or texted."""
+        self.fun.waterfall["stopped_agent"] += 1
+        if up.kind in ("risky_address", "stale_brokerage"):
+            return
+        self.consumed.add(id(up.row))
+        self.fun.blocked["stop_list"] += 1
+        self.mark(up.key, "quarantined", "stop_list")
+
+    def house_stopped(self, up: Upgrade, deal: Deal, stop: Stop) -> None:
+        """The house stopped before the waterfall (nothing spent on it). A lookup that could not run leaves the row as it was (tried again
+        next run); a lookup that answered spends the try; a house that can't be mailed (not for sale, another agent) gets no text either
+        until the retry; a quarantined or excluded house is final."""
+        lead = deal.lead
+        if up.sms:
+            self.places[id(up.row)] = (lead.city, lead.state, lead.zip)
+        if up.kind in ("risky_address", "stale_brokerage"):
+            self.fun.waterfall[f"house:{stop.code}"] += 1                # already counted (and quarantined) under its old address
+            return
+        if stop.bucket == "quarantine":
+            self.consumed.add(id(up.row))
+            self.to_quarantine(dataclasses.replace(lead, to=up.old), stop.code, stop.detail, key=up.key)
+        elif stop.bucket == "excluded":
+            self.consumed.add(id(up.row))
+            self.fun.blocked["excluded_area"] += 1
+            self.mark(up.key, "excluded", "excluded_area")
+        elif stop.code in HOUSE_STOPS:
+            self.consumed.add(id(up.row))
+            self.count(stop.bucket, stop.code)
+            self.mark(up.key, stop.bucket, stop.code)
+            self.ledger_note(up.key, found=False)
+        else:
+            self.lost(up, f"house_{stop.code}", note=stop.code in LOOKUP_DEFINITIVE)
+
+    def judged(self, deal: Deal, code: str | None, bucket: str) -> None:
+        """What the sender's refusal() said about an item built with a waterfall address (eligible items are appended elsewhere)."""
+        up, lead = deal.up, deal.lead
+        assert up is not None
+        code = code or "other"
+        if bucket == "quarantine":
+            if quarantine_scope(code) == "listing":             # the house itself (bank-owned, a blocked state): never mailed or texted
+                again = up.kind in ("risky_address", "stale_brokerage")        # already counted under its old address
+                self.to_quarantine(lead, code, "refused by the sender's gates", item_id=str((deal.item or {}).get("id") or ""), count=not again)
+                if not again:
+                    self.consumed.add(id(up.row))
+                    self.pending_marks.append((up.key, "quarantined", code))
+                return
+            self.to_quarantine(lead, code, "refused by the sender's gates", item_id=str((deal.item or {}).get("id") or ""), count=False)
+            if code == "stop_list":
+                self.dead_stop(up)
+            else:
+                self.lost(up, f"refused_{code}")              # the found address is quarantined; the row falls back
+            return
+        if bucket == "needs_verification" or code in HOLD_CODES:
+            self.hold(up, bucket, code)
+            return
+        self.lost(up, f"refused_{code}")
+
+    def settle(self, built: list[Deal], *, retry_stale: bool) -> tuple[list[Deal], list[tuple[Upgrade, Deal]]]:
+        """One judge for every built item -> (eligible deals, stale-brokerage deals that get a waterfall try)."""
+        eligible: list[Deal] = []
+        stale: list[tuple[Upgrade, Deal]] = []
+        for deal, (code, bucket) in zip(built, self.judge([d.item or {} for d in built], partner=False)):
+            if bucket == "eligible":
+                eligible.append(deal)
+            elif deal.up is not None:
+                self.judged(deal, code, bucket)
+            elif bucket == "quarantine":
+                self.to_quarantine(deal.lead, code or "other", "refused by the sender's gates", item_id=str((deal.item or {}).get("id") or ""))
+                if code == "stale_brokerage" and retry_stale:
+                    up = self.candidate(deal.lead.row, deal.lead, "stale_brokerage", key=deal.lead.key, old=deal.lead.to, sms=False,
+                                        mode="live")
+                    if up is not None:
+                        stale.append((up, deal))
+            else:
+                self.count(bucket, code or "other")
+                if bucket in ("blocked", "needs_verification"):
+                    self.mark(deal.lead.key, bucket, code or "other")
+        return eligible, stale
+
+    def append_deals(self, deals: list[Deal]) -> None:
+        """Append the eligible items; then, only for a waterfall item that is now in the queue, mark the agent's / the street's SMS-queue
+        rows upgraded (so nobody gets a text and an e-mail) and close the row's own ledger key."""
+        written = self.append([d.item or {} for d in deals], "deals", [d.lead.key for d in deals])
+        ups = [d for d in deals if d.up is not None]
+        if not ups:
+            return
+        if self.opts.dry:
+            for d in ups:
+                self.consumed.add(id(d.up.row))
+                self.fun.waterfall["would_upgrade"] += 1
+            return
+        queued = self.queued_deals() if written else set()
+        for d in ups:
+            up = d.up
+            self.consumed.add(id(up.row))
+            item = d.item or {}
+            if not written or not ({str(item.get("id") or "")} | {f"{item.get('to')}|{na.normalize_street(item.get('street'))}"}) & queued:
+                self.fun.waterfall["not_in_queue"] += 1           # nothing marked: the next run tries again (its answer is cached)
+                continue
+            if up.kind not in ("risky_address", "stale_brokerage"):
+                self.mark(up.key, "appended", "deals_enriched")  # the text's key: never texted now (a risky / stale key stays quarantined)
+            self.ledger_note(up.key, found=True, keep_date=True)
+            self.fun.waterfall["upgraded"] += 1
+            self.mark_sms_upgraded(d)
+
+    def queued_deals(self) -> set[str]:
+        """Every deal-queue item's id and "to|street", read back after the append."""
+        try:
+            doc = na.read_json(na.QUEUE_PATH, {}) or {}
+        except Exception as exc:                                # noqa: BLE001 - can't read it back: nothing is marked upgraded
+            self.fun.errors[f"queue_read:{type(exc).__name__}"] += 1
+            return set()
+        out: set[str] = set()
+        for it in (doc.get("items") if isinstance(doc, dict) else doc) or []:
+            if isinstance(it, dict):
+                out.add(str(it.get("id") or ""))
+                out.add(f"{str(it.get('to') or '').strip().lower()}|{na.normalize_street(it.get('street'))}")
+        return out - {""}
+
+    def mark_sms_upgraded(self, deal: Deal) -> None:
+        """free_lead_sourcing.sms_queue_mark_upgraded for the agent (the phone, the old address) and the street: every pending text to that
+        agent or about that house is marked upgraded (it matches ANY key given; a name only ever matches buyer rows, so none is passed)."""
+        fn = getattr(self.fls, "sms_queue_mark_upgraded", None)
+        if not callable(fn):
+            self.fun.errors["sms_queue_mark_upgraded_unavailable"] = 1
+            return
+        lead, up = deal.lead, deal.up
+        assert up is not None
+        kwargs = supported_kwargs(fn, {"phone": lead.phone or None, "email": up.old or None, "street": lead.street,
+                                       "zip_code": lead.zip or None, "city": lead.city or None, "state": lead.state or None,
+                                       "reason": "upgraded_to_email", "now": self.now})     # the street only at this house's own place
+        try:
+            n = fn(**kwargs)
+        except Exception as exc:                                # noqa: BLE001 - the e-mail is queued already; the text is left to the operator
+            self.fun.errors[f"sms_queue_mark_upgraded:{type(exc).__name__}"] += 1
+            return
+        self.fun.waterfall["sms_rows_upgraded"] += int(n) if isinstance(n, int) and not isinstance(n, bool) else 0
 
     def provider_refused(self) -> bool:
         """free_lead_sourcing.provider_blocked(): the listing provider refused us (or robots.txt does not allow the lookup), so every
@@ -1407,31 +2316,38 @@ class Importer:
             out.append((code, bucket_of(code, live=self.live)))
         return out
 
-    def append(self, items: list[dict[str, Any]], queue: str, keys: list[str]) -> None:
+    def append(self, items: list[dict[str, Any]], queue: str, keys: list[str]) -> bool:
+        """free_lead_sourcing.append_items (UNHELD), the keys marked appended. True when the queue file was written."""
         if not items:
-            return
+            return False
         if self.opts.dry:
             self.fun.appended[queue] += len(items)               # what a real run would append: nothing is written and nothing is marked
-            return
+            return False
         try:
             res = self.fls.append_items(items, queue=queue, hold=False)
         except Exception as exc:                                # noqa: BLE001 - e.g. the queue lock timed out: nothing is marked, the next run retries
             self.fun.errors[f"append_items:{type(exc).__name__}"] += 1
-            return
+            return False
         added = res.get("added") if isinstance(res, dict) else None
         self.fun.appended[queue] += int(added if isinstance(added, (int, float)) else len(items))
         if isinstance(res, dict) and res.get("skipped_dupes"):
             self.fun.work[f"{queue}_already_in_queue"] += int(res["skipped_dupes"])      # landed there between the check and the write
         for key in keys:
             self.mark(key, "appended", queue)
+        return True
 
-    def to_quarantine(self, lead: Lead, code: str, detail: str, *, item_id: str = "") -> None:
-        self.fun.blocked[code] += 1
-        self.fun.quarantined += 1
+    def to_quarantine(self, lead: Lead, code: str, detail: str, *, item_id: str = "", key: str | None = None, count: bool = True) -> None:
+        """A quarantine row (written by flush_quarantine) and the ledger key (`key`, else the lead's) marked once it is written. count=False:
+        the row itself is counted elsewhere (an address the waterfall found and the gate refused, the row then falls back to a text)."""
+        if count:
+            self.fun.blocked[code] += 1
+            self.fun.quarantined += 1
+        else:
+            self.fun.waterfall[f"quarantined_found:{code}"] += 1
         self.quarantine.append({"to": lead.to, "street": lead.street, "city": lead.city, "state": lead.state, "zip": lead.zip,
                                 "reason": f"{code}: {detail}"[:200], "scope": quarantine_scope(code), "source": SOURCE, "id": item_id or None,
                                 "agent_name": lead.agent_name})
-        self.pending_marks.append((lead.key, "quarantined", code))
+        self.pending_marks.append((key or lead.key, "quarantined", code))
 
     def flush_quarantine(self) -> None:
         rows, marks = self.quarantine, self.pending_marks
@@ -1453,6 +2369,8 @@ class Importer:
         seen_phones: set[str] = set()
 
         for row in sorted(sections["sms_only_listings"], key=lambda r: -esp.priority(r)[0]):
+            if id(row) in self.consumed:
+                continue                                        # the contact waterfall settled it (counted there)
             if row.get("email_verdict") != ev.CATCH_ALL:
                 self.fun.needs_verification["email_unverified"] += 1
                 continue
@@ -1468,12 +2386,21 @@ class Importer:
             if self.stopped([], digits):
                 self.fun.blocked["stop_list"] += 1
                 continue
-            key = hashed("sms-listing", esp.street_key(street), zip_code, digits)
+            key = hashed("sms-listing", esp.street_key(street), zip_code, digits)        # the pack's ZIP: the same key every run
             if self.earlier(key):
                 continue
             outside = screen_problem(row, self.screen)
             if outside:
                 self.count(*outside)
+                continue
+            market = city
+            if id(row) in self.places:                          # the lookup matched the house: its own city / state / ZIP from here on
+                city, state, zip_code = self.places[id(row)]
+            why = excluded_area(zip_code=zip_code, city=city, state=state, market=market)
+            if why:
+                self.fun.blocked["excluded_area"] += 1
+                self.fun.work[f"excluded_area:{why}"] += 1
+                self.mark(key, "excluded", "excluded_area")
                 continue
             if digits in seen_phones:
                 self.fun.blocked["same_phone_in_pack"] += 1
@@ -1492,7 +2419,7 @@ class Importer:
             score, why = esp.priority(row)
             seen_phones.add(digits)
             out.append(("listings", key, {"kind": "listing", "phone": display, "email": next(iter(vdp.emails_in(row.get("Agent_Verified_Email", ""))), ""),
-                                          "street": street, "city": city, "state": state, "zip": zip_code, "agent_name": agent, "market": city,
+                                          "street": street, "city": city, "state": state, "zip": zip_code, "agent_name": agent, "market": market,
                                           "url": str(row.get("Source_URL") or "").strip(), "text": text, "reason": "catch_all", "source": SOURCE,
                                           "priority": score, "why": why}))
         for row in sections["sms_only_buyers"]:
@@ -1557,6 +2484,8 @@ class Importer:
                 self.fun.already_contacted["sms_already_queued"] += int(res["skipped_dupes"])
             if isinstance(res, dict) and res.get("skipped_stop"):
                 self.fun.blocked["stop_list"] += int(res["skipped_stop"])
+            if isinstance(res, dict) and res.get("skipped_emailed"):
+                self.fun.already_contacted["sms_agent_being_emailed"] += int(res["skipped_emailed"])   # nobody gets a text AND an e-mail
             for key, _ in batch:
                 self.mark(key, "sms_queued", "sms")
 
@@ -1575,6 +2504,45 @@ def run_lock(*, dry: bool) -> Iterator[None]:
             fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
             raise TimeoutError("another research-pack import is running") from exc
+        try:
+            yield
+        finally:
+            with contextlib.suppress(Exception):
+                fcntl.flock(fh, fcntl.LOCK_UN)
+    finally:
+        fh.close()
+
+
+def registry_lock_path() -> Path:
+    """state/verified_buyers.json.lock: the lock every writer of the buyer registry takes (scripts/enrich_buyers.py,
+    scripts/import_buyer_liquidity_pack.py and this importer)."""
+    reg = registry_path()
+    return reg.with_name(f"{reg.name}.lock")
+
+
+def _pause(seconds: float) -> None:
+    time.sleep(seconds)
+
+
+@contextlib.contextmanager
+def registry_file_lock(timeout: float | None = None) -> Iterator[None]:
+    """The registry file's own lock (fcntl flock), taken AFTER this importer's run lock: the order scripts/enrich_buyers.py takes them in,
+    so the two never wait on each other in a circle. Another writer holding it is waited for up to `timeout` seconds
+    (REGISTRY_LOCK_SECONDS), then TimeoutError: the run stops before it writes the registry or anything after it."""
+    wait = REGISTRY_LOCK_SECONDS if timeout is None else timeout
+    path = registry_lock_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(path, "a+")
+    try:
+        deadline = time.monotonic() + max(0.0, wait)
+        while True:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"{path.name} is held by another writer; nothing was written") from None
+                _pause(0.2)
         try:
             yield
         finally:
@@ -1608,7 +2576,7 @@ def options_from(args: argparse.Namespace) -> Options:
         if not p.exists():
             raise InputError(f"no such pack: {p.name}")
     if not packs:
-        packs = [p for p in (DEFAULT_PACK, WAVE2_PACK) if p.exists()]
+        packs = [p for p in DEFAULT_PACKS if p.exists()]
     buyers: list[Any] = []
     for text in args.add_buyer:
         try:
@@ -1640,9 +2608,11 @@ def options_from(args: argparse.Namespace) -> Options:
         raise InputError("no research pack found: pass --pack PATH")
     if args.max_lookups < 0:
         raise InputError("--max-lookups must be 0 or more")
+    if args.enrich_contacts < 0:
+        raise InputError("--enrich-contacts must be 0 or more")
     return Options(packs=packs, dry=args.dry_run, offline=args.offline, live_check=args.live_check, enrich=not args.no_enrich,
-                   max_lookups=args.max_lookups, now=now, warm=list(args.warm), add_buyers=buyers, suppress_phones=phones,
-                   suppress_emails=emails, reason=args.reason or "")
+                   max_lookups=args.max_lookups, enrich_contacts=args.enrich_contacts, now=now, warm=list(args.warm), add_buyers=buyers,
+                   suppress_phones=phones, suppress_emails=emails, reason=args.reason or "")
 
 
 def summary_lines(s: dict[str, Any]) -> list[str]:
@@ -1669,6 +2639,7 @@ def summary_lines(s: dict[str, Any]) -> list[str]:
         f"{reg.get('updated', 0)}, removed by the stop list {reg.get('removed_stop_list', 0)}, bounced addresses dropped "
         f"{reg.get('email_bounced', 0)})",
         f"signed_deals_only_excluded: {s['signed_deals_only_excluded']}",
+        f"contact_waterfall: {codes(s.get('contact_waterfall') or {})}",
         f"work: {codes(s['work'])}; stop list +{s['stop_list_added']}",
     ] + ([f"errors: {codes(s['errors'])}"] if s["errors"] else [])
 
@@ -1682,6 +2653,8 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--live-check", action="store_true", help="judge eligibility with every mailbox's Gmail Sent and live DNS")
     ap.add_argument("--no-enrich", action="store_true", help="skip the public-data enrichment")
     ap.add_argument("--max-lookups", type=int, default=MAX_LOOKUPS, metavar="N", help="live listing lookups at most (%(default)s)")
+    ap.add_argument("--enrich-contacts", type=int, default=ENRICH_CONTACTS, metavar="N",
+                    help="contact-waterfall tries for listings whose own address can't be mailed (%(default)s; 0 = off)")
     ap.add_argument("--add-buyer", action="append", default=[], metavar="JSON", help="a buy-box reply to add to the registry (repeatable)")
     ap.add_argument("--buyers-file", type=Path, metavar="PATH", help="a JSON list (or {\"buyers\": [...]}) of buy-box replies")
     ap.add_argument("--suppress-phone", action="append", default=[], metavar="PHONE", help="put a phone on the stop list (needs --reason)")

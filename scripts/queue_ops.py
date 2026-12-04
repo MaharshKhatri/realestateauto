@@ -13,6 +13,11 @@ it, write it atomically (temp file + fsync + rename), release. Nothing is sent a
     python scripts/queue_ops.py remove ID [ID ...] [--queue ...]            (deletes the items; use hold when you only want them paused)
     python scripts/queue_ops.py pacing [--apply] [--dry-run] [--json]       (per-mailbox pacing from engine/free_lead_sourcing.py; --apply writes
                                                                               mailbox_holds.json / primary_reserve.json, --dry-run shows what it would)
+    python scripts/queue_ops.py rerank [--apply] [--json]                   (close-probability ranker, engine/close_probability.py: re-scores the
+                                                                              unsent research-pack and refill deals with the buyer density the
+                                                                              refill and the hooks use (repeat company buyers included); without
+                                                                              --apply nothing is written; --apply sets only boost / close_score /
+                                                                              close_reasons)
 
 Fields that decide whether a state may be mailed (`attorney_cleared`) and the do-not-send flags (`held`, `hand_only`) are checked: `attorney_cleared` may only
 be set to the boolean true, `hand_only` needs a reason string, and `held` is changed with hold / release (it is derived from the hold list).
@@ -152,6 +157,58 @@ def pacing_table(rows: list[dict[str, Any]]) -> list[str]:
     return ["  ".join(c.ljust(w) for c, w in zip(cols, widths)).rstrip()] + ["  ".join(v.ljust(w) for v, w in zip(row, widths)).rstrip() for row in cells]
 
 
+def repeat_buyers() -> list[dict[str, Any]]:
+    """The repeat company buyers the refill, build_deal_item and the runner's rerank hook count in buyer density
+    (engine/free_lead_sourcing._repeat_buyer_rows: engine/buyer_sourcing.py's cache and local files only, no request and no write). This
+    command scores with the very same rows, so it and the hooks compute one density and never undo each other's boosts. Re-read on every
+    call (a fresh process reads them once anyway). Unreadable = a plain error: scoring without them would write boosts the next hook run
+    turns back."""
+    try:
+        fls = importlib.import_module("engine.free_lead_sourcing")
+        rows = fls._repeat_buyer_rows(refresh=True)
+    except Exception as exc:                                    # noqa: BLE001 - reported as a plain error (exit 2), never a traceback
+        raise ValueError(f"rerank needs the repeat company buyers engine/free_lead_sourcing.py counts, which could not be read "
+                         f"({type(exc).__name__})") from exc
+    return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
+
+def op_rerank(now: Any, *, apply: bool = False) -> dict[str, Any]:
+    """engine/close_probability.rerank_queue(now, dry=not apply, extra_buyers=repeat_buyers()): a dry run (counts, nothing written) unless
+    --apply, over the same buyer density the refill and the hooks use (engine/free_lead_sourcing.rerank). The modules are loaded here, not
+    when queue_ops starts, so every other subcommand works without them; a failure inside them (a damaged queue or sender state included)
+    is a plain error (exit 2) naming only the exception type. Adds "repeat_buyers": how many such rows were counted."""
+    try:
+        cp = importlib.import_module("engine.close_probability")
+    except Exception as exc:                                    # noqa: BLE001 - reported as a plain error (exit 2), never a traceback
+        raise ValueError(f"rerank needs engine/close_probability.py, which could not be loaded ({type(exc).__name__})") from exc
+    extra = repeat_buyers()
+    try:
+        res = cp.rerank_queue(now, dry=not apply, extra_buyers=extra)
+    except (ValueError, TimeoutError, OSError):
+        raise                                                   # already plain (e.g. the queue lock timed out): main() prints it
+    except Exception as exc:                                    # noqa: BLE001 - a bug or a damaged file there is reported by type only
+        raise ValueError(f"rerank failed inside engine/close_probability.py ({type(exc).__name__})") from exc
+    return {**res, "repeat_buyers": len(extra)} if isinstance(res, dict) else res
+
+
+def rerank_lines(res: dict[str, Any]) -> list[str]:
+    """The rerank counts as a few plain lines (counts and component names only: never a street, an address or a price)."""
+    head = "(dry run: nothing written) " if res.get("dry") else ("written: " if res.get("written") else "nothing changed: ")
+    tiers = res.get("tiers") or {}
+    parts = res.get("parts_nonzero") or {}
+    return [
+        f"{head}scored {res.get('scored', 0)} of {res.get('items', 0)} queue items ({', '.join(res.get('sources') or [])}); "
+        f"changed {res.get('changed', 0)}, unchanged {res.get('unchanged', 0)}",
+        f"skipped: other source {res.get('skipped_other_source', 0)}, already sent {res.get('skipped_sent', 0)}, "
+        f"dead / done {res.get('skipped_done', 0)}",
+        "tiers: " + ", ".join(f"{t} {tiers.get(t, 0)}" for t in ("A", "B", "C", "D"))
+        + f"; score min {_pacing_cell(res.get('score_min'))}, median {_pacing_cell(res.get('score_median'))}, max {_pacing_cell(res.get('score_max'))}",
+        f"buyer ZIPs {res.get('buyer_zips', 0)} (registry {res.get('registry', '-')}, partners {res.get('partners', '-')}, "
+        f"repeat company buyers {res.get('repeat_buyers', '-')}); ranker settings ignored {res.get('ranker_problems', 0)}",
+        "items with points from: " + (", ".join(f"{k} {v}" for k, v in parts.items()) or "-"),
+    ]
+
+
 def op_list(which: str | None, held_only: bool, state: str | None) -> list[str]:
     rows = []
     for name, loader in (("deals", na.load_queue), ("partners", na.load_partner_queue)):
@@ -198,6 +255,9 @@ def main(argv: list[str] | None = None) -> int:
     pc.add_argument("--apply", action="store_true", help="apply the pacing plan")
     pc.add_argument("--dry-run", action="store_true", help="show what --apply would change; write nothing")
     pc.add_argument("--json", action="store_true")
+    rr = sub.add_parser("rerank")
+    rr.add_argument("--apply", action="store_true", help="write boost / close_score / close_reasons (without it: a dry run that writes nothing)")
+    rr.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     try:
         if a.cmd == "list":
@@ -231,6 +291,9 @@ def main(argv: list[str] | None = None) -> int:
                     applied = res["applied"]
                     shown = (", ".join(f"{k}={_pacing_cell(v)}" for k, v in applied.items()) if isinstance(applied, dict) else _pacing_cell(applied))
                     print(f"(dry run) would apply: {shown}" if a.dry_run else f"applied: {shown}")
+        elif a.cmd == "rerank":
+            res = op_rerank(na.now_et(), apply=a.apply)
+            print(json.dumps(res, indent=1, default=str) if a.json else "\n".join(rerank_lines(res)))
     except (ValueError, TimeoutError, OSError) as exc:
         print(f"queue_ops: {exc}", file=sys.stderr)
         return 2

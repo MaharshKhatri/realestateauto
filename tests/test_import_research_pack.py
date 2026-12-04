@@ -76,10 +76,12 @@ def evidence_for(office="Example Realty"):
                         "agent_name": "Test Agent", "agent_email": "agent@example-realty.com"}}
 
 
-def make_fls(na, *, audits=None, refusals=None):
+def make_fls(na, *, audits=None, refusals=None, lookups=None):
     """A stand-in for engine/free_lead_sourcing.py with its contract's names and shapes; it writes the queues the way the real one does
-    (the sender's queue lock and atomic writer), so a rerun sees what the first run appended."""
-    calls = {"check": [], "append": [], "sms": [], "quarantine": [], "audit": [], "build": [], "rehab": []}
+    (the sender's queue lock and atomic writer), so a rerun sees what the first run appended. `lookups` ({street: listing_lookup answer, or
+    a callable returning one}) adds listing_lookup (status ok / no_record / error, the matched city / state / ZIP); without it only the
+    older listing_audit exists."""
+    calls = {"check": [], "append": [], "sms": [], "quarantine": [], "audit": [], "build": [], "rehab": [], "lookup": [], "upgraded": []}
     fake = types.ModuleType("engine.free_lead_sourcing")
     fake.MAX_UNITS = 4
     fake.policy = lambda: {"price_min": 60_000, "price_max": 230_000, "min_dom": 45}
@@ -87,6 +89,22 @@ def make_fls(na, *, audits=None, refusals=None):
     def listing_audit(street, city, state, zip_code):
         calls["audit"].append(street)
         return (audits or {}).get(street)
+
+    if lookups is not None:
+        def listing_lookup(street, city, state, zip_code):
+            calls["lookup"].append((street, city, state, zip_code))
+            got = lookups.get(street)
+            got = got() if callable(got) else got
+            return dict(got) if got else {"status": "no_record", "audit": None, "error": None, "matched": None}
+        fake.listing_lookup = listing_lookup
+
+    def sms_queue_mark_upgraded(*, phone=None, email=None, street=None, name=None, reason="upgraded_to_email", now=None, dry=False,
+                                zip_code=None, city=None, state=None):
+        queued = [i.get("street") for i in (na.read_json(na.QUEUE_PATH, {}) or {}).get("items") or []]     # what the deal queue holds NOW
+        calls["upgraded"].append({"phone": phone, "email": email, "street": street, "name": name, "reason": reason, "queued": queued,
+                                  "place": (zip_code, city, state)})
+        return 1
+    fake.sms_queue_mark_upgraded = sms_queue_mark_upgraded
 
     def body(c):
         return f"Hi {str(c.get('agent_name') or 'there').split()[0]},\n\nI'm an investor looking at {c['street']}. Is it still available?\n\n{TAIL}"
@@ -184,8 +202,28 @@ def irp(na, tmp_path, monkeypatch):
     enricher.enrich = lambda record, budget_seconds=60.0: {"public_data": {"geo": {"state_fips": "39", "county_fips": "061"}, "parcel": {"owner_kind": "individual"},
                                                                            "block_reason": None, "fmr": {"rents": {"3": 1400}}, "velocity": {"haircut_pct": 0.0}}}
     monkeypatch.setitem(sys.modules, "engine.public_data_enricher", enricher)
+    monkeypatch.setitem(sys.modules, "engine.contact_enrichment", make_ce())       # the waterfall never reaches the real providers here
     mod.uw_calls = uw_calls
     return mod
+
+
+def make_ce(answers=None):
+    """A stand-in for engine/contact_enrichment.py (contract A's find_agent_email): every call recorded, an empty answer unless `answers`
+    names the agent."""
+    calls: list[dict] = []
+    ce = types.ModuleType("engine.contact_enrichment")
+
+    def find_agent_email(name, *, brokerage=None, office_domain=None, city=None, state=None, phone=None, dry=False, now=None, exclude=(),
+                         want_email=True, want_phone=None):
+        calls.append({"name": name, "brokerage": brokerage, "office_domain": office_domain, "city": city, "state": state, "dry": dry,
+                      "exclude": list(exclude), "want_phone": want_phone})
+        return dict((answers or {}).get(name) or {"email": None, "verdict": None, "phone": None, "provenance": None, "source": None,
+                                                   "evidence_url": None, "checked": 0, "spent": {}, "reasons": []})
+
+    ce.find_agent_email = find_agent_email
+    ce.denied_host = lambda host: any(d in str(host) for d in ("example-people-search.com", "example-portal.com"))
+    ce.calls = calls
+    return ce
 
 
 def install(monkeypatch, fake):
@@ -585,6 +623,7 @@ def test_offline_mode_spends_no_lookup_and_reads_only_the_verifier_cache(irp, na
     fake = install(monkeypatch, make_fls(na, audits={"123 Example St": evidence_for()}))
     s = run(irp, write_pack(tmp_path), offline=True)
     assert not fake.calls["audit"] and s["needs_verification"]["offline"] == 3 and not queue_items(na)
+    assert s["contact_waterfall"] == {"skipped:offline": 2}                  # offline no house can be confirmed: no waterfall try is used
     verify = irp.cache_verifier(tmp_path / "missing.db")
     assert verify("someone@example.com")["provider"] == "offline_cache_miss" and verify("someone@example.com")["verdict"] == "UNVERIFIED_FAIL_CLOSED"
 
@@ -748,3 +787,397 @@ def test_a_pack_that_names_only_the_city_gets_the_pilot_state():
     assert irp.with_market_state({"Market": "Indianapolis"})["Market"] == "Indianapolis, IN"
     assert irp.with_market_state({"Market": "Cincinnati, OH"})["Market"] == "Cincinnati, OH"
     assert irp.with_market_state({"Market": "Toledo"})["Market"] == "Toledo"
+
+
+# -- 2026-12-03: every pack, the listing lookup's own place, tier-2 markets, excluded areas, the contact waterfall, patient checks, the
+# -- ranker's inputs and the registry lock ------------------------------------------------------------------------------------------------
+def ok_lookup(audit=None, *, city="Cincinnati", state="OH", zip_="45211"):
+    """listing_lookup's answer for a matched house: the evidence and the listing's OWN city / state / ZIP."""
+    return {"status": "ok", "audit": audit or evidence_for(), "error": None, "matched": {"city": city, "state": state, "zip": zip_}}
+
+
+def agent_evidence(agent, email="", office="Example Homes Realty", office_email="office@example-homes.com"):
+    found = evidence_for(office=office)
+    found["office"] = {"name": office, "email": office_email}
+    found["listing"] = {**found["listing"], "agent_name": agent, "agent_email": email}
+    return found
+
+
+def safe_found(email, source="serper", url="https://example-homes.com/team/text-agent"):
+    return {"email": email, "verdict": SAFE, "phone": None, "provenance": "found", "source": source, "evidence_url": url, "checked": 1,
+            "spent": {"serper": 1}, "reasons": []}
+
+
+def only(doc_sections):
+    """A pack with only the given sections filled (the rest empty)."""
+    doc = {k: [] for k in ("safe_listings", "sms_only_listings", "invalid_listings", "safe_buyers", "sms_only_buyers", "invalid_buyers", "title_rails")}
+    doc.update(doc_sections)
+    return doc
+
+
+def ledger_rows(irp):
+    return json.loads(irp.ledger_path().read_text())["rows"]
+
+
+def test_every_existing_default_pack_is_read_in_order(irp, monkeypatch, tmp_path):
+    paths = {name: tmp_path / name for name in ("ready.json", "wave2.md", "wave2_partial.md", "wave3.md")}
+    for name in ("ready.json", "wave2.md", "wave3.md"):                                     # the partial wave-2 pack is not there
+        paths[name].write_text("x")
+    monkeypatch.setattr(irp, "DEFAULT_PACKS", tuple(paths.values()))
+    args = types.SimpleNamespace(pack=None, add_buyer=[], buyers_file=None, now=None, suppress_phone=[], suppress_email=[], reason="",
+                                 max_lookups=30, enrich_contacts=20, dry_run=True, offline=False, live_check=False, no_enrich=False, warm=[])
+    opts = irp.options_from(args)
+    assert opts.packs == [paths["ready.json"], paths["wave2.md"], paths["wave3.md"]] and opts.enrich_contacts == 20
+    assert [p.name for p in irp.DEFAULT_PACKS[:0]] == [] and {p.name for p in (irp.WAVE2_PARTIAL, irp.WAVE3_PACK)} == {"dec2_wave2_partial.md", "dec2_wave3_pack.md"}
+    with pytest.raises(irp.InputError):
+        irp.options_from(types.SimpleNamespace(**{**vars(args), "enrich_contacts": -1}))
+
+
+def test_a_suburb_labelled_row_matched_without_the_city_uses_the_listings_own_city(irp, na, tmp_path, monkeypatch):
+    """The pack's MARKET label is not the postal city: listing_lookup (which retries without the city) answers with the house's own city,
+    and the item, the public-data record, the quarantine and the county all use it from then on."""
+    fake = install(monkeypatch, make_fls(na, lookups={"123 Example St": ok_lookup(city="Cheviot"),
+                                                      "456 Sample Ave": ok_lookup(city="Bexley", zip_="43209")},
+                                         refusals={"second@example-realty.com": ("permanent", "pre-send gate [reo]: bank-owned")}))
+    records = []
+    enricher = types.ModuleType("engine.public_data_enricher")
+    enricher.enrich = lambda record, budget_seconds=60.0: records.append(dict(record)) or {"public_data": {"parcel": {"owner_kind": "individual"}}}
+    monkeypatch.setitem(sys.modules, "engine.public_data_enricher", enricher)
+    doc = pack_doc()
+    doc["safe_listings"] = doc["safe_listings"][:2]
+    s = run(irp, write_pack(tmp_path, doc))
+    assert fake.calls["lookup"][0] == ("123 Example St", "Cincinnati", "OH", "45211")              # asked with the pack's label
+    [item] = queue_items(na)
+    assert item["city"] == "Cheviot" and item["state"] == "OH" and s["appended"]["deals"] == 1
+    c = fake.calls["build"][0]["c"]
+    assert c["city"] == "Cheviot" and c["market"] == "Cincinnati" and c["county"] == "Hamilton" and c["county_fips"] == "39061"
+    assert records[0]["city"] == "Cheviot" and records[0]["county_fips"] == "39061"
+    quarantined = [r for batch in fake.calls["quarantine"] for r in batch]
+    assert [(r["street"], r["city"], r["zip"]) for r in quarantined] == [("456 Sample Ave", "Bexley", "43209")]
+    assert not fake.calls["audit"]                                                                 # listing_lookup, never the older call
+
+
+def test_an_error_lookup_is_retryable_and_never_final(irp, na, tmp_path, monkeypatch):
+    answers = {"123 Example St": {"status": "error", "audit": None, "error": "TimeoutError", "matched": None}}
+    fake = install(monkeypatch, make_fls(na, lookups=answers))
+    doc = pack_doc()
+    doc["safe_listings"] = doc["safe_listings"][:1]
+    pack = write_pack(tmp_path, doc)
+    s = run(irp, pack)
+    assert s["needs_verification"]["audit_error"] == 1 and s["errors"]["listing_lookup:timeouterror"] == 1 and not queue_items(na)
+    assert {r["outcome"] for r in ledger_rows(irp).values() if r.get("code") == "audit_error"} == {"needs_verification"}
+    answers["123 Example St"] = ok_lookup()                                                         # the provider answers again
+    s2 = run(irp, pack)
+    assert s2["appended"]["deals"] == 1 and [i["street"] for i in queue_items(na)] == ["123 Example St"]
+    assert [c[0] for c in fake.calls["lookup"]].count("123 Example St") == 2                    # asked again: an error is never final
+
+
+def test_tier_two_market_rows_get_their_state_county_and_fips(irp, na, tmp_path, monkeypatch):
+    for label, state in (("Cleveland", "OH"), ("Akron", "OH"), ("Dayton", "OH"), ("Milwaukee", "WI"), ("Detroit", "MI"), ("Cincinnati", "OH")):
+        assert irp.with_market_state({"Market": label})["Market"] == f"{label}, {state}"
+    assert irp.MARKET_STATES["milwaukee"] == "WI" and irp.PILOT_COUNTIES["akron"] == ("Summit", "39153") and irp.PILOT_FIPS["26163"] == "Wayne"
+    assert irp.policy_market_tables({})[0] == {k: v[0] for k, v in irp.FALLBACK_MARKETS.items()}       # no policy: the three tier-1 cities only
+    fake = install(monkeypatch, make_fls(na, lookups={"12 Example Ave": ok_lookup(city="Akron", zip_="44306")}))
+    s = run(irp, write_pack(tmp_path, only({"safe_listings": [listing("12 Example Ave", "akron.agent@example-realty.com", market="Akron, OH",
+                                                                                        zip_="44306", agent="Akron Agent", phone="(330) 555-0120")]})))
+    c = fake.calls["build"][0]["c"]
+    assert (c["state"], c["county"], c["county_fips"], c["market"]) == ("OH", "Summit", "39153", "Akron") and s["appended"]["deals"] == 1
+
+
+def test_an_excluded_area_row_is_final_never_queued_and_never_texted(irp, na, tmp_path, monkeypatch):
+    """The Ohio point-of-sale suburbs: a ZIP on the policy's exclude_zips stops a row before any lookup, and a postal city on
+    exclude_cities (known once the lookup matched the house) stops it after; both are final, never queued, never texted."""
+    fake = install(monkeypatch, make_fls(na, lookups={"40 Example Rd": ok_lookup(city="Garfield Heights", zip_="44105")}))
+    doc = only({"safe_listings": [listing("40 Example Rd", "one@example-realty.com", market="Cleveland, OH", zip_="44105", agent="One Agent"),
+                                  listing("41 Example Rd", "two@example-realty.com", market="Cleveland, OH", zip_="44112", agent="Two Agent")],
+                "sms_only_listings": [listing("42 Example Rd", "three@example-homes.com", market="Cleveland, OH", zip_="44112", verdict=CATCH,
+                                              phone="(216) 555-0121", agent="Three Agent")]})
+    pack = write_pack(tmp_path, doc)
+    s = run(irp, pack)
+    assert s["blocked"]["excluded_area"] == 3 and not queue_items(na) and not [r for b in fake.calls["sms"] for r in b]
+    assert [c[0] for c in fake.calls["lookup"]] == ["40 Example Rd"]                                # the excluded ZIPs spent no lookup
+    assert sum(1 for r in ledger_rows(irp).values() if r["outcome"] == "excluded") == 3
+    s2 = run(irp, pack)
+    assert s2["blocked"]["excluded_area"] == 3 and len(fake.calls["lookup"]) == 1 and not [r for b in fake.calls["sms"] for r in b]
+    assert irp.excluded_area(zip_code="44105", city="Cleveland", state="OH", market="Cleveland") is None
+    assert irp.excluded_area(zip_code="44119", city="Cleveland", state="OH", market="Cleveland") == "policy"      # the policy alone (exclude_zips)
+    qp = sys.modules["engine.quant_pricing"]
+    monkeypatch.setattr(qp, "pilot_market_for", lambda **kw: (_ for _ in ()).throw(RuntimeError("policy unreadable")))
+    assert irp.excluded_area(zip_code="44105", city="Garfield Heights", state="OH", market="Cleveland") == "oh_pos_suburb"   # the sniper's list
+    monkeypatch.setitem(sys.modules, "bom_price_drop_sniper", None)
+    assert irp.excluded_area(zip_code="44105", city="Cleveland", state="OH", market="Cleveland") == "check_failed"     # neither can tell: out
+    assert irp.excluded_area(zip_code="46201", city="Indianapolis", state="IN", market="Indianapolis") is None
+
+
+def test_a_catch_all_row_upgraded_by_the_waterfall_becomes_a_deal_and_its_texts_are_marked_only_after_the_append(irp, na, tmp_path, monkeypatch):
+    row = listing("321 Example Ave", "catchall@example-homes.com", verdict=CATCH, phone="(513) 555-0102", agent="Text Agent")
+    fake = install(monkeypatch, make_fls(na, lookups={"321 Example Ave": ok_lookup(agent_evidence("Text Agent"), city="Cheviot")}))
+    ce = make_ce({"Text Agent": safe_found("text.agent@example-mail.example")})
+    monkeypatch.setitem(sys.modules, "engine.contact_enrichment", ce)
+    s = run(irp, write_pack(tmp_path, only({"sms_only_listings": [row]})))
+    [item] = queue_items(na)
+    assert item["street"] == "321 Example Ave" and item["to"] == "text.agent@example-mail.example" and item["email_verdict"] == SAFE
+    assert item["city"] == "Cheviot" and item["email_source"] == "contact_enrichment:serper"
+    assert ce.calls[0]["exclude"] == ["catchall@example-homes.com", "example-homes.com"] and ce.calls[0]["dry"] is False
+    assert ce.calls[0]["office_domain"] == "example-homes.com" and ce.calls[0]["city"] == "Cheviot" and ce.calls[0]["want_phone"] is False
+    assert not [r for b in fake.calls["sms"] for r in b]                                           # no text for a house we e-mail
+    [mark] = fake.calls["upgraded"]
+    assert mark["queued"] == ["321 Example Ave"]                                                    # marked only once the item was in the queue
+    assert (mark["phone"], mark["email"], mark["street"]) == ("(513) 555-0102", "catchall@example-homes.com", "321 Example Ave")
+    assert mark["place"] == ("45211", "Cheviot", "OH")                                             # the street only at this house's place
+    assert s["contact_waterfall"]["upgraded"] == 1 and s["contact_waterfall"]["tried"] == 1 and s["appended"]["deals"] == 1
+    sms_key = irp.hashed("sms-listing", "321 example", "45211", "5135550102")
+    assert ledger_rows(irp)[sms_key]["outcome"] == "appended" and ledger_rows(irp)[sms_key]["enrich_found"] == "safe"
+    again = run(irp, write_pack(tmp_path, only({"sms_only_listings": [row]})))                     # a rerun: nothing more, nothing asked
+    assert len(ce.calls) == 1 and again["already_contacted"]["already_queued"] == 1 and len(queue_items(na)) == 1
+
+
+def test_a_failed_append_never_marks_the_texts_upgraded(irp, na, tmp_path, monkeypatch):
+    row = listing("321 Example Ave", "catchall@example-homes.com", verdict=CATCH, phone="(513) 555-0102", agent="Text Agent")
+    fake = make_fls(na, lookups={"321 Example Ave": ok_lookup(agent_evidence("Text Agent"))})
+    fake.append_items = lambda items, *, queue, hold=False: (_ for _ in ()).throw(TimeoutError("the queue lock is busy"))
+    install(monkeypatch, fake)
+    monkeypatch.setitem(sys.modules, "engine.contact_enrichment", make_ce({"Text Agent": safe_found("text.agent@example-mail.example")}))
+    s = run(irp, write_pack(tmp_path, only({"sms_only_listings": [row]})))
+    assert not fake.calls["upgraded"] and s["errors"]["append_items:TimeoutError"] == 1 and s["contact_waterfall"]["not_in_queue"] == 1
+    assert not [r for b in fake.calls["sms"] for r in b]                                           # held: retried next run, no text meanwhile
+
+
+def test_a_catch_all_answer_stays_a_text_and_the_next_try_waits_two_weeks(irp, na, tmp_path, monkeypatch):
+    row = listing("321 Example Ave", "catchall@example-homes.com", verdict=CATCH, phone="(513) 555-0102", agent="Text Agent")
+    fake = install(monkeypatch, make_fls(na, lookups={"321 Example Ave": ok_lookup(agent_evidence("Text Agent"), city="Cheviot")}))
+    catch = {**safe_found("text@example-homes2.com", source="hunter"), "verdict": CATCH}
+    ce = make_ce({"Text Agent": catch})
+    monkeypatch.setitem(sys.modules, "engine.contact_enrichment", ce)
+    pack = write_pack(tmp_path, only({"sms_only_listings": [row]}))
+    s = run(irp, pack)
+    [text] = [r for b in fake.calls["sms"] for r in b]
+    assert text["street"] == "321 Example Ave" and text["city"] == "Cheviot" and text["market"] == "Cincinnati" and not queue_items(na)
+    assert s["contact_waterfall"]["found:catch_all"] == 1 and s["sms_only"]["listings"] == 1 and not fake.calls["upgraded"]
+    rec = ledger_rows(irp)[irp.hashed("sms-listing", "321 example", "45211", "5135550102")]
+    assert rec["outcome"] == "sms_queued" and rec["enrich_found"] == "none" and rec["enrich_tried"] == "2026-12-02"
+    s2 = run(irp, pack)                                                                            # within 14 days: no try, no lookup
+    assert len(ce.calls) == 1 and len(fake.calls["lookup"]) == 1 and s2["already_contacted"]["sms_queued_earlier"] == 1
+    later = irp.run_import(irp.Options(packs=[pack], now=datetime(2026, 12, 17, 15, 0, tzinfo=timezone.utc)))
+    assert len(ce.calls) == 2 and later["contact_waterfall"]["tried"] == 1                          # 15 days on: one more try
+
+
+def test_the_waterfall_never_texts_or_mails_a_stopped_agent_and_reads_only_its_cache_on_a_dry_run(irp, na, tmp_path, monkeypatch):
+    row = listing("321 Example Ave", "catchall@example-homes.com", verdict=CATCH, phone="(513) 555-0102", agent="Text Agent")
+    fake = install(monkeypatch, make_fls(na, lookups={"321 Example Ave": ok_lookup(agent_evidence("Text Agent"))}))
+    ce = make_ce({"Text Agent": safe_found("text.agent@example-mail.example")})
+    monkeypatch.setitem(sys.modules, "engine.contact_enrichment", ce)
+    pack = write_pack(tmp_path, only({"sms_only_listings": [row]}))
+    before = sorted(str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*"))
+    dry = run(irp, pack, dry=True)
+    assert ce.calls[0]["dry"] is True and dry["contact_waterfall"]["would_upgrade"] == 1 and dry["appended"]["deals"] == 1
+    assert sorted(str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*")) == before and not fake.calls["upgraded"]
+    st = na.load_state()
+    st["do_not_contact"] = ["text.agent@example-mail.example"]
+    na.save_state(st)
+    s = run(irp, pack)
+    assert s["blocked"]["stop_list"] == 1 and s["contact_waterfall"]["stopped_agent"] == 1
+    assert not queue_items(na) and not [r for b in fake.calls["sms"] for r in b]                    # the person asked us to stop: no text either
+
+
+def test_the_waterfall_skips_teams_bare_names_and_spends_nothing_when_off_or_out_of_tries(irp, na, tmp_path, monkeypatch):
+    rows = [listing(f"{n} Example Ave", f"agent{n}@example-homes.com", verdict=CATCH, phone=f"(513) 555-01{n}", agent=agent)
+            for n, agent in ((31, "The Sample Team"), (32, "Pat"), (33, "Quinn Example"), (34, "Lee Example"))]
+    lookups = {f"{n} Example Ave": ok_lookup(agent_evidence(a)) for n, a in ((33, "Quinn Example"), (34, "Lee Example"))}
+    fake = install(monkeypatch, make_fls(na, lookups=lookups))
+    ce = make_ce()
+    monkeypatch.setitem(sys.modules, "engine.contact_enrichment", ce)
+    s = run(irp, write_pack(tmp_path, only({"sms_only_listings": rows})), enrich_contacts=1)
+    assert [c["name"] for c in ce.calls] == ["Quinn Example"] and s["contact_waterfall"]["skipped:no_full_name"] == 2
+    assert s["contact_waterfall"]["skipped:budget"] == 1 and len(fake.calls["lookup"]) == 1      # no lookup spent past the tries
+    assert s["sms_only"]["listings"] == 4                                                           # every row is still texted
+    ce.calls.clear()
+    off = run(irp, write_pack(tmp_path, only({"sms_only_listings": rows})), enrich_contacts=0)
+    assert not ce.calls and not off["contact_waterfall"]
+
+
+def test_a_risky_address_and_a_stale_brokerage_each_get_one_waterfall_try(irp, na, tmp_path, monkeypatch):
+    rows = [listing("51 Example Ave", "info@example-realty.com", agent="Role Agent", phone="(513) 555-0151"),
+            listing("52 Example Ave", "stale@example-old-brokerage.com", agent="Stale Agent", phone="(513) 555-0152")]
+    lookups = {"51 Example Ave": ok_lookup(agent_evidence("Role Agent")), "52 Example Ave": ok_lookup(agent_evidence("Stale Agent"))}
+    unread = ("permanent", "pre-send gate [stale_brokerage]: e-mail domain doesn't match current brokerage; site doesn't name it")
+    fake = install(monkeypatch, make_fls(na, lookups=lookups, refusals={"stale@example-old-brokerage.com": unread}))
+    ce = make_ce({"Role Agent": safe_found("role.agent@example-mail.example"), "Stale Agent": safe_found("stale.agent@example-homes.com")})
+    monkeypatch.setitem(sys.modules, "engine.contact_enrichment", ce)
+    s = run(irp, write_pack(tmp_path, only({"safe_listings": rows})), live_check=True)
+    assert sorted(i["to"] for i in queue_items(na)) == ["role.agent@example-mail.example", "stale.agent@example-homes.com"]
+    quarantined = {r["to"]: r["scope"] for b in fake.calls["quarantine"] for r in b}
+    assert quarantined == {"info@example-realty.com": "address", "stale@example-old-brokerage.com": "address"}      # the old addresses stay closed
+    excl = {c["name"]: c["exclude"] for c in ce.calls}
+    assert excl == {"Role Agent": ["info@example-realty.com"], "Stale Agent": ["stale@example-old-brokerage.com", "example-old-brokerage.com"]}
+    assert s["contact_waterfall"]["upgraded"] == 2 and len(fake.calls["upgraded"]) == 2
+    again = run(irp, write_pack(tmp_path, only({"safe_listings": rows})), live_check=True)
+    assert len(ce.calls) == 2 and again["already_contacted"]["already_queued"] == 2 and len(queue_items(na)) == 2
+
+
+def test_a_found_address_the_gate_cannot_clear_yet_is_held_and_fetched_again_from_the_cache(irp, na, tmp_path, monkeypatch):
+    row = listing("321 Example Ave", "catchall@example-homes.com", verdict=CATCH, phone="(513) 555-0102", agent="Text Agent")
+    wait = ("hold", "pre-send gate [unverified_brokerage]: no brokerage record yet")
+    fake = install(monkeypatch, make_fls(na, lookups={"321 Example Ave": ok_lookup(agent_evidence("Text Agent"))},
+                                         refusals={"text.agent@example-mail.example": wait}))
+    ce = make_ce({"Text Agent": safe_found("text.agent@example-mail.example")})
+    monkeypatch.setitem(sys.modules, "engine.contact_enrichment", ce)
+    pack = write_pack(tmp_path, only({"sms_only_listings": [row]}))
+    s = run(irp, pack)
+    assert s["needs_verification"]["unverified_brokerage"] == 1 and s["contact_waterfall"]["held"] == 1
+    assert not queue_items(na) and not [r for b in fake.calls["sms"] for r in b]                    # held: no text while the e-mail waits
+    install(monkeypatch, make_fls(na, lookups={"321 Example Ave": ok_lookup(agent_evidence("Text Agent"))}))
+    s2 = run(irp, pack)
+    assert ce.calls[1]["dry"] is True and s2["contact_waterfall"]["tried_cache_only"] == 1          # recalled from the cache, nothing spent
+    assert [i["to"] for i in queue_items(na)] == ["text.agent@example-mail.example"] and s2["contact_waterfall"]["upgraded"] == 1
+
+
+def test_an_unconfirmed_row_gets_one_patient_check_and_moves_where_its_verdict_says(irp, na, tmp_path, monkeypatch):
+    fail = listing("61 Example Ave", "slow@example-realty.com", verdict="UNVERIFIED_FAIL_CLOSED", agent="Slow Agent", phone="(513) 555-0161")
+    asked = []
+
+    def verify(email, cache_path=None, *, patient=False):
+        asked.append((email, patient))
+        return {"email": email, "verdict": SAFE, "provider": "test", "cached": False}
+    monkeypatch.setattr(irp.ev, "verify", verify)
+    monkeypatch.setattr(irp, "VERIFY_PAUSE", 0.0)
+    fake = install(monkeypatch, make_fls(na, lookups={"61 Example Ave": ok_lookup(agent_evidence("Slow Agent", "slow@example-realty.com"))}))
+    pack = write_pack(tmp_path, only({"sms_only_listings": [fail]}))
+    s = run(irp, pack, dry=True)                                                                   # a dry run reads the cache only
+    assert not asked and s["needs_verification"]["email_unverified"] == 1
+    s = run(irp, pack)
+    assert asked == [("slow@example-realty.com", True)] and s["work"]["reverified_safe"] == 1
+    assert [i["to"] for i in queue_items(na)] == ["slow@example-realty.com"] and s["appended"]["deals"] == 1 and fake.calls["build"]
+    old = []
+    monkeypatch.setattr(irp.ev, "verify", lambda email, cache_path=None: old.append(email) or {"email": email, "verdict": CATCH, "provider": "t"})
+    assert irp.patient_verify("x@example-homes.com")["verdict"] == CATCH and old == ["x@example-homes.com"]   # an older verifier: the old call
+
+
+def test_the_ranker_reads_the_packs_inputs_and_one_buyer_density_per_run(irp, na, tmp_path, monkeypatch):
+    density_calls, scored = [], []
+    cp = types.ModuleType("engine.close_probability")
+    cp.buyer_density_by_zip = lambda registry=None, **kw: density_calls.append(registry) or {"45211": 3}
+    cp.score = lambda item, *, buyer_density=None, policy=None, now=None: (scored.append((dict(item), buyer_density))
+                                                                           or {"score": 77, "boost": 77, "tier": "B", "reasons": ["+20 test"]})
+    monkeypatch.setitem(sys.modules, "engine.close_probability", cp)
+    found = evidence_for()
+    found["listing"] = {**found["listing"], "days_on_market": 140}
+    fake = make_fls(na, lookups={"123 Example St": ok_lookup(found), "456 Sample Ave": ok_lookup(city="Columbus", zip_="43205")})
+    plain = fake.build_deal_item
+    seen = []
+
+    def build_deal_item(c, *, source, id_prefix, now, public_data=None, underwriting=None, buyer_density=None):
+        seen.append(buyer_density)
+        item = plain(c, source=source, id_prefix=id_prefix, now=now, public_data=public_data, underwriting=underwriting)
+        return {**item, "boost": 40, "close_score": 40, "close_reasons": ["+40 builder"], "price_cut": True}   # the real builder scores here
+    fake.build_deal_item = build_deal_item
+    install(monkeypatch, fake)
+    doc = pack_doc()
+    doc["safe_listings"][0] = {**doc["safe_listings"][0], "PriceCutCount": "2", "Beds/Baths": "4/2 (Duplex)", "SqFt": "1,850"}
+    run(irp, write_pack(tmp_path, doc))
+    c = fake.calls["build"][0]["c"]
+    assert (c["dom"], c["price_cuts"], c["units"], c["sqft"], c["seller_signal"]) == (140, 2, 2, 1850, "vacant, as-is")
+    assert c["distress"] and c["market_label"] == "Cincinnati" and seen == [{"45211": 3}] * 2 and len(density_calls) == 1
+    item = next(i for i in queue_items(na) if i["street"] == "123 Example St")
+    assert (item["dom"], item["price_cuts"], item["units"], item["sqft"], item["seller_signal"]) == (140, 2, 2, 1850, "vacant, as-is")
+    assert {r.get("name") for r in density_calls[0]} >= {"Test Buyer - Example Homes LLC"}       # the registry as this run left it
+    assert (item["boost"], item["close_score"], item["close_reasons"]) == (77, 77, ["+20 test"])  # scored again with the pack's own inputs
+    assert scored[0][0]["price_cuts"] == 2 and scored[0][0]["seller_signal"] == "vacant, as-is" and scored[0][1] == {"45211": 3}
+
+
+def test_the_registry_write_takes_its_lock_after_the_run_lock_and_gives_up_on_a_busy_one(irp, na, tmp_path, monkeypatch, capsys):
+    import fcntl
+    install(monkeypatch, make_fls(na, audits={}))
+    pack = write_pack(tmp_path)
+    states = []
+    real_write = irp.write_private_json
+
+    def watched(path, data):
+        if path == irp.registry_path():
+            for name in (irp.LOCK_NAME, irp.registry_lock_path().name):         # both held by this run: a second flock can't get either
+                probe = open(irp.state_dir() / name, "a+")
+                try:
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    states.append((name, "free"))
+                    fcntl.flock(probe, fcntl.LOCK_UN)
+                except OSError:
+                    states.append((name, "held"))
+                finally:
+                    probe.close()
+        return real_write(path, data)
+    monkeypatch.setattr(irp, "write_private_json", watched)
+    run(irp, pack)
+    assert states == [(irp.LOCK_NAME, "held"), ("verified_buyers.json.lock", "held")]
+    monkeypatch.setattr(irp, "REGISTRY_LOCK_SECONDS", 0.3)
+    monkeypatch.setattr(irp, "_pause", lambda s: None)
+    before = irp.registry_path().read_text()
+    holder = open(irp.registry_lock_path(), "a+")
+    try:
+        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)                     # another writer (enrich_buyers, the liquidity importer)
+        with pytest.raises(TimeoutError):
+            run(irp, pack, add_buyers=[{"name": "Waiting Buyer", "email": "wait@example-buyers2.com", "market": "Columbus, OH"}])
+        assert irp.main(["--pack", str(pack), "--now", "2026-12-02T10:00:00"]) == 2 and "held by another writer" in capsys.readouterr().err
+    finally:
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        holder.close()
+    assert irp.registry_path().read_text() == before
+    released = {"n": 0}
+
+    def pause(seconds):                                                         # the other writer finishes while we wait
+        released["n"] += 1
+        fcntl.flock(holder2, fcntl.LOCK_UN)
+    holder2 = open(irp.registry_lock_path(), "a+")
+    fcntl.flock(holder2, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    monkeypatch.setattr(irp, "_pause", pause)
+    monkeypatch.setattr(irp, "REGISTRY_LOCK_SECONDS", 30.0)
+    try:
+        s = run(irp, pack, add_buyers=[{"name": "Waiting Buyer", "email": "wait@example-buyers2.com", "market": "Columbus, OH"}])
+    finally:
+        holder2.close()
+    assert released["n"] == 1 and s["registry"]["added"] == 1
+
+
+def test_a_house_the_lookup_places_in_a_blocked_state_is_quarantined_never_queued(irp, na, tmp_path, monkeypatch):
+    """A row labelled with an Ohio market whose listing record says Kentucky (across the river): the state the house is really in decides."""
+    fake = install(monkeypatch, make_fls(na, lookups={"123 Example St": ok_lookup(city="Covington", state="KY", zip_="41011")}))
+    doc = pack_doc()
+    doc["safe_listings"] = doc["safe_listings"][:1]
+    s = run(irp, write_pack(tmp_path, doc))
+    assert not queue_items(na) and s["blocked"]["blocked_state"] == 1 and s["quarantined"] == 1 and not fake.calls["build"]
+    [row] = [r for b in fake.calls["quarantine"] for r in b]
+    assert (row["state"], row["city"], row["scope"]) == ("KY", "Covington", "listing")
+
+
+def test_no_waterfall_try_is_spent_or_recorded_while_the_e_mail_verifier_is_down(irp, na, tmp_path, monkeypatch):
+    """2026-12-04: engine.free_lead_sourcing.verifier_down() (the verifier failed closed several times in a row: every provider out of
+    credit or unreachable). Nothing a paid search found could be verified SAFE, so no try is spent and none is recorded; and an answer
+    whose own verification failed closed never uses up the row's one try either (it is asked again on the next run, not in 14 days)."""
+    row = listing("321 Example Ave", "catchall@example-homes.com", verdict=CATCH, phone="(513) 555-0102", agent="Text Agent")
+    fake = make_fls(na, lookups={"321 Example Ave": ok_lookup(agent_evidence("Text Agent"))})
+    fake.verifier_down = lambda: True
+    install(monkeypatch, fake)
+    ce = make_ce({"Text Agent": safe_found("text.agent@example-mail.example")})
+    monkeypatch.setitem(sys.modules, "engine.contact_enrichment", ce)
+    pack = write_pack(tmp_path, only({"sms_only_listings": [row]}))
+    s = run(irp, pack)
+    assert not ce.calls and s["contact_waterfall"]["skipped:verifier_down"] == 1 and not queue_items(na)
+    key = irp.hashed("sms-listing", "321 example", "45211", "5135550102")
+    assert not ledger_rows(irp).get(key, {}).get("enrich_tried")
+    fake.verifier_down = lambda: False                                       # the verifier answers again, but THIS address fails closed
+    unverified = {**safe_found("text.agent@example-mail.example"), "verdict": "UNVERIFIED_FAIL_CLOSED", "reasons": ["verifier_unavailable"]}
+    monkeypatch.setitem(sys.modules, "engine.contact_enrichment", make_ce({"Text Agent": unverified}))
+    s2 = run(irp, pack)
+    assert s2["contact_waterfall"]["found:unverified"] == 1 and not ledger_rows(irp).get(key, {}).get("enrich_tried")
+    ce3 = make_ce({"Text Agent": safe_found("text.agent@example-mail.example")})
+    monkeypatch.setitem(sys.modules, "engine.contact_enrichment", ce3)
+    s3 = run(irp, pack)                                                      # the next run tries again at once and finds it
+    assert len(ce3.calls) == 1 and s3["appended"]["deals"] == 1 and [i["street"] for i in queue_items(na)] == ["321 Example Ave"]
+
+
+def test_texts_the_queue_refuses_because_the_agent_is_being_e_mailed_are_counted(irp, na, tmp_path, monkeypatch):
+    fake = make_fls(na)
+    fake.sms_queue_add = lambda rows: fake.calls["sms"].append(list(rows)) or {"added": 0, "skipped_emailed": len(rows)}
+    install(monkeypatch, fake)
+    row = listing("777 Example Ave", "someone@example-homes.com", verdict=CATCH, phone="(513) 555-0177", agent="Pat")
+    s = run(irp, write_pack(tmp_path, only({"sms_only_listings": [row]})), enrich_contacts=0)
+    assert s["already_contacted"]["sms_agent_being_emailed"] == 1 and s["sms_only"]["listings"] == 0

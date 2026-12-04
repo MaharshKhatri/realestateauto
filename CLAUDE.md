@@ -2960,6 +2960,76 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     (agents e-mailed 24-48 h ago, no reply) to send by hand. `www.khatriacquisitions.com` 301-redirects to the apex (Cloudflare redirect rule).
   - **VM services**: `wholesale-autopilot`, `wholesale-watchdog.timer`, `wholesale-brain.timer`, `autonomous-sms`, `telnyx-campaign.timer`,
     `cloudflared`. The compliance site is a Cloudflare Worker with static assets (`khatri-acquisitions-site`, dashboard upload of `index.html`).
+- **Self-refilling deal & buyer pipeline v2, 2026-12-04** (operator mission: close Deal #1 fast on the refundable $500 / $1,000 earnest
+  money; `engine/contact_enrichment.py`, `engine/close_probability.py`, `engine/buyer_sourcing.py`, `engine/rentcast_supply.py`,
+  `scripts/enrich_buyers.py`; tests `test_contact_enrichment.py`, `test_close_probability.py`, `test_buyer_sourcing.py`,
+  `test_rentcast_supply.py`, `test_enrich_buyers.py`, `test_refill_integration_1203.py`). Wherever the Ohio / Indiana section above differs,
+  this wins. Measured before it shipped (VM, 2026-12-04 5 AM): 0 eligible deals left after 86 cold e-mails in 24 h, and the old 3-market refill
+  appended 0 of 60 listings three runs in a row (mostly already contacted, retail or not viable).
+  - **Markets** (`config/pilot_policy.yaml`, `quant_pricing.pilot_market_for` / `pilot_refill_quota`): tier 1 Cincinnati, Columbus,
+    Indianapolis; tier 2 Cleveland (Cuyahoga), Akron (Summit), Dayton (Montgomery), Milwaukee, Detroit (the City's 12 ZIPs), on the sniper's
+    investor ZIPs. Each refill gives tier 1 `queue.tier1_share` (0.6) of its room first. Cleveland leaves out ZIPs 44112 / 44119 / 44120 and
+    any listing whose postal city is one of the nine Ohio point-of-sale suburbs (`exclude_cities` = `bom_price_drop_sniper.OH_POS_SUBURB_BLOCK`,
+    a parity test); `free_lead_sourcing.excluded_area` runs first in the refill, the importer and on RentCast rows, before any lookup or
+    spend. Listing screen $50K-$230K (was $60K). Queue: target_depth 150, max_new_per_refill 40, contact_lookups_per_refill 12. New deed
+    costs: Wisconsin (Wis. Stat. 77.22(1) 0.30 per 100, 59.43(2)(ag) recording 30), Summit, Montgomery. The send gate still decides every
+    e-mail (Wisconsin inquiry-only and its deal counter, Michigan's counter and forbidden words, Indiana's sentence + legal name).
+  - **Refill order** (`free_lead_sourcing.refill.process`): excluded area -> a phone on `do_not_contact_phones` stops the listing (no lookup,
+    e-mail or text, even at a SAFE address) -> retail -> enrichment / block / underwriting -> the listing's own address verified (patient)
+    -> UNVERIFIED_FAIL_CLOSED = held (`verifier_unavailable`, nothing bought, retried next run) -> an agent already being e-mailed at an address
+    a lookup found = duplicate (no lookup) -> the contact lookup when the own address is missing / catch-all / invalid (a full personal name,
+    never dry) -> only SAFE_TO_EMAIL is queued (`email_source`, `email_evidence_url`, `email_found_at` on the item). A lookup skipped for the
+    per-run cap, the time left (120 s) or a down verifier DEFERS the listing (`held_back` / `verifier_unavailable`): a street in the text
+    queue is never looked up again, so it becomes a hand-sent text only after a real lookup found nothing (`lookup_memo`: 14 days, 1 day when a
+    step could not be taken) or when there is no person to look up. The refill's lookups get a daily share of each search budget and leave
+    30% of every monthly cap to the importer and buyer enrichment. `listing_lookup` retries "street ZIP" without the city (a suburb under the
+    pack's market label), prefers an exact street, needs the whole house number and the same ZIP, refuses a unit only one side names; a
+    provider error is retryable, never "no record". `REFILL_BUDGET_SECONDS` 40 minutes.
+  - **Contact search** (`engine/contact_enrichment.py`): Hunter (provenance found, score 70+, a source on an allowed domain; skipped for a
+    brokerage domain the caller excluded) -> one Serper search -> Tavily (listing agents only; buyer / company addresses only with
+    `CONTACT_ENRICHMENT_TAVILY_COMPANIES=on`, Tavily terms 3.2(xiv)) -> at most 2 robots-checked pages (Jina Reader without X-Robots-Txt, else
+    Firecrawl v2 with proxy "basic": never its anti-bot proxies) -> `email_verifier`, at most 3 verifications, the last kept for the person's
+    own page. Never people-search / portal / social sites (`DENIED_DOMAINS`; an `@redfin.com` agent address only when seen on an allowed page),
+    a role inbox, a pattern guess, or an LLC named like a person except in its recorded legal form. Every paid call claimed first
+    (`free_lead_sourcing.claim`), answers cached 30 days, `dry` = cache only. **Verifier breaker**: `free_lead_sourcing.verifier_down()` once 3
+    live verifications in a row failed closed in a process; then no paid step is bought until one answers again.
+  - **Verifier** (`engine/email_verifier.py`): `verify(email, cache_path=None, *, patient=False)`. The sender's send-time call is unchanged;
+    hooks, the importer and the contact search pass `patient=True`: Emailable's HTTP 249 retried after 15 s and 30 s, a MyEmailVerifier
+    unknown / grey-listed asked of the next providers. Raw statuses live in the side table `verified_raw`; `verified` keeps its four columns, so
+    an older sender process never breaks. MillionVerifier only while its own balance shows credit, claimed in the ledger (200 a month).
+  - **Ranking** (`engine/close_probability.py`): a 0-100 score with reason lines (ask in $50K-$195K, days on market / price cuts, seller
+    signals, verified and public-record cash buyers per ZIP, exit economics, contact, market tier); refill and research-pack items carry
+    boost = close_score (was 30-60), so a 61+ item outranks a 15% price-drop sniper item. `queue_ops.py rerank [--apply]`; the refill hook
+    re-ranks unsent FLS / RP items (sniper and sent items untouched).
+  - **Hooks** (no change to `scripts/national_autopilot.py`): `RUNNER_HOOKS["brain_30m"]` = the business-hours depth watch, returning in
+    about 2 s: at most hourly it starts a detached `python -m engine.free_lead_sourcing --queue-watch` that refills only while eligible depth
+    is under 150 (`.queue_refill.lock` shared with the off-hours refill). `queue_refill` (off-hours, every 240 minutes) = pacing, refill,
+    re-rank, the daily `[SMS-QUEUE]` digest to the operator's own inbox (pending hand-send texts, the stop list re-read first, at most 25, a
+    row in 3 digests at most; nothing else ever read that file), and the weekly buyer enrichment, which runs only after the operator's first
+    manual `scripts/enrich_buyers.py --apply` (it records `manual_apply_at`).
+  - **RentCast** (`engine/rentcast_supply.py`): sale listings by market city, one call per market per Eastern day, only for a thin (under 10
+    candidates) or paused market and with time left in the run; sub-cap `rentcast_listings_month` 8; never while fewer than
+    `rentcast_hot_reply_reserve` (20) of the shared 45 are left; claimed before the request; the day's rows cached and reused (`from_cache`);
+    Foreclosure / Short Sale / New Construction refused; a refusal stops it 24 h (429: 1 h; `python -m engine.rentcast_supply --clear-stop`).
+    This supersedes "RentCast only for a Stage-2 hot reply".
+  - **Buyers** (`engine/buyer_sourcing.py`): repeat ENTITY cash buyers (2+ deeds in 365 days, $15K-$250K, 1-4 family, arm's length; no bank,
+    land bank, institution, iBuyer, government or RealToken; individuals never stored) from Indiana's sales-disclosure file (the STATS Indiana
+    bulk zip, only the columns read are kept: its buyer e-mails are never stored or used), Hamilton CAGIS and Franklin Auditor parcels (last
+    sale only: counts are a floor), Summit's fiscal-office sales file, Milwaukee MPROP and Cleveland Property Insights (local downloads), and
+    Detroit's leaderboard CSV (the live Detroit hosts fail strict robots); Dayton has no allowed source. `scripts/enrich_buyers.py --registry /
+    --discover / --partners [--apply] [--limit N]` (dry by default) fills only e-mail / verdict / channel / provenance / an empty phone in
+    `state/verified_buyers.json` (the importer's run lock, then `verified_buyers.json.lock`), marks the buyer's hand-send texts upgraded and
+    queues partner notes through the sender's own checks.
+  - **Importer**: default packs = whichever of dec2_verified_ready.json, dec2_wave2_pack.md, dec2_wave2_partial.md, dec2_wave3_pack.md exist
+    in data/; `--enrich-contacts N` (20) runs the contact search for catch-all / missing / invalid / unverified / relay / stale-brokerage
+    listing rows (once, again after 14 days: `enrich_tried`; a verifier failure never uses the try); a SAFE answer goes down the normal deal path
+    and the agent's texts are marked upgraded (at the house's own place) after the append; `--dry-run` reads the verifier cache only; the
+    listing's own city / ZIP after a match; tier-2 packs get state / county / FIPS.
+  - **Public data**: HUD FMR / SAFMR and FRED velocity for the tier-2 counties; parcel layers stay tier 1 (tier 2 gets `unsupported_county`
+    and the listing-text block rule; `allow_reo_double_close` is honored).
+  - **Open operator decisions**: verifier credit is the binding limit on new SAFE contacts (MillionVerifier showed 0, Emailable about 130
+    one-time, MyEmailVerifier about 100 free a day); Tavily for company addresses (off); the Detroit / Cleveland / Cuyahoga hosts that answer
+    robots.txt with 403 / 404 stay manual downloads until opted in; IBRC describes the SDF as "for research".
 
 ## Coding standards
 
@@ -3066,5 +3136,10 @@ deploy/install_mac_runner.sh install        # the 24/7 national sender on this M
 python scripts/national_autopilot.py --status   # per-mailbox health table (--json); scripts/autopilot_watchdog.py --status
 python scripts/import_research_pack.py --live-check --json   # a verified research pack -> queues, buyer registry, texts (sends nothing)
 python scripts/queue_ops.py pacing --dry-run       # the per-mailbox pacing plan (--apply writes the holds / primary reserve)
+python scripts/queue_ops.py rerank [--apply]       # close-probability scores for unsent refill / research-pack deals (dry by default)
+python -m engine.free_lead_sourcing --queue-refill   # one live refill now (--queue-watch: only while eligible depth is under 150; --sms-digest [--dry-run])
+python scripts/enrich_buyers.py --registry --discover --partners --json   # buyer contact fill + public-record repeat buyers (dry; --apply writes)
+python -m engine.buyer_sourcing --dry --rows        # repeat entity cash buyers by market (cache only with --dry)
+python -m engine.rentcast_supply --status           # RentCast top-up budget and today's pulls (--clear-stop once a key problem is fixed)
 pytest                                      # tests
 ```

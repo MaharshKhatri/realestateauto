@@ -4,6 +4,21 @@ Providers (in order): MyEmailVerifier, Emailable, CampaignKit, MillionVerifier. 
 errors, times out or is out of quota falls through to the next one; if none
 answers the result is UNVERIFIED_FAIL_CLOSED. Nothing but SAFE_TO_EMAIL may be
 cold-mailed.
+
+MillionVerifier (paid per check) is asked only while its own balance shows a credit and after one
+check is claimed in the shared monthly ledger (budgets.millionverifier_checks_month). MyEmailVerifier,
+Emailable and MillionVerifier carry their key in the URL, so every provider's network errors are
+re-raised without their text: no key ever reaches an exception, a log or a result.
+
+verify(email) is what the live sender calls at send time: the first provider that answers decides.
+verify(email, patient=True) is for enrichment and refills (never the send path), where waiting is fine:
+Emailable's HTTP 249 ("Try Again ... send your request again"; its docs say a retry within 5 minutes
+does not count against usage) is asked again after about 15 s and 30 s, and a MyEmailVerifier
+"unknown" / "grey-listed" answer (it could not tell, unlike a catch-all domain) goes to the next
+providers before it can stand as a catch-all. The cache keeps each answer's raw status in a side
+table (verified_raw), so a patient check re-asks a cached MyEmailVerifier "unknown" once; the
+`verified` table itself keeps its four columns, because a sender still running older code writes it
+by position.
 """
 from __future__ import annotations
 
@@ -11,7 +26,7 @@ import os
 import sqlite3
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple
 
 import requests
 
@@ -26,6 +41,18 @@ CACHE_PATH = Path(__file__).resolve().parent.parent / "state" / "email_verify_ca
 TTL_SECONDS = 30 * 86400
 TIMEOUT = 15
 
+MEV = "myemailverifier"
+UNSURE = frozenset({"unknown", "grey-listed", "greylisted"})   # raw statuses that mean "could not tell", not "the domain accepts all"
+RECHECKED = " (rechecked)"           # added to a held MyEmailVerifier status once the other providers were asked: never re-asked again
+PATIENT_WAITS: tuple[float, ...] = (15.0, 30.0)               # Emailable 249: asked again after ~15 s, then ~30 s, then the next provider
+SLEEP: Callable[[float], None] = time.sleep                    # tests replace it
+
+
+class Answer(NamedTuple):
+    """One provider's verdict and its own status word (lower-case: "valid", "unknown", "accept_all" ...), kept in the cache."""
+    verdict: str
+    raw: str
+
 
 def _is_truthy(v: Any) -> bool:
     if isinstance(v, bool):
@@ -39,6 +66,20 @@ def _is_truthy(v: Any) -> bool:
 
 class ProviderError(Exception):
     pass
+
+
+class StillVerifying(ProviderError):
+    """Emailable's HTTP 249: the check is taking longer than normal; the same request, sent again within 5 minutes, gets the answer.
+    A ProviderError, so a plain verify() falls through to the next provider exactly as it always did."""
+
+
+def _send(name: str, method: str, url: str, **kw: Any) -> requests.Response:
+    """One provider request. A requests error's text quotes the URL, and three providers carry their key in it: re-raised as a bare
+    ProviderError (the provider's name only, no chained cause), the same fall-through to the next provider."""
+    try:
+        return getattr(requests, method)(url, timeout=TIMEOUT, **kw)
+    except requests.RequestException:
+        raise ProviderError(f"{name} network") from None
 
 
 def _get_json(resp: requests.Response) -> dict:
@@ -77,7 +118,7 @@ def classify_emailable(d: dict) -> str:
     raise ProviderError(f"unrecognised state {state!r}")
 
 
-def classify_campaignkit(d: dict) -> str:
+def _campaignkit_row(d: dict) -> dict:
     row = d
     if isinstance(d.get("results"), list) and d["results"]:
         row = d["results"][0]
@@ -87,9 +128,18 @@ def classify_campaignkit(d: dict) -> str:
         row = d["data"]
     if isinstance(row.get("result"), dict):                       # the live shape: results[0].result.{classifier, score, description}
         row = row["result"]
-    classifier = str(row.get("classifier", "")).lower()
+    return row
+
+
+def _campaignkit_desc(row: dict) -> str:
     desc = row.get("description", "")
-    desc = " ".join(map(str, desc)) if isinstance(desc, (list, tuple)) else str(desc)
+    return " ".join(map(str, desc)) if isinstance(desc, (list, tuple)) else str(desc)
+
+
+def classify_campaignkit(d: dict) -> str:
+    row = _campaignkit_row(d)
+    classifier = str(row.get("classifier", "")).lower()
+    desc = _campaignkit_desc(row)
     if classifier == "invalid":
         return INVALID
     if "catchAll" in desc or classifier == "risky":
@@ -99,23 +149,55 @@ def classify_campaignkit(d: dict) -> str:
     raise ProviderError(f"unrecognised classifier {classifier!r}")
 
 
-def _mev(email: str, key: str) -> str:
-    r = requests.get("https://api.myemailverifier.com/api/validate_single.php",
-                     params={"apikey": key, "email": email}, timeout=TIMEOUT)
-    return classify_mev(_get_json(r))
+# The raw status each answer is cached with: the provider's own word for what decided its verdict (a flag that made it a catch-all or
+# INVALID wins over the status beside it), lower-case. Only MyEmailVerifier's unknown / grey-listed (UNSURE) changes what verify() does.
+def mev_raw(d: dict) -> str:
+    status = str(d.get("Status", "")).strip().lower()
+    if status == "invalid":
+        return status
+    if _is_truthy(d.get("Disposable_Domain")):
+        return "disposable"
+    if _is_truthy(d.get("catch_all")):
+        return "catch all"                                        # the domain accepts all: a real catch-all, whatever the status says
+    return status
 
 
-def _emailable(email: str, key: str) -> str:
-    r = requests.get("https://api.emailable.com/v1/verify",
-                     params={"email": email, "api_key": key}, timeout=TIMEOUT)
-    return classify_emailable(_get_json(r))
+def emailable_raw(d: dict) -> str:
+    state = str(d.get("state") or "").strip().lower()
+    if state != "undeliverable" and d.get("disposable") is True:
+        return "disposable"
+    if state != "undeliverable" and d.get("accept_all") is True:
+        return "accept_all"
+    return state
 
 
-def _campaignkit(email: str, key: str) -> str:
-    r = requests.post("https://api.campaignkit.cc/v1/email/validate",
-                      headers={"Authorization": f"Bearer {key}"},
-                      json={"emails": [email]}, timeout=TIMEOUT)
-    return classify_campaignkit(_get_json(r))
+def campaignkit_raw(d: dict) -> str:
+    row = _campaignkit_row(d)
+    classifier = str(row.get("classifier", "")).strip().lower()
+    return "catchall" if classifier != "invalid" and "catchAll" in _campaignkit_desc(row) else classifier
+
+
+def millionverifier_raw(d: dict) -> str:
+    return str(d.get("result", "")).strip().lower()
+
+
+def _mev(email: str, key: str) -> Answer:
+    d = _get_json(_send(MEV, "get", "https://api.myemailverifier.com/api/validate_single.php", params={"apikey": key, "email": email}))
+    return Answer(classify_mev(d), mev_raw(d))
+
+
+def _emailable(email: str, key: str) -> Answer:
+    r = _send("emailable", "get", "https://api.emailable.com/v1/verify", params={"email": email, "api_key": key})
+    if r.status_code == 249:
+        raise StillVerifying("emailable 249")
+    d = _get_json(r)
+    return Answer(classify_emailable(d), emailable_raw(d))
+
+
+def _campaignkit(email: str, key: str) -> Answer:
+    d = _get_json(_send("campaignkit", "post", "https://api.campaignkit.cc/v1/email/validate", headers={"Authorization": f"Bearer {key}"},
+                        json={"emails": [email]}))
+    return Answer(classify_campaignkit(d), campaignkit_raw(d))
 
 
 def classify_millionverifier(d: dict) -> str:
@@ -131,29 +213,200 @@ def classify_millionverifier(d: dict) -> str:
     raise ProviderError(f"unrecognised result {result!r}")
 
 
-def _millionverifier(email: str, key: str) -> str:
-    r = requests.get("https://api.millionverifier.com/api/v3/", params={"api": key, "email": email, "timeout": 10}, timeout=TIMEOUT)
-    return classify_millionverifier(_get_json(r))
+def _millionverifier(email: str, key: str) -> Answer:
+    d = _get_json(_send("millionverifier", "get", "https://api.millionverifier.com/api/v3/", params={"api": key, "email": email, "timeout": 10}))
+    return Answer(classify_millionverifier(d), millionverifier_raw(d))
 
 
-PROVIDERS: list[tuple[str, str, Callable[[str, str], str]]] = [
-    ("myemailverifier", "MEV_API_KEY", _mev),
+PROVIDERS: list[tuple[str, str, Callable[[str, str], Answer]]] = [
+    (MEV, "MEV_API_KEY", _mev),
     ("emailable", "EMAILABLE_API_KEY", _emailable),
     ("campaignkit", "CAMPAIGNKIT_API_KEY", _campaignkit),
     ("millionverifier", "MILLIONVERIFIER_API_KEY", _millionverifier),
 ]
 
 
+# Free balance reads: the MillionVerifier allowance below and the budget report (engine/contact_enrichment.budget_status). Only the number
+# is returned: Emailable's account answer also holds its owner's e-mail.
+CREDIT_READS: dict[str, tuple[str, str, str]] = {
+    "millionverifier": ("https://api.millionverifier.com/api/v3/credits", "api", "credits"),
+    "emailable": ("https://api.emailable.com/v1/account", "api_key", "available_credits"),
+}
+
+
+def remaining_credits(provider: str) -> float | None:
+    """The provider's own count of credits left, or None (no balance endpoint, no key, an error). Never raises; never returns the key."""
+    read = CREDIT_READS.get(provider)
+    env = next((e for name, e, _fn in PROVIDERS if name == provider), None)
+    if read is None or env is None:
+        return None
+    load_dotenv()
+    key = os.environ.get(env, "").strip()
+    if not key:
+        return None
+    url, param, field_name = read
+    try:
+        data = _get_json(requests.get(url, params={param: key}, timeout=TIMEOUT))
+    except (requests.RequestException, ProviderError, ValueError):
+        return None
+    if str(data.get("error") or "").strip():
+        return None
+    value = data.get(field_name)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+# MillionVerifier is paid per check (prepaid credits), so like every paid provider it is claimed BEFORE the call in the shared monthly
+# ledger (engine/free_lead_sourcing.claim, state/lead_sourcing_cache.db) under config/pilot_policy.yaml budgets.millionverifier_checks_month,
+# and skipped while its own balance (read at most hourly, less the checks booked since) shows none. The other three providers are unchanged.
+MV_CAP_DEFAULT = 200                    # checks a month when the pilot policy names none
+MV_BUDGET_KEYS = ("millionverifier_checks_month", "millionverifier_verifications_month", "millionverifier_credits_month")
+MV_BALANCE_KEY = "ce:credits:millionverifier"           # the same cached balance engine/contact_enrichment.budget_status reports
+MV_BALANCE_DAYS = 1 / 24
+
+
+def millionverifier_cap() -> int:
+    """This month's MillionVerifier checks: the pilot policy's budget, else MV_CAP_DEFAULT."""
+    try:
+        from engine import quant_pricing as qp
+        budgets = (qp.pilot_policy() or {}).get("budgets") or {}
+    except Exception:                                           # noqa: BLE001 - an unreadable policy means the default
+        budgets = {}
+    for name in MV_BUDGET_KEYS:
+        v = budgets.get(name) if isinstance(budgets, dict) else None
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0:
+            return int(v)
+    return MV_CAP_DEFAULT
+
+
+def _millionverifier_allowed() -> bool:
+    """May MillionVerifier be asked now? Its balance must show a credit (None = unreadable: the claim still caps the month), then one check
+    is claimed from the month's allowance. A ledger that can't be read or written skips it: fail closed, the result is never "safe"."""
+    try:
+        from engine import free_lead_sourcing as fls
+        hit = fls._cached(MV_BALANCE_KEY, max_age_days=MV_BALANCE_DAYS)
+        if isinstance(hit, dict):
+            left = hit.get("remaining")
+            left = (float(left) - max(0, fls.used("millionverifier") - int(hit.get("used_at") or 0))
+                    if isinstance(left, (int, float)) and not isinstance(left, bool) else None)
+        else:
+            left = remaining_credits("millionverifier")
+            fls._store(MV_BALANCE_KEY, {"remaining": left, "used_at": fls.used("millionverifier")})
+        if left is not None and left < 1:
+            return False
+        return fls.claim("millionverifier", millionverifier_cap())
+    except Exception:                                           # noqa: BLE001 - no ledger, no paid call
+        return False
+
+
+ALLOWANCE: dict[str, Callable[[], bool]] = {"millionverifier": _millionverifier_allowed}
+
+
+# The cache file is shared with whatever else runs on the machine: a sender still running older code (between a code-only sync and its
+# restart, or after a rollback) writes `verified` BY POSITION ("INSERT OR REPLACE INTO verified VALUES (?,?,?,?)"), and other modules read
+# it. So `verified` keeps exactly its four columns and is never ALTERed; each answer's raw status lives beside it in `verified_raw`, read
+# only when its provider and checked_at match the verdict row (a row an older writer replaced since reads as having no raw status).
+_VERIFIED_SQL = "CREATE TABLE IF NOT EXISTS verified (email TEXT PRIMARY KEY, verdict TEXT, provider TEXT, checked_at REAL)"
+_RAW_SQL = "CREATE TABLE IF NOT EXISTS verified_raw (email TEXT PRIMARY KEY, provider TEXT, checked_at REAL, raw_status TEXT)"
+
+
+def _has_raw_table(con: sqlite3.Connection) -> bool:
+    return con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='verified_raw'").fetchone() is not None
+
+
 def _db(path: Path) -> sqlite3.Connection:
+    """The cache: `verified` (email, verdict, provider, checked_at), created if missing and never altered, and `verified_raw` (email,
+    provider, checked_at, raw_status) beside it. A cache where the side table can't be created (read-only) is still used without it."""
     path.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(path)
-    con.execute("CREATE TABLE IF NOT EXISTS verified (email TEXT PRIMARY KEY, verdict TEXT, "
-                "provider TEXT, checked_at REAL)")
+    try:
+        con.execute(_VERIFIED_SQL)
+    except sqlite3.Error:
+        con.close()
+        raise
+    try:
+        con.execute(_RAW_SQL)
+    except sqlite3.Error:
+        pass                                                    # raw statuses aren't kept, answers still are: _read / _store check for it
     return con
 
 
-def verify(email: str, cache_path: Path | None = None) -> dict:
-    """Return {"email", "verdict", "provider", "cached"}. Never raises."""
+def _read(con: sqlite3.Connection, email: str) -> tuple[Any, Any, float, str] | None:
+    """(verdict, provider, checked_at, raw_status) of the cached answer, or None. raw_status is "" when none is on record for that very
+    answer: a row written before raw statuses were kept, or one an older writer has replaced since. A cache that an earlier, uncommitted
+    build of this module ALTERed (raw_status as a fifth column of `verified`) is read there too, and never altered back: a process
+    running that build may still be writing the column by name."""
+    cur = con.execute("SELECT * FROM verified WHERE email=?", (email,))
+    names = [d[0] for d in cur.description or ()]
+    hit = cur.fetchone()
+    if hit is None:
+        return None
+    row = dict(zip(names, hit))
+    raw: Any = None
+    if _has_raw_table(con):
+        side = con.execute("SELECT raw_status FROM verified_raw WHERE email=? AND provider=? AND checked_at=?",
+                           (email, row.get("provider"), row.get("checked_at"))).fetchone()
+        raw = side[0] if side else None
+    if raw is None:
+        raw = row.get("raw_status")
+    return row.get("verdict"), row.get("provider"), float(row.get("checked_at") or 0), str(raw or "")
+
+
+def _store(con: sqlite3.Connection, email: str, name: str, ans: Answer, at: float) -> bool:
+    """Cache one answer in one transaction: the verdict row by column name (whatever else an older build left in the table) and its raw
+    status beside it. False when the cache can't be written (read-only, locked, a full disk): the answer stands, uncached, and is asked
+    again next time; nothing is raised after a provider (perhaps a paid one) has answered."""
+    try:
+        with con:
+            con.execute("INSERT OR REPLACE INTO verified (email, verdict, provider, checked_at) VALUES (?,?,?,?)",
+                        (email, ans.verdict, name, at))
+            if _has_raw_table(con):
+                con.execute("INSERT OR REPLACE INTO verified_raw (email, provider, checked_at, raw_status) VALUES (?,?,?,?)",
+                            (email, name, at, ans.raw))
+        return True
+    except sqlite3.Error:
+        return False
+
+
+def _unsure(ans: Answer) -> bool:
+    """A catch-all verdict that only means the provider could not tell (unknown / grey-listed), never a domain that accepts all."""
+    return ans.verdict == CATCH_ALL and ans.raw in UNSURE
+
+
+def _ask(fn: Callable[[str, str], Answer], email: str, key: str, patient: bool) -> Answer:
+    """One provider's answer; patiently, an Emailable 249 is sent again after each of PATIENT_WAITS before it falls through."""
+    waits = list(PATIENT_WAITS) if patient else []
+    while True:
+        try:
+            return fn(email, key)
+        except StillVerifying:
+            if not waits:
+                raise
+            SLEEP(waits.pop(0))
+
+
+def _settle(con: sqlite3.Connection | None, email: str, name: str, ans: Answer, at: float) -> dict:
+    """Cache one answer (never UNVERIFIED_FAIL_CLOSED: that never reaches here) and return the result."""
+    if con is not None:
+        try:
+            _store(con, email, name, ans, at)
+        finally:
+            con.close()
+    return {"email": email, "verdict": ans.verdict, "provider": name, "cached": False}
+
+
+def verify(email: str, cache_path: Path | None = None, *, patient: bool = False) -> dict:
+    """Return {"email", "verdict", "provider", "cached"}. Never raises.
+
+    patient=False (the default: the live sender, at send time): the first provider that answers decides, as it always has.
+    patient=True (enrichment and refills, never the send path): an Emailable 249 is asked again after about 15 s and 30 s; and a
+    MyEmailVerifier unknown / grey-listed answer goes to the next providers first. The first of them to answer SAFE, INVALID or a
+    catch-all of its own (accept-all, risky ...) decides; another "could not tell" is no second opinion, and with none the answer stays
+    CATCH_ALL. A cached MyEmailVerifier unknown is re-asked that way once: whatever the others say is cached, or, when one of them
+    answered that it could not tell either, the row is marked "(rechecked)" so no later call asks again. A provider that errors, times out
+    or is out of quota gave no answer: when nobody else answered, a fresh "could not tell" is cached unmarked and a cached one is left
+    exactly as it was, so a later patient check asks again. UNVERIFIED_FAIL_CLOSED is never cached."""
     email = (email or "").strip().lower()
     if "@" not in email:
         return {"email": email, "verdict": INVALID, "provider": "syntax", "cached": False}
@@ -163,25 +416,46 @@ def verify(email: str, cache_path: Path | None = None) -> dict:
     except sqlite3.Error:
         con = None
     now = time.time()
+    held: tuple[Answer, float] | None = None                   # a MyEmailVerifier "could not tell" waiting for a second opinion
+    from_cache = False
     if con is not None:
-        row = con.execute("SELECT verdict, provider, checked_at FROM verified WHERE email=?", (email,)).fetchone()
+        try:
+            row = _read(con, email)
+        except (sqlite3.Error, TypeError, ValueError):          # an unreadable row is a miss: asked again, never an exception
+            row = None
         if row and now - row[2] < TTL_SECONDS:
-            con.close()
-            return {"email": email, "verdict": row[0], "provider": row[1], "cached": True}
+            cached = Answer(row[0], row[3])
+            if not (patient and row[1] == MEV and _unsure(cached)):
+                con.close()
+                return {"email": email, "verdict": row[0], "provider": row[1], "cached": True}
+            held, from_cache = (cached, row[2]), True           # a cached "could not tell": a miss, once
     load_dotenv()
+    second = False                                              # another provider ANSWERED about the held one (and could not tell either)
     for name, env, fn in PROVIDERS:
+        if from_cache and name == MEV:
+            continue                                            # its answer is the one held
         key = os.environ.get(env, "").strip()
         if not key:
             continue
-        try:
-            verdict = fn(email, key)
-        except (requests.RequestException, ProviderError, ValueError, KeyError, TypeError):
+        allowed = ALLOWANCE.get(name)
+        if allowed is not None and not allowed():
             continue
-        if con is not None:
-            con.execute("INSERT OR REPLACE INTO verified VALUES (?,?,?,?)", (email, verdict, name, now))
-            con.commit()
-            con.close()
-        return {"email": email, "verdict": verdict, "provider": name, "cached": False}
+        try:
+            ans = _ask(fn, email, key, patient)
+        except (requests.RequestException, ProviderError, ValueError, KeyError, TypeError):
+            continue                                            # no answer, so no second opinion: an outage never marks a row
+        if patient and _unsure(ans) and (held is not None or name == MEV):
+            second = second or held is not None                 # a second provider answered, and it could not tell either
+            held = held or (ans, now)                           # MEV could not tell (or a second one could not either): ask on
+            continue
+        return _settle(con, email, name, ans, now)
+    if held is not None:
+        ans, at = held
+        if from_cache and not second:                           # nobody else answered: the row stays as it was, for a later try
+            if con is not None:
+                con.close()
+            return {"email": email, "verdict": ans.verdict, "provider": MEV, "cached": True}
+        return _settle(con, email, MEV, Answer(ans.verdict, ans.raw + RECHECKED) if second else ans, at)
     if con is not None:
         con.close()
     return {"email": email, "verdict": FAIL_CLOSED, "provider": None, "cached": False}  # failures are never cached

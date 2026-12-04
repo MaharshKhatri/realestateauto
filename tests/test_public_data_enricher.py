@@ -29,8 +29,26 @@ NOW = datetime(2026, 12, 2, 20, 0, tzinfo=ET)
 LAT, LON = 39.1001, -84.5101
 STREET = "123 Example St"
 ADDRESS = "123 Example St, Cincinnati, OH 45202"
-REAL_VELOCITY_PARAMS = pde.velocity_params                 # the autouse fixture replaces these two; a few tests need the originals
+REAL_VELOCITY_PARAMS = pde.velocity_params                 # the autouse fixture replaces these three; a few tests need the originals
 REAL_PILOT_BLOCK_FN = pde._pilot_block_fn
+REAL_POLICY_MARKETS = pde._policy_markets
+UNSUPPORTED = "unsupported_county"
+
+# The pilot policy's markets as the hook reads them (engine.quant_pricing.pilot_policy()["markets"]): the shipped tiers, states, counties
+# and FIPS with a few of each market's ZIPs. The autouse fixture serves this copy, so no test depends on config/pilot_policy.yaml (one
+# test reads the real file).
+MARKETS = {
+    "cincinnati": {"tier": 1, "state": "OH", "county": "Hamilton", "fips": "39061", "zips": ["45205", "45211"]},
+    "columbus": {"tier": 1, "state": "OH", "county": "Franklin", "fips": "39049", "zips": ["43201", "43205"]},
+    "indianapolis": {"tier": 1, "state": "IN", "county": "Marion", "fips": "18097", "zips": ["46201", "46203"]},
+    "cleveland": {"tier": 2, "state": "OH", "county": "Cuyahoga", "fips": "39035", "zips": ["44102", "44105"],
+                  "exclude_zips": ["44112", "44119", "44120"], "exclude_cities": ["East Cleveland", "Shaker Heights", "Garfield Heights"]},
+    "akron": {"tier": 2, "state": "OH", "county": "Summit", "fips": "39153", "zips": ["44301", "44307"]},
+    "dayton": {"tier": 2, "state": "OH", "county": "Montgomery", "fips": "39113", "zips": ["45402", "45405"]},
+    "milwaukee": {"tier": 2, "state": "WI", "county": "Milwaukee", "fips": "55079", "zips": ["53206", "53208"]},
+    "detroit": {"tier": 2, "state": "MI", "county": "Wayne", "fips": "26163", "zips": ["48204", "48205"]},
+}
+PARCEL_HOSTS = ("cagisonline", "franklincountyohio", "gis.indy.gov", "data.cincinnati-oh.gov", "maps2.columbus.gov")
 
 
 # -- the fake network --------------------------------------------------------------------------------------------------------------------
@@ -188,6 +206,7 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setattr(pde, "SLEEP", lambda seconds: None)
     monkeypatch.setattr(pde, "_pilot_block_fn", lambda: None)          # the owner-kind rule; the policy function has its own test
     monkeypatch.setattr(pde, "velocity_params", lambda: dict(pde.VELOCITY_DEFAULTS))
+    monkeypatch.setattr(pde, "_policy_markets", lambda: json.loads(json.dumps(MARKETS)))    # a fresh copy each call
 
     def no_network(method, url, **kw):
         raise AssertionError(f"unexpected request: {method} {url}")
@@ -778,14 +797,66 @@ def test_enrich_a_bank_owned_cincinnati_house_end_to_end_then_from_the_cache(mon
     assert again["parcel"] == pd["parcel"] and again["distress"] == pd["distress"] and len(net.data_calls()) == before
 
 
-def test_a_house_outside_the_three_counties_gets_geo_hud_and_fred_only(monkeypatch):
+def tier2_net(geo) -> Net:
+    """Census answers `geo`; HUD and FRED answer; every parcel and code-case host would answer too, so a request to one of them (its
+    robots.txt included) is visible in the calls."""
+    return Net(("/robots.txt", robots()), ("geocoding", geo), ("huduser.gov", FakeResp(200, HUD)), ("stlouisfed.org", fred_route),
+               ("cagisonline", arcgis(cagis())), ("franklincountyohio", arcgis(franklin())), ("gis.indy.gov", arcgis(indy())),
+               ("data.cincinnati-oh.gov", cincy_route([])), ("maps2.columbus.gov", arcgis()))
+
+
+@pytest.mark.parametrize("geoid,city,state,zip_code", [("390359999001001", "Cleveland", "OH", "44102"),
+                                                       ("391539999001001", "Akron", "OH", "44301"),
+                                                       ("391139999001001", "Dayton", "OH", "45402"),
+                                                       ("550799999001001", "Milwaukee", "WI", "53206"),
+                                                       ("261639999001001", "Detroit", "MI", "48204")])
+def test_a_tier2_house_gets_geo_hud_and_fred_and_never_a_parcel_request(monkeypatch, geoid, city, state, zip_code):
     keys_on(monkeypatch)
-    net = use(monkeypatch, Net(("/robots.txt", robots()), ("geocoding", FakeResp(200, census(geoid="391139999001001"))),
-                               ("huduser.gov", FakeResp(200, HUD)), ("stlouisfed.org", fred_route)))
-    pd = pde.enrich({"street": "456 Sample Ave", "city": "Dayton", "state": "OH", "zip": "45402"})
-    assert pd["geo"]["county_fips"] == "39113" and pd["parcel"] is None and pd["distress"] == [] and pd["errors"] == {}
-    assert pd["fmr"]["level"] == "msa" and pd["velocity"] is not None
-    assert not net.urls("cagisonline") and not net.urls("franklincountyohio") and not net.urls("gis.indy.gov")
+    net = use(monkeypatch, tier2_net(FakeResp(200, census(geoid=geoid))))
+    pd = pde.enrich({"street": "321 Example Ln", "city": city, "state": state, "zip": zip_code, "listing_text": "Sold as-is."})
+    fips = geoid[:5]
+    assert pd["geo"]["county_fips"] == fips and pd["parcel"] is None and pd["distress"] == [] and pd["boosts"] == []
+    # owner, distress and boosts stay unsupported there, and say so; nothing failed
+    assert pd["errors"] == {"parcel": UNSUPPORTED, "distress": UNSUPPORTED} and pde.failures(pd["errors"]) == {}
+    assert pd["fmr"] == {"year": "2027", "level": "msa", "area": "Example, OH HUD Metro FMR Area",
+                         "rents": {"0": 1000, "1": 1100, "2": 1400, "3": 1800, "4": 2100}}
+    assert pd["velocity"]["haircut_pct"] == 0.032 and pd["flood"] == pde.UNKNOWN_FLOOD and pd["block_reason"] is None
+    assert net.urls("huduser.gov") == [f"https://www.huduser.gov/hudapi/public/fmr/data/{fips}99999"]
+    assert {c["params"]["series_id"] for c in net.data_calls("stlouisfed.org")} == {f"MEDDAYONMAR{fips}", f"PRIREDCOU{fips}", f"ACTLISCOU{fips}"}
+    assert not [u for host in PARCEL_HOSTS for u in net.urls(host)]          # no parcel layer, no code cases, not even their robots.txt
+
+
+def test_a_tier2_house_the_geocoder_cannot_place_takes_its_county_from_the_record(monkeypatch):
+    """The hook passes the county county_for found; when the Census has no match, HUD and FRED still come from it (and still no parcel)."""
+    keys_on(monkeypatch)
+    net = use(monkeypatch, tier2_net(FakeResp(200, {"result": {"addressMatches": []}})))
+    pd = pde.enrich({"street": "12 Example Blvd", "city": "Detroit", "state": "MI", "zip": "48204", "county_fips": "26163"})
+    assert pd["geo"] is None and pd["errors"] == {pde.SRC_CENSUS: "not_found", "parcel": UNSUPPORTED, "distress": UNSUPPORTED}
+    assert pde.failures(pd["errors"]) == {pde.SRC_CENSUS: "not_found"}
+    assert pd["fmr"]["level"] == "msa" and pd["velocity"]["haircut_pct"] == 0.032
+    assert net.urls("huduser.gov") == ["https://www.huduser.gov/hudapi/public/fmr/data/2616399999"]
+    assert not [u for host in PARCEL_HOSTS for u in net.urls(host)]
+
+
+def test_a_tier2_listing_that_reads_bank_owned_is_still_blocked(monkeypatch):
+    """No parcel record there, so the owner can't be read, but the listing-text rule (REO, short sale ...) still decides."""
+    keys_on(monkeypatch)
+    use(monkeypatch, tier2_net(FakeResp(200, census(geoid="391139999001001"))))
+    seen = {}
+
+    def policy(**kw):
+        seen.update(kw)
+        return "REO: the listing says bank owned" if "bank owned" in (kw.get("listing_text") or "").lower() else None
+    monkeypatch.setattr(pde, "_pilot_block_fn", lambda: policy)
+    pd = pde.enrich({"street": "321 Example Ln", "city": "Dayton", "state": "OH", "zip": "45402", "listing_text": "Bank owned, sold as-is."})
+    assert pd["block_reason"] == "REO: the listing says bank owned" and pde.hard_block(pd["block_reason"])
+    assert seen["owner_kind"] is None and seen["owner_name"] is None and seen["parcel_id"] is None
+
+
+def test_without_a_county_there_is_no_hud_fred_or_coverage_code(monkeypatch):
+    use(monkeypatch, tier2_net(FakeResp(200, {"result": {"addressMatches": []}})))
+    pd = pde.enrich({"street": "321 Example Ln", "city": "Dayton", "state": "OH", "zip": "45402"})
+    assert pd["errors"] == {pde.SRC_CENSUS: "not_found", "county": "unknown"} and pd["fmr"] is None and pd["velocity"] is None
 
 
 def test_a_geocoder_match_in_another_state_is_discarded(monkeypatch):
@@ -846,16 +917,20 @@ def test_the_hook_writes_only_public_data_and_holds_a_blocked_item(monkeypatch, 
     monkeypatch.setattr(pde, "enrich", fake_enrich)
     pde.run_enrich_hook(NOW)
     after = na.read_json(na.QUEUE_PATH, {})
-    # enriched: the two queued Ohio deals in Hamilton / Franklin and the held one; never the fresh, the sent, the Michigan or the Dayton item
-    assert sorted(s for s, _, _ in seen) == ["123 Example St", "456 Sample Ave", "987 Example Ct"]
-    assert {(s, f) for s, f, _ in seen} == {("123 Example St", "39061"), ("456 Sample Ave", "39049"), ("987 Example Ct", "39061")}
+    # enriched: the two queued Ohio deals in Hamilton / Franklin and the held one, then the Detroit and Dayton deals (Tier 2: HUD and FRED);
+    # never the fresh or the sent item
+    assert sorted(s for s, _, _ in seen) == ["12 Example Blvd", "123 Example St", "321 Example Ln", "456 Sample Ave", "987 Example Ct"]
+    assert {(s, f) for s, f, _ in seen} == {("123 Example St", "39061"), ("456 Sample Ave", "39049"), ("987 Example Ct", "39061"),
+                                            ("12 Example Blvd", "26163"), ("321 Example Ln", "39113")}
+    assert [f in pde.COUNTIES for _, f, _ in seen] == [True, True, True, False, False]       # the parcel counties first
     assert seen[0][2] == "Sold as-is."
     by_id = {i["id"]: i for i in after["items"]}
     before = {i["id"]: i for i in doc["items"]}
     for iid, item in by_id.items():
         changed = {k for k in set(item) | set(before[iid]) if item.get(k) != before[iid].get(k)}
         assert changed <= {"public_data"}, (iid, changed)
-    assert {iid for iid, i in by_id.items() if i.get("public_data") != before[iid].get("public_data")} == {"T-OH-1", "T-OH-2", "T-OH-9"}
+    assert {iid for iid, i in by_id.items() if i.get("public_data") != before[iid].get("public_data")} == \
+           {"T-OH-1", "T-OH-2", "T-OH-9", "T-MI-4", "T-OH-5"}
     # the blocked deal is held by its id; existing holds, the skip list and every other key are untouched
     assert after["hold"] == ["T-OH-9", "Example Ct", "T-OH-1"] and after["skip"] == doc["skip"]
     assert after["holds_log"][0] == doc["holds_log"][0] and after["holds_log"][1]["held"] == ["T-OH-1"]
@@ -863,7 +938,7 @@ def test_the_hook_writes_only_public_data_and_holds_a_blocked_item(monkeypatch, 
     assert {k: after[k] for k in ("generated_at", "source", "use_alternates", "merged", "merges")} == \
            {k: doc[k] for k in ("generated_at", "source", "use_alternates", "merged", "merges")}
     out = capsys.readouterr().out.strip().splitlines()
-    assert len(out) == 1 and out[0].startswith("enrich: ") and "newly_held=1" in out[0] and "written=3" in out[0]
+    assert len(out) == 1 and out[0].startswith("enrich: ") and "newly_held=1" in out[0] and "written=5" in out[0] and "tier2=2" in out[0]
     assert "Example" not in out[0] and "@" not in out[0]                          # counts only
     # the sender still loads the file, and the blocked deal is held
     loaded = {i["id"]: i for i in na.load_queue(na.QUEUE_PATH, na.DROPS / "missing.md")}
@@ -970,6 +1045,282 @@ def test_hook_candidates_order_and_staleness():
     assert pde.county_for({"state": "OH", "city": "Hamilton", "zip": "45011"}) is None              # the city of Hamilton is Butler County
     assert pde.county_for({"state": "IN", "county": "Marion County", "zip": ""}) == "18097"
     assert pde.county_for({"state": "OH", "county_fips": "39049", "zip": "43002"}) == "39049"
+
+
+# -- Tier 2: HUD rents and FRED velocity for the policy's other market counties ------------------------------------------------------------
+TIER1_CASES = [({"state": "OH", "zip": "45202", "city": "Cincinnati"}, "39061"), ({"state": "OH", "zip": "43215", "city": "Columbus"}, "39049"),
+               ({"state": "IN", "zip": "46201", "city": "Indianapolis"}, "18097"), ({"state": "IN", "zip": "46224", "city": "Speedway"}, "18097"),
+               ({"state": "OH", "county": "Hamilton County", "zip": ""}, "39061"), ({"state": "OH", "county_fips": "39049", "zip": "43002"}, "39049"),
+               ({"state": "OH", "city": "Montgomery", "zip": "45249"}, "39061"),     # the city of Montgomery is in Hamilton County
+               ({"state": "OH", "county_fips": "39113", "city": "Norwood"}, "39061"),  # Tier 1 reads its city list first, as it always did
+               ({"state": "OH", "city": "Hamilton", "zip": "45011"}, None)]            # the city of Hamilton is Butler County: no market
+
+
+def test_tier1_items_map_exactly_as_before_with_or_without_the_policy(monkeypatch):
+    assert [pde.county_for(item) for item, _ in TIER1_CASES] == [fips for _, fips in TIER1_CASES]
+    monkeypatch.setattr(pde, "_policy_markets", lambda: {})                          # no active policy: the three parcel counties only
+    assert [pde.county_for(item) for item, _ in TIER1_CASES] == [fips for _, fips in TIER1_CASES]
+    assert pde.county_for({"state": "OH", "zip": "45402", "city": "Dayton"}) is None
+    assert pde.hook_candidates([_item("T-OH-5", "321 Example Ln", "Dayton", "OH", "45402")], [], NOW) == []
+
+
+@pytest.mark.parametrize("item,fips", [
+    ({"state": "OH", "zip": "44102", "city": "Cleveland"}, "39035"),                       # the market's ZIP
+    ({"state": "OH", "county": "Summit County", "zip": "44999"}, "39153"),                 # the county name
+    ({"state": "OH", "county_fips": "39113"}, "39113"),                                    # the county FIPS
+    ({"state": "WI", "city": "Milwaukee", "zip": "53204"}, "55079"),                       # a city that names its market, its ZIP not listed
+    ({"state": "MI", "county": "Wayne Co., MI"}, "26163"),
+    ({"state": "MI", "city": "Detroit", "zip": "48201"}, "26163"),
+    ({"state": "OH", "zip": "44105", "city": "Cleveland"}, "39035")])
+def test_county_for_places_the_five_tier2_counties_by_fips_county_zip_or_city(item, fips):
+    assert pde.county_for(item) == fips and pde.market_county_for(item) == fips
+    assert fips not in pde.COUNTIES                                                        # HUD and FRED only: no parcel layer there
+
+
+@pytest.mark.parametrize("item,why", [
+    ({"state": "MI", "city": "Pontiac", "zip": "48342"}, "Michigan, but not Wayne County: a state alone picks nothing"),
+    ({"state": "MI", "county": "Oakland", "city": "Detroit"}, "a stated county decides; a city never overrules it"),
+    ({"state": "MI", "county_fips": "26125", "zip": "48204"}, "a stated FIPS decides; a ZIP never overrules it"),
+    ({"state": "IN", "county": "Wayne"}, "Wayne County, Indiana is not Wayne County, Michigan"),
+    ({"state": "OH", "county_fips": "26163"}, "a market's FIPS stated with another state"),
+    ({"city": "Detroit", "zip": "48204"}, "no state"),
+    ({"state": "OH", "zip": "44120", "city": "Cleveland"}, "a ZIP the market leaves out"),
+    ({"state": "OH", "county": "Cuyahoga", "zip": "44112"}, "a ZIP the market leaves out, whatever county the item names"),
+    ({"state": "OH", "zip": "44105", "city": "Garfield Heights"}, "a point-of-sale suburb inside a market ZIP"),
+    ({"state": "OH", "county_fips": "39035", "city": "Shaker Heights"}, "a point-of-sale suburb with the market's own FIPS")])
+def test_county_for_never_guesses_a_tier2_county(item, why):
+    assert pde.county_for(item) is None, why
+
+
+def test_a_policy_that_cannot_be_read_means_tier1_only_never_a_crash(monkeypatch):
+    from engine import quant_pricing as qp
+    monkeypatch.setattr(qp, "pilot_policy", lambda: (_ for _ in ()).throw(RuntimeError("broken policy")))
+    assert REAL_POLICY_MARKETS() == {}
+    monkeypatch.setattr(qp, "pilot_policy", lambda: {"markets": ["not", "a", "mapping"]})
+    assert REAL_POLICY_MARKETS() == {}
+    assert pde.market_county_for({"state": "OH", "county": "Summit"}, {"bad": "entry", "akron": {"state": "OH", "county": "Summit"}}) is None
+
+
+def test_the_shipped_policy_places_the_five_tier2_counties():
+    markets = REAL_POLICY_MARKETS()
+    if not markets:
+        from engine import quant_pricing as qp
+        pytest.skip("no active pilot policy right now: " + "; ".join(qp.pilot_policy_problems()[:2]))
+    for state, county, fips in (("OH", "Cuyahoga", "39035"), ("OH", "Summit", "39153"), ("OH", "Montgomery", "39113"),
+                                ("WI", "Milwaukee", "55079"), ("MI", "Wayne", "26163")):
+        assert pde.market_county_for({"state": state, "county": county}, markets) == fips
+        zips = next(m["zips"] for m in markets.values() if m.get("fips") == fips)
+        assert all(pde.market_county_for({"state": state, "zip": z}, markets) == fips for z in zips)
+    assert not set(pde.COUNTIES) & {"39035", "39153", "39113", "55079", "26163"}
+    assert pde.market_county_for({"state": "OH", "zip": "44120", "city": "Shaker Heights"}, markets) is None
+
+
+def test_hook_candidates_put_the_parcel_counties_first_inside_each_freshness_group():
+    old = {"enriched_at": "2026-11-01T00:00:00Z", "errors": {}}
+    older = {"enriched_at": "2026-10-01T00:00:00Z", "errors": {"parcel": UNSUPPORTED, "distress": UNSUPPORTED}}
+    items = [_item("T2-NEW", "1 Example St", "Dayton", "OH", "45402"),
+             _item("T1-OLD", "2 Example St", "Cincinnati", "OH", "45202", public_data=old),
+             _item("T2-OLDER", "3 Example St", "Detroit", "MI", "48204", public_data=older),
+             _item("T1-NEW", "4 Example St", "Columbus", "OH", "43215"),
+             _item("NO-MARKET", "5 Example St", "Pontiac", "MI", "48342")]
+    picks = pde.hook_candidates(items, [], NOW)
+    assert [(it["id"], fips) for it, fips in picks] == [("T1-NEW", "39049"), ("T2-NEW", "39113"), ("T1-OLD", "39061"), ("T2-OLDER", "26163")]
+
+
+def test_the_hook_gives_tier2_deals_hud_and_fred_holds_a_bank_owned_one_and_never_asks_a_parcel_layer(monkeypatch, drops, capsys):
+    na = drops
+    reo = {"raw": {"description": {"text": "Bank owned. Sold as-is."}}}
+    doc = {"items": [_item("T-OH-5", "321 Sample Ln", "Dayton", "OH", "45402"),
+                     _item("T-WI-6", "654 Test Dr", "Milwaukee", "WI", "53206"),
+                     _item("T-MI-7", "12 Sample Blvd", "Detroit", "MI", "48204", audit=reo),
+                     _item("T-OH-8", "55 Test Ave", "Shaker Heights", "OH", "44120"),           # a point-of-sale suburb: no market
+                     _item("T-MI-9", "77 Sample Way", "Pontiac", "MI", "48342")],               # Michigan outside Wayne County: no market
+           "hold": [], "skip": []}
+    na.atomic_write_json(na.QUEUE_PATH, doc)
+    keys_on(monkeypatch)
+    monkeypatch.setattr(pde, "_pilot_block_fn",
+                        lambda: lambda **kw: "REO: the listing says bank owned" if "bank owned" in (kw.get("listing_text") or "").lower() else None)
+    geoids = {"DAYTON": "391139999001001", "MILWAUKEE": "550799999001001", "DETROIT": "261639999001001"}
+
+    def geo(method, url, kw):
+        address = str((kw.get("params") or {}).get("address", "")).upper()
+        return FakeResp(200, census(geoid=next(g for city, g in geoids.items() if city in address)))
+    net = use(monkeypatch, tier2_net(geo))
+    pde.run_enrich_hook(NOW)
+    after = na.read_json(na.QUEUE_PATH, {})
+    by_id = {i["id"]: i for i in after["items"]}
+    for iid, fips in (("T-OH-5", "39113"), ("T-WI-6", "55079"), ("T-MI-7", "26163")):
+        pd = by_id[iid]["public_data"]
+        assert pd["geo"]["county_fips"] == fips and pd["parcel"] is None and pd["distress"] == [] and pd["boosts"] == []
+        assert pd["errors"] == {"parcel": UNSUPPORTED, "distress": UNSUPPORTED}
+        assert pd["fmr"]["level"] == "msa" and pd["fmr"]["rents"]["3"] == 1800 and pd["velocity"]["haircut_pct"] == 0.032
+    assert "public_data" not in by_id["T-OH-8"] and "public_data" not in by_id["T-MI-9"]
+    assert after["hold"] == ["T-MI-7"] and after["holds_log"][-1]["held"] == ["T-MI-7"]          # the listing-text rule still holds
+    assert not [u for host in PARCEL_HOSTS for u in net.urls(host)]
+    assert sorted(u.rsplit("/", 1)[1] for u in net.urls("huduser.gov")) == ["2616399999", "3911399999", "5507999999"]
+    line = capsys.readouterr().out.strip()
+    for part in ("eligible=3", "picked=3", "tier2=3", "with_errors=0", "newly_held=1", "written=3"):
+        assert part in line, (part, line)
+
+
+# -- the operator's allow_reo_double_close (engine/presend_gate.deal_gate's per-item REO decision) ------------------------------------------
+def real_screen(monkeypatch, tmp_path):
+    """The real offer_math.pilot_block_reason (its built-in rules plus config/pilot_policy.yaml blocks), the never-pursue list in tmp_path."""
+    fn = REAL_PILOT_BLOCK_FN()
+    if fn is None:
+        pytest.skip("engine.offer_math.pilot_block_reason is not available")
+    monkeypatch.setenv("PILOT_BLOCKED_PARCELS", str(tmp_path / "state" / "no_blocked_parcels.json"))     # never the real state/ list
+    monkeypatch.setattr(pde, "_pilot_block_fn", lambda: fn)
+    return fn
+
+
+@pytest.mark.parametrize("text,kinds", [
+    ("Bank owned. Sold as-is.", {"reo"}),
+    ("Short sale, subject to lender approval.", {"short_sale"}),
+    ("Not a short sale. REO property, cash only.", {"reo"}),
+    ("Example County Land Bank owned home, rehab agreement required.", {"reo", "land_bank_covenant"}),   # the screen names only REO
+    ("Bank-owned, sold through an online auction.", {"reo", "auction"}),
+    ("Sold by the court-appointed receiver.", {"receivership"}),
+    ("Sold as-is. Special Listing Conditions: Standard.", set()),
+    (None, set())])
+def test_listing_block_kinds_finds_every_category_the_screen_would(monkeypatch, tmp_path, text, kinds):
+    real_screen(monkeypatch, tmp_path)
+    assert pde.listing_block_kinds(text) == kinds
+
+
+def test_the_reo_override_waives_only_listing_reo_or_short_sale_wording(monkeypatch, tmp_path):
+    fn = real_screen(monkeypatch, tmp_path)
+    person = {"parcel_id": "001200340056", "owner_kind": "individual"}
+    assert pde.reo_override_waives(None, "Bank owned. Sold as-is.") and pde.reo_override_waives(person, "Short sale. Sold as-is.")
+    assert pde.reo_override_waives({"parcel_id": "9", "owner_kind": "entity", "owner_entity": "TEST HOLDINGS LLC"}, "REO, cash only.")
+    for text in ("Example County Land Bank owned home.", "Bank-owned, sold through an online auction.", "Receivership sale, REO.",
+                 "Sold as-is.", "", None):
+        assert not pde.reo_override_waives(None, text), text
+    # an owner, a flag or the never-pursue list is never the override's to waive (the pre-send gate's decision is about listing evidence)
+    assert not pde.reo_override_waives({"parcel_id": "1", "owner_kind": "bank", "owner_entity": "EXAMPLE BANK NATIONAL ASSOCIATION"},
+                                       "Bank owned.")
+    assert not pde.reo_override_waives({"parcel_id": "2", "owner_kind": "entity", "owner_entity": "EXAMPLE LAND BANK CORPORATION"},
+                                       "Bank owned.")
+    listfile = tmp_path / "state" / "no_blocked_parcels.json"
+    listfile.parent.mkdir(parents=True, exist_ok=True)
+    listfile.write_text('{"parcels": ["0012-0034-0056"]}', encoding="utf-8")
+    assert not pde.reo_override_waives(person, "Bank owned.") and pde.reo_override_waives(None, "Bank owned.")
+    listfile.write_text('{"parcels": ["0012-0034', encoding="utf-8")                  # unreadable: every parcel is blocked, nothing waived
+    assert not pde.reo_override_waives(person, "Bank owned.")
+    listfile.write_text('{"parcels": []}', encoding="utf-8")
+    assert pde.reo_override_waives(person, "Bank owned.")
+    # a screen that is not offer_math's own (its rules can't be re-read), or none at all: no waiver
+    monkeypatch.setattr(pde, "_pilot_block_fn", lambda: (lambda **kw: "REO: the listing says bank owned"))
+    assert not pde.reo_override_waives(None, "Bank owned.")
+    # ... even one that blocks on the listing text alone (nothing else blocks, and offer_math's own rules read the text as REO): what
+    # blocked is that other screen's call, never offer_math's categories
+    monkeypatch.setattr(pde, "_pilot_block_fn", lambda: (lambda **kw: "another screen's listing block" if kw.get("listing_text") else None))
+    assert pde.listing_block_kinds("Bank owned.") == {"reo"} and not pde.reo_override_waives(None, "Bank owned.")
+    monkeypatch.setattr(pde, "_pilot_block_fn", lambda: None)
+    assert not pde.reo_override_waives(None, "Bank owned.")
+    # rules that can't be read (a changed offer_math): no waiver, never an exception
+    from engine import offer_math
+    monkeypatch.setattr(pde, "_pilot_block_fn", lambda: fn)
+    monkeypatch.setattr(offer_math, "_block_rules", lambda policy: (_ for _ in ()).throw(RuntimeError("changed")))
+    assert pde.listing_block_kinds("Bank owned.") is None and not pde.reo_override_waives(None, "Bank owned.")
+
+
+def test_enrich_marks_the_waiver_only_when_the_record_carries_the_boolean_decision(monkeypatch, tmp_path):
+    real_screen(monkeypatch, tmp_path)
+    keys_on(monkeypatch)
+    use(monkeypatch, tier2_net(FakeResp(200, census(geoid="261639999001001"))))
+    base = {"street": "11 Example Ave", "city": "Detroit", "state": "MI", "zip": "48204", "listing_text": "Bank owned. Sold as-is."}
+    plain = pde.enrich(base)
+    assert pde.hard_block(plain["block_reason"]) and "block_waived" not in plain           # free_lead_sourcing / imports: never waived
+    for flag in ("true", 1, "yes", None, False):
+        assert "block_waived" not in pde.enrich({**base, "allow_reo_double_close": flag}), flag        # the boolean true only
+    marked = pde.enrich({**base, "allow_reo_double_close": True})
+    assert marked["block_reason"] == plain["block_reason"] and marked["block_waived"] == "allow_reo_double_close"
+    land_bank = pde.enrich({**base, "allow_reo_double_close": True, "listing_text": "Example County Land Bank owned home."})
+    assert pde.hard_block(land_bank["block_reason"]) and "block_waived" not in land_bank
+
+
+def test_the_hook_never_undoes_an_operators_reo_double_close_release(monkeypatch, drops, capsys, tmp_path):
+    """The reviewer's case: the operator released a Detroit REO and set allow_reo_double_close: true (the pre-send gate lets that REO
+    through). The hook still records what the screen found but adds no hold; every other block, and the same wording without the
+    boolean decision, still holds."""
+    na = drops
+    real_screen(monkeypatch, tmp_path)
+
+    def listed(text: str) -> dict:
+        return {"raw": {"description": {"text": text}}}
+    reo, short = listed("Bank owned. Sold as-is."), listed("Short sale, subject to lender approval.")
+    items = [_item("T-MI-1", "11 Example Ave", "Detroit", "MI", "48204", audit=reo, allow_reo_double_close=True),
+             _item("T-MI-2", "12 Example Ave", "Detroit", "MI", "48204", audit=short, allow_reo_double_close=True),
+             _item("T-MI-3", "13 Example Ave", "Detroit", "MI", "48204", audit=reo),
+             _item("T-MI-4", "14 Example Ave", "Detroit", "MI", "48204", audit=reo, allow_reo_double_close="true"),
+             _item("T-MI-5", "15 Example Ave", "Detroit", "MI", "48204", audit=listed("Example County Land Bank owned home."),
+                   allow_reo_double_close=True),
+             _item("T-MI-6", "16 Example Ave", "Detroit", "MI", "48204", audit=listed("Bank-owned, sold through an online auction."),
+                   allow_reo_double_close=True),
+             _item("T-MI-7", "17 Example Ave", "Detroit", "MI", "48204", audit=listed("Sold as-is."), allow_reo_double_close=True)]
+    doc = {"items": items, "hold": [], "skip": []}
+    na.atomic_write_json(na.QUEUE_PATH, doc)
+    keys_on(monkeypatch)
+    use(monkeypatch, tier2_net(FakeResp(200, census(geoid="261639999001001"))))
+    pde.run_enrich_hook(NOW)
+    after = na.read_json(na.QUEUE_PATH, {})
+    by_id = {i["id"]: i for i in after["items"]}
+    assert after["hold"] == ["T-MI-3", "T-MI-4", "T-MI-5", "T-MI-6"]
+    assert sorted(h for entry in after["holds_log"] for h in entry["held"]) == ["T-MI-3", "T-MI-4", "T-MI-5", "T-MI-6"]
+    for iid in ("T-MI-1", "T-MI-2"):
+        pd = by_id[iid]["public_data"]
+        assert pde.hard_block(pd["block_reason"]) and pd["block_waived"] == "allow_reo_double_close"    # recorded, never hidden
+    assert all("block_waived" not in by_id[i]["public_data"] for i in ("T-MI-3", "T-MI-4", "T-MI-5", "T-MI-6", "T-MI-7"))
+    assert by_id["T-MI-7"]["public_data"]["block_reason"] is None
+    before = {i["id"]: i for i in items}
+    for iid, item in by_id.items():                                   # the decision itself, and every other key, untouched
+        assert {k for k in set(item) | set(before[iid]) if item.get(k) != before[iid].get(k)} == {"public_data"}, iid
+    line = capsys.readouterr().out.strip()
+    for part in ("picked=7", "blocked=6", "newly_held=4", "reo_override=2", "written=7"):
+        assert part in line, (part, line)
+    loaded = {i["id"]: i for i in na.load_queue(na.QUEUE_PATH, na.DROPS / "missing.md")}
+    assert [iid for iid in sorted(loaded) if not loaded[iid]["held"]] == ["T-MI-1", "T-MI-2", "T-MI-7"]
+
+
+def test_a_waiver_counts_only_if_the_decision_still_stands_when_the_hook_writes(monkeypatch, drops, capsys, tmp_path):
+    """enrich() saw the boolean; the hook re-reads the queue under its lock before writing. A decision the operator took back meanwhile, or
+    a never-pursue list that broke meanwhile, means the hold is added (and the record carries no waiver)."""
+    na = drops
+    na.atomic_write_json(na.QUEUE_PATH, {"items": [_item("T-MI-1", "11 Example Ave", "Detroit", "MI", "48204", allow_reo_double_close=True),
+                                                   _item("T-MI-2", "12 Example Ave", "Detroit", "MI", "48204", allow_reo_double_close=True),
+                                                   _item("T-MI-3", "13 Example Ave", "Detroit", "MI", "48204", allow_reo_double_close=True)],
+                                         "hold": [], "skip": []})
+    reason = 'the listing says "bank owned": a bank-owned (REO) sale'
+    listfile = tmp_path / "state" / "blocked_parcels.json"
+
+    def fake_enrich(record, *, budget_seconds=60.0):
+        assert record["allow_reo_double_close"] is True
+        if record["street"] == "12 Example Ave":                     # the operator takes the decision back while the hook runs
+            doc = na.read_json(na.QUEUE_PATH, {})
+            doc["items"][1]["allow_reo_double_close"] = False
+            na.atomic_write_json(na.QUEUE_PATH, doc)
+        return {"enriched_at": "2026-12-02T20:00:00Z", "geo": None, "parcel": None, "block_reason": reason, "block_waived": pde.REO_OVERRIDE,
+                "boosts": [], "distress": [], "flood": dict(pde.UNKNOWN_FLOOD), "fmr": None, "velocity": None, "errors": {}}
+    monkeypatch.setattr(pde, "enrich", fake_enrich)
+    monkeypatch.setattr(pde, "HOOK_WRITE_EVERY", 2)                  # T-MI-1 and T-MI-2 are written, then T-MI-3 alone
+    real_write_back = pde._write_back
+
+    def write_back(na_, results, now):
+        if "T-MI-3" in results:                                       # the list breaks before the last write
+            listfile.parent.mkdir(parents=True, exist_ok=True)
+            listfile.write_text('{"parcels": ["0012-0034', encoding="utf-8")
+        return real_write_back(na_, results, now)
+    monkeypatch.setattr(pde, "_write_back", write_back)
+    pde.run_enrich_hook(NOW)
+    after = na.read_json(na.QUEUE_PATH, {})
+    by_id = {i["id"]: i for i in after["items"]}
+    assert after["hold"] == ["T-MI-2", "T-MI-3"]
+    assert by_id["T-MI-1"]["public_data"]["block_waived"] == pde.REO_OVERRIDE
+    assert "block_waived" not in by_id["T-MI-2"]["public_data"] and "block_waived" not in by_id["T-MI-3"]["public_data"]
+    assert by_id["T-MI-2"]["allow_reo_double_close"] is False                     # the operator's own edit survives the write-back
+    line = capsys.readouterr().out.strip()
+    assert "reo_override=1" in line and "newly_held=2" in line
 
 
 def test_the_hook_enriches_at_most_40_houses_a_run(monkeypatch, drops, capsys):

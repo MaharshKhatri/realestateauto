@@ -1,7 +1,10 @@
 """Public-data enrichment for one house: geocode, parcel owner class, code / tax distress, flood, HUD rents and market velocity ($0).
 
 `enrich(record)` returns the "public_data" block a queued deal carries (engine/free_lead_sourcing.py builds new items with it; the runner's
-off-hours `enrich` hook fills it in on queued Hamilton / Franklin OH and Marion IN deals):
+off-hours `enrich` hook fills it in on queued Hamilton / Franklin OH and Marion IN deals, and on deals in the pilot policy's other market
+counties (config/pilot_policy.yaml `markets:`, Tier 2: Cuyahoga, Summit and Montgomery OH, Milwaukee WI, Wayne MI today), where only the
+geocode, HUD rents and FRED velocity exist: no parcel layer is read there, so owner, distress and boosts stay empty and errors say
+"unsupported_county" for "parcel" and "distress"):
 
   geo           US Census geocoder: the point (lat = y, lon = x) and the 15-digit block GEOID, read from whichever geographies key ends in
                 "Census Blocks" (never a hard-coded vintage). county_fips is the 5-digit state + county code; tract and block are the
@@ -23,6 +26,10 @@ off-hours `enrich` hook fills it in on queued Hamilton / Franklin OH and Marion 
                 module's owner-kind rule; parcels the operator lists in the git-ignored state/blocked_parcels.json ({"parcels": [...]}).
                 While that list can't be read the policy blocks every parcel; the hook never turns that answer into a hold and reads
                 the house again on its next run (errors["blocked_parcels"]).
+  block_waived  present only on a queued deal the operator marked allow_reo_double_close: true (the boolean; the pre-send gate's per-item
+                REO decision) whose ONLY block is the listing's own REO / short-sale wording: "allow_reo_double_close". block_reason
+                still says what the screen found; the hook adds no hold for it. Any other block (auction, receivership, land bank
+                covenants, an owner, a flag, the never-pursue list) holds as always.
   boosts        long_held (10+ years), absentee, out_of_state, tax_delinquent, code_violation_open, tax_sale, plus foreclosure,
                 condemned, vacant and estate where the record says so.
 
@@ -1120,11 +1127,12 @@ class County:
     distress_source: str
 
 
-COUNTIES: dict[str, County] = {
+COUNTIES: dict[str, County] = {                 # the parcel layers: Tier 1 only (every other county gets geo, HUD and FRED alone)
     HAMILTON: County(HAMILTON, "OH", "Hamilton", SRC_CAGIS, SRC_CINCY),
     FRANKLIN: County(FRANKLIN, "OH", "Franklin", SRC_FRANKLIN, SRC_COLUMBUS),
     MARION: County(MARION, "IN", "Marion", SRC_INDY, SRC_INDY_TAX),
 }
+UNSUPPORTED = "unsupported_county"               # the "parcel" / "distress" code for a county without a layer: a coverage fact, not a failure
 PARCEL_KEYS = ("source", "parcel_id", "owner_kind", "owner_entity", "owner_years", "absentee", "out_of_state", "class_code", "land_use",
                "sale_date", "sale_price", "delinquent", "foreclosure_flag", "homestead", "rental", "flood_flag", "beds", "baths", "sqft",
                "year_built", "market_value", "annual_taxes")
@@ -1341,7 +1349,7 @@ def _parcel_internal(state: Any, county_fips: Any, *, address: Any, lat: Any = N
     fips = _fips5(county_fips)
     spec = COUNTIES.get(fips or "")
     if spec is None:
-        _note("parcel", "unsupported_county")
+        _note("parcel", UNSUPPORTED)
         return None
     if state and str(state).strip().upper() != spec.state:
         raise SourceError(spec.parcel_source, "state_mismatch")
@@ -1536,7 +1544,7 @@ def _distress_internal(state: Any, county_fips: Any, *, address: Any, parcel_id:
     fips = _fips5(county_fips)
     spec = COUNTIES.get(fips or "")
     if spec is None:
-        _note("distress", "unsupported_county")
+        _note("distress", UNSUPPORTED)
         return []
     if state and str(state).strip().upper() != spec.state:
         raise SourceError(spec.distress_source, "state_mismatch")
@@ -1952,6 +1960,11 @@ def enrich_hot_reply_avm(address: str, *, stage: str, now: datetime | None = Non
 # ======================================================================================================================================
 OWN_BLOCKS = {"institutional": "institutional_owner", "ibuyer": "ibuyer_owner", "bank": "bank_reo_owner", "land_bank": "land_bank_owner",
               "government": "government_owner", "receiver": "receiver_owner"}
+# The operator's per-item REO decision (scripts/queue_ops.py set <id> allow_reo_double_close true --json): engine/presend_gate.deal_gate
+# lets that REO through, so the hook must not hold it again for the same wording. It waives only these listing-text kinds of the pilot
+# screen (offer_math's "reo" and "short_sale" categories); every other kind and every owner / flag / list block still holds.
+REO_OVERRIDE = "allow_reo_double_close"
+REO_WAIVABLE = frozenset({"reo", "short_sale"})
 
 
 def _pid_key(value: Any) -> str:
@@ -2010,6 +2023,42 @@ def block_reason_for(parcel: dict[str, Any] | None, *, listing_text: str | None 
         except Exception:                                          # noqa: BLE001 - a failing policy function falls back to the rule below
             pass
     return OWN_BLOCKS.get(str(kind or ""))
+
+
+def listing_block_kinds(listing_text: Any) -> frozenset[str] | None:
+    """Every listing-text category the pilot screen finds in this text ("reo", "short_sale", "auction", "receivership",
+    "land_bank_covenant" and any the policy adds), read after the screen's own negations with the very rules
+    offer_math.pilot_block_reason applies (its built-in minimum plus config/pilot_policy.yaml blocks.listing_patterns). The screen itself
+    names only the FIRST category it meets ("Land Bank owned" reads as REO there, never as the land bank sale it also is), so a waiver
+    needs all of them. None when those rules can't be read (no waiver then)."""
+    try:
+        from engine import offer_math
+        from engine import quant_pricing as qp
+        rules = offer_math._block_rules(qp.pilot_policy())
+        text = " ".join(str(listing_text or "").split())
+        for neg in rules["negations"]:
+            text = neg.sub(" ", text)
+        return frozenset(str(cat) for cat, pats in rules["listing"] if any(p.search(text) for p in pats))
+    except Exception:                                              # noqa: BLE001 - a screen we can't re-read waives nothing
+        return None
+
+
+def reo_override_waives(parcel: dict[str, Any] | None, listing_text: Any) -> bool:
+    """May the operator's allow_reo_double_close skip the hold on this house? Only when the screen in use is offer_math.pilot_block_reason
+    itself (its rules are what listing_block_kinds re-reads), nothing but the listing text blocks (the house screened again WITHOUT it:
+    no owner, flag, operator-listed or unreadable-list block), and every category the listing text matches is REO or short sale.
+    Anything that can't be read means no: the hold stands."""
+    fn = _pilot_block_fn()
+    try:
+        from engine import offer_math
+    except Exception:                                              # noqa: BLE001
+        return False
+    if fn is None or fn is not getattr(offer_math, "pilot_block_reason", None):
+        return False
+    if block_reason_for(parcel, listing_text=None) is not None:
+        return False
+    kinds = listing_block_kinds(listing_text)
+    return bool(kinds) and kinds <= REO_WAIVABLE
 
 
 def boosts_for(parcel: dict[str, Any] | None, distress: Iterable[dict[str, Any]]) -> list[str]:
@@ -2079,7 +2128,7 @@ def _clean_record(record: dict[str, Any]) -> dict[str, Any]:
     text = r.get("listing_text")
     return {"street": re.sub(r"\s+", " ", str(r.get("street") or "")).strip(), "city": re.sub(r"\s+", " ", str(r.get("city") or "")).strip(),
             "state": str(r.get("state") or "").strip().upper()[:2], "zip": _zip5(r.get("zip")) or "", "county_fips": _fips5(r.get("county_fips")),
-            "listing_text": str(text)[:4000] if text else None}
+            "listing_text": str(text)[:4000] if text else None, "reo_override": r.get(REO_OVERRIDE) is True}
 
 
 def enrich(record: dict[str, Any], *, budget_seconds: float = 60.0) -> dict[str, Any]:
@@ -2116,6 +2165,9 @@ def enrich(record: dict[str, Any], *, budget_seconds: float = 60.0) -> dict[str,
             out["distress"] = _step(spec.distress_source, STEP_SECONDS["distress"],
                                     lambda: _distress_internal(rec["state"] or spec.state, spec.fips, address=street_zip, parcel_id=pid,
                                                                site=site, lat=lat, lon=lon)) or []
+        elif fips:                                                 # a county with no parcel layer (the policy's Tier 2 and beyond): no
+            errors.setdefault("parcel", UNSUPPORTED)               # owner, distress or boosts can exist, and the codes say so (the same
+            errors.setdefault("distress", UNSUPPORTED)             # answer parcel_lookup / distress_signals give); HUD and FRED still run
         out["flood"] = _step(SRC_FLOOD, STEP_SECONDS["flood"], lambda: _flood(lat, lon, out["parcel"])) or dict(UNKNOWN_FLOOD)
         if fips:
             out["fmr"] = _step(SRC_HUD, STEP_SECONDS["fmr"], lambda: _hud_fmr(fips, rec["zip"] or None))
@@ -2123,6 +2175,8 @@ def enrich(record: dict[str, Any], *, budget_seconds: float = 60.0) -> dict[str,
         else:
             errors.setdefault("county", "unknown")
         out["block_reason"] = block_reason_for(internal, listing_text=rec["listing_text"])
+        if out["block_reason"] and rec["reo_override"] and reo_override_waives(internal, rec["listing_text"]):
+            out["block_waived"] = REO_OVERRIDE                     # only the hook passes the flag (free_lead_sourcing / imports never do)
         out["boosts"] = boosts_for(internal, out["distress"])
     finally:
         _RUN.reset(token)
@@ -2130,7 +2184,8 @@ def enrich(record: dict[str, Any], *, budget_seconds: float = 60.0) -> dict[str,
 
 
 # ======================================================================================================================================
-# the runner hook: enrich queued Hamilton / Franklin / Marion deals (off-hours, every 240 minutes)
+# the runner hook: enrich queued Hamilton / Franklin / Marion deals, and HUD / FRED for the policy's other market counties (off-hours, every
+# 240 minutes)
 # ======================================================================================================================================
 HAMILTON_CITIES = frozenset({"CINCINNATI", "NORWOOD", "CHEVIOT", "BLUE ASH", "MONTGOMERY", "MADEIRA", "MARIEMONT", "READING", "SHARONVILLE",
                              "SPRINGDALE", "FOREST PARK", "WYOMING", "LOCKLAND", "ELMWOOD PLACE", "SAINT BERNARD", "ST BERNARD", "DEER PARK",
@@ -2146,7 +2201,9 @@ _COUNTY_NAMES = {("OH", "HAMILTON"): HAMILTON, ("OH", "FRANKLIN"): FRANKLIN, ("I
 
 
 def county_for(item: dict[str, Any]) -> str | None:
-    """Hamilton / Franklin / Marion for a queue item, by its county_fips, county name, ZIP prefix or city (the geocoder confirms it)."""
+    """The county whose public data the hook fills in for a queue item (the geocoder confirms it when the house is enriched):
+    Hamilton / Franklin / Marion (the parcel layers, Tier 1) by its county_fips, county name, ZIP prefix or city, exactly as before;
+    else a county of the pilot policy's other markets (market_county_for: HUD rents and FRED velocity only); else None."""
     state = str(item.get("state") or "").strip().upper()
     fips = _fips5(item.get("county_fips"))
     if fips in COUNTIES and COUNTIES[fips].state == state:
@@ -2163,7 +2220,77 @@ def county_for(item: dict[str, Any]) -> str | None:
             return FRANKLIN
     if state == "IN" and (z.startswith("462") or city in MARION_CITIES):
         return MARION
-    return None
+    return market_county_for(item)
+
+
+def _county_name(text: Any) -> str:
+    """'Cuyahoga County' / 'cuyahoga' / 'Wayne Co., MI' -> 'CUYAHOGA' / 'CUYAHOGA' / 'WAYNE' (letters only, the word county dropped)."""
+    head = str(text or "").split(",")[0].upper()
+    return re.sub(r"\s+(?:COUNTY|CNTY|CO)$", "", " ".join(re.sub(r"[^A-Z ]", " ", head).split()))
+
+
+def _policy_markets() -> dict[str, dict[str, Any]]:
+    """The active pilot policy's markets (engine.quant_pricing.pilot_policy()["markets"]: state, county, fips, zips, exclude_zips,
+    exclude_cities); {} when no policy is active or it can't be read, and the hook then covers the three parcel counties only."""
+    try:
+        from engine import quant_pricing as qp
+        policy = qp.pilot_policy()
+    except Exception:                                              # noqa: BLE001 - a broken policy: Tier 1 only, never a crash
+        return {}
+    markets = policy.get("markets") if isinstance(policy, dict) else None
+    return {str(k): m for k, m in markets.items() if isinstance(m, dict)} if isinstance(markets, dict) else {}
+
+
+def _texts(value: Any) -> list[str]:
+    """The strings of a policy list (anything else: none), so a hand-made entry can never make a membership test misread."""
+    return [x.strip() for x in value if isinstance(x, str)] if isinstance(value, list) else []
+
+
+def _market_key(text: Any) -> str:
+    """'Detroit' -> 'detroit': engine.quant_pricing's rule for a market key, so a city that names its market ("Detroit") matches."""
+    return re.sub(r"[^a-z0-9]+", "_", str(text or "").strip().lower()).strip("_")
+
+
+def _city_key(text: Any) -> str:
+    """'Shaker Heights,' -> 'shaker heights' (how engine.quant_pricing compares a city with a market's exclude_cities)."""
+    return " ".join(re.sub(r"[^a-z ]", " ", str(text or "").lower()).split())
+
+
+def market_county_for(item: dict[str, Any], markets: dict[str, dict[str, Any]] | None = None) -> str | None:
+    """A pilot-policy market's county FIPS for a queue item (default: the active policy's markets), for HUD rents and FRED velocity, always
+    inside the market's own state. A county the item states decides: its county_fips, else its county name, is a market's county or no
+    market at all (never overruled by a ZIP or a city). Without one: its ZIP (a market's zips), else its city naming the market
+    ("Detroit"). The policy's exclusions hold here too (engine.quant_pricing.pilot_market_for's rule): a ZIP a market leaves out
+    (exclude_zips) and a city on the matched market's exclude_cities (the Ohio point-of-sale suburbs) are no market. A state alone never
+    picks a county: a Michigan house outside Wayne County must never carry Detroit's rents."""
+    markets = _policy_markets() if markets is None else markets
+    state = str(item.get("state") or "").strip().upper()
+    if not isinstance(markets, dict) or not state:
+        return None
+    mine = [(str(k), m) for k, m in markets.items()
+            if isinstance(m, dict) and str(m.get("state") or "").strip().upper() == state and _fips5(m.get("fips"))]
+    if not mine:
+        return None
+    fips = _fips5(item.get("county_fips"))
+    county = _county_name(item.get("county"))
+    z = _zip5(item.get("zip")) or ""
+    city = item.get("city")
+    if fips:
+        routes: tuple[Callable[[str, dict[str, Any]], bool], ...] = (lambda k, m: _fips5(m.get("fips")) == fips,)
+    elif county:
+        routes = (lambda k, m: _county_name(m.get("county")) == county,)
+    else:
+        routes = (lambda k, m: bool(z) and z in _texts(m.get("zips")),
+                  lambda k, m: bool(_market_key(city)) and _market_key(city) == _market_key(k))
+    found = next((m for route in routes for k, m in mine if route(k, m)), None)
+    if found is None:
+        return None
+    if z and not any(z in _texts(m.get("zips")) for _k, m in mine) and \
+            any(z in _texts(m.get("exclude_zips")) for m in markets.values() if isinstance(m, dict)):
+        return None                                                # a ZIP a market leaves out stays out, whatever else the item says
+    if _city_key(city) and _city_key(city) in {_city_key(c) for c in _texts(found.get("exclude_cities"))}:
+        return None
+    return _fips5(found.get("fips"))
 
 
 def needs_enrichment(public_data: Any, now: datetime) -> bool:
@@ -2195,8 +2322,10 @@ def _street_norm(text: Any) -> str:
 
 def hook_candidates(items: list[dict[str, Any]], hold: list[Any], now: datetime, *,
                     written: tuple[set[str], set[str]] = (set(), set())) -> list[tuple[dict[str, Any], str]]:
-    """Queued items in the three counties whose public_data is missing or older than 14 days: never enriched first, then the oldest; inside
-    that, houses not yet written to before ones already e-mailed, and released before held. The hook takes the first HOOK_MAX_ITEMS (40)."""
+    """Queued items in a county county_for places (the three parcel counties, then the policy's other market counties) whose public_data is
+    missing or older than 14 days: never enriched first, then the oldest; inside each, the parcel counties before the HUD / FRED-only
+    ones (an owner block can hold a deal there), then houses not yet written to before ones already e-mailed, and released before held.
+    The hook takes the first HOOK_MAX_ITEMS (40)."""
     sent_to, sent_streets = written
     picks: list[tuple[dict[str, Any], str]] = []
     for it in items:
@@ -2210,11 +2339,17 @@ def hook_candidates(items: list[dict[str, Any]], hold: list[Any], now: datetime,
         picks.append((it, fips))
 
     def order(pair: tuple[dict[str, Any], str]) -> tuple[Any, ...]:
-        it = pair[0]
+        it, fips = pair
         pd = it.get("public_data") if isinstance(it.get("public_data"), dict) else None
         sent = str(it.get("to") or "").strip().lower() in sent_to or _street_norm(it.get("street")) in sent_streets
-        return (pd is not None, str((pd or {}).get("enriched_at") or ""), sent, _held(it, hold), str(it.get("id")))
+        return (pd is not None, fips not in COUNTIES, str((pd or {}).get("enriched_at") or ""), sent, _held(it, hold), str(it.get("id")))
     return sorted(picks, key=order)
+
+
+def failures(errors: Any) -> dict[str, str]:
+    """The error codes that are failures: everything but the "unsupported_county" coverage codes a house outside the parcel counties
+    always carries (counting those would make every Tier-2 house look broken in the hook's with_errors)."""
+    return {str(k): v for k, v in errors.items() if v != UNSUPPORTED} if isinstance(errors, dict) else {}
 
 
 def _listing_text(item: dict[str, Any]) -> str | None:
@@ -2226,7 +2361,7 @@ def _listing_text(item: dict[str, Any]) -> str | None:
 
 def _record_for(item: dict[str, Any], fips: str) -> dict[str, Any]:
     return {"street": item.get("street"), "city": item.get("city"), "state": item.get("state"), "zip": item.get("zip"), "county_fips": fips,
-            "listing_text": _listing_text(item)}
+            "listing_text": _listing_text(item), REO_OVERRIDE: item.get(REO_OVERRIDE) is True}
 
 
 # offer_math.pilot_block_reason blocks EVERY parcel while the operator's never-pursue list can't be read ("the blocked-parcel list is
@@ -2279,20 +2414,28 @@ def _list_suspect(reason: Any, list_broken: bool) -> bool:
     return list_artifact(reason) or (list_broken and bool(_LIST_WORDS.search(str(reason or ""))))
 
 
-def _write_back(na: Any, results: dict[str, dict[str, Any]], now: datetime) -> tuple[int, int]:
+def _reo_waived(item: dict[str, Any], pd: dict[str, Any], list_broken: bool) -> bool:
+    """The operator's allow_reo_double_close covers this block: enrich() found the listing's REO / short-sale wording to be its only block
+    (block_waived) AND the item, read again under the lock, still carries the boolean true (the operator may have taken it back since).
+    Never while the never-pursue list can't be read: then the block can't be judged against it and the hold stands."""
+    return not list_broken and pd.get("block_waived") == REO_OVERRIDE and item.get(REO_OVERRIDE) is True
+
+
+def _write_back(na: Any, results: dict[str, dict[str, Any]], now: datetime) -> tuple[int, int, int]:
     """Under the queue lock, on a fresh read: set ONLY "public_data" on these items, and add a hold needle (their id) plus one holds_log
     entry for each hard block not already held. Nothing is ever released, and "skip" and every other field stay as they are.
     The never-pursue list is checked again inside the lock (it can break mid-run): a block that rests on it while it can't be read
-    adds no hold, and its public_data carries errors["blocked_parcels"] = "unreadable" so the next run enriches that house again."""
+    adds no hold, and its public_data carries errors["blocked_parcels"] = "unreadable" so the next run enriches that house again.
+    A block the operator's allow_reo_double_close covers (_reo_waived) adds no hold either. Returns (written, newly held, waived)."""
     with na.file_lock("queue"):
         doc = na.read_json(na.QUEUE_PATH, {}) or {}
         if not isinstance(doc, dict) or not isinstance(doc.get("items"), list):
-            return 0, 0
+            return 0, 0, 0
         list_broken = bool(blocked_parcels_problem())
         by_id = {str(i.get("id")).strip(): i for i in doc["items"] if isinstance(i, dict) and i.get("id") is not None}
         hold = list(doc.get("hold") or [])
         held = {str(h).lower() for h in hold}
-        written, newly, reasons = 0, [], []
+        written, waived, newly, reasons = 0, 0, [], []
         for iid, pd in results.items():
             item = by_id.get(iid)
             if item is None:
@@ -2301,15 +2444,20 @@ def _write_back(na: Any, results: dict[str, dict[str, Any]], now: datetime) -> t
             if suspect:
                 errors = dict(pd.get("errors")) if isinstance(pd.get("errors"), dict) else {}
                 pd = {**pd, "errors": {**errors, LIST_RECHECK: "unreadable"}}
+            if pd.get("block_waived") is not None and not _reo_waived(item, pd, list_broken):
+                pd = {k: v for k, v in pd.items() if k != "block_waived"}          # it didn't count: the record never says it did
             item["public_data"] = pd
             written += 1
             if not suspect and hard_block(pd.get("block_reason")) and iid.lower() not in held:
+                if _reo_waived(item, pd, list_broken):
+                    waived += 1
+                    continue
                 hold.append(iid)
                 held.add(iid.lower())
                 newly.append(iid)
                 reasons.append(str(pd.get("block_reason"))[:80])
         if not written:
-            return 0, 0
+            return 0, 0, 0
         if newly:
             doc["hold"] = hold
             entry = {"at": _utc_iso(now), "held": newly, "why": "public data block: " + "; ".join(dict.fromkeys(reasons))[:300],
@@ -2319,19 +2467,20 @@ def _write_back(na: Any, results: dict[str, dict[str, Any]], now: datetime) -> t
             elif isinstance(doc.get("holds_log"), list):
                 doc["holds_log"].append(entry)
         na.atomic_write_json(na.QUEUE_PATH, doc)
-        return written, len(newly)
+        return written, len(newly), waived
 
 
 def _flush(na: Any, pending: dict[str, dict[str, Any]], now: datetime, stats: dict[str, Any]) -> None:
     if not pending:
         return
     try:
-        written, newly = _write_back(na, pending, now)
+        written, newly, waived = _write_back(na, pending, now)
     except Exception:                                              # noqa: BLE001 - a busy lock or a damaged file: keep the results for the next try
         stats["write_failed"] = stats.get("write_failed", 0) + 1
         return
     stats["written"] += written
     stats["newly_held"] += newly
+    stats["reo_override"] += waived                                # blocks the operator's allow_reo_double_close covered: no hold
     pending.clear()
 
 
@@ -2361,16 +2510,17 @@ def _run_hook(now: datetime, deadline: float) -> dict[str, Any]:
         return {"queue": len(items), "skipped": f"blocked_parcels_{problem}"}
     picks = hook_candidates(items, list(doc.get("hold") or []), now, written=_written_keys(na))
     stats: dict[str, Any] = {"queue": len(items), "eligible": len(picks), "picked": 0, "enriched": 0, "blocked": 0, "newly_held": 0,
-                             "written": 0, "with_errors": 0}
+                             "written": 0, "with_errors": 0, "tier2": 0, "reo_override": 0}
     pending: dict[str, dict[str, Any]] = {}
     for item, fips in picks[:HOOK_MAX_ITEMS]:
         left = deadline - CLOCK()
         if left < HOOK_MIN_LEFT:
             break
         stats["picked"] += 1
+        stats["tier2"] += fips not in COUNTIES                     # HUD rents and FRED velocity only: no parcel layer there
         pd = enrich(_record_for(item, fips), budget_seconds=min(ENRICH_SECONDS, left - 5.0))
         stats["enriched"] += 1
-        stats["with_errors"] += bool(pd.get("errors"))
+        stats["with_errors"] += bool(failures(pd.get("errors")))
         stats["blocked"] += hard_block(pd.get("block_reason"))
         if list_artifact(pd.get("block_reason")):                  # the never-pursue list broke mid-run: no hold, read again next run
             stats["list_unreadable"] = stats.get("list_unreadable", 0) + 1
@@ -2382,9 +2532,11 @@ def _run_hook(now: datetime, deadline: float) -> dict[str, Any]:
 
 
 def run_enrich_hook(now: datetime) -> None:
-    """The runner's `enrich` hook (off-hours, every 240 minutes): up to 40 queued Hamilton / Franklin / Marion deals whose public_data is
-    missing or older than 14 days, inside 20 minutes, written back under the queue lock (public_data only, plus a hold for a hard block). Its
-    own non-blocking lock means a second run (a daemon restart) does nothing. Prints one line of counts."""
+    """The runner's `enrich` hook (off-hours, every 240 minutes): up to 40 queued deals whose public_data is missing or older than 14 days,
+    in Hamilton / Franklin / Marion (every source) or another county of the pilot policy's markets (geo, HUD and FRED; "tier2" counts
+    them), inside 20 minutes, written back under the queue lock (public_data only, plus a hold for a hard block, except a listing REO /
+    short-sale block on a deal the operator marked allow_reo_double_close: "reo_override" counts those). Its own non-blocking lock means a
+    second run (a daemon restart) does nothing. Prints one line of counts."""
     started = CLOCK()
     with contextlib.suppress(Exception):
         from core.config import load_dotenv

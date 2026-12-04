@@ -1,13 +1,16 @@
-"""The Dec 2026 funded sprint policy (config/pilot_policy.yaml): the loader and the 2026 deed costs / double close in
-engine/quant_pricing.py, and the earnest money, the seller screen and the dual-exit price in engine/offer_math.py.
+"""The Dec 2026 funded sprint policy (config/pilot_policy.yaml): the loader, the market tiers, the ranker section, the refill
+split and the 2026 deed costs / double close in engine/quant_pricing.py, and the earnest money, the seller screen and the
+dual-exit price in engine/offer_math.py.
 
 Every house number here is an invented test number; the only real figures are the statutory deed costs the policy file
 itself carries (checked on its cited sources). No test touches the network, the database or the real state/ folder."""
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
+import sys
 from pathlib import Path
 
 import pytest
@@ -26,6 +29,63 @@ NAME = "dec_2026_funded_sprint"
 FMR = {"0": 900, "1": 1000, "2": 1200, "3": 1500, "4": 1800}
 BASE = dict(arv=150000, rehab=30000, ask=100000, state="OH", county="Hamilton", units=1, beds=3, fmr_rents=FMR,
             annual_taxes=2400)
+# market -> (tier, state, county, FIPS, the sniper-target label each market's ZIPs come from)
+MARKETS = {"cincinnati": (1, "OH", "Hamilton", "39061", "Cincinnati"), "columbus": (1, "OH", "Franklin", "39049", "Columbus"),
+           "indianapolis": (1, "IN", "Marion", "18097", "Indianapolis"), "cleveland": (2, "OH", "Cuyahoga", "39035", "Cleveland"),
+           "akron": (2, "OH", "Summit", "39153", "Akron"), "dayton": (2, "OH", "Montgomery", "39113", "Dayton"),
+           "milwaukee": (2, "WI", "Milwaukee", "55079", "Milwaukee"), "detroit": (2, "MI", "Wayne", "26163", "Detroit")}
+ZIP_PREFIXES = {"OH": (430, 459), "IN": (460, 479), "MI": (480, 499), "WI": (530, 549)}      # USPS 3-digit prefixes
+
+
+def _module_scope(nodes: list[ast.stmt]):
+    """Every statement that runs at import time: the module body and the blocks of its if / try / with / for / while, never a def or class body."""
+    for node in nodes:
+        yield node
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        for field in ("body", "orelse", "finalbody"):
+            yield from _module_scope(getattr(node, field, None) or [])
+        for handler in getattr(node, "handlers", None) or []:
+            yield from _module_scope(handler.body)
+
+
+def source_constant(rel_path: str, name: str) -> object:
+    """A module-level literal of a script, read from its source with `ast`, never by importing it: importing the sender
+    (scripts/national_autopilot.py, which the sniper also loads) with no scratch env binds the repo's REAL state/ folder and registers
+    an engine.safe_state corruption listener that outlives the test, so a later test that damages a scratch copy of a send-state file
+    rewrote the real state/restored.json (a 30-minute cold-mail pause on the machine that owns the queue). Strict on purpose: the name
+    must be bound exactly once at import time, to a literal, or the test fails instead of comparing against a stale copy."""
+    tree = ast.parse((ROOT / rel_path).read_text(encoding="utf-8"))
+    bound: list[ast.stmt] = []
+    for node in _module_scope(tree.body):
+        if isinstance(node, ast.Assign):
+            targets = list(node.targets)
+        elif isinstance(node, ast.AugAssign) or (isinstance(node, ast.AnnAssign) and node.value is not None):
+            targets = [node.target]                                 # a bare annotation (`X: tuple`) binds nothing
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            targets = [node.target]
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            targets = [item.optional_vars for item in node.items if item.optional_vars is not None]
+        else:
+            continue
+        if any(isinstance(t, ast.Name) and isinstance(t.ctx, ast.Store) and t.id == name for target in targets for t in ast.walk(target)):
+            bound.append(node)
+    assert len(bound) == 1, f"{name} is bound {len(bound)} times at import time in {rel_path}: read it some other way"
+    node = bound[0]
+    plain = (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)) or \
+        isinstance(node, ast.AnnAssign)
+    assert plain, f"{name} in {rel_path} is not a plain `{name} = <literal>` assignment"
+    return ast.literal_eval(node.value)
+
+
+def pos_suburb_block() -> dict[str, tuple[str, ...]]:
+    """scripts/bom_price_drop_sniper.OH_POS_SUBURB_BLOCK (importing the sniper loads the whole sender)."""
+    return source_constant("scripts/bom_price_drop_sniper.py", "OH_POS_SUBURB_BLOCK")
+
+
+def sender_workspace_ramp() -> tuple[int, ...]:
+    """scripts/national_autopilot.WORKSPACE_RAMP: the Workspace seats' daily cap by sending day."""
+    return source_constant("scripts/national_autopilot.py", "WORKSPACE_RAMP")
 
 
 @pytest.fixture(autouse=True)
@@ -71,15 +131,99 @@ def test_the_policy_loads_whole_and_is_named_by_the_state_profiles_line():
     assert pol["funding"] == {"closed_title_fee_pct": 0.0, "fallback_fee_pct": 0.015,
                               "source": "operator-confirmed 2026-12-02, not independently verified"}
     assert pol["budgets"] == {"apify_usd_month": 4.50, "hunter_searches_month": 45, "serper_queries_month": 300,
-                              "rentcast_calls_month": 45}
-    assert pol["queue"] == {"target_depth": 40, "max_new_per_refill": 15}
+                              "rentcast_calls_month": 45, "rentcast_arv_month": 0, "rentcast_listings_month": 8,
+                              "rentcast_hot_reply_reserve": 20, "tavily_searches_month": 300,
+                              "jina_requests_month": 150, "firecrawl_pages_month": 300, "millionverifier_checks_month": 200}
+    assert pol["queue"] == {"target_depth": 150, "max_new_per_refill": 40, "tier1_share": 0.6, "contact_lookups_per_refill": 12}
+    assert pol["listing"] == {"price": {"min": 50000, "max": 230000}, "min_dom": 45, "price_reduced_qualifies": True,
+                              "units": {"min": 1, "max": 4}, "non_institutional": True}
+    assert {k: m["tier"] for k, m in pol["markets"].items()} == {k: v[0] for k, v in MARKETS.items()}
+    assert pol["ranker"]["price_band"] == {"min": 50000, "max": 195000} and pol["ranker"]["dom_strong"] == 60
+    assert pol["ranker"]["weights"]["tier1_market"] > pol["ranker"]["weights"]["tier2_market"]
     pacing = pol["pacing"]
     assert [pacing[k] for k in ("primary", "pool1", "pool2", "pool3", "pool4")] == [20] * 5          # 2026-12-03: nothing reserved or held
-    from scripts import national_autopilot as na
-    assert tuple(pacing["pool5_plus_ramp"]) == na.WORKSPACE_RAMP and pacing["pool5_plus_ramp_days"] == 14
+    assert tuple(pacing["pool5_plus_ramp"]) == sender_workspace_ramp() and pacing["pool5_plus_ramp_days"] == 14
     assert pol["blocked_parcels_file"] == "state/blocked_parcels.json"
     assert set(pol["blocks"]["owner_kinds"]) == set(om.PILOT_BLOCK_OWNER_KINDS)
-    assert set(pol["closing"]) == {"OH", "IN", "MI", "TX", "NJ"}
+    assert set(pol["closing"]) == {"OH", "IN", "MI", "WI", "TX", "NJ"}
+
+
+# the import spellings and loader calls that would run a script module in this process
+_LOADERS = {"import_module", "__import__", "importorskip", "reload", "run_path", "run_module", "spec_from_file_location", "SourceFileLoader"}
+
+
+def _loads_a_script(module: str) -> bool:
+    return module == "scripts" or module.startswith("scripts.") or module.rsplit(".", 1)[-1] == "national_autopilot"
+
+
+def test_no_test_here_loads_a_script_module():
+    """The 2026-12-04 leak: `from scripts import national_autopilot` (to read WORKSPACE_RAMP) ran the sender with no scratch env, so its
+    STATE_DIR was the repo's real state/ and its engine.safe_state listener stayed registered for the rest of the session. Several
+    scripts load the sender when imported (the sniper, queue_ops, the importer ...), so nothing in this file imports any scripts/ module
+    in any spelling: their constants come from source_constant()."""
+    hits = []
+    for node in ast.walk(ast.parse(Path(__file__).read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Import):
+            hits += [alias.name for alias in node.names if _loads_a_script(alias.name)]
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            hits += [f"{module}.{alias.name}" for alias in node.names
+                     if _loads_a_script(module) or _loads_a_script(f"{module}.{alias.name}".lstrip("."))]
+        elif isinstance(node, ast.Call):
+            func = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
+            hits += [f"{func}({arg.value!r})" for arg in node.args if func in _LOADERS and isinstance(arg, ast.Constant)
+                     and isinstance(arg.value, str) and (_loads_a_script(arg.value) or "national_autopilot" in arg.value)]
+    assert hits == []
+
+
+def test_the_policy_check_leaves_no_state_file_listener_behind(monkeypatch):
+    """The same leak, run for real: with every copy of the sender dropped from the import cache, the whole-policy test registers no
+    engine.safe_state listener and loads no sender (the old version registered one bound to the real state/restored.json)."""
+    from engine import safe_state
+    monkeypatch.setattr(safe_state, "_listeners", [])                # a listener registered now would die with this test, never leak
+    for name in [m for m in sys.modules if m.rsplit(".", 1)[-1] == "national_autopilot"]:
+        monkeypatch.delitem(sys.modules, name)
+    if sys.modules.get("scripts") is not None:                         # `from scripts import x` reuses the package attribute first
+        monkeypatch.delattr(sys.modules["scripts"], "national_autopilot", raising=False)
+    test_the_policy_loads_whole_and_is_named_by_the_state_profiles_line()
+    assert safe_state._listeners == []
+    assert [m for m in sys.modules if m.rsplit(".", 1)[-1] == "national_autopilot"] == []
+
+
+def test_source_constant_reads_one_literal_binding_and_refuses_anything_else(tmp_path):
+    """The reader compares against the value the module really has at import time, or fails: a second binding, a computed value or an
+    unpacked target is never read as the first literal it happens to find."""
+    cases = {
+        "plain.py": ("RAMP = (1, 2, 3)\ndef f():\n    RAMP = 9\nclass C:\n    RAMP = 8\n", (1, 2, 3)),
+        "annotated.py": ("RAMP: tuple\nRAMP: tuple = (4, 5)\n", (4, 5)),
+        "twice.py": ("RAMP = (1, 2)\nRAMP = (3, 4)\n", "bound 2 times"),
+        "augmented.py": ("RAMP = (1, 2)\nRAMP += (3,)\n", "bound 2 times"),
+        "branch.py": ("RAMP = (1, 2)\nif True:\n    RAMP = (5, 6)\n", "bound 2 times"),
+        "except.py": ("try:\n    RAMP = (1, 2)\nexcept ValueError:\n    RAMP = (3,)\n", "bound 2 times"),
+        "subscript.py": ("RAMP = (1, 2)\nTABLE = {}\nTABLE[RAMP] = 1\n", (1, 2)),               # a use of RAMP, not a binding
+        "unpacked.py": ("RAMP, OTHER = (1, 2), 3\n", "not a plain"),
+        "missing.py": ("OTHER = 1\n", "bound 0 times"),
+        "computed.py": ("import os\nRAMP = tuple(os.environ.get('X', '1'))\n", ValueError),
+    }
+    for file, (source, want) in cases.items():
+        path = tmp_path / file                                          # absolute, so ROOT / path is the scratch file itself
+        path.write_text(source, encoding="utf-8")
+        if isinstance(want, tuple):
+            assert source_constant(str(path), "RAMP") == want, file
+        elif isinstance(want, str):
+            with pytest.raises(AssertionError, match=want):
+                source_constant(str(path), "RAMP")
+        else:
+            with pytest.raises(want):
+                source_constant(str(path), "RAMP")
+
+
+def test_the_shipped_policy_has_zero_problems_and_every_section_the_validator_requires():
+    """The file as committed: no problem at all (a single one would turn the whole sprint policy off), read straight from disk."""
+    raw = yaml.safe_load(POLICY.read_text(encoding="utf-8"))
+    assert qp._pilot_problems(raw) == [] and qp.pilot_policy_problems() == []
+    assert set(qp._PILOT_SECTIONS) <= set(raw) and {"listing", "ranker"} <= set(qp._PILOT_SECTIONS)
+    assert qp.pilot_policy()["name"] == NAME
 
 
 def test_the_built_in_copies_are_the_shipped_values():
@@ -100,19 +244,50 @@ def test_the_built_in_copies_are_the_shipped_values():
     assert rental["opex_includes_taxes"]["value"] is False
 
 
-def test_the_market_zips_are_the_sniper_targets_for_each_city():
+def test_the_market_zips_are_the_sniper_targets_for_each_city_less_the_point_of_sale_suburbs():
+    """Three tier 1 markets and five tier 2 ones. Each market's ZIPs are exactly the sniper's investor ZIPs for that city (its own
+    label, so Detroit is the City of Detroit's ZIPs and none of the suburb targets), less the ones it leaves out (exclude_zips: the ZIPs
+    the Ohio point-of-sale suburbs cover much of, the sniper's own point-of-sale ZIP among them); every ZIP is in its state's USPS range
+    and in one market only."""
     pol = qp.pilot_policy()
     targets = yaml.safe_load((ROOT / "config" / "sniper_targets.yaml").read_text(encoding="utf-8"))["targets"]
-    expect = {"cincinnati": ("OH", "Hamilton", "39061", "45"), "columbus": ("OH", "Franklin", "39049", "43"),
-              "indianapolis": ("IN", "Marion", "18097", "46")}
-    assert set(pol["markets"]) == set(expect)
-    for key, (state, county, fips, prefix) in expect.items():
+    pos = pos_suburb_block()
+    assert pos["zips"] and pos["cities"]
+    assert list(pol["markets"]) == list(MARKETS)                       # tier 1 first: the order a refill visits them
+    seen: list[str] = []
+    for key, (tier, state, county, fips, label) in MARKETS.items():
         m = pol["markets"][key]
-        assert (m["state"], m["county"], m["fips"]) == (state, county, fips)
-        sniper = {z for t in targets if t["label"].lower().startswith(key) for z in t["zips"]}
-        assert m["zips"] and set(m["zips"]) <= sniper and all(z.startswith(prefix) for z in m["zips"]), key
-        assert len(m["zips"]) == len(set(m["zips"]))
-        assert m["price"] == {"min": 60000, "max": 230000} and m["min_dom"] == 45 and m["units"] == {"min": 1, "max": 4}
+        assert (m["tier"], m["state"], m["county"], m["fips"]) == (tier, state, county, fips), key
+        sniper = {z for t in targets if t["label"].split()[0] == label and t["state"] == state for z in t["zips"]}
+        left_out = set(m.get("exclude_zips") or [])
+        assert sniper and set(m["zips"]) | left_out == sniper and not set(m["zips"]) & left_out, key
+        assert m["zips"] == sorted(m["zips"]) and len(m["zips"]) == len(set(m["zips"])), key
+        lo, hi = ZIP_PREFIXES[state]
+        assert all(lo <= int(z[:3]) <= hi for z in m["zips"]), key
+        assert m["price"] == {"min": 50000, "max": 230000} and m["min_dom"] == 45 and m["units"] == {"min": 1, "max": 4}
+        seen += m["zips"]
+    assert len(seen) == len(set(seen)) and not set(pos["zips"]) & set(seen)
+    # by the Census 2020 ZCTA-to-place land shares the file cites: a point-of-sale suburb covers a quarter or more of these
+    assert set(pol["markets"]["cleveland"]["exclude_zips"]) == {"44112", "44119", "44120"} >= set(pos["zips"])
+    suburbs = {t["label"].rsplit(" ", 1)[0] for t in targets if t["state"] == "MI" and not t["label"].startswith("Detroit")}
+    assert suburbs and not {z for t in targets if t["label"].rsplit(" ", 1)[0] in suburbs for z in t["zips"]} & set(seen)
+
+
+def test_cleveland_keeps_every_point_of_sale_suburb_out_by_city():
+    """The sniper never auto-releases an Ohio point-of-sale-inspection suburb; the Cleveland market lists the same suburbs, so one
+    inside a ZIP it shares with the city is still out of the market."""
+    pos = pos_suburb_block()
+    cleveland = qp.pilot_policy()["markets"]["cleveland"]
+    assert {c.lower() for c in cleveland["exclude_cities"]} == set(pos["cities"])
+    for city in cleveland["exclude_cities"]:
+        for spelled in (city, city.upper(), f" {city.lower()}, "):
+            got = qp.pilot_market_for(zip_code="44105", city=spelled, state="OH")        # Slavic Village's ZIP, 10% Garfield Heights
+            assert got["key"] is None and got["tier"] is None and "exclude_cities" in got["excluded"], spelled
+    assert qp.pilot_market_for(zip_code="44105", city="Cleveland", state="OH")["key"] == "cleveland"
+    for z in cleveland["exclude_zips"]:                                                  # named only "Cleveland": still out
+        for named in ("Cleveland", "Cincinnati", None):                                  # ... whatever market a lead names
+            got = qp.pilot_market_for(zip_code=z, city="Cleveland", market=named)
+            assert got["key"] is None and "exclude_zips" in got["excluded"], (z, named)
 
 
 def test_state_profiles_keeps_loading_for_the_send_gate_and_state_rules():
@@ -158,6 +333,52 @@ def test_removing_the_state_profiles_line_switches_the_pilot_off(tmp_path, monke
     (lambda d: d["closing"]["TX"]["owner_title_premium"].update(rate_over_base=4.94), "owner_title_premium"),
     (lambda d: d.pop("closing"), "closing: missing"),
     (lambda d: d.pop("blocked_parcels_file"), "blocked_parcels_file"),
+    # 2026-12-03: market tiers, the listing screen, budgets, the queue, the ranker and the county unit
+    (lambda d: d["markets"]["detroit"].pop("tier"), "markets.detroit.tier"),
+    (lambda d: d["markets"]["akron"].update(tier=3), "markets.akron.tier"),
+    (lambda d: d["markets"]["cincinnati"].update(tier="1"), "markets.cincinnati.tier"),
+    (lambda d: d["markets"]["dayton"].update(tier=True), "markets.dayton.tier"),
+    (lambda d: d["markets"]["akron"]["zips"].append("45205"), "45205 is already listed under markets.cincinnati"),
+    (lambda d: d["markets"]["milwaukee"]["zips"].append("53206"), "53206 is already listed under markets.milwaukee"),
+    (lambda d: d["markets"]["cleveland"].update(exclude_cities="East Cleveland"), "markets.cleveland.exclude_cities"),
+    (lambda d: d["markets"]["cleveland"].update(exclude_cities=["Euclid", ""]), "markets.cleveland.exclude_cities"),
+    (lambda d: d["markets"].update({"New Market": d["markets"].pop("dayton")}), "lower-case letters"),
+    (lambda d: d.pop("listing"), "listing: missing"),
+    (lambda d: d["listing"]["price"].update(min=240000), "listing.price.min is not below listing.price.max"),
+    (lambda d: d["listing"]["units"].update(min=3, max=2), "listing.units.min is above"),
+    (lambda d: d["listing"].update(price_reduced_qualifies="yes"), "listing.price_reduced_qualifies"),
+    (lambda d: d["budgets"].pop("tavily_searches_month"), "budgets.tavily_searches_month: missing"),
+    (lambda d: d["budgets"].update(millionverifier_checks_month=-1), "budgets.millionverifier_checks_month"),
+    (lambda d: d["budgets"].update(rentcast_arv_month=46), "rentcast_arv_month is above"),
+    (lambda d: d["budgets"].update(rentcast_listings_month=26), "the hot replies' reserve must stay whole"),
+    (lambda d: d["budgets"].update(rentcast_hot_reply_reserve=40), "the hot replies' reserve must stay whole"),
+    (lambda d: d["budgets"].pop("rentcast_listings_month"), "budgets.rentcast_listings_month: missing"),
+    (lambda d: d["queue"].update(contact_lookups_per_refill=101), "queue.contact_lookups_per_refill"),
+    (lambda d: d["queue"].update(max_new_per_refill=151), "max_new_per_refill is above"),
+    (lambda d: d["queue"].update(tier1_share=1.5), "queue.tier1_share"),
+    (lambda d: d["markets"]["cleveland"]["exclude_zips"].append("44102"), "44102 is also in its zips"),
+    (lambda d: d["markets"]["cleveland"].update(exclude_zips=[44112]), "markets.cleveland.exclude_zips"),
+    (lambda d: d.pop("ranker"), "ranker: missing"),
+    (lambda d: d.update(ranker=[1, 2]), "ranker: not a mapping"),
+    (lambda d: d["ranker"].pop("price_band"), "ranker.price_band: missing"),
+    (lambda d: d["ranker"]["price_band"].update(max=40000), "ranker.price_band: needs min < max"),
+    (lambda d: d["ranker"].update(ideal_price={"min": 50000, "max": 9_000_000}), "ranker.ideal_price: needs min < max"),
+    (lambda d: d["ranker"].pop("dom_strong"), "ranker.dom_strong: missing"),
+    (lambda d: d["ranker"].update(dom_strong="60"), "ranker.dom_strong='60' is outside"),
+    (lambda d: d["ranker"].update(dom_partial=90), "ranker.dom_partial is above ranker.dom_strong"),
+    (lambda d: d["ranker"].update(reach_weak=0.8), "ranker.reach_weak is not below ranker.reach_strong"),
+    (lambda d: d["ranker"].update(cut_deep_share=1.5), "ranker.cut_deep_share"),
+    (lambda d: d["ranker"].update(buyer_density_full=0), "ranker.buyer_density_full"),
+    (lambda d: d["ranker"].update(price_partial_max=150000), "ranker.price_partial_max is below"),
+    (lambda d: d["ranker"].update(bands={"A": 50, "B": 60, "C": 30}), "ranker.bands"),
+    (lambda d: d["ranker"].update(bands={"A": 70, "B": 50}), "ranker.bands"),
+    (lambda d: d["ranker"].pop("weights"), "ranker.weights: missing"),
+    (lambda d: d["ranker"].update(weights={}), "ranker.weights: expected"),
+    (lambda d: d["ranker"]["weights"].update(retail=-150), "ranker.weights.retail"),
+    (lambda d: d["ranker"]["weights"].update(blocked="-30"), "ranker.weights.blocked"),
+    (lambda d: d["ranker"]["weights"].update({"Bad Name": 0}), "ranker.weights.Bad Name"),
+    (lambda d: d["closing"]["OH"]["counties"]["summit"].pop("total_rate_per_unit"), "needs its own total_rate_per_unit"),
+    (lambda d: d["closing"]["WI"].update(state_rate_per_unit=-0.3), "closing.WI.state_rate_per_unit"),
 ])
 def test_one_bad_value_turns_the_whole_policy_off(tmp_path, monkeypatch, edit, needle):
     scratch_policy(tmp_path, monkeypatch, edit)
@@ -189,7 +410,7 @@ def test_each_call_gets_its_own_copy_and_an_edit_is_read_at_once(tmp_path, monke
     first["fees"]["floor"] = 1
     first["markets"].clear()
     again = qp.pilot_policy()
-    assert again["fees"]["floor"] == 2500 and len(again["markets"]) == 3
+    assert again["fees"]["floor"] == 2500 and len(again["markets"]) == len(MARKETS)
     path.write_text(path.read_text(encoding="utf-8").replace("floor: 2500", "floor: 250"), encoding="utf-8")
     later = path.stat().st_mtime_ns + 5_000_000_000
     os.utime(path, ns=(later, later))
@@ -200,8 +421,211 @@ def test_pilot_knob_uses_the_shipped_values_while_the_policy_is_off(tmp_path, mo
     policy_off(tmp_path, monkeypatch)
     assert qp.pilot_knob("fees.floor") == 2500 and qp.pilot_knob("rental.cap_rate") == 0.09
     assert qp.pilot_knob("funding.fallback_fee_pct") == 0.015 and qp.pilot_knob("reach_min") == 0.70
+    assert qp.pilot_knob("queue.target_depth") == 150 and qp.pilot_knob("queue.tier1_share") == 0.6
+    assert qp.pilot_knob("listing.price.min") == 50000 and qp.pilot_knob("budgets.rentcast_arv_month") == 0
     with pytest.raises(KeyError):
         qp.pilot_knob("fees.tip")
+
+
+# -- the markets' send gate, deed costs and the listing screen (2026-12-03) -------------------------------------------------------------
+def test_every_market_state_passes_the_send_gate_for_a_price_free_listing_inquiry(tmp_path):
+    """The refill skips a market whose state the gate refuses (free_lead_sourcing._market_gated), so a market in a state the gate
+    does not allow would be dead weight: every market's state has a complete allowed / inquiry-only entry, is on no blocked list, and
+    a price-free availability question (with the state's statutory lines) clears the gate for every one of its ZIPs. The principal-
+    deal counters read an empty scratch file here; the live counters still decide on the day."""
+    rules = sg.load_rules()
+    assert rules.readable
+    body = "Hi there,\n\nIs the house still available, and is the seller open to an as-is cash offer?\n\nThanks"
+    for key, m in qp.pilot_policy()["markets"].items():
+        st = m["state"]
+        entry = rules.entries.get(st)
+        assert st not in rules.blocked and entry is not None and entry.status in ("allowed", "inquiry_only"), key
+        assert not entry.problems() and not entry.requires_item_clearance, key
+        text = "\n".join([*sg.disclosure_lines(st), body])
+        for z in m["zips"]:
+            why = sg.blocked_reason(st, sg.LISTING_INQUIRY, text, rules, zip=z, city=key.title(),
+                                    counter_path=tmp_path / f"{st}_principal_deals.json")
+            assert why is None, (key, z, why)
+
+
+def test_every_market_has_its_deed_costs_on_file_and_its_county_is_found():
+    pol = qp.pilot_policy()
+    for key, m in pol["markets"].items():
+        block = pol["closing"][m["state"]]
+        d = qp.closing_drag_2026(m["state"], m["county"], 100000)
+        assert d["total"] is not None and d["complete"] is True and d["double_close_viable"] is True, key
+        county = qp._county_name_key(m["county"])
+        listed = (block.get("counties") or {}).get(county)
+        if listed is not None:
+            assert listed["fips"] == m["fips"] and d["county"] == county, key
+            assert qp.closing_drag_2026(m["state"], m["fips"], 100000)["total"] == d["total"], key
+        elif m["state"] == "OH":
+            raise AssertionError(f"{key}: an Ohio market whose county rate is not on file would be priced at the statutory maximum")
+
+
+@pytest.mark.parametrize("state, county, seller_tax, buyer_fixed, total, what", [
+    ("OH", "Summit", 400.0, 34.0, 434.5, "conveyance fee (0.4 per 100)"),
+    ("OH", "39153", 400.0, 34.0, 434.5, "conveyance fee (0.4 per 100)"),
+    ("OH", "Montgomery", 300.0, 34.0, 334.5, "conveyance fee (3 per 1,000)"),
+    ("OH", "113", 300.0, 34.0, 334.5, "conveyance fee (3 per 1,000)"),
+    ("WI", "Milwaukee", 300.0, 30.0, 330.0, "real estate transfer fee (0.3 per 100)"),
+    ("Wisconsin", "55079", 300.0, 30.0, 330.0, "real estate transfer fee (0.3 per 100)"),
+    ("WI", "Sample", 300.0, 30.0, 330.0, "real estate transfer fee (0.3 per 100)"),          # statewide: no county figures
+])
+def test_the_new_county_and_wisconsin_deed_costs_on_a_100k_deal(state, county, seller_tax, buyer_fixed, total, what):
+    d = qp.closing_drag_2026(state, county, 100000)
+    assert (d["seller_tax"], d["buyer_fixed"], d["total"], d["items"][0]["what"]) == (seller_tax, buyer_fixed, total, what)
+    assert d["complete"] is True and d["double_close_viable"] is True
+    assert any("verified 2026-12-03" in s for s in d["sources"]) and not any("statutory maximum" in n for n in d["notes"])
+
+
+def test_summit_rounds_to_the_next_100_and_wisconsin_charges_each_100_or_fraction():
+    """Summit: 4 per 1,000 on the price rounded up to the next 100 (Ohio's other counties count a partial 1,000 whole); Wisconsin: 30
+    cents for each 100 of value or fraction thereof (Wis. Stat. 77.22(1))."""
+    assert qp.closing_drag_2026("OH", "Summit", 100050)["seller_tax"] == 400.4
+    assert qp.closing_drag_2026("OH", "Summit", 100001)["seller_tax"] == 400.4
+    assert qp.closing_drag_2026("OH", "Montgomery", 100001)["seller_tax"] == 303.0
+    assert qp.closing_drag_2026("OH", "Summit", 100000, parcels=2)["seller_fixed"] == 1.0           # the 0.50 lot fee per parcel
+    assert qp.closing_drag_2026("WI", "Milwaukee", 100001)["seller_tax"] == 300.3
+    assert qp.closing_drag_2026("WI", "Milwaukee", 99)["seller_tax"] == 0.3
+    assert qp.closing_drag_2026("WI", "Milwaukee", 100000)["seller_fixed"] == 0.0
+
+
+def test_a_county_unit_is_used_only_with_the_countys_own_rate(monkeypatch):
+    """A county's own `unit` goes with its own total_rate_per_unit (the loader refuses one without it); even a hand-made policy that
+    skips the loader never charges the state's per-1,000 rate per 100."""
+    pol = qp.pilot_policy()
+    pol["closing"]["OH"]["counties"]["summit"].pop("total_rate_per_unit")
+    monkeypatch.setattr(qp, "pilot_policy", lambda: pol)
+    d = qp.closing_drag_2026("OH", "Summit", 100000)
+    assert d["seller_tax"] == 400.0 and d["items"][0]["what"] == "conveyance fee (4 per 1,000)"
+
+
+def test_wisconsin_double_close_pays_the_fee_on_both_deeds():
+    dc = qp.double_close_costs("WI", "Milwaukee", 100000, 110000)
+    assert (dc["leg_a"], dc["leg_b"], dc["funding_fee"], dc["total"]) == (30.0, 330.0, 0.0, 360.0)
+    assert dc["viable"] is True and dc["complete"] is True and any("both deeds pay" in n for n in dc["notes"])
+    tx = qp.double_close_costs("WI", "Milwaukee", 100000, 110000, funding="transactional")
+    assert (tx["funding_fee"], tx["total"]) == (1500.0, 1860.0)
+
+
+def test_a_wisconsin_and_a_summit_house_price_through_the_dual_exit():
+    wi = om.dec2026_dual_exit(**{**BASE, "state": "WI", "county": "Milwaukee"})
+    assert (wi["buyer_max"], wi["target_contract"], wi["viable"]) == (75000, 71250, True)
+    assert (wi["drag"]["seller_tax"], wi["drag"]["buyer_fixed"], wi["double_close_net"]) == (213.9, 30.0, 3495.0)    # 3,750 - 30 - 225
+    summit = om.dec2026_dual_exit(**{**BASE, "county": "Summit"})
+    assert (summit["drag"]["seller_tax"], summit["double_close_net"]) == (285.2, 3415.5)                     # 3,750 - 34 - 300.50
+
+
+def test_the_listing_screen_floor_is_50k():
+    raw = yaml.safe_load(POLICY.read_text(encoding="utf-8"))
+    assert raw["listing"]["price"] == {"min": 50000, "max": 230000} and raw["listing"]["min_dom"] == 45
+    assert all(m["price"]["min"] == 50000 for m in raw["markets"].values())
+    assert raw["ranker"]["price_band"]["min"] >= raw["listing"]["price"]["min"]          # the ideal band sits inside the screen
+    assert raw["ranker"]["price_band"]["max"] <= raw["listing"]["price"]["max"]
+
+
+def test_the_budgets_fit_the_free_plans_and_the_rentcast_arv_part_is_off():
+    b = qp.pilot_policy()["budgets"]
+    assert b["rentcast_arv_month"] == 0 <= b["rentcast_arv_month"] <= b["rentcast_calls_month"] == 45
+    assert b["hunter_searches_month"] < 50 and b["tavily_searches_month"] < 1000 and b["firecrawl_pages_month"] < 1000
+    assert 0 < b["jina_requests_month"] <= 150 and 0 < b["millionverifier_checks_month"] <= 200
+    assert b["rentcast_arv_month"] + b["rentcast_listings_month"] + b["rentcast_hot_reply_reserve"] <= b["rentcast_calls_month"]
+    assert b["rentcast_hot_reply_reserve"] >= 20                 # two RentCast calls per hot-reply deal, ten deals a month
+    assert (qp.pilot_policy()["queue"]["target_depth"], qp.pilot_policy()["queue"]["max_new_per_refill"]) == (150, 40)
+
+
+# -- the ranker section (2026-12-03) -------------------------------------------------------------------------------------------------
+def test_the_ranker_section_is_whole_and_the_close_probability_ranker_uses_every_value():
+    """engine/close_probability.ranker_settings() reads `ranker:` key by key, keeping its own value for anything it can't use: the shipped
+    section must be one it uses whole (no unknown key, nothing out of its ranges), and it is the ranker's own table (the file is where the
+    operator tunes it, so the two never drift apart unnoticed)."""
+    cp = pytest.importorskip("engine.close_probability")
+    pol = qp.pilot_policy()
+    assert cp.ranker_problems(pol) == []
+    assert cp.ranker_settings(pol) == cp.DEFAULT_RANKER
+    assert set(pol["ranker"]["weights"]) == set(cp.DEFAULT_WEIGHTS)
+
+
+@pytest.mark.parametrize("section", [
+    {"price_band": {"min": 50000, "max": 195000}, "dom_strong": 60, "weights": {"price_ideal": 20}},
+    {"ideal_price": [50000, 195000], "dom_strong": 60, "weights": {"price_ideal": 20}},          # the ranker's alias, a list pair
+    {"price_band": {"low": 50000, "high": 195000}, "dom_strong": 60, "weights": {"blocked": -30}},
+    {"price_band": {"min": 50000, "max": 195000}, "dom_strong": 60, "weights": {"price_ideal": 20}, "a_future_knob": 3},
+])
+def test_the_loader_takes_any_ranker_section_the_ranker_can_read(section):
+    """Only the ideal band, dom_strong and the weights are required; a key the ranker adds later is its own to report (ranker_problems),
+    never a reason to turn the whole policy off."""
+    assert qp._ranker_problems(section) == []
+
+
+# -- which market and tier a house is in (2026-12-03) --------------------------------------------------------------------------------
+@pytest.mark.parametrize("kwargs, key, tier, how", [
+    ({"zip_code": "45205"}, "cincinnati", 1, "zip"),
+    ({"zip_code": 43205}, "columbus", 1, "zip"),
+    ({"zip_code": "46201-1234", "state": "Indiana"}, "indianapolis", 1, "zip"),
+    ({"zip_code": "44102", "city": "Cleveland", "state": "oh"}, "cleveland", 2, "zip"),
+    ({"zip_code": "44301", "city": "Akron"}, "akron", 2, "zip"),
+    ({"zip_code": "45402"}, "dayton", 2, "zip"),
+    ({"zip_code": "53206", "state": "WI"}, "milwaukee", 2, "zip"),
+    ({"zip_code": "48205", "state": "MI"}, "detroit", 2, "zip"),
+    ({"zip_code": "45212", "market": "Cincinnati"}, "cincinnati", 1, "market"),           # the pack's market, a ZIP off the list
+    ({"market": "Detroit", "state": "MI"}, "detroit", 2, "market"),
+    ({"zip_code": "45205", "market": "Detroit"}, "cincinnati", 1, "zip"),                 # the ZIP wins over a market label
+])
+def test_pilot_market_for_places_a_house(kwargs, key, tier, how):
+    got = qp.pilot_market_for(**kwargs)
+    assert (got["key"], got["tier"], got["matched_by"], got["excluded"]) == (key, tier, how, None)
+    assert (got["state"], got["county"], got["fips"]) == MARKETS[key][1:4]
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"zip_code": "44112"},                                        # East Cleveland: a point-of-sale ZIP, never in a market
+    {"zip_code": "48340"},                                        # a Metro Detroit suburb target, not the City of Detroit
+    {"zip_code": "45205", "state": "IN"},                         # the ZIP's market is in another state
+    {"zip_code": "45205", "state": "ZZ"},                         # a state that is not one: nothing matches
+    {"market": "Cincinnati", "state": "MI"},
+    {"zip_code": "4520"}, {"zip_code": None}, {"zip_code": ""}, {"market": "Toledo"}, {},
+])
+def test_pilot_market_for_never_guesses(kwargs):
+    got = qp.pilot_market_for(**kwargs)
+    assert got["key"] is None and got["tier"] is None and got["matched_by"] is None
+
+
+def test_pilot_market_for_places_nothing_while_the_policy_is_off(tmp_path, monkeypatch):
+    policy_off(tmp_path, monkeypatch)
+    assert qp.pilot_market_for(zip_code="45205")["key"] is None
+    assert qp.pilot_market_for(zip_code="45205", policy={"markets": {"cincinnati": {"tier": 1, "state": "OH",
+                                                                                    "zips": ["45205"]}}})["tier"] == 1
+
+
+# -- the refill's split between the tiers (2026-12-03) --------------------------------------------------------------------------------
+def test_tier_1_markets_get_the_first_and_larger_share_of_each_refill():
+    keys = list(qp.pilot_policy()["markets"])
+    quota = qp.pilot_refill_quota(40, keys)
+    assert [quota[k] for k in ("cincinnati", "columbus", "indianapolis")] == [8, 8, 8]          # 24 of 40 over three markets
+    assert [quota[k] for k in ("cleveland", "akron", "dayton", "milwaukee", "detroit")] == [4] * 5   # 16 over five, rounded up
+    assert list(quota) == keys
+    assert qp.pilot_refill_quota(40, ["cincinnati", "columbus", "indianapolis"]) == dict.fromkeys(("cincinnati", "columbus",
+                                                                                                   "indianapolis"), 14)
+    assert qp.pilot_refill_quota(10, ["detroit", "milwaukee"]) == {"detroit": 5, "milwaukee": 5}   # one tier in play: even
+    assert qp.pilot_refill_quota(1, ["cleveland", "cincinnati"]) == {"cleveland": 0, "cincinnati": 1}
+    assert qp.pilot_refill_quota(5, ["cincinnati", "toledo"]) == {"cincinnati": 3, "toledo": 2}   # an unlisted market is tier 2
+
+
+def test_the_refill_split_edge_cases(tmp_path, monkeypatch):
+    assert qp.pilot_refill_quota(0, ["cincinnati", "detroit"]) == {"cincinnati": 0, "detroit": 0}
+    assert qp.pilot_refill_quota(-5, ["cincinnati"]) == {"cincinnati": 0} and qp.pilot_refill_quota(10, []) == {}
+    assert qp.pilot_refill_quota(10, ["cincinnati", "cincinnati", ""]) == {"cincinnati": 10}
+    for bad in (True, 2.5, "10", None):
+        with pytest.raises(ValueError):
+            qp.pilot_refill_quota(bad, ["cincinnati"])
+    all_first = qp.pilot_policy()
+    all_first["queue"]["tier1_share"] = 1.0
+    assert qp.pilot_refill_quota(10, ["cincinnati", "detroit"], policy=all_first) == {"cincinnati": 10, "detroit": 0}
+    policy_off(tmp_path, monkeypatch)
+    assert qp.pilot_refill_quota(15, ["cincinnati", "columbus", "indianapolis", "detroit"]) == \
+        dict.fromkeys(("cincinnati", "columbus", "indianapolis", "detroit"), 4)                  # no policy: the old even split
 
 
 # -- earnest money -------------------------------------------------------------------------------------------------------------------
