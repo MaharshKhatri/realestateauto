@@ -167,7 +167,7 @@ TRANSPORT: Transport = _post                                 # tests replace it
 def allowed(category: str | None) -> bool:
     """`WHOLESALE_PUSH_ONLY` (comma list) limits phone pushes to those categories (operator 2026-12-04: ready_to_sign, call_required,
     10dlc); everything else stays in e-mail and logs. Unset = every push."""
-    only = {c.strip() for c in os.environ.get("WHOLESALE_PUSH_ONLY", "").split(",") if c.strip()}
+    only = {c.strip() for c in _env("WHOLESALE_PUSH_ONLY").split(",") if c.strip()}
     return not only or (category or "") in only
 
 

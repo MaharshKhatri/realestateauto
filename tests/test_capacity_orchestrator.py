@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -134,6 +135,15 @@ def test_phone_pushes_are_limited_to_the_three_kinds(monkeypatch):
     assert not push_notify.allowed(None) and not push_notify.allowed("hot_reply")
     monkeypatch.delenv("WHOLESALE_PUSH_ONLY")
     assert push_notify.allowed(None)
+
+
+def test_the_push_filter_is_read_from_the_env_file_in_a_process_that_never_loaded_it(monkeypatch):
+    from core import config
+
+    monkeypatch.setattr(config, "load_dotenv", lambda *a: os.environ.setdefault("WHOLESALE_PUSH_ONLY", "10dlc"))
+    monkeypatch.setenv("WHOLESALE_PUSH_ONLY", "x")        # so monkeypatch removes what the stand-in adds
+    monkeypatch.delenv("WHOLESALE_PUSH_ONLY")
+    assert not push_notify.allowed(None) and push_notify.allowed("10dlc")
 
 
 def test_high_spread_needs_ten_thousand_between_buyer_max_and_their_price():
