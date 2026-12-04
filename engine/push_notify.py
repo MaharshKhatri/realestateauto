@@ -164,11 +164,18 @@ TRANSPORT: Transport = _post                                 # tests replace it
 
 
 # -- the two services ------------------------------------------------------------------------------------------------------------------
+def allowed(category: str | None) -> bool:
+    """`WHOLESALE_PUSH_ONLY` (comma list) limits phone pushes to those categories (operator 2026-12-04: ready_to_sign, call_required,
+    10dlc); everything else stays in e-mail and logs. Unset = every push."""
+    only = {c.strip() for c in os.environ.get("WHOLESALE_PUSH_ONLY", "").split(",") if c.strip()}
+    return not only or (category or "") in only
+
+
 def send_push(title: str, message: str, priority: str = "default", click_url: str | None = None, dedup_key: str | None = None,
-              tags: list[str] | None = None) -> bool:
-    """True when the push was accepted now. False when off, unconfigured, already sent, or the request failed. Never raises."""
+              tags: list[str] | None = None, category: str | None = None) -> bool:
+    """True when the push was accepted now. False when off, unconfigured, already sent, filtered, or the request failed. Never raises."""
     try:
-        if not enabled():
+        if not enabled() or not allowed(category):
             return False
         name = topic()
         if not name:
@@ -229,4 +236,4 @@ def emd_kill_switch(deal_ref: str, business_day: int) -> bool:
     action = "Decide today: keep or cancel." if business_day == 7 else "Send the written termination TODAY or the deposit is at risk."
     ref = hashlib.sha256(str(deal_ref).encode("utf-8")).hexdigest()[:8]
     return send_push(f"EMD KILL SWITCH: business day {business_day}", f"Deal {scrub(deal_ref, 24)} ({ref}). {action}", priority="urgent",
-                     dedup_key=f"emd:{ref}:{business_day}", tags=["hourglass"], click_url=gmail_search("EMD"))
+                     dedup_key=f"emd:{ref}:{business_day}", tags=["hourglass"], click_url=gmail_search("EMD"), category="ready_to_sign")

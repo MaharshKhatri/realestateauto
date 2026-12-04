@@ -3031,6 +3031,18 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     one-time, MyEmailVerifier about 100 free a day); Tavily for company addresses (off); the Detroit / Cleveland / Cuyahoga hosts that answer
     robots.txt with 403 / 404 stay manual downloads until opted in; IBRC describes the SDF as "for research".
 
+- **Night / day capacity loop, quiet ops, /desk, 2026-12-04** (`scripts/capacity_orchestrator.py`, `engine/desk.py`; `tests/test_capacity_orchestrator.py`).
+  - `wholesale-orchestrator.timer` (every 10 min): NIGHT (8 PM-8 AM) refills until eligible >= max(300, 2 x the next send day's 11-mailbox ceiling), then
+    buyer enrichment once; DAY: P1 buyer blitz for a `state/priority_directives.json` `P1_BUYER_BLITZ` entry with < `min_buyers` (5) matched buyers
+    pauses seller sourcing; else a light refill at most hourly while eligible < today's remaining ceiling. A thin refill waits 90 min, a provider
+    refusal 6 h. It never sends. Status: `state/orchestrator_status.json`. Verifier credits under 100 known = one ops mail a day.
+  - `OPS_MAIL_TO` (VM .env): every machine e-mail goes there, sent from that mailbox when it is one of ours. `WHOLESALE_PUSH_ONLY`
+    (`ready_to_sign,call_required,10dlc`) limits phone pushes; call_required only when buyer max minus their number is $10K+.
+  - `EMAIL_VERIFY_ORDER` = `myemailverifier,campaignkit,emailable,millionverifier` (the cache first).
+  - `/desk` on the webhook service (token `DESK_TOKEN` in /etc/autonomous-acquisitions.env, 401 without): mode, replies waiting, mailbox counts,
+    recent sent / received, texts, queue and verifier counts. Read-only; phones show 4 digits, no e-mail addresses.
+  - Claude Code is installed on the VM for manual headless runs; nothing runs it automatically (its API use is outside the spend ledger).
+
 ## Coding standards
 
 - **No placeholders, mock data or TODO stubs in shipped code.** Every scraper is tested live from

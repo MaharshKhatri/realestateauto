@@ -289,15 +289,16 @@ def save_state(st: dict[str, Any], path: Path = STATE_PATH) -> None:
 
 
 def send_self(subject: str, body: str) -> None:
-    """To the operator's own address only (the primary mailbox). Credentials come from .env; nothing but the text above is sent."""
+    """To the operator's own address only: `OPS_MAIL_TO` (sent from that mailbox when it is in .env), else the primary. Credentials
+    come from .env; nothing but the text above is sent."""
     from core import mail
     from core.config import load_dotenv
     load_dotenv()
-    user, password = mail.primary_credentials()
+    user, password, to = mail.ops_credentials()
     if not user or not password:
         raise RuntimeError("SMTP_USER / SMTP_APP_PASSWORD are not set in .env")
     msg = EmailMessage()
-    msg["From"], msg["To"], msg["Subject"] = user, user, subject
+    msg["From"], msg["To"], msg["Subject"] = user, to, subject
     msg.set_content(body)
     with smtplib.SMTP_SSL("smtp.gmail.com", 465, context=mail.ssl_context(), timeout=60) as smtp:
         smtp.login(user, password)

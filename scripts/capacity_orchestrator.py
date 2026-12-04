@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+"""The 24/7 capacity orchestrator: research output follows the sending capacity (operator 2026-12-04). One decision per run, from a
+systemd timer (wholesale-orchestrator.timer, every 10 minutes; a run that is still working is never started twice).
+
+Shifts (Eastern):
+  NIGHT 8 PM - 8 AM   heavy sourcing: refill the queue until the verified eligible depth is at least max(300, 2 x the next send day's
+                      11-mailbox ceiling), then buyer discovery / enrichment once a night.
+  DAY 8:30 AM - 7:30 PM  the sender and the reply engine own P0 (replies, always first) and P2 (outreach up to the ramp ceiling);
+                      this adds P1 and P3: a P1_BUYER_BLITZ directive (state/priority_directives.json) for a deal with fewer than
+                      its wanted buyers pauses seller sourcing and works buyers in that market; otherwise a light refill, at most
+                      hourly, only while the eligible depth is under what is left of today's ceiling.
+  HANDOVER 8:00-8:30 and 7:30-8:00  nothing heavy.
+
+It never sends, signs or releases anything: it only runs the refill / enrichment code (which applies the sender's own gates) and
+writes state/orchestrator_status.json (read by /desk). Verifier credits under VERIFIER_FLOOR log one ops mail a day.
+
+    python scripts/capacity_orchestrator.py --tick        one decision (the timer)
+    python scripts/capacity_orchestrator.py --status      the current numbers, nothing run"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from datetime import datetime, time as dtime, timedelta
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]
+
+import national_autopilot as na                                # noqa: E402
+
+ET = na.ET
+NIGHT_FLOOR = 300                      # verified leads ready by 8 AM, never less
+NIGHT_MULTIPLE = 2                     # x the next send day's ceiling
+NIGHT_REFILL_SECONDS = 35 * 60
+DAY_REFILL_SECONDS = 12 * 60
+DAY_REFILL_EVERY = timedelta(minutes=60)
+SUPPLY_COOLDOWN = timedelta(minutes=90)     # a refill that added almost nothing: the sources are thin for now, don't hammer them
+PROVIDER_COOLDOWN = timedelta(hours=6)      # the listing provider refused or rate-limited us
+BLITZ_EVERY = timedelta(hours=2)
+BLITZ_MIN_BUYERS = 5
+VERIFIER_FLOOR = 100
+STATUS_PATH = ROOT / "state" / "orchestrator_status.json"
+DIRECTIVES_PATH = ROOT / "state" / "priority_directives.json"
+
+
+def shift(now: datetime) -> str:
+    t = now.astimezone(ET).time()
+    if t >= dtime(20, 0) or t < dtime(8, 0):
+        return "NIGHT"
+    if dtime(8, 30) <= t < dtime(19, 30):
+        return "DAY"
+    return "HANDOVER"
+
+
+def next_send_day(now: datetime) -> datetime:
+    """Noon of the next day that sends cold mail (Sunday doesn't). Before 5:30 PM on a sending day the "next" day is still tomorrow."""
+    day = now.astimezone(ET) + timedelta(days=1 if now.astimezone(ET).hour >= 8 else 0)
+    while day.weekday() == 6:
+        day += timedelta(days=1)
+    return day.replace(hour=12, minute=0, second=0, microsecond=0)
+
+
+def ceiling(st: dict[str, Any], when: datetime) -> int:
+    """All mailboxes' cold caps at `when` (a paused mailbox counts zero)."""
+    return sum(na.account_cap(a, st, when) for a in na.load_accounts() if not na.pause_active(st, when, a.id))
+
+
+def sent_today(st: dict[str, Any], now: datetime) -> int:
+    start = now.astimezone(ET).replace(hour=0, minute=0, second=0, microsecond=0)
+    out = 0
+    for rec in st.get("sends") or []:
+        ts = na.parse_iso(rec.get("timestamp"))
+        if ts and ts >= start and str(rec.get("status")) != "sending" and rec.get("kind") != "reply":
+            out += 1
+    return out
+
+
+def night_target(st: dict[str, Any], now: datetime) -> int:
+    return max(NIGHT_FLOOR, NIGHT_MULTIPLE * ceiling(st, next_send_day(now)))
+
+
+def read_json(path: Path, default: Any) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def blitz_directives(raw: Any) -> list[dict[str, Any]]:
+    """The active buyer-blitz flags. Accepts {"directives": [...]}, a list, or one object; a directive is active unless it says
+    active false or status done / closed / cancelled."""
+    rows = raw.get("directives", [raw]) if isinstance(raw, dict) else raw if isinstance(raw, list) else []
+    out = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        kind = " ".join(str(row.get(k) or "") for k in ("type", "mode", "directive", "priority")).upper()
+        if "BUYER_BLITZ" not in kind:
+            continue
+        if row.get("active") is False or str(row.get("status") or "").lower() in {"done", "closed", "cancelled", "inactive"}:
+            continue
+        out.append(row)
+    return out
+
+
+def matched_buyers(directive: dict[str, Any], registry: list[dict[str, Any]]) -> int:
+    """Registry buyers with an e-mail whose market or buy box names the directive's ZIP (or, with no ZIP, its market)."""
+    zips = [str(z) for z in ([directive.get("zip")] + list(directive.get("zips") or [])) if z]
+    market = str(directive.get("market") or "").split(",")[0].strip().lower()
+    n = 0
+    for b in registry:
+        text = f"{b.get('market', '')} {b.get('box', '')}".lower()
+        if b.get("email") and (any(z in text for z in zips) if zips else (market and market in text)):
+            n += 1
+    return n
+
+
+def hungry_blitz(now: datetime) -> dict[str, Any] | None:
+    registry = read_json(ROOT / "state" / "verified_buyers.json", {}) or {}
+    rows = registry.get("buyers") if isinstance(registry, dict) else registry
+    for d in blitz_directives(read_json(DIRECTIVES_PATH, None)):
+        have = matched_buyers(d, rows or [])
+        if have < int(d.get("min_buyers") or BLITZ_MIN_BUYERS):
+            return {**d, "matched": have}
+    return None
+
+
+def verifier_credits() -> dict[str, Any]:
+    """Known balances (MyEmailVerifier, Emailable, MillionVerifier). CampaignKit publishes no balance read."""
+    import requests
+
+    from core.config import load_dotenv
+    from engine import email_verifier as ev
+    load_dotenv()
+    out: dict[str, Any] = {"emailable": ev.remaining_credits("emailable"), "millionverifier": ev.remaining_credits("millionverifier")}
+    key = os.environ.get("MEV_API_KEY", "").strip()
+    out["myemailverifier"] = None
+    if key:
+        try:
+            data = requests.get(f"https://client.myemailverifier.com/verifier/getcredits/{key}", timeout=20).json()
+            out["myemailverifier"] = float(data.get("credits")) if data.get("status") else None
+        except (requests.RequestException, ValueError, TypeError):
+            pass
+    out["campaignkit"] = "no balance read" if os.environ.get("CAMPAIGNKIT_API_KEY") else None
+    out["known_total"] = sum(v for k, v in out.items() if isinstance(v, float))
+    return out
+
+
+def credit_alert(status: dict[str, Any], credits: dict[str, Any], now: datetime) -> bool:
+    day = now.astimezone(ET).date().isoformat()
+    if credits.get("known_total", 0) >= VERIFIER_FLOOR or status.get("credit_alert_day") == day:
+        return False
+    status["credit_alert_day"] = day
+    parts = ", ".join(f"{k} {int(v) if isinstance(v, float) else v}" for k, v in credits.items() if k != "known_total" and v is not None)
+    na.mail_self(f"[OPS] email verifier credits low: {int(credits.get('known_total') or 0)} known remaining",
+                 f"Balances: {parts}.\nUnder {VERIFIER_FLOOR}: new addresses may stop being verified. Top up a provider.\n")
+    return True
+
+
+def _run(args: list[str], seconds: int) -> dict[str, Any]:
+    """One CLI step as its own process; only counts come back."""
+    try:
+        done = subprocess.run([sys.executable, *args], cwd=str(ROOT), capture_output=True, text=True, timeout=seconds)
+    except subprocess.TimeoutExpired:
+        return {"step": args[0], "error": "timeout"}
+    tail = (done.stdout or "").strip().splitlines()
+    try:
+        counts = json.loads(done.stdout)
+    except ValueError:
+        counts = {"line": tail[-1][:300] if tail else ""}
+    return {"step": " ".join(a for a in args if not a.startswith("/")), "exit": done.returncode, "counts": counts}
+
+
+def refill_once(now: datetime, target: int, max_new: int, budget: int) -> dict[str, Any]:
+    from engine import free_lead_sourcing as fls
+    with fls._refill_lock() as mine:
+        if not mine:
+            return {"skipped": "another refill is running"}
+        try:
+            ctx = fls._context(True)
+        except fls.SentUnreadable:
+            return {"error": "sent_unreadable"}
+        counts = fls.refill(now, target_depth=target, max_new=max_new, live=True, budget_seconds=budget, ctx=ctx)
+        counts.update(fls.rerank(now))
+        return counts
+
+
+def buyer_round(markets: list[str] | None = None) -> list[dict[str, Any]]:
+    extra = ["--markets", *markets] if markets else []
+    script = str(ROOT / "scripts" / "enrich_buyers.py")
+    return [_run([script, "--discover", "--apply", "--limit", "20", *extra, "--json"], 1500),
+            _run([script, "--registry", "--apply", "--limit", "20", "--json"], 900),
+            _run([script, "--partners", "--apply", "--limit", "12", "--json"], 900)]
+
+
+def blitz_round(market: str) -> list[dict[str, Any]]:
+    """One runner for a blitz: engine.priority_directives --run (it holds its own lock and exits 0 when another run has it). While that
+    flag doesn't exist (argparse exits 2) or the run fails, the buyer round for that market runs here."""
+    done = _run(["-m", "engine.priority_directives", "--run"], 1800)
+    if done.get("exit") == 0:
+        return [done]
+    return buyer_round([market] if market else None)
+
+
+def eligible_now(now: datetime, target: int) -> int | None:
+    from engine import free_lead_sourcing as fls
+    try:
+        ctx = fls._context(True)
+    except fls.SentUnreadable:
+        return None
+    return fls.eligible_depth(ctx, now, target)
+
+
+def _since(status: dict[str, Any], key: str, now: datetime) -> timedelta:
+    at = na.parse_iso(status.get(key))
+    return now.astimezone(ET) - at.astimezone(ET) if at else timedelta(days=365)
+
+
+def _record_refill(status: dict[str, Any], counts: dict[str, Any], now: datetime) -> None:
+    status["last_refill_at"] = na.utc_iso(now)
+    status["last_refill"] = {k: v for k, v in counts.items() if isinstance(v, (int, str, bool)) and k not in ("budget",)}
+    provider = str(counts.get("provider") or "")
+    if provider in ("refused", "rate_limited", "paused", "failing"):
+        status["refill_wait_until"] = na.utc_iso(now + PROVIDER_COOLDOWN)
+    elif int(counts.get("appended") or 0) < 3 and not counts.get("skipped"):
+        status["refill_wait_until"] = na.utc_iso(now + SUPPLY_COOLDOWN)
+    else:
+        status.pop("refill_wait_until", None)
+
+
+def decide(now: datetime, status: dict[str, Any], *, eligible: int, st: dict[str, Any]) -> dict[str, Any]:
+    """The one thing to do now (pure: no side effects)."""
+    kind = shift(now)
+    remaining = max(0, ceiling(st, now) - sent_today(st, now))
+    target = night_target(st, now) if kind != "DAY" else remaining
+    blitz = hungry_blitz(now)
+    waiting = (na.parse_iso(status.get("refill_wait_until")) or now) > now
+    plan: dict[str, Any] = {"shift": kind, "target": target, "remaining_today": remaining, "action": "idle"}
+    if kind == "HANDOVER":
+        return {**plan, "mode": "P2_SEND"}
+    if blitz:
+        plan.update(mode="P1_BUYER_BLITZ", blitz={k: blitz.get(k) for k in ("market", "zip", "matched", "min_buyers")})
+        if _since(status, "last_blitz_at", now) >= BLITZ_EVERY:
+            plan["action"] = "buyer_blitz"
+        return plan
+    plan["mode"] = "NIGHT_RESEARCH" if kind == "NIGHT" else "P2_SEND"
+    if eligible < target and not waiting and (kind == "NIGHT" or _since(status, "last_refill_at", now) >= DAY_REFILL_EVERY):
+        plan["action"] = "refill"
+        if kind == "DAY":
+            plan["mode"] = "P3_TOP_UP"
+    elif kind == "NIGHT" and status.get("last_buyer_night") != (now.astimezone(ET) - timedelta(hours=8)).date().isoformat():
+        plan["action"] = "buyers"
+    return plan
+
+
+def tick(now: datetime) -> dict[str, Any]:
+    from core.config import load_dotenv
+    load_dotenv()
+    status = read_json(STATUS_PATH, {}) or {}
+    st = na.load_state()
+    kind = shift(now)
+    goal = night_target(st, now) if kind != "DAY" else max(0, ceiling(st, now) - sent_today(st, now))
+    eligible = eligible_now(now, max(goal, 1))
+    if eligible is None:
+        eligible = int(status.get("eligible") or 0)
+    plan = decide(now, status, eligible=eligible, st=st)
+    status.update(shift=plan["shift"], mode=plan["mode"], target=plan["target"], eligible=eligible, remaining_today=plan["remaining_today"],
+                  today_ceiling=ceiling(st, now), next_ceiling=ceiling(st, next_send_day(now)), sent_today=sent_today(st, now),
+                  action=plan["action"], blitz=plan.get("blitz"), updated_at=na.utc_iso(now))
+    write_status(status)
+    if plan["action"] == "refill":
+        night = plan["shift"] == "NIGHT"
+        counts = refill_once(now, plan["target"], min(100, plan["target"] - eligible) if night else 40,
+                             NIGHT_REFILL_SECONDS if night else DAY_REFILL_SECONDS)
+        _record_refill(status, counts, now)
+    elif plan["action"] == "buyer_blitz":
+        market = str((plan.get("blitz") or {}).get("market") or "").split(",")[0].strip().lower()
+        status["last_blitz_at"] = na.utc_iso(now)
+        status["last_buyers"] = blitz_round(market)
+    elif plan["action"] == "buyers":
+        status["last_buyer_night"] = (now.astimezone(ET) - timedelta(hours=8)).date().isoformat()
+        status["last_buyers"] = buyer_round()
+    if _since(status, "credits_at", now) >= timedelta(hours=1):
+        status["credits"] = verifier_credits()
+        status["credits_at"] = na.utc_iso(now)
+        credit_alert(status, status["credits"], now)
+    status["finished_at"] = na.utc_iso(datetime.now(ET))
+    write_status(status)
+    return status
+
+
+def write_status(status: dict[str, Any]) -> None:
+    STATUS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATUS_PATH.with_name(STATUS_PATH.name + ".tmp")
+    tmp.write_text(json.dumps(status, indent=2, default=str), encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, STATUS_PATH)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    group = ap.add_mutually_exclusive_group(required=True)
+    group.add_argument("--tick", action="store_true")
+    group.add_argument("--status", action="store_true")
+    args = ap.parse_args(argv)
+    now = datetime.now(ET)
+    if args.tick:
+        s = tick(now)
+        print(f"{s.get('mode')} eligible={s.get('eligible')}/{s.get('target')} action={s.get('action')} "
+              f"appended={(s.get('last_refill') or {}).get('appended') if s.get('action') == 'refill' else '-'}")
+        return 0
+    from core.config import load_dotenv
+    load_dotenv()
+    st = na.load_state()
+    print(json.dumps({"shift": shift(now), "today_ceiling": ceiling(st, now), "next_ceiling": ceiling(st, next_send_day(now)),
+                      "night_target": night_target(st, now), "sent_today": sent_today(st, now),
+                      "status_file": read_json(STATUS_PATH, {})}, indent=2, default=str))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

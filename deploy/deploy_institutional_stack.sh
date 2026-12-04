@@ -163,6 +163,7 @@ from __future__ import annotations
 import uvicorn
 
 from engine.consent_endpoint import ConsentEndpointConfig, install_consent_endpoint
+from engine.desk import install_desk
 from engine.sms_gateway import create_app_from_env
 
 app = create_app_from_env()
@@ -171,6 +172,7 @@ install_consent_endpoint(
     config=ConsentEndpointConfig.from_env(),
     ledger=app.state.gateway.ledger,
 )
+install_desk(app)  # read-only /desk page, token in DESK_TOKEN
 
 
 def main() -> None:
@@ -254,14 +256,20 @@ UNITEOF
 
 install_campaign_timer() {
     local unit rendered
-    for unit in telnyx-campaign.service telnyx-campaign.timer; do
+    # the private /desk page needs a token: made once, kept only in the root-only env file
+    if ! run_root grep -q '^DESK_TOKEN=' "${ENV_FILE}"; then
+        printf 'DESK_TOKEN=%s\n' "$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')" \
+            | run_root tee -a "${ENV_FILE}" >/dev/null
+        run_root chmod 600 "${ENV_FILE}"
+    fi
+    for unit in telnyx-campaign.service telnyx-campaign.timer wholesale-orchestrator.service wholesale-orchestrator.timer; do
         rendered="$(mktemp)"
         sed -e "s|@HOME@|$(dirname "${REPO_ROOT}")|g" -e "s|@USER@|${SERVICE_USER}|g" "${REPO_ROOT}/deploy/systemd/${unit}" >"${rendered}"
         run_root install -m 0644 -o root -g root "${rendered}" "/etc/systemd/system/${unit}"
         rm -f "${rendered}"
     done
     run_root systemctl daemon-reload
-    run_root systemctl enable --now telnyx-campaign.timer
+    run_root systemctl enable --now telnyx-campaign.timer wholesale-orchestrator.timer
 }
 
 verify_http_surface() {

@@ -1,0 +1,20 @@
+[Unit]
+Description=Wholesale capacity orchestrator (one shift decision: refill / buyer blitz / idle)
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=@HOME@/realestateauto/data/CLOUD_ACTIVE
+ConditionPathExists=!@HOME@/realestateauto/data/MAC_ACTIVE
+ConditionPathExists=@HOME@/realestateauto/.env
+
+[Service]
+Type=oneshot
+User=@USER@
+WorkingDirectory=@HOME@/realestateauto
+Environment=TZ=America/New_York
+Environment=PYTHONUNBUFFERED=1
+ExecStart=@HOME@/realestateauto/.venv/bin/python @HOME@/realestateauto/scripts/capacity_orchestrator.py --tick
+TimeoutStartSec=3600
+MemoryMax=700M
+Nice=10
+NoNewPrivileges=true
+SyslogIdentifier=wholesale-orchestrator

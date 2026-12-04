@@ -86,6 +86,17 @@ def primary_credentials() -> tuple[str, str]:
     return (os.environ.get("SMTP_USER") or "").strip(), clean_app_password(os.environ.get("SMTP_APP_PASSWORD"))
 
 
+def ops_credentials() -> tuple[str, str, str]:
+    """Where machine alerts go and the login that sends them: (sign-in address, its app password, recipient). The recipient is
+    `OPS_MAIL_TO` when set, signed in as the pool mailbox with that address when there is one; else the primary sends."""
+    user, password = primary_credentials()
+    ops = (os.environ.get("OPS_MAIL_TO") or "").strip()
+    for n in range(1, 11):
+        if ops and (os.environ.get(f"POOL_SMTP_{n}_USER") or "").strip().lower() == ops.lower():
+            return ops, clean_app_password(os.environ.get(f"POOL_SMTP_{n}_PASS")), ops
+    return user, password, ops or user
+
+
 def format_address(display_name: str | None, email: str) -> str:
     """`Name <e-mail>` for a From header (RFC 2047 for non-ASCII names); the bare address when there is no name."""
     name = (display_name or "").strip()

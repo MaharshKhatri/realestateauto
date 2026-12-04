@@ -2832,14 +2832,29 @@ def poll_inbox(st: dict[str, Any], book: dict[str, dict[str, Any]], now: datetim
     return counts
 
 
+def ops_address() -> str:
+    """`OPS_MAIL_TO`: where every machine e-mail goes (operator 2026-12-04: acquisitions@, never the personal Gmail). Empty = the primary."""
+    from core.config import load_dotenv
+    load_dotenv()
+    return (os.environ.get("OPS_MAIL_TO") or "").strip()
+
+
 def mail_self(subject: str, body: str) -> None:
-    user, _pw = mail.primary_credentials()
-    msg, _mid = build_message(user, subject, body, cold=False)
-    send_smtp(msg)
+    ops = ops_address()
+    if ops:
+        # sent from that same mailbox when it is one of ours, so the personal Gmail sees nothing at all
+        account = next((a for a in load_accounts() if a.user.lower() == ops.lower()), None)
+        msg, _mid = build_message(ops, subject, body, cold=False, account=account)
+        log(f"ops mail: {subject[:120]}")
+        send_smtp(msg, **_kw(account))
+    else:
+        user, _pw = mail.primary_credentials()
+        msg, _mid = build_message(user, subject, body, cold=False)
+        send_smtp(msg)
     if subject.startswith("[READY-TO-SIGN]"):                  # a binding offer is waiting for the operator's yes
         push_notify.send_push("Offer ready for your approval", "A seller agreed to terms: review the [READY-TO-SIGN] e-mail. Nothing is signed or sent without you.",
                               priority="high", dedup_key=f"ready:{hashlib.sha1(subject.encode()).hexdigest()[:20]}", click_url=push_notify.gmail_search("READY-TO-SIGN"),
-                              tags=["memo"])
+                              tags=["memo"], category="ready_to_sign")
 
 
 def regime(now: datetime) -> str:

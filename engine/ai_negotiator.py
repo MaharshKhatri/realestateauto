@@ -34,6 +34,7 @@ from typing import Any
 from engine import anthropic_client as ac
 from engine import auto_negotiator as an
 from engine import negotiator_spec as spec
+from engine import push_notify
 from engine import telemetry as tm
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1173,6 +1174,17 @@ def call_lines(c: Ctx, first: str) -> list[str]:
             "5. Close: thank them, confirm the best e-mail, and say the written offer follows subject to a written purchase agreement, inspection and review."]
 
 
+HIGH_SPREAD = 10_000          # buyer max minus their number (else 90% of the ask): worth a phone push when they insist on a call
+
+
+def high_spread(derived: Any) -> bool:
+    ladder = getattr(derived, "ladder", None)
+    if ladder is None or not getattr(ladder, "buyer_max", 0):
+        return False
+    price = getattr(derived, "their_price", None) or 0.9 * float(getattr(ladder, "ask", 0) or 0)
+    return bool(price) and float(ladder.buyer_max) - float(price) >= HIGH_SPREAD
+
+
 def packet_call_required(c: Ctx, decision: dict[str, Any]) -> tuple[str, str]:
     phone = phone_in(c.inb.text, c.item)
     first = an.first_name(c.inb.sender_name or c.rec.get("agent_name") or "")
@@ -1487,6 +1499,9 @@ def _route(c: Ctx, decision: dict[str, Any], v: Validation, facts: dict[str, Any
         record_escalation(c, verdict, tag=tag, subject=subject, packet=body, decision=decision, v=v, why=d.get("reasoning_short", "") or tag, intent=intent)
         if tag != "REVIEW":
             mark_human_only(st, c.key, now)
+        if tag == "CALL-REQUIRED" and high_spread(v.derived):
+            push_notify.send_push("A call is needed on a high-spread deal", "An agent wants a call before going further. The script is in your acquisitions inbox.",
+                                  priority="high", dedup_key=f"call:{hashlib.sha1(c.key.encode()).hexdigest()[:20]}", category="call_required")
         log_event(st, now, rec, inb, intent, act, note=tag)
         return "ai_escalated"
     der = getattr(v, "derived", None)

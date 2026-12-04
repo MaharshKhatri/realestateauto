@@ -234,6 +234,16 @@ CREDIT_READS: dict[str, tuple[str, str, str]] = {
 }
 
 
+def providers() -> list[tuple[str, str, Callable[[str, str], Answer]]]:
+    """PROVIDERS, or in the order `EMAIL_VERIFY_ORDER` names them (comma list; the cache is always read first). Operator 2026-12-04:
+    "myemailverifier,campaignkit,emailable,millionverifier". A provider not named keeps its place after the named ones."""
+    load_dotenv()
+    wanted = [n.strip().lower() for n in os.environ.get("EMAIL_VERIFY_ORDER", "").split(",") if n.strip()]
+    if not wanted:
+        return PROVIDERS
+    return sorted(PROVIDERS, key=lambda p: wanted.index(p[0]) if p[0] in wanted else len(wanted) + PROVIDERS.index(p))
+
+
 def remaining_credits(provider: str) -> float | None:
     """The provider's own count of credits left, or None (no balance endpoint, no key, an error). Never raises; never returns the key."""
     read = CREDIT_READS.get(provider)
@@ -431,7 +441,7 @@ def verify(email: str, cache_path: Path | None = None, *, patient: bool = False)
             held, from_cache = (cached, row[2]), True           # a cached "could not tell": a miss, once
     load_dotenv()
     second = False                                              # another provider ANSWERED about the held one (and could not tell either)
-    for name, env, fn in PROVIDERS:
+    for name, env, fn in providers():
         if from_cache and name == MEV:
             continue                                            # its answer is the one held
         key = os.environ.get(env, "").strip()

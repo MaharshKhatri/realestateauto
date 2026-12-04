@@ -98,6 +98,7 @@ def main() -> int:
         from engine import push_notify
         title = "Texting is live" if gate.get("provisioned") else "Texting problem"
         push_notify.send_push(title, f"10DLC campaign status {gate.get('status')}.", priority="high",
+                              category="10dlc" if gate.get("provisioned") else None,
                               dedup_key=f"10dlc:{gate.get('status')}:{gate.get('provisioned')}")
     if gate.get("provisioned"):
         from engine.sms_gateway import SMSGateway

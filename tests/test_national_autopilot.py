@@ -4376,9 +4376,10 @@ def _new_rules(na):
     na.DAILY_CAP, na.BOUNCE_RATE_LIMIT, na.MIN_SENDS_FOR_RATE, na.BRAKE_COOLDOWN_HOURS = 20, 0.02, 10, (48, 120)
 
 
-def test_a_workspace_seat_ramps_by_sending_day_and_gmail_stays_at_twenty(na):
+def test_a_workspace_seat_ramps_by_sending_day_and_gmail_stays_at_twenty(na, monkeypatch):
     _new_rules(na)
-    seat = na.Account("pool5", "maharsh@khatriacquisitions.com", "pw")
+    monkeypatch.setattr(na, "WORKSPACE_DOMAINS", frozenset({"seats.example.test"}))
+    seat = na.Account("pool5", "seat@seats.example.test", "pw")
     st, start = {"sends": [], "accounts": {}}, datetime(2026, 12, 3, 9, 0, tzinfo=ET)
     caps, day = [], start
     while len(caps) < 15:
