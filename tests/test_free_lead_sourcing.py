@@ -32,6 +32,8 @@ POSTAL = "100 Test St, Testville, OH 45999"
 TODAY = NOON.date()
 LAT0, LON0 = 39.1000, -84.5000                           # an invented map point; every sold comp below sits due north of it
 MI_PER_DEG = 3958.7613 * math.pi / 180                   # miles per degree of latitude on core.geo's sphere
+# config/pilot_policy.yaml queue: knobs (2026-12-04) at their shipped values: what normalize_policy reads when a policy states none
+SHIPPED_QUEUE_KNOBS = {"capacity_multiple": 2.0, "target_depth_max": 1000, "overnight_max_new_per_refill": 100, "overnight_pull_multiple": 2.0}
 
 
 @pytest.fixture()
@@ -85,6 +87,16 @@ def env(tmp_path, monkeypatch):
     rentcast.pull_market = lambda market, **kw: rentcast.calls.append((market.get("key"), kw)) or []
     monkeypatch.setitem(sys.modules, "engine.rentcast_supply", rentcast)
     monkeypatch.setattr(engine, "rentcast_supply", rentcast, raising=False)
+    # 2026-12-04: every refill cycle starts with engine.priority_directives.run_cycle and engine.research_inbox.process_inbox (other
+    # modules, being built elsewhere: they may buy lookups). Here stand-ins that record the call and do nothing; the orchestrator's status
+    # file lives in tmp_path (absent = the orchestrator is not running).
+    cycle: list = []
+    directives = SimpleNamespace(run_cycle=lambda now, **kw: cycle.append(("blitz", now, kw)) or {"directives": 0})
+    inbox = SimpleNamespace(process_inbox=lambda now, **kw: cycle.append(("inbox", now, kw)) or {"files": 0})
+    for name, fake in (("priority_directives", directives), ("research_inbox", inbox)):
+        monkeypatch.setitem(sys.modules, f"engine.{name}", fake)
+        monkeypatch.setattr(engine, name, fake, raising=False)
+    monkeypatch.setenv("ORCHESTRATOR_STATUS_PATH", str(tmp_path / "orchestrator_status.json"))
     unstubbed: list = []
     real_fetch_sold = fls._fetch_sold
 
@@ -92,7 +104,8 @@ def env(tmp_path, monkeypatch):
         unstubbed.append(a)
         raise AssertionError("a sold pull the test did not stub")
     monkeypatch.setattr(fls, "_fetch_sold", no_sold_pull)
-    yield SimpleNamespace(fls=fls, na=na, tmp=tmp_path, drops=drops, state=tmp_path / "state", real_fetch_sold=real_fetch_sold)
+    yield SimpleNamespace(fls=fls, na=na, tmp=tmp_path, drops=drops, state=tmp_path / "state", real_fetch_sold=real_fetch_sold,
+                          cycle=cycle, directives=directives, inbox=inbox)
     fls.reset_run_state()
     fls.reset_buyer_density()
     assert not unstubbed, "a test reached the sold-comps provider without stubbing it"
@@ -974,20 +987,21 @@ def test_the_policy_reads_the_pilot_policy_yaml_shape(env):
     assert (pol["price_min"], pol["price_max"], pol["min_dom"], pol["units_min"], pol["units_max"]) == (70_000, 200_000, 30, 1, 2)
     assert pol["markets"]["columbus"]["county_fips"] == "39049" and pol["markets"]["columbus"]["zips"] == ["43205", "43206"]
     assert pol["budgets"] == {"hunter": 20, "serper": 100, "apify_usd": 2.0}
-    assert pol["queue"] == {"target_depth": 30, "max_new": 10}
+    assert pol["queue"] == {"target_depth": 30, "max_new": 10, **SHIPPED_QUEUE_KNOBS}           # the capacity knobs: shipped values
     plan = pol["pacing"]
     assert plan["reserved"] == ["primary"] and plan["steady"] == {"pool1": 15, "pool4": 18}     # an unreadable entry keeps its built-in rule
     assert plan["recovery"]["pool2"] == {"rate": 0.03, "then": 10, "ramp_to": 16} and plan["warmup"] == [2, 4, 8] and plan["warmup_days"] == 6
     bad = fls.normalize_policy({"listing": {"units": {"min": 2, "max": 9}}, "queue": {"target_depth": -1, "max_new_per_refill": 10_000},
                                 "budgets": {"hunter_searches_month": 500, "apify_usd_month": 40}})
-    assert (bad["units_min"], bad["units_max"]) == (1, 4) and bad["queue"] == {"target_depth": 40, "max_new": 15}
+    assert (bad["units_min"], bad["units_max"]) == (1, 4) and bad["queue"] == {"target_depth": 40, "max_new": 15, **SHIPPED_QUEUE_KNOBS}
     assert bad["budgets"]["hunter"] == 45 and bad["budgets"]["apify_usd"] == 4.50                 # never above the module's hard caps
     assert fls.normalize_policy({})["pacing"] == fls.FALLBACK_PACING
 
 
 def test_markets_keep_their_tier_and_the_point_of_sale_exclusions_in_file_order(env):
-    """A market the file gives no tier: 1 for the three original markets, else 2; a tier that is not 1 or 2 (or a bool / a string) is read
-    the same way. exclude_zips keeps 5-digit ZIPs only, exclude_cities the city names (one string counts as a list of one)."""
+    """A market the file gives no tier: 1 for the three original markets, else 2; a tier that is not 1, 2 or 3 (or a bool / a string) is
+    read the same way (2026-12-04: tier 3 is the spillover tier, engine.quant_pricing.MARKET_TIERS (1, 2, 3); an unreadable tier is never
+    promoted to it). exclude_zips keeps 5-digit ZIPs only, exclude_cities the city names (one string counts as a list of one)."""
     fls = env.fls
     pol = fls.normalize_policy({"markets": {
         "cleveland": {"tier": 2, "state": "OH", "county": "Cuyahoga", "fips": "39035", "zips": ["44102", "44105"],
@@ -995,9 +1009,13 @@ def test_markets_keep_their_tier_and_the_point_of_sale_exclusions_in_file_order(
         "columbus": {"state": "OH", "zips": ["43205"]},
         "akron": {"tier": "1", "state": "OH", "zips": ["44301"], "exclude_cities": "Fairlawn"},
         "cincinnati": {"tier": True, "state": "OH", "zips": ["45205"]},
-        "fort_wayne": {"tier": 3, "state": "IN", "zips": ["46802"]}}})
-    assert list(pol["markets"]) == ["cleveland", "columbus", "akron", "cincinnati", "fort_wayne"]
-    assert {k: m["tier"] for k, m in pol["markets"].items()} == {"cleveland": 2, "columbus": 1, "akron": 2, "cincinnati": 1, "fort_wayne": 2}
+        "fort_wayne": {"tier": 3, "state": "IN", "zips": ["46802"]},
+        "gary": {"tier": 4, "state": "IN", "zips": ["46402"]},
+        "memphis": {"tier": "3", "state": "TN", "zips": ["38106"]}}})
+    assert list(pol["markets"]) == ["cleveland", "columbus", "akron", "cincinnati", "fort_wayne", "gary", "memphis"]
+    assert {k: m["tier"] for k, m in pol["markets"].items()} == {"cleveland": 2, "columbus": 1, "akron": 2, "cincinnati": 1, "fort_wayne": 3,
+                                                                  "gary": 2, "memphis": 2}
+    assert [fls.spillover(m) for m in pol["markets"].values()] == [False, False, False, False, True, False, False]
     cle = pol["markets"]["cleveland"]
     assert cle["exclude_zips"] == ["44112", "44120"] and cle["exclude_cities"] == ["Shaker Heights", "Euclid"] and cle["label"] == "Cleveland"
     assert pol["markets"]["akron"]["exclude_cities"] == ["Fairlawn"] and pol["markets"]["fort_wayne"]["label"] == "Fort Wayne"
@@ -1045,7 +1063,8 @@ def test_the_fallbacks_are_the_sprint_policy_numbers():
     from engine import free_lead_sourcing as fls
     base = fls.normalize_policy({})
     assert (base["price_min"], base["price_max"], base["min_dom"], base["units_min"], base["units_max"]) == (60_000, 230_000, 45, 1, 4)
-    assert base["budgets"] == {"hunter": 45, "serper": 300, "apify_usd": 4.50} and base["queue"] == {"target_depth": 40, "max_new": 15}
+    assert base["budgets"] == {"hunter": 45, "serper": 300, "apify_usd": 4.50}
+    assert base["queue"] == {"target_depth": 40, "max_new": 15, **SHIPPED_QUEUE_KNOBS}
     assert {k: m["county_fips"] for k, m in base["markets"].items()} == {"cincinnati": "39061", "columbus": "39049", "indianapolis": "18097"}
     plan = base["pacing"]
     assert plan["reserved"] == ["primary"] and plan["steady"] == {"pool1": 18, "pool4": 18}
@@ -1066,7 +1085,8 @@ def test_the_live_pilot_policy_file_is_read_by_its_own_keys():
     assert (pol["units_min"], pol["units_max"]) == (listing["units"]["min"], listing["units"]["max"])
     assert set(pol["markets"]) == set(raw["markets"])
     assert all(pol["markets"][k]["zips"] == m["zips"] and pol["markets"][k]["county_fips"] == m["fips"] for k, m in raw["markets"].items())
-    assert pol["queue"] == {"target_depth": raw["queue"]["target_depth"], "max_new": raw["queue"]["max_new_per_refill"]}
+    assert pol["queue"] == {"target_depth": raw["queue"]["target_depth"], "max_new": raw["queue"]["max_new_per_refill"],
+                            **{k: raw["queue"][k] for k in SHIPPED_QUEUE_KNOBS}}
     assert pol["budgets"]["hunter"] == min(raw["budgets"]["hunter_searches_month"], fls.HUNTER_MONTHLY_CAP)
     assert pol["budgets"]["serper"] == min(raw["budgets"]["serper_queries_month"], fls.SERPER_MONTHLY_CAP)
     assert pol["pacing"]["reserved"] == [k for k, v in raw["pacing"].items() if v == "reserved"]
@@ -2648,21 +2668,38 @@ def test_the_hook_is_registered_and_the_sender_finds_it(env):
     assert fls.REFILL_BUDGET_SECONDS == 40 * 60
 
 
+ORCH_TARGET = {"target": 320, "floor": 300, "next_day_cap": 160, "multiple": 2.0, "source": "orchestrator"}
+
+
 def test_the_hook_prints_one_line_of_counts_and_holds_its_own_lock(env, monkeypatch, capsys):
+    """2026-12-04: the refill is sized by refill_target (the orchestrator's own number here) and, at 8 PM, by the overnight limits (100 new
+    items inside 60 minutes). A second copy of the hook (its own lock held) does nothing at all; another refill holding the refill lock
+    (the orchestrator's refill_once, the watch child) skips only the refill: the cycle start, pacing, ranker and digest still run."""
     fls = env.fls
     monkeypatch.setattr(fls, "apply_pacing", lambda now: {"holds_added": ["pool2"], "holds_removed": [], "reserve": {"slots": 25}})
+    monkeypatch.setattr(fls, "refill_target", lambda now: dict(ORCH_TARGET))
     got = {}
     monkeypatch.setattr(fls, "refill", lambda now, **kw: got.update(kw) or {"eligible_before": 3, "appended": 2, "budget": {"hunter": {"used": 1, "cap": 45}}})
     fls.run_queue_refill_hook(EVENING)
     out = capsys.readouterr().out.strip().splitlines()
     assert len(out) == 1 and out[0].startswith("queue_refill ") and "appended=2" in out[0] and "hunter=1/45" in out[0] and "@" not in out[0]
-    assert got == {"live": True, "budget_seconds": fls.REFILL_BUDGET_SECONDS, "target_depth": 40, "max_new": 15}   # the policy's queue numbers
+    for part in ("target=320", "target_source=orchestrator", "next_day_cap=160", "overnight=1", "blitz_directives=0", "inbox_files=0"):
+        assert part in out[0].split(), part
+    assert got == {"live": True, "budget_seconds": 60 * 60, "target_depth": 320, "max_new": 100}      # 8 PM: the overnight refill
+    assert fls.refill_budget_seconds(EVENING) == fls.REFILL_BUDGET_SECONDS_OVERNIGHT == 60 * 60
     fls.state_dir().mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(fls, "refill", lambda *a, **k: (_ for _ in ()).throw(AssertionError("a second refill must not run")))
+    env.cycle.clear()
+    with open(fls.state_dir() / ".queue_refill_hook.lock", "a+") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fls.run_queue_refill_hook(EVENING)
+    assert capsys.readouterr().out.strip() == "queue_refill skipped=another_run_holds_the_lock" and env.cycle == []
     with open(fls.state_dir() / ".queue_refill.lock", "a+") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        monkeypatch.setattr(fls, "refill", lambda *a, **k: (_ for _ in ()).throw(AssertionError("a second copy must not run")))
         fls.run_queue_refill_hook(EVENING)
-    assert "skipped" in capsys.readouterr().out
+    [line] = capsys.readouterr().out.strip().splitlines()
+    assert "refill_skipped=another_run_holds_the_lock" in line and "reranked=" in line and "holds_added=1" in line
+    assert [c[0] for c in env.cycle] == ["blitz", "inbox"]
     monkeypatch.setattr(fls, "apply_pacing", lambda now: (_ for _ in ()).throw(TimeoutError("a lock held by test@example.com")))
     monkeypatch.setattr(fls, "refill", lambda now, **kw: (_ for _ in ()).throw(RuntimeError("detail with agent@example-realty.com")))
     fls.run_queue_refill_hook(EVENING)
@@ -2911,16 +2948,22 @@ def test_the_watch_hook_never_waits_on_a_busy_lock_and_never_raises(env, monkeyp
 
 
 def test_the_watch_child_refills_only_under_the_target_and_shares_the_refill_lock(env, monkeypatch):
+    """The child starts with the cycle start (directives, then the research inbox), counts the eligible depth up to refill_target and
+    refills only under it, with the day's limits (11 AM: the policy's max_new inside 40 minutes)."""
     fls = env.fls
     from engine import close_probability as cp
     monkeypatch.setattr(fls, "_context", lambda live: SimpleNamespace(st={}, live=live))
     monkeypatch.setattr(cp, "rerank_queue", lambda now, **kw: {"changed": 0})
+    monkeypatch.setattr(fls, "refill_target", lambda now: {**ORCH_TARGET, "target": 40})
     depth = {"n": 40}
     monkeypatch.setattr(fls, "eligible_depth", lambda ctx, now, target: min(depth["n"], target))
     calls: list = []
     monkeypatch.setattr(fls, "refill", lambda now, **kw: calls.append(kw) or {"appended": 2})
     res = fls.queue_watch(BUSINESS)
-    assert res == {"eligible": 40, "target": 40, "refill": "skipped_deep_enough", "reranked": 0} and calls == []
+    assert {k: res[k] for k in ("eligible", "target", "refill", "reranked")} == {"eligible": 40, "target": 40, "refill": "skipped_deep_enough",
+                                                                                "reranked": 0} and calls == []
+    assert (res["target_source"], res["next_day_cap"], res["overnight"], res["blitz_directives"], res["inbox_files"]) == ("orchestrator", 160, 0, 0, 0)
+    assert [(c[0], c[2]) for c in env.cycle] == [("blitz", {"budget_seconds": 600}), ("inbox", {"budget_seconds": 900})]
     depth["n"] = 12
     res = fls.queue_watch(BUSINESS)
     [kw] = calls
@@ -2928,9 +2971,11 @@ def test_the_watch_child_refills_only_under_the_target_and_shares_the_refill_loc
     assert kw["budget_seconds"] == fls.REFILL_BUDGET_SECONDS and kw["ctx"].live is True                    # the depth's own Gmail read reused
     with open(fls.state_dir() / ".queue_refill.lock", "a+") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        assert fls.queue_watch(BUSINESS) == {"skipped": "another_run_holds_the_lock"} and len(calls) == 1
+        res = fls.queue_watch(BUSINESS)
+        assert res["skipped"] == "another_run_holds_the_lock" and "eligible" not in res and len(calls) == 1
+        assert res["blitz_directives"] == 0 and len(env.cycle) == 6                                       # the cycle start still ran
     monkeypatch.setattr(fls, "_context", lambda live: (_ for _ in ()).throw(fls.SentUnreadable("ConnectionError")))
-    assert fls.queue_watch(BUSINESS) == {"error": "sent_unreadable"}
+    assert fls.queue_watch(BUSINESS)["error"] == "sent_unreadable"
 
 
 def test_the_cli_runs_the_watch_and_the_digest_and_prints_counts_only(env, monkeypatch, capsys):
@@ -2952,3 +2997,541 @@ def test_the_module_never_sends():
     text = (ROOT / "engine" / "free_lead_sourcing.py").read_text(encoding="utf-8")
     for word in ("smtplib", "send_smtp", "sendmail", "send_message", "send_item", "commit_sent", "tick_send", "save_state("):
         assert word not in text, word
+
+
+# =============================================================================================================================
+# the capacity loop (2026-12-04): refill_target, the overnight limits, the provider-call ceiling, tier 3 spillover, the cycle start and
+# the orchestrator's deferral. The pipeline must not run dry as the daily cold capacity grows past 300 a day.
+# =============================================================================================================================
+NIGHT = datetime(2026, 12, 2, 21, 0, tzinfo=ET)          # 9 PM: overnight (the orchestrator's NIGHT shift)
+
+
+def _at(day: int, hour: int, minute: int = 0) -> datetime:
+    return datetime(2026, 12, day, hour, minute, tzinfo=ET)
+
+
+def _co():
+    """scripts/capacity_orchestrator.py, loaded the way the module loads it (the national sender is the env's own reloaded copy)."""
+    from engine import free_lead_sourcing as fls
+    return fls._orchestrator()
+
+
+def _fake_sender(caps: dict[str, int], *, held: tuple = (), paused: tuple = (), fail: str | None = None):
+    """A stand-in for scripts/national_autopilot.py's capacity helpers: accounts by id, their caps, operator holds and pauses."""
+    asked: list = []
+    when = _at(3, 8, 30)
+
+    def account_cap(account, st, t):
+        asked.append((account.id, t))
+        if fail == "cap":
+            raise ValueError("cap unreadable")
+        return caps[account.id]
+
+    def load_state():
+        if fail == "state":
+            raise OSError("state unreadable")
+        return {"sends": []}
+    fake = SimpleNamespace(load_state=load_state, load_accounts=lambda: [SimpleNamespace(id=k) for k in caps],
+                           held_mailboxes=lambda: {k: "auto-pacing reply-only" for k in held},
+                           pause_active=lambda st, t, acct="primary": {"why": "bounce brake"} if acct in paused else None,
+                           account_cap=account_cap, next_window_start=lambda now: when)
+    return fake, asked, when
+
+
+def _orchestrator_ran(env, at: datetime) -> None:
+    """scripts/capacity_orchestrator.py's status file, as its tick writes it (updated_at in UTC)."""
+    stamp = at.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    (env.tmp / "orchestrator_status.json").write_text(json.dumps({"updated_at": stamp, "mode": "NIGHT_RESEARCH", "eligible": 12}))
+
+
+def test_is_overnight_is_8_pm_to_8_am_eastern_the_orchestrators_night_shift(env):
+    fls, co = env.fls, _co()
+    for hour, minute, want in ((19, 59, False), (20, 0, True), (23, 59, True), (0, 0, True), (7, 59, True), (8, 0, False), (12, 0, False)):
+        t = _at(2, hour, minute)
+        assert fls.is_overnight(t) is want and fls.is_overnight(t) == (co.shift(t) == "NIGHT"), (hour, minute)
+    assert fls.is_overnight(datetime(2026, 12, 3, 1, 30, tzinfo=timezone.utc))                  # 8:30 PM Eastern
+    assert not fls.is_overnight(datetime(2026, 12, 2, 17, 0, tzinfo=timezone.utc))              # noon Eastern
+
+
+def test_refill_limits_by_day_and_overnight(env, monkeypatch):
+    fls = env.fls
+    assert fls.refill_limits(NOON) == {"overnight": False, "max_new": 15, "pull_multiple": 1.0, "sold_pulls": fls.SOLD_PULLS_PER_RUN,
+                                       "provider_calls": fls.PROVIDER_CALLS_PER_RUN, "budget_seconds": 40 * 60}
+    assert fls.refill_limits(NIGHT) == {"overnight": True, "max_new": 100, "pull_multiple": 2.0, "sold_pulls": 2 * fls.SOLD_PULLS_PER_RUN,
+                                        "provider_calls": fls.PROVIDER_CALLS_PER_RUN_OVERNIGHT, "budget_seconds": 60 * 60}
+    assert fls.MAX_NEW_CAP == 150 and (fls.PROVIDER_CALLS_PER_RUN, fls.PROVIDER_CALLS_PER_RUN_OVERNIGHT) == (120, 240)
+    raw = {"queue": {"target_depth": 150, "max_new_per_refill": 40, "overnight_max_new_per_refill": 30, "overnight_pull_multiple": 3}}
+    monkeypatch.setattr(fls, "policy", lambda: fls.normalize_policy(raw))
+    night = fls.refill_limits(NIGHT)
+    assert (night["max_new"], night["pull_multiple"]) == (40, 3.0)                              # never under the day's number
+    raw["queue"].update(overnight_max_new_per_refill=400, overnight_pull_multiple=9)            # out of range: the shipped numbers
+    night = fls.refill_limits(NIGHT)
+    assert (night["max_new"], night["pull_multiple"]) == (100, 2.0) and fls.refill_limits(NOON)["max_new"] == 40
+    assert fls.refill_budget_seconds(NOON) == fls.REFILL_BUDGET_SECONDS and fls.refill_budget_seconds(NIGHT) == fls.REFILL_BUDGET_SECONDS_OVERNIGHT
+    monkeypatch.setattr(fls, "SOLD_PULLS_PER_RUN", 5)
+    assert fls.refill_limits(NIGHT)["sold_pulls"] == 10 and fls.refill_limits(NOON)["sold_pulls"] == 5          # read at call time
+    assert [fls.pull_limit(q) for q in (0, 4, 8)] == [20, 20, 32] and fls.pull_limit(8, 2.0) == 64 and fls.pull_limit(3, 1.5) == 30
+
+
+def test_refill_target_is_the_orchestrators_own_number_when_it_imports(env, monkeypatch):
+    """refill_target follows scripts/capacity_orchestrator.py's night_target (the two never hold the queue to different numbers), reads the
+    sender's state and never writes it or the orchestrator's status file."""
+    fls, na, co = env.fls, env.na, _co()
+    accounts = [na.Account("primary", "o@example.com", "pw", True), na.Account("pool5", "seat@seats.example.test", "pw")]
+    monkeypatch.setattr(na, "load_accounts", lambda: accounts)
+    monkeypatch.setattr(na, "account_cap", lambda a, st, now: 200 if a.primary else 110)
+    monkeypatch.setattr(na, "pause_active", lambda st, now, acct="primary": None)
+    status_before = co.STATUS_PATH.stat().st_mtime_ns if co.STATUS_PATH.exists() else None
+    got = fls.refill_target(NIGHT)
+    # the orchestrator's own rule (shipped: max(300, 2 x 310) = 620), read from its constants so a tuning there never breaks this test
+    assert got == {"target": max(co.NIGHT_FLOOR, co.NIGHT_MULTIPLE * 310), "floor": co.NIGHT_FLOOR, "next_day_cap": 310,
+                   "multiple": float(co.NIGHT_MULTIPLE), "source": "orchestrator"}
+    assert got["target"] == co.night_target(na.load_state(), NIGHT)
+    monkeypatch.setattr(na, "account_cap", lambda a, st, now: 20 if a.primary else 9)
+    assert fls.refill_target(NOON) == {"target": max(co.NIGHT_FLOOR, co.NIGHT_MULTIPLE * 29), "floor": co.NIGHT_FLOOR,     # the floor holds
+                                       "next_day_cap": 29, "multiple": float(co.NIGHT_MULTIPLE), "source": "orchestrator"}
+    assert not na.STATE_PATH.exists()                                                           # read, never written
+    assert (co.STATUS_PATH.stat().st_mtime_ns if co.STATUS_PATH.exists() else None) == status_before
+    monkeypatch.setattr(co, "night_target", lambda st, now: (_ for _ in ()).throw(RuntimeError("broken")))
+    assert fls.refill_target(NOON)["source"] == "capacity"                                     # a broken orchestrator: this module's math
+
+
+def test_refill_target_without_the_orchestrator_is_the_capacity_math_with_its_floor_and_its_max(env, monkeypatch):
+    """Without the orchestrator: min(target_depth_max, max(target_depth, ceil(capacity_multiple x next_day_cap))), next_day_cap = every
+    mailbox's account_cap at the next cold-window opening, held and paused mailboxes left out; any failure = the floor."""
+    fls = env.fls
+    monkeypatch.setattr(fls, "_orchestrator", lambda: (_ for _ in ()).throw(ImportError("not installed")))
+    fake, asked, when = _fake_sender({"primary": 20, "pool1": 20, "pool2": 20, "pool5": 30}, held=("pool2",), paused=("pool5",))
+    monkeypatch.setattr(fls, "_na", lambda: fake)
+    assert fls.refill_target(EVENING) == {"target": 80, "floor": 40, "next_day_cap": 40, "multiple": 2.0, "source": "capacity"}
+    assert asked == [("primary", when), ("pool1", when)]                                        # caps at the next opening; held / paused out
+    raw = {"queue": {"target_depth": 150, "max_new_per_refill": 40, "capacity_multiple": 2.5, "target_depth_max": 1000}}
+    monkeypatch.setattr(fls, "policy", lambda: fls.normalize_policy(raw))
+    assert fls.refill_target(EVENING) == {"target": 150, "floor": 150, "next_day_cap": 40, "multiple": 2.5, "source": "capacity"}   # the floor
+    fake, _asked, _when = _fake_sender({f"pool{n}": 35 for n in range(1, 12)})                 # 11 mailboxes x 35 = 385 a day
+    monkeypatch.setattr(fls, "_na", lambda: fake)
+    assert fls.refill_target(EVENING) == {"target": 963, "floor": 150, "next_day_cap": 385, "multiple": 2.5, "source": "capacity"}
+    fake, _asked, _when = _fake_sender({f"pool{n}": 400 for n in range(1, 4)})                 # 1,200 a day: held to target_depth_max
+    monkeypatch.setattr(fls, "_na", lambda: fake)
+    assert fls.refill_target(EVENING)["target"] == 1000
+    for fail in ("state", "cap"):
+        fake, _asked, _when = _fake_sender({"primary": 20}, fail=fail)
+        monkeypatch.setattr(fls, "_na", lambda: fake)
+        assert fls.refill_target(EVENING) == {"target": 150, "floor": 150, "next_day_cap": None, "multiple": 2.5, "source": "floor"}
+
+
+def test_the_next_cold_opening_is_the_next_send_days_start(env, monkeypatch):
+    """The sender's own next_window_start, moved past today's window while it is open (today's capacity is already being spent); Sunday
+    never sends. A sender without that helper: the next weekday 9:00 AM ET."""
+    fls = env.fls
+    for now, want in ((_at(2, 6), _at(2, 8, 30)), (_at(2, 8, 30), _at(3, 8, 30)), (_at(2, 12), _at(3, 8, 30)), (_at(2, 20), _at(3, 8, 30)),
+                      (_at(4, 12), _at(5, 8, 30)), (_at(5, 10), _at(7, 8, 30)), (_at(5, 13), _at(7, 8, 30)), (_at(6, 10), _at(7, 8, 30))):
+        assert fls.next_cold_opening(now) == want, now
+    monkeypatch.setattr(fls, "_na", lambda: SimpleNamespace())
+    assert fls.next_cold_opening(_at(4, 10)) == _at(7, 9) and fls.next_cold_opening(_at(2, 6)) == _at(2, 9)
+
+
+def test_a_night_refill_adds_more_pulls_deeper_and_makes_twice_the_sold_pulls(env, monkeypatch):
+    """The orchestrator calls refill(now, ...) itself, so the overnight limits live inside refill, keyed on its own `now`: max_new is raised
+    to the overnight number (a bigger ask stays, MAX_NEW_CAP holds), each market's pull limit doubles, the sold-pull cap doubles and the
+    provider-call ceiling is the overnight one."""
+    fls = env.fls
+    from engine import quant_pricing as qp
+    monkeypatch.setattr(qp, "pilot_policy", lambda: {})                                       # the even split over the three fallback markets
+    monkeypatch.setattr(fls, "_underwriter_ready", lambda: True)
+    limits: list = []
+    monkeypatch.setattr(fls, "pull_listings", lambda key, **kw: limits.append((key, kw["limit"])) or [])
+    caps: list = []
+
+    class SpyComps(fls.SoldComps):
+        def __init__(self, *a, **kw):
+            caps.append(kw.get("pull_cap"))
+            super().__init__(*a, **kw)
+    monkeypatch.setattr(fls, "SoldComps", SpyComps)
+    keys = list(fls.policy()["markets"])
+    day = fls.refill(NOON, target_depth=150, max_new=40, live=False, dry=True)
+    night = fls.refill(NIGHT, target_depth=150, max_new=40, live=False, dry=True)
+    assert (day["overnight"], day["max_new"], night["overnight"], night["max_new"]) == (0, 40, 1, 100)
+    assert limits == [(k, 56) for k in keys] + [(k, 272) for k in keys]                         # 4 x ceil(40 / 3); 2 x 4 x ceil(100 / 3)
+    assert caps == [fls.SOLD_PULLS_PER_RUN, 2 * fls.SOLD_PULLS_PER_RUN]
+    assert (day["provider_call_limit"], night["provider_call_limit"]) == (fls.PROVIDER_CALLS_PER_RUN, fls.PROVIDER_CALLS_PER_RUN_OVERNIGHT)
+    assert fls.refill(NIGHT, target_depth=150, max_new=130, live=False, dry=True)["max_new"] == 130
+    assert fls.refill(NIGHT, target_depth=150, max_new=500, live=False, dry=True)["max_new"] == fls.MAX_NEW_CAP
+    assert fls.refill(NOON, target_depth=150, max_new=500, live=False, dry=True)["max_new"] == fls.MAX_NEW_CAP
+
+
+def test_the_provider_call_ceiling_stops_a_run_before_a_request_past_it(env, monkeypatch):
+    """Every homeharvest call of a refill counts against PROVIDER_CALLS_PER_RUN (overnight PROVIDER_CALLS_PER_RUN_OVERNIGHT): past it nothing
+    is asked (the provider's own throttle and refusal handling are unchanged), a sold pull starts only when all its pages fit, and the
+    ceiling is our own limit, never a provider failure or refusal."""
+    fls = env.fls
+    from engine import homeharvest_provider as hh
+    asked: list = []
+    monkeypatch.setattr(hh, "_scrape", lambda **kw: asked.append(kw.get("location")) or [])
+    with fls.provider_call_ceiling(3) as calls:
+        assert fls.pull_listings("cincinnati") == [] and len(asked) == 3
+        assert calls == {"limit": 3, "used": 3, "hit": True} and fls.provider_calls_left() == 0
+        sold = fls.SoldComps(NOON, dry=True)
+        assert sold.rows("45205") == [] and sold.skipped == {"ceiling": 1} and sold.pulls == 0
+        assert fls.listing_lookup("123 Example St", "Cincinnati", "OH", "45205")["error"] == "call_ceiling"
+    assert fls.provider_calls_left() == math.inf and fls.provider_blocked() is None and fls._PROVIDER_FAILS == 0
+    monkeypatch.setattr(fls, "_underwriter_ready", lambda: True)
+    zips = sum(len(m["zips"]) for m in fls.policy()["markets"].values())
+    for now, name, limit in ((NOON, "PROVIDER_CALLS_PER_RUN", 5), (NIGHT, "PROVIDER_CALLS_PER_RUN_OVERNIGHT", 7)):
+        asked.clear()
+        monkeypatch.setattr(fls, name, limit)
+        counts = fls.refill(now, target_depth=150, max_new=40, live=False, dry=True)
+        assert len(asked) == limit and (counts["provider_calls"], counts["provider_call_limit"], counts["provider_ceiling_hit"]) == (limit, limit, 1)
+    asked.clear()
+    monkeypatch.setattr(fls, "PROVIDER_CALLS_PER_RUN", 500)
+    counts = fls.refill(NOON, target_depth=150, max_new=40, live=False, dry=True)
+    assert counts["provider_calls"] == len(asked) == zips and "provider_ceiling_hit" not in counts   # one call per ZIP, nothing found
+    # The backstop under every caller's own pre-check: each fetcher, called directly, asks nothing past the ceiling (a sold pull keeps the
+    # pages that fit and is cut short as our own limit, never a provider failure).
+    monkeypatch.setattr(hh, "_normalize", lambda r, kind: dict(r))
+    monkeypatch.setattr(hh, "_scrape", lambda **kw: asked.append(kw.get("location")) or [{"n": i} for i in range(int(kw.get("limit") or 1))])
+    asked.clear()
+    with fls.provider_call_ceiling(0):
+        for fetch in (lambda: fls._fetch_for_sale("45205", 50_000, 230_000, 200), lambda: fls._fetch_address("123 Example St 45205")):
+            with pytest.raises(fls.ProviderCallCeiling):
+                fetch()
+    with fls.provider_call_ceiling(2):
+        with pytest.raises(fls.SoldPullIncomplete) as cut:
+            env.real_fetch_sold("45205", 180, 3 * fls.SOLD_PAGE)                # three pages wanted, two fit: the third is never asked
+    assert asked == ["45205", "45205"] and len(cut.value.rows) == 2 * fls.SOLD_PAGE and cut.value.kind == "ProviderCallCeiling"
+    assert fls.provider_blocked() is None and fls._PROVIDER_FAILS == 0
+
+
+def _tiered_raw() -> dict:
+    """A hand-made policy: one market per tier; the tier 3 market states its own band and days on the market."""
+    return {"queue": {"tier1_share": 0.6, "target_depth": 150, "max_new_per_refill": 40},
+            "markets": {"cincinnati": {"tier": 1, "state": "OH", "county": "Hamilton", "fips": "39061", "zips": ["45205"]},
+                        "cleveland": {"tier": 2, "state": "OH", "county": "Cuyahoga", "fips": "39035", "zips": ["44102"]},
+                        "memphis": {"tier": 3, "state": "TN", "county": "Shelby", "fips": "47157", "zips": ["38106"],
+                                    "price": {"min": 50_000, "max": 195_000}, "min_dom": 60}}}
+
+
+def test_a_spillover_market_gets_no_first_pass_room_and_only_what_tiers_one_and_two_leave(env, monkeypatch):
+    """The first pass works tiers 1-2 (RentCast tops up those that come back thin); the tier 3 market is pulled only afterwards, with the room
+    left (pilot_refill_quota(spillover=True)), never with a RentCast top-up, and not at all once the provider is paused, the run is out
+    of time or the provider-call ceiling is spent. A tier 1-2 market the first pass gave no room (a tiny room) goes before it."""
+    fls = env.fls
+    from engine import quant_pricing as qp
+    raw = _tiered_raw()
+    monkeypatch.setattr(qp, "pilot_policy", lambda: raw)
+    monkeypatch.setattr(fls, "policy", lambda: fls.normalize_policy(raw))
+    monkeypatch.setattr(fls, "_underwriter_ready", lambda: True)
+    rentcast = sys.modules["engine.rentcast_supply"]
+    pulled: list = []
+    monkeypatch.setattr(fls, "pull_listings", lambda key, **kw: pulled.append((key, kw["limit"])) or [])
+    assert fls.refill_quotas(40, ["cincinnati", "cleveland", "memphis"]) == {"cincinnati": 24, "cleveland": 16, "memphis": 0}
+    assert fls.refill_quotas(40, ["memphis"], spillover=True) == {"memphis": 40}
+    counts = fls.refill(NOON, target_depth=150, max_new=40, live=False, dry=True)
+    assert pulled == [("cincinnati", 96), ("cleveland", 64), ("memphis", 160)]                 # 24 / 16 first, then all 40 left to memphis
+    assert [k for k, _kw in rentcast.calls] == ["cincinnati", "cleveland"]                      # no RentCast top-up for a spillover market
+    assert (counts["spillover_markets"], counts["spillover_appended"], counts["markets_worked"]) == (1, 0, 3)
+    pulled.clear()
+    real_depth = fls.eligible_depth
+    monkeypatch.setattr(fls, "eligible_depth", lambda ctx, now, target: target - 1)              # room 1: tier 2's first-pass quota is 0
+    fls.refill(NOON, target_depth=150, max_new=40, live=False, dry=True)
+    assert pulled == [("cincinnati", 20), ("cleveland", 20), ("memphis", 20)]                   # tier 2 still goes before tier 3
+    monkeypatch.setattr(fls, "eligible_depth", real_depth)
+    monkeypatch.setattr(fls, "PROVIDER_CALLS_PER_RUN", 0)                                         # the call ceiling is spent
+    pulled.clear()
+    counts = fls.refill(NOON, target_depth=150, max_new=40, live=False, dry=True)
+    assert [k for k, _limit in pulled] == ["cincinnati", "cleveland"] and "spillover_markets" not in counts
+    monkeypatch.setattr(fls, "PROVIDER_CALLS_PER_RUN", 120)
+    clock = [1000.0]
+    monkeypatch.setattr(fls, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=lambda s: None))
+
+    def slow(key, **kw):
+        pulled.append((key, kw["limit"]))
+        clock[0] += 400 if key == "cleveland" else 0                                           # tier 2 used up the run's time
+        return []
+    monkeypatch.setattr(fls, "pull_listings", slow)
+    pulled.clear()
+    counts = fls.refill(NOON, target_depth=150, max_new=40, live=False, dry=True, budget_seconds=300)
+    assert [k for k, _limit in pulled] == ["cincinnati", "cleveland"] and "spillover_markets" not in counts
+    monkeypatch.setattr(fls, "time", time)
+    monkeypatch.setattr(fls, "provider_blocked", lambda: "provider refused earlier (refused:ProviderBlocked): paused until tomorrow")
+    pulled.clear()
+    rentcast.calls.clear()
+    counts = fls.refill(NOON, target_depth=150, max_new=40, live=False, dry=True)
+    assert pulled == [] and [k for k, _kw in rentcast.calls] == ["cincinnati", "cleveland"] and "spillover_markets" not in counts
+
+
+def test_a_spillover_market_stays_out_of_the_first_pass_even_when_the_quota_reader_is_broken(env, monkeypatch):
+    """engine.quant_pricing.pilot_refill_quota raising leaves refill_quotas' even split; the first pass still never hands a spillover market
+    a share (refill passes it only the tier 1-2 markets), and the spillover pass splits what is left among the spillover markets."""
+    fls = env.fls
+    from engine import quant_pricing as qp
+    raw = _tiered_raw()
+    monkeypatch.setattr(qp, "pilot_policy", lambda: raw)
+    monkeypatch.setattr(fls, "policy", lambda: fls.normalize_policy(raw))
+    monkeypatch.setattr(qp, "pilot_refill_quota", lambda room, keys, **kw: (_ for _ in ()).throw(RuntimeError("broken")))
+    monkeypatch.setattr(fls, "_underwriter_ready", lambda: True)
+    pulled: list = []
+    monkeypatch.setattr(fls, "pull_listings", lambda key, **kw: pulled.append((key, kw["limit"])) or [])
+    fls.refill(NOON, target_depth=150, max_new=40, live=False, dry=True)
+    assert pulled == [("cincinnati", 80), ("cleveland", 80), ("memphis", 160)]                 # ceil(40 / 2) each first, then all 40 left
+
+
+def test_a_market_with_no_room_in_a_pass_is_never_pulled(env, monkeypatch):
+    """A room of 2 gives the tier 2 market no first-pass share: when the tier 1 markets and their leftover backfill fill the room, it is never
+    asked at all (no Realtor.com request is spent on a market with nothing to fill)."""
+    fls = env.fls
+    from engine import quant_pricing as qp
+    raw = {"queue": {"tier1_share": 0.6, "target_depth": 150, "max_new_per_refill": 40},
+           "markets": {"cincinnati": {"tier": 1, "state": "OH", "county": "Hamilton", "fips": "39061", "zips": ["45205"]},
+                       "columbus": {"tier": 1, "state": "OH", "county": "Franklin", "fips": "39049", "zips": ["43205"]},
+                       "cleveland": {"tier": 2, "state": "OH", "county": "Cuyahoga", "fips": "39035", "zips": ["44102"]}}}
+    monkeypatch.setattr(qp, "pilot_policy", lambda: raw)
+    monkeypatch.setattr(fls, "policy", lambda: fls.normalize_policy(raw))
+    _mock_sources(env, monkeypatch, [])
+    monkeypatch.setattr(fls, "verify_email", lambda e: fls.SAFE)
+    cands = [_cand(street=f"{n} Example St", agent_email=f"agent{n}@example-realty.com", listing_id=f"L{n}") for n in (1, 2, 3)]
+    pulled: list = []
+    monkeypatch.setattr(fls, "pull_listings", lambda key, **kw: pulled.append(key) or ([dict(c) for c in cands] if key == "cincinnati" else []))
+    assert fls.refill_quotas(2, ["cincinnati", "columbus", "cleveland"]) == {"cincinnati": 1, "columbus": 1, "cleveland": 0}
+    counts = fls.refill(NOON, target_depth=150, max_new=2, live=False, dry=True)
+    assert counts["appended"] == 2 and pulled == ["cincinnati", "columbus"]                     # the backfill filled the room: no cleveland
+
+
+def test_the_screen_uses_a_markets_own_band_and_days_where_it_states_them(env):
+    fls = env.fls
+    pol = fls.normalize_policy(_tiered_raw())
+    mem, cin = pol["markets"]["memphis"], pol["markets"]["cincinnati"]
+    assert (mem["price_min"], mem["price_max"], mem["min_dom"]) == (50_000, 195_000, 60) and "price_min" not in cin and "min_dom" not in cin
+    assert fls.screen_numbers(pol, mem) == (50_000, 195_000, 60) and fls.screen_numbers(pol, cin) == (60_000, 230_000, 45)
+    assert fls.spillover(mem) and not fls.spillover(cin) and fls.market_tier(pol["markets"]["cleveland"]) == 2
+    tn = {"zip_": "38106", "state": "TN"}
+    assert fls.screen_listing(hrow(price=200_000, dom=90, **tn), pol) == "price"
+    assert fls.screen_listing(hrow(price=120_000, dom=50, **tn), pol) == "fresh"
+    assert fls.screen_listing(hrow(price=120_000, dom=50, price_reduced=True, **tn), pol) is None        # a cut still qualifies
+    assert fls.screen_listing(hrow(price=120_000, dom=60, **tn), pol) is None
+    assert fls.screen_listing(hrow(price=200_000, dom=50), pol) is None                                  # Cincinnati: the policy's screen
+    assert fls.screen_listing(hrow(price=200_000, dom=90, **tn), pol, market=cin) is None                # an explicit market wins
+    c = {"property_type": "single_family", "ask": 200_000, "dom": 90, "units": 1, "zip": "38106", "state": "TN", "description": "", "raw": {}}
+    assert fls.screen_candidate(c, pol, now=NOON) == "price" and fls.screen_candidate({**c, "ask": 120_000}, pol, now=NOON) is None
+    assert fls.screen_candidate({**c, "ask": 120_000, "dom": 50}, pol, now=NOON) == "fresh"
+    assert fls.screen_candidate({**c, "ask": 120_000, "dom": 50, "price_cut": True}, pol, now=NOON) is None
+    assert fls.screen_candidate({**c, "zip": "45205", "state": "OH"}, pol, now=NOON) is None                  # Cincinnati's own ZIP
+    bad = fls.normalize_policy({"markets": {"memphis": {"tier": 3, "state": "TN", "zips": ["38106"], "price": {"min": 300_000, "max": 100_000},
+                                                        "min_dom": 999}}})
+    assert not {"price_min", "price_max", "min_dom"} & set(bad["markets"]["memphis"])                 # not sane: the policy's screen
+    assert fls._verified_comp_arv({"arv": 180_000, "arv_source": fls.RENOVATED_METHOD})
+    assert not fls._verified_comp_arv({"arv": 180_000, "arv_source": "listing_estimate"}) and not fls._verified_comp_arv(None)
+
+
+def test_the_tier_constants_are_the_policy_modules_own(env):
+    """The module keeps its own copy of the tiers (it runs on fallbacks when engine.quant_pricing can't be read): the same numbers that
+    decide each market's quota (pilot_refill_quota) and each item's tier (pilot_market_for)."""
+    from engine import quant_pricing as qp
+    assert (env.fls.MARKET_TIERS, env.fls.SPILLOVER_TIER) == (qp.MARKET_TIERS, qp.SPILLOVER_TIER)
+
+
+def test_the_cycle_starts_with_the_directives_then_the_research_inbox_and_never_stops_the_refill(env, monkeypatch, capsys):
+    fls = env.fls
+    import engine
+    assert fls.cycle_start(EVENING) == {"blitz_directives": 0, "inbox_files": 0}
+    assert env.cycle == [("blitz", EVENING, {"budget_seconds": 600}), ("inbox", EVENING, {"budget_seconds": 900})]
+    env.directives.run_cycle = lambda now, **kw: {"deals": 3, "ok": True, "status": "done", "ratio": 1 / 3, "note": "wrote to agent@example.com",
+                                                   "zips": ["43206"], "progress": {"found": 2}, "Bad Key": 1, "where": "123 Example St"}
+    got = fls.cycle_start(EVENING)
+    assert {k: v for k, v in got.items() if k.startswith("blitz_")} == {"blitz_deals": 3, "blitz_ok": 1, "blitz_status": "done", "blitz_ratio": 0.33}
+    env.directives.run_cycle = lambda now, **kw: (_ for _ in ()).throw(RuntimeError("lock held by agent@example.com"))
+    monkeypatch.setitem(sys.modules, "engine.research_inbox", None)                              # not installed: ImportError
+    monkeypatch.delattr(engine, "research_inbox", raising=False)
+    assert fls.cycle_start(EVENING) == {"blitz_error": "RuntimeError", "inbox_error": "ModuleNotFoundError"}
+    del env.directives.run_cycle
+    assert fls.cycle_start(EVENING)["blitz_error"] == "AttributeError"
+    env.directives.run_cycle = lambda now, **kw: sys.exit(2)
+    assert fls.cycle_start(EVENING)["blitz_error"] == "SystemExit"
+    monkeypatch.setattr(fls, "apply_pacing", lambda now: {})
+    monkeypatch.setattr(fls, "refill_target", lambda now: dict(ORCH_TARGET))
+    monkeypatch.setattr(fls, "refill", lambda now, **kw: {"appended": 5})
+    fls.run_queue_refill_hook(EVENING)
+    [line] = capsys.readouterr().out.strip().splitlines()
+    assert "blitz_error=SystemExit" in line and "inbox_error=ModuleNotFoundError" in line and "appended=5" in line and "@" not in line
+
+
+def test_the_cycle_starts_line_surfaces_the_other_modules_error_codes_and_never_a_contact(env):
+    """The other modules count their own failures in two shapes, both read for the line: research_inbox's "<name>:<Code>": n keys (it never
+    raises, so an inbox crash is only such a key) as inbox_<name>=<Code>, and priority_directives' "errors": {code: n} as blitz_errors=<total>.
+    Error keys go first, so the 24-key limit never drops one; a domain, an address, a 10-digit number or a bad code never reaches the line."""
+    fls = env.fls
+    env.inbox.process_inbox = lambda now, **kw: {
+        "at": "2026-12-04T05:00:00-05:00", "dry_run": False, "live": True, "files_seen": 2, "processed": 1, "error:ValueError": 0,
+        "error:RuntimeError": 1,
+        "ledger_save_error:OSError": 1, "error:not a code": 1, "error:OSError": 1, "dropped:agent@example.com": 1, "skipped:Smith": 1,
+        "skipped_codes": {"x": 1},
+        "phone": 5551230100, "domain": "example-realty.com", "note": "see 123 Oak St", "ratio": float("nan")}
+    env.directives.run_cycle = lambda now, **kw: {**{f"k{i}": 0 for i in range(30)},
+                                                  "errors": {"directive_write:OSError": 1, "enrich_buyers:Timeout": 2}, "worked": [{"zip": "43206"}]}
+    got = fls.cycle_start(EVENING)
+    inbox = {k: v for k, v in got.items() if k.startswith("inbox_")}
+    assert inbox == {"inbox_error": "RuntimeError", "inbox_ledger_save_error": "OSError", "inbox_dry_run": 0, "inbox_live": 1,
+                     "inbox_files_seen": 2, "inbox_processed": 1}
+    blitz = {k: v for k, v in got.items() if k.startswith("blitz_")}
+    assert len(blitz) == 24 and blitz["blitz_errors"] == 3 and "blitz_worked" not in blitz      # the limit kept the error total
+    assert list(blitz)[0] == "blitz_errors"
+    for errors in ({}, {"x": "OSError"}, {"x": True}, {"x": 1.5}, {"x": -1}):
+        env.directives.run_cycle = lambda now, errs=errors, **kw: {"rounds": 1, "errors": errs}
+        assert {k: v for k, v in fls.cycle_start(EVENING).items() if k.startswith("blitz_")} == {"blitz_rounds": 1}, errors
+    line = fls._flat(got, None)
+    assert "@" not in line and "example-realty" not in line and "555" not in line and "Oak" not in line and "Smith" not in line
+
+
+def test_the_hook_runs_the_directives_then_the_inbox_then_pacing_refill_ranker_digest_and_enrichment(env, monkeypatch, capsys):
+    fls = env.fls
+    from engine import close_probability as cp
+    order: list[str] = []
+    env.directives.run_cycle = lambda now, **kw: order.append("directives") or {"rounds": 1}
+    env.inbox.process_inbox = lambda now, **kw: order.append("inbox") or {"files": 2, "deals_added": 1}
+    monkeypatch.setattr(fls, "apply_pacing", lambda now: order.append("pacing") or {})
+    monkeypatch.setattr(fls, "refill_target", lambda now: order.append("target") or dict(ORCH_TARGET))
+    monkeypatch.setattr(fls, "refill", lambda now, **kw: order.append("refill") or {"appended": 4})
+    monkeypatch.setattr(cp, "rerank_queue", lambda now, **kw: order.append("rerank") or {"changed": 1})
+    monkeypatch.setattr(fls, "_daily_sms_digest", lambda now: order.append("digest") or {})
+    monkeypatch.setattr(fls, "weekly_buyer_enrichment", lambda now: order.append("enrichment") or {})
+    fls.run_queue_refill_hook(EVENING)
+    [line] = capsys.readouterr().out.strip().splitlines()
+    assert order == ["directives", "inbox", "pacing", "target", "refill", "rerank", "digest", "enrichment"]
+    parts = line.split()
+    for part in ("blitz_rounds=1", "inbox_files=2", "inbox_deals_added=1", "target=320", "target_source=orchestrator", "next_day_cap=160",
+                 "overnight=1", "appended=4", "reranked=1"):
+        assert part in parts, part
+    monkeypatch.setattr(fls, "refill_target", lambda now: {"target": 150, "floor": 150, "next_day_cap": None, "multiple": 2.0, "source": "floor"})
+    fls.run_queue_refill_hook(NOON + timedelta(days=4))                                         # Sunday noon: off-hours, by day
+    parts = capsys.readouterr().out.split()
+    assert {"target=150", "target_source=floor", "next_day_cap=-", "overnight=0"} <= set(parts)
+
+
+def test_orchestrator_active_reads_its_status_files_age(env, monkeypatch):
+    fls = env.fls
+    assert not fls.orchestrator_active(EVENING)                                                 # no status file
+    for minutes, want in ((0, True), (10, True), (29, True), (31, False), (-3, True), (-10, False)):
+        _orchestrator_ran(env, EVENING - timedelta(minutes=minutes))
+        assert fls.orchestrator_active(EVENING) is want, minutes
+    (env.tmp / "orchestrator_status.json").write_text("{broken")
+    assert not fls.orchestrator_active(EVENING)
+    (env.tmp / "orchestrator_status.json").write_text(json.dumps({"updated_at": "yesterday"}))
+    assert not fls.orchestrator_active(EVENING)
+    monkeypatch.delenv("ORCHESTRATOR_STATUS_PATH")
+    assert fls.orchestrator_status_path() == _co().STATUS_PATH                                 # the file the orchestrator writes
+
+
+def test_while_the_orchestrator_runs_the_hooks_defer_their_refill_and_run_everything_else(env, monkeypatch, capsys):
+    """scripts/capacity_orchestrator.py refills by capacity itself (its status file is under 30 minutes old): the hook and the watch child
+    count refill_deferred=orchestrator and never refill or read Gmail for it, but still run the directives cycle, the research inbox,
+    pacing, the ranker, the SMS digest and the weekly enrichment. Once its status goes stale (the timer stopped) they refill again."""
+    fls = env.fls
+    from engine import close_probability as cp
+    order: list[str] = []
+    monkeypatch.setattr(fls, "apply_pacing", lambda now: order.append("pacing") or {})
+    monkeypatch.setattr(fls, "refill_target", lambda now: dict(ORCH_TARGET))
+    monkeypatch.setattr(fls, "refill", lambda *a, **k: (_ for _ in ()).throw(AssertionError("the orchestrator refills")))
+    monkeypatch.setattr(fls, "_context", lambda live: (_ for _ in ()).throw(AssertionError("no Gmail read for a deferred refill")))
+    monkeypatch.setattr(cp, "rerank_queue", lambda now, **kw: order.append("rerank") or {"changed": 0})
+    monkeypatch.setattr(fls, "_daily_sms_digest", lambda now: order.append("digest") or {})
+    monkeypatch.setattr(fls, "weekly_buyer_enrichment", lambda now: order.append("enrichment") or {})
+    _orchestrator_ran(env, EVENING - timedelta(minutes=5))
+    fls.run_queue_refill_hook(EVENING)
+    [line] = capsys.readouterr().out.strip().splitlines()
+    assert "refill_deferred=orchestrator" in line.split() and {"target=320", "next_day_cap=160", "overnight=1"} <= set(line.split())
+    assert order == ["pacing", "rerank", "digest", "enrichment"] and [c[0] for c in env.cycle] == ["blitz", "inbox"]
+    order.clear()
+    _orchestrator_ran(env, BUSINESS - timedelta(minutes=2))
+    res = fls.queue_watch(BUSINESS)
+    assert res["refill_deferred"] == "orchestrator" and "eligible" not in res and order == ["rerank"] and len(env.cycle) == 4
+    _orchestrator_ran(env, EVENING - timedelta(minutes=45))                                     # stale: the timer stopped
+    monkeypatch.setattr(fls, "refill", lambda now, **kw: {"appended": 2})
+    fls.run_queue_refill_hook(EVENING)
+    line = capsys.readouterr().out
+    assert "appended=2" in line and "refill_deferred" not in line
+
+
+def test_the_orchestrators_entry_points_keep_their_names_parameters_and_shapes(env, monkeypatch):
+    """scripts/capacity_orchestrator.py calls _refill_lock(), _context(True), refill(now, target_depth=, max_new=, live=True,
+    budget_seconds=, ctx=), rerank(now) and eligible_depth(ctx, now, target) directly: their names, parameters and return shapes are pinned,
+    and its own refill_once / eligible_now run against this module."""
+    import inspect
+    fls, co = env.fls, _co()
+    empty = inspect.Parameter.empty
+
+    def sig(fn):
+        return [(p.name, p.kind.name, p.default) for p in inspect.signature(fn).parameters.values()]
+    assert sig(fls.refill) == [("now", "POSITIONAL_OR_KEYWORD", empty), ("target_depth", "KEYWORD_ONLY", 40), ("max_new", "KEYWORD_ONLY", 15),
+                               ("live", "KEYWORD_ONLY", False), ("dry", "KEYWORD_ONLY", False), ("budget_seconds", "KEYWORD_ONLY", None),
+                               ("ctx", "KEYWORD_ONLY", None)]
+    assert sig(fls._refill_lock) == [] and sig(fls._context) == [("live", "POSITIONAL_OR_KEYWORD", empty)]
+    assert sig(fls.rerank) == [("now", "POSITIONAL_OR_KEYWORD", empty)]
+    assert sig(fls.eligible_depth) == [(n, "POSITIONAL_OR_KEYWORD", empty) for n in ("ctx", "now", "target")]
+    assert sig(fls.refill_target) == sig(fls.is_overnight) == [("now", "POSITIONAL_OR_KEYWORD", empty)]
+    assert set(fls.refill_target(NOON)) == {"target", "floor", "next_day_cap", "multiple", "source"}
+    with fls._refill_lock() as mine:
+        assert mine is True
+    monkeypatch.setattr(fls, "_context", lambda live: SimpleNamespace(st={}, live=live))
+    got: dict = {}
+    monkeypatch.setattr(fls, "refill", lambda now, **kw: got.update(kw) or {"appended": 3, "eligible_after": 9})
+    monkeypatch.setattr(fls, "rerank", lambda now: {"reranked": 2})
+    assert co.refill_once(NIGHT, 300, 100, 35 * 60) == {"appended": 3, "eligible_after": 9, "reranked": 2}
+    assert {k: got[k] for k in ("target_depth", "max_new", "live", "budget_seconds")} == {"target_depth": 300, "max_new": 100, "live": True,
+                                                                                         "budget_seconds": 35 * 60} and got["ctx"].live is True
+    monkeypatch.setattr(fls, "eligible_depth", lambda ctx, now, target: 7)
+    assert co.eligible_now(NIGHT, 300) == 7
+    with fls._refill_lock():
+        assert co.refill_once(NIGHT, 300, 100, 60) == {"skipped": "another refill is running"}
+
+
+# =============================================================================================================================
+# 2026-12-04 review fixes: the pages a sold pull needs, the policy's depth knobs over the orchestrator's number, the orchestrator's cooldowns
+# and long ticks, a remembered rate limit, the day's listing-provider budget, the for-sale cache, and the blitz / inbox share of the budgets
+# =============================================================================================================================
+def test_a_sold_pull_starts_only_when_all_its_pages_fit_under_the_ceiling(env, monkeypatch):
+    """A full sold pull asks sold_pages_per_pull() pages (600 rows at 200 a page: 3). With 2 calls left under the refill's ceiling it is
+    never started (skipped "ceiling", nothing asked, no pull counted), so no house is valued off a pull the ceiling would cut short at
+    page 3; with room for all its pages it goes, and a 2-page pull fits under the same 2 calls."""
+    fls = env.fls
+    asked: list = []
+    monkeypatch.setattr(fls, "_fetch_sold", lambda z, days, limit: asked.append(z) or [])
+    assert fls.sold_pages_per_pull() == 3
+    with fls.provider_call_ceiling(2) as calls:
+        sold = fls.SoldComps(NOON, dry=True)
+        assert sold.rows("45205") == [] and asked == []
+        assert (sold.skipped, sold.pulls, sold.neighbor_pulls, calls["used"], calls["hit"]) == ({"ceiling": 1}, 0, 0, 0, True)
+    with fls.provider_call_ceiling(3):
+        sold = fls.SoldComps(NOON, dry=True)
+        sold.rows("45205")
+        assert asked == ["45205"] and (sold.pulls, sold.skipped) == (1, {})
+    monkeypatch.setattr(fls, "SOLD_PULL_LIMIT", 2 * fls.SOLD_PAGE)
+    asked.clear()
+    with fls.provider_call_ceiling(2):
+        sold = fls.SoldComps(NOON, dry=True)
+        sold.rows("45211")
+        assert asked == ["45211"] and sold.pulls == 1
+
+
+def test_the_policys_floor_and_max_hold_the_orchestrators_number_too(env, monkeypatch):
+    """refill_target follows scripts/capacity_orchestrator.py's night_target only inside the policy's own knobs: queue.target_depth_max
+    caps it (an operator who lowers the max to save verifier and contact credit is obeyed by every hook and watch refill) and
+    queue.target_depth floors it; inside them the number is the orchestrator's own."""
+    fls, na, co = env.fls, env.na, _co()
+    accounts = [na.Account("primary", "o@example.com", "pw", True), na.Account("pool5", "seat@seats.example.test", "pw")]
+    monkeypatch.setattr(na, "load_accounts", lambda: accounts)
+    monkeypatch.setattr(na, "account_cap", lambda a, st, now: 200 if a.primary else 110)        # next send day: 310
+    monkeypatch.setattr(na, "pause_active", lambda st, now, acct="primary": None)
+    night = max(co.NIGHT_FLOOR, co.NIGHT_MULTIPLE * 310)
+    assert co.night_target(na.load_state(), NIGHT) == night > 200
+    raw = {"queue": {"target_depth": 150, "max_new_per_refill": 40, "target_depth_max": 200}}
+    monkeypatch.setattr(fls, "policy", lambda: fls.normalize_policy(raw))
+    assert fls.refill_target(NIGHT) == {"target": 200, "floor": 200, "next_day_cap": 310, "multiple": float(co.NIGHT_MULTIPLE),
+                                        "source": "orchestrator"}
+    assert fls.refill_target(NOON)["target"] == 200                                             # by day too: never above the max
+    raw["queue"].update(target_depth_max=1000, target_depth=night + 80)
+    assert fls.refill_target(NIGHT) == {"target": night + 80, "floor": night + 80, "next_day_cap": 310,
+                                        "multiple": float(co.NIGHT_MULTIPLE), "source": "orchestrator"}
+    raw["queue"].update(target_depth=150)
+    assert fls.refill_target(NIGHT) == {"target": night, "floor": max(150, co.NIGHT_FLOOR), "next_day_cap": 310,
+                                        "multiple": float(co.NIGHT_MULTIPLE), "source": "orchestrator"}
+    assert co.night_target(na.load_state(), NIGHT) == night                                     # the orchestrator's own rule is untouched

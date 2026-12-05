@@ -62,6 +62,12 @@ keys and outcome codes, no contact data) remembers what was appended, quarantine
 of the queues, the registry, the SMS queue, the quarantine, the stop list or the ledger and spends nothing (the free listing lookups still
 run; the verifier and the contact waterfall read their caches only). Output is counts and reason codes only.
 
+The external research inbox (engine/research_inbox.py, 2026-12-04): files the operator drops in data/external_research_inbox/ are normalized
+into this importer's canonical .md pack (the dec2 columns) and imported through run_import with Options(intake="external_inbox"), every rule
+above unchanged. The intake code rides on the deal / partner items ("intake"; "source" stays "research_pack", which the ranker reads), on
+the SMS-queue and quarantine rows, on the registry rows ("source") and on this importer's ledger rows. The inbox holds run_lock for its whole
+cycle; run_lock is re-entrant within the thread that holds it, so each run_import inside that cycle runs under the same lock.
+
     .venv/bin/python scripts/import_research_pack.py [--pack PATH ...] [--dry-run] [--offline | --live-check] [--no-enrich]
         [--max-lookups N] [--enrich-contacts N] [--add-buyer JSON ...] [--buyers-file PATH] [--suppress-phone PHONE ...]
         [--suppress-email ADDRESS ...] [--reason CODE] [--warm STREET ...] [--json]
@@ -80,6 +86,7 @@ import os
 import re
 import sqlite3
 import sys
+import threading
 import time
 from collections import Counter
 from dataclasses import dataclass, field
@@ -1055,12 +1062,13 @@ class Ledger:
     """What earlier runs did with each row: hashed keys and outcome codes only. "appended", "quarantined", "excluded" and "sms_queued" are
     final; a "needs_verification" or "blocked" row is tried again on the next run. A row the contact waterfall tried also carries
     "enrich_tried" (the date) and "enrich_found" ("safe" when it found an address the deal path could not take yet, else "none"); a later
-    mark keeps both."""
+    mark keeps both. A run with an intake code (Options.intake: "external_inbox") writes it on every row it marks ("intake")."""
     FINAL = ("appended", "quarantined", "sms_queued", "excluded")
     ENRICH_FIELDS = ("enrich_tried", "enrich_found")
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, intake: str = "") -> None:
         self.path = path
+        self.intake = intake
         self.changed = False
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
@@ -1077,7 +1085,7 @@ class Ledger:
     def mark(self, key: str, outcome: str, code: str, now: datetime) -> None:
         old = self.rows.get(key) if isinstance(self.rows.get(key), dict) else {}
         rec = {"outcome": outcome, "code": code, "at": now.astimezone(ET).strftime("%Y-%m-%d"),
-               **{k: old[k] for k in self.ENRICH_FIELDS if old.get(k)}}
+               **{k: old[k] for k in self.ENRICH_FIELDS if old.get(k)}, **({"intake": self.intake} if self.intake else {})}
         if self.rows.get(key) != rec:
             self.rows[key] = rec
             self.changed = True
@@ -1091,6 +1099,8 @@ class Ledger:
         ("enrich"), so a row the waterfall tried but nothing else finished still waits ENRICH_RETRY_DAYS."""
         rec = dict(self.enrich_record(key)) or {"outcome": "enrich", "code": "contact_waterfall", "at": now.astimezone(ET).strftime("%Y-%m-%d")}
         rec.update(enrich_tried=now.astimezone(ET).strftime("%Y-%m-%d"), enrich_found="safe" if found else "none")
+        if self.intake:
+            rec["intake"] = self.intake
         if self.rows.get(key) != rec:
             self.rows[key] = rec
             self.changed = True
@@ -1117,6 +1127,10 @@ class Options:
     suppress_emails: list[str] = field(default_factory=list)
     reason: str = ""
     verify: Callable[[str], dict[str, Any]] | None = None
+    # Where the pack came from when it isn't one of data/'s research packs ("external_inbox": engine/research_inbox.py's canonical pack of
+    # a file the operator dropped in data/external_research_inbox/). A short code (REASON_CODE) written on every deal / partner item
+    # ("intake"), SMS-queue and quarantine row, registry row ("source") and ledger row this run writes. "" = a research pack, as before.
+    intake: str = ""
 
 
 @dataclass
@@ -1271,6 +1285,8 @@ class Importer:
         return set(emails), set(phones)
 
     def run(self) -> dict[str, Any]:
+        if self.opts.intake and not REASON_CODE.fullmatch(self.opts.intake):
+            raise InputError("the intake must be a short code (lowercase letters, digits, _ : . -)")
         extra_emails, extra_phones = self.stop_list()            # first: a stop request stands even if a pack then fails to load
         cache_only = self.opts.offline or self.opts.dry           # a dry run spends nothing: the verifier's cache only
         verify = remembered(self.opts.verify or (cache_verifier() if cache_only else online_verifier()), self.verified)
@@ -1292,7 +1308,7 @@ class Importer:
         warm = esp.read_json(na.DROPS / esp.WARM_FILE, {}) or {}  # export_sms_pack's {"streets": [...]}; a bare list is read the same way
         extra = list(self.opts.warm) + list((warm.get("streets") if isinstance(warm, dict) else warm if isinstance(warm, list) else None) or [])
         self.warm_keys = {esp.street_key(s) for s in extra} - {""}
-        self.ledger = Ledger(ledger_path())
+        self.ledger = Ledger(ledger_path(), intake=self.opts.intake)
         self.registry(sections)
         work = sections["safe_listings"] or sections["safe_buyers"] or sections["sms_only_listings"] or sections["sms_only_buyers"]
         self.fls = engine_module("free_lead_sourcing")
@@ -1389,12 +1405,18 @@ class Importer:
         {"blocked": self.fun.blocked, "already_contacted": self.fun.already_contacted,
          "needs_verification": self.fun.needs_verification}.get(bucket, self.fun.blocked)[code] += 1
 
+    def tagged(self, row: dict[str, Any]) -> dict[str, Any]:
+        """`row` (an item, an SMS-queue or quarantine row) with this run's intake code on it, when the run has one."""
+        if self.opts.intake:
+            row["intake"] = self.opts.intake
+        return row
+
     # -- the registry ---------------------------------------------------------------------------------------------------------------------
     def registry(self, sections: dict[str, list[dict[str, Any]]]) -> None:
         now_iso = na.utc_iso(self.now)
         incoming: list[tuple[dict[str, Any], str]] = []
         dead: set[str] = set()                                  # the bounced addresses this run kept out of the registry (a count only)
-        source = "+".join(self.fun.packs) or SOURCE
+        source = self.opts.intake or "+".join(self.fun.packs) or SOURCE     # an inbox pack's temp file name says nothing: its intake code
         for sec in BUYER_SECTIONS:
             for row in sections[sec]:
                 if is_signed_only(row):
@@ -1598,6 +1620,7 @@ class Importer:
         item, problem = clean_item(item, to=lead.to, kind="deal")
         if problem:
             return Stop("blocked", problem, mark=False)
+        self.tagged(item)
         aud = dict(item.get("audit") or {}) if isinstance(item.get("audit"), dict) else {}
         for k, v in evidence(audit).items():
             if not aud.get(k):
@@ -2279,6 +2302,7 @@ class Importer:
             if problem:
                 self.fun.blocked[problem] += 1
                 continue
+            self.tagged(item)
             item["email_verdict"] = ev.SAFE
             built.append((key, item))
         eligible: list[tuple[str, dict[str, Any]]] = []
@@ -2344,9 +2368,9 @@ class Importer:
             self.fun.quarantined += 1
         else:
             self.fun.waterfall[f"quarantined_found:{code}"] += 1
-        self.quarantine.append({"to": lead.to, "street": lead.street, "city": lead.city, "state": lead.state, "zip": lead.zip,
-                                "reason": f"{code}: {detail}"[:200], "scope": quarantine_scope(code), "source": SOURCE, "id": item_id or None,
-                                "agent_name": lead.agent_name})
+        self.quarantine.append(self.tagged({"to": lead.to, "street": lead.street, "city": lead.city, "state": lead.state, "zip": lead.zip,
+                                            "reason": f"{code}: {detail}"[:200], "scope": quarantine_scope(code), "source": SOURCE,
+                                            "id": item_id or None, "agent_name": lead.agent_name}))
         self.pending_marks.append((key or lead.key, "quarantined", code))
 
     def flush_quarantine(self) -> None:
@@ -2418,10 +2442,10 @@ class Importer:
                 continue
             score, why = esp.priority(row)
             seen_phones.add(digits)
-            out.append(("listings", key, {"kind": "listing", "phone": display, "email": next(iter(vdp.emails_in(row.get("Agent_Verified_Email", ""))), ""),
-                                          "street": street, "city": city, "state": state, "zip": zip_code, "agent_name": agent, "market": market,
-                                          "url": str(row.get("Source_URL") or "").strip(), "text": text, "reason": "catch_all", "source": SOURCE,
-                                          "priority": score, "why": why}))
+            out.append(("listings", key, self.tagged({
+                "kind": "listing", "phone": display, "email": next(iter(vdp.emails_in(row.get("Agent_Verified_Email", ""))), ""),
+                "street": street, "city": city, "state": state, "zip": zip_code, "agent_name": agent, "market": market,
+                "url": str(row.get("Source_URL") or "").strip(), "text": text, "reason": "catch_all", "source": SOURCE, "priority": score, "why": why})))
         for row in sections["sms_only_buyers"]:
             if is_signed_only(row):
                 self.fun.signed_only.add(row_identity("buyers", row))
@@ -2462,10 +2486,11 @@ class Importer:
                 self.fun.blocked["state_gate" if text.strip() else "sms_text_error"] += 1
                 continue
             seen_phones.add(digits)
-            out.append(("buyers", key, {"kind": "buyer", "phone": display, "email": next(iter(vdp.emails_in(row.get("Verified_Email", ""))), ""),
-                                        "street": "", "name": " ".join(str(row.get("Contact_or_Company") or "").split()), "market": city,
-                                        "state": state, "role": str(row.get("Role") or "").strip(), "box": str(row.get("Target_ZIPs_or_Box") or "").strip(),
-                                        "text": text, "reason": "catch_all", "source": SOURCE}))
+            out.append(("buyers", key, self.tagged({
+                "kind": "buyer", "phone": display, "email": next(iter(vdp.emails_in(row.get("Verified_Email", ""))), ""),
+                "street": "", "name": " ".join(str(row.get("Contact_or_Company") or "").split()), "market": city,
+                "state": state, "role": str(row.get("Role") or "").strip(), "box": str(row.get("Target_ZIPs_or_Box") or "").strip(),
+                "text": text, "reason": "catch_all", "source": SOURCE})))
         for kind in ("listings", "buyers"):
             batch = [(key, row) for k, key, row in out if k == kind]
             if not batch:
@@ -2490,11 +2515,30 @@ class Importer:
                 self.mark(key, "sms_queued", "sms")
 
 
+_RUN_LOCK: dict[str, Any] = {"owner": None, "depth": 0}    # the thread of this process that holds the run lock, and how deep it re-entered
+_RUN_LOCK_GUARD = threading.Lock()
+
+
 @contextlib.contextmanager
 def run_lock(*, dry: bool) -> Iterator[None]:
-    """One import at a time (a dry run takes no lock: it writes nothing)."""
+    """One import at a time (a dry run takes no lock: it writes nothing). Non-blocking: TimeoutError while another run holds it.
+
+    Re-entrant within the thread that holds it: engine/research_inbox.py holds it for a whole inbox cycle (two cycles never interleave) and
+    calls run_import once per file inside it. Any other thread or process still meets the flock (a separate open file) and gets TimeoutError."""
     if dry:
         yield
+        return
+    me = threading.get_ident()
+    with _RUN_LOCK_GUARD:
+        nested = _RUN_LOCK["owner"] == me
+        if nested:
+            _RUN_LOCK["depth"] += 1
+    if nested:
+        try:
+            yield
+        finally:
+            with _RUN_LOCK_GUARD:
+                _RUN_LOCK["depth"] -= 1
         return
     folder = state_dir()
     folder.mkdir(parents=True, exist_ok=True)
@@ -2504,9 +2548,13 @@ def run_lock(*, dry: bool) -> Iterator[None]:
             fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
             raise TimeoutError("another research-pack import is running") from exc
+        with _RUN_LOCK_GUARD:
+            _RUN_LOCK.update(owner=me, depth=1)
         try:
             yield
         finally:
+            with _RUN_LOCK_GUARD:
+                _RUN_LOCK.update(owner=None, depth=0)
             with contextlib.suppress(Exception):
                 fcntl.flock(fh, fcntl.LOCK_UN)
     finally:

@@ -1181,3 +1181,64 @@ def test_texts_the_queue_refuses_because_the_agent_is_being_e_mailed_are_counted
     row = listing("777 Example Ave", "someone@example-homes.com", verdict=CATCH, phone="(513) 555-0177", agent="Pat")
     s = run(irp, write_pack(tmp_path, only({"sms_only_listings": [row]})), enrich_contacts=0)
     assert s["already_contacted"]["sms_agent_being_emailed"] == 1 and s["sms_only"]["listings"] == 0
+
+
+# -- the external research inbox's hooks (engine/research_inbox.py) ------------------------------------------------------------------------
+def test_the_run_lock_is_reentrant_in_the_thread_that_holds_it_and_busy_for_everyone_else(irp):
+    import fcntl
+    import threading
+    other_thread: list[str] = []
+
+    def try_from_another_thread():
+        try:
+            with irp.run_lock(dry=False):
+                other_thread.append("got it")
+        except TimeoutError:
+            other_thread.append("busy")
+
+    def probe() -> str:
+        fh = open(irp.state_dir() / irp.LOCK_NAME, "a+")
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fh, fcntl.LOCK_UN)
+            return "free"
+        except OSError:
+            return "held"
+        finally:
+            fh.close()
+
+    with irp.run_lock(dry=False):
+        with irp.run_lock(dry=False):                                           # the inbox cycle's import, inside the cycle's lock
+            assert probe() == "held"
+        assert probe() == "held"                                                # leaving the inner block never releases the outer one
+        t = threading.Thread(target=try_from_another_thread)
+        t.start()
+        t.join()
+    assert other_thread == ["busy"] and probe() == "free"
+    with irp.run_lock(dry=False):                                               # and it can be taken again afterwards
+        assert probe() == "held"
+
+
+def test_an_intake_code_rides_on_items_texts_quarantine_registry_and_ledger(irp, na, tmp_path, monkeypatch):
+    refusals = {"second@example-realty.com": ("permanent", "pre-send gate [reo]: the listing reads bank-owned")}
+    fake = install(monkeypatch, make_fls(na, audits={"123 Example St": evidence_for(), "456 Sample Ave": evidence_for()}, refusals=refusals))
+    s = run(irp, write_pack(tmp_path), intake="external_inbox")
+    assert s["appended"]["deals"] == 1 and s["appended"]["partners"] == 1
+    assert all(i["intake"] == "external_inbox" and i["source"] == "research_pack" for i in queue_items(na))
+    assert all(p["intake"] == "external_inbox" for p in queue_items(na, na.PARTNER_QUEUE_PATH))
+    assert {r["intake"] for b in fake.calls["sms"] for r in b} == {"external_inbox"}
+    assert [r["intake"] for b in fake.calls["quarantine"] for r in b] == ["external_inbox"]
+    assert {r["source"] for r in json.loads(irp.registry_path().read_text())["buyers"]} == {"external_inbox"}
+    assert {r.get("intake") for r in ledger_rows(irp).values()} == {"external_inbox"}
+
+
+def test_without_an_intake_code_nothing_changes_and_a_bad_code_writes_nothing(irp, na, tmp_path, monkeypatch):
+    fake = install(monkeypatch, make_fls(na, audits={"123 Example St": evidence_for()}))
+    pack = write_pack(tmp_path)
+    with pytest.raises(irp.InputError):
+        run(irp, pack, intake="External Inbox!")
+    assert not queue_items(na) and not irp.ledger_path().exists() and not irp.registry_path().exists()
+    run(irp, pack)
+    every = json.dumps([queue_items(na), queue_items(na, na.PARTNER_QUEUE_PATH), fake.calls["sms"], ledger_rows(irp)])
+    assert '"intake"' not in every
+    assert {r["source"] for r in json.loads(irp.registry_path().read_text())["buyers"]} == {"pack.json"}

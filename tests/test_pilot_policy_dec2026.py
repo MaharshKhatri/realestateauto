@@ -1,6 +1,7 @@
-"""The Dec 2026 funded sprint policy (config/pilot_policy.yaml): the loader, the market tiers, the ranker section, the refill
-split and the 2026 deed costs / double close in engine/quant_pricing.py, and the earnest money, the seller screen and the
-dual-exit price in engine/offer_math.py.
+"""The Dec 2026 funded sprint policy (config/pilot_policy.yaml): the loader, the market tiers (the tier 3 spillover markets
+included), the capacity-driven queue knobs, the ranker section, the refill split and the 2026 deed costs / double close in
+engine/quant_pricing.py (Tennessee's buyer-paid recordation tax and Alabama's deed tax among them), and the earnest money, the
+seller screen and the dual-exit price in engine/offer_math.py.
 
 Every house number here is an invented test number; the only real figures are the statutory deed costs the policy file
 itself carries (checked on its cited sources). No test touches the network, the database or the real state/ folder."""
@@ -29,12 +30,20 @@ NAME = "dec_2026_funded_sprint"
 FMR = {"0": 900, "1": 1000, "2": 1200, "3": 1500, "4": 1800}
 BASE = dict(arv=150000, rehab=30000, ask=100000, state="OH", county="Hamilton", units=1, beds=3, fmr_rents=FMR,
             annual_taxes=2400)
-# market -> (tier, state, county, FIPS, the sniper-target label each market's ZIPs come from)
+# market -> (tier, state, county, FIPS, the sniper-target label each market's ZIPs come from; tier 3: the city's own name)
 MARKETS = {"cincinnati": (1, "OH", "Hamilton", "39061", "Cincinnati"), "columbus": (1, "OH", "Franklin", "39049", "Columbus"),
            "indianapolis": (1, "IN", "Marion", "18097", "Indianapolis"), "cleveland": (2, "OH", "Cuyahoga", "39035", "Cleveland"),
            "akron": (2, "OH", "Summit", "39153", "Akron"), "dayton": (2, "OH", "Montgomery", "39113", "Dayton"),
-           "milwaukee": (2, "WI", "Milwaukee", "55079", "Milwaukee"), "detroit": (2, "MI", "Wayne", "26163", "Detroit")}
-ZIP_PREFIXES = {"OH": (430, 459), "IN": (460, 479), "MI": (480, 499), "WI": (530, 549)}      # USPS 3-digit prefixes
+           "milwaukee": (2, "WI", "Milwaukee", "55079", "Milwaukee"), "detroit": (2, "MI", "Wayne", "26163", "Detroit"),
+           "memphis": (3, "TN", "Shelby", "47157", "Memphis"), "birmingham": (3, "AL", "Jefferson", "01073", "Birmingham")}
+ZIP_PREFIXES = {"OH": (430, 459), "IN": (460, 479), "MI": (480, 499), "WI": (530, 549), "TN": (370, 385),
+                "AL": (350, 369)}                                                                   # USPS 3-digit prefixes
+# The tier 3 ZIPs the file's Census screen keeps (its YAML comment states the method: city land share, ACS 2020-2024 median owner
+# value 60,000-160,000, renter share 35%+, 1,000+ housing units). Pinned so an edit to them is a deliberate one.
+TIER3_ZIPS = {"memphis": ["38105", "38106", "38107", "38108", "38109", "38114", "38115", "38116", "38118", "38122", "38128", "38141"],
+              "birmingham": ["35204", "35206", "35207", "35208", "35211", "35218", "35221", "35234"]}
+QUEUE = {"target_depth": 150, "capacity_multiple": 2, "target_depth_max": 1000, "max_new_per_refill": 40,
+         "overnight_max_new_per_refill": 100, "overnight_pull_multiple": 2, "tier1_share": 0.6, "contact_lookups_per_refill": 12}
 
 
 def _module_scope(nodes: list[ast.stmt]):
@@ -131,21 +140,23 @@ def test_the_policy_loads_whole_and_is_named_by_the_state_profiles_line():
     assert pol["funding"] == {"closed_title_fee_pct": 0.0, "fallback_fee_pct": 0.015,
                               "source": "operator-confirmed 2026-12-02, not independently verified"}
     assert pol["budgets"] == {"apify_usd_month": 4.50, "hunter_searches_month": 45, "serper_queries_month": 300,
-                              "rentcast_calls_month": 45, "rentcast_arv_month": 0, "rentcast_listings_month": 8,
+                              "rentcast_calls_month": 45, "rentcast_arv_month": 0, "rentcast_listings_month": 0,
                               "rentcast_hot_reply_reserve": 20, "tavily_searches_month": 300,
                               "jina_requests_month": 150, "firecrawl_pages_month": 300, "millionverifier_checks_month": 200}
-    assert pol["queue"] == {"target_depth": 150, "max_new_per_refill": 40, "tier1_share": 0.6, "contact_lookups_per_refill": 12}
+    assert pol["queue"] == QUEUE
     assert pol["listing"] == {"price": {"min": 50000, "max": 230000}, "min_dom": 45, "price_reduced_qualifies": True,
                               "units": {"min": 1, "max": 4}, "non_institutional": True}
     assert {k: m["tier"] for k, m in pol["markets"].items()} == {k: v[0] for k, v in MARKETS.items()}
     assert pol["ranker"]["price_band"] == {"min": 50000, "max": 195000} and pol["ranker"]["dom_strong"] == 60
-    assert pol["ranker"]["weights"]["tier1_market"] > pol["ranker"]["weights"]["tier2_market"]
+    weights = pol["ranker"]["weights"]
+    assert weights["tier1_market"] > weights["tier2_market"] >= weights["tier3_market"] == 0
     pacing = pol["pacing"]
     assert [pacing[k] for k in ("primary", "pool1", "pool2", "pool3", "pool4")] == [20] * 5          # 2026-12-03: nothing reserved or held
     assert tuple(pacing["pool5_plus_ramp"]) == sender_workspace_ramp() and pacing["pool5_plus_ramp_days"] == 14
     assert pol["blocked_parcels_file"] == "state/blocked_parcels.json"
     assert set(pol["blocks"]["owner_kinds"]) == set(om.PILOT_BLOCK_OWNER_KINDS)
-    assert set(pol["closing"]) == {"OH", "IN", "MI", "WI", "TX", "NJ"}
+    assert set(pol["closing"]) == {"OH", "IN", "MI", "WI", "TN", "AL", "TX", "NJ"}
+    assert qp.MARKET_TIERS == (1, 2, 3) and qp.SPILLOVER_TIER == 3
 
 
 # the import spellings and loader calls that would run a script module in this process
@@ -248,14 +259,18 @@ def test_the_market_zips_are_the_sniper_targets_for_each_city_less_the_point_of_
     """Three tier 1 markets and five tier 2 ones. Each market's ZIPs are exactly the sniper's investor ZIPs for that city (its own
     label, so Detroit is the City of Detroit's ZIPs and none of the suburb targets), less the ones it leaves out (exclude_zips: the ZIPs
     the Ohio point-of-sale suburbs cover much of, the sniper's own point-of-sale ZIP among them); every ZIP is in its state's USPS range
-    and in one market only."""
+    and in one market only. Tiers 1-2 only: the tier 3 ZIPs come from the file's Census screen instead (Memphis has no sniper targets,
+    and the sniper's Birmingham list reaches into suburbs the city screen leaves out), see the next test."""
     pol = qp.pilot_policy()
     targets = yaml.safe_load((ROOT / "config" / "sniper_targets.yaml").read_text(encoding="utf-8"))["targets"]
     pos = pos_suburb_block()
     assert pos["zips"] and pos["cities"]
     assert list(pol["markets"]) == list(MARKETS)                       # tier 1 first: the order a refill visits them
+    assert [m["tier"] for m in pol["markets"].values()] == sorted(m["tier"] for m in pol["markets"].values())
     seen: list[str] = []
     for key, (tier, state, county, fips, label) in MARKETS.items():
+        if tier >= qp.SPILLOVER_TIER:
+            continue
         m = pol["markets"][key]
         assert (m["tier"], m["state"], m["county"], m["fips"]) == (tier, state, county, fips), key
         sniper = {z for t in targets if t["label"].split()[0] == label and t["state"] == state for z in t["zips"]}
@@ -271,6 +286,45 @@ def test_the_market_zips_are_the_sniper_targets_for_each_city_less_the_point_of_
     assert set(pol["markets"]["cleveland"]["exclude_zips"]) == {"44112", "44119", "44120"} >= set(pos["zips"])
     suburbs = {t["label"].rsplit(" ", 1)[0] for t in targets if t["state"] == "MI" and not t["label"].startswith("Detroit")}
     assert suburbs and not {z for t in targets if t["label"].rsplit(" ", 1)[0] in suburbs for z in t["zips"]} & set(seen)
+
+
+def test_the_tier_3_markets_are_the_census_screen_zips_with_their_own_stricter_screen():
+    """Memphis and Birmingham: tier 3, after every tier 1-2 market; ZIPs pinned to the Census screen the YAML comment describes, each in
+    its state's USPS range and in no other market; their own 50,000-195,000 band and 60+ days, inside the shared screen and stricter than
+    it. Birmingham against the sniper's Birmingham targets: the five city ZIPs both lists hold, and none of the sniper's ZIPs that lie
+    mostly in Irondale, Tarrant, Adamsville, Midfield or Trussville."""
+    pol = qp.pilot_policy()
+    raw_text = POLICY.read_text(encoding="utf-8")
+    targets = yaml.safe_load((ROOT / "config" / "sniper_targets.yaml").read_text(encoding="utf-8"))["targets"]
+    others = {z for k, m in pol["markets"].items() if k not in TIER3_ZIPS for z in m["zips"]}
+    assert not set(TIER3_ZIPS["memphis"]) & set(TIER3_ZIPS["birmingham"])
+    for key, zips in TIER3_ZIPS.items():
+        tier, state, county, fips, _label = MARKETS[key]
+        m = pol["markets"][key]
+        assert (m["tier"], m["state"], m["county"], m["fips"]) == (tier, state, county, fips) and tier == qp.SPILLOVER_TIER, key
+        assert m["zips"] == zips == sorted(set(zips)) and 8 <= len(zips) <= 12, key
+        lo, hi = ZIP_PREFIXES[state]
+        assert all(lo <= int(z[:3]) <= hi for z in zips) and not set(zips) & others, key
+        assert m["price"] == {"min": 50000, "max": 195000} and m["min_dom"] == 60 and m["units"] == {"min": 1, "max": 4}, key
+        assert pol["listing"]["price"]["min"] <= m["price"]["min"] < m["price"]["max"] <= pol["listing"]["price"]["max"], key
+        assert m["min_dom"] >= pol["listing"]["min_dom"] and not m.get("exclude_zips") and not m.get("exclude_cities"), key
+    sniper = {z for t in targets if t["state"] == "AL" and t["label"].split()[0] == "Birmingham" for z in t["zips"]}
+    assert set(TIER3_ZIPS["birmingham"]) & sniper == {"35204", "35207", "35208", "35211", "35218"}
+    assert not {"35210", "35217", "35224", "35228", "35235"} & set(TIER3_ZIPS["birmingham"])
+    assert not {z for t in targets if t["state"] == "TN" for z in t["zips"]}                         # Memphis has no sniper targets
+    for words in ("B25077", "B25003", "B25002", "ZCTA-to-place", "60,000-160,000", "at least 35%"):     # the method is in the file
+        assert words in raw_text, words
+
+
+def test_no_market_sits_in_a_state_the_send_gate_blocks():
+    """Pittsburgh PA, Kansas City MO and St. Louis MO were asked for as tier 3 too: the send gate hard-blocks Pennsylvania (Act 52 of
+    2024) and Missouri (SB 973), so no market may sit there, nor in any other state the live gate blocks. The loader's own built-in list
+    (quant_pricing.NEVER_SOURCED_STATES, which turns the policy off) is a part of the gate's list, never looser."""
+    rules = sg.load_rules()
+    assert rules.readable and {"PA", "MO", "NJ", "IL", "OK", "SC"} <= rules.blocked
+    assert qp.NEVER_SOURCED_STATES <= rules.blocked and {"PA", "MO"} <= qp.NEVER_SOURCED_STATES
+    states = {m["state"] for m in qp.pilot_policy()["markets"].values()}
+    assert {"TN", "AL"} <= states and not states & rules.blocked
 
 
 def test_cleveland_keeps_every_point_of_sale_suburb_out_by_city():
@@ -335,7 +389,7 @@ def test_removing_the_state_profiles_line_switches_the_pilot_off(tmp_path, monke
     (lambda d: d.pop("blocked_parcels_file"), "blocked_parcels_file"),
     # 2026-12-03: market tiers, the listing screen, budgets, the queue, the ranker and the county unit
     (lambda d: d["markets"]["detroit"].pop("tier"), "markets.detroit.tier"),
-    (lambda d: d["markets"]["akron"].update(tier=3), "markets.akron.tier"),
+    (lambda d: d["markets"]["akron"].update(tier=4), "markets.akron.tier"),
     (lambda d: d["markets"]["cincinnati"].update(tier="1"), "markets.cincinnati.tier"),
     (lambda d: d["markets"]["dayton"].update(tier=True), "markets.dayton.tier"),
     (lambda d: d["markets"]["akron"]["zips"].append("45205"), "45205 is already listed under markets.cincinnati"),
@@ -351,13 +405,49 @@ def test_removing_the_state_profiles_line_switches_the_pilot_off(tmp_path, monke
     (lambda d: d["budgets"].update(millionverifier_checks_month=-1), "budgets.millionverifier_checks_month"),
     (lambda d: d["budgets"].update(rentcast_arv_month=46), "rentcast_arv_month is above"),
     (lambda d: d["budgets"].update(rentcast_listings_month=26), "the hot replies' reserve must stay whole"),
-    (lambda d: d["budgets"].update(rentcast_hot_reply_reserve=40), "the hot replies' reserve must stay whole"),
+    (lambda d: d["budgets"].update(rentcast_hot_reply_reserve=46), "the hot replies' reserve must stay whole"),
+    (lambda d: d["budgets"].update(rentcast_listings_month=6, rentcast_hot_reply_reserve=40), "the hot replies' reserve must stay whole"),
     (lambda d: d["budgets"].pop("rentcast_listings_month"), "budgets.rentcast_listings_month: missing"),
     (lambda d: d["queue"].update(contact_lookups_per_refill=101), "queue.contact_lookups_per_refill"),
     (lambda d: d["queue"].update(max_new_per_refill=151), "max_new_per_refill is above"),
     (lambda d: d["queue"].update(tier1_share=1.5), "queue.tier1_share"),
     (lambda d: d["markets"]["cleveland"]["exclude_zips"].append("44102"), "44102 is also in its zips"),
     (lambda d: d["markets"]["cleveland"].update(exclude_zips=[44112]), "markets.cleveland.exclude_zips"),
+    # 2026-12-04: the tier 3 markets, the states never sourced, the capacity-driven queue and the Tennessee / Alabama deed costs
+    (lambda d: d["markets"]["memphis"].update(tier=0), "markets.memphis.tier"),
+    (lambda d: d["markets"]["memphis"].update(price={"min": 50000, "max": 240000}), "markets.memphis.price: 50,000-240,000 is not inside"),
+    (lambda d: d["markets"]["birmingham"].update(price={"min": 40000, "max": 195000}), "markets.birmingham.price: 40,000-195,000 is not"),
+    (lambda d: d["markets"]["birmingham"].update(price={"min": 195000, "max": 50000}), "markets.birmingham.price: needs min < max"),
+    (lambda d: d["markets"]["memphis"].update(min_dom=-1), "markets.memphis.min_dom"),
+    (lambda d: d["markets"]["memphis"].update(min_dom=400), "markets.memphis.min_dom"),
+    (lambda d: d["markets"]["birmingham"].update(min_dom="60"), "markets.birmingham.min_dom"),
+    (lambda d: d["markets"]["birmingham"]["zips"].append("38106"), "38106 is already listed under markets.memphis"),
+    (lambda d: d["markets"].update(pittsburgh={**d["markets"]["memphis"], "state": "PA", "county": "Allegheny", "fips": "42003",
+                                               "zips": ["15206"]}), "markets.pittsburgh.state: PA is a state the send gate hard-blocks"),
+    (lambda d: d["markets"].update(st_louis={**d["markets"]["memphis"], "state": "MO", "county": "St. Louis City", "fips": "29510",
+                                             "zips": ["63115"]}), "markets.st_louis.state: MO is a state the send gate hard-blocks"),
+    (lambda d: d["markets"]["akron"].update(state="NJ"), "markets.akron.state: NJ is a state"),
+    (lambda d: d["queue"].pop("capacity_multiple"), "queue.capacity_multiple: missing"),
+    (lambda d: d["queue"].update(capacity_multiple=0.4), "queue.capacity_multiple=0.4 is outside"),
+    (lambda d: d["queue"].update(capacity_multiple=11), "queue.capacity_multiple=11 is outside"),
+    (lambda d: d["queue"].update(capacity_multiple="2"), "queue.capacity_multiple='2' is outside"),
+    (lambda d: d["queue"].pop("target_depth_max"), "queue.target_depth_max: missing"),
+    (lambda d: d["queue"].update(target_depth_max=5001), "queue.target_depth_max=5001 is outside"),
+    (lambda d: d["queue"].update(target_depth_max=149), "queue.target_depth_max is below queue.target_depth"),
+    (lambda d: d["queue"].pop("overnight_max_new_per_refill"), "queue.overnight_max_new_per_refill: missing"),
+    (lambda d: d["queue"].update(overnight_max_new_per_refill=151), "queue.overnight_max_new_per_refill=151 is outside"),
+    (lambda d: d["queue"].update(overnight_max_new_per_refill=39), "is below queue.max_new_per_refill"),
+    (lambda d: d["queue"].update(target_depth=40, target_depth_max=60), "overnight_max_new_per_refill is above queue.target_depth_max"),
+    (lambda d: d["queue"].pop("overnight_pull_multiple"), "queue.overnight_pull_multiple: missing"),
+    (lambda d: d["queue"].update(overnight_pull_multiple=0.5), "queue.overnight_pull_multiple=0.5 is outside"),
+    (lambda d: d["queue"].update(overnight_pull_multiple=5), "queue.overnight_pull_multiple=5 is outside"),
+    (lambda d: d["closing"]["TN"].update(tax_payer="grantee"), "closing.TN.tax_payer: must be one of seller, buyer"),
+    (lambda d: d["closing"]["AL"]["counties"]["jefferson"].update(tax_payer=["buyer"]), "closing.AL.counties.jefferson.tax_payer"),
+    (lambda d: d["closing"]["TN"].update(tax_receipt_fee=-1), "closing.TN.tax_receipt_fee"),
+    (lambda d: d["closing"]["TN"].update(state_rate_per_unit="0.37"), "closing.TN.state_rate_per_unit"),
+    (lambda d: d["closing"]["AL"].pop("unit"), "closing.AL.unit: missing"),
+    (lambda d: d["closing"]["AL"]["counties"]["jefferson"].update(fips=1073), "jefferson.fips"),
+    (lambda d: d["closing"]["TN"]["counties"]["shelby"].update(buyer_recording=-12), "closing.TN.counties.shelby.buyer_recording"),
     (lambda d: d.pop("ranker"), "ranker: missing"),
     (lambda d: d.update(ranker=[1, 2]), "ranker: not a mapping"),
     (lambda d: d["ranker"].pop("price_band"), "ranker.price_band: missing"),
@@ -423,6 +513,9 @@ def test_pilot_knob_uses_the_shipped_values_while_the_policy_is_off(tmp_path, mo
     assert qp.pilot_knob("funding.fallback_fee_pct") == 0.015 and qp.pilot_knob("reach_min") == 0.70
     assert qp.pilot_knob("queue.target_depth") == 150 and qp.pilot_knob("queue.tier1_share") == 0.6
     assert qp.pilot_knob("listing.price.min") == 50000 and qp.pilot_knob("budgets.rentcast_arv_month") == 0
+    assert (qp.pilot_knob("queue.capacity_multiple"), qp.pilot_knob("queue.target_depth_max"),
+            qp.pilot_knob("queue.overnight_max_new_per_refill"), qp.pilot_knob("queue.overnight_pull_multiple")) == (2, 1000, 100, 2)
+    assert qp.pilot_knob("budgets.rentcast_listings_month") == 0          # RentCast stays off even on the built-in numbers
     with pytest.raises(KeyError):
         qp.pilot_knob("fees.tip")
 
@@ -517,22 +610,102 @@ def test_a_wisconsin_and_a_summit_house_price_through_the_dual_exit():
     assert (summit["drag"]["seller_tax"], summit["double_close_net"]) == (285.2, 3415.5)                     # 3,750 - 34 - 300.50
 
 
+# -- Tennessee and Alabama deed costs (2026-12-04) --------------------------------------------------------------------------------------
+@pytest.mark.parametrize("state, county, seller_tax, buyer_tax, buyer_fixed, total, payer, whats", [
+    # Tennessee: the grantee pays 37 cents per 100 (T.C.A. 67-4-409(a)(1)(F)) plus the register's 1.00 receipt; Shelby records 12.00
+    ("TN", "Shelby", 0.0, 370.0, 383.0, 383.0, "buyer",
+     ["recordation tax (0.37 per 100)", "recordation tax receipt fee", "deed recording (two pages; 5 per extra page)"]),
+    ("Tennessee", "47157", 0.0, 370.0, 383.0, 383.0, "buyer",
+     ["recordation tax (0.37 per 100)", "recordation tax receipt fee", "deed recording (two pages; 5 per extra page)"]),
+    ("TN", "157", 0.0, 370.0, 383.0, 383.0, "buyer",
+     ["recordation tax (0.37 per 100)", "recordation tax receipt fee", "deed recording (two pages; 5 per extra page)"]),
+    # Alabama: 0.50 per 500 (Code of Ala. 40-22-1(c)), modelled on the seller; Jefferson records a two-page deed for 16.00 + 3.00
+    ("AL", "Jefferson", 100.0, 0.0, 19.0, 119.0, "seller", ["deed tax (0.5 per 500)", "deed recording (two pages; 3 per extra page)"]),
+    ("Alabama", "01073", 100.0, 0.0, 19.0, 119.0, "seller", ["deed tax (0.5 per 500)", "deed recording (two pages; 3 per extra page)"]),
+    ("AL", "Jefferson County, AL", 100.0, 0.0, 19.0, 119.0, "seller",
+     ["deed tax (0.5 per 500)", "deed recording (two pages; 3 per extra page)"]),
+])
+def test_tennessee_and_alabama_deed_costs_on_a_100k_deal(state, county, seller_tax, buyer_tax, buyer_fixed, total, payer, whats):
+    d = qp.closing_drag_2026(state, county, 100000)
+    assert (d["seller_tax"], d["seller_fixed"], d["buyer_tax"], d["buyer_fixed"], d["total"]) == (seller_tax, 0.0, buyer_tax, buyer_fixed,
+                                                                                                    total)
+    assert d["tax_payer"] == payer and [i["what"] for i in d["items"]] == whats and all(i["who"] for i in d["items"])
+    assert round(sum(i["amount"] for i in d["items"]), 2) == total and d["county"] in ("shelby", "jefferson")
+    assert d["complete"] is True and d["double_close_viable"] is True and d["missing"] == []
+    assert any("verified 2026-12-04" in s for s in d["sources"])
+    assert all(i["who"] == payer for i in d["items"] if "tax" in i["what"])           # the tax and its receipt follow one payer
+
+
+def test_tennessee_and_alabama_rounding_value_and_payer_notes():
+    """Tennessee states no rounding (a partial 100 counts whole here, at most 0.37 high); Alabama charges each 500 or fraction thereof
+    and 0.50 on 500 or less. Tennessee's tax is on the greater of the price and the value, and Alabama names no payer: both say so."""
+    assert qp.closing_drag_2026("TN", "Shelby", 100050)["buyer_tax"] == 370.37
+    assert qp.closing_drag_2026("TN", "Shelby", 100)["buyer_fixed"] == 13.37                        # 0.37 + the 1.00 receipt + 12.00
+    assert qp.closing_drag_2026("TN", "Shelby", 101)["buyer_tax"] == 0.74
+    assert [qp.closing_drag_2026("AL", "Jefferson", p)["seller_tax"] for p in (1, 499, 500, 500.01, 100001)] == [0.5, 0.5, 0.5, 1.0, 100.5]
+    tn_notes = " ".join(qp.closing_drag_2026("TN", "Shelby", 100000)["notes"])
+    assert "greater of the consideration and the property's value" in tn_notes and "partial 100 counts whole" in tn_notes
+    al_notes = " ".join(qp.closing_drag_2026("AL", "Jefferson", 100000)["notes"])
+    assert "names no payer" in al_notes and "conservative" in al_notes
+    other = qp.closing_drag_2026("TN", "Sample", 100000)                                            # a county not on file
+    assert (other["buyer_fixed"], other["complete"], other["missing"]) == (371.0, False, ["deed recording"])
+    assert qp.closing_drag_2026("AL", None, 100000)["missing"] == ["deed recording"]
+    # a seller-paid state still reports a zero buyer tax and the seller as payer (the old fields keep their meaning)
+    oh = qp.closing_drag_2026("OH", "Hamilton", 100000)
+    assert (oh["tax_payer"], oh["buyer_tax"], oh["seller_tax"]) == ("seller", 0.0, 300.0)
+    assert qp.closing_drag_2026("NJ", None, 100000)["tax_payer"] == "seller"
+
+
+def test_tennessee_and_alabama_double_closes():
+    """Tennessee: as the grantee on leg A we pay that deed's tax; the end buyer pays leg B's, so leg B costs us nothing. Alabama
+    (modelled seller-paid): we pay the deed tax on the larger leg B."""
+    tn = qp.double_close_costs("TN", "Shelby", 100000, 110000)
+    assert (tn["leg_a"], tn["leg_b"], tn["funding_fee"], tn["total"], tn["viable"], tn["complete"]) == (383.0, 0.0, 0.0, 383.0, True, True)
+    assert any("as the buyer we pay that deed's transfer tax" in n for n in tn["notes"])
+    assert any("the end buyer pays that deed's transfer tax" in n for n in tn["notes"])
+    assert qp.double_close_costs("TN", "Shelby", 100000, 110000, funding="transactional")["total"] == 1883.0
+    al = qp.double_close_costs("AL", "Jefferson", 100000, 110000)
+    assert (al["leg_a"], al["leg_b"], al["total"], al["viable"]) == (19.0, 110.0, 129.0, True)
+    assert qp.double_close_costs("AL", "Jefferson", 100000, 110000, funding="transactional")["total"] == 1629.0
+    assert any("both deeds pay the deed tax" in n for n in al["notes"])
+
+
+def test_a_memphis_and_a_birmingham_house_price_through_the_dual_exit():
+    tn = om.dec2026_dual_exit(**{**BASE, "state": "TN", "county": "Shelby"})
+    assert (tn["buyer_max"], tn["target_contract"], tn["viable"]) == (75000, 71250, True)
+    assert (tn["drag"]["seller_tax"], tn["drag"]["buyer_fixed"], tn["double_close_net"]) == (0.0, 276.81, 3473.19)   # 3,750 - 276.81
+    assert any("seller 0.00, buyer 276.81" in n for n in tn["notes"])
+    al = om.dec2026_dual_exit(**{**BASE, "state": "AL", "county": "Jefferson"})
+    assert (al["drag"]["seller_tax"], al["drag"]["buyer_fixed"], al["double_close_net"]) == (71.5, 19.0, 3656.0)      # 3,750 - 19 - 75
+
+
 def test_the_listing_screen_floor_is_50k():
     raw = yaml.safe_load(POLICY.read_text(encoding="utf-8"))
     assert raw["listing"]["price"] == {"min": 50000, "max": 230000} and raw["listing"]["min_dom"] == 45
     assert all(m["price"]["min"] == 50000 for m in raw["markets"].values())
     assert raw["ranker"]["price_band"]["min"] >= raw["listing"]["price"]["min"]          # the ideal band sits inside the screen
     assert raw["ranker"]["price_band"]["max"] <= raw["listing"]["price"]["max"]
+    for key, m in raw["markets"].items():                                                 # every market's own band does too
+        assert raw["listing"]["price"]["min"] <= m["price"]["min"] < m["price"]["max"] <= raw["listing"]["price"]["max"], key
+        assert m["price"]["max"] == (195000 if m["tier"] == 3 else 230000) and m["min_dom"] == (60 if m["tier"] == 3 else 45), key
 
 
-def test_the_budgets_fit_the_free_plans_and_the_rentcast_arv_part_is_off():
+def test_the_budgets_fit_the_free_plans_and_the_rentcast_parts_are_off():
+    """rentcast_arv_month stays 0, and rentcast_listings_month is 0 while RentCast answers 403: zero sale-listing calls until it is
+    reactivated (engine/rentcast_supply.py stops at a sub-cap of 0 before any claim); the hot replies' reserve stays whole."""
     b = qp.pilot_policy()["budgets"]
     assert b["rentcast_arv_month"] == 0 <= b["rentcast_arv_month"] <= b["rentcast_calls_month"] == 45
+    assert b["rentcast_listings_month"] == 0
     assert b["hunter_searches_month"] < 50 and b["tavily_searches_month"] < 1000 and b["firecrawl_pages_month"] < 1000
     assert 0 < b["jina_requests_month"] <= 150 and 0 < b["millionverifier_checks_month"] <= 200
     assert b["rentcast_arv_month"] + b["rentcast_listings_month"] + b["rentcast_hot_reply_reserve"] <= b["rentcast_calls_month"]
     assert b["rentcast_hot_reply_reserve"] >= 20                 # two RentCast calls per hot-reply deal, ten deals a month
-    assert (qp.pilot_policy()["queue"]["target_depth"], qp.pilot_policy()["queue"]["max_new_per_refill"]) == (150, 40)
+    q = qp.pilot_policy()["queue"]
+    assert (q["target_depth"], q["max_new_per_refill"]) == (150, 40)
+    assert q["max_new_per_refill"] <= q["overnight_max_new_per_refill"] <= 150 and q["target_depth"] <= q["target_depth_max"]
+    # the capacity-driven target the refill computes from these: max(150, 2 x next-day capacity), never above 1,000
+    assert [min(q["target_depth_max"], max(q["target_depth"], q["capacity_multiple"] * cap)) for cap in (40, 300, 310, 800)] == \
+        [150, 600, 620, 1000]
 
 
 # -- the ranker section (2026-12-03) -------------------------------------------------------------------------------------------------
@@ -572,6 +745,10 @@ def test_the_loader_takes_any_ranker_section_the_ranker_can_read(section):
     ({"zip_code": "45212", "market": "Cincinnati"}, "cincinnati", 1, "market"),           # the pack's market, a ZIP off the list
     ({"market": "Detroit", "state": "MI"}, "detroit", 2, "market"),
     ({"zip_code": "45205", "market": "Detroit"}, "cincinnati", 1, "zip"),                 # the ZIP wins over a market label
+    ({"zip_code": "38106", "city": "Memphis"}, "memphis", 3, "zip"),                       # tier 3: the spillover markets
+    ({"zip_code": "38141-0001", "state": "Tennessee"}, "memphis", 3, "zip"),
+    ({"zip_code": "35204", "state": "AL"}, "birmingham", 3, "zip"),
+    ({"market": "Birmingham", "state": "Alabama"}, "birmingham", 3, "market"),
 ])
 def test_pilot_market_for_places_a_house(kwargs, key, tier, how):
     got = qp.pilot_market_for(**kwargs)
@@ -586,6 +763,10 @@ def test_pilot_market_for_places_a_house(kwargs, key, tier, how):
     {"zip_code": "45205", "state": "ZZ"},                         # a state that is not one: nothing matches
     {"market": "Cincinnati", "state": "MI"},
     {"zip_code": "4520"}, {"zip_code": None}, {"zip_code": ""}, {"market": "Toledo"}, {},
+    {"zip_code": "35210"},                                        # a sniper Birmingham target that lies mostly in Irondale
+    {"zip_code": "38106", "state": "AL"},                         # a Memphis ZIP named in another state
+    {"market": "Memphis", "state": "AL"},
+    {"market": "Pittsburgh"}, {"market": "Kansas City"}, {"market": "St. Louis"},     # asked for, never added (PA / MO are blocked)
 ])
 def test_pilot_market_for_never_guesses(kwargs):
     got = qp.pilot_market_for(**kwargs)
@@ -599,12 +780,24 @@ def test_pilot_market_for_places_nothing_while_the_policy_is_off(tmp_path, monke
                                                                                     "zips": ["45205"]}}})["tier"] == 1
 
 
+@pytest.mark.parametrize("state", ["PA", "MO", "NJ", "IL", "OK", "SC", "pa"])
+def test_pilot_market_for_never_places_a_house_in_a_never_sourced_state(state):
+    """Only a hand-made policy dict can hold such a market (the loader refuses one): the house is still not placed, and says why."""
+    hand_made = {"markets": {"elsewhere": {"tier": 3, "state": state, "zips": ["15206"]}}}
+    for kwargs in ({"zip_code": "15206"}, {"market": "Elsewhere"}):
+        got = qp.pilot_market_for(**kwargs, policy=hand_made)
+        assert got["key"] is None and got["tier"] is None and "never sourced" in got["excluded"], (state, kwargs)
+    assert qp.pilot_market_for(zip_code="15206", policy={"markets": {"elsewhere": {"tier": 3, "state": "TN",
+                                                                                   "zips": ["15206"]}}})["tier"] == 3
+
+
 # -- the refill's split between the tiers (2026-12-03) --------------------------------------------------------------------------------
 def test_tier_1_markets_get_the_first_and_larger_share_of_each_refill():
     keys = list(qp.pilot_policy()["markets"])
     quota = qp.pilot_refill_quota(40, keys)
     assert [quota[k] for k in ("cincinnati", "columbus", "indianapolis")] == [8, 8, 8]          # 24 of 40 over three markets
     assert [quota[k] for k in ("cleveland", "akron", "dayton", "milwaukee", "detroit")] == [4] * 5   # 16 over five, rounded up
+    assert [quota[k] for k in ("memphis", "birmingham")] == [0, 0]                              # tier 3: nothing in a first pass
     assert list(quota) == keys
     assert qp.pilot_refill_quota(40, ["cincinnati", "columbus", "indianapolis"]) == dict.fromkeys(("cincinnati", "columbus",
                                                                                                    "indianapolis"), 14)
@@ -626,6 +819,28 @@ def test_the_refill_split_edge_cases(tmp_path, monkeypatch):
     policy_off(tmp_path, monkeypatch)
     assert qp.pilot_refill_quota(15, ["cincinnati", "columbus", "indianapolis", "detroit"]) == \
         dict.fromkeys(("cincinnati", "columbus", "indianapolis", "detroit"), 4)                  # no policy: the old even split
+    assert qp.pilot_refill_quota(10, ["memphis", "cincinnati"]) == {"memphis": 5, "cincinnati": 5}   # no policy: no tier is known
+    assert qp.pilot_refill_quota(10, ["memphis"], spillover=True) == {"memphis": 0}            # ... so nothing is spillover
+
+
+def test_the_tier_3_markets_take_only_the_room_tiers_1_and_2_leave():
+    """Tier 3 (Memphis, Birmingham) is spillover: 0 in every first pass, whatever else is in play (alone too), and in the spillover pass
+    (the room tiers 1-2 left) the room is split evenly among the tier 3 markets while every other market gets 0."""
+    assert qp.pilot_refill_quota(10, ["cincinnati", "memphis"]) == {"cincinnati": 10, "memphis": 0}   # tier 1 alone of tiers 1-2
+    assert qp.pilot_refill_quota(10, ["detroit", "birmingham"]) == {"detroit": 10, "birmingham": 0}
+    assert qp.pilot_refill_quota(9, ["memphis", "birmingham"]) == {"memphis": 0, "birmingham": 0}     # only spillover in play
+    assert qp.pilot_refill_quota(5, ["memphis", "toledo"]) == {"memphis": 0, "toledo": 5}             # an unlisted market is tier 2
+    assert qp.pilot_refill_quota(10, ["cincinnati", "detroit", "memphis"]) == {"cincinnati": 6, "detroit": 4, "memphis": 0}
+    keys = list(qp.pilot_policy()["markets"])
+    spill = qp.pilot_refill_quota(15, keys, spillover=True)
+    assert list(spill) == keys and {k: v for k, v in spill.items() if v} == {"memphis": 8, "birmingham": 8}   # 15 over two, rounded up
+    assert qp.pilot_refill_quota(7, ["birmingham", "cleveland"], spillover=True) == {"birmingham": 7, "cleveland": 0}
+    assert qp.pilot_refill_quota(7, ["cincinnati", "toledo"], spillover=True) == {"cincinnati": 0, "toledo": 0}   # no tier 3 in play
+    assert qp.pilot_refill_quota(0, ["memphis"], spillover=True) == {"memphis": 0}
+    with pytest.raises(ValueError):
+        qp.pilot_refill_quota(2.5, ["memphis"], spillover=True)
+    hand_made = {"markets": {"a": {"tier": 1}, "b": {"tier": 3}, "c": {"tier": 4}}, "queue": {"tier1_share": 0.6}}
+    assert qp.pilot_refill_quota(10, ["a", "b", "c"], policy=hand_made) == {"a": 6, "b": 0, "c": 4}     # tier 4 is no tier: tier 2
 
 
 # -- earnest money -------------------------------------------------------------------------------------------------------------------
@@ -695,7 +910,7 @@ def test_partial_units_minimums_parcels_and_the_texas_premium():
     assert low["seller_fixed"] == 780.0 and any("upper estimate" in n for n in low["notes"])
 
 
-@pytest.mark.parametrize("state", ["TN", "AL", "Tennessee", "ZZ", "", None])
+@pytest.mark.parametrize("state", ["GA", "KY", "Georgia", "PA", "ZZ", "", None])
 def test_a_state_without_figures_gets_none_never_a_guess(state):
     d = qp.closing_drag_2026(state, "Sample", 100000)
     assert d["seller_tax"] is None and d["total"] is None and d["double_close_viable"] is False
@@ -732,8 +947,11 @@ def test_double_close_by_state():
     assert (marion["leg_a"], marion["leg_b"], marion["total"]) == (65.0, 0.0, 65.0)
     nj = qp.double_close_costs("NJ", None, 100000, 110000)
     assert nj["viable"] is False and nj["leg_b"] == 440.0 and any("not viable" in n for n in nj["notes"])
-    tn = qp.double_close_costs("TN", None, 100000, 110000)
-    assert tn["total"] is None and tn["funding_fee"] == 0.0 and tn["viable"] is False
+    ga = qp.double_close_costs("GA", None, 100000, 110000)
+    assert ga["total"] is None and ga["funding_fee"] == 0.0 and ga["viable"] is False
+    tn = qp.double_close_costs("TN", None, 100000, 110000)                    # Tennessee is on file now; a county not listed lacks recording
+    assert (tn["leg_a"], tn["leg_b"], tn["total"], tn["viable"], tn["complete"]) == (371.0, 0.0, 371.0, True, False)
+    assert any("the total is a floor" in n for n in tn["notes"])
     with pytest.raises(ValueError):
         qp.double_close_costs("OH", "Hamilton", 100000, 110000, funding="wire")
     with pytest.raises(ValueError):
@@ -803,7 +1021,7 @@ def test_reach_under_70_percent_is_not_viable_but_keeps_its_numbers():
     assert r["max_contract"] == 72500 and r["emd"] == 500 and r["double_close_net"] == 3490.5
 
 
-def test_michigan_and_tennessee_are_priced_without_state_profiles():
+def test_michigan_tennessee_and_georgia_are_priced_without_state_profiles():
     mi = om.dec2026_dual_exit(arv=100000, rehab=20000, ask=70000, state="MI", county="Wayne", beds=3, fmr_rents={"3": 1900},
                               annual_taxes=1500)
     assert mi["buyer_max"] == 55000 and mi["viable"] is True
@@ -811,8 +1029,15 @@ def test_michigan_and_tennessee_are_priced_without_state_profiles():
     tn = om.dec2026_dual_exit(arv=100000, rehab=20000, ask=70000, state="TN", beds=3, fmr_rents={"3": 1900},
                               annual_taxes=1500)
     assert tn["buyer_max"] == 55000 and tn["viable"] is True and tn["emd"] == 500
-    assert tn["drag"]["total"] is None and tn["double_close_net"] is None
-    assert any("no deed costs on file" in n for n in tn["notes"])
+    # no county given: the statewide recordation tax and receipt are on file, the county's recording is not (a floor)
+    assert (tn["drag"]["seller_tax"], tn["drag"]["buyer_fixed"], tn["drag"]["complete"], tn["double_close_net"]) == \
+        (0.0, 191.55, False, 3308.45)                                                     # 3,500 - (515 x 0.37 + 1.00)
+    assert any("some charges not on file" in n for n in tn["notes"])
+    ga = om.dec2026_dual_exit(arv=100000, rehab=20000, ask=70000, state="GA", beds=3, fmr_rents={"3": 1900},
+                              annual_taxes=1500)
+    assert ga["buyer_max"] == 55000 and ga["viable"] is True and ga["emd"] == 500
+    assert ga["drag"]["total"] is None and ga["double_close_net"] is None
+    assert any("no deed costs on file" in n for n in ga["notes"])
 
 
 def test_multi_unit_rent_and_reserve_are_per_unit():

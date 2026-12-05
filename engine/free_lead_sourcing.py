@@ -44,6 +44,14 @@ equivalent FALLBACK_* constants below when that file is missing or unreadable):
     engine.quant_pricing.pilot_refill_quota; every candidate is asked engine.quant_pricing.pilot_market_for first and an Ohio
     point-of-sale suburb (exclude_zips / exclude_cities, and the sniper's own list) is dropped before any lookup or spend; a market whose
     Realtor.com pull is thin (under 10) or paused is topped up from engine.rentcast_supply when that module is installed.
+    2026-12-04: a market whose quota is 0 is never pulled; the tier 3 spillover markets (Memphis, Birmingham) get no room in the first
+    pass and are pulled only with the room and time tiers 1-2 leave (pilot_refill_quota(spillover=True)), under their own screen ($50K-
+    $195K, 60+ days or a price cut: screen_numbers), with no RentCast top-up and only on a sold-comp ARV.
+  * capacity (2026-12-04, the daily cold capacity passing 300): refill_target holds the queue to scripts/capacity_orchestrator.py's own
+    night_target when that module imports, else to the policy's capacity_multiple x the mailboxes' next-day cold capacity (floor
+    queue.target_depth, ceiling queue.target_depth_max). Overnight (8 PM-8 AM ET, is_overnight / refill_limits) a refill may add
+    queue.overnight_max_new_per_refill, pulls each market x queue.overnight_pull_multiple deeper and makes twice the sold pulls; every
+    run keeps a hard ceiling on listing-provider calls (provider_call_ceiling) on top of the provider's own throttle.
   * ranking: candidates are pre-sorted and every item's boost is engine.close_probability.score (close_score / close_reasons ride along),
     over the run's buyer density (registry, partner queue, engine.buyer_sourcing's cached repeat buyers); opener_boost when it fails.
   * Apify: apify_run refuses every actor not in ALLOWED_ACTORS, which ships EMPTY, and any run that could take the month past
@@ -52,11 +60,14 @@ equivalent FALLBACK_* constants below when that file is missing or unreadable):
     pool3 on a reply-only mailbox hold while their 7-day hard-bounce rate is 2% or more (lifting only its own hold) and keeps the
     primary reserved for live negotiations (primary_reserve.json), never lowering an operator's reserve that runs longer. The
     sender's own na.account_cap still decides every real cap; an 18-a-day cap and the pool5+ warm-up need a change there.
-  * run_queue_refill_hook (RUNNER_HOOKS["queue_refill"], off-hours every 240 minutes): its own lock, the pacing first, then a live
-    refill sized by the policy's `queue:` numbers inside 40 minutes, the ranker over the unsent queue, the daily "[SMS-QUEUE]" digest
+  * run_queue_refill_hook (RUNNER_HOOKS["queue_refill"], off-hours every 240 minutes): its own lock, the cycle start first
+    (engine.priority_directives.run_cycle, then engine.research_inbox.process_inbox: cycle_start), the pacing, then a live refill to
+    refill_target inside refill_budget_seconds (60 minutes overnight, 40 by day), deferred while scripts/capacity_orchestrator.py is
+    running (orchestrator_active: its status file under 30 minutes old), the ranker over the unsent queue, the daily "[SMS-QUEUE]" digest
     of texts to send by hand (to the operator's own inbox), the weekly buyer enrichment once the operator has run it by hand, then one
     line of counts. run_queue_watch_hook (RUNNER_HOOKS["brain_30m"], business hours): returns at once and, at most hourly, starts a
-    detached `python -m engine.free_lead_sourcing --queue-watch` that refills only while the eligible depth is under the target.
+    detached `python -m engine.free_lead_sourcing --queue-watch` that runs the same cycle start and refills only while the eligible depth
+    is under refill_target (and the orchestrator isn't running).
   * the SMS copy-paste queue: sms_queue_add / sms_queue_rows / sms_queue_mark_upgraded (a text whose contact now has a verified e-mail
     is marked, never deleted; a street marks only the texts at its place). No text is queued to an agent a found address moved to e-mail,
     and the digest re-reads the stop list (a contact stopped after the text was queued is marked "stopped", never offered again). Nothing
@@ -108,7 +119,45 @@ FALLBACK_MIN_DOM = 45
 FALLBACK_UNITS = (1, 4)            # non-institutional residential, 1-4 units (listing.units); a policy may narrow it, never widen it
 MAX_UNITS = FALLBACK_UNITS[1]      # the screen's unit cap when a caller's policy dict states none (normalize_policy always does)
 FALLBACK_QUEUE = {"target_depth": 40, "max_new": 15}
-MAX_NEW_CAP = 100                  # a refill never appends more than this, whatever the policy says (the senders' whole day is smaller)
+MAX_NEW_CAP = 150                  # a refill never appends more than this, whatever the policy or a caller says (the overnight 100 fits under it)
+# The market tiers config/pilot_policy.yaml may name (engine.quant_pricing.MARKET_TIERS): 1 the original markets, 2 the Midwest expansion,
+# 3 the public-disclosure spillover markets (Memphis, Birmingham). A tier at or above SPILLOVER_TIER takes no room in a refill's first pass:
+# it is pulled only after tiers 1-2 had their turn (first pass and leftover backfill) and room and time remain (refill).
+MARKET_TIERS = (1, 2, 3)
+SPILLOVER_TIER = 3
+# The capacity-driven queue target and the overnight boosts: config/pilot_policy.yaml `queue:`, read with engine.quant_pricing.pilot_knob
+# (normalize_policy). These are the shipped numbers, used while a knob is missing, unreadable or outside its sane range.
+QUEUE_KNOBS: dict[str, tuple[float, float, float]] = {                 # name -> (shipped value, lowest sane, highest sane)
+    "capacity_multiple": (2.0, 0.5, 10.0),                             # target = this x the mailboxes' next-day cold capacity ...
+    "target_depth_max": (1000.0, 1.0, 5000.0),                         # ... never above this
+    "overnight_max_new_per_refill": (100.0, 0.0, float(MAX_NEW_CAP)),  # 8 PM-8 AM: new items one refill may append
+    "overnight_pull_multiple": (2.0, 1.0, 4.0),                        # 8 PM-8 AM: each market's listing pull limit times this
+}
+OVERNIGHT_HOURS = ((20, 0), (8, 0))      # ET: 8 PM-8 AM (scripts/capacity_orchestrator.py's NIGHT shift), when a refill pulls deeper
+SOLD_PULLS_OVERNIGHT_MULTIPLE = 2        # overnight a refill may make twice SOLD_PULLS_PER_RUN sold pulls
+# The hard ceiling on listing-provider (Realtor.com, through homeharvest) calls in one refill: every homeharvest call this module makes (a
+# ZIP's for-sale search, each 200-row page of a sold pull, an address search) counts once, and none is made past it (provider_call_ceiling).
+# A call is one search (a location lookup plus one page of results, what one visitor's search loads), and homeharvest_provider spaces a
+# process's calls at least MIN_INTERVAL_S (2 s) apart. A run's ceiling is the lower of the clock's number (PROVIDER_CALLS_PER_RUN by day,
+# PROVIDER_CALLS_PER_RUN_OVERNIGHT 8 PM-8 AM) and PROVIDER_CALLS_PER_MINUTE x the run's own time box (refill's budget_seconds): the hooks'
+# 40- and 60-minute runs keep 120 / 240, scripts/capacity_orchestrator.py's 12-minute day and 35-minute night refills get 48 / 140, so no
+# refill averages more than 4 calls a minute over its time box (240 overnight still covers one sweep of every pilot ZIP, 101 in the ten
+# markets on 2026-12-04, plus 32 sold pulls of up to 3 pages, about 200 in all). Across runs and processes (the orchestrator may start a
+# night refill 10 minutes after the last one; the hooks, the watch child and the research inbox's lookups run in their own processes):
+# every call is claimed BEFORE it is made in the ledger's rolling-24-hour count (PROVIDER_CALLS_PER_DAY; a refill leaves the last
+# PROVIDER_LOOKUP_RESERVE of it to the listing lookups outside it), a ZIP's screened for-sale answer is reused FOR_SALE_CACHE_HOURS and its
+# sold rows SOLD_CACHE_DAYS, so the same ZIP pages are not asked again and again; robots.txt, a refusal (403: the provider's whole pause),
+# a 429 (RATE_LIMIT_COOLOFF_HOURS) and a failing streak (FAILING_COOLOFF_HOURS) stop this process and, remembered in the run state, every
+# later one; and the hooks wait out the orchestrator's own refill cooldowns (orchestrator_wait_until).
+PROVIDER_CALLS_PER_RUN = 120
+PROVIDER_CALLS_PER_RUN_OVERNIGHT = 240
+PROVIDER_CALLS_PER_MINUTE = 4            # a refill's ceiling is at most this many calls a minute of its own time box
+PROVIDER_CALLS_PER_DAY = 720             # every process of this module together, in any rolling 24 hours (about one every 2 minutes): one
+                                         # full sweep plus a cold start's sold pulls (about 500) and the day's address lookups fit
+PROVIDER_LOOKUP_RESERVE = 60             # ... of which a refill never takes the last 60 (the importer's / research inbox's listing lookups)
+FOR_SALE_CACHE_HOURS = 6.0               # a ZIP's screened for-sale answer is reused this long (the screen wants 45+ days on the market, so
+                                         # those listings change slowly; a refill's dry run reads it, never writes it)
+FOR_SALE_CACHE_KEY = "forsale:v1:"       # + ZIP:band:days; bump whenever _candidate's shape or the listing screen changes
 FALLBACK_MARKETS: dict[str, dict[str, Any]] = {
     "cincinnati": {"label": "Cincinnati", "state": "OH", "county": "Hamilton", "county_fips": "39061",
                    "zips": ["45205", "45211", "45214", "45216", "45217", "45223", "45224", "45225", "45227", "45229", "45237", "45238"]},
@@ -159,7 +208,16 @@ WEEK_HOURS = 24 * 7
 # -- refill -------------------------------------------------------------------------------------------------------------------
 ID_PREFIX = "FLS"
 SOURCE = "free_lead_sourcing"
-REFILL_BUDGET_SECONDS = 40 * 60          # hooks have no timeout, and the next off-hours run is 240 minutes later
+REFILL_BUDGET_SECONDS = 40 * 60          # by day: hooks have no timeout, and the next off-hours run is 240 minutes later
+REFILL_BUDGET_SECONDS_OVERNIGHT = 60 * 60     # 8 PM-8 AM: the hooks' refill gets an hour (refill_budget_seconds)
+DIRECTIVES_BUDGET_SECONDS = 600          # a cycle starts with engine.priority_directives.run_cycle (cycle_start) ...
+INBOX_BUDGET_SECONDS = 900               # ... then engine.research_inbox.process_inbox
+ORCHESTRATOR_FRESH_MINUTES = 30          # scripts/capacity_orchestrator.py ticks every 10 minutes: a status younger than this = it is running
+# ... and a tick it started and has not finished (its updated_at newer than its finished_at) counts as running this long: its longest tick
+# is a blitz round (30 minutes) falling back to a buyer round (three steps, 55 minutes), plus its Gmail and verifier reads. Older = hung
+# or crashed: the hooks refill again.
+ORCHESTRATOR_TICK_MAX_MINUTES = 120
+ORCHESTRATOR_WAIT_MAX_HOURS = 24         # a refill_wait_until further ahead than this is no cooldown of the orchestrator's (its longest is 6 h)
 ENRICH_SECONDS = 60.0
 PER_ZIP_LIMIT = 200
 DEFAULT_SQFT_PER_UNIT = 1_400      # rehab is priced on this when the living area is not stated (settings rehab.default_sqft_per_unit)
@@ -277,6 +335,7 @@ _LOCAL = threading.local()
 _ROBOTS: tuple[bool, str] | None = None            # Realtor.com robots.txt verdict, once per process
 _PROVIDER_STOP: str | None = None                  # a refusal, a 429 or a failing streak from the listing provider: no more requests
 _PROVIDER_FAILS = 0                                # the listing provider's failed requests in a row (reset by any answer)
+_COOLOFF_RECORDED: str | None = None               # the 429 / failing stop this process already recorded for later ones (remember_provider_stop)
 _STOPPED: dict[str, str] = {}                      # paid providers that answered 401 / 403 / 429 this process: not asked again
 _TAIL_CACHE: dict[tuple[Any, ...], str] = {}
 _VERIFIER_FAILS = 0                                # verify_email answers this process that were UNVERIFIED_FAIL_CLOSED
@@ -293,14 +352,21 @@ class QueueShapeError(RuntimeError):
 
 
 def reset_run_state() -> None:
-    """Forget the per-process verdicts (robots, provider stop and failure streak, stopped providers, the sign-off cache). Tests call it."""
-    global _ROBOTS, _PROVIDER_STOP, _PROVIDER_FAILS, _VERIFY_STREAK
+    """Forget the per-process verdicts (robots, provider stop and failure streak, stopped providers, the sign-off cache, any provider-call
+    ceiling left set). Tests call it. What the run state and the ledger remember for later processes (a refusal, a 429 cool-off, the day's
+    provider calls) stays: that is the point of remembering it."""
+    global _ROBOTS, _PROVIDER_STOP, _PROVIDER_FAILS, _VERIFY_STREAK, _COOLOFF_RECORDED
     _ROBOTS = None
     _PROVIDER_STOP = None
     _PROVIDER_FAILS = 0
     _VERIFY_STREAK = 0
+    _COOLOFF_RECORDED = None
     _STOPPED.clear()
     _TAIL_CACHE.clear()
+    _CALLS.clear()
+    _CALLS.update(limit=None, used=0, hit=False)
+    _DAY.clear()
+    _DAY.update(record=True, hit=False, error=False)
 
 
 # =============================================================================================================================
@@ -411,11 +477,29 @@ def _text_items(value: Any) -> list[Any]:
     return list(value) if isinstance(value, (list, tuple)) else []
 
 
+def _market_screen(v: dict[str, Any]) -> dict[str, int]:
+    """A market's OWN listing screen numbers, only those it states and that are sane: "price_min" / "price_max" from its `price`
+    ({min, max} or [min, max]: both, 10,000 <= min < max <= 2,000,000) and "min_dom" from its `min_dom` (or min_days_on_market, 0-365).
+    {} when it states none: the policy-wide screen applies (screen_numbers)."""
+    out: dict[str, int] = {}
+    price = v.get("price")
+    lo, hi = ((_num(price.get("min")), _num(price.get("max"))) if isinstance(price, dict) else
+              (_num(price[0]), _num(price[1])) if isinstance(price, (list, tuple)) and len(price) == 2 else (None, None))
+    if lo is not None and hi is not None and 10_000 <= lo < hi <= 2_000_000:
+        out.update(price_min=int(lo), price_max=int(hi))
+    dom = _num(v.get("min_dom", v.get("min_days_on_market")))
+    if dom is not None and 0 <= dom <= 365:
+        out["min_dom"] = int(dom)
+    return out
+
+
 def _markets(raw: Any) -> dict[str, dict[str, Any]]:
     """config/pilot_policy.yaml `markets:` -> {key: {"key", "label", "state", "county", "county_fips", "zips", "tier", "exclude_zips",
-    "exclude_cities"}}, in the file's order. `tier` is 1 or 2 (a missing or unreadable tier: 1 for the three FALLBACK_MARKETS keys, the
-    sprint's original markets, else 2); exclude_zips / exclude_cities are the Ohio point-of-sale suburbs a market leaves out (the refill
-    asks engine.quant_pricing.pilot_market_for about each candidate, which reads the same lists from the raw policy)."""
+    "exclude_cities"[, "price_min", "price_max", "min_dom"]}}, in the file's order. `tier` is one of MARKET_TIERS (a missing or unreadable
+    tier: 1 for the three FALLBACK_MARKETS keys, the sprint's original markets, else 2: an unreadable tier is never promoted or demoted to
+    the spillover tier); exclude_zips / exclude_cities are the Ohio point-of-sale suburbs a market leaves out (the refill asks
+    engine.quant_pricing.pilot_market_for about each candidate, which reads the same lists from the raw policy). price_min / price_max /
+    min_dom are present only when the market states its own screen (_market_screen; the tier 3 markets' $50K-$195K and 60 days)."""
     pairs: list[tuple[str, Any]] = []
     if isinstance(raw, dict):
         pairs = [(str(k), v) for k, v in raw.items()]
@@ -434,14 +518,42 @@ def _markets(raw: Any) -> dict[str, dict[str, Any]]:
         county = re.sub(r"(?i)\s+county$", "", str(v.get("county") or fb.get("county") or "").strip())
         label = str(v.get("label") or v.get("city") or v.get("name") or fb.get("label") or key.replace("_", " ").title()).strip()
         tier = v.get("tier")
-        if isinstance(tier, bool) or not isinstance(tier, int) or tier not in (1, 2):
+        if isinstance(tier, bool) or not isinstance(tier, int) or tier not in MARKET_TIERS:
             tier = 1 if k in FALLBACK_MARKETS else 2
         ex_zips = list(dict.fromkeys(z for z in (re.sub(r"\D", "", str(x))[:5] for x in _text_items(v.get("exclude_zips"))) if len(z) == 5))
         ex_cities = list(dict.fromkeys(" ".join(x.split()) for x in _text_items(v.get("exclude_cities")) if isinstance(x, str) and x.strip()))
         if k and len(state) == 2 and zips:
             out[k] = {"key": k, "label": label, "state": state, "county": county, "county_fips": fips if len(fips) == 5 else "",
-                      "zips": zips, "tier": tier, "exclude_zips": ex_zips, "exclude_cities": ex_cities}
+                      "zips": zips, "tier": tier, "exclude_zips": ex_zips, "exclude_cities": ex_cities, **_market_screen(v)}
     return out
+
+
+def market_tier(m: dict[str, Any] | None) -> int:
+    """A normalized market's tier (2 when it carries none it could use)."""
+    t = (m or {}).get("tier")
+    return t if isinstance(t, int) and not isinstance(t, bool) and t in MARKET_TIERS else 2
+
+
+def spillover(m: dict[str, Any] | None) -> bool:
+    """Is this a spillover market (tier 3 and up): no room in a refill's first pass, no RentCast top-up?"""
+    return market_tier(m) >= SPILLOVER_TIER
+
+
+def screen_numbers(pol: dict[str, Any], market: dict[str, Any] | None = None) -> tuple[int, int, int]:
+    """(price_min, price_max, min_dom) the listing screen holds a listing to: the market's own numbers where it states them (a tier 3
+    market's $50K-$195K and 60+ days), else the policy's. A market's band is used whole (both ends), never mixed with the policy's."""
+    m = market if isinstance(market, dict) else {}
+    lo, hi = (m["price_min"], m["price_max"]) if m.get("price_min") and m.get("price_max") else (pol["price_min"], pol["price_max"])
+    dom = m["min_dom"] if isinstance(m.get("min_dom"), int) and not isinstance(m.get("min_dom"), bool) else pol["min_dom"]
+    return int(lo), int(hi), int(dom)
+
+
+def _market_of_zip(pol: dict[str, Any], zip_code: Any) -> dict[str, Any] | None:
+    """The policy's market whose ZIP list holds this ZIP (the first in file order), else None."""
+    z = re.sub(r"\D", "", str(zip_code or ""))[:5]
+    if len(z) != 5:
+        return None
+    return next((m for m in (pol.get("markets") or {}).values() if isinstance(m, dict) and z in (m.get("zips") or [])), None)
 
 
 def _budget_value(raw: Any, *names: str) -> float | None:
@@ -469,13 +581,32 @@ def _units(raw: dict[str, Any]) -> tuple[int, int]:
     return (lo, hi) if lo is not None and hi is not None and lo <= hi else FALLBACK_UNITS
 
 
-def _queue_knobs(raw: dict[str, Any]) -> dict[str, int]:
-    """queue.target_depth and queue.max_new_per_refill (max_new accepted too); the fallbacks when missing or out of range."""
+def _queue_knob(raw: dict[str, Any], name: str) -> float:
+    """One capacity / overnight knob (QUEUE_KNOBS): `queue.<name>` of this raw policy read with engine.quant_pricing.pilot_knob (its own
+    shipped value when the policy states none), held to the sane range here; QUEUE_KNOBS' shipped value when it is missing, unreadable or
+    out of range (a broken knob falls back, never stops a refill)."""
+    shipped, lo, hi = QUEUE_KNOBS[name]
+    try:
+        from engine import quant_pricing as qp
+        value = _num(qp.pilot_knob(f"queue.{name}", raw))
+    except Exception:                                           # noqa: BLE001 - an older quant_pricing (no such knob) or a broken reader
+        value = None
+    return float(value) if value is not None and math.isfinite(value) and lo <= value <= hi else shipped
+
+
+def _queue_knobs(raw: dict[str, Any]) -> dict[str, Any]:
+    """queue.target_depth (the capacity-driven target's floor) and queue.max_new_per_refill (max_new accepted too), with the fallbacks when
+    missing or out of range; plus the QUEUE_KNOBS (capacity_multiple, target_depth_max, overnight_max_new_per_refill,
+    overnight_pull_multiple) through _queue_knob. Counts are whole numbers, the two multiples may be fractions."""
     q = raw.get("queue") if isinstance(raw.get("queue"), dict) else {}
-    depth = _whole(q.get("target_depth"), 0, 1_000)
+    depth = _whole(q.get("target_depth"), 0, QUEUE_KNOBS["target_depth_max"][2])
     new = _whole(q.get("max_new_per_refill", q.get("max_new")), 0, MAX_NEW_CAP)
     return {"target_depth": FALLBACK_QUEUE["target_depth"] if depth is None else depth,
-            "max_new": FALLBACK_QUEUE["max_new"] if new is None else new}
+            "max_new": FALLBACK_QUEUE["max_new"] if new is None else new,
+            "capacity_multiple": _queue_knob(raw, "capacity_multiple"),
+            "target_depth_max": int(_queue_knob(raw, "target_depth_max")),
+            "overnight_max_new_per_refill": int(_queue_knob(raw, "overnight_max_new_per_refill")),
+            "overnight_pull_multiple": _queue_knob(raw, "overnight_pull_multiple")}
 
 
 def _warmup(raw: dict[str, Any]) -> tuple[list[int], int]:
@@ -525,10 +656,11 @@ def _pacing_plan(raw: Any) -> dict[str, Any]:
 def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
     """The pilot policy in one shape, whatever keys config/pilot_policy.yaml uses: a band (listing.price {min, max}; also
     "listing_price_band": [lo, hi] or {"min", "max"}, or price_min / price_max), min_days_on_market (or listing.min_dom), units
-    (listing.units {min, max}), "markets" (a mapping or a list of {key / city, state, county, county_fips or fips, zips}), "budgets"
-    (hunter_searches_month / serper_queries_month / apify_usd_month, or hunter / serper / apify_usd), "queue" (target_depth,
-    max_new_per_refill) and "pacing" (see _pacing_plan). Anything missing or out of a sane range falls back to the FALLBACK_* constants;
-    budgets never exceed the hard caps here. The listing screen is the one the policy's `listing:` block states for every market."""
+    (listing.units {min, max}), "markets" (a mapping or a list of {key / city, state, county, county_fips or fips, zips, tier, price,
+    min_dom}), "budgets" (hunter_searches_month / serper_queries_month / apify_usd_month, or hunter / serper / apify_usd), "queue"
+    (target_depth, max_new_per_refill and the QUEUE_KNOBS: _queue_knobs) and "pacing" (see _pacing_plan). Anything missing or out of a
+    sane range falls back to the FALLBACK_* constants; budgets never exceed the hard caps here. The listing screen is the one the policy's
+    `listing:` block states, except where a market states its own price band and min_dom (screen_numbers: the tier 3 markets)."""
     raw = raw if isinstance(raw, dict) else {}
     lo, hi = _band(raw)
     if not (lo and hi and 10_000 <= lo < hi <= 2_000_000):
@@ -827,6 +959,7 @@ def _ledger() -> sqlite3.Connection:
     con.execute("CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, at TEXT, value TEXT)")
     con.execute("CREATE TABLE IF NOT EXISTS spend (provider TEXT, month TEXT, usd REAL, PRIMARY KEY (provider, month))")
     con.execute("CREATE TABLE IF NOT EXISTS daily (provider TEXT, day TEXT, scope TEXT, calls INTEGER, PRIMARY KEY (provider, day, scope))")
+    con.execute("CREATE TABLE IF NOT EXISTS provider_calls (hour TEXT PRIMARY KEY, calls INTEGER)")    # Realtor.com calls by UTC hour
     with contextlib.suppress(OSError):
         os.chmod(path, 0o600)
     return con
@@ -1403,6 +1536,11 @@ def apify_run(actor_id: str, run_input: dict[str, Any], *, max_charge_usd: float
 # listings (Realtor.com through engine.homeharvest_provider)
 # =============================================================================================================================
 PROVIDER_BLOCK_KEY = "provider_block"   # run state: {"until": ISO UTC, "reason": short code, "at"}: a refusal every later process honors
+# run state: {"until", "reason": rate_limited | failing, "at"}: a 429 or a failing streak a refill met, which every later process waits out
+# (the hooks start a fresh process every run, and the orchestrator's own 6-hour cooldown lives only in its status file)
+PROVIDER_COOLOFF_KEY = "provider_cooloff"
+RATE_LIMIT_COOLOFF_HOURS = 6.0           # after a 429: scripts/capacity_orchestrator.py's own PROVIDER_COOLDOWN
+FAILING_COOLOFF_HOURS = 1.0              # after PROVIDER_FAIL_STOP failed requests in a row (a 5xx streak, the network): a short cool-off
 
 
 def _parse_utc(text: Any) -> datetime | None:
@@ -1413,15 +1551,65 @@ def _parse_utc(text: Any) -> datetime | None:
     return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
 
 
-def _remembered_refusal(now: datetime | None = None) -> tuple[str, datetime] | None:
-    """(reason code, end of the pause) for a listing-provider refusal an earlier process recorded and that is still in force, else None."""
-    rec = _run_state().get(PROVIDER_BLOCK_KEY)
+def _remembered(key: str, default_reason: str, now: datetime | None = None) -> tuple[str, datetime] | None:
+    """(reason code, end) of a provider pause an earlier process recorded under `key` in the run state that is still in force, else None."""
+    rec = _run_state().get(key)
     if not isinstance(rec, dict):
         return None
     until = _parse_utc(rec.get("until"))
     if until is None or until <= _aware(now).astimezone(timezone.utc):
         return None
-    return str(rec.get("reason") or "refused")[:80], until
+    return str(rec.get("reason") or default_reason)[:80], until
+
+
+def _remembered_refusal(now: datetime | None = None) -> tuple[str, datetime] | None:
+    """(reason code, end of the pause) for a listing-provider refusal an earlier process recorded and that is still in force, else None."""
+    return _remembered(PROVIDER_BLOCK_KEY, "refused", now)
+
+
+def _remembered_cooloff(now: datetime | None = None) -> tuple[str, datetime] | None:
+    """(rate_limited | failing, end) for a 429 or a failing streak an earlier process's refill met whose cool-off has not ended, else None."""
+    held = _remembered(PROVIDER_COOLOFF_KEY, "rate_limited", now)
+    if held is None:
+        return None
+    return ("failing" if held[0] == "failing" else "rate_limited"), held[1]
+
+
+def _remember_cooloff(code: str, hours: float) -> None:
+    """Record a 429 ("rate_limited") or a failing streak ("failing") for every later process to wait out (`hours` from now; an existing
+    cool-off is only ever extended, never shortened). Like a refusal it is written even by a dry run: honoring the provider is not
+    optional. It is not a refusal: homeharvest_provider.mark_blocked is not told (the daily sniper and the 12-hour pause are untouched).
+    Best effort: an unwritable state file never turns it into a crash (this process still stops in memory)."""
+    if hours <= 0:
+        return
+    now = datetime.now(timezone.utc)
+    until = now + timedelta(hours=hours)
+    reason = "failing" if code == "failing" else "rate_limited"
+
+    def put(doc: dict[str, Any]) -> None:
+        old = doc.get(PROVIDER_COOLOFF_KEY)
+        prior = _parse_utc(old.get("until")) if isinstance(old, dict) else None
+        keep = prior is not None and prior > until
+        doc[PROVIDER_COOLOFF_KEY] = {"until": (prior if keep else until).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                     "reason": str(old.get("reason")) if keep and isinstance(old, dict) else reason,
+                                     "at": now.strftime("%Y-%m-%dT%H:%M:%SZ")}
+    with contextlib.suppress(OSError, TimeoutError):
+        _update_run_state(put)
+
+
+def remember_provider_stop() -> str | None:
+    """This process's own 429 or failing streak (_PROVIDER_STOP) recorded once for every later process (_remember_cooloff:
+    RATE_LIMIT_COOLOFF_HOURS / FAILING_COOLOFF_HOURS) -> the code recorded, else None. refill() calls it when its provider work ends and
+    cycle_start after the research inbox's listing lookups. A refusal is remembered where it happens (_remember_refusal); a robots.txt
+    answer is read again by each process; a pause this process only honored (remembered by another) is never extended by it."""
+    global _COOLOFF_RECORDED
+    why = _PROVIDER_STOP
+    code = provider_stop_code(why) if why else None
+    if code not in ("rate_limited", "failing") or _COOLOFF_RECORDED == why:
+        return None
+    _remember_cooloff(code, RATE_LIMIT_COOLOFF_HOURS if code == "rate_limited" else FAILING_COOLOFF_HOURS)
+    _COOLOFF_RECORDED = why
+    return code
 
 
 def _remember_refusal(code: str) -> None:
@@ -1451,10 +1639,11 @@ def _remember_refusal(code: str) -> None:
 
 
 def provider_blocked() -> str | None:
-    """Why the listing provider is not asked now, else None: a refusal (or robots.txt) seen in this process, or a refusal an earlier
-    process recorded whose pause has not ended (the refill hook, the research-pack importer's listing_audit and pull_recent_flips all
-    read it). A remembered refusal is also handed to homeharvest_provider.mark_blocked, so nothing in this process can reach the
-    provider before the pause ends."""
+    """Why the listing provider is not asked now, else None: a refusal (or robots.txt), a 429 or a failing streak seen in this process, a
+    refusal an earlier process recorded whose pause has not ended, or a 429 / failing streak an earlier process's refill recorded whose
+    cool-off has not ended (the refill hook, the watch child, the orchestrator's refills, the research-pack importer's listing_audit and
+    pull_recent_flips all read them). A remembered refusal is also handed to homeharvest_provider.mark_blocked, so nothing in this process
+    can reach the provider before the pause ends; a remembered cool-off is this module's alone."""
     if _PROVIDER_STOP:
         return _PROVIDER_STOP
     try:
@@ -1468,6 +1657,10 @@ def provider_blocked() -> str | None:
             with contextlib.suppress(Exception):
                 hh.mark_blocked(f"provider refused earlier ({reason})", until=until.timestamp())
         return f"provider refused earlier ({reason}): paused until {until:%Y-%m-%dT%H:%MZ}"
+    cool = _remembered_cooloff()
+    if cool:                                                    # provider_stop_code reads "rate-limited" / "failing" in these words
+        reason, until = cool
+        return f"provider {'failing' if reason == 'failing' else 'rate-limited'} earlier ({reason}): paused until {until:%Y-%m-%dT%H:%MZ}"
     try:
         return hh.blocked() if hh is not None else None
     except Exception:                                           # noqa: BLE001
@@ -1497,11 +1690,130 @@ def _realtor_robots() -> tuple[bool, str]:
     return _ROBOTS
 
 
+class ProviderCallCeiling(RuntimeError):
+    """The refill's hard ceiling on listing-provider calls is reached: no request was made. Our own limit, never a provider failure."""
+
+
+# This refill's provider-call ceiling (provider_call_ceiling sets it for the run; outside a refill there is none): every homeharvest call
+# this module makes goes through _provider_scrape, which counts it and refuses one past the limit.
+_CALLS: dict[str, Any] = {"limit": None, "used": 0, "hit": False}
+# The rolling day's count (PROVIDER_CALLS_PER_DAY, every process together): whether this block's calls are recorded (a refill's dry run only
+# checks it: it writes nothing of this module's own), and whether the day's budget stopped a call ("hit") or could not be read ("error").
+_DAY: dict[str, Any] = {"record": True, "hit": False, "error": False}
+
+
+def provider_calls_left() -> float:
+    """Listing-provider calls this refill may still make (math.inf outside a refill)."""
+    lim = _CALLS["limit"]
+    return math.inf if lim is None else max(0, int(lim) - int(_CALLS["used"]))
+
+
+def _hour_key(t: datetime) -> str:
+    return t.astimezone(timezone.utc).strftime("%Y-%m-%dT%H")
+
+
+def _day_since(now: datetime | None = None) -> str:
+    """The oldest UTC hour the rolling day counts: this hour and the 23 before it."""
+    return _hour_key(_aware(now) - timedelta(hours=23))
+
+
+def provider_day_used(now: datetime | None = None) -> int:
+    """Listing-provider calls on record in the rolling 24 hours, every process of this module together (read-only; 0 with no ledger)."""
+    return int(_num(_ledger_value("SELECT COALESCE(SUM(calls), 0) FROM provider_calls WHERE hour >= ?", (_day_since(now),))) or 0)
+
+
+def _day_cap() -> int:
+    """The rolling day's allowance for the caller at hand: PROVIDER_CALLS_PER_DAY, less PROVIDER_LOOKUP_RESERVE inside a refill (a
+    provider_call_ceiling block), so the refills never take the listing lookups' last calls. Read at call time (tests change it)."""
+    reserve = int(PROVIDER_LOOKUP_RESERVE) if _CALLS["limit"] is not None else 0
+    return max(0, int(PROVIDER_CALLS_PER_DAY) - reserve)
+
+
+def provider_day_left(now: datetime | None = None) -> int:
+    """Listing-provider calls the caller at hand may still make in the rolling day (read-only)."""
+    return max(0, _day_cap() - provider_day_used(now))
+
+
+def _claim_provider_call() -> bool | None:
+    """Take one call from the rolling day's allowance BEFORE the request (a crash can never overrun it): True = taken, False = the day's
+    budget is spent, None = the ledger could not be read or written (the call is then not made: fail closed). Rows older than 48 hours
+    are dropped on the way. The real clock: Realtor.com sees real requests."""
+    now = datetime.now(timezone.utc)
+    try:
+        con = _ledger()
+    except (sqlite3.Error, OSError):
+        return None
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        used = int(con.execute("SELECT COALESCE(SUM(calls), 0) FROM provider_calls WHERE hour >= ?", (_day_since(now),)).fetchone()[0] or 0)
+        if used >= _day_cap():
+            con.execute("ROLLBACK")
+            return False
+        hour = _hour_key(now)
+        row = con.execute("SELECT calls FROM provider_calls WHERE hour=?", (hour,)).fetchone()
+        con.execute("INSERT OR REPLACE INTO provider_calls VALUES (?,?)", (hour, int(row[0] if row else 0) + 1))
+        con.execute("DELETE FROM provider_calls WHERE hour < ?", (_hour_key(now - timedelta(hours=48)),))
+        con.execute("COMMIT")
+        return True
+    except sqlite3.Error:
+        with contextlib.suppress(sqlite3.Error):
+            con.execute("ROLLBACK")
+        return None
+    finally:
+        con.close()
+
+
+def _calls_room(n: int = 1) -> bool:
+    """Is there room for `n` more provider calls under this refill's ceiling AND in the rolling day's budget (read-only)? A no marks which
+    one stopped it (_CALLS["hit"] / _DAY["hit"], counted in the refill's line)."""
+    if provider_calls_left() < n:
+        _CALLS["hit"] = True
+        return False
+    if provider_day_left() < n:
+        _DAY["hit"] = True
+        return False
+    return True
+
+
+@contextlib.contextmanager
+def provider_call_ceiling(limit: int | None, *, record: bool = True) -> Iterator[dict[str, Any]]:
+    """At most `limit` listing-provider calls inside the block (None: no ceiling); yields the live counter {"limit", "used", "hit"}. The
+    previous ceiling comes back afterwards, so a refill never leaves one behind for another caller in the same process. `record` False (a
+    refill's dry run) checks the rolling day's budget without recording the block's calls in it."""
+    saved, saved_day = dict(_CALLS), dict(_DAY)
+    _CALLS.update(limit=None if limit is None else max(0, int(limit)), used=0, hit=False)
+    _DAY.update(record=bool(record), hit=False, error=False)
+    try:
+        yield _CALLS
+    finally:
+        _CALLS.clear()
+        _CALLS.update(saved)
+        _DAY.clear()
+        _DAY.update(saved_day)
+
+
+def _provider_scrape(**kwargs: Any) -> list[dict[str, Any]]:
+    """homeharvest_provider._scrape (its own throttle and 403 handling), counted against the refill's ceiling and claimed in the rolling
+    day's budget first (_claim_provider_call; not recorded inside a dry refill): past either, or with a ledger that can't be written,
+    nothing is asked (ProviderCallCeiling: our own limit, never a provider failure). The one way this module asks the listing provider
+    anything."""
+    from engine import homeharvest_provider as hh
+    if not _calls_room(1):
+        raise ProviderCallCeiling("the listing-provider call ceiling (the run's or the day's) is reached")
+    if _DAY["record"]:
+        took = _claim_provider_call()
+        if not took:
+            _DAY["hit" if took is False else "error"] = True
+            raise ProviderCallCeiling("the day's listing-provider budget is spent" if took is False else "the provider-call ledger is unreadable")
+    _CALLS["used"] += 1
+    return hh._scrape(**kwargs)
+
+
 def _fetch_for_sale(zip_code: str, lo: int, hi: int, limit: int) -> list[dict[str, Any]]:
     """One server-side filtered search (for sale, our types, the band, pending left out) for a ZIP; normalized, one row per property."""
     from engine import homeharvest_provider as hh
-    raw_rows = hh._scrape(location=zip_code, listing_type="for_sale", property_type=list(HH_TYPES), price_min=int(lo), price_max=int(hi),
-                          exclude_pending=True, limit=int(limit))
+    raw_rows = _provider_scrape(location=zip_code, listing_type="for_sale", property_type=list(HH_TYPES), price_min=int(lo),
+                                price_max=int(hi), exclude_pending=True, limit=int(limit))
     best: dict[str, dict[str, Any]] = {}
     for r in (hh._normalize(x, "for_sale") for x in raw_rows):
         k = str(r.get("property_id") or r.get("url") or r.get("address"))
@@ -1543,8 +1855,8 @@ def _fetch_sold(zip_code: str, days: int, limit: int) -> list[dict[str, Any]]:
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             try:
-                page = hh._scrape(location=zip_code, listing_type="sold", past_days=int(days), property_type=list(HH_TYPES), limit=size,
-                                  **({"offset": offset} if offset else {}))
+                page = _provider_scrape(location=zip_code, listing_type="sold", past_days=int(days), property_type=list(HH_TYPES),
+                                        limit=size, **({"offset": offset} if offset else {}))
             except Exception as exc:
                 if rows and not _blocked_exc(exc):
                     kind = _exc_kind(exc)
@@ -1569,7 +1881,12 @@ def _fetch_sold(zip_code: str, days: int, limit: int) -> list[dict[str, Any]]:
 
 def _fetch_address(location: str) -> list[dict[str, Any]]:
     from engine import homeharvest_provider as hh
-    return [hh._normalize(x, "for_sale") for x in hh._scrape(location=location, listing_type="for_sale", limit=10)]
+    return [hh._normalize(x, "for_sale") for x in _provider_scrape(location=location, listing_type="for_sale", limit=10)]
+
+
+def sold_pages_per_pull() -> int:
+    """Provider calls one full sold pull may make (SOLD_PULL_LIMIT rows, SOLD_PAGE a call): a pull starts only with that much ceiling left."""
+    return max(1, math.ceil(int(SOLD_PULL_LIMIT) / int(SOLD_PAGE)))
 
 
 def _blocked_exc(exc: BaseException) -> bool:
@@ -1605,7 +1922,8 @@ def _exc_kind(exc: BaseException) -> str:
 
 def _stop_provider(why: str, *, refusal_code: str = "") -> None:
     """No more provider requests in this process. A refusal (a ProviderBlocked: `refusal_code`) is also remembered for the next processes
-    (_remember_refusal); a robots.txt answer, a 429 or a failing streak is not (it is read again by each process)."""
+    here (_remember_refusal); a 429 or a failing streak is remembered for them when the refill's provider work ends (or after the cycle
+    start's lookups: remember_provider_stop); a robots.txt answer is read again by each process."""
     global _PROVIDER_STOP
     _PROVIDER_STOP = why[:200]
     if refusal_code:
@@ -1618,8 +1936,10 @@ def _refused(exc: BaseException) -> None:
 
 
 # Failure kinds of our own call, not of the provider: a homeharvest without the `offset` keyword raises TypeError before it sends the
-# later page's request, so a sold pull cut short that way says nothing about Realtor.com (_provider_cut_short).
-_CLIENT_SIDE = frozenset({"TypeError", "AttributeError", "KeyError", "ValueError", "IndexError", "NameError", "NotImplementedError"})
+# later page's request, so a sold pull cut short that way says nothing about Realtor.com (_provider_cut_short); the refill's own call
+# ceiling (ProviderCallCeiling) stops a pull before any request is made.
+_CLIENT_SIDE = frozenset({"TypeError", "AttributeError", "KeyError", "ValueError", "IndexError", "NameError", "NotImplementedError",
+                          "ProviderCallCeiling"})
 
 
 def _provider_answered() -> None:
@@ -1641,8 +1961,13 @@ def _provider_failed(exc: BaseException) -> None:
     """One provider request (a for-sale, sold or address search) failed after homeharvest's own retries. A refusal (ProviderBlocked)
     stops this process and is remembered for the pause (_refused); a 429 stops this process at once (asking again only digs the hole
     deeper, and a 403 would also stop the daily sniper); any other failure (a 5xx, the network, a homeharvest shape change) counts toward
-    PROVIDER_FAIL_STOP in a row, after which nothing more is asked this process. The next process starts afresh."""
+    PROVIDER_FAIL_STOP in a row, after which nothing more is asked this process. A 429 or a failing streak met by a refill (or by the
+    cycle start's lookups) is then waited out by later processes too (remember_provider_stop: RATE_LIMIT_COOLOFF_HOURS /
+    FAILING_COOLOFF_HOURS). The refill's own call ceiling or the day's budget (ProviderCallCeiling: nothing was asked) is none of these and
+    changes nothing."""
     global _PROVIDER_FAILS
+    if isinstance(exc, ProviderCallCeiling):
+        return
     if _blocked_exc(exc):
         _refused(exc)
         return
@@ -1707,8 +2032,11 @@ def units_of(row: dict[str, Any]) -> int | None:
     return stated
 
 
-def screen_listing(row: dict[str, Any], pol: dict[str, Any], *, now: datetime | None = None) -> str | None:
-    """Why a normalized listing is not a pilot candidate (a short code), else None. Pure: reads the row and the policy."""
+def screen_listing(row: dict[str, Any], pol: dict[str, Any], *, now: datetime | None = None,
+                   market: dict[str, Any] | None = None) -> str | None:
+    """Why a normalized listing is not a pilot candidate (a short code), else None. Pure: reads the row and the policy. The ask band and
+    the days on the market are the market's own where it states them (screen_numbers: `market`, else the policy's market holding the
+    row's ZIP), else the policy's."""
     ptype = str(row.get("property_type") or "").lower()
     if ptype not in HH_TYPES:
         return f"type:{ptype or 'unknown'}"
@@ -1721,14 +2049,15 @@ def screen_listing(row: dict[str, Any], pol: dict[str, Any], *, now: datetime | 
     mls = str(row.get("mls_status") or "")
     if mls and _sniper().BAD_MLS.search(mls):
         return "status"
+    lo, hi, min_dom = screen_numbers(pol, market if market is not None else _market_of_zip(pol, row.get("zip")))
     price = _num(row.get("list_price"))
-    if not price or price < pol["price_min"] or price > pol["price_max"]:
+    if not price or price < lo or price > hi:
         return "price"
     year = _num(row.get("year_built"))
     this_year = _aware(now).year
     if flags.get("is_new_construction") or _NEW_BUILD.search(str(row.get("description") or "")) or (year and year >= this_year - 1):
         return "new_construction"
-    if int(_num(row.get("days_on_market")) or 0) < int(pol["min_dom"]) and not price_cut(row):
+    if int(_num(row.get("days_on_market")) or 0) < min_dom and not price_cut(row):
         return "fresh"
     units = units_of(row)
     if units is None or units < int(pol.get("units_min", FALLBACK_UNITS[0])) or units > int(pol.get("units_max", MAX_UNITS)):
@@ -1753,22 +2082,28 @@ def candidate_units(c: dict[str, Any]) -> int | None:
     return 1 if ptype == "single_family" else 2 if ptype in ("multi_family", "duplex_triplex") else None
 
 
-def screen_candidate(c: dict[str, Any], pol: dict[str, Any], *, now: datetime | None = None) -> str | None:
+def screen_candidate(c: dict[str, Any], pol: dict[str, Any], *, now: datetime | None = None,
+                     market: dict[str, Any] | None = None) -> str | None:
     """screen_listing's checks held against a candidate that arrived already shaped (engine.rentcast_supply's), a short code or None:
     its type, the ask band, a new build, 45+ days or a cut, the unit range, REO / bank-owned / short-sale / auction evidence in its own
     fields (engine.presend_gate.reo_reasons) and an institutional seller or iBuyer in its agent, office, broker or words. The same
-    exclusions as a Realtor.com row: no supply ever comes in around them."""
+    exclusions as a Realtor.com row: no supply ever comes in around them. The band and the days are the market's own where it states them
+    (`market`, else the policy's market the candidate names, else the one holding its ZIP), else the policy's."""
     if str(c.get("property_type") or "").lower() not in HH_TYPES:
         return "type"
+    if market is None:
+        named = (pol.get("markets") or {}).get(_market_key(c.get("market"))) if c.get("market") else None
+        market = named if isinstance(named, dict) else _market_of_zip(pol, c.get("zip"))
+    lo, hi, min_dom = screen_numbers(pol, market)
     ask = _num(c.get("ask"))
-    if not ask or ask < pol["price_min"] or ask > pol["price_max"]:
+    if not ask or ask < lo or ask > hi:
         return "price"
     text = str(c.get("description") or "")
     raw = c.get("raw") if isinstance(c.get("raw"), dict) else {}
     year = _num(c.get("year_built"))
     if (raw.get("flags") or {}).get("is_new_construction") or _NEW_BUILD.search(text) or (year and year >= _aware(now).year - 1):
         return "new_construction"
-    if int(_num(c.get("dom")) or 0) < int(pol["min_dom"]) and c.get("price_cut") is not True:
+    if int(_num(c.get("dom")) or 0) < min_dom and c.get("price_cut") is not True:
         return "fresh"
     units = candidate_units(c)
     if units is None or units < int(pol.get("units_min", FALLBACK_UNITS[0])) or units > int(pol.get("units_max", MAX_UNITS)):
@@ -1823,11 +2158,29 @@ def _zip_order(market: dict[str, Any]) -> list[str]:
     return zips[start:] + zips[:start]
 
 
-def pull_listings(market_key: str, *, limit: int = 60, deadline: float | None = None, advance_cursor: bool = True) -> list[dict[str, Any]]:
+def _for_sale_key(zip_code: str, lo: int, hi: int, dom: int) -> str:
+    """The ledger cache key of a ZIP's screened for-sale answer: the ZIP, the server-side band and the days on the market it was screened with."""
+    return f"{FOR_SALE_CACHE_KEY}{zip_code}:{int(lo)}-{int(hi)}:{int(dom)}"
+
+
+def _bump(stats: dict[str, int] | None, key: str) -> None:
+    if stats is not None:
+        stats[key] = stats.get(key, 0) + 1
+
+
+def pull_listings(market_key: str, *, limit: int = 60, deadline: float | None = None, advance_cursor: bool = True, use_cache: bool = False,
+                  store: bool = False, stats: dict[str, int] | None = None) -> list[dict[str, Any]]:
     """Pilot candidates in one market, best first (a price cut, then the longest on the market): ZIP by ZIP from a rotating cursor
     until `limit` candidates or the ZIP list is done. Robots.txt first; a ProviderBlocked, a 429 or PROVIDER_FAIL_STOP failed requests
-    in a row (_provider_failed) stop this and every later pull in the process. Rows from another state or another ZIP than the market's
-    are dropped."""
+    in a row (_provider_failed) stop this and every later pull in the process, and the refill's call ceiling or the rolling day's budget
+    (provider_call_ceiling, PROVIDER_CALLS_PER_DAY) stops the ZIP loop before a request past it. Rows from another state or another ZIP
+    than the market's are dropped. The server-side band and the screen are the market's own where it states them (screen_numbers: a tier 3
+    market's $50K-$195K and 60 days).
+    The refill's for-sale cache (2026-12-04 review: each night refill had asked every ZIP page again): with `use_cache`, a ZIP whose
+    screened answer the ledger kept less than FOR_SALE_CACHE_HOURS ago (_for_sale_key: the ZIP, the band, the days) is served from it with
+    no request (each candidate screened again: screen_candidate, so a narrower policy holds at once), and with `store` every ZIP asked keeps
+    its screened candidates there (the refill passes store=not dry: a dry run reads the cache, never writes it). A cache hit still moves the
+    ZIP cursor. `stats` (a dict) counts for_sale_cache_hits / for_sale_cached."""
     pol = policy()
     market = pol["markets"].get(_market_key(market_key))
     if not market or provider_blocked():
@@ -1836,14 +2189,35 @@ def pull_listings(market_key: str, *, limit: int = 60, deadline: float | None = 
     if not ok:
         _stop_provider(f"robots: {why}")
         return []
+    lo, hi, _dom = screen_numbers(pol, market)
     zips = set(market["zips"])
     out: dict[str, dict[str, Any]] = {}
     pulled = 0
+
+    def add(c: dict[str, Any]) -> None:
+        key = _na().normalize_street(c.get("street")) + "|" + str(c.get("zip") or "")
+        if c.get("street") and key not in out:
+            out[key] = c
+
     for z in _zip_order(market):
-        if len(out) >= limit or (deadline is not None and time.monotonic() > deadline) or provider_blocked():
+        if len(out) >= limit or (deadline is not None and time.monotonic() > deadline):
+            break
+        cache_key = _for_sale_key(z, lo, hi, _dom)
+        hit = _cached(cache_key, max_age_days=FOR_SALE_CACHE_HOURS / 24.0) if use_cache else None
+        if isinstance(hit, list):                               # asked under FOR_SALE_CACHE_HOURS ago: no request, no call counted
+            pulled += 1
+            _bump(stats, "for_sale_cache_hits")
+            for c in hit:
+                if (isinstance(c, dict) and str(c.get("state") or "").upper() == market["state"] and str(c.get("zip") or "")[:5] in zips
+                        and screen_candidate(c, pol, market=market) is None):
+                    add(c)
+            continue
+        if provider_blocked() or not _calls_room(1):
             break
         try:
-            rows = _fetch_for_sale(z, pol["price_min"], pol["price_max"], PER_ZIP_LIMIT)
+            rows = _fetch_for_sale(z, lo, hi, PER_ZIP_LIMIT)
+        except ProviderCallCeiling:                             # nothing was asked: the ceiling stops this market's loop
+            break
         except Exception as exc:                                # noqa: BLE001 - one ZIP failing never stops the market; a refusal does
             _provider_failed(exc)
             if _blocked_exc(exc):
@@ -1852,14 +2226,20 @@ def pull_listings(market_key: str, *, limit: int = 60, deadline: float | None = 
             continue
         _provider_answered()
         pulled += 1
+        kept: list[dict[str, Any]] = []
         for row in rows:
             if str(row.get("state") or "").upper() != market["state"] or re.sub(r"\D", "", str(row.get("zip") or ""))[:5] not in zips:
                 continue
-            if screen_listing(row, pol) is None:
+            if screen_listing(row, pol, market=market) is None:
                 c = _candidate(row, market)
-                key = _na().normalize_street(c["street"]) + "|" + c["zip"]
-                if c["street"] and key not in out:
-                    out[key] = c
+                kept.append(c)
+                add(c)
+        if store:
+            try:
+                _store(cache_key, kept)
+                _bump(stats, "for_sale_cached")
+            except (sqlite3.Error, OSError, TypeError, ValueError):     # a cache that can't be written only costs a request next time
+                pass
     if advance_cursor and pulled:
         mk = market["key"]
         n = len(market["zips"])
@@ -2057,8 +2437,8 @@ def listing_lookup(street: str, city: str, state: str, zip_code: str) -> dict[st
     each answer an exact match wins over a loose one, whatever the provider's order (the front house "123 Oak St" listed before the rear
     house "123 1/2 Oak St" never lends the rear house its evidence). "ok" carries the evidence (_audit_of) and the listing's OWN city /
     state / ZIP in "matched" (a suburb's postal city the caller may not have had). "no_record" only when every search answered and none
-    matched; a provider exception, a pause after a refusal or a robots.txt refusal is "error" with the exception's name or a short code
-    (retryable: never read as "the listing is gone")."""
+    matched; a provider exception, a pause after a refusal, a robots.txt refusal or the refill's call ceiling ("call_ceiling") is "error"
+    with the exception's name or a short code (retryable: never read as "the listing is gone")."""
     out: dict[str, Any] = {"status": "error", "audit": None, "error": None, "matched": None}
     if provider_blocked():
         out["error"] = "provider_paused"
@@ -2075,6 +2455,9 @@ def listing_lookup(street: str, city: str, state: str, zip_code: str) -> dict[st
     if len(zip5) == 5:
         queries.append(f"{_street_line(street)} {zip5}")
     for query in dict.fromkeys(queries):
+        if not _calls_room(1):                                  # the refill's call ceiling: not asked, retryable like any error
+            out["error"] = "call_ceiling"
+            return out
         try:
             rows = _fetch_address(query)
         except Exception as exc:                                # noqa: BLE001 - a failed search says nothing about the listing: retry later
@@ -2580,12 +2963,14 @@ class SoldComps:
     radius keeps only the sales within a mile."""
 
     def __init__(self, now: datetime, *, dry: bool = False, deadline: float | None = None,
-                 markets: dict[str, dict[str, Any]] | None = None) -> None:
+                 markets: dict[str, dict[str, Any]] | None = None, pull_cap: int | None = None) -> None:
         self.now, self.dry, self.deadline, self.markets = _aware(now), dry, deadline, markets or {}
+        # sold pulls this run may make: SOLD_PULLS_PER_RUN (read when the run starts), twice that overnight (refill passes pull_cap)
+        self.pull_cap = SOLD_PULLS_PER_RUN if pull_cap is None else max(0, int(pull_cap))
         self.pulls = 0                                  # provider requests for sold rows this run (a failed one counts: it was asked)
         self.neighbor_pulls = 0                         # of those, a neighbouring ZIP pulled for a house its own ZIP left without a value
         self.cache_hits = 0                             # ZIPs served from the ledger's cache
-        self.skipped: dict[str, int] = {}               # pulls not made, by reason (deadline, provider, robots, cap, neighbor_cap)
+        self.skipped: dict[str, int] = {}               # pulls not made, by reason (deadline, provider, robots, cap, neighbor_cap, ceiling)
         self.failed: dict[str, int] = {}                # pulls that returned nothing, by exception name (_exc_kind: never a message)
         self.incomplete = 0                             # pulls cut short after some pages (used this run, never cached)
         self.incomplete_kinds: dict[str, int] = {}      # ... by the failed page's exception name
@@ -2606,10 +2991,12 @@ class SoldComps:
             return "deadline"
         if provider_blocked():
             return "provider"
-        if self.pulls >= SOLD_PULLS_PER_RUN:
+        if self.pulls >= self.pull_cap:
             return "cap"
         if neighbor and self.neighbor_pulls >= NEIGHBOR_PULLS_PER_RUN:
             return "neighbor_cap"
+        if not _calls_room(sold_pages_per_pull()):             # a pull starts only when all its pages fit under the refill's call ceiling
+            return "ceiling"
         return None
 
     def rows(self, zip_code: Any, *, fetch: bool = True, neighbor: bool = False) -> list[dict[str, Any]]:
@@ -2650,6 +3037,12 @@ class SoldComps:
             self.incomplete += 1
             self.incomplete_kinds[kind] = self.incomplete_kinds.get(kind, 0) + 1
             _provider_cut_short(exc)
+        except ProviderCallCeiling:                             # nothing was asked (the refill's call ceiling): a skip, never a failure
+            self._asked.discard(z)
+            self.pulls -= 1
+            self.neighbor_pulls -= int(neighbor)
+            self.skipped["ceiling"] = self.skipped.get("ceiling", 0) + 1
+            return []
         except Exception as exc:                                # noqa: BLE001 - this ZIP's houses wait for the next run; a refusal, a 429
             kind = _exc_kind(exc)                               # or a failing streak stops every later request (_provider_failed)
             self.failed[kind] = self.failed.get(kind, 0) + 1
@@ -3832,18 +4225,21 @@ def rentcast_topup(market: dict[str, Any], *, now: datetime, dry: bool, reason: 
             and _zip5(r.get("zip")) in zips] if isinstance(rows, list) else []                                          # state and ZIPs only
 
 
-def refill_quotas(room: int, market_keys: list[str]) -> dict[str, int]:
-    """How many new items each market may take first in one refill: engine.quant_pricing.pilot_refill_quota (the tier 1 markets share
-    queue.tier1_share of the room, the tier 2 markets the rest), else (it raises, returns nothing, or no policy is active and it splits
-    evenly anyway) the even split ceil(room / n) the refill always used. A key it leaves out, or a value that is not a whole number,
-    gets the even share. The refill still stops at the room, and leftover room goes to candidates already pulled from every market."""
+def refill_quotas(room: int, market_keys: list[str], *, spillover: bool = False) -> dict[str, int]:
+    """How many new items each market may take in one pass of a refill: engine.quant_pricing.pilot_refill_quota (first pass: the tier 1
+    markets share queue.tier1_share of the room, the tier 2 markets the rest, a spillover market 0; spillover=True: the room the first
+    pass left, split among the spillover markets), else (it raises, returns nothing, or no policy is active and it splits evenly anyway)
+    the even split ceil(room / n) the refill always used. A key it leaves out, or a value that is not a whole number, gets the even
+    share. The refill passes only the markets of the pass at hand (refill never hands a spillover market to the first pass, so even the
+    even split can't give one first-pass room); a market whose quota is 0 is not pulled in that pass. The refill still stops at the
+    room, and leftover room goes to candidates already pulled."""
     keys = list(dict.fromkeys(str(k) for k in market_keys if k))
     even = max(1, math.ceil(max(0, int(room)) / max(1, len(keys))))
     got: Any = None
     try:
         from engine import quant_pricing as qp
-        got = qp.pilot_refill_quota(int(room), keys)
-    except Exception:                                           # noqa: BLE001 - a broken policy reader: the even split
+        got = qp.pilot_refill_quota(int(room), keys, spillover=True) if spillover else qp.pilot_refill_quota(int(room), keys)
+    except Exception:                                           # noqa: BLE001 - a broken policy reader (or one without spillover): even
         got = None
     if not isinstance(got, dict) or not got:
         return {k: even for k in keys}
@@ -3866,6 +4262,125 @@ def eligible_depth(ctx: Any, now: datetime, target: int) -> int:
         if (attempts.get(it.get("id") or it.get("street_key")) or 0) < na.MAX_ATTEMPTS and eligible_refusal(gated_refusal(it, ctx, now)):
             eligible += 1
     return eligible
+
+
+# -- how big a refill is, and how deep the queue is kept (2026-12-04: the daily cold capacity grows past 300 a day) ---------------------
+def is_overnight(now: datetime) -> bool:
+    """8 PM-8 AM Eastern (OVERNIGHT_HOURS, the orchestrator's NIGHT shift): the hours a refill may add more and pull deeper."""
+    t = _aware(now).astimezone(ET)
+    hm = (t.hour, t.minute)
+    return hm >= OVERNIGHT_HOURS[0] or hm < OVERNIGHT_HOURS[1]
+
+
+def refill_limits(now: datetime) -> dict[str, Any]:
+    """A refill's size by the clock: {"overnight", "max_new", "pull_multiple", "sold_pulls", "provider_calls", "budget_seconds"}.
+    By day: the policy's queue.max_new_per_refill, each market's listing pull as it is, SOLD_PULLS_PER_RUN sold pulls,
+    PROVIDER_CALLS_PER_RUN listing-provider calls and REFILL_BUDGET_SECONDS. Overnight (is_overnight): queue.overnight_max_new_per_refill
+    (never under the day's number, never above MAX_NEW_CAP), each market's listing pull limit x queue.overnight_pull_multiple,
+    SOLD_PULLS_PER_RUN x SOLD_PULLS_OVERNIGHT_MULTIPLE, PROVIDER_CALLS_PER_RUN_OVERNIGHT and REFILL_BUDGET_SECONDS_OVERNIGHT.
+    refill() applies all but the budget itself, keyed on its own `now`, so the orchestrator's night refills get them too; the budget is
+    what the hooks pass (a caller that names its own budget, as the orchestrator does, keeps it). The module's numbers are read at call
+    time, so a test may change them."""
+    q = policy()["queue"]
+    day_new = max(0, min(int(q.get("max_new", FALLBACK_QUEUE["max_new"])), MAX_NEW_CAP))
+    if not is_overnight(now):
+        return {"overnight": False, "max_new": day_new, "pull_multiple": 1.0, "sold_pulls": int(SOLD_PULLS_PER_RUN),
+                "provider_calls": int(PROVIDER_CALLS_PER_RUN), "budget_seconds": int(REFILL_BUDGET_SECONDS)}
+    night_new = int(q.get("overnight_max_new_per_refill", QUEUE_KNOBS["overnight_max_new_per_refill"][0]))
+    return {"overnight": True, "max_new": max(day_new, min(night_new, MAX_NEW_CAP)),
+            "pull_multiple": float(q.get("overnight_pull_multiple", QUEUE_KNOBS["overnight_pull_multiple"][0])),
+            "sold_pulls": int(SOLD_PULLS_PER_RUN) * SOLD_PULLS_OVERNIGHT_MULTIPLE,
+            "provider_calls": int(PROVIDER_CALLS_PER_RUN_OVERNIGHT), "budget_seconds": int(REFILL_BUDGET_SECONDS_OVERNIGHT)}
+
+
+def refill_budget_seconds(now: datetime) -> int:
+    """The time a hook gives its refill: 60 minutes overnight, 40 by day (refill_limits)."""
+    return int(refill_limits(now)["budget_seconds"])
+
+
+def pull_limit(quota: int, multiple: float = 1.0) -> int:
+    """How many candidates a market's listing pull looks for, given its quota in this pass: 4 x the quota and at least 20 (enough to
+    rank and to leave some for the leftover backfill), times the overnight pull multiple."""
+    return int(math.ceil(max(20, 4 * max(0, int(quota))) * max(1.0, float(multiple))))
+
+
+def _orchestrator() -> Any:
+    """scripts/capacity_orchestrator.py (the 24/7 capacity loop), loaded the way the sender is; raises when it can't be imported."""
+    return _script("capacity_orchestrator")
+
+
+def next_cold_opening(now: datetime) -> datetime:
+    """The next cold-window opening AFTER `now`, i.e. the start of the next send day's cold mail: the sender's own next_window_start
+    (moved to the following opening while today's window is open: today's capacity is already being spent); the next weekday 9:00 AM ET
+    with a sender that has no such helper."""
+    na = _na()
+    n = _aware(now).astimezone(ET)
+    fn = getattr(na, "next_window_start", None)
+    if callable(fn):
+        t = fn(n)
+        return fn(t + timedelta(days=1)) if t <= n else t
+    t = n.replace(hour=9, minute=0, second=0, microsecond=0)
+    if t <= n:
+        t += timedelta(days=1)
+    while t.weekday() >= 5:
+        t += timedelta(days=1)
+    return t
+
+
+def next_day_capacity(now: datetime) -> int:
+    """The mailboxes' cold-send capacity at the next cold-window opening: national_autopilot.account_cap summed over every mailbox
+    load_accounts() lists that is neither held (held_mailboxes) nor paused (pause_active) then. Read-only: the sender's state is loaded,
+    never written. Partner and buyer notes share these per-mailbox caps with the deal openers; the whole cap is used anyway (the queue is
+    sized for the most deal openers the mailboxes could send). Raises on any failure (refill_target turns that into its floor)."""
+    na = _na()
+    when = next_cold_opening(now)
+    st = na.load_state()
+    held = set(na.held_mailboxes() or {})
+    total = 0
+    for account in na.load_accounts():
+        if account.id in held or na.pause_active(st, when, account.id):
+            continue
+        total += max(0, int(na.account_cap(account, st, when)))
+    return total
+
+
+def refill_target(now: datetime) -> dict[str, Any]:
+    """How deep the queue is kept, -> {"target", "floor", "next_day_cap", "multiple", "source"}. Read-only: it never writes the sender's
+    state or the orchestrator's status file. Whatever the source, queue.target_depth is the floor and queue.target_depth_max the ceiling
+    (config/pilot_policy.yaml: "never above target_depth_max"), so a max lowered to save verifier and contact credit binds every hook and
+    watch refill.
+      "orchestrator"  scripts/capacity_orchestrator.py imports: its own night_target(state, now) = max(NIGHT_FLOOR, NIGHT_MULTIPLE x the
+                      next send day's mailbox ceiling) held to those two knobs, so with the shipped knobs (150 / 1000) the hooks and the
+                      orchestrator keep the queue to one number. "floor" is the floor that holds (the orchestrator's NIGHT_FLOOR raised to
+                      queue.target_depth, never above queue.target_depth_max); multiple and next_day_cap are the orchestrator's
+                      NIGHT_MULTIPLE and its ceiling at its next_send_day.
+      "capacity"      otherwise: min(queue.target_depth_max, max(queue.target_depth, ceil(queue.capacity_multiple x next_day_capacity))).
+      "floor"         any failure on the way: queue.target_depth (next_day_cap None)."""
+    now = _aware(now)                                           # a naive time is Eastern, here and in the orchestrator's math
+    q = policy()["queue"]
+    floor = max(0, int(q.get("target_depth", FALLBACK_QUEUE["target_depth"])))
+    multiple = float(q.get("capacity_multiple", QUEUE_KNOBS["capacity_multiple"][0]))
+    top = max(1, int(q.get("target_depth_max", QUEUE_KNOBS["target_depth_max"][0])))
+    try:
+        orch = _orchestrator()
+        st = (getattr(orch, "na", None) or _na()).load_state()
+        night = int(orch.night_target(st, now))
+        return {"target": min(top, max(floor, night)), "floor": min(top, max(floor, int(orch.NIGHT_FLOOR))),
+                "next_day_cap": int(orch.ceiling(st, orch.next_send_day(now))), "multiple": float(orch.NIGHT_MULTIPLE),
+                "source": "orchestrator"}
+    except Exception:                                           # noqa: BLE001 - not installed or broken: this module's own numbers
+        pass
+    try:
+        cap = next_day_capacity(now)
+        return {"target": min(top, max(floor, math.ceil(multiple * cap - 1e-9))), "floor": floor, "next_day_cap": cap,
+                "multiple": multiple, "source": "capacity"}
+    except Exception:                                           # noqa: BLE001 - the sender's state or caps can't be read: the floor
+        return {"target": min(top, floor), "floor": floor, "next_day_cap": None, "multiple": multiple, "source": "floor"}
+
+
+def _verified_comp_arv(uw: Any) -> bool:
+    """Did the underwriting value the house from sold comps (comps_arv's renovated or percentile method), never an estimate?"""
+    return isinstance(uw, dict) and uw.get("arv_source") in ARV_METHODS and _num(uw.get("arv")) is not None
 
 
 def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bool = False, dry: bool = False,
@@ -3893,8 +4408,21 @@ def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bo
     lookup not started: a dry run, the per-run cap, under 120 s left, the e-mail verifier failed earlier in this run, looked up inside its
     retry window), verifier_unavailable (the verifier could not answer for the listing's own address, or for the address its last lookup
     found: held for a later run, nothing written), sms_upgraded (an agent's pending texts marked upgraded when a found address moved them to
-    e-mail), rentcast_candidates (RentCast top-up candidates added to a thin or paused market), ...}. A broken sold pull never looks like a
-    thin market. Markets are worked tier 1 first with refill_quotas; candidates inside a market likeliest close first (rank_candidates).
+    e-mail), rentcast_candidates (RentCast top-up candidates added to a thin or paused market), overnight (0 | 1), max_new (the run's
+    effective cap), provider_calls / provider_call_limit (listing-provider calls made / allowed this run), provider_ceiling_hit (1 when
+    the ceiling stopped a call), markets_worked (markets given room this run), spillover_markets / spillover_appended (tier 3 markets
+    worked / items they added), ...}.
+    A broken sold pull never looks like a thin market.
+    Markets (2026-12-04): the first pass works the tier 1-2 markets, tier 1 first, with refill_quotas (a market whose quota is 0 is not
+    pulled, not one request spent on it), then the leftover backfill from the candidates already pulled; a tier 1-2 market the first pass
+    gave no room (a very small room) is pulled next with the room left. Only then, with room and time left, the spillover (tier 3)
+    markets are pulled with refill_quotas(left, spillover=True), under their own price band and days on the market (screen_numbers), with
+    no RentCast top-up, and only a house valued from sold comps (_verified_comp_arv) is appended. Candidates inside a market likeliest
+    close first (rank_candidates).
+    Overnight (8 PM-8 AM ET, is_overnight; refill_limits): max_new is raised to queue.overnight_max_new_per_refill, each market's pull limit
+    is x queue.overnight_pull_multiple and the sold pulls doubled. Every run holds a hard ceiling on listing-provider calls
+    (provider_call_ceiling: PROVIDER_CALLS_PER_RUN, PROVIDER_CALLS_PER_RUN_OVERNIGHT) on top of the provider's own throttle; the first
+    refusal or rate limit still stops it. `budget_seconds` is the caller's (the hooks pass refill_budget_seconds).
     An agent whose phone asked us to stop (do_not_contact_phones) is "stopped" before any lookup, e-mail or text; nobody is texted while
     the same agent is being e-mailed (a found address already queued or sent, or one this run appended: "duplicates").
     `ctx`: a sender Context already built for this run (the watch child reuses the one its depth count read Gmail Sent for)."""
@@ -3908,6 +4436,9 @@ def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bo
                               "retail": 0, "arv_comps": 0, "sold_pulls": 0, "sold_neighbor_pulls": 0, "sold_cache_hits": 0, "sold_failed": 0,
                               "sold_incomplete": 0, "sold_skipped": 0, "excluded_area": 0, "contact_lookups": 0, "contact_found": 0,
                               "verifier_unavailable": 0, "dry": dry}
+    limits = refill_limits(now)                                 # by day or overnight (8 PM-8 AM): the size of this run, keyed on its `now`
+    overnight = bool(limits["overnight"])
+    counts["overnight"] = int(overnight)
     if ctx is None:
         try:
             ctx = _context(live)
@@ -3916,7 +4447,10 @@ def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bo
             counts["budget"] = budget_status(now)
             return counts
     lists = _hold_lists()
-    target, cap_new = max(0, int(target_depth)), max(0, min(int(max_new), MAX_NEW_CAP))
+    # Overnight the caller's max_new is raised to the overnight number (a caller's room still ends at its target_depth), never past the cap.
+    target = max(0, int(target_depth))
+    cap_new = max(0, min(max(int(max_new), int(limits["max_new"])) if overnight else int(max_new), MAX_NEW_CAP))
+    counts["max_new"] = cap_new
     eligible = eligible_depth(ctx, now, target)
     counts["eligible_before"] = counts["eligible_after"] = eligible
     room = max(0, min(cap_new, target - eligible))
@@ -3936,11 +4470,12 @@ def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bo
     seen = _seen_sets(ctx)
     markets = [m for m in pol["markets"].values() if not _market_gated(m)]
     counts["markets_gated"] = len(pol["markets"]) - len(markets)
-    markets.sort(key=lambda m: int(m.get("tier") or 2))         # tier 1 first; a stable sort keeps the file's order within a tier
-    quotas = refill_quotas(room, [m["key"] for m in markets])
-    pending: dict[str, list[dict[str, Any]]] = {}
+    markets.sort(key=market_tier)                               # tier 1 first; a stable sort keeps the file's order within a tier
+    first_pass = [m for m in markets if not spillover(m)]       # tiers 1-2
+    spill_pass = [m for m in markets if spillover(m)]           # tier 3: only the room tiers 1-2 leave
+    pulled: set[str] = set()                                    # markets asked this run: none is pulled twice
     new_count = 0
-    sold = SoldComps(now, dry=dry, deadline=deadline, markets=pol["markets"])
+    sold = SoldComps(now, dry=dry, deadline=deadline, markets=pol["markets"], pull_cap=limits["sold_pulls"])
     today = now.astimezone(ET).date()
     lookup_cap = contact_lookup_cap()
     lookups = {"made": 0}
@@ -3994,6 +4529,9 @@ def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bo
             counts["arv_comps"] += 1
         if verdict_uw != "ok":
             return {"needs_comps": "needs_comps", "not_viable": "not_viable"}.get(verdict_uw, "errors")
+        home = (pol["markets"].get(_market_key(c.get("market"))) if c.get("market") else None) or _market_of_zip(pol, c.get("zip"))
+        if spillover(home) and not _verified_comp_arv(uw):
+            return "needs_comps"                                # a spillover house only on a value from sold comps, never an estimate
         email, verdict = to0, None
         if email:
             verdict = verify_email(email)
@@ -4162,51 +4700,73 @@ def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bo
         if code in counts and code not in ("appended", "sms_only", "quarantined"):
             counts[code] += 1
 
-    for m in markets:
-        if new_count >= room or out_of_time():                  # a paused Realtor.com no longer ends the loop: RentCast may still top up
-            break
-        quota = quotas.get(m["key"], 1)
-        cands: list[dict[str, Any]] = []
-        if not provider_blocked():
-            try:
-                cands = pull_listings(m["key"], limit=max(20, 4 * quota), deadline=deadline, advance_cursor=not dry)
-            except Exception:                                   # noqa: BLE001 - one market failing never stops the others
-                counts["errors"] += 1
-                cands = []
-        if not out_of_time() and (len(cands) < RENTCAST_THIN or provider_blocked()):   # never a paid pull the run has no time to work
-            extra = rentcast_topup(m, now=now, dry=dry, reason="paused" if provider_blocked() else "thin")
-            have = {_addr_key(c.get("street"), c.get("zip")) for c in cands}
-            for c in extra:
-                if screen_candidate(c, pol, now=now):           # the listing screen's exclusions hold for this supply too
-                    counts["rentcast_screened_out"] = counts.get("rentcast_screened_out", 0) + 1
-                    continue
-                c = {**c, "units": candidate_units(c)}          # a multi-family with no stated count is 2 units (never priced as a house)
-                k = _addr_key(c.get("street"), c.get("zip"))
-                if k and k not in have:
-                    have.add(k)
-                    cands.append(c)
-                    counts["rentcast_candidates"] = counts.get("rentcast_candidates", 0) + 1
-        cands = rank_candidates(cands, density=density, now=now)   # the likeliest closes take the quota and the contact lookups first
-        counts["sourced"] += len(cands)
-        sold.note_points(cands)                                 # where this run's listings sit: how a neighbouring ZIP is known to be near
-        taken = 0
-        rest: list[dict[str, Any]] = []
-        for c in cands:
-            if new_count >= room or out_of_time():
-                rest.append(c)
-                continue
-            if taken >= quota:
-                rest.append(c)
-                continue
-            before = new_count
-            take(c)
-            taken += new_count - before
-        pending[m["key"]] = rest
-    for m in markets:                                           # leftover room: the other candidates already pulled, best first
-        for c in pending.get(m["key"], []):
-            if new_count >= room or out_of_time():
+    def work(ms: list[dict[str, Any]], quotas: dict[str, int], *, topup: bool) -> None:
+        """One pass over these markets: each takes up to its quota (a market with none is not pulled: no request is spent on it), then
+        the leftover room goes to the candidates this pass pulled, market by market in the same order, best first."""
+        pending: dict[str, list[dict[str, Any]]] = {}
+        for m in ms:
+            if new_count >= room or out_of_time():              # a paused Realtor.com no longer ends the loop: RentCast may still top up
                 break
-            take(c)
+            quota = int(quotas.get(m["key"]) or 0)
+            if quota <= 0 or m["key"] in pulled:
+                continue
+            pulled.add(m["key"])
+            cands: list[dict[str, Any]] = []
+            if not provider_blocked():
+                try:
+                    cands = pull_listings(m["key"], limit=pull_limit(quota, limits["pull_multiple"]), deadline=deadline, advance_cursor=not dry)
+                except Exception:                               # noqa: BLE001 - one market failing never stops the others
+                    counts["errors"] += 1
+                    cands = []
+            # RentCast tops up a thin or paused tier 1-2 market only (never a spillover market), and never a paid pull the run has no time to work
+            if topup and not out_of_time() and (len(cands) < RENTCAST_THIN or provider_blocked()):
+                extra = rentcast_topup(m, now=now, dry=dry, reason="paused" if provider_blocked() else "thin")
+                have = {_addr_key(c.get("street"), c.get("zip")) for c in cands}
+                for c in extra:
+                    if screen_candidate(c, pol, now=now, market=m):     # the listing screen's exclusions hold for this supply too
+                        counts["rentcast_screened_out"] = counts.get("rentcast_screened_out", 0) + 1
+                        continue
+                    c = {**c, "units": candidate_units(c)}      # a multi-family with no stated count is 2 units (never priced as a house)
+                    k = _addr_key(c.get("street"), c.get("zip"))
+                    if k and k not in have:
+                        have.add(k)
+                        cands.append(c)
+                        counts["rentcast_candidates"] = counts.get("rentcast_candidates", 0) + 1
+            cands = rank_candidates(cands, density=density, now=now)   # the likeliest closes take the quota and the contact lookups first
+            counts["sourced"] += len(cands)
+            sold.note_points(cands)                             # where this run's listings sit: how a neighbouring ZIP is known to be near
+            taken = 0
+            rest: list[dict[str, Any]] = []
+            for c in cands:
+                if new_count >= room or out_of_time() or taken >= quota:
+                    rest.append(c)
+                    continue
+                before = new_count
+                take(c)
+                taken += new_count - before
+            pending[m["key"]] = rest
+        for m in ms:                                            # leftover room: the other candidates this pass pulled, best first
+            for c in pending.get(m["key"], []):
+                if new_count >= room or out_of_time():
+                    break
+                take(c)
+
+    with provider_call_ceiling(limits["provider_calls"]) as calls:
+        work(first_pass, refill_quotas(room, [m["key"] for m in first_pass]), topup=True)
+        later = [m for m in first_pass if m["key"] not in pulled]   # tier 1-2 markets the first pass gave no room (a very small room)
+        if later and new_count < room and not out_of_time():
+            work(later, refill_quotas(room - new_count, [m["key"] for m in later]), topup=True)
+        # The spillover markets: only the room tiers 1-2 left, only with time left, and only while the listing provider can be asked (they
+        # have no RentCast top-up, so a paused provider or a spent call ceiling leaves them nothing to do).
+        if spill_pass and new_count < room and not out_of_time() and not provider_blocked() and provider_calls_left() > 0:
+            before_spill, before_pulled = new_count, len(pulled)
+            work(spill_pass, refill_quotas(room - new_count, [m["key"] for m in spill_pass], spillover=True), topup=False)
+            counts["spillover_markets"] = len(pulled) - before_pulled
+            counts["spillover_appended"] = new_count - before_spill
+        counts.update(provider_calls=int(calls["used"]), provider_call_limit=int(calls["limit"] or 0))
+        if calls["hit"]:
+            counts["provider_ceiling_hit"] = 1
+    counts["markets_worked"] = len(pulled)
     counts.update(sold_pulls=sold.pulls, sold_neighbor_pulls=sold.neighbor_pulls, sold_cache_hits=sold.cache_hits,
                   sold_failed=sum(sold.failed.values()), sold_incomplete=sold.incomplete, sold_skipped=sum(sold.skipped.values()))
     fail_kinds = sorted(set(sold.failed) | set(sold.incomplete_kinds))
@@ -4239,11 +4799,10 @@ def _flat(counts: dict[str, Any], pacing: dict[str, Any] | None, *, prefix: str 
 
 
 @contextlib.contextmanager
-def _refill_lock() -> Iterator[bool]:
-    """state/.queue_refill.lock, non-blocking: True = this process runs the refill, False = another one (the off-hours hook or the
-    business-hours watch) holds it. Two refills never run at once."""
+def _nb_lock(name: str) -> Iterator[bool]:
+    """state/<name>, an exclusive flock taken without waiting: True = this process holds it, False = another one does."""
     state_dir().mkdir(parents=True, exist_ok=True)
-    fh = open(state_dir() / ".queue_refill.lock", "a+")
+    fh = open(state_dir() / name, "a+")
     try:
         try:
             fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -4259,15 +4818,182 @@ def _refill_lock() -> Iterator[bool]:
         fh.close()
 
 
+@contextlib.contextmanager
+def _refill_lock() -> Iterator[bool]:
+    """state/.queue_refill.lock, non-blocking: True = this process runs the refill, False = another one (the off-hours hook, the
+    business-hours watch or scripts/capacity_orchestrator.py's refill_once) holds it. Two refills never run at once."""
+    with _nb_lock(".queue_refill.lock") as mine:
+        yield mine
+
+
+@contextlib.contextmanager
+def _hook_lock() -> Iterator[bool]:
+    """state/.queue_refill_hook.lock, non-blocking: one off-hours hook at a time (a second copy says so and returns). It is not the refill
+    lock, so an orchestrator refill holding that one never stops the hook's other steps (directives, inbox, pacing, ranker, digest)."""
+    with _nb_lock(".queue_refill_hook.lock") as mine:
+        yield mine
+
+
 def rerank(now: datetime) -> dict[str, Any]:
     """engine.close_probability.rerank_queue(now), live, over this process's repeat company buyers too (the density build_deal_item scored
-    with) -> {"reranked": changed items} or {"rerank_error": <exception name>}."""
+    with) -> {"reranked": changed items} or {"rerank_error": <exception name>}. Safe beside a running refill: rerank_queue re-reads and
+    writes the queue under the sender's own queue lock, the one append_items takes."""
     try:
         from engine import close_probability as cp
         res = cp.rerank_queue(now, extra_buyers=_repeat_buyer_rows())
         return {"reranked": int(_num((res or {}).get("changed")) or 0)}
     except Exception as exc:                                    # noqa: BLE001 - the ranking is an improvement, never a stop
         return {"rerank_error": type(exc).__name__}
+
+
+# -- the capacity orchestrator and the cycle start (2026-12-04) ------------------------------------------------------------------------
+def orchestrator_status_path() -> Path:
+    """state/orchestrator_status.json, the file scripts/capacity_orchestrator.py writes on every tick (ORCHESTRATOR_STATUS_PATH for tests)."""
+    return Path(os.environ.get("ORCHESTRATOR_STATUS_PATH") or ROOT / "state" / "orchestrator_status.json")
+
+
+def _orchestrator_status() -> dict[str, Any] | None:
+    """scripts/capacity_orchestrator.py's status file as a mapping; None when it is missing, unreadable or not a mapping (read-only)."""
+    try:
+        doc = json.loads(orchestrator_status_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def orchestrator_active(now: datetime) -> bool:
+    """Is scripts/capacity_orchestrator.py running the refills (wholesale-orchestrator.timer, 10 minutes after each tick ends)? Its status
+    file's updated_at (stamped when a tick STARTS) or finished_at (written when it ends: the next tick starts within 10 minutes) is under
+    ORCHESTRATOR_FRESH_MINUTES old (a stamp up to 5 minutes ahead of `now` is the same tick), or a tick is still at work: its finished_at is
+    older than its updated_at and that tick started under ORCHESTRATOR_TICK_MAX_MINUTES ago (a 35-minute night refill, a night buyer round
+    or a blitz round outlasts the 30 minutes, and the hooks must not refill around it). Read-only; a missing, unreadable or stale file = no
+    (the hooks then refill themselves, under the refill lock the orchestrator shares)."""
+    doc = _orchestrator_status()
+    at = _parse_utc(doc.get("updated_at")) if doc else None
+    if doc is None or at is None:
+        return False
+    done = _parse_utc(doc.get("finished_at"))
+    n = _aware(now).astimezone(timezone.utc)
+    if any(t is not None and timedelta(minutes=-5) <= n - t < timedelta(minutes=ORCHESTRATOR_FRESH_MINUTES) for t in (at, done)):
+        return True
+    return done is not None and done < at and timedelta(0) <= n - at < timedelta(minutes=ORCHESTRATOR_TICK_MAX_MINUTES)
+
+
+def orchestrator_wait_until(now: datetime) -> datetime | None:
+    """The end of scripts/capacity_orchestrator.py's own refill cooldown, its status file's refill_wait_until (PROVIDER_COOLDOWN, 6 hours,
+    after a refill the listing provider refused, rate-limited or failed; SUPPLY_COOLDOWN, 90 minutes, after a refill that added under 3),
+    when it is still ahead of `now` (and not more than ORCHESTRATOR_WAIT_MAX_HOURS ahead: no cooldown of its own is that long); else None.
+    The hooks wait it out too, even while the orchestrator itself is not running: the same Realtor.com and the same thin ZIPs. Read-only."""
+    doc = _orchestrator_status()
+    until = _parse_utc(doc.get("refill_wait_until")) if doc else None
+    if until is None:
+        return None
+    n = _aware(now).astimezone(timezone.utc)
+    return until if n < until <= n + timedelta(hours=ORCHESTRATOR_WAIT_MAX_HOURS) else None
+
+
+def _orchestrator_deferral(now: datetime) -> str | None:
+    """Why a hook or the watch child leaves the refill to scripts/capacity_orchestrator.py now: "orchestrator" (it is running) or
+    "orchestrator_cooldown" (its refill cooldown is still on), else None."""
+    if orchestrator_active(now):
+        return "orchestrator"
+    return "orchestrator_cooldown" if orchestrator_wait_until(now) is not None else None
+
+
+_COUNT_KEY = re.compile(r"[a-z][a-z0-9_]{0,39}")
+_CODE_VALUE = re.compile(r"[A-Za-z][A-Za-z0-9_:-]{0,47}")       # a reason code: a letter first; no space, "@" or "." (no address, no domain)
+_CODE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,47}")          # the code after the colon of a counted key (research_inbox's "error:OSError")
+_COUNT_MAX = 10 ** 9                                            # a count never comes near this; a 10-digit number would be a phone
+
+
+def _count_value(v: Any) -> int | float | None:
+    """A plain count (an int, or a finite float) under _COUNT_MAX, else None; a bool is not a count here."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or (isinstance(v, float) and not math.isfinite(v)):
+        return None
+    return v if abs(v) < _COUNT_MAX else None
+
+
+def _prefixed(prefix: str, res: Any, *, limit: int = 24) -> dict[str, Any]:
+    """Another module's counts for the one line, as <prefix>_<key>, at most `limit` of them and error keys first (the limit never drops
+    one): numbers (a bool as 0 / 1, never one of 10 digits) and short reason codes only. Two shapes another module counts its failures
+    in are read too: an error key "<name>:<Code>" holding a count (research_inbox's "error:RuntimeError": 1) as <prefix>_<name>=<Code>, and
+    a mapping of counts under an error key (priority_directives' "errors": {code: n}) as their total. Any other "<name>:<value>" key,
+    nested value, list or free text is left out, so no contact, address or message can ride along."""
+    out: dict[str, Any] = {}
+    if not isinstance(res, dict):
+        return out
+    for k, v in sorted(res.items(), key=lambda kv: "error" not in str(kv[0]).lower()):    # stable: else the module's own order
+        if len(out) >= limit:
+            break
+        name, colon, code = str(k).strip().partition(":")
+        key = name.lower()
+        dest = f"{prefix}_{key}"
+        if not _COUNT_KEY.fullmatch(key) or dest in out:
+            continue
+        n = _count_value(v)
+        if colon:                                               # only an error's code (an exception name), never another key's value
+            if "error" in key and n is not None and n > 0 and _CODE_NAME.fullmatch(code):
+                out[dest] = code
+        elif isinstance(v, bool):
+            out[dest] = int(v)
+        elif n is not None:
+            out[dest] = n if isinstance(n, int) else round(n, 2)
+        elif isinstance(v, str) and _CODE_VALUE.fullmatch(v):
+            out[dest] = v
+        elif isinstance(v, dict) and v and "error" in key:
+            parts = [_count_value(x) for x in v.values()]
+            if all(isinstance(x, int) and x >= 0 for x in parts):
+                out[dest] = sum(parts)                          # the total only: the codes stay in that module's own report
+    return out
+
+
+def cycle_start(now: datetime) -> dict[str, Any]:
+    """The first two steps of every refill cycle (the off-hours hook and the business-hours watch child), before any seller sourcing:
+    engine.priority_directives.run_cycle (a P1 buyer blitz goes first; it paces itself), then engine.research_inbox.process_inbox (the
+    research packs dropped in its inbox). Each is imported only here; an ImportError or any exception is a short code (blitz_error /
+    inbox_error = the exception's name) and never stops the refill. -> their counts as blitz_<key> / inbox_<key> (_prefixed)."""
+    now = _aware(now)
+    out: dict[str, Any] = {}
+    try:
+        from engine import priority_directives as pd
+        out.update(_prefixed("blitz", pd.run_cycle(now, budget_seconds=DIRECTIVES_BUDGET_SECONDS)))
+    except (Exception, SystemExit) as exc:                      # noqa: BLE001 - a broken or missing step never stops the refill
+        out["blitz_error"] = type(exc).__name__
+    try:
+        from engine import research_inbox as ri
+        out.update(_prefixed("inbox", ri.process_inbox(now, budget_seconds=INBOX_BUDGET_SECONDS)))
+    except (Exception, SystemExit) as exc:                      # noqa: BLE001
+        out["inbox_error"] = type(exc).__name__
+    return out
+
+
+def _sizing_counts(target: dict[str, Any], limits: dict[str, Any]) -> dict[str, Any]:
+    """The one line's sizing: target=, target_source=, next_day_cap= ("-" when it could not be read) and overnight=0|1."""
+    cap = target.get("next_day_cap")
+    return {"target": int(target["target"]), "target_source": str(target.get("source") or ""),
+            "next_day_cap": int(cap) if isinstance(cap, int) and not isinstance(cap, bool) else "-", "overnight": int(bool(limits["overnight"]))}
+
+
+def _hook_refill(now: datetime) -> dict[str, Any]:
+    """The off-hours hook's refill step: deferred while scripts/capacity_orchestrator.py is running (it refills by capacity itself) or its
+    refill cooldown is on (refill_deferred=orchestrator_cooldown: after a refusal, a 429 or a failing provider, or a thin refill), else a
+    live refill to refill_target inside refill_budget_seconds under the refill lock (another refill holding it = skipped). -> counts."""
+    try:
+        target, limits = refill_target(now), refill_limits(now)
+        out = _sizing_counts(target, limits)
+    except Exception as exc:                                    # noqa: BLE001 - the exception's name only, never its message
+        return {"error": type(exc).__name__}
+    deferred = _orchestrator_deferral(now)
+    if deferred:
+        return {**out, "refill_deferred": deferred}
+    with _refill_lock() as mine:
+        if not mine:
+            return {**out, "refill_skipped": "another_run_holds_the_lock"}
+        try:
+            res = refill(now, target_depth=out["target"], max_new=limits["max_new"], live=True, budget_seconds=limits["budget_seconds"])
+        except Exception as exc:                                # noqa: BLE001 - the exception's name only, never its message
+            res = {"error": type(exc).__name__}
+    return {**out, **res}
 
 
 # =============================================================================================================================
@@ -4556,28 +5282,26 @@ def weekly_buyer_enrichment(now: datetime) -> dict[str, Any]:
 # =============================================================================================================================
 def run_queue_refill_hook(now: datetime) -> None:
     """RUNNER_HOOKS["queue_refill"] (the sender starts it off-hours every 240 minutes, in its own process, with no timeout): its own
-    non-blocking lock (state/.queue_refill.lock, shared with the business-hours watch: a second copy just says so and returns), the pacing
-    plan first, then a live refill inside REFILL_BUDGET_SECONDS, the ranker over the unsent queue, the daily "[SMS-QUEUE]" digest and (weekly,
-    after the operator's first manual --apply) the buyer enrichment, then ONE line of counts. Never a contact, an address or a message in
-    the output."""
+    non-blocking hook lock (state/.queue_refill_hook.lock: a second copy just says so and returns), then the cycle start (cycle_start:
+    engine.priority_directives.run_cycle, then engine.research_inbox.process_inbox), the pacing plan, the refill (_hook_refill: deferred
+    while scripts/capacity_orchestrator.py is running, refill_deferred=orchestrator; else a live refill to refill_target inside
+    refill_budget_seconds under the refill lock the watch child and the orchestrator share), the ranker over the unsent queue, the daily
+    "[SMS-QUEUE]" digest and (weekly, after the operator's first manual --apply) the buyer enrichment, then ONE line of counts (target=,
+    next_day_cap=, overnight=, blitz_*, inbox_* among them). Never a contact, an address or a message in the output."""
     from core.config import load_dotenv
     load_dotenv()
-    with _refill_lock() as mine:
+    with _hook_lock() as mine:
         if not mine:
             print("queue_refill skipped=another_run_holds_the_lock", flush=True)
             return
+        counts: dict[str, Any] = cycle_start(now)
         pacing: dict[str, Any] | None = None
         pacing_error = ""
         try:
             pacing = apply_pacing(now)
         except Exception as exc:                                # noqa: BLE001 - pacing trouble never stops the refill
             pacing_error = type(exc).__name__
-        try:
-            knobs = policy()["queue"]                           # config/pilot_policy.yaml queue: target_depth, max_new_per_refill
-            counts = refill(now, target_depth=knobs["target_depth"], max_new=knobs["max_new"], live=True,
-                            budget_seconds=REFILL_BUDGET_SECONDS)
-        except Exception as exc:                                # noqa: BLE001 - the exception's name only, never its message
-            counts = {"error": type(exc).__name__}
+        counts = {**counts, **_hook_refill(now)}
         if pacing_error:
             counts = {**counts, "pacing_error": pacing_error}
         counts = {**counts, **rerank(now)}
@@ -4621,8 +5345,8 @@ def _claim_watch(now: datetime) -> bool:
 def run_queue_watch_hook(now: datetime) -> None:
     """RUNNER_HOOKS["brain_30m"]: the sender runs every module's brain_30m hook in ONE process every 30 minutes in business hours, so this
     returns within about 2 seconds. At most once an hour it starts a DETACHED child (`python -m engine.free_lead_sourcing --queue-watch`,
-    its own session, output appended to the sender's logs/hooks.log) that tops the queue up when the eligible depth is under the policy's
-    target; otherwise it just returns. Prints at most one short line (counts and codes only)."""
+    its own session, output appended to the sender's logs/hooks.log) that runs the cycle start and tops the queue up while the eligible
+    depth is under refill_target (queue_watch); otherwise it just returns. Prints at most one short line (counts and codes only)."""
     try:
         last = _parse_utc(_run_state().get("queue_watch_at"))
         if last is not None and _aware(now).astimezone(timezone.utc) - last < timedelta(minutes=WATCH_EVERY_MINUTES):
@@ -4640,25 +5364,35 @@ def run_queue_watch_hook(now: datetime) -> None:
 
 
 def queue_watch(now: datetime, *, budget_seconds: float | None = None) -> dict[str, Any]:
-    """The watch child's work (`--queue-watch`): the refill lock (non-blocking: an off-hours refill or another watch running = skipped),
-    the eligible depth counted the way refill counts it (every mailbox's Gmail Sent, live DNS), a live refill only when that depth is under
-    queue.target_depth, then the ranker. -> counts only."""
+    """The watch child's work (`--queue-watch`): first the cycle start (cycle_start: the directives cycle, then the research inbox), then,
+    unless scripts/capacity_orchestrator.py is running the refills or its refill cooldown is on (refill_deferred=orchestrator /
+    orchestrator_cooldown, the ranker still runs), the refill lock (non-blocking: an off-hours refill, the orchestrator or another watch
+    holding it = skipped), the eligible depth counted the way refill counts it (every mailbox's Gmail Sent, live DNS) up to refill_target,
+    a live refill only while that depth is under the target (the run's own refill_limits and budget, `budget_seconds` when given), then
+    the ranker. -> counts only."""
+    counts: dict[str, Any] = cycle_start(now)
+    target_info, limits = refill_target(now), refill_limits(now)
+    counts.update(_sizing_counts(target_info, limits))
+    deferred = _orchestrator_deferral(now)
+    if deferred:
+        counts["refill_deferred"] = deferred
+        counts.update(rerank(now))
+        return counts
     with _refill_lock() as mine:
         if not mine:
-            return {"skipped": "another_run_holds_the_lock"}
-        knobs = policy()["queue"]
-        target = int(knobs["target_depth"])
+            return {**counts, "skipped": "another_run_holds_the_lock"}
+        target = int(target_info["target"])
         try:
             ctx = _context(True)
         except SentUnreadable:
-            return {"error": "sent_unreadable"}
+            return {**counts, "error": "sent_unreadable"}
         eligible = eligible_depth(ctx, now, target)
-        counts: dict[str, Any] = {"eligible": eligible, "target": target}
+        counts["eligible"] = eligible
         if eligible >= target:
             counts["refill"] = "skipped_deep_enough"
         else:
-            counts.update(refill(now, target_depth=target, max_new=knobs["max_new"], live=True,
-                                 budget_seconds=REFILL_BUDGET_SECONDS if budget_seconds is None else budget_seconds, ctx=ctx))
+            counts.update(refill(now, target_depth=target, max_new=limits["max_new"], live=True,
+                                 budget_seconds=limits["budget_seconds"] if budget_seconds is None else budget_seconds, ctx=ctx))
         counts.update(rerank(now))
         return counts
 
@@ -4671,8 +5405,10 @@ def main(argv: list[str] | None = None) -> int:
     import argparse
     ap = argparse.ArgumentParser(prog="python -m engine.free_lead_sourcing", description="Queue refill, depth watch and the SMS digest.")
     task = ap.add_mutually_exclusive_group(required=True)
-    task.add_argument("--queue-watch", action="store_true", help="top the queue up when it is under the policy's target (business hours)")
-    task.add_argument("--queue-refill", action="store_true", help="the off-hours hook: pacing, refill, ranker, SMS digest, weekly enrichment")
+    task.add_argument("--queue-watch", action="store_true",
+                      help="directives, research inbox, then top the queue up while it is under refill_target (business hours)")
+    task.add_argument("--queue-refill", action="store_true",
+                      help="the off-hours hook: directives, research inbox, pacing, refill, ranker, SMS digest, weekly enrichment")
     task.add_argument("--sms-digest", action="store_true", help="mail the [SMS-QUEUE] digest of texts to send by hand to the operator")
     ap.add_argument("--dry-run", action="store_true", help="--sms-digest only: counts, no mail and no write")
     args = ap.parse_args(argv)

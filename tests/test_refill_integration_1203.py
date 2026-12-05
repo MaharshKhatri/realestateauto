@@ -1,4 +1,6 @@
-"""engine/free_lead_sourcing.py under the 2026-12-03 rules, end to end over the eight pilot markets of config/pilot_policy.yaml.
+"""engine/free_lead_sourcing.py under the 2026-12-03 rules, end to end over the pilot markets of config/pilot_policy.yaml (2026-12-04:
+the market list, the tiers and the screens are read from the policy itself: the tier 1-2 markets are the refill's first pass, the tier 3
+markets its spillover).
 
 A fully faked refill: the Realtor.com rows (homeharvest), the sold comps, the enrichment, the underwriter and the e-mail verifier are
 replaced, and nothing leaves the machine (no HTTP, no DNS, no Gmail, no SMTP). The pilot policy is the real file read directly, so the
@@ -27,16 +29,21 @@ ET = ZoneInfo("America/New_York")
 NOON = datetime(2026, 12, 2, 12, 0, tzinfo=ET)          # a Wednesday: inside every state's morning start
 POSTAL = "100 Test St, Testville, OH 45999"
 MI_PER_DEG = 3958.7613 * math.pi / 180
-MARKETS = ("cincinnati", "columbus", "indianapolis", "cleveland", "akron", "dayton", "milwaukee", "detroit")
-CITY = {"cincinnati": "Cincinnati", "columbus": "Columbus", "indianapolis": "Indianapolis", "cleveland": "Cleveland", "akron": "Akron",
-        "dayton": "Dayton", "milwaukee": "Milwaukee", "detroit": "Detroit"}
-# an invented map point per market: every listing of the market sits on it, its renovated sold comps 0.2 mile north
-POINT = {k: (39.0 + i * 0.5, -84.0 - i * 0.5) for i, k in enumerate(MARKETS)}
 
 
 def raw_policy() -> dict:
     """config/pilot_policy.yaml as written (the file the VM reads; quant_pricing adds only the selector's name check)."""
     return yaml.safe_load((ROOT / "config" / "pilot_policy.yaml").read_text(encoding="utf-8"))
+
+
+# The markets as the policy lists them (file order): the tier 1-2 markets are the refill's first pass, tier 3 its spillover.
+TIERS = {k: int(m["tier"]) for k, m in raw_policy()["markets"].items()}
+FIRST = tuple(k for k, t in TIERS.items() if t < 3)
+SPILL = tuple(k for k, t in TIERS.items() if t >= 3)
+MARKETS = tuple(TIERS)
+CITY = {k: str(m.get("label") or k.replace("_", " ").title()) for k, m in raw_policy()["markets"].items()}
+# an invented map point per market: every listing of the market sits on it, its renovated sold comps 0.2 mile north
+POINT = {k: (39.0 + i * 0.5, -84.0 - i * 0.5) for i, k in enumerate(MARKETS)}
 
 
 @pytest.fixture()
@@ -48,7 +55,8 @@ def env(tmp_path, monkeypatch):
                         ("LEAD_SOURCING_DB", tmp_path / "state" / "ledger.db"), ("EMAIL_VERIFY_CACHE", tmp_path / "verify.db"),
                         ("CEO_STATE_DIR", tmp_path / "ceo"), ("BUYER_SOURCING_STATE_DIR", tmp_path / "bs_state"),
                         ("BUYER_SOURCING_DATA_DIR", tmp_path / "bs_data"), ("PUBLIC_DATA_STATE_DIR", tmp_path / "pd_state"),
-                        ("PUBLIC_DATA_CACHE_DB", tmp_path / "pd_state" / "cache.db"), ("RESEARCH_USAGE_DB", tmp_path / "research_usage.db")):
+                        ("PUBLIC_DATA_CACHE_DB", tmp_path / "pd_state" / "cache.db"), ("RESEARCH_USAGE_DB", tmp_path / "research_usage.db"),
+                        ("ORCHESTRATOR_STATUS_PATH", tmp_path / "orchestrator_status.json")):
         monkeypatch.setenv(name, str(value))
     for key in list(os.environ):
         if key.startswith("POOL_SMTP_"):
@@ -88,6 +96,11 @@ def env(tmp_path, monkeypatch):
     import engine
     monkeypatch.setitem(sys.modules, "engine.rentcast_supply", fake_rc)
     monkeypatch.setattr(engine, "rentcast_supply", fake_rc, raising=False)
+    # the cycle start's two steps (other modules, which may buy lookups): stand-ins that do nothing, should a hook be run here
+    for name, fake in (("priority_directives", SimpleNamespace(run_cycle=lambda now, **kw: {})),
+                       ("research_inbox", SimpleNamespace(process_inbox=lambda now, **kw: {}))):
+        monkeypatch.setitem(sys.modules, f"engine.{name}", fake)
+        monkeypatch.setattr(engine, name, fake, raising=False)
     yield SimpleNamespace(fls=fls, na=na, qp=qp, raw=raw, tmp=tmp_path, rc=rentcast_calls, rc_module=fake_rc)
     fls.reset_run_state()
     fls.reset_buyer_density()
@@ -207,33 +220,63 @@ def test_a_point_of_sale_suburb_listing_is_never_appended_texted_or_quarantined(
     assert counts["excluded_area"] == 3 and counts["appended"] == 1 and counts["sms_only"] == 0 and counts["quarantined"] == 0, counts
     assert enriched == ["Cleveland"] and asked == [rows[3]["raw"]["advertisers"][0]["email"]]
     [item] = na.load_queue()
-    assert item["city"] == "Cleveland" and item["market_key"] == "cleveland" and item["market_tier"] == 2
+    assert item["city"] == "Cleveland" and item["market_key"] == "cleveland" and item["market_tier"] == TIERS["cleveland"]
     assert not fls.sms_queue_path().exists() and not fls.quarantine_path().exists()
     assert all(r["city"] != "Garfield Heights" for r in (i for i in w.built))
 
 
 # =============================================================================================================================
-# the eight-market dry run: tiers, quotas, a gated market, the point-of-sale row
+# the dry run over the policy's markets: tiers, quotas, a gated market, the point-of-sale row
 # =============================================================================================================================
-def test_a_dry_refill_over_the_eight_markets_fills_tier_one_first_and_skips_a_gated_market(env, monkeypatch):
+def first_pass_quotas(room: int, keys: list[str]) -> dict[str, int]:
+    """The first pass's split as config/pilot_policy.yaml writes it: the tier 1 markets share queue.tier1_share of the room, the tier 2
+    markets the rest, each part rounded up per market (engine.quant_pricing.pilot_refill_quota's rule, restated)."""
+    t1, t2 = [k for k in keys if TIERS[k] == 1], [k for k in keys if TIERS[k] == 2]
+    part1 = min(room, math.ceil(room * raw_policy()["queue"]["tier1_share"] - 1e-9))
+    return {**{k: math.ceil(part1 / len(t1)) for k in t1}, **{k: math.ceil((room - part1) / len(t2)) for k in t2}}
+
+
+def expected_takes(order: list[str], quotas: dict[str, int], room: int, rows: int) -> list[str]:
+    """The markets of the items a refill appends, in order, when each market offers `rows` good listings: the first pass takes each
+    market's quota (as far as its rows and the room go), then the leftover backfill takes the rest of each market's rows, market by market,
+    until the room is full."""
+    taken, seq, left = dict.fromkeys(order, 0), [], room
+    for k in order:
+        taken[k] = min(quotas[k], rows, left)
+        seq, left = seq + [k] * taken[k], left - taken[k]
+    for k in order:
+        n = min(rows - taken[k], left)
+        seq, left = seq + [k] * n, left - n
+    return seq
+
+
+def test_a_dry_refill_over_the_policys_markets_fills_tier_one_first_and_skips_a_gated_market(env, monkeypatch):
+    """Every market of the policy has ten listings: the first pass works the tier 1-2 markets (tier 1 first, the file's order within a
+    tier) to their quotas, then the backfill fills the room, so no spillover (tier 3) market is ever pulled; a Wisconsin market the real
+    gate refuses today is skipped. The market list, the tiers and the split are the policy's own (2026-12-04: no longer pinned to eight)."""
     na, fls = env.na, env.fls
-    assert tuple(env.raw["markets"]) == MARKETS
-    wisconsin_at_its_limit(env)                                                 # Milwaukee: the real state gate refuses Wisconsin today
+    assert set(MARKETS) == set(env.raw["markets"]) and FIRST and set(TIERS.values()) <= {1, 2, 3}
+    gated = [k for k in FIRST if env.raw["markets"][k]["state"] == "WI"]
+    assert gated, "the policy has no Wisconsin market for the gate to refuse"
+    wisconsin_at_its_limit(env)                                                 # the real state gate refuses Wisconsin today
     pol = fls.normalize_policy(env.raw)
     rows_by_zip = {pol["markets"][k]["zips"][0]: [row(k, n) for n in range(1, 11)] for k in MARKETS}
-    rows_by_zip["44102"].insert(0, row("cleveland", 20, zip_="44102", city="Garfield Heights", desc="Estate sale, sold as-is, cash only.",
+    cle_zip = pol["markets"]["cleveland"]["zips"][0]
+    rows_by_zip[cle_zip].insert(0, row("cleveland", 20, zip_=cle_zip, city="Garfield Heights", desc="Estate sale, sold as-is, cash only.",
                                        dom=150, cut=True))
     w = wire(env, monkeypatch, rows_by_zip)
     counts = fls.refill(NOON, target_depth=150, max_new=40, live=False, dry=True)
-    assert counts["markets_gated"] == 1 and "milwaukee" not in w.pulled
-    assert w.pulled == ["cincinnati", "columbus", "indianapolis", "cleveland", "akron", "dayton", "detroit"]          # tier 1 first, file order
-    assert fls.refill_quotas(40, w.pulled) == {"cincinnati": 8, "columbus": 8, "indianapolis": 8, "cleveland": 4, "akron": 4, "dayton": 4,
-                                               "detroit": 4}
+    live = sorted((k for k in FIRST if k not in gated), key=TIERS.get)          # tier 1 first; a stable sort keeps the file's order
+    quotas = first_pass_quotas(40, live)                                        # the shipped file: 8 each for tier 1, 4 each for tier 2
+    assert 10 * len(live) >= 40                                                 # tiers 1-2 alone can fill this room
+    assert counts["markets_gated"] == len(gated) and not set(gated) & set(w.pulled)
+    assert w.pulled == live and not set(w.pulled) & set(SPILL)                  # the spillover markets got no room: never pulled
+    assert "spillover_markets" not in counts and counts["markets_worked"] == len(live) and counts["overnight"] == 0
+    assert fls.refill_quotas(40, w.pulled) == quotas
     assert (counts["appended"], counts["eligible_after"], counts["excluded_area"], counts["errors"]) == (40, 40, 1, 0), counts
     per_market = [i["market_key"] for i in w.built]
-    assert per_market == ["cincinnati"] * 8 + ["columbus"] * 8 + ["indianapolis"] * 8 + ["cleveland"] * 4 + ["akron"] * 4 + ["dayton"] * 4 + \
-        ["detroit"] * 4
-    assert all(i["market_tier"] == (1 if i["market_key"] in ("cincinnati", "columbus", "indianapolis") else 2) for i in w.built)
+    assert per_market == expected_takes(live, quotas, 40, 10)
+    assert all(i["market_tier"] == TIERS[i["market_key"]] for i in w.built)
     assert all(i["boost"] == i["close_score"] and i["close_reasons"] for i in w.built)
     assert all(i["city"] != "Garfield Heights" for i in w.built)
     assert sorted(set(w.sold_asked)) == sorted(pol["markets"][k]["zips"][0] for k in w.pulled)                     # one sold pull per ZIP
@@ -241,14 +284,15 @@ def test_a_dry_refill_over_the_eight_markets_fills_tier_one_first_and_skips_a_ga
     assert not na.QUEUE_PATH.exists() and not fls.sms_queue_path().exists() and not fls.quarantine_path().exists()
     assert not fls.ledger_path().exists() and not fls.run_state_path().exists()                              # a dry run writes nothing
     line = fls._flat(counts, None)
-    assert "@" not in line and "Test St" not in line and "markets_gated=1" in line
+    assert "@" not in line and "Test St" not in line and f"markets_gated={len(gated)}" in line
 
 
-@pytest.mark.parametrize("market", ["detroit", "milwaukee", "cleveland", "indianapolis"])
+@pytest.mark.parametrize("market", ["detroit", "milwaukee", "cleveland", "indianapolis", *SPILL])
 def test_the_real_touch1_body_passes_the_real_state_gate_in_the_new_markets(env, market):
     """The opener a refill writes for a house in each new market's state clears engine.send_state_gate as a price-free listing inquiry
     (real config/state_profiles.yaml; the Michigan / Wisconsin principal-deal counters read an empty scratch file), carries no money, and
-    passes the sender's own copy rules and the linter. Indiana's carries its statutory sentence and the legal name."""
+    passes the sender's own copy rules and the linter. Indiana's carries its statutory sentence and the legal name. 2026-12-04: the tier 3
+    spillover markets (Tennessee, Alabama) too, and every item carries its market's own tier."""
     from engine import send_state_gate as sg
     na, fls = env.na, env.fls
     m = fls.normalize_policy(env.raw)["markets"][market]
@@ -267,7 +311,8 @@ def test_the_real_touch1_body_passes_the_real_state_gate_in_the_new_markets(env,
                                 "raw": {"details": [{"category": "Interior", "text": ["Bedrooms: 3"]}], "tags": [], "flags": {},
                                         "description": {"text": "Sold as-is."}}, "market": market},
                                source=fls.SOURCE, id_prefix="FLS", now=NOON, buyer_density={})
-    assert na.state_block({**item, "held": False}) is None and item["market_tier"] == 2 - (market == "indianapolis")
+    assert na.state_block({**item, "held": False}) is None and item["market_tier"] == TIERS[market]
+    assert not fls._market_gated(m)                                             # the refill works the market today
 
 
 # =============================================================================================================================
@@ -289,9 +334,12 @@ def test_a_thin_market_is_topped_up_from_rentcast_deduped_and_counted(env, monke
                             _rc_cand("cincinnati", 32, state="IN")]}
     env.rc_module.pull_market = lambda market, **kw: env.rc.append((market["key"], kw)) or [dict(c) for c in extra.get(market["key"], [])]
     counts = fls.refill(NOON, target_depth=150, max_new=40, live=False, dry=True)
-    assert [k for k, _kw in env.rc] == list(w.pulled) and all(kw == {"now": NOON, "dry": True, "reason": "thin"} for _k, kw in env.rc)
+    first = sorted(FIRST, key=TIERS.get)
+    assert w.pulled == first + list(SPILL)                                      # every market thin: the spillover markets get the room left
+    assert [k for k, _kw in env.rc] == first and all(kw == {"now": NOON, "dry": True, "reason": "thin"} for _k, kw in env.rc)   # never tier 3
     assert counts["rentcast_candidates"] == 1 and counts["appended"] == 3, counts                         # the duplicate street and the
     assert sorted(i["street"] for i in w.built) == ["101 Cincinnati Test St", "102 Cincinnati Test St", "130 Cincinnati Test St"]  # off-market rows: no
+    assert (counts["spillover_markets"], counts["spillover_appended"]) == (len(SPILL), 0)
 
 
 def test_no_rentcast_pull_is_bought_once_the_refill_is_out_of_time(env, monkeypatch):
@@ -317,7 +365,8 @@ def test_no_rentcast_pull_is_bought_once_the_refill_is_out_of_time(env, monkeypa
 
 
 def test_while_realtor_is_paused_every_market_still_asks_rentcast(env, monkeypatch):
-    """A paused provider no longer ends the market loop: no Realtor.com pull is made, and every market asks RentCast (reason "paused")."""
+    """A paused provider no longer ends the market loop: no Realtor.com pull is made, and every tier 1-2 market asks RentCast (reason
+    "paused"). The spillover markets have no RentCast top-up, so with the provider paused they are not worked at all."""
     fls = env.fls
     w = wire(env, monkeypatch, {})
     monkeypatch.setattr(fls, "provider_blocked", lambda: "provider refused earlier (refused:ProviderBlocked): paused until tomorrow")
@@ -326,10 +375,10 @@ def test_while_realtor_is_paused_every_market_still_asks_rentcast(env, monkeypat
     fls._store(fls.SOLD_CACHE_KEY + det["zip"], fls._slimmed(sold_rows("detroit", det["zip"])), NOON)       # comps from the cache only
     env.rc_module.pull_market = lambda market, **kw: env.rc.append((market["key"], kw["reason"])) or ([dict(det)] if market["key"] == "detroit" else [])
     counts = fls.refill(NOON, target_depth=150, max_new=40, live=False, dry=True)
-    assert [k for k, _r in env.rc] == ["cincinnati", "columbus", "indianapolis", "cleveland", "akron", "dayton", "milwaukee", "detroit"]
+    assert [k for k, _r in env.rc] == sorted(FIRST, key=TIERS.get) and "spillover_markets" not in counts
     assert {r for _k, r in env.rc} == {"paused"} and counts["rentcast_candidates"] == 1 and counts["appended"] == 1, counts
     assert counts["provider"] == "refused" and w.pulled == [] and w.sold_asked == [] and counts["sold_cache_hits"] == 1
-    assert [i["street"] for i in w.built] == ["107 Detroit Test St"] and w.built[0]["market_tier"] == 2
+    assert [i["street"] for i in w.built] == ["107 Detroit Test St"] and w.built[0]["market_tier"] == TIERS["detroit"]
 
 
 def test_rentcast_supply_meets_the_same_listing_screen_as_a_realtor_row(env, monkeypatch):
@@ -386,3 +435,99 @@ def test_rentcast_trouble_is_never_a_refill_problem(env, monkeypatch, broken):
     else:
         env.rc_module.pull_market = lambda market, **kw: (_ for _ in ()).throw(RuntimeError("rentcast down"))
     assert fls.rentcast_topup({"key": "cincinnati", "state": "OH", "zips": ["45205"]}, now=NOON, dry=True, reason="thin") == []
+
+
+# =============================================================================================================================
+# 2026-12-04: the tier 3 spillover markets (their own screen, only the room tiers 1-2 leave, only a sold-comp value) and the overnight run
+# =============================================================================================================================
+NIGHT = datetime(2026, 12, 2, 21, 0, tzinfo=ET)          # 9 PM: overnight (the orchestrator's NIGHT shift)
+
+
+def test_the_spillover_markets_take_only_the_room_tiers_one_and_two_leave(env, monkeypatch):
+    """Tier 1 has three good listings and the rest of tiers 1-2 none: the first pass and its backfill take the three (RentCast is asked for
+    each thin tier 1-2 market), and only then the spillover markets split the room left (pilot_refill_quota(spillover=True)) and append
+    their houses, valued from their own sold comps, with no RentCast top-up and their own tier on every item."""
+    na, fls = env.na, env.fls
+    assert SPILL, "the policy has no spillover (tier 3) market"
+    pol = fls.normalize_policy(env.raw)
+    tier1 = next(k for k in FIRST if TIERS[k] == 1)
+    rows_by_zip = {pol["markets"][tier1]["zips"][0]: [row(tier1, n) for n in (1, 2, 3)]}
+    for k in SPILL:
+        rows_by_zip[pol["markets"][k]["zips"][0]] = [row(k, n, dom=90) for n in (1, 2)]
+    w = wire(env, monkeypatch, rows_by_zip)
+    counts = fls.refill(NOON, target_depth=150, max_new=40, live=False, dry=True)
+    first = sorted(FIRST, key=TIERS.get)
+    assert w.pulled == first + list(SPILL)
+    assert [k for k, _kw in env.rc] == first                                    # no RentCast top-up for a spillover market
+    assert [i["market_key"] for i in w.built] == [tier1] * 3 + [k for k in SPILL for _ in range(2)]
+    assert all(i["market_tier"] == TIERS[i["market_key"]] for i in w.built)
+    assert all(i["underwriting"]["arv_source"] in fls.ARV_METHODS for i in w.built if TIERS[i["market_key"]] >= 3)
+    assert (counts["appended"], counts["spillover_markets"], counts["spillover_appended"]) == (3 + 2 * len(SPILL), len(SPILL), 2 * len(SPILL))
+    assert fls.refill_quotas(37, list(SPILL), spillover=True) == {k: math.ceil(37 / len(SPILL)) for k in SPILL}
+    assert fls.refill_quotas(37, [*first, *SPILL]) == {**first_pass_quotas(37, first), **{k: 0 for k in SPILL}}   # never a first-pass share
+    assert not na.QUEUE_PATH.exists()                                           # a dry run
+
+
+def test_a_spillover_house_meets_its_markets_own_screen(env, monkeypatch):
+    """A tier 3 market states its own band and days on the market (the shipped file: $50K-$195K and 60+ days or a price cut); the server-side
+    search and the screen both use them, while a tier 1-2 house keeps the policy's listing screen."""
+    fls = env.fls
+    pol = fls.normalize_policy(env.raw)
+    spill, base = SPILL[0], FIRST[0]
+    own = env.raw["markets"][spill]
+    lo, hi, dom = int(own["price"]["min"]), int(own["price"]["max"]), int(own["min_dom"])
+    assert fls.screen_numbers(pol, pol["markets"][spill]) == (lo, hi, dom)
+    assert fls.screen_numbers(pol, pol["markets"][base]) == (int(env.raw["markets"][base]["price"]["min"]),
+                                                             int(env.raw["markets"][base]["price"]["max"]), int(env.raw["markets"][base]["min_dom"]))
+    assert hi < pol["price_max"] and dom > pol["min_dom"]                       # stricter than the shared screen
+    assert fls.screen_listing(row(spill, 1, price=hi + 5_000, dom=dom + 30), pol) == "price"
+    assert fls.screen_listing(row(spill, 2, price=hi - 5_000, dom=dom - 5), pol) == "fresh"
+    assert fls.screen_listing(row(spill, 3, price=hi - 5_000, dom=dom - 5, cut=True), pol) is None          # a price cut still qualifies
+    assert fls.screen_listing(row(spill, 4, price=hi - 5_000, dom=dom), pol) is None
+    assert fls.screen_listing(row(base, 5, price=hi + 5_000, dom=dom - 5), pol) is None                     # the policy's own screen
+    cand = _rc_cand(spill, 6, list_price=hi + 5_000, days_on_market=dom + 30)
+    assert fls.screen_candidate(cand, pol, now=NOON) == "price" and fls.screen_candidate({**cand, "ask": hi - 5_000}, pol, now=NOON) is None
+    asked: list = []
+    monkeypatch.setattr(fls, "_fetch_for_sale", lambda z, lo_, hi_, limit: asked.append((lo_, hi_)) or [])
+    fls.pull_listings(spill, limit=5)
+    assert asked and set(asked) == {(lo, hi)}
+
+
+def test_a_spillover_house_is_appended_only_on_a_sold_comp_value(env, monkeypatch):
+    """The strategist's rule for tier 3: only an underwriting verdict "ok" from the comps ARV, never an estimate. With an underwriting that
+    says "ok" on any other value, the tier 3 house is needs_comps while the tier 1 house is appended as before."""
+    fls = env.fls
+    pol = fls.normalize_policy(env.raw)
+    spill, tier1 = SPILL[0], next(k for k in FIRST if TIERS[k] == 1)
+    w = wire(env, monkeypatch, {pol["markets"][tier1]["zips"][0]: [row(tier1, 1)], pol["markets"][spill]["zips"][0]: [row(spill, 2, dom=90)]})
+    real_uw = fls._underwrite
+
+    def estimate_value(c, pdata, **kw):
+        verdict, uw = real_uw(c, pdata, **kw)
+        return verdict, ({**uw, "arv_source": "listing_estimate"} if isinstance(uw, dict) else uw)
+    monkeypatch.setattr(fls, "_underwrite", estimate_value)
+    counts = fls.refill(NOON, target_depth=150, max_new=40, live=False, dry=True)
+    assert (counts["appended"], counts["needs_comps"]) == (1, 1), counts
+    assert [i["market_key"] for i in w.built] == [tier1]
+
+
+def test_a_night_refill_over_the_real_policy_adds_more_and_pulls_deeper(env, monkeypatch):
+    """At 9 PM the orchestrator's own refill(now, ...) gets the overnight limits: max_new is the policy's overnight_max_new_per_refill, each
+    market's pull looks for overnight_pull_multiple x its by-day limit, twice the sold pulls, the overnight provider-call ceiling."""
+    fls = env.fls
+    w = wire(env, monkeypatch, {})
+    limits: dict[str, int] = {}
+    real_pull = fls.pull_listings
+    monkeypatch.setattr(fls, "pull_listings", lambda key, **kw: limits.update({key: kw["limit"]}) or real_pull(key, **kw))
+    q = env.raw["queue"]
+    counts = fls.refill(NIGHT, target_depth=1000, max_new=q["max_new_per_refill"], live=False, dry=True)
+    room = int(q["overnight_max_new_per_refill"])
+    first = sorted(FIRST, key=TIERS.get)
+    quotas = first_pass_quotas(room, first)
+    assert (counts["overnight"], counts["max_new"], counts["provider_call_limit"]) == (1, room, fls.PROVIDER_CALLS_PER_RUN_OVERNIGHT)
+    assert {k: limits[k] for k in first} == {k: fls.pull_limit(quotas[k], q["overnight_pull_multiple"]) for k in first}
+    mult = float(q["overnight_pull_multiple"])                                  # the shipped file: 2
+    assert mult > 1 and all(limits[k] == math.ceil(max(20, 4 * quotas[k]) * mult) for k in first)              # by-day limit x the multiple
+    assert set(w.pulled) == set(first) | set(SPILL)                             # nothing found: the spillover markets get the whole room left
+    day = fls.refill(NOON, target_depth=1000, max_new=q["max_new_per_refill"], live=False, dry=True)
+    assert (day["overnight"], day["max_new"], day["provider_call_limit"]) == (0, q["max_new_per_refill"], fls.PROVIDER_CALLS_PER_RUN)

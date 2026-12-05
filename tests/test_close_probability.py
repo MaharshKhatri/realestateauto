@@ -261,6 +261,56 @@ def test_tier_one_markets_get_a_small_bonus_found_by_name_zip_or_county():
     assert cp.market_of(item(market="Indianapolis", state="IN", zip="46201"), {}) == ("indianapolis", 1)  # no policy: the built-in tiers
 
 
+TIER3_POLICY = {**POLICY, "markets": {**POLICY["markets"],
+                                      "memphis": {"state": "TN", "county": "Shelby", "fips": "47157", "zips": ["38106"], "tier": 3}}}
+
+
+def memphis(**over):
+    return item(**{"state": "TN", "city": "Memphis", "market": "Memphis", "zip": "38106", **over})
+
+
+def test_a_tier_3_market_scores_its_own_weight_by_name_zip_or_county():
+    """A tier N market scores the weight tier<N>_market (tier3_market 0 by default) with its reason line, found like any market."""
+    res = cp.score(memphis(), policy=TIER3_POLICY)
+    assert res["parts"]["market"] == 0 and any(r == "+0 market: a Tier-3 market (memphis)" for r in res["reasons"])
+    assert parts(memphis(market="Orange Mound", city="Orange Mound"), policy=TIER3_POLICY)["market"] == 0       # by ZIP
+    assert cp.market_of(memphis(market="", city="", zip="38999", county_fips="47157"), TIER3_POLICY) == ("memphis", 3)   # by county
+    weighted = {**TIER3_POLICY, "ranker": {"weights": {"tier3_market": 5}}}
+    assert parts(memphis(), policy=weighted)["market"] == 5 and cp.ranker_problems(weighted) == []
+    assert cp.market_of(memphis(state="AL", zip="35299"), TIER3_POLICY) == (None, None)        # Memphis, AL is not Memphis, TN
+    assert cp.market_of(item(market="Birmingham", city="Birmingham", state="AL", zip="35204"), {}) == ("birmingham", 3)  # no policy
+    assert cp.market_of(memphis(state="AL", zip="35204"), {}) == (None, None)
+
+
+def test_a_tier_with_no_weight_scores_zero_and_never_breaks_the_score():
+    """A tier the settings have no weight for (a hand-made tier 4) scores 0 with its line; a tier<N>_market weight is never an unknown
+    weight, and a tier outside 1-9 is no tier at all (the market keeps the built-in tier, or none)."""
+    tier4 = {**POLICY, "markets": {"elsewhere": {"state": "TN", "zips": ["38106"], "tier": 4}}}
+    four = cp.score(memphis(market="Elsewhere", city="Elsewhere"), policy=tier4)
+    assert four["parts"]["market"] == 0 and any("Tier-4 market (elsewhere)" in r for r in four["reasons"])
+    assert cp.ranker_problems({"ranker": {"weights": {"tier4_market": 2}}}) == []
+    assert parts(memphis(market="Elsewhere", city="Elsewhere"), policy={**tier4, "ranker": {"weights": {"tier4_market": 2}}})["market"] == 2
+    assert any("tier0_market" in p for p in cp.ranker_problems({"ranker": {"weights": {"tier0_market": 2}}}))
+    assert any("tier10_market" in p for p in cp.ranker_problems({"ranker": {"weights": {"tier10_market": 2}}}))
+    odd = {**POLICY, "markets": {"elsewhere": {"state": "TN", "zips": ["38106"], "tier": 12}, "memphis": {"state": "TN", "tier": True,
+                                                                                                       "zips": ["38107"]}}}
+    assert cp.market_of(memphis(market="Elsewhere", city="Elsewhere"), odd) == ("elsewhere", None)
+    assert cp.market_of(memphis(zip="38107"), odd) == ("memphis", 3)                              # a bool is no tier: the built-in 3
+    assert "market" not in parts(memphis(market="Elsewhere", city="Elsewhere"), policy=odd)
+
+
+def test_the_tier_weights_cover_every_tier_the_policy_allows_and_the_live_markets():
+    from engine import quant_pricing as qp
+    assert {f"tier{t}_market" for t in qp.MARKET_TIERS} <= set(cp.DEFAULT_WEIGHTS)
+    assert set(cp.DEFAULT_MARKET_TIERS.values()) == set(qp.MARKET_TIERS) and max(qp.MARKET_TIERS) <= cp.MAX_MARKET_TIER
+    pol = qp.pilot_policy()
+    for key, m in pol["markets"].items():                                    # the built-in tiers mirror the live policy's markets
+        assert (cp.DEFAULT_MARKET_TIERS.get(key), cp.DEFAULT_MARKET_STATES.get(key)) == (m["tier"], m["state"]), key
+    live = cp.score(memphis(ask=120_000, dom=70), policy=pol)
+    assert live["parts"]["market"] == 0 and any("Tier-3 market (memphis)" in r for r in live["reasons"])
+    assert cp.score(item(state="AL", city="Birmingham", market="Birmingham", zip="35204"), policy=pol)["parts"]["market"] == 0
+
+
 # -- penalties --------------------------------------------------------------------------------------------------------------------------
 def test_retail_wording_costs_points_only_without_a_distress_word():
     assert parts(item(description="Fully renovated and move-in ready."))["retail"] == -15

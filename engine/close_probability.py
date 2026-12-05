@@ -21,14 +21,15 @@ Components (default points; config/pilot_policy.yaml `ranker:` may change them, 
               (a market-wide buyer covers the investor ZIPs the policy lists for its market; other ZIPs count only buyers naming them)
   exit        underwriting reach >= 0.70 and viable = +12; reach under 0.55 = -10 (engine/offer_math.dec2026_dual_exit numbers)
   contact     a SAFE_TO_EMAIL address = 6; SMS only (catch-all with a phone) = 2
-  market      a Tier-1 market (Cincinnati, Columbus, Indianapolis) = 3; Tier 2 (Cleveland, Akron, Dayton, Milwaukee, Detroit) = 0
+  market      a Tier-1 market (Cincinnati, Columbus, Indianapolis) = 3; Tier 2 (Cleveland, Akron, Dayton, Milwaukee, Detroit) = 0; Tier 3
+              (the spillover markets Memphis and Birmingham) = 0. A tier N market scores the weight tier<N>_market, 0 when none is set.
   penalties   retail wording without a distress word (move-in ready, fully renovated, new construction) -15; 2-4 units with no living area
               on record -8; "no wholesalers / no assignments" -10; a blocked seller category on record (REO, short sale, government,
               relocation, an institutional owner) -30
 The sum is clamped to 0-100. tier = "A" (70+), "B" (50+), "C" (30+) or "D": a band of the score, not the market tier.
 
 The policy's optional `ranker:` section (every key optional; a missing or out-of-range value keeps the default; ranker_problems() lists
-what was ignored; markets.<key>.tier (1 or 2) is read from the markets themselves):
+what was ignored; markets.<key>.tier (1, 2 or 3) is read from the markets themselves):
     ranker:
       price_band: {min: 50000, max: 195000}       # also accepted as ideal_price / ideal_price_band / ideal_band, {min, max} or [lo, hi]
       price_partial_max: 230000                   # default: the listing screen's listing.price.max
@@ -43,7 +44,7 @@ what was ignored; markets.<key>.tier (1 or 2) is read from the markets themselve
                 back_on_market: 5, cuts_cap: 15, estate: 8, tax_delinquent: 8, tired_landlord: 7, vacant: 6, code_violation: 6,
                 distress_wording: 6, out_of_state: 5, absentee: 4, private_seller: 4, entity_seller: 2, long_held: 2, signals_cap: 25,
                 buyer_density: 10, exit_strong: 12, exit_weak: -10, contact_safe: 6, contact_sms: 2, tier1_market: 3, tier2_market: 0,
-                retail: -15, multi_no_sqft: -8, no_wholesale: -10, blocked: -30}
+                tier3_market: 0, retail: -15, multi_no_sqft: -8, no_wholesale: -10, blocked: -30}
 
 Scale against the sender's other boosts: the sender sorts by `boost` first (scripts/national_autopilot.rank_items). rerank_queue sets
 boost = score on research-pack and refill items. The sniper's own boosts (scripts/bom_price_drop_sniper.SIGNAL_BOOST) are 30 STALE,
@@ -89,11 +90,17 @@ MAX_REASONS = 24                                   # every component's line fits
 SENT_STATUSES = ("sent", "sent_by_other", "ambiguous", "sending")      # a send record the sender counts as gone (bounced_* too)
 DONE_ITEM_STATUSES = frozenset({"sent", "dead", "done", "removed", "killed"})
 
-# Markets the code knows when the policy names no tier: Tier 1 is the pilot's three, Tier 2 the low-EMD Midwest expansion.
+# Markets the code knows when the policy names no tier: Tier 1 is the pilot's three, Tier 2 the low-EMD Midwest expansion, Tier 3 the
+# public-disclosure spillover markets.
 DEFAULT_MARKET_TIERS = {"cincinnati": 1, "columbus": 1, "indianapolis": 1,
-                        "cleveland": 2, "akron": 2, "dayton": 2, "milwaukee": 2, "detroit": 2}
+                        "cleveland": 2, "akron": 2, "dayton": 2, "milwaukee": 2, "detroit": 2,
+                        "memphis": 3, "birmingham": 3}
 DEFAULT_MARKET_STATES = {"cincinnati": "OH", "columbus": "OH", "indianapolis": "IN", "cleveland": "OH", "akron": "OH", "dayton": "OH",
-                         "milwaukee": "WI", "detroit": "MI"}
+                         "milwaukee": "WI", "detroit": "MI", "memphis": "TN", "birmingham": "AL"}
+# A market tier is a whole number 1-9 (the policy loader allows engine.quant_pricing.MARKET_TIERS, today 1-3); a tier N market scores
+# the weight "tier<N>_market", 0 when the settings carry none, so a tier this module has no weight for never breaks a score.
+MAX_MARKET_TIER = 9
+_TIER_WEIGHT = re.compile(r"tier([1-9])_market")
 
 # The ranker's settings. config/pilot_policy.yaml may carry a `ranker:` section with any of these keys (the same names and shapes);
 # a value that is missing or out of range keeps the default below (ranker_problems() says which).
@@ -106,7 +113,7 @@ DEFAULT_WEIGHTS: dict[str, float] = {
     "buyer_density": 10,
     "exit_strong": 12, "exit_weak": -10,
     "contact_safe": 6, "contact_sms": 2,
-    "tier1_market": 3, "tier2_market": 0,
+    "tier1_market": 3, "tier2_market": 0, "tier3_market": 0,
     "retail": -15, "multi_no_sqft": -8, "no_wholesale": -10, "blocked": -30,
 }
 DEFAULT_RANKER: dict[str, Any] = {
@@ -257,7 +264,7 @@ def _settings_and_problems(policy: dict[str, Any] | None) -> tuple[dict[str, Any
             problems.append("ranker.weights: not a mapping")
         else:
             for k, v in weights.items():
-                if k not in DEFAULT_WEIGHTS:
+                if k not in DEFAULT_WEIGHTS and not _TIER_WEIGHT.fullmatch(str(k)):      # any tier<N>_market is a market-tier weight
                     problems.append(f"ranker.weights.{k}: unknown weight")
                     continue
                 n = _num(v)
@@ -309,7 +316,8 @@ def _policy_markets(policy: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
             continue
         zips = [z for z in (_zip5(x) for x in (m.get("zips") or [])) if z]
         tier = m.get("tier")
-        tier = int(tier) if isinstance(tier, int) and not isinstance(tier, bool) and tier in (1, 2) else DEFAULT_MARKET_TIERS.get(k)
+        tier = (int(tier) if isinstance(tier, int) and not isinstance(tier, bool) and 1 <= tier <= MAX_MARKET_TIER
+                else DEFAULT_MARKET_TIERS.get(k))
         fips = re.sub(r"\D", "", str(m.get("fips") or m.get("county_fips") or ""))
         state = str(m.get("state") or "").strip().upper()
         out[k] = {"tier": tier, "zips": zips, "fips": fips if len(fips) == 5 else "", "label": _market_key(m.get("label") or k),
@@ -887,12 +895,10 @@ def score(c: dict[str, Any], *, buyer_density: dict[str, int] | None = None, pol
         put("contact", w["contact_sms"], "SMS only (a catch-all address and a phone)")
     else:
         put("contact", 0, f"no address we may e-mail ({verdict.lower() or 'not verified'})")
-    # market tier
+    # market tier: the weight tier<N>_market for a tier N market, 0 when none is set (a new tier never breaks the score)
     key, tier = market_of(c, pol)
-    if tier == 1:
-        put("market", w["tier1_market"], f"a Tier-1 market ({key})")
-    elif tier == 2:
-        put("market", w["tier2_market"], f"a Tier-2 market ({key})")
+    if tier is not None:
+        put("market", w.get(f"tier{tier}_market", 0), f"a Tier-{tier} market ({key})")
     # penalties
     if f["retail"]:
         put("retail", w["retail"], "retail wording with no distress word: " + "; ".join(f["retail"][:3]))

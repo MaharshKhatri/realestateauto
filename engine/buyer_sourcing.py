@@ -38,6 +38,20 @@ robots.txt first, generic User-Agent, one request per host per second or the hos
                 45 days at most; its host answers robots.txt with 403, so it is never fetched). Local file only.
   dayton        nothing the strict policy allows (the Montgomery County hosts answer robots.txt with 404 or 403, the GIS download sits
                 behind a click-through): always skipped, reason "no_allowed_source".
+  memphis       Tier 3 (Shelby County, TN) and
+  birmingham    Tier 3 (Jefferson County, AL), the spillover markets config/pilot_policy.yaml adds for listings: no free public sales source
+                has been checked under the strict policy there yet, so both are always skipped, reason "no_allowed_source" (their buyers come
+                from research packs until one is verified live).
+
+ZIP FILTER (`zips=[...]`, what a P1_BUYER_BLITZ directive asks for: engine/priority_directives.py through scripts/enrich_buyers.py): only a
+company whose RECORDED purchases include a house in one of those ZIPs is kept. The ZIP is the property's own, as the source records it, and
+every purchase in the window is looked at (not only the ZIPS_PER_ROW a row lists); the matching ZIPs lead the row's "zips". A source that
+records no property ZIP (ZIPLESS_SOURCES: Hamilton's CAGIS layer keeps one sale per parcel and no ZIP field) can't place a purchase in a
+ZIP, and a ZIP is never guessed (not from the owner's mailing address, the market or a neighbouring parcel): under a ZIP filter such a
+market is skipped before any request, reason "no_property_zips", so its companies come only from a market-wide discovery (zips=None: the
+capacity orchestrator's nightly buyer round, scripts/enrich_buyers.py without --zips); a ZIP blitz there works the registry rows already
+placed in its ZIPs (a research pack's buy box, an operator's entry). rows_in_zips() applies the same rule to rows already returned.
+zips=None (the default) is no ZIP filter; a filter that holds no valid 5-digit ZIP keeps nothing.
 
 WHO COUNTS: a purchase of a 1-3 family house at $15,000-$250,000 inside the window, not a quitclaim, partition, court order, charity, partial
 interest or relationship-discounted sale (Indiana: a sheriff-sale, auction or short-sale buyer does count, it paid cash), only warranty /
@@ -49,8 +63,8 @@ association, a relocation company, an institutional structure (PROPCO, OPCO, REI
 ("DBA") or an excluded owner (RealToken / RealT, scripts/detroit_blight_demo_engine.EXCLUDED_OWNERS). Spellings merge under entity_key()
 (the leaderboard's norm_entity, plus "&" = "AND" and a leading "THE" dropped). A purchase is one deed: a bulk deed's parcels count once.
 
-ROWS: per market, most purchases first, then the most recent; markets interleave by tier (Tier 1 takes two rows per round, Tier 2 one) up to
-`limit`. `evidence` is the dataset URL with the latest purchase's public record id (SDF_ID, CONVEYANCE_NO, TAXKEY, parcel id) or, for a
+ROWS: per market, most purchases first, then the most recent; markets interleave by tier (Tier 1 takes two rows per round, Tiers 2 and 3
+one) up to `limit`. `evidence` is the dataset URL with the latest purchase's public record id (SDF_ID, CONVEYANCE_NO, TAXKEY, parcel id) or, for a
 grouped layer, the owner field queried: never an address.
 
 CACHE (state/buyer_sourcing/, mode 700; files mode 600; BUYER_SOURCING_STATE_DIR, else LEAD_SOURCING_STATE_DIR or PUBLIC_DATA_STATE_DIR +
@@ -58,7 +72,8 @@ CACHE (state/buyer_sourcing/, mode 700; files mode 600; BUYER_SOURCING_STATE_DIR
 files above are read from BUYER_SOURCING_DATA_DIR (default data/). `dry=True` sends nothing and writes nothing: only the cache and files
 already on disk are read, and a source with neither is skipped ("dry_no_cache"). `refresh=True` ignores the cache.
 
-    python -m engine.buyer_sourcing [--markets indianapolis,akron] [--days 365] [--min 2] [--limit 200] [--dry] [--refresh] [--rows]
+    python -m engine.buyer_sourcing [--markets indianapolis,akron] [--zips 46201,46203] [--days 365] [--min 2] [--limit 200] [--dry]
+        [--refresh] [--rows]
 """
 from __future__ import annotations
 
@@ -143,7 +158,11 @@ CACHE_VERSION = 1                                  # bump when a source's purcha
 LOCAL_MAX_AGE_DAYS = 45                            # a local snapshot older than this is skipped ("stale_local_file")
 ZIPS_PER_ROW = 10
 MAX_SINCE_DAYS = 1825
-TIER_WEIGHT = {1: 2, 2: 1}                         # rows a market adds per round of the interleave
+TIER_WEIGHT = {1: 2, 2: 1, 3: 1}                   # rows a market adds per round of the interleave
+# Sources that record no property ZIP (the Hamilton layer: GroupedLayer.zip is None): under a ZIP filter their markets are skipped,
+# because a purchase they report can't be placed in a ZIP and a ZIP is never guessed.
+ZIPLESS_SOURCES = frozenset({SRC_HAMILTON})
+NO_ZIPS = "no_property_zips"                       # the report's reason for such a market under a ZIP filter
 SOURCE_SECONDS = {SRC_SDF: 900.0, SRC_HAMILTON: 180.0, SRC_FRANKLIN: 180.0, SRC_SUMMIT: 180.0, SRC_DETROIT: 300.0}
 BLOCKED_KINDS = frozenset({"bank", "land_bank", "government", "receiver", "ibuyer", "institutional"})
 ROW_KEYS = ("entity", "market", "state", "zips", "purchases", "price_min", "price_max", "last_purchase", "source", "evidence")
@@ -197,6 +216,8 @@ MARKETS: dict[str, Market] = {
     "dayton": Market("dayton", "Dayton", "OH", "Montgomery", "39113", 2, None),
     "milwaukee": Market("milwaukee", "Milwaukee", "WI", "Milwaukee", "55079", 2, SRC_MILWAUKEE),
     "detroit": Market("detroit", "Detroit", "MI", "Wayne", "26163", 2, SRC_DETROIT),
+    "memphis": Market("memphis", "Memphis", "TN", "Shelby", "47157", 3, None),             # Tier 3 spillover: no source checked yet
+    "birmingham": Market("birmingham", "Birmingham", "AL", "Jefferson", "01073", 3, None),
 }
 
 
@@ -366,6 +387,39 @@ def zip5(value: Any) -> str:
     """The first 5-digit ZIP in a value ("44305", "44305-1234", "AKRON OH 44305"), else ""."""
     m = re.search(r"(?<!\d)(\d{5})(?:-\d{4})?(?!\d)", str(value or ""))
     return m.group(1) if m else ""
+
+
+def zip_filter(zips: Any) -> frozenset[str] | None:
+    """The ZIPs a ZIP filter asks for: None when `zips` is None (no filter), else every valid 5-digit ZIP it names ("43206", "43206-1234";
+    a list, or one string with commas or spaces between them). Anything else is dropped, so a filter that names no valid ZIP keeps
+    nothing: it is never widened to the whole market."""
+    if zips is None:
+        return None
+    items = re.split(r"[\s,;]+", zips) if isinstance(zips, str) else list(zips) if isinstance(zips, (list, tuple, set, frozenset)) else []
+    return frozenset(m.group(1) for m in (re.fullmatch(r"(\d{5})(?:-\d{4})?", str(z).strip()) for z in items) if m)
+
+
+def rows_in_zips(rows: Iterable[Any], zips: Any) -> list[dict[str, Any]]:
+    """The rows (discover_repeat_buyers' shape) whose recorded "zips" name one of `zips`, in their order. A row with no ZIPs (a market whose
+    source records none: ZIPLESS_SOURCES) never matches, because its purchases can't be placed in a ZIP and one is never guessed; such a
+    company comes only from a market-wide discovery (zips=None). zips=None keeps every row; a filter with no valid ZIP keeps none."""
+    wanted = zip_filter(zips)
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        recorded = r.get("zips") if isinstance(r.get("zips"), (list, tuple)) else []
+        if wanted is None or {zip5(z) for z in recorded} & wanted:
+            out.append(r)
+    return out
+
+
+def records_zips(market: Any) -> bool:
+    """Does this market's source record each purchase's property ZIP (so a ZIP filter can place its companies)? False for an unknown
+    market, a market with no allowed source and a ZIPLESS_SOURCES one (Hamilton / Cincinnati)."""
+    key = re.sub(r"[^a-z0-9]+", "_", str(market or "").strip().lower()).strip("_")
+    m = MARKETS.get(key)
+    return bool(m is not None and m.source and m.source not in ZIPLESS_SOURCES)
 
 
 def window_for(today: date, since_days: int, band: tuple[float, float] = PRICE_BAND) -> Window:
@@ -1047,10 +1101,13 @@ def tally(purchases: Iterable[Purchase], window: Window) -> dict[str, Tally]:
     return out
 
 
-def finish(tallies: dict[str, Tally], market: Market, source: str, *, min_purchases: int) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+def finish(tallies: dict[str, Tally], market: Market, source: str, *, min_purchases: int,
+           zips: frozenset[str] | None = None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """The rows of one market (most purchases first, then the most recent) and its counts. A key is dropped when ANY of its spellings or
-    owner kinds is screened out (exclusion())."""
-    rows, excluded = [], Counter()
+    owner kinds is screened out (exclusion()). `zips` (a ZIP filter, zip_filter()): only a company with a recorded purchase in one of them
+    is kept, judged on every ZIP its purchases carry (not only the ZIPS_PER_ROW the row lists), and those ZIPs lead its row's "zips";
+    the repeat buyers it leaves out are counted under "outside_zips"."""
+    rows, excluded, outside = [], Counter(), 0
     screened: dict[tuple[str, str], str | None] = {}
     for key, t in tallies.items():
         why = None
@@ -1065,13 +1122,22 @@ def finish(tallies: dict[str, Tally], market: Market, source: str, *, min_purcha
         n, lo, hi, last, evidence = t.numbers()
         if n < max(1, int(min_purchases)):
             continue
+        ranked = [z for z, _ in sorted(t.zips.items(), key=lambda kv: (-kv[1], kv[0]))]
+        if zips is not None:
+            hits = [z for z in ranked if z in zips]
+            if not hits:                                           # no recorded purchase in those ZIPs (or none placed in any ZIP)
+                outside += 1
+                continue
+            ranked = hits + [z for z in ranked if z not in zips]
         entity = display_name(max(t.names.items(), key=lambda kv: (kv[1], len(kv[0]), kv[0]))[0])
-        zips = [z for z, _ in sorted(t.zips.items(), key=lambda kv: (-kv[1], kv[0]))][:ZIPS_PER_ROW]
-        rows.append({"entity": entity, "market": market.key, "state": market.state, "zips": zips, "purchases": n,
+        rows.append({"entity": entity, "market": market.key, "state": market.state, "zips": ranked[:ZIPS_PER_ROW], "purchases": n,
                      "price_min": float(lo), "price_max": float(hi), "last_purchase": last.isoformat(), "source": source,
                      "evidence": evidence})
     rows.sort(key=lambda r: (-r["purchases"], -date.fromisoformat(r["last_purchase"]).toordinal(), r["entity"]))
-    return rows, {"entities": len(tallies), "excluded": dict(excluded), "repeat": len(rows)}
+    counts: dict[str, Any] = {"entities": len(tallies), "excluded": dict(excluded), "repeat": len(rows)}
+    if zips is not None:
+        counts["outside_zips"] = outside
+    return rows, counts
 
 
 def interleave(per_market: list[tuple[int, list[dict[str, Any]]]], limit: int) -> list[dict[str, Any]]:
@@ -1179,14 +1245,19 @@ def market_keys(markets: Iterable[str] | str | None) -> list[str]:
 
 
 def discover_repeat_buyers(markets: list[str] | None = None, *, since_days: int = 365, min_purchases: int = 2, limit: int = 200,
-                           dry: bool = False, now: datetime | None = None, refresh: bool = False) -> list[dict[str, Any]]:
-    """Repeat company buyers per market (see the module docstring). Never raises for a source problem: last_report() names each skip."""
+                           dry: bool = False, now: datetime | None = None, refresh: bool = False,
+                           zips: Iterable[str] | str | None = None) -> list[dict[str, Any]]:
+    """Repeat company buyers per market (see the module docstring). Never raises for a source problem: last_report() names each skip.
+    `zips` is the ZIP FILTER (module docstring): None = none; a market whose source records no property ZIP is then skipped unasked."""
     stamp = _aware(now)
     window = window_for(stamp.date(), since_days)
+    wanted = zip_filter(zips)
     with pde._LOCK:
         for s in SOURCES:
             pde._STOPPED.pop(s, None)                              # a stop belongs to one discovery run, not to the process
     report: dict[str, Any] = {"since": window.since.isoformat(), "dry": bool(dry), "sources": [], "rows": 0}
+    if wanted is not None:
+        report["zips"] = sorted(wanted)
     per_market: list[tuple[int, list[dict[str, Any]]]] = []
     for key in market_keys(markets):
         market = MARKETS.get(key)
@@ -1198,6 +1269,9 @@ def discover_repeat_buyers(markets: list[str] | None = None, *, since_days: int 
             continue
         if market.source is None:
             entry["reason"] = "no_allowed_source"
+            continue
+        if wanted is not None and market.source in ZIPLESS_SOURCES:
+            entry["reason"] = NO_ZIPS                              # never guessed: its companies come from a market-wide discovery
             continue
         try:
             with pde._scope(SOURCE_SECONDS.get(market.source, 300.0)):
@@ -1211,7 +1285,7 @@ def discover_repeat_buyers(markets: list[str] | None = None, *, since_days: int 
         except Exception as exc:                                   # noqa: BLE001 - one source failing never stops the others
             entry.update(status="error", reason=f"error:{type(exc).__name__}")
             continue
-        rows, counts = finish(tallies, market, market.source, min_purchases=min_purchases)
+        rows, counts = finish(tallies, market, market.source, min_purchases=min_purchases, zips=wanted)
         entry.update(status="ok", reason=note, via=via, **counts)
         per_market.append((market.tier, rows))
     out = interleave(per_market, max(0, int(limit)))
@@ -1232,6 +1306,7 @@ def last_report() -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Repeat company buyers from free public sales records (reads only; sends nothing).")
     ap.add_argument("--markets", default="", help="comma-separated market keys (default: all)")
+    ap.add_argument("--zips", default="", help="comma-separated 5-digit ZIPs: only companies with a recorded purchase there (default: no filter)")
     ap.add_argument("--days", type=int, default=365)
     ap.add_argument("--min", type=int, default=2, dest="min_purchases")
     ap.add_argument("--limit", type=int, default=200)
@@ -1245,8 +1320,11 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError:
         ap.error("--now must be an ISO date or date-time, e.g. 2026-12-03 or 2026-12-03T10:00")
     markets = [m for m in args.markets.split(",") if m.strip()] or None
+    zips = [z for z in args.zips.split(",") if z.strip()] or None
+    if zips is not None and any(not zip_filter([z]) for z in zips):
+        ap.error("--zips takes 5-digit ZIP codes, e.g. 43206,43205")
     rows = discover_repeat_buyers(markets, since_days=args.days, min_purchases=args.min_purchases, limit=args.limit, dry=args.dry,
-                                  refresh=args.refresh, now=stamp)
+                                  refresh=args.refresh, now=stamp, zips=zips)
     print(json.dumps(last_report(), indent=1))
     if args.rows:
         print(json.dumps(rows, indent=1))

@@ -156,9 +156,31 @@ def reg_row(name, *, email="", verdict=CATCH, phone="(513) 555-0141", market="Ci
     return row
 
 
+def bind_sender(monkeypatch, na, script):
+    """Points the script, and every module it imported from scripts/ (the importer, the SMS pack), at `na`, this test's sender module, for
+    this test (tests/test_sniper_auto_release.py binds the sniper the same way). A module keeps the sender object it imported, and
+    tests/test_presend_gate.py pops the sender from sys.modules and imports a new object: a script imported before that file would go on
+    reading an earlier test's stop list, queue and state folder, while engine/free_lead_sourcing (which looks the sender up in sys.modules on
+    every call) appends to this test's."""
+    scripts = (ROOT / "scripts").resolve()
+    seen, todo = set(), [script]
+    while todo:
+        mod = todo.pop()
+        if id(mod) in seen:
+            continue
+        seen.add(id(mod))
+        for name, value in list(vars(mod).items()):
+            if not isinstance(value, types.ModuleType) or value is na:
+                continue
+            if value.__name__ == "national_autopilot":
+                monkeypatch.setattr(mod, name, na)
+            elif getattr(value, "__file__", None) and Path(value.__file__).resolve().parent == scripts:
+                todo.append(value)
+
+
 @pytest.fixture()
 def eb(na, tmp_path, monkeypatch):
-    """The script bound to this test's scratch folder; no verifier call, no real policy, no real waits."""
+    """The script bound to this test's scratch folder and this test's sender module; no verifier call, no real policy, no real waits."""
     monkeypatch.setenv("CEO_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setenv("LEAD_SOURCING_STATE_DIR", str(tmp_path / "lead_sourcing"))
     sys.path.insert(0, str(ROOT / "scripts"))
@@ -166,6 +188,7 @@ def eb(na, tmp_path, monkeypatch):
         mod = importlib.import_module("enrich_buyers")
     finally:
         sys.path.remove(str(ROOT / "scripts"))
+    bind_sender(monkeypatch, na, mod)
     monkeypatch.setattr(mod, "_sleep", lambda s: None)
     monkeypatch.setattr(mod.ev, "verify", lambda *a, **k: (_ for _ in ()).throw(AssertionError("enrich_buyers never calls the verifier itself")))
     monkeypatch.setitem(sys.modules, "engine.offer_math", make_om())
@@ -991,3 +1014,136 @@ def test_an_answer_that_cannot_be_kept_costs_no_patient_verifier_credit(eb, na, 
     s = run(eb, registry=True, apply=True)
     assert asked == ["deals@papa-homes.example"] and s["registry"]["patient_rechecked"] == 1
     assert [r["name"] for r in registry(eb) if r["email"]] == ["Papa Homes LLC"]
+
+
+# -- the ZIP filter (contract C3: a P1_BUYER_BLITZ round from engine/priority_directives.run_cycle) -----------------------------------
+def make_zip_bs(rows):
+    """engine.buyer_sourcing with the ZIP keyword: discover_repeat_buyers(zips=[...]) keeps a company whose recorded ZIPs name one."""
+    calls: list[dict] = []
+    bs = types.ModuleType("engine.buyer_sourcing")
+
+    def discover_repeat_buyers(markets=None, *, since_days=365, min_purchases=2, limit=200, dry=False, now=None, zips=None):
+        calls.append({"markets": markets, "zips": zips, "dry": dry, "limit": limit})
+        want = set(zips) if zips is not None else None
+        return [dict(r) for r in rows if (markets is None or r["market"] in markets) and (want is None or set(r["zips"]) & want)]
+
+    bs.discover_repeat_buyers = discover_repeat_buyers
+    bs.last_report = lambda: {"sources": [{"market": "columbus", "status": "ok", "reason": None, "returned": len(rows)}]}
+    bs.calls = calls
+    return bs
+
+
+def test_a_zip_filter_searches_only_the_registry_rows_placed_in_those_zips(eb, na, monkeypatch, capsys):
+    names = ("Alpha Homes LLC", "Bravo Homes LLC", "Charlie Homes LLC", "Delta Homes LLC", "Echo Homes LLC")
+    write_registry(eb, [reg_row("Alpha Homes LLC", phone=""),                                          # box "45211 fixers": elsewhere
+                        reg_row("Bravo Homes LLC", phone="", box="ZIPs 45205, 45214; $40K-$150K"),
+                        reg_row("Charlie Homes LLC", phone="", box="fixers", zips=["45205"]),
+                        reg_row("Delta Homes LLC", phone="", box="call 5554520501"),                  # a (fictional) phone holding 45205: no ZIP
+                        reg_row("Echo Homes LLC", phone="", box="", market="Cincinnati, OH 45205")])
+    ce = install(monkeypatch, "engine.contact_enrichment", make_ce({n: answer(f"deals@{n.split()[0].lower()}-homes.example", SAFE) for n in names}))
+    s = run(eb, registry=True, zips=("4520",))                                      # no valid ZIP: nobody is placed, never everybody
+    assert not ce.calls and (s["registry"]["candidates"], s["registry"]["outside_zips"], s["zips"]) == (0, 5, [])
+    s = run(eb, registry=True, apply=True, zips=("45205",), source="blitz")
+    assert sorted(c["name"] for c in ce.calls) == ["Bravo Homes LLC", "Charlie Homes LLC", "Echo Homes LLC"]
+    assert (s["registry"]["candidates"], s["registry"]["outside_zips"], s["zips"], s["source"]) == (3, 2, ["45205"], "blitz")
+    rows = by_name(registry(eb))
+    assert rows["Alpha Homes LLC"]["email"] == rows["Delta Homes LLC"]["email"] == "" and rows["Bravo Homes LLC"]["email_verdict"] == SAFE
+    assert s["manual_apply_recorded"] is False                                      # a blitz is not the operator's own --apply
+    assert "ZIPs 45205" in "\n".join(eb.summary_lines(s))
+
+
+def test_discovery_under_a_zip_filter_asks_buyer_sourcing_for_those_zips_and_filters_again(eb, na, monkeypatch):
+    found = [disc("EXAMPLE CAPITAL LLC", market="columbus", zips=("43206", "43211")), disc("SAMPLE HOLDINGS LLC", market="columbus", zips=("43205",)),
+             disc("NOZIP HOMES LLC", market="columbus", zips=())]
+    write_registry(eb, [])
+    bs = install(monkeypatch, "engine.buyer_sourcing", make_zip_bs(found))
+    ce = install(monkeypatch, "engine.contact_enrichment", make_ce({e["entity"]: answer(f"deals@{e['entity'].split()[0].lower()}.example", SAFE)
+                                                                    for e in found}))
+    s = run(eb, discover=True, apply=True, markets=["columbus"], zips=("43206",), source="blitz")
+    assert bs.calls == [{"markets": ["columbus"], "zips": ["43206"], "dry": False, "limit": eb.DISCOVER_POOL}]
+    assert [c["name"] for c in ce.calls] == ["EXAMPLE CAPITAL LLC"] and s["discover"]["new_rows"] == 1
+    [row] = registry(eb)
+    assert row["zips"] == ["43206", "43211"] and row["box"].startswith("ZIPs 43206, 43211;") and row["market"] == "Columbus, OH"
+    write_registry(eb, [])                                                          # a buyer_sourcing without the keyword: filtered here
+    old = install(monkeypatch, "engine.buyer_sourcing", make_bs(found))
+    ce.calls.clear()
+    s = run(eb, discover=True, zips=("43206",), force=True)
+    assert "zips" not in old.calls[0] and s["discover"]["zip_filter_here_only"] == 1 and s["discover"]["outside_zips"] == 2
+    assert [c["name"] for c in ce.calls] == ["EXAMPLE CAPITAL LLC"]
+    s = run(eb, discover=True, zips=("abcde",))                                     # no valid ZIP: no source is asked at all
+    assert len(old.calls) == 1 and s["discover"]["no_valid_zip"] == 1
+
+
+def test_a_zip_filter_pitches_only_the_buyers_placed_in_those_zips(eb, na, monkeypatch):
+    write_registry(eb, [enriched("Alpha Buyer LLC", "deals@alpha-buyer.example", box="43206 fixers", market="Columbus, OH"),
+                        enriched("Bravo Buyer LLC", "deals@bravo-buyer.example", box="43211 fixers", market="Columbus, OH")])
+    fls = install(monkeypatch, "engine.free_lead_sourcing", make_fls(na))
+    s = run(eb, partners=True, apply=True, zips=("43206",), source="blitz")
+    assert fls.calls["append"] == [("partners", ["P-deals-alpha-buyer-example"], False)]
+    assert (s["partners"]["candidates"], s["partners"]["outside_zips"], s["partners"]["appended"]) == (1, 1, 1)
+
+
+def test_the_time_box_stops_new_searches_and_keeps_what_was_found(eb, na, monkeypatch):
+    names = ("Alpha Homes LLC", "Bravo Homes LLC", "Charlie Homes LLC")
+    write_registry(eb, [reg_row(n, phone="") for n in names])
+    clock = [1000.0]
+    monkeypatch.setattr(eb, "_clock", lambda: clock[0])
+
+    def fifty_seconds(_key):
+        clock[0] += 50.0
+    install(monkeypatch, "engine.contact_enrichment", make_ce({n: answer(f"deals@{n.split()[0].lower()}-homes.example", SAFE) for n in names},
+                                                              on_call=fifty_seconds))
+    s = run(eb, registry=True, apply=True, seconds=90)
+    assert s["searches"] == 2 and s["registry"]["time_box"] == 1 and s["registry"]["filled_email"] == 2
+    assert sum(1 for r in registry(eb) if r["email"]) == 2
+
+
+def test_row_zips_reads_listed_zips_and_lone_five_digit_numbers_the_way_the_blitz_counts_them(eb):
+    from engine import priority_directives as pdirs
+    rows = [{"zips": ["43206", "4321", "43211-0001"], "box": "fixers"}, {"box": "ZIPs 45205, 45211; $40K-$150K; 3 recorded purchases (last 2026-11-02)"},
+            {"box": "call 5554520501 or 555-452-0501"}, {"market": "Columbus, OH 43205"}, {"zips": "43206", "box": None}, {}]
+    assert [sorted(eb.row_zips(r)) for r in rows] == [["43206", "43211"], ["45205", "45211"], [], ["43205"], [], []]
+    assert all(eb.row_zips(r) == pdirs.row_zips(r) for r in rows)
+    assert eb.zip_set(["43206", "43206-1234", "4320", 43205, "abcde"]) == {"43206", "43205"} and eb.zip_set("43206, 43205") == {"43206", "43205"}
+    assert eb.in_zips(rows[0], None) and not eb.in_zips(rows[0], frozenset()) and eb.in_zips(rows[0], frozenset({"43211"}))
+
+
+def test_the_cli_takes_zips_and_refuses_one_that_is_not_five_digits(eb, na, monkeypatch, capsys):
+    write_registry(eb, [reg_row("Alpha Homes LLC", phone="")])
+    install(monkeypatch, "engine.contact_enrichment", make_ce())
+    assert eb.main(["--registry", "--zips", "45211", "--json", "--now", "2026-12-03T10:00"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["zips"] == ["45211"] and out["registry"]["candidates"] == 1
+    assert eb.main(["--registry", "--zips", "4521", "--now", "2026-12-03T10:00"]) == 2 and "--zips" in capsys.readouterr().err
+    assert eb.main(["--registry", "--zips", "45205", "--now", "2026-12-03T10:00"]) == 0
+    assert "ZIPs 45205" in capsys.readouterr().out
+
+
+# -- test isolation: the script reads THIS test's sender ---------------------------------------------------------------------------------
+@pytest.fixture()
+def swapped_sender(tmp_path, monkeypatch):
+    """What tests/test_presend_gate.py's sender fixture leaves for the test files after it (a full run's order: this file, test_presend_gate,
+    test_priority_directives). Listed before `eb` so it runs before `na` and `eb`: the script imported (keeping the sender object it found),
+    then the sender popped from sys.modules (put back after this test), so the next import of it is a new object. Returns the object the
+    script was holding."""
+    earlier = tmp_path / "earlier_test"
+    monkeypatch.setenv("NATIONAL_AUTOPILOT_DROPS", str(earlier))
+    monkeypatch.setenv("CEO_STATE_DIR", str(earlier / "state"))
+    monkeypatch.setenv("SMTP_USER", "operator@example.com")
+    sys.path.insert(0, str(ROOT / "scripts"))
+    try:
+        held = importlib.import_module("enrich_buyers").na
+    finally:
+        sys.path.remove(str(ROOT / "scripts"))
+    monkeypatch.delitem(sys.modules, "national_autopilot", raising=False)
+    return held
+
+
+def test_the_script_reads_this_tests_stop_list_and_queue_after_another_file_swapped_the_sender_module(swapped_sender, eb, na):
+    assert swapped_sender is not na and swapped_sender.PARTNER_QUEUE_PATH != na.PARTNER_QUEUE_PATH     # the situation, reproduced
+    stop_list(na, dnc=["deals@stopped-buyer.example"], bounced=["deals@gone-buyer.example"])
+    stops = eb.Stops.load()                                       # this test's stop list, never an earlier test's folder
+    assert stops.email_stopped("deals@stopped-buyer.example") and stops.email_bounced("deals@gone-buyer.example")
+    na.atomic_write_json(na.PARTNER_QUEUE_PATH, {"items": [{"id": "P-1", "to": "deals@queued-buyer.example"}], "hold": []})
+    assert [i["to"] for i in eb.na.partner_file()["items"]] == ["deals@queued-buyer.example"]     # what --partners and the blitz count read
+    assert eb.na is na and eb.irp.na is na and eb.irp.esp.na is na                                     # the script, the importer, the SMS pack

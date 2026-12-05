@@ -711,3 +711,60 @@ def test_the_cli_prints_counts_and_codes_without_names_unless_asked(capsys, tmp_
     assert "SAMPLE DETROIT HOMES LLC" not in out and '"dry_no_cache:stale_local_file"' in out
     with pytest.raises(SystemExit):
         bs.main(["--markets", "detroit", "--dry", "--now", "yesterday"])
+
+
+# == the ZIP filter (what a P1_BUYER_BLITZ directive asks for) =====================================================================================
+def test_a_zip_filter_keeps_companies_with_a_recorded_purchase_there_and_lists_that_zip_first(monkeypatch):
+    g = lambda owner, m, z: _group("OWNERNME1", "SALEDATE", "SALEPRICE", owner, date(2026, m, 1), 70000 + m, 1, "ZIPCD", z, alias="N")  # noqa: E731
+    feats = [g("EXAMPLE RENTALS LLC", 3, "43211"), g("EXAMPLE RENTALS LLC", 4, "43211"), g("EXAMPLE RENTALS LLC", 6, "43206"),
+             g("SAMPLE HOLDINGS LLC", 3, "43205"), g("SAMPLE HOLDINGS LLC", 6, "43205")]
+    net = use(monkeypatch, Net(("franklincountyohio", FakeResp(200, {"features": feats}))))
+    rows = bs.discover_repeat_buyers(["columbus"], now=NOW, zips=["43206"])
+    assert [(r["entity"], r["purchases"], r["zips"]) for r in rows] == [("EXAMPLE RENTALS LLC", 3, ["43206", "43211"])]
+    assert (entry("columbus")["repeat"], entry("columbus")["outside_zips"], bs.last_report()["zips"]) == (1, 1, ["43206"])
+    rows = bs.discover_repeat_buyers(["columbus"], now=NOW)                     # the same cached purchases, no filter: both companies
+    assert [(r["entity"], r["zips"]) for r in rows] == [("EXAMPLE RENTALS LLC", ["43211", "43206"]), ("SAMPLE HOLDINGS LLC", ["43205"])]
+    assert len(net.data()) == 1 and entry("columbus")["via"] == "cache" and "outside_zips" not in entry("columbus")
+    assert "zips" not in bs.last_report()
+
+
+def test_a_zip_filter_never_guesses_a_zip_for_a_source_that_records_none():
+    """Hamilton's layer keeps no property ZIP: under a ZIP filter Cincinnati is skipped before any request (the autouse transport fails on
+    one); its companies come only from a market-wide discovery (zips=None)."""
+    assert bs.discover_repeat_buyers(["cincinnati", "dayton"], now=NOW, zips=["45205"]) == []
+    assert reason("cincinnati") == "no_property_zips" and entry("cincinnati")["status"] == "skipped" and reason("dayton") == "no_allowed_source"
+    assert not bs.records_zips("cincinnati") and bs.records_zips("Columbus") and not bs.records_zips("dayton")
+    assert not bs.records_zips("atlantis") and bs.ZIPLESS_SOURCES == {bs.SRC_HAMILTON} and bs.HAMILTON.zip is None
+    rows = [{"entity": "SAMPLE HOLDINGS LLC", "zips": []}, {"entity": "EXAMPLE RENTALS LLC", "zips": ["45205", "45211"]}, "not a row"]
+    assert bs.rows_in_zips(rows, ["45211"]) == rows[1:2] and bs.rows_in_zips(rows, None) == rows[:2]
+    assert bs.rows_in_zips(rows, "45205, 45999") == rows[1:2] and bs.rows_in_zips(rows, ["4521", "abcde"]) == []
+    assert bs.zip_filter(None) is None and bs.zip_filter(["45205-1234", " 45211 ", "4521", 45999]) == {"45205", "45211", "45999"}
+
+
+def test_a_zip_filter_looks_at_every_recorded_zip_not_only_the_ten_a_row_lists():
+    ps = [purchase(zip_code=f"462{i:02d}", deal=f"d{i}-{k}", day=date(2026, 5, 1 + k)) for i in range(1, 12) for k in range(2)]
+    ps.append(purchase(zip_code="46299", deal="d-last", day=date(2026, 7, 1)))
+    m = bs.MARKETS["indianapolis"]
+    [plain], _ = bs.finish(bs.tally(ps, window()), m, bs.SRC_SDF, min_purchases=2)
+    assert len(plain["zips"]) == bs.ZIPS_PER_ROW and "46299" not in plain["zips"]
+    [kept], counts = bs.finish(bs.tally(ps, window()), m, bs.SRC_SDF, min_purchases=2, zips=bs.zip_filter(["46299"]))
+    assert kept["zips"][0] == "46299" and len(kept["zips"]) == bs.ZIPS_PER_ROW and counts["outside_zips"] == 0
+    assert kept["purchases"] == plain["purchases"] == 23                          # the count stays the company's whole record
+    assert bs.finish(bs.tally(ps, window()), m, bs.SRC_SDF, min_purchases=2, zips=frozenset())[0] == []    # no valid ZIP: nothing kept
+
+
+def test_tier_three_markets_are_known_and_skipped_until_a_source_is_checked():
+    assert bs.discover_repeat_buyers(["memphis", "birmingham"], now=NOW, zips=["38106"]) == []
+    assert reason("memphis") == reason("birmingham") == "no_allowed_source"
+    assert (bs.MARKETS["memphis"].tier, bs.MARKETS["memphis"].state, bs.MARKETS["birmingham"].state, bs.TIER_WEIGHT[3]) == (3, "TN", "AL", 1)
+    assert bs.market_keys(None)[-2:] == ["memphis", "birmingham"]                 # Tier 3 last
+
+
+def test_the_cli_takes_a_zip_filter(capsys, tmp_path):
+    write_board(tmp_path, "20261127", [board_row("SAMPLE DETROIT HOMES LLC", 3), board_row("EXAMPLE MOTOR HOMES LLC", 2, zips="48219:2")])
+    as_of = ["--now", NOW.isoformat()]
+    assert bs.main(["--markets", "detroit", "--zips", "48227", "--dry", "--rows", *as_of]) == 0
+    out = capsys.readouterr().out
+    assert "SAMPLE DETROIT HOMES LLC" in out and "EXAMPLE MOTOR HOMES LLC" not in out and '"outside_zips": 1' in out
+    with pytest.raises(SystemExit):
+        bs.main(["--markets", "detroit", "--zips", "48227,4822", "--dry", *as_of])

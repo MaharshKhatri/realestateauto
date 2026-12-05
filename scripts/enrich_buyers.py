@@ -22,6 +22,15 @@
 A found address the verifier could not confirm (UNVERIFIED_FAIL_CLOSED, never a catch-all or an invalid one) gets one patient second
 check (engine.email_verifier.verify(patient=True), in the verifier cache contact_enrichment uses) before it is set aside.
 
+ZIP filter (--zips, Options.zips: a P1_BUYER_BLITZ round from engine/priority_directives.run_cycle, Options source "blitz"): every pass
+keeps only buyers placed in one of those ZIPs. A registry row is placed by row_zips(): its "zips" list (a discovered row's recorded ZIPs)
+and every 5-digit number standing alone in its "box" or "market" text ("43206 fixers", "ZIPs 45205, 45211; ..."). A discovered company
+is placed by the ZIPs its recorded purchases carry: buyer_sourcing is asked with zips= (it then skips a source that records no property
+ZIP, Hamilton's, instead of guessing one) and its rows are filtered here again, so a buyer_sourcing without that keyword is filtered all
+the same. A row the filter leaves out is counted under "outside_zips" and is never searched, added or pitched; no ZIP filter (the default)
+changes nothing. Options.seconds (the blitz's time box) stops new contact searches once that many seconds have passed ("time_box"); the
+registry write and the partner pass still run for what was found.
+
 Every lookup here is buyer marketing (what it finds feeds a cold partner note), and Tavily's terms bar its use for unsolicited marketing.
 So, unless CONTACT_ENRICHMENT_TAVILY_COMPANIES=on (the switch contact_enrichment reads for company lookups), Tavily is kept out of every
 lookup, a listing agent's row included (contact_enrichment asks Tavily about any agent by default: a listing inquiry answers the agent's
@@ -43,7 +52,7 @@ searches (registry first, then discovery) and the partner items of one run. Outp
 e-mail or a phone.
 
     .venv/bin/python scripts/enrich_buyers.py [--registry] [--discover] [--partners] [--apply] [--limit N] [--json] [--force]
-        [--markets KEY ...] [--since-days N] [--min-purchases N] [--now ISO]
+        [--markets KEY ...] [--zips ZIP ...] [--since-days N] [--min-purchases N] [--now ISO]
 """
 from __future__ import annotations
 
@@ -135,6 +144,11 @@ def _sleep(seconds: float) -> None:
     time.sleep(seconds)
 
 
+def _clock() -> float:
+    """Seconds on a monotonic clock: what Options.seconds (the blitz's time box) is measured on (a seam tests replace)."""
+    return time.monotonic()
+
+
 class InputError(irp.InputError):
     """Bad command-line input: nothing was searched or changed."""
 
@@ -199,6 +213,33 @@ def row_ident(row: dict[str, Any]) -> tuple[str, str]:
     """How a planned change finds its row again after the registry was re-read: the buyer's name and market."""
     city, state = market_parts(row.get("market"))
     return name_key(row_name(row)), f"{city.lower()}|{state}"
+
+
+_ZIP_TOKEN = re.compile(r"(?<!\d)(\d{5})(?!\d)")            # a 5-digit number standing alone ("43206", "43206-1234"), never part of a longer run
+_ZIP_FIELD = re.compile(r"(\d{5})(?:-\d{4})?")
+
+
+def zip_set(zips: Any) -> frozenset[str]:
+    """The valid 5-digit ZIPs a filter names ("43206", "43206-1234"; a list, or one string with commas or spaces between them). Anything else
+    is dropped, so a filter that names no valid ZIP places nobody: it is never widened to the whole market."""
+    items = re.split(r"[\s,;]+", zips) if isinstance(zips, str) else list(zips) if isinstance(zips, (list, tuple, set, frozenset)) else []
+    return frozenset(m.group(1) for m in (_ZIP_FIELD.fullmatch(str(z).strip()) for z in items) if m)
+
+
+def row_zips(row: dict[str, Any]) -> set[str]:
+    """The ZIPs a registry row (or a discovered company) is placed in: its "zips" list (the ZIPs its recorded purchases carry) and every
+    5-digit number standing alone in its "box" or "market" text. A longer run of digits (a phone, a price) is never read as a ZIP, and
+    nothing is guessed: a row naming no ZIP is placed nowhere. engine/priority_directives.row_zips counts the blitz's buyers the same way."""
+    listed = row.get("zips") if isinstance(row.get("zips"), (list, tuple)) else []
+    out = {m.group(1) for m in (_ZIP_FIELD.fullmatch(str(z).strip()) for z in listed) if m}
+    for key in ("box", "market"):
+        out |= set(_ZIP_TOKEN.findall(str(row.get(key) or "")))
+    return out
+
+
+def in_zips(row: dict[str, Any], wanted: frozenset[str] | None) -> bool:
+    """None (no ZIP filter) keeps every row; else the row must be placed in one of the wanted ZIPs (an empty filter keeps none)."""
+    return wanted is None or bool(row_zips(row) & wanted)
 
 
 def usable_email(row: dict[str, Any]) -> bool:
@@ -937,8 +978,12 @@ class Options:
     since_days: int = 365
     min_purchases: int = 2
     now: datetime | None = None
-    source: str = "cli"                 # "cli" (the operator, by hand) or "hook" (free_lead_sourcing's weekly run): only "cli" + --apply
-                                        # records "manual_apply_at", the operator's go-ahead the hook waits for
+    source: str = "cli"                 # "cli" (the operator, by hand), "hook" (free_lead_sourcing's weekly run) or "blitz"
+                                        # (engine/priority_directives.run_cycle): only "cli" + --apply records "manual_apply_at", the
+                                        # operator's go-ahead the hook waits for
+    zips: tuple[str, ...] = ()          # a ZIP blitz: only registry rows and discovered companies placed in these ZIPs (row_zips);
+                                        # () = no ZIP filter
+    seconds: float | None = None        # the blitz's time box: no new contact search after this many seconds (None = no limit)
 
 
 class Enricher:
@@ -966,6 +1011,8 @@ class Enricher:
         self.missing_module = False
         self.manual = (not self.dry) and str(opts.source or "").strip().lower() == "cli"     # the operator's own --apply run
         self.upgraded: list[dict[str, str]] = []                # buyers this run made e-mailable (their SMS-queue rows are marked)
+        self.zips = zip_set(opts.zips) if opts.zips else None   # None = no ZIP filter; an empty set (no valid ZIP given) keeps nobody
+        self.started = _clock()
 
     # -- shared --------------------------------------------------------------------------------------------------------------------------
     def module(self, name: str) -> Any | None:
@@ -986,9 +1033,13 @@ class Enricher:
             return None
 
     def can_search(self, counter: Counter, key: str) -> bool:
-        """The retry ledger, --limit and the providers' budgets, in that order (each skip counted under its code)."""
+        """The retry ledger, the time box (Options.seconds), --limit and the providers' budgets, in that order (each skip counted under its
+        code)."""
         if not self.opts.force and recent(self.ledger.get(key), self.now):
             counter["searched_recently"] += 1
+            return False
+        if self.opts.seconds is not None and _clock() - self.started >= max(0.0, float(self.opts.seconds)):
+            counter["time_box"] += 1
             return False
         if self.searches >= self.opts.limit:
             counter["over_limit"] += 1
@@ -1074,6 +1125,11 @@ class Enricher:
         taken_e, taken_p = registry_contacts(rows)
         idents = Counter(row_ident(r) for r in rows)
         cands = sorted(((t, i, r) for i, r in enumerate(rows) if (t := need_tier(r)) is not None), key=lambda x: (x[0], x[1]))
+        if self.zips is not None:                               # a ZIP blitz: only the buyers placed in its ZIPs are searched
+            kept = [x for x in cands if in_zips(x[2], self.zips)]
+            if len(kept) < len(cands):
+                c["outside_zips"] += len(cands) - len(kept)
+            cands = kept
         c["candidates"] = len(cands)
         for _, _, row in cands:
             sticky = set(row.get("operator_fields") or [])
@@ -1125,15 +1181,29 @@ class Enricher:
                 self.errors["discover_repeat_buyers_missing"] += 1
                 self.missing_module = True
             return []
+        if self.zips is not None and not self.zips:
+            c["no_valid_zip"] += 1                              # a ZIP filter naming no valid ZIP places nobody: no source is asked
+            return []
+        kwargs: dict[str, Any] = {"markets": self.opts.markets, "since_days": self.opts.since_days, "min_purchases": self.opts.min_purchases,
+                                  "limit": DISCOVER_POOL, "dry": self.dry, "now": self.now}
+        if self.zips is not None:
+            if named_param(fn, "zips"):
+                kwargs["zips"] = sorted(self.zips)              # buyer_sourcing places each purchase by its own recorded ZIP (never guessed)
+            else:
+                c["zip_filter_here_only"] += 1                  # an older buyer_sourcing: its rows are filtered below all the same
         try:
-            found_rows = fn(markets=self.opts.markets, since_days=self.opts.since_days, min_purchases=self.opts.min_purchases,
-                            limit=DISCOVER_POOL, dry=self.dry, now=self.now)
+            found_rows = fn(**kwargs)
         except Exception as exc:                                # noqa: BLE001
             self.errors[f"discover_repeat_buyers:{type(exc).__name__}"] += 1
             return []
         self.discover_sources = source_status(getattr(bs, "last_report", None))
         found_rows = [d for d in (found_rows or []) if isinstance(d, dict)]
         c["discovered"] = len(found_rows)
+        if self.zips is not None:                               # filtered here again: only a company placed in one of the ZIPs is kept
+            kept = [d for d in found_rows if in_zips(d, self.zips)]
+            if len(kept) < len(found_rows):
+                c["outside_zips"] += len(found_rows) - len(kept)
+            found_rows = kept
         names = registry_name_keys(rows)
         taken_e, taken_p = registry_contacts(rows)
         for _, res in planned:                                  # what the registry pass is about to add is taken too
@@ -1208,6 +1278,11 @@ class Enricher:
         rules = na.state_rules()
         cands = [r for r in rows if str(r.get("email_source") or "") in SOURCES and str(r.get("email_verdict") or "") == ev.SAFE
                  and str(r.get("email") or "").strip()]
+        if self.zips is not None:                               # a ZIP blitz pitches only the buyers placed in its ZIPs
+            kept = [r for r in cands if in_zips(r, self.zips)]
+            if len(kept) < len(cands):
+                c["outside_zips"] += len(cands) - len(kept)
+            cands = kept
         cands.sort(key=partner_priority)
         c["candidates"] = len(cands)
         built: list[dict[str, Any]] = []
@@ -1388,13 +1463,16 @@ class Enricher:
 
     def summary(self) -> dict[str, Any]:
         o = self.opts
-        return {"at": self.now.astimezone(ET).isoformat(timespec="seconds"), "dry_run": self.dry, "limit": o.limit, "force": o.force,
-                "source": str(o.source or ""), "manual_apply_recorded": self.manual,
-                "modes": [m for m, on in (("registry", o.registry), ("discover", o.discover), ("partners", o.partners)) if on],
-                "registry": dict(self.reg), "discover": dict(self.disc), "partners": dict(self.part), "searches": self.searches,
-                "spent": {k: round(v, 4) for k, v in self.spent.items()}, "provider_reasons": dict(self.reasons),
-                "discover_sources": dict(self.discover_sources), "budget_before": numbers_only(self.budget_before) or {},
-                "budget_after": numbers_only(self.budget_after) or {}, "errors": dict(self.errors)}
+        out = {"at": self.now.astimezone(ET).isoformat(timespec="seconds"), "dry_run": self.dry, "limit": o.limit, "force": o.force,
+               "source": str(o.source or ""), "manual_apply_recorded": self.manual,
+               "modes": [m for m, on in (("registry", o.registry), ("discover", o.discover), ("partners", o.partners)) if on],
+               "registry": dict(self.reg), "discover": dict(self.disc), "partners": dict(self.part), "searches": self.searches,
+               "spent": {k: round(v, 4) for k, v in self.spent.items()}, "provider_reasons": dict(self.reasons),
+               "discover_sources": dict(self.discover_sources), "budget_before": numbers_only(self.budget_before) or {},
+               "budget_after": numbers_only(self.budget_after) or {}, "errors": dict(self.errors)}
+        if self.zips is not None:
+            out["zips"] = sorted(self.zips)                     # ZIP codes only: the filter this run was asked for
+        return out
 
 
 def run_enrichment(opts: Options) -> dict[str, Any]:
@@ -1416,9 +1494,12 @@ def options_from(args: argparse.Namespace) -> Options:
     markets = [m.strip().lower() for m in args.markets or [] if m.strip()]
     if any(not re.fullmatch(r"[a-z][a-z0-9_ -]{1,40}", m) for m in markets):
         raise InputError("--markets takes market keys such as cincinnati or columbus")
+    zips = [z.strip() for z in getattr(args, "zips", None) or [] if z.strip()]
+    if any(not re.fullmatch(r"\d{5}", z) for z in zips):
+        raise InputError("--zips takes 5-digit ZIP codes such as 43206 43205")
     return Options(registry=args.registry, discover=args.discover, partners=args.partners, apply=args.apply, limit=args.limit,
                    force=args.force, markets=markets or None, since_days=args.since_days, min_purchases=args.min_purchases,
-                   now=irp._when(args.now))
+                   now=irp._when(args.now), zips=tuple(dict.fromkeys(zips)))
 
 
 def summary_lines(s: dict[str, Any]) -> list[str]:
@@ -1429,7 +1510,8 @@ def summary_lines(s: dict[str, Any]) -> list[str]:
 
     mode = " (dry run: no paid call, nothing written)" if s["dry_run"] else ""
     reg, disc, part = s["registry"], s["discover"], s["partners"]
-    lines = [f"Buyer enrichment {s['at'][:16].replace('T', ' ')} ET{mode}: {', '.join(s['modes'])}; limit {s['limit']}, searches {s['searches']}"]
+    lines = [f"Buyer enrichment {s['at'][:16].replace('T', ' ')} ET{mode}: {', '.join(s['modes'])}; limit {s['limit']}, searches {s['searches']}"
+             + (f"; ZIPs {' '.join(s['zips']) or 'none valid'}" if "zips" in s else "")]
     if "registry" in s["modes"]:
         lines.append(f"  registry: {reg.get('rows', 0)} rows; missing a usable e-mail {reg.get('missing_email_before', 0)} -> "
                      f"{reg.get('missing_email_after', 0)}, missing a phone {reg.get('missing_phone_before', 0)} -> {reg.get('missing_phone_after', 0)}")
@@ -1458,6 +1540,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--limit", type=int, default=DEFAULT_LIMIT, metavar="N", help="contact searches and partner items at most (%(default)s)")
     ap.add_argument("--force", action="store_true", help=f"search again rows searched in the last {RETRY_DAYS} days")
     ap.add_argument("--markets", nargs="+", metavar="KEY", help="discovery: only these market keys (cincinnati columbus ...)")
+    ap.add_argument("--zips", nargs="+", metavar="ZIP", help="every pass: only buyers placed in these 5-digit ZIPs (a buyer blitz)")
     ap.add_argument("--since-days", type=int, default=365, metavar="N", help="discovery: purchases recorded in the last N days (%(default)s)")
     ap.add_argument("--min-purchases", type=int, default=2, metavar="N", help="discovery: at least N recorded purchases (%(default)s)")
     ap.add_argument("--now", metavar="ISO", help="the run's clock (Eastern when no zone is given)")

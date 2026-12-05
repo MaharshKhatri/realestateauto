@@ -55,13 +55,17 @@ listing:
 #   tier 1  the three original markets, kept at full depth: each refill gives them queue.tier1_share of its room first
 #           (engine/quant_pricing.pilot_refill_quota), and the ranker's tier1_market points
 #   tier 2  the low-earnest-money Midwest markets added 2026-12-03: the rest of each refill's room (the tier2_market points)
-# ZIPs are the investor ZIPs config/sniper_targets.yaml already lists for each city, less the Ohio point-of-sale-inspection
+#   tier 3  the public-disclosure, low-earnest-money spillover markets added 2026-12-04 (Memphis, Birmingham): NO room in a refill's
+#           first pass, only what tiers 1-2 leave when they run thin, under their own stricter screen (price and min_dom below)
+# Tier 1-2 ZIPs are the investor ZIPs config/sniper_targets.yaml already lists for each city, less the Ohio point-of-sale-inspection
 # suburbs the sniper never auto-releases (scripts/bom_price_drop_sniper.OH_POS_SUBURB_BLOCK): a ZIP those suburbs cover a quarter
 # or more of is left out (exclude_zips), and exclude_cities keeps them out of the ZIPs they share with Cleveland in smaller parts.
 # Land shares: the Census Bureau's 2020 ZCTA-to-place relationship file (tab20_zcta520_place20_natl.txt, read 2026-12-03).
 # Detroit is the City of Detroit's ZIPs (48212 is 68% Detroit and 32% Hamtramck by land), none of the sniper's suburb targets.
 # Every market's state passes the send-time state gate for a price-free listing inquiry (config/state_profiles.yaml send_gate);
 # the gate still decides every e-mail (Wisconsin is inquiry-only; Michigan and Wisconsin stop at their principal-deal limits).
+# No market may sit in a state the gate hard-blocks (engine/quant_pricing.NEVER_SOURCED_STATES turns the policy off): Pittsburgh PA,
+# Kansas City MO and St. Louis MO were asked for as tier 3 and are left out (Pennsylvania's Act 52 of 2024, Missouri's SB 973).
 markets:
   cincinnati:
     tier: 1
@@ -142,6 +146,35 @@ markets:
     price: *pilot_price
     min_dom: *pilot_min_dom
     units: *pilot_units
+  # Tier 3 ZIPs are chosen from public data (the method, not the data): Census ZIP Code Tabulation Areas (ZCTAs, which stand in for
+  # the USPS ZIPs) where (1) the city covers at least half the land and no other incorporated place a quarter or more (the 2020
+  # ZCTA-to-place relationship file, read 2026-12-04); (2) the ACS 2020-2024 5-year median value of owner-occupied homes (table
+  # B25077) is 60,000-160,000; (3) renters occupy at least 35% of the occupied homes (B25003; the national share in the same survey
+  # is 34.8%, the two cities' own about 55%); (4) 1,000 or more housing units (B25002; its vacancy, 3% to 37% across the kept ZCTAs,
+  # is reported, not filtered on). Read from the Census Bureau's ACS table-based summary files on www2.census.gov (published
+  # 2026-01-29), because the Census Data API now answers "Missing Key" without a registered key. Memphis keeps 12 ZCTAs, Birmingham 8.
+  # Birmingham against config/sniper_targets.yaml's Birmingham targets: 35204, 35207, 35208, 35211 and 35218 are in both; the sniper's
+  # 35210, 35217, 35224, 35228 and 35235 lie mostly outside the city (Irondale, Tarrant and Fultondale, Adamsville, Midfield,
+  # Trussville) and 35212 is above the value band; 35206, 35221 and 35234 pass and are not sniper targets. Memphis has no sniper
+  # targets. Re-run with the next ACS 5-year release (December) and re-check the city land shares when the Census updates them.
+  memphis:
+    tier: 3
+    state: TN
+    county: Shelby
+    fips: "47157"
+    zips: ["38105", "38106", "38107", "38108", "38109", "38114", "38115", "38116", "38118", "38122", "38128", "38141"]
+    price: &tier3_price {min: 50000, max: 195000}      # stricter than the shared screen: the low-EMD band, never above 195,000
+    min_dom: &tier3_min_dom 60                         # 60+ days on market (a price cut still qualifies: listing.price_reduced_qualifies)
+    units: *pilot_units
+  birmingham:
+    tier: 3
+    state: AL
+    county: Jefferson
+    fips: "01073"
+    zips: ["35204", "35206", "35207", "35208", "35211", "35218", "35221", "35234"]
+    price: *tier3_price
+    min_dom: *tier3_min_dom
+    units: *pilot_units
 
 # The flip exit: arv_multiple x the haircut ARV, less rehab, floored to the 1,000.
 flip:
@@ -204,8 +237,10 @@ budgets:
   serper_queries_month: 300
   rentcast_calls_month: 45                # ONE monthly counter shared with engine/ceo_research_tools.py (state/research_usage.db)
   rentcast_arv_month: 0                   # the part of those 45 that sold-comp ARV pulls may use; 0 = off
-  rentcast_listings_month: 8              # the part of those 45 that sale-listing pulls may use (engine/rentcast_supply.py: one call a
-                                          # market at most a day, only to top up a thin market or while Realtor.com is paused)
+  rentcast_listings_month: 0              # the part of those 45 that sale-listing pulls may use (engine/rentcast_supply.py: one call a
+                                          # market at most a day, only to top up a thin market or while Realtor.com is paused). 0 since
+                                          # 2026-12-04: RentCast answers 403 today, so zero calls until it is reactivated (the module
+                                          # stops at a sub-cap of 0 before any claim or request); the hot replies' reserve math holds
   rentcast_hot_reply_reserve: 20          # sourcing never claims a call while fewer than this many of the 45 are left (hot replies'
                                           # AVM and rent calls, engine/ceo_research_tools.py and engine/public_data_enricher.py)
   tavily_searches_month: 300              # of the free plan's 1,000 credits (a basic search is 1 credit)
@@ -215,11 +250,19 @@ budgets:
 # engine/ceo_research_tools.py keeps its own counters for its Stage-2 Tavily, Jina and Firecrawl calls; the providers' own
 # remaining-credit answers are what keep the two from overrunning a free plan together.
 
-# Unsent pilot deals kept in the queue: each refill tops it up to target_depth eligible deals, at most max_new_per_refill new
-# ones, giving the tier 1 markets tier1_share of that room first (engine/quant_pricing.pilot_refill_quota).
+# Unsent pilot deals kept in the queue. Each refill tops it up to a capacity-driven target (engine/free_lead_sourcing.refill_target):
+#   max(target_depth, capacity_multiple x the mailboxes' next-day cold-send capacity), never above target_depth_max
+# (300 sends a day -> 600; the target_depth floor holds while capacity is low). A refill appends at most max_new_per_refill new deals
+# by day and overnight_max_new_per_refill from 8 PM to 8 AM Eastern, when each market's listing pull is also overnight_pull_multiple
+# times deeper. The tier 1 markets get tier1_share of a refill's first pass; tier 3 markets get none of it (spillover only,
+# engine/quant_pricing.pilot_refill_quota).
 queue:
-  target_depth: 150
+  target_depth: 150                       # the floor of the capacity-driven target
+  capacity_multiple: 2
+  target_depth_max: 1000
   max_new_per_refill: 40
+  overnight_max_new_per_refill: 100       # never above 150 (engine/free_lead_sourcing.MAX_NEW_CAP), never below max_new_per_refill
+  overnight_pull_multiple: 2
   tier1_share: 0.6
   contact_lookups_per_refill: 12          # agent-contact searches (engine/contact_enrichment.py) one refill may start: a listing whose
                                           # own address is catch-all, unverifiable, invalid or missing
@@ -268,6 +311,7 @@ ranker:
     contact_sms: 2                        # SMS only (a catch-all address with a phone)
     tier1_market: 3
     tier2_market: 0
+    tier3_market: 0                       # the spillover markets: no bonus (they only fill room tiers 1-2 leave)
     retail: -15                           # retail wording with no distress word
     multi_no_sqft: -8                     # 2-4 units with no living area on record
     no_wholesale: -10                     # "no wholesalers / no assignments"
@@ -396,9 +440,10 @@ blocks:
 blocked_parcels_file: state/blocked_parcels.json
 
 # 2026 deed costs on ONE deed (engine/quant_pricing.closing_drag_2026 and double_close_costs). Checked on the cited sources on
-# 2026-12-02 (Summit, Montgomery and Wisconsin on 2026-12-03) for this sprint; recheck every January. A rate applies per `unit`
-# of the price (a county may state its own unit) and a partial unit counts as a whole one (conservative: the county's own
-# calculator is authoritative). seller_* is paid by the seller of that deed, buyer_* by its buyer. A county not listed uses its
+# 2026-12-02 (Summit, Montgomery and Wisconsin on 2026-12-03; Tennessee and Alabama on 2026-12-04) for this sprint; recheck every
+# January. A rate applies per `unit` of the price (a county may state its own unit) and a partial unit counts as a whole one
+# (conservative: the county's own calculator is authoritative). The transfer tax is the seller's unless a state says
+# `tax_payer: buyer` (Tennessee); seller_* is paid by the seller of that deed, buyer_* by its buyer. A county not listed uses its
 # state's figures (Ohio: the statutory maximum county rate). States not listed here have no figures on file and get none
 # (never a guess).
 closing:
@@ -494,6 +539,47 @@ closing:
     notes:
       - "Double close: no exemption is relied on, so both deeds pay the transfer fee."
       - "Recording is put on the buyer's side by custom; the purchase contract decides who pays."
+  TN:
+    tax_label: recordation tax
+    tax_payer: buyer                      # T.C.A. 67-4-409(a)(1)(F): "paid by the grantee or transferee"
+    unit: 100
+    state_rate_per_unit: 0.37             # T.C.A. 67-4-409(a)(1): 37 cents per 100 (the realty transfer tax, for state purposes)
+    county_rate_per_unit: 0               # no county transfer tax (the Shelby Register's schedule lists only the state taxes)
+    tax_receipt_fee: 1                    # T.C.A. 67-4-409(d)(3): the register's 1.00 for each tax receipt, paid with the tax
+    double_close_viable: true
+    counties:
+      shelby:
+        fips: "47157"
+        buyer_recording: 12               # warranty deed, up to two pages
+        extra_page: 5
+        source: "https://register.shelby.tn.us/fee-schedule: warranty, trust and quit-claim deeds 12.00 up to 2 pages, 5.00 each additional page (verified 2026-12-04; the page's tax lines were not fully legible, so the tax figures come from the statute)"
+    sources:
+      - "T.C.A. 67-4-409(a)(1): 37 cents per 100 on the greater of the consideration and the value; (a)(1)(F): paid by the grantee and collected by the register; (d)(3): 1.00 for each tax receipt (verified 2026-12-04 on FindLaw's copy of the code, current as of 2024-01-02; the Department of Revenue's pages answered HTTP 403)"
+      - "https://www.ctas.tennessee.edu/eli/transfer-tax (University of Tennessee County Technical Assistance Service): 37 cents per 100, the grantee pays on the value or the consideration, whichever is greater (verified 2026-12-04)"
+      - "T.C.A. 8-21-1001(b)(3), (b)(5), (c): 10.00 a document, 5.00 a page past two, 2.00 an instrument, i.e. the Shelby Register's 12.00 for two pages (verified 2026-12-04 on FindLaw's copy, current as of 2024-01-02)"
+    notes:
+      - "The tax is on the greater of the consideration and the property's value: a deed below the county's appraised value pays more than this price-based figure."
+      - "The statute states no rounding: a partial 100 counts whole here (at most 0.37 high; the register's own computation is authoritative)."
+      - "Double close: no resale exemption is relied on; as the grantee on leg A we pay that deed's tax, and the end buyer pays leg B's."
+  AL:
+    tax_label: deed tax
+    tax_payer: seller                     # the statute names no payer: see notes
+    unit: 500
+    state_rate_per_unit: 0.50             # Code of Ala. 1975 40-22-1(c): 0.50 for each 500 or fraction thereof in value conveyed
+    county_rate_per_unit: 0               # no separate county deed tax on the Jefferson County probate schedule
+    double_close_viable: true
+    counties:
+      jefferson:
+        fips: "01073"
+        buyer_recording: 19               # a two-page deed: 16.00 the first page + 3.00 the second
+        extra_page: 3
+        source: "https://jeffcoprobatecourt.com/recording/recording-costs/: deed tax 0.50 per 500 or fraction thereof; recording 16.00 the first page plus 3.00 each additional page; 1.00 each grantor or grantee past two (fees effective 2012-06-01; verified 2026-12-04)"
+    sources:
+      - "Code of Ala. 1975 40-22-1(c): 0.50 for each 500 or fraction thereof in value conveyed, on the actual purchase price, less any mortgage or vendor's lien on which the mortgage tax was paid; the judge of probate collects it (verified 2026-12-04 on FindLaw's copy of the code, current as of 2024-12-30)"
+      - "https://www.revenue.alabama.gov/tax-types/recordation-tax/: deeds 0.50 per 500 of value or fraction thereof, Code of Ala. 40-22-1 to -12 (verified 2026-12-04)"
+    notes:
+      - "The statute names no payer and title-industry custom summaries differ (buyer, seller or negotiated; none read in full): this model charges the seller of each deed, which in a double close is the larger leg B (conservative). The purchase contract decides."
+      - "Double close: no resale exemption is relied on, so both deeds pay the deed tax."
   TX:
     tax_label: transfer tax
     unit: 1000

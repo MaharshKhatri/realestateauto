@@ -731,14 +731,19 @@ PILOT_KNOBS: dict[str, tuple[float, float, float, bool]] = {
     "budgets.serper_queries_month": (300, 0, 1e6, True),
     "budgets.rentcast_calls_month": (45, 0, 1e6, True),
     "budgets.rentcast_arv_month": (0, 0, 1e6, True),              # a part of rentcast_calls_month, never more (checked below)
-    "budgets.rentcast_listings_month": (8, 0, 1e6, True),         # another part of it (engine/rentcast_supply.py), checked below
+    "budgets.rentcast_listings_month": (0, 0, 1e6, True),         # another part of it (engine/rentcast_supply.py), checked below; 0
+                                                                  # while RentCast answers 403 (zero calls until it is reactivated)
     "budgets.rentcast_hot_reply_reserve": (20, 0, 1e6, True),     # calls sourcing always leaves to the hot replies, checked below
     "budgets.tavily_searches_month": (300, 0, 1e6, True),
     "budgets.jina_requests_month": (150, 0, 1e6, True),
     "budgets.firecrawl_pages_month": (300, 0, 1e6, True),
     "budgets.millionverifier_checks_month": (200, 0, 1e6, True),
-    "queue.target_depth": (150, 0, 1e4, True),
+    "queue.target_depth": (150, 0, 1e4, True),                    # the floor of the capacity-driven target (free_lead_sourcing.refill_target)
+    "queue.capacity_multiple": (2, 0.5, 10, True),                # target = this x the mailboxes' next-day cold capacity ...
+    "queue.target_depth_max": (1000, 1, 5000, True),              # ... never above this (checked against target_depth below)
     "queue.max_new_per_refill": (40, 0, 1e4, True),
+    "queue.overnight_max_new_per_refill": (100, 0, 150, True),    # 8 PM-8 AM ET; 150 = free_lead_sourcing.MAX_NEW_CAP, its hard ceiling
+    "queue.overnight_pull_multiple": (2, 1, 4, True),             # 8 PM-8 AM ET: each market's listing pull this many times deeper
     "queue.tier1_share": (0.6, 0, 1, True),
     "queue.contact_lookups_per_refill": (12, 0, 100, True),
     "listing.price.min": (50000, 1, 1e8, True),
@@ -749,7 +754,15 @@ PILOT_KNOBS: dict[str, tuple[float, float, float, bool]] = {
 }
 _PILOT_SECTIONS = ("emd", "fees", "close_days", "listing", "markets", "velocity", "flood", "rental", "funding", "budgets",
                    "queue", "ranker", "pacing", "blocks", "closing")
-MARKET_TIERS = (1, 2)                                          # 1 = the original markets, kept at full depth; 2 = the expansion
+# 1 = the original markets, kept at full depth; 2 = the Midwest expansion; 3 = the public-disclosure, low-EMD spillover markets
+# (Memphis, Birmingham), which take no room in a refill's first pass: only what tiers 1-2 leave (pilot_refill_quota).
+MARKET_TIERS = (1, 2, 3)
+SPILLOVER_TIER = 3                                             # a market of this tier or above is spillover only
+# States no pilot market may sit in, whatever the file says: the send gate hard-blocks them (config/state_profiles.yaml send_gate:
+# Pennsylvania's Act 52 of 2024 and Missouri's SB 973 regulate wholesaling there, New Jersey is the operator's own rule, Illinois /
+# Oklahoma / South Carolina are blocked_regulatory). A market in one of them turns the whole policy off (its leads could never be
+# written to); tests/test_pilot_policy_dec2026.py also checks the shipped markets against the live gate's whole blocked list.
+NEVER_SOURCED_STATES = frozenset({"NJ", "PA", "MO", "IL", "OK", "SC"})
 # The Close-Probability ranker's section (`ranker:`), read by engine/close_probability.ranker_settings(), which keeps its own default
 # for any key the section leaves out. The checks below are that reader's own ranges, so a policy this loader accepts is one the ranker
 # uses whole; a key the ranker does not know is left to its ranker_problems() (a report, not a refusal).
@@ -760,7 +773,9 @@ _RANKER_NUMBERS: dict[str, tuple[float, float]] = {"dom_strong": (1, 3650), "dom
 _RANKER_REQUIRED = ("dom_strong", "weights")                   # and one of _RANKER_BAND_KEYS
 _RANKER_WEIGHT_NAME = re.compile(r"[a-z][a-z0-9_]{0,39}")
 _CLOSING_NUMBERS = ("unit", "state_rate_per_unit", "county_rate_per_unit", "county_rate_per_unit_max", "total_rate_per_unit",
-                    "seller_per_parcel", "buyer_recording", "buyer_per_parcel", "buyer_per_form", "minimum", "extra_page")
+                    "seller_per_parcel", "buyer_recording", "buyer_per_parcel", "buyer_per_form", "minimum", "extra_page",
+                    "tax_receipt_fee")
+TAX_PAYERS = ("seller", "buyer")                               # who pays a deed's transfer tax (closing.<ST>.tax_payer; seller when unset)
 _CLOSING_MISSING_LABELS = {"buyer_recording": "deed recording", "buyer_per_parcel": "the per-parcel endorsement fee",
                            "buyer_per_form": "the sales disclosure form fee", "seller_per_parcel": "the per-parcel fee"}
 _STATE_NAMES = {
@@ -820,13 +835,17 @@ def _zip_list(value: Any) -> bool:
 
 
 def _market_tier(value: Any) -> int | None:
-    """A market's tier (1 or 2: a whole number, never a bool or a string); None for anything else."""
+    """A market's tier (one of MARKET_TIERS: a whole number, never a bool or a string); None for anything else."""
     return value if isinstance(value, int) and not isinstance(value, bool) and value in MARKET_TIERS else None
 
 
-def _market_problems(markets: Any) -> list[str]:
+def _market_problems(markets: Any, listing: Any = None) -> list[str]:
+    """Everything wrong with `markets:`. `listing` is the policy's listing screen: a market's own price band must sit inside it (a
+    market may be stricter than the screen, never looser: the screen is what every refill and import applies first)."""
     if not isinstance(markets, dict) or not markets:
         return ["markets: none listed"]
+    screen = listing.get("price") if isinstance(listing, dict) and isinstance(listing.get("price"), dict) else {}
+    s_lo, s_hi = _finite_number(screen.get("min")), _finite_number(screen.get("max"))
     out: list[str] = []
     zip_home: dict[str, str] = {}                                # a ZIP belongs to one market only (its tier must be unambiguous)
     for key, m in markets.items():
@@ -840,6 +859,8 @@ def _market_problems(markets: Any) -> list[str]:
             out.append(f"{where}.tier: must be one of {', '.join(map(str, MARKET_TIERS))}")
         if not re.fullmatch(r"[A-Z]{2}", str(m.get("state") or "")):
             out.append(f"{where}.state: not a two-letter state code")
+        elif m["state"] in NEVER_SOURCED_STATES:
+            out.append(f"{where}.state: {m['state']} is a state the send gate hard-blocks: never sourced")
         if not str(m.get("county") or "").strip():
             out.append(f"{where}.county: missing")
         if not (isinstance(m.get("fips"), str) and re.fullmatch(r"\d{5}", m["fips"])):
@@ -866,9 +887,11 @@ def _market_problems(markets: Any) -> list[str]:
         lo, hi = _finite_number(price.get("min")), _finite_number(price.get("max"))
         if lo is None or hi is None or not 0 < lo < hi:
             out.append(f"{where}.price: needs min < max, both above 0")
+        elif s_lo is not None and s_hi is not None and not s_lo <= lo < hi <= s_hi:
+            out.append(f"{where}.price: {lo:,.0f}-{hi:,.0f} is not inside the listing screen's {s_lo:,.0f}-{s_hi:,.0f}")
         dom = _finite_number(m.get("min_dom"))
-        if dom is None or dom < 0:
-            out.append(f"{where}.min_dom: not a number of days")
+        if dom is None or not 0 <= dom <= 365:
+            out.append(f"{where}.min_dom: not a number of days (0-365)")
         units = m.get("units") if isinstance(m.get("units"), dict) else {}
         u_lo, u_hi = _finite_number(units.get("min")), _finite_number(units.get("max"))
         if u_lo is None or u_hi is None or not 1 <= u_lo <= u_hi <= 4:
@@ -971,6 +994,8 @@ def _closing_block_problems(where: str, block: dict[str, Any]) -> list[str]:
             out.append(f"{where}.{key}: not a number of 0 or more")
     if block.get("unit") is not None and not (_finite_number(block["unit"]) or 0) > 0:
         out.append(f"{where}.unit: must be above 0")
+    if block.get("tax_payer") is not None and block["tax_payer"] not in TAX_PAYERS:
+        out.append(f"{where}.tax_payer: must be one of {', '.join(TAX_PAYERS)}")
     for key in ("sources", "notes", "expected"):
         val = block.get(key)
         if val is not None and not (isinstance(val, list) and all(isinstance(x, str) for x in val)):
@@ -1050,10 +1075,16 @@ def _pilot_problems(policy: dict[str, Any]) -> list[str]:
                        "(the hot replies' reserve must stay whole)")
         if _dig(policy, "queue.max_new_per_refill") > _dig(policy, "queue.target_depth"):
             out.append("queue.max_new_per_refill is above queue.target_depth")
+        if _dig(policy, "queue.target_depth_max") < _dig(policy, "queue.target_depth"):
+            out.append("queue.target_depth_max is below queue.target_depth (the capacity-driven target's floor)")
+        if _dig(policy, "queue.overnight_max_new_per_refill") < _dig(policy, "queue.max_new_per_refill"):
+            out.append("queue.overnight_max_new_per_refill is below queue.max_new_per_refill (the overnight refill never takes less)")
+        if _dig(policy, "queue.overnight_max_new_per_refill") > _dig(policy, "queue.target_depth_max"):
+            out.append("queue.overnight_max_new_per_refill is above queue.target_depth_max")
     if "listing" in policy:
         out += _listing_problems(policy["listing"])
     if "markets" in policy:
-        out += _market_problems(policy["markets"])
+        out += _market_problems(policy["markets"], policy.get("listing"))
     if "ranker" in policy:
         out += _ranker_problems(policy["ranker"])
     if "pacing" in policy and not (isinstance(policy["pacing"], dict) and policy["pacing"]):
@@ -1155,14 +1186,16 @@ def _city_key(text: Any) -> str:
 
 def pilot_market_for(*, zip_code: Any = None, city: Any = None, state: Any = None, market: Any = None,
                      policy: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Which pilot market, and which tier, a house is in (config/pilot_policy.yaml `markets:`).
+    """Which pilot market, and which tier (1, 2 or the spillover tier 3), a house is in (config/pilot_policy.yaml `markets:`).
 
     -> {"key", "tier", "state", "county", "fips", "matched_by", "excluded"}
        matched_by  "zip": its 5-digit ZIP is one of a market's zips; else "market": `market` names one ("Cincinnati"). A
                    `state` (a code or a name), when given, must be the market's state; one that is not a state matches nothing.
        key / tier  None when nothing matches, when the ZIP is on any market's exclude_zips (a ZIP an Ohio point-of-sale-
-                   inspection suburb covers much of, whatever market the lead names), or when `city` is on the matched market's
-                   exclude_cities: `excluded` then says why. Fail-safe: a house the policy does not place is never a pilot market.
+                   inspection suburb covers much of, whatever market the lead names), when `city` is on the matched market's
+                   exclude_cities, or when the matched market sits in a NEVER_SOURCED_STATES state (only a hand-made `policy` can
+                   hold one: the loader refuses it): `excluded` then says why. Fail-safe: a house the policy does not place is
+                   never a pilot market.
     No active policy: no market (every field None). Never raises."""
     out: dict[str, Any] = {"key": None, "tier": None, "state": None, "county": None, "fips": None, "matched_by": None,
                            "excluded": None}
@@ -1193,6 +1226,9 @@ def pilot_market_for(*, zip_code: Any = None, city: Any = None, state: Any = Non
     if found is None:
         return out
     m = markets[found]
+    if str(m.get("state") or "").strip().upper() in NEVER_SOURCED_STATES:
+        out["excluded"] = f"the {found} market is in {str(m.get('state')).strip().upper()}, a state the send gate hard-blocks: never sourced"
+        return out
     excluded = {_city_key(c) for c in _listed(m.get("exclude_cities"))}
     if city is not None and _city_key(city) and _city_key(city) in excluded:
         out["excluded"] = f"{str(city).strip()} is on the {found} market's exclude_cities: not a pilot market"
@@ -1202,31 +1238,51 @@ def pilot_market_for(*, zip_code: Any = None, city: Any = None, state: Any = Non
     return out
 
 
-def pilot_refill_quota(room: int, market_keys: Any, *, policy: dict[str, Any] | None = None) -> dict[str, int]:
-    """How many new queue items each market may take in one refill (`room` = how many the refill may still add): the tier 1
-    markets share queue.tier1_share of the room (0.6, rounded up), the other markets the rest; each part is split evenly among
-    that tier's markets in play and rounded up. A market the policy does not list counts as tier 2. When only one tier is in
-    play (or no policy is active) the whole room is split evenly: the refill as it was before tiers. The quotas can add up to a
-    little more than the room (rounding up); the refill stops at the room anyway, and leftover room still goes to candidates
-    it already pulled. ValueError for a room that is not a whole number; a negative room is 0."""
+def pilot_refill_quota(room: int, market_keys: Any, *, policy: dict[str, Any] | None = None,
+                       spillover: bool = False) -> dict[str, int]:
+    """How many new queue items each market may take in one refill (`room` = how many the refill may still add).
+
+    First pass (the default): the spillover markets (tier SPILLOVER_TIER = 3 and up: Memphis, Birmingham) get 0, whatever else is in
+    play; they are never a first choice, only where tiers 1-2 run thin. Among the other markets the tier 1 markets share
+    queue.tier1_share of the room (0.6, rounded up) and the rest take what is left; each part is split evenly among that tier's
+    markets in play and rounded up. A market the policy does not list counts as tier 2. When only one of tiers 1-2 is in play (or no
+    policy is active) the whole room is split evenly among them: the refill as it was before tiers.
+    spillover=True (the pass after tiers 1-2 had their turn, with the room they left): the room is split evenly among the spillover
+    markets in play and every other market gets 0.
+    The quotas can add up to a little more than the room (rounding up); the refill stops at the room anyway, and leftover room still
+    goes to candidates it already pulled. ValueError for a room that is not a whole number; a negative room is 0."""
     if isinstance(room, bool) or not isinstance(room, int):
         raise ValueError("room must be a whole number")
     keys = [k for k in dict.fromkeys(str(k).strip() for k in (market_keys or ()) if k is not None) if k]
+    out = dict.fromkeys(keys, 0)
     n = max(0, room)
     if n == 0 or not keys:
-        return {k: 0 for k in keys}
+        return out
     pol = pilot_policy() if policy is None else policy
     markets = pol.get("markets") if isinstance(pol, dict) and isinstance(pol.get("markets"), dict) else {}
-    tier1 = {k for k in keys if isinstance(markets.get(k), dict) and _market_tier(markets[k].get("tier")) == 1}
-    rest = [k for k in keys if k not in tier1]
+
+    def tier(k: str) -> int | None:
+        return _market_tier(markets[k].get("tier")) if isinstance(markets.get(k), dict) else None
+
+    spill = [k for k in keys if (tier(k) or 0) >= SPILLOVER_TIER]
+    if spillover:
+        each = math.ceil(n / len(spill)) if spill else 0
+        out.update(dict.fromkeys(spill, each))
+        return out
+    first = [k for k in keys if k not in spill]
+    if not first:
+        return out                                              # only spillover markets in play: nothing in a first pass
+    tier1 = {k for k in first if tier(k) == 1}
+    rest = [k for k in first if k not in tier1]
     if not tier1 or not rest:
-        each = math.ceil(n / len(keys))
-        return {k: each for k in keys}
+        out.update(dict.fromkeys(first, math.ceil(n / len(first))))
+        return out
     part1 = min(n, math.ceil(n * pilot_knob("queue.tier1_share", pol) - 1e-9))
     part2 = n - part1
     q1 = math.ceil(part1 / len(tier1)) if part1 > 0 else 0
     q2 = math.ceil(part2 / len(rest)) if part2 > 0 else 0
-    return {k: (q1 if k in tier1 else q2) for k in keys}
+    out.update({k: (q1 if k in tier1 else q2) for k in first})
+    return out
 
 
 def pilot_velocity_haircut(dom_yoy: float | None, reduced_share_yoy_pts: float | None, *,
@@ -1316,9 +1372,12 @@ def closing_drag_2026(state: str, county: str | None, price: float, *, parcels: 
 
     -> seller_tax    the deed transfer tax / conveyance fee the seller of this deed pays (a rate per `unit` of the price; a
                      partial unit counts as a whole one; a county minimum applies; a county that states its own rate may
-                     state its own unit too: Summit's 4 per 1,000 is charged per 100)
+                     state its own unit too: Summit's 4 per 1,000 is charged per 100); 0 where the buyer pays the tax
        seller_fixed  the seller's other charges on the deed (per-parcel fees, the Texas owner's title premium)
-       buyer_fixed   the buyer's recording and filing charges
+       buyer_fixed   the buyer's charges at recording: recording and filing, plus the transfer tax and its receipt fee where the
+                     buyer pays them (Tennessee: the grantee, T.C.A. 67-4-409(a)(1)(F))
+       buyer_tax     that buyer-paid transfer tax (already inside buyer_fixed); 0 where the seller pays it
+       tax_payer     "seller" or "buyer": who pays this deed's transfer tax (closing.<ST>.tax_payer; seller when the file is silent)
        total, sources, double_close_viable (False for New Jersey: its fee is charged on each deed), complete (every
        expected charge is on file), items (each line: who pays, what, amount), missing, notes, state, county, price.
 
@@ -1330,8 +1389,8 @@ def closing_drag_2026(state: str, county: str | None, price: float, *, parcels: 
         raise ValueError("parcels must be a whole number, 1 or more")
     st = _pilot_state(state)
     out: dict[str, Any] = {"state": st, "county": None, "price": round(p, 2), "seller_tax": None, "seller_fixed": None,
-                           "buyer_fixed": None, "total": None, "sources": [], "double_close_viable": False,
-                           "complete": False, "items": [], "missing": [], "notes": []}
+                           "buyer_fixed": None, "buyer_tax": None, "tax_payer": None, "total": None, "sources": [],
+                           "double_close_viable": False, "complete": False, "items": [], "missing": [], "notes": []}
     table = pilot_policy().get("closing")
     if not isinstance(table, dict):
         out["notes"].append("no active pilot policy (config/pilot_policy.yaml): no 2026 deed costs on file")
@@ -1347,10 +1406,12 @@ def closing_drag_2026(state: str, county: str | None, price: float, *, parcels: 
         return cb[key] if cb.get(key) is not None else block.get(key)
 
     label = str(block.get("tax_label") or "transfer tax")
+    payer = pick("tax_payer") if pick("tax_payer") in TAX_PAYERS else "seller"
     items: list[dict[str, Any]] = []
     notes: list[str] = []
-    # 1. the seller's transfer tax / conveyance fee on this deed
+    # 1. the transfer tax / conveyance fee on this deed (the seller's, unless the state puts it on the buyer: Tennessee)
     if block.get("nj_realty_transfer_fee"):
+        payer = "seller"                                        # N.J.S.A. 46:15-7: the seller (grantor) pays the realty transfer fee
         try:
             nj = costs()
             tax = round(realty_transfer_fee(p, nj) + graduated_percent_fee(p, nj), 2)
@@ -1378,7 +1439,10 @@ def closing_drag_2026(state: str, county: str | None, price: float, *, parcels: 
             tax = round(float(minimum), 2)
             notes.append(f"the {label} minimum of {tax:,.2f} applies")
         what = f"{label} ({rate:g} per {unit:,.0f})" if rate > 0 else f"no {label}"
-        items.append({"who": "seller", "what": what, "amount": tax})
+        items.append({"who": payer, "what": what, "amount": tax})
+        receipt = pick("tax_receipt_fee")                       # the register's fee for each tax receipt, paid with the tax (Tennessee)
+        if receipt and tax > 0:
+            items.append({"who": payer, "what": f"{label} receipt fee", "amount": round(float(receipt), 2)})
     # 2. the seller's other charges on the deed
     per_parcel = pick("seller_per_parcel")
     if per_parcel:
@@ -1405,11 +1469,13 @@ def closing_drag_2026(state: str, county: str | None, price: float, *, parcels: 
                if pick(k) is None]
     if missing:
         notes.append(f"not on file, left out of the totals: {', '.join(missing)}")
-    seller_tax = float(items[0]["amount"])
+    tax_amount = float(items[0]["amount"])                      # items[0] is always this deed's transfer tax line
+    seller_tax = tax_amount if payer == "seller" else 0.0
+    buyer_tax = tax_amount if payer == "buyer" else 0.0
     seller_fixed = round(float(sum(i["amount"] for i in items[1:] if i["who"] == "seller")), 2)
-    buyer_fixed = round(float(sum(i["amount"] for i in items if i["who"] == "buyer")), 2)
+    buyer_fixed = round(float(sum(i["amount"] for i in items if i["who"] == "buyer")), 2)      # a buyer-paid tax included
     sources = [str(s) for s in (block.get("sources") or [])] + ([str(cb["source"])] if cb.get("source") else [])
-    out.update(seller_tax=seller_tax, seller_fixed=seller_fixed, buyer_fixed=buyer_fixed,
+    out.update(seller_tax=seller_tax, seller_fixed=seller_fixed, buyer_fixed=buyer_fixed, buyer_tax=buyer_tax, tax_payer=payer,
                total=round(seller_tax + seller_fixed + buyer_fixed, 2), sources=sources,
                double_close_viable=block.get("double_close_viable") is True, complete=not missing, items=items,
                missing=missing, notes=notes + [str(n) for n in (block.get("notes") or [])])
@@ -1420,9 +1486,10 @@ def double_close_costs(state: str, county: str | None, a_price: float, b_price: 
                        funding: str = "closed_title") -> dict[str, Any]:
     """Our costs in a same-day double close: we buy at `a_price` (leg A) and sell to the end buyer at `b_price` (leg B).
 
-    leg_a        what we pay as the BUYER on leg A: its recording and filing charges (the original seller pays its own
-                 transfer tax / conveyance fee on A)
-    leg_b        what we pay as the SELLER on leg B: its transfer tax / conveyance fee and seller charges
+    leg_a        what we pay as the BUYER on leg A: its recording and filing charges, plus its transfer tax where the buyer pays
+                 it (Tennessee); otherwise the original seller pays its own transfer tax / conveyance fee on A
+    leg_b        what we pay as the SELLER on leg B: its transfer tax / conveyance fee where the seller pays it, and the seller's
+                 charges (in Tennessee the end buyer pays leg B's tax)
     funding_fee  "closed_title": CLOSED Title passes the funding through at the policy's closed_title_fee_pct (0%) where the
                  deal is eligible (operator-confirmed 2026-12-02, not independently verified); "transactional":
                  fallback_fee_pct (1.5%) of leg A
@@ -1442,11 +1509,16 @@ def double_close_costs(state: str, county: str | None, a_price: float, b_price: 
              if leg_b_drag["seller_tax"] is not None and leg_b_drag["seller_fixed"] is not None else None)
     total = round(leg_a + leg_b + fee, 2) if leg_a is not None and leg_b is not None else None
     notes: list[str] = []
+    buyer_pays = leg_a_drag.get("tax_payer") == "buyer"
     if leg_a is not None:
-        notes.append(f"leg A (we buy at {a:,.0f}): the original seller pays its own transfer charges; we pay the buyer's "
+        notes.append(f"leg A (we buy at {a:,.0f}): as the buyer we pay that deed's transfer tax and recording charges, {leg_a:,.2f}; "
+                     "the original seller pays its own charges" if buyer_pays else
+                     f"leg A (we buy at {a:,.0f}): the original seller pays its own transfer charges; we pay the buyer's "
                      f"recording and filing charges, {leg_a:,.2f}")
     if leg_b is not None:
-        notes.append(f"leg B (we sell at {b:,.0f}): we pay the seller's transfer tax / conveyance fee and charges, {leg_b:,.2f}")
+        notes.append(f"leg B (we sell at {b:,.0f}): the end buyer pays that deed's transfer tax; we pay the seller's charges, "
+                     f"{leg_b:,.2f}" if buyer_pays else
+                     f"leg B (we sell at {b:,.0f}): we pay the seller's transfer tax / conveyance fee and charges, {leg_b:,.2f}")
     source = str(_dig(pol, "funding.source") or "operator-confirmed 2026-12-02, not independently verified")
     if mode == "closed_title":
         notes.append(f"funding: CLOSED Title passes it through at {pct:.1%} where the deal is eligible ({source}); "
