@@ -950,8 +950,8 @@ def load_accounts() -> list[Account]:
     user, password = mail.primary_credentials()
     out = [Account("primary", user, password, True)]
     seen = {user.lower()}
-    slots = sorted({int(m.group(1)) for k in os.environ if (m := re.fullmatch(r"POOL_SMTP_(\d+)_USER", k))
-                    if 1 <= int(m.group(1)) <= POOL_MAX_SLOT})
+    from engine import mailbox_pool
+    slots = mailbox_pool.slots(os.environ)
     for n in slots:
         u = (os.environ.get(f"POOL_SMTP_{n}_USER") or "").strip()
         pw = mail.clean_app_password(os.environ.get(f"POOL_SMTP_{n}_PASS"))
@@ -1055,7 +1055,8 @@ def account_cap(account: Account, st: dict[str, Any], now: datetime) -> int:
     """Cold sends per rolling 24 h: an established Gmail primary DAILY_CAP; a Gmail pool mailbox ramps 5 -> 10 -> 15 -> 20 by days since its first
     send; a Workspace seat follows WORKSPACE_RAMP by sending day. A mailbox on bounce probation (`bounce_health_factor`) gets a share of that, at least one a day."""
     if is_workspace(account):
-        base = WORKSPACE_RAMP[min(sending_day(st, account, now), len(WORKSPACE_RAMP)) - 1]
+        from engine.mailbox_pool import warmup
+        base = warmup(account_day(st, account, now), account.id)
     elif account.primary:
         base = DAILY_CAP
     else:
@@ -1088,7 +1089,7 @@ def imap_connect(account: Account | None = None) -> tuple[imaplib.IMAP4_SSL, str
     user, password = (account.user, account.password) if account else mail.primary_credentials()
     if not user or not password:
         raise RuntimeError("SMTP_USER / SMTP_APP_PASSWORD are not set in .env")
-    conn = imaplib.IMAP4_SSL("imap.gmail.com", 993, ssl_context=mail.ssl_context(), timeout=60)
+    conn = imaplib.IMAP4_SSL("imap.gmail.com", 993, ssl_context=mail.ssl_context(), timeout=20)
     conn.login(user, password)
     return conn, user
 
@@ -1659,6 +1660,8 @@ def refusal(item: dict[str, Any], ctx: Context, now: datetime) -> tuple[str, str
     state = (item.get("state") or "").upper()
     if not to or "@" not in to:
         return "permanent", "no recipient address"
+    if item.get("freshness_hold"):
+        return "hold", "listing availability requires a fresh active record"
     if item.get("held"):
         return "hold", "held by the operator (--release to let it go)"
     if item.get("hand_only"):                                  # a warm thread the operator answers by hand: `--release` never lets the sender send it
@@ -1692,6 +1695,9 @@ def refusal(item: dict[str, Any], ctx: Context, now: datetime) -> tuple[str, str
                 else copy_problems(item.get("body") or ""))
     if problems:
         return "permanent", "copy: " + "; ".join(problems[:3])
+    from engine.outreach_policy import seller_allowed
+    if not partner and not seller_allowed(state, now):
+        return "permanent", "blocked state for seller acquisition"
     if now.astimezone(ET) < earliest_et(item, now):
         return "hold", f"{state or 'this state'} recipients wait until {earliest_et(item, now).strftime('%-I:%M %p')} ET"
     gate = (pg.partner_gate(item, live=ctx.check_dns) if partner
@@ -1728,6 +1734,8 @@ def pause_active(st: dict[str, Any], now: datetime, account: str = "primary") ->
     if not p:
         return None
     until = parse_iso(p.get("until"))
+    if "hard bounce" in str(p.get("why","")).lower() and p.get("set") and (started := parse_iso(p["set"])):
+        return p if now < started + timedelta(hours=24) else None
     if until is None:
         set_at = parse_iso(p.get("set"))
         if set_at and BRAKE_COOLDOWN_HOURS and "hard bounce" in str(p.get("why", "")).lower() and not p.get("manual"):
@@ -1754,10 +1762,8 @@ def set_brake(st: dict[str, Any], why: str, now: datetime, account: str = "prima
     if _pause_get(st, account) and pause_active(st, now, account):
         return                                                 # already braked: one history entry per brake
     recent.append(utc_iso(now))
-    hours = BRAKE_COOLDOWN_HOURS[len(recent) - 1] if len(recent) <= len(BRAKE_COOLDOWN_HOURS) else None
-    set_pause(st, why, now, hours / 24 if hours else None, account)
-    if not hours:
-        (_pause_get(st, account) or {})["manual"] = True
+    hours = 24
+    set_pause(st, why, now, 1, account)
     state["brake_history"] = recent
     state["brake_since"] = utc_iso(now + timedelta(hours=hours)) if hours else None
 
@@ -1783,19 +1789,14 @@ def hard_bounces_in(st: dict[str, Any], now: datetime, hours: float, account: st
 def check_bounce_rules(st: dict[str, Any], now: datetime, account: str = "primary") -> str | None:
     """Pause rules on hard bounces among ONE mailbox's sends: >4% over 20+ sends in 7 days (a pool mailbox: 10+), or 3 in 24 hours (a
     pool mailbox: 2). Another mailbox's bounces never count against this one."""
-    primary = account == "primary"
     span = 24.0 * 7
     since = parse_iso(acct_state(st, account).get("brake_since"))
-    if since:                                                  # after a brake lifts, the count starts again
-        span = max(0.0, min(span, (now.astimezone(timezone.utc) - since).total_seconds() / 3600))
+    if since:
+        span = max(0, min(span, (now - since).total_seconds() / 3600))
     week = len(own_sends(st, now, span, account))
-    hard_week = hard_bounces_in(st, now, span, account)
-    if week >= (MIN_SENDS_FOR_RATE if primary else POOL_MIN_SENDS_FOR_RATE) and hard_week / week > BOUNCE_RATE_LIMIT:
-        return f"hard bounces {hard_week}/{week} ({100 * hard_week / week:.1f}%) in 7 days is over {BOUNCE_RATE_LIMIT:.0%}"
-    early = hard_bounces_in(st, now, min(24.0, span), account)
-    if early >= (EARLY_BRAKE if primary else POOL_EARLY_BRAKE):
-        return f"{early} hard bounces in 24 hours"
-    return None
+    hard = hard_bounces_in(st, now, span, account)
+    from engine.mailbox_pool import trips
+    return f"hard bounces {hard}/{week} in 7 days" if trips(hard, week) else None
 
 
 def record_bounce(st: dict[str, Any], email_addr: str, kind: str, now: datetime, code: str = "", account: str | None = None) -> None:
@@ -1824,6 +1825,17 @@ def record_bounce(st: dict[str, Any], email_addr: str, kind: str, now: datetime,
             rec["status"] = f"bounced_{kind}"
     if kind == "block":
         set_pause(st, f"Google block {code or ''}".strip(), now, BLOCK_PAUSE_DAYS, acct)
+    if kind == "hard":
+        from engine import priority_directives
+        from scripts import import_research_pack
+        path = priority_directives.registry_path()
+        if path.exists():
+            with import_research_pack.registry_file_lock():
+                data = import_research_pack.load_registry(path)
+                valid = [r for r in data["buyers"] if str(r.get("email") or "").lower()!=addr]
+                if len(valid)!=len(data["buyers"]):
+                    data["buyers"]=valid
+                    import_research_pack.write_private_json(path,data)
     rule = check_bounce_rules(st, now, acct) if kind in ("hard", "block") else None      # a full inbox / dead server never trips the brake
     if rule:
         set_brake(st, rule, now, acct)
@@ -1840,7 +1852,7 @@ VERDICT_INVALID = "INVALID_BLOCKED"                         # it needs `requests
 def recipient_verdict(item: dict[str, Any]) -> str:
     """engine/email_verifier's verdict for this recipient (cached 30 days; four providers; never raises)."""
     if not VERIFY_AT_SEND:
-        return VERDICT_SAFE
+        return str(item.get("email_verdict") or item.get("verdict") or "UNCERTAIN")
     from engine import email_verifier
     return email_verifier.verify(str(item.get("to") or ""))["verdict"]
 
@@ -1862,7 +1874,7 @@ def pick_next(queue: list[dict[str, Any]], ctx: Context, now: datetime,
                     log(f"SKIP {it.get('street')}: {why[1]}")            # a gate refusal is logged once, with its reason
                 skipped[key] = why[1]
             continue
-        if ctx.need_safe and recipient_verdict(it) != VERDICT_SAFE:
+        if recipient_verdict(it) != VERDICT_SAFE:
             refused.append((it, "hold", "not verified deliverable: it waits for a Gmail mailbox"))
             continue
         return it, refused
@@ -2083,6 +2095,13 @@ def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: d
                                          f"4-minute gap until {resume.astimezone(ET).strftime('%-I:%M:%S %p')}"}
     sent = merge_sent(indexes.values())
     ctx = Context.build(st, sent)
+    from engine import desk_dispatch, followup_scheduler
+    active = desk_dispatch.dispatch(now, usable, st, used, caps)
+    if active:
+        return active
+    follow = followup_scheduler.next_item(st, queue, indexes, usable, now)
+    if follow:
+        return send_item(follow[0], st, now, rng=rng, account=follow[1])
     total_cap = sum(caps.values())
     partner_room = any(partner_used_by[a.id] < PARTNER_PER_ACCOUNT for a in usable)
     track, item, refused = choose(queue, partner_queue, ctx, now, total_used=sum(used.values()), partner_used=sum(partner_used_by.values()),
@@ -2133,7 +2152,22 @@ def send_item(item: dict[str, Any], st: dict[str, Any], now: datetime, rng: rand
     settles against Gmail Sent, so an e-mail is never sent twice and never lost."""
     account = account or load_accounts()[0]
     key = item.get("id") or item["street_key"]
-    body = with_principal_line(clean_footer(item["body"]), account)
+    from engine import outreach_policy as policy, mailbox_pool
+    body = with_principal_line(clean_footer(policy.clean(item["body"])), account)
+    if item.get("track") != "partner" and not state_block(item,body):
+        body = policy.seller_copy(body, item.get("state"))
+    issue = policy.copy_error(body + "\n" + item["subject"])
+    if item.get("track") != "partner" and not policy.seller_allowed(item.get("state"), now):
+        issue = state_block(item,body) or "blocked state for seller acquisition"
+    if issue:
+        st["skipped"][key] = issue
+        save_state(st)
+        log(f"REFUSED at the send step {item.get('street')}: {issue}")
+        return {"action":"refused","why":issue,"account":account.id}
+    if not policy.open_now(item, now) or not mailbox_pool.domain_room(account.user, item["to"], st.get("sends", []), now):
+        return {"action": "refused", "why": issue or "local hours or domain limit", "account": account.id}
+    if recipient_verdict(item) != VERDICT_SAFE or not mailbox_pool.ready(account, st, now):
+        return {"action": "refused", "why": "verification or domain authentication", "account": account.id}
     blocked = state_block(item, body)                           # the last line of defence, on the FINAL body: a blocked state, or a state whose required
     if blocked:                                                 # disclosure (Indiana's sentence + legal name) is missing, never reaches SMTP
         st["skipped"][key] = blocked
@@ -2145,6 +2179,7 @@ def send_item(item: dict[str, Any], st: dict[str, Any], now: datetime, rng: rand
     rec = {"timestamp": utc_iso(now), "to": item["to"], "subject": item["subject"], "street": item["street"],
            "state": item.get("state"), "item": key, "message_id": mid, "status": "sending",
            "track": "partner" if item.get("track") == "partner" else "deal", "account": account.id, **identity}
+    rec["sender_domain"] = account.user.rpartition("@")[2].lower()
     if item.get("company"):
         rec["company"] = item["company"]
     if item.get("kind"):
@@ -2232,6 +2267,8 @@ def commit_sent(item: dict[str, Any], st: dict[str, Any], rec: dict[str, Any], n
               **tm.fields_from_item({**item, "state": item.get("state") or rec.get("state"), "track": rec.get("track"), "kind": item.get("kind"),
                                      "canonical_property_id": rec.get("canonical_property_id")},
                                     normalized_street=normalize_street(item.get("street_key") or item.get("street"))))
+    from engine import bandit_optimizer
+    bandit_optimizer.log("sent", item, rec.get("touch2_of") or rec["message_id"], rec["message_id"], now)
     return {"action": "sent", "street": item["street"], "to": item["to"], "message_id": rec["message_id"], "account": acct_id}
 
 
@@ -2504,6 +2541,9 @@ def process_voice(hdr: Any, raw_text: str, st: dict[str, Any], book: dict[str, d
         store = gv.load(GV_PATH)
         if gv.is_ignored(store, phone):                         # a number the operator marked personal: not read further, not recorded, not alerted
             return {"mid": mid, "kind": vk, "phone": phone, "how": "ignored", "matches": [], "new": False, "name": name, "ignored": True}
+        if phone and mid and vk == "text":
+            from engine import sms_transport
+            sms_transport.ingest(phone,theirs,mid,when)
         att = gv.attribute(phone=phone, name=name, text=theirs, phone_book=gv.book_from(store, load_partner_queue()), recipients=book, normalize=normalize_street)
         deals = [m for m in att.matches if not m.get("partner")]
         if phone and att.how in ("name", "text"):
@@ -2840,21 +2880,8 @@ def ops_address() -> str:
 
 
 def mail_self(subject: str, body: str) -> None:
-    ops = ops_address()
-    if ops:
-        # sent from that same mailbox when it is one of ours, so the personal Gmail sees nothing at all
-        account = next((a for a in load_accounts() if a.user.lower() == ops.lower()), None)
-        msg, _mid = build_message(ops, subject, body, cold=False, account=account)
-        log(f"ops mail: {subject[:120]}")
-        send_smtp(msg, **_kw(account))
-    else:
-        user, _pw = mail.primary_credentials()
-        msg, _mid = build_message(user, subject, body, cold=False)
-        send_smtp(msg)
-    if subject.startswith("[READY-TO-SIGN]"):                  # a binding offer is waiting for the operator's yes
-        push_notify.send_push("Offer ready for your approval", "A seller agreed to terms: review the [READY-TO-SIGN] e-mail. Nothing is signed or sent without you.",
-                              priority="high", dedup_key=f"ready:{hashlib.sha1(subject.encode()).hexdigest()[:20]}", click_url=push_notify.gmail_search("READY-TO-SIGN"),
-                              tags=["memo"], category="ready_to_sign")
+    from engine.desk_alerts import legacy
+    legacy(subject, body)
 
 
 def regime(now: datetime) -> str:

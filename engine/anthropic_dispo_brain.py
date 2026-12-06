@@ -1,0 +1,273 @@
+"""Run one bounded EV/disposition pass, an emergency refill, or a listing freshness pass."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+from datetime import datetime, timedelta, timezone
+
+from engine import anthropic_client as ac, bandit_optimizer as bandit, closing_packet, deal_ledger as ledger
+from engine import deal_underwriting, desk_alerts, desk_dispatch, desk_state, dispo_research, outreach_policy, priority_directives as pd
+from engine.auto_negotiator import _na
+from scripts import import_research_pack as packs
+
+
+def registry():
+    return packs.load_registry(pd.registry_path())["buyers"]
+
+
+def merge_contacts(rows):
+    with packs.registry_file_lock():
+        data = packs.load_registry(pd.registry_path())
+        existing = data["buyers"]
+        for row in rows:
+            email = str(row.get("email") or "").lower().strip()
+            phone = ledger.digits(row.get("phone"))
+            prior = next((b for b in existing if email and str(b.get("email") or "").lower()==email or
+                          phone and ledger.digits(b.get("phone"))==phone), None)
+            if prior is None:
+                existing.append(row)
+            else:
+                for k,v in row.items():
+                    if v and (not prior.get(k) or k=="email_verdict"):
+                        prior[k] = v
+        packs.write_private_json(pd.registry_path(),data)
+
+
+def local(row,d):
+    text = str(row.get("market") or "") + " " + str(row.get("box") or "")
+    city = str(d.get("city") or d.get("market") or "").split(",")[0].strip()
+    return bool(d.get("zip") and re.search(r"\b"+re.escape(str(d["zip"]))+r"\b",text) or city and re.search(r"\b"+re.escape(city)+r"\b",text,re.I))
+
+
+def discover(deal,now):
+    from engine.email_verifier import verify
+    rows,cost,model = dispo_research.search("buyers",{k:deal.get(k) for k in ("city","state","market","zip")},now)
+    contacts = []
+    for row in rows:
+        address = row["email"].lower().strip()
+        phone = ledger.digits(row["phone"])
+        if not local({"market":row["city"],"box":row["zip"]},deal) or row["state"].upper()!=deal["state"]:
+            continue
+        if address and _na().suppression_reason(address,now):
+            continue
+        verified = verify(address)["verdict"] if address else ""
+        if verified=="SAFE_TO_EMAIL" or phone:
+            contacts.append({"name":row["name"] or row["company"],"email":address,"phone":phone,
+                             "market":f"{row['city']}, {row['state']}","box":row["zip"],"role":row["role"],
+                             "channel":"email" if verified=="SAFE_TO_EMAIL" else "sms","outreach_class":"disposition",
+                             "email_verdict":verified,"source":row["source_url"],"added_at":now.isoformat()})
+    if contacts:
+        merge_contacts(contacts)
+    return {"verified":sum(c["email_verdict"]=="SAFE_TO_EMAIL" for c in contacts),"cost":cost,"model":model}
+
+
+def pitch(deal, contacts, now):
+    if deal.get("priority") != 0 or desk_dispatch.engaged(deal)>=3 or deal.get("stage") in ("DEAD","ASSIGNED_CLOSED"):
+        return 0
+    offers = 0
+    for c in contacts:
+        if not local(c,deal) or dispo_research.FRANCHISE.search(str(c.get("name",""))) or c.get("do_not_contact"):
+            continue
+        phone = ledger.digits(c.get("phone"))
+        address = str(c.get("email") or "").strip().lower()
+        safe = c.get("email_verdict")=="SAFE_TO_EMAIL"
+        if address and _na().suppression_reason(address,now):
+            continue
+        dest = address if address and safe else phone
+        if not dest or dest == deal.get("agent_email") or phone and phone==ledger.digits(deal.get("agent_phone")):
+            continue
+        b = deal.setdefault("buyers",{}).setdefault(dest,{"contact":dest,"qualified":bool(safe),"name":c.get("name")})
+        if b.get("withdrawn") or b.get("signed_deals_only") and deal.get("stage")!="UNDER_CONTRACT":
+            continue
+        role = str(c.get("role") or "").lower()
+        request = ("Do you represent a rehab buyer looking here?" if "agent" in role else
+                   "Would this fit a local borrower's project?" if "lend" in role or "hml" in role else
+                   "Do you have a buyer for a potential 50/50 JV?" if "jv" in role else "Are you buying in this ZIP?")
+        detail = str(deal.get("teaser") or "I am coordinating a possible local investment opportunity.")
+        body = f"Hi there,\n\n{detail} The market is {deal.get('market') or deal.get('city')}, ZIP {deal.get('zip')}. {request} I can share a comp summary after we confirm terms."
+        outreach_policy.anti_circumvention_guard(body,deal,b)
+        before = len(deal.get("actions",{}))
+        a = ledger.enqueue(deal,"pitch",dest,body,"initial",lane=1, subject=f"Investor project in {deal.get('zip')}")
+        offers += len(deal["actions"]) - before
+        if phone:
+            from engine import sms_transport
+            sms_transport.bind(phone,deal["id"],"buyer",dest)
+            if dest == phone:
+                sms_transport.enqueue_action(deal,a,now)
+    return offers
+
+
+def update_directives(deals):
+    with pd._file_lock():
+        rows = pd._load_strict()
+        for d in deals:
+            prior = next((r for r in rows if r.get("deal_id")==d["id"] and r.get("type")=="P0_DEAL_DISPO_BLITZ"),None)
+            active = d.get("priority")==0 and d.get("stage") not in ("DEAD","ASSIGNED_CLOSED") and desk_dispatch.engaged(d)<3
+            if prior is None and active:
+                prior = {"type":"P0_DEAL_DISPO_BLITZ","deal_id":d["id"],"zip":d.get("zip"),"market":d.get("market")}
+                rows.append(prior)
+            if prior:
+                prior.update(active=active,engaged=desk_dispatch.engaged(d),needed=3,ev=d.get("ev",0))
+        pd._save(rows)
+
+
+def refill_market(now):
+    from engine import free_lead_sourcing as fls
+    markets = [dict(m,key=k) for k,m in fls.policy()["markets"].items() if outreach_policy.seller_allowed(m.get("state"),now)]
+    if not markets or not ac.api_key():
+        return {"held":"no legal market or research credential"}
+    selected = bandit.choose(markets,key=lambda m:str(m.get("city") or m["key"]).lower(),seed=now.isoformat()[:16])
+    try:
+        rows,cost,model = dispo_research.search("listings",selected,now)
+    except ac.ApiError as exc:
+        return {"held":exc.kind}
+    path = dispo_research.stage_listings(rows)
+    return {"market":selected["key"],"staged":len(rows),"file":path.name if path else None,"cost":cost,"model":model}
+
+
+def prune(now,limit=150):
+    from engine import free_lead_sourcing as fls
+    na = _na()
+    result = {}
+    for idx,row in enumerate(na.load_queue()):
+        checked = na.parse_iso(row.get("freshness_checked"))
+        if (checked and checked.date()==now.date()) or (idx>=150 and checked and now-checked<timedelta(days=5)):
+            continue
+        if row.get("held") or not row.get("street"):
+            continue
+        audit = fls.listing_lookup(row["street"],row.get("city"),row.get("state"),row.get("zip"))
+        listing = (audit.get("audit") or {}).get("listing",{})
+        status = " ".join(str(listing.get(k) or "").lower().replace("_"," ") for k in ("status","mls_status"))
+        inactive = bool(re.search(r"pending|contingent|sold|off.market|withdrawn|under contract",status))
+        active = not inactive and bool(re.search(r"active|for sale",status))
+        result[row.get("id") or row.get("street_key")] = (active,inactive,listing)
+        if len(result)>=limit:
+            break
+    if result and na.QUEUE_PATH.exists():
+        with na.file_lock("queue"):
+            data = desk_state.read(na.QUEUE_PATH,{})
+            for row in data.get("items",[]):
+                item = result.get(row.get("id") or row.get("street_key"))
+                if item:
+                    active,inactive,listing = item
+                    row.update(freshness_hold=not active,freshness_checked=now.isoformat(),listing_inactive=inactive)
+                    if listing.get("list_price"):
+                        row["ask"]=listing["list_price"]
+                    if listing.get("days_on_market") is not None:
+                        row["dom"]=listing["days_on_market"]
+            na.atomic_write_json(na.QUEUE_PATH,data)
+    return {"checked":len(result),"inactive":sum(v[1] for v in result.values())}
+
+
+def hydrate(deal, now):
+    """Link seeded opportunities to an actual sent and inbound message before coordinating a showing."""
+    from engine.auto_negotiator import GmailIO, Inbound
+    na = _na()
+    outbound = [r for r in na.load_state().get("sends",[]) if na.normalize_street(r.get("street"))==na.normalize_street(deal["street"])
+                and r.get("state")==deal["state"] and r.get("track")!="partner" and r.get("message_id") and r.get("to") and r.get("status")=="sent"]
+    if not outbound:
+        return
+    rec = max(outbound,key=lambda r:r.get("timestamp",""))
+    mb = na.rec_account(rec)
+    io = GmailIO()
+    anchor = Inbound(mb,"sent",0,rec["message_id"],rec["to"],"",rec.get("subject",""),na.parse_iso(rec.get("timestamp")) or now,"",own=True)
+    history = io.thread_messages(mb,anchor,keep_data=True)
+    incoming = [m for m in history if m.human and m.sender==rec["to"].lower()]
+    if not incoming:
+        return
+    from engine import desk_inbound
+    last = max(incoming,key=lambda m:m.date)
+    with desk_state.edit(ledger.path(),{"deals":{}}) as doc:
+        d = doc["deals"][deal["id"]]
+        d.setdefault("seller_thread",desk_inbound.envelope(last))
+        d.setdefault("agent_email",last.sender)
+        d.setdefault("attribution_root",rec["message_id"])
+        for m in sorted(incoming,key=lambda m:m.date):
+            from engine.auto_negotiator import core_text
+            d["facts"].update(ledger.facts(core_text(m.text)))
+        if ledger.HOSTILE.search(core_text(last.text)) or ledger.DEAD.search(core_text(last.text)):
+            d.update(priority=9,stage="DEAD")
+
+
+def tick(now, *, dry=False, limit=3):
+    summary={"deals":len(ledger.doc()["deals"]),"pitches":0,"research":[],"holds":[]}
+    if dry:
+        return {**summary,"dry_run":True,"budget":ac.budget_report(now)}
+    with desk_state.lock(desk_state.directory()/".deal-brain.lock",blocking=False) as mine:
+        if not mine:
+            return {"skipped":"running"}
+        contacts = registry()
+        na = _na()
+        source = ledger.doc()["deals"]
+        ordered = sorted(source.values(),key=lambda d:(d.get("priority",9),d.get("last_tick") or "",-d.get("ev",0)))
+        for deal in [d for d in ordered if d.get("stage") not in ("DEAD","ASSIGNED_CLOSED")][:limit]:
+            key = deal["id"]
+            if not deal.get("seller_thread"):
+                try:
+                    hydrate(deal,now)
+                except (ValueError,OSError,RuntimeError) as exc:
+                    summary["holds"].append({"deal":key,"step":"hydrate","error":type(exc).__name__})
+                deal = ledger.doc()["deals"][key]
+                if deal.get("stage")=="DEAD":
+                    continue
+            prev = na.parse_iso(deal.get("last_research"))
+            refresh = not prev or now - prev >= timedelta(hours=6)
+            value = None
+            if refresh and ac.api_key():
+                if deal.get("facts",{}).get("price_floor"):
+                    try:
+                        value=deal_underwriting.refresh(deal,now)
+                    except (ac.ApiError,ValueError,OSError) as exc:
+                        summary["holds"].append({"deal":key,"step":"comps","error":getattr(exc,"kind",type(exc).__name__)})
+                if sum(local(c,deal) and c.get("email_verdict")=="SAFE_TO_EMAIL" for c in contacts)<30:
+                    try:
+                        summary["research"].append(discover(deal,now))
+                        contacts=registry()
+                    except (ac.ApiError,ValueError,OSError) as exc:
+                        summary["holds"].append({"deal":key,"step":"buyers","error":getattr(exc,"kind",type(exc).__name__)})
+            with desk_state.edit(ledger.path(),{"deals":{}}) as doc:
+                current = doc["deals"][key]
+                current["last_tick"] = now.isoformat()
+                if refresh and ac.api_key():
+                    current["last_research"] = now.isoformat()
+                if value:
+                    current["underwriting"]=value
+                current["ev"]=ledger.score(current,now)
+                summary["pitches"] += pitch(current,contacts,now)
+            for buyer in current.get("buyers",{}).values():
+                closing_packet.generate(current,buyer,now)
+        update_directives(ledger.doc()["deals"].values())
+        from engine import sms_transport
+        summary["sms"] = sms_transport.tick(now,limit=limit)
+    return summary
+
+
+def main(argv=None):
+    from core.config import load_dotenv
+    load_dotenv()
+    ap=argparse.ArgumentParser()
+    task=ap.add_mutually_exclusive_group()
+    task.add_argument("--tick",action="store_true")
+    task.add_argument("--overnight-refill",action="store_true")
+    task.add_argument("--prune-stale",action="store_true")
+    ap.add_argument("--dry-run",action="store_true")
+    ap.add_argument("--json",action="store_true")
+    ap.add_argument("--limit",type=int,default=3)
+    args=ap.parse_args(argv)
+    now=datetime.now(timezone.utc)
+    if args.dry_run:
+        result=tick(now,dry=True)
+    elif args.prune_stale:
+        result=prune(now,min(150,max(1,args.limit)))
+    elif args.overnight_refill:
+        from scripts import capacity_orchestrator as co
+        result=co.tick(now)
+    else:
+        result=tick(now,limit=min(10,max(1,args.limit)))
+    print(json.dumps(result,default=str,indent=2))
+    return 0
+
+if __name__=="__main__":
+    raise SystemExit(main())

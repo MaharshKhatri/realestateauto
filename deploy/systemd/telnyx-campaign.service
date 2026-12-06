@@ -7,7 +7,7 @@ Wants=network-online.target
 Type=oneshot
 User=@USER@
 WorkingDirectory=@HOME@/realestateauto
-EnvironmentFile=/etc/autonomous-acquisitions.env
+EnvironmentFile=-/etc/autonomous-acquisitions.env
 Environment=PYTHONUNBUFFERED=1
 ExecStart=@HOME@/realestateauto/.venv/bin/python @HOME@/realestateauto/scripts/telnyx_campaign_check.py
 TimeoutStartSec=120

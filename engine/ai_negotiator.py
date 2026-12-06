@@ -541,7 +541,7 @@ def thread_history(io: Any, inb: an.Inbound) -> list[dict[str, str]]:
     msgs.append(inb)
     msgs.sort(key=lambda m: m.date)
     out = []
-    for m in msgs[-HISTORY_MESSAGES:]:
+    for m in msgs:
         text = an.core_text(m.text)[:HISTORY_CHARS]
         out.append({"from": "operator" if (m.own or m.folder == "sent") else "them", "date": an._et(m.date).strftime("%Y-%m-%d %H:%M ET"), "text": redact(text)})
     return out
@@ -840,7 +840,7 @@ def split_greeting(text: str) -> str:
 def v9_copy(raw_body: str, final_body: str, *, track: str = "seller_agent", street: str = "") -> Gate:
     """Copy: the copy linter, no personal-schedule words, no phone / link / e-mail, a greeting, at most 4 sentences and 90 words above the sign-off, and (to a buyer) no street."""
     na = _na()
-    probs: list[str] = list(na.hc.lint(final_body))
+    probs: list[str] = list(na.hc.lint(final_body,max_words=150 + len(_GREETING.match(raw_body)[0].split()) if _GREETING.match(raw_body) else 150))
     if (w := na.hc.personal_words(final_body)):
         probs.append(f"personal-schedule word {w!r}")
     if an._PHONE.search(raw_body):
@@ -854,8 +854,8 @@ def v9_copy(raw_body: str, final_body: str, *, track: str = "seller_agent", stre
     n = sentences_above_signoff(raw_body)
     if n > 4:
         probs.append(f"{n} sentences (max 4)")
-    if word_count(raw_body) > 90:
-        probs.append(f"{word_count(raw_body)} words (max 90)")
+    if word_count(raw_body) > 150:
+        probs.append(f"{word_count(raw_body)} words (max 150)")
     if track == "buyer_partner":
         if an._ADDRESS.search(raw_body) or (street and street.lower() in raw_body.lower()):
             probs.append("a street address to a buyer")
@@ -926,12 +926,12 @@ def v12_pace(st: dict[str, Any], key: str, now: datetime) -> Gate:
 def v13_budget(now: datetime | None = None, *, reserve_usd: float = 0.08) -> Gate:
     """The shared ledger's caps ($5.50 a day, the negotiator's $3.25 share, $92 for the sprint); at the cap the deterministic template goes to the operator."""
     rep = ac.budget_report(now)
+    if rep["sprint_usd"] + reserve_usd > rep["sprint_cap_usd"]:
+        return False, "V13", "the sprint cap is reached"
     if rep["today_usd"] + reserve_usd > rep["daily_cap_usd"]:
         return False, "V13", "the daily API cap is reached"
     if rep["groups_today"].get("negotiator", 0) + reserve_usd > ac.GROUP_DAILY_CAPS["negotiator"]:
         return False, "V13", "the negotiator's daily share is used up"
-    if rep["sprint_usd"] + reserve_usd > rep["sprint_cap_usd"]:
-        return False, "V13", "the sprint cap is reached"
     return True, "V13", ""
 
 
@@ -1039,10 +1039,15 @@ def validate(decision: Any, facts: dict[str, Any], new_message: str, *, c: Ctx, 
     v6 = v6_their_number(decision, new_message, _num(c.item.get("ask")))
     _record(v, v6)
     v.derived = derived = rederive(decision, inputs, ls) if v6[0] else Derived(price_ladder(inputs))
-    body = decision["reply"]["body"]
+    from engine.outreach_policy import clean
+    body = decision["reply"]["body"] = clean(decision["reply"]["body"])
     sends = action in REPLY_ACTIONS
     if sends:
-        _record(v, v4_number_firewall(body, house_number_=facts["property"]["house_number"]))
+        if c.track != "buyer_partner":
+            _record(v, v4_number_firewall(body, house_number_=facts["property"]["house_number"]))
+        from engine import deal_ledger
+        if deal_ledger.repeated_question(body,facts.get("answered_facts",{})):
+            _record(v,(False,"V9","question already answered in this thread"))
         _record(v, v5_placeholders(decision, facts, their_verified=bool(v6[0] and derived.their_number)))
     _record(v, v7_ladder(decision, derived, ls))
     if sends and not any(g["code"] in ("V2", "V4", "V5", "V6", "V7") for g in v.failed):
@@ -1400,7 +1405,7 @@ def handle(inb: an.Inbound, rec: dict[str, Any], verdict: an.Verdict, *, io: Any
             to_approval(inb, verdict, rec, io=io, now=now, why=d12, st=st)
             return "ai_queued"
         real_attachments = [a for a in inb.attachments if not (a.inline and a.size < 25_000)]
-        if real_attachments:
+        if real_attachments and not hasattr(io,"pending_cursors"):
             return _attachment(c, verdict, rng)
         ok13, _c13, d13 = v13_budget(now)
         if not ok13:
@@ -1410,6 +1415,10 @@ def handle(inb: an.Inbound, rec: dict[str, Any], verdict: an.Verdict, *, io: Any
         # -- the one model call -----------------------------------------------------------------------------------------------------------
         c.history = thread_history(io, inb)
         facts, _lad, _pre = build_deal_facts(c)
+        from engine import deal_ledger
+        previous = deal_ledger.doc()["deals"].get(deal_ledger.identifier(c.street,c.state),{})
+        facts["answered_facts"] = previous.get("facts",{})
+        facts["dual_exit"] = previous.get("underwriting",{})
         decision, res = decide(facts, c.history, inb, core, transport=transport, now=now)
         v = validate(decision, facts, core, c=c)
         entry = {"ts": na.utc_iso(now), "mailbox": inb.mailbox, "state": c.state, "thread": facts["thread_key"], "facts_hash": facts_hash(facts), "decision": decision,

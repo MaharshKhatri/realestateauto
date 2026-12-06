@@ -55,7 +55,7 @@ Partner threads (track buyer_partner)
 - Never send a street address, a property's price, photos or a contract to a buyer. Ask for or confirm their buy box (areas, price range, rehab level, how fast they close and fund deposits). Use BUYER_REPLY.
 
 STYLE
-- Plain, warm, short: two to four sentences, under 90 words. Start "Hi <first name>," using DEAL_FACTS.agent_first_name, or "Hi there," if it is empty.
+- Plain, warm, short: two to four sentences, under 150 words. Start "Hi <first name>," using DEAL_FACTS.agent_first_name, or "Hi there," if it is empty.
 - No em-dashes, no bullet points, no markdown, no links, no phone numbers, no signature (software adds the signature and any legally required disclosure lines).
 - None of these phrases: "I hope this finds you well", "touching base", "circle back", "opportunity", "excited", "no-brainer", "act fast", "limited time".
 - Never mention classes, school or exams. If timing matters use DEAL_FACTS.copy.busy_line.
@@ -77,7 +77,7 @@ Fill every field. reasoning_short: one or two plain sentences for the audit log,
 # stops writing drafts the validators refuse. Pinned by tests/test_ai_negotiator.py (the block is the last thing in the prompt and nothing in it relaxes a spec rule).
 PROMPT_ADDENDUM = """LENGTH AND FORM (software rules, checked in code)
 - Put "Hi <first name>," alone on the first line, then a blank line, then the reply.
-- After the greeting: at most 4 sentences and 90 words in all (a placeholder counts as one word). Count before you answer; cut the reasons first.
+- After the greeting: at most 4 sentences and 150 words in all (a placeholder counts as one word). Count before you answer; cut the reasons first.
 - Never use these words or phrases: reach out, reaching out, touch base, circle back, opportunity, excited, kindly, formal, leverage, hope this finds you well.
 - SEND_PRICE_FREE_REPLY, ASK_FACTS, ASK_SELLER_NET, OFFER_BACKUP, KILL_AND_PIVOT and BUYER_REPLY are price-free: use no placeholder that stands for money in them ({OPENING}, {CEILING}, {RESTATE_LAST}, {THEIR_NUMBER}, {ARV_LOW}, {ARV_HIGH}, {REHAB}, {COMP_1}, {COMP_2}, {COMP_3}). To state our number, choose SEND_OPENING or SEND_BEST_AND_FINAL.
 - When they raise representation (a buyer's agent, "are you an agent or a realtor", "do you have an agent"): choose SEND_PRICE_FREE_REPLY, use DEAL_FACTS.copy.unrepresented_line word for word, then ask the one next question. This is a clear case, so it needs no hesitation.

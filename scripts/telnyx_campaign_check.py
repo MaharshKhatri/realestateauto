@@ -49,63 +49,59 @@ def read_gate() -> dict[str, Any]:
 
 
 def write_gate(gate: dict[str, Any]) -> None:
-    path = gate_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(gate, indent=2), encoding="utf-8")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    from engine import desk_state
+    desk_state.atomic(gate_path(),json.dumps(gate,indent=2))
 
 
 def check(api: Callable[..., tuple[int, dict[str, Any]]] = call, *, now: datetime | None = None) -> dict[str, Any]:
     """One look: returns the new gate. `provisioned` is True only when the carriers provisioned the campaign AND the number is
     assigned to it. An unreachable API leaves an open gate open and a closed one closed."""
     now = now or datetime.now(timezone.utc)
-    campaign = os.environ["TELNYX_CAMPAIGN_ID"]
-    number = os.environ["SMS_FROM_NUMBER"].strip()
+    campaign = os.getenv("TELNYX_CAMPAIGN_ID","C6B3A98")
     gate = read_gate()
     code, body = api("GET", f"/v2/10dlc/campaign/{campaign}")
     if code != 200:
-        return {**gate, "provisioned": bool(gate.get("provisioned")), "last_error": f"campaign check HTTP {code}", "checked_at": now.isoformat()}
-    status = str(body.get("campaignStatus") or "")
-    gate = {"status": status, "checked_at": now.isoformat(), "provisioned": False, "assignment": gate.get("assignment", "")}
-    if status not in PROVISIONED:
+        return {**gate, "provisioned": False, "last_error": f"campaign check HTTP {code}", "checked_at":now.isoformat()}
+    campaign_data = body.get("data", body)
+    status = str(campaign_data.get("campaignStatus") or "").upper()
+    gate.update(status=status,campaign_id=campaign,checked_at=now.isoformat(),approved=status in ("MNO_PROVISIONED","APPROVED"),
+                provisioned=False,assigned_numbers=[],assignment="")
+    gate.pop("last_error",None)
+    if not gate["approved"]:
         return gate
-    code, links = api("GET", "/v2/10dlc/phone_number_campaigns?recordsPerPage=50")
-    mine = [r for r in (links.get("records") or []) if str(r.get("phoneNumber")) == number and r.get("campaignId") == campaign]
-    if code == 200 and not mine:
-        code, made = api("POST", "/v2/10dlc/phone_number_campaigns", {"phoneNumber": number, "campaignId": campaign})
-        mine = [made] if code in (200, 201, 202) else []
-    gate["assignment"] = str(mine[0].get("assignmentStatus") or "") if mine else f"link failed (HTTP {code})"
-    gate["provisioned"] = gate["assignment"] in ("ASSIGNED", "ADD_SUCCEEDED")
+    numbers = set()
+    for page in range(1,101):
+        code, links = api("GET",f"/v2/10dlc/phone_number_campaigns?recordsPerPage=100&page={page}")
+        if code != 200:
+            gate["last_error"] = f"number check HTTP {code}"
+            return gate
+        rows = links.get("records") or links.get("data") or []
+        for row in rows:
+            if row.get("campaignId")==campaign and row.get("assignmentStatus") in ("ASSIGNED","ADD_SUCCEEDED"):
+                from engine.deal_ledger import digits
+                if n := digits(row.get("phoneNumber")):
+                    numbers.add(n)
+        if len(rows)<100:
+            break
+    gate.update(assigned_numbers=sorted(numbers),provisioned=bool(numbers),assignment="ASSIGNED" if numbers else "no assigned numbers")
     return gate
 
 
 def main() -> int:
     from core.config import load_dotenv
-    load_dotenv()                                              # the ntfy topic lives in the project .env, not the webhook's env file
-    missing = [k for k in ("TELNYX_API_KEY", "SMS_FROM_NUMBER", "TELNYX_CAMPAIGN_ID") if not os.environ.get(k)]
-    if missing:
-        print("not configured:", ", ".join(missing))
+    from engine import desk_alerts
+    load_dotenv()
+    if not os.getenv("TELNYX_API_KEY"):
+        print("Telnyx API key is absent")
         return 0
-    before = read_gate()
     gate = check()
     write_gate(gate)
-    print(f"campaign {gate.get('status') or '?'} | number {gate.get('assignment') or 'not linked'} | texts {'ON' if gate.get('provisioned') else 'queued'}")
-    changed = bool(gate.get("provisioned")) != bool(before.get("provisioned"))
-    failed = gate.get("status") in FAILED and before.get("status") != gate.get("status")
-    if changed or failed:
-        from engine import push_notify
-        title = "Texting is live" if gate.get("provisioned") else "Texting problem"
-        push_notify.send_push(title, f"10DLC campaign status {gate.get('status')}.", priority="high",
-                              category="10dlc" if gate.get("provisioned") else None,
-                              dedup_key=f"10dlc:{gate.get('status')}:{gate.get('provisioned')}")
-    if gate.get("provisioned"):
-        from engine.sms_gateway import SMSGateway
-        results = SMSGateway.from_env().process_due_outbox()
-        if results:
-            print(f"flushed {len(results)} queued text(s)")
-    return 0
+    if gate.get("approved") and not gate.get("last_error","").startswith("campaign"):
+        desk_alerts.emit("TELNYX_10DLC_APPROVED",gate["campaign_id"],"Campaign approved. Attach the sending numbers to the campaign and messaging profile, verify the approved limits, then enable a2p_live.")
+    if gate.get("last_error") in ("campaign check HTTP 401","campaign check HTTP 403"):
+        desk_alerts.emit("API_OR_AUTH_EXHAUSTED","telnyx-campaign","Check the campaign API credentials.")
+    print(json.dumps({k:gate.get(k) for k in ("status","approved","provisioned","last_error")}))
+    return int(bool(gate.get("last_error")))
 
 
 if __name__ == "__main__":

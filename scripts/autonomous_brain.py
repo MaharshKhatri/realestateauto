@@ -492,7 +492,7 @@ def auth_status(*, now: datetime | None = None, live: bool = False) -> dict[str,
     now = now or datetime.now(timezone.utc)
     expired = now.astimezone(ET) >= ac.CREDITS_EXPIRE
     out: dict[str, Any] = {"api_key_in_environment": bool(os.environ.get("ANTHROPIC_API_KEY", "").strip()), "api_key_in_dotenv": dotenv_has_key(), "key_format_ok": ac.has_key(),
-                           "ledger_writable": ledger_writable(), "budget": ac.budget_report(now), "credit_expires_et": ac.CREDITS_EXPIRE.isoformat(), "credit_expired": expired,
+                           "ledger_writable": ledger_writable(), "budget": ac.budget_report(now) if ledger_writable() else {}, "credit_expires_et": ac.CREDITS_EXPIRE.isoformat(), "credit_expired": expired,
                            "days_until_expiry": round((ac.CREDITS_EXPIRE - now.astimezone(ET)).total_seconds() / 86400, 1)}
     out["can_run"] = bool(out["key_format_ok"] and out["ledger_writable"] and not expired)
     out["note"] = "ready" if out["can_run"] else ("NOT READY: credit expired" if expired else "NOT READY: put ANTHROPIC_API_KEY in .env (scripts/set_anthropic_key.py) and make data/brain writable")

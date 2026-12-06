@@ -254,6 +254,10 @@ def test_the_sender_refuses_a_stale_or_reo_deal_before_any_e_mail_and_sends_a_ve
     (na.DROPS / "SEND_WAVE4_AUDITED.md").write_text("", encoding="utf-8")
     monkeypatch.setattr(na.cold_guard, "dead_domain", lambda addr: None)
     now = datetime(2026, 11, 24, 10, 0, tzinfo=ZoneInfo("America/New_York"))
+    from engine import email_verifier, mailbox_pool
+    monkeypatch.setattr(na,"VERIFY_AT_SEND",True)
+    monkeypatch.setattr(email_verifier,"verify",lambda address:{"verdict":na.VERDICT_SAFE})
+    monkeypatch.setattr(mailbox_pool,"_auth",lambda domain,epoch:True)
     out = na.tick_send(now)
     assert out["action"] == "sent" and out["street"] == "77 Pine Rd"                              # only the verified deal
     st = na.load_state()

@@ -140,7 +140,9 @@ def test_sprint_cap_92_dollars():
     with pytest.raises(ac.BudgetExceeded) as e:
         ac.reserve(ac.SONNET, "misc", "x", 4.2, NOON)
     assert e.value.kind == "sprint_cap"
-    ac.reserve(ac.SONNET, "misc", "x", 3.7, NOON)
+    with pytest.raises(ac.BudgetExceeded,match="daily cap"):
+        ac.reserve(ac.SONNET, "misc", "x", 3.7, NOON)
+    ac.reserve(ac.SONNET,"misc","x",0.1,NOON)
 
 
 def test_nothing_runs_after_the_sprint_cutoff_dec_17_630pm_et():

@@ -314,7 +314,7 @@ def test_budget_report_has_today_sprint_caps_expiry_and_modeled_worst_case(br, c
     now = at(*MON, 9, 2)
     seed_ledger(ac.et_day(now), brain=0.5)
     b = br.modeled_budget(now)
-    assert b["ledger"]["today_usd"] == 0.5 and b["ledger"]["sprint_cap_usd"] == 92.0 and b["ledger"]["daily_cap_usd"] == 5.5 and b["brain_daily_share_usd"] == 2.25
+    assert b["ledger"]["today_usd"] == 0.5 and b["ledger"]["sprint_cap_usd"] == 92.0 and b["ledger"]["daily_cap_usd"] == ac.paced_cap(now, ac.spent(now)) and b["brain_daily_share_usd"] == 2.25
     assert b["credit_expired"] is False and b["days_until_expiry"] > 0
     assert {r["job"] for r in b["jobs"]} == set(br.JOBS) and all(r["worst_case_per_run_usd"] > 0 for r in b["jobs"])
     assert 0 < b["modeled_worst_case_brain_weekday_usd"] < 2.25

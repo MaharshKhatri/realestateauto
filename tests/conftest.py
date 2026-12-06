@@ -32,6 +32,7 @@ import tempfile  # noqa: E402
 os.environ["WHOLESALE_TELEMETRY_DB"] = str(Path(tempfile.mkdtemp(prefix="njw-telemetry-")) / "telemetry.sqlite")
 # ... and no test may see this laptop's ownership markers (data/CLOUD_ACTIVE), take the real writer lock, send a phone push or ping the real health check.
 _SCRATCH_RUNTIME = Path(tempfile.mkdtemp(prefix="njw-runtime-"))
+os.environ["DESK_STATE_DIR"] = str(_SCRATCH_RUNTIME / "state")
 os.environ["NATIONAL_AUTOPILOT_OWNER_DIR"] = str(_SCRATCH_RUNTIME / "owner")
 os.environ["WHOLESALE_PUSH_LEDGER"] = str(_SCRATCH_RUNTIME / "push_ledger.sqlite")
 os.environ["NATIONAL_AUTOPILOT_HIGHWATER"] = "off"          # the send-history mark; its own tests point it at a scratch file

@@ -115,6 +115,9 @@ def cmd_inbox(args: argparse.Namespace) -> int:
     rows.sort(key=lambda r: r["date"])
     if args.json:
         print(json.dumps([{**r, "date": r["date"].isoformat()} for r in rows], indent=1))
+        if errors:
+            print("\n".join(errors),file=sys.stderr)
+            return 1
         return 0
     from zoneinfo import ZoneInfo
     et = ZoneInfo("America/New_York")

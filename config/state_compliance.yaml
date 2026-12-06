@@ -1,0 +1,13 @@
+# Automated seller inquiries may run in reviewed acquisition states only.
+seller_allow: [OH, IN, MI, WI, TN, AL, TX, LA, AZ, ND, NC, RI, DE]
+seller_block: [PA, MO, SC, IL, OK, IA, KY, NE, VA]
+effective_blocks:
+  RI: '2027-01-01'
+  DE: '2027-02-26'
+# Transaction restrictions are applied independently of permission to inquire.
+transaction_controls:
+  OH: [separate_precontract_disclosure, retain_signed_disclosure]
+  IN: [solicitation_header, refundable_emd]
+  LA: [written_wholesaler_disclosure, reviewed_state_form, refundable_emd]
+  AZ: [written_wholesale_buyer_disclosure, written_wholesale_seller_disclosure]
+  ND: [written_equitable_interest_disclosure, reviewed_state_form]

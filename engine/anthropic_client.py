@@ -140,9 +140,12 @@ def _locked(path: Path):
 def _read() -> dict[str, Any]:
     try:
         raw = json.loads(ledger_path().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except FileNotFoundError:
         raw = {}
-    raw = raw if isinstance(raw, dict) else {}
+    except (OSError,ValueError) as exc:
+        raise BudgetExceeded("unreadable spend ledger", kind="ledger") from exc
+    if not isinstance(raw, dict) or not isinstance(raw.get("events", []), list) or not isinstance(raw.get("open", {}), dict):
+        raise BudgetExceeded("unreadable spend ledger", kind="ledger")
     raw.setdefault("events", [])
     raw.setdefault("open", {})
     return raw
@@ -247,7 +250,8 @@ def actual_cost(model: str, usage: dict[str, Any], *, batch: bool = False, serve
         cost *= BATCH_FACTOR
     if served and served != model:
         cost *= FALLBACK_COST_MULT                                # a fallback model ran: its list price is at most 1.25x
-    return round(cost, 6)
+    searches = int((usage.get("server_tool_use") or {}).get("web_search_requests") or 0)
+    return round(cost + .01 * searches, 6)
 
 
 def has_1h_cache(obj: Any) -> bool:
@@ -314,10 +318,11 @@ def reserve(model: str, group: str, job: str, worst: float, now: datetime | None
                 float(o.get("reserve") or 0) for o in _read()["open"].values() if float(o.get("at") or 0) >= CREDITS_EXPIRE.timestamp())
             if used + worst > PURCHASED_CAP_USD:
                 raise BudgetExceeded(f"purchased balance cap ${PURCHASED_CAP_USD:.2f} reached", kind="purchased_cap")
-        elif tot["sprint"] + prior_spend() + worst > SPRINT_CAP_USD:
+        elif tot["sprint"] + prior_spend() + worst > campaign_cap():
             raise BudgetExceeded(f"sprint cap ${SPRINT_CAP_USD:.2f} reached (${tot['sprint']:.2f} spent + ${worst:.3f} reserved)", kind="sprint_cap")
-        if tot["day"] + worst > DAILY_CAP_USD:
-            raise BudgetExceeded(f"daily cap ${DAILY_CAP_USD:.2f} reached (${tot['day']:.2f} so far today)", kind="daily_cap")
+        daily = paced_cap(now, tot)
+        if tot["day"] + worst > daily:
+            raise BudgetExceeded(f"daily cap ${daily:.2f} reached (${tot['day']:.2f} so far today)", kind="daily_cap")
         gcap = GROUP_DAILY_CAPS.get(group)
         if gcap is not None and grp["day"] + worst > gcap:
             raise BudgetExceeded(f"{group} daily cap ${gcap:.2f} reached (${grp['day']:.2f} so far today)", kind="group_cap")
@@ -352,9 +357,21 @@ def book_batch(rid: str, model: str, usages: list[dict[str, Any]], *, note: str 
     return cost
 
 
+def campaign_cap() -> float:
+    return min(SPRINT_CAP_USD, float(os.getenv("ANTHROPIC_TOTAL_CAP_USD", str(SPRINT_CAP_USD))))
+
+
+def paced_cap(now: datetime, totals: dict[str, float]) -> float:
+    # Today's spending is included in today's allowance. At the snapshot this is about $7.50/day.
+    days = max(1., (CREDITS_EXPIRE - now.astimezone(ET)).total_seconds() / 86400)
+    available = max(0., campaign_cap() - prior_spend() - totals["sprint"] + totals["day"])
+    ceiling = float(os.getenv("ANTHROPIC_DAILY_USD_CAP", "8.50"))
+    return round(min(ceiling, available / days), 4)
+
+
 def budget_report(now: datetime | None = None) -> dict[str, Any]:
     tot = spent(now)
-    return {"today_usd": tot["day"], "daily_cap_usd": DAILY_CAP_USD, "sprint_usd": tot["sprint"], "sprint_cap_usd": SPRINT_CAP_USD,
+    return {"today_usd": tot["day"], "daily_cap_usd": paced_cap(now or datetime.now(ET), tot), "sprint_usd": tot["sprint"], "sprint_cap_usd": campaign_cap(),
             "groups_today": {g: spent(now, group=g)["day"] for g in GROUP_DAILY_CAPS}, "credit_expires_et": CREDITS_EXPIRE.isoformat()}
 
 
@@ -458,11 +475,11 @@ def _send_with_retries(send: Transport, headers: dict[str, str], payload: bytes,
         except (TimeoutError, OSError, urllib.error.URLError) as exc:
             last = ApiError(f"network: {type(exc).__name__}", kind="network", retryable=True)
             if attempt < retries:
-                sleep(2.0 * (attempt + 1))
+                sleep(2.0 ** (attempt + 1))
                 continue
             raise last from None
         if status in (429, 500, 502, 503, 504, 529) and attempt < retries:
-            wait = float(hdrs.get("retry-after") or 0) or 3.0 * (attempt + 1)
+            wait = float(hdrs.get("retry-after") or 0) or 3.0 * (2 ** attempt)
             sleep(min(wait, 30.0))
             continue
         return status, hdrs, raw_bytes
@@ -482,6 +499,10 @@ def call(model: str, *, system: list[dict[str, Any]] | str, messages: list[dict[
     payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
     one_hour = has_1h_cache(body)
     worst = worst_case(model, request_chars(body), max_tokens, one_hour=one_hour)
+    searches = sum(int(tool["max_uses"]) for tool in tools or [] if tool.get("type") == "web_search_20250305")
+    if searches:
+        # Account for the tool fee and context read during server-side search iterations.
+        worst += searches * (.01 + 200_000 * max(price_for(model)) / 1_000_000)
     rid = reserve(model, group, job, worst, now)
     base = {"content-type": "application/json", "x-api-key": key, "anthropic-version": API_VERSION, "user-agent": "njw-desk/1.0"}
     send = transport or https_transport
@@ -518,7 +539,7 @@ def call(model: str, *, system: list[dict[str, Any]] | str, messages: list[dict[
         usage = data.get("usage") or {}
         served = str(data.get("model") or model)
         cost = actual_cost(model, usage, served=served, assume_1h=one_hour)
-        keep = {k: usage.get(k) for k in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "cache_creation")}
+        keep = {k: usage.get(k) for k in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "cache_creation", "server_tool_use")}
         settle(rid, cost, usage=keep, note=f"served by {served}" if served != model else "")
         rid = ""
         stop = str(data.get("stop_reason") or "")

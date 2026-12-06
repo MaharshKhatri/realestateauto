@@ -160,6 +160,8 @@ class Inbound:
     bounce: bool = False
     voice: bool = False
     own: bool = False
+    cc: list[str] = field(default_factory=list)
+    recipients: list[str] = field(default_factory=list)
 
     @property
     def human(self) -> bool:
@@ -238,7 +240,9 @@ def parse_inbound(raw: bytes, mailbox: str, folder: str, uid: int, *, own_addres
     auto = bool(_AUTO_SUBJECT.search(subject)) or str(msg.get("Auto-Submitted") or "no").lower().startswith("auto")
     bounce = bool(_DSN_SENDER.match(sender)) or bool(re.search(r"(?i)delivery status notification|undeliverable|mail delivery (?:failed|subsystem)", subject))
     return Inbound(mailbox=mailbox, folder=folder, uid=int(uid), message_id=str(msg.get("Message-ID") or "").strip(), sender=sender, sender_name=name or "",
-                   subject=subject, date=when.astimezone(timezone.utc), text=body_text(msg), in_reply_to=str(msg.get("In-Reply-To") or "").strip(), references=refs,
+                   subject=subject, date=when.astimezone(timezone.utc), text=body_text(msg),
+                   cc=[a.lower() for _,a in email.utils.getaddresses(msg.get_all("Cc", [])) if a and a.lower() not in own and a.lower() != sender],
+                   recipients=[a.lower() for _,a in email.utils.getaddresses(msg.get_all("To", []) + msg.get_all("Cc", [])) if a], in_reply_to=str(msg.get("In-Reply-To") or "").strip(), references=refs,
                    reply_to=email.utils.parseaddr(str(msg.get("Reply-To") or ""))[1].lower(), attachments=_attachments(msg, keep_data), bulk=bulk, auto=auto,
                    bounce=bounce, voice=bool(_VOICE_SENDER.search(sender)), own=sender in own)
 
@@ -309,8 +313,10 @@ class Verdict:
 def classify(inb: Inbound, *, track: str = "deal", state: str | None = None, status: str | None = None) -> Verdict:
     """One scenario per reply and whether it is eligible for the auto-qualifier. Iron-Gate (not eligible) is the default: only a clean, simple, positive
     availability / "make an offer" message from a Track-2 agent in an allowed state, with nothing else in it, is `auto_ok`."""
-    core = core_text(inb.text)
-    flat = scrub(core)
+    from engine import deal_ledger
+    from engine.outreach_policy import clean
+    core = clean(core_text(inb.text))
+    flat = scrub(deal_ledger.RENT.sub(" ",core))
     reasons: list[str] = []
     iron: list[tuple[str, str]] = []
 
@@ -318,11 +324,12 @@ def classify(inb: Inbound, *, track: str = "deal", state: str | None = None, sta
         iron.append((scenario, why))
         reasons.append(why)
 
-    if _OPT_WORDS.search(core) or na_is_opt_out(core):
+    if _OPT_WORDS.search(core) or na_is_opt_out(core) or deal_ledger.HOSTILE.search(core):
         hit("OPT_OUT", "opt-out / hostility / hard pass words")
     if track == "partner":
         hit("BUYER_REPLY", "reply from a buyer / partner (Track 1)")
-    if _UNDER_CONTRACT.search(core) or (status or "") in ("under_contract", "sold", "dead"):
+    conditional = re.sub(r"(?:need(?:s)? (?:to be )?|must be |wants? (?:it )?)?under contract before[^.!?]*|(?:walkthrough|showing) before (?:a |the )?contract", "", core, flags=re.I)
+    if _UNDER_CONTRACT.search(conditional) or (status or "") in ("under_contract", "sold", "dead"):
         hit("UNDER_CONTRACT", "under contract / pending / sold / attorney review / backup" + (f" (thread marked {status})" if status else ""))
     if _NO_ASSIGN.search(core):
         hit("NO_ASSIGNMENTS", "assignment / wholesaler / cash-only objection")
@@ -336,7 +343,7 @@ def classify(inb: Inbound, *, track: str = "deal", state: str | None = None, sta
         hit("PRICE_REQUEST", "they invite our offer (\"what is your best offer?\"): the operator decides the number, nothing is drafted as a price reply")
     elif _MONEY.search(flat) or _PRICE_WORDS.search(core):
         hit("PRICE_FLOOR", "a price, number or price-negotiation word")
-    real_attachments = [a for a in inb.attachments if not (a.inline and a.size < 25_000)]
+    real_attachments = [a for a in inb.attachments if not (a.inline and re.search(r"logo|signature|pixel",a.filename,re.I))]
     if real_attachments:
         hit("ATTACHMENT_RECEIVED", "attachment: " + ", ".join(a.filename for a in real_attachments[:3]))
     if "?" in core:
@@ -654,6 +661,7 @@ class GmailIO:
     def __init__(self) -> None:
         self.na = _na()
         self.accounts = {a.id: a for a in self.na.load_accounts()}
+        self.pending_cursors = {}
 
     def account(self, mailbox: str) -> Any:
         if mailbox not in self.accounts:
@@ -664,7 +672,7 @@ class GmailIO:
         return [a.user.lower() for a in self.accounts.values()]
 
     def fetch(self, mailbox: str, folder: str, days: int, *, keep_data: bool = False, relevant: Callable[[dict[str, Any]], bool] | None = None,
-              only_uid: int | None = None) -> list[Inbound]:
+              only_uid: int | None = None, cursor: dict | None = None) -> list[Inbound]:
         na = self.na
         acct = self.account(mailbox)
         own = self.own_addresses()
@@ -681,10 +689,20 @@ class GmailIO:
                     uids = [str(only_uid).encode()]
                 else:
                     since = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%d-%b-%Y")
-                    typ, data = conn.uid("search", None, "SINCE", since)
-                    uids = (data[0].split() if typ == "OK" and data and data[0] else [])[-1200:]
+                    validity = str(conn.response("UIDVALIDITY")[1][0]) if cursor is not None else ""
+                    last = cursor.get("last", 0) if cursor and cursor.get("validity") == validity else 0
+                    search = ("UID", f"{last + 1}:*") if last else ("SINCE", since)
+                    typ, data = conn.uid("search", None, *search)
+                    if typ != "OK":
+                        raise OSError("UID search failed")
+                    uids = sorted((u for u in (data[0] or b"").split() if int(u) > last), key=int)
+                    if cursor is not None:
+                        uids = uids[:int(os.getenv("DESK_IMAP_PAGE", "60"))]
+                    high = int(uids[-1]) if uids else last
                 if only_uid is None:
                     heads = na._fetch_headers(conn, uids, "FROM SUBJECT MESSAGE-ID IN-REPLY-TO REFERENCES LIST-UNSUBSCRIBE PRECEDENCE AUTO-SUBMITTED", uid=True)
+                    if cursor is not None and set(uids) != {uid for uid, _ in heads}:
+                        raise OSError("incomplete UID header fetch")
                     wanted = []
                     for uid, msg in heads:
                         sender = email.utils.parseaddr(str(msg.get("From") or ""))[1].lower()
@@ -698,8 +716,10 @@ class GmailIO:
                 for uid in uids:
                     typ, data = conn.uid("fetch", uid, "(BODY.PEEK[])")
                     if typ != "OK" or not data or not isinstance(data[0], tuple):
-                        continue
+                        raise OSError("incomplete UID body fetch")
                     out.append(parse_inbound(data[0][1], mailbox, folder, int(uid), own_addresses=own, keep_data=keep_data))
+                if cursor is not None:
+                    self.pending_cursors[mailbox + "|" + folder] = {"validity":validity,"last":high}
             finally:
                 with contextlib.suppress(Exception):
                     conn.logout()
@@ -712,6 +732,18 @@ class GmailIO:
 
     def send(self, msg: Any, mailbox: str) -> None:
         self.na.send_smtp(msg, **self.na._kw(self.account(mailbox)))
+
+    def rescue(self, inbound):
+        conn, _ = self.na.imap_connect(self.account(inbound.mailbox))
+        try:
+            if conn.select(f'"{self.na._spam_folder(conn)}"', readonly=False)[0] != "OK":
+                raise OSError("spam mailbox unavailable")
+            if conn.uid("MOVE", str(inbound.uid), "INBOX")[0] != "OK":
+                raise OSError("unable to rescue reply")
+            inbound.folder = "inbox"
+        finally:
+            with contextlib.suppress(Exception):
+                conn.logout()
 
     def append_draft(self, mailbox: str, msg: Any) -> None:
         import imaplib
@@ -749,11 +781,20 @@ class GmailIO:
                         typ, data = conn.uid("search", None, "HEADER", hdr, bare)
                         if typ == "OK" and data and data[0]:
                             found |= set(data[0].split())
-                for uid in sorted(found, key=int)[:30]:
+                direct = found.copy()
+                subject = re.sub(r"^(?:(?:re|fw|fwd):\s*)+", "", inb.subject.strip(), flags=re.I)
+                if subject and inb.sender:
+                    escaped = subject.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "").replace("\n", "")
+                    typ, data = conn.uid("search", None, "HEADER", "Subject", '"' + escaped + '"')
+                    if typ == "OK" and data and data[0]:
+                        found.update(data[0].split())
+                for uid in sorted(found, key=int):
                     typ, data = conn.uid("fetch", uid, "(BODY.PEEK[])")
                     if typ == "OK" and data and isinstance(data[0], tuple):
                         m = parse_inbound(data[0][1], mailbox, label, int(uid), own_addresses=own, keep_data=keep_data)
-                        out.setdefault(m.message_id or f"{label}:{uid!r}", m)
+                        same = re.sub(r"^(?:(?:re|fw|fwd):\s*)+", "", m.subject.strip(), flags=re.I).casefold() == subject.casefold()
+                        if uid in direct or same and (m.sender == inb.sender or m.own and inb.sender in m.recipients):
+                            out.setdefault(m.message_id or f"{label}:{uid!r}", m)
         finally:
             with contextlib.suppress(Exception):
                 conn.logout()
@@ -796,6 +837,11 @@ def check_reply(inb: Inbound, body: str, *, rec: dict[str, Any] | None, io: Any,
     acct = io.account(inb.mailbox)
     if not body.strip():
         bad.append("empty reply body")
+    from engine.outreach_policy import copy_error
+    if error := copy_error(body):
+        bad.append(error)
+    if any(stopped(st, addr) or na.suppression_reason(addr, now) for addr in inb.cc):
+        bad.append("a CC recipient is suppressed")
     if _UNFILLED.search(body):
         bad.append("the text holds an unfilled placeholder (signature, name or contact detail): fix the operator settings")
     if inb.voice or inb.bounce or inb.own or inb.auto or inb.bulk:
@@ -875,8 +921,11 @@ def check_reply(inb: Inbound, body: str, *, rec: dict[str, Any] | None, io: Any,
 def build_reply_message(inb: Inbound, body: str, account: Any) -> tuple[Any, str]:
     na = _na()
     refs = " ".join(dict.fromkeys([*inb.references, inb.message_id])) if inb.message_id else ""
-    return na.build_message(inb.sender, reply_subject(inb.subject), body, cold=False, in_reply_to=inb.message_id or None, references=refs or None,
+    msg, mid = na.build_message(inb.sender, reply_subject(inb.subject), body, cold=False, in_reply_to=inb.message_id or None, references=refs or None,
                             **na._kw(account))
+    if inb.cc:
+        msg["Cc"] = ", ".join(dict.fromkeys(inb.cc))
+    return msg, mid
 
 
 def reply_log_entry(inb: Inbound, rec: dict[str, Any] | None, mid: str, subject: str, now: datetime, *, auto: bool, scenario: str = "") -> dict[str, Any]:
@@ -1085,13 +1134,25 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
                 return True
         return any(na.street_in(info["subject"], key) for key in idx.streets)
 
-    for acct_id in io.accounts:
-        for folder in ("inbox", "spam"):
-            try:
-                msgs = io.fetch(acct_id, folder, days, relevant=relevant)
-            except Exception as exc:                              # noqa: BLE001 - one mailbox / folder failing never stops the others
+    from concurrent.futures import ThreadPoolExecutor
+    def fetch_page(pair):
+        mb, folder = pair
+        try:
+            if hasattr(io, "pending_cursors"):
+                kwargs = {"keep_data": True, "cursor": st.get("imap_cursors", {}).get(mb + "|" + folder, {})}
+                sent = io.sent_messages(mb, days=45)
+                def matches(info):
+                    return relevant(info) or not info["bulk"] and any(info["sender"] in row[1] for row in sent)
+                return mb, folder, io.fetch(mb,folder,days,relevant=matches,**kwargs), sent, None
+            return mb, folder, io.fetch(mb,folder,days,relevant=relevant), [], None
+        except Exception as exc:
+            return mb, folder, [], [], exc
+    pairs = [(mb,folder) for mb in io.accounts for folder in ("inbox","spam")]
+    with ThreadPoolExecutor(max_workers=min(8, max(1,len(pairs)))) as pool:
+        for acct_id, folder, msgs, originals, error in pool.map(fetch_page,pairs):
+            if error:
                 out["errors"] += 1
-                na.log(f"auto-negotiator: {acct_id} {folder} unreadable ({type(exc).__name__})")
+                na.log(f"auto-negotiator: {acct_id} {folder} unreadable ({type(error).__name__})")
                 continue
             for inb in sorted(msgs, key=lambda m: m.date):
                 out["read"] += 1
@@ -1103,10 +1164,18 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
                     done.add(inb.message_id) if inb.message_id else None
                     continue
                 rec = idx.relate(inb)
+                if rec is None and originals:
+                    roots = [row for row in originals if inb.sender in row[1] and (row[3] in [inb.in_reply_to,*inb.references]
+                             or reply_subject(row[2]).casefold() == reply_subject(inb.subject).casefold())]
+                    hits = [q for q in queue if any(na.street_in(row[2], na.normalize_street(q.get("street"))) for row in roots)]
+                    if len(hits) == 1:
+                        rec = {**hits[0],"message_id":roots[0][3],"account":acct_id}
                 done.add(inb.message_id)
                 if rec is None:
                     out["unmatched"] += 1
                     continue
+                if folder == "spam" and hasattr(io,"pending_cursors") and any(inb.sender in row[1] or row[3] in [inb.in_reply_to,*inb.references] for row in originals):
+                    io.rescue(inb)
                 out["matched"] += 1
                 try:                                             # someone who asks us to text them is SMS-permitted (never a number that said STOP)
                     from engine import routine_replies as rr     # noqa: PLC0415
@@ -1131,10 +1200,20 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
                 if verdict.scenario == "OPT_OUT" and stopped(st_main, inb.sender):
                     out["already_stopped"] += 1                  # the poller already put them on the do-not-contact list: no alert
                     continue
+                from engine import deal_ledger
+                if deal_ledger.HOSTILE.search(verdict.core):
+                    na.suppress_global(st_main, addresses=[inb.sender], reason="hostile or opt-out", now=now)
+                    continue
                 if na.is_opt_out(verdict.core):                  # an explicit stop (stop / no more / unsubscribe / remove me): suppressed for EVERY mailbox and SAVED before any queue row, alert or draft
                     na.suppress_global(st_main, addresses=[inb.sender], domains=na.opt_out_domains(inb.sender), reason="opt_out:engine", now=now)
                 if ctl["mode"] == "full_autonomous" and not rec.get("ambiguous"):
                     from engine import ai_negotiator as ai       # noqa: PLC0415 - imported late: ai_negotiator imports this module
+                    if hasattr(io, "pending_cursors"):
+                        from engine import desk_inbound
+                        history = io.thread_messages(acct_id,inb,keep_data=True)
+                        if desk_inbound.observe(inb,rec,history,now):
+                            out["desk_actions"] = out.get("desk_actions",0) + 1
+                            continue
                     if ai.available():
                         outcome = ai.handle(inb, rec, verdict, io=io, st=st, st_main=st_main, now=now, rng=rng, queue=queue, partners=partners)
                         out[outcome] = out.get(outcome, 0) + 1
@@ -1156,6 +1235,8 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
                 else:
                     queue_for_approval(inb, verdict, rec, io=io, now=now, mode="iron", state=rec.get("state"))
                     out["queued_iron"] += 1
+    if hasattr(io,"pending_cursors"):
+        st.setdefault("imap_cursors",{}).update(io.pending_cursors)
     st["processed"] = list(done)
     save_state(st)
     if ctl["mode"] in ("live", "full_autonomous"):

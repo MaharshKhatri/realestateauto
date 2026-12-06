@@ -151,7 +151,7 @@ def test_a_sealed_note_previews_or_queues_the_partner_note(live):
     cd_send = cd._send_self_files
     try:
         cd._send_self_files = lambda *a, **k: sent.append(a[2])
-        out = cd.apply_note(cd.seal_note([{"partner_blast": {**SPEC, "preview": True}}], cd.public_hex(key)), key)
+        out = cd.apply_note(cd.seal_note([{"partner_blast": {**SPEC, "preview": True}}], cd.public_hex(key)), key, now=SAT_ET)
     finally:
         cd._send_self_files = cd_send
     assert out["note_done"] == 1 and out["blast_picked"] == 3 and out["blast_preview_mailed"] == 1
@@ -159,7 +159,7 @@ def test_a_sealed_note_previews_or_queues_the_partner_note(live):
     assert "preview_text" not in out                                         # the public log carries counts only
     out = cd.apply_note(cd.seal_note([{"firm_target": {"kind": "flipper", "email": "new@coastflips.example",
                                                        "org": "Coast Flips LLC", "county": "Monmouth"}},
-                                      {"partner_blast": SPEC}], cd.public_hex(key)), key)
+                                      {"partner_blast": SPEC}], cd.public_hex(key)), key, now=SAT_ET)
     assert out["note_done"] == 2 and out["blast_queued"] == 4               # the researched firm is on the list
 
 

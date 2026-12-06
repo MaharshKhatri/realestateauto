@@ -289,20 +289,8 @@ def save_state(st: dict[str, Any], path: Path = STATE_PATH) -> None:
 
 
 def send_self(subject: str, body: str) -> None:
-    """To the operator's own address only: `OPS_MAIL_TO` (sent from that mailbox when it is in .env), else the primary. Credentials
-    come from .env; nothing but the text above is sent."""
-    from core import mail
-    from core.config import load_dotenv
-    load_dotenv()
-    user, password, to = mail.ops_credentials()
-    if not user or not password:
-        raise RuntimeError("SMTP_USER / SMTP_APP_PASSWORD are not set in .env")
-    msg = EmailMessage()
-    msg["From"], msg["To"], msg["Subject"] = user, to, subject
-    msg.set_content(body)
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465, context=mail.ssl_context(), timeout=60) as smtp:
-        smtp.login(user, password)
-        smtp.send_message(msg)
+    from engine.desk_alerts import legacy
+    legacy(subject, body)
 
 
 def log(text: str) -> None:
@@ -359,6 +347,18 @@ def run_check(now: datetime, probes: Probes, st: dict[str, Any], *, dry_run: boo
         if fixable:
             report["healed"] = heal(fixable, run)
             work["heal_at"] = iso(now)
+    if send is send_self and not dry_run:
+        from engine.desk_alerts import emit
+        if probes.disk_gb < 2:
+            emit("SYSTEM_FAILURE", "disk", "Less than 2 GB of disk space remains on wholesale-vm.")
+        if report.get("healed") and "failed" in report["healed"]:
+            emit("SYSTEM_FAILURE", SERVICE, "Automatic restart failed. Inspect the service journal.")
+        elif work.get("restart_pending") and any(p.heal for p in problems):
+            emit("SYSTEM_FAILURE", SERVICE, "The service is still unhealthy after its automatic restart.")
+        work["restart_pending"] = bool(report.get("healed") and "ok" in report["healed"])
+        for mb in probes.mailbox_reads:
+            if mb.get("fails") and any(t in str(mb.get("error","")).lower() for t in ("auth","credential","sign-in")):
+                emit("API_OR_AUTH_EXHAUSTED", mb["id"], "IMAP authentication failed. Check this mailbox's credentials.")
     for subject, body in plan_mail(problems, now, work, probes):
         if report["healed"]:
             body += f"\n\nAuto-repair attempted: {report['healed']}."

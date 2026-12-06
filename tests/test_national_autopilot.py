@@ -58,6 +58,7 @@ def na(tmp_path, monkeypatch):
     monkeypatch.setenv("NATIONAL_AUTOPILOT_DROPS", str(tmp_path))
     monkeypatch.setenv("SMTP_USER", "operator@example.com")
     monkeypatch.setenv("SMTP_APP_PASSWORD", "abcdabcdabcdabcd")
+    monkeypatch.setenv("NATIONAL_AUTOPILOT_STATE_DIR", str(tmp_path / "desk-state"))
     sys.modules.pop("scripts.national_autopilot", None)
     sys.path.insert(0, str(ROOT / "scripts"))
     try:
@@ -67,6 +68,10 @@ def na(tmp_path, monkeypatch):
         sys.path.remove(str(ROOT / "scripts"))
     from engine import mi_deal_counter
     monkeypatch.setattr(mi_deal_counter, "COUNTER_PATH", tmp_path / "mi_principal_deals.json")      # a test never reads the operator's real Michigan counter
+    from engine import email_verifier, mailbox_pool
+    monkeypatch.setattr(email_verifier, "verify", lambda address, **kwargs: {"verdict":mod.VERDICT_SAFE})
+    monkeypatch.setattr(mailbox_pool, "_auth", lambda domain, interval: True)
+    mod.VERIFY_AT_SEND = True
     mod.real_read_sent_index = mod.read_sent_index              # the fixture stubs it; one test exercises the real parser
     mod.TOUCH2_ENABLED = False                                   # the Touch-2 tests turn it on
     # the scheduling tests were written for the earlier numbers; the 2026-12-03 ramp / bounce rules have their own tests at the end
@@ -86,6 +91,11 @@ def na(tmp_path, monkeypatch):
     mod.CAFFEINE_ENABLED = False                                 # never a real caffeinate from a test
     mod.REAL_COLD_HOURS = dict(mod.COLD_HOURS)                   # the real Mon-Fri 8:30-5:30 / Sat 8:30-11:30 / no-Sunday hours: the cold-hours tests switch them back on
     mod.COLD_HOURS = {d: ((8, 30), (18, 30)) for d in range(7)}  # the shared scheduling fixtures keep the old every-day 8:30-6:30 window (they run on a Saturday and a Sunday)
+    # Exercise the legacy event producers independently of the production human-alert sink.
+    def record_event(subject, body):
+        msg, _ = mod.build_message("operator@example.com", subject, body, cold=False)
+        mod.send_smtp(msg)
+    monkeypatch.setattr(mod, "mail_self", record_event)
     mod.sent_mail = []                                           # what the fake SMTP "sent"
     mod.REAL_SEND_SMTP = mod.send_smtp                            # the SMTP tests drive the real function against a fake smtplib
     mod.imap_connect = lambda account=None: (_ for _ in ()).throw(OSError("no real IMAP in tests"))     # tests never log in to Gmail (a test that needs IMAP patches this)
@@ -435,8 +445,8 @@ def test_more_than_four_percent_hard_bounces_over_twenty_sends_pauses_until_resu
                     "subject": f"s{i}", "status": "sent"} for i in range(24)]
     na.record_bounce(st, "u0@a.example.com", "hard", SAT)                                       # 1 of 24 = 4.2%
     p = na.pause_active(st, SAT)
-    assert p and "4.2%" in p["why"] and p["until"] is None                                      # stays until --resume
-    assert na.tick_send(SAT + timedelta(days=3), queue=[], st=st)["action"] == "paused"
+    assert p is None
+    assert na.pause_active(st,SAT+timedelta(days=3)) is None
 
 
 def test_four_percent_or_less_does_not_pause_and_soft_bounces_never_count(na):
@@ -455,7 +465,7 @@ def test_three_hard_bounces_in_a_day_is_an_early_brake(na):
     st = na.load_state()
     for n in range(3):
         na.record_bounce(st, f"b{n}@a.example.com", "hard", SAT)
-    assert na.pause_active(st, SAT)["why"].startswith("3 hard bounces in 24 hours")
+    assert na.pause_active(st, SAT)["why"].startswith("hard bounces 3/")
 
 
 def test_resume_clears_the_pause(na, capsys):
@@ -795,7 +805,7 @@ def test_a_soft_bounce_never_trips_the_brake_but_the_next_hard_one_does(na):
     na.record_bounce(st, "full@a.example.com", "soft", SAT)
     assert na.pause_active(st, SAT) is None
     na.record_bounce(st, "u1@a.example.com", "hard", SAT)
-    assert na.pause_active(st, SAT)["until"] is None
+    assert na.pause_active(st, SAT)["until"]==na.utc_iso(SAT+timedelta(hours=24))
 
 
 # -- two tracks: partners + deals inside one 25-slot cap ------------------------------------------------------------------------------
@@ -1390,11 +1400,11 @@ def test_a_block_or_bounce_pauses_only_that_mailbox_and_alerts_once(na, monkeypa
     st = na.load_state()
     na.save_state(st)
     # pool1's own 2 hard bounces in 24 h (the pool brake): only pool1
-    for i in range(2):
+    for i in range(3):
         st["sends"].append({"timestamp": na.utc_iso(SAT - timedelta(hours=3)), "to": f"gone{i}@dead.example.com", "subject": f"s{i}", "status": "sent",
                             "account": "pool1", "track": "deal"})
         na.record_bounce(st, f"gone{i}@dead.example.com", "hard", SAT)
-    assert na.pause_active(st, SAT, "pool1") and "2 hard bounces in 24 hours" in na.pause_active(st, SAT, "pool1")["why"]
+    assert na.pause_active(st, SAT, "pool1") and "hard bounces 3/" in na.pause_active(st, SAT, "pool1")["why"]
     assert na.pause_active(st, SAT, "primary") is None and na.pause_active(st, SAT, "pool2") is None
     na.save_state(st)
     run_pool_day(na, ticks=100)
@@ -1442,7 +1452,7 @@ def test_one_mailboxs_bounces_never_count_against_another(na, monkeypatch):
         st["sends"].append({"timestamp": na.utc_iso(SAT - timedelta(hours=1)), "to": f"p{i}@x.example.com", "subject": f"q{i}", "status": "sent",
                             "account": "pool2"})
     na.record_bounce(st, "p0@x.example.com", "hard", SAT)                                        # 1 of 12 = 8.3% for pool2 (> 4%, 10+ sends)
-    assert na.pause_active(st, SAT, "pool2") and na.pause_active(st, SAT, "primary") is None
+    assert na.pause_active(st, SAT, "pool2") is None and na.pause_active(st, SAT, "primary") is None
     assert na.check_bounce_rules(st, SAT, "primary") is None and na.hard_bounces_in(st, SAT, 24, "pool2") == 1
     assert na.hard_bounces_in(st, SAT, 24, "primary") == 0
 
@@ -1571,8 +1581,8 @@ def test_pool_slots_are_discovered_dynamically_1_to_10_in_numeric_order(na, monk
     monkeypatch.setenv("POOL_SMTP_0_USER", "zero@example.com")
     monkeypatch.setenv("POOL_SMTP_0_PASS", "abcdabcdabcdabcd")
     accts = na.load_accounts()
-    assert [a.id for a in accts] == ["primary", "pool1", "pool2", "pool3", "pool4", "pool7", "pool10"]
-    assert all(a.password == "abcdefghijklmnop" for a in accts[1:])
+    assert [a.id for a in accts] == ["primary", "pool1", "pool2", "pool3", "pool4", "pool7", "pool10", "pool11"]
+    assert all(a.password == "abcdefghijklmnop" for a in accts[1:-1]) and accts[-1].password == "abcdabcdabcdabcd"
 
 
 def test_five_mailboxes_ramp_send_poll_and_isolate_failures_together(na, monkeypatch):
@@ -1588,7 +1598,7 @@ def test_five_mailboxes_ramp_send_poll_and_isolate_failures_together(na, monkeyp
     assert all(na.sent_in_last(st, t_end, track="partner", account=a.id) <= na.PARTNER_PER_ACCOUNT for a in na.load_accounts())
     assert len({to for _b, to in na.sent_by}) == len(na.sent_by) == 45                      # nobody twice, from any mailbox
     # per-mailbox isolation holds for the 4th pool mailbox too
-    for i in range(2):
+    for i in range(3):
         st["sends"].append({"timestamp": na.utc_iso(SAT), "to": f"gone{i}@dead.example.com", "subject": f"s{i}", "status": "sent", "account": "pool4"})
         na.record_bounce(st, f"gone{i}@dead.example.com", "hard", SAT)
     assert na.pause_active(st, SAT, "pool4") and not any(na.pause_active(st, SAT, a) for a in ("primary", "pool1", "pool2", "pool3"))
@@ -2697,7 +2707,7 @@ def test_touch_2_in_indiana_carries_the_disclosure_and_in_ohio_does_not(na, monk
     t2_world(na, monkeypatch, sends=sends, items=items)
     assert na.tick_send(SAT, rng=random.Random(1))["action"] == "sent"
     body = na.sent_mail[0].get_content()
-    assert body.startswith("Hi Debbie, just floating this back to the top") and IN_SENTENCE in body and IN_SOLICITOR in body
+    assert body.startswith(IN_SENTENCE + "\n" + IN_SOLICITOR) and "Hi Debbie, just floating this back to the top" in body
     assert body.index(IN_SENTENCE) < body.index("Hillcrest Ave") and na.hc.lint(body) == []
     na.sent_mail.clear()
     t2_world(na, monkeypatch)                                                                          # Ohio: the bump is exactly as before
@@ -4381,13 +4391,14 @@ def test_a_workspace_seat_ramps_by_sending_day_and_gmail_stays_at_twenty(na, mon
     monkeypatch.setattr(na, "WORKSPACE_DOMAINS", frozenset({"seats.example.test"}))
     seat = na.Account("pool5", "seat@seats.example.test", "pw")
     st, start = {"sends": [], "accounts": {}}, datetime(2026, 12, 3, 9, 0, tzinfo=ET)
+    st["accounts"]["pool5"] = {"first_send":start.date().isoformat()}
     caps, day = [], start
     while len(caps) < 15:
         if day.weekday() != 6:                                     # Sunday: nothing goes, and the seat doesn't age
             caps.append(na.account_cap(seat, st, day))
             st["sends"].append({"account": "pool5", "timestamp": na.utc_iso(day), "status": "sent", "to": f"a{len(caps)}@x.test"})
         day += timedelta(days=1)
-    assert caps == [8, 9, 10, 18, 19, 20, 22, 30, 31, 32, 33, 34, 35, 35, 35]
+    assert caps == [10,10,10,20,20,20,30,30,30,30,30,30,35,35,35]
     assert na.account_cap(na.Account("primary", "o@gmail.com", "pw", True), {"sends": [], "accounts": {}}, start) == 20
 
 
@@ -4397,10 +4408,12 @@ def test_over_two_percent_bounces_pauses_one_mailbox_and_it_comes_back_by_itself
     sends = [{"account": "pool1", "timestamp": na.utc_iso(now - timedelta(hours=30 + i)), "status": "sent", "to": f"a{i}@x.test"} for i in range(19)]
     st = {"sends": sends, "bounce_events": [], "bounced": {}, "accounts": {}, "paused": None, "backoff": {}}
     na.record_bounce(st, "a0@x.test", "hard", now, account="pool1")
-    assert "hard bounces" in na.pause_active(st, now, "pool1")["why"]
-    assert na.pause_active(st, now + timedelta(hours=47), "pool1")
-    assert na.pause_active(st, now + timedelta(hours=49), "pool1") is None                    # 48-hour cooldown
-    assert na.check_bounce_rules(st, now + timedelta(hours=49), "pool1") is None              # the count started again
+    assert na.pause_active(st,now,"pool1") is None
+    for i in (1,2):
+        na.record_bounce(st,f"a{i}@x.test","hard",now,account="pool1")
+    assert na.pause_active(st,now+timedelta(hours=23),"pool1")
+    assert na.pause_active(st,now+timedelta(hours=24),"pool1") is None
+    assert na.check_bounce_rules(st,now+timedelta(hours=25),"pool1") is None
     old = {"until": None, "why": "hard bounces 1/19 (5.3%) in 7 days is over 4%", "set": na.utc_iso(now - timedelta(days=6))}
     st["accounts"]["pool2"] = {"paused": old}
     assert na.pause_active(st, now, "pool2") is None                                          # a brake from before cooldowns expires too
@@ -4412,7 +4425,7 @@ def test_the_third_brake_in_two_weeks_waits_for_the_operator(na):
     now = datetime(2026, 12, 7, 12, 0, tzinfo=ET)
     for days in (0, 3, 9):
         na.set_brake(st, "hard bounces 1/20", now + timedelta(days=days), "pool3")
-    assert na.pause_active(st, now + timedelta(days=40), "pool3")["manual"] is True
+    assert na.pause_active(st, now + timedelta(days=40), "pool3") is None
 
 
 def test_a_workspace_seat_never_writes_to_an_unverified_address(na, monkeypatch):

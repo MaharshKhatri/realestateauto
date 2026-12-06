@@ -1,0 +1,112 @@
+"""Final-copy and recipient-local policy used by email, SMS and the deal desk."""
+from __future__ import annotations
+
+import re
+from datetime import date, datetime
+from functools import lru_cache
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+import yaml
+
+from engine.desk_state import ROOT
+
+HEADER = ("This solicitation is not from a licensed real estate professional.\n"
+          "Solicitor: Maharsh Khatri. Expected purchaser of any house offered to me: Maharsh Khatri.")
+TRANSLATE = str.maketrans({"—": "-", "–": "-", "‘": "'", "’": "'", "“": '"', "”": '"', "\u00a0": " "})
+HARD_BLOCK = {"PA", "MO", "SC", "IL", "OK", "IA", "KY", "NE", "VA"}
+ZONE = {"CA": "Los_Angeles", "OR": "Los_Angeles", "WA": "Los_Angeles", "NV": "Los_Angeles",
+        "AZ": "Phoenix", "CO": "Denver", "UT": "Denver", "NM": "Denver", "MT": "Denver",
+        "TX": "Chicago", "AL": "Chicago", "TN": "Chicago", "WI": "Chicago", "LA": "Chicago",
+        "IL": "Chicago", "MO": "Chicago", "IA": "Chicago", "NE": "Chicago", "OK": "Chicago",
+        "ND": "Chicago", "MN": "Chicago", "KS": "Chicago", "AR": "Chicago", "MS": "Chicago",
+        "HI": "Honolulu", "AK": "Anchorage"}
+EAST = set("ME NH VT MA CT RI NY PA NJ OH MI IN KY VA WV NC SC GA FL DC MD DE".split())
+EMPTY_FIELD = re.compile(r"\b(?:hi|hello|dear)\s*[,!]|{{|}}|\[\s*(?:name|agent|street|address|phone|insert|buyer|seller|zip)[^\]]*\]", re.I)
+FORBIDDEN = re.compile(r"\b(?:student|my classes|my class|my exams?|after class|college exams?)\b|<img\b|https?://(?:bit\.ly|tinyurl\.com|t\.co)/", re.I)
+FINANCIAL = re.compile(r"\b(?:I|we) (?:will|can|shall|agree to|promise to|have|hereby) (?:sign|wire|fund|waive|pay|deposit|provide (?:a |the )?(?:pof|proof of funds))\b|"
+                       r"\b(?:our|my|with) non[- ]?refundable (?:earnest|emd|deposit)|\b(?:waiv(?:e|ing)|without) (?:the |any )?inspection|"
+                       r"\b(?:proof of funds|pof) (?:is |will be )?(?:attached|provided|sent)|\bI accept (?:your|the) (?:offer|price)", re.I)
+GENERIC_ADDRESS = re.compile(r"\b\d{1,6}\s+(?:(?:[A-Za-z][\w'.-]*)\s+){1,5}(?:st(?:reet)?|ave(?:nue)?|r(?:oa)?d|blvd|drive|dr|lane|ln|ct|court|place|pl|way|terrace|ter|circle|cir)\b", re.I)
+
+
+@lru_cache(maxsize=1)
+def matrix():
+    return yaml.safe_load((ROOT / "config/state_compliance.yaml").read_text())
+
+
+def seller_allowed(state, when=None):
+    state = str(state or "").upper()
+    policy = matrix()
+    effective = policy["effective_blocks"].get(state)
+    day = when.date() if isinstance(when, datetime) else when or date.today()
+    return (state in policy["seller_allow"] and state not in HARD_BLOCK and state not in policy["seller_block"]
+            and (not effective or day < date.fromisoformat(str(effective))))
+
+
+def clean(text):
+    return str(text or "").translate(TRANSLATE)
+
+
+def seller_copy(body, state):
+    body = clean(body)
+    if state == "IN":
+        pattern = r"\s+".join(map(re.escape, HEADER.split()))
+        body = HEADER + "\n\n" + re.sub(pattern, "", body, flags=re.I).strip()
+    return body
+
+
+def copy_error(text):
+    if EMPTY_FIELD.search(text) or FORBIDDEN.search(text):
+        return "unfilled field, tracking or prohibited copy"
+    if FINANCIAL.search(text):
+        return "money or contract commitment requires signature review"
+    return ""
+
+
+def zone_for(row):
+    value = row.get("timezone") or row.get("tz")
+    if not value:
+        state = str(row.get("state") or "").upper()
+        city = str(row.get("city") or row.get("market") or "").lower()
+        z = str(row.get("zip") or "")
+        if state == "IN" and (z.startswith(("463", "464", "477")) or any(x in city for x in ("gary", "hammond", "evansville"))):
+            value = "America/Chicago"
+        elif state == "TX" and (z.startswith(("798", "799")) or "el paso" in city):
+            value = "America/Denver"
+        elif state in EAST:
+            value = "America/New_York"
+        elif state in ZONE:
+            value = ("Pacific/" if state == "HI" else "America/") + ZONE[state]
+    try:
+        return ZoneInfo(value) if value else None
+    except (ZoneInfoNotFoundError, ValueError):
+        return None
+
+
+def open_now(row, now):
+    zone = zone_for(row)
+    return bool(zone and 8 <= now.astimezone(zone).hour < 20)
+
+
+def anti_circumvention_guard(text, deal, buyer=None):
+    """An acknowledgement is scoped to this deal, buyer and inbound message."""
+    buyer = buyer or {}
+    confirmed = bool(buyer.get("anti_circumvention_confirmed") and buyer.get("confirmation_message_id"))
+    body = clean(text).casefold()
+    digits = re.sub(r"\D", "", body)
+    if not buyer.get("signed_agreement_id"):
+        for key in ("agent_email", "agent_phone", "brokerage", "agent_name"):
+            val = str(deal.get(key) or "").strip().casefold()
+            if val and (re.search(r"(?<!\w)" + re.escape(val) + r"(?!\w)", body) or
+                        (key == "agent_phone" and len(num := re.sub(r"\D", "", val)[-10:]) == 10 and num in digits)):
+                raise ValueError("listing contact is protected")
+    if not confirmed:
+        street = str(deal.get("street") or "").strip()
+        tokens = re.findall(r"[\w']+", street.casefold().split(",")[0])
+        if len(tokens) > 2 and tokens[-1] in ("st", "street", "ave", "avenue", "rd", "road", "sw", "nw", "ne", "se"):
+            tokens = tokens[:-1]
+        pattern = r"\W+".join(map(re.escape, tokens))
+        parcel = str(deal.get("parcel_id") or "").lower()
+        if GENERIC_ADDRESS.search(body) or (pattern and re.search(r"\b" + pattern + r"\b", body)) or (parcel and parcel in body):
+            raise ValueError("property identity is protected")
+    return True

@@ -549,8 +549,7 @@ def test_a_hot_reply_and_a_competing_offer_deadline_are_pushed_without_names(na,
 
 def test_a_ready_to_sign_alert_is_pushed(na, pushes):
     na.mail_self("[READY-TO-SIGN] 123 Oak St, OH: $54,000", "packet")
-    push, = ntfy(pushes)
-    assert push["title"] == "Offer ready for your approval" and "123 Oak" not in json.dumps(push)
+    assert ntfy(pushes) == []  # only a completed closing packet emits the human-action alert
 
 
 def watchdog():

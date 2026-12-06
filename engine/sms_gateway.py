@@ -1763,12 +1763,17 @@ def create_app(
             event = json.loads(raw)
         except json.JSONDecodeError as exc:
             raise HTTPException(status_code=400, detail="Invalid JSON") from exc
+        from engine import sms_transport
+        if sms_transport.delivery(event, gateway):
+            return {"status":"ok"}
         message = _telnyx_inbound(event, now=gateway.clock())
         if message is None:
             return {"status": "ignored"}
         if not message.event_id:
             raise HTTPException(status_code=400, detail="Missing Telnyx event id")
         result = gateway.receive_inbound(message)
+        if isinstance(app.state.negotiator, CeoNegotiatorHandoff):
+            sms_transport.ingest(message.from_phone,message.text,message.event_id,message.received_at)
         if result.duplicate:
             return {"status": "duplicate"}
         if result.action in {"message", "help"} and not result.suppressed:

@@ -302,13 +302,13 @@ readiness() {
   fi
 
   say ""; say "The VM"
-  local reach=0 login=0
+  local reach=0
   if port_open "$VM_HOST" 22; then reach=1; r_pass "$VM_HOST:22 accepts a TCP connection"; else r_block "cannot reach $VM_HOST:22 (VM stopped, wrong IP, or the firewall rule for ssh is gone)"; fi
   if [ "$reach" -eq 1 ] && { [ -n "$key" ] || [ "$GCLOUD" -eq 1 ]; }; then
     local saved_opts="$SSH_OPTS"
     if [ -n "$key" ] && [ -z "$SSH_KEY" ]; then SSH_OPTS="$SSH_OPTS -i $key"; fi
     if rssh true >/dev/null 2>&1; then
-      login=1; r_pass "ssh login as $VM_USER works"
+      r_pass "ssh login as $VM_USER works"
       if rssh "test -f $REMOTE_DIR/scripts/national_autopilot.py" >/dev/null 2>&1; then r_pass "the code is on the VM (~/$REMOTE_DIR)"; else r_warn "no code on the VM yet: run the setup there first (deploy/README.md), or use --with-code"; fi
       if rssh "cd $REMOTE_DIR && $SETUP_SCRIPT --check" >/dev/null 2>&1; then r_pass "$SETUP_SCRIPT --check passes on the VM (Gmail ports, units, swap, timezone)"; else r_warn "$SETUP_SCRIPT --check does not pass on the VM yet (run it there and read the FAIL lines; the move re-runs it and stops if it fails)"; fi
     else

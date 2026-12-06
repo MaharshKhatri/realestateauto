@@ -117,7 +117,7 @@ def test_the_prompt_addendum_is_appended_after_the_verbatim_spec_text_and_states
     sp = spec.SYSTEM_PROMPT
     assert sp == spec.SPEC_SYSTEM_PROMPT + "\n\n" + spec.PROMPT_ADDENDUM and sp.endswith("do not guess.") and spec.PROMPT_ADDENDUM.startswith("LENGTH AND FORM")
     add = spec.PROMPT_ADDENDUM
-    for needle in ('"Hi <first name>," alone on the first line', "at most 4 sentences and 90 words", "reach out", "price-free: use no placeholder that stands for money", "OFFER_BACKUP", "KILL_AND_PIVOT",
+    for needle in ('"Hi <first name>," alone on the first line', "at most 4 sentences and 150 words", "reach out", "price-free: use no placeholder that stands for money", "OFFER_BACKUP", "KILL_AND_PIVOT",
                    "copy.unrepresented_line word for word", "choose ESCALATE_REVIEW"):
         assert needle in add, needle
     from engine import human_copy as hc
@@ -545,7 +545,7 @@ def test_v8_packet_lines_for_every_state(ai):
 
 @pytest.mark.parametrize("raw,why", [
     ("Hi Pat,\n\nCall me on 313-555-0142.", "phone"), ("Hi Pat,\n\nSee https://example.com/x.", "link"), ("Hi Pat,\n\nWrite to me@example.com.", "email"), ("Thanks, is it vacant?", "greeting"),
-    ("Hi Pat,\n\nOne. Two. Three. Four. Five.", "5 sentences"), ("Hi Pat,\n\n" + "word " * 91, "91 words"), ("Hi Pat,\n\nThanks — is it vacant?", "em-dash"),
+    ("Hi Pat,\n\nOne. Two. Three. Four. Five.", "5 sentences"), ("Hi Pat,\n\n" + "word " * 151, "151 words"), ("Hi Pat,\n\nThanks — is it vacant?", "em-dash"),
     ("Hi Pat,\n\nI hope this finds you well, is it vacant?", "stock phrase"), ("Hi Pat,\n\nI missed class so is it vacant?", "personal word"), ("Hi Pat,\n\nMy exam is soon.", "personal word"),
     ("Hi Pat,\n\nI'll stop by the house.", "attendance")])
 def test_v9_copy_rules(ai, raw, why):
@@ -595,9 +595,9 @@ def test_v9_passes_a_clean_note_and_guards_buyers(ai):
     assert not ai.mod.v9_copy(buyer, buyer, track="buyer_partner", street=STREET)[0]
     assert not ai.mod.v9_copy("Hi Sam,\n\nWe can assign it to you.", "Hi Sam,\n\nWe can assign it to you.", track="buyer_partner")[0]
     assert ai.mod.v9_copy("Hi Pat,\n\nOne. Two. Three. Four.", "Hi Pat,\n\nOne. Two. Three. Four.")[0]                  # exactly 4 sentences
-    assert ai.mod.v9_copy("Hi Pat,\n\n" + "word " * 90, "Hi Pat,\n\n" + "word " * 90)[0]                              # 90 words after the greeting
-    assert not ai.mod.v9_copy("Hi Pat,\n\n" + "word " * 91, "Hi Pat,\n\n" + "word " * 91)[0]
-    assert ai.mod.v9_copy("Hi Pat, " + "word " * 90, "Hi Pat, " + "word " * 90)[0] and not ai.mod.v9_copy("Hi Pat, " + "word " * 91, "Hi Pat, " + "word " * 91)[0]
+    assert ai.mod.v9_copy("Hi Pat,\n\n" + "word " * 150, "Hi Pat,\n\n" + "word " * 150)[0]                              # 90 words after the greeting
+    assert not ai.mod.v9_copy("Hi Pat,\n\n" + "word " * 151, "Hi Pat,\n\n" + "word " * 151)[0]
+    assert ai.mod.v9_copy("Hi Pat, " + "word " * 150, "Hi Pat, " + "word " * 150)[0] and not ai.mod.v9_copy("Hi Pat, " + "word " * 151, "Hi Pat, " + "word " * 151)[0]
 
 
 @pytest.mark.parametrize("body", ["proof of funds is attached", "Funds are ready", "funds available", "cash on hand", "I'm a cash buyer", "I am pre-approved", "my lender will confirm", "my partners are ready",

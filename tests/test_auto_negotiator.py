@@ -196,7 +196,7 @@ def test_a_street_number_a_phone_a_license_and_a_zip_are_not_money(hub):
 def test_an_attachment_is_iron_but_a_tiny_inline_signature_logo_is_not(hub):
     an = hub.an
     pdf = [an.Attachment("contract.pdf", "application/pdf", 90_000)]
-    logo = [an.Attachment("image001.png", "image/png", 4_000, inline=True)]
+    logo = [an.Attachment("signature-logo.png", "image/png", 4_000, inline=True)]
     photo_inline = [an.Attachment("IMG_1.jpg", "image/jpeg", 300_000, inline=True)]
     assert verdict(hub, "Yes available.", attachments=pdf).scenario == "ATTACHMENT_RECEIVED"
     assert verdict(hub, "Yes available.", attachments=photo_inline).scenario == "ATTACHMENT_RECEIVED"

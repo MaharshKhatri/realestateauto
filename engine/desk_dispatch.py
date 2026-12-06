@@ -1,0 +1,137 @@
+"""Dispatch one deal action through the fleet's existing durable email outbox."""
+
+from engine import bandit_optimizer, deal_ledger, desk_state, mailbox_pool, outreach_policy
+from engine.auto_negotiator import _na
+
+
+def engaged(deal):
+    return sum(bool(b.get("qualified") and b.get("anti_circumvention_confirmed") and not b.get("withdrawn"))
+               for b in deal.get("buyers", {}).values())
+
+
+def candidates(deals):
+    return sorted(((a.get("lane", 0), -float(d.get("ev", 0)), d["id"], a["id"])
+                   for d in deals.values() if d.get("stage") not in ("DEAD","ASSIGNED_CLOSED")
+                   for a in d.get("actions", {}).values() if a["status"] == "pending"
+                   and not (a["kind"] == "pitch" and engaged(d) >= 3)))
+
+
+def finish(key, action, status, mid, mailbox, now):
+    with desk_state.edit(deal_ledger.path(), {"deals":{}}) as doc:
+        d = doc["deals"][key]
+        a = d["actions"][action]
+        a.update(status=status, message_id=mid, mailbox=mailbox, updated=now.isoformat())
+        if status == "sent":
+            buyer = d.setdefault("buyers", {}).get(a.get("buyer") or a["to"], {})
+            if a["kind"] == "terms":
+                buyer["terms_sent_id"] = mid
+            if a["kind"] == "request_booking":
+                buyer["booking_requested_id"] = mid
+
+
+def dispatch(now, accounts, state, used, caps):
+    if not deal_ledger.path().exists():
+        return None
+    na = _na()
+    deals = deal_ledger.doc()["deals"]
+    for _, _, key, aid in candidates(deals):
+        d = deals[key]
+        a = d["actions"][aid]
+        dest = a["to"].lower()
+        thread = a.get("thread") or {}
+        cold = a["kind"] == "pitch"
+        if not outreach_policy.open_now(d, now) or not cold and not thread.get("message_id"):
+            continue
+        if not cold and thread.get("sender",dest).lower() != dest:
+            continue
+        if "@" not in dest:
+            from engine import sms_transport
+            sms_transport.enqueue_action(d, a, now)
+            continue
+        choices = sorted((acct for acct in accounts if not thread.get("mailbox") or acct.id == thread["mailbox"]),
+                         key=lambda acct: used.get(acct.id, 0)/max(1,caps.get(acct.id,1)))
+        if not choices:
+            continue
+        account = next((x for x in choices if not cold or mailbox_pool.ready(x, state, now)
+                        and mailbox_pool.domain_room(x.user, dest, state.get("sends", []), now)), None)
+        if not account:
+            continue
+        b = d.get("buyers", {}).get(dest)
+        seller = dest == d.get("agent_email")
+        if not seller and (not b or b.get("withdrawn")):
+            continue
+        if cold and (not b or na.recipient_verdict({"to":dest}) != na.VERDICT_SAFE):
+            continue
+        if seller and not outreach_policy.seller_allowed(d["state"], now):
+            continue
+        body = outreach_policy.clean(a["body"])
+        if seller:
+            body = outreach_policy.seller_copy(body, d["state"])
+        if cold:
+            op = na.hc.operator()
+            body += "\n\n" + str(op.get("name") or "Maharsh Khatri") + ", " + str(op.get("postal") or "") + "\n" + na.hc.OPT_OUT_LINE
+        subject = a["subject"] if cold else thread.get("subject", "")
+        if not cold and not subject.lower().startswith("re:"):
+            subject = "Re: " + subject
+        if not seller:
+            try:
+                outreach_policy.anti_circumvention_guard(body + "\n" + subject, d, b)
+            except ValueError:
+                continue
+        if outreach_policy.copy_error(body + "\n" + subject) or na.suppression_reason(dest, now):
+            continue
+        if thread.get("message_id") and any(r.get("in_reply_to") == thread["message_id"] and
+              r.get("kind") == "reply" and r.get("status") == "sent" for r in state.get("sends", [])):
+            continue
+        if a["kind"]=="request_booking":
+            from datetime import datetime,timedelta
+            pending = d.get("buyers",{}).get(a.get("buyer"),{}).get("pending_slot")
+            if not pending or datetime.fromisoformat(pending) < now + timedelta(hours=float(d.get("notice_hours") or 0)):
+                with desk_state.edit(deal_ledger.path(),{"deals":{}}) as doc:
+                    current = doc["deals"][key]
+                    current["actions"][aid]["status"]="expired"
+                    b=current["buyers"][a["buyer"]]
+                    deal_ledger.enqueue(current,"reschedule",a["buyer"],"Could you send a later walkthrough time that allows the listing side enough notice?",aid,thread=b["thread"])
+                continue
+        cc = thread.get("cc", []) if seller else []
+        if any(na.suppression_reason(x, now) for x in cc):
+            continue
+        msg, mid = na.build_message(dest, subject, body, cold=cold, in_reply_to=thread.get("message_id"),
+                          references=" ".join(filter(None,[*thread.get("references",[]),thread.get("message_id")])) or None, account=account)
+        if cc:
+            msg["Cc"] = ", ".join(cc)
+        with desk_state.edit(deal_ledger.path(), {"deals":{}}) as doc:
+            current = doc["deals"][key]
+            row = current["actions"][aid]
+            if row["status"] != "pending" or current.get("stage") in ("DEAD","ASSIGNED_CLOSED") or current.get("buyers",{}).get(dest,{}).get("withdrawn"):
+                continue
+            row.update(status="reserved", message_id=mid, mailbox=account.id)
+        rec = {"message_id":mid, "item":aid, "deal_id":key,"account":account.id, "to":dest, "subject":subject,
+               "street":d["street"], "state":d["state"],"timestamp":na.utc_iso(now),"status":"sending",
+               "sender_domain":account.user.rpartition("@")[2],"kind":"dispo" if cold else "reply",
+               "in_reply_to":thread.get("message_id"),"track":"deal" if seller else "partner"}
+        try:
+            intent = na.outbox_add(message_id=mid, mailbox=account.id,recipient=dest,kind=rec["kind"],now=now,subject=subject,item=aid)
+        except na.DispatchBlocked:
+            finish(key,aid,"held",mid,account.id,now)
+            continue
+        state.setdefault("sends", []).append(rec)
+        na.save_state(state)
+        try:
+            with na.dispatch_guard(dest, now):
+                na.send_smtp(msg, **na._kw(account))
+        except Exception as exc:
+            uncertain = na.classify_send_failure(exc) == "ambiguous"
+            rec["status"] = "ambiguous" if uncertain else "failed"
+            na.outbox_update(intent["intent_id"], now, status="AMBIGUOUS_PENDING" if uncertain else "CONFIRMED_FAILED", last_error=type(exc).__name__)
+            na.save_state(state)
+            finish(key,aid,"unknown" if uncertain else "pending",mid,account.id,now)
+            return {"action":rec["status"],"account":account.id}
+        rec["status"] = "sent"
+        na._pace(state, account.id, now, None)
+        na.save_state(state)
+        na.outbox_update(intent["intent_id"],now,status="CONFIRMED_SENT",resolved_at_utc=na.utc_iso(now))
+        finish(key, aid, "sent", mid, account.id, now)
+        bandit_optimizer.log("sent", d, mid, mid, now)
+        return {"action":"sent","kind":a["kind"],"account":account.id,"message_id":mid}
+    return None

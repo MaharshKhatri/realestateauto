@@ -1,0 +1,59 @@
+"""Comparable closed sales and ZIP-level rental exits for a seller's documented floor."""
+from datetime import date
+from statistics import median
+
+from engine import dispo_research, public_data_enricher as public
+
+
+def amount(value):
+    try:
+        return float(str(value or 0).replace(",", "").replace("$", ""))
+    except (ValueError, TypeError):
+        return 0.
+
+
+def underwrite(deal, rows, hud, now):
+    sqft = amount(deal.get("sqft"))
+    comps = {}
+    for row in rows:
+        try:
+            age = (now.date() - date.fromisoformat(row["sale_date"])).days
+        except (KeyError, ValueError):
+            continue
+        size, price = amount(row.get("sqft")), amount(row.get("sold_price"))
+        address = str(row.get("address", "")).lower().strip()
+        if (address and address != deal["street"].lower() and row.get("source_url", "").startswith(("http://", "https://"))
+                and str(row.get("zip")) == str(deal.get("zip")) and 0 <= age <= 185 and price > 5000
+                and (not sqft or size and .7 <= size/sqft <= 1.3)):
+            comps[address] = row
+    arv = median(amount(r["sold_price"]) for r in comps.values()) if len(comps) >= 3 else None
+    units = deal.get("unit_beds") or ([deal["beds"]] if deal.get("beds") else [])
+    rents = (hud or {}).get("rents") or {}
+    rent = sum(amount(rents.get(str(min(4, int(b))))) for b in units) if (hud or {}).get("level") == "zip" and all(str(min(4, int(b))) in rents for b in units) else 0.
+    rehab = deal.get("rehab")
+    fee = amount(deal.get("assignment_target") or 8000)
+    flip = max(0., .70 * arv - amount(rehab)) if arv and rehab is not None else None
+    # Underwriting assumptions are saved with each result. Gross rent is not NOI.
+    rate = .08 / 12
+    constant = 12 * rate / (1 - (1 + rate) ** -360)
+    annual = rent * 12
+    noi = annual * .60
+    dscr = noi / (1.25 * constant * .75) if rent else None
+    gross = annual / .12 if rent else None
+    rental = max(0., min(dscr, gross) - amount(rehab)) if rent and rehab is not None else None
+    bids = [v for v in (flip, rental) if v]
+    floor = amount(deal.get("facts", {}).get("price_floor"))
+    return {"as_of": now.isoformat(), "comps": list(comps.values()), "arv": arv, "ask": deal.get("ask"),
+            "dom": deal.get("dom"), "hud": hud, "monthly_rent": rent or None, "gross_yield_at_floor": annual/floor if rent and floor else None,
+            "gross_yield_max": gross, "dscr_max": dscr, "flip_max": flip, "rental_max": rental, "rehab": rehab,
+            "cost_assumptions": {"expenses_share": .4, "minimum_dscr": 1.25, "minimum_gross_yield": .12,
+                                 "ltv": .75, "rate": .08, "amortization_years": 30, "assignment_target": fee},
+            "seller_max": max(0, max(bids) - fee) if bids else None,
+            "net_spread": max(bids) - floor if bids and floor else None}
+
+
+def refresh(deal, now):
+    fips = deal.get("county_fips") or public.county_for(deal) or public.market_county_for(deal)
+    hud = public.hud_fmr(fips, str(deal.get("zip") or "")) if fips else None
+    rows, _, _ = dispo_research.search("comps", {k:deal.get(k) for k in ("street","city","state","zip","sqft","unit_beds")}, now)
+    return underwrite(deal, rows, hud, now)

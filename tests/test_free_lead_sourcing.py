@@ -3475,7 +3475,10 @@ def test_the_orchestrators_entry_points_keep_their_names_parameters_and_shapes(e
     got: dict = {}
     monkeypatch.setattr(fls, "refill", lambda now, **kw: got.update(kw) or {"appended": 3, "eligible_after": 9})
     monkeypatch.setattr(fls, "rerank", lambda now: {"reranked": 2})
-    assert co.refill_once(NIGHT, 300, 100, 35 * 60) == {"appended": 3, "eligible_after": 9, "reranked": 2}
+    from engine import anthropic_dispo_brain, research_inbox
+    monkeypatch.setattr(anthropic_dispo_brain,"refill_market",lambda now:{"staged":3})
+    monkeypatch.setattr(research_inbox,"process_inbox",lambda now,**kwargs:{"imported":2})
+    assert co.refill_once(NIGHT, 300, 100, 35 * 60) == {"appended":3,"eligible_after":9,"reranked":2,"deep_research":{"staged":3},"inbox":{"imported":2}}
     assert {k: got[k] for k in ("target_depth", "max_new", "live", "budget_seconds")} == {"target_depth": 300, "max_new": 100, "live": True,
                                                                                          "budget_seconds": 35 * 60} and got["ctx"].live is True
     monkeypatch.setattr(fls, "eligible_depth", lambda ctx, now, target: 7)

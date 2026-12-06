@@ -143,8 +143,11 @@ def test_texts_queue_until_the_carriers_provision_the_campaign(tmp_path, monkeyp
     assert not gate["provisioned"] and not campaign_open(tmp_path) and "POST" not in calls      # never linked while pending
     gate = tc.check(api("MNO_PROVISIONED", []))
     tc.write_gate(gate)
-    assert gate["provisioned"] and campaign_open(tmp_path) and calls.count("POST") == 1
-    assert tc.check(lambda *a, **k: (0, {}))["provisioned"]                     # an unreachable API changes nothing
+    assert gate["approved"] and not gate["provisioned"] and "POST" not in calls
+    gate = tc.check(api("MNO_PROVISIONED",[{"campaignId":"c-1","phoneNumber":"+15550001234","assignmentStatus":"ASSIGNED"}]))
+    tc.write_gate(gate)
+    assert gate["provisioned"] and campaign_open(tmp_path)
+    assert not tc.check(lambda *a, **k: (0, {}))["provisioned"]                     # an unreachable API changes nothing
 
 
 def test_the_text_follow_up_list_is_agents_a_day_old_who_have_not_answered(monkeypatch):
