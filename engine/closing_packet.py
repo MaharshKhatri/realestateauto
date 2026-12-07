@@ -9,19 +9,37 @@ from engine import desk_alerts, desk_state, outreach_policy
 from scripts import contract_packet_builder as packets
 
 
+PREFERRED_TITLE = ("CLOSED Title", "orders@closedtitle.com")
+EXCLUDED_TITLE = "myclosing@blueprinttitle.com"
+
+
+def title_route(deal):
+    name = str(deal.get("title_company") or "").strip()
+    email = str(deal.get("title_email") or "").strip()
+    if (not name and not email) or "blueprint title" in name.casefold() or email.casefold() == EXCLUDED_TITLE:
+        return PREFERRED_TITLE
+    if (not name or name.casefold() == PREFERRED_TITLE[0].casefold()) and (not email or email.casefold() == PREFERRED_TITLE[1]):
+        return PREFERRED_TITLE
+    return name, email
+
+
 def eligible(deal, buyer):
     price = deal.get("facts", {}).get("price_floor")
     return bool(deal.get("stage") not in ("DEAD", "ASSIGNED_CLOSED") and outreach_policy.seller_allowed(deal.get("state"))
                 and price and buyer.get("committed_price", 0) > price + float(deal.get("closing_costs") or 0)
                 and buyer.get("qualified") and buyer.get("confirmation_message_id") and buyer.get("funding_evidence_id")
                 and not buyer.get("withdrawn") and not deal.get("facts", {}).get("title_issues")
-                and deal.get("seller_name") and deal.get("title_company") and deal.get("title_email")
+                and deal.get("seller_name") and all(title_route(deal))
                 and buyer.get("legal_name") and 0 <= float(deal.get("operator_emd", 0)) <= 1000)
 
 
 def generate(deal, buyer, now):
     if not eligible(deal, buyer):
         return None
+    title, email = title_route(deal)
+    if deal.get("state") == "LA" and str(deal.get("title_email") or "").lower() != email.lower():
+        return None  # The escrow evidence belongs to the named institution.
+    deal = {**deal, "title_company":title, "title_email":email}
     key = deal["id"]
     if not re.fullmatch(r"[a-zA-Z0-9_-]+", key):
         raise ValueError("invalid deal identifier")
@@ -29,7 +47,16 @@ def generate(deal, buyer, now):
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     destination = root / key
     with desk_state.lock(root / ("." + key + ".lock")):
-        if not destination.exists():
+        if destination.exists():
+            # Earlier unsigned opening drafts may still point to the excluded closing desk.
+            draft = destination / "escrow_email.txt"
+            if draft.exists():
+                original = draft.read_text()
+                if EXCLUDED_TITLE in original.lower() or "blueprint title" in original.lower():
+                    corrected = re.sub(re.escape(EXCLUDED_TITLE), email, original, flags=re.I)
+                    corrected = re.sub(r"Blueprint Title", title, corrected, flags=re.I)
+                    desk_state.atomic(draft, corrected)
+        else:
             price = int(deal["facts"]["price_floor"])
             inp = packets.PacketInputs(deal_id=key, state=deal["state"], street=deal["street"],
                         city=deal.get("city",""), zip_=deal.get("zip",""), price=price,
@@ -68,6 +95,9 @@ def generate(deal, buyer, now):
                             "\n\nAssignor __________________  Date ______\nAssignee __________________  Date ______\n"),
                         "escrow_email.txt": f"To: {deal['title_email']}\nSubject: Open escrow for {deal['street']}\n\nHello {deal['title_company']},\nAfter execution, please open escrow for the attached agreement. Please confirm title, the inspection deadline, and instructions through your verified closing channel.\n",
                         "evidence.json": json.dumps({"written_confirmation":buyer["confirmation_message_id"],"funding":buyer["funding_evidence_id"],"generated":now.isoformat()})}
+                if email.lower() == PREFERRED_TITLE[1]:
+                    docs["escrow_email.txt"] += ("Please confirm assignment handling, buyer-funded earnest money, and whether "
+                                                  "a zero-fee pass-through double close is available for this transaction.\n")
                 if "commission_wholesale_disclosure" in controls:
                     docs[commission_form.name] = commission_form.read_bytes()
                 if la:

@@ -71,6 +71,18 @@ def test_fallback_to_campaignkit(monkeypatch, tmp_path):
     assert ev.verify("a@b.com", db)["provider"] == "campaignkit"
 
 
+def test_exhausted_provider_falls_through_even_if_balance_cache_is_read_only(monkeypatch, tmp_path):
+    from engine import free_lead_sourcing as fls
+    db = setup(monkeypatch, tmp_path)
+    def readonly(*args):
+        raise sqlite3.OperationalError("read only")
+    monkeypatch.setattr(fls, "_store", readonly)
+    monkeypatch.setenv("EMAIL_VERIFY_ORDER", "myemailverifier,campaignkit,emailable")
+    monkeypatch.setattr(requests, "get", lambda *a, **kw: Resp({}, 402))
+    monkeypatch.setattr(requests, "post", lambda *a, **kw: Resp({"results":[{"classifier":"valid","score":10}]}))
+    assert ev.verify("buyer@example.test", db)["provider"] == "campaignkit"
+
+
 def test_fail_closed_and_not_cached(monkeypatch, tmp_path):
     db = setup(monkeypatch, tmp_path)
     boom = lambda *a, **k: (_ for _ in ()).throw(requests.ConnectionError())  # noqa: E731
@@ -171,6 +183,8 @@ def test_millionverifier_without_credits_fails_closed_and_is_not_cached(monkeypa
     assert ev.verify("quinn.sample@example.com", db) == {"email": "quinn.sample@example.com", "verdict": ev.FAIL_CLOSED, "provider": None,
                                                          "cached": False}
     monkeypatch.setattr(requests, "get", lambda *a, **k: Resp({"result": "catch_all"}))
+    assert ev.verify("quinn.sample@example.com", db)["verdict"] == ev.FAIL_CLOSED
+    ev.note_balance("millionverifier", "x", 20)                # a top-up on the configured test credential
     assert ev.verify("quinn.sample@example.com", db)["verdict"] == ev.CATCH_ALL
 
 

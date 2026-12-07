@@ -246,10 +246,10 @@ send_gate:
       sources:
         - "Operator statutory matrix, 2026-11-27 directive"
     DE:
-      status: inquiry_only
-      reviewed: 2026-12-06
+      status: blocked
+      reviewed: 2026-12-07
       attorney: pending
-      basis: "Price-free seller inquiries until the licensing boundary in state_compliance.yaml. The commission disclosure already applies to wholesale agreements."
+      basis: "Unlicensed acquisitions are disabled. Mandatory state forms and the non-waivable 21-day cancellation apply from 2026-08-30. The licensing boundary is 2027-02-26."
       sources: ["https://dpr.delaware.gov/boards/realestate/"]
     RI:
       status: inquiry_only

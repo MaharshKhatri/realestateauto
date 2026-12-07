@@ -104,6 +104,11 @@ def format_address(display_name: str | None, email: str) -> str:
     return formataddr((name, email)) if name else email
 
 
+def sender_address(email: str) -> str:
+    """The operator's public identity, independent of the SMTP login or settings label."""
+    return format_address("Maharsh Khatri", email)
+
+
 def redact(text: str, *extra: str | None) -> str:
     """Remove every app password we know (SMTP_APP_PASSWORD, each pool mailbox's password variable, `extra`) from a
     message before it is logged, stored or shown. Raw and cleaned forms are both removed."""

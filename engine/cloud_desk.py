@@ -210,7 +210,8 @@ def _send_self(user: str, password: str, subject: str, body: str, attachment: by
                filename: str = "part.bin", smtp_factory: Any = None) -> None:
     from core.mail import clean_app_password
     msg = EmailMessage()
-    msg["From"], msg["To"], msg["Subject"] = user, user, subject
+    from core.mail import sender_address
+    msg["From"], msg["To"], msg["Subject"] = sender_address(user), user, subject
     msg.set_content(body)
     if attachment is not None:
         msg.add_attachment(attachment, maintype="application", subtype="octet-stream", filename=filename)
@@ -224,7 +225,8 @@ def _send_self_files(user: str, password: str, subject: str, body: str, files: l
     """A note to the operator's own inbox with PDFs attached (the weekly deal digests)."""
     from core.mail import clean_app_password
     msg = EmailMessage()
-    msg["From"], msg["To"], msg["Subject"] = user, user, subject
+    from core.mail import sender_address
+    msg["From"], msg["To"], msg["Subject"] = sender_address(user), user, subject
     msg.set_content(body)
     for f in files:
         if Path(f).suffix.lower() == ".html":

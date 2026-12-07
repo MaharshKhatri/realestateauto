@@ -8,7 +8,7 @@ actor=$(id -un)
 base=$(dirname "$repo")
 [[ -f data/CLOUD_ACTIVE && ! -e data/MAC_ACTIVE && -f .env ]]
 [[ "$repo" == "$base/realestateauto" && -x .venv/bin/python ]]
-sudo -v
+sudo -n true || sudo -v
 staging=$(mktemp -d)
 restore=()
 clean_up() {

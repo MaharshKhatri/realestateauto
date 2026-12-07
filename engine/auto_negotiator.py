@@ -1174,8 +1174,19 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
                 if rec is None:
                     out["unmatched"] += 1
                     continue
-                if folder == "spam" and hasattr(io,"pending_cursors") and any(inb.sender in row[1] or row[3] in [inb.in_reply_to,*inb.references] for row in originals):
-                    io.rescue(inb)
+                from engine import desk_inbound
+                core = core_text(inb.text)
+                triaged = {}
+                if ctl.get("enabled") and ctl.get("llm_mode") != "off" and (folder == "spam" or inb.date >= baseline) and not na.is_opt_out(core):
+                    triaged = desk_inbound.triage(core, inb.subject, now)
+                if folder == "spam" and hasattr(io,"pending_cursors"):
+                    references = {inb.in_reply_to, *inb.references} - {None,""}
+                    authenticated_thread = any(row[3] in references and inb.sender in row[1] for row in originals)
+                    contacted = any(inb.sender in row[1] for row in originals)
+                    if authenticated_thread or contacted and triaged.get("intent") in ("deal_reply", "opt_out"):
+                        io.rescue(inb)
+                    elif triaged.get("intent") == "unrelated":
+                        continue
                 out["matched"] += 1
                 try:                                             # someone who asks us to text them is SMS-permitted (never a number that said STOP)
                     from engine import routine_replies as rr     # noqa: PLC0415
@@ -1204,14 +1215,17 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
                 if deal_ledger.HOSTILE.search(verdict.core):
                     na.suppress_global(st_main, addresses=[inb.sender], reason="hostile or opt-out", now=now)
                     continue
-                if na.is_opt_out(verdict.core):                  # an explicit stop (stop / no more / unsubscribe / remove me): suppressed for EVERY mailbox and SAVED before any queue row, alert or draft
+                quoted_stop = triaged.get("quote") or ""
+                explicit_stop = triaged.get("intent") == "opt_out" and bool(
+                    na.is_opt_out(quoted_stop) or re.search(r"\b(?:take|keep) me off (?:your|this) (?:mailing |contact )?list\b", quoted_stop, re.I))
+                if na.is_opt_out(verdict.core) or explicit_stop:                  # an explicit stop (stop / no more / unsubscribe / remove me): suppressed for EVERY mailbox and SAVED before any queue row, alert or draft
                     na.suppress_global(st_main, addresses=[inb.sender], domains=na.opt_out_domains(inb.sender), reason="opt_out:engine", now=now)
                 if ctl["mode"] == "full_autonomous" and not rec.get("ambiguous"):
                     from engine import ai_negotiator as ai       # noqa: PLC0415 - imported late: ai_negotiator imports this module
                     if hasattr(io, "pending_cursors"):
                         from engine import desk_inbound
                         history = io.thread_messages(acct_id,inb,keep_data=True)
-                        if desk_inbound.observe(inb,rec,history,now):
+                        if desk_inbound.observe(inb,rec,history,now,triaged=triaged):
                             out["desk_actions"] = out.get("desk_actions",0) + 1
                             continue
                     if ai.available():

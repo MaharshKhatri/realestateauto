@@ -52,7 +52,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from core.config import settings
-from core.mail import GmailSendError, clean_app_password, explain, ssl_context
+from core.mail import GmailSendError, clean_app_password, explain, sender_address, ssl_context
 from core.text import format_phone
 from agents.base import AgentContext, BaseAgent
 from db.database import session_scope
@@ -2852,7 +2852,7 @@ def test_connection(*, send_to_self: bool = False, smtp_factory: Any = None) -> 
             detail = "signed in to smtp.gmail.com"
             if send_to_self:
                 note = EmailMessage()
-                note["From"], note["To"], note["Subject"] = user, user, "Wholesale Cockpit: Gmail test"
+                note["From"], note["To"], note["Subject"] = sender_address(user), user, "Wholesale Cockpit: Gmail test"
                 note["Message-ID"] = ao.new_message_id()
                 note.set_content("This is the dashboard checking that it can send from your Gmail. Nothing to do.")
                 smtp.send_message(note)

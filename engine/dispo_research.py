@@ -22,8 +22,10 @@ def model_for(role):
     if not key:
         raise ac.NoKey("Anthropic credentials unavailable", kind="no_key")
     known = {"research": (ac.SONNET,), "reasoning": (ac.OPUS, ac.SONNET),
-             "fast": (ac.HAIKU, ac.SONNET)}[role]
+             "vision": (ac.SONNET,), "fast": (ac.HAIKU,)}[role]
     configured = os.getenv(f"ANTHROPIC_{role.upper()}_MODEL") or (os.getenv("ANTHROPIC_MODEL") if role == "research" else None)
+    if configured and role in ("fast","vision","research") and not any(configured.startswith(base) for base in known):
+        configured = None
     headers = {"x-api-key": key, "anthropic-version": ac.API_VERSION}
     available = set()
     params = {"limit": 100}

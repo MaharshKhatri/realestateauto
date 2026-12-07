@@ -19,12 +19,12 @@ from engine import mailbox_pool as fleet, outreach_policy as policy, sourcing_wa
 NOW = datetime(2026, 12, 7, 16, tzinfo=timezone.utc)
 
 
-@pytest.mark.parametrize("state", ["PA", "MO", "SC", "IL", "OK", "IA", "KY", "NE", "VA", "", "XX"])
+@pytest.mark.parametrize("state", ["PA", "MO", "SC", "IL", "OK", "IA", "KY", "NE", "VA", "OR", "CT", "DE", "", "XX"])
 def test_cold_seller_allowlist_fails_closed(state):
     assert not policy.seller_allowed(state, NOW)
 
 
-@pytest.mark.parametrize("state,effective", [("RI", date(2027, 1, 1)), ("DE", date(2027, 2, 26))])
+@pytest.mark.parametrize("state,effective", [("RI", date(2027, 1, 1))])
 def test_effective_state_gates(state, effective):
     assert policy.seller_allowed(state, effective - timedelta(days=1))
     assert not policy.seller_allowed(state, effective)

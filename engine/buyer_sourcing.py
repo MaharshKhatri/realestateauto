@@ -1244,9 +1244,74 @@ def market_keys(markets: Iterable[str] | str | None) -> list[str]:
     return list(dict.fromkeys(k for k in keys if k))
 
 
+def active_search_markets(*, deals_only=False):
+    """Resolve active acquisition and disposition metros from their recorded city, state and ZIPs."""
+    from engine import deal_ledger, priority_directives
+    targets = {}
+    directives = [] if deals_only else priority_directives.read_file()[0]
+    rows = [r for r in directives if r.get("active", True) and not priority_directives._closed(r)]
+    rows += [d for d in deal_ledger.doc()["deals"].values() if d.get("stage") not in ("DEAD", "ASSIGNED_CLOSED")]
+    for row in rows:
+        city, state = priority_directives.market_parts(row.get("market"))
+        city = str(row.get("city") or city).strip()
+        state = str(row.get("state") or state).strip().upper()
+        if not city or not re.fullmatch(r"[A-Z]{2}", state):
+            continue
+        slug = market_keys([city])[0]
+        key = (slug, state)
+        target = targets.setdefault(key, {"city":city, "state":state, "zips":[]})
+        target["zips"] = sorted(set(target["zips"]) | set(priority_directives.entry_zips(row)))
+    return targets
+
+
+def search_targets():
+    from engine import free_lead_sourcing
+    targets = {("san_antonio","TX"): {"city":"San Antonio", "state":"TX", "zips":["78210"]}}
+    for key, spec in free_lead_sourcing.policy()["markets"].items():
+        city = spec.get("city") or str(spec.get("label") or key).split(",")[0].replace("_"," ").strip()
+        targets[(key, spec["state"])] = {"city":city, "state":spec["state"], "zips":spec.get("zips") or []}
+    targets.update(active_search_markets())
+    return targets
+
+
+def search_market_keys(markets, targets):
+    # argparse accepts --markets san antonio detroit as well as quoted city names.
+    if markets is None:
+        keys = market_keys(None)
+        counts = Counter(slug for slug, _ in targets)
+        for slug, state in targets:
+            key = f"{slug}_{state.lower()}" if counts[slug] > 1 else slug
+            if key not in keys:
+                keys.append(key)
+        return keys
+    parts = list(markets) if not isinstance(markets, str) else [markets]
+    aliases = {key for key,_ in targets} | {f"{key}_{st.lower()}" for key,st in targets} | set(MARKETS)
+    keys = []
+    while parts:
+        for size in range(min(6, len(parts)), 0, -1):
+            candidate = market_keys([" ".join(parts[:size])])
+            if candidate and (candidate[0] in aliases or size == 1):
+                keys.append(candidate[0])
+                break
+        del parts[:size]
+    return list(dict.fromkeys(keys))
+
+
+def web_candidates(target, wanted, now, limit):
+    from engine import dispo_research
+    requested = sorted(wanted) if wanted is not None else target["zips"]
+    context = {**target, "zips": requested}
+    rows, _, _ = dispo_research.search("buyers", context, now, limit=min(8, limit))
+    return [{"entity":r["company"] or r["name"], "market":target["city"], "state":target["state"],
+             "zips":[r["zip"]] if r["zip"] else [], "source":"public_business_search",
+             "role":r["role"], "evidence":r["source_url"]}
+            for r in rows if r["state"].upper() == target["state"] and r["city"].casefold() == target["city"].casefold()
+            and r["source_url"] and (wanted is None or r["zip"] in wanted)]
+
+
 def discover_repeat_buyers(markets: list[str] | None = None, *, since_days: int = 365, min_purchases: int = 2, limit: int = 200,
                            dry: bool = False, now: datetime | None = None, refresh: bool = False,
-                           zips: Iterable[str] | str | None = None) -> list[dict[str, Any]]:
+                           zips: Iterable[str] | str | None = None, web_fallback: bool = False) -> list[dict[str, Any]]:
     """Repeat company buyers per market (see the module docstring). Never raises for a source problem: last_report() names each skip.
     `zips` is the ZIP FILTER (module docstring): None = none; a market whose source records no property ZIP is then skipped unasked."""
     stamp = _aware(now)
@@ -1259,13 +1324,27 @@ def discover_repeat_buyers(markets: list[str] | None = None, *, since_days: int 
     if wanted is not None:
         report["zips"] = sorted(wanted)
     per_market: list[tuple[int, list[dict[str, Any]]]] = []
-    for key in market_keys(markets):
+    targets = search_targets() if web_fallback else {}
+    for key in (search_market_keys(markets, targets) if web_fallback else market_keys(markets)):
         market = MARKETS.get(key)
         entry: dict[str, Any] = {"market": key, "source": market.source if market else None, "status": "skipped", "reason": None,
                                  "via": None, "entities": 0, "repeat": 0, "excluded": {}, "returned": 0}
         report["sources"].append(entry)
+        matches = [t for (slug, st), t in targets.items() if key in (slug, f"{slug}_{st.lower()}")]
+        if web_fallback and len(matches) == 1 and (not market or not market.source or wanted and market.source in ZIPLESS_SOURCES):
+            target = matches[0]
+            entry.update(source="public_business_search", market=key, reason="dry_run" if dry else None)
+            if not dry and limit > 0:
+                try:
+                    rows = web_candidates(target, wanted, stamp, limit)
+                except Exception as exc:
+                    entry.update(status="error", reason=getattr(exc,"kind",type(exc).__name__))
+                else:
+                    entry.update(status="ok", via="city_state_search", entities=len(rows))
+                    per_market.append((market.tier if market else 2, rows))
+            continue
         if market is None:
-            entry["reason"] = "unknown_market"
+            entry["reason"] = "ambiguous_market" if len(matches)>1 else "unknown_market"
             continue
         if market.source is None:
             entry["reason"] = "no_allowed_source"
@@ -1291,7 +1370,7 @@ def discover_repeat_buyers(markets: list[str] | None = None, *, since_days: int 
     out = interleave(per_market, max(0, int(limit)))
     returned = Counter(r["market"] for r in out)
     for entry in report["sources"]:
-        entry["returned"] = returned.get(entry["market"], 0)
+        entry["returned"] = sum(market_keys([r["market"]])[0] == entry["market"].removesuffix("_"+r["state"].lower()) for r in out) if entry["source"]=="public_business_search" else returned.get(entry["market"], 0)
     report["rows"] = len(out)
     LAST_REPORT.clear()
     LAST_REPORT.update(report)

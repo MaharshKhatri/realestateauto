@@ -1913,8 +1913,9 @@ def old_send(na, to="debbie@gmail.com", street="329 Earl Rd NW", sent=MON_16, ac
 
 def t2_world(na, monkeypatch, sends=None, inbound=None, items=None, enabled=True):
     """The queue file carries the original items (already written to, so never a fresh send); the state carries the old sends."""
-    for p in (na.STATE_PATH, na.safe_state.bak_path(na.STATE_PATH), na.safe_state.sha_path(na.STATE_PATH), na.OUTBOX_PATH):
-        p.unlink(missing_ok=True)                                        # every scenario starts from a clean state (a deleted state alone is restored from backup)
+    for path in (na.STATE_PATH, na.OUTBOX_PATH):
+        for p in (path, na.safe_state.bak_path(path), na.safe_state.sha_path(path)):
+            p.unlink(missing_ok=True)                                    # simulated worlds have independent send and outbox histories
     sends = sends if sends is not None else [old_send(na)]
     items = items if items is not None else [item(na, id="O1", street="329 Earl Rd NW", to="debbie@gmail.com", agent_name="Debbie Agent", subject="329 Earl Rd NW",
                                                   body=BODY.format(first="Debbie", street="329 Earl Rd NW"), city="Columbus", timezone="America/New_York")]
@@ -1931,6 +1932,66 @@ def t2_world(na, monkeypatch, sends=None, inbound=None, items=None, enabled=True
 
 def inbound_msg(frm, subject, when, kind="mail"):
     return {"from": frm, "subject": subject, "ts": when.astimezone(timezone.utc), "mid": f"<{frm}{subject}>", "kind": kind}
+
+
+@pytest.mark.parametrize(("street", "first", "name_source"), [
+    ("1424 Cruft St", "Robert", "agent_name"),
+    ("2064 W 44th St", "Drew", "body"),
+])
+def test_delayed_third_touch_sets_a_full_48_hour_clock_for_breakup(na, monkeypatch, street, first, name_source):
+    third_at = datetime(2026, 12, 7, 8, 54, tzinfo=ET)
+    opener = old_send(na, street=street, sent=third_at - timedelta(days=13, hours=23))
+    source = item(na, street=street, state="OH", to=opener["to"], tier="A", body=BODY.format(first=first, street=street),
+                  agent_name=f"{first} Agent" if name_source == "agent_name" else "")
+    t2_world(na, monkeypatch, sends=[opener], items=[source])
+    st = na.load_state()
+    accounts = na.load_accounts()
+    def pick(when):
+        return na.followups.next_item(st, [source], {}, accounts, when)
+
+    bump, box = pick(third_at)
+    assert bump["kind"] == "touch3" and bump["body"].startswith(f"Hi {first},\n")
+    assert na.send_item(bump, st, third_at, account=box)["action"] == "sent"
+    assert st["sends"][-1]["recipient_first_name"] == first
+    monday = third_at.replace(hour=10, minute=59)
+    assert pick(monday) is None
+    assert pick(third_at + timedelta(hours=48) - timedelta(seconds=1)) is None
+    breakup, box = pick(third_at + timedelta(hours=48))
+    assert breakup["kind"] == "touch4" and breakup["body"].startswith(f"Hi {first},\n")
+    assert breakup["in_reply_to"] == opener["message_id"]
+
+    # A sender with a plan from before the third touch still checks persisted history inside the outbox lock.
+    stale = dict(st, sends=[opener])
+    held = na.send_item(breakup, stale, monday, account=box)
+    assert "48 hours" in held["why"] and len(na.sent_mail) == 1 and not stale["skipped"]
+    assert na.send_item(breakup, st, third_at + timedelta(hours=48), account=box)["action"] == "sent"
+    assert len(na.sent_mail) == 2
+
+
+def test_followup_identity_and_legacy_markers_survive_aliases_and_clock_changes(na):
+    from zoneinfo import ZoneInfo
+    eastern = ZoneInfo("America/New_York")
+    sent = datetime(2026, 3, 7, 11, tzinfo=eastern)
+    now = datetime(2026, 3, 9, 11, tzinfo=eastern)  # DST: 47 elapsed hours
+    root = old_send(na, sent=sent - timedelta(days=10))
+    old = dict(root, kind="touch3", message_id="<intermediate>", touch2_of=root["message_id"], timestamp=na.utc_iso(sent))
+    def hold(item, state, when, stage):
+        return na.followups.FollowupHistory(state).hold_reason(item, when, stage)
+
+    retry = {"kind":"touch4", "in_reply_to":"intermediate"}
+    assert "48 hours" in hold(retry, {"sends":[root,old]}, now, 4)
+    assert hold(retry, {"sends":[root,old]}, now + timedelta(hours=1), 4) is None
+    alias = dict(root, street="329 Earl Road NW", message_id="<other>", to="alternate@example.test")
+    assert "48 hours" in hold(alias, {"sends":[old]}, now, 4)
+    assert hold(dict(alias, state="IN"), {"sends":[old]}, now, 4) is None
+    assert hold(dict(alias, street="1 Other St"), {"sends":[old]}, now, 4) is None
+    assert hold(alias, {"sends":[dict(old,status="failed")]}, now, 4) is None
+    assert "unconfirmed" in hold(alias, {"sends":[dict(old,status="ambiguous")]}, now + timedelta(days=3), 4)
+    assert "48 hours" in hold(root, {"sends":[], "touch2_sent":{na.property_key(root):na.utc_iso(sent)}}, now, 3)
+    # The fallback Touch-2 scheduler must never treat an older third touch as a new opener.
+    assert na.touch2_due({"sends":[old]}, now + timedelta(days=4)) == []
+    assert na.touch2_item(dict(root,recipient_first_name="Drew"), {"to":root["to"],"body":"Hi there,"}, stage=4)["body"].startswith("Hi Drew,")
+    assert na.touch2_item(root, {"to":"other@example.test","agent_name":"Wrong Person"}, stage=3)["body"].startswith("Hi there,")
 
 
 def test_touch_2_is_one_threaded_reply_from_the_same_mailbox_with_the_original_footer(na, monkeypatch):
@@ -3291,7 +3352,7 @@ def test_the_state_gate_cli_explains_a_state_and_audits_the_queues(na, tmp_path,
     out = capsys.readouterr().out
     assert "ALLOWED (with its required disclosure lines)" in out
     assert cli.main(["--check", "KS", "--zip", "64105"]) == 0 and "not a KS ZIP" in capsys.readouterr().out
-    assert cli.main(["--list"]) == 0 and "always refused: AR, CT, IA, IL, KY, MO, NE, NJ, OK, OR, PA, SC, VA, WA" in capsys.readouterr().out
+    assert cli.main(["--list"]) == 0 and "always refused: AR, CT, DE, IA, IL, KY, MO, NE, NJ, OK, OR, PA, SC, VA, WA" in capsys.readouterr().out
     na.atomic_write_json(na.QUEUE_PATH, {"items": [gate_world(na, "ID"), in_deal(na), item(na, id="O1", state="OH")], "skip": [], "use_alternates": []})
     (na.DROPS / "SEND_WAVE4_AUDITED.md").write_text("", encoding="utf-8")
     na.atomic_write_json(na.PARTNER_QUEUE_PATH, {"items": [partner_item(0, state="CA")], "skip": [], "hold": []})
@@ -3311,7 +3372,7 @@ def test_the_presend_audit_buckets_state_refusals_and_names_the_states_still_awa
     out = capsys.readouterr().out
     block = json.loads(out[:out.index("\nstate gate")])
     assert block["deals"]["state_blocked"] == 2 and block["partners"]["state_blocked"] == 1                  # IL + MO (no entry) in the deals, NC buyer marketing in the partners
-    assert "attorney clearance still pending: ID, NC, OH, TN" in out and "blocked AR, CT, IA, IL, KY, MO, NE, NJ, OK, OR, PA, SC, VA, WA" in out and "every other state refused" in out
+    assert "attorney clearance still pending: ID, NC, OH, TN" in out and "blocked AR, CT, DE, IA, IL, KY, MO, NE, NJ, OK, OR, PA, SC, VA, WA" in out and "every other state refused" in out
 
 
 # =====================================================================================================================================
@@ -4441,7 +4502,60 @@ def test_a_workspace_seat_never_writes_to_an_unverified_address(na, monkeypatch)
     monkeypatch.setattr(na, "refusal", lambda it, c, now: None)
     queue = [{"id": "1", "to": "maybe@x.test", "street_key": "a"}, {"id": "2", "to": "good@x.test", "street_key": "b"}]
     item, refused = na.pick_next(queue, ctx, datetime(2026, 12, 7, 12, 0, tzinfo=ET), {})
-    assert item["id"] == "2" and refused[0][1] == "hold"
+    assert item["id"] == "2" and refused[0][1:] == ("permanent", f"recipient verdict {email_verifier.CATCH_ALL}")
+
+
+@pytest.mark.parametrize("unsafe", ["CATCH_ALL_OR_SMS_ONLY", "UNVERIFIED_FAIL_CLOSED"])
+def test_final_verdict_persists_and_next_tick_skips_bad_lead_and_unready_mailboxes(na, monkeypatch, unsafe):
+    from engine import bandit_optimizer, mailbox_pool
+    accounts = make_pool(na, monkeypatch, 30)
+    bad = item(na, id="unsafe", street="2108 Hoops Dr", to="agent@unsafe.example.com")
+    good = item(na, id="good", street="125 Sample Rd", to="agent@safe.example.org")
+    monkeypatch.setattr(bandit_optimizer, "prioritize", lambda rows, now: rows)
+    monkeypatch.setattr(mailbox_pool, "ready", lambda acct, st, now: acct.id == "pool4")
+    checks = []
+    def verdict(row):
+        checks.append(row["id"])
+        # The backed-up queue passed the selection check but failed the mandatory dispatch check.
+        return unsafe if row["id"] == "unsafe" and checks.count("unsafe") > 1 else na.VERDICT_SAFE
+    monkeypatch.setattr(na, "recipient_verdict", verdict)
+    now = SAT.replace(hour=12)
+    first = na.tick_send(now, queue=[bad, good], partner_queue=[])
+    assert first["action"] == "refused" and first["account"] == "pool4"
+    assert na.load_state()["skipped"]["unsafe"] == f"recipient verdict {unsafe}" and not na.sent_mail
+    monkeypatch.setattr(mailbox_pool, "ready", lambda acct, st, now: acct.id == "pool30")
+    second = na.tick_send(now + timedelta(seconds=1), queue=[bad, good], partner_queue=[])
+    assert second["action"] == "sent" and na.sent_by == [("pool30", good["to"])]
+    assert checks.count("unsafe") == 2 and len(accounts) == 31
+
+
+def test_failed_final_mailbox_check_defers_only_that_mailbox(na, monkeypatch):
+    from engine import mailbox_pool
+    accounts = make_pool(na, monkeypatch, 10)
+    first, healthy = accounts[4], accounts[5]
+    good = item(na, id="safe", to="agent@safe.example.org")
+    monkeypatch.setattr(mailbox_pool, "ready", lambda acct, st, now: False)
+    st = na.load_state()
+    now = SAT.replace(hour=12)
+    assert na.send_item(good, st, now, account=first)["action"] == "wait"
+    assert not na.load_state()["skipped"] and not na.sent_mail
+    monkeypatch.setattr(mailbox_pool, "ready", lambda acct, st, now: acct in (first, healthy))
+    assert na.tick_send(now + timedelta(seconds=1), queue=[good], partner_queue=[])["account"] == healthy.id
+    assert na.sent_by == [(healthy.id, good["to"])]
+
+
+def test_unsafe_followup_does_not_win_again_via_either_cadence(na, monkeypatch):
+    now = datetime(2026, 12, 7, 12, tzinfo=ET)
+    rec = old_send(na, sent=now - timedelta(days=9))
+    source = item(na, tier="A", street=rec["street"], to=rec["to"], state="OH")
+    t2_world(na, monkeypatch, sends=[rec], items=[source])
+    monkeypatch.setattr(na, "recipient_verdict", lambda row: "CATCH_ALL_OR_SMS_ONLY")
+    st = na.load_state()
+    bump, account = na.followups.next_item(st, [source], {}, na.load_accounts(), now)
+    assert bump["kind"] == "touch3" and na.send_item(bump, st, now, account=account)["action"] == "refused"
+    saved = na.load_state()
+    assert na.followups.next_item(saved, [source], {}, na.load_accounts(), now) is None
+    assert na.touch2_due(saved, now) == []
 
 
 def test_millionverifier_answers_map_to_our_verdicts_and_errors_fall_through():

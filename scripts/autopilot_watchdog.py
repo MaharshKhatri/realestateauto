@@ -332,7 +332,8 @@ def send_self(subject: str, body: str) -> None:
     if not user or not password:
         raise RuntimeError("SMTP_USER / SMTP_APP_PASSWORD are not set in .env")
     msg = EmailMessage()
-    msg["From"], msg["To"], msg["Subject"] = user, user, subject
+    from core.mail import sender_address
+    msg["From"], msg["To"], msg["Subject"] = sender_address(user), user, subject
     msg.set_content(body)
     with smtplib.SMTP_SSL("smtp.gmail.com", 465, context=mail.ssl_context(), timeout=60) as smtp:
         smtp.login(user, password)

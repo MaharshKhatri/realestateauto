@@ -39,7 +39,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from core.config import settings
-from core.mail import GmailSendError, clean_app_password, explain, is_fatal, is_transient, ssl_context
+from core.mail import GmailSendError, sender_address, clean_app_password, explain, is_fatal, is_transient, ssl_context
 from core.text import format_phone
 from db.models import Contact, ContactType, DistressSignal, Interaction, Lead, Property, SignalType, Valuation
 from engine import human_copy as hc
@@ -1095,7 +1095,7 @@ def deliver(packet: AgentPacket, *, session: Session, now: datetime | None = Non
             raise RuntimeError("blocked: that thread belongs to a partner, not this listing agent")
     message_id = new_message_id()
     msg = EmailMessage()
-    msg["From"] = os.environ["SMTP_USER"]
+    msg["From"] = sender_address(os.environ["SMTP_USER"])
     msg["To"] = packet.agent_email
     cc = [c for c in dict.fromkeys(x.strip().lower() for x in (packet.cc or []) if x and "@" in x)
           if c != packet.agent_email.lower() and c not in bounced_emails(session)]

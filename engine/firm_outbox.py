@@ -1081,7 +1081,8 @@ def footer(op: dict[str, str], commercial: bool) -> str:
 
 def compose(row: FirmOutbox, op: dict[str, str], message_id: str, user: str) -> EmailMessage:
     msg = EmailMessage()
-    msg["From"], msg["To"], msg["Subject"], msg["Message-ID"] = user, row.to_email, row.subject, message_id
+    from core.mail import sender_address
+    msg["From"], msg["To"], msg["Subject"], msg["Message-ID"] = sender_address(user), row.to_email, row.subject, message_id
     if row.in_reply_to:
         msg["In-Reply-To"] = row.in_reply_to
         msg["References"] = row.in_reply_to

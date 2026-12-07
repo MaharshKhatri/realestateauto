@@ -178,3 +178,28 @@ def test_desk_needs_the_token_and_shows_no_full_phone_or_email(monkeypatch):
     assert client.get("/desk", headers={"Authorization": f"Bearer {token}"}).status_code == 200
     monkeypatch.setenv("DESK_TOKEN", "short")
     assert client.get("/desk?token=short").status_code == 401
+
+
+
+@pytest.mark.parametrize("research_down", [False, True])
+def test_refill_counts_verified_inbox_appends_when_free_sources_add_zero(monkeypatch, research_down):
+    from contextlib import nullcontext
+    from engine import anthropic_dispo_brain as brain, free_lead_sourcing as fls, research_inbox
+    monkeypatch.setattr(fls, "_refill_lock", lambda: nullcontext(True))
+    monkeypatch.setattr(fls, "_context", lambda live: object())
+    monkeypatch.setattr(fls, "refill", lambda *a, **k: {"appended":0, "eligible_after":22})
+    def research(now):
+        if research_down:
+            raise TimeoutError("search unavailable")
+        return {"staged":5}  # staged candidates are not appends
+    monkeypatch.setattr(brain, "refill_market", research)
+    monkeypatch.setattr(research_inbox, "process_inbox", lambda *a, **k: {"appended_deals":2, "appended_partners":1})
+    monkeypatch.setattr(fls, "eligible_depth", lambda *args: 24)
+    monkeypatch.setattr(fls, "rerank", lambda now: {"reranked":0})
+    now = datetime(2026,12,7,12,tzinfo=co.ET)
+    counts = co.refill_once(now,440,40,300)
+    status = {}
+    co._record_refill(status,counts,now)
+    assert (counts["appended_deals"], counts["appended_partners"], counts["appended"], counts["eligible_after"]) == (2,1,3,24)
+    assert status["last_refill"]["appended"] == 3 and "refill_wait_until" not in status
+    assert ("deep_research_error" in counts) == research_down

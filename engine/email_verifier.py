@@ -23,6 +23,8 @@ by position.
 from __future__ import annotations
 
 import os
+import re
+import hashlib
 import sqlite3
 import time
 from pathlib import Path
@@ -68,6 +70,28 @@ class ProviderError(Exception):
     pass
 
 
+class OutOfCredits(ProviderError):
+    """The provider explicitly reported an exhausted balance."""
+
+
+def _balance_key(provider, key):
+    return "verifier:balance:" + provider + ":" + hashlib.sha256(key.encode()).hexdigest()[:16]
+
+
+def note_balance(provider, key, balance):
+    from engine import free_lead_sourcing as fls
+    if key and isinstance(balance, (int, float)) and not isinstance(balance, bool):
+        try:
+            fls._store(_balance_key(provider, key), float(balance))
+        except (OSError, sqlite3.Error):
+            pass  # The current request still skips this provider and can use the next one.
+
+
+def zero_balance(provider, key):
+    from engine import free_lead_sourcing as fls
+    return fls._cached(_balance_key(provider, key), max_age_days=1/24) == 0
+
+
 class StillVerifying(ProviderError):
     """Emailable's HTTP 249: the check is taking longer than normal; the same request, sent again within 5 minutes, gets the answer.
     A ProviderError, so a plain verify() falls through to the next provider exactly as it always did."""
@@ -83,6 +107,8 @@ def _send(name: str, method: str, url: str, **kw: Any) -> requests.Response:
 
 
 def _get_json(resp: requests.Response) -> dict:
+    if resp.status_code == 402:
+        raise OutOfCredits("provider reports no credits")
     if resp.status_code != 200:
         raise ProviderError(f"http {resp.status_code}")
     try:
@@ -91,6 +117,9 @@ def _get_json(resp: requests.Response) -> dict:
         raise ProviderError("bad json") from e
     if not isinstance(data, dict):
         raise ProviderError("unexpected body")
+    message = " ".join(str(data.get(k) or "") for k in ("error", "message", "Status", "status") if isinstance(data.get(k), str))
+    if re.search(r"\b(?:insufficient|no|zero|out of) credits?\b|\bcredits? (?:exhausted|depleted)\b", message, re.I):
+        raise OutOfCredits("provider reports no credits")
     return data
 
 
@@ -445,13 +474,16 @@ def verify(email: str, cache_path: Path | None = None, *, patient: bool = False)
         if from_cache and name == MEV:
             continue                                            # its answer is the one held
         key = os.environ.get(env, "").strip()
-        if not key:
+        if not key or zero_balance(name, key):
             continue
         allowed = ALLOWANCE.get(name)
         if allowed is not None and not allowed():
             continue
         try:
             ans = _ask(fn, email, key, patient)
+        except OutOfCredits:
+            note_balance(name, key, 0)
+            continue
         except (requests.RequestException, ProviderError, ValueError, KeyError, TypeError):
             continue                                            # no answer, so no second opinion: an outage never marks a row
         if patient and _unsure(ans) and (held is not None or name == MEV):

@@ -165,7 +165,7 @@ def test_the_listing_opener_passes_the_copy_rules_the_linter_and_the_state_gate(
     low = body.lower()
     assert "$" not in body and "earnest" not in low and "deposit" not in low and "assign" not in low and "offer of" not in low
     numbered = [ln for ln in body.splitlines() if re.match(r"^\s*\(?\d+[.)]", ln)]
-    assert len(numbered) == 4 and all(ln.startswith("(") for ln in numbered)
+    assert len(numbered) == 3 and all(ln.startswith("(") for ln in numbered)
     above, below = hc.split_signature(body)
     assert below.startswith("Thanks,") and hc.word_count(above) < 110
     assert body.splitlines()[0 if state != "IN" else 3] == "Hi Test,"
@@ -182,11 +182,10 @@ def test_indiana_opens_with_the_exact_statutory_sentence_and_the_legal_name(env)
     assert lines[2] == "" and lines[3] == "Hi Test,"
 
 
-def test_ohio_carries_the_pre_contract_note_above_the_sign_off(env):
+def test_ohio_precontract_note_is_reserved_for_the_contract(env):
     fls = env.fls
     body = fls.touch1_listing_body({"agent_name": "Test Agent", "street": "123 Example St", "city": "Columbus", "state": "OH", "zip": "43205"})
-    assert fls.OHIO_NOTE in body and "R.C. 5301.95" in body
-    assert body.index(fls.OHIO_NOTE) < body.index("\nThanks,")
+    assert fls.OHIO_NOTE not in body and "R.C. 5301.95" not in body
     other = fls.touch1_listing_body({"agent_name": "Test Agent", "street": "123 Example St", "city": "Nashville", "state": "TN", "zip": "37201"})
     assert "R.C. 5301.95" not in other
 
@@ -3478,7 +3477,7 @@ def test_the_orchestrators_entry_points_keep_their_names_parameters_and_shapes(e
     from engine import anthropic_dispo_brain, research_inbox
     monkeypatch.setattr(anthropic_dispo_brain,"refill_market",lambda now:{"staged":3})
     monkeypatch.setattr(research_inbox,"process_inbox",lambda now,**kwargs:{"imported":2})
-    assert co.refill_once(NIGHT, 300, 100, 35 * 60) == {"appended":3,"eligible_after":9,"reranked":2,"deep_research":{"staged":3},"inbox":{"imported":2}}
+    assert co.refill_once(NIGHT, 300, 100, 35 * 60) == {"appended":3,"appended_deals":3,"appended_partners":0,"eligible_after":9,"reranked":2,"deep_research":{"staged":3},"inbox":{"imported":2}}
     assert {k: got[k] for k in ("target_depth", "max_new", "live", "budget_seconds")} == {"target_depth": 300, "max_new": 100, "live": True,
                                                                                          "budget_seconds": 35 * 60} and got["ctx"].live is True
     monkeypatch.setattr(fls, "eligible_depth", lambda ctx, now, target: 7)
@@ -3538,3 +3537,16 @@ def test_the_policys_floor_and_max_hold_the_orchestrators_number_too(env, monkey
     assert fls.refill_target(NIGHT) == {"target": night, "floor": max(150, co.NIGHT_FLOOR), "next_day_cap": 310,
                                         "multiple": float(co.NIGHT_MULTIPLE), "source": "orchestrator"}
     assert co.night_target(na.load_state(), NIGHT) == night                                     # the orchestrator's own rule is untouched
+
+
+
+def test_refill_depth_counts_only_verified_supply_and_honors_sender_skips(env, monkeypatch):
+    from engine import contact_enrichment
+    na, fls = env.na, env.fls
+    rows = [{"id":str(i),"to":str(i)+"@example.test"} for i in range(5)]
+    rows[2]["email_verdict"] = rows[3]["email_verdict"] = rows[4]["email_verdict"] = fls.SAFE
+    monkeypatch.setattr(na,"load_queue",lambda:rows)
+    monkeypatch.setattr(contact_enrichment,"cached_verdict",lambda to:{"1":fls.SAFE,"2":fls.CATCH_ALL}.get(to.split("@")[0]))
+    ctx=SimpleNamespace(st={"skipped":{"4":"recipient verdict CATCH_ALL_OR_SMS_ONLY"}})
+    monkeypatch.setattr(fls,"gated_refusal",lambda item,ctx,now:("permanent","recipient verdict") if na.recipient_skip(ctx.st,item["id"]) else None)
+    assert fls.eligible_depth(ctx,NOON,440)==2

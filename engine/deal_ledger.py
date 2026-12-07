@@ -6,7 +6,7 @@ import re
 from datetime import datetime, timedelta, timezone
 
 from engine import desk_state
-from engine.outreach_policy import anti_circumvention_guard, clean, zone_for
+from engine.outreach_policy import anti_circumvention_guard, buyer_release, clean, zone_for
 
 TERMS = ("Please confirm in writing that you won't contact the seller or listing agent directly "
          "and that you'll work through Khatri Acquisitions on an assignment or a 50/50 JV. "
@@ -179,14 +179,14 @@ def apply_message(deal, *, who, role, text, message_id, now, thread=None, author
             timely = proposed and proposed >= now + timedelta(hours=float(deal.get("notice_hours", 0)))
             if timely and deal.get("seller_thread") and deal.get("agent_email"):
                 if b.get("confirmation_message_id") == message_id:
-                    release = f"The property is {deal['street']}, {deal.get('market','')}. " + str(deal.get("cma_summary") or "") + " I will confirm your proposed time with the listing side."
+                    release = buyer_release(deal, booking=True)
                     anti_circumvention_guard(release,deal,b)
                     enqueue(deal,"address_and_window",who,release,message_id,thread=b["thread"])
                 b["pending_slot"] = proposed.isoformat()
                 a = enqueue(deal, "request_booking", deal["agent_email"], "Could you confirm a local partner walkthrough on " + proposed.strftime("%A %B %d at %I:%M %p %Z") + "?", message_id, thread=deal["seller_thread"])
                 a["buyer"] = who
             else:
-                body = f"The property is {deal['street']}, {deal.get('market', '')}. " + str(deal.get("cma_summary") or "") + " What day and exact local time would work for you to walk?"
+                body = buyer_release(deal, booking=False)
                 anti_circumvention_guard(body, deal, b)
                 enqueue(deal, "address_and_window", who, body, message_id, thread=b["thread"])
         if authorized_funding:
@@ -196,6 +196,17 @@ def apply_message(deal, *, who, role, text, message_id, now, thread=None, author
 
 def fits_buyer(deal, buyer):
     if buyer.get("signed_deals_only") and (deal.get("stage") != "UNDER_CONTRACT" or not deal.get("signed_assignable_agreement_id")):
+        return False
+    zip_code = str(deal.get("zip") or "")
+    if zip_code in buyer.get("excluded_zips", ()) or buyer.get("allowed_zips") and zip_code not in buyer["allowed_zips"]:
+        return False
+    description = " ".join(str(deal.get(k) or "") for k in ("neighborhood","property_type","teaser","description")).casefold()
+    if any(str(n).casefold() in description for n in buyer.get("excluded_neighborhoods", ())):
+        return False
+    units = deal.get("unit_beds") or []
+    if buyer.get("multifamily_only") and len(units) < 2 and not re.search(r"duplex|triplex|fourplex|multi[- ]?family", description):
+        return False
+    if buyer.get("min_unit_beds") and (not units or any(not str(n).isdigit() or int(n)<buyer["min_unit_beds"] for n in units)):
         return False
     ceiling = buyer.get("max_price")
     return not ceiling or float(deal.get("facts", {}).get("price_floor") or 0) <= float(ceiling)

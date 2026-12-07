@@ -17,7 +17,7 @@ def registry():
     return packs.load_registry(pd.registry_path())["buyers"]
 
 
-def merge_contacts(rows):
+def merge_contacts(rows, *, operator_seed=False):
     with packs.registry_file_lock():
         data = packs.load_registry(pd.registry_path())
         existing = data["buyers"]
@@ -29,6 +29,15 @@ def merge_contacts(rows):
             if prior is None:
                 existing.append(row)
             else:
+                if operator_seed:
+                    for field in ("zips", "excluded_zips", "excluded_neighborhoods"):
+                        if row.get(field):
+                            prior[field] = list(dict.fromkeys([*(prior.get(field) or []), *row[field]]))
+                    if row.get("box") and row["box"] not in str(prior.get("box") or ""):
+                        prior["box"] = " ".join(filter(None, (str(prior.get("box") or ""), row["box"])))
+                    for field in ("allowed_zips", "multifamily_only", "min_unit_beds"):
+                        if field in row:
+                            prior[field] = row[field]
                 for k,v in row.items():
                     if v and (not prior.get(k) or k in ("email_verdict","signed_assignable_only") or k=="max_price" and float(v)<float(prior[k])):
                         prior[k] = v
@@ -81,6 +90,9 @@ def pitch(deal, contacts, now):
         b = deal.setdefault("buyers",{}).setdefault(dest,{"contact":dest,"qualified":bool(safe),"name":c.get("name")})
         if c.get("signed_assignable_only"):
             b["signed_deals_only"]=True
+        for field in ("allowed_zips", "excluded_zips", "excluded_neighborhoods", "multifamily_only", "min_unit_beds"):
+            if c.get(field):
+                b[field] = c[field]
         if c.get("max_price"):
             b["max_price"] = c["max_price"]
         if b.get("withdrawn") or not ledger.fits_buyer(deal, b):

@@ -18,6 +18,7 @@ markdown, bullet lists and long bodies. tests/test_human_copy.py runs it over ev
 from __future__ import annotations
 
 import functools
+import os
 import re
 import zlib
 from dataclasses import dataclass, field
@@ -108,7 +109,7 @@ def operator() -> dict[str, str]:
     name = (op.get("name") or "").strip()
     return {"name": name, "first": name.split()[0] if name else "", "company": (op.get("company_name") or "").strip(),
             "phone": format_phone(digits) or "", "email": (op.get("email") or "").strip(),
-            "postal": (op.get("mailing_address") or "").strip()}
+            "postal": (os.getenv("MAIL_FOOTER_ADDRESS") or op.get("mailing_address") or "").strip()}
 
 
 def money(v: float | None) -> str:
@@ -227,6 +228,21 @@ def compose(subject: str, greeting: str, paragraphs: list[str], summary: list[st
     return Email(subject=plain(subject), greeting=plain(greeting), paragraphs=[plain(p) for p in paragraphs if p],
                  signoff=signoff, signature=signature_lines(op),
                  summary=[plain(s) for s in (summary or []) if s], summary_title=summary_title)
+
+
+def configured_footer(text: str) -> str:
+    """Update the postal line in a previously staged commercial signature."""
+    address = " ".join(os.getenv("MAIL_FOOTER_ADDRESS", "").split())
+    if not address:
+        return text
+    lines = text.splitlines()
+    signoff = next((i for i, ln in enumerate(lines) if ln.strip() in SIGNOFFS), None)
+    for i, line in enumerate(lines):
+        if line.strip().lower().startswith("mail:") or (signoff is not None and i > signoff and
+                re.search(r"\b[A-Z]{2}\s+\d{5}(?:-\d{4})?\s*$", line)):
+            lines[i] = "Mail: " + address
+            return "\n".join(lines)
+    return text
 
 
 def footer_lines(op: dict[str, str] | None = None, opt_out: str = OPT_OUT_LINE) -> list[str]:

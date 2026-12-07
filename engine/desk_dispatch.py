@@ -67,6 +67,8 @@ def dispatch(now, accounts, state, used, caps):
         if seller and not outreach_policy.seller_allowed(d["state"], now):
             continue
         body = outreach_policy.clean(a["body"])
+        if a.get("kind") == "address_and_window":
+            body = outreach_policy.buyer_release(d, booking="I will confirm your proposed time" in body)
         if seller:
             body = outreach_policy.seller_copy(body, d["state"])
         if cold:

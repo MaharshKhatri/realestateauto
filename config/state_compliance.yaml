@@ -1,13 +1,17 @@
 # Automated seller inquiries may run in reviewed acquisition states only.
-seller_allow: [OH, IN, MI, WI, TN, AL, TX, LA, AZ, ND, NC, RI, DE]
+seller_allow: [OH, IN, MI, WI, TN, AL, TX, LA, AZ, ND, NC, RI]
 seller_item_clearance: [FL, KS]
-seller_block: [PA, MO, SC, IL, OK, IA, KY, NE, VA]
+seller_block: [PA, MO, SC, IL, OK, IA, KY, NE, VA, OR, CT, DE]
 effective_blocks:
   RI: '2027-01-01'
   DE: '2027-02-26'
 # Transaction restrictions are applied independently of permission to inquire.
 transaction_controls:
-  DE: [reviewed_state_form, commission_wholesale_disclosure]
+  OR: [registration_or_real_estate_license, written_wholesaling_disclosure]
+  CT: [dcp_registration, precontract_disclosure, maximum_90_day_term]
+  DE: [reviewed_state_form, commission_wholesale_disclosure, nonwaivable_21_day_cancellation]
+  MD: [precontract_assignment_disclosure_to_seller, preassignment_disclosure_to_assignee, rescission_for_missing_disclosure]
+  WA: [solicited_off_market_contract_appraisal_right, independent_appraisal, post_appraisal_cancellation_right]
   OH: [separate_precontract_disclosure, retain_signed_disclosure]
   IN: [solicitation_header, refundable_emd]
   LA: [written_wholesaler_disclosure, reviewed_state_form, in_state_escrow, minimum_one_percent_deposit, five_day_cancellation, commission_cancellation_form]
@@ -15,6 +19,10 @@ transaction_controls:
   ND: [written_equitable_interest_disclosure, reviewed_state_form]
 
 sources:
+  OR: https://www.oregon.gov/rea/newsroom/Pages/2025-OREN-J/Property-Wholesaling-FAQs.aspx
+  CT: https://portal.ct.gov/dcp/news-releases-from-the-department-of-consumer-protection/2026-news-releases/real-estate-wholesalers-required-to-register-with-dcp
+  MD: https://mgaleg.maryland.gov/mgawebsite/Legislation/Details/sb0160?ys=2025RS
+  WA: https://app.leg.wa.gov/RCW/default.aspx?cite=61.40.010
   RI: https://webserver.rilegislature.gov/PublicLaws/law26/law26411.htm
   DE: https://dpr.delaware.gov/boards/realestate/
   OH: https://codes.ohio.gov/ohio-revised-code/section-5301.95

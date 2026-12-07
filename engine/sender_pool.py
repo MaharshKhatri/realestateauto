@@ -93,15 +93,7 @@ class Account:
         return bool(self.email and self.has_password)
 
     def from_header(self) -> str:
-        return cmail.format_address(self.display_name or _operator_display(), self.email)
-
-
-def _operator_display() -> str:
-    op = settings().get("operator") or {}
-    name, company = str(op.get("name") or "").strip(), str(op.get("company_name") or "").strip()
-    if company and name and company.lower().startswith(name.lower()):
-        return company                                # "Maharsh" + "Maharsh Khatri" -> the fuller name
-    return name or company
+        return cmail.sender_address(self.email)
 
 
 def _entries(raw: Any) -> list[dict[str, Any]]:
@@ -527,14 +519,13 @@ def _set(msg: Any, name: str, value: str) -> None:
 
 
 def apply_headers(msg: Any, acct: Account) -> None:
-    """Pool mailbox: From = `<display name> <mailbox>`, Reply-To = the primary (the inbox the desk reads). The primary:
-    nothing to do, unless a failed pool attempt had set them (then they are put back). One account: untouched."""
+    """Keep the sending identity on every retry and route legacy pool replies to the primary."""
+    _set(msg, "From", acct.from_header())
     if acct.is_pool:
-        _set(msg, "From", acct.from_header())
         _set(msg, "Reply-To", primary_account().email)
     elif msg["Reply-To"] is not None:
         del msg["Reply-To"]
-        _set(msg, "From", acct.email)
+
 
 
 # -- reporting ------------------------------------------------------------------------------------------------------

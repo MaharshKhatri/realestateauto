@@ -141,6 +141,8 @@ def copy_for(row,now):
             b = d.get("buyers",{}).get(phone,{})
             if b.get("withdrawn") or a.get("kind") == "pitch" and not deal_ledger.fits_buyer(d, b):
                 return None
+            if a.get("kind") == "address_and_window":
+                body = outreach_policy.buyer_release(d, booking="I will confirm your proposed time" in body)
             outreach_policy.anti_circumvention_guard(body,d,b)
         else:
             if not outreach_policy.seller_allowed(d["state"],now):

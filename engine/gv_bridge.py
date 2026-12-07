@@ -275,7 +275,8 @@ def send_via_gmail(relay: str, data: dict[str, Any], body: str, *, smtp_factory:
     from engine import agent_outreach as ao
     msg = EmailMessage()
     user = os.environ["SMTP_USER"].strip()
-    msg["From"], msg["To"] = user, relay
+    from core.mail import sender_address
+    msg["From"], msg["To"] = sender_address(user), relay
     subject = str(data.get("gv_subject") or "Text message")
     msg["Subject"] = subject if subject.lower().startswith("re:") else f"Re: {subject}"
     mid = ao.new_message_id()

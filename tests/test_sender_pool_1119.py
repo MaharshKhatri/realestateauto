@@ -318,18 +318,18 @@ def test_pool_mailboxes_send_from_themselves_with_reply_to_the_primary(env):
     msg["From"], msg["To"] = PRIMARY_MAIL, "agent@agents.example"
     pool2 = {a.id: a for a in sp.load_accounts()}["pool2"]
     sp.apply_headers(msg, pool2)
-    assert msg["From"] == "Jordan Operator <send2@pool2.example>" and msg["Reply-To"] == PRIMARY_MAIL
+    assert msg["From"] == "Maharsh Khatri <send2@pool2.example>" and msg["Reply-To"] == PRIMARY_MAIL
     assert msg["From"].count("From") == 0 and len(msg.get_all("From")) == 1
     sp.apply_headers(msg, sp.primary_account())                  # a failed pool attempt is undone on the primary
-    assert msg["From"] == PRIMARY_MAIL and msg["Reply-To"] is None
+    assert msg["From"] == f"Maharsh Khatri <{PRIMARY_MAIL}>" and msg["Reply-To"] is None
 
 
-def test_display_name_defaults_to_the_operator(env, monkeypatch):
+def test_display_name_is_independent_of_the_internal_operator_label(env, monkeypatch):
     env()
     monkeypatch.setitem(settings()["operator"], "name", "Jordan")
     monkeypatch.setitem(settings()["operator"], "company_name", "Jordan Operator")
     a = sp.Account(id="poolx", email="x@pool.example", role="pool")
-    assert a.from_header() == "Jordan Operator <x@pool.example>"
+    assert a.from_header() == "Maharsh Khatri <x@pool.example>"
 
 
 def test_deliver_through_a_pool_mailbox_end_to_end(env, db, postal, tmp_path, monkeypatch):  # noqa: F811
@@ -340,7 +340,7 @@ def test_deliver_through_a_pool_mailbox_end_to_end(env, db, postal, tmp_path, mo
     ao.send_smtp(db, lead, p, now=NOW, smtp_factory=RecSMTP)
     (user, msg), = RecSMTP.sent
     assert user in {"send2@pool2.example", "send3@pool3.example", "send4@pool4.example"}
-    assert msg["From"] == f"Jordan Operator <{user}>" and msg["Reply-To"] == PRIMARY_MAIL
+    assert msg["From"] == f"Maharsh Khatri <{user}>" and msg["Reply-To"] == PRIMARY_MAIL
     assert RecSMTP.logins == [(user, PASSWORDS[{"send2@pool2.example": "SMTP_APP_PASSWORD_2",
                                                 "send3@pool3.example": "SMTP_APP_PASSWORD_3",
                                                 "send4@pool4.example": "SMTP_APP_PASSWORD_4"}[user]])]
@@ -375,7 +375,7 @@ def test_one_mailbox_is_byte_identical_and_writes_no_state_deliver(db, postal, t
     assert mid == "<fixed1@primary.example>" and user == PRIMARY_MAIL
     assert RecSMTP.logins == [(PRIMARY_MAIL, "abcdefghijklmnop")]                  # the cleaned app password, as before
     assert [k for k, _ in msg.items()][:4] == ["From", "To", "Subject", "Message-ID"]
-    assert msg["From"] == PRIMARY_MAIL and msg["Reply-To"] is None
+    assert msg["From"] == f"Maharsh Khatri <{PRIMARY_MAIL}>" and msg["Reply-To"] is None
     assert {k for k, _ in msg.items()} <= {"From", "To", "Subject", "Message-ID", "Content-Type", "MIME-Version"}
     assert db.get(SwarmState, sp.STATE_KEY) is None and db.get(SwarmState, sp.THREADS_KEY) is None
 
@@ -436,7 +436,7 @@ def test_a_refused_pool_sign_in_trips_that_mailbox_and_goes_once_from_the_next(e
     sp.apply_headers(msg, acct)
     sent_by = sp.smtp_send(msg, acct, RecSMTP, session=db, kind="cold", now=NOW)
     assert sent_by.id == "pool3" and RecSMTP.logins[0][0] == "send2@pool2.example" and RecSMTP.logins[1][0] == "send3@pool3.example"
-    assert msg["From"] == "Jordan Operator <send3@pool3.example>" and msg["Reply-To"] == PRIMARY_MAIL
+    assert msg["From"] == "Maharsh Khatri <send3@pool3.example>" and msg["Reply-To"] == PRIMARY_MAIL
     assert sp.status(db, NOW)["tripped"] == ["pool2"] and sent_state(db)["tripped"]["pool2"]["why"] == "sign_in"
 
 
@@ -473,7 +473,7 @@ def test_a_primary_sign_in_failure_is_still_fatal_and_a_pool_one_is_not(env, db,
     RecSMTP.fail_users = {"send2@pool2.example"}
     ao.deliver(p2, session=db, now=NOW, smtp_factory=RecSMTP)
     assert RecSMTP.sent[-1][0] == PRIMARY_MAIL and sp.status(db, NOW)["tripped"] == ["pool2"]
-    assert RecSMTP.sent[-1][1]["Reply-To"] is None and RecSMTP.sent[-1][1]["From"] == PRIMARY_MAIL
+    assert RecSMTP.sent[-1][1]["Reply-To"] is None and RecSMTP.sent[-1][1]["From"] == f"Maharsh Khatri <{PRIMARY_MAIL}>"
 
 
 def test_a_pool_sign_in_failure_without_a_fallback_raises_a_non_fatal_error(env, db, postal, tmp_path):  # noqa: F811

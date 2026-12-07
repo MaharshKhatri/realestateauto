@@ -437,6 +437,12 @@ def policy_scope(entry: dict[str, Any]) -> tuple[str | None, tuple[str, ...], st
         if key:
             placed.append((z, str(key)))
     if not placed:
+        from engine.buyer_sourcing import active_search_markets, market_keys
+        if city and state:
+            key = market_keys([city])[0]
+            live = active_search_markets(deals_only=True).get((key, state))
+            if live or (key, state) == ("san_antonio", "TX"):
+                return key, tuple(zips), "ok"
         return None, (), "outside_policy"
     key = placed[0][1]
     return key, tuple(z for z, k in placed if k == key), "ok"

@@ -147,21 +147,34 @@ def verifier_credits() -> dict[str, Any]:
             out["myemailverifier"] = float(data.get("credits")) if data.get("status") else None
         except (requests.RequestException, ValueError, TypeError):
             pass
-    out["campaignkit"] = "no balance read" if os.environ.get("CAMPAIGNKIT_API_KEY") else None
-    out["known_total"] = sum(v for k, v in out.items() if isinstance(v, float))
+    configured = []
+    for name, env, _ in ev.providers():
+        credential = os.getenv(env, "").strip()
+        if not credential:
+            continue
+        configured.append(name)
+        if name == "campaignkit":
+            out[name] = 0.0 if ev.zero_balance(name, credential) else "active (balance unavailable)"
+        elif isinstance(out.get(name), (int, float)):
+            ev.note_balance(name, credential, out[name])
+        elif ev.zero_balance(name, credential):
+            out[name] = 0.0
+    out["configured"] = configured
+    out["known_total"] = sum(v for v in out.values() if isinstance(v, (int, float)))
     return out
 
 
 def credit_alert(status: dict[str, Any], credits: dict[str, Any], now: datetime) -> bool:
     day = now.astimezone(ET).date().isoformat()
     # Missing balances are unknown. Record low-water telemetry without an operator message.
+    configured = credits.get("configured", [])
+    exhausted = bool(configured) and all(credits.get(name) == 0 for name in configured)
+    if exhausted:
+        from engine.desk_alerts import emit
+        emit("API_OR_AUTH_EXHAUSTED","email-verifiers","All configured email verification providers report zero available credits.")
     if credits.get("known_total",0) >= VERIFIER_FLOOR or status.get("credit_alert_day")==day:
         return False
     status["credit_alert_day"] = day
-    unpaid = [v for v in credits.values() if isinstance(v,float)]
-    if unpaid and max(unpaid)==0 and not credits.get("campaignkit"):
-        from engine.desk_alerts import emit
-        emit("API_OR_AUTH_EXHAUSTED","email-verifiers","All reporting email verification providers show zero available credits.")
     return True
 
 
@@ -191,8 +204,17 @@ def refill_once(now: datetime, target: int, max_new: int, budget: int) -> dict[s
         counts = fls.refill(now, target_depth=target, max_new=max_new, live=True, budget_seconds=budget, ctx=ctx)
         from engine import anthropic_dispo_brain as brain, research_inbox
         if counts.get("eligible_after",0) < target:
-            counts["deep_research"] = brain.refill_market(now)
-        counts["inbox"] = research_inbox.process_inbox(now, budget_seconds=min(180, budget), live=True)
+            try:
+                counts["deep_research"] = brain.refill_market(now)
+            except (OSError, ValueError) as exc:
+                counts["deep_research_error"] = type(exc).__name__
+        inbox = research_inbox.process_inbox(now, budget_seconds=min(180, budget), live=True)
+        counts["inbox"] = inbox
+        counts["appended_deals"] = int(counts.get("appended") or 0) + int(inbox.get("appended_deals") or 0)
+        counts["appended_partners"] = int(inbox.get("appended_partners") or 0)
+        counts["appended"] = counts["appended_deals"] + counts["appended_partners"]
+        if inbox.get("appended_deals"):
+            counts["eligible_after"] = fls.eligible_depth(ctx, now, target)
         counts.update(fls.rerank(now))
         return counts
 
@@ -286,6 +308,8 @@ def tick(now: datetime) -> dict[str, Any]:
         counts = refill_once(now, plan["target"], min(100, plan["target"] - eligible) if night else 40,
                              NIGHT_REFILL_SECONDS if night else DAY_REFILL_SECONDS)
         _record_refill(status, counts, now)
+        if "eligible_after" in counts:
+            status["eligible"] = counts["eligible_after"]
     elif plan["action"] == "buyers":
         status["last_buyer_night"] = (now.astimezone(ET) - timedelta(hours=8)).date().isoformat()
         status["last_buyers"] = buyer_round()

@@ -82,6 +82,7 @@ from engine import human_copy as hc                        # noqa: E402  (copy l
 from engine import gv_reply_matcher as gv                  # noqa: E402  (Google Voice texts / voicemails: who texted, Touch-2 suppression)
 from engine import hot_reply_alerts as hra                 # noqa: E402  (reply urgency, thread status, the [CALL-NOW] alert)
 from engine import presend_gate as pg                      # noqa: E402  (role inbox / MX / brokerage domain / REO gate, 30 s time box)
+from engine import followup_scheduler as followups
 from engine import telemetry as tm                         # noqa: E402  (immutable event ledger; record() never raises)
 from engine import send_state_gate as sg                   # noqa: E402  (blocked / not-cleared states, config/state_profiles.yaml `send_gate:`)
 from engine import safe_state                                # noqa: E402  (checksummed state files; a damaged one is never read as empty)
@@ -832,7 +833,7 @@ def property_fields(item: dict[str, Any]) -> dict[str, Any]:
     if item.get("track") == "partner":
         return {}
     out = {k: item.get(k) for k in ("county", "county_fips", "zip", "city", "parcel_id", "geoid") if item.get(k)}
-    canonical = item.get("canonical_property_id") if item.get("kind") == "touch2" else tm.canonical_property_id(item, normalize_street)
+    canonical = item.get("canonical_property_id") if item.get("kind") in followups.STAGES else tm.canonical_property_id(item, normalize_street)
     if canonical:
         out["canonical_property_id"] = canonical
     return out
@@ -872,7 +873,7 @@ WARM_WAVES = {"warm", "reply", "thread", "live", "followup"}
 def is_warm(rec: dict[str, Any]) -> bool:
     """A reply or a live negotiation, never a cold first touch: a "Re:" / "Fwd:" subject, a warm wave / kind tag, or a `warm` flag.
     Warm sends never use a cold slot against DAILY_CAP, so live deals can't starve cold outreach (and the reverse)."""
-    if str(rec.get("kind") or "") == "touch2":                  # an in-thread bump of an unanswered cold e-mail is still a cold send
+    if rec.get("kind") in followups.STAGES:                     # an unanswered cold thread stays cold through its last follow-up
         return False
     subject = str(rec.get("subject") or "").lstrip().lower()
     return (subject.startswith(("re:", "fwd:", "fw:")) or str(rec.get("wave") or "").lower() in WARM_WAVES
@@ -1201,9 +1202,8 @@ def build_message(to: str, subject: str, body: str, *, cold: bool = True, in_rep
                   account: Account | None = None, references: str | None = None) -> tuple[Any, str]:
     from email.message import EmailMessage
     user = account.user if account else mail.primary_credentials()[0]      # no Reply-To: every mailbox gets its own replies
-    op = hc.operator()
     msg = EmailMessage()
-    msg["From"] = mail.format_address(op.get("name"), user)
+    msg["From"] = mail.sender_address(user)
     msg["To"] = to
     msg["Subject"] = subject
     msg["Date"] = email.utils.format_datetime(datetime.now(timezone.utc))
@@ -1321,6 +1321,12 @@ def outbox_add(*, message_id: str, mailbox: str, recipient: str, kind: str, now:
     with file_lock("outbox"):
         data = outbox_load()
         to = normalize_counterparty(recipient)
+        follow = (extra or {}).get("followup")
+        if follow:
+            history = followups.FollowupHistory(load_state(), data["intents"])
+            issue = history.hold_reason(follow, now, followups.STAGES[follow["kind"]])
+            if issue:
+                raise DispatchBlocked(issue)
         for i in data["intents"]:
             if i.get("status") not in UNRESOLVED:
                 continue
@@ -1373,7 +1379,7 @@ def _append_log(entry: dict[str, Any], log_path: Path = LOG_PATH) -> None:
 
 def _log_entry(rec: dict[str, Any]) -> dict[str, Any]:
     return {"timestamp": rec["timestamp"], "wave": "partner" if is_partner(rec) else "national", "to": rec["to"], "subject": rec["subject"], "status": "sent",
-            "message_id": rec["message_id"], "account": rec_account(rec), **({"kind": "touch2"} if rec.get("kind") == "touch2" else {})}
+            "message_id": rec["message_id"], "account": rec_account(rec), **({k: rec[k] for k in ("kind", "touch2_of", "street", "state", "canonical_property_id") if rec.get(k)} if rec.get("kind") in followups.STAGES else {})}
 
 
 def _mark_touch2(st: dict[str, Any], rec: dict[str, Any]) -> None:
@@ -1667,6 +1673,9 @@ def refusal(item: dict[str, Any], ctx: Context, now: datetime) -> tuple[str, str
     """(kind, reason) when this item can't go now, else None. kind "permanent" = never (recorded as skipped), "hold" = later."""
     to = (item.get("to") or "").strip().lower()
     state = (item.get("state") or "").upper()
+    skipped = recipient_skip(ctx.st, item.get("id") or item.get("street_key"))
+    if skipped:
+        return "permanent", skipped
     if not to or "@" not in to:
         return "permanent", "no recipient address"
     if item.get("freshness_hold"):
@@ -1851,11 +1860,23 @@ def record_bounce(st: dict[str, Any], email_addr: str, kind: str, now: datetime,
 
 
 # -- choosing and sending ------------------------------------------------------------------------------------------------------------
-# -- the verification gate (2026-12-03): an address the verifiers call invalid is never written to; the new Workspace domains write only to
-# addresses verified deliverable (a catch-all or unverifiable one goes out of a Gmail mailbox instead).
+# Cold outreach from every mailbox requires an affirmative deliverability verdict.
+RECIPIENT_SKIP = "recipient verdict "
 VERIFY_AT_SEND = os.environ.get("NATIONAL_AUTOPILOT_VERIFY") != "off"
 VERDICT_SAFE = "SAFE_TO_EMAIL"                              # engine/email_verifier.SAFE / INVALID (imported only when an address is checked:
 VERDICT_INVALID = "INVALID_BLOCKED"                         # it needs `requests`, which the sender must not need just to start)
+
+
+def recipient_skip(st: dict[str, Any], key: str | None) -> str | None:
+    reason = (st.get("skipped") or {}).get(key)
+    return reason if isinstance(reason, str) and reason.startswith(RECIPIENT_SKIP) else None
+
+
+def followup_recipient_skipped(st: dict[str, Any], original: dict[str, Any]) -> bool:
+    mid = original.get("message_id")
+    keys = [original.get("item"), f"T2-{normalize_street(original.get('street'))}"]
+    keys.extend(f"touch{stage}-{mid}" for stage in followups.STAGES.values())
+    return any(recipient_skip(st, key) for key in keys)
 
 
 def recipient_verdict(item: dict[str, Any]) -> str:
@@ -1883,8 +1904,12 @@ def pick_next(queue: list[dict[str, Any]], ctx: Context, now: datetime,
                     log(f"SKIP {it.get('street')}: {why[1]}")            # a gate refusal is logged once, with its reason
                 skipped[key] = why[1]
             continue
-        if recipient_verdict(it) != VERDICT_SAFE:
-            refused.append((it, "hold", "not verified deliverable: it waits for a Gmail mailbox"))
+        verdict = recipient_verdict(it)
+        if verdict != VERDICT_SAFE:
+            reason = f"{RECIPIENT_SKIP}{verdict}"
+            if skipped is not None:
+                skipped[key] = reason
+            refused.append((it, "permanent", reason))
             continue
         return it, refused
     return None, refused
@@ -1898,7 +1923,8 @@ def live_count(queue: list[dict[str, Any]], ctx: Context, now: datetime) -> int:
     n = 0
     for it in queue:
         key = it.get("id") or it["street_key"]
-        if it.get("held") or it.get("hand_only") or attempts.get(key, 0) >= MAX_ATTEMPTS:
+        if (it.get("held") or it.get("hand_only") or attempts.get(key, 0) >= MAX_ATTEMPTS
+                or it.get("email_verdict") not in (None, "", VERDICT_SAFE)):
             continue
         why = refusal(it, cheap, now)
         if why is None or why[0] == "hold":
@@ -2006,6 +2032,8 @@ def choose_mailbox(track: str | None, usable: list[Account], used: dict[str, int
     from one with partner room left (PARTNER_PER_ACCOUNT); a deal goes out of the primary first and spills to a pool mailbox only when
     the primary is full / paused, or when no partner notes are waiting for those slots (`hold_pools`: then a deal waits for the primary,
     or None). Inside each group the mailbox furthest under its own cap goes first."""
+    if not usable:
+        return None
     cands = [a for a in usable if track != "partner" or partner_used_by[a.id] < PARTNER_PER_ACCOUNT] or usable
     if to and not free_webmail(to):                     # a fragile mailbox takes only free-mail recipients: a custom domain goes out of a healthy mailbox or waits
         cands = [a for a in cands if a.id not in fragile]
@@ -2054,6 +2082,10 @@ def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: d
     recheck = parse_iso(st.get("idle_check_after"))
     if recheck and now.astimezone(timezone.utc) < recheck:        # Gmail is not logged in to every 20 s while nothing can go
         return {"action": "wait", "why": f"nothing could go at the last look; next look {recheck.astimezone(ET).strftime('%-I:%M %p')} ET"}
+    from engine import mailbox_pool
+    unpaused = [a for a in unpaused if mailbox_pool.ready(a, st, now)]
+    if not unpaused:
+        return {"action": "wait", "why": "no authenticated sending domain is available"}
     caps = {a.id: account_cap(a, st, now) for a in unpaused}
     used = {a.id: sent_in_last(st, now, account=a.id) for a in unpaused}
     partner_used_by = {a.id: sent_in_last(st, now, track="partner", account=a.id) for a in unpaused}
@@ -2109,23 +2141,19 @@ def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: d
     ctx = Context.build(st, sent)
     from engine import bandit_optimizer
     queue = bandit_optimizer.prioritize(queue,now)
-    from engine import desk_dispatch, followup_scheduler
+    from engine import desk_dispatch
     active = desk_dispatch.dispatch(now, usable, st, used, caps)
     if active:
         return active
-    follow = followup_scheduler.next_item(st, queue, indexes, usable, now)
-    if follow:
-        return send_item(follow[0], st, now, rng=rng, account=follow[1])
-    from engine import mailbox_pool
-    usable = [a for a in usable if mailbox_pool.ready(a, st, now)]
-    if not usable:
-        return {"action": "wait", "why": "no authenticated sending domain is available"}
     source_counts, recipient_counts = mailbox_pool.domain_counts(st.get("sends", []), now)
     usable = [a for a in usable if mailbox_pool.sender_room(a.user, source_counts)]
     if not usable:
         return {"action": "wait", "why": "all sending domains reached their daily ceiling"}
     queue = [row for row in queue if mailbox_pool.recipient_room(row.get("to", ""), recipient_counts)]
     partner_queue = [row for row in partner_queue if mailbox_pool.recipient_room(row.get("to", ""), recipient_counts)]
+    follow = followups.next_item(st, queue, indexes, usable, now)
+    if follow:
+        return send_item(follow[0], st, now, rng=rng, account=follow[1])
     total_cap = sum(caps.values())
     partner_room = any(partner_used_by[a.id] < PARTNER_PER_ACCOUNT for a in usable)
     track, item, refused = choose(queue, partner_queue, ctx, now, total_used=sum(used.values()), partner_used=sum(partner_used_by.values()),
@@ -2150,23 +2178,6 @@ def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: d
         if fragile and not free_webmail(str(item.get("to") or "")):
             return {"action": "wait", "why": f"every ready mailbox is on bounce probation ({', '.join(sorted(fragile))}); a custom-domain recipient waits for a healthy one"}
         return {"action": "wait", "why": "the pool mailboxes' slots are held for partner notes; this deal waits for the primary mailbox"}
-    verdict = recipient_verdict(item)
-    if verdict == VERDICT_INVALID:
-        st["skipped"][item.get("id") or item["street_key"]] = "the verifiers call this address invalid"
-        save_state(st)
-        return {"action": "refused", "street": item.get("street"), "why": "the verifiers call this address invalid", "account": sender.id}
-    if is_workspace(sender) and verdict != VERDICT_SAFE:
-        gmail = [a for a in usable if not is_workspace(a)]
-        sender = choose_mailbox(track, gmail, used, caps, partner_used_by, to=str(item.get("to") or ""), fragile=fragile) if gmail else None
-        if sender is None:                                      # only Workspace seats are free: pick something they may send
-            track, item, _refused = choose(queue, partner_queue, dataclasses.replace(ctx, need_safe=True), now, total_used=sum(used.values()),
-                                           partner_used=sum(partner_used_by.values()), skipped=st["skipped"], total_cap=total_cap,
-                                           partner_ceiling=PARTNER_PER_ACCOUNT * len(unpaused), partner_possible=partner_room)
-            sender = choose_mailbox(track, usable, used, caps, partner_used_by, to=str(item.get("to") or ""), fragile=fragile) if item else None
-            if sender is None:
-                st["idle_check_after"] = utc_iso(now + timedelta(minutes=5))
-                save_state(st)
-                return {"action": "idle", "why": "only the new domains are free and nothing queued is verified deliverable for them"}
     return send_item(item, st, now, rng=rng, account=sender)
 
 
@@ -2178,10 +2189,15 @@ def send_item(item: dict[str, Any], st: dict[str, Any], now: datetime, rng: rand
     key = item.get("id") or item["street_key"]
     from engine import outreach_policy as policy, mailbox_pool
     from engine import bandit_optimizer
+    stage = followups.STAGES.get(item.get("kind"))
+    if stage:
+        issue = followups.FollowupHistory(st).hold_reason(item, now, stage)
+        if issue:
+            return {"action": "wait", "why": issue, "account": account.id}
     item = bandit_optimizer.subject_for(item, now)
     body = with_principal_line(clean_footer(policy.clean(item["body"])), account)
     if item.get("track") != "partner" and not state_block(item, body, now=now):
-        body = policy.seller_copy(body, item.get("state"))
+        body = policy.seller_copy(body, item.get("state"), touch_one=item.get("kind") in followups.OPENERS and not item.get("in_reply_to"))
     issue = policy.cold_error(item["subject"],body)
     if item.get("track") != "partner" and not policy.seller_allowed(item.get("state"), now, attorney_cleared=item.get("attorney_cleared")):
         issue = state_block(item, body, now=now) or "blocked state for seller acquisition"
@@ -2192,8 +2208,17 @@ def send_item(item: dict[str, Any], st: dict[str, Any], now: datetime, rng: rand
         return {"action":"refused","why":issue,"account":account.id}
     if not policy.open_now(item, now) or not mailbox_pool.domain_room(account.user, item["to"], st.get("sends", []), now):
         return {"action": "refused", "why": issue or "local hours or domain limit", "account": account.id}
-    if recipient_verdict(item) != VERDICT_SAFE or not mailbox_pool.ready(account, st, now):
-        return {"action": "refused", "why": "verification or domain authentication", "account": account.id}
+    verdict = recipient_verdict(item)
+    if verdict != VERDICT_SAFE:
+        reason = f"{RECIPIENT_SKIP}{verdict}"
+        st.setdefault("skipped", {})[key] = reason
+        save_state(st)
+        log(f"SKIP {item.get('street')} via {account.id}: {reason}")
+        return {"action": "refused", "street": item.get("street"), "why": reason, "account": account.id}
+    if not mailbox_pool.ready(account, st, now):
+        acct_state(st, account.id)["next_send_after"] = utc_iso(now + timedelta(minutes=5))
+        save_state(st)
+        return {"action": "wait", "why": "sending mailbox domain authentication", "account": account.id}
     blocked = state_block(item, body, now=now)                           # the last line of defence, on the FINAL body: a blocked state, or a state whose required
     if blocked:                                                 # disclosure (Indiana's sentence + legal name) is missing, never reaches SMTP
         st["skipped"][key] = blocked
@@ -2206,18 +2231,24 @@ def send_item(item: dict[str, Any], st: dict[str, Any], now: datetime, rng: rand
            "state": item.get("state"), "item": key, "message_id": mid, "status": "sending",
            "track": "partner" if item.get("track") == "partner" else "deal", "account": account.id, **identity}
     rec["sender_domain"] = account.user.rpartition("@")[2].lower()
+    for field in ("lead_id", "thread_id"):
+        if item.get(field):
+            rec[field] = item[field]
+    if rec["track"] == "deal" and (first := recipient_first_name(item)):
+        rec["recipient_first_name"] = first
     if item.get("company"):
         rec["company"] = item["company"]
     if item.get("kind"):
         rec["kind"] = item["kind"]
-        rec["touch2_of"] = item.get("touch2_of")
+        rec["touch2_of"] = item.get("touch2_of") or item.get("in_reply_to")
         rec["street_key"] = item.get("street_key")
     try:
         why = suppression_reason(item["to"], now)               # a stop request that arrived after this item was picked
         if why:
             raise DispatchBlocked(why)
         intent = outbox_add(message_id=mid, mailbox=account.id, recipient=item["to"], kind="cold", now=now, canonical_property_id=identity.get("canonical_property_id"),
-                            subject=item["subject"], item=key)
+                            subject=item["subject"], item=key,
+                            extra={"followup": {k: rec[k] for k in ("kind", "touch2_of", "lead_id", "thread_id", "street", "state", "city", "zip", "canonical_property_id") if rec.get(k)}} if stage else None)
     except DispatchBlocked as exc:
         log(f"REFUSED at the send step {item.get('street')}: {exc}")
         return {"action": "refused", "street": item.get("street"), "why": str(exc), "account": account.id}
@@ -3135,7 +3166,7 @@ def clean_footer(body: str) -> str:
             return ""                                           # only the stock phrase: gone, as before
         return line[at:] if line.endswith("\n") else line[at:] + "\n"
 
-    return hc.branded(hc.plain_opt_out(re.sub(r"\n{3,}", "\n\n", AD_LINE.sub(keep_statutory, body))))
+    return hc.configured_footer(hc.branded(hc.plain_opt_out(re.sub(r"\n{3,}", "\n\n", AD_LINE.sub(keep_statutory, body)))))
 
 
 def ensure_state_disclosure(body: str, state: Any, kind: str = sg.LISTING_INQUIRY) -> str:
@@ -3283,13 +3314,11 @@ def cmd_touch2_control(args: argparse.Namespace) -> int:
 def touch2_due(st: dict[str, Any], now: datetime) -> list[dict[str, Any]]:
     """This script's own sent DEAL e-mails that are 72+ hours and 3+ weekdays old (and under TOUCH2_MAX_AGE_DAYS) and were never bumped: oldest first.
     A listing already bumped (`touch2_sent`, the send record's `touch2_sent_at`, or any Touch-2 record, even an unfinished "sending" one) never is again."""
-    done_streets = set((st.get("touch2_sent") or {}).keys())
-    done_ids = {r.get("touch2_of") for r in st["sends"] if r.get("kind") == "touch2"}
-    done_streets |= {r.get("canonical_property_id") or r.get("street_key") or normalize_street(r.get("street")) for r in st["sends"] if r.get("kind") == "touch2"}
+    history = followups.FollowupHistory(st)
     now_utc = now.astimezone(timezone.utc)
     out = []
     for r in st["sends"]:
-        if r.get("kind") == "touch2" or is_partner(r) or r.get("status") != "sent":
+        if r.get("kind") not in followups.OPENERS or is_partner(r) or r.get("status") != "sent":
             continue
         ts = parse_iso(r.get("timestamp"))
         if ts is None:
@@ -3297,14 +3326,28 @@ def touch2_due(st: dict[str, Any], now: datetime) -> list[dict[str, Any]]:
         age = now_utc - ts
         if age < timedelta(hours=TOUCH2_AFTER_HOURS) or age > timedelta(days=TOUCH2_MAX_AGE_DAYS) or weekdays_between(ts, now) < TOUCH2_MIN_WEEKDAYS:
             continue
-        keys = {normalize_street(r.get("street")), r.get("canonical_property_id")} - {None, ""}
-        if r.get("touch2_sent_at") or r.get("message_id") in done_ids or keys & done_streets:
-            continue
-        out.append(r)
+        if not followup_recipient_skipped(st, r) and not history.hold_reason(r, now, 2):
+            out.append(r)
     return sorted(out, key=lambda r: r["timestamp"])
 
 
-def touch2_item(rec: dict[str, Any], qitem: dict[str, Any] | None) -> dict[str, Any]:
+def recipient_first_name(*records: dict[str, Any]) -> str:
+    """Use the lead's contact fields or a saved personal greeting from its opener."""
+    for row in records:
+        for field in ("recipient_first_name", "first_name", "agent_name", "contact_name"):
+            first = hc.first_name(str(row.get(field) or ""), fallback="")
+            if first and first.casefold() != "there":
+                return first
+    for row in records:
+        greeting = re.search(r"(?im)^(?:hi|hello|dear) +([^,\n!?]+),", str(row.get("body") or ""))
+        if greeting:
+            first = hc.first_name(greeting[1], fallback="")
+            if first and first.casefold() != "there":
+                return first
+    return ""
+
+
+def touch2_item(rec: dict[str, Any], qitem: dict[str, Any] | None, *, stage: int = 2) -> dict[str, Any]:
     """The bump as a queue-shaped item: "Re: <the original subject>", the original Message-ID as In-Reply-To / References, the original footer."""
     qitem = qitem or {}
     key = normalize_street(rec.get("street"))
@@ -3313,12 +3356,22 @@ def touch2_item(rec: dict[str, Any], qitem: dict[str, Any] | None) -> dict[str, 
     m = re.search(r"\n[ \t]*\n(Thanks,\n.*)$", str(qitem.get("body") or ""), re.S)
     op = hc.operator()
     tail = m.group(1) if m else f"Thanks,\n{op.get('first') or 'Maharsh'}\n\n{op.get('name')}, {op.get('postal')}\n{hc.OPT_OUT_LINE}"
-    body = clean_footer(TOUCH2_TEXT.format(first=hc.first_name(qitem.get("agent_name")), address=rec.get("street")) + "\n\n" + tail)
+    contact_matches = not qitem.get("to") or normalize_counterparty(qitem["to"]) == normalize_counterparty(rec["to"])
+    first = recipient_first_name(rec, qitem if contact_matches else {})
+    greeting = first or "there"
+    if stage == 2:
+        text = TOUCH2_TEXT.format(first=greeting, address=rec.get("street"))
+    else:
+        question = ("Is the seller still considering an as-is sale?" if stage == 3 else
+                    "I'll close my file for now. If the seller's plans change, you're welcome to reply here.")
+        text = f"Hi {greeting},\n\n{question}"
+    body = clean_footer(text + "\n\n" + tail)
     body = ensure_state_disclosure(body, rec.get("state") or qitem.get("state"), sg.LISTING_INQUIRY)       # Indiana: the statutory sentence + legal names
-    return {"id": f"T2-{key}", "track": "deal", "kind": "touch2", "to": rec["to"], "subject": subject, "body": body, "street": rec.get("street"),
+    return {"id": f"T{stage}-{key}", "track": "deal", "kind": f"touch{stage}", "to": rec["to"], "subject": subject, "body": body, "street": rec.get("street"),
             "street_key": key, "state": rec.get("state") or qitem.get("state"), "city": rec.get("city") or qitem.get("city"), "timezone": qitem.get("timezone"),
             "zip": rec.get("zip") or qitem.get("zip"), "county": rec.get("county"), "canonical_property_id": rec.get("canonical_property_id"),
-            "in_reply_to": rec.get("message_id"), "touch2_of": rec.get("message_id")}
+            **{k: rec[k] for k in ("lead_id", "thread_id") if rec.get(k)},
+            "recipient_first_name": first, "in_reply_to": rec.get("message_id"), "touch2_of": rec.get("message_id")}
 
 
 def responded(rec: dict[str, Any], inbound: list[dict[str, Any]], own: set[str]) -> bool:
@@ -3509,11 +3562,13 @@ def pick_touch2(st: dict[str, Any], queue: list[dict[str, Any]], ctx: Context, u
             logged[f"inbox:{box}"] = utc_iso(now)[:13]
             log(f"touch 2 waits for {box}: mailbox unreadable ({why})")
     by_id = {a.id: a for a in usable}
-    for rec in plan.eligible[:25]:
+    from engine import mailbox_pool
+    _, recipient_counts = mailbox_pool.domain_counts(st.get("sends", []), now)
+    for rec in plan.eligible:
         acct = by_id.get(rec_account(rec))
         to = str(rec["to"]).lower()
         key = normalize_street(rec.get("street"))
-        if acct is None or (acct.id in fragile_ids(st, load_accounts(), now) and not free_webmail(to)):
+        if acct is None or not mailbox_pool.recipient_room(to, recipient_counts) or (acct.id in fragile_ids(st, load_accounts(), now) and not free_webmail(to)):
             continue                                    # (a bump leaves from the mailbox that sent the original: a fragile one takes free-mail recipients only)
         qitem = next((i for i in queue if i.get("street_key") == key or i.get("to") == to), None)
         gate = pg.followup_gate(qitem or {"to": to}, live=True)

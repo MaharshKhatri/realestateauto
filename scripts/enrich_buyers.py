@@ -810,6 +810,8 @@ def discovered_row(d: dict[str, Any], found: Found, now_iso: str) -> dict[str, A
         "price_min": _num(d.get("price_min")), "price_max": _num(d.get("price_max")), "last_purchase": str(d.get("last_purchase") or "")[:10],
         "record_evidence": str(d.get("evidence") or "")[:300],
     }
+    if d.get("source") == "public_business_search":
+        row.update(source="public_business_search", role=d.get("role") or "Local buyer")
     if found.email:
         row.update(email_source=found.source, email_evidence_url=found.evidence_url or None)
     elif found.unconfirmed:
@@ -1186,6 +1188,8 @@ class Enricher:
             return []
         kwargs: dict[str, Any] = {"markets": self.opts.markets, "since_days": self.opts.since_days, "min_purchases": self.opts.min_purchases,
                                   "limit": DISCOVER_POOL, "dry": self.dry, "now": self.now}
+        if named_param(fn, "web_fallback"):
+            kwargs["web_fallback"] = True
         if self.zips is not None:
             if named_param(fn, "zips"):
                 kwargs["zips"] = sorted(self.zips)              # buyer_sourcing places each purchase by its own recorded ZIP (never guessed)
@@ -1228,10 +1232,12 @@ class Enricher:
             if not re.fullmatch(r"[A-Z]{2}", state):
                 c["no_state"] += 1
                 continue
+            public_contact = d.get("source") == "public_business_search" and bool(d.get("evidence"))
             if state in na.NEVER_NJ or state in rules.blocked:
-                c["blocked_state"] += 1
-                continue
-            if int(_num(d.get("purchases")) or 0) < self.opts.min_purchases:
+                if not public_contact or not city or (bs.market_keys([city])[0], state) not in bs.active_search_markets(deals_only=True):
+                    c["blocked_state"] += 1
+                    continue
+            if not public_contact and int(_num(d.get("purchases")) or 0) < self.opts.min_purchases:
                 c["too_few_purchases"] += 1
                 continue
             key = name_key(entity)

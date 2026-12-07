@@ -52,10 +52,16 @@ def clean(text):
     return str(text or "").translate(TRANSLATE)
 
 
-def seller_copy(body, state):
+def seller_copy(body, state, *, touch_one=False):
     body = clean(body)
     notice = matrix().get("written_disclosures",{}).get(state)
-    if notice and notice not in body:
+    if touch_one:
+        # Previously staged openers may contain the old fourth question and the precontract notice.
+        from engine.free_lead_sourcing import OHIO_NOTE
+        body = "\n".join(line for line in body.splitlines() if line.strip() != OHIO_NOTE
+                         and not re.search(r"\b(?:double[- ]clos(?:e|ing)|wholesal(?:e|er|ing))\b", line, re.I))
+        body = body.replace(" I can sign quickly: 10-business-day inspection, 14-21 day close.", "")
+    if notice and not touch_one and notice not in body:
         body=body.rstrip()+"\n\n"+notice
     if state == "IN":
         pattern = r"\s+".join(map(re.escape, HEADER.split()))
@@ -105,6 +111,37 @@ def zone_for(row):
 def open_now(row, now):
     zone = zone_for(row)
     return bool(zone and 8 <= now.astimezone(zone).hour < 20)
+
+
+def buyer_cma(deal):
+    """Render comp economics from an untrusted excerpt without passing through MLS or contact metadata."""
+    summary = clean(deal.get("cma_summary"))
+    for key in ("agent_name", "broker_name", "brokerage", "agent_email", "agent_phone", "mls_number", "mls_id", "listing_id"):
+        if value := str(deal.get(key) or "").strip():
+            summary = re.sub(re.escape(value), "", summary, flags=re.I)
+    summary = re.sub(r"https?://\S+|[\w.+-]+@[\w.-]+\.\w+|(?<!\d)(?:\+?1[-. (]*)?\(?\d{3}\)?[. -]*\d{3}[. -]*\d{4}\b", "", summary)
+    summary = re.sub(r"\b(?:MLS|listing)\s*(?:number|no\.?|id|#)?\s*[:#-]?\s*(?=[\w-]*\d)[\w-]+", "", summary, flags=re.I)
+    vocabulary = set("a an the of was were is are at in six month months recent nearby closed sold sale sales comp comps comparable comparables one two three four five median average averaged price prices range from to per square foot sqft active asking listed same street operator supplied local market".split())
+    safe = []
+    money = r"\$[\d,]+(?:\.\d{2})?(?:[kKmM])?\b"
+    for clause in re.split(r"[\n|;]+|(?<=[.!?])\s+", summary):
+        clause = clause.strip(" :-")
+        words = set(re.findall(r"[a-z]+", re.sub(money, "", clause), re.I))
+        residual = re.sub(money, "", clause)
+        if words and {w.lower() for w in words} <= vocabulary and not re.search(r"\d{5,}|[@#/]", residual):
+            safe.append(clause)
+        else:
+            for match in re.finditer(r"\b(median|averaged?|sold(?: for)?|asking)\s*(?:price|was|is|at|of|:|\s)*\s*("+money+")", clause, re.I):
+                safe.append(f"{match[1].capitalize()} {match[2]}.")
+    if not safe and isinstance(deal.get("underwriting", {}).get("arv"), (float, int)) and deal["underwriting"]["arv"] > 0:
+        safe.append(f"Estimated ARV from sold comparables: ${deal['underwriting']['arv']:,.0f}.")
+    return " ".join(safe)
+
+
+def buyer_release(deal, *, booking):
+    next_step = ("I will confirm your proposed time with the listing side." if booking else
+                 "What day and exact local time would work for you to walk?")
+    return " ".join(filter(None, (f"The property is {deal['street']}, {deal.get('market', '')}.", buyer_cma(deal), next_step)))
 
 
 def anti_circumvention_guard(text, deal, buyer=None):

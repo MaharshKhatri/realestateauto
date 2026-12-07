@@ -761,7 +761,7 @@ def _disclosure_block(state: str) -> list[str]:
 
 def touch1_listing_body(c: dict[str, Any]) -> str:
     """The price-free Touch-1 opener to a listing agent. c: {"agent_name", "street", "city", "state", "zip"[, "property_class"]}.
-    Statutory lines first for a state that requires them (Indiana), the Ohio pre-contract note for Ohio, the sniper's sign-off last.
+    Statutory lines first for a state that requires them (Indiana), the sniper's sign-off last.
     No money, no contract wording, no assignment wording: it passes the sender's copy_problems, the linter and the state gate. A lot
     (property_class "land") gets the same note with lot questions in place of the systems question."""
     hc = _hc()
@@ -771,18 +771,14 @@ def touch1_listing_body(c: dict[str, Any]) -> str:
     land = str(c.get("property_class") or "").strip().lower() == "land"
     lines = _disclosure_block(state)
     lines += [f"Hi {greeting_name(c.get('agent_name'))},", "",
-              f"I'm an individual investor buying {street} as a principal, unrepresented and not an agent. I can sign quickly: "
-              "10-business-day inspection, 14-21 day close.", ""]
+              f"I'm an individual investor interested in {street}. Is it still available?", ""]
     if land:
         lines += ["(1) Is it an estate / probate sale?",
                   "(2) Is there a survey, and are water and sewer at the street? Any lot photos?"]
     else:
         lines += ["(1) Is it vacant, or an estate / probate?",
                   "(2) Ages of the roof, furnace and water heater? Interior photos or a short video?"]
-    lines += ["(3) What does the seller need to net in cash?",
-              "(4) Open to closing through an investor-friendly title company, including a double close?"]
-    if state == "OH":
-        lines += ["", OHIO_NOTE]
+    lines += ["(3) What price does the seller have in mind?"]
     lines += ["", sign_off_tail()]
     return "\n".join(lines)
 
@@ -4253,14 +4249,19 @@ def refill_quotas(room: int, market_keys: list[str], *, spillover: bool = False)
 def eligible_depth(ctx: Any, now: datetime, target: int) -> int:
     """Queued deals the sender could still write (no refusal, or only the time of day / a DNS retry: gated_refusal + eligible_refusal), not
     past the sender's attempt limit, counted up to `target` (past it nothing is sourced anyway)."""
+    from engine.contact_enrichment import cached_verdict
     na = _na()
     attempts = (ctx.st.get("attempts") or {})
     eligible = 0
     for it in na.load_queue():
         if eligible >= target:
             break
-        if (attempts.get(it.get("id") or it.get("street_key")) or 0) < na.MAX_ATTEMPTS and eligible_refusal(gated_refusal(it, ctx, now)):
-            eligible += 1
+        if (attempts.get(it.get("id") or it.get("street_key")) or 0) >= na.MAX_ATTEMPTS:
+            continue
+        if eligible_refusal(gated_refusal(it, ctx, now)):
+            # A legacy unstamped row is supply only when the fresh verifier cache confirms it.
+            if (cached_verdict(it.get("to") or "") or it.get("email_verdict")) == SAFE:
+                eligible += 1
     return eligible
 
 
