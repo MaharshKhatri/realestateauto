@@ -867,7 +867,11 @@ def all_sends(st: dict[str, Any], log_path: Path = LOG_PATH) -> list[dict[str, A
     return sorted(out, key=lambda r: r["_ts"])
 
 
-WARM_WAVES = {"warm", "reply", "thread", "live", "followup"}
+WARM_WAVES = {"warm", "reply", "thread", "live", "followup", "warm_followup"}
+WARM_FOLLOWUP_CAP_PER_ACCOUNT = int(os.environ.get("WARM_FOLLOWUP_CAP_PER_ACCOUNT") or 8)
+WARM_FOLLOWUP_MIN_HOURS = 48
+WARM_FOLLOWUP_MAX_HOURS = 72
+WARM_FOLLOWUP_MAX_BUMPS = 2
 
 
 def is_warm(rec: dict[str, Any]) -> bool:
@@ -1091,6 +1095,7 @@ class SentIndex:
     count_24h_external: int = 0
     messages: list[tuple] = field(default_factory=list)          # (time, every To / Cc / Bcc address, subject, Message-ID) of each message; older 3-tuples are tolerated
     subject_mids: list[tuple[str, str]] = field(default_factory=list)      # (normalized subject, Message-ID) of EVERY message
+    external_24h: list[tuple[str, str]] = field(default_factory=list)      # (Message-ID, raw subject) of external sends in last 24h
 
 
 def imap_connect(account: Account | None = None) -> tuple[imaplib.IMAP4_SSL, str]:
@@ -1179,6 +1184,7 @@ def read_sent_index(days: int = 45, now: datetime | None = None, account: Accoun
                     idx.latest = when
                 if when >= day_ago:
                     idx.count_24h_external += 1
+                    idx.external_24h.append((mid, str(msg.get("Subject") or "")))
     finally:
         with contextlib.suppress(Exception):
             conn.logout()
@@ -2004,6 +2010,7 @@ def merge_sent(indexes: Iterable[SentIndex]) -> SentIndex:
         out.messages += ix.messages
         out.ids |= ix.ids
         out.count_24h_external += ix.count_24h_external
+        out.external_24h += ix.external_24h
         if ix.latest and (out.latest is None or ix.latest > out.latest):
             out.latest = ix.latest
     return out
@@ -2122,8 +2129,17 @@ def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: d
         else:
             acct_state(st, a.id).pop("sent_fail_since", None)
     usable = [a for a in ready if a.id in indexes]
+    cold_bump_mids = {r.get("message_id") for r in (st.get("sends") or []) if r.get("kind") in followups.STAGES and r.get("message_id")}
     for a in usable:
-        used[a.id] = max(used[a.id],indexes[a.id].count_24h_external)
+        ix = indexes[a.id]
+        if ix.external_24h:
+            ext_cold = sum(
+                1 for mid, subj in ix.external_24h
+                if not subj.lstrip().lower().startswith(("re:", "fwd:", "fw:")) or (mid and mid in cold_bump_mids)
+            )
+        else:
+            ext_cold = ix.count_24h_external
+        used[a.id] = max(used[a.id], ext_cold)
     usable = [a for a in usable if used[a.id] < caps[a.id]]
     if not usable:
         st["idle_check_after"] = utc_iso(now + timedelta(minutes=2))
@@ -2930,15 +2946,32 @@ def poll_inbox(st: dict[str, Any], book: dict[str, dict[str, Any]], now: datetim
 
 
 def ops_address() -> str:
-    """`OPS_MAIL_TO`: where every machine e-mail goes (operator 2026-12-04: acquisitions@, never the personal Gmail). Empty = the primary."""
+    """`OPS_MAIL_TO`: legacy env var; operator alerts route to `operator_alert_email()`."""
     from core.config import load_dotenv
     load_dotenv()
     return (os.environ.get("OPS_MAIL_TO") or "").strip()
 
 
+def operator_alert_email() -> str:
+    """Primary inbox for all operator alerts ([APPROVE-REPLY], [CALL-NOW], [OPS], [AUTOPILOT-DAILY])."""
+    from core.config import load_dotenv
+    load_dotenv()
+    return (os.environ.get("OPERATOR_ALERT_EMAIL") or "khatrimaharsh@gmail.com").strip()
+
+
 def mail_self(subject: str, body: str) -> None:
     from engine.desk_alerts import legacy
     legacy(subject, body)
+    upper = str(subject or "").strip().upper()
+    if upper.startswith("[READY-TO-SIGN]") or upper.startswith("[AUTOPILOT-WARN]"):
+        return
+    to = operator_alert_email()
+    if not to or "@" not in to:
+        return
+    accounts = load_accounts()
+    primary = next((a for a in accounts if a.primary), accounts[0] if accounts else None)
+    msg, _mid = build_message(to, subject[:150], body, cold=False, **_kw(primary))
+    send_smtp(msg, **_kw(primary))
 
 
 def regime(now: datetime) -> str:
@@ -4308,6 +4341,244 @@ def hook_slot(kind: str, now: datetime, ran: str | None) -> str | None:
     return utc_iso(now) if last is None or now.astimezone(timezone.utc) - last >= timedelta(minutes=spec["every"]) else None
 
 
+def warm_followup_used(st: dict[str, Any], now: datetime, account: str | None = None, log_path: Path = LOG_PATH) -> int:
+    """Separate per-mailbox 24h counter for warm-thread follow-ups (never counts against cold cap)."""
+    since = now.astimezone(timezone.utc) - timedelta(hours=24)
+    n = 0
+    for r in all_sends(st, log_path):
+        if r.get("kind") != "warm_followup" or str(r.get("status") or "") == "failed":
+            continue
+        if r["_ts"] >= since and (account is None or rec_account(r) == account):
+            n += 1
+    return n
+
+
+def _warm_thread_id(rec: dict[str, Any]) -> str:
+    to = str(rec.get("to") or "").strip().lower()
+    st_key = normalize_street(rec.get("street")) or str(rec.get("street_key") or "").strip().lower()
+    if rec.get("track") == "partner" or is_partner(rec):
+        return f"partner|{to}"
+    return f"deal|{to}|{st_key}"
+
+
+def _warm_followup_body(rec: dict[str, Any], bump_num: int, state: str, account: Account | None) -> str:
+    first = recipient_first_name(rec) or "there"
+    partner = is_partner(rec)
+    if partner:
+        text = (
+            f"Hi {first},\n\n"
+            + ("Just following up on my last note — are you still actively buying as-is properties in your target ZIPs?"
+               if bump_num == 1
+               else "Checking in one more time on your current buy box and closing timeline. Happy to send matching deals as they come up.")
+        )
+    else:
+        street = str(rec.get("street") or "the property").strip()
+        text = (
+            f"Hi {first},\n\n"
+            + (f"Just checking back on {street} — did you have a chance to confirm condition or what the seller needs to net?"
+               if bump_num == 1
+               else f"Following up once more on {street} in case my last note got buried. Let me know if the seller is still open to an as-is cash offer.")
+        )
+    body = hc.strip_reply_footer(text)
+    op = hc.operator()
+    body = f"{body}\n\nThanks,\n{op.get('first') or 'Maharsh'}"
+    if not partner:
+        body = ensure_state_disclosure(body, state, sg.LISTING_INQUIRY)
+    return with_principal_line(body, account)
+
+
+def pick_warm_followup(
+    st: dict[str, Any],
+    queue: list[dict[str, Any]],
+    partner_queue: list[dict[str, Any]],
+    now: datetime,
+    *,
+    accounts: list[Account] | None = None,
+    inbound_by_acct: dict[str, list[dict[str, Any]]] | None = None,
+    sent_by_acct: dict[str, list[tuple]] | None = None,
+    log_path: Path = LOG_PATH,
+) -> tuple[dict[str, Any], Account] | None:
+    """Select one active seller or buyer warm thread silent 48-72h+ after our last reply (max 2 warm bumps, 48h spacing)."""
+    if not reply_window_open(now):
+        return None
+    accounts = accounts if accounts is not None else load_accounts()
+    by_id = {a.id: a for a in accounts if not pause_active(st, now, a.id)}
+    if not by_id:
+        return None
+    now_utc = now.astimezone(timezone.utc)
+    min_wait = timedelta(hours=WARM_FOLLOWUP_MIN_HOURS)
+    max_age = timedelta(days=14)
+    threads: dict[str, list[dict[str, Any]]] = {}
+    for r in all_sends(st, log_path):
+        if not (is_warm(r) or r.get("kind") in ("reply", "warm_followup")):
+            continue
+        if str(r.get("status") or "") not in ("sent", "sent_by_other", "sending", "ambiguous"):
+            continue
+        to = str(r.get("to") or "").strip().lower()
+        if not to or "@" not in to:
+            continue
+        threads.setdefault(_warm_thread_id(r), []).append(r)
+    statuses = load_thread_status()
+    try:
+        from engine import auto_negotiator as an
+        an_st = an.load_state()
+        human_only = set((an_st.get("ai_human_only") or {}).keys())
+    except Exception:  # noqa: BLE001
+        human_only = set()
+    candidates: list[tuple[float, dict[str, Any], Account]] = []
+    for tkey, recs in threads.items():
+        recs_sorted = sorted(recs, key=lambda x: x["_ts"])
+        last = recs_sorted[-1]
+        if str(last.get("status") or "") in ("sending", "ambiguous"):
+            continue
+        age = now_utc - last["_ts"]
+        if age < min_wait or age > max_age:
+            continue
+        bumps = sum(1 for r in recs_sorted if r.get("kind") == "warm_followup")
+        if bumps >= WARM_FOLLOWUP_MAX_BUMPS:
+            continue
+        acct_id = rec_account(last)
+        acct = by_id.get(acct_id)
+        if acct is None or warm_followup_used(st, now, account=acct_id, log_path=log_path) >= WARM_FOLLOWUP_CAP_PER_ACCOUNT:
+            continue
+        to = str(last.get("to") or "").strip().lower()
+        if suppression_reason(to, now) or to in (st.get("bounced") or {}):
+            continue
+        if backoff_until(st, to, now):
+            continue
+        partner = is_partner(last)
+        street = str(last.get("street") or "").strip()
+        if not partner:
+            th_status = (status_for(last, statuses) or {}).get("status")
+            if th_status in ("under_contract", "sold", "dead"):
+                continue
+            qitem = next((q for q in queue if normalize_street(q.get("street")) == normalize_street(street) or str(q.get("to") or "").lower() == to), {})
+            if qitem.get("hand_only"):
+                continue
+            if f"{acct_id}|{to}|{normalize_street(street)}" in human_only:
+                continue
+        else:
+            qitem = next((q for q in partner_queue if str(q.get("to") or "").lower() == to), {})
+            if qitem.get("hand_only"):
+                continue
+        state = str(last.get("state") or qitem.get("state") or "").upper()
+        if not partner and state and state in state_rules().blocked:
+            continue
+        if inbound_by_acct is not None:
+            msgs = inbound_by_acct.get(acct_id)
+            if msgs is None or any(m.get("from") == to and m.get("ts") and m["ts"] > last["_ts"] for m in msgs):
+                continue
+        if sent_by_acct is not None:
+            s_msgs = sent_by_acct.get(acct_id)
+            if s_msgs is None or any(to in {str(r).strip().lower() for r in (m[1] or ())} and (now_utc - m[0].astimezone(timezone.utc)) < min_wait for m in s_msgs if getattr(m[0], "astimezone", None)):
+                continue
+        subj = str(last.get("subject") or street or "Following up").strip()
+        if not re.match(r"(?i)^\s*re:", subj):
+            subj = f"Re: {subj}"
+        body = _warm_followup_body(last, bumps + 1, state, acct)
+        from engine import outreach_policy as _op
+        if _op.copy_error(body) or state_block({"state": state, "track": "partner" if partner else "deal", "body": body}, body, now=now):
+            continue
+        item = {
+            "id": f"WF-{bumps + 1}-{hashlib.sha1(tkey.encode()).hexdigest()[:10]}",
+            "track": "partner" if partner else "deal",
+            "kind": "warm_followup",
+            "wave": "warm",
+            "warm": True,
+            "to": to,
+            "subject": subj,
+            "body": body,
+            "street": street,
+            "street_key": normalize_street(street),
+            "state": state,
+            "in_reply_to": last.get("message_id"),
+            "recipient_first_name": recipient_first_name(last),
+        }
+        in_sweet_spot = 0 if age <= timedelta(hours=WARM_FOLLOWUP_MAX_HOURS) else 1
+        candidates.append((in_sweet_spot * 1000.0 - age.total_seconds(), item, acct))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda x: x[0])
+    return candidates[0][1], candidates[0][2]
+
+
+def tick_warm_followups(
+    now: datetime,
+    *,
+    st: dict[str, Any] | None = None,
+    queue: list[dict[str, Any]] | None = None,
+    partner_queue: list[dict[str, Any]] | None = None,
+    check_inbound: bool = True,
+) -> dict[str, Any] | None:
+    """Send at most one due warm-thread follow-up bump per cycle using the separate WARM_FOLLOWUP_CAP_PER_ACCOUNT."""
+    if not reply_window_open(now):
+        return None
+    st = st if st is not None else load_state()
+    queue = queue if queue is not None else load_queue()
+    partner_queue = partner_queue if partner_queue is not None else load_partner_queue()
+    accounts = load_accounts()
+    inbound_by_acct: dict[str, list[dict[str, Any]]] | None = None
+    sent_by_acct: dict[str, list[tuple]] | None = None
+    if check_inbound:
+        inbound_by_acct = {}
+        sent_by_acct = {}
+        for a in accounts:
+            if pause_active(st, now, a.id) or warm_followup_used(st, now, account=a.id) >= WARM_FOLLOWUP_CAP_PER_ACCOUNT:
+                continue
+            try:
+                inbound_by_acct[a.id] = inbound_messages(a, now, days=14)
+            except Exception:  # noqa: BLE001
+                inbound_by_acct[a.id] = None
+            try:
+                sent_by_acct[a.id] = list(read_sent_index(days=3, account=a).messages)
+            except Exception:  # noqa: BLE001
+                sent_by_acct[a.id] = None
+    picked = pick_warm_followup(st, queue, partner_queue, now, accounts=accounts, inbound_by_acct=inbound_by_acct, sent_by_acct=sent_by_acct)
+    if not picked:
+        return None
+    item, acct = picked
+    msg, mid = build_message(item["to"], item["subject"], item["body"], cold=False, in_reply_to=item.get("in_reply_to"), **_kw(acct))
+    rec = {
+        "timestamp": utc_iso(now),
+        "to": item["to"],
+        "subject": item["subject"],
+        "street": item.get("street") or "",
+        "state": item.get("state") or "",
+        "item": item["id"],
+        "message_id": mid,
+        "status": "sending",
+        "track": item["track"],
+        "account": acct.id,
+        "kind": "warm_followup",
+        "wave": "warm",
+        "warm": True,
+        "in_reply_to": item.get("in_reply_to"),
+    }
+    try:
+        intent = outbox_add(message_id=mid, mailbox=acct.id, recipient=item["to"], kind="reply", now=now, subject=item["subject"], item=item["id"])
+    except DispatchBlocked as exc:
+        return {"action": "refused", "why": str(exc), "account": acct.id}
+    st.setdefault("sends", []).append(rec)
+    save_state(st)
+    try:
+        with dispatch_guard(item["to"], now):
+            send_smtp(msg, **_kw(acct))
+    except Exception as exc:  # noqa: BLE001
+        if classify_send_failure(exc) == "ambiguous":
+            rec["status"] = "ambiguous"
+            outbox_update(intent["intent_id"], now, status="AMBIGUOUS_PENDING", last_error=type(exc).__name__)
+        else:
+            st["sends"].remove(rec)
+            outbox_update(intent["intent_id"], now, status="CONFIRMED_FAILED", last_error=type(exc).__name__)
+        save_state(st)
+        return {"action": "failed", "why": type(exc).__name__, "account": acct.id}
+    rec["status"] = "sent"
+    outbox_update(intent["intent_id"], now, status="CONFIRMED_SENT", resolved_at_utc=utc_iso(now))
+    save_state(st)
+    log(f"WARM-FOLLOWUP {item.get('street') or item['track']} -> {item['to']} via {acct.id}")
+    return {"action": "warm_followup_sent", "to": item["to"], "account": acct.id, "message_id": mid}
+
+
 def tick_hooks(now: datetime, st: dict[str, Any]) -> dict[str, str] | None:
     if not HOOKS_ENABLED:
         return None
@@ -4900,6 +5171,11 @@ def one_cycle(start_at: datetime | None) -> dict[str, Any]:
         out["send"] = tick_send(now, queue=queue, st=st, start_at=start_at, partner_queue=partners)
     else:                                                       # nights and Sundays: not one cold e-mail
         out["send"] = {"action": "off_hours", "why": "evenings, nights and Sundays: no cold mail; replies and opt-outs are still read"}
+    if reply_window_open(now):
+        with contextlib.suppress(Exception):
+            wf = tick_warm_followups(now, st=load_state(), queue=queue, partner_queue=partners)
+            if wf:
+                out["warm_followup"] = wf
     st = load_state()
     hooks = tick_hooks(now, st)
     if hooks:

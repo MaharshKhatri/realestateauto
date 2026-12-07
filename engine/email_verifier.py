@@ -118,7 +118,7 @@ def _get_json(resp: requests.Response) -> dict:
     if not isinstance(data, dict):
         raise ProviderError("unexpected body")
     message = " ".join(str(data.get(k) or "") for k in ("error", "message", "Status", "status") if isinstance(data.get(k), str))
-    if re.search(r"\b(?:insufficient|no|zero|out of) credits?\b|\bcredits? (?:exhausted|depleted)\b", message, re.I):
+    if re.search(r"\b(?:insufficient|not\s+(?:have\s+)?enough|no|zero|out of) credits?\b|\bcredits? (?:exhausted|depleted)\b|\b(?:limit|quota) (?:reached|exceeded)\b", message, re.I):
         raise OutOfCredits("provider reports no credits")
     return data
 

@@ -827,6 +827,43 @@ def reply_subject(subject: str) -> str:
 _UNFILLED = re.compile(r"(?i)\byour company\b|^[ \t]*operator[ \t]*,?[ \t]*$|\[[^\]\n]{0,40}\b(?:name|phone|number|e-?mail|company|address|date|price|amount)\b[^\]\n]{0,40}\]|\{\{.*?\}\}", re.M)
 
 
+def recent_manual_or_outbound_guard(
+    inb: Inbound,
+    *,
+    external: list[tuple] | None = None,
+    inbox_msgs: list[Inbound] | None = None,
+    now: datetime | None = None,
+    hours: float = 48.0,
+) -> str | None:
+    """Block stale automated replies if an outbound reply went out after `inb`, within 48h without a newer inbound, or a newer inbound arrived."""
+    sender = str(inb.sender or "").strip().lower()
+    if not sender:
+        return None
+    inb_dt = inb.date.astimezone(timezone.utc) if getattr(inb, "date", None) else None
+    thread_sent = []
+    for m in external or ():
+        rcpts = {str(r).strip().lower() for r in (m[1] or ())}
+        if sender in rcpts and getattr(m[0], "astimezone", None):
+            thread_sent.append(m[0].astimezone(timezone.utc))
+    latest_sent = max(thread_sent, default=None)
+    latest_inb = inb_dt
+    for m in inbox_msgs or ():
+        if str(getattr(m, "sender", "") or "").strip().lower() == sender and getattr(m, "date", None):
+            mdt = m.date.astimezone(timezone.utc)
+            if inb_dt is not None and mdt > inb_dt and getattr(m, "message_id", None) != inb.message_id:
+                return "superseded: a newer inbound reply already arrived on this thread"
+            if latest_inb is None or mdt > latest_inb:
+                latest_inb = mdt
+    if latest_sent is not None:
+        if inb_dt is not None and latest_sent > inb_dt:
+            return "already answered: an outbound reply was sent after this inbound message"
+        if now is not None:
+            now_u = now.astimezone(timezone.utc)
+            if (now_u - latest_sent).total_seconds() < float(hours) * 3600.0 and (latest_inb is None or latest_sent >= latest_inb):
+                return f"recent outbound: a reply went out within {int(hours)}h with no newer inbound"
+    return None
+
+
 def check_reply(inb: Inbound, body: str, *, rec: dict[str, Any] | None, io: Any, st: dict[str, Any], now: datetime, auto: bool, state: str | None = None,
                 price_ok: bool = False, phone_ok: bool = False) -> ReplyResult:
     """Every send-time gate for one reply. `auto` makes it stricter (price-free, send window, mailbox not paused); a manual reply keeps 8 AM-8 PM ET."""
@@ -896,6 +933,9 @@ def check_reply(inb: Inbound, body: str, *, rec: dict[str, Any] | None, io: Any,
     since = now.astimezone(timezone.utc) - timedelta(hours=24)
     own = set(io.own_addresses())
     external = [m for m in msgs if (set(m[1]) - own)]
+    if auto:
+        if anti := recent_manual_or_outbound_guard(inb, external=external, now=now):
+            bad.append(anti)
     replies = [m for m in external if m[0] >= since and re.match(r"(?i)\s*re\s*:", str(m[2] or ""))]
     if len(replies) >= REPLY_CAP_24H:
         bad.append(f"mailbox reply cap reached ({len(replies)} replies in 24 h, limit {REPLY_CAP_24H})")

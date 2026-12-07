@@ -254,7 +254,11 @@ def _record_refill(status: dict[str, Any], counts: dict[str, Any], now: datetime
     status["last_refill_at"] = na.utc_iso(now)
     status["last_refill"] = {k: v for k, v in counts.items() if isinstance(v, (int, str, bool)) and k not in ("budget",)}
     provider = str(counts.get("provider") or "")
-    if provider in ("refused", "rate_limited", "paused", "failing"):
+    eligible_after = int(counts.get("eligible_after") if counts.get("eligible_after") is not None else status.get("eligible") or 0)
+    if eligible_after < 50:
+        # Never lock out refills for 90+ minutes when the queue is critically low: retry next 10-min timer tick.
+        status.pop("refill_wait_until", None)
+    elif provider in ("refused", "rate_limited", "paused", "failing"):
         status["refill_wait_until"] = na.utc_iso(now + PROVIDER_COOLDOWN)
     elif int(counts.get("appended") or 0) < 3 and not counts.get("skipped"):
         status["refill_wait_until"] = na.utc_iso(now + SUPPLY_COOLDOWN)
@@ -305,8 +309,9 @@ def tick(now: datetime) -> dict[str, Any]:
         status["last_buyers"] = blitz_round(market)
     if eligible < plan["target"]:
         night = plan["shift"] == "NIGHT"
-        counts = refill_once(now, plan["target"], min(100, plan["target"] - eligible) if night else 40,
-                             NIGHT_REFILL_SECONDS if night else DAY_REFILL_SECONDS)
+        max_new = min(100, plan["target"] - eligible) if (night or eligible < 50) else 40
+        budget_s = NIGHT_REFILL_SECONDS if night else (20 * 60 if eligible < 50 else DAY_REFILL_SECONDS)
+        counts = refill_once(now, plan["target"], max_new, budget_s)
         _record_refill(status, counts, now)
         if "eligible_after" in counts:
             status["eligible"] = counts["eligible_after"]

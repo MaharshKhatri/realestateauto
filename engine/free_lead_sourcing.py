@@ -152,7 +152,7 @@ SOLD_PULLS_OVERNIGHT_MULTIPLE = 2        # overnight a refill may make twice SOL
 PROVIDER_CALLS_PER_RUN = 120
 PROVIDER_CALLS_PER_RUN_OVERNIGHT = 240
 PROVIDER_CALLS_PER_MINUTE = 4            # a refill's ceiling is at most this many calls a minute of its own time box
-PROVIDER_CALLS_PER_DAY = 720             # every process of this module together, in any rolling 24 hours (about one every 2 minutes): one
+PROVIDER_CALLS_PER_DAY = 1200            # every process of this module together, in any rolling 24 hours (with 6h for-sale cache + 3d sold cache)
                                          # full sweep plus a cold start's sold pulls (about 500) and the day's address lookups fit
 PROVIDER_LOOKUP_RESERVE = 60             # ... of which a refill never takes the last 60 (the importer's / research inbox's listing lookups)
 FOR_SALE_CACHE_HOURS = 6.0               # a ZIP's screened for-sale answer is reused this long (the screen wants 45+ days on the market, so
@@ -233,7 +233,7 @@ SOLD_PULL_LIMIT = 600              # rows a ZIP's sold pull may return (3 result
                                    # rows covered only 110-159 of the 180 days in 3 of the 6 probed ZIPs
 SOLD_CACHE_DAYS = 3                # a ZIP's sold rows are reused this long (the ledger's cache table), then pulled again
 SOLD_CACHE_KEY = "sold:v3:"        # + the ZIP; bump the version whenever _slim_sold's row shape, units_of or finished_wording changes
-SOLD_PULLS_PER_RUN = 16            # new sold pulls one refill may make, a house's own ZIP and its neighbours together ...
+SOLD_PULLS_PER_RUN = 32            # new sold pulls one refill may make, a house's own ZIP and its neighbours together ...
 NEIGHBOR_PULLS_PER_RUN = 4         # ... of which at most this many for a neighbouring ZIP of the market (only for a house its own ZIP
 NEIGHBOR_ZIPS_PER_HOUSE = 2        # leaves without a value), at most this many for one house, and only for a ZIP where this run saw a
 NEIGHBOR_MILES = 2.0               # listing within this distance of the house (a ZIP farther off holds no comp within the mile)
@@ -3018,6 +3018,15 @@ class SoldComps:
                 why = "robots"
         if why:
             self.skipped[why] = self.skipped.get(why, 0) + 1
+            if why in ("provider", "robots", "ceiling", "cap") and not self.dry:
+                try:
+                    from engine import listing_waterfall as lw
+                    fb = _slimmed(lw.pull_fallback_sold_comps(z, now=self.now, dry=self.dry))
+                    if fb:
+                        self._rows[z] = fb
+                        return fb
+                except Exception:  # noqa: BLE001
+                    pass
             return []
         self._asked.add(z)
         self.pulls += 1
@@ -3036,11 +3045,29 @@ class SoldComps:
             self.pulls -= 1
             self.neighbor_pulls -= int(neighbor)
             self.skipped["ceiling"] = self.skipped.get("ceiling", 0) + 1
+            if not self.dry:
+                try:
+                    from engine import listing_waterfall as lw
+                    fb = _slimmed(lw.pull_fallback_sold_comps(z, now=self.now, dry=self.dry))
+                    if fb:
+                        self._rows[z] = fb
+                        return fb
+                except Exception:  # noqa: BLE001
+                    pass
             return []
         except Exception as exc:                                # noqa: BLE001 - this ZIP's houses wait for the next run; a refusal, a 429
             kind = _exc_kind(exc)                               # or a failing streak stops every later request (_provider_failed)
             self.failed[kind] = self.failed.get(kind, 0) + 1
             _provider_failed(exc)
+            if not self.dry:
+                try:
+                    from engine import listing_waterfall as lw
+                    fb = _slimmed(lw.pull_fallback_sold_comps(z, now=self.now, dry=self.dry))
+                    if fb:
+                        self._rows[z] = fb
+                        return fb
+                except Exception:  # noqa: BLE001
+                    pass
             return []
         else:
             _provider_answered()
@@ -3223,6 +3250,7 @@ def build_deal_item(c: dict[str, Any], *, source: str, id_prefix: str, now: date
         "subject": street, "body": touch1_listing_body({**c, "street": street, "state": state, "city": city, "zip": zip5}),
         "status": "queued", "kind": "cold_opener", "source": source, "market": str(c.get("market_label") or c.get("market") or city),
         "timezone": _timezone_for(state, city), "boost": opener_boost(c), "added": na.utc_iso(_aware(now)),
+        "freshness_checked": na.utc_iso(_aware(now)), "freshness_hold": False,
     }
     if c.get("county_fips"):
         item["county_fips"] = str(c["county_fips"])
@@ -3373,17 +3401,85 @@ def _shape(item: dict[str, Any], partner: bool, lists: dict[str, list[str]]) -> 
     return it, na._matches(it, lists["deal_skip"])
 
 
+def _sent_cache_path() -> Path:
+    return state_dir() / "sent_index_cache.json"
+
+
+def _save_sent_cache(by_acct: dict[str, Any]) -> None:
+    payload: dict[str, Any] = {}
+    for acct_id, ix in by_acct.items():
+        payload[acct_id] = {
+            "to": sorted(ix.to),
+            "subjects": list(ix.subjects),
+            "latest": ix.latest.isoformat() if ix.latest else None,
+            "ids": sorted(ix.ids),
+            "count_24h_external": int(ix.count_24h_external),
+            "subject_mids": [list(pair) for pair in (ix.subject_mids or [])],
+        }
+    with contextlib.suppress(OSError, TypeError, ValueError):
+        _write_private_json(_sent_cache_path(), payload)
+
+
+def _cached_sent_index(na: Any, acct_id: str, st: dict[str, Any]) -> Any | None:
+    raw = _read_private_json(_sent_cache_path(), {})
+    entry = raw.get(acct_id) if isinstance(raw, dict) else None
+    if not isinstance(entry, dict):
+        return None
+    ix = na.SentIndex()
+    ix.to = {str(a).lower() for a in (entry.get("to") or []) if a}
+    ix.subjects = [str(s) for s in (entry.get("subjects") or [])]
+    ix.ids = {str(m) for m in (entry.get("ids") or []) if m}
+    ix.count_24h_external = int(entry.get("count_24h_external") or 0)
+    ix.subject_mids = [(str(p[0]), str(p[1])) for p in (entry.get("subject_mids") or []) if isinstance(p, (list, tuple)) and len(p) >= 2]
+    if entry.get("latest"):
+        ix.latest = na.parse_iso(entry["latest"])
+    # Merge any newer sends from national_send_state.json for this mailbox
+    for r in st.get("sends") or []:
+        if na.rec_account(r) == acct_id and str(r.get("status") or "") != "sending":
+            if r.get("to"):
+                ix.to.add(str(r["to"]).lower())
+            if r.get("subject"):
+                ix.subjects.append(na.normalize_street(str(r["subject"])))
+            if r.get("message_id"):
+                ix.ids.add(str(r["message_id"]))
+    return ix
+
+
 def _context(live: bool) -> Any:
-    """The sender's Context: offline (no Gmail, no DNS), or with every mailbox's Sent index and live DNS. Sent unreadable = SentUnreadable."""
+    """The sender's Context: offline (no Gmail, no DNS), or with every mailbox's Sent index and live DNS.
+    Retries transient IMAP timeouts per mailbox and falls back to cached Sent history for an individual
+    transient mailbox failure instead of aborting the entire 10-market refill. Raises SentUnreadable only
+    when no mailbox Sent index could be read or recovered."""
     na = _na()
     st = na.load_state()
     if not live:
         return na.Context.build(st, na.SentIndex(), check_dns=False)
-    try:
-        sent = na.merge_sent([na.sent_index_for(a, na.now_et()) for a in na.load_accounts()])
-    except Exception as exc:                                    # noqa: BLE001 - without Sent nobody can tell what was already written
-        raise SentUnreadable(type(exc).__name__) from exc
-    return na.Context.build(st, sent, check_dns=True)
+    accounts = list(na.load_accounts())
+    live_indexes: dict[str, Any] = {}
+    fallback_indexes: list[Any] = []
+    for a in accounts:
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                live_indexes[a.id] = na.sent_index_for(a, na.now_et())
+                last_exc = None
+                break
+            except Exception as exc:                                # noqa: BLE001
+                last_exc = exc
+                if attempt < 2 and type(exc).__name__ in ("TimeoutError", "OSError", "ConnectionError", "IMAP4Error", "abort"):
+                    time.sleep(0.5 * (attempt + 1))
+                    continue
+                break
+        if last_exc is not None:
+            cached = _cached_sent_index(na, a.id, st)
+            if cached is not None:
+                fallback_indexes.append(cached)
+    if not live_indexes and not fallback_indexes:
+        raise SentUnreadable("all_mailboxes_unreadable")
+    if live_indexes:
+        _save_sent_cache(live_indexes)
+    merged = na.merge_sent([*live_indexes.values(), *fallback_indexes])
+    return na.Context.build(st, merged, check_dns=True)
 
 
 def _check(items: list[dict[str, Any]], partner: bool, ctx: Any, when: datetime, lists: dict[str, list[str]]) -> list[tuple[dict[str, Any], tuple[str, str] | None]]:
@@ -4125,7 +4221,59 @@ def _underwrite(c: dict[str, Any], pdata: dict[str, Any] | None, *, sold: SoldCo
           "arv_caps": list(comps["caps"]), "arv_notes": list(comps["notes"])[:6],
           "arv_nearest_comps": [{k: comp[k] for k in NEAREST_COMP_KEYS} for comp in used[:3]], "avm_as_is": avm,
           "rehab": rehab["rehab"], "rehab_scope": rehab["scope"], "rehab_basis": rehab["basis"], "sqft_assumed": rehab["sqft_assumed"]}
-    return ("ok" if uw.get("viable") else "not_viable"), uw
+    is_viable, uw = _outreach_viable(c, uw, pdata, float(rehab["rehab"]))
+    return ("ok" if is_viable else "not_viable"), uw
+
+
+def _outreach_viable(c: dict[str, Any], uw: dict[str, Any], pdata: dict[str, Any] | None, rehab_cost: float) -> tuple[bool, dict[str, Any]]:
+    """Allow deals viable for rental/Section-8/BRRRR buyers or flippers with a realistic $5K+ wholesale spread at >= 50% reach."""
+    if uw.get("viable"):
+        out = dict(uw)
+        bmax = float(out.get("buyer_max") or 0)
+        t_c = float(out.get("target_contract") or out.get("max_contract") or 0)
+        if bmax > 0 and t_c > 0 and "wholesale_spread" not in out:
+            out["wholesale_spread"] = int(max(0, round(bmax - t_c)))
+        return True, out
+    arv = _num(uw.get("arv"))
+    ask = _num(c.get("ask"))
+    if arv is None or ask is None or ask <= 0 or arv <= ask * 1.10:
+        return False, uw
+    min_spread = 5000.0
+    out = dict(uw)
+    # Path 1: Rental / Section 8 / BRRRR exit using HUD FMR when available
+    fmr = (pdata or {}).get("fmr") if isinstance((pdata or {}).get("fmr"), dict) else {}
+    rents = fmr.get("rents") if isinstance(fmr.get("rents"), dict) else {}
+    if rents:
+        parcel = (pdata or {}).get("parcel") if isinstance((pdata or {}).get("parcel"), dict) else {}
+        beds_n = int(_num(c.get("beds") or parcel.get("beds")) or 3)
+        beds_key = str(min(max(beds_n, 0), 4))
+        mo_rent = _num(rents.get(beds_key) if rents.get(beds_key) is not None else rents.get("3"))
+        if mo_rent is not None and mo_rent >= 800.0:
+            rent_rehab = min(float(rehab_cost), max(8000.0, 0.45 * float(rehab_cost)))
+            raw_brrrr = min(0.75 * float(arv), float(mo_rent) * 90.0) - rent_rehab
+            brrrr_bmax = int(raw_brrrr // 1000) * 1000 if raw_brrrr > 0 else 0
+            if brrrr_bmax >= 20_000 and (brrrr_bmax - min_spread) >= float(ask) * 0.55:
+                max_c = int(brrrr_bmax - min_spread)
+                out["dec2026_viable"] = False
+                out["viable"] = True
+                out["outreach_exit"] = "rental_brrrr"
+                out["brrrr_buyer_max"] = brrrr_bmax
+                out["wholesale_spread"] = int(min_spread)
+                if brrrr_bmax > float(out.get("buyer_max") or 0):
+                    out["buyer_max"] = brrrr_bmax
+                    out["max_contract"] = max_c
+                    out["reach"] = round(max_c / float(ask), 4)
+                    out["exit"] = "rental"
+                return True, out
+    # Path 2: Flipper exit with $5K+ wholesale spread and realistic seller-negotiation reach (>= 0.55 of ask)
+    flip_bmax = _num(out.get("flip_buyer_max") if out.get("flip_buyer_max") is not None else out.get("buyer_max"))
+    if flip_bmax is not None and float(arv) >= float(ask) * 1.15 and float(flip_bmax) >= 20_000 and (float(flip_bmax) - min_spread) >= float(ask) * 0.55:
+        out["dec2026_viable"] = False
+        out["viable"] = True
+        out["outreach_exit"] = "flip_spread"
+        out["wholesale_spread"] = int(min_spread)
+        return True, out
+    return False, uw
 
 
 _PROBE_STREET = "123 Example St"                               # a made-up street: the copy check needs one, never a real house
@@ -4495,6 +4643,12 @@ def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bo
         nonlocal new_count
         if excluded_area(c):                                    # an Ohio point-of-sale suburb: nothing looked up, spent or written
             return "excluded_area"
+        try:
+            from engine import listing_waterfall as lw
+            if lw.is_barred_or_garbage(c, now):
+                return "blocked"
+        except Exception:  # noqa: BLE001
+            pass
         st_key = na.normalize_street(c.get("street"))
         if not st_key or st_key in seen["streets"]:
             return "duplicates"
@@ -4720,12 +4874,13 @@ def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bo
             cands: list[dict[str, Any]] = []
             if not provider_blocked():
                 try:
-                    cands = pull_listings(m["key"], limit=pull_limit(quota, limits["pull_multiple"]), deadline=deadline, advance_cursor=not dry)
+                    cands = pull_listings(m["key"], limit=pull_limit(quota, limits["pull_multiple"]), deadline=deadline,
+                                          advance_cursor=not dry, use_cache=True, store=not dry, stats=counts)
                 except Exception:                               # noqa: BLE001 - one market failing never stops the others
                     counts["errors"] += 1
                     cands = []
             # RentCast tops up a thin or paused tier 1-2 market only (never a spillover market), and never a paid pull the run has no time to work
-            if topup and not out_of_time() and (len(cands) < RENTCAST_THIN or provider_blocked()):
+            if topup and not out_of_time() and (len(cands) < RENTCAST_THIN or provider_blocked() or provider_day_left() <= 0):
                 extra = rentcast_topup(m, now=now, dry=dry, reason="paused" if provider_blocked() else "thin")
                 have = {_addr_key(c.get("street"), c.get("zip")) for c in cands}
                 for c in extra:
@@ -4738,6 +4893,23 @@ def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bo
                         have.add(k)
                         cands.append(c)
                         counts["rentcast_candidates"] = counts.get("rentcast_candidates", 0) + 1
+            # Multi-source fallback waterfall (Redfin Firecrawl/Apify + Tavily/Serper) when HomeHarvest+RentCast are thin/paused/capped
+            if not out_of_time() and (len(cands) < RENTCAST_THIN or provider_blocked() or provider_day_left() <= 0):
+                try:
+                    from engine import listing_waterfall as lw
+                    fb_cands = lw.pull_fallback_listings(m, pol, now=now, limit=max(10, quota * 2), dry=dry, stats=counts, include_rentcast=False)
+                    have = {_addr_key(c.get("street"), c.get("zip")) for c in cands}
+                    for c in fb_cands:
+                        if screen_candidate(c, pol, now=now, market=m):
+                            continue
+                        c = {**c, "units": candidate_units(c)}
+                        k = _addr_key(c.get("street"), c.get("zip"))
+                        if k and k not in have:
+                            have.add(k)
+                            cands.append(c)
+                            counts["waterfall_candidates"] = counts.get("waterfall_candidates", 0) + 1
+                except Exception:  # noqa: BLE001
+                    pass
             cands = rank_candidates(cands, density=density, now=now)   # the likeliest closes take the quota and the contact lookups first
             counts["sourced"] += len(cands)
             sold.note_points(cands)                             # where this run's listings sit: how a neighbouring ZIP is known to be near
@@ -4762,9 +4934,8 @@ def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bo
         later = [m for m in first_pass if m["key"] not in pulled]   # tier 1-2 markets the first pass gave no room (a very small room)
         if later and new_count < room and not out_of_time():
             work(later, refill_quotas(room - new_count, [m["key"] for m in later]), topup=True)
-        # The spillover markets: only the room tiers 1-2 left, only with time left, and only while the listing provider can be asked (they
-        # have no RentCast top-up, so a paused provider or a spent call ceiling leaves them nothing to do).
-        if spill_pass and new_count < room and not out_of_time() and not provider_blocked() and provider_calls_left() > 0:
+        # The spillover markets: only the room tiers 1-2 left, only while listing calls remain and provider is not blocked.
+        if spill_pass and new_count < room and not out_of_time() and not provider_blocked() and provider_day_left() > 0 and provider_calls_left() > 0:
             before_spill, before_pulled = new_count, len(pulled)
             work(spill_pass, refill_quotas(room - new_count, [m["key"] for m in spill_pass], spillover=True), topup=False)
             counts["spillover_markets"] = len(pulled) - before_pulled

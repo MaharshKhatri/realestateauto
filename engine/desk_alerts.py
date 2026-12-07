@@ -31,7 +31,11 @@ def emit(kind, entity, body, *, deliver=None):
         else:
             from engine.auto_negotiator import _na
             na = _na()
-            to = os.environ.get("HUMAN_ACTION_MAIL_TO") or "khatrimaharsh@gmail.com"
+            to = (
+                os.environ.get("OPERATOR_ALERT_EMAIL")
+                or os.environ.get("HUMAN_ACTION_MAIL_TO")
+                or "khatrimaharsh@gmail.com"
+            ).strip()
             msg, _ = na.build_message(to, f"[{kind}] {entity}", body, cold=False)
             msg.replace_header("Message-ID", mid)
             na.send_smtp(msg)

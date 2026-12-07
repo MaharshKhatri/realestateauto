@@ -1493,6 +1493,18 @@ def _route(c: Ctx, decision: dict[str, Any], v: Validation, facts: dict[str, Any
         log_event(st, now, rec, inb, intent, "no_reply", note=f"wait; followup {d.get('followup')}")
         return "ai_courtesy"
     if action in ESCALATE_TAGS:
+        conf = float(d.get("confidence") or 0.0)
+        raw_draft = decision["reply"]["body"].strip() if isinstance(decision.get("reply"), dict) else ""
+        if action == "ESCALATE_REVIEW" and conf >= 0.85 and raw_draft:
+            try:
+                from engine import anthropic_dispo_brain as brain
+                ok_t1, _why_t1 = brain.is_tier1_autonomous_reply(
+                    c.core, raw_draft, confidence=conf, state=c.state, track="partner" if c.track == "buyer_partner" else "deal", now=now,
+                )
+            except Exception:  # noqa: BLE001
+                ok_t1 = False
+            if ok_t1 and v.rendered:
+                return _deliver(c, v.rendered, raw_draft, [], "SEND_PRICE_FREE_REPLY", intent, rng, verdict, decision=decision, v=v)
         if action == "ACCEPT_AND_ESCALATE":
             subject, body = packet_ready_to_sign(c, decision, v.derived, facts)
             tag, act = "READY-TO-SIGN", "ready_to_sign"

@@ -6,11 +6,199 @@ import json
 import os
 import re
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
 
 from engine import anthropic_client as ac, bandit_optimizer as bandit, closing_packet, deal_ledger as ledger
 from engine import deal_underwriting, desk_alerts, desk_dispatch, desk_state, dispo_research, outreach_policy, priority_directives as pd
 from engine.auto_negotiator import _na
 from scripts import import_research_pack as packs
+
+TIER1_AUTO_CONFIDENCE = 0.85
+
+_TIER1_DISCOVERY_RE = re.compile(
+    r"(?i)\b(?:vacant|occupied|occupancy|rent(?:al|ed|s)?|tenant|lease|roof|hvac|furnace|ac\b|a/c|plumbing|electrical|"
+    r"water heater|foundation|seller(?:'s)?\s+(?:net|floor|lowest|bottom|price|asking|number|timeline)|"
+    r"interior\s+photos?|photos?|pictures?|walkthrough|walk-?through|video|lockbox|lock\s*box|access|combo|"
+    r"principal|double[- ]?clos\w*|direct\s+(?:purchase|buyer)|assign)\b"
+)
+_TIER1_BINDING_DRAFT_RE = re.compile(
+    r"(?i)(?:\$\s*\d|\b\d{1,3},\d{3}\b|\b\d{2,3}\s?k\b|"
+    r"\b(?:i\s+accept|we\s+accept|sign(?:ed|ing)?\s+(?:the\s+)?(?:psa|contract|agreement)|"
+    r"wir(?:e|ing)\s+(?:the\s+)?(?:emd|earnest|deposit)|non-?refundable\s+(?:emd|deposit)|"
+    r"attach(?:ed|ing)\s+(?:the\s+)?(?:psa|contract|offer))\b)"
+)
+_TIER1_ESCALATE_INBOUND_RE = re.compile(
+    r"(?i)\b(?:lien|title\s+(?:issue|defect|problem|cloud)|quiet\s+title|probate|foreclos\w*|short\s+sale|"
+    r"bankruptcy|judgment|lawsuit|litigation|attorney\s+general|cease\s+and\s+desist|sue\s+you|"
+    r"wire\s+(?:instructions?|emd)|sign(?:ed)?\s+(?:psa|contract|agreement)|"
+    r"stop\b|unsubscribe|remove\s+me|do\s+not\s+contact|take\s+me\s+off|leave\s+me\s+alone)\b"
+)
+
+
+def is_tier1_autonomous_reply(
+    their_text: str,
+    draft_body: str,
+    *,
+    confidence: float | None = None,
+    state: str = "",
+    track: str = "deal",
+    now: datetime | None = None,
+) -> tuple[bool, str]:
+    """Return (True, 'tier1_ok') if a reply may auto-send without human approval.
+
+    Requires confidence >= 0.85 and strictly non-binding discovery, lockbox/walkthrough
+    acknowledgment, or direct-principal / double-close reframing of 'no wholesalers / no assignments'.
+    Never allows binding offer prices, PSA signing, EMD wiring, legal/title defects, or STOP/hostile threads.
+    """
+    if confidence is None or float(confidence) < TIER1_AUTO_CONFIDENCE:
+        return False, "confidence_below_0.85"
+    body = (draft_body or "").strip()
+    if not body:
+        return False, "empty_draft"
+    theirs = (their_text or "").strip()
+    if _TIER1_ESCALATE_INBOUND_RE.search(theirs) or ledger.HOSTILE.search(theirs) or ledger.DEAD.search(theirs):
+        return False, "inbound_requires_escalation_or_stop"
+    if _na().is_opt_out(theirs):
+        return False, "inbound_opt_out"
+    if _TIER1_BINDING_DRAFT_RE.search(body):
+        return False, "draft_contains_binding_price_psa_or_emd"
+    if _TIER1_ESCALATE_INBOUND_RE.search(body):
+        return False, "draft_touches_legal_or_stop"
+    if not _TIER1_DISCOVERY_RE.search(body):
+        return False, "draft_not_tier1_discovery_or_reframe"
+    st = (state or "").strip().upper()
+    if track != "partner" and st and not outreach_policy.seller_allowed(st, now or datetime.now(timezone.utc)):
+        return False, "state_blocked"
+    return True, "tier1_ok"
+
+
+def tier1_reframe_draft(first: str, street: str, *, their_text: str = "") -> str:
+    """Concise non-binding Tier-1 draft for discovery, lockbox access, or 'no wholesalers/assignments' reframing."""
+    who = (first or "there").strip()
+    where = f" on {street}" if street else ""
+    if re.search(r"(?i)\bno\s+(?:assign\w*|wholesal\w*)\b|\bnot\s+assignable\b", their_text or ""):
+        return (
+            f"Hi {who},\n\n"
+            f"Understood, thank you for being direct. I'm buying directly as a principal via a standard closing or double close, "
+            f"not asking to assign or market your contract{where}. Is the property vacant or tenant-occupied, and what is the seller's bottom-line net?"
+        )
+    if re.search(r"(?i)\b(?:lockbox|combo|walk[- ]?through|access|showing)\b", their_text or ""):
+        return (
+            f"Hi {who},\n\n"
+            f"Thank you for the access details{where}. Before I coordinate an inspector walkthrough, could you share interior photos or a short video, "
+            "the ages of the roof and HVAC, and whether it is vacant or occupied?"
+        )
+    return (
+        f"Hi {who},\n\n"
+        f"Thanks for getting back to me{where}. To review it carefully, is it vacant or tenant-occupied (and what is the rent if leased), "
+        "what condition are the roof, HVAC, plumbing and electrical in, and what does the seller need to net as-is?"
+    )
+
+
+def triage_and_release_tier1_approvals(
+    now: datetime,
+    *,
+    io: Any = None,
+    st_main: dict[str, Any] | None = None,
+    idx: Any = None,
+    dry: bool = False,
+) -> dict[str, int]:
+    """Auto-send qualifying Tier-1 pending drafts (confidence >= 0.85, non-binding discovery/access/reframe)."""
+    from engine import auto_negotiator as an
+    na = _na()
+    ctl = an.control()
+    if not ctl.get("enabled") or ctl.get("mode") not in ("live", "full_autonomous"):
+        return {"checked": 0, "sent": 0}
+    if not na.reply_window_open(now):
+        return {"checked": 0, "sent": 0}
+    st_main = st_main if st_main is not None else na.load_state()
+    if io is None:
+        io = an.GmailIO()
+    if idx is None:
+        idx = an.build_index(st_main, na.load_queue(), [])
+    out = {"checked": 0, "sent": 0, "superseded": 0}
+    own = set(io.own_addresses())
+    sent_cache: dict[str, list[tuple]] = {}
+    inbox_cache: dict[str, list[Any]] = {}
+    ceo_path = Path(__file__).resolve().parent.parent / "state" / "ceo_conversations.json"
+    ceo_conv: dict[str, Any] = {}
+    if ceo_path.exists():
+        try:
+            ceo_conv = json.loads(ceo_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            ceo_conv = {}
+    for item in an.load_approvals().get("items") or []:
+        if item.get("status") != "pending" or item.get("kind") == "escalation":
+            continue
+        reasons_txt = " ".join(str(r) for r in (item.get("reasons") or []))
+        if re.search(r"\b(V\d+|validator|fallback|error|manual|legal|stop)\b", reasons_txt, re.I):
+            continue
+        out["checked"] += 1
+        inb = an.inbound_from_approval(item)
+        mb = inb.mailbox
+        if mb not in sent_cache:
+            try:
+                sent_cache[mb] = [m for m in io.sent_messages(mb) if (set(m[1]) - own)]
+            except Exception:  # noqa: BLE001
+                sent_cache[mb] = []
+        if mb not in inbox_cache and hasattr(io, "fetch"):
+            try:
+                inbox_cache[mb] = list(io.fetch(mb, "inbox", 3))
+            except Exception:  # noqa: BLE001
+                inbox_cache[mb] = []
+        why_sup = an.recent_manual_or_outbound_guard(
+            inb, external=sent_cache[mb], inbox_msgs=inbox_cache.get(mb), now=now,
+        )
+        if not why_sup and item.get("conv") and item["conv"] in ceo_conv:
+            c_last = na.parse_iso(ceo_conv[item["conv"]].get("last_date"))
+            if c_last is not None and getattr(inb, "date", None) and c_last > inb.date:
+                why_sup = "superseded: conversation moved forward after this draft"
+        if why_sup:
+            if not dry:
+                an.update_approval(item["id"], status="superseded", note=why_sup)
+            out["superseded"] += 1
+            continue
+        llm = item.get("llm") if isinstance(item.get("llm"), dict) else {}
+        conf = None
+        dec_str = str(llm.get("decision") or "")
+        if m := re.search(r"confidence\s+([0-9]+(?:\.[0-9]+)?)", dec_str):
+            conf = float(m.group(1))
+        elif isinstance(llm.get("confidence"), (int, float)):
+            conf = float(llm["confidence"])
+        elif str(item.get("scenario") or "").startswith(("AUTO_QUAL", "NO_ASSIGNMENTS", "CEO_ASK_MEDIA", "CEO_ASK_FACTS")):
+            conf = 0.85
+        ok, _why = is_tier1_autonomous_reply(
+            str(item.get("their") or ""),
+            str(item.get("body") or ""),
+            confidence=conf,
+            state=str(item.get("state") or ""),
+            track=str(item.get("track") or "deal"),
+            now=now,
+        )
+        if not ok:
+            continue
+        if dry:
+            out["sent"] += 1
+            continue
+        res = an.send_reply(
+            inb,
+            str(item.get("body") or ""),
+            io=io,
+            st=st_main,
+            idx=idx,
+            now=now,
+            auto=True,
+            scenario=f"TIER1_{item.get('scenario') or 'DISCOVERY'}",
+            state=str(item.get("state") or ""),
+        )
+        if res.ok:
+            an.update_approval(item["id"], status="sent", note="auto-sent by Tier-1 discovery triage")
+            out["sent"] += 1
+        elif any(p.startswith(("already answered", "superseded", "recent outbound")) for p in res.problems):
+            an.update_approval(item["id"], status="superseded", note="; ".join(res.problems)[:160])
+            out["superseded"] += 1
+    return out
 
 
 def registry():
@@ -184,6 +372,9 @@ def prune(now, limit=150):
         status = " ".join(str(listing.get(k) or "").lower().replace("_", " ") for k in ("status", "mls_status")).strip()
         if not status:
             status = sourcing_waterfall.listing_status(row, now)
+        provider_unavailable = not status and (fls.provider_blocked() or fls.provider_day_left() <= 0)
+        if provider_unavailable:
+            continue
         inactive = bool(re.search(r"pending|contingent|sold|off.market|withdrawn|under contract", status))
         active = not inactive and bool(re.search(r"\bactive\b|\bfor sale\b", status))
         report = {"freshness_hold": not active, "freshness_checked": now.isoformat(), "listing_inactive": inactive}
@@ -284,6 +475,10 @@ def tick(now, *, dry=False, limit=3):
         update_directives(ledger.doc()["deals"].values())
         from engine import sms_transport
         summary["sms"] = sms_transport.tick(now,limit=limit)
+        try:
+            summary["tier1_released"] = triage_and_release_tier1_approvals(now, st_main=na.load_state())
+        except Exception as exc:  # noqa: BLE001
+            summary["tier1_release_error"] = type(exc).__name__
     return summary
 
 
