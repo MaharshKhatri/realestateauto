@@ -1,0 +1,23 @@
+[Unit]
+StartLimitIntervalSec=600
+StartLimitBurst=3
+Description=Refresh operator and mailbox telemetry
+After=network-online.target
+ConditionPathExists=@HOME@/realestateauto/data/CLOUD_ACTIVE
+ConditionPathExists=!@HOME@/realestateauto/data/MAC_ACTIVE
+
+[Service]
+Type=oneshot
+User=@USER@
+WorkingDirectory=@HOME@/realestateauto
+Environment=TZ=America/New_York
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=-/etc/autonomous-acquisitions.env
+ExecStart=@HOME@/realestateauto/.venv/bin/python scripts/operator_digest.py
+TimeoutStartSec=4min
+MemoryMax=500M
+Restart=on-failure
+RestartSec=15
+Nice=8
+UMask=0077
+NoNewPrivileges=true

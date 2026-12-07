@@ -19,7 +19,8 @@ ZONE = {"CA": "Los_Angeles", "OR": "Los_Angeles", "WA": "Los_Angeles", "NV": "Lo
         "TX": "Chicago", "AL": "Chicago", "TN": "Chicago", "WI": "Chicago", "LA": "Chicago",
         "IL": "Chicago", "MO": "Chicago", "IA": "Chicago", "NE": "Chicago", "OK": "Chicago",
         "ND": "Chicago", "MN": "Chicago", "KS": "Chicago", "AR": "Chicago", "MS": "Chicago",
-        "HI": "Honolulu", "AK": "Anchorage"}
+        "HI": "Honolulu", "AK": "Anchorage", "ID": "Boise", "WY": "Denver",
+        "SD": "Chicago"}
 EAST = set("ME NH VT MA CT RI NY PA NJ OH MI IN KY VA WV NC SC GA FL DC MD DE".split())
 EMPTY_FIELD = re.compile(r"\b(?:hi|hello|dear)\s*[,!]|{{|}}|\[\s*(?:name|agent|street|address|phone|insert|buyer|seller|zip)[^\]]*\]", re.I)
 FORBIDDEN = re.compile(r"\b(?:student|my classes|my class|my exams?|after class|college exams?)\b|<img\b|https?://(?:bit\.ly|tinyurl\.com|t\.co)/", re.I)
@@ -34,12 +35,16 @@ def matrix():
     return yaml.safe_load((ROOT / "config/state_compliance.yaml").read_text())
 
 
-def seller_allowed(state, when=None):
+def seller_allowed(state, when=None, *, attorney_cleared=False):
     state = str(state or "").upper()
     policy = matrix()
     effective = policy["effective_blocks"].get(state)
-    day = when.date() if isinstance(when, datetime) else when or date.today()
-    return (state in policy["seller_allow"] and state not in HARD_BLOCK and state not in policy["seller_block"]
+    if isinstance(when, datetime):
+        day = when.astimezone(zone_for({"state": state}) or ZoneInfo("America/New_York")).date()
+    else:
+        day = when or datetime.now(ZoneInfo("America/New_York")).date()
+    listed = state in policy["seller_allow"] or (state in policy["seller_item_clearance"] and attorney_cleared is True)
+    return (listed and state not in HARD_BLOCK and state not in policy["seller_block"]
             and (not effective or day < date.fromisoformat(str(effective))))
 
 
@@ -49,6 +54,9 @@ def clean(text):
 
 def seller_copy(body, state):
     body = clean(body)
+    notice = matrix().get("written_disclosures",{}).get(state)
+    if notice and notice not in body:
+        body=body.rstrip()+"\n\n"+notice
     if state == "IN":
         pattern = r"\s+".join(map(re.escape, HEADER.split()))
         body = HEADER + "\n\n" + re.sub(pattern, "", body, flags=re.I).strip()
@@ -60,6 +68,17 @@ def copy_error(text):
         return "unfilled field, tracking or prohibited copy"
     if FINANCIAL.search(text):
         return "money or contract commitment requires signature review"
+    return ""
+
+
+def cold_error(subject, body):
+    problem=copy_error(clean(subject)+"\n"+clean(body))
+    if problem:
+        return problem
+    if re.search(r"https?://|\bwww\.|<\s*/?\s*(?:a|p|div|img|html|table|body|br)\b",subject+"\n"+body,re.I):
+        return "cold email must be plain text without links"
+    if not re.search(r"opt[- ]out|unsubscribe|no more|not (?:e-?mail|hear|contact)|stop (?:writing|emailing)",body,re.I):
+        return "natural opt-out line missing"
     return ""
 
 

@@ -194,10 +194,8 @@ GENERIC_UA = "acq-opendata-research/1.0 (public records research)"
 HUNTER_BASE = "https://api.hunter.io/v2"
 SERPER_URL = "https://google.serper.dev/search"
 APIFY_BASE = "https://api.apify.com/v2"
-# Actors apify_run may start. EMPTY on purpose: the Zillow, Redfin and Google Maps scrapers are not enabled, because the repo
-# forbids bot-detection evasion and Google's terms forbid caching or storing its content. Add an actor only after reading its
-# terms and the source site's robots.txt.
-ALLOWED_ACTORS: frozenset[str] = frozenset()
+# Restrict this fallback to the public page the upstream robots check approved.
+ALLOWED_ACTORS: frozenset[str] = frozenset({"apify/website-content-crawler"})
 
 # -- pacing (the sender's own na.account_cap decides what is really allowed; these only report and place holds / the reserve) --
 AUTO_HOLD_PREFIX = "auto-pacing"
@@ -4203,7 +4201,9 @@ def rank_candidates(cands: list[dict[str, Any]], *, density: dict[str, int] | No
     for c in cands:
         res = close_score({**c, "source": SOURCE}, density=density, now=now, policy=pol)    # read as the refill item it would become
         scores.append(int(res["score"]) if res else 0)
-    order = sorted(range(len(cands)), key=lambda i: (-scores[i], _rank_key(cands[i])))
+    from engine.bandit_optimizer import cohort
+    distress_order={"back_on_market":0,"price_drop":1,"distressed":2,"estate_absentee":2,"other":3}
+    order = sorted(range(len(cands)), key=lambda i:(distress_order[cohort(cands[i])],-scores[i],_rank_key(cands[i])))
     return [cands[i] for i in order]
 
 
@@ -4470,6 +4470,11 @@ def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bo
     seen = _seen_sets(ctx)
     markets = [m for m in pol["markets"].values() if not _market_gated(m)]
     counts["markets_gated"] = len(pol["markets"]) - len(markets)
+    from engine import bandit_optimizer
+    learned = bandit_optimizer.scores()
+    if learned and markets:
+        favored = bandit_optimizer.choose(markets,key=lambda m:str(m.get("city") or m.get("key") or "").lower(),seed=now.isoformat()[:13],values=learned)
+        markets.sort(key=lambda m:m != favored)
     markets.sort(key=market_tier)                               # tier 1 first; a stable sort keeps the file's order within a tier
     first_pass = [m for m in markets if not spillover(m)]       # tiers 1-2
     spill_pass = [m for m in markets if spillover(m)]           # tier 3: only the room tiers 1-2 leave

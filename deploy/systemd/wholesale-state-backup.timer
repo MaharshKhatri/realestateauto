@@ -1,0 +1,11 @@
+[Unit]
+Description=Back up active state and SQLite databases
+
+[Timer]
+OnCalendar=*-*-* 02:35:00 America/New_York
+Persistent=true
+AccuracySec=30s
+Unit=wholesale-state-backup.service
+
+[Install]
+WantedBy=timers.target

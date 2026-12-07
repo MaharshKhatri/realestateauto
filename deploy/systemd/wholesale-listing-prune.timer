@@ -1,0 +1,12 @@
+[Unit]
+Description=Recheck the active morning acquisition queue
+
+[Timer]
+OnCalendar=*-*-* 00..07:00/15:00 America/New_York
+OnCalendar=*-*-* 08..19:15:00 America/New_York
+Persistent=true
+AccuracySec=30s
+Unit=wholesale-listing-prune.service
+
+[Install]
+WantedBy=timers.target

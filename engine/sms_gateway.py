@@ -1824,6 +1824,8 @@ def create_app(
 
 
 def create_app_from_env() -> FastAPI:
+    from core.config import load_dotenv
+    load_dotenv()
     return create_app(SMSGateway.from_env())
 
 

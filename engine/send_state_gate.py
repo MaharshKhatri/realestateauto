@@ -233,6 +233,10 @@ def blocked_reason(state: Any, kind: str, body: str = "", rules: Rules | None = 
         return "state gate: the state rule file (config/state_profiles.yaml) could not be read: no state may be mailed until it is fixed"
     if st in rules.blocked:
         return f"state gate: {st} is a blocked state (no automated e-mail of any kind)"
+    if kind != BUYER_MARKETING:
+        from engine.outreach_policy import matrix, seller_allowed
+        if st in matrix()["effective_blocks"] and not seller_allowed(st, today):
+            return f"state gate: {st} is a blocked state as of {matrix()['effective_blocks'][st]}"
     entry = rules.entries.get(st)
     if entry is None:
         return (f"state gate: {st} has no entry in send_gate.states: it is refused until the operator adds it "

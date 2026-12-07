@@ -958,7 +958,7 @@ def _site_refused(run: _Run, url: str) -> bool:
                            or isinstance(fls._cached("ce:site_refused:" + site, run.now, max_age_days=HOST_REFUSED_DAYS), dict))
 
 
-def _page(run: _Run, url: str) -> tuple[str, str] | None:
+def _page(run: _Run, url: str, *, fresh: bool = False) -> tuple[str, str] | None:
     """(text, "jina" | "firecrawl") of one allowed page: the 30-day cache, else robots.txt first, then Jina Reader, else Firecrawl.
     A site that answered a reader with 401 / 403 / 429 / 451 refused us: the other reader is not sent, and nothing on that site is asked
     for again for HOST_REFUSED_DAYS ("page_blocked"). Another error status from the page itself ends the try too ("page_error": the other
@@ -967,7 +967,7 @@ def _page(run: _Run, url: str) -> tuple[str, str] | None:
         run.note("page_not_allowed")                                 # a denied / private / acting link is never fetched, whoever asks
         return None
     ck = "ce:page:" + url
-    hit = fls._cached(ck, run.now)
+    hit = None if fresh else fls._cached(ck, run.now)
     if isinstance(hit, dict) and isinstance(hit.get("text"), str):
         return hit["text"], str(hit.get("via") or "jina")
     if _site_refused(run, url):

@@ -1,0 +1,12 @@
+[Unit]
+Description=Coordinate active deal and buyer threads
+
+[Timer]
+OnBootSec=3min
+OnUnitInactiveSec=20min
+Persistent=true
+AccuracySec=30s
+Unit=wholesale-disposition.service
+
+[Install]
+WantedBy=timers.target

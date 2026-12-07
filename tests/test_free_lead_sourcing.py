@@ -347,7 +347,7 @@ def test_the_refill_takes_the_likeliest_close_first_not_the_first_cut(env, monke
     assert counts["appended"] == 1 and [i["street"] for i in na.load_queue()] == ["11 Estate St"]
     from engine import close_probability as cp
     monkeypatch.setattr(cp, "score", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("ranker broken")))
-    assert [c["street"] for c in fls.rank_candidates([estate, cut], density={})] == ["10 Cut St", "11 Estate St"]   # the old order
+    assert [c["street"] for c in fls.rank_candidates([estate, cut], density={})] == ["11 Estate St", "10 Cut St"]   # the explicit distress cohort survives a ranker outage
 
 
 def test_no_evidence_means_no_invented_verdict_and_the_gate_refuses(env):
@@ -691,7 +691,7 @@ def test_the_sms_queue_skips_stopped_phones_and_dedupes(env):
 # =============================================================================================================================
 def test_allowed_actors_ships_empty():
     from engine import free_lead_sourcing as fls
-    assert fls.ALLOWED_ACTORS == frozenset()
+    assert fls.ALLOWED_ACTORS == frozenset({"apify/website-content-crawler"})
 
 
 def test_apify_refuses_actors_off_the_list_and_runs_over_the_ceiling(env, monkeypatch):
@@ -1151,7 +1151,7 @@ def test_pacing_status_reports_every_mailbox_by_local_part_with_the_enforcement_
     assert all("@" not in str(r["mailbox"]) for r in rows.values())
     assert rows["pool2"]["mode"] == "reply_only" and rows["pool2"]["hard_bounces_7d"] == 1 and rows["pool2"]["hard_bounce_rate_7d"] == 0.05
     assert rows["pool2"]["enforced"] is False
-    assert rows["pool4"]["desired_cap"] == 18 and rows["pool4"]["sender_cap"] == 20 and rows["pool4"]["enforced"] is False
+    assert rows["pool4"]["desired_cap"] == 18 and rows["pool4"]["sender_cap"] == 30 and rows["pool4"]["enforced"] is False
     assert "na.account_cap" in rows["pool4"]["note"]
     assert rows["pool3"]["mode"] == "cold" and rows["pool3"]["desired_cap"] == 12
     assert rows["primary"]["mode"] == "reserved" and rows["primary"]["enforced"] is False

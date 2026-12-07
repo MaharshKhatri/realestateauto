@@ -1,9 +1,14 @@
 [Unit]
+StartLimitIntervalSec=600
+StartLimitBurst=3
 Description=10DLC activation check and text outbox flush (one pass)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
+MemoryMax=350M
+RestartSec=15
+Restart=on-failure
 Type=oneshot
 User=@USER@
 WorkingDirectory=@HOME@/realestateauto

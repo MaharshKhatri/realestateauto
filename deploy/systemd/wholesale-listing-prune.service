@@ -1,0 +1,23 @@
+[Unit]
+StartLimitIntervalSec=600
+StartLimitBurst=3
+Description=Recheck the active morning acquisition queue
+After=network-online.target
+ConditionPathExists=@HOME@/realestateauto/data/CLOUD_ACTIVE
+ConditionPathExists=!@HOME@/realestateauto/data/MAC_ACTIVE
+
+[Service]
+Type=oneshot
+User=@USER@
+WorkingDirectory=@HOME@/realestateauto
+Environment=TZ=America/New_York
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=-/etc/autonomous-acquisitions.env
+ExecStart=@HOME@/realestateauto/.venv/bin/python -m engine.anthropic_dispo_brain --prune-stale --limit 150
+TimeoutStartSec=50min
+MemoryMax=650M
+Restart=on-failure
+RestartSec=15
+Nice=8
+UMask=0077
+NoNewPrivileges=true

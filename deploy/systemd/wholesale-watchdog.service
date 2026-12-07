@@ -1,13 +1,16 @@
 # One run of the independent Linux watchdog (deploy/cloud_watchdog.py). Fired every 10 minutes by wholesale-watchdog.timer.
 # It mails only the operator's own inbox, and restarts the sender (at most every 30 minutes) when it is dead or hung.
 [Unit]
+StartLimitIntervalSec=600
+StartLimitBurst=3
 Description=Wholesale cloud watchdog (one check)
 After=network-online.target
 Wants=network-online.target
 ConditionPathExists=@HOME@/realestateauto/data/CLOUD_ACTIVE
 
-# Restart= is not used on purpose (systemd refuses Restart=always on a oneshot): the 10-minute timer is the retry.
 [Service]
+RestartSec=15
+Restart=on-failure
 Type=oneshot
 User=@USER@
 WorkingDirectory=@HOME@/realestateauto

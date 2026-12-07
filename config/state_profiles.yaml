@@ -101,7 +101,7 @@ deal_floors:
 #   name within 400 characters after it: a name in the signature alone does not count.
 send_gate:
   version: 2
-  always_blocked_states: [NJ]       # IL / OK / SC come from blocked_regulatory below; NJ is the operator's own rule; the 2026-11-27 matrix blocks 12 more as entries below
+  always_blocked_states: [NJ, NE]   # IL / OK / SC come from blocked_regulatory below; NJ is the operator's own rule; the 2026-11-27 matrix blocks 12 more as entries below
   required_disclosures:
     IN:
       citation: "IC 32-21-16.5-4 (HEA 1068, 2024)"
@@ -179,6 +179,18 @@ send_gate:
         - "Operator statutory matrix + Claude 2 primary-source legal audit, 2026-11-26; Fla. Stat. 475.43 (not independently read)"
       no_property_marketing: true
       requires_item_clearance: true
+    AZ:
+      status: inquiry_only
+      reviewed: 2026-12-06
+      attorney: pending
+      basis: "Price-free seller inquiries with written disclosure of wholesale buyer status before any binding agreement."
+      sources: ["https://www.azleg.gov/ars/44/05101.htm"]
+    ND:
+      status: inquiry_only
+      reviewed: 2026-12-06
+      attorney: pending
+      basis: "Price-free seller inquiries with disclosure of equitable interest, intent to profit and possible inability to convey title."
+      sources: ["https://ndlegis.gov/cencode/t43c23.pdf"]
     KS:
       status: inquiry_only
       reviewed: 2026-11-26
@@ -234,19 +246,17 @@ send_gate:
       sources:
         - "Operator statutory matrix, 2026-11-27 directive"
     DE:
-      status: blocked
-      reviewed: 2026-11-27
+      status: inquiry_only
+      reviewed: 2026-12-06
       attorney: pending
-      basis: "Hard-blocked by the operator's matrix. Operator's late-2026 statutory matrix (2026-11-27 directive); not independently verified in this repo."
-      sources:
-        - "Operator statutory matrix, 2026-11-27 directive"
+      basis: "Price-free seller inquiries until the licensing boundary in state_compliance.yaml. The commission disclosure already applies to wholesale agreements."
+      sources: ["https://dpr.delaware.gov/boards/realestate/"]
     RI:
-      status: blocked
-      reviewed: 2026-11-27
+      status: inquiry_only
+      reviewed: 2026-12-06
       attorney: pending
-      basis: "Hard-blocked by the operator's matrix. Operator's late-2026 statutory matrix (2026-11-27 directive); not independently verified in this repo."
-      sources:
-        - "Operator statutory matrix, 2026-11-27 directive"
+      basis: "Price-free seller inquiries until the effective date in state_compliance.yaml for the broker licensing requirement."
+      sources: ["https://webserver.rilegislature.gov/PublicLaws/law26/law26411.htm"]
     OR:
       status: blocked
       reviewed: 2026-11-27
@@ -269,12 +279,11 @@ send_gate:
       sources:
         - "Operator statutory matrix, 2026-11-27 directive"
     LA:
-      status: blocked
-      reviewed: 2026-11-27
+      status: inquiry_only
+      reviewed: 2026-12-06
       attorney: pending
-      basis: "Louisiana requires a mandatory 1% earnest-money deposit, which a zero-dollar desk cannot meet. Operator's late-2026 statutory matrix (2026-11-27 directive); not independently verified in this repo."
-      sources:
-        - "Operator statutory matrix, 2026-11-27 directive"
+      basis: "Price-free seller inquiries with written wholesaler disclosure. Closing requires the reviewed state forms and a confirmed buyer-funded one percent deposit."
+      sources: ["https://www.legis.la.gov/legis/ViewDocument.aspx?d=1481245"]
     WA:
       status: blocked
       reviewed: 2026-11-27

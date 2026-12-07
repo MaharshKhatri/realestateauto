@@ -30,7 +30,7 @@ def merge_contacts(rows):
                 existing.append(row)
             else:
                 for k,v in row.items():
-                    if v and (not prior.get(k) or k=="email_verdict"):
+                    if v and (not prior.get(k) or k in ("email_verdict","signed_assignable_only") or k=="max_price" and float(v)<float(prior[k])):
                         prior[k] = v
         packs.write_private_json(pd.registry_path(),data)
 
@@ -79,7 +79,11 @@ def pitch(deal, contacts, now):
         if not dest or dest == deal.get("agent_email") or phone and phone==ledger.digits(deal.get("agent_phone")):
             continue
         b = deal.setdefault("buyers",{}).setdefault(dest,{"contact":dest,"qualified":bool(safe),"name":c.get("name")})
-        if b.get("withdrawn") or b.get("signed_deals_only") and deal.get("stage")!="UNDER_CONTRACT":
+        if c.get("signed_assignable_only"):
+            b["signed_deals_only"]=True
+        if c.get("max_price"):
+            b["max_price"] = c["max_price"]
+        if b.get("withdrawn") or not ledger.fits_buyer(deal, b):
             continue
         role = str(c.get("role") or "").lower()
         request = ("Do you represent a rehab buyer looking here?" if "agent" in role else
@@ -116,49 +120,76 @@ def update_directives(deals):
 def refill_market(now):
     from engine import free_lead_sourcing as fls
     markets = [dict(m,key=k) for k,m in fls.policy()["markets"].items() if outreach_policy.seller_allowed(m.get("state"),now)]
-    if not markets or not ac.api_key():
-        return {"held":"no legal market or research credential"}
+    if not markets:
+        return {"held":"no legal market"}
     selected = bandit.choose(markets,key=lambda m:str(m.get("city") or m["key"]).lower(),seed=now.isoformat()[:16])
     try:
-        rows,cost,model = dispo_research.search("listings",selected,now)
+        from engine import sourcing_waterfall
+        context=sourcing_waterfall.evidence(selected,now)
+        rows,cost,model = dispo_research.search("listings",context,now)
     except ac.ApiError as exc:
         return {"held":exc.kind}
     path = dispo_research.stage_listings(rows)
     return {"market":selected["key"],"staged":len(rows),"file":path.name if path else None,"cost":cost,"model":model}
 
 
-def prune(now,limit=150):
-    from engine import free_lead_sourcing as fls
+def prune(now, limit=150):
+    """Check the next batch. Hold unverified rows and checkpoint results during slow provider calls."""
+    from engine import free_lead_sourcing as fls, sourcing_waterfall
     na = _na()
-    result = {}
-    for idx,row in enumerate(na.load_queue()):
-        checked = na.parse_iso(row.get("freshness_checked"))
-        if (checked and checked.date()==now.date()) or (idx>=150 and checked and now-checked<timedelta(days=5)):
-            continue
-        if row.get("held") or not row.get("street"):
-            continue
-        audit = fls.listing_lookup(row["street"],row.get("city"),row.get("state"),row.get("zip"))
-        listing = (audit.get("audit") or {}).get("listing",{})
-        status = " ".join(str(listing.get(k) or "").lower().replace("_"," ") for k in ("status","mls_status"))
-        inactive = bool(re.search(r"pending|contingent|sold|off.market|withdrawn|under contract",status))
-        active = not inactive and bool(re.search(r"active|for sale",status))
-        result[row.get("id") or row.get("street_key")] = (active,inactive,listing)
-        if len(result)>=limit:
-            break
-    if result and na.QUEUE_PATH.exists():
+    today = now.astimezone(na.ET).date()
+    queue = na.load_queue()
+    if not queue:
+        return {"checked": 0, "inactive": 0}
+    keys = {ledger.identifier(r["street"], r.get("state") or "") for r in queue if r.get("street")}
+
+    def save(results):
         with na.file_lock("queue"):
-            data = desk_state.read(na.QUEUE_PATH,{})
-            for row in data.get("items",[]):
-                item = result.get(row.get("id") or row.get("street_key"))
-                if item:
-                    active,inactive,listing = item
-                    row.update(freshness_hold=not active,freshness_checked=now.isoformat(),listing_inactive=inactive)
-                    if listing.get("list_price"):
-                        row["ask"]=listing["list_price"]
-                    if listing.get("days_on_market") is not None:
-                        row["dom"]=listing["days_on_market"]
-            na.atomic_write_json(na.QUEUE_PATH,data)
-    return {"checked":len(result),"inactive":sum(v[1] for v in result.values())}
+            data = desk_state.read(na.QUEUE_PATH, {})
+            data["freshness_required_on"] = today.isoformat()
+            supplemental = data.setdefault("document_freshness", {})
+            for old in set(supplemental) - keys:
+                del supplemental[old]
+            remaining = dict(results)
+            for row in data.get("items", []):
+                key = ledger.identifier(row.get("street") or "", row.get("state") or "")
+                if key in results:
+                    row.update(results[key])
+                    remaining.pop(key, None)
+            supplemental.update(remaining)
+            na.atomic_write_json(na.QUEUE_PATH, data)
+
+    checked_count = inactive_count = 0
+    results = {}
+    if desk_state.read(na.QUEUE_PATH, {}).get("freshness_required_on") != today.isoformat():
+        save({})
+    for row in queue:
+        checked = na.parse_iso(row.get("freshness_checked"))
+        if checked and checked.astimezone(na.ET).date() == today or row.get("held") or not row.get("street"):
+            continue
+        audit = fls.listing_lookup(row["street"], row.get("city"), row.get("state"), row.get("zip"))
+        listing = (audit.get("audit") or {}).get("listing", {})
+        status = " ".join(str(listing.get(k) or "").lower().replace("_", " ") for k in ("status", "mls_status")).strip()
+        if not status:
+            status = sourcing_waterfall.listing_status(row, now)
+        inactive = bool(re.search(r"pending|contingent|sold|off.market|withdrawn|under contract", status))
+        active = not inactive and bool(re.search(r"\bactive\b|\bfor sale\b", status))
+        report = {"freshness_hold": not active, "freshness_checked": now.isoformat(), "listing_inactive": inactive}
+        if listing.get("list_price"):
+            report["ask"] = listing["list_price"]
+        if listing.get("days_on_market") is not None:
+            report["dom"] = listing["days_on_market"]
+        results[ledger.identifier(row["street"], row.get("state") or "")] = report
+        inactive_count += inactive
+        checked_count += 1
+        if len(results) >= 8:
+            save(results)
+            results.clear()
+        if checked_count >= limit:
+            break
+    if results:
+        save(results)
+    return {"checked": checked_count, "inactive": inactive_count}
 
 
 def hydrate(deal, now):

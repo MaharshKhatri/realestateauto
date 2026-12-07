@@ -101,7 +101,7 @@ def test_setup_script_content_guards():
 # -- (b) systemd units ---------------------------------------------------------------------------------------------------------------------------
 def test_autopilot_unit_directives():
     u = parse_unit(SYSTEMD / "wholesale-autopilot.service")
-    assert values(u, "Restart") == ["always"]
+    assert values(u, "Restart") == ["on-failure"]
     assert values(u, "RestartSec") == ["15"]
     assert values(u, "WorkingDirectory") == ["@HOME@/realestateauto"]
     assert values(u, "User") == ["@USER@"]
@@ -117,7 +117,8 @@ def test_autopilot_unit_directives():
     assert "@HOME@/realestateauto/data/CLOUD_ACTIVE" in cond
     assert "@HOME@/realestateauto/data/overnight_drops/national_send_state.json" in cond, "no state = no sender"
     assert values(u, "WantedBy", "Install") == ["multi-user.target"]
-    assert values(u, "StartLimitIntervalSec") == ["0"]
+    assert values(u, "StartLimitIntervalSec") == ["600"]
+    assert values(u, "StartLimitBurst") == ["3"]
     pre = values(u, "ExecStartPre", "Service")
     assert len(pre) == 1 and "data/MAC_ACTIVE" in pre[0] and "exit 1" in pre[0], "a start-time lock must refuse loudly while the Mac's marker exists"
 

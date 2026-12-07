@@ -1,11 +1,12 @@
 """Discovery, domain limits and authenticated-domain preflight for national cold mail."""
 from __future__ import annotations
 
+import base64
+import binascii
 import os
 import re
 from datetime import timedelta
 from functools import lru_cache
-import time
 
 from engine import desk_state
 
@@ -23,26 +24,56 @@ def trips(bounces, sends):
     return bounces >= 3 or (sends >= 50 and bounces / sends > .04)
 
 
-def domain_room(sender, recipient, rows, now):
-    source = sender.rpartition("@")[2].lower()
-    dest = recipient.rpartition("@")[2].lower()
+def domain_counts(rows, now):
+    from collections import Counter
+    from engine.auto_negotiator import _na
+
     day = now - timedelta(days=1)
     hour = now - timedelta(hours=1)
-    from engine.auto_negotiator import _na
+    sources, recipients = Counter(), Counter()
     na = _na()
-    from_count = to_count = 0
     for row in rows:
         if row.get("status") not in ("sent", "sending", "ambiguous") or row.get("kind") == "reply":
             continue
         at = na.parse_iso(row.get("timestamp") or row.get("ts"))
-        if not at or at < day:
+        if not at or at <= day:
             continue
-        if row.get("sender_domain") == source:
-            from_count += 1
-        if at >= hour and str(row.get("to") or "").rpartition("@")[2].lower() == dest:
-            to_count += 1
-    return (from_count < int(os.getenv("MAIL_DOMAIN_DAILY_CAP", "150")) and
-            (dest in na.FREE_MAIL or to_count < int(os.getenv("RECIPIENT_DOMAIN_HOURLY_CAP", "3"))))
+        sources[str(row.get("sender_domain") or "").lower()] += 1
+        if at > hour:
+            recipients[str(row.get("to") or "").rpartition("@")[2].lower()] += 1
+    return sources, recipients
+
+
+def sender_room(sender, counts):
+    return counts.get(sender.rpartition("@")[2].lower(), 0) < int(os.getenv("MAIL_DOMAIN_DAILY_CAP", "150"))
+
+
+def recipient_room(recipient, counts):
+    from engine.auto_negotiator import _na
+    domain = str(recipient or "").rpartition("@")[2].lower()
+    return domain in _na().FREE_MAIL or counts.get(domain, 0) < min(3, int(os.getenv("RECIPIENT_DOMAIN_HOURLY_CAP", "3")))
+
+
+def domain_room(sender, recipient, rows, now):
+    sources, recipients = domain_counts(rows, now)
+    return sender_room(sender, sources) and recipient_room(recipient, recipients)
+
+
+def valid_dkim(records):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
+
+    if len(records) != 1:
+        return False
+    tags = dict(pair.strip().split("=", 1) for pair in records[0].split(";") if "=" in pair)
+    try:
+        data = base64.b64decode("".join(tags["p"].split()), validate=True)
+        if tags.get("k", "rsa").lower() == "ed25519":
+            return len(data) == 32
+        key = serialization.load_der_public_key(data)
+        return tags.get("k", "rsa").lower() == "rsa" and isinstance(key, RSAPublicKey) and key.key_size >= 1024
+    except (KeyError, ValueError, binascii.Error):
+        return False
 
 
 def dns_auth(domain, *, lookup=None, selectors=None):
@@ -59,9 +90,9 @@ def dns_auth(domain, *, lookup=None, selectors=None):
     # Google Workspace sends from this domain. Look up the key on the same d= domain;
     # a published record alone cannot attest that a particular received message passed.
     authorized = len(spf) == 1 and bool(re.search(r"(?:^|\s)include:_spf\.google\.com(?:\s|$)", spf[0], re.I))
+    authorized = authorized and not any(term.lower() in ("all", "+all") for term in spf[0].split())
     policy = len(dmarc) == 1 and bool(re.search(r"(?:^|;)\s*p=(?:none|quarantine|reject)(?:;|\s|$)", dmarc[0], re.I))
-    signed = any(re.search(r"(?:^|;)\s*p=[A-Za-z0-9+/=]{40,}", txt, re.I)
-                 for sel in selectors if sel.strip() for txt in lookup(sel.strip() + "._domainkey." + domain))
+    signed = any(valid_dkim(lookup(sel.strip() + "._domainkey." + domain)) for sel in selectors if sel.strip())
     return authorized and policy and signed
 
 

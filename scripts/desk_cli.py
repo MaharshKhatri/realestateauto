@@ -17,8 +17,25 @@ def seed(data,now):
     with na.file_lock("desk-seed"):
         for spec in data.get("deals",[]):
             deal_ledger.upsert(now=now,**spec)
-        brain.merge_contacts(data.get("buyers",[]))
-        stops=data.get("stop",[])
+        from engine import email_verifier
+        buyers=data.get("buyers",[])
+        for buyer in buyers:
+            if email:=buyer.get("email"):
+                buyer["email_verdict"]=email_verifier.verify(email)["verdict"]
+                buyer["channel"]="email" if buyer["email_verdict"]=="SAFE_TO_EMAIL" else "sms" if buyer.get("phone") else "hold"
+        brain.merge_contacts(buyers)
+        # Apply new buy-box restrictions to pitches that were queued before this import.
+        rules = {key: row for row in brain.registry() for key in
+                 (str(row.get("email") or "").strip().lower(), deal_ledger.digits(row.get("phone"))) if key}
+        with desk_state.edit(deal_ledger.path(), {"deals": {}}) as doc:
+            for deal in doc["deals"].values():
+                for dest, buyer in deal.get("buyers", {}).items():
+                    rule = rules.get(dest.lower()) or rules.get(deal_ledger.digits(dest)) or {}
+                    if rule.get("signed_assignable_only"):
+                        buyer["signed_deals_only"] = True
+                    if rule.get("max_price"):
+                        buyer["max_price"] = rule["max_price"]
+        stops = [address.strip().lower() for address in data.get("stop", [])]
         if stops:
             # The shared suppression ledger publishes the stop to every sender, including queued rows.
             na.suppress_global(na.load_state(),addresses=stops,reason="operator stop-list import",now=now)

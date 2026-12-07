@@ -91,7 +91,8 @@ def ops_credentials() -> tuple[str, str, str]:
     `OPS_MAIL_TO` when set, signed in as the pool mailbox with that address when there is one; else the primary sends."""
     user, password = primary_credentials()
     ops = (os.environ.get("OPS_MAIL_TO") or "").strip()
-    for n in range(1, 11):
+    from engine.mailbox_pool import slots
+    for n in slots(os.environ):
         if ops and (os.environ.get(f"POOL_SMTP_{n}_USER") or "").strip().lower() == ops.lower():
             return ops, clean_app_password(os.environ.get(f"POOL_SMTP_{n}_PASS")), ops
     return user, password, ops or user

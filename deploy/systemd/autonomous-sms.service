@@ -1,0 +1,25 @@
+[Unit]
+Description=Signed Telnyx SMS webhook for Khatri Acquisitions
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=@HOME@/realestateauto/data/CLOUD_ACTIVE
+ConditionPathExists=!@HOME@/realestateauto/data/MAC_ACTIVE
+StartLimitIntervalSec=600
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=@USER@
+WorkingDirectory=@HOME@/realestateauto
+EnvironmentFile=-/etc/autonomous-acquisitions.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=@HOME@/realestateauto/.venv/bin/python -m uvicorn engine.sms_gateway:create_app_from_env --factory --host 127.0.0.1 --port 8107
+Restart=on-failure
+RestartSec=15
+TimeoutStartSec=90
+MemoryMax=500M
+NoNewPrivileges=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

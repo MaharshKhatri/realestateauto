@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh operator and mailbox telemetry
+
+[Timer]
+OnCalendar=*-*-* 08,10,12,14,16,18,20:00:00 America/New_York
+Persistent=true
+AccuracySec=30s
+Unit=wholesale-operator-digest.service
+
+[Install]
+WantedBy=timers.target

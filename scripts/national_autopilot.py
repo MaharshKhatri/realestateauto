@@ -153,14 +153,16 @@ def state_rules() -> Any:
     return _RULES_CACHE[1]
 
 
-def state_block(item: dict[str, Any], body: str | None = None) -> str | None:
+def state_block(item: dict[str, Any], body: str | None = None, *, now: datetime | None = None) -> str | None:
     """Why this item's state forbids an automated e-mail of its kind (listing inquiry vs buyer marketing), or None. Fails closed. The body
     checked is the FINAL one: `body` when the caller already built it (send_item: after the footer and principal-line edits, exactly what
     reaches SMTP), else the queued body after clean_footer(). So a state's required disclosure (Indiana's sentence) is checked on the text
     that is really sent, never on a draft that a later edit could change."""
     text = body if body is not None else clean_footer(str(item.get("body") or ""))
+    from engine.outreach_policy import zone_for
+    local_day = now.astimezone(zone_for(item) or ET).date() if now else None
     return sg.blocked_reason(item.get("state"), sg.kind_of(item), text, state_rules(), zip=str(item.get("zip") or ""), city=str(item.get("city") or ""),
-                             property_class=str(item.get("property_class") or ""), item_cleared=item.get("attorney_cleared") is True)
+                             property_class=str(item.get("property_class") or ""), item_cleared=item.get("attorney_cleared") is True, today=local_day)
 # earliest ET (hour, minute) for a recipient's state: 8:30 AM local
 CENTRAL = {"TX", "OK", "IL", "MO", "AR", "LA", "MS", "AL", "WI", "MN", "IA", "KS", "NE", "SD", "ND", "TN"}
 MOUNTAIN = {"CO", "NM", "UT", "WY", "MT", "ID", "AZ"}
@@ -171,7 +173,6 @@ WARN_TAG = "[AUTOPILOT-WARN]"
 DAILY_TAG = "[AUTOPILOT-DAILY]"
 PARTNER_RESERVE = 12                    # partner slots a day across all mailboxes (Mon-Sat) while Track 2 has deals left to send
 PARTNER_PER_ACCOUNT = 5                 # ... and never more than this many partner notes a day from any ONE mailbox
-POOL_MAX_SLOT = 10                      # POOL_SMTP_n_USER / POOL_SMTP_n_PASS in .env, n = 1..10, found dynamically; a half-filled pair is skipped
 POOL_RAMP = ((3, 5), (6, 10), (10, 15))  # (last day of the account's life, sends / 24 h): day 1-3 -> 5, 4-6 -> 10, 7-10 -> 15
 TOUCH2_ENABLED = True                   # the one-time in-thread bump of a deal e-mail nobody answered (tests turn it off)
 TOUCH2_AFTER_HOURS = 72                 # ... after 72 hours AND 3 weekdays (a Friday e-mail is bumped on Wednesday, not Monday)
@@ -484,6 +485,9 @@ def load_queue(queue_path: Path = QUEUE_PATH, doc_path: Path = WAVE_DOC) -> list
     for it in doc:
         if it["to"] in seen_to or it["street_key"] in seen_st:
             continue
+        from engine.deal_ledger import identifier
+        key = identifier(it["street"], it.get("state") or "")
+        it.update(q.get("document_freshness", {}).get(key, {}))
         items.append(it)
     out: list[dict[str, Any]] = []
     to_seen: set[str] = set()
@@ -498,6 +502,10 @@ def load_queue(queue_path: Path = QUEUE_PATH, doc_path: Path = WAVE_DOC) -> list
         to_seen.add(it["to"])
         st_seen.add(it["street_key"])
         it["held"] = _matches(it, hold)
+        if required_day := q.get("freshness_required_on"):
+            checked = parse_iso(it.get("freshness_checked"))
+            if not checked or checked.astimezone(ET).date().isoformat() < required_day:
+                it["freshness_hold"] = True
         out.append(it)
     return rank_items(out)
 
@@ -943,7 +951,7 @@ def with_principal_line(body: str, account: Account | None) -> str:
 
 def load_accounts() -> list[Account]:
     """The primary mailbox first (SMTP_USER / SMTP_APP_PASSWORD), then every pool slot whose user AND password are set in .env.
-    Slots are discovered from the environment (POOL_SMTP_<n>_USER, n = 1..POOL_MAX_SLOT, in numeric order: 2 before 10). A slot that isn't
+    Slots are discovered from the environment (POOL_SMTP_<n>_USER, positive numeric slots, in numeric order: 2 before 10). A slot that isn't
     filled in yet is skipped, so the daemon runs cleanly with one mailbox. Never two entries for one address."""
     from core.config import load_dotenv
     load_dotenv()
@@ -989,7 +997,8 @@ def account_day(st: dict[str, Any], account: Account, now: datetime) -> int:
 
 
 def is_workspace(account: Account) -> bool:
-    return str(account.user).rpartition("@")[2].strip().lower() in WORKSPACE_DOMAINS
+    domain = str(account.user).rpartition("@")[2].strip().lower()
+    return domain in WORKSPACE_DOMAINS or bool(domain and domain not in FREE_MAIL)
 
 
 def sending_day(st: dict[str, Any], account: Account, now: datetime) -> int:
@@ -1056,7 +1065,7 @@ def account_cap(account: Account, st: dict[str, Any], now: datetime) -> int:
     send; a Workspace seat follows WORKSPACE_RAMP by sending day. A mailbox on bounce probation (`bounce_health_factor`) gets a share of that, at least one a day."""
     if is_workspace(account):
         from engine.mailbox_pool import warmup
-        base = warmup(account_day(st, account, now), account.id)
+        base = warmup(max(account_day(st, account, now), sending_day(st,account,now)), account.id)
     elif account.primary:
         base = DAILY_CAP
     else:
@@ -1668,7 +1677,7 @@ def refusal(item: dict[str, Any], ctx: Context, now: datetime) -> tuple[str, str
         return "hold", f"hand-only, the operator sends it: {str(item.get('hand_only'))[:80]}"
     partner = item.get("track") == "partner"
     if state in state_rules().blocked or state in NEVER_NJ:      # a blocked state is named first, whatever else is true of the item
-        return "permanent", state_block(item) or "New Jersey cold sends are off"
+        return "permanent", state_block(item, now=now) or "New Jersey cold sends are off"
     if dnc_hit(to, ctx.dnc):
         return "permanent", "on the do-not-contact list" + (" (their firm's domain asked not to be contacted)" if to not in ctx.dnc else "")
     if to in ctx.bounced:
@@ -1682,7 +1691,7 @@ def refusal(item: dict[str, Any], ctx: Context, now: datetime) -> tuple[str, str
         return "permanent", "already written to (address or street found in sent mail)"
     if partner and ctx.company_seen(item):
         return "permanent", "already written to (the same company was e-mailed from some mailbox)"
-    blocked = state_block(item)                                # an uncleared state (no buyer marketing) or a missing statutory disclosure: only for mail that could still go
+    blocked = state_block(item, now=now)                                # an uncleared state (no buyer marketing) or a missing statutory disclosure: only for mail that could still go
     if blocked:
         return "permanent", blocked
     why = cold_guard.risky_address(to)
@@ -1696,7 +1705,7 @@ def refusal(item: dict[str, Any], ctx: Context, now: datetime) -> tuple[str, str
     if problems:
         return "permanent", "copy: " + "; ".join(problems[:3])
     from engine.outreach_policy import seller_allowed
-    if not partner and not seller_allowed(state, now):
+    if not partner and not seller_allowed(state, now, attorney_cleared=item.get("attorney_cleared")):
         return "permanent", "blocked state for seller acquisition"
     if now.astimezone(ET) < earliest_et(item, now):
         return "hold", f"{state or 'this state'} recipients wait until {earliest_et(item, now).strftime('%-I:%M %p')} ET"
@@ -2081,6 +2090,9 @@ def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: d
         else:
             acct_state(st, a.id).pop("sent_fail_since", None)
     usable = [a for a in ready if a.id in indexes]
+    for a in usable:
+        used[a.id] = max(used[a.id],indexes[a.id].count_24h_external)
+    usable = [a for a in usable if used[a.id] < caps[a.id]]
     if not usable:
         st["idle_check_after"] = utc_iso(now + timedelta(minutes=2))
         save_state(st)
@@ -2095,6 +2107,8 @@ def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: d
                                          f"4-minute gap until {resume.astimezone(ET).strftime('%-I:%M:%S %p')}"}
     sent = merge_sent(indexes.values())
     ctx = Context.build(st, sent)
+    from engine import bandit_optimizer
+    queue = bandit_optimizer.prioritize(queue,now)
     from engine import desk_dispatch, followup_scheduler
     active = desk_dispatch.dispatch(now, usable, st, used, caps)
     if active:
@@ -2102,6 +2116,16 @@ def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: d
     follow = followup_scheduler.next_item(st, queue, indexes, usable, now)
     if follow:
         return send_item(follow[0], st, now, rng=rng, account=follow[1])
+    from engine import mailbox_pool
+    usable = [a for a in usable if mailbox_pool.ready(a, st, now)]
+    if not usable:
+        return {"action": "wait", "why": "no authenticated sending domain is available"}
+    source_counts, recipient_counts = mailbox_pool.domain_counts(st.get("sends", []), now)
+    usable = [a for a in usable if mailbox_pool.sender_room(a.user, source_counts)]
+    if not usable:
+        return {"action": "wait", "why": "all sending domains reached their daily ceiling"}
+    queue = [row for row in queue if mailbox_pool.recipient_room(row.get("to", ""), recipient_counts)]
+    partner_queue = [row for row in partner_queue if mailbox_pool.recipient_room(row.get("to", ""), recipient_counts)]
     total_cap = sum(caps.values())
     partner_room = any(partner_used_by[a.id] < PARTNER_PER_ACCOUNT for a in usable)
     track, item, refused = choose(queue, partner_queue, ctx, now, total_used=sum(used.values()), partner_used=sum(partner_used_by.values()),
@@ -2153,12 +2177,14 @@ def send_item(item: dict[str, Any], st: dict[str, Any], now: datetime, rng: rand
     account = account or load_accounts()[0]
     key = item.get("id") or item["street_key"]
     from engine import outreach_policy as policy, mailbox_pool
+    from engine import bandit_optimizer
+    item = bandit_optimizer.subject_for(item, now)
     body = with_principal_line(clean_footer(policy.clean(item["body"])), account)
-    if item.get("track") != "partner" and not state_block(item,body):
+    if item.get("track") != "partner" and not state_block(item, body, now=now):
         body = policy.seller_copy(body, item.get("state"))
-    issue = policy.copy_error(body + "\n" + item["subject"])
-    if item.get("track") != "partner" and not policy.seller_allowed(item.get("state"), now):
-        issue = state_block(item,body) or "blocked state for seller acquisition"
+    issue = policy.cold_error(item["subject"],body)
+    if item.get("track") != "partner" and not policy.seller_allowed(item.get("state"), now, attorney_cleared=item.get("attorney_cleared")):
+        issue = state_block(item, body, now=now) or "blocked state for seller acquisition"
     if issue:
         st["skipped"][key] = issue
         save_state(st)
@@ -2168,7 +2194,7 @@ def send_item(item: dict[str, Any], st: dict[str, Any], now: datetime, rng: rand
         return {"action": "refused", "why": issue or "local hours or domain limit", "account": account.id}
     if recipient_verdict(item) != VERDICT_SAFE or not mailbox_pool.ready(account, st, now):
         return {"action": "refused", "why": "verification or domain authentication", "account": account.id}
-    blocked = state_block(item, body)                           # the last line of defence, on the FINAL body: a blocked state, or a state whose required
+    blocked = state_block(item, body, now=now)                           # the last line of defence, on the FINAL body: a blocked state, or a state whose required
     if blocked:                                                 # disclosure (Indiana's sentence + legal name) is missing, never reaches SMTP
         st["skipped"][key] = blocked
         save_state(st)

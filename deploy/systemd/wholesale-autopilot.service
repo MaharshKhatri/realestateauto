@@ -13,23 +13,25 @@ ConditionPathExists=@HOME@/realestateauto/data/CLOUD_ACTIVE
 ConditionPathExists=!@HOME@/realestateauto/data/MAC_ACTIVE
 ConditionPathExists=@HOME@/realestateauto/.env
 ConditionPathExists=@HOME@/realestateauto/data/overnight_drops/national_send_state.json
-StartLimitIntervalSec=0
+StartLimitIntervalSec=600
+StartLimitBurst=3
 
 [Service]
+TimeoutStartSec=180
 Type=simple
 User=@USER@
 WorkingDirectory=@HOME@/realestateauto
 Environment=TZ=America/New_York
 Environment=PYTHONUNBUFFERED=1
 # Start-time lock (two senders = double e-mails): the Conditions above already skip the unit while the Mac's marker exists; this refuses loudly if the marker
-# appeared between that check and the start (Restart=always then tries again, and the Condition stops it silently).
+# appeared between that check and the start (Restart=on-failure then tries again, and the Condition stops it silently).
 ExecStartPre=/bin/sh -c 'if [ -e @HOME@/realestateauto/data/MAC_ACTIVE ]; then echo "refusing to start: data/MAC_ACTIVE exists (the Mac owns the state)" >&2; exit 1; fi'
 # The sender daemon itself starts the 6:30 AM sniper, the 6:35 PM digest and the reply engine (mail_hub.py --auto-run every 3 minutes, which sends the 6:45 PM
 # [AI-DIGEST]): there are no separate timers for them, so nothing runs twice.
 # The sender prints to stdout only. tee keeps the same lines in the journal AND in logs/national_autopilot.log (like the Mac's StandardOutPath).
-# pipefail makes the pipeline fail when python fails, so Restart=always sees it. (launchd's --start-at 2026-11-21T08:30 is long past and is not carried over.)
+# pipefail makes the pipeline fail when python fails, so Restart=on-failure sees it. (launchd's --start-at 2026-11-21T08:30 is long past and is not carried over.)
 ExecStart=/bin/bash -c 'set -o pipefail; @HOME@/realestateauto/.venv/bin/python @HOME@/realestateauto/scripts/national_autopilot.py --daemon 2>&1 | tee -a @HOME@/realestateauto/logs/national_autopilot.log'
-Restart=always
+Restart=on-failure
 RestartSec=15
 TimeoutStopSec=60
 MemoryMax=2G

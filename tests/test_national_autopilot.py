@@ -72,6 +72,7 @@ def na(tmp_path, monkeypatch):
     monkeypatch.setattr(email_verifier, "verify", lambda address, **kwargs: {"verdict":mod.VERDICT_SAFE})
     monkeypatch.setattr(mailbox_pool, "_auth", lambda domain, interval: True)
     mod.VERIFY_AT_SEND = True
+    monkeypatch.setattr(mod, "is_workspace", lambda account: account.user.rpartition("@")[2] in mod.WORKSPACE_DOMAINS)
     mod.real_read_sent_index = mod.read_sent_index              # the fixture stubs it; one test exercises the real parser
     mod.TOUCH2_ENABLED = False                                   # the Touch-2 tests turn it on
     # the scheduling tests were written for the earlier numbers; the 2026-12-03 ramp / bounce rules have their own tests at the end
@@ -3120,7 +3121,7 @@ def test_the_repo_config_has_a_complete_evidenced_entry_for_every_state_the_send
         assert entry.problems() == [], (code, entry.problems())                                        # status, date, basis and a source on every one
     assert {"OH", "IN", "TX", "TN", "MI", "NC", "NY", "FL", "KS", "AL"} <= set(rules.entries)
     assert rules.entries["NC"].status == "inquiry_only" and rules.entries["TX"].status == "inquiry_only"
-    assert rules.blocked >= {"NJ", "IL", "OK", "SC", "PA", "KY", "IA", "VA", "DE", "RI", "OR", "CT", "MO", "LA", "WA", "AR"}
+    assert rules.blocked >= {"NJ", "IL", "OK", "SC", "PA", "KY", "IA", "VA", "OR", "CT", "MO", "WA", "AR"}
     cfg = yaml.safe_load((ROOT / "config" / "state_profiles.yaml").read_text())["send_gate"]
     assert cfg["required_disclosures"]["IN"]["legal_name"] == "Maharsh Khatri"
     text = (ROOT / "config" / "state_profiles.yaml").read_text()
@@ -3138,15 +3139,15 @@ def test_a_state_with_no_entry_is_refused_for_both_kinds_until_it_is_added(na, s
 
 
 def test_a_new_market_with_a_complete_entry_goes_and_one_without_evidence_does_not(na, tmp_path, monkeypatch):
-    cfg = gate_yaml(tmp_path, entry_yaml("OH") + entry_yaml("MO"))
+    cfg = gate_yaml(tmp_path, entry_yaml("OH") + entry_yaml("MI"))
     use_gate(na, monkeypatch, cfg)
-    assert na.refusal(gate_world(na, "MO"), ctx_for(na), SAT + timedelta(hours=2)) is None
-    assert na.refusal(gate_world(na, "MO", "partner"), ctx_for(na), SAT + timedelta(hours=2)) is None
-    for label, bad in {"no source": entry_yaml("MO", sources=()), "thin basis": entry_yaml("MO", basis="it is fine"), "no date": entry_yaml("MO", reviewed="soon"),
-                       "bad status": entry_yaml("MO", status="sure")}.items():
+    assert na.refusal(gate_world(na, "MI"), ctx_for(na), SAT + timedelta(hours=2)) is None
+    assert na.refusal(gate_world(na, "MI", "partner"), ctx_for(na), SAT + timedelta(hours=2)) is None
+    for label, bad in {"no source": entry_yaml("MI", sources=()), "thin basis": entry_yaml("MI", basis="it is fine"), "no date": entry_yaml("MI", reviewed="soon"),
+                       "bad status": entry_yaml("MI", status="sure")}.items():
         use_gate(na, monkeypatch, gate_yaml(tmp_path, entry_yaml("OH") + bad))
-        why = na.refusal(gate_world(na, "MO"), ctx_for(na), SAT + timedelta(hours=2))[1]
-        assert "entry for MO is incomplete" in why, label
+        why = na.refusal(gate_world(na, "MI"), ctx_for(na), SAT + timedelta(hours=2))[1]
+        assert "entry for MI is incomplete" in why, label
 
 
 def test_inquiry_only_blocked_and_the_stricter_profile_flag_win(na, tmp_path, monkeypatch):
@@ -3227,7 +3228,7 @@ def sgcli():
         sys.path.remove(str(ROOT / "scripts"))
 
 
-def test_the_add_command_writes_a_validated_entry_above_the_marker_and_the_sender_then_allows_the_state(na, tmp_path, monkeypatch, capsys):
+def test_the_add_command_writes_a_validated_entry_above_the_marker_and_cannot_override_a_national_hard_block(na, tmp_path, monkeypatch, capsys):
     from engine import send_state_gate as sg
     cfg = gate_yaml(tmp_path, entry_yaml("OH"))
     use_gate(na, monkeypatch, cfg)
@@ -3242,7 +3243,7 @@ def test_the_add_command_writes_a_validated_entry_above_the_marker_and_the_sende
     assert rules.entries["MO"].sources == ("Mo. Rev. Stat. 339.010", "https://revisor.mo.gov") and rules.entries["MO"].deny_zip_prefixes == ("631",) and rules.entries["MO"].deny_cities == ("st. louis",)
     na._RULES_CACHE = None
     later = SAT + timedelta(hours=2)
-    assert na.refusal(gate_world(na, "MO"), ctx_for(na), later) is None                                 # the sender picks it up with no restart
+    assert "blocked state" in na.refusal(gate_world(na, "MO"), ctx_for(na), later)[1]
     assert "ZIP 63101 in MO is not cleared" in na.refusal({**gate_world(na, "MO"), "zip": "63101"}, ctx_for(na), later)[1]
 
 
@@ -3290,7 +3291,7 @@ def test_the_state_gate_cli_explains_a_state_and_audits_the_queues(na, tmp_path,
     out = capsys.readouterr().out
     assert "ALLOWED (with its required disclosure lines)" in out
     assert cli.main(["--check", "KS", "--zip", "64105"]) == 0 and "not a KS ZIP" in capsys.readouterr().out
-    assert cli.main(["--list"]) == 0 and "always refused: AR, CT, DE, IA, IL, KY, LA, MO, NJ, OK, OR, PA, RI, SC, VA, WA" in capsys.readouterr().out
+    assert cli.main(["--list"]) == 0 and "always refused: AR, CT, IA, IL, KY, MO, NE, NJ, OK, OR, PA, SC, VA, WA" in capsys.readouterr().out
     na.atomic_write_json(na.QUEUE_PATH, {"items": [gate_world(na, "ID"), in_deal(na), item(na, id="O1", state="OH")], "skip": [], "use_alternates": []})
     (na.DROPS / "SEND_WAVE4_AUDITED.md").write_text("", encoding="utf-8")
     na.atomic_write_json(na.PARTNER_QUEUE_PATH, {"items": [partner_item(0, state="CA")], "skip": [], "hold": []})
@@ -3310,7 +3311,7 @@ def test_the_presend_audit_buckets_state_refusals_and_names_the_states_still_awa
     out = capsys.readouterr().out
     block = json.loads(out[:out.index("\nstate gate")])
     assert block["deals"]["state_blocked"] == 2 and block["partners"]["state_blocked"] == 1                  # IL + MO (no entry) in the deals, NC buyer marketing in the partners
-    assert "attorney clearance still pending: ID, NC, OH, TN" in out and "blocked AR, CT, DE, IA, IL, KY, LA, MO, NJ, OK, OR, PA, RI, SC, VA, WA" in out and "every other state refused" in out
+    assert "attorney clearance still pending: ID, NC, OH, TN" in out and "blocked AR, CT, IA, IL, KY, MO, NE, NJ, OK, OR, PA, SC, VA, WA" in out and "every other state refused" in out
 
 
 # =====================================================================================================================================
@@ -3682,7 +3683,7 @@ def test_the_daemon_starts_the_sniper_once_a_day_after_630_only_when_turned_on(n
 # =====================================================================================================================================
 # 2026-11-27: the late-2026 statutory matrix (hard blocks, zero-statute tier-1 states, disclosure states)
 # =====================================================================================================================================
-HARD_BLOCKED = ["NJ", "IL", "OK", "SC", "PA", "KY", "IA", "VA", "DE", "RI", "OR", "CT", "MO", "LA", "WA", "AR"]
+HARD_BLOCKED = ["NJ", "IL", "OK", "SC", "PA", "KY", "IA", "VA", "OR", "CT", "MO", "WA", "AR"]
 LATER = SAT + timedelta(hours=2)
 BUYBOX = "Hi Sam,\n\nI'm an investor looking for fixers in Detroit. What is your buy box: areas, price range and rehab level?\n\nThanks,\nMaharsh\n\nMaharsh Khatri, 25 Hillcrest Ave, Iselin, NJ 08830\nIf you'd rather not hear from me, reply \"no more\"."
 

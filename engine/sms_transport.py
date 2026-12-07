@@ -139,7 +139,7 @@ def copy_for(row,now):
             return None
         if phone != deal_ledger.digits(d.get("agent_phone")):
             b = d.get("buyers",{}).get(phone,{})
-            if b.get("withdrawn"):
+            if b.get("withdrawn") or a.get("kind") == "pitch" and not deal_ledger.fits_buyer(d, b):
                 return None
             outreach_policy.anti_circumvention_guard(body,d,b)
         else:

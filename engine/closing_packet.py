@@ -36,8 +36,20 @@ def generate(deal, buyer, now):
                         seller_name=deal["seller_name"], title_company=deal["title_company"], buyer_max=int(buyer["committed_price"]))
             filename, disclosure, warnings = packets.disclosure_for(inp)
             reviewed = desk_state.directory() / "reviewed_forms" / deal["state"] / "disclosure.md"
+            controls = outreach_policy.matrix()["transaction_controls"].get(deal["state"],[])
+            la = "minimum_one_percent_deposit" in controls
+            forms = reviewed.parent
+            if la and not (all((forms/f).is_file() for f in ("psa.md","cancellation_notice.pdf","disclosure.md"))
+                and deal.get("escrow_state")=="LA" and deal.get("federally_insured_escrow") is True
+                and float(buyer.get("confirmed_deposit_usd") or 0) >= price*.01):
+                return None
+            commission_form = forms / "commission_wholesale_disclosure.pdf"
+            if "commission_wholesale_disclosure" in controls and (not commission_form.is_file() or not reviewed.is_file()):
+                return None
             if reviewed.is_file():
                 disclosure = reviewed.read_text()
+            elif deal["state"] in ("AZ","ND"):
+                disclosure=outreach_policy.matrix()["written_disclosures"][deal["state"]]
             elif warnings or deal["state"] not in ("OH","TX","IN"):
                 # A research placeholder is never a signable statutory attachment.
                 return None
@@ -56,6 +68,18 @@ def generate(deal, buyer, now):
                             "\n\nAssignor __________________  Date ______\nAssignee __________________  Date ______\n"),
                         "escrow_email.txt": f"To: {deal['title_email']}\nSubject: Open escrow for {deal['street']}\n\nHello {deal['title_company']},\nAfter execution, please open escrow for the attached agreement. Please confirm title, the inspection deadline, and instructions through your verified closing channel.\n",
                         "evidence.json": json.dumps({"written_confirmation":buyer["confirmation_message_id"],"funding":buyer["funding_evidence_id"],"generated":now.isoformat()})}
+                if "commission_wholesale_disclosure" in controls:
+                    docs[commission_form.name] = commission_form.read_bytes()
+                if la:
+                    from datetime import timedelta
+                    import string
+                    effective = now.astimezone(outreach_policy.zone_for(deal)).date()
+                    deadline = effective + timedelta(days=5)
+                    docs["psa_draft.md"] = string.Template((forms/"psa.md").read_text()).substitute(
+                        seller=deal["seller_name"],buyer=packets.buyer_label(),property=deal["street"],
+                        price=price,deposit=buyer["confirmed_deposit_usd"],effective_date=effective.isoformat(),
+                        cancel_through=deadline.isoformat(),title_company=deal["title_company"])
+                    docs["cancellation_notice.pdf"] = (forms/"cancellation_notice.pdf").read_bytes()
                 for name, body in docs.items():
                     desk_state.atomic(folder / name, body)
                 if deal["state"] in packets.DOCX_STATES:

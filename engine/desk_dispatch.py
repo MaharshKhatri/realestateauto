@@ -60,6 +60,8 @@ def dispatch(now, accounts, state, used, caps):
         seller = dest == d.get("agent_email")
         if not seller and (not b or b.get("withdrawn")):
             continue
+        if cold and b and not deal_ledger.fits_buyer(d, b):
+            continue
         if cold and (not b or na.recipient_verdict({"to":dest}) != na.VERDICT_SAFE):
             continue
         if seller and not outreach_policy.seller_allowed(d["state"], now):
@@ -78,7 +80,7 @@ def dispatch(now, accounts, state, used, caps):
                 outreach_policy.anti_circumvention_guard(body + "\n" + subject, d, b)
             except ValueError:
                 continue
-        if outreach_policy.copy_error(body + "\n" + subject) or na.suppression_reason(dest, now):
+        if (outreach_policy.cold_error(subject,body) if cold else outreach_policy.copy_error(body + "\n" + subject)) or na.suppression_reason(dest, now):
             continue
         if thread.get("message_id") and any(r.get("in_reply_to") == thread["message_id"] and
               r.get("kind") == "reply" and r.get("status") == "sent" for r in state.get("sends", [])):

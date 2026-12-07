@@ -194,6 +194,13 @@ def apply_message(deal, *, who, role, text, message_id, now, thread=None, author
     deal["ev"] = score(deal, now)
 
 
+def fits_buyer(deal, buyer):
+    if buyer.get("signed_deals_only") and (deal.get("stage") != "UNDER_CONTRACT" or not deal.get("signed_assignable_agreement_id")):
+        return False
+    ceiling = buyer.get("max_price")
+    return not ceiling or float(deal.get("facts", {}).get("price_floor") or 0) <= float(ceiling)
+
+
 def upsert(street, state, now, **fields):
     key = identifier(street, state)
     with desk_state.edit(path(), {"deals": {}}) as data:
