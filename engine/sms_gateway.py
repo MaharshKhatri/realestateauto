@@ -1069,7 +1069,11 @@ class ComplianceLedger:
             consent = db.execute(
                 "SELECT * FROM consent WHERE phone=?", (contact.phone,)
             ).fetchone()
-            permitted = bool(consent and consent["sms_permitted"] and (not program or consent["consent_source"]))
+            direct_b2b = os.getenv("SMS_DIRECT_B2B", "").strip().lower() in ("1", "true", "yes", "on")
+            permitted = bool(
+                (consent and consent["sms_permitted"] and (not program or consent["consent_source"]))
+                or (direct_b2b and contact.sms_permitted and (not program or contact.consent_source))
+            )
             session_active = self._session_active(db, contact.phone, now)
             if not permitted and (program or not session_active):
                 db.execute("ROLLBACK")
