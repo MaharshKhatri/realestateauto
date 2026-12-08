@@ -41,8 +41,8 @@ CREATE INDEX IF NOT EXISTS desk_sms_phone ON desk_sms(phone, at);
 CREATE INDEX IF NOT EXISTS desk_sms_provider ON desk_sms(provider_id);
 CREATE INDEX IF NOT EXISTS desk_sms_day ON desk_sms(day, from_number, at);
 CREATE INDEX IF NOT EXISTS desk_sms_number ON desk_sms(from_number, at);"""
-LANDLINE = {"30006", "21614", "40013"}
-CARRIER_REJECT = {"40002", "40300", "40008", "40012"}
+LANDLINE = {"30006", "21614", "40013", "40302", "40305"}
+CARRIER_REJECT = {"40002", "40300", "40008", "40012", "40003"}
 COLD_START = 8 * 60 + 30
 COLD_END = 20 * 60 + 30
 FOLLOWUP_DAILY_CAP = 150
@@ -145,11 +145,9 @@ def delivery(event, gateway):
             con.execute("UPDATE desk_sms_attempt SET errors=? WHERE id IN "
                         "(SELECT id FROM desk_sms WHERE provider_id=? AND phone=?)", (errors, provider_id, phone))
             sender = (payload.get("from") or {}).get("phone_number")
-            recent = con.execute(
-                "SELECT a.errors FROM desk_sms d LEFT JOIN desk_sms_attempt a USING(id) "
-                "WHERE d.from_number=? ORDER BY d.at DESC LIMIT 25", (sender,),
-            ).fetchall() if sender and codes & CARRIER_REJECT else []
-        if len(recent) == 25 and sum(bool(CARRIER_REJECT.intersection((r[0] or "").split(","))) for r in recent) > 2:
+            throttled = bool(sender and codes & CARRIER_REJECT
+                             and carrier_brake(con, sender, gateway.clock())["throttled"])
+        if throttled:
             desk_alerts.emit("SYSTEM-CRITICAL", f"Telnyx carrier brake {sender}",
                              "Three or more carrier rejections in the latest 25 attempts. The sending number is throttled.")
     return True
@@ -157,7 +155,7 @@ def delivery(event, gateway):
 
 def enqueue_action(deal, action, now):
     phone = deal_ledger.digits(action["to"])
-    if not phone:
+    if not phone or sourcing.sms_toll_free(phone):
         return False
     bind(phone,deal["id"],"seller" if phone==deal_ledger.digits(deal.get("agent_phone")) else "buyer",phone)
     row = {"id":action["id"],"deal_id":deal["id"],"priority":deal.get("priority",9),"market":deal.get("market"),
@@ -182,7 +180,7 @@ def row_id(row):
 
 def copy_for(row,now):
     phone = deal_ledger.digits(row.get("phone") or row.get("phone10"))
-    if not phone or row.get("pool"):
+    if not phone or sourcing.sms_toll_free(phone) or row.get("pool"):
         return None
     book = ledger()
     if book.is_suppressed(phone):
@@ -261,6 +259,17 @@ def pool_numbers(gate):
     return sorted((numbers & assigned) - {""}) if gate.get("provisioned") else []
 
 
+def carrier_brake(con, sender, now):
+    recent = con.execute(
+        "SELECT d.at, COALESCE(a.errors,'') AS errors FROM desk_sms d "
+        "LEFT JOIN desk_sms_attempt a USING(id) WHERE d.from_number=? ORDER BY d.at DESC LIMIT 25",
+        (sender,),
+    ).fetchall()
+    strikes = sum(bool(CARRIER_REJECT.intersection(row["errors"].split(","))) for row in recent)
+    active = len(recent) == 25 and strikes > 2 and recent[0]["at"] > now.timestamp() - 1800
+    return {"attempts": len(recent), "strikes": strikes, "throttled": active}
+
+
 def reserve_number(gate, key, phone, text, now, *, lane="cold", parent=None, sender=None,
                    state_dir=None, spacing=0, track_contact=False):
     numbers = pool_numbers(gate)
@@ -301,13 +310,7 @@ def reserve_number(gate, key, phone, text, now, *, lane="cold", parent=None, sen
             for number in numbers:
                 if usage.get(number, 0) + parts > per_number:
                     continue
-                recent = con.execute(
-                    "SELECT d.at,COALESCE(a.errors,'') errors FROM desk_sms d "
-                    "LEFT JOIN desk_sms_attempt a USING(id) WHERE d.from_number=? ORDER BY d.at DESC LIMIT 25",
-                    (number,),
-                ).fetchall()
-                rejects = sum(bool(CARRIER_REJECT.intersection(r["errors"].split(","))) for r in recent)
-                if len(recent) == 25 and rejects / len(recent) > .08 and recent[0]["at"] > stamp - 1800:
+                if carrier_brake(con, number, now)["throttled"]:
                     continue
                 healthy.append(number)
             if not healthy:
@@ -320,7 +323,7 @@ def reserve_number(gate, key, phone, text, now, *, lane="cold", parent=None, sen
 
 
 def complete(gateway, key, phone, result=None, error=None, *, success_time=None):
-    codes = set(getattr(error, "codes", ()))
+    codes = {str(code) for code in getattr(error, "codes", ())}
     if codes & LANDLINE:
         gateway.ledger.suppress(phone, reason="carrier: invalid or landline", source="telnyx")
     transient = (isinstance(error, ProviderError) and error.accepted is False and not codes
@@ -385,7 +388,7 @@ def _program_rows(now, gateway, *, intent_only=False):
     fresh, bumps = [], []
     for row in queue:
         phone = row["phone"]
-        if phone in suppressed or (not direct_b2b() and phone not in contacts) or phone in cooling or sourcing._sms_row_stopped(row, emails, phones):
+        if sourcing.sms_toll_free(phone) or phone in suppressed or (not direct_b2b() and phone not in contacts) or phone in cooling or sourcing._sms_row_stopped(row, emails, phones):
             continue
         if (row["state"] in sourcing.SMS_BARRED_STATES or deals.get(row["deal_id"], {}).get("stage") in INACTIVE_STAGES
                 or row.get("kind") == "listing" and not outreach_policy.seller_allowed(row["state"], now)):
@@ -422,7 +425,7 @@ def _dispatch_program(gateway, gate, item, now, rng):
         if not outreach_policy.seller_allowed(row["state"], now):
             return "skipped"
         body = outreach_policy.seller_copy(body, row["state"])
-    if gateway.ledger.is_suppressed(phone):
+    if sourcing.sms_toll_free(phone) or gateway.ledger.is_suppressed(phone):
         return "skipped"
     with_notice = body
     if append_opt_out() and gateway.ledger.needs_opt_out_notice(phone, now=now, idempotency_key=key):
@@ -546,6 +549,10 @@ def send_reply(gateway, message, body, *, key, sleep=time.sleep):
             existing = gateway.ledger.outbound_status(key)
     if existing:
         return existing["status"], existing["provider_message_id"]
+    from engine.sms_negotiator import _repeated
+    history = gateway.ledger.history(message.from_phone, message.to_phone, through=gateway.clock())
+    if _repeated(body, history):
+        return "duplicate", None
     gate = desk_state.read(Path(state_dir) / "telnyx_campaign.json", {})
     if message.to_phone not in pool_numbers(gate) or not gateway.primary:
         raise RuntimeError("Inbound SMS sender number is unavailable")

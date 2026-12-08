@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import tempfile
 import time
@@ -30,6 +31,12 @@ VIDEO = {".mov", ".mp4"}
 TYPES = IMAGES | VIDEO | {".pdf", ".docx"}
 SAVED_TYPES = TYPES | {".txt"}
 MAX_BYTES = 50_000_000
+MAX_ARCHIVE_FILES = 40
+ZIP_TYPES = {"application/zip", "application/x-zip-compressed"}
+LISTING_PHOTOS = re.compile(
+    r"\b(?:photos?|pictures?|pics?)\b[^.!?\n]{0,65}\b(?:zillow|realtor(?:\.com)?)\b|"
+    r"\b(?:zillow|realtor(?:\.com)?)\b[^.!?\n]{0,65}\b(?:photos?|pictures?|pics?)\b", re.I
+)
 
 
 def vision_model():
@@ -67,8 +74,9 @@ def property_attachments(parts):
     result = []
     for part in parts:
         ext = Path(part.filename).suffix.lower()
-        if ext not in TYPES:
-            ext = CONTENT_EXT.get(part.ctype.lower().split(";")[0])
+        if ext not in TYPES | {".zip"}:
+            kind = part.ctype.lower().split(";")[0]
+            ext = ".zip" if kind in ZIP_TYPES else CONTENT_EXT.get(kind)
         name = re.sub(r"[_-]+", " ", Path(part.filename).stem)
         if not ext or not part.size or BROKER_NOTICE.search(name):
             continue
@@ -134,6 +142,48 @@ def store(deal_id, name, data, *, content_type=""):
             finally:
                 temp.unlink(missing_ok=True)
     return target
+
+
+def unpack(deal_id, data, *, limit=16):
+    """Store regular media members by content hash within a fixed archive budget."""
+    if not data or len(data) > MAX_BYTES or limit <= 0:
+        return []
+    found = []
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            members = archive.infolist()
+            if len(members) > MAX_ARCHIVE_FILES or sum(item.file_size for item in members) > MAX_BYTES:
+                return []
+            for item in members:
+                name = item.filename.replace(chr(92), "/")
+                mode = stat.S_IFMT(item.external_attr >> 16)
+                if (item.is_dir() or name.startswith("/") or ":" in name or ".." in name.split("/")
+                        or mode not in (0, stat.S_IFREG) or Path(name).suffix.lower() not in TYPES
+                        or item.flag_bits & 1 or not item.file_size):
+                    continue
+                with archive.open(item) as stream:
+                    member = stream.read(item.file_size + 1)
+                if len(member) != item.file_size:
+                    continue
+                if (path := store(deal_id, name, member)) and path not in found:
+                    found.append(path)
+                if len(found) == limit:
+                    break
+    except (OSError, ValueError, RuntimeError, NotImplementedError, zipfile.BadZipFile):
+        pass
+    return found
+
+
+def media_paths(deal_id, name, data, *, content_type="", limit=16):
+    kind = content_type.split(";")[0].lower()
+    suffix = Path(name).suffix.lower()
+    if suffix == ".zip" or kind in ZIP_TYPES or (
+        data and data.startswith(b"PK\x03\x04") and suffix != ".docx"
+        and CONTENT_EXT.get(kind) != ".docx"
+    ):
+        return unpack(deal_id, data, limit=limit)
+    path = store(deal_id, name, data, content_type=kind)
+    return [path] if path else []
 
 
 def _public_fetch(url, deadline):
@@ -261,23 +311,11 @@ def download_links(deal_id, urls, *, gallery=False, seconds=14):
                 children += re.findall(r'https://[^"\s<>\\]+\.(?:jpg|jpeg|png|webp)(?:\?[^"\s<>\\]*)?', markup, re.I)
                 pending.extend((u, depth + 1) for u in dict.fromkeys(children)
                                if _provider(u) or Path(urlsplit(u).path).suffix.lower() in TYPES)
-            elif kind in ("application/zip", "application/x-zip-compressed") or data.startswith(b"PK\x03\x04") and "/fo/" in final:
-                with zipfile.ZipFile(io.BytesIO(data)) as archive:
-                    remaining = MAX_BYTES
-                    for entry in archive.infolist()[:40]:
-                        if Path(entry.filename).suffix.lower() not in TYPES or entry.file_size > remaining:
-                            continue
-                        stored = store(deal_id, entry.filename, archive.read(entry))
-                        remaining -= entry.file_size
-                        if stored and stored not in found:
-                            found.append(stored)
-                        if len(found) >= 16 or remaining <= 0:
-                            break
             elif kind != "text/html":
                 name = re.search(r'filename="?([^";]+)', disposition, re.I)
-                path = store(deal_id, name[1] if name else urlsplit(final).path, data, content_type=kind)
-                if path and path not in found:
-                    found.append(path)
+                paths = media_paths(deal_id, name[1] if name else urlsplit(final).path, data,
+                                    content_type=kind, limit=16 - len(found))
+                found.extend(path for path in paths if path not in found)
         except (OSError, ValueError, RuntimeError, http.client.HTTPException, zipfile.BadZipFile):
             continue
     return found
@@ -376,8 +414,10 @@ def analyze(path, now):
 def inspect(deal_id, inbound, now):
     paths = []
     for attachment in inbound.property_attachments[:16]:
-        if path := store(deal_id, attachment.filename, attachment.data, content_type=attachment.ctype):
-            paths.append(path)
+        paths.extend(media_paths(deal_id, attachment.filename, attachment.data, content_type=attachment.ctype,
+                                 limit=16 - len(paths)))
+        if len(paths) >= 16:
+            break
     from engine.auto_negotiator import core_text
     paths += download_links(deal_id, property_links(core_text(inbound.text))[:8])
     def extract(path):

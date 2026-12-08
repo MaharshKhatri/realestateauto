@@ -50,7 +50,7 @@ DELAY_MINUTES = (0.0, 0.5)                                            # near-ins
 SHADOW_HOURS = 24                                                     # a shadow-mode entry waits this long, then expires
 REPLY_CAP_24H = 50                                                    # replies one mailbox may send in a rolling 24 hours
 REPLY_GAP_SECONDS = 90                                                # spacing between this mailbox's outbound replies
-LOOKBACK_DAYS = 14
+LOOKBACK_DAYS = 7
 BASELINE_HOURS = 336                                                  # first pass covers last 14 days
 AUTO_MAX_AGE_HOURS = 336                                              # threads up to 14 days old remain eligible for autonomous reply
 HUMAN_HOURS = ((0, 0), (24, 0))                                       # 24/7 replies across all mailboxes
@@ -462,7 +462,7 @@ TEMPLATES: dict[str, Callable[[str, str, str], str]] = {
                                                     "In the meantime, could you send interior photos or a short video, and tell me the age of the roof, furnace and plumbing and whether it is occupied?"),
     "PRICE_REQUEST": lambda first, street, state: _tpl(first, "Thanks for asking. I want to run the numbers carefully before I put an offer in writing. "
                                                       "Could you share what the seller needs to net, and the condition of the roof, furnace and plumbing?"),
-    "ATTACHMENT_RECEIVED": lambda first, street, state: _tpl(first, "Thanks for sending that over. I am going through the attachment now and will reply shortly with any questions."),
+    "ATTACHMENT_RECEIVED": lambda first, street, state: _tpl(first, "Thanks for sending the materials. What day and time could I walk the property to firm up an as-is cash number?"),
     "BUYER_REPLY": lambda first, street, state: _tpl(first, "Thanks for getting back to me. So I can send the right deals, what is your buy box (areas, price range and rehab level) "
                                                     "and how quickly can you close?"),
     "NO_ASSIGNMENTS": lambda first, street, state: _tpl(first, "Understood, and thank you for being direct. If the seller would consider a direct purchase by me, or by an entity I name "
@@ -863,6 +863,34 @@ def thread_key(rec: dict[str, Any] | None, inb: Inbound) -> str:
 
 
 # -- I/O (real Gmail, replaceable in tests) --------------------------------------------------------------------------------------------
+def gmail_imap(conn):
+    return (getattr(conn, "host", "") == "imap.gmail.com" or
+            "X-GM-EXT-1" in getattr(conn, "capabilities", ()))
+
+
+def imap_scoped_search(conn, days, since, *criteria, uid=True):
+    """Use Gmail's indexed date search when supported, with portable IMAP fallback."""
+    def search(*terms):
+        return conn.uid("search", None, *terms) if uid else conn.search(None, *terms)
+
+    if gmail_imap(conn):
+        try:
+            typ, data = search("X-GM-RAW", f'"newer_than:{days}d"', *criteria)
+            if typ == "OK":
+                return typ, data
+        except imaplib.IMAP4.abort:
+            raise
+        except imaplib.IMAP4.error:
+            pass
+    return search("SINCE", since, *criteria)
+
+
+def _close_imap(conn):
+    if conn is not None:
+        with contextlib.suppress(Exception):
+            (getattr(conn, "shutdown", None) or conn.logout)()
+
+
 class GmailIO:
     """The only place that touches the network: IMAP read-only (BODY.PEEK), SMTP send, and operator alerts."""
 
@@ -902,8 +930,8 @@ class GmailIO:
                     since = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%d-%b-%Y")
                     validity = str(conn.response("UIDVALIDITY")[1][0]) if cursor is not None else ""
                     last = cursor.get("last", 0) if cursor and cursor.get("validity") == validity else 0
-                    search = ("UID", f"{last + 1}:*") if last else ("SINCE", since)
-                    typ, data = conn.uid("search", None, *search)
+                    criteria = ("UID", f"{last + 1}:*") if last else ()
+                    typ, data = imap_scoped_search(conn, days, since, *criteria)
                     if typ != "OK":
                         raise OSError("UID search failed")
                     uids = sorted((u for u in (data[0] or b"").split() if int(u) > last), key=int)
@@ -932,11 +960,15 @@ class GmailIO:
                 if cursor is not None:
                     self.pending_cursors[mailbox + "|" + folder] = {"validity":validity,"last":high}
             finally:
-                with contextlib.suppress(Exception):
-                    conn.logout()
+                _close_imap(conn)
             return out
 
-        return na.with_retry(run)
+        for attempt in range(2):
+            try:
+                return run()
+            except (OSError, imaplib.IMAP4.abort):
+                if attempt:
+                    raise
 
     def sent_messages(self, mailbox: str, days: int = 3) -> list[tuple]:
         acct = self.account(mailbox)
@@ -985,45 +1017,43 @@ class GmailIO:
         sender_query = _imap_search_token(inb.sender)
         out: dict[str, Inbound] = {inb.message_id: inb}
         since_str = imaplib.Time2Internaldate(inb.date - timedelta(days=60))[1:12]
-        conn = None
-        try:
-            conn, _user = na.imap_connect(acct)
-            for label, name in (("inbox", "INBOX"), ("sent", f'"{na._sent_folder(conn)}"'), ("spam", f'"{na._spam_folder(conn)}"')):
+        for label in ("inbox", "sent", "spam"):
+            for attempt in range(2):
+                conn = None
                 try:
+                    conn, _user = na.imap_connect(acct)
+                    name = ("INBOX" if label == "inbox" else
+                            f'"{(na._sent_folder if label == "sent" else na._spam_folder)(conn)}"')
                     typ, _ = conn.select(name, readonly=True)
                     if typ != "OK":
-                        if label != "spam":
-                            self.thread_errors.add((mailbox, inb.message_id))
-                        continue
+                        raise OSError(f"could not open {label} read-only")
                     found: set[bytes] = set()
-                    for needle in id_queries:
-                        for hdr in ("Message-ID", "References", "In-Reply-To"):
-                            typ, data = conn.uid("search", None, "SINCE", since_str, "HEADER", hdr, needle)
-                            if typ == "OK" and data and data[0]:
-                                found.update(data[0].split())
-                    # A wholly non-ASCII subject can still be found by the counterparty header.
+                    searches = [(hdr, needle) for needle in sorted(id_queries)
+                                for hdr in ("Message-ID", "References", "In-Reply-To")]
                     if subject and inb.sender:
                         header, token = ("Subject", subject_query) if subject_query else ("To" if label == "sent" else "From", sender_query)
                         if token:
-                            typ, data = conn.uid("search", None, "SINCE", since_str, "HEADER", header, token)
-                            if typ == "OK" and data and data[0]:
-                                found.update(data[0].split())
+                            searches.append((header, token))
+                    for header, token in searches:
+                        typ, data = imap_scoped_search(conn, 60, since_str, "HEADER", header, token)
+                        if typ != "OK":
+                            raise OSError("incomplete thread search")
+                        if data and data[0]:
+                            found.update(data[0].split())
                     for uid in sorted(found, key=int):
                         typ, data = conn.uid("fetch", uid, "(BODY.PEEK[])")
-                        if typ == "OK" and data and isinstance(data[0], tuple):
-                            m = parse_inbound(data[0][1], mailbox, label, int(uid), own_addresses=own, keep_data=keep_data)
-                            out.setdefault(m.message_id or f"{label}:{uid!r}", m)
-                except Exception as exc:  # noqa: BLE001 - single slow/unreadable folder returns partial thread
-                    self.thread_errors.add((mailbox, inb.message_id))
-                    na.log(f"auto-negotiator: thread_messages {mailbox}/{label} skipped ({type(exc).__name__})")
-                    continue
-        except Exception as exc:  # noqa: BLE001 - IMAP timeout on thread lookup never crashes run_once
-            self.thread_errors.add((mailbox, inb.message_id))
-            na.log(f"auto-negotiator: thread_messages {mailbox} failed ({type(exc).__name__})")
-        finally:
-            if conn is not None:
-                with contextlib.suppress(Exception):
-                    conn.logout()
+                        if typ != "OK" or not data or not isinstance(data[0], tuple):
+                            raise OSError("incomplete thread body fetch")
+                        m = parse_inbound(data[0][1], mailbox, label, int(uid), own_addresses=own, keep_data=keep_data)
+                        out.setdefault(m.message_id or f"{label}:{uid!r}", m)
+                    break
+                except (OSError, RuntimeError, imaplib.IMAP4.error) as exc:
+                    if not isinstance(exc, (OSError, imaplib.IMAP4.abort)) or attempt:
+                        self.thread_errors.add((mailbox, inb.message_id))
+                        na.log(f"auto-negotiator: thread_messages {mailbox}/{label} skipped ({type(exc).__name__})")
+                        break
+                finally:
+                    _close_imap(conn)
         members = [inb]
         pending = [m for m in out.values() if m is not inb]
         while hits := [m for m in pending if any(same_thread(member, m) for member in members)]:
@@ -1235,6 +1265,22 @@ def send_reply(inb: Inbound, body: str, *, io: Any, st: dict[str, Any], idx: Thr
     an uncertain failure (dropped line, timeout) is settled by the outbox against Gmail Sent and is never retried or sent from another mailbox."""
     rec = idx.relate(inb)
     body = _na().hc.strip_reply_footer(body)          # drafts queued earlier still hold the old footer
+    if auto and (scenario in {"AUTO_QUAL", "ROUTINE"} or scenario.startswith("TIER1_")):
+        from engine import ai_negotiator, deal_ledger
+        convo = ai_negotiator.thread_history(io, inb)
+        info = rec or {}
+        stt = state or info.get("state") or ""
+        deal = deal_ledger.doc()["deals"].get(deal_ledger.identifier(street_of(rec, inb), stt), {})
+        known = {**(deal.get("facts") or {}), **{
+            name: value for row in convo if row["from"] == "them"
+            for name, value in deal_ledger.facts(row["text"]).items()
+        }}
+        core = core_text(body)
+        reduced = ai_negotiator.distinct_questions(core, convo, known)
+        if reduced != core:
+            if not ai_negotiator.closer_step(reduced):
+                return ReplyResult(False, problems=["questions already answered in this thread"])
+            body = with_footer(reduced, state=stt, account=io.account(inb.mailbox))
     try:
         res = check_reply(inb, body, rec=rec, io=io, st=st, now=now, auto=auto, state=state, price_ok=price_ok, phone_ok=phone_ok,
                           clarification=scenario == "AI_CLARIFY_PROPERTY" and not attachments and not price_ok, unlocked=unlocked)
@@ -1421,7 +1467,7 @@ def inbound_from_approval(item: dict[str, Any]) -> Inbound:
 # -- the run: read, classify, queue or schedule, send what is due ----------------------------------------------------------------------
 def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dict[str, Any]], partners: list[dict[str, Any]] | None = None,
              rng: random.Random | None = None, days: int = LOOKBACK_DAYS, sweep: bool = False, drain: bool = False) -> dict[str, Any]:
-    """One pass over all five mailboxes. Returns counts only (never an address or a street)."""
+    """Read both folders of every configured mailbox and return per-pass counts."""
     na = _na()
     rng = rng or random.Random()
     out = {"read": 0, "matched": 0, "already_processed": 0, "not_human": 0, "unmatched": 0, "auto_scheduled": 0, "auto_sent": 0, "queued_iron": 0, "queued_shadow": 0, "cancelled": 0, "expired": 0, "errors": 0, "old": 0, "answered": 0, "already_stopped": 0, "scheduled_sent": 0}
@@ -1532,6 +1578,7 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
             _ingest_external_sent(idx, acct_id, originals, own_set, queue, partners)
     by_mailbox = {mb: [m for acct, _, msgs, _, err in pages if acct == mb and not err for m in msgs] for mb in io.accounts}
     seen_this_pass = set()
+    retry_pages = set()
     for acct_id, folder, msgs, originals, error in pages:
         if error:
             out["errors"] += 1
@@ -1574,7 +1621,14 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
                         rec = {**hits[0],"message_id":roots[0][3],"account":acct_id}
                 done.add(inb.message_id)
                 if rec is None:
-                    out["unmatched"] += 1
+                    if (acct_id, inb.message_id) in getattr(io, "thread_errors", ()):
+                        retry_pages.add((acct_id, folder))
+                        done.discard(inb.message_id)
+                        out["errors"] += 1
+                        if sweep:
+                            audit[acct_id]["errors"] += 1
+                    else:
+                        out["unmatched"] += 1
                     continue
                 if sweep and inb.sender.rpartition("@")[2] in _EXT_SKIP_DOMAINS:
                     continue
@@ -1673,6 +1727,11 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
                         try:
                             if hasattr(io, "thread_messages"):
                                 history = io.thread_messages(inb.mailbox, inb)
+                                if (acct_id, inb.message_id) in getattr(io, "thread_errors", ()):
+                                    retry_pages.add((acct_id, folder))
+                                    done.discard(inb.message_id)
+                                    out["errors"] += 1
+                                    continue
                             enrich_manual_record(rec, history, queue)
                             item = ai.find_item(queue, partners, rec)
                             if desk_inbound.observe(inb, {**item, **rec}, history, now, triaged=triaged):
@@ -1718,7 +1777,7 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
     if hasattr(io, "pending_cursors"):
         for mb, folder, _, _, error in pages:
             key = mb + "|" + folder
-            if not error and key in io.pending_cursors:
+            if not error and (mb, folder) not in retry_pages and key in io.pending_cursors:
                 st.setdefault("imap_cursors", {})[key] = io.pending_cursors[key]
     st["processed"] = list(done)
     save_state(st)

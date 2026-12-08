@@ -24,9 +24,12 @@ import importlib
 import inspect
 import json
 import logging
+import math
 import os
+import random
 import re
 import sqlite3
+import unicodedata
 from collections.abc import Mapping
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
@@ -628,6 +631,8 @@ class ComplianceLedger:
                     handoff_error TEXT,
                     handoff_started_at TEXT,
                     created_at TEXT NOT NULL,
+                    reply_due TEXT,
+                    burst_event TEXT,
                     PRIMARY KEY (provider, event_id)
                 );
                 CREATE TABLE IF NOT EXISTS outbound (
@@ -681,6 +686,10 @@ class ComplianceLedger:
                 db.execute(
                     "ALTER TABLE inbound ADD COLUMN handoff_started_at TEXT"
                 )
+            for column in ("reply_due", "burst_event"):
+                if column not in columns:
+                    db.execute(f"ALTER TABLE inbound ADD COLUMN {column} TEXT")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_inbound_contact_created ON inbound(from_phone, created_at)")
 
     def suppress(
         self,
@@ -839,19 +848,29 @@ class ComplianceLedger:
         return sent is None
 
     def record_inbound(
-        self, message: InboundMessage, *, now: datetime | None = None
+        self, message: InboundMessage, *, now: datetime | None = None, debounce: float = 0
     ) -> InboundResult:
         now = (now or utc_now()).astimezone(UTC)
         now_text = now.isoformat()
         action = classify_inbound_text(message.text)
+        normalized = " ".join(unicodedata.normalize("NFKC", message.text).casefold().split())
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
+            if action in {"message", "help"}:
+                recent = db.execute(
+                    "SELECT text, media_json FROM inbound WHERE from_phone=? AND created_at>=? AND created_at<=?",
+                    (message.from_phone, (now - timedelta(minutes=5)).isoformat(), now_text),
+                )
+                if any(" ".join(unicodedata.normalize("NFKC", row["text"]).casefold().split()) == normalized
+                       and tuple(json.loads(row["media_json"])) == message.media_urls for row in recent):
+                    db.execute("ROLLBACK")
+                    return InboundResult(action, True, self.is_suppressed(message.from_phone), message)
             cursor = db.execute(
                 """
                 INSERT OR IGNORE INTO inbound(
                     provider, event_id, message_id, from_phone, to_phone,
-                    text, received_at, media_json, handoff_status, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+                    text, received_at, media_json, handoff_status, created_at, reply_due
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
                 """,
                 (
                     message.provider,
@@ -863,6 +882,7 @@ class ComplianceLedger:
                     message.received_at.astimezone(UTC).isoformat(),
                     json.dumps(list(message.media_urls)),
                     now_text,
+                    (now + timedelta(seconds=debounce)).isoformat() if action in {"message", "help"} else None,
                 ),
             )
             duplicate = cursor.rowcount == 0
@@ -987,6 +1007,51 @@ class ComplianceLedger:
             db.execute("COMMIT")
             return True
 
+    def claim_burst(self, message: InboundMessage, now: datetime) -> InboundMessage | None:
+        """Atomically freeze one reply window on a Telnyx conversation."""
+        stamp = now.astimezone(UTC).isoformat()
+        stale = (now - timedelta(minutes=10)).astimezone(UTC).isoformat()
+        scope = (message.provider, message.from_phone, message.to_phone)
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            current = db.execute("SELECT handoff_status FROM inbound WHERE provider=? AND event_id=?",
+                                 (message.provider, message.event_id)).fetchone()
+            if not current or current["handoff_status"] in {"complete", "coalesced"}:
+                return None
+            lead = db.execute(
+                """SELECT * FROM inbound WHERE provider=? AND from_phone=? AND to_phone=?
+                   AND (reply_due IS NOT NULL OR event_id=?)
+                   AND handoff_status IN ('pending', 'failed', 'processing')
+                   ORDER BY created_at, rowid LIMIT 1""", (*scope, message.event_id),
+            ).fetchone()
+            if (not lead or (lead["reply_due"] or lead["created_at"]) > stamp
+                    or lead["handoff_status"] == "processing" and (lead["handoff_started_at"] or "") > stale):
+                return None
+            key = lead["event_id"]
+            if lead["burst_event"] is None:
+                db.execute(
+                    """UPDATE inbound SET burst_event=?, handoff_status='coalesced'
+                       WHERE provider=? AND from_phone=? AND to_phone=? AND handoff_status='pending'
+                       AND reply_due IS NOT NULL AND created_at<=? AND event_id<>?""",
+                    (key, *scope, lead["reply_due"] or lead["created_at"], key),
+                )
+            db.execute(
+                """UPDATE inbound SET burst_event=event_id, handoff_status='processing',
+                   handoff_started_at=?, handoff_error=NULL WHERE provider=? AND event_id=?""",
+                (stamp, message.provider, key),
+            )
+            rows = db.execute(
+                "SELECT * FROM inbound WHERE provider=? AND burst_event=? ORDER BY received_at, created_at, rowid",
+                (message.provider, key),
+            ).fetchall()
+            db.execute("COMMIT")
+        return InboundMessage(
+            message.provider, key, lead["message_id"], message.from_phone, message.to_phone,
+            "\n".join(row["text"] for row in rows if row["text"]),
+            parse_datetime(rows[-1]["received_at"]),
+            tuple(dict.fromkeys(url for row in rows for url in json.loads(row["media_json"]))),
+        )
+
     def mark_handoff(self, provider: str, event_id: str, *, error: str | None) -> None:
         with self._db() as db:
             db.execute(
@@ -1005,18 +1070,27 @@ class ComplianceLedger:
             return InboundMessage(provider, event_id, row["message_id"], row["from_phone"], row["to_phone"],
                                   row["text"], parse_datetime(row["received_at"]), tuple(json.loads(row["media_json"])))
 
-    def history(self, phone, sender, *, through):
+    def sent_body(self, key):
+        with self._db() as db:
+            row = db.execute(
+                "SELECT h.body FROM sms_history h JOIN outbound o ON o.idempotency_key=h.id "
+                "WHERE h.id=? AND o.status='sent'", (key,),
+            ).fetchone()
+        return row["body"] if row else None
+
+    def history(self, phone, sender, *, through, outbound_through=None):
         with self._db() as db:
             rows = db.execute(
                 """SELECT 'in' direction, text body, received_at at FROM inbound
                    WHERE from_phone=? AND to_phone=? AND received_at<=?
                    UNION ALL
                    SELECT 'out', h.body, h.at FROM sms_history h JOIN outbound o ON o.idempotency_key=h.id
-                   WHERE h.phone=? AND h.sender=? AND h.at<=? AND o.status='sent'
-                   ORDER BY at DESC LIMIT 60""",
-                (phone, sender, through.isoformat(), phone, sender, through.isoformat()),
+                   WHERE h.phone=? AND h.sender=? AND h.at<=? AND o.status IN ('sent','sending','unknown')
+                   ORDER BY at""",
+                (phone, sender, through.astimezone(UTC).isoformat(),
+                 phone, sender, (outbound_through or through).astimezone(UTC).isoformat()),
             )
-            return list(reversed([dict(row) for row in rows]))
+            return [dict(row) for row in rows]
 
     def reserve_outbound(
         self,
@@ -1336,6 +1410,18 @@ class ComplianceLedger:
         return [dict(row) for row in rows]
 
 
+def _reply_delay():
+    try:
+        low = float(os.getenv("SMS_REPLY_DEBOUNCE_MIN_SEC", "35"))
+        high = float(os.getenv("SMS_REPLY_DEBOUNCE_MAX_SEC", "55"))
+    except ValueError:
+        low, high = 35, 55
+    if not (math.isfinite(low) and math.isfinite(high)):
+        low, high = 35, 55
+    low = max(0, low)
+    return random.uniform(low, max(low, high))
+
+
 class SMSGateway:
     def __init__(
         self,
@@ -1344,7 +1430,11 @@ class SMSGateway:
         primary: SMSProvider | None = None,
         fallback: SMSProvider | None = None,
         clock: Any = utc_now,
+        reply_delay: Any = None,
+        reply_sleep: Any = asyncio.sleep,
     ) -> None:
+        self.reply_delay = reply_delay if reply_delay is not None else _reply_delay
+        self.reply_sleep = reply_sleep
         self.config = config
         self.ledger = ComplianceLedger(
             Path(config.state_dir) / "sms_compliance.db"
@@ -1658,7 +1748,9 @@ class SMSGateway:
     def receive_inbound(
         self, message: InboundMessage, *, now: datetime | None = None
     ) -> InboundResult:
-        return self.ledger.record_inbound(message, now=now or self.clock())
+        autonomous = message.provider == "telnyx" and os.getenv("SMS_TRANSPORT_MODE") == "a2p_live"
+        delay = self.reply_delay() if autonomous and classify_inbound_text(message.text) in {"message", "help"} else 0
+        return self.ledger.record_inbound(message, now=now or self.clock(), debounce=delay)
 
     async def retry_pending_handoffs(
         self,
@@ -1672,7 +1764,7 @@ class SMSGateway:
         pending/failed rows, and each success is marked complete in SQLite.
         """
 
-        rows = self.ledger.pending_handoffs(limit=limit)
+        rows = self.ledger.pending_handoffs(limit=limit, now=self.clock())
         attempted = 0
         for row in rows:
             action = classify_inbound_text(row["text"])
@@ -1697,8 +1789,10 @@ class SMSGateway:
                 media_urls=tuple(json.loads(row["media_json"])),
                 raw={},
             )
+            if _debounces(negotiator, message) and row["reply_due"] and parse_datetime(row["reply_due"]) > self.clock():
+                continue
             attempted += 1
-            await _run_handoff(self, negotiator, message)
+            await _run_handoff(self, negotiator, message, wait=False)
         return attempted
 
 
@@ -1730,12 +1824,30 @@ class CeoNegotiatorHandoff:
             await result
 
 
+def _debounces(negotiator, message):
+    return (isinstance(negotiator, CeoNegotiatorHandoff) and negotiator.gateway
+            and message.provider == "telnyx" and os.getenv("SMS_TRANSPORT_MODE") == "a2p_live")
+
+
 async def _run_handoff(
     gateway: SMSGateway,
     negotiator: NegotiatorHandoff,
     message: InboundMessage,
+    *, wait: bool = True,
 ) -> None:
-    if not gateway.ledger.begin_handoff(message.provider, message.event_id):
+    if _debounces(negotiator, message):
+        if wait:
+            with gateway.ledger._db() as db:
+                row = db.execute("SELECT reply_due FROM inbound WHERE provider=? AND event_id=?",
+                                 (message.provider, message.event_id)).fetchone()
+            if row and row["reply_due"]:
+                delay = (parse_datetime(row["reply_due"]) - gateway.clock()).total_seconds()
+                if delay > 0:
+                    await gateway.reply_sleep(delay)
+        message = gateway.ledger.claim_burst(message, gateway.clock())
+        if message is None:
+            return
+    elif not gateway.ledger.begin_handoff(message.provider, message.event_id, now=gateway.clock()):
         return
     try:
         await negotiator.handle_inbound(message.to_dict())
@@ -1867,6 +1979,8 @@ def create_app(
     app = FastAPI(title="Autonomous SMS Gateway", docs_url=None, redoc_url=None, lifespan=lifespan)
     app.state.gateway = gateway
     app.state.negotiator = handoff
+    from engine import desk_viewer
+    desk_viewer.install(app, gateway)
 
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:
@@ -1904,14 +2018,14 @@ def create_app(
         if not message.event_id:
             raise HTTPException(status_code=400, detail="Missing Telnyx event id")
         result = gateway.receive_inbound(message)
+        if result.duplicate:
+            return {"status": "duplicate"}
         if result.action == "stop" and isinstance(handoff, CeoNegotiatorHandoff):
             # The compliance transaction has already stopped delivery; mirror the decision to the shared desk.
             await asyncio.to_thread(sms_transport.suppress, message.from_phone, message.received_at, book=gateway.ledger)
             gateway.ledger.mark_handoff(message.provider, message.event_id, error=None)
         elif isinstance(handoff, CeoNegotiatorHandoff) and sms_transport.mode() != "a2p_live":
             sms_transport.ingest(message.from_phone, message.text, message.event_id, message.received_at)
-        if result.duplicate:
-            return {"status": "duplicate"}
         if result.action == "start" or result.suppressed:
             gateway.ledger.mark_handoff(message.provider, message.event_id, error=None)
         elif result.action in {"message", "help"}:

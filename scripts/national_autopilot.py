@@ -1122,8 +1122,9 @@ def imap_connect(account: Account | None = None, *, retries: int = 1) -> tuple[i
     for attempt in range(max(1, retries + 1)):
         conn = None
         try:
-            conn = imaplib.IMAP4_SSL("imap.gmail.com", 993, ssl_context=mail.ssl_context(), timeout=60)
+            conn = imaplib.IMAP4_SSL("imap.gmail.com", 993, ssl_context=mail.ssl_context(), timeout=25)
             conn.login(user, password)
+            conn.sock.settimeout(25)
             return conn, user
         except (TimeoutError, OSError, imaplib.IMAP4.abort, ssl.SSLError) as exc:
             last_exc = exc
@@ -2402,7 +2403,14 @@ def send_item(item: dict[str, Any], st: dict[str, Any], now: datetime, rng: rand
         if issue:
             return {"action": "wait", "why": issue, "account": account.id}
     item = bandit_optimizer.subject_for(item, now)
-    body = with_principal_line(clean_footer(policy.clean(item["body"])), account)
+    copy = item["body"]
+    if not is_warm(item) and item.get("track") != "partner":
+        raw = (item.get("audit") or {}).get("raw") or {}
+        description = item.get("description") or raw.get("description") or ""
+        if isinstance(description, dict):
+            description = description.get("text") or ""
+        copy = policy.listing_copy(copy, description)
+    body = with_principal_line(clean_footer(policy.clean(copy)), account)
     if item.get("track") != "partner" and not state_block(item, body, now=now):
         body = policy.seller_copy(body, item.get("state"), touch_one=item.get("kind") in followups.OPENERS and not item.get("in_reply_to"))
     issue = policy.cold_error(item["subject"],body)
@@ -2994,12 +3002,21 @@ def poll_inbox(st: dict[str, Any], book: dict[str, dict[str, Any]], now: datetim
         if resp and resp[0]:
             validity = resp[0].decode() if isinstance(resp[0], bytes) else str(resp[0])
         cursor = slot.get("last_uid")
+        from engine.auto_negotiator import gmail_imap, imap_scoped_search
+        since = (now - timedelta(days=7)).strftime("%d-%b-%Y")
         if slot.get("validity") != validity or cursor is None:
-            typ, data = conn.uid("search", None, "ALL")
+            typ, data = (imap_scoped_search(conn, 7, since) if gmail_imap(conn)
+                         else conn.uid("search", None, "ALL"))
+            if typ != "OK":
+                raise OSError("IMAP inbox search failed")
             uids = [int(x) for x in (data[0].split() if typ == "OK" and data and data[0] else [])]
             slot.update({"validity": validity, "last_uid": max(uids) if uids else 0})
             return counts
-        typ, data = conn.uid("search", None, f"UID {int(cursor) + 1}:*")
+        uid = f"{int(cursor) + 1}:*"
+        typ, data = (imap_scoped_search(conn, 7, since, "UID", uid) if gmail_imap(conn)
+                     else conn.uid("search", None, f"UID {uid}"))
+        if typ != "OK":
+            raise OSError("IMAP inbox search failed")
         uids = sorted(int(x) for x in (data[0].split() if typ == "OK" and data and data[0] else []) if int(x) > int(cursor))
         if not uids:
             return counts
@@ -3282,7 +3299,8 @@ def inbound_messages(account: Account, now: datetime, days: int = 14, *, fresh: 
                 if typ != "OK":
                     raise RuntimeError(f"could not open the {label} folder read-only")
                 since = (now - timedelta(days=days)).strftime("%d-%b-%Y")
-                typ, data = conn.search(None, "SINCE", since)
+                from engine.auto_negotiator import imap_scoped_search
+                typ, data = imap_scoped_search(conn, days, since, uid=False)
                 if typ != "OK":
                     raise OSError("IMAP inbox search failed")
                 ids = data[0].split() if data and data[0] else []
@@ -4630,24 +4648,28 @@ def _warm_thread_id(rec: dict[str, Any]) -> str:
     return f"deal|{to}|{st_key}"
 
 
-def _warm_followup_body(rec: dict[str, Any], bump_num: int, state: str, account: Account | None) -> str:
+def _warm_followup_body(rec: dict[str, Any], bump_num: int, state: str, account: Account | None,
+                        *, now: datetime | None = None, history=()) -> str:
+    from engine import ai_negotiator, deal_ledger
+
     first = recipient_first_name(rec) or "there"
     partner = is_partner(rec)
     if partner:
-        text = (
-            f"Hi {first},\n\n"
-            + ("Just following up on my last note — are you still actively buying as-is properties in your target ZIPs?"
-               if bump_num == 1
-               else "Checking in one more time on your current buy box and closing timeline. Happy to send matching deals as they come up.")
-        )
+        step = ("Reply if you'd like first look at the next deal in your target market." if bump_num == 1
+                else "Reply with the best channel for the next deal sheet.")
     else:
         street = str(rec.get("street") or "the property").strip()
-        text = (
-            f"Hi {first},\n\n"
-            + (f"Just checking back on {street} — did you have a chance to confirm condition or what the seller needs to net?"
-               if bump_num == 1
-               else f"Following up once more on {street} in case my last note got buried. Let me know if the seller is still open to an as-is cash offer.")
-        )
+        deal = deal_ledger.doc()["deals"].get(deal_ledger.identifier(street, state), {})
+        facts = {**(deal.get("facts") or {})}
+        for row in history:
+            facts.update(deal_ledger.facts(str(row.get("text") or row.get("body") or "")))
+        when = ai_negotiator.walkthrough_time(now or now_et(), {**rec, **deal, "state": state})
+        lead = f"I can move quickly on {street} with an as-is cash close."
+        if facts.get("price_floor"):
+            lead = f"I've noted the seller's price on {street} and can move quickly if the numbers work."
+        step = (f"{lead} Would {when} work for a walkthrough?" if bump_num == 1
+                else f"Please keep me in mind as a cash backup for {street} if the seller's plans change.")
+    text = f"Hi {first},\n\n{step}"
     body = hc.strip_reply_footer(text)
     op = hc.operator()
     body = f"{body}\n\nThanks,\n{op.get('first') or 'Maharsh'}"
@@ -4744,7 +4766,10 @@ def pick_warm_followup(
         subj = str(last.get("subject") or street or "Following up").strip()
         if not re.match(r"(?i)^\s*re:", subj):
             subj = f"Re: {subj}"
-        body = _warm_followup_body(last, bumps + 1, state, acct)
+        thread_ids = {str(row.get("message_id") or "") for row in recs}
+        inbound_history = [m for m in (inbound_by_acct or {}).get(acct_id, ())
+                           if m.get("from") == to and set(str(m.get("thread") or "").split()) & thread_ids]
+        body = _warm_followup_body(last, bumps + 1, state, acct, now=now, history=inbound_history)
         from engine import outreach_policy as _op
         if _op.copy_error(body) or state_block({"state": state, "track": "partner" if partner else "deal", "body": body}, body, now=now):
             continue

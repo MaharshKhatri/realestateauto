@@ -7,6 +7,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from difflib import SequenceMatcher
 
 from engine import (
     ai_negotiator, anthropic_client as ac, anthropic_dispo_brain as brain, deal_ledger as ledger,
@@ -40,60 +41,96 @@ def key_for(message):
     return "sms-reply-" + hashlib.sha256(f"{message.provider}|{message.event_id}".encode()).hexdigest()[:24]
 
 
-def _choose(reply, history, facts, now):
-    options = tuple(dict.fromkeys(reply.options))
-    evidence = [*(row["body"] for row in history if row["direction"] == "in"), facts]
-    safe = [body for body in options if len(body) <= 240 and not sms_copy.BOILERPLATE.search(body)
-            and ai_negotiator.grounding(body, evidence)[0] and not outreach_policy.copy_error(body)]
-    if not safe:
-        return "What detail should I check first?"
-    # Claude can use the thread to choose tone. The fact-bearing text and deal actions are computed locally.
+_OFFER_REQUEST = re.compile(r"\b(?:offer|what (?:can|could|would) you pay|how much)\b", re.I)
+_SHOWINGTIME = re.compile(r"\bshowing\s*time\b", re.I)
+_REPRESENTATION = re.compile(r"\b(?:work(?:ing)? with (?:an?|your) agent|(?:are you|who is) represent\w*|have (?:an?|your) agent|buyer.agent)\b", re.I)
+_LICENSE = re.compile(r"\blicen[cs](?:ed|e)\b", re.I)
+_CALL_REQUEST = re.compile(r"\b(?:call me|give me a call|have (?:him|her|them|your partner) call|can you call)\b", re.I)
+
+
+def _repeated(body, history):
+    def normalize(text):
+        return " ".join(re.findall(r"[a-z0-9]+", text.casefold().replace("reply stop to opt out", "")))
+    current = normalize(body)
+    return any(current == previous or SequenceMatcher(None, current, previous, autojunk=False).ratio() >= .83
+               for row in history if row["direction"] == "out" and (previous := normalize(row["body"])))
+
+
+def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False):
+    deal = deal or {}
+    evidence = [*(row["body"] for row in history if row["direction"] == "in"), inbound, str(facts), str(deal)]
+    known = {**facts}
+    thread = [{"from": "operator" if row["direction"] == "out" else "them", "text": row["body"]} for row in history]
+    allowed_prices = {deal_underwriting.amount(value.replace("$", "").strip())
+                      for option in reply.options for value in PRICE.findall(option)}
+
+    def safe(body):
+        length = sms_copy.gsm_length(body)
+        prices = {deal_underwriting.amount(value.replace("$", "").strip()) for value in PRICE.findall(body)}
+        return (length is not None and 0 < length <= 240 and not sms_copy.BOILERPLATE.search(body)
+                and "\n" not in body and ai_negotiator.sentences_above_signoff(body) <= 2
+                and ai_negotiator.grounding(body, evidence)[0] and not outreach_policy.copy_error(body)
+                and not ledger.binding_request(body) and prices <= allowed_prices
+                and not re.search(r"\b(?:access code|lockbox|combo)\s*(?:is|:|#)?\s*\d{3,8}", body, re.I)
+                and not _repeated(body, history))
+
+    options = [body for body in dict.fromkeys(reply.options) if safe(body)]
+    best = options[0] if options else None
     if not ac.api_key():
-        return safe[0]
+        return best
+    payload = json.dumps({"history": history, "inbound": inbound, "facts": facts, "deal": deal,
+                          "offer_range": [reply.counter, reply.counter] if reply.counter else None}, default=str)
     try:
         result = ac.call(
-            ac.HAIKU, system=ac.SANDBOX_RULE + "\nChoose the casual SMS option that best fits the conversation. "
-            "Return the option exactly as written, with no extra text.",
-            messages=[{"role": "user", "content": ac.untrusted("SMS thread and deal facts", json.dumps(
-                {"history": history[-25:], "facts": facts}, default=str), cap=6500)
-                + "\nApproved reply choices: " + json.dumps(safe)}],
-            max_tokens=160, group="disposition", job="sms_negotiator", timeout=12, retries=0, now=now,
+            ac.HAIKU, system=ac.SANDBOX_RULE + "\nWrite the next SMS as a direct principal buyer or disposition desk. "
+            "Answer the latest question directly and give ONE concrete next step toward a deal. Use 1-2 sentences, "
+            "at most 240 GSM-7 characters, no emoji, signoff or footer. Never repeat an outbound or re-ask answered facts. "
+            "Use only the approved numbers and non-binding as-is terms in the local draft. "
+            "Never claim to be licensed, to have booked, called, signed, or funded anything. "
+            "For a license question, say status has to be verified, and use listing-side access. "
+            "For ShowingTime, ask the listing side to request the showing if an agent login is required. "
+            "Never disclose a street, access code, listing contact or link in a redacted pitch. Return only the SMS.",
+            messages=[{"role": "user", "content": ac.untrusted("SMS thread and deal facts", payload, cap=len(payload))
+                       + "\nLocal drafts and approved terms: " + json.dumps(reply.options)}],
+            max_tokens=150, group="disposition", job="sms_negotiator", timeout=12, retries=0, now=now,
         )
         body = result.text.strip()
-        if body in safe:
+        # Packet consent and booking acknowledgements are tied to locally verified state.
+        if body in options:
             return body
+        if reply.terms or reply.packet_email or reply.confirm_booking or reply.request_booking:
+            return best
+        if buyer and (EMAIL.search(body) or media_analyzer.URL.search(body)
+                      or outreach_policy.GENERIC_ADDRESS.search(body) or ai_negotiator.an._PHONE.search(body)):
+            return best
+        if not safe(body) or ai_negotiator.distinct_questions(body, thread, known) != body:
+            return best
+        if not ai_negotiator.closer_step(body):
+            return best
+        if reply.counter and (not re.search(r"\bnon.binding\b", body, re.I) or not PRICE.search(body)):
+            return best
+        for inbound_pattern, expected in (
+            (_SHOWINGTIME, r"showing\s*time"), (_REPRESENTATION, r"principal|unrepresented|my own behalf"),
+            (_LICENSE, r"confirm|check|verify"), (_CALL_REQUEST, r"call|phone"),
+        ):
+            if inbound_pattern.search(inbound) and not re.search(expected, body, re.I):
+                return best
+        if re.search(r"\b(?:licensed agent|already booked|already called|can guarantee|will sign)\b", body, re.I):
+            return best
+        return body
     except (ac.ApiError, ValueError, OSError):
-        pass
-    return safe[0]
+        return best
 
 
 def _market(deal):
     return str(deal.get("city") or deal.get("market") or "").split(",")[0].strip()
 
 
-def _matches(buyer, text, deals):
-    zips = set(re.findall(r"\b\d{5}\b", text))
-    cities = {city for d in deals if (city := _market(d).casefold())
-              and re.search(r"\b" + re.escape(city) + r"\b", text, re.I)}
-    profile = dict(buyer)
-    if not profile.get("allowed_zips") and profile.get("zips"):
-        profile["allowed_zips"] = profile["zips"]
-    fields = str(profile.get("market") or "") + " " + str(profile.get("box") or "")
-    eligible = []
-    for deal in deals:
-        city, zip_code = _market(deal), str(deal.get("zip") or "")
-        if not city or deal.get("stage") not in {"FLOOR_CONFIRMED", "WALKTHROUGH_OPEN", "BUYER_MATCHED",
-                                                "WALKTHROUGH_BOOKED", "UNDER_CONTRACT"}:
-            continue
-        if deal.get("state") in transport.sourcing.SMS_BARRED_STATES or deal.get("sms_suppressed_at"):
-            continue
-        if zips or cities:
-            local = zip_code in zips or city.casefold() in cities
-        else:
-            local = bool(zip_code and zip_code in fields or re.search(r"\b" + re.escape(city) + r"\b", fields, re.I))
-        if local and ledger.fits_buyer(deal, profile):
-            eligible.append(deal)
-    return sorted(eligible, key=lambda d: (d.get("priority", 9), -float(d.get("ev") or 0), d["id"]))
+def _matches(buyer, text, deals, *, phone=""):
+    eligible = [deal for deal in deals if deal.get("stage") not in {"DEAD", "ASSIGNED_CLOSED"}
+                and deal.get("state") not in transport.sourcing.SMS_BARRED_STATES
+                and not deal.get("sms_suppressed_at")]
+    return brain.matching_buyer_deals(eligible, buyer, text, contact=phone)
 
 
 def _teaser(deal):
@@ -142,14 +179,18 @@ def _media(deal_id, message):
 
 
 def _counter(deal, text, now):
-    stated = ledger.seller_number(text)
-    if not stated:
-        return None
     facts = deal.get("facts") or {}
-    under = deal.get("underwriting") or {}
+    stated = ledger.seller_number(text) or deal_underwriting.amount(facts.get("price_floor"))
     ask = deal_underwriting.amount(deal.get("ask")) or stated
-    rehab = deal.get("rehab", facts.get("media_rehab"))
-    arv = deal_underwriting.amount(under.get("arv") or facts.get("media_arv"))
+    if not (ask or deal.get("underwriting")):
+        return None
+    under = deal.get("underwriting") or {}
+    rehab = deal.get("rehab", under.get("rehab"))
+    if rehab is None:
+        rehab = facts.get("media_rehab")
+    if rehab is None and facts.get("monthly_rent"):
+        rehab = max(15_000, ask * .15)
+    arv = deal_underwriting.amount(under.get("arv") or deal.get("arv") or facts.get("media_arv"))
     media_flip = max(0, ai_negotiator.BUYER_MAX_ARV_RATIO * arv - deal_underwriting.amount(rehab)) if arv and rehab is not None else 0
     computed = deal_underwriting.underwrite({**deal, "ask": ask, "rehab": rehab}, [], under.get("hud"), now)
     exits = [deal_underwriting.amount(v) for v in (under.get("flip_max"), under.get("rental_max"),
@@ -158,13 +199,13 @@ def _counter(deal, text, now):
     if named := deal_underwriting.amount(deal.get("cash_buyer_max")):
         buyer_max = min(buyer_max, named)
     fee = min(15_000, max(5000, deal_underwriting.amount(deal.get("assignment_target") or ai_negotiator.CEIL_GAP)))
-    ceiling = deal_underwriting.amount(deal.get("operator_ceiling")) or stated
-    offer = ai_negotiator.floor_to(min(buyer_max - fee, stated, ask, ceiling), ai_negotiator.ROUND_TO)
+    limits = [v for v in (stated, ask, deal_underwriting.amount(deal.get("operator_ceiling"))) if v]
+    offer = ai_negotiator.floor_to(min([buyer_max - fee, *limits]), ai_negotiator.ROUND_TO)
     previous = list((deal.get("sms_counters") or {}).values())
     return offer if offer >= 5000 and (not previous or offer >= max(previous)) and len(previous) < ai_negotiator.MAX_NUMBERS_PER_THREAD else None
 
 
-def _seller(message, deal_id):
+def _seller(message, deal_id, history=()):
     now, phone, text = message.received_at, message.from_phone, message.text
     event = message.event_id
     media = _media(deal_id, message)
@@ -179,11 +220,18 @@ def _seller(message, deal_id):
         if prior.get("channel") != "sms" and prior.get("message_id"):
             deal["seller_thread"] = prior
         facts = deal.setdefault("facts", {})
+        for row in history:
+            if row["direction"] == "in":
+                facts.update(ledger.facts(row["body"]))
+        facts.update(ledger.facts(text))
         if match := re.search(r"\b(?:combo|lock[ -]?box|access code)(?:\s+code)?\s*(?:is|#|:)?\s*(\d{3,8})\b", text, re.I):
             deal["sms_access_code"] = match[1]
         for record in media:
             deal.setdefault("media", {})[record["file"]] = record
-            facts.update(record.get("facts") or {})
+            for name, value in (record.get("facts") or {}).items():
+                facts.setdefault(name, value)
+            if record.get("type") in media_analyzer.IMAGES:
+                facts["photos_available"] = True
         learned = ledger.facts(text)
         if learned or media:
             deal["last_research"] = ""
@@ -196,12 +244,12 @@ def _seller(message, deal_id):
             deal["sms_walkthrough_slot"] = explicit_slot.isoformat()
         if was_closed or deal.get("sms_suppressed_at"):
             return None, facts
-        if deal["stage"] == "DEAD" or ("?" not in text and not re.search(r"\b(?:not|never|was|fell)\b", text, re.I)
-                                        and UNAVAILABLE.search(text)):
+        if deal["stage"] == "DEAD" or ai_negotiator.each_statement(text, UNAVAILABLE):
             if deal["stage"] != "DEAD":
                 # Another buyer's contract is not an assignable deal in our disposition inventory.
                 deal.update(stage="DEAD", status="seller_reported_unavailable", priority=9)
-            return Reply(("Got it, thanks for letting me know.", "Thanks for the update. Good luck with it."), deal_id), facts
+            return Reply(("If it falls through, would the seller consider a cash backup?",
+                          "Please keep me in mind as a cash backup if it comes back."), deal_id), facts
         if existing := deal.get("sms_counters", {}).get(event):
             value = existing
         else:
@@ -216,43 +264,73 @@ def _seller(message, deal_id):
            for action in deal.get("actions", {}).values()):
         return Reply(("Thanks, that time is confirmed. I'll let my local partner know.",
                       "Perfect, thanks. I'll pass along the confirmed time."), deal_id, confirm_booking=True), facts
-    if value:
-        opener = f"Would ${value:,} cash as-is be worth talking about? Non-binding, subject to a walkthrough."
-        answer = f"Could the seller do ${value:,} cash as-is? Non-binding, pending a walkthrough."
-        if clause:
-            opener = f"I saw {clause[:1].lower() + clause[1:]} in the photos. " + opener
-        return Reply((opener, answer), deal_id, counter=value), facts
+    when = ai_negotiator.walkthrough_time(now, deal)
+    step = f"Would {when} work for a walkthrough?"
     if explicit_slot:
-        when = explicit_slot.strftime("%A at %I:%M %p").replace(" at 0", " at ")
-        return Reply((f"Thanks, I have {when} for the walkthrough. I'll check with my local partner.",
-                      f"Got {when} for the walkthrough. I'll check that time with my partner."), deal_id), facts
-    if learned.get("walkthrough_access") or re.search(r"\b(?:combo|lockbox|lock box)\b", text, re.I):
-        return Reply(("Got the access details, thanks. I'll check when my local partner can take a look.",
-                      "Thanks for the access info. I'll check with my local partner about a walkthrough."), deal_id), facts
-    if media:
-        options = (f"Thanks for sending those. I saw {clause[:1].lower() + clause[1:]}. Is there any other work I should budget for?",
-                   f"I saw {clause[:1].lower() + clause[1:]} in what you sent. Is there any other work it needs?") if clause else (
-                   "Thanks, I got the files. Is there anything about the condition I should know before a walkthrough?",
-                   "Got those, thanks. Is there anything about the condition the files don't show?")
+        slot = explicit_slot.strftime("%A at %I:%M %p").replace(" at 0", " at ")
+        step = f"Could you hold {slot} for the walkthrough?"
+    elif not facts.get("occupancy") and not facts.get("walkthrough_access"):
+        step = "Is it vacant or occupied so I can plan the walkthrough?"
+    if _SHOWINGTIME.search(text):
+        step = f"Could you request {when} in ShowingTime if an agent login is needed?"
+    opening = ""
+    if _REPRESENTATION.search(text):
+        opening = "I'm an unrepresented principal buyer, so no buyer-agent commission is needed."
+    elif _LICENSE.search(text):
+        opening = "I'll verify my partner's license status before the walkthrough."
+    elif _CALL_REQUEST.search(text):
+        opening = "I'll pass along your request for a call."
+        step = "What time is best to reach you?"
+    elif _SHOWINGTIME.search(text):
+        opening = "I can coordinate access through the listing side."
+    elif clause:
+        opening = f"I saw {clause[:1].lower() + clause[1:]} in the photos."
+
+    ready = (_OFFER_REQUEST.search(text) or facts.get("price_floor") or
+             (deal.get("ask") and (facts.get("systems_condition") or facts.get("media_condition")
+                                   or facts.get("photos_available") or facts.get("occupancy"))))
+    prior_counters = set((deal.get("sms_counters") or {}).values())
+    if value in prior_counters and not (_OFFER_REQUEST.search(text) or opening and not clause):
+        options = (f"{opening + ' ' if opening else ''}Could we walk it {when} to confirm the scope?",
+                   "I'm still interested as a cash backup if there's room on price. Would the seller keep the offer on file?")
         return Reply(options, deal_id), facts
-    if learned.get("occupancy"):
-        return Reply(("Thanks, that helps. Is there any major work it still needs?",
-                      "Got it, thanks. What's the biggest repair it needs?"), deal_id), facts
-    if learned.get("price_floor"):
-        return Reply(("Thanks, that gives me a number to work with. What repairs would a buyer need to budget for?",
-                      "Got the price, thanks. Any major repairs I should factor in?"), deal_id), facts
-    return Reply(("Thanks for the update. What's the easiest way for my local partner to take a look?",
-                  "Got it, thanks. Is there a way for my local partner to walk it?"), deal_id), facts
+    if value and ready and not explicit_slot and not (_SHOWINGTIME.search(text) or _LICENSE.search(text) or _CALL_REQUEST.search(text)):
+        offer = f"Could the seller consider ${value:,} cash as-is with a 10-14 day close? Non-binding, subject to a walkthrough."
+        if facts.get("occupancy") in {"rented", "tenant occupied", "tenant-occupied"} and not opening:
+            opening = "A tenant in place works for me."
+        if re.search(r"\b(?:close to ask|firm|no less|too low|list price)\b", text, re.I) and not opening:
+            condition = str(facts.get("systems_condition") or "")[:65].strip(" ,.")
+            opening = f"I'm accounting for {condition}." if condition else "I'm pricing in as-is repair risk."
+        if opening:
+            offer = f"{opening} Could the seller consider ${value:,} cash as-is, non-binding, with a 10-14 day close?"
+        elif prior_counters:
+            offer = f"My revised cash number is ${value:,}, as-is and non-binding with a 10-14 day close. Would you present it to the seller?"
+        return Reply((offer,), deal_id, counter=value), facts
+    if (ready and not value and not opening and facts.get("price_floor")
+            and not facts.get("walkthrough_access")):
+        return Reply(("I can't get to the stated price on an as-is cash close. Please keep me as a backup if the price changes.",),
+                     deal_id), facts
+    options = (" ".join(filter(None, (opening, step))),)
+    if not opening and not explicit_slot and step != f"Would {when} work for a walkthrough?":
+        options += (f"Could we walk it {when} to firm up an as-is cash number?",)
+    return Reply(options, deal_id), facts
 
 
 def _buyer(message, buyer, linked, deals):
     now, phone, text = message.received_at, message.from_phone, message.text
     event = message.event_id
-    matches = _matches(buyer, text, deals.values())
+    if brain.has_buy_box(text):
+        address = EMAIL.search(text)
+        contact = {"phone": phone, **({"email": address[0].casefold()} if address else {})}
+        buyer = brain.remember_buy_box(buyer, text, now, **contact)
+    matches = _matches(buyer, text, deals.values(), phone=phone)
     scopes = [deals[key] for key in linked if key in deals and deals[key].get("stage") not in {"DEAD", "ASSIGNED_CLOSED"}]
     terms = [d for d in scopes if (b := d.get("buyers", {}).get(phone, {})).get("sms_terms_from") == message.to_phone
              and b.get("sms_terms_id") and not b.get("withdrawn")]
-    wants_confirmation = ledger.accepts_terms(text)
+    wants_confirmation = ledger.accepts_terms(text) or (
+        not ledger.DECLINE.search(text) and any(ledger.accepts_terms(line) for line in text.splitlines())
+        and not re.search(r"\b(?:actually no|never mind|hold off|didn.t mean)\b", text, re.I)
+    )
     packet_requested = bool(PHOTOS.search(text) or EMAIL.search(text))
     if wants_confirmation and len(terms) != 1:
         return Reply(("Which deal were you confirming?", "Can you tell me which deal you're confirming?")), {}
@@ -261,7 +339,9 @@ def _buyer(message, buyer, linked, deals):
     elif matches:
         deal = matches[0]
     else:
-        return Reply(("What city or ZIP are you looking to buy in?", "Which city or ZIP should I look in for you?")), {}
+        if buyer.get("market") or buyer.get("box") or brain.has_buy_box(text):
+            return Reply((brain.first_look(text, buyer, channel="sms"),)), {"buy_box": True}
+        return Reply(("Which metro should I check for a deal I can send you?",)), {}
     key = deal["id"]
     transport.bind(phone, key, "buyer", phone)
     given_email = EMAIL.search(text)
@@ -278,7 +358,7 @@ def _buyer(message, buyer, linked, deals):
         b["qualified"] = bool(buyer) or b.get("qualified", False)
         refs = [b["sms_terms_id"]] if len(terms) == 1 and terms[0]["id"] == key and wants_confirmation else []
         thread = {"channel": "sms", "sender": phone, "message_id": event, "references": refs, "mailbox": "sms"}
-        if refs and ledger.accepts_terms(text):
+        if refs and wants_confirmation:
             b.update(anti_circumvention_confirmed=True, confirmation_message_id=event)
         # SMS consent is scoped to the terms actually sent from this number for this deal.
         ledger.apply_message(deal, who=phone, role="buyer", text=text, message_id=event, now=now,
@@ -322,8 +402,8 @@ def _buyer(message, buyer, linked, deals):
                              if when > now and not slot_taken else "What day and time should I check for a walkthrough?")
             else:
                 next_step = "What day and time should I check for a walkthrough?"
-            if not email and (packet_requested or wants_confirmation):
-                next_step += " Where should I email the photos and deal sheet?"
+            if not email and not (booked or proposed or available) and (packet_requested or wants_confirmation):
+                next_step = "Where should I email the photos and deal sheet?"
             body = f"It's {address}. {next_step}"
             variant = f"The address is {address}. {next_step}"
             if len(body) > 240:
@@ -335,9 +415,8 @@ def _buyer(message, buyer, linked, deals):
             return Reply((body, variant), key, packet_email=email if (packet_requested or wants_confirmation) else "",
                          request_booking=request_booking), deal.get("facts", {})
         short = _teaser(deal)
-        ask = " Where should I email the photos?" if packet_requested and not email else ""
-        body = f"I have a lead in {short}. {SMS_TERMS}{ask}"
-        variant = f"One that may fit: {short}. {SMS_TERMS}{ask}"
+        body = f"I have an early lead in {short}. {SMS_TERMS}"
+        variant = f"One that may fit: {short}. {SMS_TERMS}"
         for option in (body, variant):
             outreach_policy.anti_circumvention_guard(option, deal, b)
         return Reply((body, variant), key, terms=True, packet_email=email if packet_requested else ""), deal.get("facts", {})
@@ -444,7 +523,8 @@ def handle(gateway, envelope):
         if ledger.binding_request(message.text):
             _contract_alert(message)
             return
-        history = gateway.ledger.history(phone, message.to_phone, through=message.received_at)
+        history = gateway.ledger.history(phone, message.to_phone, through=message.received_at,
+                                         outbound_through=gateway.clock())
         deals = ledger.doc()["deals"]
         with transport.db(gateway.config.state_dir) as con:
             links = [dict(row) for row in con.execute("SELECT deal,role FROM phone_entities WHERE phone=?", (phone,))]
@@ -470,8 +550,11 @@ def handle(gateway, envelope):
             selected = (by_property or sellers)[0]
             if selected.get("state") in transport.sourcing.SMS_BARRED_STATES:
                 return
-            reply, facts = _seller(message, selected["id"])
-        elif is_buyer or re.search(r"\b(?:deals|buy box|cash buyer|investor|buying in)\b", message.text, re.I):
+            reply, facts = _seller(message, selected["id"], history)
+        elif is_buyer or not sellers and (brain.has_buy_box(message.text) or re.search(
+            r"\b(?:deals|investor)\b", message.text, re.I
+        )):
+            is_buyer = True
             reply, facts = _buyer(message, buyer or {}, {x["deal"] for x in links if x["role"] == "buyer"}, deals)
         elif sellers:
             reply, facts = Reply(("Which property is this about?", "Can you send me the street you're referring to?")), {}
@@ -481,7 +564,16 @@ def handle(gateway, envelope):
         if reply is None:
             return
         key = key_for(message)
-        body = _choose(reply, history, facts, gateway.clock())
+        context = deals.get(reply.deal_id, {})
+        disclose = not is_buyer or photo_packer.confirmed(context, phone)
+        allowed_fields = ("city", "market", "zip", "stage", "ask", "beds", "underwriting")
+        context = {k: context[k] for k in allowed_fields if k in context and (disclose or k != "underwriting")}
+        body = gateway.ledger.sent_body(key) or gateway.ledger.sent_body(key + "-retry")
+        if not body:
+            body = _choose(reply, history, facts if disclose else {}, gateway.clock(), inbound=message.text,
+                           deal=context, buyer=is_buyer)
+        if not body:
+            return
         status, provider_id = transport.send_reply(gateway, message, body, key=key)
         if status != "sent" or not reply.deal_id:
             return
@@ -498,6 +590,9 @@ def handle(gateway, envelope):
                             other.pop("sms_terms_id", None)
                 if reply.counter and PRICE.search(body):
                     current.setdefault("sms_counters", {})[message.event_id] = reply.counter
+        if not is_buyer and _CALL_REQUEST.search(message.text):
+            desk_alerts.emit("HOT-DEAL-ACTION", f"Seller callback {key}",
+                             f"The listing contact at {phone} requested a call.\n{message.text[:500]}")
         if reply.request_booking or reply.confirm_booking:
             _booking(gateway, message, reply)
         if reply.packet_email:

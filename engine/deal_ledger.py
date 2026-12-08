@@ -42,7 +42,10 @@ NOON = timezone.utc
 
 
 def path():
-    return desk_state.directory() / "deals_ledger.json"
+    folder = desk_state.directory()
+    current = folder / "deals_ledger.json"
+    singular = folder / "deal_ledger.json"
+    return singular if singular.exists() and not current.exists() else current
 
 
 def doc():
@@ -69,6 +72,10 @@ def accepts_terms(text):
 def seller_number(text):
     """Read a seller floor without mistaking rent, a combination or a clock for a bid."""
     text = clean(text)
+    if "\n" in text.strip():
+        for part in reversed(text.splitlines()):
+            if (value := seller_number(part)) is not None:
+                return value
     explicit = FLOOR.search(RENT.sub("", text))
     if explicit and not re.match(r"\s*(?:less|more) than|\s*(?:off|below|above) (?:ask|list)", text[explicit.end():], re.I):
         value = float(explicit[1].replace(",", "")) * (1000 if explicit[2] else 1)
@@ -100,8 +107,11 @@ def seller_number(text):
 
 
 def facts(text):
+    from engine.media_analyzer import LISTING_PHOTOS
     text = clean(text)
     out = {}
+    if LISTING_PHOTOS.search(text):
+        out.update(photos_available=True, photos_external=True)
     for name, pattern in (("occupancy", r"\b(vacant|tenant[- ]occupied|owner[- ]occupied|rented|occupied)\b"),
                           ("photos_available", r"(?:photos?|pictures?) (?:are |were )?(?:already )?(?:on ?line|attached|on (?:the )?listing|sent|current)"),
                           ("systems_condition", r"(?:roof|furnace|electrical|foundation|plumbing|HVAC|mechanicals)[^\n.!?]{0,130}\b(?:good|work|new|repair|leak|original|updated|bad)\w*[^\n.!?]{0,60}"),
@@ -110,11 +120,22 @@ def facts(text):
         m = re.search(pattern, text, re.I)
         if m and not (name == "title_issues" and re.search(r"\b(?:no|without)\s*$", text[:m.start()], re.I)):
             out[name] = m.group(0)
+    if lease := re.search(
+        r"\b(?:lease (?:end(?:s| date)?|expir(?:es|ation)|runs|is (?:up|through))|leased)"
+        r"\s*(?:at|on|is|through|until|to|:)?\s*([A-Za-z]{3,9}\s+\d{1,4}(?:,?\s+\d{4})?|"
+        r"\d{1,4}[-/]\d{1,2}(?:[-/]\d{1,4})?|the end of [A-Za-z]+|month[- ]to[- ]month)\b", text, re.I
+    ):
+        out["lease_end"] = lease[1]
+    elif re.search(r"\bmonth[- ]to[- ]month\b", text, re.I):
+        out["lease_end"] = "month-to-month"
     if floor := seller_number(text):
         out["price_floor"] = floor
     rent = re.search(r"\b(?:rent(?:ed|s)?(?: (?:is|at|for|of))?|tenant pays)\s*[: ]*\$?([\d,]+)(?=\s*(?:/\s*mo|per month|a month|monthly|[.,!\n]|$))", text, re.I)
     if rent and 100 <= (monthly := int(rent[1].replace(",", ""))) <= 50_000:
         out["monthly_rent"] = monthly
+    if "\n" in text.strip():
+        for part in text.splitlines():
+            out.update(facts(part))
     return out
 
 

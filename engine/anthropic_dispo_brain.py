@@ -284,7 +284,101 @@ def remember_packet_terms(deals, recipient, mid, mailbox):
                     buyer.update(terms_sent_id=mid, terms_mailbox=mailbox)
 
 
-def buyer_packet_reply(inb, rec, item, text, now, first, *, fallback=False):
+_BUDGET = re.compile(r"\b(?P<allin>all[- ]in\s+)?(?:under|up to|max(?:imum)?(?: of)?|below|budget(?: is| of)?)\s*\$?\s*([\d,.]+)\s*(k|m)?", re.I)
+_ARV_MIN = re.compile(r"\bARV\s*(?:of|at least|above|over|:)?\s*\$?\s*([\d,.]+)\s*(k|m)?|\$\s*([\d,.]+)\s*(k|m)?\s*\+?\s*(?:ARV|after[- ]repair value)\b", re.I)
+
+
+def _number(value, suffix):
+    return deal_underwriting.amount(value) * {"k": 1000, "m": 1_000_000}.get((suffix or "").lower(), 1)
+
+
+def _markets(deal):
+    vals = (deal.get(k) for k in ("city", "market", "metro", "county", "county_name"))
+    return {re.sub(r"\b(?:county|metro)\b", "", str(value).split(",")[0], flags=re.I).strip().casefold()
+            for value in vals if value} - {""}
+
+
+def matching_buyer_deals(deals, profile, clues, *, contact="", state="", refs=()):
+    """Match exact ZIPs and their metros, then rank by verified fit and deal readiness."""
+    deals = list(deals)
+    text = " ".join((clues, str(profile.get("market") or ""), str(profile.get("metro") or ""),
+                     str(profile.get("county") or ""), str(profile.get("box") or "")))
+    zips = set(re.findall(r"\b\d{5}\b", text))
+    preferred = profile.get("allowed_zips") or profile.get("zips") or ()
+    zips.update(re.findall(r"\b\d{5}\b", str(preferred)))
+    names = set().union(*(_markets(deal) for deal in deals))
+    markets = {name for name in names if re.search(r"(?<!\w)" + re.escape(name) + r"(?!\w)", text, re.I)}
+    markets.update(name for deal in deals if str(deal.get("zip") or "") in zips for name in _markets(deal))
+    cap = deal_underwriting.amount(profile.get("max_price"))
+    all_in = bool(profile.get("all_in") or re.search(r"\ball[- ]in\b", text, re.I))
+    arv_min = deal_underwriting.amount(profile.get("min_arv"))
+    if match := _BUDGET.search(text):
+        cap = _number(match[2], match[3])
+    if match := _ARV_MIN.search(text):
+        arv_min = _number(match[1] or match[3], match[2] if match[1] else match[4])
+
+    ranked = []
+    for deal in deals:
+        zip_code = str(deal.get("zip") or "")
+        exact = zip_code in zips
+        referred = any(a.get("message_id") in refs and a.get("to") == contact
+                       for a in deal.get("actions", {}).values())
+        if not referred and (state and deal.get("state") != state or not (exact or _markets(deal) & markets)):
+            continue
+        if zips and not exact and re.search(r"\b(?:only|exclusively)\b[^.!?]{0,30}\b(?:zip|\d{5})", text, re.I):
+            continue
+        b = {**profile, **deal.get("buyers", {}).get(contact, {})}
+        b["signed_deals_only"] = bool(b.get("signed_deals_only") or b.get("signed_assignable_only"))
+        b.pop("allowed_zips", None)
+        if b.get("withdrawn") or not ledger.fits_buyer(deal, b):
+            continue
+        facts = deal.get("facts") or {}
+        under = deal.get("underwriting") or {}
+        price = deal_underwriting.amount(deal.get("buyer_price") or facts.get("price_floor") or deal.get("ask"))
+        rehab = deal_underwriting.amount(deal.get("rehab") or under.get("rehab") or facts.get("media_rehab"))
+        arv = deal_underwriting.amount(under.get("arv") or deal.get("arv") or facts.get("media_arv"))
+        if (cap and price and price + (rehab if all_in else 0) > cap) or (arv_min and arv and arv < arv_min):
+            continue
+        completeness = int(bool(price)) + int(not arv_min or bool(arv)) + int(not all_in or bool(rehab))
+        ranked.append((not referred, -completeness, not exact, deal.get("priority", 9),
+                       -float(deal.get("ev") or 0), deal["id"], deal))
+    return [row[-1] for row in sorted(ranked)]
+
+
+def has_buy_box(text):
+    return bool(_BUDGET.search(text) or _ARV_MIN.search(text) or re.search(
+        r"\b(?:buy[- ]?box|buy(?:ing)? in|cash buyer|looking for)\b|\b\d{5}\b", text, re.I))
+
+
+def remember_buy_box(profile, text, now, **contact):
+    """Persist buyer-supplied criteria so subsequent messages and sourcing use them."""
+    if not has_buy_box(text):
+        return profile
+    row = {**contact, "box": " ".join(text.split())[:700], "buy_box_received_at": now.isoformat()}
+    if match := _BUDGET.search(text):
+        row["max_price"] = _number(match[2], match[3])
+        row["all_in"] = bool(re.search(r"\ball[- ]in\b", text, re.I))
+    if match := _ARV_MIN.search(text):
+        row["min_arv"] = _number(match[1] or match[3], match[2] if match[1] else match[4])
+    if re.search(r"\bsigned (?:deals|contracts) only\b", text, re.I):
+        row["signed_deals_only"] = True
+    merge_contacts([row])
+    return {**profile, **row}
+
+
+def first_look(text, profile, *, channel):
+    known_email = profile.get("email") or re.search(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b", text)
+    known_cell = profile.get("phone") or "<phone>" in text or re.search(r"\b(?:\+?1[ .-]?)?\(?\d{3}\)?[ .-]?\d{3}[ .-]?\d{4}\b", text)
+    if channel == "email" and not known_cell:
+        step = "What cell should I use for instant deal sheets?"
+    elif channel == "sms" and not known_email:
+        step = "What email should I use for instant deal sheets?"
+    else:
+        step = "Reply with your preferred channel for deal sheets."
+    return f"I've saved your buy box and will give you first look at any match this week. {step}"
+
+
+def buyer_packet_reply(inb, rec, item, text, now, first, *, fallback=False, history=()):
     """Select local deals and produce the redacted or recipient-unlocked attachments."""
     from engine import ai_negotiator, photo_packer
 
@@ -295,28 +389,21 @@ def buyer_packet_reply(inb, rec, item, text, now, first, *, fallback=False):
     released = [d for d in deals if photo_packer.confirmed(d, recipient)
                 and d["buyers"][recipient].get("confirmation_message_id") == inb.message_id]
     photos, show = ASK_PHOTOS.search(text), SHOW_DEALS.search(text)
-    if not (released or photos or show or fallback):
-        return None
-
-    clues = " ".join(str(x or "") for x in (text, inb.subject, rec.get("city"), rec.get("market"),
+    past = " ".join(row["text"] for row in history if row["from"] == "them")
+    clues = " ".join(str(x or "") for x in (text, past, inb.subject, rec.get("city"), rec.get("market"),
                                            item.get("city"), item.get("market")))
-    hints = {str(d.get(k)).strip() for d in deals for k in ("city", "market") if d.get(k)}
-    named = {label for label in hints if re.search(r"(?<!\w)" + re.escape(label) + r"(?!\w)", clues, re.I)}
-    zips = set(re.findall(r"\b\d{5}\b", clues))
-    scope = str(rec.get("state") or item.get("state") or "").upper()
+    profile = next((row for row in registry() if str(row.get("email") or "").casefold() == recipient), {})
+    profile = {**profile, **{k: item[k] for k in ("market", "zip", "county", "phone", "allowed_zips", "box") if item.get(k)}}
+    buy_box = has_buy_box(text)
+    if not (released or photos or show or fallback or buy_box):
+        return None
+    if buy_box:
+        profile = remember_buy_box(profile, text, now, email=recipient, name=inb.sender_name)
     refs = {inb.in_reply_to, *inb.references} - {"", None}
-    def matches(deal):
-        if not ledger.fits_buyer(deal, deal.get("buyers", {}).get(recipient, {})):
-            return False
-        if any(a.get("message_id") in refs and a.get("to") == recipient for a in deal.get("actions", {}).values()):
-            return True
-        market = {str(deal.get(k) or "").strip() for k in ("city", "market")}
-        if zips:
-            return str(deal.get("zip") or "") in zips
-        return bool(market & named and (not scope or deal.get("state") == scope))
-
-    chosen = sorted(released or [d for d in deals if matches(d)],
-                    key=lambda d: (d.get("priority", 9), -float(d.get("ev") or 0), d["id"]))[:3]
+    scope = str(rec.get("state") or item.get("state") or "").upper()
+    chosen = (released or matching_buyer_deals(deals, profile, clues, contact=recipient, state=scope, refs=refs))[:2]
+    if not chosen and not (photos or show or fallback):
+        return None
     first = first if re.fullmatch(r"[A-Za-z][A-Za-z'-]{0,29}", first) else "there"
     attachments, terms, unlocked = [], [], []
     if chosen:
@@ -328,6 +415,8 @@ def buyer_packet_reply(inb, rec, item, text, now, first, *, fallback=False):
             else:
                 terms.append(deal["id"])
             detail = (deal["street"] + (", " + deal["city"] if deal.get("city") else "")) if released and allowed else photo_packer.summary(deal)
+            if not (released and allowed) and re.fullmatch(r"\d{5}", str(deal.get("zip") or "")):
+                detail += f" ({deal['zip']})"
             try:
                 outreach_policy.anti_circumvention_guard(detail, deal, deal["buyers"][recipient] if released and allowed else {})
             except ValueError:
@@ -348,17 +437,12 @@ def buyer_packet_reply(inb, rec, item, text, now, first, *, fallback=False):
         if released:
             body += " What day and time work for a walkthrough?"
         if terms:
-            body += " Reply to confirm you won't contact the seller or listing agent directly and will work through me for these properties."
-    elif show or photos:
-        body = "I don't have a matching packet ready to share from this thread."
-        if not named and not zips:
-            body += " Which city should I check?"
+            body += (' Reply "Confirmed" to work through me and avoid contacting the seller or listing agent directly. '
+                     'That unlocks the available address and photos.')
+    elif buy_box or profile.get("market") or profile.get("zip"):
+        body = first_look(clues, profile, channel="email")
     else:
-        body = "Thanks for the note."
-        if re.search(r"\b(?:duplex|multifamily|rental|buying|looking for)\b", text, re.I) and not re.search(r"\$\s*\d", text):
-            body += " What price range works for you?"
-        else:
-            body += " I'll follow up here when I have a property that fits."
+        body = "Which metro should I check for a deal I can send you?"
     return f"Hi {first},\n\n{body}", attachments, terms, unlocked
 
 
@@ -387,8 +471,13 @@ def merge_contacts(rows, *, operator_seed=False):
                     for field in ("allowed_zips", "multifamily_only", "min_unit_beds"):
                         if field in row:
                             prior[field] = row[field]
-                for k,v in row.items():
-                    if v and (not prior.get(k) or k in ("email_verdict","signed_assignable_only") or k=="max_price" and float(v)<float(prior[k])):
+                if row.get("buy_box_received_at") and row["buy_box_received_at"] >= str(prior.get("buy_box_received_at") or ""):
+                    for field in ("box", "buy_box_received_at", "all_in", "max_price", "min_arv", "signed_deals_only"):
+                        if field in row:
+                            prior[field] = row[field]
+                for k, v in row.items():
+                    if v and (not prior.get(k) or k in ("email_verdict", "signed_assignable_only")
+                              or k == "max_price" and float(v) < float(prior[k])):
                         prior[k] = v
         packs.write_private_json(pd.registry_path(),data)
 

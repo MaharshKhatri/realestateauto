@@ -30,6 +30,19 @@ FINANCIAL = re.compile(r"\b(?:I|we) (?:will|can|shall|agree to|promise to|have|h
 GENERIC_ADDRESS = re.compile(r"\b\d{1,6}\s+(?:(?:[A-Za-z][\w'.-]*)\s+){1,5}(?:st(?:reet)?|ave(?:nue)?|r(?:oa)?d|blvd|drive|dr|lane|ln|ct|court|place|pl|way|terrace|ter|circle|cir)\b", re.I)
 
 
+ESTATE_LISTING = re.compile(r"\b(?:probate|estate (?:sale|property)|sold by (?:an? |the )?estate)\b", re.I)
+
+
+def listing_copy(body, description=""):
+    """Repair legacy generic discovery copy using the listing's own description."""
+    if ESTATE_LISTING.search(str(description or "")):
+        return body
+    body = re.sub(r",?\s+or (?:an? )?estate\s*(?:[/–-]\s*|\s+or\s+)?probate(?: sale)?(?=\W|$)",
+                  "", body, flags=re.I)
+    return re.sub(r"\b(?:is it |is (?:this|the property) )?(?:an? )?estate\s*/\s*probate(?: sale)?\?",
+                  "Is it vacant or occupied?", body, flags=re.I)
+
+
 @lru_cache(maxsize=1)
 def matrix():
     return yaml.safe_load((ROOT / "config/state_compliance.yaml").read_text())

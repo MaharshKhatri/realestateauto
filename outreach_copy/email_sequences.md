@@ -33,7 +33,7 @@ For {{property_address}}, my written terms are:
 - closing on {{close_date}} through the seller's preferred title company.
 
 Four facts would let me underwrite it today:
-1. Is the property vacant, owner-occupied, tenant-occupied, or an estate/probate sale? If probate, has the fiduciary been appointed?
+1. Is the property vacant, owner-occupied, tenant-occupied?
 2. What is known about the roof, HVAC, electrical, plumbing, water heater, and foundation? Can you share the seller disclosure, interior photos, or a walkthrough video?
 3. Is the current guidance a gross contract price or a net-to-seller floor after commission and concessions? What is that exact number?
 4. Would the seller require me to take title, or is a documented assignment or simultaneous double close acceptable?
@@ -119,7 +119,7 @@ For {{property_address}}, my written terms are:
 - closing on {{close_date}} through the seller's preferred title company.
 
 Four facts would let me underwrite it today:
-1. Is the property vacant, owner-occupied, tenant-occupied, or an estate/probate sale? If probate, has the fiduciary been appointed?
+1. Is the property vacant, owner-occupied, tenant-occupied?
 2. What is known about the roof, HVAC, electrical, plumbing, water heater, and foundation? Can you share the seller disclosure, interior photos, or a walkthrough video?
 3. Is the current guidance a gross contract price or a net-to-seller floor after commission and concessions? What is that exact number?
 4. Would the seller require me to take title, or is a documented assignment or simultaneous double close acceptable?
@@ -154,7 +154,7 @@ For {{property_address}}, my written terms are:
 - closing on {{close_date}} through the seller's preferred title company.
 
 Four facts would let me underwrite it today:
-1. Is the property vacant, owner-occupied, tenant-occupied, or an estate/probate sale? If probate, has the personal representative been appointed?
+1. Is the property vacant, owner-occupied, tenant-occupied?
 2. What is known about the roof, HVAC, electrical, plumbing, water heater, and foundation? Can you share the seller disclosure, interior photos, or a walkthrough video?
 3. Is the current guidance a gross contract price or a net-to-seller floor after commission and concessions? What is that exact number?
 4. Would the seller require me to take title, or is a documented assignment or simultaneous double close acceptable?

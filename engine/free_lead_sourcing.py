@@ -785,12 +785,13 @@ def touch1_listing_body(c: dict[str, Any]) -> str:
     lines = _disclosure_block(state)
     lines += [f"Hi {greeting_name(c.get('agent_name'))},", "",
               f"I'm an individual investor interested in {street}. Is it still available?", ""]
-    estate = bool(re.search(r"\b(?:probate|estate sale|estate property)\b", str(c.get("description") or ""), re.I))
+    from engine.outreach_policy import ESTATE_LISTING
+    estate = bool(ESTATE_LISTING.search(str(c.get("description") or "")))
     if land:
-        lines += ["(1) Is it an estate / probate sale?" if estate else "(1) Is the lot vacant?",
+        lines += ["(1) Is this still subject to estate or probate approval?" if estate else "(1) Is the lot vacant?",
                   "(2) Is there a survey, and are water and sewer at the street? Any lot photos?"]
     else:
-        lines += ["(1) Is it an estate / probate sale?" if estate else "(1) Is it vacant or tenant-occupied?",
+        lines += ["(1) Is this still subject to estate or probate approval?" if estate else "(1) Is it vacant or tenant-occupied?",
                   "(2) Ages of the roof, furnace and water heater? Interior photos or a short video?"]
     lines += ["(3) What price does the seller have in mind?"]
     lines += ["", sign_off_tail()]
@@ -3678,6 +3679,14 @@ def _sms_zone(state):
     return zone_for({"state": state})
 
 
+TOLL_FREE_NPAS = frozenset({"800", "833", "844", "855", "866", "877", "888"})
+
+
+def sms_toll_free(phone):
+    digits = re.sub(r"\D", "", str(phone or ""))
+    return len(digits) in (10, 11) and digits[-10:-7] in TOLL_FREE_NPAS
+
+
 def refill_sms_pool(now, *, force=False, listings=(), buyers=None):
     """Materialize a phone/deal queue from the listing desk and the verified registry."""
     from engine import anthropic_dispo_brain, deal_ledger, outreach_policy, sms_copy, sms_transport
@@ -3698,7 +3707,7 @@ def refill_sms_pool(now, *, force=False, listings=(), buyers=None):
         state = sms_state(row)
         phone = deal_ledger.digits(row.get("agent_phone") or row.get("phone"))
         street = row.get("street")
-        if not (phone and street and state and row.get("agent_name") and outreach_policy.seller_allowed(state, now)):
+        if not (phone and street and state and row.get("agent_name") and outreach_policy.seller_allowed(state, now)) or sms_toll_free(phone):
             continue
         raw = (row.get("audit") or {}).get("raw") or {}
         detail = raw.get("description") or {}
@@ -3711,7 +3720,7 @@ def refill_sms_pool(now, *, force=False, listings=(), buyers=None):
     for row in anthropic_dispo_brain.registry() if buyers is None else buyers:
         state = sms_state(row)
         phone = deal_ledger.digits(row.get("phone"))
-        if state and phone and sms_copy.buyer_market(row):
+        if state and phone and not sms_toll_free(phone) and sms_copy.buyer_market(row):
             kind = "partner" if re.search(r"partner|\bjv\b", str(row.get("role") or ""), re.I) else "buyer"
             candidates.append({**row, "kind": kind, "state": state, "phone": phone,
                                "deal_id": str(row.get("deal_id") or "registry")})
@@ -3726,7 +3735,7 @@ def refill_sms_pool(now, *, force=False, listings=(), buyers=None):
         pool = [r for r in rows if r.get("pool")]
         existing = {(r["phone10"], r["deal_id"]) for r in pool}
         suppressed = book.suppressed_phones()
-        pending = [r for r in pool if not r.get("status") and not _sms_row_stopped(r, dnc_emails, dnc_phones)
+        pending = [r for r in pool if not r.get("status") and not sms_toll_free(r["phone"]) and not _sms_row_stopped(r, dnc_emails, dnc_phones)
                    and r["phone"] not in suppressed and deals.get(r["deal_id"], {}).get("stage")
                    not in sms_transport.INACTIVE_STAGES]
         counts["pending"] = len(pending)
@@ -3799,7 +3808,7 @@ def sms_queue_add(rows: list[dict[str, Any]]) -> dict[str, int]:
                 counts["skipped_invalid"] += 1
                 continue
             p10 = na.gv.norm_phone(raw.get("phone"))
-            if not p10:
+            if not p10 or sms_toll_free(p10):
                 counts["skipped_invalid"] += 1
                 continue
             email = str(raw.get("email") or "").strip().lower()

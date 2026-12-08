@@ -605,6 +605,8 @@ def prewritten_body(lead: Lead) -> str | None:
     p = lead.property
     # "35 W 22Nd St": openers written before 2026-11-15 got the street from str.title(); ordinals go lower case
     text = re.sub(r"\b(\d+)(St|Nd|Rd|Th)\b", lambda m: m.group(1) + m.group(2).lower(), text)
+    from engine.outreach_policy import listing_copy
+    text = listing_copy(text, getattr(p, "description", ""))
     return valid_opener(text, lead_state(lead), p.street_address if p is not None else None)
 
 

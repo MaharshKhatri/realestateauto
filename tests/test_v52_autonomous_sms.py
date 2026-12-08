@@ -48,7 +48,7 @@ def live(tmp_path, monkeypatch):
                               transport=httpx.MockTransport(mock_request))
     config = SMSGatewayConfig(state_dir=tmp_path, sender_daily_cap=1, recipient_daily_cap=1,
                               telnyx_public_key=base64.b64encode(signing.verify_key.encode()).decode())
-    gateway = SMSGateway(config, primary=provider, clock=lambda: now[0])
+    gateway = SMSGateway(config, primary=provider, clock=lambda: now[0], reply_delay=lambda: 0)
     desk_state.atomic(tmp_path / "telnyx_campaign.json", json.dumps(GATE))
 
     def inbound(text, *, who=SELLER, number=A, event=None, media=(), step=10):

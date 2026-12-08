@@ -41,7 +41,9 @@ def underwrite(deal, rows, hud, now):
     noi = annual * .60
     dscr = noi / (1.25 * constant * .75) if rent else None
     gross = annual / .12 if rent else None
-    rental = max(0., min(dscr, gross) - amount(rehab)) if rent and rehab is not None else None
+    cap_rate = .08
+    cap_max = noi / cap_rate if rent else None
+    rental = max(0., min(dscr, gross, cap_max) - amount(rehab)) if rent and rehab is not None else None
     bids = [v for v in (flip, rental) if v]
     floor = amount(deal.get("facts", {}).get("price_floor"))
     ask_amt = amount(deal.get("ask"))
@@ -49,9 +51,9 @@ def underwrite(deal, rows, hud, now):
     seller_max = max(0, max(bids) - fee) if bids else (max(0, flex_buyer_max - 5000.0) if flex_buyer_max else None)
     return {"as_of": now.isoformat(), "comps": list(comps.values()), "arv": arv, "ask": deal.get("ask"),
             "dom": deal.get("dom"), "hud": hud, "monthly_rent": rent or None, "gross_yield_at_floor": annual/floor if rent and floor else None,
-            "gross_yield_max": gross, "dscr_max": dscr, "flip_max": flip, "rental_max": rental, "rehab": rehab,
+            "gross_yield_max": gross, "dscr_max": dscr, "cap_rate_max": cap_max, "flip_max": flip, "rental_max": rental, "rehab": rehab,
             "cost_assumptions": {"expenses_share": .4, "minimum_dscr": 1.25, "minimum_gross_yield": .12,
-                                 "ltv": .75, "rate": .08, "amortization_years": 30, "assignment_target": fee},
+                                 "ltv": .75, "rate": .08, "minimum_cap_rate": cap_rate, "amortization_years": 30, "assignment_target": fee},
             "seller_max": seller_max,
             "flex_buyer_max": flex_buyer_max,
             "fee_target_range": [5000, 15000],

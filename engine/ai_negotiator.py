@@ -1408,8 +1408,8 @@ def _working_counter(c, seller_price=None):
     inputs = ladder_inputs({**c.deal, **c.item}, c.state)
     verified = price_ladder(inputs, seller_price)
     deal_facts = c.deal.get("facts") or {}
-    rehab = _num(inputs["rehab_all_in"]) if inputs["rehab_all_in"] is not None else _num(deal_facts.get("media_rehab"))
-    arv = _num(inputs["arv"]) or _num(deal_facts.get("media_arv"))
+    rehab = _num(inputs["rehab_all_in"]) if inputs["rehab_all_in"] is not None else _num(under.get("rehab") or deal_facts.get("media_rehab"))
+    arv = _num(inputs["arv"]) or _num(under.get("arv")) or _num(deal_facts.get("media_arv"))
     flip = max(0, BUYER_MAX_ARV_RATIO * arv - rehab) if arv and rehab is not None else None
     live_facts = {**deal_facts, **deal_ledger.facts(c.core)}
     if rehab is None and live_facts.get("monthly_rent"):
@@ -1441,7 +1441,7 @@ _MEDIA_RECEIPT = re.compile(
 
 
 def _has_property_materials(inb, core):
-    return bool(inb.property_attachments or media_analyzer.property_links(core))
+    return bool(inb.property_attachments or media_analyzer.property_links(core) or media_analyzer.LISTING_PHOTOS.search(core))
 
 
 BUSINESS_PHONE = "513-445-8899"
@@ -1453,15 +1453,44 @@ _PHONE_REQUEST = re.compile(
 _BEST_OFFER = re.compile(r"\b(?:best offer|highest (?:and|&) best|send (?:me |us )?(?:your |an? )?offer|"
                          r"make (?:me |us )?(?:an? |your )?offer|what (?:can|could|would) you (?:offer|pay))\b", re.I)
 _ACCEPTED = re.compile(r"\b(?:seller|we|i) (?:accepts?|agrees? to|can do|will take) (?:your|that|the|it|\$)", re.I)
+
+def each_statement(text, pattern):
+    return any(pattern.search(line) and not re.search(r"\b(?:not|never|was|fell|if)\b", line, re.I)
+               for line in re.split(r"(?<=[.!?])\s+|\n", text) if not line.rstrip().endswith("?"))
+
+
+def walkthrough_time(now, deal):
+    from engine.outreach_policy import zone_for
+    zone = zone_for(deal)
+    local = now.astimezone(zone) if zone else an._et(now)
+    day = local + timedelta(days=1)
+    while day.weekday() >= 5:
+        day += timedelta(days=1)
+    return f"{day:%A} at 2 PM"
+
+
+def closer_step(body):
+    text = strip_greeting(body)
+    return bool(_questions(text) or re.search(
+        r"\b(?:reply|please (?:keep|send|share|confirm|put|let)|I (?:will|'ll) pass|"
+        r"I(?:'ll| will) (?:pass|step back|hold off)|"
+        r"can't (?:make|meet|get to).{0,55}(?:price|level|number)|"
+        r"(?:walkthrough|showing) (?:is |has been )?confirmed|"
+        r"(?:could|can|happy to) (?:offer|send|write|put|make|be a backup)|"
+        r"(?:we|I) (?:can|could|would) (?:do|pay) \$)\b", text, re.I
+    ))
+
+
 _TOPICS = {
     "cash": r"\b(?:open to|consider|take|accept)\b[^?.!]{0,55}\b(?:cash|as-is)\b",
-    "occupancy": r"\b(?:vacant|occup(?:ied|ancy)|tenant[- ]occupied|any tenants|(?:who|anyone) liv(?:e|ing))\b",
-    "rent": r"\b(?:rent|lease|month to month)\b",
-    "floor": r"\b(?:bottom line|price floor|lowest|what price|what.*seller.*(?:take|net)|flexibility on price)\b",
+    "occupancy": r"\b(?:vacant|occup(?:ied|ancy)|any tenants|(?:who|anyone) liv(?:e|ing))\b",
+    "rent": r"\b(?:rent|tenant pays|monthly income)\b",
+    "lease": r"\b(?:lease|month[- ]to[- ]month)\b",
+    "floor": r"\b(?:bottom line|price floor|lowest|what price|what.*(?:seller|they).*(?:take|net|need)|what.*net|flexibility on price)\b",
     "market": r"\b(?:buy box|(?:what|which) (?:city|market|zip|areas?))\b",
-    "photos": r"\b(?:photos?|pictures?|video)\b",
+    "photos": r"\b(?:photos?|pictures?|pics?|video)\b",
     "repairs": r"\b(?:roof|hvac|condition|repairs?|rehab|mechanicals?|plumbing)\b",
-    "access": r"\b(?:walkthrough|access|lockbox|showing)\b",
+    "access": r"\b(?:access|lockbox|showing instructions|(?:how|way).*(?:walk|see|tour))\b",
 }
 
 
@@ -1475,16 +1504,19 @@ def distinct_questions(body, history, known):
     normalize = lambda q: " ".join(re.findall(r"[a-z0-9]+", q.lower()))
     old = {normalize(q) for q in previous}
     topics = {key for key, pat in _TOPICS.items() if any(re.search(pat, q, re.I) for q in previous)}
-    topics.update(key for key, field in (("occupancy","occupancy"), ("rent","monthly_rent"), ("floor","price_floor"),
-                  ("photos","photos_available"), ("repairs","systems_condition"), ("access","walkthrough_access"),
-                  ("market","buy_box"), ("cash","cash_open")) if known.get(field))
+    topics.update(key for key, field in (("occupancy", "occupancy"), ("rent", "monthly_rent"), ("lease", "lease_end"),
+                  ("floor", "price_floor"), ("photos", "photos_available"), ("repairs", "systems_condition"),
+                  ("access", "walkthrough_access"), ("market", "buy_box"), ("cash", "cash_open")) if known.get(field))
+    if known.get("media_condition"):
+        topics.add("repairs")
     def remove(match):
         q = match[0]
         # A grounded dollar counter remains a negotiation step even if the other side named a price.
-        if re.search(r"\$\s*\d", q):
+        if re.search(r"\$\s*\d", q) and re.search(r"\b(?:consider|present|offer|work|accept)\b", q, re.I):
             return q
         return "" if normalize(q) in old or any(re.search(_TOPICS[key], q, re.I) for key in topics) else q
-    return re.sub(r"[^.!?\n]*\?", remove, body).strip()
+    reduced = re.sub(r"[^.!?\n]*\?", remove, body)
+    return re.sub(r"(?m)^[ \t]+", "", reduced).strip() if reduced != body else body.strip()
 
 
 def _fallback(c, verdict, rng, *, always=True):
@@ -1496,10 +1528,10 @@ def _fallback(c, verdict, rng, *, always=True):
         return _deliver(c, body, body, [], "CLARIFY_PROPERTY", "AMBIGUOUS", rng, verdict, decision=None, v=None)
     if c.track == "buyer_partner":
         try:
-            buyer = brain.buyer_packet_reply(c.inb, c.rec, c.item, c.core, c.now, first, fallback=always)
+            buyer = brain.buyer_packet_reply(c.inb, c.rec, c.item, c.core, c.now, first, fallback=always,
+                                            history=c.history)
         except (OSError, ValueError, TypeError):
-            safe = f"Hi {first},\n\nThanks for the note. I'll check which properties I can share from this thread."
-            buyer = safe, [], [], []
+            buyer = f"Hi {first},\n\nWhich metro should I check for a deal I can send you?", [], [], []
         if buyer:
             body, attachments, terms, unlocked = buyer
             return _deliver(c, body, body, [], "BUYER_REPLY", "BUYER_REPLY", rng, verdict, decision=None, v=None,
@@ -1508,81 +1540,91 @@ def _fallback(c, verdict, rng, *, always=True):
 
     known = c.deal.get("facts") or {}
     price = deal_ledger.seller_number(c.core)
+    if price:
+        seen = c.st.setdefault("ai_ladder", {}).setdefault(c.key, {}).setdefault("their_numbers", [])
+        if price not in seen:
+            seen.append(price)
+    ask = _num(c.item.get("ask") or c.deal.get("ask"))
     rent_update = bool(known.get("monthly_rent") and
                        (deal_ledger.facts(c.core).get("monthly_rent") or re.search(r"\blease\b", c.core, re.I)))
     wants_offer = bool(rent_update or _BEST_OFFER.search(c.core))
-    explicit_best = bool(re.search(r"\b(?:best offer|highest (?:and|&) best)\b", c.core, re.I))
+    pushback = bool(re.search(r"\b(?:firm|no less|close(?:r)? to (?:the )?ask|too low|won.t take less|will not go lower|final price)\b", c.core, re.I))
     number_requested = bool(_PHONE_REQUEST.search(c.core))
     our_offer = thread_ladder(c.st, c.key, c.item)["numbers_sent"] or any(
-        row["from"] == "operator" and re.search(
-            r"\b(?:I|we) (?:could|can|would) (?:offer|do|pay) \$\s*\d", row["text"], re.I)
+        row["from"] == "operator" and re.search(r"\b(?:I|we) (?:could|can|would) (?:offer|do|pay) \$\s*\d", row["text"], re.I)
         for row in c.history
     )
     accepted = bool(_ACCEPTED.search(c.core) and our_offer)
     access = ACCESS.search(c.core) or WALK_TIME.search(c.core)
     media = _has_property_materials(c.inb, c.core)
-    if not always and not (price or access or media or explicit_best or rent_update or number_requested or accepted):
+    ready = bool(price or wants_offer or pushback or (ask and (media or known.get("photos_available")
+                 or (known.get("occupancy") and (known.get("systems_condition") or known.get("media_condition"))))))
+    backup = verdict.scenario == "UNDER_CONTRACT"
+    wired = (price or rent_update or pushback or access or media or number_requested or accepted
+             or re.search(r"\b(?:best offer|highest (?:and|&) best)\b", c.core, re.I)
+             or (ask and (known.get("photos_available") or
+                          known.get("occupancy") and (known.get("systems_condition") or known.get("media_condition")))))
+    if not always and not wired:
         return None
+
+    when = walkthrough_time(c.now, {**c.deal, **c.item, "state": c.state})
+    walk = f"Would {when} work for a walkthrough?"
     numbers, action = [], "SEND_PRICE_FREE_REPLY"
-    if accepted:
-        reply = "Thanks for confirming the cash terms. I'll follow up here to coordinate the next step. " + NON_BINDING
-    elif access and not (explicit_best or rent_update):
-        when = WALK_TIME.search(c.core)
-        reply = "Thanks for the walkthrough details" + (f" for {when[0]}" if when else "") + "."
-        reply += " I'll review the interior photos before coordinating access." if known.get("photos_available") else " Could you send interior photos or a quick video before I coordinate access?"
-    elif verdict.scenario == "UNDER_CONTRACT":
-        reply = an.TEMPLATES["UNDER_CONTRACT"](first, c.street, c.state).split("\n\n", 1)[1]
-    elif price or wants_offer:
-        seen = c.st.setdefault("ai_ladder", {}).setdefault(c.key, {}).setdefault("their_numbers", [])
-        if price and price not in seen:
-            seen.append(price)
-        wanted = _working_counter(c, price or known.get("price_floor"))
-        firm = re.search(r"\b(?:firm|no less|lowest|won.t take less|will not go lower|final price)\b", c.core, re.I)
-        if wanted and not (price and firm and wanted < price) and auto_decision(c.mode, c.state, c.item, True)[0]:
-            reply = f"I could offer {money(wanted)} cash as-is. {NON_BINDING}"
-            numbers, action = [wanted], "SEND_BEST_AND_FINAL" if thread_ladder(c.st, c.key, c.item)["numbers_sent"] else "SEND_OPENING"
-        elif price:
-            reply = "Thanks for sharing the seller's number. I can't make it work at that level, so I'll step back for now."
-        else:
-            reply = "Thanks for the details. I don't have enough to put a reliable cash number on it yet."
-    elif re.search(r"\b(?:we|i|the seller|seller) (?:accepts?|agrees?|(?:can|will) do that)\b", c.core, re.I):
-        reply = "Thanks for confirming. The cash terms remain non-binding until we have a signed agreement. Is there anything else I should know before reviewing the property?"
+    wanted = _working_counter(c, price or known.get("price_floor")) if ready else None
+    if backup:
+        reply = "Please keep me in mind as a cash backup if the current contract falls through."
+        action = "OFFER_BACKUP"
+    elif accepted:
+        reply = f"I can work with the cash terms you confirmed. {NON_BINDING} {walk}"
+    elif WALK_TIME.search(c.core) and not (wants_offer or pushback):
+        when = WALK_TIME.search(c.core)[0]
+        reply = f"Could you hold {when} for the walkthrough?"
+    elif wanted and auto_decision(c.mode, c.state, c.item, True)[0]:
+        condition = str(known.get("systems_condition") or known.get("media_condition") or "").strip().rstrip(".")
+        anchor = ""
+        if (pushback and condition and len(condition) <= 110 and not re.search(r"[@$<>\d]|https?:|[.!?]", condition)
+                and grounding(condition, c.evidence)[0] and v10_claims(condition)[0]):
+            anchor = f", factoring in {condition[:1].lower() + condition[1:]}"
+        close = " with a 10-14 day close and flexible occupancy after a walkthrough"
+        if not anchor and known.get("occupancy") in {"tenant-occupied", "tenant occupied", "rented"}:
+            close = " with a 10-14 day close after a walkthrough and the tenant staying in place"
+        reply = (f"I could offer {money(wanted)} cash as-is{anchor}{close}. "
+                 "I'm an unrepresented principal buyer, so there's no buyer-agent commission to split or repairs for the seller to make. "
+                 f"{NON_BINDING} Would you present that number to the seller?")
+        numbers, action = [wanted], "SEND_BEST_AND_FINAL" if our_offer else "SEND_OPENING"
     elif media:
-        latest = {}
-        for row in c.deal.get("media", {}).values():
-            if row.get("message_id") == c.inb.message_id and not media_analyzer.BROKER_NOTICE.search(row.get("text", "")[:350]):
-                latest.update(row.get("facts") or {})
-        condition = str(latest.get("media_condition") or "").strip().rstrip(".")
-        opening = "Thanks for sending the property materials."
-        observation = f" The materials show {condition[:140].lower()}." if condition else ""
-        if observation and (_EMAIL.search(observation) or _LINK.search(observation) or any(char.isdigit() for char in observation)
-                            or not grounding(observation, [c.core, *c.evidence])[0] or not v10_claims(observation)[0]
-                            or sentences_above_signoff(observation) > 1):
-            observation = ""
-        if not observation and latest.get("media_arv"):
-            observation = " I found an after-repair value estimate in the materials."
-        if not observation and latest.get("media_rehab"):
-            observation = " I found a repair estimate in the materials."
-        reply = opening + observation + (" Can you confirm which repairs are still needed?" if not known.get("systems_condition") else "")
-    elif verdict.scenario == "OPT_OUT":
-        reply = "Thanks for letting me know."
+        if known.get("photos_external"):
+            reply = walk if known.get("occupancy") else "I can use the listing photos. Is it vacant or occupied?"
+        elif not known.get("occupancy"):
+            reply = "Thanks for sending the property materials. Is it vacant or occupied?"
+        else:
+            reply = f"Thanks for sending the property materials. {walk}"
+    elif ready and (price or known.get("price_floor")) and (pushback or not wanted):
+        reply = "I can't make it work at the seller's number on an as-is cash close. Please keep me in mind if the price changes."
+    elif ready and (price or known.get("price_floor")):
+        reply = f"I have the seller's number for an as-is cash review. {walk}"
+    elif access:
+        if re.search(r"\bvideo\b", c.core, re.I):
+            next_week = re.search(r"\bnext week\b", c.core, re.I)
+            video_date = c.now + timedelta(days=7) if next_week else c.now
+            video_time = walkthrough_time(video_date, {**c.deal, **c.item, "state": c.state})
+            walk = f"Would {video_time} work for a video walkthrough?"
+        reply = f"Thanks for the walkthrough details. {walk}"
     elif verdict.scenario in ("NO_ASSIGNMENTS", "POF_REQUEST", "TITLE_LIEN"):
         reply = an.compose(verdict.scenario, state=c.state, first=first, street=c.street).split("\n\n", 1)[1]
     elif deal_ledger.CALL.search(c.core):
-        reply = "Email works best for me. Could you send the details here so I can review them?"
-    elif number_requested:
-        reply = "Thanks for the note."
+        reply = "Email works best for me. Could you send the deal details here so I can review them for a cash offer?"
     elif not known.get("occupancy") and verdict.scenario == "AUTO_QUAL":
-        reply = "Thanks for getting back to me. Is the property vacant or occupied?"
+        reply = "Is it vacant or occupied?"
     else:
-        reply = "Thanks for the details. I'll run the numbers and follow up here if I can make it work."
+        reply = walk
     if number_requested:
         reply = f"One number you can reach me at is {BUSINESS_PHONE}. " + reply
     body = f"Hi {first},\n\n{reply}"
     if not grounding(body, [c.core, *c.evidence])[0] or not v10_claims(body)[0]:
-        body, numbers, action = f"Hi {first},\n\nThanks for getting back to me. Could you share the next step you would prefer?", [], "SEND_PRICE_FREE_REPLY"
-    return _deliver(c, body, body, numbers, action, "SELLER_ACCEPTED" if accepted else verdict.scenario, rng, verdict,
-                    decision=None, v=None, allow_phone=number_requested)
+        body, numbers, action = f"Hi {first},\n\n{walk}", [], "SEND_PRICE_FREE_REPLY"
+    return _deliver(c, body, body, numbers, action, "UNDER_CONTRACT_OR_PENDING" if backup else "SELLER_ACCEPTED" if accepted else verdict.scenario,
+                    rng, verdict, decision=None, v=None, allow_phone=number_requested)
 
 
 def handle(inb: an.Inbound, rec: dict[str, Any], verdict: an.Verdict, *, io: Any, st: dict[str, Any], st_main: dict[str, Any], now: datetime, rng: random.Random,
@@ -1717,9 +1759,23 @@ def _deliver(c: Ctx, text: str, raw_body: str, numbers: list[int], action: str, 
                      any(re.search(r"\b(?:ZIP|buy box|market)\b|\b\d{5}\b", row["text"], re.I)
                          for row in c.history if row["from"] == "them")}
         reduced = distinct_questions(text, c.history, known)
+        if numbers and "?" not in reduced and not re.search(r"\b(?:reply|please)\b", reduced, re.I):
+            reduced += " Would you present that number to the seller?"
+            text = reduced
+        if not closer_step(reduced):
+            if decision is not None:
+                return _fallback(c, verdict, rng)
+            first = an.first_name(c.inb.sender_name or c.rec.get("agent_name") or "")
+            if c.track == "buyer_partner":
+                step = "Reply with your preferred channel for deal sheets."
+            else:
+                when = walkthrough_time(c.now, {**c.deal, **c.item, "state": c.state})
+                step = f"Would {when} work for a walkthrough?"
+            reduced = f"Hi {first},\n\n{step}"
+            if distinct_questions(reduced, c.history, known) != reduced:
+                reduced = f"Hi {first},\n\nPlease keep me in mind as a backup for a quick as-is cash close."
+            numbers, action = [], "SEND_PRICE_FREE_REPLY"
         if reduced != text:
-            if not re.search(r"\n\n\s*[^\s]", reduced):
-                return "ai_courtesy"
             text = raw_body = reduced
     _schedule(c.st, c.key, c, text, raw_body, numbers, action, intent, rng, allow_phone=allow_phone)
     pending = c.st["ai_pending"][c.key]
@@ -1738,6 +1794,10 @@ def _route(c: Ctx, decision: dict[str, Any], v: Validation, facts: dict[str, Any
     action = d.get("action", "")
     intent = (decision.get("read") or {}).get("primary_intent", "OTHER") if isinstance(decision, dict) else "OTHER"
     if c.mode in LIVE_MODES:
+        if c.track == "buyer_partner":
+            from engine import anthropic_dispo_brain as brain
+            if brain.has_buy_box(c.core):
+                return _fallback(c, verdict, rng)
         if not v.ok or action in ESCALATE_TAGS or action == "STOP_NO_REPLY":
             return _fallback(c, verdict, rng)
         if action == "WAIT_NO_REPLY" and intent not in ("COURTESY_CLOSE", "PROMISES_ANSWER_LATER", "UNDER_CONTRACT_OR_PENDING") and verdict.scenario != "COURTESY_CLOSE":
@@ -1901,9 +1961,13 @@ def send_due(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[str, A
         if not item.get("unlocked") and "?" in item["body"]:
             convo = thread_history(io, inb)
             known_deal = deal_ledger.doc()["deals"].get(deal_ledger.identifier(str(rec.get("street") or ""), state), {})
-            reduced = distinct_questions(item["body"], convo, known_deal.get("facts") or {})
+            known = {**(known_deal.get("facts") or {}), **{
+                name: value for row in convo if row["from"] == "them"
+                for name, value in deal_ledger.facts(row["text"]).items()
+            }}
+            reduced = distinct_questions(item["body"], convo, known)
             if reduced != item["body"]:
-                if not re.search(r"\n\n\s*[^\s]", reduced):
+                if not closer_step(reduced):
                     _cancel(item, "questions already answered in this thread", io=io, now=now, idx=idx, st=st, key=key, out=out)
                     continue
                 item["body"] = raw = reduced
@@ -1911,6 +1975,8 @@ def send_due(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[str, A
         problems = []
         if an.close_courtesy_thread(inb, inb.text, rec, io, st):
             continue
+        if not closer_step(item["body"]) and item.get("intent") not in {"UNDER_CONTRACT_OR_PENDING", "COURTESY_CLOSE"}:
+            problems.append("the reply lacks a concrete next step")
         if _MEDIA_RECEIPT.search(raw):
             if "property_materials" not in item:
                 try:
