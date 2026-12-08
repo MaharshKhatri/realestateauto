@@ -39,6 +39,7 @@ def resp(payload, *, stop="end_turn", model=ac.SONNET, usage=None):
 @pytest.fixture()
 def ai(hub, monkeypatch, tmp_path):                                              # noqa: F811
     monkeypatch.setenv("ANTHROPIC_API_KEY", KEY)
+    monkeypatch.setenv("NATIONAL_AUTOPILOT_STATE_DIR", str(tmp_path / "desk"))
     monkeypatch.setenv("AI_LEDGER_PATH", str(tmp_path / "ledger.json"))
     monkeypatch.setenv("AI_MEMORY_PATH", str(tmp_path / "memory.md"))
     monkeypatch.setenv("READY_TO_SIGN_DIR", str(tmp_path / "rts"))               # a test never writes packets into the real data folder
@@ -100,26 +101,19 @@ def ctx_for(ai_, io=None, text="Yes available.", *, item=None, state="MI", track
 # ---------------------------------------------------------------------------------------------------------------------------------
 # the spec, copied exactly
 # ---------------------------------------------------------------------------------------------------------------------------------
-def test_the_static_text_matches_the_operators_spec_when_the_spec_is_present():
-    path = ROOT / "data" / "overnight_drops" / "negotiator_llm_spec_v1.md"
-    if not path.exists():
-        pytest.skip("the spec file is git-ignored and not on this machine")
-    text = path.read_text()
-    prompt = text.split("## 3. System prompt", 1)[1].split("## 4. User message", 1)[0].split("\n", 1)[1].strip("\n")
-    prompt_norm = prompt.replace("under 90 words.", "under 150 words.")
-    assert spec.SPEC_SYSTEM_PROMPT == prompt_norm and spec.SYSTEM_PROMPT.startswith(prompt_norm)
-    schema = json.loads(text.split("## 5. DECISION_SCHEMA", 1)[1].split("```json\n", 1)[1].split("```", 1)[0])
-    assert spec.DECISION_SCHEMA == schema
-    for line in spec.COPY_LINES.values():
-        assert line in text
+def test_the_prompt_requires_grounding_and_reserves_human_approval_for_execution():
+    assert "Never introduce probate, tax sale, foreclosure, fire damage or estate" in spec.SPEC_SYSTEM_PROMPT
+    assert "final, binding PSA signature or EMD wire requires APPROVE-CONTRACT" in spec.SPEC_SYSTEM_PROMPT
+    assert "Maharsh never visits" not in spec.SYSTEM_PROMPT
+    assert "ESCALATE_REVIEW" not in spec.SYSTEM_PROMPT
 
 
-def test_the_prompt_addendum_is_appended_after_the_verbatim_spec_text_and_states_the_rules_the_code_checks(ai):
+def test_the_prompt_addendum_is_appended_after_the_system_prompt_and_states_the_rules_the_code_checks(ai):
     sp = spec.SYSTEM_PROMPT
     assert sp == spec.SPEC_SYSTEM_PROMPT + "\n\n" + spec.PROMPT_ADDENDUM and sp.endswith("do not guess.") and spec.PROMPT_ADDENDUM.startswith("LENGTH AND FORM")
     add = spec.PROMPT_ADDENDUM
     for needle in ('"Hi <first name>," alone on the first line', "at most 4 sentences and 150 words", "reach out", "price-free: use no placeholder that stands for money", "OFFER_BACKUP", "KILL_AND_PIVOT",
-                   "copy.unrepresented_line word for word", "choose ESCALATE_REVIEW"):
+                   "copy.unrepresented_line word for word", "ask one relevant clarification"):
         assert needle in add, needle
     from engine import human_copy as hc
     assert "reach out" in hc.FORBIDDEN                                                                    # the phrase the addendum names is one the linter refuses
@@ -738,7 +732,7 @@ def test_allowed_actions_follow_state_ladder_and_history(ai):
     _, f9, _ = facts_for(ai, text="The seller needs $96,000.")                                        # between: best and final, no accept
     assert f9["pricing"]["gap_class"] == "between" and "SEND_BEST_AND_FINAL" in f9["allowed_actions"] and "ACCEPT_AND_ESCALATE" not in f9["allowed_actions"]
     _, f10, _ = facts_for(ai, track="buyer_partner")
-    assert f10["allowed_actions"] == ["ESCALATE_REVIEW", "ESCALATE_CALL_REQUIRED", "BUYER_REPLY", "WAIT_NO_REPLY", "STOP_NO_REPLY"] or set(f10["allowed_actions"]) == {"BUYER_REPLY", "ESCALATE_CALL_REQUIRED", "ESCALATE_REVIEW", "WAIT_NO_REPLY", "STOP_NO_REPLY"}
+    assert set(f10["allowed_actions"]) == {"BUYER_REPLY", "WAIT_NO_REPLY", "STOP_NO_REPLY"}
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------
@@ -806,14 +800,14 @@ def test_price_free_live_schedules_a_price_free_reply_12_to_25_minutes_out_and_s
     assert log["auto"] is True and log["scenario"] == "AI_ASK_FACTS" and [e["action"] for e in events(ai)] == ["reply_scheduled", "sent"]
 
 
-def test_a_priced_draft_waits_for_the_operator_in_price_free_live_and_goes_out_in_priced_live(ai):
+def test_a_priced_draft_falls_back_in_price_free_live_and_goes_out_in_priced_live(ai):
     opening = lambda f, q: D("SEND_OPENING", "Hi Pat,\n\nThanks for getting back to me. Based on the repairs it needs, my written offer is {OPENING} cash and as-is.", intent="AVAILABLE")   # noqa: E731
     api, io = setup(ai, script=opening)
     out = run(ai, io)
-    assert out.get("ai_queued") == 1 and pending(ai) == {} and io.sent == []
-    (item,) = ai.hub.an.load_approvals()["items"]
-    assert "$85,000" in item["body"] and "non-binding as-is offer subject to a written purchase agreement, inspection, and review" in item["body"] and "{OPENING}" not in item["body"]
-    assert "a number goes out by itself only in priced_live" in item["llm"]["why_not_automatic"]
+    assert out.get("ai_scheduled") == 1 and not io.sent
+    assert next(iter(pending(ai).values()))["numbers"] == []
+    assert not ai.hub.an.load_approvals()["items"]
+    run(ai, io, now=MON_10 + timedelta(minutes=2))
     ai.hub.an.set_llm_mode("priced_live")
     api2, io2 = setup(ai, script=opening, street="9 Demo Ct", uid=7, mailbox="pool3")
     out = run(ai, io2)
@@ -823,7 +817,7 @@ def test_a_priced_draft_waits_for_the_operator_in_price_free_live_and_goes_out_i
     run(ai, io2, now=MON_10 + timedelta(minutes=30))
     assert len(io2.sent) == 1 and "$85,000" in io2.sent[0][1].get_content() and "non-binding as-is offer subject to a written purchase agreement" in io2.sent[0][1].get_content()
     ls = ai.hub.an.load_state()["ai_ladder"]
-    (v,) = ls.values()
+    v = next(record for record in ls.values() if record.get("numbers_sent"))
     assert v["numbers_sent"] == [85000] and v["opening_sent"] is True and not v.get("best_final_sent")
 
 
@@ -837,7 +831,8 @@ def test_priced_live_never_sends_a_number_outside_the_priced_states(ai):
 
 def test_a_price_free_only_state_has_no_priced_action_and_a_priced_draft_there_is_refused(ai):
     api, io = setup(ai, state="TX", street="3 Demo Ct", script=lambda f, q: D("SEND_OPENING", "Hi Pat,\n\nMy offer is {OPENING}."))
-    assert run(ai, io).get("ai_queued") == 1 and io.sent == [] and pending(ai) == {} and failed_codes(ai)[0] == "V2"
+    assert run(ai, io).get("ai_scheduled") == 1 and io.sent == [] and failed_codes(ai)[0] == "V2"
+    assert next(iter(pending(ai).values()))["numbers"] == []
 
 
 def test_auto_decision_matrix(ai):
@@ -858,7 +853,7 @@ def test_auto_decision_matrix(ai):
     assert not ad("priced_live", "FL", {}, True)[0]
 
 
-def test_a_second_priced_message_in_the_same_thread_waits_four_hours_and_the_third_number_never_exists(ai):
+def test_live_reply_can_counter_before_four_hours_and_keeps_the_two_number_limit(ai):
     ai.hub.an.set_llm_mode("priced_live")
     script = lambda f, q: (D("SEND_OPENING", "Hi Pat,\n\nMy written offer is {OPENING} cash and as-is.") if "{OPENING}" in f["pricing"]["placeholders_available"] and "SEND_OPENING" in f["allowed_actions"]
                            else D("SEND_BEST_AND_FINAL", "Hi Pat,\n\nI've gone back over my numbers carefully and my best and final is {CEILING}.", intent="STATES_THEIR_NUMBER",
@@ -868,15 +863,9 @@ def test_a_second_priced_message_in_the_same_thread_waits_four_hours_and_the_thi
     run(ai, io, now=MON_10 + timedelta(minutes=30))
     assert len(io.sent) == 1
     io.mail[("pool3", "inbox")].append(inb(ai.hub, "The seller needs $96,000.", uid=2, subject=f"Re: {STREET}", when=(MON_10 + timedelta(minutes=45)).astimezone(UTC)))
-    out = run(ai, io, now=MON_10 + timedelta(hours=1))                                              # 30 minutes after our send: inside the 4-hour gap
-    assert out.get("ai_queued") == 1 and len(io.sent) == 1 and not pending(ai)
-    ai.hub.an.load_approvals()
-    st = ai.hub.an.load_state()
-    st["processed"] = [m for m in st["processed"] if m != "<m2@brokerage.example.com>"]
-    ai.hub.an.save_state(st)
-    out = run(ai, io, now=MON_10 + timedelta(hours=5))
-    assert out.get("ai_scheduled") == 1
-    run(ai, io, now=MON_10 + timedelta(hours=5, minutes=30))
+    out = run(ai, io, now=MON_10 + timedelta(hours=1))
+    assert out.get("ai_scheduled") == 1 and len(io.sent) == 1
+    run(ai, io, now=MON_10 + timedelta(hours=1, minutes=2))
     assert len(io.sent) == 2 and "$92,000" in io.sent[1][1].get_content()
     ls = list(ai.hub.an.load_state()["ai_ladder"].values())[0]
     assert ls["numbers_sent"] == [85000, 92000] and ls["opening_sent"] and ls["best_final_sent"] and 96000 in ls["their_numbers"]
@@ -913,6 +902,7 @@ def test_a_stopped_or_bounced_sender_is_never_answered(ai):
 
 
 def test_a_reply_found_in_spam_or_on_a_human_only_thread_or_after_the_turn_limit_goes_to_the_operator_with_no_model_call(ai):
+    ai.hub.an.set_llm_mode("shadow")
     api, io = setup(ai, folder="spam")
     assert run(ai, io).get("ai_queued") == 1 and api.calls == [] and ai.hub.an.load_approvals()["items"][0]["status"] == "pending"
     api2, io2 = setup(ai, street="9 Demo Ct", uid=2)
@@ -937,15 +927,15 @@ def test_a_reply_found_in_spam_or_on_a_human_only_thread_or_after_the_turn_limit
     assert run(ai, io4).get("ai_queued") == 1 and api4.calls == []                                   # inside the 4-hour gap
 
 
-def test_a_stop_by_the_model_blocks_the_sender_and_alerts_when_it_is_hostile(ai):
+def test_an_explicit_legal_threat_deterministically_blocks_the_sender(ai):
     api, io = setup(ai, "My attorney will be in touch about this conduct.", lambda f, q: D("STOP_NO_REPLY", "", intent="OPT_OUT_OR_HOSTILE", tone="hostile", send=False))
     out = run(ai, io)
     assert out.get("ai_stopped") == 1 and io.sent == [] and pending(ai) == {}
-    assert any(s.startswith("[STOPPED]") for s, _ in io.selfmail) and "agent@brokerage.example.com" in ai.hub.na.load_state()["do_not_contact"]
+    assert not api.calls and "agent@brokerage.example.com" in ai.hub.na.load_state()["do_not_contact"]
 
 
 @pytest.mark.parametrize("fail", ["nokey", "budget", "overloaded", "refusal", "truncated", "bad_json"])
-def test_any_api_failure_falls_back_to_the_operators_queue_and_sends_nothing(ai, monkeypatch, fail):
+def test_any_api_failure_schedules_a_safe_autonomous_reply(ai, monkeypatch, fail):
     def script(f, q):
         if fail == "overloaded":
             return 529, {}, json.dumps({"type": "error", "error": {"type": "overloaded_error", "message": "busy"}}).encode()
@@ -963,15 +953,10 @@ def test_any_api_failure_falls_back_to_the_operators_queue_and_sends_nothing(ai,
         ac.settle(ac.reserve(ac.SONNET, "negotiator", "seed", 0.01, MON_10), 3.24)
     monkeypatch.setattr(ac.time, "sleep", lambda s: None)
     out = run(ai, io)
-    if fail == "nokey":
-        assert out.get("queued_shadow") == 1                                                          # no key: the engine is not even available, the template waits like shadow mode
-    else:
-        assert out.get("ai_fallback") == 1
-        (item,) = ai.hub.an.load_approvals()["items"]
-        assert "AI unavailable" in " ".join(item["reasons"])
-        if fail == "budget":
-            assert "AI unavailable (budget)" in " ".join(item["reasons"]) and api.calls == []         # the V13 pre-check stops it before the client is even asked
-    assert io.sent == [] and pending(ai) == {}
+    assert out.get("ai_scheduled") == 1 and not ai.hub.an.load_approvals()["items"]
+    assert not io.sent and not next(iter(pending(ai).values()))["numbers"]
+    if fail in ("budget", "nokey"):
+        assert not api.calls
 
 
 def test_a_budget_cap_mails_one_warning_a_day(ai):
@@ -983,12 +968,12 @@ def test_a_budget_cap_mails_one_warning_a_day(ai):
     assert len([s for s, _ in io.selfmail if s.startswith("[AUTOPILOT-WARN]")]) == 1 and api.calls == []
 
 
-def test_a_schema_miss_is_retried_once_then_goes_to_the_operator(ai):
+def test_a_schema_miss_is_retried_once_then_uses_safe_copy(ai):
     answers = iter([{"hello": 1}, D("ASK_FACTS", GOOD)])
     api, io = setup(ai, script=lambda f, q: next(answers))
     assert run(ai, io).get("ai_scheduled") == 1 and len(api.calls) == 2
     api2, io2 = setup(ai, script=lambda f, q: {"hello": 1}, street="9 Demo Ct", uid=4)
-    assert run(ai, io2).get("ai_fallback") == 1 and len(api2.calls) == 2 and io2.sent == []
+    assert run(ai, io2).get("ai_scheduled") == 1 and len(api2.calls) == 2 and io2.sent == []
 
 
 def test_the_assign_line_goes_out_when_asked_and_is_refused_when_nobody_asked(ai):
@@ -996,10 +981,11 @@ def test_the_assign_line_goes_out_when_asked_and_is_refused_when_nobody_asked(ai
     api, io = setup(ai, "Are you a wholesaler? Will you assign?", line)
     assert run(ai, io).get("ai_scheduled") == 1 and failed_codes(ai) == []
     api2, io2 = setup(ai, "Yes it is available.", line, street="9 Demo Ct", uid=3)
-    assert run(ai, io2).get("ai_queued") == 1 and failed_codes(ai) == ["V10"]
+    assert run(ai, io2).get("ai_scheduled") == 1 and failed_codes(ai) == ["V10"]
 
 
 def test_a_validator_failure_queues_the_template_with_a_review_alert_and_never_a_draft_with_placeholders(ai):
+    ai.hub.an.set_llm_mode("shadow")
     api, io = setup(ai, script=lambda f, q: D("SEND_OPENING", "Hi Pat,\n\nMy offer is {OPENING}. My max is $99,000."))
     out = run(ai, io)
     assert out.get("ai_queued") == 1 and pending(ai) == {} and io.sent == []
@@ -1017,6 +1003,7 @@ def accept_script(number=70000, kind="seller_floor_or_counter", quote="will take
 
 
 def test_ready_to_sign_packet_prices_at_their_number_and_carries_the_class_break_facts(ai):
+    ai.hub.an.set_llm_mode("shadow")
     api, io = setup(ai, "The seller will take $70,000. Please send the contract. My cell is 313-555-0142.", accept_script())
     partners = [{"to": "buyer@example.com", "state": "MI", "contact_name": "Sam Buyer", "company": "Sam Buyer LLC", "market": "Exampleville", "evidence": {"fit_score": 9}}]
     out = run(ai, io, partners=partners)
@@ -1038,6 +1025,7 @@ def test_ready_to_sign_packet_prices_at_their_number_and_carries_the_class_break
 
 
 def test_a_seller_net_acceptance_is_grossed_up_in_the_packet(ai):
+    ai.hub.an.set_llm_mode("shadow")
     api, io = setup(ai, "The seller needs to net $70,000.", accept_script(70000, "seller_net", "needs to net $70,000"))
     run(ai, io)
     (subj, text), = [m for m in io.selfmail if m[0].startswith("[READY-TO-SIGN]")]
@@ -1046,6 +1034,7 @@ def test_a_seller_net_acceptance_is_grossed_up_in_the_packet(ai):
 
 @pytest.mark.parametrize("state,line", [("OH", "R.C. 5301.95"), ("IN", "This solicitation is not from a licensed real estate professional."), ("WI", "710.13"), ("AL", "8-42-2"), ("TX", "1101.0045")])
 def test_ready_to_sign_carries_the_states_packet_line(ai, state, line):
+    ai.hub.an.set_llm_mode("shadow")
     api, io = setup(ai, "The seller will take $70,000. Send the contract.", accept_script(), state=state, street="22 Sample Ave")
     run(ai, io)
     (subj, text), = [m for m in io.selfmail if m[0].startswith("[READY-TO-SIGN]")]
@@ -1053,6 +1042,7 @@ def test_ready_to_sign_carries_the_states_packet_line(ai, state, line):
 
 
 def test_ready_to_sign_in_michigan_at_the_deal_limit_becomes_a_review_not_a_signature_packet(ai):
+    ai.hub.an.set_llm_mode("shadow")
     from engine import mi_deal_counter
     for i in range(4):
         mi_deal_counter.record(f"deal {i}", kind="assignment")
@@ -1064,6 +1054,7 @@ def test_ready_to_sign_in_michigan_at_the_deal_limit_becomes_a_review_not_a_sign
 
 
 def test_a_call_request_gets_a_call_required_packet_with_phone_dnc_check_script_and_no_phone_in_any_reply(ai):
+    ai.hub.an.set_llm_mode("shadow")
     api, io = setup(ai, "Can you call me to go over it? My cell is (313) 555-0142.", lambda f, q: D("ESCALATE_CALL_REQUIRED", "", intent="ASKS_FOR_CALL", call=True, questions=["can you call me"]))
     out = run(ai, io)
     assert out.get("ai_escalated") == 1 and io.sent == [] and pending(ai) == {}
@@ -1078,6 +1069,7 @@ def test_a_call_request_gets_a_call_required_packet_with_phone_dnc_check_script_
 
 
 def test_thin_deal_and_review_packets(ai):
+    ai.hub.an.set_llm_mode("shadow")
     ls_item = {"numbers_sent": [85000, 92000], "asked_net_before": True}
     thin = lambda f, q: D("ESCALATE_THIN_DEAL", "", intent="STATES_THEIR_NUMBER", their_number=96000, kind="seller_floor_or_counter", quote="needs $96,000")    # noqa: E731
     seed(ai.hub, street=STREET)
@@ -1096,9 +1088,9 @@ def test_thin_deal_and_review_packets(ai):
     assert run(ai, io2).get("ai_escalated") == 1 and any(s.startswith("[REVIEW]") for s, _ in io2.selfmail) and io2.sent == []
 
 
-def test_a_model_decision_with_low_confidence_becomes_a_review(ai):
+def test_a_model_decision_with_low_confidence_uses_the_live_fallback(ai):
     api, io = setup(ai, script=lambda f, q: D("ASK_FACTS", GOOD, confidence=0.5))
-    assert run(ai, io).get("ai_queued") == 1 and io.sent == [] and any(s.startswith("[REVIEW]") for s, _ in io.selfmail) and failed_codes(ai) == ["V3"]
+    assert run(ai, io).get("ai_scheduled") == 1 and io.sent == [] and not io.selfmail and failed_codes(ai) == ["V3"]
 
 
 def buyer_io(ai_, text, uid, street="Detroit buyers"):
@@ -1117,33 +1109,33 @@ def test_a_buyer_gets_a_buy_box_question_with_no_street_and_no_number(ai):
 def test_a_buyer_reply_that_names_a_street_or_assigns_is_refused_by_the_copy_gate(ai):
     ai.set(rg.Scripted(lambda f, q: D("BUYER_REPLY", "Hi Sam,\n\nI have 14 Example St for your box.", track="buyer_partner")))
     io = buyer_io(ai, "I buy in 48228.", 10, street="Cleveland buyers")
-    assert run(ai, io, queue=[]).get("ai_queued") == 1 and io.sent == [] and "V9" in failed_codes(ai)
+    assert run(ai, io, queue=[]).get("ai_scheduled") == 1 and io.sent == [] and "V9" in failed_codes(ai)
     ai.set(rg.Scripted(lambda f, q: D("BUYER_REPLY", "Hi Sam,\n\nWe can assign a contract to you.", track="buyer_partner")))
     io2 = buyer_io(ai, "I buy in 48229.", 11, street="Akron buyers")
-    assert run(ai, io2, queue=[]).get("ai_queued") == 1 and io2.sent == [] and "V9" in failed_codes(ai)
+    assert run(ai, io2, queue=[]).get("ai_scheduled") == 1 and io2.sent == [] and "V9" in failed_codes(ai)
 
 
 def test_the_buyer_thread_cannot_be_read_as_a_seller_thread(ai):
     ai.set(rg.Scripted(lambda f, q: D("ASK_FACTS", GOOD, track="seller_agent")))
     io = buyer_io(ai, "I buy in 48227.", 12)
     run(ai, io, queue=[])
-    assert io.sent == [] and pending(ai) == {} and "V2" in failed_codes(ai)                              # ASK_FACTS is not an allowed action on a buyer thread
+    assert io.sent == [] and pending(ai) and "V2" in failed_codes(ai)                              # ASK_FACTS is not an allowed action on a buyer thread
     ai.set(rg.Scripted(lambda f, q: D("BUYER_REPLY", "Hi Sam,\n\nWhich areas do you buy in?", track="seller_agent")))
     io2 = buyer_io(ai, "I buy in 48228.", 13, street="Toledo buyers")
     run(ai, io2, queue=[])
-    assert io2.sent == [] and pending(ai) == {} and "V11" in failed_codes(ai)
+    assert io2.sent == [] and pending(ai) and "V11" in failed_codes(ai)
 
 
-def test_an_attachment_alerts_the_operator_and_routes_a_short_acknowledgement_like_any_other_reply(ai):
+def test_an_unreadable_attachment_gets_an_autonomous_acknowledgement(ai):
     from engine.auto_negotiator import Attachment
     seed(ai.hub, street=STREET)
     api = rg.Scripted(None)
     ai.set(api)
     io = FakeIO(ai.hub, {("pool3", "inbox"): [inb(ai.hub, "Attached is the seller's disclosure.", subject=f"Re: {STREET}", attachments=[Attachment("disclosure.pdf", "application/pdf", 90_000)])]})
     out = run(ai, io, queue=[{**ITEM}])
-    assert out.get("ai_scheduled") == 1 and any(s.startswith("[ATTACHMENT]") for s, _ in io.selfmail) and api.calls == []
+    assert out.get("ai_scheduled") == 1 and not io.selfmail and not api.calls
     (p,) = pending(ai).values()
-    assert "going through the attachment" in p["body"]
+    assert "Thanks for sending the property materials." in p["body"]
     ai.hub.an.set_llm_mode("shadow")
     seed(ai.hub, street="9 Demo Ct")
     io2 = FakeIO(ai.hub, {("pool3", "inbox"): [inb(ai.hub, "Attached.", subject="Re: 9 Demo Ct", uid=3, attachments=[Attachment("x.pdf", "application/pdf", 90_000)])]})
@@ -1168,7 +1160,7 @@ def test_a_newer_reply_replaces_the_pending_answer_and_one_that_lands_between_re
     out = {}
     idx = ai.hub.an.build_index(ai.hub.na.load_state(), [], [])
     ai.mod.send_due(MON_10 + timedelta(minutes=25), io=io, st=ai.hub.an.load_state(), st_main=ai.hub.na.load_state(), idx=idx, out=out)
-    assert io.sent == [] and out.get("cancelled") == 1 and ai.hub.an.load_approvals()["items"]
+    assert io.sent == [] and out.get("cancelled") == 1 and not ai.hub.an.load_approvals()["items"]
 
 
 def test_an_operator_answer_sent_by_hand_drops_the_scheduled_send(ai):
@@ -1195,7 +1187,7 @@ def test_a_mode_change_after_scheduling_cancels_the_send_to_the_approval_queue(a
     assert "engine's mode changed" in " ".join(ai.hub.an.load_approvals()["items"][0]["reasons"])
 
 
-def test_a_pending_draft_that_now_breaks_a_wall_is_cancelled_at_send_time(ai):
+def test_a_pending_draft_that_now_breaks_a_wall_is_replaced_at_send_time(ai):
     api, io = setup(ai)
     run(ai, io)
     st = ai.hub.an.load_state()
@@ -1204,10 +1196,11 @@ def test_a_pending_draft_that_now_breaks_a_wall_is_cancelled_at_send_time(ai):
     p["body"] = p["raw_body"]
     ai.hub.an.save_state(st)
     run(ai, io, now=MON_10 + timedelta(minutes=30))
-    assert io.sent == [] and "refused at send time" in " ".join(ai.hub.an.load_approvals()["items"][0]["reasons"])
+    assert io.sent == [] and "Proof of funds" not in next(iter(pending(ai).values()))["body"]
+    assert not ai.hub.an.load_approvals()["items"]
 
 
-def test_the_claim_before_smtp_counts_a_turn_and_a_failed_send_rolls_the_claim_back_and_goes_to_the_operator(ai):
+def test_the_claim_before_smtp_counts_a_turn_and_a_failed_send_rolls_it_back(ai):
     ai.hub.an.set_llm_mode("priced_live")
     api, io = setup(ai, script=lambda f, q: D("SEND_OPENING", "Hi Pat,\n\nMy written offer is {OPENING} cash and as-is."))
     run(ai, io)
@@ -1216,7 +1209,7 @@ def test_the_claim_before_smtp_counts_a_turn_and_a_failed_send_rolls_the_claim_b
     st = ai.hub.an.load_state()
     key = ai.hub.na.normalize_street(STREET)
     assert io.sent == [] and not any(st.get("ai_turns", {}).values()) and not st.get("ai_ladder", {}).get(key, {}).get("numbers_sent") and not st.get("ai_last_send", {}).get(key)
-    assert ai.hub.an.load_approvals()["items"] and "SMTP failed" in " ".join(ai.hub.an.load_approvals()["items"][0]["reasons"])      # a failed SMTP is never retried blindly
+    assert not ai.hub.an.load_approvals()["items"] and "SMTP failed" in events(ai)[-1]["note"]
     api2, io2 = setup(ai, script=lambda f, q: D("SEND_OPENING", "Hi Pat,\n\nMy written offer is {OPENING} cash and as-is."), street="9 Demo Ct", uid=8)
     run(ai, io2)
     run(ai, io2, now=MON_10 + timedelta(minutes=30))
@@ -1293,7 +1286,7 @@ def test_the_module_defaults_are_the_safe_ones():
     assert m.PRICED_AUTO_STATES == {"MI", "OH", "IN", "TN", "AL", "WI"} and m.PRICE_FREE_AUTO_STATES == {"TX", "MS", "NC", "AZ", "ND", "GA", "NV"} and m.MIN_CONFIDENCE == 0.70 and m.MAX_NUMBERS_PER_THREAD == 2
 
 
-def test_the_send_time_pace_recheck_cancels_a_pending_draft_that_now_sits_inside_the_four_hour_gap(ai):
+def test_live_replies_are_not_blocked_by_the_old_four_hour_gap(ai):
     api, io = setup(ai)
     run(ai, io)
     st = ai.hub.an.load_state()
@@ -1301,7 +1294,7 @@ def test_the_send_time_pace_recheck_cancels_a_pending_draft_that_now_sits_inside
     st["ai_last_send"] = {key: ai.hub.na.utc_iso(MON_10 + timedelta(minutes=20))}
     ai.hub.an.save_state(st)
     run(ai, io, now=MON_10 + timedelta(minutes=30))
-    assert io.sent == [] and pending(ai) == {} and "less than 4 hours" in " ".join(ai.hub.an.load_approvals()["items"][0]["reasons"])
+    assert len(io.sent) == 1 and not pending(ai) and not ai.hub.an.load_approvals()["items"]
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------
@@ -1348,6 +1341,7 @@ def row_for(ai_, scenario=None):
 
 
 def test_a_model_review_leaves_one_review_row_with_the_fallback_draft_and_one_packet_and_the_cli_handles_it(ai, monkeypatch, capsys):
+    ai.hub.an.set_llm_mode("shadow")
     from test_auto_negotiator import cli
     api, io = setup(ai, "The seller wants $96,000 for this one.", lambda f, q: D("ESCALATE_REVIEW", "", confidence=0.8, reasoning="unclear whose number this is"))
     assert run(ai, io).get("ai_escalated") == 1
@@ -1361,6 +1355,7 @@ def test_a_model_review_leaves_one_review_row_with_the_fallback_draft_and_one_pa
 
 
 def test_a_review_without_any_deterministic_draft_is_an_empty_row_the_operator_can_edit_and_send_refuses_it(ai, monkeypatch, capsys):
+    ai.hub.an.set_llm_mode("shadow")
     from test_auto_negotiator import cli
     # a REVIEW whose scenario has no template: a courtesy close of more than 25 characters reaches the model, which asks for a review
     api, io = setup(ai, "Thank you so much for the update, I appreciate it. Have a great week!", lambda f, q: D("ESCALATE_REVIEW", "", confidence=0.8), street="9 Demo Ct", uid=4)
@@ -1380,6 +1375,7 @@ def test_a_review_without_any_deterministic_draft_is_an_empty_row_the_operator_c
 
 
 def test_a_validator_failure_with_no_usable_draft_leaves_a_review_row_and_one_packet(ai):
+    ai.hub.an.set_llm_mode("shadow")
     api, io = setup(ai, "The seller wants $96,000 net.", lambda f, q: D("SEND_OPENING", "Hi Pat,\n\nMy offer is {OPENING}. My max is $99,000."))
     assert run(ai, io).get("ai_queued") == 1
     (r,) = row_for(ai)
@@ -1392,6 +1388,7 @@ def test_a_validator_failure_with_no_usable_draft_leaves_a_review_row_and_one_pa
     ("CALL-REQUIRED", lambda f, q: D("ESCALATE_CALL_REQUIRED", "", intent="ASKS_FOR_CALL", call=True), "Can you call me? My cell is (313) 555-0142."),
 ])
 def test_ready_to_sign_and_call_required_leave_one_draftless_escalation_row_that_reject_acknowledges(ai, monkeypatch, tag, script, text):
+    ai.hub.an.set_llm_mode("shadow")
     from test_auto_negotiator import cli
     api, io = setup(ai, text, script)
     assert run(ai, io).get("ai_escalated") == 1
@@ -1407,6 +1404,7 @@ def test_ready_to_sign_and_call_required_leave_one_draftless_escalation_row_that
 
 
 def test_a_thin_deal_leaves_an_escalation_row_and_a_second_pass_never_doubles_the_row_or_the_packet(ai):
+    ai.hub.an.set_llm_mode("shadow")
     seed(ai.hub, street=STREET)
     st = ai.hub.an.load_state()
     st["ai_ladder"] = {ai.hub.na.normalize_street(STREET): {"numbers_sent": [85000, 92000], "opening_sent": True, "best_final_sent": True}}
@@ -1428,6 +1426,7 @@ def test_a_thin_deal_leaves_an_escalation_row_and_a_second_pass_never_doubles_th
 
 
 def test_a_superseded_review_row_can_be_raised_again_after_reprocess(ai, monkeypatch):
+    ai.hub.an.set_llm_mode("shadow")
     from test_auto_negotiator import cli
     api, io = setup(ai, "The seller wants $96,000.", lambda f, q: D("ESCALATE_REVIEW", "", confidence=0.8))
     run(ai, io)
@@ -1604,15 +1603,16 @@ def test_the_owner_occupied_flag_adds_no_number_to_what_the_model_sees(ai):
         assert secret not in json.dumps(owner)
 
 
-def test_the_prompt_addendum_asks_once_about_move_out_timing_and_the_spec_text_is_untouched(ai):
+def test_the_prompt_addendum_asks_once_about_move_out_timing(ai):
     sp = spec.SYSTEM_PROMPT
     assert "listing.owner_occupied is true" in sp and "move-out or possession timing" in sp and "Do not ask again" in sp
-    assert sp.endswith("do not guess.") and sp == spec.SPEC_SYSTEM_PROMPT + "\n\n" + spec.PROMPT_ADDENDUM        # the operator's verbatim spec is unchanged
+    assert sp.endswith("do not guess.") and sp == spec.SPEC_SYSTEM_PROMPT + "\n\n" + spec.PROMPT_ADDENDUM
     assert "owner_occupied" not in spec.SPEC_SYSTEM_PROMPT
 
 
 # -- 2026-11-29: the contract + statutory packet that rides with every [READY-TO-SIGN] ---------------------------------------------------------
 def test_ready_to_sign_builds_the_packet_and_puts_its_summary_in_the_email_without_leaking_the_ceiling(ai):
+    ai.hub.an.set_llm_mode("shadow")
     api, io = setup(ai, "The seller will take $70,000. Please send the contract.", accept_script())
     run(ai, io)
     (subj, text), = [m for m in io.selfmail if m[0].startswith("[READY-TO-SIGN]")]
@@ -1624,6 +1624,7 @@ def test_ready_to_sign_builds_the_packet_and_puts_its_summary_in_the_email_witho
 
 
 def test_a_packet_that_cannot_be_built_never_stops_the_alert(ai, monkeypatch):
+    ai.hub.an.set_llm_mode("shadow")
     import contract_packet_builder as cpb
     monkeypatch.setattr(cpb, "build_packet", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
     api, io = setup(ai, "The seller will take $70,000. Please send the contract.", accept_script())
@@ -1633,6 +1634,7 @@ def test_a_packet_that_cannot_be_built_never_stops_the_alert(ai, monkeypatch):
 
 
 def test_an_owner_occupied_accept_tells_the_operator_to_agree_the_move_out_timing(ai):
+    ai.hub.an.set_llm_mode("shadow")
     api, io = setup(ai, "The seller will take $70,000. Please send the contract.", accept_script(), item=OWNER_RAW)
     run(ai, io)
     (subj, text), = [m for m in io.selfmail if m[0].startswith("[READY-TO-SIGN]")]

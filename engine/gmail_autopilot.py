@@ -1657,7 +1657,7 @@ def approve(session: Session, reply_id: int, *, subject: str | None = None, body
     try:
         mid = ao.deliver(packet, session=session, now=now, smtp_factory=smtp_factory, in_reply_to=row.message_id,
                          references=list(row.references_json or []))
-    except (RuntimeError, OSError, smtplib.SMTPException) as exc:
+    except (RuntimeError, OSError, ValueError, smtplib.SMTPException) as exc:
         raise ApprovalError(f"Gmail didn't send it: {exc}") from exc
     when = now_eastern(now)
     lid, cid = lead.id, (agent.id if agent else None)
@@ -2759,7 +2759,7 @@ def _contacted_since(session: Session, stamp: datetime) -> set[int]:
 def send_custom_reply(session: Session, lead_id: int, text: str, *, subject: str | None = None,
                       price: float | None = None, now: datetime | None = None, smtp_factory: Any = None,
                       allow_over_walkaway: bool = False, to: str | None = None,
-                      cc: list[str] | None = None) -> dict[str, Any]:
+                      cc: list[str] | None = None, attachments: list[str] | None = None) -> dict[str, Any]:
     """`/reply <house> <what to say>`: the operator's own words, in the agent's thread, from Gmail, logged.
 
     The signature, mailing address and opt-out are added when missing (CAN-SPAM); price=N attaches the 1-page
@@ -2837,7 +2837,8 @@ def send_custom_reply(session: Session, lead_id: int, text: str, *, subject: str
     session.commit()
     try:
         mid = ao.deliver(packet, session=session, now=now, smtp_factory=smtp_factory, engaged=True,
-                         in_reply_to=(thread or {}).get("message_id"), references=(thread or {}).get("references"))
+                         in_reply_to=(thread or {}).get("message_id"), references=(thread or {}).get("references"),
+                         **({"attachments": attachments} if attachments else {}))
     except (RuntimeError, OSError, smtplib.SMTPException) as exc:
         raise ApprovalError(f"Gmail didn't send it: {exc}") from exc
     lid, cid = lead.id, agent.id

@@ -435,7 +435,7 @@ def test_the_reply_engine_sends_at_most_one_automatic_reply_per_pass_right_after
 
 
 def test_off_hours_never_send_cold_mail(na, monkeypatch):
-    for when in (datetime(2026, 11, 21, 19, 0, tzinfo=ET), datetime(2026, 11, 22, 11, 0, tzinfo=ET)):       # Saturday evening, Sunday
+    for when in (datetime(2026, 11, 21, 21, 0, tzinfo=ET), datetime(2026, 11, 22, 11, 0, tzinfo=ET)):       # Saturday close, Sunday
         monkeypatch.setattr(na, "now_et", lambda when=when: when)
         monkeypatch.setattr(na, "tick_poll", lambda *a, **k: None)
         monkeypatch.setattr(na, "tick_watchdog", lambda *a, **k: None)

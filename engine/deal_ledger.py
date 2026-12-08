@@ -14,11 +14,26 @@ TERMS = ("Please confirm in writing that you won't contact the seller or listing
 STAGES = ("INQUIRY", "CONDITION_KNOWN", "FLOOR_CONFIRMED", "WALKTHROUGH_OPEN", "BUYER_MATCHED",
           "WALKTHROUGH_BOOKED", "UNDER_CONTRACT", "ASSIGNED_CLOSED", "DEAD")
 DEAD = re.compile(r"\b(?:already sold|has sold|is sold|no longer available|withdrawn|off the market|deal is dead)\b", re.I)
-HOSTILE = re.compile(r"\b(?:don'?t|do not|won'?t|will not) (?:work|deal) with wholesalers|tired of (?:this|the) (?:bs|bullshit)|\b(?:remove me|unsubscribe|leave me alone)\b|^\s*stop[.!\s]*$", re.I)
+HOSTILE = re.compile(
+    r"\b(?:remove me|unsubscribe|leave me alone|cease and desist)\b|^\s*stop[.!\s]*$|"
+    r"\b(?:sue (?:you|your (?:company|firm))|(?:take|see) you (?:in|to) court|"
+    r"(?:fil(?:e|ing)|bring(?:ing)|pursu(?:e|ing)) (?:a |an )?(?:lawsuit|legal action) (?:against you|for (?:breach|performance))|"
+    r"(?:my|our) (?:lawyer|attorney) will (?:be in touch|contact you|file))\b", re.I)
+BINDING_REQUEST = re.compile(
+    r"\b(?:(?:please |must |need you to |ready to )?(?:sign|execute|countersign) (?:and return )?(?:the |this |our )?(?:attached )?(?:psa|purchase (?:and sale )?agreement|contract)\b|"
+    r"(?:wire|send|transfer) (?:the |your |us the )?(?:emd|earnest money|deposit|wire instructions)\b|"
+    r"(?:psa|purchase agreement|contract) (?:is |has been )?(?:attached for (?:your )?signature|ready for (?:your )?signature))", re.I)
+
+def binding_request(text):
+    # Quoted, conditional and negated signatures are ordinary discussion.
+    return any(BINDING_REQUEST.search(part) and not re.search(
+        r"\b(?:if|unless|do not|don.t|not ready|can.t|cannot|before|would you be willing|typically|usually)\b|^\s*(?:when|how|what)\b", part, re.I)
+        for part in re.split(r"[.!?\n]", text))
+
 CALL = re.compile(r"\b(?:call me|give me a call|please call|must (?:call|speak)|phone call|by phone only|won't (?:email|text))\b", re.I)
 REFUSES = re.compile(r"\b(?:no|won't|cannot|can't|refuse to|don't|do not) (?:use )?(?:email|text)|\b(?:phone|call|voice) only\b", re.I)
 RENT = re.compile(r"\$?\s*[\d,]+(?:\.\d+)?\s*(?:/\s*(?:mo(?:nth)?|mth)|(?:per |a )?month(?:ly)?(?:[ -]to[ -]month)?)|(?:rent(?:ed)?(?: for| is| of)?|monthly)\s*\$\s*[\d,]+", re.I)
-FLOOR = re.compile(r"(?:bottom (?:line|like)|seller (?:will take|wants|would sell[^.\n]{0,45}?for)|won'?t take less tha[nt]|floor(?: is)?|lowest(?: is)?|will accept|asking(?: price)?(?: is)?)\s*(?:is|of|at|:)?\s*\$?\s*([\d,]+(?:\.\d+)?)\s*([kK]?)\b", re.I)
+FLOOR = re.compile(r"(?:bottom (?:line|like)|seller (?:is firm at|will take|needs|wants|would sell[^.\n]{0,45}?for)|won'?t take less tha[nt]|floor(?: is)?|lowest(?: is)?|will accept|asking(?: price)?(?: is)?)\s*(?:is|of|at|:)?\s*\$?\s*([\d,]+(?:\.\d+)?)\s*([kK]?)\b", re.I)
 PROTECT = re.compile(r"^(?:yes[, .-]*)?(?:confirmed|agreed|i agree|we agree|i confirm|we confirm|(?:i |we )?won't go around you)\b", re.I)
 DECLINE = re.compile(r"\b(?:not agree|don't agree|cannot agree|unless|except|subject to|not confirmed|do not confirm|disagree)\b", re.I)
 MONEY = re.compile(r"\b(?:sign (?:the|this|our|a) (?:agreement|contract|offer)|wire|earnest money|proof of funds|pof|emd|waive inspection)\b", re.I)
@@ -44,6 +59,46 @@ def digits(phone):
     return "+1" + n[-10:] if (len(n) == 10 or len(n) == 11 and n.startswith("1")) else ""
 
 
+def accepts_terms(text):
+    first = clean(text).strip().splitlines()[0] if str(text or "").strip() else ""
+    explicit = re.match(r"^(?:NC|non[- ]?circumvention) (?:confirmed|agreed)\b", first, re.I)
+    return bool((PROTECT.search(first) or explicit) and not DECLINE.search(text) and "?" not in first
+                and not re.search(r"\b(?:if|maybe|later|when you|only after|assuming)\b", first, re.I))
+
+
+def seller_number(text):
+    """Read a seller floor without mistaking rent, a combination or a clock for a bid."""
+    text = clean(text)
+    explicit = FLOOR.search(RENT.sub("", text))
+    if explicit and not re.match(r"\s*(?:less|more) than|\s*(?:off|below|above) (?:ask|list)", text[explicit.end():], re.I):
+        value = float(explicit[1].replace(",", "")) * (1000 if explicit[2] else 1)
+        return int(value) if 5_000 <= value <= 20_000_000 else None
+    band = re.match(r"^\s*(low|mid|high)[ -]+(\d{2,3})\s*(?:'s|s|k)\b", text, re.I)
+    if band:
+        base = int(band[2])
+        value = base + {"low": 1, "mid": 5, "high": 8}[band[1].lower()] if base % 10 == 0 else base
+        return value * 1000
+    price_range = re.match(
+        r"^\s*(?:between |around |about )?\$?([\d,]+)\s*(k)?\s*(?:-|to|and)\s*\$?([\d,]+)\s*(k)?(?=\s*[,!.\n]|\s*$)",
+        text, re.I)
+    if price_range:
+        low, high = (int(price_range[i].replace(",", "")) for i in (1, 3))
+        if price_range[2] or price_range[4]:
+            low *= 1000 if low < 1000 and (price_range[2] or price_range[4]) else 1
+            high *= 1000 if high < 1000 and (price_range[2] or price_range[4]) else 1
+        if 5_000 <= low <= high <= 20_000_000:
+            return low
+    price = re.match(r"^\s*(?:price[: ]+|around |about |firm at )?(\$)?\s*([\d,]+(?:\.\d+)?)\s*(k|grand|thousand)?(?=\s*(?:[,.!?\n]|$))", text, re.I)
+    if price and (price[1] or price[3] or "," in price[2]) and not RENT.match(text.strip()):
+        value = float(price[2].replace(",", "")) * (1000 if price[3] else 1)
+        return int(value) if 5_000 <= value <= 20_000_000 else None
+    price = re.search(r"\b(?:net|needs? to net|bottom line)\s*(?:of |is |at )?\$?([\d,]+(?:\.\d+)?)\s*(k)?\b", text, re.I)
+    if price:
+        value = float(price[1].replace(",", "")) * (1000 if price[2] else 1)
+        return int(value) if 5_000 <= value <= 20_000_000 else None
+    return None
+
+
 def facts(text):
     text = clean(text)
     out = {}
@@ -55,11 +110,11 @@ def facts(text):
         m = re.search(pattern, text, re.I)
         if m and not (name == "title_issues" and re.search(r"\b(?:no|without)\s*$", text[:m.start()], re.I)):
             out[name] = m.group(0)
-    floor = FLOOR.search(RENT.sub("", text))
-    if floor:
-        amount = float(floor[1].replace(",", "")) * (1000 if floor[2] else 1)
-        if 5000 <= amount <= 20_000_000:
-            out["price_floor"] = amount
+    if floor := seller_number(text):
+        out["price_floor"] = floor
+    rent = re.search(r"\b(?:rent(?:ed|s)?(?: (?:is|at|for|of))?|tenant pays)\s*[: ]*\$?([\d,]+)(?=\s*(?:/\s*mo|per month|a month|monthly|[.,!\n]|$))", text, re.I)
+    if rent and 100 <= (monthly := int(rent[1].replace(",", ""))) <= 50_000:
+        out["monthly_rent"] = monthly
     return out
 
 
@@ -119,7 +174,7 @@ def score(deal, now):
     return round(p * spread * (0.5 ** (age / 14)), 2)
 
 
-def apply_message(deal, *, who, role, text, message_id, now, thread=None, authorized_funding=False):
+def apply_message(deal, *, who, role, text, message_id, now, thread=None, authorized_funding=False, queue_buyer_reply=True):
     """Apply each inbound once. Money, signatures and counterparty identities never come from model instructions."""
     if not message_id or message_id in deal.setdefault("observed", {}):
         return
@@ -164,7 +219,7 @@ def apply_message(deal, *, who, role, text, message_id, now, thread=None, author
             b["signed_deals_only"] = True
         b["box"] = {"zips": re.findall(r"\b\d{5}\b", text), "text": text[:500]} if re.search(r"\b(?:buy box|rehab|up to|max|ZIP)\b", text, re.I) else b.get("box", {})
         if (b.get("terms_sent_id") and thread and b["terms_sent_id"] in [thread.get("in_reply_to"), *thread.get("references", [])]
-                and PROTECT.search(text.strip()) and not DECLINE.search(text) and "?" not in text.splitlines()[0]):
+                and (not b.get("terms_mailbox") or b["terms_mailbox"] == thread.get("mailbox")) and accepts_terms(text)):
             b.update(anti_circumvention_confirmed=True, confirmation_message_id=message_id)
             if b.get("qualified") and deal.get("stage") in STAGES[:4]:
                 deal["stage"]="BUYER_MATCHED"
@@ -173,19 +228,20 @@ def apply_message(deal, *, who, role, text, message_id, now, thread=None, author
                 if action["to"]==who and action["kind"] in ("terms","pitch") and action["status"]=="pending":
                     action["status"]="superseded"
         if not b.get("anti_circumvention_confirmed"):
-            enqueue(deal, "terms", who, TERMS, message_id, thread=b["thread"])
+            if queue_buyer_reply:
+                enqueue(deal, "terms", who, TERMS, message_id, thread=b["thread"])
         else:
             proposed = slot(text, now, zone_for(deal))
             timely = proposed and proposed >= now + timedelta(hours=float(deal.get("notice_hours", 0)))
             if timely and deal.get("seller_thread") and deal.get("agent_email"):
-                if b.get("confirmation_message_id") == message_id:
+                if queue_buyer_reply and b.get("confirmation_message_id") == message_id:
                     release = buyer_release(deal, booking=True)
                     anti_circumvention_guard(release,deal,b)
                     enqueue(deal,"address_and_window",who,release,message_id,thread=b["thread"])
                 b["pending_slot"] = proposed.isoformat()
                 a = enqueue(deal, "request_booking", deal["agent_email"], "Could you confirm a local partner walkthrough on " + proposed.strftime("%A %B %d at %I:%M %p %Z") + "?", message_id, thread=deal["seller_thread"])
                 a["buyer"] = who
-            else:
+            elif queue_buyer_reply:
                 body = buyer_release(deal, booking=False)
                 anti_circumvention_guard(body, deal, b)
                 enqueue(deal, "address_and_window", who, body, message_id, thread=b["thread"])

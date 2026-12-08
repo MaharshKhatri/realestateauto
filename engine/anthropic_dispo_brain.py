@@ -62,6 +62,9 @@ def is_tier1_autonomous_reply(
     body = (draft_body or "").strip()
     if not body:
         return False, "empty_draft"
+    from engine.ai_negotiator import grounding
+    if not grounding(body, [their_text])[0]:
+        return False, "ungrounded_draft"
     theirs = (their_text or "").strip()
     if _TIER1_ESCALATE_INBOUND_RE.search(theirs) or ledger.HOSTILE.search(theirs) or ledger.DEAD.search(theirs):
         return False, "inbound_requires_escalation_or_stop"
@@ -214,6 +217,116 @@ def triage_and_release_tier1_approvals(
             an.update_approval(item["id"], status="superseded", note="; ".join(res.problems)[:160])
             out["superseded"] += 1
     return out
+
+
+SHOW_DEALS = re.compile(r"\b(?:too many questions|just (?:show|send)(?: me| us)?|(?:show|send) (?:me|us) (?:any|some|the|your) deals|what (?:deals|properties) (?:do you|you) have|what you have)\b", re.I)
+ASK_PHOTOS = re.compile(r"\b(?:photos?|pictures?|pics|photo pack|video tour)\b", re.I)
+
+
+def confirm_packet_terms(inb, text):
+    """Apply written assent only to named buyers and terms actually sent in this thread."""
+    if not ledger.accepts_terms(text):
+        return
+    refs = {inb.in_reply_to, *inb.references} - {"", None}
+    if not refs or not ledger.path().exists():
+        return
+    with desk_state.edit(ledger.path(), {"deals": {}}) as doc:
+        for deal in doc["deals"].values():
+            buyer = deal.get("buyers", {}).get(inb.sender)
+            if not buyer or buyer.get("withdrawn") or buyer.get("terms_sent_id") not in refs:
+                continue
+            if buyer.get("terms_mailbox") and buyer["terms_mailbox"] != inb.mailbox:
+                continue
+            buyer.update(anti_circumvention_confirmed=True, confirmation_message_id=inb.message_id)
+            if buyer.get("qualified") and deal.get("stage") in ledger.STAGES[:4]:
+                deal["stage"] = "BUYER_MATCHED"
+            for action in deal.get("actions", {}).values():
+                if action["to"] == inb.sender and action["kind"] in ("terms", "pitch") and action["status"] == "pending":
+                    action["status"] = "superseded"
+
+
+def remember_packet_terms(deals, recipient, mid, mailbox):
+    if not deals:
+        return
+    with desk_state.edit(ledger.path(), {"deals": {}}) as doc:
+        for deal_id in deals:
+            deal = doc["deals"].get(deal_id)
+            if deal:
+                buyer = deal.setdefault("buyers", {}).setdefault(recipient, {"contact": recipient})
+                if not buyer.get("withdrawn") and not buyer.get("anti_circumvention_confirmed"):
+                    buyer.update(terms_sent_id=mid, terms_mailbox=mailbox)
+
+
+def buyer_packet_reply(inb, rec, item, text, now, first, *, fallback=False):
+    """Select local deals and produce the redacted or recipient-unlocked attachments."""
+    from engine import ai_negotiator, photo_packer
+
+    recipient = inb.sender
+    deals = [d for d in ledger.doc()["deals"].values() if d.get("stage") not in ("DEAD", "ASSIGNED_CLOSED")
+             and ai_negotiator.state_info(d.get("state") or "", d)["buyer_marketing"] == "allowed"
+             and not d.get("buyers", {}).get(recipient, {}).get("withdrawn")]
+    released = [d for d in deals if photo_packer.confirmed(d, recipient)
+                and d["buyers"][recipient].get("confirmation_message_id") == inb.message_id]
+    photos, show = ASK_PHOTOS.search(text), SHOW_DEALS.search(text)
+    if not (released or photos or show or fallback):
+        return None
+
+    clues = " ".join(str(x or "") for x in (text, inb.subject, rec.get("city"), rec.get("market"),
+                                           item.get("city"), item.get("market")))
+    hints = {str(d.get(k)).strip() for d in deals for k in ("city", "market") if d.get(k)}
+    named = {label for label in hints if re.search(r"(?<!\w)" + re.escape(label) + r"(?!\w)", clues, re.I)}
+    zips = set(re.findall(r"\b\d{5}\b", clues))
+    scope = str(rec.get("state") or item.get("state") or "").upper()
+    refs = {inb.in_reply_to, *inb.references} - {"", None}
+    def matches(deal):
+        if not ledger.fits_buyer(deal, deal.get("buyers", {}).get(recipient, {})):
+            return False
+        if any(a.get("message_id") in refs and a.get("to") == recipient for a in deal.get("actions", {}).values()):
+            return True
+        market = {str(deal.get(k) or "").strip() for k in ("city", "market")}
+        if zips:
+            return str(deal.get("zip") or "") in zips
+        return bool(market & named and (not scope or deal.get("state") == scope))
+
+    chosen = sorted(released or [d for d in deals if matches(d)],
+                    key=lambda d: (d.get("priority", 9), -float(d.get("ev") or 0), d["id"]))[:3]
+    first = first if re.fullmatch(r"[A-Za-z][A-Za-z'-]{0,29}", first) else "there"
+    attachments, terms, unlocked = [], [], []
+    if chosen:
+        lines = []
+        for deal in chosen:
+            allowed = photo_packer.confirmed(deal, recipient)
+            if allowed:
+                unlocked.append(deal["id"])
+            else:
+                terms.append(deal["id"])
+            detail = photo_packer.summary(deal)
+            try:
+                outreach_policy.anti_circumvention_guard(detail, deal, {})
+            except ValueError:
+                detail = str(deal.get("state") or "Local market")
+            lines.append(detail)
+            try:
+                attachments.extend(photo_packer.build(deal, recipient, now, photos=False) if not allowed else [])
+                if allowed or photos or show:
+                    attachments.extend(photo_packer.build(deal, recipient, now, photos=True))
+            except (ImportError, OSError, ValueError):
+                pass
+        opts = " | ".join(dict.fromkeys(lines))
+        has_photos = any("photo-pack.pdf" in name for name in attachments)
+        body = "Thanks for confirming. Here are the available details for " if released else "Here are the closest matches I have in "
+        body += opts.rstrip(".") + "."
+        if attachments:
+            body += " I've attached the available " + ("deal sheets and photo packs." if has_photos else "deal sheets.")
+        if terms:
+            body += " Reply to confirm you won't contact the seller or listing agent directly and will work through me for these properties."
+    elif show or photos:
+        body = "I don't have a matching packet ready to share from this thread."
+        if not named and not zips:
+            body += " Which city should I check?"
+    else:
+        body = "Thanks for getting back to me. Which market should I look in for you?"
+    return f"Hi {first},\n\n{body}", attachments, terms, unlocked
 
 
 def registry():

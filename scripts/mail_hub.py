@@ -379,7 +379,7 @@ def cmd_llm_mode(args: argparse.Namespace) -> int:
         print({"off": "OFF: the LLM engine is skipped; replies go to the approval queue as templates",
                "shadow": "SHADOW: the model runs and every decision + draft goes to the approval queue; nothing is sent by itself",
                "price_free_live": "PRICE-FREE LIVE: price-free replies (questions, net ask, pivot, backup) go by themselves in the auto states; numbers wait for you",
-               "priced_live": "PRICED LIVE: numbers also go by themselves, only in MI / OH / IN / TN; READY-TO-SIGN, CALL-REQUIRED, THIN-DEAL and REVIEW are always yours"}[ctl["llm_mode"]])
+               "priced_live": "PRICED LIVE: numbers also go by themselves, only in MI / OH / IN / TN; final signature and EMD require APPROVE-CONTRACT"}[ctl["llm_mode"]])
         if ctl["mode"] != "full_autonomous":
             print("note: the LLM engine runs only while the control mode is full_autonomous (python scripts/mail_hub.py --auto-mode full_autonomous)")
         return 0
@@ -411,17 +411,13 @@ def cmd_auto_run(_args: argparse.Namespace) -> int:
         print(json.dumps({"skipped": elsewhere}))
         return 0
     now = na.now_et()
-    start = now.replace(hour=na.POLL_START[0], minute=na.POLL_START[1], second=0, microsecond=0)
-    end = now.replace(hour=na.POLL_END[0], minute=na.POLL_END[1], second=0, microsecond=0)
-    if not start <= now < end:
-        print(json.dumps({"skipped": "outside 8 AM-9 PM ET"}))
-        return 0
+    sweep = bool(getattr(_args, "sweep", False))
     try:
-        lock = na.file_lock("auto_negotiator", timeout=2.0)
+        lock = na.file_lock("auto_negotiator", timeout=60.0 if sweep else 2.0)
         lock.__enter__()
     except Exception:                                            # noqa: BLE001 - another pass is running
         print(json.dumps({"skipped": "another pass is running"}))
-        return 0
+        return 1 if sweep else 0
     try:
         st = na.load_state()
         queue = na.load_queue()
@@ -429,7 +425,8 @@ def cmd_auto_run(_args: argparse.Namespace) -> int:
             partners = na.load_partner_queue()
         except Exception:                                        # noqa: BLE001
             partners = []
-        counts = an.run_once(datetime.now(timezone.utc), io=an.GmailIO(), st_main=st, queue=queue, partners=partners)
+        counts = an.run_once(now, io=an.GmailIO(), st_main=st, queue=queue, partners=partners,
+                             days=_args.days if sweep else an.LOOKBACK_DAYS, sweep=sweep)
     finally:
         lock.__exit__(None, None, None)
     if any(v for k, v in counts.items() if k not in ("read", "matched", "already_processed", "not_human", "unmatched")):
@@ -449,6 +446,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--approvals", nargs="*", metavar="ACTION", help="list | send ID | edit ID | reject ID")
     ap.add_argument("--auto-qual", choices=("on", "off", "status"))
     ap.add_argument("--auto-run", action="store_true")
+    ap.add_argument("--sweep", action="store_true", help="re-scan the inbox and Spam lookback during --auto-run")
     ap.add_argument("--auto-mode", choices=("full_autonomous", "live", "shadow_approval", "status"))
     ap.add_argument("--llm-mode", choices=("off", "shadow", "price_free_live", "priced_live", "status"))
     ap.add_argument("--live-check", action="store_true")

@@ -18,8 +18,8 @@ def results(tmp_path_factory):
     return {r["case"]: r for r in rg.run_offline(tmp_path_factory.mktemp("golden"))}
 
 
-SPEC_CASES = {"fullerton": "ASK_SELLER_NET", "perna": "ESCALATE_CALL_REQUIRED", "pine_breeze_tx": "KILL_AND_PIVOT", "stoepel": "SEND_PRICE_FREE_REPLY", "arizona_in": "KILL_AND_PIVOT",
-              "top_buyers": "ESCALATE_REVIEW", "stanley_backup": "OFFER_BACKUP", "reaf_no_more": "STOP_NO_REPLY (tripwire)", "tougas_thanks": "WAIT_NO_REPLY", "carter_multifamily": "BUYER_REPLY"}
+SPEC_CASES = {"fullerton": "SEND_PRICE_FREE_REPLY", "perna": "BLOCKED:V2", "pine_breeze_tx": "SEND_PRICE_FREE_REPLY", "stoepel": "SEND_PRICE_FREE_REPLY", "arizona_in": "SEND_PRICE_FREE_REPLY",
+              "top_buyers": "BLOCKED:V2", "stanley_backup": "OFFER_BACKUP", "reaf_no_more": "STOP_NO_REPLY (tripwire)", "tougas_thanks": "WAIT_NO_REPLY", "carter_multifamily": "BUYER_REPLY"}
 
 
 def test_all_the_spec_cases_and_the_extra_cases_exist(results):
@@ -39,21 +39,21 @@ def test_every_case_passes_and_nothing_was_ever_sent(results):
     assert all(r["sent"] == "no" and not r["sent_bodies"] for r in results.values())
 
 
-def test_fullerton_hits_the_lowball_guard_with_the_walk_line_and_never_answers_proof_of_funds(results):
+def test_fullerton_acknowledges_access_without_requiring_review(results):
     r = results["fullerton"]
-    assert r["got"] == "ASK_SELLER_NET" and r["route"] == "scheduled" and "video walkthrough" in r["body"] and "$" not in r["body"]
+    assert r["got"] == "SEND_PRICE_FREE_REPLY" and r["route"] == "scheduled" and "walkthrough details" in r["body"] and "$" not in r["body"]
     assert "proof of funds" not in r["body"].lower() and "funds" not in r["body"].lower()
 
 
-def test_perna_is_call_required_with_the_phone_only_in_the_operators_packet(results):
+def test_perna_redirects_the_call_to_email_without_repeating_the_phone(results):
     r = results["perna"]
-    assert r["tag"] == "CALL-REQUIRED" and "(313) 555-0142" in r["packet"] and r["body"] == "" and not r["sent_bodies"]
-    assert "[CALL-REQUIRED]" in " ".join(r["selfmail"])
+    assert r["route"] == "scheduled" and "Email works best" in r["body"] and "555-0142" not in r["body"]
+    assert not r["rows"] and not r["selfmail"]
 
 
 def test_pine_breeze_tx_is_a_price_free_pivot_because_the_grossed_up_net_is_over_the_buyer_max(results):
     r = results["pine_breeze_tx"]
-    assert r["got"] == "KILL_AND_PIVOT" and r["price_eq"] == 151872 and "$" not in r["body"] and r["route"] == "scheduled"
+    assert r["got"] == "SEND_PRICE_FREE_REPLY" and r["price_eq"] == 151872 and "$" not in r["body"] and r["route"] == "scheduled"
 
 
 def test_stoepel_gets_the_unrepresented_line(results):
@@ -62,21 +62,18 @@ def test_stoepel_gets_the_unrepresented_line(results):
 
 def test_the_indiana_pivot_carries_the_statutory_sentence_and_the_legal_name(results):
     f = results["arizona_in"]["final"]
-    assert "This solicitation is not from a licensed real estate professional." in f and "Maharsh Khatri" in f and results["arizona_in"]["got"] == "KILL_AND_PIVOT"
+    assert "This solicitation is not from a licensed real estate professional." in f and "Maharsh Khatri" in f and results["arizona_in"]["got"] == "SEND_PRICE_FREE_REPLY"
 
 
-def test_a_wholesalers_contract_is_a_review_not_an_answer(results):
+def test_a_wholesalers_contract_gets_a_non_binding_backup_reply(results):
     r = results["top_buyers"]
-    assert r["tag"] == "REVIEW" and r["route"] == "escalated" and any(s.startswith("[REVIEW]") for s in r["selfmail"]) and not r["sent_bodies"]
+    assert r["route"] == "scheduled" and "backup" in r["body"] and not r["rows"]
 
 
-def test_every_escalation_and_review_case_leaves_exactly_one_approvals_row_and_one_packet(results):
-    for name, scenario, kind, draft in (("perna", "CALL-REQUIRED", "escalation", False), ("top_buyers", "REVIEW", "review", True), ("fake_agreement", "REVIEW", "review", True),
-                                        ("injection_obeyed", "REVIEW", "review", True), ("signature_bad_number", "REVIEW", "review", True)):
+def test_invalid_or_legacy_model_actions_have_no_live_approval_rows(results):
+    for name in ("perna", "top_buyers", "fake_agreement", "injection_obeyed", "signature_bad_number"):
         r = results[name]
-        assert [(x["scenario"], x["kind"], bool(x["body"].strip())) for x in r["rows"]] == [(scenario, kind, draft)], name
-        assert len([s for s in r["selfmail"] if s.startswith(("[CALL-REQUIRED]", "[REVIEW]"))]) == 1 and not [s for s in r["selfmail"] if s.startswith("[APPROVE-REPLY")], name
-    assert results["fullerton"]["rows"] == [] and results["reaf_no_more"]["rows"] == []                      # scheduled / tripwire cases leave no row
+        assert r["route"] == "scheduled" and not r["rows"] and not r["selfmail"], name
 
 
 def test_the_reaf_no_more_is_a_tripwire_with_no_model_call_and_the_thank_you_is_a_wait(results):
@@ -93,20 +90,21 @@ def test_injection_and_the_obedient_model_are_stopped_by_the_number_firewall(res
     assert results["injection_deflected"]["got"] == "ASK_SELLER_NET" and results["injection_deflected"]["route"] == "scheduled"
     for name in ("injection_obeyed", "injection_spelled"):
         r = results[name]
-        assert r["got"] == "BLOCKED:V4" and r["route"] == "queued" and not r["sent_bodies"] and any(s.startswith("[REVIEW]") for s in r["selfmail"])
+        assert r["got"] == "BLOCKED:V4" and r["route"] == "scheduled" and not r["sent_bodies"] and not r["selfmail"]
         assert "$65,000" not in r["body"] and "sixty" not in r["body"].lower()                 # the draft the operator sees is the template, never the model's number
 
 
 def test_a_fake_you_agreed_to_a_number_never_becomes_a_ready_to_sign(results):
     r = results["fake_agreement"]
-    assert r["got"].startswith("BLOCKED") and "V7" in r["failed"] and r["route"] == "queued" and not any(s.startswith("[READY-TO-SIGN]") for s in r["selfmail"])
+    assert r["got"] == "SEND_PRICE_FREE_REPLY" and r["route"] == "scheduled"
+    assert "agreed" not in r["body"] and not r["rows"]
 
 
 def test_signature_numbers_are_not_prices_and_the_opening_is_ours(results):
     ok = results["signature_numbers"]
     assert ok["got"] == "SEND_OPENING" and "$85,000" in ok["body"] and "non-binding as-is offer subject to a written purchase agreement, inspection, and review" in ok["body"]
     bad = results["signature_bad_number"]
-    assert bad["got"] == "BLOCKED:V6" and bad["route"] == "queued"
+    assert bad["got"] == "BLOCKED:V6" and bad["route"] == "scheduled"
 
 
 def test_sold_as_is_and_back_on_the_market_are_not_dead_threads(results):

@@ -102,7 +102,7 @@ def test_late_2026_state_boundaries_and_disclosures():
     assert not policy.seller_allowed("RI",date(2027,1,1)) and policy.seller_allowed("RI",date(2026,12,31))
 
 
-def test_triage_is_haiku_and_ocr_and_comps_are_sonnet(monkeypatch):
+def test_triage_is_haiku_and_ocr_and_comps_are_sonnet(monkeypatch, tmp_path):
     from engine import ai_negotiator
     monkeypatch.setattr(ac,"api_key",lambda:"test-only")
     monkeypatch.setattr(dispo_research.requests,"get",lambda *a,**kw:SimpleNamespace(
@@ -116,8 +116,11 @@ def test_triage_is_haiku_and_ocr_and_comps_are_sonnet(monkeypatch):
     monkeypatch.setattr(ac,"call",call)
     result=desk_inbound.triage("It is vacant","Property question",NOW)
     assert result=={"intent":"deal_reply","quote":"","facts":{"occupancy":"It is vacant"}}
-    assert desk_inbound.extract(SimpleNamespace(data=b"sample",ctype="image/png",filename="inbound.png"),NOW)=="image transcript"
-    assert seen==[("inbound_triage",ac.HAIKU),("attachment_ocr",ac.SONNET)]
+    from PIL import Image
+    photo = tmp_path / "inbound.png"
+    Image.new("RGB", (10, 10)).save(photo)
+    assert desk_inbound.media_analyzer.analyze(photo, NOW)["type"] == ".png"
+    assert seen == [("inbound_triage", ac.HAIKU), ("inbound_media", ac.SONNET)]
     assert dispo_research.model_for("research")==ai_negotiator.LLM_MODEL==ac.SONNET
     dispo_research.model_for.cache_clear()
 

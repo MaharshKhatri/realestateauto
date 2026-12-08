@@ -921,7 +921,7 @@ def test_zero_model_calls_and_the_hub_never_uses_a_paid_api(hub):
         src = path.read_text()
         for banned in ("openai", "api.claude", "ANTHROPIC_API_KEY", "requests.post(", "urllib.request", "subprocess", "messages.create", "api.anthropic.com"):
             assert banned not in src, (path.name, banned)
-    assert "anthropic" not in (ROOT / "engine" / "auto_negotiator.py").read_text().replace("ai_negotiator", "")
+    assert "anthropic_client" not in (ROOT / "engine" / "auto_negotiator.py").read_text()
 
 
 def test_commit_sent_takes_the_log_lock(hub):

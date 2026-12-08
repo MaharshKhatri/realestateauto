@@ -37,11 +37,11 @@ def at(hour, minute=0, day=4):
 
 def test_shifts():
     assert [co.shift(at(h, m)) for h, m in ((20, 0), (3, 0), (7, 59), (8, 15), (8, 30), (19, 29), (19, 45))] == \
-        ["NIGHT", "NIGHT", "NIGHT", "HANDOVER", "DAY", "DAY", "HANDOVER"]
+        ["DAY", "NIGHT", "NIGHT", "DAY", "DAY", "DAY", "DAY"]
 
 
 def test_refill_targets_follow_day_and_night_capacity(world, monkeypatch):
-    assert co.night_target({}, at(22)) == 250
+    assert co.night_target({}, at(22)) == 600
     monkeypatch.setattr(na,"account_cap",lambda a,st,now:200 if a.primary else 110)
     assert co.night_target({},at(22)) == 775
     assert co.next_send_day(at(22,day=5)).weekday() == 0
@@ -55,7 +55,7 @@ def test_understock_never_idles_even_when_one_source_is_cooling_down(world,at_ti
     plan=co.decide(now,status,eligible=1,st={})
     assert plan["action"]=="refill"
     assert plan["target"] >= 200
-    assert co.decide(at(9),{},eligible=200,st={})["action"]=="idle"
+    assert co.decide(at(9),{},eligible=600,st={})["action"]=="idle"
 
 
 def test_a_blitz_uses_the_directive_runner_and_falls_back_while_it_has_no_run_flag(monkeypatch):

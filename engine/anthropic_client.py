@@ -200,16 +200,30 @@ def write_1h_price(model: str, prompt_tokens: int = 0) -> float:
     return WRITE_1H[model]
 
 
+PDF_PAGE_TOKENS_RESERVED = 4_000
 IMAGE_TOKENS_RESERVED = 1_600                                    # one image block (documented maximum is about 1,600 tokens; a 640x480 photo is about 410-830)
 
 
 def request_chars(obj: Any) -> int:
     """The input size of a request body in characters for `worst_case`: JSON text as sent, except that a base64 (or URL) image block counts as IMAGE_TOKENS_RESERVED tokens
-    instead of its base64 characters (a 500 KB photo is about 1,600 tokens, not 330,000)."""
+    instead of its base64 characters. PDF inputs are estimated by their rendered page count."""
     def strip(o: Any) -> Any:
         if isinstance(o, dict):
             if o.get("type") == "image" and isinstance(o.get("source"), dict):
                 return {"type": "image", "_estimate": "x" * int(IMAGE_TOKENS_RESERVED * CHARS_PER_TOKEN)}
+            if o.get("type") == "document" and (source := o.get("source") or {}).get("media_type") == "application/pdf":
+                try:
+                    import base64
+                    import io
+                    from pypdf import PdfReader
+                    from pypdf.errors import PdfReadError
+                except ImportError:
+                    return o
+                try:
+                    pages = len(PdfReader(io.BytesIO(base64.b64decode(source["data"], validate=True))).pages)
+                except (OSError, ValueError, KeyError, PdfReadError):
+                    return o
+                return {"type": "document", "_estimate": "x" * int(pages * PDF_PAGE_TOKENS_RESERVED * CHARS_PER_TOKEN)}
             return {k: strip(v) for k, v in o.items()}
         if isinstance(o, list):
             return [strip(v) for v in o]

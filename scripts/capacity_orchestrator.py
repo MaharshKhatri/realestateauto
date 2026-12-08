@@ -78,7 +78,7 @@ def sent_today(st: dict[str, Any], now: datetime) -> int:
     out = 0
     for rec in st.get("sends") or []:
         ts = na.parse_iso(rec.get("timestamp"))
-        if ts and ts >= start and str(rec.get("status")) != "sending" and rec.get("kind") != "reply":
+        if ts and ts >= start and str(rec.get("status")) != "sending" and not na.is_warm(rec) and rec.get("kind") not in na.followups.STAGES:
             out += 1
     return out
 

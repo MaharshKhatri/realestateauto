@@ -210,3 +210,41 @@ def _explain(exc: BaseException, user: str, host: str, pool: bool) -> str:
     if isinstance(exc, OSError):
         return f"Couldn't reach {host} ({exc}). Check the internet connection and try again."
     return f"{type(exc).__name__}: {exc}"
+
+
+MAX_MIME_BYTES = 15_000_000
+
+
+def attach_files(message, attachments: list[str]):
+    """Return a multipart/mixed message, capped at 15 MB including transfer encoding."""
+    import mimetypes
+    from email.mime.application import MIMEApplication
+    from email.mime.image import MIMEImage
+    from email.mime.multipart import MIMEMultipart
+    from pathlib import Path
+
+    if not attachments:
+        return message
+    mixed = MIMEMultipart("mixed")
+    for key, value in list(message.items()):
+        if key.lower() not in ("content-type", "content-transfer-encoding", "mime-version"):
+            mixed[key] = str(value)
+            del message[key]
+    mixed.attach(message)
+    total = 0
+    for filename in attachments:
+        path = Path(filename)
+        with path.open("rb") as stream:
+            data = stream.read(MAX_MIME_BYTES + 1)
+        total += len(data)
+        if total > MAX_MIME_BYTES:
+            raise ValueError("attachments exceed the 15 MB MIME limit")
+        ctype = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        main, sub = ctype.split("/", 1)
+        part = MIMEImage(data, _subtype=sub) if main == "image" else MIMEApplication(
+            data, _subtype=sub if main == "application" else "octet-stream")
+        part.add_header("Content-Disposition", "attachment", filename=path.name)
+        mixed.attach(part)
+    if len(mixed.as_bytes()) > MAX_MIME_BYTES:
+        raise ValueError("encoded message exceeds the 15 MB MIME limit")
+    return mixed

@@ -1913,7 +1913,7 @@ def old_send(na, to="debbie@gmail.com", street="329 Earl Rd NW", sent=MON_16, ac
 
 def t2_world(na, monkeypatch, sends=None, inbound=None, items=None, enabled=True):
     """The queue file carries the original items (already written to, so never a fresh send); the state carries the old sends."""
-    for path in (na.STATE_PATH, na.OUTBOX_PATH):
+    for path in (na.STATE_PATH, na.OUTBOX_PATH, na.LOG_PATH):
         for p in (path, na.safe_state.bak_path(path), na.safe_state.sha_path(path)):
             p.unlink(missing_ok=True)                                    # simulated worlds have independent send and outbox histories
     sends = sends if sends is not None else [old_send(na)]
@@ -1926,8 +1926,12 @@ def t2_world(na, monkeypatch, sends=None, inbound=None, items=None, enabled=True
     na.save_state(st)
     monkeypatch.setattr(na, "TOUCH2_ENABLED", enabled)
     box = {"msgs": inbound if inbound is not None else []}
-    monkeypatch.setattr(na, "inbound_messages", lambda account, now, days=14: (box["msgs"] if not isinstance(box["msgs"], Exception) else (_ for _ in ()).throw(box["msgs"])))
+    monkeypatch.setattr(na, "inbound_messages", lambda account, now, days=14, **kw: (box["msgs"] if not isinstance(box["msgs"], Exception) else (_ for _ in ()).throw(box["msgs"])))
     return box
+
+
+def bump_tick(na, now, rng=None):
+    return na.tick_unanswered_followups(now, st=na.load_state(), queue=na.load_queue(), rng=rng) or {"action": "idle"}
 
 
 def inbound_msg(frm, subject, when, kind="mail"):
@@ -1938,33 +1942,33 @@ def inbound_msg(frm, subject, when, kind="mail"):
     ("1424 Cruft St", "Robert", "agent_name"),
     ("2064 W 44th St", "Drew", "body"),
 ])
-def test_delayed_third_touch_sets_a_full_48_hour_clock_for_breakup(na, monkeypatch, street, first, name_source):
-    third_at = datetime(2026, 12, 7, 8, 54, tzinfo=ET)
-    opener = old_send(na, street=street, sent=third_at - timedelta(days=13, hours=23))
+def test_delayed_second_touch_sets_a_full_48_hour_clock_for_final_bump(na, monkeypatch, street, first, name_source):
+    second_at = datetime(2026, 12, 7, 8, 54, tzinfo=ET)
+    opener = old_send(na, street=street, sent=second_at - timedelta(days=6, hours=23))
     source = item(na, street=street, state="OH", to=opener["to"], tier="A", body=BODY.format(first=first, street=street),
                   agent_name=f"{first} Agent" if name_source == "agent_name" else "")
     t2_world(na, monkeypatch, sends=[opener], items=[source])
     st = na.load_state()
     accounts = na.load_accounts()
     def pick(when):
-        return na.followups.next_item(st, [source], {}, accounts, when)
+        return na.followups.next_item(st, [source], {a.id: na.SentIndex() for a in accounts}, accounts, when)
 
-    bump, box = pick(third_at)
-    assert bump["kind"] == "touch3" and bump["body"].startswith(f"Hi {first},\n")
-    assert na.send_item(bump, st, third_at, account=box)["action"] == "sent"
+    bump, box = pick(second_at)
+    assert bump["kind"] == "touch2" and bump["body"].startswith(f"Hi {first},")
+    assert na.send_item(bump, st, second_at, account=box)["action"] == "sent"
     assert st["sends"][-1]["recipient_first_name"] == first
-    monday = third_at.replace(hour=10, minute=59)
+    monday = second_at.replace(hour=10, minute=59)
     assert pick(monday) is None
-    assert pick(third_at + timedelta(hours=48) - timedelta(seconds=1)) is None
-    breakup, box = pick(third_at + timedelta(hours=48))
-    assert breakup["kind"] == "touch4" and breakup["body"].startswith(f"Hi {first},\n")
+    assert pick(second_at + timedelta(hours=48) - timedelta(seconds=1)) is None
+    breakup, box = pick(second_at + timedelta(hours=48))
+    assert breakup["kind"] == "touch3" and breakup["body"].startswith(f"Hi {first},\n")
     assert breakup["in_reply_to"] == opener["message_id"]
 
     # A sender with a plan from before the third touch still checks persisted history inside the outbox lock.
     stale = dict(st, sends=[opener])
     held = na.send_item(breakup, stale, monday, account=box)
     assert "48 hours" in held["why"] and len(na.sent_mail) == 1 and not stale["skipped"]
-    assert na.send_item(breakup, st, third_at + timedelta(hours=48), account=box)["action"] == "sent"
+    assert na.send_item(breakup, st, second_at + timedelta(hours=48), account=box)["action"] == "sent"
     assert len(na.sent_mail) == 2
 
 
@@ -1996,7 +2000,7 @@ def test_followup_identity_and_legacy_markers_survive_aliases_and_clock_changes(
 
 def test_touch_2_is_one_threaded_reply_from_the_same_mailbox_with_the_original_footer(na, monkeypatch):
     t2_world(na, monkeypatch)
-    out = na.tick_send(SAT, rng=random.Random(1))
+    out = bump_tick(na, SAT, rng=random.Random(1))
     assert out["action"] == "sent" and out["account"] == "primary" and out["street"] == "329 Earl Rd NW"
     msg = na.sent_mail[0]
     assert msg["To"] == "debbie@gmail.com" and msg["Subject"] == "Re: 329 Earl Rd NW"
@@ -2011,15 +2015,15 @@ def test_touch_2_is_one_threaded_reply_from_the_same_mailbox_with_the_original_f
     rec = st["sends"][-1]
     assert rec["kind"] == "touch2" and rec["touch2_of"] == "<orig1@example.com>" and rec["status"] == "sent"
     assert st["sends"][0]["touch2_sent_at"] == rec["timestamp"] and "329 earl rd nw" in st["touch2_sent"]    # logged: never bumped twice
-    assert na.sent_in_last(st, SAT) == 1 and na.is_warm(rec) is False                                  # a bump is a cold send against the cap
+    assert na.sent_in_last(st, SAT) == 0 and na.followups.used_today(st, SAT, "primary") == 1
     assert json.loads(na.LOG_PATH.read_text())["sends"][-1]["kind"] == "touch2"
 
 
 def test_a_listing_is_never_bumped_twice(na, monkeypatch):
     t2_world(na, monkeypatch)
-    assert na.tick_send(SAT, rng=random.Random(1))["action"] == "sent"
-    for later in (SAT + timedelta(minutes=30), SAT + timedelta(days=1), SAT + timedelta(days=3)):
-        out = na.tick_send(later, rng=random.Random(2))
+    assert bump_tick(na, SAT, rng=random.Random(1))["action"] == "sent"
+    for later in (SAT + timedelta(minutes=30), SAT + timedelta(days=1), SAT + timedelta(days=2) - timedelta(seconds=1)):
+        out = bump_tick(na, later, rng=random.Random(2))
         assert out["action"] != "sent", later
     assert len(na.sent_mail) == 1
     # even with the marker lost, the Touch-2 record itself (or the Re: in Gmail Sent) blocks a second one
@@ -2032,23 +2036,23 @@ def test_a_listing_is_never_bumped_twice(na, monkeypatch):
     ctx_sent = na.SentIndex(subjects=[na.normalize_street("Re: 329 Earl Rd NW")])
     monkeypatch.setattr(na, "read_sent_index", lambda days=45, now=None, account=None: ctx_sent)
     na.save_state(st)
-    assert na.tick_send(SAT + timedelta(days=1, hours=1), rng=random.Random(3))["action"] != "sent"      # someone already followed up in Sent
+    assert bump_tick(na, SAT + timedelta(days=1, hours=1), rng=random.Random(3))["action"] != "sent"      # someone already followed up in Sent
 
 
 @pytest.mark.parametrize("sent,now,why", [
     (MON_16 + timedelta(days=4), SAT, "younger than 72 hours"),                                         # Friday 10:00 -> Saturday: 1 weekday
-    (datetime(2026, 11, 20, 10, 0, tzinfo=ET), datetime(2026, 11, 23, 11, 0, tzinfo=ET), "Friday e-mail on Monday is 72 h but 1 weekday"),
+    (datetime(2026, 11, 20, 10, 0, tzinfo=ET), datetime(2026, 11, 22, 11, 0, tzinfo=ET), "Sunday is outside the follow-up window"),
     (datetime(2026, 11, 2, 10, 0, tzinfo=ET), SAT, "older than 14 days")])
-def test_touch_2_waits_for_72_hours_and_3_weekdays_and_drops_stale_sends(na, monkeypatch, sent, now, why):
+def test_touch_2_waits_48_hours_never_sends_sundays_and_drops_stale_sends(na, monkeypatch, sent, now, why):
     t2_world(na, monkeypatch, sends=[old_send(na, sent=sent)])
-    assert na.tick_send(now, rng=random.Random(1))["action"] != "sent", why
+    assert bump_tick(na, now, rng=random.Random(1))["action"] != "sent", why
     assert na.sent_mail == []
 
 
-def test_a_friday_e_mail_is_bumped_on_wednesday(na, monkeypatch):
+def test_a_friday_e_mail_can_be_bumped_on_monday(na, monkeypatch):
     t2_world(na, monkeypatch, sends=[old_send(na, sent=datetime(2026, 11, 20, 10, 0, tzinfo=ET))])
-    assert na.tick_send(datetime(2026, 11, 24, 11, 0, tzinfo=ET), rng=random.Random(1))["action"] != "sent"      # Tuesday: 2 weekdays
-    assert na.tick_send(datetime(2026, 11, 25, 11, 0, tzinfo=ET), rng=random.Random(1))["action"] == "sent"      # Wednesday: 3 weekdays
+    assert bump_tick(na, datetime(2026, 11, 22, 11, 0, tzinfo=ET), rng=random.Random(1))["action"] != "sent"
+    assert bump_tick(na, datetime(2026, 11, 23, 11, 0, tzinfo=ET), rng=random.Random(1))["action"] == "sent"
 
 
 @pytest.mark.parametrize("name,kw", [
@@ -2061,13 +2065,13 @@ def test_a_friday_e_mail_is_bumped_on_wednesday(na, monkeypatch):
     ("a send that was already answered by the operator in Gmail", dict(sends=[old_send(__import__("types").SimpleNamespace(utc_iso=lambda d: d.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")), touch2_sent_at="2026-11-19T15:00:00Z")]))])
 def test_no_bump_when_there_was_any_response_or_the_inbox_cannot_be_read(na, monkeypatch, name, kw):
     t2_world(na, monkeypatch, **kw)
-    assert na.tick_send(SAT, rng=random.Random(1))["action"] != "sent", name
+    assert bump_tick(na, SAT, rng=random.Random(1))["action"] != "sent", name
     assert na.sent_mail == []
 
 
 def test_a_reply_that_arrived_before_our_send_does_not_count_as_an_answer(na, monkeypatch):
     t2_world(na, monkeypatch, inbound=[inbound_msg("debbie@gmail.com", "Re: 329 Earl Rd NW", MON_16 - timedelta(days=3))])
-    assert na.tick_send(SAT, rng=random.Random(1))["action"] == "sent"
+    assert bump_tick(na, SAT, rng=random.Random(1))["action"] == "sent"
 
 
 def test_no_bump_to_a_stopped_held_paused_or_wrong_mailbox(na, monkeypatch):
@@ -2076,21 +2080,21 @@ def test_no_bump_to_a_stopped_held_paused_or_wrong_mailbox(na, monkeypatch):
         st = na.load_state()
         mod(st)
         na.save_state(st)
-        assert na.tick_send(SAT, rng=random.Random(1))["action"] != "sent"
+        assert bump_tick(na, SAT, rng=random.Random(1))["action"] != "sent"
     held = item(na, id="O1", street="329 Earl Rd NW", to="debbie@gmail.com", agent_name="Debbie Agent", subject="329 Earl Rd NW", body=BODY.format(first="Debbie", street="329 Earl Rd NW"))
     t2_world(na, monkeypatch, items=[held])
     q = na.read_json(na.QUEUE_PATH, {})
     q["hold"] = ["O1"]
     na.atomic_write_json(na.QUEUE_PATH, q)
-    assert na.tick_send(SAT, rng=random.Random(1))["action"] != "sent"
+    assert bump_tick(na, SAT, rng=random.Random(1))["action"] != "sent"
     t2_world(na, monkeypatch)
     na.main(["--hold-mailbox", "primary"])
-    assert na.tick_send(SAT, rng=random.Random(1))["action"] == "paused"
+    assert bump_tick(na, SAT, rng=random.Random(1))["action"] == "idle"
     na.main(["--release-mailbox", "primary"])
     # the bump leaves from the mailbox that sent the original, never another one
     make_pool(na, monkeypatch, 2)
     t2_world(na, monkeypatch, sends=[old_send(na, account="pool2")])
-    out = na.tick_send(SAT, rng=random.Random(1))
+    out = bump_tick(na, SAT, rng=random.Random(1))
     assert out["action"] == "sent" and out["account"] == "pool2" and na.sent_by[-1][0] == "pool2"
 
 
@@ -2099,20 +2103,20 @@ def test_the_followup_gate_still_stops_a_stale_domain_or_an_unallowed_reo(na, mo
                  body=BODY.format(first="Debbie", street="329 Earl Rd NW"),
                  audit={"brokerage_check": "e-mail domain charles-realestate.com doesn't match current brokerage 'eXp Realty'"})
     t2_world(na, monkeypatch, sends=[old_send(na, to="debbie@charles-realestate.example.com")], items=[stale])
-    assert na.tick_send(SAT, rng=random.Random(1))["action"] != "sent"
+    assert bump_tick(na, SAT, rng=random.Random(1))["action"] != "sent"
     reo = item(na, id="O1", street="329 Earl Rd NW", to="debbie@gmail.com", agent_name="Debbie Agent", subject="329 Earl Rd NW",
                body=BODY.format(first="Debbie", street="329 Earl Rd NW"), audit={"reo_check": "REO: Special Listing Conditions: Real Estate Owned"})
     t2_world(na, monkeypatch, items=[reo])
-    assert na.tick_send(SAT, rng=random.Random(1))["action"] != "sent"
+    assert bump_tick(na, SAT, rng=random.Random(1))["action"] != "sent"
     ok = {**reo, "allow_reo_double_close": True}
     t2_world(na, monkeypatch, items=[ok])
-    assert na.tick_send(SAT, rng=random.Random(1))["action"] == "sent"
+    assert bump_tick(na, SAT, rng=random.Random(1))["action"] == "sent"
     monkeypatch.setattr(na.cold_guard, "dead_domain", lambda addr: "the domain doesn't exist")
     t2_world(na, monkeypatch)
-    assert na.tick_send(SAT, rng=random.Random(1))["action"] != "sent"                                   # MX is checked again, live
+    assert bump_tick(na, SAT, rng=random.Random(1))["action"] != "sent"                                   # MX is checked again, live
 
 
-def test_touch_2_never_exceeds_30_percent_of_the_slots_and_never_starves_fresh_deals(na, monkeypatch):
+def test_unanswered_followups_never_starve_fresh_deals(na, monkeypatch):
     sends, items = [], []
     for i in range(12):                                                                                  # 12 unanswered e-mails, all due
         street = f"{100 + i} Elm St"
@@ -2122,30 +2126,30 @@ def test_touch_2_never_exceeds_30_percent_of_the_slots_and_never_starves_fresh_d
         items.append(item(na, id=f"F{i}", street=f"{500 + i} Fresh Ave", to=f"fresh{i}@gmail.com", subject=f"{500 + i} Fresh Ave",
                           body=BODY.format(first="Sam", street=f"{500 + i} Fresh Ave"), ask=60_000 + i))
     t2_world(na, monkeypatch, sends=sends, items=items)
-    t = SAT
+    t = SAT.replace(hour=8)
     rng = random.Random(4)
     for _ in range(90):
-        na.tick_send(t, rng=rng)
-        t += timedelta(minutes=13)
+        bump_tick(na, t, rng=rng)
+        na.tick_send(t + timedelta(minutes=2), rng=rng)
+        t += timedelta(minutes=10)
     st = na.load_state()
     kinds = [r.get("kind") or "deal" for r in st["sends"][12:]]
-    assert len(kinds) == 25 and kinds.count("touch2") == int(na.TOUCH2_SHARE * 25) == 7                    # 30% of 25, no more
-    assert all(not (a == b == "touch2") for a, b in zip(kinds, kinds[1:]))                                # never two bumps in a row while fresh deals wait
-    assert kinds.count("deal") == 18                                                                       # the rest of the day went to fresh deals
+    assert kinds.count("deal") == 25
+    assert kinds.count("touch2") == 12
 
 
-def test_with_no_fresh_deals_left_the_bumps_use_the_slots_up_to_the_cap(na, monkeypatch):
+def test_unanswered_lane_uses_its_own_cap_without_fresh_deals(na, monkeypatch):
     sends, items = [], []
-    for i in range(12):
+    for i in range(18):
         street = f"{100 + i} Elm St"
         sends.append(old_send(na, to=f"agent{i}@gmail.com", street=street, mid=f"<o{i}@x>", sent=MON_16 + timedelta(minutes=i)))
         items.append(item(na, id=f"O{i}", street=street, to=f"agent{i}@gmail.com", agent_name=f"Agent {i}", subject=street, body=BODY.format(first="Sam", street=street)))
     t2_world(na, monkeypatch, sends=sends, items=items)
-    t = SAT
-    for _ in range(60):
-        na.tick_send(t, rng=random.Random(5))
-        t += timedelta(minutes=13)
-    assert sum(1 for r in na.load_state()["sends"] if r.get("kind") == "touch2") == 7                     # capped at 30% even with nothing else to send
+    t = SAT.replace(hour=8)
+    for _ in range(78):
+        bump_tick(na, t, rng=random.Random(5))
+        t += timedelta(minutes=10)
+    assert sum(1 for r in na.load_state()["sends"] if r.get("kind") == "touch2") == 15
 
 
 def test_a_partner_slot_is_never_taken_by_a_bump(na, monkeypatch):
@@ -2365,9 +2369,9 @@ def test_touch_2_never_bumps_a_blocked_state(na, monkeypatch):
     items = [item(na, id="O1", state="IL", street="329 Earl Rd NW", to="debbie@gmail.com", agent_name="Debbie Agent", subject="329 Earl Rd NW",
                   body=BODY.format(first="Debbie", street="329 Earl Rd NW"), city="Columbus", timezone="America/New_York")]
     t2_world(na, monkeypatch, sends=sends, items=items)
-    assert na.tick_send(SAT, rng=random.Random(1))["action"] != "sent" and na.sent_mail == []
+    assert bump_tick(na, SAT, rng=random.Random(1))["action"] != "sent" and na.sent_mail == []
     t2_world(na, monkeypatch)                                                                       # the same bump in Ohio does go
-    assert na.tick_send(SAT, rng=random.Random(1))["action"] == "sent"
+    assert bump_tick(na, SAT, rng=random.Random(1))["action"] == "sent"
 
 
 
@@ -2400,12 +2404,12 @@ def test_thanksgiving_does_not_count_as_a_business_day(na):
     assert na.weekdays_between(SAT, SAT + timedelta(days=2)) == 1 and na.is_business_day(date(2026, 11, 27)) and not na.is_business_day(date(2026, 11, 26))
 
 
-def test_a_tuesday_send_is_not_due_on_black_friday_but_is_due_on_monday(na, monkeypatch):
+def test_a_tuesday_send_is_due_on_black_friday_after_48_elapsed_hours(na, monkeypatch):
     t2_world(na, monkeypatch, sends=[old_send(na, sent=datetime(2026, 11, 24, 16, 0, tzinfo=ET))])
     st = na.load_state()
-    assert na.touch2_due(st, datetime(2026, 11, 27, 9, 0, tzinfo=ET)) == []                          # 72 h passed, only 2 business days
+    assert na.touch2_due(st, datetime(2026, 11, 26, 15, 59, tzinfo=ET)) == []
+    assert len(na.touch2_due(st, datetime(2026, 11, 27, 9, 0, tzinfo=ET))) == 1
     assert len(na.touch2_due(st, datetime(2026, 11, 30, 9, 0, tzinfo=ET))) == 1
-    assert len(na.touch2_due(st, datetime(2026, 11, 27, 9, 0, tzinfo=ET).replace(day=27))) == 0
 
 
 FRI_BF = datetime(2026, 11, 27, 10, 0, tzinfo=ET)                                                         # Black Friday
@@ -2432,8 +2436,8 @@ def test_the_default_pause_holds_every_bump_until_monday_nov_30_but_fresh_deals_
 def test_the_bump_goes_out_once_the_pause_ends(na, monkeypatch):
     monkeypatch.setattr(na, "TOUCH2_NOT_BEFORE_DEFAULT", "2026-11-30T08:30")
     t2_world(na, monkeypatch, sends=[old_send(na, sent=MON_NOV23)])
-    assert na.tick_send(FRI_BF, rng=random.Random(1))["action"] != "sent" and na.sent_mail == []      # nothing else to send, and the bump is paused
-    out = na.tick_send(MON_NOV30, rng=random.Random(1))
+    assert bump_tick(na, FRI_BF, rng=random.Random(1))["action"] != "sent" and na.sent_mail == []      # nothing else to send, and the bump is paused
+    out = bump_tick(na, MON_NOV30, rng=random.Random(1))
     assert out["action"] == "sent" and na.sent_mail[0]["Subject"] == "Re: 329 Earl Rd NW"
 
 
@@ -2521,9 +2525,9 @@ def test_a_reply_that_sits_in_spam_never_triggers_a_touch_2_bump(na, monkeypatch
     fn = real_inbound(na, monkeypatch, box)
     t2_world(na, monkeypatch, sends=[old_send(na, sent=MON_NOV23)])
     monkeypatch.setattr(na, "inbound_messages", fn)                                                   # the real reader, not the fixture's empty stub
-    assert na.tick_send(MON_NOV30, rng=random.Random(1))["action"] != "sent" and na.sent_mail == []
+    assert bump_tick(na, MON_NOV30, rng=random.Random(1))["action"] != "sent" and na.sent_mail == []
     box.folders["[Gmail]/Spam"] = {}                                                                  # control: with the Spam reply gone, the bump goes
-    assert na.tick_send(MON_NOV30 + timedelta(hours=2), rng=random.Random(1))["action"] == "sent"      # (after the idle re-check wait)
+    assert bump_tick(na, MON_NOV30 + timedelta(hours=2), rng=random.Random(1))["action"] == "sent"      # (after the idle re-check wait)
 
 
 def test_an_unreadable_spam_folder_means_no_bump_not_an_assumed_no_reply(na, monkeypatch):
@@ -2533,7 +2537,7 @@ def test_an_unreadable_spam_folder_means_no_bump_not_an_assumed_no_reply(na, mon
         fn(na.load_accounts()[0], datetime(2026, 11, 25, 12, 0, tzinfo=ET))
     t2_world(na, monkeypatch, sends=[old_send(na, sent=MON_NOV23)])
     monkeypatch.setattr(na, "inbound_messages", fn)
-    assert na.tick_send(MON_NOV30, rng=random.Random(1))["action"] != "sent" and na.sent_mail == []
+    assert bump_tick(na, MON_NOV30, rng=random.Random(1))["action"] != "sent" and na.sent_mail == []
 
 
 BOOK = {"sheila@brokerage.example.com": {"subject": "5368 W Hanna Ave", "street": "5368 W Hanna Ave", "ts": "2026-11-23T15:00:00Z", "track": "deal"},
@@ -2767,13 +2771,13 @@ def test_touch_2_in_indiana_carries_the_disclosure_and_in_ohio_does_not(na, monk
     items = [item(na, id="O1", state="IN", street="329 Earl Rd NW", to="debbie@gmail.com", agent_name="Debbie Agent", subject="329 Earl Rd NW",
                   body=BODY.format(first="Debbie", street="329 Earl Rd NW"), city="Indianapolis", timezone="America/New_York")]
     t2_world(na, monkeypatch, sends=sends, items=items)
-    assert na.tick_send(SAT, rng=random.Random(1))["action"] == "sent"
+    assert bump_tick(na, SAT, rng=random.Random(1))["action"] == "sent"
     body = na.sent_mail[0].get_content()
     assert body.startswith(IN_SENTENCE + "\n" + IN_SOLICITOR) and "Hi Debbie, just floating this back to the top" in body
     assert body.index(IN_SENTENCE) < body.index("Hillcrest Ave") and na.hc.lint(body) == []
     na.sent_mail.clear()
     t2_world(na, monkeypatch)                                                                          # Ohio: the bump is exactly as before
-    assert na.tick_send(SAT, rng=random.Random(1))["action"] == "sent" and IN_SENTENCE not in na.sent_mail[0].get_content()
+    assert bump_tick(na, SAT, rng=random.Random(1))["action"] == "sent" and IN_SENTENCE not in na.sent_mail[0].get_content()
 
 
 def test_ensure_state_disclosure_adds_once_and_only_where_the_law_needs_it(na):
@@ -4274,11 +4278,11 @@ def gv_event(na, street="329 Earl Rd NW", to="debbie@gmail.com", when=MON_16 + t
 def test_an_agent_who_texted_after_our_email_is_never_bumped_but_an_old_text_does_not_block_it(na, monkeypatch):
     t2_world(na, monkeypatch)
     gv_event(na, when=MON_16 - timedelta(days=3))                                                            # a text from BEFORE our e-mail
-    assert na.tick_send(SAT, rng=random.Random(1))["action"] == "sent"
+    assert bump_tick(na, SAT, rng=random.Random(1))["action"] == "sent"
     t2_world(na, monkeypatch)
     na.sent_mail.clear()
     gv_event(na, when=MON_16 + timedelta(days=2))                                                            # a text AFTER it
-    assert na.tick_send(SAT, rng=random.Random(1))["action"] != "sent" and na.sent_mail == []
+    assert bump_tick(na, SAT, rng=random.Random(1))["action"] != "sent" and na.sent_mail == []
 
 
 def test_the_board_and_the_sender_give_the_same_text_reason(na, monkeypatch):
@@ -4293,20 +4297,20 @@ def test_a_relay_message_from_a_known_number_in_any_inbox_counts_before_the_poll
     msg = {"from": GV_FROM, "subject": "New text message from (614) 555-0142", "ts": (MON_16 + timedelta(days=1)).astimezone(timezone.utc), "mid": "<gx>", "kind": "mail",
            "voice_phone": "6145550142"}
     t2_world(na, monkeypatch, inbound=[msg])
-    assert na.tick_send(SAT, rng=random.Random(1))["action"] == "sent"                                      # number unknown: nothing to attribute, the bump goes
+    assert bump_tick(na, SAT, rng=random.Random(1))["action"] == "sent"                                      # number unknown: nothing to attribute, the bump goes
     t2_world(na, monkeypatch, inbound=[msg])
     na.sent_mail.clear()
     with na.file_lock("gv"):
         store = na.gv.load(na.GV_PATH)
         na.gv.link(store, "(614) 555-0142", street_key="329 earl rd nw", street="329 Earl Rd NW", to="debbie@gmail.com")
         na.gv.save(na.GV_PATH, store)
-    assert na.tick_send(SAT, rng=random.Random(1))["action"] != "sent" and na.sent_mail == []                # linked: that header is an answer
+    assert bump_tick(na, SAT, rng=random.Random(1))["action"] != "sent" and na.sent_mail == []                # linked: that header is an answer
 
 
 def test_a_missed_call_is_not_an_answer(na, monkeypatch):
     t2_world(na, monkeypatch)
     gv_event(na, kind_="missed_call")
-    assert na.tick_send(SAT, rng=random.Random(1))["action"] == "sent"
+    assert bump_tick(na, SAT, rng=random.Random(1))["action"] == "sent"
 
 
 def test_inbound_messages_carry_the_texters_number_for_relay_mail_only(na, monkeypatch):
@@ -4544,17 +4548,18 @@ def test_failed_final_mailbox_check_defers_only_that_mailbox(na, monkeypatch):
     assert na.sent_by == [(healthy.id, good["to"])]
 
 
-def test_unsafe_followup_does_not_win_again_via_either_cadence(na, monkeypatch):
+def test_unsafe_followup_is_never_picked_again(na, monkeypatch):
     now = datetime(2026, 12, 7, 12, tzinfo=ET)
     rec = old_send(na, sent=now - timedelta(days=9))
     source = item(na, tier="A", street=rec["street"], to=rec["to"], state="OH")
     t2_world(na, monkeypatch, sends=[rec], items=[source])
     monkeypatch.setattr(na, "recipient_verdict", lambda row: "CATCH_ALL_OR_SMS_ONLY")
     st = na.load_state()
-    bump, account = na.followups.next_item(st, [source], {}, na.load_accounts(), now)
-    assert bump["kind"] == "touch3" and na.send_item(bump, st, now, account=account)["action"] == "refused"
+    indexes = {a.id: na.SentIndex() for a in na.load_accounts()}
+    bump, account = na.followups.next_item(st, [source], indexes, na.load_accounts(), now)
+    assert bump["kind"] == "touch2" and na.send_item(bump, st, now, account=account)["action"] == "refused"
     saved = na.load_state()
-    assert na.followups.next_item(saved, [source], {}, na.load_accounts(), now) is None
+    assert na.followups.next_item(saved, [source], indexes, na.load_accounts(), now) is None
     assert na.touch2_due(saved, now) == []
 
 

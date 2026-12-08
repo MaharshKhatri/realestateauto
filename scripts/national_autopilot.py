@@ -868,6 +868,7 @@ def all_sends(st: dict[str, Any], log_path: Path = LOG_PATH) -> list[dict[str, A
 
 
 WARM_WAVES = {"warm", "reply", "thread", "live", "followup", "warm_followup"}
+UNANSWERED_FOLLOWUP_CAP_PER_ACCOUNT = followups.UNANSWERED_FOLLOWUP_CAP_PER_ACCOUNT
 WARM_FOLLOWUP_CAP_PER_ACCOUNT = int(os.environ.get("WARM_FOLLOWUP_CAP_PER_ACCOUNT") or 8)
 WARM_FOLLOWUP_MIN_HOURS = 48
 WARM_FOLLOWUP_MAX_HOURS = 72
@@ -897,7 +898,7 @@ def sent_in_last(st: dict[str, Any], now: datetime, hours: float = 24.0, log_pat
     n = 0
     for r in all_sends(st, log_path):
         status = str(r.get("status") or "")
-        if r["_ts"] >= since and (_is_sent_status(status) or status.startswith("bounced")) and not is_warm(r):
+        if r["_ts"] >= since and (_is_sent_status(status) or status.startswith("bounced")) and not is_warm(r) and r.get("kind") not in followups.STAGES:
             if (track is None or (track == "partner") == is_partner(r)) and (account is None or rec_account(r) == account):
                 n += 1
     return n
@@ -1160,19 +1161,23 @@ def _header_message(blob: bytes) -> email.message.Message:
     return email.message_from_bytes(blob, policy=email.policy.default)
 
 
-def _fetch_headers(conn: imaplib.IMAP4_SSL, ids: list[bytes], fields: str, uid: bool = False) -> list[tuple[bytes, email.message.Message]]:
+def _fetch_headers(conn: imaplib.IMAP4_SSL, ids: list[bytes], fields: str, uid: bool = False, *, strict: bool = False) -> list[tuple[bytes, email.message.Message]]:
     out: list[tuple[bytes, email.message.Message]] = []
     for i in range(0, len(ids), 100):
         chunk = b",".join(ids[i:i + 100]).decode()
         typ, data = (conn.uid("fetch", chunk, f"(UID BODY.PEEK[HEADER.FIELDS ({fields})])") if uid
-                     else conn.fetch(chunk, f"(BODY.PEEK[HEADER.FIELDS ({fields})])"))
+                     else conn.fetch(chunk, f"({'UID ' if strict else ''}BODY.PEEK[HEADER.FIELDS ({fields})])"))
         if typ != "OK":
+            if strict:
+                raise OSError("incomplete IMAP header fetch")
             continue
         for part in data or []:
             if isinstance(part, tuple) and len(part) >= 2:
                 meta = part[0].decode("utf-8", "replace") if isinstance(part[0], bytes) else str(part[0])
                 m = re.search(r"UID (\d+)", meta)
                 out.append((m.group(1).encode() if m else b"", _header_message(part[1])))
+    if strict and len(out) != len(ids):
+        raise OSError("incomplete IMAP header fetch")
     return out
 
 
@@ -1277,9 +1282,11 @@ def read_sent_index(days: int = 45, now: datetime | None = None, account: Accoun
                 raise RuntimeError("could not open the Gmail Sent folder")
             since = (now - timedelta(days=days)).strftime("%d-%b-%Y")
             typ, data = conn.search(None, "SINCE", since)
-            ids = (data[0].split() if typ == "OK" and data and data[0] else [])
+            if typ != "OK":
+                raise OSError("IMAP Sent search failed")
+            ids = data[0].split() if data and data[0] else []
             day_ago = now - timedelta(hours=24)
-            for _uid, msg in _fetch_headers(conn, ids, "TO CC BCC SUBJECT DATE MESSAGE-ID"):
+            for _uid, msg in _fetch_headers(conn, ids, "TO CC BCC SUBJECT DATE MESSAGE-ID", strict=True):
                 try:
                     when = email.utils.parsedate_to_datetime(str(msg.get("Date") or ""))
                     when = when if when.tzinfo else when.replace(tzinfo=timezone.utc)
@@ -1331,7 +1338,7 @@ def sent_has_message_id(message_id: str, account: Account | None = None) -> bool
 
 # -- SMTP -----------------------------------------------------------------------------------------------------------------------
 def build_message(to: str, subject: str, body: str, *, cold: bool = True, in_reply_to: str | None = None,
-                  account: Account | None = None, references: str | None = None) -> tuple[Any, str]:
+                  account: Account | None = None, references: str | None = None, attachments: list[str] | None = None) -> tuple[Any, str]:
     from email.message import EmailMessage
     user = account.user if account else mail.primary_credentials()[0]      # no Reply-To: every mailbox gets its own replies
     msg = EmailMessage()
@@ -1347,7 +1354,7 @@ def build_message(to: str, subject: str, body: str, *, cold: bool = True, in_rep
         msg["In-Reply-To"] = in_reply_to
         msg["References"] = references or in_reply_to
     msg.set_content(body)
-    return msg, mid
+    return mail.attach_files(msg, attachments or []), mid
 
 
 class DispatchBlocked(RuntimeError):
@@ -1455,8 +1462,11 @@ def outbox_add(*, message_id: str, mailbox: str, recipient: str, kind: str, now:
         to = normalize_counterparty(recipient)
         follow = (extra or {}).get("followup")
         if follow:
-            history = followups.FollowupHistory(load_state(), data["intents"])
+            current = load_state()
+            history = followups.FollowupHistory(current, data["intents"])
             issue = history.hold_reason(follow, now, followups.STAGES[follow["kind"]])
+            if (status_for(follow) or {}).get("status") in ("pending", "under_contract", "sold", "dead", "off_market", "replied"):
+                issue = "the listing is no longer eligible for an unanswered follow-up"
             if issue:
                 raise DispatchBlocked(issue)
         for i in data["intents"]:
@@ -2208,7 +2218,7 @@ def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: d
         return {"action": "paused", "why": "; ".join(f"{a.label}: {(pause_active(st, now, a.id) or {}).get('why', '')}" for a in accounts)
                 if len(accounts) > 1 else (pause_active(st, now) or {}).get("why", "")}
     if not window_open(now):
-        return {"action": "wait", "why": "outside the cold-send hours (Mon-Fri 8:30 AM-5:30 PM ET, Saturday 8:30-11:30 AM, never Sunday)"}
+        return {"action": "wait", "why": "outside the cold-send hours (Mon-Sat 8 AM-9 PM ET, never Sunday)"}
     if not disk_ok():
         return {"action": "wait", "why": "less than 300 MB free on the disk (ENOSPC guard)"}
     nxt = parse_iso(st.get("next_send_after"))
@@ -2268,7 +2278,7 @@ def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: d
         if ix.external_24h:
             ext_cold = sum(
                 1 for mid, subj in ix.external_24h
-                if not subj.lstrip().lower().startswith(("re:", "fwd:", "fw:")) or (mid and mid in cold_bump_mids)
+                if mid not in cold_bump_mids and not subj.lstrip().lower().startswith(("re:", "fwd:", "fw:"))
             )
         else:
             ext_cold = ix.count_24h_external
@@ -2294,24 +2304,18 @@ def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: d
     active = desk_dispatch.dispatch(now, usable, st, used, caps)
     if active:
         return active
-    source_counts, recipient_counts = mailbox_pool.domain_counts(st.get("sends", []), now)
+    source_counts, recipient_counts = mailbox_pool.domain_counts(
+        (row for row in st.get("sends", ()) if row.get("kind") not in followups.STAGES), now)
     usable = [a for a in usable if mailbox_pool.sender_room(a.user, source_counts)]
     if not usable:
         return {"action": "wait", "why": "all sending domains reached their daily ceiling"}
     queue = [row for row in queue if mailbox_pool.recipient_room(row.get("to", ""), recipient_counts)]
     partner_queue = [row for row in partner_queue if mailbox_pool.recipient_room(row.get("to", ""), recipient_counts)]
-    follow = followups.next_item(st, queue, indexes, usable, now)
-    if follow:
-        return send_item(follow[0], st, now, rng=rng, account=follow[1])
     total_cap = sum(caps.values())
     partner_room = any(partner_used_by[a.id] < PARTNER_PER_ACCOUNT for a in usable)
     track, item, refused = choose(queue, partner_queue, ctx, now, total_used=sum(used.values()), partner_used=sum(partner_used_by.values()),
                                   skipped=st["skipped"], total_cap=total_cap, partner_ceiling=PARTNER_PER_ACCOUNT * len(unpaused),
                                   partner_possible=partner_room)
-    if TOUCH2_ENABLED and not touch2_paused(now) and (item is None or track == "deal") and touch2_turn(st, now, total_cap, fresh_waiting=item is not None):
-        bump = pick_touch2(st, queue, ctx, usable, now)
-        if bump is not None:
-            return send_item(bump[0], st, now, rng=rng, account=bump[1])
     if item is None:
         st["idle_check_after"] = utc_iso(now + timedelta(minutes=5))
         save_state(st)
@@ -2328,6 +2332,58 @@ def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: d
             return {"action": "wait", "why": f"every ready mailbox is on bounce probation ({', '.join(sorted(fragile))}); a custom-domain recipient waits for a healthy one"}
         return {"action": "wait", "why": "the pool mailboxes' slots are held for partner notes; this deal waits for the primary mailbox"}
     return send_item(item, st, now, rng=rng, account=sender)
+
+
+def unanswered_followup_hours(now):
+    local = now.astimezone(ET)
+    opened = local.replace(hour=8, minute=0, second=0, microsecond=0)
+    closes = opened.replace(hour=21)
+    return (opened, closes) if local.weekday() < 6 and opened <= local < closes else None
+
+
+def tick_unanswered_followups(now, *, st, queue, start_at=None, rng=None):
+    """One follow-up dispatch without consuming the fresh cold counter or its pacing state."""
+    from engine import mailbox_pool
+    hours = unanswered_followup_hours(now)
+    if (not TOUCH2_ENABLED or not hours or start_at and now < start_at or touch2_paused(now)
+            or ownership_block() or history_rolled_back(st) or wake_hold(st, now) or restore_hold(now) or not disk_ok()):
+        return None
+    accounts = load_accounts()
+    fragile = fragile_ids(st, accounts, now)
+    opened, closes = hours
+    spacing = (closes - opened) / UNANSWERED_FOLLOWUP_CAP_PER_ACCOUNT
+    ready = []
+    for account in accounts:
+        if account.id in fragile or pause_active(st, now, account.id) or not read_since_wake(st, account.id, now):
+            continue
+        used = followups.used_today(st, now, account.id)
+        last = parse_iso(acct_state(st, account.id).get("last_smtp_accept"))
+        if (used >= UNANSWERED_FOLLOWUP_CAP_PER_ACCOUNT or now < opened + used * spacing
+                or last and now - last < timedelta(seconds=90) or not mailbox_pool.ready(account, st, now)):
+            continue
+        recent = [r["_ts"] for r in all_sends(st) if rec_account(r) == account.id and r.get("kind") in followups.STAGES
+                  and (_is_sent_status(str(r.get("status") or "")) or r.get("status") in ("sending", "ambiguous")
+                       or str(r.get("status") or "").startswith("bounced"))]
+        if recent and now - max(recent) < spacing - timedelta(minutes=2):
+            continue
+        ready.append(account)
+    if not ready:
+        return None
+    from concurrent.futures import ThreadPoolExecutor
+
+    def sent_for(account):
+        try:
+            return account.id, sent_index_for(account, now)
+        except Exception:
+            return account.id, _load_sent_cache(account.id, now, st=st)
+
+    with ThreadPoolExecutor(max_workers=min(11, len(accounts))) as pool:
+        indexes = {aid: index for aid, index in pool.map(sent_for, accounts) if index is not None}
+    picked = followups.next_item(st, queue, indexes, ready, now)
+    if picked:
+        item, account = picked
+        return send_item(item, st, now, account=account, rng=rng)
+    return None
 
 
 def send_item(item: dict[str, Any], st: dict[str, Any], now: datetime, rng: random.Random | None = None,
@@ -2355,7 +2411,8 @@ def send_item(item: dict[str, Any], st: dict[str, Any], now: datetime, rng: rand
         save_state(st)
         log(f"REFUSED at the send step {item.get('street')}: {issue}")
         return {"action":"refused","why":issue,"account":account.id}
-    if not policy.open_now(item, now) or not mailbox_pool.domain_room(account.user, item["to"], st.get("sends", []), now):
+    lane_rows = (row for row in st.get("sends", ()) if (row.get("kind") in followups.STAGES) == bool(stage))
+    if not (unanswered_followup_hours(now) if stage else policy.open_now(item, now)) or not mailbox_pool.domain_room(account.user, item["to"], lane_rows, now):
         return {"action": "refused", "why": issue or "local hours or domain limit", "account": account.id}
     verdict = recipient_verdict(item)
     if verdict != VERDICT_SAFE:
@@ -2423,7 +2480,9 @@ def send_item(item: dict[str, Any], st: dict[str, Any], now: datetime, rng: rand
             rec["status"] = "ambiguous"
             outbox_update(intent["intent_id"], now, status="AMBIGUOUS_PENDING", last_error=type(exc).__name__,
                           next_check_at=utc_iso(now + timedelta(seconds=RECONCILE_BACKOFF[0])))
-            _pace(st, rec_account(rec), now, rng)               # counted as sent for pacing; it may well be gone
+            if not stage:
+                _pace(st, rec_account(rec), now, rng)
+            acct_state(st, account.id)["last_smtp_accept"] = utc_iso(now)
             save_state(st)
             log(f"SEND UNCONFIRMED {item['street']} via {account.label}: {type(exc).__name__}; checking Gmail Sent, never re-sending", "warning")
             return {"action": "ambiguous", "street": item["street"], "why": text[:200], "account": account.id}
@@ -2461,7 +2520,8 @@ def commit_sent(item: dict[str, Any], st: dict[str, Any], rec: dict[str, Any], n
     rec["status"] = "sent"
     rec["timestamp"] = utc_iso(now)
     acct_id = rec_account(rec)
-    _pace(st, acct_id, now, rng)
+    if rec.get("kind") not in followups.STAGES:
+        _pace(st, acct_id, now, rng)
     acct_state(st, acct_id)["last_smtp_accept"] = rec["timestamp"]
     _mark_touch2(st, rec)
     save_state(st)                                              # 1. the state file, atomically, right after SMTP accepts
@@ -2618,7 +2678,8 @@ def _text_of(msg: email.message.Message) -> str:
 _OPT_OUT_PHRASE = re.compile(r"(?i)^\W*(?:stopall|cancel|quit|end|revoke|opt[- ]?out)\W*$|\b(?:i(?:'d| would) rather you (?:not|didn'?t) (?:e-?mail|contact|text|write)|"
                              r"(?:please\s+)?(?:do\s*not|don'?t) (?:e-?mail|text) (?:me|us)\b|stop (?:e-?mailing|texting|contacting) (?:me|us)\b)|"
                              r"^\W*(?:yes\W+)?please\s+(?:do\s*n.?o?t|stop)\W*$")
-_OPT_OUT_REPLY = re.compile(r"(?i)^\W*(?:please\s+)?(?:no\s+more|unsubscribe|stop(?:\s+(?:e-?mailing|contacting|sending|writing))?|remove\s+me|"
+_OPT_OUT_REPLY = re.compile(r"(?i)^\W*(?:please\s+)?(?:no\s+more|unsubscribe|stop(?=[.!?]|\s*$|[ \t]*\n)|"
+                            r"stop\s+(?:e-?mailing|contacting|sending|writing|texting|calling)|remove\s+me|"
                             r"take\s+me\s+off|do\s*n.?o?t\s+(?:contact|e-?mail|write)(?!\s+(?:the|my|our|her|his|their)\b)|don'?t\s+(?:contact|e-?mail|write)(?!\s+(?:the|my|our|her|his|their)\b))\b")
 
 
@@ -3197,13 +3258,13 @@ def tick_poll(now: datetime, st: dict[str, Any] | None = None, queue: list[dict[
 _INBOUND_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 
 
-def inbound_messages(account: Account, now: datetime, days: int = 14) -> list[dict[str, Any]]:
+def inbound_messages(account: Account, now: datetime, days: int = 14, *, fresh: bool = False) -> list[dict[str, Any]]:
     """Headers only (BODY.PEEK, read-only) of the last `days` of one mailbox's INBOX **and its Spam folder**: sender, subject, time, Message-ID, a
     kind ("bounce", "auto" = out of office, or "mail") and the folder ("inbox" / "spam"). A reply that Gmail filed as spam is still an answer:
     it must never be bumped as "unanswered". Cached for INBOUND_CACHE_SECONDS. Raises when EITHER folder can't be read (callers then do nothing:
     "can't tell whether they answered" is never "no")."""
     hit = _INBOUND_CACHE.get(account.id)
-    if INBOUND_CACHE_SECONDS > 0 and hit and time.monotonic() - hit[0] < INBOUND_CACHE_SECONDS:
+    if not fresh and INBOUND_CACHE_SECONDS > 0 and hit and time.monotonic() - hit[0] < INBOUND_CACHE_SECONDS:
         return hit[1]
     last_exc: Exception | None = None
     for attempt in range(2):
@@ -3217,8 +3278,12 @@ def inbound_messages(account: Account, now: datetime, days: int = 14) -> list[di
                     raise RuntimeError(f"could not open the {label} folder read-only")
                 since = (now - timedelta(days=days)).strftime("%d-%b-%Y")
                 typ, data = conn.search(None, "SINCE", since)
-                ids = (data[0].split() if typ == "OK" and data and data[0] else [])[-1500:]
-                for _uid, msg in _fetch_headers(conn, ids, "FROM SUBJECT DATE MESSAGE-ID AUTO-SUBMITTED IN-REPLY-TO REFERENCES"):
+                if typ != "OK":
+                    raise OSError("IMAP inbox search failed")
+                ids = data[0].split() if data and data[0] else []
+                fields = "FROM SUBJECT DATE MESSAGE-ID AUTO-SUBMITTED IN-REPLY-TO REFERENCES X-FAILED-RECIPIENTS"
+                headers = _fetch_headers(conn, ids, fields, strict=True) if fresh else _fetch_headers(conn, ids[-1500:], fields)
+                for uid, msg in headers:
                     sender = email.utils.parseaddr(str(msg.get("From") or ""))[1].lower()
                     subject = str(msg.get("Subject") or "")
                     try:
@@ -3227,11 +3292,26 @@ def inbound_messages(account: Account, now: datetime, days: int = 14) -> list[di
                     except (TypeError, ValueError):
                         continue
                     bounce = bool(_REAL_BOUNCE_SENDER.match(sender)) or bool(re.search(r"(?i)delivery status notification|undeliverable|mail delivery", subject))
+                    failed = {addr.lower() for _, addr in email.utils.getaddresses(msg.get_all("X-Failed-Recipients", [])) if addr}
+                    thread_refs = f"{msg.get('In-Reply-To') or ''} {msg.get('References') or ''}"
+                    if fresh and bounce and not failed and not thread_refs.strip():
+                        typ, parts = conn.uid("fetch", uid, "(BODY.PEEK[])")
+                        if typ != "OK" or not parts or not isinstance(parts[0], tuple):
+                            raise OSError("could not verify delivery failure")
+                        dsn = email.message_from_bytes(parts[0][1])
+                        for payload in dsn.walk():
+                            for field in ("Final-Recipient", "Original-Recipient", "X-Failed-Recipients"):
+                                failed.update(a.lower() for a in re.findall(r"[\w.+-]+@[\w.-]+", str(payload.get(field) or "")))
+                            if payload.get_content_type() in ("text/plain", "text/rfc822-headers") and not failed:
+                                payload_text = (payload.get_payload(decode=True) or b"").decode("utf-8", "replace")[:16000]
+                                failed.update(a.lower() for a in re.findall(r"[\w.+-]+@[\w.-]+", payload_text))
+                            if payload.get("Message-ID") and payload is not dsn:
+                                thread_refs += " " + str(payload["Message-ID"])
                     auto = bool(_AUTO.search(subject)) or str(msg.get("Auto-Submitted") or "").lower().startswith("auto")
                     out.append({"from": sender, "subject": subject, "ts": when, "mid": str(msg.get("Message-ID") or "").strip(),
                                 "voice_phone": gv.relay_phone(sender, subject) if gv.kind(sender, subject) in ("text", "voicemail") else None,
                                 "kind": "bounce" if bounce else "auto" if auto else "mail", "folder": label,
-                                "thread": f"{msg.get('In-Reply-To') or ''} {msg.get('References') or ''}"})
+                                "thread": thread_refs, "failed_recipients": failed})
             _INBOUND_CACHE[account.id] = (time.monotonic(), out)
             return out
         except (TimeoutError, OSError, imaplib.IMAP4.abort, ssl.SSLError) as exc:
@@ -3488,7 +3568,7 @@ def cmd_touch2_control(args: argparse.Namespace) -> int:
 
 
 def touch2_due(st: dict[str, Any], now: datetime) -> list[dict[str, Any]]:
-    """This script's own sent DEAL e-mails that are 72+ hours and 3+ weekdays old (and under TOUCH2_MAX_AGE_DAYS) and were never bumped: oldest first.
+    """First follow-up candidates in the current 48-hour to 14-day window, oldest first.
     A listing already bumped (`touch2_sent`, the send record's `touch2_sent_at`, or any Touch-2 record, even an unfinished "sending" one) never is again."""
     history = followups.FollowupHistory(st)
     now_utc = now.astimezone(timezone.utc)
@@ -3500,7 +3580,7 @@ def touch2_due(st: dict[str, Any], now: datetime) -> list[dict[str, Any]]:
         if ts is None:
             continue
         age = now_utc - ts
-        if age < timedelta(hours=TOUCH2_AFTER_HOURS) or age > timedelta(days=TOUCH2_MAX_AGE_DAYS) or weekdays_between(ts, now) < TOUCH2_MIN_WEEKDAYS:
+        if age < followups.MIN_SPACING or age > followups.LOOKBACK:
             continue
         if not followup_recipient_skipped(st, r) and not history.hold_reason(r, now, 2):
             out.append(r)
@@ -3535,15 +3615,18 @@ def touch2_item(rec: dict[str, Any], qitem: dict[str, Any] | None, *, stage: int
     contact_matches = not qitem.get("to") or normalize_counterparty(qitem["to"]) == normalize_counterparty(rec["to"])
     first = recipient_first_name(rec, qitem if contact_matches else {})
     greeting = first or "there"
-    if stage == 2:
+    if is_partner(rec):
+        text = f"Hi {greeting},\n\nAre you still open to seeing deals in this market?"
+    elif stage == 2 and rec.get("street"):
         text = TOUCH2_TEXT.format(first=greeting, address=rec.get("street"))
     else:
         question = ("Is the seller still considering an as-is sale?" if stage == 3 else
                     "I'll close my file for now. If the seller's plans change, you're welcome to reply here.")
         text = f"Hi {greeting},\n\n{question}"
     body = clean_footer(text + "\n\n" + tail)
-    body = ensure_state_disclosure(body, rec.get("state") or qitem.get("state"), sg.LISTING_INQUIRY)       # Indiana: the statutory sentence + legal names
-    return {"id": f"T{stage}-{key}", "track": "deal", "kind": f"touch{stage}", "to": rec["to"], "subject": subject, "body": body, "street": rec.get("street"),
+    if not is_partner(rec):
+        body = ensure_state_disclosure(body, rec.get("state") or qitem.get("state"), sg.LISTING_INQUIRY)       # Indiana: the statutory sentence + legal names
+    return {"id": f"T{stage}-{key}", "track": "partner" if is_partner(rec) else "deal", "kind": f"touch{stage}", "to": rec["to"], "subject": subject, "body": body, "street": rec.get("street"),
             "street_key": key, "state": rec.get("state") or qitem.get("state"), "city": rec.get("city") or qitem.get("city"), "timezone": qitem.get("timezone"),
             "zip": rec.get("zip") or qitem.get("zip"), "county": rec.get("county"), "canonical_property_id": rec.get("canonical_property_id"),
             **{k: rec[k] for k in ("lead_id", "thread_id") if rec.get(k)},
@@ -3556,9 +3639,10 @@ def responded(rec: dict[str, Any], inbound: list[dict[str, Any]], own: set[str])
     sent_at = parse_iso(rec.get("timestamp")) or datetime.min.replace(tzinfo=timezone.utc)
     key = normalize_street(rec.get("street"))
     to = str(rec.get("to") or "").lower()
-    mid = str(rec.get("message_id") or "").strip()
+    mids = {rec.get("message_id"), *rec.get("related_message_ids", ())} - {None, ""}
     return any(m["ts"] >= sent_at - timedelta(minutes=1) and m["from"] not in own
-               and (m["from"] == to or street_in(m["subject"], key) or bool(mid and mid in str(m.get("thread") or ""))) for m in inbound)
+               and (m["from"] == to or street_in(m["subject"], key) or to in m.get("failed_recipients", ())
+                    or any(mid in str(m.get("thread") or "") for mid in mids)) for m in inbound)
 
 
 def touch2_turn(st: dict[str, Any], now: datetime, total_cap: int, *, fresh_waiting: bool) -> bool:
@@ -4876,7 +4960,10 @@ def status_rows(st: dict[str, Any], now: datetime, *, queue: list[dict[str, Any]
             health = "ok" if not ambiguous else "ok (confirming a send)"
         rows.append({"mailbox": a.label, "id": a.id, "last_auth_read_ok": _short_et(state.get("last_auth_read_ok")),
                      "last_smtp_accept": _short_et(state.get("last_smtp_accept")), "bounce7": f"{100 * hard / week:.1f}" if week else "-",
-                     "sent_cap": f"{used}/{cap}", "eligible": 0 if paused or used >= cap else len(mine), "held": held, "ambiguous": ambiguous,
+                     "sent_cap": f"{used}/{cap}",
+                     "unanswered_followups_today": followups.used_today(st, now, a.id),
+                     "unanswered_followup_cap": UNANSWERED_FOLLOWUP_CAP_PER_ACCOUNT,
+                     "eligible": 0 if paused or used >= cap else len(mine), "held": held, "ambiguous": ambiguous,
                      "writer_host": str(holder.get("host") or "none").split(".")[0], "health": health})
     return rows
 
@@ -5343,6 +5430,13 @@ def one_cycle(start_at: datetime | None) -> dict[str, Any]:
         out["send"] = tick_send(now, queue=queue, st=st, start_at=start_at, partner_queue=partners)
     else:                                                       # nights and Sundays: not one cold e-mail
         out["send"] = {"action": "off_hours", "why": "evenings, nights and Sundays: no cold mail; replies and opt-outs are still read"}
+    if regime(now) == "business":
+        try:
+            bump = tick_unanswered_followups(now, st=load_state(), queue=queue + partners, start_at=start_at)
+            if bump:
+                out["unanswered_followup"] = bump
+        except Exception as exc:
+            log(f"unanswered follow-up pass failed ({type(exc).__name__})")
     if reply_window_open(now):
         with contextlib.suppress(Exception):
             wf = tick_warm_followups(now, st=load_state(), queue=queue, partner_queue=partners)

@@ -982,7 +982,8 @@ def _own_thread_lock(session: Session, packet: AgentPacket) -> bool:
 
 
 def deliver(packet: AgentPacket, *, session: Session, now: datetime | None = None, smtp_factory: Any = None,
-            in_reply_to: str | None = None, references: list[str] | None = None, engaged: bool = False) -> str:
+            in_reply_to: str | None = None, references: list[str] | None = None, engaged: bool = False,
+            attachments: list[str] | None = None) -> str:
     """Send one personalized e-mail over SMTP (Gmail app password), inside the rolling 24-hour limit.
 
     Returns the Message-ID. in_reply_to / references answer an agent's e-mail inside its own Gmail thread."""
@@ -1116,7 +1117,8 @@ def deliver(packet: AgentPacket, *, session: Session, now: datetime | None = Non
                                filename=f"Offer - {packet.address}.pdf")
     except OSError as exc:                 # an unreadable PDF must not stop the e-mail (the text stands on its own)
         log.warning("offer PDF not attached for lead %s: %s", packet.lead_id, exc)
-    from core.mail import redact as _redact
+    from core.mail import attach_files, redact as _redact
+    msg = attach_files(msg, attachments or [])
     from engine import sender_pool as sp   # multi-inbox pool: a no-op with one mailbox (engine/sender_pool.py)
     sp_kind, sp_tried = ("reply" if (engaged or in_reply_to) else "cold"), set()
     sp_thread = sp.thread_account(session, in_reply_to, references)

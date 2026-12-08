@@ -30,6 +30,7 @@ def underwrite(deal, rows, hud, now):
     units = deal.get("unit_beds") or ([deal["beds"]] if deal.get("beds") else [])
     rents = (hud or {}).get("rents") or {}
     rent = sum(amount(rents.get(str(min(4, int(b))))) for b in units) if (hud or {}).get("level") == "zip" and all(str(min(4, int(b))) in rents for b in units) else 0.
+    rent = amount(deal.get("facts", {}).get("monthly_rent")) or rent
     rehab = deal.get("rehab")
     fee = amount(deal.get("assignment_target") or 8000)
     flip = max(0., .70 * arv - amount(rehab)) if arv and rehab is not None else None

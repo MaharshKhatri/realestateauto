@@ -25,12 +25,14 @@ import contextlib
 import email
 import email.policy
 import email.utils
+import imaplib
 import json
 import os
 import random
 import re
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -198,6 +200,7 @@ def body_text(msg: email.message.Message) -> str:
     if "<html" in text.lower() or re.search(r"(?i)</?(?:p|div|br|span|b)\b", text):
         text = re.sub(r"(?is)<(?:style|script).*?</(?:style|script)>", " ", text)
         text = re.sub(r"<br\s*/?>|</p>|</div>", "\n", text, flags=re.I)
+        text = re.sub(r"""(?is)<a\b[^>]*\bhref\s*=\s*["'](https://[^"']+)["'][^>]*>(.*?)</a>""", r"\2 \1 ", text)
         text = re.sub(r"<[^>]+>", " ", text)
     return text
 
@@ -811,7 +814,17 @@ class GmailIO:
         return na.with_retry(run)
 
     def sent_messages(self, mailbox: str, days: int = 3) -> list[tuple]:
-        return list(self.na.read_sent_index(days=days, account=self.account(mailbox)).messages)
+        acct = self.account(mailbox)
+        now = datetime.now(timezone.utc)
+        if days < 30:
+            return list(self.na.read_sent_index(days=days, account=acct).messages)
+        try:
+            index = self.na.sent_index_for(acct, now)
+        except (OSError, RuntimeError, imaplib.IMAP4.error):
+            index = self.na._load_sent_cache(mailbox, now)
+            if index is None:
+                raise
+        return list(index.messages)
 
     def send(self, msg: Any, mailbox: str) -> None:
         self.na.send_smtp(msg, **self.na._kw(self.account(mailbox)))
@@ -957,7 +970,7 @@ def recent_manual_or_outbound_guard(
 
 
 def check_reply(inb: Inbound, body: str, *, rec: dict[str, Any] | None, io: Any, st: dict[str, Any], now: datetime, auto: bool, state: str | None = None,
-                price_ok: bool = False, phone_ok: bool = False) -> ReplyResult:
+                price_ok: bool = False, phone_ok: bool = False, clarification: bool = False) -> ReplyResult:
     """Every send-time gate for one reply. `auto` makes it stricter (price-free, send window, mailbox not paused); a manual reply keeps 8 AM-8 PM ET."""
     na = _na()
     res = ReplyResult(True, to=inb.sender, subject=reply_subject(inb.subject), body=body)
@@ -989,20 +1002,22 @@ def check_reply(inb: Inbound, body: str, *, rec: dict[str, Any] | None, io: Any,
         bad.append("an earlier send to them is still unconfirmed (checking Gmail Sent): nothing more until it is settled")
     if auto and na.wake_hold(st, now):
         bad.append("waking from sleep: automatic replies wait for the settling pause")
-    if auto and rec is not None and rec.get("ambiguous"):
+    if auto and rec is not None and rec.get("ambiguous") and not clarification:
         bad.append("it is not clear which house they mean: the operator answers")
     theirs = core_text(inb.text)
-    if na.is_opt_out(theirs) or _HARD_STOP.search(theirs):
+    from engine.deal_ledger import HOSTILE
+    if na.is_opt_out(theirs) or HOSTILE.search(theirs) or (_HARD_STOP.search(theirs) and not auto):
         bad.append("their message is an opt-out / hard pass: no reply")
-    status = na.status_for(rec) if rec and rec.get("street") else None
-    if status and status.get("status") in ("under_contract", "sold", "dead"):
-        (bad if auto else warn).append(f"thread is marked {status['status']}")
     track = (rec or {}).get("track") or "deal"
+    status = na.status_for(rec) if rec and rec.get("street") else None
+    if status and (status.get("status") in ("sold", "dead") or
+                   status.get("status") == "under_contract" and track != "partner"):
+        (bad if auto else warn).append(f"thread is marked {status['status']}")
     stt = (state or (rec or {}).get("state") or "").upper()
-    if not stt and not (track == "partner" and not na.sg.names_a_property(body)):
+    if not stt and not clarification and not (track == "partner" and not na.sg.names_a_property(body)):
         bad.append("state unknown for this thread: the state gate cannot clear it")
     item = {"state": stt, "zip": (rec or {}).get("zip") or "", "city": (rec or {}).get("city") or "", "track": track, "body": body}
-    why = na.state_block(item, body)                      # always: an empty / generic state fails closed inside the gate for anything property-specific
+    why = None if clarification and not stt else na.state_block(item, body)  # an empty / generic state fails closed inside the gate for anything property-specific
     if why:
         bad.append(why)
     problems = [p for p in na.hc.lint(body) if "words above the signature" not in p]
@@ -1050,11 +1065,11 @@ def check_reply(inb: Inbound, body: str, *, rec: dict[str, Any] | None, io: Any,
     return res
 
 
-def build_reply_message(inb: Inbound, body: str, account: Any) -> tuple[Any, str]:
+def build_reply_message(inb: Inbound, body: str, account: Any, *, attachments=None, subject=None) -> tuple[Any, str]:
     na = _na()
     refs = " ".join(dict.fromkeys([*inb.references, inb.message_id])) if inb.message_id else ""
-    msg, mid = na.build_message(inb.sender, reply_subject(inb.subject), body, cold=False, in_reply_to=inb.message_id or None, references=refs or None,
-                            **na._kw(account))
+    msg, mid = na.build_message(inb.sender, subject or reply_subject(inb.subject), body, cold=False, in_reply_to=inb.message_id or None, references=refs or None,
+                            **({"attachments": attachments} if attachments else {}), **na._kw(account))
     if inb.cc:
         msg["Cc"] = ", ".join(dict.fromkeys(inb.cc))
     return msg, mid
@@ -1079,17 +1094,28 @@ def log_reply(inb: Inbound, rec: dict[str, Any] | None, mid: str, subject: str, 
 
 
 def send_reply(inb: Inbound, body: str, *, io: Any, st: dict[str, Any], idx: ThreadIndex, now: datetime, auto: bool = False, dry_run: bool = False,
-               scenario: str = "", state: str | None = None, price_ok: bool = False, phone_ok: bool = False) -> ReplyResult:
+               scenario: str = "", state: str | None = None, price_ok: bool = False, phone_ok: bool = False,
+               attachments: list[str] | None = None, subject: str | None = None) -> ReplyResult:
     """Check every gate, then (unless dry-run) send one threaded reply FROM the mailbox that owns the thread and log it. The intent is on disk before SMTP;
     an uncertain failure (dropped line, timeout) is settled by the outbox against Gmail Sent and is never retried or sent from another mailbox."""
     rec = idx.relate(inb)
     body = _na().hc.strip_reply_footer(body)          # drafts queued earlier still hold the old footer
-    res = check_reply(inb, body, rec=rec, io=io, st=st, now=now, auto=auto, state=state, price_ok=price_ok, phone_ok=phone_ok)
+    try:
+        res = check_reply(inb, body, rec=rec, io=io, st=st, now=now, auto=auto, state=state, price_ok=price_ok, phone_ok=phone_ok,
+                          clarification=scenario == "AI_CLARIFY_PROPERTY" and not attachments and not price_ok)
+    except (OSError, imaplib.IMAP4.error):
+        return ReplyResult(False, retry=True, problems=["mailbox evidence temporarily unreadable"])
     if dry_run or not res.ok:
         return res
     na = _na()
     acct = io.account(inb.mailbox)
-    msg, mid = build_reply_message(inb, body, acct)
+    try:
+        msg, mid = build_reply_message(inb, body, acct, attachments=attachments, subject=subject)
+    except (OSError, ValueError) as exc:
+        res.ok = False
+        res.problems.append(f"attachment unavailable: {type(exc).__name__}")
+        return res
+    res.subject = subject or res.subject
     res.message_id = mid
     entry = reply_log_entry(inb, rec, mid, res.subject, now, auto=auto, scenario=scenario)
     try:
@@ -1117,6 +1143,7 @@ def send_reply(inb: Inbound, body: str, *, io: Any, st: dict[str, Any], idx: Thr
             res.problems.append(f"SMTP unconfirmed ({what}): checking Gmail Sent; it is NOT sent again")
             return res
         na.outbox_update(intent["intent_id"], now, status="CONFIRMED_FAILED", last_error=type(exc).__name__)
+        res.retry = na.mail.is_transient(exc)
         res.problems.append(f"SMTP failed: {what}")
         return res
     na.outbox_update(intent["intent_id"], now, status="CONFIRMED_SENT", resolved_at_utc=na.utc_iso(now))
@@ -1237,7 +1264,7 @@ def inbound_from_approval(item: dict[str, Any]) -> Inbound:
 
 # -- the run: read, classify, queue or schedule, send what is due ----------------------------------------------------------------------
 def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dict[str, Any]], partners: list[dict[str, Any]] | None = None,
-             rng: random.Random | None = None, days: int = LOOKBACK_DAYS) -> dict[str, int]:
+             rng: random.Random | None = None, days: int = LOOKBACK_DAYS, sweep: bool = False) -> dict[str, int]:
     """One pass over all five mailboxes. Returns counts only (never an address or a street)."""
     na = _na()
     rng = rng or random.Random()
@@ -1248,11 +1275,36 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
     st = load_state()
     if not st.get("baseline"):                                   # the first pass never floods the operator with old threads: it starts BASELINE_HOURS back
         st["baseline"] = na.utc_iso(now - timedelta(hours=BASELINE_HOURS))
-    baseline = na.parse_iso(st["baseline"]) or now
+    baseline = now - timedelta(days=days) if sweep else na.parse_iso(st["baseline"]) or now
     idx = build_index(st_main, queue, partners)
     run_scheduled(now, io=io, st=st, st_main=st_main, idx=idx, out=out)
     out["superseded"] = out.get("superseded", 0) + invalidate_stale_drafts(io, now)
     done = set(st["processed"])
+    unattended = ctl["mode"] == "full_autonomous" and ctl["llm_mode"] in ("price_free_live", "priced_live")
+    legacy = {}
+    legacy_rows = []
+    if unattended:
+        from engine import deal_ledger, media_analyzer
+        today = _et(now).date().isoformat()
+        if st.get("media_pruned_on") != today:
+            media_analyzer.prune(now)
+            st["media_pruned_on"] = today
+        for approval in load_approvals()["items"]:
+            date = na.parse_iso(approval.get("date"))
+            if (approval.get("status") in ("pending", "expired") and approval.get("message_id")
+                    and date and date >= now - timedelta(days=days)
+                    and approval.get("scenario") != "APPROVE-CONTRACT"
+                    and not deal_ledger.binding_request(approval.get("their") or "")
+                    and approval.get("mode") != "shadow"):
+                legacy.setdefault(approval["message_id"], []).append(approval["id"])
+                legacy_rows.append(approval)
+        if legacy:
+            # Read legacy replies by UID even when the normal inbox cursor has passed them.
+            done.difference_update(legacy)
+    def retire_legacy(mid, reason):
+        for ident in legacy.get(mid, []):
+            update_approval(ident, status="superseded", superseded_at=na.utc_iso(now), superseded_why=reason)
+
     own_set = set(io.own_addresses())
     sent_cache: dict[str, list[tuple]] = {}
 
@@ -1266,30 +1318,42 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
                 return True
         return any(na.street_in(info["subject"], key) for key in idx.streets)
 
-    from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+    sent_pages = {}
     def fetch_page(pair):
         mb, folder = pair
         try:
             if hasattr(io, "pending_cursors"):
-                kwargs = {"keep_data": True, "cursor": st.get("imap_cursors", {}).get(mb + "|" + folder, {})}
-                sent = io.sent_messages(mb, days=45)
+                kwargs = {"keep_data": True, "cursor": None if sweep else st.get("imap_cursors", {}).get(mb + "|" + folder, {})}
+                sent = sent_pages[mb].result()
                 def matches(info):
                     return relevant(info) or not info["bulk"] and any(info["sender"] in row[1] for row in sent)
-                return mb, folder, io.fetch(mb,folder,days,relevant=matches,**kwargs), sent, None
+                messages = io.fetch(mb, folder, days, relevant=matches, **kwargs)
+                if legacy and not sweep:
+                    present = {m.message_id for m in messages}
+                    for old in legacy_rows:
+                        if old.get("mailbox") != mb or old.get("folder", "inbox") != folder or old.get("message_id") not in legacy or old["message_id"] in present or not old.get("uid"):
+                            continue
+                        try:
+                            messages.extend(m for m in io.fetch(mb, folder, days, only_uid=int(old["uid"]), keep_data=True)
+                                            if m.message_id == old["message_id"])
+                        except (OSError, ValueError):
+                            continue
+                return mb, folder, messages, sent, None
             return mb, folder, io.fetch(mb,folder,days,relevant=relevant), [], None
         except Exception as exc:
             return mb, folder, [], [], exc
-    pairs = [(mb,folder) for mb in io.accounts for folder in ("inbox","spam")]
+    pairs = [(mb, folder) for mb in io.accounts for folder in ("inbox", "spam")]
     pages: list[tuple[str, str, list[Any], list[Any], Exception | None]] = []
-    with ThreadPoolExecutor(max_workers=min(11, max(1, len(pairs)))) as pool:
-        futs = [(pair, pool.submit(fetch_page, pair)) for pair in pairs]
-        for (mb, folder), fut in futs:
-            try:
-                pages.append(fut.result(timeout=55))
-            except FutureTimeout as exc:
-                pages.append((mb, folder, [], [], exc))
-            except Exception as exc:
-                pages.append((mb, folder, [], [], exc))
+    pool = ThreadPoolExecutor(max_workers=max(1, min(22, len(pairs))))
+    try:
+        if hasattr(io, "pending_cursors"):
+            sent_pages = {mb: pool.submit(io.sent_messages, mb, days=45) for mb in io.accounts}
+        jobs = {pool.submit(fetch_page, pair): pair for pair in pairs}
+        ready, _ = wait(jobs, timeout=60)
+        for job, (mb, folder) in jobs.items():
+            pages.append(job.result() if job in ready else (mb, folder, [], [], TimeoutError()))
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
     for acct_id, folder, _msgs, originals, error in pages:
         if not error and originals:
             sent_cache[acct_id] = originals
@@ -1301,7 +1365,7 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
             continue
         for inb in sorted(msgs, key=lambda m: m.date):
                 out["read"] += 1
-                if inb.message_id and inb.message_id in done:
+                if inb.message_id and inb.message_id in done and not sweep:
                     out["already_processed"] += 1                # re-read from the lookback window: handled on an earlier pass
                     continue
                 if not inb.message_id or not inb.human:
@@ -1322,7 +1386,7 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
                 from engine import desk_inbound
                 core = core_text(inb.text)
                 triaged = {}
-                if ctl.get("enabled") and ctl.get("llm_mode") != "off" and (folder == "spam" or inb.date >= baseline) and not na.is_opt_out(core):
+                if folder == "spam" and ctl.get("llm_mode") != "off" and not na.is_opt_out(core):
                     triaged = desk_inbound.triage(core, inb.subject, now)
                 if folder == "spam" and hasattr(io,"pending_cursors"):
                     references = {inb.in_reply_to, *inb.references} - {None,""}
@@ -1339,12 +1403,28 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
                         out["sms_consent"] = out.get("sms_consent", 0) + 1
                 except Exception as exc:                         # noqa: BLE001 - the consent note never stops the reply pass
                     na.log(f"sms consent hook failed ({type(exc).__name__})")
+                from engine import deal_ledger
+                is_stop = na.is_opt_out(core)
+                is_threat = bool(deal_ledger.HOSTILE.search(core))
+                was_stopped = stopped(st_main, inb.sender) if is_stop or is_threat else False
+                if (is_stop or is_threat) and (unattended or was_stopped or is_threat):
+                    if not was_stopped:
+                        na.suppress_global(st_main, addresses=[inb.sender], domains=na.opt_out_domains(inb.sender) if is_stop else (),
+                                           reason="opt_out:engine" if is_stop else "explicit legal threat", now=now)
+                    counter = "ai_stopped" if unattended else "already_stopped"
+                    out[counter] = out.get(counter, 0) + 1
+                    retire_legacy(inb.message_id, "sender suppressed")
+                    if unattended:
+                        from engine import ai_negotiator as ai
+                        ai.log_event(st, now, rec, inb, "OPT_OUT_OR_HOSTILE", "stopped")
+                    continue
                 if inb.date < baseline:
                     out["old"] += 1                              # before the engine's baseline: already the operator's business
                     continue
                 if acct_id not in sent_cache:
                     sent_cache[acct_id] = io.sent_messages(acct_id)
                 if any(m[0] > inb.date and inb.sender in m[1] and (set(m[1]) - own_set) for m in sent_cache[acct_id]):
+                    retire_legacy(inb.message_id, "already answered in Gmail Sent")
                     out["answered"] += 1                         # the operator (or another session) already wrote back in this mailbox
                     continue
                 key = thread_key(rec, inb)
@@ -1356,27 +1436,30 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
                 if verdict.scenario == "OPT_OUT" and stopped(st_main, inb.sender):
                     out["already_stopped"] += 1                  # the poller already put them on the do-not-contact list: no alert
                     continue
-                from engine import deal_ledger
-                if deal_ledger.HOSTILE.search(verdict.core):
-                    na.suppress_global(st_main, addresses=[inb.sender], reason="hostile or opt-out", now=now)
-                    continue
                 quoted_stop = triaged.get("quote") or ""
                 explicit_stop = triaged.get("intent") == "opt_out" and bool(
                     na.is_opt_out(quoted_stop) or re.search(r"\b(?:take|keep) me off (?:your|this) (?:mailing |contact )?list\b", quoted_stop, re.I))
                 if na.is_opt_out(verdict.core) or explicit_stop:                  # an explicit stop (stop / no more / unsubscribe / remove me): suppressed for EVERY mailbox and SAVED before any queue row, alert or draft
                     na.suppress_global(st_main, addresses=[inb.sender], domains=na.opt_out_domains(inb.sender), reason="opt_out:engine", now=now)
-                if ctl["mode"] == "full_autonomous" and not rec.get("ambiguous"):
+                if ctl["mode"] == "full_autonomous" and (unattended or not rec.get("ambiguous")):
                     from engine import ai_negotiator as ai       # noqa: PLC0415 - imported late: ai_negotiator imports this module
-                    if hasattr(io, "pending_cursors"):
-                        from engine import desk_inbound
-                        history = io.thread_messages(acct_id,inb,keep_data=True)
-                        if desk_inbound.observe(inb,rec,history,now,triaged=triaged):
-                            out["desk_actions"] = out.get("desk_actions",0) + 1
-                            continue
-                    if ai.available():
+                    if unattended and not rec.get("ambiguous") and not stopped(st_main, inb.sender) and not deal_ledger.binding_request(core):
+                        try:
+                            if rec.get("track") == "partner":
+                                from engine import anthropic_dispo_brain as brain
+                                brain.confirm_packet_terms(inb, core)
+                            item = ai.find_item(queue, partners, rec)
+                            if desk_inbound.observe(inb, {**item, **rec}, [inb], now, triaged=triaged):
+                                out["desk_actions"] = out.get("desk_actions", 0) + 1
+                                continue
+                        except (OSError, ValueError, KeyError, TypeError) as exc:
+                            na.log(f"deal observation failed ({type(exc).__name__})")
+                    if unattended or ai.available():
                         outcome = ai.handle(inb, rec, verdict, io=io, st=st, st_main=st_main, now=now, rng=rng, queue=queue, partners=partners)
                         out[outcome] = out.get(outcome, 0) + 1
-                        continue                                  # no key: falls through to the approval queue below, exactly like shadow mode
+                        if outcome in ("ai_scheduled", "ai_courtesy", "ai_stopped"):
+                            retire_legacy(inb.message_id, "handled by the autonomous reply engine")
+                        continue
                 age_h = (now.astimezone(timezone.utc) - inb.date).total_seconds() / 3600
                 if verdict.auto_ok and key in st["auto_qual_sent_at"]:
                     verdict = Verdict("AMBIGUOUS", False, ["an automatic reply already went out on this thread (max 1)"], verdict.core)
@@ -1394,15 +1477,19 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
                 else:
                     queue_for_approval(inb, verdict, rec, io=io, now=now, mode="iron", state=rec.get("state"))
                     out["queued_iron"] += 1
-    if hasattr(io,"pending_cursors"):
-        st.setdefault("imap_cursors",{}).update(io.pending_cursors)
+    if hasattr(io, "pending_cursors"):
+        for mb, folder, _, _, error in pages:
+            key = mb + "|" + folder
+            if not error and key in io.pending_cursors:
+                st.setdefault("imap_cursors", {})[key] = io.pending_cursors[key]
     st["processed"] = list(done)
     save_state(st)
     if ctl["mode"] in ("live", "full_autonomous"):
         _send_due(now, io=io, st=st, st_main=st_main, idx=idx, out=out)
     if ctl["mode"] == "full_autonomous":
         from engine import ai_negotiator as ai                   # noqa: PLC0415
-        ai.send_due(now, io=io, st=st, st_main=st_main, idx=idx, out=out)
+        send_at = na.now_et() if hasattr(io, "pending_cursors") else now
+        ai.send_due(send_at, io=io, st=st, st_main=st_main, idx=idx, out=out)
         ai.run_followups(now, io=io, st=st, st_main=st_main, idx=idx, out=out)
         from engine import routine_replies as rr                 # noqa: PLC0415
         if na.reply_window_open(now):
