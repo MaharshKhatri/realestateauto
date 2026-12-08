@@ -13,9 +13,17 @@ from zoneinfo import ZoneInfo
 
 from engine import deal_ledger, desk_alerts, desk_state, free_lead_sourcing as sourcing, outreach_policy, sms_copy
 from engine.sms_gateway import (
-    OPT_OUT_TEXT, ComplianceLedger, ProviderError, SMSGateway, SMSGatewayConfig, SMSError,
+    OPT_OUT_TEXT, ComplianceLedger, ProviderError, SMSContact, SMSGateway, SMSGatewayConfig, SMSError,
     classify_inbound_text,
 )
+
+
+def direct_b2b():
+    return os.getenv("SMS_DIRECT_B2B", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def append_opt_out():
+    return os.getenv("SMS_APPEND_OPT_OUT", "1").strip().lower() not in ("0", "false", "no", "off")
 
 SCHEMA = """CREATE TABLE IF NOT EXISTS phone_entities(phone TEXT,deal TEXT,role TEXT,contact TEXT,
 PRIMARY KEY(phone,deal,role));
@@ -177,10 +185,13 @@ def copy_for(row,now):
     if not phone or row.get("pool"):
         return None
     book = ledger()
-    contact = book.get_contact(phone)
-    if not contact or not contact.sms_permitted or not contact.consent_source or book.is_suppressed(phone):
+    if book.is_suppressed(phone):
         return None
-    if not outreach_policy.open_now({"timezone":contact.timezone},now):
+    contact = book.get_contact(phone)
+    if not direct_b2b() and (not contact or not contact.sms_permitted or not contact.consent_source):
+        return None
+    tz_hint = {"timezone": (contact.timezone if contact else "") or row.get("timezone") or "", "state": row.get("state") or "", "city": row.get("city") or "", "zip": row.get("zip") or ""}
+    if not outreach_policy.open_now(tz_hint, now):
         return None
     data = deal_ledger.doc()["deals"]
     d = data.get(row.get("deal_id"))
@@ -206,7 +217,7 @@ def copy_for(row,now):
         return None
     else:
         body = outreach_policy.seller_copy(body,row.get("state"))
-    if book.needs_opt_out_notice(phone,now=now,idempotency_key=row_id(row)) and OPT_OUT_TEXT not in body:
+    if append_opt_out() and book.needs_opt_out_notice(phone,now=now,idempotency_key=row_id(row)) and OPT_OUT_TEXT not in body:
         body += " " + OPT_OUT_TEXT
     return phone,body
 
@@ -354,6 +365,7 @@ def usage(now, *, state_dir=None):
 def _program_rows(now, gateway, *, intent_only=False):
     book = gateway.ledger
     contacts = book.program_contacts()
+    suppressed = book.suppressed_phones()
     emails, phones = sourcing._stop_lists()
     deals = deal_ledger.doc()["deals"]
     with db(gateway.config.state_dir) as con:
@@ -373,7 +385,7 @@ def _program_rows(now, gateway, *, intent_only=False):
     fresh, bumps = [], []
     for row in queue:
         phone = row["phone"]
-        if phone not in contacts or phone in cooling or sourcing._sms_row_stopped(row, emails, phones):
+        if phone in suppressed or (not direct_b2b() and phone not in contacts) or phone in cooling or sourcing._sms_row_stopped(row, emails, phones):
             continue
         if (row["state"] in sourcing.SMS_BARRED_STATES or deals.get(row["deal_id"], {}).get("stage") in INACTIVE_STAGES
                 or row.get("kind") == "listing" and not outreach_policy.seller_allowed(row["state"], now)):
@@ -387,7 +399,7 @@ def _program_rows(now, gateway, *, intent_only=False):
             continue
         key = row_id(row)
         if not row.get("status") and key not in attempted:
-            limit = 154 - (1 + len(OPT_OUT_TEXT) if book.needs_opt_out_notice(phone, now=now, idempotency_key=key) else 0)
+            limit = 154 - (1 + len(OPT_OUT_TEXT) if (append_opt_out() and book.needs_opt_out_notice(phone, now=now, idempotency_key=key)) else 0)
             body = sms_copy.compose(row, limit=limit)
             if body:
                 fresh.append((row, key, body, str(zone), None))
@@ -410,13 +422,23 @@ def _dispatch_program(gateway, gate, item, now, rng):
         if not outreach_policy.seller_allowed(row["state"], now):
             return "skipped"
         body = outreach_policy.seller_copy(body, row["state"])
+    if gateway.ledger.is_suppressed(phone):
+        return "skipped"
     with_notice = body
-    if gateway.ledger.needs_opt_out_notice(phone, now=now, idempotency_key=key):
+    if append_opt_out() and gateway.ledger.needs_opt_out_notice(phone, now=now, idempotency_key=key):
         with_notice += " " + OPT_OUT_TEXT
 
     contact = gateway.ledger.get_contact(phone)
     if not contact or not contact.sms_permitted or not contact.consent_source:
-        return "skipped"
+        if not direct_b2b():
+            return "skipped"
+        contact = SMSContact(
+            phone=phone,
+            timezone=str(zone),
+            sms_permitted=True,
+            consent_source=f"b2b_{row.get('kind', 'directory')}",
+            business_line=True,
+        )
     number = reserve_number(gate, key, phone, with_notice, now, lane="followup" if parent else "cold",
                             parent=parent, state_dir=gateway.config.state_dir, spacing=rng.uniform(.1, .8),
                             track_contact=True)
@@ -430,7 +452,7 @@ def _dispatch_program(gateway, gate, item, now, rng):
                                      agent_email=row.get("email") or "", **fields)
         bind(phone, deal_id, "seller", row.get("email") or phone)
     try:
-        result = gateway.send_sms(to=phone, body=body, from_number=number, idempotency_key=key,
+        result = gateway.send_sms(contact=contact, body=body, from_number=number, idempotency_key=key,
                                   now=now, timezone_name=zone, queue_if_unavailable=False, program=True)
     except SMSError as exc:
         complete(gateway, key, phone, error=exc, success_time=gateway.clock())
@@ -580,6 +602,6 @@ def status(now):
         "daily_campaign_segments": cap, "campaign_mps": mps, "sent_attempts_by_lane": usage(now),
         "pending": len(queued), "eligible": len(fresh), "due_followups": len(followups),
         "desk_sms_accepted": accepted,
-        "awaiting_documented_consent": sum(row["phone"] not in contacts for row in queued),
+        "awaiting_documented_consent": 0 if direct_b2b() else sum(row["phone"] not in contacts for row in queued),
         "floor": sourcing.SMS_QUEUE_FLOOR, "target": sourcing.SMS_QUEUE_TARGET,
     }

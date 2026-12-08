@@ -1431,7 +1431,12 @@ class SMSGateway:
             return SendResult(status="queued", idempotency_key=key, send_after=now + timedelta(minutes=10), detail="10DLC campaign pending")
         # The opt-out notice goes on the first program-initiated text to a number only (the registered 10DLC campaign requires it
         # there); never in a conversation, never twice. STOP / UNSUBSCRIBE / CANCEL / QUIT is honored on every message either way.
-        if reply_to is None and OPT_OUT_TEXT not in body and self.ledger.needs_opt_out_notice(contact.phone, now=now, idempotency_key=key):
+        if (
+            reply_to is None
+            and os.getenv("SMS_APPEND_OPT_OUT", "1").strip().lower() not in ("0", "false", "no", "off")
+            and OPT_OUT_TEXT not in body
+            and self.ledger.needs_opt_out_notice(contact.phone, now=now, idempotency_key=key)
+        ):
             body = f"{body} {OPT_OUT_TEXT}"
         if len(body) > 1600:
             raise SMSConfigurationError("SMS body exceeds 1600 characters")
