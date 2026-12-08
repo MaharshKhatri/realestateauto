@@ -365,11 +365,11 @@ def _program_rows(now, gateway):
     fresh, bumps = [], []
     for row in queue:
         phone = row["phone"]
-        if phone not in contacts or phone in cooling or sourcing._sms_row_stopped(row, emails, phones):
+        if phone in cooling or sourcing._sms_row_stopped(row, emails, phones):
             continue
         if row["state"] in sourcing.SMS_BARRED_STATES or deals.get(row["deal_id"], {}).get("stage") in INACTIVE_STAGES:
             continue
-        zone = outreach_policy.zone_for({"timezone": contacts[phone] or row.get("timezone"),
+        zone = outreach_policy.zone_for({"timezone": contacts.get(phone) or row.get("timezone"),
                                          "state": row["state"], "city": row.get("city"), "zip": row.get("zip")})
         if not zone:
             continue
@@ -378,10 +378,7 @@ def _program_rows(now, gateway):
             continue
         key = row_id(row)
         if not row.get("status") and key not in attempted:
-            limit = 154
-            if book.needs_opt_out_notice(phone, now=now, idempotency_key=key):
-                limit -= 1 + len(OPT_OUT_TEXT)
-            body = sms_copy.compose(row, limit=limit)
+            body = sms_copy.compose(row, limit=154)
             if body:
                 fresh.append((row, key, body, str(zone), None))
         elif key in prior and key not in bumped:
