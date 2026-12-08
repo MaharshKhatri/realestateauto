@@ -286,7 +286,7 @@ def compile_morning_call_sheet(
 
 
 async def retry_sms_handoffs(sms_gateway: SMSGateway) -> int:
-    return await sms_gateway.retry_pending_handoffs(CeoNegotiatorHandoff())
+    return await sms_gateway.retry_pending_handoffs(CeoNegotiatorHandoff(gateway=sms_gateway))
 
 
 def send_negotiator_sms(

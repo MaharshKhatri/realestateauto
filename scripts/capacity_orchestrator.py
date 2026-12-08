@@ -301,10 +301,27 @@ def decide(now: datetime, status: dict[str, Any], *, eligible: int, st: dict[str
     return plan
 
 
+def refill_sms(now: datetime, *, force=False) -> dict[str, Any]:
+    from engine import desk_state, free_lead_sourcing as fls
+    with desk_state.lock(desk_state.directory() / ".sms-refill.lock", blocking=force) as own:
+        if not own:
+            return {"held": "SMS refill already running"}
+        result = fls.refill_sms_pool(now, force=force)
+        if result["pending"] >= fls.SMS_QUEUE_FLOOR:
+            return result
+        market, listings = fls.discover_sms_listings(now)
+        sourced = fls.refill_sms_pool(now, listings=listings)
+        sourced["added"] += result["added"]
+        return {**sourced, "market_checked": market}
+
+
 def tick(now: datetime) -> dict[str, Any]:
     from core.config import load_dotenv
     load_dotenv()
     status = read_json(STATUS_PATH, {}) or {}
+    from engine import sms_transport
+    if sms_transport.mode() == "a2p_live":
+        status["sms"] = refill_sms(now)
     st = na.load_state()
     kind = shift(now)
     goal = night_target(st, now) if kind == "NIGHT" else max(DEAL_FLOOR, 2 * ceiling(st, now))
@@ -376,8 +393,17 @@ def main(argv: list[str] | None = None) -> int:
     group = ap.add_mutually_exclusive_group(required=True)
     group.add_argument("--tick", action="store_true")
     group.add_argument("--status", action="store_true")
+    group.add_argument("--sms-refill", action="store_true")
+    group.add_argument("--sms-status", action="store_true")
     args = ap.parse_args(argv)
     now = datetime.now(ET)
+    if args.sms_refill or args.sms_status:
+        from core.config import load_dotenv
+        from engine import sms_transport
+        load_dotenv()
+        result = refill_sms(now, force=True) if args.sms_refill else sms_transport.status(now)
+        print(json.dumps(result, indent=2))
+        return 0
     if args.tick:
         s = tick(now)
         print(f"{s.get('mode')} eligible={s.get('eligible')}/{s.get('target')} action={s.get('action')} "

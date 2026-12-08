@@ -3291,7 +3291,7 @@ def build_deal_item(c: dict[str, Any], *, source: str, id_prefix: str, now: date
                         "description": {"text": (raw.get("description") or {}).get("text")}}
     if audit:
         item["audit"] = audit
-    for k in ("listing_id", "url"):
+    for k in ("listing_id", "url", "dom", "price_cut", "description"):
         if c.get(k):
             item[k] = c[k]
     if underwriting:
@@ -3650,6 +3650,134 @@ def _stop_lists() -> tuple[set[str], set[str]]:
     return emails, phones
 
 
+SMS_QUEUE_FLOOR = 500
+SMS_QUEUE_TARGET = 1200
+SMS_BARRED_STATES = frozenset("AR CT DE IA IL KY MO NE NJ OK OR PA SC VA WA".split())
+
+
+SMS_MARKET_STATES = {
+    "detroit": "MI", "indianapolis": "IN", "indy": "IN", "fort wayne": "IN",
+    "columbus": "OH", "cincinnati": "OH", "cleveland": "OH", "memphis": "TN",
+    "birmingham": "AL", "houston": "TX", "san antonio": "TX",
+}
+
+
+def sms_state(row):
+    stated = str(row.get("state") or "").strip().upper()
+    if not stated:
+        match = re.search(r",\s*([A-Z]{2})(?:\s+\d{5})?\s*$", str(row.get("market") or ""))
+        stated = match[1] if match else SMS_MARKET_STATES.get(str(row.get("market") or "").casefold().strip(), "")
+    if stated not in SMS_BARRED_STATES and (_sms_zone(stated)):
+        return stated
+    return ""
+
+
+def _sms_zone(state):
+    from engine.outreach_policy import zone_for
+    return zone_for({"state": state})
+
+
+def refill_sms_pool(now, *, force=False, listings=(), buyers=None):
+    """Materialize a phone/deal queue from the listing desk and the verified registry."""
+    from engine import anthropic_dispo_brain, deal_ledger, outreach_policy, sms_copy, sms_transport
+
+    na = _na()
+    book = sms_transport.ledger()
+    contacts = book.program_contacts()
+    dnc_emails, dnc_phones = _stop_lists()
+    raw_queue = na.read_json(na.QUEUE_PATH, {}) or {}
+    deals = deal_ledger.doc()["deals"]
+    legacy = sms_queue_rows(kind="listing", pending_only=False)
+    candidates = []
+    for row in (*legacy, *(raw_queue.get("items") or ()), *deals.values(), *listings):
+        if row.get("pool") or row.get("status") in {"stopped", "upgraded", "quarantined", "hold"}:
+            continue
+        if row.get("stage") in {"DEAD", "ASSIGNED_CLOSED", "UNDER_CONTRACT"} or row.get("freshness_hold"):
+            continue
+        state = sms_state(row)
+        phone = deal_ledger.digits(row.get("agent_phone") or row.get("phone"))
+        street = row.get("street")
+        if not (phone and street and state and row.get("agent_name") and outreach_policy.seller_allowed(state, now)):
+            continue
+        raw = (row.get("audit") or {}).get("raw") or {}
+        detail = raw.get("description") or {}
+        description = row.get("description") or (detail.get("text") if isinstance(detail, dict) else "")
+        candidate = {**row, "kind": "listing", "state": state, "phone": phone,
+                     "description": description, "deal_id": deal_ledger.identifier(street, state),
+                     "email": row.get("agent_email") or row.get("email") or row.get("to")}
+        candidate["sms_only"] = bool(row.get("sms_only") or row.get("kind") == "listing" or not candidate["email"])
+        candidates.append(candidate)
+    for row in anthropic_dispo_brain.registry() if buyers is None else buyers:
+        state = sms_state(row)
+        phone = deal_ledger.digits(row.get("phone"))
+        if state and phone and sms_copy.buyer_market(row):
+            kind = "partner" if re.search(r"partner|\bjv\b", str(row.get("role") or ""), re.I) else "buyer"
+            candidates.append({**row, "kind": kind, "state": state, "phone": phone,
+                               "deal_id": str(row.get("deal_id") or "registry")})
+    candidates = sorted(candidates, key=lambda r: (
+        r["phone"] not in contacts, not r.get("sms_only"),
+        not bool(sms_copy.listing_hooks(r)), -(_num(r.get("close_score") or r.get("boost")) or 0),
+    ))
+    counts = {"added": 0, "pending": 0, "eligible": 0, "floor": SMS_QUEUE_FLOOR, "target": SMS_QUEUE_TARGET}
+    with _state_lock():
+        doc = _read_private_json(sms_queue_path(), {"rows": []}, set_aside=True)
+        rows = doc.setdefault("rows", [])
+        pool = [r for r in rows if r.get("pool")]
+        existing = {(r["phone10"], r["deal_id"]) for r in pool}
+        suppressed = book.suppressed_phones()
+        pending = [r for r in pool if not r.get("status") and not _sms_row_stopped(r, dnc_emails, dnc_phones)
+                   and r["phone"] not in suppressed and deals.get(r["deal_id"], {}).get("stage")
+                   not in sms_transport.INACTIVE_STAGES]
+        counts["pending"] = len(pending)
+        counts["eligible"] = sum(r["phone"] in contacts for r in pending)
+        if not force and min(counts["pending"], counts["eligible"]) >= SMS_QUEUE_FLOOR:
+            return counts
+        staged = []
+        for candidate in candidates:
+            phone = candidate["phone"]
+            authorized = phone in contacts
+            key = (phone[-10:], candidate["deal_id"])
+            if (key in existing or phone in suppressed or _sms_row_stopped(candidate, dnc_emails, dnc_phones)
+                    or counts["pending"] >= SMS_QUEUE_TARGET and (not authorized or counts["eligible"] >= SMS_QUEUE_TARGET)):
+                continue
+            # Save only the fields used to dispatch and match this lead, avoiding copies of vendor payloads.
+            fields = ("phone", "kind", "deal_id", "street", "city", "state", "zip", "market", "email", "agent_name",
+                      "first_name", "name", "company", "description", "price_cut", "price_drop", "dom", "ask",
+                      "box", "allowed_zips", "zips", "listing_id", "url", "sms_only", "timezone", "beds",
+                      "sqft", "rehab", "underwriting", "facts", "assignment_target")
+            row = {k: candidate[k] for k in fields if candidate.get(k) is not None}
+            row.update(phone10=key[0], pool=True, added=now.isoformat(), id=sms_transport.pool_id(phone, key[1]))
+            if not sms_copy.compose(row, limit=130):
+                continue
+            if counts["pending"] >= SMS_QUEUE_TARGET:
+                evict = next((r for r in reversed(pending) if r["phone"] not in contacts), None)
+                if evict is None:
+                    continue
+                pending.remove(evict)
+                rows.remove(evict)
+                counts["pending"] -= 1
+            staged.append(row)
+            pending.append(row)
+            existing.add(key)
+            counts["added"] += 1
+            counts["pending"] += 1
+            counts["eligible"] += int(authorized)
+        if staged:
+            rows.extend(staged)
+            _write_private_json(sms_queue_path(), doc)
+    return counts
+
+
+def discover_sms_listings(now):
+    """Check one priority market per orchestrator round using the shared listing cache and rate limits."""
+    markets = ("detroit", "indianapolis", "fort_wayne", "columbus", "cincinnati",
+               "cleveland", "memphis", "birmingham", "houston", "san_antonio")
+    index = int(now.timestamp() // 600) % len(markets)
+    market = markets[index]
+    rows = pull_listings(market, limit=80, deadline=time.monotonic() + 40, use_cache=True, store=True)
+    return market, [row for row in rows if row.get("agent_phone")]
+
+
 def sms_queue_add(rows: list[dict[str, Any]]) -> dict[str, int]:
     """Add rows to state/sms_copy_paste_queue.json {"rows": [...]} for the operator to text by hand: never twice for one phone and
     street, never a phone on the stop list (do_not_contact_phones) and never a row whose e-mail is on it. Atomic, mode 600.
@@ -3662,7 +3790,8 @@ def sms_queue_add(rows: list[dict[str, Any]]) -> dict[str, int]:
     with _state_lock():
         doc = _read_private_json(sms_queue_path(), {"rows": []}, set_aside=True)
         existing = doc.setdefault("rows", [])
-        keys = {(str(r.get("phone10") or ""), na.normalize_street(r.get("street"))) for r in existing if isinstance(r, dict)}
+        keys = {(str(r.get("phone10") or ""), na.normalize_street(r.get("street")))
+                for r in existing if isinstance(r, dict) and not r.get("pool")}
         changed = False
         for raw in rows:
             if not isinstance(raw, dict):
@@ -4173,7 +4302,8 @@ def _sms_row(c: dict[str, Any], reason: str, email: str | None) -> dict[str, Any
         return None
     return {"kind": "listing", "phone": c.get("agent_phone"), "email": email or "", "street": c.get("street"), "city": c.get("city"),
             "state": c.get("state"), "zip": c.get("zip"), "agent_name": c.get("agent_name"), "market": c.get("market_label") or c.get("market"),
-            "listing_id": c.get("listing_id"), "url": c.get("url"), "text": text, "reason": reason, "source": SOURCE}
+            "listing_id": c.get("listing_id"), "url": c.get("url"), "text": text, "reason": reason, "source": SOURCE,
+            **{k: c.get(k) for k in ("description", "dom", "price_cut", "ask", "beds", "sqft")}}
 
 
 def _has_stale_or_cut_signal(c: dict[str, Any]) -> bool:
@@ -5381,7 +5511,7 @@ def _row_kind(r: dict[str, Any]) -> str:
 def _sms_pending(r: dict[str, Any]) -> bool:
     """Still to be texted: not marked upgraded (the contact has a verified e-mail) and not marked stopped (the phone or the address went
     on the stop list after the row was queued)."""
-    return str(r.get("status") or "").strip().lower() not in ("upgraded", "stopped")
+    return not r.get("pool") and str(r.get("status") or "").strip().lower() not in ("upgraded", "stopped")
 
 
 def _sms_row_stopped(r: dict[str, Any], emails: set[str], phones: set[str]) -> bool:

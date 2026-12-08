@@ -651,7 +651,8 @@ def tick(now, *, dry=False, limit=3):
                 closing_packet.generate(current,buyer,now)
         update_directives(ledger.doc()["deals"].values())
         from engine import sms_transport
-        summary["sms"] = sms_transport.tick(now,limit=limit)
+        if sms_transport.mode() == "copy_paste_queue":
+            summary["sms"] = sms_transport.tick(now, limit=limit)
         try:
             summary["tier1_released"] = triage_and_release_tier1_approvals(now, st_main=na.load_state())
         except Exception as exc:  # noqa: BLE001

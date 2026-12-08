@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import hashlib
@@ -27,7 +28,7 @@ import os
 import re
 import sqlite3
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
@@ -42,6 +43,7 @@ from nacl.exceptions import BadSignatureError
 from nacl.signing import VerifyKey
 
 from .call_queue import normalize_phone, parse_datetime, utc_now
+from .deal_ledger import HOSTILE
 
 LOGGER = logging.getLogger(__name__)
 TELNYX_MESSAGES_URL = "https://api.telnyx.com/v2/messages"
@@ -93,6 +95,7 @@ class ProviderError(SMSError):
         *,
         accepted: bool | None,
         status_code: int | None = None,
+        codes: tuple[str, ...] = (),
     ) -> None:
         super().__init__(f"{provider}: {detail}")
         self.provider = provider
@@ -101,6 +104,7 @@ class ProviderError(SMSError):
         # None = outcome unknown, so a blind fallback is unsafe.
         self.accepted = accepted
         self.status_code = status_code
+        self.codes = codes
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,7 +215,7 @@ class SMSGatewayConfig:
     default_from_number: str | None = None
     public_webhook_base_url: str | None = None
     recipient_daily_cap: int = 3
-    sender_daily_cap: int = 500
+    sender_daily_cap: int = 1000
     quiet_start_hour: int = 8
     quiet_end_hour: int = 20
     telnyx_replay_tolerance_seconds: int = 300
@@ -243,7 +247,7 @@ class SMSGatewayConfig:
             default_from_number=os.environ.get("SMS_FROM_NUMBER"),
             public_webhook_base_url=os.environ.get("PUBLIC_WEBHOOK_BASE_URL"),
             recipient_daily_cap=integer("SMS_RECIPIENT_DAILY_CAP", 3),
-            sender_daily_cap=integer("SMS_SENDER_DAILY_CAP", 500),
+            sender_daily_cap=integer("SMS_SENDER_DAILY_CAP", 1000),
             quiet_start_hour=integer("SMS_QUIET_START_HOUR", 8),
             quiet_end_hour=integer("SMS_QUIET_END_HOUR", 20),
             telnyx_replay_tolerance_seconds=integer(
@@ -340,11 +344,17 @@ class TelnyxProvider:
             )
             else None
         )
+        try:
+            errors = response.json().get("errors") or []
+            codes = tuple(str(e["code"]) for e in errors if isinstance(e, dict) and "code" in e)
+        except (ValueError, AttributeError, TypeError):
+            codes = ()
         raise ProviderError(
             "telnyx",
             f"HTTP {response.status_code}: {response.text[:300]}",
             accepted=accepted,
             status_code=response.status_code,
+            codes=codes,
         )
 
 
@@ -501,6 +511,13 @@ def classify_inbound_text(text: str) -> str:
         "OPTOUT",
     }:
         return "stop"
+    if HOSTILE.search(text) or re.search(
+        r"\b(?:wrong number|(?:do not|don['’]?t|never|quit) (?:text|message|contact)(?: me| us| this number)?|"
+        r"remove (?:me|us|this number|my number)|no (?:more )?(?:texts|messages)(?: please)?|opt[ -]out|"
+        r"(?:file|filing|start|pursue) a lawsuit|you(?:'re| are) (?:getting |being )?sued)\b",
+        text, re.I,
+    ):
+        return "stop"
     if "UNSUBSCRIBE" in tokens:
         return "stop"
     if tokens and tokens[0] in STOP_WORDS and len(tokens) <= 5:
@@ -557,7 +574,8 @@ class ComplianceLedger:
 
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.close(os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600))
         self._initialize()
 
     def _connect(self) -> sqlite3.Connection:
@@ -644,6 +662,12 @@ class ComplianceLedger:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS sms_history (
+                    id TEXT PRIMARY KEY, phone TEXT NOT NULL, sender TEXT NOT NULL,
+                    body TEXT NOT NULL, at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_sms_history_thread ON sms_history(phone, sender, at);
+                CREATE INDEX IF NOT EXISTS idx_sms_inbound_thread ON inbound(from_phone, to_phone, received_at);
                 CREATE INDEX IF NOT EXISTS idx_outbox_due
                     ON outbox(status, send_after_utc);
                 CREATE INDEX IF NOT EXISTS idx_inbound_handoff
@@ -767,6 +791,17 @@ class ComplianceLedger:
                 ),
             )
 
+    def program_contacts(self):
+        with self._db() as db:
+            return {row[0]: row[1] for row in db.execute(
+                "SELECT phone,timezone FROM consent WHERE sms_permitted=1 AND consent_source<>'' "
+                "AND phone NOT IN (SELECT phone FROM dnc)"
+            )}
+
+    def suppressed_phones(self):
+        with self._db() as db:
+            return {row[0] for row in db.execute("SELECT phone FROM dnc")}
+
     def get_contact(self, phone: str) -> SMSContact | None:
         phone = normalize_phone(phone)
         with self._db() as db:
@@ -866,7 +901,7 @@ class ComplianceLedger:
                     """,
                     (now_text, message.from_phone),
                 )
-            elif action == "start":
+            elif action == "start" and os.getenv("SMS_TRANSPORT_MODE") != "a2p_live":
                 db.execute("DELETE FROM dnc WHERE phone=?", (message.from_phone,))
                 db.execute(
                     """
@@ -963,6 +998,26 @@ class ComplianceLedger:
                 ("failed" if error else "complete", error, provider, event_id),
             )
 
+    def inbound_message(self, event_id, *, provider="telnyx"):
+        with self._db() as db:
+            row = db.execute("SELECT * FROM inbound WHERE provider=? AND event_id=?", (provider, event_id)).fetchone()
+        if row:
+            return InboundMessage(provider, event_id, row["message_id"], row["from_phone"], row["to_phone"],
+                                  row["text"], parse_datetime(row["received_at"]), tuple(json.loads(row["media_json"])))
+
+    def history(self, phone, sender, *, through):
+        with self._db() as db:
+            rows = db.execute(
+                """SELECT 'in' direction, text body, received_at at FROM inbound
+                   WHERE from_phone=? AND to_phone=? AND received_at<=?
+                   UNION ALL
+                   SELECT 'out', h.body, h.at FROM sms_history h JOIN outbound o ON o.idempotency_key=h.id
+                   WHERE h.phone=? AND h.sender=? AND h.at<=? AND o.status='sent'
+                   ORDER BY at DESC LIMIT 60""",
+                (phone, sender, through.isoformat(), phone, sender, through.isoformat()),
+            )
+            return list(reversed([dict(row) for row in rows]))
+
     def reserve_outbound(
         self,
         *,
@@ -972,6 +1027,8 @@ class ComplianceLedger:
         body: str,
         now: datetime,
         config: SMSGatewayConfig,
+        reply_to: InboundMessage | None = None,
+        program: bool = False,
     ) -> str:
         contact = contact.normalized()
         from_number = normalize_phone(from_number)
@@ -1012,13 +1069,26 @@ class ComplianceLedger:
             consent = db.execute(
                 "SELECT * FROM consent WHERE phone=?", (contact.phone,)
             ).fetchone()
-            permitted = bool(consent and consent["sms_permitted"])
+            permitted = bool(consent and consent["sms_permitted"] and (not program or consent["consent_source"]))
             session_active = self._session_active(db, contact.phone, now)
-            if not permitted and not session_active:
+            if not permitted and (program or not session_active):
                 db.execute("ROLLBACK")
                 raise SMSPermissionError(
                     "No express SMS permission or active inbound-session window"
                 )
+
+            if reply_to is not None:
+                inbound = db.execute(
+                    "SELECT from_phone,to_phone,text,received_at FROM inbound WHERE provider=? AND event_id=?",
+                    (reply_to.provider, reply_to.event_id),
+                ).fetchone()
+                if (not inbound or inbound["from_phone"] != contact.phone or inbound["to_phone"] != from_number
+                        or not session_active or now - parse_datetime(inbound["received_at"]) >= timedelta(hours=24)
+                        or classify_inbound_text(inbound["text"]) not in {"message", "help"}):
+                    raise SMSPermissionError("No corresponding live SMS conversation")
+                self._write_reservation(db, idempotency_key, contact.phone, from_number, body_hash, body, now)
+                db.execute("COMMIT")
+                return "reserved"
 
             # The verified CRM/consent record is authoritative if present;
             # a caller cannot shorten quiet hours by passing another zone.
@@ -1037,7 +1107,7 @@ class ComplianceLedger:
                     now,
                     zone_name,
                     start_hour=config.quiet_start_hour,
-                    end_hour=config.quiet_end_hour,
+                    end_hour=max(config.quiet_end_hour, 21) if program else config.quiet_end_hour,
                 )
             except SMSConfigurationError:
                 db.execute("ROLLBACK")
@@ -1086,23 +1156,7 @@ class ComplianceLedger:
                 db.execute("ROLLBACK")
                 raise SMSRateLimitError("sender", retry_local.astimezone(UTC))
 
-            now_text = now.isoformat()
-            db.execute(
-                """
-                INSERT INTO outbound(
-                    idempotency_key, to_phone, from_phone, body_sha256,
-                    status, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, 'reserved', ?, ?)
-                """,
-                (
-                    idempotency_key,
-                    contact.phone,
-                    from_number,
-                    body_hash,
-                    now_text,
-                    now_text,
-                ),
-            )
+            self._write_reservation(db, idempotency_key, contact.phone, from_number, body_hash, body, now)
             for scope, phone, local_date in (
                 ("recipient", contact.phone, recipient_local_date),
                 ("sender", from_number, sender_local_date),
@@ -1118,6 +1172,16 @@ class ComplianceLedger:
                 )
             db.execute("COMMIT")
             return "reserved"
+
+    @staticmethod
+    def _write_reservation(db, key, phone, sender, digest, body, now):
+        at = now.isoformat()
+        db.execute(
+            """INSERT INTO outbound (idempotency_key,to_phone,from_phone,body_sha256,status,created_at,updated_at)
+               VALUES (?,?,?,?,'reserved',?,?)""",
+            (key, phone, sender, digest, at, at),
+        )
+        db.execute("INSERT INTO sms_history VALUES (?,?,?,?,?)", (key, phone, sender, body, at))
 
     def mark_outbound(
         self,
@@ -1319,6 +1383,8 @@ class SMSGateway:
         *,
         to: str | None = None,
         timezone_name: str | None = None,
+        reply_to: InboundMessage | None = None,
+        program: bool = False,
     ) -> SendResult:
         """Send through the compliance path.
 
@@ -1365,7 +1431,7 @@ class SMSGateway:
             return SendResult(status="queued", idempotency_key=key, send_after=now + timedelta(minutes=10), detail="10DLC campaign pending")
         # The opt-out notice goes on the first program-initiated text to a number only (the registered 10DLC campaign requires it
         # there); never in a conversation, never twice. STOP / UNSUBSCRIBE / CANCEL / QUIT is honored on every message either way.
-        if OPT_OUT_TEXT not in body and self.ledger.needs_opt_out_notice(contact.phone, now=now, idempotency_key=key):
+        if reply_to is None and OPT_OUT_TEXT not in body and self.ledger.needs_opt_out_notice(contact.phone, now=now, idempotency_key=key):
             body = f"{body} {OPT_OUT_TEXT}"
         if len(body) > 1600:
             raise SMSConfigurationError("SMS body exceeds 1600 characters")
@@ -1378,6 +1444,8 @@ class SMSGateway:
                 body=body,
                 now=now,
                 config=self.config,
+                reply_to=reply_to,
+                program=program,
             )
         except (QuietHoursError, SMSRateLimitError) as exc:
             if not queue_if_unavailable:
@@ -1413,6 +1481,9 @@ class SMSGateway:
             )
             raise SMSConfigurationError("No SMS provider configured")
 
+        if self.ledger.is_suppressed(contact.phone):
+            self.ledger.mark_outbound(key, status="failed", error="Recipient suppressed", now=now)
+            raise SMSSuppressed("Recipient is on the global DNC ledger")
         try:
             if self.primary is not None:
                 result = self.primary.send_sms(
@@ -1444,7 +1515,7 @@ class SMSGateway:
                     provider=primary_error.provider,
                     detail="Provider outcome unknown; reconcile before any retry",
                 )
-            if self.fallback is None or self.primary is None:
+            if reply_to is not None or program or self.fallback is None or self.primary is None:
                 self.ledger.mark_outbound(
                     key,
                     status="failed",
@@ -1595,10 +1666,16 @@ class SMSGateway:
         rows = self.ledger.pending_handoffs(limit=limit)
         attempted = 0
         for row in rows:
-            if classify_inbound_text(row["text"]) == "stop":
-                self.ledger.mark_handoff(
-                    row["provider"], row["event_id"], error=None
-                )
+            action = classify_inbound_text(row["text"])
+            if action == "stop":
+                if isinstance(negotiator, CeoNegotiatorHandoff):
+                    from engine import sms_transport
+                    await asyncio.to_thread(sms_transport.suppress, row["from_phone"], parse_datetime(row["received_at"]),
+                                            book=self.ledger)
+                self.ledger.mark_handoff(row["provider"], row["event_id"], error=None)
+                continue
+            if action == "start" or self.ledger.is_suppressed(row["from_phone"]):
+                self.ledger.mark_handoff(row["provider"], row["event_id"], error=None)
                 continue
             message = InboundMessage(
                 provider=row["provider"],
@@ -1622,12 +1699,17 @@ class NegotiatorHandoff(Protocol):
 
 
 class CeoNegotiatorHandoff:
-    """Adapter to ``engine.ceo_negotiator.handle_sms_inbound(envelope)``."""
+    """Route Telnyx conversations to the deal desk and retain the manual handoff."""
 
-    def __init__(self, function_name: str = "handle_sms_inbound") -> None:
+    def __init__(self, function_name: str = "handle_sms_inbound", *, gateway=None) -> None:
         self.function_name = function_name
+        self.gateway = gateway
 
     async def handle_inbound(self, message: Mapping[str, Any]) -> None:
+        if self.gateway and message["provider"] == "telnyx" and os.getenv("SMS_TRANSPORT_MODE") == "a2p_live":
+            from engine import sms_negotiator
+            await asyncio.to_thread(sms_negotiator.handle, self.gateway, message)
+            return
         module = importlib.import_module("engine.ceo_negotiator")
         function = getattr(module, self.function_name, None)
         if function is None:
@@ -1673,8 +1755,8 @@ def _telnyx_inbound(event: Mapping[str, Any], *, now: datetime) -> InboundMessag
         return None
     media = tuple(
         str(item.get("url"))
-        for item in payload.get("media", [])
-        if item.get("url")
+        for item in (payload.get("media") or ())
+        if isinstance(item, Mapping) and item.get("url")
     )
     received_raw = payload.get("received_at") or data.get("occurred_at")
     received_at = parse_datetime(received_raw) if received_raw else now
@@ -1724,6 +1806,7 @@ def _twilio_inbound(
 def create_app(
     gateway: SMSGateway,
     negotiator: NegotiatorHandoff | None = None,
+    *, run_workers: bool = False,
 ) -> FastAPI:
     """Build the minimal FastAPI webhook surface.
 
@@ -1732,9 +1815,44 @@ def create_app(
     ``ComplianceLedger.pending_handoffs`` for a retry worker.
     """
 
-    app = FastAPI(title="Autonomous SMS Gateway", docs_url=None, redoc_url=None)
+    handoff = negotiator or CeoNegotiatorHandoff(gateway=gateway)
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        from engine import sms_transport
+        async def repeat(work, interval):
+            while True:
+                start = asyncio.get_running_loop().time()
+                try:
+                    await work()
+                except Exception:
+                    LOGGER.exception("SMS worker failed")
+                await asyncio.sleep(max(1, interval - (asyncio.get_running_loop().time() - start)))
+
+        async def cold():
+            await asyncio.to_thread(sms_transport._live_tick, gateway.clock(), gateway, 25)
+
+        async def retry():
+            await gateway.retry_pending_handoffs(handoff, limit=12)
+
+        async def refill():
+            from scripts.capacity_orchestrator import refill_sms
+            await asyncio.to_thread(refill_sms, gateway.clock())
+
+        tasks = []
+        if run_workers and sms_transport.mode() == "a2p_live":
+            tasks = [asyncio.create_task(repeat(work, seconds))
+                     for work, seconds in ((cold, 180), (retry, 20), (refill, 600))]
+        try:
+            yield
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    app = FastAPI(title="Autonomous SMS Gateway", docs_url=None, redoc_url=None, lifespan=lifespan)
     app.state.gateway = gateway
-    app.state.negotiator = negotiator or CeoNegotiatorHandoff()
+    app.state.negotiator = handoff
 
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:
@@ -1772,11 +1890,17 @@ def create_app(
         if not message.event_id:
             raise HTTPException(status_code=400, detail="Missing Telnyx event id")
         result = gateway.receive_inbound(message)
-        if isinstance(app.state.negotiator, CeoNegotiatorHandoff):
-            sms_transport.ingest(message.from_phone,message.text,message.event_id,message.received_at)
+        if result.action == "stop" and isinstance(handoff, CeoNegotiatorHandoff):
+            # The compliance transaction has already stopped delivery; mirror the decision to the shared desk.
+            await asyncio.to_thread(sms_transport.suppress, message.from_phone, message.received_at, book=gateway.ledger)
+            gateway.ledger.mark_handoff(message.provider, message.event_id, error=None)
+        elif isinstance(handoff, CeoNegotiatorHandoff) and sms_transport.mode() != "a2p_live":
+            sms_transport.ingest(message.from_phone, message.text, message.event_id, message.received_at)
         if result.duplicate:
             return {"status": "duplicate"}
-        if result.action in {"message", "help"} and not result.suppressed:
+        if result.action == "start" or result.suppressed:
+            gateway.ledger.mark_handoff(message.provider, message.event_id, error=None)
+        elif result.action in {"message", "help"}:
             background_tasks.add_task(
                 _run_handoff, gateway, app.state.negotiator, message
             )
@@ -1826,7 +1950,7 @@ def create_app(
 def create_app_from_env() -> FastAPI:
     from core.config import load_dotenv
     load_dotenv()
-    return create_app(SMSGateway.from_env())
+    return create_app(SMSGateway.from_env(), run_workers=True)
 
 
 __all__ = [
