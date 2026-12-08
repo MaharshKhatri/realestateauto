@@ -24,6 +24,7 @@ from datetime import date, datetime, timezone
 from typing import Any
 
 from engine import free_lead_sourcing as fls
+from engine.ceo_research_tools import FIRECRAWL_SCRAPE, firecrawl_markdown
 
 BARRED_STATES: frozenset[str] = frozenset({
     "OR", "CT", "DE", "PA", "IL", "VA", "SC", "OK", "IA", "KY", "NE", "RI", "MO", "NJ",
@@ -164,7 +165,7 @@ def _scrape_markdown_firecrawl(url: str, *, now: datetime, dry: bool) -> str | N
     try:
         resp = fls._http(
             "POST",
-            "https://api.firecrawl.dev/v1/scrape",
+            FIRECRAWL_SCRAPE,
             headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json", "User-Agent": fls.GENERIC_UA},
             json={"url": url, "formats": ["markdown"]},
             timeout=35,
@@ -180,8 +181,7 @@ def _scrape_markdown_firecrawl(url: str, *, now: datetime, dry: bool) -> str | N
         record_provider_failure("firecrawl", code)
         return None
     try:
-        data = (resp.json() or {}).get("data") or {}
-        md = str(data.get("markdown") or "")
+        md = firecrawl_markdown(resp.json())
     except Exception:  # noqa: BLE001
         record_provider_failure("firecrawl", reason="bad_json")
         return None

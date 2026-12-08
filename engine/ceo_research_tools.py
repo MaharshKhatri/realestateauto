@@ -25,6 +25,7 @@ KEYS = {"jina": "JINA_API_KEY", "firecrawl": "FIRECRAWL_API_KEY", "tavily": "TAV
 CACHE_DAYS = 30
 TIMEOUT = 25
 MAX_CHARS = 20_000
+FIRECRAWL_SCRAPE = "https://api.firecrawl.dev/v2/scrape"
 DENIED_HOSTS = ("truepeoplesearch.com", "fastpeoplesearch.com", "cyberbackgroundchecks.com", "whitepages.com", "spokeo.com", "beenverified.com", "zillow.com", "redfin.com",
                 "realtor.com", "taxrecords-nj.com", "linkedin.com", "facebook.com")
 _ACTION_LINK = re.compile(r"(?i)unsubscribe|opt-?out|confirm|verify|accept|sign|login|reset|token=|click\.|/track")
@@ -142,6 +143,19 @@ def url_problem(url: str) -> str | None:
     return None
 
 
+def firecrawl_markdown(document: Any) -> str | None:
+    """Read the Markdown and check the target page's status in a v2 scrape response."""
+    data = document.get("data") if isinstance(document, dict) and document.get("success") is True else None
+    if not isinstance(data, dict):
+        return None
+    metadata = data.get("metadata")
+    code = str(metadata.get("statusCode", "")) if isinstance(metadata, dict) else ""
+    if code.isascii() and code.isdigit() and len(code) == 3 and int(code) >= 400:
+        return None
+    text = data.get("markdown")
+    return text if isinstance(text, str) and text.strip() else None
+
+
 def fetch_markdown(url: str, now: datetime | None = None) -> str | None:
     """One page as Markdown: Jina Reader first, Firecrawl as the fallback."""
     if url_problem(url):
@@ -149,8 +163,8 @@ def fetch_markdown(url: str, now: datetime | None = None) -> str | None:
     text = _request("jina", f"jina:{url}", "GET", f"https://r.jina.ai/{url}", now)
     if text:
         return text
-    data = _request("firecrawl", f"firecrawl:{url}", "POST", "https://api.firecrawl.dev/v1/scrape", now, json={"url": url, "formats": ["markdown"]})
-    md = ((data or {}).get("data") or {}).get("markdown")
+    data = _request("firecrawl", f"firecrawl:{url}", "POST", FIRECRAWL_SCRAPE, now, json={"url": url, "formats": ["markdown"]})
+    md = firecrawl_markdown(data)
     return md[:MAX_CHARS] if md else None
 
 

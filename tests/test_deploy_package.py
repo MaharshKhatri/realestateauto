@@ -626,14 +626,24 @@ def test_sync_defaults_to_the_wholesale_engine_vm_and_env_overrides_them(tmp_pat
     w = make_fake_world(tmp_path / "a")
     res = run_sync_raw(w, "--dry-run")
     assert res.returncode == 0, res.stderr + res.stdout
-    assert "wholesale@136.115.127.37" in res.stdout and "gcp_vm_setup.sh --check" in res.stdout and "gcp_e2_micro" not in res.stdout
+    assert "wholesale-vm" in res.stdout and "gcp_vm_setup.sh --check" in res.stdout and "gcp_e2_micro" not in res.stdout
     assert not any(ln.strip().startswith("[dry-run] rsync") and "--delete" in ln for ln in res.stdout.splitlines())
     w2 = make_fake_world(tmp_path / "b")
     w2["env"].update(IP="203.0.113.9", VM_USER="alice", INSTANCE="other-vm", ZONE="us-east1-b")
     res2 = run_sync_raw(w2, "--dry-run")
-    assert "alice@203.0.113.9" in res2.stdout and "136.115.127.37" not in res2.stdout
+    assert "alice@203.0.113.9" in res2.stdout and "wholesale-vm" not in res2.stdout
     res3 = run_sync_raw(w2, "--dry-run", "--gcloud")
     assert "alice@other-vm (gcloud, zone us-east1-b)" in res3.stdout
+
+
+def test_code_only_defaults_to_the_ssh_alias_and_honors_an_override(tmp_path):
+    w = make_fake_world(tmp_path)
+    result = run_sync_raw(w, "--code-only", "--dry-run")
+    assert result.returncode == 0 and "Copy the tracked code to wholesale-vm " in result.stdout
+    assert "136.115.127.37" not in result.stdout
+    w["env"]["SYNC_SSH_TARGET"] = "other-ssh-alias"
+    result = run_sync_raw(w, "--code-only", "--dry-run")
+    assert result.returncode == 0 and "Copy the tracked code to other-ssh-alias " in result.stdout
 
 
 def test_sync_gcloud_mode_uses_gcloud_for_commands_rsync_for_files_in_the_same_order(tmp_path):
@@ -670,7 +680,7 @@ def test_readiness_without_gcloud_or_key_is_no_go_only_because_of_the_key(tmp_pa
     assert "brew install --cask google-cloud-sdk" in out and "gcloud auth login" in out and "gcloud config set project" in out
     assert "gcloud compute ssh wholesale-engine --zone us-central1-a" in out
     assert "BLOCKER  no ssh key for the VM" in out and "NO-GO: 1 blocker(s)" in out
-    assert "136.115.127.37:22 accepts a TCP connection" in out
+    assert "wholesale-vm:22 accepts a TCP connection" in out
     # names only, never values; nothing changed; nothing risky ran
     assert SENTINEL not in out + res.stderr and "SMTP_USER" in out and "ANTHROPIC_API_KEY" in out
     fake = w["log"].read_text()
@@ -699,7 +709,7 @@ def test_readiness_with_key_and_open_port_is_go_with_warnings_only(tmp_path):
 def test_readiness_blockers_port_closed_missing_env_password_state_and_moved_marker(tmp_path):
     w = make_fake_world(tmp_path / "a", restricted_path=True, ssh_key=True, nc_ok=False)
     res = run_sync_raw(w, "--readiness")
-    assert res.returncode == 1 and "BLOCKER  cannot reach 136.115.127.37:22" in res.stdout and "ssh login not tried" not in res.stdout
+    assert res.returncode == 1 and "BLOCKER  cannot reach wholesale-vm:22" in res.stdout and "ssh login not tried" not in res.stdout
     assert not any(ln.startswith("ssh") for ln in w["log"].read_text().splitlines()), "a closed port: no ssh attempt"
     w2 = make_fake_world(tmp_path / "b", restricted_path=True, ssh_key=True, smtp_password=False, cloud_active=True)
     (w2["root"] / "data" / "overnight_drops" / "national_send_state.json").unlink()

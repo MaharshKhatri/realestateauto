@@ -35,6 +35,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -132,6 +133,14 @@ def set_llm_mode(mode: str) -> dict[str, Any]:
     return _write_control(llm_mode=mode, set=_na().utc_iso())
 
 
+def _imap_search_token(value: str) -> str:
+    """Use a printable ASCII substring of the original header for server search."""
+    anchor = max((part.strip() for part in re.findall(r"[ -~]+", value)), key=len, default="")
+    if not anchor or (not value.isascii() and len(anchor) < 3):
+        return ""
+    return '"' + anchor.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
 # -- inbound messages ----------------------------------------------------------------------------------------------------------------
 @dataclass
 class Attachment:
@@ -164,6 +173,11 @@ class Inbound:
     own: bool = False
     cc: list[str] = field(default_factory=list)
     recipients: list[str] = field(default_factory=list)
+
+    @cached_property
+    def property_attachments(self) -> list[Attachment]:
+        from engine.media_analyzer import property_attachments
+        return property_attachments(self.attachments)
 
     @property
     def human(self) -> bool:
@@ -281,13 +295,34 @@ _COURTESY = re.compile(r"(?i)^\W*(?:thanks|thank you|thx|understood|understandab
 _NEG_AVAILABLE = re.compile(r"(?i)\b(?:no longer available|not available|unavailable|isn['’]?t available|is not available|not active|no longer active)\b")
 
 
+_ACK_PHRASE = (r"(?:thanks(?: again| for (?:letting me know|the update))?|thank you(?: very much| for (?:letting me know|the update))?|"
+               r"(?:(?:that's|that is) )?good to know|sounds good|no problem|(?:i |we )?appreciate it|"
+               r"understood|noted|got it|ok(?:ay)?|you're welcome)")
+_POLITE_ACK = re.compile(rf"{_ACK_PHRASE}(?:[\s,.!…]+{_ACK_PHRASE})*[\s,.!…]*", re.I)
+_BROKER_FOOTER_LEAD = re.compile(r"^\W*(?:(?:Texas(?: Real Estate Commission)?|TREC)\s+)?", re.I)
+_OUR_PASS = re.compile(
+    r"\b(?:i|we)(?:['’](?:ll|m|re)| (?:will|am|are|must|need to|have to)|(?:['’]ve| have)? decided to) "
+    r"(?:going to |have to )?(?:step (?:back|aside)\b|close (?:my|our) file\b|"
+    r"pass(?=$|[.!?,]| on (?:this|the)\b| at (?:that|this)\b))"
+    r"|\b(?:i(?:['’]m| am)|we(?:['’]re| are)) (?:stepping (?:back|aside)|passing on (?:this|the) (?:deal|property))\b",
+    re.I,
+)
+
+
+def short_courtesy(text: str) -> bool:
+    text = re.sub(r"^\s*(?:hi|hello|hey) [^,\n]{1,40},\s*", "", text, flags=re.I)
+    text = " ".join(text.replace("’", "'").split())
+    return len(text) <= 100 and bool(_POLITE_ACK.fullmatch(text))
+
+
 def core_text(text: str) -> str:
     """Only the sender's new words: quoted history, signature block and "Sent from my iPhone" cut off."""
+    from engine.media_analyzer import BROKER_NOTICE
     na = _na()
     t = na.strip_quoted(text or "", limit=4000)
     lines = t.splitlines()
     for i, ln in enumerate(lines):
-        if i > 0 and any(x.strip() for x in lines[:i]) and _SIGNOFF.match(ln):
+        if i > 0 and any(x.strip() for x in lines[:i]) and (_SIGNOFF.match(ln) or BROKER_NOTICE.match(_BROKER_FOOTER_LEAD.sub("", ln))):
             lines = lines[:i]
             break
     return _na().hra.strip_signature("\n".join(lines).strip())        # a broker's credentials ("Short Sales and Foreclosure Resource") are not the message
@@ -346,7 +381,7 @@ def classify(inb: Inbound, *, track: str = "deal", state: str | None = None, sta
         hit("PRICE_REQUEST", "they invite our offer (\"what is your best offer?\"): the operator decides the number, nothing is drafted as a price reply")
     elif _MONEY.search(flat) or _PRICE_WORDS.search(core):
         hit("PRICE_FLOOR", "a price, number or price-negotiation word")
-    real_attachments = [a for a in inb.attachments if not (a.inline and re.search(r"logo|signature|pixel",a.filename,re.I))]
+    real_attachments = inb.property_attachments
     if real_attachments:
         hit("ATTACHMENT_RECEIVED", "attachment: " + ", ".join(a.filename for a in real_attachments[:3]))
     if "?" in core:
@@ -366,7 +401,7 @@ def classify(inb: Inbound, *, track: str = "deal", state: str | None = None, sta
     if not iron:
         return Verdict("AUTO_QUAL", True, ["simple positive availability reply, nothing else in it"], core)
     soft = {"not a plain positive availability / make-an-offer message"}
-    if all(why in soft or s in ("STATE_HOLD", "SPAM_FOLDER") for s, why in iron) and "?" not in core and len(core) <= 160 and _COURTESY.search(core):
+    if all(why in soft or s in ("STATE_HOLD", "SPAM_FOLDER") for s, why in iron) and "?" not in core and len(core) <= 160 and (_COURTESY.search(core) or short_courtesy(core)):
         return Verdict("COURTESY_CLOSE", False, ["a courtesy close (thanks / understood): nothing to answer"], core)
     order = {"OPT_OUT": 0, "BUYER_REPLY": 1, "UNDER_CONTRACT": 2, "NO_ASSIGNMENTS": 3, "POF_REQUEST": 4, "TITLE_LIEN": 5, "PRICE_REQUEST": 6, "PRICE_FLOOR": 7, "ATTACHMENT_RECEIVED": 8,
              "STATE_HOLD": 9, "SPAM_FOLDER": 10, "AMBIGUOUS": 11}
@@ -863,8 +898,12 @@ class GmailIO:
         acct = self.account(mailbox)
         own = self.own_addresses()
         ids = {inb.message_id, inb.in_reply_to, *inb.references} - {""}
+        id_queries = {_imap_search_token(needle.strip("<>")) for needle in ids} - {""}
+        subject = re.sub(r"^(?:(?:re|fw|fwd):\s*)+", "", inb.subject.strip(), flags=re.I)
+        subject_query = _imap_search_token(subject)
+        sender_query = _imap_search_token(inb.sender)
         out: dict[str, Inbound] = {inb.message_id: inb}
-        since_str = (datetime.now(timezone.utc) - timedelta(days=45)).strftime("%d-%b-%Y")
+        since_str = imaplib.Time2Internaldate(datetime.now(timezone.utc) - timedelta(days=45))[1:12]
         conn = None
         try:
             conn, _user = na.imap_connect(acct)
@@ -874,25 +913,25 @@ class GmailIO:
                     if typ != "OK":
                         continue
                     found: set[bytes] = set()
-                    for needle in ids:
-                        bare = needle.strip("<>")
+                    for needle in id_queries:
                         for hdr in ("Message-ID", "References", "In-Reply-To"):
-                            typ, data = conn.uid("search", None, "SINCE", since_str, "HEADER", hdr, bare)
+                            typ, data = conn.uid("search", None, "SINCE", since_str, "HEADER", hdr, needle)
                             if typ == "OK" and data and data[0]:
-                                found |= set(data[0].split())
-                    direct = found.copy()
-                    subject = re.sub(r"^(?:(?:re|fw|fwd):\s*)+", "", inb.subject.strip(), flags=re.I)
+                                found.update(data[0].split())
+                    # A wholly non-ASCII subject can still be found by the counterparty header.
                     if subject and inb.sender:
-                        escaped = subject.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "").replace("\n", "")
-                        typ, data = conn.uid("search", None, "SINCE", since_str, "HEADER", "Subject", '"' + escaped + '"')
-                        if typ == "OK" and data and data[0]:
-                            found.update(data[0].split())
+                        header, token = ("Subject", subject_query) if subject_query else ("To" if label == "sent" else "From", sender_query)
+                        if token:
+                            typ, data = conn.uid("search", None, "SINCE", since_str, "HEADER", header, token)
+                            if typ == "OK" and data and data[0]:
+                                found.update(data[0].split())
                     for uid in sorted(found, key=int):
                         typ, data = conn.uid("fetch", uid, "(BODY.PEEK[])")
                         if typ == "OK" and data and isinstance(data[0], tuple):
                             m = parse_inbound(data[0][1], mailbox, label, int(uid), own_addresses=own, keep_data=keep_data)
                             same = re.sub(r"^(?:(?:re|fw|fwd):\s*)+", "", m.subject.strip(), flags=re.I).casefold() == subject.casefold()
-                            if uid in direct or same and (m.sender == inb.sender or m.own and inb.sender in m.recipients):
+                            related = ids.intersection((m.message_id, m.in_reply_to, *m.references))
+                            if related or same and (m.sender == inb.sender or m.own and inb.sender in m.recipients):
                                 out.setdefault(m.message_id or f"{label}:{uid!r}", m)
                 except Exception as exc:  # noqa: BLE001 - single slow/unreadable folder returns partial thread
                     na.log(f"auto-negotiator: thread_messages {mailbox}/{label} skipped ({type(exc).__name__})")
@@ -1179,6 +1218,37 @@ def conv_key(inb: Inbound, street: str) -> str:
     return f"{inb.mailbox}|{str(inb.sender).lower()}|{_na().normalize_street(street)}"
 
 
+def close_courtesy_thread(inb: Inbound, core: str, rec: dict[str, Any], io: Any, st: dict[str, Any]) -> bool:
+    """Suppress a polite acknowledgment of the latest outbound pass in this conversation."""
+    if not short_courtesy(core):
+        return False
+    key = conv_key(inb, street_of(rec, inb))
+    closed = st.get("closed_courtesy") or {}
+    if closed.get(key) != inb.message_id:
+        read_thread = getattr(io, "thread_messages", None)
+        if read_thread is None:
+            return False
+        try:
+            history = read_thread(inb.mailbox, inb)
+        except (OSError, imaplib.IMAP4.error):
+            return False
+        outbound = max((m for m in history
+                        if (m.own or m.folder == "sent") and m.date < inb.date and inb.sender in m.recipients),
+                       key=lambda m: m.date, default=None)
+        if outbound is None or not _OUR_PASS.search(core_text(outbound.text)):
+            return False
+        st.setdefault("closed_courtesy", {})[key] = inb.message_id
+    pending_key = thread_key(rec, inb)
+    for lane in ("pending", "ai_pending", "ai_followups"):
+        pending = st.get(lane, {})
+        item = pending.get(pending_key)
+        if item and item.get("mailbox") == inb.mailbox and item.get("from") == inb.sender:
+            when = _na().parse_iso(item.get("date"))
+            if when and when <= inb.date:
+                pending.pop(pending_key, None)
+    return True
+
+
 def invalidate_stale_drafts(io: Any, now: datetime) -> int:
     """A pending system draft whose conversation the operator (or another session) already answered by hand in Gmail is stale: supersede it so it can never be approved
     on top of the manual reply. Sent mail is read per mailbox once."""
@@ -1420,6 +1490,10 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
                     continue
                 if inb.date < baseline:
                     out["old"] += 1                              # before the engine's baseline: already the operator's business
+                    continue
+                if unattended and close_courtesy_thread(inb, core, rec, io, st):
+                    retire_legacy(inb.message_id, "courtesy acknowledgment of our closed thread")
+                    out["ai_courtesy"] = out.get("ai_courtesy", 0) + 1
                     continue
                 if acct_id not in sent_cache:
                     sent_cache[acct_id] = io.sent_messages(acct_id)

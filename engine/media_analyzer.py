@@ -19,7 +19,7 @@ import zipfile
 from datetime import timedelta
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import parse_qs, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlsplit, urlunsplit
 
 from core.mail import ssl_context
 from engine import anthropic_client as ac
@@ -42,6 +42,54 @@ PROVIDERS = ("drive.google.com", "docs.google.com", "dropbox.com", "dropboxuserc
 CONTENT_EXT = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/heic": ".heic",
                "application/pdf": ".pdf", "video/quicktime": ".mov", "video/mp4": ".mp4",
                "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx"}
+
+
+BROKER_NOTICE = re.compile(
+    r"\b(?:IABS(?:[ -]?1)?|information (?:about|on) brokerage services|"
+    r"consumer protection notice|brokerage services disclosure)\b", re.I
+)
+_SIGNATURE_IMAGE = re.compile(r"(?i)(?:logo|signature|pixel|social[-_ ]?icon)")
+
+
+def _broker_pdf(attachment):
+    if not attachment.data or attachment.size > MAX_BYTES:
+        return False
+    try:
+        from pypdf import PdfReader
+        pdf = PdfReader(io.BytesIO(attachment.data))
+        text = pdf.pages[0].extract_text() if pdf.pages else ""
+    except Exception:   # Optional parser, encrypted and damaged PDFs still use the filename check.
+        return False
+    return bool(BROKER_NOTICE.search(" ".join((text or "").split())[:350]))
+
+
+def property_attachments(parts):
+    result = []
+    for part in parts:
+        ext = Path(part.filename).suffix.lower()
+        if ext not in TYPES:
+            ext = CONTENT_EXT.get(part.ctype.lower().split(";")[0])
+        name = re.sub(r"[_-]+", " ", Path(part.filename).stem)
+        if not ext or not part.size or BROKER_NOTICE.search(name):
+            continue
+        if ext in IMAGES and (_SIGNATURE_IMAGE.search(name) or part.inline and part.size < 25_000):
+            continue
+        if ext == ".pdf" and _broker_pdf(part):
+            continue
+        result.append(part)
+    return result
+
+
+def property_links(text):
+    urls = []
+    for line in unescape(text).splitlines():
+        if BROKER_NOTICE.search(line):
+            continue
+        for raw in URL.findall(line):
+            url = raw.rstrip(".,);]")
+            if _provider(url) and not BROKER_NOTICE.search(re.sub(r"[_/-]+", " ", unquote(url))):
+                urls.append(url)
+    return urls
 
 
 def bucket(deal_id):
@@ -327,13 +375,11 @@ def analyze(path, now):
 
 def inspect(deal_id, inbound, now):
     paths = []
-    for attachment in inbound.attachments[:16]:
-        if attachment.inline and (attachment.size < 25_000 or re.search(r"logo|signature|pixel", attachment.filename, re.I)):
-            continue
+    for attachment in inbound.property_attachments[:16]:
         if path := store(deal_id, attachment.filename, attachment.data, content_type=attachment.ctype):
             paths.append(path)
     from engine.auto_negotiator import core_text
-    paths += download_links(deal_id, [u.rstrip(".,);]") for u in URL.findall(unescape(core_text(inbound.text)))][:8])
+    paths += download_links(deal_id, property_links(core_text(inbound.text))[:8])
     def extract(path):
         try:
             return analyze(path, now)

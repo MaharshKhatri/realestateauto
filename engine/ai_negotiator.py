@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from engine import anthropic_client as ac, deal_ledger
+from engine import anthropic_client as ac, deal_ledger, media_analyzer
 from engine import auto_negotiator as an
 from engine import negotiator_spec as spec
 from engine import push_notify
@@ -1045,6 +1045,8 @@ def validate(decision: Any, facts: dict[str, Any], new_message: str, *, c: Ctx, 
     body = decision["reply"]["body"] = clean(decision["reply"]["body"])
     sends = action in REPLY_ACTIONS
     if sends:
+        if _MEDIA_RECEIPT.search(body) and not _has_property_materials(c.inb, new_message):
+            _record(v, (False, "MEDIA_RECEIPT", "the latest reply contains no property materials"))
         _record(v, grounding(body, [new_message, *(m.get("text", "") for m in c.history), *c.evidence, facts]))
         if c.track != "buyer_partner":
             _record(v, v4_number_firewall(body, house_number_=facts["property"]["house_number"]))
@@ -1430,6 +1432,16 @@ def _working_counter(c, seller_price):
     return counter if counter >= 5000 else None
 
 
+_MEDIA_RECEIPT = re.compile(
+    r"\b(?:(?:thanks?|thank you) for(?: (?:sending|sharing|attaching|providing))?|(?:I|we) (?:received|reviewed|looked at|got)) "
+    r"(?:over )?(?:(?:the|your|these|those) )?(?:property materials|materials|attachments?|photos?|pictures?|"
+    r"CMA|disclosures?|documents?|video|property links?)\b", re.I)
+
+
+def _has_property_materials(inb, core):
+    return bool(inb.property_attachments or media_analyzer.property_links(core))
+
+
 def _fallback(c, verdict, rng, *, always=True):
     from engine import anthropic_dispo_brain as brain
 
@@ -1452,8 +1464,8 @@ def _fallback(c, verdict, rng, *, always=True):
     known = c.deal.get("facts") or {}
     price = deal_ledger.seller_number(c.core)
     access = ACCESS.search(c.core) or WALK_TIME.search(c.core)
-    media = any(row.get("message_id") == c.inb.message_id for row in c.deal.get("media", {}).values())
-    if not always and not (price or access or media or c.inb.attachments):
+    media = _has_property_materials(c.inb, c.core)
+    if not always and not (price or access or media):
         return None
     numbers, action = [], "SEND_PRICE_FREE_REPLY"
     if access:
@@ -1476,17 +1488,21 @@ def _fallback(c, verdict, rng, *, always=True):
             reply = "Thanks for giving me the number. Is there any flexibility on price for an as-is cash sale?"
     elif re.search(r"\b(?:we|i|the seller|seller) (?:accepts?|agrees?|(?:can|will) do that)\b", c.core, re.I):
         reply = "Thanks for confirming. The cash terms remain non-binding until we have a signed agreement. Is there anything else I should know before reviewing the property?"
-    elif media or c.inb.attachments:
-        condition = str(known.get("media_condition") or "").strip().rstrip(".")
+    elif media:
+        latest = {}
+        for row in c.deal.get("media", {}).values():
+            if row.get("message_id") == c.inb.message_id and not media_analyzer.BROKER_NOTICE.search(row.get("text", "")[:350]):
+                latest.update(row.get("facts") or {})
+        condition = str(latest.get("media_condition") or "").strip().rstrip(".")
         opening = "Thanks for sending the property materials."
         observation = f" The materials show {condition[:140].lower()}." if condition else ""
         if observation and (_EMAIL.search(observation) or _LINK.search(observation) or any(char.isdigit() for char in observation)
                             or not grounding(observation, [c.core, *c.evidence])[0] or not v10_claims(observation)[0]
                             or sentences_above_signoff(observation) > 1):
             observation = ""
-        if not observation and known.get("media_arv"):
+        if not observation and latest.get("media_arv"):
             observation = " I found an after-repair value estimate in the materials."
-        if not observation and known.get("media_rehab"):
+        if not observation and latest.get("media_rehab"):
             observation = " I found a repair estimate in the materials."
         reply = opening + observation + (" Can you confirm which repairs are still needed?" if not known.get("systems_condition") else " Is the seller open to an as-is cash offer?")
     elif verdict.scenario == "OPT_OUT":
@@ -1519,7 +1535,7 @@ def handle(inb: an.Inbound, rec: dict[str, Any], verdict: an.Verdict, *, io: Any
             return "ai_stopped"
         if na.is_opt_out(core) or an.stopped(st_main, inb.sender):
             return "ai_stopped"
-        if verdict.scenario == "COURTESY_CLOSE" and len(core) <= 25:
+        if verdict.scenario == "COURTESY_CLOSE" and (len(core) <= 25 or an.short_courtesy(core)) and not _has_property_materials(inb, core):
             return "ai_courtesy"
         if live and deal_ledger.binding_request(core):
             tag = "APPROVE-CONTRACT"
@@ -1556,7 +1572,7 @@ def handle(inb: an.Inbound, rec: dict[str, Any], verdict: an.Verdict, *, io: Any
         if live:
             if outcome := _fallback(c, verdict, rng, always=False):
                 return outcome
-        if not live and inb.attachments:
+        if not live and inb.property_attachments:
             first = an.first_name(inb.sender_name or "")
             body = an.TEMPLATES["ATTACHMENT_RECEIVED"](first, c.street, c.state)
             return _deliver(c, body, body, [], "SEND_PRICE_FREE_REPLY", "ATTACHMENT_SENT", rng, verdict, decision=None, v=None)
@@ -1616,6 +1632,7 @@ def _deliver(c: Ctx, text: str, raw_body: str, numbers: list[int], action: str, 
     _schedule(c.st, c.key, c, text, raw_body, numbers, action, intent, rng, allow_phone=allow_phone)
     pending = c.st["ai_pending"][c.key]
     pending.update(attachments=list(attachments), terms=list(terms), unlocked=list(unlocked),
+                   property_materials=_has_property_materials(c.inb, c.core),
                    grounding=[term for term in GROUNDING_TERMS if any(_has_term(term, value) for value in c.evidence)])
     if c.track == "buyer_partner":
         pending["out_subject"] = "Re: Investment properties"
@@ -1777,6 +1794,21 @@ def send_due(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[str, A
         # a draft is re-checked at send time exactly as at draft time (a wall added later still applies)
         raw = item.get("raw_body") or item["body"]
         problems = []
+        if an.close_courtesy_thread(inb, inb.text, rec, io, st):
+            continue
+        if _MEDIA_RECEIPT.search(raw):
+            if "property_materials" not in item:
+                try:
+                    original = io.fetch(inb.mailbox, inb.folder, 2, only_uid=inb.uid, keep_data=True)
+                    item["property_materials"] = any(m.message_id == inb.message_id and _has_property_materials(m, an.core_text(m.text))
+                                                     for m in original)
+                except (OSError, imaplib.IMAP4.error):
+                    pass
+            if not item.get("property_materials"):
+                if an.short_courtesy(inb.text):
+                    st["ai_pending"].pop(key, None)
+                    continue
+                problems.append("the latest reply contains no property materials")
         sources = [inb.text, *item.get("grounding", ())]
         if "grounding" not in item:
             sources.extend(m.get("text", "") for m in thread_history(io, inb))

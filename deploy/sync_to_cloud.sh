@@ -9,7 +9,8 @@
 #
 #   --code-only  copy ONLY git-tracked code to the VM (never data/, state/, logs/, .env or an ownership marker). This is the way to ship a fix
 #                to a VM that is already sending.
-#   (no target)  defaults to wholesale@136.115.127.37, the VM's public address. Override with env: INSTANCE, ZONE, IP, VM_USER.
+#   (no target)  defaults to the wholesale-vm SSH alias. Set SYNC_SSH_TARGET or pass user@host to override.
+#                IP and VM_USER also override the SSH destination. INSTANCE and ZONE apply to --gcloud.
 #   --gcloud     reach the VM with `gcloud compute ssh wholesale@wholesale-engine --zone us-central1-a` (needs the gcloud CLI) instead of plain ssh.
 #                Files still go by rsync over ssh to the external IP. Plain ssh needs no gcloud once your public key is in the VM's metadata for user `wholesale`.
 #   --dry-run    print every step and run nothing that changes anything (read-only probes still run: ssh reachability, local file lookups)
@@ -40,6 +41,14 @@ AGENTS_DIR="${SYNC_AGENTS_DIR:-$HOME/Library/LaunchAgents}"
 REMOTE_DIR="${SYNC_REMOTE_DIR:-realestateauto}"
 INSTANCE="${INSTANCE:-wholesale-engine}"
 ZONE="${ZONE:-us-central1-a}"
+SSH_TARGET="${SYNC_SSH_TARGET:-}"
+if [ -z "$SSH_TARGET" ]; then
+  if [ -n "${IP:-}" ]; then
+    SSH_TARGET="${VM_USER:-wholesale}@$IP"
+  else
+    SSH_TARGET="${VM_USER:+$VM_USER@}wholesale-vm"
+  fi
+fi
 IP="${IP:-136.115.127.37}"
 VM_USER="${VM_USER:-wholesale}"
 SETUP_SCRIPT="deploy/gcp_vm_setup.sh"
@@ -94,7 +103,7 @@ if [ "$GCLOUD" -eq 1 ]; then
   RSYNC_HOST="$VM_USER@$IP"                                      # files go by rsync over ssh to the external IP; commands go through gcloud
   TARGET="$VM_USER@$INSTANCE (gcloud, zone $ZONE)"
 else
-  [ -n "$TARGET" ] || TARGET="$VM_USER@$IP"
+  [ -n "$TARGET" ] || TARGET="$SSH_TARGET"
   RSYNC_HOST="$TARGET"
 fi
 VM_HOST="${RSYNC_HOST#*@}"
