@@ -256,11 +256,10 @@ def test_the_shared_fixture_keeps_the_old_every_day_window_for_the_scheduling_te
 
 
 def test_cold_mail_goes_monday_to_friday_830_to_530_saturday_830_to_1130_and_never_on_sunday(na):
-    na.COLD_HOURS = na.REAL_COLD_HOURS                                                    # the real rule (operator 2026-11-29)
+    na.COLD_HOURS = na.REAL_COLD_HOURS                                                    # v5.0: Mon-Sat 8:00 AM-9:00 PM ET, never Sunday
     at = lambda d, h, m=0: datetime(2026, 11, d, h, m, tzinfo=ET)                         # noqa: E731  (23 = Mon ... 27 = Fri, 28 = Sat, 29 = Sun, 30 = Mon)
-    for d in (23, 24, 25, 26, 27, 30):
-        assert not na.window_open(at(d, 8, 29)) and na.window_open(at(d, 8, 30)) and na.window_open(at(d, 17, 29)) and not na.window_open(at(d, 17, 30)), d
-    assert not na.window_open(at(28, 8, 29)) and na.window_open(at(28, 8, 30)) and na.window_open(at(28, 11, 29)) and not na.window_open(at(28, 11, 30)) and not na.window_open(at(28, 14))
+    for d in (23, 24, 25, 26, 27, 28, 30):
+        assert not na.window_open(at(d, 7, 59)) and na.window_open(at(d, 8, 0)) and na.window_open(at(d, 20, 59)) and not na.window_open(at(d, 21, 0)), d
     assert not any(na.window_open(at(29, h)) for h in range(0, 24))                       # Sunday: no cold e-mail at any hour
     assert na.window_open(datetime(2026, 11, 30, 14, 0, tzinfo=timezone.utc)) is True     # 9:00 AM ET Monday given as UTC
 
@@ -268,23 +267,23 @@ def test_cold_mail_goes_monday_to_friday_830_to_530_saturday_830_to_1130_and_nev
 def test_the_next_cold_window_skips_sunday_and_the_afternoon_after_saturday_morning(na):
     na.COLD_HOURS = na.REAL_COLD_HOURS
     at = lambda d, h, m=0: datetime(2026, 11, d, h, m, tzinfo=ET)                         # noqa: E731
-    assert na.next_window_start(at(27, 18)) == at(28, 8, 30)                              # Friday evening -> Saturday morning
-    assert na.next_window_start(at(28, 12)) == at(30, 8, 30)                              # Saturday after 11:30 -> Monday (Sunday is skipped)
-    assert na.next_window_start(at(29, 10)) == at(30, 8, 30)                              # Sunday -> Monday
-    assert na.next_window_start(at(30, 7)) == at(30, 8, 30) and na.next_window_start(at(30, 9)) == at(30, 8, 30) and na.next_window_start(at(30, 17, 31)) == datetime(2026, 12, 1, 8, 30, tzinfo=ET)
+    assert na.next_window_start(at(27, 21, 5)) == at(28, 8, 0)                            # Friday after 9 PM -> Saturday morning
+    assert na.next_window_start(at(28, 21, 5)) == at(30, 8, 0)                            # Saturday after 9 PM -> Monday (Sunday is skipped)
+    assert na.next_window_start(at(29, 10)) == at(30, 8, 0)                               # Sunday -> Monday
+    assert na.next_window_start(at(30, 7)) == at(30, 8, 0) and na.next_window_start(at(30, 9)) == at(30, 8, 0) and na.next_window_start(at(30, 21, 1)) == datetime(2026, 12, 1, 8, 0, tzinfo=ET)
 
 
 def test_replies_may_go_8_to_8_every_day_including_sunday_even_though_cold_mail_may_not(na):
     na.COLD_HOURS = na.REAL_COLD_HOURS
     at = lambda d, h, m=0: datetime(2026, 11, d, h, m, tzinfo=ET)                         # noqa: E731
-    for d in range(23, 31):                                                              # Monday 23 through Monday 30, Saturday and Sunday included
-        assert not na.reply_window_open(at(d, 7, 59)) and na.reply_window_open(at(d, 8, 0)) and na.reply_window_open(at(d, 19, 59)) and not na.reply_window_open(at(d, 20, 0)), d
+    for d in range(23, 31):                                                              # 24/7 replies across every day including Sunday
+        assert na.reply_window_open(at(d, 3, 0)) and na.reply_window_open(at(d, 22, 30)), d
     assert na.reply_window_open(at(29, 12)) and not na.window_open(at(29, 12))            # Sunday noon: a reply yes, a cold e-mail no
 
 
 def test_a_cold_tick_waits_on_sunday_and_after_saturday_noon_with_the_new_reason(na):
     na.COLD_HOURS = na.REAL_COLD_HOURS
-    for when in (datetime(2026, 11, 29, 10, 0, tzinfo=ET), datetime(2026, 11, 28, 12, 0, tzinfo=ET), datetime(2026, 11, 27, 17, 45, tzinfo=ET)):
+    for when in (datetime(2026, 11, 29, 10, 0, tzinfo=ET), datetime(2026, 11, 28, 21, 30, tzinfo=ET), datetime(2026, 11, 27, 21, 45, tzinfo=ET)):
         res = na.tick_send(when, queue=[item(na)], st=na.load_state())
         assert res["action"] == "wait" and "cold-send hours" in res["why"] and "never Sunday" in res["why"], when
 
@@ -296,7 +295,7 @@ def test_texas_waits_for_9_30_am_eastern(na):
     assert kind == "hold" and "9:30 AM" in why
     assert na.refusal(tx, ctx_for(na), datetime(2026, 11, 21, 9, 30, tzinfo=ET)) is None
     assert na.refusal(item(na, state="OH"), ctx_for(na), early) is None
-    assert na.earliest_et(item(na, state="NC"), early).strftime("%H:%M") == "08:30"
+    assert na.earliest_et(item(na, state="NC"), early).strftime("%H:%M") == "08:00"
 
 
 # -- the send tick ---------------------------------------------------------------------------------------------------------------------
@@ -710,14 +709,14 @@ def test_the_poller_runs_around_the_clock_every_five_minutes_by_day_and_fifteen_
     st = na.load_state()
     et = lambda h, m=0, day=21: datetime(2026, 11, day, h, m, tzinfo=ET)       # the 21st is a Saturday, the 22nd a Sunday
     assert na.poll_due(st, et(3, 0)) and na.poll_due(st, et(22, 0))            # nothing polled yet: due at any hour
-    assert na.POLL_EVERY == timedelta(minutes=5) and na.POLL_EVERY_OFF == timedelta(minutes=15)
+    assert na.POLL_EVERY == timedelta(minutes=2) and na.POLL_EVERY_OFF == timedelta(minutes=3)
     st["poll"]["last_poll"] = na.utc_iso(et(10, 0))
-    assert not na.poll_due(st, et(10, 4)) and na.poll_due(st, et(10, 5))
+    assert not na.poll_due(st, et(10, 1)) and na.poll_due(st, et(10, 2))
     st["poll"]["last_poll"] = na.utc_iso(et(23, 0))
-    assert not na.poll_due(st, et(23, 14)) and na.poll_due(st, et(23, 15))
+    assert not na.poll_due(st, et(23, 2)) and na.poll_due(st, et(23, 3))
     st["poll"]["last_poll"] = na.utc_iso(et(10, 0, day=22))
-    assert not na.poll_due(st, et(10, 10, day=22)) and na.poll_due(st, et(10, 15, day=22))      # Sunday is an off day
-    assert na.regime(et(8, 29)) == "off" and na.regime(et(8, 30)) == "business" and na.regime(et(18, 0)) == "off" and na.regime(et(12, 0, day=22)) == "off"
+    assert not na.poll_due(st, et(10, 2, day=22)) and na.poll_due(st, et(10, 3, day=22))       # Sunday is an off day
+    assert na.regime(et(7, 59)) == "off" and na.regime(et(8, 0)) == "business" and na.regime(et(21, 0)) == "off" and na.regime(et(12, 0, day=22)) == "off"
     for hours in na.REAL_COLD_HOURS.values():                                   # cold mail can only ever happen inside business hours, and never on Sunday
         assert hours is None or (hours[0] >= na.BUSINESS_HOURS[0] and hours[1] <= na.BUSINESS_HOURS[1])
     assert na.REAL_COLD_HOURS[6] is None
@@ -935,12 +934,12 @@ def test_partners_rest_on_sunday_and_deals_take_the_whole_day(na):
 def test_the_late_afternoon_overflow_lets_one_track_use_what_the_other_cannot(na):
     morning = datetime(2026, 11, 21, 10, 0, tzinfo=ET)
     late = datetime(2026, 11, 21, 17, 0, tzinfo=ET)
-    args = dict(deal_live=10, partner_live=10, deal_used=2, partner_used=12)
+    args = dict(deal_live=10, partner_live=10, deal_used=2, partner_used=12, total_cap=20)
     assert na.allocate(deal_ready=False, partner_ready=True, now=morning, **args) is None          # partners are at their 12, deals not ready yet
     assert na.allocate(deal_ready=False, partner_ready=True, now=late, **args) == "partner"        # ... but not at 5 PM
     assert na.allocate(deal_ready=True, partner_ready=True, now=morning, **args) == "deal"
-    assert na.allocate(deal_ready=True, partner_ready=False, deal_live=10, partner_live=10, deal_used=13, partner_used=3, now=morning) is None
-    assert na.allocate(deal_ready=True, partner_ready=False, deal_live=10, partner_live=10, deal_used=13, partner_used=3, now=late) == "deal"
+    assert na.allocate(deal_ready=True, partner_ready=False, deal_live=10, partner_live=10, deal_used=13, partner_used=3, total_cap=20, now=morning) is None
+    assert na.allocate(deal_ready=True, partner_ready=False, deal_live=10, partner_live=10, deal_used=13, partner_used=3, total_cap=20, now=late) == "deal"
     # 4 mailboxes: 40 slots, 12 reserved for partners (the mailboxes could take 20)
     big = dict(deal_live=50, partner_live=50, total_cap=40, partner_ceiling=20, now=morning)
     assert na.allocate(deal_ready=True, partner_ready=True, deal_used=28, partner_used=11, **big) == "partner"
@@ -1201,14 +1200,14 @@ def test_a_partner_company_name_is_not_a_stock_phrase_for_the_linter(na):
 
 
 @pytest.mark.parametrize("city,state,tz,hour,minute", [
-    ("Gary", "IN", "America/Indiana/Indianapolis", 9, 30), ("Hammond", "IN", "America/Indiana/Indianapolis", 9, 30),
-    ("East Chicago", "IN", None, 9, 30), ("Crown Point", "IN", "America/Indiana/Indianapolis", 9, 30),
-    ("Merrillville", "IN", "America/Indiana/Indianapolis", 9, 30), ("Evansville", "IN", "America/Indiana/Indianapolis", 9, 30),
-    ("Indianapolis", "IN", "America/Indiana/Indianapolis", 8, 30), ("Fort Wayne", "IN", None, 8, 30),
-    ("Columbus", "OH", "America/New_York", 8, 30), ("Waco", "TX", "America/Chicago", 9, 30),
-    ("Denver", "CO", "America/Denver", 10, 30), ("Dayton", "OH", "America/Chicago", 9, 30),        # an item zone can only make it later
+    ("Gary", "IN", "America/Indiana/Indianapolis", 9, 0), ("Hammond", "IN", "America/Indiana/Indianapolis", 9, 0),
+    ("East Chicago", "IN", None, 9, 0), ("Crown Point", "IN", "America/Indiana/Indianapolis", 9, 0),
+    ("Merrillville", "IN", "America/Indiana/Indianapolis", 9, 0), ("Evansville", "IN", "America/Indiana/Indianapolis", 9, 0),
+    ("Indianapolis", "IN", "America/Indiana/Indianapolis", 8, 0), ("Fort Wayne", "IN", None, 8, 0),
+    ("Columbus", "OH", "America/New_York", 8, 0), ("Waco", "TX", "America/Chicago", 9, 30),
+    ("Denver", "CO", "America/Denver", 10, 30), ("Dayton", "OH", "America/Chicago", 9, 0),        # an item zone can only make it later
     ("Dallas", "TX", "America/New_York", 9, 30),                                                  # a wrong zone never makes it earlier
-    ("Nowhere", "OH", "Not/AZone", 8, 30)])
+    ("Nowhere", "OH", "Not/AZone", 8, 0)])
 def test_the_item_timezone_and_central_indiana_cities_set_the_earliest_send(na, city, state, tz, hour, minute):
     it = {"state": state, "city": city, "timezone": tz}
     e = na.earliest_et(it, SAT)
@@ -1287,13 +1286,13 @@ def test_the_pool_warm_up_ramp_is_5_10_15_then_20(na):
     st = na.load_state()
     now = SAT
     assert na.account_cap(na.Account("primary", "o@example.com", "pw", True), st, now) == 25
-    assert na.account_cap(pool, st, now) == 5 and na.account_day(st, pool, now) == 1           # nothing sent yet: day 1
+    assert na.account_cap(pool, st, now) == 8 and na.account_day(st, pool, now) == 1           # nothing sent yet: day 1
     first = datetime(2026, 11, 1, 10, 0, tzinfo=ET)
     na.acct_state(st, "pool1")["first_send"] = "2026-11-01"
-    expect = {1: 5, 3: 5, 4: 10, 6: 10, 7: 15, 10: 15, 11: 20, 30: 20}
+    expect = {1: 8, 3: 8, 4: 15, 6: 15, 7: 22, 10: 22, 11: 25, 13: 25, 14: 28, 30: 28}
     for day, cap in expect.items():
         assert na.account_cap(pool, st, first + timedelta(days=day - 1)) == cap, day
-    assert [na.account_cap(pool, st, first + timedelta(days=d)) for d in (0, 3, 6, 10)] == [5, 10, 15, 20]
+    assert [na.account_cap(pool, st, first + timedelta(days=d)) for d in (0, 3, 6, 10, 13)] == [8, 15, 22, 25, 28]
 
 
 def test_the_first_send_date_is_recorded_once_and_starts_the_ramp(na, monkeypatch):
@@ -1303,7 +1302,7 @@ def test_the_first_send_date_is_recorded_once_and_starts_the_ramp(na, monkeypatc
     st = na.load_state()
     assert na.acct_state(st, "pool1")["first_send"] == "2026-11-21" and na.account_day(st, na.load_accounts()[1], SAT) == 1
     later = SAT + timedelta(days=4)
-    assert na.account_cap(na.load_accounts()[1], st, later) == 10
+    assert na.account_cap(na.load_accounts()[1], st, later) == 15
 
 
 def test_four_mailboxes_send_40_a_day_with_12_partner_notes_never_more_than_5_per_mailbox(na, monkeypatch):
@@ -1316,7 +1315,7 @@ def test_four_mailboxes_send_40_a_day_with_12_partner_notes_never_more_than_5_pe
         by_box[box] = by_box.get(box, 0) + 1
     st = na.load_state()
     t_end = SAT + timedelta(hours=10)
-    assert len(na.sent_by) == 40 and by_box == {"primary": 25, "pool1": 5, "pool2": 5, "pool3": 5}, by_box
+    assert len(na.sent_by) == 49 and by_box == {"primary": 25, "pool1": 8, "pool2": 8, "pool3": 8}, by_box
     assert na.sent_in_last(st, t_end, track="partner") == 12
     for acct in ("primary", "pool1", "pool2", "pool3"):
         assert na.sent_in_last(st, t_end, track="partner", account=acct) <= na.PARTNER_PER_ACCOUNT
@@ -1506,14 +1505,14 @@ def test_the_digest_and_status_list_every_mailbox(na, monkeypatch, capsys):
     monkeypatch.setattr(na, "free_bytes", lambda path=None: 9 * 1024 ** 3)
     run_pool_day(na, ticks=20)
     nums = na.daily_numbers(na.load_state(), SAT + timedelta(hours=8))
-    assert set(nums["mailboxes"]) == {"operator", "pool1", "pool2", "pool3"} and nums["mailboxes"]["pool1"]["cap"] == 5
+    assert set(nums["mailboxes"]) == {"operator", "pool1", "pool2", "pool3"} and nums["mailboxes"]["pool1"]["cap"] == 8
     subject, body = na.digest_text(nums, SAT)
     assert "Mailboxes (sends today / 24-hour cap):" in body and "pool1" in body and "/25" in body
     capsys.readouterr()
     assert na.main(["--status", "--json"]) == 0
     out = json.loads(capsys.readouterr().out)
     box = out["mailboxes"]["pool2"]
-    assert box["id"] == "pool2" and box["cap"] == 5 and box["paused"] is None and box["day"] >= 1       # day counts from its first send (none yet: 1)
+    assert box["id"] == "pool2" and box["cap"] == 8 and box["paused"] is None and box["day"] >= 1       # day counts from its first send (none yet: 1)
 
 
 def test_a_note_to_ourselves_is_not_a_manual_send_for_the_4_minute_gap(na, monkeypatch):
@@ -1594,10 +1593,10 @@ def test_five_mailboxes_ramp_send_poll_and_isolate_failures_together(na, monkeyp
     st = na.load_state()
     t_end = SAT + timedelta(hours=10)
     per = {a.id: na.sent_in_last(st, t_end, account=a.id) for a in na.load_accounts()}
-    assert per == {"primary": 25, "pool1": 5, "pool2": 5, "pool3": 5, "pool4": 5}, per       # day 1: 25 + 4 x 5 = 45
+    assert per == {"primary": 25, "pool1": 8, "pool2": 8, "pool3": 8, "pool4": 8}, per       # day 1: 25 + 4 x 8 = 57
     assert na.sent_in_last(st, t_end, track="partner") == 12
     assert all(na.sent_in_last(st, t_end, track="partner", account=a.id) <= na.PARTNER_PER_ACCOUNT for a in na.load_accounts())
-    assert len({to for _b, to in na.sent_by}) == len(na.sent_by) == 45                      # nobody twice, from any mailbox
+    assert len({to for _b, to in na.sent_by}) == len(na.sent_by) == 57                      # nobody twice, from any mailbox
     # per-mailbox isolation holds for the 4th pool mailbox too
     for i in range(3):
         st["sends"].append({"timestamp": na.utc_iso(SAT), "to": f"gone{i}@dead.example.com", "subject": f"s{i}", "status": "sent", "account": "pool4"})
@@ -1615,7 +1614,8 @@ def test_five_mailboxes_ramp_send_poll_and_isolate_failures_together(na, monkeyp
     na.acct_state(st2, "pool4")["first_send"] = "2026-11-12"
     monkeypatch.setattr(na, "HEALTH_STEPS", ())                                                  # this checks the warm-up ramp; pool4 has bounces here, the throttle has its own tests
     monkeypatch.setattr(na, "fragile_cap", lambda *a, **k: None)
-    assert [na.account_cap(pool4, st2, datetime(2026, 11, d, 12, tzinfo=ET)) for d in (12, 15, 18, 22)] == [5, 10, 15, 20]
+    monkeypatch.setattr(na, "hard_bounces_in", lambda *a, **k: 0)
+    assert [na.account_cap(pool4, st2, datetime(2026, 11, d, 12, tzinfo=ET)) for d in (12, 15, 18, 22, 25)] == [8, 15, 22, 25, 28]
 
 
 # -- the brokerage-sounding mailbox: principal line + partner-first routing; holds that survive a rewrite ---------------------------------
@@ -2227,7 +2227,7 @@ def test_the_board_lists_warm_sellers_buyers_by_hub_touch_2_and_mailbox_health(n
     assert [w["street"] for w in snap["touch2_waiting"]] == ["9 Young Rd"] or "9 Young Rd" in [w["street"] for w in snap["touch2_waiting"]]
     primary = next(b for b in snap["boxes"] if b["primary"])
     pool = next(b for b in snap["boxes"] if not b["primary"])
-    assert primary["hard7"] == 1 and primary["sends7"] == 3 and pool["used"] == 0 and primary["paused"] is None and pool["cap"] == 5 and pool["open"] == 5
+    assert primary["hard7"] == 1 and primary["sends7"] == 3 and pool["used"] == 0 and primary["paused"] is None and pool["cap"] == 8 and pool["open"] == 8
     lines = na.crm_actions(snap)
     assert len(lines) == 5 and lines[0].startswith("1. Reply to 1 warm seller thread(s) waiting on YOU; longest 5368 W Hanna Ave (10 h)")
     assert "Columbus" in lines[1] and lines[2].startswith("3. Touch 2: 1 unanswered") and lines[3].startswith("4.") and lines[4].startswith("5. Supply")
@@ -2439,11 +2439,11 @@ def test_the_bump_goes_out_once_the_pause_ends(na, monkeypatch):
 
 def test_pause_and_resume_touch2_write_the_control_file_and_it_wins_over_the_default(na, monkeypatch, capsys):
     monkeypatch.setattr(na, "TOUCH2_NOT_BEFORE_DEFAULT", "2026-11-30T08:30")
-    assert na.main(["--pause-touch2", "2026-12-07"]) == 0
+    assert na.main(["--pause-touch2", "2027-12-07"]) == 0
     ctl = json.loads(na.TOUCH2_CONTROL_PATH.read_text())
-    assert ctl["paused"] is False and ctl["not_before"].startswith("2026-12-07T08:30:00-05:00")
-    assert "paused until Mon Dec 7 8:30 AM ET" in na.touch2_paused(MON_NOV30)                         # the file wins: Nov 30 is still paused now
-    assert na.main(["--pause-touch2", "2026-12-07 14:00"]) == 0 and "2:00 PM" in capsys.readouterr().out
+    assert ctl["paused"] is False and ctl["not_before"].startswith("2027-12-07T08:30:00-05:00")
+    assert "paused until Tue Dec 7 8:30 AM ET" in na.touch2_paused(MON_NOV30)                         # the file wins: Nov 30 is still paused now
+    assert na.main(["--pause-touch2", "2027-12-07 14:00"]) == 0 and "2:00 PM" in capsys.readouterr().out
     assert na.main(["--pause-touch2"]) == 0 and "until you run --resume-touch2" in na.touch2_paused(datetime(2027, 6, 1, tzinfo=ET))
     assert na.main(["--resume-touch2"]) == 0
     assert na.touch2_paused(FRI_BF) is None and json.loads(na.TOUCH2_CONTROL_PATH.read_text())["not_before"] is None   # resume also lifts the built-in default
@@ -3049,16 +3049,16 @@ def test_a_mailbox_above_2_5_percent_hard_bounces_is_fragile_with_a_cap_of_3_or_
 def test_the_mild_band_between_2_and_2_5_percent_uses_60_percent_of_the_cap_and_soft_bounces_never_count(na, monkeypatch):
     accts, st, now = health_world(na, monkeypatch, {"pool4": (47, 1, 0), "pool1": (12, 0, 3)})
     pool4, pool1 = (next(a for a in accts if a.id == i) for i in ("pool4", "pool1"))
-    assert na.fragile_cap(st, pool4, now) is None and na.bounce_health_factor(st, pool4, now) == 0.6 and na.account_cap(pool4, st, now) == 12       # 2.1% of 20
-    assert na.account_cap(pool1, st, now) == 20                                                            # three soft bounces: ignored
+    assert na.fragile_cap(st, pool4, now) is None and na.bounce_health_factor(st, pool4, now) == 0.6 and na.account_cap(pool4, st, now) == 15       # 1 hard bounce caps at <=15 (60% of 28 = 16 -> 15)
+    assert na.account_cap(pool1, st, now) == 28                                                            # three soft bounces: ignored
 
 
 def test_the_fragile_cap_replaces_the_normal_cap_and_lifts_when_the_bounce_ages_out(na, monkeypatch):
     accts, st, now = health_world(na, monkeypatch, {"primary": (68, 2, 0), "pool4": (11, 1, 0), "pool1": (12, 0, 0)})
     caps = {a.id: na.account_cap(a, st, now) for a in accts}
-    assert caps["pool4"] == 2 and caps["primary"] == 3 and caps["pool1"] == 20                              # pool4 at 9.1% gets 2; the primary at 2.9% is fragile too (3), until its bounces age out
+    assert caps["pool4"] == 2 and caps["primary"] == 3 and caps["pool1"] == 28                              # pool4 at 9.1% gets 2; the primary at 2.9% is fragile too (3), until its bounces age out
     pool4 = next(a for a in accts if a.id == "pool4")
-    assert na.account_cap(pool4, st, now + timedelta(days=6)) == 20                                          # the bounce and its sends are 8 days old: healthy again
+    assert na.account_cap(pool4, st, now + timedelta(days=6)) == 28                                          # the bounce and its sends are 8 days old: healthy again
     assert min(na.account_cap(a, st, now) for a in accts) >= 1
 
 
@@ -4460,7 +4460,7 @@ def test_a_workspace_seat_ramps_by_sending_day_and_gmail_stays_at_twenty(na, mon
             caps.append(na.account_cap(seat, st, day))
             st["sends"].append({"account": "pool5", "timestamp": na.utc_iso(day), "status": "sent", "to": f"a{len(caps)}@x.test"})
         day += timedelta(days=1)
-    assert caps == [10,10,10,20,20,20,30,30,30,30,30,30,35,35,35]
+    assert caps == [12, 12, 12, 24, 24, 24, 24, 24, 26, 26, 26, 26, 26, 26, 26]
     assert na.account_cap(na.Account("primary", "o@gmail.com", "pw", True), {"sends": [], "accounts": {}}, start) == 20
 
 

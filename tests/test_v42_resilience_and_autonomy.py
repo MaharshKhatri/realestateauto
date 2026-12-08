@@ -163,7 +163,11 @@ def test_orchestrator_no_90m_lockout_when_eligible_under_50():
 
     status2 = {"eligible": 120}
     co._record_refill(status2, {"appended": 0, "eligible_after": 120}, now)
-    assert "refill_wait_until" in status2
+    assert "refill_wait_until" not in status2
+
+    status3 = {"eligible": 400}
+    co._record_refill(status3, {"appended": 0, "eligible_after": 400}, now)
+    assert "refill_wait_until" in status3
 
 
 def test_tier1_autonomous_discovery_allows_nonbinding_and_blocks_binding():
@@ -313,8 +317,8 @@ def test_underwrite_allows_rental_brrrr_and_flip_spread_over_5k():
     st_flip, uw_flip = fls._underwrite({**base, "ask": 110_000.0}, {"parcel": {}}, sold=_FakeSold(), today=datetime(2026, 12, 7).date())
     assert st_flip == "ok" and uw_flip["viable"] is True and uw_flip["outreach_exit"] == "flip_spread"
 
-    # Overpriced retail ask above ARV stays rejected
-    st_bad, uw_bad = fls._underwrite({**base, "ask": 190_000.0}, {"parcel": {}}, sold=_FakeSold(), today=datetime(2026, 12, 7).date())
+    # Luxury retail ask far above ARV stays rejected
+    st_bad, uw_bad = fls._underwrite({**base, "ask": 320_000.0, "description": "Move-in ready turnkey remodel."}, {"parcel": {}}, sold=_FakeSold(), today=datetime(2026, 12, 7).date())
     assert st_bad == "not_viable" and uw_bad["viable"] is False
 
 
@@ -365,3 +369,170 @@ def test_manual_operator_reply_blocks_stale_auto_reply(tmp_path, monkeypatch):
     assert triage["sent"] == 0 and triage["superseded"] == 1
     saved = json.loads(approvals_file.read_text(encoding="utf-8"))
     assert saved["items"][0]["status"] == "superseded"
+
+
+def test_fee_first_underwriting_never_drops_tight_legal_deals():
+    from engine import deal_underwriting as du, free_lead_sourcing as fls
+
+    class _FakeSoldTight:
+        def value(self, subject, market, *, today):
+            return {"arv": 115_000.0, "method": "renovated_comps", "radius": 0.5, "caps": [], "notes": ["ok"], "comps_used": []}
+
+    tight = {
+        "street": "229 11th CT W", "city": "Birmingham", "state": "AL", "zip": "35204",
+        "market": "birmingham", "ask": 117_900.0, "beds": 3, "sqft": 1800,
+        "lat": 33.52, "lon": -86.85, "dom": 251, "description": "Handyman special fixer.",
+    }
+    st_tight, uw_tight = fls._underwrite(tight, {"parcel": {}}, sold=_FakeSoldTight(), today=datetime(2026, 12, 7).date())
+    assert st_tight == "ok" and uw_tight["viable"] is True and uw_tight["outreach_exit"] == "fee_first_negotiate"
+    assert uw_tight["fee_target_range"] == [5000, 15000]
+
+    # Non-luxury stale/price-cut listing passes retail filter while luxury turnkey stays rejected
+    assert fls._has_stale_or_cut_signal({**tight, "ask": 140_000, "dom": 95}) is True
+    assert fls._has_stale_or_cut_signal({**tight, "ask": 350_000, "dom": 120}) is False
+
+    du_res = du.underwrite(
+        {"street": "14 Oak St", "zip": "45205", "sqft": 1200, "rehab": 40000, "ask": 100000, "dom": 90, "facts": {"price_floor": 75000}},
+        [{"address": f"{i} Pine St", "sold_price": 105000, "sale_date": "2026-10-05", "zip": "45205", "sqft": 1200, "source_url": f"https://ex.test/{i}"} for i in range(3)],
+        {},
+        datetime(2026, 12, 7),
+    )
+    assert du_res["buyer_pitch_viable"] is True and du_res["flex_buyer_max"] > 0 and du_res["fee_target_range"] == [5000, 15000]
+
+
+def test_refill_partners_populates_from_verified_buyers(tmp_path, monkeypatch):
+    from engine import free_lead_sourcing as fls
+    import national_autopilot as na
+
+    now = datetime(2026, 12, 7, 14, 0, tzinfo=ET)
+    monkeypatch.setenv("LEAD_SOURCING_STATE_DIR", str(tmp_path))
+    pq_path = tmp_path / "partner_queue.json"
+    monkeypatch.setattr(na, "PARTNER_QUEUE_PATH", pq_path)
+    monkeypatch.setattr(na, "QUEUE_PATH", tmp_path / "deal_queue.json")
+    monkeypatch.setattr(na, "STATE_DIR", tmp_path)
+    (tmp_path / "deal_queue.json").write_text('{"items":[]}')
+    (tmp_path / "verified_buyers.json").write_text(json.dumps({
+        "buyers": [
+            {"name": "Jane Flip — Alpha LLC", "email": "jane.flip@gmail.com", "email_verdict": fls.SAFE, "market": "Cincinnati, OH"},
+            {"name": "Barred Buyer LLC", "email": "barred@gmail.com", "email_verdict": fls.SAFE, "market": "Philadelphia, PA"},
+        ]
+    }))
+    ctx = na.Context.build({"sends": [], "bounced": {}, "do_not_contact": []}, na.SentIndex(), check_dns=False)
+    monkeypatch.setattr(fls, "_hold_lists", lambda: {"deal_hold": [], "deal_skip": [], "partner_hold": [], "partner_skip": []})
+    monkeypatch.setattr(fls, "gated_refusal", lambda item, c, w: None)
+    res = fls.refill_partners(now, target=10, min_floor=5, dry=False, ctx=ctx)
+    assert res["appended"] == 1 and res["blocked_state"] == 1 and res["eligible_after"] == 1
+    saved = json.loads(pq_path.read_text())
+    assert len(saved["items"]) == 1 and saved["items"][0]["to"] == "jane.flip@gmail.com"
+
+
+def test_daily_digest_separates_aliases_clears_partner_and_uses_sent_cache(tmp_path, monkeypatch):
+    import national_autopilot as na
+
+    now = datetime(2026, 12, 7, 18, 36, tzinfo=ET)
+    accounts = [
+        na.Account("primary", "khatrimaharsh@gmail.com", "pw", True),
+        na.Account("pool5", "maharsh@khatriacquisitions.com", "pw"),
+        na.Account("pool6", "acquisitions@khatriacquisitions.com", "pw"),
+        na.Account("pool7", "maharsh@khatriinvestments.com", "pw"),
+        na.Account("pool8", "acquisitions@khatriinvestments.com", "pw"),
+    ]
+    monkeypatch.setattr(na, "load_accounts", lambda: accounts)
+    monkeypatch.setattr(na, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(na, "queue_status", lambda *a, **k: 0)
+    monkeypatch.setattr(na, "free_bytes", lambda *a, **k: 10 * 1024 ** 3)
+    st = {
+        "sends": [
+            {"timestamp": (now - timedelta(days=5)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "to": "jason@buyer.example.com", "subject": "Co-buying in San Antonio", "street": "Buyer LLC", "track": "partner", "status": "sent", "account": "primary"},
+            {"timestamp": (now - timedelta(days=4)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "to": "jason@buyer.example.com", "subject": "Re: Co-buying in San Antonio", "kind": "buyer_or_warm", "status": "sent"},
+        ],
+        "bounced": {},
+        "do_not_contact": [],
+    }
+    nums = na.daily_numbers(st, now, na.SentIndex())
+    assert len(nums["mailboxes"]) == 5
+    _subj, body = na.digest_text(nums, now)
+    for expected in ("maharsh@khatriacquisitions.com", "acquisitions@khatriacquisitions.com", "maharsh@khatriinvestments.com", "acquisitions@khatriinvestments.com"):
+        assert expected in body
+
+    inbound = {"primary": [{"from": "jason@buyer.example.com", "subject": "Re: Co-buying in San Antonio", "ts": now.astimezone(timezone.utc) - timedelta(days=3), "kind": "mail", "folder": "inbox"}]}
+    snap = na.crm_snapshot(st, now, inbound, [], [])
+    assert snap["sellers"] == [] and any(True for _ in snap["buyers"].values())
+
+    # Sent cache fallback survives IMAP TimeoutError
+    idx = na.SentIndex(to={"cached@example.com"}, latest=now.astimezone(timezone.utc) - timedelta(hours=2))
+    na._save_sent_cache("pool2", idx, now)
+    restored = na._load_sent_cache("pool2", now, st=st)
+    assert restored is not None and "cached@example.com" in restored.to
+
+
+def test_v50_scaling_caps_single_mailbox_bounce_brake_and_24_7_window(tmp_path, monkeypatch):
+    import importlib
+    import national_autopilot as na
+    import capacity_orchestrator as co
+    from engine import free_lead_sourcing as fls
+
+    na = importlib.reload(na)
+    monkeypatch.setattr(na, "PRIMARY_RESERVE_PATH", tmp_path / "missing_reserve.json")
+    now = datetime(2026, 12, 7, 10, 0, tzinfo=ET)
+    st = {
+        "sends": [],
+        "bounce_events": [
+            {"email": "b1@x.test", "kind": "hard", "ts": na.utc_iso(now - timedelta(days=1)), "account": "pool3"},
+        ],
+        "accounts": {
+            "pool1": {"first_send": "2026-11-20"},
+            "pool3": {"first_send": "2026-11-20"},
+            "pool5": {"first_send": "2026-12-03"},
+            "pool6": {"first_send": "2026-11-20"},
+        },
+    }
+    monkeypatch.setattr(na, "WORKSPACE_DOMAINS", frozenset({"khatriacquisitions.com"}))
+    prim = na.Account("primary", "p@gmail.com", "pw", True)
+    p1 = na.Account("pool1", "p1@gmail.com", "pw")
+    p3 = na.Account("pool3", "p3@gmail.com", "pw")
+    p5 = na.Account("pool5", "m@khatriacquisitions.com", "pw")
+    p6 = na.Account("pool6", "a@khatriacquisitions.com", "pw")
+    assert na.account_cap(prim, st, now) == 28
+    assert na.account_cap(p1, st, now) == 28
+    assert na.account_cap(p3, st, now) == 15  # 1 hard bounce drops ONLY pool3 to 15/day
+    assert na.account_cap(p5, st, now) == 24  # Workspace < 10d = 24/day
+    assert na.account_cap(p6, st, now) == 26  # Workspace >= 10d = 26/day
+    assert na.reply_window_open(datetime(2026, 12, 7, 2, 30, tzinfo=ET)) is True
+    assert na.WINDOW_START == (8, 0) and na.WINDOW_END == (21, 0)
+    assert na.WARM_FOLLOWUP_MAX_BUMPS == 3
+    assert co.DEAL_FLOOR == 350 and co.NIGHT_FLOOR == 600 and co.PARTNER_FLOOR == 80 and co.PARTNER_TARGET == 200
+    assert {"fort_wayne", "san_antonio", "houston"} <= set(fls.policy()["markets"])
+
+
+def test_v50_universal_thread_tracking_and_nonbinding_offer_release():
+    from engine import auto_negotiator as an, anthropic_dispo_brain as brain
+
+    idx = an.ThreadIndex()
+    now = datetime(2026, 12, 7, 15, 0, tzinfo=ET)
+    originals = [
+        (now, frozenset({"cartermanagementholdings@gmail.com"}), "Indy 46201 Vacant Full Duplex — 2021 Roof/HVAC/Sewer", "<danny1@x>"),
+        (now, frozenset({"orders@closedtitle.com"}), "Quick template review for TX", "<ct1@x>"),
+    ]
+    an._ingest_external_sent(idx, "primary", originals, {"khatrimaharsh@gmail.com"}, [], [])
+    danny = idx.by_mid.get("<danny1@x>")
+    assert danny is not None and danny["track"] == "partner"
+    assert "<ct1@x>" not in idx.by_mid  # vendor emails ignored
+
+    ok_offer, why_offer = brain.is_tier1_autonomous_reply(
+        "Seller will take $75,000 net.",
+        "Hi Pat,\n\nI can offer a non-binding cash offer of $72,000 as-is, 14-21 day close through title.",
+        confidence=0.90,
+        state="OH",
+        now=now,
+    )
+    assert ok_offer and why_offer == "tier1_ok"
+
+    ok_psa, _ = brain.is_tier1_autonomous_reply(
+        "Sounds good.",
+        "Hi Pat,\n\nI accept your offer and I am signing the PSA and wiring the EMD today.",
+        confidence=0.95,
+        state="OH",
+        now=now,
+    )
+    assert not ok_psa

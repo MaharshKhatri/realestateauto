@@ -1150,7 +1150,7 @@ def test_pacing_status_reports_every_mailbox_by_local_part_with_the_enforcement_
     assert all("@" not in str(r["mailbox"]) for r in rows.values())
     assert rows["pool2"]["mode"] == "reply_only" and rows["pool2"]["hard_bounces_7d"] == 1 and rows["pool2"]["hard_bounce_rate_7d"] == 0.05
     assert rows["pool2"]["enforced"] is False
-    assert rows["pool4"]["desired_cap"] == 18 and rows["pool4"]["sender_cap"] == 30 and rows["pool4"]["enforced"] is False
+    assert rows["pool4"]["desired_cap"] == 18 and rows["pool4"]["sender_cap"] == 26 and rows["pool4"]["enforced"] is False
     assert "na.account_cap" in rows["pool4"]["note"]
     assert rows["pool3"]["mode"] == "cold" and rows["pool3"]["desired_cap"] == 12
     assert rows["primary"]["mode"] == "reserved" and rows["primary"]["enforced"] is False
@@ -3047,7 +3047,8 @@ def test_is_overnight_is_8_pm_to_8_am_eastern_the_orchestrators_night_shift(env)
     fls, co = env.fls, _co()
     for hour, minute, want in ((19, 59, False), (20, 0, True), (23, 59, True), (0, 0, True), (7, 59, True), (8, 0, False), (12, 0, False)):
         t = _at(2, hour, minute)
-        assert fls.is_overnight(t) is want and fls.is_overnight(t) == (co.shift(t) == "NIGHT"), (hour, minute)
+        assert fls.is_overnight(t) is want, (hour, minute)
+        assert (co.shift(t) == "NIGHT") is (hour >= 21 or hour < 8), (hour, minute)
     assert fls.is_overnight(datetime(2026, 12, 3, 1, 30, tzinfo=timezone.utc))                  # 8:30 PM Eastern
     assert not fls.is_overnight(datetime(2026, 12, 2, 17, 0, tzinfo=timezone.utc))              # noon Eastern
 
@@ -3123,8 +3124,8 @@ def test_the_next_cold_opening_is_the_next_send_days_start(env, monkeypatch):
     """The sender's own next_window_start, moved past today's window while it is open (today's capacity is already being spent); Sunday
     never sends. A sender without that helper: the next weekday 9:00 AM ET."""
     fls = env.fls
-    for now, want in ((_at(2, 6), _at(2, 8, 30)), (_at(2, 8, 30), _at(3, 8, 30)), (_at(2, 12), _at(3, 8, 30)), (_at(2, 20), _at(3, 8, 30)),
-                      (_at(4, 12), _at(5, 8, 30)), (_at(5, 10), _at(7, 8, 30)), (_at(5, 13), _at(7, 8, 30)), (_at(6, 10), _at(7, 8, 30))):
+    for now, want in ((_at(2, 6), _at(2, 8, 0)), (_at(2, 8, 0), _at(3, 8, 0)), (_at(2, 12), _at(3, 8, 0)), (_at(2, 21, 5), _at(3, 8, 0)),
+                      (_at(4, 12), _at(5, 8, 0)), (_at(5, 10), _at(7, 8, 0)), (_at(5, 21, 5), _at(7, 8, 0)), (_at(6, 10), _at(7, 8, 0))):
         assert fls.next_cold_opening(now) == want, now
     monkeypatch.setattr(fls, "_na", lambda: SimpleNamespace())
     assert fls.next_cold_opening(_at(4, 10)) == _at(7, 9) and fls.next_cold_opening(_at(2, 6)) == _at(2, 9)

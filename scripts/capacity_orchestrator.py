@@ -34,15 +34,18 @@ sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]
 import national_autopilot as na                                # noqa: E402
 
 ET = na.ET
-NIGHT_FLOOR = 250
+DEAL_FLOOR = 350
+NIGHT_FLOOR = 600
 NIGHT_MULTIPLE = 2.5
 NIGHT_REFILL_SECONDS = 35 * 60
 DAY_REFILL_SECONDS = 12 * 60
 DAY_REFILL_EVERY = timedelta(minutes=60)
-SUPPLY_COOLDOWN = timedelta(minutes=90)     # a refill that added almost nothing: the sources are thin for now, don't hammer them
+SUPPLY_COOLDOWN = timedelta(minutes=20)     # short retry when thin above floor; never locks out below DEAL_FLOOR
 PROVIDER_COOLDOWN = timedelta(hours=6)      # the listing provider refused or rate-limited us
 BLITZ_EVERY = timedelta(hours=2)
 BLITZ_MIN_BUYERS = 5
+PARTNER_FLOOR = 80
+PARTNER_TARGET = 200
 VERIFIER_FLOOR = 100
 STATUS_PATH = ROOT / "state" / "orchestrator_status.json"
 DIRECTIVES_PATH = ROOT / "state" / "priority_directives.json"
@@ -50,9 +53,9 @@ DIRECTIVES_PATH = ROOT / "state" / "priority_directives.json"
 
 def shift(now: datetime) -> str:
     t = now.astimezone(ET).time()
-    if t >= dtime(20, 0) or t < dtime(8, 0):
+    if t >= dtime(21, 0) or t < dtime(8, 0):
         return "NIGHT"
-    if dtime(8, 30) <= t < dtime(19, 30):
+    if dtime(8, 0) <= t < dtime(21, 0):
         return "DAY"
     return "HANDOVER"
 
@@ -202,6 +205,7 @@ def refill_once(now: datetime, target: int, max_new: int, budget: int) -> dict[s
         except fls.SentUnreadable:
             return {"error": "sent_unreadable"}
         counts = fls.refill(now, target_depth=target, max_new=max_new, live=True, budget_seconds=budget, ctx=ctx)
+        p_refill = fls.refill_partners(now, target=PARTNER_TARGET, min_floor=PARTNER_FLOOR, ctx=ctx)
         from engine import anthropic_dispo_brain as brain, research_inbox
         if counts.get("eligible_after",0) < target:
             try:
@@ -211,7 +215,7 @@ def refill_once(now: datetime, target: int, max_new: int, budget: int) -> dict[s
         inbox = research_inbox.process_inbox(now, budget_seconds=min(180, budget), live=True)
         counts["inbox"] = inbox
         counts["appended_deals"] = int(counts.get("appended") or 0) + int(inbox.get("appended_deals") or 0)
-        counts["appended_partners"] = int(inbox.get("appended_partners") or 0)
+        counts["appended_partners"] = int(p_refill.get("appended") or 0) + int(inbox.get("appended_partners") or 0)
         counts["appended"] = counts["appended_deals"] + counts["appended_partners"]
         if inbox.get("appended_deals"):
             counts["eligible_after"] = fls.eligible_depth(ctx, now, target)
@@ -245,6 +249,15 @@ def eligible_now(now: datetime, target: int) -> int | None:
     return fls.eligible_depth(ctx, now, target)
 
 
+def partners_now(now: datetime, target: int = PARTNER_TARGET) -> int | None:
+    from engine import free_lead_sourcing as fls
+    try:
+        ctx = fls._context(True)
+    except fls.SentUnreadable:
+        return None
+    return fls.partner_queue_depth(ctx, now, target)
+
+
 def _since(status: dict[str, Any], key: str, now: datetime) -> timedelta:
     at = na.parse_iso(status.get(key))
     return now.astimezone(ET) - at.astimezone(ET) if at else timedelta(days=365)
@@ -255,8 +268,8 @@ def _record_refill(status: dict[str, Any], counts: dict[str, Any], now: datetime
     status["last_refill"] = {k: v for k, v in counts.items() if isinstance(v, (int, str, bool)) and k not in ("budget",)}
     provider = str(counts.get("provider") or "")
     eligible_after = int(counts.get("eligible_after") if counts.get("eligible_after") is not None else status.get("eligible") or 0)
-    if eligible_after < 50:
-        # Never lock out refills for 90+ minutes when the queue is critically low: retry next 10-min timer tick.
+    if eligible_after < DEAL_FLOOR:
+        # Never lock out refills when below DEAL_FLOOR (350): retry continuously.
         status.pop("refill_wait_until", None)
     elif provider in ("refused", "rate_limited", "paused", "failing"):
         status["refill_wait_until"] = na.utc_iso(now + PROVIDER_COOLDOWN)
@@ -270,7 +283,7 @@ def decide(now: datetime, status: dict[str, Any], *, eligible: int, st: dict[str
     """The one thing to do now (pure: no side effects)."""
     kind = shift(now)
     remaining = max(0, ceiling(st, now) - sent_today(st, now))
-    target = night_target(st, now) if kind == "NIGHT" else max(200, 2 * ceiling(st, now), remaining)
+    target = night_target(st, now) if kind == "NIGHT" else max(DEAL_FLOOR, 2 * ceiling(st, now), remaining)
     blitz = hungry_blitz(now)
     plan: dict[str, Any] = {"shift": kind, "target": target, "remaining_today": remaining, "action": "idle"}
     if blitz:
@@ -294,12 +307,18 @@ def tick(now: datetime) -> dict[str, Any]:
     status = read_json(STATUS_PATH, {}) or {}
     st = na.load_state()
     kind = shift(now)
-    goal = night_target(st, now) if kind == "NIGHT" else max(200, 2 * ceiling(st, now))
+    goal = night_target(st, now) if kind == "NIGHT" else max(DEAL_FLOOR, 2 * ceiling(st, now))
     eligible = eligible_now(now, max(goal, 1))
     if eligible is None:
         eligible = int(status.get("eligible") or 0)
+    eligible_partners = partners_now(now, PARTNER_TARGET)
+    if eligible_partners is None:
+        eligible_partners = int(status.get("eligible_partners") or 0)
     plan = decide(now, status, eligible=eligible, st=st)
-    status.update(shift=plan["shift"], mode=plan["mode"], target=plan["target"], eligible=eligible, remaining_today=plan["remaining_today"],
+    if plan["action"] == "idle" and eligible_partners < PARTNER_FLOOR:
+        plan["action"] = "partners"
+    status.update(shift=plan["shift"], mode=plan["mode"], target=plan["target"], eligible=eligible, eligible_deals=eligible,
+                  eligible_partners=eligible_partners, partner_target=PARTNER_TARGET, remaining_today=plan["remaining_today"],
                   today_ceiling=ceiling(st, now), next_ceiling=ceiling(st, next_send_day(now)), sent_today=sent_today(st, now),
                   action=plan["action"], blitz=plan.get("blitz"), updated_at=na.utc_iso(now))
     write_status(status)
@@ -309,15 +328,35 @@ def tick(now: datetime) -> dict[str, Any]:
         status["last_buyers"] = blitz_round(market)
     if eligible < plan["target"]:
         night = plan["shift"] == "NIGHT"
-        max_new = min(100, plan["target"] - eligible) if (night or eligible < 50) else 40
-        budget_s = NIGHT_REFILL_SECONDS if night else (20 * 60 if eligible < 50 else DAY_REFILL_SECONDS)
+        max_new = min(100, plan["target"] - eligible) if (night or eligible < DEAL_FLOOR) else 60
+        budget_s = NIGHT_REFILL_SECONDS if night else (20 * 60 if eligible < DEAL_FLOOR else DAY_REFILL_SECONDS)
         counts = refill_once(now, plan["target"], max_new, budget_s)
         _record_refill(status, counts, now)
         if "eligible_after" in counts:
             status["eligible"] = counts["eligible_after"]
+            status["eligible_deals"] = counts["eligible_after"]
+        after_p = partners_now(now, PARTNER_TARGET)
+        if after_p is not None:
+            status["eligible_partners"] = after_p
+    elif plan["action"] == "partners":
+        from engine import free_lead_sourcing as fls
+        p_res = fls.refill_partners(now, target=PARTNER_TARGET, min_floor=PARTNER_FLOOR)
+        status["eligible_partners"] = int(p_res.get("eligible_after") or status["eligible_partners"])
+        if status["eligible_partners"] < PARTNER_FLOOR:
+            status["last_buyers"] = buyer_round()
+            p_res2 = fls.refill_partners(now, target=PARTNER_TARGET, min_floor=PARTNER_FLOOR)
+            status["eligible_partners"] = int(p_res2.get("eligible_after") or status["eligible_partners"])
     elif plan["action"] == "buyers":
         status["last_buyer_night"] = (now.astimezone(ET) - timedelta(hours=8)).date().isoformat()
         status["last_buyers"] = buyer_round()
+        from engine import free_lead_sourcing as fls
+        p_res = fls.refill_partners(now, target=PARTNER_TARGET, min_floor=PARTNER_FLOOR)
+        status["eligible_partners"] = int(p_res.get("eligible_after") or status["eligible_partners"])
+    if int(status.get("eligible_partners") or 0) < PARTNER_FLOOR and plan["action"] == "refill":
+        status["last_buyers"] = buyer_round()
+        from engine import free_lead_sourcing as fls
+        p_res2 = fls.refill_partners(now, target=PARTNER_TARGET, min_floor=PARTNER_FLOOR)
+        status["eligible_partners"] = int(p_res2.get("eligible_after") or status["eligible_partners"])
     if _since(status, "credits_at", now) >= timedelta(hours=1):
         status["credits"] = verifier_credits()
         status["credits_at"] = na.utc_iso(now)

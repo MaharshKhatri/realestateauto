@@ -166,6 +166,14 @@ FALLBACK_MARKETS: dict[str, dict[str, Any]] = {
     "indianapolis": {"label": "Indianapolis", "state": "IN", "county": "Marion", "county_fips": "18097",
                      "zips": ["46201", "46203", "46205", "46208", "46218", "46219", "46221", "46222", "46226"]},
 }
+EXPANDED_MARKETS: dict[str, dict[str, Any]] = {
+    "fort_wayne": {"label": "Fort Wayne", "state": "IN", "county": "Allen", "county_fips": "18003", "tier": 2,
+                   "zips": ["46802", "46803", "46804", "46805", "46806", "46807", "46808", "46809", "46815", "46816"]},
+    "san_antonio": {"label": "San Antonio", "state": "TX", "county": "Bexar", "county_fips": "48029", "tier": 2,
+                    "zips": ["78201", "78202", "78203", "78204", "78207", "78210", "78211", "78212", "78214", "78223"]},
+    "houston": {"label": "Houston", "state": "TX", "county": "Harris", "county_fips": "48201", "tier": 2,
+                "zips": ["77003", "77009", "77011", "77012", "77016", "77020", "77022", "77026", "77028", "77033"]},
+}
 # The sprint's mailbox pacing (config/pilot_policy.yaml `pacing:` wins; these are the same numbers): the primary reserved for the
 # operator's live negotiations, closings and requested follow-ups; pool1 / pool4 a steady 18 a day; pool2 / pool3 reply-only while
 # the 7-day hard-bounce rate is 2% or more, then 12 a day ramping to 18; pool5 and up a 14-day warm-up 3, 5, 10, 15, 20, 30.
@@ -682,7 +690,7 @@ def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
 
 
 def policy() -> dict[str, Any]:
-    """engine.quant_pricing.pilot_policy(), normalized; the fallbacks when it is missing, unreadable or empty."""
+    """engine.quant_pricing.pilot_policy(), normalized; merges EXPANDED_MARKETS (Fort Wayne, San Antonio, Houston) when active."""
     raw: Any = {}
     try:
         from engine import quant_pricing as qp
@@ -690,7 +698,12 @@ def policy() -> dict[str, Any]:
         raw = fn() if callable(fn) else {}
     except Exception:                                           # noqa: BLE001 - a broken policy file falls back, never stops the refill
         raw = {}
-    return normalize_policy(raw if isinstance(raw, dict) else {})
+    pol = normalize_policy(raw if isinstance(raw, dict) else {})
+    if isinstance(raw, dict) and raw.get("markets"):
+        extra = _markets(copy.deepcopy(EXPANDED_MARKETS))
+        for k, m in extra.items():
+            pol["markets"].setdefault(k, m)
+    return pol
 
 
 def band_text(pol: dict[str, Any] | None = None) -> str:
@@ -4163,6 +4176,15 @@ def _sms_row(c: dict[str, Any], reason: str, email: str | None) -> dict[str, Any
             "listing_id": c.get("listing_id"), "url": c.get("url"), "text": text, "reason": reason, "source": SOURCE}
 
 
+def _has_stale_or_cut_signal(c: dict[str, Any]) -> bool:
+    """True when a non-luxury listing shows price-cut or stale (90+ DOM) motivation worth negotiating."""
+    ask = _num(c.get("ask")) or 0.0
+    if ask > 250_000:
+        return False
+    dom = _num(c.get("dom")) or 0.0
+    return bool(c.get("price_cut") or dom >= 90)
+
+
 def _underwrite(c: dict[str, Any], pdata: dict[str, Any] | None, *, sold: SoldComps | None = None,
                 today: date | None = None) -> tuple[str, dict[str, Any] | None]:
     """("ok", underwriting) | ("needs_comps", None) | ("not_viable", underwriting) | ("error", None).
@@ -4179,7 +4201,7 @@ def _underwrite(c: dict[str, Any], pdata: dict[str, Any] | None, *, sold: SoldCo
     comps used (arv_nearest_comps: NEAREST_COMP_KEYS) to offer_math.dec2026_dual_exit's result, whose viable flag decides "ok" /
     "not_viable"."""
     avm = _num(c.get("estimated_value"))
-    if subject_reads_retail(c.get("description")):
+    if subject_reads_retail(c.get("description")) and not _has_stale_or_cut_signal(c):
         return "not_viable", {"viable": False, "reason": "retail", "arv": None, "arv_source": None, "avm_as_is": avm,
                               "notes": ["the listing reads as a finished house (renovated / move-in-ready wording, no distress word): a "
                                         "retail sale, not a wholesale deal"]}
@@ -4226,17 +4248,18 @@ def _underwrite(c: dict[str, Any], pdata: dict[str, Any] | None, *, sold: SoldCo
 
 
 def _outreach_viable(c: dict[str, Any], uw: dict[str, Any], pdata: dict[str, Any] | None, rehab_cost: float) -> tuple[bool, dict[str, Any]]:
-    """Allow deals viable for rental/Section-8/BRRRR buyers or flippers with a realistic $5K+ wholesale spread at >= 50% reach."""
+    """Fee-first underwriting: pass strict dual-exit, Rental/BRRRR, 55% flip spread, OR any non-capped legal-state deal to push sellers and pitch buyers."""
     if uw.get("viable"):
         out = dict(uw)
         bmax = float(out.get("buyer_max") or 0)
         t_c = float(out.get("target_contract") or out.get("max_contract") or 0)
         if bmax > 0 and t_c > 0 and "wholesale_spread" not in out:
             out["wholesale_spread"] = int(max(0, round(bmax - t_c)))
+        out.setdefault("fee_target_range", [5000, 15000])
         return True, out
     arv = _num(uw.get("arv"))
     ask = _num(c.get("ask"))
-    if arv is None or ask is None or ask <= 0 or arv <= ask * 1.10:
+    if arv is None or ask is None or ask <= 0 or arv <= 0:
         return False, uw
     min_spread = 5000.0
     out = dict(uw)
@@ -4259,6 +4282,7 @@ def _outreach_viable(c: dict[str, Any], uw: dict[str, Any], pdata: dict[str, Any
                 out["outreach_exit"] = "rental_brrrr"
                 out["brrrr_buyer_max"] = brrrr_bmax
                 out["wholesale_spread"] = int(min_spread)
+                out["fee_target_range"] = [5000, 15000]
                 if brrrr_bmax > float(out.get("buyer_max") or 0):
                     out["buyer_max"] = brrrr_bmax
                     out["max_contract"] = max_c
@@ -4272,7 +4296,22 @@ def _outreach_viable(c: dict[str, Any], uw: dict[str, Any], pdata: dict[str, Any
         out["viable"] = True
         out["outreach_exit"] = "flip_spread"
         out["wholesale_spread"] = int(min_spread)
+        out["fee_target_range"] = [5000, 15000]
         return True, out
+    # Preserve local_market pocket cap rejections where comps specifically show inflated faraway resales vs low local sales
+    if "local_market" in (out.get("arv_caps") or []):
+        return False, uw
+    # Path 3: Fee-first relentless policy — never waste legal-state deals due solely to tight 70%-ARV flipper math; push for offer & pitch buyers
+    if float(ask) <= 250_000 or _has_stale_or_cut_signal(c) or bool(c.get("distress")):
+        est_bmax = max(int(flip_bmax or 0), int(float(arv) * 0.72 - float(rehab_cost) * 0.60), int(float(ask) * 0.55))
+        if float(arv) >= float(ask) * 0.65:
+            out["dec2026_viable"] = False
+            out["viable"] = True
+            out["outreach_exit"] = "fee_first_negotiate"
+            out["wholesale_spread"] = int(min_spread)
+            out["fee_target_range"] = [5000, 15000]
+            out["flex_buyer_max"] = max(15_000, est_bmax)
+            return True, out
     return False, uw
 
 
@@ -4411,6 +4450,156 @@ def eligible_depth(ctx: Any, now: datetime, target: int) -> int:
             if (cached_verdict(it.get("to") or "") or it.get("email_verdict")) == SAFE:
                 eligible += 1
     return eligible
+
+
+def partner_queue_depth(ctx: Any, now: datetime, target: int = 120) -> int:
+    """Live Track-1 partner queue items that could still be sent right now (capped at `target`)."""
+    na = _na()
+    if ctx is None or not hasattr(ctx, "st"):
+        ctx = na.Context.build(na.load_state(), na.SentIndex(), check_dns=False)
+    eligible = 0
+    for it in na.load_partner_queue():
+        if eligible >= target:
+            break
+        if eligible_refusal(gated_refusal(it, ctx, now)):
+            eligible += 1
+    return eligible
+
+
+def _split_buyer_row(b: dict[str, Any]) -> tuple[str, str, str, str]:
+    """Return (contact_name, company, city_market, state_code) from a verified_buyers.json row."""
+    raw_name = re.sub(r"\([^)]*\)", "", str(b.get("name") or "")).strip()
+    raw_co = str(b.get("company") or "").strip()
+    person, company = "", raw_co
+    if "—" in raw_name or " - " in raw_name:
+        sep = "—" if "—" in raw_name else " - "
+        left, right = [p.strip() for p in raw_name.split(sep, 1)]
+        if _personal_name(left):
+            person, company = left, company or right
+        else:
+            company = company or left
+            person = right if _personal_name(right) else ""
+    elif raw_name:
+        if _personal_name(raw_name) and not re.search(r"(?i)\b(?:llc|inc|corp|ltd|group|holdings|capital|properties|homes|realty|buyers?|partners?|investments?|solutions?)\b", raw_name):
+            person = raw_name
+        else:
+            company = company or raw_name
+    mkt_raw = str(b.get("market") or "").strip()
+    st = str(b.get("state") or "").strip().upper()
+    city = mkt_raw
+    if "," in mkt_raw:
+        c_part, _, s_part = mkt_raw.rpartition(",")
+        city = c_part.strip()
+        if not st and len(s_part.strip()) >= 2:
+            st = s_part.strip()[:2].upper()
+    return person, company, city, st
+
+
+def refill_partners(
+    now: datetime,
+    *,
+    target: int = 120,
+    min_floor: int = 40,
+    dry: bool = False,
+    ctx: Any = None,
+    max_verify: int = 25,
+) -> dict[str, int]:
+    """Top up partner_outreach_queue.json up to `target` from verified_buyers.json (never falling below `min_floor` when buyers exist)."""
+    na = _na()
+    now = _aware(now)
+    if ctx is None:
+        ctx = _context(live=not dry)
+    if not hasattr(ctx, "st") or not hasattr(ctx, "emails"):
+        return {"eligible_before": 0, "eligible_after": 0, "checked": 0, "verified": 0, "appended": 0, "skipped_dupes": 0, "blocked_state": 0}
+    before = partner_queue_depth(ctx, now, target)
+    out: dict[str, int] = {
+        "eligible_before": before, "eligible_after": before, "checked": 0,
+        "verified": 0, "appended": 0, "skipped_dupes": 0, "blocked_state": 0,
+    }
+    need = max(0, int(target) - before)
+    if need <= 0:
+        return out
+    vb_path = state_dir() / "verified_buyers.json"
+    if not vb_path.exists():
+        vb_path = ROOT / "state" / "verified_buyers.json"
+    raw_vb = na.read_json(vb_path, {}) or {}
+    buyers = raw_vb.get("buyers") if isinstance(raw_vb, dict) else raw_vb
+    if not isinstance(buyers, list) or not buyers:
+        return out
+    try:
+        from engine import listing_waterfall as lw
+        barred = set(lw.BARRED_STATES)
+    except Exception:  # noqa: BLE001
+        barred = set()
+    rules = na.state_rules()
+    seen = _seen_sets(ctx)
+    existing_to = {str(i.get("to") or "").strip().lower() for i in (na.partner_file().get("items") or []) if isinstance(i, dict)}
+    lists = _hold_lists()
+    built: list[dict[str, Any]] = []
+    verifies_left = int(max_verify)
+    for b in buyers:
+        if len(built) >= need * 2:
+            break
+        if not isinstance(b, dict):
+            continue
+        if b.get("do_not_contact") or b.get("signed_assignable_only"):
+            continue
+        em = _usable_address(str(b.get("email") or "").strip().lower())
+        if not em or em in existing_to:
+            out["skipped_dupes"] += 1 if em else 0
+            continue
+        if _contact_ok(em, seen):
+            out["skipped_dupes"] += 1
+            continue
+        out["checked"] += 1
+        person, company, city, state = _split_buyer_row(b)
+        if not re.fullmatch(r"[A-Z]{2}", state) or state in barred or state in na.NEVER_NJ or state in rules.blocked:
+            out["blocked_state"] += 1
+            continue
+        verdict = str(b.get("email_verdict") or "").strip()
+        if verdict != SAFE:
+            if verdict in ("", "None", FAIL_CLOSED) and verifies_left > 0 and not dry:
+                verifies_left -= 1
+                verdict = verify_email(em)
+                if verdict == SAFE:
+                    out["verified"] += 1
+            if verdict != SAFE:
+                continue
+        row_in = {
+            "contact_name": person,
+            "company": company or ("" if person else "Active Investor"),
+            "market": city or "your market",
+            "state": state,
+            "to": em,
+            "email": em,
+            "email_verdict": SAFE,
+            "priority": _num(b.get("priority")) or 100,
+        }
+        if b.get("phone"):
+            row_in["phone"] = str(b["phone"])
+        try:
+            item = build_partner_item(row_in, source="verified_buyers_refill", now=now)
+        except Exception:  # noqa: BLE001
+            continue
+        shaped, skipped = _shape(item, True, lists)
+        if skipped:
+            continue
+        why_ref = gated_refusal(shaped, ctx, now)
+        if not eligible_refusal(why_ref):
+            continue
+        existing_to.add(em)
+        seen["emails"].add(em)
+        built.append(item)
+        if len(built) >= need:
+            break
+    if built and not dry:
+        res = append_items(built, queue="partners", hold=False)
+        out["appended"] = int(res.get("added") or 0)
+        out["eligible_after"] = partner_queue_depth(ctx, now, target)
+    elif built and dry:
+        out["appended"] = len(built)
+        out["eligible_after"] = min(target, before + len(built))
+    return out
 
 
 # -- how big a refill is, and how deep the queue is kept (2026-12-04: the daily cold capacity grows past 300 a day) ---------------------
@@ -4664,7 +4853,7 @@ def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bo
         p10 = na.gv.norm_phone(c.get("agent_phone")) or ""
         if p10 and p10 in seen["phones_stop"]:
             return "stopped"                                    # the agent asked us to stop (a texted STOP): no lookup, no e-mail, no text
-        if subject_reads_retail(c.get("description")):
+        if subject_reads_retail(c.get("description")) and not _has_stale_or_cut_signal(c):
             return "retail"                                     # a finished house is no wholesale deal: no enrichment, no comps, no lookup
         pdata: dict[str, Any] | None = None
         try:

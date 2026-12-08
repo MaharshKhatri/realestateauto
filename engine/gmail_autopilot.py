@@ -40,6 +40,7 @@ import random
 import re
 import smtplib
 import threading
+import time
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta
 from email import message_from_bytes, policy
@@ -380,30 +381,39 @@ class Mailbox:
         self.uidvalidity = 0
 
     def __enter__(self) -> "Mailbox":
-        try:
-            self.imap = (_imap_factory or _default_imap)()
-        except OSError as exc:              # includes ssl.SSLCertVerificationError (macOS without certificates)
-            why = explain(exc, self.user, "imap.gmail.com")
-            raise GmailError(f"can't reach Gmail: {why}" if "CERTIFICATE" not in str(exc).upper() else why) from exc
-        try:
-            self.imap.login(self.user, self.password)
-        except imaplib.IMAP4.error as exc:
-            raise GmailError("Gmail refused the sign-in: check the Gmail address and the 16-letter app password "
-                             f"in My Setup ({exc})") from exc
-        box = self.mailbox or _cfg().get("mailbox", "INBOX")
-        if box == "\\Sent":
-            box = self._special("\\Sent") or "[Gmail]/Sent Mail"
-        elif box == "\\All":
-            box = self._special("\\All") or "[Gmail]/All Mail"
-        typ, _ = self.imap.select(_quote_box(box), readonly=True)
-        if typ != "OK":
-            raise GmailError("Gmail would not open the inbox")
-        _, val = self.imap.response("UIDVALIDITY")
-        try:
-            self.uidvalidity = int((val or [b"0"])[0] or 0)
-        except (TypeError, ValueError):
-            self.uidvalidity = 0
-        return self
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            try:
+                self.imap = (_imap_factory or _default_imap)()
+                try:
+                    self.imap.login(self.user, self.password)
+                except imaplib.IMAP4.error as exc:
+                    self.__exit__()
+                    raise GmailError("Gmail refused the sign-in: check the Gmail address and the 16-letter app password "
+                                     f"in My Setup ({exc})") from exc
+                box = self.mailbox or _cfg().get("mailbox", "INBOX")
+                if box == "\\Sent":
+                    box = self._special("\\Sent") or "[Gmail]/Sent Mail"
+                elif box == "\\All":
+                    box = self._special("\\All") or "[Gmail]/All Mail"
+                typ, _ = self.imap.select(_quote_box(box), readonly=True)
+                if typ != "OK":
+                    self.__exit__()
+                    raise GmailError("Gmail would not open the inbox")
+                _, val = self.imap.response("UIDVALIDITY")
+                try:
+                    self.uidvalidity = int((val or [b"0"])[0] or 0)
+                except (TypeError, ValueError):
+                    self.uidvalidity = 0
+                return self
+            except (TimeoutError, OSError, imaplib.IMAP4.abort) as exc:
+                self.__exit__()
+                last_exc = exc
+                if attempt == 0:
+                    time.sleep(0.5)
+                    continue
+        why = explain(last_exc, self.user, "imap.gmail.com")
+        raise GmailError(f"can't reach Gmail: {why}" if "CERTIFICATE" not in str(last_exc).upper() else why) from last_exc
 
     def _special(self, flag: str) -> str | None:
         """The mailbox carrying a special-use flag (RFC 6154), e.g. Gmail's Sent folder in any interface language."""
@@ -422,15 +432,26 @@ class Mailbox:
     def __exit__(self, *exc: Any) -> None:
         for step in ("close", "logout"):
             try:
-                getattr(self.imap, step)()
+                if self.imap is not None:
+                    getattr(self.imap, step)()
             except Exception:          # noqa: BLE001 - closing a dead connection must not hide the real error
                 pass
+        self.imap = None
 
     def search(self, after_uid: int, since: date) -> list[int]:
-        if after_uid:
-            typ, data = self.imap.uid("SEARCH", None, "UID", f"{after_uid + 1}:*")
-        else:
-            typ, data = self.imap.uid("SEARCH", None, "SINCE", since.strftime("%d-%b-%Y"))
+        for attempt in range(2):
+            try:
+                if after_uid:
+                    typ, data = self.imap.uid("SEARCH", None, "UID", f"{after_uid + 1}:*")
+                else:
+                    typ, data = self.imap.uid("SEARCH", None, "SINCE", since.strftime("%d-%b-%Y"))
+                break
+            except (TimeoutError, OSError, imaplib.IMAP4.abort):
+                if attempt == 0:
+                    self.__exit__()
+                    self.__enter__()
+                    continue
+                raise
         if typ != "OK":
             raise GmailError("Gmail search failed")
         uids = [int(x) for x in (data[0] or b"").split() if x.isdigit()]
@@ -440,7 +461,16 @@ class Mailbox:
         out: dict[int, bytes] = {}
         for i in range(0, len(uids), 100):
             chunk = ",".join(str(u) for u in uids[i:i + 100])
-            typ, data = self.imap.uid("FETCH", chunk, f"(UID {what})")
+            for attempt in range(2):
+                try:
+                    typ, data = self.imap.uid("FETCH", chunk, f"(UID {what})")
+                    break
+                except (TimeoutError, OSError, imaplib.IMAP4.abort):
+                    if attempt == 0:
+                        self.__exit__()
+                        self.__enter__()
+                        continue
+                    raise
             if typ != "OK":
                 raise GmailError("Gmail fetch failed")
             for item in data or []:

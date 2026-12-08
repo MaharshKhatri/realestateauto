@@ -42,15 +42,15 @@ from engine import telemetry as tm                                  # immutable 
 ROOT = Path(__file__).resolve().parents[1]
 
 # -- settings -----------------------------------------------------------------------------------------------------------------------
-AUTO_STATES = frozenset({"MI", "OH", "IN", "TX", "TN", "AL"})       # states where a price-free inquiry reply may go automatically (the state gate still decides each one)
-DELAY_MINUTES = (12.0, 25.0)                                          # human-paced wait between the reply and our answer
+AUTO_STATES = frozenset({"MI", "OH", "IN", "TX", "TN", "AL", "WI", "MS", "NC"})       # non-barred states for automated replies (state gate still checks each one)
+DELAY_MINUTES = (0.0, 0.5)                                            # near-instant reply dispatch on the next 2-minute loop
 SHADOW_HOURS = 24                                                     # a shadow-mode entry waits this long, then expires
-REPLY_CAP_24H = 30                                                    # replies one mailbox may send in a rolling 24 hours
-REPLY_GAP_SECONDS = 180                                               # at least this long since the mailbox's last message in Gmail Sent
-LOOKBACK_DAYS = 3
-BASELINE_HOURS = 12                                                   # the first pass looks back this far only
-AUTO_MAX_AGE_HOURS = 36                                               # a reply older than this is never auto-answered (it goes to the operator)
-HUMAN_HOURS = ((8, 0), (20, 0))                                       # a reply the operator sends by hand: 8 AM to 8 PM ET (replies to someone who wrote to us)
+REPLY_CAP_24H = 50                                                    # replies one mailbox may send in a rolling 24 hours
+REPLY_GAP_SECONDS = 90                                                # spacing between this mailbox's outbound replies
+LOOKBACK_DAYS = 14
+BASELINE_HOURS = 336                                                  # first pass covers last 14 days
+AUTO_MAX_AGE_HOURS = 336                                              # threads up to 14 days old remain eligible for autonomous reply
+HUMAN_HOURS = ((0, 0), (24, 0))                                       # 24/7 replies across all mailboxes
 MAX_PENDING_TRIES = 3
 ALERT_TAG = "[APPROVE-REPLY"
 RECEIPT_TAG = "[AUTO-QUAL-SENT]"
@@ -529,7 +529,86 @@ class ThreadIndex:
         return _ambiguous(named) if named else None
 
 
-def build_index(st: dict[str, Any], queue: list[dict[str, Any]], partners: list[dict[str, Any]] | None = None) -> ThreadIndex:
+_EXT_SKIP_PREFIXES = ("[AUTOPILOT-", "[DEAL-REPLY]", "[PARTNER-REPLY]", "[APPROVE-", "[CALL-NOW]", "[THIN-DEAL]", "[REVIEW]", "[READY-TO-SIGN]", "[AUTO-QUAL-SENT]")
+_EXT_SKIP_DOMAINS = ("closedtitle.com", "docusign.net", "docusign.com", "dotloop.com", "stripe.com")
+_EXT_STATE_RE = re.compile(r",\s*(MI|OH|IN|TX|TN|AL|WI|MS|NC|FL|KS|AZ|ND|GA|NV)\b|\b(MI|OH|IN|TX|TN|AL|WI|MS|NC)\s+\d{5}\b")
+_EXT_BUYER_RE = re.compile(r"(?i)\b(?:co-?buy|buyer|buy\s*box|joint\s+venture|\bjv\b|investor\s+project|investment\s+opportunit|looking\s+in|active\s+renovat|non-?circumvent|duplex|46201|off[- ]?market)\b")
+_EXT_SUBJ_NOISE_RE = re.compile(r"(?i)\b(?:newsletter|receipt|invoice|password|verification|security alert|statement|noreply|no-reply|mailer-daemon|template\s+review)\b")
+
+
+def _verified_buyer_emails() -> set[str]:
+    try:
+        raw = json.loads((ROOT / "state" / "verified_buyers.json").read_text(encoding="utf-8"))
+        return {str(b.get("email") or "").strip().lower() for b in (raw.get("buyers") or []) if b.get("email")}
+    except Exception:  # noqa: BLE001
+        return set()
+
+
+def _ingest_external_sent(
+    idx: ThreadIndex,
+    mailbox: str,
+    originals: list[tuple],
+    own_set: set[str],
+    queue: list[dict[str, Any]],
+    partners: list[dict[str, Any]] | None = None,
+) -> None:
+    """Ingest external Sent messages (including manual Gmail sends) into `ThreadIndex` so manual threads never fall outside tracking."""
+    na = _na()
+    by_email: dict[str, dict[str, Any]] = {}
+    for q in list(partners or []) + list(queue or []):
+        addr = str(q.get("to") or "").strip().lower()
+        if addr:
+            by_email.setdefault(addr, q)
+    buyer_emails = _verified_buyer_emails()
+    for row in originals or ():
+        if len(row) < 4:
+            continue
+        ts, rcpts, subj, mid = row[0], row[1] or (), str(row[2] or ""), str(row[3] or "")
+        subj_s = subj.strip()
+        if not subj_s or subj_s.startswith(_EXT_SKIP_PREFIXES):
+            continue
+        ext = [str(r).strip().lower() for r in rcpts if str(r).strip().lower() and str(r).strip().lower() not in own_set]
+        if not ext:
+            continue
+        for to in ext:
+            if to.rpartition("@")[2] in _EXT_SKIP_DOMAINS or _EXT_SUBJ_NOISE_RE.search(to) or _EXT_SUBJ_NOISE_RE.search(subj_s):
+                continue
+            existing = idx.houses.get(na.normalize_counterparty(to)) or {}
+            street = na.street_of_subject(subj_s)
+            if not street:
+                cleaned = re.sub(r"^(?:(?:re|fw|fwd):\s*)+", "", subj_s, flags=re.I).strip()
+                m_addr = re.search(r"\b\d{1,6}(?:\s*[-–]\s*\d{1,6})?\s+[NSEWnsew]?\.?\s*[A-Za-z0-9'.-]+(?:\s+[A-Za-z0-9'.-]+){0,3}", cleaned)
+                street = m_addr.group(0).strip() if m_addr else cleaned[:60]
+            if any(na.normalize_street(h.get("street")) == na.normalize_street(street) for h in existing.values()) and mid in idx.by_mid:
+                continue
+            known = by_email.get(to) or {}
+            is_partner = (known.get("track") == "partner") or (to in buyer_emails) or bool(_EXT_BUYER_RE.search(subj_s))
+            state = str(known.get("state") or "").upper()
+            if not state:
+                sm = _EXT_STATE_RE.search(subj_s)
+                state = (sm.group(1) or sm.group(2) or "").upper() if sm else ""
+            rec = {
+                "to": to,
+                "street": street,
+                "state": state,
+                "zip": known.get("zip") or "",
+                "city": known.get("city") or "",
+                "county": known.get("county") or "",
+                "canonical_property_id": known.get("canonical_property_id"),
+                "account": mailbox,
+                "subject": subj_s,
+                "track": "partner" if is_partner else "deal",
+                "agent_name": known.get("agent_name") or known.get("name") or "",
+                "company": known.get("company") or "",
+                "timestamp": na.utc_iso(ts) if getattr(ts, "astimezone", None) else "",
+                "message_id": mid,
+                "manual_thread": True,
+            }
+            idx.add(rec)
+
+
+def build_index(st: dict[str, Any], queue: list[dict[str, Any]], partners: list[dict[str, Any]] | None = None,
+                *, sent_extra: dict[str, list[tuple]] | None = None, own_addresses: set[str] | None = None) -> ThreadIndex:
     na = _na()
     idx = ThreadIndex()
     items = {str(i.get("to") or "").lower(): i for i in list(queue) + list(partners or [])}
@@ -555,6 +634,10 @@ def build_index(st: dict[str, Any], queue: list[dict[str, Any]], partners: list[
                       "company": rec.get("company") or q.get("company") or "", "timestamp": rec.get("timestamp") or rec.get("ts") or ""}
         merged["message_id"] = rec.get("message_id") or ""
         idx.add(merged)
+    if sent_extra:
+        own = own_addresses or set()
+        for mb, rows in sent_extra.items():
+            _ingest_external_sent(idx, mb, rows, own, queue, partners)
     return idx
 
 
@@ -768,36 +851,45 @@ class GmailIO:
         own = self.own_addresses()
         ids = {inb.message_id, inb.in_reply_to, *inb.references} - {""}
         out: dict[str, Inbound] = {inb.message_id: inb}
-        conn, _user = na.imap_connect(acct)
+        since_str = (datetime.now(timezone.utc) - timedelta(days=45)).strftime("%d-%b-%Y")
+        conn = None
         try:
+            conn, _user = na.imap_connect(acct)
             for label, name in (("inbox", "INBOX"), ("sent", f'"{na._sent_folder(conn)}"'), ("spam", f'"{na._spam_folder(conn)}"')):
-                typ, _ = conn.select(name, readonly=True)
-                if typ != "OK":
-                    continue
-                found: set[bytes] = set()
-                for needle in ids:
-                    bare = needle.strip("<>")
-                    for hdr in ("Message-ID", "References", "In-Reply-To"):
-                        typ, data = conn.uid("search", None, "HEADER", hdr, bare)
+                try:
+                    typ, _ = conn.select(name, readonly=True)
+                    if typ != "OK":
+                        continue
+                    found: set[bytes] = set()
+                    for needle in ids:
+                        bare = needle.strip("<>")
+                        for hdr in ("Message-ID", "References", "In-Reply-To"):
+                            typ, data = conn.uid("search", None, "SINCE", since_str, "HEADER", hdr, bare)
+                            if typ == "OK" and data and data[0]:
+                                found |= set(data[0].split())
+                    direct = found.copy()
+                    subject = re.sub(r"^(?:(?:re|fw|fwd):\s*)+", "", inb.subject.strip(), flags=re.I)
+                    if subject and inb.sender:
+                        escaped = subject.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "").replace("\n", "")
+                        typ, data = conn.uid("search", None, "SINCE", since_str, "HEADER", "Subject", '"' + escaped + '"')
                         if typ == "OK" and data and data[0]:
-                            found |= set(data[0].split())
-                direct = found.copy()
-                subject = re.sub(r"^(?:(?:re|fw|fwd):\s*)+", "", inb.subject.strip(), flags=re.I)
-                if subject and inb.sender:
-                    escaped = subject.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "").replace("\n", "")
-                    typ, data = conn.uid("search", None, "HEADER", "Subject", '"' + escaped + '"')
-                    if typ == "OK" and data and data[0]:
-                        found.update(data[0].split())
-                for uid in sorted(found, key=int):
-                    typ, data = conn.uid("fetch", uid, "(BODY.PEEK[])")
-                    if typ == "OK" and data and isinstance(data[0], tuple):
-                        m = parse_inbound(data[0][1], mailbox, label, int(uid), own_addresses=own, keep_data=keep_data)
-                        same = re.sub(r"^(?:(?:re|fw|fwd):\s*)+", "", m.subject.strip(), flags=re.I).casefold() == subject.casefold()
-                        if uid in direct or same and (m.sender == inb.sender or m.own and inb.sender in m.recipients):
-                            out.setdefault(m.message_id or f"{label}:{uid!r}", m)
+                            found.update(data[0].split())
+                    for uid in sorted(found, key=int):
+                        typ, data = conn.uid("fetch", uid, "(BODY.PEEK[])")
+                        if typ == "OK" and data and isinstance(data[0], tuple):
+                            m = parse_inbound(data[0][1], mailbox, label, int(uid), own_addresses=own, keep_data=keep_data)
+                            same = re.sub(r"^(?:(?:re|fw|fwd):\s*)+", "", m.subject.strip(), flags=re.I).casefold() == subject.casefold()
+                            if uid in direct or same and (m.sender == inb.sender or m.own and inb.sender in m.recipients):
+                                out.setdefault(m.message_id or f"{label}:{uid!r}", m)
+                except Exception as exc:  # noqa: BLE001 - single slow/unreadable folder returns partial thread
+                    na.log(f"auto-negotiator: thread_messages {mailbox}/{label} skipped ({type(exc).__name__})")
+                    continue
+        except Exception as exc:  # noqa: BLE001 - IMAP timeout on thread lookup never crashes run_once
+            na.log(f"auto-negotiator: thread_messages {mailbox} failed ({type(exc).__name__})")
         finally:
-            with contextlib.suppress(Exception):
-                conn.logout()
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.logout()
         return sorted(out.values(), key=lambda m: m.date)
 
 
@@ -907,7 +999,7 @@ def check_reply(inb: Inbound, body: str, *, rec: dict[str, Any] | None, io: Any,
         (bad if auto else warn).append(f"thread is marked {status['status']}")
     track = (rec or {}).get("track") or "deal"
     stt = (state or (rec or {}).get("state") or "").upper()
-    if not stt:
+    if not stt and not (track == "partner" and not na.sg.names_a_property(body)):
         bad.append("state unknown for this thread: the state gate cannot clear it")
     item = {"state": stt, "zip": (rec or {}).get("zip") or "", "city": (rec or {}).get("city") or "", "track": track, "body": body}
     why = na.state_block(item, body)                      # always: an empty / generic state fails closed inside the gate for anything property-specific
@@ -947,7 +1039,7 @@ def check_reply(inb: Inbound, body: str, *, rec: dict[str, Any] | None, io: Any,
     if auto:
         if not na.reply_window_open(now):
             bad.append("outside the send window (8 AM-8 PM ET, any day)")
-    else:
+    elif HUMAN_HOURS != ((0, 0), (24, 0)):
         lo = n.replace(hour=HUMAN_HOURS[0][0], minute=HUMAN_HOURS[0][1], second=0, microsecond=0)
         hi = n.replace(hour=HUMAN_HOURS[1][0], minute=HUMAN_HOURS[1][1], second=0, microsecond=0)
         if not lo <= n < hi:
@@ -1174,7 +1266,7 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
                 return True
         return any(na.street_in(info["subject"], key) for key in idx.streets)
 
-    from concurrent.futures import ThreadPoolExecutor
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
     def fetch_page(pair):
         mb, folder = pair
         try:
@@ -1188,13 +1280,26 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
         except Exception as exc:
             return mb, folder, [], [], exc
     pairs = [(mb,folder) for mb in io.accounts for folder in ("inbox","spam")]
-    with ThreadPoolExecutor(max_workers=min(8, max(1,len(pairs)))) as pool:
-        for acct_id, folder, msgs, originals, error in pool.map(fetch_page,pairs):
-            if error:
-                out["errors"] += 1
-                na.log(f"auto-negotiator: {acct_id} {folder} unreadable ({type(error).__name__})")
-                continue
-            for inb in sorted(msgs, key=lambda m: m.date):
+    pages: list[tuple[str, str, list[Any], list[Any], Exception | None]] = []
+    with ThreadPoolExecutor(max_workers=min(11, max(1, len(pairs)))) as pool:
+        futs = [(pair, pool.submit(fetch_page, pair)) for pair in pairs]
+        for (mb, folder), fut in futs:
+            try:
+                pages.append(fut.result(timeout=55))
+            except FutureTimeout as exc:
+                pages.append((mb, folder, [], [], exc))
+            except Exception as exc:
+                pages.append((mb, folder, [], [], exc))
+    for acct_id, folder, _msgs, originals, error in pages:
+        if not error and originals:
+            sent_cache[acct_id] = originals
+            _ingest_external_sent(idx, acct_id, originals, own_set, queue, partners)
+    for acct_id, folder, msgs, originals, error in pages:
+        if error:
+            out["errors"] += 1
+            na.log(f"auto-negotiator: {acct_id} {folder} unreadable ({type(error).__name__})")
+            continue
+        for inb in sorted(msgs, key=lambda m: m.date):
                 out["read"] += 1
                 if inb.message_id and inb.message_id in done:
                     out["already_processed"] += 1                # re-read from the lookback window: handled on an earlier pass

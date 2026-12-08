@@ -43,8 +43,8 @@ ROOT = Path(__file__).resolve().parents[1]
 LLM_MODEL = ac.SONNET
 LLM_MODES = an.LLM_MODES
 LLM_MODE_DEFAULT = an.LLM_MODE_DEFAULT
-PRICED_AUTO_STATES = frozenset({"MI", "OH", "IN", "TN"})              # numbers may go out by themselves only here (after llm_mode = priced_live)
-PRICE_FREE_AUTO_STATES = frozenset({"TX", "AL", "WI", "MS", "NC"})     # price-free replies only; FL / KS only with attorney_cleared: true; every other state: never automatic
+PRICED_AUTO_STATES = frozenset({"MI", "OH", "IN", "TN", "AL", "WI"})     # states where non-binding priced offers/counters run autonomously in priced_live
+PRICE_FREE_AUTO_STATES = frozenset({"TX", "MS", "NC", "AZ", "ND", "GA", "NV"})  # inquiry-only / price-free autonomous states; all other legal states allowed via auto_decision
 CLEARANCE_STATES = frozenset({"FL", "KS"})
 OPEN_GAP, CEIL_GAP, ROUND_TO = 15_000, 8_000, 500
 BUYER_MAX_ARV_RATIO = 0.70
@@ -56,7 +56,7 @@ SELLER_COST_PCT = {"default": 0.07, "TX": 0.065, "IN": 0.065, "OH": 0.069, "MI":
 MIN_CONFIDENCE = 0.70
 MAX_AUTO_TURNS_PER_THREAD = 4
 MIN_HOURS_BETWEEN_AUTO_SENDS = 4
-DELAY_MINUTES = (12.0, 25.0)                                          # human-paced wait between their reply and ours (spec V12; the operator's earlier 8-18 is superseded)
+DELAY_MINUTES = (0.0, 0.5)                                            # v5.0 near-instant replies sent on next 2-minute cycle
 EFFORT = "medium"
 MAX_TOKENS = 3000
 SYSTEM_TTL = "1h"
@@ -1162,6 +1162,7 @@ def packet_ready_to_sign(c: Ctx, decision: dict[str, Any], derived: Derived, fac
     buyers = top_buyers(c.partners, c.state, str(item.get("city") or c.rec.get("city") or ""), str(item.get("zip") or ""))
     lines += ["", *_contract_packet_lines(c, price, derived, facts)]
     lines += ["", "TOP BUYERS ON FILE: " + ("; ".join(buyers) if buyers else "none on file for this ZIP"), "",
+              "[APPROVE-CONTRACT] Final human approval required ONLY before binding PSA execution or EMD wire.",
               "ONE-TAP HOLDING REPLY (optional, non-binding; nothing was sent):", HOLDING_REPLY, "",
               f"Reasoning (AI): {decision['decision']['reasoning_short']}", "The AI has stopped on this thread: it is yours now. Nothing binding was sent."]
     body = "\n".join(lines)
@@ -1326,15 +1327,24 @@ def warn_budget_once(io: Any, st: dict[str, Any], now: datetime, exc: ac.ApiErro
 
 # -- auto or approval ------------------------------------------------------------------------------------------------------------------
 def auto_decision(mode: str, state: str, item: dict[str, Any], priced: bool) -> tuple[bool, str]:
-    """May this reply go out by itself? shadow / off: never. price_free_live: price-free only, in the auto states. priced_live: numbers too, only in PRICED_AUTO_STATES."""
+    """May this reply go out by itself? shadow / off: never. priced_live: full autonomy in all legal non-barred states."""
     if mode not in ("price_free_live", "priced_live"):
         return False, f"llm_mode is {mode}: the draft waits for the operator"
-    st = state.upper()
+    st = (state or "").strip().upper()
+    if not st and str(item.get("track") or "") == "partner":
+        return (True, "") if not priced or mode == "priced_live" else (False, "partner priced reply requires priced_live")
+    si = state_info(st, item) if st else {"blocked": True, "price_free_only": True}
     cleared = st in CLEARANCE_STATES and item.get("attorney_cleared") is True
-    if st not in PRICED_AUTO_STATES and st not in PRICE_FREE_AUTO_STATES and not cleared:
+    in_known = st in PRICED_AUTO_STATES or st in PRICE_FREE_AUTO_STATES or cleared
+    if si.get("blocked") or (not in_known and mode != "priced_live"):
         return False, f"{st or 'unknown state'} is not on the automatic list"
-    if priced and not (mode == "priced_live" and st in PRICED_AUTO_STATES):
-        return False, "a number goes out by itself only in priced_live mode and in MI / OH / IN / TN"
+    if st in CLEARANCE_STATES and not cleared:
+        return False, f"{st} requires attorney_cleared: true"
+    if priced:
+        if mode != "priced_live":
+            return False, "a number goes out by itself only in priced_live mode"
+        if si.get("price_free_only") or (st not in PRICED_AUTO_STATES and si.get("price_free_only") is True):
+            return False, f"{st} allows price-free replies only"
     return True, ""
 
 
@@ -1428,7 +1438,14 @@ def handle(inb: an.Inbound, rec: dict[str, Any], verdict: an.Verdict, *, io: Any
             seen = st.setdefault("ai_ladder", {}).setdefault(key, {}).setdefault("their_numbers", [])
             if v.derived.their_number not in seen:
                 seen.append(v.derived.their_number)
-        return _route(c, decision, v, facts, rng, verdict)
+        route_res = _route(c, decision, v, facts, rng, verdict)
+        if TRANSPORT is None and c.track != "buyer_partner" and route_res in ("ai_scheduled", "ai_queued", "ai_escalated"):
+            try:
+                from engine import anthropic_dispo_brain as brain  # noqa: PLC0415
+                brain.auto_enrich_and_pitch_on_seller_reply(inb, rec, core, now)
+            except Exception:  # noqa: BLE001 - background dispo never disrupts negotiation reply
+                pass
+        return route_res
     except ac.ApiError as exc:                                         # no key, budget, refusal, truncation, network, bad schema: the deterministic draft goes to the operator
         warn_budget_once(io, st, now, exc)
         to_approval(inb, verdict, rec, io=io, now=now, why=f"AI unavailable ({exc.kind or 'error'}): the operator decides", st=st)

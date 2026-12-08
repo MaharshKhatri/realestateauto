@@ -145,4 +145,14 @@ def observe(inb, rec, history, now, *, triaged=None):
         bandit_optimizer.log("walkthrough",d,root,inb.message_id,now)
     if role=="buyer" and d["buyers"].get(inb.sender,{}).get("confirmation_message_id")==inb.message_id:
         bandit_optimizer.log("buyer_match",d,root,inb.message_id,now)
-    return bool(role == "buyer" or actions or urgent or d.get("stage") == "DEAD")
+    if role == "buyer" and actions:
+        try:
+            from engine import desk_dispatch  # noqa: PLC0415
+            desk_dispatch.dispatch(now, limit=4)
+        except Exception:  # noqa: BLE001
+            pass
+    if role == "buyer":
+        buyer_state = d.get("buyers", {}).get(inb.sender, {})
+        if not actions and not buyer_state.get("withdrawn"):
+            return False
+    return bool(actions or urgent or d.get("stage") == "DEAD" or (role == "buyer" and (actions or b.get("withdrawn"))))

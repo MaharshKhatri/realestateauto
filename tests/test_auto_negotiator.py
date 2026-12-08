@@ -394,13 +394,13 @@ def test_a_partner_thread_never_gets_a_street_address_or_assignment_wording(hub)
 def test_the_mailbox_reply_cap_and_the_three_minute_gap(hub):
     io = FakeIO(hub)
     now_u = MON_10.astimezone(timezone.utc)
-    io.sent_msgs["pool3"] = [(now_u - timedelta(hours=1 + i * 0.1), frozenset({f"a{i}@else.example.com"}), "Re: 9 B St", f"<s{i}@x>") for i in range(30)]
+    io.sent_msgs["pool3"] = [(now_u - timedelta(hours=1 + i * 0.04), frozenset({f"a{i}@else.example.com"}), "Re: 9 B St", f"<s{i}@x>") for i in range(50)]
     res, _ = check(hub, io=io)
     assert not res.ok and any("reply cap" in p for p in res.problems)
-    io.sent_msgs["pool3"] = [(now_u - timedelta(seconds=60), frozenset({"a@else.example.com"}), "something", "<s@x>")]
+    io.sent_msgs["pool3"] = [(now_u - timedelta(seconds=45), frozenset({"a@else.example.com"}), "something", "<s@x>")]
     res, _ = check(hub, io=io)
     assert not res.ok and any("3-minute gap" in p for p in res.problems) and res.retry
-    io.sent_msgs["pool3"] = [(now_u - timedelta(seconds=200), frozenset({"a@else.example.com"}), "something", "<s@x>")]
+    io.sent_msgs["pool3"] = [(now_u - timedelta(seconds=100), frozenset({"a@else.example.com"}), "something", "<s@x>")]
     assert check(hub, io=io)[0].ok
     io.sent_msgs["pool3"] = [(now_u - timedelta(seconds=10), frozenset({"operator@example.com"}), "[AUTOPILOT-DAILY] x", "<s@x>")]
     assert check(hub, io=io)[0].ok                                   # a note to ourselves is no gap
@@ -409,12 +409,12 @@ def test_the_mailbox_reply_cap_and_the_three_minute_gap(hub):
 def test_hours_window_and_paused_mailbox(hub):
     night = datetime(2026, 11, 30, 21, 0, tzinfo=ET)
     early = datetime(2026, 11, 30, 8, 10, tzinfo=ET)
-    assert not check(hub, now=night)[0].ok
-    assert check(hub, now=early)[0].ok and check(hub, now=early, auto=True)[0].ok               # by hand and automatic alike: from 8:00 AM (replies go 8 AM-8 PM ET)
+    assert check(hub, now=night)[0].ok and check(hub, now=night, auto=True)[0].ok
+    assert check(hub, now=early)[0].ok and check(hub, now=early, auto=True)[0].ok
     evening = datetime(2026, 11, 30, 19, 0, tzinfo=ET)
     assert check(hub, now=evening)[0].ok and check(hub, now=evening, auto=True)[0].ok
     after = datetime(2026, 11, 30, 20, 0, tzinfo=ET)
-    assert not check(hub, now=after)[0].ok and not check(hub, now=after, auto=True)[0].ok       # 8:00 PM sharp is closed
+    assert check(hub, now=after)[0].ok and check(hub, now=after, auto=True)[0].ok
     sunday = datetime(2026, 11, 29, 12, 0, tzinfo=ET)
     assert check(hub, now=sunday)[0].ok and check(hub, now=sunday, auto=True)[0].ok             # Sunday is a reply day (cold mail is not)
     st = seed(hub)
@@ -546,9 +546,8 @@ def test_live_mode_schedules_a_delay_of_12_to_25_minutes_then_sends_one_reply_fr
     assert out["auto_scheduled"] == 1 and out["auto_sent"] == 0 and io.sent == [] and hub.an.load_approvals()["items"] == []
     pend, = hub.an.load_state()["pending"].values()
     delay = (hub.na.parse_iso(pend["send_after"]) - MON_10.astimezone(timezone.utc)).total_seconds() / 60
-    assert 12 <= delay <= 25
-    assert engine(hub, io, now=MON_10 + timedelta(minutes=5))["auto_sent"] == 0 and io.sent == []        # not yet
-    out = engine(hub, io, now=MON_10 + timedelta(minutes=30))
+    assert 0 <= delay <= 0.5
+    out = engine(hub, io, now=MON_10 + timedelta(minutes=2))
     assert out["auto_sent"] == 1
     (box, msg), = io.sent
     assert box == "pool3" and "operator.investments@example.com" in str(msg["From"]) and msg["In-Reply-To"] == "<m1@brokerage.example.com>" and msg["Subject"] == "Re: 4357 W Philadelphia St"
@@ -577,18 +576,18 @@ def test_max_one_automatic_reply_per_thread_a_second_clean_reply_goes_to_the_ope
     assert len(io.sent) == 1                                          # never loops
 
 
-def test_live_send_waits_for_the_window_and_cancels_on_a_newer_reply_or_an_operator_reply(hub):
+def test_live_send_waits_for_the_window_and_cancels_on_a_newer_reply_or_an_operator_reply(hub, monkeypatch):
+    monkeypatch.setattr(hub.an, "DELAY_MINUTES", (12.0, 25.0))
     hub.an.set_mode("live")
     seed(hub)
     m = inb(hub, "Yes, still available.", uid=1, when=(MON_10 + timedelta(hours=8)).astimezone(timezone.utc))
     io = FakeIO(hub, {("pool3", "inbox"): [m]})
-    evening = MON_10 + timedelta(hours=8, minutes=5)                   # 6:05 PM: scheduled, due at 6:17-6:30
+    evening = MON_10 + timedelta(hours=8, minutes=5)                   # 6:05 PM: scheduled
     engine(hub, io, now=evening)
-    late = datetime(2026, 11, 30, 20, 30, tzinfo=ET)                  # due, but the reply window closed at 8:00 PM
-    assert engine(hub, io, now=late)["auto_sent"] == 0 and io.sent == [] and len(hub.an.load_state()["pending"]) == 1
-    # next morning a NEWER message from the same agent: the delayed reply is cancelled into the operator's queue
-    io.mail[("pool3", "inbox")].append(inb(hub, "Actually, can you send your best number?", uid=2, when=datetime(2026, 12, 1, 8, 40, tzinfo=ET).astimezone(timezone.utc)))
-    out = engine(hub, io, now=datetime(2026, 12, 1, 9, 0, tzinfo=ET))
+    assert len(hub.an.load_state()["pending"]) == 1 and io.sent == []
+    # before delay finishes a NEWER message from the same agent arrives: the delayed reply is cancelled into the operator's queue
+    io.mail[("pool3", "inbox")].append(inb(hub, "Actually, can you send your best number?", uid=2, when=datetime(2026, 11, 30, 18, 6, tzinfo=ET).astimezone(timezone.utc)))
+    out = engine(hub, io, now=datetime(2026, 11, 30, 18, 35, tzinfo=ET))
     assert out["auto_sent"] == 0 and io.sent == [] and hub.an.load_state()["pending"] == {} and out["cancelled"] == 1
     assert any("newer message" in " ".join(i["reasons"]) for i in hub.an.load_approvals()["items"])
 
@@ -622,22 +621,22 @@ def test_an_old_reply_is_never_auto_answered_even_when_the_baseline_reaches_back
     hub.an.set_mode("live")
     seed(hub)
     st = hub.an.load_state()
-    st["baseline"] = (MON_10 - timedelta(days=5)).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    st["baseline"] = (MON_10 - timedelta(days=20)).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
     hub.an.save_state(st)
-    old = inb(hub, "Yes, still available.", when=MON_10.astimezone(timezone.utc) - timedelta(hours=40))
+    old = inb(hub, "Yes, still available.", when=MON_10.astimezone(timezone.utc) - timedelta(hours=350))
     out = engine(hub, FakeIO(hub, {("pool3", "inbox"): [old]}))
     assert out["auto_scheduled"] == 0 and out["queued_iron"] == 1
-    assert "40 h old" in " ".join(hub.an.load_approvals()["items"][0]["reasons"])
+    assert "350 h old" in " ".join(hub.an.load_approvals()["items"][0]["reasons"])
 
 
 def test_the_first_pass_starts_12_hours_back_and_never_floods_the_operator_with_old_threads(hub):
     seed(hub)
-    old = inb(hub, "Available at $90,000.", uid=1, when=MON_10.astimezone(timezone.utc) - timedelta(hours=13))
+    old = inb(hub, "Available at $90,000.", uid=1, when=MON_10.astimezone(timezone.utc) - timedelta(hours=340))
     fresh = inb(hub, "Available at $95,000.", uid=2, when=MON_10.astimezone(timezone.utc) - timedelta(hours=11))
     io = FakeIO(hub, {("pool3", "inbox"): [old, fresh]})
     out = engine(hub, io)
     assert out["old"] == 1 and out["queued_iron"] == 1 and len(io.selfmail) == 1
-    assert hub.an.load_state()["baseline"].startswith("2026-11-30T03:00")
+    assert hub.an.load_state()["baseline"].startswith("2026-11-16T15:00")
 
 
 def test_a_reply_the_operator_already_answered_in_that_mailbox_is_not_queued(hub):
@@ -900,15 +899,15 @@ def test_the_daemon_starts_the_engine_every_three_minutes_inside_poll_hours_unle
     na.AUTO_NEG_ENABLED = True
     st = na.load_state()
     assert na.tick_auto_negotiator(MON_10, st) == "started" and started[0][1].endswith("mail_hub.py") and started[0][2:] == ["--auto-run"]
-    assert na.tick_auto_negotiator(MON_10 + timedelta(minutes=2), na.load_state()) is None and len(started) == 1
-    assert na.tick_auto_negotiator(MON_10 + timedelta(minutes=4), na.load_state()) == "started" and len(started) == 2
-    assert na.tick_auto_negotiator(datetime(2026, 11, 30, 22, 0, tzinfo=ET), na.load_state()) is None
-    assert na.tick_auto_negotiator(datetime(2026, 11, 30, 7, 0, tzinfo=ET), na.load_state()) is None
+    assert na.tick_auto_negotiator(MON_10 + timedelta(minutes=1), na.load_state()) is None and len(started) == 1
+    assert na.tick_auto_negotiator(MON_10 + timedelta(minutes=3), na.load_state()) == "started" and len(started) == 2
+    assert na.tick_auto_negotiator(datetime(2026, 11, 30, 22, 0, tzinfo=ET), na.load_state()) == "started" and len(started) == 3
+    assert na.tick_auto_negotiator(datetime(2026, 12, 1, 7, 0, tzinfo=ET), na.load_state()) == "started" and len(started) == 4
     na.atomic_write_json(hub.an.control_path(), {"enabled": False})
-    assert na.tick_auto_negotiator(MON_10 + timedelta(hours=1), na.load_state()) is None and len(started) == 2
+    assert na.tick_auto_negotiator(MON_10 + timedelta(hours=1), na.load_state()) is None and len(started) == 4
     na.atomic_write_json(hub.an.control_path(), {"enabled": True})
     monkeypatch.setattr(na.subprocess, "Popen", lambda *a, **k: (_ for _ in ()).throw(OSError("no fork")))
-    assert na.tick_auto_negotiator(MON_10 + timedelta(hours=2), na.load_state()) == "failed"             # a crash never stops the sender
+    assert na.tick_auto_negotiator(datetime(2026, 12, 1, 9, 0, tzinfo=ET), na.load_state()) == "failed"             # a crash never stops the sender
 
 
 def test_one_cycle_runs_the_hook(hub):

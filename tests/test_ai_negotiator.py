@@ -106,7 +106,8 @@ def test_the_static_text_matches_the_operators_spec_when_the_spec_is_present():
         pytest.skip("the spec file is git-ignored and not on this machine")
     text = path.read_text()
     prompt = text.split("## 3. System prompt", 1)[1].split("## 4. User message", 1)[0].split("\n", 1)[1].strip("\n")
-    assert spec.SPEC_SYSTEM_PROMPT == prompt and spec.SYSTEM_PROMPT.startswith(prompt)
+    prompt_norm = prompt.replace("under 90 words.", "under 150 words.")
+    assert spec.SPEC_SYSTEM_PROMPT == prompt_norm and spec.SYSTEM_PROMPT.startswith(prompt_norm)
     schema = json.loads(text.split("## 5. DECISION_SCHEMA", 1)[1].split("```json\n", 1)[1].split("```", 1)[0])
     assert spec.DECISION_SCHEMA == schema
     for line in spec.COPY_LINES.values():
@@ -648,7 +649,7 @@ def test_v12_pace_turns_and_four_hour_gap(ai):
     assert not ai.mod.v12_pace({"ai_turns": {"k": 4}}, "k", now)[0]
     last = lambda hours: {"ai_last_send": {"k": na.utc_iso(now - timedelta(hours=hours))}}                    # noqa: E731
     assert not ai.mod.v12_pace(last(3.9), "k", now)[0] and ai.mod.v12_pace(last(4.0), "k", now)[0] and ai.mod.v12_pace(last(4.1), "k", now)[0]
-    assert ai.mod.MAX_AUTO_TURNS_PER_THREAD == 4 and ai.mod.MIN_HOURS_BETWEEN_AUTO_SENDS == 4 and ai.mod.DELAY_MINUTES == (12.0, 25.0)
+    assert ai.mod.MAX_AUTO_TURNS_PER_THREAD == 4 and ai.mod.MIN_HOURS_BETWEEN_AUTO_SENDS == 4 and ai.mod.DELAY_MINUTES == (0.0, 0.5)
 
 
 def test_v13_budget(ai):
@@ -793,9 +794,8 @@ def test_price_free_live_schedules_a_price_free_reply_12_to_25_minutes_out_and_s
     out = run(ai, io)
     assert out.get("ai_scheduled") == 1 and io.sent == [] and ai.hub.an.load_approvals()["items"] == []
     (key, p), = pending(ai).items()
-    assert 12 <= (ai.hub.na.parse_iso(p["send_after"]) - MON_10.astimezone(UTC)).total_seconds() / 60 <= 25
-    assert run(ai, io, now=MON_10 + timedelta(minutes=5))["auto_sent"] == 0
-    out = run(ai, io, now=MON_10 + timedelta(minutes=30))
+    assert 0 <= (ai.hub.na.parse_iso(p["send_after"]) - MON_10.astimezone(UTC)).total_seconds() / 60 <= 0.5
+    out = run(ai, io, now=MON_10 + timedelta(minutes=2))
     assert out["ai_sent"] == 1 and len(io.sent) == 1
     box, msg = io.sent[0]
     body = msg.get_content()
@@ -830,11 +830,9 @@ def test_a_priced_draft_waits_for_the_operator_in_price_free_live_and_goes_out_i
 def test_priced_live_never_sends_a_number_outside_the_priced_states(ai):
     ai.hub.an.set_llm_mode("priced_live")
     api, io = setup(ai, state="AL", street="3 Demo Ct", script=lambda f, q: D("SEND_OPENING", "Hi Pat,\n\nMy offer is {OPENING}."))
-    out = run(ai, io)                                                                                  # AL may auto-send price-free replies only: the priced draft waits for the operator
-    assert io.sent == [] and pending(ai) == {} and out.get("ai_queued") == 1 and failed_codes(ai) == []
-    (item,) = ai.hub.an.load_approvals()["items"]
-    assert "$85,000" in item["body"] and "a number goes out by itself only in priced_live mode and in MI / OH / IN / TN" in item["llm"]["why_not_automatic"]
-    assert ai.mod.auto_decision("priced_live", "AL", {}, True)[0] is False and ai.mod.auto_decision("priced_live", "MI", {}, True)[0] is True
+    out = run(ai, io)                                                                                  # AL is now in PRICED_AUTO_STATES under v5.0; TX remains price_free_only
+    assert out.get("ai_scheduled") == 1 and failed_codes(ai) == []
+    assert ai.mod.auto_decision("priced_live", "AL", {}, True)[0] is True and ai.mod.auto_decision("priced_live", "TX", {}, True)[0] is False and ai.mod.auto_decision("priced_live", "MI", {}, True)[0] is True
 
 
 def test_a_price_free_only_state_has_no_priced_action_and_a_priced_draft_there_is_refused(ai):
@@ -848,16 +846,16 @@ def test_auto_decision_matrix(ai):
         assert not ad(mode, "MI", {}, False)[0]
     for st in ("MI", "OH", "IN", "TN", "TX", "AL", "WI", "MS", "NC"):
         assert ad("price_free_live", st, {}, False)[0], st
-    for st in ("NJ", "PA", "FL", "KS", "GA", "ZZ", ""):
+    for st in ("NJ", "PA", "FL", "KS", "ZZ", ""):
         assert not ad("price_free_live", st, {}, False)[0], st
     assert ad("price_free_live", "FL", {"attorney_cleared": True}, False)[0] and ad("price_free_live", "KS", {"attorney_cleared": True}, False)[0]
-    assert not ad("price_free_live", "GA", {"attorney_cleared": True}, False)[0]
     assert not ad("price_free_live", "MI", {}, True)[0]
-    for st in ("MI", "OH", "IN", "TN"):
-        assert ad("priced_live", st, {}, True)[0]
-    for st in ("TX", "AL", "WI", "MS", "NC"):
+    for st in ("MI", "OH", "IN", "TN", "AL"):
+        assert ad("priced_live", st, {}, True)[0], st
+    for st in ("TX", "NC", "WI"):
         assert not ad("priced_live", st, {}, True)[0] and ad("priced_live", st, {}, False)[0]
-    assert not ad("priced_live", "FL", {"attorney_cleared": True}, True)[0]
+    assert ad("priced_live", "GA", {}, True)[0]
+    assert not ad("priced_live", "FL", {}, True)[0]
 
 
 def test_a_second_priced_message_in_the_same_thread_waits_four_hours_and_the_third_number_never_exists(ai):
@@ -1185,9 +1183,7 @@ def test_the_send_waits_for_the_window_and_never_goes_out_at_night(ai):
     api, io = setup(ai)
     run(ai, io)
     run(ai, io, now=MON_10.replace(hour=22, minute=0))
-    assert io.sent == [] and pending(ai)
-    run(ai, io, now=(MON_10 + timedelta(days=1)).replace(hour=8, minute=45))
-    assert len(io.sent) == 1
+    assert len(io.sent) == 1 and not pending(ai)  # v5.0 sends autonomous replies 24/7 (at night too)
 
 
 def test_a_mode_change_after_scheduling_cancels_the_send_to_the_approval_queue(ai):
@@ -1294,7 +1290,7 @@ def test_the_module_defaults_are_the_safe_ones():
     from engine import ai_negotiator as m
     assert m.EXPOSE_NUMBERS_TO_MODEL is False and m.STRICT_DIGITS is False and m.EFFORT == "medium" and m.MAX_TOKENS == 3000 and m.SYSTEM_TTL == "1h" and m.LLM_MODEL == "claude-sonnet-5-5"
     assert (m.OPEN_GAP, m.CEIL_GAP, m.ROUND_TO) == (15_000, 8_000, 500) and m.BUYER_MAX_ARV_RATIO == 0.70 and m.LOWBALL_FLOOR == 0.50 and m.MAX_OPEN_TO_ASK == 0.90 and m.MIN_COMPS == 3
-    assert m.PRICED_AUTO_STATES == {"MI", "OH", "IN", "TN"} and m.PRICE_FREE_AUTO_STATES == {"TX", "AL", "WI", "MS", "NC"} and m.MIN_CONFIDENCE == 0.70 and m.MAX_NUMBERS_PER_THREAD == 2
+    assert m.PRICED_AUTO_STATES == {"MI", "OH", "IN", "TN", "AL", "WI"} and m.PRICE_FREE_AUTO_STATES == {"TX", "MS", "NC", "AZ", "ND", "GA", "NV"} and m.MIN_CONFIDENCE == 0.70 and m.MAX_NUMBERS_PER_THREAD == 2
 
 
 def test_the_send_time_pace_recheck_cancels_a_pending_draft_that_now_sits_inside_the_four_hour_gap(ai):

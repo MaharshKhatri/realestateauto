@@ -105,24 +105,24 @@ STATE_DIR = Path(os.environ.get("NATIONAL_AUTOPILOT_STATE_DIR") or (DROPS / "sta
 OWNER_DIR = Path(os.environ.get("NATIONAL_AUTOPILOT_OWNER_DIR") or ROOT / "data")   # data/CLOUD_ACTIVE / data/MAC_ACTIVE: which machine owns the queue
 
 # -- tunables (the operator's numbers) ---------------------------------------------------------------------------------------
-DAILY_CAP = 20                          # cold sends per rolling 24 h from an established Gmail mailbox (operator 2026-12-03: 15-20 each)
-WINDOW_START = (8, 30)                  # ET: the outer bounds (health check, digests); COLD_HOURS below decides when a COLD e-mail may go
-WINDOW_END = (18, 30)
-# Cold hours (operator 2026-11-29: protect the Gmail sender reputation): Monday-Friday 8:30 AM-5:30 PM ET, Saturday morning 8:30-11:30 AM, NEVER Sunday.
+DAILY_CAP = 28                          # cold sends per rolling 24 h from an established Gmail mailbox (v5.0 warmed Gmail: 28/day)
+WINDOW_START = (8, 0)                   # ET: the outer bounds (health check, digests); COLD_HOURS below decides when a COLD e-mail may go
+WINDOW_END = (21, 0)
+# Cold hours (v5.0): Monday-Saturday 8:00 AM-9:00 PM ET, NEVER Sunday.
 # datetime.weekday(): Mon=0 ... Sun=6; None = closed all day. This is for cold first touches, partner notes and Touch-2 bumps only.
-COLD_HOURS: dict[int, tuple[tuple[int, int], tuple[int, int]] | None] = {0: ((8, 30), (17, 30)), 1: ((8, 30), (17, 30)), 2: ((8, 30), (17, 30)), 3: ((8, 30), (17, 30)),
-                                                                        4: ((8, 30), (17, 30)), 5: ((8, 30), (11, 30)), 6: None}
-# Replies to someone who wrote to us are not cold mail: the reply engine may answer 8 AM-8 PM ET on every day of the week, Sunday included.
-REPLY_HOURS = ((8, 0), (20, 0))
+COLD_HOURS: dict[int, tuple[tuple[int, int], tuple[int, int]] | None] = {0: ((8, 0), (21, 0)), 1: ((8, 0), (21, 0)), 2: ((8, 0), (21, 0)), 3: ((8, 0), (21, 0)),
+                                                                        4: ((8, 0), (21, 0)), 5: ((8, 0), (21, 0)), 6: None}
+# Replies to someone who wrote to us are not cold mail: the reply engine answers 24/7 across all mailboxes, every day of the week.
+REPLY_HOURS = ((0, 0), (24, 0))
 SNIPER_RELEASE_DAYS = (1, 2, 3, 4, 5)   # the daily clean release runs Tuesday-Saturday; Monday's list is the operator's own timer
 MAX_AUTO_RELEASE = 15                   # openers the daemon may release by itself in one day
 GAP_SECONDS = (480, 720)                # 8-12 minutes between this script's sends
 MANUAL_GAP_SECONDS = 240                # never within 4 minutes of ANY message in Gmail Sent
-# Two regimes, 24/7 (operator 2026-12-02). Business: Mon-Sat 8:30 AM-6:00 PM ET (poll every 5 minutes; cold mail only inside COLD_HOURS, which sit within it).
-# Off-hours: evenings, nights and Sundays (zero cold SMTP; poll every 15 minutes; hooks for enrichment, queue refill and the overnight strategy cycle).
-BUSINESS_HOURS = ((8, 30), (18, 0))
-POLL_EVERY = timedelta(minutes=5)       # business hours: every inbox every 5 minutes
-POLL_EVERY_OFF = timedelta(minutes=15)  # nights and Sundays: every 15 minutes (replies and opt-outs are still read within a quarter hour)
+# Two regimes, 24/7 (v5.0). Business: Mon-Sat 8:00 AM-9:00 PM ET (poll every 2 minutes; cold mail only inside COLD_HOURS).
+# Off-hours: nights and Sundays (zero cold SMTP; poll every 3 minutes; replies, triage and enrichment run 24/7).
+BUSINESS_HOURS = ((8, 0), (21, 0))
+POLL_EVERY = timedelta(minutes=2)       # business hours: every inbox every 2 minutes
+POLL_EVERY_OFF = timedelta(minutes=3)  # nights and Sundays: every 3 minutes for near-instant 24/7 replies
 HOT_MAX_AGE_HOURS = 72                  # an older reply (a first read after a long gap or a takeover) is summarized, never alerted as "call now"
 HOT_ALERTS = True                       # a reply that is available / price talk / a call request / interest is flagged [HOT] with the number to call (tests turn it off)
 HOT_NOTIFY = True                       # ... and raises a macOS notification with a sound on this Mac (tests turn it off)
@@ -174,7 +174,7 @@ WARN_TAG = "[AUTOPILOT-WARN]"
 DAILY_TAG = "[AUTOPILOT-DAILY]"
 PARTNER_RESERVE = 12                    # partner slots a day across all mailboxes (Mon-Sat) while Track 2 has deals left to send
 PARTNER_PER_ACCOUNT = 5                 # ... and never more than this many partner notes a day from any ONE mailbox
-POOL_RAMP = ((3, 5), (6, 10), (10, 15))  # (last day of the account's life, sends / 24 h): day 1-3 -> 5, 4-6 -> 10, 7-10 -> 15
+POOL_RAMP = ((3, 8), (6, 15), (10, 22), (13, 25))  # (last day of the account's life, sends / 24 h): ramps cleanly to 28 at day 14+
 TOUCH2_ENABLED = True                   # the one-time in-thread bump of a deal e-mail nobody answered (tests turn it off)
 TOUCH2_AFTER_HOURS = 72                 # ... after 72 hours AND 3 weekdays (a Friday e-mail is bumped on Wednesday, not Monday)
 TOUCH2_MIN_WEEKDAYS = 3
@@ -191,7 +191,7 @@ GATE_REQUIRE_VERIFIED = True            # a deal with a custom-domain e-mail or 
 PARTNER_FIRST_SLOTS = {n.strip() for n in (os.environ.get("POOL_PARTNER_FIRST") or "2").split(",") if n.strip()}   # pool slots that serve partner notes first
 OPTICS_WORDS = ("realestate", "realty")  # a mailbox whose address contains one of these carries the principal-not-agent line
 PRINCIPAL_LINE = "Private investor / principal; not a licensed real estate agent or broker."
-POOL_CAP_AFTER = 20                     # day 11 and on
+POOL_CAP_AFTER = 28                     # day 14 and on (warmed Gmail pool cap)
 # The Google Workspace seats on the operator's own domains (2026-12-03). Cap by SENDING day (a day with no send doesn't age a seat):
 # days 1-3: 8-10, days 4-7: 18-22, day 8 on: 30-35. POOL_WORKSPACE_DOMAINS (comma separated) overrides the list.
 WORKSPACE_DOMAINS = frozenset(d.strip().lower() for d in (os.environ.get("POOL_WORKSPACE_DOMAINS")
@@ -871,7 +871,7 @@ WARM_WAVES = {"warm", "reply", "thread", "live", "followup", "warm_followup"}
 WARM_FOLLOWUP_CAP_PER_ACCOUNT = int(os.environ.get("WARM_FOLLOWUP_CAP_PER_ACCOUNT") or 8)
 WARM_FOLLOWUP_MIN_HOURS = 48
 WARM_FOLLOWUP_MAX_HOURS = 72
-WARM_FOLLOWUP_MAX_BUMPS = 2
+WARM_FOLLOWUP_MAX_BUMPS = 3
 
 
 def is_warm(rec: dict[str, Any]) -> bool:
@@ -979,6 +979,11 @@ def account_by_id(account_id: str | None) -> Account | None:
     return next((a for a in load_accounts() if a.id == wanted), None)
 
 
+def mailbox_display(account: Account) -> str:
+    """Unique human-readable identifier for digests and status tables (never collapses local-part aliases)."""
+    return f"{account.id} ({account.user})"
+
+
 def _kw(account: Account | None) -> dict[str, Any]:
     """The primary mailbox is the default everywhere, so only a pool mailbox is passed explicitly."""
     return {} if account is None or account.primary else {"account": account}
@@ -1066,11 +1071,17 @@ def primary_reserved(now: datetime) -> int:
 
 
 def account_cap(account: Account, st: dict[str, Any], now: datetime) -> int:
-    """Cold sends per rolling 24 h: an established Gmail primary DAILY_CAP; a Gmail pool mailbox ramps 5 -> 10 -> 15 -> 20 by days since its first
-    send; a Workspace seat follows WORKSPACE_RAMP by sending day. A mailbox on bounce probation (`bounce_health_factor`) gets a share of that, at least one a day."""
+    """Cold sends per rolling 24 h: warmed Gmail accounts (primary + pool >=14d) reach 28/day; Workspace accounts run 24/day
+    under 10 days old and auto-ramp to 26/day at age >=10d. Any single mailbox with a 7-day hard bounce drops to 15/day
+    (with fragile_cap still throttling further if rate >2.5%) without slowing the other mailboxes."""
     if is_workspace(account):
-        from engine.mailbox_pool import warmup
-        base = warmup(max(account_day(st, account, now), sending_day(st,account,now)), account.id)
+        age = max(account_day(st, account, now), sending_day(st, account, now))
+        env_cap = os.environ.get(f"{account.id.upper()}_DAILY_CAP") or os.environ.get("WORKSPACE_DAILY_CAP")
+        if env_cap:
+            from engine.mailbox_pool import warmup
+            base = warmup(age, account.id)
+        else:
+            base = 12 if age <= 3 else (24 if age < 10 else 26)
     elif account.primary:
         base = DAILY_CAP
     else:
@@ -1082,6 +1093,8 @@ def account_cap(account: Account, st: dict[str, Any], now: datetime) -> int:
     else:
         factor = bounce_health_factor(st, account, now)
         base = base if factor >= 1.0 else max(1, int(base * factor))
+        if hard_bounces_in(st, now, 24 * 7, account.id) >= 1:
+            base = min(base, 15)                        # per-mailbox safety brake on any hard bounce; leaves other 10 unaffected
     return max(0, base - primary_reserved(now)) if account.primary else base
 
 
@@ -1098,15 +1111,30 @@ class SentIndex:
     external_24h: list[tuple[str, str]] = field(default_factory=list)      # (Message-ID, raw subject) of external sends in last 24h
 
 
-def imap_connect(account: Account | None = None) -> tuple[imaplib.IMAP4_SSL, str]:
+def imap_connect(account: Account | None = None, *, retries: int = 1) -> tuple[imaplib.IMAP4_SSL, str]:
     from core.config import load_dotenv
     load_dotenv()
     user, password = (account.user, account.password) if account else mail.primary_credentials()
     if not user or not password:
         raise RuntimeError("SMTP_USER / SMTP_APP_PASSWORD are not set in .env")
-    conn = imaplib.IMAP4_SSL("imap.gmail.com", 993, ssl_context=mail.ssl_context(), timeout=20)
-    conn.login(user, password)
-    return conn, user
+    last_exc: Exception | None = None
+    for attempt in range(max(1, retries + 1)):
+        conn = None
+        try:
+            conn = imaplib.IMAP4_SSL("imap.gmail.com", 993, ssl_context=mail.ssl_context(), timeout=60)
+            conn.login(user, password)
+            return conn, user
+        except (TimeoutError, OSError, imaplib.IMAP4.abort, ssl.SSLError) as exc:
+            last_exc = exc
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.logout()
+            if attempt < retries:
+                time.sleep(0.5)
+                continue
+            raise
+    assert last_exc is not None
+    raise last_exc
 
 
 def _special_folder(conn: imaplib.IMAP4_SSL, flag: str, default: str) -> str:
@@ -1148,47 +1176,145 @@ def _fetch_headers(conn: imaplib.IMAP4_SSL, ids: list[bytes], fields: str, uid: 
     return out
 
 
+def _sent_disk_cache_path() -> Path:
+    return STATE_DIR / "sent_mailbox_cache.json"
+
+
+def _save_sent_cache(account_id: str, idx: SentIndex, now: datetime) -> None:
+    try:
+        path = _sent_disk_cache_path()
+        if not path.parent.exists():
+            return
+        doc = read_json(path, {}) or {}
+        if not isinstance(doc, dict):
+            doc = {}
+        now_u = now.astimezone(timezone.utc)
+        cutoff = now_u - timedelta(days=14)
+        recent_msgs = []
+        for entry in idx.messages:
+            when = entry[0]
+            if when >= cutoff:
+                recent_msgs.append([when.isoformat(), sorted(entry[1]), str(entry[2] or ""), str(entry[3] if len(entry) > 3 else "")])
+        doc[account_id] = {
+            "saved_at": utc_iso(now),
+            "to": sorted(idx.to),
+            "subjects": list(idx.subjects[-500:]),
+            "subject_mids": [list(p) for p in idx.subject_mids[-500:]],
+            "ids": sorted(list(idx.ids)[-500:]),
+            "latest": idx.latest.astimezone(timezone.utc).isoformat() if idx.latest else None,
+            "external_24h": [list(p) for p in idx.external_24h],
+            "messages": recent_msgs,
+        }
+        atomic_write_json(path, doc)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _load_sent_cache(account_id: str, now: datetime, *, st: dict[str, Any] | None = None, max_age_hours: float = 12.0) -> SentIndex | None:
+    try:
+        doc = read_json(_sent_disk_cache_path(), None)
+        entry = (doc or {}).get(account_id) if isinstance(doc, dict) else None
+        if not isinstance(entry, dict):
+            return None
+        saved_at = parse_iso(entry.get("saved_at"))
+        if saved_at is None or (now.astimezone(timezone.utc) - saved_at.astimezone(timezone.utc)).total_seconds() > max_age_hours * 3600.0:
+            return None
+        idx = SentIndex(
+            to=set(entry.get("to") or ()),
+            subjects=list(entry.get("subjects") or ()),
+            subject_mids=[tuple(p) for p in (entry.get("subject_mids") or ()) if isinstance(p, list) and len(p) == 2],
+            ids=set(entry.get("ids") or ()),
+            latest=parse_iso(entry.get("latest")),
+            external_24h=[tuple(p) for p in (entry.get("external_24h") or ()) if isinstance(p, list) and len(p) == 2],
+        )
+        day_ago = now.astimezone(timezone.utc) - timedelta(hours=24)
+        for row in entry.get("messages") or ():
+            if not isinstance(row, list) or len(row) < 3:
+                continue
+            when = parse_iso(row[0])
+            if when is not None:
+                when_u = when.astimezone(timezone.utc)
+                idx.messages.append((when_u, frozenset(row[1] or ()), str(row[2] or ""), str(row[3] if len(row) > 3 else "")))
+                if when_u >= day_ago:
+                    idx.count_24h_external += 1
+        # Merge any local state sends since the cache was saved
+        for r in (st.get("sends") if isinstance(st, dict) else ()) or ():
+            if rec_account(r) != account_id or not _is_sent_status(str(r.get("status") or "")):
+                continue
+            ts = parse_iso(r.get("timestamp"))
+            to_a = first_address(r.get("to"))
+            if to_a:
+                idx.to.add(to_a)
+            if ts is not None and ts.astimezone(timezone.utc) > saved_at.astimezone(timezone.utc):
+                ts_u = ts.astimezone(timezone.utc)
+                subj = str(r.get("subject") or "")
+                mid = str(r.get("message_id") or "")
+                idx.messages.append((ts_u, frozenset({to_a} if to_a else ()), subj, mid))
+                idx.subjects.append(normalize_street(subj))
+                if mid:
+                    idx.ids.add(mid)
+                if idx.latest is None or ts_u > idx.latest:
+                    idx.latest = ts_u
+                if ts_u >= day_ago and to_a:
+                    idx.count_24h_external += 1
+                    idx.external_24h.append((mid, subj))
+        return idx
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def read_sent_index(days: int = 45, now: datetime | None = None, account: Account | None = None) -> SentIndex:
     """Gmail Sent, headers only, BODY.PEEK, read-only: everyone and every subject we already wrote, and when we last sent."""
     now = now or datetime.now(timezone.utc)
-    idx = SentIndex()
-    conn, user = imap_connect(account) if account else imap_connect()
-    try:
-        typ, _ = conn.select(f'"{_sent_folder(conn)}"', readonly=True)
-        if typ != "OK":
-            raise RuntimeError("could not open the Gmail Sent folder")
-        since = (now - timedelta(days=days)).strftime("%d-%b-%Y")
-        typ, data = conn.search(None, "SINCE", since)
-        ids = (data[0].split() if typ == "OK" and data and data[0] else [])
-        day_ago = now - timedelta(hours=24)
-        for _uid, msg in _fetch_headers(conn, ids, "TO CC BCC SUBJECT DATE MESSAGE-ID"):
-            try:
-                when = email.utils.parsedate_to_datetime(str(msg.get("Date") or ""))
-                when = when if when.tzinfo else when.replace(tzinfo=timezone.utc)
-            except (TypeError, ValueError):
-                when = None
-            # only the headers that exist: Python 3.12+ `getaddresses` (strict) returns NOTHING for the whole list when any
-            # element is empty, which silently emptied this index on 2026-11-20 (6 of 509 recipients found)
-            raw_to = [str(msg.get(h)) for h in ("To", "Cc", "Bcc") if msg.get(h)]
-            addrs = {a.lower() for _n, a in email.utils.getaddresses(raw_to) if a}
-            idx.to |= addrs
-            idx.subjects.append(normalize_street(str(msg.get("Subject") or "")))
-            idx.subject_mids.append((idx.subjects[-1], str(msg.get("Message-ID") or "").strip()))
-            if when is not None:
-                idx.messages.append((when.astimezone(timezone.utc), frozenset(addrs), str(msg.get("Subject") or ""), str(msg.get("Message-ID") or "").strip()))
-            mid = str(msg.get("Message-ID") or "").strip()
-            if mid:
-                idx.ids.add(mid)
-            if when and any(a != user.lower() for a in addrs):             # a note to ourselves ([AUTOPILOT-*], [DEAL-REPLY]) is no "manual send"
-                if idx.latest is None or when > idx.latest:
-                    idx.latest = when
-                if when >= day_ago:
-                    idx.count_24h_external += 1
-                    idx.external_24h.append((mid, str(msg.get("Subject") or "")))
-    finally:
-        with contextlib.suppress(Exception):
-            conn.logout()
-    return idx
+    acct_id = account.id if account is not None else "primary"
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        idx = SentIndex()
+        conn, user = imap_connect(account) if account else imap_connect()
+        try:
+            typ, _ = conn.select(f'"{_sent_folder(conn)}"', readonly=True)
+            if typ != "OK":
+                raise RuntimeError("could not open the Gmail Sent folder")
+            since = (now - timedelta(days=days)).strftime("%d-%b-%Y")
+            typ, data = conn.search(None, "SINCE", since)
+            ids = (data[0].split() if typ == "OK" and data and data[0] else [])
+            day_ago = now - timedelta(hours=24)
+            for _uid, msg in _fetch_headers(conn, ids, "TO CC BCC SUBJECT DATE MESSAGE-ID"):
+                try:
+                    when = email.utils.parsedate_to_datetime(str(msg.get("Date") or ""))
+                    when = when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+                except (TypeError, ValueError):
+                    when = None
+                raw_to = [str(msg.get(h)) for h in ("To", "Cc", "Bcc") if msg.get(h)]
+                addrs = {a.lower() for _n, a in email.utils.getaddresses(raw_to) if a}
+                idx.to |= addrs
+                idx.subjects.append(normalize_street(str(msg.get("Subject") or "")))
+                idx.subject_mids.append((idx.subjects[-1], str(msg.get("Message-ID") or "").strip()))
+                if when is not None:
+                    idx.messages.append((when.astimezone(timezone.utc), frozenset(addrs), str(msg.get("Subject") or ""), str(msg.get("Message-ID") or "").strip()))
+                mid = str(msg.get("Message-ID") or "").strip()
+                if mid:
+                    idx.ids.add(mid)
+                if when and any(a != user.lower() for a in addrs):
+                    if idx.latest is None or when > idx.latest:
+                        idx.latest = when
+                    if when >= day_ago:
+                        idx.count_24h_external += 1
+                        idx.external_24h.append((mid, str(msg.get("Subject") or "")))
+            if days >= 30:
+                _save_sent_cache(acct_id, idx, now)
+            return idx
+        except (TimeoutError, OSError, imaplib.IMAP4.abort, ssl.SSLError) as exc:
+            last_exc = exc
+            if attempt == 0:
+                time.sleep(0.5)
+                continue
+            raise
+        finally:
+            with contextlib.suppress(Exception):
+                conn.logout()
+    assert last_exc is not None
+    raise last_exc
 
 
 def sent_has_message_id(message_id: str, account: Account | None = None) -> bool:
@@ -1598,7 +1724,9 @@ def window_open(now: datetime) -> bool:
 
 
 def reply_window_open(now: datetime) -> bool:
-    """May a REPLY to someone who wrote to us go now? 8 AM-8 PM ET, every day of the week."""
+    """May a REPLY to someone who wrote to us go now? Respects REPLY_HOURS (default 24/7: ((0, 0), (24, 0)))."""
+    if REPLY_HOURS == ((0, 0), (24, 0)):
+        return True
     n = now.astimezone(ET)
     lo = n.replace(hour=REPLY_HOURS[0][0], minute=REPLY_HOURS[0][1], second=0, microsecond=0)
     hi = n.replace(hour=REPLY_HOURS[1][0], minute=REPLY_HOURS[1][1], second=0, microsecond=0)
@@ -1712,8 +1840,8 @@ def refusal(item: dict[str, Any], ctx: Context, now: datetime) -> tuple[str, str
     why = cold_guard.risky_address(to)
     if why:
         return "permanent", why
-    verdict = str(item.get("email_verdict") or "")             # engine/email_verifier.py: nothing but SAFE_TO_EMAIL may be cold-mailed
-    if verdict and verdict != "SAFE_TO_EMAIL":
+    verdict = str(item.get("email_verdict") or "")             # engine/email_verifier.py: nothing but SAFE_TO_EMAIL may be cold-mailed (unless explicit priority allow_catch_all on catch-all)
+    if verdict and verdict != "SAFE_TO_EMAIL" and not (verdict == "CATCH_ALL_OR_SMS_ONLY" and item.get("allow_catch_all") is True):
         return "hold", f"the address is not verified safe to e-mail ({verdict[:40]})"
     problems = (partner_copy_problems(item.get("body") or "", str(item.get("company") or "")) if partner
                 else copy_problems(item.get("body") or ""))
@@ -2119,7 +2247,12 @@ def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: d
     for a in accounts:                                          # EVERY mailbox's Sent feeds the one dedupe index
         try:
             indexes[a.id] = sent_index_for(a, now)
-        except Exception as exc:                                # noqa: BLE001 - fail closed per mailbox: no Gmail, no send from it
+        except Exception as exc:                                # noqa: BLE001 - retry succeeded or failed: try cached Sent before skipping mailbox
+            cached_idx = _load_sent_cache(a.id, now, st=st)
+            if cached_idx is not None:
+                indexes[a.id] = cached_idx
+                log(f"{a.label}: Gmail Sent unreadable ({type(exc).__name__}); using cached Sent history")
+                continue
             errors[a.id] = type(exc).__name__
             astate = acct_state(st, a.id)
             since = parse_iso(astate.get("sent_fail_since")) or now.astimezone(timezone.utc)
@@ -3072,36 +3205,46 @@ def inbound_messages(account: Account, now: datetime, days: int = 14) -> list[di
     hit = _INBOUND_CACHE.get(account.id)
     if INBOUND_CACHE_SECONDS > 0 and hit and time.monotonic() - hit[0] < INBOUND_CACHE_SECONDS:
         return hit[1]
-    conn, _user = imap_connect(account) if not account.primary else imap_connect()
-    out: list[dict[str, Any]] = []
-    try:
-        for folder, label in (("INBOX", "inbox"), (None, "spam")):
-            name = "INBOX" if folder else f'"{_spam_folder(conn)}"'
-            typ, _ = conn.select(name, readonly=True)
-            if typ != "OK":
-                raise RuntimeError(f"could not open the {label} folder read-only")
-            since = (now - timedelta(days=days)).strftime("%d-%b-%Y")
-            typ, data = conn.search(None, "SINCE", since)
-            ids = (data[0].split() if typ == "OK" and data and data[0] else [])[-1500:]
-            for _uid, msg in _fetch_headers(conn, ids, "FROM SUBJECT DATE MESSAGE-ID AUTO-SUBMITTED IN-REPLY-TO REFERENCES"):
-                sender = email.utils.parseaddr(str(msg.get("From") or ""))[1].lower()
-                subject = str(msg.get("Subject") or "")
-                try:
-                    when = email.utils.parsedate_to_datetime(str(msg.get("Date") or ""))
-                    when = (when if when.tzinfo else when.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
-                except (TypeError, ValueError):
-                    continue
-                bounce = bool(_REAL_BOUNCE_SENDER.match(sender)) or bool(re.search(r"(?i)delivery status notification|undeliverable|mail delivery", subject))
-                auto = bool(_AUTO.search(subject)) or str(msg.get("Auto-Submitted") or "").lower().startswith("auto")
-                out.append({"from": sender, "subject": subject, "ts": when, "mid": str(msg.get("Message-ID") or "").strip(),
-                            "voice_phone": gv.relay_phone(sender, subject) if gv.kind(sender, subject) in ("text", "voicemail") else None,
-                            "kind": "bounce" if bounce else "auto" if auto else "mail", "folder": label,
-                            "thread": f"{msg.get('In-Reply-To') or ''} {msg.get('References') or ''}"})
-    finally:
-        with contextlib.suppress(Exception):
-            conn.logout()
-    _INBOUND_CACHE[account.id] = (time.monotonic(), out)
-    return out
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        conn, _user = imap_connect(account) if not account.primary else imap_connect()
+        out: list[dict[str, Any]] = []
+        try:
+            for folder, label in (("INBOX", "inbox"), (None, "spam")):
+                name = "INBOX" if folder else f'"{_spam_folder(conn)}"'
+                typ, _ = conn.select(name, readonly=True)
+                if typ != "OK":
+                    raise RuntimeError(f"could not open the {label} folder read-only")
+                since = (now - timedelta(days=days)).strftime("%d-%b-%Y")
+                typ, data = conn.search(None, "SINCE", since)
+                ids = (data[0].split() if typ == "OK" and data and data[0] else [])[-1500:]
+                for _uid, msg in _fetch_headers(conn, ids, "FROM SUBJECT DATE MESSAGE-ID AUTO-SUBMITTED IN-REPLY-TO REFERENCES"):
+                    sender = email.utils.parseaddr(str(msg.get("From") or ""))[1].lower()
+                    subject = str(msg.get("Subject") or "")
+                    try:
+                        when = email.utils.parsedate_to_datetime(str(msg.get("Date") or ""))
+                        when = (when if when.tzinfo else when.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
+                    except (TypeError, ValueError):
+                        continue
+                    bounce = bool(_REAL_BOUNCE_SENDER.match(sender)) or bool(re.search(r"(?i)delivery status notification|undeliverable|mail delivery", subject))
+                    auto = bool(_AUTO.search(subject)) or str(msg.get("Auto-Submitted") or "").lower().startswith("auto")
+                    out.append({"from": sender, "subject": subject, "ts": when, "mid": str(msg.get("Message-ID") or "").strip(),
+                                "voice_phone": gv.relay_phone(sender, subject) if gv.kind(sender, subject) in ("text", "voicemail") else None,
+                                "kind": "bounce" if bounce else "auto" if auto else "mail", "folder": label,
+                                "thread": f"{msg.get('In-Reply-To') or ''} {msg.get('References') or ''}"})
+            _INBOUND_CACHE[account.id] = (time.monotonic(), out)
+            return out
+        except (TimeoutError, OSError, imaplib.IMAP4.abort, ssl.SSLError) as exc:
+            last_exc = exc
+            if attempt == 0:
+                time.sleep(0.5)
+                continue
+            raise
+        finally:
+            with contextlib.suppress(Exception):
+                conn.logout()
+    assert last_exc is not None
+    raise last_exc
 
 
 SPAM_FIRST_PASS_DAYS = 14               # the first look at a Spam folder reads this far back (known recipients only) ...
@@ -3656,14 +3799,28 @@ def crm_snapshot(st: dict[str, Any], now: datetime, inbound: dict[str, Any], que
         subj = str(r.get("subject") or "")
         touches.append({"addr": addr, "ts": r["_ts"], "subject": subj, "street": r.get("street") or street_of_subject(subj),
                         "partner": is_partner(r), "account": rec_account(r), "bounced": status.startswith("bounced"), "kind": r.get("kind") or ""})
-    q_by_addr = {i["to"]: i for i in list(queue) + list(partners)}
+    q_by_addr = {i["to"]: i for i in list(queue) + list(partners) if i.get("to")}
+    partner_addrs = {str(p.get("to") or "").strip().lower() for p in partners if p.get("to")}
+    vb_path = STATE_DIR / "verified_buyers.json"
+    if vb_path.exists():
+        vb_doc = read_json(vb_path, None)
+        vb_rows = vb_doc.get("buyers") if isinstance(vb_doc, dict) else vb_doc
+        for b in vb_rows or ():
+            if isinstance(b, dict) and b.get("email"):
+                partner_addrs.add(str(b["email"]).strip().lower())
+    _cobuy_re = re.compile(r"^\s*(?:(?:re|fwd?|fw)\s*:\s*)*co-?buying\b", re.I)
+    for t in touches:
+        if t["partner"] or t["kind"] == "buyer_or_warm" or _cobuy_re.match(t["subject"]):
+            if t["addr"]:
+                partner_addrs.add(t["addr"])
     threads: dict[tuple[str, str], dict[str, Any]] = {}
     street_keys: dict[str, tuple[str, str]] = {}
     for t in touches:
         if not t["addr"]:
             continue
-        key = ("partner", t["addr"]) if t["partner"] else ("deal", normalize_street(t["street"]))
-        th = threads.setdefault(key, {"kind": key[0], "label": t["street"], "addr": t["addr"], "account": t["account"], "last_out": t["ts"], "last_in": None,
+        is_p = t["partner"] or t["addr"] in partner_addrs or bool(_cobuy_re.match(t["subject"]))
+        key = ("partner", t["addr"]) if is_p else ("deal", normalize_street(t["street"]))
+        th = threads.setdefault(key, {"kind": key[0], "label": t["street"] or t["subject"], "addr": t["addr"], "account": t["account"], "last_out": t["ts"], "last_in": None,
                                       "replies": 0, "bounced": False, "opted_out": t["addr"] in dnc})
         th["last_out"] = max(th["last_out"], t["ts"])
         th["bounced"] = th["bounced"] or t["bounced"]
@@ -3684,6 +3841,8 @@ def crm_snapshot(st: dict[str, Any], now: datetime, inbound: dict[str, Any], que
             if th["last_in"] is None or m["ts"] > th["last_in"]:
                 th["last_in"], th["last_from"], th["last_subject"] = m["ts"], m["from"], m["subject"]
                 th["in_spam"] = m.get("folder") == "spam"
+                if m["from"]:
+                    by_addr.setdefault(m["from"], key)
             th["opted_out"] = th["opted_out"] or m["from"] in dnc
     for tt in touches:                                          # the operator's own warm replies (typed in Gmail) are touches on the thread too
         if tt["addr"]:
@@ -3702,7 +3861,7 @@ def crm_snapshot(st: dict[str, Any], now: datetime, inbound: dict[str, Any], que
     for th in threads.values():
         last = max(x for x in (th["last_out"], th["last_in"]) if x)
         th["hours_since_touch"] = round((now_utc - last).total_seconds() / 3600, 1)
-        th["ball"] = "you" if th["last_in"] and th["last_in"] > th["last_out"] else "them"
+        th["ball"] = "you" if (th["last_in"] and (th["last_out"] is None or th["last_in"] > th["last_out"])) else "them"
         if th["replies"] and not th["bounced"] and not th["opted_out"] and th["hours_since_touch"] <= WARM_DAYS * 24:
             warm.append(th)
     sellers = sorted((t for t in warm if t["kind"] == "deal"), key=lambda t: (t["ball"] != "you", -t["hours_since_touch"]))
@@ -3752,7 +3911,8 @@ def crm_snapshot(st: dict[str, Any], now: datetime, inbound: dict[str, Any], que
                        and (_is_sent_status(str(r.get("status") or "")) or str(r.get("status") or "").startswith("bounced"))], key=lambda r: r["_ts"])
         nxt = (recs[len(recs) - cap]["_ts"] + timedelta(hours=24)) if len(recs) >= cap else None
         early = POOL_EARLY_BRAKE if not a.primary else EARLY_BRAKE
-        boxes.append({"label": a.label, "primary": a.primary, "cap": cap, "used": used, "open": max(0, cap - used), "day": account_day(st, a, now),
+        label_key = a.label if sum(1 for x in accounts if x.label == a.label) == 1 else mailbox_display(a)
+        boxes.append({"label": label_key, "id": a.id, "email": a.user, "display": mailbox_display(a), "primary": a.primary, "cap": cap, "used": used, "open": max(0, cap - used), "day": account_day(st, a, now),
                       "paused": (p or {}).get("why"), "hard24": hard_bounces_in(st, now, 24, a.id), "hard7": hard7, "throttle": bounce_health_factor(st, a, now), "fragile": fragile_cap(st, a, now),
                       "soft7": sum(1 for e in events if e.get("kind") == "soft"), "sends7": week, "next_open": nxt, "early": early,
                       "inbox_error": inbound.get(a.id) if isinstance(inbound.get(a.id), str) else None})
@@ -3824,6 +3984,23 @@ def crm_markdown(snap: dict[str, Any]) -> str:
     return "\n".join(out) + "\n"
 
 
+def sent_index_all(now: datetime, st: dict[str, Any] | None = None) -> tuple[SentIndex, str | None]:
+    """Read Sent across every mailbox with cached-Sent fallback so one transient IMAP timeout never blinds the board or digest."""
+    per_acct: list[SentIndex] = []
+    errs: list[str] = []
+    for a in load_accounts():
+        try:
+            per_acct.append(sent_index_for(a, now))
+        except Exception as exc:  # noqa: BLE001
+            cached_idx = _load_sent_cache(a.id, now, st=st)
+            if cached_idx is not None:
+                per_acct.append(cached_idx)
+            else:
+                errs.append(type(exc).__name__)
+    merged = merge_sent(per_acct) if per_acct else SentIndex()
+    return merged, (errs[0] if errs and not per_acct else None)
+
+
 def export_crm(now: datetime | None = None, *, path: Path | None = None) -> dict[str, Any]:
     """Write the board. Each mailbox's INBOX, Spam and Sent folders are read headers-only and read-only; a mailbox that can't be read is shown as such, never fatal."""
     now = now or now_et()
@@ -3834,12 +4011,7 @@ def export_crm(now: datetime | None = None, *, path: Path | None = None) -> dict
             inbound[a.id] = inbound_messages(a, now)
         except Exception as exc:                                # noqa: BLE001
             inbound[a.id] = f"{type(exc).__name__}"
-    sent: SentIndex | None = None
-    sent_error: str | None = None
-    try:                                                        # every mailbox's Sent folder: replies typed straight into Gmail are OUR touches too
-        sent = merge_sent(sent_index_for(a, now) for a in load_accounts())
-    except Exception as exc:                                    # noqa: BLE001 - the board still builds, and says its count may be too high
-        sent_error = type(exc).__name__
+    sent, sent_error = sent_index_all(now, st=st)
     snap = crm_snapshot(st, now, inbound, load_queue(), load_partner_queue(), sent=sent, sent_error=sent_error)
     atomic_write_json_text(path or CRM_PATH, crm_markdown(snap))
     return snap
@@ -3977,8 +4149,14 @@ def daily_numbers(st: dict[str, Any], now: datetime, sent: SentIndex | None = No
     replies = [ev for ev in st.get("reply_events") or [] if _today(ev.get("ts"), now)]
     sent = sent or SentIndex()
     boxes = {}
-    for a in load_accounts():
-        boxes[a.label] = {"sends": sum(1 for r in today if rec_account(r) == a.id), "cap": account_cap(a, st, now),
+    accounts = load_accounts()
+    label_counts: dict[str, int] = {}
+    for a in accounts:
+        label_counts[a.label] = label_counts.get(a.label, 0) + 1
+    for a in accounts:
+        box_key = a.label if label_counts.get(a.label, 0) <= 1 else mailbox_display(a)
+        boxes[box_key] = {"id": a.id, "email": a.user, "display": mailbox_display(a),
+                          "sends": sum(1 for r in today if rec_account(r) == a.id), "cap": account_cap(a, st, now),
                           "day": account_day(st, a, now), "paused": (pause_active(st, now, a.id) or {}).get("why")}
     return {"mailboxes": boxes, "partner_sends": partner_sends, "deal_sends": len(today) - partner_sends, "bounces": bounces,
             "replies": len(replies), "partner_replies": sum(1 for ev in replies if ev.get("track") == "partner"),
@@ -3997,7 +4175,8 @@ def digest_text(n: dict[str, Any], now: datetime) -> tuple[str, str]:
             f"Status:             {('PAUSED: ' + n['paused']) if n['paused'] else 'running'}\n")
     if len(n.get("mailboxes") or {}) > 1:
         body += "\nMailboxes (sends today / 24-hour cap):\n" + "".join(
-            f"  {label:<34} {b['sends']}/{b['cap']}" + (f"  PAUSED: {b['paused']}" if b["paused"] else "") + "\n" for label, b in n["mailboxes"].items())
+            f"  {str(b.get('display') or label):<44} {b['sends']}/{b['cap']}" + (f"  PAUSED: {b['paused']}" if b["paused"] else "") + "\n"
+            for label, b in n["mailboxes"].items())
     if n["deal_queue"] < LOW_QUEUE or n["partner_queue"] < LOW_QUEUE:
         body += f"\nA queue is under {LOW_QUEUE} unsent items: time to run Claude #2 to refill.\n"
     return subject, body
@@ -4012,10 +4191,7 @@ def digest_due(st: dict[str, Any], now: datetime) -> bool:
 
 def send_digest(now: datetime, st: dict[str, Any] | None = None, *, send_mail: bool = True) -> dict[str, Any]:
     st = st if st is not None else load_state()
-    try:
-        sent = read_sent_index(now=now)
-    except Exception:                                           # noqa: BLE001
-        sent = SentIndex()
+    sent, _sent_err = sent_index_all(now, st=st)
     numbers = daily_numbers(st, now, sent)
     try:                                                        # the pipeline board is rebuilt with every digest; its top five lines head the e-mail
         numbers["actions"] = crm_actions(export_crm(now))
@@ -5117,21 +5293,17 @@ def tick_sniper(now: datetime, st: dict[str, Any]) -> str | None:
 
 AUTO_NEG_SCRIPT = ROOT / "scripts" / "mail_hub.py"
 AUTO_NEG_ENABLED = True                                   # tests turn it off (a test must never start a real process)
-AUTO_NEG_EVERY = timedelta(minutes=3)                     # the five-mailbox reply engine (engine/auto_negotiator.py) runs as its own short process this often
+AUTO_NEG_EVERY = timedelta(minutes=2)                     # the 11-mailbox reply engine runs continuously every 2 minutes, 24/7
 
 
 def tick_auto_negotiator(now: datetime, st: dict[str, Any]) -> str | None:
-    """Start one pass of the reply engine (`mail_hub.py --auto-run`) in the background every few minutes, 8 AM-9 PM ET. It classifies replies in ALL five mailboxes and
-    queues them for approval (default `shadow_approval`) or, only when the operator turned `--auto-qual on`, sends the one allow-listed first reply. A pass never blocks
-    the sender, never starts twice (its own lock) and a crash is logged, not raised."""
+    """Start one pass of the reply engine (`mail_hub.py --auto-run`) in the background every 2 minutes, 24/7 across all 11 mailboxes.
+    Per-mailbox isolation ensures one slow mailbox never delays the other 10."""
     try:
         ctl = read_json(DROPS / "auto_negotiator_control.json", {})
     except safe_state.StateCorrupt:
         return None                                             # fail closed: no reply engine until it is fixed
     if not AUTO_NEG_ENABLED or (isinstance(ctl, dict) and ctl.get("enabled") is False):
-        return None
-    n = now.astimezone(ET)
-    if not (POLL_START <= (n.hour, n.minute) < POLL_END):
         return None
     last = parse_iso(st.get("auto_neg_at"))
     if last and now.astimezone(timezone.utc) - last < AUTO_NEG_EVERY:

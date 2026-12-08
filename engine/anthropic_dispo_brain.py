@@ -19,19 +19,25 @@ TIER1_AUTO_CONFIDENCE = 0.85
 _TIER1_DISCOVERY_RE = re.compile(
     r"(?i)\b(?:vacant|occupied|occupancy|rent(?:al|ed|s)?|tenant|lease|roof|hvac|furnace|ac\b|a/c|plumbing|electrical|"
     r"water heater|foundation|seller(?:'s)?\s+(?:net|floor|lowest|bottom|price|asking|number|timeline)|"
+    r"cash\s+offer|counter[- ]?offer|workable\s+cash|lowest\s+cash|non-?binding|buy[- ]?box|cash[- ]?buyer|criteria|"
+    r"proof\s+of\s+funds|\bpof\b|14[- ]?21\s+day|close\s+through\s+title|short\s+sale|specs?|sqft|beds?|arv|"
     r"interior\s+photos?|photos?|pictures?|walkthrough|walk-?through|video|lockbox|lock\s*box|access|combo|"
-    r"principal|double[- ]?clos\w*|direct\s+(?:purchase|buyer)|assign)\b"
+    r"principal|double[- ]?clos\w*|direct\s+(?:purchase|buyer)|assign|comp\s+summary|probate|court\s+approval)\b"
 )
 _TIER1_BINDING_DRAFT_RE = re.compile(
-    r"(?i)(?:\$\s*\d|\b\d{1,3},\d{3}\b|\b\d{2,3}\s?k\b|"
-    r"\b(?:i\s+accept|we\s+accept|sign(?:ed|ing)?\s+(?:the\s+)?(?:psa|contract|agreement)|"
+    r"(?i)(?:\b(?:i\s+accept|we\s+accept|sign(?:ed|ing)?\s+(?:the\s+)?(?:psa|contract|agreement)|"
     r"wir(?:e|ing)\s+(?:the\s+)?(?:emd|earnest|deposit)|non-?refundable\s+(?:emd|deposit)|"
     r"attach(?:ed|ing)\s+(?:the\s+)?(?:psa|contract|offer))\b)"
 )
 _TIER1_ESCALATE_INBOUND_RE = re.compile(
-    r"(?i)\b(?:lien|title\s+(?:issue|defect|problem|cloud)|quiet\s+title|probate|foreclos\w*|short\s+sale|"
+    r"(?i)\b(?:lien|title\s+(?:issue|defect|problem|cloud)|quiet\s+title|probate|foreclos\w*|"
     r"bankruptcy|judgment|lawsuit|litigation|attorney\s+general|cease\s+and\s+desist|sue\s+you|"
     r"wire\s+(?:instructions?|emd)|sign(?:ed)?\s+(?:psa|contract|agreement)|"
+    r"stop\b|unsubscribe|remove\s+me|do\s+not\s+contact|take\s+me\s+off|leave\s+me\s+alone)\b"
+)
+_TIER1_ESCALATE_DRAFT_RE = re.compile(
+    r"(?i)\b(?:wire\s+(?:instructions?|emd)|sign(?:ed|ing)?\s+(?:the\s+)?(?:psa|contract|agreement)|"
+    r"cease\s+and\s+desist|lawsuit|litigation|attorney\s+general|"
     r"stop\b|unsubscribe|remove\s+me|do\s+not\s+contact|take\s+me\s+off|leave\s+me\s+alone)\b"
 )
 
@@ -63,7 +69,7 @@ def is_tier1_autonomous_reply(
         return False, "inbound_opt_out"
     if _TIER1_BINDING_DRAFT_RE.search(body):
         return False, "draft_contains_binding_price_psa_or_emd"
-    if _TIER1_ESCALATE_INBOUND_RE.search(body):
+    if _TIER1_ESCALATE_DRAFT_RE.search(body):
         return False, "draft_touches_legal_or_stop"
     if not _TIER1_DISCOVERY_RE.search(body):
         return False, "draft_not_tier1_discovery_or_reframe"
@@ -166,7 +172,9 @@ def triage_and_release_tier1_approvals(
             conf = float(m.group(1))
         elif isinstance(llm.get("confidence"), (int, float)):
             conf = float(llm["confidence"])
-        elif str(item.get("scenario") or "").startswith(("AUTO_QUAL", "NO_ASSIGNMENTS", "CEO_ASK_MEDIA", "CEO_ASK_FACTS")):
+        elif str(item.get("scenario") or "").startswith(
+            ("AUTO_QUAL", "NO_ASSIGNMENTS", "CEO_ASK_MEDIA", "CEO_ASK_FACTS", "PRICE_FLOOR", "PRICE_REQUEST", "POF_REQUEST", "BUYER_REPLY", "SEND_OPENING", "SEND_BEST_AND_FINAL", "RESTATE_LAST_NUMBER", "REVIEW")
+        ):
             conf = 0.85
         ok, _why = is_tier1_autonomous_reply(
             str(item.get("their") or ""),
@@ -181,9 +189,14 @@ def triage_and_release_tier1_approvals(
         if dry:
             out["sent"] += 1
             continue
+        body_txt = str(item.get("body") or "")
+        priced_reply = bool(re.search(r"\$\s?\d|\b\d{1,3},\d{3}\b|\b\d{2,3}\s?[kK]\b", body_txt))
+        op_phone_digits = re.sub(r"\D", "", str((na.hc.operator() or {}).get("phone") or ""))[-10:]
+        found_phones = [re.sub(r"\D", "", m)[-10:] for m in an._PHONE.findall(body_txt)]
+        phone_ok = bool(found_phones) and bool(op_phone_digits) and all(p == op_phone_digits for p in found_phones)
         res = an.send_reply(
             inb,
-            str(item.get("body") or ""),
+            body_txt,
             io=io,
             st=st_main,
             idx=idx,
@@ -191,6 +204,8 @@ def triage_and_release_tier1_approvals(
             auto=True,
             scenario=f"TIER1_{item.get('scenario') or 'DISCOVERY'}",
             state=str(item.get("state") or ""),
+            price_ok=priced_reply,
+            phone_ok=phone_ok,
         )
         if res.ok:
             an.update_approval(item["id"], status="sent", note="auto-sent by Tier-1 discovery triage")
@@ -261,29 +276,32 @@ def discover(deal,now):
 
 
 def pitch(deal, contacts, now):
-    if deal.get("priority") != 0 or desk_dispatch.engaged(deal)>=3 or deal.get("stage") in ("DEAD","ASSIGNED_CLOSED"):
+    if deal.get("priority") not in (0, 1) or desk_dispatch.engaged(deal) >= 3 or deal.get("stage") in ("DEAD", "ASSIGNED_CLOSED"):
         return 0
     offers = 0
     for c in contacts:
-        if not local(c,deal) or dispo_research.FRANCHISE.search(str(c.get("name",""))) or c.get("do_not_contact"):
+        if not local(c, deal) or dispo_research.FRANCHISE.search(str(c.get("name", ""))) or c.get("do_not_contact"):
             continue
         phone = ledger.digits(c.get("phone"))
         address = str(c.get("email") or "").strip().lower()
-        safe = c.get("email_verdict")=="SAFE_TO_EMAIL"
-        if address and _na().suppression_reason(address,now):
+        safe = c.get("email_verdict") == "SAFE_TO_EMAIL"
+        if address and _na().suppression_reason(address, now):
             continue
         dest = address if address and safe else phone
-        if not dest or dest == deal.get("agent_email") or phone and phone==ledger.digits(deal.get("agent_phone")):
+        if not dest or dest == deal.get("agent_email") or phone and phone == ledger.digits(deal.get("agent_phone")):
             continue
-        b = deal.setdefault("buyers",{}).setdefault(dest,{"contact":dest,"qualified":bool(safe),"name":c.get("name")})
+        b = deal.setdefault("buyers", {}).setdefault(dest, {"contact": dest, "qualified": bool(safe), "name": c.get("name")})
         if c.get("signed_assignable_only"):
-            b["signed_deals_only"]=True
+            b["signed_deals_only"] = True
         for field in ("allowed_zips", "excluded_zips", "excluded_neighborhoods", "multifamily_only", "min_unit_beds"):
             if c.get(field):
                 b[field] = c[field]
         if c.get("max_price"):
             b["max_price"] = c["max_price"]
-        if b.get("withdrawn") or not ledger.fits_buyer(deal, b):
+        if b.get("withdrawn"):
+            continue
+        # Fee-first buyer matching: ignore only hard criteria (signed-only, geo, units), never suppress purely for tight max_price
+        if not ledger.fits_buyer(deal, {k: v for k, v in b.items() if k != "max_price"}):
             continue
         role = str(c.get("role") or "").lower()
         request = ("Do you represent a rehab buyer looking here?" if "agent" in role else
@@ -301,6 +319,52 @@ def pitch(deal, contacts, now):
             if dest == phone:
                 sms_transport.enqueue_action(deal,a,now)
     return offers
+
+
+def auto_enrich_and_pitch_on_seller_reply(inb: Any, rec: dict[str, Any] | None, core: str, now: datetime) -> dict[str, Any]:
+    """Automatically enrich comps/rental math and pitch matching email buyers when a seller replies with availability, vacancy, or price floor."""
+    r = rec or {}
+    street = str(r.get("street") or "").strip()
+    state = str(r.get("state") or "").strip().upper()
+    if not street or not state or ledger.HOSTILE.search(core or "") or ledger.DEAD.search(core or ""):
+        return {"skipped": "invalid_or_dead"}
+    na = _na()
+    key = ledger.identifier(street, state)
+    deals = ledger.doc().get("deals") or {}
+    if key not in deals:
+        q_item = next((q for q in na.load_queue() if na.normalize_street(q.get("street")) == na.normalize_street(street)), {})
+        merged = {**q_item, **r}
+        fields = {k: merged[k] for k in ("city", "market", "zip", "county_fips", "ask", "dom", "sqft", "beds", "rehab", "agent_phone", "agent_name", "brokerage", "broker_name", "mls_id", "mls_number", "listing_id") if merged.get(k) is not None}
+        ledger.upsert(street, state, now, **fields)
+    d_cur = ledger.doc()["deals"].get(key)
+    if not d_cur or d_cur.get("stage") in ("DEAD", "ASSIGNED_CLOSED"):
+        return {"skipped": "closed_or_dead"}
+    uw_value = None
+    prev = na.parse_iso(d_cur.get("last_research"))
+    if (not prev or now - prev >= timedelta(hours=6)) and ac.api_key():
+        try:
+            uw_value = deal_underwriting.refresh(d_cur, now)
+        except Exception:  # noqa: BLE001
+            uw_value = None
+    contacts = registry()
+    pitched = 0
+    with desk_state.edit(ledger.path(), {"deals": {}}) as doc:
+        current = doc["deals"].get(key)
+        if current:
+            current.setdefault("agent_email", str(inb.sender or "").strip().lower())
+            if uw_value:
+                current["underwriting"] = uw_value
+                current["last_research"] = now.isoformat()
+            current["ev"] = ledger.score(current, now)
+            pitched = pitch(current, contacts, now)
+    dispatched = 0
+    if pitched > 0:
+        try:
+            sent = desk_dispatch.dispatch(now, limit=5)
+            dispatched = len(sent) if isinstance(sent, list) else int(sent or 0)
+        except Exception:  # noqa: BLE001
+            dispatched = 0
+    return {"deal": key, "underwritten": bool(uw_value), "pitched": pitched, "dispatched": dispatched}
 
 
 def update_directives(deals):

@@ -43,13 +43,19 @@ def underwrite(deal, rows, hud, now):
     rental = max(0., min(dscr, gross) - amount(rehab)) if rent and rehab is not None else None
     bids = [v for v in (flip, rental) if v]
     floor = amount(deal.get("facts", {}).get("price_floor"))
+    ask_amt = amount(deal.get("ask"))
+    flex_buyer_max = max(bids) if bids else (max(0.0, 0.78 * arv - 0.5 * amount(rehab or 0)) if arv else (0.80 * ask_amt if ask_amt > 0 else None))
+    seller_max = max(0, max(bids) - fee) if bids else (max(0, flex_buyer_max - 5000.0) if flex_buyer_max else None)
     return {"as_of": now.isoformat(), "comps": list(comps.values()), "arv": arv, "ask": deal.get("ask"),
             "dom": deal.get("dom"), "hud": hud, "monthly_rent": rent or None, "gross_yield_at_floor": annual/floor if rent and floor else None,
             "gross_yield_max": gross, "dscr_max": dscr, "flip_max": flip, "rental_max": rental, "rehab": rehab,
             "cost_assumptions": {"expenses_share": .4, "minimum_dscr": 1.25, "minimum_gross_yield": .12,
                                  "ltv": .75, "rate": .08, "amortization_years": 30, "assignment_target": fee},
-            "seller_max": max(0, max(bids) - fee) if bids else None,
-            "net_spread": max(bids) - floor if bids and floor else None}
+            "seller_max": seller_max,
+            "flex_buyer_max": flex_buyer_max,
+            "fee_target_range": [5000, 15000],
+            "buyer_pitch_viable": bool(arv or rent or ask_amt > 0),
+            "net_spread": (max(bids) - floor) if bids and floor else ((flex_buyer_max - floor) if flex_buyer_max and floor else None)}
 
 
 def refresh(deal, now):
