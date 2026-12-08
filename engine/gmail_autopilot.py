@@ -539,6 +539,8 @@ class Known:
     seen: set[str]
     phones: dict[str, list[int]] = field(default_factory=dict)   # agent phone (10 digits) -> leads (Google Voice)
     subjects: dict[str, list[int]] = field(default_factory=dict)  # a subject we sent (Re:/Fwd: stripped, lower) -> leads
+    exact_subjects: dict[str, list[int]] = field(default_factory=dict)
+    vip: set[str] = field(default_factory=set)
     names: dict[int, list[str]] = field(default_factory=dict)     # lead -> its listing agents' names
 
 
@@ -596,6 +598,8 @@ def street_pattern(address: str | None) -> re.Pattern[str] | None:
 
 def load_known(session: Session) -> Known:
     from engine.scripts import lead_facts
+    from engine.vip_agents import vip_emails
+    from engine.auto_negotiator import subject_key
     own = (credentials() or ("", ""))[0].lower()
     thread = {mid: lid for mid, lid in session.execute(
         select(Interaction.email_message_id, Interaction.lead_id).where(Interaction.email_message_id.is_not(None)))}
@@ -619,11 +623,14 @@ def load_known(session: Session) -> Known:
         if len(digits) == 10:
             phones.setdefault(digits, []).append(lid)
     subjects: dict[str, list[int]] = {}
+    exact_subjects: dict[str, list[int]] = {}
     for lid, note in session.execute(select(Interaction.lead_id, Interaction.notes).where(
             Interaction.outcome.in_(ao.TOUCH_OUTCOMES), Interaction.notes.is_not(None))):
         key = norm_subject(note)
         if key:
             subjects.setdefault(key, []).append(lid)
+        if exact := subject_key(note):
+            exact_subjects.setdefault(exact, []).append(lid)
     names: dict[int, list[str]] = {}
     if touched:
         for lid, nm in session.execute(select(Contact.lead_id, Contact.name).where(
@@ -631,7 +638,7 @@ def load_known(session: Session) -> Known:
                 Contact.lead_id.in_(list(touched)))):
             names.setdefault(lid, []).append(nm)
     return Known(own=own, thread=thread, agents=agents, touched=touched, streets=streets, seen=seen, phones=phones,
-                 subjects=subjects, names=names)
+                 subjects=subjects, exact_subjects=exact_subjects, names=names, vip=set(vip_emails(session)))
 
 
 _SUBJ_PREFIX = re.compile(r"^\s*(?:(?:re|fwd?|fw)\s*:\s*)+", re.I)
@@ -704,18 +711,18 @@ def match(known: Known, mail: Mail) -> tuple[int | None, str | None]:
         if touched:
             return max(touched, key=lambda lid: known.touched[lid]), kind
         return None, None                         # a text from someone who isn't an agent we contacted: never read
-    hay = f"{mail.subject}\n{mail.text}"
     leads = known.agents.get(mail.from_email, [])
+    from engine.auto_negotiator import subject_key
+    exact = [lid for lid in known.exact_subjects.get(subject_key(mail.subject), []) if lid in leads]
+    if len(set(exact)) == 1:
+        return exact[0], "thread"
+    hay = mail.subject
     if leads:
         touched = [lid for lid in dict.fromkeys(leads) if lid in known.touched]
         named = [lid for lid in (touched or list(dict.fromkeys(leads)))
                  if lid in known.streets and known.streets[lid].search(hay)]
         if len(named) == 1:
             return named[0], "agent_email"
-        if len(touched) == 1:
-            return touched[0], "agent_email"
-        if touched:
-            return max(touched, key=lambda lid: known.touched[lid]), "agent_latest"
         return None, None                         # an agent we never wrote to: not a reply to us
     hits = [lid for lid, pat in known.streets.items() if pat.search(mail.subject)]
     if len(hits) == 1:
@@ -762,7 +769,7 @@ def wanted(known: Known, mail: Mail) -> bool:
         return False
     if mail.bounce:
         return True
-    if match(known, mail)[0] is not None:
+    if match(known, mail)[0] is not None or mail.from_email in known.vip:
         return True
     # our own subject from an address we never wrote to: downloaded only when the display name is the agent we wrote to, or
     # says nothing (an address as a name: the signature then decides, `_match_subject_and_name`); another person's name is
@@ -1149,6 +1156,10 @@ def handle(session: Session, mail: Mail, known: Known, now: datetime | None = No
         session.flush()
         return row
     lead_id, method = match(known, mail)
+    pocket_only = lead_id is None and mail.from_email in known.vip
+    if pocket_only:
+        # This establishes an agent context for extracting a new property, not an old reply target.
+        lead_id = next(iter(known.agents.get(mail.from_email, ())), None)
     if lead_id is None:
         return None
     lead = session.get(Lead, lead_id)
@@ -1176,6 +1187,8 @@ def handle(session: Session, mail: Mail, known: Known, now: datetime | None = No
                 lead, method = pocket, "vip_pocket"
                 agent = next((c for c in lead.contacts if c.email and c.email.strip().lower() == mail.from_email),
                              None) or ao.agent_contact(lead)
+    if pocket_only and method != "vip_pocket":
+        return None
     row = InboundReply(message_id=mail.message_id, lead_id=lead.id, contact_id=agent.id if agent else None,
                        from_email=None if voice else mail.from_email, from_name=mail.from_name[:160],
                        subject=mail.subject[:300], received_at=when, in_reply_to=mail.in_reply_to,

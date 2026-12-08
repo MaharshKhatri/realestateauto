@@ -94,8 +94,12 @@ def main() -> int:
     if not os.getenv("TELNYX_API_KEY"):
         print("Telnyx API key is absent")
         return 0
+    previous = read_gate()
     gate = check()
     write_gate(gate)
+    if previous.get("provisioned") and not gate.get("provisioned") and not gate.get("last_error"):
+        desk_alerts.emit("SYSTEM-CRITICAL", "Telnyx 10DLC suspension",
+                         "Previously provisioned 10DLC campaign or sending number lost its registration.")
     if gate.get("approved") and not gate.get("last_error","").startswith("campaign"):
         desk_alerts.emit("TELNYX_10DLC_APPROVED",gate["campaign_id"],"Campaign approved. Attach the sending numbers to the campaign and messaging profile, verify the approved limits, then enable a2p_live.")
     if gate.get("last_error") in ("campaign check HTTP 401","campaign check HTTP 403"):

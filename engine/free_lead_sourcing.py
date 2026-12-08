@@ -785,11 +785,12 @@ def touch1_listing_body(c: dict[str, Any]) -> str:
     lines = _disclosure_block(state)
     lines += [f"Hi {greeting_name(c.get('agent_name'))},", "",
               f"I'm an individual investor interested in {street}. Is it still available?", ""]
+    estate = bool(re.search(r"\b(?:probate|estate sale|estate property)\b", str(c.get("description") or ""), re.I))
     if land:
-        lines += ["(1) Is it an estate / probate sale?",
+        lines += ["(1) Is it an estate / probate sale?" if estate else "(1) Is the lot vacant?",
                   "(2) Is there a survey, and are water and sewer at the street? Any lot photos?"]
     else:
-        lines += ["(1) Is it vacant, or an estate / probate?",
+        lines += ["(1) Is it an estate / probate sale?" if estate else "(1) Is it vacant or tenant-occupied?",
                   "(2) Ages of the roof, furnace and water heater? Interior photos or a short video?"]
     lines += ["(3) What price does the seller have in mind?"]
     lines += ["", sign_off_tail()]

@@ -275,11 +275,13 @@ def test_operator_alerts_route_to_primary_not_pool6(monkeypatch):
         "[APPROVE-REPLY #99] PRICE_FLOOR: 123 Oak St (pool2)",
         "[CALL-NOW] OH: Pat Agent",
         "[OPS] Refill alert",
+        "[SYSTEM-CRITICAL] Mailbox authorization failed",
         "[AUTOPILOT-DAILY] Mon Dec 7: 0 partner + 32 deal sends",
     ):
         na.mail_self(subj, "body")
 
-    assert [to for to, _ in sent] == ["khatrimaharsh@gmail.com"] * 4
+    assert [to for to, _ in sent] == ["khatrimaharsh@gmail.com"] * 2
+    assert [s.split("]")[0] for _, s in sent] == ["[SYSTEM-CRITICAL", "[AUTOPILOT-DAILY"]
 
 
 def test_underwrite_allows_rental_brrrr_and_flip_spread_over_5k():

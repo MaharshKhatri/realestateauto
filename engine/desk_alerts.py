@@ -7,16 +7,42 @@ from datetime import datetime, timezone
 
 from engine import desk_state
 
-TYPES = frozenset({"URGENT_CALL_REQUIRED", "MONEY_OR_CONTRACT_REQUIRED", "SYSTEM_FAILURE",
-                   "API_OR_AUTH_EXHAUSTED", "TELNYX_10DLC_APPROVED", "MANUAL_SMS_BATCH"})
+IMMEDIATE = {
+    "MONEY_OR_CONTRACT_REQUIRED": "APPROVE-CONTRACT",
+    "APPROVE-CONTRACT": "APPROVE-CONTRACT",
+    "HOT-DEAL-ACTION": "HOT-DEAL-ACTION",
+    "SYSTEM-CRITICAL": "SYSTEM-CRITICAL",
+    "SYSTEM_FAILURE": "SYSTEM-CRITICAL",
+    "API_OR_AUTH_EXHAUSTED": "SYSTEM-CRITICAL",
+}
+ROUTINE = {"DEAL-REPLY", "PARTNER-REPLY", "CALL-NOW", "REVIEW", "TELNYX_10DLC_APPROVED",
+           "URGENT_CALL_REQUIRED", "MANUAL_SMS_BATCH", "AI-DIGEST", "APPROVE-REPLY", "AUTOPILOT-WARN"}
+TYPES = frozenset(IMMEDIATE) | ROUTINE
 SCHEMA = """CREATE TABLE IF NOT EXISTS alerts(kind TEXT,entity TEXT,digest TEXT,status TEXT,
 message_id TEXT,updated TEXT,PRIMARY KEY(kind,entity,digest));"""
+
+
+def record(kind, entity, *, now=None):
+    stamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+    digest = hashlib.sha256(str(entity).encode()).hexdigest()
+    with desk_state.database("sent_alerts_dedupe.db", SCHEMA) as db:
+        db.execute("INSERT OR IGNORE INTO alerts VALUES (?,?,?,'local','',?)", (kind, digest, digest, stamp))
+
+
+def daily_totals(now):
+    from zoneinfo import ZoneInfo
+    local = now.astimezone(ZoneInfo("America/New_York"))
+    start = local.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc).isoformat()
+    with desk_state.database("sent_alerts_dedupe.db", SCHEMA) as db:
+        return {r[0]: r[1] for r in db.execute(
+            "SELECT kind,COUNT(*) FROM alerts WHERE status='local' AND updated>=? GROUP BY kind", (start,))}
 
 
 def emit(kind, entity, body, *, deliver=None):
     if kind not in TYPES:
         return False
-    if kind == "MANUAL_SMS_BATCH" and os.getenv("SMS_TRANSPORT_MODE", "copy_paste_queue") != "copy_paste_queue":
+    if kind not in IMMEDIATE:
+        record(kind, entity)
         return False
     digest = hashlib.sha256(body.encode()).hexdigest()
     key = (kind, str(entity), digest)
@@ -36,7 +62,7 @@ def emit(kind, entity, body, *, deliver=None):
                 or os.environ.get("HUMAN_ACTION_MAIL_TO")
                 or "khatrimaharsh@gmail.com"
             ).strip()
-            msg, _ = na.build_message(to, f"[{kind}] {entity}", body, cold=False)
+            msg, _ = na.build_message(to, f"[{IMMEDIATE[kind]}] {entity}"[:150], body, cold=False)
             msg.replace_header("Message-ID", mid)
             na.send_smtp(msg)
     except Exception as exc:
@@ -53,11 +79,33 @@ def emit(kind, entity, body, *, deliver=None):
     return True
 
 
-def legacy(subject, body):
-    """Old producers also pass through the human-action policy."""
-    upper = subject.upper()
-    if upper.startswith("[READY-TO-SIGN]"):
-        return False  # the packet generator owns the signable-document notification
-    if ("SIGN-IN" in (subject + body).upper() or "AUTHENTICATION FAILED" in (subject + body).upper()) and upper.startswith("[AUTOPILOT-WARN]"):
-        return emit("API_OR_AUTH_EXHAUSTED", subject, body)
+def provider_failure(provider, status):
+    """Alert on account-level failures without including a credential or request URL."""
+    if status not in (401, 402, 403):
+        return
+    import contextlib
+    with contextlib.suppress(Exception):
+        emit("SYSTEM-CRITICAL", f"{provider} HTTP {status}", "The provider rejected the account or reported exhausted credit.")
+
+
+def route(subject, body):
+    """Return whether a self-message is the daily digest. Handle all other alerts here."""
+    import re
+    tag = re.match(r"^\[([^\] #]+)", subject.strip().upper())
+    kind = tag[1] if tag else "OTHER"
+    if kind == "AUTOPILOT-DAILY":
+        return True
+    if kind in IMMEDIATE:
+        emit(kind, subject.partition("]")[2].strip(), body)
+    elif kind == "AUTOPILOT-WARN" and re.search(
+        r"authenticat|sign.in|credential|API budget|credit.{0,30}(?:exhaust|empty)|sender is stuck|daemon.{0,20}fail",
+        subject + "\n" + body, re.I
+    ):
+        emit("SYSTEM-CRITICAL", subject.partition("]")[2].strip(), body)
+    else:
+        record(kind, subject + "|" + body)
     return False
+
+
+def legacy(subject, body):
+    return route(subject, body)

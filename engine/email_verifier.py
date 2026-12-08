@@ -101,7 +101,11 @@ def _send(name: str, method: str, url: str, **kw: Any) -> requests.Response:
     """One provider request. A requests error's text quotes the URL, and three providers carry their key in it: re-raised as a bare
     ProviderError (the provider's name only, no chained cause), the same fall-through to the next provider."""
     try:
-        return getattr(requests, method)(url, timeout=TIMEOUT, **kw)
+        response = getattr(requests, method)(url, timeout=TIMEOUT, **kw)
+        if name == "campaignkit":
+            from engine.desk_alerts import provider_failure
+            provider_failure("CampaignKit", response.status_code)
+        return response
     except requests.RequestException:
         raise ProviderError(f"{name} network") from None
 
@@ -224,8 +228,13 @@ def _emailable(email: str, key: str) -> Answer:
 
 
 def _campaignkit(email: str, key: str) -> Answer:
-    d = _get_json(_send("campaignkit", "post", "https://api.campaignkit.cc/v1/email/validate", headers={"Authorization": f"Bearer {key}"},
-                        json={"emails": [email]}))
+    try:
+        d = _get_json(_send("campaignkit", "post", "https://api.campaignkit.cc/v1/email/validate",
+                            headers={"Authorization": f"Bearer {key}"}, json={"emails": [email]}))
+    except OutOfCredits:
+        from engine.desk_alerts import provider_failure
+        provider_failure("CampaignKit", 402)
+        raise
     return Answer(classify_campaignkit(d), campaignkit_raw(d))
 
 

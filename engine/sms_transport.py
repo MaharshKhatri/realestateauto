@@ -136,6 +136,14 @@ def delivery(event, gateway):
             con.execute("UPDATE desk_sms SET status=? WHERE provider_id=? AND phone=?", (status, provider_id, phone))
             con.execute("UPDATE desk_sms_attempt SET errors=? WHERE id IN "
                         "(SELECT id FROM desk_sms WHERE provider_id=? AND phone=?)", (errors, provider_id, phone))
+            sender = (payload.get("from") or {}).get("phone_number")
+            recent = con.execute(
+                "SELECT a.errors FROM desk_sms d LEFT JOIN desk_sms_attempt a USING(id) "
+                "WHERE d.from_number=? ORDER BY d.at DESC LIMIT 25", (sender,),
+            ).fetchall() if sender and codes & CARRIER_REJECT else []
+        if len(recent) == 25 and sum(bool(CARRIER_REJECT.intersection((r[0] or "").split(","))) for r in recent) > 2:
+            desk_alerts.emit("SYSTEM-CRITICAL", f"Telnyx carrier brake {sender}",
+                             "Three or more carrier rejections in the latest 25 attempts. The sending number is throttled.")
     return True
 
 
@@ -343,7 +351,7 @@ def usage(now, *, state_dir=None):
             "LEFT JOIN desk_sms_attempt a USING(id) WHERE d.day=? GROUP BY lane", (day,))}
 
 
-def _program_rows(now, gateway):
+def _program_rows(now, gateway, *, intent_only=False):
     book = gateway.ledger
     contacts = book.program_contacts()
     emails, phones = sourcing._stop_lists()
@@ -365,20 +373,22 @@ def _program_rows(now, gateway):
     fresh, bumps = [], []
     for row in queue:
         phone = row["phone"]
-        if phone in cooling or sourcing._sms_row_stopped(row, emails, phones):
+        if phone not in contacts or phone in cooling or sourcing._sms_row_stopped(row, emails, phones):
             continue
-        if row["state"] in sourcing.SMS_BARRED_STATES or deals.get(row["deal_id"], {}).get("stage") in INACTIVE_STAGES:
+        if (row["state"] in sourcing.SMS_BARRED_STATES or deals.get(row["deal_id"], {}).get("stage") in INACTIVE_STAGES
+                or row.get("kind") == "listing" and not outreach_policy.seller_allowed(row["state"], now)):
             continue
         zone = outreach_policy.zone_for({"timezone": contacts.get(phone) or row.get("timezone"),
                                          "state": row["state"], "city": row.get("city"), "zip": row.get("zip")})
         if not zone:
             continue
         local = now.astimezone(zone)
-        if not 8 * 60 <= local.hour * 60 + local.minute < 20 * 60 + 30:
+        if not intent_only and not 8 * 60 <= local.hour * 60 + local.minute < 20 * 60 + 30:
             continue
         key = row_id(row)
         if not row.get("status") and key not in attempted:
-            body = sms_copy.compose(row, limit=154)
+            limit = 154 - (1 + len(OPT_OUT_TEXT) if book.needs_opt_out_notice(phone, now=now, idempotency_key=key) else 0)
+            body = sms_copy.compose(row, limit=limit)
             if body:
                 fresh.append((row, key, body, str(zone), None))
         elif key in prior and key not in bumped:
@@ -561,9 +571,15 @@ def status(now):
               and not sourcing._sms_row_stopped(row, emails, phones)]
     gate = desk_state.read(root() / "telnyx_campaign.json", {})
     cap, mps = campaign_limits(gate)
+    gateway = SMSGateway(SMSGatewayConfig(state_dir=root()))
+    fresh, followups = _program_rows(now, gateway, intent_only=True)
+    with db() as con:
+        accepted = con.execute("SELECT COUNT(*) FROM desk_sms WHERE status IN ('sent','delivered','accepted','sending','queued')").fetchone()[0]
     return {
         "mode": mode(), "provisioned": bool(gate.get("provisioned")), "active_numbers": len(pool_numbers(gate)),
         "daily_campaign_segments": cap, "campaign_mps": mps, "sent_attempts_by_lane": usage(now),
-        "pending": len(queued), "eligible": sum(row["phone"] in contacts for row in queued),
+        "pending": len(queued), "eligible": len(fresh), "due_followups": len(followups),
+        "desk_sms_accepted": accepted,
+        "awaiting_documented_consent": sum(row["phone"] not in contacts for row in queued),
         "floor": sourcing.SMS_QUEUE_FLOOR, "target": sourcing.SMS_QUEUE_TARGET,
     }

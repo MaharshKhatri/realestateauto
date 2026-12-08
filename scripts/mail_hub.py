@@ -3,12 +3,12 @@
 
 The Claude connector reaches only the primary Gmail. This tool uses the same IMAP / SMTP app-password logins the national sender already has (core/mail.py, .env), so a reply that
 lands in a pool mailbox can be read, answered from THAT mailbox and drafted there without copying anything between inboxes. It is read-only on the mailboxes (BODY.PEEK,
-INBOX / Spam selected read-only); the only writes are a sent reply (SMTP), a draft (IMAP APPEND to that mailbox's Drafts) and local files.
+INBOX / Spam selected read-only); the writes are sent replies, an explicit draft cleanup, and local files.
 
     python scripts/mail_hub.py --inbox [--mailbox all|primary|pool1..pool4] [--days 7] [--json]
     python scripts/mail_hub.py --thread --mailbox pool2 --uid 123 [--folder inbox|spam]       full thread text; attachments saved to data/attachments/<street>/
     python scripts/mail_hub.py --reply  --mailbox pool2 --uid 123 --body-file reply.txt [--dry-run] [--send-at "2026-11-28 08:05"]   (Eastern; the daemon sends it then)
-    python scripts/mail_hub.py --draft  --mailbox pool2 --uid 123 --body-file reply.txt        a threaded draft in that mailbox's Gmail Drafts
+    python scripts/mail_hub.py --purge-bot-drafts [--dry-run]                             move old bot drafts to Gmail Trash
     python scripts/mail_hub.py --approvals list [--all] | send ID | edit ID [--body-file F] | reject ID
     python scripts/mail_hub.py --auto-qual on|off|status                                       on = live hands-free first replies; off = shadow_approval (default)
     python scripts/mail_hub.py --auto-run                                                      one pass of the engine (the daemon starts this every few minutes)
@@ -228,16 +228,86 @@ def cmd_reply(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_draft(args: argparse.Namespace) -> int:
-    na, st, idx, io = _ctx()
-    inb = _fetch_one(io, args.mailbox, args.uid, args.folder)
-    rec = idx.relate(inb)
-    acct = io.account(args.mailbox)
-    body = finalize_body(_read_body(args.body_file), state=((rec or {}).get("state") or ""), account=acct)
-    msg, _mid = an.build_reply_message(inb, body, acct)
-    io.append_draft(args.mailbox, msg)
-    print(f"draft filed in {args.mailbox}'s Gmail Drafts: Re: {inb.subject} -> {inb.sender} (not sent; open Gmail and press Send, or use --reply)")
-    return 0
+_DRAFT_MARKER = re.compile(r"\b(?:Khatri Acquisitions|draft-rewrite|If you['’]d rather)\b", re.I)
+
+
+def bot_draft(inbound, idx):
+    """A primary-account draft needs explicit business evidence or exact thread attribution."""
+    if an._PERSONAL_THREAD.search(inbound.subject) or any(x.endswith(".edu") for x in inbound.recipients):
+        return False
+    text = an.core_text(inbound.text)
+    if _DRAFT_MARKER.search(inbound.subject) or re.search(r"\bKhatri Acquisitions\b", text, re.I):
+        return True
+    if _DRAFT_MARKER.search(text) and an._DEAL_SUBJECT.search(inbound.subject + " " + text):
+        return True
+    for recipient in inbound.recipients:
+        from dataclasses import replace
+        rec = idx.relate(replace(inbound, sender=recipient))
+        if rec and not rec.get("ambiguous") and rec.get("to") == recipient:
+            if an.message_ids(inbound) & {rec.get("message_id")} or an.subject_key(inbound.subject) == an.subject_key(rec.get("subject")):
+                return True
+    return False
+
+
+def purge_mailbox(io, mailbox, idx, *, dry_run=False):
+    """Move the selected Gmail drafts to Trash by UID, preserving unrelated messages."""
+    na = io.na
+    conn, _ = na.imap_connect(io.account(mailbox))
+    counts = {"deleted": 0, "preserved": 0, "would_delete": 0, "errors": 0}
+    try:
+        folder = na._special_folder(conn, "\\Drafts", "[Gmail]/Drafts")
+        trash = na._special_folder(conn, "\\Trash", "[Gmail]/Trash")
+        if conn.select(f'"{folder}"', readonly=dry_run)[0] != "OK":
+            raise OSError("Gmail Drafts could not be opened")
+        code, page = conn.uid("SEARCH", None, "ALL")
+        if code != "OK":
+            raise OSError("Gmail Drafts could not be listed")
+        if mailbox == "primary":
+            an._ingest_external_sent(idx, mailbox, io.sent_messages(mailbox, days=45),
+                                     set(io.own_addresses()), [])
+        for uid in (page[0] or b"").split():
+            if mailbox == "primary":
+                code, record = conn.uid("FETCH", uid, "(BODY.PEEK[])")
+                if code != "OK" or not record or not isinstance(record[0], tuple):
+                    counts["errors"] += 1
+                    counts["preserved"] += 1
+                    continue
+                source = an.parse_inbound(record[0][1], mailbox, "drafts", int(uid), own_addresses=io.own_addresses())
+                if not bot_draft(source, idx):
+                    counts["preserved"] += 1
+                    continue
+            if dry_run:
+                counts["would_delete"] += 1
+            elif conn.uid("MOVE", uid, f'"{trash}"')[0] == "OK":
+                counts["deleted"] += 1
+            else:
+                counts["errors"] += 1
+                counts["preserved"] += 1
+    finally:
+        import contextlib
+        with contextlib.suppress(Exception):
+            conn.logout()
+    return counts
+
+
+FLEET_MAILBOXES = ("primary", *(f"pool{i}" for i in range(1, 11)))
+
+
+def cmd_purge_bot_drafts(args):
+    na, _state, idx, io = _ctx()
+    counts = {}
+    for mailbox in FLEET_MAILBOXES:
+        if mailbox not in io.accounts:
+            counts[mailbox] = {"deleted": 0, "preserved": 0, "error": "mailbox not configured"}
+            continue
+        try:
+            counts[mailbox] = purge_mailbox(io, mailbox, idx, dry_run=args.dry_run)
+        except Exception as exc:
+            counts[mailbox] = {"deleted": 0, "preserved": 0, "error": type(exc).__name__}
+            if "auth" in str(exc).lower():
+                na.mail_self(f"[SYSTEM-CRITICAL] Gmail auth failed for {mailbox}", "Draft cleanup could not authenticate.")
+    print(json.dumps(counts, indent=2))
+    return int(any(row.get("error") or row.get("errors") for row in counts.values()))
 
 
 # -- --approvals ---------------------------------------------------------------------------------------------------------------------
@@ -406,12 +476,12 @@ def cmd_live_check(_args: argparse.Namespace) -> int:
 
 def cmd_auto_run(_args: argparse.Namespace) -> int:
     na = _na()
+    sweep = bool(getattr(_args, "sweep", False))
     elsewhere = na.ownership_block()
     if elsewhere:
         print(json.dumps({"skipped": elsewhere}))
-        return 0
+        return int(sweep)
     now = na.now_et()
-    sweep = bool(getattr(_args, "sweep", False))
     try:
         lock = na.file_lock("auto_negotiator", timeout=60.0 if sweep else 2.0)
         lock.__enter__()
@@ -426,13 +496,19 @@ def cmd_auto_run(_args: argparse.Namespace) -> int:
         except Exception:                                        # noqa: BLE001
             partners = []
         counts = an.run_once(now, io=an.GmailIO(), st_main=st, queue=queue, partners=partners,
-                             days=_args.days if sweep else an.LOOKBACK_DAYS, sweep=sweep)
+                             days=_args.days if sweep else an.LOOKBACK_DAYS, sweep=sweep, drain=sweep)
     finally:
         lock.__exit__(None, None, None)
     if any(v for k, v in counts.items() if k not in ("read", "matched", "already_processed", "not_human", "unmatched")):
         na.log(f"auto-negotiator: {counts}")
+    if sweep:
+        for mailbox in FLEET_MAILBOXES:
+            counts.setdefault("mailboxes", {}).setdefault(mailbox, {"errors": 1, "actionable_waiting": None})
+        complete = (not counts.get("skipped") and all(row["actionable_waiting"] == 0 and not row["errors"]
+                    for row in counts["mailboxes"].values()))
+        counts["complete"] = complete
     print(json.dumps(counts))
-    return 0
+    return int(sweep and not complete)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -442,7 +518,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--reconcile", action="store_true", help="with --outbox: settle against Gmail Sent now (read-only on the mailbox)")
     ap.add_argument("--thread", action="store_true")
     ap.add_argument("--reply", action="store_true")
-    ap.add_argument("--draft", action="store_true")
+    ap.add_argument("--purge-bot-drafts", action="store_true", help="move stale bot drafts to Trash across the fleet")
     ap.add_argument("--approvals", nargs="*", metavar="ACTION", help="list | send ID | edit ID | reject ID")
     ap.add_argument("--auto-qual", choices=("on", "off", "status"))
     ap.add_argument("--auto-run", action="store_true")
@@ -470,10 +546,12 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_outbox(args)
     if args.inbox:
         return cmd_inbox(args)
-    if args.thread or args.reply or args.draft:
+    if args.purge_bot_drafts:
+        return cmd_purge_bot_drafts(args)
+    if args.thread or args.reply:
         if args.mailbox in ("all", "") or args.uid is None:
-            raise SystemExit("--thread / --reply / --draft need --mailbox <id> and --uid <uid>")
-        return cmd_thread(args) if args.thread else cmd_reply(args) if args.reply else cmd_draft(args)
+            raise SystemExit("--thread / --reply need --mailbox <id> and --uid <uid>")
+        return cmd_thread(args) if args.thread else cmd_reply(args)
     if args.approvals is not None:
         return cmd_approvals(args)
     if args.auto_mode:
@@ -484,6 +562,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_live_check(args)
     if args.auto_qual:
         return cmd_auto_qual(args)
+    if args.sweep and (not args.auto_run or args.days < 1):
+        ap.error("--sweep requires --auto-run and a positive --days")
     if args.auto_run:
         return cmd_auto_run(args)
     ap.print_help()

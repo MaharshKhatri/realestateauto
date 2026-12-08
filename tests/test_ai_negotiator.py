@@ -780,7 +780,7 @@ def test_shadow_mode_queues_the_draft_and_sends_nothing(ai):
     assert out.get("ai_shadow") == 1 and pending(ai) == {} and io.sent == []
     (item,) = ai.hub.an.load_approvals()["items"]
     assert item["status"] == "pending" and "Is it vacant or occupied" in item["body"] and item["llm"]["action"] == "ASK_FACTS" and "llm_mode is shadow" in item["llm"]["why_not_automatic"]
-    assert [s for s, b in io.selfmail if s.startswith("[APPROVE-REPLY") and "AI decision: action=ASK_FACTS" in b]
+    assert not io.selfmail and not io.drafts
 
 
 def test_price_free_live_schedules_a_price_free_reply_12_to_25_minutes_out_and_sends_it_from_the_owning_mailbox(ai):
@@ -965,7 +965,7 @@ def test_a_budget_cap_mails_one_warning_a_day(ai):
     run(ai, io)
     io.mail[("pool3", "inbox")].append(inb(ai.hub, "Any news?", uid=2, subject=f"Re: {STREET}", when=(MON_10 + timedelta(minutes=1)).astimezone(UTC)))
     run(ai, io, now=MON_10 + timedelta(minutes=2))
-    assert len([s for s, _ in io.selfmail if s.startswith("[AUTOPILOT-WARN]")]) == 1 and api.calls == []
+    assert len([s for s, _ in io.selfmail if s.startswith("[SYSTEM-CRITICAL]")]) == 1 and api.calls == []
 
 
 def test_a_schema_miss_is_retried_once_then_uses_safe_copy(ai):
@@ -1274,8 +1274,9 @@ def test_the_evening_digest_goes_once_a_day_after_645pm(ai):
     assert not [s for s, _ in io.selfmail if s.startswith("[AI-DIGEST]")]
     evening = MON_10.replace(hour=18, minute=50)
     assert run(ai, io, now=evening).get("digest") == 1
-    (subj, text), = [m for m in io.selfmail if m[0].startswith("[AI-DIGEST]")]
-    assert "PROGRESSED" in text and "API spend today" in text and "sent 1" in text and "Mode: price_free_live" in text
+    from engine import desk_alerts
+    assert desk_alerts.daily_totals(evening)["AI-DIGEST"] == 1
+    assert not io.selfmail
     assert run(ai, io, now=evening + timedelta(minutes=10)).get("digest") is None
 
 

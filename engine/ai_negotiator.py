@@ -46,7 +46,7 @@ STRICT_DIGITS = False        # False: digit groups of 3+ other than the house nu
 EXPOSE_NUMBERS_TO_MODEL = False   # False: the model sees flags and gap classes, never the buyer maximum, opening, ceiling, ARV or rehab (they are filled in by code). True = the spec's DEAL_FACTS verbatim
 HISTORY_MESSAGES = 8
 HISTORY_CHARS = 1500
-MEMORY_CHARS = 5600
+MEMORY_CHARS = 5400
 DIGEST_AT = (18, 45)                                                  # the evening executive digest, ET
 BACKUP_DAYS = 7
 BACKUP_AT = (10, 30)
@@ -513,11 +513,11 @@ def find_item(queue: list[dict[str, Any]], partners: list[dict[str, Any]] | None
     key = na.normalize_street(rec.get("street") or "")
     best: dict[str, Any] = {}
     for it in list(queue or []) + list(partners or []):
-        if str(it.get("to") or "").lower() == to and (not key or na.normalize_street(it.get("street") or "") == key):
+        if str(it.get("to") or "").lower() == to and key and na.normalize_street(it.get("street") or "") == key:
             return it
         if to and str(it.get("to") or "").lower() == to and not best:
             best = it
-    return best
+    return {k: best[k] for k in ("agent_name", "name", "company") if best.get(k)}
 
 
 def thread_history(io: Any, inb: an.Inbound) -> list[dict[str, str]]:
@@ -827,13 +827,13 @@ def split_greeting(text: str) -> str:
     return re.sub(r"^(\s*(?:hi|hello|hey)\b[^\n,]{0,40},)[ \t]+(?=\S)", r"\1\n\n", text, count=1, flags=re.I)
 
 
-def v9_copy(raw_body: str, final_body: str, *, track: str = "seller_agent", street: str = "") -> Gate:
+def v9_copy(raw_body: str, final_body: str, *, track: str = "seller_agent", street: str = "", phone_ok=False, unlocked=False) -> Gate:
     """Copy: the copy linter, no personal-schedule words, no phone / link / e-mail, a greeting, at most 4 sentences and 90 words above the sign-off, and (to a buyer) no street."""
     na = _na()
     probs: list[str] = list(na.hc.lint(final_body,max_words=150 + len(_GREETING.match(raw_body)[0].split()) if _GREETING.match(raw_body) else 150))
     if (w := na.hc.personal_words(final_body)):
         probs.append(f"personal-schedule word {w!r}")
-    if an._PHONE.search(raw_body):
+    if an._PHONE.search(raw_body) and not phone_ok:
         probs.append("a phone number")
     if _LINK.search(raw_body) or _EMAIL.search(raw_body):
         probs.append("a link or e-mail address")
@@ -847,7 +847,7 @@ def v9_copy(raw_body: str, final_body: str, *, track: str = "seller_agent", stre
     if word_count(raw_body) > 150:
         probs.append(f"{word_count(raw_body)} words (max 150)")
     if track == "buyer_partner":
-        if an._ADDRESS.search(raw_body) or (street and street.lower() in raw_body.lower()):
+        if not unlocked and (an._ADDRESS.search(raw_body) or (street and street.lower() in raw_body.lower())):
             probs.append("a street address to a buyer")
         if re.search(r"(?i)\bassign\w*", raw_body):
             probs.append("assignment wording to a buyer")
@@ -1333,9 +1333,9 @@ def mark_human_only(st: dict[str, Any], key: str, now: datetime) -> None:
 
 def warn_budget_once(io: Any, st: dict[str, Any], now: datetime, exc: ac.ApiError) -> None:
     day = ac.et_day(now)
-    if exc.kind in ("daily_cap", "group_cap", "sprint_cap", "expired") and st.get("ai_warn_day") != day:
+    if (exc.kind in ("daily_cap", "group_cap", "sprint_cap", "expired", "no_key") or exc.status in (401, 402, 403)) and st.get("ai_warn_day") != day:
         st["ai_warn_day"] = day
-        alert_operator(io, "[AUTOPILOT-WARN] negotiator API budget reached", f"The AI negotiator stopped for today ({exc.kind}). Replies now go to the approval queue as templates.\n{ac.redact(str(exc))[:200]}")
+        alert_operator(io, "[SYSTEM-CRITICAL] Negotiator API unavailable", f"Automated replies are using grounded local rules ({exc.kind}).\n{ac.redact(str(exc))[:200]}")
 
 
 # -- auto or approval ------------------------------------------------------------------------------------------------------------------
@@ -1367,7 +1367,7 @@ def _schedule(st: dict[str, Any], key: str, c: Ctx, body: str, raw_body: str, nu
     delay = rng.uniform(*DELAY_MINUTES)
     st.setdefault("ai_pending", {})[key] = {
         "mailbox": inb.mailbox, "folder": inb.folder, "uid": inb.uid, "message_id": inb.message_id, "from": inb.sender, "from_name": inb.sender_name, "subject": inb.subject,
-        "date": inb.date.isoformat(), "references": inb.references, "street": (rec or {}).get("street"), "body": body, "raw_body": raw_body, "numbers": [int(n) for n in numbers],
+        "date": inb.date.isoformat(), "references": inb.references, "in_reply_to": inb.in_reply_to, "street": (rec or {}).get("street"), "body": body, "raw_body": raw_body, "numbers": [int(n) for n in numbers],
         "action": action, "intent": intent, "allow_phone": bool(allow_phone), "cleared": c.item.get("attorney_cleared") is True, "send_after": na.utc_iso(c.now + timedelta(minutes=delay)), "tries": 0, "text": c.core[:400]}
 
 
@@ -1398,12 +1398,12 @@ def _context(inb: an.Inbound, rec: dict[str, Any], verdict: an.Verdict, *, io: A
                core=verdict.core, st=st, st_main=st_main, now=now, partners=partners, io=io, mode=llm_mode())
 
 
-def _working_counter(c, seller_price):
+def _working_counter(c, seller_price=None):
     """Use the stronger supported exit, with a lower-confidence ask-based opening guard."""
     from engine import deal_underwriting
 
     under = c.deal.get("underwriting") or {}
-    stated = price_equivalent(seller_price, "seller_net" if _NET_WORDS.search(c.core) else "price", c.state)
+    stated = price_equivalent(seller_price, "seller_net" if _NET_WORDS.search(c.core) else "price", c.state) if seller_price else None
     ask = _num(c.item.get("ask") or c.deal.get("ask"))
     inputs = ladder_inputs({**c.deal, **c.item}, c.state)
     verified = price_ladder(inputs, seller_price)
@@ -1411,8 +1411,10 @@ def _working_counter(c, seller_price):
     rehab = _num(inputs["rehab_all_in"]) if inputs["rehab_all_in"] is not None else _num(deal_facts.get("media_rehab"))
     arv = _num(inputs["arv"]) or _num(deal_facts.get("media_arv"))
     flip = max(0, BUYER_MAX_ARV_RATIO * arv - rehab) if arv and rehab is not None else None
-    assumptions = {**c.deal, "street": c.street, "ask": ask or stated, "rehab": rehab,
-                   "facts": {**deal_facts, **deal_ledger.facts(c.core)}}
+    live_facts = {**deal_facts, **deal_ledger.facts(c.core)}
+    if rehab is None and live_facts.get("monthly_rent"):
+        rehab = max(15_000, (ask or stated or 0) * .15)
+    assumptions = {**c.deal, "street": c.street, "ask": ask or stated, "rehab": rehab, "facts": live_facts}
     computed = deal_underwriting.underwrite(assumptions, [], under.get("hud"), c.now)
     exits = [x for value in (under.get("flip_max"), under.get("rental_max"), verified.buyer_max if verified.numbers_allowed else None,
                              flip, computed.get("rental_max")) if (x := _num(value)) is not None]
@@ -1421,8 +1423,8 @@ def _working_counter(c, seller_price):
     if named_buyer_max and named_buyer_max > 0:
         buyer_max = min(buyer_max, named_buyer_max)
     target = _num(c.item.get("assignment_target") or c.deal.get("assignment_target")) or CEIL_GAP
-    ceiling = min(buyer_max - min(15_000, max(5000, target)), stated, ask or stated,
-                  _num(inputs["operator_ceiling"]) or stated)
+    limits = [x for x in (stated, ask, _num(inputs["operator_ceiling"])) if x]
+    ceiling = min(buyer_max - min(15_000, max(5000, target)), *limits) if limits else buyer_max - min(15_000, max(5000, target))
     counter = floor_to(ceiling, ROUND_TO)
     previous = thread_ladder(c.st, c.key, c.item)
     if previous["numbers_sent"]:
@@ -1440,6 +1442,49 @@ _MEDIA_RECEIPT = re.compile(
 
 def _has_property_materials(inb, core):
     return bool(inb.property_attachments or media_analyzer.property_links(core))
+
+
+BUSINESS_PHONE = "513-445-8899"
+_PHONE_REQUEST = re.compile(
+    r"\b(?:what(?:['’]s| is) your (?:phone |cell |mobile |contact )?number|(?:send|share|give|provide)"
+    r"(?: (?:me|us|your|a|the|best|good|phone|cell|contact)){0,7} number|number (?:can I|should I|to) (?:call|reach|text)|"
+    r"(?:best|good) (?:phone|cell|contact) number|(?:phone|cell|contact) number (?:please|for you))\b", re.I
+)
+_BEST_OFFER = re.compile(r"\b(?:best offer|highest (?:and|&) best|send (?:me |us )?(?:your |an? )?offer|"
+                         r"make (?:me |us )?(?:an? |your )?offer|what (?:can|could|would) you (?:offer|pay))\b", re.I)
+_ACCEPTED = re.compile(r"\b(?:seller|we|i) (?:accepts?|agrees? to|can do|will take) (?:your|that|the|it|\$)", re.I)
+_TOPICS = {
+    "cash": r"\b(?:open to|consider|take|accept)\b[^?.!]{0,55}\b(?:cash|as-is)\b",
+    "occupancy": r"\b(?:vacant|occup(?:ied|ancy)|tenant[- ]occupied|any tenants|(?:who|anyone) liv(?:e|ing))\b",
+    "rent": r"\b(?:rent|lease|month to month)\b",
+    "floor": r"\b(?:bottom line|price floor|lowest|what price|what.*seller.*(?:take|net)|flexibility on price)\b",
+    "market": r"\b(?:buy box|(?:what|which) (?:city|market|zip|areas?))\b",
+    "photos": r"\b(?:photos?|pictures?|video)\b",
+    "repairs": r"\b(?:roof|hvac|condition|repairs?|rehab|mechanicals?|plumbing)\b",
+    "access": r"\b(?:walkthrough|access|lockbox|showing)\b",
+}
+
+
+def _questions(text):
+    return re.findall(r"[^.!?\n]*\?", text or "")
+
+
+def distinct_questions(body, history, known):
+    """Remove questions already asked or answered in this exact conversation."""
+    previous = [q for row in history if row["from"] == "operator" for q in _questions(row["text"])]
+    normalize = lambda q: " ".join(re.findall(r"[a-z0-9]+", q.lower()))
+    old = {normalize(q) for q in previous}
+    topics = {key for key, pat in _TOPICS.items() if any(re.search(pat, q, re.I) for q in previous)}
+    topics.update(key for key, field in (("occupancy","occupancy"), ("rent","monthly_rent"), ("floor","price_floor"),
+                  ("photos","photos_available"), ("repairs","systems_condition"), ("access","walkthrough_access"),
+                  ("market","buy_box"), ("cash","cash_open")) if known.get(field))
+    def remove(match):
+        q = match[0]
+        # A grounded dollar counter remains a negotiation step even if the other side named a price.
+        if re.search(r"\$\s*\d", q):
+            return q
+        return "" if normalize(q) in old or any(re.search(_TOPICS[key], q, re.I) for key in topics) else q
+    return re.sub(r"[^.!?\n]*\?", remove, body).strip()
 
 
 def _fallback(c, verdict, rng, *, always=True):
@@ -1463,29 +1508,43 @@ def _fallback(c, verdict, rng, *, always=True):
 
     known = c.deal.get("facts") or {}
     price = deal_ledger.seller_number(c.core)
+    rent_update = bool(known.get("monthly_rent") and
+                       (deal_ledger.facts(c.core).get("monthly_rent") or re.search(r"\blease\b", c.core, re.I)))
+    wants_offer = bool(rent_update or _BEST_OFFER.search(c.core))
+    explicit_best = bool(re.search(r"\b(?:best offer|highest (?:and|&) best)\b", c.core, re.I))
+    number_requested = bool(_PHONE_REQUEST.search(c.core))
+    our_offer = thread_ladder(c.st, c.key, c.item)["numbers_sent"] or any(
+        row["from"] == "operator" and re.search(
+            r"\b(?:I|we) (?:could|can|would) (?:offer|do|pay) \$\s*\d", row["text"], re.I)
+        for row in c.history
+    )
+    accepted = bool(_ACCEPTED.search(c.core) and our_offer)
     access = ACCESS.search(c.core) or WALK_TIME.search(c.core)
     media = _has_property_materials(c.inb, c.core)
-    if not always and not (price or access or media):
+    if not always and not (price or access or media or explicit_best or rent_update or number_requested or accepted):
         return None
     numbers, action = [], "SEND_PRICE_FREE_REPLY"
-    if access:
+    if accepted:
+        reply = "Thanks for confirming the cash terms. I'll follow up here to coordinate the next step. " + NON_BINDING
+    elif access and not (explicit_best or rent_update):
         when = WALK_TIME.search(c.core)
         reply = "Thanks for the walkthrough details" + (f" for {when[0]}" if when else "") + "."
         reply += " I'll review the interior photos before coordinating access." if known.get("photos_available") else " Could you send interior photos or a quick video before I coordinate access?"
     elif verdict.scenario == "UNDER_CONTRACT":
         reply = an.TEMPLATES["UNDER_CONTRACT"](first, c.street, c.state).split("\n\n", 1)[1]
-    elif price:
+    elif price or wants_offer:
         seen = c.st.setdefault("ai_ladder", {}).setdefault(c.key, {}).setdefault("their_numbers", [])
-        if price not in seen:
+        if price and price not in seen:
             seen.append(price)
-        wanted = _working_counter(c, price)
-        if wanted and auto_decision(c.mode, c.state, c.item, True)[0]:
-            reply = f"Thanks for the number. I could offer {money(wanted)} cash as-is. {NON_BINDING}"
+        wanted = _working_counter(c, price or known.get("price_floor"))
+        firm = re.search(r"\b(?:firm|no less|lowest|won.t take less|will not go lower|final price)\b", c.core, re.I)
+        if wanted and not (price and firm and wanted < price) and auto_decision(c.mode, c.state, c.item, True)[0]:
+            reply = f"I could offer {money(wanted)} cash as-is. {NON_BINDING}"
             numbers, action = [wanted], "SEND_BEST_AND_FINAL" if thread_ladder(c.st, c.key, c.item)["numbers_sent"] else "SEND_OPENING"
-        elif re.search(r"\b(?:firm|won.t go lower|will not go lower|final)\b", c.core, re.I):
-            reply = "Thanks for sharing the seller's position. If anything changes, I'd be glad to take another look."
+        elif price:
+            reply = "Thanks for sharing the seller's number. I can't make it work at that level, so I'll step back for now."
         else:
-            reply = "Thanks for giving me the number. Is there any flexibility on price for an as-is cash sale?"
+            reply = "Thanks for the details. I don't have enough to put a reliable cash number on it yet."
     elif re.search(r"\b(?:we|i|the seller|seller) (?:accepts?|agrees?|(?:can|will) do that)\b", c.core, re.I):
         reply = "Thanks for confirming. The cash terms remain non-binding until we have a signed agreement. Is there anything else I should know before reviewing the property?"
     elif media:
@@ -1504,21 +1563,26 @@ def _fallback(c, verdict, rng, *, always=True):
             observation = " I found an after-repair value estimate in the materials."
         if not observation and latest.get("media_rehab"):
             observation = " I found a repair estimate in the materials."
-        reply = opening + observation + (" Can you confirm which repairs are still needed?" if not known.get("systems_condition") else " Is the seller open to an as-is cash offer?")
+        reply = opening + observation + (" Can you confirm which repairs are still needed?" if not known.get("systems_condition") else "")
     elif verdict.scenario == "OPT_OUT":
         reply = "Thanks for letting me know."
     elif verdict.scenario in ("NO_ASSIGNMENTS", "POF_REQUEST", "TITLE_LIEN"):
         reply = an.compose(verdict.scenario, state=c.state, first=first, street=c.street).split("\n\n", 1)[1]
     elif deal_ledger.CALL.search(c.core):
         reply = "Email works best for me. Could you send the details here so I can review them?"
+    elif number_requested:
+        reply = "Thanks for the note."
     elif not known.get("occupancy") and verdict.scenario == "AUTO_QUAL":
         reply = "Thanks for getting back to me. Is the property vacant or occupied?"
     else:
-        reply = "Thanks for the details. Is the seller open to an as-is cash offer?"
+        reply = "Thanks for the details. I'll run the numbers and follow up here if I can make it work."
+    if number_requested:
+        reply = f"One number you can reach me at is {BUSINESS_PHONE}. " + reply
     body = f"Hi {first},\n\n{reply}"
     if not grounding(body, [c.core, *c.evidence])[0] or not v10_claims(body)[0]:
         body, numbers, action = f"Hi {first},\n\nThanks for getting back to me. Could you share the next step you would prefer?", [], "SEND_PRICE_FREE_REPLY"
-    return _deliver(c, body, body, numbers, action, verdict.scenario, rng, verdict, decision=None, v=None)
+    return _deliver(c, body, body, numbers, action, "SELLER_ACCEPTED" if accepted else verdict.scenario, rng, verdict,
+                    decision=None, v=None, allow_phone=number_requested)
 
 
 def handle(inb: an.Inbound, rec: dict[str, Any], verdict: an.Verdict, *, io: Any, st: dict[str, Any], st_main: dict[str, Any], now: datetime, rng: random.Random,
@@ -1568,7 +1632,26 @@ def handle(inb: an.Inbound, rec: dict[str, Any], verdict: an.Verdict, *, io: Any
                 to_approval(inb, verdict, rec, io=io, now=now, why=detail, st=st)
                 return "ai_queued"
         c.deal = deal_ledger.doc()["deals"].get(deal_ledger.identifier(c.street, c.state), {})
+        c.history = thread_history(io, inb)
+        if c.track == "buyer_partner" and deal_ledger.accepts_terms(core):
+            from engine import anthropic_dispo_brain as brain
+            history = io.thread_messages(inb.mailbox, inb) if hasattr(io, "thread_messages") else ()
+            confirmed = brain.confirm_packet_terms(inb, core, history)
+            if confirmed:
+                states = {deal_ledger.doc()["deals"][key]["state"] for key in confirmed}
+                if len(states) == 1:
+                    c.state = states.pop()
+        c.deal = {**c.deal, "facts": {**(c.deal.get("facts") or {}), **{
+            name: val for row in c.history if row["from"] == "them" for name, val in deal_ledger.facts(row["text"]).items()
+        }, **deal_ledger.facts(core)}}
         c.evidence = [core, str(c.item), *(str(row.get("text") or "") for row in c.deal.get("media", {}).values())]
+        c.evidence.extend(m.get("text", "") for m in c.history)
+        if live and c.track == "seller_agent" and deal_ledger.REFUSES.search(core) and deal_ledger.CALL.search(core):
+            value = c.deal.get("underwriting") or {}
+            fee = _num(value.get("net_spread") or c.deal.get("expected_spread")) or 0
+            if fee >= 10_000 or re.search(r"\b(?:portfolio|multiple properties)\b", core, re.I):
+                alert_operator(io, "[HOT-DEAL-ACTION] Call needed for " + inb.subject,
+                               f"{inb.mailbox} | {inb.sender}\n{core[:500]}")
         if live:
             if outcome := _fallback(c, verdict, rng, always=False):
                 return outcome
@@ -1581,12 +1664,10 @@ def handle(inb: an.Inbound, rec: dict[str, Any], verdict: an.Verdict, *, io: Any
         ok13, _c13, d13 = v13_budget(now)
         if not ok13:
             raise ac.BudgetExceeded(d13, kind="daily_cap")
-        c.history = thread_history(io, inb)
         facts, _lad, _pre = build_deal_facts(c)
         facts["answered_facts"] = c.deal.get("facts", {})
         facts["dual_exit"] = c.deal.get("underwriting", {})
         # Only original text can authorize sensitive words, even when Vision generated a summary.
-        c.evidence.extend(m.get("text", "") for m in c.history)
         decision, res = decide(facts, c.history, inb, core, transport=transport, now=now)
         v = validate(decision, facts, core, c=c)
         entry = {"ts": na.utc_iso(now), "mailbox": inb.mailbox, "state": c.state, "thread": facts["thread_key"], "facts_hash": facts_hash(facts), "decision": decision,
@@ -1629,13 +1710,22 @@ def _deliver(c: Ctx, text: str, raw_body: str, numbers: list[int], action: str, 
         extra = {"action": action, "intent": intent, "mode": c.mode, "gates": ",".join(g["code"] for g in (v.gates if v else [])), "why_not_automatic": why}
         to_approval(c.inb, verdict, c.rec, io=c.io, now=c.now, why=f"AI draft ({action}): {why}", st=c.st, intent=intent, body_core=text, extra=extra)
         return "ai_shadow" if c.mode == "shadow" else "ai_queued"
+    if c.mode in LIVE_MODES and not unlocked:
+        known = c.deal.get("facts") or {}
+        if c.track == "buyer_partner":
+            known = {**known, "buy_box": c.rec.get("market") or c.rec.get("zip") or
+                     any(re.search(r"\b(?:ZIP|buy box|market)\b|\b\d{5}\b", row["text"], re.I)
+                         for row in c.history if row["from"] == "them")}
+        reduced = distinct_questions(text, c.history, known)
+        if reduced != text:
+            if not re.search(r"\n\n\s*[^\s]", reduced):
+                return "ai_courtesy"
+            text = raw_body = reduced
     _schedule(c.st, c.key, c, text, raw_body, numbers, action, intent, rng, allow_phone=allow_phone)
     pending = c.st["ai_pending"][c.key]
-    pending.update(attachments=list(attachments), terms=list(terms), unlocked=list(unlocked),
+    pending.update(attachments=list(attachments), terms=list(terms), unlocked=list(unlocked), state=c.state,
                    property_materials=_has_property_materials(c.inb, c.core),
                    grounding=[term for term in GROUNDING_TERMS if any(_has_term(term, value) for value in c.evidence)])
-    if c.track == "buyer_partner":
-        pending["out_subject"] = "Re: Investment properties"
     if action == "OFFER_BACKUP" or intent == "UNDER_CONTRACT_OR_PENDING":
         _schedule_backup(c.st, c.key, c.inb, c.rec, c.now)
     log_event(c.st, c.now, c.rec, c.inb, intent, "reply_scheduled", numbers=numbers, note=action)
@@ -1760,13 +1850,26 @@ def send_due(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[str, A
             break
         inb = an.inbound_from_approval({**item, "their": item.get("text", "")})
         rec = idx.relate(inb)
+        if rec is None and hasattr(io, "thread_messages"):
+            history = io.thread_messages(inb.mailbox, inb)
+            sent_rows = [(m.date, m.recipients, m.subject, m.message_id) for m in history
+                         if m.own or m.folder == "sent"]
+            an._ingest_external_sent(idx, inb.mailbox, sent_rows, set(io.own_addresses()), [])
+            rec = idx.relate(inb)
+            if rec:
+                an.enrich_manual_record(rec, history, [])
         if rec is None:
             _cancel(item, "the thread no longer matches a record", io=io, now=now, idx=idx, st=st, key=key, out=out)
             continue
         if not na.reply_window_open(now):
             continue                                                   # wait for 8:00 AM (replies go 8 AM-8 PM ET, any day)
         numbers = [int(n) for n in item.get("numbers") or []]
-        state = str(rec.get("state") or "")
+        state = str(rec.get("state") or item.get("state") or "")
+        if item.get("unlocked"):
+            live_deals = deal_ledger.doc()["deals"]
+            states = {live_deals.get(key, {}).get("state") for key in item["unlocked"]}
+            if len(states) == 1 and None not in states:
+                state = states.pop()
         mode = llm_mode()
         ok, why = auto_decision(mode, state, {"attorney_cleared": item.get("cleared"), "track": rec.get("track")}, bool(numbers) or "$" in item["body"])
         if not ok and not (mode in LIVE_MODES and item.get("action") == "CLARIFY_PROPERTY" and not state):
@@ -1775,12 +1878,14 @@ def send_due(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[str, A
         try:
             newer = [m for m in io.fetch(inb.mailbox, "inbox", 2, relevant=lambda i: i["sender"] == inb.sender)
                      if m.human and m.message_id != inb.message_id and m.date > inb.date
-                     and ((matched := idx.relate(m)) is not None and an.thread_key(matched, m) == key)]
+                     and an.same_thread(inb, m)]
             own = set(io.own_addresses())
-            answered = any(m[0] > inb.date and inb.sender in m[1] for m in io.sent_messages(inb.mailbox) if set(m[1]) - own)
+            answered = any(m[0] > inb.date and an.sent_matches(inb, m) for m in io.sent_messages(inb.mailbox) if set(m[1]) - own)
         except (OSError, imaplib.IMAP4.error):
+            item["unreadable_attempts"] = int(item.get("unreadable_attempts") or 0) + 1
             item["send_after"] = na.utc_iso(now + timedelta(minutes=2))
             continue
+        item.pop("unreadable_attempts", None)
         if newer:
             _cancel(item, "a newer message from them arrived before our delayed reply", io=io, now=now, idx=idx, st=st, key=key, out=out)
             continue
@@ -1793,6 +1898,16 @@ def send_due(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[str, A
         track = "buyer_partner" if rec.get("track") == "partner" else "seller_agent"
         # a draft is re-checked at send time exactly as at draft time (a wall added later still applies)
         raw = item.get("raw_body") or item["body"]
+        if not item.get("unlocked") and "?" in item["body"]:
+            convo = thread_history(io, inb)
+            known_deal = deal_ledger.doc()["deals"].get(deal_ledger.identifier(str(rec.get("street") or ""), state), {})
+            reduced = distinct_questions(item["body"], convo, known_deal.get("facts") or {})
+            if reduced != item["body"]:
+                if not re.search(r"\n\n\s*[^\s]", reduced):
+                    _cancel(item, "questions already answered in this thread", io=io, now=now, idx=idx, st=st, key=key, out=out)
+                    continue
+                item["body"] = raw = reduced
+                body = an.with_footer(reduced, state=state, account=acct)
         problems = []
         if an.close_courtesy_thread(inb, inb.text, rec, io, st):
             continue
@@ -1813,7 +1928,9 @@ def send_due(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[str, A
         if "grounding" not in item:
             sources.extend(m.get("text", "") for m in thread_history(io, inb))
         for gate in (grounding(item["body"], sources), v10_claims(raw),
-                     v9_copy(raw, body, track=track, street=str(rec.get("street") or ""))):
+                     v9_copy(raw, body, track=track, street=str(rec.get("street") or ""),
+                             phone_ok=bool(item.get("allow_phone")) and all(m.group(0) == BUSINESS_PHONE for m in an._PHONE.finditer(raw)),
+                             unlocked=bool(item.get("unlocked")))):
             if not gate[0]:
                 problems.append(f"{gate[1]}: {gate[2]}")
         ls = (st.get("ai_ladder") or {}).get(key) or {}
@@ -1833,7 +1950,7 @@ def send_due(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[str, A
             inb.cc = []
         if problems:
             log_event(st, now, rec, inb, str(item.get("intent") or ""), "draft_rejected", note="; ".join(problems)[:240])
-            safe = f"Hi {an.first_name(inb.sender_name)},\n\nThanks for the details. What would be the best next step from your side?"
+            safe = f"Hi {an.first_name(inb.sender_name)},\n\nThanks for the update. I'll follow up here if I have something useful to add."
             item.update(body=safe, raw_body=safe, numbers=[], action="SEND_PRICE_FREE_REPLY", attachments=[], terms=[], unlocked=[])
             item["send_after"] = na.utc_iso(now + timedelta(minutes=2))
             continue
@@ -1843,7 +1960,7 @@ def send_due(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[str, A
         an.save_state(st)
         res = an.send_reply(inb, body, io=io, st=st_main, idx=idx, now=now, auto=True, scenario="AI_" + str(item.get("action") or item.get("intent") or "REPLY"), state=state,
                             price_ok=bool(numbers), phone_ok=bool(item.get("allow_phone")),
-                            attachments=item.get("attachments"), subject=item.get("out_subject") or ("Re: Investment properties" if track == "buyer_partner" else None))
+                            attachments=item.get("attachments"), unlocked=item.get("unlocked", ()))
         if res.ambiguous or res.ok:
             if item.get("terms") and res.message_id:
                 from engine import anthropic_dispo_brain
@@ -1859,6 +1976,13 @@ def send_due(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[str, A
             log_event(st, now, rec, inb, str(item.get("intent") or ""), "sent", numbers=numbers, note=str(item.get("action") or ""))
             out["auto_sent"] = out.get("auto_sent", 0) + 1
             out["ai_sent"] = out.get("ai_sent", 0) + 1
+            if "sweep_sent" in out:
+                out["sweep_sent"].add(inb.message_id)
+            if item.get("unlocked") or item.get("intent") == "SELLER_ACCEPTED":
+                alert_operator(io, "[HOT-DEAL-ACTION] " + inb.subject,
+                               f"{inb.mailbox} | {inb.sender} | {res.message_id}\n"
+                               + ("Buyer confirmed non-circumvention and received access details." if item.get("unlocked")
+                                  else "Seller accepted the cash terms."))
             continue
         st["ai_turns"][key] = max(0, int(st["ai_turns"].get(key) or 1) - 1)
         st.setdefault("ai_ladder", {})[key] = prev
@@ -1937,7 +2061,8 @@ def maybe_digest(now: datetime, *, io: Any, st: dict[str, Any]) -> bool:
         return False
     st["ai_digest_day"] = ac.et_day(now)
     try:
-        io.mail_self(*digest_text(st, now))
+        from engine import desk_alerts
+        desk_alerts.record("AI-DIGEST", ac.et_day(now), now=now)
     except Exception:                                                  # noqa: BLE001 - retried never, claimed already: a digest must not loop
         return False
     return True

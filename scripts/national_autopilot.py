@@ -1199,7 +1199,7 @@ def _save_sent_cache(account_id: str, idx: SentIndex, now: datetime) -> None:
         for entry in idx.messages:
             when = entry[0]
             if when >= cutoff:
-                recent_msgs.append([when.isoformat(), sorted(entry[1]), str(entry[2] or ""), str(entry[3] if len(entry) > 3 else "")])
+                recent_msgs.append([when.isoformat(), sorted(entry[1]), str(entry[2] or ""), str(entry[3] if len(entry) > 3 else ""), list(entry[4]) if len(entry) > 4 else []])
         doc[account_id] = {
             "saved_at": utc_iso(now),
             "to": sorted(idx.to),
@@ -1239,7 +1239,7 @@ def _load_sent_cache(account_id: str, now: datetime, *, st: dict[str, Any] | Non
             when = parse_iso(row[0])
             if when is not None:
                 when_u = when.astimezone(timezone.utc)
-                idx.messages.append((when_u, frozenset(row[1] or ()), str(row[2] or ""), str(row[3] if len(row) > 3 else "")))
+                idx.messages.append((when_u, frozenset(row[1] or ()), str(row[2] or ""), str(row[3] if len(row) > 3 else ""), tuple(row[4]) if len(row) > 4 else ()))
                 if when_u >= day_ago:
                     idx.count_24h_external += 1
         # Merge any local state sends since the cache was saved
@@ -1286,7 +1286,7 @@ def read_sent_index(days: int = 45, now: datetime | None = None, account: Accoun
                 raise OSError("IMAP Sent search failed")
             ids = data[0].split() if data and data[0] else []
             day_ago = now - timedelta(hours=24)
-            for _uid, msg in _fetch_headers(conn, ids, "TO CC BCC SUBJECT DATE MESSAGE-ID", strict=True):
+            for _uid, msg in _fetch_headers(conn, ids, "TO CC BCC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES", strict=True):
                 try:
                     when = email.utils.parsedate_to_datetime(str(msg.get("Date") or ""))
                     when = when if when.tzinfo else when.replace(tzinfo=timezone.utc)
@@ -1298,7 +1298,9 @@ def read_sent_index(days: int = 45, now: datetime | None = None, account: Accoun
                 idx.subjects.append(normalize_street(str(msg.get("Subject") or "")))
                 idx.subject_mids.append((idx.subjects[-1], str(msg.get("Message-ID") or "").strip()))
                 if when is not None:
-                    idx.messages.append((when.astimezone(timezone.utc), frozenset(addrs), str(msg.get("Subject") or ""), str(msg.get("Message-ID") or "").strip()))
+                    lineage = tuple(re.findall(r"<[^>]+>", f"{msg.get('In-Reply-To') or ''} {msg.get('References') or ''}"))
+                    idx.messages.append((when.astimezone(timezone.utc), frozenset(addrs),
+                                         str(msg.get("Subject") or ""), str(msg.get("Message-ID") or "").strip(), lineage))
                 mid = str(msg.get("Message-ID") or "").strip()
                 if mid:
                     idx.ids.add(mid)
@@ -2919,10 +2921,15 @@ def match_inbound(st: dict[str, Any], book: dict[str, dict[str, Any]], sender: s
         if rec is not None:
             who = sender if sender in book else str(rec.get("to") or "").lower()
             return {"who": who, "info": info_of(rec), "candidates": []}
+    from engine.auto_negotiator import subject_key
     mine = [r for r in records if normalize_counterparty(r.get("to")) == sender_norm]
-    if mine:
-        return pick(mine, sender)
-    if sender in book:                                          # known from the operator's log only
+    exact = [r for r in mine if subject_key(r.get("subject")) and subject_key(r.get("subject")) == subject_key(subject)]
+    if exact:
+        return pick(exact, sender)
+    named_mine = [r for r in mine if not is_partner(r) and street_in(subject, normalize_street(r.get("street")))]
+    if named_mine:
+        return pick(named_mine, sender)
+    if sender in book and subject_key(book[sender].get("subject")) == subject_key(subject) and subject_key(subject):
         return {"who": sender, "info": dict(book[sender]), "candidates": []}
     named = [r for r in records if not is_partner(r) and street_in(subject, normalize_street(r.get("street") or street_of_subject(r.get("subject"))))]
     if named:
@@ -3154,10 +3161,8 @@ def operator_alert_email() -> str:
 
 
 def mail_self(subject: str, body: str) -> None:
-    from engine.desk_alerts import legacy
-    legacy(subject, body)
-    upper = str(subject or "").strip().upper()
-    if upper.startswith("[READY-TO-SIGN]") or upper.startswith("[AUTOPILOT-WARN]"):
+    from engine.desk_alerts import route
+    if not route(subject, body):
         return
     to = operator_alert_email()
     if not to or "@" not in to:
@@ -4257,6 +4262,8 @@ def digest_text(n: dict[str, Any], now: datetime) -> tuple[str, str]:
             f"Replies found:      {n['replies']} ({n['partner_replies']} from partners)\n"
             f"Queue remaining:    {n['deal_queue']} deals, {n['partner_queue']} partners\nFree disk:          {n['free_gb']} GB\n"
             f"Status:             {('PAUSED: ' + n['paused']) if n['paused'] else 'running'}\n")
+    if routine := n.get("routine_alerts"):
+        body += "\nRoutine inbox activity: " + ", ".join(f"{kind} {count}" for kind, count in sorted(routine.items())) + "\n"
     if len(n.get("mailboxes") or {}) > 1:
         body += "\nMailboxes (sends today / 24-hour cap):\n" + "".join(
             f"  {str(b.get('display') or label):<44} {b['sends']}/{b['cap']}" + (f"  PAUSED: {b['paused']}" if b["paused"] else "") + "\n"
@@ -4276,7 +4283,9 @@ def digest_due(st: dict[str, Any], now: datetime) -> bool:
 def send_digest(now: datetime, st: dict[str, Any] | None = None, *, send_mail: bool = True) -> dict[str, Any]:
     st = st if st is not None else load_state()
     sent, _sent_err = sent_index_all(now, st=st)
+    from engine.desk_alerts import daily_totals
     numbers = daily_numbers(st, now, sent)
+    numbers["routine_alerts"] = daily_totals(now)
     try:                                                        # the pipeline board is rebuilt with every digest; its top five lines head the e-mail
         numbers["actions"] = crm_actions(export_crm(now))
     except Exception as exc:                                    # noqa: BLE001 - the digest never depends on the board

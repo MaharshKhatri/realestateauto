@@ -223,26 +223,53 @@ SHOW_DEALS = re.compile(r"\b(?:too many questions|just (?:show|send)(?: me| us)?
 ASK_PHOTOS = re.compile(r"\b(?:photos?|pictures?|pics|photo pack|video tour)\b", re.I)
 
 
-def confirm_packet_terms(inb, text):
-    """Apply written assent only to named buyers and terms actually sent in this thread."""
-    if not ledger.accepts_terms(text):
-        return
+def confirm_packet_terms(inb, text, history=()):
+    """Bind assent to a named live deal and actual terms sent to this buyer."""
+    if not ledger.accepts_terms(text) or not ledger.path().exists():
+        return []
+    from engine.auto_negotiator import _na, core_text, same_thread
     refs = {inb.in_reply_to, *inb.references} - {"", None}
-    if not refs or not ledger.path().exists():
-        return
+    terms = [m for m in history if (m.own or m.folder == "sent") and m.date < inb.date
+             and inb.sender in m.recipients and same_thread(inb, m)
+             and re.search(r"\b(?:non[- ]?circumvention|(?:won.t|will not|do not|don.t) (?:go around|contact) "
+                           r"(?:me|us|(?:the )?(?:seller|agent|listing agent))|work (?:with|through) (?:me|us))\b",
+                           core_text(m.text), re.I)]
+    na = _na()
+    confirmed = []
     with desk_state.edit(ledger.path(), {"deals": {}}) as doc:
+        candidates = []
         for deal in doc["deals"].values():
-            buyer = deal.get("buyers", {}).get(inb.sender)
-            if not buyer or buyer.get("withdrawn") or buyer.get("terms_sent_id") not in refs:
+            if deal.get("stage") in ("DEAD", "ASSIGNED_CLOSED"):
                 continue
-            if buyer.get("terms_mailbox") and buyer["terms_mailbox"] != inb.mailbox:
+            buyer = deal.get("buyers", {}).get(inb.sender, {})
+            if buyer.get("withdrawn"):
                 continue
+            if buyer.get("terms_sent_id") in refs and buyer.get("terms_mailbox") in (None, "", inb.mailbox):
+                candidates.append((deal, None))
+                continue
+            street = na.normalize_street(deal.get("street"))
+            if not street:
+                continue
+            # A manual pitch with an exact property and written NC language is sufficient.
+            hit = next((m for m in reversed(terms) if na.street_in(m.subject + "\n" + core_text(m.text), street)), None)
+            if hit:
+                candidates.append((deal, hit))
+        if (registered := [row for row in candidates if row[1] is None]):
+            candidates = registered
+        elif len(candidates) > 1:
+            return []
+        for deal, message in candidates:
+            buyer = deal.setdefault("buyers", {}).setdefault(inb.sender, {"contact": inb.sender})
+            if message:
+                buyer.update(terms_sent_id=message.message_id, terms_mailbox=inb.mailbox)
             buyer.update(anti_circumvention_confirmed=True, confirmation_message_id=inb.message_id)
-            if buyer.get("qualified") and deal.get("stage") in ledger.STAGES[:4]:
+            if deal.get("stage") in ledger.STAGES[:4]:
                 deal["stage"] = "BUYER_MATCHED"
             for action in deal.get("actions", {}).values():
                 if action["to"] == inb.sender and action["kind"] in ("terms", "pitch") and action["status"] == "pending":
                     action["status"] = "superseded"
+            confirmed.append(deal["id"])
+    return confirmed
 
 
 def remember_packet_terms(deals, recipient, mid, mailbox):
@@ -300,9 +327,9 @@ def buyer_packet_reply(inb, rec, item, text, now, first, *, fallback=False):
                 unlocked.append(deal["id"])
             else:
                 terms.append(deal["id"])
-            detail = photo_packer.summary(deal)
+            detail = (deal["street"] + (", " + deal["city"] if deal.get("city") else "")) if released and allowed else photo_packer.summary(deal)
             try:
-                outreach_policy.anti_circumvention_guard(detail, deal, {})
+                outreach_policy.anti_circumvention_guard(detail, deal, deal["buyers"][recipient] if released and allowed else {})
             except ValueError:
                 detail = str(deal.get("state") or "Local market")
             lines.append(detail)
@@ -318,6 +345,8 @@ def buyer_packet_reply(inb, rec, item, text, now, first, *, fallback=False):
         body += opts.rstrip(".") + "."
         if attachments:
             body += " I've attached the available " + ("deal sheets and photo packs." if has_photos else "deal sheets.")
+        if released:
+            body += " What day and time work for a walkthrough?"
         if terms:
             body += " Reply to confirm you won't contact the seller or listing agent directly and will work through me for these properties."
     elif show or photos:
@@ -325,7 +354,11 @@ def buyer_packet_reply(inb, rec, item, text, now, first, *, fallback=False):
         if not named and not zips:
             body += " Which city should I check?"
     else:
-        body = "Thanks for getting back to me. Which market should I look in for you?"
+        body = "Thanks for the note."
+        if re.search(r"\b(?:duplex|multifamily|rental|buying|looking for)\b", text, re.I) and not re.search(r"\$\s*\d", text):
+            body += " What price range works for you?"
+        else:
+            body += " I'll follow up here when I have a property that fits."
     return f"Hi {first},\n\n{body}", attachments, terms, unlocked
 
 

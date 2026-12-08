@@ -131,18 +131,18 @@ def test_buyer_requests_deals_and_unlocks_only_their_nc_packet(ai):
     assert run(ai, io).get("ai_scheduled") == 1
     item = next(iter(pending(ai).values()))
     assert "Columbus" in item["body"] and "buy box" not in item["body"]
-    assert item["out_subject"] == "Re: Investment properties"
+    assert item["subject"] == f"Re: {street}"
     [sheet] = item["attachments"]
     text = PdfReader(sheet).pages[0].extract_text()
     assert "Columbus" in text and street not in text and "Do Not Share" not in text and "830071" not in text
     assert run(ai, io, now=MON_10 + timedelta(minutes=2)).get("ai_sent") == 1
     box, message = io.sent[0]
-    assert box == "pool3" and message["Subject"] == "Re: Investment properties" and message.is_multipart()
+    assert box == "pool3" and message["Subject"] == f"Re: {street}" and message.is_multipart()
     buyer = "agent@brokerage.example.com"
     assert not photo_packer.confirmed(deal_ledger.doc()["deals"][key], buyer)
     terms = message["Message-ID"]
     ack = inb(ai.hub, "Confirmed. We won't contact the seller or listing agent.", uid=2,
-              in_reply_to=terms, when=MON_10 + timedelta(minutes=3))
+              in_reply_to=terms, subject=f"Re: {street}", when=MON_10 + timedelta(minutes=3))
     io.mail[("pool3", "inbox")].append(ack)
     assert run(ai, io, now=MON_10 + timedelta(minutes=4)).get("ai_scheduled") == 1
     [full] = next(iter(pending(ai).values()))["attachments"]
@@ -268,5 +268,6 @@ def test_buyer_photo_request_attaches_only_the_screened_photo_pack(ai, monkeypat
     assert run(ai, io, now=MON_10 + timedelta(minutes=2)).get("ai_sent") == 1
     box, msg = io.sent[0]
     decoded = BytesParser(policy=policy.default).parsebytes(msg.as_bytes())
-    assert box == "pool3" and "975" not in decoded["Subject"]
+    assert box == "pool3" and decoded["Subject"] == f"Re: {street}"
+    assert street not in decoded.get_body().get_content()
     assert {p.get_filename() for p in decoded.iter_attachments()} == {"redacted-deal-sheet.pdf", "redacted-photo-pack.pdf"}

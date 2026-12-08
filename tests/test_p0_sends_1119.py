@@ -62,9 +62,9 @@ def test_send_custom_reply_keeps_the_message_id_when_its_own_record_raises(live,
 def test_approve_closes_the_reply_and_keeps_the_message_id_when_the_record_raises(live, monkeypatch):
     db = live
     lead = listed(db)
-    opener(db, lead)
+    original = opener(db, lead)
     gm.set_imap_factory(lambda: FakeIMAP({8: mail(8, "Seller would take $285,000 if you can close fast.",
-                                                  subject="1 Test St")}))
+                                                  subject=lead.property.street_address, in_reply_to=original["Message-ID"])}))
     gm.poll_gmail_replies(now=T0 + timedelta(minutes=45), smtp_factory=FakeSMTP)
     db.expire_all()
     row = db.query(InboundReply).one()

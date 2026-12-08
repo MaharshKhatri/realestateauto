@@ -239,12 +239,12 @@ def test_counter_lands_in_action_needed_and_one_click_sends_reply_and_loi(live):
     opener(db, lead)
     # The agent writes a fresh e-mail (no thread headers) from the address on the listing.
     gm.set_imap_factory(lambda: FakeIMAP({8: mail(8, "Seller would take $285,000 if you can close fast.",
-                                                  subject="1 Test St")}))
+                                                  subject=lead.property.street_address)}))
     r = gm.poll_gmail_replies(now=T0 + timedelta(minutes=45), smtp_factory=FakeSMTP)
     assert r["needs_approval"] == 1
     db.expire_all()
     row = db.query(InboundReply).one()
-    assert row.match_method == "agent_email" and row.verdict == "GREEN" and row.counter_amount == 285000
+    assert row.match_method in ("agent_email", "thread") and row.verdict == "GREEN" and row.counter_amount == 285000
     st = gm.status(db, now=T0 + timedelta(minutes=46))
     card = st["action_needed"][0]
     assert card["light"]["text"].startswith("🟢 DEAL WORKS AT $285K") and "$17,000" in card["light"]["text"]
@@ -254,7 +254,7 @@ def test_counter_lands_in_action_needed_and_one_click_sends_reply_and_loi(live):
     db.commit()
     sent = FakeSMTP.sent[-1]
     assert out["sent"] and out["price"] == 285000 and out["loi_attached"]
-    assert sent["In-Reply-To"] == "<agent-8@broker.test>" and sent["Subject"] == "Re: 1 Test St"
+    assert sent["In-Reply-To"] == "<agent-8@broker.test>" and sent["Subject"] == f"Re: {lead.property.street_address}"
     assert any(p.get_filename().endswith(".pdf") for p in sent.iter_attachments())
     db.expire_all()
     assert db.get(InboundReply, row.id).status == "approved" and db.get(Lead, lead.id).offer_amount == 285000
@@ -618,7 +618,7 @@ def test_lead_page_points_a_counter_to_action_needed(live):
     db = live
     lead = listed(db)
     opener(db, lead)
-    gm.set_imap_factory(lambda: FakeIMAP({31: mail(31, "Seller would take $285,000.", subject="1 Test St")}))
+    gm.set_imap_factory(lambda: FakeIMAP({31: mail(31, "Seller would take $285,000.", subject=lead.property.street_address)}))
     gm.poll_gmail_replies(now=T0 + timedelta(minutes=45), smtp_factory=FakeSMTP)
     card = TestClient(webapp.app).get(f"/api/autopilot/{lead.id}/card").json()
     assert card["waiting"]["numbers"]["counter"] == 285000 and card["waiting"]["status"] == "needs_approval"

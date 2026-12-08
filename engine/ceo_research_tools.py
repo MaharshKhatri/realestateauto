@@ -112,6 +112,9 @@ def _request(provider: str, cache_key: str, method: str, url: str, now: datetime
     try:
         resp = requests.request(method, url, headers=headers, timeout=TIMEOUT, **kw)
         if resp.status_code != 200:
+            if provider == "firecrawl":
+                from engine.desk_alerts import provider_failure
+                provider_failure("Firecrawl", resp.status_code)
             return None
         value = resp.text[:MAX_CHARS] if provider == "jina" else resp.json()
     except (requests.RequestException, ValueError):

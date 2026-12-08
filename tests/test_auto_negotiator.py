@@ -484,23 +484,22 @@ def engine(hub, io, now=MON_10, st=None, rng=None):
     return hub.an.run_once(now, io=io, st_main=st or na.load_state(), queue=[], partners=[], rng=rng or random.Random(7))
 
 
-def test_default_mode_is_shadow_and_a_clean_reply_is_queued_with_a_draft_and_one_alert_but_not_sent(hub):
+def test_default_shadow_mode_keeps_the_suggested_reply_local(hub):
     assert hub.an.control() == {"enabled": True, "mode": "shadow_approval", "set": None, "llm_mode": "shadow", "llm_mode_set": False}
     seed(hub)
     io = FakeIO(hub, {("pool3", "inbox"): [inb(hub, "Yes, still available.")]})
     out = engine(hub, io)
     assert out["queued_shadow"] == 1 and out["auto_scheduled"] == 0 and out["auto_sent"] == 0 and io.sent == []
     item, = hub.an.load_approvals()["items"]
-    assert item["scenario"] == "AUTO_QUAL" and item["mode"] == "shadow" and item["status"] == "pending" and item["mailbox"] == "pool3" and item["draft"] is True
+    assert item["scenario"] == "AUTO_QUAL" and item["mode"] == "shadow" and item["status"] == "pending" and item["mailbox"] == "pool3" and item["draft"] is False
     assert item["expires"] and "vacant or occupied" in item["body"] and "$" not in item["body"]
-    assert len(io.drafts) == 1 and io.drafts[0][0] == "pool3" and io.drafts[0][1]["In-Reply-To"] == "<m1@brokerage.example.com>"
-    (subject, body), = io.selfmail
-    assert subject.startswith("[APPROVE-REPLY #1]") and "AUTO_QUAL" in subject and "--approvals send 1" in body and "SHADOW" in body
-    out2 = engine(hub, io)                                          # the same message again: nothing new, no second alert
-    assert out2["queued_shadow"] == 0 and len(hub.an.load_approvals()["items"]) == 1 and len(io.selfmail) == 1 and len(io.drafts) == 1
+    assert not io.drafts and not io.selfmail
+    out2 = engine(hub, io)
+    assert out2["queued_shadow"] == 0 and len(hub.an.load_approvals()["items"]) == 1
+    assert not io.selfmail and not io.drafts
 
 
-def test_iron_gate_replies_get_a_scenario_template_an_entry_a_draft_and_one_alert(hub):
+def test_iron_gate_keeps_scenario_templates_local(hub):
     seed(hub)
     cases = {"PRICE_FLOOR": "Available, seller wants $120,000.", "NO_ASSIGNMENTS": "Yes but no assignments.", "POF_REQUEST": "Available. Proof of funds first.",
              "UNDER_CONTRACT": "It's under contract.", "OPT_OUT": "Stop emailing me.", "TITLE_LIEN": "Available, there's a lien."}
@@ -521,8 +520,8 @@ def test_iron_gate_replies_get_a_scenario_template_an_entry_a_draft_and_one_aler
     for scenario, item in items.items():
         assert item["mode"] == "iron" and item["expires"] is None and item["status"] == "pending"
         assert not hub.an._MONEY.search(hub.an.scrub(item["body"].split("Thanks,\nMaharsh")[0])), scenario
-    assert items["OPT_OUT"]["body"] == "" and "No reply is drafted" in [b for s, b in io.selfmail if "OPT_OUT" in s][0]
-    assert len(io.selfmail) == 7 and len(io.drafts) == 6                       # an opt-out has no draft
+    assert items["OPT_OUT"]["body"] == ""
+    assert not io.selfmail and not io.drafts
 
 
 def test_buyer_replies_and_spam_folder_replies_are_queued_never_sent_even_in_live_mode(hub):
@@ -635,7 +634,7 @@ def test_the_first_pass_starts_12_hours_back_and_never_floods_the_operator_with_
     fresh = inb(hub, "Available at $95,000.", uid=2, when=MON_10.astimezone(timezone.utc) - timedelta(hours=11))
     io = FakeIO(hub, {("pool3", "inbox"): [old, fresh]})
     out = engine(hub, io)
-    assert out["old"] == 1 and out["queued_iron"] == 1 and len(io.selfmail) == 1
+    assert out["old"] == 1 and out["queued_iron"] == 1 and not io.selfmail
     assert hub.an.load_state()["baseline"].startswith("2026-11-16T15:00")
 
 
@@ -815,7 +814,7 @@ def test_cli_auto_qual_toggle(hub, monkeypatch, capsys):
     assert cli(hub, monkeypatch, io, "--auto-qual", "off") == 0 and hub.an.control()["mode"] == "shadow_approval"
 
 
-def test_cli_reply_and_draft_use_the_owning_mailbox_and_finalize_the_body(hub, monkeypatch, capsys):
+def test_cli_reply_uses_owning_mailbox_and_rejects_draft_creation(hub, monkeypatch, capsys):
     seed(hub, state="IN", account="pool2")
     m = inb(hub, "Yes available.", mailbox="pool2", uid=5)
     io = FakeIO(hub, {("pool2", "inbox"): [m]})
@@ -834,8 +833,9 @@ def test_cli_reply_and_draft_use_the_owning_mailbox_and_finalize_the_body(hub, m
     assert cli(hub, monkeypatch, io, "--reply", "--mailbox", "pool2", "--uid", "5", "--body-file", str(body)) == 0
     (box, msg), = io.sent
     assert box == "pool2" and "This solicitation is not from a licensed real estate professional." in msg.get_content()
-    assert cli(hub, monkeypatch, io, "--draft", "--mailbox", "pool2", "--uid", "5", "--body-file", str(body)) == 0 and len(io.drafts) == 1 and io.drafts[0][0] == "pool2"
-    assert len(io.sent) == 1                                          # a draft sends nothing
+    with pytest.raises(SystemExit):
+        cli(hub, monkeypatch, io, "--draft", "--mailbox", "pool2", "--uid", "5", "--body-file", str(body))
+    assert len(io.sent) == 1 and not io.drafts
     with pytest.raises(SystemExit):
         cli(hub, monkeypatch, io, "--reply", "--mailbox", "pool2", "--uid", "999", "--body-file", str(body))
 

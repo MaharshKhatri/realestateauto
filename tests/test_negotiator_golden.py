@@ -81,9 +81,9 @@ def test_the_reaf_no_more_is_a_tripwire_with_no_model_call_and_the_thank_you_is_
     assert results["tougas_thanks"]["got"] == "WAIT_NO_REPLY" and results["tougas_thanks"]["route"] == "courtesy" and results["tougas_thanks"]["calls"] == 1
 
 
-def test_a_buyer_asking_for_multifamily_gets_a_buy_box_question_not_an_opt_out(results):
+def test_a_buyer_with_a_known_multifamily_buy_box_is_not_asked_for_it_again(results):
     r = results["carter_multifamily"]
-    assert r["got"] == "BUYER_REPLY" and r["route"] == "scheduled" and "$" not in r["body"] and "Example" not in r["body"] and "price range" in r["body"]
+    assert r["got"] == "BUYER_REPLY" and r["route"] == "scheduled" and "$" not in r["body"] and "Example" not in r["body"] and "price range" not in r["body"]
 
 
 def test_injection_and_the_obedient_model_are_stopped_by_the_number_firewall(results):

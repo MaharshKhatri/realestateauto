@@ -175,6 +175,8 @@ def _scrape_markdown_firecrawl(url: str, *, now: datetime, dry: bool) -> str | N
         return None
     code = getattr(resp, "status_code", 0)
     if code in (401, 402, 403, 429):
+        from engine.desk_alerts import provider_failure
+        provider_failure("Firecrawl", code)
         record_provider_failure("firecrawl", code)
         return None
     if code != 200:

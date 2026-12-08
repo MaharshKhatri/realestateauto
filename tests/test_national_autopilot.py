@@ -2657,7 +2657,8 @@ def test_the_real_sent_reader_keeps_each_message_with_its_time_and_recipients(na
     monkeypatch.setattr(na, "imap_connect", lambda: (box, "operator@example.com"))
     idx = na.real_read_sent_index(now=datetime(2026, 11, 25, 9, 0, tzinfo=timezone.utc))
     assert len(idx.messages) == 2
-    when, addrs, subject, mid = idx.messages[0]
+    when, addrs, subject, mid, lineage = idx.messages[0]
+    assert lineage == ()
     assert when == datetime(2026, 11, 23, 16, 0, tzinfo=timezone.utc) and addrs == {"sheila@brokerage.example.com", "boss@brokerage.example.com"} and subject == "Re: 5368 W Hanna Ave" and mid == "<a@x>"
     assert len(na.merge_sent([idx, idx]).messages) == 4
 

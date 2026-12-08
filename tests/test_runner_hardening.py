@@ -219,7 +219,7 @@ def test_replies_from_one_agent_route_by_thread_headers_then_subject_and_never_g
     hit = na.match_inbound(st, book, "test.agent@gmail.com", "", "About 456 Elm Street")
     assert hit["info"]["street"] == "456 Elm St"
     hit = na.match_inbound(st, book, "test.agent@gmail.com", "", "quick question", "which one did you mean?")
-    assert hit["candidates"] == ["123 Oak St", "456 Elm St"] and hit["info"]["street"] == "" and "canonical_property_id" not in hit["info"]
+    assert hit is None
     from engine import auto_negotiator as an
     idx = an.build_index(st, [], [])
     base = dict(mailbox="primary", folder="inbox", uid=1, message_id="<r@x>", sender="test.agent@gmail.com", sender_name="Test Agent",
@@ -227,7 +227,7 @@ def test_replies_from_one_agent_route_by_thread_headers_then_subject_and_never_g
     assert idx.relate(an.Inbound(subject="Re: x", in_reply_to="<oak@x>", references=["<oak@x>"], **base))["street"] == "123 Oak St"
     assert idx.relate(an.Inbound(subject="Re: x", in_reply_to="<elm@x>", references=["<oak@x>", "<elm@x>"], **base))["street"] == "456 Elm St"
     unclear = idx.relate(an.Inbound(subject="Re: x", **base))
-    assert unclear["ambiguous"] and unclear["street"] == "" and unclear["state"] == "OH"
+    assert unclear is None
 
 
 def test_a_follow_up_message_id_belongs_to_its_own_house_not_the_latest_one(na):

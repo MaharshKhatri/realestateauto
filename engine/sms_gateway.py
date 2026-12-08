@@ -1825,8 +1825,13 @@ def create_app(
                 start = asyncio.get_running_loop().time()
                 try:
                     await work()
-                except Exception:
+                except Exception as exc:
                     LOGGER.exception("SMS worker failed")
+                    from engine.desk_alerts import emit
+                    from contextlib import suppress
+                    with suppress(Exception):
+                        await asyncio.to_thread(emit, "SYSTEM-CRITICAL", f"SMS worker {work.__name__}",
+                                                f"Worker cycle failed ({type(exc).__name__}). It will retry.")
                 await asyncio.sleep(max(1, interval - (asyncio.get_running_loop().time() - start)))
 
         async def cold():
