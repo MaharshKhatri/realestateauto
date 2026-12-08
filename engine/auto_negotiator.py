@@ -998,7 +998,7 @@ class GmailIO:
                     found: set[bytes] = set()
                     for needle in id_queries:
                         for hdr in ("Message-ID", "References", "In-Reply-To"):
-                            typ, data = conn.uid("search", None, "HEADER", hdr, needle)
+                            typ, data = conn.uid("search", None, "SINCE", since_str, "HEADER", hdr, needle)
                             if typ == "OK" and data and data[0]:
                                 found.update(data[0].split())
                     # A wholly non-ASCII subject can still be found by the counterparty header.
