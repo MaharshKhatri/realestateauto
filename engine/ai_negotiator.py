@@ -83,9 +83,17 @@ STATE_PACKET = {
 }
 HOLDING_REPLY = "Thank you. I'm putting the written agreement together now and will send it shortly for the seller's review."
 # The operator's funded Dec 2026 earnest-money policy, the same terms scripts/contract_packet_builder.py (earnest_money, EARNEST_DUE) writes into the PSA draft.
-TERMS_TO_WRITE = ("as-is; close 21-30 days after the inspection period or on the seller's date; $500 refundable EMD under $150,000 or $1,000 at "
+TERMS_TO_WRITE = ("Buyer: Maharsh Khatri and/or assigns; as-is; close 21-30 days after the inspection period or on the seller's date; $500 refundable EMD under $150,000 or $1,000 at "
                   "$150,000+, wired to the named title company within 3 business days of the Effective Date, 100% refundable during a "
-                  "10-business-day inspection contingency")
+                  "10-business-day inspection contingency (full refund if Buyer cancels within it)")
+
+
+def _terms_to_write(emd: dict[str, Any] | None) -> str:
+    """v5.8: over the EMD cap the deposit moves to the end of the inspection period (or the assignee pays it)."""
+    if emd and emd.get("deferred"):
+        return TERMS_TO_WRITE.replace("wired to the named title company within 3 business days of the Effective Date",
+                                      "due at the end of the 10-business-day inspection period or paid by the assignee (EMD cap)")
+    return TERMS_TO_WRITE
 
 
 def _na() -> Any:
@@ -1158,13 +1166,17 @@ def _contract_packet_lines(c: Ctx, price: int | None, derived: Derived, facts: d
 def packet_ready_to_sign(c: Ctx, decision: dict[str, Any], derived: Derived, facts: dict[str, Any]) -> tuple[str, str]:
     item, lad = c.item, derived.ladder
     price = derived.their_price
+    from engine import money_safety                                    # v5.8: the EMD cap and the no-assignment flag
+    emd = money_safety.record_acceptance(hashlib.sha1(c.key.encode()).hexdigest()[:20], price, c.now,
+                                         label=f"{c.street} {c.state}".strip(), state=c.state) if price else None
+    no_assign = money_safety.forbids_assignment(c.core)
     subject = f"[READY-TO-SIGN] {c.street}, {item.get('city') or c.rec.get('city') or ''} {c.state}: {money(price) if price else '?'} ({c.inb.mailbox})"[:170]
     fee = money(lad.buyer_max - price) if (price and lad.numbers_allowed) else "unknown (no verified ARV / rehab)"
     comps = "; ".join(f"{x['street'] or 'comp'} {money(x['price'])} ({x['sold']}, {x.get('distance_mi')} mi)" for x in facts.get("comps") or []) or "none on file"
     lines = [f"THEIR EXACT WORDS ({c.inb.sender_name or c.inb.sender}):", c.core[:900], "",
              f"PRICE: {money(price) if price else 'not stated'}" + (f" (a net of {money(derived.their_number)} grossed up for {c.state} seller costs)" if derived.their_kind == "seller_net" and derived.their_number else ""),
              f"ASK: {money(lad.ask) if lad.ask else item.get('ask') or '?'}   ARV: {money(lad.arv) if lad.arv else 'unverified'}   REHAB: {money(lad.rehab) if lad.numbers_allowed else 'unknown'}   BUYER MAX: {money(lad.buyer_max) if lad.numbers_allowed else 'unknown'}",
-             f"COMPS USED: {comps}", f"FEE IF ASSIGNED AT BUYER MAX: {fee}", f"TERMS TO WRITE: {TERMS_TO_WRITE}", "", "STATE PACKET:"]
+             f"COMPS USED: {comps}", f"FEE IF ASSIGNED AT BUYER MAX: {fee}", f"TERMS TO WRITE: {_terms_to_write(emd)}", "", "STATE PACKET:"]
     if c.state in STATE_PACKET:
         lines.append(STATE_PACKET[c.state])
     mi = mi_status_line(c.state)
@@ -1176,7 +1188,9 @@ def packet_ready_to_sign(c: Ctx, decision: dict[str, Any], derived: Derived, fac
     lines += ["", *_contract_packet_lines(c, price, derived, facts)]
     lines += ["", "TOP BUYERS ON FILE: " + ("; ".join(buyers) if buyers else "none on file for this ZIP"), "",
               "[APPROVE-CONTRACT] Final human approval required ONLY before binding PSA execution or EMD wire.",
-              "ONE-TAP HOLDING REPLY (optional, non-binding; nothing was sent):", HOLDING_REPLY, "",
+              *(["DOUBLE CLOSE ONLY: their words forbid assignment. Do not assign this contract; nothing will be auto-sent.", ""] if no_assign else []),
+              "ONE-TAP HOLDING REPLY (optional, non-binding; nothing was sent):",
+              HOLDING_REPLY + (" " + money_safety.EMD_DEFERRED if emd and emd.get("deferred") else ""), "",
               f"Reasoning (AI): {decision['decision']['reasoning_short']}", "The AI has stopped on this thread: it is yours now. Nothing binding was sent."]
     body = "\n".join(lines)
     ok, _c, detail = v8_packet(c.state, body)

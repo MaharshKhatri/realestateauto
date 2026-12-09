@@ -34,6 +34,9 @@ def eligible(deal, text, price=None):
 def ineligible_reason(deal, text, price=None):
     if not WRITTEN.search(str(text or "")):
         return "not_asked_in_writing"
+    from engine import money_safety
+    if deal.get("no_assignment") or money_safety.forbids_assignment(text):    # v5.8: double close only, by hand
+        return "assignment_forbidden_double_close_only"
     price = int(deal_ledger._amount(price))
     if not price:
         return "no_price"
@@ -51,6 +54,8 @@ def ineligible_reason(deal, text, price=None):
 def generate(deal, price, now):
     from reportlab.lib.utils import simpleSplit
     from reportlab.pdfgen.canvas import Canvas
+
+    from engine import money_safety
 
     if not re.fullmatch(r"[\w-]{1,64}", deal["id"], re.ASCII) or not isinstance(price, int) or not 5_000 <= price <= 20_000_000:
         raise ValueError("invalid offer identity or price")
@@ -81,6 +86,8 @@ def generate(deal, price, now):
     write("Target closing: 10-14 days after execution, subject to clear title and coordination through a licensed local title company.")
     write("Earnest money: to be agreed and deposited only upon execution of a formal purchase agreement.")
     write("Maharsh Khatri is the direct, unrepresented principal buyer. No buyer-agent commission is required.")
+    write(money_safety.ASSIGNS_LINE)                                 # v5.8: every priced offer
+    write(money_safety.INSPECTION_LINE)
     write("This letter is an indication of interest only. It creates no obligation to buy, sell, fund or execute any agreement.")
     for disclosure in dict.fromkeys(filter(None, (DISCLOSURES.get(deal.get("state")),
                       outreach_policy.matrix().get("written_disclosures", {}).get(deal.get("state"))))):
@@ -89,6 +96,12 @@ def generate(deal, price, now):
     pdf.save()
     desk_state.atomic(path, buf.getvalue())
     return path
+
+
+def offer_terms_text(deal):
+    """The protective terms every written offer carries (also printed on the letter)."""
+    from engine import money_safety
+    return money_safety.ASSIGNS_LINE + "\n" + money_safety.INSPECTION_LINE
 
 
 def enqueue(key, recipient, price, now, *, thread=None, via_reply=False):
@@ -178,6 +191,11 @@ def dispatch(key, ident, now):
                 "I'm buying directly, so there's no buyer-agent commission required.\n"
                 "Would you present the attached letter to the seller?\n\nMaharsh Khatri")
         body = outreach_policy.seller_copy(body, deal["state"])
+        from engine import money_safety
+        if deal.get("no_assignment"):                                # v5.8: a seller form forbids assignment: never auto-sent
+            return "held"
+        if money_safety.terms_problem(offer_terms_text(deal)):        # v5.8: the letter must carry both protections
+            return "held"
         msg, mid = na.build_message(row["recipient"], subject, body, cold=False, account=account,
                                     in_reply_to=thread.get("message_id") if same_thread else None, attachments=[path])
         _update(key, ident, status="reserved", message_id=mid, mailbox=account.id)

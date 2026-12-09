@@ -325,6 +325,14 @@ def apply_message(deal, *, who, role, text, message_id, now, thread=None, author
         deal["last_seller_at"] = now.isoformat()
         deal["last_said"] = re.sub(r"\s+", " ", text).strip()[:160]          # v5.6: for the money call sheet
         f.update(facts(text))
+        from engine import money_safety                                   # v5.8: assignment refusals and acceptances
+        if money_safety.forbids_assignment(text):
+            deal.update(no_assignment=True, no_assignment_words=text[:300])
+        if (not deal.get("accepted_at") and money_safety.accepts(text) and (made := offers_made(deal))
+                and not HOSTILE.search(text) and not DEAD.search(text)):
+            price = int(_amount(deal.get("last_cash_offer")) or max(made))
+            deal.update(accepted_at=now.isoformat(), accepted_price=price)
+            f.setdefault("price_floor", price)
         prior = deal.get("stage", "INQUIRY")
         if HOSTILE.search(text) or DEAD.search(text):
             deal.update(stage="DEAD", priority=9)

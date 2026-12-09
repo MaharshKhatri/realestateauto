@@ -295,7 +295,7 @@ def psa_draft(inp: PacketInputs) -> str:
 **{BANNER} Have your attorney or the title company review it.**
 
 **Seller (record owner, confirm on the county record):** {inp.seller_name or '____________________________'}
-**Buyer:** {buyer}, a private investor acting as a principal, or a purchasing entity or assignee the Buyer names in writing before closing.
+**Buyer:** {buyer} and/or assigns, a private investor acting as a principal, or a purchasing entity or assignee the Buyer names in writing before closing.
 **Property:** {addr}   Parcel / tax ID: ______________
 **Title Company (holds the earnest money and closes):** {inp.title_company or '____________________________'}
 **Effective Date:** the date the last of the Seller and the Buyer signs this agreement.

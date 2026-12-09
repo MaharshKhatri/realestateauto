@@ -73,7 +73,8 @@ def _save(data: dict[str, Any]) -> None:
     os.chmod(ledger_path(), 0o600)
 
 
-def open_escrow(deal_id: str, amount: float, effective: str, *, title: str = "") -> dict[str, Any]:
+def open_escrow(deal_id: str, amount: float, effective: str, *, title: str = "", agent_email: str = "", title_email: str = "",
+                street: str = "") -> dict[str, Any]:
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,24}", deal_id):
         raise ValueError("deal id: letters, digits, - and _ only (never an address)")
     date.fromisoformat(effective)
@@ -83,7 +84,8 @@ def open_escrow(deal_id: str, amount: float, effective: str, *, title: str = "")
             raise ValueError(f"{deal_id} already has an open escrow")
         if amount <= 0 or amount > available(data):
             raise ValueError(f"deposit ${amount:,.0f} exceeds the ${available(data):,.0f} available")
-        escrow = {"id": deal_id, "amount": amount, "effective_date": effective, "title_company": title, **{f: False for f in FLAGS}}
+        escrow = {"id": deal_id, "amount": amount, "effective_date": effective, "title_company": title, "agent_email": agent_email,
+                  "title_email": title_email, "street": street, **{f: False for f in FLAGS}}
         data["active_escrows"].append(escrow)
         _save(data)
         return escrow
@@ -169,7 +171,44 @@ def check(now: datetime) -> list[tuple[str, int]]:
             path.chmod(0o600)
         push_notify.emd_kill_switch(escrow["id"], day)
         fired.append((escrow["id"], day))
+        if day == 8 and not escrow.get("cancellation_sent_at"):
+            auto_cancel(escrow, now)
     return fired
+
+
+def auto_cancel(escrow: dict[str, Any], now: datetime) -> str:
+    """v5.8 item 1c: Business Day 8 with no buyer commitment + non-refundable deposit: the written cancellation and refund request goes to the
+    listing agent and the title company, [CANCEL-SENT] is pushed, and the deal is marked DEAD. Not sent = the operator is told to send it by hand."""
+    from engine import desk_alerts, money_safety
+    status = money_safety.send_cancellation(escrow, now)
+    if status == "sent":
+        with _locked():
+            data = load()
+            for e in data["active_escrows"]:
+                if e["id"] == escrow["id"]:
+                    e["cancellation_sent_at"] = now.isoformat()
+            _save(data)
+        push_notify.send_push("CANCEL-SENT", f"Deal {push_notify.scrub(escrow['id'], 24)}: the written cancellation and refund request went out.",
+                              priority="high", dedup_key=f"cancel:{escrow['id']}", tags=["warning"], category="ready_to_sign")
+        _mark_dead(escrow, now)
+        money_safety.close(escrow.get("deal") or escrow["id"], "cancelled")
+    subject, body = money_safety.cancellation_text(escrow)
+    try:
+        desk_alerts.emit("CANCEL-SENT" if status == "sent" else "APPROVE-CONTRACT", f"{escrow['id']}: cancellation " + status,
+                         (f"Sent to the agent and the title company ({status}):" if status == "sent" else
+                          f"NOT SENT ({status}): send this cancellation by hand TODAY, before the inspection period ends.") +
+                         f"\n\nSubject: {subject}\n\n{body}")
+    except Exception:                                                # noqa: BLE001 - an alert never stops the check
+        pass
+    return status
+
+
+def _mark_dead(escrow: dict[str, Any], now: datetime) -> None:
+    from engine import deal_ledger, desk_state
+    key = escrow.get("deal") or escrow["id"]
+    with desk_state.edit(deal_ledger.path(), {"deals": {}}) as data:
+        if deal := data["deals"].get(key):
+            deal.update(stage="DEAD", priority=9, dead_reason="inspection cancellation sent", cancelled_at=now.isoformat())
 
 
 def open_slots(amount: int = 500) -> int:
@@ -187,12 +226,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--amount", type=float, default=500)
     ap.add_argument("--effective")
     ap.add_argument("--title", default="")
+    ap.add_argument("--agent-email", default="")
+    ap.add_argument("--title-email", default="")
+    ap.add_argument("--street", default="")
     ap.add_argument("--confirm", nargs=2, metavar=("ID", "FLAG"))
     ap.add_argument("--close", metavar="ID")
     ap.add_argument("--outcome")
     a = ap.parse_args(argv)
     if a.open:
-        open_escrow(a.open, a.amount, a.effective or "", title=a.title)
+        open_escrow(a.open, a.amount, a.effective or "", title=a.title, agent_email=a.agent_email, title_email=a.title_email,
+                    street=a.street)
     if a.confirm:
         confirm(*a.confirm)
     if a.close:
