@@ -1,0 +1,116 @@
+"""v5.7 item 1: walkthrough rescue. Real phrasing from the 2026-12-09 SMS history (streets and names invented)."""
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import UTC, datetime, timedelta
+
+from engine import deal_ledger as dl, walkthroughs as wt
+from test_v52_autonomous_sms import SELLER, live, seller_deal  # noqa: F401 - fixture
+
+WED = datetime(2026, 12, 9, 15, 0, tzinfo=UTC)            # Wednesday 10 AM ET
+THU_2PM = datetime(2026, 12, 10, 19, 0, tzinfo=UTC)       # Thursday 2 PM ET (Detroit)
+
+
+def _our_text(live, body, at):
+    con = sqlite3.connect(live.path / "sms_compliance.db")
+    con.execute("INSERT INTO sms_history VALUES (?,?,?,?,?)", (f"out-{at.timestamp()}", SELLER, "+15135550100", body, at.isoformat()))
+    con.commit()
+    con.close()
+
+
+def _confirmed(live):
+    key = seller_deal()
+    live.now[0] = WED
+    _our_text(live, "Yes, I'm a principal buyer interested in it. Could we walk it Thursday at 2 PM to firm up an as-is cash number?", WED)
+    live.inbound("Yes all set for a walk through at 2pm Thursday")
+    assert wt.backfill(live.now[0])["confirmed"] == 1
+    return key
+
+
+def test_backfill_reads_our_offer_and_their_yes(live):
+    key = _confirmed(live)
+    row = wt.get(key)
+    assert row["status"] == "confirmed" and datetime.fromisoformat(row["slot"]) == THU_2PM
+    assert dl.doc()["deals"][key]["sms_walkthrough_slot"] == row["slot"]         # the buyer flow books against it
+    assert wt.backfill(live.now[0]) == {"proposed": 0, "confirmed": 1, "skipped": 0}   # idempotent: one row per deal
+    assert len(wt.rows()) == 1
+
+
+def test_an_offer_with_no_answer_is_proposed_and_an_alternate_time_is_read(live):
+    key = seller_deal()
+    live.now[0] = WED
+    _our_text(live, "Could we walk it Thursday at 2 PM to confirm the scope?", WED)
+    wt.backfill(WED)
+    assert wt.get(key)["status"] == "proposed"
+    live.inbound("I can meet you at 1 or 130")
+    wt.backfill(live.now[0])
+    row = wt.get(key)
+    assert row["status"] == "confirmed" and datetime.fromisoformat(row["slot"]).astimezone(UTC) == THU_2PM - timedelta(hours=1)
+
+
+def test_no_walker_at_t_minus_20h_sends_one_rescue_text_then_monday(live):
+    key = _confirmed(live)
+    live.now[0] = THU_2PM - timedelta(hours=19, minutes=30)
+    before = len(live.sent)
+    assert wt.tick(live.gateway, live.now[0])["rescued"] == 1
+    assert live.sent[-1]["text"].startswith("Something came up on my side for Thursday. Could we do a quick FaceTime video walk instead, "
+                                            "or move to Monday at the same time?")
+    wt.tick(live.gateway, live.now[0] + timedelta(minutes=30))
+    assert len(live.sent) == before + 1                                          # one text per slot
+    live.inbound("Monday works for me")
+    assert "Monday at 2 PM" in live.sent[-1]["text"]
+    row = wt.get(key)
+    assert row["status"] == "rescheduled" and row["reschedules"] == 1
+    assert datetime.fromisoformat(row["slot"]).astimezone(UTC) == THU_2PM + timedelta(days=4)
+    assert dl.doc()["deals"][key]["sms_walkthrough_slot"] == row["slot"]
+
+
+def test_a_second_miss_is_the_video_walk_only(live):
+    key = _confirmed(live)
+    wt.upsert(key, WED, status="rescheduled", reschedules=1, slot=(THU_2PM + timedelta(days=4)).isoformat())
+    live.now[0] = THU_2PM + timedelta(days=4) - timedelta(hours=19)
+    live.inbound("Just confirming Monday")
+    live.now[0] += timedelta(minutes=15)
+    wt.tick(live.gateway, live.now[0])
+    assert live.sent[-1]["text"] == wt.VIDEO_ONLY and wt.get(key)["status"] == "video_offered"
+
+
+def test_video_yes_closes_it(live):
+    key = _confirmed(live)
+    live.now[0] = THU_2PM - timedelta(hours=19)
+    wt.tick(live.gateway, live.now[0])
+    live.inbound("Sure, FaceTime is fine")
+    assert live.sent[-1]["text"] == wt.VIDEO_THANKS and wt.get(key)["status"] == "video"
+
+
+def test_buyers_are_asked_to_walk_it_first_and_the_agent_gets_the_walker(live, monkeypatch):
+    from engine import anthropic_dispo_brain as brain
+    buyer = {"name": "Pat Walker", "email": "pat@buyers.example.com", "email_verdict": "SAFE_TO_EMAIL", "market": "Detroit, MI",
+             "state": "MI", "phone": ""}
+    monkeypatch.setattr(brain, "registry", lambda: [buyer])
+    key = _confirmed(live)
+    assert wt.tick(live.gateway, live.now[0])["pitched"] == 1
+    pitch = next(a for a in dl.doc()["deals"][key]["actions"].values() if a["kind"] == "pitch" and a["to"] == buyer["email"])
+    assert "Could you walk it Thursday at 2 PM with the listing agent?" in pitch["body"] and "Confirmed" in pitch["body"]
+    assert "Woodland" not in pitch["body"] and "48201" not in pitch["body"] and "Drew" not in pitch["body"]
+    assert wt.tick(live.gateway, live.now[0])["pitched"] == 0                    # each buyer once per slot
+    wt.set_walker(key, buyer["email"], buyer["name"], THU_2PM, live.now[0])
+    live.now[0] += timedelta(minutes=15)
+    assert wt.tick(live.gateway, live.now[0])["agent_told"] == 1
+    assert live.sent[-1]["text"] == ("My buying partner Pat will walk it Thursday at 2 PM, arriving between 2:00 PM and 2:15 PM. "
+                                     "Thanks for setting it up.")
+    live.now[0] = THU_2PM - timedelta(hours=19)
+    assert wt.tick(live.gateway, live.now[0])["rescued"] == 0                    # a walker: no rescue text
+
+
+def test_no_in_person_slot_is_proposed_without_a_walker(live, monkeypatch):
+    from engine import anthropic_dispo_brain as brain
+    monkeypatch.setattr(brain, "registry", lambda: [])
+    seller_deal()
+    live.inbound("It is vacant. When do you want to see it?")
+    reply = live.sent[-1]["text"]
+    assert "2 PM" not in reply and "Thursday" not in reply
+    assert wt.walk_ask({"city": "Detroit", "state": "MI"}, WED) == wt.VIDEO_ASK
+    monkeypatch.setattr(brain, "registry", lambda: [{"name": "Pat Walker", "market": "Detroit, MI", "state": "MI"}])
+    assert wt.walk_ask({"city": "Detroit", "state": "MI"}, WED) == "My buyer can walk it Mon-Fri; what works for access? A quick FaceTime video walk works too."

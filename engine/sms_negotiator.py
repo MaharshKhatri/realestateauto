@@ -12,7 +12,7 @@ from difflib import SequenceMatcher
 
 from engine import (
     ai_negotiator, anthropic_client as ac, anthropic_dispo_brain as brain, deal_ledger as ledger, deal_signals,
-    deal_underwriting, desk_alerts, desk_state, media_analyzer, offer_letter, outreach_policy, photo_packer, seller_net, sms_copy, zero_reask,
+    deal_underwriting, desk_alerts, desk_state, media_analyzer, offer_letter, outreach_policy, photo_packer, seller_net, sms_copy, walkthroughs, zero_reask,
     sms_transport as transport,
 )
 from engine.sms_gateway import InboundMessage, classify_inbound_text
@@ -335,6 +335,14 @@ def _seller(message, deal_id, history=()):
                 deal["stage"] = "WALKTHROUGH_OPEN"
         if was_closed or deal.get("sms_suppressed_at"):
             return None, facts
+        if rescue_answer := walkthroughs.on_agent_reply(deal_id, text, now):     # v5.7: their answer to the walkthrough rescue text
+            if moved := walkthroughs.get(deal_id):
+                if moved["status"] == "rescheduled":
+                    deal.update(sms_walkthrough_slot=moved["slot"], sms_walkthrough_confirmed=True)
+                elif moved["status"] == "video":
+                    deal.update(walkthrough_mode="video", sms_walkthrough_confirmed=False)
+                    deal.pop("sms_walkthrough_slot", None)
+            return Reply((rescue_answer,), deal_id), facts
         if signals["competing"]:
             return None, facts                                     # v5.6: never answered by text alone; the operator calls
         if net["kind"] == "polite_pass" and not deal.get("polite_pass_sent_at"):
@@ -385,13 +393,17 @@ def _seller(message, deal_id, history=()):
                      deal_id, walkthrough_confirmed=True, offer_email=offer_email, offer_price=value), facts
     when = ai_negotiator.walkthrough_time(now, deal)
     step = f"Would {when} work for a walkthrough?"
+    no_walker = walkthroughs.RULE and not deal.get("sms_walkthrough_confirmed")       # v5.7: no in-person time with nobody to walk it
+    if no_walker:
+        step = walkthroughs.walk_ask(deal, now)
     if explicit_slot:
         slot = explicit_slot.strftime("%A at %I:%M %p").replace(" at 0", " at ")
         step = f"Could you hold {slot} for the walkthrough?"
     elif not facts.get("occupancy") and not facts.get("walkthrough_access"):
         step = "Is it vacant or occupied so I can plan the walkthrough?"
     if _SHOWINGTIME.search(text):
-        step = f"Could you request {when} in ShowingTime if an agent login is needed?"
+        step = (f"Could you request {when} in ShowingTime if an agent login is needed?" if not no_walker else
+                "If an agent login is needed for access, could we do a quick FaceTime video walk instead?")
     opening = ""
     if _IDENTITY.search(text) or _LOCATION.search(text):
         market = sms_copy.compact(_market(deal))
@@ -424,7 +436,9 @@ def _seller(message, deal_id, history=()):
                      deal_id), facts
     prior_counters = set((deal.get("sms_counters") or {}).values())
     if value in prior_counters and not (_OFFER_REQUEST.search(text) or _FIRM.search(text) or opening and not clause or deal.get("sms_walkthrough_confirmed")):
-        options = (f"{opening + ' ' if opening else ''}Could we walk it {when} to confirm the scope?",
+        walk_line = walkthroughs.walk_ask(deal, now) if no_walker else f"Could we walk it {when} to confirm the scope?"
+        options = (f"{opening + ' ' if opening else ''}{walk_line}",
+
                    "I'm still interested as a cash backup if there's room on price. Would the seller keep the offer on file?")
         return Reply(options, deal_id, offer_email=offer_email, offer_price=value), facts
     if value and ready and not explicit_slot and not (_SHOWINGTIME.search(text) or _LICENSE.search(text) or _CALL_REQUEST.search(text)):
@@ -456,7 +470,7 @@ def _seller(message, deal_id, history=()):
         return Reply(("I can't get to the stated price on an as-is cash close. Please keep me as a backup if the price changes.",),
                      deal_id), facts
     options = (" ".join(filter(None, (opening, step))),)
-    if not opening and not explicit_slot and step != f"Would {when} work for a walkthrough?":
+    if not opening and not explicit_slot and step != f"Would {when} work for a walkthrough?" and not no_walker:
         options += (f"Could we walk it {when} to firm up an as-is cash number?",)
     return Reply(options, deal_id), facts
 
@@ -535,6 +549,7 @@ def _buyer(message, buyer, linked, deals):
             request_booking = bool(timely and not competing and not booked and has_sms_seller and not deal.get("sms_booking_request_id"))
             if timely and available == requested_slot and not slot_taken and not competing:
                 booked = b["booked_slot"] = available
+                walkthroughs.set_walker(key, phone, (buyer or {}).get("name") or b.get("name") or "", proposed, now)   # v5.7
                 b.pop("pending_slot", None)
                 for action in deal.get("actions", {}).values():
                     if action.get("kind") == "request_booking" and action.get("trigger") == event:

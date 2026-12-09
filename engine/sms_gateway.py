@@ -1973,10 +1973,18 @@ def create_app(
             from scripts.capacity_orchestrator import refill_sms
             await asyncio.to_thread(refill_sms, gateway.clock())
 
+        async def walkthroughs():                                # v5.7: walkthrough rescue (backfill, buyer fill, the T-20h text)
+            from engine import walkthroughs as wt
+            def work():
+                now = gateway.clock()
+                wt.backfill(now)
+                return wt.tick(gateway, now)
+            await asyncio.to_thread(work)
+
         tasks = []
         if run_workers and sms_transport.mode() == "a2p_live":
             tasks = [asyncio.create_task(repeat(work, seconds))
-                     for work, seconds in ((cold, 180), (retry, 20), (refill, 600))]
+                     for work, seconds in ((cold, 180), (retry, 20), (refill, 600), (walkthroughs, 300))]
         try:
             yield
         finally:

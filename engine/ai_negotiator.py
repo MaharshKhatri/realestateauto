@@ -1574,6 +1574,9 @@ def _fallback(c, verdict, rng, *, always=True):
 
     when = walkthrough_time(c.now, {**c.deal, **c.item, "state": c.state})
     walk = f"Would {when} work for a walkthrough?"
+    from engine import walkthroughs                              # noqa: PLC0415 - walkthroughs reads sms_negotiator, which imports this module
+    if walkthroughs.RULE and not c.deal.get("sms_walkthrough_confirmed"):    # v5.7: no in-person time with nobody to walk it
+        walk = walkthroughs.walk_ask(c.deal, c.now)
     numbers, action = [], "SEND_PRICE_FREE_REPLY"
     wanted = _working_counter(c, price or known.get("price_floor")) if ready else None
     if wanted and deal_signals.price_block(c.deal, wanted):    # v5.6: a short sale: never under (or before) the lender's approval
@@ -1801,6 +1804,9 @@ def _deliver(c: Ctx, text: str, raw_body: str, numbers: list[int], action: str, 
             else:
                 when = walkthrough_time(c.now, {**c.deal, **c.item, "state": c.state})
                 step = f"Would {when} work for a walkthrough?"
+                from engine import walkthroughs                  # noqa: PLC0415
+                if walkthroughs.RULE and not c.deal.get("sms_walkthrough_confirmed"):
+                    step = walkthroughs.walk_ask(c.deal, c.now)
             reduced = f"Hi {first},\n\n{step}"
             if distinct_questions(reduced, c.history, known) != reduced:
                 reduced = f"Hi {first},\n\nPlease keep me in mind as a backup for a quick as-is cash close."

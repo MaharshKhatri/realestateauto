@@ -182,3 +182,17 @@ def _pre_national_dnc(request):
     mp.setattr(national_dnc, "SCRUB", False)
     yield
     mp.undo()
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _pre_walker_rule(request):
+    """v5.7: no in-person walkthrough time is proposed without a walker (engine/walkthroughs.walk_ask). The older SMS / e-mail fixtures
+    assert the "Thursday at 2 PM" wording; every tests/test_v57_*.py module runs the rule live."""
+    if request.module.__name__.rpartition(".")[2].startswith("test_v57_"):
+        yield
+        return
+    from engine import walkthroughs
+    mp = pytest.MonkeyPatch()
+    mp.setattr(walkthroughs, "RULE", False)
+    yield
+    mp.undo()
