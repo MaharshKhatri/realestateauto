@@ -159,3 +159,50 @@ def build_call_now(*, street: str, sender_name: str, sender: str, reasons: list[
             f"Do this: {recommended_action(reasons, numbers, partner)}\n"
             "Answer in the same Gmail thread afterward. The full summary follows in a separate e-mail; nothing was sent to them.")
     return subject, body
+
+
+# -- v5.6: one [CALL-NOW] per (phone, house) per 6 hours ---------------------------------------------------------------------------------
+# Dec 8: one text about one house raised five separate [CALL-NOW] alerts (and pushes). Now the first text in a 6-hour window is the
+# alert; a later DIFFERENT text from the same phone about the same house is appended to it (a "Re:" note in the same thread: no new push
+# or desktop pop-up), and an identical repeat (a relay copy, a second mailbox) is dropped.
+CALL_NOW_WINDOW_HOURS = 6
+
+
+def call_now_key(phone: str, house: str) -> str:
+    digits = re.sub(r"\D", "", str(phone or ""))[-10:]
+    who = digits or str(phone or "").strip().lower() or "unknown"
+    place = re.sub(r"[^a-z0-9]+", " ", str(house or "").lower()).strip() or "unattributed"
+    return f"{who}|{place}"
+
+
+def call_now_gate(store: dict, *, phone: str, house: str, text: str, subject: str, now) -> tuple[str, dict]:
+    """("new" | "append" | "duplicate", the alert record). Mutates `store` (the caller saves it under a lock). Entries older than a day are pruned."""
+    from datetime import datetime, timedelta, timezone
+
+    def ts(value):
+        try:
+            when = datetime.fromisoformat(str(value))
+            return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return None
+
+    alerts = store.setdefault("alerts", {})
+    for k in [k for k, v in alerts.items() if (ts(v.get("at")) or now) < now - timedelta(days=1)]:
+        alerts.pop(k)
+    key = call_now_key(phone, house)
+    body = re.sub(r"\s+", " ", str(text or "")).strip().lower()
+    rec = alerts.get(key)
+    if rec and (ts(rec.get("at")) or now) > now - timedelta(hours=CALL_NOW_WINDOW_HOURS):
+        if body in rec.setdefault("texts", []):
+            return "duplicate", rec
+        rec["texts"].append(body)
+        rec["appended"] = int(rec.get("appended") or 0) + 1
+        return "append", rec
+    rec = alerts[key] = {"at": now.isoformat(), "subject": subject, "texts": [body], "appended": 0}
+    return "new", rec
+
+
+def appended_call_now(rec: dict, *, sender_name: str, text: str, when_label: str) -> tuple[str, str]:
+    """The "Re:" note that adds a later text to the open [CALL-NOW] alert (same subject, so Gmail keeps one thread)."""
+    subject = "Re: " + str(rec.get("subject") or "[CALL-NOW]")
+    return subject[:160], (f"Another message from {sender_name} at {when_label} (one call covers both; no new alert):\n\n{excerpt(text)}")

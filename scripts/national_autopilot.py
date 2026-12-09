@@ -2836,6 +2836,20 @@ def gv_events() -> list[dict[str, Any]]:
     return gv.load(GV_PATH)["events"]
 
 
+CALL_NOW_FILE = "call_now_alerts.json"            # v5.6: (phone, house) -> the open [CALL-NOW] alert of the last 6 hours
+
+
+def call_now_gate(*, phone: str, house: str, text: str, subject: str, now: datetime) -> tuple[str, dict[str, Any]]:
+    """"new" (send the alert), "append" (a later text: a Re: note in the same thread, no push) or "duplicate" (the same text again: nothing)."""
+    path = DROPS / CALL_NOW_FILE
+    with file_lock("call_now"):
+        store = read_json(path, {})
+        store = store if isinstance(store, dict) else {}
+        verdict, rec = hra.call_now_gate(store, phone=phone, house=house, text=text, subject=subject, now=now)
+        atomic_write_json(path, store)
+    return verdict, rec
+
+
 def process_voice(hdr: Any, raw_text: str, st: dict[str, Any], book: dict[str, dict[str, Any]], now: datetime, summarize: Callable[[str, str], None], *,
                   mailbox: str = "", quiet: bool = False) -> dict[str, Any]:
     """One Google Voice relay message (a text or a voicemail) from the operator's own Gmail: who sent it, which house, and what that changes. Records the event
@@ -2903,6 +2917,12 @@ def process_voice(hdr: Any, raw_text: str, st: dict[str, Any], book: dict[str, d
                      f"  python scripts/national_autopilot.py --gv-link \"{gv.fmt_phone(phone or '')}\" --street \"<their street>\"")
         elif att.how != "phone":
             body += f"\n\n(Matched by {'the contact name' if att.how == 'name' else 'what the text says'}; the number is now linked to it.)"
+        verdict, rec = call_now_gate(phone=phone or who, house=", ".join(streets) or place, text=theirs, subject=subj, now=now)
+        out["call_now"] = verdict
+        if verdict != "new":                                   # v5.6: one alert per (phone, house) per 6 h; a new text joins it
+            if verdict == "append":
+                summarize(*hra.appended_call_now(rec, sender_name=who, text=theirs, when_label=when.astimezone(ET).strftime("%-I:%M %p ET")))
+            return out
         summarize(subj, body)
         notify_desktop(f"CALL NOW: {place}", f"{who} {'; '.join(reasons)}" + (f". Call {gv.fmt_phone(phone)}" if phone else ""))
         log_hot("VOICE", place, mailbox.partition("@")[0], reasons)
@@ -3155,10 +3175,18 @@ def poll_inbox(st: dict[str, Any], book: dict[str, dict[str, Any]], now: datetim
             if HOT_ALERTS and fresh and not opted_out and not was_suppressed and competing_deadline(theirs):
                 hot = [*hot, "competing-offer deadline"]
             phones = phones_in(theirs)
+            verdict = "new"
             if hot:                                             # the operator should call while the agent is still at the desk: ONE crisp [CALL-NOW] first
                 counts["hot"] = counts.get("hot", 0) + 1
                 cn_subj, cn_body = hra.build_call_now(street=label, sender_name=hra.display_name(str(hdr.get("From") or ""), sender), sender=sender, reasons=hot, text=theirs,
                                                       mailbox=user, phones=phones, listing_phone=str(info.get("phone") or ""), hub=str(info.get("hub") or ""), partner=partner)
+                verdict, cn_rec = call_now_gate(phone=(phones[0] if phones else str(info.get("phone") or "") or sender), house=label, text=theirs,
+                                                subject=cn_subj, now=now)            # v5.6: one per (phone, house) per 6 h
+                if verdict == "append":
+                    summarize(*hra.appended_call_now(cn_rec, sender_name=hra.display_name(str(hdr.get("From") or ""), sender), text=theirs,
+                                                     when_label=now.astimezone(ET).strftime("%-I:%M %p ET")))
+                hot = hot if verdict == "new" else []
+            if hot:
                 summarize(cn_subj, cn_body)
                 notify_desktop(f"CALL NOW: {label}", f"{'; '.join(hot)}" + (f". Call {phones[0]}" if phones else ""))
                 log_hot("PARTNER" if partner else "DEAL", label, user.partition("@")[0], hot)
