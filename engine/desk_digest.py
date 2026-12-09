@@ -39,6 +39,8 @@ def _sms_rows(since: datetime) -> dict[str, list[tuple[datetime, str, str]]]:
     con = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
     try:
         cols = {r[1] for r in con.execute("PRAGMA table_info(sms_history)")}
+        if not cols:                                                   # v6.2: a compliance db with no history table yet is an empty day
+            return out
         direction = "direction" if "direction" in cols else "'out'"
         for phone, body, at, d in con.execute(f"SELECT phone, body, at, {direction} FROM sms_history WHERE at>=?", (since.isoformat(),)):
             when = _parse(at)

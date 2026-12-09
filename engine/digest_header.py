@@ -4,6 +4,7 @@
     MAILBOXES        each mailbox's sends in the rolling 24 hours against its own cap (scripts/national_autopilot.capacity_lines)
     TEXTS            the day's Telnyx failure codes (engine/sms_transport.failure_codes)
     CALLS YOU OWE    every open call request with a one-line script and the deal's numbers (engine/calls_owed)
+    AI BUDGET        v6.2: today's spend by group and the headroom left for replies (engine/anthropic_client.budget_lines)
 
 Each part fails on its own: a section that can't be read prints one "unreadable" line and the digest still goes. The digests are self-mail
 to the operator's own inbox only, so streets and phone numbers may appear here (never in a public log).
@@ -45,8 +46,15 @@ def _calls(now: datetime) -> list[str]:
     return ["=== " + rows[0] + " ==="] + rows[1:] if rows else ["=== CALLS YOU OWE === none"]
 
 
+def _budget(now: datetime) -> list[str]:
+    from engine import anthropic_client
+    rows = anthropic_client.budget_lines(now)
+    return ["=== " + rows[0] + " ==="] + rows[1:]
+
+
 SECTIONS: tuple[tuple[str, Callable[[datetime], list[str]]], ...] = (
-    ("BUYERS FIRST", _buyers), ("MAILBOXES", _mailboxes), ("TEXTS", _texts), ("CALLS YOU OWE", _calls))
+    ("BUYERS FIRST", _buyers), ("MAILBOXES", _mailboxes), ("TEXTS", _texts), ("CALLS YOU OWE", _calls),
+    ("AI BUDGET", _budget))
 
 
 def build(now: datetime, *, sections: tuple[tuple[str, Callable[[datetime], list[str]]], ...] | None = None) -> str:

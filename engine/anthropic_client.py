@@ -407,10 +407,45 @@ def paced_cap(now: datetime, totals: dict[str, float]) -> float:
     return round(min(ceiling, available / days), 4)
 
 
+def spend_by_group(now: datetime | None = None) -> dict[str, float]:
+    """v6.2: today's spend (booked + reserved) as negotiator / brain / disposition research / sms replies / other."""
+    raw = _read()
+    day = et_day(now)
+    out = {"negotiator": 0.0, "brain": 0.0, "disposition_research": 0.0, "sms_replies": 0.0, "other": 0.0}
+    for row in [*raw["events"], *raw["open"].values()]:
+        if row.get("day") != day:
+            continue
+        cost = float(row.get("cost") or row.get("reserve") or 0)
+        group, job = row.get("group"), row.get("job")
+        if group == SMS_REPLY_GROUP:
+            out["sms_replies" if job in RESEARCH_JOBS_EXEMPT else "disposition_research"] += cost
+        elif group in ("negotiator", "brain"):
+            out[group] += cost
+        else:
+            out["other"] += cost
+    return {k: round(v, 4) for k, v in out.items()}
+
+
 def budget_report(now: datetime | None = None) -> dict[str, Any]:
     tot = spent(now)
-    return {"today_usd": tot["day"], "daily_cap_usd": paced_cap(now or datetime.now(ET), tot), "sprint_usd": tot["sprint"], "sprint_cap_usd": campaign_cap(),
-            "groups_today": {g: spent(now, group=g)["day"] for g in GROUP_DAILY_CAPS}, "credit_expires_et": CREDITS_EXPIRE.isoformat()}
+    cap = paced_cap(now or datetime.now(ET), tot)
+    by = spend_by_group(now)
+    neg_cap = GROUP_DAILY_CAPS.get("negotiator", cap)
+    reply_headroom = max(0.0, min(cap - tot["day"], neg_cap - by["negotiator"]))
+    return {"today_usd": tot["day"], "daily_cap_usd": cap, "sprint_usd": tot["sprint"], "sprint_cap_usd": campaign_cap(),
+            "groups_today": {g: spent(now, group=g)["day"] for g in GROUP_DAILY_CAPS}, "spend_by_group": by,
+            "reply_headroom_usd": round(reply_headroom, 4), "credit_expires_et": CREDITS_EXPIRE.isoformat()}
+
+
+def budget_lines(now: datetime | None = None) -> list[str]:
+    """Plain lines for the desk digest."""
+    try:
+        r = budget_report(now)
+    except Exception:                                                  # noqa: BLE001 - a digest never fails on the ledger
+        return ["AI BUDGET: ledger unreadable"]
+    by = r["spend_by_group"]
+    return [f"AI BUDGET: ${r['today_usd']:.2f} of ${r['daily_cap_usd']:.2f} today; reply headroom ${r['reply_headroom_usd']:.2f}",
+            "  " + ", ".join(f"{k.replace('_', ' ')} ${v:.2f}" for k, v in by.items())]
 
 
 # -- transport ---------------------------------------------------------------------------------------------------------------------------

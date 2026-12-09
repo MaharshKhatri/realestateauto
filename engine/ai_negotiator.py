@@ -1812,10 +1812,29 @@ def handle(inb: an.Inbound, rec: dict[str, Any], verdict: an.Verdict, *, io: Any
     except (ac.ApiError, OSError, ValueError, KeyError, TypeError) as exc:
         if isinstance(exc, ac.ApiError):
             warn_budget_once(io, st, now, exc)
+            if isinstance(exc, ac.BudgetExceeded):
+                # v6.2 step 1: never silent. A price-free template draft waits in the approval queue and ONE [AI-BUDGET] alert goes out.
+                return hold_for_budget(c, verdict, exc)
         if c.mode in LIVE_MODES:
-            return _fallback(c, verdict, rng)
+            out = _fallback(c, verdict, rng)
+            if isinstance(exc, ac.ApiError) and out in (None, "ai_blocked"):
+                return hold_for_budget(c, verdict, exc)              # the safe copy couldn't go either: queue it and say so
+            return out
         to_approval(inb, verdict, rec, io=io, now=now, why=f"AI draft unavailable ({type(exc).__name__})", st=st)
         return "ai_fallback"
+
+
+def hold_for_budget(c: Ctx, verdict: an.Verdict, exc: BaseException) -> str:
+    """v6.2 step 1: the AI could not write this reply (budget or API). Queue the deterministic price-free draft, alert once, send nothing."""
+    from engine import ai_budget_alert
+    body = fallback_core(c, verdict) if verdict.scenario not in ("OPT_OUT", "COURTESY_CLOSE") else ""
+    if body and re.search(r"\$\s*\d", body):
+        body = ""                                                      # a template that names a price never goes in as the held draft
+    item = to_approval(c.inb, verdict, c.rec, io=c.io, now=c.now, why=ai_budget_alert.reason_of(exc) + ": price-free template draft held",
+                       st=c.st, body_core=body or None, extra={"ai_budget": getattr(exc, "kind", type(exc).__name__)}, notify=False)
+    ai_budget_alert.held(c.street, channel="e-mail", sender=c.inb.sender, message_id=c.inb.message_id, exc=exc,
+                         draft_id=(item or {}).get("id"))
+    return "ai_budget_held"
 
 
 def _deliver(c: Ctx, text: str, raw_body: str, numbers: list[int], action: str, intent: str, rng: random.Random, verdict: an.Verdict, *, decision: dict[str, Any] | None,

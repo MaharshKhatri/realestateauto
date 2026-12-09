@@ -953,9 +953,13 @@ def test_any_api_failure_schedules_a_safe_autonomous_reply(ai, monkeypatch, fail
         ac.settle(ac.reserve(ac.SONNET, "negotiator", "seed", 0.01, MON_10), 3.24)
     monkeypatch.setattr(ac.time, "sleep", lambda s: None)
     out = run(ai, io)
+    if fail == "budget":                      # v6.2 step 1: a budget stop queues the price-free template and alerts once; nothing is sent
+        assert out.get("ai_budget_held") == 1 and len(ai.hub.an.load_approvals()["items"]) == 1
+        assert not io.sent and not pending(ai) and not api.calls
+        return
     assert out.get("ai_scheduled") == 1 and not ai.hub.an.load_approvals()["items"]
     assert not io.sent and not next(iter(pending(ai).values()))["numbers"]
-    if fail in ("budget", "nokey"):
+    if fail == "nokey":
         assert not api.calls
 
 

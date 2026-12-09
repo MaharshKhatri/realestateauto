@@ -207,9 +207,17 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
     fallback = [body for body, why in refused.items() if not why]
     best = fallback[0] if fallback else None
 
+    ai_failure: list[BaseException] = []
+
     def stuck(extra=()):
         """v6.0 item 10: every drafted text was refused: one [SMS-STUCK] with the reasons and a suggested text, never silence."""
         reasons = [why for why in refused.values() if why] + list(extra)
+        if ai_failure:                                            # v6.2 step 1: the AI couldn't write it: say so once
+            from engine import ai_budget_alert
+            reasons.append(ai_budget_alert.reason_of(ai_failure[-1]))
+            ai_budget_alert.held(str(full_deal.get("street") or full_deal.get("address") or ""), channel="text",
+                                 sender=str(full_deal.get("agent_phone") or ""), message_id="sms:" + __import__("hashlib").sha256(inbound.encode()).hexdigest()[:16],
+                                 exc=ai_failure[-1])
         if reasons:
             text_rules.sms_stuck(full_deal, inbound, reasons, now)
         return None
@@ -242,9 +250,11 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
                              allow_provider_fallbacks=False)
         except ac.BudgetExceeded as exc:
             LOGGER.warning("SMS Claude %s unavailable: %s", model, exc.kind)
+            ai_failure.append(exc)
             break
         except (ac.ApiError, ValueError, OSError) as exc:
             LOGGER.warning("SMS Claude %s unavailable: %s", model, getattr(exc, "kind", type(exc).__name__))
+            ai_failure.append(exc)
             continue
         body = strip_repeats(result.text.strip(), history)
         if not body:

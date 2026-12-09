@@ -3129,6 +3129,15 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     the real `mac_desk.self_update` (one did: it parked this session's edits in a stash and rebased the branch).
   - Not changed: the e-mail opt-out line (CAN-SPAM), the per-mailbox caps and gaps, the 10DLC brakes.
 
+- **v6.2, 2026-12-09** (`tests/test_v62_*.py`; operator: "every reply answered fast, every healthy mailbox and the text number sending up to its cap,
+  no deal left idle"; Dec 9: 36 replies, ~17 deal threads unanswered, most mailboxes 1-5 of 24-28):
+  - **Reply budget** (PR #1, `anthropic_client`): $2.50 a day (at most 30% of the paced cap) is held back for e-mail replies; deal-research underwriting in the
+    disposition group stops at $2.50 a day (`ANTHROPIC_RESEARCH_DAILY_USD`). Dec 9: underwriting spent $7.00 of $8.50 and every reply call failed.
+  - **Never silent** (`engine/ai_budget_alert.py`): a reply the AI budget stops (BudgetExceeded) puts the deterministic price-free template in the approval
+    queue and sends ONE "[AI-BUDGET] reply held: <street>" (with the send / reprocess command), nothing is sent; another API error keeps the scheduled
+    safe reply and falls to the same hold when that can't go. A text the budget stops adds the reason to [SMS-STUCK] and alerts once.
+    `budget_report()` has `spend_by_group` (negotiator, brain, disposition research, sms replies, other) and `reply_headroom_usd`; the digest header prints it.
+
 ## Coding standards
 
 - **No placeholders, mock data or TODO stubs in shipped code.** Every scraper is tested live from
