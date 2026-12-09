@@ -69,5 +69,5 @@ def test_sms_inside_the_ceiling_raises_the_call(live, monkeypatch):  # noqa: F81
     monkeypatch.setattr(desk_alerts, "emit", lambda kind, entity, body, **k: sent.append(kind) or True)
     key = seller_deal(facts={})
     live.inbound("He breaks even at 45k.")
-    assert sent == ["SELLER-NET-CALL"]
+    assert [k for k in sent if k != "SMS-REPLY"] == ["SELLER-NET-CALL"]          # v5.7: the text itself also reaches the operator
     assert "seller_net_alert_pending" not in deal_ledger.doc()["deals"][key]

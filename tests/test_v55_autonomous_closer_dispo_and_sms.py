@@ -124,7 +124,7 @@ def test_sms_emailed_offer_before_receipt_and_dedupes(live, monkeypatch):
     assert events[0][1] == "realtoradamwalter@gmail.com" and events[0][2][0].endswith("_loi.pdf")
     assert "just emailed" in live.sent[-1]["text"]
     live.inbound("Please email the written offer to Realtoradamwalter@gmail.com.")
-    assert len(events) == 1
+    assert len([e for e in events if e[1] == "realtoradamwalter@gmail.com"]) == 1     # v5.7 [SMS-REPLY] self-mails are not offers
     assert len(deal_ledger.doc()["deals"][key]["offer_letters_sent"]) == 1
 
 
