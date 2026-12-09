@@ -19,6 +19,8 @@ from engine.sms_gateway import InboundMessage, classify_inbound_text
 
 LOGGER = logging.getLogger(__name__)
 
+SELLER_NET_ASK = ("Understood, the seller is firm on price. What's the lowest number the seller needs to net on an as-is cash close, "
+                  "so I only come back with a price that works?")
 SMS_TERMS = ("Reply Confirmed if you'll work through Khatri Acquisitions on this deal and won't contact "
              "the seller or listing agent directly.")
 EMAIL = re.compile(r"\b[\w.+-]+@[a-z0-9.-]+\.[a-z]{2,}\b", re.I)
@@ -308,6 +310,10 @@ def _seller(message, deal_id, history=()):
             value = existing
         else:
             value = _counter(deal, text, now)
+        if _FIRM.search(text) and (made := ledger.offers_made(deal)):
+            deal.setdefault("rejected_offers", {}).setdefault(event, max(made))      # "firm / too low": our last number is out
+        if value and int(value) in ledger.rejected_prices(deal):
+            value = None                                                           # never resend a number they turned down
     if _OFF_MARKET.search(text) or _INVITATION.search(text) or _FIRM.search(text):
         with desk_state.edit(ledger.path(), {"deals": {}}) as doc:
             doc["deals"][deal_id].update(offer_engaged=True, priority=0)
@@ -370,6 +376,12 @@ def _seller(message, deal_id, history=()):
     ready = (_OFFER_REQUEST.search(text) or _OFF_MARKET.search(text) or _FIRM.search(text) or facts.get("price_floor") or
              (deal.get("ask") and (facts.get("systems_condition") or facts.get("media_condition")
                                    or facts.get("photos_available") or facts.get("occupancy"))))
+    if _FIRM.search(text) and not explicit_slot and not _ID.search(text):
+        # v5.6: a firm price is never answered with a number they already turned down: ask what the seller must net.
+        if not facts.get("price_floor"):
+            return Reply((SELLER_NET_ASK,), deal_id), facts
+        return Reply(("Understood, thank you. Please keep me on file as a fast cash backup if the seller's number changes.",),
+                     deal_id), facts
     prior_counters = set((deal.get("sms_counters") or {}).values())
     if value in prior_counters and not (_OFFER_REQUEST.search(text) or _FIRM.search(text) or opening and not clause or deal.get("sms_walkthrough_confirmed")):
         options = (f"{opening + ' ' if opening else ''}Could we walk it {when} to confirm the scope?",
