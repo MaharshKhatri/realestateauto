@@ -374,6 +374,10 @@ def _seller(message, deal_id, history=()):
             return Reply((rescue_answer,), deal_id), facts
         if signals["competing"]:
             return None, facts                                     # v5.6: never answered by text alone; the operator calls
+        from engine import pof
+        if pof.ASKS_POF.search(text):                              # v5.8: POF comes with the signed agreement; buyers were asked
+            return Reply((pof.AGENT_REPLY + " What's the seller's timeline?",
+                          pof.AGENT_REPLY + " Would the seller be open to an as-is cash close in 14-21 days?"), deal_id), facts
         if net["kind"] == "polite_pass" and not deal.get("polite_pass_sent_at"):
             deal["polite_pass_sent_at"] = now.isoformat()
             return Reply((seller_net.POLITE_PASS,), deal_id), facts

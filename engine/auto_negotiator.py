@@ -460,8 +460,8 @@ TEMPLATES: dict[str, Callable[[str, str, str], str]] = {
                                                     "and how quickly can you close?"),
     "NO_ASSIGNMENTS": lambda first, street, state: _tpl(first, "Understood, and thank you for being direct. If the seller would consider a direct purchase by me, or by an entity I name "
                                                        "before closing, I would like to look at it. Otherwise I will step aside."),
-    "POF_REQUEST": lambda first, street, state: _tpl(first, "Thanks for asking. I do not have a proof-of-funds letter in hand today. If the numbers and timeline fit, I will confirm funding "
-                                                    "before we sign anything. Could you share the seller's timeline?"),
+    "POF_REQUEST": lambda first, street, state: _tpl(first, "Thanks for asking. Proof of funds is provided with the signed purchase agreement, and the earnest money "
+                                                    "goes to the title company within 3 business days. Could you share the seller's timeline?"),   # v5.8 (engine/pof.AGENT_REPLY)
     "UNDER_CONTRACT": lambda first, street, state: _tpl(first, "Thank you for letting me know. If it comes back on the market, I would appreciate a note, and I would be glad to be a backup."),
     "TITLE_LIEN": lambda first, street, state: _tpl(first, "Thanks for flagging that. Could you tell me what is recorded against the property and whether the seller expects to clear it at closing? "
                                                    "I will have a title company look before I go further."),

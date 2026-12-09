@@ -27,6 +27,9 @@ FORBIDDEN = re.compile(r"\b(?:student|my classes|my class|my exams?|after class|
 FINANCIAL = re.compile(r"\b(?:I|we) (?:will|can|shall|agree to|promise to|have|hereby) (?:sign|wire|fund|waive|pay|deposit|provide (?:a |the )?(?:pof|proof of funds))\b|"
                        r"\b(?:our|my|with) non[- ]?refundable (?:earnest|emd|deposit)|\b(?:waiv(?:e|ing)|without) (?:the |any )?inspection|"
                        r"\b(?:proof of funds|pof) (?:is |will be )?(?:attached|provided|sent)|\bI accept (?:your|the) (?:offer|price)", re.I)
+# v5.8: the operator's own approved answer to a proof-of-funds ask (engine/pof.AGENT_REPLY); only this exact sentence is exempt.
+APPROVED_POF_LINE = ("Proof of funds is provided with the signed purchase agreement, and the earnest money goes to the title company within "
+                     "3 business days.")
 GENERIC_ADDRESS = re.compile(r"\b\d{1,6}\s+(?:(?:[A-Za-z][\w'.-]*)\s+){1,5}(?:st(?:reet)?|ave(?:nue)?|r(?:oa)?d|blvd|drive|dr|lane|ln|ct|court|place|pl|way|terrace|ter|circle|cir)\b", re.I)
 
 
@@ -85,7 +88,7 @@ def seller_copy(body, state, *, touch_one=False):
 def copy_error(text):
     if EMPTY_FIELD.search(text) or FORBIDDEN.search(text):
         return "unfilled field, tracking or prohibited copy"
-    if FINANCIAL.search(text):
+    if FINANCIAL.search(text.replace(APPROVED_POF_LINE, " ")):
         return "money or contract commitment requires signature review"
     return ""
 

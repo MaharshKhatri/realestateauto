@@ -297,7 +297,7 @@ def test_every_iron_template_is_vetted_no_number_no_street_no_false_claim(hub):
         low = core.lower()
         assert "we have proof of funds" not in low and "our partner" not in low and "my partner" not in low and "pre-approved" not in low
     assert an.compose("OPT_OUT", state="OH", first="Pat", street="x") == "" and an.with_footer("", state="OH") == ""
-    assert "do not have a proof-of-funds letter" in an.compose("POF_REQUEST", state="OH", first="Pat", street="")
+    assert "provided with the signed purchase agreement" in an.compose("POF_REQUEST", state="OH", first="Pat", street="")   # v5.8
     buyer = an.with_footer(an.compose("BUYER_REPLY", state="OH", first="Pat", street="9 B St"), state="OH", account=acct)
     assert na.partner_copy_problems(buyer, cold=False) == [] and not na._STREET_ADDR.search("\n".join(ln for ln in buyer.splitlines() if "Edison" not in ln))
 

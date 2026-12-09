@@ -333,6 +333,10 @@ def apply_message(deal, *, who, role, text, message_id, now, thread=None, author
             price = int(_amount(deal.get("last_cash_offer")) or max(made))
             deal.update(accepted_at=now.isoformat(), accepted_price=price)
             f.setdefault("price_floor", price)
+        from engine import pof                                            # v5.8: an agent's POF ask -> the top 3 buyers' own POF
+        if pof.ASKS_POF.search(text) and not deal.get("pof_requested_at"):
+            deal["pof_requested_at"] = now.isoformat()
+            pof.request_buyer_pofs(deal, message_id)
         prior = deal.get("stage", "INQUIRY")
         if HOSTILE.search(text) or DEAD.search(text):
             deal.update(stage="DEAD", priority=9)
@@ -356,6 +360,10 @@ def apply_message(deal, *, who, role, text, message_id, now, thread=None, author
             b["withdrawn"] = True
             return
         b["interested"] = True
+        from engine import pof                                            # v5.8: written consent to share this buyer's POF on this deal
+        if pof.gives_consent(text):
+            b["pof_share_consent"] = message_id
+            pof.record_consent(who, deal["id"], message_id, now)
         if b.get("qualified") and b.get("anti_circumvention_confirmed") and deal.get("stage") in STAGES[:4]:
             deal["stage"] = "BUYER_MATCHED"
         if re.search(r"\bsigned (?:deals|contracts) only\b", text, re.I):
