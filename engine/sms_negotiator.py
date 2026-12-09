@@ -561,6 +561,8 @@ def _buyer(message, buyer, linked, deals):
                              thread=thread, queue_buyer_reply=False)
         from engine import desk_inbound
         desk_inbound.buyer_evidence(b, text, event)
+        if photo_packer.confirmed(deal, phone) and not proposed:     # v5.7: "yes, I can walk it then" to the open walkthrough slot
+            walkthroughs.buyer_said_yes(key, phone, (buyer or {}).get("name") or b.get("name") or "", text, now, confirmed=True)
         email = b.get("sms_packet_email") or buyer.get("email") or ""
         allowed = photo_packer.confirmed(deal, phone)
         if b.get("withdrawn") or deal.get("stage") in {"DEAD", "ASSIGNED_CLOSED"}:

@@ -471,6 +471,35 @@ def _row_is_listing(row):
     return str(row.get("kind") or ("listing" if row.get("street") else "")).strip().lower() == "listing"
 
 
+def send_program_text(gateway, phone, body, key, now, zone, *, kind="buyer"):
+    """v5.7: one program text we start (a walk request to a buyer with no live thread), under the same consent as the cold program
+    (SMS_DIRECT_B2B or a documented consent), the campaign's number reservation, quiet hours, brakes and the stop list.
+    -> (status, from_number)."""
+    if sourcing.sms_toll_free(phone) or gateway.ledger.is_suppressed(phone):
+        return "skipped", ""
+    contact = gateway.ledger.get_contact(phone)
+    if not contact or not contact.sms_permitted or not contact.consent_source:
+        if not direct_b2b():
+            return "no_consent", ""
+        contact = SMSContact(phone=phone, timezone=str(zone), sms_permitted=True, consent_source=f"b2b_{kind}", business_line=True)
+    gate = desk_state.read(Path(gateway.config.state_dir) / "telnyx_campaign.json", {})
+    with_notice = body
+    if append_opt_out() and gateway.ledger.needs_opt_out_notice(phone, now=now, idempotency_key=key):
+        with_notice += " " + OPT_OUT_TEXT
+    number = reserve_number(gate, key, phone, with_notice, now, lane="cold", state_dir=gateway.config.state_dir, spacing=.1,
+                            track_contact=True)
+    if not number:
+        return "deferred", ""
+    try:
+        result = gateway.send_sms(contact=contact, body=body, from_number=number, idempotency_key=key, now=now,
+                                  timezone_name=str(zone), queue_if_unavailable=False, program=True)
+    except SMSError as exc:
+        complete(gateway, key, phone, error=exc, success_time=gateway.clock())
+        return "rejected", number
+    complete(gateway, key, phone, result, success_time=gateway.clock())
+    return result.status, number
+
+
 def _dispatch_program(gateway, gate, item, now, rng):
     row, key, body, zone, parent = item
     phone = row["phone"]

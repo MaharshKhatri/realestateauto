@@ -204,6 +204,10 @@ def observe(inb, rec, history, now, *, triaged=None):
             if extra:
                 d.setdefault("buyer_media", {}).setdefault(inb.sender, {})[inb.message_id] = extra
             buyer_evidence(d["buyers"].get(inb.sender, {}), core, inb.message_id)
+            b = d["buyers"].get(inb.sender, {})
+            from engine import walkthroughs                     # v5.7: a confirmed buyer's yes to the open walkthrough slot
+            walkthroughs.buyer_said_yes(key, inb.sender, b.get("name") or inb.sender_name or "", core, inb.date,
+                                        confirmed=bool(b.get("anti_circumvention_confirmed")))
         else:
             from engine import outreach_policy
             if ledger.facts(core).get("price_floor") and seller_net.decide(d, inb.date)["kind"] == "call_now":   # v5.6: their net -> call

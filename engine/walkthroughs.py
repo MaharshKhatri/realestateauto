@@ -275,23 +275,31 @@ def _when(slot: datetime) -> str:
     return f"{slot:%A at %I:%M %p}".replace(" at 0", " at ").replace(":00 ", " ")
 
 
-def pitch_buyers(row: dict[str, Any], now: datetime) -> int:
+PITCH_LIMIT = 5                     # buyers asked per slot (the operator's own list first)
+
+
+def pitch_buyers(row: dict[str, Any], now: datetime, gateway=None) -> int:
     """Ask the metro's buyers (redacted: city, beds, no street, ZIP, agent or exact price) to walk it at the slot, behind the Confirmed
-    gate. E-mail when the buyer has a verified address (desk_dispatch sends it through the cold-mail gates), else the hand-send list."""
+    gate. E-mail when the buyer has a verified address (desk_dispatch sends it through the cold-mail gates); a phone-only buyer gets a
+    program text (sms_transport.send_program_text: SMS_DIRECT_B2B consent, quiet hours, brakes), else the hand-send list."""
     from engine import desk_state, deal_ledger, outreach_policy, sms_negotiator, sms_transport
     slot = datetime.fromisoformat(row["slot"])
     pitched = set(json.loads(row.get("pitched") or "[]"))
+    texts: list[tuple[str, str, str]] = []
     sent = 0
     with desk_state.edit(deal_ledger.path(), {"deals": {}}) as doc:
         deal = doc["deals"].get(row["deal_id"])
         if not deal:
             return 0
         teaser = sms_negotiator._teaser(deal)
+        zone = _zone(deal)
         for buyer in metro_buyers(deal):
+            if len(pitched) >= PITCH_LIMIT:
+                break
             email = str(buyer.get("email") or "").strip().lower()
             phone = deal_ledger.digits(buyer.get("phone"))
             dest = email if email and buyer.get("email_verdict", "SAFE_TO_EMAIL") == "SAFE_TO_EMAIL" else phone
-            if not dest or dest in pitched or dest == deal.get("agent_email"):
+            if not dest or dest in pitched or dest == deal.get("agent_email") or phone and phone == deal_ledger.digits(deal.get("agent_phone")):
                 continue
             b = deal.setdefault("buyers", {}).setdefault(dest, {"contact": dest, "name": buyer.get("name")})
             if b.get("withdrawn"):
@@ -299,14 +307,42 @@ def pitch_buyers(row: dict[str, Any], now: datetime) -> int:
             body = (f"Hi {_first(buyer.get('name'))}, I have an early lead in {teaser}. Could you walk it {_when(slot)} with the "
                     f"listing agent? {sms_negotiator.SMS_TERMS}")
             outreach_policy.anti_circumvention_guard(body, deal, b)
-            action = deal_ledger.enqueue(deal, "pitch", dest, body, f"walk:{row['slot']}", lane=1,
-                                         subject=f"Walk an as-is house in {deal.get('city') or deal.get('market')}?")
-            if action and dest == phone:
-                sms_transport.enqueue_action(deal, action, now)
+            if dest == email:
+                deal_ledger.enqueue(deal, "pitch", dest, body, f"walk:{row['slot']}", lane=1,
+                                    subject=f"Walk an as-is house in {deal.get('city') or deal.get('market')}?")
+            elif gateway is not None and zone:
+                texts.append((phone, body, f"walk-pitch-{row['deal_id']}-{phone[-10:]}-{row['slot']}"))
+            else:
+                action = deal_ledger.enqueue(deal, "pitch", dest, body, f"walk:{row['slot']}", lane=1)
+                if action:
+                    sms_transport.enqueue_action(deal, action, now)
             pitched.add(dest)
             sent += 1
+    for phone, body, key in texts:
+        status, number = sms_transport.send_program_text(gateway, phone, body, key, now, zone)
+        if status in {"sent", "queued", "accepted", "delivered"}:
+            sms_transport.bind(phone, row["deal_id"], "buyer", phone)
+            with desk_state.edit(deal_ledger.path(), {"deals": {}}) as doc:
+                b = doc["deals"][row["deal_id"]].setdefault("buyers", {}).setdefault(phone, {"contact": phone})
+                b.update(sms_terms_id=key, sms_terms_from=number)           # a bare "Confirmed" back refers to these terms
+        elif status in {"deferred", "rejected", "no_consent"}:
+            pitched.discard(phone)
     upsert(row["deal_id"], now, pitched=json.dumps(sorted(pitched)))
     return sent
+
+
+def buyer_said_yes(deal_id: str, contact: str, name: str, text: str, now: datetime, *, confirmed: bool) -> bool:
+    """A buyer who agreed to our terms (Confirmed) and says yes to walking it at the open slot becomes the walker."""
+    row = get(deal_id)
+    if not (confirmed and row and row["status"] in {"confirmed", "rescheduled", "proposed"} and row.get("slot")):
+        return False
+    if row.get("walker") or not _AGREE.search(text) or (_DECLINE.search(text) and not re.search(r"\bno problem\b", text, re.I)):
+        return False
+    slot = datetime.fromisoformat(row["slot"])
+    if slot <= now:
+        return False
+    set_walker(deal_id, contact, name, slot, now)
+    return True
 
 
 def set_walker(deal_id: str, buyer_contact: str, buyer_name: str, slot: datetime, now: datetime) -> dict[str, Any] | None:
@@ -365,7 +401,7 @@ def tick(gateway, now: datetime) -> dict[str, int]:
             continue
         if left > timedelta(hours=RESCUE_HOURS):
             if row["status"] in {"confirmed", "rescheduled"}:          # an agent's yes is filled with a buyer first; an unanswered offer is not
-                counts["pitched"] += pitch_buyers(row, now)
+                counts["pitched"] += pitch_buyers(row, now, gateway)
             continue
         if not row.get("rescue_sent_at"):
             second = int(row.get("reschedules") or 0) >= 1          # one reschedule per house: a second miss = the video walk only

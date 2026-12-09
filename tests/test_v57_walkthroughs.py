@@ -115,3 +115,25 @@ def test_no_in_person_slot_is_proposed_without_a_walker(live, monkeypatch):
     assert wt.walk_ask({"city": "Detroit", "state": "MI"}, WED) == wt.VIDEO_ASK
     monkeypatch.setattr(brain, "registry", lambda: [{"name": "Pat Walker", "market": "Detroit, MI", "state": "MI"}])
     assert wt.walk_ask({"city": "Detroit", "state": "MI"}, WED) == "My buyer can walk it Mon-Fri; what works for access? A quick FaceTime video walk works too."
+
+
+def test_a_phone_only_buyer_gets_a_text_confirms_says_yes_and_becomes_the_walker(live, monkeypatch):
+    from engine import anthropic_dispo_brain as brain
+    from test_v52_autonomous_sms import BUYER
+    buyer = {"name": "Lee Walker", "phone": BUYER, "market": "Detroit, MI", "state": "MI", "email": ""}
+    monkeypatch.setattr(brain, "registry", lambda: [buyer])
+    key = _confirmed(live)
+    live.now[0] += timedelta(minutes=15)
+    monkeypatch.setenv("SMS_DIRECT_B2B", "1")                                   # as on the VM
+    assert wt.tick(live.gateway, live.now[0])["pitched"] == 1
+    pitch = live.sent[-1]
+    assert pitch["to"] == BUYER and "Could you walk it Thursday at 2 PM with the listing agent?" in pitch["text"]
+    assert "Woodland" not in pitch["text"] and "48201" not in pitch["text"]
+    live.inbound("Confirmed", who=BUYER, number=pitch["from"], step=120)       # answered on the number that texted them
+    assert "Woodland" in live.sent[-1]["text"] and "Thursday at 2" in live.sent[-1]["text"]   # the address only after Confirmed
+    live.inbound("Yes, I can walk it then", who=BUYER, number=pitch["from"], step=120)
+    row = wt.get(key)
+    assert row["status"] == "walker_booked" and row["walker_name"] == "Lee"
+    live.now[0] += timedelta(minutes=15)
+    assert wt.tick(live.gateway, live.now[0])["agent_told"] == 1
+    assert live.sent[-1]["to"] == SELLER and live.sent[-1]["text"].startswith("My buying partner Lee will walk it Thursday at 2 PM")
