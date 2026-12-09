@@ -1740,8 +1740,16 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
                 quoted_stop = triaged.get("quote") or ""
                 explicit_stop = triaged.get("intent") == "opt_out" and bool(
                     na.is_opt_out(quoted_stop) or re.search(r"\b(?:take|keep) me off (?:your|this) (?:mailing |contact )?list\b", quoted_stop, re.I))
-                if na.is_opt_out(verdict.core) or explicit_stop:                  # an explicit stop (stop / no more / unsubscribe / remove me): suppressed for EVERY mailbox and SAVED before any queue row, alert or draft
-                    na.suppress_global(st_main, addresses=[inb.sender], domains=na.opt_out_domains(inb.sender), reason="opt_out:engine", now=now)
+                hard_stop = (rec.get("track") or "deal") != "partner" and not na.is_opt_out(verdict.core) and na.is_hard_stop(verdict.core)
+                if na.is_opt_out(verdict.core) or explicit_stop or hard_stop:     # an explicit stop (stop / no more / unsubscribe / remove me): suppressed for EVERY mailbox and SAVED before any queue row, alert or draft
+                    na.suppress_global(st_main, addresses=[inb.sender], domains=() if hard_stop else na.opt_out_domains(inb.sender),
+                                       reason="hard_stop:engine" if hard_stop else "opt_out:engine", now=now)
+                    if (rec.get("track") or "deal") != "partner":           # v5.6: the deal is DEAD before any alert or draft
+                        na.mark_deal_dead(sender=inb.sender, street=str(rec.get("street") or ""), canonical=rec.get("canonical_property_id"),
+                                          reason="hard_stop:engine" if hard_stop else "opt_out:engine", now=now)
+                    if hard_stop:
+                        out["hard_stops"] = out.get("hard_stops", 0) + 1
+                        continue
                 if ctl["mode"] == "full_autonomous" and (unattended or not rec.get("ambiguous")):
                     from engine import ai_negotiator as ai       # noqa: PLC0415 - imported late: ai_negotiator imports this module
                     if unattended and not rec.get("ambiguous") and not stopped(st_main, inb.sender) and not deal_ledger.binding_request(core):

@@ -2750,6 +2750,42 @@ def is_opt_out(theirs: str) -> bool:
     return bool(lines) and len(lines[-1]) <= 60 and bool(_OPT_OUT_LAST.match(lines[-1]))
 
 
+# v5.6: a seller / listing-agent reply that ends the conversation. "stop wasting my time" and "not interested" count only when the message asks nothing
+# and sets no condition ("Not interested at that price, what else do you have?" is a negotiation, not a stop).
+_HARD_STOP_WORDS = re.compile(r"(?i)\bstop wasting (?:my|our) time\b|\bnot interested\b")     # "no more" / "remove me": is_opt_out (leading or last line)
+_HARD_STOP_CONDITION = re.compile(r"(?i)\b(?:unless|if|but|except|at (?:that|this|your|the) (?:price|number|amount)|for (?:that|this) (?:price|number))\b")
+
+
+def is_hard_stop(theirs: str) -> bool:
+    """An explicit opt-out (is_opt_out), or "stop wasting my time" / "no more" / "remove me" / "not interested" with no question and no condition."""
+    t = (theirs or "").strip()
+    if is_opt_out(t):
+        return True
+    return bool(_HARD_STOP_WORDS.search(t)) and "?" not in t and not _HARD_STOP_CONDITION.search(t)
+
+
+def mark_deal_dead(*, sender: str = "", street: str = "", canonical: str | None = None, reason: str, now: datetime) -> int:
+    """v5.6: the deal ledger (stage DEAD, pending actions superseded) and the thread-status ledger ("dead") for the house this person wrote about.
+    Matched by the agent's address (Gmail dots / +tags ignored) or the street. Returns how many deals were marked."""
+    from engine import deal_ledger, desk_state
+    who = normalize_counterparty(sender) if sender else ""
+    key = normalize_street(street) if street else ""
+    marked = 0
+    with desk_state.edit(deal_ledger.path(), {"deals": {}}) as data:
+        for deal in data["deals"].values():
+            if not ((who and normalize_counterparty(deal.get("agent_email")) == who) or (key and normalize_street(deal.get("street")) == key)):
+                continue
+            if deal.get("stage") != "DEAD":
+                marked += 1
+            deal.update(stage="DEAD", priority=9, dead_reason=reason, dead_at=now.isoformat())
+            for action in (deal.get("actions") or {}).values():
+                if action.get("status") == "pending":
+                    action["status"] = "superseded"
+    if street:
+        set_thread_status(street, "dead", reason, "reply", canonical=canonical)
+    return marked
+
+
 def is_suppressed(st: dict[str, Any], *addresses: str, domain: bool = True) -> bool:
     """On the global do-not-contact list (state + the hand-kept file), by address or by whole "@domain": the ONE list every mailbox and the Voice path read."""
     listed = {str(e).strip().lower() for e in (st.get("do_not_contact") or [])} | {str(e).strip().lower() for e in load_dnc()}
@@ -3156,11 +3192,15 @@ def poll_inbox(st: dict[str, Any], book: dict[str, dict[str, Any]], now: datetim
             if said and street and not partner:
                 set_thread_status(street, said, "their reply says so", "reply", canonical=info.get("canonical_property_id"))   # never overwrites the operator's mark
                 counts["marked_" + said] = counts.get("marked_" + said, 0) + 1
-            opted_out = is_opt_out(theirs)
+            hard_stop = not partner and not is_opt_out(theirs) and is_hard_stop(theirs)   # v5.6: "stop wasting my time" / "not interested" on a deal thread
+            opted_out = is_opt_out(theirs) or hard_stop
             was_suppressed = is_suppressed(st, sender, who, domain=False) or is_suppressed(load_state(), sender, who, domain=False)   # fresh: another process too
             if opted_out:                                       # CAN-SPAM: honored at once, for EVERY mailbox (the list is by address) and SAVED before any alert is built
-                doms = opt_out_domains(sender, who)             # and their firm: nobody else at that company is written to either
-                suppress_global(st, addresses={sender, who}, domains=doms, reason="opt_out:email", now=now)
+                doms = () if hard_stop else opt_out_domains(sender, who)     # and their firm: nobody else at that company is written to either (explicit opt-outs only)
+                suppress_global(st, addresses={sender, who}, domains=doms, reason="hard_stop:email" if hard_stop else "opt_out:email", now=now)
+                if not partner:                                 # v5.6: the deal is DEAD too, before any alert
+                    mark_deal_dead(sender=who or sender, street=street, canonical=info.get("canonical_property_id"),
+                                   reason="hard_stop:email" if hard_stop else "opt_out:email", now=now)
                 for dom in doms:
                     log(f"OPT-OUT domain @{dom}: added to do-not-contact (not a free-mail or national-franchise domain)")
                 counts["opt_outs"] = counts.get("opt_outs", 0) + 1
