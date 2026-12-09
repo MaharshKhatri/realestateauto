@@ -2872,6 +2872,72 @@ def gv_events() -> list[dict[str, Any]]:
     return gv.load(GV_PATH)["events"]
 
 
+VOICE_SENT_FILE = "gv_sent_voice.json"           # v5.6: {phone10: [street matches]} built from our own Voice texts in Gmail Sent (no text kept)
+VOICE_SENT_REFRESH_MINUTES = 60
+VOICE_SENT_DAYS = 60
+VOICE_SENT_MAX = 150                              # newest Voice texts read per mailbox
+
+
+def read_voice_sent(account: Account | None = None, days: int = VOICE_SENT_DAYS) -> list[tuple[str, str]]:
+    """Our own Google Voice texts in one mailbox's Gmail Sent (read-only, BODY.PEEK): [(relay To address, the first 2,000 characters we wrote)]. Only the
+    caller's street match is kept; the words are never stored."""
+    conn, _user = imap_connect(account) if account else imap_connect()
+    out: list[tuple[str, str]] = []
+    try:
+        typ, _ = conn.select(f'"{_sent_folder(conn)}"', readonly=True)
+        if typ != "OK":
+            return out
+        since = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%d-%b-%Y")
+        typ, data = conn.search(None, "SINCE", since, "TO", gv.RELAY_DOMAIN)
+        ids = (data[0].split() if typ == "OK" and data and data[0] else [])[-VOICE_SENT_MAX:]
+        for mid in ids:
+            typ, parts = conn.fetch(mid, "(BODY.PEEK[HEADER.FIELDS (TO)] BODY.PEEK[TEXT]<0.2000>)")
+            if typ != "OK":
+                continue
+            blobs = [p[1] for p in parts or [] if isinstance(p, tuple) and len(p) >= 2]
+            if len(blobs) < 2:
+                continue
+            to = email.utils.parseaddr(str(_header_message(blobs[0]).get("To") or ""))[1].lower()
+            if to.endswith("@" + gv.RELAY_DOMAIN):
+                out.append((to, blobs[1].decode("utf-8", "replace")))
+    finally:
+        try:
+            conn.logout()
+        except Exception:                                      # noqa: BLE001 - a logout failure changes nothing
+            pass
+    return out
+
+
+def voice_sent_book(book: dict[str, dict[str, Any]], now: datetime, *, refresh: bool = True) -> dict[str, list[dict[str, str]]]:
+    """{phone10: [match]} from our own Voice texts in every mailbox's Sent, rebuilt at most hourly (`gv_sent_voice.json`: numbers and street keys only).
+    A mailbox that can't be read adds nothing; a failed rebuild keeps the last good copy."""
+    path = DROPS / VOICE_SENT_FILE
+    cached = read_json(path, {})
+    cached = cached if isinstance(cached, dict) else {}
+    built = parse_iso(cached.get("built_at"))
+    if not refresh or (built and now - built < timedelta(minutes=VOICE_SENT_REFRESH_MINUTES)):
+        return dict(cached.get("phones") or {})
+    sent: list[tuple[str, str]] = []
+    read_any = False
+    for account in load_accounts():
+        try:
+            sent += read_voice_sent(account)
+            read_any = True
+        except Exception as exc:                               # noqa: BLE001 - a mailbox we can't read adds nothing
+            log(f"voice sent history: {account.id} unreadable ({type(exc).__name__})")
+    if not read_any:
+        return dict(cached.get("phones") or {})
+    phones = gv.sent_voice_book(sent, book, normalize=normalize_street)
+    atomic_write_json(path, {"built_at": utc_iso(now), "phones": phones})
+    return phones
+
+
+def voice_fallbacks(book: dict[str, dict[str, Any]], now: datetime, *, refresh: bool = False) -> list[tuple[str, dict[str, list[dict[str, str]]]]]:
+    """v5.6: where a text that names no house is looked up before it is called unattributed: our sent Voice history, then agent phones on file.
+    `refresh=False` (inside the gv lock) reads only the cached Sent history; process_voice refreshes it before taking the lock."""
+    return [("sent_voice", voice_sent_book(book, now, refresh=refresh)), ("agent_phone", gv.agent_phone_book(book, normalize=normalize_street))]
+
+
 CALL_NOW_FILE = "call_now_alerts.json"            # v5.6: (phone, house) -> the open [CALL-NOW] alert of the last 6 hours
 
 
@@ -2906,6 +2972,13 @@ def process_voice(hdr: Any, raw_text: str, st: dict[str, Any], book: dict[str, d
     except (TypeError, ValueError):
         when = now
     alert_ok = True
+    if phone and not quiet:                                    # v5.6: an unknown number -> refresh our Voice Sent history now, outside the gv lock (IMAP)
+        try:
+            pre = gv.load(GV_PATH)
+            if not gv.is_ignored(pre, phone) and not gv.book_from(pre, load_partner_queue()).get(phone):
+                voice_sent_book(book, now)
+        except Exception as exc:                               # noqa: BLE001 - a lookup failure leaves the text unattributed, as before
+            log(f"voice sent history: refresh failed ({type(exc).__name__})")
     with file_lock("gv"):
         store = gv.load(GV_PATH)
         if gv.is_ignored(store, phone):                         # a number the operator marked personal: not read further, not recorded, not alerted
@@ -2913,9 +2986,10 @@ def process_voice(hdr: Any, raw_text: str, st: dict[str, Any], book: dict[str, d
         if phone and mid and vk == "text":
             from engine import sms_transport
             sms_transport.ingest(phone,theirs,mid,when)
-        att = gv.attribute(phone=phone, name=name, text=theirs, phone_book=gv.book_from(store, load_partner_queue()), recipients=book, normalize=normalize_street)
+        att = gv.attribute(phone=phone, name=name, text=theirs, phone_book=gv.book_from(store, load_partner_queue()), recipients=book, normalize=normalize_street,
+                           fallbacks=lambda: voice_fallbacks(book, now))
         deals = [m for m in att.matches if not m.get("partner")]
-        if phone and att.how in ("name", "text"):
+        if phone and att.how in ("name", "text", "sent_voice", "agent_phone"):
             for m in deals:
                 gv.link(store, phone, street_key=m["street_key"], street=m["street"], to=m["to"], name=m.get("name", ""), src=att.how)
         new = gv.record(store, mid=mid, ts=when, phone=phone, kind_=vk, how=att.how or "none", matches=att.matches)
@@ -2952,7 +3026,9 @@ def process_voice(hdr: Any, raw_text: str, st: dict[str, Any], book: dict[str, d
             body += (f"\n\nNobody matched this number, name or text. If it is an agent we wrote to, link it so Touch 2 stays quiet and the next text is recognised:\n"
                      f"  python scripts/national_autopilot.py --gv-link \"{gv.fmt_phone(phone or '')}\" --street \"<their street>\"")
         elif att.how != "phone":
-            body += f"\n\n(Matched by {'the contact name' if att.how == 'name' else 'what the text says'}; the number is now linked to it.)"
+            how_words = {"name": "the contact name", "text": "what the text says", "sent_voice": "our own earlier Voice text to this number",
+                         "agent_phone": "the agent's phone on file (listing / e-mail signature)"}.get(att.how, att.how)
+            body += f"\n\n(Matched by {how_words}; the number is now linked to it.)"
         verdict, rec = call_now_gate(phone=phone or who, house=", ".join(streets) or place, text=theirs, subject=subj, now=now)
         out["call_now"] = verdict
         if verdict != "new":                                   # v5.6: one alert per (phone, house) per 6 h; a new text joins it

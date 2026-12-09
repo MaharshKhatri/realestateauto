@@ -165,7 +165,7 @@ class Attribution:
 
 
 def attribute(*, phone: str | None, name: str, text: str, phone_book: dict[str, list[dict[str, str]]], recipients: dict[str, dict[str, Any]],
-              normalize: Any = None) -> Attribution:
+              normalize: Any = None, fallbacks: Any = ()) -> Attribution:
     """Who texted. `phone_book` = {phone10: [{"street_key","street","to","name"}]}; `recipients` = {agent e-mail: {"street","name","track"}} for everyone we wrote to
     (`normalize` turns a street into its street key; defaults to the lower-cased words)."""
     normalize = normalize or (lambda s: " ".join(_tokens_alnum(s)))
@@ -184,7 +184,47 @@ def attribute(*, phone: str | None, name: str, text: str, phone_book: dict[str, 
             found.append({"street_key": normalize(street), "street": street, "to": to, "name": str(info.get("name") or "")})
         elif info.get("name") and full_name_match(str(info.get("name")), _signature_name(text, str(info.get("name")))):
             found.append({"street_key": normalize(street), "street": street, "to": to, "name": str(info.get("name") or "")})
-    return Attribution(phone, _unique(found), "text" if found else "")
+    if found or not phone:
+        return Attribution(phone, _unique(found), "text" if found else "")
+    # v5.6: a text that names no house. Before calling it unattributed: our own Voice texts to this number (Gmail Sent) and the agent phones on file
+    # (listing record / e-mail signature). `fallbacks` = [(how, {phone10: [match]})] or a callable returning that; only evaluated here (it may read IMAP).
+    for how, book in (fallbacks() if callable(fallbacks) else fallbacks):
+        if book.get(phone):
+            return Attribution(phone, _unique([dict(m) for m in book[phone]]), how)
+    return Attribution(phone, [], "")
+
+
+def sent_voice_book(sent: Iterable[tuple[str, str]], recipients: dict[str, dict[str, Any]], normalize: Any = None) -> dict[str, list[dict[str, str]]]:
+    """v5.6: {phone10: [match]} from our OWN Voice texts in Gmail Sent: `sent` = [(the relay To address, the text we sent)]. A number is tied to the deal
+    houses our own words named. Nothing is kept but numbers and street keys."""
+    normalize = normalize or (lambda s: " ".join(_tokens_alnum(s)))
+    out: dict[str, list[dict[str, str]]] = {}
+    for to_addr, body in sent:
+        nums = relay_numbers(to_addr)
+        theirs = nums[1] if len(nums) >= 2 else (nums[0] if nums else None)
+        if not theirs:
+            continue
+        for to, info in recipients.items():
+            street = str(info.get("street") or "")
+            if street and info.get("track") != "partner" and street_mentioned(body, street):
+                out.setdefault(theirs, []).append({"street_key": normalize(street), "street": street, "to": to, "name": str(info.get("name") or "")})
+    return {p: _unique(m) for p, m in out.items()}
+
+
+def agent_phone_book(recipients: dict[str, dict[str, Any]], normalize: Any = None) -> dict[str, list[dict[str, str]]]:
+    """v5.6: {phone10: [match]} from the agent phones on file for each deal recipient: the listing record's phone and phones read from their e-mail signature
+    (`phone`, `phones`)."""
+    normalize = normalize or (lambda s: " ".join(_tokens_alnum(s)))
+    out: dict[str, list[dict[str, str]]] = {}
+    for to, info in recipients.items():
+        street = str(info.get("street") or "")
+        if not street or info.get("track") == "partner":
+            continue
+        for raw in [info.get("phone"), *(info.get("phones") or [])]:
+            p = norm_phone(raw)
+            if p:
+                out.setdefault(p, []).append({"street_key": normalize(street), "street": street, "to": to, "name": str(info.get("name") or "")})
+    return {p: _unique(m) for p, m in out.items()}
 
 
 def _signature_name(text: str, name: str) -> str:
