@@ -230,6 +230,14 @@ def send_cancellation(escrow: dict[str, Any], now: datetime) -> str:
 _blasts = None                                                        # item 2 (engine/acceptance_blast.py) plugs in here
 
 
+def _load_blasts():
+    try:
+        import engine.acceptance_blast  # noqa: F401 - registers _blasts
+    except ImportError:
+        return None
+    return _blasts
+
+
 def _label(deal: dict[str, Any]) -> str:
     return ", ".join(str(deal.get(k)) for k in ("street", "city", "state") if deal.get(k)) or str(deal.get("id"))
 
@@ -256,8 +264,8 @@ def tick(now: datetime, *, dry: bool = False) -> dict[str, int]:
             updates["emd_decided"] = "deferred" if row["deferred"] else "normal"
             if row["deferred"]:
                 counts["emd_deferred"] += 1
-        if deal.get("accepted_at") and not dry and _blasts is not None:
-            for name, value in _blasts(key, deal, now).items():
+        if deal.get("accepted_at") and not dry and _load_blasts() is not None:
+            for name, value in _load_blasts()(key, deal, now).items():
                 counts[name] += value
         if updates and not dry:
             with desk_state.edit(deal_ledger.path(), {"deals": {}}) as data:

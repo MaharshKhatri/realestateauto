@@ -17,6 +17,7 @@ from scripts import import_research_pack as packs
 
 LOGGER = logging.getLogger(__name__)
 TIER1_AUTO_CONFIDENCE = 0.85
+ACCEPTED_BLAST_GAP = timedelta(hours=23, minutes=50)  # v5.8: the second blast for an accepted deal comes at 24 h
 METRO_BLAST_GAP = timedelta(hours=72)          # v5.6: one metro buyer blast per deal per 72 hours
 
 _TIER1_DISCOVERY_RE = re.compile(
@@ -581,7 +582,7 @@ def our_ceiling(deal):
     return ledger.ceiling(deal)
 
 
-def metro_blast_block(deal, now):
+def metro_blast_block(deal, now, *, accepted=False):
     """Why a metro buyer blast may NOT fire for this deal right now ("" = it may).
 
     v5.6: only once the seller's floor is confirmed (stage FLOOR_CONFIRMED or later, never DEAD / closed), that floor is at or
@@ -604,17 +605,18 @@ def metro_blast_block(deal, now):
     if not ceiling or floor > ceiling:
         return "seller_floor_above_ceiling"
     last = _na().parse_iso(deal.get("metro_blast_last"))
-    if last and now - last < METRO_BLAST_GAP:
-        return "blast_within_72h"
+    gap = ACCEPTED_BLAST_GAP if accepted and deal.get("accepted_at") else METRO_BLAST_GAP     # v5.8: an accepted deal re-blasts at 24 h
+    if last and now - last < gap:
+        return "blast_within_72h" if gap == METRO_BLAST_GAP else "blast_within_24h"
     return ""
 
 
-def dispatch_metro_buyer_blast(deal_id, now):
+def dispatch_metro_buyer_blast(deal_id, now, *, accepted=False):
     """Stage every verified match for the paced shared dispatcher, behind metro_blast_block()."""
     from engine import ai_negotiator
     na = _na()
     deal = ledger.doc()["deals"].get(deal_id)
-    if reason := metro_blast_block(deal, now):
+    if reason := metro_blast_block(deal, now, accepted=accepted):
         LOGGER.info("metro blast skipped for deal %s: %s", deal_id, reason)
         return 0
     if ai_negotiator.state_info(str(deal.get("state") or ""), deal)["buyer_marketing"] != "allowed":
