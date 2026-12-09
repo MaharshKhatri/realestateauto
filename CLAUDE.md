@@ -3069,6 +3069,25 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   - **Not done: removing the opt-out line from cold e-mail and the first program text.** CAN-SPAM (15 U.S.C. 7704(a)(3), (5)) requires a
     clear opt-out notice in commercial e-mail, B2B included, and the carrier STOP notice is a 10DLC term; both stay.
 
+- **v5.9, 2026-12-09** (`tests/test_v59_*.py`):
+  - **One ceiling, one ladder, one self-audit** (`engine/offer_ladder.py`): buyer_max = the sender's own solve (`remember` from
+    `ai_negotiator.build_deal_facts` / `_working_counter` and `sms_negotiator._counter`, file `state/buyer_max_solves.json`), else the lower
+    of the ledger underwriting and the queue record's ARV ladder; capped by `cash_buyer_max` and a committed buyer number (buyer-first).
+    Ceiling = buyer_max - $5K, never above the ask, `operator_ceiling` or `operator_max_offer`; rungs = opening (buyer_max - 15K, <= 90% of
+    ask), middle (- 10K), final (= ceiling); `next_rung` skips everything sent or turned down. `self_audit` runs in the text gate
+    (`sms_negotiator._choose`), the e-mail gate (`auto_negotiator.check_reply` -> `thread_audit`, which reads the whole thread) and
+    `offer_letter`: a number above the ceiling or one they rejected, a price with no computed ceiling, a question we already asked or that they
+    answered (the as-is-offer question after they invited an offer), a bare acknowledgment, a funds / "funding partners" / lender claim, and any
+    reply on a no-wholesaler deal. The operator's own e-mail replies: price / rejected / funds / no-wholesaler block, the rest warn.
+    "Local partner" / "my buyer" stay (still only with a metro buyer on file).
+  - `deal_ledger.apply_message`: a no to our number ("too low", "won't accept", a counter) writes `rejected_offers` (never re-sent);
+    "we don't work with wholesalers" / "no wholesalers" = DEAD + `no_wholesalers`.
+  - **Texts carry no STOP notice** (operator 2026-12-09, superseding the first-program-text notice above): `sms_gateway.APPEND_OPT_OUT` is
+    False whatever `SMS_APPEND_OPT_OUT` says and `strip_opt_out` removes an old one at send. Inbound STOP / UNSUBSCRIBE / CANCEL / QUIT /
+    "don't text me" still go on the global list silently. Risk the operator accepted: the registered 10DLC campaign's sample messages
+    and carrier filtering may expect the notice. The e-mail soft opt-out line is unchanged (CAN-SPAM).
+  - `METRO_BLAST_ENABLED` / `AUTO_LOI_ENABLED` default off (tested).
+
 ## Coding standards
 
 - **No placeholders, mock data or TODO stubs in shipped code.** Every scraper is tested live from
