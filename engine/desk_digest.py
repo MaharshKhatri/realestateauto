@@ -106,7 +106,8 @@ def run(now: datetime, *, dry: bool = False) -> dict[str, int]:
         return {"desk_digest": 0}
     body, counts = build(now, last)
     if counts["deals"] and not dry:
-        desk_alerts.emit("DESK-DIGEST", f"{now.astimezone(timezone.utc):%Y-%m-%d %H:00}Z", body)
+        from engine import digest_header                                # v6.1: buyers / mailboxes / texts / calls owed on top
+        desk_alerts.emit("DESK-DIGEST", f"{now.astimezone(timezone.utc):%Y-%m-%d %H:00}Z", digest_header.prepend(body, now))
     if not dry:
         desk_state.atomic(_state_path(), json.dumps({"last": now.astimezone(timezone.utc).isoformat()}))
     return {"desk_digest": int(bool(counts["deals"])), **counts}

@@ -1,0 +1,249 @@
+"""v6.0 items 1-3 and 5: buyers first, always on.
+
+    metro           a deal's city (or market) + state; ACTIVE when it has a live seller conversation, an offer or a contract
+    target          10 verified cash buyers per active metro before a contract is signed, 15 once one is (accepted / under contract)
+    under_target    the active metros below their target: the orchestrator sources and verifies buyers for them every cycle, buyer notes get
+                    first claim on each mailbox's daily capacity and buyer texts go first (SMS-permitted buyers only)
+    BUYER_HUNT      the moment a seller accepts, or counters within $10K of our ceiling, the deal's status becomes BUYER_HUNT: blasts,
+                    texts and follow-ups go out every cycle (each under its own gates) until a buyer confirms, and cold seller e-mail in that
+                    metro steps back behind every other metro's
+    digest_header   the top of every digest: deals without a confirmed buyer, buyers per metro against target, inspection days left
+
+A verified buyer = the buyer registry (state/verified_buyers.json, never a SIGNED_DEALS_ONLY row) with an e-mail, plus a deal's own qualified
+buyers; matched to a metro by its market / buy box naming the metro's city or one of its deals' ZIPs. Nothing here sends anything.
+"""
+from __future__ import annotations
+
+import logging
+import re
+from datetime import datetime, timedelta
+from typing import Any
+
+from engine import deal_ledger, desk_state
+
+LOGGER = logging.getLogger(__name__)
+TARGET_PRE_CONTRACT = 10
+TARGET_UNDER_CONTRACT = 15
+HUNT_WITHIN = 10_000
+ACTIVE_DAYS = 21
+CLOSED = {"DEAD", "ASSIGNED_CLOSED"}
+LIVE_STAGES = {"FLOOR_CONFIRMED", "WALKTHROUGH_OPEN", "BUYER_MATCHED", "WALKTHROUGH_BOOKED", "UNDER_CONTRACT"}
+
+
+def metro_key(deal: dict[str, Any]) -> tuple[str, str]:
+    city = re.split(r",", str(deal.get("city") or deal.get("market") or ""))[0].strip()
+    return city.title(), str(deal.get("state") or "").strip().upper()
+
+
+def _parse(stamp: Any) -> datetime | None:
+    try:
+        return datetime.fromisoformat(str(stamp)) if stamp else None
+    except ValueError:
+        return None
+
+
+def under_contract(deal: dict[str, Any]) -> bool:
+    return bool(deal.get("accepted_at")) or deal.get("stage") == "UNDER_CONTRACT" or deal.get("status") == "BUYER_HUNT"
+
+
+def active(deal: dict[str, Any], now: datetime) -> bool:
+    """A live seller conversation, an offer or a contract."""
+    if deal.get("stage") in CLOSED:
+        return False
+    if under_contract(deal) or deal.get("stage") in LIVE_STAGES or deal.get("offer_engaged") or deal_ledger.offers_made(deal):
+        return True
+    last = _parse(deal.get("last_seller_at"))
+    return bool(last and now - last <= timedelta(days=ACTIVE_DAYS))
+
+
+def confirmed_buyer(deal: dict[str, Any]) -> bool:
+    """A buyer confirmed this deal: "Confirmed" (anti-circumvention) or a committed number, or the stage moved past BUYER_MATCHED."""
+    if deal.get("stage") in {"BUYER_MATCHED", "WALKTHROUGH_BOOKED", "ASSIGNED_CLOSED"}:
+        return True
+    return any(isinstance(b, dict) and not b.get("withdrawn") and (b.get("anti_circumvention_confirmed") or b.get("committed_price"))
+               for b in (deal.get("buyers") or {}).values())
+
+
+def registry() -> list[dict[str, Any]]:
+    try:
+        from engine import ceo_negotiator
+        return [b for b in ceo_negotiator.load_buyers() if str(b.get("email_verdict") or "SAFE").upper().startswith("SAFE")]
+    except Exception:                                                # noqa: BLE001 - an unreadable registry counts no buyers (fail toward sourcing)
+        return []
+
+
+def _matches(buyer: dict[str, Any], city: str, zips: set[str]) -> bool:
+    text = f"{buyer.get('market') or ''} {buyer.get('box') or ''}".lower()
+    return bool(city and city.lower() in text) or any(z and z in text for z in zips)
+
+
+def metros(now: datetime, deals: dict[str, Any] | None = None, buyers: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """Every active metro with its target, verified buyers on hand, shortfall and deals."""
+    deals = deal_ledger.doc()["deals"] if deals is None else deals
+    buyers = registry() if buyers is None else buyers
+    groups: dict[tuple[str, str], dict[str, Any]] = {}
+    for key, deal in deals.items():
+        if not active(deal, now):
+            continue
+        city, state = metro_key(deal)
+        if not city:
+            continue
+        g = groups.setdefault((city, state), {"metro": city, "state": state, "deals": [], "zips": set(), "contract": False,
+                                              "deal_buyers": set(), "hunting": []})
+        g["deals"].append(key)
+        g["zips"].add(str(deal.get("zip") or "")[:5])
+        g["contract"] |= under_contract(deal)
+        if deal.get("status") == "BUYER_HUNT" and not confirmed_buyer(deal):
+            g["hunting"].append(key)
+        g["deal_buyers"] |= {who.lower() for who, b in (deal.get("buyers") or {}).items()
+                             if "@" in who and isinstance(b, dict) and b.get("qualified") and not b.get("withdrawn")}
+    out = []
+    for g in groups.values():
+        emails = {str(b.get("email") or "").lower() for b in buyers if b.get("email") and _matches(b, g["metro"], g["zips"])}
+        have = len(emails | g["deal_buyers"])
+        target = TARGET_UNDER_CONTRACT if g["contract"] else TARGET_PRE_CONTRACT
+        out.append({"metro": g["metro"], "state": g["state"], "target": target, "have": have, "short": max(0, target - have),
+                    "contract": g["contract"], "deals": sorted(g["deals"]), "hunting": sorted(g["hunting"]),
+                    "zips": sorted(z for z in g["zips"] if z)})
+    out.sort(key=lambda m: (-bool(m["hunting"]), -m["contract"], -m["short"], m["metro"]))
+    return out
+
+
+_MEMO: dict[str, Any] = {}
+
+
+def under_target(now: datetime, *, fresh: bool = False) -> list[dict[str, Any]]:
+    """The active metros below target (memoized 5 minutes per process; the sender asks every tick)."""
+    hit = _MEMO.get("under")
+    if not fresh and hit and abs((now - hit[0]).total_seconds()) < 300:
+        return hit[1]
+    try:
+        rows = [m for m in metros(now) if m["short"] > 0 or m["hunting"]]
+    except Exception:                                                # noqa: BLE001
+        LOGGER.warning("buyer targets unreadable", exc_info=True)
+        rows = []
+    _MEMO["under"] = (now, rows)
+    return rows
+
+
+def hunting_metros(now: datetime) -> set[str]:
+    return {m["metro"].lower() for m in under_target(now) if m["hunting"]}
+
+
+def item_metro_text(item: dict[str, Any]) -> str:
+    return f"{item.get('city') or ''} {item.get('market') or ''} {item.get('hub') or ''}".lower()
+
+
+def prioritize_partners(queue: list[dict[str, Any]], now: datetime) -> list[dict[str, Any]]:
+    """Buyer / partner notes for a metro under target first (stable otherwise)."""
+    hungry = [m["metro"].lower() for m in under_target(now)]
+    if not hungry:
+        return queue
+    return sorted(queue, key=lambda it: not any(h in item_metro_text(it) for h in hungry))
+
+
+def step_back_sellers(queue: list[dict[str, Any]], now: datetime) -> list[dict[str, Any]]:
+    """A metro in BUYER_HUNT: its cold seller e-mails go behind every other metro's (they still go once the rest is sent)."""
+    hunting = hunting_metros(now)
+    if not hunting:
+        return queue
+    return sorted(queue, key=lambda it: any(h in item_metro_text(it) for h in hunting))
+
+
+# -- item 3: BUYER_HUNT ---------------------------------------------------------------------------------------------------------------
+def hunt_trigger(deal: dict[str, Any], text: str = "") -> str:
+    """Why this deal goes to BUYER_HUNT ("" = not yet): the seller accepted, or their number is within $10K of our ceiling."""
+    if deal.get("stage") in CLOSED or confirmed_buyer(deal):
+        return ""
+    if deal.get("accepted_at"):
+        return "accepted"
+    ceiling = 0
+    try:
+        from engine import offer_ladder
+        lad = offer_ladder.compute(deal)
+        ceiling = lad.ceiling if lad.ok else int(deal_ledger.ceiling(deal) or 0)
+    except Exception:                                                # noqa: BLE001
+        ceiling = int(deal_ledger.ceiling(deal) or 0)
+    counter = int(deal_ledger._amount((deal.get("facts") or {}).get("price_floor")) or 0)
+    if ceiling and counter and counter <= ceiling + HUNT_WITHIN:
+        return f"counter ${counter:,} within ${HUNT_WITHIN:,} of the ceiling ${ceiling:,}"
+    return ""
+
+
+def mark_hunt(deal: dict[str, Any], now: datetime, text: str = "") -> bool:
+    """Mutates `deal` (inside a ledger edit). -> True when it just entered BUYER_HUNT."""
+    if deal.get("buyer_hunt_at"):
+        if confirmed_buyer(deal) and deal.get("status") == "BUYER_HUNT":
+            deal.update(status="buyer_confirmed", buyer_hunt_done_at=now.isoformat())
+        return False
+    why = hunt_trigger(deal, text)
+    if not why:
+        return False
+    deal.update(status="BUYER_HUNT", buyer_hunt_at=now.isoformat(), buyer_hunt_why=why, priority=0)
+    return True
+
+
+def tick(now: datetime, *, dry: bool = False) -> dict[str, int]:
+    """Runner hook: puts deals into BUYER_HUNT, alerts once per deal, and runs the buyer blasts for every hunting deal (the metro blast's own
+    gates and 24-hour re-blast decide; engine/acceptance_blast)."""
+    counts = {"hunts": 0, "blasts": 0, "second_blasts": 0, "list_growth": 0, "under_target": 0}
+    entered: list[dict[str, Any]] = []
+    with desk_state.edit(deal_ledger.path(), {"deals": {}}) as data:
+        for deal in data["deals"].values():
+            if mark_hunt(deal, now):
+                entered.append(dict(deal))
+                counts["hunts"] += 1
+    if not dry:
+        from engine import acceptance_blast, desk_alerts
+        for deal in entered:
+            label = ", ".join(str(deal.get(k)) for k in ("street", "city", "state") if deal.get(k)) or deal.get("id")
+            try:
+                desk_alerts.emit("BUYER-HUNT", f"{label}: buyers first",
+                                 f"{label}: {deal.get('buyer_hunt_why')}. The deal is in BUYER_HUNT: buyer blasts, texts and follow-ups go "
+                                 "out every cycle until a buyer confirms, and cold seller e-mail in this metro steps back.")
+            except Exception:                                        # noqa: BLE001
+                pass
+        for key, deal in deal_ledger.doc()["deals"].items():
+            if deal.get("status") == "BUYER_HUNT" and not deal.get("accepted_at") and deal.get("buyer_hunt_at"):
+                for name, value in acceptance_blast.blasts(key, {**deal, "accepted_at": deal["buyer_hunt_at"]}, now).items():
+                    counts[name] = counts.get(name, 0) + value
+    counts["under_target"] = len(under_target(now, fresh=True))
+    return counts
+
+
+RUNNER_HOOKS = {"buyer_targets": tick, "buyer_targets_night": tick}
+
+
+# -- item 5: the digest header ------------------------------------------------------------------------------------------------------
+def digest_header(now: datetime) -> str:
+    """Deals without a confirmed buyer, buyers per metro against target, inspection days left (no street to anyone but the operator)."""
+    lines = ["=== BUYERS FIRST ==="]
+    deals = deal_ledger.doc()["deals"]
+    open_contracts = [(k, d) for k, d in deals.items() if under_contract(d) and d.get("stage") not in CLOSED]
+    no_buyer = [(k, d) for k, d in open_contracts if not confirmed_buyer(d)]
+    days = _inspection_days_left(now)
+    lines.append(f"Deals without a confirmed buyer: {len(no_buyer)} of {len(open_contracts)} accepted / under contract")
+    for key, d in no_buyer[:10]:
+        label = ", ".join(str(d.get(x)) for x in ("street", "city", "state") if d.get(x)) or key
+        left = days.get(key)
+        lines.append(f"  - {label}" + (f": {left} inspection business day(s) left" if left is not None else ": inspection clock not on file"))
+    rows = metros(now, deals)
+    if rows:
+        lines.append("Buyers per metro (have / target):")
+        for m in rows[:12]:
+            flag = "  <- under target" if m["short"] else ""
+            hunt = f", BUYER_HUNT x{len(m['hunting'])}" if m["hunting"] else ""
+            lines.append(f"  - {m['metro']}, {m['state']}: {m['have']} / {m['target']}{hunt}{flag}")
+    if days:
+        soonest = sorted(days.items(), key=lambda kv: kv[1])[:5]
+        lines.append("Inspection days left: " + ", ".join(f"{k[:10]} {v}" for k, v in soonest))
+    return "\n".join(lines)
+
+
+def _inspection_days_left(now: datetime) -> dict[str, int]:
+    try:
+        from engine import emd_tracker
+        rows = emd_tracker.load().get("active_escrows", [])
+        return {str(e.get("deal") or e.get("id")): emd_tracker.days_left(e, now) for e in rows if e.get("effective_date")}
+    except Exception:                                                # noqa: BLE001
+        return {}

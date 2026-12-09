@@ -133,7 +133,7 @@ DEFAULT_INSPECTION_DAYS = 10
 
 
 def inspection_days(escrow: dict[str, Any]) -> int:
-    """v6.0 item 6: the contract's own inspection length (Parklawn: 7 business days). The escrow row wins, then the deal ledger, then 10."""
+    """v6.0 item 6: the contract's own inspection length (e.g. 7 business days). The escrow row wins, then the deal ledger, then 10."""
     n = escrow.get("inspection_days")
     if not n and escrow.get("deal"):
         try:

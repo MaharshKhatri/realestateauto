@@ -19,6 +19,7 @@ from engine.deal_priority import reply_weight
 from engine import anthropic_client as ac                           # noqa: E402
 from engine import auto_negotiator as an                            # noqa: E402
 from engine import ceo_negotiator as ceo                            # noqa: E402
+from engine import digest_header                                    # noqa: E402
 from engine import emd_tracker                                      # noqa: E402
 from engine import priority_directives                              # noqa: E402
 
@@ -99,7 +100,7 @@ def send_if_due(now: datetime, mailer: Callable[[str, str], None] | None = None)
     key = due_slot(now, sent)
     if not key:
         return False
-    (mailer or an._na().mail_self)(f"[CEO-BRIEF] {now.astimezone(ET):%a %m/%d %H:%M}", build(now))
+    (mailer or an._na().mail_self)(f"[CEO-BRIEF] {now.astimezone(ET):%a %m/%d %H:%M}", digest_header.prepend(build(now), now))
     marker.parent.mkdir(parents=True, exist_ok=True)
     marker.write_text(json.dumps({"slot": key}), encoding="utf-8")
     return True

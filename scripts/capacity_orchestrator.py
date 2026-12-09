@@ -231,6 +231,25 @@ def buyer_round(markets: list[str] | None = None) -> list[dict[str, Any]]:
             _run([script, "--partners", "--apply", "--limit", "12", "--json"], 900)]
 
 
+def quick_buyer_round(markets: list[str]) -> list[dict[str, Any]]:
+    """v6.0 item 1: a short sourcing + verification round for the active metros under their buyer target (10 before a contract, 15 after),
+    run every cycle while any is short. Smaller limits and timeouts than the full round, so the cycle stays near 10 minutes."""
+    script = str(ROOT / "scripts" / "enrich_buyers.py")
+    extra = ["--markets", *markets] if markets else []
+    return [_run([script, "--discover", "--apply", "--limit", "8", *extra, "--json"], 300),
+            _run([script, "--registry", "--apply", "--limit", "8", "--json"], 180),
+            _run([script, "--partners", "--apply", "--limit", "6", "--json"], 180)]
+
+
+def metro_shortfall(now: datetime) -> list[dict[str, Any]]:
+    """The active metros below target (engine/buyer_targets); [] when unreadable."""
+    try:
+        from engine import buyer_targets
+        return buyer_targets.under_target(now, fresh=True)
+    except Exception:                                                # noqa: BLE001
+        return []
+
+
 def blitz_round(market: str) -> list[dict[str, Any]]:
     """One runner for a blitz: engine.priority_directives --run (it holds its own lock and exits 0 when another run has it). While that
     flag doesn't exist (argparse exits 2) or the run fails, the buyer round for that market runs here."""
@@ -343,6 +362,10 @@ def tick(now: datetime) -> dict[str, Any]:
         market = str((plan.get("blitz") or {}).get("market") or "").split(",")[0].strip().lower()
         status["last_blitz_at"] = na.utc_iso(now)
         status["last_buyers"] = blitz_round(market)
+    elif short := metro_shortfall(now):                              # v6.0 item 1: every cycle while a metro is short of buyers
+        status["metro_targets"] = [{k: m.get(k) for k in ("metro", "state", "have", "target", "hunting")} for m in short[:12]]
+        status["last_metro_buyers_at"] = na.utc_iso(now)
+        status["last_metro_buyers"] = quick_buyer_round([m["metro"].lower() for m in short[:6]])
     if eligible < plan["target"]:
         night = plan["shift"] == "NIGHT"
         max_new = min(100, plan["target"] - eligible) if (night or eligible < DEAL_FLOOR) else 60

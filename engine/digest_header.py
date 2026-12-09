@@ -1,0 +1,74 @@
+"""v6.0 item 5 + v6.1 items 1, 3 and 7: the block at the top of every digest.
+
+    BUYERS FIRST     deals without a confirmed buyer, buyers per metro against target, inspection days left (engine/buyer_targets)
+    MAILBOXES        each mailbox's sends in the rolling 24 hours against its own cap (scripts/national_autopilot.capacity_lines)
+    TEXTS            the day's Telnyx failure codes (engine/sms_transport.failure_codes)
+    CALLS YOU OWE    every open call request with a one-line script and the deal's numbers (engine/calls_owed)
+
+Each part fails on its own: a section that can't be read prints one "unreadable" line and the digest still goes. The digests are self-mail
+to the operator's own inbox only, so streets and phone numbers may appear here (never in a public log).
+"""
+from __future__ import annotations
+
+import logging
+from datetime import datetime
+from typing import Any, Callable
+
+LOGGER = logging.getLogger(__name__)
+ENABLED = True                     # tests that pin an exact digest body turn it off (conftest)
+
+
+def _buyers(now: datetime) -> list[str]:
+    from engine import buyer_targets
+    return buyer_targets.digest_header(now).splitlines()
+
+
+def _mailboxes(now: datetime) -> list[str]:
+    from engine import auto_negotiator
+    na = auto_negotiator._na()
+    return ["=== MAILBOXES ==="] + na.capacity_lines(na.load_state(), now)
+
+
+def _texts(now: datetime) -> list[str]:
+    from engine import sms_transport
+    codes = sms_transport.failure_codes(now)
+    if not codes:
+        return ["=== TEXTS === no failed or rejected texts in 24 h"]
+    strikes = sum(n for c, n in codes.items() if c in sms_transport.CARRIER_REJECT)
+    return ["=== TEXTS === failure codes in 24 h: " + ", ".join(f"{c} x{n}" for c, n in sorted(codes.items()))
+            + f" (carrier strikes {strikes})"]
+
+
+def _calls(now: datetime) -> list[str]:
+    from engine import calls_owed
+    rows = calls_owed.digest_lines(now)
+    return ["=== " + rows[0] + " ==="] + rows[1:] if rows else ["=== CALLS YOU OWE === none"]
+
+
+SECTIONS: tuple[tuple[str, Callable[[datetime], list[str]]], ...] = (
+    ("BUYERS FIRST", _buyers), ("MAILBOXES", _mailboxes), ("TEXTS", _texts), ("CALLS YOU OWE", _calls))
+
+
+def build(now: datetime, *, sections: tuple[tuple[str, Callable[[datetime], list[str]]], ...] | None = None) -> str:
+    out: list[str] = []
+    for name, fn in sections or SECTIONS:
+        try:
+            out += fn(now)
+        except Exception:                                            # noqa: BLE001 - one bad section never stops a digest
+            LOGGER.warning("digest header section %s failed", name, exc_info=True)
+            out.append(f"=== {name} === unreadable right now")
+    return "\n".join(out)
+
+
+def prepend(body: str, now: datetime) -> str:
+    if not ENABLED:
+        return body
+    head = build(now)
+    return f"{head}\n\n{body}" if body else head
+
+
+def lines(now: datetime) -> list[str]:
+    return build(now).splitlines()
+
+
+__all__: list[Any] = ["build", "prepend", "lines"]

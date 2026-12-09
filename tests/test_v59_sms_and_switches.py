@@ -28,7 +28,8 @@ def test_the_email_soft_opt_out_line_is_unchanged():
 
 
 @pytest.mark.parametrize("name", ["METRO_BLAST_ENABLED", "AUTO_LOI_ENABLED"])
-def test_the_kill_switches_default_off(monkeypatch, name):
+def test_the_kill_switches_default_off_under_the_v59_pin(monkeypatch, name):
+    """v5.9's default (off) is what older fixtures run under (conftest pins it); v6.0's live defaults are in test_v60_switches.py."""
     monkeypatch.delenv(name, raising=False)
     assert kill_switches.enabled(name) is False and kill_switches.allow(name, "test") is False
     monkeypatch.setenv(name, "1")

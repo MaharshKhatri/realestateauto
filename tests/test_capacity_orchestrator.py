@@ -203,3 +203,20 @@ def test_refill_counts_verified_inbox_appends_when_free_sources_add_zero(monkeyp
     assert (counts["appended_deals"], counts["appended_partners"], counts["appended"], counts["eligible_after"]) == (2,1,3,24)
     assert status["last_refill"]["appended"] == 3 and "refill_wait_until" not in status
     assert ("deep_research_error" in counts) == research_down
+
+
+def test_v60_a_metro_under_its_buyer_target_gets_a_quick_round_every_cycle(world, monkeypatch):
+    calls = []
+    monkeypatch.setattr(co, "_run", lambda args, seconds: calls.append((args, seconds)) or {"step": args[0], "exit": 0})
+    monkeypatch.setattr(co, "metro_shortfall", lambda now: [{"metro": "Columbus", "state": "OH", "have": 3, "target": 10, "hunting": []}])
+    monkeypatch.setattr(co, "eligible_now", lambda now, target: 10_000)
+    monkeypatch.setattr(co, "partners_now", lambda now, target=co.PARTNER_TARGET: 10_000)
+    from engine import sms_transport
+    monkeypatch.setattr(sms_transport, "mode", lambda: "off")
+    monkeypatch.setattr(co, "verifier_credits", lambda: {})
+    out = co.tick(at(11))
+    assert out["metro_targets"][0]["metro"] == "Columbus"
+    assert len(calls) == 3 and "--markets" in calls[0][0] and "columbus" in calls[0][0]
+    assert all(seconds <= 300 for _a, seconds in calls)                 # short enough to repeat every cycle
+    co.tick(at(11, 10))
+    assert len(calls) == 6
