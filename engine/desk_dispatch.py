@@ -92,17 +92,18 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False):
             body = outreach_policy.buyer_release(d, booking="I will confirm your proposed time" in body)
         if seller:
             body = outreach_policy.seller_copy(body, d["state"])
-        if cold:
-            op = na.hc.operator()
-            body += "\n\n" + str(op.get("name") or "Maharsh Khatri") + ", " + str(op.get("postal") or "") + "\n" + na.hc.OPT_OUT_LINE
         subject = a["subject"] if cold else thread.get("subject", "")
         if not cold and not subject.lower().startswith("re:"):
             subject = "Re: " + subject
         if not seller:
-            try:
-                outreach_policy.anti_circumvention_guard(body + "\n" + subject, d, b)
+            from engine.anthropic_dispo_brain import teaser_footer
+            try:                                            # our own postal footer is not the property: guard the text above it
+                outreach_policy.anti_circumvention_guard(body.replace(teaser_footer(), "") + "\n" + subject, d, b)
             except ValueError:
                 continue
+        if cold and na.hc.OPT_OUT_LINE not in body:
+            op = na.hc.operator()
+            body += "\n\n" + str(op.get("name") or "Maharsh Khatri") + ", " + str(op.get("postal") or "") + "\n" + na.hc.OPT_OUT_LINE
         if (outreach_policy.cold_error(subject,body) if cold else outreach_policy.copy_error(body + "\n" + subject)) or na.suppression_reason(dest, now):
             continue
         if thread.get("message_id") and any(r.get("in_reply_to") == thread["message_id"] and
