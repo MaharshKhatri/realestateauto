@@ -3143,6 +3143,9 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     hold, waiting on the operator, not read yet, no answer drafted) and the command to clear it. One "[UNANSWERED] N replies waiting" per new batch (each
     message once). A pending non-escalation draft is [UNSENT-DRAFT]'s, not listed here. The count is in /desk, the digest header and the 6:45 PM digest.
     Hook regime "any" = every day (the hook keeps its own hours).
+  - **No repeated texts** (`sms_gateway.repeat_problem`, raised as `SMSDuplicate` at the one reservation point every text passes): never the same body
+    (whitespace / case ignored) to one number within 24 h, and never a second unprompted text (no inbound from them since our last text) to one number
+    within 24 h; failed sends don't count. Older fixtures pin `DUPLICATE_GUARD` off (conftest `_pre_v62_defaults`).
 
 ## Coding standards
 

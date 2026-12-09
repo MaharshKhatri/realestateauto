@@ -85,6 +85,40 @@ class SMSInFlight(SMSError):
     pass
 
 
+class SMSDuplicate(SMSError):
+    """v6.2 step 3a: the same body to the same number inside 24 h, or a second unprompted text to one number inside 24 h."""
+
+
+DUPLICATE_WINDOW = timedelta(hours=24)
+DUPLICATE_GUARD = True                         # tests written before v6.2 (several texts to one number on purpose) pin it off
+
+
+def _norm_body(text: str) -> str:
+    return re.sub(r"\s+", " ", str(text or "")).strip().lower()
+
+
+def repeat_problem(db, phone: str, body: str, now: datetime) -> str:
+    """Why this text must not go (empty = fine): an identical body to this number in 24 h, or (no inbound from them since our last text)
+    a second unprompted text to this number in 24 h. Failed sends don't count."""
+    since = (now - DUPLICATE_WINDOW).astimezone(UTC).isoformat()
+    outs = db.execute(
+        """SELECT h.body, h.at FROM sms_history h LEFT JOIN outbound o ON o.idempotency_key=h.id
+           WHERE h.phone=? AND h.at>=? AND COALESCE(h.direction,'out')='out' AND COALESCE(o.status,'sent') NOT IN ('failed','cancelled')
+           ORDER BY h.at""", (phone, since)).fetchall()
+    if not outs:
+        return ""
+    want = _norm_body(body)
+    if any(_norm_body(r["body"]) == want for r in outs):
+        return "the same text already went to this number in the last 24 hours"
+    last = outs[-1]["at"]
+    replied = db.execute("SELECT 1 FROM inbound WHERE from_phone=? AND received_at>? LIMIT 1", (phone, last)).fetchone()
+    if not replied:
+        replied = db.execute("SELECT 1 FROM sms_history WHERE phone=? AND direction='in' AND at>? LIMIT 1", (phone, last)).fetchone()
+    if not replied:
+        return "a text already went to this number in the last 24 hours and they haven't answered (one unprompted text per 24 hours)"
+    return ""
+
+
 class QuietHoursError(SMSError):
     def __init__(self, retry_after: datetime) -> None:
         super().__init__(f"Recipient quiet hours; retry after {retry_after.isoformat()}")
@@ -1158,6 +1192,9 @@ class ComplianceLedger:
             if suppressed:
                 db.execute("ROLLBACK")
                 raise SMSSuppressed(f"{contact.phone} is on the global DNC ledger")
+            if DUPLICATE_GUARD and (why := repeat_problem(db, contact.phone, body, now)):       # v6.2 step 3a: no duplicate, one unprompted text per 24 h
+                db.execute("ROLLBACK")
+                raise SMSDuplicate(why)
 
             consent = db.execute(
                 "SELECT * FROM consent WHERE phone=?", (contact.phone,)
@@ -2165,6 +2202,7 @@ __all__ = [
     "SMSPermissionError",
     "SMSProvider",
     "SMSRateLimitError",
+    "SMSDuplicate",
     "SMSSuppressed",
     "SendResult",
     "TelnyxProvider",

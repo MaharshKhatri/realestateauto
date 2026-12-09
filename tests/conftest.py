@@ -167,6 +167,19 @@ def _pre_v60_defaults(request):
     mp.undo()
 
 
+@pytest.fixture(autouse=True)
+def _pre_v62_defaults(request):
+    """v6.2 rules that change what older fixtures do on purpose (several texts to one number): tests/test_v62_* run them live."""
+    if request.module.__name__.rpartition(".")[2].startswith("test_v62_"):
+        yield
+        return
+    from engine import sms_gateway
+    mp = pytest.MonkeyPatch()
+    mp.setattr(sms_gateway, "DUPLICATE_GUARD", False)
+    yield
+    mp.undo()
+
+
 @pytest.fixture(autouse=True, scope="module")
 def _pre_buyer_first(request):
     """v5.6 buyer-first pricing (no written seller number above the best confirmed buyer number less $5K) is live in production. The older SMS,
