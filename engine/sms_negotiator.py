@@ -19,6 +19,8 @@ from engine.sms_gateway import InboundMessage, classify_inbound_text
 
 LOGGER = logging.getLogger(__name__)
 
+PRINCIPAL_LINE = "I'm an investor buying as a principal and I close through a local title company."
+LICENSE_LINE = "I'm not a licensed agent; I'm buying for myself or an investment partner."
 SELLER_NET_ASK = ("Understood, the seller is firm on price. What's the lowest number the seller needs to net on an as-is cash close, "
                   "so I only come back with a price that works?")
 SMS_TERMS = ("Reply Confirmed if you'll work through Khatri Acquisitions on this deal and won't contact "
@@ -96,6 +98,8 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False):
             return "binding action or private access code"
         if _repeated(body, history):
             return "repeats an earlier outbound"
+        if re.search(r"\blocal partners?\b|\bpartners? and title\b|verify (?:my |our )?partner'?s? licen[cs]e", body, re.I):
+            return "claims local partners or a partner license we can't verify"
         if local:
             return ""
         if buyer and not fixed and (EMAIL.search(body) or media_analyzer.URL.search(body)
@@ -110,7 +114,7 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False):
         for pattern, expected, label in (
             (_SHOWINGTIME, r"showing\s*time", "ShowingTime"),
             (_REPRESENTATION, r"principal|unrepresented|my own behalf", "representation"),
-            (_LICENSE, r"confirm|check|verify", "real-estate license"),
+            (_LICENSE, r"not a licensed|buying for myself|principal", "real-estate license"),
             (_ID, r"\bID\b|driver'?s? license", "photo ID"),
             (_CALL_REQUEST, r"call|phone", "callback"),
             (_IDENTITY, r"maharsh|khatri|investor|principal", "identity"),
@@ -140,7 +144,9 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False):
         ac.SANDBOX_RULE + "\nWrite only the next SMS from Maharsh Khatri, Khatri Acquisitions, an unrepresented "
         "direct cash investor. Answer every question in the latest inbound before ONE concrete closing action. "
         "Use at most 3 short sentences, 300 GSM-7 characters, no emojis, no footer. Answer location honestly: "
-        "we work with local partners and title where we buy, without claiming to be physically based there. "
+        "say \"I'm an investor buying as a principal and I close through a local title company.\" without claiming to be "
+        "physically based there or to have local partners. For a license question say \"I'm not a licensed agent; I'm buying "
+        "for myself or an investment partner.\" "
         "Welcome introductions and route photo ID to the verified listing contact or partner; do not conflate it with licensing. "
         "Acknowledge a firm ask first; present only the computed non-binding cash-as-is offer or stay on file as a backup. "
         "Cite a verified walkthrough without re-asking. Never invent repairs, licensing, funding, a sent email or a booking. "
@@ -325,7 +331,7 @@ def _seller(message, deal_id, history=()):
         clause = ""
     if any(action.get("kind") == "booking_confirmed" and action.get("trigger") == event
            for action in deal.get("actions", {}).values()):
-        return Reply(("Thanks, that time is confirmed. I'll let my local partner know.",
+        return Reply(("Thanks, that time is confirmed. I'll let my buying partner know.",
                       "Perfect, thanks. I'll pass along the confirmed time."), deal_id, confirm_booking=True), facts
     last_offer = max((deal.get("sms_counters") or {}).values(), default=0)
     provided_email = EMAIL.search(text)
@@ -357,14 +363,14 @@ def _seller(message, deal_id, history=()):
         market = sms_copy.compact(_market(deal))
         opening = "I'm Maharsh Khatri with Khatri Acquisitions, a direct cash investor."
         if _LOCATION.search(text):
-            opening += f" I work with local partners and title{(' in ' + market) if market else ''}."
+            opening += " " + PRINCIPAL_LINE
     elif _PARTNER.search(text):
         opening = "Sounds good."
         step = "Could you loop your partner in or share the best number to reach them?"
     elif _REPRESENTATION.search(text):
         opening = "I'm an unrepresented principal buyer, so no buyer-agent commission is needed."
     elif _LICENSE.search(text):
-        opening = "I'll verify my partner's license status before the walkthrough."
+        opening = LICENSE_LINE
     elif _CALL_REQUEST.search(text):
         opening = "I'll pass along your request for a call."
         step = "What time is best to reach you?"
@@ -582,7 +588,7 @@ def _booking(gateway, message, reply):
         if not anchor or now - anchor.received_at >= timedelta(hours=24) or when <= now:
             return
         key = key_for(message) + "-book-seller"
-        body = f"Could my local partner walk it {when:%A at %I:%M %p} local time?".replace(" at 0", " at ")
+        body = f"Could my buying partner walk it {when:%A at %I:%M %p} local time?".replace(" at 0", " at ")
         # Save the expected acknowledgment before dispatch to handle a seller who replies immediately.
         with desk_state.edit(ledger.path(), {"deals": {}}) as doc:
             current = doc["deals"][reply.deal_id]

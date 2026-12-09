@@ -71,7 +71,7 @@ def test_ali_floor_and_listing_photos_are_not_reasked(ai):
 @pytest.mark.parametrize(("message", "needle"), [
     ("Can you book through ShowingTime?", "ShowingTime"),
     ("Are you working with an agent?", "unrepresented principal buyer"),
-    ("Is he a licensed agent?", "verify"),
+    ("Is he a licensed agent?", "I'm not a licensed agent; I'm buying for myself or an investment partner."),   # v5.6 item 7
     ("What offer do you have in mind?", "$49,000"),
     ("It's already under contract.", "backup"),
     ("Have them call me.", "call"),
@@ -92,7 +92,7 @@ def test_claude_seller_replies_have_context_and_grounded_fallback(live, monkeypa
     assert needle in body
     assert sms_copy.gsm_length(body) <= 240
     assert message in mock[0] and "offer_range" in mock[0]
-    assert "licensed agent" not in body and "deposit" not in body
+    assert "I am a licensed agent" not in body and "deposit" not in body
 
 
 def test_claude_can_compose_new_sms_and_cannot_repeat(live, monkeypatch):

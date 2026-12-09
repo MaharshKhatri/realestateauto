@@ -18,7 +18,7 @@ from test_v52_autonomous_sms import NOW, SELLER, live, seller_deal
 
 @pytest.mark.parametrize("prompt,response", [
     ("Are you located in Detroit? Are you an investor?",
-     "I'm a direct cash investor working with local partners and title in Detroit. Would Thursday at 2 PM work to walk it?"),
+     "I'm an investor buying as a principal and I close through a local title company. Would Thursday at 2 PM work to walk it?"),
     ("Who are you with?", "I'm Maharsh Khatri with Khatri Acquisitions, a direct cash investor. Would Thursday at 2 PM work for a walkthrough?"),
     ("I will connect you with my business partner", "Sounds good. Could you loop your partner in here so we can set a walkthrough?"),
 ])
