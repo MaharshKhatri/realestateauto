@@ -1,7 +1,7 @@
 """Tie a real inbound message to one deal before it can change or release anything."""
 import re
 
-from engine import anthropic_client as ac, bandit_optimizer, deal_ledger as ledger, desk_state, dispo_research
+from engine import anthropic_client as ac, bandit_optimizer, deal_ledger as ledger, desk_state, dispo_research, seller_net
 from engine.auto_negotiator import core_text
 from engine import media_analyzer
 from engine.outreach_policy import clean
@@ -101,6 +101,8 @@ def ingest_relay(inb, now):
         ledger.apply_message(current, who=who, role=role, text=copy, message_id=inb.message_id,
                              now=inb.date, queue_buyer_reply=False)
         if role == "seller":
+            if ledger.facts(copy).get("price_floor") and seller_net.decide(current, inb.date)["kind"] == "call_now":   # v5.6
+                current["seller_net_alert_pending"] = True
             if previous:
                 current["seller_thread"] = previous
             if MOTIVATED.search(copy):
@@ -108,7 +110,8 @@ def ingest_relay(inb, now):
         else:
             buyer_evidence(current["buyers"].get(who, {}), copy, inb.message_id)
     if role == "seller":
-        from engine.sms_negotiator import _counter
+        from engine.sms_negotiator import _counter, send_seller_net_alert
+        send_seller_net_alert(key)
         if (price := _counter(current, copy, now)) and offer_letter.eligible(current, copy, price):
             offer_letter.enqueue(key, current.get("agent_email"), price, now)
     else:
@@ -201,6 +204,8 @@ def observe(inb, rec, history, now, *, triaged=None):
             buyer_evidence(d["buyers"].get(inb.sender, {}), core, inb.message_id)
         else:
             from engine import outreach_policy
+            if ledger.facts(core).get("price_floor") and seller_net.decide(d, inb.date)["kind"] == "call_now":   # v5.6: their net -> call
+                d["seller_net_alert_pending"] = True
             if MOTIVATED.search(core):
                 d.update(motivated_seller=True, priority=0)
             when = ledger.slot(core, inb.date, outreach_policy.zone_for(d))
@@ -209,6 +214,9 @@ def observe(inb, rec, history, now, *, triaged=None):
                 if d.get("stage") in ledger.STAGES[:3]:
                     d["stage"] = "WALKTHROUGH_OPEN"
         actions = [a for a in d.get("actions", {}).values() if a["trigger"] == inb.message_id]
+    if role != "buyer":
+        from engine.sms_negotiator import send_seller_net_alert
+        send_seller_net_alert(key)
     if d.get("agent_phone"):
         from engine import sms_transport
         sms_transport.bind(d["agent_phone"],key,"seller",d.get("agent_email",""))

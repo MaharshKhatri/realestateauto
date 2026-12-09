@@ -12,7 +12,7 @@ from difflib import SequenceMatcher
 
 from engine import (
     ai_negotiator, anthropic_client as ac, anthropic_dispo_brain as brain, deal_ledger as ledger,
-    deal_underwriting, desk_alerts, desk_state, media_analyzer, offer_letter, outreach_policy, photo_packer, sms_copy,
+    deal_underwriting, desk_alerts, desk_state, media_analyzer, offer_letter, outreach_policy, photo_packer, seller_net, sms_copy,
     sms_transport as transport,
 )
 from engine.sms_gateway import InboundMessage, classify_inbound_text
@@ -72,6 +72,21 @@ def _repeated(body, history):
     current = normalize(body)
     return any(current == previous or SequenceMatcher(None, current, previous, autojunk=False).ratio() >= .83
                for row in history if row["direction"] == "out" and (previous := normalize(row["body"])))
+
+
+def send_seller_net_alert(deal_id):
+    """The [CALL-NOW] for a seller net inside our ceiling, sent after the ledger edit (never under its lock). Cleared once sent."""
+    deal = ledger.doc()["deals"].get(deal_id) or {}
+    if not deal.get("seller_net_alert_pending"):
+        return False
+    floor, ceiling = int(ledger._amount(deal.get("seller_floor"))), int(ledger.ceiling(deal) or 0)
+    try:
+        seller_net.alert(deal, {"kind": "call_now", "script": seller_net.call_script(deal, floor, ceiling)})
+    except Exception:                                          # noqa: BLE001 - kept pending: the next message retries it
+        return False
+    with desk_state.edit(ledger.path(), {"deals": {}}) as doc:
+        doc["deals"].get(deal_id, {}).pop("seller_net_alert_pending", None)
+    return True
 
 
 def mark_buyers_first(deal_id, now):
@@ -302,6 +317,9 @@ def _seller(message, deal_id, history=()):
                 if facts.get("price_floor") and ledger.STAGES.index(deal["stage"]) < ledger.STAGES.index("FLOOR_CONFIRMED"):
                     deal["stage"] = "FLOOR_CONFIRMED"
                 deal["priority"] = 0
+        net = seller_net.decide(deal, now) if learned.get("price_floor") else {"kind": ""}   # v5.6: their net -> call or one polite pass
+        if net["kind"] == "call_now":
+            deal["seller_net_alert_pending"] = True
         explicit_slot = ledger.slot(text, now, outreach_policy.zone_for(deal))
         previous_slot = deal.get("sms_walkthrough_slot")
         confirmed = (explicit_slot and "?" not in text and re.search(
@@ -313,6 +331,9 @@ def _seller(message, deal_id, history=()):
                 deal["stage"] = "WALKTHROUGH_OPEN"
         if was_closed or deal.get("sms_suppressed_at"):
             return None, facts
+        if net["kind"] == "polite_pass" and not deal.get("polite_pass_sent_at"):
+            deal["polite_pass_sent_at"] = now.isoformat()
+            return Reply((seller_net.POLITE_PASS,), deal_id), facts
         if deal["stage"] == "DEAD" or ai_negotiator.each_statement(text, UNAVAILABLE):
             if deal["stage"] != "DEAD":
                 # Another buyer's contract is not an assignable deal in our disposition inventory.
@@ -689,6 +710,7 @@ def handle(gateway, envelope):
             if selected.get("state") in transport.sourcing.SMS_BARRED_STATES:
                 return
             reply, facts = _seller(message, selected["id"], history)
+            send_seller_net_alert(selected["id"])               # v5.6: outside the ledger lock
         elif is_buyer or not sellers and (brain.has_buy_box(message.text) or re.search(
             r"\b(?:deals|investor)\b", message.text, re.I
         )):

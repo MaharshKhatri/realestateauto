@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from engine import anthropic_client as ac, deal_ledger, media_analyzer
+from engine import anthropic_client as ac, deal_ledger, media_analyzer, seller_net
 from engine import auto_negotiator as an
 from engine import negotiator_spec as spec
 from engine import push_notify
@@ -1608,7 +1608,11 @@ def _fallback(c, verdict, rng, *, always=True):
         else:
             reply = f"Thanks for sending the property materials. {walk}"
     elif ready and (price or known.get("price_floor")) and (pushback or not wanted):
-        reply = "I can't make it work at the seller's number on an as-is cash close. Please keep me in mind if the price changes."
+        if c.deal.get("polite_pass_sent_at"):                    # v5.6: one polite pass per deal; the 21-day check-in follows
+            return None
+        reply = seller_net.POLITE_PASS if c.deal.get("seller_floor_outcome") == "polite_pass" else (
+            "I can't make it work at the seller's number on an as-is cash close. Please keep me in mind if the price changes.")
+        seller_net.mark_pass(c.deal.get("id"), c.now)
     elif ready and (price or known.get("price_floor")):
         reply = f"I have the seller's number for an as-is cash review. {walk}"
     elif access:
