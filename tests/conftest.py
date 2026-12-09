@@ -149,3 +149,20 @@ def _pre_throughput(monkeypatch, request):
     if request.node.get_closest_marker("live_throughput"):
         return
     monkeypatch.setitem(settings(), "throughput", {**(settings().get("throughput") or {}), "enabled": False})
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _pre_buyer_first(request):
+    """v5.6 buyer-first pricing (no written seller number above the best confirmed buyer number less $5K) is live in production. The older SMS,
+    negotiator and golden-case fixtures were written before it and test the offer mechanics; every tests/test_v56_*.py module (or a module with
+    `pytestmark = pytest.mark.live_buyer_first`) runs it live. Module-scoped so module-scoped fixtures (the golden replay) see it too."""
+    marks = getattr(request.module, "pytestmark", [])
+    marks = marks if isinstance(marks, list) else [marks]
+    if request.module.__name__.rpartition(".")[2].startswith("test_v56_") or any(m.name == "live_buyer_first" for m in marks):
+        yield
+        return
+    from engine import deal_ledger
+    mp = pytest.MonkeyPatch()
+    mp.setattr(deal_ledger, "BUYER_FIRST", False)
+    yield
+    mp.undo()

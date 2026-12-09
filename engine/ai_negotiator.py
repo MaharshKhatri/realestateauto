@@ -1571,6 +1571,9 @@ def _fallback(c, verdict, rng, *, always=True):
     walk = f"Would {when} work for a walkthrough?"
     numbers, action = [], "SEND_PRICE_FREE_REPLY"
     wanted = _working_counter(c, price or known.get("price_floor")) if ready else None
+    buyer_first = bool(wanted and deal_ledger.buyer_first_block(c.deal, wanted))    # v5.6: no confirmed buyer number less our fee behind it
+    if buyer_first:
+        wanted = None
     if backup:
         reply = "Please keep me in mind as a cash backup if the current contract falls through."
         action = "OFFER_BACKUP"
@@ -1592,6 +1595,11 @@ def _fallback(c, verdict, rng, *, always=True):
                  "I'm an unrepresented principal buyer, so there's no buyer-agent commission to split or repairs for the seller to make. "
                  f"{NON_BINDING} Would you present that number to the seller?")
         numbers, action = [wanted], "SEND_BEST_AND_FINAL" if our_offer else "SEND_OPENING"
+    elif buyer_first and (wants_offer or number_requested or pushback or price):
+        reply = deal_ledger.buyer_first_reply(c.deal)
+        from engine.sms_negotiator import mark_buyers_first      # noqa: PLC0415 - sms_negotiator imports this module
+        if c.deal.get("id"):
+            mark_buyers_first(c.deal["id"], c.now)
     elif media:
         if known.get("photos_external"):
             reply = walk if known.get("occupancy") else "I can use the listing photos. Is it vacant or occupied?"

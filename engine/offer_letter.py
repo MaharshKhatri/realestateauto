@@ -42,7 +42,7 @@ def ineligible_reason(deal, text, price=None):
         return "price_above_ceiling"
     if price in deal_ledger.rejected_prices(deal):
         return "price_already_rejected"
-    return ""
+    return deal_ledger.buyer_first_block(deal, price)          # v5.6: a confirmed buyer number, less our $5K fee floor, backs every written offer
 
 
 def generate(deal, price, now):

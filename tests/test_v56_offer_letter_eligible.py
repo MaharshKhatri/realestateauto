@@ -5,7 +5,9 @@ import pytest
 from engine import offer_letter
 
 DEAL = {"id": "d1", "street": "751 Sunbury Rd", "state": "OH", "underwriting": {"flip_max": 100000},
-        "facts": {"occupancy": "vacant", "systems_condition": "new roof", "photos_available": True}}
+        "facts": {"occupancy": "vacant", "systems_condition": "new roof", "photos_available": True},
+        # v5.6 item 16: a confirmed buyer number ($100K, so written offers up to $95K) backs every written offer
+        "buyers": {"buyer@fundco.example.test": {"anti_circumvention_confirmed": True, "committed_price": 100000}}}
 
 
 @pytest.mark.parametrize("text", ["Please send your written offer to me.", "Email the offer to agent@example.test",

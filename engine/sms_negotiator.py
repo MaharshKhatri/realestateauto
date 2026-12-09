@@ -74,6 +74,13 @@ def _repeated(body, history):
                for row in history if row["direction"] == "out" and (previous := normalize(row["body"])))
 
 
+def mark_buyers_first(deal_id, now):
+    """v5.6: the seller wants a number we can't back with a confirmed buyer: the dispo tick pitches this deal's buyers first."""
+    with desk_state.edit(ledger.path(), {"deals": {}}) as doc:
+        if deal_id in doc["deals"]:
+            doc["deals"][deal_id].setdefault("buyers_first_at", now.isoformat())
+
+
 def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False):
     deal = deal or {}
     evidence = [*(row["body"] for row in history if row["direction"] == "in"), inbound, str(facts), str(deal)]
@@ -394,6 +401,9 @@ def _seller(message, deal_id, history=()):
                    "I'm still interested as a cash backup if there's room on price. Would the seller keep the offer on file?")
         return Reply(options, deal_id, offer_email=offer_email, offer_price=value), facts
     if value and ready and not explicit_slot and not (_SHOWINGTIME.search(text) or _LICENSE.search(text) or _CALL_REQUEST.search(text)):
+        if ledger.buyer_first_block(deal, value):              # v5.6 buyer-first: no confirmed buyer number (less our fee) behind it -> no number
+            mark_buyers_first(deal_id, now)
+            return Reply((" ".join(filter(None, (opening, ledger.buyer_first_reply(deal)))),), deal_id), facts
         offer = f"Could the seller consider ${value:,} cash as-is with a 10-14 day close? Non-binding, subject to a walkthrough."
         if facts.get("occupancy") in {"rented", "tenant occupied", "tenant-occupied"} and not opening:
             opening = "A tenant in place works for me."

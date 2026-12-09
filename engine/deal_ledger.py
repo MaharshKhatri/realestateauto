@@ -96,6 +96,41 @@ def rejected_prices(deal):
     return {int(_amount(v)) for v in (deal.get("rejected_offers") or {}).values() if _amount(v)}
 
 
+# v5.6 buyer-first pricing: no written seller offer above the best CONFIRMED buyer number less our fee floor. A confirmed number = a buyer who agreed
+# not to go around us (anti_circumvention_confirmed) and committed a price in writing (committed_price), not withdrawn.
+FEE_FLOOR = 5_000
+BUYER_FIRST = True                     # live everywhere; tests/conftest.py pins it off only for fixtures written before v5.6
+BUYER_FIRST_NET_ASK = "Before I put a number in writing, what does the seller need to net on an as-is cash close?"
+BUYER_FIRST_HOLD = "Thanks, I have the seller's number. I'm finalizing my as-is numbers now and will come back with a written offer."
+
+
+def best_buyer_number(deal):
+    return max((int(_amount(b.get("committed_price"))) for b in (deal.get("buyers") or {}).values()
+                if b.get("anti_circumvention_confirmed") and not b.get("withdrawn") and _amount(b.get("committed_price"))), default=0)
+
+
+def buyer_cap(deal):
+    best = best_buyer_number(deal)
+    return best - FEE_FLOOR if best else 0
+
+
+def buyer_first_block(deal, price):
+    """"" when a written seller number at `price` is allowed; else "no_confirmed_buyer_number" / "above_buyer_number_less_fee"."""
+    if not BUYER_FIRST:
+        return ""
+    best = best_buyer_number(deal)
+    if not best:
+        return "no_confirmed_buyer_number"
+    if int(_amount(price)) > best - FEE_FLOOR:
+        return "above_buyer_number_less_fee"
+    return ""
+
+
+def buyer_first_reply(deal):
+    """The seller reply while no buyer number backs a written offer: ask the net, or (net known) say the numbers are being finalized."""
+    return BUYER_FIRST_HOLD if (deal.get("facts") or {}).get("price_floor") else BUYER_FIRST_NET_ASK
+
+
 def property_record(deal):
     street = str(deal.get("street") or "").strip()
     return bool(re.match(r"^\d{1,7}[A-Za-z]?(?:[-/]\d+)?\s+\S+", street)

@@ -989,7 +989,8 @@ def tick(now, *, dry=False, limit=3):
         contacts = registry()
         na = _na()
         source = ledger.doc()["deals"]
-        ordered = sorted(source.values(),key=lambda d:(d.get("priority",9),d.get("last_tick") or "",-d.get("ev",0)))
+        ordered = sorted(source.values(),key=lambda d:(not (d.get("buyers_first_at") and not ledger.best_buyer_number(d)),   # v5.6: buyers first
+                                                    d.get("priority",9),d.get("last_tick") or "",-d.get("ev",0)))
         for deal in [d for d in ordered if d.get("stage") not in ("DEAD","ASSIGNED_CLOSED")][:limit]:
             key = deal["id"]
             if not deal.get("seller_thread"):
