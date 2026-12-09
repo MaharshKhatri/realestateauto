@@ -27,12 +27,16 @@ def test_the_drain_fills_more_mailboxes_in_one_cycle_through_the_same_gates(na, 
     monkeypatch.setattr(na, "now_et", lambda: clock["now"])
     monkeypatch.setattr(na, "_drain_sleep", lambda s: clock.__setitem__("now", clock["now"] + timedelta(seconds=s)))
     monkeypatch.setattr(na, "poll_due", lambda st, now: False)
-    monkeypatch.setattr(na, "SEND_DRAIN_SECONDS", 400)
+    monkeypatch.setattr(na, "SEND_DRAIN_SECONDS", 2000)
     first = na.tick_send(clock["now"], queue=q, st=na.load_state(), rng=random.Random(3))
     assert first["action"] == "sent"
     more = na.drain_sends(q, [], None)
     accounts = {first["account"], *(r["account"] for r in more)}
-    assert len(more) == na.SEND_DRAIN_MAX and len(accounts) == 1 + na.SEND_DRAIN_MAX   # each from a different mailbox (8-12 min per mailbox)
+    assert len(more) == na.SEND_DRAIN_MAX and len(accounts) == len(na.load_accounts())   # every mailbox used (v5.8: then it waits a gap)
+    st = na.load_state()
+    for box in accounts:                                                     # each mailbox still keeps its 8-12 minute spacing
+        own = sorted(r["_ts"] for r in na.all_sends(st) if na.rec_account(r) == box)
+        assert all((b - a).total_seconds() >= na.GAP_SECONDS[0] for a, b in zip(own, own[1:]))
     sends = [r["_ts"] for r in na.all_sends(na.load_state())]
     gaps = [(b - a).total_seconds() for a, b in zip(sorted(sends), sorted(sends)[1:])]
     assert min(gaps) >= na.GLOBAL_GAP_SECONDS[0]                             # the fleet-wide gap still holds between any two sends

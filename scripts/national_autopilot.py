@@ -2225,13 +2225,41 @@ def choose_mailbox(track: str | None, usable: list[Account], used: dict[str, int
     return min(cands, key=lambda a: (not a.primary, a.partner_first, used[a.id] / caps[a.id]))      # deals: primary first, partner-first mailboxes last
 
 
-def fair_share_mailbox(usable, used, caps, *, fragile=(), to="", last_sent=None):
-    """Use the lowest ratio of actual sends to current capacity; break ties by oldest send."""
+FLEET_COLD_WINDOW = ((8, 30), (17, 30))   # a fleet of 10+ mailboxes sends cold mail only inside this (tick_send)
+
+
+def cold_window_end(now: datetime, fleet: int) -> datetime | None:
+    """When today's cold window closes (Eastern), or None when it is closed all day."""
+    hours = cold_hours(now)
+    if hours is None:
+        return None
+    end = hours[1]
+    if fleet >= 10:
+        end = min(end, now.astimezone(ET).replace(hour=FLEET_COLD_WINDOW[1][0], minute=FLEET_COLD_WINDOW[1][1], second=0, microsecond=0))
+    return end
+
+
+def fill_urgency(room: int, now: datetime | None, end: datetime | None) -> float:
+    """v5.8 item 9: how far a mailbox is behind the pace that fills its OWN cap before the cold window closes: its room ÷ the sends its
+    8-12 minute gap still allows (at the average 10 minutes). >= 1 means it must send at every gap from now on or it ends under its cap."""
+    if room <= 0:
+        return 0.0
+    if now is None or end is None:
+        return 0.0
+    minutes = (end - now.astimezone(ET)).total_seconds() / 60
+    slots = max(1, int(minutes // (sum(GAP_SECONDS) / 2 / 60)) + 1)
+    return room / slots
+
+
+def fair_share_mailbox(usable, used, caps, *, fragile=(), to="", last_sent=None, now=None, end=None):
+    """The mailbox furthest behind the pace that fills its own cap by the window's close (fill_urgency, v5.8), then the lowest ratio of
+    actual sends to current capacity; ties by oldest send. No cap or gap changes: only which ready mailbox goes first."""
     last_sent = last_sent or {}
     candidates = [a for a in usable if caps.get(a.id, 0) > used.get(a.id, 0)
                   and (not to or a.id not in fragile or free_webmail(to))]
     return min(candidates, default=None,
-               key=lambda a: (used.get(a.id, 0) / caps[a.id], last_sent.get(a.id) or "", not a.primary, a.id))
+               key=lambda a: (-round(fill_urgency(caps[a.id] - used.get(a.id, 0), now, end), 3),
+                              used.get(a.id, 0) / caps[a.id], last_sent.get(a.id) or "", not a.primary, a.id))
 
 
 def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: dict[str, Any] | None = None,
@@ -2290,6 +2318,7 @@ def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: d
         else:
             soon = min((g for g in gap_wait.values() if g), default=now.astimezone(timezone.utc))
             why = f"every mailbox with room is inside its 8-12 minute gap (next one ready {soon.astimezone(ET).strftime('%-I:%M:%S %p')} ET)"
+            return {"action": "wait", "why": why, "ready_at": utc_iso(soon)}             # v5.8: the drain may wait for it
         return {"action": "wait", "why": why}
     queue = queue if queue is not None else load_queue()
     partner_queue = partner_queue if partner_queue is not None else load_partner_queue()
@@ -2372,7 +2401,8 @@ def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: d
     if len(accounts) >= 10:
         eligible = [a for a in usable if track != "partner" or partner_used_by[a.id] < PARTNER_PER_ACCOUNT]
         sender = fair_share_mailbox(eligible, used, caps, fragile=fragile, to=str(item.get("to") or ""),
-                                    last_sent={a.id: acct_state(st, a.id).get("last_smtp_accept") for a in eligible})
+                                    last_sent={a.id: acct_state(st, a.id).get("last_smtp_accept") for a in eligible},
+                                    now=now, end=cold_window_end(now, len(accounts)))
     else:
         sender = choose_mailbox(track, usable, used, caps, partner_used_by, hold_pools=partner_hungry and primary_resting,
                                 to=str(item.get("to") or ""), fragile=fragile)
@@ -5713,8 +5743,8 @@ def reply_pass_busy():
         return True
 
 
-SEND_DRAIN_SECONDS = 150               # v5.6: after a send, keep sending inside the same cycle for up to this long ...
-SEND_DRAIN_MAX = 3                     # ... at most this many more, each after the fleet-wide gap (45-100 s), until the next poll is due
+SEND_DRAIN_SECONDS = 270               # v5.6 (v5.8: 150 -> 270, just under the 5-minute poll): after a send, keep sending in this cycle ...
+SEND_DRAIN_MAX = 6                     # ... at most this many more, each after the fleet-wide gap (45-100 s), until the next poll is due
 _drain_sleep: Callable[[float], None] = time.sleep
 
 
@@ -5736,6 +5766,12 @@ def drain_sends(queue: list[dict[str, Any]], partners: list[dict[str, Any]], sta
         if wait:
             _drain_sleep(wait + 1)
         res = tick_send(now_et(), queue=queue, st=load_state(), start_at=start_at, partner_queue=partners)
+        ready_at = parse_iso((res or {}).get("ready_at"))
+        if (res or {}).get("action") == "wait" and ready_at:   # v5.8: only a per-mailbox gap stands in the way: wait it out if it fits
+            gap = max(0.0, (ready_at - now_et().astimezone(timezone.utc)).total_seconds())
+            if time.monotonic() + gap + 1 <= deadline and not poll_due(load_state(), now_et() + timedelta(seconds=gap + 1)):
+                _drain_sleep(gap + 1)
+                res = tick_send(now_et(), queue=queue, st=load_state(), start_at=start_at, partner_queue=partners)
         if (res or {}).get("action") != "sent":
             break
         log(f"tick (drain): {res}")
