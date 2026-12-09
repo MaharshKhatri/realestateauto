@@ -403,7 +403,8 @@ def test_the_wake_clock_sees_a_sleep_and_a_late_cycle_but_not_a_normal_one(na):
     t["wall"], t["mono"] = 3600.0, 30.0                                            # the process clock stood still: asleep
     assert clock.tick(20) == 3575.0
     t["wall"], t["mono"] = 5000.0, 1430.0                                          # both ran, far past the expected cycle
-    assert clock.tick(20) == 1400.0
+    # v5.6: a slow cycle (both clocks ran) is not a sleep: no settle; it is reported as a slow cycle instead (Dec 8: 11 false "woke after")
+    assert clock.tick(20) == 0.0 and clock.slow == 1380.0
 
 
 def test_waking_never_bursts_inboxes_are_read_first_then_normal_spacing(na, monkeypatch):

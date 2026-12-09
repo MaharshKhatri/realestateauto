@@ -4677,15 +4677,19 @@ class WakeClock:
     def __init__(self, wall: Callable[[], float] = time.time, mono: Callable[[], float] = time.monotonic):
         self.wall, self.mono = wall, mono
         self.last: tuple[float, float] | None = None
+        self.slow = 0.0                                         # seconds the last cycle ran past the expected one (not a sleep)
 
     def tick(self, expected: float) -> float:
-        """Seconds slept since the last tick (0.0 = no jump)."""
+        """Seconds slept since the last tick (0.0 = no jump). v5.6: only a real sleep counts: the wall clock ran on while the process clock
+        (time.monotonic, which stops during a suspend on macOS and Linux) did not. A slow cycle, where both clocks ran, is not a sleep: on Dec 8
+        the VM logged 11 such "woke after 10-16 minutes asleep" and each one held every mailbox for a 3-10 minute settle."""
         w, m = self.wall(), self.mono()
         prev, self.last = self.last, (w, m)
         if prev is None:
             return 0.0
         wall_gap, mono_gap = w - prev[0], m - prev[1]
-        return wall_gap if (wall_gap - mono_gap > WAKE_SKEW_SECONDS or wall_gap > expected + WAKE_GAP_SECONDS) else 0.0
+        self.slow = max(0.0, mono_gap - expected) if mono_gap > expected + WAKE_GAP_SECONDS else 0.0
+        return wall_gap if wall_gap - mono_gap > WAKE_SKEW_SECONDS else 0.0
 
 
 def note_wake(st: dict[str, Any], now: datetime, slept_seconds: float, rng: random.Random | None = None) -> None:
@@ -5698,6 +5702,36 @@ def reply_pass_busy():
         return True
 
 
+SEND_DRAIN_SECONDS = 150               # v5.6: after a send, keep sending inside the same cycle for up to this long ...
+SEND_DRAIN_MAX = 3                     # ... at most this many more, each after the fleet-wide gap (45-100 s), until the next poll is due
+_drain_sleep: Callable[[float], None] = time.sleep
+
+
+def drain_sends(queue: list[dict[str, Any]], partners: list[dict[str, Any]], start_at: datetime | None) -> list[dict[str, Any]]:
+    """v5.6 item 23: on Dec 8 one send per 6-10 minute cycle left the 11 mailboxes at 108 of ~282. After a send this waits out the fleet-wide
+    gap (st["next_send_after"]) and asks tick_send again: the same caps, per-mailbox 8-12 minute gaps, cold window and gates decide. It stops at
+    the first non-send, when the next inbox poll is due, or after SEND_DRAIN_SECONDS. No cap is raised."""
+    sent: list[dict[str, Any]] = []
+    deadline = time.monotonic() + SEND_DRAIN_SECONDS
+    for _ in range(SEND_DRAIN_MAX):
+        st = load_state()
+        now = now_et()
+        if poll_due(st, now) or regime(now) != "business":
+            break
+        nxt = parse_iso(st.get("next_send_after"))
+        wait = max(0.0, (nxt - now.astimezone(timezone.utc)).total_seconds()) if nxt else 0.0
+        if time.monotonic() + wait > deadline:
+            break
+        if wait:
+            _drain_sleep(wait + 1)
+        res = tick_send(now_et(), queue=queue, st=load_state(), start_at=start_at, partner_queue=partners)
+        if (res or {}).get("action") != "sent":
+            break
+        log(f"tick (drain): {res}")
+        sent.append(res)
+    return sent
+
+
 def one_cycle(start_at: datetime | None) -> dict[str, Any]:
     now = now_et()
     st = load_state()
@@ -5740,6 +5774,10 @@ def one_cycle(start_at: datetime | None) -> dict[str, Any]:
                 out["send"] = out["priority_desk"]["metro"]
             else:
                 out["send"] = tick_send(now, queue=queue, st=load_state(), start_at=start_at, partner_queue=partners)
+                if (out["send"] or {}).get("action") == "sent" and SEND_DRAIN_SECONDS:
+                    more = drain_sends(queue, partners, start_at)          # v5.6: more than one send per cycle, every gate unchanged
+                    if more:
+                        out["drained"] = more
         else:
             out["send"] = {"action": "off_hours", "why": "evenings, nights and Sundays: no cold mail; replies and opt-outs are still read"}
     st = load_state()
@@ -5849,6 +5887,8 @@ def run_forever(start_at: datetime | None, writer: "WriterLock", *, clock: WakeC
                     note_wake(st, now, slept)
                     save_state(st)
                     log(f"woke after {slept / 60:.0f} minutes asleep: inboxes first, sends after a settling pause", "warning")
+            elif getattr(clock, "slow", 0.0):
+                log(f"slow cycle: {clock.slow / 60:.0f} minutes past the expected one (not a sleep: no settling pause)")
             try:
                 writer.heartbeat(now)
             except WriterLost as exc:

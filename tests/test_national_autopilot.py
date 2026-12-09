@@ -89,6 +89,7 @@ def na(tmp_path, monkeypatch):
     mod.SENT_CACHE_SECONDS = 0                                   # no Sent-index cache in tests
     mod.AUTO_NEG_ENABLED = False                                 # the reply engine's daemon hook has its own test; the shared fixtures never start a process
     mod.HOOKS_ENABLED = False                                    # optional runner hooks have their own tests; never a subprocess from the shared fixtures
+    mod.SEND_DRAIN_SECONDS = 0                                   # v5.6: the in-cycle send drain has its own tests (test_v56_capacity.py); one send per cycle here
     mod.CAFFEINE_ENABLED = False                                 # never a real caffeinate from a test
     mod.REAL_COLD_HOURS = dict(mod.COLD_HOURS)                   # the real Mon-Fri 8:30-5:30 / Sat 8:30-11:30 / no-Sunday hours: the cold-hours tests switch them back on
     mod.COLD_HOURS = {d: ((8, 30), (18, 30)) for d in range(7)}  # the shared scheduling fixtures keep the old every-day 8:30-6:30 window (they run on a Saturday and a Sunday)
