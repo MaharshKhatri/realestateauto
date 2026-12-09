@@ -4209,7 +4209,8 @@ def test_the_next_text_from_a_linked_number_is_recognised_by_number_alone(na, in
     inbox.messages[3] = gv_raw("ok sounds good, call me", "<g2@x>", name="")                                  # no contact name this time: only the number
     got.clear()
     na.poll_inbox(st, JOY_BOOK, SAT, lambda s, b: got.append((s, b)))
-    assert got[0][0].startswith("[CALL-NOW] 1043 Seymour Ave") and "Matched by" not in got[0][1] and na.gv.load(na.GV_PATH)["events"][-1]["how"] == "phone"
+    # v5.6: the second text inside 6 hours from the same number about the same house joins the open alert ("Re:"), it does not raise a new one
+    assert got[0][0].startswith("Re: [CALL-NOW] 1043 Seymour Ave") and "Matched by" not in got[0][1] and na.gv.load(na.GV_PATH)["events"][-1]["how"] == "phone"
 
 
 def test_a_text_that_names_the_house_is_attributed_by_what_it_says(na, inbox, monkeypatch):
@@ -4269,7 +4270,8 @@ def test_an_agents_email_signature_number_is_learned_so_her_later_text_is_recogn
     inbox.messages[3] = gv_raw("call me back", "<g1@x>", name="")
     got.clear()
     na.poll_inbox(st, JOY_BOOK, SAT, lambda s, b: got.append(s))
-    assert got and got[0].startswith("[CALL-NOW] 1043 Seymour Ave") and na.gv.load(na.GV_PATH)["events"][-1]["how"] == "phone"
+    # v5.6: her e-mail already raised the [CALL-NOW] for this phone + house; the text inside 6 hours joins it ("Re:")
+    assert got and got[0].startswith("Re: [CALL-NOW] 1043 Seymour Ave") and na.gv.load(na.GV_PATH)["events"][-1]["how"] == "phone"
 
 
 # -- Touch 2 -----------------------------------------------------------------------------------------------------------------------------
