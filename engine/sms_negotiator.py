@@ -121,8 +121,9 @@ def mark_buyers_first(deal_id, now):
             doc["deals"][deal_id].setdefault("buyers_first_at", now.isoformat())
 
 
-def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False):
+def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, full_deal=None):
     deal = deal or {}
+    full_deal = full_deal or deal                                      # v5.9: the ledger record (money fields) for the self-audit only
     evidence = [*(row["body"] for row in history if row["direction"] == "in"), inbound, str(facts), str(deal)]
     thread = [{"from": "operator" if row["direction"] == "out" else "them", "text": row["body"]} for row in history]
     def prices(text):
@@ -150,6 +151,11 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False):
             return "claims local partners or a license we can't verify"
         if re.search(r"\b(?:my|our) local partner\b|\bmy buyer\b", body, re.I) and not walkthroughs.has_metro_buyer(deal):
             return "claims a local partner or buyer with none on file for this metro"
+        from engine import offer_ladder                             # v5.9: ceiling, rejected numbers, re-asks, funds claims, dead deals
+        if audit := offer_ladder.self_audit(body, deal=full_deal, ours=[row["body"] for row in history if row["direction"] == "out"],
+                                            theirs=[*(row["body"] for row in history if row["direction"] == "in"), inbound],
+                                            price_check=not buyer, ack_check=False):
+            return "self-audit: " + audit[0]
         if buyer and NO_DEAL.search(body):
             return "tells a buyer we have no deal (v5.6: pitch the matches or save the buy box)"
         if not buyer and zero_reask.reask(body, [row["body"] for row in history if row["direction"] == "in"] + [inbound], facts):
@@ -310,6 +316,10 @@ def _counter(deal, text, now):
     buyer_max = max(exits) if any(exits) else deal_underwriting.amount(computed.get("flex_buyer_max"))
     if named := deal_underwriting.amount(deal.get("cash_buyer_max")):
         buyer_max = min(buyer_max, named)
+    if buyer_max > 0:
+        deal["buyer_max"] = int(buyer_max)                                         # v5.9: the self-audit's ceiling comes from this same number
+        from engine import offer_ladder
+        offer_ladder.remember(str(deal.get("id") or ""), buyer_max)
     fee = min(15_000, max(5000, deal_underwriting.amount(deal.get("assignment_target") or ai_negotiator.CEIL_GAP)))
     limits = [v for v in (stated, ask, deal_underwriting.amount(deal.get("operator_ceiling"))) if v]
     offer = ai_negotiator.floor_to(min([buyer_max - fee, *limits]), ai_negotiator.ROUND_TO)
@@ -848,6 +858,7 @@ def _handle(gateway, envelope, trace):
         context = deals.get(reply.deal_id, {})
         disclose = not is_buyer or photo_packer.confirmed(context, phone)
         context = ledger.doc()["deals"].get(reply.deal_id, context)
+        full_deal = dict(context)
         allowed_fields = ("city", "market", "zip", "state", "stage", "ask", "beds", "baths", "sqft",
                           "street", "agent_email", "sms_walkthrough_slot", "sms_walkthrough_confirmed")
         private = {"street", "agent_email", "sms_walkthrough_slot"}
@@ -855,7 +866,7 @@ def _handle(gateway, envelope, trace):
         body = gateway.ledger.sent_body(key) or gateway.ledger.sent_body(key + "-retry")
         if not body:
             body = _choose(reply, history, facts if disclose else {}, gateway.clock(), inbound=message.text,
-                           deal=context, buyer=is_buyer)
+                           deal=context, buyer=is_buyer, full_deal=full_deal)
         if not body:
             trace["why"] = "every drafted answer was refused by the copy checks"
             return

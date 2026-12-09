@@ -430,6 +430,9 @@ def build_deal_facts(c: Ctx) -> tuple[dict[str, Any], Ladder, tuple[int | None, 
     inputs = ladder_inputs(item, c.state)
     pre = pre_number(c.core, _num(item.get("ask"))) if c.track == "seller_agent" else (None, "none")
     lad = price_ladder(inputs, pre[0], pre[1] if pre[0] else None)
+    if lad.numbers_allowed and lad.buyer_max > 0:
+        from engine import offer_ladder                                # v5.9: the send-time self-audit reads this same buyer max
+        offer_ladder.remember(deal_ledger.identifier(c.street or "", c.state or ""), lad.buyer_max)
     si = state_info(c.state, item)
     neg = item.get("negotiable") or {}
     flags = {"asked_net_before": ls["asked_net"], "asked_facts_before": ls["asked_facts"], "ceiling_sent": ls["best_final_sent"],
@@ -1436,6 +1439,8 @@ def _working_counter(c, seller_price=None):
     named_buyer_max = _num(inputs["cash_buyer_max"])
     if named_buyer_max and named_buyer_max > 0:
         buyer_max = min(buyer_max, named_buyer_max)
+    from engine import offer_ladder                                    # v5.9: the self-audit checks the counter against this same buyer max
+    offer_ladder.remember(deal_ledger.identifier(c.street or "", c.state or ""), buyer_max)
     target = _num(c.item.get("assignment_target") or c.deal.get("assignment_target")) or CEIL_GAP
     limits = [x for x in (stated, ask, _num(inputs["operator_ceiling"])) if x]
     ceiling = min(buyer_max - min(15_000, max(5000, target)), *limits) if limits else buyer_max - min(15_000, max(5000, target))

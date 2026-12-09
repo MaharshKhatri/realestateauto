@@ -1189,6 +1189,10 @@ def check_reply(inb: Inbound, body: str, *, rec: dict[str, Any] | None, io: Any,
                    for key in unlocked):
                 problems = [p for p in problems if not p.startswith("a street address (")]
         bad.extend(f"buyer guard: {p}" for p in problems)
+    if track != "partner" and rec is not None:
+        audit_bad, audit_warn = thread_audit(inb, body, rec=rec, io=io, state=stt, auto=auto)
+        bad.extend(audit_bad)
+        warn.extend(audit_warn)
     paused = na.pause_active(st, now, acct.id) if auto and acct else None
     if paused:
         if "hard bounce" in str((paused or {}).get("why", "")).lower() and rec is not None:
@@ -1225,6 +1229,35 @@ def check_reply(inb: Inbound, body: str, *, rec: dict[str, Any] | None, io: Any,
     res.ok = not bad
     res.retry = bool(bad) and all(any(t in p for t in TIMING) for p in bad)
     return res
+
+
+_AUDIT_HARD = ("above the ceiling", "already turned down", "funds or a funding partner", "wholesalers")
+
+
+def thread_audit(inb: Inbound, body: str, *, rec: dict[str, Any], io: Any, state: str = "", auto: bool = True) -> tuple[list[str], list[str]]:
+    """v5.9: the offer-ladder self-audit against the whole thread (our sent messages, their replies) and the deal ledger.
+    Automatic replies: every problem blocks. A reply the operator typed: numbers above the ceiling / turned down, funds claims and a
+    no-wholesaler deal still block; a repeated question or a bare acknowledgment is only a warning."""
+    from engine import deal_ledger, offer_ladder
+    history: list[Any] = []
+    if hasattr(io, "thread_messages"):
+        try:
+            history = list(io.thread_messages(inb.mailbox, inb) or [])
+        except Exception:                                              # noqa: BLE001 - an unreadable thread: audit what we have
+            history = []
+    ours = [str(getattr(m, "text", "") or "") for m in history if getattr(m, "own", False) or getattr(m, "folder", "") == "sent"]
+    theirs = [str(getattr(m, "text", "") or "") for m in history if not (getattr(m, "own", False) or getattr(m, "folder", "") == "sent")]
+    theirs.append(core_text(inb.text))
+    try:
+        deal = deal_ledger.doc()["deals"].get(deal_ledger.identifier(street_of(rec, inb) or str(rec.get("street") or ""), state or str(rec.get("state") or "").upper()), {})
+    except Exception:                                                  # noqa: BLE001
+        deal = {}
+    key = deal_ledger.identifier(street_of(rec, inb) or str(rec.get("street") or ""), state or str(rec.get("state") or "").upper())
+    problems = offer_ladder.self_audit(body, deal=deal, rec=rec, ours=ours, theirs=theirs, key=key)
+    if auto:
+        return [f"self-audit: {p}" for p in problems], []
+    hard = [p for p in problems if any(k in p for k in _AUDIT_HARD)]
+    return [f"self-audit: {p}" for p in hard], [f"self-audit: {p}" for p in problems if p not in hard]
 
 
 def build_reply_message(inb: Inbound, body: str, account: Any, *, attachments=None, subject=None) -> tuple[Any, str]:

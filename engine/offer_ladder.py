@@ -1,0 +1,292 @@
+"""v5.9: one computed ceiling, one offer ladder and one self-audit for every outbound reply (text and e-mail).
+
+Every number we put to the seller side comes from buyer_max:
+
+  buyer_max = the best end-buyer exit on our own underwriting (flip, rental, flex), capped by what named cash buyers pay
+              (cash_buyer_max) and, while a buyer has committed a number, by that number (buyer-first);
+  ceiling   = buyer_max - FEE_FLOOR, never above the ask, the operator's ceiling or the operator's max offer;
+  rungs     = opening (buyer_max - 15K, at most 90% of the ask), middle (buyer_max - 10K), final (= the ceiling); none above the ceiling.
+
+`next_rung` is the lowest rung above every number already sent that the seller side has not turned down. `self_audit` reads a draft
+against the thread before anything goes out and returns the problems (empty = it may go): a dollar figure above the ceiling or one they
+rejected, a priced draft with no computed ceiling, a question we already asked or they already answered, a bare acknowledgment with no
+next step, a claim of funds / funding partners we don't have, or any reply on a deal that is dead ("we don't work with wholesalers").
+"""
+from __future__ import annotations
+
+import difflib
+import re
+from dataclasses import dataclass, field
+from typing import Any, Iterable
+
+ROUND = 500
+FEE_FLOOR = 5_000                     # = deal_ledger.FEE_FLOOR: the least the deal leaves us
+OPEN_FEE, MID_FEE = 15_000, 10_000
+MAX_OPEN_TO_ASK = 0.90
+MIN_PRICE = 5_000                     # smaller dollar figures (EMD, fees, rents) are never a house price
+
+NO_WHOLESALER = re.compile(
+    r"(?i)\b(?:we|i|seller|the seller|my (?:seller|client)|they|owner)\s+(?:do(?:es)?n'?t|do(?:es)? not|won'?t|will not|"
+    r"can'?t|cannot|are not|aren'?t|is not|isn'?t)\s+(?:work(?:ing)?|deal(?:ing)?|do(?:ing)? business)\s+with\s+wholesalers?\b|"
+    r"\bno wholesal(?:ers?|ing|e)\b|\bnot (?:working|dealing) with wholesalers?\b|"
+    r"\b(?:seller|owner|we)\s+(?:will not|won'?t|does not|doesn'?t)\s+(?:accept|consider|entertain)\s+(?:any\s+)?(?:offers? from\s+)?wholesal")
+REJECTS = re.compile(
+    r"(?i)\b(?:too low|way low|not (?:even )?close|no(?:where)? near|won'?t (?:accept|take|work|consider)|will not (?:accept|work|take)|"
+    r"(?:not|won'?t be) accept(?:ing|ed)?|(?:seller |they |she |he )?(?:declined?|rejected?|passe[sd]) (?:on )?(?:your|the|that) (?:offer|number)|"
+    r"can'?t (?:do|accept|take|work with) (?:that|this|your)|counter(?:ed)?\b|firm (?:at|on)|insulting|lowball)")
+OFFER_INVITED = re.compile(
+    r"(?i)\b(?:(?:send|submit|make|write|put in|present|bring)(?: (?:me|us|over))? (?:an? |your |the )?(?:written |cash |best |highest )*offer|"
+    r"open to (?:all |any |cash )?offers?|(?:cash|as-?is) (?:is|would be) (?:fine|ok(?:ay)?|good|great)|will (?:look at|consider|present) (?:any|all|your) offers?|"
+    r"what(?:'s| is| would be)? your (?:offer|number|best)|accepting (?:cash )?offers)\b")
+ASKS_ASIS_OFFER = re.compile(r"(?i)\b(?:open to|consider|entertain|interested in|take|accept)\b[^?.!]{0,40}\b(?:as-?is|cash)\b[^?.!]{0,25}\boffers?\b[^?.!]*\?")
+FUNDS_CLAIM = re.compile(
+    r"(?i)\bfunding partners?\b|\b(?:my|our) (?:funding|capital|money|financial|cash) (?:partners?|sources?|group)\b|"
+    r"\b(?:have|has|with|got) (?:the )?(?:cash|funds|capital|money) (?:ready|on hand|available|in hand|lined up|in the bank)\b|"
+    r"\bcash (?:on hand|in hand|in the bank)\b|\bfully funded\b|\bpre-?funded\b|\bproof of funds (?:is )?(?:attached|enclosed|ready|on file)\b|"
+    r"\b(?:i|we) (?:have|hold) (?:verified )?proof of funds\b|\bour (?:own )?funds\b|\bbacked by (?:a |our )?(?:fund|lender|investors?)\b|"
+    r"\b(?:my|our) (?:private |hard[- ]money )?lender\b|\binvestment (?:group|fund)\b")
+NEXT_STEP = re.compile(
+    r"(?i)\b(?:I(?:'ll| will) (?:send|have|follow up|get back|come back|be in touch|confirm|circle back|check back|reach out|text|email|e-mail|keep)|"
+    r"(?:the |my )?(?:1-page |one-page )?(?:written )?offer is attached|attached is|please (?:send|share|confirm|let|keep|reply|forward)|"
+    r"let me know|next step|keep me in mind)\b")
+_DEPOSIT_WORDS = re.compile(r"(?i)\b(?:earnest|deposit|emd|fee|rent(?:al|s)?|per month|/mo|monthly|repair|rehab|tax(?:es)?|hoa|commission|credit|insurance|escrow|utilit)")
+_DOLLAR = re.compile(r"\$\s?([\d,]+(?:\.\d+)?)\s*([kKmM])?\b|\b(\d{2,3}(?:\.\d)?)\s?[kK]\b")
+_SENT_SPLIT = re.compile(r"(?<=[.!?])\s+|\n+")
+_BARE_ACK = re.compile(r"(?i)^\s*(?:hi|hello|hey)?[^.!?\n]{0,30}?[,.!]?\s*(?:thanks?(?: you)?(?: so much| very much)?|thank you|got it|sounds good|understood|noted|perfect|great|ok(?:ay)?|will do|appreciate (?:it|you)|no problem)[.! ]*$")
+
+
+def _amount(value: Any) -> float:
+    try:
+        return float(str(value if value is not None else 0).replace(",", "").replace("$", "") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def floor_to(x: float, step: int = ROUND) -> int:
+    import math
+    return int(math.floor(round(x / step, 9)) * step)
+
+
+@dataclass
+class OfferLadder:
+    buyer_max: int = 0
+    ceiling: int = 0
+    rungs: tuple[int, ...] = ()
+    why: str = ""
+    sources: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def ok(self) -> bool:
+        return self.ceiling >= MIN_PRICE and bool(self.rungs)
+
+
+def _rec_buyer_max(rec: dict[str, Any] | None) -> int:
+    if not rec:
+        return 0
+    try:
+        from engine import ai_negotiator
+        ladder = ai_negotiator.price_ladder(ai_negotiator.ladder_inputs(rec, str(rec.get("state") or "")))
+    except Exception:                                               # noqa: BLE001 - a record without numbers has no ladder
+        return 0
+    return int(ladder.buyer_max) if ladder.numbers_allowed and ladder.buyer_max > 0 else 0
+
+
+def _memo_path():
+    from engine import desk_state
+    return desk_state.directory() / "buyer_max_solves.json"
+
+
+def remember(key: str, buyer_max: float) -> None:
+    """The buyer max a sender just solved for this deal (key = deal_ledger.identifier): the self-audit's ceiling uses that same number."""
+    if not key or not buyer_max or buyer_max <= 0:
+        return
+    from datetime import datetime, timezone
+    from engine import desk_state
+    try:
+        with desk_state.edit(_memo_path(), {"solves": {}}) as doc:
+            doc.setdefault("solves", {})[key] = {"buyer_max": int(buyer_max), "at": datetime.now(timezone.utc).isoformat()}
+    except Exception:                                                  # noqa: BLE001 - the audit then falls back to the stored underwriting
+        pass
+
+
+def remembered(key: str) -> int:
+    if not key:
+        return 0
+    from engine import desk_state
+    try:
+        return int(_amount(((desk_state.read(_memo_path(), {"solves": {}}).get("solves") or {}).get(key) or {}).get("buyer_max")))
+    except Exception:                                                  # noqa: BLE001
+        return 0
+
+
+def compute(deal: dict[str, Any] | None = None, rec: dict[str, Any] | None = None, *, key: str = "") -> OfferLadder:
+    """The ceiling and the rungs for one deal (the deal ledger's underwriting) and / or one queue record (its ARV ladder).
+    A buyer max the sender itself solved for this deal (`remember`) wins: that is the number its counter came from."""
+    from engine import deal_ledger
+    deal = deal or {}
+    sources: dict[str, int] = {}
+    key = key or str(deal.get("id") or "")
+    if (solved := remembered(key)) or (solved := int(_amount(deal.get("buyer_max")))):
+        sources["solve"] = solved                                     # the sender's own solve (ai_negotiator / sms_negotiator counters)
+    else:
+        if under := int(deal_ledger.ceiling(deal)):
+            sources["underwriting"] = under
+        if from_rec := _rec_buyer_max(rec):
+            sources["record"] = from_rec
+    if not sources:
+        return OfferLadder(why="no underwriting: no buyer max, so no number may be stated")
+    buyer_max = min(sources.values())                                # two estimates of one exit: the lower one governs
+    for name, value in (("cash_buyer_max", (deal.get("underwriting") or {}).get("cash_buyer_max")), ("cash_buyer_max", deal.get("cash_buyer_max")),
+                       ("cash_buyer_max", (rec or {}).get("cash_buyer_max"))):
+        if (v := int(_amount(value))) > 0:
+            buyer_max = min(buyer_max, v)
+            sources[name] = v
+    if deal_ledger.BUYER_FIRST and (best := deal_ledger.best_buyer_number(deal)):
+        buyer_max = min(buyer_max, best)                             # a committed buyer number caps what we may promise the seller
+        sources["committed_buyer"] = best
+    limits = [buyer_max - FEE_FLOOR]
+    ask = 0.0
+    for src in (deal, rec or {}):
+        for key in ("operator_ceiling", "operator_max_offer"):
+            if (v := _amount(src.get(key))) > 0:
+                limits.append(v)
+        ask = ask or _amount(src.get("ask"))
+    if ask > 0:
+        limits.append(ask)
+    ceiling = floor_to(min(limits))
+    if ceiling < MIN_PRICE:
+        return OfferLadder(buyer_max=buyer_max, why="the ceiling is under $5,000: no number", sources=sources)
+    opening = floor_to(min(buyer_max - OPEN_FEE, MAX_OPEN_TO_ASK * ask if ask else buyer_max, ceiling))
+    middle = floor_to(min(buyer_max - MID_FEE, ceiling))
+    rungs = tuple(sorted({r for r in (opening, middle, ceiling) if MIN_PRICE <= r <= ceiling}))
+    return OfferLadder(buyer_max=int(buyer_max), ceiling=ceiling, rungs=rungs, sources=sources)
+
+
+def rejected(deal: dict[str, Any] | None) -> set[int]:
+    from engine import deal_ledger
+    return deal_ledger.rejected_prices(deal or {})
+
+
+def next_rung(deal: dict[str, Any] | None, rec: dict[str, Any] | None = None, *, key: str = "") -> int | None:
+    """The next number we may state: the lowest rung above everything already sent that they have not turned down; None = no number."""
+    from engine import deal_ledger
+    deal = deal or {}
+    ladder = compute(deal, rec, key=key)
+    if not ladder.ok or deal.get("stage") == "DEAD":
+        return None
+    sent = deal_ledger.offers_made(deal)
+    turned_down = rejected(deal)
+    floor = max(sent, default=0)
+    for rung in ladder.rungs:
+        if rung > floor and rung not in turned_down and rung > max(turned_down, default=0):
+            return rung
+    return None
+
+
+def stated_prices(body: str) -> set[int]:
+    """Dollar figures in our draft that read as a house price (deposits, fees, rents, repairs and taxes are left out)."""
+    out: set[int] = set()
+    for sentence in _SENT_SPLIT.split(body or ""):
+        for m in _DOLLAR.finditer(sentence):
+            if _DEPOSIT_WORDS.search(sentence[max(0, m.start() - 40): m.end() + 40]):
+                continue
+            if m.group(1):
+                v = _amount(m.group(1)) * {"k": 1_000, "m": 1_000_000}.get((m.group(2) or "").lower(), 1)
+            else:
+                v = _amount(m.group(3)) * 1_000
+            if v >= MIN_PRICE:
+                out.add(int(round(v)))
+    return out
+
+
+def _their_numbers(texts: Iterable[str]) -> set[int]:
+    from engine import ai_negotiator
+    out: set[int] = set()
+    for text in texts:
+        try:
+            out |= ai_negotiator.money_candidates(text or "")
+        except Exception:                                            # noqa: BLE001
+            out |= stated_prices(text or "")
+    return out
+
+
+def _norm(q: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+", q.lower()))
+
+
+def _questions(text: str) -> list[str]:
+    return [q.strip() for q in re.findall(r"[^.!?\n]*\?", text or "") if q.strip()]
+
+
+def repeated_questions(body: str, ours: Iterable[str]) -> list[str]:
+    """Questions in the draft we already asked in this thread (same words, or nearly)."""
+    before = [_norm(q) for text in ours for q in _questions(text)]
+    out = []
+    for q in _questions(body):
+        n = _norm(q)
+        if n and any(n == b or difflib.SequenceMatcher(None, n, b).ratio() >= 0.82 for b in before):
+            out.append(q)
+    return out
+
+
+def bare_ack(body: str) -> bool:
+    """A reply that only acknowledges: no question and no next step (every reply asks one next-step question or gives the next step)."""
+    from engine import ai_negotiator
+    text = ai_negotiator.strip_greeting(body) if hasattr(ai_negotiator, "strip_greeting") else body
+    core = re.split(r"\n[ \t]*(?:--|best(?: regards)?|thanks|thank you|regards|sincerely|cheers)[ \t]*[,!.]?[ \t]*(?:\n|$)",
+                    (text or "").strip(), maxsplit=1, flags=re.I)[0]
+    if _questions(core) or NEXT_STEP.search(core) or ai_negotiator.closer_step(core):
+        return False
+    return True
+
+
+def dead_reason(deal: dict[str, Any] | None, theirs: Iterable[str]) -> str:
+    deal = deal or {}                                                 # a sold / under-contract deal may still get its one backup note
+    if deal.get("no_wholesalers") or any(NO_WHOLESALER.search(t or "") for t in theirs):
+        return "they don't work with wholesalers: the deal is dead"
+    return ""
+
+
+def self_audit(body: str, *, deal: dict[str, Any] | None = None, rec: dict[str, Any] | None = None, ours: Iterable[str] = (),
+               theirs: Iterable[str] = (), price_check: bool = True, ack_check: bool = True, key: str = "") -> list[str]:
+    """The problems with a seller-side draft, read against the whole thread; [] = it may go."""
+    deal = deal or {}
+    ours, theirs = [t for t in ours if t], [t for t in theirs if t]
+    problems: list[str] = []
+    if why := dead_reason(deal, theirs):
+        problems.append(why)
+    if FUNDS_CLAIM.search(body or ""):
+        problems.append("claims funds or a funding partner we don't have")
+    if price_check:
+        quoted = _their_numbers(theirs)
+        ours_prices = {p for p in stated_prices(body) if p not in quoted}   # their own number quoted back is not our offer
+        if ours_prices:
+            ladder = compute(deal, rec, key=key)
+            turned_down = rejected(deal)
+            if not ladder.ok:
+                problems.append("states a price with no computed ceiling (" + (ladder.why or "no buyer max") + ")")
+            elif (over := [p for p in ours_prices if p > ladder.ceiling]):
+                problems.append(f"states ${max(over):,} above the ceiling ${ladder.ceiling:,} (buyer max ${ladder.buyer_max:,})")
+            if back := sorted(ours_prices & turned_down):
+                problems.append(f"re-sends ${back[0]:,}, a number they already turned down")
+    if rep := repeated_questions(body, ours):
+        problems.append("asks again: " + rep[0][:80])
+    if any(OFFER_INVITED.search(t) for t in theirs) and ASKS_ASIS_OFFER.search(body or ""):
+        problems.append("asks if they're open to an as-is offer after they already invited one")
+    if ack_check and bare_ack(body):
+        problems.append("bare acknowledgment: no next-step question or next step")
+    return problems
+
+
+def record_rejection(deal: dict[str, Any], text: str, message_id: str) -> int | None:
+    """A seller-side no after our number: that number goes on the deal's rejected list for good. Returns the number recorded."""
+    from engine import deal_ledger
+    made = deal_ledger.offers_made(deal)
+    if not made or not REJECTS.search(text or "") or OFFER_INVITED.search(text or "") and not re.search(r"(?i)too low|not close|counter", text or ""):
+        return None
+    if re.search(r"(?i)\b(?:accept(?:ed)?|we have a deal|agreed?|works for (?:us|the seller))\b", text or "") and not re.search(
+            r"(?i)\b(?:not|won'?t|can'?t|never) (?:be )?accept", text or ""):
+        return None
+    value = int(_amount(deal.get("last_cash_offer")) or max(made))
+    deal.setdefault("rejected_offers", {}).setdefault(message_id or f"r{len(deal.get('rejected_offers') or {})}", value)
+    return value

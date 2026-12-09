@@ -339,6 +339,11 @@ def apply_message(deal, *, who, role, text, message_id, now, thread=None, author
         if pof.ASKS_POF.search(text) and not deal.get("pof_requested_at"):
             deal["pof_requested_at"] = now.isoformat()
             pof.request_buyer_pofs(deal, message_id)
+        from engine import offer_ladder                                   # v5.9: a no to our number is never re-sent; "no wholesalers" is dead
+        offer_ladder.record_rejection(deal, text, message_id)
+        if offer_ladder.NO_WHOLESALER.search(text):
+            deal.update(stage="DEAD", priority=9, no_wholesalers=True, status="no_wholesalers")
+            return
         prior = deal.get("stage", "INQUIRY")
         if HOSTILE.search(text) or DEAD.search(text):
             deal.update(stage="DEAD", priority=9)

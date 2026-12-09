@@ -43,6 +43,9 @@ def ineligible_reason(deal, text, price=None):
     ceiling = deal_ledger.ceiling(deal)
     if not ceiling or price > ceiling:
         return "price_above_ceiling"
+    from engine import offer_ladder                             # v5.9: the computed ceiling (buyer max less the $5K fee floor)
+    if (ladder := offer_ladder.compute(deal)).ok and price > ladder.ceiling:
+        return "price_above_ceiling"
     if price in deal_ledger.rejected_prices(deal):
         return "price_already_rejected"
     from engine import deal_signals
