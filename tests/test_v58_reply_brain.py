@@ -9,7 +9,7 @@ import pytest
 from engine import anthropic_client as ac, auto_negotiator as an, reply_brain as rb, walkthroughs
 
 NOW = datetime(2026, 12, 9, 15, tzinfo=timezone.utc)
-WALK_GUIDE = "Hi <<< Justin Hazley >>>,\n\nWould Tuesday at 2 PM work for a walkthrough?"
+WALK_GUIDE = "Hi <<< Quinn Example >>>,\n\nWould Tuesday at 2 PM work for a walkthrough?"
 
 
 @pytest.fixture(autouse=True)
@@ -19,7 +19,7 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setattr(ac, "api_key", lambda: "")
 
 
-@pytest.mark.parametrize("raw,name", [("<<< Justin Hazley >>>", "Justin"), ("Hazley, Justin", "Justin"), ("JUSTIN HAZLEY", "Justin"),
+@pytest.mark.parametrize("raw,name", [("<<< Quinn Example >>>", "Quinn"), ("Example, Quinn", "Quinn"), ("QUINN EXAMPLE", "Quinn"),
                                       ('"Kathy Ng"', "Kathy"), ("Dr. Pat Lee", "Pat"), ("Keller Williams Realty", ""),
                                       ("The Smith Team", ""), ("info", ""), ("Sales Office", ""), ("J", ""), ("agent@x.com", "")])
 def test_first_names(raw, name):
@@ -33,12 +33,12 @@ def test_the_signature_wins_over_the_display_name():
     assert rb.first_name(display="Keller Williams Realty", stored="") == ""
 
 
-@pytest.mark.parametrize("display", ["<<< Justin Hazley >>>", "Keller Williams Realty", "<<<", "*** ***", ">>> Office <<<"])
+@pytest.mark.parametrize("display", ["<<< Quinn Example >>>", "Keller Williams Realty", "<<<", "*** ***", ">>> Office <<<"])
 def test_hi_angle_brackets_is_never_produced(display):
     name = rb.first_name(display=display)
     body, _src, _fixed = rb.write(guide=WALK_GUIDE, inbound="Is it still available?", now=NOW, name=name, use_model=False)
     assert not body.startswith("Hi <") and "<<<" not in body
-    assert body.startswith("Hi Justin,") or body.startswith("Hi there,")
+    assert body.startswith("Hi Quinn,") or body.startswith("Hi there,")
 
 
 @pytest.mark.parametrize("inbound", ["They countered at 150", "Roof is 20 years old, furnace is newer. Seller would take $88k."])
@@ -73,13 +73,13 @@ def test_the_claude_draft_is_used_and_gated(monkeypatch):
 
     def fake_call(model, **kw):
         calls.append((model, kw["job"]))
-        return ac.Result(text="", data={"body": "Hi <<< Justin >>>,\n\nThanks for the counter at 150. Could we walk it Friday at 10 AM?"},
+        return ac.Result(text="", data={"body": "Hi <<< Quinn >>>,\n\nThanks for the counter at 150. Could we walk it Friday at 10 AM?"},
                          stop_reason="end_turn", usage={}, cost=0.0, model=model, request_id="r", raw={})
     monkeypatch.setattr(ac, "call", fake_call)
-    body, src, _fixed = rb.write(guide="Hi Justin,\n\nThanks for the counter at 150.", inbound="They countered at 150", now=NOW,
-                                 name="Justin")
+    body, src, _fixed = rb.write(guide="Hi Quinn,\n\nThanks for the counter at 150.", inbound="They countered at 150", now=NOW,
+                                 name="Quinn")
     assert calls and calls[0] == (ac.SONNET, "reply_brain")
-    assert src == "rules" and body.startswith("Hi Justin,") and "Friday" not in body          # the model draft failed a gate
+    assert src == "rules" and body.startswith("Hi Quinn,") and "Friday" not in body          # the model draft failed a gate
 
 
 def test_a_clean_claude_draft_goes_out_as_written(monkeypatch):
@@ -105,8 +105,8 @@ def test_an_api_failure_falls_back_to_the_gated_rules(monkeypatch):
     def boom(*a, **k):
         raise ac.ApiError("down", status=500, kind="http", retryable=True)
     monkeypatch.setattr(ac, "call", boom)
-    body, src, _ = rb.write(guide=WALK_GUIDE, inbound="Hi", now=NOW, name="Justin")
-    assert src == "rules" and body.startswith("Hi Justin,")
+    body, src, _ = rb.write(guide=WALK_GUIDE, inbound="Hi", now=NOW, name="Quinn")
+    assert src == "rules" and body.startswith("Hi Quinn,")
 
 
 def test_the_sms_chooser_applies_the_same_gates():

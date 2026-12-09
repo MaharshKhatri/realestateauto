@@ -5,7 +5,7 @@ the facts on record and the deterministic draft as a guide. Whatever comes back 
 or an API error) goes through `gate`:
 
 - greeting: "Hi <first name>," from the agent's signature, else the stored contact, else the display name, cleaned (`first_name`):
-  "<<< Justin Hazley >>>" -> "Justin"; a brokerage, team, role inbox or anything that is not a person's name -> "Hi there".
+  "<<< Quinn Example >>>" -> "Quinn"; a brokerage, team, role inbox or anything that is not a person's name -> "Hi there".
 - no re-asking a fact the thread already gave (engine/zero_reask).
 - no walkthrough day or time unless engine/walkthroughs.py has a booked slot with a walker for the deal.
 - no walkthrough ask in answer to a counter, a seller number or a condition report ("they countered at 150", "roof 20 years ... $88k"):
@@ -59,7 +59,7 @@ def clean_name(raw: str) -> str:
     if not text or "@" in text:
         return ""
     text = _DECOR.sub(" ", text)
-    if "," in text:                                                   # "Hazley, Justin" -> "Justin Hazley"
+    if "," in text:                                                   # "Example, Quinn" -> "Quinn Example"
         last, _, first = text.partition(",")
         text = f"{first} {last}" if first.strip() else last
     if _NOT_A_NAME.search(text):
@@ -75,7 +75,7 @@ def clean_name(raw: str) -> str:
 
 
 def signature_name(body: str) -> str:
-    """The name signed under a sign-off line ("Thanks,\\nJustin")."""
+    """The name signed under a sign-off line ("Thanks,\\nQuinn")."""
     lines = [line.strip() for line in str(body or "").splitlines()]
     for i, line in enumerate(lines):
         if _SIGNOFF.match(line):

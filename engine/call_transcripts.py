@@ -3,7 +3,7 @@
 A "[CALL] ..." e-mail the operator sends to their own inbox (or a pasted transcript, `python -m engine.call_transcripts --file t.txt`) is read
 for the house, the price, the agent's name, e-mail and phone. Speech-to-text mangles contacts ("justin at icon racks dot com"), so every
 e-mail and phone is fuzzy-matched against the addresses we already know: Gmail Sent and Inbox across every mailbox, the send queues and the
-deal ledger. A match at 0.85 or better is used as stored ("iconracks" -> the existing "iconrex.com"); anything weaker is never guessed: the
+deal ledger. A match at 0.85 or better is used as stored ("sampleracks" -> the existing "samplerex.com"); anything weaker is never guessed: the
 operator gets one [CALL-LOG] mail asking for it. A matched deal gets the agent's e-mail / phone (only where empty), the price as a note and
 the call time. Nothing is sent to anyone else.
 """

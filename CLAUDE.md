@@ -3042,6 +3042,32 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   - `/desk` on the webhook service (token `DESK_TOKEN` in /etc/autonomous-acquisitions.env, 401 without): mode, replies waiting, mailbox counts,
     recent sent / received, texts, queue and verifier counts. Read-only; phones show 4 digits, no e-mail addresses.
   - Claude Code is installed on the VM for manual headless runs; nothing runs it automatically (its API use is outside the spend ledger).
+- **v5.8, 2026-12-09** (`tests/test_v58_*.py`; one commit per item):
+  - **Money safety** (`engine/money_safety.py`, $1,000 cash): every priced offer / contract says "Buyer: Maharsh Khatri and/or assigns" and the
+    10-business-day inspection with a full refund; a seller form that forbids assignment is `no_assignment` + [APPROVE-CONTRACT] "double close
+    only", never auto-sent. EMD owed on accepted, unclosed deals stays <= `EMD_CAP_USD` (default 1000): over it the reply asks for the EMD at
+    the end of inspection (or paid by the assignee) and mails [EMD-CAP]. On inspection business day 8 with no buyer written commitment and
+    non-refundable deposit, `emd_tracker` sends the cancellation + EMD refund request to the agent and title (template wording, no "kill
+    switch"), pushes [CANCEL-SENT] and marks the deal DEAD.
+  - **Buyers on acceptance** (`engine/acceptance_blast.py`): an accepted deal gets a metro blast at once (city, beds / baths, $25K band,
+    condition; never a street), a second at 24 h, then buyer-list growth while fewer than 3 buyers replied.
+  - **Proof of funds** (`engine/pof.py`, files in git-ignored `data/pof/`): agents hear "provided with the signed purchase agreement; earnest
+    money to title within 3 business days"; the top 3 matched buyers are asked for theirs; a buyer's POF is attached only with that buyer's
+    written consent for that deal, byte-for-byte (hash-checked). Software never makes or alters one.
+  - **Replies** (`engine/reply_brain.py`): Claude writes, code gates: no re-asked fact, no walkthrough day / time without a booked walker
+    (`walkthroughs`), the greeting is the signer's first name ("<<< Pat Example >>>" -> "Pat", a company -> "Hi there"); a counter or a
+    repair answer is answered, never met with a walkthrough ask.
+  - **Channels** (`engine/channel.py`): e-mail answers e-mail and text answers text; a switch to a Telnyx text only after 48 h of silence and
+    only for an SMS-permitted number. Every text goes through Telnyx: Google Voice relay addresses are refused at SMTP (reading Voice stays).
+  - **Call transcripts** (`engine/call_transcripts.py`): a [CALL] e-mail or a pasted transcript gives house, price, agent, e-mail, phone,
+    fuzzy-matched (>= 0.85) to known contacts in Gmail Sent / Inbox and the queues ("sampleracks" -> samplerex.com); below that the operator is asked.
+  - **SMS worker "OperationalError"**: the lead-sourcing ledger shared by the sender, the orchestrator and the SMS refill worker was a
+    rollback-journal SQLite file with a 10 s wait, and `claim()` / the cache write raised "database is locked". Shared ledgers now run WAL
+    with a 30 s busy wait, a lock fails closed (no paid call), a locked cycle retries in 15 s and alerts only on the 3rd failure in a row.
+  - **Volume**: no cap or gap raised; the fleet sends first from the mailbox furthest behind the pace that fills its own cap by the window's
+    close (`fill_urgency`), and the in-cycle drain waits out a mailbox gap that ends before the next poll.
+  - **Not done: removing the opt-out line from cold e-mail and the first program text.** CAN-SPAM (15 U.S.C. 7704(a)(3), (5)) requires a
+    clear opt-out notice in commercial e-mail, B2B included, and the carrier STOP notice is a 10DLC term; both stay.
 
 ## Coding standards
 

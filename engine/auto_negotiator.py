@@ -418,7 +418,7 @@ def na_is_opt_out(core: str) -> bool:
 
 # -- templates (the vetted arsenal: no invented number, no uncontracted address, no claim we cannot prove) -----------------------------
 def first_name(sender_name: str, fallback: str = "there") -> str:
-    from engine import reply_brain                                    # v5.8: "<<< Justin Hazley >>>" -> "Justin"; not a person -> "there"
+    from engine import reply_brain                                    # v5.8: "<<< Quinn Example >>>" -> "Quinn"; not a person -> "there"
     return reply_brain.clean_name(sender_name) or fallback
 
 
