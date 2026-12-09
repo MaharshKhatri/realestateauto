@@ -119,20 +119,47 @@ def snapshot(gateway):
         "cap": na.account_cap(a, st, now), "hard_bounces_7d": na.hard_bounces_in(st, now, 24 * 7, a.id),
         "paused": (na.pause_active(st, now, a.id) or {}).get("why"), "read": reads[a.id],
     } for a in accounts]
-    active = sorted((d for d in deals.values() if d.get("stage") not in {"DEAD", "ASSIGNED_CLOSED"}),
+    for mailbox in mailboxes:
+        mailbox["utilization"] = round(mailbox["sent_24h"] / mailbox["cap"], 3) if mailbox["cap"] else None
+    active = sorted((d for d in deals.values() if deal_ledger.property_record(d)
+                     and d.get("stage") not in {"DEAD", "ASSIGNED_CLOSED"}),
                     key=lambda d: (d.get("priority", 9), -float(d.get("ev") or 0)))
     raw = desk_state.read(priority_directives.registry_path(), {"buyers": []})
     buyers = raw if isinstance(raw, list) else raw.get("buyers", [])
     engaged = {who for deal in active for who, buyer in deal.get("buyers", {}).items()
                if not buyer.get("withdrawn") and (buyer.get("interested") or buyer.get("anti_circumvention_confirmed"))}
-    hot = sorted((b for b in buyers if not b.get("do_not_contact")), key=lambda b: (
+    def buyer_card(row):
+        return {"name": row.get("name") or row.get("full_name") or row.get("contact_name") or row.get("company")
+                or row.get("Contact_or_Company") or " ".join(filter(None, (row.get("first_name"), row.get("last_name"))))
+                or row.get("email") or row.get("phone"), "market": row.get("market"), "box": row.get("box"),
+                "email": row.get("email") or row.get("verified_email"), "phone": row.get("phone") or row.get("mobile")}
+
+    hot = sorted((buyer_card(b) | {"buy_box_received_at": b.get("buy_box_received_at")} for b in buyers
+                  if isinstance(b, dict) and not b.get("do_not_contact")), key=lambda b: (
         not bool({b.get("phone"), b.get("email")} & engaged),
         not bool(b.get("buy_box_received_at")),
         str(b.get("name") or "").casefold(),
     ))
+    actions = [{"street": d["street"], **row} for d in active
+               for row in (d.get("human_actions") or {}).values() if not row.get("resolved_at")]
+    letters = [{"street": d.get("street"), **row} for d in deals.values()
+               for row in (d.get("offer_letters_sent") or {}).values()]
+    blasts = []
+    for deal in active:
+        pitches = [a for a in (deal.get("actions") or {}).values() if a.get("kind") == "metro_pitch"]
+        if not pitches and not deal.get("metro_blast_at"):
+            continue
+        blasts.append({"street": deal["street"], "market": deal.get("city") or deal.get("market"),
+                       "sent": sum(a.get("status") == "sent" for a in pitches),
+                       "pending": sum(a.get("status") == "pending" for a in pitches),
+                       "confirmed": sum(bool(deal.get("buyers", {}).get(a["to"], {}).get("confirmation_message_id"))
+                                        for a in pitches)})
     return {"as_of": now.isoformat(), "sms": _sms(gateway, deals, now),
             "mailboxes": mailboxes, "active_deals": [_deal_card(d) for d in active[:20]],
-            "hot_buyers": [{k: b.get(k) for k in ("name", "market", "box", "email", "phone")} for b in hot[:20]]}
+            "hot_buyers": [{k: b.get(k) for k in ("name", "market", "box", "email", "phone")} for b in hot[:20]],
+            "human_actions": sorted(actions, key=lambda row: row["at"], reverse=True)[:30],
+            "offer_letters_sent": sorted(letters, key=lambda row: str(row.get("sent_at")), reverse=True)[:30],
+            "metro_blasts": blasts[:30]}
 
 
 def _e(value):
@@ -169,12 +196,21 @@ def render(data):
                                           + (" · throttled" if info["throttled"] else "")
                                           for sender, info in sms["carrier_brake"].items()) or "—")]
     stats = "".join(f"<div><dt>{_e(label)}</dt><dd>{_e(value)}</dd></div>" for label, value in metrics)
-    mail = _table(("Mailbox", "Sent / cap (24h)", "Hard bounces (7d)", "Read status"),
-                  ((f"{m['id']} · {m['address']}", f"{m['sent_24h']} / {m['cap']}", m["hard_bounces_7d"],
+    mail = _table(("Mailbox", "Sent / cap (24h)", "Utilization", "Hard bounces (7d)", "Read status"),
+                  ((f"{m['id']} · {m['address']}", f"{m['sent_24h']} / {m['cap']}",
+                    f"{m['utilization']:.0%}" if m["utilization"] is not None else "—", m["hard_bounces_7d"],
                     m["paused"] or m["read"]["why"] or "Healthy") for m in data["mailboxes"]))
     deals = _table(("Property", "Market", "Ask", "Stage"), ((d["street"], d["city"] or d["state"], d["ask"], d["stage"])
                                                           for d in data["active_deals"]))
-    buyers = _table(("Buyer", "Market", "Buy box"), ((b["name"], b["market"], b["box"]) for b in data["hot_buyers"]))
+    buyers = _table(("Buyer", "Email", "Phone", "Market", "Buy box"),
+                    ((b["name"], b["email"], b["phone"], b["market"], b["box"]) for b in data["hot_buyers"]))
+    human = _table(("Deal", "Action", "Contact", "When"),
+                   ((r["street"], r["kind"], r["contact"], _when(r["at"])) for r in data["human_actions"]))
+    offers = _table(("Deal", "Recipient", "Cash offer", "Sent"),
+                    ((r["street"], r["recipient"], f"${r['price']:,.0f}", _when(r["sent_at"]))
+                     for r in data["offer_letters_sent"]))
+    blasts = _table(("Deal", "Metro", "Sent", "Queued", "Confirmed"),
+                    ((r["street"], r["market"], r["sent"], r["pending"], r["confirmed"]) for r in data["metro_blasts"]))
     inbox = "".join(_thread(thread) for thread in sms["threads"]) or "<p>No Telnyx conversations yet.</p>"
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Acquisitions desk</title>
@@ -189,7 +225,10 @@ ol{{list-style:none;padding:0;display:grid;gap:8px}} li{{padding:9px 12px;max-wi
 li.out{{justify-self:end;background:#254538}} li p{{white-space:pre-wrap;margin:4px 0 0}} .grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr));gap:16px}}
 </style></head><body><main><header><h1>Acquisitions desk</h1><small>Updated {_e(_when(data["as_of"]))}</small>
 <dl>{stats}</dl></header><section><h2>Telnyx conversations</h2>{inbox}</section>
-<section><h2>Email mailbox health</h2>{mail}</section>
+<section><h2>Needs Human Action</h2>{human}</section>
+<section><h2>Written Offer Letters Sent</h2>{offers}</section>
+<section><h2>Active Metro Buyer Blasts</h2>{blasts}</section>
+<section><h2>11-Mailbox Daily Utilization</h2>{mail}</section>
 <div class="grid"><section><h2>Active deals</h2>{deals}</section><section><h2>Hot buyers</h2>{buyers}</section></div>
 </main></body></html>"""
 

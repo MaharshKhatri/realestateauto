@@ -3706,13 +3706,13 @@ def refill_sms_pool(now, *, force=False, listings=(), buyers=None):
             continue
         state = sms_state(row)
         phone = deal_ledger.digits(row.get("agent_phone") or row.get("phone"))
-        street = row.get("street")
+        street = sms_copy.street(row.get("street"))
         if not (phone and street and state and row.get("agent_name") and outreach_policy.seller_allowed(state, now)) or sms_toll_free(phone):
             continue
         raw = (row.get("audit") or {}).get("raw") or {}
         detail = raw.get("description") or {}
         description = row.get("description") or (detail.get("text") if isinstance(detail, dict) else "")
-        candidate = {**row, "kind": "listing", "state": state, "phone": phone,
+        candidate = {**row, "kind": "listing", "state": state, "phone": phone, "street": street,
                      "description": description, "deal_id": deal_ledger.identifier(street, state),
                      "email": row.get("agent_email") or row.get("email") or row.get("to")}
         candidate["sms_only"] = bool(row.get("sms_only") or row.get("kind") == "listing" or not candidate["email"])

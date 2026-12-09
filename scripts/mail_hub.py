@@ -522,6 +522,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--approvals", nargs="*", metavar="ACTION", help="list | send ID | edit ID | reject ID")
     ap.add_argument("--auto-qual", choices=("on", "off", "status"))
     ap.add_argument("--auto-run", action="store_true")
+    ap.add_argument("--send-pending-offers", action="store_true", help="dispatch queued non-binding LOI letters")
     ap.add_argument("--sweep", action="store_true", help="re-scan the inbox and Spam lookback during --auto-run")
     ap.add_argument("--auto-mode", choices=("full_autonomous", "live", "shadow_approval", "status"))
     ap.add_argument("--llm-mode", choices=("off", "shadow", "price_free_live", "priced_live", "status"))
@@ -565,7 +566,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.sweep and (not args.auto_run or args.days < 1):
         ap.error("--sweep requires --auto-run and a positive --days")
     if args.auto_run:
-        return cmd_auto_run(args)
+        result = cmd_auto_run(args)
+        if not args.send_pending_offers:
+            return result
+    else:
+        result = 0
+    if args.send_pending_offers:
+        from engine import offer_letter
+        na = _na()
+        if na.ownership_block():
+            return 1
+        status = offer_letter.send_pending(na.now_et())
+        print(json.dumps({"offer_letters": status}))
+        return result or int(bool(status["errors"]))
     ap.print_help()
     return 0
 

@@ -10,6 +10,113 @@ FUNDING = re.compile(r"\b(?:I|we) (?:will|can confirm we will|confirm I will) (?
 BID = re.compile(r"\b(?:we|I) (?:commit to|agree to (?:buy|pay)|will buy (?:it )?for)\s*\$([\d,]+)(k?)\b", re.I)
 
 
+MOTIVATED = re.compile(r"\b(?:FSBO|for sale by owner|our portfolio|(?:multiple|several) properties|bulk sale|off[- ]market|off the market)\b", re.I)
+
+
+def buyer_evidence(buyer, text, event):
+    if (not buyer.get("qualified") or not buyer.get("anti_circumvention_confirmed")
+            or re.search(r"\b(?:if|unless|not|can't|cannot|maybe)\b|\?", text, re.I)):
+        return
+    if FUNDING.search(text):
+        buyer["funding_evidence_id"] = event
+    if bid := BID.search(text):
+        buyer["committed_price"] = int(bid[1].replace(",", "")) * (1000 if bid[2] else 1)
+
+
+def relay_kind(address):
+    from engine import gv_reply_matcher as gv
+    host = str(address).casefold().rpartition("@")[2]
+    if gv.is_relay(address) and host == "txt.voice.google.com":
+        return "voice"
+    if any(host == portal or host.endswith("." + portal) for portal in media_analyzer.MLS_PORTALS):
+        return "portal"
+    return ""
+
+
+def ingest_relay(inb, now):
+    """Attribute automated MLS or Voice mail without replying to the relay address."""
+    from engine import anthropic_dispo_brain as brain, gv_reply_matcher as gv, offer_letter, sms_transport
+    from engine.auto_negotiator import _na
+
+    kind = relay_kind(inb.sender)
+    na = _na()
+    deals = ledger.doc()["deals"]
+    copy = core_text(inb.text)
+    phone = ""
+    role = "seller"
+    if kind == "portal":
+        candidates = [d for d in deals.values() if ledger.property_record(d)
+                      and d.get("stage") not in {"DEAD", "ASSIGNED_CLOSED"}
+                      and na.street_in(inb.subject + "\n" + copy, na.normalize_street(d["street"]))]
+    elif kind == "voice" and gv.kind(inb.sender, inb.subject) == "text":
+        phone = ledger.digits(gv.relay_phone(inb.sender, inb.subject))
+        if not phone or gv.is_ignored(gv.load(na.GV_PATH), phone[-10:]):
+            return False
+        with sms_transport.db() as con:
+            links = {r["deal"]: r["role"] for r in con.execute("SELECT deal, role FROM phone_entities WHERE phone=?", (phone,))}
+        candidates = [d for d in deals.values() if d["id"] in links or phone == ledger.digits(d.get("agent_phone"))]
+        if len(candidates) > 1:
+            candidates = [d for d in candidates if gv.street_mentioned(copy, d.get("street", ""))]
+        if len(candidates) == 1:
+            role = links.get(candidates[0]["id"], "seller")
+    else:
+        return False
+    if len(candidates) != 1:
+        return False
+    deal = candidates[0]
+    key = deal["id"]
+    if inb.message_id in deal.get("observed", {}):
+        return True
+    if kind == "portal":
+        media = media_analyzer.inspect(key, inb, now)
+        links = media_analyzer.property_links(copy)
+        if not (media or links):
+            return False
+        with desk_state.edit(ledger.path(), {"deals": {}}) as doc:
+            current = doc["deals"][key]
+            current.setdefault("observed", {})[inb.message_id] = now.isoformat()
+            facts = current.setdefault("facts", {})
+            facts["photos_available"] = True
+            current["photo_urls"] = list(dict.fromkeys([*(current.get("photo_urls") or []), *links]))
+            for item in media:
+                current.setdefault("media", {})[item["file"]] = {**item, "message_id": inb.message_id}
+                for name, value in (item.get("facts") or {}).items():
+                    facts.setdefault(name, value)
+        return True
+
+    copy = gv.strip_voice(inb.text)
+    from engine.sms_gateway import classify_inbound_text
+    if classify_inbound_text(copy) == "stop":
+        sms_transport.suppress(phone, now, reason="Google Voice stop request")
+        return True
+    with desk_state.edit(ledger.path(), {"deals": {}}) as doc:
+        current = doc["deals"][key]
+        previous = current.get("seller_thread")
+        who = phone
+        if role == "buyer":
+            for contact, buyer in current.get("buyers", {}).items():
+                if ledger.digits(buyer.get("phone")) == phone:
+                    who = contact
+                    break
+        ledger.apply_message(current, who=who, role=role, text=copy, message_id=inb.message_id,
+                             now=inb.date, queue_buyer_reply=False)
+        if role == "seller":
+            if previous:
+                current["seller_thread"] = previous
+            if MOTIVATED.search(copy):
+                current.update(motivated_seller=True, priority=0)
+        else:
+            buyer_evidence(current["buyers"].get(who, {}), copy, inb.message_id)
+    if role == "seller":
+        from engine.sms_negotiator import _counter
+        if offer_letter.eligible(current, copy) and (price := _counter(current, copy, now)):
+            offer_letter.enqueue(key, current.get("agent_email"), price, now)
+        brain.dispatch_metro_buyer_blast(key, now)
+    else:
+        brain.handoff_contract(key, who, now)
+    return True
+
+
 def triage(message, subject, now):
     """One Haiku pass for a matched inbound. Only literal evidence can update the ledger."""
     if not ac.api_key():
@@ -92,13 +199,16 @@ def observe(inb, rec, history, now, *, triaged=None):
         if role == "buyer":
             if extra:
                 d.setdefault("buyer_media", {}).setdefault(inb.sender, {})[inb.message_id] = extra
-            b = d["buyers"].get(inb.sender,{})
-            if b.get("qualified") and b.get("anti_circumvention_confirmed") and not re.search(r"\b(if|unless|not|can't|cannot|maybe)\b|\?",core,re.I):
-                if FUNDING.search(core):
-                    b["funding_evidence_id"] = inb.message_id
-                bid = BID.search(core)
-                if bid:
-                    b["committed_price"] = int(bid[1].replace(",","")) * (1000 if bid[2] else 1)
+            buyer_evidence(d["buyers"].get(inb.sender, {}), core, inb.message_id)
+        else:
+            from engine import outreach_policy
+            if MOTIVATED.search(core):
+                d.update(motivated_seller=True, priority=0)
+            when = ledger.slot(core, inb.date, outreach_policy.zone_for(d))
+            if when and "?" not in core and re.search(r"\b(?:works|confirmed|go ahead|open|available)\b", core, re.I):
+                d.update(walkthrough_slot=when.isoformat(), priority=0)
+                if d.get("stage") in ledger.STAGES[:3]:
+                    d["stage"] = "WALKTHROUGH_OPEN"
         actions = [a for a in d.get("actions", {}).values() if a["trigger"] == inb.message_id]
     if d.get("agent_phone"):
         from engine import sms_transport
@@ -111,6 +221,9 @@ def observe(inb, rec, history, now, *, triaged=None):
         bandit_optimizer.log("walkthrough",d,root,inb.message_id,now)
     if role=="buyer" and d["buyers"].get(inb.sender,{}).get("confirmation_message_id")==inb.message_id:
         bandit_optimizer.log("buyer_match",d,root,inb.message_id,now)
+    from engine import anthropic_dispo_brain
     if role == "buyer":
+        anthropic_dispo_brain.handoff_contract(key, inb.sender, now)
         return bool(d.get("buyers", {}).get(inb.sender, {}).get("withdrawn"))
+    anthropic_dispo_brain.dispatch_metro_buyer_blast(key, now)
     return d.get("stage") == "DEAD"

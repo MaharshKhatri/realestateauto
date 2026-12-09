@@ -70,6 +70,9 @@ _fallbacks_rejected = False                                      # set (per proc
 
 DAILY_CAP_USD = 5.50                                             # across every group, per Eastern calendar day
 SPRINT_CAP_USD = 92.00                                           # the whole sprint (of about $95.36 in expiring promotional credit)
+SMS_REPLY_GROUP = "disposition"
+SMS_REPLY_JOB = "sms_negotiator"
+SMS_REPLY_RESERVE_USD = .50
 GROUP_DAILY_CAPS = {"negotiator": 3.25, "brain": 2.25}           # soft split of the daily cap so neither can starve the other
 CREDITS_EXPIRE = datetime(2026, 12, 17, 18, 30, tzinfo=ET)       # the sprint's cutoff, 30 minutes before the promotional credit ends (7:00 PM ET)
 PURCHASED_CAP_USD = 8.82                                         # the purchased balance: touched only with AI_ALLOW_PURCHASED_BALANCE=1
@@ -335,6 +338,12 @@ def reserve(model: str, group: str, job: str, worst: float, now: datetime | None
         elif tot["sprint"] + prior_spend() + worst > campaign_cap():
             raise BudgetExceeded(f"sprint cap ${SPRINT_CAP_USD:.2f} reached (${tot['sprint']:.2f} spent + ${worst:.3f} reserved)", kind="sprint_cap")
         daily = paced_cap(now, tot)
+        if (group, job) != (SMS_REPLY_GROUP, SMS_REPLY_JOB):
+            day = et_day(now)
+            sms_used = sum(float(row.get("cost") or row.get("reserve") or 0)
+                           for row in [*raw["events"], *raw["open"].values()]
+                           if row.get("day") == day and (row.get("group"), row.get("job")) == (SMS_REPLY_GROUP, SMS_REPLY_JOB))
+            daily -= max(0., min(SMS_REPLY_RESERVE_USD, daily * .15) - sms_used)
         if tot["day"] + worst > daily:
             raise BudgetExceeded(f"daily cap ${daily:.2f} reached (${tot['day']:.2f} so far today)", kind="daily_cap")
         gcap = GROUP_DAILY_CAPS.get(group)
@@ -502,13 +511,14 @@ def _send_with_retries(send: Transport, headers: dict[str, str], payload: bytes,
 
 def call(model: str, *, system: list[dict[str, Any]] | str, messages: list[dict[str, Any]], max_tokens: int, group: str, job: str, schema: dict[str, Any] | None = None,
          effort: str | None = None, tools: list[dict[str, Any]] | None = None, timeout: float = 120.0, transport: Transport | None = None, now: datetime | None = None,
-         retries: int = 2, sleep: Callable[[float], None] = time.sleep) -> Result:
+         retries: int = 2, sleep: Callable[[float], None] = time.sleep,
+         allow_provider_fallbacks: bool = True) -> Result:
     """One Messages API call under the spend ledger. Raises ApiError / BudgetExceeded / NoKey; never returns a refusal or a truncated answer."""
     global _fallbacks_rejected
     key = api_key()
     if not key.startswith("sk-ant-"):
         raise NoKey("no ANTHROPIC_API_KEY on this machine (add it to .env with scripts/set_anthropic_key.py)", kind="no_key")
-    use_fb = uses_fallbacks(model)
+    use_fb = allow_provider_fallbacks and uses_fallbacks(model)
     body = build_body(model, system, messages, max_tokens=max_tokens, schema=schema, effort=effort, tools=tools, fallbacks=use_fb)
     payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
     one_hour = has_1h_cache(body)

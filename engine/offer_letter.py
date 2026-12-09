@@ -1,0 +1,213 @@
+"""Generate and dispatch unsigned, non-binding cash offer letters."""
+from __future__ import annotations
+
+import hashlib
+from datetime import datetime, timedelta
+from io import BytesIO
+import logging
+import re
+
+from engine import deal_ledger, desk_state, mailbox_pool, outreach_policy
+
+LOGGER = logging.getLogger(__name__)
+EMAIL = re.compile(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}")
+WRITTEN = re.compile(
+    r"\b(?:written (?:cash |non-binding )?offer|offer letter|letter of intent|"
+    r"(?:send|email|submit)(?:\W+\w+){0,5}\W+(?:offer|loi)|"
+    r"offers? (?:that are )?(?:properly )?submitted (?:via|by) email)\b", re.I
+)
+DISCLOSURES = {
+    "IN": outreach_policy.HEADER + " (IC 32-21-16.5-4)",
+    "OH": ("Ohio R.C. 5301.95: Khatri Acquisitions may act as a wholesaler and transfer its contractual "
+           "interest for profit. Any required separate disclosure must be reviewed, signed and dated before a binding agreement."),
+    "TN": ("Tennessee equitable-interest disclosure: If a purchase agreement is later executed, Khatri Acquisitions "
+           "may assign its contractual interest for profit. This letter conveys no legal title or equitable interest."),
+}
+
+
+def eligible(deal, text):
+    facts = deal.get("facts") or {}
+    return bool(WRITTEN.search(text) or facts.get("occupancy") and (
+        facts.get("systems_condition") or facts.get("media_condition") or facts.get("photos_available")))
+
+
+def generate(deal, price, now):
+    from reportlab.lib.utils import simpleSplit
+    from reportlab.pdfgen.canvas import Canvas
+
+    if not re.fullmatch(r"[\w-]{1,64}", deal["id"], re.ASCII) or not isinstance(price, int) or not 5_000 <= price <= 20_000_000:
+        raise ValueError("invalid offer identity or price")
+    path = desk_state.directory() / "offers" / f"{deal['id']}_{price}_loi.pdf"
+    if path.is_file():
+        return path
+    buf = BytesIO()
+    pdf = Canvas(buf, pagesize=(612, 792), invariant=True)
+    pdf.setTitle("Non-Binding Cash Offer Letter")
+    y = 738
+
+    def write(text, *, bold=False, size=11):
+        nonlocal y
+        font = "Helvetica-Bold" if bold else "Helvetica"
+        pdf.setFont(font, size)
+        for line in simpleSplit(" ".join(str(text).split()), font, size, 508):
+            pdf.drawString(52, y, line)
+            y -= size + 5
+        y -= 9
+
+    write("Khatri Acquisitions | Maharsh Khatri", bold=True, size=17)
+    write(now.astimezone(outreach_policy.zone_for(deal) or now.tzinfo).strftime("%B %d, %Y"))
+    write(", ".join(str(deal[k])[:160] for k in ("street", "city", "state", "zip") if deal.get(k)))
+    write("NON-BINDING CASH OFFER / LETTER OF INTENT", bold=True, size=15)
+    write("SUBJECT TO WALKTHROUGH & FORMAL PURCHASE AGREEMENT", bold=True)
+    write(f"Proposed purchase price: ${price:,}", bold=True, size=14)
+    write("100% cash, as-is. The seller would make no repairs and provide no cleanout.")
+    write("Target closing: 10-14 days after execution, subject to clear title and coordination through a licensed local title company.")
+    write("Earnest money: to be agreed and deposited only upon execution of a formal purchase agreement.")
+    write("Maharsh Khatri is the direct, unrepresented principal buyer. No buyer-agent commission is required.")
+    write("This letter is an indication of interest only. It creates no obligation to buy, sell, fund or execute any agreement.")
+    for disclosure in dict.fromkeys(filter(None, (DISCLOSURES.get(deal.get("state")),
+                      outreach_policy.matrix().get("written_disclosures", {}).get(deal.get("state"))))):
+        write(disclosure)
+    pdf.showPage()
+    pdf.save()
+    desk_state.atomic(path, buf.getvalue())
+    return path
+
+
+def enqueue(key, recipient, price, now, *, thread=None, via_reply=False):
+    recipient = str(recipient or "").strip().casefold()
+    if not EMAIL.fullmatch(recipient) or not isinstance(price, int) or price < 5000:
+        return ""
+    digest = hashlib.sha256(f"{key}|{recipient}|{price}".encode()).hexdigest()[:28]
+    with desk_state.edit(deal_ledger.path(), {"deals": {}}) as doc:
+        deal = doc["deals"].get(key)
+        if (not deal or deal.get("stage") in {"DEAD", "ASSIGNED_CLOSED", "UNDER_CONTRACT"} or
+                not outreach_policy.seller_allowed(deal.get("state"), now, attorney_cleared=deal.get("attorney_cleared") is True)
+                or (deal.get("facts") or {}).get("title_issues")):
+            return ""
+        deal.setdefault("offer_letters", {}).setdefault(digest, {
+            "id": digest, "recipient": recipient, "price": price,
+            "created_at": now.isoformat(), "status": "reply_queued" if via_reply else "pending", "thread": thread or {},
+        })
+    return digest
+
+
+def _update(key, ident, **fields):
+    with desk_state.edit(deal_ledger.path(), {"deals": {}}) as doc:
+        deal = doc["deals"][key]
+        row = deal["offer_letters"][ident]
+        row.update(fields)
+        if row["status"] == "sent":
+            deal.setdefault("offer_letters_sent", {})[ident] = {k: row[k] for k in (
+                "recipient", "price", "sent_at", "mailbox", "message_id")}
+            deal.update(priority=0, offer_engaged=True)
+
+
+def record_reply(key, ident, result, mailbox, now):
+    if result.ok or result.ambiguous:
+        _update(key, ident, status="sent" if result.ok else "unknown", message_id=result.message_id,
+                mailbox=mailbox, sent_at=now.isoformat())
+        if result.ok:
+            from engine.anthropic_dispo_brain import dispatch_metro_buyer_blast
+            dispatch_metro_buyer_blast(key, now)
+
+
+def dispatch(key, ident, now):
+    """Use the shared SMTP outbox, recovering uncertain delivery through Gmail Sent."""
+    from engine.auto_negotiator import _na
+    from engine import anthropic_dispo_brain as brain
+    na = _na()
+    lock = desk_state.directory() / "offers" / f".{ident}.lock"
+    with desk_state.lock(lock.parent / ".dispatch.lock", blocking=False) as waiting, desk_state.lock(lock, blocking=False) as acquired:
+        if not waiting or not acquired:
+            return "pending"
+        deal = deal_ledger.doc()["deals"][key]
+        row = deal["offer_letters"][ident]
+        if row["status"] == "sent":
+            return "already_sent"
+        if (deal.get("stage") in {"DEAD", "ASSIGNED_CLOSED", "UNDER_CONTRACT"} or
+                not outreach_policy.seller_allowed(deal.get("state"), now, attorney_cleared=deal.get("attorney_cleared") is True)
+                or (deal.get("facts") or {}).get("title_issues") or na.suppression_reason(row["recipient"], now)):
+            return "held"
+        if row.get("message_id"):
+            intent = next((i for i in na.outbox_load()["intents"] if i["rfc_message_id"] == row["message_id"]), None)
+            if intent and intent["status"] == "CONFIRMED_SENT":
+                _update(key, ident, status="sent", sent_at=intent.get("resolved_at_utc") or now.isoformat())
+                brain.dispatch_metro_buyer_blast(key, now)
+                return "sent"
+            if intent and intent["status"] in na.UNRESOLVED:
+                return "pending"
+        if na.ownership_block() or not na.reply_window_open(now):
+            return "pending"
+        st = na.load_state()
+        thread = row.get("thread") or {}
+        preferred = thread.get("mailbox") or (deal.get("seller_thread") or {}).get("mailbox")
+        health = na.mailbox_read_health(st, now)
+        choices = [a for a in na.load_accounts() if a.user and a.password and not na.pause_active(st, now, a.id)
+                   and health.get(a.id, {}).get("healthy", True) and mailbox_pool.ready(a, st, now)]
+        if not choices:
+            return "pending"
+        account = min(choices, key=lambda a: (a.id != preferred, na.sent_in_last(st, now, account=a.id) /
+                      max(1, na.account_cap(a, st, now)), not a.primary, a.id))
+        same_thread = account.id == thread.get("mailbox") and thread.get("sender", "").casefold() == row["recipient"]
+        subject = f"Non-binding cash offer for {deal['street']}"
+        if same_thread and thread.get("subject"):
+            from engine.auto_negotiator import reply_subject
+            subject = reply_subject(thread["subject"])
+        price = row["price"]
+        path = generate(deal, price, now)
+        body = (f"Hi there,\n\nMy non-binding offer for {deal['street']} is ${price:,} cash, as-is.\n"
+                "The seller can skip repairs and cleanout, with a target close in 10-14 days after execution.\n"
+                "I'm buying directly, so there's no buyer-agent commission required.\n"
+                "Would you present the attached letter to the seller?\n\nMaharsh Khatri")
+        body = outreach_policy.seller_copy(body, deal["state"])
+        msg, mid = na.build_message(row["recipient"], subject, body, cold=False, account=account,
+                                    in_reply_to=thread.get("message_id") if same_thread else None, attachments=[path])
+        _update(key, ident, status="reserved", message_id=mid, mailbox=account.id)
+        extra = {"log_entry": {"message_id": mid, "item": ident, "deal_id": key, "account": account.id,
+                               "to": row["recipient"], "subject": subject, "street": deal["street"], "state": deal["state"],
+                               "kind": "reply", "status": "sent", "timestamp": na.utc_iso(now),
+                               "in_reply_to": thread.get("message_id") if same_thread else None}}
+        try:
+            intent = na.outbox_add(message_id=mid, mailbox=account.id, recipient=row["recipient"], kind="reply",
+                                   now=now, subject=subject, item=ident, extra=extra)
+        except na.DispatchBlocked:
+            _update(key, ident, status="pending", message_id="")
+            return "pending"
+        try:
+            with na.dispatch_guard(row["recipient"], now):
+                na.send_smtp(msg, **na._kw(account))
+        except Exception as exc:
+            ambiguous = na.classify_send_failure(exc) == "ambiguous"
+            na.outbox_update(intent["intent_id"], now, status="AMBIGUOUS_PENDING" if ambiguous else "CONFIRMED_FAILED",
+                             last_error=type(exc).__name__)
+            _update(key, ident, status="unknown" if ambiguous else "pending")
+            LOGGER.warning("LOI dispatch %s for %s: %s", "unconfirmed" if ambiguous else "deferred", key, type(exc).__name__)
+            return "pending"
+        na.outbox_update(intent["intent_id"], now, status="CONFIRMED_SENT", resolved_at_utc=na.utc_iso(now))
+        _update(key, ident, status="sent", sent_at=now.isoformat())
+        na._append_log(extra["log_entry"], na.LOG_PATH)
+        brain.dispatch_metro_buyer_blast(key, now)
+        return "sent"
+
+
+def send_pending(now, *, limit=25):
+    from engine.auto_negotiator import load_state as reply_state
+    counts = {"sent": 0, "pending": 0, "errors": 0}
+    reply_queue = set()
+    if deal_ledger.path().exists():
+        reply_queue = {tuple(item["offer_letter"]) for item in reply_state().get("ai_pending", {}).values()
+                       if item.get("offer_letter")}
+    jobs = [(row.get("created_at", ""), deal_id, key)
+            for deal_id, deal in deal_ledger.doc()["deals"].items()
+            for key, row in (deal.get("offer_letters") or {}).items()
+            if row["status"] != "sent" and (row["status"] != "reply_queued" or
+                ((deal_id, key) not in reply_queue and now - datetime.fromisoformat(row["created_at"]) >= timedelta(minutes=20)))]
+    for _, deal_id, key in sorted(jobs)[:limit]:
+        try:
+            status = dispatch(deal_id, key, now)
+            counts["sent" if status == "sent" else "pending"] += 1
+        except (OSError, ValueError, KeyError):
+            counts["errors"] += 1
+            LOGGER.exception("Could not dispatch LOI for deal %s", deal_id)
+    return counts

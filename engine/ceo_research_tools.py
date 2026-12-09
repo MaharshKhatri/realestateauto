@@ -123,6 +123,21 @@ def _request(provider: str, cache_key: str, method: str, url: str, now: datetime
     return value
 
 
+def search_buyer_businesses(city, state, now):
+    """Find public business contacts with the existing Firecrawl credit and cache controls."""
+    location = " ".join((city, state)).strip()
+    if not re.fullmatch(r"[A-Za-z .'-]{3,70}", location):
+        return None
+    result = _request("firecrawl", f"buyer-search:{location.casefold()}", "POST",
+                      "https://api.firecrawl.dev/v2/search", now,
+                      json={"query": f"local cash real estate investor property buyers company contact {location}",
+                            "limit": 8})
+    web = (result.get("data") or {}).get("web", []) if isinstance(result, dict) else None
+    if web is None:
+        return None
+    return [row for row in web if isinstance(row, dict) and not url_problem(str(row.get("url") or ""))]
+
+
 def url_problem(url: str) -> str | None:
     """Why a link found in a message must not be fetched (None = safe to read)."""
     try:

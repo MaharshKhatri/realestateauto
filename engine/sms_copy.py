@@ -67,10 +67,36 @@ def listing_hooks(row):
     return ()
 
 
+_SUFFIXES = {"avenue": "Ave", "ave": "Ave", "street": "St", "st": "St", "road": "Rd", "rd": "Rd",
+             "drive": "Dr", "dr": "Dr", "lane": "Ln", "ln": "Ln", "boulevard": "Blvd", "blvd": "Blvd",
+             "court": "Ct", "ct": "Ct", "place": "Pl", "pl": "Pl", "way": "Way", "terrace": "Ter", "ter": "Ter"}
+_DIRECTIONS = {"n", "s", "e", "w", "ne", "nw", "se", "sw", "north", "south", "east", "west"}
+
+
+def street(value):
+    tokens = compact(value).split(",", 1)[0].split()
+    for i, token in enumerate(tokens[1:], 1):
+        suffix = _SUFFIXES.get(token.lower().rstrip("."))
+        if not suffix:
+            continue
+        tail = tokens[i + 1:]
+        direction = tail.pop(0) if tail and tail[0].lower().rstrip(".") in _DIRECTIONS else ""
+        name = [x.casefold().rstrip(".") for x in tokens[1:i]]
+        repeated = len(tail) > len(name) and [x.casefold().rstrip(".") for x in tail[:len(name)]] == name
+        if repeated and _SUFFIXES.get(tail[len(name)].lower().rstrip(".")) == suffix:
+            tail = tail[len(name) + 1:]
+        while tail and _SUFFIXES.get(tail[0].lower().rstrip(".")) == suffix:
+            tail.pop(0)
+        if direction and tail and tail[0].casefold() == direction.casefold():
+            tail.pop(0)
+        return " ".join([*tokens[:i], suffix, *([direction] if direction else []), *tail])
+    return " ".join(tokens)
+
+
 def compose(row, *, bump=False, limit=154):
     name = first_name(row) or compact(row.get("company"))
     buyer = row.get("kind") in {"buyer", "partner"}
-    target = buyer_market(row) if buyer else compact(row.get("street")).split(",")[0]
+    target = buyer_market(row) if buyer else street(row.get("street"))
     if not target or not name:
         return ""
     forms = []

@@ -23,13 +23,32 @@ def finish(key, action, status, mid, mailbox, now):
         a.update(status=status, message_id=mid, mailbox=mailbox, updated=now.isoformat())
         if status == "sent":
             buyer = d.setdefault("buyers", {}).get(a.get("buyer") or a["to"], {})
-            if a["kind"] == "terms":
-                buyer["terms_sent_id"] = mid
+            if a["kind"] in {"terms", "metro_pitch"}:
+                buyer.update(terms_sent_id=mid, terms_mailbox=mailbox)
             if a["kind"] == "request_booking":
                 buyer["booking_requested_id"] = mid
 
 
-def dispatch(now, accounts, state, used, caps):
+def reconcile_metro(now):
+    na = _na()
+    intents = {i["rfc_message_id"]: i for i in na.outbox_load()["intents"]}
+    for deal in deal_ledger.doc()["deals"].values():
+        for action in deal.get("actions", {}).values():
+            if action["kind"] != "metro_pitch" or action["status"] not in {"reserved", "unknown"}:
+                continue
+            mid = action.get("message_id")
+            intent = intents.get(mid)
+            if intent and intent["status"] == "CONFIRMED_SENT":
+                finish(deal["id"], action["id"], "sent", mid, action["mailbox"], now)
+            elif intent and intent["status"] == "CONFIRMED_FAILED":
+                finish(deal["id"], action["id"], "pending", mid, action["mailbox"], now)
+            elif not intent and action["status"] == "reserved":
+                claimed = na.parse_iso(action.get("claimed_at"))
+                if claimed and now - claimed >= na.PENDING_STALE:
+                    finish(deal["id"], action["id"], "pending", mid, action["mailbox"], now)
+
+
+def dispatch(now, accounts, state, used, caps, *, metro_only=False):
     if not deal_ledger.path().exists():
         return None
     na = _na()
@@ -39,7 +58,9 @@ def dispatch(now, accounts, state, used, caps):
         a = d["actions"][aid]
         dest = a["to"].lower()
         thread = a.get("thread") or {}
-        cold = a["kind"] == "pitch"
+        if metro_only and a["kind"] != "metro_pitch":
+            continue
+        cold = a["kind"] in {"pitch", "metro_pitch"}
         if not outreach_policy.open_now(d, now) or not cold and not thread.get("message_id"):
             continue
         if not cold and thread.get("sender",dest).lower() != dest:
@@ -62,7 +83,7 @@ def dispatch(now, accounts, state, used, caps):
             continue
         if cold and b and not deal_ledger.fits_buyer(d, b):
             continue
-        if cold and (not b or na.recipient_verdict({"to":dest}) != na.VERDICT_SAFE):
+        if cold and (not b or (a["kind"] != "metro_pitch" and na.recipient_verdict({"to": dest}) != na.VERDICT_SAFE)):
             continue
         if seller and not outreach_policy.seller_allowed(d["state"], now):
             continue
@@ -109,7 +130,7 @@ def dispatch(now, accounts, state, used, caps):
             row = current["actions"][aid]
             if row["status"] != "pending" or current.get("stage") in ("DEAD","ASSIGNED_CLOSED") or current.get("buyers",{}).get(dest,{}).get("withdrawn"):
                 continue
-            row.update(status="reserved", message_id=mid, mailbox=account.id)
+            row.update(status="reserved", message_id=mid, mailbox=account.id, claimed_at=now.isoformat())
         rec = {"message_id":mid, "item":aid, "deal_id":key,"account":account.id, "to":dest, "subject":subject,
                "street":d["street"], "state":d["state"],"timestamp":na.utc_iso(now),"status":"sending",
                "sender_domain":account.user.rpartition("@")[2],"kind":"dispo" if cold else "reply",
@@ -117,7 +138,7 @@ def dispatch(now, accounts, state, used, caps):
         try:
             intent = na.outbox_add(message_id=mid, mailbox=account.id,recipient=dest,kind=rec["kind"],now=now,subject=subject,item=aid)
         except na.DispatchBlocked:
-            finish(key,aid,"held",mid,account.id,now)
+            finish(key,aid,"pending" if a["kind"] == "metro_pitch" else "held",mid,account.id,now)
             continue
         state.setdefault("sends", []).append(rec)
         na.save_state(state)
@@ -132,6 +153,8 @@ def dispatch(now, accounts, state, used, caps):
             finish(key,aid,"unknown" if uncertain else "pending",mid,account.id,now)
             return {"action":rec["status"],"account":account.id}
         rec["status"] = "sent"
+        if a["kind"] == "metro_pitch":
+            na.acct_state(state, account.id)["last_smtp_accept"] = na.utc_iso(now)
         na._pace(state, account.id, now, None)
         na.save_state(state)
         na.outbox_update(intent["intent_id"],now,status="CONFIRMED_SENT",resolved_at_utc=na.utc_iso(now))

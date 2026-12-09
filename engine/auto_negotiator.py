@@ -50,7 +50,7 @@ DELAY_MINUTES = (0.0, 0.5)                                            # near-ins
 SHADOW_HOURS = 24                                                     # a shadow-mode entry waits this long, then expires
 REPLY_CAP_24H = 50                                                    # replies one mailbox may send in a rolling 24 hours
 REPLY_GAP_SECONDS = 90                                                # spacing between this mailbox's outbound replies
-LOOKBACK_DAYS = 7
+LOOKBACK_DAYS = 3
 BASELINE_HOURS = 336                                                  # first pass covers last 14 days
 AUTO_MAX_AGE_HOURS = 336                                              # threads up to 14 days old remain eligible for autonomous reply
 HUMAN_HOURS = ((0, 0), (24, 0))                                       # 24/7 replies across all mailboxes
@@ -868,12 +868,13 @@ def gmail_imap(conn):
             "X-GM-EXT-1" in getattr(conn, "capabilities", ()))
 
 
-def imap_scoped_search(conn, days, since, *criteria, uid=True):
+def imap_scoped_search(conn, days, since, *criteria, uid=True, tail=False, force_tail=False):
     """Use Gmail's indexed date search when supported, with portable IMAP fallback."""
     def search(*terms):
         return conn.uid("search", None, *terms) if uid else conn.search(None, *terms)
 
-    if gmail_imap(conn):
+    gmail = gmail_imap(conn)
+    if gmail and not force_tail:
         try:
             typ, data = search("X-GM-RAW", f'"newer_than:{days}d"', *criteria)
             if typ == "OK":
@@ -882,6 +883,13 @@ def imap_scoped_search(conn, days, since, *criteria, uid=True):
             raise
         except imaplib.IMAP4.error:
             pass
+    if gmail and tail and uid:
+        response = conn.response("UIDNEXT")[1]
+        if response and response[0] and int(response[0]) > 0:
+            start = max(1, int(response[0]) - 500)
+            if criteria[:1] == ("UID",):
+                start = max(start, int(criteria[1].split(":")[0]))
+            return search("UID", f"{start}:*")
     return search("SINCE", since, *criteria)
 
 
@@ -916,7 +924,7 @@ class GmailIO:
         acct = self.account(mailbox)
         own = self.own_addresses()
 
-        def run() -> list[Inbound]:
+        def run(force_tail=False) -> list[Inbound]:
             conn, _user = na.imap_connect(acct)
             out: list[Inbound] = []
             try:
@@ -931,7 +939,7 @@ class GmailIO:
                     validity = str(conn.response("UIDVALIDITY")[1][0]) if cursor is not None else ""
                     last = cursor.get("last", 0) if cursor and cursor.get("validity") == validity else 0
                     criteria = ("UID", f"{last + 1}:*") if last else ()
-                    typ, data = imap_scoped_search(conn, days, since, *criteria)
+                    typ, data = imap_scoped_search(conn, days, since, *criteria, tail=True, force_tail=force_tail)
                     if typ != "OK":
                         raise OSError("UID search failed")
                     uids = sorted((u for u in (data[0] or b"").split() if int(u) > last), key=int)
@@ -965,7 +973,7 @@ class GmailIO:
 
         for attempt in range(2):
             try:
-                return run()
+                return run(force_tail=bool(attempt))
             except (OSError, imaplib.IMAP4.abort):
                 if attempt:
                     raise
@@ -1519,6 +1527,9 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
     sent_cache: dict[str, list[tuple]] = {}
 
     def relevant(info: dict[str, Any]) -> bool:
+        from engine import desk_inbound
+        if desk_inbound.relay_kind(info["sender"]):
+            return True
         if info["bulk"]:
             return False
         if sweep and not _PERSONAL_THREAD.search(info["subject"]) and not _EXT_SUBJ_NOISE_RE.search(info["subject"]):
@@ -1594,6 +1605,19 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
                 out["read"] += 1
                 if inb.message_id and inb.message_id in done and not sweep:
                     out["already_processed"] += 1                # re-read from the lookback window: handled on an earlier pass
+                    continue
+                from engine import desk_inbound
+                if inb.message_id and desk_inbound.relay_kind(inb.sender):
+                    try:
+                        if desk_inbound.ingest_relay(inb, now):
+                            out["desk_relays"] = out.get("desk_relays", 0) + 1
+                        done.add(inb.message_id)
+                    except (OSError, ValueError, KeyError) as exc:
+                        retry_pages.add((acct_id, folder))
+                        out["errors"] += 1
+                        if sweep:
+                            audit[acct_id]["errors"] += 1
+                        na.log(f"desk relay failed ({type(exc).__name__})")
                     continue
                 if not inb.message_id or not inb.human:
                     out["not_human"] += 1

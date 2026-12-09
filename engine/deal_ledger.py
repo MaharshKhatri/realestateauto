@@ -13,7 +13,7 @@ TERMS = ("Please confirm in writing that you won't contact the seller or listing
          "Once confirmed, I can share the address and the comp summary.")
 STAGES = ("INQUIRY", "CONDITION_KNOWN", "FLOOR_CONFIRMED", "WALKTHROUGH_OPEN", "BUYER_MATCHED",
           "WALKTHROUGH_BOOKED", "UNDER_CONTRACT", "ASSIGNED_CLOSED", "DEAD")
-DEAD = re.compile(r"\b(?:already sold|has sold|is sold|no longer available|withdrawn|off the market|deal is dead)\b", re.I)
+DEAD = re.compile(r"\b(?:already sold|has sold|is sold|no longer available|withdrawn|deal is dead)\b", re.I)
 HOSTILE = re.compile(
     r"\b(?:remove me|unsubscribe|leave me alone|cease and desist)\b|^\s*stop[.!\s]*$|"
     r"\b(?:sue (?:you|your (?:company|firm))|(?:take|see) you (?:in|to) court|"
@@ -50,6 +50,22 @@ def path():
 
 def doc():
     return desk_state.read(path(), {"deals": {}})
+
+
+def property_record(deal):
+    street = str(deal.get("street") or "").strip()
+    return bool(re.match(r"^\d{1,7}[A-Za-z]?(?:[-/]\d+)?\s+\S+", street)
+                and re.fullmatch(r"[A-Z]{2}", str(deal.get("state") or "")))
+
+
+def record_human_action(key, event, kind, contact, now):
+    if key not in doc()["deals"]:
+        return
+    with desk_state.edit(path(), {"deals": {}}) as data:
+        if deal := data["deals"].get(key):
+            deal.setdefault("human_actions", {}).setdefault(event, {
+                "kind": kind, "contact": contact, "at": now.isoformat(),
+            })
 
 
 def identifier(street, state):
@@ -246,7 +262,7 @@ def apply_message(deal, *, who, role, text, message_id, now, thread=None, author
                 deal["stage"]="BUYER_MATCHED"
         if b.get("anti_circumvention_confirmed"):
             for action in deal.get("actions",{}).values():
-                if action["to"]==who and action["kind"] in ("terms","pitch") and action["status"]=="pending":
+                if action["to"]==who and action["kind"] in ("terms", "pitch", "metro_pitch") and action["status"]=="pending":
                     action["status"]="superseded"
         if not b.get("anti_circumvention_confirmed"):
             if queue_buyer_reply:

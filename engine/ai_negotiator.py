@@ -1645,6 +1645,8 @@ def handle(inb: an.Inbound, rec: dict[str, Any], verdict: an.Verdict, *, io: Any
             return "ai_courtesy"
         if live and deal_ledger.binding_request(core):
             tag = "APPROVE-CONTRACT"
+            deal_ledger.record_human_action(deal_ledger.identifier(c.street, c.state), inb.message_id,
+                                            tag, inb.sender, now)
             number = deal_ledger.seller_number(core)
             kind = "seller_net" if number and _NET_WORDS.search(core) else "seller_floor_or_counter"
             agreed = price_equivalent(number, kind, c.state) if number else None
@@ -1777,9 +1779,25 @@ def _deliver(c: Ctx, text: str, raw_body: str, numbers: list[int], action: str, 
             numbers, action = [], "SEND_PRICE_FREE_REPLY"
         if reduced != text:
             text = raw_body = reduced
+    offer_record = None
+    if numbers and c.track == "seller_agent" and c.deal.get("id"):
+        from engine import desk_inbound, offer_letter
+        if offer_letter.eligible(c.deal, c.core):
+            price = numbers[-1]
+            thread = desk_inbound.envelope(c.inb)
+            dest = offer_letter.EMAIL.search(c.core) if offer_letter.WRITTEN.search(c.core) else None
+            recipient = dest[0].casefold() if dest else c.inb.sender
+            ident = offer_letter.enqueue(c.deal["id"], recipient, price, c.now, thread=thread,
+                                         via_reply=recipient == c.inb.sender)
+            if ident and recipient == c.inb.sender:
+                row = deal_ledger.doc()["deals"][c.deal["id"]]["offer_letters"][ident]
+                if row["status"] not in {"sent", "unknown", "reserved"}:
+                    attachments = [*attachments, str(offer_letter.generate(c.deal, price, c.now))]
+                    offer_record = (c.deal["id"], ident)
     _schedule(c.st, c.key, c, text, raw_body, numbers, action, intent, rng, allow_phone=allow_phone)
     pending = c.st["ai_pending"][c.key]
     pending.update(attachments=list(attachments), terms=list(terms), unlocked=list(unlocked), state=c.state,
+                   offer_letter=offer_record,
                    property_materials=_has_property_materials(c.inb, c.core),
                    grounding=[term for term in GROUNDING_TERMS if any(_has_term(term, value) for value in c.evidence)])
     if action == "OFFER_BACKUP" or intent == "UNDER_CONTRACT_OR_PENDING":
@@ -1954,6 +1972,12 @@ def send_due(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[str, A
             out["cancelled"] = out.get("cancelled", 0) + 1             # the operator already answered by hand
             continue
         acct = io.account(inb.mailbox)
+        if item.get("offer_letter"):
+            deal_id, ident = item["offer_letter"]
+            row = deal_ledger.doc()["deals"].get(deal_id, {}).get("offer_letters", {}).get(ident, {})
+            if row.get("status") in {"sent", "reserved", "unknown"}:
+                st["ai_pending"].pop(key, None)
+                continue
         body = an.with_footer(item["body"], state=state, account=acct)
         track = "buyer_partner" if rec.get("track") == "partner" else "seller_agent"
         # a draft is re-checked at send time exactly as at draft time (a wall added later still applies)
@@ -2027,6 +2051,9 @@ def send_due(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[str, A
         res = an.send_reply(inb, body, io=io, st=st_main, idx=idx, now=now, auto=True, scenario="AI_" + str(item.get("action") or item.get("intent") or "REPLY"), state=state,
                             price_ok=bool(numbers), phone_ok=bool(item.get("allow_phone")),
                             attachments=item.get("attachments"), unlocked=item.get("unlocked", ()))
+        if (res.ambiguous or res.ok) and item.get("offer_letter"):
+            from engine import offer_letter
+            offer_letter.record_reply(*item["offer_letter"], res, inb.mailbox, now)
         if res.ambiguous or res.ok:
             if item.get("terms") and res.message_id:
                 from engine import anthropic_dispo_brain
@@ -2037,6 +2064,13 @@ def send_due(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[str, A
             an.save_state(st)
             continue
         if res.ok:
+            if numbers and track == "seller_agent" and not item.get("offer_letter"):
+                from engine import anthropic_dispo_brain, desk_state
+                deal_id = deal_ledger.identifier(str(rec.get("street") or ""), state)
+                if deal_id in deal_ledger.doc()["deals"]:
+                    with desk_state.edit(deal_ledger.path(), {"deals": {}}) as doc:
+                        doc["deals"][deal_id].update(last_cash_offer=numbers[-1], offer_engaged=True, priority=0)
+                    anthropic_dispo_brain.dispatch_metro_buyer_blast(deal_id, now)
             sent_this_pass += 1
             st["ai_pending"].pop(key, None)
             log_event(st, now, rec, inb, str(item.get("intent") or ""), "sent", numbers=numbers, note=str(item.get("action") or ""))

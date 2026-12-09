@@ -1122,9 +1122,9 @@ def imap_connect(account: Account | None = None, *, retries: int = 1) -> tuple[i
     for attempt in range(max(1, retries + 1)):
         conn = None
         try:
-            conn = imaplib.IMAP4_SSL("imap.gmail.com", 993, ssl_context=mail.ssl_context(), timeout=25)
+            conn = imaplib.IMAP4_SSL("imap.gmail.com", 993, ssl_context=mail.ssl_context(), timeout=30)
             conn.login(user, password)
-            conn.sock.settimeout(25)
+            conn.sock.settimeout(30)
             return conn, user
         except (TimeoutError, OSError, imaplib.IMAP4.abort, ssl.SSLError) as exc:
             last_exc = exc
@@ -1282,12 +1282,14 @@ def read_sent_index(days: int = 45, now: datetime | None = None, account: Accoun
             if typ != "OK":
                 raise RuntimeError("could not open the Gmail Sent folder")
             since = (now - timedelta(days=days)).strftime("%d-%b-%Y")
-            typ, data = conn.search(None, "SINCE", since)
+            from engine.auto_negotiator import gmail_imap, imap_scoped_search
+            gmail = gmail_imap(conn)
+            typ, data = imap_scoped_search(conn, days, since, uid=gmail, tail=gmail, force_tail=bool(attempt))
             if typ != "OK":
                 raise OSError("IMAP Sent search failed")
             ids = data[0].split() if data and data[0] else []
             day_ago = now - timedelta(hours=24)
-            for _uid, msg in _fetch_headers(conn, ids, "TO CC BCC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES", strict=True):
+            for _uid, msg in _fetch_headers(conn, ids, "TO CC BCC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES", uid=gmail, strict=True):
                 try:
                     when = email.utils.parsedate_to_datetime(str(msg.get("Date") or ""))
                     when = when if when.tzinfo else when.replace(tzinfo=timezone.utc)
@@ -2196,6 +2198,15 @@ def choose_mailbox(track: str | None, usable: list[Account], used: dict[str, int
     return min(cands, key=lambda a: (not a.primary, a.partner_first, used[a.id] / caps[a.id]))      # deals: primary first, partner-first mailboxes last
 
 
+def fair_share_mailbox(usable, used, caps, *, fragile=(), to="", last_sent=None):
+    """Use the lowest ratio of actual sends to current capacity; break ties by oldest send."""
+    last_sent = last_sent or {}
+    candidates = [a for a in usable if caps.get(a.id, 0) > used.get(a.id, 0)
+                  and (not to or a.id not in fragile or free_webmail(to))]
+    return min(candidates, default=None,
+               key=lambda a: (used.get(a.id, 0) / caps[a.id], last_sent.get(a.id) or "", not a.primary, a.id))
+
+
 def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: dict[str, Any] | None = None,
               start_at: datetime | None = None, rng: random.Random | None = None,
               partner_queue: list[dict[str, Any]] | None = None) -> dict[str, Any]:
@@ -2222,6 +2233,8 @@ def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: d
                 if len(accounts) > 1 else (pause_active(st, now) or {}).get("why", "")}
     if not window_open(now):
         return {"action": "wait", "why": "outside the cold-send hours (Mon-Sat 8 AM-9 PM ET, never Sunday)"}
+    if len(accounts) >= 10 and not (8, 30) <= (now.hour, now.minute) < (17, 30):
+        return {"action": "wait", "why": "outside the fleet's 8:30 AM-5:30 PM ET cold-send window"}
     if not disk_ok():
         return {"action": "wait", "why": "less than 300 MB free on the disk (ENOSPC guard)"}
     nxt = parse_iso(st.get("next_send_after"))
@@ -2329,7 +2342,13 @@ def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: d
                       and sum(partner_used_by.values()) < min(PARTNER_RESERVE, PARTNER_PER_ACCOUNT * len(unpaused))
                       and live_count(partner_queue, ctx, now) > 0)
     fragile = fragile_ids(st, accounts, now)
-    sender = choose_mailbox(track, usable, used, caps, partner_used_by, hold_pools=partner_hungry and primary_resting, to=str(item.get("to") or ""), fragile=fragile)
+    if len(accounts) >= 10:
+        eligible = [a for a in usable if track != "partner" or partner_used_by[a.id] < PARTNER_PER_ACCOUNT]
+        sender = fair_share_mailbox(eligible, used, caps, fragile=fragile, to=str(item.get("to") or ""),
+                                    last_sent={a.id: acct_state(st, a.id).get("last_smtp_accept") for a in eligible})
+    else:
+        sender = choose_mailbox(track, usable, used, caps, partner_used_by, hold_pools=partner_hungry and primary_resting,
+                                to=str(item.get("to") or ""), fragile=fragile)
     if sender is None:
         if fragile and not free_webmail(str(item.get("to") or "")):
             return {"action": "wait", "why": f"every ready mailbox is on bounce probation ({', '.join(sorted(fragile))}); a custom-domain recipient waits for a healthy one"}
@@ -3003,9 +3022,9 @@ def poll_inbox(st: dict[str, Any], book: dict[str, dict[str, Any]], now: datetim
             validity = resp[0].decode() if isinstance(resp[0], bytes) else str(resp[0])
         cursor = slot.get("last_uid")
         from engine.auto_negotiator import gmail_imap, imap_scoped_search
-        since = (now - timedelta(days=7)).strftime("%d-%b-%Y")
+        since = (now - timedelta(days=3)).strftime("%d-%b-%Y")
         if slot.get("validity") != validity or cursor is None:
-            typ, data = (imap_scoped_search(conn, 7, since) if gmail_imap(conn)
+            typ, data = (imap_scoped_search(conn, 3, since, tail=True) if gmail_imap(conn)
                          else conn.uid("search", None, "ALL"))
             if typ != "OK":
                 raise OSError("IMAP inbox search failed")
@@ -3013,7 +3032,7 @@ def poll_inbox(st: dict[str, Any], book: dict[str, dict[str, Any]], now: datetim
             slot.update({"validity": validity, "last_uid": max(uids) if uids else 0})
             return counts
         uid = f"{int(cursor) + 1}:*"
-        typ, data = (imap_scoped_search(conn, 7, since, "UID", uid) if gmail_imap(conn)
+        typ, data = (imap_scoped_search(conn, 3, since, "UID", uid, tail=True) if gmail_imap(conn)
                      else conn.uid("search", None, f"UID {uid}"))
         if typ != "OK":
             raise OSError("IMAP inbox search failed")
@@ -5441,6 +5460,59 @@ def tick_auto_negotiator(now: datetime, st: dict[str, Any]) -> str | None:
     return "started"
 
 
+def tick_priority_desk(now, st):
+    from engine import deal_ledger, desk_dispatch, mailbox_pool, offer_letter
+    if not deal_ledger.path().exists() or ownership_block():
+        return {}
+    result = {"offers": offer_letter.send_pending(now, limit=11)}
+    desk_dispatch.reconcile_metro(now)
+    local = now.astimezone(ET)
+    if local.weekday() >= 6 or not (8, 30) <= (local.hour, local.minute) < (17, 30):
+        return result
+    if wake_hold(st, now) or restore_hold(now) or history_rolled_back(st) or not disk_ok():
+        return result
+    st = load_state()
+    if (due := parse_iso(st.get("next_send_after"))) and due > now:
+        return result
+    accounts = load_accounts()
+    fragile = fragile_ids(st, accounts, now)
+    reads = mailbox_read_health(st, now, accounts)
+    caps = {a.id: account_cap(a, st, now) for a in accounts}
+    used = {a.id: sent_in_last(st, now, account=a.id) for a in accounts}
+    choices = [a for a in accounts if a.id not in fragile and used[a.id] < caps[a.id]
+               and reads[a.id]["healthy"] and not pause_active(st, now, a.id) and mailbox_pool.ready(a, st, now)
+               and read_since_wake(st, a.id, now)
+               and (parse_iso(acct_state(st, a.id).get("next_send_after")) or now) <= now]
+    if choices and any(a.get("kind") == "metro_pitch" and a.get("status") == "pending"
+                       for d in deal_ledger.doc()["deals"].values() for a in d.get("actions", {}).values()):
+        verified = []
+        for account in choices:
+            try:
+                sent = sent_index_for(account, now)
+            except (OSError, RuntimeError, imaplib.IMAP4.error):
+                continue
+            if sent.latest and (now - sent.latest).total_seconds() < MANUAL_GAP_SECONDS:
+                continue
+            used[account.id] = max(used[account.id], sum(
+                not subject.lstrip().lower().startswith(("re:", "fwd:", "fw:")) for _, subject in sent.external_24h
+            ) if sent.external_24h else sent.count_24h_external)
+            if used[account.id] < caps[account.id]:
+                verified.append(account)
+        if verified:
+            result["metro"] = desk_dispatch.dispatch(now, verified, st, used, caps, metro_only=True)
+    return result
+
+
+def reply_pass_busy():
+    if not AUTO_NEG_ENABLED:
+        return False
+    try:
+        with file_lock("auto_negotiator", timeout=0):
+            return False
+    except TimeoutError:
+        return True
+
+
 def one_cycle(start_at: datetime | None) -> dict[str, Any]:
     now = now_et()
     st = load_state()
@@ -5460,22 +5532,31 @@ def one_cycle(start_at: datetime | None) -> dict[str, Any]:
     settled = reconcile_outbox(now, st)
     if settled:
         out["outbox"] = settled
-    if regime(now) == "business":
-        out["send"] = tick_send(now, queue=queue, st=st, start_at=start_at, partner_queue=partners)
-    else:                                                       # nights and Sundays: not one cold e-mail
-        out["send"] = {"action": "off_hours", "why": "evenings, nights and Sundays: no cold mail; replies and opt-outs are still read"}
-    if regime(now) == "business":
-        try:
-            bump = tick_unanswered_followups(now, st=load_state(), queue=queue + partners, start_at=start_at)
-            if bump:
-                out["unanswered_followup"] = bump
-        except Exception as exc:
-            log(f"unanswered follow-up pass failed ({type(exc).__name__})")
-    if reply_window_open(now):
-        with contextlib.suppress(Exception):
-            wf = tick_warm_followups(now, st=load_state(), queue=queue, partner_queue=partners)
-            if wf:
-                out["warm_followup"] = wf
+    if out["auto_negotiator"] == "started" or reply_pass_busy():
+        out["send"] = {"action": "wait", "why": "the inbound reply pass is running"}
+    else:
+        with contextlib.suppress(OSError, ValueError, RuntimeError):
+            priority = tick_priority_desk(now, st)
+            if priority:
+                out["priority_desk"] = priority
+        if reply_window_open(now):
+            with contextlib.suppress(Exception):
+                wf = tick_warm_followups(now, st=load_state(), queue=queue, partner_queue=partners)
+                if wf:
+                    out["warm_followup"] = wf
+        if regime(now) == "business":
+            try:
+                bump = tick_unanswered_followups(now, st=load_state(), queue=queue + partners, start_at=start_at)
+                if bump:
+                    out["unanswered_followup"] = bump
+            except Exception as exc:
+                log(f"unanswered follow-up pass failed ({type(exc).__name__})")
+            if (out.get("priority_desk") or {}).get("metro"):
+                out["send"] = out["priority_desk"]["metro"]
+            else:
+                out["send"] = tick_send(now, queue=queue, st=load_state(), start_at=start_at, partner_queue=partners)
+        else:
+            out["send"] = {"action": "off_hours", "why": "evenings, nights and Sundays: no cold mail; replies and opt-outs are still read"}
     st = load_state()
     hooks = tick_hooks(now, st)
     if hooks:

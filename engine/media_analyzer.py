@@ -44,7 +44,9 @@ def vision_model():
     return model if model in ac.PRICES else ac.SONNET
 
 URL = re.compile(r"https://[^\s<>\"']+", re.I)
-PROVIDERS = ("drive.google.com", "docs.google.com", "dropbox.com", "dropboxusercontent.com",
+MLS_PORTALS = ("rapattoni.com", "paragonrels.com", "paragonconnect.com", "matrix.com",
+               "matrixmls.com", "mlsmatrix.com", "flexmls.com", "onehome.com")
+PROVIDERS = MLS_PORTALS + ("drive.google.com", "docs.google.com", "dropbox.com", "dropboxusercontent.com",
              "redfin.com", "realtor.com", "zillow.com", "aryeo.com")
 CONTENT_EXT = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/heic": ".heic",
                "application/pdf": ".pdf", "video/quicktime": ".mov", "video/mp4": ".mp4",

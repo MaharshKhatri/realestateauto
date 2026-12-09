@@ -266,7 +266,7 @@ def confirm_packet_terms(inb, text, history=()):
             if deal.get("stage") in ledger.STAGES[:4]:
                 deal["stage"] = "BUYER_MATCHED"
             for action in deal.get("actions", {}).values():
-                if action["to"] == inb.sender and action["kind"] in ("terms", "pitch") and action["status"] == "pending":
+                if action["to"] == inb.sender and action["kind"] in ("terms", "pitch", "metro_pitch") and action["status"] == "pending":
                     action["status"] = "superseded"
             confirmed.append(deal["id"])
     return confirmed
@@ -435,7 +435,13 @@ def buyer_packet_reply(inb, rec, item, text, now, first, *, fallback=False, hist
         if attachments:
             body += " I've attached the available " + ("deal sheets and photo packs." if has_photos else "deal sheets.")
         if released:
-            body += " What day and time work for a walkthrough?"
+            slot = chosen[0].get("walkthrough_slot") or chosen[0].get("sms_walkthrough_slot")
+            when = _na().parse_iso(slot)
+            if when and when > now:
+                when = when.astimezone(outreach_policy.zone_for(chosen[0]) or when.tzinfo)
+                body += f" Would {when:%A at %I:%M %p %Z} work for your walkthrough?"
+            else:
+                body += " What day and time work for a walkthrough?"
         if terms:
             body += (' Reply "Confirmed" to work through me and avoid contacting the seller or listing agent directly. '
                      'That unlocks the available address and photos.')
@@ -510,6 +516,208 @@ def discover(deal,now):
     return {"verified":sum(c["email_verdict"]=="SAFE_TO_EMAIL" for c in contacts),"cost":cost,"model":model}
 
 
+def _target_price(deal, now):
+    facts = deal.get("facts") or {}
+    under = deal.get("underwriting") or {}
+    fee = min(15_000, max(5000, deal_underwriting.amount(deal.get("assignment_target") or 8000)))
+    floor = deal_underwriting.amount(facts.get("price_floor"))
+    ceiling = max(deal_underwriting.amount(under.get(k)) for k in ("flip_max", "rental_max", "flex_buyer_max"))
+    offers = [r["price"] for r in (deal.get("offer_letters_sent") or {}).values()]
+    offers.extend((deal.get("sms_counters") or {}).values())
+    if deal.get("last_cash_offer"):
+        offers.append(deal["last_cash_offer"])
+    if offers:
+        return int(max(deal_underwriting.amount(v) for v in offers) + fee)
+    if floor and ceiling >= floor + fee:
+        return int(floor + fee)
+    from engine.sms_negotiator import _counter
+    offer = _counter(deal, "", now)
+    return int(offer + fee) if offer else None
+
+
+def _metro_teaser(deal, price, now):
+    from engine import photo_packer
+    facts = deal.get("facts") or {}
+    details = [photo_packer.summary(deal).replace(" · ", ", ")]
+    if re.fullmatch(r"\d{5}", str(deal.get("zip") or "")):
+        details.append(f"ZIP {deal['zip']}")
+    if re.fullmatch(r"\d(?:\.\d)?", str(deal.get("baths") or "")):
+        details.append(f"{deal['baths']} baths")
+    if rent := deal_underwriting.amount(facts.get("monthly_rent")):
+        details.append(f"rent ${rent:,.0f}/mo")
+    condition = str(facts.get("systems_condition") or "")
+    for system in ("roof", "HVAC", "furnace", "plumbing", "electrical", "foundation"):
+        if re.search(r"\b" + system + r"\b", condition, re.I):
+            status = "updated" if re.search(r"\b(?:new|updated|replaced)\b", condition, re.I) else "details available"
+            details.append(f"{system} {status}")
+    if price:
+        details.append(f"target ${price:,}")
+    if slot := deal.get("sms_walkthrough_slot") or deal.get("walkthrough_slot"):
+        when = datetime.fromisoformat(slot)
+        if when > now:
+            details.append(when.strftime("walkthrough %A at %I:%M %p %Z"))
+    return (f"Hi there,\n\nI'm lining up a buyer for a potential as-is deal in {', '.join(details)}. "
+            'Reply "Confirmed" if you will work through Khatri Acquisitions and will not contact the seller or listing agent directly. '
+            "I can then share the address, photos and walkthrough details.")
+
+
+def dispatch_metro_buyer_blast(deal_id, now):
+    """Stage every verified match immediately for the paced shared dispatcher."""
+    from engine import ai_negotiator
+    na = _na()
+    deal = ledger.doc()["deals"].get(deal_id)
+    if not deal or not ledger.property_record(deal) or deal.get("stage") in {"DEAD", "ASSIGNED_CLOSED"}:
+        return 0
+    if ai_negotiator.state_info(str(deal.get("state") or ""), deal)["buyer_marketing"] != "allowed":
+        return 0
+    price = _target_price(deal, now)
+    facts = deal.get("facts") or {}
+    floor = deal_underwriting.amount(facts.get("price_floor"))
+    fee = max(5000, min(15000, deal_underwriting.amount(deal.get("assignment_target") or 8000)))
+    workable_floor = deal.get("stage") == "FLOOR_CONFIRMED" and floor and price and price >= floor + fee
+    if not (workable_floor or deal.get("stage") in {"WALKTHROUGH_OPEN", "WALKTHROUGH_BOOKED", "UNDER_CONTRACT"}
+            or deal.get("sms_walkthrough_confirmed") or deal.get("offer_engaged") or deal.get("offer_letters_sent")
+            or deal.get("motivated_seller")):
+        return 0
+    registry_rows = registry()
+    partners = [{**row, "email": row.get("email") or row.get("to")} for row in na.load_partner_queue()
+                if not row.get("held") and not row.get("hand_only")]
+    fleet_deals = ledger.doc()["deals"]
+    warm = [{"email": who, "market": row.get("city") or row.get("market"), **buyer}
+            for row in fleet_deals.values() if row.get("stage") not in {"DEAD", "ASSIGNED_CLOSED"}
+            for who, buyer in row.get("buyers", {}).items()
+            if "@" in who and buyer.get("qualified") and not buyer.get("withdrawn")]
+    contacts = {}
+    for buyer in [*partners, *warm, *registry_rows]:
+        email = str(buyer.get("email") or "").strip().casefold()
+        if email:
+            contacts[email] = {**contacts.get(email, {}), **buyer,
+                               "do_not_contact": bool(buyer.get("do_not_contact") or contacts.get(email, {}).get("do_not_contact"))}
+    scored = {**deal, "buyer_price": price or deal.get("ask")}
+    reference_deals = [scored if row["id"] == deal_id else row for row in fleet_deals.values()
+                       if row.get("state") == deal.get("state")]
+    found = []
+    for email, buyer in contacts.items():
+        if (buyer.get("do_not_contact") or email == str(deal.get("agent_email") or "").casefold()
+                or na.suppression_reason(email, now)):
+            continue
+        if not any(row["id"] == deal_id for row in matching_buyer_deals(reference_deals, buyer, "", contact=email)):
+            from engine.public_data_enricher import county_for
+            county = str(deal.get("county_fips") or county_for(deal) or "")
+            zips = re.findall(r"\b\d{5}\b", str(buyer.get("allowed_zips") or buyer.get("zips") or buyer.get("box") or ""))
+            if not county or not any(county_for({"zip": zipcode, "state": deal.get("state")}) == county for zipcode in zips):
+                continue
+            if not matching_buyer_deals([scored], buyer, str(deal.get("city") or deal.get("market") or ""),
+                                        contact=email):
+                continue
+        if price and buyer.get("max_price") and deal_underwriting.amount(buyer["max_price"]) < price:
+            continue
+        if buyer.get("email_verdict") != "SAFE_TO_EMAIL" and na.recipient_verdict({"to": email}) != na.VERDICT_SAFE:
+            continue
+        found.append((email, buyer))
+    body = _metro_teaser(deal, price, now)
+    try:
+        outreach_policy.anti_circumvention_guard(body, deal)
+    except ValueError:
+        return 0
+    count = 0
+    with desk_state.edit(ledger.path(), {"deals": {}}) as doc:
+        current = doc["deals"][deal_id]
+        if current.get("stage") in {"DEAD", "ASSIGNED_CLOSED"}:
+            return 0
+        current["priority"] = 0
+        if price:
+            current["buyer_price"] = price
+        actions = current.setdefault("actions", {})
+        if "metro_blast_at" not in current:
+            current["metro_blast_at"] = now.isoformat()
+        pitched = {a["to"] for a in actions.values()
+                   if a.get("kind") == "metro_pitch" or a.get("kind") == "pitch" and a.get("status") != "pending"}
+        for email, buyer in found:
+            b = current.setdefault("buyers", {}).setdefault(email, {"contact": email})
+            if email in pitched or b.get("withdrawn") or b.get("terms_sent_id") or b.get("anti_circumvention_confirmed"):
+                continue
+            for a in actions.values():
+                if a.get("kind") == "pitch" and a.get("to") == email and a.get("status") == "pending":
+                    a["status"] = "superseded"
+            b.update(qualified=True, name=buyer.get("name") or buyer.get("first_name"), email=email)
+            if buyer.get("phone"):
+                b["phone"] = buyer["phone"]
+            for field in ("signed_deals_only", "signed_assignable_only", "max_price", "excluded_zips",
+                          "excluded_neighborhoods", "multifamily_only", "min_unit_beds"):
+                if field in buyer:
+                    b[field] = buyer[field]
+            from engine.photo_packer import market_label
+            subject = f"Cash investor lead in {market_label(deal)}"
+            ledger.enqueue(current, "metro_pitch", email, body, "metro", lane=0, subject=subject)
+            count += 1
+        if len(found) < 5 and (deal.get("city") or deal.get("market")):
+            current.setdefault("metro_discovery_due", now.isoformat())
+    return count
+
+
+def handoff_contract(deal_id, contact, now):
+    deal = ledger.doc()["deals"].get(deal_id, {})
+    buyer = deal.get("buyers", {}).get(contact, {})
+    floor = deal_underwriting.amount(deal.get("facts", {}).get("price_floor"))
+    bid = deal_underwriting.amount(buyer.get("committed_price"))
+    spread = max(5000, min(15000, deal_underwriting.amount(deal.get("assignment_target") or 8000)))
+    if (not floor or bid < floor + spread or buyer.get("withdrawn") or not buyer.get("confirmation_message_id")
+            or deal.get("stage") in {"DEAD", "ASSIGNED_CLOSED"}):
+        return False
+    with desk_state.edit(ledger.path(), {"deals": {}}) as doc:
+        row = doc["deals"][deal_id].setdefault("human_actions", {})
+        row.setdefault("contract-approval", {"kind": "APPROVE-CONTRACT", "contact": contact,
+                                              "at": now.isoformat(), "seller_price": floor, "buyer_price": bid})
+    try:
+        if closing_packet.generate(deal, buyer, now):
+            return True
+        return desk_alerts.emit("MONEY_OR_CONTRACT_REQUIRED", deal_id,
+                                f"{deal['street']}: confirmed buyer at ${bid:,.0f}, seller floor ${floor:,.0f}. "
+                                "Review the deal and verify outstanding signature or funding evidence before approving a PSA.")
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def refill_metro_buyers(now, *, limit=2):
+    """Run the deduped market search outside the inbound SMS transaction."""
+    from engine import ceo_research_tools as tools
+    from engine.email_verifier import verify
+    from engine.offer_letter import EMAIL
+    if not tools._key("firecrawl"):
+        return 0
+    seen = set()
+    added = 0
+    for deal in ledger.doc()["deals"].values():
+        due = _na().parse_iso(deal.get("metro_discovery_due"))
+        city = str(deal.get("city") or deal.get("market") or "").split(",")[0]
+        market = (city, deal.get("state") or "")
+        if not due or due > now or market in seen or deal.get("stage") in {"DEAD", "ASSIGNED_CLOSED"}:
+            continue
+        seen.add(market)
+        rows = tools.search_buyer_businesses(*market, now)
+        verified = {}
+        for row in rows or []:
+            for address in EMAIL.findall(str(row.get("description") or "")):
+                address = address.casefold()
+                if address not in verified and verify(address)["verdict"] == "SAFE_TO_EMAIL":
+                    verified[address] = {
+                        "email": address, "name": str(row.get("title") or "")[:100],
+                        "market": ", ".join(market), "email_verdict": "SAFE_TO_EMAIL", "source": row["url"],
+                    }
+        if verified:
+            merge_contacts(verified.values())
+            added += len(verified)
+        with desk_state.edit(ledger.path(), {"deals": {}}) as doc:
+            current = doc["deals"][deal["id"]]
+            current["metro_discovery_due"] = (now + timedelta(hours=24 if rows is not None else 2)).isoformat()
+        if verified:
+            dispatch_metro_buyer_blast(deal["id"], now)
+        if len(seen) >= limit:
+            break
+    return added
+
+
 def pitch(deal, contacts, now):
     if deal.get("priority") not in (0, 1) or desk_dispatch.engaged(deal) >= 3 or deal.get("stage") in ("DEAD", "ASSIGNED_CLOSED"):
         return 0
@@ -524,6 +732,8 @@ def pitch(deal, contacts, now):
             continue
         dest = address if address and safe else phone
         if not dest or dest == deal.get("agent_email") or phone and phone == ledger.digits(deal.get("agent_phone")):
+            continue
+        if any(a.get("to") == dest and a.get("kind") == "metro_pitch" for a in deal.get("actions", {}).values()):
             continue
         b = deal.setdefault("buyers", {}).setdefault(dest, {"contact": dest, "qualified": bool(safe), "name": c.get("name")})
         if c.get("signed_assignable_only"):
@@ -731,6 +941,7 @@ def tick(now, *, dry=False, limit=3):
     with desk_state.lock(desk_state.directory()/".deal-brain.lock",blocking=False) as mine:
         if not mine:
             return {"skipped":"running"}
+        summary["metro_buyers_added"] = refill_metro_buyers(now)
         contacts = registry()
         na = _na()
         source = ledger.doc()["deals"]
@@ -769,6 +980,8 @@ def tick(now, *, dry=False, limit=3):
                     current["underwriting"]=value
                 current["ev"]=ledger.score(current,now)
                 summary["pitches"] += pitch(current,contacts,now)
+            if value or current.get("metro_blast_at"):
+                summary["pitches"] += dispatch_metro_buyer_blast(key, now)
             for buyer in current.get("buyers",{}).values():
                 closing_packet.generate(current,buyer,now)
         update_directives(ledger.doc()["deals"].values())
