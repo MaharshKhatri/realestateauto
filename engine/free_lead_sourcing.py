@@ -99,7 +99,7 @@ import time
 import warnings
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterable, Iterator
 from zoneinfo import ZoneInfo
 
 import requests
@@ -3692,7 +3692,7 @@ def refill_sms_pool(now, *, force=False, listings=(), buyers=None):
     legacy = sms_queue_rows(kind="listing", pending_only=False)
     candidates = []
     for row in (*legacy, *(raw_queue.get("items") or ()), *deals.values(), *listings):
-        if row.get("pool") or row.get("status") in {"stopped", "upgraded", "quarantined", "hold"}:
+        if row.get("pool") or row.get("hand_send") or row.get("status") in {"stopped", "upgraded", "quarantined", "hold"}:
             continue
         if row.get("stage") in {"DEAD", "ASSIGNED_CLOSED", "UNDER_CONTRACT"} or row.get("freshness_hold"):
             continue
@@ -3726,6 +3726,7 @@ def refill_sms_pool(now, *, force=False, listings=(), buyers=None):
         rows = doc.setdefault("rows", [])
         pool = [r for r in rows if r.get("pool")]
         existing = {(r["phone10"], r["deal_id"]) for r in pool}
+        existing |= {(r.get("phone10"), r.get("deal_id")) for r in rows if r.get("hand_send")}   # v5.6: held back by the DNC scrub
         suppressed = book.suppressed_phones()
         pending = [r for r in pool if not r.get("status") and not sms_toll_free(r["phone"]) and not _sms_row_stopped(r, dnc_emails, dnc_phones)
                    and r["phone"] not in suppressed and deals.get(r["deal_id"], {}).get("stage")
@@ -5546,6 +5547,33 @@ def _name_key(text: Any) -> str:
     return re.sub(r"[^a-z0-9]+", "", _ENTITY_WORDS.sub(" ", str(text or "").lower()))
 
 
+def sms_queue_hand_send(entries: Iterable[tuple[str, str]], now: datetime) -> int:
+    """v5.6 item 24: pool rows the National DNC scrub held back leave the automated pool. ("id", "unscrubbed") becomes a hand-send row (the
+    [SMS-QUEUE] digest offers it, marked "not scrubbed against the National DNC registry"); ("id", "registered") is stopped. Returns rows moved."""
+    wanted = dict(entries)
+    if not wanted:
+        return 0
+    moved = 0
+    with _state_lock():
+        doc = _read_private_json(sms_queue_path(), {"rows": []})
+        for row in doc.get("rows") or []:
+            verdict = wanted.get(str(row.get("id") or ""))
+            if not verdict or not row.get("pool"):
+                continue
+            row["pool"] = False
+            row["hand_send"] = f"national_dnc_{verdict}"
+            row["hand_send_at"] = row["added"] = now.isoformat()      # listed in the next digests (they show rows added in 14 days)
+            if verdict == "registered":
+                row["status"] = "stopped"
+            elif not str(row.get("text") or "").strip():
+                from engine import sms_copy
+                row["text"] = sms_copy.compose(row, limit=130) or ""
+            moved += 1
+        if moved:
+            _write_private_json(sms_queue_path(), doc)
+    return moved
+
+
 def sms_queue_rows(*, kind: str | None = None, pending_only: bool = True) -> list[dict[str, Any]]:
     """Copies of the rows in state/sms_copy_paste_queue.json (read only): one `kind` ("listing" / "buyer") or all, and only the pending
     ones (not marked upgraded: sms_queue_mark_upgraded, nor stopped: sms_digest) unless pending_only=False. A row whose phone or e-mail went
@@ -5657,7 +5685,9 @@ def _digest_line(n: int, r: dict[str, Any]) -> str:
     first = greeting_name(r.get("agent_name") or r.get("contact_name") or r.get("name"))
     place = ", ".join(x for x in (str(r.get("street") or "").strip(), str(r.get("city") or r.get("market") or "").strip()) if x) or "-"
     text = " ".join(str(r.get("text") or "").split())
-    return f"{n}. {first if first != 'there' else '-'} | {str(r.get('phone') or '').strip() or '-'} | {place} | {text}"
+    # v5.6: kept off the automated pool because no fresh National DNC data covers it; the note sits outside the text the operator copies
+    flag = "[NOT DNC-SCRUBBED: check the National DNC registry first] " if str(r.get("hand_send") or "") == "national_dnc_unscrubbed" else ""
+    return f"{n}. {flag}{first if first != 'there' else '-'} | {str(r.get('phone') or '').strip() or '-'} | {place} | {text}"
 
 
 def sms_digest(now: datetime, *, dry: bool = False) -> dict[str, Any]:

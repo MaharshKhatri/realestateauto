@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from engine import deal_ledger, desk_alerts, desk_state, free_lead_sourcing as sourcing, outreach_policy, sms_copy
+from engine import deal_ledger, desk_alerts, desk_state, free_lead_sourcing as sourcing, national_dnc, outreach_policy, sms_copy
 from engine.sms_gateway import (
     OPT_OUT_TEXT, ComplianceLedger, ProviderError, SMSContact, SMSGateway, SMSGatewayConfig, SMSError,
     classify_inbound_text,
@@ -422,13 +422,16 @@ def _program_rows(now, gateway, *, intent_only=False):
     queue = sorted((r for r in queue if r.get("pool")), key=lambda r: (
         not r.get("sms_only"), not bool(sms_copy.listing_hooks(r)), r.get("added") or "",
     ))
-    fresh, bumps = [], []
+    fresh, bumps, hand = [], [], []
     for row in queue:
         phone = row["phone"]
         if sourcing.sms_toll_free(phone) or phone in suppressed or (not direct_b2b() and phone not in contacts) or phone in cooling or sourcing._sms_row_stopped(row, emails, phones):
             continue
         if (row["state"] in sourcing.SMS_BARRED_STATES or deals.get(row["deal_id"], {}).get("stage") in INACTIVE_STAGES
                 or row.get("kind") == "listing" and not outreach_policy.seller_allowed(row["state"], now)):
+            continue
+        if dnc_hold(row, now):                                  # v5.6: a listing agent's cell is texted by software only once scrubbed
+            hand.append((row_id(row), national_dnc.status(phone, now)))
             continue
         zone = outreach_policy.zone_for({"timezone": contacts.get(phone) or row.get("timezone"),
                                          "state": row["state"], "city": row.get("city"), "zip": row.get("zip")})
@@ -452,7 +455,20 @@ def _program_rows(now, gateway, *, intent_only=False):
                 continue
             if body := sms_copy.compose(row, bump=True):
                 bumps.append((row, key + "-bump", body, str(zone), key))
+    if hand and not intent_only:
+        sourcing.sms_queue_hand_send(hand, now)
     return fresh, sorted(bumps, key=lambda entry: prior[entry[4]]["at"])
+
+
+def dnc_hold(row, now):
+    """v5.6 item 24: an automated text to a listing agent's cell needs National DNC data at most 31 days old that clears the number
+    (engine/national_dnc). Registered or unscrubbed = no automated text; sms_queue_hand_send moves the row (unscrubbed to the hand-send
+    list, registered to stopped)."""
+    return bool(national_dnc.SCRUB and _row_is_listing(row) and national_dnc.status(row.get("phone") or row.get("phone10"), now) != "clear")
+
+
+def _row_is_listing(row):
+    return str(row.get("kind") or ("listing" if row.get("street") else "")).strip().lower() == "listing"
 
 
 def _dispatch_program(gateway, gate, item, now, rng):
@@ -462,7 +478,7 @@ def _dispatch_program(gateway, gate, item, now, rng):
         if not outreach_policy.seller_allowed(row["state"], now):
             return "skipped"
         body = outreach_policy.seller_copy(body, row["state"])
-    if sourcing.sms_toll_free(phone) or gateway.ledger.is_suppressed(phone):
+    if sourcing.sms_toll_free(phone) or gateway.ledger.is_suppressed(phone) or dnc_hold(row, now):
         return "skipped"
     with_notice = body
     if append_opt_out() and gateway.ledger.needs_opt_out_notice(phone, now=now, idempotency_key=key):

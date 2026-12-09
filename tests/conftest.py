@@ -166,3 +166,19 @@ def _pre_buyer_first(request):
     mp.setattr(deal_ledger, "BUYER_FIRST", False)
     yield
     mp.undo()
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _pre_national_dnc(request):
+    """v5.6 item 24: automated texts to a listing agent's cell need fresh National DNC data (engine/national_dnc). The older SMS fixtures load
+    none; they run with the scrub off. tests/test_v56_national_dnc.py (or a module marked `live_dnc_scrub`) runs it live."""
+    marks = getattr(request.module, "pytestmark", [])
+    marks = marks if isinstance(marks, list) else [marks]
+    if request.module.__name__.rpartition(".")[2] == "test_v56_national_dnc" or any(m.name == "live_dnc_scrub" for m in marks):
+        yield
+        return
+    from engine import national_dnc
+    mp = pytest.MonkeyPatch()
+    mp.setattr(national_dnc, "SCRUB", False)
+    yield
+    mp.undo()

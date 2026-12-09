@@ -57,4 +57,5 @@ testpaths = ["tests"]
 addopts = "-q"
 markers = ["production_gates: runs with the live 80% outreach gate and the 75%-of-ask opening floor",
            "live_throughput: runs with the 2026-11-19 throughput rules (cold limit, scaled gap, drain) switched on",
-           "live_buyer_first: runs with the v5.6 buyer-first pricing gate switched on"]
+           "live_buyer_first: runs with the v5.6 buyer-first pricing gate switched on",
+           "live_dnc_scrub: runs with the v5.6 National DNC scrub on automated listing-agent texts switched on"]
