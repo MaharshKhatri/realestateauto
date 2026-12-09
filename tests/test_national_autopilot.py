@@ -1127,6 +1127,7 @@ def test_a_failed_digest_mail_is_retried_next_cycle_and_never_stops_the_sender(n
         calls.append(1)
         raise OSError("network down")
     monkeypatch.setattr(na, "send_smtp", boom)
+    monkeypatch.setattr(na, "free_bytes", lambda path=None: 50 * 1024 ** 3)   # the real disk of the machine running the tests must not add a warning
     st = na.load_state()
     now = datetime(2026, 11, 21, 18, 40, tzinfo=ET)
     out = na.tick_watchdog(now, st)

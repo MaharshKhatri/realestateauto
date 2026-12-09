@@ -33,6 +33,7 @@ def test_unanswered_lane_has_its_own_budget_and_enforces_spacing(hub, monkeypatc
     monkeypatch.setattr(na, "load_accounts", lambda: [account])
     monkeypatch.setattr(na, "inbound_messages", lambda *args, **kwargs: [])
     monkeypatch.setattr(na, "log_sends", lambda *args: [])
+    monkeypatch.setattr(na.cold_guard, "dead_domain", lambda addr: None)        # no live DNS: example.com publishes a null MX
     original = opener(hub, age=47)
     state = {"sends": [original]}
     indexes = {account.id: na.SentIndex()}
