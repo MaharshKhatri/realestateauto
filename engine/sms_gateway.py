@@ -1943,6 +1943,27 @@ def _twilio_inbound(
     )
 
 
+LOCK_RETRIES = 3                 # v5.8: a "database is locked" cycle is retried this many times before it waits for its interval
+LOCK_RETRY_SECONDS = 15
+ALERT_AFTER = 3                  # one failed cycle is noise; the alert goes on the 3rd in a row (then every 12th)
+
+
+def is_lock_error(exc: BaseException) -> bool:
+    """A SQLite lock or busy error (another process holds the database for a moment)."""
+    return isinstance(exc, sqlite3.OperationalError) and any(w in str(exc).lower() for w in ("locked", "busy"))
+
+
+def worker_failure_alert(name: str, exc: BaseException, streak: int) -> str:
+    """The SYSTEM-CRITICAL text for a failed worker cycle, or "" while it is still under ALERT_AFTER failures in a row. A SQLite error
+    names its own message (e.g. "database is locked": SQLite's words, never a row); anything else only its type."""
+    if streak < ALERT_AFTER or (streak - ALERT_AFTER) % 12:
+        return ""
+    detail = type(exc).__name__
+    if isinstance(exc, sqlite3.Error):
+        detail += ": " + re.sub(r"[^a-z0-9 _:.-]", "", str(exc).lower())[:80]
+    return f"Worker {name} failed {streak} cycles in a row ({detail}). It keeps retrying; inbound STOP and replies are not affected."
+
+
 def create_app(
     gateway: SMSGateway,
     negotiator: NegotiatorHandoff | None = None,
@@ -1961,17 +1982,24 @@ def create_app(
     async def lifespan(_app):
         from engine import sms_transport
         async def repeat(work, interval):
+            streak = 0
             while True:
                 start = asyncio.get_running_loop().time()
                 try:
                     await work()
+                    streak = 0
                 except Exception as exc:
+                    streak += 1
                     LOGGER.exception("SMS worker failed")
-                    from engine.desk_alerts import emit
-                    from contextlib import suppress
-                    with suppress(Exception):
-                        await asyncio.to_thread(emit, "SYSTEM-CRITICAL", f"SMS worker {work.__name__}",
-                                                f"Worker cycle failed ({type(exc).__name__}). It will retry.")
+                    alert = worker_failure_alert(work.__name__, exc, streak)
+                    if alert:
+                        from engine.desk_alerts import emit
+                        from contextlib import suppress
+                        with suppress(Exception):
+                            await asyncio.to_thread(emit, "SYSTEM-CRITICAL", f"SMS worker {work.__name__}", alert)
+                    if is_lock_error(exc) and streak < LOCK_RETRIES:      # a lock clears in seconds: try again soon, not in 10 minutes
+                        await asyncio.sleep(LOCK_RETRY_SECONDS)
+                        continue
                 await asyncio.sleep(max(1, interval - (asyncio.get_running_loop().time() - start)))
 
         async def cold():

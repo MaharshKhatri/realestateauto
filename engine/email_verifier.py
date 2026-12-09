@@ -25,6 +25,7 @@ from __future__ import annotations
 import os
 import re
 import hashlib
+import contextlib
 import sqlite3
 import time
 from pathlib import Path
@@ -367,8 +368,12 @@ def _db(path: Path) -> sqlite3.Connection:
     """The cache: `verified` (email, verdict, provider, checked_at), created if missing and never altered, and `verified_raw` (email,
     provider, checked_at, raw_status) beside it. A cache where the side table can't be created (read-only) is still used without it."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(path)
+    con = sqlite3.connect(path, timeout=30)                     # v5.8: shared by the sender, the orchestrator and the SMS refill worker
     try:
+        con.execute("PRAGMA busy_timeout=30000")
+        with contextlib.suppress(sqlite3.Error):
+            if str(con.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "wal":
+                con.execute("PRAGMA journal_mode=WAL")
         con.execute(_VERIFIED_SQL)
     except sqlite3.Error:
         con.close()

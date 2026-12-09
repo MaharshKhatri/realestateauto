@@ -598,7 +598,11 @@ class CacheHit:
 def _db() -> sqlite3.Connection:
     path = cache_path()
     _private_file(path)
-    con = sqlite3.connect(str(path), timeout=10, isolation_level=None)
+    con = sqlite3.connect(str(path), timeout=30, isolation_level=None)
+    con.execute("PRAGMA busy_timeout=30000")                    # v5.8: shared across processes
+    with contextlib.suppress(sqlite3.Error):
+        if str(con.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "wal":
+            con.execute("PRAGMA journal_mode=WAL")
     con.execute("CREATE TABLE IF NOT EXISTS cache (source TEXT NOT NULL, key TEXT NOT NULL, fetched_at REAL NOT NULL, found INTEGER NOT NULL, "
                 "code TEXT, payload TEXT, PRIMARY KEY (source, key))")
     return con
@@ -1887,7 +1891,11 @@ def claim_rentcast(now: datetime | None = None) -> bool:
     month = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).strftime("%Y-%m")
     path = research_db_path()
     _private_file(path)
-    con = sqlite3.connect(str(path), timeout=10, isolation_level=None)
+    con = sqlite3.connect(str(path), timeout=30, isolation_level=None)
+    con.execute("PRAGMA busy_timeout=30000")                    # v5.8: shared across processes
+    with contextlib.suppress(sqlite3.Error):
+        if str(con.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "wal":
+            con.execute("PRAGMA journal_mode=WAL")
     try:
         con.execute("CREATE TABLE IF NOT EXISTS usage (provider TEXT, month TEXT, calls INTEGER, PRIMARY KEY (provider, month))")
         con.execute("BEGIN IMMEDIATE")

@@ -952,18 +952,35 @@ def _update_run_state(fn: Callable[[dict[str, Any]], None]) -> None:
 # =============================================================================================================================
 # the paid-provider ledger (monthly budgets, 30-day cache, Apify spend)
 # =============================================================================================================================
+LEDGER_TIMEOUT = 30.0            # v5.8: seconds to wait for another process's lock (the sender, the orchestrator and the SMS refill worker share it)
+
+
 def _ledger() -> sqlite3.Connection:
+    """The ledger in WAL mode with a 30 s busy wait. v5.8: it was a rollback-journal file with a 10 s wait, shared by three processes, and
+    the SMS service's refill worker died on "database is locked" ("Worker cycle failed (OperationalError)")."""
     path = ledger_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(path, timeout=10, isolation_level=None)
+    con = sqlite3.connect(path, timeout=LEDGER_TIMEOUT, isolation_level=None)
+    try:
+        con.execute(f"PRAGMA busy_timeout={int(LEDGER_TIMEOUT * 1000)}")
+        with contextlib.suppress(sqlite3.Error):                # another process mid-write: it stays as it is, WAL next time
+            if str(con.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "wal":
+                con.execute("PRAGMA journal_mode=WAL")
+        _ledger_tables(con)
+    except sqlite3.Error:
+        con.close()
+        raise
+    with contextlib.suppress(OSError):
+        os.chmod(path, 0o600)
+    return con
+
+
+def _ledger_tables(con: sqlite3.Connection) -> None:
     con.execute("CREATE TABLE IF NOT EXISTS usage (provider TEXT, month TEXT, calls INTEGER, PRIMARY KEY (provider, month))")
     con.execute("CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, at TEXT, value TEXT)")
     con.execute("CREATE TABLE IF NOT EXISTS spend (provider TEXT, month TEXT, usd REAL, PRIMARY KEY (provider, month))")
     con.execute("CREATE TABLE IF NOT EXISTS daily (provider TEXT, day TEXT, scope TEXT, calls INTEGER, PRIMARY KEY (provider, day, scope))")
     con.execute("CREATE TABLE IF NOT EXISTS provider_calls (hour TEXT PRIMARY KEY, calls INTEGER)")    # Realtor.com calls by UTC hour
-    with contextlib.suppress(OSError):
-        os.chmod(path, 0o600)
-    return con
 
 
 @contextlib.contextmanager
@@ -971,7 +988,7 @@ def _ledger_read() -> Iterator[sqlite3.Connection | None]:
     """The ledger opened read-only (None when it does not exist yet): a read never creates or changes it."""
     path = ledger_path()
     try:
-        con = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10) if path.exists() else None
+        con = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=LEDGER_TIMEOUT) if path.exists() else None
     except sqlite3.Error:
         con = None
     try:
@@ -1054,8 +1071,12 @@ def _daily_calls(con: sqlite3.Connection, provider: str, day: str, scope: str) -
 def claim(provider: str, cap: int, now: datetime | None = None) -> bool:
     """Atomically take one call from this month's allowance BEFORE the call (a crash can never overrun it). False = the budget is spent.
     A paced provider's call is also counted for the day ("all"; and "refill" inside refill_pacing, where the refill's daily share is
-    checked in the same transaction)."""
-    con = _ledger()
+    checked in the same transaction). v5.8: a ledger that stays locked (or can't be opened) is False, never an exception: no paid call is
+    made without its claim, and the caller's worker keeps running."""
+    try:
+        con = _ledger()
+    except (sqlite3.Error, OSError):
+        return False
     try:
         con.execute("BEGIN IMMEDIATE")
         row = con.execute("SELECT calls FROM usage WHERE provider=? AND month=?", (provider, _month(now))).fetchone()
@@ -1077,6 +1098,10 @@ def claim(provider: str, cap: int, now: datetime | None = None) -> bool:
                 con.execute("INSERT OR REPLACE INTO daily VALUES (?,?,?,?)", (provider, day, scope, _daily_calls(con, provider, day, scope) + 1))
         con.execute("COMMIT")
         return True
+    except sqlite3.Error:
+        with contextlib.suppress(sqlite3.Error):
+            con.execute("ROLLBACK")
+        return False
     finally:
         con.close()
 
@@ -1101,9 +1126,15 @@ def _cached(key: str, now: datetime | None = None, *, max_age_days: float | None
 
 
 def _store(key: str, value: Any, now: datetime | None = None) -> None:
-    con = _ledger()
+    """Cache one answer. v5.8: a locked ledger leaves it uncached (asked again next time), never an exception after a paid answer."""
+    try:
+        con = _ledger()
+    except (sqlite3.Error, OSError):
+        return
     try:
         con.execute("INSERT OR REPLACE INTO cache VALUES (?,?,?)", (key, _aware(now).astimezone(timezone.utc).isoformat(), json.dumps(value)))
+    except sqlite3.Error:
+        pass
     finally:
         con.close()
 
