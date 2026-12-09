@@ -2263,6 +2263,11 @@ def digest_text(st: dict[str, Any], now: datetime) -> tuple[str, str]:
         lines.append("NEEDS YOU:")
         lines += [f"  - {e['street'] or '?'} ({e['mailbox']}): {e['action'].replace('_', ' ')}{(' - ' + e['note']) if e.get('note') else ''}" for e in need]
         lines.append("")
+    try:                                                               # v6.2: the evening digest names the unanswered count and the reply headroom
+        from engine import unanswered
+        lines += unanswered.digest_lines(now) + ac.budget_lines(now) + [""]
+    except Exception:                                                  # noqa: BLE001 - the digest still goes
+        pass
     prog = [e for e in ev if e["action"] in ("sent", "reply_scheduled", "backup_checkin_sent")]
     if prog:
         lines.append("PROGRESSED:")

@@ -3137,6 +3137,12 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     queue and sends ONE "[AI-BUDGET] reply held: <street>" (with the send / reprocess command), nothing is sent; another API error keeps the scheduled
     safe reply and falls to the same hold when that can't go. A text the budget stops adds the reason to [SMS-STUCK] and alerts once.
     `budget_report()` has `spend_by_group` (negotiator, brain, disposition research, sms replies, other) and `reply_headroom_usd`; the digest header prints it.
+  - **Unanswered watchdog** (`engine/unanswered.py`, `mail_hub.py --unanswered [--json]`, runner hook `unanswered` every 10 minutes, 8 AM-8 PM ET every day):
+    every human message on a known deal / buyer thread (11 mailboxes INBOX + Spam, Telnyx texts, Google Voice texts / voicemails the matcher attributed)
+    with no answer in its thread for 45+ minutes, each with a reason (AI budget, gate refused: <gate>, thread unmatched, state unknown, human-only / warm
+    hold, waiting on the operator, not read yet, no answer drafted) and the command to clear it. One "[UNANSWERED] N replies waiting" per new batch (each
+    message once). A pending non-escalation draft is [UNSENT-DRAFT]'s, not listed here. The count is in /desk, the digest header and the 6:45 PM digest.
+    Hook regime "any" = every day (the hook keeps its own hours).
 
 ## Coding standards
 

@@ -73,6 +73,14 @@ def _table(head: list[str], rows: list[list[Any]], empty: str = "nothing yet") -
     return f"<div class='card'><table><tr>{h}</tr>{body}</table></div>"
 
 
+def _unanswered_count() -> int | None:
+    try:
+        from engine import unanswered
+        return unanswered.last_count().get("count")
+    except Exception:                                                  # noqa: BLE001
+        return None
+
+
 def snapshot(now: datetime | None = None) -> dict[str, Any]:
     """Every number on the page, read from the files the sender, the reply engine, the orchestrator and the SMS gateway write."""
     sys.path.insert(0, str(ROOT / "scripts"))
@@ -117,7 +125,7 @@ def snapshot(now: datetime | None = None) -> dict[str, Any]:
             "active": [c for c in (convos.values() if isinstance(convos, dict) else []) if c.get("status") == "active"][:10],
             "sms": sms, "queue": len(queue), "partners": len(partners), "held": sum(1 for i in queue if i.get("held")),
             "buyers": len((_json(state_dir / "verified_buyers.json", {}) or {}).get("buyers", [])),
-            "money": _money_rows(now)}
+            "money": _money_rows(now), "unanswered": _unanswered_count()}
 
 
 def _money_rows(now: datetime) -> list[dict[str, Any]]:
@@ -144,7 +152,8 @@ def render(s: dict[str, Any]) -> str:
            "<div class='grid' style='margin-top:10px'>",
            f"<div class='card'><div class='big'>{sent_today}</div><div class='muted'>sent today / {cap} cap</div></div>",
            f"<div class='card'><div class='big'>{html.escape(str(orch.get('eligible', '?')))}</div><div class='muted'>eligible now (target {html.escape(str(orch.get('target', '?')))})</div></div>",
-           f"<div class='card'><div class='big'>{s['pending_count']}</div><div class='muted'>replies waiting on you</div></div></div>",
+           f"<div class='card'><div class='big'>{s['pending_count']}</div><div class='muted'>replies waiting on you</div></div>"
+           f"<div class='card'><div class='big'>{s.get('unanswered') if s.get('unanswered') is not None else '?'}</div><div class='muted'>unanswered 45+ min</div></div></div>",
            "<h2>Replies waiting</h2>",
            _table(["#", "type", "house", "mailbox", "when"], [[i.get("id"), i.get("scenario"), f"{i.get('street') or ''} {i.get('state') or ''}", i.get("mailbox"), _when(i.get("created"))] for i in s["pending"]], "no reply is waiting"),
            "<h2>Money call sheet</h2>",

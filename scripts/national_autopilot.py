@@ -4942,7 +4942,7 @@ class Caffeine:
 HOOK_MODULES = ("engine/ceo_negotiator.py", "engine/ceo_research_tools.py", "engine/emd_tracker.py", "engine/executive_digest.py",
                 "engine/public_data_enricher.py", "engine/free_lead_sourcing.py", "scripts/sms_followups.py", "engine/priority_directives.py",
                 "engine/money_sheet.py", "engine/desk_digest.py", "engine/money_safety.py", "engine/call_transcripts.py",
-                "engine/buyer_targets.py", "engine/unsent_drafts.py")
+                "engine/buyer_targets.py", "engine/unsent_drafts.py", "engine/unanswered.py")
 HOOKS: dict[str, dict[str, Any]] = {
     "brain_30m": {"regime": "business", "every": 30},
     "emd_check": {"regime": "business", "every": 60},
@@ -4959,6 +4959,7 @@ HOOKS: dict[str, dict[str, Any]] = {
     "buyer_targets": {"regime": "business", "every": 10},       # v6.0: buyer hunt + metro targets
     "buyer_targets_night": {"regime": "off", "every": 30},
     "unsent_drafts": {"regime": "business", "every": 10},       # v6.1: [UNSENT-DRAFT] after 30 minutes
+    "unanswered": {"regime": "any", "every": 10},               # v6.2: [UNANSWERED] (the hook itself keeps to reply hours, 8 AM-8 PM every day)
 }
 STRATEGY_WINDOW = timedelta(minutes=90)
 HOOKS_ENABLED = True                    # tests turn it off
@@ -4996,7 +4997,7 @@ def hook_slot(kind: str, now: datetime, ran: str | None) -> str | None:
                 if at <= n < at + STRATEGY_WINDOW and ran != key:
                     return key
         return None
-    if regime(now) != spec["regime"]:
+    if spec["regime"] != "any" and regime(now) != spec["regime"]:
         return None
     last = parse_iso(ran)
     return utc_iso(now) if last is None or now.astimezone(timezone.utc) - last >= timedelta(minutes=spec["every"]) else None

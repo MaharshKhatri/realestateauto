@@ -1,0 +1,405 @@
+"""v6.2 step 2: the unanswered-reply watchdog.
+
+Every human message on a known deal or buyer thread (the 11 mailboxes' INBOX + Spam, Telnyx texts, Google Voice texts / voicemails forwarded to
+Gmail) that has had no answer in its thread for 45+ minutes is listed with a plain-words reason:
+
+    AI budget                  the reply engine queued a template because the AI budget stopped it
+    gate refused: <gate>       a send gate refused the drafted answer
+    thread unmatched           the sender is known but the house can't be told (two houses, or none named)
+    state unknown              the thread has no state, so the state gate can't clear an answer
+    human-only / warm hold     the deal is held for the operator (warm negotiation, human-only lock)
+    waiting on the operator    an escalation ([READY-TO-SIGN], [CALL-REQUIRED] ...) is the operator's by design
+    not read yet               the reply engine has not processed the message
+    no answer drafted          the engine read it and drafted nothing
+
+Answered = a later message of ours in the same thread (Gmail Sent of that mailbox, matched like the reply engine does), a Telnyx text to that
+number after it, or (Voice) a Sent message to the Voice relay of that number. A pending, non-escalation approval draft is NOT listed here: the
+30-minute [UNSENT-DRAFT] alert already names it. One "[UNANSWERED] N replies waiting" e-mail per new batch (each message alerted once).
+Self-mail only: streets and senders may appear in the e-mail, never in a public log.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import sqlite3
+from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Iterable
+
+from engine import desk_state
+
+LOGGER = logging.getLogger(__name__)
+AFTER = timedelta(minutes=45)
+LOOKBACK_DAYS = 3
+ET_NAME = "America/New_York"
+
+
+@dataclass
+class Row:
+    key: str
+    channel: str              # email / sms / voice
+    mailbox: str
+    street: str
+    sender: str
+    age_min: int
+    reason: str
+    command: str
+    received: str
+
+    def line(self) -> str:
+        return (f"- {self.street or 'unknown house'} | {self.sender} | {self.channel}{' ' + self.mailbox if self.mailbox else ''} | "
+                f"{self.age_min} min | {self.reason}\n    {self.command}")
+
+
+def _utc(d: datetime) -> datetime:
+    return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+
+
+def _parse(stamp: Any) -> datetime | None:
+    try:
+        return _utc(datetime.fromisoformat(str(stamp).replace("Z", "+00:00")))
+    except ValueError:
+        return None
+
+
+# -- reasons -------------------------------------------------------------------------------------------------------------------------
+def email_reason(inb: Any, rec: dict[str, Any] | None, *, approvals: list[dict[str, Any]], an_state: dict[str, Any], thread_key: str = "",
+                 status: dict[str, Any] | None = None) -> tuple[str, str] | None:
+    """(reason, command) for one unanswered e-mail, or None when it is not ours to list (a pending draft: [UNSENT-DRAFT] has it)."""
+    item = next((i for i in reversed(approvals) if i.get("message_id") == inb.message_id), None)
+    if item is not None:
+        st_ = item.get("status")
+        if st_ in ("rejected", "dismissed", "sent", "info", "superseded"):
+            return None                                              # the operator decided (or it went): not unanswered
+        if st_ == "pending":
+            extra = item.get("llm") or item.get("extra") or {}
+            if item.get("kind") == "escalation":
+                return f"waiting on the operator ({item.get('scenario') or 'escalation'})", f"scripts/mail_hub.py --approvals list   (#{item['id']})"
+            if extra.get("ai_budget") or any("AI budget" in str(r) for r in item.get("reasons") or []):
+                return "AI budget: template draft held", f"scripts/mail_hub.py --approvals send {item['id']}   (or reprocess {item['id']})"
+            if item.get("body"):
+                return None                                          # a draft waits: [UNSENT-DRAFT] reports it at 30 minutes
+            why = "; ".join(str(r) for r in (item.get("reasons") or [])[-2:]) or "no draft"
+            return f"gate refused: {why}", f"scripts/mail_hub.py --approvals reprocess {item['id']}"
+    if rec is None:
+        return "thread unmatched (sender known, house not identified)", "scripts/mail_hub.py --inbox --days 2   (then --reply on the right house)"
+    if rec.get("ambiguous"):
+        return "thread unmatched (two possible houses)", "scripts/mail_hub.py --inbox --days 2   (then --reply on the right house)"
+    if not str(rec.get("state") or "").strip():
+        return "state unknown (the state gate can't clear an answer)", "scripts/queue_ops.py set <id> state <ST>   then --approvals reprocess"
+    if (status or {}).get("status") in ("human_only", "hold") or (thread_key and thread_key in (an_state.get("ai_human_only") or {})):
+        return "human-only / warm hold", "answer it from Gmail (the deal is held for you)"
+    street = str(rec.get("street") or "")
+    for ev in reversed(an_state.get("ai_events") or []):
+        when = _parse(ev.get("ts"))
+        if ev.get("street") == street and ev.get("mailbox") == inb.mailbox and when and when >= _utc(inb.date) - timedelta(minutes=1):
+            if ev.get("action") in ("reply_blocked", "reply_cancelled"):
+                return f"gate refused: {ev.get('note') or ev.get('action')}", "scripts/mail_hub.py --approvals list"
+            if "budget" in str(ev.get("note") or "").lower():
+                return "AI budget", "scripts/mail_hub.py --approvals list"
+            break
+    if inb.message_id and inb.message_id not in set(an_state.get("processed") or []):
+        return "not read yet by the reply engine", "scripts/mail_hub.py --auto-run"
+    return "no answer drafted (the engine read it and decided nothing)", "scripts/mail_hub.py --inbox --days 1   then --reply"
+
+
+# -- answered? -----------------------------------------------------------------------------------------------------------------------
+def email_answered(inb: Any, sent_rows: Iterable[tuple], own: set[str]) -> bool:
+    from engine.auto_negotiator import sent_matches
+    return any(_utc(m[0]) > _utc(inb.date) and sent_matches(inb, m) for m in sent_rows if set(m[1]) - own)
+
+
+def sms_rows(db_path: Path, since: datetime) -> dict[str, list[tuple[datetime, str]]]:
+    """phone10 -> [(when, direction)] from the Telnyx history (empty when the table isn't there)."""
+    out: dict[str, list[tuple[datetime, str]]] = {}
+    if not db_path.exists():
+        return out
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        cols = {r[1] for r in con.execute("PRAGMA table_info(sms_history)")}
+        if not cols:
+            return out
+        direction = "direction" if "direction" in cols else "'out'"
+        for phone, at, d in con.execute(f"SELECT phone, at, {direction} FROM sms_history WHERE at>=?", (since.isoformat(),)):
+            when = _parse(at)
+            if when:
+                digits = "".join(ch for ch in str(phone) if ch.isdigit())[-10:]
+                out.setdefault(digits, []).append((when, str(d or "out")))
+    finally:
+        con.close()
+    return out
+
+
+def sms_unanswered(history: dict[str, list[tuple[datetime, str]]], deal_for_phone: Any, now: datetime, *, stopped: Any = lambda p: False) -> list[Row]:
+    rows: list[Row] = []
+    for phone, events in history.items():
+        ins = [w for w, d in events if d == "in"]
+        if not ins or stopped(phone):
+            continue
+        last_in = max(ins)
+        if any(w > last_in for w, d in events if d != "in") or now - last_in < AFTER:
+            continue
+        deal = deal_for_phone(phone)
+        if not deal:
+            continue                                                  # only a known deal or buyer counts
+        rows.append(Row(key=f"sms:{phone}:{last_in.isoformat()}", channel="sms", mailbox="", street=str(deal.get("street") or deal.get("label") or ""),
+                        sender=f"...{phone[-4:]}", age_min=int((now - last_in).total_seconds() // 60), received=last_in.isoformat(),
+                        reason=str(deal.get("why") or "no text drafted (check [SMS-STUCK] / the SMS worker log)"),
+                        command=f'scripts/sms_send.py --to {phone} --body "..." --dry-run'))
+    return rows
+
+
+def voice_unanswered(events: Iterable[dict[str, Any]], answered: Any, now: datetime) -> list[Row]:
+    """Google Voice texts / voicemails the matcher attributed to a house (gv_texts.json events) with no answer since."""
+    rows: list[Row] = []
+    latest: dict[str, dict[str, Any]] = {}
+    for e in events:
+        if e.get("kind") not in ("text", "voicemail") or not e.get("matches"):
+            continue
+        when = _parse(e.get("ts"))
+        if not when or now - when < AFTER or now - when > timedelta(days=LOOKBACK_DAYS):
+            continue
+        phone = str(e.get("phone") or "")
+        prev = latest.get(phone)
+        if prev is None or when > prev["_when"]:
+            latest[phone] = {**e, "_when": when}
+    for phone, e in latest.items():
+        if answered(phone, e["_when"], e):
+            continue
+        street = ", ".join(sorted({str(m.get("street") or m.get("street_key") or "") for m in e["matches"]} - {""})) or "attributed house"
+        rows.append(Row(key=f"voice:{e.get('mid') or phone}", channel="voice", mailbox="primary", street=street,
+                        sender=f"...{phone[-4:]}" if phone else "unknown number", age_min=int((now - e["_when"]).total_seconds() // 60),
+                        received=e["_when"].isoformat(), reason=f"Google Voice {e.get('kind')}: no text back yet",
+                        command=f'scripts/sms_send.py --to {phone} --body "..." --dry-run' if phone else "answer it in Google Voice"))
+    return rows
+
+
+# -- the scan --------------------------------------------------------------------------------------------------------------------------
+def scan(now: datetime | None = None, *, io: Any = None, days: int = LOOKBACK_DAYS) -> tuple[list[Row], list[str]]:
+    """Every unanswered human reply on a known thread, oldest first, plus read errors (mailbox: exception name)."""
+    from engine import auto_negotiator as an
+    now = _utc(now or datetime.now(timezone.utc))
+    na = an._na()
+    io = io or an.GmailIO()
+    st_main = na.load_state()
+    try:
+        queue = na.load_queue()
+    except Exception:                                                  # noqa: BLE001
+        queue = []
+    try:
+        partners = na.load_partner_queue()
+    except Exception:                                                  # noqa: BLE001
+        partners = []
+    idx = an.build_index(st_main, queue, partners)
+    an_state = an.load_state()
+    approvals = an.load_approvals()["items"]
+    own = {a.lower() for a in io.own_addresses()}
+    rows: list[Row] = []
+    errors: list[str] = []
+    for mb in list(io.accounts):
+        try:
+            sent = io.sent_messages(mb, days + 1)
+        except Exception as exc:                                       # noqa: BLE001 - can't tell = not listed as unanswered
+            errors.append(f"{mb} sent: {type(exc).__name__}")
+            continue
+        for folder in ("inbox", "spam"):
+            try:
+                msgs = io.fetch(mb, folder, days, relevant=lambda info: not info["bulk"])
+            except Exception as exc:                                   # noqa: BLE001
+                errors.append(f"{mb} {folder}: {type(exc).__name__}")
+                continue
+            for m in msgs:
+                if not m.human or now - _utc(m.date) < AFTER:
+                    continue
+                rec = idx.relate(m)
+                if rec is None and not idx.knows(m.sender):
+                    continue                                          # only known deal / buyer threads count
+                if email_answered(m, sent, own):
+                    continue
+                try:
+                    status = na.status_for(rec) if rec and rec.get("street") else None
+                except Exception:                                      # noqa: BLE001
+                    status = None
+                key = an.thread_key(rec, m) if rec else ""
+                got = email_reason(m, rec, approvals=approvals, an_state=an_state, thread_key=key, status=status)
+                if got is None:
+                    continue
+                reason, cmd = got
+                if folder == "spam":
+                    reason += " (in Spam)"
+                rows.append(Row(key=f"email:{m.message_id or (mb + ':' + str(m.uid))}", channel="email", mailbox=mb,
+                                street=str((rec or {}).get("street") or ""), sender=f"{m.sender_name} <{m.sender}>".strip(),
+                                age_min=int((now - _utc(m.date)).total_seconds() // 60), reason=reason, command=cmd,
+                                received=_utc(m.date).isoformat()))
+    rows += _sms_rows(now, errors)
+    rows += _voice_rows(now, io, errors)
+    rows.sort(key=lambda r: r.received)
+    return rows, errors
+
+
+def _sms_rows(now: datetime, errors: list[str]) -> list[Row]:
+    try:
+        from engine import deal_ledger, sms_transport
+        hist = sms_rows(Path(sms_transport.root()) / "sms_compliance.db", now - timedelta(days=LOOKBACK_DAYS))
+        deals = deal_ledger.doc().get("deals", {})
+        by_phone: dict[str, dict[str, Any]] = {}
+        for key, d in deals.items():
+            for p in (d.get("agent_phone"), d.get("phone"), *(d.get("phones") or [])):
+                digits = deal_ledger.digits(p)[-10:] if p else ""
+                if digits:
+                    by_phone[digits] = {"street": d.get("street") or key, "stage": d.get("stage")}
+        try:
+            buyers = json.loads((Path("state") / "verified_buyers.json").read_text())
+            for b in (buyers.get("buyers") if isinstance(buyers, dict) else buyers) or []:
+                digits = deal_ledger.digits(b.get("phone"))[-10:] if b.get("phone") else ""
+                if digits and digits not in by_phone:
+                    by_phone[digits] = {"street": f"buyer: {b.get('name') or b.get('company') or ''}".strip()}
+        except (OSError, ValueError):
+            pass
+
+        try:
+            from engine.auto_negotiator import _na
+            stops = {str(p)[-10:] for p in (_na().load_state().get("do_not_contact_phones") or [])}
+        except Exception:                                            # noqa: BLE001
+            stops = set()
+
+        def stopped(phone: str) -> bool:
+            return phone[-10:] in stops
+        return sms_unanswered(hist, lambda p: by_phone.get(p) if (by_phone.get(p) or {}).get("stage") != "DEAD" else None, now, stopped=stopped)
+    except Exception as exc:                                          # noqa: BLE001
+        errors.append(f"sms: {type(exc).__name__}")
+        return []
+
+
+def _voice_rows(now: datetime, io: Any, errors: list[str]) -> list[Row]:
+    try:
+        from engine import gv_reply_matcher as gv
+        from engine.auto_negotiator import _na
+        na = _na()
+        store = gv.load(Path(na.GV_PATH))
+        sent = io.sent_messages(next((a for a in io.accounts if getattr(io.accounts[a], "primary", False)), next(iter(io.accounts), "primary")), LOOKBACK_DAYS + 1)
+        hist = sms_rows(_sms_db(), now - timedelta(days=LOOKBACK_DAYS + 1))
+
+        def answered(phone: str, when: datetime, e: dict[str, Any]) -> bool:
+            if any(w > when and d != "in" for w, d in hist.get(phone[-10:], [])):
+                return True
+            for m in sent:
+                if _utc(m[0]) <= when:
+                    continue
+                for to in m[1]:
+                    if phone and gv.is_relay(to) and phone in gv.relay_numbers(to):
+                        return True
+                    if any(to.lower() == str(x.get("to") or "").lower() for x in e.get("matches") or []):
+                        return True
+            return False
+        return voice_unanswered(store.get("events") or [], answered, now)
+    except Exception as exc:                                          # noqa: BLE001
+        errors.append(f"voice: {type(exc).__name__}")
+        return []
+
+
+def _sms_db() -> Path:
+    from engine import sms_transport
+    return Path(sms_transport.root()) / "sms_compliance.db"
+
+
+# -- alert + hook ----------------------------------------------------------------------------------------------------------------------
+def _seen_path() -> Path:
+    return desk_state.directory() / "unanswered_alerted.json"
+
+
+def _load_seen() -> dict[str, str]:
+    try:
+        return dict(json.loads(_seen_path().read_text()))
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def alert(rows: list[Row], now: datetime, *, emit: Any = None) -> int:
+    """One "[UNANSWERED] N replies waiting" e-mail when any row is new; each message is alerted once. Returns the number of new rows."""
+    from engine import desk_alerts
+    seen = _load_seen()
+    new = [r for r in rows if r.key not in seen]
+    if not new:
+        return 0
+    body = [f"{len(rows)} replies have waited 45+ minutes with no answer ({len(new)} new since the last alert).", ""]
+    body += [("NEW " if r in new else "    ") + r.line() for r in rows]
+    (emit or desk_alerts.emit)("UNANSWERED", f"{len(rows)} replies waiting", "\n".join(body))
+    for r in new:
+        seen[r.key] = now.isoformat()
+    cutoff = now - timedelta(days=LOOKBACK_DAYS + 2)
+    seen = {k: v for k, v in seen.items() if (_parse(v) or now) >= cutoff}
+    path = _seen_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(seen))
+    tmp.replace(path)
+    return len(new)
+
+
+LAST_COUNT: dict[str, Any] = {}
+
+
+def _count_path() -> Path:
+    return desk_state.directory() / "unanswered_count.json"
+
+
+def last_count() -> dict[str, Any]:
+    try:
+        return dict(json.loads(_count_path().read_text()))
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+WATCH_HOURS = (8, 20)                                                 # 8 AM-8 PM Eastern, every day of the week
+
+
+def watching(now: datetime) -> bool:
+    from zoneinfo import ZoneInfo
+    return WATCH_HOURS[0] <= now.astimezone(ZoneInfo(ET_NAME)).hour < WATCH_HOURS[1]
+
+
+def tick(now: datetime) -> dict[str, int]:
+    """Runner hook (every 10 minutes): 8 AM-8 PM ET, every day."""
+    if not watching(now):
+        return {"unanswered": 0, "alerted": 0}
+    rows, errors = scan(now)
+    n = alert(rows, now)
+    try:
+        _count_path().parent.mkdir(parents=True, exist_ok=True)
+        _count_path().write_text(json.dumps({"at": now.isoformat(), "count": len(rows), "errors": len(errors)}))
+    except OSError:
+        pass
+    return {"unanswered": len(rows), "alerted": n, "read_errors": len(errors)}
+
+
+def digest_lines(now: datetime) -> list[str]:
+    c = last_count()
+    if not c:
+        return ["UNANSWERED: not checked yet"]
+    return [f"UNANSWERED: {c.get('count', 0)} replies waiting 45+ min (checked {str(c.get('at', ''))[11:16]} UTC)"]
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+    ap = argparse.ArgumentParser(description="Unanswered human replies on our threads (45+ minutes)")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--days", type=int, default=LOOKBACK_DAYS)
+    args = ap.parse_args(argv)
+    rows, errors = scan(days=args.days)
+    if args.json:
+        print(json.dumps({"rows": [asdict(r) for r in rows], "errors": errors}, indent=1))
+    else:
+        print(f"{len(rows)} replies waiting 45+ minutes with no answer")
+        for r in rows:
+            print(r.line())
+        for e in errors:
+            print(f"COULD NOT READ: {e}")
+    return 2 if errors else 0
+
+
+RUNNER_HOOKS = {"unanswered": tick}
+
+if __name__ == "__main__":
+    raise SystemExit(main())

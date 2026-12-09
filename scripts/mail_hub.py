@@ -514,6 +514,7 @@ def cmd_auto_run(_args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--inbox", action="store_true")
+    ap.add_argument("--unanswered", action="store_true", help="human replies on our threads with no answer for 45+ minutes, each with its reason (--json)")
     ap.add_argument("--outbox", action="store_true", help="unconfirmed send intents (--all: recent ones; --reconcile: look them up in Gmail Sent now)")
     ap.add_argument("--reconcile", action="store_true", help="with --outbox: settle against Gmail Sent now (read-only on the mailbox)")
     ap.add_argument("--thread", action="store_true")
@@ -547,6 +548,9 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_outbox(args)
     if args.inbox:
         return cmd_inbox(args)
+    if args.unanswered:
+        from engine import unanswered                             # noqa: PLC0415
+        return unanswered.main(["--json"] if args.json else [])
     if args.purge_bot_drafts:
         return cmd_purge_bot_drafts(args)
     if args.thread or args.reply:
