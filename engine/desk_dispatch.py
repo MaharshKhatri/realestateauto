@@ -16,6 +16,41 @@ def candidates(deals):
                    and not (a["kind"] == "pitch" and engaged(d) >= 3)))
 
 
+METRO_SHARE = 3          # v5.6: a metro buyer pitch takes at most 1 of every 3 cold slots
+
+
+def is_metro(rec):
+    return rec.get("dispo_kind") == "metro_pitch" or (
+        rec.get("kind") == "dispo" and str(rec.get("subject") or "").startswith("Cash investor lead in"))
+
+
+def metro_share_block(state, now):
+    """"" when a metro pitch may take the next cold slot: none of the fleet's last METRO_SHARE - 1 cold sends was one."""
+    na = _na()
+    cold = [r for r in na.all_sends(state) if not na.is_warm(r)
+            and (na._is_sent_status(str(r.get("status") or "")) or str(r.get("status") or "").startswith("bounced"))]
+    recent = cold[-(METRO_SHARE - 1):]
+    return "metro_share_1_in_3" if any(is_metro(r) for r in recent) else ""
+
+
+def cold_send_block(dest, state, now, *, metro=False):
+    """The cold-mail send-time checks every buyer pitch passes (v5.6): the global stop list, the deliverability shield
+    (role / relay / risky domains), a dead domain in DNS, the address verifier, and the metro share of cold slots."""
+    from engine import cold_guard
+    na = _na()
+    if na.suppression_reason(dest, now) or na.is_suppressed(state, dest):
+        return "stop_list"
+    if why := cold_guard.risky_address(dest):
+        return "risky_address: " + why
+    if why := cold_guard.dead_domain(dest):
+        return "dead_domain: " + why
+    if na.recipient_verdict({"to": dest}) != na.VERDICT_SAFE:
+        return "recipient_not_verified"
+    if metro and (why := metro_share_block(state, now)):
+        return why
+    return ""
+
+
 def finish(key, action, status, mid, mailbox, now):
     with desk_state.edit(deal_ledger.path(), {"deals":{}}) as doc:
         d = doc["deals"][key]
@@ -73,7 +108,8 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False):
                          key=lambda acct: used.get(acct.id, 0)/max(1,caps.get(acct.id,1)))
         if not choices:
             continue
-        account = next((x for x in choices if not cold or mailbox_pool.ready(x, state, now)
+        account = next((x for x in choices if not cold or used.get(x.id, 0) < caps.get(x.id, 0)   # cold buyer mail uses the cold cap
+                        and mailbox_pool.ready(x, state, now)
                         and mailbox_pool.domain_room(x.user, dest, state.get("sends", []), now)), None)
         if not account:
             continue
@@ -83,7 +119,9 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False):
             continue
         if cold and b and not deal_ledger.fits_buyer(d, b):
             continue
-        if cold and (not b or (a["kind"] != "metro_pitch" and na.recipient_verdict({"to": dest}) != na.VERDICT_SAFE)):
+        if cold and not b:
+            continue
+        if cold and cold_send_block(dest, state, now, metro=a["kind"] == "metro_pitch"):
             continue
         if seller and not outreach_policy.seller_allowed(d["state"], now):
             continue
@@ -135,7 +173,7 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False):
         rec = {"message_id":mid, "item":aid, "deal_id":key,"account":account.id, "to":dest, "subject":subject,
                "street":d["street"], "state":d["state"],"timestamp":na.utc_iso(now),"status":"sending",
                "sender_domain":account.user.rpartition("@")[2],"kind":"dispo" if cold else "reply",
-               "in_reply_to":thread.get("message_id"),"track":"deal" if seller else "partner"}
+               "in_reply_to":thread.get("message_id"),"track":"deal" if seller else "partner","dispo_kind":a["kind"]}
         try:
             intent = na.outbox_add(message_id=mid, mailbox=account.id,recipient=dest,kind=rec["kind"],now=now,subject=subject,item=aid)
         except na.DispatchBlocked:
