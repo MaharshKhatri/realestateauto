@@ -114,11 +114,30 @@ def _key(deal_id: str) -> str:
     return re.sub(r"[^A-Za-z0-9_:.-]", "", str(deal_id))[:64] or hashlib.sha256(str(deal_id).encode()).hexdigest()[:16]
 
 
+def _escrows_at_risk(skip: set[str]) -> float:
+    """v6.0 item 7: deposits already wired on open contracts (engine/emd_tracker) that no acceptance row covers. An unreadable escrow
+    ledger counts as the whole cap (fail closed: a new deposit is deferred)."""
+    try:
+        from engine import emd_tracker
+        rows = emd_tracker.load().get("active_escrows", [])
+    except Exception:                                                # noqa: BLE001
+        return cap()
+    return sum(float(e.get("amount") or 0) for e in rows
+               if _key(e.get("deal") or e.get("id") or "") not in skip and not e.get("cancellation_sent_at"))
+
+
 def emd_owed(data: dict[str, Any] | None = None, *, exclude: str = "") -> float:
-    """Cash earnest money owed: accepted, unclosed deals whose deposit is not deferred."""
+    """Cash earnest money at risk across every open contract: accepted, unclosed deals whose deposit is not deferred, plus open escrows
+    that no acceptance row covers."""
     data = data or doc()
-    return sum(float(a.get("emd") or 0) for k, a in data["acceptances"].items()
-               if k != exclude and not a.get("closed") and not a.get("deferred"))
+    rows = data["acceptances"]
+    owed = sum(float(a.get("emd") or 0) for k, a in rows.items() if k != exclude and not a.get("closed") and not a.get("deferred"))
+    return owed + _escrows_at_risk(set(rows) | {exclude})
+
+
+def would_exceed(price: float, *, exclude: str = "") -> bool:
+    """True when one more deposit for `price` would put the total at risk over EMD_CAP_USD."""
+    return emd_owed(exclude=exclude) + emd_for(price) > cap()
 
 
 def record_acceptance(deal_id: str, price: float, now: datetime, *, label: str = "", state: str = "") -> dict[str, Any]:

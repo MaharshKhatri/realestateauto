@@ -21,8 +21,17 @@ IMMEDIATE = {
     "SMS-REPLY": "SMS-REPLY",               # v5.7: every inbound text with our answer underneath
     "DESK-DIGEST": "DESK-DIGEST",           # v5.7: the hourly digest of every inbound (e-mail, SMS, Voice) by deal
     "EMD-CAP": "EMD-CAP",                   # v5.8: an acceptance would push the earnest money owed over EMD_CAP_USD
-    "CANCEL-SENT": "CANCEL-SENT",
-    "CALL-LOG": "CALL-LOG",                 # v5.8: a call transcript was read; contacts it couldn't match need the operator           # v5.8: the Day-8 written cancellation and refund request went out
+    "CANCEL-SENT": "CANCEL-SENT",           # v5.8: the Day-8 written cancellation and refund request went out
+    "CALL-LOG": "CALL-LOG",                 # v5.8: a call transcript was read; contacts it couldn't match need the operator
+    "INSPECTION-DEADLINE": "INSPECTION-DEADLINE",  # v6.0: 2 business days before an inspection deadline with no buyer committed
+    "SMS-STUCK": "SMS-STUCK",               # v6.0: every drafted text was refused: the reason and a suggested text
+    "POF-REQUEST": "POF-REQUEST",           # v6.0: an agent asked for proof of funds: buyer POFs + lender letter requested
+    "AUTO-LOI": "AUTO-LOI",                 # v6.0: automatic offer letters switched on / off (ceiling violation)
+    "BUYER-HUNT": "BUYER-HUNT",             # v6.0: a seller accepted / countered near the ceiling: buyers first
+    "UNSENT-DRAFT": "UNSENT-DRAFT",         # v6.1: a drafted reply sat unsent 30+ minutes in reply hours
+    "UNDER-CAPACITY": "UNDER-CAPACITY",     # v6.1: a healthy mailbox under 50% of its cap at 2 PM
+    "SMS-STRIKES": "SMS-STRIKES",           # v6.1: 2+ carrier strikes on texts today
+    "CALL-OWED": "CALL-NOW",                # v6.1: a counterparty asked for a call: stays in the digest until logged done
 }
 ROUTINE = {"DEAL-REPLY", "PARTNER-REPLY", "CALL-NOW", "REVIEW", "TELNYX_10DLC_APPROVED",
            "URGENT_CALL_REQUIRED", "MANUAL_SMS_BATCH", "AI-DIGEST", "APPROVE-REPLY", "AUTOPILOT-WARN"}

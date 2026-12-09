@@ -74,7 +74,7 @@ def _save(data: dict[str, Any]) -> None:
 
 
 def open_escrow(deal_id: str, amount: float, effective: str, *, title: str = "", agent_email: str = "", title_email: str = "",
-                street: str = "") -> dict[str, Any]:
+                street: str = "", inspection_days: int = 10, deal: str = "") -> dict[str, Any]:
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,24}", deal_id):
         raise ValueError("deal id: letters, digits, - and _ only (never an address)")
     date.fromisoformat(effective)
@@ -82,10 +82,13 @@ def open_escrow(deal_id: str, amount: float, effective: str, *, title: str = "",
         data = load()
         if any(e["id"] == deal_id for e in data["active_escrows"]):
             raise ValueError(f"{deal_id} already has an open escrow")
+        if not 1 <= int(inspection_days) <= 30:
+            raise ValueError("inspection_days: the contract's inspection length in business days (1-30)")
         if amount <= 0 or amount > available(data):
             raise ValueError(f"deposit ${amount:,.0f} exceeds the ${available(data):,.0f} available")
         escrow = {"id": deal_id, "amount": amount, "effective_date": effective, "title_company": title, "agent_email": agent_email,
-                  "title_email": title_email, "street": street, **{f: False for f in FLAGS}}
+                  "title_email": title_email, "street": street, "inspection_days": int(inspection_days),
+                  **({"deal": deal} if deal else {}), **{f: False for f in FLAGS}}
         data["active_escrows"].append(escrow)
         _save(data)
         return escrow
@@ -126,9 +129,48 @@ def business_day(effective: date, n: int) -> date:
     return d
 
 
-def deadlines(effective: str) -> dict[int, datetime]:
+DEFAULT_INSPECTION_DAYS = 10
+
+
+def inspection_days(escrow: dict[str, Any]) -> int:
+    """v6.0 item 6: the contract's own inspection length (Parklawn: 7 business days). The escrow row wins, then the deal ledger, then 10."""
+    n = escrow.get("inspection_days")
+    if not n and escrow.get("deal"):
+        try:
+            from engine import deal_ledger
+            n = (deal_ledger.doc()["deals"].get(escrow["deal"]) or {}).get("inspection_days")
+        except Exception:                                            # noqa: BLE001
+            n = None
+    try:
+        return max(1, int(n or DEFAULT_INSPECTION_DAYS))
+    except (TypeError, ValueError):
+        return DEFAULT_INSPECTION_DAYS
+
+
+def milestone_days(length: int) -> tuple[int, int]:
+    """(alert day, cancel day): alert 2 business days before the deadline and stage + send the cancel 1 business day before it, never later
+    than the old Day 7 / Day 8 on a 10-day period (earlier is safer). A 1-2 day period alerts and cancels on day 1 at noon."""
+    return max(1, min(7, length - 2)), max(1, min(8, length - 1))
+
+
+def deadlines(effective: str, length: int = DEFAULT_INSPECTION_DAYS) -> dict[int, datetime]:
+    """{7: the alert ("decide today"), 8: the written cancellation, "end": the inspection deadline}. Keys 7 / 8 keep their v5.8 meaning."""
     start = date.fromisoformat(effective)
-    return {n: datetime.combine(business_day(start, n), datetime.min.time(), ET).replace(hour=12) for n in (7, 8)}
+    alert, cancel = milestone_days(length)
+    noon = lambda n: datetime.combine(business_day(start, n), datetime.min.time(), ET).replace(hour=12)  # noqa: E731
+    out: dict[Any, datetime] = {7: noon(alert), 8: noon(cancel)}
+    out["end"] = datetime.combine(business_day(start, length), datetime.min.time(), ET).replace(hour=17)
+    return out
+
+
+def days_left(escrow: dict[str, Any], now: datetime) -> int:
+    """Business days left in the inspection period (0 = the deadline is today or passed)."""
+    end = deadlines(escrow["effective_date"], inspection_days(escrow))["end"].date()
+    d, n = now.astimezone(ET).date(), 0
+    while d < end:
+        d += timedelta(days=1)
+        n += is_business_day(d)
+    return n
 
 
 def protected(escrow: dict[str, Any]) -> bool:
@@ -160,7 +202,7 @@ def check(now: datetime) -> list[tuple[str, int]]:
     for escrow in load()["active_escrows"]:
         if protected(escrow):
             continue
-        due = deadlines(escrow["effective_date"])
+        due = deadlines(escrow["effective_date"], inspection_days(escrow))
         day = 8 if now_et >= due[8] else 7 if now_et >= due[7] else 0
         if not day:
             continue
@@ -171,6 +213,8 @@ def check(now: datetime) -> list[tuple[str, int]]:
             path.chmod(0o600)
         push_notify.emd_kill_switch(escrow["id"], day)
         fired.append((escrow["id"], day))
+        if day == 7:
+            _deadline_alert(escrow, due)
         if day == 8 and not escrow.get("cancellation_sent_at"):
             auto_cancel(escrow, now)
     return fired
@@ -203,6 +247,19 @@ def auto_cancel(escrow: dict[str, Any], now: datetime) -> str:
     return status
 
 
+def _deadline_alert(escrow: dict[str, Any], due: dict[Any, datetime]) -> None:
+    """One [INSPECTION-DEADLINE] e-mail per escrow, 2 business days before the deadline (desk_alerts dedupes by key)."""
+    from engine import desk_alerts
+    try:
+        desk_alerts.emit("INSPECTION-DEADLINE", f"{escrow['id']}: inspection ends {due['end']:%a %b %-d}",
+                         f"Deal {escrow['id']}: the {inspection_days(escrow)}-business-day inspection ends {due['end']:%A %B %-d} at 5 PM ET and "
+                         f"no buyer has committed (assignment signed + non-refundable deposit wired).\n\nIf nothing changes, the written "
+                         f"cancellation and refund request is sent {due[8]:%A %B %-d} at noon (1 business day before the deadline). "
+                         f"Confirm a buyer with: python -m engine.emd_tracker --confirm {escrow['id']} buyer_assignment_signed")
+    except Exception:                                                # noqa: BLE001
+        pass
+
+
 def _mark_dead(escrow: dict[str, Any], now: datetime) -> None:
     from engine import deal_ledger, desk_state
     key = escrow.get("deal") or escrow["id"]
@@ -229,12 +286,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--agent-email", default="")
     ap.add_argument("--title-email", default="")
     ap.add_argument("--street", default="")
+    ap.add_argument("--inspection-days", type=int, default=DEFAULT_INSPECTION_DAYS, help="the contract's inspection length (business days)")
     ap.add_argument("--confirm", nargs=2, metavar=("ID", "FLAG"))
     ap.add_argument("--close", metavar="ID")
     ap.add_argument("--outcome")
     a = ap.parse_args(argv)
     if a.open:
-        open_escrow(a.open, a.amount, a.effective or "", title=a.title, agent_email=a.agent_email, title_email=a.title_email,
+        open_escrow(a.open, a.amount, a.effective or "", title=a.title, agent_email=a.agent_email, title_email=a.title_email, inspection_days=a.inspection_days,
                     street=a.street)
     if a.confirm:
         confirm(*a.confirm)
