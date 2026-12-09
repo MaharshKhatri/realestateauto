@@ -131,6 +131,23 @@ def buyer_first_reply(deal):
     return BUYER_FIRST_HOLD if (deal.get("facts") or {}).get("price_floor") else BUYER_FIRST_NET_ASK
 
 
+WARM_DAYS = 21
+
+
+def is_warm(deal, now=None):
+    """v5.6: the seller side is talking: a reply in the last WARM_DAYS, or the deal is past the seller's floor."""
+    if deal.get("stage") in ("DEAD", "ASSIGNED_CLOSED"):
+        return False
+    if STAGES.index(deal.get("stage") or "INQUIRY") >= STAGES.index("FLOOR_CONFIRMED"):
+        return True
+    try:
+        last = datetime.fromisoformat(str(deal.get("last_seller_at")))
+    except ValueError:
+        return False
+    last = last if last.tzinfo else last.replace(tzinfo=timezone.utc)
+    return (now or datetime.now(timezone.utc)) - last <= timedelta(days=WARM_DAYS)
+
+
 def property_record(deal):
     street = str(deal.get("street") or "").strip()
     return bool(re.match(r"^\d{1,7}[A-Za-z]?(?:[-/]\d+)?\s+\S+", street)

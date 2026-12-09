@@ -242,7 +242,8 @@ def test_signed_webhook_seller_counter_vision_packet_and_nc(live, monkeypatch):
 
     live.inbound("Can you text me some deals or photos?", who=BUYER, number=B)
     teaser = live.sent[-1]["text"]
-    assert "Detroit 48201" in teaser and "3 beds" in teaser and "vacant" in teaser
+    # v5.6: no ZIP (or exact price) in a buyer teaser before "Confirmed" (guardrail); the city, beds and occupancy stay
+    assert "Detroit" in teaser and "48201" not in teaser and "3 beds" in teaser and "vacant" in teaser
     assert "208 W Woodland" not in teaser and "Drew Morris" not in teaser and "Confirmed" in teaser
     assert all("redacted" in name for name in packets[-1]["attachments"])
 

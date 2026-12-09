@@ -345,7 +345,8 @@ def matching_buyer_deals(deals, profile, clues, *, contact="", state="", refs=()
         completeness = int(bool(price)) + int(not arv_min or bool(arv)) + int(not all_in or bool(rehab))
         ranked.append((not referred, -completeness, not exact, deal.get("priority", 9),
                        -float(deal.get("ev") or 0), deal["id"], deal))
-    return [row[-1] for row in sorted(ranked)]
+    ordered = [row[-1] for row in sorted(ranked)]
+    return sorted(ordered, key=lambda d: not ledger.is_warm(d))          # v5.6: warm deals (the seller is talking) first; stable otherwise
 
 
 def has_buy_box(text):
@@ -418,8 +419,7 @@ def buyer_packet_reply(inb, rec, item, text, now, first, *, fallback=False, hist
             else:
                 terms.append(deal["id"])
             detail = (deal["street"] + (", " + deal["city"] if deal.get("city") else "")) if released and allowed else photo_packer.summary(deal)
-            if not (released and allowed) and re.fullmatch(r"\d{5}", str(deal.get("zip") or "")):
-                detail += f" ({deal['zip']})"
+            # v5.6: no ZIP (or street, agent or exact price) before "Confirmed": the city / state line and the public facts only
             try:
                 outreach_policy.anti_circumvention_guard(detail, deal, deal["buyers"][recipient] if released and allowed else {})
             except ValueError:

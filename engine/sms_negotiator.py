@@ -23,6 +23,8 @@ PRINCIPAL_LINE = "I'm an investor buying as a principal and I close through a lo
 LICENSE_LINE = "I'm not a licensed agent; I'm buying for myself or an investment partner."
 SELLER_NET_ASK = ("Understood, the seller is firm on price. What's the lowest number the seller needs to net on an as-is cash close, "
                   "so I only come back with a price that works?")
+NO_DEAL = re.compile(r"\b(?:don'?t|do not|doesn'?t) have (?:a|any|anything|one)\b[^.?!\n]{0,30}\b(?:deal|deals|today|right now|now|that fits)\b|"
+                     r"\bno deals? (?:today|right now|at the moment|available)\b|\bnothing (?:today|right now|available)\b", re.I)
 SMS_TERMS = ("Reply Confirmed if you'll work through Khatri Acquisitions on this deal and won't contact "
              "the seller or listing agent directly.")
 EMAIL = re.compile(r"\b[\w.+-]+@[a-z0-9.-]+\.[a-z]{2,}\b", re.I)
@@ -122,6 +124,8 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False):
             return "repeats an earlier outbound"
         if re.search(r"\blocal partners?\b|\bpartners? and title\b|verify (?:my |our )?partner'?s? licen[cs]e", body, re.I):
             return "claims local partners or a partner license we can't verify"
+        if buyer and NO_DEAL.search(body):
+            return "tells a buyer we have no deal (v5.6: pitch the matches or save the buy box)"
         if local:
             return ""
         if buyer and not fixed and (EMAIL.search(body) or media_analyzer.URL.search(body)
@@ -209,9 +213,7 @@ def _matches(buyer, text, deals, *, phone=""):
 
 
 def _teaser(deal):
-    city = _market(deal)
-    zipcode = str(deal.get("zip") or "")
-    market = " ".join(filter(None, (city, zipcode if re.fullmatch(r"\d{5}", zipcode) else "")))
+    market = _market(deal)                                  # v5.6: no ZIP before "Confirmed"
     beds = str(deal.get("beds") or "")
     condition = str(deal.get("facts", {}).get("occupancy") or "").lower()
     details = [market]
@@ -219,11 +221,9 @@ def _teaser(deal):
         details.append(f"{beds} beds")
     if condition in {"vacant", "rented", "occupied", "tenant occupied", "tenant-occupied"}:
         details.append(condition)
-    value = deal_underwriting.amount(deal.get("buyer_price"))
+    value = deal_underwriting.amount(deal.get("buyer_price")) or deal_underwriting.amount(deal.get("ask"))
     if value > 5000:
-        details.append(f"asking ${value:,.0f}")
-    elif (listed := deal_underwriting.amount(deal.get("ask"))) > 5000:
-        details.append(f"listed at ${listed:,.0f}")
+        details.append(f"around {brain.price_band(value)}")    # v5.6: a $25K band, never the exact price before "Confirmed"
     return ", ".join(details)
 
 
@@ -571,6 +571,9 @@ def _buyer(message, buyer, linked, deals):
         short = _teaser(deal)
         body = f"I have an early lead in {short}. {SMS_TERMS}"
         variant = f"One that may fit: {short}. {SMS_TERMS}"
+        if brain.has_buy_box(text) and len(matches) > 1:          # v5.6: a buy box gets the top two; terms stay one deal per message
+            body = f"Two fit your buy box. The first is an early lead in {short}. {SMS_TERMS} Then I'll send the second."
+            variant = f"I have two that fit. First: {short}. {SMS_TERMS} I'll send the second right after."
         for option in (body, variant):
             outreach_policy.anti_circumvention_guard(option, deal, b)
         return Reply((body, variant), key, terms=True, packet_email=email if packet_requested else ""), deal.get("facts", {})
