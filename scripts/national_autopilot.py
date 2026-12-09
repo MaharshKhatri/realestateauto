@@ -1137,6 +1137,8 @@ class SentIndex:
 
 def imap_connect(account: Account | None = None, *, retries: int = 1) -> tuple[imaplib.IMAP4_SSL, str]:
     from core.config import load_dotenv
+    from engine import channel
+    channel.refuse_voice_relay(msg)                            # v5.8: texts go through Telnyx only, never a Google Voice relay
     load_dotenv()
     user, password = (account.user, account.password) if account else mail.primary_credentials()
     if not user or not password:
@@ -1415,6 +1417,8 @@ def send_smtp(msg: Any, account: Account | None = None) -> None:
     """One message. A failure while connecting or signing in is marked `smtp_phase = "connect"` (nothing was submitted). After Gmail accepted the message,
     a problem while saying goodbye is not a failure."""
     from core.config import load_dotenv
+    from engine import channel
+    channel.refuse_voice_relay(msg)                            # v5.8: texts go through Telnyx only, never a Google Voice relay
     load_dotenv()
     user, password = (account.user, account.password) if account else mail.primary_credentials()
     smtp = None

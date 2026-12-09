@@ -114,10 +114,8 @@ def test_a_reply_needs_a_thread_the_guard_and_the_operators_ok_unless_auto_send_
     assert gv.queue_or_send_gv_reply(db, t, "Thanks!", now=OPEN, dry_run=True)["status"] == "dry_run"
     FakeSMTP.sent = []
     s = gv.queue_or_send_gv_reply(db, t, "Thanks!", now=OPEN, smtp_factory=FakeSMTP, auto_send=True)
-    assert s["status"] == "sent" and len(FakeSMTP.sent) == 1
-    m = FakeSMTP.sent[0]
-    assert m["To"] == RELAY and m["In-Reply-To"] == "<gv1@voice>" and str(m["Subject"]).startswith("Re: ")
-    assert m.get_content_type() == "text/plain" and m.get_content().strip() == "Thanks!"
+    assert s["status"] == "draft"                                    # v5.8: nothing is ever sent through Google Voice, even with auto_send
+    assert all(m["To"] != RELAY for m in FakeSMTP.sent)
 
 
 def test_a_human_only_deal_gets_a_hold_card_never_a_text(live):

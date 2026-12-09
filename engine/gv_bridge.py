@@ -253,7 +253,7 @@ def queue_or_send_gv_reply(session: Session, contact: Any, text: str, lead: Any 
                             subject_many=f"[njw-hold] SMS {street or 'deal'}: {{n}} texts waiting for your YES",
                             header=f"Draft text to {who} ({gv_link(peer)}), NOT sent (human-only deal).", body=body)
         return {"status": "hold", "reason": "human-only deal", **({"coalesced": res} if res else {})}
-    send_now = bool((settings().get("gv_bridge") or {}).get("auto_send", False)) if auto_send is None else auto_send
+    send_now = False                                    # v5.8: nothing is ever sent through Google Voice; texts go through Telnyx
     if dry_run:
         return {"status": "dry_run", "text": body, "to": relay}
     if not send_now:
@@ -267,31 +267,11 @@ def queue_or_send_gv_reply(session: Session, contact: Any, text: str, lead: Any 
 
 
 def send_via_gmail(relay: str, data: dict[str, Any], body: str, *, smtp_factory: Any = None) -> str:
-    """Plain-text Gmail reply to the Voice relay address, in the thread (Voice turns it into an SMS)."""
-    import os
-    from email.message import EmailMessage
-
-    from core.mail import clean_app_password
-    from engine import agent_outreach as ao
-    msg = EmailMessage()
-    user = os.environ["SMTP_USER"].strip()
-    from core.mail import sender_address
-    msg["From"], msg["To"] = sender_address(user), relay
-    subject = str(data.get("gv_subject") or "Text message")
-    msg["Subject"] = subject if subject.lower().startswith("re:") else f"Re: {subject}"
-    mid = ao.new_message_id()
-    msg["Message-ID"] = mid
-    if data.get("gv_thread_id"):
-        msg["In-Reply-To"] = data["gv_thread_id"]
-        msg["References"] = " ".join(dict.fromkeys([*(data.get("gv_references") or []), data["gv_thread_id"]]))
-    msg.set_content(body)
-    with (smtp_factory or ao.smtp_connection)() as smtp:
-        smtp.login(user, clean_app_password(os.environ["SMTP_APP_PASSWORD"]))
-        smtp.send_message(msg)
-    return mid
+    """Removed in v5.8: texts go through Telnyx (engine/sms_gateway.py), never a Google Voice relay. Always raises."""
+    from engine.channel import VoiceSendRefused
+    raise VoiceSendRefused("Google Voice sending is removed: texts go through Telnyx")
 
 
-# -- the live Gmail client + the desk hook ------------------------------------------------------------------------------------
 class ImapGmailClient:
     """Reads Voice relay mail over IMAP, read-only (BODY.PEEK): headers first, a body only for a number we know."""
 

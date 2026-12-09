@@ -2,7 +2,7 @@
 
 import logging
 
-from engine import bandit_optimizer, deal_ledger, desk_state, kill_switches, mailbox_pool, outreach_policy
+from engine import channel, bandit_optimizer, deal_ledger, desk_state, kill_switches, mailbox_pool, outreach_policy
 from engine.auto_negotiator import _na
 
 LOGGER = logging.getLogger(__name__)
@@ -109,6 +109,13 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False):
         if "@" not in dest:
             from engine import sms_transport
             sms_transport.enqueue_action(d, a, now)
+            continue
+        if dest == d.get("agent_email") and not cold and channel.pick(d, now) == "sms":    # v5.8: they text, or 48 h of e-mail silence
+            from engine import sms_transport
+            if sms_transport.enqueue_action(d, {**a, "to": d.get("agent_phone")}, now):
+                finish(key, aid, "routed_sms", "", "telnyx", now)
+            continue
+        if channel.is_voice_relay(dest):                                  # v5.8: never e-mail a Google Voice relay
             continue
         choices = sorted((acct for acct in accounts if not thread.get("mailbox") or acct.id == thread["mailbox"]),
                          key=lambda acct: used.get(acct.id, 0)/max(1,caps.get(acct.id,1)))

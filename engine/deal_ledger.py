@@ -320,6 +320,8 @@ def apply_message(deal, *, who, role, text, message_id, now, thread=None, author
     if deal.get("stage") in ("DEAD", "ASSIGNED_CLOSED"):
         return
     if role == "seller":
+        from engine import channel                                        # v5.8: answer on the channel they last used
+        channel.note(deal, thread, now, sender=who)
         deal["seller_thread"] = thread or deal.get("seller_thread", {})
         deal["agent_email"] = who if "@" in who else deal.get("agent_email", "")
         deal["last_seller_at"] = now.isoformat()
