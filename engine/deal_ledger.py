@@ -306,6 +306,7 @@ def apply_message(deal, *, who, role, text, message_id, now, thread=None, author
         deal["seller_thread"] = thread or deal.get("seller_thread", {})
         deal["agent_email"] = who if "@" in who else deal.get("agent_email", "")
         deal["last_seller_at"] = now.isoformat()
+        deal["last_said"] = re.sub(r"\s+", " ", text).strip()[:160]          # v5.6: for the money call sheet
         f.update(facts(text))
         prior = deal.get("stage", "INQUIRY")
         if HOSTILE.search(text) or DEAD.search(text):

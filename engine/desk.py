@@ -116,7 +116,17 @@ def snapshot(now: datetime | None = None) -> dict[str, Any]:
             "pending": pending[:8], "pending_count": len(pending),
             "active": [c for c in (convos.values() if isinstance(convos, dict) else []) if c.get("status") == "active"][:10],
             "sms": sms, "queue": len(queue), "partners": len(partners), "held": sum(1 for i in queue if i.get("held")),
-            "buyers": len((_json(state_dir / "verified_buyers.json", {}) or {}).get("buyers", []))}
+            "buyers": len((_json(state_dir / "verified_buyers.json", {}) or {}).get("buyers", [])),
+            "money": _money_rows(now)}
+
+
+def _money_rows(now: datetime) -> list[dict[str, Any]]:
+    """v5.6: the same ranked call list as the 8:15 AM [MONEY-SHEET] e-mail; phones to the last four digits only."""
+    try:
+        from engine import money_sheet
+        return money_sheet.rows(now)[:15]
+    except Exception:                                           # noqa: BLE001 - the page never fails on this section
+        return []
 
 
 def render(s: dict[str, Any]) -> str:
@@ -137,6 +147,10 @@ def render(s: dict[str, Any]) -> str:
            f"<div class='card'><div class='big'>{s['pending_count']}</div><div class='muted'>replies waiting on you</div></div></div>",
            "<h2>Replies waiting</h2>",
            _table(["#", "type", "house", "mailbox", "when"], [[i.get("id"), i.get("scenario"), f"{i.get('street') or ''} {i.get('state') or ''}", i.get("mailbox"), _when(i.get("created"))] for i in s["pending"]], "no reply is waiting"),
+           "<h2>Money call sheet</h2>",
+           _table(["house", "stage", "spread x odds", "agent", "phone", "say"],
+                  [[r["house"], r["stage"], f"${r['score']:,.0f}" if r["score"] else ("over ceiling" if r["floor"] else "net unknown"), r["name"],
+                    _last4(r["phone"]), r["script"]] for r in s.get("money") or []], "no warm threads"),
            "<h2>Top active deals</h2>",
            _table(["house", "state", "status", "next"], [[c.get("street"), c.get("state"), c.get("signal") or c.get("status"), c.get("deadline") or ""] for c in s["active"]], "no active conversations"),
            "<h2>Mailboxes</h2>",
