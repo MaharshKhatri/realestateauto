@@ -13,7 +13,25 @@ TERMS = ("Please confirm in writing that you won't contact the seller or listing
          "Once confirmed, I can share the address and the comp summary.")
 STAGES = ("INQUIRY", "CONDITION_KNOWN", "FLOOR_CONFIRMED", "WALKTHROUGH_OPEN", "BUYER_MATCHED",
           "WALKTHROUGH_BOOKED", "UNDER_CONTRACT", "ASSIGNED_CLOSED", "DEAD")
-DEAD = re.compile(r"\b(?:already sold|has sold|is sold|no longer available|withdrawn|deal is dead)\b", re.I)
+_DEAD_WORDS = re.compile(r"\b(?:already sold|has sold|is sold|no longer available|withdrawn|deal is dead)\b", re.I)
+_OFF_MARKET = re.compile(r"\boff the market\b", re.I)
+_BACK_ON = re.compile(r"\bback on\b", re.I)
+
+
+class _DeadPattern:
+    """v5.6: the dead-deal words, plus "off the market" unless the message says "back on" ("it's back on the market after
+    being off the market" is live; so is "it was off the market but it's back on now": a false DEAD stops a live deal for
+    good, so "back on" after the phrase counts too). Only .search() is used on it."""
+
+    def search(self, text):
+        text = str(text or "")
+        if found := _DEAD_WORDS.search(text):
+            return found
+        found = _OFF_MARKET.search(text)
+        return found if found and not _BACK_ON.search(text) else None
+
+
+DEAD = _DeadPattern()
 HOSTILE = re.compile(
     r"\b(?:remove me|unsubscribe|leave me alone|cease and desist)\b|^\s*stop[.!\s]*$|"
     r"\b(?:sue (?:you|your (?:company|firm))|(?:take|see) you (?:in|to) court|"

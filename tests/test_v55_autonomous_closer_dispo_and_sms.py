@@ -61,8 +61,8 @@ def test_off_market_and_reopening_are_live_cash_paths(live, monkeypatch):
     monkeypatch.setattr(brain, "registry", lambda: [])
     key = seller_deal()
     live.inbound("We're taking it off the market.")
-    assert deal_ledger.doc()["deals"][key]["stage"] != "DEAD"
-    assert "cash as-is" in live.sent[-1]["text"]
+    assert deal_ledger.doc()["deals"][key]["stage"] == "DEAD"          # v5.6 item 9: "off the market" is dead again
+    assert "backup" in live.sent[-1]["text"]
     with desk_state.edit(deal_ledger.path(), {"deals": {}}) as doc:
         deal = doc["deals"][key]
         deal["stage"] = "DEAD"
