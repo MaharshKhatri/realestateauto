@@ -176,7 +176,9 @@ def backfill(now: datetime, *, sms_db: Path | None = None) -> dict[str, int]:
     if p.exists():
         con = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
         try:
-            for phone, body, at in con.execute("SELECT phone, body, at FROM sms_history"):
+            cols = {r[1] for r in con.execute("PRAGMA table_info(sms_history)")}
+            where = " WHERE direction='out'" if "direction" in cols else ""
+            for phone, body, at in con.execute("SELECT phone, body, at FROM sms_history" + where):
                 events.setdefault(deal_ledger.digits(phone)[-10:], []).append((datetime.fromisoformat(at), "out", body or ""))
             for phone, body, at in con.execute("SELECT from_phone, text, received_at FROM inbound"):
                 events.setdefault(deal_ledger.digits(phone)[-10:], []).append((datetime.fromisoformat(at), "in", body or ""))
@@ -330,6 +332,8 @@ def _text_agent(gateway, row: dict[str, Any], body: str, key: str, now: datetime
     anchor = _anchor(gateway, row["agent_phone"])
     if anchor is None or now - anchor.received_at >= timedelta(hours=24):
         return "no_live_thread"
+    if sms_transport.recent_outbound(gateway, anchor.from_phone, now):      # v5.7: one unprompted text per thread per 10 minutes
+        return "busy"
     try:
         status, _ = sms_transport.send_reply(gateway, anchor, body, key=key)
     except RuntimeError:                                        # the reply budget / campaign slot is busy: the next tick tries again

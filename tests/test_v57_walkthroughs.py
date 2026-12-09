@@ -14,7 +14,8 @@ THU_2PM = datetime(2026, 12, 10, 19, 0, tzinfo=UTC)       # Thursday 2 PM ET (De
 
 def _our_text(live, body, at):
     con = sqlite3.connect(live.path / "sms_compliance.db")
-    con.execute("INSERT INTO sms_history VALUES (?,?,?,?,?)", (f"out-{at.timestamp()}", SELLER, "+15135550100", body, at.isoformat()))
+    con.execute("INSERT INTO sms_history(id, phone, sender, body, at) VALUES (?,?,?,?,?)",
+                (f"out-{at.timestamp()}", SELLER, "+15135550100", body, at.isoformat()))
     con.commit()
     con.close()
 

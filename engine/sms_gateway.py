@@ -689,6 +689,9 @@ class ComplianceLedger:
             for column in ("reply_due", "burst_event"):
                 if column not in columns:
                     db.execute(f"ALTER TABLE inbound ADD COLUMN {column} TEXT")
+            history_columns = {row["name"] for row in db.execute("PRAGMA table_info(sms_history)")}
+            if "direction" not in history_columns:                 # v5.7: inbound bodies are kept beside ours
+                db.execute("ALTER TABLE sms_history ADD COLUMN direction TEXT NOT NULL DEFAULT 'out'")
             db.execute("CREATE INDEX IF NOT EXISTS idx_inbound_contact_created ON inbound(from_phone, created_at)")
 
     def suppress(
@@ -865,6 +868,11 @@ class ComplianceLedger:
                        and tuple(json.loads(row["media_json"])) == message.media_urls for row in recent):
                     db.execute("ROLLBACK")
                     return InboundResult(action, True, self.is_suppressed(message.from_phone), message)
+            if message.message_id and db.execute(                       # v5.7: one Telnyx message = one inbound, whatever the event id
+                    "SELECT 1 FROM inbound WHERE provider=? AND message_id=? AND event_id<>?",
+                    (message.provider, message.message_id, message.event_id)).fetchone():
+                db.execute("ROLLBACK")
+                return InboundResult(action, True, self.is_suppressed(message.from_phone), message)
             cursor = db.execute(
                 """
                 INSERT OR IGNORE INTO inbound(
@@ -1259,7 +1267,7 @@ class ComplianceLedger:
                VALUES (?,?,?,?,'reserved',?,?)""",
             (key, phone, sender, digest, at, at),
         )
-        db.execute("INSERT INTO sms_history VALUES (?,?,?,?,?)", (key, phone, sender, body, at))
+        db.execute("INSERT INTO sms_history(id, phone, sender, body, at, direction) VALUES (?,?,?,?,?,'out')", (key, phone, sender, body, at))
 
     def mark_outbound(
         self,
@@ -1412,12 +1420,12 @@ class ComplianceLedger:
 
 def _reply_delay():
     try:
-        low = float(os.getenv("SMS_REPLY_DEBOUNCE_MIN_SEC", "35"))
-        high = float(os.getenv("SMS_REPLY_DEBOUNCE_MAX_SEC", "55"))
+        low = float(os.getenv("SMS_REPLY_DEBOUNCE_MIN_SEC", "90"))      # v5.7: a burst of texts gets one answer, 90 s after the last
+        high = float(os.getenv("SMS_REPLY_DEBOUNCE_MAX_SEC", "100"))
     except ValueError:
-        low, high = 35, 55
+        low, high = 90, 100
     if not (math.isfinite(low) and math.isfinite(high)):
-        low, high = 35, 55
+        low, high = 90, 100
     low = max(0, low)
     return random.uniform(low, max(low, high))
 

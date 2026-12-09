@@ -68,12 +68,35 @@ _PARTNER = re.compile(r"\b(?:connect|introduce|put you in touch|loop you in)\b[^
 _CALL_REQUEST = re.compile(r"\b(?:call me|give me a call|have (?:him|her|them|your partner) call|can you call|(?:plan|schedule|set up|hop on) a (?:quick )?(?:phone )?call|phone call)\b", re.I)
 
 
+ONE_VOICE = True                     # v5.7: never the same sentence twice to one number (tests before v5.7 pin it off)
+
+
+def _norm(text):
+    return " ".join(re.findall(r"[a-z0-9]+", str(text).casefold().replace("reply stop to opt out", "")))
+
+
+def _sentences(text):
+    return [s for s in re.split(r"(?<=[.!?])\s+", str(text).strip()) if s]
+
+
+def _sent_sentences(history):
+    return {n for row in history if row["direction"] == "out" for s in _sentences(row["body"]) if len((n := _norm(s)).split()) >= 3}
+
+
+def strip_repeats(body, history):
+    """v5.7: drop every sentence (3+ words) this number already got from us; what is left may go, or nothing."""
+    if not ONE_VOICE:
+        return body
+    sent = _sent_sentences(history)
+    return " ".join(s for s in _sentences(body) if _norm(s) not in sent or len(_norm(s).split()) < 3).strip()
+
+
 def _repeated(body, history):
-    def normalize(text):
-        return " ".join(re.findall(r"[a-z0-9]+", text.casefold().replace("reply stop to opt out", "")))
-    current = normalize(body)
+    current = _norm(body)
+    if ONE_VOICE and any(_norm(s) in _sent_sentences(history) for s in _sentences(body) if len(_norm(s).split()) >= 3):
+        return True
     return any(current == previous or SequenceMatcher(None, current, previous, autojunk=False).ratio() >= .83
-               for row in history if row["direction"] == "out" and (previous := normalize(row["body"])))
+               for row in history if row["direction"] == "out" and (previous := _norm(row["body"])))
 
 
 def send_seller_net_alert(deal_id):
@@ -122,8 +145,11 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False):
             return "binding action or private access code"
         if _repeated(body, history):
             return "repeats an earlier outbound"
-        if re.search(r"\blocal partners?\b|\bpartners? and title\b|verify (?:my |our )?partner'?s? licen[cs]e", body, re.I):
-            return "claims local partners or a partner license we can't verify"
+        if re.search(r"\blocal partners\b|\bpartners? and title\b|licen[cs]e status|verify (?:my |our |his |her |their )?(?:partner'?s? )?licen[cs]e|"
+                     r"\b(?:my|our) (?:partner|buyer) is (?:a )?licensed\b", body, re.I):
+            return "claims local partners or a license we can't verify"
+        if re.search(r"\b(?:my|our) local partner\b|\bmy buyer\b", body, re.I) and not walkthroughs.has_metro_buyer(deal):
+            return "claims a local partner or buyer with none on file for this metro"
         if buyer and NO_DEAL.search(body):
             return "tells a buyer we have no deal (v5.6: pitch the matches or save the buy box)"
         if not buyer and zero_reask.reask(body, [row["body"] for row in history if row["direction"] == "in"] + [inbound], facts):
@@ -158,7 +184,8 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False):
             return "claims an unverified action or license"
         return ""
 
-    fallback = [body for body in dict.fromkeys(reply.options) if not rejection(body, local=True)]
+    options = [strip_repeats(body, history) for body in reply.options]            # v5.7: no sentence twice to one number
+    fallback = [body for body in dict.fromkeys(o for o in options if o) if not rejection(body, local=True)]
     best = fallback[0] if fallback else None
     if not ac.api_key():
         return best
@@ -192,7 +219,9 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False):
         except (ac.ApiError, ValueError, OSError) as exc:
             LOGGER.warning("SMS Claude %s unavailable: %s", model, getattr(exc, "kind", type(exc).__name__))
             continue
-        body = result.text.strip()
+        body = strip_repeats(result.text.strip(), history)
+        if not body:
+            return best
         reason = rejection(body, local=body in fallback)
         if fixed and body not in fallback:
             reason = reason or "booking, consent or email receipt must match the recorded action"
@@ -438,7 +467,6 @@ def _seller(message, deal_id, history=()):
     if value in prior_counters and not (_OFFER_REQUEST.search(text) or _FIRM.search(text) or opening and not clause or deal.get("sms_walkthrough_confirmed")):
         walk_line = walkthroughs.walk_ask(deal, now) if no_walker else f"Could we walk it {when} to confirm the scope?"
         options = (f"{opening + ' ' if opening else ''}{walk_line}",
-
                    "I'm still interested as a cash backup if there's room on price. Would the seller keep the offer on file?")
         return Reply(options, deal_id, offer_email=offer_email, offer_price=value), facts
     if value and ready and not explicit_slot and not (_SHOWINGTIME.search(text) or _LICENSE.search(text) or _CALL_REQUEST.search(text)):
@@ -647,6 +675,8 @@ def _booking(gateway, message, reply):
             return
         key = key_for(message) + "-book-seller"
         body = f"Could my buying partner walk it {when:%A at %I:%M %p} local time?".replace(" at 0", " at ")
+        if transport.recent_outbound(gateway, anchor.from_phone, now):      # v5.7: one unprompted text per thread per 10 minutes
+            return
         # Save the expected acknowledgment before dispatch to handle a seller who replies immediately.
         with desk_state.edit(ledger.path(), {"deals": {}}) as doc:
             current = doc["deals"][reply.deal_id]
@@ -687,6 +717,18 @@ def _human_action(deal_id, key, kind, message, now):
         LOGGER.warning("Could not deliver %s alert for deal %s", kind, deal_id)
 
 
+def _echo(gateway, message):
+    gate = desk_state.read(gateway.config.state_dir / "telnyx_campaign.json", {})
+    ours = {ledger.digits(n) for n in transport.pool_numbers(gate)}
+    if ledger.digits(message.from_phone) in ours:
+        return True
+    said = _norm(message.text)
+    if len(said.split()) < 4:
+        return False
+    history = gateway.ledger.history(message.from_phone, message.to_phone, through=message.received_at)
+    return any(row["direction"] == "out" and _norm(row["body"]) == said for row in history)
+
+
 def handle(gateway, envelope):
     """One reply per signed event and a serialized deal decision per contact."""
     message = InboundMessage(
@@ -702,6 +744,8 @@ def handle(gateway, envelope):
     path = gateway.config.state_dir / ".sms-threads" / (hashlib.sha256(phone.encode()).hexdigest()[:24] + ".lock")
     with desk_state.lock(path):
         if gateway.ledger.is_suppressed(phone):
+            return
+        if _echo(gateway, message):                                # v5.7: never answer our own number or our own words bounced back
             return
         if ledger.binding_request(message.text):
             parties = [d for d in ledger.doc()["deals"].values() if phone == ledger.digits(d.get("agent_phone"))]

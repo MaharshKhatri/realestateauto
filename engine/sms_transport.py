@@ -590,6 +590,17 @@ def tick(now, *, limit=10):
     return _live_tick(now, SMSGateway(cfg, primary=gateway.primary), limit)
 
 
+PROACTIVE_GAP = timedelta(minutes=10)
+
+
+def recent_outbound(gateway, phone, now, gap=PROACTIVE_GAP):
+    """v5.7: did we text this number in the last `gap`? A text that is not the answer to a new inbound waits until it is False."""
+    since = (now - gap).astimezone(timezone.utc).isoformat()
+    with gateway.ledger._db() as con:
+        return bool(con.execute("SELECT 1 FROM sms_history WHERE phone=? AND at>=? AND COALESCE(direction,'out')='out' LIMIT 1",
+                                (phone, since)).fetchone())
+
+
 def send_reply(gateway, message, body, *, key, sleep=time.sleep):
     """Use the receiving pool number and the shared campaign rate, independently of program quotas."""
     state_dir = gateway.config.state_dir
