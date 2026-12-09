@@ -72,7 +72,7 @@ DAILY_CAP_USD = 5.50                                             # across every 
 SPRINT_CAP_USD = 92.00                                           # the whole sprint (of about $95.36 in expiring promotional credit)
 SMS_REPLY_GROUP = "disposition"
 SMS_REPLY_JOB = "sms_negotiator"
-SMS_REPLY_RESERVE_USD = .50
+SMS_REPLY_RESERVE_USD = 3.00                                     # v5.6 (was .50): held back for SMS replies, at most 15% of the day's paced cap
 GROUP_DAILY_CAPS = {"negotiator": 3.25, "brain": 2.25}           # soft split of the daily cap so neither can starve the other
 CREDITS_EXPIRE = datetime(2026, 12, 17, 18, 30, tzinfo=ET)       # the sprint's cutoff, 30 minutes before the promotional credit ends (7:00 PM ET)
 PURCHASED_CAP_USD = 8.82                                         # the purchased balance: touched only with AI_ALLOW_PURCHASED_BALANCE=1
