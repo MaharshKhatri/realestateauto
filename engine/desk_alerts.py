@@ -15,6 +15,7 @@ IMMEDIATE = {
     "SYSTEM_FAILURE": "SYSTEM-CRITICAL",
     "API_OR_AUTH_EXHAUSTED": "SYSTEM-CRITICAL",
     "SELLER-NET-CALL": "CALL-NOW",          # v5.6: the seller's net fits our ceiling: call with the exact offer script
+    "COMPETING-OFFER": "CALL-NOW",          # v5.6: another offer is on the table: call now, never e-mail alone
     "SHORT-SALE-CALL": "CALL-NOW",          # v5.6: a short sale: call for the lowest lender-approved number
 }
 ROUTINE = {"DEAL-REPLY", "PARTNER-REPLY", "CALL-NOW", "REVIEW", "TELNYX_10DLC_APPROVED",

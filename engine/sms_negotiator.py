@@ -317,7 +317,7 @@ def _seller(message, deal_id, history=()):
                 if facts.get("price_floor") and ledger.STAGES.index(deal["stage"]) < ledger.STAGES.index("FLOOR_CONFIRMED"):
                     deal["stage"] = "FLOOR_CONFIRMED"
                 deal["priority"] = 0
-        signals = deal_signals.observe(deal, text, now, event)                     # v5.6: short sale -> a call
+        signals = deal_signals.observe(deal, text, now, event)                     # v5.6: short sale / competing offer -> a call
         deal_signals.flag(deal, signals)
         net = seller_net.decide(deal, now) if learned.get("price_floor") else {"kind": ""}   # v5.6: their net -> call or one polite pass
         if net["kind"] == "call_now":
@@ -333,6 +333,8 @@ def _seller(message, deal_id, history=()):
                 deal["stage"] = "WALKTHROUGH_OPEN"
         if was_closed or deal.get("sms_suppressed_at"):
             return None, facts
+        if signals["competing"]:
+            return None, facts                                     # v5.6: never answered by text alone; the operator calls
         if net["kind"] == "polite_pass" and not deal.get("polite_pass_sent_at"):
             deal["polite_pass_sent_at"] = now.isoformat()
             return Reply((seller_net.POLITE_PASS,), deal_id), facts

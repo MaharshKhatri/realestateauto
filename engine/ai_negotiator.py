@@ -1681,6 +1681,15 @@ def handle(inb: an.Inbound, rec: dict[str, Any], verdict: an.Verdict, *, io: Any
         status = na.status_for(rec) if c.street else None
         if status and status.get("status") in ("sold", "dead"):
             return "ai_stopped"
+        if deal_signals.is_competing(core):                   # v5.6: a competing offer is a call; never answered by e-mail alone
+            to_approval(inb, verdict, rec, io=io, now=now, why="competing offer: call the agent now", st=st)
+            key_deal = deal_ledger.identifier(c.street, c.state) if c.street else ""
+            if key_deal in deal_ledger.doc()["deals"]:
+                from engine import desk_state
+                with desk_state.edit(deal_ledger.path(), {"deals": {}}) as doc:
+                    deal_signals.flag(doc["deals"][key_deal], deal_signals.observe(doc["deals"][key_deal], core, now, inb.message_id))
+                deal_signals.send_pending(key_deal)
+            return "ai_queued"
         if not live:
             if key in (st.get("ai_human_only") or {}):
                 to_approval(inb, verdict, rec, io=io, now=now, why="manual takeover", st=st)
