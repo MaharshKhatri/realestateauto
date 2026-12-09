@@ -25,7 +25,9 @@ def direct_b2b():
 
 
 def append_opt_out():
-    return os.getenv("SMS_APPEND_OPT_OUT", "1").strip().lower() not in ("0", "false", "no", "off")
+    """v5.9: never (no carrier STOP-notice line on any outbound text); tests may flip sms_gateway.APPEND_OPT_OUT to exercise old fixtures."""
+    from engine import sms_gateway
+    return bool(sms_gateway.APPEND_OPT_OUT)
 
 SCHEMA = """CREATE TABLE IF NOT EXISTS phone_entities(phone TEXT,deal TEXT,role TEXT,contact TEXT,
 PRIMARY KEY(phone,deal,role));

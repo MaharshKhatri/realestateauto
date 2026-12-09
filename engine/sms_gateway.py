@@ -52,6 +52,14 @@ LOGGER = logging.getLogger(__name__)
 TELNYX_MESSAGES_URL = "https://api.telnyx.com/v2/messages"
 TWILIO_MESSAGES_URL = "https://api.twilio.com/2010-04-01/Accounts/{account_sid}/Messages.json"
 OPT_OUT_TEXT = "Reply STOP to opt out."
+APPEND_OPT_OUT = False                 # v5.9: off for good (the operator's call, 2026-12-09); SMS_APPEND_OPT_OUT in .env no longer turns it on
+_STOP_LINE = re.compile(r"[ \t]*\b(?:Reply|Text) STOP\b[^.\n]*\.?", re.I)
+
+
+def strip_opt_out(body):
+    """Any carrier STOP-notice sentence out of an outbound text (one written or queued before v5.9)."""
+    cleaned = _STOP_LINE.sub("", str(body or ""))
+    return re.sub(r"[ \t]{2,}", " ", cleaned).strip() or str(body or "")
 STOP_WORDS = frozenset({"STOP", "STOPALL", "UNSUBSCRIBE", "CANCEL", "END", "QUIT", "REVOKE"})
 START_WORDS = frozenset({"START", "UNSTOP"})
 HELP_WORDS = frozenset({"HELP", "INFO"})
@@ -1534,11 +1542,12 @@ class SMSGateway:
             self.ledger.queue_outbox(outbox_id=key, contact=contact, from_number=sender, body=body,
                                      send_after=now + timedelta(minutes=10), now=now, last_error="10DLC campaign pending")
             return SendResult(status="queued", idempotency_key=key, send_after=now + timedelta(minutes=10), detail="10DLC campaign pending")
-        # The opt-out notice goes on the first program-initiated text to a number only (the registered 10DLC campaign requires it
-        # there); never in a conversation, never twice. STOP / UNSUBSCRIBE / CANCEL / QUIT is honored on every message either way.
+        # v5.9 (operator 2026-12-09): no carrier STOP-notice line on any outbound text, the first one included; a body queued before
+        # the change loses it here. Inbound STOP / UNSUBSCRIBE / CANCEL / QUIT / "don't text me" is still honored silently.
+        body = strip_opt_out(body)
         if (
             reply_to is None
-            and os.getenv("SMS_APPEND_OPT_OUT", "1").strip().lower() not in ("0", "false", "no", "off")
+            and APPEND_OPT_OUT
             and OPT_OUT_TEXT not in body
             and self.ledger.needs_opt_out_notice(contact.phone, now=now, idempotency_key=key)
         ):

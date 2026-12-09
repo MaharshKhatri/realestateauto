@@ -590,7 +590,8 @@ def test_handoff_claim_prevents_duplicate_negotiator_execution(tmp_path):
     )
 
 
-def test_the_opt_out_notice_goes_on_the_first_program_text_only(tmp_path):
+def test_no_text_carries_the_opt_out_notice_not_even_the_first(tmp_path):
+    """v5.9 (operator 2026-12-09): no carrier STOP notice on any outbound text; an old queued body loses it at send time."""
     provider = FakeProvider()
     gateway = SMSGateway(config_for(tmp_path), primary=provider, clock=lambda: NOW)
     gateway.ledger.upsert_contact(permitted_contact(), now=NOW)
@@ -600,6 +601,7 @@ def test_the_opt_out_notice_goes_on_the_first_program_text_only(tmp_path):
         idempotency_key="opt-out-append",
         now=NOW,
     )
-    assert provider.calls[0]["body"].endswith("Reply STOP to opt out.")
-    gateway.send_sms(contact=permitted_contact(), body="Following up on the inspection terms.", idempotency_key="second-text", now=NOW)
+    assert provider.calls[0]["body"] == "The inspection terms are attached in the thread."
+    gateway.send_sms(contact=permitted_contact(), body="Following up on the inspection terms. Reply STOP to opt out.",
+                     idempotency_key="second-text", now=NOW)
     assert provider.calls[1]["body"] == "Following up on the inspection terms."

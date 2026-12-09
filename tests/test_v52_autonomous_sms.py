@@ -160,7 +160,7 @@ def test_followup_48_to_72_hours_one_bump_and_no_reply(live, monkeypatch):
     live.gateway.ledger.upsert_contact(SMSContact(SELLER, "America/New_York", True, "documented-verbal"))
     source.refill_sms_pool(NOW, listings=[row])
     assert transport._live_tick(NOW, live.gateway, 25)["sent"] == 1
-    assert live.sent[0]["text"].endswith(OPT_OUT_TEXT)
+    assert OPT_OUT_TEXT not in live.sent[0]["text"]                     # v5.9: no STOP notice on any text
     assert sms_copy.gsm_length(live.sent[0]["text"]) < 155
     live.now[0] += timedelta(hours=47)
     assert transport._live_tick(live.now[0], live.gateway, 25)["followups"] == 0

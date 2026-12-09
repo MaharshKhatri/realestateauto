@@ -197,7 +197,7 @@ def test_sms_status_counts_documented_non_web_permission_and_active_policy(live,
     before = sms_transport.status(NOW)
     assert before["eligible"] == before["pending"] == 1
     assert sms_transport._live_tick(NOW, live.gateway, 25)["sent"] == 1
-    assert live.sent[-1]["text"].count(OPT_OUT_TEXT) == 1
+    assert live.sent[-1]["text"].count(OPT_OUT_TEXT) == 0               # v5.9: no STOP notice on any text
     assert sms_transport.status(NOW)["desk_sms_accepted"] == 1
     assert live.inbound("STOP")["action"] == "stop"
     assert live.gateway.ledger.is_suppressed(SELLER) and len(live.sent) == 1
