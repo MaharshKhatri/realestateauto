@@ -44,9 +44,17 @@ CREATE TABLE IF NOT EXISTS desk_sms_receipt (
 CREATE INDEX IF NOT EXISTS desk_sms_phone ON desk_sms(phone, at);
 CREATE INDEX IF NOT EXISTS desk_sms_provider ON desk_sms(provider_id);
 CREATE INDEX IF NOT EXISTS desk_sms_day ON desk_sms(day, from_number, at);
-CREATE INDEX IF NOT EXISTS desk_sms_number ON desk_sms(from_number, at);"""
+CREATE INDEX IF NOT EXISTS desk_sms_number ON desk_sms(from_number, at);
+CREATE TABLE IF NOT EXISTS desk_sms_spam (from_number TEXT, at REAL, codes TEXT);"""
 LANDLINE = {"10002", "21614", "30006", "40001", "40013", "40021", "40302", "40305"}
 CARRIER_REJECT = {"40002", "40300", "40008", "40012", "40003"}   # spam / policy: the ONLY codes that are carrier-brake strikes
+# v6.1 item 3: landline, invalid or unreachable numbers go on the dead-number list (the Telnyx stop list) and are never retried;
+# spam-filter rejections rotate the copy and slow the sending number. Telnyx 40012 invalid destination, 40008 undeliverable,
+# 40300 blocked by the recipient's STOP; Twilio-style 21211 invalid "to", 30003 unreachable handset, 30005 unknown handset.
+DEAD_NUMBER = LANDLINE | {"40012", "40008", "40300", "21211", "30003", "30005"}
+SPAM_FILTER = {"40002", "40003", "30007"}
+SPAM_SLOW = timedelta(minutes=60)          # a number with a spam rejection sends at half pace for this long
+STRIKE_ALERT_AT = 2                        # v6.1 item 3: [SMS-STRIKES] at the second carrier strike of the day
 BRAKE_WINDOW = 25                                                  # strikes are counted over a number's latest 25 attempts
 LOGGER = logging.getLogger(__name__)
 COLD_START = 8 * 60 + 30
@@ -144,8 +152,8 @@ def delivery(event, gateway):
         phone = deal_ledger.digits(dest.get("phone_number"))
         if not phone or not provider_id:
             continue
-        if codes & LANDLINE:
-            gateway.ledger.suppress(phone, reason="carrier: invalid or landline", source="telnyx")
+        if codes & DEAD_NUMBER:
+            gateway.ledger.suppress(phone, reason="carrier: dead number (" + ",".join(sorted(codes & DEAD_NUMBER)) + ")", source="telnyx")
         status = dest.get("status") or "unknown"
         errors = ",".join(sorted(codes))
         with db(gateway.config.state_dir) as con:
@@ -157,8 +165,13 @@ def delivery(event, gateway):
             if codes - {"", "None"}:                    # v5.6: every rejection's Telnyx code is logged, strike or not
                 LOGGER.warning("Telnyx rejection from %s to ...%s: codes %s (%s)", sender, phone[-4:], errors,
                                "carrier-brake strike" if codes & CARRIER_REJECT else "not a strike")
+            if sender and codes & SPAM_FILTER:
+                con.execute("INSERT INTO desk_sms_spam VALUES (?,?,?)", (deal_ledger.digits(sender) or sender,
+                                                                      gateway.clock().timestamp(), errors))
             throttled = bool(sender and codes & CARRIER_REJECT
                              and carrier_brake(con, sender, gateway.clock())["throttled"])
+        if codes & CARRIER_REJECT:
+            strike_alert(gateway.clock(), state_dir=gateway.config.state_dir)
         if throttled:
             desk_alerts.emit("SYSTEM-CRITICAL", f"Telnyx carrier brake {sender}",
                              "Three or more carrier rejections in the latest 25 attempts. The sending number is throttled.")
@@ -340,6 +353,12 @@ def reserve_number(gate, key, phone, text, now, *, lane="cold", parent=None, sen
         last = con.execute("SELECT at,parts FROM desk_sms ORDER BY at DESC LIMIT 1").fetchone()
         if last and last["at"] + last["parts"] / mps + spacing > stamp:
             return None
+        slowed = {n for n in numbers if spam_strikes(con, n, now)}           # v6.1 item 3: half pace after a spam-filter rejection
+        if slowed and lane != "reply":
+            mine = {n: con.execute("SELECT MAX(at) FROM desk_sms WHERE from_number=?", (n,)).fetchone()[0] for n in slowed}
+            numbers = [n for n in numbers if n not in slowed or not mine[n] or mine[n] + 2 * 2 / mps <= stamp]
+            if not numbers:
+                return None
         usage = {r["from_number"]: r["n"] for r in con.execute(
             "SELECT from_number,SUM(parts) n FROM desk_sms WHERE day=? GROUP BY from_number", (day,))}
         if lane != "reply":
@@ -361,10 +380,52 @@ def reserve_number(gate, key, phone, text, now, *, lane="cold", parent=None, sen
         return sender
 
 
+def spam_strikes(con, sender, now, window=SPAM_SLOW):
+    return con.execute("SELECT COUNT(*) FROM desk_sms_spam WHERE from_number=? AND at>?",
+                       (deal_ledger.digits(sender) or sender, now.timestamp() - window.total_seconds())).fetchone()[0]
+
+
+def copy_variant(now, *, state_dir=None):
+    """v6.1 item 3: the copy rotation offset: every spam-filter rejection in the last 24 hours moves every text to the next wording."""
+    try:
+        with db(state_dir) as con:
+            return int(con.execute("SELECT COUNT(*) FROM desk_sms_spam WHERE at>?", (now.timestamp() - 86400,)).fetchone()[0])
+    except Exception:                                                # noqa: BLE001
+        return 0
+
+
+def failure_codes(now, *, state_dir=None, hours=24):
+    """{code: count} of every Telnyx error code on our texts in the last `hours` (digest), plus the day's carrier strikes."""
+    out: dict[str, int] = {}
+    with db(state_dir) as con:
+        for row in con.execute("SELECT COALESCE(a.errors,'') e FROM desk_sms d LEFT JOIN desk_sms_attempt a USING(id) WHERE d.at>=?",
+                               (now.timestamp() - hours * 3600,)):
+            for code in filter(None, row["e"].split(",")):
+                out[code] = out.get(code, 0) + 1
+    return out
+
+
+def strike_alert(now, *, state_dir=None):
+    """One [SMS-STRIKES] a day once 2+ carrier strikes landed today (codes only, never a recipient number)."""
+    codes = failure_codes(now, state_dir=state_dir, hours=max(1, now.astimezone(ET).hour + 1))
+    strikes = sum(n for c, n in codes.items() if c in CARRIER_REJECT)
+    if strikes < STRIKE_ALERT_AT:
+        return False
+    day = now.astimezone(ET).date().isoformat()
+    body = (f"{strikes} carrier strikes on texts today (codes: " + ", ".join(f"{c} x{n}" for c, n in sorted(codes.items())) +
+            ").\n\nDead numbers (landline / invalid / unreachable) are on the stop list and never retried; spam-filter rejections rotate "
+            "the copy and slow that sending number for an hour. Three strikes in a number's latest 25 attempts throttle it.\n"
+            "Detail: python scripts/national_autopilot.py --sms-brake-report")
+    try:
+        return bool(desk_alerts.emit("SMS-STRIKES", f"{strikes} carrier strikes {day}", body))
+    except Exception:                                                # noqa: BLE001
+        return False
+
+
 def complete(gateway, key, phone, result=None, error=None, *, success_time=None):
     codes = {str(code) for code in getattr(error, "codes", ())}
-    if codes & LANDLINE:
-        gateway.ledger.suppress(phone, reason="carrier: invalid or landline", source="telnyx")
+    if codes & DEAD_NUMBER:
+        gateway.ledger.suppress(phone, reason="carrier: dead number (" + ",".join(sorted(codes & DEAD_NUMBER)) + ")", source="telnyx")
     transient = (isinstance(error, ProviderError) and error.accepted is False and not codes
                  and error.status_code in (503, None))
     status = (result.status if result else "unknown" if getattr(error, "accepted", False) is None
@@ -381,6 +442,12 @@ def complete(gateway, key, phone, result=None, error=None, *, success_time=None)
             con.execute("UPDATE desk_sms SET at=MAX(at,?) WHERE id=?", (success_time.timestamp(), key))
         if errors:
             con.execute("UPDATE desk_sms_attempt SET errors=? WHERE id=?", (errors, key))
+        if codes & SPAM_FILTER:
+            sender = (con.execute("SELECT from_number FROM desk_sms WHERE id=?", (key,)).fetchone() or [None])[0]
+            if sender:
+                con.execute("INSERT INTO desk_sms_spam VALUES (?,?,?)", (sender, (success_time or gateway.clock()).timestamp(), errors))
+    if codes & CARRIER_REJECT:
+        strike_alert(success_time or gateway.clock(), state_dir=gateway.config.state_dir)
     return status
 
 
@@ -404,6 +471,19 @@ def usage(now, *, state_dir=None):
             "LEFT JOIN desk_sms_attempt a USING(id) WHERE d.day=? GROUP BY lane", (day,))}
 
 
+def _hungry_metros(now):
+    try:
+        from engine import buyer_targets
+        return {m["metro"].lower() for m in buyer_targets.under_target(now)}
+    except Exception:                                                # noqa: BLE001
+        return set()
+
+
+def _in_metros(row, metros):
+    text = f"{row.get('market') or ''} {row.get('city') or ''}".lower()
+    return any(m and m in text for m in metros)
+
+
 def _program_rows(now, gateway, *, intent_only=False):
     book = gateway.ledger
     contacts = book.program_contacts()
@@ -421,9 +501,12 @@ def _program_rows(now, gateway, *, intent_only=False):
             "SELECT from_phone,MAX(received_at) at FROM inbound WHERE received_at>=? GROUP BY from_phone",
             ((now - timedelta(hours=72)).astimezone(timezone.utc).isoformat(),))}
     queue = sourcing.sms_queue_rows(pending_only=False)
-    queue = sorted((r for r in queue if r.get("pool")), key=lambda r: (
+    hungry = _hungry_metros(now)
+    queue = sorted((r for r in queue if r.get("pool")), key=lambda r: (    # v6.0 item 2 / v6.1 item 2: buyers first
+        r.get("kind") not in ("buyer", "partner"), not _in_metros(r, hungry),
         not r.get("sms_only"), not bool(sms_copy.listing_hooks(r)), r.get("added") or "",
     ))
+    variant = copy_variant(now, state_dir=gateway.config.state_dir)
     fresh, bumps, hand = [], [], []
     for row in queue:
         phone = row["phone"]
@@ -445,7 +528,7 @@ def _program_rows(now, gateway, *, intent_only=False):
         key = row_id(row)
         if not row.get("status") and key not in attempted:
             limit = 154 - (1 + len(OPT_OUT_TEXT) if (append_opt_out() and book.needs_opt_out_notice(phone, now=now, idempotency_key=key)) else 0)
-            body = sms_copy.compose(row, limit=limit)
+            body = sms_copy.compose({**row, "copy_variant": variant} if variant else row, limit=limit)
             if body:
                 fresh.append((row, key, body, str(zone), None))
         elif key in prior and key not in bumped:
@@ -498,6 +581,33 @@ def send_program_text(gateway, phone, body, key, now, zone, *, kind="buyer"):
     except SMSError as exc:
         complete(gateway, key, phone, error=exc, success_time=gateway.clock())
         return "rejected", number
+    complete(gateway, key, phone, result, success_time=gateway.clock())
+    return result.status, number
+
+
+def send_operator_text(gateway, phone, body, key, now, zone):
+    """v6.0 item 15: one operator correction (scripts/sms_send.py) through the program's own gates: consent (a recorded opt-in or
+    SMS_DIRECT_B2B), the stop list, the campaign number reservation (brand cap, 0.25/s throttle, carrier brake), quiet hours and the
+    duplicate guard. Unlike a program text it may go inside the 48-hour cooldown (it answers a live thread). -> (status, from_number)."""
+    if sourcing.sms_toll_free(phone) or gateway.ledger.is_suppressed(phone):
+        return "suppressed", ""
+    contact = gateway.ledger.get_contact(phone)
+    if not contact or not contact.sms_permitted or not contact.consent_source:
+        if not direct_b2b():
+            return "no_consent", ""
+        contact = SMSContact(phone=phone, timezone=str(zone), sms_permitted=True, consent_source="b2b_operator", business_line=True)
+    if gateway.ledger.outbound_status(key):                          # the same text to the same number already went
+        return "duplicate", ""
+    gate = desk_state.read(Path(gateway.config.state_dir) / "telnyx_campaign.json", {})
+    number = reserve_number(gate, key, phone, body, now, lane="cold", state_dir=gateway.config.state_dir)
+    if not number:
+        return "deferred", ""
+    try:
+        result = gateway.send_sms(contact=contact, body=body, from_number=number, idempotency_key=key, now=now,
+                                  timezone_name=str(zone), queue_if_unavailable=False, program=True)
+    except SMSError as exc:
+        complete(gateway, key, phone, error=exc, success_time=gateway.clock())
+        return "rejected:" + (",".join(sorted(str(c) for c in getattr(exc, "codes", ()))) or type(exc).__name__), number
     complete(gateway, key, phone, result, success_time=gateway.clock())
     return result.status, number
 
@@ -588,13 +698,21 @@ def _live_tick(now, gateway, limit, *, sleep=time.sleep, rng=None):
     batch = fresh[:attempts - planned_bumps] + bumps[:planned_bumps]
     if len(batch) < attempts:
         batch += bumps[planned_bumps:min(bump_slots, planned_bumps + attempts - len(batch))]
+    previous_parts = 1
     for index, item in enumerate(batch):
         if index:
-            sleep(1 / mps + rng.uniform(.85, 1.3))
+            # v6.1 item 2 (Dec 9: 60-97 texts a day against a 1,000 brand cap): the wait follows the previous text's segments, so a
+            # 2-segment text no longer makes the next reservation "deferred" and end the whole batch at one or two texts a tick.
+            sleep(previous_parts / mps + rng.uniform(.85, 1.3))
         current = gateway.clock()
         if not 0 <= cold_minute(current) < COLD_END - COLD_START:
             break
         status = _dispatch_program(gateway, gate, item, current, rng)
+        if status == "deferred":                                    # the shared throttle (a reply took the slot): wait once, try again
+            sleep(2 / mps + rng.uniform(.85, 1.3))
+            current = gateway.clock()
+            status = _dispatch_program(gateway, gate, item, current, rng)
+        previous_parts = max(1, sms_copy.segments(item[2]) or 1)
         if status == "sent":
             counts["followups" if item[-1] else "sent"] += 1
         if status == "deferred":

@@ -162,7 +162,7 @@ def test_only_true_filter_rejections_strike_sender(live):
         phone = f"+1313555020{n}"
         sms_transport.complete(live.gateway, f"attempt-{n}", phone,
                                error=ProviderError("telnyx", "rejected", codes=(code,), accepted=False))
-        assert live.gateway.ledger.is_suppressed(phone) == (n < 5)
+        assert live.gateway.ledger.is_suppressed(phone) == (n < 5 or code == "40300")   # v6.1: 40300 = the recipient's STOP: dead
         with sms_transport.db(live.path) as con:
             brake = sms_transport.carrier_brake(con, A, NOW)
             assert brake["strikes"] == max(0, n - 4)

@@ -123,7 +123,7 @@ def compose(row, *, bump=False, limit=154):
                           f"Hi {name}, Maharsh here about {target}, {market}. {q}",
                           f"{name}, question on {target} in {market}. {q} - Maharsh"))
     seed = str(row.get("phone") or row.get("phone10") or "") + "|" + target
-    rotation = int.from_bytes(hashlib.sha256(seed.encode()).digest()[:4], "big") % len(forms)
+    rotation = (int.from_bytes(hashlib.sha256(seed.encode()).digest()[:4], "big") + int(row.get("copy_variant") or 0)) % len(forms)
     for body in forms[rotation:] + forms[:rotation]:
         length = gsm_length(body)
         if length is not None and length <= limit and not BOILERPLATE.search(body) and not outreach_policy.copy_error(body):

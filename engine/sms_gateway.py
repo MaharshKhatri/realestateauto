@@ -1545,6 +1545,8 @@ class SMSGateway:
         # v5.9 (operator 2026-12-09): no carrier STOP-notice line on any outbound text, the first one included; a body queued before
         # the change loses it here. Inbound STOP / UNSUBSCRIBE / CANCEL / QUIT / "don't text me" is still honored silently.
         body = strip_opt_out(body)
+        from engine.human_copy import sanitize_greeting           # v6.0 item 11: never "Hi <<<,"
+        body = sanitize_greeting(body)
         if (
             reply_to is None
             and APPEND_OPT_OUT
@@ -2012,7 +2014,7 @@ def create_app(
                 await asyncio.sleep(max(1, interval - (asyncio.get_running_loop().time() - start)))
 
         async def cold():
-            await asyncio.to_thread(sms_transport._live_tick, gateway.clock(), gateway, 25)
+            await asyncio.to_thread(sms_transport._live_tick, gateway.clock(), gateway, 12)
 
         async def retry():
             await gateway.retry_pending_handoffs(handoff, limit=12)
@@ -2032,7 +2034,7 @@ def create_app(
         tasks = []
         if run_workers and sms_transport.mode() == "a2p_live":
             tasks = [asyncio.create_task(repeat(work, seconds))
-                     for work, seconds in ((cold, 180), (retry, 20), (refill, 600), (walkthroughs, 300))]
+                     for work, seconds in ((cold, 60), (retry, 20), (refill, 600), (walkthroughs, 300))]   # v6.1: cold every minute
         try:
             yield
         finally:
