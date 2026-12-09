@@ -1,8 +1,10 @@
 """Manual and Telnyx transports share identities, explicit consent, opt-outs and reservations."""
 from __future__ import annotations
 
+import collections
 import hashlib
 import json
+import logging
 import os
 import random
 import time
@@ -42,7 +44,9 @@ CREATE INDEX IF NOT EXISTS desk_sms_provider ON desk_sms(provider_id);
 CREATE INDEX IF NOT EXISTS desk_sms_day ON desk_sms(day, from_number, at);
 CREATE INDEX IF NOT EXISTS desk_sms_number ON desk_sms(from_number, at);"""
 LANDLINE = {"10002", "21614", "30006", "40001", "40013", "40021", "40302", "40305"}
-CARRIER_REJECT = {"40002", "40300", "40008", "40012", "40003"}
+CARRIER_REJECT = {"40002", "40300", "40008", "40012", "40003"}   # spam / policy: the ONLY codes that are carrier-brake strikes
+BRAKE_WINDOW = 25                                                  # strikes are counted over a number's latest 25 attempts
+LOGGER = logging.getLogger(__name__)
 COLD_START = 8 * 60 + 30
 COLD_END = 20 * 60 + 30
 FOLLOWUP_DAILY_CAP = 150
@@ -148,6 +152,9 @@ def delivery(event, gateway):
             con.execute("UPDATE desk_sms_attempt SET errors=? WHERE id IN "
                         "(SELECT id FROM desk_sms WHERE provider_id=? AND phone=?)", (errors, provider_id, phone))
             sender = (payload.get("from") or {}).get("phone_number")
+            if codes - {"", "None"}:                    # v5.6: every rejection's Telnyx code is logged, strike or not
+                LOGGER.warning("Telnyx rejection from %s to ...%s: codes %s (%s)", sender, phone[-4:], errors,
+                               "carrier-brake strike" if codes & CARRIER_REJECT else "not a strike")
             throttled = bool(sender and codes & CARRIER_REJECT
                              and carrier_brake(con, sender, gateway.clock())["throttled"])
         if throttled:
@@ -263,14 +270,41 @@ def pool_numbers(gate):
 
 
 def carrier_brake(con, sender, now):
+    """Throttle a sending number after 3+ spam / policy rejections (CARRIER_REJECT only) in its latest 25 attempts. Landline,
+    invalid-number and other delivery codes are logged and reported, never strikes."""
     recent = con.execute(
         "SELECT d.at, COALESCE(a.errors,'') AS errors FROM desk_sms d "
-        "LEFT JOIN desk_sms_attempt a USING(id) WHERE d.from_number=? ORDER BY d.at DESC LIMIT 25",
-        (sender,),
+        "LEFT JOIN desk_sms_attempt a USING(id) WHERE d.from_number=? ORDER BY d.at DESC LIMIT ?",
+        (sender, BRAKE_WINDOW),
     ).fetchall()
     strikes = sum(bool(CARRIER_REJECT.intersection(row["errors"].split(","))) for row in recent)
-    active = len(recent) == 25 and strikes > 2 and recent[0]["at"] > now.timestamp() - 1800
+    active = len(recent) == BRAKE_WINDOW and strikes > 2 and recent[0]["at"] > now.timestamp() - 1800
     return {"attempts": len(recent), "strikes": strikes, "throttled": active}
+
+
+def brake_report(now, *, state_dir=None, hours=24):
+    """Per sending number: the brake window (latest 25 attempts) with its strikes and every rejection code in it, plus every code
+    seen in the last `hours`. Codes only (no recipient numbers): what tripped the brake and what did not count."""
+    out = {}
+    with db(state_dir) as con:
+        senders = [r[0] for r in con.execute("SELECT DISTINCT from_number FROM desk_sms WHERE from_number IS NOT NULL AND at>=?",
+                                              (now.timestamp() - hours * 3600,))]
+        for sender in senders:
+            window = con.execute(
+                "SELECT COALESCE(a.errors,'') AS errors FROM desk_sms d LEFT JOIN desk_sms_attempt a USING(id) "
+                "WHERE d.from_number=? ORDER BY d.at DESC LIMIT ?", (sender, BRAKE_WINDOW)).fetchall()
+            day = con.execute(
+                "SELECT COALESCE(a.errors,'') AS errors FROM desk_sms d LEFT JOIN desk_sms_attempt a USING(id) "
+                "WHERE d.from_number=? AND d.at>=?", (sender, now.timestamp() - hours * 3600)).fetchall()
+            in_window = collections.Counter(c for r in window for c in r["errors"].split(",") if c)
+            in_day = collections.Counter(c for r in day for c in r["errors"].split(",") if c)
+            brake = carrier_brake(con, sender, now)
+            out[sender] = {
+                **brake, "window_codes": dict(in_window), "strike_codes": {c: n for c, n in in_window.items() if c in CARRIER_REJECT},
+                "not_strikes": {c: n for c, n in in_window.items() if c not in CARRIER_REJECT},
+                "sent_last_hours": len(day), "codes_last_hours": dict(in_day),
+            }
+    return out
 
 
 def reserve_number(gate, key, phone, text, now, *, lane="cold", parent=None, sender=None,

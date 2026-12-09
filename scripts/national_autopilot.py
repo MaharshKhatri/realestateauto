@@ -5524,6 +5524,24 @@ def tick_priority_desk(now, st):
     return result
 
 
+def cmd_sms_brake_report(args: argparse.Namespace, now: datetime | None = None) -> int:
+    """v5.6: what the SMS carrier brake counted. Only spam / policy codes (40002 40300 40008 40012 40003) are strikes; 3+ strikes in a
+    number's latest 25 attempts throttle it. Prints codes and counts only (no recipient numbers)."""
+    from engine import sms_transport
+    report = sms_transport.brake_report(now or now_et())
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0
+    if not report:
+        print("no SMS sent in the last 24 hours")
+        return 0
+    for sender, r in sorted(report.items()):
+        print(f"...{str(sender)[-4:]}: {'THROTTLED' if r['throttled'] else 'ok'} | strikes {r['strikes']}/{r['attempts']} in the latest "
+              f"{sms_transport.BRAKE_WINDOW} | strike codes {r['strike_codes'] or '-'} | not strikes {r['not_strikes'] or '-'} | "
+              f"24 h: {r['sent_last_hours']} sent, codes {r['codes_last_hours'] or '-'}")
+    return 0
+
+
 def reply_pass_busy():
     if not AUTO_NEG_ENABLED:
         return False
@@ -5774,6 +5792,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--run-hook", choices=tuple(HOOKS), help="run the registered hooks of one kind (the daemon starts this as its own process)")
     ap.add_argument("--telemetry-report", action="store_true", help="print the event ledger report (reply / bounce / opt-out rates by state, script, segment, mailbox); read-only")
     ap.add_argument("--telemetry-days", type=int, default=30, help="window for --telemetry-report")
+    ap.add_argument("--sms-brake-report", action="store_true",
+                    help="v5.6: the SMS carrier brake per sending number: latest-25 window, strikes (spam / policy codes 40002 40300 "
+                         "40008 40012 40003 only) and every other Telnyx code seen (--json for machine output)")
     ap.add_argument("--resume", nargs="?", const="all", metavar="MAILBOX",
                     help="clear a bounce-brake pause (after you looked at why): every braked mailbox, or just the one named; never an operator hold")
     ap.add_argument("--hold", nargs="+", action="extend", metavar="ID", help="keep queued items out of sends (id / street / address text): `--hold A B` or `--hold A --hold B`")
@@ -5843,6 +5864,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.telemetry_report:
         print(tm.render_report(tm.report(args.telemetry_days)))
         return 0
+    if args.sms_brake_report:
+        return cmd_sms_brake_report(args)
     if args.status:
         return cmd_status(args)
     if args.resume:
