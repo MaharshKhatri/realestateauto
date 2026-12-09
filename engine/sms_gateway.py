@@ -897,6 +897,9 @@ class ComplianceLedger:
             if duplicate:
                 db.execute("COMMIT")
                 return InboundResult(action, True, self.is_suppressed(message.from_phone), message)
+            db.execute("INSERT OR IGNORE INTO sms_history(id, phone, sender, body, at, direction) VALUES (?,?,?,?,?,'in')",
+                       ("in-" + message.event_id, message.from_phone, message.to_phone, message.text,
+                        message.received_at.astimezone(UTC).isoformat()))      # v5.7: every inbound body, beside our replies
 
             if action == "stop":
                 db.execute(

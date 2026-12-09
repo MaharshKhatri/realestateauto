@@ -732,7 +732,31 @@ def _echo(gateway, message):
 
 
 def handle(gateway, envelope):
-    """One reply per signed event and a serialized deal decision per contact."""
+    """One reply per signed event and a serialized deal decision per contact; then the operator gets the text and our answer (v5.7)."""
+    trace: dict = {}
+    try:
+        return _handle(gateway, envelope, trace)
+    finally:
+        if trace.get("mail"):
+            mail_inbound(envelope, trace)
+
+
+def mail_inbound(envelope, trace):
+    """v5.7: "[SMS-REPLY] <street>: <name>" to the operator with their words and our reply underneath (or why nothing went)."""
+    deal = ledger.doc()["deals"].get(trace.get("deal") or "", {}) if trace.get("deal") else {}
+    who = deal.get("agent_name") if trace.get("role") != "buyer" else (deal.get("buyers", {}).get(envelope["from_phone"], {}).get("name"))
+    subject = f"{deal.get('street') or 'no deal matched'}: {who or envelope['from_phone']}"
+    ours = trace.get("body")
+    body = (f"From {envelope['from_phone']} ({trace.get('role') or 'unknown'}) at {envelope.get('received_at', '')[:16]} UTC:\n"
+            f"{envelope.get('text', '')[:1500]}\n\n"
+            + (f"We answered:\n{ours}\n" if ours else f"Nothing was sent back ({trace.get('why') or 'no reply needed'}).\n"))
+    try:
+        desk_alerts.emit("SMS-REPLY", subject, body)
+    except Exception:                                            # noqa: BLE001 - a mail failure never breaks the SMS desk
+        LOGGER.warning("SMS-REPLY mail failed for %s", envelope.get("event_id"))
+
+
+def _handle(gateway, envelope, trace):
     message = InboundMessage(
         envelope["provider"], envelope["event_id"], envelope["message_id"], envelope["from_phone"],
         envelope["to_phone"], envelope["text"], datetime.fromisoformat(envelope["received_at"]),
@@ -755,6 +779,7 @@ def handle(gateway, envelope):
                 ledger.record_human_action(parties[0]["id"], key_for(message), "APPROVE-CONTRACT", phone, gateway.clock())
             _contract_alert(message)
             return
+        trace["mail"] = True                                       # v5.7: anything else reaches the operator as [SMS-REPLY]
         history = gateway.ledger.history(phone, message.to_phone, through=message.received_at,
                                          outbound_through=gateway.clock())
         deals = ledger.doc()["deals"]
@@ -776,10 +801,11 @@ def handle(gateway, envelope):
                 if selected := by_key.get(row["id"].removesuffix("-bump")):
                     by_property = [selected]
                     break
+        chosen = None
         buyer = next((row for row in brain.registry() if ledger.digits(row.get("phone")) == phone), None)
         is_buyer = buyer is not None or any(x["role"] == "buyer" for x in links)
         if len(by_property) == 1 or len(sellers) == 1 and not is_buyer:
-            selected = (by_property or sellers)[0]
+            selected = chosen = (by_property or sellers)[0]
             if selected.get("state") in transport.sourcing.SMS_BARRED_STATES:
                 return
             reply, facts = _seller(message, selected["id"], history)
@@ -795,7 +821,10 @@ def handle(gateway, envelope):
         else:
             reply, facts = Reply(("Hey, Maharsh here. Which property or market are you asking about?",
                                   "Hi, this is Maharsh. What property or city are you reaching out about?")), {}
+        trace.update(deal=(reply.deal_id if reply else "") or (chosen["id"] if chosen else ""),
+                     role="buyer" if is_buyer else "seller")
         if reply is None:
+            trace["why"] = "the desk decided not to answer by text (a call, a pass already sent, or a closed deal)"
             return
         key = key_for(message)
         if reply.deal_id and not is_buyer:
@@ -818,8 +847,10 @@ def handle(gateway, envelope):
             body = _choose(reply, history, facts if disclose else {}, gateway.clock(), inbound=message.text,
                            deal=context, buyer=is_buyer)
         if not body:
+            trace["why"] = "every drafted answer was refused by the copy checks"
             return
         status, provider_id = transport.send_reply(gateway, message, body, key=key)
+        trace.update(body=body if status in {"sent", "queued", "accepted", "delivered", "sending"} else "", why=f"send {status}")
         if status != "sent" or not reply.deal_id:
             return
         if reply.terms or reply.counter:
