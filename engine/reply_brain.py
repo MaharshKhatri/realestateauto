@@ -1,0 +1,242 @@
+"""v5.8 item 4: agent replies are written through the Claude API, then checked by hard gates (code, not the model).
+
+`write(...)` asks Claude (Sonnet, then Haiku; the spend ledger in engine/anthropic_client applies) for the next e-mail, given the thread,
+the facts on record and the deterministic draft as a guide. Whatever comes back (or the deterministic draft when there is no key, no budget
+or an API error) goes through `gate`:
+
+- greeting: "Hi <first name>," from the agent's signature, else the stored contact, else the display name, cleaned (`first_name`):
+  "<<< Justin Hazley >>>" -> "Justin"; a brokerage, team, role inbox or anything that is not a person's name -> "Hi there".
+- no re-asking a fact the thread already gave (engine/zero_reask).
+- no walkthrough day or time unless engine/walkthroughs.py has a booked slot with a walker for the deal.
+- no walkthrough ask in answer to a counter, a seller number or a condition report ("they countered at 150", "roof 20 years ... $88k"):
+  those are answered (`answer_instead`).
+A model draft that fails a gate is dropped for the gated deterministic draft; a deterministic draft that fails is repaired.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import re
+from datetime import datetime
+from typing import Any
+
+LOGGER = logging.getLogger(__name__)
+ENABLED = True                                                        # tests written before v5.8 pin it off (tests/conftest.py)
+
+_DECOR = re.compile(r"[^A-Za-z\s,.'-]")
+_TITLES = {"dr", "mr", "mrs", "ms", "miss", "mx", "sir", "madam"}
+_COMPANY_WORDS = {"realty", "realtor", "realtors", "team", "group", "llc", "inc", "corp", "company", "homes", "properties", "property",
+                  "brokerage", "associates", "office", "listings", "notifications", "noreply", "no-reply", "mailer", "daemon", "support",
+                  "admin", "info", "sales", "services", "reception", "leads", "estate", "investments", "capital", "ventures"}
+_BRAND_FIRST = {"keller", "remax", "re", "century", "coldwell", "berkshire", "compass", "exp", "the", "real", "customer", "front", "sotheby's",
+                "howard", "weichert", "redfin", "zillow", "opendoor", "offerpad"}
+
+
+class _NotAName:
+    @staticmethod
+    def search(text: str) -> bool:
+        words = [w.strip(".'-").casefold() for w in str(text).split() if w.strip(".'-")]
+        return bool(words) and (words[0] in _BRAND_FIRST or any(w in _COMPANY_WORDS for w in words))
+
+
+_NOT_A_NAME = _NotAName()
+_SIGNOFF = re.compile(r"^\s*(?:thanks|thank you|thx|best|best regards|regards|kind regards|warm regards|sincerely|cheers|respectfully|-+)\s*[,!.]?\s*$", re.I)
+
+WALK_WORD = re.compile(r"\b(?:walk(?:\s*-?\s*through)?|walk it|showing|show(?:ing)? it|see (?:it|the (?:house|property))|tour|access)\b", re.I)
+DAY_TIME = re.compile(r"\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow|today|tonight|this (?:morning|afternoon|evening)|"
+                      r"\d{1,2}(?::\d{2})?\s*(?:am|pm|a\.m\.|p\.m\.))\b", re.I)
+CONDITION = re.compile(r"\b(?:roof|furnace|hvac|boiler|water heater|plumbing|electrical|foundation|basement|windows?|kitchen|bath(?:room)?s?|"
+                       r"needs?|repairs?|updated|replaced|years? old|\d+\s*(?:yrs?|years))\b", re.I)
+COUNTER = re.compile(r"\b(?:counter(?:ed)?|come (?:up|down) to|meet (?:at|in the middle)|best (?:they|he|she|seller) (?:can|will) do|"
+                     r"seller (?:wants|needs|will take|would take|is at)|bottom line|firm at|net)\b", re.I)
+MONEY = re.compile(r"\$\s?\d[\d,]*(?:\.\d+)?\s*[kK]?|\b\d{2,3}(?:[.,]\d)?\s*[kK]\b|\b\d{2,3},\d{3}\b|\bat\s+\d{2,3}\b")
+
+
+# -- greeting -------------------------------------------------------------------------------------------------------------------------------
+def clean_name(raw: str) -> str:
+    """A person's first name from a display / signature / stored name, or "" when it isn't one."""
+    text = str(raw or "").strip()
+    if not text or "@" in text:
+        return ""
+    text = _DECOR.sub(" ", text)
+    if "," in text:                                                   # "Hazley, Justin" -> "Justin Hazley"
+        last, _, first = text.partition(",")
+        text = f"{first} {last}" if first.strip() else last
+    if _NOT_A_NAME.search(text):
+        return ""
+    words = [w.strip(".'-") for w in text.split() if w.strip(".'-")]
+    words = [w for w in words if w.casefold().rstrip(".") not in _TITLES]
+    if not words or len(words) > 4:
+        return ""
+    first = words[0]
+    if not re.fullmatch(r"[A-Za-z][A-Za-z'-]{1,19}", first) or len(first) < 2:
+        return ""
+    return first[0].upper() + first[1:].lower() if first.isupper() or first.islower() else first
+
+
+def signature_name(body: str) -> str:
+    """The name signed under a sign-off line ("Thanks,\\nJustin")."""
+    lines = [line.strip() for line in str(body or "").splitlines()]
+    for i, line in enumerate(lines):
+        if _SIGNOFF.match(line):
+            for nxt in lines[i + 1:i + 3]:
+                if nxt and (name := clean_name(nxt)):
+                    return name
+    return ""
+
+
+def first_name(*, display: str = "", signature_body: str = "", stored: str = "") -> str:
+    """Signature first, then the stored contact, then the display name; "" when none is a person's name."""
+    return signature_name(signature_body) or clean_name(stored) or clean_name(display)
+
+
+def greeting(name: str) -> str:
+    return f"Hi {name}," if name else "Hi there,"
+
+
+def fix_greeting(body: str, name: str) -> str:
+    """Replace whatever greeting the draft has with the clean one."""
+    lines = str(body or "").split("\n")
+    if lines and re.match(r"^\s*(?:hi|hello|hey|dear|good (?:morning|afternoon|evening))\b", lines[0], re.I):
+        lines[0] = greeting(name)
+        return "\n".join(lines)
+    return greeting(name) + "\n\n" + str(body or "").lstrip()
+
+
+# -- the hard gates ------------------------------------------------------------------------------------------------------------------------
+def _sentences(text: str) -> list[str]:
+    return [s for s in re.split(r"(?<=[.!?])\s+|\n+", str(text or "")) if s.strip()]
+
+
+def booked_walker(deal: dict[str, Any], now: datetime) -> bool:
+    from engine import walkthroughs
+    try:
+        row = walkthroughs.get(str(deal.get("id") or "")) if deal.get("id") else None
+    except Exception:                                                 # noqa: BLE001 - unreadable = no walker
+        return False
+    if not row or not row.get("walker") or not row.get("slot"):
+        return False
+    try:
+        return datetime.fromisoformat(row["slot"]) > now
+    except ValueError:
+        return False
+
+
+_VIDEO = re.compile(r"\b(?:video|facetime|virtual|zoom)\b", re.I)
+
+
+def offers_walk_time(body: str) -> bool:
+    """An in-person walkthrough day or time (a video walk time needs no walker)."""
+    return any(WALK_WORD.search(s) and DAY_TIME.search(s) and not _VIDEO.search(s) for s in _sentences(body))
+
+
+def asks_walkthrough(body: str) -> bool:
+    return any("?" in s and WALK_WORD.search(s) for s in _sentences(body))
+
+
+def needs_an_answer(inbound: str) -> str:
+    """"counter" / "number" / "condition" when the inbound must be answered, not met with a walkthrough ask."""
+    from engine import deal_ledger
+    text = str(inbound or "")
+    if COUNTER.search(text) and MONEY.search(text):
+        return "counter"
+    if deal_ledger.seller_number(text) or MONEY.search(text):
+        return "number"
+    if CONDITION.search(text):
+        return "condition"
+    return ""
+
+
+def answer_instead(kind: str, deal: dict[str, Any]) -> str:
+    from engine import deal_ledger
+    if kind in ("counter", "number"):
+        return ("Thanks for the number. I'm running it against the repairs and my buyer numbers now, "
+                "and I'll come back to you with my answer in writing.")
+    if (deal.get("facts") or {}).get("price_floor"):
+        return "Thanks, that helps with the repair budget. I'll factor it in and come back to you with my answer in writing."
+    return "Thanks, that helps with the repair budget. " + deal_ledger.BUYER_FIRST_NET_ASK
+
+
+def problems(body: str, *, inbound: str, history_in: list[str], facts: dict[str, Any], deal: dict[str, Any], now: datetime) -> list[str]:
+    from engine import zero_reask
+    out = []
+    if re.match(r"^\s*hi\s*[<>\"'(\[{*#]", body, re.I) or re.search(r"\bHi\s+<", body):
+        out.append("decorated_greeting")
+    if (fact := zero_reask.reask(body, [*history_in, inbound], facts)):
+        out.append("reasks:" + fact)
+    if offers_walk_time(body) and not booked_walker(deal, now):
+        out.append("walk_time_without_walker")
+    if asks_walkthrough(body) and needs_an_answer(inbound):
+        out.append("walkthrough_ask_instead_of_answer")
+    return out
+
+
+def gate(body: str, *, inbound: str, history_in: list[str] | None = None, facts: dict[str, Any] | None = None,
+         deal: dict[str, Any] | None = None, now: datetime, name: str = "") -> tuple[str, list[str]]:
+    """-> (repaired body, what was repaired). The greeting is always rewritten; failing sentences are replaced by an answer."""
+    deal, facts, history_in = deal or {}, facts or {}, history_in or []
+    body = fix_greeting(body, name)
+    found = problems(body, inbound=inbound, history_in=history_in, facts=facts, deal=deal, now=now)
+    if not found or found == ["decorated_greeting"]:
+        return body, found
+    head, _, rest = body.partition("\n")
+    keep = []
+    for s in _sentences(rest):
+        one = problems(s, inbound=inbound, history_in=history_in, facts=facts, deal=deal, now=now)
+        if not one:
+            keep.append(s)
+    kind = needs_an_answer(inbound)
+    if kind and not any(re.search(r"\b(?:number|repair|answer)\b", s, re.I) for s in keep):
+        keep.append(answer_instead(kind, deal))
+    if not keep:
+        from engine import walkthroughs
+        keep.append(walkthroughs.VIDEO_ASK)
+    return head + "\n\n" + " ".join(k.strip() for k in keep), found
+
+
+# -- the Claude draft ------------------------------------------------------------------------------------------------------------------------
+SCHEMA = {"type": "object", "properties": {"body": {"type": "string"}}, "required": ["body"], "additionalProperties": False}
+INSTRUCTIONS = (
+    "Write the next e-mail from Maharsh Khatri, an unrepresented investor buying as a principal (not a licensed agent), to the listing "
+    "agent. Answer what they said first, in 2-4 short plain sentences, then at most one question. Never ask for a fact the thread already "
+    "gave. Never propose a walkthrough day or time. When they give a number or a counter, acknowledge it and say you'll come back in "
+    "writing; never answer a number with a walkthrough question. No dollar figure unless the guide draft has it. Never claim funds, a "
+    "partner, a lender or a license. No em-dashes, no markdown, no sign-off block. Return JSON {\"body\": ...} without the greeting.")
+
+
+def draft(*, inbound: str, history: list[dict[str, str]], facts: dict[str, Any], guide: str, now: datetime) -> str:
+    """The Claude draft (no greeting), or "" when the API is unavailable or refuses."""
+    from engine import anthropic_client as ac
+    if not ac.api_key().startswith("sk-ant-"):
+        return ""
+    payload = json.dumps({"latest_inbound": inbound, "thread": history[-8:], "facts_on_record": facts, "guide_draft": guide},
+                         default=str)[:12_000]
+    for model in (ac.SONNET, ac.HAIKU):
+        try:
+            res = ac.call(model, system=ac.SANDBOX_RULE + "\n" + INSTRUCTIONS,
+                          messages=[{"role": "user", "content": ac.untrusted("thread", payload, cap=len(payload))}],
+                          max_tokens=500, group="negotiator", job="reply_brain", schema=SCHEMA, timeout=25, retries=0, now=now,
+                          allow_provider_fallbacks=False)
+            body = str((res.data or {}).get("body") or "").strip()
+            if body:
+                return body
+        except Exception as exc:                                       # noqa: BLE001 - any API problem: the gated deterministic draft
+            LOGGER.info("reply_brain %s failed: %s", model, type(exc).__name__)
+    return ""
+
+
+def write(*, guide: str, inbound: str, history: list[dict[str, str]] | None = None, facts: dict[str, Any] | None = None,
+          deal: dict[str, Any] | None = None, now: datetime, name: str, use_model: bool = True) -> tuple[str, str, list[str]]:
+    """-> (body, source "model" | "rules", what the gates repaired). `guide` is the deterministic draft (with or without a greeting)."""
+    history = history or []
+    history_in = [r.get("text") or r.get("body") or "" for r in history if r.get("from") == "them" or r.get("direction") == "in"]
+    guide_core = guide.split("\n\n", 1)[1] if re.match(r"^\s*(?:hi|hello|hey|dear)\b", guide, re.I) and "\n\n" in guide else guide
+    text = draft(inbound=inbound, history=history, facts=facts or {}, guide=guide_core, now=now) if use_model else ""
+    if text and {m.replace(" ", "") for m in MONEY.findall(text)} - {m.replace(" ", "") for m in MONEY.findall(guide_core)}:
+        text = ""                                                     # the model may not introduce a number
+    if text:
+        body, fixed = gate(text, inbound=inbound, history_in=history_in, facts=facts, deal=deal, now=now, name=name)
+        if [f for f in fixed if f != "decorated_greeting"] == []:
+            return body, "model", fixed
+    body, fixed = gate(guide_core, inbound=inbound, history_in=history_in, facts=facts, deal=deal, now=now, name=name)
+    return body, "rules", fixed

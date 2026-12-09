@@ -154,6 +154,12 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False):
             return "tells a buyer we have no deal (v5.6: pitch the matches or save the buy box)"
         if not buyer and zero_reask.reask(body, [row["body"] for row in history if row["direction"] == "in"] + [inbound], facts):
             return "asks for a fact the thread already gave"
+        from engine import reply_brain as rb                       # v5.8: the reply-brain gates on every SMS draft
+        if rb.ENABLED and not buyer and not fixed:
+            if rb.offers_walk_time(body) and not rb.booked_walker(deal, now):
+                return "walkthrough time with no booked walker"
+            if rb.asks_walkthrough(body) and rb.needs_an_answer(inbound):
+                return "walkthrough ask instead of answering their number or condition"
         if local:
             return ""
         if buyer and not fixed and (EMAIL.search(body) or media_analyzer.URL.search(body)

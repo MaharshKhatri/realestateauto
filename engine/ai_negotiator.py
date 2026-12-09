@@ -1541,7 +1541,9 @@ def distinct_questions(body, history, known):
 def _fallback(c, verdict, rng, *, always=True):
     from engine import anthropic_dispo_brain as brain
 
-    first = an.first_name(c.inb.sender_name or c.rec.get("agent_name") or "")
+    from engine import reply_brain                                    # v5.8: signature, then the stored contact, then the display name
+    first = reply_brain.first_name(display=c.inb.sender_name, signature_body=c.inb.text,
+                                   stored=c.rec.get("agent_name") or c.item.get("agent_name") or "") or "there"
     if c.rec.get("ambiguous"):
         body = f"Hi {first},\n\nThanks for getting back to me. Which property does your note refer to?"
         return _deliver(c, body, body, [], "CLARIFY_PROPERTY", "AMBIGUOUS", rng, verdict, decision=None, v=None)
@@ -1659,6 +1661,12 @@ def _fallback(c, verdict, rng, *, always=True):
     body = f"Hi {first},\n\n{reply}"
     if not grounding(body, [c.core, *c.evidence])[0] or not v10_claims(body)[0]:
         body, numbers, action = f"Hi {first},\n\n{walk}", [], "SEND_PRICE_FREE_REPLY"
+    if reply_brain.ENABLED:                                          # v5.8: Claude writes the price-free reply; code gates every draft
+        drafted, _src, _fixed = reply_brain.write(guide=body, inbound=c.core, history=c.history, facts=known, deal=c.deal, now=c.now,
+                                                 name="" if first == "there" else first, use_model=not numbers)
+        if not numbers or all(str(n) in drafted or f"{int(n):,}" in drafted for n in numbers):
+            if grounding(drafted, [c.core, *c.evidence, body])[0] and v10_claims(drafted)[0]:
+                body = drafted
     return _deliver(c, body, body, numbers, action, "UNDER_CONTRACT_OR_PENDING" if backup else "SELLER_ACCEPTED" if accepted else verdict.scenario,
                     rng, verdict, decision=None, v=None, allow_phone=number_requested)
 

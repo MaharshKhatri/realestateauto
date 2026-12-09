@@ -196,3 +196,18 @@ def _pre_walker_rule(request):
     mp.setattr(walkthroughs, "RULE", False)
     yield
     mp.undo()
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _pre_reply_brain(request):
+    """v5.8: agent e-mail replies are drafted through Claude and pass reply_brain's hard gates (clean greeting, no re-ask, no walkthrough
+    time without a walker, no walkthrough ask in answer to a number). The older negotiator fixtures assert the pre-v5.8 wording; every
+    tests/test_v58_*.py module runs it live."""
+    if request.module.__name__.rpartition(".")[2].startswith("test_v58_"):
+        yield
+        return
+    from engine import reply_brain
+    mp = pytest.MonkeyPatch()
+    mp.setattr(reply_brain, "ENABLED", False)
+    yield
+    mp.undo()
