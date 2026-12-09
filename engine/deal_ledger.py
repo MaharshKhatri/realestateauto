@@ -52,6 +52,32 @@ def doc():
     return desk_state.read(path(), {"deals": {}})
 
 
+def _amount(value):
+    try:
+        return float(str(value or 0).replace(",", "").replace("$", ""))
+    except (TypeError, ValueError):
+        return 0.
+
+
+def ceiling(deal):
+    """Our most for the house (the best end-buyer exit on our own underwriting: flip, rental or flex); 0 when unknown."""
+    under = deal.get("underwriting") or {}
+    return max((_amount(under.get(k)) for k in ("flip_max", "rental_max", "flex_buyer_max")), default=0.)
+
+
+def offers_made(deal):
+    """Every cash number we already put to the seller side (SMS counters, written offers, priced e-mails)."""
+    out = [_amount(v) for v in (deal.get("sms_counters") or {}).values()]
+    out += [_amount(r.get("price")) for r in (deal.get("offer_letters_sent") or {}).values()]
+    out.append(_amount(deal.get("last_cash_offer")))
+    return [int(v) for v in out if v]
+
+
+def rejected_prices(deal):
+    """Numbers the seller side already turned down: never offered again."""
+    return {int(_amount(v)) for v in (deal.get("rejected_offers") or {}).values() if _amount(v)}
+
+
 def property_record(deal):
     street = str(deal.get("street") or "").strip()
     return bool(re.match(r"^\d{1,7}[A-Za-z]?(?:[-/]\d+)?\s+\S+", street)

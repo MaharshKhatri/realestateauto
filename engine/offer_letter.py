@@ -25,10 +25,24 @@ DISCLOSURES = {
 }
 
 
-def eligible(deal, text):
-    facts = deal.get("facts") or {}
-    return bool(WRITTEN.search(text) or facts.get("occupancy") and (
-        facts.get("systems_condition") or facts.get("media_condition") or facts.get("photos_available")))
+def eligible(deal, text, price=None):
+    """v5.6: a written offer goes only when the agent asked for one in writing (WRITTEN), the price is at or under our ceiling,
+    and the seller side has not already rejected that number. Condition facts alone never trigger a letter."""
+    return not ineligible_reason(deal, text, price)
+
+
+def ineligible_reason(deal, text, price=None):
+    if not WRITTEN.search(str(text or "")):
+        return "not_asked_in_writing"
+    price = int(deal_ledger._amount(price))
+    if not price:
+        return "no_price"
+    ceiling = deal_ledger.ceiling(deal)
+    if not ceiling or price > ceiling:
+        return "price_above_ceiling"
+    if price in deal_ledger.rejected_prices(deal):
+        return "price_already_rejected"
+    return ""
 
 
 def generate(deal, price, now):

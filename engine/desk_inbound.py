@@ -109,7 +109,7 @@ def ingest_relay(inb, now):
             buyer_evidence(current["buyers"].get(who, {}), copy, inb.message_id)
     if role == "seller":
         from engine.sms_negotiator import _counter
-        if offer_letter.eligible(current, copy) and (price := _counter(current, copy, now)):
+        if (price := _counter(current, copy, now)) and offer_letter.eligible(current, copy, price):
             offer_letter.enqueue(key, current.get("agent_email"), price, now)
     else:
         brain.handoff_contract(key, who, now)

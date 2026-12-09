@@ -578,8 +578,7 @@ def _metro_teaser(deal, price, now, *, footer=True):
 
 def our_ceiling(deal):
     """The most an end buyer pays for the house on our own underwriting (flip, rental or flex exit); 0 when unknown."""
-    under = deal.get("underwriting") or {}
-    return max((deal_underwriting.amount(under.get(k)) for k in ("flip_max", "rental_max", "flex_buyer_max")), default=0.)
+    return ledger.ceiling(deal)
 
 
 def metro_blast_block(deal, now):

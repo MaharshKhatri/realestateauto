@@ -323,13 +323,11 @@ def _seller(message, deal_id, history=()):
                       "Perfect, thanks. I'll pass along the confirmed time."), deal_id, confirm_booking=True), facts
     last_offer = max((deal.get("sms_counters") or {}).values(), default=0)
     provided_email = EMAIL.search(text)
-    asked_by_email = bool(provided_email and re.search(r"\b(?:send|email|submit)\b", text, re.I) and last_offer)
-    written = bool(offer_letter.WRITTEN.search(text) or asked_by_email)
-    target_email = provided_email if written else None
+    written = bool(offer_letter.WRITTEN.search(text))              # v5.6: only a request for the offer in writing
     if written and not value and last_offer:
         value = last_offer
-    offer_email = ((target_email[0] if target_email else deal.get("agent_email", ""))
-                   if value and (written or offer_letter.eligible(deal, text)) else "")
+    offer_email = ((provided_email[0] if provided_email else deal.get("agent_email", ""))
+                   if value and offer_letter.eligible(deal, text, value) else "")
     if _ID.search(text):
         step = "I can coordinate photo ID with the listing side before access. Can the listing agent confirm the preferred way to provide it?"
         if deal.get("sms_walkthrough_confirmed"):

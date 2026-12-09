@@ -1782,7 +1782,7 @@ def _deliver(c: Ctx, text: str, raw_body: str, numbers: list[int], action: str, 
     offer_record = None
     if numbers and c.track == "seller_agent" and c.deal.get("id"):
         from engine import desk_inbound, offer_letter
-        if offer_letter.eligible(c.deal, c.core):
+        if offer_letter.eligible(c.deal, c.core, numbers[-1]):
             price = numbers[-1]
             thread = desk_inbound.envelope(c.inb)
             dest = offer_letter.EMAIL.search(c.core) if offer_letter.WRITTEN.search(c.core) else None
