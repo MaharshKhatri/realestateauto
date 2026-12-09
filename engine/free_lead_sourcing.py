@@ -379,16 +379,8 @@ def reset_run_state() -> None:
 # lazy imports (one module failing never breaks another; the sender is a script module, loaded the way auto_negotiator does)
 # =============================================================================================================================
 def _script(name: str) -> Any:
-    mod = sys.modules.get(name)
-    if mod is None:
-        sys.path.insert(0, str(ROOT / "scripts"))
-        try:
-            import importlib
-            mod = importlib.import_module(name)
-        finally:
-            with contextlib.suppress(ValueError):
-                sys.path.remove(str(ROOT / "scripts"))
-    return mod
+    from core.script_loader import load                         # thread-safe (v5.6: a half-imported module crashed the SMS worker)
+    return load(name)
 
 
 def _na() -> Any:

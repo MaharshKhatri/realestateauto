@@ -1765,14 +1765,22 @@ class SMSGateway:
         """
 
         rows = self.ledger.pending_handoffs(limit=limit, now=self.clock())
+        # v5.6: STOP rows first, each on its own: no exception (a half-imported module, a locked file) on one row or on any
+        # other handoff can keep a stop from being recorded. The SMS ledger already holds it from the webhook.
+        rows = sorted(rows, key=lambda r: classify_inbound_text(r["text"]) != "stop")
         attempted = 0
         for row in rows:
             action = classify_inbound_text(row["text"])
             if action == "stop":
-                if isinstance(negotiator, CeoNegotiatorHandoff):
-                    from engine import sms_transport
-                    await asyncio.to_thread(sms_transport.suppress, row["from_phone"], parse_datetime(row["received_at"]),
-                                            book=self.ledger)
+                try:
+                    if isinstance(negotiator, CeoNegotiatorHandoff):
+                        from engine import sms_transport
+                        await asyncio.to_thread(sms_transport.suppress, row["from_phone"], parse_datetime(row["received_at"]),
+                                                book=self.ledger)
+                except Exception as exc:                    # noqa: BLE001 - retried next cycle; the local stop is already saved
+                    LOGGER.exception("STOP handoff for event %s failed; it will retry", row["event_id"])
+                    self.ledger.mark_handoff(row["provider"], row["event_id"], error=type(exc).__name__)
+                    continue
                 self.ledger.mark_handoff(row["provider"], row["event_id"], error=None)
                 continue
             if action == "start" or self.ledger.is_suppressed(row["from_phone"]):

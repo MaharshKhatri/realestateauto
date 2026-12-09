@@ -79,10 +79,10 @@ def bind(phone, deal, role, contact):
 
 
 def suppress(phone, now, *, book=None, reason="recipient opt out"):
+    """A STOP: the SMS ledger and the deal ledger first (they stop every text and pending action at once), then the global
+    stop list. v5.6: a failure in the sender module can no longer undo the local stop; it raises so the caller retries the
+    global write."""
     (book or ledger()).suppress(phone, reason=reason, source="sms", now=now)
-    from engine.auto_negotiator import _na
-    na = _na()
-    na.suppress_global(na.load_state(), phones=[phone], reason="sms_opt_out", now=now)
     with desk_state.edit(deal_ledger.path(), {"deals": {}}) as data:
         for deal in data["deals"].values():
             if phone == deal_ledger.digits(deal.get("agent_phone")):
@@ -92,6 +92,9 @@ def suppress(phone, now, *, book=None, reason="recipient opt out"):
             for action in deal.get("actions", {}).values():
                 if deal_ledger.digits(action.get("to")) == phone and action.get("status") == "pending":
                     action["status"] = "superseded"
+    from engine.auto_negotiator import _na
+    na = _na()
+    na.suppress_global(na.load_state(), phones=[phone], reason="sms_opt_out", now=now)
 
 
 def ingest(phone, text, event, now):

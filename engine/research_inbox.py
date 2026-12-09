@@ -1328,13 +1328,11 @@ def render_pack(listings: list[dict[str, str]], buyers: list[dict[str, str]]) ->
 
 # -- the modules this one leans on, imported only when a cycle needs them -----------------------------------------------------------------
 def _scripts_module(name: str) -> Any:
-    mod = sys.modules.get(name)
-    if mod is not None:
-        return mod
+    from core.script_loader import load                         # thread-safe (v5.6)
     scripts = str(ROOT / "scripts")
-    if scripts not in sys.path:
+    if scripts not in sys.path:                                 # as before: these modules import their siblings later, by name
         sys.path.insert(0, scripts)
-    return importlib.import_module(name)
+    return load(name)
 
 
 def _vdp() -> Any:

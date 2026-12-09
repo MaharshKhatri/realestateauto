@@ -481,20 +481,8 @@ def _local_business_day(d: date) -> bool:
 
 def _sender_module() -> Any:
     """The live sender's module, for its federal-holiday calendar (one source of truth with engine/emd_tracker.py's kill switch). Imported lazily; importing it writes nothing."""
-    mod = sys.modules.get("national_autopilot")
-    if mod is not None:
-        return mod
-    scripts = str(ROOT / "scripts")
-    added = scripts not in sys.path
-    if added:
-        sys.path.insert(0, scripts)
-    try:
-        import national_autopilot as mod              # noqa: PLC0415
-    finally:
-        if added:
-            with contextlib.suppress(ValueError):
-                sys.path.remove(scripts)
-    return mod
+    from core.script_loader import load               # noqa: PLC0415 - thread-safe (v5.6)
+    return load("national_autopilot")
 
 
 @functools.lru_cache(maxsize=1)

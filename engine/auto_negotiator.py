@@ -84,15 +84,8 @@ def control_path() -> Path:
 
 def _na() -> Any:
     """The national sender's module (its IMAP / SMTP, state gate, caps and logs). Imported lazily: the daemon starts this engine as a separate process."""
-    mod = sys.modules.get("national_autopilot")
-    if mod is None:
-        sys.path.insert(0, str(ROOT / "scripts"))
-        try:
-            import national_autopilot as mod                     # noqa: PLC0415
-        finally:
-            with contextlib.suppress(ValueError):
-                sys.path.remove(str(ROOT / "scripts"))
-    return mod
+    from core.script_loader import load                         # noqa: PLC0415 - thread-safe (v5.6: SMS worker threads)
+    return load("national_autopilot")
 
 
 def _et(now: datetime) -> datetime:

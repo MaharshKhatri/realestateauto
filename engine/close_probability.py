@@ -1073,18 +1073,8 @@ def buyer_density_by_zip(*, registry: list[dict[str, Any]] | None = None, partne
 # =============================================================================================================================
 def _na() -> Any:
     """The national sender's module (its queue lock, reader and atomic writer), loaded the way engine/free_lead_sourcing.py does."""
-    mod = sys.modules.get("national_autopilot")
-    if mod is None:
-        sys.path.insert(0, str(ROOT / "scripts"))
-        try:
-            import importlib
-            mod = importlib.import_module("national_autopilot")
-        finally:
-            try:
-                sys.path.remove(str(ROOT / "scripts"))
-            except ValueError:
-                pass
-    return mod
+    from core.script_loader import load                         # thread-safe (v5.6)
+    return load("national_autopilot")
 
 
 def _sent_item_ids(na: Any) -> set[str]:
