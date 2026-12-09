@@ -87,6 +87,7 @@ class Probes:
     net_ok: bool = True
     mailbox_reads: list[dict[str, Any]] = field(default_factory=list)   # per mailbox: {id, fails, last_ok}: the AUTHENTICATED-read checkpoint, not the pre-loop attempt stamp
     continuous: bool = False        # the 24/7 runner reads at night too (state runner.mode "continuous")
+    capacity: dict[str, Any] = field(default_factory=dict)   # the sender's status snapshot: {"at", "rows": [{"id", "sent_cap", "queue_eligible", ...}]}
 
 
 @dataclass
@@ -136,6 +137,51 @@ def probe_mailbox_reads(path: Path = SENDER_STATE) -> list[dict[str, Any]]:
         return []
 
 
+def probe_capacity(path: Path = SENDER_STATE) -> dict[str, Any]:
+    """The per-mailbox snapshot national_autopilot.one_cycle writes every 15 minutes (sent / cap, what the queue could send). {} if unreadable."""
+    try:
+        snap = json.loads(path.read_text()).get("status_snapshot") or {}
+        return snap if isinstance(snap, dict) else {}
+    except Exception:                                           # noqa: BLE001
+        return {}
+
+
+CAPACITY_CHECK_FROM = (14, 0)     # v5.6 item 25: from 2 PM ET on a weekday ...
+CAPACITY_CHECK_UNTIL = (18, 0)    # ... to the end of the cold day
+CAPACITY_SHARE = 0.5              # a mailbox under half of its own cap ...
+CAPACITY_MIN_ELIGIBLE = 50        # ... while the queue has at least this many items it could send
+CAPACITY_SNAPSHOT_MAX_AGE = timedelta(minutes=45)
+
+
+def capacity_problems(snapshot: dict[str, Any], now: datetime) -> list[Problem]:
+    """v5.6 item 25: on a weekday from 2 PM ET, every mailbox under 50% of its own 24-hour cap while the queue holds 50+ eligible items is a
+    problem (Dec 8: 108 of ~282 sent with 533 deals queued, and nothing said so). Reads the sender's status snapshot only (no network); a
+    snapshot older than 45 minutes says nothing (the hung-poll check covers a dead sender)."""
+    n = now.astimezone(ET)
+    if n.weekday() >= 5 or not (CAPACITY_CHECK_FROM <= (n.hour, n.minute) < CAPACITY_CHECK_UNTIL):
+        return []
+    at = _iso(snapshot.get("at"))
+    if at is None or now - at > CAPACITY_SNAPSHOT_MAX_AGE:
+        return []
+    rows = [r for r in snapshot.get("rows") or [] if isinstance(r, dict)]
+    eligible = max((int(r.get("queue_eligible") or 0) for r in rows), default=0)
+    if eligible < CAPACITY_MIN_ELIGIBLE:
+        return []
+    out = []
+    for r in rows:
+        try:
+            used, cap = (int(x) for x in str(r.get("sent_cap") or "").split("/", 1))
+        except ValueError:
+            continue
+        if cap > 0 and used < CAPACITY_SHARE * cap:
+            health = str(r.get("health") or "")
+            why = f" ({health})" if health and health != "ok" else ""
+            out.append(Problem(f"under-capacity:{r.get('id')}",
+                               f"mailbox {r.get('id')} has sent {used} of its {cap} in 24 hours at {n:%I:%M %p} ET with {eligible} items eligible in "
+                               f"the queue{why}: check its pause, gap and the sender log"))
+    return out
+
+
 def probe_continuous(path: Path = SENDER_STATE) -> bool:
     try:
         return (json.loads(path.read_text()).get("runner") or {}).get("mode") == "continuous"
@@ -173,7 +219,8 @@ def probe_tls(host: str, port: int) -> bool:
 
 def collect() -> Probes:
     return Probes(unit=probe_unit(), mac_active=MAC_MARK.exists(), last_poll=probe_last_poll(), mailbox_reads=probe_mailbox_reads(), disk_gb=shutil.disk_usage(ROOT).free / 1e9,
-                  available_mb=probe_memory(), net_ok=all(probe_tls(h, p) for h, p in GMAIL_PROBES), continuous=probe_continuous())
+                  available_mb=probe_memory(), net_ok=all(probe_tls(h, p) for h, p in GMAIL_PROBES), continuous=probe_continuous(),
+                  capacity=probe_capacity())
 
 
 # -- the decision (pure) ------------------------------------------------------------------------------------------------------------------------
@@ -223,6 +270,8 @@ def decide(p: Probes, now: datetime, st: dict[str, Any]) -> list[Problem]:
     if st["net_fail"] >= NET_FAILS_BEFORE_ALERT:
         out.append(Problem("network-down", f"a TLS handshake to Gmail's mail ports (imap.gmail.com:993 / smtp.gmail.com:465) failed {st['net_fail']} checks in a row "
                                            f"(~{st['net_fail'] * 10} min): nothing can be read or sent (firewall, VM network or Google blocking this IP range)"))
+    if p.unit.state == "active":
+        out.extend(capacity_problems(p.capacity, now))
     if p.disk_gb < MIN_DISK_GB:
         out.append(Problem("disk-low", f"only {p.disk_gb:.1f} GB of disk is free (the sender stops under 0.3 GB)"))
     if p.available_mb < MIN_AVAILABLE_MB:

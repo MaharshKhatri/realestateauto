@@ -5189,7 +5189,8 @@ def status_rows(st: dict[str, Any], now: datetime, *, queue: list[dict[str, Any]
                      "sent_cap": f"{used}/{cap}",
                      "unanswered_followups_today": followups.used_today(st, now, a.id),
                      "unanswered_followup_cap": UNANSWERED_FOLLOWUP_CAP_PER_ACCOUNT,
-                     "eligible": 0 if paused or used >= cap else len(mine), "held": held, "ambiguous": ambiguous,
+                     "eligible": 0 if paused or used >= cap else len(mine), "queue_eligible": len(deals) + len(partners),
+                     "held": held, "ambiguous": ambiguous,
                      "writer_host": str(holder.get("host") or "none").split(".")[0], "health": health})
     return rows
 
