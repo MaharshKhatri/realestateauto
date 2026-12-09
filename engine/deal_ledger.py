@@ -263,29 +263,119 @@ def repeated_question(body, known):
                for key, pattern in topics.items())
 
 
+_WEEKDAY_NAMES = "monday tuesday wednesday thursday friday saturday sunday".split()
+_WEEKDAY_ABBR = {"mon": 0, "tue": 1, "tues": 1, "wed": 2, "thu": 3, "thur": 3, "thurs": 3, "fri": 4, "sat": 5, "sun": 6}
+_MONTHS = {m: i for i, m in enumerate("jan feb mar apr may jun jul aug sep oct nov dec".split(), 1)}
+_DAY_WORD = re.compile(r"\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tues?|wed|thu(?:rs?)?|fri|sat|sun|tomorrow|today)\b\.?", re.I)
+_ISO_DATE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
+_MONTH_DAY = re.compile(r"\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?\b", re.I)
+_SLASH_DATE = re.compile(r"\b(1[0-2]|0?[1-9])/([12]\d|3[01]|0?[1-9])(?:/\d{2,4})?\b")
+_ORDINAL = re.compile(r"\b(?:the\s+)?([12]\d|3[01]|0?[1-9])(st|nd|rd|th)\b", re.I)
+_CLOCK = re.compile(r"\b(noon)\b|\b(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*([ap])\.?m\.?\b|\b(1[0-2]|0?[1-9]):([0-5]\d)\b", re.I)
+AGREED = re.compile(r"^\W*(?:yes|yep|yeah|yup|sure|ok(?:ay)?|perfect|great|confirmed|sounds good|that works|works)\b|"
+                    r"\b(?:works for (?:me|us|the seller)|that works|sounds good|see you (?:then|there)|confirmed|go ahead|all set|we'?re set|"
+                    r"good for (?:me|us)|(?:is|are) (?:fine|good|great|perfect)|will work|works great|works)\b", re.I)
+
+
+def parse_day_time(text, ref, zone):
+    """v6.2 step 3c: (local datetime | None, flag) from a written day and time ("Monday the 14th at 2:30", "Dec 14 at 2:30pm",
+    "Thursday at 1pm", "tomorrow at 10am"). A day of month wins over a weekday that disagrees with it (flag "weekday_mismatch");
+    a bare "2:30" is afternoon from 1 to 6 (business hours); a day or time missing, or a result in the past, gives None."""
+    if not zone or not text:
+        return None, ""
+    local = ref.astimezone(zone)
+    today = local.date()
+    date, flag = None, ""
+    weekday = None
+    if m := _DAY_WORD.search(text):
+        w = m[1].lower()
+        if w in ("today", "tomorrow"):
+            date = today + timedelta(days=int(w == "tomorrow"))
+        else:
+            weekday = _WEEKDAY_NAMES.index(w) if w in _WEEKDAY_NAMES else _WEEKDAY_ABBR.get(w.rstrip("."))
+    dom = None
+    if m := _ISO_DATE.search(text):
+        try:
+            dom = datetime(int(m[1]), int(m[2]), int(m[3])).date()
+        except ValueError:
+            return None, "bad_date"
+    elif m := _MONTH_DAY.search(text):
+        month, day = _MONTHS[m[1][:3].lower()], int(m[2])
+        for year in (today.year, today.year + 1):
+            try:
+                cand = datetime(year, month, day).date()
+            except ValueError:
+                continue
+            if cand >= today:
+                dom = cand
+                break
+    elif m := _SLASH_DATE.search(text):
+        month, day = int(m[1]), int(m[2])
+        for year in (today.year, today.year + 1):
+            try:
+                cand = datetime(year, month, day).date()
+            except ValueError:
+                continue
+            if cand >= today:
+                dom = cand
+                break
+    elif m := _ORDINAL.search(text):
+        day = int(m[1])
+        year, month = today.year, today.month
+        for _ in range(3):
+            try:
+                cand = datetime(year, month, day).date()
+            except ValueError:
+                cand = None
+            if cand and cand >= today:
+                dom = cand
+                break
+            month += 1
+            if month == 13:
+                year, month = year + 1, 1
+    if dom is not None:
+        date = dom
+        if weekday is not None and dom.weekday() != weekday:
+            flag = "weekday_mismatch"                                  # keep the date they wrote, flag the disagreement
+    elif weekday is not None and date is None:
+        date = today + timedelta(days=(weekday - today.weekday()) % 7)
+    if date is None:
+        return None, ""
+    c = _CLOCK.search(text)
+    if not c:
+        return None, "no_time"
+    if c[1]:
+        hour, minute = 12, 0
+    elif c[2]:
+        hour, minute = int(c[2]) % 12 + (12 if c[4].lower() == "p" else 0), int(c[3] or 0)
+    else:
+        hour, minute = int(c[5]), int(c[6])
+        if 1 <= hour <= 6:
+            hour += 12
+        elif hour == 12:
+            hour = 12
+    when = datetime.combine(date, datetime.min.time(), zone).replace(hour=hour, minute=minute)
+    if when <= local:
+        return None, "past"                                            # never store a past day
+    return when, flag
+
+
+def confirmed_slot(text, sent_at, zone):
+    """v6.2 step 3c: a walkthrough is confirmed only when THEY wrote a day and a time AND said yes (no question, no decline)."""
+    when = slot(text, sent_at, zone)
+    if not when or "?" in text or not AGREED.search(text) or re.search(r"\b(?:can'?t|cannot|won'?t work|doesn'?t work|not available)\b", text, re.I):
+        return None
+    return when
+
+
 def slot(text, sent_at, zone):
     if not zone:
         return None
     # Require a day and a clock time; vague availability stays in the conversation.
-    day = re.search(r"\b(\d{4}-\d{2}-\d{2}|monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow|today)\b", text, re.I)
-    clock = re.search(r"\b(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*(am|pm)\b", text, re.I)
-    if not day or not clock or re.search(r"\bor\b|between|after|before|around", text, re.I):
+    if re.search(r"\bor\b|between|after|before|around", text, re.I):
         return None
-    local = sent_at.astimezone(zone)
-    word = day[1].lower()
-    if word in ("today", "tomorrow"):
-        date = local.date() + timedelta(days=int(word == "tomorrow"))
-    elif "-" in word:
-        try:
-            date = datetime.fromisoformat(word).date()
-        except ValueError:
-            return None
-    else:
-        delta = ("monday tuesday wednesday thursday friday saturday sunday".split().index(word) - local.weekday()) % 7
-        date = local.date() + timedelta(days=delta)
-    hour = int(clock[1]) % 12 + (12 if clock[3].lower() == "pm" else 0)
-    when = datetime.combine(date, datetime.min.time(), zone).replace(hour=hour, minute=int(clock[2] or 0))
-    return when if when > local else None
+    when, _flag = parse_day_time(text, sent_at, zone)
+    return when
 
 
 def enqueue(deal, kind, who, text, trigger, *, lane=0, thread=None, subject=None):

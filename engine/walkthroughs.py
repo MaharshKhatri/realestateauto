@@ -38,7 +38,7 @@ BUYER_ASK = "My buyer can walk it Mon-Fri; what works for access? A quick FaceTi
 RESCUE = ("Something came up on my side for {day}. Could we do a quick FaceTime video walk instead, "
           "or move to Monday at the same time?")
 VIDEO_ONLY = "I can't make the in-person time work after all. Could we do a quick FaceTime video walk instead?"
-WALKER_TEXT = "My buying partner {first} will walk it {when}, arriving between {start} and {end}. Thanks for setting it up."
+WALKER_TEXT = "My buying partner{first} will walk it {when}, arriving between {start} and {end}. Thanks for setting it up."
 VIDEO_THANKS = "Great, thank you. What's the best time today or tomorrow for the FaceTime walk?"
 MONDAY_THANKS = "Thanks, Monday at {time} it is. I'll confirm who's coming before then."
 
@@ -143,6 +143,13 @@ def _slot_from_out(text: str, at: datetime, zone) -> datetime | None:
     return when if when > at else when + timedelta(days=7)
 
 
+def _when_named_day(text: str) -> bool:
+    """Their message names a day (weekday, date, ordinal): a time in it belongs to THAT day, never to the day we proposed."""
+    from engine import deal_ledger
+    return bool(deal_ledger._DAY_WORD.search(text) or deal_ledger._ISO_DATE.search(text) or deal_ledger._MONTH_DAY.search(text)
+                or deal_ledger._SLASH_DATE.search(text) or deal_ledger._ORDINAL.search(text))
+
+
 def _alt_time(text: str, slot: datetime) -> datetime | None:
     """An agent's "1 or 130", "at 2:30?", "130 Thursday", "1pm" read against our proposed day: the first afternoon-ish clock time."""
     for m in _ALT_TIME.finditer(text or ""):
@@ -204,13 +211,15 @@ def backfill(now: datetime, *, sms_db: Path | None = None) -> dict[str, int]:
                 continue
             if slot is None:
                 continue
+            # v6.2 step 3c: confirmed only when they wrote a day and a time AND said yes; their own day + time without a yes is a proposal;
+            # a time with no day is read against our day only as a proposal; a weekday that disagrees with the date keeps the date (flagged)
             explicit = deal_ledger.slot(body, at, zone)
-            if explicit:
-                slot, status, source = explicit, "confirmed", "sms_in"
-            elif _AGREE.search(body) and not (_DECLINE.search(body) and not re.search(r"\bnot\b.{0,15}\bbut\b", body, re.I)):
-                status = "confirmed"
-                slot = _alt_time(body, slot) or slot
-            elif re.search(r"\b(?:could we make it|how about|at)\b", body, re.I) and (alt := _alt_time(body, slot)):
+            _when, flag = deal_ledger.parse_day_time(body, at, zone)
+            if explicit and deal_ledger.confirmed_slot(body, at, zone):
+                slot, status, source = explicit, "confirmed", "sms_in" + (f":{flag}" if flag else "")
+            elif explicit:
+                slot, status, source = explicit, "proposed", "sms_in" + (f":{flag}" if flag else "")
+            elif re.search(r"\b(?:could we make it|how about|at)\b", body, re.I) and (alt := _alt_time(body, slot)) and not _when_named_day(body):
                 slot, status = alt, "proposed"
         if deal.get("sms_walkthrough_slot") and not slot:
             slot, status, source = datetime.fromisoformat(deal["sms_walkthrough_slot"]), "confirmed" if deal.get("sms_walkthrough_confirmed") else "proposed", "ledger"
@@ -267,8 +276,18 @@ def metro_buyers(deal: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _first(name: Any) -> str:
-    word = str(name or "").strip().split()
-    return word[0].title() if word and not re.search(r"\b(?:llc|inc|group|homes|properties|capital)\b", str(name), re.I) else "my buying partner"
+    """A person's first name, or "" (a company, a role, an empty name): callers greet "Hi there," and never print a role as a name (v6.2 step 3b)."""
+    from engine import human_copy
+    raw = str(name or "").strip()
+    if not raw or re.search(r"\b(?:llc|inc|group|homes|properties|capital|partners?|buyers?|investments?|realty|holdings|ventures)\b", raw, re.I):
+        return ""
+    got = human_copy.first_name(raw, fallback="")
+    return got if got and not human_copy.greeting_problem(f"Hi {got},") and not got.endswith(" Team") else ""
+
+
+def _hi(name: Any) -> str:
+    first = _first(name)
+    return f"Hi {first}," if first else "Hi there,"
 
 
 def _when(slot: datetime) -> str:
@@ -304,7 +323,7 @@ def pitch_buyers(row: dict[str, Any], now: datetime, gateway=None) -> int:
             b = deal.setdefault("buyers", {}).setdefault(dest, {"contact": dest, "name": buyer.get("name")})
             if b.get("withdrawn"):
                 continue
-            body = (f"Hi {_first(buyer.get('name'))}, I have an early lead in {teaser}. Could you walk it {_when(slot)} with the "
+            body = (f"{_hi(buyer.get('name'))} I have an early lead in {teaser}. Could you walk it {_when(slot)} with the "
                     f"listing agent? {sms_negotiator.SMS_TERMS}")
             outreach_policy.anti_circumvention_guard(body, deal, b)
             if dest == email:
@@ -390,7 +409,7 @@ def tick(gateway, now: datetime) -> dict[str, int]:
         if row["status"] == "walker_booked":
             if not row.get("agent_told_at"):
                 end = slot + timedelta(minutes=ARRIVAL_MINUTES)
-                body = WALKER_TEXT.format(first=row.get("walker_name") or "my buying partner", when=_when(slot),
+                body = WALKER_TEXT.format(first=(" " + _first(row.get("walker_name"))) if _first(row.get("walker_name")) else "", when=_when(slot),
                                           start=f"{slot:%I:%M %p}".lstrip("0"), end=f"{end:%I:%M %p}".lstrip("0"))
                 status = _text_agent(gateway, row, body, f"walk-told-{row['deal_id']}-{row['slot']}", now)
                 if status in {"sent", "duplicate"}:

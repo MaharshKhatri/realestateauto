@@ -3146,6 +3146,15 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   - **No repeated texts** (`sms_gateway.repeat_problem`, raised as `SMSDuplicate` at the one reservation point every text passes): never the same body
     (whitespace / case ignored) to one number within 24 h, and never a second unprompted text (no inbound from them since our last text) to one number
     within 24 h; failed sends don't count. Older fixtures pin `DUPLICATE_GUARD` off (conftest `_pre_v62_defaults`).
+  - **Greetings** (`human_copy.greeting_problem`, inside `lint` and at the SMS reservation point): a greeting is a person's first name or "Hi there,", never
+    "partner", "buyer", "agent", "<<<" or "{". `walkthroughs._first` returns "" for a company / role (Dec 9: "Hi my buying partner,"); Touch 2 and
+    `recipient_first_name` skip a role word and fall back.
+  - **Walkthrough dates** (`deal_ledger.parse_day_time`, `slot`, `confirmed_slot`): weekday + day of month + time are read together ("Monday the 14th at
+    2:30" = Dec 14 2:30 PM; it had been stored on our proposed day, Dec 10); a weekday that disagrees with the date keeps the date (flag
+    `weekday_mismatch` in the row's source); a past day is never stored; a time with a named day never lands on our day. Confirmed ONLY when they
+    wrote a day and a time AND said yes (SMS, e-mail and the backfill); a bare "yes" or their own time with no day stays proposed.
+  - **Underwriting room** (`anthropic_client.headroom(group)`, `day_limit`): the same rules `reserve()` applies, so `mi_auto_underwrite` never plans
+    spend out of the reply reserves.
 
 ## Coding standards
 

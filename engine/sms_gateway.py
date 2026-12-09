@@ -1192,6 +1192,10 @@ class ComplianceLedger:
             if suppressed:
                 db.execute("ROLLBACK")
                 raise SMSSuppressed(f"{contact.phone} is on the global DNC ledger")
+            from engine import human_copy
+            if greet := human_copy.greeting_problem(body):                 # v6.2 step 3b: never "Hi my buying partner,"
+                db.execute("ROLLBACK")
+                raise SMSPermissionError(greet)
             if DUPLICATE_GUARD and (why := repeat_problem(db, contact.phone, body, now)):       # v6.2 step 3a: no duplicate, one unprompted text per 24 h
                 db.execute("ROLLBACK")
                 raise SMSDuplicate(why)

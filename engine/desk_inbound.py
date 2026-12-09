@@ -218,8 +218,8 @@ def observe(inb, rec, history, now, *, triaged=None):
             deal_signals.flag(d, deal_signals.observe(d, core, inb.date, inb.message_id))
             if MOTIVATED.search(core):
                 d.update(motivated_seller=True, priority=0)
-            when = ledger.slot(core, inb.date, outreach_policy.zone_for(d))
-            if when and "?" not in core and re.search(r"\b(?:works|confirmed|go ahead|open|available)\b", core, re.I):
+            when = ledger.confirmed_slot(core, inb.date, outreach_policy.zone_for(d))   # v6.2 step 3c: their day + time AND a yes
+            if when:
                 d.update(walkthrough_slot=when.isoformat(), priority=0)
                 if d.get("stage") in ledger.STAGES[:3]:
                     d["stage"] = "WALKTHROUGH_OPEN"

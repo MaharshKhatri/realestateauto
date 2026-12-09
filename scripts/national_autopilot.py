@@ -3968,13 +3968,13 @@ def recipient_first_name(*records: dict[str, Any]) -> str:
     for row in records:
         for field in ("recipient_first_name", "first_name", "agent_name", "contact_name"):
             first = hc.first_name(str(row.get(field) or ""), fallback="")
-            if first and first.casefold() != "there":
+            if first and first.casefold() != "there" and not hc.greeting_problem(f"Hi {first},"):
                 return first
     for row in records:
         greeting = re.search(r"(?im)^(?:hi|hello|dear) +([^,\n!?]+),", str(row.get("body") or ""))
         if greeting:
             first = hc.first_name(greeting[1], fallback="")
-            if first and first.casefold() != "there":
+            if first and first.casefold() != "there" and not hc.greeting_problem(f"Hi {first},"):
                 return first
     return ""
 
@@ -3990,7 +3990,7 @@ def touch2_item(rec: dict[str, Any], qitem: dict[str, Any] | None, *, stage: int
     tail = m.group(1) if m else f"Thanks,\n{op.get('first') or 'Maharsh'}\n\n{op.get('name')}, {op.get('postal')}\n{hc.OPT_OUT_LINE}"
     contact_matches = not qitem.get("to") or normalize_counterparty(qitem["to"]) == normalize_counterparty(rec["to"])
     first = recipient_first_name(rec, qitem if contact_matches else {})
-    greeting = first or "there"
+    greeting = first if first and not hc.greeting_problem(f"Hi {first},") else "there"     # v6.2 step 3b: a role word is never a name
     if is_partner(rec):
         text = f"Hi {greeting},\n\nAre you still open to seeing deals in this market?"
     elif stage == 2 and rec.get("street"):

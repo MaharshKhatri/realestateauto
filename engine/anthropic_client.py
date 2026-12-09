@@ -317,6 +317,38 @@ def untrusted(label: str, text: str, cap: int = 8000) -> str:
     return f'<untrusted_data source="{name}">\n{body}\n</untrusted_data>'
 
 
+def day_limit(group: str, job: str, now: datetime, raw: dict[str, Any], tot: dict[str, float]) -> float:
+    """Today's total-spend line this group may reach: the paced cap less the SMS-reply and e-mail-reply reserves it may not touch."""
+    daily = paced_cap(now, tot)
+    if (group, job) != (SMS_REPLY_GROUP, SMS_REPLY_JOB):
+        day = et_day(now)
+        sms_used = sum(float(row.get("cost") or row.get("reserve") or 0)
+                       for row in [*raw["events"], *raw["open"].values()]
+                       if row.get("day") == day and (row.get("group"), row.get("job")) == (SMS_REPLY_GROUP, SMS_REPLY_JOB))
+        daily -= max(0., min(SMS_REPLY_RESERVE_USD, daily * .15) - sms_used)
+    if group != "negotiator" and (group, job) != (SMS_REPLY_GROUP, SMS_REPLY_JOB):
+        # v6.2 (2026-12-09: underwriting spent $7.00 of $8.50 and every e-mail reply failed): replies keep their own share
+        neg_used = spent(now, group="negotiator")["day"]
+        daily -= max(0., min(REPLY_RESERVE_USD, paced_cap(now, tot) * .30) - neg_used)
+    return daily
+
+
+def headroom(group: str, job: str = "", now: datetime | None = None) -> float:
+    """What this group may still spend today under the same rules reserve() applies (daily line, reserves, group and research caps)."""
+    now = now or datetime.now(timezone.utc)
+    raw = _read()
+    tot = spent(now)
+    room = day_limit(group, job, now, raw, tot) - tot["day"]
+    if (gcap := GROUP_DAILY_CAPS.get(group)) is not None:
+        room = min(room, gcap - spent(now, group=group)["day"])
+    if group == SMS_REPLY_GROUP and job not in RESEARCH_JOBS_EXEMPT:
+        day = et_day(now)
+        research = sum(float(row.get("cost") or row.get("reserve") or 0) for row in [*raw["events"], *raw["open"].values()]
+                       if row.get("day") == day and row.get("group") == SMS_REPLY_GROUP and row.get("job") not in RESEARCH_JOBS_EXEMPT)
+        room = min(room, float(os.getenv("ANTHROPIC_RESEARCH_DAILY_USD", str(RESEARCH_JOB_CAP_USD))) - research)
+    return max(0.0, room)
+
+
 def reserve(model: str, group: str, job: str, worst: float, now: datetime | None = None) -> str:
     now = now or datetime.now(timezone.utc)
     purchased = now.astimezone(ET) >= CREDITS_EXPIRE
@@ -340,17 +372,7 @@ def reserve(model: str, group: str, job: str, worst: float, now: datetime | None
                 raise BudgetExceeded(f"purchased balance cap ${PURCHASED_CAP_USD:.2f} reached", kind="purchased_cap")
         elif tot["sprint"] + prior_spend() + worst > campaign_cap():
             raise BudgetExceeded(f"sprint cap ${SPRINT_CAP_USD:.2f} reached (${tot['sprint']:.2f} spent + ${worst:.3f} reserved)", kind="sprint_cap")
-        daily = paced_cap(now, tot)
-        if (group, job) != (SMS_REPLY_GROUP, SMS_REPLY_JOB):
-            day = et_day(now)
-            sms_used = sum(float(row.get("cost") or row.get("reserve") or 0)
-                           for row in [*raw["events"], *raw["open"].values()]
-                           if row.get("day") == day and (row.get("group"), row.get("job")) == (SMS_REPLY_GROUP, SMS_REPLY_JOB))
-            daily -= max(0., min(SMS_REPLY_RESERVE_USD, daily * .15) - sms_used)
-        if group != "negotiator" and (group, job) != (SMS_REPLY_GROUP, SMS_REPLY_JOB):
-            # v6.2 (2026-12-09: underwriting spent $7.00 of $8.50 and every e-mail reply failed): replies keep their own share
-            neg_used = spent(now, group="negotiator")["day"]
-            daily -= max(0., min(REPLY_RESERVE_USD, paced_cap(now, tot) * .30) - neg_used)
+        daily = day_limit(group, job, now, raw, tot)
         if tot["day"] + worst > daily:
             raise BudgetExceeded(f"daily cap ${daily:.2f} reached (${tot['day']:.2f} so far today)", kind="daily_cap")
         if group == SMS_REPLY_GROUP and job not in RESEARCH_JOBS_EXEMPT:

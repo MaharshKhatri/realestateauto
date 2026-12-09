@@ -1019,8 +1019,9 @@ def test_live_run_stops_when_the_ledger_has_no_room(uw, monkeypatch, capsys):
     write_queue(uw, [item("T1", ask=100000)])
     monkeypatch.setenv("ANTHROPIC_API_KEY", FAKE_ANTHROPIC)
     ac = uw.ac
-    rid = ac.reserve(ac.SONNET, "x", "y", 5.49)
-    ac.settle(rid, 5.49)
+    fill = round(ac.headroom("x") - 0.001, 3)                     # fill today's ledger up to what other work may use (the reply reserves stay held)
+    rid = ac.reserve(ac.SONNET, "x", "y", fill)
+    ac.settle(rid, fill)
     called = []
     monkeypatch.setattr(uw, "TRANSPORT", lambda *a: called.append(1))
     rc = uw.run(args(live=True), backend=fixture(uw))

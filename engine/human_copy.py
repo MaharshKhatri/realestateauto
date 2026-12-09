@@ -593,9 +593,26 @@ def word_count(text: str) -> int:
     return len(re.findall(r"[A-Za-z0-9$][A-Za-z0-9$,.'/&%-]*", text))
 
 
+_GREETING_ANY = re.compile(r"^\s*(?:hi|hello|hey|dear|good (?:morning|afternoon|evening))\b([^\n]{0,80})", re.I | re.M)
+_GREETING_BAD = re.compile(r"\b(?:partners?|buyers?|agents?)\b|<<<|>>>|[{}]", re.I)
+
+
+def greeting_problem(text: str) -> str:
+    """v6.2 step 3b ("Hi my buying partner,"): a greeting is a real first name or "Hi there,", never a role word, a template brace or a
+    raw display name. Empty = fine."""
+    for m in _GREETING_ANY.finditer(str(text or "")):
+        head = m.group(1).split(",")[0].split("!")[0]
+        if _GREETING_BAD.search(head):
+            return f"greeting is not a person's first name: {m.group(0).strip()[:60]!r} (use their first name or \"Hi there,\")"
+        break                                                          # only the opening greeting
+    return ""
+
+
 def lint(text: str, *, max_words: int = MAX_WORDS, sms: bool = False) -> list[str]:
     """Problems that make a message read as spam, AI or legalese. Empty list = ship it."""
     problems: list[str] = []
+    if greet := greeting_problem(text):
+        problems.append(greet)
     if "—" in text:
         problems.append("em-dash")
     attend = attendance_words(text)

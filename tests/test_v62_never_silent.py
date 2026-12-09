@@ -96,3 +96,13 @@ def test_the_sms_path_alerts_once_when_the_budget_stops_every_model(monkeypatch)
     assert out is None and calls == [1]                          # budget: no second model, nothing to send
     assert len(sent) == 1 and sent[0][0] == "14 Example Ave" and sent[0][1]["channel"] == "text"
     assert stuck and "AI budget (daily_cap)" in stuck[0][2]
+
+
+def test_headroom_matches_what_reserve_allows(tmp_path, monkeypatch):
+    monkeypatch.setenv("AI_LEDGER_PATH", str(tmp_path / "ledger.json"))
+    room = ac.headroom("underwrite", now=MON_10)
+    assert 0 < room < ac.DAILY_CAP_USD                                # the reply reserves are held back from other work
+    ac.settle(ac.reserve(ac.SONNET, "underwrite", "x", room - 0.01, MON_10), room - 0.01)
+    with pytest.raises(ac.BudgetExceeded):
+        ac.reserve(ac.SONNET, "underwrite", "x", 0.05, MON_10)
+    assert ac.reserve(ac.SONNET, "negotiator", "x", 0.05, MON_10)   # replies still have their share

@@ -405,8 +405,7 @@ def _seller(message, deal_id, history=()):
             deal["seller_net_alert_pending"] = True
         explicit_slot = ledger.slot(text, now, outreach_policy.zone_for(deal))
         previous_slot = deal.get("sms_walkthrough_slot")
-        confirmed = (explicit_slot and "?" not in text and re.search(
-            r"\b(?:works|good|fine|come|walk(?:through)?|available|open|see you|confirmed)\b", text, re.I))
+        confirmed = bool(explicit_slot and ledger.confirmed_slot(text, now, outreach_policy.zone_for(deal)))   # v6.2 step 3c: their day + time AND a yes
         new_confirmation = bool(confirmed and (not deal.get("sms_walkthrough_confirmed") or previous_slot != explicit_slot.isoformat()))
         if confirmed:
             deal.update(sms_walkthrough_slot=explicit_slot.isoformat(), sms_walkthrough_confirmed=True, priority=0)

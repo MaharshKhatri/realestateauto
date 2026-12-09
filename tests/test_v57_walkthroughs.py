@@ -47,7 +47,8 @@ def test_an_offer_with_no_answer_is_proposed_and_an_alternate_time_is_read(live)
     live.inbound("I can meet you at 1 or 130")
     wt.backfill(live.now[0])
     row = wt.get(key)
-    assert row["status"] == "confirmed" and datetime.fromisoformat(row["slot"]).astimezone(UTC) == THU_2PM - timedelta(hours=1)
+    # v6.2 step 3c: no day in their answer, so their time is read on our day as a PROPOSAL; confirmed needs their day + time and a yes
+    assert row["status"] == "proposed" and datetime.fromisoformat(row["slot"]).astimezone(UTC) == THU_2PM - timedelta(hours=1)
 
 
 def test_no_walker_at_t_minus_20h_sends_one_rescue_text_then_monday(live):

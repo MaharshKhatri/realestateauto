@@ -1298,7 +1298,7 @@ def run(args: argparse.Namespace, *, out: Callable[[str], None] = print, today: 
     if not ac.has_key() and backend is None:
         out("refused: ANTHROPIC_API_KEY is not set (scripts/set_anthropic_key.py)")
         return 2
-    room = ac.DAILY_CAP_USD - ac.spent()["day"]
+    room = ac.headroom(GROUP)                                     # v6.2: the reply reserves are not underwriting's to spend
     need = p["estimate_usd"]["batch" if args.batch else "standard"]
     out(f"{spend_line()}; this run needs about ${need:.2f}")
     if need > room:
