@@ -3163,3 +3163,27 @@ pytest                                      # tests
   number SMS-permitted in the SMS ledger (never one that said STOP); nothing texts by itself because of it. A `P1_BUYER_BLITZ` directive
   (`state/priority_directives.json`, `python -m engine.priority_directives --add ZIP --market "City, ST"`) stays active under 5 verified buyers: that city's
   buyer notes go first and the executive brief leads with it.
+
+- **v5.6, 2026-12-09** (`tests/test_v56_*.py`; one commit per item):
+  - **Metro / offers**: metro buyer blasts only at FLOOR_CONFIRMED with floor <= ceiling, once per 72 h, a $25K band (no ZIP, no walkthrough
+    time), one of three cold slots, behind `METRO_BLAST_ENABLED` / `AUTO_LOI_ENABLED` (default off). An offer letter only on a written request,
+    at or under our ceiling, never a number the seller already rejected. "Off the market" is DEAD unless the message says "back on".
+  - **Caps**: one rolling 24 h ledger per mailbox, `account_cap` on every send path (warm replies count too). The sender no longer reads a
+    slow cycle as a sleep (only a real suspend, wall vs monotonic clock, gets the settle), and after a send `drain_sends` keeps sending in the
+    same cycle through the same gates. `deploy/cloud_watchdog.py` mails "under-capacity:<mailbox>" from 2 PM ET on weekdays when a mailbox is
+    under half its cap with 50+ eligible.
+  - **Stops and texts**: a stop (Voice "stop", e-mail "not interested", "stop wasting my time", "no more", "remove me") is on the global list
+    and the deal DEAD before any alert; one [CALL-NOW] per (phone, house) per 6 h; Telnyx rejection codes are logged and only 40002 / 40300 /
+    40008 / 40012 / 40003 are brake strikes (`national_autopilot.py --sms-brake-report`); unattributed Voice texts are matched to our sent
+    Voice texts and agent phones; `core/script_loader.load` never hands a thread a half-imported sender. An automated text to a listing
+    agent's cell needs National DNC data at most 31 days old (`engine/national_dnc.py`, `python -m engine.national_dnc --load FILE`);
+    otherwise the row goes to the hand-send digest ("NOT DNC-SCRUBBED"), a registered number is stopped. With no FTC file loaded, every
+    automated listing-agent text goes to the hand-send list.
+  - **Negotiation**: buyer-first (`deal_ledger.BUYER_FIRST`): no written seller number above the best confirmed buyer number less $5K; with
+    none, ask the seller's net and pitch buyers. The seller's net is stored once (`engine/seller_net.py`): floor <= ceiling = [CALL-NOW]
+    with a spoken script, above = one polite pass and a 21-day check-in. Short sales (`engine/deal_signals.py`) never get an offer under the
+    lender's approval and become a call; a competing offer is a priority-1 call + push, never answered in writing alone. Facts already in
+    the thread are never asked again (`engine/zero_reask.py`). Buy-box replies pitch the two best warm matches, redacted.
+  - **Money call sheet** (`engine/money_sheet.py`, hook 8:15 AM ET): warm threads ranked by (ceiling - floor) x stage odds with a one-line
+    script, phones in full only in the self-mail; `/desk` shows the last four digits.
+  - Older fixtures run with buyer-first and the DNC scrub off (conftest `_pre_buyer_first`, `_pre_national_dnc`).
