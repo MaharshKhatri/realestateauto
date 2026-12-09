@@ -107,15 +107,11 @@ def record_reply(key, ident, result, mailbox, now):
     if result.ok or result.ambiguous:
         _update(key, ident, status="sent" if result.ok else "unknown", message_id=result.message_id,
                 mailbox=mailbox, sent_at=now.isoformat())
-        if result.ok:
-            from engine.anthropic_dispo_brain import dispatch_metro_buyer_blast
-            dispatch_metro_buyer_blast(key, now)
 
 
 def dispatch(key, ident, now):
     """Use the shared SMTP outbox, recovering uncertain delivery through Gmail Sent."""
     from engine.auto_negotiator import _na
-    from engine import anthropic_dispo_brain as brain
     na = _na()
     lock = desk_state.directory() / "offers" / f".{ident}.lock"
     with desk_state.lock(lock.parent / ".dispatch.lock", blocking=False) as waiting, desk_state.lock(lock, blocking=False) as acquired:
@@ -133,7 +129,6 @@ def dispatch(key, ident, now):
             intent = next((i for i in na.outbox_load()["intents"] if i["rfc_message_id"] == row["message_id"]), None)
             if intent and intent["status"] == "CONFIRMED_SENT":
                 _update(key, ident, status="sent", sent_at=intent.get("resolved_at_utc") or now.isoformat())
-                brain.dispatch_metro_buyer_blast(key, now)
                 return "sent"
             if intent and intent["status"] in na.UNRESOLVED:
                 return "pending"
@@ -187,7 +182,6 @@ def dispatch(key, ident, now):
         na.outbox_update(intent["intent_id"], now, status="CONFIRMED_SENT", resolved_at_utc=na.utc_iso(now))
         _update(key, ident, status="sent", sent_at=now.isoformat())
         na._append_log(extra["log_entry"], na.LOG_PATH)
-        brain.dispatch_metro_buyer_blast(key, now)
         return "sent"
 
 

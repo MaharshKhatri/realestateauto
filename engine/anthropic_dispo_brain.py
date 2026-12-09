@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import re
 from datetime import datetime, timedelta, timezone
@@ -14,7 +15,9 @@ from engine import deal_underwriting, desk_alerts, desk_dispatch, desk_state, di
 from engine.auto_negotiator import _na
 from scripts import import_research_pack as packs
 
+LOGGER = logging.getLogger(__name__)
 TIER1_AUTO_CONFIDENCE = 0.85
+METRO_BLAST_GAP = timedelta(hours=72)          # v5.6: one metro buyer blast per deal per 72 hours
 
 _TIER1_DISCOVERY_RE = re.compile(
     r"(?i)\b(?:vacant|occupied|occupancy|rent(?:al|ed|s)?|tenant|lease|roof|hvac|furnace|ac\b|a/c|plumbing|electrical|"
@@ -561,24 +564,49 @@ def _metro_teaser(deal, price, now):
             "I can then share the address, photos and walkthrough details.")
 
 
+def our_ceiling(deal):
+    """The most an end buyer pays for the house on our own underwriting (flip, rental or flex exit); 0 when unknown."""
+    under = deal.get("underwriting") or {}
+    return max((deal_underwriting.amount(under.get(k)) for k in ("flip_max", "rental_max", "flex_buyer_max")), default=0.)
+
+
+def metro_blast_block(deal, now):
+    """Why a metro buyer blast may NOT fire for this deal right now ("" = it may).
+
+    v5.6: only once the seller's floor is confirmed (stage FLOOR_CONFIRMED or later, never DEAD / closed), that floor is at or
+    under our ceiling, and no blast went out for the deal in the last 72 hours. Nothing else (an offer letter, an SMS reply,
+    a portal e-mail) can start one."""
+    if not deal or not ledger.property_record(deal):
+        return "no_property_record"
+    stage = deal.get("stage")
+    if stage in {"DEAD", "ASSIGNED_CLOSED"}:
+        return "closed_or_dead"
+    if stage not in ledger.STAGES[ledger.STAGES.index("FLOOR_CONFIRMED"):ledger.STAGES.index("ASSIGNED_CLOSED")]:
+        return "stage_before_floor_confirmed"
+    floor = deal_underwriting.amount((deal.get("facts") or {}).get("price_floor"))
+    if not floor:
+        return "no_seller_floor"
+    ceiling = our_ceiling(deal)
+    if not ceiling or floor > ceiling:
+        return "seller_floor_above_ceiling"
+    last = _na().parse_iso(deal.get("metro_blast_last"))
+    if last and now - last < METRO_BLAST_GAP:
+        return "blast_within_72h"
+    return ""
+
+
 def dispatch_metro_buyer_blast(deal_id, now):
-    """Stage every verified match immediately for the paced shared dispatcher."""
+    """Stage every verified match for the paced shared dispatcher, behind metro_blast_block()."""
     from engine import ai_negotiator
     na = _na()
     deal = ledger.doc()["deals"].get(deal_id)
-    if not deal or not ledger.property_record(deal) or deal.get("stage") in {"DEAD", "ASSIGNED_CLOSED"}:
+    if reason := metro_blast_block(deal, now):
+        LOGGER.info("metro blast skipped for deal %s: %s", deal_id, reason)
         return 0
     if ai_negotiator.state_info(str(deal.get("state") or ""), deal)["buyer_marketing"] != "allowed":
+        LOGGER.info("metro blast skipped for deal %s: buyer_marketing_not_allowed", deal_id)
         return 0
     price = _target_price(deal, now)
-    facts = deal.get("facts") or {}
-    floor = deal_underwriting.amount(facts.get("price_floor"))
-    fee = max(5000, min(15000, deal_underwriting.amount(deal.get("assignment_target") or 8000)))
-    workable_floor = deal.get("stage") == "FLOOR_CONFIRMED" and floor and price and price >= floor + fee
-    if not (workable_floor or deal.get("stage") in {"WALKTHROUGH_OPEN", "WALKTHROUGH_BOOKED", "UNDER_CONTRACT"}
-            or deal.get("sms_walkthrough_confirmed") or deal.get("offer_engaged") or deal.get("offer_letters_sent")
-            or deal.get("motivated_seller")):
-        return 0
     registry_rows = registry()
     partners = [{**row, "email": row.get("email") or row.get("to")} for row in na.load_partner_queue()
                 if not row.get("held") and not row.get("hand_only")]
@@ -651,6 +679,8 @@ def dispatch_metro_buyer_blast(deal_id, now):
             subject = f"Cash investor lead in {market_label(deal)}"
             ledger.enqueue(current, "metro_pitch", email, body, "metro", lane=0, subject=subject)
             count += 1
+        if count:
+            current["metro_blast_last"] = now.isoformat()
         if len(found) < 5 and (deal.get("city") or deal.get("market")):
             current.setdefault("metro_discovery_due", now.isoformat())
     return count
@@ -980,8 +1010,7 @@ def tick(now, *, dry=False, limit=3):
                     current["underwriting"]=value
                 current["ev"]=ledger.score(current,now)
                 summary["pitches"] += pitch(current,contacts,now)
-            if value or current.get("metro_blast_at"):
-                summary["pitches"] += dispatch_metro_buyer_blast(key, now)
+            summary["pitches"] += dispatch_metro_buyer_blast(key, now)       # the one place a blast starts; the gate decides
             for buyer in current.get("buyers",{}).values():
                 closing_packet.generate(current,buyer,now)
         update_directives(ledger.doc()["deals"].values())

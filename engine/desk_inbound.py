@@ -111,7 +111,6 @@ def ingest_relay(inb, now):
         from engine.sms_negotiator import _counter
         if offer_letter.eligible(current, copy) and (price := _counter(current, copy, now)):
             offer_letter.enqueue(key, current.get("agent_email"), price, now)
-        brain.dispatch_metro_buyer_blast(key, now)
     else:
         brain.handoff_contract(key, who, now)
     return True
@@ -225,5 +224,4 @@ def observe(inb, rec, history, now, *, triaged=None):
     if role == "buyer":
         anthropic_dispo_brain.handoff_contract(key, inb.sender, now)
         return bool(d.get("buyers", {}).get(inb.sender, {}).get("withdrawn"))
-    anthropic_dispo_brain.dispatch_metro_buyer_blast(key, now)
     return d.get("stage") == "DEAD"

@@ -684,7 +684,6 @@ def handle(gateway, envelope):
                 if ident and offer_letter.dispatch(reply.deal_id, ident, gateway.clock()) in {"sent", "already_sent"}:
                     reply.options = (f"I just emailed the non-binding ${reply.offer_price:,} cash offer to {reply.offer_email}. Please let me know what the seller thinks.",)
                     reply.emailed = True
-            brain.dispatch_metro_buyer_blast(reply.deal_id, gateway.clock())
         context = deals.get(reply.deal_id, {})
         disclose = not is_buyer or photo_packer.confirmed(context, phone)
         context = ledger.doc()["deals"].get(reply.deal_id, context)
