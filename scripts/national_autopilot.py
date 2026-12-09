@@ -4769,7 +4769,7 @@ class Caffeine:
 # command (`RUNNER_HOOK_BRAIN_30M=scripts/autonomous_brain.py --tick`). Each hook runs as its own process: a crash or a hang never touches the sender.
 HOOK_MODULES = ("engine/ceo_negotiator.py", "engine/ceo_research_tools.py", "engine/emd_tracker.py", "engine/executive_digest.py",
                 "engine/public_data_enricher.py", "engine/free_lead_sourcing.py", "scripts/sms_followups.py", "engine/priority_directives.py",
-                "engine/money_sheet.py")
+                "engine/money_sheet.py", "engine/desk_digest.py")
 HOOKS: dict[str, dict[str, Any]] = {
     "brain_30m": {"regime": "business", "every": 30},
     "emd_check": {"regime": "business", "every": 60},
@@ -4777,6 +4777,8 @@ HOOKS: dict[str, dict[str, Any]] = {
     "queue_refill": {"regime": "off", "every": 240},
     "brain_strategy": {"at": ((22, 0), (5, 30))},               # the overnight strategy cycle
     "money_sheet": {"at": ((8, 15),)},                          # v5.6: the daily money call sheet
+    "desk_digest": {"regime": "business", "every": 60},         # v5.7: the hourly [DESK-DIGEST] (mailed only when something came in)
+    "desk_digest_night": {"regime": "off", "every": 60},
 }
 STRATEGY_WINDOW = timedelta(minutes=90)
 HOOKS_ENABLED = True                    # tests turn it off
