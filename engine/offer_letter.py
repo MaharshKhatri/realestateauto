@@ -157,7 +157,8 @@ def dispatch(key, ident, now):
         preferred = thread.get("mailbox") or (deal.get("seller_thread") or {}).get("mailbox")
         health = na.mailbox_read_health(st, now)
         choices = [a for a in na.load_accounts() if a.user and a.password and not na.pause_active(st, now, a.id)
-                   and health.get(a.id, {}).get("healthy", True) and mailbox_pool.ready(a, st, now)]
+                   and health.get(a.id, {}).get("healthy", True) and mailbox_pool.ready(a, st, now)
+                   and not na.daily_cap_block(a, st, now)]                    # v5.6: an offer letter uses the mailbox's 24 h cap
         if not choices:
             return "pending"
         account = min(choices, key=lambda a: (a.id != preferred, na.sent_in_last(st, now, account=a.id) /

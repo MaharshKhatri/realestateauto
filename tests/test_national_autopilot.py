@@ -343,9 +343,13 @@ def test_the_daily_cap_is_25_in_a_rolling_24_hours(na):
                                                   "to": f"u{i}@old.example.com", "subject": f"s{i}", "status": "sent"} for i in range(na.DAILY_CAP)]})
     out = na.tick_send(SAT, queue=queue)
     assert na.DAILY_CAP == 25 and out["action"] == "wait" and "25 cold sends" in out["why"] and na.sent_mail == []
-    # replies inside a thread are not cold sends
+    # v5.6 item 10: replies inside a thread use the same rolling 24-hour mailbox cap (Dec 8: the primary sent 37 against 28)
     na.atomic_write_json(na.LOG_PATH, {"sends": [{"timestamp": (now - timedelta(hours=1 + i * 0.3)).strftime("%Y-%m-%dT%H:%M:%SZ"),
                                                   "to": f"u{i}@old.example.com", "subject": f"Re: s{i}", "status": "sent"} for i in range(na.DAILY_CAP)]})
+    assert na.tick_send(SAT, queue=queue)["action"] == "wait" and na.sent_mail == []
+    assert na.sent_in_last(na.load_state(), now) == 0                     # still not COLD sends (the cold / warm split is unchanged)
+    na.atomic_write_json(na.LOG_PATH, {"sends": [{"timestamp": (now - timedelta(hours=1 + i * 0.3)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                                  "to": f"u{i}@old.example.com", "subject": f"Re: s{i}", "status": "sent"} for i in range(na.DAILY_CAP - 1)]})
     assert na.tick_send(SAT, queue=queue)["action"] == "sent"
 
 
@@ -2134,8 +2138,9 @@ def test_unanswered_followups_never_starve_fresh_deals(na, monkeypatch):
         t += timedelta(minutes=10)
     st = na.load_state()
     kinds = [r.get("kind") or "deal" for r in st["sends"][12:]]
-    assert kinds.count("deal") == 25
-    assert kinds.count("touch2") == 12
+    # v5.6 item 10: follow-ups and fresh deals share the mailbox's one 24-hour cap (25): fresh deals keep most of it
+    assert len(kinds) == 25
+    assert kinds.count("deal") >= 17 and kinds.count("touch2") >= 1
 
 
 def test_unanswered_lane_uses_its_own_cap_without_fresh_deals(na, monkeypatch):

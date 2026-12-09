@@ -115,7 +115,8 @@ def next_item(state, queue, indexes, accounts, now, *, inbox=None):
     if na.touch2_paused(now):
         return None
     available = {a.id: a for a in accounts if a.id in indexes
-                 and used_today(state, now, a.id) < UNANSWERED_FOLLOWUP_CAP_PER_ACCOUNT}
+                 and used_today(state, now, a.id) < UNANSWERED_FOLLOWUP_CAP_PER_ACCOUNT
+                 and not na.daily_cap_block(a, state, now)}            # v5.6: follow-ups use the mailbox's one 24 h cap too
     if not available:
         return None
     rows = na.all_sends(state)

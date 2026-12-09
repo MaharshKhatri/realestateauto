@@ -1085,7 +1085,7 @@ class ReplyResult:
     body: str = ""
 
 
-TIMING = ("3-minute gap", "outside the send window", "waking from sleep")
+TIMING = ("3-minute gap", "outside the send window", "waking from sleep", "24-hour cap reached")
 
 
 def reply_subject(subject: str) -> str:
@@ -1135,7 +1135,7 @@ def recent_manual_or_outbound_guard(
 
 
 def check_reply(inb: Inbound, body: str, *, rec: dict[str, Any] | None, io: Any, st: dict[str, Any], now: datetime, auto: bool, state: str | None = None,
-                price_ok: bool = False, phone_ok: bool = False, clarification: bool = False, unlocked=()) -> ReplyResult:
+                price_ok: bool = False, phone_ok: bool = False, clarification: bool = False, unlocked=(), capped: bool | None = None) -> ReplyResult:
     """Every send-time gate for one reply. `auto` makes it stricter (price-free, send window, mailbox not paused); a manual reply keeps 8 AM-8 PM ET."""
     na = _na()
     res = ReplyResult(True, to=inb.sender, subject=reply_subject(inb.subject), body=body)
@@ -1217,6 +1217,9 @@ def check_reply(inb: Inbound, body: str, *, rec: dict[str, Any] | None, io: Any,
         if anti := recent_manual_or_outbound_guard(inb, external=external, now=now):
             bad.append(anti)
     replies = [m for m in external if m[0] >= since and re.match(r"(?i)\s*re\s*:", str(m[2] or ""))]
+    if (auto if capped is None else capped) and acct is not None and (why := na.daily_cap_block(
+            acct, st, now, gmail_external=sum(1 for m in external if m[0] >= since))):
+        bad.append(why)                                    # v5.6: an automated or scheduled reply uses the mailbox's one 24 h cap
     if len(replies) >= REPLY_CAP_24H:
         bad.append(f"mailbox reply cap reached ({len(replies)} replies in 24 h, limit {REPLY_CAP_24H})")
     last = max((m[0] for m in external), default=None)
@@ -1291,7 +1294,8 @@ def send_reply(inb: Inbound, body: str, *, io: Any, st: dict[str, Any], idx: Thr
             body = with_footer(reduced, state=stt, account=io.account(inb.mailbox))
     try:
         res = check_reply(inb, body, rec=rec, io=io, st=st, now=now, auto=auto, state=state, price_ok=price_ok, phone_ok=phone_ok,
-                          clarification=scenario == "AI_CLARIFY_PROPERTY" and not attachments and not price_ok, unlocked=unlocked)
+                          clarification=scenario == "AI_CLARIFY_PROPERTY" and not attachments and not price_ok, unlocked=unlocked,
+                          capped=auto or scenario == "SCHEDULED_MANUAL")
     except (OSError, imaplib.IMAP4.error):
         return ReplyResult(False, retry=True, problems=["mailbox evidence temporarily unreadable"])
     if dry_run or not res.ok:

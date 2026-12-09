@@ -904,6 +904,29 @@ def sent_in_last(st: dict[str, Any], now: datetime, hours: float = 24.0, log_pat
     return n
 
 
+def mailbox_sends_24h(st: dict[str, Any], now: datetime, account: str, hours: float = 24.0, log_path: Path = LOG_PATH) -> int:
+    """v5.6: EVERY external e-mail this mailbox sent in the rolling window, whatever path sent it: cold first touches, Touch-2,
+    priority-desk replies, metro buyer pitches, offer letters, AI / scheduled replies. One ledger per mailbox (state + the log;
+    unconfirmed sends count), so no path can take the mailbox past account_cap (Dec 8: the primary sent 37 against 28)."""
+    since = now.astimezone(timezone.utc) - timedelta(hours=hours)
+    own = {a.user.lower() for a in load_accounts() if a.user}
+    n = 0
+    for r in all_sends(st, log_path):
+        status = str(r.get("status") or "")
+        if (r["_ts"] >= since and rec_account(r) == account and str(r.get("to") or "").lower() not in own
+                and (_is_sent_status(status) or status.startswith("bounced") or status == "sending")):
+            n += 1
+    return n
+
+
+def daily_cap_block(account: Account, st: dict[str, Any], now: datetime, *, gmail_external: int = 0) -> str:
+    """"" when this mailbox may send one more external e-mail now; else why not. `gmail_external` = the external messages its Gmail
+    Sent shows for the last 24 h (the operator's own hand-sent mail is in the same Gmail budget)."""
+    used = max(mailbox_sends_24h(st, now, account.id), int(gmail_external or 0))
+    cap = account_cap(account, st, now)
+    return f"{account.id} 24-hour cap reached ({used}/{cap} sends of every kind)" if used >= cap else ""
+
+
 def known_recipients(st: dict[str, Any], queue: list[dict[str, Any]], log_path: Path = LOG_PATH) -> dict[str, dict[str, Any]]:
     """address -> {"subject", "street", "ts"} of everyone we ever sent a national deal e-mail to (the reply poller's address book)."""
     book: dict[str, dict[str, Any]] = {}
@@ -2248,7 +2271,7 @@ def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: d
     if not unpaused:
         return {"action": "wait", "why": "no authenticated sending domain is available"}
     caps = {a.id: account_cap(a, st, now) for a in unpaused}
-    used = {a.id: sent_in_last(st, now, account=a.id) for a in unpaused}
+    used = {a.id: max(sent_in_last(st, now, account=a.id), mailbox_sends_24h(st, now, a.id)) for a in unpaused}   # v5.6: one ledger
     partner_used_by = {a.id: sent_in_last(st, now, track="partner", account=a.id) for a in unpaused}
     gap_wait = {a.id: parse_iso(acct_state(st, a.id).get("next_send_after")) for a in unpaused}
     unread = {a.id for a in unpaused if not read_since_wake(st, a.id, now)}
@@ -2298,7 +2321,7 @@ def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: d
             )
         else:
             ext_cold = ix.count_24h_external
-        used[a.id] = max(used[a.id], ext_cold)
+        used[a.id] = max(used[a.id], ext_cold, ix.count_24h_external)        # v5.6: replies and hand sends use the same 24 h cap
     usable = [a for a in usable if used[a.id] < caps[a.id]]
     if not usable:
         st["idle_check_after"] = utc_iso(now + timedelta(minutes=2))
@@ -5478,7 +5501,7 @@ def tick_priority_desk(now, st):
     fragile = fragile_ids(st, accounts, now)
     reads = mailbox_read_health(st, now, accounts)
     caps = {a.id: account_cap(a, st, now) for a in accounts}
-    used = {a.id: sent_in_last(st, now, account=a.id) for a in accounts}
+    used = {a.id: max(sent_in_last(st, now, account=a.id), mailbox_sends_24h(st, now, a.id)) for a in accounts}   # v5.6: one ledger
     choices = [a for a in accounts if a.id not in fragile and used[a.id] < caps[a.id]
                and reads[a.id]["healthy"] and not pause_active(st, now, a.id) and mailbox_pool.ready(a, st, now)
                and read_since_wake(st, a.id, now)
@@ -5493,9 +5516,7 @@ def tick_priority_desk(now, st):
                 continue
             if sent.latest and (now - sent.latest).total_seconds() < MANUAL_GAP_SECONDS:
                 continue
-            used[account.id] = max(used[account.id], sum(
-                not subject.lstrip().lower().startswith(("re:", "fwd:", "fw:")) for _, subject in sent.external_24h
-            ) if sent.external_24h else sent.count_24h_external)
+            used[account.id] = max(used[account.id], sent.count_24h_external)          # v5.6: every external send counts
             if used[account.id] < caps[account.id]:
                 verified.append(account)
         if verified:

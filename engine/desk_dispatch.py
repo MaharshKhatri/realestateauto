@@ -117,7 +117,7 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False):
         account = next((x for x in choices if not cold or used.get(x.id, 0) < caps.get(x.id, 0)   # cold buyer mail uses the cold cap
                         and mailbox_pool.ready(x, state, now)
                         and mailbox_pool.domain_room(x.user, dest, state.get("sends", []), now)), None)
-        if not account:
+        if not account or na.daily_cap_block(account, state, now):              # v5.6: replies use the same 24 h cap
             continue
         b = d.get("buyers", {}).get(dest)
         seller = dest == d.get("agent_email")
