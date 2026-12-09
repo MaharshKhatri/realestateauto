@@ -14,6 +14,7 @@ def ledger(tmp_path, monkeypatch):
     monkeypatch.setenv("AI_LEDGER_PATH", str(tmp_path / "ledger.json"))
     monkeypatch.setenv("AI_PRIOR_SPEND_USD", "0")
     monkeypatch.setattr(ac, "paced_cap", lambda now, tot: 25.0)
+    monkeypatch.setattr(ac, "REPLY_RESERVE_USD", 0.0)                 # v6.2 e-mail reply reserve: tested in test_v62_reply_budget_reserve
 
 
 def test_constant():
@@ -34,4 +35,5 @@ def test_reserve_never_exceeds_fifteen_percent_of_a_small_day(tmp_path, monkeypa
     monkeypatch.setenv("AI_LEDGER_PATH", str(tmp_path / "ledger.json"))
     monkeypatch.setenv("AI_PRIOR_SPEND_USD", "0")
     monkeypatch.setattr(ac, "paced_cap", lambda now, tot: 5.0)          # 15% = $0.75 held back, not $3
+    monkeypatch.setattr(ac, "REPLY_RESERVE_USD", 0.0)
     assert ac.reserve(ac.HAIKU, "other", "job", 4.24, now=NOW)

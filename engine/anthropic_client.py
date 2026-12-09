@@ -74,6 +74,9 @@ SMS_REPLY_GROUP = "disposition"
 SMS_REPLY_JOB = "sms_negotiator"
 SMS_REPLY_RESERVE_USD = 3.00                                     # v5.6 (was .50): held back for SMS replies, at most 15% of the day's paced cap
 GROUP_DAILY_CAPS = {"negotiator": 3.25, "brain": 2.25}           # soft split of the daily cap so neither can starve the other
+REPLY_RESERVE_USD = 2.50                                         # v6.2: held back for e-mail replies (group "negotiator"), at most 30% of the day's paced cap
+RESEARCH_JOB_CAP_USD = 2.50                                      # v6.2: deal-research underwriting (group "disposition", not the SMS replies) per Eastern day
+RESEARCH_JOBS_EXEMPT = frozenset({SMS_REPLY_JOB, "inbound_media", "buyer_photo_privacy"})   # reply-path work in the disposition group
 CREDITS_EXPIRE = datetime(2026, 12, 17, 18, 30, tzinfo=ET)       # the sprint's cutoff, 30 minutes before the promotional credit ends (7:00 PM ET)
 PURCHASED_CAP_USD = 8.82                                         # the purchased balance: touched only with AI_ALLOW_PURCHASED_BALANCE=1
 FAST_MODEL, DEEP_MODEL = HAIKU, OPUS
@@ -344,8 +347,20 @@ def reserve(model: str, group: str, job: str, worst: float, now: datetime | None
                            for row in [*raw["events"], *raw["open"].values()]
                            if row.get("day") == day and (row.get("group"), row.get("job")) == (SMS_REPLY_GROUP, SMS_REPLY_JOB))
             daily -= max(0., min(SMS_REPLY_RESERVE_USD, daily * .15) - sms_used)
+        if group != "negotiator" and (group, job) != (SMS_REPLY_GROUP, SMS_REPLY_JOB):
+            # v6.2 (2026-12-09: underwriting spent $7.00 of $8.50 and every e-mail reply failed): replies keep their own share
+            neg_used = spent(now, group="negotiator")["day"]
+            daily -= max(0., min(REPLY_RESERVE_USD, paced_cap(now, tot) * .30) - neg_used)
         if tot["day"] + worst > daily:
             raise BudgetExceeded(f"daily cap ${daily:.2f} reached (${tot['day']:.2f} so far today)", kind="daily_cap")
+        if group == SMS_REPLY_GROUP and job not in RESEARCH_JOBS_EXEMPT:
+            day = et_day(now)
+            research = sum(float(row.get("cost") or row.get("reserve") or 0)
+                           for row in [*raw["events"], *raw["open"].values()]
+                           if row.get("day") == day and row.get("group") == SMS_REPLY_GROUP and row.get("job") not in RESEARCH_JOBS_EXEMPT)
+            cap = float(os.getenv("ANTHROPIC_RESEARCH_DAILY_USD", str(RESEARCH_JOB_CAP_USD)))
+            if research + worst > cap:
+                raise BudgetExceeded(f"research underwriting daily cap ${cap:.2f} reached (${research:.2f} so far today)", kind="research_cap")
         gcap = GROUP_DAILY_CAPS.get(group)
         if gcap is not None and grp["day"] + worst > gcap:
             raise BudgetExceeded(f"{group} daily cap ${gcap:.2f} reached (${grp['day']:.2f} so far today)", kind="group_cap")
