@@ -12,7 +12,7 @@ from difflib import SequenceMatcher
 
 from engine import (
     ai_negotiator, anthropic_client as ac, anthropic_dispo_brain as brain, deal_ledger as ledger, deal_signals,
-    deal_underwriting, desk_alerts, desk_state, media_analyzer, offer_letter, outreach_policy, photo_packer, seller_net, sms_copy,
+    deal_underwriting, desk_alerts, desk_state, media_analyzer, offer_letter, outreach_policy, photo_packer, seller_net, sms_copy, zero_reask,
     sms_transport as transport,
 )
 from engine.sms_gateway import InboundMessage, classify_inbound_text
@@ -126,6 +126,8 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False):
             return "claims local partners or a partner license we can't verify"
         if buyer and NO_DEAL.search(body):
             return "tells a buyer we have no deal (v5.6: pitch the matches or save the buy box)"
+        if not buyer and zero_reask.reask(body, [row["body"] for row in history if row["direction"] == "in"] + [inbound], facts):
+            return "asks for a fact the thread already gave"
         if local:
             return ""
         if buyer and not fixed and (EMAIL.search(body) or media_analyzer.URL.search(body)

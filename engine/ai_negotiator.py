@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from engine import anthropic_client as ac, deal_ledger, deal_signals, media_analyzer, seller_net
+from engine import anthropic_client as ac, deal_ledger, deal_signals, media_analyzer, seller_net, zero_reask
 from engine import auto_negotiator as an
 from engine import negotiator_spec as spec
 from engine import push_notify
@@ -1501,6 +1501,11 @@ def _questions(text):
 def distinct_questions(body, history, known):
     """Remove questions already asked or answered in this exact conversation."""
     previous = [q for row in history if row["from"] == "operator" for q in _questions(row["text"])]
+    told = {}                                                   # v5.6 zero re-ask: facts the other side already stated anywhere in the thread
+    for row in history:
+        if row.get("from") != "operator":
+            told.update({k: v for k, v in deal_ledger.facts(str(row.get("text") or "")).items() if v})
+    known = {**told, **(known or {})}
     normalize = lambda q: " ".join(re.findall(r"[a-z0-9]+", q.lower()))
     old = {normalize(q) for q in previous}
     topics = {key for key, pat in _TOPICS.items() if any(re.search(pat, q, re.I) for q in previous)}
@@ -2040,6 +2045,10 @@ def send_due(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[str, A
         sources = [inb.text, *item.get("grounding", ())]
         if "grounding" not in item:
             sources.extend(m.get("text", "") for m in thread_history(io, inb))
+        deal_facts = (deal_ledger.doc()["deals"].get(deal_ledger.identifier(str(rec.get("street") or ""), str(rec.get("state") or "")), {})
+                      .get("facts") or {}) if rec.get("street") else {}
+        if fact := zero_reask.reask(raw, sources, deal_facts):     # v5.6: never ask for a fact the thread already gave
+            problems.append(f"asks for a fact the thread already gave ({fact})")
         for gate in (grounding(item["body"], sources), v10_claims(raw),
                      v9_copy(raw, body, track=track, street=str(rec.get("street") or ""),
                              phone_ok=bool(item.get("allow_phone")) and all(m.group(0) == BUSINESS_PHONE for m in an._PHONE.finditer(raw)),
