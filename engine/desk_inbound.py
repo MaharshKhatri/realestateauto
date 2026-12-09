@@ -1,7 +1,7 @@
 """Tie a real inbound message to one deal before it can change or release anything."""
 import re
 
-from engine import anthropic_client as ac, bandit_optimizer, deal_ledger as ledger, desk_state, dispo_research, seller_net
+from engine import anthropic_client as ac, bandit_optimizer, deal_ledger as ledger, deal_signals, desk_state, dispo_research, seller_net
 from engine.auto_negotiator import core_text
 from engine import media_analyzer
 from engine.outreach_policy import clean
@@ -103,6 +103,7 @@ def ingest_relay(inb, now):
         if role == "seller":
             if ledger.facts(copy).get("price_floor") and seller_net.decide(current, inb.date)["kind"] == "call_now":   # v5.6
                 current["seller_net_alert_pending"] = True
+            deal_signals.flag(current, deal_signals.observe(current, copy, inb.date, inb.message_id))
             if previous:
                 current["seller_thread"] = previous
             if MOTIVATED.search(copy):
@@ -112,6 +113,7 @@ def ingest_relay(inb, now):
     if role == "seller":
         from engine.sms_negotiator import _counter, send_seller_net_alert
         send_seller_net_alert(key)
+        deal_signals.send_pending(key)
         if (price := _counter(current, copy, now)) and offer_letter.eligible(current, copy, price):
             offer_letter.enqueue(key, current.get("agent_email"), price, now)
     else:
@@ -206,6 +208,7 @@ def observe(inb, rec, history, now, *, triaged=None):
             from engine import outreach_policy
             if ledger.facts(core).get("price_floor") and seller_net.decide(d, inb.date)["kind"] == "call_now":   # v5.6: their net -> call
                 d["seller_net_alert_pending"] = True
+            deal_signals.flag(d, deal_signals.observe(d, core, inb.date, inb.message_id))
             if MOTIVATED.search(core):
                 d.update(motivated_seller=True, priority=0)
             when = ledger.slot(core, inb.date, outreach_policy.zone_for(d))
@@ -217,6 +220,7 @@ def observe(inb, rec, history, now, *, triaged=None):
     if role != "buyer":
         from engine.sms_negotiator import send_seller_net_alert
         send_seller_net_alert(key)
+        deal_signals.send_pending(key)
     if d.get("agent_phone"):
         from engine import sms_transport
         sms_transport.bind(d["agent_phone"],key,"seller",d.get("agent_email",""))

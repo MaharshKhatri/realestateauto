@@ -11,7 +11,7 @@ from datetime import datetime, timedelta
 from difflib import SequenceMatcher
 
 from engine import (
-    ai_negotiator, anthropic_client as ac, anthropic_dispo_brain as brain, deal_ledger as ledger,
+    ai_negotiator, anthropic_client as ac, anthropic_dispo_brain as brain, deal_ledger as ledger, deal_signals,
     deal_underwriting, desk_alerts, desk_state, media_analyzer, offer_letter, outreach_policy, photo_packer, seller_net, sms_copy,
     sms_transport as transport,
 )
@@ -317,6 +317,8 @@ def _seller(message, deal_id, history=()):
                 if facts.get("price_floor") and ledger.STAGES.index(deal["stage"]) < ledger.STAGES.index("FLOOR_CONFIRMED"):
                     deal["stage"] = "FLOOR_CONFIRMED"
                 deal["priority"] = 0
+        signals = deal_signals.observe(deal, text, now, event)                     # v5.6: short sale -> a call
+        deal_signals.flag(deal, signals)
         net = seller_net.decide(deal, now) if learned.get("price_floor") else {"kind": ""}   # v5.6: their net -> call or one polite pass
         if net["kind"] == "call_now":
             deal["seller_net_alert_pending"] = True
@@ -422,6 +424,9 @@ def _seller(message, deal_id, history=()):
                    "I'm still interested as a cash backup if there's room on price. Would the seller keep the offer on file?")
         return Reply(options, deal_id, offer_email=offer_email, offer_price=value), facts
     if value and ready and not explicit_slot and not (_SHOWINGTIME.search(text) or _LICENSE.search(text) or _CALL_REQUEST.search(text)):
+        if deal_signals.price_block(deal, value):              # v5.6: a short sale: no number under (or before) the lender's approval
+            return Reply((" ".join(filter(None, (opening, "Since it's a short sale, what's the lowest number the lender has approved?"))),),
+                         deal_id), facts
         if ledger.buyer_first_block(deal, value):              # v5.6 buyer-first: no confirmed buyer number (less our fee) behind it -> no number
             mark_buyers_first(deal_id, now)
             return Reply((" ".join(filter(None, (opening, ledger.buyer_first_reply(deal)))),), deal_id), facts
@@ -711,6 +716,7 @@ def handle(gateway, envelope):
                 return
             reply, facts = _seller(message, selected["id"], history)
             send_seller_net_alert(selected["id"])               # v5.6: outside the ledger lock
+            deal_signals.send_pending(selected["id"])
         elif is_buyer or not sellers and (brain.has_buy_box(message.text) or re.search(
             r"\b(?:deals|investor)\b", message.text, re.I
         )):

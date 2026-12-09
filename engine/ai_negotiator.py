@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from engine import anthropic_client as ac, deal_ledger, media_analyzer, seller_net
+from engine import anthropic_client as ac, deal_ledger, deal_signals, media_analyzer, seller_net
 from engine import auto_negotiator as an
 from engine import negotiator_spec as spec
 from engine import push_notify
@@ -1571,6 +1571,8 @@ def _fallback(c, verdict, rng, *, always=True):
     walk = f"Would {when} work for a walkthrough?"
     numbers, action = [], "SEND_PRICE_FREE_REPLY"
     wanted = _working_counter(c, price or known.get("price_floor")) if ready else None
+    if wanted and deal_signals.price_block(c.deal, wanted):    # v5.6: a short sale: never under (or before) the lender's approval
+        wanted = None
     buyer_first = bool(wanted and deal_ledger.buyer_first_block(c.deal, wanted))    # v5.6: no confirmed buyer number less our fee behind it
     if buyer_first:
         wanted = None

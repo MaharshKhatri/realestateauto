@@ -42,6 +42,9 @@ def ineligible_reason(deal, text, price=None):
         return "price_above_ceiling"
     if price in deal_ledger.rejected_prices(deal):
         return "price_already_rejected"
+    from engine import deal_signals
+    if reason := deal_signals.price_block(deal, price):        # v5.6: a short sale: never under the lender's approved figure
+        return reason
     return deal_ledger.buyer_first_block(deal, price)          # v5.6: a confirmed buyer number, less our $5K fee floor, backs every written offer
 
 
