@@ -34,7 +34,10 @@ def compact(value):
 
 def first_name(row):
     name = compact(row.get("first_name") or row.get("agent_name") or row.get("name"))
-    return name.split()[0].rstrip(",") if name else ""
+    token = name.split()[0].rstrip(",.") if name else ""
+    if len(token) <= 1:
+        return ""
+    return token.title() if token.isupper() else token
 
 
 def buyer_market(row):

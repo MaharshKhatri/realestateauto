@@ -41,7 +41,7 @@ CREATE INDEX IF NOT EXISTS desk_sms_phone ON desk_sms(phone, at);
 CREATE INDEX IF NOT EXISTS desk_sms_provider ON desk_sms(provider_id);
 CREATE INDEX IF NOT EXISTS desk_sms_day ON desk_sms(day, from_number, at);
 CREATE INDEX IF NOT EXISTS desk_sms_number ON desk_sms(from_number, at);"""
-LANDLINE = {"30006", "21614", "40013", "40302", "40305"}
+LANDLINE = {"10002", "21614", "30006", "40001", "40013", "40021", "40302", "40305"}
 CARRIER_REJECT = {"40002", "40300", "40008", "40012", "40003"}
 COLD_START = 8 * 60 + 30
 COLD_END = 20 * 60 + 30

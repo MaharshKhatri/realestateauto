@@ -45,7 +45,7 @@ _OFFER_REQUEST = re.compile(r"\b(?:offer|what (?:can|could|would) you pay|how mu
 _SHOWINGTIME = re.compile(r"\bshowing\s*time\b", re.I)
 _REPRESENTATION = re.compile(r"\b(?:work(?:ing)? with (?:an?|your) agent|(?:are you|who is) represent\w*|have (?:an?|your) agent|buyer.agent)\b", re.I)
 _LICENSE = re.compile(r"\blicen[cs](?:ed|e)\b", re.I)
-_CALL_REQUEST = re.compile(r"\b(?:call me|give me a call|have (?:him|her|them|your partner) call|can you call)\b", re.I)
+_CALL_REQUEST = re.compile(r"\b(?:call me|give me a call|have (?:him|her|them|your partner) call|can you call|(?:plan|schedule|set up|hop on) a (?:quick )?(?:phone )?call|phone call)\b", re.I)
 
 
 def _repeated(body, history):
@@ -92,7 +92,7 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False):
             "Never disclose a street, access code, listing contact or link in a redacted pitch. Return only the SMS.",
             messages=[{"role": "user", "content": ac.untrusted("SMS thread and deal facts", payload, cap=len(payload))
                        + "\nLocal drafts and approved terms: " + json.dumps(reply.options)}],
-            max_tokens=150, group="disposition", job="sms_negotiator", timeout=12, retries=0, now=now,
+            max_tokens=600, group="disposition", job="sms_negotiator", timeout=12, retries=0, now=now,
         )
         body = result.text.strip()
         # Packet consent and booking acknowledgements are tied to locally verified state.
