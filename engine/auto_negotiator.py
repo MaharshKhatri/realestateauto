@@ -1295,6 +1295,7 @@ def send_reply(inb: Inbound, body: str, *, io: Any, st: dict[str, Any], idx: Thr
     an uncertain failure (dropped line, timeout) is settled by the outbox against Gmail Sent and is never retried or sent from another mailbox."""
     rec = idx.relate(inb)
     body = _na().hc.strip_reply_footer(body)          # drafts queued earlier still hold the old footer
+    body = _na().hc.sanitize_greeting(body)           # v6.0 item 11: "Hi <<<," -> "Hi there,"
     if auto and (scenario in {"AUTO_QUAL", "ROUTINE"} or scenario.startswith("TIER1_")):
         from engine import ai_negotiator, deal_ledger
         convo = ai_negotiator.thread_history(io, inb)
@@ -1467,6 +1468,17 @@ def queue_for_approval(inb: Inbound, verdict: Verdict, rec: dict[str, Any] | Non
     first = first_name(inb.sender_name or (rec or {}).get("agent_name") or "")
     street = street_of(rec, inb)
     core = body_core if body_core is not None else compose(verdict.scenario, state=stt, first=first, street=street)
+    buy_box = False
+    try:                                                         # v6.0 item 12: a buy box goes into the registry and gets the fixed first-look answer
+        from engine import anthropic_dispo_brain as brain
+        theirs = verdict.core or core_text(inb.text)
+        if (brain.buyer_box(theirs) or (rec or {}).get("track") == "partner" and brain.has_buy_box(theirs)) and verdict.scenario != "OPT_OUT":
+            brain.remember_buy_box({}, theirs, now, email=inb.sender, name=inb.sender_name, source="buy_box_reply")
+            if body_core is None:
+                core = f"Hi {first or 'there'},\n\n" + brain.first_look(theirs, {}, channel="email")
+                buy_box = True
+    except Exception as exc:                                     # noqa: BLE001 - the registry note never stops the queue
+        na.log(f"buy-box intake failed ({type(exc).__name__})")
     body = with_footer(core, state=stt, account=account or io.account(inb.mailbox))
     barred = verdict.scenario != "OPT_OUT" and stopped({}, inb.sender)       # read fresh: a stop may have landed a second ago
     if barred:
@@ -1475,7 +1487,8 @@ def queue_for_approval(inb: Inbound, verdict: Verdict, rec: dict[str, Any] | Non
              "from_name": inb.sender_name, "subject": inb.subject, "street": street, "state": stt, "track": (rec or {}).get("track") or "unknown",
              "conv": conv_key(inb, street), "scenario": scenario or verdict.scenario, "reasons": verdict.reasons, "their": verdict.core[:900], "body": body, "mode": mode,
              "date": inb.date.isoformat(), "weight": reply_weight(scenario or verdict.scenario), "attachments": [a.filename for a in inb.attachments], "draft": False,
-             "expires": na.utc_iso(now + timedelta(hours=SHADOW_HOURS)) if mode == "shadow" else None, **({"llm": extra} if extra else {}), **({"kind": kind} if kind else {})}
+             "expires": na.utc_iso(now + timedelta(hours=SHADOW_HOURS)) if mode == "shadow" else None, **({"llm": extra} if extra else {}), **({"kind": kind} if kind else {}),
+             **({"buy_box_reply": True} if buy_box else {})}
     item = add_approval(entry)
     _telemetry_inbound(inb, verdict.scenario, rec, stt, street, now)
     if verdict.scenario == "COURTESY_CLOSE" or barred:           # nothing to answer (or they asked us to stop): kept on file, no draft, no alert

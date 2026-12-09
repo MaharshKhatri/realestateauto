@@ -17,6 +17,32 @@ POLITE_PASS = ("Thank you for sharing the seller's number. I can't make the as-i
                "so I'll check back in about three weeks in case anything changes.")
 
 
+def hold_number(deal: dict) -> int:
+    """v6.0 item 14: the number our hold names: the highest offer already in writing, never above the ceiling or buyer_max. 0 = none on
+    record (the polite pass then names no number: a first number goes only through the offer ladder)."""
+    made = [int(x) for x in deal_ledger.offers_made(deal) if x]
+    if not made:
+        return 0
+    top = max(made)
+    ceiling = int(deal_ledger.ceiling(deal) or 0)
+    try:
+        from engine import offer_ladder
+        lad = offer_ladder.compute(deal)
+        if lad.ok:
+            ceiling = min(ceiling or lad.ceiling, lad.ceiling, lad.buyer_max)
+    except Exception:                                                # noqa: BLE001
+        pass
+    return min(top, ceiling) if ceiling else 0
+
+
+def hold_text(deal: dict, counter: int) -> str:
+    number = hold_number(deal)
+    if not number:
+        return POLITE_PASS
+    return (f"Thank you for coming back with the seller's number. My offer stays at {money(number)} cash, as-is, and that's as high as "
+            "I can go on this one. If the seller's position changes, I'm here.")
+
+
 def money(value: float) -> str:
     return f"${int(value):,}"
 
@@ -52,7 +78,7 @@ def decide(deal: dict, now: datetime) -> dict:
         return {"kind": ""}
     deal.update(seller_floor_outcome="polite_pass", seller_floor_at=now.isoformat(), priority=5,
                 checkin_at=(now + timedelta(days=CHECKIN_DAYS)).isoformat())
-    return {"kind": "polite_pass", "text": POLITE_PASS}
+    return {"kind": "polite_pass", "text": hold_text(deal, floor)}
 
 
 def alert(deal: dict, outcome: dict) -> bool:

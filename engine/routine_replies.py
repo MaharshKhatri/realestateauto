@@ -46,9 +46,12 @@ def routine_problem(item: dict[str, Any]) -> str | None:
     """None when the queued draft may go by itself, else why not."""
     if item.get("status") != "pending" or item.get("kind") == "escalation" or item.get("mode") == "shadow":
         return "not a waiting draft"
+    body = str(item.get("body") or "")
+    if item.get("buy_box_reply") and item.get("folder") == "inbox":   # v6.0 item 12: the fixed, price-free first-look answer to a buy box
+        from engine import anthropic_dispo_brain as brain
+        return None if _first_look_only(body, brain) else "buy-box answer was edited"
     if item.get("track") == "partner" or item.get("folder") != "inbox" or not item.get("state"):
         return "partner thread, Spam folder or unknown state"
-    body = str(item.get("body") or "")
     parts = sentences(body)
     if not parts:
         return "no draft"
@@ -69,6 +72,15 @@ def routine_problem(item: dict[str, Any]) -> str | None:
     if not passing and (_THEIR_RISK.search(top) or "?" in top):
         return "their message needs a decision or asks something"
     return None
+
+
+_FIRST_LOOK = ("I've saved your buy box and will give you first look at any match this week.", "What cell should I use for instant deal sheets?",
+               "What email should I use for instant deal sheets?", "Reply with your preferred channel for deal sheets.")
+
+
+def _first_look_only(body: str, brain: Any = None) -> bool:
+    parts = sentences(body)
+    return bool(parts) and all(p in _FIRST_LOOK for p in parts) and "$" not in body
 
 
 def _sent_log(na: Any) -> list[dict[str, Any]]:

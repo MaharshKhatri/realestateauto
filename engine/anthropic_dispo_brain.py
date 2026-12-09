@@ -355,6 +355,21 @@ def has_buy_box(text):
         r"\b(?:buy[- ]?box|buy(?:ing)? in|cash buyer|looking for)\b|\b\d{5}\b", text, re.I))
 
 
+# v6.0 item 12: a first-person buyer statement (Dec 8, Clifton: a buy box sat a day unanswered because it came in on a seller thread). A listing
+# agent saying "I have buyers" or "the seller is looking for" is not one: the statement must be about what the WRITER buys.
+BUYER_SIGNAL = re.compile(
+    r"\b(?:my|our) (?:buy[- ]?box|criteria)\b|\b(?:i|we)(?:'m|’m| am|'re|’re| are) (?:an? )?(?:active )?(?:cash )?(?:buyer|investor)s?\b"
+    r"|\b(?:i|we) (?:buy|purchase|am buying|are buying)\b(?! (?:it|this|that) )|\b(?:i'?m|we'?re|i am|we are) (?:looking|searching) (?:for|to buy) "
+    r"(?:more )?(?:properties|deals|houses|homes|flips|rentals|duplexes|multi|sfh|single)|\b(?:send|e-?mail|text) (?:me|us) (?:any |your )?"
+    r"(?:deals|properties|off[- ]market)|\badd (?:me|us) to your (?:buyers?'? )?list\b", re.I)
+
+
+def buyer_box(text):
+    """A buy box written by the person who buys (first person) -> True."""
+    text = str(text or "")
+    return bool(BUYER_SIGNAL.search(text)) and has_buy_box(text)
+
+
 def remember_buy_box(profile, text, now, **contact):
     """Persist buyer-supplied criteria so subsequent messages and sourcing use them."""
     if not has_buy_box(text):
@@ -602,10 +617,12 @@ def metro_blast_block(deal, now, *, accepted=False):
     if not floor:
         return "no_seller_floor"
     ceiling = our_ceiling(deal)
-    if not ceiling or floor > ceiling:
+    hunting = deal.get("status") == "BUYER_HUNT"                    # v6.0 item 3: a counter within $10K of the ceiling hunts buyers too
+    from engine.buyer_targets import HUNT_WITHIN
+    if not ceiling or floor > ceiling + (HUNT_WITHIN if hunting else 0):
         return "seller_floor_above_ceiling"
     last = _na().parse_iso(deal.get("metro_blast_last"))
-    gap = ACCEPTED_BLAST_GAP if accepted and deal.get("accepted_at") else METRO_BLAST_GAP     # v5.8: an accepted deal re-blasts at 24 h
+    gap = ACCEPTED_BLAST_GAP if accepted and (deal.get("accepted_at") or hunting) else METRO_BLAST_GAP     # v5.8: an accepted deal re-blasts at 24 h
     if last and now - last < gap:
         return "blast_within_72h" if gap == METRO_BLAST_GAP else "blast_within_24h"
     return ""

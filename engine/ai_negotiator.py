@@ -1411,8 +1411,26 @@ def _context(inb: an.Inbound, rec: dict[str, Any], verdict: an.Verdict, *, io: A
              partners: list[dict[str, Any]] | None) -> Ctx:
     item = find_item(queue, partners, rec)
     track = "buyer_partner" if (rec.get("track") == "partner") else "seller_agent"
+    if track == "seller_agent" and buyer_box_on_seller_thread(rec, item, verdict.core, inb, now):
+        track = "buyer_partner"                                     # v6.0 item 12: answered as the buyer they are
     return Ctx(inb=inb, rec=rec, item=item, key=an.thread_key(rec, inb), track=track, state=str(rec.get("state") or item.get("state") or "").upper(), street=an.street_of(rec, inb),
                core=verdict.core, st=st, st_main=st_main, now=now, partners=partners, io=io, mode=llm_mode())
+
+
+def buyer_box_on_seller_thread(rec: dict[str, Any], item: dict[str, Any], core: str, inb: an.Inbound, now: datetime) -> bool:
+    """v6.0 item 12: a buy box written on a seller-side thread goes into the buyer registry at once. The reply takes the buyer track (redacted
+    deals, no street) only when no live seller negotiation sits on that thread (no offer made, no seller number, still at INQUIRY)."""
+    from engine import anthropic_dispo_brain as brain
+    if not brain.buyer_box(core):
+        return False
+    try:
+        brain.remember_buy_box({}, core, now, email=inb.sender, name=inb.sender_name, source="buy_box_reply")
+    except (OSError, ValueError, TypeError):
+        pass
+    deal = next((d for d in deal_ledger.doc()["deals"].values() if (rec.get("street") or item.get("street"))
+                 and str(d.get("street") or "").lower() == str(rec.get("street") or item.get("street") or "").lower()), {})
+    return not (deal_ledger.offers_made(deal) or (deal.get("facts") or {}).get("price_floor")
+                or deal.get("stage") not in (None, "", "INQUIRY") or deal_ledger.seller_number(core))
 
 
 def _working_counter(c, seller_price=None):
@@ -1641,7 +1659,7 @@ def _fallback(c, verdict, rng, *, always=True):
     elif ready and (price or known.get("price_floor")) and (pushback or not wanted):
         if c.deal.get("polite_pass_sent_at"):                    # v5.6: one polite pass per deal; the 21-day check-in follows
             return None
-        reply = seller_net.POLITE_PASS if c.deal.get("seller_floor_outcome") == "polite_pass" else (
+        reply = seller_net.hold_text(c.deal, int(price or 0)) if c.deal.get("seller_floor_outcome") == "polite_pass" else (
             "I can't make it work at the seller's number on an as-is cash close. Please keep me in mind if the price changes.")
         seller_net.mark_pass(c.deal.get("id"), c.now)
     elif ready and (price or known.get("price_floor")):
@@ -1714,6 +1732,10 @@ def handle(inb: an.Inbound, rec: dict[str, Any], verdict: an.Verdict, *, io: Any
             to_approval(inb, verdict, rec, io=io, now=now, why="found in Spam", st=st)
             return "ai_queued"
         status = na.status_for(rec) if c.street else None
+        if (status and status.get("status") == "dead" and status.get("src") != "operator"
+                and deal_ledger.revivable({"stage": "DEAD"}, core)):        # v6.1 item 4: a positive message reopens a dead thread
+            na.set_thread_status(c.street, "active", "reopened: a new positive message", "reply", canonical=(rec or {}).get("canonical_property_id"))
+            status = None
         if status and status.get("status") in ("sold", "dead"):
             return "ai_stopped"
         if deal_signals.is_competing(core):                   # v5.6: a competing offer is a call; never answered by e-mail alone
@@ -1799,6 +1821,15 @@ def handle(inb: an.Inbound, rec: dict[str, Any], verdict: an.Verdict, *, io: Any
 def _deliver(c: Ctx, text: str, raw_body: str, numbers: list[int], action: str, intent: str, rng: random.Random, verdict: an.Verdict, *, decision: dict[str, Any] | None,
              v: Validation | None, allow_phone: bool = False, attachments=(), terms=(), unlocked=()) -> str:
     """Schedule the reply (llm_mode and the state allow it) or put the draft in the approval queue."""
+    from engine import kill_switches, offer_letter
+    if (c.track == "seller_agent" and offer_letter.FORMAL.search(c.core or "")
+            and not (numbers and kill_switches.enabled("AUTO_LOI_ENABLED") and c.deal.get("id")
+                     and offer_letter.eligible(c.deal, c.core, numbers[-1]))):
+        # v6.0 item 9: a formal / written offer request is the LOI path or the operator, never a fact question
+        offer_letter.route_written(c.deal, c.core, numbers[-1] if numbers else None, c.now)
+        to_approval(c.inb, verdict, c.rec, io=c.io, now=c.now, why="written offer requested: [APPROVE-CONTRACT] (no fact question)",
+                    st=c.st, intent=intent, body_core=text, extra={"action": action, "intent": intent, "mode": c.mode})
+        return "ai_queued"
     priced = bool(numbers) or "$" in text
     auto, why = auto_decision(c.mode, c.state, {**c.item, "track": c.rec.get("track")}, priced)
     if action == "CLARIFY_PROPERTY" and c.mode in LIVE_MODES and not c.state:

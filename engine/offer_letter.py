@@ -12,7 +12,8 @@ from engine import deal_ledger, desk_state, kill_switches, mailbox_pool, outreac
 LOGGER = logging.getLogger(__name__)
 EMAIL = re.compile(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}")
 WRITTEN = re.compile(
-    r"\b(?:written (?:cash |non-binding )?offer|offer letter|letter of intent|"
+    r"\b(?:written (?:cash |non-binding )?offer|offer letter|letter of intent|formal (?:cash |written )?offer|offer in writing|"
+    r"(?:put|get) (?:it|that|an offer|your offer|the offer) in writing|"
     r"(?:send|email|submit)(?:\W+\w+){0,5}\W+(?:offer|loi)|"
     r"offers? (?:that are )?(?:properly )?submitted (?:via|by) email)\b", re.I
 )
@@ -54,6 +55,37 @@ def ineligible_reason(deal, text, price=None):
     if (ladder := offer_ladder.compute(deal)).ok and price > ladder.ceiling:
         return "price_above_ceiling"
     return ""
+
+
+FORMAL = re.compile(
+    r"\b(?:written (?:cash |non-binding |formal )?offer|offer letter|letter of intent|loi|formal (?:cash |written )?offer|offer in writing|"
+    r"(?:put|get|have) (?:it|that|this|an offer|your offer|the offer|everything) in writing|in writing\b[^.?!\n]{0,30}\boffer|"
+    r"(?:signed|official) offer|offer (?:on|in) (?:a |the )?(?:form|contract|purchase agreement))\b", re.I)
+
+
+def route_written(deal, text, price, now, *, enqueued=""):
+    """v6.0 item 9: a request for a formal / written offer goes to the offer-letter path (`enqueued` = its id) or, when no letter can go
+    (AUTO_LOI off, no price, above the ceiling, double close only ...), to one [APPROVE-CONTRACT] alert for the operator. Never a fact
+    question. -> "" (not a written request), "letter" or the reason the operator was alerted."""
+    if not FORMAL.search(str(text or "")):
+        return ""
+    if enqueued:
+        return "letter"
+    reason = ("AUTO_LOI_ENABLED is off" if not kill_switches.enabled("AUTO_LOI_ENABLED") else
+              ineligible_reason(deal, text, price) or "letter not queued")
+    label = ", ".join(str(deal.get(k)) for k in ("street", "city", "state") if deal.get(k)) or str(deal.get("id") or "deal")
+    from engine import desk_alerts, offer_ladder
+    lad = offer_ladder.compute(deal)
+    numbers = (f"Buyer max ${lad.buyer_max:,}, ceiling ${lad.ceiling:,}, next rung ${offer_ladder.next_rung(deal) or 0:,}."
+               if lad.ok else "No computed ceiling yet: underwrite before any number goes out.")
+    try:
+        desk_alerts.emit("APPROVE-CONTRACT", f"{label}: written offer requested",
+                         f"{label}: the agent asked for a formal / written offer. No letter went out by itself ({reason}).\n\n"
+                         f"Their words:\n{str(text or '')[:600]}\n\n{numbers}\n\nReply with the written offer at or under the ceiling "
+                         "(Buyer: Maharsh Khatri and/or assigns; 10-business-day inspection with a full refund), or tell them when it is coming.")
+    except Exception:                                                # noqa: BLE001
+        LOGGER.warning("written-offer alert failed for %s", label)
+    return reason
 
 
 def generate(deal, price, now):

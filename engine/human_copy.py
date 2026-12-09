@@ -141,6 +141,30 @@ def handle_like(name: str | None, email: str | None = None) -> bool:
     return bool(local and w == re.sub(r"[^a-z]", "", local)) or w == local or bool(_HANDLE_WORDS.search(w)) or len(w) > 12
 
 
+_GREETING_LINE = re.compile(r"^(\s*(?:Hi|Hello|Hey|Dear))(?:[ \t]+([^\n,]*?))?[ \t]*,", re.I)
+
+
+def _letters_name(raw: str) -> str:
+    """The name with every non-letter stripped from each word ("<<< Pat Example >>>" -> "Pat Example"); "" when nothing is left."""
+    words = [re.sub(r"[^A-Za-z'\-]", "", w).strip("'-") for w in str(raw or "").split()]
+    return " ".join(w for w in words if re.search(r"[A-Za-z]", w))
+
+
+def sanitize_greeting(text: str) -> str:
+    """v6.0 item 11 (2026-12-09 "Hi <<<,"): the opening "Hi <name>," keeps only letters in the name, and falls back to "Hi there," when no
+    letter is left. Applied at every send point (e-mail replies, cold sends, texts), so no draft can carry a mangled display name."""
+    body = str(text or "")
+    m = _GREETING_LINE.match(body)
+    if not m or m.group(2) is None:
+        return body
+    raw = m.group(2)
+    if re.fullmatch(r"[A-Za-z][A-Za-z'\- ]*", raw.strip()):
+        return body
+    name = _letters_name(raw)
+    fixed = f"{m.group(1)} {name.split()[0] if name else 'there'},"
+    return fixed + body[m.end():]
+
+
 def first_name(name: str | None, fallback: str = "there") -> str:
     """The greeting name. A person: their first name. A team / office (2026-11-18: "Hi The,"): "<Group> Team" when the
     name is short and reads as a team ("The Smith Group" -> "Smith Group Team"), else the fallback ("there")."""
@@ -152,7 +176,7 @@ def first_name(name: str | None, fallback: str = "there") -> str:
         if core and len(core.split()) <= 3 and re.fullmatch(r"[A-Za-z][A-Za-z&.'\- ]*", core):
             return f"{postal_title(core) if core.isupper() or core.islower() else core} Team"
         return fallback
-    parts = raw.split()
+    parts = _letters_name(raw).split()
     return parts[0].title() if parts else fallback
 
 

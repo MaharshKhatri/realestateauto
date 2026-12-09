@@ -119,6 +119,40 @@ def request_buyer_pofs(deal: dict[str, Any], trigger: str) -> list[str]:
     return asked
 
 
+LENDER_ASK = ("Hi, I have a property where the listing agent is asking for proof of funds before the seller signs. Could you send a "
+              "proof-of-funds or pre-approval letter for a cash purchase on this deal? Thank you, Maharsh Khatri")
+
+
+def lender_email() -> str:
+    """The operator's transactional lender for POF letters (POF_LENDER_EMAIL in .env); "" = the operator asks by hand."""
+    return str(os.environ.get("POF_LENDER_EMAIL") or "").strip().lower()
+
+
+def on_agent_request(deal: dict[str, Any], trigger: str, text: str = "") -> dict[str, Any]:
+    """v6.0 item 16: an agent asked for proof of funds. Mutates `deal` (call inside a ledger edit): the top 3 buyers are asked for theirs,
+    a lender letter is requested (queued to POF_LENDER_EMAIL when set, else flagged for the operator) and one [POF-REQUEST] alert goes
+    out. The reply engine answers only with APPROVED_POF_LINE (no claim of a letter we don't have). -> what was done."""
+    from engine import deal_ledger, desk_alerts
+    asked = request_buyer_pofs(deal, trigger)
+    lender = lender_email()
+    lender_queued = bool(lender and deal_ledger.enqueue(deal, "lender_letter_request", lender, LENDER_ASK, "pof-lender:" + trigger))
+    deal["pof_lender_requested"] = "queued" if lender_queued else "operator"
+    have = [who for who in top_buyers(deal) if attachments_for(who, str(deal.get("id") or ""))]
+    label = ", ".join(str(deal.get(k)) for k in ("street", "city", "state") if deal.get(k)) or str(deal.get("id") or "deal")
+    body = (f"{label}: the agent asked for proof of funds.\n\nTheir words:\n{str(text or '')[:500]}\n\n"
+            f"Our answer (the only approved line): {AGENT_REPLY}\n\n"
+            f"Buyers asked for their own POF: {len(asked)} ({', '.join(asked) or 'none matched yet'}).\n"
+            f"Buyer POFs on file with consent for this deal: {len(have)}.\n"
+            + (f"Lender letter request queued to {lender}.\n" if lender_queued else
+               "Lender letter: no POF_LENDER_EMAIL is set: ask your transactional lender for a letter by hand.\n")
+            + "Nothing claims a letter we don't have; a buyer's POF is attached only with that buyer's written consent.")
+    try:
+        desk_alerts.emit("POF-REQUEST", f"{label}: proof of funds requested", body)
+    except Exception:                                                # noqa: BLE001
+        pass
+    return {"buyers_asked": asked, "lender": deal["pof_lender_requested"], "on_file": len(have)}
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Buyer proof-of-funds files (stored as received; shared only with consent)")
     ap.add_argument("--store", nargs=2, metavar=("EMAIL", "FILE"))

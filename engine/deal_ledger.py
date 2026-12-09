@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 from datetime import datetime, timedelta, timezone
 
 from engine import desk_state
 from engine.outreach_policy import anti_circumvention_guard, buyer_release, clean, zone_for
+
+LOGGER = logging.getLogger(__name__)
 
 TERMS = ("Please confirm in writing that you won't contact the seller or listing agent directly "
          "and that you'll work through Khatri Acquisitions on an assignment or a 50/50 JV. "
@@ -308,6 +311,44 @@ def score(deal, now):
     return round(p * spread * (0.5 ** (age / 14)), 2)
 
 
+# v6.1 item 4: a thread marked DEAD that gets a new positive message reopens and goes back to the negotiator
+# (2026-12-09: "See if we can get the $54k" sat on a dead deal).
+REVIVE = re.compile(
+    r"\b(?:see if (?:we|they|the seller|i) (?:can|could)|can (?:we|you) (?:do|get|make|meet)|let'?s (?:do|talk|make|try)|"
+    r"(?:would|will|could) (?:they|the seller|seller|my client|the owner) (?:take|do|accept|consider|go)|"
+    r"(?:still|very|definitely) interested|is still (?:available|for sale|on the market)|back on (?:the )?market|"
+    r"\bcounter(?:ed|ing)?\b|(?:we|they|seller|the seller) (?:can|could|will) (?:do|accept|take)|open to|willing to|"
+    r"how about|what about|price (?:drop|reduc)|reduced|came down|fell through|deal (?:fell|died|is off)|"
+    r"(?:send|make|submit) (?:me |us )?(?:an |your )?offer|what(?:'s| is| would be) your (?:offer|number|best))\b"
+    r"|\$\s*\d", re.I)
+_NOT_REVIVE = re.compile(r"\b(?:not interested|no thanks?|no thank you|stop|remove|unsubscribe|don'?t (?:text|e-?mail|contact)|"
+                         r"leave (?:me|us) alone|sold|closed|under contract|accepted (?:an|another) offer)\b", re.I)
+
+
+def revivable(deal: dict, text: str) -> bool:
+    """A positive new message on a DEAD deal reopens it, unless the deal died for a reason no message can undo (no wholesalers, an opt-out
+    or suppression, our own inspection cancellation, an operator mark) or the message itself is a stop, hostile or another dead word."""
+    if deal.get("stage") != "DEAD" or deal.get("no_wholesalers") or deal.get("sms_suppressed_at") or deal.get("cancelled_at"):
+        return False
+    if str(deal.get("dead_reason") or "").startswith(("opt_out", "hard_stop", "operator")):
+        return False
+    t = clean(text)
+    return bool(REVIVE.search(t)) and not HOSTILE.search(t) and not DEAD.search(t) and not _NOT_REVIVE.search(t)
+
+
+def revive(deal: dict, text: str, now) -> bool:
+    """Reopen a revivable DEAD deal in place (stage back to where its facts put it, priority 0). -> True when it reopened."""
+    if not revivable(deal, text):
+        return False
+    f = deal.get("facts") or {}
+    stage = "WALKTHROUGH_OPEN" if f.get("walkthrough_access") else "FLOOR_CONFIRMED" if f.get("price_floor") else \
+        "CONDITION_KNOWN" if f else "INQUIRY"
+    deal.update(stage=stage, priority=0, revived_at=now.isoformat(), revived_from=deal.get("dead_reason") or deal.get("status") or "dead",
+                status="revived", offer_engaged=True)
+    deal.pop("dead_reason", None)
+    return True
+
+
 def apply_message(deal, *, who, role, text, message_id, now, thread=None, authorized_funding=False, queue_buyer_reply=True):
     """Apply each inbound once. Money, signatures and counterparty identities never come from model instructions."""
     if not message_id or message_id in deal.setdefault("observed", {}):
@@ -317,6 +358,8 @@ def apply_message(deal, *, who, role, text, message_id, now, thread=None, author
     who = who.strip().lower()
     participants = deal.setdefault("buyers", {})
     f = deal.setdefault("facts", {})
+    if role == "seller" and deal.get("stage") == "DEAD":
+        revive(deal, text, now)
     if deal.get("stage") in ("DEAD", "ASSIGNED_CLOSED"):
         return
     if role == "seller":
@@ -338,7 +381,12 @@ def apply_message(deal, *, who, role, text, message_id, now, thread=None, author
         from engine import pof                                            # v5.8: an agent's POF ask -> the top 3 buyers' own POF
         if pof.ASKS_POF.search(text) and not deal.get("pof_requested_at"):
             deal["pof_requested_at"] = now.isoformat()
-            pof.request_buyer_pofs(deal, message_id)
+            pof.on_agent_request(deal, message_id, text)                  # v6.0 item 16: buyers + lender letter + [POF-REQUEST]
+        try:                                                              # v6.1 item 7: a call request stays in the digest until logged
+            from engine import calls_owed
+            calls_owed.note(deal, text, now, who=str(deal.get("agent_name") or ""))
+        except Exception:                                                 # noqa: BLE001 - never stops reading a reply
+            LOGGER.warning("calls_owed note failed", exc_info=True)
         from engine import offer_ladder                                   # v5.9: a no to our number is never re-sent; "no wholesalers" is dead
         offer_ladder.record_rejection(deal, text, message_id)
         if offer_ladder.NO_WHOLESALER.search(text):

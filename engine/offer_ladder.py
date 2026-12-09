@@ -44,7 +44,11 @@ FUNDS_CLAIM = re.compile(
     r"\b(?:have|has|with|got) (?:the )?(?:cash|funds|capital|money) (?:ready|on hand|available|in hand|lined up|in the bank)\b|"
     r"\bcash (?:on hand|in hand|in the bank)\b|\bfully funded\b|\bpre-?funded\b|\bproof of funds (?:is )?(?:attached|enclosed|ready|on file)\b|"
     r"\b(?:i|we) (?:have|hold) (?:verified )?proof of funds\b|\bour (?:own )?funds\b|\bbacked by (?:a |our )?(?:fund|lender|investors?)\b|"
-    r"\b(?:my|our) (?:private |hard[- ]money )?lender\b|\binvestment (?:group|fund)\b")
+    r"\b(?:my|our) (?:private |hard[- ]money )?lender\b|\binvestment (?:group|fund)\b|"
+    # v6.0 item 16: never a letter we don't have
+    r"\b(?:attached|enclosed|here) (?:is |are )?(?:the |my |our |a )?(?:proof of funds|pof|lender letter|funding letter|bank statement)\b|"
+    r"\b(?:I'?ll|I will|we'?ll|we will|I can|I'?m) (?:send|attach|forward|get you|sending|attaching) (?:you )?(?:the |my |our |a )?"
+    r"(?:proof of funds|pof|lender letter|funding letter|pre-?approval)\b")
 NEXT_STEP = re.compile(
     r"(?i)\b(?:I(?:'ll| will) (?:send|have|follow up|get back|come back|be in touch|confirm|circle back|check back|reach out|text|email|e-mail|keep)|"
     r"(?:the |my )?(?:1-page |one-page )?(?:written )?offer is attached|attached is|please (?:send|share|confirm|let|keep|reply|forward)|"
@@ -247,6 +251,11 @@ def dead_reason(deal: dict[str, Any] | None, theirs: Iterable[str]) -> str:
     return ""
 
 
+# v6.0 item 14: "My offer stays at $X" restates our number in a polite hold; it is not a new offer, so the number they turned down may be named
+# (the ceiling check still applies).
+HOLD = re.compile(r"(?i)\b(?:my|our) (?:offer|number) stays at \$")
+
+
 def self_audit(body: str, *, deal: dict[str, Any] | None = None, rec: dict[str, Any] | None = None, ours: Iterable[str] = (),
                theirs: Iterable[str] = (), price_check: bool = True, ack_check: bool = True, key: str = "") -> list[str]:
     """The problems with a seller-side draft, read against the whole thread; [] = it may go."""
@@ -267,7 +276,7 @@ def self_audit(body: str, *, deal: dict[str, Any] | None = None, rec: dict[str, 
                 problems.append("states a price with no computed ceiling (" + (ladder.why or "no buyer max") + ")")
             elif (over := [p for p in ours_prices if p > ladder.ceiling]):
                 problems.append(f"states ${max(over):,} above the ceiling ${ladder.ceiling:,} (buyer max ${ladder.buyer_max:,})")
-            if back := sorted(ours_prices & turned_down):
+            if (back := sorted(ours_prices & turned_down)) and not HOLD.search(body or ""):
                 problems.append(f"re-sends ${back[0]:,}, a number they already turned down")
     if rep := repeated_questions(body, ours):
         problems.append("asks again: " + rep[0][:80])
@@ -275,6 +284,11 @@ def self_audit(body: str, *, deal: dict[str, Any] | None = None, rec: dict[str, 
         problems.append("asks if they're open to an as-is offer after they already invited one")
     if ack_check and bare_ack(body):
         problems.append("bare acknowledgment: no next-step question or next step")
+    try:                                                             # v6.0 item 4: AUTO_LOI's clock and trip
+        from engine import kill_switches
+        kill_switches.note_audit(problems)
+    except Exception:                                                # noqa: BLE001
+        pass
     return problems
 
 

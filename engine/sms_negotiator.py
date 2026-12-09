@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from difflib import SequenceMatcher
 
+from engine import text_rules
 from engine import (
     ai_negotiator, anthropic_client as ac, anthropic_dispo_brain as brain, deal_ledger as ledger, deal_signals,
     deal_underwriting, desk_alerts, desk_state, media_analyzer, offer_letter, outreach_policy, photo_packer, seller_net, sms_copy, walkthroughs, zero_reask,
@@ -151,6 +152,11 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
             return "claims local partners or a license we can't verify"
         if re.search(r"\b(?:my|our) local partner\b|\bmy buyer\b", body, re.I) and not walkthroughs.has_metro_buyer(deal):
             return "claims a local partner or buyer with none on file for this metro"
+        if text_rules.IN_PERSON.search(body):                       # v6.0 item 8: never a meeting or the operator attending
+            return "proposes or accepts an in-person meeting"
+        if (text_rules.BOOKED_CLAIM.search(body) and not reply.walkthrough_confirmed and not reply.confirm_booking
+                and not text_rules.walk_booked(full_deal, now)):
+            return "claims a booked walkthrough that is not in state"
         from engine import offer_ladder                             # v5.9: ceiling, rejected numbers, re-asks, funds claims, dead deals
         if audit := offer_ladder.self_audit(body, deal=full_deal, ours=[row["body"] for row in history if row["direction"] == "out"],
                                             theirs=[*(row["body"] for row in history if row["direction"] == "in"), inbound],
@@ -197,10 +203,19 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
         return ""
 
     options = [strip_repeats(body, history) for body in reply.options]            # v5.7: no sentence twice to one number
-    fallback = [body for body in dict.fromkeys(o for o in options if o) if not rejection(body, local=True)]
+    refused = {body: rejection(body, local=True) for body in dict.fromkeys(o for o in options if o)}
+    fallback = [body for body, why in refused.items() if not why]
     best = fallback[0] if fallback else None
+
+    def stuck(extra=()):
+        """v6.0 item 10: every drafted text was refused: one [SMS-STUCK] with the reasons and a suggested text, never silence."""
+        reasons = [why for why in refused.values() if why] + list(extra)
+        if reasons:
+            text_rules.sms_stuck(full_deal, inbound, reasons, now)
+        return None
+
     if not ac.api_key():
-        return best
+        return best if best is not None else stuck()
     payload = json.dumps({
         "history": history, "latest_inbound": inbound, "facts": facts, "deal": deal,
         "counter_offer_range": [reply.counter or reply.offer_price] * 2 if reply.counter or reply.offer_price else None,
@@ -233,15 +248,15 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
             continue
         body = strip_repeats(result.text.strip(), history)
         if not body:
-            return best
+            return best if best is not None else stuck()
         reason = rejection(body, local=body in fallback)
         if fixed and body not in fallback:
             reason = reason or "booking, consent or email receipt must match the recorded action"
         if reason:
             LOGGER.warning("SMS Claude %s draft rejected: %s", model, reason)
-            return best
+            return best if best is not None else stuck(["model draft: " + reason])
         return body
-    return best
+    return best if best is not None else stuck()
 
 
 def _market(deal):
@@ -335,8 +350,17 @@ def _seller(message, deal_id, history=()):
         deal = doc["deals"][deal_id]
         prior = deal.get("seller_thread") or {}
         if (deal.get("stage") == "DEAD" and _INVITATION.search(text) and not ledger.HOSTILE.search(text)
-                and not ledger.DEAD.search(text) and not ai_negotiator.each_statement(text, UNAVAILABLE)):
+                and not ledger.DEAD.search(text) and not ai_negotiator.each_statement(text, UNAVAILABLE)
+                and not deal.get("no_wholesalers") and not deal.get("cancelled_at")):
             deal.update(stage="FLOOR_CONFIRMED", priority=0, status="offer_engaged", offer_engaged=True)
+        elif deal.get("stage") == "DEAD" and not ai_negotiator.each_statement(text, UNAVAILABLE):
+            ledger.revive(deal, text, now)                         # v6.1 item 4: "See if we can get the $54k" reopens a dead thread
+        if text_rules.bare_no(text) and deal.get("stage") != "DEAD":   # v6.0 item 8: a bare "No" is a pass: log it, send nothing
+            ledger.apply_message(deal, who=phone, role="seller", text=text, message_id=event, now=now,
+                                 thread={"channel": "sms", "sender": phone, "message_id": event})
+            deal.update(sms_pass_at=now.isoformat(), last_said="No")
+            deal.setdefault("passes", {})[event] = now.isoformat()
+            return None, deal.get("facts") or {}
         was_closed = deal.get("stage") in {"DEAD", "ASSIGNED_CLOSED"}
         ledger.apply_message(deal, who=phone, role="seller", text=text, message_id=event, now=now,
                              thread={"channel": "sms", "sender": phone, "message_id": event,
@@ -396,7 +420,7 @@ def _seller(message, deal_id, history=()):
                           pof.AGENT_REPLY + " Would the seller be open to an as-is cash close in 14-21 days?"), deal_id), facts
         if net["kind"] == "polite_pass" and not deal.get("polite_pass_sent_at"):
             deal["polite_pass_sent_at"] = now.isoformat()
-            return Reply((seller_net.POLITE_PASS,), deal_id), facts
+            return Reply((net.get("text") or seller_net.POLITE_PASS,), deal_id), facts
         if deal["stage"] == "DEAD" or ai_negotiator.each_statement(text, UNAVAILABLE):
             if deal["stage"] != "DEAD":
                 # Another buyer's contract is not an assignable deal in our disposition inventory.
@@ -855,6 +879,11 @@ def _handle(gateway, envelope, trace):
                 if ident and offer_letter.dispatch(reply.deal_id, ident, gateway.clock()) in {"sent", "already_sent"}:
                     reply.options = (f"I just emailed the non-binding ${reply.offer_price:,} cash offer to {reply.offer_email}. Please let me know what the seller thinks.",)
                     reply.emailed = True
+            if offer_letter.FORMAL.search(message.text) and not reply.emailed:   # v6.0 item 9: LOI path or the operator, never a fact question
+                offer_letter.route_written(ledger.doc()["deals"].get(reply.deal_id, {}), message.text, reply.offer_price, gateway.clock())
+                if ledger.BUYER_FIRST_HOLD not in reply.options:          # the buyer-first hold is not a fact question: it still goes
+                    trace["why"] = "written offer requested: no letter went by itself, [APPROVE-CONTRACT] sent to the operator"
+                    return
         context = deals.get(reply.deal_id, {})
         disclose = not is_buyer or photo_packer.confirmed(context, phone)
         context = ledger.doc()["deals"].get(reply.deal_id, context)
