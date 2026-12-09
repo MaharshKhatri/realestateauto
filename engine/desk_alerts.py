@@ -21,7 +21,8 @@ IMMEDIATE = {
     "SMS-REPLY": "SMS-REPLY",               # v5.7: every inbound text with our answer underneath
     "DESK-DIGEST": "DESK-DIGEST",           # v5.7: the hourly digest of every inbound (e-mail, SMS, Voice) by deal
     "EMD-CAP": "EMD-CAP",                   # v5.8: an acceptance would push the earnest money owed over EMD_CAP_USD
-    "CANCEL-SENT": "CANCEL-SENT",           # v5.8: the Day-8 written cancellation and refund request went out
+    "CANCEL-SENT": "CANCEL-SENT",
+    "CALL-LOG": "CALL-LOG",                 # v5.8: a call transcript was read; contacts it couldn't match need the operator           # v5.8: the Day-8 written cancellation and refund request went out
 }
 ROUTINE = {"DEAL-REPLY", "PARTNER-REPLY", "CALL-NOW", "REVIEW", "TELNYX_10DLC_APPROVED",
            "URGENT_CALL_REQUIRED", "MANUAL_SMS_BATCH", "AI-DIGEST", "APPROVE-REPLY", "AUTOPILOT-WARN"}

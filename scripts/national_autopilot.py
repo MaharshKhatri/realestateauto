@@ -4773,7 +4773,7 @@ class Caffeine:
 # command (`RUNNER_HOOK_BRAIN_30M=scripts/autonomous_brain.py --tick`). Each hook runs as its own process: a crash or a hang never touches the sender.
 HOOK_MODULES = ("engine/ceo_negotiator.py", "engine/ceo_research_tools.py", "engine/emd_tracker.py", "engine/executive_digest.py",
                 "engine/public_data_enricher.py", "engine/free_lead_sourcing.py", "scripts/sms_followups.py", "engine/priority_directives.py",
-                "engine/money_sheet.py", "engine/desk_digest.py", "engine/money_safety.py")
+                "engine/money_sheet.py", "engine/desk_digest.py", "engine/money_safety.py", "engine/call_transcripts.py")
 HOOKS: dict[str, dict[str, Any]] = {
     "brain_30m": {"regime": "business", "every": 30},
     "emd_check": {"regime": "business", "every": 60},
@@ -4785,6 +4785,8 @@ HOOKS: dict[str, dict[str, Any]] = {
     "desk_digest_night": {"regime": "off", "every": 60},
     "money_safety": {"regime": "business", "every": 10},        # v5.8: EMD cap, double-close flags, acceptance blasts
     "money_safety_night": {"regime": "off", "every": 30},
+    "call_transcripts": {"regime": "business", "every": 5},     # v5.8: [CALL] e-mails -> matched contacts on the deal
+    "call_transcripts_night": {"regime": "off", "every": 15},
 }
 STRATEGY_WINDOW = timedelta(minutes=90)
 HOOKS_ENABLED = True                    # tests turn it off
