@@ -7,7 +7,7 @@ from io import BytesIO
 import logging
 import re
 
-from engine import deal_ledger, desk_state, mailbox_pool, outreach_policy
+from engine import deal_ledger, desk_state, kill_switches, mailbox_pool, outreach_policy
 
 LOGGER = logging.getLogger(__name__)
 EMAIL = re.compile(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}")
@@ -75,6 +75,8 @@ def generate(deal, price, now):
 
 
 def enqueue(key, recipient, price, now, *, thread=None, via_reply=False):
+    if not kill_switches.allow("AUTO_LOI_ENABLED", f"offer letter for deal {key}", LOGGER):
+        return ""
     recipient = str(recipient or "").strip().casefold()
     if not EMAIL.fullmatch(recipient) or not isinstance(price, int) or price < 5000:
         return ""
@@ -111,6 +113,8 @@ def record_reply(key, ident, result, mailbox, now):
 
 def dispatch(key, ident, now):
     """Use the shared SMTP outbox, recovering uncertain delivery through Gmail Sent."""
+    if not kill_switches.allow("AUTO_LOI_ENABLED", f"offer letter {ident} for deal {key}", LOGGER):
+        return "disabled"
     from engine.auto_negotiator import _na
     na = _na()
     lock = desk_state.directory() / "offers" / f".{ident}.lock"
@@ -188,6 +192,8 @@ def dispatch(key, ident, now):
 def send_pending(now, *, limit=25):
     from engine.auto_negotiator import load_state as reply_state
     counts = {"sent": 0, "pending": 0, "errors": 0}
+    if not kill_switches.allow("AUTO_LOI_ENABLED", "offer letter dispatch pass", LOGGER):
+        return {**counts, "disabled": True}
     reply_queue = set()
     if deal_ledger.path().exists():
         reply_queue = {tuple(item["offer_letter"]) for item in reply_state().get("ai_pending", {}).values()

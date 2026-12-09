@@ -1,7 +1,11 @@
 """Dispatch one deal action through the fleet's existing durable email outbox."""
 
-from engine import bandit_optimizer, deal_ledger, desk_state, mailbox_pool, outreach_policy
+import logging
+
+from engine import bandit_optimizer, deal_ledger, desk_state, kill_switches, mailbox_pool, outreach_policy
 from engine.auto_negotiator import _na
+
+LOGGER = logging.getLogger(__name__)
 
 
 def engaged(deal):
@@ -94,6 +98,8 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False):
         dest = a["to"].lower()
         thread = a.get("thread") or {}
         if metro_only and a["kind"] != "metro_pitch":
+            continue
+        if a["kind"] == "metro_pitch" and not kill_switches.allow("METRO_BLAST_ENABLED", f"metro pitch {aid}", LOGGER):
             continue
         cold = a["kind"] in {"pitch", "metro_pitch"}
         if not outreach_policy.open_now(d, now) or not cold and not thread.get("message_id"):

@@ -588,6 +588,9 @@ def metro_blast_block(deal, now):
     v5.6: only once the seller's floor is confirmed (stage FLOOR_CONFIRMED or later, never DEAD / closed), that floor is at or
     under our ceiling, and no blast went out for the deal in the last 72 hours. Nothing else (an offer letter, an SMS reply,
     a portal e-mail) can start one."""
+    from engine import kill_switches
+    if not kill_switches.enabled("METRO_BLAST_ENABLED"):
+        return "METRO_BLAST_ENABLED is off"
     if not deal or not ledger.property_record(deal):
         return "no_property_record"
     stage = deal.get("stage")

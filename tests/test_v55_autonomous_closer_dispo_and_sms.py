@@ -101,6 +101,7 @@ def test_offer_pdf_is_nonbinding_one_page(live, state, citation):
 
 
 def test_sms_emailed_offer_before_receipt_and_dedupes(live, monkeypatch):
+    monkeypatch.setenv("AUTO_LOI_ENABLED", "1")                     # v5.6 kill switch, default off
     key = seller_deal()
     na = sms_negotiator.ai_negotiator._na()
     monkeypatch.setattr(na, "load_accounts", lambda: [na.Account("primary", "operator@example.test", "test", True)])
@@ -128,6 +129,7 @@ def test_sms_emailed_offer_before_receipt_and_dedupes(live, monkeypatch):
 
 
 def test_metro_blast_stages_every_match_and_unlocks(hub, live, monkeypatch):
+    monkeypatch.setenv("METRO_BLAST_ENABLED", "1")                  # v5.6 kill switch, default off
     na = hub.na
     monkeypatch.setattr(na, "load_partner_queue", lambda: [])
     monkeypatch.setattr(na, "suppression_reason", lambda *_: "")

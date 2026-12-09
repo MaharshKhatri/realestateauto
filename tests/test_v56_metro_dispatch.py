@@ -13,6 +13,7 @@ from test_v52_autonomous_sms import NOW, live  # noqa: F401 - fixture
 def desk(hub, live, monkeypatch):  # noqa: F811
     na = hub.na
     sent = []
+    monkeypatch.setenv("METRO_BLAST_ENABLED", "1")
     monkeypatch.setattr(na, "recipient_verdict", lambda item: na.VERDICT_SAFE)
     monkeypatch.setattr(na, "suppression_reason", lambda *_: None)
     monkeypatch.setattr(na, "send_smtp", lambda msg, **_: sent.append(msg["To"]))
