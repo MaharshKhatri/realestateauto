@@ -1073,6 +1073,22 @@ def fragile_cap(st: dict[str, Any], account: Account, now: datetime) -> int | No
     return next((cap for floor, cap in FRAGILE_CAPS if (rate >= floor if floor >= 0.06 else rate > floor)), None)
 
 
+FRAGILE_PAUSE_RATE = 0.05                                # v6.1 item 5: ABOVE this 7-day hard-bounce rate a mailbox sends no cold mail at all
+
+
+def bounce_rate_7d(st: dict[str, Any], account: Account, now: datetime) -> float | None:
+    week = len(own_sends(st, now, 24 * 7, account.id))
+    return None if week < HEALTH_MIN_SENDS else hard_bounces_in(st, now, 24 * 7, account.id) / week
+
+
+def fragile_paused(st: dict[str, Any], account: Account, now: datetime) -> str:
+    """v6.1 item 5 (maharshkhatrirealestate at 11.1%): above 5% hard bounces in 7 days (5+ sends) a mailbox sends no cold mail until the rate
+    falls back; its share goes to the healthy mailboxes (they are picked by how far each is behind its own cap). Replies in its own threads
+    still go. -> the reason, or ""."""
+    rate = bounce_rate_7d(st, account, now)
+    return f"{rate:.1%} hard bounces in 7 days (over {FRAGILE_PAUSE_RATE:.0%}): cold mail paused" if rate is not None and rate > FRAGILE_PAUSE_RATE else ""
+
+
 def fragile_ids(st: dict[str, Any], accounts: Iterable[Account], now: datetime) -> frozenset[str]:
     return frozenset(a.id for a in accounts if fragile_cap(st, a, now) is not None)
 
@@ -2107,7 +2123,7 @@ def live_count(queue: list[dict[str, Any]], ctx: Context, now: datetime) -> int:
 
 
 def allocate(*, deal_live: int, partner_live: int, deal_ready: bool, partner_ready: bool, deal_used: int, partner_used: int,
-             now: datetime, total_cap: int = DAILY_CAP, partner_ceiling: int | None = None) -> str | None:
+             now: datetime, total_cap: int = DAILY_CAP, partner_ceiling: int | None = None, buyers_first: bool = False) -> str | None:
     """Which track sends next: "deal", "partner" or None. Partners are reserved up to PARTNER_RESERVE of the day's slots (Monday-Saturday;
     never more than `partner_ceiling`, the sum of the mailboxes' own partner caps) and deals the rest; a track with nothing left that
     could ever go gives ALL its slots to the other, and from OVERFLOW_AFTER a track with nothing sendable right now no longer holds the
@@ -2115,6 +2131,8 @@ def allocate(*, deal_live: int, partner_live: int, deal_ready: bool, partner_rea
     n = now.astimezone(ET)
     partner_on = partner_live > 0 and n.weekday() not in PARTNER_DAYS_OFF
     deal_on = deal_live > 0
+    if buyers_first and partner_on and partner_ready and (partner_ceiling is None or partner_used < partner_ceiling):
+        return "partner"            # v6.0 item 2: a metro under its buyer target: buyer notes get first claim on the day's capacity
     ceiling = total_cap if partner_ceiling is None else min(total_cap, partner_ceiling)
     reserve = min(PARTNER_RESERVE, ceiling)
     partner_cap = reserve if deal_on else ceiling
@@ -2134,7 +2152,7 @@ def allocate(*, deal_live: int, partner_live: int, deal_ready: bool, partner_rea
 
 def choose(queue: list[dict[str, Any]], partner_queue: list[dict[str, Any]], ctx: Context, now: datetime, *, total_used: int,
            partner_used: int, skipped: dict[str, str] | None = None, total_cap: int = DAILY_CAP, partner_ceiling: int | None = None,
-           partner_possible: bool = True) -> tuple[str | None, dict[str, Any] | None, list[tuple[dict[str, Any], str, str]]]:
+           partner_possible: bool = True, buyers_first: bool = False) -> tuple[str | None, dict[str, Any] | None, list[tuple[dict[str, Any], str, str]]]:
     """(track, item, refusals met) for this moment: each track's first eligible item, then the slot allocation between them.
     `partner_possible` False = no mailbox has partner room left right now (a partner item is then "not ready", not "empty")."""
     deal_pick, deal_refused = pick_next(queue, ctx, now, skipped)
@@ -2145,7 +2163,7 @@ def choose(queue: list[dict[str, Any]], partner_queue: list[dict[str, Any]], ctx
     track = allocate(deal_live=live_count(queue, ctx, now), partner_live=live_count(partner_queue, ctx, now),
                      deal_ready=deal_pick is not None, partner_ready=partner_pick is not None,
                      deal_used=max(0, total_used - partner_used), partner_used=partner_used, now=now,
-                     total_cap=total_cap, partner_ceiling=partner_ceiling)
+                     total_cap=total_cap, partner_ceiling=partner_ceiling, buyers_first=buyers_first)
     if track is None:                                           # something could go, but not in its track's share right now
         refused.append(({}, "hold", "each track's share of the day's slots is used for now (the other has items waiting on their time)"))
     return track, (partner_pick if track == "partner" else deal_pick if track == "deal" else None), refused
@@ -2221,6 +2239,64 @@ def choose_mailbox(track: str | None, usable: list[Account], used: dict[str, int
     if track == "partner":      # pool mailboxes first, the partner-first ones before the others, the personal Gmail last
         return min(cands, key=lambda a: (a.primary, not a.partner_first, used[a.id] / caps[a.id]))
     return min(cands, key=lambda a: (not a.primary, a.partner_first, used[a.id] / caps[a.id]))      # deals: primary first, partner-first mailboxes last
+
+
+MAX_PICKS_PER_TICK = 6                   # v6.1 item 1: items tried in one tick before it gives up (a refused pick no longer ends the tick)
+MAX_SENDERS_PER_ITEM = 3                 # ... and mailboxes tried for one item when the refusal belongs to the mailbox
+PARTNER_PER_ACCOUNT_HUNGRY = 12          # v6.0 item 2: partner / buyer notes per mailbox a day while a metro is under its buyer target
+_MAILBOX_SPECIFIC = re.compile(r"(?i)domain limit|domain authentication|workspace|bounce probation|fragile mailbox|"
+                               r"sending mailbox|local hours or domain")
+
+
+def mailbox_specific(why: Any) -> bool:
+    """A refusal that belongs to the chosen mailbox rather than the item: another mailbox may still send it."""
+    return bool(_MAILBOX_SPECIFIC.search(str(why or "")))
+
+
+def ranked_senders(track: str | None, usable: list[Account], used: dict[str, int], caps: dict[str, int],
+                   partner_used_by: dict[str, int], *, per_account: int, fragile: frozenset[str] | set[str], to: str,
+                   st: dict[str, Any], now: datetime, fleet: int) -> list[Account]:
+    """Every ready mailbox for this item, best first: furthest behind the pace that fills its own cap by the window's close (fill_urgency),
+    then the lowest share of its cap used. A partner note prefers pool mailboxes (the partner-first ones first), a deal the primary; nobody
+    waits for the primary while a pool mailbox has room (v6.1 item 1)."""
+    end = cold_window_end(now, fleet)
+    out = [a for a in usable if caps.get(a.id, 0) > used.get(a.id, 0)
+           and (track != "partner" or partner_used_by.get(a.id, 0) < per_account)
+           and (not to or a.id not in fragile or free_webmail(to))]
+    if track == "partner":
+        key = lambda a: (-round(fill_urgency(caps[a.id] - used.get(a.id, 0), now, end), 2), a.primary, not a.partner_first,  # noqa: E731
+                         used.get(a.id, 0) / caps[a.id], a.id)
+    else:
+        key = lambda a: (-round(fill_urgency(caps[a.id] - used.get(a.id, 0), now, end), 2), used.get(a.id, 0) / caps[a.id],  # noqa: E731
+                         not a.primary, a.partner_first, a.id)
+    return sorted(out, key=key)
+
+
+def mailbox_capacity(st: dict[str, Any], now: datetime) -> list[dict[str, Any]]:
+    """v6.1 item 1: each mailbox's sends in the rolling 24 hours against its own cap, and whether it is healthy (not paused or on bounce
+    probation). Read by every digest."""
+    accounts = load_accounts()
+    fragile = fragile_ids(st, accounts, now)
+    rows = []
+    for a in accounts:
+        cap = account_cap(a, st, now)
+        used = max(sent_in_last(st, now, account=a.id), mailbox_sends_24h(st, now, a.id))
+        paused = (pause_active(st, now, a.id) or {}).get("why") or fragile_paused(st, a, now)
+        rows.append({"id": a.id, "label": mailbox_display(a), "used": used, "cap": cap,
+                     "healthy": not paused and a.id not in fragile, "why": paused or ("bounce probation" if a.id in fragile else "")})
+    return rows
+
+
+def capacity_lines(st: dict[str, Any], now: datetime) -> list[str]:
+    rows = mailbox_capacity(st, now)
+    total_u, total_c = sum(r["used"] for r in rows), sum(r["cap"] for r in rows)
+    out = [f"Mailboxes (sent in 24 h / cap): {total_u}/{total_c}"]
+    for r in rows:
+        share = r["used"] / r["cap"] if r["cap"] else 1
+        flag = "" if r["healthy"] else f"  ({r['why']})"
+        warn = "  <- under 50%" if r["healthy"] and r["cap"] and share < 0.5 else ""
+        out.append(f"  {r['label']:<40} {r['used']}/{r['cap']}{flag}{warn}")
+    return out
 
 
 FLEET_COLD_WINDOW = ((8, 30), (17, 30))   # a fleet of 10+ mailboxes sends cold mail only inside this (tick_send)
@@ -2300,6 +2376,11 @@ def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: d
     unpaused = [a for a in unpaused if mailbox_pool.ready(a, st, now)]
     if not unpaused:
         return {"action": "wait", "why": "no authenticated sending domain is available"}
+    for a in [a for a in unpaused if fragile_paused(st, a, now)]:            # v6.1 item 5: over 5% bounces: no cold mail from it
+        warn_account(st, a, fragile_paused(st, a, now) + "; its share goes to the healthy mailboxes", now)
+        unpaused.remove(a)
+    if not unpaused:
+        return {"action": "wait", "why": "every mailbox is over 5% hard bounces in 7 days"}
     caps = {a.id: account_cap(a, st, now) for a in unpaused}
     used = {a.id: max(sent_in_last(st, now, account=a.id), mailbox_sends_24h(st, now, a.id)) for a in unpaused}   # v5.6: one ledger
     partner_used_by = {a.id: sent_in_last(st, now, track="partner", account=a.id) for a in unpaused}
@@ -2382,33 +2463,51 @@ def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: d
     queue = [row for row in queue if mailbox_pool.recipient_room(row.get("to", ""), recipient_counts)]
     partner_queue = [row for row in partner_queue if mailbox_pool.recipient_room(row.get("to", ""), recipient_counts)]
     total_cap = sum(caps.values())
-    partner_room = any(partner_used_by[a.id] < PARTNER_PER_ACCOUNT for a in usable)
-    track, item, refused = choose(queue, partner_queue, ctx, now, total_used=sum(used.values()), partner_used=sum(partner_used_by.values()),
-                                  skipped=st["skipped"], total_cap=total_cap, partner_ceiling=PARTNER_PER_ACCOUNT * len(unpaused),
-                                  partner_possible=partner_room)
-    if item is None:
-        st["idle_check_after"] = utc_iso(now + timedelta(minutes=5))
-        save_state(st)
-        holds = [r for _i, k, r in refused if k == "hold"]
-        return {"action": "idle", "why": holds[0] if holds else "nothing eligible left in the queue", "refused": len(refused)}
-    primary_resting = any(a.primary and used[a.id] < caps[a.id] and a not in usable for a in unpaused)       # in its gap, not full
-    partner_hungry = (bool(partner_queue) and now.weekday() not in PARTNER_DAYS_OFF and partner_room
-                      and sum(partner_used_by.values()) < min(PARTNER_RESERVE, PARTNER_PER_ACCOUNT * len(unpaused))
-                      and live_count(partner_queue, ctx, now) > 0)
+    buyers_first = False
+    try:                                                    # v6.0 items 2-3: buyer notes first while a metro is under its buyer target;
+        from engine import buyer_targets                     # cold seller e-mail in a BUYER_HUNT metro steps back
+        hungry = buyer_targets.under_target(now)
+        if hungry:
+            buyers_first = True
+            partner_queue = buyer_targets.prioritize_partners(partner_queue, now)
+            queue = buyer_targets.step_back_sellers(queue, now)
+    except Exception as exc:                                # noqa: BLE001 - buyer targets never stop the sender
+        log(f"buyer targets unavailable ({type(exc).__name__})")
+    per_account = PARTNER_PER_ACCOUNT_HUNGRY if buyers_first else PARTNER_PER_ACCOUNT
+    partner_room = any(partner_used_by[a.id] < per_account for a in usable)
     fragile = fragile_ids(st, accounts, now)
-    if len(accounts) >= 10:
-        eligible = [a for a in usable if track != "partner" or partner_used_by[a.id] < PARTNER_PER_ACCOUNT]
-        sender = fair_share_mailbox(eligible, used, caps, fragile=fragile, to=str(item.get("to") or ""),
-                                    last_sent={a.id: acct_state(st, a.id).get("last_smtp_accept") for a in eligible},
-                                    now=now, end=cold_window_end(now, len(accounts)))
-    else:
-        sender = choose_mailbox(track, usable, used, caps, partner_used_by, hold_pools=partner_hungry and primary_resting,
-                                to=str(item.get("to") or ""), fragile=fragile)
-    if sender is None:
-        if fragile and not free_webmail(str(item.get("to") or "")):
-            return {"action": "wait", "why": f"every ready mailbox is on bounce probation ({', '.join(sorted(fragile))}); a custom-domain recipient waits for a healthy one"}
-        return {"action": "wait", "why": "the pool mailboxes' slots are held for partner notes; this deal waits for the primary mailbox"}
-    return send_item(item, st, now, rng=rng, account=sender)
+    # v6.1 item 1 (Dec 8: the primary sent 23 of 28, nine other mailboxes 2-3 of 24-28 with 1,221 deals queued): one refused pick no longer
+    # costs the whole tick. A refusal that belongs to one mailbox (its domain room, its authentication, a recipient a Workspace seat may not
+    # write to) tries the next mailbox; a refusal of the item tries the next item; a deal never idles a pool mailbox to wait for the primary.
+    tried: set[str] = set()
+    result: dict[str, Any] = {"action": "idle", "why": "nothing eligible left in the queue"}
+    for _attempt in range(MAX_PICKS_PER_TICK):
+        q = [it for it in queue if (it.get("id") or it.get("street_key")) not in tried]
+        pq = [it for it in partner_queue if (it.get("id") or it.get("street_key")) not in tried]
+        track, item, refused = choose(q, pq, ctx, now, total_used=sum(used.values()), partner_used=sum(partner_used_by.values()),
+                                      skipped=st["skipped"], total_cap=total_cap, partner_ceiling=per_account * len(unpaused),
+                                      partner_possible=partner_room, buyers_first=buyers_first)
+        if item is None:
+            if not tried:
+                st["idle_check_after"] = utc_iso(now + timedelta(minutes=5))
+                save_state(st)
+                holds = [r for _i, k, r in refused if k == "hold"]
+                return {"action": "idle", "why": holds[0] if holds else "nothing eligible left in the queue", "refused": len(refused)}
+            return result
+        tried.add(item.get("id") or item.get("street_key") or str(id(item)))
+        senders = ranked_senders(track, usable, used, caps, partner_used_by, per_account=per_account, fragile=fragile,
+                                 to=str(item.get("to") or ""), st=st, now=now, fleet=len(accounts))
+        if not senders:
+            if fragile and not free_webmail(str(item.get("to") or "")):
+                result = {"action": "wait", "why": f"every ready mailbox is on bounce probation ({', '.join(sorted(fragile))}); a custom-domain recipient waits for a healthy one"}
+            continue
+        for sender in senders[:MAX_SENDERS_PER_ITEM]:
+            result = send_item(item, st, now, rng=rng, account=sender)
+            if result.get("action") not in ("refused", "wait") or not mailbox_specific(result.get("why")):
+                break
+        if result.get("action") in ("sent", "ambiguous", "failed"):
+            return result
+    return result
 
 
 def unanswered_followup_hours(now):
@@ -2484,7 +2583,7 @@ def send_item(item: dict[str, Any], st: dict[str, Any], now: datetime, rng: rand
         if isinstance(description, dict):
             description = description.get("text") or ""
         copy = policy.listing_copy(copy, description)
-    body = with_principal_line(clean_footer(policy.clean(copy)), account)
+    body = with_principal_line(clean_footer(hc.sanitize_greeting(policy.clean(copy))), account)
     if item.get("track") != "partner" and not state_block(item, body, now=now):
         body = policy.seller_copy(body, item.get("state"), touch_one=item.get("kind") in followups.OPENERS and not item.get("in_reply_to"))
     issue = policy.cold_error(item["subject"],body)
@@ -2499,6 +2598,15 @@ def send_item(item: dict[str, Any], st: dict[str, Any], now: datetime, rng: rand
     if not (unanswered_followup_hours(now) if stage else policy.open_now(item, now)) or not mailbox_pool.domain_room(account.user, item["to"], lane_rows, now):
         return {"action": "refused", "why": issue or "local hours or domain limit", "account": account.id}
     verdict = recipient_verdict(item)
+    if verdict == VERDICT_SAFE and VERIFY_AT_SEND and fragile_cap(st, account, now) is not None:
+        from engine import email_verifier                 # v6.1 item 5: a fragile mailbox writes only to an address verified patiently now
+        try:
+            fresh = email_verifier.verify(str(item.get("to") or ""), patient=True)["verdict"]
+        except Exception:                                # noqa: BLE001 - can't tell = not verified
+            fresh = "UNVERIFIED"
+        if fresh != VERDICT_SAFE:
+            return {"action": "refused", "street": item.get("street"), "account": account.id,
+                    "why": f"fragile mailbox: address not verified now ({fresh}); a healthy mailbox may send it"}
     if verdict != VERDICT_SAFE:
         reason = f"{RECIPIENT_SKIP}{verdict}"
         st.setdefault("skipped", {})[key] = reason
@@ -2786,6 +2894,18 @@ def is_opt_out(theirs: str) -> bool:
 # and sets no condition ("Not interested at that price, what else do you have?" is a negotiation, not a stop).
 _HARD_STOP_WORDS = re.compile(r"(?i)\bstop wasting (?:my|our) time\b|\bnot interested\b")     # "no more" / "remove me": is_opt_out (leading or last line)
 _HARD_STOP_CONDITION = re.compile(r"(?i)\b(?:unless|if|but|except|at (?:that|this|your|the) (?:price|number|amount)|for (?:that|this) (?:price|number))\b")
+
+
+_UNSUB_SUBJECT = re.compile(r"(?i)^\s*(?:re:\s*)?(?:no\s*more|unsubscribe(?:\s+me)?|remove\s+me|opt[\s-]*out|stop)\s*[.!]*\s*$")
+_UNSUB_BODY = re.compile(r"(?i)automatically generated by (?:mail(?:\.app)?|apple mail|gmail|outlook)[^\n]{0,80}unsubscribe"
+                         r"|this message was (?:automatically )?(?:generated|sent) to unsubscribe|^\s*unsubscribe\s*$", re.M)
+
+
+def is_unsubscribe_request(subject: str, body: str = "") -> bool:
+    """v6.0 item 13: a List-Unsubscribe request (our mailto carries the subject "no more"; Apple Mail / Gmail one-click send "unsubscribe" with a
+    generated body and often an Auto-Submitted header, which the auto-reply filter used to drop). Read from the subject alone, or the
+    generated body; honored for that sender at once, globally."""
+    return bool(_UNSUB_SUBJECT.match(subject or "")) or bool(_UNSUB_BODY.search((body or "")[:600]))
 
 
 def is_hard_stop(theirs: str) -> bool:
@@ -3260,6 +3380,18 @@ def poll_inbox(st: dict[str, Any], book: dict[str, dict[str, Any]], now: datetim
             is_bounce = bool(_REAL_BOUNCE_SENDER.match(sender)) or bool(re.search(r"(?i)delivery status notification|undeliverable|mail delivery", subject))
             refs = f"{hdr.get('In-Reply-To') or ''} {hdr.get('References') or ''}"
             found = None if is_bounce else match_inbound(st, book, sender, refs, subject)
+            if not is_bounce and is_unsubscribe_request(subject):     # v6.0 item 13: suppress at once, before the auto-reply filter, body unread
+                who = (found or {}).get("who") or ""
+                suppress_global(st, addresses={a for a in (sender, who) if a}, domains=(), reason="opt_out:list_unsubscribe", now=now)
+                ustreet = ((found or {}).get("info") or {}).get("street") or ""
+                if found and ustreet and ((found or {}).get("info") or {}).get("track") != "partner":
+                    mark_deal_dead(sender=who or sender, street=ustreet, canonical=found["info"].get("canonical_property_id"),
+                                   reason="opt_out:list_unsubscribe", now=now)
+                counts["opt_outs"] = counts.get("opt_outs", 0) + 1
+                if mid:
+                    st["replies_seen"][mid] = utc_iso(now)
+                log(f"OPT-OUT {sender}: list-unsubscribe request, added to do-not-contact")
+                return
             if not (is_bounce or found):
                 return
             typ, blob = conn.uid("fetch", str(uid), "(BODY.PEEK[]<0.60000>)")
@@ -3283,6 +3415,9 @@ def poll_inbox(st: dict[str, Any], book: dict[str, dict[str, Any]], now: datetim
                     st["replies_seen"][mid] = utc_iso(now)
                 return
             auto = _AUTO.search(subject) or str(hdr.get("Auto-Submitted") or "").lower().startswith("auto")
+            if auto and is_unsubscribe_request("", _text_of(full)):      # v6.0 item 13: a generated unsubscribe is an opt-out, not an auto-reply
+                auto = False
+                text = "no more"
             if auto:
                 counts["auto"] += 1
                 if mid:
@@ -4528,6 +4663,11 @@ def send_digest(now: datetime, st: dict[str, Any] | None = None, *, send_mail: b
         log(f"pipeline board failed: {type(exc).__name__}")
     if send_mail:
         subject, body = digest_text(numbers, now)
+        try:                                                    # v6.1: buyers / mailbox used-cap / text failures / calls owed on top
+            from engine import digest_header
+            body = digest_header.prepend(body, now)
+        except Exception as exc:                                # noqa: BLE001 - the digest never depends on the header
+            log(f"digest header failed: {type(exc).__name__}")
         mail_self(subject, body)
     st["digest"] = {"day": now.astimezone(ET).strftime("%Y-%m-%d"), "at": utc_iso(now)}
     return numbers
@@ -4801,7 +4941,8 @@ class Caffeine:
 # command (`RUNNER_HOOK_BRAIN_30M=scripts/autonomous_brain.py --tick`). Each hook runs as its own process: a crash or a hang never touches the sender.
 HOOK_MODULES = ("engine/ceo_negotiator.py", "engine/ceo_research_tools.py", "engine/emd_tracker.py", "engine/executive_digest.py",
                 "engine/public_data_enricher.py", "engine/free_lead_sourcing.py", "scripts/sms_followups.py", "engine/priority_directives.py",
-                "engine/money_sheet.py", "engine/desk_digest.py", "engine/money_safety.py", "engine/call_transcripts.py")
+                "engine/money_sheet.py", "engine/desk_digest.py", "engine/money_safety.py", "engine/call_transcripts.py",
+                "engine/buyer_targets.py", "engine/unsent_drafts.py")
 HOOKS: dict[str, dict[str, Any]] = {
     "brain_30m": {"regime": "business", "every": 30},
     "emd_check": {"regime": "business", "every": 60},
@@ -4815,6 +4956,9 @@ HOOKS: dict[str, dict[str, Any]] = {
     "money_safety_night": {"regime": "off", "every": 30},
     "call_transcripts": {"regime": "business", "every": 5},     # v5.8: [CALL] e-mails -> matched contacts on the deal
     "call_transcripts_night": {"regime": "off", "every": 15},
+    "buyer_targets": {"regime": "business", "every": 10},       # v6.0: buyer hunt + metro targets
+    "buyer_targets_night": {"regime": "off", "every": 30},
+    "unsent_drafts": {"regime": "business", "every": 10},       # v6.1: [UNSENT-DRAFT] after 30 minutes
 }
 STRATEGY_WINDOW = timedelta(minutes=90)
 HOOKS_ENABLED = True                    # tests turn it off
@@ -5218,6 +5362,8 @@ def status_rows(st: dict[str, Any], now: datetime, *, queue: list[dict[str, Any]
             health = "RED: " + str(reads[a.id]["why"])[:44]
         elif paused:
             health = "PAUSED: " + str(paused.get("why"))[:40]
+        elif fp := fragile_paused(st, a, now):                          # v6.1 item 5: over 5% bounces: no cold mail
+            health = "PAUSED: " + fp[:40]
         elif fragile_cap(st, a, now) is not None:
             health = "fragile (bounces)"
         else:
@@ -5731,6 +5877,11 @@ def cmd_sms_brake_report(args: argparse.Namespace, now: datetime | None = None) 
     return 0
 
 
+# v6.1 item 1: the reply pass starts every 2 minutes and used to stop every cold send while it ran (most of the business day on Dec 8).
+# Replies and cold mail keep their own gaps, caps and outbox records, so cold sends go on beside it.
+REPLY_PASS_BLOCKS_SEND = os.environ.get("REPLY_PASS_BLOCKS_SEND", "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def reply_pass_busy():
     if not AUTO_NEG_ENABLED:
         return False
@@ -5796,7 +5947,7 @@ def one_cycle(start_at: datetime | None) -> dict[str, Any]:
     settled = reconcile_outbox(now, st)
     if settled:
         out["outbox"] = settled
-    if out["auto_negotiator"] == "started" or reply_pass_busy():
+    if REPLY_PASS_BLOCKS_SEND and (out["auto_negotiator"] == "started" or reply_pass_busy()):
         out["send"] = {"action": "wait", "why": "the inbound reply pass is running"}
     else:
         with contextlib.suppress(OSError, ValueError, RuntimeError):

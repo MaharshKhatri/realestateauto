@@ -3088,6 +3088,47 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     and carrier filtering may expect the notice. The e-mail soft opt-out line is unchanged (CAN-SPAM).
   - `METRO_BLAST_ENABLED` / `AUTO_LOI_ENABLED` default off (tested).
 
+- **v6.0 + v6.1, 2026-12-09** (`tests/test_v60_*.py`, `tests/test_v61_*.py`; every earlier gate kept):
+  - **Buyers first** (`engine/buyer_targets.py`): an active metro (a live seller conversation, an offer or a contract) needs 10 verified cash
+    buyers before a contract and 15 after. While a metro is short, `capacity_orchestrator` runs a quick buyer round for it every cycle,
+    buyer notes go first in every mailbox (`allocate(buyers_first)`, `prioritize_partners`) and buyer texts go first (SMS-permitted only).
+    **BUYER_HUNT**: a seller acceptance, or a counter within $10K of our ceiling, marks the deal; blasts / texts / follow-ups run every cycle
+    until a buyer confirms, and that metro's cold seller e-mail steps back. Runner hooks `buyer_targets`, `unsent_drafts`.
+  - **Switches** (`engine/kill_switches.py`): METRO_BLAST_ENABLED is ON unless the environment says off. AUTO_LOI_ENABLED: an explicit
+    value wins (off always); unset = on by itself after 24 live hours with no number blocked by the self-audit; any draft above the ceiling
+    trips it OFF with one [AUTO-LOI] alert until `python -m engine.kill_switches --rearm` (state/auto_loi.json).
+  - **Digest header** (`engine/digest_header.py`) on [CEO-BRIEF], [DESK-DIGEST] and [AUTOPILOT-DAILY]: deals without a confirmed buyer,
+    buyers per metro against target, inspection days left, each mailbox's used / cap, the day's Telnyx failure codes, calls owed.
+  - **Contracts**: each escrow stores its real inspection length (`emd_tracker.open_escrow(inspection_days=7)`); [INSPECTION-DEADLINE] 2
+    business days before the end, the cancel notice staged 1 day before. Open escrows count toward EMD_CAP_USD; a contract that would pass
+    it asks for the deposit at the end of inspection.
+  - **Reply quality**: texts never propose a meeting or the operator attending, never claim a walkthrough is booked unless it is in state;
+    a bare "No" is a pass (no text); a formal / written offer request goes to the LOI path or [APPROVE-CONTRACT]; when every draft is
+    refused, [SMS-STUCK] names why and suggests a text; greetings keep letters only ("Hi there," fallback); an Apple Mail /
+    List-Unsubscribe "no more" is a global stop at once; a counter above the ceiling gets one polite hold at our number; a POF ask runs the
+    v5.8 flow plus a lender-letter request and [POF-REQUEST] (no letter claimed). `scripts/sms_send.py --to ... --body ...` sends one text
+    through Telnyx with every gate (`--dry-run`). A buy box written in any inbox (first person: "my buy box", "we buy in ...") goes into
+    the buyer registry and gets the fixed price-free first-look answer by the routine pass (`buy_box_reply`); on a seller thread with no
+    live negotiation it is answered as a buyer.
+  - **Mailboxes fill** (v6.1 item 1; Dec 8: primary 23/28, nine others 2-3/24-28): the reply pass no longer holds cold sends
+    (`REPLY_PASS_BLOCKS_SEND`, off), no mailbox is held for deals while partner notes wait, and a tick tries up to 6 items and 3 mailboxes
+    per item instead of stopping at the first refusal (`ranked_senders`: furthest behind its own cap first). No cap or gap was raised.
+    The watchdog's 2 PM "under-capacity" alert covers HEALTHY mailboxes only.
+  - **Fragile mailbox** (item 5): above 5% hard bounces in 7 days (5+ sends) a mailbox sends no cold mail (`fragile_paused`); a fragile one
+    writes only to an address a patient verification calls SAFE right then. Its share goes to the healthy mailboxes by urgency.
+  - **Texts** (items 2-3): the batch spaces sends by the parts just sent at 0.25/s (a 2-segment text needs 8 s) and retries a deferred
+    reservation once; the cold worker runs every 60 s. Telnyx codes on every failure: landline / invalid / unreachable (incl. 40300,
+    40008, 40012) go on the dead-number list and are never retried; spam-filter codes rotate the copy and slow that sending number for an
+    hour; [SMS-STRIKES] at 2 carrier strikes a day; the codes print in every digest.
+  - **Dead threads reopen** (item 4): a DEAD deal (not opt-out, hard stop, no-wholesaler or cancelled) that gets a positive message
+    ("see if we can get the $54k") is revived and goes back to the negotiator.
+  - **Zero manual sends** (item 6): a drafted reply still unsent 30 minutes later in reply hours raises one [UNSENT-DRAFT] with its reason.
+  - **Calls owed** (item 7, `engine/calls_owed.py`): a "call me" puts one [CALL-NOW] line (script + ask / their number / our offer /
+    ceiling) in the digest until a call note or `python -m engine.calls_owed --done <street>`.
+  - Tests: conftest pins the v5.9 switch defaults and no digest header for older fixtures (`_pre_v60_defaults`), and never lets a test run
+    the real `mac_desk.self_update` (one did: it parked this session's edits in a stash and rebased the branch).
+  - Not changed: the e-mail opt-out line (CAN-SPAM), the per-mailbox caps and gaps, the 10DLC brakes.
+
 ## Coding standards
 
 - **No placeholders, mock data or TODO stubs in shipped code.** Every scraper is tested live from

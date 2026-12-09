@@ -152,6 +152,22 @@ def _pre_throughput(monkeypatch, request):
 
 
 @pytest.fixture(autouse=True, scope="module")
+def _pre_v60_defaults(request):
+    """v6.0: METRO_BLAST_ENABLED defaults on, AUTO_LOI_ENABLED turns on by itself after 24 clean hours, and v6.1 puts a header on every digest.
+    Older fixtures were written for the v5.9 defaults (both off, no header); tests/test_v60_* and test_v61_* run the live rules."""
+    if request.module.__name__.rpartition(".")[2].startswith(("test_v60_", "test_v61_")):
+        yield
+        return
+    from engine import digest_header, kill_switches
+    mp = pytest.MonkeyPatch()
+    mp.setattr(kill_switches, "DEFAULT_ON", set())
+    mp.setattr(kill_switches, "TRACK", False)
+    mp.setattr(digest_header, "ENABLED", False)
+    yield
+    mp.undo()
+
+
+@pytest.fixture(autouse=True, scope="module")
 def _pre_buyer_first(request):
     """v5.6 buyer-first pricing (no written seller number above the best confirmed buyer number less $5K) is live in production. The older SMS,
     negotiator and golden-case fixtures were written before it and test the offer mechanics; every tests/test_v56_*.py module (or a module with
@@ -211,3 +227,19 @@ def _pre_reply_brain(request):
     mp.setattr(reply_brain, "ENABLED", False)
     yield
     mp.undo()
+
+
+@pytest.fixture(autouse=True)
+def _never_self_update_the_real_checkout(monkeypatch):
+    """2026-12-09: tests/test_claude_autopilot.py ran `manage.py autopilot-daemon --once`, whose self-update stashed the developer's
+    uncommitted edits and rebased this checkout onto the remote. A test may run self_update() on a scratch repository (test_mac_desk), never
+    on the real one."""
+    from engine import mac_desk
+    real = mac_desk.self_update
+
+    def guarded(root=mac_desk.ROOT, **kwargs):
+        if Path(root).resolve() == mac_desk.ROOT.resolve():
+            return {"updated": False, "commits": 0, "reason": "up to date"}
+        return real(root, **kwargs)
+
+    monkeypatch.setattr(mac_desk, "self_update", guarded)

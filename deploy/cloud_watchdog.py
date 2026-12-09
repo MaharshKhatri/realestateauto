@@ -154,7 +154,7 @@ CAPACITY_SNAPSHOT_MAX_AGE = timedelta(minutes=45)
 
 
 def capacity_problems(snapshot: dict[str, Any], now: datetime) -> list[Problem]:
-    """v5.6 item 25: on a weekday from 2 PM ET, every mailbox under 50% of its own 24-hour cap while the queue holds 50+ eligible items is a
+    """v5.6 item 25 / v6.1 item 1: on a weekday from 2 PM ET, every HEALTHY mailbox (not paused, fragile or failing to read) under 50% of its own 24-hour cap while the queue holds 50+ eligible items is a
     problem (Dec 8: 108 of ~282 sent with 533 deals queued, and nothing said so). Reads the sender's status snapshot only (no network); a
     snapshot older than 45 minutes says nothing (the hung-poll check covers a dead sender)."""
     n = now.astimezone(ET)
@@ -173,9 +173,11 @@ def capacity_problems(snapshot: dict[str, Any], now: datetime) -> list[Problem]:
             used, cap = (int(x) for x in str(r.get("sent_cap") or "").split("/", 1))
         except ValueError:
             continue
+        health = str(r.get("health") or "ok")
+        if not health.startswith("ok"):                         # v6.1 item 1: only a HEALTHY mailbox under half its cap is a problem
+            continue
         if cap > 0 and used < CAPACITY_SHARE * cap:
-            health = str(r.get("health") or "")
-            why = f" ({health})" if health and health != "ok" else ""
+            why = f" ({health})" if health != "ok" else ""
             out.append(Problem(f"under-capacity:{r.get('id')}",
                                f"mailbox {r.get('id')} has sent {used} of its {cap} in 24 hours at {n:%I:%M %p} ET with {eligible} items eligible in "
                                f"the queue{why}: check its pause, gap and the sender log"))

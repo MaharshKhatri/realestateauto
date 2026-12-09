@@ -43,10 +43,12 @@ def test_no_alert_before_2_pm_on_weekends_with_a_short_queue_or_a_stale_snapshot
 
 def test_decide_reads_the_snapshot_only_while_the_service_runs():
     unit = cw.Unit(wanted=True, state="active", age_seconds=99_999)
-    s = snap(TUE_2PM - timedelta(minutes=5), row("pool7", 6, 24, health="PAUSED: bounce brake"))
+    s = snap(TUE_2PM - timedelta(minutes=5), row("pool7", 6, 24, health="ok (confirming a send)"),
+             row("pool8", 2, 24, health="PAUSED: bounce brake"))
     p = cw.Probes(unit=unit, last_poll=TUE_2PM - timedelta(minutes=2), capacity=s)
     problems = cw.decide(p, TUE_2PM, {})
-    assert [x.key for x in problems] == ["under-capacity:pool7"] and "(PAUSED: bounce brake)" in problems[0].text
+    # v6.1 item 1: only a healthy mailbox under half its cap is a problem; a paused one is already reported by its own warning
+    assert [x.key for x in problems] == ["under-capacity:pool7"] and "(ok (confirming a send))" in problems[0].text
     assert "under-capacity:pool7" not in cw.RED_KEYS                                               # an e-mail, not a phone push
 
 
