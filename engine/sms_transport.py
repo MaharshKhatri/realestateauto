@@ -1078,6 +1078,10 @@ def send_reply(gateway, message, body, *, key, sleep=time.sleep):
             break
         with db(state_dir) as con:
             reservation = con.execute("SELECT status FROM desk_sms WHERE id=?", (key,)).fetchone()
+            if RELEASE_LOCAL_REFUSALS and reservation and reservation["status"] in ("sent", "delivered", "accepted", "queued", "sending"):
+                # v6.8: this answer already went (an old inbound re-opened by a redraft): done, never a 5-minute wait that
+                # holds the serial retry worker and every reply behind it.
+                return reservation["status"], None
             if (reservation and reservation["status"] in ("reserved", *(RELEASABLE if RELEASE_LOCAL_REFUSALS else ()))
                     and not gateway.ledger.outbound_status(key)):
                 # v6.8: a reply key a local gate refused earlier (status rejected / failed, nothing at the provider) is freed too;
