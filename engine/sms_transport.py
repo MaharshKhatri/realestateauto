@@ -209,6 +209,7 @@ def enqueue_action(deal, action, now):
     return True
 
 
+RELEASABLE = ("rejected", "failed")   # desk_sms statuses a local refusal leaves behind
 RELEASE_LOCAL_REFUSALS = True   # v6.8: scripts/sms_send.py could never retry a text whose first try a local gate refused
 
 
@@ -1077,7 +1078,10 @@ def send_reply(gateway, message, body, *, key, sleep=time.sleep):
             break
         with db(state_dir) as con:
             reservation = con.execute("SELECT status FROM desk_sms WHERE id=?", (key,)).fetchone()
-            if reservation and reservation["status"] == "reserved" and not gateway.ledger.outbound_status(key):
+            if (reservation and reservation["status"] in ("reserved", *(RELEASABLE if RELEASE_LOCAL_REFUSALS else ()))
+                    and not gateway.ledger.outbound_status(key)):
+                # v6.8: a reply key a local gate refused earlier (status rejected / failed, nothing at the provider) is freed too;
+                # it held every retry of that inbound for the whole slot wait ("reply budget slot temporarily busy").
                 # Recover a crash between the campaign reservation and the gateway reservation.
                 con.execute("DELETE FROM desk_sms WHERE id=? AND status='reserved'", (key,))
                 con.execute("DELETE FROM desk_sms_attempt WHERE id=?", (key,))
