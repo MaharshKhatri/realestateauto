@@ -1,0 +1,12 @@
+# install_units: enable
+[Unit]
+Description=The one-shot salvage pass at the first 8:30 AM ET after install
+
+[Timer]
+OnCalendar=*-*-* 08:30:00 America/New_York
+AccuracySec=1min
+Persistent=false
+Unit=wholesale-salvage-once.service
+
+[Install]
+WantedBy=timers.target

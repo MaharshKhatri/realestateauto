@@ -52,6 +52,7 @@ REASK_WAIT = timedelta(hours=72)
 LIVE_WINDOW = timedelta(days=14)   # rule 5: another property touched or answered inside this window is a live thread
 DUPLICATE_WINDOW = timedelta(days=7)
 ANSWERS_PER_DAY = 3
+HOPELESS_QUIET = timedelta(days=60)
 UNPROMPTED_PER_DAY = 1
 
 ANSWER_KINDS = frozenset({"reply", "salvage"})
@@ -314,6 +315,12 @@ def facts(text: str) -> dict[str, Any]:
         out["status"] = status
     elif re.search(r"\b(?:cash offer on the table|waiting (?:for|on) signatures|have (?:an|another) offer)\b", words, re.I):
         out["status"] = "competing_offer"
+    if re.search(r"(?i)\b(?:(?:it|house|home|property|this one) (?:has |already |just )*sold|already sold|sold (?:last|this|yesterday|over)|"
+                 r"closed (?:last|this|on it)|is (?:off|no longer on) the market)\b", words) and not re.search(r"(?i)\bsold as[- ]is\b", words):
+        out["status"] = "sold"
+    if re.search(r"(?im)^\s*(?:stop|unsubscribe|remove me|no more)[.!]?\s*$|\b(?:stop (?:e-?mailing|texting|contacting)|remove me from|"
+                 r"take me off|do not (?:e-?mail|contact|text) me|don'?t (?:e-?mail|contact|text) me)\b", words):
+        out["status"] = "stop"
     if re.search(r"\b(?:no wholesalers?|not open to (?:assignments|wholesalers)|don'?t work with wholesalers)\b", words, re.I):
         out["status"] = "no_wholesalers"
     if re.search(r"(?i)\b(?:not interested|will pass|we'?ll pass|pass on (?:this|your)|won'?t (?:work|accept)|my folks don'?t want)\b", words):
@@ -466,7 +473,8 @@ def record(contact: Any, *, channel: str, direction: str, kind: str = "", text: 
     prop = prop_key(street, canonical)
     if direction == "in":
         f = facts(text)
-        asked, numbers, topics = [], [], question_topics(text)
+        asked, topics = [], question_topics(text)
+        numbers = sorted({*dollar_amounts(their_words(text)), *([int(f["price_floor"])] if isinstance(f.get("price_floor"), int) else [])})
         flag = int(annoyed(text))
         status = str(f.pop("status", "") or "")
         from engine import reply_brain
@@ -565,7 +573,7 @@ class PersonState:
         for e in self.events:
             if e["property"] and now - e["_ts"] <= LIVE_WINDOW:
                 out.add(e["property"])
-        return {p for p in out if self.latest_status(p) not in ("under_contract", "sold", "dead", "pass", "no_wholesalers")}
+        return {p for p in out if self.latest_status(p) not in ("under_contract", "sold", "dead", "pass", "no_wholesalers", "stop")}
 
 
 def _row(r: sqlite3.Row) -> dict[str, Any]:
@@ -645,8 +653,14 @@ def may_send(contact: Any, channel: str, kind: str, body: str = "", property: st
     try:
         with connect() as con:
             ps = person_state(key, con=con, extra=extra_contacts)
-            salvaged = bool(ps.person and con.execute("SELECT 1 FROM salvage WHERE person=?", (ps.person,)).fetchone())
-            decision = _decide(ps, channel, kind, body, prop_key(property, canonical), now, mailbox, healthy_mailboxes, salvaged)
+            row = con.execute("SELECT verdict, ts FROM salvage WHERE person=?", (ps.person,)).fetchone() if ps.person else None
+            salvaged = bool(row)
+            quiet = bool(row and row["verdict"] == "HOPELESS" and now - _parse(row["ts"]) < HOPELESS_QUIET)    # v6.6 Part E: 60 quiet days
+            is_answer = kind in ANSWER_KINDS or (kind in ("auto", "") and ps.ball == "them")
+            if quiet and not is_answer:
+                decision = Decision(False, "salvage_quiet_60d", _parse(row["ts"]) + HOPELESS_QUIET)
+            else:
+                decision = _decide(ps, channel, kind, body, prop_key(property, canonical), now, mailbox, healthy_mailboxes, salvaged)
             if not decision.ok and record_refusal:
                 con.execute("INSERT INTO refusals(ts, contact, channel, kind, reason) VALUES (?,?,?,?,?)",
                             (now.isoformat(), key, channel, kind, decision.reason.split(":")[0]))
