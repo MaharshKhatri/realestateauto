@@ -36,7 +36,7 @@ import national_autopilot as na                                # noqa: E402
 ET = na.ET
 DEAL_FLOOR = 350
 NIGHT_FLOOR = 600
-NIGHT_MULTIPLE = 2.5
+NIGHT_MULTIPLE = 3.0                    # v6.2c-2: 3 sending days of never-e-mailed leads (engine/supply.SUPPLY_DAYS)
 NIGHT_REFILL_SECONDS = 35 * 60
 DAY_REFILL_SECONDS = 12 * 60
 DAY_REFILL_EVERY = timedelta(minutes=60)
@@ -84,8 +84,7 @@ def sent_today(st: dict[str, Any], now: datetime) -> int:
 
 
 def night_target(st: dict[str, Any], now: datetime) -> int:
-    from engine import supply                                   # v6.2c-2: 3 sending days of never-e-mailed leads
-    return max(NIGHT_FLOOR, math.ceil(NIGHT_MULTIPLE * ceiling(st, next_send_day(now))), supply.target(ceiling(st, next_send_day(now))))
+    return max(NIGHT_FLOOR, math.ceil(NIGHT_MULTIPLE * ceiling(st, next_send_day(now))))
 
 
 def day_target(st: dict[str, Any], now: datetime) -> int:
