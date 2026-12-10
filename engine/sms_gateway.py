@@ -1004,6 +1004,9 @@ class ComplianceLedger:
             db.execute("INSERT OR IGNORE INTO sms_history(id, phone, sender, body, at, direction) VALUES (?,?,?,?,?,'in')",
                        ("in-" + message.event_id, message.from_phone, message.to_phone, message.text,
                         message.received_at.astimezone(UTC).isoformat()))      # v5.7: every inbound body, beside our replies
+            from engine import conversation
+            conversation.sms_event(message.from_phone, message.text, direction="in", now=message.received_at,
+                                   message_id=message.message_id or message.event_id)
 
             if action == "stop":
                 db.execute(
@@ -1293,6 +1296,10 @@ class ComplianceLedger:
             if why := sticky_problem(db, contact.phone, from_number):   # v6.5: a contact never gets texts from two of our numbers
                 db.execute("ROLLBACK")
                 raise SMSPermissionError(why)
+            from engine import conversation                            # v6.6: the person's whole history, every channel and mailbox
+            if convo := conversation.refused(conversation.may_send(contact.phone, "sms", "reply" if reply_to is not None else "auto", body, now=now)):
+                db.execute("ROLLBACK")
+                raise SMSDuplicate(convo)
 
             consent = db.execute(
                 "SELECT * FROM consent WHERE phone=?", (contact.phone,)
@@ -1841,6 +1848,9 @@ class SMSGateway:
             provider_message_id=result.message_id,
             now=now,
         )
+        from engine import conversation
+        conversation.sms_event(contact.phone, body, direction="out", now=now, message_id=result.message_id or key,
+                               kind="reply" if reply_to is not None else "auto")
         return SendResult(
             status="sent",
             idempotency_key=key,

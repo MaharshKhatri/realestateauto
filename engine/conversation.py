@@ -415,10 +415,13 @@ _SUFFIX = {"street": "st", "avenue": "ave", "road": "rd", "drive": "dr", "court"
 
 
 def prop_key(street: Any = "", canonical: Any = "") -> str:
-    """The property: the canonical identity when known, else the normalized street."""
-    if canonical:
-        return str(canonical).strip().lower()
-    words = re.findall(r"[a-z0-9]+", str(street or "").lower())
+    """The property: the normalized street, so every send path (some know only the street, some the canonical id
+    state|county|address|unit) lands on one key; with no street, the address part of the canonical id."""
+    source = street
+    if not source and canonical:
+        parts = str(canonical).split("|")
+        source = " ".join(p for p in parts[2:4] if p) if len(parts) >= 3 else str(canonical)
+    words = re.findall(r"[a-z0-9]+", str(source or "").lower())
     return " ".join(_SUFFIX.get(w, w) for w in words)
 
 
@@ -617,7 +620,7 @@ def _et_day(t: datetime) -> Any:
 
 def may_send(contact: Any, channel: str, kind: str, body: str = "", property: str = "", now: datetime | None = None, *,
              mailbox: str = "", human: bool = False, healthy_mailboxes: Iterable[str] | None = None, extra_contacts: Iterable[Any] = (),
-             canonical: str = "", their_channel_ok: bool = True) -> Decision:
+             canonical: str = "", their_channel_ok: bool = True, record_refusal: bool = True) -> Decision:
     """RULES (v6.6 Part B), in order; the first that fails is the reason:
        12 annoyed: their latest message is annoyed -> one salvage reply ever, nothing else
         1 ball: they wrote last (any channel, any mailbox) -> only an answer to it (reply / salvage)
@@ -644,7 +647,7 @@ def may_send(contact: Any, channel: str, kind: str, body: str = "", property: st
             ps = person_state(key, con=con, extra=extra_contacts)
             salvaged = bool(ps.person and con.execute("SELECT 1 FROM salvage WHERE person=?", (ps.person,)).fetchone())
             decision = _decide(ps, channel, kind, body, prop_key(property, canonical), now, mailbox, healthy_mailboxes, salvaged)
-            if not decision.ok:
+            if not decision.ok and record_refusal:
                 con.execute("INSERT INTO refusals(ts, contact, channel, kind, reason) VALUES (?,?,?,?,?)",
                             (now.isoformat(), key, channel, kind, decision.reason.split(":")[0]))
             return decision
@@ -733,6 +736,119 @@ def _body_rules(ps: PersonState, kind: str, body: str, prop: str, now: datetime,
     if ps.first_name and _HI_THERE.search(body):
         return Decision(False, "greeting_hi_there")
     return OK
+
+
+# -- one-line adapters for the send paths --------------------------------------------------------------------------------------------------
+def item_kind(item: dict[str, Any]) -> str:
+    """The conversation kind of a sender queue item: a partner note, a follow-up stage, a warm thread answer ("auto": an answer when they wrote
+    last, else unprompted) or a cold first touch."""
+    kind = str(item.get("kind") or "").lower()
+    if item.get("track") == "partner":
+        return "partner_note"
+    if kind in ("touch2", "touch3", "touch4", "warm_followup", "salvage", "reply"):
+        return kind
+    subject = str(item.get("subject") or "").lstrip().lower()
+    if item.get("warm") or item.get("in_reply_to") or subject.startswith(("re:", "fwd:", "fw:")):
+        return "auto"
+    return "touch1"
+
+
+def gate_item(item: dict[str, Any], body: str | None = None, now: datetime | None = None, *, mailbox: str = "",
+              record_refusal: bool = True, healthy_mailboxes: Iterable[str] | None = None) -> Decision:
+    """may_send for a national_autopilot queue item (e-mail)."""
+    return may_send(str(item.get("to") or ""), "email", item_kind(item), item.get("body") if body is None else body,
+                    str(item.get("street") or ""), now, mailbox=mailbox, canonical=str(item.get("canonical_property_id") or ""),
+                    extra_contacts=[item.get("agent_phone") or ""], record_refusal=record_refusal, healthy_mailboxes=healthy_mailboxes)
+
+
+def touch2_block(rec: dict[str, Any], now: datetime | None = None) -> str:
+    """Why a Touch-2 bump of `rec` (a send record) must not go: they answered on ANY channel or mailbox after it (a Telnyx text, a Voice
+    message, an e-mail to another mailbox), or the person's gate refuses an unprompted touch. '' = nothing in the way."""
+    if not ENABLED:
+        return ""
+    to = str(rec.get("to") or "")
+    try:
+        ps = person_state(to, extra=[rec.get("agent_phone") or ""])
+    except Exception:                                                     # noqa: BLE001 - can't tell = no bump
+        return "cannot tell: conversation store unreadable"
+    since = _parse(rec.get("timestamp")) or datetime.min.replace(tzinfo=UTC)
+    answered = [e for e in ps.inbound if e["_ts"] > since]
+    if answered:
+        return f"they replied ({answered[-1]['channel']}, conversation memory)"
+    return refused(may_send(to, "email", "touch2", "", str(rec.get("street") or ""), now, extra_contacts=[rec.get("agent_phone") or ""],
+                            record_refusal=False))
+
+
+def refused(decision: Decision) -> str:
+    """'' when allowed, else "conversation: <reason>" (the send paths' one-line form)."""
+    return "" if decision else f"conversation: {decision.reason}"
+
+
+# -- reply writers (v6.6 Part D) ----------------------------------------------------------------------------------------------------------
+WRAP_UP = "Thanks, that gives me what I need. I'm running my numbers now and will come back to you here by email."
+FACT_KEYS = {                                  # deal_ledger fact keys -> the slot they answer
+    "occupancy": ("occupancy",),
+    "systems": ("systems_condition", "roof_age", "furnace_age", "water_heater_age"),
+    "photos": ("photos_available", "photos_external", "video_received", "media_condition"),
+    "price_floor": ("price_floor",),
+}
+_FUTURE_MEDIA = re.compile(r"\b(?:will|i'?ll|can|could|going to|gonna|let me|try to|plan to)\s+(?:\w+\s+){0,2}(?:send|share|get|forward|upload)\b"
+                           r"|\b(?:no|don'?t have|not)\s+(?:any\s+)?(?:photos|pictures|pics|video)\b", re.I)
+
+
+def media_in(inb: Any, core: str) -> bool:
+    """Real property materials in THIS message: an attachment, a photo / video link, or "photos are on the listing" said as a fact. A promise
+    to send them later, a "no photos", or a question about photos is not materials (the audit's "Thanks for sending the property materials"
+    went to replies that had none)."""
+    if getattr(inb, "property_attachments", None):
+        return True
+    from engine import media_analyzer
+    if media_analyzer.property_links(core):
+        return True
+    said = " ".join(statements(core))
+    return bool(media_analyzer.LISTING_PHOTOS.search(said)) and not _FUTURE_MEDIA.search(said)
+
+
+def says_under_contract(text: str) -> bool:
+    """Their own words (signature and legal footer stripped) say under contract / pending: the only time the backup line may go."""
+    from engine import hot_reply_alerts as hra
+    words = hra.strip_boilerplate(hra.strip_signature(their_words(text)))
+    return hra.classify_thread_status(words) == "under_contract"
+
+
+ESIGN_DOMAINS = ("dotloop.com", "docusign.net", "docusign.com")
+_ESIGN_ASK = re.compile(r"\b(?:please (?:review and )?sign|(?:review|ready) (?:and|to) sign|signature (?:requested|needed|required)|"
+                        r"has sent you (?:a )?(?:document|loop|envelope)|invited you to (?:sign|a loop)|action required|needs your signature)\b", re.I)
+
+
+def esign_notice(sender: str, subject: str, text: str = "") -> bool:
+    """A dotloop / DocuSign message asking us to sign: [SIGN-NOW] push only (never answered, never auto-signed: a binding signature is
+    the operator's own act)."""
+    domain = str(sender or "").strip().lower().rpartition("@")[2]
+    if not any(domain == d or domain.endswith("." + d) for d in ESIGN_DOMAINS):
+        return False
+    return bool(_ESIGN_ASK.search(f"{subject}\n{text[:2000]}"))
+
+
+def sign_now(inb: Any, street: str = "") -> bool:
+    """One [SIGN-NOW] phone push per message (ledger-deduped by message id). No street in the push (ntfy topics are public)."""
+    if not ENABLED or not esign_notice(getattr(inb, "sender", ""), getattr(inb, "subject", ""), getattr(inb, "text", "")):
+        return False
+    from engine import push_notify
+    mid = str(getattr(inb, "message_id", "") or "")
+    return bool(push_notify.send_push("[SIGN-NOW] a document is waiting for your signature",
+                                      f"A transaction platform sent a signing request to {getattr(inb, 'mailbox', '') or 'a mailbox'}. "
+                                      "Open it from your inbox; nothing is signed automatically.", priority="high",
+                                      dedup_key=f"signnow:{hashlib.sha256(mid.encode()).hexdigest()[:16]}", category="ready_to_sign"))
+
+
+def single_live_property(contact: Any, now: datetime | None = None) -> str:
+    """The person's ONE live property key (touched or answered in the last 14 days), else '' (none, or more than one: never guessed)."""
+    try:
+        live = person_state(contact).live_properties((now or datetime.now(UTC)).astimezone(UTC))
+    except Exception:                                                     # noqa: BLE001
+        return ""
+    return next(iter(live)) if len(live) == 1 else ""
 
 
 # -- helpers for writers ------------------------------------------------------------------------------------------------------------------
