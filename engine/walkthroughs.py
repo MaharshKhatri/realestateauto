@@ -168,6 +168,28 @@ def _alt_time(text: str, slot: datetime) -> datetime | None:
     return None
 
 
+def _when_stored(value: Any) -> datetime | None:
+    """A stored timestamp as an aware datetime: ISO text (a trailing Z, a naive value read as UTC), epoch seconds or milliseconds
+    (int / float / digit text). NULL or anything unreadable -> None, so the caller skips that row (2026-12-09 on the VM: a numeric
+    sms_history.at raised "fromisoformat: argument must be str" inside sms_gateway.work and took the SMS worker down)."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        if isinstance(value, (int, float)) or (isinstance(value, str) and re.fullmatch(r"\s*\d{9,13}(?:\.\d+)?\s*", value)):
+            number = float(value)
+            if number > 1e11:                                   # milliseconds
+                number /= 1000.0
+            return datetime.fromtimestamp(number, timezone.utc)
+        if isinstance(value, bytes):
+            value = value.decode("utf-8", "replace")
+        if not isinstance(value, str) or not value.strip():
+            return None
+        when = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
 def backfill(now: datetime, *, sms_db: Path | None = None) -> dict[str, int]:
     """Every in-person slot we offered (or an agent agreed to) on a live deal becomes a row. Re-running adds nothing and never reopens a
     row that is done. -> counts only."""
@@ -186,9 +208,11 @@ def backfill(now: datetime, *, sms_db: Path | None = None) -> dict[str, int]:
             cols = {r[1] for r in con.execute("PRAGMA table_info(sms_history)")}
             where = " WHERE direction='out'" if "direction" in cols else ""
             for phone, body, at in con.execute("SELECT phone, body, at FROM sms_history" + where):
-                events.setdefault(deal_ledger.digits(phone)[-10:], []).append((datetime.fromisoformat(at), "out", body or ""))
+                if (when := _when_stored(at)) is not None and phone:
+                    events.setdefault(deal_ledger.digits(phone)[-10:], []).append((when, "out", body or ""))
             for phone, body, at in con.execute("SELECT from_phone, text, received_at FROM inbound"):
-                events.setdefault(deal_ledger.digits(phone)[-10:], []).append((datetime.fromisoformat(at), "in", body or ""))
+                if (when := _when_stored(at)) is not None and phone:
+                    events.setdefault(deal_ledger.digits(phone)[-10:], []).append((when, "in", body or ""))
         finally:
             con.close()
     counts = {"proposed": 0, "confirmed": 0, "skipped": 0}
@@ -221,8 +245,8 @@ def backfill(now: datetime, *, sms_db: Path | None = None) -> dict[str, int]:
                 slot, status, source = explicit, "proposed", "sms_in" + (f":{flag}" if flag else "")
             elif re.search(r"\b(?:could we make it|how about|at)\b", body, re.I) and (alt := _alt_time(body, slot)) and not _when_named_day(body):
                 slot, status = alt, "proposed"
-        if deal.get("sms_walkthrough_slot") and not slot:
-            slot, status, source = datetime.fromisoformat(deal["sms_walkthrough_slot"]), "confirmed" if deal.get("sms_walkthrough_confirmed") else "proposed", "ledger"
+        if deal.get("sms_walkthrough_slot") and not slot and (stored := _when_stored(deal["sms_walkthrough_slot"])) is not None:
+            slot, status, source = stored, "confirmed" if deal.get("sms_walkthrough_confirmed") else "proposed", "ledger"
         if not slot or slot <= now:
             continue
         current = get(deal["id"])

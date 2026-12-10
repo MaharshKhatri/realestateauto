@@ -141,3 +141,29 @@ def test_a_phone_only_buyer_gets_a_text_confirms_says_yes_and_becomes_the_walker
     live.now[0] += timedelta(minutes=15)
     assert wt.tick(live.gateway, live.now[0])["agent_told"] == 1
     assert live.sent[-1]["to"] == SELLER and live.sent[-1]["text"].startswith("My buying partner Lee will walk it Thursday at 2 PM")
+
+
+def test_backfill_skips_numeric_and_null_timestamps_without_crashing(live):
+    """2026-12-09 on the VM: sms_history.at held epoch numbers / NULL and fromisoformat took the SMS worker down."""
+    key = seller_deal()
+    live.now[0] = WED
+    con = sqlite3.connect(live.path / "sms_compliance.db")
+    con.execute("INSERT INTO sms_history(id, phone, sender, body, at) VALUES (?,?,?,?,?)",
+                ("out-blank", SELLER, "+15135550100", "Could we walk it Friday at 2 PM?", ""))   # NOT NULL here; NULL is in the unit test below
+    con.execute("INSERT INTO sms_history(id, phone, sender, body, at) VALUES (?,?,?,?,?)",
+                ("out-epoch", SELLER, "+15135550100", "Could we walk it Thursday at 2 PM to confirm the scope?", WED.timestamp()))
+    con.commit()
+    con.close()
+    counts = wt.backfill(WED)                                    # no TypeError
+    assert counts["proposed"] == 1                               # the epoch row (stored as text by the column) was read; the blank one skipped
+    assert datetime.fromisoformat(wt.get(key)["slot"]) == THU_2PM
+
+
+def test_stored_timestamps_parse_defensively():
+    assert wt._when_stored(None) is None and wt._when_stored("") is None and wt._when_stored("not a date") is None
+    assert wt._when_stored(WED.timestamp()) == WED
+    assert wt._when_stored(int(WED.timestamp() * 1000)) == WED                  # milliseconds
+    assert wt._when_stored(str(int(WED.timestamp()))) == WED                     # epoch as text
+    assert wt._when_stored("2026-12-09T15:00:00Z") == WED
+    assert wt._when_stored("2026-12-09T15:00:00") == WED                         # naive = UTC
+    assert wt._when_stored(True) is None
