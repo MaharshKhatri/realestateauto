@@ -217,6 +217,7 @@ def backfill(now: datetime, *, sms_db: Path | None = None) -> dict[str, int]:
             con.close()
     counts = {"proposed": 0, "confirmed": 0, "skipped": 0}
     agreed: dict[str, str] = {}
+    answered_deals: set[str] = set()
     for phone, items in events.items():
         candidates = by_phone.get(phone) or []
         if len(candidates) != 1:
@@ -227,14 +228,17 @@ def backfill(now: datetime, *, sms_db: Path | None = None) -> dict[str, int]:
             continue
         zone = _zone(deal)
         slot, status, source = None, "", ""
+        answered = False                                        # v6.2c-3: our own offer of a time is never a row until the agent answers it
         for at, direction, body in sorted(items, key=lambda t: t[0]):
             if direction == "out":
                 s = _slot_from_out(body, at, zone)
                 if s:
                     slot, status, source = s, status or "proposed", "sms_out"
+                    answered = False
                 continue
             if slot is None:
                 continue
+            answered = True
             # v6.2 step 3c: confirmed only when they wrote a day and a time AND said yes; their own day + time without a yes is a proposal;
             # a time with no day is read against our day only as a proposal; a weekday that disagrees with the date keeps the date (flagged)
             explicit = deal_ledger.slot(body, at, zone)
@@ -245,8 +249,12 @@ def backfill(now: datetime, *, sms_db: Path | None = None) -> dict[str, int]:
                 slot, status, source = explicit, "proposed", "sms_in" + (f":{flag}" if flag else "")
             elif re.search(r"\b(?:could we make it|how about|at)\b", body, re.I) and (alt := _alt_time(body, slot)) and not _when_named_day(body):
                 slot, status = alt, "proposed"
+        if slot and source == "sms_out" and not answered:
+            slot = None                                         # we offered a time and they never wrote back: nothing to rescue
         if deal.get("sms_walkthrough_slot") and not slot and (stored := _when_stored(deal["sms_walkthrough_slot"])) is not None:
             slot, status, source = stored, "confirmed" if deal.get("sms_walkthrough_confirmed") else "proposed", "ledger"
+        if slot:
+            answered_deals.add(deal["id"])
         if not slot or slot <= now:
             continue
         current = get(deal["id"])
@@ -257,6 +265,12 @@ def backfill(now: datetime, *, sms_db: Path | None = None) -> dict[str, int]:
         counts[status] += 1
         if status == "confirmed":
             agreed[deal["id"]] = slot.isoformat()
+    # v6.2c-3: rows an earlier backfill made from our own unanswered text are retired, so no rescue text goes about them
+    counts["dropped"] = 0
+    for row in rows(("proposed",)):
+        if row.get("source") == "sms_out" and row["deal_id"] not in answered_deals:
+            upsert(row["deal_id"], now, status="dropped")
+            counts["dropped"] += 1
     if agreed:                                                  # the buyer flow books against the deal's own slot
         from engine import desk_state
         with desk_state.edit(deal_ledger.path(), {"deals": {}}) as doc:

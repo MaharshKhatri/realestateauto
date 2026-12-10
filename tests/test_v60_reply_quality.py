@@ -80,6 +80,7 @@ def test_sms_stuck_names_the_reasons_and_a_safe_suggestion(desk):
 def test_choose_alerts_when_every_draft_is_refused(desk, monkeypatch):
     from engine import anthropic_client as ac, sms_negotiator as sn
     monkeypatch.setattr(ac, "api_key", lambda: "")
+    monkeypatch.setattr(sn, "STUCK_TEMPLATE_SEND", False)       # the alert path (v6.2c-4's template send: test_v62c4_stuck_sms.py)
     reply = sn.Reply(("I'll swing by the house Thursday to see it.",), "d1")
     assert sn._choose(reply, [], {}, NOW, inbound="Can you see it this week?", deal={"id": "d1"}) is None
     assert [a[0] for a in desk] == ["SMS-STUCK"] and "in-person" in desk[0][2]
@@ -120,6 +121,7 @@ def test_no_wholesalers_and_our_cancellation_stay_dead(desk):
 # -- item 9: a written / formal offer request ----------------------------------------------------------------------------------------
 def test_a_formal_offer_request_alerts_the_operator_when_no_letter_goes(desk, monkeypatch):
     monkeypatch.delenv("AUTO_LOI_ENABLED", raising=False)
+    monkeypatch.setattr(offer_letter, "UNDERWRITE_ON_REQUEST", False)   # the alert path (v6.2c-3's underwrite-first path: test_v62c3_written_offer.py)
     deal = {"id": "d9", "street": "9 Example Rd", "state": "OH"}
     assert offer_letter.route_written(deal, "Please send a formal offer so I can present it.", None, NOW) == "AUTO_LOI_ENABLED is off"
     assert desk[0][0] == "APPROVE-CONTRACT" and "formal / written offer" in desk[0][2]

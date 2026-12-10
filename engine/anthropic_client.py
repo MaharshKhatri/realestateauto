@@ -541,6 +541,9 @@ def day_limit(group: str, job: str, now: datetime, raw: dict[str, Any], tot: dic
 def headroom(group: str, job: str = "", now: datetime | None = None) -> float:
     """What this group may still spend today under the same rules reserve() applies (daily line, reserves, group and research caps)."""
     now = now or datetime.now(timezone.utc)
+    from engine import routine_coverage
+    if routine_coverage.blocks(group, job, now):            # v6.2c-3: covered by today's [ROUTINE-*] file
+        return 0.0
     raw = _read()
     tot = spent(now)
     room = day_limit(group, job, now, raw, tot) - tot["day"]
@@ -556,6 +559,9 @@ def headroom(group: str, job: str = "", now: datetime | None = None) -> float:
 
 def reserve(model: str, group: str, job: str, worst: float, now: datetime | None = None, *, provider: str = "anthropic") -> str:
     now = now or datetime.now(timezone.utc)
+    from engine import routine_coverage                      # v6.2c-3: a [ROUTINE-*] file covered this research today: no API spend (both budget modes)
+    if (covered := routine_coverage.blocks(group, job, now)):
+        raise BudgetExceeded(f"{job} skipped: a [ROUTINE-{'LEADS' if covered == 'deal' else 'BUYERS'}] file covered it today", kind="routine_covered")
     if budget_mode() == "cycle":
         return _reserve_cycle(model, group, job, worst, now, provider=provider)
     purchased = now.astimezone(ET) >= CREDITS_EXPIRE
@@ -667,17 +673,14 @@ def settle(rid: str, cost: float | None, *, usage: dict[str, Any] | None = None,
 
 def book_free(provider: str, model: str, group: str, job: str, *, usage: dict[str, Any] | None = None, cost: float = 0.0, note: str = "",
               now: datetime | None = None) -> None:
-    """Book a non-Anthropic call (free tier at $0, or a paid provider at its real cost) in the same ledger, with its provider and model."""
-    rid = reserve(model, group, job, 0.0, now, provider=provider) if budget_mode() == "cycle" else None
-    if rid is None:                                                 # sprint mode keeps the old reserve(); write the event directly
-        with _locked(ledger_path()):
-            raw = _read()
-            n = now or datetime.now(timezone.utc)
-            raw["events"].append({"ts": n.timestamp(), "day": et_day(n), "group": group, "job": job, "model": model, "provider": provider, "cost": cost,
-                                  **({"usage": usage} if usage else {}), **({"note": note} if note else {})})
-            _write(raw)
-        return
-    settle(rid, cost, usage=usage, note=note)
+    """Book a call that already happened (a free tier at $0) in the same ledger, with its provider and model. Written directly: no budget check
+    can refuse a record of a call that was made."""
+    with _locked(ledger_path()):
+        raw = _read()
+        n = now or datetime.now(timezone.utc)
+        raw["events"].append({"ts": n.timestamp(), "day": et_day(n), "group": group, "job": job, "model": model, "provider": provider, "cost": cost,
+                              **({"usage": usage} if usage else {}), **({"note": note} if note else {})})
+        _write(raw)
 
 
 def reserve_batch(model: str, group: str, job: str, input_chars: int, max_tokens: int, *, n: int = 1, one_hour: bool = False, now: datetime | None = None) -> str:

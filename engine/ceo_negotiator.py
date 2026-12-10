@@ -323,7 +323,7 @@ def run_inbox(now: datetime, *, io: Any = None, transport: Any = None, days: int
             continue
         for inb in sorted(msgs, key=lambda m: m.date):
             rec = idx.relate(inb)
-            if not inb.message_id or not inb.human or inb.date < cutoff or rec is None or rec.get("ambiguous") or rec.get("track") == "partner":
+            if not inb.message_id or not inb.human or inb.date < cutoff or rec is None or rec.get("ambiguous") or rec.get("notice") or rec.get("track") == "partner":
                 continue
             try:
                 res = process(inb, rec, io=io, st_main=st_main, convos=convos, deal=deal_for(rec, queue), now=now, transport=transport)

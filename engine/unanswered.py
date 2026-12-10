@@ -67,6 +67,8 @@ def _parse(stamp: Any) -> datetime | None:
 def email_reason(inb: Any, rec: dict[str, Any] | None, *, approvals: list[dict[str, Any]], an_state: dict[str, Any], thread_key: str = "",
                  status: dict[str, Any] | None = None) -> tuple[str, str] | None:
     """(reason, command) for one unanswered e-mail, or None when it is not ours to list (a pending draft: [UNSENT-DRAFT] has it)."""
+    if rec is not None and rec.get("notice"):
+        return None                                                  # v6.2c-4: a dotloop notice: no answer is due
     item = next((i for i in reversed(approvals) if i.get("message_id") == inb.message_id), None)
     if item is not None:
         st_ = item.get("status")

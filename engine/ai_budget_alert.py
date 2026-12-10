@@ -13,7 +13,7 @@ LOGGER = logging.getLogger(__name__)
 
 def reason_of(exc: BaseException) -> str:
     kind = getattr(exc, "kind", "") or type(exc).__name__
-    if kind in ("daily_cap", "group_cap", "sprint_cap", "cycle_cap", "research_cap", "purchased_cap", "expired", "ledger"):
+    if kind in ("daily_cap", "group_cap", "sprint_cap", "cycle_cap", "research_cap", "purchased_cap", "expired", "ledger", "routine_covered"):
         return f"AI budget ({kind})"
     return f"AI unavailable ({kind})"
 

@@ -449,7 +449,8 @@ TEMPLATES: dict[str, Callable[[str, str, str], str]] = {
                                                     "In the meantime, could you send interior photos or a short video, and tell me the age of the roof, furnace and plumbing and whether it is occupied?"),
     "PRICE_REQUEST": lambda first, street, state: _tpl(first, "Thanks for asking. I want to run the numbers carefully before I put an offer in writing. "
                                                       "Could you share what the seller needs to net, and the condition of the roof, furnace and plumbing?"),
-    "ATTACHMENT_RECEIVED": lambda first, street, state: _tpl(first, "Thanks for sending the materials. What day and time could I walk the property to firm up an as-is cash number?"),
+    "ATTACHMENT_RECEIVED": lambda first, street, state: _tpl(first, ("Thanks for sending the materials. Could the seller also send a short recorded phone video of each room plus the roof, "
+                                                                       "furnace, water heater and basement, so I can firm up an as-is cash number?")),
     "BUYER_REPLY": lambda first, street, state: _tpl(first, "Thanks for getting back to me. So I can send the right deals, what is your buy box (areas, price range and rehab level) "
                                                     "and how quickly can you close?"),
     "NO_ASSIGNMENTS": lambda first, street, state: _tpl(first, "Understood, and thank you for being direct. If the seller would consider a direct purchase by me, or by an entity I name "
@@ -573,8 +574,21 @@ class ThreadIndex:
         if street and rec.get("track") == "deal":
             self.streets.setdefault(street, {})[key] = rec
 
+    def notice(self, inb: Inbound) -> dict[str, Any] | None:
+        """v6.2c-4: a transaction-platform notice (dotloop) is a notice, never a message to answer. It is tied to the deal whose street
+        its body (or subject) names, when exactly one house matches; otherwise it is still a notice, with no house."""
+        if not is_notice_sender(inb.sender):
+            return None
+        na = _na()
+        text = f"{inb.subject}\n{inb.text}"
+        hits = {house_key(rec): rec for key, recs in self.streets.items() if na.street_in(text, key) for rec in recs.values()}
+        base = next(iter(hits.values())) if len(hits) == 1 else {"street": "", "state": "", "track": "deal"}
+        return {**base, "notice": True, "match": "notice_body" if len(hits) == 1 else "notice_unmatched"}
+
     def relate(self, inb: Inbound) -> dict[str, Any] | None:
         """Resolve authoritative headers and exact subjects before considering a named property."""
+        if (note := self.notice(inb)) is not None:
+            return note
         na = _na()
         who = na.normalize_counterparty(inb.sender)
         for mid in (inb.in_reply_to, *reversed(inb.references)):
@@ -594,12 +608,44 @@ class ThreadIndex:
             return named[0]
         if len(named) > 1:
             return _ambiguous(named)
+        # v6.2c-4: the same agent writing from a NEW thread with another subject: the street named in the body, else their one house
+        houses = [r for r in mine if r.get("track") != "partner"]
+        if houses:
+            body = strip_quoted_text(inb.text)
+            in_body = [r for r in houses if na.street_in(body, na.normalize_street(r.get("street")))]
+            if len(in_body) == 1:
+                return {**in_body[0], "match": "body_street"}
+            if len(in_body) > 1:
+                return _ambiguous(in_body)
+            other = [a for a in _ADDRESS.findall(f"{inb.subject}\n{body}")
+                     if not any(na.street_in(a, na.normalize_street(r.get("street"))) for r in houses)]
+            if len({house_key(r) for r in houses}) == 1 and not other:   # another address named: their other listing, never guessed
+                return {**houses[-1], "match": "sender_one_house"}
         # Older send logs rarely include a subject, but the physical street must still agree.
         named = [rec for key, recs in self.streets.items() if na.street_in(inb.subject, key)
                  for rec in recs.values() if rec.get("account") in (None, "", inb.mailbox)]
         if len(named) == 1:
             return named[0]
         return _ambiguous(named) if named else None
+
+
+NOTICE_DOMAINS = ("dotloop.com",)                            # v6.2c-4: transaction-platform notices: matched by address, never answered
+
+
+def is_notice_sender(sender: str) -> bool:
+    domain = str(sender or "").strip().lower().rpartition("@")[2]
+    return any(domain == d or domain.endswith("." + d) for d in NOTICE_DOMAINS)
+
+
+_ADDRESS = re.compile(r"\b\d{1,6}\s+(?:[NSEW]\.?\s+)?(?:[A-Za-z0-9]+\s+){0,2}?(?:St|Street|Ave|Avenue|Rd|Road|Dr|Drive|Ln|Lane|Ct|Court|"
+                      r"Blvd|Boulevard|Way|Pl|Place|Ter|Terrace|Cir|Circle|Pkwy|Parkway|Hwy|Highway)\b\.?", re.I)
+_QUOTE_CUT = re.compile(r"(?im)^(?:On .{0,200}wrote:|-{2,}\s*Original Message|From:\s.+|>.*)$")
+
+
+def strip_quoted_text(text: str) -> str:
+    """The sender's own words (quoted history below "On ... wrote:" / "From:" / ">" lines cut), so an old street never decides."""
+    m = _QUOTE_CUT.search(str(text or ""))
+    return str(text or "")[: m.start()] if m else str(text or "")
 
 
 _EXT_SKIP_PREFIXES = ("[AUTOPILOT-", "[DEAL-REPLY]", "[PARTNER-REPLY]", "[APPROVE-", "[CALL-NOW]", "[THIN-DEAL]", "[REVIEW]", "[READY-TO-SIGN]", "[AUTO-QUAL-SENT]")
@@ -1295,6 +1341,8 @@ def send_reply(inb: Inbound, body: str, *, io: Any, st: dict[str, Any], idx: Thr
     """Check every gate, then (unless dry-run) send one threaded reply FROM the mailbox that owns the thread and log it. The intent is on disk before SMTP;
     an uncertain failure (dropped line, timeout) is settled by the outbox against Gmail Sent and is never retried or sent from another mailbox."""
     rec = idx.relate(inb)
+    if rec is not None and rec.get("notice"):
+        return ReplyResult(False, problems=["a transaction-platform notice (dotloop): no answer goes to it"])
     body = _na().hc.strip_reply_footer(body)          # drafts queued earlier still hold the old footer
     body = _na().hc.sanitize_greeting(body)           # v6.0 item 11: "Hi <<<," -> "Hi there,"
     if auto and (scenario in {"AUTO_QUAL", "ROUTINE"} or scenario.startswith("TIER1_")):
@@ -1681,6 +1729,9 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
                     if len(hits) == 1:
                         rec = {**hits[0],"message_id":roots[0][3],"account":acct_id}
                 done.add(inb.message_id)
+                if rec is not None and rec.get("notice"):           # v6.2c-4: a dotloop notice: logged against its deal, never answered
+                    out["notices"] = out.get("notices", 0) + 1
+                    continue
                 if rec is None:
                     if (acct_id, inb.message_id) in getattr(io, "thread_errors", ()):
                         retry_pages.add((acct_id, folder))

@@ -1108,6 +1108,31 @@ class ComplianceLedger:
             tuple(dict.fromkeys(url for row in rows for url in json.loads(row["media_json"]))),
         )
 
+    def stuck_threads(self, now: datetime, *, min_age: timedelta = timedelta(minutes=15),
+                      max_age: timedelta = timedelta(hours=23)) -> list[dict[str, Any]]:
+        """v6.2c-4: the latest inbound text per conversation whose handoff finished (complete) with no text of ours to that number after it,
+        received between max_age and min_age ago, from a number not on the stop list. The worker re-opens each once."""
+        now = now.astimezone(UTC)
+        with self._db() as db:
+            rows = db.execute(
+                """SELECT i.* FROM inbound i
+                   WHERE i.handoff_status='complete' AND i.received_at<=? AND i.received_at>=?
+                     AND NOT EXISTS (SELECT 1 FROM inbound j WHERE j.provider=i.provider AND j.from_phone=i.from_phone
+                                     AND j.to_phone=i.to_phone AND j.received_at>i.received_at)
+                     AND NOT EXISTS (SELECT 1 FROM sms_history h JOIN outbound o ON o.idempotency_key=h.id
+                                     WHERE h.phone=i.from_phone AND h.at>i.received_at
+                                     AND o.status IN ('sent','sending','unknown','queued','accepted','delivered'))
+                   ORDER BY i.received_at""",
+                ((now - min_age).isoformat(), (now - max_age).isoformat()),
+            ).fetchall()
+        return [dict(r) for r in rows if not self.is_suppressed(r["from_phone"])]
+
+    def reopen_handoff(self, provider: str, event_id: str) -> bool:
+        with self._db() as db:
+            cur = db.execute("UPDATE inbound SET handoff_status='pending', handoff_error='redraft' "
+                             "WHERE provider=? AND event_id=? AND handoff_status='complete'", (provider, event_id))
+            return bool(cur.rowcount)
+
     def mark_handoff(self, provider: str, event_id: str, *, error: str | None) -> None:
         with self._db() as db:
             db.execute(
@@ -1475,6 +1500,32 @@ class ComplianceLedger:
                 (stale_before, limit),
             ).fetchall()
         return [dict(row) for row in rows]
+
+
+def redraft_stuck(ledger: Any, now: datetime, *, state_path: Path | None = None) -> int:
+    """v6.2c-4: re-open (once per event) every finished inbound text that got no answer, so the next handoff retry drafts it again with
+    the template fallback (engine.sms_negotiator: a stuck draft now sends a template text). STOP and binding-contract texts are left
+    alone. -> rows re-opened."""
+    from engine import deal_ledger, desk_state
+    path = state_path or Path(desk_state.directory()) / "sms_redraft.json"
+    done = desk_state.read(path, {})
+    if not isinstance(done, dict):
+        done = {}
+    reopened = 0
+    for row in ledger.stuck_threads(now):
+        key = f"{row['provider']}:{row['event_id']}"
+        if key in done or classify_inbound_text(row["text"]) in {"stop", "start"} or deal_ledger.binding_request(row["text"] or ""):
+            continue
+        if ledger.reopen_handoff(row["provider"], row["event_id"]):
+            reopened += 1
+        done[key] = now.isoformat()
+    if reopened or done:
+        cutoff = (now - timedelta(days=3)).isoformat()
+        with desk_state.edit(path, {}) as doc:
+            doc.update(done)
+            for k in [k for k, v in doc.items() if str(v) < cutoff]:
+                doc.pop(k, None)
+    return reopened
 
 
 def _reply_delay():
@@ -2105,10 +2156,14 @@ def create_app(
             if not sms_transport.SHUTDOWN.is_set():
                 await in_daemon_thread(work)
 
+        async def redraft():                                     # v6.2c-4: a thread answered with nothing is drafted again, once
+            if not sms_transport.SHUTDOWN.is_set():
+                await asyncio.to_thread(redraft_stuck, gateway.ledger, gateway.clock())
+
         tasks = []
         if run_workers and sms_transport.mode() == "a2p_live":
             tasks = [asyncio.create_task(repeat(work, seconds))
-                     for work, seconds in ((cold, 60), (retry, 20), (refill, 600), (walkthroughs, 300))]   # v6.1: cold every minute
+                     for work, seconds in ((cold, 60), (retry, 20), (refill, 600), (walkthroughs, 300), (redraft, 300))]
         try:
             yield
         finally:

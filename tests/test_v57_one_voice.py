@@ -1,6 +1,8 @@
 """v5.7 item 3: one voice per thread. Real outbound strings from the 2026-12-09 SMS history."""
 from __future__ import annotations
 
+import pytest
+
 from datetime import timedelta
 
 from engine import sms_gateway, sms_negotiator as neg, sms_transport, walkthroughs as wt
@@ -12,6 +14,12 @@ LICENSE = "I'll verify my partner's license status before the walkthrough. Would
 def out(body):
     return {"direction": "out", "body": body, "at": NOW.isoformat()}
 
+
+
+@pytest.fixture(autouse=True)
+def _refusal_only(monkeypatch):
+    """These pin which drafts are refused; v6.2c-4's template text after a refusal has its own tests (test_v62c4_stuck_sms.py)."""
+    monkeypatch.setattr(neg, "STUCK_TEMPLATE_SEND", False)
 
 def test_a_burst_waits_90_seconds_for_one_answer(monkeypatch):
     monkeypatch.delenv("SMS_REPLY_DEBOUNCE_MIN_SEC", raising=False)
