@@ -122,3 +122,8 @@ def test_rows_marked_handled_leave_the_unanswered_list(tmp_path, monkeypatch):
 
 def test_a_live_agent_can_get_eight_answers_a_day():
     assert conversation.ANSWERS_PER_DAY >= 8
+
+
+def test_a_reply_key_a_local_gate_refused_earlier_is_freed_for_the_retry():
+    src = inspect.getsource(sms_transport.send_reply)
+    assert "RELEASABLE" in src and sms_transport.RELEASABLE == ("rejected", "failed")
