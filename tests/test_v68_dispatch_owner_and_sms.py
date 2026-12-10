@@ -131,3 +131,7 @@ def test_a_reply_key_a_local_gate_refused_earlier_is_freed_for_the_retry():
 
 def test_operator_texts_are_not_held_behind_other_replies():
     assert 'not str(key).startswith("op-")' in inspect.getsource(sms_transport._reserve)
+
+
+def test_an_answer_that_already_went_returns_at_once_instead_of_waiting_for_the_slot():
+    assert '"delivered"' in inspect.getsource(sms_transport.send_reply)
