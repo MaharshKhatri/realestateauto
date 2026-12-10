@@ -92,9 +92,10 @@ def test_the_polite_close_restates_only_our_own_number():
 def test_cold_texts_wait_while_a_reply_is_being_answered(tmp_path):
     from datetime import timedelta
     with sms_transport.db(tmp_path) as con:
-        con.execute("CREATE TABLE IF NOT EXISTS inbound (received_at TEXT, handoff_status TEXT)")
-        con.execute("INSERT INTO inbound (received_at, handoff_status) VALUES (?, 'pending')", ((NOW - timedelta(minutes=5)).isoformat(),))
-        assert sms_transport._reply_waiting(con, NOW)
+        con.execute("CREATE TABLE IF NOT EXISTS inbound (from_phone TEXT, received_at TEXT, handoff_status TEXT)")
+        con.execute("INSERT INTO inbound VALUES ('+15555550123', ?, 'pending')", ((NOW - timedelta(minutes=5)).isoformat(),))
+        assert sms_transport._reply_waiting(con, NOW, "+15555550999")
+        assert not sms_transport._reply_waiting(con, NOW, "+15555550123")     # a text to the person who wrote is their answer
         con.execute("UPDATE inbound SET received_at=?", ((NOW - timedelta(minutes=45)).isoformat(),))   # a crashed handoff stops holding
         assert not sms_transport._reply_waiting(con, NOW)
 

@@ -556,11 +556,12 @@ REPLY_SLOT_WAIT_SECONDS = 60  # v6.8: was 20 s; a 2-segment text at 0.05 msg/s h
 REPLY_WAIT_MINUTES = 30     # an inbound left in pending / processing longer than this (a crashed handoff) no longer holds cold texts
 
 
-def _reply_waiting(con, now):
+def _reply_waiting(con, now, phone=""):
+    """An inbound text from SOMEONE ELSE is waiting for its answer (a text to the person who wrote is that answer)."""
     cutoff = (now - timedelta(minutes=REPLY_WAIT_MINUTES)).astimezone(timezone.utc).isoformat()
     try:
-        return con.execute("SELECT 1 FROM inbound WHERE handoff_status IN ('pending','processing') AND received_at>=? LIMIT 1",
-                           (cutoff,)).fetchone() is not None
+        return con.execute("SELECT 1 FROM inbound WHERE handoff_status IN ('pending','processing') AND received_at>=? "
+                           "AND from_phone<>? LIMIT 1", (cutoff, phone or "")).fetchone() is not None
     except sqlite3.OperationalError:                                   # no inbound table (a bare test ledger)
         return False
 
@@ -591,7 +592,7 @@ def _reserve(con, numbers, cap, mps, per_number, key, phone, text, parts, stamp,
             phone, stamp - COOLDOWN.total_seconds())).fetchone():
         why.append("busy")
         return None, None
-    if lane != "reply" and REPLIES_FIRST and _reply_waiting(con, now):
+    if lane != "reply" and REPLIES_FIRST and _reply_waiting(con, now, phone):
         why.append("reply_first")                             # v6.8 (Dec 10: 6 replies starved, "reply budget slot temporarily busy")
         return None, None
     last = con.execute("SELECT at,parts FROM desk_sms ORDER BY at DESC LIMIT 1").fetchone()
