@@ -8,3 +8,6 @@ markets:
   cleveland_oh: [216]
   indianapolis_in: [317, 463]
   detroit_mi: [313]
+# Established numbers that skip the 25 / 50 / 75 / 100 warm-up ramp (they stay under the brand / T-Mobile pool cap and every other gate).
+# Area code + last 4 only ("AAA*LLLL"); never a full number here. Env SMS_RAMP_EXEMPT adds more.
+ramp_exempt: ["513*8899"]

@@ -181,6 +181,31 @@ def test_prewarm_texts_only_sms_permitted_buyers(desk, monkeypatch):
     assert {p for p, _ in desk.texts} == {"+16145550300", "+16145550301"}
 
 
+def test_prewarm_skips_buyers_who_already_got_the_reply_teaser_for_this_deal(desk, monkeypatch):
+    desk.put()
+    bs.refresh(KEY, NOW)
+    top = [b["id"] for b in desk.get()["shortlist"]["buyers"][:5]]
+    by_id = {b["email"]: b for b in desk.registry}
+    by_id[top[4]].update(email_verdict="CATCH_ALL", phone="+16145550377")    # reachable by text only, but teased by e-mail
+    monkeypatch.setattr(bs, "sms_permitted", lambda phone: True)
+
+    def teaser(to, status):
+        return {"id": f"t-{to}", "kind": "metro_pitch", "to": to, "body": "teaser", "lane": 0, "thread": {}, "subject": "",
+                "status": status, "trigger": "reply_teaser"}
+    with desk_state.edit(deal_ledger.path(), {"deals": {}}) as doc:
+        doc["deals"][KEY]["actions"] = {f"t-{to}": teaser(to, status) for to, status in
+                                        ((top[0], "pending"), (top[1], "sent"), (top[2], "superseded"), (top[4], "sent"))}
+        doc["deals"][KEY]["reply_teaser_at"] = NOW.isoformat()
+    other = {**_deal(id="deal-other"), "actions": {"x": teaser(top[3], "sent")}}         # a teaser on ANOTHER deal does not count
+    with desk_state.edit(deal_ledger.path(), {"deals": {}}) as doc:
+        doc["deals"]["deal-other"] = other
+    assert bs.prewarm(KEY, NOW) == 2                                          # top[2] (superseded teaser) and top[3]
+    pitched = sorted(a["to"] for a in desk.get()["actions"].values() if a["trigger"] == "shortlist-prewarm")
+    assert pitched == sorted([top[2], top[3]])
+    assert not desk.texts                                                      # top[4] got the teaser: no text either
+    assert set(desk.get()["shortlist"]["prewarmed"]) == {top[2], top[3]}
+
+
 def test_michigan_and_alabama_buyers_get_buy_box_only(desk):
     for state, city in (("MI", "Detroit"), ("AL", "Birmingham")):
         for b in desk.registry:

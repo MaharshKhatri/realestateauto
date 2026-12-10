@@ -131,5 +131,6 @@ def test_number_rotation_never_exceeds_campaign_or_reuses_id(deal,monkeypatch):
     gate={"provisioned":True,"assigned_numbers":numbers,"daily_cap":20,"tmobile_daily_cap":2,"mps":2}
     assert sms_transport.reserve_number(gate,"k","dst","Test",NOW)==numbers[0]
     assert not sms_transport.reserve_number(gate,"k","dst","Test",NOW+timedelta(seconds=1))
-    assert sms_transport.reserve_number(gate,"k2","dst","Test",NOW+timedelta(seconds=1))==numbers[1]
+    # v6.5 sticky sender: "dst" already heard from numbers[0], so its next text stays on numbers[0] and never rotates to numbers[1]
+    assert sms_transport.reserve_number(gate,"k2","dst","Test",NOW+timedelta(seconds=1))==numbers[0]
     assert not sms_transport.reserve_number(gate,"k3","dst","Test",NOW+timedelta(seconds=2))

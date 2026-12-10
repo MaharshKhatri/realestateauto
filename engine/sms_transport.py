@@ -338,7 +338,7 @@ def brake_report(now, *, state_dir=None, hours=24):
 # v6.5 Part A: the number pool. Sticky sender (one of our numbers per contact, for good), local presence on first texts, a per-number
 # warm-up ramp on the cold lanes and a pool-wide cap on one cold body (no snowshoeing). The brand / T-Mobile daily cap stays the pool's
 # one shared limit (campaign_limits): adding numbers never raises it.
-STICKY = True                                  # tests written before v6.5 pin these off (conftest _pre_v65_defaults)
+STICKY = True                                  # module switches: a test may pin one off with monkeypatch
 RAMP = True
 SAME_BODY_GUARD = True
 NUMBERS_CONFIG = Path(__file__).resolve().parents[1] / "config" / "sms_numbers.yaml"
@@ -407,6 +407,35 @@ def sending_day(con, number, day):
     before = con.execute(f"SELECT COUNT(DISTINCT day) FROM desk_sms WHERE from_number=? AND day<? AND {LIVE_STATUSES_SQL}",
                          (number, day)).fetchone()[0]
     return int(before or 0) + 1
+
+
+def _exempt_keys():
+    """Established numbers that skip the warm-up ramp: config/sms_numbers.yaml `ramp_exempt` (area code + last 4, "AAA*LLLL", so no full
+    number sits in a tracked file) plus env SMS_RAMP_EXEMPT (comma list of full numbers or "AAA*LLLL")."""
+    entries = [x for x in (os.getenv("SMS_RAMP_EXEMPT") or "").split(",") if x.strip()]
+    try:
+        import yaml
+        conf = yaml.safe_load(NUMBERS_CONFIG.read_text(encoding="utf-8")) or {}
+        entries += [str(x) for x in (conf.get("ramp_exempt") or [])]
+    except (OSError, ValueError, ImportError):
+        pass
+    keys = set()
+    for entry in entries:
+        if "*" in entry:
+            code, _, tail = entry.partition("*")
+            code, tail = re.sub(r"\D", "", code), re.sub(r"\D", "", tail)
+            if len(code) == 3 and len(tail) == 4:
+                keys.add(code + tail)
+        elif d := deal_ledger.digits(entry):
+            keys.add(d[2:5] + d[-4:])
+    return keys
+
+
+def ramp_exempt(number):
+    """An established number: no 25 / 50 / 75 / 100 warm-up. The brand / T-Mobile pool cap, the per-number cap, the carrier brake, the
+    same-body cap and the sticky sender still apply to it."""
+    d = deal_ledger.digits(number)
+    return bool(d) and d[2:5] + d[-4:] in _exempt_keys()
 
 
 def ramp_cap(con, number, day):
@@ -564,7 +593,7 @@ def _reserve(con, numbers, cap, mps, per_number, key, phone, text, parts, stamp,
         for number in ([sticky] if sticky else numbers):
             if usage.get(number, 0) + parts > per_number:
                 continue
-            if RAMP and cold_used(con, number, day) + parts > ramp_cap(con, number, day):
+            if RAMP and not ramp_exempt(number) and cold_used(con, number, day) + parts > ramp_cap(con, number, day):
                 ramped = True
                 continue
             if carrier_brake(con, number, now)["throttled"]:
@@ -1072,7 +1101,8 @@ def pool_status(now, *, state_dir=None, gate=None):
                 "number": last4(number), "area_code": area_code(number), "assigned": number in assigned,
                 "configured": number in configured_numbers(), "in_pool": number in live,
                 "sending_day": sending_day(con, number, day), "used_today": cold_used(con, number, day),
-                "cap": min(per_number, ramp_cap(con, number, day)) if RAMP else per_number,
+                "cap": min(per_number, ramp_cap(con, number, day)) if RAMP and not ramp_exempt(number) else per_number,
+                "ramp_exempt": ramp_exempt(number),
                 "brake": "throttled" if brake["throttled"] else f"ok ({brake['strikes']} strikes in last {brake['attempts']})",
                 "spam_strikes_24h": spam_strikes(con, number, now, window=timedelta(hours=24)),
             })
@@ -1085,6 +1115,7 @@ def pool_lines(now, *, state_dir=None):
     for r in st["numbers"]:
         out.append(f"  {r['number']} ({r['area_code']}) assigned {'yes' if r['assigned'] else 'NO'}"
                    f"{'' if r['configured'] else ' (not configured)'} | day {r['sending_day']} | {r['used_today']} / {r['cap']} cold"
+                   f"{' (established: no ramp, brand cap)' if r.get('ramp_exempt') else ''}"
                    f" | brake {r['brake']} | spam strikes 24 h {r['spam_strikes_24h']}")
     if not st["numbers"]:
         out.append("  no number configured (TELNYX_FROM_NUMBERS / SMS_FROM_NUMBER)")

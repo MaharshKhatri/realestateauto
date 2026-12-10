@@ -513,6 +513,16 @@ def _buyers_by_id(deal_key: str, now: datetime) -> dict[str, dict[str, Any]]:
     return {b["id"]: b for b in pool(deal_ledger.doc()["deals"], None, now)}
 
 
+TEASER_NOT_DELIVERED = {"superseded", "failed", "skipped", "cancelled", "dropped"}
+
+
+def teased(deal: dict[str, Any]) -> set[str]:
+    """E-mails that got (or will get) this deal's reply teaser (v6.2c-2): a staged / sent metro_pitch with trigger "reply_teaser"."""
+    return {str(a.get("to") or "").lower() for a in (deal.get("actions") or {}).values()
+            if a.get("kind") == "metro_pitch" and a.get("trigger") == "reply_teaser"
+            and a.get("status") not in TEASER_NOT_DELIVERED}
+
+
 def prewarm(deal_key: str, now: datetime, *, gateway=None, send: bool = True) -> int:
     """Once per buyer per deal, top 5, only for a deal with our offer in writing. -> buyers asked (staged e-mails + texts sent)."""
     from engine import kill_switches
@@ -532,11 +542,14 @@ def prewarm(deal_key: str, now: datetime, *, gateway=None, send: bool = True) ->
             return 0
         sl = current.setdefault("shortlist", {})
         done = sl.setdefault("prewarmed", {})
+        already = teased(current)                                     # one first touch per buyer per deal: the teaser counts
         for entry in (sl.get("buyers") or [])[:PREWARM_TOP]:
             bid = entry["id"]
             buyer = everyone.get(bid)
             if bid in done or not buyer or score(buyer, {**current, "id": deal_key}, now)[0] <= 0:
                 continue
+            if str(buyer.get("email") or "").lower() in already - {""}:
+                continue                                              # the reply teaser already reached them (e-mail or text path)
             row = current.setdefault("buyers", {}).get(bid) or {}
             if row.get("withdrawn") or row.get("terms_sent_id") or row.get("anti_circumvention_confirmed"):
                 continue

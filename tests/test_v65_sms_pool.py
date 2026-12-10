@@ -3,6 +3,7 @@ and the campaign-assignment check. Invented numbers only (555 exchange)."""
 from __future__ import annotations
 
 import json
+import re
 import random
 from datetime import datetime, timedelta, timezone
 
@@ -194,6 +195,39 @@ def test_a_new_number_ramps_25_50_75_100_by_sending_day_and_replies_are_never_ca
     assert pool.reserve("r3", "+13135550184", "Hi", gate=gate) == CIN                     # day 4: 26 of 100
     monkeypatch.setenv("SMS_NUMBER_RAMP", "5,10")
     assert transport.ramp_caps() == [5, 10]
+
+
+def test_an_established_number_skips_the_ramp_but_stays_under_the_brand_cap(pool, monkeypatch, tmp_path):
+    conf = tmp_path / "sms_numbers.yaml"
+    conf.write_text('markets: {}\nramp_exempt: ["513*0100"]\n')                 # area code + last 4 of CIN, never a full number
+    monkeypatch.setattr(transport, "NUMBERS_CONFIG", conf)
+    monkeypatch.delenv("SMS_RAMP_EXEMPT", raising=False)
+    assert transport.ramp_exempt(CIN) and not transport.ramp_exempt(CIN2) and not transport.ramp_exempt("+16145550100")
+    monkeypatch.setenv("TELNYX_FROM_NUMBERS", CIN)
+    monkeypatch.setenv("TELNYX_BRAND_DAILY_CAP", "40")
+    gate = {**pool.gate, "assigned_numbers": [CIN], "daily_cap": 40}
+    today = NOW.astimezone(transport.ET).date().isoformat()
+    _seed(pool, CIN, today, 30)                                                    # day 1: past the 25 ramp
+    assert pool.reserve("e1", X, "Hi", gate=gate) == CIN                         # exempt: no ramp hold
+    _seed(pool, CIN, today, 9, phone=Z)                                           # 40 of 40 brand-cap segments used
+    why = []
+    assert pool.reserve("e2", Y, "Hi", gate=gate, why=why) is None and why == ["busy"]   # the brand cap still holds it
+    line = next(x for x in transport.pool_lines(NOW, state_dir=pool.dir) if x.strip().startswith("...0100"))
+    assert "established: no ramp" in line and "8899" not in line
+    monkeypatch.setenv("TELNYX_FROM_NUMBERS", CIN2)
+    _seed(pool, CIN2, today, 25)
+    gate2 = {**pool.gate, "assigned_numbers": [CIN2], "daily_cap": 1000}
+    monkeypatch.setenv("TELNYX_BRAND_DAILY_CAP", "1000")
+    why = []
+    assert pool.reserve("e3", "+13135550185", "Hi", gate=gate2, why=why) is None and why == ["ramp"]   # not exempt: ramped
+    monkeypatch.setenv("SMS_RAMP_EXEMPT", CIN2)                                    # env adds a full number on the VM only
+    assert pool.reserve("e4", "+13135550186", "Hi", gate=gate2) == CIN2
+
+
+def test_the_committed_ramp_exemption_holds_no_full_phone_number():
+    text = transport.NUMBERS_CONFIG.read_text(encoding="utf-8")
+    assert not re.search(r"\d{7,}|\d{3}[-. ]\d{3}[-. ]\d{4}", text)
+    assert "513*8899" in text and "5138899" in transport._exempt_keys()
 
 
 # -- no snowshoeing: one cold body to at most 40 contacts a day across the pool ---------------------------------------------------------

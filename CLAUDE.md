@@ -3238,13 +3238,14 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     (`sticky_sender`: the latest of the number they texted and the number we last texted from; the gateway refuses a second number too,
     `sms_gateway.sticky_problem`); a retired / unassigned / braked sticky number holds the text with one `[SMS-STUCK] sender retired` alert. A
     first text prefers a number in the deal's market area codes (or the contact's own), then the least used. Per-number cold-lane ramp
-    `SMS_NUMBER_RAMP` (25,50,75,100 segments by sending day; replies never ramped); one cold body (greeting removed) to at most
+    `SMS_NUMBER_RAMP` (25,50,75,100 segments by sending day; replies never ramped; an established number listed in
+    `config/sms_numbers.yaml` `ramp_exempt` as area code + last 4, or env `SMS_RAMP_EXEMPT`, skips the ramp and stays under the brand cap); one cold body (greeting removed) to at most
     `SMS_SAME_BODY_PER_DAY` (40) contacts a day across the pool. The brand / T-Mobile cap stays the one pool-wide limit. `python -m
     engine.sms_transport --pool-status` (also /desk and the digest's TEXTS section), last 4 digits only; `telnyx_campaign_check.py` mails
     `[10DLC] number not on campaign: ...1234` once a day per configured-but-unassigned number.
   - **Buyer shortlist** (`engine/buyer_shortlist.py`): a warm deal (seller number / counter / our written offer) keeps its top 15 local buyers
     with scored reasons in `deal["shortlist"]` (rebuilt on a registry change or after 12 h); once our offer is in writing the top 5 get one
-    price-free buy-box confirm (buy-box only in MI / AL, nothing in PA or a blocked state); on acceptance / BUYER_HUNT the top 10 are staged
+    price-free buy-box confirm (buy-box only in MI / AL, nothing in PA or a blocked state); a buyer who already got that deal's reply teaser is not pre-warmed; on acceptance / BUYER_HUNT the top 10 are staged
     ahead of every action in the same runner cycle (`tick_priority_desk` -> `blast_due`), then the metro blast; `[BUYER-SLA]` at 24 h (no buyer
     reply) and 48 h (no confirmed buyer, top 3 to call). Every send goes through desk_dispatch / sms_transport (no cap or gap raised);
     `METRO_BLAST_ENABLED` off stops it. Telemetry table `buyer_match` (counts and minutes only). Buyer replies now carry `replied_at`.
