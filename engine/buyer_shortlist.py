@@ -317,9 +317,11 @@ def written_offer(deal: dict[str, Any]) -> bool:
 
 def warm(deal: dict[str, Any], now: datetime) -> bool:
     """A seller number / counter / "make an offer", or our offer in writing (buyer_targets.active without the plain-reply clause)."""
-    from engine import buyer_targets
+    from engine import buyer_first, buyer_targets
     if deal.get("stage") in CLOSED:
         return False
+    if buyer_first.ready(deal):
+        return True
     facts = deal.get("facts") or {}
     return bool(buyer_targets.under_contract(deal) or deal.get("stage") in buyer_targets.LIVE_STAGES or deal.get("offer_engaged")
                 or written_offer(deal) or _amount(facts.get("price_floor")) or deal.get("make_an_offer"))
@@ -615,7 +617,7 @@ def prewarm(deal_key: str, now: datetime, *, gateway=None, send: bool = True) ->
             if "@" in email and str(buyer.get("email_verdict") or "SAFE_TO_EMAIL").upper().startswith("SAFE"):
                 b = current["buyers"].setdefault(email, {"contact": email})
                 b.update(email=email, name=buyer.get("name") or b.get("name"))
-                for field in ("signed_deals_only", "max_price", "excluded_zips", "allowed_zips", "multifamily_only"):
+                for field in ("email_verdict", "signed_deals_only", "max_price", "excluded_zips", "allowed_zips", "multifamily_only"):
                     if buyer.get(field) is not None:
                         b[field] = buyer[field]
                 deal_ledger.enqueue(current, "pitch", email, body, "shortlist-prewarm", lane=1,
@@ -639,7 +641,9 @@ def _mark_prewarm(deal_key: str, bid: str, now: datetime, channel: str, field: s
 
 
 def trigger_at(deal: dict[str, Any]) -> datetime | None:
-    times = [t for t in (_when(deal.get("accepted_at")), _when(deal.get("buyer_hunt_at"))) if t]
+    from engine import buyer_first
+    ready_at = _when(deal.get("buyer_ready_at")) if buyer_first.ready(deal) else None    # v6.8: buyer-first, not only after acceptance
+    times = [t for t in (_when(deal.get("accepted_at")), _when(deal.get("buyer_hunt_at")), ready_at) if t]
     return max(times) if times else None
 
 
@@ -667,7 +671,8 @@ def blast(deal_key: str, now: datetime, *, gateway=None) -> int:
     kind = marketing(deal)
     if kind == "none":
         return 0
-    if (why := brain.metro_blast_block(deal, now, accepted=True)) and not why.startswith("blast_within"):
+    from engine import buyer_first
+    if (why := brain.metro_blast_block(deal, now, accepted=True, ready=buyer_first.ready(deal))) and not why.startswith("blast_within"):
         LOGGER.info("shortlist blast skipped for deal %s: %s", deal_key, why)
         return 0
     price = _target_price(deal, now)
@@ -704,7 +709,7 @@ def blast(deal_key: str, now: datetime, *, gateway=None) -> int:
             if "@" in email and str(buyer.get("email_verdict") or "SAFE_TO_EMAIL").upper().startswith("SAFE"):
                 b = current["buyers"].setdefault(email, {"contact": email})
                 b.update(qualified=True, email=email, name=buyer.get("name") or b.get("name"))
-                for field in ("signed_deals_only", "max_price", "excluded_zips", "allowed_zips", "multifamily_only"):
+                for field in ("email_verdict", "signed_deals_only", "max_price", "excluded_zips", "allowed_zips", "multifamily_only"):
                     if buyer.get(field) is not None:
                         b[field] = buyer[field]
                 if not deal_ledger.fits_buyer(current, b):
@@ -872,6 +877,12 @@ def tick(now: datetime, *, send: bool = True) -> dict[str, int]:
         except Exception:                                            # noqa: BLE001
             gateway = None
     registry = _registry()
+    try:                                                              # v6.8: stamp READY first so this same cycle blasts it
+        from engine import buyer_first
+        if buyer_first.ENABLED:
+            buyer_first.mark_ready(now)
+    except Exception:                                                # noqa: BLE001
+        LOGGER.warning("buyer_first mark_ready failed", exc_info=True)
     for key in list(deal_ledger.doc()["deals"]):
         try:
             if refresh(key, now, registry=registry) is not None:
@@ -890,6 +901,11 @@ def tick(now: datetime, *, send: bool = True) -> dict[str, int]:
         except Exception:                                            # noqa: BLE001
             LOGGER.warning("buyer SLA failed", exc_info=True)
     counts["telemetry"] = track(now)
+    try:                                                              # v6.8: buyer-first follow-ups, coverage alarm, confirmations
+        from engine import buyer_first
+        counts.update(buyer_first.tick(now, send=send))
+    except Exception:                                                # noqa: BLE001
+        LOGGER.warning("buyer_first failed", exc_info=True)
     return counts
 
 

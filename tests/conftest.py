@@ -342,9 +342,11 @@ def _pre_v68_defaults(request):
     if request.module.__name__.rpartition(".")[2].startswith("test_v68_"):
         yield
         return
-    from engine import (ai_negotiator, offer_ladder, redraft, reply_sla, sms_gateway, sms_negotiator, sms_reply_digest, text_rules,
-                        unanswered, walkthrough_policy, walkthroughs)
+    from engine import (ai_negotiator, buyer_first, desk_dispatch, offer_ladder, redraft, reply_sla, sms_gateway, sms_negotiator,
+                        sms_reply_digest, text_rules, unanswered, walkthrough_policy, walkthroughs)
     mp = pytest.MonkeyPatch()
+    mp.setattr(buyer_first, "ENABLED", False)          # v6.8: buyer-first READY trigger / follow-ups / coverage alarm
+    mp.setattr(desk_dispatch, "SKIP_WRITES", False)
     mp.setattr(redraft, "ENABLED", False)              # v6.8: no AI redraft loop / 10-minute SLA watchdog for the older fixtures
     mp.setattr(sms_negotiator, "REDRAFT", False)
     mp.setattr(ai_negotiator, "REDRAFT", False)

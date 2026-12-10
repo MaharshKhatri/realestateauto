@@ -20,8 +20,8 @@ HUNT_PITCH_KINDS = {"pitch", "metro_pitch"}
 def hunting(deal):
     """v6.2c-2 item 2: an accepted / UNDER_CONTRACT / BUYER_HUNT deal: its buyer pitches skip the 1-in-3 metro share and drain from the pool
     mailboxes 8 AM-8 PM (the deal's local time) every day until every matched buyer is reached."""
-    from engine import buyer_targets
-    return buyer_targets.under_contract(deal)
+    from engine import buyer_first, buyer_targets
+    return buyer_targets.under_contract(deal) or buyer_first.ready(deal)     # v6.8: buyer-first, from READY on
 
 
 def candidates(deals, *, hunting_only=False):
@@ -69,7 +69,38 @@ def metro_share_block(state, now):
     return "metro_share_1_in_3" if any(is_metro(r) for r in recent) else ""
 
 
-def cold_send_block(dest, state, now, *, metro=False, hunt=False):
+SKIP_WRITES = True       # v6.8: why a pending buyer pitch did not go is recorded on the action (once per reason change)
+
+
+def note_skip(key, aid, reason, now):
+    """Record why a pending action was skipped this cycle (a reason CODE, never an address). Written only when the reason changes."""
+    if not SKIP_WRITES or not reason:
+        return
+    try:
+        deal = deal_ledger.doc()["deals"].get(key) or {}
+        a = (deal.get("actions") or {}).get(aid) or {}
+        if a.get("last_skip") == reason:
+            return
+        with desk_state.edit(deal_ledger.path(), {"deals": {}}) as doc:
+            row = ((doc["deals"].get(key) or {}).get("actions") or {}).get(aid)
+            if row is not None and row.get("status") == "pending":
+                row["last_skip"] = str(reason)[:60]
+                row["last_skip_at"] = now.isoformat()
+    except Exception:                                                # noqa: BLE001 - bookkeeping never stops a send
+        LOGGER.debug("skip note failed", exc_info=True)
+
+
+def stored_safe(dest):
+    """The buyer registry's stored verdict for this address is SAFE (the verifier said so when the buyer was added)."""
+    try:
+        from engine import anthropic_dispo_brain
+        return any(str(r.get("email") or "").lower() == dest and str(r.get("email_verdict") or "").upper().startswith("SAFE")
+                   for r in anthropic_dispo_brain.registry())
+    except Exception:                                                # noqa: BLE001
+        return False
+
+
+def cold_send_block(dest, state, now, *, metro=False, hunt=False, stored_verdict=""):
     """The cold-mail send-time checks every buyer pitch passes (v5.6): the global stop list, the deliverability shield
     (role / relay / risky domains), a dead domain in DNS, the address verifier, and the metro share of cold slots."""
     from engine import cold_guard
@@ -80,8 +111,13 @@ def cold_send_block(dest, state, now, *, metro=False, hunt=False):
         return "risky_address: " + why
     if why := cold_guard.dead_domain(dest):
         return "dead_domain: " + why
-    if na.recipient_verdict({"to": dest}) != na.VERDICT_SAFE:
-        return "recipient_not_verified"
+    verdict = na.recipient_verdict({"to": dest})
+    if verdict != na.VERDICT_SAFE:
+        # v6.8: a verifier that can't answer right now (credits out, provider down) is not a "no": a buyer whose address was verified
+        # SAFE when they were added still gets the pitch. An INVALID / risky verdict always stops it.
+        unsure = str(verdict).upper() in {"UNVERIFIED_FAIL_CLOSED", "UNCERTAIN", "UNKNOWN", ""}
+        if not (unsure and (str(stored_verdict).upper().startswith("SAFE") or stored_safe(dest))):
+            return "recipient_not_verified:" + str(verdict)[:24]
     if metro and not hunt and (why := metro_share_block(state, now)):     # v6.2c-2: a hunting deal's pitches skip the 1-in-3 share
         return why
     return ""
@@ -155,21 +191,29 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False, hunting_only
         if hunt_pitch:                                              # v6.2c-2: hunting pitches leave from the pool mailboxes
             choices = [acct for acct in choices if acct.id != "primary"]
         if not choices:
+            if cold:
+                note_skip(key, aid, "no_pool_mailbox", now)
             continue
         account = next((x for x in choices if not cold or used.get(x.id, 0) < caps.get(x.id, 0)   # cold buyer mail uses the cold cap
                         and mailbox_pool.ready(x, state, now)
                         and mailbox_pool.domain_room(x.user, dest, state.get("sends", []), now)), None)
         if not account or na.daily_cap_block(account, state, now):              # v5.6: replies use the same 24 h cap
+            if cold:
+                note_skip(key, aid, "mailbox_cap_or_gap", now)
             continue
         b = d.get("buyers", {}).get(dest)
         seller = dest == d.get("agent_email")
         if not seller and (not b or b.get("withdrawn")):
             continue
         if cold and b and not deal_ledger.fits_buyer(d, b):
+            note_skip(key, aid, "buy_box_mismatch", now)
             continue
         if cold and not b:
+            note_skip(key, aid, "not_on_deal_buyer_list", now)
             continue
-        if cold and cold_send_block(dest, state, now, metro=a["kind"] == "metro_pitch", hunt=hunt_pitch):
+        if cold and (why := cold_send_block(dest, state, now, metro=a["kind"] == "metro_pitch", hunt=hunt_pitch,
+                                            stored_verdict=(b or {}).get("email_verdict") or "")):
+            note_skip(key, aid, why.split(":")[0] if why.startswith(("risky", "dead")) else why, now)
             continue
         if seller and not outreach_policy.seller_allowed(d["state"], now):
             continue
@@ -186,11 +230,20 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False, hunting_only
             try:                                            # our own postal footer is not the property: guard the text above it
                 outreach_policy.anti_circumvention_guard(body.replace(teaser_footer(), "") + "\n" + subject, d, b)
             except ValueError:
+                if cold:
+                    note_skip(key, aid, "buyer_guard", now)
                 continue
+            if cold and body.lstrip().startswith("Hi there,"):          # v6.8: greet a buyer by the first name we have
+                from engine import buyer_shortlist
+                hi = buyer_shortlist._hi((b or {}).get("name"))
+                if hi != "Hi there,":
+                    body = body.replace("Hi there,", hi, 1)
         if cold and na.hc.OPT_OUT_LINE not in body:
             op = na.hc.operator()
             body += "\n\n" + str(op.get("name") or "Maharsh Khatri") + ", " + str(op.get("postal") or "") + "\n" + na.hc.OPT_OUT_LINE
         if (outreach_policy.cold_error(subject,body) if cold else outreach_policy.copy_error(body + "\n" + subject)) or na.suppression_reason(dest, now):
+            if cold:
+                note_skip(key, aid, "copy_or_stop_list", now)
             continue
         if thread.get("message_id") and any(r.get("in_reply_to") == thread["message_id"] and
               r.get("kind") == "reply" and r.get("status") == "sent" for r in state.get("sends", [])):
@@ -208,7 +261,10 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False, hunting_only
         cc = thread.get("cc", []) if seller else []
         if any(na.suppression_reason(x, now) for x in cc):
             continue
-        if conversation.refused(conversation.may_send(dest, "email", "pitch" if cold else "auto", body, d["street"], now, mailbox=account.id)):
+        conv_kind = ("buyer_pitch" if not seller else "pitch") if cold else "auto"
+        if why := conversation.refused(conversation.may_send(dest, "email", conv_kind, body, d["street"], now, mailbox=account.id)):
+            if cold:
+                note_skip(key, aid, "conversation:" + why.replace("conversation: ", "").split(":")[0], now)
             continue                                                         # v6.6: the person's whole history, every mailbox and channel
         msg, mid = na.build_message(dest, subject, body, cold=cold, in_reply_to=thread.get("message_id"),
                           references=" ".join(filter(None,[*thread.get("references",[]),thread.get("message_id")])) or None, account=account)

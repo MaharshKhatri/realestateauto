@@ -224,7 +224,11 @@ def triage_and_release_tier1_approvals(
 
 
 SHOW_DEALS = re.compile(r"\b(?:too many questions|just (?:show|send)(?: me| us)?|(?:show|send) (?:me|us) (?:any|some|the|your) deals|what (?:deals|properties) (?:do you|you) have|what you have)\b", re.I)
-ASK_PHOTOS = re.compile(r"\b(?:photos?|pictures?|pics|photo pack|video tour)\b", re.I)
+ASK_PHOTOS = re.compile(r"\b(?:photos?|pictures?|pics|photo pack|video(?: tour)?|media|address|location|where is it|"
+                        r"(?:more )?(?:info|information|details)|send (?:it|me|over|the)|interested|numbers|deal sheet)\b", re.I)
+
+
+NOT_INTERESTED = re.compile(r"\b(?:not|no longer|isn'?t|aren'?t|wasn'?t|never)\s+(?:\w+\s+){0,2}interested\b|\bpass\b|\bno thanks\b", re.I)
 
 
 def confirm_packet_terms(inb, text, history=()):
@@ -408,7 +412,7 @@ def buyer_packet_reply(inb, rec, item, text, now, first, *, fallback=False, hist
              and not d.get("buyers", {}).get(recipient, {}).get("withdrawn")]
     released = [d for d in deals if photo_packer.confirmed(d, recipient)
                 and d["buyers"][recipient].get("confirmation_message_id") == inb.message_id]
-    photos, show = ASK_PHOTOS.search(text), SHOW_DEALS.search(text)
+    photos, show = ASK_PHOTOS.search(text) and not NOT_INTERESTED.search(text), SHOW_DEALS.search(text)
     past = " ".join(row["text"] for row in history if row["from"] == "them")
     clues = " ".join(str(x or "") for x in (text, past, inb.subject, rec.get("city"), rec.get("market"),
                                            item.get("city"), item.get("market")))
@@ -597,7 +601,7 @@ def our_ceiling(deal):
     return ledger.ceiling(deal)
 
 
-def metro_blast_block(deal, now, *, accepted=False):
+def metro_blast_block(deal, now, *, accepted=False, ready=False):
     """Why a metro buyer blast may NOT fire for this deal right now ("" = it may).
 
     v5.6: only once the seller's floor is confirmed (stage FLOOR_CONFIRMED or later, never DEAD / closed), that floor is at or
@@ -611,18 +615,23 @@ def metro_blast_block(deal, now, *, accepted=False):
     stage = deal.get("stage")
     if stage in {"DEAD", "ASSIGNED_CLOSED"}:
         return "closed_or_dead"
-    if stage not in ledger.STAGES[ledger.STAGES.index("FLOOR_CONFIRMED"):ledger.STAGES.index("ASSIGNED_CLOSED")]:
-        return "stage_before_floor_confirmed"
     floor = deal_underwriting.amount((deal.get("facts") or {}).get("price_floor"))
-    if not floor:
-        return "no_seller_floor"
     ceiling = our_ceiling(deal)
     hunting = deal.get("status") == "BUYER_HUNT"                    # v6.0 item 3: a counter within $10K of the ceiling hunts buyers too
     from engine.buyer_targets import HUNT_WITHIN
-    if not ceiling or floor > ceiling + (HUNT_WITHIN if hunting else 0):
-        return "seller_floor_above_ceiling"
+    if ready:                                                       # v6.8 buyer-first: buyer_first.ready_reason() already decided
+        from engine.buyer_first import READY_WITHIN
+        if floor and ceiling and floor > ceiling + READY_WITHIN:
+            return "seller_floor_above_ceiling"
+    else:
+        if stage not in ledger.STAGES[ledger.STAGES.index("FLOOR_CONFIRMED"):ledger.STAGES.index("ASSIGNED_CLOSED")]:
+            return "stage_before_floor_confirmed"
+        if not floor:
+            return "no_seller_floor"
+        if not ceiling or floor > ceiling + (HUNT_WITHIN if hunting else 0):
+            return "seller_floor_above_ceiling"
     last = _na().parse_iso(deal.get("metro_blast_last"))
-    gap = ACCEPTED_BLAST_GAP if accepted and (deal.get("accepted_at") or hunting) else METRO_BLAST_GAP     # v5.8: an accepted deal re-blasts at 24 h
+    gap = ACCEPTED_BLAST_GAP if accepted and (deal.get("accepted_at") or hunting or ready) else METRO_BLAST_GAP     # v5.8: an accepted deal re-blasts at 24 h
     if last and now - last < gap:
         return "blast_within_72h" if gap == METRO_BLAST_GAP else "blast_within_24h"
     return ""

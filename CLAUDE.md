@@ -3389,6 +3389,21 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     buyer.
   - Older tests pin the pre-v6.6 behavior (conftest `_pre_v66_defaults`: conversation, sms_safe, NEVER_SILENT, salvage, TOUCH1_SHORT off).
 
+- **v6.8 buyer-first disposition, 2026-12-10** (`engine/buyer_first.py`, `tests/test_v68_buyer_first.py`; an accepted deal had reached 0 buyers after
+  acceptance): a deal is READY when the seller floor is at or within $10K of our ceiling, our number is in writing past INQUIRY, the agent
+  said "make an offer" with a ceiling on file, or the old triggers (accepted / UNDER_CONTRACT / BUYER_HUNT); never PA / blocked states,
+  no-wholesaler or no-assignment deals. READY stamps `buyer_ready_at` (start of `buyer_shortlist.tick`), `trigger_at` reads it, so the
+  shortlist's top 10 are staged that same cycle; `metro_blast_block(ready=True)` skips the FLOOR_CONFIRMED stage rule (still refuses a floor
+  over ceiling + $10K); `desk_dispatch.hunting` includes READY deals (pool mailboxes, lane -1). Every skipped buyer pitch writes a reason
+  code on its action (`last_skip`, once per change); a verifier that can't answer (UNVERIFIED_FAIL_CLOSED / UNCERTAIN) no longer blocks a
+  buyer whose stored verdict is SAFE (INVALID still does); cold buyer e-mails greet by first name. Conversation kind `buyer_pitch`: the warm
+  limits count per deal (a new deal is news), one follow-up per deal after 48 h, 2 buyer pitches a day. Two price-free follow-ups (48 h,
+  5 days) to pitched buyers who never answered. 24 h after READY with fewer than 5 REAL buyers reached (recorded purchases / buy box /
+  replied; never a listing agent or untagged brokerage): one [BUYER-COVERAGE] with the skip reasons, metro sourcing now and a
+  P1_BUYER_BLITZ for the ZIP. [BUYER-CONFIRMED] once per confirmed buyer; [INSPECTION-CLOCK] once a day for an accepted deal with no
+  escrow (with the `emd_tracker --open` command). Buyer replies asking for media / the address / details / video / "send it" are answered
+  by `buyer_packet_reply` (redacted summary + the "Confirmed" ask; a pass is not). `python -m engine.buyer_first --status`.
+
 ## Coding standards
 
 - **No placeholders, mock data or TODO stubs in shipped code.** Every scraper is tested live from
