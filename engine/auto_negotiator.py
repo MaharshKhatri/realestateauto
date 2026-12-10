@@ -41,6 +41,7 @@ from typing import Any, Callable, Iterable
 
 from engine.deal_priority import reply_weight
 from engine import telemetry as tm                                  # immutable event ledger (stdlib only; record() never raises)
+from engine import conversation                                    # v6.6: one memory per person; may_send is the one gate
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -1167,8 +1168,20 @@ def recent_manual_or_outbound_guard(
     return None
 
 
+def conversation_kind(scenario: str) -> str:
+    """v6.6: the may_send kind of a reply scenario: a check-in / follow-up is unprompted, a salvage is a salvage, anything else answers them
+    when they wrote last ("auto")."""
+    s = str(scenario or "").upper()
+    if "SALVAGE" in s:
+        return "salvage"
+    if any(w in s for w in ("CHECKIN", "CHECK_IN", "FOLLOWUP", "FOLLOW_UP", "BACKUP_7D", "BUMP")):
+        return "warm_followup"
+    return "auto"
+
+
 def check_reply(inb: Inbound, body: str, *, rec: dict[str, Any] | None, io: Any, st: dict[str, Any], now: datetime, auto: bool, state: str | None = None,
-                price_ok: bool = False, phone_ok: bool = False, clarification: bool = False, unlocked=(), capped: bool | None = None) -> ReplyResult:
+                price_ok: bool = False, phone_ok: bool = False, clarification: bool = False, unlocked=(), capped: bool | None = None,
+                scenario: str = "") -> ReplyResult:
     """Every send-time gate for one reply. `auto` makes it stricter (price-free, send window, mailbox not paused); a manual reply keeps 8 AM-8 PM ET."""
     na = _na()
     res = ReplyResult(True, to=inb.sender, subject=reply_subject(inb.subject), body=body)
@@ -1236,6 +1249,10 @@ def check_reply(inb: Inbound, body: str, *, rec: dict[str, Any] | None, io: Any,
                    for key in unlocked):
                 problems = [p for p in problems if not p.startswith("a street address (")]
         bad.extend(f"buyer guard: {p}" for p in problems)
+    if auto and rec is not None and not (convo := conversation.may_send(
+            to, "email", conversation_kind(scenario), body, street_of(rec, inb), now, mailbox=inb.mailbox,
+            canonical=str(rec.get("canonical_property_id") or ""), extra_contacts=[rec.get("agent_phone") or ""])):
+        bad.append(f"conversation: {convo.reason}")                  # v6.6: the one gate (ball, re-ask, repeats, annoyed, cadence, mailbox)
     if track != "partner" and rec is not None:
         audit_bad, audit_warn = thread_audit(inb, body, rec=rec, io=io, state=stt, auto=auto)
         bad.extend(audit_bad)
@@ -1330,6 +1347,9 @@ def log_reply(inb: Inbound, rec: dict[str, Any] | None, mid: str, subject: str, 
     Gmail Sent, which is what suppresses the Touch-2 bump (the operator-engaged test reads Sent)."""
     na = _na()
     na._append_log(reply_log_entry(inb, rec, mid, subject, now, auto=auto, scenario=scenario), na.LOG_PATH)
+    conversation.outbound_email(inb.sender, getattr(inb, "_sent_body", ""), kind=conversation_kind(scenario) if auto else "reply",
+                                mailbox=inb.mailbox, street=street_of(rec, inb), canonical=str((rec or {}).get("canonical_property_id") or ""),
+                                message_id=mid, now=now, automated=bool(auto))
     tm.record("send", event_ts=now, mailbox_id=inb.mailbox, state=(rec or {}).get("state"), channel="email", script_variant=f"reply:{scenario or 'manual'}" + (f";source={source}" if source else ""),
               thread_key=tm.thread_key(na.normalize_street(street_of(rec, inb)), (rec or {}).get("canonical_property_id")),
               distress_segment=("buyer" if (rec or {}).get("track") == "partner" else None), detail=("auto" if auto else "operator"), dedupe=f"send:{tm.mid_key(mid)}")
@@ -1364,7 +1384,7 @@ def send_reply(inb: Inbound, body: str, *, io: Any, st: dict[str, Any], idx: Thr
     try:
         res = check_reply(inb, body, rec=rec, io=io, st=st, now=now, auto=auto, state=state, price_ok=price_ok, phone_ok=phone_ok,
                           clarification=scenario == "AI_CLARIFY_PROPERTY" and not attachments and not price_ok, unlocked=unlocked,
-                          capped=auto or scenario == "SCHEDULED_MANUAL")
+                          capped=auto or scenario == "SCHEDULED_MANUAL", scenario=scenario)
     except (OSError, imaplib.IMAP4.error):
         return ReplyResult(False, retry=True, problems=["mailbox evidence temporarily unreadable"])
     if dry_run or not res.ok:
@@ -1412,6 +1432,7 @@ def send_reply(inb: Inbound, body: str, *, io: Any, st: dict[str, Any], idx: Thr
         return res
     na.outbox_update(intent["intent_id"], now, status="CONFIRMED_SENT", resolved_at_utc=na.utc_iso(now))
     na.touch_account(inb.mailbox, last_smtp_accept=na.utc_iso(now))
+    inb._sent_body = body                                        # v6.6: the conversation store reads it (hash + slots only)
     log_reply(inb, rec, mid, res.subject, now, auto=auto, scenario=scenario, source=source)
     return res
 
@@ -1729,6 +1750,8 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
                     if len(hits) == 1:
                         rec = {**hits[0],"message_id":roots[0][3],"account":acct_id}
                 done.add(inb.message_id)
+                if rec is not None and not rec.get("notice"):
+                    conversation.inbound_email(inb, rec, now)            # v6.6: one memory for this person across every mailbox / channel
                 if rec is not None and rec.get("notice"):           # v6.2c-4: a dotloop notice: logged against its deal, never answered
                     out["notices"] = out.get("notices", 0) + 1
                     continue
