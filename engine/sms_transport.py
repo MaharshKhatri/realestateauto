@@ -552,7 +552,7 @@ def reserve_number(gate, key, phone, text, now, *, lane="cold", parent=None, sen
 
 
 REPLIES_FIRST = True        # v6.8: a cold / program text waits while an inbound text is being answered (the throughput slot is the reply's)
-REPLY_SLOT_WAIT_SECONDS = 60  # v6.8: was 20 s; a 2-segment text at 0.05 msg/s holds the slot 40 s
+REPLY_SLOT_WAIT_SECONDS = 300  # v6.8: at the campaign's 0.05 msg/s one 2-part text holds the slot 40 s; several replies queue behind each other
 REPLY_WAIT_MINUTES = 30     # an inbound left in pending / processing longer than this (a crashed handoff) no longer holds cold texts
 
 
