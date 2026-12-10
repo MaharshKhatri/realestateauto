@@ -101,7 +101,7 @@ def test_cold_texts_wait_while_a_reply_is_being_answered(tmp_path):
 
 
 def test_the_reply_slot_waits_a_full_minute():
-    assert sms_transport.REPLY_SLOT_WAIT_SECONDS >= 60 and "REPLY_SLOT_WAIT_SECONDS" in inspect.getsource(sms_transport.send_reply)
+    assert sms_transport.REPLY_SLOT_WAIT_SECONDS >= 300 and "REPLY_SLOT_WAIT_SECONDS" in inspect.getsource(sms_transport.send_reply)
 
 
 def test_rows_marked_handled_leave_the_unanswered_list(tmp_path, monkeypatch):
