@@ -184,9 +184,16 @@ def accepts_terms(text):
                 and not re.search(r"\b(?:if|maybe|later|when you|only after|assuming)\b", first, re.I))
 
 
+LISTING_QUOTE = True
+_ADDRESS_LINE = re.compile(r"^\s*\d{1,6}\s+[A-Za-z0-9 .'-]{2,40}\b(?:st|street|ave|avenue|rd|road|dr|drive|ct|court|cir|circle|ln|lane|blvd|"
+                           r"way|pl|place|ter|terrace|pkwy|hwy|trl|trail|pike|cv|cove)\.?\s*,?\s*$", re.I)
+
+
 def seller_number(text):
     """Read a seller floor without mistaking rent, a combination or a clock for a bid."""
     text = clean(text)
+    if LISTING_QUOTE and "\n" in text.strip() and any(_ADDRESS_LINE.match(ln) for ln in text.splitlines()):
+        return None                    # v6.8 (Dec 10, "701 Seminole Circle / Fairfield, AL / $84,900"): another listing's ask, never a floor
     if "\n" in text.strip():
         for part in reversed(text.splitlines()):
             if (value := seller_number(part)) is not None:

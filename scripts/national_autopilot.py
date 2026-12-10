@@ -6071,7 +6071,10 @@ def tick_priority_desk(now, st):
                 out = desk_dispatch.dispatch(now, verified, st, used, caps, metro_only=True, prewarm=True)
             if not out or out.get("action") != "sent":
                 out = desk_dispatch.dispatch(now, verified, st, used, caps, metro_only=True, hunting_only=hunt_only)
-            if not out or out.get("action") != "sent":
+            if (PREWARM_FALLBACK and PREWARM_SLOT and not hunt_only and len(sent_list) != 1
+                    and (not out or out.get("action") != "sent")):          # v6.8 (Dec 10: 57 Woodrow / 41 Northlawn / 40 Ohio St teasers
+                out = desk_dispatch.dispatch(now, verified, st, used, caps, metro_only=True, prewarm=True)   # never tried): a slot the
+            if not out or out.get("action") != "sent":                    # hunt or the metro share left empty pre-warms another deal
                 break
             sent_list.append(out)
             used[out["account"]] = used.get(out["account"], 0) + 1
@@ -6121,6 +6124,7 @@ def reply_pass_busy():
 
 SEND_DRAIN_SECONDS = 270               # v5.6 (v5.8: 150 -> 270, just under the 5-minute poll): after a send, keep sending in this cycle ...
 PITCHES_IN_PRIORITY_ONLY = os.environ.get("PITCHES_IN_PRIORITY_ONLY", "on").lower() not in {"0", "off", "false", "no"}
+PREWARM_FALLBACK = True   # v6.8: an empty pitch slot pre-warms a non-hunting deal
 PREWARM_SLOT = os.environ.get("PREWARM_SLOT", "on").lower() not in {"0", "off", "false", "no"}
 PITCHES_PER_CYCLE = max(1, int(os.environ.get("PITCHES_PER_CYCLE", "5") or 5))   # v6.7: buyer pitches a cycle (each from its own mailbox)
 SEND_DRAIN_MAX = 6                     # ... at most this many more, each after the fleet-wide gap (45-100 s), until the next poll is due
