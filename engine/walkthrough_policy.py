@@ -65,8 +65,10 @@ def problems(text: str, *, deal: dict[str, Any] | None = None, now: Any = None, 
     return out
 
 
-def line(deal: dict[str, Any] | None = None, *, has_buyer: bool | None = None) -> str:
-    """What every reply, Touch 2 and call script says about seeing the house."""
+def line(deal: dict[str, Any] | None = None, *, has_buyer: bool | None = None, photos_online: bool | None = None,
+         known: Any = (), already: str = "", sms: bool = False) -> str:
+    """What every reply, Touch 2 and call script says about seeing the house. v6.7: when the listing already shows photos
+    (engine/listing_media) no photo or video is requested; one question the listing doesn't answer goes instead."""
     if has_buyer is None:
         has_buyer = False
         if deal:
@@ -75,4 +77,9 @@ def line(deal: dict[str, Any] | None = None, *, has_buyer: bool | None = None) -
                 has_buyer = walkthroughs.has_metro_buyer(deal)
             except Exception:                                   # noqa: BLE001 - an unreadable registry never claims a buyer
                 has_buyer = False
+    from engine import listing_media
+    if photos_online is None:
+        photos_online = listing_media.listing_has_photos(deal) if deal else False
+    if photos_online and listing_media.ENABLED:
+        return listing_media.online_line(known, has_buyer=bool(has_buyer), already=already, sms=sms)
     return VIDEO_OR_BUYER_LINE if has_buyer else VIDEO_ONLY_LINE

@@ -3388,6 +3388,26 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     agents / brokerages that only match on the ZIP; a realty / realtygroup / realtors / brokerage domain or an agent role is -20 unless tagged
     buyer.
   - Older tests pin the pre-v6.6 behavior (conftest `_pre_v66_defaults`: conversation, sms_safe, NEVER_SILENT, salvage, TOUCH1_SHORT off).
+- **v6.7 no photo asks on listed houses, 2026-12-10** (`engine/listing_media.py`, `tests/test_v67_listing_photos.py`; agents complained the photos are
+  already on Zillow / Realtor.com): `listing_has_photos(*sources)` = an explicit `photos_online` flag, else `photo_count` >= 3, else a live MLS
+  listing on record (MLS id / listing URL / days on market / list price, or an ask with a listing agent); partner / buyer / inbound / off-market
+  tracks are never "online". When it is true no writer asks for photos, pictures or a video: reply templates, the negotiator's fallback and call
+  lines, `walkthrough_policy.line` / `walkthroughs.walk_ask`, `conversation.next_step`, salvage, `sms_safe`, the written-offer note, SMS fallbacks,
+  the CEO negotiator, the dispo reframe, Touch 1 and the sniper opener (both ask about condition the listing doesn't show), Touch 2 (no photo
+  invite). They ask what the listing can't answer instead (`listing_media.MEANINGFUL`: motivation / timeline, the seller's net, roof / furnace /
+  water-heater ages, occupancy, other offers), never one already asked or answered. The model prompts (`reply_brain.INSTRUCTIONS`,
+  `negotiator_spec.PROMPT_ADDENDUM`) forbid it via `DEAL_FACTS.listing.photos_online`; `reply_brain` rejects `asks_for_photos_already_online`; the
+  SMS gate refuses a draft that asks; `auto_negotiator.scrub_media_asks` strips the ask from any automatic e-mail reply at send time (the
+  operator's own replies are untouched). Off-market houses still get the recorded-video ask. conftest `_pre_v67_defaults` pins it off for older
+  fixtures.
+  **Negotiating "not interested" is no opt-out** (`core/opt_out.py`; an agent's "my seller will consider your offer ... a little flexible ... not
+  interested in discounting too much" was marked an opt-out and the thread died): `scrub()` replaces "not interested in <a negotiation term>"
+  (discounting, going lower, a lowball, repairs, credits, financing ...) before every opt-out / hard-stop / dead reading: the reply engine's
+  classify and send-time check, `national_autopilot.is_hard_stop`, `reply_negotiator.parse_reply` / `hard_pass`, `hot_reply_alerts`
+  thread status, `conversation.facts`, `deal_ledger` (buyer withdrawal, revival: "seller will consider" / "flexible" now revive a DEAD deal)
+  and `firm_outbox.classify`. A model STOP on such a message goes to the operator as REVIEW, never the do-not-contact list
+  (`ai_negotiator._negotiating_not_a_stop`). "Not interested", "not interested in selling / your offers", stop, remove me, do not contact
+  still stop everything (`tests/test_v67_opt_out_intent.py`).
 
 - **v6.8 buyer-first disposition, 2026-12-10** (`engine/buyer_first.py`, `tests/test_v68_buyer_first.py`; an accepted deal had reached 0 buyers after
   acceptance): a deal is READY when the seller floor is at or within $10K of our ceiling, our number is in writing past INQUIRY, the agent
@@ -3592,3 +3612,9 @@ pytest                                      # tests
     10 minutes later = ONE `[SLA-MISS]` per message (last 4 digits of a phone, Message-ID only). Shadow mode, escalations and
     stop / binding messages are skipped. `redraft.self_heal` mails ONE `[SELF-HEAL]` a day naming each refusal class seen 3+ times in
     24 h (counts only).
+- **Pre-warm slot, 2026-12-10** (operator: "focus on the other deals too, so we don't start badly like Hamilton"; `tests/test_v67_throughput.py`): the
+  hunting deals' pitches (lane -1, outside the 1-in-3 metro share) had starved every other deal's staged buyer teasers (Dec 10: 63 teasers pending on 7
+  live deals, none sent). The 2nd pitch slot of each `tick_priority_desk` cycle now goes to a NON-hunting deal's metro teaser
+  (`desk_dispatch.dispatch(prewarm=True)`, `candidates(prewarm=True)`), past the metro share for that one slot; every other gate is unchanged, an
+  empty slot falls back to the hunt, and `PREWARM_SLOT=off` turns it off. `scripts/sms_send.py` skips the National DNC hold only for a reply
+  (`replying_to_inbound`: an inbound in 30 days, never an opt-out, not on the gateway DNC table; fails closed; operator yes 2026-12-10).

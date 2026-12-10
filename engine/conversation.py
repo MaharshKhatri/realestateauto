@@ -326,7 +326,8 @@ def facts(text: str) -> dict[str, Any]:
         out["status"] = "stop"
     if re.search(r"\b(?:no wholesalers?|not open to (?:assignments|wholesalers)|don'?t work with wholesalers)\b", words, re.I):
         out["status"] = "no_wholesalers"
-    if re.search(r"(?i)\b(?:not interested|will pass|we'?ll pass|pass on (?:this|your)|won'?t (?:work|accept)|my folks don'?t want)\b", words):
+    from core import opt_out as _oo
+    if re.search(r"(?i)\b(?:not interested|will pass|we'?ll pass|pass on (?:this|your)|won'?t (?:work|accept)|my folks don'?t want)\b", _oo.scrub(words)):   # v6.7: a negotiating "not interested in <terms>" is no pass
         out.setdefault("status", "pass")
     return out
 
@@ -889,8 +890,19 @@ NEXT_QUESTIONS = (
 )
 
 
-def next_step(contact: Any, property: str = "", now: datetime | None = None, *, canonical: str = "", known: Iterable[str] = ()) -> str:
-    """The ONE question still worth asking: a missing slot asked fewer than twice (and not in the last 72 h), else "" (a plain sign-off)."""
+ONLINE_QUESTIONS = (                                  # v6.7: the listing already shows photos: what the photos don't answer instead
+    ("occupancy", "Is it vacant or tenant-occupied right now?"),
+    ("timeline", "What's driving the sale, and what timeline does the seller have in mind?"),
+    ("systems", "Is there anything the listing doesn't show, like the age of the roof, furnace or water heater, or any foundation, "
+                "plumbing or electrical issues?"),
+    ("price_floor", "What would the seller need to net on an as-is cash close?"),
+)
+
+
+def next_step(contact: Any, property: str = "", now: datetime | None = None, *, canonical: str = "", known: Iterable[str] = (),
+              photos_online: bool | None = None, deal: dict[str, Any] | None = None) -> str:
+    """The ONE question still worth asking: a missing slot asked fewer than twice (and not in the last 72 h), else "" (a plain sign-off).
+    v6.7: never the photo / video question when the listing already shows photos (engine/listing_media)."""
     now = (now or datetime.now(UTC)).astimezone(UTC)
     prop = prop_key(property, canonical)
     try:
@@ -898,7 +910,13 @@ def next_step(contact: Any, property: str = "", now: datetime | None = None, *, 
     except Exception:                                                     # noqa: BLE001
         ps = PersonState()
     have = ps.answered(prop) | set(known)
-    for slot, question in NEXT_QUESTIONS:
+    if photos_online is None:
+        try:
+            from engine import listing_media
+            photos_online = listing_media.for_street(property, "", deal) if (property or deal) else False
+        except Exception:                                                 # noqa: BLE001 - unknown: the older question list
+            photos_online = False
+    for slot, question in (ONLINE_QUESTIONS if photos_online else NEXT_QUESTIONS):
         if slot in have:
             continue
         asks = ps.asks(prop, slot)

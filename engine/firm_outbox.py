@@ -1437,7 +1437,8 @@ def off_market_only(text: str | None) -> bool:
 
 
 def classify(text: str) -> str:
-    t = (text or "").strip()
+    from core import opt_out as _oo                                       # v6.7: "not interested in discounting" is not a no
+    t = _oo.scrub(text or "").strip()
     if _OPT_OUT.search(t):
         return "opt_out"
     if off_market_only(t):

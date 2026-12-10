@@ -57,6 +57,7 @@ ANSWERS = {                          # their open question -> the plain answer (
     "assignment": "I buy as a principal and close through a local title company.",
     "phone": "Email is the fastest way to reach me, and I check it all day.",
 }
+ONLINE_SHOWING = "I've already gone through the listing photos, so I don't need a showing to get started."   # v6.7: photos online
 
 
 @dataclass
@@ -303,12 +304,15 @@ def compose(t: Thread, now: datetime) -> str:
     heard = f"You already told me {_join(told)}, and I have it noted." if told else ""
     answered = set(slots) | ({"price_floor"} if theirs else set())
     open_qs = _open_questions(t)
+    from engine import listing_media                                     # v6.7: never ask for photos the listing already shows
+    online = listing_media.for_street(t.street, t.state, t.deal)
     if open_qs:
         if any(q not in ANSWERS for q in open_qs):
             return ""                                                     # a question only the operator can answer: NEEDS_YOU
-        nxt = " ".join(ANSWERS[q] for q in open_qs)
+        nxt = " ".join(ONLINE_SHOWING if q == "showing" and online else ANSWERS[q] for q in open_qs)
     else:
-        nxt = cv.next_step(t.contact, t.prop, now, known=answered) or "I'm running the sold comps now and will send you a written number."
+        nxt = (cv.next_step(t.contact, t.prop, now, known=answered, photos_online=online)
+               or "I'm running the sold comps now and will send you a written number.")
     body = " ".join(x for x in (apology, heard, nxt) if x)
     if t.channel in ("sms", "gv"):
         return f"Hi {first}, {body}" if first != "there" else body

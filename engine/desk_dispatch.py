@@ -24,7 +24,7 @@ def hunting(deal):
     return buyer_targets.under_contract(deal) or buyer_first.ready(deal)     # v6.8: buyer-first, from READY on
 
 
-def candidates(deals, *, hunting_only=False):
+def candidates(deals, *, hunting_only=False, prewarm=False, no_buyer_pitches=False):
     """Pending actions in send order. A hunting deal's buyer pitches go first (lane -1) and are not capped at 3 engaged buyers: every
     matched buyer is reached."""
     rows = []
@@ -32,12 +32,13 @@ def candidates(deals, *, hunting_only=False):
         if d.get("stage") in ("DEAD", "ASSIGNED_CLOSED"):
             continue
         hunt = hunting(d)
-        if hunting_only and not hunt:
+        if hunting_only and not hunt or prewarm and hunt:
             continue
         for a in d.get("actions", {}).values():
             if a["status"] != "pending" or (a["kind"] == "pitch" and engaged(d) >= 3 and not hunt):
                 continue
-            if hunting_only and a["kind"] not in HUNT_PITCH_KINDS:
+            if (hunting_only and a["kind"] not in HUNT_PITCH_KINDS or prewarm and a["kind"] != "metro_pitch"
+                    or no_buyer_pitches and a["kind"] in HUNT_PITCH_KINDS):
                 continue
             lane = a.get("lane", 0)
             if hunt and a["kind"] in HUNT_PITCH_KINDS:
@@ -155,12 +156,15 @@ def reconcile_metro(now):
                     finish(deal["id"], action["id"], "pending", mid, action["mailbox"], now)
 
 
-def dispatch(now, accounts, state, used, caps, *, metro_only=False, hunting_only=False):
+def dispatch(now, accounts, state, used, caps, *, metro_only=False, hunting_only=False, prewarm=False, no_buyer_pitches=False):
+    """prewarm (v6.7, operator 2026-12-10: every live deal pre-warmed with buyers, not only the hunting ones): only a NON-hunting deal's
+    metro teaser, and it may take this one slot past the 1-in-3 metro share (the caller grants at most one such slot a cycle).
+    no_buyer_pitches: everything but buyer pitches (tick_send: the cold slot is the sellers'; tick_priority_desk sends the pitches)."""
     if not deal_ledger.path().exists():
         return None
     na = _na()
     deals = deal_ledger.doc()["deals"]
-    for _, _, key, aid in candidates(deals, hunting_only=hunting_only):
+    for _, _, key, aid in candidates(deals, hunting_only=hunting_only, prewarm=prewarm, no_buyer_pitches=no_buyer_pitches):
         d = deals[key]
         a = d["actions"][aid]
         hunt_pitch = a["kind"] in HUNT_PITCH_KINDS and hunting(d)
@@ -211,7 +215,7 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False, hunting_only
         if cold and not b:
             note_skip(key, aid, "not_on_deal_buyer_list", now)
             continue
-        if cold and (why := cold_send_block(dest, state, now, metro=a["kind"] == "metro_pitch", hunt=hunt_pitch,
+        if cold and (why := cold_send_block(dest, state, now, metro=a["kind"] == "metro_pitch", hunt=hunt_pitch or prewarm,
                                             stored_verdict=(b or {}).get("email_verdict") or "")):
             note_skip(key, aid, why.split(":")[0] if why.startswith(("risky", "dead")) else why, now)
             continue

@@ -6,7 +6,8 @@ the approval queue decides). `detect(text, ...)` reads the intent from their mes
 
 Templates (operator 2026-12-10: never a FaceTime or live video-call walkthrough; only a RECORDED video, or our cash buyer on the lockbox, the latter
 only when a cash buyer in that metro is on file: engine/walkthrough_policy):
-  STILL_AVAILABLE / OFFER_REQUEST  photos or a recorded video, occupancy and the seller's net (each only when not already known)
+  STILL_AVAILABLE / OFFER_REQUEST  photos or a recorded video, occupancy and the seller's net (each only when not already known); v6.7: when the
+                                   listing already shows photos, the seller's motivation and timeline in place of the photo ask
   PHOTOS_RECEIVED                  thanks, plus one fact we haven't asked (zero_reask)
   PRICE_DROP                       acknowledge the new price (no number repeated) and ask the net
   UNDER_CONTRACT                   ask to be the cash backup; check back in 12 days
@@ -152,18 +153,35 @@ def _known(facts: dict[str, Any]) -> set[str]:
     return zero_reask.known(facts.get("history_in") or [], facts.get("facts") or {})
 
 
+def _online(facts: dict[str, Any]) -> bool:
+    """v6.7: the listing already shows photos, so no photo / video request goes out (engine/listing_media)."""
+    from engine import listing_media
+    if "photos_online" in facts and facts["photos_online"] is not None:
+        return bool(facts["photos_online"]) and listing_media.ENABLED
+    return listing_media.listing_has_photos(facts.get("listing"), facts.get("item"), facts.get("deal"))
+
+
 def _see_it(facts: dict[str, Any]) -> str:
     from engine import walkthrough_policy
+    online = _online(facts)
+    known = _known(facts) | {k for k, v in (facts.get("facts") or {}).items() if v}
     if "has_buyer" in facts:
-        return walkthrough_policy.line(None, has_buyer=bool(facts["has_buyer"]))
-    return walkthrough_policy.line(facts.get("deal") or None)
+        return walkthrough_policy.line(None, has_buyer=bool(facts["has_buyer"]), photos_online=online, known=known)
+    return walkthrough_policy.line(facts.get("deal") or None, photos_online=online, known=known)
 
 
 def _asks(facts: dict[str, Any], order: tuple[str, ...]) -> list[str]:
     have = _known(facts)
+    if _online(facts):                                               # v6.7: the photos are online: ask what the listing doesn't show
+        from engine import listing_media
+        have = have | {"photos_available"}
+        order = tuple("timeline" if name == "photos_available" else name for name in order)
+        if "timeline" in order and listing_media._covered("timeline", {k for k, v in (facts.get("facts") or {}).items() if v}):
+            order = tuple(name for name in order if name != "timeline")
     lines = {"photos_available": _see_it(facts), "occupancy": "Is it vacant or occupied?",
              "price_floor": "What does the seller need to net as-is?",
-             "systems_condition": "How old are the roof, furnace and water heater?"}
+             "systems_condition": "How old are the roof, furnace and water heater?",
+             "timeline": "What's driving the sale, and what timeline does the seller have in mind?"}
     return [lines[name] for name in order if name not in have]
 
 

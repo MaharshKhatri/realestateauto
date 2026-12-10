@@ -124,7 +124,9 @@ def walk_ask(deal: dict[str, Any], now: datetime) -> str:
         when = datetime.fromisoformat(row["slot"])
         if when > now:
             return f"My buying partner can walk it {_when(when)}. Does that still work?"
-    return BUYER_ASK if has_metro_buyer(deal) else VIDEO_ASK
+    from engine import walkthrough_policy                         # v6.7: the listing already shows photos: no video ask (listing_media)
+    known = {k for k, v in (deal.get("facts") or {}).items() if v}
+    return walkthrough_policy.line(deal, has_buyer=has_metro_buyer(deal), known=known)
 
 
 # -- backfill --------------------------------------------------------------------------------------------------------------------------------

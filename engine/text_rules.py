@@ -224,17 +224,26 @@ FALLBACK_TEXTS = (
 )
 
 
+FALLBACK_TEXTS_ONLINE = (                        # v6.7: the listing already shows photos: what the photos don't show instead
+    "Thanks for getting back to me. Is it vacant or occupied, and what's the seller's timeline?",
+    "Thanks. Anything the listing doesn't show, like roof, furnace or water heater age, or foundation issues?",
+)
+
+
 def fallback_texts(deal: dict[str, Any] | None, inbound: str, *, ours: list[str] | tuple[str, ...] = (),
                    theirs: list[str] | tuple[str, ...] = ()) -> list[str]:
     """v6.2c-4: price-free texts tried, in order, when every drafted answer was refused (the first one the gates pass is sent).
-    v6.8: the answer to their direct question first; the net question only while it is not spent; nothing on a DEAD deal."""
+    v6.7: what the listing photos don't show when it has photos. v6.8: the answer to their direct question first; the net question
+    only while it is not spent; nothing on a DEAD deal."""
+    from engine import listing_media
     if (deal or {}).get("stage") == "DEAD":
         return []
+    extra = FALLBACK_TEXTS_ONLINE if listing_media.listing_has_photos(deal) else FALLBACK_TEXTS
     net_spent = asked_net(ours, [*theirs, inbound or ""])
     out = [suggestion(deal, inbound, ours=ours, theirs=theirs)]
     if not net_spent:
         out.append(SAFE_SUGGESTION)
-    out += list(FALLBACK_TEXTS)
+    out += list(extra)
     return [t for t in dict.fromkeys(out) if t and not (net_spent and NET_ASK.search(t))]
 
 

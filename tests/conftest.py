@@ -267,7 +267,7 @@ def _pre_v63_budget(request):
     """v6.3 / v6.4 (operator approved 2026-12-10): the billing-cycle budget (60 / 25 / 15 shares), the lean model policy (Haiku first) and the
     template-first replies. Every test written before them assumes the promotional-credit sprint, the per-job models and model-written replies;
     they run with those pinned. tests/test_v63_* and tests/test_v64_* run the live rules."""
-    if request.module.__name__.rpartition(".")[2].startswith(("test_v63_", "test_v64_")):
+    if request.module.__name__.rpartition(".")[2].startswith(("test_v63_", "test_v64_", "test_v67_")):
         yield
         return
     from engine import anthropic_client, llm_router, reply_templates
@@ -320,7 +320,7 @@ def _scratch_conversations(tmp_path, monkeypatch):
 def _pre_v66_defaults(request):
     """v6.6 conversation memory + the may_send gate + the salvage job change what older fixtures send on purpose (a second bump to an
     agent who replied elsewhere, a re-asked question, "Hi there"). tests/test_v66_* run them live."""
-    if request.module.__name__.rpartition(".")[2].startswith("test_v66_"):
+    if request.module.__name__.rpartition(".")[2].startswith(("test_v66_", "test_v67_")):
         yield
         return
     from engine import ai_negotiator, conversation, free_lead_sourcing, salvage, sms_safe
@@ -360,5 +360,19 @@ def _pre_v68_defaults(request):
     mp.setattr(offer_ladder, "OFFER_CONTEXT", False)
     mp.setattr(sms_gateway, "MALFORMED_ONCE_A_DAY", False)
     mp.setattr(sms_reply_digest, "ENABLED", False)
+    yield
+    mp.undo()
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _pre_v67_defaults(request):
+    """v6.7: no photo / video ask when the listing already shows photos (engine/listing_media). Older fixtures are listed houses whose expected
+    replies still ask for photos or a recorded video; tests/test_v67_* run the rule live."""
+    if request.module.__name__.rpartition(".")[2].startswith("test_v67_"):
+        yield
+        return
+    from engine import listing_media
+    mp = pytest.MonkeyPatch()
+    mp.setattr(listing_media, "ENABLED", False)
     yield
     mp.undo()

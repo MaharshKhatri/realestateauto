@@ -510,6 +510,8 @@ def parse_reply(text: str) -> ParsedReply:
         best = max(scored, key=lambda t: (t[1], t[0]))
         out.counter_amount = best[0]
         out.counter_explicit = best[1] >= 1.0
+    from core import opt_out as _oo                                       # v6.7: "not interested in discounting" is a negotiating
+    scrubbed = _oo.scrub(scrubbed)                                        # position, never REJECT / OPT_OUT / a hard pass
     low = scrubbed.lower()
     for intent, pats in _COMPILED.items():
         for p in pats:
