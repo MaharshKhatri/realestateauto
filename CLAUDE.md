@@ -3350,6 +3350,45 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     reply) and 48 h (no confirmed buyer, top 3 to call). Every send goes through desk_dispatch / sms_transport (no cap or gap raised);
     `METRO_BLAST_ENABLED` off stops it. Telemetry table `buyer_match` (counts and minutes only). Buyer replies now carry `replied_at`.
 
+- **v6.6 conversation quality, 2026-12-10** (`tests/test_v66_*.py`; the 2026-12-09 audit: 17 replies unanswered, "Hi there" to a known name 7
+  times, the backup line on an open thread 3 times, re-asked facts, 26 recipients written to twice or more in 48 h, one number sent 6 times):
+  - **One memory per person** (`engine/conversation.py`, SQLite `state/conversations.db`, env `WHOLESALE_CONVERSATIONS_DB`, chmod 600,
+    append-only events; no message text is stored, only slots, question topics, numbers, a body hash and the normalized street): identity
+    folds Gmail dots / +tags and links e-mail and phone (a phone shared by two e-mail persons is marked shared and never merges them);
+    events from all 11 mailboxes (INBOX + Spam), Telnyx texts and Google Voice. `python -m engine.conversation --backfill --days 30 |
+    --person <contact> | --stats`. The store reads "it sold", stop requests, no-wholesalers and passes as statuses.
+  - **`conversation.may_send(contact, channel, kind, body, property, now)`** is one line beside the existing gate in every automated send
+    path (sender `send_item` / `refusal` / `pick_touch2` / `touch2_skip_reason` / `pick_warm_followup`, `followup_scheduler.next_item`,
+    `auto_negotiator.check_reply`, the SMS reservation, `desk_dispatch`, `offer_letter`); `scripts/pipeline_health_audit.py` check (j) fails on
+    a send site without it. Rules in order: annoyed = one salvage ever; the ball is with them = only an answer; an answer covers every
+    question topic in their latest message; 3 automated touches to a person who never replied; after a reply one follow-up after 72 h, a
+    check-in 14 days later, then nothing; no cold touch on a second property while another is live; e-mail and text not on the same day;
+    e-mail from the owner mailbox (another only when the owner is unhealthy); never re-ask an answered slot, an ignored one once more after
+    72 h, never a third time; no generic filler ("floating this back", "checking in", "Would <day> work for a walkthrough?"), the backup
+    line only after they said under contract; never "Hi there," when we know the name; one unprompted touch and three answers a day; never
+    the same body in 7 days or a number again after they answered it. Fails CLOSED on an unreadable store. Sends prefer the owner mailbox.
+  - **No silence** (`engine/sms_safe.py`, `ai_negotiator.NEVER_SILENT`): after chat 1's template texts, person-aware SMS rungs (price ack +
+    the ladder's next rung to [APPROVE-REPLY], the next unanswered fact, a wrap-up); `python -m engine.sms_safe --resolve-stuck [--dry-run]`.
+    E-mail: a non-automatic outcome in a live mode goes to the approval queue (never the silent `ai_blocked`); the generic walkthrough /
+    backup fallbacks are replaced by `conversation.next_step`; "property materials" thanks only for real attachments / links; dotloop /
+    DocuSign signing requests = one `[SIGN-NOW]` push (category ready_to_sign), never an answer; a no-street subject maps to the person's
+    single live property (two = never guessed).
+  - **Salvage** (`engine/salvage.py`, `SALVAGE_ENABLED` default on): every thread with an inbound in 45 days gets one verdict (SALVAGE /
+    ALREADY_FINE / WATCH / HOPELESS / NEEDS_YOU) with a 0-100 score and its components; one salvage per person ever (apology, their own
+    facts restated, the one useful next thing or the answer to their open question; no number), from the owner mailbox through
+    `send_reply(scenario="SALVAGE")` or the SMS gateway, 25 a day in score order (the rest roll), 3-8 minutes apart; HOPELESS persons get no
+    unprompted touch for 60 days; [SALVAGE-PLAN] and [SALVAGE-REPORT] to the operator. Once: `wholesale-salvage-once.timer` (rendered and
+    enabled by `deploy/install_units.sh`) at the first 8:30 AM ET after install, marker `state/salvage_once.done`; then runner hook
+    `salvage` daily at 9:30 AM ET. The live-listing check is the thread's own words (no provider call).
+  - **Openers** (`free_lead_sourcing.TOUCH1_SHORT`): Touch 1 is two sentences and one question, never the seller's price on a listed house,
+    no photo ask when the listing shows 5+ photos (`photo_count`, read before the photo fields are stripped). Touch 2 / 3 only to a person who
+    never replied anywhere; one unreadable mailbox = no bump.
+  - **[CONVO-QUALITY]** (`conversation.quality_line`) in the digest header and /desk: counts only.
+  - **Buyer shortlist ranking**: verified cash buyers (recorded purchases, a buy box they stated, replied before; +15) rank above
+    agents / brokerages that only match on the ZIP; a realty / realtygroup / realtors / brokerage domain or an agent role is -20 unless tagged
+    buyer.
+  - Older tests pin the pre-v6.6 behavior (conftest `_pre_v66_defaults`: conversation, sms_safe, NEVER_SILENT, salvage, TOUCH1_SHORT off).
+
 ## Coding standards
 
 - **No placeholders, mock data or TODO stubs in shipped code.** Every scraper is tested live from
