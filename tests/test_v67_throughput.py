@@ -89,3 +89,80 @@ def test_the_fleet_gap_is_tunable_and_floored(monkeypatch):
     monkeypatch.setenv("FLEET_GAP_SECONDS", "junk")
     assert na._env_gap("FLEET_GAP_SECONDS", (30, 60)) == (30, 60)
     assert na.GAP_SECONDS == (480, 720)                              # each mailbox keeps 8-12 minutes
+
+
+# -- operator 2026-12-10: every live deal pre-warmed, not only the hunting ones ---------------------------------------------------------
+def test_the_second_slot_of_a_cycle_goes_to_a_non_hunting_teaser(desk, monkeypatch):
+    calls = []
+
+    def fake(now, accounts, st, used, caps, **k):
+        calls.append(k.get("prewarm", False))
+        return {"action": "sent", "kind": "metro_pitch", "account": accounts[0].id}
+    desk.stage("good@buyers.test")
+    hunt(desk)
+    accts = pool(desk, 4)
+    _patch(desk, monkeypatch, accts)
+    monkeypatch.setattr(desk_dispatch, "dispatch", fake)
+    monkeypatch.setattr(desk.na, "PITCHES_PER_CYCLE", 3)
+    desk.na.tick_priority_desk(_weekday_noon(), desk.na.load_state())
+    assert calls == [False, True, False]                           # one pre-warm slot a cycle, the hunt keeps the rest
+
+
+def test_an_empty_prewarm_slot_falls_back_to_the_hunt(desk, monkeypatch):
+    calls = []
+
+    def fake(now, accounts, st, used, caps, **k):
+        calls.append(k.get("prewarm", False))
+        return None if k.get("prewarm") else {"action": "sent", "kind": "pitch", "account": accounts[0].id}
+    desk.stage("good@buyers.test")
+    hunt(desk)
+    _patch(desk, monkeypatch, pool(desk, 4))
+    monkeypatch.setattr(desk_dispatch, "dispatch", fake)
+    monkeypatch.setattr(desk.na, "PITCHES_PER_CYCLE", 3)
+    out = desk.na.tick_priority_desk(_weekday_noon(), desk.na.load_state())
+    assert calls == [False, True, False, False] and out["metro_sent"] == 3
+
+
+def test_the_prewarm_slot_can_be_turned_off(desk, monkeypatch):
+    calls = []
+
+    def fake(now, accounts, st, used, caps, **k):
+        calls.append(k.get("prewarm", False))
+        return {"action": "sent", "kind": "pitch", "account": accounts[0].id}
+    desk.stage("good@buyers.test")
+    hunt(desk)
+    _patch(desk, monkeypatch, pool(desk, 4))
+    monkeypatch.setattr(desk_dispatch, "dispatch", fake)
+    monkeypatch.setattr(desk.na, "PITCHES_PER_CYCLE", 3)
+    monkeypatch.setattr(desk.na, "PREWARM_SLOT", False)
+    desk.na.tick_priority_desk(_weekday_noon(), desk.na.load_state())
+    assert calls == [False, False, False]
+
+
+def test_prewarm_candidates_are_only_non_hunting_metro_teasers(monkeypatch):
+    monkeypatch.setattr(desk_dispatch, "hunting", lambda d: d["id"] == "hunt")
+    deals = {
+        "hunt": {"id": "hunt", "actions": {"a1": {"id": "a1", "kind": "metro_pitch", "status": "pending"}}},
+        "warm": {"id": "warm", "actions": {"a2": {"id": "a2", "kind": "metro_pitch", "status": "pending"},
+                                            "a3": {"id": "a3", "kind": "reply", "status": "pending"},
+                                            "a4": {"id": "a4", "kind": "metro_pitch", "status": "sent"}}},
+    }
+    assert [r[3] for r in desk_dispatch.candidates(deals, prewarm=True)] == ["a2"]
+    assert {r[3] for r in desk_dispatch.candidates(deals)} == {"a1", "a2", "a3"}
+
+
+def test_the_prewarm_slot_passes_the_metro_share_and_nothing_else():
+    src = inspect.getsource(desk_dispatch.dispatch)
+    assert "hunt=hunt_pitch or prewarm" in src                     # stop list, risky / dead domain and verifier still run
+    assert "na.suppression_reason(dest, now)" in src and "anti_circumvention_guard" in src
+
+
+def test_tick_send_leaves_buyer_pitches_to_the_priority_desk(monkeypatch):
+    from scripts import national_autopilot as na
+    src = inspect.getsource(na.tick_send)
+    assert "no_buyer_pitches=PITCHES_IN_PRIORITY_ONLY" in src
+    monkeypatch.setattr(desk_dispatch, "hunting", lambda d: True)
+    deals = {"d": {"id": "d", "actions": {"p": {"id": "p", "kind": "pitch", "status": "pending"},
+                                          "m": {"id": "m", "kind": "metro_pitch", "status": "pending"},
+                                          "r": {"id": "r", "kind": "reply", "status": "pending"}}}}
+    assert [r[3] for r in desk_dispatch.candidates(deals, no_buyer_pitches=True)] == ["r"]

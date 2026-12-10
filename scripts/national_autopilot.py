@@ -2519,7 +2519,9 @@ def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: d
     from engine import bandit_optimizer
     queue = bandit_optimizer.prioritize(queue,now)
     from engine import desk_dispatch
-    active = desk_dispatch.dispatch(now, usable, st, used, caps)
+    # v6.7 (Dec 10: 10 seller e-mails all day while every cycle's cold slot went to a buyer pitch): buyer pitches leave from
+    # tick_priority_desk only; here the desk sends its replies / terms / follow-ups and the cold slot stays the sellers'
+    active = desk_dispatch.dispatch(now, usable, st, used, caps, no_buyer_pitches=PITCHES_IN_PRIORITY_ONLY)
     if active:
         return active
     source_counts, recipient_counts = mailbox_pool.domain_counts(
@@ -6064,7 +6066,11 @@ def tick_priority_desk(now, st):
         for _ in range(PITCHES_PER_CYCLE):             # v6.7: up to N buyer pitches a cycle, each from a different mailbox under its cap and gap
             if not verified or STOP.is_set():
                 break
-            out = desk_dispatch.dispatch(now, verified, st, used, caps, metro_only=True, hunting_only=hunt_only)
+            out = None
+            if PREWARM_SLOT and len(sent_list) == 1 and not hunt_only:  # v6.7: the 2nd slot of a cycle goes to a non-hunting deal's teaser
+                out = desk_dispatch.dispatch(now, verified, st, used, caps, metro_only=True, prewarm=True)
+            if not out or out.get("action") != "sent":
+                out = desk_dispatch.dispatch(now, verified, st, used, caps, metro_only=True, hunting_only=hunt_only)
             if not out or out.get("action") != "sent":
                 break
             sent_list.append(out)
@@ -6114,6 +6120,8 @@ def reply_pass_busy():
 
 
 SEND_DRAIN_SECONDS = 270               # v5.6 (v5.8: 150 -> 270, just under the 5-minute poll): after a send, keep sending in this cycle ...
+PITCHES_IN_PRIORITY_ONLY = os.environ.get("PITCHES_IN_PRIORITY_ONLY", "on").lower() not in {"0", "off", "false", "no"}
+PREWARM_SLOT = os.environ.get("PREWARM_SLOT", "on").lower() not in {"0", "off", "false", "no"}
 PITCHES_PER_CYCLE = max(1, int(os.environ.get("PITCHES_PER_CYCLE", "5") or 5))   # v6.7: buyer pitches a cycle (each from its own mailbox)
 SEND_DRAIN_MAX = 6                     # ... at most this many more, each after the fleet-wide gap (45-100 s), until the next poll is due
 _drain_sleep: Callable[[float], None] = lambda seconds: STOP.wait(seconds)   # v6.2 step 4: interruptible
