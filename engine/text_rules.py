@@ -42,6 +42,24 @@ BOOKED_CLAIM = re.compile(
 _BARE_NO = re.compile(r"^(?:no|nope|nah|no thanks?|no thank you|no sir|no ma'?am)[\s.!]*$", re.I)
 
 
+_NOT_INTERESTED = re.compile(r"\b(?:(?:she|he|they|seller|sellers|owner|owners|my client|client|we|i)(?:'s| is| are| am|'re)?\s+(?:not|no longer)\s+"
+                             r"(?:interested|going to (?:take|accept|do) (?:it|that|this))|not interested|(?:will|we'll|they'll|she'll|he'll) pass|"
+                             r"pass on (?:this|that|it|your offer))\b", re.I)
+
+
+def not_interested(text: str) -> bool:
+    """A short polite no ("She's not interested. Sorry!", "Seller will pass"): no question, no number, no counter."""
+    t = " ".join(str(text or "").split())
+    return (len(t) <= 160 and "?" not in t and not re.search(r"\$\s?\d|\d{2,3}\s?k\b|\d{2,3},\d{3}", t, re.I)
+            and not re.search(r"\b(?:unless|but if|if you|counter|would take|would accept|at least|how about)\b", t, re.I)
+            and bool(_NOT_INTERESTED.search(t)))
+
+
+def polite_close(offer: float = 0) -> str:
+    tail = f" I'm still a cash buyer at ${int(offer):,}." if offer else " I'm still a cash buyer if the seller reconsiders."
+    return "Understood, thanks for letting me know. If anything changes," + tail
+
+
 def bare_no(text: str) -> bool:
     """Only "No" (or "Nope", "No thanks"), nothing else: a pass. A "No" with anything after it is read like any reply."""
     lines = [ln.strip() for ln in str(text or "").splitlines() if ln.strip()]

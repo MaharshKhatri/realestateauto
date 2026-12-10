@@ -15,6 +15,8 @@ def engaged(deal):
 
 
 HUNT_PITCH_KINDS = {"pitch", "metro_pitch"}
+OWNER_FIRST = True          # v6.8: a buyer pitch leaves from the mailbox that owns the person's thread (else a fresh thread)
+ROUTE_SMS_PITCHES = True    # v6.8: a pitch to a phone number is marked routed_sms once it is in the SMS queue
 
 
 def hunting(deal):
@@ -181,7 +183,9 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False, hunting_only
             continue
         if "@" not in dest:
             from engine import sms_transport
-            sms_transport.enqueue_action(d, a, now)
+            queued = sms_transport.enqueue_action(d, a, now)
+            if cold and ROUTE_SMS_PITCHES and (queued or sms_transport.queued(a["id"])):
+                finish(key, aid, "routed_sms", "", "telnyx", now)   # v6.8: a phone pitch lives in the SMS queue, not "pending" forever
             continue
         if dest == d.get("agent_email") and not cold and channel.pick(d, now) == "sms":    # v5.8: they text, or 48 h of e-mail silence
             from engine import sms_transport
@@ -194,6 +198,10 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False, hunting_only
                          key=lambda acct: used.get(acct.id, 0)/max(1,caps.get(acct.id,1)))
         if hunt_pitch:                                              # v6.2c-2: hunting pitches leave from the pool mailboxes
             choices = [acct for acct in choices if acct.id != "primary"]
+        owner = conversation.owner_mailbox(dest) if cold and OWNER_FIRST and not thread.get("mailbox") else ""
+        if owner and (owned := [acct for acct in accounts if acct.id == owner]):
+            choices = owned                                         # v6.8 (Dec 10: 7 Hamilton pitches skipped as not_owner_mailbox): the
+                                                                    # buyer's own mailbox sends, the primary included, inside its cold cap
         if not choices:
             if cold:
                 note_skip(key, aid, "no_pool_mailbox", now)
@@ -266,7 +274,9 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False, hunting_only
         if any(na.suppression_reason(x, now) for x in cc):
             continue
         conv_kind = ("buyer_pitch" if not seller else "pitch") if cold else "auto"
-        if why := conversation.refused(conversation.may_send(dest, "email", conv_kind, body, d["street"], now, mailbox=account.id)):
+        healthy = [acct.id for acct in accounts] if cold and OWNER_FIRST else None    # an owner that can't send now: a fresh thread elsewhere
+        if why := conversation.refused(conversation.may_send(dest, "email", conv_kind, body, d["street"], now, mailbox=account.id,
+                                                             healthy_mailboxes=healthy)):
             if cold:
                 note_skip(key, aid, "conversation:" + why.replace("conversation: ", "").split(":")[0], now)
             continue                                                         # v6.6: the person's whole history, every mailbox and channel

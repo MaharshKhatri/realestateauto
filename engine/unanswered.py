@@ -282,8 +282,51 @@ def scan(now: datetime | None = None, *, io: Any = None, days: int = LOOKBACK_DA
                                 received=_utc(m.date).isoformat()))
     rows += _sms_rows(now, errors)
     rows += _voice_rows(now, io, errors)
+    rows = [r for r in rows if not handled(r)]
     rows.sort(key=lambda r: r.received)
     return rows, errors
+
+
+# -- handled by a person: no answer is due (a receipt, an FYI, under contract, a hostile no) -----------------------------------------------
+def _handled_path() -> Path:
+    return desk_state.directory() / "unanswered_handled.json"
+
+
+def _handled() -> dict[str, Any]:
+    try:
+        data = json.loads(_handled_path().read_text())
+        return {"keys": dict(data.get("keys") or {}), "streets": dict(data.get("streets") or {})}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {"keys": {}, "streets": {}}
+
+
+def _street_key(street: str) -> str:
+    return " ".join(str(street or "").lower().replace(".", "").split())
+
+
+def handled(row: Row) -> bool:
+    """v6.8: a row the operator (or the coordinator) marked handled: by its key, or every message on that street received before the mark."""
+    data = _handled()
+    if row.key in data["keys"]:
+        return True
+    mark = data["streets"].get(_street_key(row.street))
+    return bool(mark and row.street and (row.received or "") <= str(mark.get("before") or ""))
+
+
+def mark_handled(*, keys: Iterable[str] = (), streets: Iterable[str] = (), why: str = "", now: datetime | None = None) -> dict[str, int]:
+    now = _utc(now or datetime.now(timezone.utc))
+    keys, streets = list(keys), list(streets)
+    data = _handled()
+    for k in keys:
+        data["keys"][k] = {"why": why, "at": now.isoformat()}
+    for st in streets:
+        data["streets"][_street_key(st)] = {"why": why, "before": now.isoformat()}
+    path = _handled_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=1))
+    tmp.replace(path)
+    return {"keys": len(keys), "streets": len(streets)}
 
 
 def _sms_rows(now: datetime, errors: list[str]) -> list[Row]:
@@ -434,7 +477,13 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Unanswered human replies on our threads (45+ minutes)")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--days", type=int, default=LOOKBACK_DAYS)
+    ap.add_argument("--handled", action="append", default=[], help="a row key (email:<message-id>, sms:<phone>:<time>) needing no answer")
+    ap.add_argument("--handled-street", action="append", default=[], help="every message on this street received until now needs no answer")
+    ap.add_argument("--why", default="")
     args = ap.parse_args(argv)
+    if args.handled or args.handled_street:
+        print(json.dumps(mark_handled(keys=args.handled, streets=args.handled_street, why=args.why)))
+        return 0
     rows, errors = scan(days=args.days)
     if args.json:
         print(json.dumps({"rows": [asdict(r) for r in rows], "errors": errors}, indent=1))
