@@ -56,8 +56,8 @@ def test_no_walker_at_t_minus_20h_sends_one_rescue_text_then_monday(live):
     live.now[0] = THU_2PM - timedelta(hours=19, minutes=30)
     before = len(live.sent)
     assert wt.tick(live.gateway, live.now[0])["rescued"] == 1
-    assert live.sent[-1]["text"].startswith("Something came up on my side for Thursday. Could the seller send a short recorded phone "
-                                            "video")                         # v6.2c-2: a recorded video, never FaceTime
+    assert live.sent[-1]["text"].startswith("Before Thursday, could the seller send a short recorded phone "
+                                            "video")                         # v6.2c-2 recorded video; v6.8: no "Something came up"
     assert "Monday at the same time" in live.sent[-1]["text"] and "FaceTime" not in live.sent[-1]["text"]
     wt.tick(live.gateway, live.now[0] + timedelta(minutes=30))
     assert len(live.sent) == before + 1                                          # one text per slot

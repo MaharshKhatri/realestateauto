@@ -66,8 +66,20 @@ CREATE TABLE IF NOT EXISTS buyer_match (
 );
 CREATE TRIGGER IF NOT EXISTS buyer_match_no_update BEFORE UPDATE ON buyer_match BEGIN SELECT RAISE(ABORT, 'telemetry events are immutable'); END;
 CREATE TRIGGER IF NOT EXISTS buyer_match_no_delete BEFORE DELETE ON buyer_match BEGIN SELECT RAISE(ABORT, 'telemetry events are immutable'); END;
+CREATE TABLE IF NOT EXISTS reply_outcomes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_ts TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    source TEXT NOT NULL CHECK (source IN ('ai','ai_redraft','template','human','none')),
+    attempts INTEGER, reasons TEXT, deal_id TEXT,
+    dedupe_key TEXT UNIQUE
+);
+CREATE INDEX IF NOT EXISTS ix_reply_outcomes_ts ON reply_outcomes (event_ts);
+CREATE TRIGGER IF NOT EXISTS reply_outcomes_no_update BEFORE UPDATE ON reply_outcomes BEGIN SELECT RAISE(ABORT, 'telemetry events are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS reply_outcomes_no_delete BEFORE DELETE ON reply_outcomes BEGIN SELECT RAISE(ABORT, 'telemetry events are immutable'); END;
 """
 BUYER_MATCH_EVENTS = ("shortlist_built", "first_contacted", "first_reply")
+REPLY_SOURCES = ("ai", "ai_redraft", "template", "human", "none")   # v6.8 redraft: who answered an inbound (human = escalated, none = nothing)
 
 
 # -- location, switch, connection ----------------------------------------------------------------------------------------------------
@@ -308,6 +320,46 @@ def record_buyer_match(event: str, *, deal_id: Any, shortlist_size: int | None =
         _failures["n"] += 1
         _failures["last"] = type(exc).__name__
         return None
+
+
+def record_reply_outcome(channel: str, source: str, *, attempts: int = 0, reasons: Iterable[str] = (), deal_id: Any = None,
+                         event_ts: datetime | str | None = None, dedupe: str | None = None, path: Path | None = None) -> int | None:
+    """v6.8 redraft: how one inbound reply was answered (channel, source, redraft attempts, refusal reason CODES). No text. NEVER raises."""
+    try:
+        if not enabled() or source not in REPLY_SOURCES:
+            return None
+        codes = ",".join(sorted({re.sub(r"[^a-z0-9_]", "", str(r).lower())[:40] for r in reasons if r}))[:FIELD_MAX] or None
+        row = (_iso(event_ts), _clean(channel) or "unknown", source, int(attempts or 0), codes, _clean(deal_id), _clean(dedupe))
+        with _lock:
+            con = connect(path)
+            try:
+                cur = con.execute("INSERT OR IGNORE INTO reply_outcomes (event_ts, channel, source, attempts, reasons, deal_id, dedupe_key) "
+                                  "VALUES (?,?,?,?,?,?,?)", row)
+                con.commit()
+                return int(cur.lastrowid) if cur.rowcount else None
+            finally:
+                con.close()
+    except Exception as exc:                                    # noqa: BLE001
+        _failures["n"] += 1
+        _failures["last"] = type(exc).__name__
+        return None
+
+
+def reply_outcomes_since(since: datetime, path: Path | None = None) -> list[dict[str, Any]]:
+    """v6.8 redraft: reply outcome rows since `since` (read-only; [] when there is no ledger or no table yet)."""
+    try:
+        con = connect_ro(path)
+    except sqlite3.Error:
+        return []
+    if con is None:
+        return []
+    try:
+        return [dict(r) for r in con.execute("SELECT event_ts, channel, source, attempts, reasons FROM reply_outcomes WHERE event_ts>=?",
+                                             (_iso(since),))]
+    except sqlite3.Error:
+        return []
+    finally:
+        con.close()
 
 
 # -- reading -----------------------------------------------------------------------------------------------------------------------------

@@ -53,6 +53,19 @@ class Reply:
 
 
 STUCK_TEMPLATE_SEND = True                                       # v6.2c-4: a stuck thread gets a template text, never only an alert
+ANSWER_FIRST = True                                              # v6.8: answer their direct question first (fixtures before v6.8 pin it off)
+REDRAFT = True                                                   # v6.8: a refused AI text is redrafted by the model before any template
+
+
+def _unanswered_direct(inbound, body):
+    """v6.8: a direct question in their text (name / e-mail / LLC, "do you have an agent?", "give me a number") that the draft ignores."""
+    if text_rules.CONTACT_Q.search(inbound or "") and not re.search(r"(?i)maharsh|khatri|@|\bLLC\b|my own name|full name", body):
+        return "name / e-mail / buying entity"
+    if text_rules.OWN_AGENT.search(inbound or "") and not re.search(r"(?i)unrepresented|dual agent|principal|no buyer'?s agent", body):
+        return "agent / representation"
+    if text_rules.NUMBER_Q.search(inbound or "") and not re.search(r"\$\s?\d|\bnumbers?\b|\bnet\b", body):
+        return "their request for a number"
+    return ""
 
 
 def key_for(message):
@@ -67,6 +80,7 @@ _ID = re.compile(r"\b(?:driver'?s? licen[cs]e|photo ID|government[- ]issued ID|c
 _OFF_MARKET = re.compile(r"\b(?:tak(?:e|ing)|pull(?:ing)?|came|coming|went|going|go)\b[^.!?]{0,27}\boff (?:the )?market\b|\boff[- ]market\b", re.I)
 _INVITATION = re.compile(r"\b(?:what (?:is|was|would be) your offer|what (?:can|could|would) you (?:pay|offer)|(?:make|send|submit|give)(?:\W+\w+){0,3}\W+(?:offer|a number)|how much (?:can|could|would)|your best offer)\b", re.I)
 _FIRM = re.compile(r"\b(?:firm|full (?:list |asking )?price|close to (?:the )?ask|no less|too low|list price)\b", re.I)
+_WALKISH = re.compile(r"\b(?:walk-?through|showing|show it|tour|visit|access|appointment|see (?:it|the (?:house|property)))\b", re.I)
 _IDENTITY = re.compile(r"\b(?:who are you(?: with)?|who do you work for|what company|are you (?:an? )?(?:investor|cash buyer))\b", re.I)
 _LOCATION = re.compile(r"\b(?:are you (?:located|based|local)|where are you (?:located|based|from))\b", re.I)
 _PARTNER = re.compile(r"\b(?:connect|introduce|put you in touch|loop you in)\b[^.!?]{0,60}\b(?:business )?partner\b", re.I)
@@ -158,9 +172,17 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
             return "claims a local partner or buyer with none on file for this metro"
         if text_rules.IN_PERSON.search(body):                       # v6.0 item 8: never a meeting or the operator attending
             return "proposes or accepts an in-person meeting"
-        if (text_rules.BOOKED_CLAIM.search(body) and not reply.walkthrough_confirmed and not reply.confirm_booking
-                and not text_rules.walk_booked(full_deal, now)):
+        if text_rules.STRICT_BOOKED and text_rules.EXCUSE.search(body):     # v6.8: never an invented excuse ("something came up")
+            return "invented excuse"
+        bypass = reply.confirm_booking or (not text_rules.STRICT_BOOKED and reply.walkthrough_confirmed)   # v6.8: the record, not the flag
+        if text_rules.BOOKED_CLAIM.search(body) and not bypass and not text_rules.walk_booked(full_deal, now):
             return "claims a booked walkthrough that is not in state"
+        if (ANSWER_FIRST and not buyer and text_rules.NET_ASK.search(body)
+                and text_rules.asked_net([row["body"] for row in history if row["direction"] == "out"],
+                                         [*(row["body"] for row in history if row["direction"] == "in"), inbound])):
+            return "re-asks the seller's net (asked once already, or they said they don't know)"
+        if ANSWER_FIRST and not buyer and (missing := _unanswered_direct(inbound, body)):
+            return "unanswered " + missing
         from engine import offer_ladder                             # v5.9: ceiling, rejected numbers, re-asks, funds claims, dead deals
         if audit := offer_ladder.self_audit(body, deal=full_deal, ours=[row["body"] for row in history if row["direction"] == "out"],
                                             theirs=[*(row["body"] for row in history if row["direction"] == "in"), inbound],
@@ -209,6 +231,13 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
             return "claims an unverified action or license"
         return ""
 
+    from engine import redraft                                     # v6.8: the AI redraft loop + reply outcomes (codes only)
+    outcome_key = "sms:" + hashlib.sha256((str(full_deal.get("id") or "") + "|" + str(inbound)).encode()).hexdigest()[:16]
+
+    def done(text, source, *, attempts=0, reasons=()):
+        redraft.record("sms", source, attempts=attempts, reasons=reasons, deal_id=full_deal.get("id"), key=outcome_key + ":" + source, now=now)
+        return text
+
     options = [strip_repeats(body, history) for body in reply.options]            # v5.7: no sentence twice to one number
     refused = {body: rejection(body, local=True) for body in dict.fromkeys(o for o in options if o)}
     fallback = [body for body, why in refused.items() if not why]
@@ -220,13 +249,19 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
         """v6.0 item 10: every drafted text was refused: one [SMS-STUCK] with the reasons and a suggested text, never silence.
         v6.2c-4: first the price-free template texts (text_rules.fallback_texts) go through the same gates; the first that passes is
         the reply, so a stuck thread is answered, not only alerted."""
+        if ANSWER_FIRST and full_deal.get("stage") == "DEAD":   # v6.8: a dead deal gets no new draft and no [SMS-STUCK]
+            return None
         if STUCK_TEMPLATE_SEND and not buyer:
             from engine import sms_safe                               # v6.6 Part C: then the person-aware rungs (never left undrafted)
-            for text in [*text_rules.fallback_texts(full_deal, inbound), *sms_safe.ladder(full_deal, inbound, now)]:
+            ours = [row["body"] for row in history if row["direction"] == "out"]
+            theirs = [row["body"] for row in history if row["direction"] == "in"]
+            fallbacks = (text_rules.fallback_texts(full_deal, inbound, ours=ours, theirs=theirs) if ANSWER_FIRST
+                         else text_rules.fallback_texts(full_deal, inbound))
+            for text in [*fallbacks, *sms_safe.ladder(full_deal, inbound, now)]:
                 body = strip_repeats(text, history)
                 if body == text and not _repeated(body, history) and not rejection(body):    # the FULL gates: it must answer their question
                     LOGGER.info("SMS stuck: sending the template text instead of only alerting")
-                    return body
+                    return done(body, "template", reasons=[*(w for w in refused.values() if w), *extra])
         reasons = [why for why in refused.values() if why] + list(extra)
         if ai_failure:                                            # v6.2 step 1: the AI couldn't write it: say so once
             from engine import ai_budget_alert
@@ -236,10 +271,15 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
                                  exc=ai_failure[-1])
         if reasons:
             text_rules.sms_stuck(full_deal, inbound, reasons, now)
-        return None
+        return done(None, "human" if reasons else "none", reasons=reasons)
+
+    def template_or_stuck(extra=(), *, attempts=0):
+        if best is not None:
+            return done(best, "template", attempts=attempts, reasons=list(extra))
+        return stuck(extra)
 
     if not ac.api_key() or not ac.ai_window(now):                                     # v6.2 step 7: after the credit cutoff the vetted options are the reply
-        return best if best is not None else stuck()
+        return template_or_stuck()
     payload = json.dumps({
         "history": history, "latest_inbound": inbound, "facts": facts, "deal": deal,
         "counter_offer_range": [reply.counter or reply.offer_price] * 2 if reply.counter or reply.offer_price else None,
@@ -267,22 +307,45 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
     except ac.BudgetExceeded as exc:
         LOGGER.warning("SMS model unavailable: %s", exc.kind)
         ai_failure.append(exc)
-        return best if best is not None else stuck()
+        return template_or_stuck(["budget"])
     except (ac.ApiError, ValueError, OSError) as exc:
         LOGGER.warning("SMS model unavailable: %s", getattr(exc, "kind", type(exc).__name__))
         ai_failure.append(exc)
-        return best if best is not None else stuck()
+        return template_or_stuck(["api error"])
     model = getattr(result, "model", "")
     body = strip_repeats(result.text.strip(), history)
-    if not body:
-        return best if best is not None else stuck()
-    reason = rejection(body, local=body in fallback)
-    if fixed and body not in fallback:
+    reason = rejection(body, local=body in fallback) if body else "empty draft"
+    if body and fixed and body not in fallback:
         reason = reason or "booking, consent or email receipt must match the recorded action"
-    if reason:
-        LOGGER.warning("SMS model %s draft rejected: %s", model, reason)
-        return best if best is not None else stuck(["model draft: " + reason])
-    return body
+    if not reason:
+        return done(body, "ai")
+    LOGGER.warning("SMS model %s draft rejected: %s", model, reason)
+    if fixed or not REDRAFT:                       # a recorded booking / consent / e-mail receipt has its one vetted wording
+        return template_or_stuck(["model draft: " + reason])
+
+    def check(text):                               # v6.8: the SAME gates as the first draft, plus the reservation point's own checks
+        text = strip_repeats(str(text or "").strip(), history)
+        if not text:
+            return ["empty draft"]
+        why = [w for w in (rejection(text),) if w]
+        from engine import human_copy, walkthrough_policy
+        if greet := human_copy.greeting_problem(text):
+            why.append(greet)
+        why += list(walkthrough_policy.problems(text, deal=full_deal, now=now))
+        return why
+
+    def attempt(model_id, notes, _i):
+        res = redraft.call(system=llm_router.system_block(instructions), group=ac.SMS_REPLY_GROUP, model=model_id, now=now, timeout=18,
+                           max_tokens=llm_router.tokens("reply", 600),
+                           user=ac.untrusted("SMS briefing", payload, cap=len(payload)) + "\n\n" + notes)
+        return strip_repeats(str(getattr(res, "text", "") or "").strip(), history)
+
+    out = redraft.run(first_reasons=[reason], attempt=attempt, check=check, now=now)
+    if out.ok:
+        LOGGER.info("SMS redraft %d passed every gate", out.attempts)
+        return done(out.text, "ai_redraft", attempts=out.attempts, reasons=out.reasons)
+    extra = ["model draft: " + reason] + (["redraft " + out.error] if out.error and out.error != "disabled" else [])
+    return template_or_stuck(extra, attempts=out.attempts)
 
 
 def _market(deal):
@@ -430,7 +493,20 @@ def _seller(message, deal_id, history=()):
         confirmed = bool(explicit_slot and ledger.confirmed_slot(text, now, outreach_policy.zone_for(deal)))   # v6.2 step 3c: their day + time AND a yes
         new_confirmation = bool(confirmed and (not deal.get("sms_walkthrough_confirmed") or previous_slot != explicit_slot.isoformat()))
         if confirmed:
-            deal.update(sms_walkthrough_slot=explicit_slot.isoformat(), sms_walkthrough_confirmed=True, priority=0)
+            deal.update(sms_walkthrough_slot=explicit_slot.isoformat(), sms_walkthrough_confirmed=True, priority=0,
+                        sms_walkthrough_confirmed_by=event)               # v6.8: the agent's own message is the provenance
+            deal.pop("walk_declined_at", None)
+        elif (text_rules.STRICT_BOOKED and text_rules.WALK_DECLINE.search(text)
+              and (deal.get("sms_walkthrough_slot") or walkthroughs.get(deal_id) or _WALKISH.search(text))):
+            # v6.8: "No sorry" / "not available Thursday" / "no showings": nothing is booked and we never push the time again
+            deal.update(walk_declined_at=now.isoformat(), sms_walkthrough_confirmed=False)
+            deal.pop("sms_walkthrough_slot", None)
+            deal.pop("sms_walkthrough_confirmed_by", None)
+            try:
+                if walkthroughs.get(deal_id):
+                    walkthroughs.upsert(deal_id, now, status="dropped")
+            except Exception:                                      # noqa: BLE001 - the ledger update above is what matters
+                LOGGER.warning("sms: could not drop the declined walkthrough row")
             if deal["stage"] in ledger.STAGES[:4]:
                 deal["stage"] = "WALKTHROUGH_OPEN"
         if was_closed or deal.get("sms_suppressed_at"):
@@ -438,7 +514,7 @@ def _seller(message, deal_id, history=()):
         if rescue_answer := walkthroughs.on_agent_reply(deal_id, text, now):     # v5.7: their answer to the walkthrough rescue text
             if moved := walkthroughs.get(deal_id):
                 if moved["status"] == "rescheduled":
-                    deal.update(sms_walkthrough_slot=moved["slot"], sms_walkthrough_confirmed=True)
+                    deal.update(sms_walkthrough_slot=moved["slot"], sms_walkthrough_confirmed=True, sms_walkthrough_confirmed_by=event)
                 elif moved["status"] == "video":
                     deal.update(walkthrough_mode="video", sms_walkthrough_confirmed=False)
                     deal.pop("sms_walkthrough_slot", None)
@@ -452,6 +528,9 @@ def _seller(message, deal_id, history=()):
         if net["kind"] == "polite_pass" and not deal.get("polite_pass_sent_at"):
             deal["polite_pass_sent_at"] = now.isoformat()
             return Reply((net.get("text") or seller_net.POLITE_PASS,), deal_id), facts
+        if (ANSWER_FIRST and deal.get("polite_pass_sent_at") and deal.get("seller_floor_outcome") == "polite_pass"
+                and not learned.get("price_floor") and "?" not in text and not _INVITATION.search(text)):
+            return None, facts                                     # v6.8: we passed politely at their floor; nothing new = no new draft
         unavailable_now = bool(ai_negotiator.each_statement(text, UNAVAILABLE))
         if (was_closed and deal["stage"] == "DEAD" and not unavailable_now
                 and deal.get("status") != "seller_reported_unavailable"):
@@ -492,19 +571,23 @@ def _seller(message, deal_id, history=()):
                    if value and offer_letter.eligible(deal, text, value) else "")
     if _ID.search(text):
         step = "I can coordinate photo ID with the listing side before access. Can the listing agent confirm the preferred way to provide it?"
-        if deal.get("sms_walkthrough_confirmed"):
+        booked = text_rules.walk_booked(deal, now) if text_rules.STRICT_BOOKED else bool(deal.get("sms_walkthrough_confirmed"))
+        if booked:
             step = "I have the walkthrough confirmed. I'll coordinate the photo ID with the listing side before access."
-        return Reply((step,), deal_id, walkthrough_confirmed=bool(deal.get("sms_walkthrough_confirmed"))), facts
+        return Reply((step,), deal_id, walkthrough_confirmed=booked), facts
     if new_confirmation:
         at = explicit_slot.strftime("%A at %I:%M %p").replace(" at 0", " at ")
-        return Reply((f"Thanks, the walkthrough is confirmed for {at}. Please let me know if the access instructions change.",),
+        confirm_text = (f"Thanks for confirming {at}. Please let me know if the access instructions change." if text_rules.STRICT_BOOKED
+                        else f"Thanks, the walkthrough is confirmed for {at}. Please let me know if the access instructions change.")
+        return Reply((confirm_text,),
                      deal_id, walkthrough_confirmed=True, offer_email=offer_email, offer_price=value), facts
     when = ai_negotiator.walkthrough_time(now, deal)
     step = f"Would {when} work for a walkthrough?"
-    no_walker = walkthroughs.RULE and not deal.get("sms_walkthrough_confirmed")       # v5.7: no in-person time with nobody to walk it
+    walk_on = text_rules.walk_booked(deal, now) if text_rules.STRICT_BOOKED else deal.get("sms_walkthrough_confirmed")
+    no_walker = walkthroughs.RULE and not walk_on       # v5.7: no in-person time with nobody to walk it
     if no_walker:
         step = walkthroughs.walk_ask(deal, now)
-    if explicit_slot:
+    if explicit_slot and not (text_rules.STRICT_BOOKED and deal.get("walk_declined_at")):
         slot = explicit_slot.strftime("%A at %I:%M %p").replace(" at 0", " at ")
         step = f"Could you hold {slot} for the walkthrough?"
     elif not facts.get("occupancy") and not facts.get("walkthrough_access"):
@@ -534,6 +617,12 @@ def _seller(message, deal_id, history=()):
         opening = "I can coordinate access through the listing side."
     elif clause:
         opening = f"I saw {clause[:1].lower() + clause[1:]} in the photos."
+    if ANSWER_FIRST and (direct := text_rules.direct_answers(text)):
+        # v6.8: the answer to their direct question comes first (name / e-mail / buying entity, representation)
+        opening = " ".join([*direct, *([opening] if opening and not _REPRESENTATION.search(text) else [])])
+    if ANSWER_FIRST and text_rules.STRICT_BOOKED and deal.get("walk_declined_at"):
+        step = walkthroughs.VIDEO_ASK               # v6.8: they declined the time: never push it again, ask for the recorded video
+    number_q = bool(ANSWER_FIRST and (text_rules.NUMBER_Q.search(text) or _INVITATION.search(text)))
 
     ready = (_OFFER_REQUEST.search(text) or _OFF_MARKET.search(text) or _FIRM.search(text) or facts.get("price_floor") or
              (deal.get("ask") and (facts.get("systems_condition") or facts.get("media_condition")
@@ -567,7 +656,16 @@ def _seller(message, deal_id, history=()):
         elif prior_counters:
             offer = f"My revised cash number is ${value:,}, as-is and non-binding with a 10-14 day close. Would you present it to the seller?"
         return Reply((offer,), deal_id, counter=value, offer_email=offer_email, offer_price=value), facts
-    if deal.get("sms_walkthrough_confirmed") and not opening:
+    if number_q and not value:
+        # v6.8: "give me a number" with no rung the gates allow: a holding line now, the ladder's priced draft to [APPROVE-REPLY]
+        try:
+            from engine import sms_safe
+            sms_safe.priced_draft(deal, text, now)
+        except Exception:                                          # noqa: BLE001 - the holding text still goes
+            LOGGER.warning("sms: priced draft for a number request failed")
+        hold = "Thanks. I'm finishing my numbers on it now and will text you a number shortly."
+        return Reply((" ".join(filter(None, (opening, hold))),), deal_id), facts
+    if (text_rules.walk_booked(deal, now) if text_rules.STRICT_BOOKED else deal.get("sms_walkthrough_confirmed")) and not opening:
         if explicit_slot:
             return None, facts
         return Reply(("I have the walkthrough on the calendar. Please flag any changes to access before then.",),
@@ -832,7 +930,8 @@ def mail_inbound(envelope, trace):
             f"{envelope.get('text', '')[:1500]}\n\n"
             + (f"We answered:\n{ours}\n" if ours else f"Nothing was sent back ({trace.get('why') or 'no reply needed'}).\n"))
     try:
-        desk_alerts.emit("SMS-REPLY", subject, body)
+        from engine import sms_reply_digest                    # v6.8: non-urgent texts go out as one 30-minute digest
+        sms_reply_digest.notify(subject, body, envelope.get("text", "") or "")
     except Exception:                                            # noqa: BLE001 - a mail failure never breaks the SMS desk
         LOGGER.warning("SMS-REPLY mail failed for %s", envelope.get("event_id"))
 

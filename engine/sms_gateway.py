@@ -1287,7 +1287,7 @@ class ComplianceLedger:
                 db.execute("ROLLBACK")
                 raise SMSPermissionError(greet)
             from engine import walkthrough_policy
-            if live := walkthrough_policy.problems(body):                 # v6.2c-2: never a live walkthrough / FaceTime, by text either
+            if live := walkthrough_policy.problems(body, phone=contact.phone, now=now):   # v6.2c-2 live / FaceTime; v6.8 booked claims
                 db.execute("ROLLBACK")
                 raise SMSPermissionError(live[0])
             if DUPLICATE_GUARD and (why := repeat_problem(db, contact.phone, body, now)):       # v6.2 step 3a: no duplicate, one unprompted text per 24 h
@@ -1571,7 +1571,7 @@ class ComplianceLedger:
         return [dict(row) for row in rows]
 
 
-def redraft_stuck(ledger: Any, now: datetime, *, state_path: Path | None = None) -> int:
+def redraft_stuck(ledger: Any, now: datetime, *, state_path: Path | None = None, min_age: timedelta | None = None) -> int:
     """v6.2c-4: re-open (once per event) every finished inbound text that got no answer, so the next handoff retry drafts it again with
     the template fallback (engine.sms_negotiator: a stuck draft now sends a template text). STOP and binding-contract texts are left
     alone. -> rows re-opened."""
@@ -1581,7 +1581,7 @@ def redraft_stuck(ledger: Any, now: datetime, *, state_path: Path | None = None)
     if not isinstance(done, dict):
         done = {}
     reopened = 0
-    for row in ledger.stuck_threads(now):
+    for row in (ledger.stuck_threads(now) if min_age is None else ledger.stuck_threads(now, min_age=min_age)):
         key = f"{row['provider']}:{row['event_id']}"
         if key in done or classify_inbound_text(row["text"]) in {"stop", "start"} or deal_ledger.binding_request(row["text"] or ""):
             continue
@@ -2138,9 +2138,47 @@ def is_lock_error(exc: BaseException) -> bool:
     return isinstance(exc, sqlite3.OperationalError) and any(w in str(exc).lower() for w in ("locked", "busy"))
 
 
+MALFORMED_ONCE_A_DAY = True      # v6.8: a corrupt database raises ONE [SYSTEM-CRITICAL] a day naming the repair (fixtures before v6.8 pin it off)
+REPAIR_COMMAND = "python -m engine.sms_transport --integrity   then   python -m engine.sms_transport --repair"
+
+
+def is_malformed(exc: BaseException) -> bool:
+    """SQLite's own words for a damaged file ("database disk image is malformed", "file is not a database")."""
+    return isinstance(exc, sqlite3.DatabaseError) and bool(
+        re.search(r"malformed|not a database|disk image|database corrupt", str(exc), re.I))
+
+
+def _malformed_alert_due(now: datetime | None = None) -> bool:
+    """True once per UTC day across every worker and restart (marker file next to the SMS ledger); unreadable marker = due."""
+    from engine import sms_transport
+    day = (now or datetime.now(UTC)).astimezone(UTC).strftime("%Y-%m-%d")
+    marker = Path(sms_transport.root()) / "sms_malformed_alert.json"
+    try:
+        if json.loads(marker.read_text()).get("day") == day:
+            return False
+    except (OSError, ValueError, AttributeError):
+        pass
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        tmp = marker.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"day": day}))
+        os.replace(tmp, marker)
+    except OSError:
+        LOGGER.warning("sms: could not write the malformed-alert marker")
+    return True
+
+
 def worker_failure_alert(name: str, exc: BaseException, streak: int) -> str:
     """The SYSTEM-CRITICAL text for a failed worker cycle, or "" while it is still under ALERT_AFTER failures in a row. A SQLite error
-    names its own message (e.g. "database is locked": SQLite's words, never a row); anything else only its type."""
+    names its own message (e.g. "database is locked": SQLite's words, never a row); anything else only its type.
+    v6.8: a malformed database is reported ONCE per UTC day (whatever the worker or streak), naming the repair command."""
+    if MALFORMED_ONCE_A_DAY and is_malformed(exc):
+        if not _malformed_alert_due():
+            return ""
+        return (f"The SMS database is damaged ({re.sub(r'[^a-z0-9 _:.-]', '', str(exc).lower())[:80]}); worker {name} cannot run. "
+                f"Inbound texts are still logged when the file allows it. Repair it on the VM: {REPAIR_COMMAND} "
+                "(the repair keeps every stop / DNC row, keeps a .corrupt copy, and refuses while autonomous-sms runs unless --force: "
+                "sudo systemctl stop autonomous-sms first). This alert repeats at most once a day.")
     if streak < ALERT_AFTER or (streak - ALERT_AFTER) % 12:
         return ""
     detail = type(exc).__name__
@@ -2204,7 +2242,8 @@ def create_app(
                         from engine.desk_alerts import emit
                         from contextlib import suppress
                         with suppress(Exception):
-                            await asyncio.to_thread(emit, "SYSTEM-CRITICAL", f"SMS worker {work.__name__}", alert)
+                            subject = ("SMS database damaged" if MALFORMED_ONCE_A_DAY and is_malformed(exc) else f"SMS worker {work.__name__}")
+                            await asyncio.to_thread(emit, "SYSTEM-CRITICAL", subject, alert)
                     if is_lock_error(exc) and streak < LOCK_RETRIES:      # a lock clears in seconds: try again soon, not in 10 minutes
                         await asyncio.sleep(LOCK_RETRY_SECONDS)
                         continue
@@ -2235,10 +2274,16 @@ def create_app(
             if not sms_transport.SHUTDOWN.is_set():
                 await asyncio.to_thread(redraft_stuck, gateway.ledger, gateway.clock())
 
+        async def reply_digest():                                # v6.8: the 30-minute [SMS-REPLY] digest
+            if not sms_transport.SHUTDOWN.is_set():
+                from engine import sms_reply_digest
+                await asyncio.to_thread(sms_reply_digest.flush)
+
         tasks = []
         if run_workers and sms_transport.mode() == "a2p_live":
             tasks = [asyncio.create_task(repeat(work, seconds))
-                     for work, seconds in ((cold, 60), (retry, 20), (refill, 600), (walkthroughs, 300), (redraft, 300))]
+                     for work, seconds in ((cold, 60), (retry, 20), (refill, 600), (walkthroughs, 300), (redraft, 300),
+                                             (reply_digest, 300))]
         try:
             yield
         finally:

@@ -1,0 +1,360 @@
+"""v6.8 buyer-first disposition: buyers are lined up the moment a seller deal is READY, not after a contract.
+
+A deal is READY when the seller side is close enough that a buyer is the next thing it needs:
+  - under contract / accepted / BUYER_HUNT (the old triggers), or
+  - the seller's floor is known and sits at or within READY_WITHIN of our ceiling, or
+  - our number is in writing on a deal past INQUIRY, or the agent said "make an offer" and we have a ceiling.
+
+What happens (runner hook every 5 minutes in business hours, `tick`), each step behind every existing gate:
+  1. `buyer_ready_at` is stamped once; buyer_shortlist.trigger_at() reads it, so the shortlist's top 10 are staged ahead of every
+     other action that same cycle (desk_dispatch drains them as a hunt: pool mailboxes, every cold-mail gate, per-mailbox caps).
+  2. Two price-free follow-ups to shortlisted buyers who were pitched and never answered (48 h, then 5 days), only while READY.
+  3. The coverage alarm: 24 h after READY, fewer than REAL_BUYERS_MIN real cash buyers contacted (verified purchases / stated buy box /
+     replied before; never a listing agent or an untagged brokerage) -> ONE [BUYER-COVERAGE] with why the rest were not reached,
+     plus automatic metro buyer sourcing (metro_discovery_due = now) and a P1_BUYER_BLITZ directive for the ZIP.
+  4. A buyer who replied "Confirmed" -> ONE [BUYER-CONFIRMED] (the address release itself stays in deal_ledger's buyer branch).
+  5. An accepted deal with no escrow on file -> ONE [INSPECTION-CLOCK] a day with the exact command that starts the clock.
+
+Nothing here names a street, ZIP or exact price to a buyer: every message to a buyer is built by buyer_shortlist / the dispo brain and
+passes their buyer guards. Alerts go to the operator only."""
+from __future__ import annotations
+
+import json
+import logging
+from datetime import datetime, timedelta, timezone
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from engine import deal_ledger, desk_state
+
+LOGGER = logging.getLogger(__name__)
+ET = ZoneInfo("America/New_York")
+
+ENABLED = True                         # tests written before v6.8 pin it off (tests/conftest.py `_pre_v68_defaults`)
+READY_WITHIN = 10_000                  # a seller floor up to $10K over our ceiling is still worth lining buyers up for
+REAL_BUYERS_MIN = 5
+COVERAGE_WINDOW = timedelta(hours=24)
+FOLLOWUPS = (timedelta(hours=48), timedelta(days=5))
+CLOSED = {"DEAD", "ASSIGNED_CLOSED"}
+_STAGES = list(getattr(deal_ledger, "STAGES", []))
+
+
+def _when(value: Any) -> datetime | None:
+    if not value:
+        return None
+    try:
+        out = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return out if out.tzinfo else out.replace(tzinfo=timezone.utc)
+
+
+def _amount(value: Any) -> float:
+    try:
+        return float(str(value).replace("$", "").replace(",", "")) if value not in (None, "") else 0.
+    except ValueError:
+        return 0.
+
+
+def _ceiling(deal: dict[str, Any]) -> float:
+    try:
+        from engine import anthropic_dispo_brain
+        return _amount(anthropic_dispo_brain.our_ceiling(deal))
+    except Exception:                                                # noqa: BLE001
+        return _amount(deal_ledger.ceiling(deal))
+
+
+def _stage_at_least(deal: dict[str, Any], stage: str) -> bool:
+    current = deal.get("stage") or "INQUIRY"
+    if current not in _STAGES or stage not in _STAGES:
+        return False
+    return _STAGES.index(current) >= _STAGES.index(stage)
+
+
+def ready_reason(deal: dict[str, Any]) -> str:
+    """Why this deal needs buyers now ("" = not yet). Pure: reads the deal record only."""
+    from engine import buyer_shortlist, buyer_targets
+    if not deal or deal.get("stage") in CLOSED or not deal_ledger.property_record(deal):
+        return ""
+    if deal.get("no_wholesalers") or deal.get("no_assignment"):
+        return ""
+    if buyer_shortlist.marketing(deal) == "none":
+        return ""
+    if deal.get("stage") == "UNDER_CONTRACT":
+        return "under_contract"
+    if deal.get("accepted_at"):
+        return "accepted"
+    if deal.get("status") == "BUYER_HUNT":
+        return "buyer_hunt"
+    floor = _amount((deal.get("facts") or {}).get("price_floor"))
+    ceiling = _ceiling(deal)
+    if floor:
+        if ceiling and floor <= ceiling + READY_WITHIN:
+            return "seller_floor_within_reach"
+        return ""                                                     # a floor above our reach (or no ceiling to judge it): not yet
+    if deal_ledger.offers_made(deal) and _stage_at_least(deal, "CONDITION_KNOWN"):
+        return "offer_in_writing"
+    if ceiling and deal.get("make_an_offer"):
+        return "make_an_offer"
+    if ceiling and deal.get("stage") in buyer_targets.LIVE_STAGES:
+        return "live_stage"
+    return ""
+
+
+def ready(deal: dict[str, Any]) -> bool:
+    return bool(ENABLED and ready_reason(deal))
+
+
+# -- 1. stamp READY ------------------------------------------------------------------------------------------------------------------
+def mark_ready(now: datetime) -> int:
+    marked = 0
+    deals = deal_ledger.doc()["deals"]
+    for key, deal in deals.items():
+        reason = ready_reason(deal)
+        if not reason or deal.get("buyer_ready_at"):
+            continue
+        with desk_state.edit(deal_ledger.path(), {"deals": {}}) as doc:
+            row = doc["deals"].get(key)
+            if not row or row.get("buyer_ready_at"):
+                continue
+            row["buyer_ready_at"] = now.isoformat()
+            row["buyer_ready_reason"] = reason
+            row.setdefault("metro_discovery_due", now.isoformat())     # sourcing starts at once for a thin metro
+        marked += 1
+        try:
+            from engine import telemetry
+            telemetry.record_buyer_match("buyer_ready", deal_id=key, event_ts=now, dedupe=f"ready:{key}")
+        except Exception:                                            # noqa: BLE001
+            pass
+    return marked
+
+
+# -- who counts as a real buyer --------------------------------------------------------------------------------------------------------
+def real_buyer(buyer: dict[str, Any]) -> bool:
+    """A cash buyer we can stand behind: recorded purchases, a stated buy box or replied before; never a listing agent or brokerage."""
+    from engine import buyer_shortlist, listing_agents
+    email = str(buyer.get("email") or buyer.get("id") or "").lower()
+    phone = deal_ledger.digits(buyer.get("phone"))
+    try:
+        if any(listing_agents.is_listing_agent(c) for c in (email, phone) if c):
+            return False
+    except Exception:                                                # noqa: BLE001 - an unreadable list never makes a buyer fake
+        pass
+    if buyer_shortlist.brokerage_like(buyer) and not buyer_shortlist.tagged_buyer(buyer):
+        return False
+    return bool(buyer_shortlist.buyer_evidence(buyer) or buyer.get("replied_before") or buyer.get("buy_box")
+                or buyer.get("box") or buyer.get("last_purchase"))
+
+
+def coverage(deal_key: str, deal: dict[str, Any], now: datetime) -> dict[str, Any]:
+    """How many shortlisted REAL buyers were actually contacted on this deal, and why the rest were not."""
+    from engine import buyer_shortlist
+    everyone = buyer_shortlist._buyers_by_id(deal_key, now)
+    prog = buyer_shortlist.progress(deal)
+    entries = (deal.get("shortlist") or {}).get("buyers") or []
+    sent = set()
+    skips: dict[str, int] = {}
+    for a in (deal.get("actions") or {}).values():
+        if a.get("kind") not in {"pitch", "metro_pitch"}:
+            continue
+        who = str(a.get("to") or "").lower()
+        if a.get("status") == "sent":
+            sent.add(who)
+        elif a.get("last_skip"):
+            skips[a["last_skip"]] = skips.get(a["last_skip"], 0) + 1
+    for field in ("prewarmed", "texted"):
+        sent.update(str(k).lower() for k in ((deal.get("shortlist") or {}).get(field) or {}))
+    real = [e["id"] for e in entries if real_buyer(everyone.get(e["id"]) or {"id": e["id"]})]
+    contacted_real = [i for i in real if i.lower() in sent]
+    return {"shortlist": len(entries), "real": len(real), "contacted": prog["contacted"], "contacted_real": len(contacted_real),
+            "replied": prog["replied"], "skips": dict(sorted(skips.items(), key=lambda kv: -kv[1])[:5])}
+
+
+# -- 2. follow-ups --------------------------------------------------------------------------------------------------------------------
+def followup_body(deal: dict[str, Any], name: Any = "", step: int = 1) -> str:
+    from engine import buyer_shortlist
+    hi = buyer_shortlist._hi(name)
+    where = buyer_shortlist.deal_city(deal) or buyer_shortlist.deal_metro(deal) or "this market"
+    if step == 1:
+        line = (f"The as-is deal in {where} I mentioned is still open. If it fits your buy box, reply \"Confirmed\" "
+                "(you'll work it through me, not the seller or listing agent) and I'll send the address and photos.")
+    else:
+        line = (f"Last note on the {where} deal: I'm picking a buyer for it this week. Reply \"Confirmed\" for the address and photos, "
+                "or tell me your price range and I'll only send what fits.")
+    return f"{hi}\n\n{line}"
+
+
+def followups(now: datetime) -> int:
+    """Stage at most two price-free follow-ups per shortlisted buyer per READY deal (e-mail; desk_dispatch sends under every gate)."""
+    from engine import buyer_shortlist
+    staged = 0
+    for key, deal in list(deal_ledger.doc()["deals"].items()):
+        if not ready(deal) or not deal.get("buyer_ready_at"):
+            continue
+        everyone = buyer_shortlist._buyers_by_id(key, now)
+        with desk_state.edit(deal_ledger.path(), {"deals": {}}) as doc:
+            current = doc["deals"].get(key)
+            if not current or current.get("stage") in CLOSED:
+                continue
+            actions = current.setdefault("actions", {})
+            done = current.setdefault("buyer_followups", {})
+            for a in list(actions.values()):
+                if a.get("kind") not in {"pitch", "metro_pitch"} or a.get("status") != "sent" or str(a.get("trigger") or "").startswith("buyer_followup"):
+                    continue
+                who = str(a.get("to") or "").lower()
+                b = (current.get("buyers") or {}).get(who) or {}
+                if (b.get("replied_at") or b.get("interested") or b.get("withdrawn") or b.get("anti_circumvention_confirmed")
+                        or b.get("passed")):
+                    continue
+                sent_at = _when(a.get("updated"))
+                step = len(done.get(who) or []) + 1
+                if not sent_at or step > len(FOLLOWUPS) or now - sent_at < FOLLOWUPS[step - 1]:
+                    continue
+                if any(x.get("to") == who and x.get("status") == "pending" for x in actions.values()):
+                    continue
+                buyer = everyone.get(who) or {}
+                body = followup_body(current, b.get("name") or buyer.get("name"), step)
+                if not buyer_shortlist.safe_for_buyer(body, current, b):
+                    continue
+                deal_ledger.enqueue(current, "pitch", who, body, f"buyer_followup:{step}", lane=-1,
+                                    subject=str(a.get("subject") or "As-is deal")[:120])
+                done.setdefault(who, []).append(now.isoformat())
+                staged += 1
+    return staged
+
+
+# -- 3. the coverage alarm -------------------------------------------------------------------------------------------------------------
+def coverage_alarm(now: datetime) -> int:
+    from engine import buyer_shortlist, desk_alerts
+    fired = 0
+    for key, deal in list(deal_ledger.doc()["deals"].items()):
+        at = _when(deal.get("buyer_ready_at"))
+        if not ready(deal) or not at or now - at < COVERAGE_WINDOW or deal.get("buyer_coverage_alarm_at"):
+            continue
+        cov = coverage(key, deal, now)
+        if cov["contacted_real"] >= REAL_BUYERS_MIN:
+            continue
+        name = buyer_shortlist.label(key, deal)
+        why = ", ".join(f"{k} x{v}" for k, v in cov["skips"].items()) or "no send attempt recorded"
+        body = (f"{name}: ready for buyers since {at.astimezone(ET):%a %b %d %I:%M %p} ET ({deal.get('buyer_ready_reason')}), "
+                f"but only {cov['contacted_real']} real cash buyer(s) were reached (target {REAL_BUYERS_MIN}).\n"
+                f"Shortlist {cov['shortlist']} (real buyers {cov['real']}), contacted {cov['contacted']}, replied {cov['replied']}.\n"
+                f"Top reasons pitches did not go: {why}.\n\n"
+                "Done automatically: metro buyer sourcing runs now and the ZIP is a P1 buyer blitz (buyer notes first in every mailbox).\n"
+                f"See the list: python -m engine.buyer_shortlist --deal {key}")
+        desk_alerts.emit("BUYER-COVERAGE", f"{name}: {cov['contacted_real']} real buyers reached in 24 h"[:140], body)
+        with desk_state.edit(deal_ledger.path(), {"deals": {}}) as doc:
+            if row := doc["deals"].get(key):
+                row["buyer_coverage_alarm_at"] = now.isoformat()
+                row["metro_discovery_due"] = now.isoformat()
+        zip_code = str(deal.get("zip") or "")[:5]
+        if zip_code:
+            try:
+                from engine import priority_directives
+                priority_directives.upsert(zip_code, buyer_shortlist.deal_city(deal) or str(deal.get("city") or ""),
+                                           "buyer coverage under target on a ready deal", now=now)
+            except Exception:                                        # noqa: BLE001 - an unreadable directives file never stops the alarm
+                LOGGER.warning("buyer blitz directive failed for %s", key, exc_info=True)
+        fired += 1
+    return fired
+
+
+# -- 4. confirmed buyers -----------------------------------------------------------------------------------------------------------------
+def confirmed_alerts(now: datetime) -> int:
+    from engine import buyer_shortlist, desk_alerts
+    fired = 0
+    for key, deal in list(deal_ledger.doc()["deals"].items()):
+        if deal.get("stage") in CLOSED:
+            continue
+        for who, b in (deal.get("buyers") or {}).items():
+            if not isinstance(b, dict) or not b.get("anti_circumvention_confirmed") or b.get("confirmed_alert_at"):
+                continue
+            name = buyer_shortlist.label(key, deal)
+            body = (f"{name}: buyer {b.get('name') or who} replied \"Confirmed\". The address and walkthrough window go to them by "
+                    "themselves (deal ledger). Next: get their written price and non-refundable deposit commitment, then the "
+                    "assignment goes to you as [APPROVE-CONTRACT].")
+            desk_alerts.emit("BUYER-CONFIRMED", f"{name}: a buyer confirmed"[:140], body)
+            with desk_state.edit(deal_ledger.path(), {"deals": {}}) as doc:
+                row = (doc["deals"].get(key) or {}).get("buyers", {}).get(who)
+                if row is not None:
+                    row["confirmed_alert_at"] = now.isoformat()
+            fired += 1
+    return fired
+
+
+# -- 5. the inspection clock ---------------------------------------------------------------------------------------------------------
+def inspection_clock(now: datetime) -> int:
+    from engine import buyer_shortlist, buyer_targets, desk_alerts
+    on_file = buyer_targets._inspection_days_left(now)
+    fired = 0
+    today = now.astimezone(ET).date().isoformat()
+    for key, deal in list(deal_ledger.doc()["deals"].items()):
+        if deal.get("stage") in CLOSED or key in on_file:
+            continue
+        if not (deal.get("accepted_at") or deal.get("stage") == "UNDER_CONTRACT"):
+            continue
+        if deal.get("inspection_clock_alert_day") == today:
+            continue
+        name = buyer_shortlist.label(key, deal)
+        accepted = _when(deal.get("accepted_at"))
+        est = ""
+        if accepted:
+            days = sum(1 for i in range(1, (now - accepted).days + 1)
+                       if (accepted + timedelta(days=i)).astimezone(ET).weekday() < 5)
+            est = f" Estimated from the acceptance date: about {max(0, 10 - days)} of 10 inspection business days left."
+        short = "".join(ch for ch in key if ch.isalnum() or ch in "-_")[:24]
+        body = (f"{name}: the seller side is accepted / under contract but no escrow is on file, so the inspection deadline, the "
+                f"Day-8 cancel notice and the EMD cap are not running.{est}\n\n"
+                "Start the clock (effective date = the day the fully signed agreement was delivered):\n"
+                f"  python -m engine.emd_tracker --open {short} --amount 1000 --effective YYYY-MM-DD\n")
+        desk_alerts.emit("INSPECTION-CLOCK", f"{name}: inspection clock not on file ({today})"[:140], body)
+        with desk_state.edit(deal_ledger.path(), {"deals": {}}) as doc:
+            if row := doc["deals"].get(key):
+                row["inspection_clock_alert_day"] = today
+        fired += 1
+    return fired
+
+
+def tick(now: datetime, *, send: bool = True) -> dict[str, int]:
+    """One pass. Each step is isolated: one failure never stops the others."""
+    out = {"ready_marked": 0, "followups": 0, "coverage_alarms": 0, "confirmed": 0, "inspection_clock": 0}
+    if not ENABLED or not deal_ledger.path().exists():
+        return out
+    steps = [("ready_marked", mark_ready)]
+    if send:
+        steps += [("followups", followups), ("coverage_alarms", coverage_alarm), ("confirmed", confirmed_alerts),
+                  ("inspection_clock", inspection_clock)]
+    for name, fn in steps:
+        try:
+            out[name] = fn(now)
+        except Exception:                                            # noqa: BLE001
+            LOGGER.warning("buyer_first %s failed", name, exc_info=True)
+    return out
+
+
+def status(now: datetime) -> list[dict[str, Any]]:
+    rows = []
+    for key, deal in deal_ledger.doc()["deals"].items():
+        if reason := ready_reason(deal):
+            rows.append({"deal": key, "reason": reason, "ready_at": deal.get("buyer_ready_at"), **coverage(key, deal, now)})
+    return rows
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+    parser = argparse.ArgumentParser(prog="python -m engine.buyer_first")
+    parser.add_argument("--status", action="store_true", help="every READY deal with its buyer coverage (read-only)")
+    parser.add_argument("--tick", action="store_true", help="run one pass now (stages follow-ups, may e-mail alerts)")
+    args = parser.parse_args(argv)
+    from core.config import load_dotenv
+    load_dotenv()
+    now = datetime.now(timezone.utc)
+    if args.tick:
+        print(json.dumps(tick(now)))
+        return 0
+    print(json.dumps(status(now), indent=2, default=str))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

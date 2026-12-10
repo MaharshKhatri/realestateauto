@@ -3409,6 +3409,21 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   (`ai_negotiator._negotiating_not_a_stop`). "Not interested", "not interested in selling / your offers", stop, remove me, do not contact
   still stop everything (`tests/test_v67_opt_out_intent.py`).
 
+- **v6.8 buyer-first disposition, 2026-12-10** (`engine/buyer_first.py`, `tests/test_v68_buyer_first.py`; an accepted deal had reached 0 buyers after
+  acceptance): a deal is READY when the seller floor is at or within $10K of our ceiling, our number is in writing past INQUIRY, the agent
+  said "make an offer" with a ceiling on file, or the old triggers (accepted / UNDER_CONTRACT / BUYER_HUNT); never PA / blocked states,
+  no-wholesaler or no-assignment deals. READY stamps `buyer_ready_at` (start of `buyer_shortlist.tick`), `trigger_at` reads it, so the
+  shortlist's top 10 are staged that same cycle; `metro_blast_block(ready=True)` skips the FLOOR_CONFIRMED stage rule (still refuses a floor
+  over ceiling + $10K); `desk_dispatch.hunting` includes READY deals (pool mailboxes, lane -1). Every skipped buyer pitch writes a reason
+  code on its action (`last_skip`, once per change); a verifier that can't answer (UNVERIFIED_FAIL_CLOSED / UNCERTAIN) no longer blocks a
+  buyer whose stored verdict is SAFE (INVALID still does); cold buyer e-mails greet by first name. Conversation kind `buyer_pitch`: the warm
+  limits count per deal (a new deal is news), one follow-up per deal after 48 h, 2 buyer pitches a day. Two price-free follow-ups (48 h,
+  5 days) to pitched buyers who never answered. 24 h after READY with fewer than 5 REAL buyers reached (recorded purchases / buy box /
+  replied; never a listing agent or untagged brokerage): one [BUYER-COVERAGE] with the skip reasons, metro sourcing now and a
+  P1_BUYER_BLITZ for the ZIP. [BUYER-CONFIRMED] once per confirmed buyer; [INSPECTION-CLOCK] once a day for an accepted deal with no
+  escrow (with the `emd_tracker --open` command). Buyer replies asking for media / the address / details / video / "send it" are answered
+  by `buyer_packet_reply` (redacted summary + the "Confirmed" ask; a pass is not). `python -m engine.buyer_first --status`.
+
 ## Coding standards
 
 - **No placeholders, mock data or TODO stubs in shipped code.** Every scraper is tested live from
@@ -3559,6 +3574,44 @@ pytest                                      # tests
   `PITCHES_PER_CYCLE` (env, default 5) buyer pitches a cycle, each from a different mailbox under its cap; a pitch no longer takes the cycle's cold send
   (`one_cycle` runs `tick_send` and the drain after it). The live sender moved the same day to an Oracle A1.Flex VM (Oracle Linux 9, aarch64, user
   `ubuntu`, SELinux enforcing with `.venv/bin` labeled bin_t).
+
+- **v6.8 alert fixes, 2026-12-10** (`tests/test_v68_alert_fixes.py`; older fixtures pinned by conftest `_pre_v68_defaults`):
+  - **Phantom walkthroughs**: `text_rules.walk_booked` counts only a booked walker, a future buyer `booked_slot`, or an agent-confirmed
+    future SMS slot carrying `sms_walkthrough_confirmed_by` (their own message: day + time + yes). Our own proposal is never a row
+    until they agree; a decline (`text_rules.WALK_DECLINE`: "No sorry", "not available", "no showings") drops the row, sets
+    `walk_declined_at` and nothing pushes a walkthrough again. `booked_claim_problem` ("walkthrough on the calendar / confirmed /
+    booked" with no record) is refused at the SMS reservation point (by phone), in `human_copy.lint(deal=)` and the e-mail
+    `thread_audit`.
+  - **Never attending**: `text_rules.in_person_problem` (IN_PERSON + EXCUSE: "Monday at 2 PM works for me", "accompany me", "see you
+    then", "Something came up", "my buyer can't make it") in `walkthrough_policy.problems`; RESCUE / VIDEO_ONLY rewritten.
+  - **Answer first**: `text_rules.direct_answers` (full name / e-mail / buying LLC, "do you have an agent?" = unrepresented principal +
+    disclosed dual agent) leads every SMS draft, fallback and the e-mail template (`ai_negotiator.answer_first`); the net question
+    is asked once (`asked_net`: we asked it, or they said they don't know); "give me a number" -> `sms_safe.priced_draft`
+    ([APPROVE-REPLY] with the ladder's next rung) plus a price-free holding text; a DEAD deal gets no fallback text.
+  - **[UNANSWERED] reasons**: `auto_negotiator.decided` records each message's outcome (state key `decisions`); `unanswered` maps it
+    to a reason or "no answer due"; a hand-typed reply from ANY mailbox to the same person naming the street counts as answered.
+  - **AUTO-LOI**: `offer_ladder.stated_prices` skips figures quoted as comps / sold / ARV / list / their number (`not_ours`).
+  - **SMS ledger**: `python -m engine.sms_transport --integrity | --repair [--force] [--db PATH]` (copy aside to `.corrupt.<utc>`,
+    iterdump else row salvage, quick_check, refuses to lose a dnc row, refuses while autonomous-sms runs). A malformed-database worker
+    failure sends one [SYSTEM-CRITICAL] per UTC day naming the repair command. Ledger connections were already WAL + busy_timeout.
+  - **[SMS-REPLY] digest** (`engine/sms_reply_digest.py`): non-urgent texts are batched into one e-mail every 30 minutes (SMS worker,
+    5-minute flush); a question, a number, a call request or a stop still goes at once.
+- **v6.8 AI redraft + reply SLA, 2026-12-10** (operator: no reply is ever "stuck"; `engine/redraft.py`, `engine/reply_sla.py`,
+  `tests/test_v68_ai_redraft.py`; older fixtures pin `redraft.ENABLED`, `sms_negotiator.REDRAFT`, `ai_negotiator.REDRAFT`,
+  `reply_sla.ENABLED` off in `_pre_v68_defaults`):
+  - **Redraft loop**: when a gate refuses a model draft (SMS `rejection()` + greeting + walkthrough policy; e-mail validators V1-V10),
+    the model is called again with the exact refusal reasons, up to 3 times (Haiku, Haiku, Sonnet; env `REDRAFT_MODELS`), job
+    `redraft` through `llm_router.call` only (reply bucket of the AI budget, Claude only, no provider fallback). Every redraft passes
+    the SAME checks; numbers still come only from code. Only when every attempt fails, or budget / API / no key, does the old path run
+    (templates, then [SMS-STUCK] / the approval queue). E-mail: one loop per inbound message (`state.redraft_runs`; the SLA watchdog
+    grants one more); V11-V14 (recipient, pace, budget, log) are never redrafted; only in a live llm_mode.
+  - **Outcomes** (`telemetry.reply_outcomes`, append-only: channel, source ai / ai_redraft / template / human / none, attempts, refusal
+    reason CODES, never text). `redraft.stuck_line` = the REPLY STUCK RATE line in the digest header and `/desk` (`stuck_rate`).
+  - **10-minute SLA** (`reply_sla.tick`, run by the `unanswered` runner hook every 10 minutes, 8 AM-8 PM ET): texts re-driven once
+    (`sms_gateway.redraft_stuck(min_age=10 min)`), e-mails the engine blocked / fell back / queued get one more redraft; still nothing
+    10 minutes later = ONE `[SLA-MISS]` per message (last 4 digits of a phone, Message-ID only). Shadow mode, escalations and
+    stop / binding messages are skipped. `redraft.self_heal` mails ONE `[SELF-HEAL]` a day naming each refusal class seen 3+ times in
+    24 h (counts only).
 - **Pre-warm slot, 2026-12-10** (operator: "focus on the other deals too, so we don't start badly like Hamilton"; `tests/test_v67_throughput.py`): the
   hunting deals' pitches (lane -1, outside the 1-in-3 metro share) had starved every other deal's staged buyer teasers (Dec 10: 63 teasers pending on 7
   live deals, none sent). The 2nd pitch slot of each `tick_priority_desk` cycle now goes to a NON-hunting deal's metro teaser

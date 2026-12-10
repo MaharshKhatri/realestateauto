@@ -74,7 +74,13 @@ def _spend(now: datetime) -> list[str]:
 def _unanswered(now: datetime) -> list[str]:
     from engine import unanswered
     rows = unanswered.digest_lines(now)
-    return ["=== " + rows[0] + " ==="] + rows[1:]
+    out = ["=== " + rows[0] + " ==="] + rows[1:]
+    try:
+        from engine import redraft                                   # v6.8: how many replies nobody answered automatically (24 h)
+        out.append(redraft.stuck_line(now))
+    except Exception:                                                # noqa: BLE001
+        LOGGER.debug("stuck line unavailable", exc_info=True)
+    return out
 
 
 def _supply(now: datetime) -> list[str]:

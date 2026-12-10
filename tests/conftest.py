@@ -335,6 +335,36 @@ def _pre_v66_defaults(request):
 
 
 @pytest.fixture(autouse=True, scope="module")
+def _pre_v68_defaults(request):
+    """v6.8 (the 2026-12-10 alert audit) tightens what older fixtures produce on purpose: a walkthrough is booked only with the agent's
+    own confirmation, direct questions are answered first, comps are not offers, [SMS-REPLY] is batched, the malformed-database alert
+    goes once a day, any mailbox's Sent counts as an answer. tests/test_v68_* run them live."""
+    if request.module.__name__.rpartition(".")[2].startswith("test_v68_"):
+        yield
+        return
+    from engine import (ai_negotiator, buyer_first, desk_dispatch, offer_ladder, redraft, reply_sla, sms_gateway, sms_negotiator,
+                        sms_reply_digest, text_rules, unanswered, walkthrough_policy, walkthroughs)
+    mp = pytest.MonkeyPatch()
+    mp.setattr(buyer_first, "ENABLED", False)          # v6.8: buyer-first READY trigger / follow-ups / coverage alarm
+    mp.setattr(desk_dispatch, "SKIP_WRITES", False)
+    mp.setattr(redraft, "ENABLED", False)              # v6.8: no AI redraft loop / 10-minute SLA watchdog for the older fixtures
+    mp.setattr(sms_negotiator, "REDRAFT", False)
+    mp.setattr(ai_negotiator, "REDRAFT", False)
+    mp.setattr(reply_sla, "ENABLED", False)
+    mp.setattr(text_rules, "STRICT_BOOKED", False)
+    mp.setattr(sms_negotiator, "ANSWER_FIRST", False)
+    mp.setattr(walkthroughs, "STRICT", False)
+    mp.setattr(walkthrough_policy, "STRICT", False)
+    mp.setattr(ai_negotiator, "ANSWER_FIRST", False)
+    mp.setattr(unanswered, "ANY_MAILBOX", False)
+    mp.setattr(offer_ladder, "OFFER_CONTEXT", False)
+    mp.setattr(sms_gateway, "MALFORMED_ONCE_A_DAY", False)
+    mp.setattr(sms_reply_digest, "ENABLED", False)
+    yield
+    mp.undo()
+
+
+@pytest.fixture(autouse=True, scope="module")
 def _pre_v67_defaults(request):
     """v6.7: no photo / video ask when the listing already shows photos (engine/listing_media). Older fixtures are listed houses whose expected
     replies still ask for photos or a recorded video; tests/test_v67_* run the rule live."""

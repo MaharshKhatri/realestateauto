@@ -58,7 +58,9 @@ UNPROMPTED_PER_DAY = 1
 ANSWER_KINDS = frozenset({"reply", "salvage"})
 COLD_KINDS = frozenset({"cold", "touch1", "touch2", "touch3", "touch4", "cold_opener", "dispo", "sniper"})
 UNPROMPTED_KINDS = frozenset({*COLD_KINDS, "warm_followup", "followup", "pitch", "teaser", "partner_note", "buyer_note", "nudge",
-                              "checkin", "prewarm", "metro_pitch", "blast", "backup_checkin"})
+                              "checkin", "prewarm", "metro_pitch", "blast", "backup_checkin", "buyer_pitch"})
+BUYER_FOLLOWUP_WAIT = timedelta(hours=48)
+BUYER_PITCHES_PER_DAY = 2          # v6.8: a cash buyer may hear about two different deals a day
 EXCLUDED_KINDS = frozenset({"alert"})
 
 
@@ -694,12 +696,17 @@ def _decide(ps: PersonState, channel: str, kind: str, body: str, prop: str, now:
         return Decision(False, "cold_cap")
     if unprompted and ps.replied_ever:
         bumps = ps.unprompted_since_reply()
+        if kind == "buyer_pitch":                                   # v6.8: a new deal is news to a buyer: the warm limits are per deal
+            bumps = [e for e in bumps if not prop or not e["property"] or e["property"] == prop]
         last_out = ps.last_out["_ts"] if ps.last_out else None
         if len(bumps) >= 2:
             return Decision(False, "warm_done")
-        if not bumps and last_out and now - last_out < WARM_FIRST_WAIT:
+        if kind == "buyer_pitch":                                   # one pitch + one follow-up per deal, 48 h apart
+            if bumps and now - bumps[0]["_ts"] < BUYER_FOLLOWUP_WAIT:
+                return Decision(False, "buyer_followup_48h", bumps[0]["_ts"] + BUYER_FOLLOWUP_WAIT)
+        elif not bumps and last_out and now - last_out < WARM_FIRST_WAIT:
             return Decision(False, "warm_wait_72h", last_out + WARM_FIRST_WAIT)
-        if len(bumps) == 1 and now - bumps[0]["_ts"] < WARM_QUIET:
+        elif len(bumps) == 1 and now - bumps[0]["_ts"] < WARM_QUIET:
             return Decision(False, "warm_quiet_14d", bumps[0]["_ts"] + WARM_QUIET)
     if kind in COLD_KINDS and prop:
         others = ps.live_properties(now) - {prop}
@@ -718,7 +725,8 @@ def _decide(ps: PersonState, channel: str, kind: str, body: str, prop: str, now:
         if not (is_answer and mailbox in wrote_to) and not (healthy_set is not None and ps.owner_mailbox not in healthy_set):
             return Decision(False, f"not_owner_mailbox:{ps.owner_mailbox}")
     todays = [e for e in ps.outbound if e["automated"] and _et_day(e["_ts"]) == today]
-    if unprompted and sum(1 for e in todays if e["kind"] in UNPROMPTED_KINDS) >= UNPROMPTED_PER_DAY:
+    if unprompted and sum(1 for e in todays if e["kind"] in UNPROMPTED_KINDS) >= (
+            BUYER_PITCHES_PER_DAY if kind == "buyer_pitch" else UNPROMPTED_PER_DAY):
         return Decision(False, "daily_cap")
     if is_answer and sum(1 for e in todays if e["kind"] in ANSWER_KINDS) >= ANSWERS_PER_DAY:
         return Decision(False, "daily_answer_cap")
