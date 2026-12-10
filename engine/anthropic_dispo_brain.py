@@ -867,14 +867,9 @@ def auto_enrich_and_pitch_on_seller_reply(inb: Any, rec: dict[str, Any] | None, 
                 current["last_research"] = now.isoformat()
             current["ev"] = ledger.score(current, now)
             pitched = pitch(current, contacts, now)
-    dispatched = 0
-    if pitched > 0:
-        try:
-            sent = desk_dispatch.dispatch(now, limit=5)
-            dispatched = len(sent) if isinstance(sent, list) else int(sent or 0)
-        except Exception:  # noqa: BLE001
-            dispatched = 0
-    return {"deal": key, "underwritten": bool(uw_value), "pitched": pitched, "dispatched": dispatched}
+    # v6.2c item 10a: the pitches are staged here and SENT by the sender's tick (desk_dispatch.dispatch needs its mailboxes, caps and
+    # state). The old call here (a limit keyword) matched no signature: its TypeError was swallowed and "dispatched" was always 0.
+    return {"deal": key, "underwritten": bool(uw_value), "pitched": pitched, "dispatched": 0, "staged_for_sender": pitched}
 
 
 def update_directives(deals):

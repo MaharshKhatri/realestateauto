@@ -3191,6 +3191,14 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     teaser (`free_lead_sourcing.buy_box_teaser`: the area, the product, and only where buyer marketing may name a price (Alabama) a band
     rounded outward to $25K; Michigan gets no price, street or photo), through the state gate and the partner gates.
     `tests/test_v62_ai_off.py` runs refill -> comps ARV -> Touch 1 -> a reply -> a draft with every AI call failing the test.
+  - **Backup notes only on a contract** (v6.2c-1, `national_autopilot._warm_second_bump`, `tests/test_v62c_backup_template.py`): the warm
+    follow-up sweep's second bump sent "keep me in mind as a cash backup" to every thread (Dec 9: 7 notes, 1 thread under contract; the
+    rest had an open seller number, a Q&A in progress, a pass, or no reply). The backup line goes only when their latest message (signature
+    and legal footer stripped) says under contract / pending; a seller number on record gets the one missing fact (a phone video of each room
+    plus the roof, furnace, water heater and basement, else the system ages); otherwise "still available, and what would the seller need to
+    net?". The greeting is the name they sign with. A text on a deal DEAD for any reason but "sold / under contract" gets no backup text.
+    `anthropic_dispo_brain` no longer calls `desk_dispatch.dispatch(now, limit=5)` (no such keyword: the TypeError was swallowed, so
+    "dispatched" was always 0); staged pitches are sent by the sender's own tick.
   - **Routine research by e-mail** (`engine/routine_ingest.py`, runner hook every 15 minutes, any day): a self-mail in the primary INBOX whose
     subject starts with **`[ROUTINE-LEADS]`** or **`[ROUTINE-BUYERS]`**, From the operator's own address AND found in the primary's Gmail Sent
     by its Message-ID (a forged From never passes), with a plain-text JSON body in the scout-drop schema (`{"deals": [...]}`, `{"buyers":

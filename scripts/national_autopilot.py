@@ -5076,11 +5076,37 @@ def _warm_thread_id(rec: dict[str, Any]) -> str:
     return f"deal|{to}|{st_key}"
 
 
+def _warm_second_bump(street: str, facts: dict[str, Any], history=()) -> str:
+    """v6.2c item 9: the second warm bump. The cash-backup line goes ONLY when their latest message says the house is under contract or pending
+    (Dec 9: seven backup notes went to threads that were open, one with no reply at all). A thread with the seller's number on record gets the
+    one fact we still need, never a check-in; anything else gets a plain availability question."""
+    from engine import hot_reply_alerts as hra
+    latest = ""
+    for row in reversed(list(history)):
+        latest = hra.strip_signature(str(row.get("text") or row.get("body") or ""))
+        if latest.strip():
+            break
+    if latest and hra.classify_thread_status(latest) == "under_contract":
+        return f"Please keep me in mind as a cash backup for {street} if the current contract falls through."
+    if facts.get("price_floor"):
+        if facts.get("photos_external") or facts.get("video_received"):
+            return f"I'm still working through my numbers on {street} at the seller's price. What are the ages of the roof, furnace and water heater?"
+        return (f"I'm still working through my numbers on {street} at the seller's price. A short phone video of each room plus the roof, "
+                f"furnace, water heater and basement would let me firm up my offer.")
+    return f"Is {street} still available? If so, what would the seller need to net as-is?"
+
+
 def _warm_followup_body(rec: dict[str, Any], bump_num: int, state: str, account: Account | None,
                         *, now: datetime | None = None, history=()) -> str:
     from engine import ai_negotiator, deal_ledger
 
-    first = recipient_first_name(rec) or "there"
+    from engine import reply_brain
+    signed = ""
+    for row in reversed(list(history)):                                      # v6.2c: greet by the name they sign with
+        signed = reply_brain.signature_name(str(row.get("text") or row.get("body") or ""))
+        if signed:
+            break
+    first = signed or recipient_first_name(rec) or "there"
     partner = is_partner(rec)
     if partner:
         step = ("Reply if you'd like first look at the next deal in your target market." if bump_num == 1
@@ -5095,8 +5121,10 @@ def _warm_followup_body(rec: dict[str, Any], bump_num: int, state: str, account:
         lead = f"I can move quickly on {street} with an as-is cash close."
         if facts.get("price_floor"):
             lead = f"I've noted the seller's price on {street} and can move quickly if the numbers work."
-        step = (f"{lead} Would {when} work for a walkthrough?" if bump_num == 1
-                else f"Please keep me in mind as a cash backup for {street} if the seller's plans change.")
+        if bump_num == 1:
+            step = f"{lead} Would {when} work for a walkthrough?"
+        else:
+            step = _warm_second_bump(street, facts, history)
     text = f"Hi {first},\n\n{step}"
     body = hc.strip_reply_footer(text)
     op = hc.operator()

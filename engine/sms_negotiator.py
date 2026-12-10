@@ -436,7 +436,10 @@ def _seller(message, deal_id, history=()):
         if net["kind"] == "polite_pass" and not deal.get("polite_pass_sent_at"):
             deal["polite_pass_sent_at"] = now.isoformat()
             return Reply((net.get("text") or seller_net.POLITE_PASS,), deal_id), facts
-        if deal["stage"] == "DEAD" or ai_negotiator.each_statement(text, UNAVAILABLE):
+        unavailable_now = bool(ai_negotiator.each_statement(text, UNAVAILABLE))
+        if deal["stage"] == "DEAD" and not unavailable_now and deal.get("status") != "seller_reported_unavailable":
+            return None, facts                                      # v6.2c item 9: a deal dead for another reason (we passed) gets no backup text
+        if unavailable_now or deal["stage"] == "DEAD":
             if deal["stage"] != "DEAD":
                 # Another buyer's contract is not an assignable deal in our disposition inventory.
                 deal.update(stage="DEAD", status="seller_reported_unavailable", priority=9)
