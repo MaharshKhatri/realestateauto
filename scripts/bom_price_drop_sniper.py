@@ -265,7 +265,9 @@ def opener_body(first: str, street: str, city: str, signals: list[str], tail: st
         lead = f"Saw the price just came down on {street}. I'm an investor looking at {'lots' if land else 'fixers'} in {city}."
     else:
         lead = f"I'm an investor looking at {'lots' if land else 'fixers'} in {city} and noticed {street} has been listed a while."
-    ask = "Is it still available, and could you send a few current photos or tell me the condition?" if not land else "Is it still available, and could you send the lot's photos or survey if you have them?"
+    # v6.7: a live MLS listing already shows its photos online: ask what the photos don't show instead (engine/listing_media)
+    ask = ("Is it still available, and is there anything the listing doesn't show about the condition, like the roof, furnace or foundation?"
+           if not land else "Is it still available, and is there a survey, with water and sewer at the street?")
     return f"Hi {first},\n\n{lead} {ask}\n\n{tail}"
 
 

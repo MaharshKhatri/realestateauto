@@ -191,7 +191,11 @@ def decide(text: str, convo: dict[str, Any], deal: dict[str, Any]) -> dict[str, 
     if POF.search(core) or re.search(r"\$\s?\d|\boffers?\b|\bcounter\b|\bcontract\b|\bearnest\b|\bclos(?:e|ing)\b|\btitle\b|\battorney\b|\bcall me\b", core, re.I):
         return {"action": "human", "reason": "price, offer, contract, funds, closing, title or a call: the operator decides"}
     questions: list[tuple[str, str]] = []
-    if not val(facts, "photos_or_video_received") and "media" not in asked:
+    from engine import listing_media                                   # v6.7: never photos / a video the listing already shows
+    if listing_media.listing_has_photos(deal):
+        if "motivation" not in asked:
+            questions.append(("motivation", "What's driving the sale, and what timeline does the seller have in mind?"))
+    elif not val(facts, "photos_or_video_received") and "media" not in asked:
         questions.append(("media", "Could you send current interior photos or a short walkthrough video?"))
     if val(facts, "occupancy") is None and "occupancy" not in asked:
         questions.append(("occupancy", "Is the house vacant, or who is living there, and will it be vacant at closing?"))

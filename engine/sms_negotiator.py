@@ -170,6 +170,9 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
             return "tells a buyer we have no deal (v5.6: pitch the matches or save the buy box)"
         if not buyer and zero_reask.reask(body, [row["body"] for row in history if row["direction"] == "in"] + [inbound], facts):
             return "asks for a fact the thread already gave"
+        from engine import listing_media                           # v6.7: never photos / a video the listing already shows
+        if not buyer and listing_media.asks_for_media(body) and listing_media.listing_has_photos(full_deal, deal):
+            return "asks for photos or a video the listing already shows"
         from engine import reply_brain as rb                       # v5.8: the reply-brain gates on every SMS draft
         if rb.ENABLED and not buyer and not fixed:
             if rb.offers_walk_time(body) and not rb.booked_walker(deal, now):
@@ -507,7 +510,9 @@ def _seller(message, deal_id, history=()):
     elif not facts.get("occupancy") and not facts.get("walkthrough_access"):
         step = "Is it vacant or occupied so I can plan the walkthrough?"
     if _SHOWINGTIME.search(text):
+        from engine import listing_media                          # v6.7: no video ask when the listing already shows photos
         step = (f"Could you request {when} in ShowingTime if an agent login is needed?" if not no_walker else
+                walkthroughs.walk_ask(deal, now) if listing_media.listing_has_photos(deal) else
                 "If an agent login is needed for access, could you send a short recorded phone video of each room instead?")
     opening = ""
     if _IDENTITY.search(text) or _LOCATION.search(text):
@@ -914,8 +919,9 @@ def _handle(gateway, envelope, trace):
             if offer_letter.FORMAL.search(message.text) and not reply.emailed:   # v6.0 item 9: LOI path or the operator, never a fact question
                 routed = offer_letter.route_written(ledger.doc()["deals"].get(reply.deal_id, {}), message.text, reply.offer_price, gateway.clock())
                 if routed == "underwriting":                              # v6.2c-3 (b): comps-only underwriting started; say the offer follows
-                    from engine import written_offer
-                    reply.options = (written_offer.sms_body(),)
+                    from engine import listing_media, written_offer
+                    online = listing_media.listing_has_photos(ledger.doc()["deals"].get(reply.deal_id, {}), deals.get(reply.deal_id, {}))
+                    reply.options = (written_offer.sms_body(photos_online=online),)
                 elif ledger.BUYER_FIRST_HOLD not in reply.options:        # the buyer-first hold is not a fact question: it still goes
                     trace["why"] = "written offer requested: no letter went by itself, [APPROVE-CONTRACT] sent to the operator"
                     return

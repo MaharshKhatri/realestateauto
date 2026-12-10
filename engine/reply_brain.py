@@ -171,6 +171,9 @@ def problems(body: str, *, inbound: str, history_in: list[str], facts: dict[str,
         out.append("live_walkthrough")
     if asks_walkthrough(body) and needs_an_answer(inbound):
         out.append("walkthrough_ask_instead_of_answer")
+    from engine import listing_media                            # v6.7: never photos / a video the listing already shows
+    if listing_media.asks_for_media(body) and listing_media.listing_has_photos(deal, facts):
+        out.append("asks_for_photos_already_online")
     return out
 
 
@@ -193,7 +196,9 @@ def gate(body: str, *, inbound: str, history_in: list[str] | None = None, facts:
         keep.append(answer_instead(kind, deal))
     if not keep:
         from engine import walkthroughs
-        keep.append(walkthroughs.VIDEO_ASK)
+        from engine import listing_media                        # v6.7: no video ask when the listing already shows photos
+        keep.append(listing_media.online_line(facts.keys() if isinstance(facts, dict) else ())
+                    if listing_media.listing_has_photos(deal, facts) else walkthroughs.VIDEO_ASK)
     return head + "\n\n" + " ".join(k.strip() for k in keep), found
 
 
@@ -204,7 +209,10 @@ INSTRUCTIONS = (
     "agent. Answer what they said first, in 2-4 short plain sentences, then at most one question. Never ask for a fact the thread already "
     "gave. Never propose a walkthrough day or time. When they give a number or a counter, acknowledge it and say you'll come back in "
     "writing; never answer a number with a walkthrough question. No dollar figure unless the guide draft has it. Never claim funds, a "
-    "partner, a lender or a license. No em-dashes, no markdown, no sign-off block. Return JSON {\"body\": ...} without the greeting.")
+    "partner, a lender or a license. Never ask for anything the listing already shows: when facts_on_record.photos_online is true, never "
+    "ask for photos, pictures or a video; ask what the listing doesn't answer instead (the seller's motivation and timeline, what the "
+    "seller needs to net, roof / furnace / water heater age, foundation, plumbing or electrical issues, occupancy or tenants, any offers "
+    "so far). No em-dashes, no markdown, no sign-off block. Return JSON {\"body\": ...} without the greeting.")
 
 
 def draft(*, inbound: str, history: list[dict[str, str]], facts: dict[str, Any], guide: str, now: datetime,
@@ -223,6 +231,8 @@ def draft(*, inbound: str, history: list[dict[str, str]], facts: dict[str, Any],
         return reply_templates.core_of(res.text, deal.get("state"))
     if not ac.api_key().startswith("sk-ant-"):
         return ""
+    from engine import listing_media
+    facts = {**facts, "photos_online": listing_media.listing_has_photos(deal, facts)} if listing_media.ENABLED else facts
     payload = json.dumps({"latest_inbound": inbound, "thread": llm_router.history_window(history, 8), "facts_on_record": facts, "guide_draft": guide},
                          default=str)[:12_000]
     try:

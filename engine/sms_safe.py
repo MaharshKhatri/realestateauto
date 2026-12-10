@@ -34,6 +34,9 @@ _SMS_STEP = {                                     # conversation.NEXT_QUESTIONS,
     "Do you know the rough ages of the roof, furnace and water heater?": "Do you know the rough ages of the roof, furnace and water heater?",
     "Could the seller send a short recorded phone video of each room?": "Could the seller send a short recorded phone video of each room?",
     "What would the seller need to net on an as-is cash close?": "What would the seller need to net on an as-is cash close?",
+    "What's driving the sale, and what timeline does the seller have in mind?": "What's driving the sale, and what's the seller's timeline?",
+    ("Is there anything the listing doesn't show, like the age of the roof, furnace or water heater, or any foundation, plumbing or "
+     "electrical issues?"): "Anything the listing doesn't show, like roof, furnace or water heater age, or foundation issues?",
 }
 
 
@@ -80,7 +83,9 @@ def ladder(deal: dict[str, Any] | None, inbound: str, now: datetime) -> list[str
         priced_draft(deal, inbound, now)
         out.append(PRICE_ACK)
     known = {slot for slot, keys in conversation.FACT_KEYS.items() if any((deal.get("facts") or {}).get(k) for k in keys)}
-    step = conversation.next_step(_phone(deal), _street(deal), now, known=known)
+    from engine import listing_media                                     # v6.7: no photo / video ask when the listing shows photos
+    step = conversation.next_step(_phone(deal), _street(deal), now, known=known,
+                                  photos_online=listing_media.for_street(_street(deal), str(deal.get("state") or ""), deal))
     if step:
         out.append(f"Thanks. {_SMS_STEP.get(step, step)}")
     out.append(WRAP_UP)

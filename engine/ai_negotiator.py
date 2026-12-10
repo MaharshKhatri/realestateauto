@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from engine import conversation
+from engine import conversation, listing_media
 from engine import anthropic_client as ac, deal_ledger, deal_signals, media_analyzer, seller_net, zero_reask
 from engine import auto_negotiator as an
 from engine import negotiator_spec as spec
@@ -473,7 +473,9 @@ def build_deal_facts(c: Ctx) -> tuple[dict[str, Any], Ladder, tuple[int | None, 
                      "condition_tier": item.get("condition_tier") or "unknown", "condition_notes": [str((item.get("audit") or {}).get("condition") or neg.get("condition") or "")][:1] if ((item.get("audit") or {}).get("condition") or neg.get("condition")) else []},
         "listing": {"ask": item.get("ask"), "days_on_market": neg.get("dom") or (item.get("sniper") or {}).get("metrics", {}).get("dom"), "status": item.get("listing_status") or "active",
                     "price_history": list(item.get("price_history") or [])[:5], "occupancy": item.get("occupancy") or ("owner_occupied" if owner_occupied(item) else "vacant" if neg.get("vacant") else "unknown"),
-                    "owner_occupied": owner_occupied(item), "access": item.get("access") or ""},
+                    "owner_occupied": owner_occupied(item), "access": item.get("access") or "",
+                    # v6.7: the listing already shows photos (Zillow / Realtor.com): never ask for photos or a video, ask what the listing doesn't show
+                    "photos_online": listing_media.listing_has_photos(item, c.deal, rec)},
         "pricing": pricing,
         "comps": comps if can_cite else [],
         "ladder": {"stage": ("best_final_sent" if ls["best_final_sent"] else "opening_sent" if ls["opening_sent"] else "none"), "opening_sent": ls["opening_sent"], "best_final_sent": ls["best_final_sent"],
@@ -1215,14 +1217,21 @@ def packet_ready_to_sign(c: Ctx, decision: dict[str, Any], derived: Derived, fac
 
 def walkthrough_policy_line(c: "Ctx") -> str:
     from engine import walkthrough_policy
-    return walkthrough_policy.line({**(c.deal or {}), **(c.item or {})})
+    known = {k for k, v in ((c.deal or {}).get("facts") or {}).items() if v}
+    return walkthrough_policy.line({**(c.deal or {}), **(c.item or {})}, known=known,
+                                   already=" ".join(h.get("text", "") for h in (c.history or []) if h.get("from") == "operator"))
 
 
 def call_lines(c: Ctx, first: str) -> list[str]:
     return [f"1. Open: \"Hi {first}, this is Maharsh Khatri. I e-mailed you about {c.street}. I'm a private investor buying as a principal, not a licensed agent. Do you have two minutes?\"",
             "2. Ask what is driving the call: the number, a question, or access. Listen first and write it down.",
-            "3. Condition and access: vacant or occupied, and a short recorded phone video of each room and the systems (never a live walkthrough or FaceTime).",
-            "4. Number: do not state one. Say: \"I'll send my written, non-binding number today after the video.\"",
+            ("3. Condition and access: vacant or occupied, and what the listing photos don't show: roof, furnace and water heater ages, foundation, "
+             "plumbing, electrical; the seller's motivation, timeline and any offers so far (never a live walkthrough or FaceTime)."
+             if listing_media.listing_has_photos(c.item, c.deal, c.rec) else
+             "3. Condition and access: vacant or occupied, and a short recorded phone video of each room and the systems (never a live walkthrough or FaceTime)."),
+            ("4. Number: do not state one. Say: \"I'll send my written, non-binding number today once I have those details.\""
+             if listing_media.listing_has_photos(c.item, c.deal, c.rec) else
+             "4. Number: do not state one. Say: \"I'll send my written, non-binding number today after the video.\""),
             "5. Close: thank them, confirm the best e-mail, and say the written offer follows subject to a written purchase agreement, inspection and review."]
 
 
@@ -1335,6 +1344,21 @@ def approval_footer(item: dict[str, Any]) -> list[str]:
                 f"Reject it: .venv/bin/python scripts/mail_hub.py --approvals reject {i}"]
     return ["", f"Approvals row #{i} has NO draft (nothing safe to say automatically): write one with .venv/bin/python scripts/mail_hub.py --approvals edit {i} --body-file <file>, then --approvals send {i}; or reject it: --approvals reject {i}"]
 
+
+
+def _negotiating_not_a_stop(text: str) -> bool:
+    """v6.7: their message declines a negotiation move ("not interested in discounting too much") and holds no real opt-out, stop
+    request or hostility: never a do-not-contact."""
+    from core import opt_out as oo
+    from engine.deal_ledger import HOSTILE
+    t = text or ""
+    if not oo.negotiation_ni(t):
+        return False
+    s = oo.scrub(t)
+    na = _na()
+    if na.is_opt_out(s) or na.is_hard_stop(s) or HOSTILE.search(s) or oo.real_not_interested(t):
+        return False
+    return True
 
 def record_escalation(c: Ctx, verdict: an.Verdict, *, tag: str, subject: str, packet: str, decision: Any, v: Validation | None, why: str, intent: str,
                       draft_core: str | None = None) -> dict[str, Any] | None:
@@ -1505,7 +1529,8 @@ def next_line(c) -> str:
     """v6.6: the one question still worth asking on this property (conversation memory + the deal's facts), else the wrap-up line."""
     known = c.deal.get("facts") or {}
     have = {slot for slot, keys in conversation.FACT_KEYS.items() if any(known.get(k) for k in keys)}
-    return conversation.next_step(c.inb.sender, c.street, c.now, known=have) or conversation.WRAP_UP
+    online = listing_media.listing_has_photos(c.item, c.deal, c.rec)      # v6.7: photos online = no photo / video question
+    return conversation.next_step(c.inb.sender, c.street, c.now, known=have, photos_online=online) or conversation.WRAP_UP
 
 
 def _has_property_materials(inb, core):
@@ -1614,6 +1639,8 @@ def _fallback(c, verdict, rng, *, always=True):
         return None
 
     known = c.deal.get("facts") or {}
+    if listing_media.listing_has_photos(c.item, c.deal, c.rec):     # v6.7: the photos are online: never asked for again
+        known = {**known, "photos_available": True, "photos_external": True}
     price = deal_ledger.seller_number(c.core)
     if price:
         seen = c.st.setdefault("ai_ladder", {}).setdefault(c.key, {}).setdefault("their_numbers", [])
@@ -1891,7 +1918,7 @@ def _template_reply(c: Ctx, verdict: an.Verdict, rng: random.Random) -> str | No
     facts = {"state": c.state, "first": c.inb.sender_name or c.rec.get("agent_name") or "", "track": "seller", "deal": c.deal,
              "facts": c.deal.get("facts") or {}, "history_in": [m.get("text", "") for m in c.history if m.get("from") == "them"] + [c.core],
              "has_buyer": has_buyer, "zip": c.item.get("zip"), "city": c.item.get("city"), "attorney_cleared": c.item.get("attorney_cleared") is True,
-             "text": c.core}
+             "text": c.core, "item": c.item}
     tpl = reply_templates.match_full(intent, facts, text=c.core)
     if tpl is None:
         return None
@@ -1983,7 +2010,8 @@ def _deliver(c: Ctx, text: str, raw_body: str, numbers: list[int], action: str, 
             from engine import reply_brain, written_offer
             first = reply_brain.first_name(display=c.inb.sender_name, signature_body=c.inb.text,
                                            stored=c.rec.get("agent_name") or c.item.get("agent_name") or "") or "there"
-            body = written_offer.reply_body(first, has_media=_has_property_materials(c.inb, c.core))
+            body = written_offer.reply_body(first, has_media=_has_property_materials(c.inb, c.core),
+                                            photos_online=listing_media.listing_has_photos(c.item, c.deal, c.rec))
             return _deliver(c, body, body, [], "SEND_PRICE_FREE_REPLY", "WRITTEN_OFFER_UNDERWRITING", rng, verdict, decision=None, v=None,
                             formal_handled=True)
         to_approval(c.inb, verdict, c.rec, io=c.io, now=c.now, why="written offer requested: [APPROVE-CONTRACT] (no fact question)",
@@ -2086,6 +2114,13 @@ def _route(c: Ctx, decision: dict[str, Any], v: Validation, facts: dict[str, Any
         subject, packet = packet_review(c, decision if isinstance(decision, dict) else None, v, why, draft, None)
         record_escalation(c, verdict, tag="REVIEW", subject=subject, packet=packet, decision=decision, v=v, why=f"AI draft refused by validators: {why}", intent=intent,
                           draft_core=(v.rendered or None))
+        return "ai_queued"
+    if action == "STOP_NO_REPLY" and _negotiating_not_a_stop(c.core):
+        # v6.7: "my seller will consider your offer ... not interested in discounting too much" was read as a stop and the thread
+        # died. A model stop needs a real opt-out in their words; a negotiating "not interested in <terms>" goes to the operator.
+        subject, packet = packet_review(c, decision if isinstance(decision, dict) else None, v, "model read a stop; their words negotiate", "", None)
+        record_escalation(c, verdict, tag="REVIEW", subject=subject, packet=packet, decision=decision, v=v,
+                          why="the model read a stop, but their message only declines a negotiation move (not an opt-out)", intent=intent)
         return "ai_queued"
     if action == "STOP_NO_REPLY":
         if intent == "OPT_OUT_OR_HOSTILE" or decision["read"]["tone"] == "hostile":

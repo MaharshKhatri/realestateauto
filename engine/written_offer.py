@@ -38,6 +38,12 @@ REPLY_LINE_MEDIA = ("Thanks for asking, and for the materials. I'm running the s
                     "shortly.")
 SMS_LINE = ("Thanks. I'm running the sold comps now and the written offer will follow. Could the seller send a short recorded phone "
             "video of each room plus the roof, furnace, water heater and basement?")
+# v6.7: the listing already shows photos: no photo / video request, the one thing the photos don't show instead
+REPLY_LINE_ONLINE = ("Thanks for asking. I've gone through the listing photos and I'm running the sold comps on it now, and the written offer "
+                     "will follow. In the meantime, is there anything the listing doesn't show, like the age of the roof, furnace or water "
+                     "heater, or any foundation, plumbing or electrical issues?")
+SMS_LINE_ONLINE = ("Thanks. I'm running the sold comps now and the written offer will follow. Anything the listing doesn't show, like "
+                   "roof, furnace or water heater age?")
 
 
 def _now() -> datetime:
@@ -71,13 +77,13 @@ def has_ceiling(deal: dict[str, Any]) -> bool:
         return False
 
 
-def reply_body(first: str, *, has_media: bool = False) -> str:
+def reply_body(first: str, *, has_media: bool = False, photos_online: bool = False) -> str:
     first = (first or "").strip() or "there"
-    return f"Hi {first},\n\n{REPLY_LINE_MEDIA if has_media else REPLY_LINE}"
+    return f"Hi {first},\n\n{REPLY_LINE_MEDIA if has_media else REPLY_LINE_ONLINE if photos_online else REPLY_LINE}"
 
 
-def sms_body() -> str:
-    return SMS_LINE
+def sms_body(photos_online: bool = False) -> str:
+    return SMS_LINE_ONLINE if photos_online else SMS_LINE
 
 
 def start(deal: dict[str, Any], now: datetime | None = None) -> bool:

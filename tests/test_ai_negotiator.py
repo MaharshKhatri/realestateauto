@@ -766,7 +766,7 @@ def test_strategy_memory_reaches_the_system_prompt_redacted_and_capped(ai):
     api, io = setup(ai)
     run(ai, io)
     system = json.dumps(api.calls[0]["system"])
-    assert "ask for the video first" in system and "agent@brokerage.example.com" not in system and "313-555-0142" not in system and len(system) < 16000
+    assert "ask for the video first" in system and "agent@brokerage.example.com" not in system and "313-555-0142" not in system and len(system) < 16300   # v6.7: one listing-photos rule added to the prompt; the 9,000-character memory is still capped
     assert all(b["cache_control"]["ttl"] == "1h" for b in api.calls[0]["system"])
 
 

@@ -185,8 +185,8 @@ TOUCH2_NOT_BEFORE_DEFAULT: str | None = "2026-11-30T08:30"   # ET. No Touch-2 bu
 TOUCH2_CONTROL_PATH = DROPS / "touch2_control.json"   # {"paused": true} = until --resume-touch2; {"not_before": "<ET time>"}; {"not_before": null} = no pause
 TOUCH2_SHARE = 0.30                     # at most this share of the day's slots (and never twice in a row while fresh deals wait)
 INBOUND_CACHE_SECONDS = 300
-TOUCH2_TEXT = ("Hi {first}, just floating this back to the top in case it got buried. Is {address} still available? Happy to review any "
-               "interior photos or put an as-is offer together if the seller is motivated.")
+TOUCH2_TEXT = ("Hi {first}, just floating this back to the top in case it got buried. Is {address} still available? Happy to "
+               "put an as-is offer together if the seller is motivated.")   # v6.7: no photo request (the listing already shows them)
 AD_LINE = re.compile(r"(?im)^[ \t]*A business solicitation from .*$\n?")
 GATE_REQUIRE_VERIFIED = True            # a deal with a custom-domain e-mail or listing nobody verified is refused (tests turn this off)
 PARTNER_FIRST_SLOTS = {n.strip() for n in (os.environ.get("POOL_PARTNER_FIRST") or "2").split(",") if n.strip()}   # pool slots that serve partner notes first
@@ -2983,7 +2983,8 @@ def is_unsubscribe_request(subject: str, body: str = "") -> bool:
 
 def is_hard_stop(theirs: str) -> bool:
     """An explicit opt-out (is_opt_out), or "stop wasting my time" / "no more" / "remove me" / "not interested" with no question and no condition."""
-    t = (theirs or "").strip()
+    from core import opt_out as _oo                                       # v6.7: "not interested in discounting" is a negotiation, not a stop
+    t = _oo.scrub(theirs or "").strip()
     if is_opt_out(t):
         return True
     return bool(_HARD_STOP_WORDS.search(t)) and "?" not in t and not _HARD_STOP_CONDITION.search(t)
