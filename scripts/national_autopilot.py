@@ -204,7 +204,17 @@ BRAKE_COOLDOWN_HOURS = (48, 120)
 BRAKE_HISTORY_DAYS = 14
 POOL_EARLY_BRAKE = 2                    # a brand-new mailbox pauses on 2 hard bounces in 24 h (the primary: EARLY_BRAKE 3)
 POOL_MIN_SENDS_FOR_RATE = 10            # ... and applies the 4% rule after 10 sends (the primary: 20)
-GLOBAL_GAP_SECONDS = (45, 100)          # with several mailboxes: at least this long between ANY two sends (each mailbox keeps 8-12 min)
+def _env_gap(name: str, default: tuple[int, int]) -> tuple[int, int]:
+    try:
+        lo, hi = (int(x) for x in os.environ[name].split(","))
+        return (lo, hi) if 15 <= lo <= hi else default
+    except (KeyError, ValueError):
+        return default
+
+
+# v6.7 (2026-12-10, operator: "send the maximum"): 45-100 s left the 11 mailboxes far under their caps by 5:30 PM. Each mailbox keeps its own
+# 8-12 minute gap and cap; only the spacing between two DIFFERENT mailboxes' sends is shorter. FLEET_GAP_SECONDS="lo,hi" overrides (lo >= 15).
+GLOBAL_GAP_SECONDS = _env_gap("FLEET_GAP_SECONDS", (30, 60))   # with several mailboxes: at least this long between ANY two sends
 RETRY_WAITS = (3, 10)                   # seconds between tries of a transient network failure (DNS, timeout, dropped IMAP line); tests set ()
 POLL_WARN_AFTER = 3                     # consecutive failed polls of one mailbox before one [AUTOPILOT-WARN] (5-minute polls: ~15 minutes)
 SENT_WARN_AFTER_MINUTES = 15            # ... and how long a mailbox's Sent must stay unreadable before one
@@ -6049,8 +6059,20 @@ def tick_priority_desk(now, st):
             used[account.id] = max(used[account.id], sent.count_24h_external)          # v5.6: every external send counts
             if used[account.id] < caps[account.id]:
                 verified.append(account)
-        if verified:
-            result["metro"] = desk_dispatch.dispatch(now, verified, st, used, caps, metro_only=True, hunting_only=hunt_only)
+        sent_list = []
+        for _ in range(PITCHES_PER_CYCLE):             # v6.7: up to N buyer pitches a cycle, each from a different mailbox under its cap and gap
+            if not verified or STOP.is_set():
+                break
+            out = desk_dispatch.dispatch(now, verified, st, used, caps, metro_only=True, hunting_only=hunt_only)
+            if not out or out.get("action") != "sent":
+                break
+            sent_list.append(out)
+            used[out["account"]] = used.get(out["account"], 0) + 1
+            verified = [a for a in verified if a.id != out["account"]]      # that mailbox now waits its own 8-12 minute gap
+            st = load_state()
+        if sent_list:
+            result["metro"] = sent_list[0]
+            result["metro_sent"] = len(sent_list)
     return result
 
 
@@ -6091,6 +6113,7 @@ def reply_pass_busy():
 
 
 SEND_DRAIN_SECONDS = 270               # v5.6 (v5.8: 150 -> 270, just under the 5-minute poll): after a send, keep sending in this cycle ...
+PITCHES_PER_CYCLE = max(1, int(os.environ.get("PITCHES_PER_CYCLE", "5") or 5))   # v6.7: buyer pitches a cycle (each from its own mailbox)
 SEND_DRAIN_MAX = 6                     # ... at most this many more, each after the fleet-wide gap (45-100 s), until the next poll is due
 _drain_sleep: Callable[[float], None] = lambda seconds: STOP.wait(seconds)   # v6.2 step 4: interruptible
 
@@ -6170,14 +6193,17 @@ def one_cycle(start_at: datetime | None) -> dict[str, Any]:
                     out["unanswered_followup"] = bump
             except Exception as exc:
                 log(f"unanswered follow-up pass failed ({type(exc).__name__})")
-            if (out.get("priority_desk") or {}).get("metro"):
-                out["send"] = out["priority_desk"]["metro"]
-            else:
-                out["send"] = tick_send(now, queue=queue, st=load_state(), start_at=start_at, partner_queue=partners)
-                if (out["send"] or {}).get("action") == "sent" and SEND_DRAIN_SECONDS:
-                    more = drain_sends(queue, partners, start_at)          # v5.6: more than one send per cycle, every gate unchanged
-                    if more:
-                        out["drained"] = more
+            pitched = (out.get("priority_desk") or {}).get("metro")
+            if pitched:
+                out["pitch"] = pitched
+            # v6.7: a buyer pitch no longer takes the cycle's cold send: cold mail goes from the other mailboxes in the same cycle
+            out["send"] = tick_send(now, queue=queue, st=load_state(), start_at=start_at, partner_queue=partners)
+            if (pitched or (out["send"] or {}).get("action") == "sent") and SEND_DRAIN_SECONDS:
+                more = drain_sends(queue, partners, start_at)          # v5.6: more than one send per cycle, every gate unchanged
+                if more:
+                    out["drained"] = more
+            if pitched and (out["send"] or {}).get("action") != "sent":
+                out["send"] = pitched
         else:
             out["send"] = {"action": "off_hours", "why": "evenings, nights and Sundays: no cold mail; replies and opt-outs are still read"}
     st = load_state()
