@@ -252,6 +252,19 @@ FALLBACK_TEXTS_ONLINE = (                        # v6.7: the listing already sho
 )
 
 
+ACK_FALLBACK = True
+ACK_TEXT = "Perfect, thank you. Talk soon."
+_PROMISE = re.compile(r"(?i)\b(?:i'?ll|i will|we'?ll|we will|will (?:get|send|do|have|let)|going to|gonna|tomorrow|later today|"
+                      r"this (?:afternoon|evening)|sounds good|ok(?:ay)?\b|thanks?\b|thank you|great\b|perfect\b|will do)")
+
+
+def needs_only_ack(inbound: str) -> bool:
+    """A short promise or thank-you with no question and no number: a two-line acknowledgement is the whole answer."""
+    t = " ".join(str(inbound or "").split())
+    return (0 < len(t) <= 220 and "?" not in t and not re.search(r"\$\s?\d|\d{2,3}\s?k\b|\d{2,3},\d{3}", t, re.I)
+            and bool(_PROMISE.search(t)))
+
+
 def fallback_texts(deal: dict[str, Any] | None, inbound: str, *, ours: list[str] | tuple[str, ...] = (),
                    theirs: list[str] | tuple[str, ...] = ()) -> list[str]:
     """v6.2c-4: price-free texts tried, in order, when every drafted answer was refused (the first one the gates pass is sent).
@@ -262,7 +275,8 @@ def fallback_texts(deal: dict[str, Any] | None, inbound: str, *, ours: list[str]
         return []
     extra = FALLBACK_TEXTS_ONLINE if listing_media.listing_has_photos(deal) else FALLBACK_TEXTS
     net_spent = asked_net(ours, [*theirs, inbound or ""])
-    out = [suggestion(deal, inbound, ours=ours, theirs=theirs)]
+    out = [ACK_TEXT] if (ACK_FALLBACK and needs_only_ack(inbound)) else []      # v6.8 (Dec 10, Gipsy): "I'll get it to you tomorrow"
+    out.append(suggestion(deal, inbound, ours=ours, theirs=theirs))
     if not net_spent:
         out.append(SAFE_SUGGESTION)
     out += list(extra)
@@ -273,7 +287,7 @@ def sms_stuck(deal: dict[str, Any] | None, inbound: str, reasons: list[str], now
     deal = deal or {}
     label = ", ".join(str(deal.get(k)) for k in ("street", "city", "state") if deal.get(k)) or str(deal.get("id") or "a text thread")
     phone = str(deal.get("agent_phone") or deal.get("sms_seller_number") or "")
-    text = suggestion(deal, inbound)
+    text = ACK_TEXT if (ACK_FALLBACK and needs_only_ack(inbound)) else suggestion(deal, inbound)
     send = f'python scripts/sms_send.py --to {phone or "<their number>"} --body "{text}"' + (f" --deal {deal.get('id')}" if deal.get("id") else "")
     body = (f"{label}: every drafted text was refused, so nothing went out.\n\nTheir message:\n{(inbound or '')[:600]}\n\n"
             "Why each draft was refused:\n" + "\n".join(f"- {r}" for r in dict.fromkeys(reasons)) +
