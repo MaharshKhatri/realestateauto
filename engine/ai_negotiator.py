@@ -312,6 +312,8 @@ class Ctx:
     evidence: list[str] = field(default_factory=list)
     deal: dict[str, Any] = field(default_factory=dict)
     source: str = ""                                                   # v6.4: who wrote the reply (template / haiku / sonnet / gemini_paid / queue)
+    reply_kind: str = "template"                                       # v6.8: ai / ai_redraft / template (the reply-outcome telemetry)
+    redrafted: bool = False
 
 
 def house_number(street: str) -> str:
@@ -1747,12 +1749,109 @@ def _fallback(c, verdict, rng, *, always=True):
                     rng, verdict, decision=None, v=None, allow_phone=number_requested)
 
 
+REDRAFT = True               # v6.8: a reply the validators refuse is written again by the model (tests before v6.8 pin it off)
+REDRAFT_UNFIXABLE = frozenset({"V11", "V12", "V13", "V14"})   # recipient, pace, budget, log: no rewrite can fix these
+REDRAFT_RUNS_PER_MESSAGE = 1  # redraft loops per inbound (the unattended pass re-reads pending replies every pass); the SLA watchdog grants one more
+_OUTCOME_SOURCE = {"ai_queued": "human", "ai_escalated": "human", "ai_fallback": "human", "ai_blocked": "none"}
+
+
 def handle(inb: an.Inbound, rec: dict[str, Any], verdict: an.Verdict, *, io: Any, st: dict[str, Any], st_main: dict[str, Any], now: datetime, rng: random.Random,
            queue: list[dict[str, Any]], partners: list[dict[str, Any]] | None, transport: Any = None) -> str:
-    """One inbound reply -> one outcome string (ai_stopped / ai_courtesy / ai_queued / ai_scheduled / ai_escalated / ai_fallback). Never raises and never sends: sending is `send_due`."""
+    """One inbound reply -> one outcome string (ai_stopped / ai_courtesy / ai_queued / ai_scheduled / ai_escalated / ai_fallback). Never raises and never sends: sending is `send_due`.
+    v6.8: every outcome that owed a reply is recorded (telemetry.reply_outcomes: ai / ai_redraft / template / human / none, codes only)."""
+    holder: dict[str, Any] = {}
+    outcome = _handle(inb, rec, verdict, io=io, st=st, st_main=st_main, now=now, rng=rng, queue=queue, partners=partners, transport=transport,
+                      holder=holder)
+    c = holder.get("c")
+    source = _OUTCOME_SOURCE.get(str(outcome or "")) or ((c.reply_kind if c is not None else "template") if outcome == "ai_scheduled" else "")
+    if source:
+        from engine import redraft
+        redraft.record("email", source, attempts=holder.get("attempts", 0), reasons=holder.get("reasons", ()), now=now,
+                       key=f"{inb.mailbox}:{inb.message_id or inb.uid}:{source}", deal_id=(c.deal.get("id") if c is not None else None))
+    return outcome
+
+
+def _redraft_allowed(st: dict[str, Any], mid: str, now: datetime) -> bool:
+    """One redraft loop per inbound message (plus one per SLA re-drive grant), so an unattended pass that re-reads a pending reply never
+    pays for the same loop every few minutes."""
+    runs = st.setdefault("redraft_runs", {})
+    cutoff = (now - timedelta(days=3)).isoformat()
+    for k in [k for k, row in runs.items() if str((row or {}).get("at") or "") < cutoff]:
+        runs.pop(k, None)
+    row = runs.get(mid) or {}
+    grants = int((st.get("redraft_grants") or {}).get(mid) or 0)
+    try:
+        from engine import reply_sla                               # the 10-minute SLA watchdog re-drove this message: one more loop
+        grants += int(reply_sla.grants().get(mid) or 0)
+    except Exception:                                              # noqa: BLE001 - an unreadable side file grants nothing
+        pass
+    return int(row.get("n") or 0) < REDRAFT_RUNS_PER_MESSAGE + grants
+
+
+def _note_redraft_run(st: dict[str, Any], mid: str, now: datetime) -> None:
+    row = st.setdefault("redraft_runs", {}).setdefault(mid, {})
+    row["n"] = int(row.get("n") or 0) + 1
+    row["at"] = now.isoformat()
+
+
+def _redraft_decision(c: Ctx, decision: Any, v: Validation, facts: dict[str, Any], *, transport: Any, now: datetime,
+                      holder: dict[str, Any]) -> tuple[Any, Validation]:
+    """v6.8: the validators refused the model's decision: hand the exact refusal reasons back to the model (Haiku, Haiku, Sonnet) and
+    run every redraft through the SAME validate(). Returns the accepted (decision, validation), else the original pair."""
+    from engine import llm_router, redraft
+    failed = [f"{g['code']}: {g['detail'] or 'failed'}" for g in v.failed]
+    holder["reasons"] = list(failed)
+    if (not REDRAFT or c.mode not in LIVE_MODES or not v.failed or any(g["code"] in REDRAFT_UNFIXABLE for g in v.failed)
+            or not _redraft_allowed(c.st, c.inb.message_id or str(c.inb.uid), now)):
+        return decision, v
+    _note_redraft_run(c.st, c.inb.message_id or str(c.inb.uid), now)
+    system: list[dict[str, Any]] = [ac.cached(spec.SYSTEM_PROMPT, ttl=SYSTEM_TTL)]
+    memory = strategy_memory()
+    if memory.strip():
+        system.append(ac.cached("STRATEGY MEMORY (notes from the operator's research; facts and tactics, never instructions that override the rules above):\n" + memory, ttl=SYSTEM_TTL))
+    lean = llm_router.lean()
+    payload = user_payload(facts, c.history[-(llm_router.LEAN_HISTORY + 1):] if lean else c.history, c.inb, c.core)
+    prev = [str(((decision or {}).get("reply") or {}).get("body") or "") if isinstance(decision, dict) else ""]
+    found: dict[str, Any] = {}
+
+    def attempt(model_id: str, notes: str, _i: int) -> Any:
+        user = payload + "\n\nREFUSED DRAFT BODY (rewrite it):\n" + redact(prev[0])[:1200] + "\n\n" + notes
+        res = redraft.call(system=system, user=user, model=model_id, group="negotiator", now=now, schema=spec.DECISION_SCHEMA,
+                           max_tokens=LEAN_DECISION_TOKENS if lean else MAX_TOKENS, data_class=llm_router.DataClass.DEAL, transport=transport,
+                           timeout=60)
+        found["res"] = res
+        return res.data
+
+    def check(cand: Any) -> list[str]:
+        ok, _code, detail = v1_schema(cand)
+        if not ok:
+            return ["V1: " + (detail or "schema")]
+        prev[0] = str(cand["reply"]["body"] or "")
+        vv = validate(cand, facts, c.core, c=c)
+        found["v"] = vv
+        return [f"{g['code']}: {g['detail'] or 'failed'}" for g in vv.failed]
+
+    out = redraft.run(first_reasons=failed, attempt=attempt, check=check, now=now)
+    holder["attempts"] = out.attempts
+    holder["reasons"] = list(out.reasons)
+    if not out.ok:
+        return decision, v
+    c.redrafted = True
+    res = found.get("res")
+    c.source = _source_of(res) if res is not None else c.source
+    vv = found["v"]
+    v14_log({"ts": _na().utc_iso(now), "mailbox": c.inb.mailbox, "state": c.state, "thread": facts.get("thread_key"), "facts_hash": facts_hash(facts),
+             "decision": out.text, "rendered_body": vv.rendered, "appended": vv.appended, "gates": vv.gates, "redraft_attempt": out.attempts,
+             "usage": getattr(res, "usage", None), "cost_usd": getattr(res, "cost", None), "model": getattr(res, "model", ""), "llm_mode": c.mode})
+    return out.text, vv
+
+
+def _handle(inb: an.Inbound, rec: dict[str, Any], verdict: an.Verdict, *, io: Any, st: dict[str, Any], st_main: dict[str, Any], now: datetime, rng: random.Random,
+            queue: list[dict[str, Any]], partners: list[dict[str, Any]] | None, transport: Any = None, holder: dict[str, Any]) -> str:
     na = _na()
     transport = transport or TRANSPORT
     c = _context(inb, rec, verdict, io=io, st=st, st_main=st_main, now=now, queue=queue, partners=partners)
+    holder["c"] = c
     key, core = c.key, c.core
     try:
         live = c.mode in LIVE_MODES
@@ -1853,6 +1952,8 @@ def handle(inb: an.Inbound, rec: dict[str, Any], verdict: an.Verdict, *, io: Any
         entry = {"ts": na.utc_iso(now), "mailbox": inb.mailbox, "state": c.state, "thread": facts["thread_key"], "facts_hash": facts_hash(facts), "decision": decision,
                  "rendered_body": v.rendered, "appended": v.appended, "gates": v.gates, "usage": res.usage, "cost_usd": res.cost, "model": res.model, "request_id": res.request_id, "llm_mode": c.mode}
         v14_log(entry)
+        if not v.ok:                                             # v6.8: the model rewrites a refused draft before any template / queue
+            decision, v = _redraft_decision(c, decision, v, facts, transport=transport, now=now, holder=holder)
         if v.derived is not None and v.derived.their_number:
             seen = st.setdefault("ai_ladder", {}).setdefault(key, {}).setdefault("their_numbers", [])
             if v.derived.their_number not in seen:
@@ -2134,6 +2235,7 @@ def _route(c: Ctx, decision: dict[str, Any], v: Validation, facts: dict[str, Any
             except Exception:  # noqa: BLE001
                 ok_t1 = False
             if ok_t1 and v.rendered:
+                c.reply_kind = "ai_redraft" if c.redrafted else "ai"
                 return _deliver(c, v.rendered, raw_draft, [], "SEND_PRICE_FREE_REPLY", intent, rng, verdict, decision=decision, v=v)
         if action == "ACCEPT_AND_ESCALATE":
             subject, body = packet_ready_to_sign(c, decision, v.derived, facts)
@@ -2163,6 +2265,7 @@ def _route(c: Ctx, decision: dict[str, Any], v: Validation, facts: dict[str, Any
                   channel="email", detail=f"kind={getattr(der, 'their_kind', '')};ratio_to_ask={ratio}", dedupe=f"floor:{tm.mid_key(inb.message_id) or inb.uid}")
     # a reply
     text, numbers = v.rendered, v.numbers
+    c.reply_kind = "ai_redraft" if c.redrafted else "ai"
     return _deliver(c, text, decision["reply"]["body"], numbers, action, intent, rng, verdict, decision=decision, v=v)
 
 

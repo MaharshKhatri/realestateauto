@@ -516,7 +516,7 @@ ROUTES: dict[str, list[tuple[str, str]]] = {
 }
 REPLY_ROUTES = frozenset({"reply"})
 JOB_ROUTE: dict[str, str] = {
-    "reply_brain": "reply", "negotiate": "reply", "sms_negotiator": "reply", "priced_reply": "reply",
+    "reply_brain": "reply", "negotiate": "reply", "sms_negotiator": "reply", "priced_reply": "reply", "redraft": "reply",
     "inbound_triage": "classify", "ceo-extract": "classify", "extract": "classify",
     "listing_text": "listing_text", "mi_underwrite_text": "listing_text", "research": "listing_text",
     "comp_check": "comp_check",

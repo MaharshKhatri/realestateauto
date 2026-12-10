@@ -37,6 +37,8 @@ IMMEDIATE = {
     "BUYER-SLA": "BUYER-SLA",               # v6.5: an accepted deal with no buyer reply at 24 h / no confirmed buyer at 48 h
     "UNANSWERED": "UNANSWERED",             # v6.2: human replies with no answer and no draft for 45+ minutes
     "SUPPLY-LOW": "SUPPLY-LOW",             # v6.2c-2: under 1 sending day of never-e-mailed leads queued
+    "SLA-MISS": "SLA-MISS",                 # v6.8: a human message still unanswered 10 min after its automatic re-drive
+    "SELF-HEAL": "SELF-HEAL",               # v6.8: a refusal class blocked reply drafts 3+ times in 24 h (counts only)
 }
 ROUTINE = {"DEAL-REPLY", "PARTNER-REPLY", "CALL-NOW", "REVIEW", "TELNYX_10DLC_APPROVED",
            "URGENT_CALL_REQUIRED", "MANUAL_SMS_BATCH", "AI-DIGEST", "APPROVE-REPLY", "AUTOPILOT-WARN"}

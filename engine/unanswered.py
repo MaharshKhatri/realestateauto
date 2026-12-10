@@ -447,7 +447,19 @@ def main(argv: list[str] | None = None) -> int:
     return 2 if errors else 0
 
 
-RUNNER_HOOKS = {"unanswered": tick}
+def hook(now: datetime) -> dict[str, int]:
+    """v6.8: the runner hook = the 10-minute reply SLA (re-drive once, then [SLA-MISS]; engine/reply_sla.py) + the 45-minute [UNANSWERED] scan."""
+    out: dict[str, int] = {}
+    try:
+        from engine import reply_sla
+        out.update(reply_sla.tick(now))
+    except Exception as exc:                                          # noqa: BLE001 - the SLA watchdog never stops the scan
+        LOGGER.warning("reply SLA failed: %s", type(exc).__name__)
+    out.update(tick(now))
+    return out
+
+
+RUNNER_HOOKS = {"unanswered": hook}
 
 if __name__ == "__main__":
     raise SystemExit(main())

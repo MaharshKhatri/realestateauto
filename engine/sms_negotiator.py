@@ -54,6 +54,7 @@ class Reply:
 
 STUCK_TEMPLATE_SEND = True                                       # v6.2c-4: a stuck thread gets a template text, never only an alert
 ANSWER_FIRST = True                                              # v6.8: answer their direct question first (fixtures before v6.8 pin it off)
+REDRAFT = True                                                   # v6.8: a refused AI text is redrafted by the model before any template
 
 
 def _unanswered_direct(inbound, body):
@@ -227,6 +228,13 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
             return "claims an unverified action or license"
         return ""
 
+    from engine import redraft                                     # v6.8: the AI redraft loop + reply outcomes (codes only)
+    outcome_key = "sms:" + hashlib.sha256((str(full_deal.get("id") or "") + "|" + str(inbound)).encode()).hexdigest()[:16]
+
+    def done(text, source, *, attempts=0, reasons=()):
+        redraft.record("sms", source, attempts=attempts, reasons=reasons, deal_id=full_deal.get("id"), key=outcome_key + ":" + source, now=now)
+        return text
+
     options = [strip_repeats(body, history) for body in reply.options]            # v5.7: no sentence twice to one number
     refused = {body: rejection(body, local=True) for body in dict.fromkeys(o for o in options if o)}
     fallback = [body for body, why in refused.items() if not why]
@@ -250,7 +258,7 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
                 body = strip_repeats(text, history)
                 if body == text and not _repeated(body, history) and not rejection(body):    # the FULL gates: it must answer their question
                     LOGGER.info("SMS stuck: sending the template text instead of only alerting")
-                    return body
+                    return done(body, "template", reasons=[*(w for w in refused.values() if w), *extra])
         reasons = [why for why in refused.values() if why] + list(extra)
         if ai_failure:                                            # v6.2 step 1: the AI couldn't write it: say so once
             from engine import ai_budget_alert
@@ -260,10 +268,15 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
                                  exc=ai_failure[-1])
         if reasons:
             text_rules.sms_stuck(full_deal, inbound, reasons, now)
-        return None
+        return done(None, "human" if reasons else "none", reasons=reasons)
+
+    def template_or_stuck(extra=(), *, attempts=0):
+        if best is not None:
+            return done(best, "template", attempts=attempts, reasons=list(extra))
+        return stuck(extra)
 
     if not ac.api_key() or not ac.ai_window(now):                                     # v6.2 step 7: after the credit cutoff the vetted options are the reply
-        return best if best is not None else stuck()
+        return template_or_stuck()
     payload = json.dumps({
         "history": history, "latest_inbound": inbound, "facts": facts, "deal": deal,
         "counter_offer_range": [reply.counter or reply.offer_price] * 2 if reply.counter or reply.offer_price else None,
@@ -291,22 +304,45 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
     except ac.BudgetExceeded as exc:
         LOGGER.warning("SMS model unavailable: %s", exc.kind)
         ai_failure.append(exc)
-        return best if best is not None else stuck()
+        return template_or_stuck(["budget"])
     except (ac.ApiError, ValueError, OSError) as exc:
         LOGGER.warning("SMS model unavailable: %s", getattr(exc, "kind", type(exc).__name__))
         ai_failure.append(exc)
-        return best if best is not None else stuck()
+        return template_or_stuck(["api error"])
     model = getattr(result, "model", "")
     body = strip_repeats(result.text.strip(), history)
-    if not body:
-        return best if best is not None else stuck()
-    reason = rejection(body, local=body in fallback)
-    if fixed and body not in fallback:
+    reason = rejection(body, local=body in fallback) if body else "empty draft"
+    if body and fixed and body not in fallback:
         reason = reason or "booking, consent or email receipt must match the recorded action"
-    if reason:
-        LOGGER.warning("SMS model %s draft rejected: %s", model, reason)
-        return best if best is not None else stuck(["model draft: " + reason])
-    return body
+    if not reason:
+        return done(body, "ai")
+    LOGGER.warning("SMS model %s draft rejected: %s", model, reason)
+    if fixed or not REDRAFT:                       # a recorded booking / consent / e-mail receipt has its one vetted wording
+        return template_or_stuck(["model draft: " + reason])
+
+    def check(text):                               # v6.8: the SAME gates as the first draft, plus the reservation point's own checks
+        text = strip_repeats(str(text or "").strip(), history)
+        if not text:
+            return ["empty draft"]
+        why = [w for w in (rejection(text),) if w]
+        from engine import human_copy, walkthrough_policy
+        if greet := human_copy.greeting_problem(text):
+            why.append(greet)
+        why += list(walkthrough_policy.problems(text, deal=full_deal, now=now))
+        return why
+
+    def attempt(model_id, notes, _i):
+        res = redraft.call(system=llm_router.system_block(instructions), group=ac.SMS_REPLY_GROUP, model=model_id, now=now, timeout=18,
+                           max_tokens=llm_router.tokens("reply", 600),
+                           user=ac.untrusted("SMS briefing", payload, cap=len(payload)) + "\n\n" + notes)
+        return strip_repeats(str(getattr(res, "text", "") or "").strip(), history)
+
+    out = redraft.run(first_reasons=[reason], attempt=attempt, check=check, now=now)
+    if out.ok:
+        LOGGER.info("SMS redraft %d passed every gate", out.attempts)
+        return done(out.text, "ai_redraft", attempts=out.attempts, reasons=out.reasons)
+    extra = ["model draft: " + reason] + (["redraft " + out.error] if out.error and out.error != "disabled" else [])
+    return template_or_stuck(extra, attempts=out.attempts)
 
 
 def _market(deal):

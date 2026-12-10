@@ -1571,7 +1571,7 @@ class ComplianceLedger:
         return [dict(row) for row in rows]
 
 
-def redraft_stuck(ledger: Any, now: datetime, *, state_path: Path | None = None) -> int:
+def redraft_stuck(ledger: Any, now: datetime, *, state_path: Path | None = None, min_age: timedelta | None = None) -> int:
     """v6.2c-4: re-open (once per event) every finished inbound text that got no answer, so the next handoff retry drafts it again with
     the template fallback (engine.sms_negotiator: a stuck draft now sends a template text). STOP and binding-contract texts are left
     alone. -> rows re-opened."""
@@ -1581,7 +1581,7 @@ def redraft_stuck(ledger: Any, now: datetime, *, state_path: Path | None = None)
     if not isinstance(done, dict):
         done = {}
     reopened = 0
-    for row in ledger.stuck_threads(now):
+    for row in (ledger.stuck_threads(now) if min_age is None else ledger.stuck_threads(now, min_age=min_age)):
         key = f"{row['provider']}:{row['event_id']}"
         if key in done or classify_inbound_text(row["text"]) in {"stop", "start"} or deal_ledger.binding_request(row["text"] or ""):
             continue

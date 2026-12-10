@@ -3561,3 +3561,19 @@ pytest                                      # tests
     failure sends one [SYSTEM-CRITICAL] per UTC day naming the repair command. Ledger connections were already WAL + busy_timeout.
   - **[SMS-REPLY] digest** (`engine/sms_reply_digest.py`): non-urgent texts are batched into one e-mail every 30 minutes (SMS worker,
     5-minute flush); a question, a number, a call request or a stop still goes at once.
+- **v6.8 AI redraft + reply SLA, 2026-12-10** (operator: no reply is ever "stuck"; `engine/redraft.py`, `engine/reply_sla.py`,
+  `tests/test_v68_ai_redraft.py`; older fixtures pin `redraft.ENABLED`, `sms_negotiator.REDRAFT`, `ai_negotiator.REDRAFT`,
+  `reply_sla.ENABLED` off in `_pre_v68_defaults`):
+  - **Redraft loop**: when a gate refuses a model draft (SMS `rejection()` + greeting + walkthrough policy; e-mail validators V1-V10),
+    the model is called again with the exact refusal reasons, up to 3 times (Haiku, Haiku, Sonnet; env `REDRAFT_MODELS`), job
+    `redraft` through `llm_router.call` only (reply bucket of the AI budget, Claude only, no provider fallback). Every redraft passes
+    the SAME checks; numbers still come only from code. Only when every attempt fails, or budget / API / no key, does the old path run
+    (templates, then [SMS-STUCK] / the approval queue). E-mail: one loop per inbound message (`state.redraft_runs`; the SLA watchdog
+    grants one more); V11-V14 (recipient, pace, budget, log) are never redrafted; only in a live llm_mode.
+  - **Outcomes** (`telemetry.reply_outcomes`, append-only: channel, source ai / ai_redraft / template / human / none, attempts, refusal
+    reason CODES, never text). `redraft.stuck_line` = the REPLY STUCK RATE line in the digest header and `/desk` (`stuck_rate`).
+  - **10-minute SLA** (`reply_sla.tick`, run by the `unanswered` runner hook every 10 minutes, 8 AM-8 PM ET): texts re-driven once
+    (`sms_gateway.redraft_stuck(min_age=10 min)`), e-mails the engine blocked / fell back / queued get one more redraft; still nothing
+    10 minutes later = ONE `[SLA-MISS]` per message (last 4 digits of a phone, Message-ID only). Shadow mode, escalations and
+    stop / binding messages are skipped. `redraft.self_heal` mails ONE `[SELF-HEAL]` a day naming each refusal class seen 3+ times in
+    24 h (counts only).

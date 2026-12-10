@@ -76,7 +76,8 @@ SMS_REPLY_RESERVE_USD = 3.00                                     # v5.6 (was .50
 GROUP_DAILY_CAPS = {"negotiator": 3.25, "brain": 2.25}           # soft split of the daily cap so neither can starve the other
 REPLY_RESERVE_USD = 2.50                                         # v6.2: held back for e-mail replies (group "negotiator"), at most 30% of the day's paced cap
 RESEARCH_JOB_CAP_USD = 2.50                                      # v6.2: deal-research underwriting (group "disposition", not the SMS replies) per Eastern day
-RESEARCH_JOBS_EXEMPT = frozenset({SMS_REPLY_JOB, "inbound_media", "buyer_photo_privacy"})   # reply-path work in the disposition group
+REDRAFT_JOB = "redraft"                                          # v6.8: a refused reply drafted again (engine/redraft.py): reply-path money
+RESEARCH_JOBS_EXEMPT = frozenset({SMS_REPLY_JOB, REDRAFT_JOB, "inbound_media", "buyer_photo_privacy"})   # reply-path work in the disposition group
 CREDITS_EXPIRE = datetime(2026, 12, 17, 18, 30, tzinfo=ET)       # the sprint's cutoff, 30 minutes before the promotional credit ends (7:00 PM ET)
 PURCHASED_CAP_USD = 8.82                                         # the purchased balance: touched only with AI_ALLOW_PURCHASED_BALANCE=1
 FAST_MODEL, DEEP_MODEL = HAIKU, OPUS
@@ -424,7 +425,7 @@ def bucket(group: str, job: str) -> str:
     """reply (e-mail negotiator group + SMS replies), media (inbound media, buyer photos, READY-TO-SIGN packets, counter strategy) or other."""
     if job in MEDIA_JOBS:
         return "media"
-    if group == "negotiator" or (group, job) == (SMS_REPLY_GROUP, SMS_REPLY_JOB):
+    if group == "negotiator" or (group, job) == (SMS_REPLY_GROUP, SMS_REPLY_JOB) or job == REDRAFT_JOB:
         return "reply"
     return "other"
 

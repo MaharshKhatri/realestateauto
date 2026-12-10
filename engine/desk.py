@@ -90,6 +90,14 @@ def _convo_quality(now) -> str:
         return ""
 
 
+def _stuck_line(now) -> str:
+    try:
+        from engine import redraft                                       # v6.8: replies nobody answered automatically (24 h, counts only)
+        return redraft.stuck_line(now if getattr(now, "tzinfo", None) else None)
+    except Exception:                                                     # noqa: BLE001
+        return ""
+
+
 def _unanswered_count() -> int | None:
     try:
         from engine import unanswered
@@ -143,7 +151,7 @@ def snapshot(now: datetime | None = None) -> dict[str, Any]:
             "sms": sms, "queue": len(queue), "partners": len(partners), "held": sum(1 for i in queue if i.get("held")),
             "buyers": len((_json(state_dir / "verified_buyers.json", {}) or {}).get("buyers", [])),
             "money": _money_rows(now), "unanswered": _unanswered_count(), "pool": _pool_lines(now),
-            "ai_spend": _ai_spend(now), "convo_quality": _convo_quality(now)}
+            "ai_spend": _ai_spend(now), "convo_quality": _convo_quality(now), "stuck_rate": _stuck_line(now)}
 
 
 def _pool_lines(now: datetime) -> list[str]:
@@ -186,6 +194,7 @@ def render(s: dict[str, Any]) -> str:
               f"cycle ${float(s['ai_spend']['cycle_spent_usd'] or 0):.2f} of ${float(s['ai_spend']['cycle_cap_usd'] or 0):.2f}</div></div>" if s.get("ai_spend") else "")
            + "</div>",
            (f"<div class='muted' style='margin-top:6px'>{html.escape(s['convo_quality'])}</div>" if s.get("convo_quality") else ""),
+           (f"<div class='muted' style='margin-top:6px'>{html.escape(s['stuck_rate'])}</div>" if s.get("stuck_rate") else ""),
            "<h2>Replies waiting</h2>",
            _table(["#", "type", "house", "mailbox", "when"], [[i.get("id"), i.get("scenario"), f"{i.get('street') or ''} {i.get('state') or ''}", i.get("mailbox"), _when(i.get("created"))] for i in s["pending"]], "no reply is waiting"),
            "<h2>Money call sheet</h2>",
