@@ -59,6 +59,17 @@ def suggestion(deal: dict[str, Any] | None, inbound: str) -> str:
     return SAFE_SUGGESTION
 
 
+FALLBACK_TEXTS = (
+    "Thanks for getting back to me. Is it vacant or occupied, and could the seller send a short recorded phone video of each room?",
+    "Thanks. Could you send a few interior photos or a short recorded video, and the seller's timeline?",
+)
+
+
+def fallback_texts(deal: dict[str, Any] | None, inbound: str) -> list[str]:
+    """v6.2c-4: price-free texts tried, in order, when every drafted answer was refused (the first one the gates pass is sent)."""
+    return list(dict.fromkeys([suggestion(deal, inbound), SAFE_SUGGESTION, *FALLBACK_TEXTS]))
+
+
 def sms_stuck(deal: dict[str, Any] | None, inbound: str, reasons: list[str], now: datetime) -> bool:
     deal = deal or {}
     label = ", ".join(str(deal.get(k)) for k in ("street", "city", "state") if deal.get(k)) or str(deal.get("id") or "a text thread")

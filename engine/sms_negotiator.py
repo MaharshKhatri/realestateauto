@@ -52,6 +52,9 @@ class Reply:
     emailed: bool = False
 
 
+STUCK_TEMPLATE_SEND = True                                       # v6.2c-4: a stuck thread gets a template text, never only an alert
+
+
 def key_for(message):
     return "sms-reply-" + hashlib.sha256(f"{message.provider}|{message.event_id}".encode()).hexdigest()[:24]
 
@@ -211,7 +214,15 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
     ai_failure: list[BaseException] = []
 
     def stuck(extra=()):
-        """v6.0 item 10: every drafted text was refused: one [SMS-STUCK] with the reasons and a suggested text, never silence."""
+        """v6.0 item 10: every drafted text was refused: one [SMS-STUCK] with the reasons and a suggested text, never silence.
+        v6.2c-4: first the price-free template texts (text_rules.fallback_texts) go through the same gates; the first that passes is
+        the reply, so a stuck thread is answered, not only alerted."""
+        if STUCK_TEMPLATE_SEND and not buyer:
+            for text in text_rules.fallback_texts(full_deal, inbound):
+                body = strip_repeats(text, history)
+                if body == text and not _repeated(body, history) and not rejection(body, local=True):
+                    LOGGER.info("SMS stuck: sending the template text instead of only alerting")
+                    return body
         reasons = [why for why in refused.values() if why] + list(extra)
         if ai_failure:                                            # v6.2 step 1: the AI couldn't write it: say so once
             from engine import ai_budget_alert

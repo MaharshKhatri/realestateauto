@@ -3258,6 +3258,20 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     refuses before any spend with `BudgetExceeded(kind="routine_covered")` (and `headroom` is 0) for: deal research (disposition `comps` /
     `listings`, every `underwrite` job but the batch refund / true-up) and buyer research (disposition `buyers`). Replies, negotiation,
     media and the brain are never covered. A broken coverage file blocks nothing.
+- **v6.2c-4, 2026-12-10** (`tests/test_v62c4_*.py`):
+  - **A text thread is never only alerted** (`sms_negotiator._choose` -> `stuck()`, switch `STUCK_TEMPLATE_SEND`): when every drafted text
+    is refused, the price-free templates (`text_rules.fallback_texts`: the inbound-aware suggestion, SAFE_SUGGESTION, two video / photos
+    asks) go through the SAME rejection gates and repeat checks; the first that passes is sent. Only when all are refused (or a buyer
+    thread) does [SMS-STUCK] go out alone. **Re-draft sweep** (`sms_gateway.redraft_stuck`, worker every 5 minutes): the latest inbound per
+    conversation whose handoff finished with no text of ours after it, 15 minutes to 23 hours old, not stopped, not STOP / START / a
+    binding request, is set back to `pending` ONCE (`state/sms_redraft.json`, kept 3 days), so the 20-second retry worker drafts it again.
+  - **Dotloop notices** (`auto_negotiator.NOTICE_DOMAINS`, `ThreadIndex.notice`): mail from dotloop.com is a notice: tied to the deal whose
+    street its subject / body names (exactly one house), else a notice with no house; the reply engine counts `notices` and never answers
+    one (`send_reply` refuses it, `ceo_negotiator` skips it), and `unanswered` never lists it.
+  - **New-thread agent replies** (`ThreadIndex.relate`, after headers, exact subject and the street in the subject): the street named in
+    the agent's own words (`strip_quoted_text` cuts "On ... wrote:" / "From:" / ">" history) among THEIR houses, else their one house
+    (`match` = `body_street` / `sender_one_house`). Two houses with none named, or another address named (`_ADDRESS`: their other
+    listing), are never guessed.
 
 ## Coding standards
 

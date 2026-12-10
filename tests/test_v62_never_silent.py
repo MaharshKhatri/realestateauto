@@ -89,6 +89,7 @@ def test_the_sms_path_alerts_once_when_the_budget_stops_every_model(monkeypatch)
     from engine import ai_budget_alert, sms_negotiator, text_rules
     calls, stuck = [], []
     monkeypatch.setattr(sms_negotiator.ac, "api_key", lambda: "test")
+    monkeypatch.setattr(sms_negotiator, "STUCK_TEMPLATE_SEND", False)   # the alert path (v6.2c-4's template send: test_v62c4_stuck_sms.py)
 
     def budget(*_a, **_k):
         calls.append(1)
