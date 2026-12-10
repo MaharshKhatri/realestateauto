@@ -1702,7 +1702,7 @@ def _fallback(c, verdict, rng, *, always=True):
     elif access:
         if re.search(r"\bvideo\b", c.core, re.I):
             walk = walkthrough_policy_line(c)                 # v6.2c-2: a recorded video, never a live call at a set time
-        reply = f"Thanks for the access details. {walk}" if NEVER_SILENT else f"Thanks for the walkthrough details. {walk}"
+        reply = f"Thanks for the walkthrough details. {walk}"
     elif verdict.scenario in ("NO_ASSIGNMENTS", "POF_REQUEST", "TITLE_LIEN"):
         reply = an.compose(verdict.scenario, state=c.state, first=first, street=c.street).split("\n\n", 1)[1]
     elif deal_ledger.CALL.search(c.core):

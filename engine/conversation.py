@@ -830,7 +830,11 @@ def says_under_contract(text: str) -> bool:
     """Their own words (signature and legal footer stripped) say under contract / pending: the only time the backup line may go."""
     from engine import hot_reply_alerts as hra
     words = hra.strip_boilerplate(hra.strip_signature(their_words(text)))
-    return hra.classify_thread_status(words) == "under_contract"
+    if hra.classify_thread_status(words) == "under_contract":
+        return True
+    said = " ".join(statements(words))
+    return bool(re.search(r"(?i)\b(?:is|it'?s|we have (?:it|this(?: one)?)|currently|already|now)\s+(?:\w+\s+){0,2}(?:under contract|pending)\b", said)
+                and not re.search(r"(?i)\b(?:not|no longer|isn'?t|was|fell|back on)\b[^.]{0,20}\b(?:under contract|pending)\b", said))
 
 
 ESIGN_DOMAINS = ("dotloop.com", "docusign.net", "docusign.com")
