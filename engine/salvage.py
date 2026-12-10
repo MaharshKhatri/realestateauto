@@ -335,6 +335,8 @@ def scan(now: datetime | None = None, *, backfill: bool = True, days: int = SCOP
             LOGGER.warning("salvage: backfill failed (%s)", type(exc).__name__)
     rows = [classify(t, now) for t in threads(now, days=days)]
     rows.sort(key=lambda t: (VERDICTS.index(t.verdict), -t.score, t.prop))
+    for v in VERDICTS:                                                    # the [CONVO-QUALITY] line's "last plan" buckets
+        cv.note(f"salvage_plan:{v}", sum(1 for t in rows if t.verdict == v), now)
     return rows
 
 

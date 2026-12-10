@@ -78,6 +78,7 @@ CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, dedupe TEXT UNIQUE, t
 CREATE INDEX IF NOT EXISTS events_contact ON events(contact, ts);
 CREATE TABLE IF NOT EXISTS refusals (id INTEGER PRIMARY KEY, ts TEXT, contact TEXT, channel TEXT, kind TEXT, reason TEXT);
 CREATE TABLE IF NOT EXISTS salvage (person TEXT PRIMARY KEY, ts TEXT, verdict TEXT, property TEXT);
+CREATE TABLE IF NOT EXISTS metrics (ts TEXT, name TEXT, value INTEGER);
 CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
 """
@@ -916,6 +917,62 @@ def mark_salvaged(contact: Any, verdict: str, property: str = "", now: datetime 
         if ps.person:
             con.execute("INSERT OR IGNORE INTO salvage(person, ts, verdict, property) VALUES (?,?,?,?)",
                         (ps.person, now.isoformat(), verdict, prop_key(property)))
+
+
+def note(name: str, value: int = 1, now: datetime | None = None) -> None:
+    """A count for the [CONVO-QUALITY] line (e.g. "sms_stuck_resolved", "salvage_plan:WATCH"). Never raises."""
+    try:
+        with connect() as con:
+            con.execute("INSERT INTO metrics(ts, name, value) VALUES (?,?,?)", ((now or datetime.now(UTC)).astimezone(UTC).isoformat(), name, int(value)))
+    except Exception:                                                     # noqa: BLE001
+        LOGGER.warning("conversation.note failed")
+
+
+ANSWER_WINDOW = timedelta(minutes=45)
+
+
+def quality(now: datetime | None = None, hours: int = 24) -> dict[str, int]:
+    """Part G counts for the last `hours`: replies answered within 45 min (of those due), re-asks / generic filler blocked, cold-cap holds,
+    annoyed threads, salvage sent and the last plan's buckets, SMS stuck threads re-opened. Counts only."""
+    now = (now or datetime.now(UTC)).astimezone(UTC)
+    since = (now - timedelta(hours=hours)).isoformat()
+    out = {"answered_45m": 0, "due": 0, "reask_blocked": 0, "generic_blocked": 0, "cold_cap_holds": 0, "annoyed": 0, "salvage_sent": 0,
+           "sms_stuck_resolved": 0}
+    with connect() as con:
+        for (reason,) in con.execute("SELECT reason FROM refusals WHERE ts>=?", (since,)):
+            r = str(reason or "")
+            out["reask_blocked"] += r in ("reask", "asked_twice", "reask_too_soon")
+            out["generic_blocked"] += r in ("generic", "backup_on_open_thread")
+            out["cold_cap_holds"] += r == "cold_cap"
+        ins = con.execute("SELECT contact, ts, annoyed FROM events WHERE direction='in' AND ts>=? AND ts<=?",
+                          (since, (now - ANSWER_WINDOW).isoformat())).fetchall()
+        for contact, ts, flag in ins:
+            ps = person_state(contact, con=con)
+            t = datetime.fromisoformat(ts)
+            out["due"] += 1
+            out["answered_45m"] += any(e["direction"] == "out" and t < e["_ts"] <= t + ANSWER_WINDOW for e in ps.events)
+        out["annoyed"] = len({p.person for (c,) in con.execute("SELECT DISTINCT contact FROM events WHERE direction='in' AND ts>=?", (since,))
+                              for p in [person_state(c, con=con)] if p.annoyed})
+        out["salvage_sent"] = con.execute("SELECT COUNT(*) FROM salvage WHERE verdict='SALVAGE' AND ts>=?", (since,)).fetchone()[0]
+        for name, value in con.execute("SELECT name, SUM(value) FROM metrics WHERE ts>=? GROUP BY name", (since,)):
+            if name == "sms_stuck_resolved":
+                out[name] = int(value or 0)
+        last = con.execute("SELECT ts FROM metrics WHERE name LIKE 'salvage_plan:%' ORDER BY ts DESC LIMIT 1").fetchone()
+        if last:
+            for name, value in con.execute("SELECT name, value FROM metrics WHERE ts=? AND name LIKE 'salvage_plan:%'", (last[0],)):
+                out["plan_" + name.split(":", 1)[1].lower()] = int(value)
+    return out
+
+
+def quality_line(now: datetime | None = None) -> str:
+    try:
+        q = quality(now)
+    except Exception:                                                     # noqa: BLE001
+        return "[CONVO-QUALITY] unreadable right now"
+    plan = ", ".join(f"{k[5:].upper()} {v}" for k, v in q.items() if k.startswith("plan_"))
+    return (f"[CONVO-QUALITY] answered within 45 min {q['answered_45m']}/{q['due']}, re-asks blocked {q['reask_blocked']}, "
+            f"generic blocked {q['generic_blocked']}, cold-cap holds {q['cold_cap_holds']}, annoyed threads {q['annoyed']}, "
+            f"salvage sent {q['salvage_sent']}" + (f" (last plan: {plan})" if plan else "") + f", SMS stuck resolved {q['sms_stuck_resolved']}")
 
 
 def refusal_counts(since: datetime) -> dict[str, int]:

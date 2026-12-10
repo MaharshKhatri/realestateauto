@@ -82,9 +82,15 @@ def _supply(now: datetime) -> list[str]:
     return ["=== FRESH SUPPLY ===", supply.line(free_lead_sourcing._orchestrator_status() or {})]
 
 
+def _convo(now: datetime) -> list[str]:
+    from engine import conversation                                  # v6.6 Part G: counts only
+    return ["=== CONVO QUALITY ===", conversation.quality_line(now)]
+
+
 SECTIONS: tuple[tuple[str, Callable[[datetime], list[str]]], ...] = (
     ("BUYERS FIRST", _buyers), ("MAILBOXES", _mailboxes), ("TEXTS", _texts), ("CALLS YOU OWE", _calls),
-    ("AI BUDGET", _budget), ("AI SPEND", _spend), ("UNANSWERED", _unanswered), ("FRESH SUPPLY", _supply))
+    ("AI BUDGET", _budget), ("AI SPEND", _spend), ("UNANSWERED", _unanswered), ("FRESH SUPPLY", _supply),
+    ("CONVO QUALITY", _convo))
 
 
 def build(now: datetime, *, sections: tuple[tuple[str, Callable[[datetime], list[str]]], ...] | None = None) -> str:

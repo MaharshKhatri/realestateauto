@@ -99,6 +99,7 @@ def resolve_stuck(now: datetime | None = None, *, dry_run: bool = False, days: i
     reopened = 0
     if not dry_run:
         reopened = sum(1 for r in picked if ledger.reopen_handoff(r["provider"], r["event_id"]))
+        conversation.note("sms_stuck_resolved", reopened, now)
     return {"stuck": len(picked), "reopened": reopened, "dry_run": dry_run,
             "threads": [f"...{re.sub(r'[^0-9]', '', str(r['from_phone']))[-4:]} {str(r['received_at'])[:16]}" for r in picked]}
 

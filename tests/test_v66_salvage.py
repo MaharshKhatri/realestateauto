@@ -175,3 +175,16 @@ def test_the_one_shot_timer_and_the_daily_hook_are_wired():
     import national_autopilot as na
     assert na.HOOKS["salvage"] == {"at": ((9, 30),)} and "engine/salvage.py" in na.HOOK_MODULES
     assert "salvage" in sv.RUNNER_HOOKS
+
+
+def test_the_convo_quality_line_counts_only(monkeypatch):
+    build_world()
+    sv.scan(NOW, backfill=False)
+    cv.may_send("pat.example@gmail.com", "email", "reply", "Hi Pat,\n\nThanks again. What would the seller need to net, all cash?",
+                "14 Example St", NOW)
+    q = cv.quality(NOW, hours=24 * 10)
+    assert q["reask_blocked"] >= 1 and q["annoyed"] >= 1 and q["plan_hopeless"] >= 1
+    line = cv.quality_line(NOW)
+    assert line.startswith("[CONVO-QUALITY] answered within 45 min") and "@" not in line and "Example" not in line
+    from engine import digest_header
+    assert "CONVO QUALITY" in [n for n, _f in digest_header.SECTIONS]
