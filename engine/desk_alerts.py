@@ -34,6 +34,7 @@ IMMEDIATE = {
     "CALL-OWED": "CALL-NOW",                # v6.1: a counterparty asked for a call: stays in the digest until logged done
     "AI-BUDGET": "AI-BUDGET",               # v6.2: a reply the AI budget / API could not write: template draft queued
     "UNANSWERED": "UNANSWERED",             # v6.2: human replies with no answer and no draft for 45+ minutes
+    "SUPPLY-LOW": "SUPPLY-LOW",             # v6.2c-2: under 1 sending day of never-e-mailed leads queued
 }
 ROUTINE = {"DEAL-REPLY", "PARTNER-REPLY", "CALL-NOW", "REVIEW", "TELNYX_10DLC_APPROVED",
            "URGENT_CALL_REQUIRED", "MANUAL_SMS_BATCH", "AI-DIGEST", "APPROVE-REPLY", "AUTOPILOT-WARN"}

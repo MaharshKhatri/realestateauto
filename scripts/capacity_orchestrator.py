@@ -84,7 +84,13 @@ def sent_today(st: dict[str, Any], now: datetime) -> int:
 
 
 def night_target(st: dict[str, Any], now: datetime) -> int:
-    return max(NIGHT_FLOOR, math.ceil(NIGHT_MULTIPLE * ceiling(st, next_send_day(now))))
+    from engine import supply                                   # v6.2c-2: 3 sending days of never-e-mailed leads
+    return max(NIGHT_FLOOR, math.ceil(NIGHT_MULTIPLE * ceiling(st, next_send_day(now))), supply.target(ceiling(st, next_send_day(now))))
+
+
+def day_target(st: dict[str, Any], now: datetime) -> int:
+    from engine import supply
+    return max(DEAL_FLOOR, 2 * ceiling(st, now), supply.target(ceiling(st, next_send_day(now))))
 
 
 def read_json(path: Path, default: Any) -> Any:
@@ -302,7 +308,7 @@ def decide(now: datetime, status: dict[str, Any], *, eligible: int, st: dict[str
     """The one thing to do now (pure: no side effects)."""
     kind = shift(now)
     remaining = max(0, ceiling(st, now) - sent_today(st, now))
-    target = night_target(st, now) if kind == "NIGHT" else max(DEAL_FLOOR, 2 * ceiling(st, now), remaining)
+    target = night_target(st, now) if kind == "NIGHT" else max(day_target(st, now), remaining)
     blitz = hungry_blitz(now)
     plan: dict[str, Any] = {"shift": kind, "target": target, "remaining_today": remaining, "action": "idle"}
     if blitz:
@@ -343,7 +349,7 @@ def tick(now: datetime) -> dict[str, Any]:
         status["sms"] = refill_sms(now)
     st = na.load_state()
     kind = shift(now)
-    goal = night_target(st, now) if kind == "NIGHT" else max(DEAL_FLOOR, 2 * ceiling(st, now))
+    goal = night_target(st, now) if kind == "NIGHT" else day_target(st, now)
     eligible = eligible_now(now, max(goal, 1))
     if eligible is None:
         eligible = int(status.get("eligible") or 0)
@@ -397,6 +403,9 @@ def tick(now: datetime) -> dict[str, Any]:
         from engine import free_lead_sourcing as fls
         p_res2 = fls.refill_partners(now, target=PARTNER_TARGET, min_floor=PARTNER_FLOOR)
         status["eligible_partners"] = int(p_res2.get("eligible_after") or status["eligible_partners"])
+    from engine import supply                                   # v6.2c-2: days of fresh supply; [SUPPLY-LOW] under 1 day
+    status["supply"] = supply.summary(int(status.get("eligible") or 0), ceiling(st, next_send_day(now)))
+    supply.alarm(status["supply"], now)
     if _since(status, "credits_at", now) >= timedelta(hours=1):
         status["credits"] = verifier_credits()
         status["credits_at"] = na.utc_iso(now)

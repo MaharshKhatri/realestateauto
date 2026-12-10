@@ -64,7 +64,7 @@ def test_ali_floor_and_listing_photos_are_not_reasked(ai):
     assert ai.mod.distinct_questions(proposed, [], known) == "Hi Ali,\n\nWould Friday at 2 PM work for a walkthrough?"
     body = ai.hub.na._warm_followup_body({"street": "21 W Dunbar Rd", "agent_name": "Ali Sweazy"},
                                          1, "OH", None, now=MON_10, history=[{"text": text}])
-    assert "seller's price" in body and "walkthrough?" in body
+    assert "seller's price" in body and "recorded phone video" in body and "walkthrough?" not in body   # v6.2c-2: never a live time
     assert "net?" not in body and "pictures?" not in body
 
 

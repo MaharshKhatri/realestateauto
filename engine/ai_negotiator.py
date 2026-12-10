@@ -1202,10 +1202,15 @@ def packet_ready_to_sign(c: Ctx, decision: dict[str, Any], derived: Derived, fac
     return subject, body
 
 
+def walkthrough_policy_line(c: "Ctx") -> str:
+    from engine import walkthrough_policy
+    return walkthrough_policy.line({**(c.deal or {}), **(c.item or {})})
+
+
 def call_lines(c: Ctx, first: str) -> list[str]:
     return [f"1. Open: \"Hi {first}, this is Maharsh Khatri. I e-mailed you about {c.street}. I'm a private investor buying as a principal, not a licensed agent. Do you have two minutes?\"",
             "2. Ask what is driving the call: the number, a question, or access. Listen first and write it down.",
-            "3. Condition and access: vacant or occupied, and a 5-minute video walkthrough (nobody visits in person).",
+            "3. Condition and access: vacant or occupied, and a short recorded phone video of each room and the systems (never a live walkthrough or FaceTime).",
             "4. Number: do not state one. Say: \"I'll send my written, non-binding number today after the video.\"",
             "5. Close: thank them, confirm the best e-mail, and say the written offer follows subject to a written purchase agreement, inspection and review."]
 
@@ -1671,10 +1676,7 @@ def _fallback(c, verdict, rng, *, always=True):
         reply = f"I have the seller's number for an as-is cash review. {walk}"
     elif access:
         if re.search(r"\bvideo\b", c.core, re.I):
-            next_week = re.search(r"\bnext week\b", c.core, re.I)
-            video_date = c.now + timedelta(days=7) if next_week else c.now
-            video_time = walkthrough_time(video_date, {**c.deal, **c.item, "state": c.state})
-            walk = f"Would {video_time} work for a video walkthrough?"
+            walk = walkthrough_policy_line(c)                 # v6.2c-2: a recorded video, never a live call at a set time
         reply = f"Thanks for the walkthrough details. {walk}"
     elif verdict.scenario in ("NO_ASSIGNMENTS", "POF_REQUEST", "TITLE_LIEN"):
         reply = an.compose(verdict.scenario, state=c.state, first=first, street=c.street).split("\n\n", 1)[1]

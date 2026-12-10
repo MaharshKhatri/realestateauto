@@ -59,9 +59,14 @@ def _unanswered(now: datetime) -> list[str]:
     return ["=== " + rows[0] + " ==="] + rows[1:]
 
 
+def _supply(now: datetime) -> list[str]:
+    from engine import free_lead_sourcing, supply
+    return ["=== FRESH SUPPLY ===", supply.line(free_lead_sourcing._orchestrator_status() or {})]
+
+
 SECTIONS: tuple[tuple[str, Callable[[datetime], list[str]]], ...] = (
     ("BUYERS FIRST", _buyers), ("MAILBOXES", _mailboxes), ("TEXTS", _texts), ("CALLS YOU OWE", _calls),
-    ("AI BUDGET", _budget), ("UNANSWERED", _unanswered))
+    ("AI BUDGET", _budget), ("UNANSWERED", _unanswered), ("FRESH SUPPLY", _supply))
 
 
 def build(now: datetime, *, sections: tuple[tuple[str, Callable[[datetime], list[str]]], ...] | None = None) -> str:

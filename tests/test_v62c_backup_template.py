@@ -44,9 +44,9 @@ def test_a_legal_footer_never_makes_it_a_backup(na):
     assert "cash backup" not in body(na, [{"text": footer}])
 
 
-def test_the_first_bump_is_unchanged(na):
+def test_the_first_bump_asks_for_a_recorded_video_never_a_live_walkthrough_time(na):
     out = body(na, [], bump=1)
-    assert "walkthrough?" in out and "cash backup" not in out
+    assert "recorded phone video" in out and "cash backup" not in out and "walkthrough?" not in out
 
 
 def test_the_dispo_brain_no_longer_calls_dispatch_with_a_signature_that_does_not_exist():

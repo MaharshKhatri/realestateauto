@@ -4994,7 +4994,7 @@ HOOK_MODULES = ("engine/ceo_negotiator.py", "engine/ceo_research_tools.py", "eng
                 "engine/public_data_enricher.py", "engine/free_lead_sourcing.py", "scripts/sms_followups.py", "engine/priority_directives.py",
                 "engine/money_sheet.py", "engine/desk_digest.py", "engine/money_safety.py", "engine/call_transcripts.py",
                 "engine/buyer_targets.py", "engine/unsent_drafts.py", "engine/unanswered.py",
-                "engine/routine_ingest.py")
+                "engine/routine_ingest.py", "engine/reply_teasers.py")
 HOOKS: dict[str, dict[str, Any]] = {
     "brain_30m": {"regime": "business", "every": 30},
     "emd_check": {"regime": "business", "every": 60},
@@ -5013,6 +5013,7 @@ HOOKS: dict[str, dict[str, Any]] = {
     "unsent_drafts": {"regime": "business", "every": 10},       # v6.1: [UNSENT-DRAFT] after 30 minutes
     "unanswered": {"regime": "any", "every": 10},               # v6.2: [UNANSWERED] (the hook itself keeps to reply hours, 8 AM-8 PM every day)
     "routine_ingest": {"regime": "any", "every": 15},           # v6.2 step 8: [ROUTINE-LEADS] / [ROUTINE-BUYERS] self-mails, appended HELD
+    "reply_teasers": {"regime": "any", "every": 10},            # v6.2c-2: an agent replied -> no-address teaser to the top 10 buyers, once
 }
 STRATEGY_WINDOW = timedelta(minutes=90)
 HOOKS_ENABLED = True                    # tests turn it off
@@ -5098,7 +5099,7 @@ def _warm_second_bump(street: str, facts: dict[str, Any], history=()) -> str:
 
 def _warm_followup_body(rec: dict[str, Any], bump_num: int, state: str, account: Account | None,
                         *, now: datetime | None = None, history=()) -> str:
-    from engine import ai_negotiator, deal_ledger
+    from engine import deal_ledger
 
     from engine import reply_brain
     signed = ""
@@ -5117,12 +5118,12 @@ def _warm_followup_body(rec: dict[str, Any], bump_num: int, state: str, account:
         facts = {**(deal.get("facts") or {})}
         for row in history:
             facts.update(deal_ledger.facts(str(row.get("text") or row.get("body") or "")))
-        when = ai_negotiator.walkthrough_time(now or now_et(), {**rec, **deal, "state": state})
         lead = f"I can move quickly on {street} with an as-is cash close."
         if facts.get("price_floor"):
             lead = f"I've noted the seller's price on {street} and can move quickly if the numbers work."
         if bump_num == 1:
-            step = f"{lead} Would {when} work for a walkthrough?"
+            from engine import walkthrough_policy                     # v6.2c-2: no time proposed with nobody to walk it, never live video
+            step = f"{lead} {walkthrough_policy.line({**rec, **deal, 'state': state})}"
         else:
             step = _warm_second_bump(street, facts, history)
     text = f"Hi {first},\n\n{step}"
@@ -5978,8 +5979,13 @@ def tick_priority_desk(now, st):
     result = {"offers": offer_letter.send_pending(now, limit=11)}
     desk_dispatch.reconcile_metro(now)
     local = now.astimezone(ET)
+    hunt_only = False
     if local.weekday() >= 6 or not (8, 30) <= (local.hour, local.minute) < (17, 30):
-        return result
+        # v6.2c-2 item 2: an UNDER_CONTRACT / BUYER_HUNT deal's buyer pitches keep draining 8 AM-8 PM every day (each deal's local hours are
+        # checked again in dispatch); the per-mailbox caps, the mailbox gap and the fleet gap are unchanged
+        if not (8 <= local.hour < 21 and desk_dispatch.pending_hunt_pitches()):
+            return result
+        hunt_only = True
     if wake_hold(st, now) or restore_hold(now) or history_rolled_back(st) or not disk_ok():
         return result
     st = load_state()
@@ -5994,8 +6000,8 @@ def tick_priority_desk(now, st):
                and reads[a.id]["healthy"] and not pause_active(st, now, a.id) and mailbox_pool.ready(a, st, now)
                and read_since_wake(st, a.id, now)
                and (parse_iso(acct_state(st, a.id).get("next_send_after")) or now) <= now]
-    if choices and any(a.get("kind") == "metro_pitch" and a.get("status") == "pending"
-                       for d in deal_ledger.doc()["deals"].values() for a in d.get("actions", {}).values()):
+    if choices and (hunt_only or desk_dispatch.pending_hunt_pitches() or any(a.get("kind") == "metro_pitch" and a.get("status") == "pending"
+                       for d in deal_ledger.doc()["deals"].values() for a in d.get("actions", {}).values())):
         verified = []
         for account in choices:
             try:
@@ -6008,7 +6014,7 @@ def tick_priority_desk(now, st):
             if used[account.id] < caps[account.id]:
                 verified.append(account)
         if verified:
-            result["metro"] = desk_dispatch.dispatch(now, verified, st, used, caps, metro_only=True)
+            result["metro"] = desk_dispatch.dispatch(now, verified, st, used, caps, metro_only=True, hunting_only=hunt_only)
     return result
 
 

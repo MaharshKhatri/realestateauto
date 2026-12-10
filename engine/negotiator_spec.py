@@ -164,7 +164,7 @@ COPY_LINES = {
     "pof_line": "I don't send a proof-of-funds letter before we have a signed agreement; the buyer's funds are shown to the title company before closing, and the agreement lets the seller cancel if they aren't.",
     "pof_line_with_letter": "A proof-of-funds letter for this address from my transactional lender is available once we agree on terms.",
     "assign_line": "I'm an investor buying as a principal, not an agent. My written agreement may be assigned to another investor before closing, and it says so in writing; the seller receives the full contract price either way.",
-    "walk_line": "I start with the photos or a short video walkthrough; if we agree on terms, an inspector or the investor who may take over the agreement walks it during the inspection period.",
+    "walk_line": "I start with the photos or a short recorded video walkthrough; if we agree on terms, an inspector or the investor who may take over the agreement walks it during the inspection period.",
     "unrepresented_line": "I'm an unrepresented buyer buying as a principal, so you don't need to take me on as a client, and I'm not asking for any part of your commission.",
     "busy_line": "I'm tied up in property reviews most of the day, so e-mail is the fastest way to reach me.",
     "close_days_text": "21 to 30 days after the inspection period, or on the seller's preferred date",

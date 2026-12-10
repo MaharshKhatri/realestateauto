@@ -1533,7 +1533,7 @@ def sched_setup(ai_, mailbox="pool2"):
 def test_a_scheduled_manual_reply_waits_for_its_time_then_goes_out_once_from_the_owning_mailbox(ai):
     ai.hub.an.set_mode("shadow_approval")
     m, io = sched_setup(ai)
-    body = ai.hub.mh.finalize_body("Hi Mira,\n\nYes, a 5-minute video walkthrough Tuesday or Wednesday works.", state="MI", account=io.account("pool2"))
+    body = ai.hub.mh.finalize_body("Hi Mira,\n\nYes, a short recorded phone video by Tuesday or Wednesday works.", state="MI", account=io.account("pool2"))
     when = datetime(2026, 11, 28, 8, 5, tzinfo=ET)
     entry = ai.hub.an.schedule_reply(m, body, when.astimezone(UTC))
     assert entry["id"] == 1 and ai.hub.an.schedule_reply(m, body, when.astimezone(UTC))["id"] == 1

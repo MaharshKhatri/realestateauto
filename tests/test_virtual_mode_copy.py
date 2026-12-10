@@ -7,7 +7,7 @@
    block script, the battle cards, the virtual inspector's requests and the contract documents.
 2. The standard virtual language appears where a walkthrough is mentioned: to a listing agent "a local partner investor or
    a third-party field inspector" (or "my local acquisition partner" only when the vault has a verified partner that walks
-   properties) and a quick 5-minute FaceTime / video walkthrough; to a buyer "Our walkthrough window is confirmed for <day
+   properties) and a short recorded phone video (never FaceTime, v6.2c-2); to a buyer "Our walkthrough window is confirmed for <day
    and time>. Let me know if you or your contractor can walk it on-site during that slot."
 3. A source-level scan of every string in the code base, with a small allowlist file (virtual_mode_allowlist.txt), so a
    future template cannot bring the phrases back.
@@ -88,7 +88,7 @@ BAD_EXAMPLES = ["I'll meet you there", "See you at 2", "I'm walking it", "we're 
 GOOD_EXAMPLES = [hc.buyer_walk_line("Thursday at 2:00 PM"), hc.walk_sentence(), hc.agent_showing_line(),
                  hc.walk_sentence(True), "I'll walk through the numbers with you", "What does the seller need to walk away with?",
                  "I'm tied up in meetings and property reviews most of the day", "Could you send a 3-minute video walk-through?",
-                 "we could do a quick 5-minute FaceTime / video walkthrough"]
+                 "the seller can send a short recorded phone video of each room"]
 
 
 def hits(*texts: str | None) -> list[str]:
@@ -137,7 +137,7 @@ def test_lint_flags_physical_attendance_so_ai_written_copy_is_rejected():
 def test_the_standard_language_is_exactly_the_operators_wording():
     assert hc.WALKER == "a local partner investor or a third-party field inspector"
     assert hc.VERIFIED_WALKER == "my local acquisition partner"
-    assert "quick 5-minute FaceTime / video walkthrough" in hc.walk_clause()
+    assert "short recorded phone video of each room" in hc.walk_clause() and "FaceTime" not in hc.walk_clause()   # v6.2c-2
     assert hc.walk_clause().startswith("a local partner investor or a third-party field inspector can walk it during the "
                                        "inspection period")
     assert hc.walk_clause(True).startswith("my local acquisition partner will walk the property")
@@ -386,7 +386,8 @@ def test_buyer_and_seller_invites_and_virtual_requests(db, operator):
     msgs = vi.request_messages("1 Test St, Newark", "seller")
     for text in msgs.values():
         assert_virtual(text)
-    assert "FaceTime" in msgs["sms_owner"] and "FaceTime" in msgs["email"]
+    assert "recorded phone video" in msgs["sms_owner"] and "recorded phone video" in msgs["email"]      # v6.2c-2: never FaceTime
+    assert "FaceTime" not in msgs["sms_owner"] + msgs["email"]
     assert_virtual(vi.request_messages("1 Test St, Newark", "agent")["sms_agent"])
     # remote disposition: the access request to the agent / seller and the invite to a matched buyer
     assert_virtual(dp.access_request(lead, "seller"), dp.access_request(lead, "agent"))

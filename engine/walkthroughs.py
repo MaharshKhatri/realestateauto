@@ -8,12 +8,12 @@ git-ignored) and runs the rescue:
    ledger, becomes a row: proposed (we offered, no yes yet) or confirmed (they said yes, or named their own time).
 2. tick(): before T-20h each open slot is offered to matched buyers in that metro (a redacted teaser behind the "Confirmed" gate, asking
    them to walk it at that slot). A buyer who books the slot becomes the walker (set_walker) and the agent gets the buyer's first name and
-   arrival window. With no walker at T-20h, ONE text to the agent offers a FaceTime video walk or the same time Monday (RESCUE). One
-   reschedule per house: a second miss offers the video walk only (VIDEO_ONLY).
-3. on_agent_reply(): their answer to the rescue text: "video" closes it as a video walk; "Monday" moves the slot and the buyer fill starts
+   arrival window. With no walker at T-20h, ONE text to the agent asks for a recorded video or the same time Monday (RESCUE). One
+   reschedule per house: a second miss asks for the recorded video only (VIDEO_ONLY).
+3. on_agent_reply(): their answer to the rescue text: "video" closes it as a recorded video; "Monday" moves the slot and the buyer fill starts
    again.
-4. walk_ask(): what every SMS / e-mail answer says instead of proposing an in-person slot with no walker: the video walk by default, and
-   "my buyer can walk it Mon-Fri" only when a buyer in that metro is on file.
+4. walk_ask(): what every SMS / e-mail answer says instead of proposing an in-person slot with no walker: the recorded video by default, and
+   "my cash buyer can walk it on the lockbox" only when a buyer in that metro is on file.
 
 Nothing here signs or binds anything. Texts go through sms_transport.send_reply (the agent's own live thread: every gate, debounce and
 brake) and buyer e-mails through the deal ledger's action queue (desk_dispatch: the cold-mail gates).
@@ -33,13 +33,13 @@ from typing import Any
 RULE = True                         # tests written before v5.7 pin this off (tests/conftest.py)
 RESCUE_HOURS = 20
 ARRIVAL_MINUTES = 15
-VIDEO_ASK = "Could we do a quick FaceTime video walk of it? That's usually the fastest way for me to firm up an as-is cash number."
-BUYER_ASK = "My buyer can walk it Mon-Fri; what works for access? A quick FaceTime video walk works too."
-RESCUE = ("Something came up on my side for {day}. Could we do a quick FaceTime video walk instead, "
-          "or move to Monday at the same time?")
-VIDEO_ONLY = "I can't make the in-person time work after all. Could we do a quick FaceTime video walk instead?"
+# v6.2c-2 (operator 2026-12-10): never a live walkthrough, FaceTime included: a RECORDED video, or our cash buyer on the lockbox.
+from engine.walkthrough_policy import VIDEO_ONLY_LINE as VIDEO_ASK, VIDEO_OR_BUYER_LINE as BUYER_ASK, VIDEO_THANKS  # noqa: E402,F401
+RESCUE = ("Something came up on my side for {day}. Could the seller send a short recorded phone video of each room plus the roof, "
+          "furnace, water heater and basement instead, or move it to Monday at the same time?")
+VIDEO_ONLY = ("My buyer can't make that time after all. Could you send a short recorded phone video of each room plus the roof, furnace, "
+              "water heater and basement instead?")
 WALKER_TEXT = "My buying partner{first} will walk it {when}, arriving between {start} and {end}. Thanks for setting it up."
-VIDEO_THANKS = "Great, thank you. What's the best time today or tomorrow for the FaceTime walk?"
 MONDAY_THANKS = "Thanks, Monday at {time} it is. I'll confirm who's coming before then."
 
 _SLOT_OUT = re.compile(r"\b(monday|tuesday|wednesday|thursday|friday|tomorrow)\s+at\s+(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*(am|pm)\b", re.I)

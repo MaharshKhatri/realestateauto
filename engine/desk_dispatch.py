@@ -13,11 +13,40 @@ def engaged(deal):
                for b in deal.get("buyers", {}).values())
 
 
-def candidates(deals):
-    return sorted(((a.get("lane", 0), -float(d.get("ev", 0)), d["id"], a["id"])
-                   for d in deals.values() if d.get("stage") not in ("DEAD","ASSIGNED_CLOSED")
-                   for a in d.get("actions", {}).values() if a["status"] == "pending"
-                   and not (a["kind"] == "pitch" and engaged(d) >= 3)))
+HUNT_PITCH_KINDS = {"pitch", "metro_pitch"}
+
+
+def hunting(deal):
+    """v6.2c-2 item 2: an accepted / UNDER_CONTRACT / BUYER_HUNT deal: its buyer pitches skip the 1-in-3 metro share and drain from the pool
+    mailboxes 8 AM-8 PM (the deal's local time) every day until every matched buyer is reached."""
+    from engine import buyer_targets
+    return buyer_targets.under_contract(deal)
+
+
+def candidates(deals, *, hunting_only=False):
+    """Pending actions in send order. A hunting deal's buyer pitches go first (lane -1) and are not capped at 3 engaged buyers: every
+    matched buyer is reached."""
+    rows = []
+    for d in deals.values():
+        if d.get("stage") in ("DEAD", "ASSIGNED_CLOSED"):
+            continue
+        hunt = hunting(d)
+        if hunting_only and not hunt:
+            continue
+        for a in d.get("actions", {}).values():
+            if a["status"] != "pending" or (a["kind"] == "pitch" and engaged(d) >= 3 and not hunt):
+                continue
+            if hunting_only and a["kind"] not in HUNT_PITCH_KINDS:
+                continue
+            lane = -1 if hunt and a["kind"] in HUNT_PITCH_KINDS else a.get("lane", 0)
+            rows.append((lane, -float(d.get("ev", 0)), d["id"], a["id"]))
+    return sorted(rows)
+
+
+def pending_hunt_pitches(deals=None):
+    deals = deal_ledger.doc()["deals"] if deals is None else deals
+    return sum(1 for d in deals.values() if d.get("stage") not in ("DEAD", "ASSIGNED_CLOSED") and hunting(d)
+               for a in d.get("actions", {}).values() if a.get("status") == "pending" and a.get("kind") in HUNT_PITCH_KINDS)
 
 
 METRO_SHARE = 3          # v5.6: a metro buyer pitch takes at most 1 of every 3 cold slots
@@ -37,7 +66,7 @@ def metro_share_block(state, now):
     return "metro_share_1_in_3" if any(is_metro(r) for r in recent) else ""
 
 
-def cold_send_block(dest, state, now, *, metro=False):
+def cold_send_block(dest, state, now, *, metro=False, hunt=False):
     """The cold-mail send-time checks every buyer pitch passes (v5.6): the global stop list, the deliverability shield
     (role / relay / risky domains), a dead domain in DNS, the address verifier, and the metro share of cold slots."""
     from engine import cold_guard
@@ -50,7 +79,7 @@ def cold_send_block(dest, state, now, *, metro=False):
         return "dead_domain: " + why
     if na.recipient_verdict({"to": dest}) != na.VERDICT_SAFE:
         return "recipient_not_verified"
-    if metro and (why := metro_share_block(state, now)):
+    if metro and not hunt and (why := metro_share_block(state, now)):     # v6.2c-2: a hunting deal's pitches skip the 1-in-3 share
         return why
     return ""
 
@@ -87,17 +116,18 @@ def reconcile_metro(now):
                     finish(deal["id"], action["id"], "pending", mid, action["mailbox"], now)
 
 
-def dispatch(now, accounts, state, used, caps, *, metro_only=False):
+def dispatch(now, accounts, state, used, caps, *, metro_only=False, hunting_only=False):
     if not deal_ledger.path().exists():
         return None
     na = _na()
     deals = deal_ledger.doc()["deals"]
-    for _, _, key, aid in candidates(deals):
+    for _, _, key, aid in candidates(deals, hunting_only=hunting_only):
         d = deals[key]
         a = d["actions"][aid]
+        hunt_pitch = a["kind"] in HUNT_PITCH_KINDS and hunting(d)
         dest = a["to"].lower()
         thread = a.get("thread") or {}
-        if metro_only and a["kind"] != "metro_pitch":
+        if metro_only and a["kind"] != "metro_pitch" and not hunt_pitch:
             continue
         if a["kind"] == "metro_pitch" and not kill_switches.allow("METRO_BLAST_ENABLED", f"metro pitch {aid}", LOGGER):
             continue
@@ -119,6 +149,8 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False):
             continue
         choices = sorted((acct for acct in accounts if not thread.get("mailbox") or acct.id == thread["mailbox"]),
                          key=lambda acct: used.get(acct.id, 0)/max(1,caps.get(acct.id,1)))
+        if hunt_pitch:                                              # v6.2c-2: hunting pitches leave from the pool mailboxes
+            choices = [acct for acct in choices if acct.id != "primary"]
         if not choices:
             continue
         account = next((x for x in choices if not cold or used.get(x.id, 0) < caps.get(x.id, 0)   # cold buyer mail uses the cold cap
@@ -134,7 +166,7 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False):
             continue
         if cold and not b:
             continue
-        if cold and cold_send_block(dest, state, now, metro=a["kind"] == "metro_pitch"):
+        if cold and cold_send_block(dest, state, now, metro=a["kind"] == "metro_pitch", hunt=hunt_pitch):
             continue
         if seller and not outreach_policy.seller_allowed(d["state"], now):
             continue

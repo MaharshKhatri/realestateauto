@@ -312,7 +312,7 @@ def busy_line() -> str:
 # WeGoLook is something arranged for the deal, never an account or partner we already have: Consumer Fraud Act).
 WALKER = "a local partner investor or a third-party field inspector"
 VERIFIED_WALKER = "my local acquisition partner"
-VIDEO_WALK = "a quick 5-minute FaceTime / video walkthrough"
+VIDEO_WALK = "a short recorded phone video of each room plus the roof, furnace, water heater and basement"   # v6.2c-2: never live
 FIELD_INSPECTION_FALLBACK = "a third-party field inspection (a service like WeGoLook) arranged for this deal"
 
 # First-person wording that says the operator is physically at, driving to or attending a property. "I'll walk through the
@@ -370,10 +370,10 @@ def attendance_words(*texts: str | None) -> str | None:
 def walk_clause(verified: bool = False, *, video: bool = True) -> str:
     """Who walks the property for a listing agent, and the video fallback, as one clause (no capital, no period):
     "a local partner investor or a third-party field inspector can walk it during the inspection period, or we could do a
-    quick 5-minute FaceTime / video walkthrough". `verified` = an active partner in the vault will walk properties;
+    short recorded phone video ..." (never a live call: walkthrough_policy). `verified` = an active partner in the vault will walk properties;
     `video=False` drops the fallback where the word budget is tight (the written Touch 2 and the fact-check note)."""
     who = f"{VERIFIED_WALKER} will walk the property" if verified else f"{WALKER} can walk it"
-    return f"{who} during the inspection period" + (f", or we could do {VIDEO_WALK}" if video else "")
+    return f"{who} during the inspection period" + (f", or the seller can send {VIDEO_WALK}" if video else "")
 
 
 def walk_sentence(verified: bool = False) -> str:
@@ -618,6 +618,8 @@ def lint(text: str, *, max_words: int = MAX_WORDS, sms: bool = False) -> list[st
     attend = attendance_words(text)
     if attend:
         problems.append(f"physical-attendance wording: {attend!r} (the operator works 100% remotely)")
+    from engine import walkthrough_policy                       # v6.2c-2: never a live walkthrough, FaceTime included
+    problems.extend(walkthrough_policy.problems(text))
     if re.search(r"(?i)\breply\s+(?:stop\b|\"no more\")", text) and sms:
         problems.append("opt-out boilerplate")
     if "**" in text or re.search(r"(^|\s)__\w", text) or re.search(r"^#{1,6}\s", text, re.M):

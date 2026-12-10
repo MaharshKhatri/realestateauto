@@ -1284,7 +1284,7 @@ def send_due(session_factory: Any = None, *, now: datetime | None = None, smtp_f
                 walk = hc.attendance_words(row.subject, row.body)
                 if walk and not blocked:
                     blocked = (f'physical-attendance wording "{walk}": use the standard virtual wording (a local partner '
-                               'investor or a third-party field inspector walks it, or a video walkthrough)')
+                               'investor or a third-party field inspector walks it, or a recorded video)')
                 if blocked:
                     _drop(s, row, "blocked", blocked)
                     continue
@@ -1804,7 +1804,7 @@ def answer_reply(session: Session, reply_id: int, text: str, *, stage: str | Non
     walk = hc.attendance_words(text, subject)
     if walk:
         raise AddressBlocked(f'physical-attendance wording "{walk}": use the standard virtual wording (a local partner '
-                             'investor or a third-party field inspector walks it, or a video walkthrough)')
+                             'investor or a third-party field inspector walks it, or a recorded video)')
     subj = r.subject or "Re:"
     if subject and subject.strip():
         # a sealed note's own subject (2026-11-16: "a brand-new e-mail, not buried in the 7-message thread")

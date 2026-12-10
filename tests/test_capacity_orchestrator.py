@@ -43,7 +43,7 @@ def test_shifts():
 def test_refill_targets_follow_day_and_night_capacity(world, monkeypatch):
     assert co.night_target({}, at(22)) == 600
     monkeypatch.setattr(na,"account_cap",lambda a,st,now:200 if a.primary else 110)
-    assert co.night_target({},at(22)) == 775
+    assert co.night_target({},at(22)) == 930          # v6.2c-2: 3 sending days of fresh leads (3 x 310; was 2.5 x = 775)
     assert co.next_send_day(at(22,day=5)).weekday() == 0
 
 
