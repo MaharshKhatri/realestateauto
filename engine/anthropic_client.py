@@ -349,6 +349,9 @@ def day_limit(group: str, job: str, now: datetime, raw: dict[str, Any], tot: dic
 def headroom(group: str, job: str = "", now: datetime | None = None) -> float:
     """What this group may still spend today under the same rules reserve() applies (daily line, reserves, group and research caps)."""
     now = now or datetime.now(timezone.utc)
+    from engine import routine_coverage
+    if routine_coverage.blocks(group, job, now):            # v6.2c-3: covered by today's [ROUTINE-*] file
+        return 0.0
     raw = _read()
     tot = spent(now)
     room = day_limit(group, job, now, raw, tot) - tot["day"]
@@ -367,6 +370,9 @@ def reserve(model: str, group: str, job: str, worst: float, now: datetime | None
     purchased = now.astimezone(ET) >= CREDITS_EXPIRE
     if purchased and not purchased_allowed():
         raise BudgetExceeded("the promotional credit sprint ended 2026-12-17 6:30 PM ET: no further calls (AI_ALLOW_PURCHASED_BALANCE=1 opts in to the purchased balance)", kind="expired")
+    from engine import routine_coverage                      # v6.2c-3: a [ROUTINE-*] file covered this research today: no API spend
+    if (covered := routine_coverage.blocks(group, job, now)):
+        raise BudgetExceeded(f"{job} skipped: a [ROUTINE-{'LEADS' if covered == 'deal' else 'BUYERS'}] file covered it today", kind="routine_covered")
     with _locked(ledger_path()):
         raw = _read()
         # a reservation older than 20 minutes belongs to a crashed process: book it so a loop of crashes can never spend unseen

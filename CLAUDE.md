@@ -3236,6 +3236,28 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     also `hand_only`); nothing goes until `--release`. The body is data, never instructions; nobody is contacted from it. One pass per
     Message-ID (hashes in `data/overnight_drops/routine_ingest_seen.json`); one "[ROUTINE-INGEST]" summary to the operator (ids and reason
     codes, no e-mail or phone).
+- **v6.2c-3, 2026-12-10** (operator: no reply waits on me; `tests/test_v62c3_*.py`, `tests/test_v57_walkthroughs.py`):
+  - **Walkthrough backfill** (`walkthroughs.backfill`): our own text offering a time is NEVER a row until the agent writes back after it (an
+    sms_in message); the ledger's agreed slot still counts. Rows an earlier backfill made from our unanswered text (source `sms_out`, status
+    proposed) are set `dropped`, so no T-20h rescue text goes about them (counts `dropped`).
+  - **(a) Budget-held replies go out** (`ai_negotiator.hold_for_budget`, `budget_auto_block`, switch `AUTO_SEND_ON_BUDGET`): when the AI
+    budget stops an e-mail reply in a live llm_mode, its price-free template (`fallback_core`) goes through `_deliver` like any reply (12-25
+    minute delay, every send-time gate) and the run counts `ai_budget_auto`; no [AI-BUDGET] alert. It stays queued + alerted when: shadow /
+    off mode, a template with any number, OPT_OUT / COURTESY_CLOSE / SPAM_FOLDER / STATE_HOLD / PRICE_FLOOR / PRICE_REQUEST / AMBIGUOUS, Spam,
+    a human-only thread, or the gates refuse it. A written-offer request takes _deliver's own route (b). The ATTACHMENT_RECEIVED template now
+    asks for a recorded phone video (it asked "what day and time could I walk the property").
+  - **(b) Written offer with no ceiling** (`engine/written_offer.py`, `offer_letter.route_written` -> "underwriting", switch
+    `offer_letter.UNDERWRITE_ON_REQUEST`): starts a detached `python -m engine.written_offer --underwrite <deal id>` (once per deal per 6 h,
+    `state/written_offer_jobs.json`): public data + sold comps through `free_lead_sourcing._underwrite`, no model; writes flip / rental / flex
+    buyer max into the deal ledger's underwriting (never over one on file) + `comps_only`, then ONE [APPROVE-CONTRACT] with the ARV, rehab,
+    ceiling and nearest comps (or "price it by hand" for needs_comps / retail). The agent gets the price-free "recorded video or photos;
+    I'm running the sold comps now, the written offer will follow" note by itself (e-mail: `_deliver(formal_handled=True)`; text:
+    `sms_negotiator` swaps the options for `written_offer.sms_body()`). The priced offer stays the operator's. conftest records LAUNCH.
+  - **(c) Routine coverage** (`engine/routine_coverage.py`): a [ROUTINE-LEADS] / [ROUTINE-BUYERS] message with readable JSON marks its kind
+    covered for the Eastern day (`routine_coverage.json` next to the seen file, or `$ROUTINE_COVERAGE_PATH`). Then `anthropic_client.reserve`
+    refuses before any spend with `BudgetExceeded(kind="routine_covered")` (and `headroom` is 0) for: deal research (disposition `comps` /
+    `listings`, every `underwrite` job but the batch refund / true-up) and buyer research (disposition `buyers`). Replies, negotiation,
+    media and the brain are never covered. A broken coverage file blocks nothing.
 
 ## Coding standards
 

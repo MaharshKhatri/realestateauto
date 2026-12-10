@@ -120,6 +120,7 @@ def test_no_wholesalers_and_our_cancellation_stay_dead(desk):
 # -- item 9: a written / formal offer request ----------------------------------------------------------------------------------------
 def test_a_formal_offer_request_alerts_the_operator_when_no_letter_goes(desk, monkeypatch):
     monkeypatch.delenv("AUTO_LOI_ENABLED", raising=False)
+    monkeypatch.setattr(offer_letter, "UNDERWRITE_ON_REQUEST", False)   # the alert path (v6.2c-3's underwrite-first path: test_v62c3_written_offer.py)
     deal = {"id": "d9", "street": "9 Example Rd", "state": "OH"}
     assert offer_letter.route_written(deal, "Please send a formal offer so I can present it.", None, NOW) == "AUTO_LOI_ENABLED is off"
     assert desk[0][0] == "APPROVE-CONTRACT" and "formal / written offer" in desk[0][2]

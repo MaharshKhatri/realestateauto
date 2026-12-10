@@ -15,6 +15,14 @@ from engine import desk_alerts
 UTC = timezone.utc
 
 
+@pytest.fixture(autouse=True)
+def _hold_path(monkeypatch):
+    """These pin the v6.2 hold path (shadow / human scenarios still use it). v6.2c-3's automatic template send has its own tests in
+    tests/test_v62c3_budget_auto_send.py."""
+    from engine import ai_negotiator
+    monkeypatch.setattr(ai_negotiator, "AUTO_SEND_ON_BUDGET", False)
+
+
 @pytest.fixture()
 def alerts(monkeypatch):
     seen: list[tuple[str, str, str]] = []

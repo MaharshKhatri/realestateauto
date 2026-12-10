@@ -449,7 +449,8 @@ TEMPLATES: dict[str, Callable[[str, str, str], str]] = {
                                                     "In the meantime, could you send interior photos or a short video, and tell me the age of the roof, furnace and plumbing and whether it is occupied?"),
     "PRICE_REQUEST": lambda first, street, state: _tpl(first, "Thanks for asking. I want to run the numbers carefully before I put an offer in writing. "
                                                       "Could you share what the seller needs to net, and the condition of the roof, furnace and plumbing?"),
-    "ATTACHMENT_RECEIVED": lambda first, street, state: _tpl(first, "Thanks for sending the materials. What day and time could I walk the property to firm up an as-is cash number?"),
+    "ATTACHMENT_RECEIVED": lambda first, street, state: _tpl(first, ("Thanks for sending the materials. Could the seller also send a short recorded phone video of each room plus the roof, "
+                                                                       "furnace, water heater and basement, so I can firm up an as-is cash number?")),
     "BUYER_REPLY": lambda first, street, state: _tpl(first, "Thanks for getting back to me. So I can send the right deals, what is your buy box (areas, price range and rehab level) "
                                                     "and how quickly can you close?"),
     "NO_ASSIGNMENTS": lambda first, street, state: _tpl(first, "Understood, and thank you for being direct. If the seller would consider a direct purchase by me, or by an entity I name "

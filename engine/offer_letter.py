@@ -63,14 +63,24 @@ FORMAL = re.compile(
     r"(?:signed|official) offer|offer (?:on|in) (?:a |the )?(?:form|contract|purchase agreement))\b", re.I)
 
 
+UNDERWRITE_ON_REQUEST = True                                          # v6.2c-3 (b); tests of the older alert-only path pin it off
+
+
 def route_written(deal, text, price, now, *, enqueued=""):
     """v6.0 item 9: a request for a formal / written offer goes to the offer-letter path (`enqueued` = its id) or, when no letter can go
     (AUTO_LOI off, no price, above the ceiling, double close only ...), to one [APPROVE-CONTRACT] alert for the operator. Never a fact
-    question. -> "" (not a written request), "letter" or the reason the operator was alerted."""
+    question. -> "" (not a written request), "letter", "underwriting" (no ceiling: comps-only underwriting started, see
+    engine.written_offer) or the reason the operator was alerted."""
     if not FORMAL.search(str(text or "")):
         return ""
     if enqueued:
         return "letter"
+    from engine import offer_ladder, written_offer
+    if UNDERWRITE_ON_REQUEST and deal.get("id") and not offer_ladder.compute(deal).ok:
+        # v6.2c-3 (b): no ceiling yet: comps-only underwriting starts now (its own [APPROVE-CONTRACT] carries the ceiling when it is done)
+        # and the agent gets the price-free "photos / video first, the written offer follows" answer
+        written_offer.start(deal, now)
+        return "underwriting"
     reason = ("AUTO_LOI_ENABLED is off" if not kill_switches.enabled("AUTO_LOI_ENABLED") else
               ineligible_reason(deal, text, price) or "letter not queued")
     label = ", ".join(str(deal.get(k)) for k in ("street", "city", "state") if deal.get(k)) or str(deal.get("id") or "deal")

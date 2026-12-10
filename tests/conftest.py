@@ -115,6 +115,21 @@ def db(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_written_offer_process(monkeypatch):
+    """v6.2c-3: a test never spawns the detached comps-only underwrite (engine.written_offer.LAUNCH records instead)."""
+    from engine import written_offer
+    launched: list[str] = []
+    monkeypatch.setattr(written_offer, "LAUNCH", launched.append)
+    return launched
+
+
+@pytest.fixture(autouse=True)
+def _scratch_routine_coverage(monkeypatch, tmp_path):
+    """v6.2c-3: each test gets its own [ROUTINE-*] coverage file, so a routine ingest in one test never blocks research in another."""
+    monkeypatch.setenv("ROUTINE_COVERAGE_PATH", str(tmp_path / "routine_coverage.json"))
+
+
+@pytest.fixture(autouse=True)
 def _no_real_wisconsin_counter(monkeypatch, tmp_path):
     """A test never reads the operator's real Wisconsin principal-deal counter (data/overnight_drops/wi_principal_deals.json)."""
     from engine import wi_deal_counter

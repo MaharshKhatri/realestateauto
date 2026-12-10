@@ -1821,7 +1821,7 @@ def handle(inb: an.Inbound, rec: dict[str, Any], verdict: an.Verdict, *, io: Any
             warn_budget_once(io, st, now, exc)
             if isinstance(exc, ac.BudgetExceeded):
                 # v6.2 step 1: never silent. A price-free template draft waits in the approval queue and ONE [AI-BUDGET] alert goes out.
-                return hold_for_budget(c, verdict, exc)
+                return hold_for_budget(c, verdict, exc, rng=rng)
         if c.mode in LIVE_MODES:
             out = _fallback(c, verdict, rng)
             if isinstance(exc, ac.ApiError) and out in (None, "ai_blocked"):
@@ -1831,12 +1831,48 @@ def handle(inb: an.Inbound, rec: dict[str, Any], verdict: an.Verdict, *, io: Any
         return "ai_fallback"
 
 
-def hold_for_budget(c: Ctx, verdict: an.Verdict, exc: BaseException) -> str:
-    """v6.2 step 1: the AI could not write this reply (budget or API). Queue the deterministic price-free draft, alert once, send nothing."""
+# v6.2c-3 (a): when the AI budget stops a reply, its price-free template goes out by itself (same _deliver gates, delay and send-time checks)
+# so no reply waits on the operator. Offers, numbers, the seller's floor / our price questions and [APPROVE-CONTRACT] stay human.
+AUTO_SEND_ON_BUDGET = True
+BUDGET_HUMAN_SCENARIOS = frozenset({"OPT_OUT", "COURTESY_CLOSE", "SPAM_FOLDER", "STATE_HOLD", "PRICE_FLOOR", "PRICE_REQUEST",
+                                    "AMBIGUOUS"})   # AMBIGUOUS: the template only promises to read it: a person has to
+_PRICE_IN_TEXT = re.compile(r"\$\s*\d|\b\d{2,3}(?:,\d{3})+\b|\b\d+(?:\.\d+)?\s*k\b", re.I)
+
+
+def budget_auto_block(c: Ctx, verdict: an.Verdict, body: str) -> str:
+    """Why this budget-held template may NOT go out by itself ("" = it may)."""
+    if not AUTO_SEND_ON_BUDGET:
+        return "AUTO_SEND_ON_BUDGET is off"
+    if c.mode not in LIVE_MODES:
+        return f"llm_mode is {c.mode}"
+    if not body:
+        return "no template for this message"
+    if verdict.scenario in BUDGET_HUMAN_SCENARIOS:
+        return f"{verdict.scenario} stays with the operator"
+    if getattr(c.inb, "folder", "") == "spam":
+        return "the message is in Spam"
+    if c.key in (c.st.get("ai_human_only") or {}):
+        return "human-only thread"
+    if _PRICE_IN_TEXT.search(body):
+        return "the template names a number"
+    return ""                       # a written-offer request goes through _deliver's own path (comps-only underwriting or [APPROVE-CONTRACT])
+
+
+def hold_for_budget(c: Ctx, verdict: an.Verdict, exc: BaseException, *, rng: random.Random | None = None) -> str:
+    """v6.2 step 1: the AI could not write this reply (budget or API). v6.2c-3: a price-free template goes out by itself through the normal
+    gates; anything else (or a template the gates refuse) is queued with ONE [AI-BUDGET] alert and nothing is sent."""
     from engine import ai_budget_alert
     body = fallback_core(c, verdict) if verdict.scenario not in ("OPT_OUT", "COURTESY_CLOSE") else ""
     if body and re.search(r"\$\s*\d", body):
         body = ""                                                      # a template that names a price never goes in as the held draft
+    if rng is not None and not budget_auto_block(c, verdict, body):
+        out = _deliver(c, body, body, [], "SEND_PRICE_FREE_REPLY", "AI_BUDGET_TEMPLATE", rng, verdict, decision=None, v=None)
+        if out == "ai_scheduled":
+            log_event(c.st, c.now, c.rec, c.inb, "AI_BUDGET_TEMPLATE", "budget_template_auto",
+                      note=ai_budget_alert.reason_of(exc))
+            return "ai_budget_auto"
+        if out == "ai_queued":
+            return out
     item = to_approval(c.inb, verdict, c.rec, io=c.io, now=c.now, why=ai_budget_alert.reason_of(exc) + ": price-free template draft held",
                        st=c.st, body_core=body or None, extra={"ai_budget": getattr(exc, "kind", type(exc).__name__)}, notify=False)
     ai_budget_alert.held(c.street, channel="e-mail", sender=c.inb.sender, message_id=c.inb.message_id, exc=exc,
@@ -1845,14 +1881,22 @@ def hold_for_budget(c: Ctx, verdict: an.Verdict, exc: BaseException) -> str:
 
 
 def _deliver(c: Ctx, text: str, raw_body: str, numbers: list[int], action: str, intent: str, rng: random.Random, verdict: an.Verdict, *, decision: dict[str, Any] | None,
-             v: Validation | None, allow_phone: bool = False, attachments=(), terms=(), unlocked=()) -> str:
+             v: Validation | None, allow_phone: bool = False, attachments=(), terms=(), unlocked=(), formal_handled: bool = False) -> str:
     """Schedule the reply (llm_mode and the state allow it) or put the draft in the approval queue."""
     from engine import kill_switches, offer_letter
-    if (c.track == "seller_agent" and offer_letter.FORMAL.search(c.core or "")
+    if (not formal_handled and c.track == "seller_agent" and offer_letter.FORMAL.search(c.core or "")
             and not (numbers and kill_switches.enabled("AUTO_LOI_ENABLED") and c.deal.get("id")
                      and offer_letter.eligible(c.deal, c.core, numbers[-1]))):
         # v6.0 item 9: a formal / written offer request is the LOI path or the operator, never a fact question
-        offer_letter.route_written(c.deal, c.core, numbers[-1] if numbers else None, c.now)
+        routed = offer_letter.route_written(c.deal, c.core, numbers[-1] if numbers else None, c.now)
+        if routed == "underwriting":
+            # v6.2c-3 (b): no ceiling yet: comps-only underwriting runs now; the agent gets the price-free "written offer follows" note
+            from engine import reply_brain, written_offer
+            first = reply_brain.first_name(display=c.inb.sender_name, signature_body=c.inb.text,
+                                           stored=c.rec.get("agent_name") or c.item.get("agent_name") or "") or "there"
+            body = written_offer.reply_body(first, has_media=_has_property_materials(c.inb, c.core))
+            return _deliver(c, body, body, [], "SEND_PRICE_FREE_REPLY", "WRITTEN_OFFER_UNDERWRITING", rng, verdict, decision=None, v=None,
+                            formal_handled=True)
         to_approval(c.inb, verdict, c.rec, io=c.io, now=c.now, why="written offer requested: [APPROVE-CONTRACT] (no fact question)",
                     st=c.st, intent=intent, body_core=text, extra={"action": action, "intent": intent, "mode": c.mode})
         return "ai_queued"
