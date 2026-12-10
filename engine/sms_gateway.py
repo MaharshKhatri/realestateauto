@@ -31,6 +31,8 @@ import re
 import sqlite3
 import unicodedata
 from collections.abc import Mapping
+import contextlib
+import threading
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, time, timedelta
@@ -90,6 +92,7 @@ class SMSDuplicate(SMSError):
 
 
 DUPLICATE_WINDOW = timedelta(hours=24)
+SHUTDOWN_GRACE_SECONDS = 15                    # v6.2 step 4: the workers get this long to settle the text in flight on SIGTERM
 DUPLICATE_GUARD = True                         # tests written before v6.2 (several texts to one number on purpose) pin it off
 
 
@@ -2033,9 +2036,32 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app):
         from engine import sms_transport
+        sms_transport.SHUTDOWN.clear()
+
+        async def in_daemon_thread(fn, *args):
+            """v6.2 step 4: long work (refill, walkthroughs) that must never hold the process at SIGTERM; its writes are atomic + locked."""
+            loop = asyncio.get_running_loop()
+            fut = loop.create_future()
+
+            def finish(setter, value):
+                if not fut.done():
+                    setter(value)
+
+            def run():
+                try:
+                    value = fn(*args)
+                except BaseException as exc:                   # noqa: BLE001 - handed back to the awaiting task
+                    with contextlib.suppress(RuntimeError):
+                        loop.call_soon_threadsafe(finish, fut.set_exception, exc)
+                else:
+                    with contextlib.suppress(RuntimeError):
+                        loop.call_soon_threadsafe(finish, fut.set_result, value)
+            threading.Thread(target=run, daemon=True, name=f"sms-{getattr(fn, '__name__', 'work')}").start()
+            return await fut
+
         async def repeat(work, interval):
             streak = 0
-            while True:
+            while not sms_transport.SHUTDOWN.is_set():
                 start = asyncio.get_running_loop().time()
                 try:
                     await work()
@@ -2055,14 +2081,16 @@ def create_app(
                 await asyncio.sleep(max(1, interval - (asyncio.get_running_loop().time() - start)))
 
         async def cold():
-            await asyncio.to_thread(sms_transport._live_tick, gateway.clock(), gateway, 12)
+            if not sms_transport.SHUTDOWN.is_set():
+                await asyncio.to_thread(sms_transport._live_tick, gateway.clock(), gateway, 12)
 
         async def retry():
             await gateway.retry_pending_handoffs(handoff, limit=12)
 
         async def refill():
             from scripts.capacity_orchestrator import refill_sms
-            await asyncio.to_thread(refill_sms, gateway.clock())
+            if not sms_transport.SHUTDOWN.is_set():
+                await in_daemon_thread(refill_sms, gateway.clock())
 
         async def walkthroughs():                                # v5.7: walkthrough rescue (backfill, buyer fill, the T-20h text)
             from engine import walkthroughs as wt
@@ -2070,7 +2098,8 @@ def create_app(
                 now = gateway.clock()
                 wt.backfill(now)
                 return wt.tick(gateway, now)
-            await asyncio.to_thread(work)
+            if not sms_transport.SHUTDOWN.is_set():
+                await in_daemon_thread(work)
 
         tasks = []
         if run_workers and sms_transport.mode() == "a2p_live":
@@ -2079,9 +2108,13 @@ def create_app(
         try:
             yield
         finally:
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            if tasks:
+                sms_transport.SHUTDOWN.set()                     # v6.2 step 4: worker threads stop picking work and wake from their waits
+                for task in tasks:
+                    task.cancel()
+                _done, pending = await asyncio.wait(tasks, timeout=SHUTDOWN_GRACE_SECONDS)
+                if not pending:
+                    sms_transport.SHUTDOWN.clear()               # everything settled: a later app in this process starts clean
 
     app = FastAPI(title="Autonomous SMS Gateway", docs_url=None, redoc_url=None, lifespan=lifespan)
     app.state.gateway = gateway

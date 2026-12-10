@@ -1427,34 +1427,59 @@ def dispatch_guard(recipient: str, now: datetime | None = None):
         _PRE_DISPATCH.check = None
 
 
+# v6.2 step 4 (journal: "State 'final-sigterm' timed out. Killing."): SIGTERM sets STOP. With no SMTP in flight the daemon leaves at once; with one in
+# flight it finishes (the outbox row is settled by the caller) and the loop leaves at its next checkpoint. Every loop sleep is STOP.wait.
+STOP = threading.Event()
+_IN_FLIGHT = threading.local()
+
+
+def stopping() -> bool:
+    return STOP.is_set()
+
+
+def in_flight() -> bool:
+    return bool(getattr(_IN_FLIGHT, "n", 0))
+
+
+@contextlib.contextmanager
+def _sending():
+    """v6.2 step 4: counts the SMTP send in flight, so a SIGTERM lets it settle before the daemon exits."""
+    _IN_FLIGHT.n = getattr(_IN_FLIGHT, "n", 0) + 1
+    try:
+        yield
+    finally:
+        _IN_FLIGHT.n -= 1
+
+
 def send_smtp(msg: Any, account: Account | None = None) -> None:
     """One message. A failure while connecting or signing in is marked `smtp_phase = "connect"` (nothing was submitted). After Gmail accepted the message,
     a problem while saying goodbye is not a failure."""
-    from core.config import load_dotenv
-    from engine import channel
-    channel.refuse_voice_relay(msg)                            # v5.8: texts go through Telnyx only, never a Google Voice relay
-    load_dotenv()
-    user, password = (account.user, account.password) if account else mail.primary_credentials()
-    smtp = None
-    try:
+    with _sending():
+        from core.config import load_dotenv
+        from engine import channel
+        channel.refuse_voice_relay(msg)                            # v5.8: texts go through Telnyx only, never a Google Voice relay
+        load_dotenv()
+        user, password = (account.user, account.password) if account else mail.primary_credentials()
+        smtp = None
         try:
-            smtp = smtplib.SMTP_SSL("smtp.gmail.com", 465, context=mail.ssl_context(), timeout=60)
-            smtp.login(user, password)
-        except Exception as exc:
-            with contextlib.suppress(Exception):
-                exc.smtp_phase = "connect"                     # type: ignore[attr-defined]
-            raise
-        check = getattr(_PRE_DISPATCH, "check", None)
-        if check:
-            check()
-        smtp.send_message(msg)
-    finally:
-        if smtp is not None:
             try:
-                smtp.quit()
-            except Exception:                                   # noqa: BLE001 - the message's fate was decided before QUIT
+                smtp = smtplib.SMTP_SSL("smtp.gmail.com", 465, context=mail.ssl_context(), timeout=60)
+                smtp.login(user, password)
+            except Exception as exc:
                 with contextlib.suppress(Exception):
-                    smtp.close()
+                    exc.smtp_phase = "connect"                     # type: ignore[attr-defined]
+                raise
+            check = getattr(_PRE_DISPATCH, "check", None)
+            if check:
+                check()
+            smtp.send_message(msg)
+        finally:
+            if smtp is not None:
+                try:
+                    smtp.quit()
+                except Exception:                                   # noqa: BLE001 - the message's fate was decided before QUIT
+                    with contextlib.suppress(Exception):
+                        smtp.close()
 
 
 def classify_send_failure(exc: BaseException) -> str:
@@ -1773,10 +1798,33 @@ def cold_hours(day: datetime) -> tuple[datetime, datetime] | None:
 
 
 def window_open(now: datetime) -> bool:
-    """May a COLD e-mail go now? (Mon-Fri 8:30 AM-5:30 PM ET, Saturday 8:30-11:30 AM, never Sunday.) Replies use `reply_window_open`."""
+    """Is `now` inside COLD_HOURS for its weekday (Mon-Sat 8 AM-9 PM ET, never Sunday)? A fleet of 10+ mailboxes is narrower:
+    `cold_window` is the rule the sender applies. Replies use `reply_window_open`."""
     n = now.astimezone(ET)
     w = cold_hours(n)
     return bool(w) and w[0] <= n < w[1]
+
+
+def _hm(h: tuple[int, int]) -> str:
+    return datetime(2000, 1, 1, h[0], h[1]).strftime("%-I:%M %p").replace(":00 ", " ")
+
+
+def cold_window(now: datetime, fleet: int | None = None) -> tuple[bool, str]:
+    """v6.2: the ONE cold-send window rule, used by tick_send and by --status (they disagreed: the 6:01 PM status said "open" while the
+    11-mailbox fleet stops at 5:30 PM). Returns (open, the rule that decided it)."""
+    n = now.astimezone(ET)
+    fleet = len(load_accounts()) if fleet is None else fleet
+    h = COLD_HOURS.get(n.weekday())
+    if not h:
+        return False, "closed: COLD_HOURS Mon-Sat, never Sunday"
+    if not window_open(n):
+        return False, f"closed: COLD_HOURS {_hm(h[0])}-{_hm(h[1])} ET today, Mon-Sat only, never Sunday"
+    if fleet >= 10:
+        lo, hi = FLEET_COLD_WINDOW
+        if not lo <= (n.hour, n.minute) < hi:
+            return False, f"closed: fleet window {_hm(lo)}-{_hm(hi)} ET ({fleet} mailboxes)"
+        return True, f"open: fleet window {_hm(lo)}-{_hm(hi)} ET ({fleet} mailboxes)"
+    return True, f"open: COLD_HOURS {_hm(h[0])}-{_hm(h[1])} ET Mon-Sat"
 
 
 def reply_window_open(now: datetime) -> bool:
@@ -1890,6 +1938,10 @@ def refusal(item: dict[str, Any], ctx: Context, now: datetime) -> tuple[str, str
         return "permanent", "already written to (address or street found in sent mail)"
     if partner and ctx.company_seen(item):
         return "permanent", "already written to (the same company was e-mailed from some mailbox)"
+    if partner:
+        from engine import listing_agents                  # v6.2 step 3e: an active deal's listing agent never gets a partner / buyer note
+        if listing_agents.is_listing_agent(to):
+            return "permanent", "listing agent on an active deal: no partner or buyer note"
     blocked = state_block(item, now=now)                                # an uncleared state (no buyer marketing) or a missing statutory disclosure: only for mail that could still go
     if blocked:
         return "permanent", blocked
@@ -2360,10 +2412,9 @@ def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: d
     if not unpaused:
         return {"action": "paused", "why": "; ".join(f"{a.label}: {(pause_active(st, now, a.id) or {}).get('why', '')}" for a in accounts)
                 if len(accounts) > 1 else (pause_active(st, now) or {}).get("why", "")}
-    if not window_open(now):
-        return {"action": "wait", "why": "outside the cold-send hours (Mon-Sat 8 AM-9 PM ET, never Sunday)"}
-    if len(accounts) >= 10 and not (8, 30) <= (now.hour, now.minute) < (17, 30):
-        return {"action": "wait", "why": "outside the fleet's 8:30 AM-5:30 PM ET cold-send window"}
+    is_open, rule = cold_window(now, len(accounts))
+    if not is_open:
+        return {"action": "wait", "why": f"outside the cold-send hours ({rule})"}
     if not disk_ok():
         return {"action": "wait", "why": "less than 300 MB free on the disk (ENOSPC guard)"}
     nxt = parse_iso(st.get("next_send_after"))
@@ -4942,7 +4993,8 @@ class Caffeine:
 HOOK_MODULES = ("engine/ceo_negotiator.py", "engine/ceo_research_tools.py", "engine/emd_tracker.py", "engine/executive_digest.py",
                 "engine/public_data_enricher.py", "engine/free_lead_sourcing.py", "scripts/sms_followups.py", "engine/priority_directives.py",
                 "engine/money_sheet.py", "engine/desk_digest.py", "engine/money_safety.py", "engine/call_transcripts.py",
-                "engine/buyer_targets.py", "engine/unsent_drafts.py", "engine/unanswered.py")
+                "engine/buyer_targets.py", "engine/unsent_drafts.py", "engine/unanswered.py",
+                "engine/routine_ingest.py")
 HOOKS: dict[str, dict[str, Any]] = {
     "brain_30m": {"regime": "business", "every": 30},
     "emd_check": {"regime": "business", "every": 60},
@@ -4960,6 +5012,7 @@ HOOKS: dict[str, dict[str, Any]] = {
     "buyer_targets_night": {"regime": "off", "every": 30},
     "unsent_drafts": {"regime": "business", "every": 10},       # v6.1: [UNSENT-DRAFT] after 30 minutes
     "unanswered": {"regime": "any", "every": 10},               # v6.2: [UNANSWERED] (the hook itself keeps to reply hours, 8 AM-8 PM every day)
+    "routine_ingest": {"regime": "any", "every": 15},           # v6.2 step 8: [ROUTINE-LEADS] / [ROUTINE-BUYERS] self-mails, appended HELD
 }
 STRATEGY_WINDOW = timedelta(minutes=90)
 HOOKS_ENABLED = True                    # tests turn it off
@@ -5346,7 +5399,8 @@ def status_rows(st: dict[str, Any], now: datetime, *, queue: list[dict[str, Any]
         return [i for i in items if attempts.get(i.get("id") or i["street_key"], 0) < MAX_ATTEMPTS and refusal(i, ctx, now) is None]
 
     deals, partners = sendable(queue), sendable(partner_queue)
-    held = sum(1 for i in [*queue, *partner_queue] if i.get("held") or i.get("hand_only"))
+    reasons = item_skip_reasons(queue + partner_queue, st, ctx, now)
+    is_open, rule = cold_window(now)
     reads = mailbox_read_health(st, now)
     holder = WriterLock().read() or {}
     rows = []
@@ -5369,15 +5423,83 @@ def status_rows(st: dict[str, Any], now: datetime, *, queue: list[dict[str, Any]
             health = "fragile (bounces)"
         else:
             health = "ok" if not ambiguous else "ok (confirming a send)"
+        blockers = mailbox_blockers(a, st, now, cap, used, is_open, rule)
         rows.append({"mailbox": a.label, "id": a.id, "last_auth_read_ok": _short_et(state.get("last_auth_read_ok")),
                      "last_smtp_accept": _short_et(state.get("last_smtp_accept")), "bounce7": f"{100 * hard / week:.1f}" if week else "-",
                      "sent_cap": f"{used}/{cap}",
                      "unanswered_followups_today": followups.used_today(st, now, a.id),
                      "unanswered_followup_cap": UNANSWERED_FOLLOWUP_CAP_PER_ACCOUNT,
                      "eligible": 0 if paused or used >= cap else len(mine), "queue_eligible": len(deals) + len(partners),
-                     "held": held, "ambiguous": ambiguous,
+                     # v6.2: per mailbox and never blocking: queue items this mailbox can't take that another one could (fragile: free
+                     # webmail only; partner share used). Operator holds are a queue fact, printed once under the table.
+                     "held": max(0, len(deals) + len(partners) - len(mine)), "ambiguous": ambiguous,
+                     "skips": (blockers + reasons)[:3],
                      "writer_host": str(holder.get("host") or "none").split(".")[0], "health": health})
     return rows
+
+
+def item_skip_reasons(items: list[dict[str, Any]], st: dict[str, Any], ctx: "Context", now: datetime, top: int = 3) -> list[str]:
+    """The most common reasons unsent queue items can't go now ("reason (count)"), shortened to the part before a colon / parenthesis."""
+    attempts = st.get("attempts") or {}
+    counts: dict[str, int] = {}
+    for i in items:
+        if i.get("status") == "sent":
+            continue
+        if attempts.get(i.get("id") or i.get("street_key"), 0) >= MAX_ATTEMPTS:
+            why = "gave up after repeated failures"
+        else:
+            r = refusal(i, ctx, now)
+            if r is None:
+                continue
+            why = re.split(r"[:(;]", str(r[1]), maxsplit=1)[0].strip()[:60] or r[0]
+        counts[why] = counts.get(why, 0) + 1
+    return [f"{k} ({v})" for k, v in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:top]]
+
+
+def mailbox_blockers(a: Any, st: dict[str, Any], now: datetime, cap: int, used: int, is_open: bool, rule: str) -> list[str]:
+    """What stops THIS mailbox from sending now, before any queue item is looked at."""
+    out = []
+    if not is_open:
+        out.append(f"cold window {rule}")
+    if p := pause_active(st, now, a.id):
+        out.append("paused: " + str(p.get("why") or "")[:50])
+    if fp := fragile_paused(st, a, now):
+        out.append(fp[:60])
+    elif fragile_cap(st, a, now) is not None:
+        out.append("fragile: free webmail only")
+    if used >= cap:
+        out.append(f"cap reached ({used}/{cap})")
+    nxt = parse_iso(acct_state(st, a.id).get("next_send_after"))
+    if nxt and now.astimezone(timezone.utc) < nxt:
+        out.append(f"gap until {nxt.astimezone(ET).strftime('%-I:%M %p')} ET")
+    if not read_since_wake(st, a.id, now):
+        out.append("inbox not read since waking")
+    return out
+
+
+def fill_report(st: dict[str, Any], now: datetime) -> list[dict[str, Any]]:
+    """Per mailbox: cap, sends in 24 h, items it could send now and the top 3 reasons it isn't sending more."""
+    return [{"mailbox": r["mailbox"], "id": r["id"], "cap": int(str(r["sent_cap"]).split("/")[1]), "sent_24h": int(str(r["sent_cap"]).split("/")[0]),
+             "eligible": r["eligible"], "health": r["health"], "skips": r.get("skips") or []} for r in status_rows(st, now)]
+
+
+def fill_report_text(rows: list[dict[str, Any]], now: datetime) -> str:
+    is_open, rule = cold_window(now)
+    lines = [f"FILL REPORT  {now.astimezone(ET):%Y-%m-%d %H:%M} ET  cold window {rule}"]
+    w = max([len(r["mailbox"]) for r in rows] + [7])
+    lines.append(f"{'mailbox'.ljust(w)} | sent/cap | eligible | top reasons it isn't sending more")
+    for r in rows:
+        lines.append(f"{r['mailbox'].ljust(w)} | {str(r['sent_24h']) + '/' + str(r['cap']):>8} | {r['eligible']:>8} | "
+                     + ("; ".join(r["skips"]) or "-"))
+    return "\n".join(lines)
+
+
+def cmd_fill_report(args: argparse.Namespace) -> int:
+    st = load_state()
+    now = parse_et(args.now) if getattr(args, "now", None) else now_et()
+    rows = fill_report(st, now)
+    print(json.dumps(rows, indent=1) if getattr(args, "json", False) else fill_report_text(rows, now))
+    return 0
 
 
 # -- commands ----------------------------------------------------------------------------------------------------------------------------
@@ -5542,7 +5664,8 @@ def status_report(st: dict[str, Any], now: datetime) -> dict[str, Any]:
     """Every figure of --status at one instant `now` (the clock is passed in, so the report and the pipeline board can never disagree about the time)."""
     p = pause_active(st, now)
     reads = mailbox_read_health(st, now)
-    return {"now_et": now.astimezone(ET).strftime("%Y-%m-%d %H:%M"), "regime": regime(now), "window_open": window_open(now), "paused": p,
+    return {"now_et": now.astimezone(ET).strftime("%Y-%m-%d %H:%M"), "regime": regime(now), "operator_held": sum(1 for i in [*load_queue(), *load_partner_queue()] if i.get("held") or i.get("hand_only")),
+            "window_open": cold_window(now)[0], "window_rule": cold_window(now)[1], "paused": p,
             "owner": ownership_block() or "this machine", "wake": wake_hold(st, now), "writer": WriterLock().read(),
             "sent_24h": sent_in_last(st, now), "own_sends": len(st["sends"]), "bounced": len(st["bounced"]),
             "unconfirmed_sends": len(outbox_unresolved()), "next_send_after": st.get("next_send_after"), "last_poll": st["poll"].get("last_poll"),
@@ -5566,8 +5689,9 @@ def status_report(st: dict[str, Any], now: datetime) -> dict[str, Any]:
 def status_text(st: dict[str, Any], now: datetime) -> str:
     r = status_report(st, now)
     writer = r["writer"] or {}
-    lines = [f"WHOLESALE RUNNER  {r['now_et']} ET  {r['regime']} regime  cold window {'open' if r['window_open'] else 'closed'}",
-             tm.render_mailbox_table(status_rows(st, now)), "",
+    lines = [f"WHOLESALE RUNNER  {r['now_et']} ET  {r['regime']} regime  cold window {r['window_rule']}",
+             tm.render_mailbox_table(status_rows(st, now)),
+             f"queue holds (operator): {r['operator_held']} items (they never block a mailbox; the held column is per mailbox)", "",
              f"owner: {r['owner']}",
              f"writer: " + (f"pid {writer.get('pid')} on {writer.get('host')} ({writer.get('git_sha')}), heartbeat {_short_et(writer.get('heartbeat_utc'))} ET" if writer else "no runner holds the lock"),
              f"cold sends in 24 h: {r['sent_24h']} (partner {r['partner_sent_24h']}); unconfirmed sends: {r['unconfirmed_sends']}; queue: {r['queue']} deals, {r['partner_queue']} partners",
@@ -5875,6 +5999,9 @@ def cmd_sms_brake_report(args: argparse.Namespace, now: datetime | None = None) 
         print(f"...{str(sender)[-4:]}: {'THROTTLED' if r['throttled'] else 'ok'} | strikes {r['strikes']}/{r['attempts']} in the latest "
               f"{sms_transport.BRAKE_WINDOW} | strike codes {r['strike_codes'] or '-'} | not strikes {r['not_strikes'] or '-'} | "
               f"24 h: {r['sent_last_hours']} sent, codes {r['codes_last_hours'] or '-'}")
+    if undocumented := sorted({c for r in report.values() for c in (r.get("codes_last_hours") or {})} & sms_transport.UNDOCUMENTED):
+        print(f"undocumented Telnyx codes in 24 h: {', '.join(undocumented)} (on no published Telnyx error page: no strike, the number gets "
+              f"no cold text for 7 days; ask Telnyx support what it means)")
     return 0
 
 
@@ -5895,7 +6022,7 @@ def reply_pass_busy():
 
 SEND_DRAIN_SECONDS = 270               # v5.6 (v5.8: 150 -> 270, just under the 5-minute poll): after a send, keep sending in this cycle ...
 SEND_DRAIN_MAX = 6                     # ... at most this many more, each after the fleet-wide gap (45-100 s), until the next poll is due
-_drain_sleep: Callable[[float], None] = time.sleep
+_drain_sleep: Callable[[float], None] = lambda seconds: STOP.wait(seconds)   # v6.2 step 4: interruptible
 
 
 def drain_sends(queue: list[dict[str, Any]], partners: list[dict[str, Any]], start_at: datetime | None) -> list[dict[str, Any]]:
@@ -5905,6 +6032,8 @@ def drain_sends(queue: list[dict[str, Any]], partners: list[dict[str, Any]], sta
     sent: list[dict[str, Any]] = []
     deadline = time.monotonic() + SEND_DRAIN_SECONDS
     for _ in range(SEND_DRAIN_MAX):
+        if STOP.is_set():                                       # v6.2 step 4: no new work once a stop was asked for
+            break
         st = load_state()
         now = now_et()
         if poll_due(st, now) or regime(now) != "business":
@@ -5915,6 +6044,8 @@ def drain_sends(queue: list[dict[str, Any]], partners: list[dict[str, Any]], sta
             break
         if wait:
             _drain_sleep(wait + 1)
+        if STOP.is_set():
+            break
         res = tick_send(now_et(), queue=queue, st=load_state(), start_at=start_at, partner_queue=partners)
         ready_at = parse_iso((res or {}).get("ready_at"))
         if (res or {}).get("action") == "wait" and ready_at:   # v5.8: only a per-mailbox gap stands in the way: wait it out if it fits
@@ -5948,7 +6079,9 @@ def one_cycle(start_at: datetime | None) -> dict[str, Any]:
     settled = reconcile_outbox(now, st)
     if settled:
         out["outbox"] = settled
-    if REPLY_PASS_BLOCKS_SEND and (out["auto_negotiator"] == "started" or reply_pass_busy()):
+    if STOP.is_set():                                           # v6.2 step 4: a stop was asked for: pick no new work
+        out["send"] = {"action": "wait", "why": "stopping"}
+    elif REPLY_PASS_BLOCKS_SEND and (out["auto_negotiator"] == "started" or reply_pass_busy()):
         out["send"] = {"action": "wait", "why": "the inbound reply pass is running"}
     else:
         with contextlib.suppress(OSError, ValueError, RuntimeError):
@@ -6062,7 +6195,7 @@ def run_forever(start_at: datetime | None, writer: "WriterLock", *, clock: WakeC
     """The loop: wake check, lock heartbeat, caffeinate, one cycle, the dead-man's ping. `cycles` bounds it for tests."""
     clock = clock or WakeClock()
     caffeine = caffeine or Caffeine()
-    sleep = sleep or time.sleep                                 # looked up now, not when the module was defined
+    sleep = sleep or (lambda seconds: STOP.wait(seconds))       # v6.2 step 4: a stop request wakes the loop at once
     now = now_et()
     st = load_state()
     last = parse_iso((st.get("runner") or {}).get("last_tick"))
@@ -6074,7 +6207,7 @@ def run_forever(start_at: datetime | None, writer: "WriterLock", *, clock: WakeC
     failures, expected, done, marked = 0, 20.0, 0, None
     clock.tick(expected)
     try:
-        while cycles is None or done < cycles:
+        while (cycles is None or done < cycles) and not STOP.is_set():
             done += 1
             slept = clock.tick(expected)
             now = now_et()
@@ -6119,11 +6252,30 @@ def run_forever(start_at: datetime | None, writer: "WriterLock", *, clock: WakeC
                 if failures >= STUCK_AFTER:
                     heartbeat_ping(now, ok=False, why=f"{failures} failed cycles ({type(exc).__name__})")
             expected = float(min(300, 20 * (1 + failures)))
-            if cycles is None or done < cycles:
+            if (cycles is None or done < cycles) and not STOP.is_set():
                 sleep(expected)
     finally:
         caffeine.stop()
+    if STOP.is_set():
+        log("stopped cleanly: no send in flight, writer lock released")
     return 0
+
+
+def _on_stop(_signum: int, _frame: Any) -> None:                # launchctl bootout / systemctl stop: leave cleanly, releasing the lock
+    STOP.set()
+    if in_flight():                                             # never cut an SMTP DATA in half: the loop leaves after it is settled
+        log("stop signal: finishing the send in flight, then stopping")
+        return
+    log("stop signal: releasing the writer lock")
+    raise SystemExit(0)
+
+
+def install_stop_handler() -> Any:
+    """v6.2 step 4: SIGTERM (and SIGINT) set STOP; with no SMTP in flight the process leaves at once. Returns the previous SIGTERM handler."""
+    previous = signal.signal(signal.SIGTERM, _on_stop)
+    with contextlib.suppress(ValueError):
+        signal.signal(signal.SIGINT, _on_stop)
+    return previous
 
 
 def cmd_daemon(args: argparse.Namespace) -> int:
@@ -6134,11 +6286,7 @@ def cmd_daemon(args: argparse.Namespace) -> int:
     if elsewhere:
         return _refused(elsewhere, wait=True)
 
-    def stop(_signum: int, _frame: Any) -> None:                # launchctl bootout / kickstart: leave cleanly, releasing the lock
-        log("stop signal: releasing the writer lock")
-        raise SystemExit(0)
-
-    previous = signal.signal(signal.SIGTERM, stop)
+    previous = install_stop_handler()
     try:
         with single_instance():
             with owning_the_queue() as writer:
@@ -6170,7 +6318,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--daemon", action="store_true", help="run forever: send inside the window, poll every 5 minutes")
     ap.add_argument("--start-at", help="never send before this Eastern time (ISO); polling is unaffected")
     ap.add_argument("--status", action="store_true", help="the one-screen health table (--json for every figure; --now to see it as of a given time)")
-    ap.add_argument("--json", action="store_true", help="with --status: machine-readable")
+    ap.add_argument("--json", action="store_true", help="with --status / --fill-report: machine-readable")
+    ap.add_argument("--fill-report", action="store_true", help="per mailbox: cap, sends in 24 h, items it could send now, the top 3 reasons it isn't sending more")
     ap.add_argument("--log-file", help="with --daemon: write structured, rotating JSON-line logs there instead of stdout")
     ap.add_argument("--run-hook", choices=tuple(HOOKS), help="run the registered hooks of one kind (the daemon starts this as its own process)")
     ap.add_argument("--telemetry-report", action="store_true", help="print the event ledger report (reply / bounce / opt-out rates by state, script, segment, mailbox); read-only")
@@ -6251,6 +6400,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_sms_brake_report(args)
     if args.status:
         return cmd_status(args)
+    if getattr(args, "fill_report", False):
+        return cmd_fill_report(args)
     if args.resume:
         return cmd_resume(args)
     if args.dnc:

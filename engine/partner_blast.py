@@ -131,6 +131,8 @@ def blocked(session: Session, county: str, now: datetime, recent_days: float, ke
     from engine.streams import s1_acquisitions as s1
     from engine.streams.s2_deal_desk_saas import in_deal_talks
     emails = set(in_deal_talks(session, now))
+    from engine import listing_agents                  # v6.2 step 3e: a listing agent on any active deal never gets a buyer / partner note
+    emails |= {c for c in listing_agents.contacts() if "@" in c}
     domains: set[str] = set()
     offices: set[str] = set()
     for lead in s1.live_offers(session, now):

@@ -757,6 +757,10 @@ def enqueue(session: Session, ob: Outbound, now: datetime | None = None) -> Firm
         ob.attachments = []
     target = session.get(FirmTarget, ob.target_id) if ob.target_id else None
     why = stop_reason(session, ob.to, target, human=bool(ob.human), lead_id=ob.lead_id)
+    if why is None and (ob.kind in PARTNER_KINDS or str(ob.key).startswith(("memo:", "jvdoc:", "corridor:", "price:", "pricememo:"))):
+        from engine import listing_agents                  # v6.2 step 3e: never a buyer / partner / JV note to an active deal's listing agent
+        if listing_agents.is_listing_agent(ob.to):
+            why = "listing agent on an active deal: no buyer, partner or JV note"
     if why is None and ob.commercial and ob.kind in COLD_PITCH_KINDS and ob.stream in frozen():
         why = "stream frozen: no cold pitches (research_firm.frozen_streams)"
     if why is None and ob.kind == "pitch" and target is not None:
@@ -1621,6 +1625,9 @@ def deal_match(session: Session, t: FirmTarget, row: FirmReply, mail: Any, now: 
     from core.states import property_state
     from engine import contracts
     from engine import partner_blast as pb
+    from engine import listing_agents                  # v6.2 step 3e: an active deal's listing agent never gets a JV agreement
+    if listing_agents.is_listing_agent(getattr(mail, "from_email", "") or t.email):
+        return False
     text = (row.body_text or "").lower()
     leads = _pitched_leads(session, t)
     named = [ld for ld in leads if ld.property is not None and " ".join(

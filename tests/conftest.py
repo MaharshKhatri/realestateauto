@@ -167,15 +167,16 @@ def _pre_v60_defaults(request):
     mp.undo()
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture(autouse=True, scope="module")
 def _pre_v62_defaults(request):
     """v6.2 rules that change what older fixtures do on purpose (several texts to one number): tests/test_v62_* run them live."""
     if request.module.__name__.rpartition(".")[2].startswith("test_v62_"):
         yield
         return
-    from engine import sms_gateway
+    from engine import offer_ladder, sms_gateway
     mp = pytest.MonkeyPatch()
     mp.setattr(sms_gateway, "DUPLICATE_GUARD", False)
+    mp.setattr(offer_ladder, "NEXT_RUNG_CHECK", False)
     yield
     mp.undo()
 

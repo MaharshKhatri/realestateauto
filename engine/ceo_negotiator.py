@@ -90,7 +90,7 @@ def extract(text: str, message_id: str, *, now: datetime, transport: Any = None,
     """{field: {value, quote, source_message_id}} for everything the message states, plus "injection_suspected"."""
     facts: dict[str, Any] = {}
     injected = False
-    if use_model and ac.has_key():
+    if use_model and ac.ai_live(now):
         try:
             res = ac.call(ac.model_for("extract"), system=EXTRACT_SYSTEM, messages=[{"role": "user", "content": ac.untrusted("inbound reply", hra._PHONE.sub("<phone>", text))}],
                           max_tokens=1500, group="negotiator", job="ceo-extract", schema=_evidence_schema(), timeout=45, transport=transport, now=now, retries=1)

@@ -222,7 +222,7 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
             text_rules.sms_stuck(full_deal, inbound, reasons, now)
         return None
 
-    if not ac.api_key():
+    if not ac.api_key() or not ac.ai_window(now):                                     # v6.2 step 7: after the credit cutoff the vetted options are the reply
         return best if best is not None else stuck()
     payload = json.dumps({
         "history": history, "latest_inbound": inbound, "facts": facts, "deal": deal,
@@ -341,19 +341,25 @@ def _counter(deal, text, now):
     buyer_max = max(exits) if any(exits) else deal_underwriting.amount(computed.get("flex_buyer_max"))
     if named := deal_underwriting.amount(deal.get("cash_buyer_max")):
         buyer_max = min(buyer_max, named)
+    from engine import offer_ladder
     if buyer_max > 0:
+        buyer_max = offer_ladder.remember(str(deal.get("id") or ""), buyer_max, deal)   # v6.2 step 3d: never raised after a number went out
         deal["buyer_max"] = int(buyer_max)                                         # v5.9: the self-audit's ceiling comes from this same number
-        from engine import offer_ladder
-        offer_ladder.remember(str(deal.get("id") or ""), buyer_max)
     fee = min(15_000, max(5000, deal_underwriting.amount(deal.get("assignment_target") or ai_negotiator.CEIL_GAP)))
     limits = [v for v in (stated, ask, deal_underwriting.amount(deal.get("operator_ceiling"))) if v]
+    if offer_ladder.NEXT_RUNG_CHECK:                                               # v6.2 step 3d: the counter is the next rung, never past it
+        rung = offer_ladder.next_rung(deal, key=str(deal.get("id") or ""))
+        if rung is None:
+            return None
+        limits.append(rung)
     offer = ai_negotiator.floor_to(min([buyer_max - fee, *limits]), ai_negotiator.ROUND_TO)
     previous = list((deal.get("sms_counters") or {}).values())
     return offer if offer >= 5000 and (not previous or offer >= max(previous)) and len(previous) < ai_negotiator.MAX_NUMBERS_PER_THREAD else None
 
 
 def _seller(message, deal_id, history=()):
-    now, phone, text = message.received_at, message.from_phone, message.text
+    from engine import hot_reply_alerts                              # v6.2 step 3f: the same legal-footer stripper as the e-mail path
+    now, phone, text = message.received_at, message.from_phone, hot_reply_alerts.strip_boilerplate(message.text)
     event = message.event_id
     media = _media(deal_id, message)
     with desk_state.edit(ledger.path(), {"deals": {}}) as doc:

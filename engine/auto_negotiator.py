@@ -318,7 +318,8 @@ def core_text(text: str) -> str:
         if i > 0 and any(x.strip() for x in lines[:i]) and (_SIGNOFF.match(ln) or BROKER_NOTICE.match(_BROKER_FOOTER_LEAD.sub("", ln))):
             lines = lines[:i]
             break
-    return _na().hra.strip_signature("\n".join(lines).strip())        # a broker's credentials ("Short Sales and Foreclosure Resource") are not the message
+    hra = _na().hra                                                   # a broker's credentials ("Short Sales and Foreclosure Resource") are not the message,
+    return hra.strip_boilerplate(hra.strip_signature("\n".join(lines).strip()))   # and a legal footer is never "under contract" (v6.2 step 3f)
 
 
 def scrub(core: str) -> str:

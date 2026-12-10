@@ -797,6 +797,31 @@ def band_allowed(state: str) -> bool:
     return entry is not None and not getattr(entry, "no_property_marketing", False)
 
 
+TEASER_STATES = {"MI", "AL"}       # v6.2 step 7: the buy-box teaser (area, product, a $25K-rounded band at most where a price may be named)
+
+
+def band_25k(pol: dict[str, Any] | None = None) -> str:
+    """The policy band rounded OUTWARD to $25K: $50K-$230K -> "$50K-$250K"."""
+    pol = pol or policy()
+    lo = int(pol["price_min"]) // 25_000 * 25
+    hi = -(-int(pol["price_max"]) // 25_000) * 25
+    return f"${lo}K-${hi}K"
+
+
+def buy_box_teaser(b: dict[str, Any]) -> str:
+    """The Michigan / Alabama buyer note: the area name, the product and (Alabama only: Michigan forbids a price, street or photo in buyer
+    marketing) a band rounded to $25K, then the buy-box question. No street, no house's price, no photo, no assignment wording."""
+    state = str(b.get("state") or "").strip().upper()
+    market = str(b.get("market") or "").strip() or "your market"
+    product = str(b.get("product") or "").strip() or "single-family and small multifamily houses that need work"
+    band = f" in the {band_25k()} range" if band_allowed(state) else ""
+    lines = _disclosure_block(state)
+    lines += [f"Hi {greeting_name(b.get('contact_name'))},", "",
+              f"I'm sourcing {product} around {market}{band}, and I'd like to send the ones that fit you first. What's your buy box: "
+              "areas, price range, rehab level, and how fast you can close?", "", sign_off_tail()]
+    return "\n".join(lines)
+
+
 def touch1_partner_body(b: dict[str, Any]) -> str:
     """The Touch-1 buy-box question to a cash buyer. b: {"contact_name" or "company", "market", "state"}. No street, no assignment
     wording; the policy's price band only where the state allows a price in buyer marketing."""
@@ -3388,7 +3413,7 @@ def build_partner_item(b: dict[str, Any], *, source: str, now: datetime) -> dict
     priority = _num(b.get("priority"))
     item: dict[str, Any] = {
         "id": f"P-{na._slug(to)}", "to": to, "subject": f"Your buy box in {market}?" if market else "Your buy box?",
-        "body": touch1_partner_body(b), "state": state, "market": market, "company": str(b.get("company") or "").strip(),
+        "body": buy_box_teaser(b) if state in TEASER_STATES else touch1_partner_body(b), "state": state, "market": market, "company": str(b.get("company") or "").strip(),
         "contact_name": str(b.get("contact_name") or "").strip(), "kind": "cash_buyer", "track": "partner",
         "priority": int(priority) if priority is not None and float(priority).is_integer() else (priority if priority is not None else 100),
         "status": "queued", "source": source, "added": _aware(now).astimezone(ET).strftime("%Y-%m-%d"),

@@ -100,17 +100,40 @@ def _memo_path():
     return desk_state.directory() / "buyer_max_solves.json"
 
 
-def remember(key: str, buyer_max: float) -> None:
-    """The buyer max a sender just solved for this deal (key = deal_ledger.identifier): the self-audit's ceiling uses that same number."""
+def _ledger_deal(key: str) -> dict[str, Any]:
+    try:
+        from engine import deal_ledger
+        return dict((deal_ledger.doc().get("deals") or {}).get(key) or {})
+    except Exception:                                                  # noqa: BLE001
+        return {}
+
+
+def locked(key: str, buyer_max: float, deal: dict[str, Any] | None = None) -> int:
+    """v6.2 step 3d (Springdale, Dec 9: $96,500 texted right after $35-45K was turned down): once a number has gone out on a deal, a new solve may
+    lower the buyer max but never raise it. Returns the buyer max to use."""
+    from engine import deal_ledger
+    new = int(_amount(buyer_max))
+    deal = deal if deal is not None else _ledger_deal(key)
+    old = remembered(key) or int(_amount(deal.get("buyer_max")))
+    if old and new > old and (deal_ledger.offers_made(deal) or deal_ledger.rejected_prices(deal)):
+        return old
+    return new
+
+
+def remember(key: str, buyer_max: float, deal: dict[str, Any] | None = None) -> int:
+    """The buyer max a sender just solved for this deal (key = deal_ledger.identifier): the self-audit's ceiling uses that same number.
+    Locked (see `locked`): after a number went out it can only go down. Returns the number kept."""
     if not key or not buyer_max or buyer_max <= 0:
-        return
+        return int(_amount(buyer_max))
     from datetime import datetime, timezone
     from engine import desk_state
+    keep = locked(key, buyer_max, deal)
     try:
         with desk_state.edit(_memo_path(), {"solves": {}}) as doc:
-            doc.setdefault("solves", {})[key] = {"buyer_max": int(buyer_max), "at": datetime.now(timezone.utc).isoformat()}
+            doc.setdefault("solves", {})[key] = {"buyer_max": int(keep), "at": datetime.now(timezone.utc).isoformat()}
     except Exception:                                                  # noqa: BLE001 - the audit then falls back to the stored underwriting
         pass
+    return keep
 
 
 def remembered(key: str) -> int:
@@ -254,6 +277,7 @@ def dead_reason(deal: dict[str, Any] | None, theirs: Iterable[str]) -> str:
 # v6.0 item 14: "My offer stays at $X" restates our number in a polite hold; it is not a new offer, so the number they turned down may be named
 # (the ceiling check still applies).
 HOLD = re.compile(r"(?i)\b(?:my|our) (?:offer|number) stays at \$")
+NEXT_RUNG_CHECK = True                 # v6.2 step 3d; fixtures written before it pin it off (conftest _pre_v62_defaults)
 
 
 def self_audit(body: str, *, deal: dict[str, Any] | None = None, rec: dict[str, Any] | None = None, ours: Iterable[str] = (),
@@ -268,7 +292,9 @@ def self_audit(body: str, *, deal: dict[str, Any] | None = None, rec: dict[str, 
         problems.append("claims funds or a funding partner we don't have")
     if price_check:
         quoted = _their_numbers(theirs)
-        ours_prices = {p for p in stated_prices(body) if p not in quoted}   # their own number quoted back is not our offer
+        from engine import deal_ledger as _dl                          # their own number quoted back is not our offer, unless it is one of
+        ours_or_rejected = set(_dl.offers_made(deal)) | rejected(deal)  # ours (sent / turned down): v6.2 step 3d
+        ours_prices = {p for p in stated_prices(body) if p not in quoted or p in ours_or_rejected}
         if ours_prices:
             ladder = compute(deal, rec, key=key)
             turned_down = rejected(deal)
@@ -278,6 +304,17 @@ def self_audit(body: str, *, deal: dict[str, Any] | None = None, rec: dict[str, 
                 problems.append(f"states ${max(over):,} above the ceiling ${ladder.ceiling:,} (buyer max ${ladder.buyer_max:,})")
             if (back := sorted(ours_prices & turned_down)) and not HOLD.search(body or ""):
                 problems.append(f"re-sends ${back[0]:,}, a number they already turned down")
+            if ladder.ok and NEXT_RUNG_CHECK:                         # v6.2 step 3d: never past the next rung, never under a rejected number
+                from engine import deal_ledger
+                sent = set(deal_ledger.offers_made(deal))
+                fresh = {p for p in ours_prices if p not in sent}
+                rung = next_rung(deal, rec, key=key)
+                if fresh and rung is None and not HOLD.search(body or ""):
+                    problems.append(f"states ${max(fresh):,} but no rung is left (every rung was sent or turned down)")
+                elif rung is not None and (jump := [p for p in fresh if p > rung]):
+                    problems.append(f"states ${max(jump):,}, past the next rung ${rung:,}")
+                if turned_down and (low := [p for p in fresh if p <= max(turned_down)]) and not HOLD.search(body or ""):
+                    problems.append(f"states ${max(low):,} after they turned down ${max(turned_down):,}")
     if rep := repeated_questions(body, ours):
         problems.append("asks again: " + rep[0][:80])
     if any(OFFER_INVITED.search(t) for t in theirs) and ASKS_ASIS_OFFER.search(body or ""):

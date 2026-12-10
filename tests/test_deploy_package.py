@@ -111,7 +111,13 @@ def test_autopilot_unit_directives():
     assert "TZ=America/New_York" in env and "PYTHONUNBUFFERED=1" in env
     (exec_start,) = values(u, "ExecStart")
     assert "@HOME@/realestateauto/.venv/bin/python @HOME@/realestateauto/scripts/national_autopilot.py --daemon" in exec_start
-    assert "tee -a @HOME@/realestateauto/logs/national_autopilot.log" in exec_start and "pipefail" in exec_start
+    assert "tee -a @HOME@/realestateauto/logs/national_autopilot.log" in exec_start
+    # v6.2 step 4: bash execs python, so python is the main PID (SIGTERM reaches it under KillMode=mixed) and the exit status is python's
+    assert "exec @HOME@/realestateauto/.venv/bin/python" in exec_start and "pipefail" not in exec_start
+    assert values(u, "KillMode") == ["mixed"] and values(u, "TimeoutStopSec") == ["90"]
+    sms = parse_unit(SYSTEMD / "autonomous-sms.service")
+    assert values(sms, "KillMode") == ["mixed"] and values(sms, "TimeoutStopSec") == ["90"]
+    assert "--timeout-graceful-shutdown 20" in values(sms, "ExecStart")[0]
     cond = values(u, "ConditionPathExists", "Unit")
     assert "!@HOME@/realestateauto/data/MAC_ACTIVE" in cond, "the Mac marker must block the unit"
     assert "@HOME@/realestateauto/data/CLOUD_ACTIVE" in cond

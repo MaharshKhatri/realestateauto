@@ -25,9 +25,15 @@ _BOILERPLATE = re.compile(r"(?i)[^.!?]*\b(?:binding contract|constitute acceptan
                           r"privileged|wiring instructions|wire money|do not (?:read|copy|disseminate)|if you (?:are not|have received))[^.!?]*[.!?]?")
 
 
+def strip_boilerplate(text: str) -> str:
+    """v6.2 step 3f: drop legal footers / wire-fraud / confidentiality sentences (one shared stripper for the thread ledger, the reply engine and the
+    SMS path), keeping line breaks so the rest of the message reads the same."""
+    return "\n".join(" ".join(_BOILERPLATE.sub(" ", ln).split()) for ln in str(text or "").splitlines()).strip()
+
+
 def classify_thread_status(text: str) -> str | None:
     """What a reply plainly says about the house, or None. Conservative: any hint that the deal may fall through or is back on the market means None."""
-    t = " ".join(_BOILERPLATE.sub(" ", str(text or "")).split())
+    t = " ".join(strip_boilerplate(text).split())
     if not t or _NOT_UNDER_CONTRACT.search(t):
         return None
     if _UNDER_CONTRACT.search(t):

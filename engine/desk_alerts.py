@@ -31,9 +31,9 @@ IMMEDIATE = {
     "UNSENT-DRAFT": "UNSENT-DRAFT",         # v6.1: a drafted reply sat unsent 30+ minutes in reply hours
     "UNDER-CAPACITY": "UNDER-CAPACITY",     # v6.1: a healthy mailbox under 50% of its cap at 2 PM
     "SMS-STRIKES": "SMS-STRIKES",           # v6.1: 2+ carrier strikes on texts today
-    "CALL-OWED": "CALL-NOW",
+    "CALL-OWED": "CALL-NOW",                # v6.1: a counterparty asked for a call: stays in the digest until logged done
     "AI-BUDGET": "AI-BUDGET",               # v6.2: a reply the AI budget / API could not write: template draft queued
-    "UNANSWERED": "UNANSWERED",             # v6.2: human replies with no answer and no draft for 45+ minutes                # v6.1: a counterparty asked for a call: stays in the digest until logged done
+    "UNANSWERED": "UNANSWERED",             # v6.2: human replies with no answer and no draft for 45+ minutes
 }
 ROUTINE = {"DEAL-REPLY", "PARTNER-REPLY", "CALL-NOW", "REVIEW", "TELNYX_10DLC_APPROVED",
            "URGENT_CALL_REQUIRED", "MANUAL_SMS_BATCH", "AI-DIGEST", "APPROVE-REPLY", "AUTOPILOT-WARN"}
@@ -79,7 +79,6 @@ def emit(kind, entity, body, *, deliver=None):
             na = _na()
             to = (
                 os.environ.get("OPERATOR_ALERT_EMAIL")
-                or os.environ.get("OPS_MAIL_TO")
                 or os.environ.get("HUMAN_ACTION_MAIL_TO")
                 or "khatrimaharsh@gmail.com"
             ).strip()
