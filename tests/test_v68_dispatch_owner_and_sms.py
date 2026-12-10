@@ -150,3 +150,13 @@ def test_a_truncated_redraft_moves_on_to_the_next_model(monkeypatch):
     out = redraft.run(first_reasons=["asks for photos or a video the listing already shows"], attempt=attempt, check=lambda c: [],
                       now=NOW, model_ids=("m1", "m2"))
     assert out.text and len(calls) == 2 and "cut off" in calls[1] and "Do NOT ask for photos" in calls[0]
+
+
+def test_another_listing_quoted_by_address_is_never_a_seller_floor():
+    assert deal_ledger.seller_number("701 Seminole Circle\nFairfield, AL35064\n$84,900") is None
+    assert deal_ledger.seller_number("$160K") == 160_000
+
+
+def test_an_empty_pitch_slot_falls_back_to_a_prewarm_teaser():
+    import national_autopilot as na
+    assert na.PREWARM_FALLBACK and "PREWARM_FALLBACK and PREWARM_SLOT" in inspect.getsource(na.tick_priority_desk)

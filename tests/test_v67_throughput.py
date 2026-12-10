@@ -60,7 +60,7 @@ def test_the_pitch_loop_stops_at_the_first_non_send(desk, monkeypatch):
     _patch(desk, monkeypatch, accts)
     monkeypatch.setattr(desk_dispatch, "dispatch", lambda *a, **k: calls.append(1) or None)
     out = desk.na.tick_priority_desk(_weekday_noon(), desk.na.load_state())
-    assert calls == [1] and "metro_sent" not in out
+    assert calls == [1, 1] and "metro_sent" not in out          # v6.8: the empty slot tries one prewarm teaser, then stops
 
 
 def test_a_real_dispatch_respects_each_mailbox_cap(desk, monkeypatch):
