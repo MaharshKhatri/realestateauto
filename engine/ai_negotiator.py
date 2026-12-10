@@ -2093,10 +2093,31 @@ def budget_auto_block(c: Ctx, verdict: an.Verdict, body: str) -> str:
     return ""                       # a written-offer request goes through _deliver's own path (comps-only underwriting or [APPROVE-CONTRACT])
 
 
+ANSWERED_CHECK = True                                                  # v6.8b; fixtures before it pin it off
+
+
+def answered_by_hand(c: Ctx) -> bool:
+    """A message of ours to this sender after their message, in the same thread or under the same subject (the operator typed it in Gmail).
+    Can't read Sent = False (the alert still goes)."""
+    try:
+        own = set(c.io.own_addresses())
+        key = an.subject_key(c.inb.subject)
+        for m in c.io.sent_messages(c.inb.mailbox):
+            if m[0] > c.inb.date and set(m[1]) - own and (an.sent_matches(c.inb, m)
+                                                           or (key and c.inb.sender in m[1] and an.subject_key(str(m[2])) == key)):
+                return True
+    except Exception:                                                  # noqa: BLE001
+        return False
+    return False
+
+
 def hold_for_budget(c: Ctx, verdict: an.Verdict, exc: BaseException, *, rng: random.Random | None = None) -> str:
     """v6.2 step 1: the AI could not write this reply (budget or API). v6.2c-3: a price-free template goes out by itself through the normal
     gates; anything else (or a template the gates refuse) is queued with ONE [AI-BUDGET] alert and nothing is sent."""
     from engine import ai_budget_alert
+    if ANSWERED_CHECK and answered_by_hand(c):
+        log_event(c.st, c.now, c.rec, c.inb, "AI_BUDGET_TEMPLATE", "answered_by_hand", note=ai_budget_alert.reason_of(exc))
+        return "answered"                                              # v6.8b: the operator already answered it: no draft, no [AI-BUDGET]
     body = fallback_core(c, verdict) if verdict.scenario not in ("OPT_OUT", "COURTESY_CLOSE") else ""
     if body and re.search(r"\$\s*\d", body):
         body = ""                                                      # a template that names a price never goes in as the held draft
@@ -2121,7 +2142,7 @@ def _deliver(c: Ctx, text: str, raw_body: str, numbers: list[int], action: str, 
     """Schedule the reply (llm_mode and the state allow it) or put the draft in the approval queue. `vetted` (a reply_templates body) skips the
     closer-step rewrite: the template is already one fixed answer; every send-time gate still runs."""
     from engine import kill_switches, offer_letter
-    if (not formal_handled and c.track == "seller_agent" and offer_letter.FORMAL.search(c.core or "")
+    if (not formal_handled and c.track == "seller_agent" and offer_letter.FORMAL.search(offer_letter.own_words(c.core))
             and not (numbers and kill_switches.enabled("AUTO_LOI_ENABLED") and c.deal.get("id")
                      and offer_letter.eligible(c.deal, c.core, numbers[-1]))):
         # v6.0 item 9: a formal / written offer request is the LOI path or the operator, never a fact question

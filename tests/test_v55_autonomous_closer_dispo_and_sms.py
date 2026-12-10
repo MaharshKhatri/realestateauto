@@ -35,7 +35,7 @@ def test_sonnet_first_answers_without_local_drafts(monkeypatch, prompt, response
     assert sms_negotiator._choose(reply, [{"direction": "in", "body": prompt}], {}, NOW, inbound=prompt,
                                   deal={"city": "Detroit", "ask": 100000}) == response
     model, req = calls[0]
-    assert model == sms_negotiator.ac.SONNET and req["max_tokens"] == 600 and req["timeout"] == 18
+    assert model == sms_negotiator.ac.SONNET and req["max_tokens"] == sms_negotiator.REDRAFT_MAX_TOKENS and req["timeout"] == 18
     assert "Could we walk it Friday?" not in req["messages"][0]["content"]
     assert sms_copy.gsm_length(response) <= 300
 

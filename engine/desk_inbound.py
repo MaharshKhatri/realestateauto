@@ -117,7 +117,7 @@ def ingest_relay(inb, now):
         ident = ""
         if (price := _counter(current, copy, now)) and offer_letter.eligible(current, copy, price):
             ident = offer_letter.enqueue(key, current.get("agent_email"), price, now)
-        if offer_letter.FORMAL.search(copy):                        # v6.0 item 9: no letter queued -> [APPROVE-CONTRACT]
+        if offer_letter.FORMAL.search(offer_letter.own_words(copy)):                      # v6.0 item 9: no letter queued -> [APPROVE-CONTRACT]
             offer_letter.route_written(ledger.doc()["deals"].get(key, current), copy, price, now, enqueued=ident)
     else:
         brain.handoff_contract(key, who, now)
