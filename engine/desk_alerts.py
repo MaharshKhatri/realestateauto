@@ -33,6 +33,8 @@ IMMEDIATE = {
     "SMS-STRIKES": "SMS-STRIKES",           # v6.1: 2+ carrier strikes on texts today
     "CALL-OWED": "CALL-NOW",                # v6.1: a counterparty asked for a call: stays in the digest until logged done
     "AI-BUDGET": "AI-BUDGET",               # v6.2: a reply the AI budget / API could not write: template draft queued
+    "10DLC": "10DLC",                       # v6.5: a configured sending number is not assigned to the campaign
+    "BUYER-SLA": "BUYER-SLA",               # v6.5: an accepted deal with no buyer reply at 24 h / no confirmed buyer at 48 h
     "UNANSWERED": "UNANSWERED",             # v6.2: human replies with no answer and no draft for 45+ minutes
     "SUPPLY-LOW": "SUPPLY-LOW",             # v6.2c-2: under 1 sending day of never-e-mailed leads queued
 }

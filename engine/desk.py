@@ -134,7 +134,17 @@ def snapshot(now: datetime | None = None) -> dict[str, Any]:
             "active": [c for c in (convos.values() if isinstance(convos, dict) else []) if c.get("status") == "active"][:10],
             "sms": sms, "queue": len(queue), "partners": len(partners), "held": sum(1 for i in queue if i.get("held")),
             "buyers": len((_json(state_dir / "verified_buyers.json", {}) or {}).get("buyers", [])),
-            "money": _money_rows(now), "unanswered": _unanswered_count(), "ai_spend": _ai_spend(now)}
+            "money": _money_rows(now), "unanswered": _unanswered_count(), "pool": _pool_lines(now),
+            "ai_spend": _ai_spend(now)}
+
+
+def _pool_lines(now: datetime) -> list[str]:
+    """v6.5: the text number pool, last four digits only (engine/sms_transport.pool_lines)."""
+    try:
+        from engine import sms_transport
+        return sms_transport.pool_lines(now)
+    except Exception:                                           # noqa: BLE001 - the page never fails on this section
+        return ["TEXT NUMBERS: unreadable right now"]
 
 
 def _money_rows(now: datetime) -> list[dict[str, Any]]:
@@ -185,6 +195,7 @@ def render(s: dict[str, Any]) -> str:
            f"<div class='card'>10DLC: <b>{html.escape(str(campaign.get('status') or 'unknown'))}</b> · texting {'ON' if campaign.get('provisioned') else 'queued'} · "
            f"sent {html.escape(str((sms['outbound'] or {}).get('sent', 0)))} · queued {sms['queued']}</div>",
            _table(["when", "from", "text"], [[_when(r[0]), _last4(r[1]), r[2]] for r in sms["inbound"]], "no texts received"),
+           "<pre class='muted'>" + html.escape("\n".join(s.get("pool") or [])) + "</pre>",
            "<h2>Queue and verifiers</h2>",
            _table(["item", "count"], [["listings queued (held)", f"{s['queue']} ({s['held']})"], ["buyer notes queued", s["partners"]],
                                       ["verified buyers on file", s["buyers"]], ["last refill appended", last_refill.get("appended", "-")],

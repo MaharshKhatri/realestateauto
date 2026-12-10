@@ -502,6 +502,7 @@ def apply_message(deal, *, who, role, text, message_id, now, thread=None, author
     else:
         b = participants.setdefault(who, {"contact": who})
         b["thread"] = thread or b.get("thread", {})
+        b.setdefault("replied_at", now.isoformat())                       # v6.5: the first buyer reply (buyer_shortlist SLA / telemetry)
         if HOSTILE.search(text) or re.search(r"\b(?:pass on this|not interested|can't make it|backing out)\b", text, re.I):
             b["withdrawn"] = True
             return

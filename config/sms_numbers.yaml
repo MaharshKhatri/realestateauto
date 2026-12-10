@@ -1,0 +1,13 @@
+# v6.5: local presence for FIRST texts only. A first text to a contact prefers a pool number whose area code matches the deal's
+# market (or the contact's own area code), then the least-used number; every later text to that contact uses the number it first
+# used (engine/sms_transport.sticky_sender). Area codes and markets only: the numbers themselves live in TELNYX_FROM_NUMBERS (.env).
+# A market key is "<city>_<state>", lower case, spaces as underscores.
+markets:
+  columbus_oh: [614, 380]
+  cincinnati_oh: [513]
+  cleveland_oh: [216]
+  indianapolis_in: [317, 463]
+  detroit_mi: [313]
+# Established numbers that skip the 25 / 50 / 75 / 100 warm-up ramp (they stay under the brand / T-Mobile pool cap and every other gate).
+# Area code + last 4 only ("AAA*LLLL"); never a full number here. Env SMS_RAMP_EXEMPT adds more.
+ramp_exempt: ["513*8899"]

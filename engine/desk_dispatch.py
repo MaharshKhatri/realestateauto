@@ -38,7 +38,9 @@ def candidates(deals, *, hunting_only=False):
                 continue
             if hunting_only and a["kind"] not in HUNT_PITCH_KINDS:
                 continue
-            lane = -1 if hunt and a["kind"] in HUNT_PITCH_KINDS else a.get("lane", 0)
+            lane = a.get("lane", 0)
+            if hunt and a["kind"] in HUNT_PITCH_KINDS:
+                lane = min(-1, lane)            # v6.5: a shortlist wave keeps its own best-first lanes (-1 - points/1000) inside the hunt
             rows.append((lane, -float(d.get("ev", 0)), d["id"], a["id"]))
     return sorted(rows)
 

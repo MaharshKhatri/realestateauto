@@ -143,7 +143,10 @@ def test_pacing_rotation_carrier_brake_and_daily_cap(live):
                           1, f"carrier-{i}"))
             conn.execute("INSERT INTO desk_sms_attempt VALUES (?,'cold',NULL,?)",
                          (f"health-{i}", "40002" if i < 3 else ""))
-    assert transport.reserve_number(GATE, "braked-number", SELLER, "Hi", NOW + timedelta(seconds=10)) == B
+    # v6.5 sticky sender: SELLER's number with us (A) is braked, so the text is held with one [SMS-STUCK]; it never moves to B
+    why = []
+    assert not transport.reserve_number(GATE, "braked-number", SELLER, "Hi", NOW + timedelta(seconds=10), why=why)
+    assert why == ["sticky_retired"]
     with transport.db() as conn:
         conn.execute("INSERT INTO desk_sms VALUES (?,?,?,?,?,?,'sent','more')",
                      ("at-cap", SELLER, B, "2026-12-08", (NOW + timedelta(seconds=14)).timestamp(), 972))

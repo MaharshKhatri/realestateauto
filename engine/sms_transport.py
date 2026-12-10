@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import random
+import re
 import threading
 import time
 from dataclasses import replace
@@ -46,7 +47,9 @@ CREATE INDEX IF NOT EXISTS desk_sms_phone ON desk_sms(phone, at);
 CREATE INDEX IF NOT EXISTS desk_sms_provider ON desk_sms(provider_id);
 CREATE INDEX IF NOT EXISTS desk_sms_day ON desk_sms(day, from_number, at);
 CREATE INDEX IF NOT EXISTS desk_sms_number ON desk_sms(from_number, at);
-CREATE TABLE IF NOT EXISTS desk_sms_spam (from_number TEXT, at REAL, codes TEXT);"""
+CREATE TABLE IF NOT EXISTS desk_sms_spam (from_number TEXT, at REAL, codes TEXT);
+CREATE TABLE IF NOT EXISTS desk_sms_body (id TEXT PRIMARY KEY, day TEXT, fingerprint TEXT, phone TEXT);
+CREATE INDEX IF NOT EXISTS desk_sms_body_day ON desk_sms_body(day, fingerprint);"""
 LANDLINE = {"10002", "21614", "30006", "40001", "40013", "40302", "40305"}
 # v6.2 step 6: 40021 (33 rejections on Dec 8-9) is on none of Telnyx's published error-code pages (messaging error codes, the API error
 # catalog, message detail records; read 2026-12-09), so it is NOT treated as a landline (that dead-listed the number for good). An
@@ -332,6 +335,169 @@ def brake_report(now, *, state_dir=None, hours=24):
     return out
 
 
+# v6.5 Part A: the number pool. Sticky sender (one of our numbers per contact, for good), local presence on first texts, a per-number
+# warm-up ramp on the cold lanes and a pool-wide cap on one cold body (no snowshoeing). The brand / T-Mobile daily cap stays the pool's
+# one shared limit (campaign_limits): adding numbers never raises it.
+STICKY = True                                  # module switches: a test may pin one off with monkeypatch
+RAMP = True
+SAME_BODY_GUARD = True
+NUMBERS_CONFIG = Path(__file__).resolve().parents[1] / "config" / "sms_numbers.yaml"
+LIVE_STATUSES_SQL = "status NOT IN ('rejected','retryable','failed')"
+_GREETING = re.compile(r"^\s*(?:hi|hello|hey|good\s+(?:morning|afternoon|evening))\b[^,!.:\n\-]{0,40}[,!.:\-]+\s*", re.I)
+
+
+def ramp_caps():
+    """SMS_NUMBER_RAMP (default 25,50,75,100): a number's cold-lane segment cap on its 1st / 2nd / 3rd / 4th+ sending day."""
+    raw = os.getenv("SMS_NUMBER_RAMP") or "25,50,75,100"
+    try:
+        caps = [int(x) for x in raw.split(",") if x.strip()]
+    except ValueError:
+        caps = []
+    return caps if caps and all(c > 0 for c in caps) else [25, 50, 75, 100]
+
+
+def same_body_limit():
+    try:
+        return max(1, int(os.getenv("SMS_SAME_BODY_PER_DAY") or 40))
+    except ValueError:
+        return 40
+
+
+def area_code(number):
+    d = deal_ledger.digits(number)
+    return d[2:5] if d else ""
+
+
+def last4(number):
+    return "..." + (re.sub(r"\D", "", str(number or ""))[-4:] or "????")
+
+
+def market_key(city="", state=""):
+    city = re.sub(r"[^a-z0-9]+", "_", str(city or "").strip().lower()).strip("_")
+    state = str(state or "").strip().lower()
+    return f"{city}_{state}" if city and state else ""
+
+
+def market_codes(market=None):
+    """Area codes configured for a deal's market. `market` is a key ("columbus_oh"), a "City, ST" string or a dict with city / state
+    (or market) fields."""
+    if not market:
+        return set()
+    if isinstance(market, dict):
+        keys = [market_key(market.get("city"), market.get("state"))]
+        if "," in str(market.get("market") or ""):
+            c, _, st = str(market["market"]).rpartition(",")
+            keys.append(market_key(c, st))
+    elif "," in str(market):
+        c, _, st = str(market).rpartition(",")
+        keys = [market_key(c, st)]
+    else:
+        keys = [str(market).strip().lower()]
+    try:
+        import yaml
+        conf = yaml.safe_load(NUMBERS_CONFIG.read_text(encoding="utf-8")) or {}
+    except (OSError, ValueError, ImportError):
+        return set()
+    table = {str(k).lower(): {str(c) for c in (v or [])} for k, v in (conf.get("markets") or {}).items()}
+    return set().union(*(table.get(k, set()) for k in keys if k))
+
+
+def sending_day(con, number, day):
+    """1 on a number's first sending day, 2 on its second ... counted from its first send (desk_sms in the SMS DB)."""
+    before = con.execute(f"SELECT COUNT(DISTINCT day) FROM desk_sms WHERE from_number=? AND day<? AND {LIVE_STATUSES_SQL}",
+                         (number, day)).fetchone()[0]
+    return int(before or 0) + 1
+
+
+def _exempt_keys():
+    """Established numbers that skip the warm-up ramp: config/sms_numbers.yaml `ramp_exempt` (area code + last 4, "AAA*LLLL", so no full
+    number sits in a tracked file) plus env SMS_RAMP_EXEMPT (comma list of full numbers or "AAA*LLLL")."""
+    entries = [x for x in (os.getenv("SMS_RAMP_EXEMPT") or "").split(",") if x.strip()]
+    try:
+        import yaml
+        conf = yaml.safe_load(NUMBERS_CONFIG.read_text(encoding="utf-8")) or {}
+        entries += [str(x) for x in (conf.get("ramp_exempt") or [])]
+    except (OSError, ValueError, ImportError):
+        pass
+    keys = set()
+    for entry in entries:
+        if "*" in entry:
+            code, _, tail = entry.partition("*")
+            code, tail = re.sub(r"\D", "", code), re.sub(r"\D", "", tail)
+            if len(code) == 3 and len(tail) == 4:
+                keys.add(code + tail)
+        elif d := deal_ledger.digits(entry):
+            keys.add(d[2:5] + d[-4:])
+    return keys
+
+
+def ramp_exempt(number):
+    """An established number: no 25 / 50 / 75 / 100 warm-up. The brand / T-Mobile pool cap, the per-number cap, the carrier brake, the
+    same-body cap and the sticky sender still apply to it."""
+    d = deal_ledger.digits(number)
+    return bool(d) and d[2:5] + d[-4:] in _exempt_keys()
+
+
+def ramp_cap(con, number, day):
+    caps = ramp_caps()
+    return caps[min(sending_day(con, number, day), len(caps)) - 1]
+
+
+def cold_used(con, number, day):
+    """Segments this number sent today outside the reply lane (the lanes the ramp caps)."""
+    return int(con.execute(
+        "SELECT COALESCE(SUM(d.parts),0) FROM desk_sms d LEFT JOIN desk_sms_attempt a USING(id) "
+        f"WHERE d.from_number=? AND d.day=? AND COALESCE(a.lane,'cold')<>'reply' AND d.{LIVE_STATUSES_SQL}", (number, day)).fetchone()[0])
+
+
+def body_fingerprint(text):
+    """The cold body with its greeting removed, whitespace and case folded (the same pitch to many people hashes the same)."""
+    rest = _GREETING.sub("", str(text or ""), count=1)
+    return hashlib.sha256(re.sub(r"\s+", " ", rest).strip().lower().encode()).hexdigest()[:32]
+
+
+def same_body_count(con, fingerprint, day, phone=""):
+    return int(con.execute(
+        "SELECT COUNT(DISTINCT b.phone) FROM desk_sms_body b JOIN desk_sms d USING(id) "
+        f"WHERE b.day=? AND b.fingerprint=? AND b.phone<>? AND d.{LIVE_STATUSES_SQL}", (day, fingerprint, phone)).fetchone()[0])
+
+
+def sticky_sender(con, phone):
+    """v6.5: the pool number this contact already texts with ("" = none): the latest of the number they texted (inbound.to_phone),
+    the gateway's live outbound rows and our own live reservations (desk_sms). Once set, every later text uses it."""
+    from engine import sms_gateway
+    best = (0.0, "")
+    try:
+        row = con.execute(f"SELECT from_number n, at t FROM desk_sms WHERE phone=? AND {LIVE_STATUSES_SQL} ORDER BY at DESC LIMIT 1",
+                          (phone,)).fetchone()
+        if row and row["n"]:
+            best = (float(row["t"] or 0), row["n"])
+    except Exception:                                                # noqa: BLE001
+        pass
+    for sql, args in (("SELECT to_phone n, received_at t FROM inbound WHERE from_phone=? ORDER BY received_at DESC LIMIT 1", (phone,)),
+                      ("SELECT from_phone n, created_at t FROM outbound WHERE to_phone=? AND status NOT IN ('failed','cancelled','rejected') "
+                       "ORDER BY created_at DESC LIMIT 1", (phone,))):
+        try:
+            row = con.execute(sql, args).fetchone()
+        except Exception:                                            # noqa: BLE001 - the gateway tables may not exist yet
+            continue
+        if row and row["n"] and sms_gateway._ts(row["t"]) >= best[0]:
+            best = (sms_gateway._ts(row["t"]), row["n"])
+    return best[1]
+
+
+def sticky_alert(phone, number, why):
+    """One [SMS-STUCK] per contact and retired number: the text is held, never moved to another number."""
+    body = (f"A text to the contact ending {last4(phone)} is held: their number with us ({last4(number)}) is {why}. A contact never gets "
+            "texts from two of our numbers, so nothing goes until that number is back on the campaign and healthy, or you answer them "
+            "yourself.\nCheck: python -m engine.sms_transport --pool-status")
+    try:
+        return bool(desk_alerts.emit("SMS-STUCK", f"sender retired {last4(number)} contact {last4(phone)}", body))
+    except Exception:                                                # noqa: BLE001
+        LOGGER.warning("sticky sender alert failed", exc_info=True)
+        return False
+
+
 def undocumented_backoff(con, phone, now):
     """The undocumented Telnyx codes this number drew in the last UNDOCUMENTED_BACKOFF (empty = none)."""
     since = (now - UNDOCUMENTED_BACKOFF).timestamp()
@@ -341,63 +507,114 @@ def undocumented_backoff(con, phone, now):
 
 
 def reserve_number(gate, key, phone, text, now, *, lane="cold", parent=None, sender=None,
-                   state_dir=None, spacing=0, track_contact=False):
+                   state_dir=None, spacing=0, track_contact=False, market=None, why=None):
+    """Claim a pool number for one text (None = not now). `why`, a list, gets the hold reason: "sticky_retired", "sticky_busy",
+    "same_body", "ramp" or "busy"."""
+    why = why if why is not None else []
     numbers = pool_numbers(gate)
     cap, mps = campaign_limits(gate)
     per_number = int(os.getenv("SMS_SENDER_DAILY_CAP", "1000"))
     if not (numbers and cap > 0 and mps > 0) or sender is not None and sender not in numbers:
+        why.append("busy")
         return None
     parts = sms_copy.segments(text)
     stamp = now.timestamp()
     day = now.astimezone(ET).date().isoformat()
+    stuck = None
+    picked = None
     with db(state_dir) as con:
         con.execute("BEGIN IMMEDIATE")
-        if con.execute("SELECT 1 FROM desk_sms WHERE id=?", (key,)).fetchone():
-            return None
-        if lane != "reply" and undocumented_backoff(con, phone, now):
-            return None
-        # A follow-up claims its parent once. Any inbound, even an unclassified reply, cancels it.
-        if parent:
-            if con.execute("SELECT 1 FROM desk_sms_attempt WHERE parent=?", (parent,)).fetchone():
-                return None
-            first = con.execute("SELECT at,status FROM desk_sms WHERE id=? AND phone=?", (parent, phone)).fetchone()
-            if (not first or first["status"] not in ("sent", "delivered", "accepted", "queued", "sending")
-                    or not COOLDOWN.total_seconds() <= stamp - first["at"] < 72 * 3600):
-                return None
-            at = datetime.fromtimestamp(first["at"], timezone.utc).isoformat()
-            if con.execute("SELECT 1 FROM inbound WHERE from_phone=? AND received_at>=?", (phone, at)).fetchone():
-                return None
-        if track_contact and con.execute("SELECT 1 FROM desk_sms WHERE phone=? AND at>?", (
-                phone, stamp - COOLDOWN.total_seconds())).fetchone():
-            return None
-        last = con.execute("SELECT at,parts FROM desk_sms ORDER BY at DESC LIMIT 1").fetchone()
-        if last and last["at"] + last["parts"] / mps + spacing > stamp:
-            return None
-        slowed = {n for n in numbers if spam_strikes(con, n, now)}           # v6.1 item 3: half pace after a spam-filter rejection
-        if slowed and lane != "reply":
-            mine = {n: con.execute("SELECT MAX(at) FROM desk_sms WHERE from_number=?", (n,)).fetchone()[0] for n in slowed}
-            numbers = [n for n in numbers if n not in slowed or not mine[n] or mine[n] + 2 * 2 / mps <= stamp]
-            if not numbers:
-                return None
-        usage = {r["from_number"]: r["n"] for r in con.execute(
-            "SELECT from_number,SUM(parts) n FROM desk_sms WHERE day=? GROUP BY from_number", (day,))}
-        if lane != "reply":
-            if sum(usage.values()) + parts > cap:
-                return None
-            healthy = []
-            for number in numbers:
-                if usage.get(number, 0) + parts > per_number:
-                    continue
-                if carrier_brake(con, number, now)["throttled"]:
-                    continue
-                healthy.append(number)
-            if not healthy:
-                return None
-            # Prefer the number with the most remaining capacity. An unhealthy number probes after a quiet period.
-            sender = min(healthy, key=lambda n: (usage.get(n, 0), n))
-        con.execute("INSERT INTO desk_sms VALUES (?,?,?,?,?,?,'reserved','')", (key, phone, sender, day, stamp, parts))
-        con.execute("INSERT INTO desk_sms_attempt(id,lane,parent) VALUES (?,?,?)", (key, lane, parent))
-        return sender
+        picked, stuck = _reserve(con, numbers, cap, mps, per_number, key, phone, text, parts, stamp, day, now, lane, parent,
+                                 sender, spacing, track_contact, market, why)
+    if stuck:
+        sticky_alert(phone, *stuck)
+    return picked
+
+
+def _reserve(con, numbers, cap, mps, per_number, key, phone, text, parts, stamp, day, now, lane, parent, sender, spacing,
+             track_contact, market, why):
+    if con.execute("SELECT 1 FROM desk_sms WHERE id=?", (key,)).fetchone():
+        why.append("busy")
+        return None, None
+    if lane != "reply" and undocumented_backoff(con, phone, now):
+        why.append("undocumented")                            # v6.2 step 6: no cold / program text for 7 days after an undocumented code
+        return None, None
+    # A follow-up claims its parent once. Any inbound, even an unclassified reply, cancels it.
+    if parent:
+        if con.execute("SELECT 1 FROM desk_sms_attempt WHERE parent=?", (parent,)).fetchone():
+            why.append("busy")
+            return None, None
+        first = con.execute("SELECT at,status FROM desk_sms WHERE id=? AND phone=?", (parent, phone)).fetchone()
+        if (not first or first["status"] not in ("sent", "delivered", "accepted", "queued", "sending")
+                or not COOLDOWN.total_seconds() <= stamp - first["at"] < 72 * 3600):
+            why.append("busy")
+            return None, None
+        at = datetime.fromtimestamp(first["at"], timezone.utc).isoformat()
+        if con.execute("SELECT 1 FROM inbound WHERE from_phone=? AND received_at>=?", (phone, at)).fetchone():
+            why.append("busy")
+            return None, None
+    if track_contact and con.execute("SELECT 1 FROM desk_sms WHERE phone=? AND at>?", (
+            phone, stamp - COOLDOWN.total_seconds())).fetchone():
+        why.append("busy")
+        return None, None
+    last = con.execute("SELECT at,parts FROM desk_sms ORDER BY at DESC LIMIT 1").fetchone()
+    if last and last["at"] + last["parts"] / mps + spacing > stamp:
+        why.append("busy")
+        return None, None
+    sticky = sticky_sender(con, phone) if STICKY else ""
+    if sticky:
+        if sender is not None and sender != sticky:
+            why.append("sticky_mismatch")                     # never a second number, whatever the caller asked for
+            return None, None
+        if sticky not in numbers:
+            why.append("sticky_retired")
+            return None, (sticky, "no longer on the campaign (removed or unassigned)")
+        if lane != "reply" and carrier_brake(con, sticky, now)["throttled"]:
+            why.append("sticky_retired")
+            return None, (sticky, "braked by carrier rejections")
+    slowed = {n for n in numbers if spam_strikes(con, n, now)}           # v6.1 item 3: half pace after a spam-filter rejection
+    if slowed and lane != "reply":
+        mine = {n: con.execute("SELECT MAX(at) FROM desk_sms WHERE from_number=?", (n,)).fetchone()[0] for n in slowed}
+        numbers = [n for n in numbers if n not in slowed or not mine[n] or mine[n] + 2 * 2 / mps <= stamp]
+        if not numbers or sticky and sticky not in numbers:
+            why.append("sticky_busy" if sticky else "busy")
+            return None, None
+    usage = {r["from_number"]: r["n"] for r in con.execute(
+        "SELECT from_number,SUM(parts) n FROM desk_sms WHERE day=? GROUP BY from_number", (day,))}
+    fingerprint = body_fingerprint(text) if lane != "reply" else ""
+    if lane != "reply":
+        if sum(usage.values()) + parts > cap:                     # the brand / T-Mobile cap: one limit for the whole pool
+            why.append("busy")
+            return None, None
+        if SAME_BODY_GUARD and same_body_count(con, fingerprint, day, phone) >= same_body_limit():
+            why.append("same_body")                               # T-Mobile "program evasion": one cold body, pool-wide
+            return None, None
+        healthy, ramped = [], False
+        for number in ([sticky] if sticky else numbers):
+            if usage.get(number, 0) + parts > per_number:
+                continue
+            if RAMP and not ramp_exempt(number) and cold_used(con, number, day) + parts > ramp_cap(con, number, day):
+                ramped = True
+                continue
+            if carrier_brake(con, number, now)["throttled"]:
+                continue
+            healthy.append(number)
+        if not healthy:
+            why.append("ramp" if ramped else "sticky_busy" if sticky else "busy")
+            return None, None
+        if sticky:
+            sender = sticky
+        else:
+            # A first text: a number local to the deal's market (or to the contact), then the most remaining capacity.
+            local = market_codes(market) | {area_code(phone)}
+            sender = min(healthy, key=lambda n: (area_code(n) not in local, usage.get(n, 0), n))
+    elif sticky:
+        sender = sticky
+    con.execute("INSERT INTO desk_sms VALUES (?,?,?,?,?,?,'reserved','')", (key, phone, sender, day, stamp, parts))
+    con.execute("INSERT INTO desk_sms_attempt(id,lane,parent) VALUES (?,?,?)", (key, lane, parent))
+    if fingerprint:
+        con.execute("INSERT OR REPLACE INTO desk_sms_body VALUES (?,?,?,?)", (key, day, fingerprint, phone))
+    return sender, None
 
 
 def spam_strikes(con, sender, now, window=SPAM_SLOW):
@@ -576,7 +793,10 @@ def _row_is_listing(row):
     return str(row.get("kind") or ("listing" if row.get("street") else "")).strip().lower() == "listing"
 
 
-def send_program_text(gateway, phone, body, key, now, zone, *, kind="buyer"):
+HOLD_REASONS = {"sticky_retired", "sticky_busy", "sticky_mismatch", "same_body", "ramp", "undocumented"}
+
+
+def send_program_text(gateway, phone, body, key, now, zone, *, kind="buyer", market=None):
     """v5.7: one program text we start (a walk request to a buyer with no live thread), under the same consent as the cold program
     (SMS_DIRECT_B2B or a documented consent), the campaign's number reservation, quiet hours, brakes and the stop list.
     -> (status, from_number)."""
@@ -592,7 +812,7 @@ def send_program_text(gateway, phone, body, key, now, zone, *, kind="buyer"):
     if append_opt_out() and gateway.ledger.needs_opt_out_notice(phone, now=now, idempotency_key=key):
         with_notice += " " + OPT_OUT_TEXT
     number = reserve_number(gate, key, phone, with_notice, now, lane="cold", state_dir=gateway.config.state_dir, spacing=.1,
-                            track_contact=True)
+                            track_contact=True, market=market)
     if not number:
         return "deferred", ""
     try:
@@ -656,11 +876,13 @@ def _dispatch_program(gateway, gate, item, now, rng):
             consent_source=f"b2b_{row.get('kind', 'directory')}",
             business_line=True,
         )
+    why = []
     number = reserve_number(gate, key, phone, with_notice, now, lane="followup" if parent else "cold",
                             parent=parent, state_dir=gateway.config.state_dir, spacing=rng.uniform(.1, .8),
-                            track_contact=True)
+                            track_contact=True, market=row, why=why)
     if not number:
-        return "deferred"
+        # v6.5: a held contact (retired sticky number, its own cap, a pool-wide body cap) never stops the rest of the batch
+        return "held" if set(why) & HOLD_REASONS else "deferred"
     if not parent and row["kind"] == "listing":
         fields = {k: row[k] for k in ("city", "market", "zip", "agent_name", "listing_id", "url", "description",
                                       "ask", "dom", "beds", "sqft", "rehab", "facts", "underwriting",
@@ -854,3 +1076,71 @@ def status(now):
         "awaiting_documented_consent": 0 if direct_b2b() else sum(row["phone"] not in contacts for row in queued),
         "floor": sourcing.SMS_QUEUE_FLOOR, "target": sourcing.SMS_QUEUE_TARGET,
     }
+
+
+def configured_numbers():
+    configured = os.getenv("TELNYX_FROM_NUMBERS") or os.getenv("SMS_FROM_NUMBER", "")
+    return sorted({deal_ledger.digits(n) for n in configured.split(",")} - {""})
+
+
+def pool_status(now, *, state_dir=None, gate=None):
+    """v6.5: every configured or assigned number (last 4 digits only) with its area code, campaign assignment, sending day, today's
+    cold-lane segments against its ramp cap, brake state and spam strikes in 24 h, plus the pool's total against the brand cap."""
+    gate = gate if gate is not None else desk_state.read(Path(state_dir or root()) / "telnyx_campaign.json", {})
+    assigned = {deal_ledger.digits(n) for n in gate.get("assigned_numbers", ())} - {""}
+    live = set(pool_numbers(gate))
+    cap, _ = campaign_limits(gate)
+    per_number = int(os.getenv("SMS_SENDER_DAILY_CAP", "1000"))
+    day = now.astimezone(ET).date().isoformat()
+    rows = []
+    with db(state_dir) as con:
+        total = int(con.execute("SELECT COALESCE(SUM(parts),0) FROM desk_sms WHERE day=? AND " + LIVE_STATUSES_SQL, (day,)).fetchone()[0])
+        for number in sorted(set(configured_numbers()) | assigned):
+            brake = carrier_brake(con, number, now)
+            rows.append({
+                "number": last4(number), "area_code": area_code(number), "assigned": number in assigned,
+                "configured": number in configured_numbers(), "in_pool": number in live,
+                "sending_day": sending_day(con, number, day), "used_today": cold_used(con, number, day),
+                "cap": min(per_number, ramp_cap(con, number, day)) if RAMP and not ramp_exempt(number) else per_number,
+                "ramp_exempt": ramp_exempt(number),
+                "brake": "throttled" if brake["throttled"] else f"ok ({brake['strikes']} strikes in last {brake['attempts']})",
+                "spam_strikes_24h": spam_strikes(con, number, now, window=timedelta(hours=24)),
+            })
+    return {"numbers": rows, "pool_used_today": total, "brand_cap": cap, "day": day}
+
+
+def pool_lines(now, *, state_dir=None):
+    st = pool_status(now, state_dir=state_dir)
+    out = [f"TEXT NUMBERS: pool {st['pool_used_today']} / {st['brand_cap']} segments today (brand cap, shared by every number)"]
+    for r in st["numbers"]:
+        out.append(f"  {r['number']} ({r['area_code']}) assigned {'yes' if r['assigned'] else 'NO'}"
+                   f"{'' if r['configured'] else ' (not configured)'} | day {r['sending_day']} | {r['used_today']} / {r['cap']} cold"
+                   f"{' (established: no ramp, brand cap)' if r.get('ramp_exempt') else ''}"
+                   f" | brake {r['brake']} | spam strikes 24 h {r['spam_strikes_24h']}")
+    if not st["numbers"]:
+        out.append("  no number configured (TELNYX_FROM_NUMBERS / SMS_FROM_NUMBER)")
+    return out
+
+
+def main(argv=None):
+    import argparse
+    import sys
+    parser = argparse.ArgumentParser(prog="python -m engine.sms_transport")
+    parser.add_argument("--pool-status", action="store_true", help="each pool number (last 4 digits) with its cap, brake and strikes")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    from core.config import load_dotenv
+    load_dotenv()
+    now = datetime.now(timezone.utc)
+    if args.pool_status or not argv:
+        if args.json:
+            print(json.dumps(pool_status(now), indent=2))
+        else:
+            print("\n".join(pool_lines(now)))
+        return 0
+    parser.print_help(sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

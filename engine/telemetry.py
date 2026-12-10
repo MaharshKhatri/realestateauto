@@ -56,7 +56,18 @@ CREATE INDEX IF NOT EXISTS ix_events_type_ts ON events (event_type, event_ts);
 CREATE INDEX IF NOT EXISTS ix_events_thread ON events (thread_key);
 CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT, 'telemetry events are immutable'); END;
 CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT, 'telemetry events are immutable'); END;
+CREATE TABLE IF NOT EXISTS buyer_match (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_ts TEXT NOT NULL,
+    event TEXT NOT NULL CHECK (event IN ('shortlist_built','first_contacted','first_reply')),
+    deal_id TEXT, shortlist_size INTEGER, contacted INTEGER, replied INTEGER,
+    minutes_to_first_contact REAL, minutes_to_first_reply REAL,
+    dedupe_key TEXT UNIQUE
+);
+CREATE TRIGGER IF NOT EXISTS buyer_match_no_update BEFORE UPDATE ON buyer_match BEGIN SELECT RAISE(ABORT, 'telemetry events are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS buyer_match_no_delete BEFORE DELETE ON buyer_match BEGIN SELECT RAISE(ABORT, 'telemetry events are immutable'); END;
 """
+BUYER_MATCH_EVENTS = ("shortlist_built", "first_contacted", "first_reply")
 
 
 # -- location, switch, connection ----------------------------------------------------------------------------------------------------
@@ -269,6 +280,31 @@ def record(event_type: str, *, event_ts: datetime | str | None = None, deal_id: 
             finally:
                 con.close()
     except Exception as exc:                                    # noqa: BLE001 - a ledger problem must never stop a send, a poll or a reply
+        _failures["n"] += 1
+        _failures["last"] = type(exc).__name__
+        return None
+
+
+def record_buyer_match(event: str, *, deal_id: Any, shortlist_size: int | None = None, contacted: int | None = None, replied: int | None = None,
+                       minutes_to_first_contact: float | None = None, minutes_to_first_reply: float | None = None,
+                       event_ts: datetime | str | None = None, dedupe: str | None = None, path: Path | None = None) -> int | None:
+    """v6.5: one buyer-match event (counts and minutes only: no buyer name, e-mail, phone or address). NEVER raises."""
+    try:
+        if not enabled() or event not in BUYER_MATCH_EVENTS:
+            return None
+        num = lambda v: None if v is None else round(float(v), 1)          # noqa: E731
+        row = (_iso(event_ts), event, _clean(deal_id), shortlist_size, contacted, replied, num(minutes_to_first_contact),
+               num(minutes_to_first_reply), _clean(dedupe))
+        with _lock:
+            con = connect(path)
+            try:
+                cur = con.execute("INSERT OR IGNORE INTO buyer_match (event_ts, event, deal_id, shortlist_size, contacted, replied, "
+                                  "minutes_to_first_contact, minutes_to_first_reply, dedupe_key) VALUES (?,?,?,?,?,?,?,?,?)", row)
+                con.commit()
+                return int(cur.lastrowid) if cur.rowcount else None
+            finally:
+                con.close()
+    except Exception as exc:                                    # noqa: BLE001
         _failures["n"] += 1
         _failures["last"] = type(exc).__name__
         return None
