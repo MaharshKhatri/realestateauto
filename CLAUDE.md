@@ -2960,6 +2960,10 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     (agents e-mailed 24-48 h ago, no reply) to send by hand. `www.khatriacquisitions.com` 301-redirects to the apex (Cloudflare redirect rule).
   - **VM services**: `wholesale-autopilot`, `wholesale-watchdog.timer`, `wholesale-brain.timer`, `autonomous-sms`, `telnyx-campaign.timer`,
     `cloudflared`. The compliance site is a Cloudflare Worker with static assets (`khatri-acquisitions-site`, dashboard upload of `index.html`).
+  - **Installing units** (2026-12-10): `deploy/systemd/*` are TEMPLATES (@USER@ / @HOME@). Never copy them raw into /etc/systemd/system (2026-12-09: "bad unit
+    file setting", the sender and SMS service did not restart). On the VM: `bash deploy/install_units.sh [--dry-run] [--restart] [UNIT ...]`: renders, refuses a leftover
+    placeholder, runs systemd-analyze verify, keeps any EnvironmentFile= the installed unit had in `<unit>.d/10-preserved-environment.conf`, daemon-reloads, and with
+    --restart restarts running (or failed, non-timer) services. `tests/test_v62c_install_units.py` fails if a tracked doc or script prints a raw copy.
 - **Self-refilling deal & buyer pipeline v2, 2026-12-04** (operator mission: close Deal #1 fast on the refundable $500 / $1,000 earnest
   money; `engine/contact_enrichment.py`, `engine/close_probability.py`, `engine/buyer_sourcing.py`, `engine/rentcast_supply.py`,
   `scripts/enrich_buyers.py`; tests `test_contact_enrichment.py`, `test_close_probability.py`, `test_buyer_sourcing.py`,
