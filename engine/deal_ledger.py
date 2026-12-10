@@ -406,6 +406,7 @@ def score(deal, now):
 REVIVE = re.compile(
     r"\b(?:see if (?:we|they|the seller|i) (?:can|could)|can (?:we|you) (?:do|get|make|meet)|let'?s (?:do|talk|make|try)|"
     r"(?:would|will|could) (?:they|the seller|seller|my client|the owner) (?:take|do|accept|consider|go)|"
+    r"(?:seller|client|owner|they|he|she) (?:will|would|may|might) consider|(?:a (?:little|bit) |somewhat |very )?flexible|"   # v6.7
     r"(?:still|very|definitely) interested|is still (?:available|for sale|on the market)|back on (?:the )?market|"
     r"\bcounter(?:ed|ing)?\b|(?:we|they|seller|the seller) (?:can|could|will) (?:do|accept|take)|open to|willing to|"
     r"how about|what about|price (?:drop|reduc)|reduced|came down|fell through|deal (?:fell|died|is off)|"
@@ -422,7 +423,8 @@ def revivable(deal: dict, text: str) -> bool:
         return False
     if str(deal.get("dead_reason") or "").startswith(("opt_out", "hard_stop", "operator")):
         return False
-    t = clean(text)
+    from core import opt_out as _oo
+    t = _oo.scrub(clean(text))                                           # v6.7: "not interested in discounting" is no stop
     return bool(REVIVE.search(t)) and not HOSTILE.search(t) and not DEAD.search(t) and not _NOT_REVIVE.search(t)
 
 
@@ -503,7 +505,8 @@ def apply_message(deal, *, who, role, text, message_id, now, thread=None, author
         b = participants.setdefault(who, {"contact": who})
         b["thread"] = thread or b.get("thread", {})
         b.setdefault("replied_at", now.isoformat())                       # v6.5: the first buyer reply (buyer_shortlist SLA / telemetry)
-        if HOSTILE.search(text) or re.search(r"\b(?:pass on this|not interested|can't make it|backing out)\b", text, re.I):
+        from core import opt_out as _oo
+        if HOSTILE.search(text) or re.search(r"\b(?:pass on this|not interested|can't make it|backing out)\b", _oo.scrub(text), re.I):
             b["withdrawn"] = True
             return
         b["interested"] = True

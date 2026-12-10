@@ -2014,7 +2014,7 @@ def test_touch_2_is_one_threaded_reply_from_the_same_mailbox_with_the_original_f
     assert msg["Reply-To"] is None and "operator@example.com" in msg["From"]
     body = msg.get_content()
     assert body.startswith("Hi Debbie, just floating this back to the top in case it got buried. Is 329 Earl Rd NW still available?")
-    assert "Happy to review any interior photos or put an as-is offer together if the seller is motivated." in body
+    assert "Happy to put an as-is offer together if the seller is motivated." in body
     assert "Iselin, NJ 08830" in body and 'rather I not email you again' in body and "—" not in body            # CAN-SPAM footer stays; no dash
     assert na.hc.lint(body) == [] and na.copy_problems(body) == []
     st = na.load_state()

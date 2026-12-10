@@ -784,6 +784,11 @@ def photo_count(row: dict[str, Any]) -> int:
     return n if n or not isinstance(raw, dict) else photo_count(raw)
 
 
+def _listing_media():
+    from engine import listing_media
+    return listing_media
+
+
 def touch1_listing_body(c: dict[str, Any]) -> str:
     """The price-free Touch-1 opener to a listing agent. c: {"agent_name", "street", "city", "state", "zip"[, "property_class"]}.
     Statutory lines first for a state that requires them (Indiana), the sniper's sign-off last.
@@ -802,7 +807,7 @@ def touch1_listing_body(c: dict[str, Any]) -> str:
             ask = "Is it still available, and are water and sewer at the street?"
         elif estate:
             ask = "Is it still available, or still subject to probate approval?"
-        elif int(c.get("photo_count") or 0) >= PHOTO_ASK_MAX:
+        elif int(c.get("photo_count") or 0) >= PHOTO_ASK_MAX or _listing_media().listing_has_photos(c):   # v6.7: photos online
             ask = "Is it still available, and is it vacant or tenant-occupied?"
         else:
             ask = "Is it still available, and could the seller share a few interior photos?"

@@ -67,9 +67,17 @@ FALLBACK_TEXTS = (
 )
 
 
+FALLBACK_TEXTS_ONLINE = (                        # v6.7: the listing already shows photos: what the photos don't show instead
+    "Thanks for getting back to me. Is it vacant or occupied, and what's the seller's timeline?",
+    "Thanks. Anything the listing doesn't show, like roof, furnace or water heater age, or foundation issues?",
+)
+
+
 def fallback_texts(deal: dict[str, Any] | None, inbound: str) -> list[str]:
     """v6.2c-4: price-free texts tried, in order, when every drafted answer was refused (the first one the gates pass is sent)."""
-    return list(dict.fromkeys([suggestion(deal, inbound), SAFE_SUGGESTION, *FALLBACK_TEXTS]))
+    from engine import listing_media
+    extra = FALLBACK_TEXTS_ONLINE if listing_media.listing_has_photos(deal) else FALLBACK_TEXTS
+    return list(dict.fromkeys([suggestion(deal, inbound), SAFE_SUGGESTION, *extra]))
 
 
 def sms_stuck(deal: dict[str, Any] | None, inbound: str, reasons: list[str], now: datetime) -> bool:

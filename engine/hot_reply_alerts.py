@@ -40,7 +40,8 @@ def classify_thread_status(text: str) -> str | None:
         return "under_contract"
     if _SOLD.search(t):
         return "sold"
-    if _DEAD.search(t):
+    from core import opt_out as _oo
+    if _DEAD.search(_oo.scrub(t)):                                         # v6.7: not "not interested in discounting"
         return "dead"
     return None
 

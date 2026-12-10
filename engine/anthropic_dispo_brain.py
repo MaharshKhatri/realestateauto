@@ -97,6 +97,13 @@ def tier1_reframe_draft(first: str, street: str, *, their_text: str = "") -> str
             f"not asking to assign or market your contract{where}. Is the property vacant or tenant-occupied, and what is the seller's bottom-line net?"
         )
     if re.search(r"(?i)\b(?:lockbox|combo|walk[- ]?through|access|showing)\b", their_text or ""):
+        from engine import listing_media                           # v6.7: the listing already shows photos: no photo / video ask
+        if listing_media.for_street(street, "") if street else False:
+            return (
+                f"Hi {who},\n\n"
+                f"Thank you for the access details{where}. I've gone through the listing photos; what they don't show: the ages of the roof, "
+                "HVAC and water heater, any foundation, plumbing or electrical issues, and whether it is vacant or occupied?"
+            )
         return (
             f"Hi {who},\n\n"
             f"Thank you for the access details{where}. Before I coordinate an inspector walkthrough, could you share interior photos or a short video, "

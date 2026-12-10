@@ -357,7 +357,9 @@ def classify(inb: Inbound, *, track: str = "deal", state: str | None = None, sta
         iron.append((scenario, why))
         reasons.append(why)
 
-    if _OPT_WORDS.search(core) or na_is_opt_out(core) or deal_ledger.HOSTILE.search(core):
+    from core import opt_out as _oo                                       # v6.7: "not interested in discounting" is a negotiation, not a stop
+    stopish = _oo.scrub(core)
+    if _OPT_WORDS.search(stopish) or na_is_opt_out(stopish) or deal_ledger.HOSTILE.search(stopish):
         hit("OPT_OUT", "opt-out / hostility / hard pass words")
     if track == "partner":
         hit("BUYER_REPLY", "reply from a buyer / partner (Track 1)")
@@ -469,11 +471,36 @@ TEMPLATES: dict[str, Callable[[str, str, str], str]] = {
 }
 
 
+def discovery_core_online(state: str, first: str, street: str) -> str:
+    """v6.7: the discovery reply when the listing already shows photos: no photo / video request, the questions the photos don't answer."""
+    where = f" on {street}" if street else ""
+    tail = ("What is the lowest as-is net the seller would take by the end of December?" if (state or "").upper() == "MI"
+            else "What timeline is the seller working with, and what would they need to net as-is?")
+    return (f"Hi {first},\n\nThanks for getting back to me{where}. I've gone through the listing photos, so a few things they don't show: is it vacant "
+            "or occupied, how old are the roof, furnace and water heater, and are there any foundation, plumbing or electrical issues or any "
+            f"water bills, taxes or blight tickets outstanding? What's driving the sale, and have there been any offers so far? {tail}")
+
+
+ONLINE_TEMPLATES: dict[str, Callable[[str, str, str], str]] = {      # v6.7: the listing already shows photos (engine/listing_media)
+    "PRICE_FLOOR": lambda first, street, state: _tpl(first, "Thank you for the number, I appreciate you being direct. I will run it against the repair scope and come back to you today. "
+                                                    "In the meantime, how old are the roof, furnace and water heater, is there anything the listing photos don't show, "
+                                                    "and is it occupied?"),
+    "ATTACHMENT_RECEIVED": lambda first, street, state: _tpl(first, "Thanks for sending the materials. Is there anything they and the listing don't show, like the "
+                                                                    "age of the roof, furnace or water heater, or any foundation, plumbing or electrical issues?"),
+}
+
+
 def compose(scenario: str, *, state: str, first: str, street: str) -> str:
-    """The core text (no sign-off / footer) for a scenario; "" means no reply is drafted (an opt-out)."""
+    """The core text (no sign-off / footer) for a scenario; "" means no reply is drafted (an opt-out). v6.7: when the listing already shows photos
+    no photo / video request is drafted (engine/listing_media)."""
+    from engine import listing_media
+    online = listing_media.for_street(street, state) if street else False
     if scenario == "AUTO_QUAL":
-        return discovery_core(state, first, street)
-    return TEMPLATES.get(scenario, TEMPLATES["AMBIGUOUS"])(first, street, state)
+        return discovery_core_online(state, first, street) if online else discovery_core(state, first, street)
+    if online and scenario in ONLINE_TEMPLATES:
+        return ONLINE_TEMPLATES[scenario](first, street, state)
+    body = TEMPLATES.get(scenario, TEMPLATES["AMBIGUOUS"])(first, street, state)
+    return listing_media.strip_media_asks(body) if online else body
 
 
 def with_footer(core: str, *, state: str, account: Any = None) -> str:
@@ -1219,7 +1246,8 @@ def check_reply(inb: Inbound, body: str, *, rec: dict[str, Any] | None, io: Any,
         bad.append("waking from sleep: automatic replies wait for the settling pause")
     if auto and rec is not None and rec.get("ambiguous") and not clarification:
         bad.append("it is not clear which house they mean: the operator answers")
-    theirs = core_text(inb.text)
+    from core import opt_out as _oo
+    theirs = _oo.scrub(core_text(inb.text))                                 # v6.7: a negotiating "not interested in <terms>" is not a stop
     from engine.deal_ledger import HOSTILE
     if na.is_opt_out(theirs) or HOSTILE.search(theirs) or (_HARD_STOP.search(theirs) and not auto):
         bad.append("their message is an opt-out / hard pass: no reply")
@@ -1359,6 +1387,26 @@ def log_reply(inb: Inbound, rec: dict[str, Any] | None, mid: str, subject: str, 
               distress_segment=("buyer" if (rec or {}).get("track") == "partner" else None), detail=("auto" if auto else "operator"), dedupe=f"send:{tm.mid_key(mid)}")
 
 
+def scrub_media_asks(body: str, rec: dict[str, Any] | None, inb: Inbound | None, state: str | None = None) -> str:
+    """v6.7 send-time net: an automatic reply on a house whose listing already shows photos loses every photo / video request (one question
+    the listing doesn't answer goes in its place). Any lookup failure leaves the body as drafted."""
+    from engine import listing_media
+    if not listing_media.ENABLED or not listing_media.asks_for_media(body):
+        return body
+    try:
+        street = street_of(rec, inb)
+        stt = state or (rec or {}).get("state") or ""
+        if not listing_media.for_street(street, stt, rec or {}):
+            return body
+        from engine import deal_ledger
+        deal = deal_ledger.doc().get("deals", {}).get(deal_ledger.identifier(street, stt), {})
+        known = [k for k, v in (deal.get("facts") or {}).items() if v]
+        return listing_media.strip_media_asks(body, known=known)
+    except Exception:                                            # noqa: BLE001
+        __import__("logging").getLogger(__name__).warning("photo-ask scrub skipped", exc_info=True)
+        return body
+
+
 def send_reply(inb: Inbound, body: str, *, io: Any, st: dict[str, Any], idx: ThreadIndex, now: datetime, auto: bool = False, dry_run: bool = False,
                scenario: str = "", state: str | None = None, price_ok: bool = False, phone_ok: bool = False,
                attachments: list[str] | None = None, subject: str | None = None, unlocked=(), source: str = "") -> ReplyResult:
@@ -1369,6 +1417,8 @@ def send_reply(inb: Inbound, body: str, *, io: Any, st: dict[str, Any], idx: Thr
         return ReplyResult(False, problems=["a transaction-platform notice (dotloop): no answer goes to it"])
     body = _na().hc.strip_reply_footer(body)          # drafts queued earlier still hold the old footer
     body = _na().hc.sanitize_greeting(body)           # v6.0 item 11: "Hi <<<," -> "Hi there,"
+    if auto and (rec or {}).get("track") != "partner":   # v6.7: never ask for photos / a video the listing already shows (operator sends untouched)
+        body = scrub_media_asks(body, rec, inb, state)
     if auto and (scenario in {"AUTO_QUAL", "ROUTINE"} or scenario.startswith("TIER1_")):
         from engine import ai_negotiator, deal_ledger
         convo = ai_negotiator.thread_history(io, inb)
