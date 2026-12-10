@@ -16,8 +16,21 @@ import requests
 from engine import anthropic_client as ac, desk_state
 
 
-@lru_cache(maxsize=8)
 def model_for(role):
+    """lean (v6.4): Haiku for every role, no model-list request. normal: the priced model the account lists for the role."""
+    from engine import llm_router
+    if llm_router.lean():
+        if not ac.api_key():
+            raise ac.NoKey("Anthropic credentials unavailable", kind="no_key")
+        return ac.pick_model(role)
+    return _listed_model(role)
+
+
+model_for.cache_clear = lambda: _listed_model.cache_clear()          # type: ignore[attr-defined]  (the old lru_cache handle callers clear)
+
+
+@lru_cache(maxsize=8)
+def _listed_model(role):
     key = ac.api_key()
     if not key:
         raise ac.NoKey("Anthropic credentials unavailable", kind="no_key")
@@ -71,11 +84,14 @@ def search(kind, target, now, *, limit=6):
         "listings": "Find active distressed $50,000-$215,000 listings, prioritizing back on market, 15%+ cumulative cuts, vacant/as-is/duplex 60+ DOM, estate or absentee. Include actual asking price, days on market, direct listing contact and dated nearby closed sales with URLs. Do not invent ARV, contacts, status or comps.",
         "comps": "Find dated, comparable CLOSED sales within six months near the subject, similar use, size and condition. Use final sale price, source URL, ZIP and square footage. Exclude active asks, AVMs and withdrawn listings.",
     }
+    from engine import llm_router
+    if kind == "comps" and llm_router.lean():
+        return [], 0.0, "comps_only"                                 # v6.4 lean: deal comps come from the deterministic comps math, never a model
     prompt = tasks[kind] + f" Today is {now.date()}. At most {limit} rows. Every row must have a source from the search results."
-    result = ac.call(model_for("research"), system=ac.SANDBOX_RULE + "\n" + prompt,
-                     messages=[{"role": "user", "content": ac.untrusted("market and facts", json.dumps(target))}],
-                     tools=[{"type": "web_search_20250305", "name": "web_search", "max_uses": 1}],
-                     schema=schema, group="disposition", job=kind, max_tokens=2300, timeout=75, retries=0, now=now)
+    result = llm_router.call(job=kind, group="disposition", system=ac.SANDBOX_RULE + "\n" + prompt,
+                             messages=[{"role": "user", "content": ac.untrusted("market and facts", json.dumps(target))}],
+                             tools=[{"type": "web_search_20250305", "name": "web_search", "max_uses": 1}],
+                             schema=schema, max_tokens=2300, timeout=75, retries=0, now=now, legacy=(model_for("research"),))
     rows = (result.data or {}).get("rows")
     if not isinstance(rows, list) or not all(isinstance(r, dict) and set(r) == set(keys) and all(isinstance(v, str) for v in r.values()) for r in rows):
         raise ac.ApiError("Invalid research output", kind="bad_schema")

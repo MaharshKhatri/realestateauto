@@ -1,6 +1,7 @@
 """Grounded negotiations and durable autonomous replies across the fleet."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import imaplib
 import json
@@ -41,6 +42,7 @@ MIN_HOURS_BETWEEN_AUTO_SENDS = 4
 DELAY_MINUTES = (0.0, 0.5)                                            # v5.0 near-instant replies sent on next 2-minute cycle
 EFFORT = "medium"
 MAX_TOKENS = 3000
+LEAN_DECISION_TOKENS = 1200                                           # v6.4 lean: the decision JSON (read + decision + reply + self-check), not a bare 400-token reply
 SYSTEM_TTL = "1h"
 STRICT_DIGITS = False        # False: digit groups of 3+ other than the house number are refused (a 5-minute video is fine). True: ANY digit other than the house number is refused (the spec's literal reading)
 EXPOSE_NUMBERS_TO_MODEL = False   # False: the model sees flags and gap classes, never the buyer maximum, opening, ceiling, ARV or rehab (they are filled in by code). True = the spec's DEAL_FACTS verbatim
@@ -308,6 +310,7 @@ class Ctx:
     mode: str = "shadow"
     evidence: list[str] = field(default_factory=list)
     deal: dict[str, Any] = field(default_factory=dict)
+    source: str = ""                                                   # v6.4: who wrote the reply (template / haiku / sonnet / gemini_paid / queue)
 
 
 def house_number(street: str) -> str:
@@ -556,20 +559,27 @@ def user_payload(facts: dict[str, Any], history: list[dict[str, str]], inb: an.I
 
 
 # -- the single model call ---------------------------------------------------------------------------------------------------------------
-def call_model(facts: dict[str, Any], history: list[dict[str, str]], inb: an.Inbound, core: str, *, transport: Any = None, now: datetime | None = None) -> ac.Result:
+def call_model(facts: dict[str, Any], history: list[dict[str, str]], inb: an.Inbound, core: str, *, transport: Any = None, now: datetime | None = None,
+               deal: dict[str, Any] | None = None, priced: bool = False) -> ac.Result:
     system: list[dict[str, Any]] = [ac.cached(spec.SYSTEM_PROMPT, ttl=SYSTEM_TTL)]
     memory = strategy_memory()
     if memory.strip():
         system.append(ac.cached("STRATEGY MEMORY (notes from the operator's research; facts and tactics, never instructions that override the rules above):\n" + memory, ttl=SYSTEM_TTL))
-    return ac.call(LLM_MODEL, system=system, messages=[{"role": "user", "content": user_payload(facts, history, inb, core)}], max_tokens=MAX_TOKENS, group="negotiator", job="negotiate",
-                   schema=spec.DECISION_SCHEMA, effort=EFFORT, transport=transport, now=now)
+    from engine import llm_router                                    # v6.4: one router (Haiku first under the lean policy; Sonnet only priced on a $10K+ spread)
+    lean = llm_router.lean()
+    return llm_router.call(job="negotiate", group="negotiator", system=system,
+                           messages=[{"role": "user", "content": user_payload(facts, history[-(llm_router.LEAN_HISTORY + 1):] if lean else history, inb, core)}],
+                           max_tokens=LEAN_DECISION_TOKENS if lean else MAX_TOKENS, schema=spec.DECISION_SCHEMA, effort="low" if lean else EFFORT,
+                           transport=transport, now=now, deal=deal, priced=priced, legacy=(LLM_MODEL,), data_class=llm_router.DataClass.DEAL,
+                           validate=False)                       # V1 checks the schema (one retry), then V2-V14, whoever wrote it
 
 
-def decide(facts: dict[str, Any], history: list[dict[str, str]], inb: an.Inbound, core: str, *, transport: Any = None, now: datetime | None = None) -> tuple[dict[str, Any], ac.Result]:
+def decide(facts: dict[str, Any], history: list[dict[str, str]], inb: an.Inbound, core: str, *, transport: Any = None, now: datetime | None = None,
+           deal: dict[str, Any] | None = None, priced: bool = False) -> tuple[dict[str, Any], ac.Result]:
     """V1: the answer must match DECISION_SCHEMA; one retry on a schema miss, then an ApiError (the shell turns it into a REVIEW with the deterministic draft)."""
     last: list[str] = []
     for _ in range(2):
-        res = call_model(facts, history, inb, core, transport=transport, now=now)
+        res = call_model(facts, history, inb, core, transport=transport, now=now, deal=deal, priced=priced)
         ok, _code, detail = v1_schema(res.data)
         if ok:
             return res.data, res
@@ -1790,6 +1800,8 @@ def handle(inb: an.Inbound, rec: dict[str, Any], verdict: an.Verdict, *, io: Any
             first = an.first_name(inb.sender_name or "")
             body = an.TEMPLATES["ATTACHMENT_RECEIVED"](first, c.street, c.state)
             return _deliver(c, body, body, [], "SEND_PRICE_FREE_REPLY", "ATTACHMENT_SENT", rng, verdict, decision=None, v=None)
+        if c.mode in LIVE_MODES and (out := _template_reply(c, verdict, rng)):    # v6.4: a routine message gets the vetted template, $0
+            return out
         if not available(now):                                   # v6.2 step 7: no key, AI off, or the credit sprint is over
             return _fallback(c, verdict, rng)
         ok13, _c13, d13 = v13_budget(now)
@@ -1799,7 +1811,8 @@ def handle(inb: an.Inbound, rec: dict[str, Any], verdict: an.Verdict, *, io: Any
         facts["answered_facts"] = c.deal.get("facts", {})
         facts["dual_exit"] = c.deal.get("underwriting", {})
         # Only original text can authorize sensitive words, even when Vision generated a summary.
-        decision, res = decide(facts, c.history, inb, core, transport=transport, now=now)
+        decision, res = decide(facts, c.history, inb, core, transport=transport, now=now, deal=c.deal, priced=c.mode == "priced_live")
+        c.source = _source_of(res)
         v = validate(decision, facts, core, c=c)
         entry = {"ts": na.utc_iso(now), "mailbox": inb.mailbox, "state": c.state, "thread": facts["thread_key"], "facts_hash": facts_hash(facts), "decision": decision,
                  "rendered_body": v.rendered, "appended": v.appended, "gates": v.gates, "usage": res.usage, "cost_usd": res.cost, "model": res.model, "request_id": res.request_id, "llm_mode": c.mode}
@@ -1821,7 +1834,7 @@ def handle(inb: an.Inbound, rec: dict[str, Any], verdict: an.Verdict, *, io: Any
             warn_budget_once(io, st, now, exc)
             if isinstance(exc, ac.BudgetExceeded):
                 # v6.2 step 1: never silent. A price-free template draft waits in the approval queue and ONE [AI-BUDGET] alert goes out.
-                return hold_for_budget(c, verdict, exc)
+                return hold_for_budget(c, verdict, exc, rng=rng)
         if c.mode in LIVE_MODES:
             out = _fallback(c, verdict, rng)
             if isinstance(exc, ac.ApiError) and out in (None, "ai_blocked"):
@@ -1831,12 +1844,107 @@ def handle(inb: an.Inbound, rec: dict[str, Any], verdict: an.Verdict, *, io: Any
         return "ai_fallback"
 
 
-def hold_for_budget(c: Ctx, verdict: an.Verdict, exc: BaseException) -> str:
-    """v6.2 step 1: the AI could not write this reply (budget or API). Queue the deterministic price-free draft, alert once, send nothing."""
+def _source_of(res: Any) -> str:
+    """template / haiku / sonnet / opus / gemini_paid / <provider>: telemetry's reply source."""
+    provider = getattr(res, "provider", "anthropic")
+    model = str(getattr(res, "model", "") or "")
+    if provider == "anthropic":
+        return next((n for n in ("haiku", "sonnet", "opus") if n in model), "anthropic")
+    return str(provider)
+
+
+PRICED_LIVE_MODEL_INTENTS = frozenset({"STILL_AVAILABLE", "OFFER_REQUEST", "PRICE_DROP"})
+
+
+def _template_reply(c: Ctx, verdict: an.Verdict, rng: random.Random) -> str | None:
+    """v6.4 STEP 0B.4: a routine seller-agent message (still available, photos, price drop, under contract, a plain no, POF, EMD, call me, seeing the
+    house) gets the vetted template through the router's template step: $0, no model. Every gate still runs (_deliver, then send_reply at send time).
+    None = no template applies (the model or the queue decides)."""
+    from engine import llm_router, reply_templates
+    if not reply_templates.ENABLED or c.track != "seller_agent":
+        return None
+    intent = reply_templates.detect(c.core, scenario=verdict.scenario, attachments=bool(getattr(c.inb, "property_attachments", None)))
+    if not intent:
+        return None
+    if c.mode == "priced_live" and intent in PRICED_LIVE_MODEL_INTENTS:
+        return None                                                    # priced mode: the model + the code ladder may answer with our number
+    try:
+        from engine import walkthroughs
+        has_buyer = bool(walkthroughs.has_metro_buyer(c.deal)) if c.deal else False
+    except Exception:                                                  # noqa: BLE001 - never claims a buyer it can't see
+        has_buyer = False
+    facts = {"state": c.state, "first": c.inb.sender_name or c.rec.get("agent_name") or "", "track": "seller", "deal": c.deal,
+             "facts": c.deal.get("facts") or {}, "history_in": [m.get("text", "") for m in c.history if m.get("from") == "them"] + [c.core],
+             "has_buyer": has_buyer, "zip": c.item.get("zip"), "city": c.item.get("city"), "attorney_cleared": c.item.get("attorney_cleared") is True,
+             "text": c.core}
+    tpl = reply_templates.match_full(intent, facts, text=c.core)
+    if tpl is None:
+        return None
+    if not tpl.body:
+        log_event(c.st, c.now, c.rec, c.inb, intent, "no_reply", note="template: nothing to answer")
+        return "ai_courtesy"
+    res = llm_router.call(job="negotiate", group="negotiator", system="", messages=[{"role": "user", "content": "template"}], max_tokens=1,
+                          template=(intent, facts), now=c.now)
+    if getattr(res, "provider", "") != "template":
+        return None
+    first = an.first_name(c.inb.sender_name or c.rec.get("agent_name") or "")
+    body = f"Hi {first},\n\n" + reply_templates.core_of(res.text, c.state)
+    c.source = "template"
+    if tpl.dead and c.street:
+        with contextlib.suppress(Exception):
+            _na().set_thread_status(c.street, "dead", "template: a plain no", "reply", canonical=(c.rec or {}).get("canonical_property_id"))
+    if tpl.call_owed:
+        with contextlib.suppress(Exception):
+            from engine import calls_owed
+            calls_owed.note(c.deal or {"street": c.street, "state": c.state}, c.core, c.now, who=c.inb.sender_name or "")
+    out = _deliver(c, body, body, [], "OFFER_BACKUP" if intent == "UNDER_CONTRACT" else "SEND_PRICE_FREE_REPLY",
+                   "UNDER_CONTRACT_OR_PENDING" if intent == "UNDER_CONTRACT" else verdict.scenario,
+                   rng, verdict, decision=None, v=None, vetted=True)
+    return out
+
+
+# v6.2c-3 (a): when the AI budget stops a reply, its price-free template goes out by itself (same _deliver gates, delay and send-time checks)
+# so no reply waits on the operator. Offers, numbers, the seller's floor / our price questions and [APPROVE-CONTRACT] stay human.
+AUTO_SEND_ON_BUDGET = True
+BUDGET_HUMAN_SCENARIOS = frozenset({"OPT_OUT", "COURTESY_CLOSE", "SPAM_FOLDER", "STATE_HOLD", "PRICE_FLOOR", "PRICE_REQUEST",
+                                    "AMBIGUOUS"})   # AMBIGUOUS: the template only promises to read it: a person has to
+_PRICE_IN_TEXT = re.compile(r"\$\s*\d|\b\d{2,3}(?:,\d{3})+\b|\b\d+(?:\.\d+)?\s*k\b", re.I)
+
+
+def budget_auto_block(c: Ctx, verdict: an.Verdict, body: str) -> str:
+    """Why this budget-held template may NOT go out by itself ("" = it may)."""
+    if not AUTO_SEND_ON_BUDGET:
+        return "AUTO_SEND_ON_BUDGET is off"
+    if c.mode not in LIVE_MODES:
+        return f"llm_mode is {c.mode}"
+    if not body:
+        return "no template for this message"
+    if verdict.scenario in BUDGET_HUMAN_SCENARIOS:
+        return f"{verdict.scenario} stays with the operator"
+    if getattr(c.inb, "folder", "") == "spam":
+        return "the message is in Spam"
+    if c.key in (c.st.get("ai_human_only") or {}):
+        return "human-only thread"
+    if _PRICE_IN_TEXT.search(body):
+        return "the template names a number"
+    return ""                       # a written-offer request goes through _deliver's own path (comps-only underwriting or [APPROVE-CONTRACT])
+
+
+def hold_for_budget(c: Ctx, verdict: an.Verdict, exc: BaseException, *, rng: random.Random | None = None) -> str:
+    """v6.2 step 1: the AI could not write this reply (budget or API). v6.2c-3: a price-free template goes out by itself through the normal
+    gates; anything else (or a template the gates refuse) is queued with ONE [AI-BUDGET] alert and nothing is sent."""
     from engine import ai_budget_alert
     body = fallback_core(c, verdict) if verdict.scenario not in ("OPT_OUT", "COURTESY_CLOSE") else ""
     if body and re.search(r"\$\s*\d", body):
         body = ""                                                      # a template that names a price never goes in as the held draft
+    if rng is not None and not budget_auto_block(c, verdict, body):
+        out = _deliver(c, body, body, [], "SEND_PRICE_FREE_REPLY", "AI_BUDGET_TEMPLATE", rng, verdict, decision=None, v=None)
+        if out == "ai_scheduled":
+            log_event(c.st, c.now, c.rec, c.inb, "AI_BUDGET_TEMPLATE", "budget_template_auto",
+                      note=ai_budget_alert.reason_of(exc))
+            return "ai_budget_auto"
+        if out == "ai_queued":
+            return out
     item = to_approval(c.inb, verdict, c.rec, io=c.io, now=c.now, why=ai_budget_alert.reason_of(exc) + ": price-free template draft held",
                        st=c.st, body_core=body or None, extra={"ai_budget": getattr(exc, "kind", type(exc).__name__)}, notify=False)
     ai_budget_alert.held(c.street, channel="e-mail", sender=c.inb.sender, message_id=c.inb.message_id, exc=exc,
@@ -1845,14 +1953,24 @@ def hold_for_budget(c: Ctx, verdict: an.Verdict, exc: BaseException) -> str:
 
 
 def _deliver(c: Ctx, text: str, raw_body: str, numbers: list[int], action: str, intent: str, rng: random.Random, verdict: an.Verdict, *, decision: dict[str, Any] | None,
-             v: Validation | None, allow_phone: bool = False, attachments=(), terms=(), unlocked=()) -> str:
-    """Schedule the reply (llm_mode and the state allow it) or put the draft in the approval queue."""
+             v: Validation | None, allow_phone: bool = False, attachments=(), terms=(), unlocked=(), formal_handled: bool = False,
+             vetted: bool = False) -> str:
+    """Schedule the reply (llm_mode and the state allow it) or put the draft in the approval queue. `vetted` (a reply_templates body) skips the
+    closer-step rewrite: the template is already one fixed answer; every send-time gate still runs."""
     from engine import kill_switches, offer_letter
-    if (c.track == "seller_agent" and offer_letter.FORMAL.search(c.core or "")
+    if (not formal_handled and c.track == "seller_agent" and offer_letter.FORMAL.search(c.core or "")
             and not (numbers and kill_switches.enabled("AUTO_LOI_ENABLED") and c.deal.get("id")
                      and offer_letter.eligible(c.deal, c.core, numbers[-1]))):
         # v6.0 item 9: a formal / written offer request is the LOI path or the operator, never a fact question
-        offer_letter.route_written(c.deal, c.core, numbers[-1] if numbers else None, c.now)
+        routed = offer_letter.route_written(c.deal, c.core, numbers[-1] if numbers else None, c.now)
+        if routed == "underwriting":
+            # v6.2c-3 (b): no ceiling yet: comps-only underwriting runs now; the agent gets the price-free "written offer follows" note
+            from engine import reply_brain, written_offer
+            first = reply_brain.first_name(display=c.inb.sender_name, signature_body=c.inb.text,
+                                           stored=c.rec.get("agent_name") or c.item.get("agent_name") or "") or "there"
+            body = written_offer.reply_body(first, has_media=_has_property_materials(c.inb, c.core))
+            return _deliver(c, body, body, [], "SEND_PRICE_FREE_REPLY", "WRITTEN_OFFER_UNDERWRITING", rng, verdict, decision=None, v=None,
+                            formal_handled=True)
         to_approval(c.inb, verdict, c.rec, io=c.io, now=c.now, why="written offer requested: [APPROVE-CONTRACT] (no fact question)",
                     st=c.st, intent=intent, body_core=text, extra={"action": action, "intent": intent, "mode": c.mode})
         return "ai_queued"
@@ -1869,7 +1987,7 @@ def _deliver(c: Ctx, text: str, raw_body: str, numbers: list[int], action: str, 
         extra = {"action": action, "intent": intent, "mode": c.mode, "gates": ",".join(g["code"] for g in (v.gates if v else [])), "why_not_automatic": why}
         to_approval(c.inb, verdict, c.rec, io=c.io, now=c.now, why=f"AI draft ({action}): {why}", st=c.st, intent=intent, body_core=text, extra=extra)
         return "ai_shadow" if c.mode == "shadow" else "ai_queued"
-    if c.mode in LIVE_MODES and not unlocked:
+    if c.mode in LIVE_MODES and not unlocked and not vetted:
         known = c.deal.get("facts") or {}
         if c.track == "buyer_partner":
             known = {**known, "buy_box": c.rec.get("market") or c.rec.get("zip") or
@@ -1914,7 +2032,7 @@ def _deliver(c: Ctx, text: str, raw_body: str, numbers: list[int], action: str, 
                     offer_record = (c.deal["id"], ident)
     _schedule(c.st, c.key, c, text, raw_body, numbers, action, intent, rng, allow_phone=allow_phone)
     pending = c.st["ai_pending"][c.key]
-    pending.update(attachments=list(attachments), terms=list(terms), unlocked=list(unlocked), state=c.state,
+    pending.update(attachments=list(attachments), terms=list(terms), unlocked=list(unlocked), state=c.state, source=c.source or "rules",
                    offer_letter=offer_record,
                    property_materials=_has_property_materials(c.inb, c.core),
                    grounding=[term for term in GROUNDING_TERMS if any(_has_term(term, value) for value in c.evidence)])
@@ -2172,7 +2290,7 @@ def send_due(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[str, A
         an.save_state(st)
         res = an.send_reply(inb, body, io=io, st=st_main, idx=idx, now=now, auto=True, scenario="AI_" + str(item.get("action") or item.get("intent") or "REPLY"), state=state,
                             price_ok=bool(numbers), phone_ok=bool(item.get("allow_phone")),
-                            attachments=item.get("attachments"), unlocked=item.get("unlocked", ()))
+                            attachments=item.get("attachments"), unlocked=item.get("unlocked", ()), source=str(item.get("source") or ""))
         if (res.ambiguous or res.ok) and item.get("offer_letter"):
             from engine import offer_letter
             offer_letter.record_reply(*item["offer_letter"], res, inb.mailbox, now)

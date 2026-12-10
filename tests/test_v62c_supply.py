@@ -60,3 +60,7 @@ def test_the_digest_header_has_a_fresh_supply_section():
 def test_the_desk_and_digest_line_turns_red_under_one_day(orch, red):
     line = supply.line(orch)
     assert line.startswith("RED: ") is red and "fresh supply" in line and "days" in line
+
+
+def test_the_night_multiple_is_the_supply_days():
+    assert co.NIGHT_MULTIPLE == supply.SUPPLY_DAYS == 3.0

@@ -73,6 +73,15 @@ def _table(head: list[str], rows: list[list[Any]], empty: str = "nothing yet") -
     return f"<div class='card'><table><tr>{h}</tr>{body}</table></div>"
 
 
+def _ai_spend(now) -> dict | None:
+    """v6.4: the read-only AI spend block (counts and dollars only)."""
+    try:
+        from engine import ai_spend
+        return ai_spend.summary(now if getattr(now, "tzinfo", None) else None)
+    except Exception:                                                # noqa: BLE001 - the desk page never fails on the ledger
+        return None
+
+
 def _unanswered_count() -> int | None:
     try:
         from engine import unanswered
@@ -125,7 +134,8 @@ def snapshot(now: datetime | None = None) -> dict[str, Any]:
             "active": [c for c in (convos.values() if isinstance(convos, dict) else []) if c.get("status") == "active"][:10],
             "sms": sms, "queue": len(queue), "partners": len(partners), "held": sum(1 for i in queue if i.get("held")),
             "buyers": len((_json(state_dir / "verified_buyers.json", {}) or {}).get("buyers", [])),
-            "money": _money_rows(now), "unanswered": _unanswered_count(), "pool": _pool_lines(now)}
+            "money": _money_rows(now), "unanswered": _unanswered_count(), "pool": _pool_lines(now),
+            "ai_spend": _ai_spend(now)}
 
 
 def _pool_lines(now: datetime) -> list[str]:
@@ -163,7 +173,10 @@ def render(s: dict[str, Any]) -> str:
            f"<div class='card'><div class='big'>{html.escape(str(orch.get('eligible', '?')))}</div><div class='muted'>eligible now (target {html.escape(str(orch.get('target', '?')))})</div></div>",
            f"<div class='card'><div class='big' style='{'color:#c0392b' if (orch.get('supply') or {}).get('low') else ''}'>{html.escape(str((orch.get('supply') or {}).get('days', '?')))}</div><div class='muted'>days of fresh leads (target 3; red under 1)</div></div>",
            f"<div class='card'><div class='big'>{s['pending_count']}</div><div class='muted'>replies waiting on you</div></div>"
-           f"<div class='card'><div class='big'>{s.get('unanswered') if s.get('unanswered') is not None else '?'}</div><div class='muted'>unanswered 45+ min</div></div></div>",
+           f"<div class='card'><div class='big'>{s.get('unanswered') if s.get('unanswered') is not None else '?'}</div><div class='muted'>unanswered 45+ min</div></div>"
+           + (f"<div class='card'><div class='big'>${float(s['ai_spend']['today_usd']):.2f}</div><div class='muted'>AI today / ${float(s['ai_spend']['daily_cap_usd']):.2f} cap; "
+              f"cycle ${float(s['ai_spend']['cycle_spent_usd'] or 0):.2f} of ${float(s['ai_spend']['cycle_cap_usd'] or 0):.2f}</div></div>" if s.get("ai_spend") else "")
+           + "</div>",
            "<h2>Replies waiting</h2>",
            _table(["#", "type", "house", "mailbox", "when"], [[i.get("id"), i.get("scenario"), f"{i.get('street') or ''} {i.get('state') or ''}", i.get("mailbox"), _when(i.get("created"))] for i in s["pending"]], "no reply is waiting"),
            "<h2>Money call sheet</h2>",

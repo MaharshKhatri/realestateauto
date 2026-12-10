@@ -3531,8 +3531,8 @@ def test_the_policys_floor_and_max_hold_the_orchestrators_number_too(env, monkey
     assert fls.refill_target(NIGHT) == {"target": 200, "floor": 200, "next_day_cap": 310, "multiple": float(co.NIGHT_MULTIPLE),
                                         "source": "orchestrator"}
     assert fls.refill_target(NOON)["target"] == 200                                             # by day too: never above the max
-    raw["queue"].update(target_depth_max=1000, target_depth=night + 80)
-    assert fls.refill_target(NIGHT) == {"target": night + 80, "floor": night + 80, "next_day_cap": 310,
+    raw["queue"].update(target_depth_max=1000, target_depth=night + 30)          # v6.2c-2: night is 3 x 310 = 930 now (was 775 + 80)
+    assert fls.refill_target(NIGHT) == {"target": night + 30, "floor": night + 30, "next_day_cap": 310,
                                         "multiple": float(co.NIGHT_MULTIPLE), "source": "orchestrator"}
     raw["queue"].update(target_depth=150)
     assert fls.refill_target(NIGHT) == {"target": night, "floor": max(150, co.NIGHT_FLOOR), "next_day_cap": 310,

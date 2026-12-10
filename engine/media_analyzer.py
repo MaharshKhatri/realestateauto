@@ -389,12 +389,13 @@ def analyze(path, now):
     if (text or blocks) and ac.api_key():
         fields = {"condition": {"type": "string"}, "rehab_quote": {"type": "string"},
                   "arv_quote": {"type": "string"}}
-        result = ac.call(vision_model(), system=ac.SANDBOX_RULE +
+        from engine import llm_router                             # v6.4: photo route (Claude only: a person sent these), Haiku under lean
+        result = llm_router.call(job="inbound_media", group="disposition", legacy=(vision_model(),), system=ac.SANDBOX_RULE +
                          "\nGive a short concrete condition observation supported by the media. Quote the exact labeled rehab estimate "
                          "or after-repair value if visible. Never calculate or infer prices or give title conclusions. Empty string if absent.",
                          messages=[{"role": "user", "content": [*blocks, {"type": "text", "text": ac.untrusted("seller-supplied document text", text)}]}],
                          schema={"type": "object", "properties": fields, "additionalProperties": False,
-                                 "required": list(fields)}, group="disposition", job="inbound_media",
+                                 "required": list(fields)},
                          max_tokens=350, retries=0, timeout=10, now=now)
         data = result.data or {}
         if isinstance(data.get("condition"), str) and data["condition"].strip():

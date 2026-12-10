@@ -951,6 +951,7 @@ def test_any_api_failure_schedules_a_safe_autonomous_reply(ai, monkeypatch, fail
         monkeypatch.setenv("ANTHROPIC_API_KEY", "")
     if fail == "budget":
         ac.settle(ac.reserve(ac.SONNET, "negotiator", "seed", 0.01, MON_10), 3.24)
+        monkeypatch.setattr(ai.mod, "AUTO_SEND_ON_BUDGET", False)    # the v6.2 hold path (v6.2c-3 tests the send)
     monkeypatch.setattr(ac.time, "sleep", lambda s: None)
     out = run(ai, io)
     if fail == "budget":                      # v6.2 step 1: a budget stop queues the price-free template and alerts once; nothing is sent

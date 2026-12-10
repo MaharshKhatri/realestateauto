@@ -207,24 +207,32 @@ INSTRUCTIONS = (
     "partner, a lender or a license. No em-dashes, no markdown, no sign-off block. Return JSON {\"body\": ...} without the greeting.")
 
 
-def draft(*, inbound: str, history: list[dict[str, str]], facts: dict[str, Any], guide: str, now: datetime) -> str:
-    """The Claude draft (no greeting), or "" when the API is unavailable or refuses."""
-    from engine import anthropic_client as ac
+def draft(*, inbound: str, history: list[dict[str, str]], facts: dict[str, Any], guide: str, now: datetime,
+          deal: dict[str, Any] | None = None, name: str = "") -> str:
+    """The model draft (no greeting), or "" when the API is unavailable or refuses. v6.4: through engine/llm_router (a routine message gets the
+    vetted template, $0; else Haiku first), lean context (the last 3 messages, 400 tokens, one cached system block)."""
+    from engine import anthropic_client as ac, llm_router, reply_templates
+    deal = deal or {}
+    intent = reply_templates.detect(inbound, scenario=str(deal.get("scenario") or "")) if reply_templates.ENABLED else None
+    tpl_facts = {"state": deal.get("state"), "first": name, "deal": deal, "facts": facts,
+                 "history_in": [r.get("text") or r.get("body") or "" for r in history if r.get("from") == "them" or r.get("direction") == "in"] + [inbound],
+                 "zip": deal.get("zip"), "city": deal.get("city"), "text": inbound}
+    if intent and reply_templates.match(intent, tpl_facts) is not None:
+        res = llm_router.call(job="reply_brain", group="negotiator", system="", messages=[{"role": "user", "content": "template"}], max_tokens=1,
+                              template=(intent, tpl_facts), now=now)
+        return reply_templates.core_of(res.text, deal.get("state"))
     if not ac.api_key().startswith("sk-ant-"):
         return ""
-    payload = json.dumps({"latest_inbound": inbound, "thread": history[-8:], "facts_on_record": facts, "guide_draft": guide},
+    payload = json.dumps({"latest_inbound": inbound, "thread": llm_router.history_window(history, 8), "facts_on_record": facts, "guide_draft": guide},
                          default=str)[:12_000]
-    for model in (ac.SONNET, ac.HAIKU):
-        try:
-            res = ac.call(model, system=ac.SANDBOX_RULE + "\n" + INSTRUCTIONS,
-                          messages=[{"role": "user", "content": ac.untrusted("thread", payload, cap=len(payload))}],
-                          max_tokens=500, group="negotiator", job="reply_brain", schema=SCHEMA, timeout=25, retries=0, now=now,
-                          allow_provider_fallbacks=False)
-            body = str((res.data or {}).get("body") or "").strip()
-            if body:
-                return body
-        except Exception as exc:                                       # noqa: BLE001 - any API problem: the gated deterministic draft
-            LOGGER.info("reply_brain %s failed: %s", model, type(exc).__name__)
+    try:
+        res = llm_router.call(job="reply_brain", group="negotiator", system=llm_router.system_block(ac.SANDBOX_RULE + "\n" + INSTRUCTIONS),
+                              messages=[{"role": "user", "content": ac.untrusted("thread", payload, cap=len(payload))}],
+                              max_tokens=llm_router.tokens("reply", 500), schema=SCHEMA, timeout=25, retries=0, now=now,
+                              allow_provider_fallbacks=False, deal=deal, legacy=(ac.SONNET, ac.HAIKU))
+        return str((res.data or {}).get("body") or "").strip()
+    except Exception as exc:                                           # noqa: BLE001 - any API problem: the gated deterministic draft
+        LOGGER.info("reply_brain draft failed: %s %s", type(exc).__name__, getattr(exc, "kind", ""))
     return ""
 
 
@@ -234,8 +242,11 @@ def write(*, guide: str, inbound: str, history: list[dict[str, str]] | None = No
     history = history or []
     history_in = [r.get("text") or r.get("body") or "" for r in history if r.get("from") == "them" or r.get("direction") == "in"]
     guide_core = guide.split("\n\n", 1)[1] if re.match(r"^\s*(?:hi|hello|hey|dear)\b", guide, re.I) and "\n\n" in guide else guide
-    text = draft(inbound=inbound, history=history, facts=facts or {}, guide=guide_core, now=now) if use_model else ""
-    if text and {m.replace(" ", "") for m in MONEY.findall(text)} - {m.replace(" ", "") for m in MONEY.findall(guide_core)}:
+    text = draft(inbound=inbound, history=history, facts=facts or {}, guide=guide_core, now=now, deal=deal, name=name) if use_model else ""
+    from engine import reply_templates
+    allowed_money = {m.replace(" ", "") for m in MONEY.findall(guide_core)} | ({m.replace(" ", "") for m in MONEY.findall(reply_templates.EMD_TEXT)}
+                                                                               if reply_templates.EMD_TEXT in text else set())
+    if text and {m.replace(" ", "") for m in MONEY.findall(text)} - allowed_money:
         text = ""                                                     # the model may not introduce a number
     if text:
         body, fixed = gate(text, inbound=inbound, history_in=history_in, facts=facts, deal=deal, now=now, name=name)

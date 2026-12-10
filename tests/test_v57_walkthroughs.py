@@ -34,16 +34,16 @@ def test_backfill_reads_our_offer_and_their_yes(live):
     row = wt.get(key)
     assert row["status"] == "confirmed" and datetime.fromisoformat(row["slot"]) == THU_2PM
     assert dl.doc()["deals"][key]["sms_walkthrough_slot"] == row["slot"]         # the buyer flow books against it
-    assert wt.backfill(live.now[0]) == {"proposed": 0, "confirmed": 1, "skipped": 0}   # idempotent: one row per deal
+    assert wt.backfill(live.now[0]) == {"proposed": 0, "confirmed": 1, "skipped": 0, "dropped": 0}   # idempotent: one row per deal
     assert len(wt.rows()) == 1
 
 
-def test_an_offer_with_no_answer_is_proposed_and_an_alternate_time_is_read(live):
+def test_an_offer_with_no_answer_makes_no_row_and_an_alternate_time_is_read(live):
     key = seller_deal()
     live.now[0] = WED
     _our_text(live, "Could we walk it Thursday at 2 PM to confirm the scope?", WED)
     wt.backfill(WED)
-    assert wt.get(key)["status"] == "proposed"
+    assert wt.get(key) is None                                   # v6.2c-3: our own unanswered offer of a time is never a walkthrough
     live.inbound("I can meet you at 1 or 130")
     wt.backfill(live.now[0])
     row = wt.get(key)
@@ -141,3 +141,47 @@ def test_a_phone_only_buyer_gets_a_text_confirms_says_yes_and_becomes_the_walker
     live.now[0] += timedelta(minutes=15)
     assert wt.tick(live.gateway, live.now[0])["agent_told"] == 1
     assert live.sent[-1]["to"] == SELLER and live.sent[-1]["text"].startswith("My buying partner Lee will walk it Thursday at 2 PM")
+
+
+def test_backfill_skips_numeric_and_null_timestamps_without_crashing(live):
+    """2026-12-09 on the VM: sms_history.at held epoch numbers / NULL and fromisoformat took the SMS worker down."""
+    key = seller_deal()
+    live.now[0] = WED
+    con = sqlite3.connect(live.path / "sms_compliance.db")
+    con.execute("INSERT INTO sms_history(id, phone, sender, body, at) VALUES (?,?,?,?,?)",
+                ("out-blank", SELLER, "+15135550100", "Could we walk it Friday at 2 PM?", ""))   # NOT NULL here; NULL is in the unit test below
+    con.execute("INSERT INTO sms_history(id, phone, sender, body, at) VALUES (?,?,?,?,?)",
+                ("out-epoch", SELLER, "+15135550100", "Could we walk it Thursday at 2 PM to confirm the scope?", WED.timestamp()))
+    con.commit()
+    con.close()
+    counts = wt.backfill(WED)                                    # no TypeError
+    assert counts["proposed"] == 0 and wt.get(key) is None        # read, but nobody answered it (v6.2c-3)
+    live.now[0] = WED + timedelta(minutes=5)
+    live.inbound("Sure, that works")
+    counts = wt.backfill(live.now[0])
+    assert counts["proposed"] == 1                               # the epoch row (stored as text by the column) was read; the blank one skipped
+    assert datetime.fromisoformat(wt.get(key)["slot"]) == THU_2PM
+
+
+def test_stored_timestamps_parse_defensively():
+    assert wt._when_stored(None) is None and wt._when_stored("") is None and wt._when_stored("not a date") is None
+    assert wt._when_stored(WED.timestamp()) == WED
+    assert wt._when_stored(int(WED.timestamp() * 1000)) == WED                  # milliseconds
+    assert wt._when_stored(str(int(WED.timestamp()))) == WED                     # epoch as text
+    assert wt._when_stored("2026-12-09T15:00:00Z") == WED
+    assert wt._when_stored("2026-12-09T15:00:00") == WED                         # naive = UTC
+    assert wt._when_stored(True) is None
+
+
+def test_rows_an_earlier_backfill_made_from_our_unanswered_text_are_retired(live):
+    """v6.2c-3: 2026-12-09 backfill turned our own "could we walk it Thursday at 2 PM?" into rows the rescue text then fired on."""
+    key = seller_deal()
+    live.now[0] = WED
+    _our_text(live, "Could we walk it Thursday at 2 PM to confirm the scope?", WED)
+    wt.upsert(key, WED, agent_phone=SELLER, slot=THU_2PM.isoformat(), status="proposed", source="sms_out")   # the old behaviour's row
+    counts = wt.backfill(WED)
+    assert counts["dropped"] == 1 and wt.get(key)["status"] == "dropped"
+    live.now[0] = THU_2PM - timedelta(hours=19, minutes=30)
+    before = len(live.sent)
+    assert wt.tick(live.gateway, live.now[0])["rescued"] == 0 and len(live.sent) == before     # no rescue text about it
+    assert wt.backfill(live.now[0])["dropped"] == 0                                             # and it stays retired

@@ -30,14 +30,15 @@ def _classify(block, now):
     props = {"scene": {"type": "string", "enum": ["interior", "rear", "mechanical", "front", "other"]},
              "identifiers": {"type": "boolean"}, "bottom_watermark": {"type": "boolean"},
              "corner_watermark": {"type": "boolean"}}
-    return ac.call(media_analyzer.vision_model(), system=ac.SANDBOX_RULE +
+    from engine import llm_router                                    # v6.4: photo route (Claude only)
+    return llm_router.call(job="buyer_photo_privacy", group="disposition", legacy=(media_analyzer.vision_model(),), system=ac.SANDBOX_RULE +
                    "\nClassify this property photo. Front and street-facing photos are front. "
                    "Classify unknown views, collages, renderings and documents as other. Set identifiers true for any "
                    "house number, street sign, MLS watermark, agent or brokerage name, logo, contact detail or identifying overlay. "
                    "Flag bottom or corner watermarks only when visibly present in the outer six percent.",
                    messages=[{"role": "user", "content": [block]}],
                    schema={"type": "object", "properties": props, "required": list(props), "additionalProperties": False},
-                   group="disposition", job="buyer_photo_privacy", max_tokens=150, retries=0, timeout=8, now=now).data or {}
+                   max_tokens=150, retries=0, timeout=8, now=now).data or {}
 
 
 def _jpeg(img, max_bytes=MAX_JPEG):

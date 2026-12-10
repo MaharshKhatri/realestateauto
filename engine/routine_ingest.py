@@ -240,6 +240,10 @@ def process(messages: list[dict[str, Any]], now: datetime, *, dns_check: Callabl
             seen[h] = {"at": now.isoformat(), "result": "bad_json"}
             continue
         raws = raws_from(data, kind, f"routine:{h[:8]}")
+        if raws and not dry:                                # v6.2c-3: today's API research of this kind is redundant now
+            from engine import routine_coverage
+            routine_coverage.mark(kind, now)
+            summary.setdefault("covered", []).append(kind)
         known = isb.load_known(None, now)
         out = isb.ingest(raws, known=known, dns_check=dns_check if dns_check is not None else isb.real_dns)
         deals, partners = [], []

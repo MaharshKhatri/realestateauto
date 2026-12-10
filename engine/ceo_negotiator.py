@@ -92,8 +92,10 @@ def extract(text: str, message_id: str, *, now: datetime, transport: Any = None,
     injected = False
     if use_model and ac.ai_live(now):
         try:
-            res = ac.call(ac.model_for("extract"), system=EXTRACT_SYSTEM, messages=[{"role": "user", "content": ac.untrusted("inbound reply", hra._PHONE.sub("<phone>", text))}],
-                          max_tokens=1500, group="negotiator", job="ceo-extract", schema=_evidence_schema(), timeout=45, transport=transport, now=now, retries=1)
+            from engine import llm_router                            # v6.4: classification route
+            res = llm_router.call(job="ceo-extract", group="negotiator", legacy=(ac.model_for("extract"),), system=EXTRACT_SYSTEM,
+                                  messages=[{"role": "user", "content": ac.untrusted("inbound reply", hra._PHONE.sub("<phone>", text))}],
+                                  max_tokens=1500, schema=_evidence_schema(), timeout=45, transport=transport, now=now, retries=1)
             data = res.data or {}
             injected = bool(data.get("injection_suspected"))
             for k, t in FIELDS.items():
@@ -321,7 +323,7 @@ def run_inbox(now: datetime, *, io: Any = None, transport: Any = None, days: int
             continue
         for inb in sorted(msgs, key=lambda m: m.date):
             rec = idx.relate(inb)
-            if not inb.message_id or not inb.human or inb.date < cutoff or rec is None or rec.get("ambiguous") or rec.get("track") == "partner":
+            if not inb.message_id or not inb.human or inb.date < cutoff or rec is None or rec.get("ambiguous") or rec.get("notice") or rec.get("track") == "partner":
                 continue
             try:
                 res = process(inb, rec, io=io, st_main=st_main, convos=convos, deal=deal_for(rec, queue), now=now, transport=transport)
@@ -492,9 +494,11 @@ def brain_strategy(now: datetime, *, transport: Any = None) -> Path:
     if ac.has_key() and rows:
         summary = json.dumps([{k: v for k, v in r.items() if k != "street"} for r in rows[:15]] + [{"sends": sent, "replied": replied}])
         try:
-            res = ac.call(ac.model_for("strategy_review"), system="You are the head of acquisitions reviewing a one-person desk. Give at most five concrete recommendations, plain text. "
-                          "Never invent facts. " + ac.SANDBOX_RULE, messages=[{"role": "user", "content": ac.untrusted("desk summary", summary)}], max_tokens=2500, group="brain",
-                          job="ceo-strategy", effort="medium", timeout=150, transport=transport, now=now, retries=1)
+            from engine import llm_router                            # v6.4: audit route (Haiku under lean; Opus never)
+            res = llm_router.call(job="ceo-strategy", group="brain", legacy=(ac.model_for("strategy_review"),),
+                                  system="You are the head of acquisitions reviewing a one-person desk. Give at most five concrete recommendations, plain text. "
+                                  "Never invent facts. " + ac.SANDBOX_RULE, messages=[{"role": "user", "content": ac.untrusted("desk summary", summary)}],
+                                  max_tokens=llm_router.tokens("digest", 2500), effort="medium", timeout=150, transport=transport, now=now, retries=1)
             lines += ["", "CEO recommendations (model, check before acting):", res.text.strip()]
         except ac.ApiError as exc:
             lines += ["", f"Model review unavailable ({exc.kind or 'error'}): the deterministic ranking above stands."]

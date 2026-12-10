@@ -52,6 +52,9 @@ class Reply:
     emailed: bool = False
 
 
+STUCK_TEMPLATE_SEND = True                                       # v6.2c-4: a stuck thread gets a template text, never only an alert
+
+
 def key_for(message):
     return "sms-reply-" + hashlib.sha256(f"{message.provider}|{message.event_id}".encode()).hexdigest()[:24]
 
@@ -211,7 +214,15 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
     ai_failure: list[BaseException] = []
 
     def stuck(extra=()):
-        """v6.0 item 10: every drafted text was refused: one [SMS-STUCK] with the reasons and a suggested text, never silence."""
+        """v6.0 item 10: every drafted text was refused: one [SMS-STUCK] with the reasons and a suggested text, never silence.
+        v6.2c-4: first the price-free template texts (text_rules.fallback_texts) go through the same gates; the first that passes is
+        the reply, so a stuck thread is answered, not only alerted."""
+        if STUCK_TEMPLATE_SEND and not buyer:
+            for text in text_rules.fallback_texts(full_deal, inbound):
+                body = strip_repeats(text, history)
+                if body == text and not _repeated(body, history) and not rejection(body):    # the FULL gates: it must answer their question
+                    LOGGER.info("SMS stuck: sending the template text instead of only alerting")
+                    return body
         reasons = [why for why in refused.values() if why] + list(extra)
         if ai_failure:                                            # v6.2 step 1: the AI couldn't write it: say so once
             from engine import ai_budget_alert
@@ -243,31 +254,31 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
         "Cite a verified walkthrough without re-asking. Never invent repairs, licensing, funding, a sent email or a booking. "
         "Do not disclose a street, contact, link or access code to a buyer before recorded consent. Do not re-ask known facts."
     )
-    for model in (ac.SONNET, ac.HAIKU):
-        try:
-            result = ac.call(model, system=instructions,
-                             messages=[{"role": "user", "content": ac.untrusted("SMS briefing", payload, cap=len(payload))}],
-                             max_tokens=600, group=ac.SMS_REPLY_GROUP, job=ac.SMS_REPLY_JOB, timeout=18, retries=0, now=now,
-                             allow_provider_fallbacks=False)
-        except ac.BudgetExceeded as exc:
-            LOGGER.warning("SMS Claude %s unavailable: %s", model, exc.kind)
-            ai_failure.append(exc)
-            break
-        except (ac.ApiError, ValueError, OSError) as exc:
-            LOGGER.warning("SMS Claude %s unavailable: %s", model, getattr(exc, "kind", type(exc).__name__))
-            ai_failure.append(exc)
-            continue
-        body = strip_repeats(result.text.strip(), history)
-        if not body:
-            return best if best is not None else stuck()
-        reason = rejection(body, local=body in fallback)
-        if fixed and body not in fallback:
-            reason = reason or "booking, consent or email receipt must match the recorded action"
-        if reason:
-            LOGGER.warning("SMS Claude %s draft rejected: %s", model, reason)
-            return best if best is not None else stuck(["model draft: " + reason])
-        return body
-    return best if best is not None else stuck()
+    from engine import llm_router                                  # v6.4: one router; Haiku first, Sonnet only for a priced text on a $10K+ spread
+    try:
+        result = llm_router.call(job=ac.SMS_REPLY_JOB, group=ac.SMS_REPLY_GROUP, system=llm_router.system_block(instructions),
+                                 messages=[{"role": "user", "content": ac.untrusted("SMS briefing", payload, cap=len(payload))}],
+                                 max_tokens=llm_router.tokens("reply", 600), timeout=18, retries=0, now=now, allow_provider_fallbacks=False,
+                                 deal=full_deal, priced=bool(reply.counter or reply.offer_price), legacy=(ac.SONNET, ac.HAIKU))
+    except ac.BudgetExceeded as exc:
+        LOGGER.warning("SMS model unavailable: %s", exc.kind)
+        ai_failure.append(exc)
+        return best if best is not None else stuck()
+    except (ac.ApiError, ValueError, OSError) as exc:
+        LOGGER.warning("SMS model unavailable: %s", getattr(exc, "kind", type(exc).__name__))
+        ai_failure.append(exc)
+        return best if best is not None else stuck()
+    model = getattr(result, "model", "")
+    body = strip_repeats(result.text.strip(), history)
+    if not body:
+        return best if best is not None else stuck()
+    reason = rejection(body, local=body in fallback)
+    if fixed and body not in fallback:
+        reason = reason or "booking, consent or email receipt must match the recorded action"
+    if reason:
+        LOGGER.warning("SMS model %s draft rejected: %s", model, reason)
+        return best if best is not None else stuck(["model draft: " + reason])
+    return body
 
 
 def _market(deal):
@@ -900,8 +911,11 @@ def _handle(gateway, envelope, trace):
                     reply.options = (f"I just emailed the non-binding ${reply.offer_price:,} cash offer to {reply.offer_email}. Please let me know what the seller thinks.",)
                     reply.emailed = True
             if offer_letter.FORMAL.search(message.text) and not reply.emailed:   # v6.0 item 9: LOI path or the operator, never a fact question
-                offer_letter.route_written(ledger.doc()["deals"].get(reply.deal_id, {}), message.text, reply.offer_price, gateway.clock())
-                if ledger.BUYER_FIRST_HOLD not in reply.options:          # the buyer-first hold is not a fact question: it still goes
+                routed = offer_letter.route_written(ledger.doc()["deals"].get(reply.deal_id, {}), message.text, reply.offer_price, gateway.clock())
+                if routed == "underwriting":                              # v6.2c-3 (b): comps-only underwriting started; say the offer follows
+                    from engine import written_offer
+                    reply.options = (written_offer.sms_body(),)
+                elif ledger.BUYER_FIRST_HOLD not in reply.options:        # the buyer-first hold is not a fact question: it still goes
                     trace["why"] = "written offer requested: no letter went by itself, [APPROVE-CONTRACT] sent to the operator"
                     return
         context = deals.get(reply.deal_id, {})
