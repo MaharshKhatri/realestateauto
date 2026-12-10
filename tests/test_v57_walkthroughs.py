@@ -56,8 +56,9 @@ def test_no_walker_at_t_minus_20h_sends_one_rescue_text_then_monday(live):
     live.now[0] = THU_2PM - timedelta(hours=19, minutes=30)
     before = len(live.sent)
     assert wt.tick(live.gateway, live.now[0])["rescued"] == 1
-    assert live.sent[-1]["text"].startswith("Something came up on my side for Thursday. Could we do a quick FaceTime video walk instead, "
-                                            "or move to Monday at the same time?")
+    assert live.sent[-1]["text"].startswith("Something came up on my side for Thursday. Could the seller send a short recorded phone "
+                                            "video")                         # v6.2c-2: a recorded video, never FaceTime
+    assert "Monday at the same time" in live.sent[-1]["text"] and "FaceTime" not in live.sent[-1]["text"]
     wt.tick(live.gateway, live.now[0] + timedelta(minutes=30))
     assert len(live.sent) == before + 1                                          # one text per slot
     live.inbound("Monday works for me")
@@ -115,7 +116,9 @@ def test_no_in_person_slot_is_proposed_without_a_walker(live, monkeypatch):
     assert "2 PM" not in reply and "Thursday" not in reply
     assert wt.walk_ask({"city": "Detroit", "state": "MI"}, WED) == wt.VIDEO_ASK
     monkeypatch.setattr(brain, "registry", lambda: [{"name": "Pat Walker", "market": "Detroit, MI", "state": "MI"}])
-    assert wt.walk_ask({"city": "Detroit", "state": "MI"}, WED) == "My buyer can walk it Mon-Fri; what works for access? A quick FaceTime video walk works too."
+    assert wt.walk_ask({"city": "Detroit", "state": "MI"}, WED) == ("Could you send a short recorded phone video of each room plus the roof, "
+                                                                    "furnace, water heater and basement, or would it be easier for my cash "
+                                                                    "buyer to walk it on the lockbox?")
 
 
 def test_a_phone_only_buyer_gets_a_text_confirms_says_yes_and_becomes_the_walker(live, monkeypatch):

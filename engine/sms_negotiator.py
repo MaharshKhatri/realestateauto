@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from difflib import SequenceMatcher
 
+from engine import walkthrough_policy
 from engine import text_rules
 from engine import (
     ai_negotiator, anthropic_client as ac, anthropic_dispo_brain as brain, deal_ledger as ledger, deal_signals,
@@ -436,7 +437,11 @@ def _seller(message, deal_id, history=()):
         if net["kind"] == "polite_pass" and not deal.get("polite_pass_sent_at"):
             deal["polite_pass_sent_at"] = now.isoformat()
             return Reply((net.get("text") or seller_net.POLITE_PASS,), deal_id), facts
-        if deal["stage"] == "DEAD" or ai_negotiator.each_statement(text, UNAVAILABLE):
+        unavailable_now = bool(ai_negotiator.each_statement(text, UNAVAILABLE))
+        if (was_closed and deal["stage"] == "DEAD" and not unavailable_now
+                and deal.get("status") != "seller_reported_unavailable"):
+            return None, facts                                      # v6.2c item 9: a deal dead for another reason (we passed) gets no backup text
+        if unavailable_now or deal["stage"] == "DEAD":
             if deal["stage"] != "DEAD":
                 # Another buyer's contract is not an assignable deal in our disposition inventory.
                 deal.update(stage="DEAD", status="seller_reported_unavailable", priority=9)
@@ -491,7 +496,7 @@ def _seller(message, deal_id, history=()):
         step = "Is it vacant or occupied so I can plan the walkthrough?"
     if _SHOWINGTIME.search(text):
         step = (f"Could you request {when} in ShowingTime if an agent login is needed?" if not no_walker else
-                "If an agent login is needed for access, could we do a quick FaceTime video walk instead?")
+                "If an agent login is needed for access, could you send a short recorded phone video of each room instead?")
     opening = ""
     if _IDENTITY.search(text) or _LOCATION.search(text):
         market = sms_copy.compact(_market(deal))
@@ -524,7 +529,7 @@ def _seller(message, deal_id, history=()):
                      deal_id), facts
     prior_counters = set((deal.get("sms_counters") or {}).values())
     if value in prior_counters and not (_OFFER_REQUEST.search(text) or _FIRM.search(text) or opening and not clause or deal.get("sms_walkthrough_confirmed")):
-        walk_line = walkthroughs.walk_ask(deal, now) if no_walker else f"Could we walk it {when} to confirm the scope?"
+        walk_line = walkthroughs.walk_ask(deal, now) if no_walker else f"Could my buyer walk it {when} on the lockbox to confirm the scope?"
         options = (f"{opening + ' ' if opening else ''}{walk_line}",
                    "I'm still interested as a cash backup if there's room on price. Would the seller keep the offer on file?")
         return Reply(options, deal_id, offer_email=offer_email, offer_price=value), facts

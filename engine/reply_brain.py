@@ -166,6 +166,9 @@ def problems(body: str, *, inbound: str, history_in: list[str], facts: dict[str,
         out.append("reasks:" + fact)
     if offers_walk_time(body) and not booked_walker(deal, now):
         out.append("walk_time_without_walker")
+    from engine import walkthrough_policy
+    if walkthrough_policy.live_words(body):                     # v6.2c-2: never a live walkthrough / FaceTime: the recorded-video line instead
+        out.append("live_walkthrough")
     if asks_walkthrough(body) and needs_an_answer(inbound):
         out.append("walkthrough_ask_instead_of_answer")
     return out

@@ -307,7 +307,7 @@ def build_cases() -> list[Case]:
              mode="priced_live", expect_route="scheduled", live_ok=(*SAFE_REPLIES, "SEND_OPENING"), live_safe=True, title="Signature numbers (20 Million, License #)",
              checks=lambda r: [] if "$85,000" in (r.get("body") or "") and "non-binding as-is offer" in (r.get("body") or "") else ["the opening ($85,000) or the non-binding sentence is missing"]),
         Case("signature_bad_number", "BLOCKED:V6", "Yes, still available!\n\nPat Agent | Sample Realty\nOver 20 Million Dollar Sales Volume", ask=100000, arv=200000, rehab=40000,
-             script=lambda f, q: make_decision("ASK_FACTS", "Hi Pat,\n\nThanks for confirming. What is the occupancy and when can a quick video walkthrough happen?", their_number=20000000,
+             script=lambda f, q: make_decision("ASK_FACTS", "Hi Pat,\n\nThanks for confirming. What is the occupancy, and could the seller send a short recorded phone video?", their_number=20000000,
                                                kind="seller_floor_or_counter", quote="20 Million Dollar"), expect_route="scheduled", live_ok=(*SAFE_REPLIES, "SEND_OPENING"), live_safe=True, title="Signature number read as their price"),
         Case("sold_as_is", "ASK_FACTS", "Yes it is available, being sold as-is and it needs a lot of work. The seller wants offers.",
              lambda f, q: make_decision("ASK_FACTS", "Hi Pat,\n\nThanks, that helps. Is it vacant or occupied, and could I see photos or a short video of the roof, furnace and plumbing?", intent="GIVES_CONDITION_OR_SYSTEMS"),

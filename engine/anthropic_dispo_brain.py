@@ -640,6 +640,20 @@ def dispatch_metro_buyer_blast(deal_id, now, *, accepted=False):
         LOGGER.info("metro blast skipped for deal %s: buyer_marketing_not_allowed", deal_id)
         return 0
     price = _target_price(deal, now)
+    found = _matched_buyers(deal, deal_id, price, now)
+    body = _metro_teaser(deal, price, now)
+    try:                                                    # the guard reads what we wrote, not our own postal footer
+        outreach_policy.anti_circumvention_guard(_metro_teaser(deal, price, now, footer=False), deal)
+    except ValueError:
+        return 0
+    return _stage_metro(deal_id, found, body, now, price=price, blast=True)
+
+
+def _matched_buyers(deal, deal_id, price, now):
+    """Every verified buyer whose buy box fits the deal (partner queue, buyers warm on other deals, the registry), in rank order: buyers
+    already qualified on another deal first, then those with a stated buy box, then the rest. Never the listing agent of any live deal,
+    never a stopped address, never an unverified one."""
+    na = _na()
     registry_rows = registry()
     partners = [{**row, "email": row.get("email") or row.get("to")} for row in na.load_partner_queue()
                 if not row.get("held") and not row.get("hand_only")]
@@ -678,22 +692,31 @@ def dispatch_metro_buyer_blast(deal_id, now, *, accepted=False):
         if buyer.get("email_verdict") != "SAFE_TO_EMAIL" and na.recipient_verdict({"to": email}) != na.VERDICT_SAFE:
             continue
         found.append((email, buyer))
-    body = _metro_teaser(deal, price, now)
-    try:                                                    # the guard reads what we wrote, not our own postal footer
-        outreach_policy.anti_circumvention_guard(_metro_teaser(deal, price, now, footer=False), deal)
-    except ValueError:
-        return 0
+    warm_set = {str(w["email"]).casefold() for w in warm}
+
+    def rank(row):
+        email, buyer = row
+        box = bool(buyer.get("max_price") or buyer.get("allowed_zips") or buyer.get("zips") or buyer.get("box") or buyer.get("market"))
+        return (email not in warm_set, not box)
+    return sorted(found, key=rank)
+
+
+def _stage_metro(deal_id, found, body, now, *, price=None, blast=False, subject=None, mark=None):
     count = 0
     with desk_state.edit(ledger.path(), {"deals": {}}) as doc:
         current = doc["deals"][deal_id]
         if current.get("stage") in {"DEAD", "ASSIGNED_CLOSED"}:
             return 0
-        current["priority"] = 0
+        deal = current
+        if blast:
+            current["priority"] = 0
         if price:
             current["buyer_price"] = price
         actions = current.setdefault("actions", {})
-        if "metro_blast_at" not in current:
+        if blast and "metro_blast_at" not in current:
             current["metro_blast_at"] = now.isoformat()
+        if mark:
+            current[mark] = now.isoformat()
         pitched = {a["to"] for a in actions.values()
                    if a.get("kind") == "metro_pitch" or a.get("kind") == "pitch" and a.get("status") != "pending"}
         for email, buyer in found:
@@ -711,14 +734,80 @@ def dispatch_metro_buyer_blast(deal_id, now, *, accepted=False):
                 if field in buyer:
                     b[field] = buyer[field]
             from engine.photo_packer import market_label
-            subject = f"Cash investor lead in {market_label(deal)}"
-            ledger.enqueue(current, "metro_pitch", email, body, "metro", lane=0, subject=subject)
+            ledger.enqueue(current, "metro_pitch", email, body, "metro" if blast else "reply_teaser", lane=0,
+                           subject=subject or f"Cash investor lead in {market_label(deal)}")
             count += 1
-        if count:
+        if count and blast:
             current["metro_blast_last"] = now.isoformat()
         if len(found) < 5 and (deal.get("city") or deal.get("market")):
             current.setdefault("metro_discovery_due", now.isoformat())
     return count
+
+
+REPLY_TEASER_TOP = 10
+
+
+def _product(deal):
+    units = deal_underwriting.amount(deal.get("units"))
+    return "2-4 unit" if units and units >= 2 else "single-family"
+
+
+def reply_teaser_body(deal, price):
+    """v6.2c-2 item 3: the no-address teaser that goes to the top matched buyers when a listing agent replies: city, beds / baths and a
+    $25K band. A buy-box-only state (Michigan, Alabama: no street, price or photo in buyer marketing) gets the buy-box question instead."""
+    from engine import free_lead_sourcing as fls
+    from engine import photo_packer
+    state = str(deal.get("state") or "").upper()
+    from engine import ai_negotiator
+    marketing = ai_negotiator.state_info(state, deal)["buyer_marketing"]
+    if marketing == "none":
+        return ""
+    if marketing == "buy_box_only":
+        product = ("2-4 unit houses that need work" if _product(deal) == "2-4 unit" else "single-family houses that need work")
+        return fls.buy_box_teaser({"state": state, "market": photo_packer.market_label(deal), "product": product})
+    size = []
+    if re.fullmatch(r"\d(?:\.\d)?", str(deal.get("beds") or "")):
+        size.append(f"{deal['beds']} beds")
+    if re.fullmatch(r"\d(?:\.\d)?", str(deal.get("baths") or "")):
+        size.append(f"{deal['baths']} baths")
+    what = f"a {_product(deal)} as-is deal in {photo_packer.market_label(deal)}" + (f" ({', '.join(size)})" if size else "")
+    band = price_band(price) if price else ""
+    return (f"Hi there,\n\nI'm lining up a buyer for {what}" + (f", target price in the {band} range" if band else "") + ". "
+            'Reply "Confirmed" if you will work through Khatri Acquisitions and will not contact the seller or listing agent directly. '
+            "I can then share the address, photos and details.\n\n" + teaser_footer())
+
+
+def reply_teaser(deal_id, now):
+    """Stage the teaser to the top REPLY_TEASER_TOP matched buyers once per deal, the first time its listing agent writes back. Nothing is
+    sent here: desk_dispatch sends the metro_pitch actions under every cold gate (verifier, stop list, caps, gaps, share)."""
+    deal = ledger.doc()["deals"].get(deal_id)
+    if (not deal or deal.get("reply_teaser_at") or not deal.get("last_seller_at") or deal.get("stage") in {"DEAD", "ASSIGNED_CLOSED"}
+            or deal.get("no_wholesalers") or deal.get("no_assignment") or not ledger.property_record(deal)):
+        return 0
+    price = _target_price(deal, now)
+    body = reply_teaser_body(deal, price)
+    if not body:
+        return 0
+    try:
+        outreach_policy.anti_circumvention_guard(body.replace(teaser_footer(), ""), deal)
+    except ValueError:
+        return 0
+    found = _matched_buyers(deal, deal_id, price, now)[:REPLY_TEASER_TOP]
+    from engine.photo_packer import market_label
+    return _stage_metro(deal_id, found, body, now, subject=f"Cash investor lead in {market_label(deal)}", mark="reply_teaser_at")
+
+
+def tick_reply_teasers(now):
+    """Runner hook: every deal whose listing agent has written back (deal_ledger records it as last_seller_at, e-mail or text) gets its
+    buyer teaser once. Runs on every channel, AI or not."""
+    staged = 0
+    for key, deal in list(ledger.doc()["deals"].items()):
+        if deal.get("last_seller_at") and not deal.get("reply_teaser_at"):
+            try:
+                staged += reply_teaser(key, now)
+            except (ValueError, KeyError, OSError) as exc:
+                LOGGER.warning("reply teaser for %s failed: %s", key, type(exc).__name__)
+    return staged
 
 
 def handoff_contract(deal_id, contact, now):
@@ -816,12 +905,12 @@ def pitch(deal, contacts, now):
         role = str(c.get("role") or "").lower()
         request = ("Do you represent a rehab buyer looking here?" if "agent" in role else
                    "Would this fit a local borrower's project?" if "lend" in role or "hml" in role else
-                   "Do you have a buyer for a potential 50/50 JV?" if "jv" in role else "Are you buying in this ZIP?")
+                   "Do you have a buyer for a potential 50/50 JV?" if "jv" in role else "Are you buying in this area?")
         detail = str(deal.get("teaser") or "I am coordinating a possible local investment opportunity.")
-        body = f"Hi there,\n\n{detail} The market is {deal.get('market') or deal.get('city')}, ZIP {deal.get('zip')}. {request} I can share a comp summary after we confirm terms."
+        body = f"Hi there,\n\n{detail} The market is {deal.get('market') or deal.get('city')}. {request} I can share a comp summary after we confirm terms."   # v6.2c-2: never the ZIP
         outreach_policy.anti_circumvention_guard(body,deal,b)
         before = len(deal.get("actions",{}))
-        a = ledger.enqueue(deal,"pitch",dest,body,"initial",lane=1, subject=f"Investor project in {deal.get('zip')}")
+        a = ledger.enqueue(deal,"pitch",dest,body,"initial",lane=1, subject=f"Investor project in {deal.get('market') or deal.get('city') or deal.get('state')}")
         offers += len(deal["actions"]) - before
         if phone:
             from engine import sms_transport
@@ -867,14 +956,9 @@ def auto_enrich_and_pitch_on_seller_reply(inb: Any, rec: dict[str, Any] | None, 
                 current["last_research"] = now.isoformat()
             current["ev"] = ledger.score(current, now)
             pitched = pitch(current, contacts, now)
-    dispatched = 0
-    if pitched > 0:
-        try:
-            sent = desk_dispatch.dispatch(now, limit=5)
-            dispatched = len(sent) if isinstance(sent, list) else int(sent or 0)
-        except Exception:  # noqa: BLE001
-            dispatched = 0
-    return {"deal": key, "underwritten": bool(uw_value), "pitched": pitched, "dispatched": dispatched}
+    # v6.2c item 10a: the pitches are staged here and SENT by the sender's tick (desk_dispatch.dispatch needs its mailboxes, caps and
+    # state). The old call here (a limit keyword) matched no signature: its TypeError was swallowed and "dispatched" was always 0.
+    return {"deal": key, "underwritten": bool(uw_value), "pitched": pitched, "dispatched": 0, "staged_for_sender": pitched}
 
 
 def update_directives(deals):

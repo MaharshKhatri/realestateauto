@@ -285,7 +285,7 @@ def agent_script(lf: ListedForeclosure) -> dict[str, Any]:
         "Do you know the current payoff, and has the lender agreed to anything, like a short-sale review or a "
         "payoff letter?",
         "Has the sale already been adjourned? (Just for timing; the seller's attorney handles the sale itself.)",
-        "Could you send interior photos or do a quick video walk-through? I'll firm up the number the same day.",
+        "Could you send interior photos or a short recorded phone video? I'll firm up the number the same day.",
     ]
     offer = {
         "CASH_OFFER": f"We can put in a clean, as-is cash offer today, around {_offer_range(lf)}, with no financing "

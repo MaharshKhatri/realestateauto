@@ -57,8 +57,9 @@ def test_no_walk_time_without_a_booked_walker_and_yes_with_one():
                         status="confirmed")
     body, _src, fixed = rb.write(guide=guide, inbound="Photos attached.", deal={"id": "deal1"}, now=NOW, name="Pat", use_model=False)
     assert "Thursday at 2 PM" in body and not fixed
-    video = "Hi Pat,\n\nWould Tuesday at 2 PM work for a video walkthrough?"
-    assert rb.write(guide=video, inbound="Video works.", now=NOW, name="Pat", use_model=False)[0].endswith("video walkthrough?")
+    video = "Hi Pat,\n\nWould Tuesday at 2 PM work for a video walkthrough?"            # v6.2c-2: a live video call is never offered
+    out = rb.write(guide=video, inbound="Video works.", now=NOW, name="Pat", use_model=False)[0]
+    assert "Tuesday at 2 PM" not in out and "recorded phone video" in out
 
 
 def test_no_re_ask_of_a_fact_the_thread_gave():

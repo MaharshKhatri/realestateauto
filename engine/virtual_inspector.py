@@ -139,16 +139,15 @@ def request_messages(address: str, who: str = "seller") -> dict[str, str]:
     shots = ("the front, the back and roof line, the kitchen, each bathroom, the basement with the boiler or furnace "
              "and electric panel, and anything that needs work")
     sms = (f"Hi, this is {me} about {st}. Instead of a visit, could you text me 6 quick photos (front, back, kitchen, "
-           "baths, basement with the boiler and panel)? Or a 3-minute FaceTime video works too."
+           "baths, basement with the boiler and panel)? Or a short recorded phone video works too."
            f"{callback}").rstrip()
     agent_sms = (f"Hi, it's {me}. I'm working on a cash offer for your listing at {st}. Could you send any extra "
-                 "interior photos (basement, mechanicals, roof) or do a 3-minute video walk-through next time you're "
+                 "interior photos (basement, mechanicals, roof) or a short recorded phone video next time you're "
                  "there? I'll turn an offer around the same day.")
     email = hc.compose(
         f"photos for {st}", "Hi,",
         [f"So I can give you an accurate as-is number for {st} without a visit, could you send about six photos "
-         f"({shots})? If it's easier, a short FaceTime, WhatsApp or Zoom call works too and takes about three "
-         "minutes. If the house is rented, please don't disturb your tenants; outside photos plus whatever you have "
+         f"({shots})? If it's easier, a short recorded phone video of each room works too. If the house is rented, please don't disturb your tenants; outside photos plus whatever you have "
          "on file are fine."],
         hc.footer_lines(op), summary_title="---", op=op)
     out = {"sms_owner": hc.plain(sms), "sms_agent": hc.plain(agent_sms),
@@ -183,7 +182,7 @@ def build_dossier(session: Session, lead: Lead) -> Dossier:
     if not (p.lat and p.lon):
         notes.append("No coordinates on file — Street View/satellite links unavailable; use the address search.")
     if not desc:
-        notes.append("No listing description on file — request photos or a video walk-through.")
+        notes.append("No listing description on file — request photos or a recorded video.")
     has_agent = any(c.contact_type == "LISTING_AGENT" for c in lead.contacts)
     return Dossier(lead_id=lead.id, address=address, links=map_links(address, p.lat, p.lon, url), flags=flags,
                    occupancy_hint=occupancy_hint(flags), checklist=checklist,

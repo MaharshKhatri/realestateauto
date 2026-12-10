@@ -3191,6 +3191,39 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     teaser (`free_lead_sourcing.buy_box_teaser`: the area, the product, and only where buyer marketing may name a price (Alabama) a band
     rounded outward to $25K; Michigan gets no price, street or photo), through the state gate and the partner gates.
     `tests/test_v62_ai_off.py` runs refill -> comps ARV -> Touch 1 -> a reply -> a draft with every AI call failing the test.
+  - **Backup notes only on a contract** (v6.2c-1, `national_autopilot._warm_second_bump`, `tests/test_v62c_backup_template.py`): the warm
+    follow-up sweep's second bump sent "keep me in mind as a cash backup" to every thread (Dec 9: 7 notes, 1 thread under contract; the
+    rest had an open seller number, a Q&A in progress, a pass, or no reply). The backup line goes only when their latest message (signature
+    and legal footer stripped) says under contract / pending; a seller number on record gets the one missing fact (a phone video of each room
+    plus the roof, furnace, water heater and basement, else the system ages); otherwise "still available, and what would the seller need to
+    net?". The greeting is the name they sign with. A text on a deal DEAD for any reason but "sold / under contract" gets no backup text.
+    `anthropic_dispo_brain` no longer calls `desk_dispatch.dispatch(now, limit=5)` (no such keyword: the TypeError was swallowed, so
+    "dispatched" was always 0); staged pitches are sent by the sender's own tick.
+  - **v6.2c-2 (operator 2026-12-10, directly)**:
+    1. **Never a live walkthrough, FaceTime included** (`engine/walkthrough_policy.py`, `tests/test_v62c_no_live_walkthrough.py`). Seeing the
+       house = a RECORDED phone video of each room plus the roof, furnace, water heater and basement, or "my cash buyer can walk it on the
+       lockbox" (only when a cash buyer in that metro is on file: `walkthroughs.has_metro_buyer`). `walkthrough_policy.problems` sits in
+       `human_copy.lint` (every e-mail path, the reply engine, manual replies too) and at the SMS reservation point, and `reply_brain` drops
+       such a sentence for the recorded-video line: FaceTime / Face Time, video call / chat / meeting / tour, Zoom / WhatsApp / Duo calls,
+       "live" video / walkthrough / tour, and any "video walkthrough" not explicitly recorded or sent. The warm follow-up's first bump no
+       longer proposes a walkthrough time. This supersedes every older "5-minute FaceTime / video walkthrough" line above (v5.7 rescue texts,
+       `human_copy.VIDEO_WALK`, the virtual-inspector requests).
+    2. **Hunting deals drain their buyer pitches** (`desk_dispatch.hunting` / `candidates` / `pending_hunt_pitches`,
+       `tests/test_v62c_buyer_pitch_drain.py`): an accepted / UNDER_CONTRACT / BUYER_HUNT deal's pitches go first (lane -1), skip the
+       1-in-3 metro share, are not stopped at 3 engaged buyers, and leave from the pool mailboxes only (never the primary).
+       `tick_priority_desk` drains them 8 AM-9 PM ET every day (each deal's local 8 AM-8 PM is checked again in dispatch), one per sender
+       tick: the per-mailbox caps, the mailbox gap and the 60-150 s fleet gap are unchanged.
+    3. **Teaser on an agent reply** (`anthropic_dispo_brain.reply_teaser`, hook `reply_teasers` every 10 minutes,
+       `tests/test_v62c_reply_teaser.py`): the first time a listing agent writes back on a deal (`last_seller_at`, e-mail or text), the top 10
+       matched buyers (`_matched_buyers`, shared with the metro blast: buyers warm on another deal first, then stated buy boxes; never a listing
+       agent, a stopped or unverified address) get a teaser staged as metro_pitch actions: city, beds / baths, a $25K band; a buy-box-only state
+       (Michigan, Alabama, inquiry-only states) gets `free_lead_sourcing.buy_box_teaser` only; a blocked state, a dead, no-assignment or
+       no-wholesaler deal gets nothing. Once per deal (`reply_teaser_at`). `pitch()` no longer puts the ZIP in a buyer e-mail or its subject.
+    4. **Fresh supply** (`engine/supply.py`, `tests/test_v62c_supply.py`): the capacity orchestrator refills toward 3 sending days of
+       never-e-mailed leads (`free_lead_sourcing.eligible_depth`, the sender's own refusal() + Gmail Sent dedupe; a day = the fleet's summed
+       cold caps on the next sending day, floor 350), day and night, within its existing time and provider budgets. Under 1 day: one
+       "[SUPPLY-LOW]" e-mail per half day (Eastern AM / PM), a red card in /desk and a FRESH SUPPLY line in the digest header.
+       `python -m engine.supply --status`.
   - **Routine research by e-mail** (`engine/routine_ingest.py`, runner hook every 15 minutes, any day): a self-mail in the primary INBOX whose
     subject starts with **`[ROUTINE-LEADS]`** or **`[ROUTINE-BUYERS]`**, From the operator's own address AND found in the primary's Gmail Sent
     by its Message-ID (a forged From never passes), with a plain-text JSON body in the scout-drop schema (`{"deals": [...]}`, `{"buyers":

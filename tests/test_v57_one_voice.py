@@ -22,8 +22,8 @@ def test_a_burst_waits_90_seconds_for_one_answer(monkeypatch):
 def test_no_sentence_goes_twice_to_one_number():
     history = [out("Understood, thanks for the update. Is it vacant or occupied so I can plan a Thursday 2 PM walkthrough?"),
                out("Thanks for the update. Could we walk it Thursday at 2 PM to confirm the scope?")] * 3
-    assert neg.strip_repeats("Thanks for the update. Could we do a quick FaceTime video walk of it?", history) == \
-        "Could we do a quick FaceTime video walk of it?"
+    assert neg.strip_repeats("Thanks for the update. Could the seller send a short recorded phone video of it?", history) == \
+        "Could the seller send a short recorded phone video of it?"
     assert neg.strip_repeats("Understood, thanks for the update.", history) == ""
     assert neg._repeated("Thanks for the update.", history)
     assert neg.strip_repeats("Sure.", history) == "Sure."                                    # 1-2 word courtesies are not sentences

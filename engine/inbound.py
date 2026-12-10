@@ -182,7 +182,7 @@ def response_drafts(name: str, address: str, phone_ok: bool) -> tuple[str, str]:
     me = " ".join(x for x in (op["first"] or op["name"], "with " + op["company"] if op["company"] else "") if x)
     paragraphs = [
         f"Thanks for getting in touch about {st}. This is {me}. Who lives there right now, and what shape is it in? "
-        "A few photos or a quick video call would help me give you a fair as-is number. When would you ideally "
+        "A few photos or a short recorded phone video would help me give you a fair as-is number. When would you ideally "
         "like to sell?"]
     summary = [
         f"Who we are: {op['company'] or 'We'} is a real estate investment company. We're not agents and we don't "

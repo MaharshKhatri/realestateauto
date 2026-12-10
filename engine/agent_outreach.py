@@ -1075,7 +1075,7 @@ def deliver(packet: AgentPacket, *, session: Session, now: datetime | None = Non
     if word:
         # operator 2026-11-18: 100% virtual, the operator never attends a property
         raise RuntimeError(f'blocked: "{word}" says the operator attends the property; use the standard virtual wording '
-                           '(a local partner investor or a third-party field inspector walks it, or a video walkthrough)')
+                           '(a local partner investor or a third-party field inspector walks it, or a recorded video)')
     ceiling = bool(packet.lead_id) and bool(dl.CEILING.search(packet.email_body or ""))
     if ceiling and dl.ceiling_sent(session, packet.lead_id):
         # Rule C: one ceiling / best-and-final e-mail per house (27 Demo Ave got the same one twice)

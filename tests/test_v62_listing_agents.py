@@ -48,7 +48,9 @@ def test_every_picker_reads_the_same_list():
     assert "listing_agents.contacts()" in inspect.getsource(partner_blast.blocked)
     assert "listing_agents.is_listing_agent(ob.to)" in inspect.getsource(firm_outbox.enqueue)
     assert "listing_agents.is_listing_agent" in inspect.getsource(firm_outbox.deal_match)
-    assert "listing_agents.is_listing_agent(email)" in inspect.getsource(anthropic_dispo_brain.dispatch_metro_buyer_blast)
+    assert "listing_agents.is_listing_agent(email)" in inspect.getsource(anthropic_dispo_brain._matched_buyers)
+    for sender in (anthropic_dispo_brain.dispatch_metro_buyer_blast, anthropic_dispo_brain.reply_teaser):   # v6.2c-2: one shared matcher
+        assert "_matched_buyers(" in inspect.getsource(sender)
 
 
 def test_the_partner_track_refusal_is_live(agents, tmp_path, monkeypatch):

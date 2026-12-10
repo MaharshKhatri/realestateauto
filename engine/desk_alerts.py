@@ -36,6 +36,7 @@ IMMEDIATE = {
     "10DLC": "10DLC",                       # v6.5: a configured sending number is not assigned to the campaign
     "BUYER-SLA": "BUYER-SLA",               # v6.5: an accepted deal with no buyer reply at 24 h / no confirmed buyer at 48 h
     "UNANSWERED": "UNANSWERED",             # v6.2: human replies with no answer and no draft for 45+ minutes
+    "SUPPLY-LOW": "SUPPLY-LOW",             # v6.2c-2: under 1 sending day of never-e-mailed leads queued
 }
 ROUTINE = {"DEAL-REPLY", "PARTNER-REPLY", "CALL-NOW", "REVIEW", "TELNYX_10DLC_APPROVED",
            "URGENT_CALL_REQUIRED", "MANUAL_SMS_BATCH", "AI-DIGEST", "APPROVE-REPLY", "AUTOPILOT-WARN"}

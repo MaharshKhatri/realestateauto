@@ -1,0 +1,63 @@
+"""v6.2c-2 item 1 (operator 2026-12-10, directly): the operator never offers or agrees to a LIVE walkthrough, FaceTime and every
+other live video call included. A listing agent who asks about seeing the house gets one of two things, and nothing else:
+
+- a RECORDED phone video (each room plus the roof, furnace, water heater and basement) sent whenever it's ready; or
+- our cash buyer walks it on the lockbox, offered ONLY when a cash buyer in that metro is on file (no claim of a buyer we don't have).
+
+`problems(text)` is the gate: `human_copy.lint` (every e-mail path, the reply engine, the sender's copy checks) and the SMS reservation
+point (`sms_gateway`) refuse a message that proposes or agrees to FaceTime, a video call, a live walkthrough or a "video walkthrough" that
+is not explicitly recorded. Physical attendance by the operator is the older rule, `human_copy.attendance_words`.
+"""
+from __future__ import annotations
+
+import re
+from typing import Any
+
+VIDEO_ONLY_LINE = ("Could you send a short recorded phone video of each room plus the roof, furnace, water heater and basement? "
+                   "That's all I need.")
+VIDEO_OR_BUYER_LINE = ("Could you send a short recorded phone video of each room plus the roof, furnace, water heater and basement, "
+                       "or would it be easier for my cash buyer to walk it on the lockbox?")
+VIDEO_THANKS = "Great, thank you. A recorded phone video sent here whenever it's ready is perfect."
+
+# Live video in any form. "a recorded video walkthrough" is fine: only an UNrecorded "video walk(through)" reads as live.
+LIVE_RE = re.compile(
+    r"(?i)\bface[\s-]?time\b"
+    r"|\bvideo\s+(?:call|chat|meeting|conference|tour)\b"
+    r"|\b(?:zoom|skype|whatsapp|duo|google meet|teams)\s+(?:call|video|meeting|walk(?:-?through)?|tour)\b"
+    r"|\blive\s+(?:video|walk(?:-?through)?|tour|stream|showing|feed)\b"
+    r"|(?<!recorded )(?<!pre-recorded )\bvideo\s+walk(?:-?through|-?thru|\s+through)?\b"
+    r"|\bvirtual\s+(?:walk(?:-?through)?|showing)\b(?!\s+(?:link|video|recording))"
+    r"|\bwalk\s+(?:me|us)\s+through\s+(?:it|the (?:house|property|home))\s+(?:on|over)\s+(?:video|the phone|camera)\b"
+)
+
+_RECORDED_BEFORE = re.compile(r"(?i)\b(?:send|sending|sent|record|recorded|recording|upload|film|shoot|take|text|e-?mail)\b[^.?!]*$")
+
+
+def live_words(*texts: str | None) -> str | None:
+    """The first phrase in the texts that proposes or agrees to a live walkthrough / video call, or None."""
+    for t in texts:
+        for m in LIVE_RE.finditer(t or ""):
+            before = (t or "")[max(0, m.start() - 40):m.start()]
+            hit = m.group(0).lower()
+            if hit.startswith("video") and re.search(r"walk|tour", hit) and _RECORDED_BEFORE.search(before):
+                continue                                        # "send a video walk-through" / "record a video tour" = recorded
+            return m.group(0)
+    return None
+
+
+def problems(text: str) -> list[str]:
+    hit = live_words(text)
+    return [f"live-walkthrough wording: {hit!r} (recorded video, or our cash buyer on the lockbox, only)"] if hit else []
+
+
+def line(deal: dict[str, Any] | None = None, *, has_buyer: bool | None = None) -> str:
+    """What every reply, Touch 2 and call script says about seeing the house."""
+    if has_buyer is None:
+        has_buyer = False
+        if deal:
+            try:
+                from engine import walkthroughs
+                has_buyer = walkthroughs.has_metro_buyer(deal)
+            except Exception:                                   # noqa: BLE001 - an unreadable registry never claims a buyer
+                has_buyer = False
+    return VIDEO_OR_BUYER_LINE if has_buyer else VIDEO_ONLY_LINE
