@@ -6,6 +6,7 @@
     CALLS YOU OWE    every open call request with a one-line script and the deal's numbers (engine/calls_owed)
     UNANSWERED       v6.2: replies waiting 45+ minutes with no answer (engine/unanswered, refreshed every 10 minutes)
     AI BUDGET        v6.2: today's spend by group and the headroom left for replies (engine/anthropic_client.budget_lines)
+    AI SPEND         v6.4: today vs the paced cap, the billing cycle, replies by source, top jobs, providers, days of credit left (engine/ai_spend)
 
 Each part fails on its own: a section that can't be read prints one "unreadable" line and the digest still goes. The digests are self-mail
 to the operator's own inbox only, so streets and phone numbers may appear here (never in a public log).
@@ -53,6 +54,12 @@ def _budget(now: datetime) -> list[str]:
     return ["=== " + rows[0] + " ==="] + rows[1:]
 
 
+def _spend(now: datetime) -> list[str]:
+    from engine import ai_spend                                      # v6.4: today vs the paced cap, the cycle, replies by source, providers
+    rows = ai_spend.lines(now)
+    return ["=== " + rows[0] + " ==="] + rows[1:]
+
+
 def _unanswered(now: datetime) -> list[str]:
     from engine import unanswered
     rows = unanswered.digest_lines(now)
@@ -66,7 +73,7 @@ def _supply(now: datetime) -> list[str]:
 
 SECTIONS: tuple[tuple[str, Callable[[datetime], list[str]]], ...] = (
     ("BUYERS FIRST", _buyers), ("MAILBOXES", _mailboxes), ("TEXTS", _texts), ("CALLS YOU OWE", _calls),
-    ("AI BUDGET", _budget), ("UNANSWERED", _unanswered), ("FRESH SUPPLY", _supply))
+    ("AI BUDGET", _budget), ("AI SPEND", _spend), ("UNANSWERED", _unanswered), ("FRESH SUPPLY", _supply))
 
 
 def build(now: datetime, *, sections: tuple[tuple[str, Callable[[datetime], list[str]]], ...] | None = None) -> str:

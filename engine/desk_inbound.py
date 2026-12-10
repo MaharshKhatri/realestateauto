@@ -135,12 +135,13 @@ def triage(message, subject, now):
                             "facts":{"type":"object","properties":{k:{"type":"string"} for k in facts},
                                      "required":list(facts),"additionalProperties":False}}, "required":["intent","quote","facts"]}
     try:
-        result = ac.call(dispo_research.model_for("fast"), system=ac.SANDBOX_RULE +
+        from engine import llm_router                             # v6.4: classification route (Haiku, then paid Gemini when on), lean 200 tokens
+        result = llm_router.call(job="inbound_triage", group="negotiator", legacy=(dispo_research.model_for("fast"),), system=ac.SANDBOX_RULE +
             "\nClassify this reply, do not draft or send. A property or ZIP exclusion is not an opt-out. "
             "For opt_out quote the explicit request to stop contacting them. For facts return short exact quotes "
             "from their message, or empty strings. Rent is not a sale price.",
             messages=[{"role":"user","content":ac.untrusted("subject and reply",subject+"\n"+message[:9000])}],
-            schema=schema, group="negotiator", job="inbound_triage", max_tokens=450, retries=0, timeout=15, now=now)
+            schema=schema, max_tokens=llm_router.tokens("classify", 450), retries=0, timeout=15, now=now)
     except (ac.ApiError, OSError, ValueError):
         return {}
     data = result.data if isinstance(result.data, dict) else {}

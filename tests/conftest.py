@@ -38,6 +38,10 @@ os.environ["WHOLESALE_PUSH_LEDGER"] = str(_SCRATCH_RUNTIME / "push_ledger.sqlite
 os.environ["NATIONAL_AUTOPILOT_HIGHWATER"] = "off"          # the send-history mark; its own tests point it at a scratch file
 os.environ["NATIONAL_AUTOPILOT_VERIFY"] = "off"             # no live address checks; the gate has its own tests
 os.environ["WHOLESALE_PUSH"] = "off"
+# ... and no test may write the real AI spend ledger (data/brain/api_ledger.json) or read the real golden replays: a test that never set
+# AI_LEDGER_PATH used to book its fake calls there, and a router breaker flag written by one run skipped Claude in the next (v6.4).
+os.environ["AI_LEDGER_PATH"] = str(_SCRATCH_RUNTIME / "api_ledger.json")
+os.environ["LLM_GOLDEN_DIR"] = str(_SCRATCH_RUNTIME / "golden")
 for _name in ("NTFY_TOPIC", "HEALTHCHECKS_PING_URL"):
     os.environ.pop(_name, None)
 
@@ -256,6 +260,38 @@ def _pre_reply_brain(request):
     mp.setattr(reply_brain, "ENABLED", False)
     yield
     mp.undo()
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _pre_v63_budget(request):
+    """v6.3 / v6.4 (operator approved 2026-12-10): the billing-cycle budget (60 / 25 / 15 shares), the lean model policy (Haiku first) and the
+    template-first replies. Every test written before them assumes the promotional-credit sprint, the per-job models and model-written replies;
+    they run with those pinned. tests/test_v63_* and tests/test_v64_* run the live rules."""
+    if request.module.__name__.rpartition(".")[2].startswith(("test_v63_", "test_v64_")):
+        yield
+        return
+    from engine import anthropic_client, llm_router, reply_templates
+    mp = pytest.MonkeyPatch()
+    mp.setattr(anthropic_client, "BUDGET_MODE", "sprint")
+    mp.setattr(anthropic_client, "POLICY_PIN", "normal")
+    mp.setattr(reply_templates, "ENABLED", False)
+    mp.setattr(llm_router, "SPEND_ALERT", False)
+    yield
+    mp.undo()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_llm_breaker():
+    """v6.4: the router's circuit breaker lives in the process and in the ledger; one test's deliberate failures must not skip a provider in the
+    next test. Every test starts on an empty session scratch ledger (a test that wants its own sets AI_LEDGER_PATH itself)."""
+    from engine import llm_router
+    llm_router._BREAK.clear()
+    ledger = Path(os.environ.get("AI_LEDGER_PATH") or "")
+    if ledger.parent.name.startswith("njw-runtime-"):              # only a session scratch ledger (a test module may import conftest again, which
+        for name in (ledger.name, ledger.with_suffix(".lock").name):  # makes a new scratch folder: clear whichever one is current)
+            (ledger.parent / name).unlink(missing_ok=True)
+    yield
+    llm_router._BREAK.clear()
 
 
 @pytest.fixture(autouse=True)

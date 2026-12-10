@@ -254,31 +254,31 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
         "Cite a verified walkthrough without re-asking. Never invent repairs, licensing, funding, a sent email or a booking. "
         "Do not disclose a street, contact, link or access code to a buyer before recorded consent. Do not re-ask known facts."
     )
-    for model in (ac.SONNET, ac.HAIKU):
-        try:
-            result = ac.call(model, system=instructions,
-                             messages=[{"role": "user", "content": ac.untrusted("SMS briefing", payload, cap=len(payload))}],
-                             max_tokens=600, group=ac.SMS_REPLY_GROUP, job=ac.SMS_REPLY_JOB, timeout=18, retries=0, now=now,
-                             allow_provider_fallbacks=False)
-        except ac.BudgetExceeded as exc:
-            LOGGER.warning("SMS Claude %s unavailable: %s", model, exc.kind)
-            ai_failure.append(exc)
-            break
-        except (ac.ApiError, ValueError, OSError) as exc:
-            LOGGER.warning("SMS Claude %s unavailable: %s", model, getattr(exc, "kind", type(exc).__name__))
-            ai_failure.append(exc)
-            continue
-        body = strip_repeats(result.text.strip(), history)
-        if not body:
-            return best if best is not None else stuck()
-        reason = rejection(body, local=body in fallback)
-        if fixed and body not in fallback:
-            reason = reason or "booking, consent or email receipt must match the recorded action"
-        if reason:
-            LOGGER.warning("SMS Claude %s draft rejected: %s", model, reason)
-            return best if best is not None else stuck(["model draft: " + reason])
-        return body
-    return best if best is not None else stuck()
+    from engine import llm_router                                  # v6.4: one router; Haiku first, Sonnet only for a priced text on a $10K+ spread
+    try:
+        result = llm_router.call(job=ac.SMS_REPLY_JOB, group=ac.SMS_REPLY_GROUP, system=llm_router.system_block(instructions),
+                                 messages=[{"role": "user", "content": ac.untrusted("SMS briefing", payload, cap=len(payload))}],
+                                 max_tokens=llm_router.tokens("reply", 600), timeout=18, retries=0, now=now, allow_provider_fallbacks=False,
+                                 deal=full_deal, priced=bool(reply.counter or reply.offer_price), legacy=(ac.SONNET, ac.HAIKU))
+    except ac.BudgetExceeded as exc:
+        LOGGER.warning("SMS model unavailable: %s", exc.kind)
+        ai_failure.append(exc)
+        return best if best is not None else stuck()
+    except (ac.ApiError, ValueError, OSError) as exc:
+        LOGGER.warning("SMS model unavailable: %s", getattr(exc, "kind", type(exc).__name__))
+        ai_failure.append(exc)
+        return best if best is not None else stuck()
+    model = getattr(result, "model", "")
+    body = strip_repeats(result.text.strip(), history)
+    if not body:
+        return best if best is not None else stuck()
+    reason = rejection(body, local=body in fallback)
+    if fixed and body not in fallback:
+        reason = reason or "booking, consent or email receipt must match the recorded action"
+    if reason:
+        LOGGER.warning("SMS model %s draft rejected: %s", model, reason)
+        return best if best is not None else stuck(["model draft: " + reason])
+    return body
 
 
 def _market(deal):

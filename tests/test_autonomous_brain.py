@@ -101,7 +101,7 @@ def seed_ledger(day_et: str, **group_costs):
 # -- the jobs, the allow-list and the request shape ----------------------------------------------------------------------------------
 def test_jobs_models_effort_tokens_and_sources(br):
     want = {"nightly-scout": (ac.SONNET, "medium", True), "morning-underwrite": (ac.SONNET, "medium", False), "inbox-strategist": (ac.SONNET, "medium", False),
-            "nightly-dream": (ac.SONNET, "medium", False), "weekly-ceo-audit": (ac.OPUS, "high", False)}
+            "nightly-dream": (ac.SONNET, "medium", False), "weekly-ceo-audit": (ac.HAIKU, "medium", False)}   # v6.4: the audit is Haiku (operator approved 2026-12-10)
     assert set(br.JOBS) == set(want) and br.GROUP == "brain"
     for name, (model, effort, web) in want.items():
         j = br.JOBS[name]
@@ -154,7 +154,7 @@ def test_the_module_imports_no_send_or_release_function_and_names_no_other_tool(
     for n in top:
         mods |= {a.name for a in n.names} if isinstance(n, ast.Import) else {f"{n.module}.{a.name}" for a in n.names}
     assert not any(m.split(".")[0] in ("smtplib", "imaplib", "mail_hub", "national_autopilot", "requests", "urllib", "socket", "http") for m in mods), mods
-    assert [m for m in mods if m.startswith("engine")] == ["engine.anthropic_client"]
+    assert sorted(m for m in mods if m.startswith("engine")) == ["engine.anthropic_client", "engine.llm_router"]   # v6.4: the router (operator approved)
     for banned in ("import smtplib", "import imaplib", "import mail_hub", "send_smtp(", "send_reply(", "tool_choice", "bash_20", "text_editor", "computer_20", "code_execution", "web_fetch"):
         assert banned not in src, banned
     assert src.count("mail_self") == 1 and "na.mail_self(subject, body)" in src

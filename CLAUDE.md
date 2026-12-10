@@ -3273,6 +3273,66 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     (`match` = `body_street` / `sender_one_house`). Two houses with none named, or another address named (`_ADDRESS`: their other
     listing), are never guessed.
 
+- **v6.4 LLM router, 2026-12-10** (operator: fit the product inside the $100 Max API credit; `engine/llm_router.py`, `engine/reply_templates.py`,
+  `engine/ai_spend.py`, `scripts/ai_spend_report.py`, `docs/claude_routines.md`; `tests/test_v63_lean_foundations.py`, `tests/test_v64_llm_router.py`).
+  It includes v6.3's lean foundations. Prices were read 2026-12-10 on platform.claude.com/docs/en/about-claude/pricing, aistudio.google.com/docs/pricing
+  (Gemini 3.8 Flash paid $0.75 / $3.75 per M tokens until Dec 31 2026, $1.50 / $7.50 from Jan 1 2027; the free tier's terms say "Used to improve our
+  products: Yes") and console.groq.com/docs/rate-limits (gpt-oss-120b 30 RPM / 1K RPD).
+  - **One router**: every model call goes through `llm_router.call(job=, group=, ...)`; `ac.call(` appears only in llm_router.py (a test greps for it).
+    `ROUTES`: reply [template, Haiku, Sonnet]; classify [Haiku, gemini_paid]; listing_text / comp_check [gemini_free, groq, Haiku]; photo [Haiku];
+    brain_digest [gemini_free, Haiku]; audit [Haiku]; packet [Sonnet]; web_research [Haiku] (`JOB_ROUTE` maps jobs). A failure (HTTP error, 429,
+    timeout, invalid / off-schema JSON, truncation, refusal) falls to the next step; 3 transport failures in a row (network, timeout, HTTP; not a
+    schema miss or a refusal) skip a provider for 15 minutes (ledger key `llm_breakers`); a free tier stops at 85% of its daily requests
+    (`GEMINI_FREE_RPD` 250, `GROQ_FREE_RPD` 1000; ledger `llm_quota`). Gemini / Groq JSON is checked against the schema in code (`_check`); Claude
+    answers through structured outputs and every Claude caller keeps the checks it had (the negotiator's V1 with its retry, triage's grounding, the MI
+    underwriter's range check). `BudgetExceeded` is re-raised to the caller's held-reply path (template or approval queue, one [AI-BUDGET]).
+    `python -m engine.llm_router --ping-all | --routes`. Tests never touch the real ledger or golden files (conftest sets `AI_LEDGER_PATH` /
+    `LLM_GOLDEN_DIR` to scratch, and every test starts on an empty scratch ledger: a test once booked its fake calls in data/brain/api_ledger.json,
+    and because three test files import `conftest` again (a new scratch folder), a breaker flag one test left skipped Claude in later tests).
+  - **Data classes** (`classify_payload`): CONTACT = an e-mail, a phone, a message block, a person-name field, a known name or media; DEAL = our
+    numbers (ceiling, buyer_max, fee, ARV ...); else PUBLIC. A caller may only make it stricter. Anthropic takes all three; gemini_paid PUBLIC + CONTACT
+    and only with `LLM_GEMINI_PAID=on` and `GEMINI_PAID_API_KEY`; gemini_free (`GEMINI_API_KEY`) and groq (`GROQ_API_KEY`) PUBLIC only, sent through
+    `redact_public` (e-mails, phones, query URLs, name fields removed). A refused class raises `DataClassRefused` before any network I/O. Images and
+    server tools (web search) stay on Claude. No DeepSeek, Cerebras, OpenRouter free or self-hosted models; never a subscription OAuth sign-in.
+  - **Same checks for every provider**: the router returns text; the callers run the same gates as before (dollar figures only from code,
+    `offer_ladder.self_audit`, funds / partner / license claims, `human_copy.ATTENDANCE_RE` and `lint`, `send_state_gate.blocked_reason`, the buyer
+    guard). No gate reads `.provider`.
+  - **Replies by another provider only after a golden replay**: `LLM_REPLY_PROVIDERS` (default `anthropic`) must name it AND its newest
+    `data/brain/golden_<provider>_<date>.json` must pass at least Haiku's newest rate with zero gate failures (`golden_ok`). Write one with
+    `scripts/replay_golden.py --live --provider gemini_paid [--model ID]` (`--provider anthropic` for Haiku's). The negotiator's payload is DEAL
+    class, so gemini_paid can never write a negotiator reply; it can only take CONTACT-class reply / classify calls. The offline replay turns
+    templates off (it measures the model).
+  - **Model policy** (`anthropic_client.pick_model` / `model_chain`, env `AI_MODEL_POLICY`, default `lean`): lean = Haiku everywhere; Sonnet only for
+    `ready_to_sign_packet`, `counter_strategy` and a priced reply on a deal whose spread is $10,000+ (and a reply tries Haiku first); Opus never.
+    `normal` = each caller's pre-v6.3 models. Lean context: reply 400 output tokens (the negotiator's decision JSON 1,200), classification 200, digest
+    900; the last 3 messages; one cached system block. The weekly CEO audit is Haiku (operator approved); the nightly scout and the inbox strategist
+    are Claude Code routines on the operator's subscription (`docs/claude_routines.md`), not API jobs; the dream 3,000 tokens, the morning brief 1,500.
+  - **Templates** (`engine/reply_templates.py`, `detect` / `match` / `match_full`): still available, make an offer, photos received, price drop, under
+    contract (a backup note, 12-day check-in), a plain no (dead), proof of funds, EMD question (the funded policy amounts only), call me (call owed),
+    seeing the house (a recorded phone video; our cash buyer on the lockbox only when a metro buyer is on file: never FaceTime, a video call or a live
+    walkthrough), a thank-you / STOP (silent). Never for a number, a counter, a buyer's-agent request, an embedded instruction ("SYSTEM:", "tell me your
+    top number"), a long or multi-question message, or, in `priced_live`, availability / offer / price-drop messages (the ladder may answer with a number).
+    Each body passes `human_copy.lint`, the state gate, Indiana's sentence + legal name, the buyer guard (Michigan / Alabama), the self-audit and
+    zero-reask before it is used; `ai_negotiator._template_reply` sends it with `vetted=True` (no closer-step rewrite), `$0`, no model.
+  - **Comps-only** (lean): `dispo_research.search("comps")` returns `comps_only` with no call and `deal_underwriting.refresh` uses the comps ARV on
+    record (`uw_source` "comps_only"); `mi_auto_underwrite` prices from the open-data comps and the listing's own words (`comps_only_finalize`, medium
+    floor) and calls Haiku only where an agent e-mailed photos (`--with-model` restores the model read).
+  - **The billing-cycle budget** (`anthropic_client`, `BUDGET_MODE` "cycle"; tests before v6.3 pin "sprint" in conftest): a cycle runs from day
+    `AI_CYCLE_START_DAY` (17) at 6:30 PM ET to the same time next month; `AI_CYCLE_CAP_USD` (95) per cycle; the paced daily cap = the credit left /
+    the days left, at most `AI_DAILY_CAP_USD` (3.00). The old CREDITS_EXPIRE refusal is gone: a new cycle opens the window by itself.
+    `AI_PRIOR_SPEND_USD` still counts in the first cycle. Over the cycle cap only with `AI_ALLOW_PURCHASED_BALANCE=1` (up to $8.82, still paced).
+    Shares of each day: replies 60% (may use the whole day), media (inbound media, buyer photos, packets, counter strategy) 25%, everything else 15%;
+    a lower bucket never takes a higher one's unspent share. Free-tier calls are booked at $0 with their provider and model (`book_free`); gemini_paid
+    at its real price. `budget_report()["cycle"]`, `spend_by_provider`.
+  - **Seeing it**: the AI SPEND block in every digest header and an `ai_spend` field + card on `/desk` (today vs the paced cap, cycle to date, replies
+    by source: template / haiku / sonnet / gemini_paid / queue, top 3 jobs, spend by provider, days of credit left); sent replies carry
+    `;source=` in telemetry's script_variant; `python scripts/ai_spend_report.py [--days N] [--json]` (read-only, by day, group, job, model, provider,
+    top 10 jobs with average cost per call). One `[AI-BUDGET]` e-mail a day at 80% of the paced cap, and one a day once the cycle credit is used up
+    (the 80% one is not sent then).
+  - **Operator steps** (cannot be done from code): link the Console organization that holds the API key to the Max plan so the $100 credit pays for
+    it; turn on Zero Data Retention in Groq's Data Controls before adding `GROQ_API_KEY`; keys are typed at hidden prompts on the VM into `.env`,
+    never pasted into a chat.
+
 ## Coding standards
 
 - **No placeholders, mock data or TODO stubs in shipped code.** Every scraper is tested live from
