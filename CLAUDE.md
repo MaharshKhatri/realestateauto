@@ -3618,3 +3618,14 @@ pytest                                      # tests
   (`desk_dispatch.dispatch(prewarm=True)`, `candidates(prewarm=True)`), past the metro share for that one slot; every other gate is unchanged, an
   empty slot falls back to the hunt, and `PREWARM_SLOT=off` turns it off. `scripts/sms_send.py` skips the National DNC hold only for a reply
   (`replying_to_inbound`: an inbound in 30 days, never an opt-out, not on the gateway DNC table; fails closed; operator yes 2026-12-10).
+
+- **Mailbox census, 2026-12-10** (`scripts/sent_census.py`, `tests/test_v68_mailbox_census.py`): the operator reads only the primary Gmail and
+  took the pool mailboxes for idle; the 22:00Z digest showed 223/258 in 24 h, nine pool mailboxes at 21-28 of their caps, pool2 paused (10%
+  hard bounces), and "primary 12/28 <- under 50%". The primary was really full: tick_send counts the larger of the desk ledger and the
+  external messages in that mailbox's Gmail Sent, and ~23 notes typed in the primary Gmail that day used the same 28. Now
+  `mailbox_capacity` / `capacity_lines` (digest, /desk) and `status_rows` (--status, the 2 PM under-capacity alarm) print that same number
+  (`gmail_sent_external_24h`: the in-process Sent index or the disk cache, never a network call), split "N by the desk + M typed in Gmail",
+  plus the desk's sends since midnight ET. `_load_sent_cache` counted every cached message, the primary's 100+ self-mailed digests and
+  alerts included, so a cycle that fell back to the cache saw the primary as full; it now counts only mail to someone else, like the live
+  read. `python scripts/sent_census.py [--date YYYY-MM-DD] [--json]` signs in to every mailbox, opens Sent read-only (headers, BODY.PEEK)
+  and counts that Eastern day's new / Re: / self messages next to the desk ledger; it prints no address, name or subject.
