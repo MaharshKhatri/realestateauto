@@ -12,7 +12,7 @@ def amount(value):
         return 0.
 
 
-def underwrite(deal, rows, hud, now):
+def underwrite(deal, rows, hud, now, *, arv_override=None):
     sqft = amount(deal.get("sqft"))
     comps = {}
     for row in rows:
@@ -26,7 +26,7 @@ def underwrite(deal, rows, hud, now):
                 and str(row.get("zip")) == str(deal.get("zip")) and 0 <= age <= 185 and price > 5000
                 and (not sqft or size and .7 <= size/sqft <= 1.3)):
             comps[address] = row
-    arv = median(amount(r["sold_price"]) for r in comps.values()) if len(comps) >= 3 else None
+    arv = median(amount(r["sold_price"]) for r in comps.values()) if len(comps) >= 3 else (amount(arv_override) or None)
     units = deal.get("unit_beds") or ([deal["beds"]] if deal.get("beds") else [])
     rents = (hud or {}).get("rents") or {}
     rent = sum(amount(rents.get(str(min(4, int(b))))) for b in units) if (hud or {}).get("level") == "zip" and all(str(min(4, int(b))) in rents for b in units) else 0.
@@ -64,5 +64,18 @@ def underwrite(deal, rows, hud, now):
 def refresh(deal, now):
     fips = deal.get("county_fips") or public.county_for(deal) or public.market_county_for(deal)
     hud = public.hud_fmr(fips, str(deal.get("zip") or "")) if fips else None
-    rows, _, _ = dispo_research.search("comps", {k:deal.get(k) for k in ("street","city","state","zip","sqft","unit_beds")}, now)
+    rows, _, model = dispo_research.search("comps", {k:deal.get(k) for k in ("street","city","state","zip","sqft","unit_beds")}, now)
+    if model == "comps_only":                                        # v6.4 lean: the ARV the deterministic comps math already put on the record
+        out = underwrite(deal, [], hud, now, arv_override=comps_arv_on_record(deal))
+        out["uw_source"] = "comps_only"
+        return out
     return underwrite(deal, rows, hud, now)
+
+
+def comps_arv_on_record(deal):
+    """The comps-math ARV already on the deal (free_lead_sourcing.comps_arv for OH / IN / WI, the Detroit open-data selector for MI), else None."""
+    uw = deal.get("underwriting") if isinstance(deal.get("underwriting"), dict) else {}
+    for value in (uw.get("arv") if uw.get("arv_source") or uw.get("method") or uw.get("uw_source") else None, deal.get("arv"), uw.get("arv")):
+        if amount(value) > 0:
+            return amount(value)
+    return None

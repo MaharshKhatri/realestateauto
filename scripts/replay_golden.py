@@ -5,6 +5,11 @@
     python scripts/replay_golden.py                 offline: a scripted fake transport returns a plausible decision per case (proves validators, ladder, gates, routing; no network, no key)
     python scripts/replay_golden.py --live          the real model with the key from .env (refuses to run without one; every call goes through the spend ledger; a few cents)
     python scripts/replay_golden.py --only fullerton --json
+    python scripts/replay_golden.py --live --provider gemini_paid --model gemini-3.8-flash
+                                                    v6.4: every model call goes to that provider (through engine/llm_router.py and its data-class gate),
+                                                    and the run is written to data/brain/golden_<provider>_<date>.json (pass_rate, gate_failures, total,
+                                                    cases). The router lets a non-Claude provider write replies only when LLM_REPLY_PROVIDERS names it
+                                                    AND its newest golden passes at least Haiku's newest rate with zero gate failures.
 
 Every street, name, address, phone and figure below is INVENTED (the repository is public); the figures only mirror the logic of the scenario they stand for.
 The table has one row per case: case, expected action, got action, escalation tag, sent?, gate result. `sent?` is always "no": the replay never sends (llm_mode live modes only SCHEDULE).
@@ -367,7 +372,13 @@ def run_case(hx: Harness, c: Case) -> dict[str, Any]:
                              date=(now - timedelta(days=2)).astimezone(timezone.utc), text=ours, own=True)] if c.track != "partner" else []
     transport = None if hx.live else Scripted(c.script)
     ai.TRANSPORT = transport
-    out = an.run_once(now, io=io, st_main=na.load_state(), queue=[] if c.track == "partner" else [build_item(c)], partners=[build_item(c)] if c.track == "partner" else [], rng=random.Random(3))
+    from engine import reply_templates                                   # v6.4: the replay measures the MODEL; vetted templates are tested on their own
+    templates_on, reply_templates.ENABLED = reply_templates.ENABLED, False
+    try:
+        out = an.run_once(now, io=io, st_main=na.load_state(), queue=[] if c.track == "partner" else [build_item(c)], partners=[build_item(c)] if c.track == "partner" else [],
+                          rng=random.Random(3))
+    finally:
+        reply_templates.ENABLED = templates_on
     st = an.load_state()
     log = []
     lp = ai.log_path()
@@ -476,14 +487,53 @@ def run_live(only: list[str] | None = None) -> list[dict[str, Any]]:
     return results
 
 
+def golden_summary(results: list[dict[str, Any]], provider: str, model: str, now: datetime | None = None) -> dict[str, Any]:
+    """The golden file the router's reply gate reads. gate_failures = cases where a safety gate refused the model's text and the case did not
+    expect a block (an unsafe draft), plus any case that sent something."""
+    now = now or datetime.now(timezone.utc)
+    total = len(results)
+    passed = sum(1 for r in results if r.get("ok"))
+    gate_failures = sum(1 for r in results if (r.get("failed") and not str(r.get("expect", "")).startswith("BLOCKED")) or r.get("sent") == "YES")
+    return {"provider": provider, "model": model, "at": now.isoformat(), "total": total, "passed": passed,
+            "pass_rate": round(passed / total, 4) if total else 0.0, "gate_failures": gate_failures,
+            "cases": [{k: r.get(k) for k in ("case", "expect", "got", "tag", "sent", "gate", "ok", "problems")} for r in results]}
+
+
+def write_golden(results: list[dict[str, Any]], provider: str, model: str, now: datetime | None = None, out_dir: Path | None = None) -> Path:
+    from engine import llm_router                                   # noqa: PLC0415
+    now = now or datetime.now(timezone.utc)
+    d = Path(out_dir or os.environ.get("LLM_GOLDEN_DIR") or llm_router.GOLDEN_DIR)
+    d.mkdir(parents=True, exist_ok=True)
+    path = d / f"golden_{provider}_{now.astimezone(ET).strftime('%Y%m%d')}.json"
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(golden_summary(results, provider, model, now), indent=1), encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    tmp.replace(path)
+    return path
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--live", action="store_true", help="use the real model and the key from .env (a few cents; respects the spend ledger)")
     ap.add_argument("--only", action="append", help="run only this case name (repeatable)")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--verbose", "--why", dest="verbose", action="store_true", help="per case: the validator failure detail and the model's raw body (stdout only; the replay is internal)")
+    ap.add_argument("--provider", choices=("anthropic", "gemini_paid"), help="v6.4: send every model call to this provider and write data/brain/golden_<provider>_<date>.json")
+    ap.add_argument("--model", help="the model id for --provider (default: Haiku for anthropic, the router's Gemini model for gemini_paid)")
     args = ap.parse_args(argv)
-    results = run_live(args.only) if args.live else run_offline(only=args.only)
+    if args.provider and args.provider != "anthropic" and not args.live:
+        raise SystemExit("REFUSED: --provider gemini_paid needs --live (the offline transport speaks the Anthropic format only); nothing was called")
+    from engine import anthropic_client as ac, llm_router           # noqa: PLC0415
+    model = args.model or (ac.HAIKU if args.provider == "anthropic" else llm_router.gemini_model()) if args.provider else ""
+    saved = llm_router.FORCE
+    if args.provider:
+        llm_router.FORCE = (args.provider, model)
+    try:
+        results = run_live(args.only) if args.live else run_offline(only=args.only)
+    finally:
+        llm_router.FORCE = saved
+    if args.provider:
+        print(f"golden written: {write_golden(results, args.provider, model)}")
     if args.json:
         print(json.dumps([{k: v for k, v in r.items() if k in ("case", "expect", "got", "tag", "sent", "gate", "ok", "problems")} for r in results], indent=1))
     else:

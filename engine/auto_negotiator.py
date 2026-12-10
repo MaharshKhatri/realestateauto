@@ -1279,19 +1279,19 @@ def reply_log_entry(inb: Inbound, rec: dict[str, Any] | None, mid: str, subject:
             **({k: r[k] for k in ("canonical_property_id", "zip", "city") if r.get(k)}), **({"scenario": scenario} if scenario else {})}
 
 
-def log_reply(inb: Inbound, rec: dict[str, Any] | None, mid: str, subject: str, now: datetime, *, auto: bool, scenario: str = "") -> None:
+def log_reply(inb: Inbound, rec: dict[str, Any] | None, mid: str, subject: str, now: datetime, *, auto: bool, scenario: str = "", source: str = "") -> None:
     """Append to chat3_send_log.json (atomic, locked): the operator's log of everything sent. A "Re:" reply is a warm send (no cold slot); the message also lands in
     Gmail Sent, which is what suppresses the Touch-2 bump (the operator-engaged test reads Sent)."""
     na = _na()
     na._append_log(reply_log_entry(inb, rec, mid, subject, now, auto=auto, scenario=scenario), na.LOG_PATH)
-    tm.record("send", event_ts=now, mailbox_id=inb.mailbox, state=(rec or {}).get("state"), channel="email", script_variant=f"reply:{scenario or 'manual'}",
+    tm.record("send", event_ts=now, mailbox_id=inb.mailbox, state=(rec or {}).get("state"), channel="email", script_variant=f"reply:{scenario or 'manual'}" + (f";source={source}" if source else ""),
               thread_key=tm.thread_key(na.normalize_street(street_of(rec, inb)), (rec or {}).get("canonical_property_id")),
               distress_segment=("buyer" if (rec or {}).get("track") == "partner" else None), detail=("auto" if auto else "operator"), dedupe=f"send:{tm.mid_key(mid)}")
 
 
 def send_reply(inb: Inbound, body: str, *, io: Any, st: dict[str, Any], idx: ThreadIndex, now: datetime, auto: bool = False, dry_run: bool = False,
                scenario: str = "", state: str | None = None, price_ok: bool = False, phone_ok: bool = False,
-               attachments: list[str] | None = None, subject: str | None = None, unlocked=()) -> ReplyResult:
+               attachments: list[str] | None = None, subject: str | None = None, unlocked=(), source: str = "") -> ReplyResult:
     """Check every gate, then (unless dry-run) send one threaded reply FROM the mailbox that owns the thread and log it. The intent is on disk before SMTP;
     an uncertain failure (dropped line, timeout) is settled by the outbox against Gmail Sent and is never retried or sent from another mailbox."""
     rec = idx.relate(inb)
@@ -1364,7 +1364,7 @@ def send_reply(inb: Inbound, body: str, *, io: Any, st: dict[str, Any], idx: Thr
         return res
     na.outbox_update(intent["intent_id"], now, status="CONFIRMED_SENT", resolved_at_utc=na.utc_iso(now))
     na.touch_account(inb.mailbox, last_smtp_accept=na.utc_iso(now))
-    log_reply(inb, rec, mid, res.subject, now, auto=auto, scenario=scenario)
+    log_reply(inb, rec, mid, res.subject, now, auto=auto, scenario=scenario, source=source)
     return res
 
 

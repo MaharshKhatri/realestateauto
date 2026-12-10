@@ -44,7 +44,8 @@ from zoneinfo import ZoneInfo
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:                                       # a scheduler starts us with a minimal environment and an unknown cwd
     sys.path.insert(0, str(ROOT))
-from engine import anthropic_client as ac                           # noqa: E402  (the ONLY engine module this script imports)
+from engine import anthropic_client as ac                           # noqa: E402  (with engine/llm_router, the ONLY engine modules this script imports)
+from engine import llm_router                                       # noqa: E402  (v6.4, operator approved 2026-12-10: every model call goes through the router)
 
 ET = ZoneInfo("America/New_York")
 BRAIN_DIR = ROOT / "data" / "brain"                                 # git-ignored
@@ -54,7 +55,12 @@ LABEL = "com.khatri.wholesale.brain"
 PLIST_DIR = Path.home() / "Library" / "LaunchAgents"
 CATCH_UP = timedelta(hours=3)                                       # a job missed by the machine being asleep still runs this long after its time (90 minutes for a multi-slot job)
 GROUP = "brain"
-SONNET, OPUS = ac.SONNET, ac.OPUS
+SONNET, OPUS, HAIKU = ac.SONNET, ac.OPUS, ac.HAIKU
+# v6.4 lean: the scout and the inbox strategist are Claude Code routines on the operator's own subscription (docs/claude_routines.md), never API jobs;
+# the dream and the morning brief take the brain-digest route; the weekly audit is Haiku on the KPI digest (operator approved 2026-12-10), no web search.
+LEAN_SKIP = frozenset({"nightly-scout", "inbox-strategist"})
+LEAN_TOKENS = {"nightly-dream": 3000, "morning-underwrite": 1500}       # the memory is up to 10,000 characters; the brief lists 15 rows
+DATA_CLASS = {"nightly-dream": "PUBLIC", "weekly-ceo-audit": "PUBLIC", "morning-underwrite": "CONTACT", "inbox-strategist": "CONTACT", "nightly-scout": "PUBLIC"}
 WEB_SEARCH_TOOL = {"type": "web_search_20260209", "name": "web_search", "max_uses": 5}
 MAX_CONTINUATIONS = 4                                               # pause_turn re-sends
 API_TIMEOUT = 240.0
@@ -158,7 +164,7 @@ JOBS: dict[str, Job] = {j.name: j for j in (
         "Read the sender's log tails, the send-log counts and the pending-approval counts below, and the current strategy memory. Output the COMPLETE new strategy memory as markdown "
         "under 10,000 characters: durable lessons only (what bounced, who opted out and why, which copy got replies, which classifications were wrong, rules to keep). No names, "
         "e-mail addresses, phone numbers or street addresses. Drop anything stale or contradicted. Output only the memory text.", writes_memory=True),
-    Job("weekly-ceo-audit", OPUS, "high", 10000, (18,), 0, (6,), ("kpi_digest", "telemetry", "sender_status_short", "all_latest_short"),
+    Job("weekly-ceo-audit", HAIKU, "medium", 10000, (18,), 0, (6,), ("kpi_digest", "telemetry", "sender_status_short", "all_latest_short"),
         "Audit the week from the pre-aggregated KPIs below (counts and rates computed by the script from the send log, bounce events, approvals, the queue and the immutable event "
         "ledger; nothing else is shown to you): reply and bounce rates by state, channel and script, which gates blocked the most sends, which states and mailboxes earned replies, "
         "where the 24-hour caps were the bottleneck, what the strategy memory says we keep repeating. Recommend exact quota shifts (openers per state, per mailbox) and output "
@@ -454,9 +460,27 @@ def request_tools(job: Job) -> list[dict[str, Any]] | None:
     return [dict(WEB_SEARCH_TOOL)] if job.web else None
 
 
+def job_model(job: Job) -> str:
+    """The model this job runs on: lean = Haiku (never Opus); normal = the job's own model."""
+    return ac.pick_model(job.name, legacy=job.model)
+
+
+def job_tokens(job: Job) -> int:
+    return min(job.max_tokens, LEAN_TOKENS.get(job.name, llm_router.DIGEST_MAX_TOKENS)) if llm_router.lean() else job.max_tokens
+
+
 # -- budget and auth -------------------------------------------------------------------------------------------------------------
 def budget_blocker(job: Job, now: datetime) -> tuple[str, str] | None:
     """Skip before gathering anything when even the smallest request could not fit (the ledger in the client is the real gate and re-checks everything)."""
+    if ac.budget_mode() == "cycle":                                 # v6.4: the billing cycle and the brain's share of today's cap
+        worst = ac.worst_case(job_model(job), 4000, job_tokens(job))
+        cyc = ac.cycle_report(now)
+        if cyc["used_up"]:
+            return "cycle_cap", f"the cycle credit is used up until {cyc['end'][:10]}"
+        room = ac.headroom(GROUP, job.name, now)
+        if worst > room:
+            return "daily_cap", f"the brain's share of today's cap has ${room:.2f} left"
+        return None
     if now.astimezone(ET) >= ac.CREDITS_EXPIRE:
         return "expired", f"the credit expired {ac.CREDITS_EXPIRE:%Y-%m-%d %-I:%M %p} ET"
     worst = ac.worst_case(job.model, 4000, job.max_tokens)
@@ -490,7 +514,7 @@ def ledger_writable() -> bool:
 def auth_status(*, now: datetime | None = None, live: bool = False) -> dict[str, Any]:
     """Booleans and strings only: never the key. `live` makes the one-cent ping (only when the operator asks)."""
     now = now or datetime.now(timezone.utc)
-    expired = now.astimezone(ET) >= ac.CREDITS_EXPIRE
+    expired = not ac.ai_window(now) if ac.budget_mode() == "cycle" else now.astimezone(ET) >= ac.CREDITS_EXPIRE
     out: dict[str, Any] = {"api_key_in_environment": bool(os.environ.get("ANTHROPIC_API_KEY", "").strip()), "api_key_in_dotenv": dotenv_has_key(), "key_format_ok": ac.has_key(),
                            "ledger_writable": ledger_writable(), "budget": ac.budget_report(now) if ledger_writable() else {}, "credit_expires_et": ac.CREDITS_EXPIRE.isoformat(), "credit_expired": expired,
                            "days_until_expiry": round((ac.CREDITS_EXPIRE - now.astimezone(ET)).total_seconds() / 86400, 1)}
@@ -507,8 +531,8 @@ def auth_status(*, now: datetime | None = None, live: bool = False) -> dict[str,
 def modeled_budget(now: datetime | None = None) -> dict[str, Any]:
     """Today / sprint / caps / credit expiry (the ledger) and the worst-case reservation per job at the largest context."""
     now = now or datetime.now(timezone.utc)
-    rows = [{"job": j.name, "model": j.model, "effort": j.effort, "max_tokens": j.max_tokens, "web_search": j.web, "runs_per_week": j.slots_per_week,
-             "worst_case_per_run_usd": ac.worst_case(j.model, j.context_chars, j.max_tokens)} for j in JOBS.values()]
+    rows = [{"job": j.name, "model": job_model(j), "effort": j.effort, "max_tokens": job_tokens(j), "web_search": j.web, "runs_per_week": j.slots_per_week,
+             "worst_case_per_run_usd": ac.worst_case(job_model(j), j.context_chars, job_tokens(j))} for j in JOBS.values()]
     weekday = round(sum(r["worst_case_per_run_usd"] * (len(JOBS[r["job"]].hours) if 0 in JOBS[r["job"]].days else 0) for r in rows), 3)
     report = ac.budget_report(now)
     return {"ledger": report, "credit_expires_et": ac.CREDITS_EXPIRE.isoformat(), "credit_expired": now.astimezone(ET) >= ac.CREDITS_EXPIRE,
@@ -636,8 +660,9 @@ def call_model(job: Job, system: str, messages: list[dict[str, Any]], *, now: da
     cost, web_errors = 0.0, 0
     LAST_USAGE["input_tokens"] = 0
     for _ in range(MAX_CONTINUATIONS + 1):
-        res = ac.call(job.model, system=system, messages=messages, max_tokens=job.max_tokens, group=GROUP, job=job.name, effort=job.effort, tools=request_tools(job),
-                      timeout=API_TIMEOUT, transport=transport, now=now, retries=0)
+        res = llm_router.call(job=job.name, group=GROUP, system=system, messages=messages, max_tokens=job_tokens(job), effort=job.effort, tools=request_tools(job),
+                              timeout=API_TIMEOUT, transport=transport, now=now, retries=0, legacy=(job.model,),
+                              data_class=llm_router.DataClass[DATA_CLASS.get(job.name, "CONTACT")])
         cost += res.cost
         LAST_USAGE["input_tokens"] += int((res.usage or {}).get("input_tokens") or 0) + int((res.usage or {}).get("cache_read_input_tokens") or 0) + int((res.usage or {}).get("cache_creation_input_tokens") or 0)
         texts.append(res.text)
@@ -659,10 +684,12 @@ def run_job(name: str, *, now: datetime, brain: Path = BRAIN_DIR, dry_run: bool 
         ctx = Ctx(job, brain, run, execute=False)
         system, messages = build_messages(job, gather(job, brain, ctx))
         return Outcome(name, "dry_run", "nothing was called and no command was run",
-                       preview={"model": job.model, "effort": job.effort, "max_tokens": job.max_tokens, "tools": [t["name"] for t in request_tools(job) or []], "system": system,
+                       preview={"model": job_model(job), "effort": job.effort, "max_tokens": job_tokens(job), "tools": [t["name"] for t in request_tools(job) or []], "system": system,
                                 "user": messages[0]["content"], "commands": [" ".join(c) for c in (COMMANDS[k] for k in job.sources if k in COMMANDS)]})
     if (brain / "DISABLED").exists():
         return Outcome(name, "refused", "the kill file data/brain/DISABLED exists")
+    if llm_router.lean() and name in LEAN_SKIP:
+        return Outcome(name, "skipped", "lean policy: run this as a Claude Code routine on your own subscription (docs/claude_routines.md)")
     if not ac.has_key():
         return Outcome(name, "refused", "no ANTHROPIC_API_KEY (environment or .env)")
     block = budget_blocker(job, now)

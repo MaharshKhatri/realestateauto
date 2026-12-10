@@ -83,6 +83,8 @@ from engine import anthropic_client as ac  # noqa: E402
 from engine import rental_yield as ry  # noqa: E402
 
 SOURCE = "mi_auto_underwrite"
+COMPS_ONLY = "comps_only"                           # v6.4 lean: priced from the open-data comps + the listing's own words, no model call
+OWN_SOURCES = (SOURCE, COMPS_ONLY)
 CACHE_DIR = ROOT / "data" / "cache"
 ATTEMPTS_PATH = CACHE_DIR / "mi_uw_attempts.json"
 BATCH_STATE_PATH = CACHE_DIR / "mi_uw_batch.json"
@@ -390,7 +392,7 @@ def agent_photos(street: str, root: Path | None = None, *, limit: int = PHOTO_MA
                 if min(im.size) < PHOTO_MIN_SIDE:
                     continue
                 im = im.convert("RGB")
-                im.thumbnail((PHOTO_SIDE, PHOTO_SIDE))
+                im.thumbnail((photo_side(), photo_side()))
                 buf = io.BytesIO()
                 im.save(buf, "JPEG", quality=82)
                 out.append(buf.getvalue())
@@ -622,7 +624,7 @@ def skip_reason(item: dict[str, Any], today: date, *, force: bool = False, overw
         return "not_queued"
     if item.get("operator_state") in OPERATOR_STATES and not overwrite_operator:
         return "operator_state"
-    if item.get("uw_source") == SOURCE:
+    if item.get("uw_source") in OWN_SOURCES:
         day = parse_day(item.get("uw_date"))
         if day and (today - day).days < FRESH_DAYS and not force:
             return "fresh"
@@ -977,16 +979,85 @@ def reprice_item(item: dict[str, Any], backend: Any, today: date) -> Outcome | N
 # ---------------------------------------------------------------------------------------------------------------------------------
 # the model call (standard) and batch
 # ---------------------------------------------------------------------------------------------------------------------------------
+def uw_model() -> str:
+    """lean (v6.4): Haiku (photo condition only, low resolution, at most 4 photos); normal: Sonnet as before."""
+    return ac.pick_model(JOB, legacy=ac.SONNET)
+
+
+def photo_side() -> int:
+    from engine import llm_router
+    return 512 if llm_router.lean() else PHOTO_SIDE                 # v6.4 lean: low resolution
+
+
 def call_model(request: dict[str, Any], *, transport: Callable[..., Any] | None = None, job: str = JOB) -> tuple[Any, float]:
-    """One standard Messages call under the shared spend ledger. Returns (parsed JSON, cost). Raises ac.ApiError / ac.BudgetExceeded / ac.NoKey."""
-    res = ac.call(ac.SONNET, system=request["system"], messages=request["messages"], max_tokens=request["max_tokens"], schema=request["schema"], effort=request["effort"],
-                  group=GROUP, job=job, **({"transport": transport} if transport else {}))
+    """One standard Messages call through the router under the shared spend ledger. Returns (parsed JSON, cost). Raises ac.ApiError / ac.BudgetExceeded / ac.NoKey.
+    With agent photos: the photo route (Claude only). Text only: the listing-text route (public providers first when the payload is PUBLIC)."""
+    from engine import llm_router
+    has_photos = any(b.get("type") == "image" for m in request["messages"] for b in (m.get("content") if isinstance(m.get("content"), list) else []))
+    res = llm_router.call(job=job if has_photos else "mi_underwrite_text", group=GROUP, system=request["system"], messages=request["messages"],
+                          max_tokens=request["max_tokens"], schema=request["schema"], effort=request["effort"], legacy=(ac.SONNET,),
+                          **({"transport": transport} if transport else {}))
     return res.data, res.cost
+
+
+def comps_only_finalize(item: dict[str, Any], prep: Prep, today: date) -> Outcome:
+    """v6.4 lean: no model. The scope comes from the listing's own words (engine/rehab.description_tier: heavy / needs-work / renovated wording); text alone
+    never proves a cosmetic house, so the floor is medium (the same rule scope_floor applies to a text-only model reading). Retail wording = dead_retail."""
+    from engine import rehab as rehab_rules
+    ctx = prep.context
+    text = listing_text(item)
+    if retail_wording(text):
+        oc = flag_outcome(item, "dead_retail", "the listing reads as retail / move-in ready (no model call): no investor margin; never offered", today, url=ctx.get("url"))
+        oc.fields["uw_source"] = COMPS_ONLY
+        return oc
+    said, why = rehab_rules.description_tier(text)
+    scope = {"heavy": "heavy", "medium": "medium"}.get(str(getattr(said, "value", said) or ""), "medium")
+    rehab = rehab_dollars(scope, float(ctx["sqft"]), {})
+    summary = (f"COMPS-ONLY (no model call): {scope} scope from {why or 'no condition words in the listing (medium floor)'}; "
+               f"{ctx.get('pool_n') or len(ctx['comps'])} comps; sqft {ctx['sqft_source']}.")
+    oc = price_outcome(item, ctx, rehab, summary, today)
+    oc.fields["uw_source"] = COMPS_ONLY
+    return oc
+
+
+def _run_comps_only(todo, backend, today, args, out) -> int:
+    """v6.4 lean (the default): open-data comps + listing words for every item; Haiku reads condition only where an agent e-mailed photos."""
+    attempts = load_json(ATTEMPTS_PATH)
+    attempts = attempts if isinstance(attempts, dict) else {}
+    outcomes: list[Outcome] = []
+    total = 0.0
+    for n, it in enumerate(todo, 1):
+        iid = str(it.get("id"))
+        try:
+            prep = prepare(it, backend, today)
+            if prep.final:
+                oc = prep.final
+            elif int(prep.context.get("photos") or 0) > 0 and ac.has_key():
+                data, cost = call_model(prep.request, transport=TRANSPORT)
+                total += cost
+                oc = finalize(it, prep, data, today)
+                oc.cost = cost
+            else:
+                oc = comps_only_finalize(it, prep, today)
+        except ac.BudgetExceeded as exc:
+            out(f"photo reading stopped: spend ledger ({exc.kind or 'cap'}); the rest are priced comps-only")
+            oc = comps_only_finalize(it, prep, today) if "prep" in locals() and not prep.final else Outcome(iid, "failed", code="budget", touch=False)
+        except (ac.ApiError, UwError) as exc:
+            oc = Outcome(iid, "failed", code=getattr(exc, "code", None) or getattr(exc, "kind", "") or "api_error", touch=False)
+        except Exception as exc:                          # noqa: BLE001 - one parcel never stops the run; only the exception type is logged
+            oc = Outcome(iid, "failed", code=f"error_{type(exc).__name__}", touch=False)
+        outcomes.append(oc)
+        _record_attempt(attempts, oc, today)
+        out(f"[{n}/{len(todo)}] {iid[:34]:<34} {oc.record_state:<12} {('code ' + oc.code) if oc.code else ''} ${oc.cost:.4f}")
+    save_json(ATTEMPTS_PATH, attempts)
+    _commit(outcomes, args, out)
+    out(f"model spend ${total:.3f} (comps-only: listing words + open-data comps; photos read only where an agent sent them)")
+    return 0
 
 
 def batch_cost(usage: dict[str, Any]) -> float:
     try:
-        return ac.actual_cost(ac.SONNET, usage, batch=True, assume_1h=True)
+        return ac.actual_cost(uw_model(), usage, batch=True, assume_1h=True)
     except TypeError:                                    # an older client without the batch / 1-hour pricing path
         pass
     g = lambda k: int(usage.get(k) or 0)          # noqa: E731
@@ -1003,14 +1074,14 @@ def request_reserve(request: dict[str, Any], *, batch: bool) -> float:
     rest = int(other_chars / ac.CHARS_PER_TOKEN) + n_img * IMAGE_RESERVE_TOKENS + 500
     if batch:
         return round((sys_tok * BATCH_PRICES["cache_write"] + rest * BATCH_PRICES["input"] + request["max_tokens"] * BATCH_PRICES["output"]) / 1e6, 6)
-    p_in, p_out, _cr, p_cw = ac.PRICES[ac.SONNET]
-    write = getattr(ac, "WRITE_1H", {}).get(ac.SONNET, p_cw)
+    p_in, p_out, _cr, p_cw = ac.PRICES[uw_model()]
+    write = getattr(ac, "WRITE_1H", {}).get(uw_model(), p_cw)
     return round((sys_tok * write + rest * p_in + request["max_tokens"] * p_out) / 1e6, 6)
 
 
 def estimate(n_calls: int, photos_per_call: float = 0.0) -> dict[str, float]:
     """The expected cost of n parcels, in USD, from the ledger's own prices: (a) standard, (b) batch. One cache write for the system prompt, reads after."""
-    p_in, p_out, p_cr, _p_cw = ac.PRICES[ac.SONNET]
+    p_in, p_out, p_cr, _p_cw = ac.PRICES[uw_model()]
     toks_in = FACTS_TOKENS + photos_per_call * IMAGE_TOKENS
     std = n_calls * (toks_in * p_in + SYSTEM_TOKENS * p_cr + OUTPUT_TOKENS * p_out) / 1e6 + (SYSTEM_TOKENS * 4.00 / 1e6 if n_calls else 0.0)
     bat = n_calls * (toks_in * BATCH_PRICES["input"] + SYSTEM_TOKENS * BATCH_PRICES["cache_read"] + OUTPUT_TOKENS * BATCH_PRICES["output"]) / 1e6
@@ -1047,9 +1118,9 @@ def submit_batch(preps: list[Prep], *, sender: BatchSender = _https, now: dateti
     if not todo:
         return {}
     worst = round(sum(request_reserve(p.request, batch=True) for p in todo), 6)
-    rid = ac.reserve(ac.SONNET, GROUP, JOB + "_batch", worst, now)
+    rid = ac.reserve(uw_model(), GROUP, JOB + "_batch", worst, now)
     ac.settle(rid, worst, note="mi_auto_underwrite batch submitted (worst case booked; trued up on ingest)")     # a long-open reservation would be booked by the ledger at 20 minutes anyway
-    reqs = [{"custom_id": f"uw-{i:04d}", "params": {"model": ac.SONNET, "max_tokens": p.request["max_tokens"], "system": p.request["system"], "messages": p.request["messages"],
+    reqs = [{"custom_id": f"uw-{i:04d}", "params": {"model": uw_model(), "max_tokens": p.request["max_tokens"], "system": p.request["system"], "messages": p.request["messages"],
                                                   "output_config": {"effort": p.request["effort"], "format": {"type": "json_schema", "schema": p.request["schema"]}}}}
             for i, p in enumerate(todo)]
     status, body = sender("POST", BATCH_URL, _batch_headers(), json.dumps({"requests": reqs}, ensure_ascii=False).encode("utf-8"), 120.0)
@@ -1058,7 +1129,7 @@ def submit_batch(preps: list[Prep], *, sender: BatchSender = _https, now: dateti
     except ValueError:
         data = {}
     if status != 200 or not data.get("id"):
-        rid2 = ac.reserve(ac.SONNET, GROUP, JOB + "_batch_refund", 0.0001, now)
+        rid2 = ac.reserve(uw_model(), GROUP, JOB + "_batch_refund", 0.0001, now)
         ac.settle(rid2, -worst, note="mi_auto_underwrite batch not created: reservation released")
         raise UwError(f"batch_create_http_{status}")
     state = {"batch_id": data["id"], "booked": worst, "created": (now or datetime.now(timezone.utc)).isoformat(timespec="seconds"),
@@ -1109,7 +1180,7 @@ def collect_batch(state: dict[str, Any], batch: dict[str, Any], *, sender: Batch
             out[item_id] = (json.loads(text), "")
         except ValueError:
             out[item_id] = (None, "bad_model_json")
-    rid = ac.reserve(ac.SONNET, GROUP, JOB + "_batch_trueup", 0.0001, now)
+    rid = ac.reserve(uw_model(), GROUP, JOB + "_batch_trueup", 0.0001, now)
     ac.settle(rid, round(real - float(state.get("booked") or 0), 6), note="mi_auto_underwrite batch true-up to the real batch cost")
     state["real_cost"] = round(real, 6)
     return out
@@ -1167,7 +1238,7 @@ def write_outcomes(outcomes: list[Outcome], *, overwrite_operator: bool = False,
             if not o.touch:
                 counts["untouched"] += 1
                 continue
-            if (it.get("arv") and it.get("uw_source") != SOURCE and not overwrite_operator) or (it.get("operator_state") in OPERATOR_STATES and not overwrite_operator):
+            if (it.get("arv") and it.get("uw_source") not in OWN_SOURCES and not overwrite_operator) or (it.get("operator_state") in OPERATOR_STATES and not overwrite_operator):
                 counts["operator_kept"] += 1
                 continue
             guard = {k: json.dumps(it.get(k), sort_keys=True, default=str) for k in ("id", "state", "attorney_cleared", "held", "hand_only", "to", "status")}
@@ -1234,7 +1305,7 @@ def plan(items: list[dict[str, Any]], todo: list[dict[str, Any]], skipped: dict[
     with_text = sum(1 for i in det if listing_text(i))
     est = estimate(len(det), photos_per_call=(2.0 * with_photos / len(det)) if det else 0.0)
     return {"mi_items": len(mi), "detroit_in_queue": sum(1 for i in mi if is_detroit(i)), "already_have_comps": sum(1 for i in mi if i.get("comps")),
-            "already_underwritten": sum(1 for i in mi if i.get("uw_source") == SOURCE), "operator_arv": sum(1 for i in mi if i.get("arv") and i.get("uw_source") != SOURCE),
+            "already_underwritten": sum(1 for i in mi if i.get("uw_source") in OWN_SOURCES), "operator_arv": sum(1 for i in mi if i.get("arv") and i.get("uw_source") not in OWN_SOURCES),
             "to_process": len(todo), "model_calls_max": len(det), "outside_detroit_flagged": len(todo) - len(det), "with_listing_text": with_text, "with_agent_photos": with_photos,
             "skipped": skipped, "estimate_usd": est}
 
@@ -1295,6 +1366,9 @@ def run(args: argparse.Namespace, *, out: Callable[[str], None] = print, today: 
             return _dry_fixture(todo, fixture, today, out)
         out("dry run: no network, nothing written. Add --live (or --live --batch) with ANTHROPIC_API_KEY in .env to underwrite.")
         return 0
+    from engine import llm_router
+    if llm_router.lean() and not getattr(args, "with_model", False) and not args.batch:
+        return _run_comps_only(todo, backend or LiveBackend(blight=bool(getattr(args, "blight", False))), today, args, out)
     if not ac.has_key() and backend is None:
         out("refused: ANTHROPIC_API_KEY is not set (scripts/set_anthropic_key.py)")
         return 2
@@ -1356,7 +1430,7 @@ def _run_mark(args: argparse.Namespace, out: Callable[[str], None], today: date)
 
 def _run_reprice(items: list[dict[str, Any]], args: argparse.Namespace, out: Callable[[str], None], today: date, backend: Any = None) -> int:
     """No model call at all: re-run the comps and the money rules on every Detroit item this script underwrote, using the rehab it saved."""
-    todo = [it for it in items if str(it.get("state") or "").upper() == STATE and str(it.get("status") or "queued") == "queued" and it.get("uw_source") == SOURCE
+    todo = [it for it in items if str(it.get("state") or "").upper() == STATE and str(it.get("status") or "queued") == "queued" and it.get("uw_source") in OWN_SOURCES
             and it.get("operator_state") not in OPERATOR_STATES and it.get("rehab") not in (None, "") and (not args.only or args.only.lower() in f"{it.get('street', '')}".lower())]
     if args.limit:
         todo = todo[:args.limit]
@@ -1507,6 +1581,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--dry-run", action="store_true", help="the default: print the plan and the cost estimate; no network, no writes")
     ap.add_argument("--live", action="store_true", help="read the Detroit open data and call Sonnet once per parcel (needs ANTHROPIC_API_KEY)")
+    ap.add_argument("--with-model", dest="with_model", action="store_true", help="v6.4: read every listing with the model (lean default: comps-only, photos only where an agent sent them)")
     ap.add_argument("--batch", action="store_true", help="the model calls go through the Message Batches API at 50%% (use with --live; re-run to ingest a finished batch)")
     ap.add_argument("--wait", type=float, default=30.0, help="minutes --batch waits for the batch before leaving it for the next run (default 30)")
     ap.add_argument("--limit", type=int, default=None)
