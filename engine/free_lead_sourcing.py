@@ -764,6 +764,26 @@ def _disclosure_block(state: str) -> list[str]:
     return [*lines, ""] if lines else []
 
 
+TOUCH1_SHORT = True                # v6.6 Part F (tests written before v6.6 pin the numbered three-question opener: conftest `_pre_v66_defaults`)
+PHOTO_ASK_MAX = 5                  # the listing already shows this many photos: never ask for photos
+
+
+def photo_count(row: dict[str, Any]) -> int:
+    """How many photos the listing payload carries (counted BEFORE the photo fields are stripped; nothing is fetched)."""
+    n = 0
+    for k, v in (row or {}).items():
+        if "photo" not in str(k).lower():
+            continue
+        if isinstance(v, list):
+            n += len(v)
+        elif isinstance(v, str) and v.strip():
+            n += len([x for x in re.split(r"[,\s]+", v) if x.startswith("http")]) or 1
+        elif isinstance(v, int) and "count" in str(k).lower():
+            n = max(n, v)
+    raw = (row or {}).get("raw")
+    return n if n or not isinstance(raw, dict) else photo_count(raw)
+
+
 def touch1_listing_body(c: dict[str, Any]) -> str:
     """The price-free Touch-1 opener to a listing agent. c: {"agent_name", "street", "city", "state", "zip"[, "property_class"]}.
     Statutory lines first for a state that requires them (Indiana), the sniper's sign-off last.
@@ -775,9 +795,22 @@ def touch1_listing_body(c: dict[str, Any]) -> str:
     street = hc.street(raw_street) or raw_street
     land = str(c.get("property_class") or "").strip().lower() == "land"
     lines = _disclosure_block(state)
+    from engine.outreach_policy import ESTATE_LISTING
+    if TOUCH1_SHORT:                    # v6.6 Part F: 2 short sentences, ONE question, never the seller's price (the ask is public), no photo
+        estate = bool(ESTATE_LISTING.search(str(c.get("description") or "")))      # ask when the listing already shows 5+ photos
+        if land:
+            ask = "Is it still available, and are water and sewer at the street?"
+        elif estate:
+            ask = "Is it still available, or still subject to probate approval?"
+        elif int(c.get("photo_count") or 0) >= PHOTO_ASK_MAX:
+            ask = "Is it still available, and is it vacant or tenant-occupied?"
+        else:
+            ask = "Is it still available, and could the seller share a few interior photos?"
+        lines += [f"Hi {greeting_name(c.get('agent_name'))},", "", f"I'm an individual investor interested in {street}, buying as-is for cash. {ask}",
+                  "", sign_off_tail()]
+        return "\n".join(lines)
     lines += [f"Hi {greeting_name(c.get('agent_name'))},", "",
               f"I'm an individual investor interested in {street}. Is it still available?", ""]
-    from engine.outreach_policy import ESTATE_LISTING
     estate = bool(ESTATE_LISTING.search(str(c.get("description") or "")))
     if land:
         lines += ["(1) Is this still subject to estate or probate approval?" if estate else "(1) Is the lot vacant?",
@@ -2179,6 +2212,7 @@ def screen_candidate(c: dict[str, Any], pol: dict[str, Any], *, now: datetime | 
 def _candidate(row: dict[str, Any], market: dict[str, Any]) -> dict[str, Any]:
     """A normalized listing -> the candidate shape refill and build_deal_item read (photo fields dropped, the gate's evidence kept)."""
     bpd = _sniper()
+    photos = photo_count(row)
     raw = bpd.strip_photos(row.get("raw") or {})
     agent = bpd.agent_of({**row, "raw": raw})
     location = raw.get("location") if isinstance(raw.get("location"), dict) else {}
@@ -2190,7 +2224,7 @@ def _candidate(row: dict[str, Any], market: dict[str, Any]) -> dict[str, Any]:
         "county_fips": fips if len(fips) == 5 else market.get("county_fips") or "", "county": market.get("county") or "",
         "ask": _num(row.get("list_price")), "dom": row.get("days_on_market"), "price_cut": price_cut({**row, "raw": raw}),
         "beds": row.get("beds"), "baths": row.get("baths"), "sqft": row.get("sqft"), "year_built": row.get("year_built"),
-        "units": units_of(row), "property_type": row.get("property_type"),
+        "units": units_of(row), "property_type": row.get("property_type"), "photo_count": photos,
         "agent_name": agent.get("name") or "", "agent_email": agent.get("email") or "", "agent_phone": agent.get("phone") or "",
         "office": {"name": agent.get("office") or "", "email": agent.get("office_email") or ""}, "broker": {"name": agent.get("broker") or ""},
         "raw": _prune_raw(raw, row.get("description")),

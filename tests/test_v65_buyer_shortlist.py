@@ -75,7 +75,7 @@ def desk(tmp_path, monkeypatch):
 def test_score_adds_every_component_and_every_reason_quotes_the_record():
     buyer = {**_buyer(1), "replied_before": True, "pof_on_file": True}
     points, reasons = bs.score(buyer, _deal(), NOW)
-    assert points == 25 + 20 + 10 + 10 + 15 + 10 + 10 + 5 == 105
+    assert points == 25 + 20 + 10 + 10 + 15 + 10 + 10 + 5 + 15 == 120      # + v6.6 verified cash buyer
     text = "; ".join(reasons)
     assert "same ZIP 43205" in text and "$135,000 inside their band $100,000-$180,000" in text
     assert "last purchase " + buyer["last_purchase"] in text and "30 days ago" in text
@@ -97,7 +97,7 @@ def test_metro_partial_band_and_recency_tiers():
     points, reasons = bs.score(buyer, deal, NOW)
     assert "same metro Columbus (+8)" in reasons[0]
     assert any("partial +10" in r for r in reasons) and any("(+8)" in r and "days ago" in r for r in reasons)
-    assert points == 8 + 10 + 8
+    assert points == 8 + 10 + 8 + 15                                     # + v6.6 verified (a recorded purchase)
     old = {**buyer, "last_purchase": (NOW - timedelta(days=300)).date().isoformat()}
     assert any("(+4)" in r for r in bs.score(old, deal, NOW)[1])
     far = {**buyer, "market": "Dayton, OH"}
@@ -121,7 +121,8 @@ def test_each_exclusion_costs_100(flag):
 
 def test_signed_deals_only_buyers_count_once_the_deal_is_under_contract():
     buyer = _buyer(4, outreach_class="SIGNED_DEALS_ONLY")
-    assert bs.score(buyer, _deal(), NOW)[0] < 0
+    assert bs.score(buyer, _deal(), NOW)[0] <= 0                         # never shortlisted (rank keeps points > 0 only)
+    assert not bs.rank(_deal(), [{**buyer, "id": buyer["email"]}], NOW)
     assert bs.score(buyer, _deal(stage="UNDER_CONTRACT"), NOW)[0] > 0
 
 

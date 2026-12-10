@@ -128,7 +128,7 @@ _INSTITUTIONAL = re.compile(
     r"land\s*bank|hud)\b")
 # The candidate's keys: exactly free_lead_sourcing._candidate's (tests/test_rentcast_supply.py compares the two).
 CANDIDATE_KEYS = ("street", "city", "state", "zip", "county_fips", "county", "ask", "dom", "price_cut", "beds", "baths", "sqft", "year_built",
-                  "units", "property_type", "agent_name", "agent_email", "agent_phone", "office", "broker", "raw", "listing_id", "url",
+                  "units", "property_type", "photo_count", "agent_name", "agent_email", "agent_phone", "office", "broker", "raw", "listing_id", "url",
                   "property_id", "lat", "lon", "estimated_value", "original_list_price", "description", "distress", "market",
                   "market_label", "last_sale_price", "last_sale_date")
 DROP_CODES = ("bad_row", "state", "excluded_zip", "excluded_city", "excluded_policy", "zip_outside", "type", "status", "listing_type",
@@ -734,7 +734,7 @@ def to_candidate(row: dict[str, Any], m: dict[str, Any], now: datetime) -> dict[
         "zip": _zip5(row.get("zipCode")), "county_fips": m["county_fips"], "county": m["county"],
         "ask": _pos(row.get("price")), "dom": dom, "price_cut": bool(hist["cut"]),
         "beds": _plain(row.get("bedrooms")), "baths": _plain(row.get("bathrooms")), "sqft": _plain(row.get("squareFootage"), positive=True),
-        "year_built": _plain(row.get("yearBuilt"), positive=True), "units": stated_units(row, ptype), "property_type": ptype,
+        "year_built": _plain(row.get("yearBuilt"), positive=True), "units": stated_units(row, ptype), "property_type": ptype, "photo_count": len(row.get("photos") or []) if isinstance(row.get("photos"), list) else 0,
         "agent_name": str(agent.get("name") or "").strip(), "agent_email": str(agent.get("email") or "").strip().lower(),
         "agent_phone": _phone(agent.get("phone")),
         "office": {"name": office_name, "email": str(office.get("email") or "").strip().lower()}, "broker": {"name": office_name},

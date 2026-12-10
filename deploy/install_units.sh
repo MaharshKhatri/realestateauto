@@ -73,6 +73,11 @@ done
 (( dry )) && exit 0
 [[ "$nosys" == 1 ]] && exit 0
 run systemctl daemon-reload
+for unit in "${want[@]}"; do                 # a template marked "# install_units: enable" (v6.6: the one-shot salvage timer) is enabled and started
+    if [[ "$unit" == *.timer ]] && grep -qx '# install_units: enable' "deploy/systemd/$unit" && ! systemctl is-enabled --quiet "$unit"; then
+        run systemctl enable --now "$unit"; echo "enabled $unit"
+    fi
+done
 if (( restart )); then
     for unit in "${want[@]}"; do
         # a running service is restarted, and so is a FAILED daemon (e.g. one a bad unit file stopped); a timer's oneshot job is never started by a deploy

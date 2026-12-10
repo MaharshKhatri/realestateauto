@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta, timezone
 
 from engine.auto_negotiator import _na
+from engine import conversation
 from engine import mailbox_pool, outreach_policy, telemetry
 
 UNANSWERED_FOLLOWUP_CAP_PER_ACCOUNT = 15
@@ -207,10 +208,14 @@ def next_item(state, queue, indexes, accounts, now, *, inbox=None):
             with ThreadPoolExecutor(max_workers=min(11, len(others))) as executor:
                 inbox.update(zip((box.id for box in others), executor.map(read, others)))
         readable = {aid: messages for aid, messages in inbox.items() if messages is not None}
+        if len(readable) < len(inbox) and conversation.ENABLED:           # v6.6 Part F: one unreadable mailbox = can't tell = no bump
+            continue
         probe = {**rec, "related_message_ids": history.message_ids(rec)}
         if any(na.responded(probe, messages, own) for messages in readable.values()):
             continue
         if na.gv_texted(rec, na.normalize_street(rec.get("street")), to, readable):
             continue
+        if conversation.touch2_block(rec, now) or conversation.refused(conversation.gate_item(bump, now=now, mailbox=account)):
+            continue                                                       # v6.6: a reply on any channel, or the person's gate
         return bump, available[account]
     return None

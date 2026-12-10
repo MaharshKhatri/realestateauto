@@ -2,7 +2,8 @@
 
     score           score(buyer, deal, now) -> (points, reasons): a pure function of the two records. ZIP 25 / city 15 / metro 8, price band
                     20 (partial 10), product 10, rehab 10, recency in this metro 15 / 8 / 4, replied to us before 10, proof of funds on file
-                    10, a reachable channel 5; minus 100 for a pass on this deal, a stop (DNC / bounced / opted out), do_not_cold_email, or
+                    10, a reachable channel 5, a verified cash buyer (recorded purchases, a stated buy box or a reply) 15; a brokerage / agent
+                    contact (realty / realtygroup / realtors domain or name, agent / broker role) not tagged as a buyer -20; minus 100 for a pass on this deal, a stop (DNC / bounced / opted out), do_not_cold_email, or
                     SIGNED_DEALS_ONLY before the deal is under contract. Every number in a reason comes from the record.
     refresh         a WARM deal (a seller number, a counter, "make an offer", or our offer in writing: buyer_targets.active without its
                     "any reply in 21 days" clause) keeps its top 15 local buyers in the deal ledger (deal["shortlist"]); rebuilt when the
@@ -62,6 +63,13 @@ _SFH = re.compile(r"\b(?:single[- ]family|sfh|sfr|houses?|homes?)\b", re.I)
 _HEAVY = re.compile(r"\b(?:heavy|full gut|gut|major rehab|full rehab|fixer|distress(?:ed)?|any condition|as[- ]is|teardown)\b", re.I)
 _LIGHT = re.compile(r"\b(?:light|cosmetic|turn[- ]?key|move[- ]in)\b", re.I)
 _MEDIUM = re.compile(r"\b(?:medium|moderate|mid)\b", re.I)
+# v6.6 buyer quality: a brokerage-looking contact (realty / realtygroup / realtors domain, or an agent / broker role) that only matches
+# on ZIP ranks below every verified cash buyer, unless the record is tagged as a buyer.
+_BROKERAGE_DOMAIN = re.compile(r"(?:realty|realtygroup|realtors?|brokerage)", re.I)
+_AGENT_ROLE = re.compile(r"\b(?:agent|realtor|broker(?:age)?|listing|team lead|salesperson)\b", re.I)
+_BUYER_TAG = re.compile(r"\b(?:cash[ _-]?buyer|buyer|investor[ _-]?buyer|flipper|landlord)\b", re.I)
+VERIFIED_BONUS = 15
+BROKERAGE_PENALTY = 20
 
 
 # -- record reading (pure) ------------------------------------------------------------------------------------------------------------
@@ -187,6 +195,44 @@ def passed(buyer: dict[str, Any], deal: dict[str, Any]) -> bool:
     return bool(row.get("withdrawn") or str(deal.get("id") or "") in {str(x) for x in buyer.get("passed_deals") or ()})
 
 
+def tagged_buyer(buyer: dict[str, Any]) -> bool:
+    """An explicit buyer tag: tags / tagged_buyer / cash_buyer, or a buyer role that is not also an agent role."""
+    tags = buyer.get("tags") or ()
+    tags = [tags] if isinstance(tags, str) else list(tags)
+    if buyer.get("tagged_buyer") or buyer.get("cash_buyer") or any(_BUYER_TAG.search(str(t)) for t in tags):
+        return True
+    role = str(buyer.get("role") or "")
+    return bool(_BUYER_TAG.search(role) and not _AGENT_ROLE.search(role))
+
+
+def buyer_evidence(buyer: dict[str, Any]) -> list[str]:
+    """Why this contact is a verified cash buyer: recorded closings, a buy box they stated, or a reply to us (empty = none)."""
+    out = []
+    try:
+        closings = int(float(buyer.get("purchases") or buyer.get("closings") or 0))
+    except (TypeError, ValueError):
+        closings = 0
+    if closings > 0:
+        out.append(f"{closings} recorded purchase{'s' if closings != 1 else ''}")
+    elif _when(buyer.get("last_purchase")):
+        out.append("a recorded purchase")
+    # their own words only (a buy box read from their reply, or an all-in they gave); a scout's researched box is not a statement
+    if buyer.get("buy_box_received_at") or buyer.get("all_in") or str(buyer.get("box_source") or "").lower() == "buyer":
+        out.append("a stated buy box")
+    if buyer.get("replied_before"):
+        out.append("replied to us before")
+    return out
+
+
+def brokerage_like(buyer: dict[str, Any]) -> bool:
+    """A brokerage / agent contact: a realty-style e-mail domain, a Realty / Realtors name, or an agent / broker role."""
+    email = str(buyer.get("email") or "").lower()
+    domain = email.rsplit("@", 1)[-1] if "@" in email else ""
+    return bool(domain and _BROKERAGE_DOMAIN.search(domain.split(".")[0])
+                or re.search(r"\b(?:realty|realtors?|realty group|brokerage)\b", str(buyer.get("name") or ""), re.I)
+                or _AGENT_ROLE.search(str(buyer.get("role") or "")) and not tagged_buyer(buyer))
+
+
 def money(value: float) -> str:
     return f"${value:,.0f}"
 
@@ -239,6 +285,12 @@ def score(buyer: dict[str, Any], deal: dict[str, Any], now: datetime | None = No
     if buyer.get("pof_on_file"):
         points += 10
         reasons.append("proof of funds on file (+10)")
+    if evidence := buyer_evidence(buyer):
+        points += VERIFIED_BONUS
+        reasons.append(f"verified cash buyer: {', '.join(evidence)} (+{VERIFIED_BONUS})")
+    if brokerage_like(buyer) and not tagged_buyer(buyer):
+        points -= BROKERAGE_PENALTY
+        reasons.append(f"brokerage / agent contact, not tagged as a buyer (-{BROKERAGE_PENALTY})")
     email_ok = "@" in str(buyer.get("email") or "") and str(buyer.get("email_verdict") or "SAFE_TO_EMAIL").upper().startswith("SAFE")
     if email_ok or buyer.get("sms_permitted"):
         points += 5
@@ -386,7 +438,7 @@ def pool(deals: dict[str, Any], registry: list[dict[str, Any]] | None = None, no
 
 
 def rank(deal: dict[str, Any], buyers: list[dict[str, Any]], now: datetime, size: int = SHORTLIST_SIZE) -> list[dict[str, Any]]:
-    """The top `size` LOCAL buyers (ZIP / city / metro) with positive points, best first."""
+    """The top `size` LOCAL buyers (ZIP / city / metro) with positive points: verified cash buyers first, untagged brokerages last."""
     rows = []
     state = str(deal.get("state") or "").upper()
     for b in buyers:
@@ -395,14 +447,16 @@ def rank(deal: dict[str, Any], buyers: list[dict[str, Any]], now: datetime, size
         points, reasons = score(b, deal, now)
         if points <= 0 or not reasons or not reasons[0].startswith(("same ZIP", "same city", "same metro")):
             continue
-        rows.append({"id": b["id"], "points": points, "reasons": reasons,
+        rows.append({"id": b["id"], "points": points, "reasons": reasons, "verified": bool(buyer_evidence(b)),
+                     "brokerage": bool(brokerage_like(b) and not tagged_buyer(b)),
                      "channel": "email" if "@" in b["id"] else "sms",
                      "email": b.get("email") or "", "phone": deal_ledger.digits(b.get("phone")), "name": b.get("name") or "",
                      "email_verdict": b.get("email_verdict") or "", "sms_permitted": bool(b.get("sms_permitted")),
                      "signed_deals_only": signed_only(b), "max_price": b.get("max_price"),
                      "multifamily_only": b.get("multifamily_only"), "allowed_zips": b.get("allowed_zips"),
                      "excluded_zips": b.get("excluded_zips")})
-    rows.sort(key=lambda r: (-r["points"], r["id"]))
+    # verified cash buyers first, then everyone else, untagged brokerages last; points decide inside each tier
+    rows.sort(key=lambda r: (0 if r["verified"] else 2 if r["brokerage"] else 1, -r["points"], r["id"]))
     return rows[:size]
 
 

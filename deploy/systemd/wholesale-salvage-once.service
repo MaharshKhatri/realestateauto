@@ -1,0 +1,25 @@
+# v6.6 Part E: the one-shot salvage pass the morning after deploy (scan, mail the [SALVAGE-PLAN], send at most 25, mail the [SALVAGE-REPORT]).
+# It runs once: the marker state/salvage_once.done stops every later firing; after that the runner hook `salvage` runs daily at 9:30 AM ET.
+[Unit]
+StartLimitIntervalSec=600
+StartLimitBurst=3
+Description=Wholesale salvage pass (one shot, the morning after deploy)
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=@HOME@/realestateauto/data/CLOUD_ACTIVE
+ConditionPathExists=!@HOME@/realestateauto/state/salvage_once.done
+
+[Service]
+Type=oneshot
+Restart=on-failure
+RestartSec=15
+User=@USER@
+WorkingDirectory=@HOME@/realestateauto
+Environment=TZ=America/New_York
+Environment=PYTHONUNBUFFERED=1
+ExecStart=@HOME@/realestateauto/.venv/bin/python -m engine.salvage --once
+ExecStartPost=/usr/bin/touch @HOME@/realestateauto/state/salvage_once.done
+TimeoutStartSec=4h
+MemoryMax=400M
+Nice=10
+SyslogIdentifier=wholesale-salvage

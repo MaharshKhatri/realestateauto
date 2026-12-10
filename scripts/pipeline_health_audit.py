@@ -1285,6 +1285,79 @@ class RealDeals:
 # =====================================================================================================================
 # the runner
 # =====================================================================================================================
+# -- (j) v6.6: every automated send path consults the person's one conversation memory ------------------------------------------------
+CONVO_SEND_CALLS = ("send_smtp", "send_sms")
+CONVO_GATE_CALLS = {"may_send", "gate_item", "touch2_block", "check_reply"}
+CONVO_GATES = {                          # entrypoint -> the conversation call it must make (directly)
+    "scripts/national_autopilot.py::send_item": "gate_item",
+    "scripts/national_autopilot.py::refusal": "gate_item",
+    "scripts/national_autopilot.py::pick_touch2": "gate_item",
+    "scripts/national_autopilot.py::touch2_skip_reason": "touch2_block",
+    "scripts/national_autopilot.py::pick_warm_followup": "gate_item",
+    "engine/followup_scheduler.py::next_item": "gate_item",
+    "engine/auto_negotiator.py::check_reply": "may_send",
+    "engine/auto_negotiator.py::send_reply": "check_reply",
+    "engine/sms_gateway.py::reserve_outbound": "may_send",
+    "engine/desk_dispatch.py::dispatch": "may_send",
+    "engine/offer_letter.py::dispatch": "may_send",
+}
+CONVO_SEND_SITES = {                     # a function that puts mail / a text on the wire -> the gated entrypoint in front of it
+    "engine/auto_negotiator.py::send": "engine/auto_negotiator.py::send_reply",
+    "engine/desk_dispatch.py::dispatch": "engine/desk_dispatch.py::dispatch",
+    "engine/offer_letter.py::dispatch": "engine/offer_letter.py::dispatch",
+    "engine/sms_gateway.py::send_sms": "engine/sms_gateway.py::reserve_outbound",
+    "engine/sms_gateway.py::send_text": "engine/sms_gateway.py::reserve_outbound",
+    "engine/sms_gateway.py::process_due_outbox": "engine/sms_gateway.py::reserve_outbound",
+    "engine/sms_transport.py::_dispatch_program": "engine/sms_gateway.py::reserve_outbound",
+    "engine/sms_transport.py::send_program_text": "engine/sms_gateway.py::reserve_outbound",
+    "engine/sms_transport.py::send_reply": "engine/sms_gateway.py::reserve_outbound",
+    "scripts/national_autopilot.py::send_item": "scripts/national_autopilot.py::send_item",
+    "scripts/national_autopilot.py::tick_warm_followups": "scripts/national_autopilot.py::pick_warm_followup",
+}
+CONVO_EXEMPT = {                         # not a counterparty conversation, or a human click
+    "engine/desk_alerts.py::emit": "operator self-mail",
+    "scripts/national_autopilot.py::mail_self": "operator self-mail",
+    "engine/sms_transport.py::send_operator_text": "a text to the operator",
+    "engine/sms_negotiator.py::deliver": "operator alert",
+    "engine/sms_negotiator.py::_packet": "materials the buyer asked for by text (after the non-circumvention unlock)",
+    "engine/money_safety.py::_smtp_send": "the contractual cancellation / EMD refund notice (owed, never optional)",
+    "engine/autopilot.py::send": "retired NJ cockpit, a human click",
+    "web/app.py::agent_send": "retired NJ cockpit, a human click",
+}
+
+
+def check_conversation_gate(read: Callable[[str], str] | None = None, files: list[str] | None = None) -> tuple[str, str]:
+    """Static: every function that calls send_smtp / send_sms is mapped to a gated entrypoint (or exempt with a reason), and every gated
+    entrypoint still calls its conversation gate. FAIL names a new, unmapped send site or a lost gate."""
+    read = read or _read_source
+    files = files if files is not None else _py_files(read)
+    fails: list[str] = []
+    for ref, gate in CONVO_GATES.items():
+        names, why = _body_calls(read, ref)
+        if names is None:
+            fails.append(why)
+        elif gate not in names:
+            fails.append(f"{ref} no longer calls conversation {gate}")
+    for rel in files:
+        if rel.startswith("tests/") or rel == "scripts/pipeline_health_audit.py":
+            continue
+        try:
+            tree = ast.parse(read(rel), filename=rel)
+        except (OSError, SyntaxError):
+            continue
+        for fn in sorted(_functions_with_calls(tree, CONVO_SEND_CALLS)):
+            ref = f"{rel}::{fn}"
+            if ref in CONVO_EXEMPT:
+                continue
+            if ref not in CONVO_SEND_SITES:
+                fails.append(f"send site without conversation.may_send: {ref}")
+            elif CONVO_SEND_SITES[ref] not in CONVO_GATES:
+                fails.append(f"{ref} maps to an ungated entrypoint {CONVO_SEND_SITES[ref]}")
+    if fails:
+        return FAIL, "; ".join(fails[:4]) + (f" (+{len(fails) - 4} more)" if len(fails) > 4 else "")
+    return PASS, f"{len(CONVO_SEND_SITES)} send sites behind {len(CONVO_GATES)} conversation gates; {len(CONVO_EXEMPT)} exempt (self-mail / human / owed notice)"
+
+
 CHECKS: dict[str, tuple[str, str, bool]] = {
     # id: (letter, title, needs the world)
     "caps": ("a", "daily-cap reachability (110 clean external e-mails)", False),
@@ -1296,6 +1369,7 @@ CHECKS: dict[str, tuple[str, str, bool]] = {
     "public_docs": ("g", "public-doc leak guard + private folders ignored", False),
     "sender_pool": ("h", "sender pool is a no-op with one mailbox", True),
     "internal_mail": ("i", "self-mails excluded from the external count", False),
+    "conversation": ("j", "every automated send consults the person's conversation (v6.6)", False),
 }
 
 
@@ -1366,6 +1440,7 @@ def run(only: list[str] | None = None, real_db: Path | None = None, world: World
             "public_docs": check_public_docs,
             "sender_pool": lambda: check_sender_pool(world),
             "internal_mail": check_internal_mail,
+            "conversation": check_conversation_gate,
         }
         for key in keys:
             one(key, table[key])

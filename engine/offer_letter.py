@@ -7,6 +7,7 @@ from io import BytesIO
 import logging
 import re
 
+from engine import conversation
 from engine import deal_ledger, desk_state, kill_switches, mailbox_pool, outreach_policy
 
 LOGGER = logging.getLogger(__name__)
@@ -233,7 +234,8 @@ def dispatch(key, ident, now):
             subject = reply_subject(thread["subject"])
         price = row["price"]
         path = generate(deal, price, now)
-        body = (f"Hi there,\n\nMy non-binding offer for {deal['street']} is ${price:,} cash, as-is.\n"
+        first = conversation.best_first_name(row["recipient"]) or "there"          # v6.6 rule 10: their name when we know it
+        body = (f"Hi {first},\n\nMy non-binding offer for {deal['street']} is ${price:,} cash, as-is.\n"
                 "The seller can skip repairs and cleanout, with a target close in 10-14 days after execution.\n"
                 "I'm buying directly, so there's no buyer-agent commission required.\n"
                 "Would you present the attached letter to the seller?\n\nMaharsh Khatri")
@@ -243,6 +245,8 @@ def dispatch(key, ident, now):
             return "held"
         if money_safety.terms_problem(offer_terms_text(deal)):        # v5.8: the letter must carry both protections
             return "held"
+        if conversation.refused(conversation.may_send(row["recipient"], "email", "reply", body, deal["street"], now, mailbox=account.id)):
+            return "held"                                             # v6.6: the person's whole history (a number they turned down, a re-ask)
         msg, mid = na.build_message(row["recipient"], subject, body, cold=False, account=account,
                                     in_reply_to=thread.get("message_id") if same_thread else None, attachments=[path])
         _update(key, ident, status="reserved", message_id=mid, mailbox=account.id)
@@ -268,6 +272,7 @@ def dispatch(key, ident, now):
             return "pending"
         na.outbox_update(intent["intent_id"], now, status="CONFIRMED_SENT", resolved_at_utc=na.utc_iso(now))
         _update(key, ident, status="sent", sent_at=now.isoformat())
+        conversation.outbound_email(row["recipient"], body, kind="reply", mailbox=account.id, street=deal["street"], message_id=mid, now=now)
         na._append_log(extra["log_entry"], na.LOG_PATH)
         return "sent"
 

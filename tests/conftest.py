@@ -308,3 +308,27 @@ def _never_self_update_the_real_checkout(monkeypatch):
         return real(root, **kwargs)
 
     monkeypatch.setattr(mac_desk, "self_update", guarded)
+
+
+@pytest.fixture(autouse=True)
+def _scratch_conversations(tmp_path, monkeypatch):
+    """v6.6: every test gets its own conversation store (state/conversations.db is never touched)."""
+    monkeypatch.setenv("WHOLESALE_CONVERSATIONS_DB", str(tmp_path / "conversations.db"))
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _pre_v66_defaults(request):
+    """v6.6 conversation memory + the may_send gate + the salvage job change what older fixtures send on purpose (a second bump to an
+    agent who replied elsewhere, a re-asked question, "Hi there"). tests/test_v66_* run them live."""
+    if request.module.__name__.rpartition(".")[2].startswith("test_v66_"):
+        yield
+        return
+    from engine import ai_negotiator, conversation, free_lead_sourcing, salvage, sms_safe
+    mp = pytest.MonkeyPatch()
+    mp.setattr(free_lead_sourcing, "TOUCH1_SHORT", False)
+    mp.setattr(salvage, "ENABLED", False)
+    mp.setattr(conversation, "ENABLED", False)
+    mp.setattr(sms_safe, "ENABLED", False)
+    mp.setattr(ai_negotiator, "NEVER_SILENT", False)
+    yield
+    mp.undo()

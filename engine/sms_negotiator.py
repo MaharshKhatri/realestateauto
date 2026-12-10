@@ -218,7 +218,8 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
         v6.2c-4: first the price-free template texts (text_rules.fallback_texts) go through the same gates; the first that passes is
         the reply, so a stuck thread is answered, not only alerted."""
         if STUCK_TEMPLATE_SEND and not buyer:
-            for text in text_rules.fallback_texts(full_deal, inbound):
+            from engine import sms_safe                               # v6.6 Part C: then the person-aware rungs (never left undrafted)
+            for text in [*text_rules.fallback_texts(full_deal, inbound), *sms_safe.ladder(full_deal, inbound, now)]:
                 body = strip_repeats(text, history)
                 if body == text and not _repeated(body, history) and not rejection(body):    # the FULL gates: it must answer their question
                     LOGGER.info("SMS stuck: sending the template text instead of only alerting")

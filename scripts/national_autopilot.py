@@ -83,6 +83,7 @@ from engine import gv_reply_matcher as gv                  # noqa: E402  (Google
 from engine import hot_reply_alerts as hra                 # noqa: E402  (reply urgency, thread status, the [CALL-NOW] alert)
 from engine import presend_gate as pg                      # noqa: E402  (role inbox / MX / brokerage domain / REO gate, 30 s time box)
 from engine import followup_scheduler as followups
+from engine import conversation                              # noqa: E402  (v6.6: one memory per person, the may_send gate)
 from engine import telemetry as tm                         # noqa: E402  (immutable event ledger; record() never raises)
 from engine import send_state_gate as sg                   # noqa: E402  (blocked / not-cleared states, config/state_profiles.yaml `send_gate:`)
 from engine import safe_state                                # noqa: E402  (checksummed state files; a damaged one is never read as empty)
@@ -1964,6 +1965,8 @@ def refusal(item: dict[str, Any], ctx: Context, now: datetime) -> tuple[str, str
             else pg.deal_gate(item, live=ctx.check_dns, require_verified=GATE_REQUIRE_VERIFIED))     # every live check under a 30 s time box
     if not gate.ok:
         return ("hold" if gate.hold else "permanent"), gate.text()
+    if convo := conversation.refused(conversation.gate_item(item, now=now, record_refusal=False)):      # v6.6: the person's whole history, every mailbox and channel
+        return "hold", convo
     return None
 
 
@@ -2288,6 +2291,9 @@ def choose_mailbox(track: str | None, usable: list[Account], used: dict[str, int
         cands = [a for a in cands if a.primary]
         if not cands:
             return None
+    owner = conversation.owner_mailbox(to) if to and conversation.ENABLED else ""      # v6.6 rule 7: a person hears from one mailbox
+    if owner and (mine := [a for a in cands if a.id == owner]):
+        return mine[0]
     if track == "partner":      # pool mailboxes first, the partner-first ones before the others, the personal Gmail last
         return min(cands, key=lambda a: (a.primary, not a.partner_first, used[a.id] / caps[a.id]))
     return min(cands, key=lambda a: (not a.primary, a.partner_first, used[a.id] / caps[a.id]))      # deals: primary first, partner-first mailboxes last
@@ -2637,6 +2643,9 @@ def send_item(item: dict[str, Any], st: dict[str, Any], now: datetime, rng: rand
     body = with_principal_line(clean_footer(hc.sanitize_greeting(policy.clean(copy))), account)
     if item.get("track") != "partner" and not state_block(item, body, now=now):
         body = policy.seller_copy(body, item.get("state"), touch_one=item.get("kind") in followups.OPENERS and not item.get("in_reply_to"))
+    healthy = [a.id for a in load_accounts() if not pause_active(st, now, a.id)]
+    if convo := conversation.refused(conversation.gate_item(item, body, now, mailbox=account.id, healthy_mailboxes=healthy)):
+        return {"action": "wait", "why": convo, "account": account.id}
     issue = policy.cold_error(item["subject"],body)
     if item.get("track") != "partner" and not policy.seller_allowed(item.get("state"), now, attorney_cleared=item.get("attorney_cleared")):
         issue = state_block(item, body, now=now) or "blocked state for seller acquisition"
@@ -2771,6 +2780,9 @@ def commit_sent(item: dict[str, Any], st: dict[str, Any], rec: dict[str, Any], n
     if intent:
         outbox_update(intent["intent_id"], now, status="CONFIRMED_SENT", resolved_at_utc=utc_iso(now))
     _append_log(_log_entry(rec), log_path)                      # 2. the operator's log
+    conversation.outbound_email(item["to"], item.get("body") or "", kind=conversation.item_kind(item), mailbox=acct_id, street=item.get("street") or "",
+                                canonical=rec.get("canonical_property_id") or "", message_id=rec["message_id"], now=now,
+                                name=recipient_first_name(item), phone=item.get("agent_phone") or "")
     log(f"SENT {item['street']} ({item.get('state')}) -> {item['to']} via {acct_id}")
     tm.record("send", event_ts=now, mailbox_id=acct_id, channel="email", dedupe=f"send:{tm.mid_key(rec['message_id'])}",
               **tm.fields_from_item({**item, "state": item.get("state") or rec.get("state"), "track": rec.get("track"), "kind": item.get("kind"),
@@ -3196,6 +3208,10 @@ def process_voice(hdr: Any, raw_text: str, st: dict[str, Any], book: dict[str, d
             for m in deals:
                 gv.link(store, phone, street_key=m["street_key"], street=m["street"], to=m["to"], name=m.get("name", ""), src=att.how)
         new = gv.record(store, mid=mid, ts=when, phone=phone, kind_=vk, how=att.how or "none", matches=att.matches)
+        if phone:                                                   # v6.6: a Voice text / voicemail is part of the person's one conversation
+            conversation.record(phone, channel="gv", direction="in", text=theirs, message_id=mid, ts=when,
+                                street=(att.matches[0].get("street") if len(att.matches) == 1 else "") or "",
+                                link_to=[m["to"] for m in att.matches if m.get("to")] if len(att.matches) == 1 else [])
         if new and not quiet and not att.attributed:
             alert_ok = gv.alert_due(store, phone, now)          # one alert per unattributed number per 6 hours
         gv.save(GV_PATH, store)
@@ -4162,7 +4178,8 @@ class Touch2Plan:
 
 
 def touch2_skip_reason(rec: dict[str, Any], *, ctx: Context | None, queue: list[dict[str, Any]], inbound_by_acct: dict[str, list[dict[str, Any]]],
-                       unreadable: dict[str, str], sent: SentIndex | None, own: set[str], our_mids: set[str], statuses: dict[str, dict[str, Any]]) -> str | None:
+                       unreadable: dict[str, str], sent: SentIndex | None, own: set[str], our_mids: set[str], statuses: dict[str, dict[str, Any]],
+                       now: datetime | None = None) -> str | None:
     """Why a due (or soon due) bump must NOT go out because the conversation is live, stopped or marked; None = nothing in the way. ONE function, used by
     the sender and by the pipeline board, so the board can never list a bump the sender would skip (or the reverse)."""
     to = str(rec["to"]).lower()
@@ -4178,6 +4195,11 @@ def touch2_skip_reason(rec: dict[str, Any], *, ctx: Context | None, queue: list[
     acct = rec_account(rec)
     if acct in unreadable:
         return f"cannot tell: the sending mailbox is unreadable ({unreadable[acct]})"
+    if unreadable and conversation.ENABLED:                 # v6.6 Part F: a reply may sit in ANY mailbox; one we can't read = can't tell = no bump
+        box = sorted(unreadable)[0]
+        return f"cannot tell: mailbox {box} is unreadable ({unreadable[box]})"
+    if convo := conversation.touch2_block(rec, now):        # v6.6: a reply on any channel (Telnyx, Voice, another mailbox) or the person's gate
+        return convo
     if operator_engaged(rec, sent, our_mids):
         return "you already wrote to them after our e-mail"
     if ctx is not None and any(sub.startswith("re ") and street_in(sub, key) for sub in ctx.sent.subjects):
@@ -4223,7 +4245,8 @@ def touch2_plan(st: dict[str, Any], queue: list[dict[str, Any]], ctx: Context | 
     own = {a.user.lower() for a in load_accounts()}
     statuses, mids = load_thread_status(), our_message_ids(st)
     for rec in (due if due is not None else touch2_due(st, now)):
-        why = touch2_skip_reason(rec, ctx=ctx, queue=queue, inbound_by_acct=inbound, unreadable=plan.unreadable, sent=sent, own=own, our_mids=mids, statuses=statuses)
+        why = touch2_skip_reason(rec, ctx=ctx, queue=queue, inbound_by_acct=inbound, unreadable=plan.unreadable, sent=sent, own=own, our_mids=mids, statuses=statuses,
+                                 now=now)
         if why:
             plan.skipped[str(rec.get("street"))] = why
         else:
@@ -4274,6 +4297,8 @@ def pick_touch2(st: dict[str, Any], queue: list[dict[str, Any]], ctx: Context, u
         problems = copy_problems(item["body"])
         if problems:
             log(f"SKIP touch 2 for {rec.get('street')}: copy: {'; '.join(problems[:2])}")
+            continue
+        if conversation.refused(conversation.gate_item(item, now=now, mailbox=acct.id)):
             continue
         if now.astimezone(ET) < earliest_et({**(qitem or {}), "state": item["state"], "city": item["city"], "timezone": item["timezone"]}, now):
             continue
@@ -4994,7 +5019,7 @@ HOOK_MODULES = ("engine/ceo_negotiator.py", "engine/ceo_research_tools.py", "eng
                 "engine/public_data_enricher.py", "engine/free_lead_sourcing.py", "scripts/sms_followups.py", "engine/priority_directives.py",
                 "engine/money_sheet.py", "engine/desk_digest.py", "engine/money_safety.py", "engine/call_transcripts.py",
                 "engine/buyer_targets.py", "engine/unsent_drafts.py", "engine/unanswered.py",
-                "engine/routine_ingest.py", "engine/reply_teasers.py", "engine/buyer_shortlist.py")
+                "engine/routine_ingest.py", "engine/reply_teasers.py", "engine/buyer_shortlist.py", "engine/salvage.py")
 HOOKS: dict[str, dict[str, Any]] = {
     "brain_30m": {"regime": "business", "every": 30},
     "emd_check": {"regime": "business", "every": 60},
@@ -5015,6 +5040,7 @@ HOOKS: dict[str, dict[str, Any]] = {
     "routine_ingest": {"regime": "any", "every": 15},           # v6.2 step 8: [ROUTINE-LEADS] / [ROUTINE-BUYERS] self-mails, appended HELD
     "reply_teasers": {"regime": "any", "every": 10},            # v6.2c-2: an agent replied -> no-address teaser to the top 10 buyers, once
     "buyer_shortlist": {"regime": "business", "every": 5},      # v6.5: warm-deal shortlists, pre-warm, acceptance first wave, [BUYER-SLA]
+    "salvage": {"at": ((9, 30),)},                              # v6.6 Part E: the daily salvage pass (any day, inside reply hours)
 }
 STRATEGY_WINDOW = timedelta(minutes=90)
 HOOKS_ENABLED = True                    # tests turn it off
@@ -5246,6 +5272,8 @@ def pick_warm_followup(
             "in_reply_to": last.get("message_id"),
             "recipient_first_name": recipient_first_name(last),
         }
+        if conversation.refused(conversation.gate_item(item, now=now, mailbox=acct.id)):      # v6.6: cadence, no re-ask, no filler, one live thread
+            continue
         in_sweet_spot = 0 if age <= timedelta(hours=WARM_FOLLOWUP_MAX_HOURS) else 1
         candidates.append((in_sweet_spot * 1000.0 - age.total_seconds(), item, acct))
     if not candidates:
@@ -5328,6 +5356,7 @@ def tick_warm_followups(
     outbox_update(intent["intent_id"], now, status="CONFIRMED_SENT", resolved_at_utc=utc_iso(now))
     save_state(st)
     log(f"WARM-FOLLOWUP {item.get('street') or item['track']} -> {item['to']} via {acct.id}")
+    conversation.outbound_email(item["to"], item["body"], kind="warm_followup", mailbox=acct.id, street=item.get("street") or "", message_id=mid, now=now)
     return {"action": "warm_followup_sent", "to": item["to"], "account": acct.id, "message_id": mid}
 
 

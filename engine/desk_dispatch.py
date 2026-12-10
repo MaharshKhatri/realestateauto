@@ -2,6 +2,7 @@
 
 import logging
 
+from engine import conversation
 from engine import channel, bandit_optimizer, deal_ledger, desk_state, kill_switches, mailbox_pool, outreach_policy
 from engine.auto_negotiator import _na
 
@@ -207,6 +208,8 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False, hunting_only
         cc = thread.get("cc", []) if seller else []
         if any(na.suppression_reason(x, now) for x in cc):
             continue
+        if conversation.refused(conversation.may_send(dest, "email", "pitch" if cold else "auto", body, d["street"], now, mailbox=account.id)):
+            continue                                                         # v6.6: the person's whole history, every mailbox and channel
         msg, mid = na.build_message(dest, subject, body, cold=cold, in_reply_to=thread.get("message_id"),
                           references=" ".join(filter(None,[*thread.get("references",[]),thread.get("message_id")])) or None, account=account)
         if cc:
@@ -245,6 +248,7 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False, hunting_only
         na.save_state(state)
         na.outbox_update(intent["intent_id"],now,status="CONFIRMED_SENT",resolved_at_utc=na.utc_iso(now))
         finish(key, aid, "sent", mid, account.id, now)
+        conversation.outbound_email(dest, body, kind="pitch" if cold else "auto", mailbox=account.id, street=d["street"], message_id=mid, now=now)
         bandit_optimizer.log("sent", d, mid, mid, now)
         return {"action":"sent","kind":a["kind"],"account":account.id,"message_id":mid}
     return None
