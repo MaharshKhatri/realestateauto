@@ -127,3 +127,7 @@ def test_a_live_agent_can_get_eight_answers_a_day():
 def test_a_reply_key_a_local_gate_refused_earlier_is_freed_for_the_retry():
     src = inspect.getsource(sms_transport.send_reply)
     assert "RELEASABLE" in src and sms_transport.RELEASABLE == ("rejected", "failed")
+
+
+def test_operator_texts_are_not_held_behind_other_replies():
+    assert 'not str(key).startswith("op-")' in inspect.getsource(sms_transport._reserve)

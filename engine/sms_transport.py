@@ -593,7 +593,7 @@ def _reserve(con, numbers, cap, mps, per_number, key, phone, text, parts, stamp,
             phone, stamp - COOLDOWN.total_seconds())).fetchone():
         why.append("busy")
         return None, None
-    if lane != "reply" and REPLIES_FIRST and _reply_waiting(con, now, phone):
+    if lane != "reply" and not str(key).startswith("op-") and REPLIES_FIRST and _reply_waiting(con, now, phone):   # an operator text is an answer too
         why.append("reply_first")                             # v6.8 (Dec 10: 6 replies starved, "reply budget slot temporarily busy")
         return None, None
     last = con.execute("SELECT at,parts FROM desk_sms ORDER BY at DESC LIMIT 1").fetchone()
