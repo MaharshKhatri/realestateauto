@@ -160,3 +160,27 @@ def test_another_listing_quoted_by_address_is_never_a_seller_floor():
 def test_an_empty_pitch_slot_falls_back_to_a_prewarm_teaser():
     import national_autopilot as na
     assert na.PREWARM_FALLBACK and "PREWARM_FALLBACK and PREWARM_SLOT" in inspect.getsource(na.tick_priority_desk)
+
+
+def test_an_operator_draft_checked_by_sms_send_never_trips_auto_loi(monkeypatch):
+    from engine import kill_switches, offer_ladder
+    seen = []
+    monkeypatch.setattr(kill_switches, "note_audit", lambda problems, now=None: seen.append(problems))
+    offer_ladder.self_audit("I can offer $500,000.", deal={}, record=False)
+    assert seen == []
+    offer_ladder.self_audit("I can offer $500,000.", deal={})
+    assert len(seen) == 1
+    src = open("scripts/sms_send.py").read()
+    assert "record=False" in src
+
+
+@pytest.mark.parametrize("deflection", [
+    "All you can do is present an offer and I could always see if he does a counter",
+    "he's not looking for a specific amount, just to pay himself back for the updates",
+    "Not sure. He hasn't fully said",
+    "Just give me a number",
+    "What's your offer?",
+])
+def test_a_deflected_net_question_is_never_asked_again(deflection):
+    assert text_rules.asked_net([], [deflection])
+    assert not text_rules.asked_net([], ["It's vacant and the roof is new"])

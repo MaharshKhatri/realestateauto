@@ -95,7 +95,7 @@ def check(phone: str, body: str, *, deal: dict | None = None, now: datetime | No
             return "listing agent's cell is not cleared by fresh National DNC data"
         if not outreach_policy.seller_allowed(deal.get("state"), now, attorney_cleared=deal.get("attorney_cleared") is True):
             return f"state gate: {deal.get('state') or 'unknown state'}"
-        if problems := offer_ladder.self_audit(body, deal=deal, ack_check=False):
+        if problems := offer_ladder.self_audit(body, deal=deal, ack_check=False, record=False):
             return "self-audit: " + problems[0]
     elif offer_ladder.stated_prices(body):
         return "a price needs --deal (the ceiling and the numbers they turned down are checked against it)"

@@ -309,7 +309,8 @@ NEXT_RUNG_CHECK = True                 # v6.2 step 3d; fixtures written before i
 
 
 def self_audit(body: str, *, deal: dict[str, Any] | None = None, rec: dict[str, Any] | None = None, ours: Iterable[str] = (),
-               theirs: Iterable[str] = (), price_check: bool = True, ack_check: bool = True, key: str = "") -> list[str]:
+               theirs: Iterable[str] = (), price_check: bool = True, ack_check: bool = True, key: str = "",
+               record: bool = True) -> list[str]:
     """The problems with a seller-side draft, read against the whole thread; [] = it may go."""
     deal = deal or {}
     ours, theirs = [t for t in ours if t], [t for t in theirs if t]
@@ -351,7 +352,8 @@ def self_audit(body: str, *, deal: dict[str, Any] | None = None, rec: dict[str, 
         problems.append("bare acknowledgment: no next-step question or next step")
     try:                                                             # v6.0 item 4: AUTO_LOI's clock and trip
         from engine import kill_switches
-        kill_switches.note_audit(problems)
+        if record:                                                   # v6.8: an operator's own draft (sms_send) never trips AUTO-LOI
+            kill_switches.note_audit(problems)
     except Exception:                                                # noqa: BLE001
         pass
     return problems

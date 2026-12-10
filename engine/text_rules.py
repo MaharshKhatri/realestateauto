@@ -151,7 +151,11 @@ SAFE_SUGGESTION = "Thanks for the update. What would the seller need to net on a
 NET_ASK = re.compile(r"(?i)\bneeds? to net\b|\bseller'?s? (?:bottom line|net|lowest number)\b|\bnet (?:on|from) an? (?:as-?is )?cash\b|"
                      r"\blowest (?:number|price) the seller\b")
 NET_UNKNOWN = re.compile(r"(?i)\b(?:i |we |seller |they )?(?:don'?t|do not|doesn'?t|does not) know\b|\bnot sure\b|\bno idea\b|\bunsure\b|"
-                         r"\bhasn'?t (?:said|decided|told me)\b|\bno (?:number|bottom line) yet\b")
+                         r"\bhasn'?t (?:said|decided|told me)\b|\bno (?:number|bottom line) yet\b|"
+                         # v6.8 (Dec 10 audit): a deflection spends the net question too ("all you can do is present an offer",
+                         # "not looking for a specific amount", "give me a number")
+                         r"\b(?:present|make|submit|send)(?: me| us)? (?:an |your )?offer\b|\bgive me (?:a|your) number\b|"
+                         r"\bnot looking for a specific\b|\bno specific (?:number|amount|price)\b|\bwhat(?:'s| is| would be) your (?:offer|number)\b")
 CONTACT_Q = re.compile(r"(?i)\b(?:full|last|legal) name\b|\byour name\b|\bwho am i (?:speaking|texting) (?:to|with)\b|"
                        r"\b(?:your|an?) e-?mail(?: address)?\b(?![^.?!\n]{0,20}\b(?:sent|received|got)\b)|"
                        r"\b(?:llc|entity|company name|buying entity|purchasing entity)\b|\bwho(?:'s| is| will be) (?:the )?(?:buyer|purchaser)\b|"
