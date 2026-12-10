@@ -3559,3 +3559,9 @@ pytest                                      # tests
   `PITCHES_PER_CYCLE` (env, default 5) buyer pitches a cycle, each from a different mailbox under its cap; a pitch no longer takes the cycle's cold send
   (`one_cycle` runs `tick_send` and the drain after it). The live sender moved the same day to an Oracle A1.Flex VM (Oracle Linux 9, aarch64, user
   `ubuntu`, SELinux enforcing with `.venv/bin` labeled bin_t).
+- **Pre-warm slot, 2026-12-10** (operator: "focus on the other deals too, so we don't start badly like Hamilton"; `tests/test_v67_throughput.py`): the
+  hunting deals' pitches (lane -1, outside the 1-in-3 metro share) had starved every other deal's staged buyer teasers (Dec 10: 63 teasers pending on 7
+  live deals, none sent). The 2nd pitch slot of each `tick_priority_desk` cycle now goes to a NON-hunting deal's metro teaser
+  (`desk_dispatch.dispatch(prewarm=True)`, `candidates(prewarm=True)`), past the metro share for that one slot; every other gate is unchanged, an
+  empty slot falls back to the hunt, and `PREWARM_SLOT=off` turns it off. `scripts/sms_send.py` skips the National DNC hold only for a reply
+  (`replying_to_inbound`: an inbound in 30 days, never an opt-out, not on the gateway DNC table; fails closed; operator yes 2026-12-10).
