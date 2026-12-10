@@ -54,6 +54,8 @@ def suggestion(deal: dict[str, Any] | None, inbound: str) -> str:
     """A safe text the operator can send by hand: no price, no meeting, no claim."""
     if re.search(r"\b(?:offer|number|price|how much)\b", inbound or "", re.I):
         return "Thanks. Before I put a number in writing, what does the seller need to net on an as-is cash close?"
+    if re.search(r"\blicen[cs]ed?\b|\b(?:agent|realtor|broker)\?", inbound or "", re.I):
+        return "I'm not a licensed agent; I'm buying for myself or an investment partner. What would the seller need to net as-is?"
     if re.search(r"\b(?:proof of funds|pof)\b", inbound or "", re.I):
         return "Proof of funds comes with the signed purchase agreement; earnest money goes to title within 3 business days."
     return SAFE_SUGGESTION

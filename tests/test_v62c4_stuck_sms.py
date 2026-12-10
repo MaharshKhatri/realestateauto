@@ -85,3 +85,17 @@ def test_an_answered_or_stopped_thread_is_not_reopened(live, tmp_path):  # noqa:
     ledger.suppress("+15135550196", reason="stop", source="test", now=NOW)
     assert ledger.is_suppressed("+15135550196")
     assert sms_gateway.redraft_stuck(ledger, NOW, state_path=tmp_path / "r.json") == 0
+
+
+def test_a_license_question_gets_the_truthful_template_never_a_license_claim(alerts):
+    reply = sn.Reply(("I'll verify my partner's license status before the walkthrough.",), "deal")
+    out = sn._choose(reply, [], {}, NOW, inbound="Is your partner a licensed agent?", deal={"city": "Fort Wayne", "state": "IN"})
+    assert out.startswith("I'm not a licensed agent; I'm buying for myself or an investment partner.")
+    assert "license status" not in out and not alerts
+
+
+def test_a_template_that_leaves_their_question_unanswered_is_not_sent(alerts, monkeypatch):
+    monkeypatch.setattr(text_rules, "suggestion", lambda deal, inbound: text_rules.SAFE_SUGGESTION)
+    reply = sn.Reply(("I'll verify my partner's license status before the walkthrough.",), "deal")
+    assert sn._choose(reply, [], {}, NOW, inbound="Is your partner a licensed agent?", deal={"city": "Fort Wayne", "state": "IN"}) is None
+    assert [a[0] for a in alerts] == ["SMS-STUCK"]

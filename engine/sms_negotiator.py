@@ -220,7 +220,7 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
         if STUCK_TEMPLATE_SEND and not buyer:
             for text in text_rules.fallback_texts(full_deal, inbound):
                 body = strip_repeats(text, history)
-                if body == text and not _repeated(body, history) and not rejection(body, local=True):
+                if body == text and not _repeated(body, history) and not rejection(body):    # the FULL gates: it must answer their question
                     LOGGER.info("SMS stuck: sending the template text instead of only alerting")
                     return body
         reasons = [why for why in refused.values() if why] + list(extra)
