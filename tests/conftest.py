@@ -323,8 +323,9 @@ def _pre_v66_defaults(request):
     if request.module.__name__.rpartition(".")[2].startswith("test_v66_"):
         yield
         return
-    from engine import ai_negotiator, conversation, salvage, sms_safe
+    from engine import ai_negotiator, conversation, free_lead_sourcing, salvage, sms_safe
     mp = pytest.MonkeyPatch()
+    mp.setattr(free_lead_sourcing, "TOUCH1_SHORT", False)
     mp.setattr(salvage, "ENABLED", False)
     mp.setattr(conversation, "ENABLED", False)
     mp.setattr(sms_safe, "ENABLED", False)

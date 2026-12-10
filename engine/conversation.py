@@ -682,6 +682,8 @@ def _decide(ps: PersonState, channel: str, kind: str, body: str, prop: str, now:
         return Decision(False, "salvage_once")
     if unprompted and ps.ball == "them":
         return Decision(False, "ball_with_them")
+    if kind in ("touch2", "touch3", "touch4") and ps.replied_ever:      # v6.6 Part F: a cold bump only to a person who never replied anywhere
+        return Decision(False, f"{kind}_after_reply")
     if is_answer and ps.last_in:
         if missed := unanswered_topics(body, ps.last_in["questions"]):
             return Decision(False, "unanswered_question:" + ",".join(missed))
