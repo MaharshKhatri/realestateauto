@@ -3533,3 +3533,9 @@ pytest                                      # tests
   - **Money call sheet** (`engine/money_sheet.py`, hook 8:15 AM ET): warm threads ranked by (ceiling - floor) x stage odds with a one-line
     script, phones in full only in the self-mail; `/desk` shows the last four digits.
   - Older fixtures run with buyer-first and the DNC scrub off (conftest `_pre_buyer_first`, `_pre_national_dnc`).
+
+- **v6.7 throughput, 2026-12-10** (`tests/test_v67_throughput.py`): the national sender's fleet-wide gap between two different mailboxes' sends is 30-60 s
+  (was 45-100; env `FLEET_GAP_SECONDS="lo,hi"`, lo >= 15); every mailbox keeps its own 8-12 minute gap and cap. `tick_priority_desk` dispatches up to
+  `PITCHES_PER_CYCLE` (env, default 5) buyer pitches a cycle, each from a different mailbox under its cap; a pitch no longer takes the cycle's cold send
+  (`one_cycle` runs `tick_send` and the drain after it). The live sender moved the same day to an Oracle A1.Flex VM (Oracle Linux 9, aarch64, user
+  `ubuntu`, SELinux enforcing with `.venv/bin` labeled bin_t).

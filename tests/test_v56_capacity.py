@@ -57,5 +57,5 @@ def test_the_drain_stops_when_a_poll_is_due_or_the_budget_is_spent(na, monkeypat
 
 
 def test_no_cap_was_raised(na):  # noqa: F811
-    assert na.GLOBAL_GAP_SECONDS == (60, 150) or na.GLOBAL_GAP_SECONDS[0] >= 45     # the fixture's or the real 45-100 s
+    assert na.GLOBAL_GAP_SECONDS == (60, 150) or na.GLOBAL_GAP_SECONDS[0] >= 30     # the fixture's or the real 30-60 s (v6.7)
     assert na.GAP_SECONDS == (480, 720)                                       # each mailbox keeps its 8-12 minute spacing
