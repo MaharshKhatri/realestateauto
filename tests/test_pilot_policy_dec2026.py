@@ -127,7 +127,7 @@ def test_the_policy_loads_whole_and_is_named_by_the_state_profiles_line():
     pol = qp.pilot_policy()
     assert pol["name"] == NAME and qp.pilot_policy_problems() == []
     assert pol["capital"] == 1500 and pol["reach_min"] == 0.70
-    assert pol["emd"] == {"small": 500, "large": 1000, "break_price": 150000, "due_business_days": 3,
+    assert pol["emd"] == {"small": 250, "large": 250, "break_price": 150000, "due_business_days": 3,
                           "refundable_inspection_business_days": 10, "kill_switch_business_day": 8,
                           "wired_to": "named title company"}
     assert (pol["fees"]["floor"], pol["fees"]["target_low"], pol["fees"]["target_high"]) == (2500, 3500, 8000)
@@ -844,8 +844,8 @@ def test_the_tier_3_markets_take_only_the_room_tiers_1_and_2_leave():
 
 
 # -- earnest money -------------------------------------------------------------------------------------------------------------------
-@pytest.mark.parametrize("price, emd", [(499.99, 500), (89000, 500), (149999, 500), (150000, 1000), (230000, 1000)])
-def test_earnest_money_is_500_under_150k_and_1000_at_or_above(price, emd):
+@pytest.mark.parametrize("price, emd", [(499.99, 250), (89000, 250), (149999, 250), (150000, 250), (230000, 250)])
+def test_earnest_money_is_250_on_every_deal(price, emd):                       # operator 2026-12-10 (was 500 / 1,000)
     assert om.pilot_emd(price) == emd
 
 
@@ -857,7 +857,7 @@ def test_earnest_money_needs_a_positive_price(price):
 
 def test_earnest_money_keeps_the_policy_numbers_while_the_policy_is_off(tmp_path, monkeypatch):
     policy_off(tmp_path, monkeypatch)
-    assert (om.pilot_emd(149999), om.pilot_emd(150000)) == (500, 1000)
+    assert (om.pilot_emd(149999), om.pilot_emd(150000)) == (250, 250)
 
 
 # -- 2026 deed costs on one deed ----------------------------------------------------------------------------------------------------
@@ -973,12 +973,12 @@ def test_the_flip_exit_wins_on_a_cheap_rent_house():
     assert set(om.DUAL_EXIT_KEYS) <= set(r)
     assert (r["flip_buyer_max"], r["rental_buyer_max"], r["buyer_max"], r["exit"]) == (75000, 37000, 75000, "flip")
     assert (r["fee_floor"], r["fee_target"], r["max_contract"], r["target_contract"]) == (2500, 3750, 72500, 71250)
-    assert (r["emd"], r["reach"], r["viable"], r["policy"]) == (500, 0.725, True, NAME)
+    assert (r["emd"], r["reach"], r["viable"], r["policy"]) == (250, 0.725, True, NAME)
     assert r["drag"]["total"] == 250.5 and r["assignment_net"] == 3750 and r["double_close_net"] == 3490.5
     assert r["rental_detail"]["noi"] == pytest.approx(6376.8) and r["rental_detail"]["binding"] == "cap"
     text = " | ".join(r["notes"])
     for needle in ("flood status unknown", "70% x ARV 150,000", "rental exit", "the listing's annual taxes",
-                   "exit: flip", "fee: floor 2,500", "reach:", "earnest money 500", "deed costs on the 71,250 contract",
+                   "exit: flip", "fee: floor 2,500", "reach:", "earnest money 250", "deed costs on the 71,250 contract",
                    "double close nets 3,490.50"):
         assert needle in text, needle
 
@@ -1003,13 +1003,13 @@ def test_hud_rents_give_a_rental_max_and_the_larger_exit_wins():
     assert (r["flip_buyer_max"], r["rental_buyer_max"], r["buyer_max"], r["exit"]) == (50000, 55000, 55000, "rental")
     assert r["rental_detail"]["binding"] == "arv"                         # 78% of ARV caps the cap-rate value
     assert (r["fee_target"], r["max_contract"], r["target_contract"], r["reach"]) == (3500, 52500, 51500, 0.75)
-    assert r["viable"] is True and r["emd"] == 500
+    assert r["viable"] is True and r["emd"] == 250
     assert r["drag"]["total"] == 65.0 and r["double_close_net"] == 3435.0
 
 
 def test_fee_target_band_and_the_large_earnest_money():
     big = om.dec2026_dual_exit(arv=400000, rehab=50000, ask=300000, state="OH", county="Franklin")
-    assert (big["buyer_max"], big["fee_target"], big["target_contract"], big["emd"]) == (230000, 8000, 222000, 1000)
+    assert (big["buyer_max"], big["fee_target"], big["target_contract"], big["emd"]) == (230000, 8000, 222000, 250)
     assert big["rental_buyer_max"] is None and big["exit"] == "flip" and big["viable"] is True
     small = om.dec2026_dual_exit(arv=80000, rehab=10000, ask=60000, state="OH", county="Franklin")
     assert (small["buyer_max"], small["fee_target"], small["max_contract"], small["reach"]) == (46000, 3500, 43500, 0.725)
@@ -1018,7 +1018,7 @@ def test_fee_target_band_and_the_large_earnest_money():
 def test_reach_under_70_percent_is_not_viable_but_keeps_its_numbers():
     r = om.dec2026_dual_exit(**{**BASE, "ask": 110000})
     assert r["viable"] is False and r["reach"] == pytest.approx(0.6591, abs=1e-4)
-    assert r["max_contract"] == 72500 and r["emd"] == 500 and r["double_close_net"] == 3490.5
+    assert r["max_contract"] == 72500 and r["emd"] == 250 and r["double_close_net"] == 3490.5
 
 
 def test_michigan_tennessee_and_georgia_are_priced_without_state_profiles():
@@ -1028,14 +1028,14 @@ def test_michigan_tennessee_and_georgia_are_priced_without_state_profiles():
     assert (mi["drag"]["seller_tax"], mi["drag"]["buyer_fixed"], mi["double_close_net"]) == (442.9, 30.0, 2997.0)
     tn = om.dec2026_dual_exit(arv=100000, rehab=20000, ask=70000, state="TN", beds=3, fmr_rents={"3": 1900},
                               annual_taxes=1500)
-    assert tn["buyer_max"] == 55000 and tn["viable"] is True and tn["emd"] == 500
+    assert tn["buyer_max"] == 55000 and tn["viable"] is True and tn["emd"] == 250
     # no county given: the statewide recordation tax and receipt are on file, the county's recording is not (a floor)
     assert (tn["drag"]["seller_tax"], tn["drag"]["buyer_fixed"], tn["drag"]["complete"], tn["double_close_net"]) == \
         (0.0, 191.55, False, 3308.45)                                                     # 3,500 - (515 x 0.37 + 1.00)
     assert any("some charges not on file" in n for n in tn["notes"])
     ga = om.dec2026_dual_exit(arv=100000, rehab=20000, ask=70000, state="GA", beds=3, fmr_rents={"3": 1900},
                               annual_taxes=1500)
-    assert ga["buyer_max"] == 55000 and ga["viable"] is True and ga["emd"] == 500
+    assert ga["buyer_max"] == 55000 and ga["viable"] is True and ga["emd"] == 250
     assert ga["drag"]["total"] is None and ga["double_close_net"] is None
     assert any("no deed costs on file" in n for n in ga["notes"])
 

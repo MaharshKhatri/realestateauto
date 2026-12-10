@@ -86,8 +86,7 @@ STATE_PACKET = {
 }
 HOLDING_REPLY = "Thank you. I'm putting the written agreement together now and will send it shortly for the seller's review."
 # The operator's funded Dec 2026 earnest-money policy, the same terms scripts/contract_packet_builder.py (earnest_money, EARNEST_DUE) writes into the PSA draft.
-TERMS_TO_WRITE = ("Buyer: Maharsh Khatri and/or assigns; as-is; close 21-30 days after the inspection period or on the seller's date; $500 refundable EMD under $150,000 or $1,000 at "
-                  "$150,000+, wired to the named title company within 3 business days of the Effective Date, 100% refundable during a "
+TERMS_TO_WRITE = ("Buyer: Maharsh Khatri and/or assigns; as-is; close 21-30 days after the inspection period or on the seller's date; $250 refundable EMD, wired to the named title company within 3 business days of the Effective Date, 100% refundable during a "
                   "10-business-day inspection contingency (full refund if Buyer cancels within it)")
 
 

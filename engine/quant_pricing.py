@@ -693,8 +693,8 @@ FUNDING_MODES = ("closed_title", "transactional")
 # required in the file). The value is what callers fall back on while no policy is active; a test pins it to the file.
 PILOT_KNOBS: dict[str, tuple[float, float, float, bool]] = {
     "capital": (1500, 0, 1e7, True),
-    "emd.small": (500, 1, 1e5, True),
-    "emd.large": (1000, 1, 1e5, True),
+    "emd.small": (250, 1, 1e5, True),
+    "emd.large": (250, 1, 1e5, True),
     "emd.break_price": (150000, 1, 1e8, True),
     "emd.due_business_days": (3, 0, 30, True),
     "emd.refundable_inspection_business_days": (10, 0, 60, True),

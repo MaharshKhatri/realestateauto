@@ -3,7 +3,7 @@
 
 This module NEVER signs, sends or binds anything. It writes DRAFTS for the operator's own review into data/ready_to_sign/<deal id>/ (git-ignored, private):
 
-  psa_draft.md              a one-page as-is purchase agreement draft (10-business-day inspection, $500 / $1,000 refundable earnest money to the named title company within 3 business days of the Effective Date, seller pays liens and the statutory
+  psa_draft.md              a one-page as-is purchase agreement draft (10-business-day inspection, $250 refundable earnest money to the named title company within 3 business days of the Effective Date, seller pays liens and the statutory
                             transfer tax, closing on or before the cut-off date), clearly marked NOT SIGNED
   disclosure_<ST>.md        the state's statutory attachment: Ohio R.C. 5301.95 and Texas verbatim from config/statutory_disclosures.yaml (hash-checked, 12-pt boldface DRAFT);
                             Indiana's exact sentence + solicitor / purchaser lines from the send gate; Wisconsin's 710.13 notices as the repo has them (marked "verify against the
@@ -49,7 +49,7 @@ CLOSE_BY = date(2026, 12, 30)                         # the operator's year-end 
 INSPECTION_BUSINESS_DAYS = 10
 # Refundable earnest money, the operator's funded Dec 2026 policy: EARNEST_UNDER below a purchase price of EARNEST_BREAK, EARNEST_FROM at or
 # above it, due to the named title company within EARNEST_DUE_DAYS business days of the Effective Date (the day the last party signs).
-EARNEST_UNDER, EARNEST_FROM, EARNEST_BREAK = 500.0, 1_000.0, 150_000
+EARNEST_UNDER, EARNEST_FROM, EARNEST_BREAK = 250.0, 250.0, 150_000   # operator 2026-12-10: $250 refundable on every deal
 EARNEST_DUE_DAYS = 3
 EARNEST_DUE = f"within {EARNEST_DUE_DAYS} business days of the Effective Date"
 FUNDING_PCT = 0.015                                   # transactional funding fee as a share of the funded (first) purchase: the operator's note for the Axelrad Capital product

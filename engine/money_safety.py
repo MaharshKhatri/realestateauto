@@ -26,7 +26,7 @@ from engine import desk_state
 
 LOGGER = logging.getLogger(__name__)
 EMD_CAP_DEFAULT = 1000.0
-EARNEST_BREAK, EARNEST_UNDER, EARNEST_FROM = 150_000, 500.0, 1000.0      # = scripts/contract_packet_builder.earnest_money (parity test)
+EARNEST_BREAK, EARNEST_UNDER, EARNEST_FROM = 150_000, 250.0, 250.0   # operator 2026-12-10: $250 refundable on every deal      # = scripts/contract_packet_builder.earnest_money (parity test)
 
 ASSIGNS_LINE = "Buyer: Maharsh Khatri and/or assigns."
 INSPECTION_LINE = ("Inspection: a 10-business-day inspection contingency; if Buyer cancels within it, the earnest money is refunded "

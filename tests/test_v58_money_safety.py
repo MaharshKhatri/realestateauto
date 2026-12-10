@@ -71,12 +71,13 @@ def test_emd_amounts_match_the_psa_builder():
         assert ms.emd_for(price) == cpb.earnest_money(price)
 
 
-def test_acceptances_over_the_cap_defer_the_deposit_and_mail_emd_cap(desk):
-    first = ms.record_acceptance("dA", 160_000, NOW)                 # $1,000: exactly the cap
+def test_acceptances_over_the_cap_defer_the_deposit_and_mail_emd_cap(desk, monkeypatch):
+    monkeypatch.setenv("EMD_CAP_USD", "250")                         # operator 2026-12-10: $250 on every deal
+    first = ms.record_acceptance("dA", 160_000, NOW)                 # $250: exactly the cap
     assert not first["deferred"] and first["reply_line"] == ms.EMD_NORMAL
-    second = ms.record_acceptance("dB", 90_000, NOW)                 # +$500 would be $1,500
+    second = ms.record_acceptance("dB", 90_000, NOW)                 # +$250 would be $500
     assert second["deferred"] and "end of the 10-business-day inspection period" in second["reply_line"]
-    assert ms.emd_owed() == 1000
+    assert ms.emd_owed() == 250
     assert [a[0] for a in desk] == ["EMD-CAP"]
     assert ms.record_acceptance("dB", 90_000, NOW) == second         # once per deal
     ms.close("dA")
@@ -84,13 +85,14 @@ def test_acceptances_over_the_cap_defer_the_deposit_and_mail_emd_cap(desk):
 
 
 def test_the_cap_comes_from_the_environment(desk, monkeypatch):
-    monkeypatch.setenv("EMD_CAP_USD", "500")
+    monkeypatch.setenv("EMD_CAP_USD", "400")
     assert not ms.record_acceptance("d1", 90_000, NOW)["deferred"]
     assert ms.record_acceptance("d2", 90_000, NOW)["deferred"]
 
 
-def test_an_acceptance_in_the_thread_queues_the_deferral_ask_to_the_agent(desk):
-    ms.record_acceptance("other", 200_000, NOW)                      # $1,000 already owed
+def test_an_acceptance_in_the_thread_queues_the_deferral_ask_to_the_agent(desk, monkeypatch):
+    monkeypatch.setenv("EMD_CAP_USD", "250")
+    ms.record_acceptance("other", 200_000, NOW)                      # $250 already owed: the cap
     key = dl.upsert("2 Example St", "OH", NOW, city="Dayton", agent_email="agent@example.com", last_cash_offer=80_000,
                     underwriting={"flip_max": 100_000})
     with dl.desk_state.edit(dl.path(), {"deals": {}}) as doc:
