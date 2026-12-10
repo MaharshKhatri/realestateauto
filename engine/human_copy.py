@@ -608,7 +608,7 @@ def greeting_problem(text: str) -> str:
     return ""
 
 
-def lint(text: str, *, max_words: int = MAX_WORDS, sms: bool = False) -> list[str]:
+def lint(text: str, *, max_words: int = MAX_WORDS, sms: bool = False, deal: dict | None = None, now: Any = None) -> list[str]:
     """Problems that make a message read as spam, AI or legalese. Empty list = ship it."""
     problems: list[str] = []
     if greet := greeting_problem(text):
@@ -619,7 +619,7 @@ def lint(text: str, *, max_words: int = MAX_WORDS, sms: bool = False) -> list[st
     if attend:
         problems.append(f"physical-attendance wording: {attend!r} (the operator works 100% remotely)")
     from engine import walkthrough_policy                       # v6.2c-2: never a live walkthrough, FaceTime included
-    problems.extend(walkthrough_policy.problems(text))
+    problems.extend(walkthrough_policy.problems(text, deal=deal, now=now))   # v6.8: + in-person / excuse; booked claims when a deal is given
     if re.search(r"(?i)\breply\s+(?:stop\b|\"no more\")", text) and sms:
         problems.append("opt-out boilerplate")
     if "**" in text or re.search(r"(^|\s)__\w", text) or re.search(r"^#{1,6}\s", text, re.M):

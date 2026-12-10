@@ -332,3 +332,27 @@ def _pre_v66_defaults(request):
     mp.setattr(ai_negotiator, "NEVER_SILENT", False)
     yield
     mp.undo()
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _pre_v68_defaults(request):
+    """v6.8 (the 2026-12-10 alert audit) tightens what older fixtures produce on purpose: a walkthrough is booked only with the agent's
+    own confirmation, direct questions are answered first, comps are not offers, [SMS-REPLY] is batched, the malformed-database alert
+    goes once a day, any mailbox's Sent counts as an answer. tests/test_v68_* run them live."""
+    if request.module.__name__.rpartition(".")[2].startswith("test_v68_"):
+        yield
+        return
+    from engine import (ai_negotiator, offer_ladder, sms_gateway, sms_negotiator, sms_reply_digest, text_rules, unanswered,
+                        walkthrough_policy, walkthroughs)
+    mp = pytest.MonkeyPatch()
+    mp.setattr(text_rules, "STRICT_BOOKED", False)
+    mp.setattr(sms_negotiator, "ANSWER_FIRST", False)
+    mp.setattr(walkthroughs, "STRICT", False)
+    mp.setattr(walkthrough_policy, "STRICT", False)
+    mp.setattr(ai_negotiator, "ANSWER_FIRST", False)
+    mp.setattr(unanswered, "ANY_MAILBOX", False)
+    mp.setattr(offer_ladder, "OFFER_CONTEXT", False)
+    mp.setattr(sms_gateway, "MALFORMED_ONCE_A_DAY", False)
+    mp.setattr(sms_reply_digest, "ENABLED", False)
+    yield
+    mp.undo()

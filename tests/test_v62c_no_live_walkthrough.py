@@ -53,7 +53,7 @@ def test_the_sms_reservation_point_refuses_a_live_walkthrough_text():
 
     from engine import sms_gateway
     src = inspect.getsource(sms_gateway)
-    assert "walkthrough_policy.problems(body)" in src
+    assert "walkthrough_policy.problems(body" in src
 
 
 def test_the_reply_brain_replaces_a_live_video_time_with_the_recorded_video_line():

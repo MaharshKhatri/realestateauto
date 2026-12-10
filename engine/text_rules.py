@@ -20,7 +20,22 @@ IN_PERSON = re.compile(
     r"(?:I|I'll|I will|I can|I could|I'd|we'll|we will|we can) (?:come|stop|swing|drop|head|drive) (?:by|over|out|to)|"
     r"(?:I|I'll|I will|I can|I'd) (?:be|meet you) (?:there|at the (?:house|property|showing))|"
     r"(?:I|I'll|I will|I can) (?:attend|walk (?:it|the (?:house|property)) myself|see (?:it|the (?:house|property)) myself)|"
-    r"see you (?:there|at the (?:house|property|showing))|grab (?:a )?coffee)\b", re.I)
+    r"see you (?:there|then|at the (?:house|property|showing))|grab (?:a )?coffee|"
+    # v6.8 (2026-12-09 Tacoma: "Monday at 2 PM works for me. I understand an agent will accompany me"): we never accept a showing
+    # time for ourselves and never say someone accompanies us
+    r"accompan(?:y|ies|ied|ying) (?:me|us)|(?:I'?ll|I will|I can|we'?ll|we will) be (?:there|on site|onsite)|"
+    r"(?:mon|tues|wednes|thurs|fri|satur|sun)day\b[^.?!\n]{0,40}\b(?:works?|is (?:fine|good|great|perfect)) for (?:me|us)|"
+    r"\d{1,2}(?::\d{2})?\s*(?:am|pm|a\.m\.|p\.m\.)[^.?!\n]{0,25}\b(?:works?|is (?:fine|good|great|perfect)) for (?:me|us)|"
+    r"(?:walk-?through|showing|tour)\b[^.?!\n]{0,40}\b(?:works?|is (?:fine|good|great|perfect)) for (?:me|us))\b", re.I)
+# v6.8: an invented excuse for a time nobody was going to keep ("Something came up on my side for Thursday", "My buyer can't make it")
+EXCUSE = re.compile(r"(?i)\bsomething (?:came|has come|just came) up\b|\b(?:I|we|my (?:buyer|partner))\s+(?:can'?t|cannot|won'?t be able to) make "
+                    r"(?:it|that time|that slot)\b(?!\s+work)|\b(?:had|have) a (?:scheduling )?conflict\b|\bran into a conflict\b")
+# v6.8: they turned the walkthrough / showing time down ("No sorry", "not available Thursday", "the seller declined showings")
+WALK_DECLINE = re.compile(r"(?i)^\s*(?:no|nope|sorry)\b(?!\s+problem)|\bnot (?:available|possible|going to work)\b|\b(?:can'?t|cannot) "
+                          r"(?:do|make|show|have|allow|accommodate)\b|\b(?:won'?t|doesn'?t|does not|will not) work\b|\bnot (?:a )?good (?:time|day)\b|"
+                          r"\bno (?:showings?|walk-?throughs?|access|in-person)\b|\b(?:declined?|refused?)\b[^.?!\n]{0,30}\b(?:showing|walk|access|visit)|"
+                          r"\b(?:showing|walk-?through|access)s?\b[^.?!\n]{0,30}\b(?:declined|refused|not allowed)\b")
+STRICT_BOOKED = True            # v6.8: "booked" = a walker or a buyer booked it, or the agent's own confirmed text (fixtures before v6.8 pin it off)
 BOOKED_CLAIM = re.compile(
     r"\b(?:walk[- ]?through|showing|walk)\b[^.?!\n]{0,30}\b(?:is |are |has been |was )?(?:booked|confirmed|scheduled|set(?: up)?|locked in|on the calendar)\b|"
     r"\b(?:booked|confirmed|scheduled|set up|locked in)\b[^.?!\n]{0,20}\b(?:the |a |your |our )?(?:walk[- ]?through|showing)\b", re.I)
@@ -33,13 +48,38 @@ def bare_no(text: str) -> bool:
     return len(lines) == 1 and bool(_BARE_NO.match(lines[0]))
 
 
+def _future(stamp: Any, now: datetime) -> bool:
+    try:
+        when = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=now.tzinfo) if now.tzinfo else when
+    try:
+        return when > now
+    except TypeError:
+        return False
+
+
 def walk_booked(deal: dict[str, Any] | None, now: datetime) -> bool:
-    """A walkthrough is in state: a booked walker (engine/walkthroughs), a buyer's booked slot, or a confirmed SMS slot."""
+    """A walkthrough is in state: a booked walker (engine/walkthroughs), a buyer's booked slot, or a confirmed SMS slot.
+
+    v6.8 (STRICT_BOOKED): only a REAL record counts, and only a slot still ahead of us: a booked walker, a buyer's booked slot, or an
+    agent-confirmed slot that carries its provenance (`sms_walkthrough_confirmed_by`, the agent's own message id: their day + time + a
+    yes). A bare `sms_walkthrough_confirmed` flag with no provenance (2026-12-10: ~12 deals carried one from our own unanswered text and
+    got "I have the walkthrough on the calendar") is never a booking."""
     deal = deal or {}
-    if deal.get("sms_walkthrough_confirmed") and deal.get("sms_walkthrough_slot"):
-        return True
-    if any(b.get("booked_slot") for b in (deal.get("buyers") or {}).values() if isinstance(b, dict)):
-        return True
+    if not STRICT_BOOKED:
+        if deal.get("sms_walkthrough_confirmed") and deal.get("sms_walkthrough_slot"):
+            return True
+        if any(b.get("booked_slot") for b in (deal.get("buyers") or {}).values() if isinstance(b, dict)):
+            return True
+    else:
+        if (deal.get("sms_walkthrough_confirmed") and deal.get("sms_walkthrough_confirmed_by") and deal.get("sms_walkthrough_slot")
+                and _future(deal["sms_walkthrough_slot"], now)):
+            return True
+        if any(b.get("booked_slot") and _future(b["booked_slot"], now) for b in (deal.get("buyers") or {}).values() if isinstance(b, dict)):
+            return True
     try:
         from engine import reply_brain
         return bool(reply_brain.booked_walker(deal, now))
@@ -47,18 +87,135 @@ def walk_booked(deal: dict[str, Any] | None, now: datetime) -> bool:
         return False
 
 
+def deals_for_phone(phone: str) -> list[dict[str, Any]]:
+    """Every ledger deal this number belongs to: the listing agent's phone or one of the deal's buyers. [] when unreadable."""
+    try:
+        from engine import deal_ledger
+        want = deal_ledger.digits(phone)
+        if not want:
+            return []
+        out = []
+        for d in (deal_ledger.doc().get("deals") or {}).values():
+            if deal_ledger.digits(d.get("agent_phone")) == want or any(
+                    deal_ledger.digits(k) == want or deal_ledger.digits((b or {}).get("contact")) == want
+                    for k, b in (d.get("buyers") or {}).items() if isinstance(b, dict)):
+                out.append(d)
+        return out
+    except Exception:                                                # noqa: BLE001 - unreadable = no deal (fail closed)
+        return []
+
+
+def booked_claim_problem(body: str, *, deal: dict[str, Any] | None = None, now: datetime | None = None, phone: str = "") -> str:
+    """v6.8: a message that says a walkthrough is booked / confirmed / on the calendar, while no real record exists. '' = fine."""
+    m = BOOKED_CLAIM.search(body or "")
+    if not m:
+        return ""
+    from datetime import timezone
+    now = now or datetime.now(timezone.utc)
+    candidates = [deal] if deal else (deals_for_phone(phone) if phone else [])
+    if any(walk_booked(d, now) for d in candidates if d):
+        return ""
+    return f"says a walkthrough is booked ({m.group(0)!r}) but no walker or confirmed slot is on record"
+
+
+def in_person_problem(body: str) -> str:
+    """v6.8: the operator attending / accepting a showing time for himself, or an invented excuse. '' = fine."""
+    if m := IN_PERSON.search(body or ""):
+        return f"in-person wording: {m.group(0)!r} (the operator never attends: recorded video or our cash buyer only)"
+    if m := EXCUSE.search(body or ""):
+        return f"invented excuse: {m.group(0)!r} (say what is true: a recorded video instead)"
+    return ""
+
+
 SAFE_SUGGESTION = "Thanks for the update. What would the seller need to net on an as-is cash close?"
 
+# -- v6.8: answer the question they asked, first ------------------------------------------------------------------------------------
+NET_ASK = re.compile(r"(?i)\bneeds? to net\b|\bseller'?s? (?:bottom line|net|lowest number)\b|\bnet (?:on|from) an? (?:as-?is )?cash\b|"
+                     r"\blowest (?:number|price) the seller\b")
+NET_UNKNOWN = re.compile(r"(?i)\b(?:i |we |seller |they )?(?:don'?t|do not|doesn'?t|does not) know\b|\bnot sure\b|\bno idea\b|\bunsure\b|"
+                         r"\bhasn'?t (?:said|decided|told me)\b|\bno (?:number|bottom line) yet\b")
+CONTACT_Q = re.compile(r"(?i)\b(?:full|last|legal) name\b|\byour name\b|\bwho am i (?:speaking|texting) (?:to|with)\b|"
+                       r"\b(?:your|an?) e-?mail(?: address)?\b(?![^.?!\n]{0,20}\b(?:sent|received|got)\b)|"
+                       r"\b(?:llc|entity|company name|buying entity|purchasing entity)\b|\bwho(?:'s| is| will be) (?:the )?(?:buyer|purchaser)\b|"
+                       r"\bwhose name\b|\bname on the (?:offer|contract)\b")
+OWN_AGENT = re.compile(r"(?i)\b(?:are you|you) (?:working|work) with (?:an? |your own )?(?:agent|realtor)\b|"
+                       r"\b(?:do you )?have (?:an? |your own )?(?:agent|realtor|buyer'?s? agent)\b|"
+                       r"\bneed (?:your own|an?|to (?:get|have) an?) (?:agent|realtor|buyer'?s? agent)\b|\bare you represented\b|"
+                       r"\bbuyer[- ]broker(?:age)? agreement\b|\bnot with me\b|\bwho(?:'s| is) your agent\b")
+NUMBER_Q = re.compile(r"(?i)\bgive me (?:a|your) (?:number|price|offer)\b|\bwhat(?:'s| is| would be) your (?:offer|number|price|best)\b|"
+                      r"\b(?:make|send|submit|write)(?: me| us)? (?:an |your |a )?(?:offer|number)\b|\bhow much (?:can|could|would|will|are) you\b|"
+                      r"\bwhat (?:can|could|would|will) you (?:pay|offer|do)\b|\bwhere are you (?:at|on price)\b|\byour number\b")
+DUAL_AGENT_SMS = ("I'm an unrepresented principal buyer, with no buyer's agent. You're welcome to act as a disclosed dual agent for this "
+                  "property if your brokerage allows, paid solely by the seller.")
+ENTITY_LINE = "I buy in my own name or a designated LLC named before closing."
 
-def suggestion(deal: dict[str, Any] | None, inbound: str) -> str:
-    """A safe text the operator can send by hand: no price, no meeting, no claim."""
-    if re.search(r"\b(?:offer|number|price|how much)\b", inbound or "", re.I):
-        return "Thanks. Before I put a number in writing, what does the seller need to net on an as-is cash close?"
+
+def _operator() -> dict[str, str]:
+    try:
+        from engine import human_copy
+        op = human_copy.operator()
+    except Exception:                                                # noqa: BLE001 - no settings = the defaults below
+        op = {}
+    return {"name": op.get("name") or "Maharsh Khatri", "email": op.get("email") or ""}
+
+
+def asked_net(ours: list[str] | tuple[str, ...] = (), theirs: list[str] | tuple[str, ...] = ()) -> bool:
+    """v6.8: the "what would the seller need to net?" question is spent: we asked it once, or they said they don't know."""
+    return any(NET_ASK.search(t or "") for t in ours) or any(NET_UNKNOWN.search(t or "") for t in theirs)
+
+
+def dual_agent_email() -> str:
+    """The e-mail representation answer: unrepresented principal + agent_outreach.DUAL_AGENT_LINE (no dollar figure, so it stays price-free)."""
+    try:
+        from engine import agent_outreach
+        line = agent_outreach.DUAL_AGENT_LINE
+    except Exception:                                                # noqa: BLE001
+        line = "You're welcome to act as a disclosed dual agent for this specific property, paid solely by the Seller."
+    line = line.replace("with $0 brokerage fee owed by the Buyer", "with no brokerage fee owed by the Buyer")
+    return "I'm an unrepresented principal buyer, with no buyer's agent. " + line
+
+
+def direct_answers(inbound: str, *, email: bool = False) -> list[str]:
+    """v6.8: the sentences that answer a direct question in their message, in the order a person would: who we are / e-mail /
+    buying entity, then representation. A number request is NOT answered here (only the offer ladder states a number)."""
+    text = inbound or ""
+    out: list[str] = []
+    if CONTACT_Q.search(text):
+        op = _operator()
+        wants_entity = re.search(r"(?i)\b(?:llc|entity|company name|buyer|purchaser|whose name|name on the)\b", text)
+        wants_mail = re.search(r"(?i)e-?mail", text)
+        wants_name = re.search(r"(?i)\bname\b|\bspeaking|\btexting", text)
+        parts = []
+        if wants_name or not (wants_entity or wants_mail):
+            parts.append(f"my full name is {op['name']}")
+        if wants_mail and op["email"]:
+            parts.append(f"my e-mail is {op['email']}")
+        if parts:
+            out.append(("Sure, " + " and ".join(parts) + ".").replace("Sure, my", "Sure, my"))
+        if wants_entity:
+            out.append(ENTITY_LINE)
+    if OWN_AGENT.search(text):
+        out.append(dual_agent_email() if email else DUAL_AGENT_SMS)
+    return out
+
+
+def suggestion(deal: dict[str, Any] | None, inbound: str, *, ours: list[str] | tuple[str, ...] = (),
+               theirs: list[str] | tuple[str, ...] = ()) -> str:
+    """A safe text the operator can send by hand: no price, no meeting, no claim. v6.8: it answers their direct question first and
+    never asks the seller's net again once it was asked or they said they don't know."""
+    net_spent = asked_net(ours, [*theirs, inbound or ""])
+    direct = direct_answers(inbound)
+    if direct:
+        return " ".join(direct)
+    if NUMBER_Q.search(inbound or "") or re.search(r"\b(?:offer|number|price|how much)\b", inbound or "", re.I):
+        return ("Thanks. I'm finishing my numbers on it now and will text you a number shortly." if net_spent else
+                "Thanks. Before I put a number in writing, what does the seller need to net on an as-is cash close?")
     if re.search(r"\blicen[cs]ed?\b|\b(?:agent|realtor|broker)\?", inbound or "", re.I):
-        return "I'm not a licensed agent; I'm buying for myself or an investment partner. What would the seller need to net as-is?"
+        return "I'm not a licensed agent; I'm buying for myself or an investment partner." + (
+            "" if net_spent else " What would the seller need to net as-is?")
     if re.search(r"\b(?:proof of funds|pof)\b", inbound or "", re.I):
         return "Proof of funds comes with the signed purchase agreement; earnest money goes to title within 3 business days."
-    return SAFE_SUGGESTION
+    return FALLBACK_TEXTS[0] if net_spent else SAFE_SUGGESTION
 
 
 FALLBACK_TEXTS = (
@@ -67,9 +224,18 @@ FALLBACK_TEXTS = (
 )
 
 
-def fallback_texts(deal: dict[str, Any] | None, inbound: str) -> list[str]:
-    """v6.2c-4: price-free texts tried, in order, when every drafted answer was refused (the first one the gates pass is sent)."""
-    return list(dict.fromkeys([suggestion(deal, inbound), SAFE_SUGGESTION, *FALLBACK_TEXTS]))
+def fallback_texts(deal: dict[str, Any] | None, inbound: str, *, ours: list[str] | tuple[str, ...] = (),
+                   theirs: list[str] | tuple[str, ...] = ()) -> list[str]:
+    """v6.2c-4: price-free texts tried, in order, when every drafted answer was refused (the first one the gates pass is sent).
+    v6.8: the answer to their direct question first; the net question only while it is not spent; nothing on a DEAD deal."""
+    if (deal or {}).get("stage") == "DEAD":
+        return []
+    net_spent = asked_net(ours, [*theirs, inbound or ""])
+    out = [suggestion(deal, inbound, ours=ours, theirs=theirs)]
+    if not net_spent:
+        out.append(SAFE_SUGGESTION)
+    out += list(FALLBACK_TEXTS)
+    return [t for t in dict.fromkeys(out) if t and not (net_spent and NET_ASK.search(t))]
 
 
 def sms_stuck(deal: dict[str, Any] | None, inbound: str, reasons: list[str], now: datetime) -> bool:

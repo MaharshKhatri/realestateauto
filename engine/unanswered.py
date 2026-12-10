@@ -63,6 +63,21 @@ def _parse(stamp: Any) -> datetime | None:
         return None
 
 
+# v6.8: the reply engine's recorded decision per message (auto_negotiator.decided) -> no answer due, or the reason it is waiting
+DECISIONS_NOT_DUE = {"stopped", "ai_stopped", "courtesy", "ai_courtesy", "dead_or_withdrawn", "answered"}
+DECISION_REASONS = {
+    "old": ("older than the reply engine's baseline: the operator answers", "scripts/mail_hub.py --inbox --days 2   then --reply"),
+    "ai_scheduled": ("reply scheduled but not sent (send window / gap / a gate at send time)", "scripts/mail_hub.py --approvals list"),
+    "ai_blocked": ("the engine's draft was blocked by a gate", "scripts/mail_hub.py --approvals list   (then --reply by hand)"),
+    "ai_fallback": ("the model failed: deterministic draft queued", "scripts/mail_hub.py --approvals list"),
+    "ai_queued": ("draft queued for approval", "scripts/mail_hub.py --approvals list"),
+    "ai_shadow": ("shadow mode: draft queued for approval", "scripts/mail_hub.py --approvals list"),
+    "ai_escalated": ("escalated to the operator (READY-TO-SIGN / CALL-REQUIRED / REVIEW)", "scripts/mail_hub.py --approvals list"),
+    "ai_budget_held": ("AI budget: template draft held", "scripts/mail_hub.py --approvals list"),
+    "ai_budget_auto": ("AI budget: template reply scheduled", "scripts/mail_hub.py --approvals list"),
+}
+
+
 # -- reasons -------------------------------------------------------------------------------------------------------------------------
 def email_reason(inb: Any, rec: dict[str, Any] | None, *, approvals: list[dict[str, Any]], an_state: dict[str, Any], thread_key: str = "",
                  status: dict[str, Any] | None = None) -> tuple[str, str] | None:
@@ -103,13 +118,39 @@ def email_reason(inb: Any, rec: dict[str, Any] | None, *, approvals: list[dict[s
             break
     if inb.message_id and inb.message_id not in set(an_state.get("processed") or []):
         return "not read yet by the reply engine", "scripts/mail_hub.py --auto-run"
-    return "no answer drafted (the engine read it and decided nothing)", "scripts/mail_hub.py --inbox --days 1   then --reply"
+    what = str(((an_state.get("decisions") or {}).get(inb.message_id) or {}).get("what") or "")
+    if what in DECISIONS_NOT_DUE:
+        return None                                                  # v6.8: a stop, a courtesy close, a DEAD deal: no answer is due
+    if what in DECISION_REASONS:
+        reason, cmd = DECISION_REASONS[what]
+        return reason, cmd
+    if what:
+        return f"engine outcome {what}: nothing was sent", "scripts/mail_hub.py --approvals list   (or --reply by hand)"
+    return ("read before the engine recorded its decisions (v6.8): look at it and answer by hand",
+            "scripts/mail_hub.py --inbox --days 1   then --reply")
 
 
 # -- answered? -----------------------------------------------------------------------------------------------------------------------
-def email_answered(inb: Any, sent_rows: Iterable[tuple], own: set[str]) -> bool:
-    from engine.auto_negotiator import sent_matches
-    return any(_utc(m[0]) > _utc(inb.date) and sent_matches(inb, m) for m in sent_rows if set(m[1]) - own)
+ANY_MAILBOX = True            # v6.8: a reply typed in ANY mailbox's Sent counts (fixtures before v6.8 pin it off)
+
+
+def email_answered(inb: Any, sent_rows: Iterable[tuple], own: set[str], *, street: str = "") -> bool:
+    """Our answer went out after their message: the same thread (Message-ID / References / subject), or (v6.8) a message to the same
+    person naming the same street, typed by hand in any of our mailboxes."""
+    from engine.auto_negotiator import _na, sent_matches
+    rows = [m for m in sent_rows if set(m[1]) - own and _utc(m[0]) > _utc(inb.date)]
+    if any(sent_matches(inb, m) for m in rows):
+        return True
+    if not (ANY_MAILBOX and street):
+        return False
+    na = _na()
+    want = na.normalize_street(street)
+    who = na.normalize_counterparty(inb.sender)
+    for m in rows:
+        to = {na.normalize_counterparty(r) for r in m[1]}
+        if (who in to or inb.sender in m[1]) and want and want in na.normalize_street(str(m[2] if len(m) > 2 else "")):
+            return True
+    return False
 
 
 def sms_rows(db_path: Path, since: datetime) -> dict[str, list[tuple[datetime, str]]]:
@@ -199,12 +240,17 @@ def scan(now: datetime | None = None, *, io: Any = None, days: int = LOOKBACK_DA
     own = {a.lower() for a in io.own_addresses()}
     rows: list[Row] = []
     errors: list[str] = []
+    sent_by: dict[str, list] = {}
     for mb in list(io.accounts):
         try:
-            sent = io.sent_messages(mb, days + 1)
+            sent_by[mb] = list(io.sent_messages(mb, days + 1))
         except Exception as exc:                                       # noqa: BLE001 - can't tell = not listed as unanswered
             errors.append(f"{mb} sent: {type(exc).__name__}")
+    every_sent = [row for rows_ in sent_by.values() for row in rows_]
+    for mb in list(io.accounts):
+        if mb not in sent_by:
             continue
+        sent = every_sent if ANY_MAILBOX else sent_by[mb]             # v6.8: the operator may answer from any mailbox
         for folder in ("inbox", "spam"):
             try:
                 msgs = io.fetch(mb, folder, days, relevant=lambda info: not info["bulk"])
@@ -217,7 +263,7 @@ def scan(now: datetime | None = None, *, io: Any = None, days: int = LOOKBACK_DA
                 rec = idx.relate(m)
                 if rec is None and not idx.knows(m.sender):
                     continue                                          # only known deal / buyer threads count
-                if email_answered(m, sent, own):
+                if email_answered(m, sent, own, street=str((rec or {}).get("street") or "")):
                     continue
                 try:
                     status = na.status_for(rec) if rec and rec.get("street") else None

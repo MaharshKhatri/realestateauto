@@ -210,12 +210,40 @@ def next_rung(deal: dict[str, Any] | None, rec: dict[str, Any] | None = None, *,
     return None
 
 
+OFFER_CONTEXT = True        # v6.8: a comp / sold / ARV / list / their figure is never "our number" (fixtures before v6.8 pin it off)
+# 2026-12-10: AUTO-LOI tripped on a draft that cited "$188,000" (nearby renovated sales) against a $96,500 ceiling: a figure we quote
+# from the market or from them is not a number we propose.
+_NOT_OURS_BEFORE = re.compile(
+    r"(?i)\b(?:list(?:ed|ing)?(?: price)?|asking(?: price)?|ask(?:ing)? (?:is|was|of)|priced? (?:at|is)|comps?|comparables?|sold|sales?|"
+    r"resale|arv|after[- ]repair(?: value)?|renovated|rehabbed|flipped|appraised|appraisal|assessed|assessment|value[ds]?|worth|"
+    r"estimate[ds]?|zestimate|their (?:number|price|counter|ask)|seller'?s? (?:number|price|counter|ask|net|floor)|your (?:number|price|counter)|"
+    r"countered|counter(?:-offer)? (?:of|at|is)|payoff|pay off|owe[ds]?|mortgage|lien|wants?|needs? to net|bottom line|"
+    r"(?:they|seller|owner)(?: is| are)? (?:at|asking|holding))\b[^$\d]{0,30}$")
+_NOT_OURS_AFTER = re.compile(r"(?i)^\s*(?:\)|,)?\s*(?:arv|after[- ]repair|list(?:ing)? price|asking|in (?:comps|sales)|comps?\b|"
+                             r"(?:was|is) (?:the )?(?:list|ask|arv)|resale|retail)")
+_OURS_BEFORE = re.compile(r"(?i)\b(?:offer(?:ing)?|pay|my (?:number|price|best|max)|cash (?:price|offer)|i (?:can|could) do|consider|"
+                          r"purchase price|best and final|ceiling|revised|puts? me at|i'?m at|comes (?:out )?to)\b[^$\d]{0,30}$")
+
+
+def not_ours(sentence: str, start: int, end: int) -> bool:
+    """A dollar figure in our draft that we quote (comps, sold, ARV, list / ask, their number, a payoff), not one we propose."""
+    before = sentence[max(0, start - 60): start]
+    if _OURS_BEFORE.search(before):
+        ours_at = _OURS_BEFORE.search(before).start()
+        theirs = _NOT_OURS_BEFORE.search(before)
+        return bool(theirs and theirs.start() > ours_at)
+    return bool(_NOT_OURS_BEFORE.search(before) or _NOT_OURS_AFTER.search(sentence[end: end + 30]))
+
+
 def stated_prices(body: str) -> set[int]:
-    """Dollar figures in our draft that read as a house price (deposits, fees, rents, repairs and taxes are left out)."""
+    """Dollar figures in our draft that read as a house price (deposits, fees, rents, repairs and taxes are left out; v6.8: so are the
+    comp / sold / ARV / list figures and their own numbers we quote back)."""
     out: set[int] = set()
     for sentence in _SENT_SPLIT.split(body or ""):
         for m in _DOLLAR.finditer(sentence):
             if _DEPOSIT_WORDS.search(sentence[max(0, m.start() - 40): m.end() + 40]):
+                continue
+            if OFFER_CONTEXT and not_ours(sentence, m.start(), m.end()):
                 continue
             if m.group(1):
                 v = _amount(m.group(1)) * {"k": 1_000, "m": 1_000_000}.get((m.group(2) or "").lower(), 1)

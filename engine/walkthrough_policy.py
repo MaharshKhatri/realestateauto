@@ -45,9 +45,24 @@ def live_words(*texts: str | None) -> str | None:
     return None
 
 
-def problems(text: str) -> list[str]:
+STRICT = True        # v6.8: also refuse in-person / excuse wording and an unbooked "walkthrough confirmed" (fixtures before v6.8 pin it off)
+
+
+def problems(text: str, *, deal: dict[str, Any] | None = None, now: Any = None, phone: str = "") -> list[str]:
+    """Live-walkthrough wording always; with STRICT (v6.8) also the operator attending / accepting a showing time for himself, an
+    invented excuse, and a booked / confirmed / "on the calendar" walkthrough claim when no walker or agent-confirmed slot is on record
+    (checked against `deal`, or the deals this `phone` belongs to; with neither, only the attendance wording is checked)."""
+    out: list[str] = []
     hit = live_words(text)
-    return [f"live-walkthrough wording: {hit!r} (recorded video, or our cash buyer on the lockbox, only)"] if hit else []
+    if hit:
+        out.append(f"live-walkthrough wording: {hit!r} (recorded video, or our cash buyer on the lockbox, only)")
+    if STRICT:
+        from engine import text_rules
+        if why := text_rules.in_person_problem(text):
+            out.append(why)
+        if (deal is not None or phone) and (why := text_rules.booked_claim_problem(text, deal=deal, now=now, phone=phone)):
+            out.append(why)
+    return out
 
 
 def line(deal: dict[str, Any] | None = None, *, has_buyer: bool | None = None) -> str:

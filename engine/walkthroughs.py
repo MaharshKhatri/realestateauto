@@ -35,12 +35,14 @@ RESCUE_HOURS = 20
 ARRIVAL_MINUTES = 15
 # v6.2c-2 (operator 2026-12-10): never a live walkthrough, FaceTime included: a RECORDED video, or our cash buyer on the lockbox.
 from engine.walkthrough_policy import VIDEO_ONLY_LINE as VIDEO_ASK, VIDEO_OR_BUYER_LINE as BUYER_ASK, VIDEO_THANKS  # noqa: E402,F401
-RESCUE = ("Something came up on my side for {day}. Could the seller send a short recorded phone video of each room plus the roof, "
-          "furnace, water heater and basement instead, or move it to Monday at the same time?")
-VIDEO_ONLY = ("My buyer can't make that time after all. Could you send a short recorded phone video of each room plus the roof, furnace, "
-              "water heater and basement instead?")
+# v6.8 (2026-12-10): no invented excuse ("Something came up on my side") and nobody "can't make it": say what is true.
+RESCUE = ("Before {day}, could the seller send a short recorded phone video of each room plus the roof, furnace, water heater and "
+          "basement? If a showing is still needed, could it move to Monday at the same time?")
+VIDEO_ONLY = ("Could you send a short recorded phone video of each room plus the roof, furnace, water heater and basement? "
+              "That lets me firm up my numbers without a showing.")
 WALKER_TEXT = "My buying partner{first} will walk it {when}, arriving between {start} and {end}. Thanks for setting it up."
-MONDAY_THANKS = "Thanks, Monday at {time} it is. I'll confirm who's coming before then."
+MONDAY_THANKS = "Thanks for holding Monday at {time}. A short recorded phone video sent here before then works too."
+STRICT = True                       # v6.8: no row from our own offer unless they agreed; declines drop it (fixtures before v6.8 pin it off)
 
 _SLOT_OUT = re.compile(r"\b(monday|tuesday|wednesday|thursday|friday|tomorrow)\s+at\s+(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*(am|pm)\b", re.I)
 _AGREE = re.compile(r"^\s*(?:yes|yep|yeah|sure|ok(?:ay)?|sounds good|works|that works|confirmed|perfect|great)\b|"
@@ -193,7 +195,7 @@ def _when_stored(value: Any) -> datetime | None:
 def backfill(now: datetime, *, sms_db: Path | None = None) -> dict[str, int]:
     """Every in-person slot we offered (or an agent agreed to) on a live deal becomes a row. Re-running adds nothing and never reopens a
     row that is done. -> counts only."""
-    from engine import deal_ledger, sms_transport
+    from engine import deal_ledger, sms_transport, text_rules
     deals = deal_ledger.doc()["deals"]
     by_phone: dict[str, list[dict[str, Any]]] = {}
     for d in deals.values():
@@ -238,6 +240,14 @@ def backfill(now: datetime, *, sms_db: Path | None = None) -> dict[str, int]:
                 continue
             if slot is None:
                 continue
+            if STRICT and source == "sms_out" and status == "proposed":
+                # v6.8: our offered time becomes a row only when they AGREED to it (a bare "No sorry" or an unrelated question is not)
+                if text_rules.WALK_DECLINE.search(body) and not deal_ledger.slot(body, at, zone):
+                    slot, status, source, answered = None, "", "", False
+                    continue
+                if not ((_AGREE.search(body) and not text_rules.WALK_DECLINE.search(body)) or deal_ledger.slot(body, at, zone)
+                        or (re.search(r"\b(?:could we make it|how about|at)\b", body, re.I) and _alt_time(body, slot))):
+                    continue
             answered = True
             # v6.2 step 3c: confirmed only when they wrote a day and a time AND said yes; their own day + time without a yes is a proposal;
             # a time with no day is read against our day only as a proposal; a weekday that disagrees with the date keeps the date (flagged)
@@ -251,7 +261,9 @@ def backfill(now: datetime, *, sms_db: Path | None = None) -> dict[str, int]:
                 slot, status = alt, "proposed"
         if slot and source == "sms_out" and not answered:
             slot = None                                         # we offered a time and they never wrote back: nothing to rescue
-        if deal.get("sms_walkthrough_slot") and not slot and (stored := _when_stored(deal["sms_walkthrough_slot"])) is not None:
+        if (deal.get("sms_walkthrough_slot") and not slot and (stored := _when_stored(deal["sms_walkthrough_slot"])) is not None
+                and (not STRICT or (deal.get("sms_walkthrough_confirmed") and deal.get("sms_walkthrough_confirmed_by")))):
+            # v6.8: a slot on the ledger with no agent message behind it (a bare flag) is not a walkthrough anyone agreed to
             slot, status, source = stored, "confirmed" if deal.get("sms_walkthrough_confirmed") else "proposed", "ledger"
         if slot:
             answered_deals.add(deal["id"])
@@ -263,12 +275,18 @@ def backfill(now: datetime, *, sms_db: Path | None = None) -> dict[str, int]:
         upsert(deal["id"], now, agent_phone=phone, agent_email=str(deal.get("agent_email") or ""), slot=slot.isoformat(),
                status=status, source=source)
         counts[status] += 1
-        if status == "confirmed":
+        if status == "confirmed" and (not STRICT or source != "ledger"):
             agreed[deal["id"]] = slot.isoformat()
     # v6.2c-3: rows an earlier backfill made from our own unanswered text are retired, so no rescue text goes about them
     counts["dropped"] = 0
-    for row in rows(("proposed",)):
-        if row.get("source") == "sms_out" and row["deal_id"] not in answered_deals:
+    for row in rows(("proposed",) + (("confirmed",) if STRICT else ())):
+        d = deals.get(row["deal_id"]) or {}
+        stale = row.get("source") in ({"sms_out", "ledger"} if STRICT else {"sms_out"}) and row["deal_id"] not in answered_deals
+        if STRICT and row["status"] == "confirmed":
+            stale = row.get("source") == "ledger" and not d.get("sms_walkthrough_confirmed_by")
+        if STRICT and (d.get("stage") == "DEAD" or d.get("walk_declined_at")):
+            stale = True                                        # v6.8: a dead deal or a declined walkthrough gets no rescue text
+        if stale:
             upsert(row["deal_id"], now, status="dropped")
             counts["dropped"] += 1
     if agreed:                                                  # the buyer flow books against the deal's own slot
@@ -276,7 +294,9 @@ def backfill(now: datetime, *, sms_db: Path | None = None) -> dict[str, int]:
         with desk_state.edit(deal_ledger.path(), {"deals": {}}) as doc:
             for deal_id, when in agreed.items():
                 if deal_id in doc["deals"]:
-                    doc["deals"][deal_id].update(sms_walkthrough_slot=when, sms_walkthrough_confirmed=True)
+                    doc["deals"][deal_id].update(sms_walkthrough_slot=when, sms_walkthrough_confirmed=True,
+                                                 **({"sms_walkthrough_confirmed_by": doc["deals"][deal_id].get(
+                                                     "sms_walkthrough_confirmed_by") or "backfill:sms_in"} if STRICT else {}))
     return counts
 
 
@@ -444,6 +464,11 @@ def tick(gateway, now: datetime) -> dict[str, int]:
                 upsert(row["deal_id"], now, status="done")
             continue
         left = slot - now
+        if STRICT and row["status"] != "walker_booked":
+            d = _deal(row)
+            if d.get("stage") == "DEAD" or d.get("walk_declined_at"):
+                upsert(row["deal_id"], now, status="dropped")      # v6.8: never chase a walkthrough they declined or a dead deal
+                continue
         if row["status"] == "walker_booked":
             if not row.get("agent_told_at"):
                 end = slot + timedelta(minutes=ARRIVAL_MINUTES)

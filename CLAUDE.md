@@ -3539,3 +3539,25 @@ pytest                                      # tests
   `PITCHES_PER_CYCLE` (env, default 5) buyer pitches a cycle, each from a different mailbox under its cap; a pitch no longer takes the cycle's cold send
   (`one_cycle` runs `tick_send` and the drain after it). The live sender moved the same day to an Oracle A1.Flex VM (Oracle Linux 9, aarch64, user
   `ubuntu`, SELinux enforcing with `.venv/bin` labeled bin_t).
+
+- **v6.8 alert fixes, 2026-12-10** (`tests/test_v68_alert_fixes.py`; older fixtures pinned by conftest `_pre_v68_defaults`):
+  - **Phantom walkthroughs**: `text_rules.walk_booked` counts only a booked walker, a future buyer `booked_slot`, or an agent-confirmed
+    future SMS slot carrying `sms_walkthrough_confirmed_by` (their own message: day + time + yes). Our own proposal is never a row
+    until they agree; a decline (`text_rules.WALK_DECLINE`: "No sorry", "not available", "no showings") drops the row, sets
+    `walk_declined_at` and nothing pushes a walkthrough again. `booked_claim_problem` ("walkthrough on the calendar / confirmed /
+    booked" with no record) is refused at the SMS reservation point (by phone), in `human_copy.lint(deal=)` and the e-mail
+    `thread_audit`.
+  - **Never attending**: `text_rules.in_person_problem` (IN_PERSON + EXCUSE: "Monday at 2 PM works for me", "accompany me", "see you
+    then", "Something came up", "my buyer can't make it") in `walkthrough_policy.problems`; RESCUE / VIDEO_ONLY rewritten.
+  - **Answer first**: `text_rules.direct_answers` (full name / e-mail / buying LLC, "do you have an agent?" = unrepresented principal +
+    disclosed dual agent) leads every SMS draft, fallback and the e-mail template (`ai_negotiator.answer_first`); the net question
+    is asked once (`asked_net`: we asked it, or they said they don't know); "give me a number" -> `sms_safe.priced_draft`
+    ([APPROVE-REPLY] with the ladder's next rung) plus a price-free holding text; a DEAD deal gets no fallback text.
+  - **[UNANSWERED] reasons**: `auto_negotiator.decided` records each message's outcome (state key `decisions`); `unanswered` maps it
+    to a reason or "no answer due"; a hand-typed reply from ANY mailbox to the same person naming the street counts as answered.
+  - **AUTO-LOI**: `offer_ladder.stated_prices` skips figures quoted as comps / sold / ARV / list / their number (`not_ours`).
+  - **SMS ledger**: `python -m engine.sms_transport --integrity | --repair [--force] [--db PATH]` (copy aside to `.corrupt.<utc>`,
+    iterdump else row salvage, quick_check, refuses to lose a dnc row, refuses while autonomous-sms runs). A malformed-database worker
+    failure sends one [SYSTEM-CRITICAL] per UTC day naming the repair command. Ledger connections were already WAL + busy_timeout.
+  - **[SMS-REPLY] digest** (`engine/sms_reply_digest.py`): non-urgent texts are batched into one e-mail every 30 minutes (SMS worker,
+    5-minute flush); a question, a number, a call request or a stop still goes at once.

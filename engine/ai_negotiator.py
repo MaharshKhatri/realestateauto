@@ -1307,9 +1307,30 @@ def row_exists(inb: an.Inbound) -> bool:
     return bool(inb.message_id) and any(i.get("message_id") == inb.message_id and i.get("status") in ("pending", "sent") for i in an.load_approvals()["items"])
 
 
+ANSWER_FIRST = True          # v6.8: the deterministic draft answers their direct question first (fixtures before v6.8 pin it off)
+
+
+def answer_first(core: str, inbound: str, scenario: str = "") -> str:
+    """v6.8: put the answer to their direct question (name / e-mail / buying entity, "do you have an agent?") right after the greeting.
+    A draft that only said "let me read it and get back to you" becomes the answer itself."""
+    from engine import text_rules
+    if not ANSWER_FIRST or not core.strip():
+        return core
+    direct = text_rules.direct_answers(an.core_text(inbound or ""), email=True)
+    if not direct:
+        return core
+    answer = " ".join(direct)
+    m = re.match(r"(\s*(?:hi|hello|hey)\b[^\n]{0,60}\n\n)", core, re.I)
+    head, rest = (m.group(1), core[m.end():]) if m else ("", core)
+    if scenario == "AMBIGUOUS" or "Let me read it carefully" in rest:
+        rest = ""
+    return f"{head}{answer}" + (f" {rest.lstrip()}" if rest.strip() else "")
+
+
 def fallback_core(c: Ctx, verdict: an.Verdict) -> str:
     """The deterministic draft for the verdict's scenario ("" for an opt-out or a courtesy close: nothing to say)."""
-    return an.compose(verdict.scenario, state=c.state, first=an.first_name(c.inb.sender_name or c.rec.get("agent_name") or ""), street=c.street)
+    core = an.compose(verdict.scenario, state=c.state, first=an.first_name(c.inb.sender_name or c.rec.get("agent_name") or ""), street=c.street)
+    return answer_first(core, c.inb.text, verdict.scenario)
 
 
 def decision_summary(decision: Any, v: Validation | None) -> str:

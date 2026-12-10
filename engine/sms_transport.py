@@ -1122,16 +1122,178 @@ def pool_lines(now, *, state_dir=None):
     return out
 
 
+# -- v6.8: integrity check and repair of the SMS ledger ---------------------------------------------------------------------------------
+SERVICE = "autonomous-sms"
+STOP_TABLES = ("dnc",)                 # stop / suppression rows: a repair that would lose one is refused
+
+
+def db_path(path=None) -> Path:
+    return Path(path) if path else root() / "sms_compliance.db"
+
+
+def quick_check(path) -> list[str]:
+    """PRAGMA quick_check on a read-only connection: ["ok"] for a sound file, else SQLite's own findings (or the open error)."""
+    import sqlite3
+    try:
+        con = sqlite3.connect(f"file:{Path(path)}?mode=ro", uri=True, timeout=30)
+        try:
+            return [str(r[0]) for r in con.execute("PRAGMA quick_check")]
+        finally:
+            con.close()
+    except sqlite3.DatabaseError as exc:
+        return [f"{type(exc).__name__}: {exc}"]
+
+
+def service_running() -> bool:
+    """True when systemd says the SMS service is active (no systemctl = False)."""
+    import subprocess
+    try:
+        return subprocess.run(["systemctl", "is-active", "--quiet", SERVICE], timeout=10, check=False).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _salvage_rows(src, table: str):
+    """Every readable row of one table: the whole table at once, else rowid ranges (a damaged page loses only its own rows)."""
+    import sqlite3
+    q = '"' + table.replace('"', '""') + '"'
+    try:
+        return list(src.execute(f"SELECT * FROM {q}"))
+    except sqlite3.DatabaseError:
+        pass
+    rows = []
+    try:
+        hi = src.execute(f"SELECT max(rowid) FROM {q}").fetchone()[0] or 0
+    except sqlite3.DatabaseError:
+        hi = 1_000_000
+    step, lo = 200, 0
+    while lo <= hi:
+        try:
+            rows += list(src.execute(f"SELECT * FROM {q} WHERE rowid BETWEEN ? AND ?", (lo, lo + step - 1)))
+        except sqlite3.DatabaseError:
+            for rid in range(lo, lo + step):
+                try:
+                    rows += list(src.execute(f"SELECT * FROM {q} WHERE rowid = ?", (rid,)))
+                except sqlite3.DatabaseError:
+                    continue
+        lo += step
+    return rows
+
+
+def _count(con, table: str) -> int:
+    import sqlite3
+    try:
+        return int(con.execute('SELECT count(*) FROM "' + table.replace('"', '""') + '"').fetchone()[0])
+    except sqlite3.DatabaseError:
+        return -1
+
+
+def repair(path=None, *, force: bool = False, now: datetime | None = None) -> dict:
+    """Rebuild a damaged SMS ledger: copy it aside to <name>.corrupt.<utc>, rebuild with iterdump (else table-by-table salvage), verify
+    PRAGMA quick_check and that every readable stop / DNC row survived, then replace atomically (WAL on). Refuses while the service
+    runs unless force. -> counts and the copy's path."""
+    import contextlib
+    import shutil
+    import sqlite3
+    path = db_path(path)
+    now = now or datetime.now(timezone.utc)
+    if not path.exists():
+        return {"ok": False, "error": f"no database at {path}"}
+    if service_running() and not force:
+        return {"ok": False, "error": f"{SERVICE} is running: sudo systemctl stop {SERVICE} first (or --force)"}
+    stamp = now.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    aside = path.with_name(f"{path.name}.corrupt.{stamp}")
+    shutil.copy2(path, aside)
+    for ext in ("-wal", "-shm"):
+        side = Path(str(path) + ext)
+        if side.exists():
+            shutil.copy2(side, Path(str(aside) + ext))
+    src = sqlite3.connect(f"file:{aside}?mode=ro", uri=True, timeout=30)
+    tmp = path.with_name(f"{path.name}.rebuild.{stamp}")
+    before: dict = {}
+    try:
+        try:
+            tables = [(n, sql) for n, sql in src.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")]
+        except sqlite3.DatabaseError:
+            tables = []
+        if not tables:                                          # the schema itself is unreadable: never replace with an empty file
+            return {"ok": False, "error": "schema unreadable: restore from a backup (nothing replaced)", "corrupt_copy": str(aside)}
+        for name, _ in tables:
+            before[name] = len(_salvage_rows(src, name)) if name in STOP_TABLES else _count(src, name)
+        result: dict = {}
+        for method in ("iterdump", "salvage"):
+            tmp.unlink(missing_ok=True)
+            dst = sqlite3.connect(tmp)
+            try:
+                if method == "iterdump":
+                    try:
+                        dst.executescript("\n".join(src.iterdump()))
+                    except sqlite3.DatabaseError:
+                        continue
+                else:
+                    for name, sql in tables:
+                        if not sql:
+                            continue
+                        dst.execute(sql)
+                        rows = _salvage_rows(src, name)
+                        if rows:
+                            marks = ",".join("?" * len(rows[0]))
+                            dst.executemany('INSERT OR IGNORE INTO "' + name.replace('"', '""') + f'" VALUES ({marks})', rows)
+                    try:
+                        extra = list(src.execute("SELECT sql FROM sqlite_master WHERE type IN ('index','trigger','view') AND sql IS NOT NULL"))
+                    except sqlite3.DatabaseError:
+                        extra = []
+                    for (sql,) in extra:
+                        with contextlib.suppress(sqlite3.DatabaseError):
+                            dst.execute(sql)
+                    dst.commit()
+                dst.execute("PRAGMA journal_mode=WAL")
+                dst.commit()
+                after = {name: _count(dst, name) for name, _ in tables}
+            finally:
+                dst.close()
+            check = quick_check(tmp)
+            lost = [t for t in STOP_TABLES if before.get(t, 0) > 0 and after.get(t, 0) < before.get(t, 0)]
+            result = {"method": method, "check": check, "lost": lost, "after": after}
+            if check == ["ok"] and not lost:
+                break
+    finally:
+        src.close()
+    if not result or result["check"] != ["ok"] or result["lost"]:
+        tmp.unlink(missing_ok=True)
+        why = ("no rebuild succeeded" if not result else "rebuilt copy failed quick_check" if result["check"] != ["ok"]
+               else f"stop rows would be lost: {result['lost']}")
+        return {"ok": False, "error": why, "corrupt_copy": str(aside), "method": (result or {}).get("method", "")}
+    method, after = result["method"], result["after"]
+    os.replace(tmp, path)
+    for ext in ("-wal", "-shm"):
+        Path(str(path) + ext).unlink(missing_ok=True)
+    return {"ok": True, "method": method, "corrupt_copy": str(aside), "tables": after, "stop_rows": {t: after.get(t, 0) for t in STOP_TABLES}}
+
+
 def main(argv=None):
     import argparse
     import sys
     parser = argparse.ArgumentParser(prog="python -m engine.sms_transport")
     parser.add_argument("--pool-status", action="store_true", help="each pool number (last 4 digits) with its cap, brake and strikes")
+    parser.add_argument("--integrity", action="store_true", help="PRAGMA quick_check on the SMS ledger (exit 1 when damaged)")
+    parser.add_argument("--repair", action="store_true", help="rebuild a damaged SMS ledger (keeps a .corrupt copy and every stop row)")
+    parser.add_argument("--force", action="store_true", help="--repair even while the SMS service runs")
+    parser.add_argument("--db", default="", help="the database file (default: the SMS ledger)")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     from core.config import load_dotenv
     load_dotenv()
     now = datetime.now(timezone.utc)
+    if args.integrity:
+        result = quick_check(db_path(args.db or None))
+        print(json.dumps({"db": str(db_path(args.db or None)), "quick_check": result}) if args.json else "\n".join(result))
+        return 0 if result == ["ok"] else 1
+    if args.repair:
+        out = repair(args.db or None, force=args.force, now=now)
+        print(json.dumps(out, indent=2) if args.json else "\n".join(f"{k}: {v}" for k, v in out.items()))
+        return 0 if out.get("ok") else 1
     if args.pool_status or not argv:
         if args.json:
             print(json.dumps(pool_status(now), indent=2))

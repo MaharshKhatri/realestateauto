@@ -528,6 +528,21 @@ def same_thread(left, right):
                 and subject_key(left.subject) == subject_key(right.subject))
 
 
+DECISIONS_KEEP = 3000
+
+
+def decided(st: dict[str, Any], message_id: str | None, what: str, now: datetime) -> None:
+    """v6.8: what the reply engine decided for one message (an outcome code, never message text), so [UNANSWERED] can say why instead
+    of "decided nothing". Bounded to the newest DECISIONS_KEEP entries."""
+    if not message_id:
+        return
+    book = st.setdefault("decisions", {})
+    book[message_id] = {"what": what, "ts": now.astimezone(timezone.utc).isoformat()}
+    if len(book) > DECISIONS_KEEP:
+        for k in sorted(book, key=lambda k: book[k].get("ts") or "")[: len(book) - DECISIONS_KEEP]:
+            book.pop(k, None)
+
+
 def sent_matches(inb, row):
     if len(row) < 3 or inb.sender not in row[1]:
         return False
@@ -1299,7 +1314,7 @@ def check_reply(inb: Inbound, body: str, *, rec: dict[str, Any] | None, io: Any,
     return res
 
 
-_AUDIT_HARD = ("above the ceiling", "already turned down", "funds or a funding partner", "wholesalers")
+_AUDIT_HARD = ("no walker or confirmed slot", "above the ceiling", "already turned down", "funds or a funding partner", "wholesalers")
 
 
 def thread_audit(inb: Inbound, body: str, *, rec: dict[str, Any], io: Any, state: str = "", auto: bool = True) -> tuple[list[str], list[str]]:
@@ -1322,6 +1337,9 @@ def thread_audit(inb: Inbound, body: str, *, rec: dict[str, Any], io: Any, state
         deal = {}
     key = deal_ledger.identifier(street_of(rec, inb) or str(rec.get("street") or ""), state or str(rec.get("state") or "").upper())
     problems = offer_ladder.self_audit(body, deal=deal, rec=rec, ours=ours, theirs=theirs, key=key)
+    from engine import text_rules
+    if text_rules.STRICT_BOOKED and (why := text_rules.booked_claim_problem(body, deal=deal or {"id": key})):
+        problems.append(why)                                           # v6.8: no "walkthrough confirmed" with nothing booked
     if auto:
         return [f"self-audit: {p}" for p in problems], []
     hard = [p for p in problems if any(k in p for k in _AUDIT_HARD)]
@@ -1808,12 +1826,14 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
                     if sweep:
                         audit[acct_id]["closed"] += 1
                     retire_legacy(inb.message_id, "sender suppressed")
+                    decided(st, inb.message_id, "stopped", now)
                     if unattended:
                         from engine import ai_negotiator as ai
                         ai.log_event(st, now, rec, inb, "OPT_OUT_OR_HOSTILE", "stopped")
                     continue
                 if inb.date < baseline:
                     out["old"] += 1                              # before the engine's baseline: already the operator's business
+                    decided(st, inb.message_id, "old", now)
                     continue
                 if sweep and any(m[0] > inb.date and sent_matches(inb, m) for m in sent_cache.get(acct_id, originals)):
                     audit[acct_id]["already_answered"] += 1
@@ -1833,6 +1853,7 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
                         continue
                 if unattended and close_courtesy_thread(inb, core, rec, io, st):
                     retire_legacy(inb.message_id, "courtesy acknowledgment of our closed thread")
+                    decided(st, inb.message_id, "courtesy", now)
                     out["ai_courtesy"] = out.get("ai_courtesy", 0) + 1
                     if sweep:
                         audit[acct_id]["closed"] += 1
@@ -1841,6 +1862,7 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
                     sent_cache[acct_id] = io.sent_messages(acct_id)
                 if any(m[0] > inb.date and sent_matches(inb, m) for m in sent_cache[acct_id]):
                     retire_legacy(inb.message_id, "already answered in Gmail Sent")
+                    decided(st, inb.message_id, "answered", now)
                     out["answered"] += 1                         # the operator (or another session) already wrote back in this mailbox
                     continue
                 key = thread_key(rec, inb)
@@ -1855,6 +1877,7 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
                     verdict = Verdict("AMBIGUOUS", False, [f"they have more than one house with us ({houses}) and the message names none"], verdict.core)
                 if verdict.scenario == "OPT_OUT" and stopped(st_main, inb.sender):
                     out["already_stopped"] += 1                  # the poller already put them on the do-not-contact list: no alert
+                    decided(st, inb.message_id, "stopped", now)
                     continue
                 quoted_stop = triaged.get("quote") or ""
                 explicit_stop = triaged.get("intent") == "opt_out" and bool(
@@ -1868,6 +1891,7 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
                                           reason="hard_stop:engine" if hard_stop else "opt_out:engine", now=now)
                     if hard_stop:
                         out["hard_stops"] = out.get("hard_stops", 0) + 1
+                        decided(st, inb.message_id, "stopped", now)
                         continue
                 if ctl["mode"] == "full_autonomous" and (unattended or not rec.get("ambiguous")):
                     from engine import ai_negotiator as ai       # noqa: PLC0415 - imported late: ai_negotiator imports this module
@@ -1884,6 +1908,7 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
                             item = ai.find_item(queue, partners, rec)
                             if desk_inbound.observe(inb, {**item, **rec}, history, now, triaged=triaged):
                                 out["desk_actions"] = out.get("desk_actions", 0) + 1
+                                decided(st, inb.message_id, "dead_or_withdrawn", now)   # v6.8: a DEAD deal / withdrawn buyer: no answer due
                                 if sweep:
                                     audit[acct_id]["closed"] += 1
                                 continue
@@ -1892,6 +1917,7 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
                     if unattended or ai.available():
                         outcome = ai.handle(inb, rec, verdict, io=io, st=st, st_main=st_main, now=now, rng=rng, queue=queue, partners=partners)
                         out[outcome] = out.get(outcome, 0) + 1
+                        decided(st, inb.message_id, outcome, now)
                         if sweep:
                             if outcome == "ai_escalated":
                                 audit[acct_id]["contract_gates"] += 1
@@ -1916,12 +1942,14 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
                                           "subject": inb.subject, "date": inb.date.isoformat(), "references": inb.references, "street": rec.get("street"),
                                           "send_after": na.utc_iso(now + timedelta(minutes=delay)), "tries": 0, "text": verdict.core[:400]}
                     out["auto_scheduled"] += 1
+                    decided(st, inb.message_id, "ai_scheduled", now)
                 elif verdict.auto_ok:
                     queue_for_approval(inb, verdict, rec, io=io, now=now, mode="shadow", state=rec.get("state"))
                     out["queued_shadow"] += 1
                 else:
                     queue_for_approval(inb, verdict, rec, io=io, now=now, mode="iron", state=rec.get("state"))
                     out["queued_iron"] += 1
+                    decided(st, inb.message_id, "ai_queued", now)
     if hasattr(io, "pending_cursors"):
         for mb, folder, _, _, error in pages:
             key = mb + "|" + folder
