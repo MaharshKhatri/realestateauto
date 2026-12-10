@@ -622,6 +622,10 @@ class ThreadIndex:
                      if not any(na.street_in(a, na.normalize_street(r.get("street"))) for r in houses)]
             if len({house_key(r) for r in houses}) == 1 and not other:   # another address named: their other listing, never guessed
                 return {**houses[-1], "match": "sender_one_house"}
+            live = conversation.single_live_property(inb.sender) if not other else ""     # v6.6: their ONE live property (14 days)
+            on_it = [r for r in houses if live and conversation.prop_key(r.get("street"), r.get("canonical_property_id") or "") == live]
+            if len({house_key(r) for r in on_it}) == 1:
+                return {**on_it[-1], "match": "single_live_property"}
         # Older send logs rarely include a subject, but the physical street must still agree.
         named = [rec for key, recs in self.streets.items() if na.street_in(inb.subject, key)
                  for rec in recs.values() if rec.get("account") in (None, "", inb.mailbox)]
@@ -630,7 +634,7 @@ class ThreadIndex:
         return _ambiguous(named) if named else None
 
 
-NOTICE_DOMAINS = ("dotloop.com",)                            # v6.2c-4: transaction-platform notices: matched by address, never answered
+NOTICE_DOMAINS = ("dotloop.com", "docusign.net", "docusign.com")                            # v6.2c-4: transaction-platform notices: matched by address, never answered
 
 
 def is_notice_sender(sender: str) -> bool:
@@ -1754,6 +1758,7 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
                     conversation.inbound_email(inb, rec, now)            # v6.6: one memory for this person across every mailbox / channel
                 if rec is not None and rec.get("notice"):           # v6.2c-4: a dotloop notice: logged against its deal, never answered
                     out["notices"] = out.get("notices", 0) + 1
+                    out["sign_now"] = out.get("sign_now", 0) + int(conversation.sign_now(inb))     # v6.6: a signing request = [SIGN-NOW] push only
                     continue
                 if rec is None:
                     if (acct_id, inb.message_id) in getattr(io, "thread_errors", ()):

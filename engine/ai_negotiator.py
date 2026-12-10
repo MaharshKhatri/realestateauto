@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from engine import conversation
 from engine import anthropic_client as ac, deal_ledger, deal_signals, media_analyzer, seller_net, zero_reask
 from engine import auto_negotiator as an
 from engine import negotiator_spec as spec
@@ -1497,6 +1498,16 @@ _MEDIA_RECEIPT = re.compile(
     r"CMA|disclosures?|documents?|video|property links?)\b", re.I)
 
 
+NEVER_SILENT = True        # v6.6 Part D (tests written before v6.6 pin it off: tests/conftest.py `_pre_v66_defaults`)
+
+
+def next_line(c) -> str:
+    """v6.6: the one question still worth asking on this property (conversation memory + the deal's facts), else the wrap-up line."""
+    known = c.deal.get("facts") or {}
+    have = {slot for slot, keys in conversation.FACT_KEYS.items() if any(known.get(k) for k in keys)}
+    return conversation.next_step(c.inb.sender, c.street, c.now, known=have) or conversation.WRAP_UP
+
+
 def _has_property_materials(inb, core):
     return bool(inb.property_attachments or media_analyzer.property_links(core) or media_analyzer.LISTING_PHOTOS.search(core))
 
@@ -1636,6 +1647,10 @@ def _fallback(c, verdict, rng, *, always=True):
     from engine import walkthroughs                              # noqa: PLC0415 - walkthroughs reads sms_negotiator, which imports this module
     if walkthroughs.RULE and not c.deal.get("sms_walkthrough_confirmed"):    # v5.7: no in-person time with nobody to walk it
         walk = walkthroughs.walk_ask(c.deal, c.now)
+    if NEVER_SILENT:                                             # v6.6 Part D: no generic walkthrough ask; the next unanswered fact instead
+        walk = next_line(c)
+        media = media and conversation.media_in(c.inb, c.core)   # "property materials" only when they really sent some
+        backup = backup and conversation.says_under_contract(c.core)
     numbers, action = [], "SEND_PRICE_FREE_REPLY"
     wanted = _working_counter(c, price or known.get("price_floor")) if ready else None
     if wanted and deal_signals.price_block(c.deal, wanted):    # v5.6: a short sale: never under (or before) the lender's approval
@@ -1687,7 +1702,7 @@ def _fallback(c, verdict, rng, *, always=True):
     elif access:
         if re.search(r"\bvideo\b", c.core, re.I):
             walk = walkthrough_policy_line(c)                 # v6.2c-2: a recorded video, never a live call at a set time
-        reply = f"Thanks for the walkthrough details. {walk}"
+        reply = f"Thanks for the access details. {walk}" if NEVER_SILENT else f"Thanks for the walkthrough details. {walk}"
     elif verdict.scenario in ("NO_ASSIGNMENTS", "POF_REQUEST", "TITLE_LIEN"):
         reply = an.compose(verdict.scenario, state=c.state, first=first, street=c.street).split("\n\n", 1)[1]
     elif deal_ledger.CALL.search(c.core):
@@ -1983,6 +1998,10 @@ def _deliver(c: Ctx, text: str, raw_body: str, numbers: list[int], action: str, 
     if not auto:
         if c.mode in LIVE_MODES:
             log_event(c.st, c.now, c.rec, c.inb, intent, "reply_blocked", note=why)
+            if NEVER_SILENT:                                           # v6.6 Part D: never "decided nothing": the draft waits for the operator
+                to_approval(c.inb, verdict, c.rec, io=c.io, now=c.now, why=f"not automatic in {c.mode}: {why}", st=c.st, intent=intent,
+                            body_core=text, extra={"action": action, "intent": intent, "mode": c.mode, "why_not_automatic": why})
+                return "ai_queued"
             return "ai_blocked"
         extra = {"action": action, "intent": intent, "mode": c.mode, "gates": ",".join(g["code"] for g in (v.gates if v else [])), "why_not_automatic": why}
         to_approval(c.inb, verdict, c.rec, io=c.io, now=c.now, why=f"AI draft ({action}): {why}", st=c.st, intent=intent, body_core=text, extra=extra)
@@ -2003,6 +2022,8 @@ def _deliver(c: Ctx, text: str, raw_body: str, numbers: list[int], action: str, 
             first = an.first_name(c.inb.sender_name or c.rec.get("agent_name") or "")
             if c.track == "buyer_partner":
                 step = "Reply with your preferred channel for deal sheets."
+            elif NEVER_SILENT:                                         # v6.6 Part D: the one question still worth asking, from the memory
+                step = next_line(c)
             else:
                 when = walkthrough_time(c.now, {**c.deal, **c.item, "state": c.state})
                 step = f"Would {when} work for a walkthrough?"
@@ -2011,7 +2032,8 @@ def _deliver(c: Ctx, text: str, raw_body: str, numbers: list[int], action: str, 
                     step = walkthroughs.walk_ask(c.deal, c.now)
             reduced = f"Hi {first},\n\n{step}"
             if distinct_questions(reduced, c.history, known) != reduced:
-                reduced = f"Hi {first},\n\nPlease keep me in mind as a backup for a quick as-is cash close."
+                reduced = (f"Hi {first},\n\n{conversation.WRAP_UP}" if NEVER_SILENT
+                           else f"Hi {first},\n\nPlease keep me in mind as a backup for a quick as-is cash close.")
             numbers, action = [], "SEND_PRICE_FREE_REPLY"
         if reduced != text:
             text = raw_body = reduced
