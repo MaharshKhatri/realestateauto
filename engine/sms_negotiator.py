@@ -302,7 +302,7 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
     try:
         result = llm_router.call(job=ac.SMS_REPLY_JOB, group=ac.SMS_REPLY_GROUP, system=llm_router.system_block(instructions),
                                  messages=[{"role": "user", "content": ac.untrusted("SMS briefing", payload, cap=len(payload))}],
-                                 max_tokens=llm_router.tokens("reply", 600), timeout=18, retries=0, now=now, allow_provider_fallbacks=False,
+                                 max_tokens=max(llm_router.tokens("reply", 600), REDRAFT_MAX_TOKENS), timeout=18, retries=0, now=now, allow_provider_fallbacks=False,
                                  deal=full_deal, priced=bool(reply.counter or reply.offer_price), legacy=(ac.SONNET, ac.HAIKU))
     except ac.BudgetExceeded as exc:
         LOGGER.warning("SMS model unavailable: %s", exc.kind)
@@ -336,7 +336,7 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
 
     def attempt(model_id, notes, _i):
         res = redraft.call(system=llm_router.system_block(instructions), group=ac.SMS_REPLY_GROUP, model=model_id, now=now, timeout=18,
-                           max_tokens=llm_router.tokens("reply", 600),
+                           max_tokens=max(llm_router.tokens("reply", 600), REDRAFT_MAX_TOKENS),
                            user=ac.untrusted("SMS briefing", payload, cap=len(payload)) + "\n\n" + notes)
         return strip_repeats(str(getattr(res, "text", "") or "").strip(), history)
 
@@ -916,6 +916,7 @@ def _echo(gateway, message):
     return any(row["direction"] == "out" and _norm(row["body"]) == said for row in history)
 
 
+REDRAFT_MAX_TOKENS = 1500   # v6.8: 400-600 cut Sonnet off ("api:truncated")
 POLITE_CLOSE = True   # v6.8: "She's not interested" gets one short gracious reply, then the deal is closed
 
 

@@ -114,12 +114,18 @@ def enabled(now: datetime | None = None) -> bool:
         return False
 
 
+TRUNCATION_RETRY = True   # v6.8 (Dec 10, Gipsy: "redraft api:truncated" ended the loop): a cut-off draft moves to the next model
+
+
 def feedback(reasons: Iterable[str]) -> str:
     rows = [str(r).strip() for r in reasons if str(r or "").strip()]
     listed = "; ".join(f"({i}) {r}" for i, r in enumerate(dict.fromkeys(rows), 1)) or "(1) it did not pass the send checks"
     return ("Your previous draft was refused because: " + listed + ". Write a new one that fixes every reason and still answers "
             "their latest message. Never add a dollar figure the briefing does not give you, never claim a meeting, a booked walkthrough, "
-            "funds, a license or a partner that is not on record, and never repeat a sentence already sent.")
+            "funds, a license or a partner that is not on record, and never repeat a sentence already sent."
+            + (" Do NOT ask for photos, pictures or a video: the listing already shows them. Ask what the listing can't answer "
+               "(vacant or occupied, the seller's timeline, the seller's net, roof / furnace / water-heater ages)."
+               if any("photo" in r.lower() or "video" in r.lower() for r in rows) else ""))
 
 
 def run(*, first_reasons: Iterable[str], attempt: Callable[[str, str, int], Any], check: Callable[[Any], Iterable[str]],
@@ -140,6 +146,9 @@ def run(*, first_reasons: Iterable[str], attempt: Callable[[str, str, int], Any]
             break
         except (ac.ApiError, OSError, ValueError, KeyError, TypeError) as exc:
             out.error = "api:" + str(getattr(exc, "kind", "") or type(exc).__name__)
+            if TRUNCATION_RETRY and getattr(exc, "kind", "") in ("truncated", "max_tokens"):
+                last = list(last) + ["the reply was cut off: write it in 1 to 3 short sentences"]   # v6.8: try the next model
+                continue
             break
         try:
             why = ["empty draft"] if cand is None or (isinstance(cand, str) and not cand.strip()) else [str(w) for w in check(cand) if w]

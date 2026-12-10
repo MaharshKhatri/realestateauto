@@ -135,3 +135,18 @@ def test_operator_texts_are_not_held_behind_other_replies():
 
 def test_an_answer_that_already_went_returns_at_once_instead_of_waiting_for_the_slot():
     assert '"delivered"' in inspect.getsource(sms_transport.send_reply)
+
+
+def test_a_truncated_redraft_moves_on_to_the_next_model(monkeypatch):
+    from engine import anthropic_client as ac, redraft
+    monkeypatch.setattr(redraft, "enabled", lambda now=None: True)
+    calls = []
+
+    def attempt(model, notes, i):
+        calls.append(notes)
+        if i == 0:
+            raise ac.ApiError("cut off", kind="truncated")
+        return "Thanks, that's helpful. Is it vacant or occupied right now?"
+    out = redraft.run(first_reasons=["asks for photos or a video the listing already shows"], attempt=attempt, check=lambda c: [],
+                      now=NOW, model_ids=("m1", "m2"))
+    assert out.text and len(calls) == 2 and "cut off" in calls[1] and "Do NOT ask for photos" in calls[0]
