@@ -88,6 +88,9 @@ def forbids_assignment(text: str) -> bool:
     return False
 
 
+QUIET_UNTIL_ACCEPTED = True   # v6.8: the [APPROVE-CONTRACT] double-close mail waits for a seller acceptance
+
+
 def flag_no_assignment(deal_id: str, label: str, words: str = "") -> bool:
     """One [APPROVE-CONTRACT] mail per deal: the seller side forbids assignment, so the deal is a double close only, by hand."""
     from engine import desk_alerts
@@ -272,10 +275,12 @@ def tick(now: datetime, *, dry: bool = False) -> dict[str, int]:
             continue
         updates: dict[str, Any] = {}
         if deal.get("no_assignment") and not deal.get("no_assignment_flagged"):
-            if not dry:
+            if not dry and (deal.get("accepted_at") or not QUIET_UNTIL_ACCEPTED):   # v6.8 (Dec 10, Queen City): a pass never mails;
+                                                                                     # the double-close warning comes with an acceptance
                 flag_no_assignment(key, _label(deal), deal.get("no_assignment_words", ""))
-            updates["no_assignment_flagged"] = now.isoformat()
-            counts["double_close_flags"] += 1
+            if deal.get("accepted_at") or not QUIET_UNTIL_ACCEPTED:
+                updates["no_assignment_flagged"] = now.isoformat()
+                counts["double_close_flags"] += 1
         if deal.get("accepted_at") and not deal.get("emd_decided"):
             counts["acceptances"] += 1
             row = record_acceptance(key, deal.get("accepted_price") or 0, now, label=_label(deal), state=str(deal.get("state") or "")) \

@@ -184,3 +184,22 @@ def test_an_operator_draft_checked_by_sms_send_never_trips_auto_loi(monkeypatch)
 def test_a_deflected_net_question_is_never_asked_again(deflection):
     assert text_rules.asked_net([], [deflection])
     assert not text_rules.asked_net([], ["It's vacant and the roof is new"])
+
+
+def test_a_promise_gets_a_short_ack_first_and_the_spent_net_question_never():
+    inbound = "great, I'll get over there before 11am tomorrow and get it to you"
+    out = text_rules.fallback_texts({"stage": "CONDITION_KNOWN"}, inbound, ours=["What would the seller need to net on an as-is cash close?"])
+    assert out[0] == text_rules.ACK_TEXT
+    assert not any(text_rules.NET_ASK.search(t) for t in out)
+    assert not text_rules.needs_only_ack("Is it still available?") and not text_rules.needs_only_ack("He wants $90k, thanks")
+
+
+def test_a_no_assignment_pass_never_mails_a_contract_alert(monkeypatch):
+    from engine import money_safety
+    sent = []
+    monkeypatch.setattr(money_safety, "flag_no_assignment", lambda *a, **k: sent.append(a) or True)
+    deal = {"id": "q1", "street": "1 Example St", "stage": "CONDITION_KNOWN", "no_assignment": True}
+    monkeypatch.setattr(deal_ledger, "doc", lambda: {"deals": {"q1": deal}})
+    monkeypatch.setattr(money_safety, "record_acceptance", lambda *a, **k: {"deferred": False}, raising=False)
+    money_safety.tick(NOW, dry=False)
+    assert sent == []
