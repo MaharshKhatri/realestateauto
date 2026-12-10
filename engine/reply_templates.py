@@ -14,7 +14,7 @@ only when a cash buyer in that metro is on file: engine/walkthrough_policy):
   PLAIN_NO                         polite close; the deal is dead and nothing follows
   STOP / THANKS                    no reply ("")
   POF                              the v5.8 proof-of-funds sentence (never a cash / funds claim)
-  EMD_QUESTION                     $500 under $150,000, $1,000 from $150,000, to title within 3 business days, refundable during the 10-business-day inspection
+  EMD_QUESTION                     $250, to title within 3 business days, refundable during the 10-business-day inspection
   CALL_ME                          human_copy.busy_line() + one question; the caller records a calls_owed entry (Template.call_owed)
   WALKTHROUGH                      a recorded phone video, or our cash buyer on the lockbox
   BUY_BOX                          the fixed price-free first-look answer to a buyer's buy box
@@ -36,9 +36,9 @@ INTENTS = ("STILL_AVAILABLE", "OFFER_REQUEST", "PHOTOS_RECEIVED", "PRICE_DROP", 
            "CALL_ME", "WALKTHROUGH", "BUY_BOX", "THANKS")
 SILENT = frozenset({"STOP", "THANKS"})
 PRICED_SCENARIOS = frozenset({"PRICE_FLOOR", "SELLER_ACCEPTED", "COUNTER", "ACCEPT"})
-EMD_TEXT = ("The earnest money is $500 under $150,000 and $1,000 from $150,000, paid to the title company within 3 business days and fully "
-            "refundable during the 10-business-day inspection.")
-EMD_AMOUNTS = {500, 1000, 150000}
+EMD_TEXT = ("The earnest money is $250, paid to the title company within 3 business days and fully refundable during the "
+            "10-business-day inspection.")
+EMD_AMOUNTS = {250}
 BACKUP_DAYS = 12
 
 _MONEY = re.compile(r"\$\s?\d[\d,]*(?:\.\d+)?\s*[kKmM]?\b|\b\d{2,3}(?:\.\d)?\s?[kK]\b|\b\d{1,3}(?:,\d{3})+\b")

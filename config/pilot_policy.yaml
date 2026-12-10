@@ -19,8 +19,8 @@ capital: 1500                             # liquid capital for the sprint
 
 # Earnest money: refundable, the small amount under break_price (the contract price), the large one at or above it.
 emd:
-  small: 500
-  large: 1000
+  small: 250                              # operator 2026-12-10: $250 refundable on every deal (was 500 / 1,000)
+  large: 250
   break_price: 150000
   due_business_days: 3                    # wired to the named title company within 3 business days of the Effective Date
   refundable_inspection_business_days: 10 # 100% refundable during the 10-business-day inspection contingency

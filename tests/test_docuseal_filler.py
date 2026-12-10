@@ -320,7 +320,7 @@ def test_the_payload_carries_the_policy_and_the_contract_dates():
     assert p["Property Address"] == p["Property Address Page 2"] == "123 Example St, Exampleville, OH 45999"
     assert p["02:Property Address"] == "123 Example St" and p["City County State and ZIP"] == "Exampleville, Hamilton County, OH 45999" and p["County"] == "Hamilton"
     assert p["Record Owners"] == p["Seller Legal Name"] == "Test Seller and Sample Seller" and p["Delivery Seller Email"] == "seller@example.com"
-    assert p["Purchase Price"] == 140000 and (p["EMD 500"], p["EMD 1000"], p["Original Deposit"]) == (True, False, 500)
+    assert p["Purchase Price"] == 140000 and (p["EMD 500"], p["EMD 1000"], p["Original Deposit"]) == (False, False, 250)   # $250 since 2026-12-10: no box on the template
     assert p["Title Company"] == "Example Title LLC" and p["Title Company and Escrow Contact"] == "Example Title LLC, Test Agent"
     assert p["Title Email"] == p["Delivery Title Email"] == "title@example-title.com"
     assert (p["Purchase Agreement Effective Date"], p["Inspection Deadline"], p["Transaction Deadline"], p["Closing Date"]) == \
@@ -331,9 +331,9 @@ def test_the_payload_carries_the_policy_and_the_contract_dates():
     assert (p["Assignment Fee"], p["Assignee Deposit"], p["Applicable Disclosures"]) == (6000, 2500, cb.STATE_DISCLOSURES["OH"])
     assert p["_facts"] == {"deal_id": "TEST-OH-1", "state": "OH", "structure": {"purchase": True, "assignment": True, "jv": False}, "effective_date": "2026-11-18",
                            "anticipated_effective_date": "2026-11-18", "inspection_deadline": "2026-12-03", "kill_switch_date": "2026-12-01",
-                           "closing_date": "2026-12-09", "closing_date_source": "rule", "emd": 500, "business_day_calendar": cb._calendar()[1]}
-    assert p["_warnings"] == []
-    assert cb.build_docx_payload(oh_deal(price=150000))["EMD 1000"] is True and cb.build_docx_payload(oh_deal(price=149999))["EMD 500"] is True
+                           "closing_date": "2026-12-09", "closing_date_source": "rule", "emd": 250, "business_day_calendar": cb._calendar()[1]}
+    assert [w for w in p["_warnings"] if "has no checkbox" not in w] == []
+    assert cb.build_docx_payload(oh_deal(price=150000))["Original Deposit"] == 250 == cb.build_docx_payload(oh_deal(price=149999))["Original Deposit"]
     for key in ("Seller Condition Disclosure Addendum", "Legal Description Exhibit A", "Notice Delivery Date", "Escrow File Number"):
         assert key not in p, key                                                                                # never guessed: left for the operator
 
@@ -350,7 +350,7 @@ def test_a_deal_closing_date_wins_and_is_checked():
     p = cb.build_docx_payload(oh_deal(closing_date="2026-11-30"))                                       # 12 days out, before the inspection deadline
     assert p["Closing Date"] == "2026-11-30" and p["_facts"]["closing_date_source"] == "deal"
     assert any("outside the 14-21-day window" in w for w in p["_warnings"]) and any("cuts the inspection period short" in w for w in p["_warnings"])
-    assert cb.build_docx_payload(oh_deal(closing_date="2026-12-08"))["_warnings"] == []
+    assert [w for w in cb.build_docx_payload(oh_deal(closing_date="2026-12-08"))["_warnings"] if "has no checkbox" not in w] == []
     assert any("not a business day" in w for w in cb.build_docx_payload(oh_deal(closing_date="2026-12-05"))["_warnings"])
 
 
@@ -360,7 +360,7 @@ def test_indiana_answers_come_from_the_deal_and_are_never_guessed():
     assert (p["Indiana Solicitation Disclosure Given"], p["Indiana Solicitation Disclosure Date"], p["Indiana No Change"], p["Indiana Change Notice Attached"]) == \
            (True, "2026-12-15", True, False)
     assert p["Indiana Change Notice Date"] == "" and p["Indiana Expected Purchaser Legal Name"] == "" and p["Indiana Reviewed Exemption"] is False
-    assert p["County"] == "Marion" and p["EMD 1000"] is True and p["Applicable Disclosures"] == cb.STATE_DISCLOSURES["IN"]
+    assert p["County"] == "Marion" and p["EMD 1000"] is False and p["Applicable Disclosures"] == cb.STATE_DISCLOSURES["IN"]
     bare = cb.build_docx_payload(in_deal())
     for key in ("Indiana Solicitation Disclosure Given", "Indiana No Change", "Indiana Expected Purchaser Legal Name"):
         assert key not in bare, key
@@ -477,7 +477,7 @@ def test_an_ohio_assignment_packet_has_01_to_04_private_and_a_manifest(tmp_path)
     manifest = json.loads((folder / "manifest.json").read_text())
     assert manifest["facts"]["kill_switch_date"] == "2026-12-01" and manifest["skipped"] == res["skipped"]
     two = manifest["files"]["02-as-is-cash-purchase-agreement.docx"]
-    assert two["filled"] == ["Property Address", "Purchase Price", "Closing Date"] and two["checkboxes"] == {"EMD 500": True, "EMD 1000": False}
+    assert two["filled"] == ["Property Address", "Purchase Price", "Closing Date"] and two["checkboxes"] == {"EMD 500": False, "EMD 1000": False}
     assert two["missing"] == ["Buyer Email"] and two["blank"] == ["Seller 1 Signature (Seller)"] and two["template"].endswith(f"-docuseal-{HEX}.docx")
     assert manifest["files"]["04-cancellation-release-emd-refund.docx"]["missing_required"] == ["Notice Delivery Date"]
     text = (folder / "manifest.json").read_text()

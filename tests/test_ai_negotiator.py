@@ -1016,7 +1016,7 @@ def test_ready_to_sign_packet_prices_at_their_number_and_carries_the_class_break
     (subj, text), = [m for m in io.selfmail if m[0].startswith("[READY-TO-SIGN]")]
     assert subj == f"[READY-TO-SIGN] {STREET}, Exampleville MI: $70,000 (pool3)"
     for needle in ("The seller will take $70,000. Please send the contract.", "PRICE: $70,000", "ASK: $100,000", "ARV: $200,000", "REHAB: $40,000", "BUYER MAX: $100,000", "FEE IF ASSIGNED AT BUYER MAX: $30,000",
-                   "21 Sample Rd $148,000 (2026-09, 0.4 mi)", "TERMS TO WRITE", "$500 refundable EMD under $150,000 or $1,000 at $150,000+", "within 3 business days of the Effective Date",
+                   "21 Sample Rd $148,000 (2026-09, 0.4 mi)", "TERMS TO WRITE", "$250 refundable EMD", "within 3 business days of the Effective Date",
                    "10-business-day inspection contingency", "MI counter: 0 of 4", "engine.mi_deal_counter --record",
                    "TOP BUYERS ON FILE: Sam Buyer, Sam Buyer LLC (Exampleville)", ai.mod.HOLDING_REPLY):
         assert needle in text, needle
