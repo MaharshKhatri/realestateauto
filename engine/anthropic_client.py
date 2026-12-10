@@ -121,6 +121,19 @@ def has_key() -> bool:
     return api_key().startswith("sk-ant-")
 
 
+def ai_live(now: datetime | None = None) -> bool:
+    """v6.2 step 7: may any AI call be made at all? A key, and the promotional sprint not over (CREDITS_EXPIRE) unless the operator opted
+    in to the purchased balance. After the cutoff every caller takes its code-only path (comps ARV + the code ladder, template replies)
+    as the normal path, not as a per-reply failure: no [AI-BUDGET] alert for each message."""
+    return has_key() and ai_window(now)
+
+
+def ai_window(now: datetime | None = None) -> bool:
+    """Before the credit cutoff, or after it with the purchased balance opted in (the date half of `ai_live`)."""
+    now = now or datetime.now(timezone.utc)
+    return now.astimezone(ET) < CREDITS_EXPIRE or purchased_allowed()
+
+
 def redact(text: str) -> str:
     key = api_key()
     out = text.replace(key, "***") if key else text

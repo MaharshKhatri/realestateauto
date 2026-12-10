@@ -444,7 +444,8 @@ def apply_message(deal, *, who, role, text, message_id, now, thread=None, author
     if not message_id or message_id in deal.setdefault("observed", {}):
         return
     deal["observed"][message_id] = now.isoformat()
-    text = clean(text)
+    from engine import hot_reply_alerts                              # v6.2 step 3f: a broker's legal footer never sets a stage
+    text = clean(hot_reply_alerts.strip_boilerplate(text))
     who = who.strip().lower()
     participants = deal.setdefault("buyers", {})
     f = deal.setdefault("facts", {})

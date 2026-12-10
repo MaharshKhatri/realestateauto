@@ -659,7 +659,9 @@ def dispatch_metro_buyer_blast(deal_id, now, *, accepted=False):
                        if row.get("state") == deal.get("state")]
     found = []
     for email, buyer in contacts.items():
+        from engine import listing_agents                  # v6.2 step 3e: no listing agent of any active deal gets a buyer blast
         if (buyer.get("do_not_contact") or email == str(deal.get("agent_email") or "").casefold()
+                or listing_agents.is_listing_agent(email) or listing_agents.is_listing_agent(buyer.get("phone"))
                 or na.suppression_reason(email, now)):
             continue
         if not any(row["id"] == deal_id for row in matching_buyer_deals(reference_deals, buyer, "", contact=email)):

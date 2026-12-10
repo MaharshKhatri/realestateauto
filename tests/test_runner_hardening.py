@@ -490,7 +490,10 @@ def test_status_prints_one_table_row_per_mailbox(na, monkeypatch, capsys):
                                                      "ambiguous", "writer_host", "health"]
     assert sum(1 for ln in out.splitlines() if ln.startswith(("operator ", "pool1 "))) == 2
     rows = {r["id"]: r for r in na.status_rows(na.load_state(), SAT + timedelta(minutes=5))}
-    assert rows["primary"]["eligible"] == 1 and rows["primary"]["held"] == 1 and rows["pool1"]["ambiguous"] == 1 and rows["primary"]["last_smtp_accept"] == "Sat 09:00"
+    assert rows["primary"]["eligible"] == 1 and rows["pool1"]["ambiguous"] == 1 and rows["primary"]["last_smtp_accept"] == "Sat 09:00"
+    # v6.2 step 5: the held column is per mailbox and never blocks; the operator's queue hold prints once under the table
+    assert rows["primary"]["held"] == 0 and na.status_report(na.load_state(), SAT + timedelta(minutes=5))["operator_held"] == 1
+    assert "queue holds (operator): 1 items" in out
 
 
 # -- (g) pushes, the dead-man's switch and the Mac watchdog -------------------------------------------------------------------------------

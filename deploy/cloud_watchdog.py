@@ -180,7 +180,8 @@ def capacity_problems(snapshot: dict[str, Any], now: datetime) -> list[Problem]:
             why = f" ({health})" if health != "ok" else ""
             out.append(Problem(f"under-capacity:{r.get('id')}",
                                f"mailbox {r.get('id')} has sent {used} of its {cap} in 24 hours at {n:%I:%M %p} ET with {eligible} items eligible in "
-                               f"the queue{why}: check its pause, gap and the sender log"))
+                               f"the queue{why}: " + ("; ".join(r.get("skips") or []) or "check its pause, gap and the sender log")
+                               + " (national_autopilot.py --fill-report)"))
     return out
 
 

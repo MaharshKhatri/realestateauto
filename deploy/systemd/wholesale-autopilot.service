@@ -29,11 +29,13 @@ ExecStartPre=/bin/sh -c 'if [ -e @HOME@/realestateauto/data/MAC_ACTIVE ]; then e
 # The sender daemon itself starts the 6:30 AM sniper, the 6:35 PM digest and the reply engine (mail_hub.py --auto-run every 3 minutes, which sends the 6:45 PM
 # [AI-DIGEST]): there are no separate timers for them, so nothing runs twice.
 # The sender prints to stdout only. tee keeps the same lines in the journal AND in logs/national_autopilot.log (like the Mac's StandardOutPath).
-# pipefail makes the pipeline fail when python fails, so Restart=on-failure sees it. (launchd's --start-at 2026-11-21T08:30 is long past and is not carried over.)
-ExecStart=/bin/bash -c 'set -o pipefail; @HOME@/realestateauto/.venv/bin/python @HOME@/realestateauto/scripts/national_autopilot.py --daemon 2>&1 | tee -a @HOME@/realestateauto/logs/national_autopilot.log'
+# v6.2 step 4: bash EXECs python (python is the main PID, so KillMode=mixed sends SIGTERM to it, not to bash); the exit status is python's. (launchd's --start-at 2026-11-21T08:30 is long past and is not carried over.)
+ExecStart=/bin/bash -c 'exec @HOME@/realestateauto/.venv/bin/python @HOME@/realestateauto/scripts/national_autopilot.py --daemon > >(tee -a @HOME@/realestateauto/logs/national_autopilot.log) 2>&1'
 Restart=on-failure
 RestartSec=15
-TimeoutStopSec=60
+TimeoutStopSec=90
+KillMode=mixed
+KillSignal=SIGTERM
 MemoryMax=2G
 Nice=5
 NoNewPrivileges=true

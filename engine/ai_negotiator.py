@@ -1403,8 +1403,8 @@ def llm_mode() -> str:
     return an.control()["llm_mode"]
 
 
-def available() -> bool:
-    return ac.has_key() and llm_mode() != "off"
+def available(now: datetime | None = None) -> bool:
+    return ac.ai_live(now) and llm_mode() != "off"
 
 
 def _context(inb: an.Inbound, rec: dict[str, Any], verdict: an.Verdict, *, io: Any, st: dict[str, Any], st_main: dict[str, Any], now: datetime, queue: list[dict[str, Any]],
@@ -1458,9 +1458,14 @@ def _working_counter(c, seller_price=None):
     if named_buyer_max and named_buyer_max > 0:
         buyer_max = min(buyer_max, named_buyer_max)
     from engine import offer_ladder                                    # v5.9: the self-audit checks the counter against this same buyer max
-    offer_ladder.remember(deal_ledger.identifier(c.street or "", c.state or ""), buyer_max)
+    _key = deal_ledger.identifier(c.street or "", c.state or "")
+    buyer_max = offer_ladder.remember(_key, buyer_max, c.deal or None)  # v6.2 step 3d: never raised after a number went out
     target = _num(c.item.get("assignment_target") or c.deal.get("assignment_target")) or CEIL_GAP
     limits = [x for x in (stated, ask, _num(inputs["operator_ceiling"])) if x]
+    if offer_ladder.NEXT_RUNG_CHECK:                                   # v6.2 step 3d: the counter is the next rung, never past it
+        rung = offer_ladder.next_rung(c.deal or {}, key=_key)
+        if rung is not None:
+            limits.append(rung)
     ceiling = min(buyer_max - min(15_000, max(5000, target)), *limits) if limits else buyer_max - min(15_000, max(5000, target))
     counter = floor_to(ceiling, ROUND_TO)
     previous = thread_ladder(c.st, c.key, c.item)
@@ -1783,7 +1788,7 @@ def handle(inb: an.Inbound, rec: dict[str, Any], verdict: an.Verdict, *, io: Any
             first = an.first_name(inb.sender_name or "")
             body = an.TEMPLATES["ATTACHMENT_RECEIVED"](first, c.street, c.state)
             return _deliver(c, body, body, [], "SEND_PRICE_FREE_REPLY", "ATTACHMENT_SENT", rng, verdict, decision=None, v=None)
-        if not available():
+        if not available(now):                                   # v6.2 step 7: no key, AI off, or the credit sprint is over
             return _fallback(c, verdict, rng)
         ok13, _c13, d13 = v13_budget(now)
         if not ok13:

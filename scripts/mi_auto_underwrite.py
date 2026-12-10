@@ -1298,6 +1298,9 @@ def run(args: argparse.Namespace, *, out: Callable[[str], None] = print, today: 
     if not ac.has_key() and backend is None:
         out("refused: ANTHROPIC_API_KEY is not set (scripts/set_anthropic_key.py)")
         return 2
+    if not ac.ai_live() and backend is None:                       # v6.2 step 7: the refill's comps ARV + the code ladder carry on alone
+        out("refused: the AI credit sprint is over (2026-12-17 6:30 PM ET): listings are priced from comps only (free_lead_sourcing.comps_arv)")
+        return 2
     room = ac.headroom(GROUP)                                     # v6.2: the reply reserves are not underwriting's to spend
     need = p["estimate_usd"]["batch" if args.batch else "standard"]
     out(f"{spend_line()}; this run needs about ${need:.2f}")

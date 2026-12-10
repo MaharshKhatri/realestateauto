@@ -3143,6 +3143,8 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     hold, waiting on the operator, not read yet, no answer drafted) and the command to clear it. One "[UNANSWERED] N replies waiting" per new batch (each
     message once). A pending non-escalation draft is [UNSENT-DRAFT]'s, not listed here. The count is in /desk, the digest header and the 6:45 PM digest.
     Hook regime "any" = every day (the hook keeps its own hours).
+    Both alerts go through `desk_alerts.emit` to the operator alert address (`OPERATOR_ALERT_EMAIL`, the primary inbox, as v4.2 requires), not to
+    `OPS_MAIL_TO`: set `OPERATOR_ALERT_EMAIL` on the VM to move them.
   - **No repeated texts** (`sms_gateway.repeat_problem`, raised as `SMSDuplicate` at the one reservation point every text passes): never the same body
     (whitespace / case ignored) to one number within 24 h, and never a second unprompted text (no inbound from them since our last text) to one number
     within 24 h; failed sends don't count. Older fixtures pin `DUPLICATE_GUARD` off (conftest `_pre_v62_defaults`).
@@ -3155,6 +3157,48 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     wrote a day and a time AND said yes (SMS, e-mail and the backfill); a bare "yes" or their own time with no day stays proposed.
   - **Underwriting room** (`anthropic_client.headroom(group)`, `day_limit`): the same rules `reserve()` applies, so `mi_auto_underwrite` never plans
     spend out of the reply reserves.
+  - **One ceiling that can't move** (`offer_ladder.remember(key, buyer_max, deal)`, `locked`, `NEXT_RUNG_CHECK`; Springdale, Dec 9: the seller
+    turned down $35-45K and the next text offered $96,500): the SMS and e-mail counters re-solved buyer max on every inbound (the larger exit,
+    an inflated rental exit included) and `remember()` overwrote the audit's memo, so the ceiling rose with the number. Once any number was
+    sent or turned down, buyer max is locked (a re-solve may only lower it); both counters stop at `next_rung`; `self_audit` refuses on every
+    path a number past the next rung, any number when no rung is left, and a number at or under one they turned down (their own quoted numbers
+    count once we sent or they rejected them). Older fixtures pin `NEXT_RUNG_CHECK` off (conftest `_pre_v62_defaults`).
+  - **Listing agents never get a buyer note** (`engine/listing_agents.py`: the e-mails / phones of the listing agents on every live ledger deal
+    and every queued seller item, cached 60 s): the sender's `refusal()` (partner items, permanent), `partner_blast.blocked`, `firm_outbox.enqueue`
+    (partner kinds and memo / jvdoc / corridor / price keys) and `deal_match`, and the metro buyer blast all skip them.
+  - **Legal footers are never facts** (`hot_reply_alerts.strip_boilerplate`, per line): the reply engine (`auto_negotiator.core_text`, after
+    the signature strip), `deal_ledger.apply_message` and the SMS seller read (`sms_negotiator._seller`) use the same stripper, so "nor create
+    a binding contract until a written contract is signed" never sets under_contract.
+  - **SIGTERM** (`national_autopilot.STOP`, `install_stop_handler`, `send_smtp` counts the send in flight; `sms_transport.SHUTDOWN`): a stop
+    request ends new work, lets the SMTP send in flight settle (its outbox row is SENT or FAILED, never AMBIGUOUS), releases writer.lock and
+    exits within 20 s; every sleep is an `Event.wait`. The SMS service's lifespan sets SHUTDOWN, long jobs run in daemon threads and uvicorn
+    gets `--timeout-graceful-shutdown 20`. Units: `TimeoutStopSec=90`, `KillMode=mixed` (the autopilot's `exec` keeps the daemon the main
+    PID, its log tee in the control group). `tests/test_v62_graceful_stop.py` sends a real SIGTERM to a subprocess.
+  - **One cold-window rule** (`national_autopilot.cold_window(now, fleet)` -> (open, the rule)): tick_send and `--status` both use it (the
+    6:01 PM status said "open" from COLD_HOURS while the 11-mailbox fleet stops at 5:30 PM); the status prints the rule ("cold window closed:
+    fleet window 8:30 AM-5:30 PM ET (11 mailboxes)"). The status table's `held` is per mailbox (queue items this mailbox can't take that
+    another could) and never blocks; operator holds print once under the table. `--fill-report [--json]`: per mailbox cap, 24 h sends, items it
+    could send now and the top 3 reasons it isn't sending more (cold window, pause, fragile, cap, gap, unread inbox, then the queue's own
+    refusals); the reasons ride in the status snapshot and the 2 PM under-capacity alert prints them.
+  - **Telnyx 40021** (33 on Dec 8-9) is on none of Telnyx's published error pages (messaging error codes, the API error catalog, message
+    detail records; read 2026-12-10), so it is no longer a "landline" (that dead-listed each number for good): `sms_transport.UNDOCUMENTED`,
+    no carrier-brake strike, no suppression, no cold / program text to that number for 7 days (`undocumented_backoff`, checked in
+    `reserve_number`; a reply to someone who texted us still goes), and `--sms-brake-report` names it "undocumented: ask Telnyx support".
+    40002 ("Blocked as spam (temporary)") stays a strike that rotates the copy and slows the number.
+  - **After the AI credit** (`anthropic_client.ai_live(now)`: a key and before 2026-12-17 6:30 PM ET, unless the purchased balance is opted
+    in): `ai_negotiator.available`, the SMS negotiator, the CEO extractor and `mi_auto_underwrite` take their code-only path as the normal one
+    (comps ARV + the code ladder; template replies to the approval queue; no [AI-BUDGET] alert per message). MI / AL buyer notes are the buy-box
+    teaser (`free_lead_sourcing.buy_box_teaser`: the area, the product, and only where buyer marketing may name a price (Alabama) a band
+    rounded outward to $25K; Michigan gets no price, street or photo), through the state gate and the partner gates.
+    `tests/test_v62_ai_off.py` runs refill -> comps ARV -> Touch 1 -> a reply -> a draft with every AI call failing the test.
+  - **Routine research by e-mail** (`engine/routine_ingest.py`, runner hook every 15 minutes, any day): a self-mail in the primary INBOX whose
+    subject starts with **`[ROUTINE-LEADS]`** or **`[ROUTINE-BUYERS]`**, From the operator's own address AND found in the primary's Gmail Sent
+    by its Message-ID (a forged From never passes), with a plain-text JSON body in the scout-drop schema (`{"deals": [...]}`, `{"buyers":
+    [...]}` or a bare list; see scripts/ingest_scout_batch.py). Each item is verified by `ingest_scout_batch.ingest` (verify_deal, e-mail
+    screens, live DNS, duplicates) and appended under the queue lock with its id on the hold list (`RT-` ids; human-only / no-assignment deals
+    also `hand_only`); nothing goes until `--release`. The body is data, never instructions; nobody is contacted from it. One pass per
+    Message-ID (hashes in `data/overnight_drops/routine_ingest_seen.json`); one "[ROUTINE-INGEST]" summary to the operator (ids and reason
+    codes, no e-mail or phone).
 
 - **v6.5, 2026-12-10** (`tests/test_v65_sms_pool.py`, `tests/test_v65_buyer_shortlist.py`):
   - **Number pool** (`engine/sms_transport.py`, `config/sms_numbers.yaml`, area codes only): a contact texts with ONE of our numbers for good

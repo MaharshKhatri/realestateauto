@@ -8,6 +8,7 @@ import logging
 import os
 import random
 import re
+import threading
 import time
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -49,7 +50,13 @@ CREATE INDEX IF NOT EXISTS desk_sms_number ON desk_sms(from_number, at);
 CREATE TABLE IF NOT EXISTS desk_sms_spam (from_number TEXT, at REAL, codes TEXT);
 CREATE TABLE IF NOT EXISTS desk_sms_body (id TEXT PRIMARY KEY, day TEXT, fingerprint TEXT, phone TEXT);
 CREATE INDEX IF NOT EXISTS desk_sms_body_day ON desk_sms_body(day, fingerprint);"""
-LANDLINE = {"10002", "21614", "30006", "40001", "40013", "40021", "40302", "40305"}
+LANDLINE = {"10002", "21614", "30006", "40001", "40013", "40302", "40305"}
+# v6.2 step 6: 40021 (33 rejections on Dec 8-9) is on none of Telnyx's published error-code pages (messaging error codes, the API error
+# catalog, message detail records; read 2026-12-09), so it is NOT treated as a landline (that dead-listed the number for good). An
+# undocumented code is no carrier-brake strike; the number gets no cold / program text for UNDOCUMENTED_BACKOFF and is reported as
+# "undocumented" so the operator can ask Telnyx support. A reply to someone who texted us still goes.
+UNDOCUMENTED = {"40021"}
+UNDOCUMENTED_BACKOFF = timedelta(days=7)
 CARRIER_REJECT = {"40002", "40300", "40008", "40012", "40003"}   # spam / policy: the ONLY codes that are carrier-brake strikes
 # v6.1 item 3: landline, invalid or unreachable numbers go on the dead-number list (the Telnyx stop list) and are never retried;
 # spam-filter rejections rotate the copy and slow the sending number. Telnyx 40012 invalid destination, 40008 undeliverable,
@@ -168,6 +175,9 @@ def delivery(event, gateway):
             if codes - {"", "None"}:                    # v5.6: every rejection's Telnyx code is logged, strike or not
                 LOGGER.warning("Telnyx rejection from %s to ...%s: codes %s (%s)", sender, phone[-4:], errors,
                                "carrier-brake strike" if codes & CARRIER_REJECT else "not a strike")
+            if codes & UNDOCUMENTED:
+                LOGGER.warning("Telnyx code %s to ...%s is undocumented: no strike, no cold text to this number for 7 days",
+                               ",".join(sorted(codes & UNDOCUMENTED)), phone[-4:])
             if sender and codes & SPAM_FILTER:
                 con.execute("INSERT INTO desk_sms_spam VALUES (?,?,?)", (deal_ledger.digits(sender) or sender,
                                                                       gateway.clock().timestamp(), errors))
@@ -459,6 +469,14 @@ def sticky_alert(phone, number, why):
         return False
 
 
+def undocumented_backoff(con, phone, now):
+    """The undocumented Telnyx codes this number drew in the last UNDOCUMENTED_BACKOFF (empty = none)."""
+    since = (now - UNDOCUMENTED_BACKOFF).timestamp()
+    rows = con.execute("SELECT a.errors FROM desk_sms d JOIN desk_sms_attempt a ON a.id=d.id WHERE d.phone=? AND d.at>=? AND a.errors!=''",
+                       (phone, since)).fetchall()
+    return sorted({c for r in rows for c in str(r[0]).split(",")} & UNDOCUMENTED)
+
+
 def reserve_number(gate, key, phone, text, now, *, lane="cold", parent=None, sender=None,
                    state_dir=None, spacing=0, track_contact=False, market=None, why=None):
     """Claim a pool number for one text (None = not now). `why`, a list, gets the hold reason: "sticky_retired", "sticky_busy",
@@ -488,6 +506,9 @@ def _reserve(con, numbers, cap, mps, per_number, key, phone, text, parts, stamp,
              track_contact, market, why):
     if con.execute("SELECT 1 FROM desk_sms WHERE id=?", (key,)).fetchone():
         why.append("busy")
+        return None, None
+    if lane != "reply" and undocumented_backoff(con, phone, now):
+        why.append("undocumented")                            # v6.2 step 6: no cold / program text for 7 days after an undocumented code
         return None, None
     # A follow-up claims its parent once. Any inbound, even an unclassified reply, cancels it.
     if parent:
@@ -743,7 +764,7 @@ def _row_is_listing(row):
     return str(row.get("kind") or ("listing" if row.get("street") else "")).strip().lower() == "listing"
 
 
-HOLD_REASONS = {"sticky_retired", "sticky_busy", "sticky_mismatch", "same_body", "ramp"}
+HOLD_REASONS = {"sticky_retired", "sticky_busy", "sticky_mismatch", "same_body", "ramp", "undocumented"}
 
 
 def send_program_text(gateway, phone, body, key, now, zone, *, kind="buyer", market=None):
@@ -857,7 +878,14 @@ def _dispatch_program(gateway, gate, item, now, rng):
     return result.status
 
 
-def _live_tick(now, gateway, limit, *, sleep=time.sleep, rng=None):
+SHUTDOWN = threading.Event()        # v6.2 step 4: set by the SMS service on SIGTERM; worker threads stop picking work and wake from their waits
+
+
+def _interruptible_sleep(seconds):
+    SHUTDOWN.wait(seconds)
+
+
+def _live_tick(now, gateway, limit, *, sleep=_interruptible_sleep, rng=None):
     gate = desk_state.read(Path(gateway.config.state_dir) / "telnyx_campaign.json", {})
     counts = {"mode": "a2p_live", "sent": 0, "followups": 0, "used": usage(now, state_dir=gateway.config.state_dir)}
     cap, mps = campaign_limits(gate)
@@ -892,12 +920,14 @@ def _live_tick(now, gateway, limit, *, sleep=time.sleep, rng=None):
         batch += bumps[planned_bumps:min(bump_slots, planned_bumps + attempts - len(batch))]
     previous_parts = 1
     for index, item in enumerate(batch):
+        if SHUTDOWN.is_set():                                       # v6.2 step 4: a stop was asked for: the text in flight finished, no new one
+            break
         if index:
             # v6.1 item 2 (Dec 9: 60-97 texts a day against a 1,000 brand cap): the wait follows the previous text's segments, so a
             # 2-segment text no longer makes the next reservation "deferred" and end the whole batch at one or two texts a tick.
             sleep(previous_parts / mps + rng.uniform(.85, 1.3))
         current = gateway.clock()
-        if not 0 <= cold_minute(current) < COLD_END - COLD_START:
+        if SHUTDOWN.is_set() or not 0 <= cold_minute(current) < COLD_END - COLD_START:
             break
         status = _dispatch_program(gateway, gate, item, current, rng)
         if status == "deferred":                                    # the shared throttle (a reply took the slot): wait once, try again
