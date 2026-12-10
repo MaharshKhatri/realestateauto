@@ -4,7 +4,7 @@
     python scripts/sms_send.py --to 5555550123 --body "Correction: the walkthrough is Thursday, not Wednesday." [--deal ID] [--dry-run]
 
 Gates, in order: a valid, non-toll-free number; the global stop lists (internal, Daniel's Law, Telnyx opt-outs); the National DNC hold
-for a listing agent's cell; copy (length / two segments, no em-dash or boilerplate, no claimed funds, partner, license or letter, no
+for a listing agent's cell (not for a reply: they texted us in 30 days, never opted out, not on the DNC table); copy (length / two segments, no em-dash or boilerplate, no claimed funds, partner, license or letter, no
 in-person meeting, no booked walkthrough that isn't in state); with --deal: the state send gate and the v5.9 self-audit (no number above
 the ceiling or one they turned down). Then the program's own sending path: consent (a recorded opt-in or SMS_DIRECT_B2B), the brand cap,
 the 0.25-per-second throttle, the carrier brake and the recipient's quiet hours. Prints one line: SENT / REFUSED <reason>.
@@ -27,7 +27,44 @@ def _digits(phone: str) -> str:
     return d[-10:] if len(d) in (10, 11) and (len(d) == 10 or d.startswith("1")) else ""
 
 
-def check(phone: str, body: str, *, deal: dict | None = None, now: datetime | None = None) -> str:
+REPLY_WINDOW_DAYS = 30
+
+
+def replying_to_inbound(ten: str, now: datetime, state_dir=None) -> bool:
+    """v6.7 (operator yes, 2026-12-10): True when this text answers a live conversation: the number texted us in the last 30 days,
+    never sent STOP or any opt-out, and is not on the gateway's do-not-contact table. Only then does the National DNC hold (a
+    cold-outreach rule, like the transport's cold-only scrub) not apply; the text still leaves from the number they texted
+    (sticky sender). An unreadable ledger keeps the hold (fail closed)."""
+    from datetime import timedelta
+    from engine import sms_transport
+    from engine.sms_gateway import classify_inbound_text
+    if not ten:
+        return False
+    try:
+        with sms_transport.db(state_dir) as con:
+            rows = con.execute("SELECT from_phone, text, received_at FROM inbound").fetchall()
+            dnc = [r[0] for r in con.execute("SELECT phone FROM dnc").fetchall()]
+    except Exception:
+        return False
+    if any(_digits(p) == ten for p in dnc):
+        return False
+    cutoff = now - timedelta(days=REPLY_WINDOW_DAYS)
+    recent = False
+    for frm, text, at in rows:
+        if _digits(frm) != ten:
+            continue
+        if classify_inbound_text(str(text or "")) == "stop":
+            return False
+        try:
+            when = datetime.fromisoformat(str(at).replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        when = when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+        recent = recent or cutoff <= when <= now
+    return recent
+
+
+def check(phone: str, body: str, *, deal: dict | None = None, now: datetime | None = None, state_dir=None) -> str:
     """The reason this text may not go; "" = it may."""
     from engine import free_lead_sourcing as sourcing, national_dnc, offer_ladder, outreach_policy, sms_copy, text_rules
     from engine.human_copy import sanitize_greeting
@@ -54,7 +91,7 @@ def check(phone: str, body: str, *, deal: dict | None = None, now: datetime | No
         return "says a walkthrough is booked but none is in state"
     if deal:
         if (deal.get("agent_phone") and _digits(deal.get("agent_phone")) == ten and national_dnc.SCRUB
-                and national_dnc.status(ten, now) != "clear"):
+                and national_dnc.status(ten, now) != "clear" and not replying_to_inbound(ten, now, state_dir)):
             return "listing agent's cell is not cleared by fresh National DNC data"
         if not outreach_policy.seller_allowed(deal.get("state"), now, attorney_cleared=deal.get("attorney_cleared") is True):
             return f"state gate: {deal.get('state') or 'unknown state'}"
