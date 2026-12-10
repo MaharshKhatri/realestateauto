@@ -26,10 +26,18 @@ def blasts(key: str, deal: dict[str, Any], now: datetime) -> dict[str, int]:
     out = {"blasts": 0, "second_blasts": 0, "list_growth": 0}
     accepted = datetime.fromisoformat(deal["accepted_at"])
     if not deal.get("acceptance_blast_at"):
+        # v6.5: the stored shortlist goes first, at once (no retry wait); the metro blast follows for everyone else. The hourly retry
+        # below only applies when there is no shortlist to send to.
+        from engine import buyer_shortlist
+        try:
+            shortlisted = buyer_shortlist.blast(key, now)
+        except Exception:                                             # noqa: BLE001 - the metro blast still goes
+            shortlisted = 0
         tried = deal.get("acceptance_blast_try")
-        if tried and now - datetime.fromisoformat(tried) < RETRY:      # nobody matched (or the switch is off): try again hourly
+        if not shortlisted and tried and now - datetime.fromisoformat(tried) < RETRY:   # nobody matched (or the switch is off): hourly
             return out
-        if brain.dispatch_metro_buyer_blast(key, now, accepted=True):
+        metro = brain.dispatch_metro_buyer_blast(key, now, accepted=True)
+        if metro or shortlisted:
             out["blasts"] = 1
             _mark(key, acceptance_blast_at=now.isoformat())
         else:

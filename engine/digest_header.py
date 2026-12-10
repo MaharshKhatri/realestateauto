@@ -2,7 +2,7 @@
 
     BUYERS FIRST     deals without a confirmed buyer, buyers per metro against target, inspection days left (engine/buyer_targets)
     MAILBOXES        each mailbox's sends in the rolling 24 hours against its own cap (scripts/national_autopilot.capacity_lines)
-    TEXTS            the day's Telnyx failure codes (engine/sms_transport.failure_codes)
+    TEXTS            the day's Telnyx failure codes (engine/sms_transport.failure_codes) and v6.5's number pool (pool_lines)
     CALLS YOU OWE    every open call request with a one-line script and the deal's numbers (engine/calls_owed)
     UNANSWERED       v6.2: replies waiting 45+ minutes with no answer (engine/unanswered, refreshed every 10 minutes)
     AI BUDGET        v6.2: today's spend by group and the headroom left for replies (engine/anthropic_client.budget_lines)
@@ -21,8 +21,13 @@ ENABLED = True                     # tests that pin an exact digest body turn it
 
 
 def _buyers(now: datetime) -> list[str]:
-    from engine import buyer_targets
-    return buyer_targets.digest_header(now).splitlines()
+    from engine import buyer_shortlist, buyer_targets
+    lines = buyer_targets.digest_header(now).splitlines()
+    try:                                                             # v6.5: per active deal: shortlist, contacted, replied, hours since acceptance
+        return lines + buyer_shortlist.digest_lines(now)
+    except Exception:                                                # noqa: BLE001
+        LOGGER.warning("buyer shortlist lines failed", exc_info=True)
+        return lines + ["Buyer shortlists: unreadable right now"]
 
 
 def _mailboxes(now: datetime) -> list[str]:
@@ -35,10 +40,16 @@ def _texts(now: datetime) -> list[str]:
     from engine import sms_transport
     codes = sms_transport.failure_codes(now)
     if not codes:
-        return ["=== TEXTS === no failed or rejected texts in 24 h"]
-    strikes = sum(n for c, n in codes.items() if c in sms_transport.CARRIER_REJECT)
-    return ["=== TEXTS === failure codes in 24 h: " + ", ".join(f"{c} x{n}" for c, n in sorted(codes.items()))
-            + f" (carrier strikes {strikes})"]
+        head = ["=== TEXTS === no failed or rejected texts in 24 h"]
+    else:
+        strikes = sum(n for c, n in codes.items() if c in sms_transport.CARRIER_REJECT)
+        head = ["=== TEXTS === failure codes in 24 h: " + ", ".join(f"{c} x{n}" for c, n in sorted(codes.items()))
+                + f" (carrier strikes {strikes})"]
+    try:                                                             # v6.5: the number pool, last 4 digits only
+        return head + sms_transport.pool_lines(now)
+    except Exception:                                                # noqa: BLE001
+        LOGGER.warning("text pool lines failed", exc_info=True)
+        return head + ["TEXT NUMBERS: unreadable right now"]
 
 
 def _calls(now: datetime) -> list[str]:

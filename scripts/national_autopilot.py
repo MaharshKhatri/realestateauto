@@ -4942,7 +4942,7 @@ class Caffeine:
 HOOK_MODULES = ("engine/ceo_negotiator.py", "engine/ceo_research_tools.py", "engine/emd_tracker.py", "engine/executive_digest.py",
                 "engine/public_data_enricher.py", "engine/free_lead_sourcing.py", "scripts/sms_followups.py", "engine/priority_directives.py",
                 "engine/money_sheet.py", "engine/desk_digest.py", "engine/money_safety.py", "engine/call_transcripts.py",
-                "engine/buyer_targets.py", "engine/unsent_drafts.py", "engine/unanswered.py")
+                "engine/buyer_targets.py", "engine/unsent_drafts.py", "engine/unanswered.py", "engine/buyer_shortlist.py")
 HOOKS: dict[str, dict[str, Any]] = {
     "brain_30m": {"regime": "business", "every": 30},
     "emd_check": {"regime": "business", "every": 60},
@@ -4959,7 +4959,8 @@ HOOKS: dict[str, dict[str, Any]] = {
     "buyer_targets": {"regime": "business", "every": 10},       # v6.0: buyer hunt + metro targets
     "buyer_targets_night": {"regime": "off", "every": 30},
     "unsent_drafts": {"regime": "business", "every": 10},       # v6.1: [UNSENT-DRAFT] after 30 minutes
-    "unanswered": {"regime": "any", "every": 10},               # v6.2: [UNANSWERED] (the hook itself keeps to reply hours, 8 AM-8 PM every day)
+    "unanswered": {"regime": "any", "every": 10},
+    "buyer_shortlist": {"regime": "business", "every": 5},     # v6.5: warm-deal shortlists, pre-warm, acceptance first wave, [BUYER-SLA]               # v6.2: [UNANSWERED] (the hook itself keeps to reply hours, 8 AM-8 PM every day)
 }
 STRATEGY_WINDOW = timedelta(minutes=90)
 HOOKS_ENABLED = True                    # tests turn it off
@@ -5825,6 +5826,12 @@ def tick_priority_desk(now, st):
         return {}
     result = {"offers": offer_letter.send_pending(now, limit=11)}
     desk_dispatch.reconcile_metro(now)
+    try:                                                        # v6.5: an acceptance's shortlist is staged now, so the metro dispatch
+        from engine import buyer_shortlist                     # below sends its first buyer in this same cycle
+        if (staged := buyer_shortlist.blast_due(now)).get("shortlist_staged"):
+            result["shortlist"] = staged
+    except Exception as exc:                                    # noqa: BLE001 - never stops the sender
+        log(f"buyer shortlist blast failed ({type(exc).__name__})")
     local = now.astimezone(ET)
     if local.weekday() >= 6 or not (8, 30) <= (local.hour, local.minute) < (17, 30):
         return result

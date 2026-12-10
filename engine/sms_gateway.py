@@ -119,6 +119,50 @@ def repeat_problem(db, phone: str, body: str, now: datetime) -> str:
     return ""
 
 
+STICKY_SENDER = True                           # v6.5: one of our numbers per contact; tests written before v6.5 pin it off
+_LIVE_OUT = ("failed", "cancelled", "rejected")
+
+
+def _ts(value) -> float:
+    if value is None:
+        return 0.0
+    if isinstance(value, (int, float)):
+        return float(value)
+    try:
+        return parse_datetime(str(value)).timestamp()
+    except Exception:                                                # noqa: BLE001 - an unreadable stamp never decides
+        return 0.0
+
+
+def sticky_number(db, phone: str) -> str:
+    """v6.5: the pool number this contact texts with: the latest of the number they last texted (inbound.to_phone) and the number we
+    last texted them from (a live outbound row). Empty = no history yet."""
+    best: tuple[float, str] = (0.0, "")
+    queries = (
+        ("SELECT to_phone n, received_at t FROM inbound WHERE from_phone=? ORDER BY received_at DESC LIMIT 1", (phone,)),
+        ("SELECT from_phone n, created_at t FROM outbound WHERE to_phone=? AND status NOT IN (?,?,?) ORDER BY created_at DESC LIMIT 1",
+         (phone, *_LIVE_OUT)),
+    )
+    for sql, args in queries:
+        try:
+            row = db.execute(sql, args).fetchone()
+        except sqlite3.OperationalError:
+            continue
+        if row and row["n"] and _ts(row["t"]) >= best[0]:
+            best = (_ts(row["t"]), row["n"])
+    return best[1]
+
+
+def sticky_problem(db, phone: str, sender: str) -> str:
+    """Why `sender` must not text `phone` (empty = fine): the contact already texts with another of our numbers."""
+    if not STICKY_SENDER:
+        return ""
+    mine = sticky_number(db, phone)
+    if mine and sender and mine != sender:
+        return f"sticky sender: this contact texts with ...{mine[-4:]}, never a second number"
+    return ""
+
+
 class QuietHoursError(SMSError):
     def __init__(self, retry_after: datetime) -> None:
         super().__init__(f"Recipient quiet hours; retry after {retry_after.isoformat()}")
@@ -605,6 +649,16 @@ def _next_allowed_local(
     return target_local.astimezone(UTC), local_date, False
 
 
+def assigned_ok(state_dir: Path | str, number: str) -> bool:
+    """v6.5: False only when the campaign gate lists its assigned numbers and `number` is not one of them (no file / no list = no gate)."""
+    try:
+        gate = json.loads((Path(state_dir) / "telnyx_campaign.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True
+    assigned = {normalize_phone(n) for n in gate.get("assigned_numbers") or () if n}
+    return not assigned or normalize_phone(number) in assigned
+
+
 def campaign_open(state_dir: Path | str) -> bool:
     """False only while the activation checker's gate file says the campaign is not provisioned (no file = no gate)."""
     try:
@@ -855,6 +909,11 @@ class ComplianceLedger:
     def suppressed_phones(self):
         with self._db() as db:
             return {row[0] for row in db.execute("SELECT phone FROM dnc")}
+
+    def sticky_number(self, phone: str) -> str:
+        """v6.5: the pool number this contact texts with ("" = none yet)."""
+        with self._db() as db:
+            return sticky_number(db, normalize_phone(phone))
 
     def get_contact(self, phone: str) -> SMSContact | None:
         phone = normalize_phone(phone)
@@ -1199,6 +1258,9 @@ class ComplianceLedger:
             if DUPLICATE_GUARD and (why := repeat_problem(db, contact.phone, body, now)):       # v6.2 step 3a: no duplicate, one unprompted text per 24 h
                 db.execute("ROLLBACK")
                 raise SMSDuplicate(why)
+            if why := sticky_problem(db, contact.phone, from_number):   # v6.5: a contact never gets texts from two of our numbers
+                db.execute("ROLLBACK")
+                raise SMSPermissionError(why)
 
             consent = db.execute(
                 "SELECT * FROM consent WHERE phone=?", (contact.phone,)
@@ -1567,7 +1629,10 @@ class SMSGateway:
                     business_line=contact.business_line,
                 )
         contact = contact.normalized()
-        sender_raw = from_number or self.config.default_from_number
+        sticky = "" if from_number else (STICKY_SENDER and self.ledger.sticky_number(contact.phone)) or ""
+        if sticky and not assigned_ok(self.config.state_dir, sticky):     # v6.5: never switch numbers silently, never an unassigned one
+            raise SMSPermissionError(f"sticky sender ...{sticky[-4:]} is no longer on the campaign; the text is held")
+        sender_raw = from_number or sticky or self.config.default_from_number
         if not sender_raw:
             raise SMSConfigurationError("A from_number or SMS_FROM_NUMBER is required")
         sender = normalize_phone(sender_raw)
