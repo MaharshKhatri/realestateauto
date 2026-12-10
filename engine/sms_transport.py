@@ -8,6 +8,7 @@ import logging
 import os
 import random
 import re
+import sqlite3
 import threading
 import time
 from dataclasses import replace
@@ -206,6 +207,25 @@ def enqueue_action(deal, action, now):
         data["rows"].append(row)
         desk_state.atomic(sourcing.sms_queue_path(),json.dumps(data))
     return True
+
+
+RELEASE_LOCAL_REFUSALS = True   # v6.8: scripts/sms_send.py could never retry a text whose first try a local gate refused
+
+
+def queued(action_id):
+    """True when this desk action already sits in the SMS queue (enqueue_action returns False for a row it already holds)."""
+    try:
+        return any(r.get("id") == action_id for r in desk_state.read(sourcing.sms_queue_path(), {"rows": []}).get("rows", []))
+    except Exception:                                                     # noqa: BLE001
+        return False
+
+
+def release(key, state_dir=None):
+    """v6.8: give back a reservation that never reached the provider (a local refusal), so the same text can be tried again later."""
+    with db(state_dir) as con:
+        con.execute("DELETE FROM desk_sms WHERE id=? AND COALESCE(provider_id,'')=''", (key,))
+        con.execute("DELETE FROM desk_sms_attempt WHERE id=? AND NOT EXISTS (SELECT 1 FROM desk_sms WHERE id=?)", (key, key))
+        con.execute("DELETE FROM desk_sms_body WHERE id=? AND NOT EXISTS (SELECT 1 FROM desk_sms WHERE id=?)", (key, key))
 
 
 def pool_id(phone, deal_id):
@@ -531,6 +551,21 @@ def reserve_number(gate, key, phone, text, now, *, lane="cold", parent=None, sen
     return picked
 
 
+REPLIES_FIRST = True        # v6.8: a cold / program text waits while an inbound text is being answered (the throughput slot is the reply's)
+REPLY_SLOT_WAIT_SECONDS = 60  # v6.8: was 20 s; a 2-segment text at 0.05 msg/s holds the slot 40 s
+REPLY_WAIT_MINUTES = 30     # an inbound left in pending / processing longer than this (a crashed handoff) no longer holds cold texts
+
+
+def _reply_waiting(con, now, phone=""):
+    """An inbound text from SOMEONE ELSE is waiting for its answer (a text to the person who wrote is that answer)."""
+    cutoff = (now - timedelta(minutes=REPLY_WAIT_MINUTES)).astimezone(timezone.utc).isoformat()
+    try:
+        return con.execute("SELECT 1 FROM inbound WHERE handoff_status IN ('pending','processing') AND received_at>=? "
+                           "AND from_phone<>? LIMIT 1", (cutoff, phone or "")).fetchone() is not None
+    except sqlite3.OperationalError:                                   # no inbound table (a bare test ledger)
+        return False
+
+
 def _reserve(con, numbers, cap, mps, per_number, key, phone, text, parts, stamp, day, now, lane, parent, sender, spacing,
              track_contact, market, why):
     if con.execute("SELECT 1 FROM desk_sms WHERE id=?", (key,)).fetchone():
@@ -556,6 +591,9 @@ def _reserve(con, numbers, cap, mps, per_number, key, phone, text, parts, stamp,
     if track_contact and con.execute("SELECT 1 FROM desk_sms WHERE phone=? AND at>?", (
             phone, stamp - COOLDOWN.total_seconds())).fetchone():
         why.append("busy")
+        return None, None
+    if lane != "reply" and REPLIES_FIRST and _reply_waiting(con, now, phone):
+        why.append("reply_first")                             # v6.8 (Dec 10: 6 replies starved, "reply budget slot temporarily busy")
         return None, None
     last = con.execute("SELECT at,parts FROM desk_sms ORDER BY at DESC LIMIT 1").fetchone()
     if last and last["at"] + last["parts"] / mps + spacing > stamp:
@@ -846,7 +884,10 @@ def send_operator_text(gateway, phone, body, key, now, zone):
         result = gateway.send_sms(contact=contact, body=body, from_number=number, idempotency_key=key, now=now,
                                   timezone_name=str(zone), queue_if_unavailable=False, program=True)
     except SMSError as exc:
-        complete(gateway, key, phone, error=exc, success_time=gateway.clock())
+        if RELEASE_LOCAL_REFUSALS and not isinstance(exc, ProviderError):     # v6.8: refused here, never sent: free the phone+body key
+            release(key, gateway.config.state_dir)
+        else:
+            complete(gateway, key, phone, error=exc, success_time=gateway.clock())
         return "rejected:" + (",".join(sorted(str(c) for c in getattr(exc, "codes", ()))) or type(exc).__name__), number
     complete(gateway, key, phone, result, success_time=gateway.clock())
     return result.status, number
@@ -1025,7 +1066,7 @@ def send_reply(gateway, message, body, *, key, sleep=time.sleep):
         raise RuntimeError("Telnyx campaign throughput is unavailable")
     phone = message.from_phone
     # A short wait for the campaign token is independent of the cold sender's quiet hours and counters.
-    deadline = time.monotonic() + 20
+    deadline = time.monotonic() + REPLY_SLOT_WAIT_SECONDS
     while True:
         if gateway.ledger.is_suppressed(phone):
             return "suppressed", None

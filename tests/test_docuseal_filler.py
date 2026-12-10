@@ -320,7 +320,7 @@ def test_the_payload_carries_the_policy_and_the_contract_dates():
     assert p["Property Address"] == p["Property Address Page 2"] == "123 Example St, Exampleville, OH 45999"
     assert p["02:Property Address"] == "123 Example St" and p["City County State and ZIP"] == "Exampleville, Hamilton County, OH 45999" and p["County"] == "Hamilton"
     assert p["Record Owners"] == p["Seller Legal Name"] == "Test Seller and Sample Seller" and p["Delivery Seller Email"] == "seller@example.com"
-    assert p["Purchase Price"] == 140000 and (p["EMD 500"], p["EMD 1000"], p["Original Deposit"]) == (False, False, 250)   # $250 since 2026-12-10: no box on the template
+    assert p["Purchase Price"] == 140000 and (p["EMD 250"], p["EMD 500"], p["EMD 1000"], p["Original Deposit"]) == (True, False, False, 250)   # $250 since 2026-12-10
     assert p["Title Company"] == "Example Title LLC" and p["Title Company and Escrow Contact"] == "Example Title LLC, Test Agent"
     assert p["Title Email"] == p["Delivery Title Email"] == "title@example-title.com"
     assert (p["Purchase Agreement Effective Date"], p["Inspection Deadline"], p["Transaction Deadline"], p["Closing Date"]) == \
@@ -332,7 +332,7 @@ def test_the_payload_carries_the_policy_and_the_contract_dates():
     assert p["_facts"] == {"deal_id": "TEST-OH-1", "state": "OH", "structure": {"purchase": True, "assignment": True, "jv": False}, "effective_date": "2026-11-18",
                            "anticipated_effective_date": "2026-11-18", "inspection_deadline": "2026-12-03", "kill_switch_date": "2026-12-01",
                            "closing_date": "2026-12-09", "closing_date_source": "rule", "emd": 250, "business_day_calendar": cb._calendar()[1]}
-    assert [w for w in p["_warnings"] if "has no checkbox" not in w] == []
+    assert [w for w in p["_warnings"]] == []
     assert cb.build_docx_payload(oh_deal(price=150000))["Original Deposit"] == 250 == cb.build_docx_payload(oh_deal(price=149999))["Original Deposit"]
     for key in ("Seller Condition Disclosure Addendum", "Legal Description Exhibit A", "Notice Delivery Date", "Escrow File Number"):
         assert key not in p, key                                                                                # never guessed: left for the operator
@@ -350,7 +350,7 @@ def test_a_deal_closing_date_wins_and_is_checked():
     p = cb.build_docx_payload(oh_deal(closing_date="2026-11-30"))                                       # 12 days out, before the inspection deadline
     assert p["Closing Date"] == "2026-11-30" and p["_facts"]["closing_date_source"] == "deal"
     assert any("outside the 14-21-day window" in w for w in p["_warnings"]) and any("cuts the inspection period short" in w for w in p["_warnings"])
-    assert [w for w in cb.build_docx_payload(oh_deal(closing_date="2026-12-08"))["_warnings"] if "has no checkbox" not in w] == []
+    assert [w for w in cb.build_docx_payload(oh_deal(closing_date="2026-12-08"))["_warnings"]] == []
     assert any("not a business day" in w for w in cb.build_docx_payload(oh_deal(closing_date="2026-12-05"))["_warnings"])
 
 
@@ -360,7 +360,7 @@ def test_indiana_answers_come_from_the_deal_and_are_never_guessed():
     assert (p["Indiana Solicitation Disclosure Given"], p["Indiana Solicitation Disclosure Date"], p["Indiana No Change"], p["Indiana Change Notice Attached"]) == \
            (True, "2026-12-15", True, False)
     assert p["Indiana Change Notice Date"] == "" and p["Indiana Expected Purchaser Legal Name"] == "" and p["Indiana Reviewed Exemption"] is False
-    assert p["County"] == "Marion" and p["EMD 1000"] is False and p["Applicable Disclosures"] == cb.STATE_DISCLOSURES["IN"]
+    assert p["County"] == "Marion" and p["EMD 250"] is True and p["Applicable Disclosures"] == cb.STATE_DISCLOSURES["IN"]
     bare = cb.build_docx_payload(in_deal())
     for key in ("Indiana Solicitation Disclosure Given", "Indiana No Change", "Indiana Expected Purchaser Legal Name"):
         assert key not in bare, key
@@ -598,3 +598,13 @@ def test_the_real_templates_fill_completely_into_tmp(tmp_path):
     assert "$750" in "\n".join(texts(built["05"]))
     assert {p.name: sha(p) for p in REAL_TEMPLATES.glob("*.docx")} == hashes
     assert files_under(tmp_path) == files_under(tmp_path / "packets")
+
+
+def test_the_real_templates_carry_a_250_checkbox():
+    """operator 2026-12-10: $250 refundable earnest money on every deal; 02 and 04 print a $250 box beside $500 / $1,000."""
+    import glob
+    import zipfile
+    for pattern in ("02-*.docx", "04-*.docx"):
+        (path,) = glob.glob(str(cb.ROOT / "templates" / "docuseal" / pattern))
+        xml = zipfile.ZipFile(path).read("word/document.xml").decode()
+        assert "{{EMD 250;type=checkbox;role=Buyer;required=false}}" in xml and " $250 " in xml and "{{EMD 500;" in xml

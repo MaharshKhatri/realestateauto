@@ -456,6 +456,12 @@ def _seller(message, deal_id, history=()):
             deal.update(sms_pass_at=now.isoformat(), last_said="No")
             deal.setdefault("passes", {})[event] = now.isoformat()
             return None, deal.get("facts") or {}
+        if POLITE_CLOSE and text_rules.not_interested(text) and deal.get("stage") != "DEAD" and not deal.get("polite_close_at"):
+            ledger.apply_message(deal, who=phone, role="seller", text=text, message_id=event, now=now,
+                                 thread={"channel": "sms", "sender": phone, "message_id": event})
+            ours = max(ledger.offers_made(deal), default=0)          # v6.8 (Dec 10, 7th Ave): one gracious close, then nothing
+            deal.update(polite_close_at=now.isoformat(), stage="DEAD", priority=9, dead_reason="seller not interested (polite close)")
+            return Reply((text_rules.polite_close(ours),), deal_id), deal.get("facts") or {}
         was_closed = deal.get("stage") in {"DEAD", "ASSIGNED_CLOSED"}
         ledger.apply_message(deal, who=phone, role="seller", text=text, message_id=event, now=now,
                              thread={"channel": "sms", "sender": phone, "message_id": event,
@@ -908,6 +914,9 @@ def _echo(gateway, message):
         return False
     history = gateway.ledger.history(message.from_phone, message.to_phone, through=message.received_at)
     return any(row["direction"] == "out" and _norm(row["body"]) == said for row in history)
+
+
+POLITE_CLOSE = True   # v6.8: "She's not interested" gets one short gracious reply, then the deal is closed
 
 
 def handle(gateway, envelope):

@@ -1179,10 +1179,10 @@ def build_docx_payload(deal: dict[str, Any], *, today: date | None = None) -> di
     if f.price is not None:
         p["Purchase Price"] = _whole(f.price)                            # 02
     if f.emd is not None:
-        p["EMD 500"], p["EMD 1000"] = f.emd == 500, f.emd == 1000        # 02, 04: the two amounts the templates print
+        p["EMD 250"], p["EMD 500"], p["EMD 1000"] = f.emd == 250, f.emd == 500, f.emd == 1000   # 02, 04: the amounts the templates print
         p["Original Deposit"] = f.emd                                    # 03
-        if f.emd not in (500, 1000):
-            warnings.append(f"earnest money of {money(f.emd)} has no checkbox on 02 / 04 (they print $500 and $1,000)")
+        if f.emd not in (250, 500, 1000):
+            warnings.append(f"earnest money of {money(f.emd)} has no checkbox on 02 / 04 (they print $250, $500 and $1,000)")
     company = _line(_pick(deal, "title_company", "title.company", "title.name"))
     contact = _line(_pick(deal, "escrow_contact", "title.escrow_contact", "title.contact"))
     if company:

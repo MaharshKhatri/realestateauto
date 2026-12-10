@@ -51,7 +51,7 @@ WARM_QUIET = timedelta(days=14)
 REASK_WAIT = timedelta(hours=72)
 LIVE_WINDOW = timedelta(days=14)   # rule 5: another property touched or answered inside this window is a live thread
 DUPLICATE_WINDOW = timedelta(days=7)
-ANSWERS_PER_DAY = 3
+ANSWERS_PER_DAY = 8          # v6.8 (Dec 10): 3 left live agents unanswered mid-conversation; was 3
 HOPELESS_QUIET = timedelta(days=60)
 UNPROMPTED_PER_DAY = 1
 
