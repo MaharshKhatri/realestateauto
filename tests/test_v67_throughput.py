@@ -155,3 +155,14 @@ def test_the_prewarm_slot_passes_the_metro_share_and_nothing_else():
     src = inspect.getsource(desk_dispatch.dispatch)
     assert "hunt=hunt_pitch or prewarm" in src                     # stop list, risky / dead domain and verifier still run
     assert "na.suppression_reason(dest, now)" in src and "anti_circumvention_guard" in src
+
+
+def test_tick_send_leaves_buyer_pitches_to_the_priority_desk(monkeypatch):
+    from scripts import national_autopilot as na
+    src = inspect.getsource(na.tick_send)
+    assert "no_buyer_pitches=PITCHES_IN_PRIORITY_ONLY" in src
+    monkeypatch.setattr(desk_dispatch, "hunting", lambda d: True)
+    deals = {"d": {"id": "d", "actions": {"p": {"id": "p", "kind": "pitch", "status": "pending"},
+                                          "m": {"id": "m", "kind": "metro_pitch", "status": "pending"},
+                                          "r": {"id": "r", "kind": "reply", "status": "pending"}}}}
+    assert [r[3] for r in desk_dispatch.candidates(deals, no_buyer_pitches=True)] == ["r"]
