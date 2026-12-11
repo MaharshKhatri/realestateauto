@@ -55,3 +55,12 @@ def test_walked_away_dead_and_cold_deals_are_never_pitched(monkeypatch):
     monkeypatch.setattr(t, "_closed_thread_streets", lambda: None)          # unreadable thread ledger: nothing
     deals["d1"]["street"] = "9 Pine St"
     assert t._desk_pitch_rows(datetime(2026, 12, 11, 17, tzinfo=timezone.utc), set(), set(), deals) == []
+
+
+def test_state_gate_blocks_inquiry_only_states(monkeypatch):
+    rows = [_row(id="tx", deal_id="dt", state="TX"), _row(id="oh", deal_id="do", phone="6145559999", phone10="6145559999")]
+    deals = {"dt": {"stage": "NEGOTIATING", "street": "1 A St", "state": "TX"}, "do": {"stage": "NEGOTIATING", "street": "2 B St", "state": "OH"}}
+    monkeypatch.setattr(t.sourcing, "sms_queue_rows", lambda pending_only=False: rows)
+    monkeypatch.setattr(t, "copy_for", lambda row, now: (row["phone"], "Hi there, a deal in ZIP 43211. Buying here?"))
+    out = t._desk_pitch_rows(datetime(2026, 12, 11, 17, tzinfo=timezone.utc), set(), set(), deals)
+    assert [e[1] for e in out] == ["oh"]

@@ -867,6 +867,13 @@ def _desk_pitch_rows(now, cooling, attempted, deals):
         if not copy:
             continue
         d = deals.get(row.get("deal_id")) or {}
+        try:                                                         # the send gate's buyer-marketing rule: TX / FL / KS / NC ... never, MI buy-box only
+            from engine import send_state_gate as gate
+            if gate.blocked_reason(d.get("state") or row.get("state"), gate.BUYER_MARKETING, copy[1],
+                                   zip=str(d.get("zip") or ""), city=str(d.get("city") or "")):
+                continue
+        except Exception:                                            # noqa: BLE001 - the gate can't answer: nothing goes
+            continue
         zone = outreach_policy.zone_for({"timezone": row.get("timezone"), "state": row.get("state") or d.get("state"),
                                          "city": d.get("city"), "zip": d.get("zip")})
         if zone:
