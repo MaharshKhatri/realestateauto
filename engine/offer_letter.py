@@ -18,6 +18,16 @@ WRITTEN = re.compile(
     r"(?:send|email|submit)(?:\W+\w+){0,5}\W+(?:offer|loi)|"
     r"offers? (?:that are )?(?:properly )?submitted (?:via|by) email)\b", re.I
 )
+# v6.8b (2026-12-10): an iMessage / RCS reaction forwarded as text ("Loved “...”", "Liked \"...\"") quotes OUR words back: it is never the
+# agent asking for anything (8118-style false [APPROVE-CONTRACT]: the reaction quoted our own "will come back with a written offer")
+TAPBACK = re.compile(r"(?im)^\s*(?:loved|liked|disliked|laughed at|emphasi[sz]ed|questioned|reacted\s+\S+\s+to)\s+[\"“”'‘’].*$")
+
+
+def own_words(text) -> str:
+    """The message without reaction lines (a message that is only a reaction becomes "")."""
+    return TAPBACK.sub("", str(text or "")).strip()
+
+
 DISCLOSURES = {
     "IN": outreach_policy.HEADER + " (IC 32-21-16.5-4)",
     "OH": ("Ohio R.C. 5301.95: Khatri Acquisitions may act as a wholesaler and transfer its contractual "
@@ -34,7 +44,7 @@ def eligible(deal, text, price=None):
 
 
 def ineligible_reason(deal, text, price=None):
-    if not WRITTEN.search(str(text or "")):
+    if not WRITTEN.search(own_words(text)):
         return "not_asked_in_writing"
     from engine import money_safety
     if deal.get("no_assignment") or money_safety.forbids_assignment(text):    # v5.8: double close only, by hand
@@ -72,8 +82,10 @@ def route_written(deal, text, price, now, *, enqueued=""):
     (AUTO_LOI off, no price, above the ceiling, double close only ...), to one [APPROVE-CONTRACT] alert for the operator. Never a fact
     question. -> "" (not a written request), "letter", "underwriting" (no ceiling: comps-only underwriting started, see
     engine.written_offer) or the reason the operator was alerted."""
-    if not FORMAL.search(str(text or "")):
+    if not FORMAL.search(own_words(text)):
         return ""
+    if str((deal or {}).get("stage") or "").upper() == "DEAD":
+        return ""                                                    # v6.8b: a deal that died (or we passed on) raises no [APPROVE-CONTRACT]
     if enqueued:
         return "letter"
     from engine import offer_ladder, written_offer

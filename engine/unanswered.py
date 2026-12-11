@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sqlite3
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
@@ -132,14 +133,58 @@ def email_reason(inb: Any, rec: dict[str, Any] | None, *, approvals: list[dict[s
 
 # -- answered? -----------------------------------------------------------------------------------------------------------------------
 ANY_MAILBOX = True            # v6.8: a reply typed in ANY mailbox's Sent counts (fixtures before v6.8 pin it off)
+SAME_SUBJECT = True           # v6.8b: same person + same subject after the inbound = answered
+NO_ANSWER_DUE = True          # v6.8b: receipts, thank-yous, "I'll get back to you", under contract / sold, third parties are not listed
+
+# -- no answer due (v6.8b, the 2026-12-10 alert audit: 13 of 13 [UNANSWERED] rows were closed threads, thanks, promises or title mail) ------
+_ACK = re.compile(r"(?i)^\W*(?:ok(?:ay)?|thanks?|thank you|ty|got it|received|receipt|sounds good|will do|perfect|great|noted|appreciated?|"
+                  r"you'?re welcome|no problem|confirmed|done|yes,? (?:received|got it))\b")
+_WAIT = re.compile(r"(?i)\b(?:i'?ll|i will|we'?ll|we will|will)\s+(?:\w+\s+){0,2}(?:get|send|have|let you know|get back|follow up|circle back|"
+                   r"check|reach out|forward|update you|pass (?:it|this) along)\b|\b(?:waiting (?:on|to hear)|checking with (?:the |my )?(?:seller|client|owner))\b")
+_THIRD_PARTY = re.compile(r"(?i)\b(?:title|settlement|escrow|closing|abstract|attorney|law (?:firm|office)|lender|mortgage)\b")
+_RECEIPT_SUBJECT = re.compile(r"(?i)\b(?:receipt|earnest money|emd|wire (?:confirmation|received)|commitment|title order|closing (?:date|disclosure))\b")
+
+
+def _domain(addr: str) -> str:
+    return str(addr or "").rsplit("@", 1)[-1].lower()
+
+
+def no_answer_due(inb: Any, rec: dict[str, Any] | None, *, knows: Any = lambda s: True) -> str:
+    """Why this message needs no answer from us ("" = it may). Conservative: a question mark or a dollar figure is always answerable."""
+    from engine.auto_negotiator import core_text
+    from engine import hot_reply_alerts as hra
+    core = " ".join(core_text(getattr(inb, "text", "") or "").split())
+    words = core.split()
+    status = hra.classify_thread_status(core) if core else None
+    if status in ("under_contract", "sold"):
+        return f"they said {status.replace('_', ' ')}"
+    sender = str(getattr(inb, "sender", "") or "").lower()
+    their = str((rec or {}).get("to") or "").lower()
+    who = f"{getattr(inb, 'sender_name', '') or ''} {sender}"
+    if (rec is not None and their and sender != their and _domain(sender) != _domain(their) and not knows(sender)
+            and (_THIRD_PARTY.search(who) or _RECEIPT_SUBJECT.search(str(getattr(inb, "subject", "") or "")))):
+        return "third party on the deal (title / attorney / lender): no answer due from the desk"
+    if "?" in core or "$" in core or not words:
+        return ""
+    if len(words) <= 15 and _ACK.search(core):
+        return "a thank-you / receipt"
+    if len(words) <= 30 and _WAIT.search(core):
+        return "they promised to come back to us"
+    return ""
+
 
 
 def email_answered(inb: Any, sent_rows: Iterable[tuple], own: set[str], *, street: str = "") -> bool:
     """Our answer went out after their message: the same thread (Message-ID / References / subject), or (v6.8) a message to the same
     person naming the same street, typed by hand in any of our mailboxes."""
-    from engine.auto_negotiator import _na, sent_matches
+    from engine.auto_negotiator import _na, sent_matches, subject_key
     rows = [m for m in sent_rows if set(m[1]) - own and _utc(m[0]) > _utc(inb.date)]
     if any(sent_matches(inb, m) for m in rows):
+        return True
+    # v6.8b (2026-12-10): a reply typed in Gmail to the same person under the same subject counts even when its References point at
+    # another message of the thread (the operator answered an earlier message, or the agent's client dropped the headers)
+    key = subject_key(inb.subject)
+    if SAME_SUBJECT and key and any(inb.sender in m[1] and subject_key(str(m[2] if len(m) > 2 else "")) == key for m in rows):
         return True
     if not (ANY_MAILBOX and street):
         return False
@@ -264,6 +309,8 @@ def scan(now: datetime | None = None, *, io: Any = None, days: int = LOOKBACK_DA
                 if rec is None and not idx.knows(m.sender):
                     continue                                          # only known deal / buyer threads count
                 if email_answered(m, sent, own, street=str((rec or {}).get("street") or "")):
+                    continue
+                if NO_ANSWER_DUE and no_answer_due(m, rec, knows=idx.knows):
                     continue
                 try:
                     status = na.status_for(rec) if rec and rec.get("street") else None

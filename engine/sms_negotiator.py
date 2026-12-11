@@ -570,7 +570,7 @@ def _seller(message, deal_id, history=()):
                       "Perfect, thanks. I'll pass along the confirmed time."), deal_id, confirm_booking=True), facts
     last_offer = max((deal.get("sms_counters") or {}).values(), default=0)
     provided_email = EMAIL.search(text)
-    written = bool(offer_letter.WRITTEN.search(text))              # v5.6: only a request for the offer in writing
+    written = bool(offer_letter.WRITTEN.search(offer_letter.own_words(text)))              # v5.6: only a request for the offer in writing
     if written and not value and last_offer:
         value = last_offer
     offer_email = ((provided_email[0] if provided_email else deal.get("agent_email", ""))
@@ -1025,7 +1025,7 @@ def _handle(gateway, envelope, trace):
                 if ident and offer_letter.dispatch(reply.deal_id, ident, gateway.clock()) in {"sent", "already_sent"}:
                     reply.options = (f"I just emailed the non-binding ${reply.offer_price:,} cash offer to {reply.offer_email}. Please let me know what the seller thinks.",)
                     reply.emailed = True
-            if offer_letter.FORMAL.search(message.text) and not reply.emailed:   # v6.0 item 9: LOI path or the operator, never a fact question
+            if offer_letter.FORMAL.search(offer_letter.own_words(message.text)) and not reply.emailed:   # v6.0 item 9: LOI path or the operator, never a fact question
                 routed = offer_letter.route_written(ledger.doc()["deals"].get(reply.deal_id, {}), message.text, reply.offer_price, gateway.clock())
                 if routed == "underwriting":                              # v6.2c-3 (b): comps-only underwriting started; say the offer follows
                     from engine import listing_media, written_offer
