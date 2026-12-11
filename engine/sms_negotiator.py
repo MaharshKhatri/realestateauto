@@ -140,6 +140,28 @@ def mark_buyers_first(deal_id, now):
             doc["deals"][deal_id].setdefault("buyers_first_at", now.isoformat())
 
 
+_RENT_AMOUNT = re.compile(
+    r"\$\s*([\d,]+(?:\.\d+)?)\s*(?:/\s*mo(?:nth)?\b|per\s+month\b|a\s+month\b|monthly\b|(?:in\s+)?(?:monthly\s+)?rent\b)"
+    r"|\brent(?:s|al)?\s+(?:of|at|is|are|for)?\s*\$\s*([\d,]+(?:\.\d+)?)", re.I)
+
+
+def rent_echo(body: str, evidence) -> set[float]:
+    """v7.2 (Dec 11, 227 Indiana Ave: "will you honor the tenants' $850/mo lease?" got every draft refused as "unsupported claim
+    or price"): a monthly rent / lease figure we only REPEAT from their own words is a fact, not a price we offer. Only amounts
+    written as rent in our draft AND present in the evidence count; a purchase price still has to come from the code's ladder."""
+    seen = " ".join(str(e) for e in evidence)
+    out: set[float] = set()
+    for m in _RENT_AMOUNT.finditer(body or ""):
+        raw = (m.group(1) or m.group(2) or "").replace(",", "")
+        try:
+            value = float(raw)
+        except ValueError:
+            continue
+        if value < 10000 and re.search(r"\$?\s*" + re.escape(m.group(1) or m.group(2)) + r"(?![\d,])", seen):
+            out.add(value)
+    return out
+
+
 def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, full_deal=None):
     deal = deal or {}
     full_deal = full_deal or deal                                      # v5.9: the ledger record (money fields) for the self-audit only
@@ -159,7 +181,7 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
             return "more than three sentences or one closing question"
         if sms_copy.BOILERPLATE.search(body) or outreach_policy.copy_error(body):
             return "boilerplate or prohibited copy"
-        if not ai_negotiator.grounding(body, evidence)[0] or prices(body) - allowed:
+        if not ai_negotiator.grounding(body, evidence)[0] or prices(body) - allowed - rent_echo(body, evidence):
             return "unsupported claim or price"
         if ledger.binding_request(body) or re.search(r"\b(?:access code|lockbox|combo)\s*(?:is|:|#)?\s*\d{3,8}", body, re.I):
             return "binding action or private access code"
@@ -296,7 +318,9 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
         "Welcome introductions and route photo ID to the verified listing contact or partner; do not conflate it with licensing. "
         "Acknowledge a firm ask first; present only the computed non-binding cash-as-is offer or stay on file as a backup. "
         "Cite a verified walkthrough without re-asking. Never invent repairs, licensing, funding, a sent email or a booking. "
-        "Do not disclose a street, contact, link or access code to a buyer before recorded consent. Do not re-ask known facts."
+        "Do not disclose a street, contact, link or access code to a buyer before recorded consent. Do not re-ask known facts. "
+        "If they ask whether you'll keep tenants or honor a lease, answer it directly: yes, you can buy with the tenants in place "
+        "and the existing lease carries over at closing; repeat their rent figure only as they wrote it."
     )
     from engine import llm_router                                  # v6.4: one router; Haiku first, Sonnet only for a priced text on a $10K+ spread
     try:
@@ -945,7 +969,8 @@ def mail_inbound(envelope, trace):
             + (f"We answered:\n{ours}\n" if ours else f"Nothing was sent back ({trace.get('why') or 'no reply needed'}).\n"))
     try:
         from engine import sms_reply_digest                    # v6.8: non-urgent texts go out as one 30-minute digest
-        sms_reply_digest.notify(subject, body, envelope.get("text", "") or "")
+        sms_reply_digest.notify(subject, body, envelope.get("text", "") or "",
+                                key=str(envelope.get("event_id") or envelope.get("message_id") or ""))
     except Exception:                                            # noqa: BLE001 - a mail failure never breaks the SMS desk
         LOGGER.warning("SMS-REPLY mail failed for %s", envelope.get("event_id"))
 
@@ -967,6 +992,13 @@ def _handle(gateway, envelope, trace):
             return
         if _echo(gateway, message):                                # v5.7: never answer our own number or our own words bounced back
             return
+        from engine import text_rules
+        if text_rules.is_reaction(message.text):                   # v7.2: a tapback is never a reply: no text, no alert, no mail
+            LOGGER.info("SMS reaction from ...%s: no reply", phone[-4:])
+            return
+        if text_rules.REACTION.search(message.text):               # a reaction line plus their own words: answer the words only
+            import dataclasses
+            message = dataclasses.replace(message, text=text_rules.strip_reactions(message.text))
         if ledger.binding_request(message.text):
             parties = [d for d in ledger.doc()["deals"].values() if phone == ledger.digits(d.get("agent_phone"))]
             if len(parties) == 1:

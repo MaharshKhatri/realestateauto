@@ -47,17 +47,43 @@ def _emit(subject: str, body: str) -> bool:
     return bool(desk_alerts.emit("SMS-REPLY", subject, body))
 
 
-def notify(subject: str, body: str, text: str, now: datetime | None = None, *, emit: Any = None) -> str:
-    """One inbound text for the operator: "sent" (urgent, at once), "queued" (into the 30-minute digest) or "flushed" (it closed a
-    digest that was due). Never raises; a failure to queue sends it at once."""
+REPORTED_KEEP = timedelta(days=4)   # v7.2: how long a reported text's key is remembered (the redraft sweep re-opens texts up to 23 h old)
+
+
+def _seen(doc: dict, key: str, now: datetime) -> bool:
+    """v7.2 (Dec 11: 10+ digests since 3:51 AM re-printed the same Dec 10 text, 2-4 times in one e-mail): every retry of an unanswered
+    text re-ran the handler, and each run reported it again. A text is reported once, by its provider event / message id."""
+    reported = doc.setdefault("reported", {})
+    cutoff = (now - REPORTED_KEEP).astimezone(timezone.utc).isoformat()
+    for k in [k for k, at in reported.items() if str(at) < cutoff]:
+        reported.pop(k, None)
+    if key in reported:
+        return True
+    reported[key] = now.astimezone(timezone.utc).isoformat()
+    return False
+
+
+def notify(subject: str, body: str, text: str, now: datetime | None = None, *, emit: Any = None, key: str = "") -> str:
+    """One inbound text for the operator: "sent" (urgent, at once), "queued" (into the 30-minute digest), "flushed" (it closed a
+    digest that was due) or "duplicate" (this text, by `key`, was already reported). Never raises; a failure to queue sends it at once."""
     emit = emit or _emit
     now = now or datetime.now(timezone.utc)
+    if key and ENABLED:
+        try:
+            with desk_state.edit(path(), {"items": []}) as doc:
+                if _seen(doc, str(key), now):
+                    return "duplicate"
+        except Exception:                                             # noqa: BLE001 - can't tell = report it
+            LOGGER.warning("sms reply digest: reported-key check failed")
     if not ENABLED or urgent(text):
         emit(subject, body)
         return "sent"
     try:
         with desk_state.edit(path(), {"items": []}) as doc:
-            doc.setdefault("items", []).append({"at": now.astimezone(timezone.utc).isoformat(), "subject": subject[:160], "body": body[:2500]})
+            items = doc.setdefault("items", [])
+            if any(i.get("subject") == subject[:160] and i.get("body") == body[:2500] for i in items):
+                return "duplicate"                                    # v7.2: the same text twice in one digest
+            items.append({"at": now.astimezone(timezone.utc).isoformat(), "subject": subject[:160], "body": body[:2500]})
     except Exception:                                                 # noqa: BLE001 - never lose the text: send it now
         LOGGER.warning("sms reply digest: queue failed, sending at once")
         emit(subject, body)
@@ -80,6 +106,11 @@ def flush(now: datetime | None = None, *, force: bool = False, emit: Any = None)
                 oldest = now - WINDOW
             if not (force or len(items) >= MAX_ITEMS or now - oldest >= WINDOW):
                 return 0
+            unique: list[dict] = []
+            for i in items:
+                if not any(u.get("subject") == i.get("subject") and u.get("body") == i.get("body") for u in unique):
+                    unique.append(i)
+            items = unique
             lines = [f"{len(items)} text repl{'y' if len(items) == 1 else 'ies'} with nothing urgent (no question, number, call request "
                      "or stop). Each is below.\n"]
             for i in items:

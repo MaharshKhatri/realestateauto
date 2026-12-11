@@ -165,3 +165,16 @@ def test_no_title_email_means_the_operator_sends_it_by_hand(desk, monkeypatch):
     alert = [a for a in desk if a[0] == "APPROVE-CONTRACT"]
     assert alert and "NOT SENT (missing_agent_or_title_email)" in alert[0][2]
     assert json.loads((emd_tracker.ledger_path()).read_text())["active_escrows"][0].get("cancellation_sent_at") is None
+
+
+def test_manual_cancel_escrow_never_sends_the_cancellation(desk, monkeypatch):
+    """v7.2: tracked only (--manual-cancel): Day 8 raises [APPROVE-CONTRACT] with the staged notice; nothing goes to the agent or title."""
+    sent = []
+    monkeypatch.setattr(ms, "SEND", lambda *a: sent.append(a) or True)
+    monkeypatch.setattr(push_notify, "emd_kill_switch", lambda *a, **kw: True)
+    key = dl.upsert("5 Example St", "OH", NOW, city="Dayton")
+    emd_tracker.open_escrow(key, 500, "2026-12-01", agent_email="a@example.com", title_email="t@example.com", manual_cancel=True)
+    emd_tracker.check(datetime(2026, 12, 11, 17, 5, tzinfo=timezone.utc))
+    assert sent == []
+    assert any(a[0] == "APPROVE-CONTRACT" and "by hand" in a[1] for a in desk)
+    assert dl.doc()["deals"][key].get("stage") != "DEAD"

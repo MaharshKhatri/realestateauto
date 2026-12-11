@@ -78,6 +78,14 @@ def under_contract(deal: dict[str, Any]) -> bool:
     return bool(deal.get("accepted_at")) or deal.get("stage") == "UNDER_CONTRACT" or deal.get("status") == "BUYER_HUNT"
 
 
+def signed(deal: dict[str, Any], escrows: Any = ()) -> bool:
+    """v7.2 (Dec 11 digest: "2 of 2 accepted / under contract" counted 3709 Haverhill, a FLOOR_CONFIRMED deal in BUYER_HUNT): a seller
+    contract really signed: stage UNDER_CONTRACT / ASSIGNED_CLOSED, contract_executed, or an escrow on file. A seller acceptance or a
+    buyer hunt alone is not a contract (it still hunts buyers: under_contract() is unchanged)."""
+    return bool(deal.get("stage") in ("UNDER_CONTRACT", "ASSIGNED_CLOSED") or deal.get("contract_executed")
+                or str(deal.get("id") or "") in escrows)
+
+
 def negotiating(deal: dict[str, Any], now: datetime) -> bool:
     """v7.0e: an open offer, a counter or a seller number, a number they turned down, a priced letter, or a seller conversation past
     INQUIRY inside NEGOTIATION_DAYS. Never a closed deal."""
@@ -431,14 +439,20 @@ def digest_header(now: datetime) -> str:
     """Deals without a confirmed buyer, buyers per metro against target, inspection days left (no street to anyone but the operator)."""
     lines = ["=== BUYERS FIRST ==="]
     deals = deal_ledger.doc()["deals"]
+    days = _inspection_days_left(now)
     open_contracts = [(k, d) for k, d in deals.items() if under_contract(d) and d.get("stage") not in CLOSED]
     no_buyer = [(k, d) for k, d in open_contracts if not confirmed_buyer(d)]
-    days = _inspection_days_left(now)
-    lines.append(f"Deals without a confirmed buyer: {len(no_buyer)} of {len(open_contracts)} accepted / under contract")
+    signed_n = sum(1 for k, d in open_contracts if signed({**d, "id": d.get("id") or k}, days))
+    accepted_n = sum(1 for k, d in open_contracts if d.get("accepted_at") and not signed({**d, "id": d.get("id") or k}, days))
+    hunt_n = len(open_contracts) - signed_n - accepted_n
+    lines.append(f"Deals without a confirmed buyer: {len(no_buyer)} of {len(open_contracts)} hunting buyers "
+                 f"({signed_n} signed, {accepted_n} seller-accepted not signed, {hunt_n} buyer hunt only)")
     for key, d in no_buyer[:10]:
         label = ", ".join(str(d.get(x)) for x in ("street", "city", "state") if d.get(x)) or key
         left = days.get(key)
-        lines.append(f"  - {label}" + (f": {left} inspection business day(s) left" if left is not None else ": inspection clock not on file"))
+        kind = ("signed" if signed({**d, "id": d.get("id") or key}, days) else "accepted, not signed" if d.get("accepted_at") else "buyer hunt")
+        lines.append(f"  - {label} [{kind}]" + (f": {left} inspection business day(s) left" if left is not None
+                                                 else ": inspection clock not on file" if kind == "signed" else ""))
     rows = metros(now, deals)
     if rows:
         lines.append("Buyers per metro (have / target):")

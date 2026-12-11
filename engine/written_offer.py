@@ -211,7 +211,12 @@ def underwrite(deal_id: str, now: datetime | None = None, *, sold: Any = None, e
                   "not_viable": "it reads as a finished (retail) house"}.get(verdict, "the underwrite failed")
         body = (f"{label}: the agent asked for a written offer. Comps-only underwriting could not produce a ceiling: {reason}.\n\n"
                 "Price it by hand before any number goes out. The agent already got a price-free note that the written offer is coming.")
-    silent = str((_jobs().get(deal_id) or {}).get("reason") or "") == "backfill"   # v6.9: a dispo-ladder backfill only replaces the guess
+    silent = str((_jobs().get(deal_id) or {}).get("reason") or "") == "backfill"
+    try:                                                                # v7.2: nothing to approve on a dead / no-wholesaler / paperwork / signed deal
+        from engine import deal_ledger as _dl
+        silent = silent or bool(_dl.alert_quiet(_dl.doc()["deals"].get(deal_id) or {}))
+    except Exception:                                                   # noqa: BLE001
+        pass   # v6.9: a dispo-ladder backfill only replaces the guess
     try:
         if not silent:
             desk_alerts.emit("APPROVE-CONTRACT", f"{label}: written offer requested (comps ready)", body)

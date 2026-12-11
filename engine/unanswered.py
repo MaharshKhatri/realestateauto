@@ -211,8 +211,12 @@ def sms_rows(db_path: Path, since: datetime) -> dict[str, list[tuple[datetime, s
         if not cols:
             return out
         direction = "direction" if "direction" in cols else "'out'"
-        for phone, at, d in con.execute(f"SELECT phone, at, {direction} FROM sms_history WHERE at>=?", (since.isoformat(),)):
+        body = "body" if "body" in cols else "''"
+        from engine import text_rules
+        for phone, at, d, text in con.execute(f"SELECT phone, at, {direction}, {body} FROM sms_history WHERE at>=?", (since.isoformat(),)):
             when = _parse(at)
+            if when and str(d or "out") == "in" and text_rules.is_reaction(str(text or "")):
+                continue                                              # v7.2: a tapback ("Liked “…”") is never owed an answer
             if when:
                 digits = "".join(ch for ch in str(phone) if ch.isdigit())[-10:]
                 out.setdefault(digits, []).append((when, str(d or "out")))
