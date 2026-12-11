@@ -58,9 +58,12 @@ UNPROMPTED_PER_DAY = 1
 ANSWER_KINDS = frozenset({"reply", "salvage"})
 COLD_KINDS = frozenset({"cold", "touch1", "touch2", "touch3", "touch4", "cold_opener", "dispo", "sniper"})
 UNPROMPTED_KINDS = frozenset({*COLD_KINDS, "warm_followup", "followup", "pitch", "teaser", "partner_note", "buyer_note", "nudge",
-                              "checkin", "prewarm", "metro_pitch", "blast", "backup_checkin", "buyer_pitch"})
+                              "checkin", "prewarm", "metro_pitch", "blast", "backup_checkin", "buyer_pitch",
+                              "buyer_checkin"})
 BUYER_FOLLOWUP_WAIT = timedelta(hours=48)
 BUYER_PITCHES_PER_DAY = 2          # v6.8: a cash buyer may hear about two different deals a day
+BUYER_CHECKIN_GAP = timedelta(days=6)   # v7.1: a relationship check-in ("what are you buying now?") at most weekly ...
+BUYER_CHECKIN_UNANSWERED = 3            # ... and never a 4th in a row with no reply (engine/buyer_relationships rests them 90 days)
 EXCLUDED_KINDS = frozenset({"alert"})
 
 
@@ -699,6 +702,13 @@ def _decide(ps: PersonState, channel: str, kind: str, body: str, prop: str, now:
         if kind == "buyer_pitch":                                   # v6.8: a new deal is news to a buyer: the warm limits are per deal
             bumps = [e for e in bumps if not prop or not e["property"] or e["property"] == prop]
         last_out = ps.last_out["_ts"] if ps.last_out else None
+        if kind == "buyer_checkin":                                 # v7.1: the buyer relationship cadence (engine/buyer_relationships.py):
+            checks = [e for e in bumps if e["kind"] == "buyer_checkin"]  # weekly at most, 3 unanswered in a row, then quiet
+            if len(checks) >= BUYER_CHECKIN_UNANSWERED:
+                return Decision(False, "checkin_unanswered_3")
+            if last_out and now - last_out < BUYER_CHECKIN_GAP:
+                return Decision(False, "checkin_gap_6d", last_out + BUYER_CHECKIN_GAP)
+            bumps = []
         if len(bumps) >= 2:
             return Decision(False, "warm_done")
         if kind == "buyer_pitch":                                   # one pitch + one follow-up per deal, 48 h apart
@@ -744,7 +754,7 @@ def _decide(ps: PersonState, channel: str, kind: str, body: str, prop: str, now:
 def _body_rules(ps: PersonState, kind: str, body: str, prop: str, now: datetime, *, engaged: bool) -> Decision:
     if not body:
         return OK
-    for slot in asked_slots(body):
+    for slot in ([] if kind == "buyer_checkin" else asked_slots(body)):   # v7.1: buy-box questions are tracked by engine/buy_box
         if slot in ps.answered(prop):
             return Decision(False, f"reask:{slot}")
         asks = ps.asks(prop, slot)

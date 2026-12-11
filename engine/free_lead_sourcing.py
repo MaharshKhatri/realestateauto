@@ -789,6 +789,13 @@ def policy() -> dict[str, Any]:
         extra = _markets(copy.deepcopy(EXPANDED_MARKETS))
         for k, m in extra.items():
             pol["markets"].setdefault(k, m)
+        if REVERSE_MARKETS:                                     # v7.1: metros 2+ locked buy boxes want (engine/reverse_wholesale)
+            try:
+                from engine import reverse_wholesale
+                for k, m in _markets(copy.deepcopy(reverse_wholesale.reverse_markets())).items():
+                    pol["markets"].setdefault(k, m)
+            except Exception:                                   # noqa: BLE001 - never stops the refill
+                pass
     return pol
 
 
@@ -2395,12 +2402,25 @@ def _rank_key(c: dict[str, Any]) -> tuple[Any, ...]:
     return (not c.get("price_cut"), -(int(_num(c.get("dom")) or 0)), -len(c.get("distress") or []), c.get("ask") or 0, c.get("street") or "")
 
 
+REVERSE_MARKETS = True      # v7.1: policy() adds the reverse-wholesale markets (locked buy boxes) as tier 2
+LOCKED_ZIPS_FIRST = True    # v7.1: ZIPs named in a locked buy box are pulled first in every market
+
+
 def _zip_order(market: dict[str, Any]) -> list[str]:
     zips = list(market.get("zips") or [])
     if not zips:
         return []
     start = int((_run_state().get("zip_cursor") or {}).get(market["key"], 0)) % len(zips)
-    return zips[start:] + zips[:start]
+    order = zips[start:] + zips[:start]
+    if LOCKED_ZIPS_FIRST:
+        try:
+            from engine import reverse_wholesale
+            wanted = reverse_wholesale.priority_zips()
+        except Exception:                                       # noqa: BLE001
+            wanted = set()
+        if wanted:
+            order = [z for z in order if z in wanted] + [z for z in order if z not in wanted]
+    return order
 
 
 def _for_sale_key(zip_code: str, lo: int, hi: int, dom: int) -> str:

@@ -37,7 +37,8 @@ STATES = {"AL", "FL", "GA", "IN", "KS", "MI", "MO", "NC", "OH", "TN", "TX", "WI"
 HEADERS = {"name": "name", "full name": "name", "contact": "name", "company": "company", "email": "email", "e-mail": "email",
            "phone": "phone", "phone number": "phone", "city": "city", "market": "city", "metro": "city", "price range": "price_range",
            "price": "price_range", "range": "price_range", "tag": "tag", "tags": "tag", "type": "tag", "buyer type": "tag", "state": "state", "st": "state",
-           "source link": "source_url", "notes": "notes"}
+           "source link": "source_url", "notes": "notes", "buy box": "buy_box", "buybox": "buy_box", "buy_box": "buy_box",
+           "criteria": "buy_box", "zips": "zips", "zip codes": "zips"}
 
 
 def digits10(value: Any) -> str:
@@ -154,12 +155,13 @@ def plan(rows: list[dict[str, str]], registry: list[dict[str, Any]], now: dateti
         if market not in known:
             counts["unknown_market"] += 1
         lo, hi = parse_price_range(row.get("price_range"))
-        box = "; ".join(x for x in (row.get("tag", ""), row.get("price_range", "")) if x)
+        box = "; ".join(x for x in (row.get("buy_box", ""), row.get("tag", ""), row.get("price_range", ""),
+                                    ("ZIPs " + row["zips"]) if row.get("zips") else "") if x)
         rec = {"name": row.get("name") or row.get("company") or "", "company": row.get("company", ""), "email": email,
                "phone": ("+1" + phone) if phone else "", "market": market, "box": box or "cash buyer",
                "role": "cash buyer (unverified, Duet research)", "channel": "email" if email else "sms",
                "outreach_class": "disposition", "email_verdict": "", "source": SOURCE, "tag": row.get("tag", ""),
-               "source_url": row.get("source_url", ""),
+               "source_url": row.get("source_url", ""), "notes": row.get("notes", ""), "buy_box": row.get("buy_box", ""),
                "added_at": now.isoformat()}
         if lo:
             rec["price_min"] = lo

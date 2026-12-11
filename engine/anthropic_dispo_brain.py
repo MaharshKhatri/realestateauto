@@ -394,6 +394,15 @@ def remember_buy_box(profile, text, now, **contact):
     if re.search(r"\bsigned (?:deals|contracts) only\b", text, re.I):
         row["signed_deals_only"] = True
     merge_contacts([row])
+    who = str(contact.get("email") or profile.get("email") or "").strip().lower()
+    if "@" in who:                                       # v7.1: the structured box (engine/buy_box, source "buyer") + the relationship clock
+        try:
+            from engine import buy_box, buyer_relationships
+            buy_box.record_reply(who, text, now, market=str(contact.get("market") or profile.get("market") or ""),
+                                 state=str(contact.get("state") or profile.get("state") or ""))
+            buyer_relationships.record_reply(who, now)
+        except Exception:                                # noqa: BLE001 - the registry row above is already saved
+            LOGGER.warning("structured buy box not saved")
     return {**profile, **row}
 
 

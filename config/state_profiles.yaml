@@ -42,7 +42,8 @@ pilot_policy: dec_2026_funded_sprint    # the active pilot rules (EMD, fees, mar
 #   fee_ladder     the fees we try, highest first; verify_deal keeps the HIGHEST one at which the end buyer still clears
 #                  min_roi AND the ARV-scaled profit floor below, down to min_spread. A fee stated on the deal is the
 #                  CEILING of the ladder (never exceeded). Nothing clears even min_spread = reject (fee_below_floor).
-#   min_spread     the lowest fee we take ($5,000; scripts/ingest_scout_batch --min-spread can raise it)
+#   min_spread     the lowest fee we take ($1,000 since v7.1, operator 2026-12-11: any profit of $1K or more is a deal;
+#                  scripts/ingest_scout_batch --min-spread can raise it)
 #   profit_tiers   the end buyer's profit floor by ARV: below $200K $20,000, below $300K $25,000, below $500K $35,000,
 #                  $500K and up $45,000 (each tier is "ARV below `arv_below`"; the last has no ceiling). This is the
 #                  screening floor of the scout ingester and engine/offer_math.buyout_fee. It is NOT the live NJ pricing
@@ -54,8 +55,8 @@ pilot_policy: dec_2026_funded_sprint    # the active pilot rules (EMD, fees, mar
 #                  so a deal that clears every floor is PASS_CASH_SPEC instead of a reject; false restores the old hard reject
 deal_floors:
   min_roi: 0.18
-  min_spread: 5000
-  fee_ladder: [25000, 20000, 15000, 10000, 5000]
+  min_spread: 1000
+  fee_ladder: [25000, 20000, 15000, 10000, 5000, 2500, 1000]
   profit_tiers:
     - {arv_below: 200000, min_profit: 20000}
     - {arv_below: 300000, min_profit: 25000}

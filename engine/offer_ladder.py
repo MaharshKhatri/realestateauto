@@ -20,8 +20,9 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable
 
 ROUND = 500
-FEE_FLOOR = 5_000                     # = deal_ledger.FEE_FLOOR: the least the deal leaves us
+FEE_FLOOR = 1_000                     # = deal_ledger.FEE_FLOOR: the least the deal leaves us (v7.1: $1K, was $5K)
 OPEN_FEE, MID_FEE = 15_000, 10_000
+REVERSE_CAP = True                    # v7.1: deal["reverse"] (engine/reverse_wholesale) caps buyer_max at the lined-up buyer's number
 MAX_OPEN_TO_ASK = 0.90
 MIN_PRICE = 5_000                     # smaller dollar figures (EMD, fees, rents) are never a house price
 EVIDENCE_CAP = True                   # v6.9: ceiling_evidence.cap on ask-only guesses (fixtures before v6.9 pin it off in tests/conftest.py)
@@ -177,6 +178,10 @@ def compute(deal: dict[str, Any] | None = None, rec: dict[str, Any] | None = Non
         if (capped := int(ceiling_evidence.cap(deal, buyer_max))) < buyer_max:
             buyer_max = capped
             sources["ask_guess_cap"] = capped
+    if REVERSE_CAP and isinstance(deal.get("reverse"), dict) and deal["reverse"].get("lined_up"):
+        if 0 < (stated := int(_amount(deal["reverse"].get("buyer_price")))) < buyer_max:
+            buyer_max = stated                                       # v7.1: a locked buy box's stated number caps what the seller hears
+            sources["stated_buyer_box"] = stated
     limits = [buyer_max - FEE_FLOOR]
     ask = 0.0
     for src in (deal, rec or {}):

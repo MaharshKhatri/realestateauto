@@ -87,7 +87,8 @@ def fees() -> tuple[float, float]:
 # contract price). This is the fee a PARTNER sees in a memo / teaser; the seller-side offer math (`fees()`: buyer max - target
 # fee) is unchanged. One $5,000 step down (never under $5,000) while the end buyer would miss 18% ROI or, when the ARV is
 # known, the ARV-scaled profit floor (state_rules.profit_floor: $20K / $25K / $35K / $45K).
-MIN_BUYOUT_FEE = 5_000
+MIN_BUYOUT_FEE = 1_000          # v7.1 (operator 2026-12-11): any fee of $1K or more is a deal; steps 5K, then 2.5K, then 1K
+BUYOUT_LOW_STEPS = (5_000, 2_500, 1_000)
 
 
 def buyout_fee(p_gross: float, roi_at: Any = None, *, locked: float | None = None, min_roi: float = 0.18,
@@ -122,8 +123,9 @@ def buyout_fee(p_gross: float, roi_at: Any = None, *, locked: float | None = Non
         return not (pfloor is not None and profit is not None and float(profit) < pfloor)
 
     while roi_at is not None and fee > MIN_BUYOUT_FEE and not clears(fee):
-        fee -= 5_000
-    return float(fee)
+        lower = [s for s in BUYOUT_LOW_STEPS if s < fee and s >= MIN_BUYOUT_FEE]
+        fee = fee - 5_000 if fee - 5_000 >= 5_000 else (max(lower) if lower else MIN_BUYOUT_FEE)
+    return float(max(fee, MIN_BUYOUT_FEE))
 
 
 STRETCH_FEE = 25_000        # the top tier: the most a partner is ever quoted
