@@ -1667,6 +1667,11 @@ def inbound_from_approval(item: dict[str, Any]) -> Inbound:
 
 
 # -- the run: read, classify, queue or schedule, send what is due ----------------------------------------------------------------------
+# 2026-12-11: the primary's 45-day Sent read (2,100+ messages, mostly our own digests) takes ~66 s, so every inbox page that waits on it
+# hit the old 60-second wait and the primary was "unreadable" all morning (no e-mail reply was read or answered). Env AUTO_NEG_FETCH_SECONDS.
+FETCH_SECONDS = max(30, int(os.environ.get("AUTO_NEG_FETCH_SECONDS", "180") or 180))
+
+
 def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dict[str, Any]], partners: list[dict[str, Any]] | None = None,
              rng: random.Random | None = None, days: int = LOOKBACK_DAYS, sweep: bool = False, drain: bool = False) -> dict[str, Any]:
     """Read both folders of every configured mailbox and return per-pass counts."""
@@ -1772,7 +1777,7 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
         if hasattr(io, "pending_cursors"):
             sent_pages = {mb: pool.submit(io.sent_messages, mb, days=45) for mb in io.accounts}
         jobs = {pool.submit(fetch_page, pair): pair for pair in pairs}
-        ready, _ = wait(jobs, timeout=60)
+        ready, _ = wait(jobs, timeout=FETCH_SECONDS)
         for job, (mb, folder) in jobs.items():
             pages.append(job.result() if job in ready else (mb, folder, [], [], TimeoutError()))
     finally:
