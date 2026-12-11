@@ -837,6 +837,20 @@ def _desk_pitch_rows(now, cooling, attempted, deals):
                 and r.get("status") not in ("sent", "unknown", "delivered", "rejected")]
     except Exception:                                                # noqa: BLE001
         return []
+    closed = _closed_thread_streets()
+    if closed is None:
+        return []
+    def live(r):
+        d = deals.get(r.get("deal_id")) or {}
+        street = str(d.get("street") or r.get("street") or "").strip().lower()
+        if not d or not street or street in closed or d.get("no_wholesalers") or d.get("no_assignment"):
+            return False
+        try:
+            from engine import buyer_targets
+            return bool(buyer_targets.active(d, now))
+        except Exception:                                            # noqa: BLE001 - can't tell = not live
+            return False
+    rows = [r for r in rows if live(r)]
     def rank(r):
         d = deals.get(r.get("deal_id")) or {}
         return (d.get("stage") not in _HUNT_STAGES, str(d.get("priority", 9)), r.get("added") or "")
@@ -857,6 +871,21 @@ def _desk_pitch_rows(now, cooling, attempted, deals):
                                          "city": d.get("city"), "zip": d.get("zip")})
         if zone:
             out.append(({**row, "phone": phone}, key, copy[1], str(zone), None))
+    return out
+
+
+def _closed_thread_streets():
+    """Streets the thread-status ledger marks dead, sold or under contract with someone else (a deal we walked from keeps its ledger stage)."""
+    try:
+        doc = json.loads((Path(__file__).resolve().parents[1] / "data" / "overnight_drops" / "thread_status.json").read_text())
+    except Exception:                                                # noqa: BLE001
+        return None
+    book = doc.get("threads", doc) if isinstance(doc, dict) else {}
+    out = set()
+    for key, value in book.items():
+        if isinstance(value, dict) and value.get("status") in ("dead", "sold", "under_contract"):
+            parts = [p for p in str(key).split("|") if p]
+            out.add((parts[-1] if len(parts) > 1 else str(key)).strip().lower())
     return out
 
 

@@ -3,7 +3,16 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+import pytest
+
+from engine import buyer_targets
 from engine import sms_transport as t
+
+
+@pytest.fixture(autouse=True)
+def _live(monkeypatch):
+    monkeypatch.setattr(t, "_closed_thread_streets", lambda: set())
+    monkeypatch.setattr(buyer_targets, "active", lambda d, now: d.get("stage") != "INQUIRY")
 
 
 def _row(**kw):
@@ -14,7 +23,7 @@ def _row(**kw):
 def test_desk_pitch_is_picked_and_ranked_contract_first(monkeypatch):
     rows = [_row(id="a1", deal_id="d1"), _row(id="a2", deal_id="d2", phone="6145559999", phone10="6145559999"),
             _row(id="p", pool=True), _row(id="s", status="sent", phone="6145550000")]
-    deals = {"d1": {"stage": "NEGOTIATING", "state": "OH", "city": "Columbus"}, "d2": {"stage": "UNDER_CONTRACT", "state": "OH", "city": "Columbus"}}
+    deals = {"d1": {"stage": "NEGOTIATING", "state": "OH", "city": "Columbus", "street": "1 Main St"}, "d2": {"stage": "UNDER_CONTRACT", "state": "OH", "city": "Columbus", "street": "1 Main St"}}
     monkeypatch.setattr(t.sourcing, "sms_queue_rows", lambda pending_only=False: rows)
     monkeypatch.setattr(t, "copy_for", lambda row, now: (row["phone"], row["text"]))
     out = t._desk_pitch_rows(datetime(2026, 12, 11, 17, tzinfo=timezone.utc), set(), set(), deals)
@@ -25,10 +34,24 @@ def test_cooling_attempted_and_refused_copy_are_skipped(monkeypatch):
     rows = [_row(id="a1"), _row(id="a2", phone="6145559999", phone10="6145559999"), _row(id="a3", phone="6145558888", phone10="6145558888")]
     monkeypatch.setattr(t.sourcing, "sms_queue_rows", lambda pending_only=False: rows)
     monkeypatch.setattr(t, "copy_for", lambda row, now: None if row["id"] == "a3" else (row["phone"], row["text"]))
-    out = t._desk_pitch_rows(datetime(2026, 12, 11, 17, tzinfo=timezone.utc), {"+16145551234"}, {"a2"}, {"d1": {"state": "OH"}})
+    out = t._desk_pitch_rows(datetime(2026, 12, 11, 17, tzinfo=timezone.utc), {"+16145551234"}, {"a2"}, {"d1": {"state": "OH", "street": "1 Main St", "stage": "NEGOTIATING"}})
     assert out == []
 
 
 def test_copy_for_accepts_routed_sms_actions(monkeypatch):
     src = open(t.__file__).read()
     assert '("pending","reserved","routed_sms")' in src
+
+
+def test_walked_away_dead_and_cold_deals_are_never_pitched(monkeypatch):
+    rows = [_row(id="a1", deal_id="d1"), _row(id="a2", deal_id="d2", phone="6145559999", phone10="6145559999"),
+            _row(id="a3", deal_id="d3", phone="6145558888", phone10="6145558888")]
+    deals = {"d1": {"stage": "NEGOTIATING", "street": "1 Main St"}, "d2": {"stage": "INQUIRY", "street": "2 Oak St"},
+             "d3": {"stage": "NEGOTIATING", "street": "3 Elm St", "no_wholesalers": True}}
+    monkeypatch.setattr(t.sourcing, "sms_queue_rows", lambda pending_only=False: rows)
+    monkeypatch.setattr(t, "copy_for", lambda row, now: (row["phone"], row["text"]))
+    monkeypatch.setattr(t, "_closed_thread_streets", lambda: {"1 main st"})
+    assert t._desk_pitch_rows(datetime(2026, 12, 11, 17, tzinfo=timezone.utc), set(), set(), deals) == []
+    monkeypatch.setattr(t, "_closed_thread_streets", lambda: None)          # unreadable thread ledger: nothing
+    deals["d1"]["street"] = "9 Pine St"
+    assert t._desk_pitch_rows(datetime(2026, 12, 11, 17, tzinfo=timezone.utc), set(), set(), deals) == []
