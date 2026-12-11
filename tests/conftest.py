@@ -363,7 +363,6 @@ def _pre_v68_defaults(request):
     from engine import money_safety
     mp.setattr(money_safety, "QUIET_UNTIL_ACCEPTED", False)   # v6.8: the double-close mail waits for an acceptance
     mp.setattr(text_rules, "ACK_FALLBACK", False)             # v6.8: a promise gets a short ack first
-    mp.setattr(sms_negotiator, "REDRAFT_MAX_TOKENS", 0)        # v6.8: 1,500 output tokens for SMS drafts
     yield
     mp.undo()
 
