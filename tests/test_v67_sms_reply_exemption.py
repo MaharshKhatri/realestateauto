@@ -89,3 +89,32 @@ def test_the_other_gates_still_apply_to_a_reply(ledger):
     cli, add, dnc, tmp = ledger
     add("yes")
     assert "in-person" in cli.check(AGENT, "Can I meet you in person Monday?", deal=dict(DEAL), now=NOW, state_dir=tmp)
+
+
+def _invite(tmp, source="email_request:<abc@x>", permitted=1):
+    con = sqlite3.connect(tmp / "sms_compliance.db")
+    con.execute("CREATE TABLE IF NOT EXISTS consent (phone TEXT PRIMARY KEY, sms_permitted INTEGER, consent_source TEXT)")
+    con.execute("INSERT OR REPLACE INTO consent VALUES (?,?,?)", ("+1" + AGENT, permitted, source))
+    con.commit()
+    con.close()
+
+
+def test_a_written_email_invitation_lifts_the_hold(ledger):
+    cli, add, dnc, tmp = ledger
+    _invite(tmp)
+    assert _check(cli, tmp) == ""
+
+
+def test_other_consent_sources_keep_the_hold(ledger):
+    cli, add, dnc, tmp = ledger
+    _invite(tmp, source="b2b_operator")
+    assert "National DNC" in _check(cli, tmp)
+
+
+def test_an_invitation_never_beats_a_stop(ledger):
+    cli, add, dnc, tmp = ledger
+    _invite(tmp)
+    add("STOP")
+    assert "National DNC" in _check(cli, tmp)
+    dnc()
+    assert "National DNC" in _check(cli, tmp)

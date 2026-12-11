@@ -30,6 +30,19 @@ def _digits(phone: str) -> str:
 REPLY_WINDOW_DAYS = 30
 
 
+def written_invitation(ten: str, state_dir=None) -> bool:
+    """v7.0f (2026-12-11): the agent asked us IN WRITING to text this number (an e-mail "text me at ...", recorded by
+    routine_replies.record_sms_consent with consent_source "email_request:<message id>", sms_permitted, not on the do-not-contact
+    table). An invited text is a reply, not cold outreach, so the National DNC hold does not apply. Unreadable = False (fail closed)."""
+    from engine import sms_transport
+    try:
+        with sms_transport.db(state_dir) as con:
+            rows = con.execute("SELECT phone, consent_source FROM consent WHERE sms_permitted=1").fetchall()
+    except Exception:
+        return False
+    return any(_digits(p) == ten and str(src or "").startswith("email_request:") for p, src in rows)
+
+
 def replying_to_inbound(ten: str, now: datetime, state_dir=None) -> bool:
     """v6.7 (operator yes, 2026-12-10): True when this text answers a live conversation: the number texted us in the last 30 days,
     never sent STOP or any opt-out, and is not on the gateway's do-not-contact table. Only then does the National DNC hold (a
@@ -48,6 +61,9 @@ def replying_to_inbound(ten: str, now: datetime, state_dir=None) -> bool:
         return False
     if any(_digits(p) == ten for p in dnc):
         return False
+    if written_invitation(ten, state_dir) and not any(_digits(frm) == ten and classify_inbound_text(str(text or "")) == "stop"
+                                                      for frm, text, _ in rows):
+        return True
     cutoff = now - timedelta(days=REPLY_WINDOW_DAYS)
     recent = False
     for frm, text, at in rows:
