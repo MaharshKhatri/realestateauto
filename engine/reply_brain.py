@@ -32,11 +32,20 @@ _BRAND_FIRST = {"keller", "remax", "re", "century", "coldwell", "berkshire", "co
                 "howard", "weichert", "redfin", "zillow", "opendoor", "offerpad"}
 
 
+_FUSED_COMPANY = ("realty", "realtor", "realtors", "homes", "properties", "property", "group", "team", "invest", "investments", "capital",
+                  "ventures", "estate", "estates", "brokerage", "listings", "llc", "inc")
+
+
 class _NotAName:
     @staticmethod
     def search(text: str) -> bool:
         words = [w.strip(".'-").casefold() for w in str(text).split() if w.strip(".'-")]
-        return bool(words) and (words[0] in _BRAND_FIRST or any(w in _COMPANY_WORDS for w in words))
+        if not words:
+            return False
+        if words[0] in _BRAND_FIRST or any(w in _COMPANY_WORDS for w in words):
+            return True
+        # v7.0: a run-together brand ("Cordovarealty", "Smithhomes", "Acmeinvestments") is not a first name
+        return len(words) == 1 and len(words[0]) > 7 and any(words[0].endswith(c) or words[0].startswith(c) for c in _FUSED_COMPANY)
 
 
 _NOT_A_NAME = _NotAName()
@@ -83,6 +92,45 @@ def signature_name(body: str) -> str:
                 if nxt and (name := clean_name(nxt)):
                     return name
     return ""
+
+
+# v7.0 (2026-12-11 audit: "Hi there" / "Hi Cordovarealty," / "Hi C. Realty Team," to an agent who signs "William" on a line of its own)
+_QUOTE_START = re.compile(r"(?im)^\s*(?:on .{0,200}wrote:|-{2,}\s*original message|from:\s|sent from my|get outlook for|_{5,})")
+_NOT_A_SIGNOFF_WORD = {"yes", "no", "ok", "okay", "thanks", "thank", "sure", "great", "perfect", "hello", "hi", "hey", "regards", "best",
+                       "sincerely", "cheers", "realtor", "broker", "agent", "owner", "manager", "sent", "mobile", "cell", "office", "phone",
+                       "email", "fax", "direct", "text", "call", "please", "sorry", "noted", "done", "confirmed", "maybe", "soon", "later",
+                       "today", "tomorrow", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "attached", "below",
+                       "above", "listing", "price", "house", "home", "property", "seller", "buyer", "cash", "offer"}
+
+
+def bare_signature_name(body: str) -> str:
+    """A first name signed on a line of its own at the end of their own words, with no sign-off line above it ("Yes that will be fine.\n
+    William"). Only a short line of one or two capitalized words that clean_name accepts and that is not an ordinary word; "" otherwise."""
+    text = str(body or "")
+    m = _QUOTE_START.search(text)
+    if m:
+        text = text[:m.start()]
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) < 2:
+        return ""
+    for line in reversed(lines[-3:]):
+        words = line.rstrip(".,!").split()
+        if not 1 <= len(words) <= 2 or not all(re.fullmatch(r"[A-Z][a-z'-]{1,19}\.?", w) for w in words):
+            continue
+        if words[0].casefold().rstrip(".") in _NOT_A_SIGNOFF_WORD:
+            continue
+        if name := clean_name(line.rstrip(".,!")):
+            return name
+    return ""
+
+
+def thread_first_name(texts: Any = (), *, stored: str = "", display: str = "") -> str:
+    """The person's first name from a thread, newest message first: a signature under a sign-off, else a bare signed name, then the stored
+    contact, then the display name. Every candidate passes clean_name (never a brokerage, team or role inbox)."""
+    for text in reversed([str(t or "") for t in (texts or ())]):
+        if name := signature_name(text) or bare_signature_name(text):
+            return name
+    return clean_name(stored) or clean_name(display)
 
 
 def first_name(*, display: str = "", signature_body: str = "", stored: str = "") -> str:

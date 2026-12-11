@@ -482,7 +482,7 @@ def record(contact: Any, *, channel: str, direction: str, kind: str = "", text: 
         flag = int(annoyed(text))
         status = str(f.pop("status", "") or "")
         from engine import reply_brain
-        _set_name(con, person, reply_brain.signature_name(text), "signature")
+        _set_name(con, person, reply_brain.signature_name(text) or reply_brain.bare_signature_name(text), "signature")
         _set_name(con, person, display_name, "display")
         if key.startswith("e:"):
             from engine import hot_reply_alerts as hra
@@ -924,6 +924,40 @@ def next_step(contact: Any, property: str = "", now: datetime | None = None, *, 
             continue
         return question
     return ""
+
+
+GREETING_REPAIR = True        # v7.0: fix a "Hi there," / brokerage greeting from what we know instead of refusing the send (tests pin it off)
+_GREETING = re.compile(r"^(\s*(?:Hi|Hello|Hey|Dear))(?:[ \t]+([^\n,]*?))?[ \t]*,", re.I)
+
+
+def repair_greeting(contact: Any, body: str, *, texts: Any = (), stored: str = "", display: str = "", extra_contacts: Any = ()) -> str:
+    """The opening "Hi <x>," made right (2026-12-11 audit: 8 of 40 pool threads got "Hi there," with a known name; others "Hi Cordovarealty,"
+    or "Hi C. Realty Team," when the agent signs "William"). When <x> is "there", a brokerage, a team or anything that is not a person's first
+    name, and the person's first name is known (the latest signature in `texts`, a bare signed name, the conversation memory, the stored
+    contact or a person-like display name), the greeting becomes "Hi <first>,". With nothing known, a non-person name becomes "there". A
+    person's name already in the greeting is never changed. Never raises: an unreadable memory leaves the body as it was."""
+    text = str(body or "")
+    if not GREETING_REPAIR:
+        return text
+    m = _GREETING.match(text)
+    if not m:
+        return text
+    from engine import reply_brain
+    current = (m.group(2) or "").strip()
+    if current and current.casefold() != "there" and reply_brain.clean_name(current) and not re.search(r"(?i)\bteam\b", current):
+        return text
+    known = reply_brain.thread_first_name(texts, stored=stored, display=display)
+    if not known and contact:
+        try:
+            known = best_first_name(contact, *[c for c in (extra_contacts or ()) if c])
+        except Exception:                                                 # noqa: BLE001
+            known = ""
+    known = reply_brain.clean_name(known) if known else ""
+    if known:
+        return f"{m.group(1)} {known}," + text[m.end():]
+    if current and current.casefold() != "there" and not re.search(r"(?i)\bteam\b", current):
+        return f"{m.group(1)} there," + text[m.end():]
+    return text
 
 
 def best_first_name(contact: Any, *extra: Any) -> str:

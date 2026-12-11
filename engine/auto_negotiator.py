@@ -628,6 +628,20 @@ class ThreadIndex:
         base = next(iter(hits.values())) if len(hits) == 1 else {"street": "", "state": "", "track": "deal"}
         return {**base, "notice": True, "match": "notice_body" if len(hits) == 1 else "notice_unmatched"}
 
+    def might_relate(self, info: dict[str, Any]) -> bool:
+        """From headers alone (no body downloaded): could this message belong to one of our threads? A known sender, one of our Message-IDs
+        in In-Reply-To / References, or a street we wrote about in the subject. Used to skip downloading every other body (v7.0: the
+        unanswered scan downloaded the primary inbox's every non-bulk body and never finished)."""
+        sender = str(info.get("sender") or "")
+        if sender and self.knows(sender):
+            return True
+        refs = f"{info.get('in_reply_to') or ''} {info.get('references') or ''}"
+        if any(mid in self.by_mid for mid in re.findall(r"<[^<>\s]+>", refs)):
+            return True
+        subject = str(info.get("subject") or "")
+        na = _na()
+        return any(na.street_in(subject, key) for key in self.streets if key)
+
     def relate(self, inb: Inbound) -> dict[str, Any] | None:
         """Resolve authoritative headers and exact subjects before considering a named property."""
         if (note := self.notice(inb)) is not None:
@@ -1435,6 +1449,8 @@ def send_reply(inb: Inbound, body: str, *, io: Any, st: dict[str, Any], idx: Thr
         return ReplyResult(False, problems=["a transaction-platform notice (dotloop): no answer goes to it"])
     body = _na().hc.strip_reply_footer(body)          # drafts queued earlier still hold the old footer
     body = _na().hc.sanitize_greeting(body)           # v6.0 item 11: "Hi <<<," -> "Hi there,"
+    body = conversation.repair_greeting(inb.sender, body, texts=[inb.text], stored=str((rec or {}).get("agent_name") or ""),
+                                        display=inb.sender_name, extra_contacts=[(rec or {}).get("agent_phone") or ""])   # v7.0
     if auto and (rec or {}).get("track") != "partner":   # v6.7: never ask for photos / a video the listing already shows (operator sends untouched)
         body = scrub_media_asks(body, rec, inb, state)
     if auto and (scenario in {"AUTO_QUAL", "ROUTINE"} or scenario.startswith("TIER1_")):

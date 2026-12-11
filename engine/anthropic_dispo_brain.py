@@ -1111,14 +1111,92 @@ def hydrate(deal, now):
             d.update(priority=9,stage="DEAD")
 
 
+# -- v7.0 time boxes (2026-12-10: wholesale-disposition.service hit its 12-minute TimeoutStartSec on every run from 15:23 ET on, so no deal was
+# ticked and no buyer was pitched for 8 hours; the deal that hung was never stamped, so it led the next run too) -----------------------------
+TICK_BUDGET_SECONDS = float(os.getenv("DISPO_TICK_BUDGET_SECONDS", "540"))    # stays under the unit's 12-minute TimeoutStartSec
+STEP_SECONDS = float(os.getenv("DISPO_STEP_SECONDS", "150"))
+TIMEBOX = True                                                                  # tests may pin it off
+
+
+class StepTimeout(Exception):
+    """A tick step ran past its time box; it is abandoned (daemon thread) and the tick goes on."""
+
+
+def _timeboxed(seconds, fn, *args, **kwargs):
+    """Run fn under a hard wall-clock limit. On timeout raise StepTimeout; the worker is a daemon thread the process drops at exit."""
+    if not TIMEBOX:
+        return fn(*args, **kwargs)
+    import threading
+    box: dict[str, Any] = {}
+
+    def run():
+        try:
+            box["value"] = fn(*args, **kwargs)
+        except BaseException as exc:                                  # noqa: BLE001 - re-raised in the caller
+            box["error"] = exc
+    worker = threading.Thread(target=run, name=f"dispo-{getattr(fn, '__name__', 'step')}", daemon=True)
+    worker.start()
+    worker.join(max(1.0, seconds))
+    if worker.is_alive():
+        raise StepTimeout(getattr(fn, "__name__", "step"))
+    if "error" in box:
+        raise box["error"]
+    return box.get("value")
+
+
+def _status_path() -> Path:
+    return desk_state.directory() / "dispo_tick_status.json"
+
+
+def _status(**fields) -> None:
+    """The last step the tick reached (counts and codes only), so a run that dies names where it was."""
+    try:
+        path = _status_path()
+        try:
+            doc = json.loads(path.read_text())
+        except (OSError, ValueError):
+            doc = {}
+        doc.update(fields)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(doc, default=str))
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
 def tick(now, *, dry=False, limit=3):
+    import time as _time
     summary={"deals":len(ledger.doc()["deals"]),"pitches":0,"research":[],"holds":[]}
     if dry:
         return {**summary,"dry_run":True,"budget":ac.budget_report(now)}
+    started = _time.monotonic()
+
+    def left():
+        return TICK_BUDGET_SECONDS - (_time.monotonic() - started)
+
+    def box(step, deal_id, fn, *args, **kwargs):
+        """One slow step: never past its own box nor the tick's budget; a timeout or error is a hold, never the end of the tick."""
+        room = min(STEP_SECONDS, left())
+        _status(step=step, deal=deal_id or "", at=datetime.now(timezone.utc).isoformat())
+        if left() < 5:
+            summary["holds"].append({"deal":deal_id,"step":step,"error":"tick_budget"})
+            return None
+        try:
+            return _timeboxed(room, fn, *args, **kwargs)
+        except StepTimeout:
+            summary["holds"].append({"deal":deal_id,"step":step,"error":"Timeout"})
+            LOGGER.warning("dispo tick: %s timed out after %.0f s", step, room)
+        return None
+
     with desk_state.lock(desk_state.directory()/".deal-brain.lock",blocking=False) as mine:
         if not mine:
             return {"skipped":"running"}
-        summary["metro_buyers_added"] = refill_metro_buyers(now)
+        _status(started=now.isoformat(), finished=None, step="start", deal="")
+        try:
+            summary["metro_buyers_added"] = box("metro_buyers", "", refill_metro_buyers, now) or 0
+        except Exception as exc:                                       # noqa: BLE001
+            summary["holds"].append({"deal":"","step":"metro_buyers","error":type(exc).__name__})
+            summary["metro_buyers_added"] = 0
         contacts = registry()
         na = _na()
         source = ledger.doc()["deals"]
@@ -1126,9 +1204,15 @@ def tick(now, *, dry=False, limit=3):
                                                     d.get("priority",9),d.get("last_tick") or "",-d.get("ev",0)))
         for deal in [d for d in ordered if d.get("stage") not in ("DEAD","ASSIGNED_CLOSED")][:limit]:
             key = deal["id"]
+            if left() < 20:
+                summary["holds"].append({"deal":key,"step":"deal","error":"tick_budget"})
+                break
+            with desk_state.edit(ledger.path(),{"deals":{}}) as doc:      # v7.0: stamped first, so a deal that hangs goes to the back next run
+                if key in doc["deals"]:
+                    doc["deals"][key]["last_tick"] = now.isoformat()
             if not deal.get("seller_thread"):
                 try:
-                    hydrate(deal,now)
+                    box("hydrate", key, hydrate, deal, now)
                 except (ValueError,OSError,RuntimeError) as exc:
                     summary["holds"].append({"deal":key,"step":"hydrate","error":type(exc).__name__})
                 deal = ledger.doc()["deals"][key]
@@ -1140,15 +1224,18 @@ def tick(now, *, dry=False, limit=3):
             if refresh and ac.api_key():
                 if deal.get("facts",{}).get("price_floor"):
                     try:
-                        value=deal_underwriting.refresh(deal,now)
+                        value=box("comps", key, deal_underwriting.refresh, deal, now)
                     except (ac.ApiError,ValueError,OSError) as exc:
                         summary["holds"].append({"deal":key,"step":"comps","error":getattr(exc,"kind",type(exc).__name__)})
                 if sum(local(c,deal) and c.get("email_verdict")=="SAFE_TO_EMAIL" for c in contacts)<30:
                     try:
-                        summary["research"].append(discover(deal,now))
+                        found = box("buyers", key, discover, deal, now)
+                        if found is not None:
+                            summary["research"].append(found)
                         contacts=registry()
                     except (ac.ApiError,ValueError,OSError) as exc:
                         summary["holds"].append({"deal":key,"step":"buyers","error":getattr(exc,"kind",type(exc).__name__)})
+            _status(step="pitch", deal=key)
             with desk_state.edit(ledger.path(),{"deals":{}}) as doc:
                 current = doc["deals"][key]
                 current["last_tick"] = now.isoformat()
@@ -1166,9 +1253,11 @@ def tick(now, *, dry=False, limit=3):
         if sms_transport.mode() == "copy_paste_queue":
             summary["sms"] = sms_transport.tick(now, limit=limit)
         try:
-            summary["tier1_released"] = triage_and_release_tier1_approvals(now, st_main=na.load_state())
+            summary["tier1_released"] = box("tier1_release", "", triage_and_release_tier1_approvals, now, st_main=na.load_state())
         except Exception as exc:  # noqa: BLE001
             summary["tier1_release_error"] = type(exc).__name__
+        _status(step="done", deal="", finished=datetime.now(timezone.utc).isoformat(),
+                seconds=round(_time.monotonic() - started), holds=len(summary["holds"]))
     return summary
 
 

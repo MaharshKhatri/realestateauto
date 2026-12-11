@@ -2688,6 +2688,9 @@ def send_item(item: dict[str, Any], st: dict[str, Any], now: datetime, rng: rand
             description = description.get("text") or ""
         copy = policy.listing_copy(copy, description)
     body = with_principal_line(clean_footer(hc.sanitize_greeting(policy.clean(copy))), account)
+    if is_warm(item) or item.get("in_reply_to"):                         # v7.0: a known name is never greeted "Hi there," (nor a brokerage)
+        body = conversation.repair_greeting(str(item.get("to") or ""), body, stored=str(item.get("agent_name") or item.get("recipient_first_name") or ""),
+                                            extra_contacts=[item.get("agent_phone") or ""])
     if item.get("track") != "partner" and not state_block(item, body, now=now):
         body = policy.seller_copy(body, item.get("state"), touch_one=item.get("kind") in followups.OPENERS and not item.get("in_reply_to"))
     healthy = [a.id for a in load_accounts() if not pause_active(st, now, a.id)]
@@ -5179,12 +5182,9 @@ def _warm_followup_body(rec: dict[str, Any], bump_num: int, state: str, account:
     from engine import deal_ledger
 
     from engine import reply_brain
-    signed = ""
-    for row in reversed(list(history)):                                      # v6.2c: greet by the name they sign with
-        signed = reply_brain.signature_name(str(row.get("text") or row.get("body") or ""))
-        if signed:
-            break
-    first = signed or recipient_first_name(rec) or "there"
+    signed = reply_brain.thread_first_name([str(row.get("text") or row.get("body") or "") for row in history])   # v6.2c / v7.0: the name they sign with
+    first = (signed or recipient_first_name(rec)
+             or reply_brain.clean_name(conversation.best_first_name(str(rec.get("to") or ""))) or "there")
     partner = is_partner(rec)
     if partner:
         step = ("Reply if you'd like first look at the next deal in your target market." if bump_num == 1

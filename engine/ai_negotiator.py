@@ -2189,7 +2189,10 @@ def _deliver(c: Ctx, text: str, raw_body: str, numbers: list[int], action: str, 
         if not closer_step(reduced):
             if decision is not None:
                 return _fallback(c, verdict, rng)
-            first = an.first_name(c.inb.sender_name or c.rec.get("agent_name") or "")
+            from engine import reply_brain as _rb                     # v7.0: the name they sign with, never "Cordovarealty"
+            first = (_rb.thread_first_name([row["text"] for row in c.history if row.get("from") == "them"] + [c.inb.text],
+                                           stored=str(c.rec.get("agent_name") or ""), display=c.inb.sender_name or "")
+                     or an.first_name(c.inb.sender_name or c.rec.get("agent_name") or ""))
             if c.track == "buyer_partner":
                 step = "Reply with your preferred channel for deal sheets."
             elif NEVER_SILENT:                                         # v6.6 Part D: the one question still worth asking, from the memory

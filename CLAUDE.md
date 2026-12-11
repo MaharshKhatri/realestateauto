@@ -3651,3 +3651,19 @@ pytest                                      # tests
     buy-box-only or no-marketing state. At <= 5 business days one [DEAL-AT-RISK] per step (numbers, buyer coverage, call / renegotiate /
     cancel choices) and a P1 buyer blitz for the ZIP. Warm deals whose ceiling is a guess get the free comps backfill, 3 a run. Nothing here
     signs, cancels or moves a seller-side number.
+
+- **v7.0 audit fixes, 2026-12-11** (`tests/test_v70_audit_fixes.py`; the VM audit of that night: the disposition tick failed every ~12
+  minutes, `mail_hub.py --unanswered` printed nothing and its inbox pass hung 56 minutes, 8 "Hi there" greetings to a known name):
+  - **Dispo tick time boxes** (`anthropic_dispo_brain.tick`): every slow step (metro buyers, hydrate, comps, buyer discovery, tier-1
+    release) runs in a daemon thread under `DISPO_STEP_SECONDS` (150) and the whole tick under `DISPO_TICK_BUDGET_SECONDS` (540, under
+    the unit's 12-minute start timeout); each deal is stamped `last_tick` BEFORE its slow steps, so a deal that hangs no longer leads every
+    run. A timed-out step is a hold (`{"deal", "step", "error": "Timeout" | "tick_budget"}`), never a failed unit. Status:
+    `state/dispo_tick_status.json` (finished, seconds, holds).
+  - **Unanswered watchdog** (`engine/unanswered.py`): bodies are fetched only for messages whose headers may belong to us
+    (`ThreadIndex.might_relate`: a known sender, our Message-ID in In-Reply-To / References, a street in the subject; `HEADER_PREFILTER`),
+    and each mailbox folder read and Sent read runs under `UNANSWERED_FETCH_SECONDS` (120); a slow mailbox is skipped, not the scan.
+  - **Greetings** (`reply_brain.bare_signature_name`, `thread_first_name`, `conversation.repair_greeting`): a first name signed alone on one
+    of the last lines counts as the signature; a fused brokerage word ("Cordovarealty") is never a name; every reply in a live thread
+    (`auto_negotiator.send_reply`, warm sends in `national_autopilot.send_item`, the warm follow-up, the negotiator's fallback) has
+    "Hi there," / a company / a "Team" greeting replaced by the person's known first name, and a non-person name with nothing known becomes
+    "Hi there,". `GREETING_REPAIR` turns it off.

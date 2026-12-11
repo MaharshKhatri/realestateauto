@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import sqlite3
 from dataclasses import asdict, dataclass
@@ -264,6 +265,46 @@ def voice_unanswered(events: Iterable[dict[str, Any]], answered: Any, now: datet
 
 
 # -- the scan --------------------------------------------------------------------------------------------------------------------------
+FETCH_SECONDS = float(os.getenv("UNANSWERED_FETCH_SECONDS", "120"))   # v7.0: one mailbox folder never holds the whole scan
+HEADER_PREFILTER = True                                                    # v7.0: bodies only for messages that may be ours
+
+
+def _relevant(idx: Any):
+    def keep(info: dict[str, Any]) -> bool:
+        if info.get("bulk"):
+            return False
+        if not HEADER_PREFILTER or not hasattr(idx, "might_relate"):
+            return True
+        return bool(idx.might_relate(info))
+    return keep
+
+
+def _boxed(label: str, fn: Any, *args: Any, **kwargs: Any) -> Any:
+    import threading
+    box: dict[str, Any] = {}
+
+    def run() -> None:
+        try:
+            box["value"] = fn(*args, **kwargs)
+        except BaseException as exc:                                   # noqa: BLE001 - re-raised below
+            box["error"] = exc
+    worker = threading.Thread(target=run, name=f"unanswered-{label}", daemon=True)
+    worker.start()
+    worker.join(max(1.0, FETCH_SECONDS))
+    if worker.is_alive():
+        raise TimeoutError(f"{label} read took over {FETCH_SECONDS:.0f} s")
+    if "error" in box:
+        raise box["error"]
+    return box.get("value")
+
+
+def _fetch_boxed(io: Any, mb: str, folder: str, days: int, idx: Any) -> list[Any]:
+    """io.fetch under a wall-clock limit (a daemon thread the process drops at exit). A timeout raises TimeoutError, which the scan reports
+    as "<mailbox> <folder>: TimeoutError" and goes on: the 2026-12-10 audit's primary-inbox pass hung for 56 minutes, and a scan that never
+    returns raises no [UNANSWERED] alert at all."""
+    return list(_boxed(f"{mb} {folder}", io.fetch, mb, folder, days, relevant=_relevant(idx)) or [])
+
+
 def scan(now: datetime | None = None, *, io: Any = None, days: int = LOOKBACK_DAYS) -> tuple[list[Row], list[str]]:
     """Every unanswered human reply on a known thread, oldest first, plus read errors (mailbox: exception name)."""
     from engine import auto_negotiator as an
@@ -288,7 +329,7 @@ def scan(now: datetime | None = None, *, io: Any = None, days: int = LOOKBACK_DA
     sent_by: dict[str, list] = {}
     for mb in list(io.accounts):
         try:
-            sent_by[mb] = list(io.sent_messages(mb, days + 1))
+            sent_by[mb] = list(_boxed(f"{mb} sent", io.sent_messages, mb, days + 1))
         except Exception as exc:                                       # noqa: BLE001 - can't tell = not listed as unanswered
             errors.append(f"{mb} sent: {type(exc).__name__}")
     every_sent = [row for rows_ in sent_by.values() for row in rows_]
@@ -298,7 +339,7 @@ def scan(now: datetime | None = None, *, io: Any = None, days: int = LOOKBACK_DA
         sent = every_sent if ANY_MAILBOX else sent_by[mb]             # v6.8: the operator may answer from any mailbox
         for folder in ("inbox", "spam"):
             try:
-                msgs = io.fetch(mb, folder, days, relevant=lambda info: not info["bulk"])
+                msgs = _fetch_boxed(io, mb, folder, days, idx)
             except Exception as exc:                                   # noqa: BLE001
                 errors.append(f"{mb} {folder}: {type(exc).__name__}")
                 continue
