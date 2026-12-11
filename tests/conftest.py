@@ -466,6 +466,43 @@ def _pre_v70e_defaults(request):
 
 
 @pytest.fixture(autouse=True, scope="module")
+def _pre_v71_defaults(request):
+    """v7.1 reverse wholesaling: stated buy boxes, the buyer check-in cadence, locked-box markets and ZIPs first, the locked-buyer
+    score, the lined-up-buyer cap and READY trigger, and the $1,000 fee floor. Older fixtures pin v7.0e (the $5,000 floor, all off);
+    tests/test_v71_* run the new rules."""
+    if request.module.__name__.rpartition(".")[2].startswith("test_v71_"):
+        yield
+        return
+    mp = pytest.MonkeyPatch()
+    from engine import (buyer_first, buyer_relationships, close_probability, deal_ledger, dispo_ladder, free_lead_sourcing,
+                        offer_ladder, offer_math, reverse_wholesale, state_rules)
+    mp.setattr(buyer_relationships, "ENABLED", False)
+    mp.setattr(reverse_wholesale, "ENABLED", False)
+    mp.setattr(free_lead_sourcing, "REVERSE_MARKETS", False)
+    mp.setattr(free_lead_sourcing, "LOCKED_ZIPS_FIRST", False)
+    mp.setattr(close_probability, "LOCKED_BUYER_POINTS", 0)
+    mp.setattr(offer_ladder, "REVERSE_CAP", False)
+    mp.setattr(buyer_first, "REVERSE_READY", False)
+    mp.setattr(offer_ladder, "FEE_FLOOR", 5_000)
+    mp.setattr(deal_ledger, "FEE_FLOOR", 5_000)
+    mp.setattr(dispo_ladder, "FEE_FLOOR", 5_000)
+    mp.setattr(offer_math, "MIN_BUYOUT_FEE", 5_000)
+    mp.setattr(state_rules, "MIN_FEE_OVERRIDE", 5_000)
+    try:
+        import importlib
+        import sys
+        from pathlib import Path
+        scripts = str(Path(__file__).resolve().parents[1] / "scripts")
+        if scripts not in sys.path:
+            sys.path.insert(0, scripts)
+        mp.setattr(importlib.import_module("national_autopilot"), "RELATIONSHIP_SLOT", False)
+    except Exception:                                                # noqa: BLE001 - a module that can't load has nothing to pin
+        pass
+    yield
+    mp.undo()
+
+
+@pytest.fixture(autouse=True, scope="module")
 def _pre_v67_defaults(request):
     """v6.7: no photo / video ask when the listing already shows photos (engine/listing_media). Older fixtures are listed houses whose expected
     replies still ask for photos or a recorded video; tests/test_v67_* run the rule live."""
@@ -483,8 +520,8 @@ def _pre_v67_defaults(request):
 def _pre_fee_floor_1211(request):
     """2026-12-11 (operator: any positive fee counts): the fee floor dropped from $5,000 to $1,000 (deal_ledger / offer_ladder /
     dispo_ladder FEE_FLOOR, state_profiles deal_floors.min_spread and fee_ladder, the ingester default). Older fixtures pin the
-    $5,000 floor; tests/test_v70f_* run the new one."""
-    if request.module.__name__.rpartition(".")[2].startswith("test_v70f_"):
+    $5,000 floor; tests/test_v70f_* and every later version run the new one."""
+    if request.module.__name__.rpartition(".")[2].startswith(("test_v70f_", "test_v71", "test_v72", "test_v73", "test_v74")):
         yield
         return
     from engine import deal_ledger, dispo_ladder, offer_ladder, state_rules

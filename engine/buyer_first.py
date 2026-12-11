@@ -72,6 +72,9 @@ def _stage_at_least(deal: dict[str, Any], stage: str) -> bool:
     return _STAGES.index(current) >= _STAGES.index(stage)
 
 
+REVERSE_READY = True          # v7.1: deal["reverse"]["lined_up"] (engine/reverse_wholesale) makes a deal buyer-ready
+
+
 def ready_reason(deal: dict[str, Any]) -> str:
     """Why this deal needs buyers now ("" = not yet). Pure: reads the deal record only."""
     from engine import buyer_shortlist, buyer_targets
@@ -93,6 +96,8 @@ def ready_reason(deal: dict[str, Any]) -> str:
         if ceiling and floor <= ceiling + READY_WITHIN:
             return "seller_floor_within_reach"
         return ""                                                     # a floor above our reach (or no ceiling to judge it): not yet
+    if REVERSE_READY and ceiling and isinstance(deal.get("reverse"), dict) and deal["reverse"].get("lined_up"):
+        return "buyer_lined_up"                                       # v7.1: a tier A / B buyer's locked buy box already fits this house
     if deal_ledger.offers_made(deal) and _stage_at_least(deal, "CONDITION_KNOWN"):
         return "offer_in_writing"
     if ceiling and deal.get("make_an_offer"):

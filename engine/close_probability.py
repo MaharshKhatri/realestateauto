@@ -799,6 +799,9 @@ def _band_of(score: int, bands: dict[str, float]) -> str:
     return "D"
 
 
+LOCKED_BUYER_POINTS = 15     # v7.1: a tier A / B buyer's locked box fits the house (half for a tier C box)
+
+
 def score(c: dict[str, Any], *, buyer_density: dict[str, int] | None = None, policy: dict[str, Any] | None = None,
           now: datetime | None = None) -> dict[str, Any]:
     """{"score": 0-100, "boost": the same number, "tier": "A" | "B" | "C" | "D", "reasons": ["+20 price: ...", ...], "parts": {component:
@@ -901,6 +904,17 @@ def score(c: dict[str, Any], *, buyer_density: dict[str, int] | None = None, pol
     key, tier = market_of(c, pol)
     if tier is not None:
         put("market", w.get(f"tier{tier}_market", 0), f"a Tier-{tier} market ({key})")
+    # v7.1 reverse wholesaling: a buyer's LOCKED buy box already fits this house (engine/reverse_wholesale)
+    if LOCKED_BUYER_POINTS:
+        try:
+            from engine import reverse_wholesale
+            matched = reverse_wholesale.match(c, now or datetime.now(timezone.utc), locked=reverse_wholesale.locked_cached())
+        except Exception:                                       # noqa: BLE001 - never breaks the score
+            matched = []
+        if matched:
+            strong = [m for m in matched if m["tier"] in reverse_wholesale.LINED_UP_TIERS]
+            put("locked_buyer", LOCKED_BUYER_POINTS if strong else LOCKED_BUYER_POINTS // 2,
+                f"{len(matched)} locked buy box(es) fit it ({len(strong)} tier A / B)")
     # penalties
     if f["retail"]:
         put("retail", w["retail"], "retail wording with no distress word: " + "; ".join(f["retail"][:3]))

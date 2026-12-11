@@ -5131,7 +5131,7 @@ HOOK_MODULES = ("engine/ceo_negotiator.py", "engine/ceo_research_tools.py", "eng
                 "engine/money_sheet.py", "engine/desk_digest.py", "engine/money_safety.py", "engine/call_transcripts.py",
                 "engine/buyer_targets.py", "engine/unsent_drafts.py", "engine/unanswered.py",
                 "engine/routine_ingest.py", "engine/reply_teasers.py", "engine/buyer_shortlist.py", "engine/salvage.py",
-                "engine/dispo_ladder.py")
+                "engine/dispo_ladder.py", "engine/reverse_wholesale.py")
 HOOKS: dict[str, dict[str, Any]] = {
     "brain_30m": {"regime": "business", "every": 30},
     "emd_check": {"regime": "business", "every": 60},
@@ -5153,6 +5153,7 @@ HOOKS: dict[str, dict[str, Any]] = {
     "reply_teasers": {"regime": "any", "every": 10},            # v6.2c-2: an agent replied -> no-address teaser to the top 10 buyers, once
     "buyer_shortlist": {"regime": "business", "every": 5},      # v6.5: warm-deal shortlists, pre-warm, acceptance first wave, [BUYER-SLA]
     "salvage": {"at": ((9, 30),)},
+    "reverse_wholesale": {"regime": "any", "every": 15},       # v7.1: buy boxes -> registry, locked demand, reverse markets, deal["reverse"]
     "dispo_ladder": {"regime": "any", "every": 30},             # v6.9: deadline-aware buyer price ladder, [DEAL-AT-RISK], comps backfill                              # v6.6 Part E: the daily salvage pass (any day, inside reply hours)
 }
 STRATEGY_WINDOW = timedelta(minutes=90)
@@ -6149,7 +6150,8 @@ def tick_priority_desk(now, st):
                and reads[a.id]["healthy"] and not pause_active(st, now, a.id) and mailbox_pool.ready(a, st, now)
                and read_since_wake(st, a.id, now)
                and (parse_iso(acct_state(st, a.id).get("next_send_after")) or now) <= now]
-    if choices and (hunt_only or desk_dispatch.pending_hunt_pitches() or any(a.get("kind") == "metro_pitch" and a.get("status") == "pending"
+    checkins_due = bool(choices) and not hunt_only and RELATIONSHIP_SLOT and _checkins_due(now)
+    if choices and (hunt_only or checkins_due or desk_dispatch.pending_hunt_pitches() or any(a.get("kind") == "metro_pitch" and a.get("status") == "pending"
                        for d in deal_ledger.doc()["deals"].values() for a in d.get("actions", {}).values())):
         verified = []
         for account in choices:
@@ -6183,7 +6185,25 @@ def tick_priority_desk(now, st):
         if sent_list:
             result["metro"] = sent_list[0]
             result["metro_sent"] = len(sent_list)
+        if checkins_due and verified and not STOP.is_set():         # v7.1: one buyer relationship check-in a cycle, from a mailbox the
+            try:                                                    # pitches left free, through the pitch gates (engine/buyer_relationships)
+                from engine import buyer_relationships
+                if (out := buyer_relationships.dispatch_one(now, verified, load_state(), used, caps)):
+                    result["checkin"] = out
+            except Exception as exc:                                # noqa: BLE001 - never stops the sender
+                log(f"buyer check-in failed ({type(exc).__name__})")
     return result
+
+
+RELATIONSHIP_SLOT = True      # v7.1: tick_priority_desk sends one buyer relationship check-in a cycle (tests turn it off)
+
+
+def _checkins_due(now):
+    try:
+        from engine import buyer_relationships
+        return buyer_relationships.has_due(now)
+    except Exception:                                               # noqa: BLE001
+        return False
 
 
 def cmd_sms_brake_report(args: argparse.Namespace, now: datetime | None = None) -> int:

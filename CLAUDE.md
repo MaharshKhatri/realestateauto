@@ -3789,3 +3789,31 @@ pytest                                      # tests
     [APPROVE-CONTRACT] with the staged notice instead of sending the cancellation (`manual_cancel_alert`).
   - **Send cap** (`national_autopilot.counts_external`): mail to our own mailboxes / the alert inbox / OPS_MAIL_TO and tagged "[ALERT]" subjects never
     count toward a mailbox's 24-hour external count. Hand-typed mail to agents still counts.
+- **v7.1 reverse wholesaling, 2026-12-11** (operator: buyers on full blast, more states and cities, houses for locked buy boxes;
+  `engine/buy_box.py`, `engine/buyer_relationships.py`, `engine/reverse_wholesale.py`, `tests/test_v71_reverse_wholesale.py`; older fixtures
+  pinned by conftest `_pre_v71_defaults`; prompts in `prompts/reverse_wholesale_buy_box_and_seller_match_1211.md`):
+  - **Buy boxes** (`engine/buy_box.py`, store `state/buy_boxes.json`, env `WHOLESALE_BUY_BOXES`): a regex parser (no model) reads ZIPs,
+    metros, price cap / floor / % of ARV, beds, baths, products, units, rehab level, tenants OK, close days, funding, POF, exits, capacity and
+    exclusions from a buyer's own words. Each field keeps its source; a lower source (buyer 4 > operator 3 > deed 2 > research 1) never
+    overwrites a higher one. LOCKED = location, price, product and condition stated by the buyer (or the operator) within 60 days; stale
+    after 45 (the cadence asks to re-confirm). `anthropic_dispo_brain.remember_buy_box` records every buy-box reply; the registry
+    (`state/verified_buyers.json`) seeds research / deed boxes and gets the stated ZIPs / price / multifamily back (`sync_registry`), so the
+    existing matcher uses them. The Duet importer reads "Buy box" / "Criteria" / "ZIPs" columns.
+  - **Relationships** (`engine/buyer_relationships.py`, `state/buyer_relationships.json`): tier A (closed with us, or locked box + POF / 3+
+    recorded buys + a reply in 60 days), B (locked box or a reply in 90 days), C (buys, no reply), D (stopped, or 3 check-ins unanswered:
+    one try after a 90-day rest). Check-ins every 7 / 14 / 21 / 90 days: the next missing box question, a re-confirm of a stale box, or
+    "what are you buying right now?" ("I'm working on a few as-is houses in <metro>" only when a live deal is there). Price-free and
+    property-free; Michigan / Alabama boxes are summarized without a price; Pennsylvania gets nothing. One check-in per sender cycle
+    (`national_autopilot.tick_priority_desk`, `RELATIONSHIP_SLOT`), 40 a day, through the same gates as a buyer pitch (cold block,
+    mailbox caps and pacing, conversation kind `buyer_checkin`: 6 days apart and 3 unanswered at most, state gate, Indiana lines, CAN-SPAM).
+  - **Seller matching** (`engine/reverse_wholesale.py`, runner hook every 15 minutes): metros with 2+ locked buyers in a state that has a
+    closing table become refill markets (`rw_<metro>_<st>`, tier 2, their ZIPs) and their ZIPs are pulled first; a house that fits a locked
+    box (place, product, beds, tenants, rehab, exclusions, ask at most 1.2x the buyer's number) gets +15 close-probability points; a deal that
+    fits a tier A / B buyer carries `deal["reverse"]` = {lined_up, buyer_price, fee, offer_cap}. `offer_ladder` caps buyer_max at that
+    buyer's number (a stated box only ever LOWERS what the seller hears) and `buyer_first` marks the deal READY (`buyer_lined_up`), so the
+    shortlist and the metro teaser go the same cycle. Pitching rules are unchanged: confirm-first, no street before "Confirmed".
+  - **$1,000 fee floor** (operator: any profit of $1K or more is a deal): `deal_ledger.FEE_FLOOR` / `offer_ladder.FEE_FLOOR` 1,000, the
+    fee ladder ends 5,000 / 2,500 / 1,000 (`config/state_profiles.yaml`, `state_rules.DEFAULT_FEE_LADDER`), `offer_math.buyout_fee` steps
+    $5K then $2.5K then $1K. `reverse_wholesale.fee_for` aims for 8% of the buyer's number, $1,000-$10,000.
+  - `python -m engine.buy_box --parse "<text>" | --stats`, `python -m engine.buyer_relationships --due | --tiers`,
+    `python -m engine.reverse_wholesale --demand | --markets | --tick [--dry-run]`.

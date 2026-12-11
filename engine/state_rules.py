@@ -214,6 +214,7 @@ def _profiles() -> dict[str, StateProfile]:
 
 
 DEFAULT_FEE_LADDER = (25000.0, 20000.0, 15000.0, 10000.0, 5000.0, 2500.0, 1000.0)
+MIN_FEE_OVERRIDE: float | None = None    # v7.1: tests pin the pre-v7.1 $5,000 floor here; production reads deal_floors.min_spread ($1,000)
 # (ARV below, the end buyer's minimum profit); None = no ceiling. The operator's numbers, 2026-11-19.
 DEFAULT_PROFIT_TIERS: tuple[tuple[float | None, float], ...] = ((200000.0, 20000.0), (300000.0, 25000.0),
                                                                 (500000.0, 35000.0), (None, 45000.0))
@@ -232,6 +233,8 @@ def floors() -> dict[str, float]:
                 continue
             if math.isfinite(f):
                 base[k] = f
+    if MIN_FEE_OVERRIDE is not None:
+        base["min_spread"] = float(MIN_FEE_OVERRIDE)
     return base
 
 

@@ -1300,11 +1300,13 @@ CONVO_GATES = {                          # entrypoint -> the conversation call i
     "engine/sms_gateway.py::reserve_outbound": "may_send",
     "engine/desk_dispatch.py::dispatch": "may_send",
     "engine/offer_letter.py::dispatch": "may_send",
+    "engine/buyer_relationships.py::dispatch_one": "may_send",
 }
 CONVO_SEND_SITES = {                     # a function that puts mail / a text on the wire -> the gated entrypoint in front of it
     "engine/auto_negotiator.py::send": "engine/auto_negotiator.py::send_reply",
     "engine/desk_dispatch.py::dispatch": "engine/desk_dispatch.py::dispatch",
     "engine/offer_letter.py::dispatch": "engine/offer_letter.py::dispatch",
+    "engine/buyer_relationships.py::dispatch_one": "engine/buyer_relationships.py::dispatch_one",
     "engine/sms_gateway.py::send_sms": "engine/sms_gateway.py::reserve_outbound",
     "engine/sms_gateway.py::send_text": "engine/sms_gateway.py::reserve_outbound",
     "engine/sms_gateway.py::process_due_outbox": "engine/sms_gateway.py::reserve_outbound",
