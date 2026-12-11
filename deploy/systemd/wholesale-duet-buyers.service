@@ -1,0 +1,20 @@
+[Unit]
+Description=Import the "Duet Buyers" Google Sheet into the buyer registry (unverified buyers, deduped)
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=@HOME@/realestateauto/data/CLOUD_ACTIVE
+ConditionPathExists=!@HOME@/realestateauto/data/MAC_ACTIVE
+ConditionPathExists=@HOME@/realestateauto/.env
+
+[Service]
+Type=oneshot
+User=@USER@
+WorkingDirectory=@HOME@/realestateauto
+Environment=TZ=America/New_York
+Environment=PYTHONUNBUFFERED=1
+ExecStart=@HOME@/realestateauto/.venv/bin/python @HOME@/realestateauto/scripts/import_duet_buyers.py --apply --json
+TimeoutStartSec=600
+MemoryMax=400M
+Nice=10
+NoNewPrivileges=true
+SyslogIdentifier=wholesale-duet-buyers

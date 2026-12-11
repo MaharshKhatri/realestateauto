@@ -1,0 +1,12 @@
+[Unit]
+Description=Import the Duet Buyers sheet daily at 7:00 AM and 1:00 PM ET
+
+[Timer]
+OnCalendar=*-*-* 07:00:00 America/New_York
+OnCalendar=*-*-* 13:00:00 America/New_York
+Persistent=true
+AccuracySec=1min
+Unit=wholesale-duet-buyers.service
+
+[Install]
+WantedBy=timers.target
