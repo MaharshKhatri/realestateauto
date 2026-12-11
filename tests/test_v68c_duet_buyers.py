@@ -76,3 +76,9 @@ def test_stop_list_unreadable_fails_closed(monkeypatch):
     from engine import free_lead_sourcing as fls
     monkeypatch.setattr(fls, "_na", lambda: (_ for _ in ()).throw(OSError("x")))
     assert duet._suppressed("a@b.com", "") is True
+
+
+def test_the_real_sheet_headers_map():
+    rows = duet.read_rows("Date added,Name,Company,Email,Phone,City,Price range,Buyer type,Source,Source link,Notes\n"
+                          "12/11,Pat,P Co,p@pco.com,,Detroit,$50K-$90K,flipper,web,https://pco.com/about,\n")
+    assert rows[0]["tag"] == "flipper" and rows[0]["source_url"] == "https://pco.com/about" and rows[0]["email"] == "p@pco.com"

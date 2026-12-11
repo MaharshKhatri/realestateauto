@@ -360,6 +360,8 @@ def _pre_v68_defaults(request):
     mp.setattr(offer_ladder, "OFFER_CONTEXT", False)
     mp.setattr(sms_gateway, "MALFORMED_ONCE_A_DAY", False)
     mp.setattr(sms_reply_digest, "ENABLED", False)
+    from engine import sms_safe
+    mp.setattr(sms_safe, "AUTO_PRICED", False)          # v6.8c: older fixtures keep the [APPROVE-REPLY] priced draft
     from engine import money_safety
     mp.setattr(money_safety, "QUIET_UNTIL_ACCEPTED", False)   # v6.8: the double-close mail waits for an acceptance
     mp.setattr(text_rules, "ACK_FALLBACK", False)             # v6.8: a promise gets a short ack first

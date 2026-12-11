@@ -26,6 +26,7 @@ from engine import conversation
 LOGGER = logging.getLogger(__name__)
 UTC = timezone.utc
 ENABLED = True
+AUTO_PRICED = True     # v6.8c (operator 2026-12-10: "you take all the decisions, send all offers"): the ladder's next rung goes out by itself
 
 PRICE_ACK = "Thanks, I have the seller's number. I'm checking it against my repair estimate and will get back to you here shortly."
 WRAP_UP = "Thanks, that helps. I'm running my numbers now and will text you back here."
@@ -46,6 +47,23 @@ def _street(deal: dict[str, Any]) -> str:
 
 def _phone(deal: dict[str, Any]) -> str:
     return str(deal.get("agent_phone") or deal.get("sms_seller_number") or "")
+
+
+def priced_text(deal: dict[str, Any] | None) -> tuple[str, int]:
+    """The ladder's next rung as a non-binding text, after the self-audit (never above the ceiling, never a number they turned down).
+    ("", 0) when no rung is left or the audit refuses it."""
+    from engine import offer_ladder
+    try:
+        rung = offer_ladder.next_rung(deal or {})
+    except Exception:                                                     # noqa: BLE001 - no ceiling = no number
+        rung = None
+    if not rung:
+        return "", 0
+    text = (f"Thanks for the number. My non-binding as-is cash offer is ${int(rung):,}, subject to a written agreement and inspection. "
+            "Would the seller consider it?")
+    if offer_ladder.self_audit(text, deal=deal or {}, price_check=True, ack_check=False):
+        return "", 0
+    return text, int(rung)
 
 
 def priced_draft(deal: dict[str, Any], inbound: str, now: datetime) -> str:
@@ -80,8 +98,12 @@ def ladder(deal: dict[str, Any] | None, inbound: str, now: datetime) -> list[str
     deal = deal or {}
     out: list[str] = []
     if conversation.dollar_amounts(inbound or ""):
-        priced_draft(deal, inbound, now)
-        out.append(PRICE_ACK)
+        auto = priced_text(deal)[0] if AUTO_PRICED else ""
+        if auto:
+            out.append(auto)                                              # v6.8c: the number goes out itself (self-audited, at or under the ceiling)
+        else:
+            priced_draft(deal, inbound, now)
+            out.append(PRICE_ACK)
     known = {slot for slot, keys in conversation.FACT_KEYS.items() if any((deal.get("facts") or {}).get(k) for k in keys)}
     from engine import listing_media                                     # v6.7: no photo / video ask when the listing shows photos
     step = conversation.next_step(_phone(deal), _street(deal), now, known=known,

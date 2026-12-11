@@ -36,7 +36,8 @@ EMAIL = re.compile(r"^[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 STATES = {"AL", "FL", "GA", "IN", "KS", "MI", "MO", "NC", "OH", "TN", "TX", "WI", "NY", "PA", "NJ", "IL", "KY", "SC"}
 HEADERS = {"name": "name", "full name": "name", "contact": "name", "company": "company", "email": "email", "e-mail": "email",
            "phone": "phone", "phone number": "phone", "city": "city", "market": "city", "metro": "city", "price range": "price_range",
-           "price": "price_range", "range": "price_range", "tag": "tag", "tags": "tag", "type": "tag"}
+           "price": "price_range", "range": "price_range", "tag": "tag", "tags": "tag", "type": "tag", "buyer type": "tag",
+           "source link": "source_url", "notes": "notes"}
 
 
 def digits10(value: Any) -> str:
@@ -155,6 +156,7 @@ def plan(rows: list[dict[str, str]], registry: list[dict[str, Any]], now: dateti
                "phone": ("+1" + phone) if phone else "", "market": market, "box": box or "cash buyer",
                "role": "cash buyer (unverified, Duet research)", "channel": "email" if email else "sms",
                "outreach_class": "disposition", "email_verdict": "", "source": SOURCE, "tag": row.get("tag", ""),
+               "source_url": row.get("source_url", ""),
                "added_at": now.isoformat()}
         if lo:
             rec["price_min"] = lo

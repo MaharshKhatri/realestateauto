@@ -663,9 +663,13 @@ def _seller(message, deal_id, history=()):
             offer = f"My revised cash number is ${value:,}, as-is and non-binding with a 10-14 day close. Would you present it to the seller?"
         return Reply((offer,), deal_id, counter=value, offer_email=offer_email, offer_price=value), facts
     if number_q and not value:
+        from engine import sms_safe
+        if sms_safe.AUTO_PRICED and not deal.get("short_sale"):
+            auto, rung = sms_safe.priced_text(deal)
+            if auto:                                               # v6.8c: they asked for our number: the ladder's next rung goes out itself
+                return Reply((" ".join(filter(None, (opening, auto))),), deal_id, counter=rung, offer_price=rung), facts
         # v6.8: "give me a number" with no rung the gates allow: a holding line now, the ladder's priced draft to [APPROVE-REPLY]
         try:
-            from engine import sms_safe
             sms_safe.priced_draft(deal, text, now)
         except Exception:                                          # noqa: BLE001 - the holding text still goes
             LOGGER.warning("sms: priced draft for a number request failed")
