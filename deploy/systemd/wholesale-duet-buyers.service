@@ -1,4 +1,6 @@
 [Unit]
+StartLimitIntervalSec=600
+StartLimitBurst=3
 Description=Import the "Duet Buyers" Google Sheet into the buyer registry (unverified buyers, deduped)
 After=network-online.target
 Wants=network-online.target
@@ -7,6 +9,8 @@ ConditionPathExists=!@HOME@/realestateauto/data/MAC_ACTIVE
 ConditionPathExists=@HOME@/realestateauto/.env
 
 [Service]
+RestartSec=15
+Restart=on-failure
 Type=oneshot
 User=@USER@
 WorkingDirectory=@HOME@/realestateauto

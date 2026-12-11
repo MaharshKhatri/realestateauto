@@ -82,3 +82,18 @@ def test_the_real_sheet_headers_map():
     rows = duet.read_rows("Date added,Name,Company,Email,Phone,City,Price range,Buyer type,Source,Source link,Notes\n"
                           "12/11,Pat,P Co,p@pco.com,,Detroit,$50K-$90K,flipper,web,https://pco.com/about,\n")
     assert rows[0]["tag"] == "flipper" and rows[0]["source_url"] == "https://pco.com/about" and rows[0]["email"] == "p@pco.com"
+
+
+def test_separate_state_column_picks_the_metro():
+    rows = duet.read_rows("Date added,Name,Company,Email,Phone,City,State,Price range,Tag\n12/11,A,B,a@b.com,,Columbus,OH,$50K-$100K,Hamilton\n")
+    new, c = duet.plan(rows, REGISTRY, NOW, suppressed=lambda e, p: False)
+    assert c["new"] == 1 and new[0]["market"] == "Columbus, OH" and new[0]["tag"] == "Hamilton"
+
+
+def test_new_buyers_trigger_the_hunting_deal_blast_in_their_metro(monkeypatch):
+    from engine import anthropic_dispo_brain as brain, deal_ledger
+    deals = {"h": {"city": "Columbus", "state": "OH", "stage": "UNDER_CONTRACT"}, "x": {"city": "Dayton", "state": "OH", "stage": "INQUIRY"}}
+    monkeypatch.setattr(deal_ledger, "doc", lambda: {"deals": deals})
+    calls = []
+    monkeypatch.setattr(brain, "dispatch_metro_buyer_blast", lambda key, now, accepted=False: calls.append(key) or 3)
+    assert duet.pitch_hunting_deals({"Columbus, OH"}, NOW) == 3 and calls == ["h"]

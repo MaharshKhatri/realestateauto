@@ -36,7 +36,7 @@ EMAIL = re.compile(r"^[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 STATES = {"AL", "FL", "GA", "IN", "KS", "MI", "MO", "NC", "OH", "TN", "TX", "WI", "NY", "PA", "NJ", "IL", "KY", "SC"}
 HEADERS = {"name": "name", "full name": "name", "contact": "name", "company": "company", "email": "email", "e-mail": "email",
            "phone": "phone", "phone number": "phone", "city": "city", "market": "city", "metro": "city", "price range": "price_range",
-           "price": "price_range", "range": "price_range", "tag": "tag", "tags": "tag", "type": "tag", "buyer type": "tag",
+           "price": "price_range", "range": "price_range", "tag": "tag", "tags": "tag", "type": "tag", "buyer type": "tag", "state": "state", "st": "state",
            "source link": "source_url", "notes": "notes"}
 
 
@@ -140,7 +140,10 @@ def plan(rows: list[dict[str, str]], registry: list[dict[str, Any]], now: dateti
         if not email and not phone:
             counts["no_contact"] += 1
             continue
-        market = market_for(row.get("city"), known)
+        city = row.get("city", "")
+        if row.get("state") and not re.search(r"[, ]\s*[A-Za-z]{2}$", city.strip()):
+            city = f"{city}, {row['state'].strip().upper()}"
+        market = market_for(city, known)
         key_name = name_key(row.get("company") or row.get("name"))
         if (email and email in emails) or (phone and phone in phones) or (key_name and (key_name, market) in names):
             counts["duplicate"] += 1
@@ -195,6 +198,23 @@ def apply(new: list[dict[str, Any]], path: Path = REGISTRY) -> int:
     return added
 
 
+def pitch_hunting_deals(markets: set[str], now: datetime) -> int:
+    """New buyers in a metro with a deal under contract / accepted / hunting get that deal's teaser now (no address, a $25K band),
+    through the normal metro blast and every dispatch gate. Returns how many pitches were staged."""
+    staged = 0
+    try:
+        from engine import anthropic_dispo_brain as brain
+        from engine import deal_ledger
+        for key, deal in deal_ledger.doc()["deals"].items():
+            hunting = deal.get("stage") == "UNDER_CONTRACT" or deal.get("accepted_at") or deal.get("status") == "BUYER_HUNT"
+            label = f"{str(deal.get('city') or '').strip()}, {str(deal.get('state') or '').strip().upper()}"
+            if hunting and label in markets:
+                staged += int(brain.dispatch_metro_buyer_blast(key, now, accepted=True) or 0)
+    except Exception:                                                # noqa: BLE001 - the import itself already succeeded
+        return staged
+    return staged
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Import the Duet Buyers sheet into the buyer registry")
     ap.add_argument("--csv")
@@ -218,6 +238,8 @@ def main(argv: list[str] | None = None) -> int:
     registry = json.loads(REGISTRY.read_text()).get("buyers", []) if REGISTRY.exists() else []
     new, counts = plan(read_rows(text), registry, datetime.now(timezone.utc))
     counts["added"] = apply(new) if a.apply and new else 0
+    if counts["added"]:
+        counts["pitched"] = pitch_hunting_deals({r["market"] for r in new}, datetime.now(timezone.utc))
     counts["applied"] = bool(a.apply)
     print(json.dumps(counts) if a.json else " ".join(f"{k}={v}" for k, v in counts.items()))
     return 0

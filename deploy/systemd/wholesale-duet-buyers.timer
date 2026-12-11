@@ -1,8 +1,9 @@
 [Unit]
-Description=Import the Duet Buyers sheet daily at 7:00 AM and 1:00 PM ET
+Description=Import the Duet Buyers sheet at 7:00 AM, 8:15 AM (after Duet's 7:43 run) and 1:00 PM ET
 
 [Timer]
 OnCalendar=*-*-* 07:00:00 America/New_York
+OnCalendar=*-*-* 08:15:00 America/New_York
 OnCalendar=*-*-* 13:00:00 America/New_York
 Persistent=true
 AccuracySec=1min
