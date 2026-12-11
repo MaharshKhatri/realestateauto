@@ -3785,5 +3785,7 @@ pytest                                      # tests
     (`buyer_targets.signed`); buyer hunting itself is unchanged.
   - **AI override expiry** (`anthropic_client.override_expired`, env `AI_OVERRIDE_UNTIL`, ISO, Eastern when naive): from that moment AI_MODEL_POLICY and
     AI_DAILY_CAP_USD in the environment are ignored (lean, $3.00 a day) with no SSH needed.
+  - **Manual-cancel escrows** (`emd_tracker --open ID ... --manual-cancel`, escrow field `manual_cancel`): deadlines and alarms run, but Day 8 raises
+    [APPROVE-CONTRACT] with the staged notice instead of sending the cancellation (`manual_cancel_alert`).
   - **Send cap** (`national_autopilot.counts_external`): mail to our own mailboxes / the alert inbox / OPS_MAIL_TO and tagged "[ALERT]" subjects never
     count toward a mailbox's 24-hour external count. Hand-typed mail to agents still counts.
