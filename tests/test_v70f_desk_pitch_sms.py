@@ -1,0 +1,34 @@
+"""2026-12-11: a deal's buyer pitch routed to the SMS queue (routed_sms, no "pool") is sent by the live worker, through copy_for's gates."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+from engine import sms_transport as t
+
+
+def _row(**kw):
+    return {"id": "a1", "deal_id": "d1", "phone": "6145551234", "phone10": "6145551234", "street": "1 Main St", "state": "OH",
+            "kind": "pitch", "text": "Hi there, a Columbus deal.", "added": "2026-12-11T10:00:00", "timezone": "America/New_York", **kw}
+
+
+def test_desk_pitch_is_picked_and_ranked_contract_first(monkeypatch):
+    rows = [_row(id="a1", deal_id="d1"), _row(id="a2", deal_id="d2", phone="6145559999", phone10="6145559999"),
+            _row(id="p", pool=True), _row(id="s", status="sent", phone="6145550000")]
+    deals = {"d1": {"stage": "NEGOTIATING", "state": "OH", "city": "Columbus"}, "d2": {"stage": "UNDER_CONTRACT", "state": "OH", "city": "Columbus"}}
+    monkeypatch.setattr(t.sourcing, "sms_queue_rows", lambda pending_only=False: rows)
+    monkeypatch.setattr(t, "copy_for", lambda row, now: (row["phone"], row["text"]))
+    out = t._desk_pitch_rows(datetime(2026, 12, 11, 17, tzinfo=timezone.utc), set(), set(), deals)
+    assert [e[1] for e in out] == ["a2", "a1"]
+
+
+def test_cooling_attempted_and_refused_copy_are_skipped(monkeypatch):
+    rows = [_row(id="a1"), _row(id="a2", phone="6145559999", phone10="6145559999"), _row(id="a3", phone="6145558888", phone10="6145558888")]
+    monkeypatch.setattr(t.sourcing, "sms_queue_rows", lambda pending_only=False: rows)
+    monkeypatch.setattr(t, "copy_for", lambda row, now: None if row["id"] == "a3" else (row["phone"], row["text"]))
+    out = t._desk_pitch_rows(datetime(2026, 12, 11, 17, tzinfo=timezone.utc), {"+16145551234"}, {"a2"}, {"d1": {"state": "OH"}})
+    assert out == []
+
+
+def test_copy_for_accepts_routed_sms_actions(monkeypatch):
+    src = open(t.__file__).read()
+    assert '("pending","reserved","routed_sms")' in src

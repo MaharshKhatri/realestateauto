@@ -257,7 +257,7 @@ def copy_for(row,now):
         return None
     if d:
         a = d.get("actions",{}).get(row_id(row),{})
-        if d.get("stage") in ("DEAD","ASSIGNED_CLOSED") or a.get("status") not in ("pending","reserved"):
+        if d.get("stage") in ("DEAD","ASSIGNED_CLOSED") or a.get("status") not in ("pending","reserved","routed_sms"):
             return None
         if phone != deal_ledger.digits(d.get("agent_phone")):
             b = d.get("buyers",{}).get(phone,{})
@@ -784,6 +784,8 @@ def _program_rows(now, gateway, *, intent_only=False):
     ))
     variant = copy_variant(now, state_dir=gateway.config.state_dir)
     fresh, bumps, hand = [], [], []
+    if DESK_PITCHES_LIVE:
+        fresh.extend(_desk_pitch_rows(now, cooling, attempted, deals))
     for row in queue:
         phone = row["phone"]
         if sourcing.sms_toll_free(phone) or phone in suppressed or (not direct_b2b() and phone not in contacts) or phone in cooling or sourcing._sms_row_stopped(row, emails, phones):
@@ -819,6 +821,43 @@ def _program_rows(now, gateway, *, intent_only=False):
     if hand and not intent_only:
         sourcing.sms_queue_hand_send(hand, now)
     return fresh, sorted(bumps, key=lambda entry: prior[entry[4]]["at"])
+
+
+DESK_PITCHES_LIVE = True   # 2026-12-11: a deal's buyer pitch to a phone was marked routed_sms and parked in the SMS queue, but only the
+                           # copy-paste mode ever read those rows (pending()); in a2p_live they never went (891 stranded: Hamilton, Woodrow, ...)
+DESK_PITCH_KINDS = ("pitch", "metro_pitch", "price_update")
+_HUNT_STAGES = ("UNDER_CONTRACT", "ACCEPTED", "BUYER_HUNT")
+
+
+def _desk_pitch_rows(now, cooling, attempted, deals):
+    """Deal buyer pitches queued by desk_dispatch (no "pool"), each through copy_for's gates (stop list, consent, hours, dead deal, the
+    buyer's fit, the anti-circumvention guard), deals under contract first. -> fresh entries (row, key, body, zone, None)."""
+    try:
+        rows = [r for r in sourcing.sms_queue_rows(pending_only=False) if not r.get("pool") and r.get("kind") in DESK_PITCH_KINDS
+                and r.get("status") not in ("sent", "unknown", "delivered", "rejected")]
+    except Exception:                                                # noqa: BLE001
+        return []
+    def rank(r):
+        d = deals.get(r.get("deal_id")) or {}
+        return (d.get("stage") not in _HUNT_STAGES, str(d.get("priority", 9)), r.get("added") or "")
+    out = []
+    for row in sorted(rows, key=rank):
+        key = row_id(row)
+        phone = deal_ledger.digits(row.get("phone") or row.get("phone10"))
+        if not phone or key in attempted or phone in cooling:
+            continue
+        try:
+            copy = copy_for(row, now)
+        except Exception:                                            # noqa: BLE001 - the anti-circumvention guard refuses a leak
+            continue
+        if not copy:
+            continue
+        d = deals.get(row.get("deal_id")) or {}
+        zone = outreach_policy.zone_for({"timezone": row.get("timezone"), "state": row.get("state") or d.get("state"),
+                                         "city": d.get("city"), "zip": d.get("zip")})
+        if zone:
+            out.append(({**row, "phone": phone}, key, copy[1], str(zone), None))
+    return out
 
 
 def dnc_hold(row, now):
