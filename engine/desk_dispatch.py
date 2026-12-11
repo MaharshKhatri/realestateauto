@@ -93,6 +93,28 @@ def note_skip(key, aid, reason, now):
         LOGGER.debug("skip note failed", exc_info=True)
 
 
+RETIRE_UNSENDABLE = True    # v7.0c: a buyer pitch that can never go leaves the pending lane as "skipped" (off: v7.0b, pending forever)
+# Skip codes that will not change by waiting: the buyer is outside this deal's box or list, the address is dead / risky / stopped, or the
+# person is past the unanswered-touch cap. A cap / gap / quiet-hours / daily-limit skip stays pending (it clears by itself).
+PERMANENT_SKIPS = frozenset({"not_on_deal_buyer_list", "withdrawn", "buy_box_mismatch", "risky_address", "dead_domain", "stop_list",
+                             "conversation:cold_cap", "conversation:annoyed", "conversation:warm_done"})
+
+
+def retire(key, aid, reason, now):
+    """A pending cold buyer pitch that can never go: status "skipped" with its reason code (never an address). With RETIRE_UNSENDABLE off
+    only the skip is noted (v7.0b behavior)."""
+    if not RETIRE_UNSENDABLE:
+        note_skip(key, aid, reason, now)
+        return
+    try:
+        with desk_state.edit(deal_ledger.path(), {"deals": {}}) as doc:
+            row = ((doc["deals"].get(key) or {}).get("actions") or {}).get(aid)
+            if row is not None and row.get("status") == "pending":
+                row.update(status="skipped", last_skip=str(reason)[:60], last_skip_at=now.isoformat(), updated=now.isoformat())
+    except Exception:                                                # noqa: BLE001 - bookkeeping never stops a send
+        LOGGER.debug("retire failed", exc_info=True)
+
+
 def stored_safe(dest):
     """The buyer registry's stored verdict for this address is SAFE (the verifier said so when the buyer was added)."""
     try:
@@ -194,6 +216,18 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False, hunting_only
             continue
         if channel.is_voice_relay(dest):                                  # v5.8: never e-mail a Google Voice relay
             continue
+        # v7.0c (2026-12-11: a ready deal had 15 shortlisted buyers and 0 pitches): the buyer checks run BEFORE a mailbox is picked, and a
+        # pitch that can never go to this buyer on this deal (not on the deal's buyer list, outside their stated buy box) leaves the pending
+        # lane as "skipped" with its reason, so it no longer sits there forever and the shortlist blast can stage the next buyer instead.
+        b = d.get("buyers", {}).get(dest)
+        seller = dest == d.get("agent_email")
+        if not seller and (not b or b.get("withdrawn")):
+            if cold:
+                retire(key, aid, "not_on_deal_buyer_list" if not b else "withdrawn", now)
+            continue
+        if cold and b and not deal_ledger.fits_buyer(d, b):
+            retire(key, aid, "buy_box_mismatch", now)
+            continue
         choices = sorted((acct for acct in accounts if not thread.get("mailbox") or acct.id == thread["mailbox"]),
                          key=lambda acct: used.get(acct.id, 0)/max(1,caps.get(acct.id,1)))
         if hunt_pitch:                                              # v6.2c-2: hunting pitches leave from the pool mailboxes
@@ -213,19 +247,13 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False, hunting_only
             if cold:
                 note_skip(key, aid, "mailbox_cap_or_gap", now)
             continue
-        b = d.get("buyers", {}).get(dest)
-        seller = dest == d.get("agent_email")
-        if not seller and (not b or b.get("withdrawn")):
-            continue
-        if cold and b and not deal_ledger.fits_buyer(d, b):
-            note_skip(key, aid, "buy_box_mismatch", now)
-            continue
-        if cold and not b:
-            note_skip(key, aid, "not_on_deal_buyer_list", now)
-            continue
         if cold and (why := cold_send_block(dest, state, now, metro=a["kind"] == "metro_pitch", hunt=hunt_pitch or prewarm,
                                             stored_verdict=(b or {}).get("email_verdict") or "")):
-            note_skip(key, aid, why.split(":")[0] if why.startswith(("risky", "dead")) else why, now)
+            code = why.split(":")[0] if why.startswith(("risky", "dead")) else why
+            if code in PERMANENT_SKIPS:
+                retire(key, aid, code, now)                 # never sendable: off the pending lane (the next buyer takes the slot)
+            else:
+                note_skip(key, aid, code, now)
             continue
         if seller and not outreach_policy.seller_allowed(d["state"], now):
             continue
@@ -278,7 +306,11 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False, hunting_only
         if why := conversation.refused(conversation.may_send(dest, "email", conv_kind, body, d["street"], now, mailbox=account.id,
                                                              healthy_mailboxes=healthy)):
             if cold:
-                note_skip(key, aid, "conversation:" + why.replace("conversation: ", "").split(":")[0], now)
+                code = "conversation:" + why.replace("conversation: ", "").split(":")[0]
+                if code in PERMANENT_SKIPS:
+                    retire(key, aid, code, now)
+                else:
+                    note_skip(key, aid, code, now)
             continue                                                         # v6.6: the person's whole history, every mailbox and channel
         msg, mid = na.build_message(dest, subject, body, cold=cold, in_reply_to=thread.get("message_id"),
                           references=" ".join(filter(None,[*thread.get("references",[]),thread.get("message_id")])) or None, account=account)

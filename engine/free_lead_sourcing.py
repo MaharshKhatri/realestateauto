@@ -532,6 +532,28 @@ def market_tier(m: dict[str, Any] | None) -> int:
     return t if isinstance(t, int) and not isinstance(t, bool) and t in MARKET_TIERS else 2
 
 
+SPILLOVER_ROTATE = True     # v7.0c: the spillover markets start at a different market each hour
+SPILLOVER_RESERVE = 0.35    # v7.0c: the share of a refill's provider calls and time kept back for the spillover (tier 3) markets
+
+
+def spillover_reserve() -> float:
+    """SPILLOVER_RESERVE, or env SPILLOVER_RESERVE (0 turns the reserve off; clamped to 0-0.8)."""
+    raw = os.environ.get("SPILLOVER_RESERVE")
+    try:
+        val = float(raw) if raw not in (None, "") else float(SPILLOVER_RESERVE)
+    except ValueError:
+        val = float(SPILLOVER_RESERVE)
+    return max(0.0, min(0.8, val))
+
+
+def rotate_spillover(markets: list[dict[str, Any]], now: datetime) -> list[dict[str, Any]]:
+    """The spillover markets starting at a different one each hour, so a run that runs out of time never starves the same markets."""
+    if not markets or not SPILLOVER_ROTATE:
+        return list(markets)
+    start = int(_aware(now).timestamp() // 3600) % len(markets)
+    return markets[start:] + markets[:start]
+
+
 def spillover(m: dict[str, Any] | None) -> bool:
     """Is this a spillover market (tier 3 and up): no room in a refill's first pass, no RentCast top-up?"""
     return market_tier(m) >= SPILLOVER_TIER
@@ -4369,7 +4391,58 @@ def lookup_exclusions(own: str, verdict: str | None, seen: dict[str, set[Any]]) 
     return list(dict.fromkeys(x for x in out if x))
 
 
-def find_agent_contact(c: dict[str, Any], *, exclude: list[str], now: datetime) -> dict[str, Any]:
+# v7.0c (2026-12-11: Hunter / Serper / Tavily used up and most listings carry no office e-mail, so the free roster step had no site to read):
+# the office's domain is learned from any listing of the same brokerage that carried an office or agent address on a custom domain, and the
+# listing's own agent-address domain is read too. When this run's paid lookups are spent, up to FREE_LOOKUPS_PER_REFILL more lookups run
+# the free roster step only. Off: FREE_CONTACT_FALLBACK = False.
+FREE_CONTACT_FALLBACK = True
+FREE_LOOKUPS_PER_REFILL = 30
+OFFICE_DOMAIN_DAYS = 90
+
+
+def _office_key(name: Any) -> str:
+    words = re.findall(r"[a-z0-9]+", str(name or "").lower())
+    return " ".join(w for w in words if w not in {"llc", "inc", "the", "co", "corp", "ltd"})[:80]
+
+
+def learn_office_domain(c: dict[str, Any], now: datetime) -> None:
+    """Remember the brokerage name -> its own e-mail domain (the office address, else the agent's listing address) when it is a custom
+    domain. Only a domain, never an address."""
+    office = c.get("office") if isinstance(c.get("office"), dict) else {}
+    key = _office_key(office.get("name"))
+    if not key:
+        return
+    for email in (office.get("email"), c.get("agent_email")):
+        dom = _clean_domain(email)
+        if dom and dom not in _FREE_DOMAINS and "@" in str(email or ""):
+            try:
+                if _cached("officedom:" + key, now, max_age_days=OFFICE_DOMAIN_DAYS) != dom:
+                    _store("officedom:" + key, dom, now)
+            except Exception:                                   # noqa: BLE001 - a cache miss is no reason to stop
+                pass
+            return
+
+
+def roster_domains_for(c: dict[str, Any], now: datetime) -> list[str]:
+    """Office sites the free roster step may read for this listing beyond its office address: the agent's own listing-address domain and
+    the domain learned for its brokerage name."""
+    out: list[str] = []
+    own = _clean_domain(c.get("agent_email"))
+    if own and own not in _FREE_DOMAINS and "@" in str(c.get("agent_email") or ""):
+        out.append(own)
+    office = c.get("office") if isinstance(c.get("office"), dict) else {}
+    key = _office_key(office.get("name"))
+    if key:
+        try:
+            got = _cached("officedom:" + key, now, max_age_days=OFFICE_DOMAIN_DAYS)
+        except Exception:                                       # noqa: BLE001
+            got = None
+        if isinstance(got, str) and got and got not in out:
+            out.append(got)
+    return out
+
+
+def find_agent_contact(c: dict[str, Any], *, exclude: list[str], now: datetime, free_only: bool = False) -> dict[str, Any]:
     """engine.contact_enrichment.find_agent_email for this listing's agent (an e-mail only: a phone found on a page is not used here), or
     the direct Hunter -> Serper path when that module can't load. Always the same keys: email, verdict, source, evidence_url, spent,
     checked, reasons. Never raises (an error is a reason code)."""
@@ -4383,7 +4456,9 @@ def find_agent_contact(c: dict[str, Any], *, exclude: list[str], now: datetime) 
             return {**empty, **{k: got.get(k) for k in ("email", "verdict", "source", "checked")}, "reasons": ["direct_path"]}
         res = ce.find_agent_email(name, brokerage=office.get("name") or None, office_domain=_office_domain(c) or None,
                                   city=str(c.get("city") or "") or None, state=str(c.get("state") or "") or None,
-                                  phone=str(c.get("agent_phone") or "") or None, now=now, exclude=list(exclude), want_phone=False)
+                                  phone=str(c.get("agent_phone") or "") or None, now=now, exclude=list(exclude), want_phone=False,
+                                  **({"roster_domains": roster_domains_for(c, now), "free_only": bool(free_only)}
+                                     if FREE_CONTACT_FALLBACK else {}))
     except Exception as exc:                                    # noqa: BLE001 - a lookup never stops the refill
         return {**empty, "reasons": [f"error:{type(exc).__name__}"]}
     return {**empty, **res} if isinstance(res, dict) else empty
@@ -5053,11 +5128,16 @@ def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bo
     flags = {"verifier_down": False}                            # the e-mail verifier could not answer this run: no more lookups
     density = buyer_density(refresh=True)                       # once per run: every item and the pre-scoring use the same table
 
+    phase: dict[str, float | None] = {"until": None}           # v7.0c: the first pass's own end (SPILLOVER_RESERVE of the run is kept back)
+
     def out_of_time() -> bool:
-        return deadline is not None and time.monotonic() > deadline
+        now_m = time.monotonic()
+        return (deadline is not None and now_m > deadline) or (phase["until"] is not None and now_m > phase["until"])
 
     def process(c: dict[str, Any]) -> str:
         nonlocal new_count
+        if FREE_CONTACT_FALLBACK and not dry:
+            learn_office_domain(c, now)                         # v7.0c: every listing, duplicates too, teaches its brokerage's domain
         if excluded_area(c):                                    # an Ohio point-of-sale suburb: nothing looked up, spent or written
             return "excluded_area"
         try:
@@ -5142,6 +5222,22 @@ def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bo
                 res, reused = reuse, True
             elif dry:
                 counts["contact_lookup_skipped_dry"] = counts.get("contact_lookup_skipped_dry", 0) + 1
+            elif (FREE_CONTACT_FALLBACK and lookups["made"] >= lookup_cap and lookups.get("free", 0) < FREE_LOOKUPS_PER_REFILL
+                  and not flags["verifier_down"] and not verifier_down()
+                  and (_office_domain(c) or roster_domains_for(c, now))
+                  and not (deadline is not None and deadline - time.monotonic() < CONTACT_LOOKUP_MIN_SECONDS)):
+                # v7.0c: the paid lookups are spent: the free roster step only. Nothing is remembered when it finds nothing, so a paid
+                # lookup can still run on a later day.
+                lookups["free"] = lookups.get("free", 0) + 1
+                counts["contact_lookups_free"] = counts.get("contact_lookups_free", 0) + 1
+                res = find_agent_contact(c, exclude=lookup_exclusions(to0, verdict, seen), now=now, free_only=True)
+                if res.get("verdict") == SAFE:
+                    _remember_lookup(c, res, now, verifier_failed=False)
+                    counts["contact_found_free"] = counts.get("contact_found_free", 0) + 1
+                else:
+                    seen["streets"].add(st_key)
+                    counts["contact_lookup_skipped_cap"] = counts.get("contact_lookup_skipped_cap", 0) + 1
+                    return "held_back"
             elif lookups["made"] >= lookup_cap or (deadline is not None and deadline - time.monotonic() < CONTACT_LOOKUP_MIN_SECONDS):
                 # Deferred, never texted: a street in the text queue is never looked up again (_seen_sets), so routing it now would cost the
                 # agent their e-mail lookup for good. A later run (the hourly watch, the next off-hours refill) looks it up; the listing
@@ -5347,16 +5443,39 @@ def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bo
                 take(c)
 
     with provider_call_ceiling(limits["provider_calls"]) as calls:
+        # v7.0c (2026-12-11: 356 listings pulled, 329 duplicates, 0 added; the 17 spillover markets never got a turn): the tier 1-2 pass
+        # may use only (1 - SPILLOVER_RESERVE) of this run's provider calls, of the rolling day's calls left and of the run's time, so the
+        # spillover markets are always pulled with the rest even when tiers 1-2 are mostly listings we already have.
+        reserve = spillover_reserve() if spill_pass else 0.0
+        full_limit, hit_before = calls["limit"], calls["hit"]
+        if reserve > 0:
+            room_calls = provider_day_left()
+            if full_limit is not None:
+                room_calls = min(room_calls, max(0, int(full_limit) - int(calls["used"])))
+            calls["limit"] = int(calls["used"]) + int(room_calls * (1.0 - reserve))
+            if deadline is not None:
+                phase["until"] = time.monotonic() + max(0.0, deadline - time.monotonic()) * (1.0 - reserve)
         work(first_pass, refill_quotas(room, [m["key"] for m in first_pass]), topup=True)
         later = [m for m in first_pass if m["key"] not in pulled]   # tier 1-2 markets the first pass gave no room (a very small room)
         if later and new_count < room and not out_of_time():
             work(later, refill_quotas(room - new_count, [m["key"] for m in later]), topup=True)
+        if reserve > 0:                                         # the kept-back share opens for the spillover markets
+            if calls["hit"] and not hit_before:
+                counts["first_pass_call_share_hit"] = 1
+            calls["limit"], calls["hit"], phase["until"] = full_limit, hit_before, None
         # The spillover markets: only the room tiers 1-2 left, only while listing calls remain and provider is not blocked.
         if spill_pass and new_count < room and not out_of_time() and not provider_blocked() and provider_day_left() > 0 and provider_calls_left() > 0:
             before_spill, before_pulled = new_count, len(pulled)
-            work(spill_pass, refill_quotas(room - new_count, [m["key"] for m in spill_pass], spillover=True), topup=False)
+            ordered = rotate_spillover(spill_pass, now)
+            quotas = refill_quotas(room - new_count, [m["key"] for m in ordered], spillover=True)
+            if SPILLOVER_ROTATE:                                # v7.0c: every spillover market is asked (its leftovers backfill)
+                quotas = {m["key"]: max(1, int(quotas.get(m["key"]) or 0)) for m in ordered}
+            work(ordered, quotas, topup=False)
             counts["spillover_markets"] = len(pulled) - before_pulled
             counts["spillover_appended"] = new_count - before_spill
+        elif spill_pass:
+            counts["spillover_skipped"] = ("room" if new_count >= room else "time" if out_of_time() else "provider_blocked"
+                                           if provider_blocked() else "day_budget" if provider_day_left() <= 0 else "run_calls")
         counts.update(provider_calls=int(calls["used"]), provider_call_limit=int(calls["limit"] or 0))
         if calls["hit"]:
             counts["provider_ceiling_hit"] = 1

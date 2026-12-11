@@ -717,6 +717,8 @@ def _matched_buyers(deal, deal_id, price, now):
                 continue
         if price and buyer.get("max_price") and deal_underwriting.amount(buyer["max_price"]) < price:
             continue
+        if STAGE_FIT_CHECK and not _dispatch_fits(deal, email, buyer):
+            continue                                    # v7.0c: the dispatcher would skip it as buy_box_mismatch: never staged
         if buyer.get("email_verdict") != "SAFE_TO_EMAIL" and na.recipient_verdict({"to": email}) != na.VERDICT_SAFE:
             continue
         found.append((email, buyer))
@@ -727,6 +729,25 @@ def _matched_buyers(deal, deal_id, price, now):
         box = bool(buyer.get("max_price") or buyer.get("allowed_zips") or buyer.get("zips") or buyer.get("box") or buyer.get("market"))
         return (email not in warm_set, not box)
     return sorted(found, key=rank)
+
+
+# v7.0c (2026-12-11: the Dec 10 ready deal's 15 shortlisted buyers had 0 pitches; its staged teasers all sat pending as buy_box_mismatch):
+# a teaser is staged only for a buyer the dispatcher's own check (deal_ledger.fits_buyer on the deal's record of that buyer, with the fields
+# staging copies onto it) accepts, so nothing is staged that can never go. Off: v7.0b.
+STAGE_FIT_CHECK = True
+_STAGED_FIELDS = ("signed_deals_only", "signed_assignable_only", "max_price", "excluded_zips", "excluded_neighborhoods", "multifamily_only",
+                  "min_unit_beds")
+
+
+def _dispatch_fits(deal, email, buyer):
+    rec = dict((deal.get("buyers") or {}).get(email) or {})
+    for field in _STAGED_FIELDS:
+        if field in buyer:
+            rec[field] = buyer[field]
+    try:
+        return bool(ledger.fits_buyer(deal, rec))
+    except Exception:                                   # noqa: BLE001 - an odd record: let the dispatcher decide
+        return True
 
 
 def _stage_metro(deal_id, found, body, now, *, price=None, blast=False, subject=None, mark=None):
@@ -750,6 +771,8 @@ def _stage_metro(deal_id, found, body, now, *, price=None, blast=False, subject=
         for email, buyer in found:
             b = current.setdefault("buyers", {}).setdefault(email, {"contact": email})
             if email in pitched or b.get("withdrawn") or b.get("terms_sent_id") or b.get("anti_circumvention_confirmed"):
+                continue
+            if STAGE_FIT_CHECK and not _dispatch_fits(current, email, buyer):
                 continue
             for a in actions.values():
                 if a.get("kind") == "pitch" and a.get("to") == email and a.get("status") == "pending":

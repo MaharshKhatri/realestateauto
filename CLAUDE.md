@@ -3696,3 +3696,23 @@ pytest                                      # tests
   verification calls SAFE also joins the buyer registry (`routine_ingest.register_buyers`, `TO_REGISTRY`; market = the subject after the
   prefix, "[ROUTINE-BUYERS] Dayton"), its queue note still HELD. conftest `_pre_v70b_defaults` turns precheck, roster and registry off for
   older fixtures.
+- **v7.0c supply and buyer pitches, 2026-12-11** (`tests/test_v70c_supply_and_buyers.py`; older fixtures pinned by conftest
+  `_pre_v70c_defaults`; after v7.0b went live the refill pulled 356 listings and added 0, none of the 17 spillover markets added anything,
+  the paid contact quotas were used up, and a deal marked ready had 15 shortlisted buyers and 0 pitched):
+  - **Spillover reserve** (`free_lead_sourcing.SPILLOVER_RESERVE` 0.35, env `SPILLOVER_RESERVE` clamped 0-0.8): the tier 1-2 pass, now
+    mostly duplicates, used every provider call and the run's time, and the spillover pass needs calls and time left. When spillover
+    markets exist the first pass may use only (1 - reserve) of the calls and time left; then the limits are restored. Spillover markets
+    rotate by the hour (`rotate_spillover`, `SPILLOVER_ROTATE`) with a quota of at least 1 each. A skipped spillover pass logs why
+    (`spillover_skipped`: room / time / provider_blocked / day_budget / run_calls); `first_pass_call_share_hit` when the share bound.
+  - **Free contact fallback** (`FREE_CONTACT_FALLBACK`, `FREE_LOOKUPS_PER_REFILL` 30): every candidate teaches brokerage -> office domain
+    (`learn_office_domain`, cache "officedom:<brokerage>", 90 days, custom domains only). Past the paid per-run cap, a listing whose
+    office or own agent domain is known gets a `free_only` lookup: `contact_enrichment.find_agent_email(roster_domains=, free_only=True)`
+    reads up to `ROSTER_SITES` (2) roster sites (`roster_sites`: no webmail, no portal, no repeats) and stops before Hunter / Serper /
+    Tavily. On a catch-all or excluded domain only the agent's webmail address found there counts. Only SAFE_TO_EMAIL is queued, as before.
+  - **Buyer pitches** (`desk_dispatch.RETIRE_UNSENDABLE`, `PERMANENT_SKIPS`, `retire`): a pitch that can never go (not on the deal's buyer
+    list, withdrawn, outside the buy box, role / dead / stopped address, conversation cold cap / annoyed / warm done) leaves the pending
+    lane as "skipped" with its reason; the buyer checks run before a mailbox is picked. Temporary skips (caps, gaps, hours) stay pending.
+    `anthropic_dispo_brain._dispatch_fits` (`STAGE_FIT_CHECK`) applies dispatch's own `fits_buyer` before the reply teaser / metro blast
+    stage anyone. `buyer_shortlist.FIT_VERSION` (2) forces a rebuild of shortlists built before the fit filter, and the shortlist blast
+    re-runs (`REBLAST`, at most 3, 2 h apart) when the list was rebuilt after the last blast, nobody was contacted or replied, and no
+    pitch to a real buyer is pending. Every guardrail (cold cap, stop list, verifier, state gate, no street before "Confirmed") is unchanged.

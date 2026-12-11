@@ -389,7 +389,7 @@ def _pre_v69_defaults(request):
 def _pre_v70b_defaults(request):
     """v7.0b: the e-mail verifier's free syntax + DNS precheck. Older fixtures use invented domains a live DNS look would call dead;
     tests/test_v70b_* run it live (with DNS stubbed); same for the free office-roster read."""
-    if request.module.__name__.rpartition(".")[2].startswith("test_v70b_"):
+    if request.module.__name__.rpartition(".")[2].startswith(("test_v70b_", "test_v70c_")):
         yield
         return
     from engine import contact_enrichment, email_verifier, routine_ingest
@@ -397,6 +397,27 @@ def _pre_v70b_defaults(request):
     mp.setattr(routine_ingest, "TO_REGISTRY", False)
     mp.setattr(email_verifier, "PRECHECK", False)
     mp.setattr(contact_enrichment, "ROSTER_FREE", False)
+    yield
+    mp.undo()
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _pre_v70c_defaults(request):
+    """v7.0c: the spillover reserve and rotation, the free contact fallback, retired unsendable buyer pitches, the shortlist re-blast and the
+    staging fit check. Older fixtures pin the v7.0b behavior; tests/test_v70c_* run the new rules."""
+    if request.module.__name__.rpartition(".")[2].startswith("test_v70c_"):
+        yield
+        return
+    from engine import anthropic_dispo_brain, buyer_shortlist, desk_dispatch, free_lead_sourcing
+    mp = pytest.MonkeyPatch()
+    mp.setattr(free_lead_sourcing, "SPILLOVER_RESERVE", 0.0)
+    mp.setattr(free_lead_sourcing, "SPILLOVER_ROTATE", False)
+    mp.setattr(free_lead_sourcing, "FREE_CONTACT_FALLBACK", False)
+    mp.setattr(desk_dispatch, "RETIRE_UNSENDABLE", False)
+    mp.setattr(buyer_shortlist, "REBLAST", False)
+    mp.setattr(buyer_shortlist, "FIT_VERSION", 0)
+    mp.setattr(anthropic_dispo_brain, "STAGE_FIT_CHECK", False)
+    mp.delenv("SPILLOVER_RESERVE", raising=False)
     yield
     mp.undo()
 
