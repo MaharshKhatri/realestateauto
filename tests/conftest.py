@@ -440,6 +440,32 @@ def _pre_v70d_defaults(request):
 
 
 @pytest.fixture(autouse=True, scope="module")
+def _pre_v70e_defaults(request):
+    """v7.0e: open negotiations count toward buyer priority, deals group under their pilot market, approval-queue replies count, and a
+    lower-priority buyer round runs for seller-sourcing metros. Older fixtures pin v7.0d; tests/test_v70e_* run the new rules."""
+    if request.module.__name__.rpartition(".")[2].startswith("test_v70e_"):
+        yield
+        return
+    from engine import buyer_targets
+    mp = pytest.MonkeyPatch()
+    mp.setattr(buyer_targets, "METRO_BY_MARKET", False)
+    mp.setattr(buyer_targets, "NEGOTIATION_SIGNALS", False)
+    mp.setattr(buyer_targets, "APPROVAL_DEALS", False)
+    try:
+        import importlib
+        import sys
+        from pathlib import Path
+        scripts = str(Path(__file__).resolve().parents[1] / "scripts")
+        if scripts not in sys.path:
+            sys.path.insert(0, scripts)
+        mp.setattr(importlib.import_module("capacity_orchestrator"), "SOURCING_ROUND", False)
+    except Exception:                                                # noqa: BLE001 - a module that can't load has nothing to pin
+        pass
+    yield
+    mp.undo()
+
+
+@pytest.fixture(autouse=True, scope="module")
 def _pre_v67_defaults(request):
     """v6.7: no photo / video ask when the listing already shows photos (engine/listing_media). Older fixtures are listed houses whose expected
     replies still ask for photos or a recorded video; tests/test_v67_* run the rule live."""

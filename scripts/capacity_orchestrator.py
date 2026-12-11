@@ -266,6 +266,37 @@ def priority_shortfall(now: datetime) -> list[dict[str, Any]]:
         return []
 
 
+SOURCING_ROUND = True       # v7.0e: a lower-priority buyer round for the metros we pull sellers in that have fewer than 10 buyers
+SOURCING_EVERY_MINUTES = 60
+SOURCING_METROS = 3
+
+
+def sourcing_buyer_round(markets: list[str]) -> list[dict[str, Any]]:
+    """v7.0e: discovery + verification for the seller-sourcing metros under 10 buyers, smaller than the priority round (same scripts, same
+    budget caps and verifier)."""
+    script = str(ROOT / "scripts" / "enrich_buyers.py")
+    return [_run([script, "--discover", "--apply", "--limit", "6", "--markets", *markets, "--json"], 240)]
+
+
+def sourcing_shortfall(now: datetime, exclude: set[str]) -> list[dict[str, Any]]:
+    """engine/buyer_targets.seller_sourcing_metros; [] when unreadable."""
+    try:
+        from engine import buyer_targets
+        return buyer_targets.seller_sourcing_metros(now, exclude=exclude)
+    except Exception:                                                # noqa: BLE001
+        return []
+
+
+def sourcing_pick(rows: list[dict[str, Any]], now: datetime) -> list[str]:
+    """Up to SOURCING_METROS metros, the busiest first and the rest rotated by the hour so every short metro gets a turn."""
+    names = [m["metro"].lower() for m in rows]
+    if len(names) <= SOURCING_METROS:
+        return names
+    head, tail = names[:1], names[1:]
+    shift = now.hour % len(tail)
+    return head + (tail[shift:] + tail[:shift])[:SOURCING_METROS - 1]
+
+
 def metro_shortfall(now: datetime) -> list[dict[str, Any]]:
     """The active metros below target (engine/buyer_targets); [] when unreadable."""
     try:
@@ -399,16 +430,29 @@ def tick(now: datetime) -> dict[str, Any]:
         market = str((plan.get("blitz") or {}).get("market") or "").split(",")[0].strip().lower()
         status["last_blitz_at"] = na.utc_iso(now)
         status["last_buyers"] = blitz_round(market)
-    elif short := metro_shortfall(now):                              # v6.0 item 1: every cycle while a metro is short of buyers
-        status["metro_targets"] = [{k: m.get(k) for k in ("metro", "state", "have", "target", "hunting")} for m in short[:12]]
-        status["last_metro_buyers_at"] = na.utc_iso(now)
+    else:
+        worked: set[str] = set()
+        short = metro_shortfall(now)
         prio = priority_shortfall(now) if PRIORITY_ROUND else []
-        if prio:                                                     # v7.0d: live-deal metros under 10 buyers go first, on their own
+        status["priority_metros"] = [{k: m.get(k) for k in ("metro", "state", "have", "deals", "negotiating", "hunting")} for m in prio[:8]]
+        if short:                                                    # v6.0 item 1: every cycle while a metro is short of buyers
+            status["metro_targets"] = [{k: m.get(k) for k in ("metro", "state", "have", "target", "hunting")} for m in short[:12]]
+            status["last_metro_buyers_at"] = na.utc_iso(now)
+        if prio:                                                     # v7.0d / v7.0e: open-negotiation metros under 10 buyers go first
             names = [m["metro"].lower() for m in prio[:4]]
-            status["priority_metros"] = [{k: m.get(k) for k in ("metro", "state", "have", "deals")} for m in prio[:8]]
+            worked |= set(names)
             status["last_priority_buyers"] = priority_buyer_round(names)
-        rest = [m["metro"].lower() for m in short if m["metro"].lower() not in {p["metro"].lower() for p in prio[:4]}]
-        status["last_metro_buyers"] = quick_buyer_round((rest or [m["metro"].lower() for m in short])[:6])
+        if short:
+            rest = [m["metro"].lower() for m in short if m["metro"].lower() not in worked]
+            picked = (rest or [m["metro"].lower() for m in short])[:6]
+            worked |= set(picked)
+            status["last_metro_buyers"] = quick_buyer_round(picked)
+        if SOURCING_ROUND and _since(status, "last_sourcing_buyers_at", now) >= timedelta(minutes=SOURCING_EVERY_MINUTES):
+            rows = sourcing_shortfall(now, worked)                   # v7.0e: lower priority, at most hourly, after the live-deal metros
+            status["sourcing_metros"] = [{k: m.get(k) for k in ("metro", "state", "have", "queued", "sent")} for m in rows[:8]]
+            if rows:
+                status["last_sourcing_buyers_at"] = na.utc_iso(now)
+                status["last_sourcing_buyers"] = sourcing_buyer_round(sourcing_pick(rows, now))
     if eligible < plan["target"]:
         night = plan["shift"] == "NIGHT"
         max_new = min(100, plan["target"] - eligible) if (night or eligible < DEAL_FLOOR) else 60

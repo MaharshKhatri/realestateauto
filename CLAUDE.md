@@ -3739,3 +3739,17 @@ pytest                                      # tests
     check) no longer stops it. The normal budget caps, the e-mail verifier and every buyer guardrail are unchanged. Dayton still has no deed
     source the strict robots policy allows (the Montgomery County GIS download sits behind click-through terms), so its buyers come from the
     web search and research packs.
+- **v7.0e buyers for every negotiation, 2026-12-11** (`tests/test_v70e_negotiation_buyer_priority.py`; older fixtures pinned by conftest `_pre_v70e_defaults`;
+  live seller negotiations in two metros showed `priority_metros` empty):
+  - **Negotiations count** (`buyer_targets.negotiating`, `NEGOTIATION_SIGNALS`): an offer we made, a seller number (`facts.price_floor`), a number they
+    turned down, a priced letter, an acceptance, or a conversation past INQUIRY within `NEGOTIATION_DAYS` (45) makes a deal active; metro rows list
+    them under `negotiating`, and `priority_metros` puts hunting / contract metros first, then negotiations, then the fewest buyers.
+  - **Where a deal is** (`METRO_BY_MARKET`, `market_label`, `with_place`, `queue_places`): a deal in a pilot market's ZIPs or naming its city is grouped
+    under that market's search label ("Dayton", not a suburb), and a hand-seeded ledger row with no city / ZIP takes them from the deal queue (by
+    normalized street + state, memoized 5 minutes). A cityless deal used to be dropped from every metro count.
+  - **Approval queue** (`APPROVAL_DEALS`, `approval_deals`): a pending seller reply (not partner, not opt-out / courtesy close / Spam / state hold,
+    last 14 days) counts as a live negotiation before the ledger holds the deal.
+  - **Lower-priority round** (`buyer_targets.seller_sourcing_metros`, `capacity_orchestrator.SOURCING_ROUND`, `sourcing_buyer_round`): pilot markets
+    with unsent deal-queue items or seller e-mails sent in 14 days and fewer than 10 contactable buyers, minus the metros this cycle already worked,
+    get `enrich_buyers.py --discover --apply --limit 6` at most hourly (busiest first, the rest rotated by the hour, 3 a run). The priority round
+    now runs whenever a priority metro exists, even with no other shortfall. Same scripts, verifier and budget caps; nothing here sends.
