@@ -48,8 +48,46 @@ IMMEDIATE = {
 ROUTINE = {"DEAL-REPLY", "PARTNER-REPLY", "CALL-NOW", "REVIEW", "TELNYX_10DLC_APPROVED",
            "URGENT_CALL_REQUIRED", "MANUAL_SMS_BATCH", "AI-DIGEST", "APPROVE-REPLY", "AUTOPILOT-WARN"}
 TYPES = frozenset(IMMEDIATE) | ROUTINE
+# 2026-12-11 (the owner: "the inbox is flooding with alerts"; 33 alerts in 3 hours, SUPPLY-LOW 9x and SLA-MISS 6x because each new body
+# was a new alert): status alerts the owner does not act on go out at most once per kind per THROTTLE_HOURS; the rest are held and
+# listed in the next [DESK-DIGEST] ("HELD ALERTS"). Money, contract, call-now and system-critical alerts are never throttled.
+THROTTLED = frozenset({"SUPPLY-LOW", "SLA-MISS", "BUYER-COVERAGE", "UNSENT-DRAFT", "BUYER-HUNT", "UNANSWERED", "SELF-HEAL",
+                       "UNDER-CAPACITY", "BUYER-SLA", "INSPECTION-CLOCK", "SMS-STUCK", "AI-BUDGET", "DRAFT-PARKED", "POF-REQUEST",
+                       "SMS-STRIKES", "BUYER-CONFIRMED", "AUTO-LOI", "CALL-LOG"})
+THROTTLE_HOURS = float(os.environ.get("ALERT_THROTTLE_HOURS", "6") or 6)
+HELD_SCHEMA = "CREATE TABLE IF NOT EXISTS held(kind TEXT, entity TEXT, at TEXT);"
 SCHEMA = """CREATE TABLE IF NOT EXISTS alerts(kind TEXT,entity TEXT,digest TEXT,status TEXT,
 message_id TEXT,updated TEXT,PRIMARY KEY(kind,entity,digest));"""
+
+
+def _recently_sent(kind, now=None):
+    from datetime import timedelta
+    since = ((now or datetime.now(timezone.utc)) - timedelta(hours=THROTTLE_HOURS)).astimezone(timezone.utc).isoformat()
+    with desk_state.database("sent_alerts_dedupe.db", SCHEMA) as db:
+        return bool(db.execute("SELECT 1 FROM alerts WHERE kind=? AND status NOT IN ('local','failed') AND updated>=? LIMIT 1",
+                               (kind, since)).fetchone())
+
+
+def _hold(kind, entity, now=None):
+    stamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+    with desk_state.database("sent_alerts_dedupe.db", SCHEMA + HELD_SCHEMA) as db:
+        db.execute("INSERT INTO held VALUES (?,?,?)", (kind, str(entity)[:140], stamp))
+
+
+def held_lines(now=None, hours=24):
+    """The throttled alerts of the last `hours`, grouped by kind with the latest titles: one section of the [DESK-DIGEST]."""
+    from datetime import timedelta
+    now = now or datetime.now(timezone.utc)
+    since = (now - timedelta(hours=hours)).astimezone(timezone.utc).isoformat()
+    with desk_state.database("sent_alerts_dedupe.db", SCHEMA + HELD_SCHEMA) as db:
+        rows = db.execute("SELECT kind, entity FROM held WHERE at>=? ORDER BY at DESC", (since,)).fetchall()
+    out, seen = [], {}
+    for kind, entity in rows:
+        seen.setdefault(kind, []).append(entity)
+    for kind, titles in sorted(seen.items(), key=lambda kv: -len(kv[1])):
+        uniq = list(dict.fromkeys(titles))[:3]
+        out.append(f"{kind} x{len(titles)}: " + " | ".join(uniq))
+    return out
 
 
 def record(kind, entity, *, now=None):
@@ -73,6 +111,9 @@ def emit(kind, entity, body, *, deliver=None):
         return False
     if kind not in IMMEDIATE:
         record(kind, entity)
+        return False
+    if kind in THROTTLED and THROTTLE_HOURS > 0 and _recently_sent(kind):
+        _hold(kind, entity)
         return False
     digest = hashlib.sha256(body.encode()).hexdigest()
     key = (kind, str(entity), digest)

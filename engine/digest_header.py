@@ -93,10 +93,16 @@ def _convo(now: datetime) -> list[str]:
     return ["=== CONVO QUALITY ===", conversation.quality_line(now)]
 
 
+def _held(now: datetime) -> list[str]:
+    from engine import desk_alerts                                   # 2026-12-11: throttled status alerts land here instead of the inbox
+    rows = desk_alerts.held_lines(now)
+    return ["=== HELD ALERTS (last 24 h) ==="] + rows if rows else ["=== HELD ALERTS === none"]
+
+
 SECTIONS: tuple[tuple[str, Callable[[datetime], list[str]]], ...] = (
     ("BUYERS FIRST", _buyers), ("MAILBOXES", _mailboxes), ("TEXTS", _texts), ("CALLS YOU OWE", _calls),
     ("AI BUDGET", _budget), ("AI SPEND", _spend), ("UNANSWERED", _unanswered), ("FRESH SUPPLY", _supply),
-    ("CONVO QUALITY", _convo))
+    ("CONVO QUALITY", _convo), ("HELD ALERTS", _held))
 
 
 def build(now: datetime, *, sections: tuple[tuple[str, Callable[[datetime], list[str]]], ...] | None = None) -> str:

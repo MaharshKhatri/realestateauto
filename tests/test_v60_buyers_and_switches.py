@@ -139,5 +139,5 @@ def test_the_shared_digest_header_has_every_section_and_survives_a_broken_one():
     sections = (("A", lambda now: ["=== A ==="]), ("B", lambda now: 1 / 0), ("C", lambda now: ["=== C ==="]))
     text = digest_header.build(NOW, sections=sections)
     assert text.splitlines() == ["=== A ===", "=== B === unreadable right now", "=== C ==="]
-    assert [n for n, _f in digest_header.SECTIONS] == ["BUYERS FIRST", "MAILBOXES", "TEXTS", "CALLS YOU OWE", "AI BUDGET", "AI SPEND", "UNANSWERED", "FRESH SUPPLY", "CONVO QUALITY"]   # v6.2c-2; v6.4 AI SPEND; v6.6
+    assert [n for n, _f in digest_header.SECTIONS] == ["BUYERS FIRST", "MAILBOXES", "TEXTS", "CALLS YOU OWE", "AI BUDGET", "AI SPEND", "UNANSWERED", "FRESH SUPPLY", "CONVO QUALITY", "HELD ALERTS"]   # v6.2c-2; v6.4 AI SPEND; v6.6
     assert digest_header.prepend("body", NOW).endswith("\n\nbody")

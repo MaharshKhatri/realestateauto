@@ -82,3 +82,30 @@ def test_a_failed_template_step_never_raises_out_of_reply_brain(monkeypatch):
         raise ac.ApiError("the answer was cut off at max_tokens: discarded", kind="truncated")
     monkeypatch.setattr(llm_router, "call", boom)
     assert reply_brain.draft(inbound="Yes it is available", history=[], facts={}, guide="g", now=datetime.now(timezone.utc)) == ""
+
+
+def test_an_unknown_deal_stage_never_crashes_is_warm():
+    from engine import deal_ledger
+    assert deal_ledger.stage_rank("NEGOTIATING") == 0
+    assert deal_ledger.is_warm({"stage": "NEGOTIATING"}) in (True, False)
+
+
+def test_the_operator_is_never_named_as_the_walker():
+    from engine import text_rules
+    assert text_rules.in_person_problem("Yes, Monday at 2 PM works. I'm Maharsh, so it's just me at the walkthrough.")
+    assert text_rules.in_person_problem("Sure, Tuesday at 11 works.")
+    assert not text_rules.in_person_problem("Yes, Monday at 2 works for my buyer partner, who will walk it.")
+    assert not text_rules.in_person_problem("It will not be me walking it; a local buyer partner may take the slot.")
+
+
+def test_alert_throttle_holds_repeat_status_alerts_for_the_digest(monkeypatch, tmp_path):
+    from engine import desk_alerts, desk_state
+    monkeypatch.setenv("DESK_STATE_DIR", str(tmp_path)); monkeypatch.delenv("NATIONAL_AUTOPILOT_STATE_DIR", raising=False)
+    sent = []
+    deliver = lambda kind, body, mid: sent.append(kind)
+    assert desk_alerts.emit("SUPPLY-LOW", "459 fresh leads", "body one", deliver=deliver)
+    assert not desk_alerts.emit("SUPPLY-LOW", "458 fresh leads", "body two", deliver=deliver)
+    assert desk_alerts.emit("APPROVE-CONTRACT", "x", "b1", deliver=deliver)
+    assert desk_alerts.emit("APPROVE-CONTRACT", "y", "b2", deliver=deliver)
+    assert sent == ["SUPPLY-LOW", "APPROVE-CONTRACT", "APPROVE-CONTRACT"]
+    assert any(line.startswith("SUPPLY-LOW x1") for line in desk_alerts.held_lines())

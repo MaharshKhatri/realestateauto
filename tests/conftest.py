@@ -517,6 +517,16 @@ def _pre_v67_defaults(request):
 
 
 @pytest.fixture(autouse=True)
+def _no_alert_throttle(request, monkeypatch):
+    """2026-12-11: status alerts are throttled to one per kind per 6 h in production; every test except the throttle's own sends each
+    alert it emits (older tests count alerts)."""
+    if "alert_throttle" in request.node.name:
+        return
+    from engine import desk_alerts
+    monkeypatch.setattr(desk_alerts, "THROTTLE_HOURS", 0)
+
+
+@pytest.fixture(autouse=True)
 def _pre_fee_floor_1211(request):
     """2026-12-11 (operator: any positive fee counts): the fee floor dropped from $5,000 to $1,000 (deal_ledger / offer_ladder /
     dispo_ladder FEE_FLOOR, state_profiles deal_floors.min_spread and fee_ladder, the ingester default). Older fixtures pin the

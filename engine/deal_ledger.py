@@ -16,6 +16,15 @@ TERMS = ("Please confirm in writing that you won't contact the seller or listing
          "Once confirmed, I can share the address and the comp summary.")
 STAGES = ("INQUIRY", "CONDITION_KNOWN", "FLOOR_CONFIRMED", "WALKTHROUGH_OPEN", "BUYER_MATCHED",
           "WALKTHROUGH_BOOKED", "UNDER_CONTRACT", "ASSIGNED_CLOSED", "DEAD")
+
+
+def stage_rank(stage: object) -> int:
+    """Position of a stage in STAGES; an unknown stage (a hand-set "NEGOTIATING", 2026-12-11) ranks as INQUIRY instead of raising
+    ValueError, which had crashed every buyer text reply in sms_negotiator._matches."""
+    try:
+        return STAGES.index(stage or "INQUIRY")
+    except ValueError:
+        return 0
 _DEAD_WORDS = re.compile(r"\b(?:already sold|has sold|is sold|no longer available|withdrawn|deal is dead|"
                          # v7.2 (Dec 11, 2327 Glenside: "I sold it yesterday" kept [UNANSWERED] nagging)
                          r"(?:i|we|seller|owner|they)(?: just| already)? sold (?:it|the (?:house|property|home))|"
@@ -210,7 +219,7 @@ def is_warm(deal, now=None):
     """v5.6: the seller side is talking: a reply in the last WARM_DAYS, or the deal is past the seller's floor."""
     if deal.get("stage") in ("DEAD", "ASSIGNED_CLOSED"):
         return False
-    if STAGES.index(deal.get("stage") or "INQUIRY") >= STAGES.index("FLOOR_CONFIRMED"):
+    if stage_rank(deal.get("stage")) >= STAGES.index("FLOOR_CONFIRMED"):
         return True
     try:
         last = datetime.fromisoformat(str(deal.get("last_seller_at")))

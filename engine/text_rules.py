@@ -152,8 +152,20 @@ def booked_claim_problem(body: str, *, deal: dict[str, Any] | None = None, now: 
     return f"says a walkthrough is booked ({m.group(0)!r}) but no walker or confirmed slot is on record"
 
 
+# 2026-12-11 (2515 S Hanna, Fort Wayne: "Yes, Monday at 2 PM works. I'm Maharsh, so it's just me at the walkthrough."): the operator
+# named as the one at the walkthrough, or a bare yes to a showing time with no buyer / inspector named as the walker
+SELF_WALK = re.compile(
+    r"(?i)\b(?:just|only) (?:me|myself)\b[^.?!\n]{0,20}\b(?:walk-?through|showing|tour|property|house)\b|"
+    r"\bit'?s (?:just )?me (?:at|for|on) the\b|\b(?:I'?m|I am) (?:coming|attending|going to be there|the one walking)\b|"
+    r"\b(?:I'?ll|I will) (?:walk|see|tour) (?:it|the (?:house|property|home))\b|"
+    r"^\s*(?:yes|yep|sure|great|perfect)[,!.]?\s+(?:mon|tues|wednes|thurs|fri|satur|sun)day\b[^.?!\n]{0,30}\bworks\b"
+    r"(?![^.?!\n]{0,40}\b(?:buyer|partner|inspector|investor|contractor)\b)")
+
+
 def in_person_problem(body: str) -> str:
     """v6.8: the operator attending / accepting a showing time for himself, or an invented excuse. '' = fine."""
+    if m := SELF_WALK.search(body or ""):
+        return f"in-person wording: {m.group(0)!r} (the operator never attends: recorded video or our cash buyer only)"
     if m := IN_PERSON.search(body or ""):
         return f"in-person wording: {m.group(0)!r} (the operator never attends: recorded video or our cash buyer only)"
     if m := EXCUSE.search(body or ""):

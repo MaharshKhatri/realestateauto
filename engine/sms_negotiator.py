@@ -510,7 +510,7 @@ def _seller(message, deal_id, history=()):
         if learned or media:
             deal["last_research"] = ""
             if deal["stage"] not in transport.INACTIVE_STAGES:
-                if facts.get("price_floor") and ledger.STAGES.index(deal["stage"]) < ledger.STAGES.index("FLOOR_CONFIRMED"):
+                if facts.get("price_floor") and ledger.stage_rank(deal["stage"]) < ledger.STAGES.index("FLOOR_CONFIRMED"):
                     deal["stage"] = "FLOOR_CONFIRMED"
                 deal["priority"] = 0
         signals = deal_signals.observe(deal, text, now, event)                     # v5.6: short sale / competing offer -> a call

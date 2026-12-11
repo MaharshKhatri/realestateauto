@@ -301,7 +301,11 @@ class Request:
 HttpPost = Callable[[str, dict[str, str], bytes, float], "tuple[int, dict[str, str], bytes]"]
 
 
+USER_AGENT = "khatri-acquisitions-desk/1.0"   # 2026-12-11: Groq's edge answers urllib's default "Python-urllib/3.x" with HTTP 403
+
+
 def http_post(url: str, headers: dict[str, str], body: bytes, timeout: float) -> tuple[int, dict[str, str], bytes]:
+    headers = {"User-Agent": USER_AGENT, **headers}
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=timeout, context=ac._ssl_context()) as resp:     # noqa: S310 - fixed https URLs
@@ -734,7 +738,7 @@ def ping_all(*, transports: dict[str, Any] | None = None, now: datetime | None =
             lines.append(f"{name} {model} error no_key")
             continue
         try:
-            res = call(job="ping", group="other", system="Answer with one word.", messages=msgs, max_tokens=64, force_provider=name, force_model=model,
+            res = call(job="ping", group="other", system="Answer with one word.", messages=msgs, max_tokens=1024, force_provider=name, force_model=model,
                        transports=transports, now=now, retries=0, data_class=DataClass.PUBLIC)
             lines.append(f"{name} {res.model} ok")
         except ac.ApiError as exc:
