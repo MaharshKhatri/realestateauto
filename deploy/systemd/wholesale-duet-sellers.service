@@ -10,7 +10,7 @@ ConditionPathExists=@HOME@/realestateauto/.env
 
 [Service]
 RestartSec=15
-Restart=no
+Restart=on-failure
 Type=oneshot
 User=@USER@
 WorkingDirectory=@HOME@/realestateauto
