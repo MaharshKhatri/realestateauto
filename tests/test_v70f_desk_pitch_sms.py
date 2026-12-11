@@ -70,3 +70,15 @@ def test_state_gate_blocks_inquiry_only_states(monkeypatch):
 def test_a_salvage_key_reaches_the_conversation_gate_as_salvage():
     src = open(__import__("engine.sms_gateway", fromlist=["x"]).__file__).read()
     assert '"salvage" if str(idempotency_key).startswith("salvage-")' in src
+
+
+def test_a_failed_template_step_never_raises_out_of_reply_brain(monkeypatch):
+    from datetime import datetime, timezone
+    from engine import anthropic_client as ac, llm_router, reply_brain, reply_templates
+    monkeypatch.setattr(reply_templates, "ENABLED", True)
+    monkeypatch.setattr(reply_templates, "detect", lambda text, scenario="": "still_available")
+    monkeypatch.setattr(reply_templates, "match", lambda intent, facts: "x")
+    def boom(**kw):
+        raise ac.ApiError("the answer was cut off at max_tokens: discarded", kind="truncated")
+    monkeypatch.setattr(llm_router, "call", boom)
+    assert reply_brain.draft(inbound="Yes it is available", history=[], facts={}, guide="g", now=datetime.now(timezone.utc)) == ""

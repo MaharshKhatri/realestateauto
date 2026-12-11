@@ -290,9 +290,13 @@ def draft(*, inbound: str, history: list[dict[str, str]], facts: dict[str, Any],
                  "history_in": [r.get("text") or r.get("body") or "" for r in history if r.get("from") == "them" or r.get("direction") == "in"] + [inbound],
                  "zip": deal.get("zip"), "city": deal.get("city"), "text": inbound}
     if intent and reply_templates.match(intent, tpl_facts) is not None:
-        res = llm_router.call(job="reply_brain", group="negotiator", system="", messages=[{"role": "user", "content": "template"}], max_tokens=1,
-                              template=(intent, tpl_facts), now=now)
-        return reply_templates.core_of(res.text, deal.get("state"))
+        try:
+            res = llm_router.call(job="reply_brain", group="negotiator", system="", messages=[{"role": "user", "content": "template"}], max_tokens=1,
+                                  template=(intent, tpl_facts), now=now)
+            return reply_templates.core_of(res.text, deal.get("state"))
+        except Exception as exc:                                       # noqa: BLE001 - 2026-12-11: a refused template fell to a 1-token model
+            LOGGER.info("reply_brain template step failed: %s %s", type(exc).__name__, getattr(exc, "kind", ""))   # call that crashed every pass
+            return ""
     if not ac.api_key().startswith("sk-ant-"):
         return ""
     from engine import listing_media
