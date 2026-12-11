@@ -1,0 +1,24 @@
+[Unit]
+StartLimitIntervalSec=600
+StartLimitBurst=3
+Description=Import the "Duet Sellers" Google Sheet into seller outreach (research-pack pipeline, every gate)
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=@HOME@/realestateauto/data/CLOUD_ACTIVE
+ConditionPathExists=!@HOME@/realestateauto/data/MAC_ACTIVE
+ConditionPathExists=@HOME@/realestateauto/.env
+
+[Service]
+RestartSec=15
+Restart=on-failure
+Type=oneshot
+User=@USER@
+WorkingDirectory=@HOME@/realestateauto
+Environment=TZ=America/New_York
+Environment=PYTHONUNBUFFERED=1
+ExecStart=@HOME@/realestateauto/.venv/bin/python @HOME@/realestateauto/scripts/import_duet_sellers.py --apply
+TimeoutStartSec=3300
+MemoryMax=900M
+Nice=10
+NoNewPrivileges=true
+SyslogIdentifier=wholesale-duet-sellers

@@ -394,6 +394,15 @@ def remember_buy_box(profile, text, now, **contact):
     if re.search(r"\bsigned (?:deals|contracts) only\b", text, re.I):
         row["signed_deals_only"] = True
     merge_contacts([row])
+    who = str(contact.get("email") or profile.get("email") or "").strip().lower()
+    if "@" in who:                                       # v7.1: the structured box (engine/buy_box, source "buyer") + the relationship clock
+        try:
+            from engine import buy_box, buyer_relationships
+            buy_box.record_reply(who, text, now, market=str(contact.get("market") or profile.get("market") or ""),
+                                 state=str(contact.get("state") or profile.get("state") or ""))
+            buyer_relationships.record_reply(who, now)
+        except Exception:                                # noqa: BLE001 - the registry row above is already saved
+            LOGGER.warning("structured buy box not saved")
     return {**profile, **row}
 
 
@@ -581,6 +590,18 @@ def teaser_footer():
     return f"{op.get('name') or 'Maharsh Khatri'}, {op.get('postal') or ''}".rstrip(", ") + "\n" + hc.OPT_OUT_LINE
 
 
+def without_own_footer(body):
+    """The text the property guard should read: the body with OUR postal footer taken out. The guard reads any street address as the
+    property, so the operator's own postal line (teaser_footer, or the "<name>, <postal>" line of a buy-box note's sign-off) must go first.
+    Only lines that carry the operator's exact postal address are removed; everything else is guarded as written."""
+    from engine import human_copy as hc
+    text = str(body or "").replace(teaser_footer(), "")
+    postal = str(hc.operator().get("postal") or "").strip().casefold()
+    if not postal:
+        return text
+    return "\n".join(line for line in text.split("\n") if postal not in line.casefold())
+
+
 def _metro_teaser(deal, price, now, *, footer=True):
     """A cold buyer teaser: market, size, occupancy, condition words and a rounded price band only. No street, ZIP, agent
     contact, exact price or walkthrough time before the buyer replies "Confirmed"."""
@@ -705,6 +726,8 @@ def _matched_buyers(deal, deal_id, price, now):
                 continue
         if price and buyer.get("max_price") and deal_underwriting.amount(buyer["max_price"]) < price:
             continue
+        if STAGE_FIT_CHECK and not _dispatch_fits(deal, email, buyer):
+            continue                                    # v7.0c: the dispatcher would skip it as buy_box_mismatch: never staged
         if buyer.get("email_verdict") != "SAFE_TO_EMAIL" and na.recipient_verdict({"to": email}) != na.VERDICT_SAFE:
             continue
         found.append((email, buyer))
@@ -715,6 +738,25 @@ def _matched_buyers(deal, deal_id, price, now):
         box = bool(buyer.get("max_price") or buyer.get("allowed_zips") or buyer.get("zips") or buyer.get("box") or buyer.get("market"))
         return (email not in warm_set, not box)
     return sorted(found, key=rank)
+
+
+# v7.0c (2026-12-11: the Dec 10 ready deal's 15 shortlisted buyers had 0 pitches; its staged teasers all sat pending as buy_box_mismatch):
+# a teaser is staged only for a buyer the dispatcher's own check (deal_ledger.fits_buyer on the deal's record of that buyer, with the fields
+# staging copies onto it) accepts, so nothing is staged that can never go. Off: v7.0b.
+STAGE_FIT_CHECK = True
+_STAGED_FIELDS = ("signed_deals_only", "signed_assignable_only", "max_price", "excluded_zips", "excluded_neighborhoods", "multifamily_only",
+                  "min_unit_beds")
+
+
+def _dispatch_fits(deal, email, buyer):
+    rec = dict((deal.get("buyers") or {}).get(email) or {})
+    for field in _STAGED_FIELDS:
+        if field in buyer:
+            rec[field] = buyer[field]
+    try:
+        return bool(ledger.fits_buyer(deal, rec))
+    except Exception:                                   # noqa: BLE001 - an odd record: let the dispatcher decide
+        return True
 
 
 def _stage_metro(deal_id, found, body, now, *, price=None, blast=False, subject=None, mark=None):
@@ -738,6 +780,8 @@ def _stage_metro(deal_id, found, body, now, *, price=None, blast=False, subject=
         for email, buyer in found:
             b = current.setdefault("buyers", {}).setdefault(email, {"contact": email})
             if email in pitched or b.get("withdrawn") or b.get("terms_sent_id") or b.get("anti_circumvention_confirmed"):
+                continue
+            if STAGE_FIT_CHECK and not _dispatch_fits(current, email, buyer):
                 continue
             for a in actions.values():
                 if a.get("kind") == "pitch" and a.get("to") == email and a.get("status") == "pending":
@@ -805,7 +849,7 @@ def reply_teaser(deal_id, now):
     if not body:
         return 0
     try:
-        outreach_policy.anti_circumvention_guard(body.replace(teaser_footer(), ""), deal)
+        outreach_policy.anti_circumvention_guard(without_own_footer(body), deal)
     except ValueError:
         return 0
     found = _matched_buyers(deal, deal_id, price, now)[:REPLY_TEASER_TOP]
@@ -1007,6 +1051,13 @@ def refill_market(now):
     return {"market":selected["key"],"staged":len(rows),"file":path.name if path else None,"cost":cost,"model":model}
 
 
+# v7.0b: the freshness re-check never spends the listing provider's last PRUNE_PROVIDER_FLOOR calls of the rolling day: those are the
+# refill's, which sources never-e-mailed leads (2026-12-10: the daily re-check of 1,360 queued items starved the refill: "no leads").
+PRUNE_PROVIDER_FLOOR = int(os.getenv("PRUNE_PROVIDER_FLOOR", "100"))
+# ... and re-checks only the next PRUNE_HORIZON_ITEMS queued items in send order (about one sending day), never the whole queue.
+PRUNE_HORIZON_ITEMS = int(os.getenv("PRUNE_HORIZON_ITEMS", "300"))
+
+
 def prune(now, limit=150):
     """Check the next batch. Hold unverified rows and checkpoint results during slow provider calls."""
     from engine import free_lead_sourcing as fls, sourcing_waterfall
@@ -1037,10 +1088,17 @@ def prune(now, limit=150):
     results = {}
     if desk_state.read(na.QUEUE_PATH, {}).get("freshness_required_on") != today.isoformat():
         save({})
-    for row in queue:
+    recheck_after = timedelta(hours=max(0.0, float(getattr(na, "FRESHNESS_MAX_AGE_HOURS", 0)) - 24))
+    ordered = na.rank_items(queue) if hasattr(na, "rank_items") else list(queue)   # v7.0b: the items that send next are checked first
+    ordered = [r for r in ordered if not r.get("held") and r.get("street") and not r.get("listing_inactive")][:max(1, PRUNE_HORIZON_ITEMS)]
+    for row in ordered:
         checked = na.parse_iso(row.get("freshness_checked"))
-        if checked and checked.astimezone(na.ET).date() == today or row.get("held") or not row.get("street"):
+        if row.get("held") or not row.get("street"):
             continue
+        if checked and (checked.astimezone(na.ET).date() == today or (recheck_after and now - checked < recheck_after)):
+            continue                                                   # v7.0b: still inside the freshness window: no provider call
+        if fls.provider_day_left() <= PRUNE_PROVIDER_FLOOR:
+            break                                                      # v7.0b: the rest of the provider's day is the refill's (new leads)
         audit = fls.listing_lookup(row["street"], row.get("city"), row.get("state"), row.get("zip"))
         listing = (audit.get("audit") or {}).get("listing", {})
         status = " ".join(str(listing.get(k) or "").lower().replace("_", " ") for k in ("status", "mls_status")).strip()
@@ -1099,14 +1157,92 @@ def hydrate(deal, now):
             d.update(priority=9,stage="DEAD")
 
 
+# -- v7.0 time boxes (2026-12-10: wholesale-disposition.service hit its 12-minute TimeoutStartSec on every run from 15:23 ET on, so no deal was
+# ticked and no buyer was pitched for 8 hours; the deal that hung was never stamped, so it led the next run too) -----------------------------
+TICK_BUDGET_SECONDS = float(os.getenv("DISPO_TICK_BUDGET_SECONDS", "540"))    # stays under the unit's 12-minute TimeoutStartSec
+STEP_SECONDS = float(os.getenv("DISPO_STEP_SECONDS", "150"))
+TIMEBOX = True                                                                  # tests may pin it off
+
+
+class StepTimeout(Exception):
+    """A tick step ran past its time box; it is abandoned (daemon thread) and the tick goes on."""
+
+
+def _timeboxed(seconds, fn, *args, **kwargs):
+    """Run fn under a hard wall-clock limit. On timeout raise StepTimeout; the worker is a daemon thread the process drops at exit."""
+    if not TIMEBOX:
+        return fn(*args, **kwargs)
+    import threading
+    box: dict[str, Any] = {}
+
+    def run():
+        try:
+            box["value"] = fn(*args, **kwargs)
+        except BaseException as exc:                                  # noqa: BLE001 - re-raised in the caller
+            box["error"] = exc
+    worker = threading.Thread(target=run, name=f"dispo-{getattr(fn, '__name__', 'step')}", daemon=True)
+    worker.start()
+    worker.join(max(1.0, seconds))
+    if worker.is_alive():
+        raise StepTimeout(getattr(fn, "__name__", "step"))
+    if "error" in box:
+        raise box["error"]
+    return box.get("value")
+
+
+def _status_path() -> Path:
+    return desk_state.directory() / "dispo_tick_status.json"
+
+
+def _status(**fields) -> None:
+    """The last step the tick reached (counts and codes only), so a run that dies names where it was."""
+    try:
+        path = _status_path()
+        try:
+            doc = json.loads(path.read_text())
+        except (OSError, ValueError):
+            doc = {}
+        doc.update(fields)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(doc, default=str))
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
 def tick(now, *, dry=False, limit=3):
+    import time as _time
     summary={"deals":len(ledger.doc()["deals"]),"pitches":0,"research":[],"holds":[]}
     if dry:
         return {**summary,"dry_run":True,"budget":ac.budget_report(now)}
+    started = _time.monotonic()
+
+    def left():
+        return TICK_BUDGET_SECONDS - (_time.monotonic() - started)
+
+    def box(step, deal_id, fn, *args, **kwargs):
+        """One slow step: never past its own box nor the tick's budget; a timeout or error is a hold, never the end of the tick."""
+        room = min(STEP_SECONDS, left())
+        _status(step=step, deal=deal_id or "", at=datetime.now(timezone.utc).isoformat())
+        if left() < 5:
+            summary["holds"].append({"deal":deal_id,"step":step,"error":"tick_budget"})
+            return None
+        try:
+            return _timeboxed(room, fn, *args, **kwargs)
+        except StepTimeout:
+            summary["holds"].append({"deal":deal_id,"step":step,"error":"Timeout"})
+            LOGGER.warning("dispo tick: %s timed out after %.0f s", step, room)
+        return None
+
     with desk_state.lock(desk_state.directory()/".deal-brain.lock",blocking=False) as mine:
         if not mine:
             return {"skipped":"running"}
-        summary["metro_buyers_added"] = refill_metro_buyers(now)
+        _status(started=now.isoformat(), finished=None, step="start", deal="")
+        try:
+            summary["metro_buyers_added"] = box("metro_buyers", "", refill_metro_buyers, now) or 0
+        except Exception as exc:                                       # noqa: BLE001
+            summary["holds"].append({"deal":"","step":"metro_buyers","error":type(exc).__name__})
+            summary["metro_buyers_added"] = 0
         contacts = registry()
         na = _na()
         source = ledger.doc()["deals"]
@@ -1114,9 +1250,15 @@ def tick(now, *, dry=False, limit=3):
                                                     d.get("priority",9),d.get("last_tick") or "",-d.get("ev",0)))
         for deal in [d for d in ordered if d.get("stage") not in ("DEAD","ASSIGNED_CLOSED")][:limit]:
             key = deal["id"]
+            if left() < 20:
+                summary["holds"].append({"deal":key,"step":"deal","error":"tick_budget"})
+                break
+            with desk_state.edit(ledger.path(),{"deals":{}}) as doc:      # v7.0: stamped first, so a deal that hangs goes to the back next run
+                if key in doc["deals"]:
+                    doc["deals"][key]["last_tick"] = now.isoformat()
             if not deal.get("seller_thread"):
                 try:
-                    hydrate(deal,now)
+                    box("hydrate", key, hydrate, deal, now)
                 except (ValueError,OSError,RuntimeError) as exc:
                     summary["holds"].append({"deal":key,"step":"hydrate","error":type(exc).__name__})
                 deal = ledger.doc()["deals"][key]
@@ -1128,15 +1270,18 @@ def tick(now, *, dry=False, limit=3):
             if refresh and ac.api_key():
                 if deal.get("facts",{}).get("price_floor"):
                     try:
-                        value=deal_underwriting.refresh(deal,now)
+                        value=box("comps", key, deal_underwriting.refresh, deal, now)
                     except (ac.ApiError,ValueError,OSError) as exc:
                         summary["holds"].append({"deal":key,"step":"comps","error":getattr(exc,"kind",type(exc).__name__)})
                 if sum(local(c,deal) and c.get("email_verdict")=="SAFE_TO_EMAIL" for c in contacts)<30:
                     try:
-                        summary["research"].append(discover(deal,now))
+                        found = box("buyers", key, discover, deal, now)
+                        if found is not None:
+                            summary["research"].append(found)
                         contacts=registry()
                     except (ac.ApiError,ValueError,OSError) as exc:
                         summary["holds"].append({"deal":key,"step":"buyers","error":getattr(exc,"kind",type(exc).__name__)})
+            _status(step="pitch", deal=key)
             with desk_state.edit(ledger.path(),{"deals":{}}) as doc:
                 current = doc["deals"][key]
                 current["last_tick"] = now.isoformat()
@@ -1154,9 +1299,11 @@ def tick(now, *, dry=False, limit=3):
         if sms_transport.mode() == "copy_paste_queue":
             summary["sms"] = sms_transport.tick(now, limit=limit)
         try:
-            summary["tier1_released"] = triage_and_release_tier1_approvals(now, st_main=na.load_state())
+            summary["tier1_released"] = box("tier1_release", "", triage_and_release_tier1_approvals, now, st_main=na.load_state())
         except Exception as exc:  # noqa: BLE001
             summary["tier1_release_error"] = type(exc).__name__
+        _status(step="done", deal="", finished=datetime.now(timezone.utc).isoformat(),
+                seconds=round(_time.monotonic() - started), holds=len(summary["holds"]))
     return summary
 
 

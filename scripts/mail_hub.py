@@ -355,6 +355,7 @@ def cmd_approvals(args: argparse.Namespace) -> int:
             raise SystemExit(f"#{ident} is {item.get('status')}, not pending")
         st_ = an.load_state()
         st_["processed"] = [m for m in st_.get("processed", []) if m != item.get("message_id")]
+        (st_.get("parked_drafts") or {}).pop(item.get("message_id"), None)     # v7.0b: the operator lets the engine try a parked draft again
         an.save_state(st_)
         an.update_approval(ident, status="superseded", decided=na.utc_iso(), note="reprocessed by the engine on its next pass")
         print(f"#{ident} superseded; the engine reads that message again on its next pass (mode now: {an.control()['mode']})")

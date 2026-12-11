@@ -439,6 +439,22 @@ def pool(deals: dict[str, Any], registry: list[dict[str, Any]] | None = None, no
     return out
 
 
+# v7.0b (2026-12-11: three warm deals had 15-buyer shortlists and 0 pitches, every one skipped "buy_box_mismatch"): the shortlist keeps
+# only buyers deal_ledger.fits_buyer accepts (with the deal's own record of that buyer laid over the registry row), so the slots go to
+# buyers the dispatcher will really pitch.
+FIT_FILTER = True
+FIT_VERSION = 2             # v7.0c: a shortlist built before this version of the fit filter is rebuilt at once (not after 12 hours)
+
+
+def _fits(deal: dict[str, Any], buyer: dict[str, Any]) -> bool:
+    own = (deal.get("buyers") or {})
+    rec = own.get(str(buyer.get("email") or "").lower()) or own.get(buyer.get("id") or "") or {}
+    try:
+        return bool(deal_ledger.fits_buyer(deal, {**buyer, **(rec if isinstance(rec, dict) else {})}))
+    except Exception:                                                # noqa: BLE001 - an odd record is no reason to drop a buyer
+        return True
+
+
 def rank(deal: dict[str, Any], buyers: list[dict[str, Any]], now: datetime, size: int = SHORTLIST_SIZE) -> list[dict[str, Any]]:
     """The top `size` LOCAL buyers (ZIP / city / metro) with positive points: verified cash buyers first, untagged brokerages last."""
     rows = []
@@ -449,6 +465,8 @@ def rank(deal: dict[str, Any], buyers: list[dict[str, Any]], now: datetime, size
         points, reasons = score(b, deal, now)
         if points <= 0 or not reasons or not reasons[0].startswith(("same ZIP", "same city", "same metro")):
             continue
+        if FIT_FILTER and not _fits(deal, b):
+            continue                                                 # v7.0b: a buyer the dispatcher would skip as buy_box_mismatch
         rows.append({"id": b["id"], "points": points, "reasons": reasons, "verified": bool(buyer_evidence(b)),
                      "brokerage": bool(brokerage_like(b) and not tagged_buyer(b)),
                      "channel": "email" if "@" in b["id"] else "sms",
@@ -482,13 +500,13 @@ def refresh(deal_key: str, now: datetime, *, force: bool = False, registry: list
     current = deal.get("shortlist") or {}
     built = _when(current.get("built_at"))
     if (not force and current.get("buyers") is not None and current.get("registry_sig") == sig and built
-            and now - built < REBUILD_AFTER):
+            and now - built < REBUILD_AFTER and (not FIT_FILTER or int(current.get("fit_v") or 0) >= FIT_VERSION)):
         return current
     basis = _target_price(deal, now) or deal_basis(deal)
     scored = {**deal, "buyer_price": basis} if basis else deal
     rows = rank(scored, pool(deals, registry, now), now)
     shortlist = {"buyers": [{"id": r["id"], "points": r["points"], "reasons": r["reasons"], "channel": r["channel"]} for r in rows],
-                 "built_at": now.isoformat(), "registry_sig": sig, "basis": basis or None}
+                 "built_at": now.isoformat(), "registry_sig": sig, "basis": basis or None, "fit_v": FIT_VERSION if FIT_FILTER else 0}
     with desk_state.edit(deal_ledger.path(), {"deals": {}}) as doc:
         row = doc["deals"].get(deal_key)
         if not row:
@@ -647,10 +665,34 @@ def trigger_at(deal: dict[str, Any]) -> datetime | None:
     return max(times) if times else None
 
 
-def blast_due_for(deal: dict[str, Any]) -> bool:
+REBLAST = True              # v7.0c: a blast that reached nobody runs again on a rebuilt shortlist (off: one blast per trigger)
+REBLAST_AFTER = timedelta(hours=2)
+REBLAST_MAX = 3
+
+
+def blast_due_for(deal: dict[str, Any], now: datetime | None = None) -> bool:
     at = trigger_at(deal)
     last = _when(deal.get("shortlist_blast_at"))
-    return bool(at and (not last or at > last))
+    if at and (not last or at > last):
+        return True
+    # v7.0c (2026-12-11: the Dec 10 ready deal: 15 shortlisted, 0 contacted): when the last blast reached nobody (no pitch sent, no buyer
+    # replied) and the shortlist was rebuilt since, the blast runs again on the new list, at most REBLAST_MAX times, REBLAST_AFTER apart.
+    if not (REBLAST and at and last):
+        return False
+    built = _when((deal.get("shortlist") or {}).get("built_at"))
+    if not built or built <= last or int(deal.get("shortlist_reblasts") or 0) >= REBLAST_MAX:
+        return False
+    if (now or datetime.now(timezone.utc)) - last < REBLAST_AFTER:
+        return False
+    prog = progress(deal)
+    return not prog["contacted"] and not prog["replied"] and not _live_buyer_pitch(deal)
+
+
+def _live_buyer_pitch(deal: dict[str, Any]) -> bool:
+    """A buyer pitch on this deal that is still waiting to go (pending / reserved): the last wave is still draining."""
+    return any(a.get("kind") in {"pitch", "metro_pitch"} and a.get("status") in {"pending", "reserved"}
+               and str(a.get("to") or "").lower() != str(deal.get("agent_email") or "").lower()
+               for a in (deal.get("actions") or {}).values())
 
 
 def blast(deal_key: str, now: datetime, *, gateway=None) -> int:
@@ -660,7 +702,7 @@ def blast(deal_key: str, now: datetime, *, gateway=None) -> int:
     from engine import anthropic_dispo_brain as brain
     from engine import kill_switches
     deal = deal_ledger.doc()["deals"].get(deal_key)
-    if not deal or deal.get("stage") in CLOSED or not blast_due_for(deal):
+    if not deal or deal.get("stage") in CLOSED or not blast_due_for(deal, now):
         return 0
     if not (deal.get("shortlist") or {}).get("buyers"):
         refresh(deal_key, now)
@@ -695,7 +737,11 @@ def blast(deal_key: str, now: datetime, *, gateway=None) -> int:
         if not current or current.get("stage") in CLOSED:
             return 0
         actions = current.setdefault("actions", {})
-        pitched = {a["to"].lower() for a in actions.values() if a.get("kind") == "metro_pitch"}
+        # a buyer already pitched on this deal (sent, waiting, or retired as never sendable) is not staged again; a superseded or
+        # expired action does not count
+        pitched = {a["to"].lower() for a in actions.values() if a.get("kind") in {"metro_pitch", "pitch"}
+                   and a.get("status") not in {"superseded", "expired"}}
+        reblast = bool(current.get("shortlist_blast_at"))
         for entry in entries[:BLAST_TOP]:
             bid = entry["id"]
             buyer = everyone.get(bid)
@@ -725,6 +771,8 @@ def blast(deal_key: str, now: datetime, *, gateway=None) -> int:
                 texts.append((bid, phone, f"shortlist-blast-{deal_key}-{phone[-10:]}-{now:%Y%m%d%H%M}"))
         current["shortlist_blast_at"] = now.isoformat()
         current["shortlist_blast_count"] = staged
+        if reblast:
+            current["shortlist_reblasts"] = int(current.get("shortlist_reblasts") or 0) + 1
         current["priority"] = 0
         if price:
             current["buyer_price"] = int(price)
@@ -744,7 +792,7 @@ def blast_due(now: datetime, *, gateway=None) -> dict[str, int]:
     """The fast part, called in-process by the runner's priority desk right before its metro dispatch (same cycle)."""
     out = {"shortlist_blasts": 0, "shortlist_staged": 0}
     for key, deal in deal_ledger.doc()["deals"].items():
-        if deal.get("stage") in CLOSED or not blast_due_for(deal):
+        if deal.get("stage") in CLOSED or not blast_due_for(deal, now):
             continue
         n = blast(key, now, gateway=gateway)
         if n:
@@ -890,7 +938,7 @@ def tick(now: datetime, *, send: bool = True) -> dict[str, int]:
             if send:
                 counts["prewarmed"] += prewarm(key, now, gateway=gateway)
                 deal = deal_ledger.doc()["deals"].get(key) or {}
-                if blast_due_for(deal) and blast(key, now, gateway=gateway):
+                if blast_due_for(deal, now) and blast(key, now, gateway=gateway):
                     counts["shortlist_blasts"] += 1
         except Exception:                                            # noqa: BLE001
             LOGGER.warning("buyer shortlist failed for deal %s", key, exc_info=True)

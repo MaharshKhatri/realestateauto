@@ -786,7 +786,7 @@ def test_a_pack_that_names_only_the_city_gets_the_pilot_state():
     assert irp.with_market_state({"Market": "Columbus"})["Market"] == "Columbus, OH"
     assert irp.with_market_state({"Market": "Indianapolis"})["Market"] == "Indianapolis, IN"
     assert irp.with_market_state({"Market": "Cincinnati, OH"})["Market"] == "Cincinnati, OH"
-    assert irp.with_market_state({"Market": "Toledo"})["Market"] == "Toledo"
+    assert irp.with_market_state({"Market": "Lima"})["Market"] == "Lima"
 
 
 # -- 2026-12-03: every pack, the listing lookup's own place, tier-2 markets, excluded areas, the contact waterfall, patient checks, the

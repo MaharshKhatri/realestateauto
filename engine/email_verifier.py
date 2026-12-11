@@ -449,6 +449,25 @@ def _settle(con: sqlite3.Connection | None, email: str, name: str, ans: Answer, 
     return {"email": email, "verdict": ans.verdict, "provider": name, "cached": False}
 
 
+# v7.0b (2026-12-11, Emailable down to ~91 credits): a free syntax + DNS look before any paid provider. A malformed address or a domain
+# DNS says takes no mail (NXDOMAIN, null MX, no MX or A record: engine.cold_guard.dead_domain) is INVALID and cached with provider
+# "precheck", so no credit is spent on it. "Can't tell" from DNS is never a verdict: the providers decide as before.
+PRECHECK = os.environ.get("EMAIL_PRECHECK", "on").strip().lower() not in ("0", "off", "false", "no")
+_SYNTAX = re.compile(r"^[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$")
+
+
+def precheck(email: str) -> str | None:
+    """Why the address can't be delivered without asking a paid provider, or None (ask them)."""
+    if len(email) > 254 or not _SYNTAX.match(email):
+        return "syntax"
+    try:
+        from engine import cold_guard
+        why = cold_guard.dead_domain(email)
+    except Exception:                                            # noqa: BLE001 - DNS trouble is "can't tell", never a verdict
+        return None
+    return f"dns: {why}" if why else None
+
+
 def verify(email: str, cache_path: Path | None = None, *, patient: bool = False) -> dict:
     """Return {"email", "verdict", "provider", "cached"}. Never raises.
 
@@ -482,6 +501,10 @@ def verify(email: str, cache_path: Path | None = None, *, patient: bool = False)
                 con.close()
                 return {"email": email, "verdict": row[0], "provider": row[1], "cached": True}
             held, from_cache = (cached, row[2]), True           # a cached "could not tell": a miss, once
+    if PRECHECK and held is None:
+        why = precheck(email)
+        if why:
+            return _settle(con, email, "precheck", Answer(INVALID, why), now)
     load_dotenv()
     second = False                                              # another provider ANSWERED about the held one (and could not tell either)
     for name, env, fn in providers():

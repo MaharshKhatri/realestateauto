@@ -35,13 +35,32 @@ MARKETS = {"cincinnati": (1, "OH", "Hamilton", "39061", "Cincinnati"), "columbus
            "indianapolis": (1, "IN", "Marion", "18097", "Indianapolis"), "cleveland": (2, "OH", "Cuyahoga", "39035", "Cleveland"),
            "akron": (2, "OH", "Summit", "39153", "Akron"), "dayton": (2, "OH", "Montgomery", "39113", "Dayton"),
            "milwaukee": (2, "WI", "Milwaukee", "55079", "Milwaukee"), "detroit": (2, "MI", "Wayne", "26163", "Detroit"),
-           "memphis": (3, "TN", "Shelby", "47157", "Memphis"), "birmingham": (3, "AL", "Jefferson", "01073", "Birmingham")}
+           "memphis": (3, "TN", "Shelby", "47157", "Memphis"), "birmingham": (3, "AL", "Jefferson", "01073", "Birmingham"),
+           "pontiac": (3, "MI", "Oakland", "26125", "Pontiac"), "macomb_south": (3, "MI", "Macomb", "26099", "Warren"), "wayne_suburbs": (3, "MI", "Wayne", "26163", "Redford"), "lansing": (3, "MI", "Ingham", "26065", "Lansing"), "flint": (3, "MI", "Genesee", "26049", "Flint"), "toledo": (3, "OH", "Lucas", "39095", "Toledo"), "youngstown": (3, "OH", "Mahoning", "39099", "Youngstown"), "canton": (3, "OH", "Stark", "39151", "Canton"), "fort_wayne": (3, "IN", "Allen", "18003", "Fort Wayne"), "south_bend": (3, "IN", "St. Joseph", "18141", "South Bend"), "elkhart": (3, "IN", "Elkhart", "18039", "Elkhart"), "gary": (3, "IN", "Lake", "18089", "Gary"), "chattanooga": (3, "TN", "Hamilton", "47065", "Chattanooga"), "knoxville": (3, "TN", "Knox", "47093", "Knoxville"), "montgomery": (3, "AL", "Montgomery", "01101", "Montgomery"), "mobile": (3, "AL", "Mobile", "01097", "Mobile"), "huntsville": (3, "AL", "Madison", "01089", "Huntsville")}
 ZIP_PREFIXES = {"OH": (430, 459), "IN": (460, 479), "MI": (480, 499), "WI": (530, 549), "TN": (370, 385),
                 "AL": (350, 369)}                                                                   # USPS 3-digit prefixes
 # The tier 3 ZIPs the file's Census screen keeps (its YAML comment states the method: city land share, ACS 2020-2024 median owner
 # value 60,000-160,000, renter share 35%+, 1,000+ housing units). Pinned so an edit to them is a deliberate one.
 TIER3_ZIPS = {"memphis": ["38105", "38106", "38107", "38108", "38109", "38114", "38115", "38116", "38118", "38122", "38128", "38141"],
-              "birmingham": ["35204", "35206", "35207", "35208", "35211", "35218", "35221", "35234"]}
+              "birmingham": ["35204", "35206", "35207", "35208", "35211", "35218", "35221", "35234"],
+              "pontiac": ["48340", "48341", "48342"],
+              "macomb_south": ["48021", "48089", "48091"],
+              "wayne_suburbs": ["48125", "48127", "48141", "48225", "48239", "48240"],
+              "lansing": ["48906", "48910", "48911", "48912", "48915"],
+              "flint": ["48503", "48504", "48505", "48506", "48507"],
+              "toledo": ["43605", "43607", "43608", "43609", "43610", "43612", "43613", "43620"],
+              "youngstown": ["44502", "44504", "44505", "44506", "44507", "44509", "44510", "44511"],
+              "canton": ["44703", "44704", "44705", "44706", "44707", "44708", "44710"],
+              "fort_wayne": ["46802", "46803", "46805", "46806", "46807", "46808", "46809", "46816"],
+              "south_bend": ["46601", "46613", "46614", "46615", "46616", "46617", "46619", "46628"],
+              "elkhart": ["46514", "46516", "46517"],
+              "gary": ["46312", "46320", "46323", "46324", "46402", "46403", "46404", "46406", "46407", "46408", "46409"],
+              "chattanooga": ["37404", "37406", "37407", "37410", "37411", "37415", "37416"],
+              "knoxville": ["37914", "37915", "37917", "37920", "37921"],
+              "montgomery": ["36104", "36105", "36107", "36108", "36109", "36110", "36116"],
+              "mobile": ["36603", "36604", "36605", "36606", "36607", "36610", "36617", "36618"],
+              "huntsville": ["35805", "35810", "35811", "35816"]}
+V70B_MARKETS = set(["pontiac", "macomb_south", "wayne_suburbs", "lansing", "flint", "toledo", "youngstown", "canton", "fort_wayne", "south_bend", "elkhart", "gary", "chattanooga", "knoxville", "montgomery", "mobile", "huntsville"])  # v7.0b spillover metros (ZIPs unverified, no Census screen)
 QUEUE = {"target_depth": 150, "capacity_multiple": 2, "target_depth_max": 1000, "max_new_per_refill": 40,
          "overnight_max_new_per_refill": 100, "overnight_pull_multiple": 2, "tier1_share": 0.6, "contact_lookups_per_refill": 12}
 
@@ -130,7 +149,7 @@ def test_the_policy_loads_whole_and_is_named_by_the_state_profiles_line():
     assert pol["emd"] == {"small": 250, "large": 250, "break_price": 150000, "due_business_days": 3,
                           "refundable_inspection_business_days": 10, "kill_switch_business_day": 8,
                           "wired_to": "named title company"}
-    assert (pol["fees"]["floor"], pol["fees"]["target_low"], pol["fees"]["target_high"]) == (2500, 3500, 8000)
+    assert (pol["fees"]["floor"], pol["fees"]["target_low"], pol["fees"]["target_high"]) == (1000, 3500, 8000)
     assert pol["close_days"] == {"min": 14, "max": 21}
     assert pol["velocity"] == {"dom_free_yoy": 0.10, "dom_slope": 0.10, "dom_cap": 0.04, "reduced_free_pts": 5,
                                "reduced_slope": 0.002, "reduced_cap": 0.02, "total_cap": 0.05}
@@ -302,7 +321,7 @@ def test_the_tier_3_markets_are_the_census_screen_zips_with_their_own_stricter_s
         tier, state, county, fips, _label = MARKETS[key]
         m = pol["markets"][key]
         assert (m["tier"], m["state"], m["county"], m["fips"]) == (tier, state, county, fips) and tier == qp.SPILLOVER_TIER, key
-        assert m["zips"] == zips == sorted(set(zips)) and 8 <= len(zips) <= 12, key
+        assert m["zips"] == zips == sorted(set(zips)) and (3 if key in V70B_MARKETS else 8) <= len(zips) <= 12, key
         lo, hi = ZIP_PREFIXES[state]
         assert all(lo <= int(z[:3]) <= hi for z in zips) and not set(zips) & others, key
         assert m["price"] == {"min": 50000, "max": 195000} and m["min_dom"] == 60 and m["units"] == {"min": 1, "max": 4}, key
@@ -500,8 +519,8 @@ def test_each_call_gets_its_own_copy_and_an_edit_is_read_at_once(tmp_path, monke
     first["fees"]["floor"] = 1
     first["markets"].clear()
     again = qp.pilot_policy()
-    assert again["fees"]["floor"] == 2500 and len(again["markets"]) == len(MARKETS)
-    path.write_text(path.read_text(encoding="utf-8").replace("floor: 2500", "floor: 250"), encoding="utf-8")
+    assert again["fees"]["floor"] == 1000 and len(again["markets"]) == len(MARKETS)
+    path.write_text(path.read_text(encoding="utf-8").replace("floor: 1000", "floor: 250"), encoding="utf-8")
     later = path.stat().st_mtime_ns + 5_000_000_000
     os.utime(path, ns=(later, later))
     assert qp.pilot_policy()["fees"]["floor"] == 250 and qp.pilot_knob("fees.floor") == 250
@@ -509,7 +528,7 @@ def test_each_call_gets_its_own_copy_and_an_edit_is_read_at_once(tmp_path, monke
 
 def test_pilot_knob_uses_the_shipped_values_while_the_policy_is_off(tmp_path, monkeypatch):
     policy_off(tmp_path, monkeypatch)
-    assert qp.pilot_knob("fees.floor") == 2500 and qp.pilot_knob("rental.cap_rate") == 0.09
+    assert qp.pilot_knob("fees.floor") == 1000 and qp.pilot_knob("rental.cap_rate") == 0.09
     assert qp.pilot_knob("funding.fallback_fee_pct") == 0.015 and qp.pilot_knob("reach_min") == 0.70
     assert qp.pilot_knob("queue.target_depth") == 150 and qp.pilot_knob("queue.tier1_share") == 0.6
     assert qp.pilot_knob("listing.price.min") == 50000 and qp.pilot_knob("budgets.rentcast_arv_month") == 0
@@ -758,11 +777,11 @@ def test_pilot_market_for_places_a_house(kwargs, key, tier, how):
 
 @pytest.mark.parametrize("kwargs", [
     {"zip_code": "44112"},                                        # East Cleveland: a point-of-sale ZIP, never in a market
-    {"zip_code": "48340"},                                        # a Metro Detroit suburb target, not the City of Detroit
+    {"zip_code": "48375"},                                        # a Metro Detroit suburb (Novi), in no market
     {"zip_code": "45205", "state": "IN"},                         # the ZIP's market is in another state
     {"zip_code": "45205", "state": "ZZ"},                         # a state that is not one: nothing matches
     {"market": "Cincinnati", "state": "MI"},
-    {"zip_code": "4520"}, {"zip_code": None}, {"zip_code": ""}, {"market": "Toledo"}, {},
+    {"zip_code": "4520"}, {"zip_code": None}, {"zip_code": ""}, {"market": "Lima"}, {},
     {"zip_code": "35210"},                                        # a sniper Birmingham target that lies mostly in Irondale
     {"zip_code": "38106", "state": "AL"},                         # a Memphis ZIP named in another state
     {"market": "Memphis", "state": "AL"},
@@ -803,7 +822,7 @@ def test_tier_1_markets_get_the_first_and_larger_share_of_each_refill():
                                                                                                    "indianapolis"), 14)
     assert qp.pilot_refill_quota(10, ["detroit", "milwaukee"]) == {"detroit": 5, "milwaukee": 5}   # one tier in play: even
     assert qp.pilot_refill_quota(1, ["cleveland", "cincinnati"]) == {"cleveland": 0, "cincinnati": 1}
-    assert qp.pilot_refill_quota(5, ["cincinnati", "toledo"]) == {"cincinnati": 3, "toledo": 2}   # an unlisted market is tier 2
+    assert qp.pilot_refill_quota(5, ["cincinnati", "lima"]) == {"cincinnati": 3, "lima": 2}   # an unlisted market is tier 2
 
 
 def test_the_refill_split_edge_cases(tmp_path, monkeypatch):
@@ -829,13 +848,14 @@ def test_the_tier_3_markets_take_only_the_room_tiers_1_and_2_leave():
     assert qp.pilot_refill_quota(10, ["cincinnati", "memphis"]) == {"cincinnati": 10, "memphis": 0}   # tier 1 alone of tiers 1-2
     assert qp.pilot_refill_quota(10, ["detroit", "birmingham"]) == {"detroit": 10, "birmingham": 0}
     assert qp.pilot_refill_quota(9, ["memphis", "birmingham"]) == {"memphis": 0, "birmingham": 0}     # only spillover in play
-    assert qp.pilot_refill_quota(5, ["memphis", "toledo"]) == {"memphis": 0, "toledo": 5}             # an unlisted market is tier 2
+    assert qp.pilot_refill_quota(5, ["memphis", "lima"]) == {"memphis": 0, "lima": 5}             # an unlisted market is tier 2
     assert qp.pilot_refill_quota(10, ["cincinnati", "detroit", "memphis"]) == {"cincinnati": 6, "detroit": 4, "memphis": 0}
     keys = list(qp.pilot_policy()["markets"])
     spill = qp.pilot_refill_quota(15, keys, spillover=True)
-    assert list(spill) == keys and {k: v for k, v in spill.items() if v} == {"memphis": 8, "birmingham": 8}   # 15 over two, rounded up
+    assert list(spill) == keys and {k: v for k, v in spill.items() if v} == {k: 1 for k, m in qp.pilot_policy()["markets"].items()
+                                                                                if m["tier"] == 3}   # 15 over 19, rounded up
     assert qp.pilot_refill_quota(7, ["birmingham", "cleveland"], spillover=True) == {"birmingham": 7, "cleveland": 0}
-    assert qp.pilot_refill_quota(7, ["cincinnati", "toledo"], spillover=True) == {"cincinnati": 0, "toledo": 0}   # no tier 3 in play
+    assert qp.pilot_refill_quota(7, ["cincinnati", "lima"], spillover=True) == {"cincinnati": 0, "lima": 0}   # no tier 3 in play
     assert qp.pilot_refill_quota(0, ["memphis"], spillover=True) == {"memphis": 0}
     with pytest.raises(ValueError):
         qp.pilot_refill_quota(2.5, ["memphis"], spillover=True)
@@ -972,13 +992,13 @@ def test_the_flip_exit_wins_on_a_cheap_rent_house():
     r = om.dec2026_dual_exit(**BASE)
     assert set(om.DUAL_EXIT_KEYS) <= set(r)
     assert (r["flip_buyer_max"], r["rental_buyer_max"], r["buyer_max"], r["exit"]) == (75000, 37000, 75000, "flip")
-    assert (r["fee_floor"], r["fee_target"], r["max_contract"], r["target_contract"]) == (2500, 3750, 72500, 71250)
-    assert (r["emd"], r["reach"], r["viable"], r["policy"]) == (250, 0.725, True, NAME)
+    assert (r["fee_floor"], r["fee_target"], r["max_contract"], r["target_contract"]) == (1000, 3750, 74000, 71250)
+    assert (r["emd"], r["reach"], r["viable"], r["policy"]) == (250, 0.74, True, NAME)
     assert r["drag"]["total"] == 250.5 and r["assignment_net"] == 3750 and r["double_close_net"] == 3490.5
     assert r["rental_detail"]["noi"] == pytest.approx(6376.8) and r["rental_detail"]["binding"] == "cap"
     text = " | ".join(r["notes"])
     for needle in ("flood status unknown", "70% x ARV 150,000", "rental exit", "the listing's annual taxes",
-                   "exit: flip", "fee: floor 2,500", "reach:", "earnest money 250", "deed costs on the 71,250 contract",
+                   "exit: flip", "fee: floor 1,000", "reach:", "earnest money 250", "deed costs on the 71,250 contract",
                    "double close nets 3,490.50"):
         assert needle in text, needle
 
@@ -1002,7 +1022,7 @@ def test_hud_rents_give_a_rental_max_and_the_larger_exit_wins():
                              fmr_rents={"rents": {"2": 1500, "3": 1900}}, annual_taxes=1500)
     assert (r["flip_buyer_max"], r["rental_buyer_max"], r["buyer_max"], r["exit"]) == (50000, 55000, 55000, "rental")
     assert r["rental_detail"]["binding"] == "arv"                         # 78% of ARV caps the cap-rate value
-    assert (r["fee_target"], r["max_contract"], r["target_contract"], r["reach"]) == (3500, 52500, 51500, 0.75)
+    assert (r["fee_target"], r["max_contract"], r["target_contract"], r["reach"]) == (3500, 54000, 51500, 0.7714)
     assert r["viable"] is True and r["emd"] == 250
     assert r["drag"]["total"] == 65.0 and r["double_close_net"] == 3435.0
 
@@ -1012,13 +1032,13 @@ def test_fee_target_band_and_the_large_earnest_money():
     assert (big["buyer_max"], big["fee_target"], big["target_contract"], big["emd"]) == (230000, 8000, 222000, 250)
     assert big["rental_buyer_max"] is None and big["exit"] == "flip" and big["viable"] is True
     small = om.dec2026_dual_exit(arv=80000, rehab=10000, ask=60000, state="OH", county="Franklin")
-    assert (small["buyer_max"], small["fee_target"], small["max_contract"], small["reach"]) == (46000, 3500, 43500, 0.725)
+    assert (small["buyer_max"], small["fee_target"], small["max_contract"], small["reach"]) == (46000, 3500, 45000, 0.75)
 
 
 def test_reach_under_70_percent_is_not_viable_but_keeps_its_numbers():
     r = om.dec2026_dual_exit(**{**BASE, "ask": 110000})
-    assert r["viable"] is False and r["reach"] == pytest.approx(0.6591, abs=1e-4)
-    assert r["max_contract"] == 72500 and r["emd"] == 250 and r["double_close_net"] == 3490.5
+    assert r["viable"] is False and r["reach"] == pytest.approx(0.6727, abs=1e-4)
+    assert r["max_contract"] == 74000 and r["emd"] == 250 and r["double_close_net"] == 3490.5
 
 
 def test_michigan_tennessee_and_georgia_are_priced_without_state_profiles():

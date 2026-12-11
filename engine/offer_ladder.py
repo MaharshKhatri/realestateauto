@@ -20,16 +20,21 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable
 
 ROUND = 500
-FEE_FLOOR = 5_000                     # = deal_ledger.FEE_FLOOR: the least the deal leaves us
+FEE_FLOOR = 1_000                     # = deal_ledger.FEE_FLOOR: the least the deal leaves us (v7.1: $1K, was $5K)
 OPEN_FEE, MID_FEE = 15_000, 10_000
+REVERSE_CAP = True                    # v7.1: deal["reverse"] (engine/reverse_wholesale) caps buyer_max at the lined-up buyer's number
 MAX_OPEN_TO_ASK = 0.90
 MIN_PRICE = 5_000                     # smaller dollar figures (EMD, fees, rents) are never a house price
+EVIDENCE_CAP = True                   # v6.9: ceiling_evidence.cap on ask-only guesses (fixtures before v6.9 pin it off in tests/conftest.py)
 
 NO_WHOLESALER = re.compile(
     r"(?i)\b(?:we|i|seller|the seller|my (?:seller|client)|they|owner)\s+(?:do(?:es)?n'?t|do(?:es)? not|won'?t|will not|"
     r"can'?t|cannot|are not|aren'?t|is not|isn'?t)\s+(?:work(?:ing)?|deal(?:ing)?|do(?:ing)? business)\s+with\s+wholesalers?\b|"
     r"\bno wholesal(?:ers?|ing|e)\b|\bnot (?:working|dealing) with wholesalers?\b|"
-    r"\b(?:seller|owner|we)\s+(?:will not|won'?t|does not|doesn'?t)\s+(?:accept|consider|entertain)\s+(?:any\s+)?(?:offers? from\s+)?wholesal")
+    r"\b(?:seller|owner|we)\s+(?:will not|won'?t|does not|doesn'?t)\s+(?:accept|consider|entertain)\s+(?:any\s+)?(?:offers? from\s+)?wholesal|"
+    # v7.2 (Dec 11, 1591 Hyde Park: "are you a wholesaler? If so sellers not interested.")
+    r"\bwholesal\w*\b[^.!?\n]{0,8}[?.!]?\s*if (?:so|yes|you are)\b[^.!?\n]{0,40}\bnot interested\b|"
+    r"\bif (?:you(?:'re| are)|this is) (?:a )?wholesal\w*\b[^.!?\n]{0,40}\bnot interested\b")
 REJECTS = re.compile(
     r"(?i)\b(?:too low|way low|not (?:even )?close|no(?:where)? near|won'?t (?:accept|take|work|consider)|will not (?:accept|work|take)|"
     r"(?:not|won'?t be) accept(?:ing|ed)?|(?:seller |they |she |he )?(?:declined?|rejected?|passe[sd]) (?:on )?(?:your|the|that) (?:offer|number)|"
@@ -171,6 +176,15 @@ def compute(deal: dict[str, Any] | None = None, rec: dict[str, Any] | None = Non
     if deal_ledger.BUYER_FIRST and (best := deal_ledger.best_buyer_number(deal)):
         buyer_max = min(buyer_max, best)                             # a committed buyer number caps what we may promise the seller
         sources["committed_buyer"] = best
+    elif EVIDENCE_CAP and isinstance(deal.get("underwriting"), dict):
+        from engine import ceiling_evidence                          # v6.9: an ask-only guess never promises more than 75% of the ask
+        if (capped := int(ceiling_evidence.cap(deal, buyer_max))) < buyer_max:
+            buyer_max = capped
+            sources["ask_guess_cap"] = capped
+    if REVERSE_CAP and isinstance(deal.get("reverse"), dict) and deal["reverse"].get("lined_up"):
+        if 0 < (stated := int(_amount(deal["reverse"].get("buyer_price")))) < buyer_max:
+            buyer_max = stated                                       # v7.1: a locked buy box's stated number caps what the seller hears
+            sources["stated_buyer_box"] = stated
     limits = [buyer_max - FEE_FLOOR]
     ask = 0.0
     for src in (deal, rec or {}):

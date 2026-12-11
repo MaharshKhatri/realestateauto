@@ -211,6 +211,74 @@ def append_held(items: list[dict[str, Any]], which: str) -> list[str]:
     return [i["id"] for i in add]
 
 
+# v7.0b (2026-12-11, buyers short in seven metros): a buyer from a [ROUTINE-BUYERS] message whose address a patient verification calls
+# SAFE right now also goes into the buyer registry (state/verified_buyers.json, under its own lock), so deal shortlists, metro coverage and
+# the buyer-first gates count it today. Every pitch still passes the dispatcher's gates (buy box, stop lists, caps, verification). Its
+# partner-queue note stays HELD for --release as before. Off with ROUTINE_BUYERS_TO_REGISTRY=off.
+TO_REGISTRY = os.environ.get("ROUTINE_BUYERS_TO_REGISTRY", "on").strip().lower() not in ("0", "off", "false", "no")
+
+
+def _irp() -> Any:
+    sys.path.insert(0, str(ROOT / "scripts"))
+    try:
+        import import_research_pack                 # noqa: PLC0415
+    finally:
+        sys.path.remove(str(ROOT / "scripts"))
+    return import_research_pack
+
+
+def market_label(subject: str) -> str:
+    """"[ROUTINE-BUYERS] Dayton" -> "Dayton" (the metro the message is about), else ""."""
+    for prefix in PREFIXES:
+        if (subject or "").strip().upper().startswith(prefix):
+            return " ".join((subject or "").strip()[len(prefix):].split())[:60]
+    return ""
+
+
+def register_buyers(targets: list[dict[str, Any]], market: str, now: datetime, *, verify: Callable[[str], dict[str, Any]] | None = None
+                    ) -> int:
+    """Upsert the SAFE ones into the buyer registry. Returns how many rows were added or changed. Never raises."""
+    if not TO_REGISTRY or not targets:
+        return 0
+    try:
+        from engine import email_verifier as ev
+        irp = _irp()
+        check = verify or (lambda e: ev.verify(e, patient=True))
+        now_iso = now.isoformat()
+        rows_new = []
+        for t in targets:
+            email = str(t.get("email") or "").strip().lower()
+            if not email or (check(email) or {}).get("verdict") != ev.SAFE:
+                continue
+            data = t.get("data") or {}
+            counties = data.get("counties") or ([data["county"]] if data.get("county") else [])
+            box = "; ".join(x for x in (", ".join(f"{c} County" for c in counties), str(data.get("price_band") or ""), "cash buyer (routine)")
+                            if x)
+            rows_new.append({"name": " ".join(str(t.get("name") or t.get("org") or "").split()), "email": email,
+                             "market": market or (counties[0] if counties else ""), "state": str(data.get("state") or ""),
+                             "box": box, "outreach_class": irp.STANDARD, "role": "cash buyer", "phone": t.get("phone") or "",
+                             "channel": "email", "email_verdict": ev.SAFE, "source": "routine:" + str(t.get("source") or "")[:200],
+                             "added_at": now_iso, "updated_at": now_iso})
+        if not rows_new:
+            return 0
+        changed = 0
+        with irp.registry_file_lock():
+            reg = irp.load_registry(irp.registry_path())
+            rows = reg["buyers"]
+            for new in rows_new:
+                old = irp.find_row(rows, new)
+                if old is None:
+                    rows.append(new)
+                    changed += 1
+                elif irp.merge_row(old, new, "routine", now_iso):
+                    changed += 1
+            if changed:
+                irp.write_private_json(irp.registry_path(), reg)
+        return changed
+    except Exception:                                    # noqa: BLE001 - the held queue rows are the fallback
+        return 0
+
+
 # -- one pass --------------------------------------------------------------------------------------------------------------------------
 def process(messages: list[dict[str, Any]], now: datetime, *, dns_check: Callable[[str | None], str | None] | None = None,
             ours: Callable[[str], bool] = really_ours, dry: bool = False) -> dict[str, Any]:
@@ -247,6 +315,7 @@ def process(messages: list[dict[str, Any]], now: datetime, *, dns_check: Callabl
         known = isb.load_known(None, now)
         out = isb.ingest(raws, known=known, dns_check=dns_check if dns_check is not None else isb.real_dns)
         deals, partners = [], []
+        buyer_targets = []
         for res in out.results:
             if not res.ok or not res.item:
                 summary["rejected"].append(f"{res.label}: " + "; ".join(isb.reason_code(r) for r in res.reasons)[:120])
@@ -260,7 +329,10 @@ def process(messages: list[dict[str, Any]], now: datetime, *, dns_check: Callabl
                 summary["no_email"] += 1
                 continue
             (deals if "upsert_lead" in res.item else partners).append(it)
+            if "firm_target" in res.item:
+                buyer_targets.append(res.item["firm_target"])
         if not dry:
+            summary["registered"] = summary.get("registered", 0) + register_buyers(buyer_targets, market_label(m.get("subject") or ""), now)
             summary["deals_held"] += append_held(deals, "deals")
             summary["partners_held"] += append_held(partners, "partners")
             seen[h] = {"at": now.isoformat(), "deals": len(deals), "partners": len(partners)}
@@ -271,7 +343,8 @@ def process(messages: list[dict[str, Any]], now: datetime, *, dns_check: Callabl
 
 
 def summary_text(s: dict[str, Any]) -> str:
-    lines = [f"{s['messages']} routine message(s) read; {len(s['deals_held'])} deal(s) and {len(s['partners_held'])} buyer(s) appended HELD.",
+    lines = [f"{s['messages']} routine message(s) read; {len(s['deals_held'])} deal(s) and {len(s['partners_held'])} buyer(s) appended HELD; "
+             f"{s.get('registered', 0)} verified buyer(s) added to the buyer registry.",
              "Release with: python scripts/national_autopilot.py --release <id>  (the sender's gates run again at send time)."]
     if s["deals_held"] or s["partners_held"]:
         lines.append("Held ids: " + ", ".join(s["deals_held"] + s["partners_held"]))

@@ -461,6 +461,9 @@ def finish_item(it: dict[str, Any]) -> dict[str, Any]:
     return it
 
 
+FRESHNESS_MAX_AGE_HOURS = float(os.getenv("FRESHNESS_MAX_AGE_HOURS", "72"))   # v7.0b: 0 = the old "checked today" rule
+
+
 def rank_items(items: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
     """Likelihood first: a sniper boost (a house just back on the market or just cut 10%+: the agent is motivated NOW), then items that clear the 70%
     rule, then the larger cash-buyer spread (max - ask), then the lower ask."""
@@ -516,7 +519,13 @@ def load_queue(queue_path: Path = QUEUE_PATH, doc_path: Path = WAVE_DOC) -> list
         it["held"] = _matches(it, hold)
         if required_day := q.get("freshness_required_on"):
             checked = parse_iso(it.get("freshness_checked"))
-            if not checked or checked.astimezone(ET).date().isoformat() < required_day:
+            if FRESHNESS_MAX_AGE_HOURS > 0:
+                # v7.0b: an active listing checked within the window stays sendable (a price-free Touch 1 itself asks "still available?").
+                # The old rule held EVERY item not re-checked TODAY: the daily re-check of the whole queue spent the listing provider's
+                # day (1,200 calls) before the refill could source new leads, and 551 items sat held ("no leads").
+                if not checked or datetime.now(timezone.utc) - checked > timedelta(hours=FRESHNESS_MAX_AGE_HOURS):
+                    it["freshness_hold"] = True
+            elif not checked or checked.astimezone(ET).date().isoformat() < required_day:
                 it["freshness_hold"] = True
         out.append(it)
     return rank_items(out)
@@ -1274,6 +1283,32 @@ def _own_address(account_id: str) -> str:
         return ""
 
 
+_ALERT_SUBJECT = re.compile(r"^\s*(?:re:\s*|fwd?:\s*)*\[[A-Z0-9][A-Z0-9 _-]{1,40}\]")
+
+
+def _internal_addresses() -> set[str]:
+    """v7.2: every address that is us: the 11 mailboxes, the alert inbox and OPS_MAIL_TO."""
+    out: set[str] = set()
+    try:
+        out |= {a.user.lower() for a in load_accounts() if a.user}
+    except Exception:  # noqa: BLE001
+        pass
+    for name in ("OPS_MAIL_TO", "OPERATOR_ALERT_EMAIL"):
+        out |= {x.strip().lower() for x in (os.environ.get(name) or "").split(",") if "@" in x}
+    return out
+
+
+def counts_external(addrs: Any, subject: str, me: str) -> bool:
+    """v7.2 (Dec 11: primary showed 51 / 28): a message counts against a mailbox's cold cap only when it went to someone who isn't us. Mail
+    to ourselves, to another of our mailboxes or to the alert inbox, and the desk's own tagged alerts ("[UNANSWERED] ...", "[CALL-NOW] ...")
+    are internal: they never cost a cold slot or sender reputation."""
+    internal = _internal_addresses() | ({me} if me else set())
+    outside = [a for a in addrs if a and a.lower() not in internal]
+    if not outside:
+        return False
+    return not _ALERT_SUBJECT.match(str(subject or ""))
+
+
 def _load_sent_cache(account_id: str, now: datetime, *, st: dict[str, Any] | None = None, max_age_hours: float = 12.0) -> SentIndex | None:
     try:
         doc = read_json(_sent_disk_cache_path(), None)
@@ -1303,7 +1338,7 @@ def _load_sent_cache(account_id: str, now: datetime, *, st: dict[str, Any] | Non
                 idx.messages.append((when_u, addrs, str(row[2] or ""), str(row[3] if len(row) > 3 else ""), tuple(row[4]) if len(row) > 4 else ()))
                 # 2026-12-10: the live read counts only mail to someone else; the cache counted every message, so the primary's
                 # 100+ self-mailed digests and alerts made it look full (no cold send) whenever its Sent folder was read from cache
-                if when_u >= day_ago and any(a != me for a in addrs):
+                if when_u >= day_ago and counts_external(addrs, str(row[2] or ""), me):
                     idx.count_24h_external += 1
         # Merge any local state sends since the cache was saved
         for r in (st.get("sends") if isinstance(st, dict) else ()) or ():
@@ -1372,7 +1407,7 @@ def read_sent_index(days: int = 45, now: datetime | None = None, account: Accoun
                 if when and any(a != user.lower() for a in addrs):
                     if idx.latest is None or when > idx.latest:
                         idx.latest = when
-                    if when >= day_ago:
+                    if when >= day_ago and counts_external(addrs, str(msg.get("Subject") or ""), user.lower()):
                         idx.count_24h_external += 1
                         idx.external_24h.append((mid, str(msg.get("Subject") or "")))
             if days >= 30:
@@ -2199,6 +2234,28 @@ def live_count(queue: list[dict[str, Any]], ctx: Context, now: datetime) -> int:
     return n
 
 
+def _share_env() -> float:
+    try:
+        return min(1.0, max(0.0, float(os.getenv("BUYERS_FIRST_SHARE", "0.5"))))
+    except ValueError:
+        return 0.5
+
+
+BUYERS_FIRST_SHARE = _share_env()     # v7.1: buyer notes jump the line only while they are under this share of what was SENT today and
+                                      # seller Touch 1s are ready (1.0 = the old unlimited first claim; env BUYERS_FIRST_SHARE). Past it the
+                                      # normal shares decide (the track further behind goes). Measured on sends, not on mailbox caps: the
+                                      # fleet sends about half its summed caps, so a cap-based share would never bind.
+
+
+def buyers_first_ok(partner_used: int, deal_used: int) -> bool:
+    """True while buyer notes may still go first: under PARTNER_RESERVE, or under BUYERS_FIRST_SHARE of today's sends."""
+    if BUYERS_FIRST_SHARE >= 1.0 or partner_used < PARTNER_RESERVE:
+        return True
+    if BUYERS_FIRST_SHARE <= 0.0:
+        return False
+    return partner_used < (BUYERS_FIRST_SHARE / (1.0 - BUYERS_FIRST_SHARE)) * max(0, deal_used)
+
+
 def allocate(*, deal_live: int, partner_live: int, deal_ready: bool, partner_ready: bool, deal_used: int, partner_used: int,
              now: datetime, total_cap: int = DAILY_CAP, partner_ceiling: int | None = None, buyers_first: bool = False) -> str | None:
     """Which track sends next: "deal", "partner" or None. Partners are reserved up to PARTNER_RESERVE of the day's slots (Monday-Saturday;
@@ -2208,8 +2265,11 @@ def allocate(*, deal_live: int, partner_live: int, deal_ready: bool, partner_rea
     n = now.astimezone(ET)
     partner_on = partner_live > 0 and n.weekday() not in PARTNER_DAYS_OFF
     deal_on = deal_live > 0
-    if buyers_first and partner_on and partner_ready and (partner_ceiling is None or partner_used < partner_ceiling):
+    if (buyers_first and partner_on and partner_ready and (partner_ceiling is None or partner_used < partner_ceiling)
+            and (not (deal_on and deal_ready) or buyers_first_ok(partner_used, deal_used))):
         return "partner"            # v6.0 item 2: a metro under its buyer target: buyer notes get first claim on the day's capacity
+        # v7.1: ... but only up to BUYERS_FIRST_SHARE of it while seller Touch 1s wait (2026-12-10: 128 of 129 cold sends were buyer notes,
+        # so no new listing agent heard from us and the offer pipeline that feeds contracts dried up)
     ceiling = total_cap if partner_ceiling is None else min(total_cap, partner_ceiling)
     reserve = min(PARTNER_RESERVE, ceiling)
     partner_cap = reserve if deal_on else ceiling
@@ -2688,6 +2748,9 @@ def send_item(item: dict[str, Any], st: dict[str, Any], now: datetime, rng: rand
             description = description.get("text") or ""
         copy = policy.listing_copy(copy, description)
     body = with_principal_line(clean_footer(hc.sanitize_greeting(policy.clean(copy))), account)
+    if is_warm(item) or item.get("in_reply_to"):                         # v7.0: a known name is never greeted "Hi there," (nor a brokerage)
+        body = conversation.repair_greeting(str(item.get("to") or ""), body, stored=str(item.get("agent_name") or item.get("recipient_first_name") or ""),
+                                            extra_contacts=[item.get("agent_phone") or ""])
     if item.get("track") != "partner" and not state_block(item, body, now=now):
         body = policy.seller_copy(body, item.get("state"), touch_one=item.get("kind") in followups.OPENERS and not item.get("in_reply_to"))
     healthy = [a.id for a in load_accounts() if not pause_active(st, now, a.id)]
@@ -5067,7 +5130,8 @@ HOOK_MODULES = ("engine/ceo_negotiator.py", "engine/ceo_research_tools.py", "eng
                 "engine/public_data_enricher.py", "engine/free_lead_sourcing.py", "scripts/sms_followups.py", "engine/priority_directives.py",
                 "engine/money_sheet.py", "engine/desk_digest.py", "engine/money_safety.py", "engine/call_transcripts.py",
                 "engine/buyer_targets.py", "engine/unsent_drafts.py", "engine/unanswered.py",
-                "engine/routine_ingest.py", "engine/reply_teasers.py", "engine/buyer_shortlist.py", "engine/salvage.py")
+                "engine/routine_ingest.py", "engine/reply_teasers.py", "engine/buyer_shortlist.py", "engine/salvage.py",
+                "engine/dispo_ladder.py", "engine/reverse_wholesale.py")
 HOOKS: dict[str, dict[str, Any]] = {
     "brain_30m": {"regime": "business", "every": 30},
     "emd_check": {"regime": "business", "every": 60},
@@ -5088,7 +5152,9 @@ HOOKS: dict[str, dict[str, Any]] = {
     "routine_ingest": {"regime": "any", "every": 15},           # v6.2 step 8: [ROUTINE-LEADS] / [ROUTINE-BUYERS] self-mails, appended HELD
     "reply_teasers": {"regime": "any", "every": 10},            # v6.2c-2: an agent replied -> no-address teaser to the top 10 buyers, once
     "buyer_shortlist": {"regime": "business", "every": 5},      # v6.5: warm-deal shortlists, pre-warm, acceptance first wave, [BUYER-SLA]
-    "salvage": {"at": ((9, 30),)},                              # v6.6 Part E: the daily salvage pass (any day, inside reply hours)
+    "salvage": {"at": ((9, 30),)},
+    "reverse_wholesale": {"regime": "any", "every": 15},       # v7.1: buy boxes -> registry, locked demand, reverse markets, deal["reverse"]
+    "dispo_ladder": {"regime": "any", "every": 30},             # v6.9: deadline-aware buyer price ladder, [DEAL-AT-RISK], comps backfill                              # v6.6 Part E: the daily salvage pass (any day, inside reply hours)
 }
 STRATEGY_WINDOW = timedelta(minutes=90)
 HOOKS_ENABLED = True                    # tests turn it off
@@ -5177,12 +5243,9 @@ def _warm_followup_body(rec: dict[str, Any], bump_num: int, state: str, account:
     from engine import deal_ledger
 
     from engine import reply_brain
-    signed = ""
-    for row in reversed(list(history)):                                      # v6.2c: greet by the name they sign with
-        signed = reply_brain.signature_name(str(row.get("text") or row.get("body") or ""))
-        if signed:
-            break
-    first = signed or recipient_first_name(rec) or "there"
+    signed = reply_brain.thread_first_name([str(row.get("text") or row.get("body") or "") for row in history])   # v6.2c / v7.0: the name they sign with
+    first = (signed or recipient_first_name(rec)
+             or reply_brain.clean_name(conversation.best_first_name(str(rec.get("to") or ""))) or "there")
     partner = is_partner(rec)
     if partner:
         step = ("Reply if you'd like first look at the next deal in your target market." if bump_num == 1
@@ -6087,7 +6150,8 @@ def tick_priority_desk(now, st):
                and reads[a.id]["healthy"] and not pause_active(st, now, a.id) and mailbox_pool.ready(a, st, now)
                and read_since_wake(st, a.id, now)
                and (parse_iso(acct_state(st, a.id).get("next_send_after")) or now) <= now]
-    if choices and (hunt_only or desk_dispatch.pending_hunt_pitches() or any(a.get("kind") == "metro_pitch" and a.get("status") == "pending"
+    checkins_due = bool(choices) and not hunt_only and RELATIONSHIP_SLOT and _checkins_due(now)
+    if choices and (hunt_only or checkins_due or desk_dispatch.pending_hunt_pitches() or any(a.get("kind") == "metro_pitch" and a.get("status") == "pending"
                        for d in deal_ledger.doc()["deals"].values() for a in d.get("actions", {}).values())):
         verified = []
         for account in choices:
@@ -6121,7 +6185,25 @@ def tick_priority_desk(now, st):
         if sent_list:
             result["metro"] = sent_list[0]
             result["metro_sent"] = len(sent_list)
+        if checkins_due and verified and not STOP.is_set():         # v7.1: one buyer relationship check-in a cycle, from a mailbox the
+            try:                                                    # pitches left free, through the pitch gates (engine/buyer_relationships)
+                from engine import buyer_relationships
+                if (out := buyer_relationships.dispatch_one(now, verified, load_state(), used, caps)):
+                    result["checkin"] = out
+            except Exception as exc:                                # noqa: BLE001 - never stops the sender
+                log(f"buyer check-in failed ({type(exc).__name__})")
     return result
+
+
+RELATIONSHIP_SLOT = True      # v7.1: tick_priority_desk sends one buyer relationship check-in a cycle (tests turn it off)
+
+
+def _checkins_due(now):
+    try:
+        from engine import buyer_relationships
+        return buyer_relationships.has_due(now)
+    except Exception:                                               # noqa: BLE001
+        return False
 
 
 def cmd_sms_brake_report(args: argparse.Namespace, now: datetime | None = None) -> int:

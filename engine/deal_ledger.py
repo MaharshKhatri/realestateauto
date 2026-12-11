@@ -16,7 +16,10 @@ TERMS = ("Please confirm in writing that you won't contact the seller or listing
          "Once confirmed, I can share the address and the comp summary.")
 STAGES = ("INQUIRY", "CONDITION_KNOWN", "FLOOR_CONFIRMED", "WALKTHROUGH_OPEN", "BUYER_MATCHED",
           "WALKTHROUGH_BOOKED", "UNDER_CONTRACT", "ASSIGNED_CLOSED", "DEAD")
-_DEAD_WORDS = re.compile(r"\b(?:already sold|has sold|is sold|no longer available|withdrawn|deal is dead)\b", re.I)
+_DEAD_WORDS = re.compile(r"\b(?:already sold|has sold|is sold|no longer available|withdrawn|deal is dead|"
+                         # v7.2 (Dec 11, 2327 Glenside: "I sold it yesterday" kept [UNANSWERED] nagging)
+                         r"(?:i|we|seller|owner|they)(?: just| already)? sold (?:it|the (?:house|property|home))|"
+                         r"(?:it|the (?:house|property|home))(?:'s| has| was| is)? (?:just |already )?sold(?: (?:yesterday|today|this morning|last (?:night|week)))?(?! for)(?=[\s.!,]|$))\b", re.I)
 _OFF_MARKET = re.compile(r"\boff the market\b", re.I)
 _BACK_ON = re.compile(r"\bback on\b", re.I)
 
@@ -45,8 +48,43 @@ BINDING_REQUEST = re.compile(
     r"(?:wire|send|transfer) (?:the |your |us the )?(?:emd|earnest money|deposit|wire instructions)\b|"
     r"(?:psa|purchase agreement|contract) (?:is |has been )?(?:attached for (?:your )?signature|ready for (?:your )?signature))", re.I)
 
+_ADMIN = re.compile(r"(?i)\b(?:open title|title (?:order|commitment|company)|template review|emd receipt|earnest money receipt|dotloop|"
+                    r"docusign|disclosure form|settlement statement|closing (?:docs|statement)|wire (?:confirmation|instructions))\b")
+
+
+def admin_thread(deal: dict) -> bool:
+    """v7.2 (Dec 11 [MONEY-SHEET] #54 "Quick template review for TX, MI", #88 "Open title: 2229 Hamilton Ave"): a title / escrow / paperwork
+    thread is filed under a subject line instead of a house; it is not a seller to call for a net. A real deal's street starts with a number."""
+    street = str(deal.get("street") or "").strip()
+    if _ADMIN.search(street) or _ADMIN.search(str(deal.get("label") or "")):
+        return True
+    return bool(street) and not re.match(r"^\d+[A-Za-z]?\s+\S", street) and not re.match(r"^\d", street)
+
+
+def contracted(deal: dict) -> bool:
+    """Signed / accepted deals are past the seller call: the call sheet asks for a net, so they stay off it (Dec 11 #1: "Can we lock it
+    in today?" to the agent on 2229 Hamilton, already signed and funded)."""
+    return bool(deal.get("accepted_at") or deal.get("stage") in ("UNDER_CONTRACT", "ASSIGNED_CLOSED") or deal.get("contract_executed"))
+
+
+def alert_quiet(deal: dict) -> str:
+    """v7.2: why no seller-side approval alert ([APPROVE-CONTRACT] written-offer requests, the money sheet) is due on this deal, or ""."""
+    deal = deal or {}
+    if str(deal.get("stage") or "").upper() in ("DEAD", "ASSIGNED_CLOSED"):
+        return "dead"
+    if deal.get("no_wholesalers"):
+        return "no_wholesalers"
+    if admin_thread(deal):
+        return "admin_thread"
+    if deal.get("stage") in ("UNDER_CONTRACT",) or deal.get("contract_executed"):
+        return "under_contract"     # signed only: a seller acceptance still needs the written agreement, so its [APPROVE-CONTRACT] stays
+    return ""
+
+
 def binding_request(text):
     # Quoted, conditional and negated signatures are ordinary discussion.
+    from engine import text_rules                                     # v7.2: a reaction quotes our own words back ("Loved “... contract ...”")
+    text = text_rules.strip_reactions(text)
     return any(BINDING_REQUEST.search(part) and not re.search(
         r"\b(?:if|unless|do not|don.t|not ready|can.t|cannot|before|would you be willing|typically|usually)\b|^\s*(?:when|how|what)\b", part, re.I)
         for part in re.split(r"[.!?\n]", text))
@@ -101,7 +139,7 @@ def rejected_prices(deal):
 
 # v5.6 buyer-first pricing: no written seller offer above the best CONFIRMED buyer number less our fee floor. A confirmed number = a buyer who agreed
 # not to go around us (anti_circumvention_confirmed) and committed a price in writing (committed_price), not withdrawn.
-FEE_FLOOR = 5_000
+FEE_FLOOR = 1_000                      # v7.1 (operator 2026-12-11): any profit of $1K or more is a deal (was $5,000)
 BUYER_FIRST = True                     # live everywhere; tests/conftest.py pins it off only for fixtures written before v5.6
 BUYER_FIRST_NET_ASK = "Before I put a number in writing, what does the seller need to net on an as-is cash close?"
 BUYER_FIRST_HOLD = "Thanks, I have the seller's number. I'm finalizing my as-is numbers now and will come back with a written offer."
@@ -117,13 +155,44 @@ def buyer_cap(deal):
     return best - FEE_FLOOR if best else 0
 
 
+# v6.9 (2026-12-11 audit): strict buyer-first turned almost every automatic offer into "what does the seller need to net?" because hardly any
+# deal has a buyer's committed number before the seller's yes, while the operator's standing order is that offers at or under the ceiling go out
+# by themselves. "evidence" mode: with no committed buyer number, a written number may still go when the ceiling stands on real evidence
+# (comps, an ARV on record, the operator's own ceiling) AND the metro already has BUYER_FIRST_MIN_BUYERS real cash buyers on file. An ask-only
+# guess (engine/ceiling_evidence) or a thin metro keeps the strict rule. A committed buyer number still caps every offer (offer_ladder).
+# BUYER_FIRST_MODE=strict restores v5.6 exactly.
+BUYER_FIRST_MODE = "evidence"
+BUYER_FIRST_MIN_BUYERS = 5
+
+
+def buyer_first_mode():
+    import os
+    mode = (os.environ.get("BUYER_FIRST_MODE") or BUYER_FIRST_MODE).strip().lower()
+    return mode if mode in {"strict", "evidence"} else BUYER_FIRST_MODE
+
+
+def evidence_allows(deal):
+    """True when evidence mode lets a written number go without a committed buyer number (see above)."""
+    if buyer_first_mode() != "evidence":
+        return False
+    from engine import ceiling_evidence
+    if not ceiling_evidence.evidenced(deal):
+        return False
+    try:
+        from engine import buyer_first
+        return buyer_first.metro_real_buyers(deal) >= BUYER_FIRST_MIN_BUYERS
+    except Exception:                                                   # noqa: BLE001 - an unreadable buyer list keeps the strict rule
+        LOGGER.warning("buyer-first: metro buyer count unreadable; keeping the strict rule")
+        return False
+
+
 def buyer_first_block(deal, price):
     """"" when a written seller number at `price` is allowed; else "no_confirmed_buyer_number" / "above_buyer_number_less_fee"."""
     if not BUYER_FIRST:
         return ""
     best = best_buyer_number(deal)
     if not best:
-        return "no_confirmed_buyer_number"
+        return "" if evidence_allows(deal) else "no_confirmed_buyer_number"
     if int(_amount(price)) > best - FEE_FLOOR:
         return "above_buyer_number_less_fee"
     return ""

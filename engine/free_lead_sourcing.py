@@ -357,6 +357,8 @@ class QueueShapeError(RuntimeError):
     """The deal queue is not the object the sender reads: it is never written as anything else."""
 
 
+FALLBACK_MIN_SPREAD = 1000   # operator 2026-12-11: any positive fee counts (was 5,000)
+
 def reset_run_state() -> None:
     """Forget the per-process verdicts (robots, provider stop and failure streak, stopped providers, the sign-off cache, any provider-call
     ceiling left set). Tests call it. What the run state and the ledger remember for later processes (a refusal, a 429 cool-off, the day's
@@ -532,6 +534,100 @@ def market_tier(m: dict[str, Any] | None) -> int:
     return t if isinstance(t, int) and not isinstance(t, bool) and t in MARKET_TIERS else 2
 
 
+SPILLOVER_ROTATE = True     # v7.0c: the spillover markets start at a different market each hour
+SPILLOVER_RESERVE = 0.35    # v7.0c: the share of a refill's provider calls and time kept back for the spillover (tier 3) markets
+
+
+def spillover_reserve() -> float:
+    """SPILLOVER_RESERVE, or env SPILLOVER_RESERVE (0 turns the reserve off; clamped to 0-0.8)."""
+    raw = os.environ.get("SPILLOVER_RESERVE")
+    try:
+        val = float(raw) if raw not in (None, "") else float(SPILLOVER_RESERVE)
+    except ValueError:
+        val = float(SPILLOVER_RESERVE)
+    return max(0.0, min(0.8, val))
+
+
+SPILLOVER_ALTERNATE = True   # v7.0d: every other live refill pulls the spillover markets FIRST, before tiers 1-2
+DUP_SKIP = True              # v7.0d: a tier 1-2 ZIP whose last pull was mostly duplicates is not asked again for DUP_SKIP_HOURS
+DUP_SKIP_RATIO = 0.8
+DUP_SKIP_MIN = 6             # candidates a ZIP must have shown in one run before its ratio counts
+DUP_SKIP_HOURS = 12.0
+
+
+def spill_first_turn(seq: int) -> bool:
+    """Does this refill (its sequence number in the run state) pull the spillover markets first? Every other run."""
+    return bool(SPILLOVER_ALTERNATE) and int(seq) % 2 == 1
+
+
+def dup_skip_zips(now: datetime) -> frozenset[str]:
+    """The ZIPs still inside their duplicate-skip window (run state "dup_zips"); empty when DUP_SKIP is off or the file is unreadable."""
+    if not DUP_SKIP:
+        return frozenset()
+    doc = _read_private_json(run_state_path(), {})
+    out = set()
+    for z, rec in (doc.get("dup_zips") or {}).items() if isinstance(doc.get("dup_zips"), dict) else []:
+        until = _parse_utc(rec.get("until")) if isinstance(rec, dict) else None
+        if until is not None and until > _aware(now) and re.fullmatch(r"\d{5}", str(z)):
+            out.add(str(z))
+    return frozenset(out)
+
+
+def dup_skip_update(stats: dict[str, list[int]], now: datetime) -> dict[str, int]:
+    """After a live refill: a ZIP that showed DUP_SKIP_MIN+ candidates, DUP_SKIP_RATIO+ of them duplicates, is skipped for DUP_SKIP_HOURS;
+    one that showed enough candidates below the ratio is cleared; expired entries are dropped. Returns {"flagged", "cleared"}."""
+    res = {"flagged": 0, "cleared": 0}
+    if not DUP_SKIP:
+        return res
+    until = (_aware(now) + timedelta(hours=float(DUP_SKIP_HOURS))).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def bump(doc: dict[str, Any]) -> None:
+        cur = doc.get("dup_zips") if isinstance(doc.get("dup_zips"), dict) else {}
+        for z in list(cur):
+            t = _parse_utc((cur.get(z) or {}).get("until")) if isinstance(cur.get(z), dict) else None
+            if t is None or t <= _aware(now):
+                cur.pop(z, None)
+        for z, (n, dup) in stats.items():
+            if not re.fullmatch(r"\d{5}", str(z)) or n < DUP_SKIP_MIN:
+                continue
+            if dup / n >= DUP_SKIP_RATIO:
+                cur[z] = {"until": until, "seen": int(n), "dup": int(dup)}
+                res["flagged"] += 1
+            elif cur.pop(z, None) is not None:
+                res["cleared"] += 1
+        doc["dup_zips"] = cur
+    with contextlib.suppress(OSError, TimeoutError):
+        _update_run_state(bump)
+    return res
+
+
+def next_refill_seq() -> int:
+    """This live refill's sequence number (run state "refill_seq", counted up by one); 0 when the file can't be written."""
+    box = {"seq": 0}
+
+    def bump(doc: dict[str, Any]) -> None:
+        box["seq"] = int(_num(doc.get("refill_seq")) or 0) + 1
+        doc["refill_seq"] = box["seq"]
+    try:
+        _update_run_state(bump)
+    except (OSError, TimeoutError):
+        return 0
+    return box["seq"]
+
+
+def refill_turn_seq(dry: bool) -> int:
+    """The sequence number spill_first_turn reads: 0 for a dry run (it writes nothing, so it never takes a turn), else next_refill_seq()."""
+    return 0 if dry else next_refill_seq()
+
+
+def rotate_spillover(markets: list[dict[str, Any]], now: datetime) -> list[dict[str, Any]]:
+    """The spillover markets starting at a different one each hour, so a run that runs out of time never starves the same markets."""
+    if not markets or not SPILLOVER_ROTATE:
+        return list(markets)
+    start = int(_aware(now).timestamp() // 3600) % len(markets)
+    return markets[start:] + markets[:start]
+
+
 def spillover(m: dict[str, Any] | None) -> bool:
     """Is this a spillover market (tier 3 and up): no room in a refill's first pass, no RentCast top-up?"""
     return market_tier(m) >= SPILLOVER_TIER
@@ -695,6 +791,13 @@ def policy() -> dict[str, Any]:
         extra = _markets(copy.deepcopy(EXPANDED_MARKETS))
         for k, m in extra.items():
             pol["markets"].setdefault(k, m)
+        if REVERSE_MARKETS:                                     # v7.1: metros 2+ locked buy boxes want (engine/reverse_wholesale)
+            try:
+                from engine import reverse_wholesale
+                for k, m in _markets(copy.deepcopy(reverse_wholesale.reverse_markets())).items():
+                    pol["markets"].setdefault(k, m)
+            except Exception:                                   # noqa: BLE001 - never stops the refill
+                pass
     return pol
 
 
@@ -1044,6 +1147,8 @@ def _ledger_tables(con: sqlite3.Connection) -> None:
     con.execute("CREATE TABLE IF NOT EXISTS spend (provider TEXT, month TEXT, usd REAL, PRIMARY KEY (provider, month))")
     con.execute("CREATE TABLE IF NOT EXISTS daily (provider TEXT, day TEXT, scope TEXT, calls INTEGER, PRIMARY KEY (provider, day, scope))")
     con.execute("CREATE TABLE IF NOT EXISTS provider_calls (hour TEXT PRIMARY KEY, calls INTEGER)")    # Realtor.com calls by UTC hour
+    # v7.0d: the spillover (tier 3) markets' share of those calls by UTC hour, so the core markets' claim can leave them their rolling-day share
+    con.execute("CREATE TABLE IF NOT EXISTS provider_lane_calls (hour TEXT, lane TEXT, calls INTEGER, PRIMARY KEY (hour, lane))")
 
 
 @contextlib.contextmanager
@@ -1794,7 +1899,55 @@ class ProviderCallCeiling(RuntimeError):
 _CALLS: dict[str, Any] = {"limit": None, "used": 0, "hit": False}
 # The rolling day's count (PROVIDER_CALLS_PER_DAY, every process together): whether this block's calls are recorded (a refill's dry run only
 # checks it: it writes nothing of this module's own), and whether the day's budget stopped a call ("hit") or could not be read ("error").
-_DAY: dict[str, Any] = {"record": True, "hit": False, "error": False}
+_DAY: dict[str, Any] = {"record": True, "hit": False, "error": False, "lane": None}
+
+# v7.0d (2026-12-11, 4 AM ET: 0 new sellers in 4 runs, 497 pulled, 455 duplicates, spillover skipped "day_budget" every time): the
+# provider allowance is a ROLLING 24-hour window, so there is no daily reset and the tier 1-2 markets drained it on every run; v7.0c's
+# per-run share only split what was left. SPILLOVER_DAY_SHARE of PROVIDER_CALLS_PER_DAY is now held for the spillover markets INSIDE the
+# rolling window: a call made in the "core" lane (the refill's tier 1-2 pass) may not take the part of the window the spillover lane has not
+# used yet. The spillover lane itself, and every caller outside a refill, still has the whole allowance.
+SPILLOVER_DAY_SHARE = 0.25
+
+
+def spillover_day_share() -> float:
+    """SPILLOVER_DAY_SHARE, or env SPILLOVER_DAY_SHARE (0 turns the hold off; clamped to 0-0.6)."""
+    raw = os.environ.get("SPILLOVER_DAY_SHARE")
+    try:
+        val = float(raw) if raw not in (None, "") else float(SPILLOVER_DAY_SHARE)
+    except ValueError:
+        val = float(SPILLOVER_DAY_SHARE)
+    return max(0.0, min(0.6, val))
+
+
+def spill_day_used(now: datetime | None = None, con: sqlite3.Connection | None = None) -> int:
+    """Spillover-lane provider calls on record in the rolling 24 hours (0 with no ledger)."""
+    sql, args = "SELECT COALESCE(SUM(calls), 0) FROM provider_lane_calls WHERE lane='spill' AND hour >= ?", (_day_since(now),)
+    if con is not None:
+        try:
+            return int(con.execute(sql, args).fetchone()[0] or 0)
+        except sqlite3.Error:
+            return 0
+    return int(_num(_ledger_value(sql, args)) or 0)
+
+
+def spill_hold(now: datetime | None = None, con: sqlite3.Connection | None = None) -> int:
+    """The part of the rolling day still held for the spillover lane: its share less what it used. 0 outside the core lane."""
+    if _DAY.get("lane") != "core":
+        return 0
+    share = int(int(PROVIDER_CALLS_PER_DAY) * spillover_day_share())
+    return max(0, share - spill_day_used(now, con))
+
+
+@contextlib.contextmanager
+def provider_lane(lane: str | None) -> Iterator[None]:
+    """Calls inside the block are made in this lane ("core": the tier 1-2 pass, which leaves the spillover hold; "spill": recorded as the
+    spillover lane's own; None: no lane)."""
+    saved = _DAY.get("lane")
+    _DAY["lane"] = lane
+    try:
+        yield
+    finally:
+        _DAY["lane"] = saved
 
 
 def provider_calls_left() -> float:
@@ -1825,8 +1978,9 @@ def _day_cap() -> int:
 
 
 def provider_day_left(now: datetime | None = None) -> int:
-    """Listing-provider calls the caller at hand may still make in the rolling day (read-only)."""
-    return max(0, _day_cap() - provider_day_used(now))
+    """Listing-provider calls the caller at hand may still make in the rolling day (read-only). In the core lane the spillover hold
+    (spill_hold) is left out."""
+    return max(0, _day_cap() - spill_hold(now) - provider_day_used(now))
 
 
 def _claim_provider_call() -> bool | None:
@@ -1841,13 +1995,17 @@ def _claim_provider_call() -> bool | None:
     try:
         con.execute("BEGIN IMMEDIATE")
         used = int(con.execute("SELECT COALESCE(SUM(calls), 0) FROM provider_calls WHERE hour >= ?", (_day_since(now),)).fetchone()[0] or 0)
-        if used >= _day_cap():
+        if used >= _day_cap() - spill_hold(now, con):
             con.execute("ROLLBACK")
             return False
         hour = _hour_key(now)
         row = con.execute("SELECT calls FROM provider_calls WHERE hour=?", (hour,)).fetchone()
         con.execute("INSERT OR REPLACE INTO provider_calls VALUES (?,?)", (hour, int(row[0] if row else 0) + 1))
+        if _DAY.get("lane") == "spill":
+            lrow = con.execute("SELECT calls FROM provider_lane_calls WHERE hour=? AND lane='spill'", (hour,)).fetchone()
+            con.execute("INSERT OR REPLACE INTO provider_lane_calls VALUES (?,?,?)", (hour, "spill", int(lrow[0] if lrow else 0) + 1))
         con.execute("DELETE FROM provider_calls WHERE hour < ?", (_hour_key(now - timedelta(hours=48)),))
+        con.execute("DELETE FROM provider_lane_calls WHERE hour < ?", (_hour_key(now - timedelta(hours=48)),))
         con.execute("COMMIT")
         return True
     except sqlite3.Error:
@@ -2246,12 +2404,25 @@ def _rank_key(c: dict[str, Any]) -> tuple[Any, ...]:
     return (not c.get("price_cut"), -(int(_num(c.get("dom")) or 0)), -len(c.get("distress") or []), c.get("ask") or 0, c.get("street") or "")
 
 
+REVERSE_MARKETS = True      # v7.1: policy() adds the reverse-wholesale markets (locked buy boxes) as tier 2
+LOCKED_ZIPS_FIRST = True    # v7.1: ZIPs named in a locked buy box are pulled first in every market
+
+
 def _zip_order(market: dict[str, Any]) -> list[str]:
     zips = list(market.get("zips") or [])
     if not zips:
         return []
     start = int((_run_state().get("zip_cursor") or {}).get(market["key"], 0)) % len(zips)
-    return zips[start:] + zips[:start]
+    order = zips[start:] + zips[:start]
+    if LOCKED_ZIPS_FIRST:
+        try:
+            from engine import reverse_wholesale
+            wanted = reverse_wholesale.priority_zips()
+        except Exception:                                       # noqa: BLE001
+            wanted = set()
+        if wanted:
+            order = [z for z in order if z in wanted] + [z for z in order if z not in wanted]
+    return order
 
 
 def _for_sale_key(zip_code: str, lo: int, hi: int, dom: int) -> str:
@@ -2265,7 +2436,7 @@ def _bump(stats: dict[str, int] | None, key: str) -> None:
 
 
 def pull_listings(market_key: str, *, limit: int = 60, deadline: float | None = None, advance_cursor: bool = True, use_cache: bool = False,
-                  store: bool = False, stats: dict[str, int] | None = None) -> list[dict[str, Any]]:
+                  store: bool = False, stats: dict[str, int] | None = None, skip_zips: Iterable[str] | None = None) -> list[dict[str, Any]]:
     """Pilot candidates in one market, best first (a price cut, then the longest on the market): ZIP by ZIP from a rotating cursor
     until `limit` candidates or the ZIP list is done. Robots.txt first; a ProviderBlocked, a 429 or PROVIDER_FAIL_STOP failed requests
     in a row (_provider_failed) stop this and every later pull in the process, and the refill's call ceiling or the rolling day's budget
@@ -2287,6 +2458,7 @@ def pull_listings(market_key: str, *, limit: int = 60, deadline: float | None = 
         return []
     lo, hi, _dom = screen_numbers(pol, market)
     zips = set(market["zips"])
+    skip = frozenset(skip_zips or ())                           # v7.0d: ZIPs whose recent pulls were mostly listings we already have
     out: dict[str, dict[str, Any]] = {}
     pulled = 0
 
@@ -2307,6 +2479,9 @@ def pull_listings(market_key: str, *, limit: int = 60, deadline: float | None = 
                 if (isinstance(c, dict) and str(c.get("state") or "").upper() == market["state"] and str(c.get("zip") or "")[:5] in zips
                         and screen_candidate(c, pol, market=market) is None):
                     add(c)
+            continue
+        if z in skip:                                           # a cache hit above costs nothing; a fresh request here would buy duplicates
+            _bump(stats, "dup_zips_skipped")
             continue
         if provider_blocked() or not _calls_room(1):
             break
@@ -4369,7 +4544,58 @@ def lookup_exclusions(own: str, verdict: str | None, seen: dict[str, set[Any]]) 
     return list(dict.fromkeys(x for x in out if x))
 
 
-def find_agent_contact(c: dict[str, Any], *, exclude: list[str], now: datetime) -> dict[str, Any]:
+# v7.0c (2026-12-11: Hunter / Serper / Tavily used up and most listings carry no office e-mail, so the free roster step had no site to read):
+# the office's domain is learned from any listing of the same brokerage that carried an office or agent address on a custom domain, and the
+# listing's own agent-address domain is read too. When this run's paid lookups are spent, up to FREE_LOOKUPS_PER_REFILL more lookups run
+# the free roster step only. Off: FREE_CONTACT_FALLBACK = False.
+FREE_CONTACT_FALLBACK = True
+FREE_LOOKUPS_PER_REFILL = 30
+OFFICE_DOMAIN_DAYS = 90
+
+
+def _office_key(name: Any) -> str:
+    words = re.findall(r"[a-z0-9]+", str(name or "").lower())
+    return " ".join(w for w in words if w not in {"llc", "inc", "the", "co", "corp", "ltd"})[:80]
+
+
+def learn_office_domain(c: dict[str, Any], now: datetime) -> None:
+    """Remember the brokerage name -> its own e-mail domain (the office address, else the agent's listing address) when it is a custom
+    domain. Only a domain, never an address."""
+    office = c.get("office") if isinstance(c.get("office"), dict) else {}
+    key = _office_key(office.get("name"))
+    if not key:
+        return
+    for email in (office.get("email"), c.get("agent_email")):
+        dom = _clean_domain(email)
+        if dom and dom not in _FREE_DOMAINS and "@" in str(email or ""):
+            try:
+                if _cached("officedom:" + key, now, max_age_days=OFFICE_DOMAIN_DAYS) != dom:
+                    _store("officedom:" + key, dom, now)
+            except Exception:                                   # noqa: BLE001 - a cache miss is no reason to stop
+                pass
+            return
+
+
+def roster_domains_for(c: dict[str, Any], now: datetime) -> list[str]:
+    """Office sites the free roster step may read for this listing beyond its office address: the agent's own listing-address domain and
+    the domain learned for its brokerage name."""
+    out: list[str] = []
+    own = _clean_domain(c.get("agent_email"))
+    if own and own not in _FREE_DOMAINS and "@" in str(c.get("agent_email") or ""):
+        out.append(own)
+    office = c.get("office") if isinstance(c.get("office"), dict) else {}
+    key = _office_key(office.get("name"))
+    if key:
+        try:
+            got = _cached("officedom:" + key, now, max_age_days=OFFICE_DOMAIN_DAYS)
+        except Exception:                                       # noqa: BLE001
+            got = None
+        if isinstance(got, str) and got and got not in out:
+            out.append(got)
+    return out
+
+
+def find_agent_contact(c: dict[str, Any], *, exclude: list[str], now: datetime, free_only: bool = False) -> dict[str, Any]:
     """engine.contact_enrichment.find_agent_email for this listing's agent (an e-mail only: a phone found on a page is not used here), or
     the direct Hunter -> Serper path when that module can't load. Always the same keys: email, verdict, source, evidence_url, spent,
     checked, reasons. Never raises (an error is a reason code)."""
@@ -4383,7 +4609,9 @@ def find_agent_contact(c: dict[str, Any], *, exclude: list[str], now: datetime) 
             return {**empty, **{k: got.get(k) for k in ("email", "verdict", "source", "checked")}, "reasons": ["direct_path"]}
         res = ce.find_agent_email(name, brokerage=office.get("name") or None, office_domain=_office_domain(c) or None,
                                   city=str(c.get("city") or "") or None, state=str(c.get("state") or "") or None,
-                                  phone=str(c.get("agent_phone") or "") or None, now=now, exclude=list(exclude), want_phone=False)
+                                  phone=str(c.get("agent_phone") or "") or None, now=now, exclude=list(exclude), want_phone=False,
+                                  **({"roster_domains": roster_domains_for(c, now), "free_only": bool(free_only)}
+                                     if FREE_CONTACT_FALLBACK else {}))
     except Exception as exc:                                    # noqa: BLE001 - a lookup never stops the refill
         return {**empty, "reasons": [f"error:{type(exc).__name__}"]}
     return {**empty, **res} if isinstance(res, dict) else empty
@@ -4489,7 +4717,7 @@ def _outreach_viable(c: dict[str, Any], uw: dict[str, Any], pdata: dict[str, Any
     ask = _num(c.get("ask"))
     if arv is None or ask is None or ask <= 0 or arv <= 0:
         return False, uw
-    min_spread = 5000.0
+    min_spread = float(FALLBACK_MIN_SPREAD)
     out = dict(uw)
     # Path 1: Rental / Section 8 / BRRRR exit using HUD FMR when available
     fmr = (pdata or {}).get("fmr") if isinstance((pdata or {}).get("fmr"), dict) else {}
@@ -5053,11 +5281,16 @@ def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bo
     flags = {"verifier_down": False}                            # the e-mail verifier could not answer this run: no more lookups
     density = buyer_density(refresh=True)                       # once per run: every item and the pre-scoring use the same table
 
+    phase: dict[str, float | None] = {"until": None}           # v7.0c: the first pass's own end (SPILLOVER_RESERVE of the run is kept back)
+
     def out_of_time() -> bool:
-        return deadline is not None and time.monotonic() > deadline
+        now_m = time.monotonic()
+        return (deadline is not None and now_m > deadline) or (phase["until"] is not None and now_m > phase["until"])
 
     def process(c: dict[str, Any]) -> str:
         nonlocal new_count
+        if FREE_CONTACT_FALLBACK and not dry:
+            learn_office_domain(c, now)                         # v7.0c: every listing, duplicates too, teaches its brokerage's domain
         if excluded_area(c):                                    # an Ohio point-of-sale suburb: nothing looked up, spent or written
             return "excluded_area"
         try:
@@ -5142,6 +5375,22 @@ def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bo
                 res, reused = reuse, True
             elif dry:
                 counts["contact_lookup_skipped_dry"] = counts.get("contact_lookup_skipped_dry", 0) + 1
+            elif (FREE_CONTACT_FALLBACK and lookups["made"] >= lookup_cap and lookups.get("free", 0) < FREE_LOOKUPS_PER_REFILL
+                  and not flags["verifier_down"] and not verifier_down()
+                  and (_office_domain(c) or roster_domains_for(c, now))
+                  and not (deadline is not None and deadline - time.monotonic() < CONTACT_LOOKUP_MIN_SECONDS)):
+                # v7.0c: the paid lookups are spent: the free roster step only. Nothing is remembered when it finds nothing, so a paid
+                # lookup can still run on a later day.
+                lookups["free"] = lookups.get("free", 0) + 1
+                counts["contact_lookups_free"] = counts.get("contact_lookups_free", 0) + 1
+                res = find_agent_contact(c, exclude=lookup_exclusions(to0, verdict, seen), now=now, free_only=True)
+                if res.get("verdict") == SAFE:
+                    _remember_lookup(c, res, now, verifier_failed=False)
+                    counts["contact_found_free"] = counts.get("contact_found_free", 0) + 1
+                else:
+                    seen["streets"].add(st_key)
+                    counts["contact_lookup_skipped_cap"] = counts.get("contact_lookup_skipped_cap", 0) + 1
+                    return "held_back"
             elif lookups["made"] >= lookup_cap or (deadline is not None and deadline - time.monotonic() < CONTACT_LOOKUP_MIN_SECONDS):
                 # Deferred, never texted: a street in the text queue is never looked up again (_seen_sets), so routing it now would cost the
                 # agent their e-mail lookup for good. A later run (the hourly watch, the next off-hours refill) looks it up; the listing
@@ -5269,6 +5518,8 @@ def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bo
                 counts["sms_upgrade_errors"] = counts.get("sms_upgrade_errors", 0) + 1
         return "routed"
 
+    zip_stats: dict[str, list[int]] = {}                       # v7.0d: per ZIP [candidates seen, duplicates] this run
+
     def take(c: dict[str, Any]) -> None:
         try:
             code = process(c)
@@ -5276,10 +5527,16 @@ def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bo
             code = "errors"
         if code in counts and code not in ("appended", "sms_only", "quarantined"):
             counts[code] += 1
+        z = _zip5(c.get("zip"))
+        if z:
+            st = zip_stats.setdefault(z, [0, 0])
+            st[0] += 1
+            st[1] += code == "duplicates"
 
-    def work(ms: list[dict[str, Any]], quotas: dict[str, int], *, topup: bool) -> None:
+    def work(ms: list[dict[str, Any]], quotas: dict[str, int], *, topup: bool, skip: frozenset[str] = frozenset()) -> None:
         """One pass over these markets: each takes up to its quota (a market with none is not pulled: no request is spent on it), then
-        the leftover room goes to the candidates this pass pulled, market by market in the same order, best first."""
+        the leftover room goes to the candidates this pass pulled, market by market in the same order, best first. `skip` (v7.0d): ZIPs
+        whose recent pulls were mostly duplicates; a market whose every ZIP is in it is passed over whole (no top-up is bought for it)."""
         pending: dict[str, list[dict[str, Any]]] = {}
         for m in ms:
             if new_count >= room or out_of_time():              # a paused Realtor.com no longer ends the loop: RentCast may still top up
@@ -5288,11 +5545,15 @@ def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bo
             if quota <= 0 or m["key"] in pulled:
                 continue
             pulled.add(m["key"])
+            mzips = {str(z) for z in (m.get("zips") or [])}
+            if skip and mzips and mzips <= skip:
+                counts["dup_markets_skipped"] = counts.get("dup_markets_skipped", 0) + 1
+                continue
             cands: list[dict[str, Any]] = []
             if not provider_blocked():
                 try:
                     cands = pull_listings(m["key"], limit=pull_limit(quota, limits["pull_multiple"]), deadline=deadline,
-                                          advance_cursor=not dry, use_cache=True, store=not dry, stats=counts)
+                                          advance_cursor=not dry, use_cache=True, store=not dry, stats=counts, skip_zips=skip)
                 except Exception:                               # noqa: BLE001 - one market failing never stops the others
                     counts["errors"] += 1
                     cands = []
@@ -5347,20 +5608,79 @@ def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bo
                 take(c)
 
     with provider_call_ceiling(limits["provider_calls"]) as calls:
-        work(first_pass, refill_quotas(room, [m["key"] for m in first_pass]), topup=True)
-        later = [m for m in first_pass if m["key"] not in pulled]   # tier 1-2 markets the first pass gave no room (a very small room)
-        if later and new_count < room and not out_of_time():
-            work(later, refill_quotas(room - new_count, [m["key"] for m in later]), topup=True)
-        # The spillover markets: only the room tiers 1-2 left, only while listing calls remain and provider is not blocked.
-        if spill_pass and new_count < room and not out_of_time() and not provider_blocked() and provider_day_left() > 0 and provider_calls_left() > 0:
-            before_spill, before_pulled = new_count, len(pulled)
-            work(spill_pass, refill_quotas(room - new_count, [m["key"] for m in spill_pass], spillover=True), topup=False)
-            counts["spillover_markets"] = len(pulled) - before_pulled
-            counts["spillover_appended"] = new_count - before_spill
+        # v7.0c (2026-12-11: 356 listings pulled, 329 duplicates, 0 added; the 17 spillover markets never got a turn): the tier 1-2 pass
+        # may use only (1 - SPILLOVER_RESERVE) of this run's provider calls, of the rolling day's calls left and of the run's time, so the
+        # spillover markets are always pulled with the rest even when tiers 1-2 are mostly listings we already have.
+        # v7.0d: the tier 1-2 pass runs in the "core" lane, which leaves SPILLOVER_DAY_SHARE of the ROLLING day to the spillover lane
+        # (spill_hold); every other live run pulls the spillover markets first; tier 1-2 ZIPs whose last pull was mostly duplicates are
+        # passed over for DUP_SKIP_HOURS.
+        reserve = spillover_reserve() if spill_pass else 0.0
+        core_lane = "core" if spill_pass and spillover_day_share() > 0 else None
+        skip = dup_skip_zips(now) if not dry else frozenset()
+        seq = refill_turn_seq(dry) if (spill_pass and SPILLOVER_ALTERNATE) else 0
+        spill_first = bool(spill_pass) and spill_first_turn(seq)
+        if spill_first:
+            counts["spillover_first"] = 1
+        if skip:
+            counts["dup_zips_active"] = len(skip)
+
+        def spill_ok() -> bool:
+            with provider_lane("spill"):
+                return (new_count < room and not out_of_time() and not provider_blocked() and provider_day_left() > 0
+                        and provider_calls_left() > 0)
+
+        def run_spill() -> None:
+            if spill_ok():
+                before_spill, before_pulled = new_count, len(pulled)
+                ordered = rotate_spillover(spill_pass, now)
+                quotas = refill_quotas(room - new_count, [m["key"] for m in ordered], spillover=True)
+                if SPILLOVER_ROTATE:                            # v7.0c: every spillover market is asked (its leftovers backfill)
+                    quotas = {m["key"]: max(1, int(quotas.get(m["key"]) or 0)) for m in ordered}
+                with provider_lane("spill"):
+                    work(ordered, quotas, topup=False)
+                counts["spillover_markets"] = len(pulled) - before_pulled
+                counts["spillover_appended"] = new_count - before_spill
+            else:
+                with provider_lane("spill"):
+                    counts["spillover_skipped"] = ("room" if new_count >= room else "time" if out_of_time() else "provider_blocked"
+                                                   if provider_blocked() else "day_budget" if provider_day_left() <= 0 else "run_calls")
+
+        def run_core(share: float) -> None:
+            full_limit, hit_before = calls["limit"], calls["hit"]
+            with provider_lane(core_lane):
+                if share > 0:
+                    room_calls = provider_day_left()
+                    if full_limit is not None:
+                        room_calls = min(room_calls, max(0, int(full_limit) - int(calls["used"])))
+                    calls["limit"] = int(calls["used"]) + int(room_calls * (1.0 - share))
+                    if deadline is not None:
+                        phase["until"] = time.monotonic() + max(0.0, deadline - time.monotonic()) * (1.0 - share)
+                work(first_pass, refill_quotas(room - new_count, [m["key"] for m in first_pass]), topup=True, skip=skip)
+                later = [m for m in first_pass if m["key"] not in pulled]   # tier 1-2 markets the first pass gave no room (a very small room)
+                if later and new_count < room and not out_of_time():
+                    work(later, refill_quotas(room - new_count, [m["key"] for m in later]), topup=True, skip=skip)
+                if _DAY.get("hit") and core_lane:
+                    counts["core_day_hold_hit"] = 1
+            if share > 0:                                       # the kept-back share opens again
+                if calls["hit"] and not hit_before:
+                    counts["first_pass_call_share_hit"] = 1
+                calls["limit"], calls["hit"], phase["until"] = full_limit, hit_before, None
+
+        if spill_first:
+            run_spill()
+            run_core(0.0)                                       # the spillover markets went first: tiers 1-2 take what is left
+        else:
+            run_core(reserve)
+            if spill_pass:
+                run_spill()
         counts.update(provider_calls=int(calls["used"]), provider_call_limit=int(calls["limit"] or 0))
         if calls["hit"]:
             counts["provider_ceiling_hit"] = 1
     counts["markets_worked"] = len(pulled)
+    if not dry and zip_stats:
+        dres = dup_skip_update(zip_stats, now)
+        if dres["flagged"]:
+            counts["dup_zips_flagged"] = dres["flagged"]
     counts.update(sold_pulls=sold.pulls, sold_neighbor_pulls=sold.neighbor_pulls, sold_cache_hits=sold.cache_hits,
                   sold_failed=sum(sold.failed.values()), sold_incomplete=sold.incomplete, sold_skipped=sum(sold.skipped.values()))
     fail_kinds = sorted(set(sold.failed) | set(sold.incomplete_kinds))

@@ -3629,3 +3629,191 @@ pytest                                      # tests
   alerts included, so a cycle that fell back to the cache saw the primary as full; it now counts only mail to someone else, like the live
   read. `python scripts/sent_census.py [--date YYYY-MM-DD] [--json]` signs in to every mailbox, opens Sent read-only (headers, BODY.PEEK)
   and counts that Eastern day's new / Re: / self messages next to the desk ledger; it prints no address, name or subject.
+
+- **v6.9 pipeline audit, 2026-12-11** (`engine/ceiling_evidence.py`, `engine/dispo_ladder.py`, `tests/test_v69_pipeline_audit.py`; older fixtures pinned by
+  conftest `_pre_v69_defaults`):
+  - **Evidence-graded ceilings** (`ceiling_evidence.level`: operator > buyer_bid > comps (3+) > record_arv > ask_guess > none): with no ARV,
+    `deal_underwriting` set `flex_buyer_max = 0.80 x ask` and most live ceilings were a fixed share of the ask. `deal_underwriting.underwrite`
+    now stamps `ceiling_evidence`; `offer_ladder.compute` (`EVIDENCE_CAP`) caps an ask-only guess at `ASK_GUESS_BUYER_MAX_PCT` (0.75, env, clamped
+    0.50-0.85) of the ask (`sources["ask_guess_cap"]`); evidenced ceilings are unchanged.
+  - **Comps replace the guess**: `written_offer.start` also runs for a deal whose ceiling is only a guess, and `underwrite` overwrites a guessed
+    exit with the sold-comps one (`replaced_ask_guess_at`). `start(reason="backfill")` (from the dispo ladder) records the job and sends no
+    [APPROVE-CONTRACT].
+  - **Buyer-first by evidence** (`deal_ledger.BUYER_FIRST_MODE` "evidence", env `BUYER_FIRST_MODE=strict` restores v5.6): with no committed buyer
+    number a written seller number may go only when the ceiling is evidenced AND the metro has `BUYER_FIRST_MIN_BUYERS` (5) real cash buyers
+    (`buyer_first.metro_real_buyers`, memoized 5 minutes); an ask guess, a thin metro or an unreadable registry keeps the strict rule. A
+    committed buyer number still caps every offer at that number less $5K.
+  - **EMD**: `emd_tracker.available` uses the lower of the pool cap and `EMD_CAP_USD`; [INSPECTION-CLOCK] prints the deal's real EMD (default $250).
+  - **Dispo ladder** (runner hook `dispo_ladder`, every 30 minutes any day; `DISPO_LADDER=off`; `python -m engine.dispo_ladder --status | --run`):
+    for an accepted / UNDER_CONTRACT deal with no committed buyer, the buyer price steps down toward contract + $5K as the inspection deadline nears
+    (>= 7 business days the start = contract + $10K or the buyer price on file; 5-6 one third of the room; 3-4 two thirds; <= 2 the floor;
+    $500 rounding, never back up). A step stages one `price_update` note (lane -1) to buyers who confirmed non-circumvention only, never in a
+    buy-box-only or no-marketing state. At <= 5 business days one [DEAL-AT-RISK] per step (numbers, buyer coverage, call / renegotiate /
+    cancel choices) and a P1 buyer blitz for the ZIP. Warm deals whose ceiling is a guess get the free comps backfill, 3 a run. Nothing here
+    signs, cancels or moves a seller-side number.
+
+- **v7.0 audit fixes, 2026-12-11** (`tests/test_v70_audit_fixes.py`; the VM audit of that night: the disposition tick failed every ~12
+  minutes, `mail_hub.py --unanswered` printed nothing and its inbox pass hung 56 minutes, 8 "Hi there" greetings to a known name):
+  - **Dispo tick time boxes** (`anthropic_dispo_brain.tick`): every slow step (metro buyers, hydrate, comps, buyer discovery, tier-1
+    release) runs in a daemon thread under `DISPO_STEP_SECONDS` (150) and the whole tick under `DISPO_TICK_BUDGET_SECONDS` (540, under
+    the unit's 12-minute start timeout); each deal is stamped `last_tick` BEFORE its slow steps, so a deal that hangs no longer leads every
+    run. A timed-out step is a hold (`{"deal", "step", "error": "Timeout" | "tick_budget"}`), never a failed unit. Status:
+    `state/dispo_tick_status.json` (finished, seconds, holds).
+  - **Unanswered watchdog** (`engine/unanswered.py`): bodies are fetched only for messages whose headers may belong to us
+    (`ThreadIndex.might_relate`: a known sender, our Message-ID in In-Reply-To / References, a street in the subject; `HEADER_PREFILTER`),
+    and each mailbox folder read and Sent read runs under `UNANSWERED_FETCH_SECONDS` (120); a slow mailbox is skipped, not the scan.
+  - **Greetings** (`reply_brain.bare_signature_name`, `thread_first_name`, `conversation.repair_greeting`): a first name signed alone on one
+    of the last lines counts as the signature; a fused brokerage word ("Cordovarealty") is never a name; every reply in a live thread
+    (`auto_negotiator.send_reply`, warm sends in `national_autopilot.send_item`, the warm follow-up, the negotiator's fallback) has
+    "Hi there," / a company / a "Team" greeting replaced by the person's known first name, and a non-person name with nothing known becomes
+    "Hi there,". `GREETING_REPAIR` turns it off.
+- **v7.0b, 2026-12-11** (`tests/test_v70b_retry_cap_and_scan.py`): (1) **Retry cap on failed drafts** (`ai_negotiator.CHECK_RETRY_CAP`,
+  `CHECK_FAILURE_LIMIT` 3, `CHECK_BACKOFF_MINUTES` 10 / 30): a scheduled reply that fails its send-time checks is swapped for
+  `SAFE_NEXT_STEP` (a price-free note that passes the closer-step check: the old "I'll follow up here if I have something useful to add" failed
+  "the reply lacks a concrete next step" and was re-checked every few minutes all night), re-checked after 10 then 30 minutes, and on the 3rd
+  failure parked (`_park`): off the pending lane, into the approval queue in any mode, decision `ai_parked`, `parked_drafts[message_id]`,
+  ONE [DRAFT-PARKED] alert; `handle()` returns `ai_parked` for that message with no model call until `mail_hub.py --approvals reprocess ID`
+  clears it. conftest leaves the cap on (older tests unaffected). (2) **Unanswered scan** (`unanswered.read_mailboxes`): one daemon worker per
+  mailbox (`UNANSWERED_WORKERS` 6), each read under `UNANSWERED_FETCH_SECONDS` (now 60), the whole read phase under
+  `UNANSWERED_DEADLINE_SECONDS` (150); a mailbox still reading is reported "<mailbox>: deadline" and skipped; the Voice check reuses the
+  primary's Sent read (it was a second, unboxed read).
+  (3) **Freshness hold** (`national_autopilot.FRESHNESS_MAX_AGE_HOURS` 72): a "still active" check counts for 72 h (0 = the old "checked
+  today" rule); 860 items had sat on hold while the listing provider re-checked the whole queue. `anthropic_dispo_brain.prune` re-checks
+  only the next `PRUNE_HORIZON_ITEMS` (300) items in send order (`rank_items`, held / no-street / inactive left out), skips one checked
+  within 48 h, and stops while `fls.provider_day_left()` is at or under `PRUNE_PROVIDER_FLOOR` (100), so the refill keeps its lookups.
+  (4) **Live eligible count**: `capacity_orchestrator` stores `eligible_live` (uncapped up to `DISPLAY_CAP` 5,000; the planning count is
+  capped at the goal) and /desk prints it (it showed 12 while 243 were eligible). (5) **Supply**: 17 tier-3 spillover markets in
+  `config/pilot_policy.yaml` (Pontiac, Macomb south, Wayne suburbs, Lansing, Flint, Toledo, Youngstown, Canton, Fort Wayne, South Bend,
+  Elkhart, Gary, Chattanooga, Knoxville, Montgomery, Mobile, Huntsville; ZIPs from general knowledge, NOT Census-screened); their deed costs
+  are ASSUMED (Ohio statutory maximum 4 per 1,000; Indiana and Alabama copy Marion / Jefferson; Tennessee is the statewide statute), each
+  labeled "NOT verified" in its source. (6) **Free contact steps**: `email_verifier.precheck` (strict syntax + `cold_guard.dead_domain`)
+  marks an undeliverable address INVALID (provider "precheck", cached) before any paid verifier; DNS trouble is "can't tell", never a
+  verdict (`EMAIL_PRECHECK`). `contact_enrichment` reads the listing office's own site first (`ROSTER_FREE`: `ROSTER_PATHS` /agents,
+  /our-agents, /team, /our-team, /roster, /; at most 3 pages; `public_data_enricher._fetch`: strict robots, honest User-Agent, pacing; a
+  per-office source key so one refusal stops only that site): an address spelling the agent's full name on the office domain or webmail
+  counts, before Hunter / Serper / Tavily. (7) **Buyers**: `buyer_shortlist.rank` keeps only buyers `deal_ledger.fits_buyer` accepts
+  (`FIT_FILTER`; three warm deals had 15-buyer shortlists all skipped "buy_box_mismatch"); a [ROUTINE-BUYERS] buyer whose address a patient
+  verification calls SAFE also joins the buyer registry (`routine_ingest.register_buyers`, `TO_REGISTRY`; market = the subject after the
+  prefix, "[ROUTINE-BUYERS] Dayton"), its queue note still HELD. conftest `_pre_v70b_defaults` turns precheck, roster and registry off for
+  older fixtures.
+- **v7.0c supply and buyer pitches, 2026-12-11** (`tests/test_v70c_supply_and_buyers.py`; older fixtures pinned by conftest
+  `_pre_v70c_defaults`; after v7.0b went live the refill pulled 356 listings and added 0, none of the 17 spillover markets added anything,
+  the paid contact quotas were used up, and a deal marked ready had 15 shortlisted buyers and 0 pitched):
+  - **Spillover reserve** (`free_lead_sourcing.SPILLOVER_RESERVE` 0.35, env `SPILLOVER_RESERVE` clamped 0-0.8): the tier 1-2 pass, now
+    mostly duplicates, used every provider call and the run's time, and the spillover pass needs calls and time left. When spillover
+    markets exist the first pass may use only (1 - reserve) of the calls and time left; then the limits are restored. Spillover markets
+    rotate by the hour (`rotate_spillover`, `SPILLOVER_ROTATE`) with a quota of at least 1 each. A skipped spillover pass logs why
+    (`spillover_skipped`: room / time / provider_blocked / day_budget / run_calls); `first_pass_call_share_hit` when the share bound.
+  - **Free contact fallback** (`FREE_CONTACT_FALLBACK`, `FREE_LOOKUPS_PER_REFILL` 30): every candidate teaches brokerage -> office domain
+    (`learn_office_domain`, cache "officedom:<brokerage>", 90 days, custom domains only). Past the paid per-run cap, a listing whose
+    office or own agent domain is known gets a `free_only` lookup: `contact_enrichment.find_agent_email(roster_domains=, free_only=True)`
+    reads up to `ROSTER_SITES` (2) roster sites (`roster_sites`: no webmail, no portal, no repeats) and stops before Hunter / Serper /
+    Tavily. On a catch-all or excluded domain only the agent's webmail address found there counts. Only SAFE_TO_EMAIL is queued, as before.
+  - **Buyer pitches** (`desk_dispatch.RETIRE_UNSENDABLE`, `PERMANENT_SKIPS`, `retire`): a pitch that can never go (not on the deal's buyer
+    list, withdrawn, outside the buy box, role / dead / stopped address, conversation cold cap / annoyed / warm done) leaves the pending
+    lane as "skipped" with its reason; the buyer checks run before a mailbox is picked. Temporary skips (caps, gaps, hours) stay pending.
+    `anthropic_dispo_brain._dispatch_fits` (`STAGE_FIT_CHECK`) applies dispatch's own `fits_buyer` before the reply teaser / metro blast
+    stage anyone. `buyer_shortlist.FIT_VERSION` (2) forces a rebuild of shortlists built before the fit filter, and the shortlist blast
+    re-runs (`REBLAST`, at most 3, 2 h apart) when the list was rebuilt after the last blast, nobody was contacted or replied, and no
+    pitch to a real buyer is pending. Every guardrail (cold cap, stop list, verifier, state gate, no street before "Confirmed") is unchanged.
+- **v7.0d rolling window and buyer priority, 2026-12-11** (`tests/test_v70d_rolling_window_and_buyers.py`; older fixtures pinned by conftest
+  `_pre_v70d_defaults`; after v7.0c went live, four refills pulled 497 listings, 455 of them duplicates, and added 0 sellers, spillover was
+  skipped "day_budget" every run, the free contact fallback never ran, and live-deal metros had too few buyers: Dayton 4, Akron 0):
+  - **The allowance is a rolling 24-hour window** (`provider_day_left`, ledger rows from the last 24 UTC hours, kept 48), so it never resets
+    and the tier 1-2 pass drained it every run; v7.0c's per-run share only split what was left. `SPILLOVER_DAY_SHARE` (0.25, env, clamped
+    0-0.6) of PROVIDER_CALLS_PER_DAY is now held for spillover INSIDE the window: the tier 1-2 pass runs in the "core" lane
+    (`provider_lane`), and neither its claims (`_claim_provider_call`) nor `provider_day_left` may use the part of the hold the spillover
+    lane hasn't used yet (`spill_hold`). Spillover calls are recorded per hour in the ledger table `provider_lane_calls`. The spillover lane
+    and every caller outside a refill keep the whole allowance. Counts: `core_day_hold_hit`.
+  - **Spillover first on alternate runs** (`SPILLOVER_ALTERNATE`, `refill_turn_seq` -> run state `refill_seq`, `spill_first_turn`): every other
+    live refill pulls the spillover markets before tiers 1-2 (`spillover_first`); a dry run never takes the turn.
+  - **Duplicate-heavy ZIPs skipped** (`DUP_SKIP`, run state `dup_zips`): after a live refill, a ZIP that showed 6+ candidates (`DUP_SKIP_MIN`),
+    80%+ of them duplicates (`DUP_SKIP_RATIO`), is not requested for 12 hours (`DUP_SKIP_HOURS`); a cache hit is still read (free). A
+    market whose every ZIP is skipped is passed over whole (no RentCast or waterfall top-up is bought for it). A ZIP that shows new listings
+    again is cleared. Counts `dup_zips_active`, `dup_zips_skipped`, `dup_markets_skipped`, `dup_zips_flagged`.
+  - **Buyer priority** (`buyer_targets.priority_metros`: a metro with a live deal and fewer than `PRIORITY_FLOOR` 10 contactable buyers,
+    fewest first): `capacity_orchestrator` runs `priority_buyer_round` for up to 4 of them every cycle, before the general metro round
+    (`PRIORITY_ROUND`; status `priority_metros`, `last_priority_buyers`). In `buyer_sourcing.discover_repeat_buyers(web_fallback=True)` a
+    priority metro whose deed source named no company (or failed) also gets the city web search (report entry `after`: empty_source /
+    source_error), and its web search runs inside `routine_coverage.exempt("buyer")`, so a [ROUTINE-BUYERS] file (which names no metro we can
+    check) no longer stops it. The normal budget caps, the e-mail verifier and every buyer guardrail are unchanged. Dayton still has no deed
+    source the strict robots policy allows (the Montgomery County GIS download sits behind click-through terms), so its buyers come from the
+    web search and research packs.
+- **v7.0e buyers for every negotiation, 2026-12-11** (`tests/test_v70e_negotiation_buyer_priority.py`; older fixtures pinned by conftest `_pre_v70e_defaults`;
+  live seller negotiations in two metros showed `priority_metros` empty):
+  - **Negotiations count** (`buyer_targets.negotiating`, `NEGOTIATION_SIGNALS`): an offer we made, a seller number (`facts.price_floor`), a number they
+    turned down, a priced letter, an acceptance, or a conversation past INQUIRY within `NEGOTIATION_DAYS` (45) makes a deal active; metro rows list
+    them under `negotiating`, and `priority_metros` puts hunting / contract metros first, then negotiations, then the fewest buyers.
+  - **Where a deal is** (`METRO_BY_MARKET`, `market_label`, `with_place`, `queue_places`): a deal in a pilot market's ZIPs or naming its city is grouped
+    under that market's search label ("Dayton", not a suburb), and a hand-seeded ledger row with no city / ZIP takes them from the deal queue (by
+    normalized street + state, memoized 5 minutes). A cityless deal used to be dropped from every metro count.
+  - **Approval queue** (`APPROVAL_DEALS`, `approval_deals`): a pending seller reply (not partner, not opt-out / courtesy close / Spam / state hold,
+    last 14 days) counts as a live negotiation before the ledger holds the deal.
+  - **Lower-priority round** (`buyer_targets.seller_sourcing_metros`, `capacity_orchestrator.SOURCING_ROUND`, `sourcing_buyer_round`): pilot markets
+    with unsent deal-queue items or seller e-mails sent in 14 days and fewer than 10 contactable buyers, minus the metros this cycle already worked,
+    get `enrich_buyers.py --discover --apply --limit 6` at most hourly (busiest first, the rest rotated by the hour, 3 a run). The priority round
+    now runs whenever a priority metro exists, even with no other shortfall. Same scripts, verifier and budget caps; nothing here sends.
+- **v7.1 close two deals by Dec 31, 2026-12-11** (`tests/test_v71_close_two_deals.py`): (1) **Buyer notes share** (`national_autopilot.BUYERS_FIRST_SHARE` 0.5,
+  env, `buyers_first_ok`): while a metro is under its buyer target, buyer notes still go first, but only while they are under PARTNER_RESERVE or
+  under that share of today's SENDS (deal sends x share / (1 - share)) and a seller Touch 1 is ready; past it the normal shares decide. Measured
+  on sends, not on summed mailbox caps (the fleet sends about half its caps, so a cap share never binds). Dec 10: 128 of 129 cold sends were buyer
+  notes. 1.0 = the v6.0 unlimited first claim. (2) **AUTO_LOI self re-arm** (`kill_switches.SELF_REARM`, env `AUTO_LOI_SELF_REARM`, default on):
+  a first trip clears itself 48 h (`REARM_AFTER`) after the last above-ceiling draft, with one "[AUTO-LOI] re-armed by itself" alert; a second trip
+  within 7 days of a self re-arm is sticky until `--rearm`; an explicit AUTO_LOI_ENABLED=0 always wins. Only a number above the ceiling restarts
+  the 24-hour clock now (`CLOCK_RESET_ALL`, env `AUTO_LOI_CLOCK_RESET_ALL=1` restores every blocked number). The letter stays a non-binding LOI and
+  every one passes the self-audit; the operator does not act on alerts, so a permanent trip had left written-offer requests at [APPROVE-CONTRACT].
+- **v7.2 live fixes, 2026-12-11** (`tests/test_v72_live_fixes.py`; the Dec 11 audit of live telemetry; pre-contract buyer pitching stays as it was:
+  confirm first, address only after "Confirmed"):
+  - **Redraft** (`engine/redraft.py`): every redraft call gets at least 1,500 tokens (2,400 with a schema) and `effort` low (adaptive thinking shares
+    max_tokens with the answer: 18 cut-off drafts a day), and two cut-off drafts end the loop (no Sonnet escalation on a cut-off).
+  - **AI spend** (`ai_spend.lines`): "e-mail replies today" plus "texts today: ai / ai redraft / template / human / none" from `reply_outcomes`.
+  - **Tenants**: an SMS draft may repeat a monthly rent figure only as the agent wrote it (`sms_negotiator.rent_echo`); the prompt answers "will you
+    keep the tenants / honor the lease?" directly. A purchase price still comes only from the ladder.
+  - **Tapbacks** (`text_rules.REACTION` / `is_reaction` / `strip_reactions`): 'Liked "..."', 'Loved "..."', 'Reacted 👍 to "..."' quote our own words:
+    a pure reaction gets no text, no alert, no [UNANSWERED] row and no redraft sweep; a reaction line plus their own words is answered on the words.
+    `deal_ledger.binding_request` strips reactions first (a 'Loved "... contract ..."' had raised [APPROVE-CONTRACT]).
+  - **[SMS-REPLY] digest** (`sms_reply_digest.notify(key=)`): each text is reported once by its provider event id (kept 4 days), and identical items
+    are queued and printed once (the redraft sweep had re-reported one text in 10+ digests).
+  - **Auto-close**: "I / we sold it", "it sold yesterday" are DEAD (`_DEAD_WORDS`; "sold for $X" is history, not dead); "are you a wholesaler? If so
+    not interested" is no-wholesalers (`offer_ladder.NO_WHOLESALER`). Both apply to NEW messages only.
+  - **Quiet deals** (`deal_ledger.admin_thread` / `contracted` / `alert_quiet`): a title / paperwork thread (a subject line where the street should be)
+    and a signed or accepted deal are off the money sheet; dead, no-wholesaler, paperwork and SIGNED deals raise no written-offer [APPROVE-CONTRACT]
+    (`offer_letter.route_written`, `written_offer.underwrite`). A seller ACCEPTANCE still raises it (the agreement must be written).
+    `money_sheet.greeting_name`: "The Young Team" -> "Hi there", never "Hi The".
+  - **Inspection clock** (`buyer_first.deal_emd`): the hint's `--amount` is the deal's own EMD (facts, else the contract packet manifest, else the
+    policy) with its source, to check against the title receipt. The BUYERS FIRST header splits signed / seller-accepted not signed / buyer hunt only
+    (`buyer_targets.signed`); buyer hunting itself is unchanged.
+  - **AI override expiry** (`anthropic_client.override_expired`, env `AI_OVERRIDE_UNTIL`, ISO, Eastern when naive): from that moment AI_MODEL_POLICY and
+    AI_DAILY_CAP_USD in the environment are ignored (lean, $3.00 a day) with no SSH needed.
+  - **Manual-cancel escrows** (`emd_tracker --open ID ... --manual-cancel`, escrow field `manual_cancel`): deadlines and alarms run, but Day 8 raises
+    [APPROVE-CONTRACT] with the staged notice instead of sending the cancellation (`manual_cancel_alert`).
+  - **Send cap** (`national_autopilot.counts_external`): mail to our own mailboxes / the alert inbox / OPS_MAIL_TO and tagged "[ALERT]" subjects never
+    count toward a mailbox's 24-hour external count. Hand-typed mail to agents still counts.
+- **v7.1 reverse wholesaling, 2026-12-11** (operator: buyers on full blast, more states and cities, houses for locked buy boxes;
+  `engine/buy_box.py`, `engine/buyer_relationships.py`, `engine/reverse_wholesale.py`, `tests/test_v71_reverse_wholesale.py`; older fixtures
+  pinned by conftest `_pre_v71_defaults`; prompts in `prompts/reverse_wholesale_buy_box_and_seller_match_1211.md`):
+  - **Buy boxes** (`engine/buy_box.py`, store `state/buy_boxes.json`, env `WHOLESALE_BUY_BOXES`): a regex parser (no model) reads ZIPs,
+    metros, price cap / floor / % of ARV, beds, baths, products, units, rehab level, tenants OK, close days, funding, POF, exits, capacity and
+    exclusions from a buyer's own words. Each field keeps its source; a lower source (buyer 4 > operator 3 > deed 2 > research 1) never
+    overwrites a higher one. LOCKED = location, price, product and condition stated by the buyer (or the operator) within 60 days; stale
+    after 45 (the cadence asks to re-confirm). `anthropic_dispo_brain.remember_buy_box` records every buy-box reply; the registry
+    (`state/verified_buyers.json`) seeds research / deed boxes and gets the stated ZIPs / price / multifamily back (`sync_registry`), so the
+    existing matcher uses them. The Duet importer reads "Buy box" / "Criteria" / "ZIPs" columns.
+  - **Relationships** (`engine/buyer_relationships.py`, `state/buyer_relationships.json`): tier A (closed with us, or locked box + POF / 3+
+    recorded buys + a reply in 60 days), B (locked box or a reply in 90 days), C (buys, no reply), D (stopped, or 3 check-ins unanswered:
+    one try after a 90-day rest). Check-ins every 7 / 14 / 21 / 90 days: the next missing box question, a re-confirm of a stale box, or
+    "what are you buying right now?" ("I'm working on a few as-is houses in <metro>" only when a live deal is there). Price-free and
+    property-free; Michigan / Alabama boxes are summarized without a price; Pennsylvania gets nothing. One check-in per sender cycle
+    (`national_autopilot.tick_priority_desk`, `RELATIONSHIP_SLOT`), 40 a day, through the same gates as a buyer pitch (cold block,
+    mailbox caps and pacing, conversation kind `buyer_checkin`: 6 days apart and 3 unanswered at most, state gate, Indiana lines, CAN-SPAM).
+  - **Seller matching** (`engine/reverse_wholesale.py`, runner hook every 15 minutes): metros with 2+ locked buyers in a state that has a
+    closing table become refill markets (`rw_<metro>_<st>`, tier 2, their ZIPs) and their ZIPs are pulled first; a house that fits a locked
+    box (place, product, beds, tenants, rehab, exclusions, ask at most 1.2x the buyer's number) gets +15 close-probability points; a deal that
+    fits a tier A / B buyer carries `deal["reverse"]` = {lined_up, buyer_price, fee, offer_cap}. `offer_ladder` caps buyer_max at that
+    buyer's number (a stated box only ever LOWERS what the seller hears) and `buyer_first` marks the deal READY (`buyer_lined_up`), so the
+    shortlist and the metro teaser go the same cycle. Pitching rules are unchanged: confirm-first, no street before "Confirmed".
+  - **$1,000 fee floor** (operator: any profit of $1K or more is a deal): `deal_ledger.FEE_FLOOR` / `offer_ladder.FEE_FLOOR` 1,000, the
+    fee ladder ends 5,000 / 2,500 / 1,000 (`config/state_profiles.yaml`, `state_rules.DEFAULT_FEE_LADDER`), `offer_math.buyout_fee` steps
+    $5K then $2.5K then $1K. `reverse_wholesale.fee_for` aims for 8% of the buyer's number, $1,000-$10,000.
+  - `python -m engine.buy_box --parse "<text>" | --stats`, `python -m engine.buyer_relationships --due | --tiers`,
+    `python -m engine.reverse_wholesale --demand | --markets | --tick [--dry-run]`.

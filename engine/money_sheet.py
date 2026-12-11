@@ -32,9 +32,22 @@ def money(value: float) -> str:
     return f"${int(value):,}"
 
 
+admin_thread = deal_ledger.admin_thread        # v7.2: kept here too (the money sheet was the first reader)
+contracted = deal_ledger.contracted
+
+
+def greeting_name(name) -> str:
+    """The spoken first name, never an article or a team word (Dec 11 #8 "The Young Team" -> "Hi The")."""
+    words = str(name or "").replace(",", " ").split()
+    first = words[0] if words else ""
+    if not first or first.casefold() in {"the", "team", "group", "office"} or (words and words[-1].casefold() in {"team", "group", "office"}):
+        return "there"
+    return first
+
+
 def script(deal: dict) -> str:
     """One spoken line for this call."""
-    first = str(deal.get("agent_name") or "").split(" ")[0] or "there"
+    first = greeting_name(deal.get("agent_name"))
     street = str(deal.get("street") or "the house")
     hello = f'"Hi {first}, Maharsh Khatri about {street}.'
     floor = int(deal_ledger._amount((deal.get("facts") or {}).get("price_floor") or deal.get("seller_floor")))
@@ -59,6 +72,8 @@ def rows(now: datetime, doc: dict | None = None) -> list[dict]:
         stage = deal.get("stage") or "INQUIRY"
         last = _ts(deal.get("last_seller_at"))
         if stage in ("DEAD", "ASSIGNED_CLOSED") or not last or last < since or deal.get("sms_suppressed_at"):
+            continue
+        if admin_thread(deal) or contracted(deal) or deal.get("no_wholesalers"):
             continue
         floor = int(deal_ledger._amount((deal.get("facts") or {}).get("price_floor") or deal.get("seller_floor")))
         ceiling = int(deal_ledger.ceiling(deal) or 0)

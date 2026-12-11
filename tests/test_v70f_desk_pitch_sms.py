@@ -1,0 +1,84 @@
+"""2026-12-11: a deal's buyer pitch routed to the SMS queue (routed_sms, no "pool") is sent by the live worker, through copy_for's gates."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+import pytest
+
+from engine import buyer_targets
+from engine import sms_transport as t
+
+
+@pytest.fixture(autouse=True)
+def _live(monkeypatch):
+    monkeypatch.setattr(t, "_closed_thread_streets", lambda: set())
+    monkeypatch.setattr(buyer_targets, "active", lambda d, now: d.get("stage") != "INQUIRY")
+
+
+def _row(**kw):
+    return {"id": "a1", "deal_id": "d1", "phone": "6145551234", "phone10": "6145551234", "street": "1 Main St", "state": "OH",
+            "kind": "pitch", "text": "Hi there, a Columbus deal.", "added": "2026-12-11T10:00:00", "timezone": "America/New_York", **kw}
+
+
+def test_desk_pitch_is_picked_and_ranked_contract_first(monkeypatch):
+    rows = [_row(id="a1", deal_id="d1"), _row(id="a2", deal_id="d2", phone="6145559999", phone10="6145559999"),
+            _row(id="p", pool=True), _row(id="s", status="sent", phone="6145550000")]
+    deals = {"d1": {"stage": "NEGOTIATING", "state": "OH", "city": "Columbus", "street": "1 Main St"}, "d2": {"stage": "UNDER_CONTRACT", "state": "OH", "city": "Columbus", "street": "1 Main St"}}
+    monkeypatch.setattr(t.sourcing, "sms_queue_rows", lambda pending_only=False: rows)
+    monkeypatch.setattr(t, "copy_for", lambda row, now: (row["phone"], row["text"]))
+    out = t._desk_pitch_rows(datetime(2026, 12, 11, 17, tzinfo=timezone.utc), set(), set(), deals)
+    assert [e[1] for e in out] == ["a2", "a1"]
+
+
+def test_cooling_attempted_and_refused_copy_are_skipped(monkeypatch):
+    rows = [_row(id="a1"), _row(id="a2", phone="6145559999", phone10="6145559999"), _row(id="a3", phone="6145558888", phone10="6145558888")]
+    monkeypatch.setattr(t.sourcing, "sms_queue_rows", lambda pending_only=False: rows)
+    monkeypatch.setattr(t, "copy_for", lambda row, now: None if row["id"] == "a3" else (row["phone"], row["text"]))
+    out = t._desk_pitch_rows(datetime(2026, 12, 11, 17, tzinfo=timezone.utc), {"+16145551234"}, {"a2"}, {"d1": {"state": "OH", "street": "1 Main St", "stage": "NEGOTIATING"}})
+    assert out == []
+
+
+def test_copy_for_accepts_routed_sms_actions(monkeypatch):
+    src = open(t.__file__).read()
+    assert '("pending","reserved","routed_sms")' in src
+
+
+def test_walked_away_dead_and_cold_deals_are_never_pitched(monkeypatch):
+    rows = [_row(id="a1", deal_id="d1"), _row(id="a2", deal_id="d2", phone="6145559999", phone10="6145559999"),
+            _row(id="a3", deal_id="d3", phone="6145558888", phone10="6145558888")]
+    deals = {"d1": {"stage": "NEGOTIATING", "street": "1 Main St"}, "d2": {"stage": "INQUIRY", "street": "2 Oak St"},
+             "d3": {"stage": "NEGOTIATING", "street": "3 Elm St", "no_wholesalers": True}}
+    monkeypatch.setattr(t.sourcing, "sms_queue_rows", lambda pending_only=False: rows)
+    monkeypatch.setattr(t, "copy_for", lambda row, now: (row["phone"], row["text"]))
+    monkeypatch.setattr(t, "_closed_thread_streets", lambda: {"1 main st"})
+    assert t._desk_pitch_rows(datetime(2026, 12, 11, 17, tzinfo=timezone.utc), set(), set(), deals) == []
+    monkeypatch.setattr(t, "_closed_thread_streets", lambda: None)          # unreadable thread ledger: nothing
+    deals["d1"]["street"] = "9 Pine St"
+    assert t._desk_pitch_rows(datetime(2026, 12, 11, 17, tzinfo=timezone.utc), set(), set(), deals) == []
+
+
+def test_state_gate_blocks_inquiry_only_states(monkeypatch):
+    rows = [_row(id="tx", deal_id="dt", state="TX"), _row(id="oh", deal_id="do", phone="6145559999", phone10="6145559999")]
+    deals = {"dt": {"stage": "NEGOTIATING", "street": "1 A St", "state": "TX"}, "do": {"stage": "NEGOTIATING", "street": "2 B St", "state": "OH"}}
+    monkeypatch.setattr(t.sourcing, "sms_queue_rows", lambda pending_only=False: rows)
+    monkeypatch.setattr(t, "copy_for", lambda row, now: (row["phone"], "Hi there, a deal in ZIP 43211. Buying here?"))
+    out = t._desk_pitch_rows(datetime(2026, 12, 11, 17, tzinfo=timezone.utc), set(), set(), deals)
+    assert [e[1] for e in out] == ["oh"]
+
+
+
+def test_a_salvage_key_reaches_the_conversation_gate_as_salvage():
+    src = open(__import__("engine.sms_gateway", fromlist=["x"]).__file__).read()
+    assert '"salvage" if str(idempotency_key).startswith("salvage-")' in src
+
+
+def test_a_failed_template_step_never_raises_out_of_reply_brain(monkeypatch):
+    from datetime import datetime, timezone
+    from engine import anthropic_client as ac, llm_router, reply_brain, reply_templates
+    monkeypatch.setattr(reply_templates, "ENABLED", True)
+    monkeypatch.setattr(reply_templates, "detect", lambda text, scenario="": "still_available")
+    monkeypatch.setattr(reply_templates, "match", lambda intent, facts: "x")
+    def boom(**kw):
+        raise ac.ApiError("the answer was cut off at max_tokens: discarded", kind="truncated")
+    monkeypatch.setattr(llm_router, "call", boom)
+    assert reply_brain.draft(inbound="Yes it is available", history=[], facts={}, guide="g", now=datetime.now(timezone.utc)) == ""

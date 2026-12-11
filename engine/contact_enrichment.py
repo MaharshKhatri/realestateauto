@@ -1218,13 +1218,16 @@ def _hunter_candidates(data: Any, accept: Callable[[dict[str, Any], str], int | 
 # ======================================================================================================================================
 def find_agent_email(name: str, *, brokerage: str | None = None, office_domain: str | None = None, city: str | None = None,
                      state: str | None = None, phone: str | None = None, dry: bool = False, now: datetime | None = None,
-                     exclude: Iterable[str] = (), want_email: bool = True, want_phone: bool | None = None) -> dict[str, Any]:
+                     exclude: Iterable[str] = (), want_email: bool = True, want_phone: bool | None = None,
+                     roster_domains: Iterable[str] = (), free_only: bool = False) -> dict[str, Any]:
     """{"email", "verdict", "phone", "provenance", "source", "evidence_url", "checked", "spent", "reasons", "phone_source",
     "phone_evidence_url"} for a listing agent (see the module docstring for the waterfall and the rules). `exclude` holds addresses and
     bare domains already known to be no use (the listing's own catch-all domain, an invalid, bounced or stopped address): they are never
     verified again. A team or office name ("The Sample Team") is refused: only a person is searched for.
     `want_phone` (default: when no `phone` is given) keeps looking for a mobile / direct number on the agent's pages after a SAFE address.
-    Never raises; an unexpected error is a reason code ("error:<Exception>")."""
+    `roster_domains` (v7.0c): more office sites the free roster step may read (the listing's own agent-address domain, an office domain
+    learned from another listing of the same brokerage); `free_only` stops after the free roster step (no paid search: the refill's paid
+    lookups for this run are used up). Never raises; an unexpected error is a reason code ("error:<Exception>")."""
     run = _Run(fls._aware(now), bool(dry), provider_caps())
     pool = _Pool(run, exclude)
     wants_phone = (normalize_phone(phone) is None) if want_phone is None else bool(want_phone)
@@ -1233,14 +1236,78 @@ def find_agent_email(name: str, *, brokerage: str | None = None, office_domain: 
         return pool.result()
     try:
         _agent(run, pool, name, brokerage=brokerage, office_domain=office_domain, city=city, state=state, phone=phone,
-               want_email=want_email, want_phone=want_phone)
+               want_email=want_email, want_phone=want_phone, roster_domains=tuple(roster_domains or ()), free_only=bool(free_only))
     except Exception as exc:                                        # noqa: BLE001 - a lookup never stops the caller
         run.note(f"error:{type(exc).__name__}")
     return pool.result()
 
 
+# v7.0b (2026-12-11: Hunter / Serper / Tavily credits ran out): before any paid step, read the listing office's OWN site for the agent's
+# address. A plain request (engine.public_data_enricher's strict robots.txt check, honest User-Agent, per-host pacing) to the site's home
+# page and its usual roster paths; only an address whose local part spells the agent's full name on that office domain or free webmail
+# counts (person_email_problem). Free: no reader, no search credit. Off with ROSTER_FREE=off.
+ROSTER_FREE = os.environ.get("ROSTER_FREE", "on").strip().lower() not in ("0", "off", "false", "no")
+ROSTER_PATHS = ("/agents", "/our-agents", "/team", "/our-team", "/roster", "/")
+ROSTER_PAGES = 3            # pages read per lookup on the office's site
+ROSTER_SECONDS = 25.0
+
+
+ROSTER_SITES = 2            # v7.0c: office sites one lookup may read
+
+
+def roster_sites(office: str, extra: Iterable[str] = ()) -> list[str]:
+    """The office domains the free roster step reads, in order, at most ROSTER_SITES: never free webmail, a portal or a denied site."""
+    out: list[str] = []
+    for raw in (office, *tuple(extra or ())):
+        dom = domain_param(raw) if raw else ""
+        if not dom or dom in fls._FREE_DOMAINS or dom in out or url_problem(f"https://{dom}/"):
+            continue
+        out.append(dom)
+        if len(out) >= ROSTER_SITES:
+            break
+    return out
+
+
+def _roster_pages(run: "_Run", office: str):
+    """(url, text) of up to ROSTER_PAGES allowed, readable pages on the office's own site (30-day cache)."""
+    from engine import public_data_enricher as pde
+    got = 0
+    for path in ROSTER_PATHS:
+        if got >= ROSTER_PAGES or (not run.dry and not run.can_spend()):
+            return
+        url = f"https://{office}{path}"
+        if url_problem(url):
+            return
+        ck = "ce:roster:" + url
+        hit = fls._cached(ck, run.now)
+        if isinstance(hit, dict):
+            if isinstance(hit.get("text"), str) and hit["text"]:
+                got += 1
+                yield url, hit["text"]
+            continue
+        if run.dry:
+            continue
+        try:
+            with pde._scope(ROSTER_SECONDS):
+                resp = pde._fetch("roster:" + office, "GET", url, timeout=10)
+            text = str(getattr(resp, "text", "") or "")[:MAX_PAGE_CHARS]
+        except pde.SourceError as exc:
+            fls._store(ck, {"text": "", "code": exc.code}, run.now)
+            if exc.code == "robots" or exc.code.startswith("http_4"):
+                run.note("roster_refused")
+            continue
+        except Exception as exc:                                    # noqa: BLE001 - a free step never stops a lookup
+            run.note(f"roster_error:{type(exc).__name__}")
+            continue
+        fls._store(ck, {"text": text}, run.now)
+        if text:
+            got += 1
+            yield url, text
+
+
 def _agent(run: _Run, pool: _Pool, name: str, *, brokerage: str | None, office_domain: str | None, city: str | None, state: str | None,
-           phone: str | None, want_email: bool, want_phone: bool | None) -> None:
+           phone: str | None, want_email: bool, want_phone: bool | None, roster_domains: tuple[str, ...] = (),
+           free_only: bool = False) -> None:
     person = re.split(r"\s+[-|/–—]\s+|,", str(name or ""))[0]       # "Quinn Sample, REALTOR" / "Quinn Sample - Samplecrest" -> the name
     if fls._TEAM_NAME.search(person):
         run.note("team_name")                                       # a team or office is no person: no paid search under its name
@@ -1264,6 +1331,23 @@ def _agent(run: _Run, pool: _Pool, name: str, *, brokerage: str | None, office_d
     def accept(entry: dict[str, Any], email: str) -> int | None:
         return pref(email) if person_email_problem(email, first, last, office_domain=office, brokerage=brk) is None else None
 
+    # 0. free: the office's own roster pages (v7.0b); v7.0c: also the listing's own agent-address domain and an office domain learned
+    # from another listing of the same brokerage, and on a domain we can't use (catch-all / excluded) only a webmail address there counts
+    if ROSTER_FREE and want_email:
+        for dom in roster_sites(office, roster_domains):
+            blocked = pool.excluded(dom) or pool.known_catch_all(dom)
+            for url, text in _roster_pages(run, dom):
+                cands = [(pref(e), e, url) for e in emails_in(text)
+                         if person_email_problem(e, first, last, office_domain=dom, brokerage=brk) is None
+                         and not (blocked and _split(e)[1] not in fls._FREE_DOMAINS)]
+                if cands:
+                    run.note("roster_found")
+                    pool.offer(cands, "roster")
+                if done():
+                    return
+    if free_only:
+        run.note("free_only")
+        return
     # 1. Hunter: only for a domain that can still give a SAFE answer (Hunter never searches webmail). With no office domain the finder
     # searches by the brokerage's NAME, which Hunter resolves to the brokerage's own domain: when the caller excluded a domain carrying that
     # brokerage's name or brand (the listing's catch-all domain), a found address there could only be dropped, and Hunter bills a find.

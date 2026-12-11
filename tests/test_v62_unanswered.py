@@ -18,7 +18,7 @@ STREET = "4357 W Philadelphia St"
 def wd(hub, monkeypatch, tmp_path):  # noqa: F811
     monkeypatch.setenv("DESK_STATE_DIR", str(tmp_path / "desk"))
     monkeypatch.setattr(unanswered, "_sms_rows", lambda now, errors: [])
-    monkeypatch.setattr(unanswered, "_voice_rows", lambda now, io, errors: [])
+    monkeypatch.setattr(unanswered, "_voice_rows", lambda now, io, errors, **_k: [])
     monkeypatch.setattr(unanswered.desk_state, "directory", lambda: tmp_path / "desk")
     return hub
 

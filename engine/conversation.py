@@ -58,9 +58,12 @@ UNPROMPTED_PER_DAY = 1
 ANSWER_KINDS = frozenset({"reply", "salvage"})
 COLD_KINDS = frozenset({"cold", "touch1", "touch2", "touch3", "touch4", "cold_opener", "dispo", "sniper"})
 UNPROMPTED_KINDS = frozenset({*COLD_KINDS, "warm_followup", "followup", "pitch", "teaser", "partner_note", "buyer_note", "nudge",
-                              "checkin", "prewarm", "metro_pitch", "blast", "backup_checkin", "buyer_pitch"})
+                              "checkin", "prewarm", "metro_pitch", "blast", "backup_checkin", "buyer_pitch",
+                              "buyer_checkin"})
 BUYER_FOLLOWUP_WAIT = timedelta(hours=48)
 BUYER_PITCHES_PER_DAY = 2          # v6.8: a cash buyer may hear about two different deals a day
+BUYER_CHECKIN_GAP = timedelta(days=6)   # v7.1: a relationship check-in ("what are you buying now?") at most weekly ...
+BUYER_CHECKIN_UNANSWERED = 3            # ... and never a 4th in a row with no reply (engine/buyer_relationships rests them 90 days)
 EXCLUDED_KINDS = frozenset({"alert"})
 
 
@@ -482,7 +485,7 @@ def record(contact: Any, *, channel: str, direction: str, kind: str = "", text: 
         flag = int(annoyed(text))
         status = str(f.pop("status", "") or "")
         from engine import reply_brain
-        _set_name(con, person, reply_brain.signature_name(text), "signature")
+        _set_name(con, person, reply_brain.signature_name(text) or reply_brain.bare_signature_name(text), "signature")
         _set_name(con, person, display_name, "display")
         if key.startswith("e:"):
             from engine import hot_reply_alerts as hra
@@ -699,6 +702,13 @@ def _decide(ps: PersonState, channel: str, kind: str, body: str, prop: str, now:
         if kind == "buyer_pitch":                                   # v6.8: a new deal is news to a buyer: the warm limits are per deal
             bumps = [e for e in bumps if not prop or not e["property"] or e["property"] == prop]
         last_out = ps.last_out["_ts"] if ps.last_out else None
+        if kind == "buyer_checkin":                                 # v7.1: the buyer relationship cadence (engine/buyer_relationships.py):
+            checks = [e for e in bumps if e["kind"] == "buyer_checkin"]  # weekly at most, 3 unanswered in a row, then quiet
+            if len(checks) >= BUYER_CHECKIN_UNANSWERED:
+                return Decision(False, "checkin_unanswered_3")
+            if last_out and now - last_out < BUYER_CHECKIN_GAP:
+                return Decision(False, "checkin_gap_6d", last_out + BUYER_CHECKIN_GAP)
+            bumps = []
         if len(bumps) >= 2:
             return Decision(False, "warm_done")
         if kind == "buyer_pitch":                                   # one pitch + one follow-up per deal, 48 h apart
@@ -744,7 +754,7 @@ def _decide(ps: PersonState, channel: str, kind: str, body: str, prop: str, now:
 def _body_rules(ps: PersonState, kind: str, body: str, prop: str, now: datetime, *, engaged: bool) -> Decision:
     if not body:
         return OK
-    for slot in asked_slots(body):
+    for slot in ([] if kind == "buyer_checkin" else asked_slots(body)):   # v7.1: buy-box questions are tracked by engine/buy_box
         if slot in ps.answered(prop):
             return Decision(False, f"reask:{slot}")
         asks = ps.asks(prop, slot)
@@ -924,6 +934,40 @@ def next_step(contact: Any, property: str = "", now: datetime | None = None, *, 
             continue
         return question
     return ""
+
+
+GREETING_REPAIR = True        # v7.0: fix a "Hi there," / brokerage greeting from what we know instead of refusing the send (tests pin it off)
+_GREETING = re.compile(r"^(\s*(?:Hi|Hello|Hey|Dear))(?:[ \t]+([^\n,]*?))?[ \t]*,", re.I)
+
+
+def repair_greeting(contact: Any, body: str, *, texts: Any = (), stored: str = "", display: str = "", extra_contacts: Any = ()) -> str:
+    """The opening "Hi <x>," made right (2026-12-11 audit: 8 of 40 pool threads got "Hi there," with a known name; others "Hi Cordovarealty,"
+    or "Hi C. Realty Team," when the agent signs "William"). When <x> is "there", a brokerage, a team or anything that is not a person's first
+    name, and the person's first name is known (the latest signature in `texts`, a bare signed name, the conversation memory, the stored
+    contact or a person-like display name), the greeting becomes "Hi <first>,". With nothing known, a non-person name becomes "there". A
+    person's name already in the greeting is never changed. Never raises: an unreadable memory leaves the body as it was."""
+    text = str(body or "")
+    if not GREETING_REPAIR:
+        return text
+    m = _GREETING.match(text)
+    if not m:
+        return text
+    from engine import reply_brain
+    current = (m.group(2) or "").strip()
+    if current and current.casefold() != "there" and reply_brain.clean_name(current) and not re.search(r"(?i)\bteam\b", current):
+        return text
+    known = reply_brain.thread_first_name(texts, stored=stored, display=display)
+    if not known and contact:
+        try:
+            known = best_first_name(contact, *[c for c in (extra_contacts or ()) if c])
+        except Exception:                                                 # noqa: BLE001
+            known = ""
+    known = reply_brain.clean_name(known) if known else ""
+    if known:
+        return f"{m.group(1)} {known}," + text[m.end():]
+    if current and current.casefold() != "there" and not re.search(r"(?i)\bteam\b", current):
+        return f"{m.group(1)} there," + text[m.end():]
+    return text
 
 
 def best_first_name(contact: Any, *extra: Any) -> str:

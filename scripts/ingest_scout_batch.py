@@ -169,7 +169,7 @@ WHY_ZIP = "ZIP does not belong to a state the desk operates in"
 WHY_FLAG = "risk flag blocks contact (do not contact / do not call / hard pass / no contact): never contact"
 WHY_REHAB = "rehab missing (a rehab estimate above zero is required)"
 DEFAULT_ASK_CAP = 900000.0
-DEFAULT_MIN_SPREAD = 5000.0
+DEFAULT_MIN_SPREAD = 1000.0
 EMAIL_RE = re.compile(r"^[^@\s,;<>]+@[^@\s,;<>]+\.[^@\s,;<>]+$")
 _SCRUB_EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 # any ten digits with at most separators / a parenthesis between the groups: "(813)555-0100", "813/555/0100", "813 5550100"

@@ -94,9 +94,11 @@ DONE_ITEM_STATUSES = frozenset({"sent", "dead", "done", "removed", "killed"})
 # public-disclosure spillover markets.
 DEFAULT_MARKET_TIERS = {"cincinnati": 1, "columbus": 1, "indianapolis": 1,
                         "cleveland": 2, "akron": 2, "dayton": 2, "milwaukee": 2, "detroit": 2,
-                        "memphis": 3, "birmingham": 3}
+                        "memphis": 3, "birmingham": 3,
+                        "pontiac": 3, "macomb_south": 3, "wayne_suburbs": 3, "lansing": 3, "flint": 3, "toledo": 3, "youngstown": 3, "canton": 3, "fort_wayne": 3, "south_bend": 3, "elkhart": 3, "gary": 3, "chattanooga": 3, "knoxville": 3, "montgomery": 3, "mobile": 3, "huntsville": 3}
 DEFAULT_MARKET_STATES = {"cincinnati": "OH", "columbus": "OH", "indianapolis": "IN", "cleveland": "OH", "akron": "OH", "dayton": "OH",
-                         "milwaukee": "WI", "detroit": "MI", "memphis": "TN", "birmingham": "AL"}
+                         "milwaukee": "WI", "detroit": "MI", "memphis": "TN", "birmingham": "AL",
+                         "pontiac": "MI", "macomb_south": "MI", "wayne_suburbs": "MI", "lansing": "MI", "flint": "MI", "toledo": "OH", "youngstown": "OH", "canton": "OH", "fort_wayne": "IN", "south_bend": "IN", "elkhart": "IN", "gary": "IN", "chattanooga": "TN", "knoxville": "TN", "montgomery": "AL", "mobile": "AL", "huntsville": "AL"}
 # A market tier is a whole number 1-9 (the policy loader allows engine.quant_pricing.MARKET_TIERS, today 1-3); a tier N market scores
 # the weight "tier<N>_market", 0 when the settings carry none, so a tier this module has no weight for never breaks a score.
 MAX_MARKET_TIER = 9
@@ -797,6 +799,9 @@ def _band_of(score: int, bands: dict[str, float]) -> str:
     return "D"
 
 
+LOCKED_BUYER_POINTS = 15     # v7.1: a tier A / B buyer's locked box fits the house (half for a tier C box)
+
+
 def score(c: dict[str, Any], *, buyer_density: dict[str, int] | None = None, policy: dict[str, Any] | None = None,
           now: datetime | None = None) -> dict[str, Any]:
     """{"score": 0-100, "boost": the same number, "tier": "A" | "B" | "C" | "D", "reasons": ["+20 price: ...", ...], "parts": {component:
@@ -899,6 +904,17 @@ def score(c: dict[str, Any], *, buyer_density: dict[str, int] | None = None, pol
     key, tier = market_of(c, pol)
     if tier is not None:
         put("market", w.get(f"tier{tier}_market", 0), f"a Tier-{tier} market ({key})")
+    # v7.1 reverse wholesaling: a buyer's LOCKED buy box already fits this house (engine/reverse_wholesale)
+    if LOCKED_BUYER_POINTS:
+        try:
+            from engine import reverse_wholesale
+            matched = reverse_wholesale.match(c, now or datetime.now(timezone.utc), locked=reverse_wholesale.locked_cached())
+        except Exception:                                       # noqa: BLE001 - never breaks the score
+            matched = []
+        if matched:
+            strong = [m for m in matched if m["tier"] in reverse_wholesale.LINED_UP_TIERS]
+            put("locked_buyer", LOCKED_BUYER_POINTS if strong else LOCKED_BUYER_POINTS // 2,
+                f"{len(matched)} locked buy box(es) fit it ({len(strong)} tier A / B)")
     # penalties
     if f["retail"]:
         put("retail", w["retail"], "retail wording with no distress word: " + "; ".join(f["retail"][:3]))

@@ -17,7 +17,8 @@ from datetime import datetime, timedelta
 from typing import Any
 
 SUPPLY_DAYS = 3.0
-ALARM_DAYS = 1.0
+ALARM_DAYS = 3.0                # 2026-12-11 (coordinator): alarm under 3 sending days (was 1)
+BUYER_ALARM = True              # 2026-12-11: the same alarm names every live-deal metro under 10 contactable buyers
 FLOOR = 350                     # the orchestrator's old deal floor stays the minimum
 
 
@@ -55,19 +56,44 @@ def summary(fresh: int, capacity: int) -> dict[str, Any]:
             "alarm_days": ALARM_DAYS, "low": capacity > 0 and fresh < ALARM_DAYS * capacity}
 
 
+def buyer_shortages(now: datetime) -> list[str]:
+    """Live-deal metros under buyer_targets.PRIORITY_FLOOR (10) contactable buyers, fewest first ("Akron: 3 buyers"). Unreadable = []."""
+    if not BUYER_ALARM:
+        return []
+    try:
+        from engine import buyer_targets
+        rows = buyer_targets.priority_metros(now) or []
+    except Exception:                                                     # noqa: BLE001
+        return []
+    out = []
+    for row in rows:
+        if isinstance(row, dict):
+            out.append(f"{row.get('metro')}: {row.get('have', '?')} buyers")
+        else:
+            out.append(str(row))
+    return out
+
+
 def alarm(sup: dict[str, Any], now: datetime) -> bool:
-    """One [SUPPLY-LOW] per half day (Eastern) while fresh supply is under ALARM_DAYS of capacity."""
-    if not sup.get("low"):
+    """One [SUPPLY-LOW] per half day (Eastern) while fresh supply is under ALARM_DAYS of capacity, or a live-deal metro is short of
+    buyers; the body names exactly what is short."""
+    short = buyer_shortages(now)
+    if not sup.get("low") and not short:
         return False
     from engine import desk_alerts
     na = _na()
     local = now.astimezone(na.ET)
     slot = f"{local:%Y-%m-%d} {'AM' if local.hour < 12 else 'PM'}"
-    body = (f"Fresh never-e-mailed leads: {sup['fresh']} = {sup['days']} sending days at {sup['daily_capacity']} cold e-mails a day "
-            f"(alarm under {ALARM_DAYS:g} day, target {SUPPLY_DAYS:g} days = {sup['target']}).\n"
-            "The capacity orchestrator keeps refilling within its budgets. Drop a [ROUTINE-LEADS] research mail or a scout pack to add more.\n"
-            f"Check: {slot}")
-    return bool(desk_alerts.emit("SUPPLY-LOW", f"{sup['fresh']} fresh leads ({sup['days']} days)", body))
+    parts = []
+    if sup.get("low"):
+        parts.append(f"Fresh never-e-mailed leads: {sup['fresh']} = {sup['days']} sending days at {sup['daily_capacity']} cold e-mails a day "
+                     f"(alarm under {ALARM_DAYS:g} days, target {SUPPLY_DAYS:g} days = {sup['target']}). Drop a [ROUTINE-LEADS] mail or "
+                     "add rows to the Duet Sellers sheet.")
+    if short:
+        parts.append("Live-deal metros under 10 buyers: " + "; ".join(short) + ". Add buyers to the Duet Buyers sheet for these cities.")
+    body = "\n".join(parts) + f"\nCheck: {slot}"
+    title = (f"{sup['fresh']} fresh leads ({sup['days']} days)" if sup.get("low") else "seller supply OK") + (f"; {len(short)} metros short of buyers" if short else "")
+    return bool(desk_alerts.emit("SUPPLY-LOW", title, body))
 
 
 def line(orch: dict[str, Any]) -> str:

@@ -114,6 +114,10 @@ def enabled(now: datetime | None = None) -> bool:
         return False
 
 
+MIN_TEXT_TOKENS = 1500    # v7.2 (Dec 11 [SELF-HEAL]: redraft_api_truncated x18): adaptive thinking shares max_tokens with the answer, so a
+MIN_SCHEMA_TOKENS = 2400  # 400-1200 cap discarded paid drafts; every redraft call gets at least these, and asks for low effort
+REDRAFT_EFFORT = "low"
+MAX_TRUNCATIONS = 2       # v7.2: two cut-off drafts in one loop end it (the third model would be cut off too, and Sonnet costs 5x)
 TRUNCATION_RETRY = True   # v6.8 (Dec 10, Gipsy: "redraft api:truncated" ended the loop): a cut-off draft moves to the next model
 
 
@@ -137,6 +141,7 @@ def run(*, first_reasons: Iterable[str], attempt: Callable[[str, str, int], Any]
         out.error = "disabled"
         return out
     last = list(out.reasons)
+    cut = 0
     for i, model in enumerate(model_ids or models()):
         out.attempts = i + 1
         try:
@@ -147,6 +152,9 @@ def run(*, first_reasons: Iterable[str], attempt: Callable[[str, str, int], Any]
         except (ac.ApiError, OSError, ValueError, KeyError, TypeError) as exc:
             out.error = "api:" + str(getattr(exc, "kind", "") or type(exc).__name__)
             if TRUNCATION_RETRY and getattr(exc, "kind", "") in ("truncated", "max_tokens"):
+                cut += 1
+                if cut >= MAX_TRUNCATIONS:
+                    break
                 last = list(last) + ["the reply was cut off: write it in 1 to 3 short sentences"]   # v6.8: try the next model
                 continue
             break
@@ -170,6 +178,9 @@ def call(*, system: Any, user: str, model: str, group: str, now: datetime | None
     kw: dict[str, Any] = {"data_class": data_class} if data_class is not None else {}
     if transport is not None:
         kw["transport"] = transport
+    if REDRAFT_EFFORT:
+        kw["effort"] = REDRAFT_EFFORT
+    max_tokens = max(int(max_tokens or 0), MIN_SCHEMA_TOKENS if schema is not None else MIN_TEXT_TOKENS)
     return llm_router.call(job=JOB, group=group, system=system, messages=[{"role": "user", "content": user}], max_tokens=max_tokens,
                            schema=schema, timeout=timeout, retries=0, now=now, allow_provider_fallbacks=False, force_provider="anthropic",
                            force_model=model, validate=schema is None, **kw)

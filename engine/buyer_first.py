@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import logging
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -71,6 +72,9 @@ def _stage_at_least(deal: dict[str, Any], stage: str) -> bool:
     return _STAGES.index(current) >= _STAGES.index(stage)
 
 
+REVERSE_READY = True          # v7.1: deal["reverse"]["lined_up"] (engine/reverse_wholesale) makes a deal buyer-ready
+
+
 def ready_reason(deal: dict[str, Any]) -> str:
     """Why this deal needs buyers now ("" = not yet). Pure: reads the deal record only."""
     from engine import buyer_shortlist, buyer_targets
@@ -92,6 +96,8 @@ def ready_reason(deal: dict[str, Any]) -> str:
         if ceiling and floor <= ceiling + READY_WITHIN:
             return "seller_floor_within_reach"
         return ""                                                     # a floor above our reach (or no ceiling to judge it): not yet
+    if REVERSE_READY and ceiling and isinstance(deal.get("reverse"), dict) and deal["reverse"].get("lined_up"):
+        return "buyer_lined_up"                                       # v7.1: a tier A / B buyer's locked buy box already fits this house
     if deal_ledger.offers_made(deal) and _stage_at_least(deal, "CONDITION_KNOWN"):
         return "offer_in_writing"
     if ceiling and deal.get("make_an_offer"):
@@ -144,6 +150,36 @@ def real_buyer(buyer: dict[str, Any]) -> bool:
         return False
     return bool(buyer_shortlist.buyer_evidence(buyer) or buyer.get("replied_before") or buyer.get("buy_box")
                 or buyer.get("box") or buyer.get("last_purchase"))
+
+
+_METRO_MEMO: dict[tuple[str, str, str], tuple[float, frozenset[str]]] = {}
+METRO_MEMO_SECONDS = 300
+
+
+def metro_real_buyers(deal: dict[str, Any]) -> int:
+    """v6.9: real cash buyers on file for the deal's metro (registry rows matching its city or ZIP that pass `real_buyer`, plus buyers
+    qualified on this deal). Memoized 5 minutes per metro (the negotiators ask on every draft)."""
+    import time
+    from engine import buyer_targets
+    city, state = buyer_targets.metro_key(deal or {})
+    zipcode = str((deal or {}).get("zip") or "")[:5]
+    key = (city.lower(), state, zipcode)
+    hit = _METRO_MEMO.get(key)
+    if hit and time.monotonic() - hit[0] < METRO_MEMO_SECONDS:
+        seen = set(hit[1])
+    else:
+        zips = {zipcode} if zipcode else set()
+        seen = set()
+        for buyer in buyer_targets.registry():
+            email = str(buyer.get("email") or buyer.get("id") or "").lower()
+            if not email or email in seen or not buyer_targets._matches(buyer, city, zips):
+                continue
+            if real_buyer(buyer):
+                seen.add(email)
+        _METRO_MEMO[key] = (time.monotonic(), frozenset(seen))
+    own = {str(who).lower() for who, b in ((deal or {}).get("buyers") or {}).items()
+           if isinstance(b, dict) and b.get("qualified") and not b.get("withdrawn") and "@" in str(who)}
+    return len(seen | own)
 
 
 def coverage(deal_key: str, deal: dict[str, Any], now: datetime) -> dict[str, Any]:
@@ -283,6 +319,49 @@ def confirmed_alerts(now: datetime) -> int:
 
 
 # -- 5. the inspection clock ---------------------------------------------------------------------------------------------------------
+def _packet_emd(deal: dict) -> int:
+    """The EMD written into the deal's generated contract packet (state/packets/<id>/manifest.json facts.emd), matched by deal id or by
+    the house number + first street word in the folder name."""
+    import json
+    street = str(deal.get("street") or "").lower().split()
+    want = {str(deal.get("id") or "").lower()}
+    slug = "-".join(street[:2]) if len(street) >= 2 else ""
+    for root in (Path("state") / "packets", Path("contracts")):
+        if not root.is_dir():
+            continue
+        for manifest in sorted(root.glob("*/manifest.json")):
+            folder = manifest.parent.name.lower()
+            if folder not in want and not (slug and slug in folder):
+                continue
+            try:
+                facts = json.loads(manifest.read_text(encoding="utf-8")).get("facts") or {}
+                value = int(float(facts.get("emd") or 0))
+            except (OSError, ValueError, TypeError):
+                continue
+            if value > 0:
+                return value
+    return 0
+
+
+def deal_emd(key: str, deal: dict) -> tuple[int, str]:
+    """v7.2 (Dec 11: the Hamilton hint said --amount 250; the signed contract and the title receipt say $500): the deposit actually agreed:
+    the deal's own facts, else the generated contract packet, else the policy amount for the accepted price."""
+    f = deal.get("facts") or {}
+    for field in ("emd_amount", "emd_paid", "earnest_money"):
+        value = int(_amount(f.get(field) or deal.get(field)) or 0)
+        if value > 0:
+            return value, f"the deal record ({field})"
+    if value := _packet_emd({**deal, "id": deal.get("id") or key}):
+        return value, "the signed contract packet"
+    try:
+        from engine import money_safety
+        price = _amount(deal.get("accepted_price") or f.get("price_floor"))
+        return int(money_safety.emd_for(price) if price else money_safety.EARNEST_UNDER), "the policy default (no amount on file)"
+    except Exception:                                                   # noqa: BLE001
+        return 250, "the policy default (no amount on file)"
+
+
+
 def inspection_clock(now: datetime) -> int:
     from engine import buyer_shortlist, buyer_targets, desk_alerts
     on_file = buyer_targets._inspection_days_left(now)
@@ -303,10 +382,12 @@ def inspection_clock(now: datetime) -> int:
                        if (accepted + timedelta(days=i)).astimezone(ET).weekday() < 5)
             est = f" Estimated from the acceptance date: about {max(0, 10 - days)} of 10 inspection business days left."
         short = "".join(ch for ch in key if ch.isalnum() or ch in "-_")[:24]
+        emd, emd_src = deal_emd(key, deal)
         body = (f"{name}: the seller side is accepted / under contract but no escrow is on file, so the inspection deadline, the "
                 f"Day-8 cancel notice and the EMD cap are not running.{est}\n\n"
                 "Start the clock (effective date = the day the fully signed agreement was delivered):\n"
-                f"  python -m engine.emd_tracker --open {short} --amount 1000 --effective YYYY-MM-DD\n")
+                f"  python -m engine.emd_tracker --open {short} --amount {emd} --effective YYYY-MM-DD\n"
+                f"(EMD ${emd:,} from {emd_src}; check it against the title company's EMD receipt before you run it.)\n")
         desk_alerts.emit("INSPECTION-CLOCK", f"{name}: inspection clock not on file ({today})"[:140], body)
         with desk_state.edit(deal_ledger.path(), {"deals": {}}) as doc:
             if row := doc["deals"].get(key):

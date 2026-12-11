@@ -213,7 +213,8 @@ def _profiles() -> dict[str, StateProfile]:
     return out
 
 
-DEFAULT_FEE_LADDER = (25000.0, 20000.0, 15000.0, 10000.0, 5000.0)
+DEFAULT_FEE_LADDER = (25000.0, 20000.0, 15000.0, 10000.0, 5000.0, 2500.0, 1000.0)
+MIN_FEE_OVERRIDE: float | None = None    # v7.1: tests pin the pre-v7.1 $5,000 floor here; production reads deal_floors.min_spread ($1,000)
 # (ARV below, the end buyer's minimum profit); None = no ceiling. The operator's numbers, 2026-11-19.
 DEFAULT_PROFIT_TIERS: tuple[tuple[float | None, float], ...] = ((200000.0, 20000.0), (300000.0, 25000.0),
                                                                 (500000.0, 35000.0), (None, 45000.0))
@@ -222,7 +223,7 @@ DEFAULT_PROFIT_TIERS: tuple[tuple[float | None, float], ...] = ((200000.0, 20000
 def floors() -> dict[str, float]:
     """The operator's scalar deal floors for verify_deal (config/state_profiles.yaml `deal_floors`). The fee ladder and the
     ARV-scaled profit tiers have their own readers: `fee_ladder()` and `profit_floor(arv)`."""
-    base = {"min_roi": 0.18, "min_spread": 5000.0, "arv_to_ask_max": 1.6, "min_comps": 3, "thin_comps": 3,
+    base = {"min_roi": 0.18, "min_spread": 1000.0, "arv_to_ask_max": 1.6, "min_comps": 3, "thin_comps": 3,
             "thin_arv_as_cash_spec": 1.0}
     for k, v in (_raw().get("deal_floors") or {}).items():
         if k in base:
@@ -232,6 +233,8 @@ def floors() -> dict[str, float]:
                 continue
             if math.isfinite(f):
                 base[k] = f
+    if MIN_FEE_OVERRIDE is not None:
+        base["min_spread"] = float(MIN_FEE_OVERRIDE)
     return base
 
 

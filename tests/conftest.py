@@ -360,9 +360,144 @@ def _pre_v68_defaults(request):
     mp.setattr(offer_ladder, "OFFER_CONTEXT", False)
     mp.setattr(sms_gateway, "MALFORMED_ONCE_A_DAY", False)
     mp.setattr(sms_reply_digest, "ENABLED", False)
+    from engine import sms_safe
+    mp.setattr(sms_safe, "AUTO_PRICED", False)          # v6.8c: older fixtures keep the [APPROVE-REPLY] priced draft
     from engine import money_safety
     mp.setattr(money_safety, "QUIET_UNTIL_ACCEPTED", False)   # v6.8: the double-close mail waits for an acceptance
     mp.setattr(text_rules, "ACK_FALLBACK", False)             # v6.8: a promise gets a short ack first
+    yield
+    mp.undo()
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _pre_v69_defaults(request):
+    """v6.9 (2026-12-11 audit): ask-only ceilings are capped, buyer-first pricing opens on evidence (comps + 5 real metro buyers), and the
+    deadline-aware dispo ladder runs. Older fixtures keep the v6.8 numbers; tests/test_v69_* run the rules live."""
+    if request.module.__name__.rpartition(".")[2].startswith("test_v69_"):
+        yield
+        return
+    from engine import deal_ledger, dispo_ladder, offer_ladder
+    mp = pytest.MonkeyPatch()
+    mp.setattr(offer_ladder, "EVIDENCE_CAP", False)
+    mp.setattr(deal_ledger, "BUYER_FIRST_MODE", "strict")
+    mp.setattr(dispo_ladder, "ENABLED", False)
+    yield
+    mp.undo()
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _pre_v70b_defaults(request):
+    """v7.0b: the e-mail verifier's free syntax + DNS precheck. Older fixtures use invented domains a live DNS look would call dead;
+    tests/test_v70b_* run it live (with DNS stubbed); same for the free office-roster read."""
+    if request.module.__name__.rpartition(".")[2].startswith(("test_v70b_", "test_v70c_")):
+        yield
+        return
+    from engine import contact_enrichment, email_verifier, routine_ingest
+    mp = pytest.MonkeyPatch()
+    mp.setattr(routine_ingest, "TO_REGISTRY", False)
+    mp.setattr(email_verifier, "PRECHECK", False)
+    mp.setattr(contact_enrichment, "ROSTER_FREE", False)
+    yield
+    mp.undo()
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _pre_v70c_defaults(request):
+    """v7.0c: the spillover reserve and rotation, the free contact fallback, retired unsendable buyer pitches, the shortlist re-blast and the
+    staging fit check. Older fixtures pin the v7.0b behavior; tests/test_v70c_* run the new rules."""
+    if request.module.__name__.rpartition(".")[2].startswith("test_v70c_"):
+        yield
+        return
+    from engine import anthropic_dispo_brain, buyer_shortlist, desk_dispatch, free_lead_sourcing
+    mp = pytest.MonkeyPatch()
+    mp.setattr(free_lead_sourcing, "SPILLOVER_RESERVE", 0.0)
+    mp.setattr(free_lead_sourcing, "SPILLOVER_ROTATE", False)
+    mp.setattr(free_lead_sourcing, "FREE_CONTACT_FALLBACK", False)
+    mp.setattr(desk_dispatch, "RETIRE_UNSENDABLE", False)
+    mp.setattr(buyer_shortlist, "REBLAST", False)
+    mp.setattr(buyer_shortlist, "FIT_VERSION", 0)
+    mp.setattr(anthropic_dispo_brain, "STAGE_FIT_CHECK", False)
+    mp.delenv("SPILLOVER_RESERVE", raising=False)
+    yield
+    mp.undo()
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _pre_v70d_defaults(request):
+    """v7.0d: the spillover hold inside the rolling provider window, spillover-first on alternate runs, duplicate-heavy ZIPs skipped and the
+    priority buyer round. Older fixtures pin the v7.0c behavior; tests/test_v70d_* run the new rules."""
+    if request.module.__name__.rpartition(".")[2].startswith("test_v70d_"):
+        yield
+        return
+    from engine import free_lead_sourcing
+    mp = pytest.MonkeyPatch()
+    mp.setattr(free_lead_sourcing, "SPILLOVER_DAY_SHARE", 0.0)
+    mp.setattr(free_lead_sourcing, "SPILLOVER_ALTERNATE", False)
+    mp.setattr(free_lead_sourcing, "DUP_SKIP", False)
+    mp.delenv("SPILLOVER_DAY_SHARE", raising=False)
+    yield
+    mp.undo()
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _pre_v70e_defaults(request):
+    """v7.0e: open negotiations count toward buyer priority, deals group under their pilot market, approval-queue replies count, and a
+    lower-priority buyer round runs for seller-sourcing metros. Older fixtures pin v7.0d; tests/test_v70e_* run the new rules."""
+    if request.module.__name__.rpartition(".")[2].startswith("test_v70e_"):
+        yield
+        return
+    from engine import buyer_targets
+    mp = pytest.MonkeyPatch()
+    mp.setattr(buyer_targets, "METRO_BY_MARKET", False)
+    mp.setattr(buyer_targets, "NEGOTIATION_SIGNALS", False)
+    mp.setattr(buyer_targets, "APPROVAL_DEALS", False)
+    try:
+        import importlib
+        import sys
+        from pathlib import Path
+        scripts = str(Path(__file__).resolve().parents[1] / "scripts")
+        if scripts not in sys.path:
+            sys.path.insert(0, scripts)
+        mp.setattr(importlib.import_module("capacity_orchestrator"), "SOURCING_ROUND", False)
+    except Exception:                                                # noqa: BLE001 - a module that can't load has nothing to pin
+        pass
+    yield
+    mp.undo()
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _pre_v71_defaults(request):
+    """v7.1 reverse wholesaling: stated buy boxes, the buyer check-in cadence, locked-box markets and ZIPs first, the locked-buyer
+    score, the lined-up-buyer cap and READY trigger, and the $1,000 fee floor. Older fixtures pin v7.0e (the $5,000 floor, all off);
+    tests/test_v71_* run the new rules."""
+    if request.module.__name__.rpartition(".")[2].startswith("test_v71_"):
+        yield
+        return
+    mp = pytest.MonkeyPatch()
+    from engine import (buyer_first, buyer_relationships, close_probability, deal_ledger, dispo_ladder, free_lead_sourcing,
+                        offer_ladder, offer_math, reverse_wholesale, state_rules)
+    mp.setattr(buyer_relationships, "ENABLED", False)
+    mp.setattr(reverse_wholesale, "ENABLED", False)
+    mp.setattr(free_lead_sourcing, "REVERSE_MARKETS", False)
+    mp.setattr(free_lead_sourcing, "LOCKED_ZIPS_FIRST", False)
+    mp.setattr(close_probability, "LOCKED_BUYER_POINTS", 0)
+    mp.setattr(offer_ladder, "REVERSE_CAP", False)
+    mp.setattr(buyer_first, "REVERSE_READY", False)
+    mp.setattr(offer_ladder, "FEE_FLOOR", 5_000)
+    mp.setattr(deal_ledger, "FEE_FLOOR", 5_000)
+    mp.setattr(dispo_ladder, "FEE_FLOOR", 5_000)
+    mp.setattr(offer_math, "MIN_BUYOUT_FEE", 5_000)
+    mp.setattr(state_rules, "MIN_FEE_OVERRIDE", 5_000)
+    try:
+        import importlib
+        import sys
+        from pathlib import Path
+        scripts = str(Path(__file__).resolve().parents[1] / "scripts")
+        if scripts not in sys.path:
+            sys.path.insert(0, scripts)
+        mp.setattr(importlib.import_module("national_autopilot"), "RELATIONSHIP_SLOT", False)
+    except Exception:                                                # noqa: BLE001 - a module that can't load has nothing to pin
+        pass
     yield
     mp.undo()
 
@@ -377,5 +512,43 @@ def _pre_v67_defaults(request):
     from engine import listing_media
     mp = pytest.MonkeyPatch()
     mp.setattr(listing_media, "ENABLED", False)
+    yield
+    mp.undo()
+
+
+@pytest.fixture(autouse=True)
+def _pre_fee_floor_1211(request):
+    """2026-12-11 (operator: any positive fee counts): the fee floor dropped from $5,000 to $1,000 (deal_ledger / offer_ladder /
+    dispo_ladder FEE_FLOOR, state_profiles deal_floors.min_spread and fee_ladder, the ingester default). Older fixtures pin the
+    $5,000 floor; tests/test_v70f_* and every later version run the new one."""
+    if request.module.__name__.rpartition(".")[2].startswith(("test_v70f_", "test_v71", "test_v72", "test_v73", "test_v74")):
+        yield
+        return
+    from engine import deal_ledger, dispo_ladder, offer_ladder, state_rules
+    mp = pytest.MonkeyPatch()
+    for mod in (deal_ledger, offer_ladder, dispo_ladder):
+        mp.setattr(mod, "FEE_FLOOR", 5_000)
+    mp.setattr(state_rules, "DEFAULT_FEE_LADDER", (25000.0, 20000.0, 15000.0, 10000.0, 5000.0))
+    from engine import supply
+    mp.setattr(supply, "ALARM_DAYS", 1.0)
+    mp.setattr(supply, "BUYER_ALARM", False)
+    cached = state_rules._raw()
+    floors = dict(cached.get("deal_floors") or {})
+    floors["min_spread"] = 5000
+    if floors.get("fee_ladder"):
+        floors["fee_ladder"] = [f for f in floors["fee_ladder"] if float(f) >= 5000]
+    mp.setitem(cached, "deal_floors", floors)
+    from engine import free_lead_sourcing
+    mp.setattr(free_lead_sourcing, "FALLBACK_MIN_SPREAD", 5000)
+    try:
+        import importlib
+        import sys
+        from pathlib import Path
+        scripts = str(Path(__file__).resolve().parents[1] / "scripts")
+        if scripts not in sys.path:
+            sys.path.insert(0, scripts)
+        mp.setattr(importlib.import_module("ingest_scout_batch"), "DEFAULT_MIN_SPREAD", 5000.0)
+    except Exception:                                                # noqa: BLE001
+        pass
     yield
     mp.undo()

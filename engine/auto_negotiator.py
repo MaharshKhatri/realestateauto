@@ -628,6 +628,20 @@ class ThreadIndex:
         base = next(iter(hits.values())) if len(hits) == 1 else {"street": "", "state": "", "track": "deal"}
         return {**base, "notice": True, "match": "notice_body" if len(hits) == 1 else "notice_unmatched"}
 
+    def might_relate(self, info: dict[str, Any]) -> bool:
+        """From headers alone (no body downloaded): could this message belong to one of our threads? A known sender, one of our Message-IDs
+        in In-Reply-To / References, or a street we wrote about in the subject. Used to skip downloading every other body (v7.0: the
+        unanswered scan downloaded the primary inbox's every non-bulk body and never finished)."""
+        sender = str(info.get("sender") or "")
+        if sender and self.knows(sender):
+            return True
+        refs = f"{info.get('in_reply_to') or ''} {info.get('references') or ''}"
+        if any(mid in self.by_mid for mid in re.findall(r"<[^<>\s]+>", refs)):
+            return True
+        subject = str(info.get("subject") or "")
+        na = _na()
+        return any(na.street_in(subject, key) for key in self.streets if key)
+
     def relate(self, inb: Inbound) -> dict[str, Any] | None:
         """Resolve authoritative headers and exact subjects before considering a named property."""
         if (note := self.notice(inb)) is not None:
@@ -1435,6 +1449,8 @@ def send_reply(inb: Inbound, body: str, *, io: Any, st: dict[str, Any], idx: Thr
         return ReplyResult(False, problems=["a transaction-platform notice (dotloop): no answer goes to it"])
     body = _na().hc.strip_reply_footer(body)          # drafts queued earlier still hold the old footer
     body = _na().hc.sanitize_greeting(body)           # v6.0 item 11: "Hi <<<," -> "Hi there,"
+    body = conversation.repair_greeting(inb.sender, body, texts=[inb.text], stored=str((rec or {}).get("agent_name") or ""),
+                                        display=inb.sender_name, extra_contacts=[(rec or {}).get("agent_phone") or ""])   # v7.0
     if auto and (rec or {}).get("track") != "partner":   # v6.7: never ask for photos / a video the listing already shows (operator sends untouched)
         body = scrub_media_asks(body, rec, inb, state)
     if auto and (scenario in {"AUTO_QUAL", "ROUTINE"} or scenario.startswith("TIER1_")):
@@ -1651,6 +1667,11 @@ def inbound_from_approval(item: dict[str, Any]) -> Inbound:
 
 
 # -- the run: read, classify, queue or schedule, send what is due ----------------------------------------------------------------------
+# 2026-12-11: the primary's 45-day Sent read (2,100+ messages, mostly our own digests) takes ~66 s, so every inbox page that waits on it
+# hit the old 60-second wait and the primary was "unreadable" all morning (no e-mail reply was read or answered). Env AUTO_NEG_FETCH_SECONDS.
+FETCH_SECONDS = max(30, int(os.environ.get("AUTO_NEG_FETCH_SECONDS", "180") or 180))
+
+
 def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dict[str, Any]], partners: list[dict[str, Any]] | None = None,
              rng: random.Random | None = None, days: int = LOOKBACK_DAYS, sweep: bool = False, drain: bool = False) -> dict[str, Any]:
     """Read both folders of every configured mailbox and return per-pass counts."""
@@ -1756,7 +1777,7 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
         if hasattr(io, "pending_cursors"):
             sent_pages = {mb: pool.submit(io.sent_messages, mb, days=45) for mb in io.accounts}
         jobs = {pool.submit(fetch_page, pair): pair for pair in pairs}
-        ready, _ = wait(jobs, timeout=60)
+        ready, _ = wait(jobs, timeout=FETCH_SECONDS)
         for job, (mb, folder) in jobs.items():
             pages.append(job.result() if job in ready else (mb, folder, [], [], TimeoutError()))
     finally:

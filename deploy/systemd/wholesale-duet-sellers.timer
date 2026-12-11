@@ -1,0 +1,13 @@
+[Unit]
+Description=Import the Duet Sellers sheet at 7:30 AM (after Duet's 7:13 run), 10:00 AM and 1:00 PM ET
+
+[Timer]
+OnCalendar=*-*-* 07:30:00 America/New_York
+OnCalendar=*-*-* 10:00:00 America/New_York
+OnCalendar=*-*-* 13:00:00 America/New_York
+Persistent=true
+AccuracySec=1min
+Unit=wholesale-duet-sellers.service
+
+[Install]
+WantedBy=timers.target

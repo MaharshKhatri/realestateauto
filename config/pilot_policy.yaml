@@ -29,8 +29,9 @@ emd:
 
 # Our net wholesale fee: never below `floor`; the target is target_share_of_buyer_max x the end buyer's maximum,
 # held inside target_low .. target_high (engine/offer_math.dec2026_dual_exit).
+# operator 2026-12-11: any positive fee counts (floor was 2,500).
 fees:
-  floor: 2500
+  floor: 1000
   target_low: 3500
   target_high: 8000
   target_share_of_buyer_max: 0.05
@@ -172,6 +173,165 @@ markets:
     county: Jefferson
     fips: "01073"
     zips: ["35204", "35206", "35207", "35208", "35211", "35218", "35221", "35234"]
+    price: *tier3_price
+    min_dom: *tier3_min_dom
+    units: *pilot_units
+  # v7.0b (2026-12-11, the coordinator's supply data: the refill pulled 1,394 listings in the live markets and added 0, because 1,254 were
+  # already queued): more tier 3 spillover markets in states the send gate allows (OH, IN, MI, TN, AL). These ZIPs are NOT from the Census
+  # screen above: the Metro Detroit suburb ZIPs are the sniper's own targets (config/sniper_targets.yaml); the rest are the older,
+  # lower-value investor ZIPs of each city from general knowledge, unverified against ACS data. Re-screen them like Memphis and Birmingham
+  # when the next ACS release lands. Same stricter band and 60+ days as the other tier 3 markets; Gary / Hammond / East Chicago keep the
+  # sender's Indiana Central-time rule; Michigan keeps its principal-deal counter and copy rules.
+  pontiac:
+    tier: 3
+    state: MI
+    county: Oakland
+    fips: "26125"
+    zips: ["48340", "48341", "48342"]
+    price: *tier3_price
+    min_dom: *tier3_min_dom
+    units: *pilot_units
+  macomb_south:
+    tier: 3
+    state: MI
+    county: Macomb
+    fips: "26099"
+    zips: ["48021", "48089", "48091"]
+    price: *tier3_price
+    min_dom: *tier3_min_dom
+    units: *pilot_units
+  wayne_suburbs:
+    tier: 3
+    state: MI
+    county: Wayne
+    fips: "26163"
+    zips: ["48125", "48127", "48141", "48225", "48239", "48240"]
+    price: *tier3_price
+    min_dom: *tier3_min_dom
+    units: *pilot_units
+  lansing:
+    tier: 3
+    state: MI
+    county: Ingham
+    fips: "26065"
+    zips: ["48906", "48910", "48911", "48912", "48915"]
+    price: *tier3_price
+    min_dom: *tier3_min_dom
+    units: *pilot_units
+  flint:
+    tier: 3
+    state: MI
+    county: Genesee
+    fips: "26049"
+    zips: ["48503", "48504", "48505", "48506", "48507"]
+    price: *tier3_price
+    min_dom: *tier3_min_dom
+    units: *pilot_units
+  toledo:
+    tier: 3
+    state: OH
+    county: Lucas
+    fips: "39095"
+    zips: ["43605", "43607", "43608", "43609", "43610", "43612", "43613", "43620"]
+    price: *tier3_price
+    min_dom: *tier3_min_dom
+    units: *pilot_units
+  youngstown:
+    tier: 3
+    state: OH
+    county: Mahoning
+    fips: "39099"
+    zips: ["44502", "44504", "44505", "44506", "44507", "44509", "44510", "44511"]
+    price: *tier3_price
+    min_dom: *tier3_min_dom
+    units: *pilot_units
+  canton:
+    tier: 3
+    state: OH
+    county: Stark
+    fips: "39151"
+    zips: ["44703", "44704", "44705", "44706", "44707", "44708", "44710"]
+    price: *tier3_price
+    min_dom: *tier3_min_dom
+    units: *pilot_units
+  fort_wayne:
+    tier: 3
+    state: IN
+    county: Allen
+    fips: "18003"
+    zips: ["46802", "46803", "46805", "46806", "46807", "46808", "46809", "46816"]
+    price: *tier3_price
+    min_dom: *tier3_min_dom
+    units: *pilot_units
+  south_bend:
+    tier: 3
+    state: IN
+    county: St. Joseph
+    fips: "18141"
+    zips: ["46601", "46613", "46614", "46615", "46616", "46617", "46619", "46628"]
+    price: *tier3_price
+    min_dom: *tier3_min_dom
+    units: *pilot_units
+  elkhart:
+    tier: 3
+    state: IN
+    county: Elkhart
+    fips: "18039"
+    zips: ["46514", "46516", "46517"]
+    price: *tier3_price
+    min_dom: *tier3_min_dom
+    units: *pilot_units
+  gary:
+    tier: 3
+    state: IN
+    county: Lake
+    fips: "18089"
+    zips: ["46312", "46320", "46323", "46324", "46402", "46403", "46404", "46406", "46407", "46408", "46409"]
+    price: *tier3_price
+    min_dom: *tier3_min_dom
+    units: *pilot_units
+  chattanooga:
+    tier: 3
+    state: TN
+    county: Hamilton
+    fips: "47065"
+    zips: ["37404", "37406", "37407", "37410", "37411", "37415", "37416"]
+    price: *tier3_price
+    min_dom: *tier3_min_dom
+    units: *pilot_units
+  knoxville:
+    tier: 3
+    state: TN
+    county: Knox
+    fips: "47093"
+    zips: ["37914", "37915", "37917", "37920", "37921"]
+    price: *tier3_price
+    min_dom: *tier3_min_dom
+    units: *pilot_units
+  montgomery:
+    tier: 3
+    state: AL
+    county: Montgomery
+    fips: "01101"
+    zips: ["36104", "36105", "36107", "36108", "36109", "36110", "36116"]
+    price: *tier3_price
+    min_dom: *tier3_min_dom
+    units: *pilot_units
+  mobile:
+    tier: 3
+    state: AL
+    county: Mobile
+    fips: "01097"
+    zips: ["36603", "36604", "36605", "36606", "36607", "36610", "36617", "36618"]
+    price: *tier3_price
+    min_dom: *tier3_min_dom
+    units: *pilot_units
+  huntsville:
+    tier: 3
+    state: AL
+    county: Madison
+    fips: "01089"
+    zips: ["35805", "35810", "35811", "35816"]
     price: *tier3_price
     min_dom: *tier3_min_dom
     units: *pilot_units
@@ -481,6 +641,18 @@ closing:
         fips: "39113"
         total_rate_per_unit: 3
         source: "https://www.mcohio.org/653/Deed-Transfer: conveyance fee 3 per 1,000 of the sale price and 0.50 per parcel (verified 2026-12-03)"
+      lucas:
+        fips: "39095"
+        total_rate_per_unit: 4
+        source: "statutory maximum assumed (R.C. 319.54(G)(3) 1 + R.C. 322.02 up to 3 per 1,000); county rate NOT verified, v7.0b 2026-12-11"
+      mahoning:
+        fips: "39099"
+        total_rate_per_unit: 4
+        source: "statutory maximum assumed (R.C. 319.54(G)(3) 1 + R.C. 322.02 up to 3 per 1,000); county rate NOT verified, v7.0b 2026-12-11"
+      stark:
+        fips: "39151"
+        total_rate_per_unit: 4
+        source: "statutory maximum assumed (R.C. 319.54(G)(3) 1 + R.C. 322.02 up to 3 per 1,000); county rate NOT verified, v7.0b 2026-12-11"
     sources:
       - "R.C. 319.54(G)(3): mandatory conveyance fee, 1 per 1,000 (verified 2026-12-02)"
       - "R.C. 322.02: county permissive conveyance fee, up to 3 per 1,000 more (verified 2026-12-02)"
@@ -503,6 +675,26 @@ closing:
         buyer_recording: 35
         buyer_per_parcel: 10              # auditor endorsement fee per parcel, IC 36-2-9-18(e)
         source: "Marion County recorder and auditor fee schedules (verified 2026-12-02)"
+      allen:
+        fips: "18003"
+        buyer_recording: 35
+        buyer_per_parcel: 10
+        source: "Marion County figures assumed (IC 36-2-7-10 recording, IC 36-2-9-18(e) endorsement); county schedule NOT verified, v7.0b 2026-12-11"
+      st joseph:
+        fips: "18141"
+        buyer_recording: 35
+        buyer_per_parcel: 10
+        source: "Marion County figures assumed (IC 36-2-7-10 recording, IC 36-2-9-18(e) endorsement); county schedule NOT verified, v7.0b 2026-12-11"
+      elkhart:
+        fips: "18039"
+        buyer_recording: 35
+        buyer_per_parcel: 10
+        source: "Marion County figures assumed (IC 36-2-7-10 recording, IC 36-2-9-18(e) endorsement); county schedule NOT verified, v7.0b 2026-12-11"
+      lake:
+        fips: "18089"
+        buyer_recording: 35
+        buyer_per_parcel: 10
+        source: "Marion County figures assumed (IC 36-2-7-10 recording, IC 36-2-9-18(e) endorsement); county schedule NOT verified, v7.0b 2026-12-11"
     sources:
       - "No Indiana deed transfer tax (verified 2026-12-02)"
       - "IC 6-1.1-5.5-4: sales disclosure form fee, 20 per form since 2021-07-01 (verified 2026-12-02)"
@@ -553,6 +745,16 @@ closing:
         buyer_recording: 12               # warranty deed, up to two pages
         extra_page: 5
         source: "https://register.shelby.tn.us/fee-schedule: warranty, trust and quit-claim deeds 12.00 up to 2 pages, 5.00 each additional page (verified 2026-12-04; the page's tax lines were not fully legible, so the tax figures come from the statute)"
+      hamilton:
+        fips: "47065"
+        buyer_recording: 12
+        extra_page: 5
+        source: "statewide statute T.C.A. 8-21-1001 (as for Shelby); county register schedule NOT read, v7.0b 2026-12-11"
+      knox:
+        fips: "47093"
+        buyer_recording: 12
+        extra_page: 5
+        source: "statewide statute T.C.A. 8-21-1001 (as for Shelby); county register schedule NOT read, v7.0b 2026-12-11"
     sources:
       - "T.C.A. 67-4-409(a)(1): 37 cents per 100 on the greater of the consideration and the value; (a)(1)(F): paid by the grantee and collected by the register; (d)(3): 1.00 for each tax receipt (verified 2026-12-04 on FindLaw's copy of the code, current as of 2024-01-02; the Department of Revenue's pages answered HTTP 403)"
       - "https://www.ctas.tennessee.edu/eli/transfer-tax (University of Tennessee County Technical Assistance Service): 37 cents per 100, the grantee pays on the value or the consideration, whichever is greater (verified 2026-12-04)"
@@ -574,6 +776,21 @@ closing:
         buyer_recording: 19               # a two-page deed: 16.00 the first page + 3.00 the second
         extra_page: 3
         source: "https://jeffcoprobatecourt.com/recording/recording-costs/: deed tax 0.50 per 500 or fraction thereof; recording 16.00 the first page plus 3.00 each additional page; 1.00 each grantor or grantee past two (fees effective 2012-06-01; verified 2026-12-04)"
+      montgomery:
+        fips: "01101"
+        buyer_recording: 19
+        extra_page: 3
+        source: "Jefferson County probate figures assumed; county probate schedule NOT verified, v7.0b 2026-12-11"
+      mobile:
+        fips: "01097"
+        buyer_recording: 19
+        extra_page: 3
+        source: "Jefferson County probate figures assumed; county probate schedule NOT verified, v7.0b 2026-12-11"
+      madison:
+        fips: "01089"
+        buyer_recording: 19
+        extra_page: 3
+        source: "Jefferson County probate figures assumed; county probate schedule NOT verified, v7.0b 2026-12-11"
     sources:
       - "Code of Ala. 1975 40-22-1(c): 0.50 for each 500 or fraction thereof in value conveyed, on the actual purchase price, less any mortgage or vendor's lien on which the mortgage tax was paid; the judge of probate collects it (verified 2026-12-04 on FindLaw's copy of the code, current as of 2024-12-30)"
       - "https://www.revenue.alabama.gov/tax-types/recordation-tax/: deeds 0.50 per 500 of value or fraction thereof, Code of Ala. 40-22-1 to -12 (verified 2026-12-04)"
