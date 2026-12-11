@@ -439,6 +439,21 @@ def pool(deals: dict[str, Any], registry: list[dict[str, Any]] | None = None, no
     return out
 
 
+# v7.0b (2026-12-11: three warm deals had 15-buyer shortlists and 0 pitches, every one skipped "buy_box_mismatch"): the shortlist keeps
+# only buyers deal_ledger.fits_buyer accepts (with the deal's own record of that buyer laid over the registry row), so the slots go to
+# buyers the dispatcher will really pitch.
+FIT_FILTER = True
+
+
+def _fits(deal: dict[str, Any], buyer: dict[str, Any]) -> bool:
+    own = (deal.get("buyers") or {})
+    rec = own.get(str(buyer.get("email") or "").lower()) or own.get(buyer.get("id") or "") or {}
+    try:
+        return bool(deal_ledger.fits_buyer(deal, {**buyer, **(rec if isinstance(rec, dict) else {})}))
+    except Exception:                                                # noqa: BLE001 - an odd record is no reason to drop a buyer
+        return True
+
+
 def rank(deal: dict[str, Any], buyers: list[dict[str, Any]], now: datetime, size: int = SHORTLIST_SIZE) -> list[dict[str, Any]]:
     """The top `size` LOCAL buyers (ZIP / city / metro) with positive points: verified cash buyers first, untagged brokerages last."""
     rows = []
@@ -449,6 +464,8 @@ def rank(deal: dict[str, Any], buyers: list[dict[str, Any]], now: datetime, size
         points, reasons = score(b, deal, now)
         if points <= 0 or not reasons or not reasons[0].startswith(("same ZIP", "same city", "same metro")):
             continue
+        if FIT_FILTER and not _fits(deal, b):
+            continue                                                 # v7.0b: a buyer the dispatcher would skip as buy_box_mismatch
         rows.append({"id": b["id"], "points": points, "reasons": reasons, "verified": bool(buyer_evidence(b)),
                      "brokerage": bool(brokerage_like(b) and not tagged_buyer(b)),
                      "channel": "email" if "@" in b["id"] else "sms",

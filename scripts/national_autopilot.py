@@ -461,6 +461,9 @@ def finish_item(it: dict[str, Any]) -> dict[str, Any]:
     return it
 
 
+FRESHNESS_MAX_AGE_HOURS = float(os.getenv("FRESHNESS_MAX_AGE_HOURS", "72"))   # v7.0b: 0 = the old "checked today" rule
+
+
 def rank_items(items: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
     """Likelihood first: a sniper boost (a house just back on the market or just cut 10%+: the agent is motivated NOW), then items that clear the 70%
     rule, then the larger cash-buyer spread (max - ask), then the lower ask."""
@@ -516,7 +519,13 @@ def load_queue(queue_path: Path = QUEUE_PATH, doc_path: Path = WAVE_DOC) -> list
         it["held"] = _matches(it, hold)
         if required_day := q.get("freshness_required_on"):
             checked = parse_iso(it.get("freshness_checked"))
-            if not checked or checked.astimezone(ET).date().isoformat() < required_day:
+            if FRESHNESS_MAX_AGE_HOURS > 0:
+                # v7.0b: an active listing checked within the window stays sendable (a price-free Touch 1 itself asks "still available?").
+                # The old rule held EVERY item not re-checked TODAY: the daily re-check of the whole queue spent the listing provider's
+                # day (1,200 calls) before the refill could source new leads, and 551 items sat held ("no leads").
+                if not checked or datetime.now(timezone.utc) - checked > timedelta(hours=FRESHNESS_MAX_AGE_HOURS):
+                    it["freshness_hold"] = True
+            elif not checked or checked.astimezone(ET).date().isoformat() < required_day:
                 it["freshness_hold"] = True
         out.append(it)
     return rank_items(out)

@@ -73,6 +73,7 @@ DECISION_REASONS = {
     "ai_blocked": ("the engine's draft was blocked by a gate", "scripts/mail_hub.py --approvals list   (then --reply by hand)"),
     "ai_fallback": ("the model failed: deterministic draft queued", "scripts/mail_hub.py --approvals list"),
     "ai_queued": ("draft queued for approval", "scripts/mail_hub.py --approvals list"),
+    "ai_parked": ("draft parked after 3 failed send-time checks", "scripts/mail_hub.py --approvals list   (send / edit, or reprocess)"),
     "ai_shadow": ("shadow mode: draft queued for approval", "scripts/mail_hub.py --approvals list"),
     "ai_escalated": ("escalated to the operator (READY-TO-SIGN / CALL-REQUIRED / REVIEW)", "scripts/mail_hub.py --approvals list"),
     "ai_budget_held": ("AI budget: template draft held", "scripts/mail_hub.py --approvals list"),
@@ -265,7 +266,12 @@ def voice_unanswered(events: Iterable[dict[str, Any]], answered: Any, now: datet
 
 
 # -- the scan --------------------------------------------------------------------------------------------------------------------------
-FETCH_SECONDS = float(os.getenv("UNANSWERED_FETCH_SECONDS", "120"))   # v7.0: one mailbox folder never holds the whole scan
+FETCH_SECONDS = float(os.getenv("UNANSWERED_FETCH_SECONDS", "60"))    # v7.0: one mailbox folder never holds the whole scan (v7.0b: 120 -> 60)
+# v7.0b (2026-12-11: the scan took 4 min 50 s live, the primary inbox read timing out inside it): the mailboxes are read in parallel, one worker
+# per mailbox (each read opens its own IMAP connection), and the whole read phase stops at DEADLINE_SECONDS; a mailbox still reading then is
+# reported as "<mailbox>: deadline" and skipped (can't tell = not listed), never waited for.
+WORKERS = max(1, int(os.getenv("UNANSWERED_WORKERS", "6")))
+DEADLINE_SECONDS = float(os.getenv("UNANSWERED_DEADLINE_SECONDS", "150"))
 HEADER_PREFILTER = True                                                    # v7.0: bodies only for messages that may be ours
 
 
@@ -305,6 +311,76 @@ def _fetch_boxed(io: Any, mb: str, folder: str, days: int, idx: Any) -> list[Any
     return list(_boxed(f"{mb} {folder}", io.fetch, mb, folder, days, relevant=_relevant(idx)) or [])
 
 
+def _read_one(io: Any, mb: str, days: int, idx: Any) -> tuple[list | None, dict[tuple[str, str], list], list[str]]:
+    """One mailbox: Sent, then INBOX and Spam (each under FETCH_SECONDS). No Sent = no folders read (can't tell = not listed)."""
+    errors: list[str] = []
+    folders: dict[tuple[str, str], list] = {}
+    try:
+        sent = list(_boxed(f"{mb} sent", io.sent_messages, mb, days + 1))
+    except Exception as exc:                                           # noqa: BLE001 - can't tell = not listed as unanswered
+        return None, folders, [f"{mb} sent: {type(exc).__name__}"]
+    for folder in ("inbox", "spam"):
+        try:
+            folders[(mb, folder)] = _fetch_boxed(io, mb, folder, days, idx)
+        except Exception as exc:                                       # noqa: BLE001
+            errors.append(f"{mb} {folder}: {type(exc).__name__}")
+    return sent, folders, errors
+
+
+def read_mailboxes(io: Any, days: int, idx: Any, *, deadline: float | None = None) -> tuple[dict[str, list], dict[tuple[str, str], list], list[str]]:
+    """Every mailbox in parallel under one overall deadline. Returns (sent per mailbox, inbound per (mailbox, folder), errors)."""
+    import queue as _queue
+    import threading
+    import time
+    limit = DEADLINE_SECONDS if deadline is None else deadline
+    sent_by: dict[str, list] = {}
+    inbound_by: dict[tuple[str, str], list] = {}
+    errors: list[str] = []
+    mailboxes = list(io.accounts)
+    todo: _queue.Queue = _queue.Queue()
+    for mb in mailboxes:
+        todo.put(mb)
+    done: _queue.Queue = _queue.Queue()
+    stop = threading.Event()
+
+    def work() -> None:
+        while not stop.is_set():                                      # past the deadline nobody starts another mailbox
+            try:
+                mb = todo.get_nowait()
+            except _queue.Empty:
+                return
+            try:
+                done.put((mb, _read_one(io, mb, days, idx)))
+            except BaseException as exc:                               # noqa: BLE001
+                done.put((mb, exc))
+    for i in range(min(WORKERS, max(1, len(mailboxes)))):       # daemon threads: a hung read never holds the process at exit
+        threading.Thread(target=work, name=f"unanswered-mb{i}", daemon=True).start()
+    end = time.monotonic() + max(1.0, limit)
+    finished: set[str] = set()
+    while len(finished) < len(mailboxes):
+        left = end - time.monotonic()
+        if left <= 0:
+            break
+        try:
+            mb, got = done.get(timeout=left)
+        except _queue.Empty:
+            break
+        finished.add(mb)
+        if isinstance(got, BaseException):
+            errors.append(f"{mb}: {type(got).__name__}")
+            continue
+        sent, folders, errs = got
+        errors.extend(errs)
+        if sent is not None:
+            sent_by[mb] = sent
+            inbound_by.update(folders)
+    stop.set()
+    for mb in mailboxes:
+        if mb not in finished:
+            errors.append(f"{mb}: deadline")
+    return sent_by, inbound_by, errors
+
+
 def scan(now: datetime | None = None, *, io: Any = None, days: int = LOOKBACK_DAYS) -> tuple[list[Row], list[str]]:
     """Every unanswered human reply on a known thread, oldest first, plus read errors (mailbox: exception name)."""
     from engine import auto_negotiator as an
@@ -326,24 +402,17 @@ def scan(now: datetime | None = None, *, io: Any = None, days: int = LOOKBACK_DA
     own = {a.lower() for a in io.own_addresses()}
     rows: list[Row] = []
     errors: list[str] = []
-    sent_by: dict[str, list] = {}
-    for mb in list(io.accounts):
-        try:
-            sent_by[mb] = list(_boxed(f"{mb} sent", io.sent_messages, mb, days + 1))
-        except Exception as exc:                                       # noqa: BLE001 - can't tell = not listed as unanswered
-            errors.append(f"{mb} sent: {type(exc).__name__}")
+    sent_by, inbound_by, read_errors = read_mailboxes(io, days, idx)
+    errors.extend(read_errors)
     every_sent = [row for rows_ in sent_by.values() for row in rows_]
     for mb in list(io.accounts):
         if mb not in sent_by:
             continue
         sent = every_sent if ANY_MAILBOX else sent_by[mb]             # v6.8: the operator may answer from any mailbox
         for folder in ("inbox", "spam"):
-            try:
-                msgs = _fetch_boxed(io, mb, folder, days, idx)
-            except Exception as exc:                                   # noqa: BLE001
-                errors.append(f"{mb} {folder}: {type(exc).__name__}")
+            if (mb, folder) not in inbound_by:
                 continue
-            for m in msgs:
+            for m in inbound_by[(mb, folder)]:
                 if not m.human or now - _utc(m.date) < AFTER:
                     continue
                 rec = idx.relate(m)
@@ -369,7 +438,8 @@ def scan(now: datetime | None = None, *, io: Any = None, days: int = LOOKBACK_DA
                                 age_min=int((now - _utc(m.date)).total_seconds() // 60), reason=reason, command=cmd,
                                 received=_utc(m.date).isoformat()))
     rows += _sms_rows(now, errors)
-    rows += _voice_rows(now, io, errors)
+    primary = next((a for a in io.accounts if getattr(io.accounts[a], "primary", False)), next(iter(io.accounts), "primary"))
+    rows += _voice_rows(now, io, errors, sent=sent_by.get(primary))
     rows = [r for r in rows if not handled(r)]
     rows.sort(key=lambda r: r.received)
     return rows, errors
@@ -451,13 +521,16 @@ def _sms_rows(now: datetime, errors: list[str]) -> list[Row]:
         return []
 
 
-def _voice_rows(now: datetime, io: Any, errors: list[str]) -> list[Row]:
+def _voice_rows(now: datetime, io: Any, errors: list[str], *, sent: list | None = None) -> list[Row]:
     try:
         from engine import gv_reply_matcher as gv
         from engine.auto_negotiator import _na
         na = _na()
         store = gv.load(Path(na.GV_PATH))
-        sent = io.sent_messages(next((a for a in io.accounts if getattr(io.accounts[a], "primary", False)), next(iter(io.accounts), "primary")), LOOKBACK_DAYS + 1)
+        if sent is None:                                               # v7.0b: the scan's own (time-boxed) Sent read when it has one
+            sent = _boxed("voice sent", io.sent_messages,
+                          next((a for a in io.accounts if getattr(io.accounts[a], "primary", False)), next(iter(io.accounts), "primary")),
+                          LOOKBACK_DAYS + 1)
         hist = sms_rows(_sms_db(), now - timedelta(days=LOOKBACK_DAYS + 1))
 
         def answered(phone: str, when: datetime, e: dict[str, Any]) -> bool:

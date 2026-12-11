@@ -1786,6 +1786,8 @@ def handle(inb: an.Inbound, rec: dict[str, Any], verdict: an.Verdict, *, io: Any
     """One inbound reply -> one outcome string (ai_stopped / ai_courtesy / ai_queued / ai_scheduled / ai_escalated / ai_fallback). Never raises and never sends: sending is `send_due`.
     v6.8: every outcome that owed a reply is recorded (telemetry.reply_outcomes: ai / ai_redraft / template / human / none, codes only)."""
     holder: dict[str, Any] = {}
+    if CHECK_RETRY_CAP and parked(st, inb.message_id):
+        return "ai_parked"                                             # v7.0b: parked after repeated failed checks: no model call again
     outcome = _handle(inb, rec, verdict, io=io, st=st, st_main=st_main, now=now, rng=rng, queue=queue, partners=partners, transport=transport,
                       holder=holder)
     c = holder.get("c")
@@ -2339,6 +2341,60 @@ def _cancel(item: dict[str, Any], why: str, *, io: Any, now: datetime, idx: an.T
     out["cancelled"] = out.get("cancelled", 0) + 1
 
 
+# v7.0b (2026-12-11): a scheduled draft that fails its send-time checks is re-checked at most CHECK_FAILURE_LIMIT times, backing off
+# CHECK_BACKOFF_MINUTES between tries, then parked: off the pending lane, into the approval queue, one [DRAFT-PARKED] alert, and no model
+# call or redraft for that message again (until the operator runs --approvals reprocess). A queued reply failed "lacks a concrete next step"
+# and was re-checked every few minutes all night.
+CHECK_RETRY_CAP = True
+CHECK_FAILURE_LIMIT = 3
+CHECK_BACKOFF_MINUTES = (10, 30, 90)
+SAFE_NEXT_STEP = "Thanks for the update. Please keep me posted on where the seller lands, and I'll respond the same day."
+PARK_ALERT: Any = None                                                # tests: a callable(kind, entity, body); None = desk_alerts.emit
+
+
+def parked(st: dict[str, Any], message_id: str | None) -> bool:
+    return bool(message_id) and message_id in (st.get("parked_drafts") or {})
+
+
+def _park(item: dict[str, Any], problems: list[str], *, io: Any, now: datetime, idx: an.ThreadIndex, st: dict[str, Any], key: str,
+          out: dict[str, int]) -> None:
+    """Retire a draft that keeps failing its checks: approval queue (any mode), one alert, no more re-checks or model calls."""
+    inb = an.inbound_from_approval({**item, "their": item.get("text", "")})
+    rec = idx.relate(inb)
+    why = "; ".join(problems)[:300]
+    mid = inb.message_id or str(inb.uid)
+    (st.get("ai_pending") or {}).pop(key, None)
+    book = st.setdefault("parked_drafts", {})
+    cutoff = (now - timedelta(days=14)).astimezone(timezone.utc).isoformat()
+    for k in [k for k, row in book.items() if str((row or {}).get("at") or "") < cutoff]:
+        book.pop(k, None)
+    book[mid] = {"at": now.astimezone(timezone.utc).isoformat(), "tries": int(item.get("check_failures") or 0), "why": why[:160]}
+    try:
+        an.queue_for_approval(inb, an.Verdict("AMBIGUOUS", False, [f"parked after {item.get('check_failures')} failed checks: {why}"], item.get("text", "")),
+                              rec, io=io, now=now, mode="iron", state=(rec or {}).get("state"), body_core=item.get("body") or None,
+                              extra={"action": item.get("action"), "intent": item.get("intent")})
+    except Exception as exc:                                           # noqa: BLE001 - parking never depends on the queue write
+        _na().log(f"park: approval queue write failed ({type(exc).__name__})")
+    log_event(st, now, rec, inb, str(item.get("intent") or "AMBIGUOUS"), "draft_parked", note=why[:240])
+    an.decided(st, inb.message_id, "ai_parked", now)
+    out["parked"] = out.get("parked", 0) + 1
+    street = str((rec or {}).get("street") or item.get("street") or "a thread")
+    body = "\n".join([
+        f"A drafted reply on {street} ({inb.mailbox}) failed its send-time checks {item.get('check_failures')} times and is parked. Nothing was sent.",
+        f"Why: {why}",
+        f"Message-ID: {mid}",
+        "Answer it: python scripts/mail_hub.py --approvals list   (send / edit, or reprocess to let the engine try again).",
+    ])
+    emit = PARK_ALERT
+    if emit is None:
+        from engine import desk_alerts
+        emit = desk_alerts.emit
+    try:
+        emit("DRAFT-PARKED", f"{street} {mid}", body)
+    except Exception:                                                  # noqa: BLE001 - an alert failure never re-opens the loop
+        _na().log("park: alert not sent")
+
+
 def _commit_numbers(st: dict[str, Any], key: str, numbers: list[int], action: str, now: datetime) -> dict[str, Any]:
     """Claim the ladder state BEFORE SMTP (returns the previous value so a failed send can roll it back)."""
     book = st.setdefault("ai_ladder", {})
@@ -2484,9 +2540,21 @@ def send_due(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[str, A
             inb.cc = []
         if problems:
             log_event(st, now, rec, inb, str(item.get("intent") or ""), "draft_rejected", note="; ".join(problems)[:240])
-            safe = f"Hi {an.first_name(inb.sender_name)},\n\nThanks for the update. I'll follow up here if I have something useful to add."
+            fails = item["check_failures"] = int(item.get("check_failures") or 0) + 1
+            item["last_error"] = "; ".join(problems)[:240]
+            if not CHECK_RETRY_CAP:                                    # pre-v7.0b: swap in the safe note, re-check in 2 minutes, forever
+                safe = f"Hi {an.first_name(inb.sender_name)},\n\nThanks for the update. I'll follow up here if I have something useful to add."
+                item.update(body=safe, raw_body=safe, numbers=[], action="SEND_PRICE_FREE_REPLY", attachments=[], terms=[], unlocked=[])
+                item["send_after"] = na.utc_iso(now + timedelta(minutes=2))
+                continue
+            if fails >= CHECK_FAILURE_LIMIT:
+                _park(item, problems, io=io, now=now, idx=idx, st=st, key=key, out=out)
+                continue
+            # v7.0b: the safe note itself carries a concrete next step (the old "I'll follow up here" note failed the closer-step check and
+            # was re-checked every few minutes all night); the re-check backs off 10 / 30 minutes, then the draft is parked.
+            safe = f"Hi {an.first_name(inb.sender_name)},\n\n{SAFE_NEXT_STEP}"
             item.update(body=safe, raw_body=safe, numbers=[], action="SEND_PRICE_FREE_REPLY", attachments=[], terms=[], unlocked=[])
-            item["send_after"] = na.utc_iso(now + timedelta(minutes=2))
+            item["send_after"] = na.utc_iso(now + timedelta(minutes=CHECK_BACKOFF_MINUTES[min(fails, len(CHECK_BACKOFF_MINUTES)) - 1]))
             continue
         st.setdefault("ai_turns", {})[key] = int((st.get("ai_turns") or {}).get(key) or 0) + 1       # claimed BEFORE SMTP: a crash can never double-send
         prev_last = (st.get("ai_last_send") or {}).get(key)

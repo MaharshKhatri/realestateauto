@@ -40,6 +40,7 @@ IMMEDIATE = {
     "SUPPLY-LOW": "SUPPLY-LOW",             # v6.2c-2: under 1 sending day of never-e-mailed leads queued
     "SLA-MISS": "SLA-MISS",                 # v6.8: a human message still unanswered 10 min after its automatic re-drive
     "SELF-HEAL": "SELF-HEAL",
+    "DRAFT-PARKED": "DRAFT-PARKED",         # v7.0b: a scheduled reply failed its send-time checks 3 times: parked, nothing sent
     "BUYER-COVERAGE": "BUYER-COVERAGE",     # v6.8: a READY deal reached fewer than 5 real cash buyers in 24 h (sourcing started)
     "BUYER-CONFIRMED": "BUYER-CONFIRMED",   # v6.8: a buyer replied "Confirmed" on a deal
     "INSPECTION-CLOCK": "INSPECTION-CLOCK", # v6.8: an accepted deal has no escrow on file (no inspection deadline running)               # v6.8: a refusal class blocked reply drafts 3+ times in 24 h (counts only)

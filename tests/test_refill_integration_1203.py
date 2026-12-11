@@ -455,7 +455,7 @@ def test_the_spillover_markets_take_only_the_room_tiers_one_and_two_leave(env, m
     for k in SPILL:
         rows_by_zip[pol["markets"][k]["zips"][0]] = [row(k, n, dom=90) for n in (1, 2)]
     w = wire(env, monkeypatch, rows_by_zip)
-    counts = fls.refill(NOON, target_depth=150, max_new=40, live=False, dry=True)
+    counts = fls.refill(NOON, target_depth=150, max_new=max(40, 3 + 2 * len(SPILL)), live=False, dry=True)
     first = sorted(FIRST, key=TIERS.get)
     assert w.pulled == first + list(SPILL)
     assert [k for k, _kw in env.rc] == first                                    # no RentCast top-up for a spillover market

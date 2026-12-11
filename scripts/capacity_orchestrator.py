@@ -264,6 +264,9 @@ def blitz_round(market: str) -> list[dict[str, Any]]:
     return buyer_round([market] if market else None)
 
 
+DISPLAY_CAP = 5000                                                    # v7.0b: the /desk eligible count (uncapped in practice)
+
+
 def eligible_now(now: datetime, target: int) -> int | None:
     from engine import free_lead_sourcing as fls
     try:
@@ -352,13 +355,22 @@ def tick(now: datetime) -> dict[str, Any]:
     eligible = eligible_now(now, max(goal, 1))
     if eligible is None:
         eligible = int(status.get("eligible") or 0)
+    # v7.0b: the planning count stops at the goal (past it nothing is sourced), so /desk showed "12 eligible" at night while 243 were
+    # sendable. The display count runs the same check uncapped (to DISPLAY_CAP) whenever the planning count hit its cap.
+    eligible_live = eligible
+    if eligible >= max(goal, 1):
+        try:
+            got = eligible_now(now, DISPLAY_CAP)
+            eligible_live = eligible if got is None else got
+        except Exception:                                              # noqa: BLE001 - the display count never stops the loop
+            eligible_live = eligible
     eligible_partners = partners_now(now, PARTNER_TARGET)
     if eligible_partners is None:
         eligible_partners = int(status.get("eligible_partners") or 0)
     plan = decide(now, status, eligible=eligible, st=st)
     if plan["action"] == "idle" and eligible_partners < PARTNER_FLOOR:
         plan["action"] = "partners"
-    status.update(shift=plan["shift"], mode=plan["mode"], target=plan["target"], eligible=eligible, eligible_deals=eligible,
+    status.update(shift=plan["shift"], mode=plan["mode"], target=plan["target"], eligible=eligible, eligible_deals=eligible, eligible_live=eligible_live,
                   eligible_partners=eligible_partners, partner_target=PARTNER_TARGET, remaining_today=plan["remaining_today"],
                   today_ceiling=ceiling(st, now), next_ceiling=ceiling(st, next_send_day(now)), sent_today=sent_today(st, now),
                   action=plan["action"], blitz=plan.get("blitz"), updated_at=na.utc_iso(now))

@@ -1019,6 +1019,13 @@ def refill_market(now):
     return {"market":selected["key"],"staged":len(rows),"file":path.name if path else None,"cost":cost,"model":model}
 
 
+# v7.0b: the freshness re-check never spends the listing provider's last PRUNE_PROVIDER_FLOOR calls of the rolling day: those are the
+# refill's, which sources never-e-mailed leads (2026-12-10: the daily re-check of 1,360 queued items starved the refill: "no leads").
+PRUNE_PROVIDER_FLOOR = int(os.getenv("PRUNE_PROVIDER_FLOOR", "100"))
+# ... and re-checks only the next PRUNE_HORIZON_ITEMS queued items in send order (about one sending day), never the whole queue.
+PRUNE_HORIZON_ITEMS = int(os.getenv("PRUNE_HORIZON_ITEMS", "300"))
+
+
 def prune(now, limit=150):
     """Check the next batch. Hold unverified rows and checkpoint results during slow provider calls."""
     from engine import free_lead_sourcing as fls, sourcing_waterfall
@@ -1049,10 +1056,17 @@ def prune(now, limit=150):
     results = {}
     if desk_state.read(na.QUEUE_PATH, {}).get("freshness_required_on") != today.isoformat():
         save({})
-    for row in queue:
+    recheck_after = timedelta(hours=max(0.0, float(getattr(na, "FRESHNESS_MAX_AGE_HOURS", 0)) - 24))
+    ordered = na.rank_items(queue) if hasattr(na, "rank_items") else list(queue)   # v7.0b: the items that send next are checked first
+    ordered = [r for r in ordered if not r.get("held") and r.get("street") and not r.get("listing_inactive")][:max(1, PRUNE_HORIZON_ITEMS)]
+    for row in ordered:
         checked = na.parse_iso(row.get("freshness_checked"))
-        if checked and checked.astimezone(na.ET).date() == today or row.get("held") or not row.get("street"):
+        if row.get("held") or not row.get("street"):
             continue
+        if checked and (checked.astimezone(na.ET).date() == today or (recheck_after and now - checked < recheck_after)):
+            continue                                                   # v7.0b: still inside the freshness window: no provider call
+        if fls.provider_day_left() <= PRUNE_PROVIDER_FLOOR:
+            break                                                      # v7.0b: the rest of the provider's day is the refill's (new leads)
         audit = fls.listing_lookup(row["street"], row.get("city"), row.get("state"), row.get("zip"))
         listing = (audit.get("audit") or {}).get("listing", {})
         status = " ".join(str(listing.get(k) or "").lower().replace("_", " ") for k in ("status", "mls_status")).strip()

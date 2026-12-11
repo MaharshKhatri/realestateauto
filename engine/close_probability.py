@@ -94,9 +94,11 @@ DONE_ITEM_STATUSES = frozenset({"sent", "dead", "done", "removed", "killed"})
 # public-disclosure spillover markets.
 DEFAULT_MARKET_TIERS = {"cincinnati": 1, "columbus": 1, "indianapolis": 1,
                         "cleveland": 2, "akron": 2, "dayton": 2, "milwaukee": 2, "detroit": 2,
-                        "memphis": 3, "birmingham": 3}
+                        "memphis": 3, "birmingham": 3,
+                        "pontiac": 3, "macomb_south": 3, "wayne_suburbs": 3, "lansing": 3, "flint": 3, "toledo": 3, "youngstown": 3, "canton": 3, "fort_wayne": 3, "south_bend": 3, "elkhart": 3, "gary": 3, "chattanooga": 3, "knoxville": 3, "montgomery": 3, "mobile": 3, "huntsville": 3}
 DEFAULT_MARKET_STATES = {"cincinnati": "OH", "columbus": "OH", "indianapolis": "IN", "cleveland": "OH", "akron": "OH", "dayton": "OH",
-                         "milwaukee": "WI", "detroit": "MI", "memphis": "TN", "birmingham": "AL"}
+                         "milwaukee": "WI", "detroit": "MI", "memphis": "TN", "birmingham": "AL",
+                         "pontiac": "MI", "macomb_south": "MI", "wayne_suburbs": "MI", "lansing": "MI", "flint": "MI", "toledo": "OH", "youngstown": "OH", "canton": "OH", "fort_wayne": "IN", "south_bend": "IN", "elkhart": "IN", "gary": "IN", "chattanooga": "TN", "knoxville": "TN", "montgomery": "AL", "mobile": "AL", "huntsville": "AL"}
 # A market tier is a whole number 1-9 (the policy loader allows engine.quant_pricing.MARKET_TIERS, today 1-3); a tier N market scores
 # the weight "tier<N>_market", 0 when the settings carry none, so a tier this module has no weight for never breaks a score.
 MAX_MARKET_TIER = 9

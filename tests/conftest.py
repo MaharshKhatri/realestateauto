@@ -386,6 +386,22 @@ def _pre_v69_defaults(request):
 
 
 @pytest.fixture(autouse=True, scope="module")
+def _pre_v70b_defaults(request):
+    """v7.0b: the e-mail verifier's free syntax + DNS precheck. Older fixtures use invented domains a live DNS look would call dead;
+    tests/test_v70b_* run it live (with DNS stubbed); same for the free office-roster read."""
+    if request.module.__name__.rpartition(".")[2].startswith("test_v70b_"):
+        yield
+        return
+    from engine import contact_enrichment, email_verifier, routine_ingest
+    mp = pytest.MonkeyPatch()
+    mp.setattr(routine_ingest, "TO_REGISTRY", False)
+    mp.setattr(email_verifier, "PRECHECK", False)
+    mp.setattr(contact_enrichment, "ROSTER_FREE", False)
+    yield
+    mp.undo()
+
+
+@pytest.fixture(autouse=True, scope="module")
 def _pre_v67_defaults(request):
     """v6.7: no photo / video ask when the listing already shows photos (engine/listing_media). Older fixtures are listed houses whose expected
     replies still ask for photos or a recorded video; tests/test_v67_* run the rule live."""

@@ -3667,3 +3667,32 @@ pytest                                      # tests
     (`auto_negotiator.send_reply`, warm sends in `national_autopilot.send_item`, the warm follow-up, the negotiator's fallback) has
     "Hi there," / a company / a "Team" greeting replaced by the person's known first name, and a non-person name with nothing known becomes
     "Hi there,". `GREETING_REPAIR` turns it off.
+- **v7.0b, 2026-12-11** (`tests/test_v70b_retry_cap_and_scan.py`): (1) **Retry cap on failed drafts** (`ai_negotiator.CHECK_RETRY_CAP`,
+  `CHECK_FAILURE_LIMIT` 3, `CHECK_BACKOFF_MINUTES` 10 / 30): a scheduled reply that fails its send-time checks is swapped for
+  `SAFE_NEXT_STEP` (a price-free note that passes the closer-step check: the old "I'll follow up here if I have something useful to add" failed
+  "the reply lacks a concrete next step" and was re-checked every few minutes all night), re-checked after 10 then 30 minutes, and on the 3rd
+  failure parked (`_park`): off the pending lane, into the approval queue in any mode, decision `ai_parked`, `parked_drafts[message_id]`,
+  ONE [DRAFT-PARKED] alert; `handle()` returns `ai_parked` for that message with no model call until `mail_hub.py --approvals reprocess ID`
+  clears it. conftest leaves the cap on (older tests unaffected). (2) **Unanswered scan** (`unanswered.read_mailboxes`): one daemon worker per
+  mailbox (`UNANSWERED_WORKERS` 6), each read under `UNANSWERED_FETCH_SECONDS` (now 60), the whole read phase under
+  `UNANSWERED_DEADLINE_SECONDS` (150); a mailbox still reading is reported "<mailbox>: deadline" and skipped; the Voice check reuses the
+  primary's Sent read (it was a second, unboxed read).
+  (3) **Freshness hold** (`national_autopilot.FRESHNESS_MAX_AGE_HOURS` 72): a "still active" check counts for 72 h (0 = the old "checked
+  today" rule); 860 items had sat on hold while the listing provider re-checked the whole queue. `anthropic_dispo_brain.prune` re-checks
+  only the next `PRUNE_HORIZON_ITEMS` (300) items in send order (`rank_items`, held / no-street / inactive left out), skips one checked
+  within 48 h, and stops while `fls.provider_day_left()` is at or under `PRUNE_PROVIDER_FLOOR` (100), so the refill keeps its lookups.
+  (4) **Live eligible count**: `capacity_orchestrator` stores `eligible_live` (uncapped up to `DISPLAY_CAP` 5,000; the planning count is
+  capped at the goal) and /desk prints it (it showed 12 while 243 were eligible). (5) **Supply**: 17 tier-3 spillover markets in
+  `config/pilot_policy.yaml` (Pontiac, Macomb south, Wayne suburbs, Lansing, Flint, Toledo, Youngstown, Canton, Fort Wayne, South Bend,
+  Elkhart, Gary, Chattanooga, Knoxville, Montgomery, Mobile, Huntsville; ZIPs from general knowledge, NOT Census-screened); their deed costs
+  are ASSUMED (Ohio statutory maximum 4 per 1,000; Indiana and Alabama copy Marion / Jefferson; Tennessee is the statewide statute), each
+  labeled "NOT verified" in its source. (6) **Free contact steps**: `email_verifier.precheck` (strict syntax + `cold_guard.dead_domain`)
+  marks an undeliverable address INVALID (provider "precheck", cached) before any paid verifier; DNS trouble is "can't tell", never a
+  verdict (`EMAIL_PRECHECK`). `contact_enrichment` reads the listing office's own site first (`ROSTER_FREE`: `ROSTER_PATHS` /agents,
+  /our-agents, /team, /our-team, /roster, /; at most 3 pages; `public_data_enricher._fetch`: strict robots, honest User-Agent, pacing; a
+  per-office source key so one refusal stops only that site): an address spelling the agent's full name on the office domain or webmail
+  counts, before Hunter / Serper / Tavily. (7) **Buyers**: `buyer_shortlist.rank` keeps only buyers `deal_ledger.fits_buyer` accepts
+  (`FIT_FILTER`; three warm deals had 15-buyer shortlists all skipped "buy_box_mismatch"); a [ROUTINE-BUYERS] buyer whose address a patient
+  verification calls SAFE also joins the buyer registry (`routine_ingest.register_buyers`, `TO_REGISTRY`; market = the subject after the
+  prefix, "[ROUTINE-BUYERS] Dayton"), its queue note still HELD. conftest `_pre_v70b_defaults` turns precheck, roster and registry off for
+  older fixtures.

@@ -186,7 +186,7 @@ def render(s: dict[str, Any]) -> str:
            f"<div class='muted'>{s['now']:%a %b %-d, %-I:%M %p} ET · shift {html.escape(str(s['shift']))} · orchestrator {_when(orch.get('updated_at'))} · refreshes every minute</div>",
            "<div class='grid' style='margin-top:10px'>",
            f"<div class='card'><div class='big'>{sent_today}</div><div class='muted'>sent today / {cap} cap</div></div>",
-           f"<div class='card'><div class='big'>{html.escape(str(orch.get('eligible', '?')))}</div><div class='muted'>eligible now (target {html.escape(str(orch.get('target', '?')))})</div></div>",
+           f"<div class='card'><div class='big'>{html.escape(str(orch.get('eligible_live', orch.get('eligible', '?'))))}</div><div class='muted'>eligible now (target {html.escape(str(orch.get('target', '?')))})</div></div>",
            f"<div class='card'><div class='big' style='{'color:#c0392b' if (orch.get('supply') or {}).get('low') else ''}'>{html.escape(str((orch.get('supply') or {}).get('days', '?')))}</div><div class='muted'>days of fresh leads (target 3; red under 1)</div></div>",
            f"<div class='card'><div class='big'>{s['pending_count']}</div><div class='muted'>replies waiting on you</div></div>"
            f"<div class='card'><div class='big'>{s.get('unanswered') if s.get('unanswered') is not None else '?'}</div><div class='muted'>unanswered 45+ min</div></div>"

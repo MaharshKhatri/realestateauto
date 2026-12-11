@@ -1239,6 +1239,53 @@ def find_agent_email(name: str, *, brokerage: str | None = None, office_domain: 
     return pool.result()
 
 
+# v7.0b (2026-12-11: Hunter / Serper / Tavily credits ran out): before any paid step, read the listing office's OWN site for the agent's
+# address. A plain request (engine.public_data_enricher's strict robots.txt check, honest User-Agent, per-host pacing) to the site's home
+# page and its usual roster paths; only an address whose local part spells the agent's full name on that office domain or free webmail
+# counts (person_email_problem). Free: no reader, no search credit. Off with ROSTER_FREE=off.
+ROSTER_FREE = os.environ.get("ROSTER_FREE", "on").strip().lower() not in ("0", "off", "false", "no")
+ROSTER_PATHS = ("/agents", "/our-agents", "/team", "/our-team", "/roster", "/")
+ROSTER_PAGES = 3            # pages read per lookup on the office's site
+ROSTER_SECONDS = 25.0
+
+
+def _roster_pages(run: "_Run", office: str):
+    """(url, text) of up to ROSTER_PAGES allowed, readable pages on the office's own site (30-day cache)."""
+    from engine import public_data_enricher as pde
+    got = 0
+    for path in ROSTER_PATHS:
+        if got >= ROSTER_PAGES or (not run.dry and not run.can_spend()):
+            return
+        url = f"https://{office}{path}"
+        if url_problem(url):
+            return
+        ck = "ce:roster:" + url
+        hit = fls._cached(ck, run.now)
+        if isinstance(hit, dict):
+            if isinstance(hit.get("text"), str) and hit["text"]:
+                got += 1
+                yield url, hit["text"]
+            continue
+        if run.dry:
+            continue
+        try:
+            with pde._scope(ROSTER_SECONDS):
+                resp = pde._fetch("roster:" + office, "GET", url, timeout=10)
+            text = str(getattr(resp, "text", "") or "")[:MAX_PAGE_CHARS]
+        except pde.SourceError as exc:
+            fls._store(ck, {"text": "", "code": exc.code}, run.now)
+            if exc.code == "robots" or exc.code.startswith("http_4"):
+                run.note("roster_refused")
+            continue
+        except Exception as exc:                                    # noqa: BLE001 - a free step never stops a lookup
+            run.note(f"roster_error:{type(exc).__name__}")
+            continue
+        fls._store(ck, {"text": text}, run.now)
+        if text:
+            got += 1
+            yield url, text
+
+
 def _agent(run: _Run, pool: _Pool, name: str, *, brokerage: str | None, office_domain: str | None, city: str | None, state: str | None,
            phone: str | None, want_email: bool, want_phone: bool | None) -> None:
     person = re.split(r"\s+[-|/–—]\s+|,", str(name or ""))[0]       # "Quinn Sample, REALTOR" / "Quinn Sample - Samplecrest" -> the name
@@ -1264,6 +1311,17 @@ def _agent(run: _Run, pool: _Pool, name: str, *, brokerage: str | None, office_d
     def accept(entry: dict[str, Any], email: str) -> int | None:
         return pref(email) if person_email_problem(email, first, last, office_domain=office, brokerage=brk) is None else None
 
+    # 0. free: the office's own roster pages (v7.0b)
+    if (ROSTER_FREE and want_email and office and not pool.excluded(office) and fls.office_domain_match(office, office)
+            and office not in fls._FREE_DOMAINS):
+        for url, text in _roster_pages(run, office):
+            cands = [(pref(e), e, url) for e in emails_in(text)
+                     if person_email_problem(e, first, last, office_domain=office, brokerage=brk) is None]
+            if cands:
+                run.note("roster_found")
+                pool.offer(cands, "roster")
+            if done():
+                return
     # 1. Hunter: only for a domain that can still give a SAFE answer (Hunter never searches webmail). With no office domain the finder
     # searches by the brokerage's NAME, which Hunter resolves to the brokerage's own domain: when the caller excluded a domain carrying that
     # brokerage's name or brand (the listing's catch-all domain), a found address there could only be dropped, and Hunter bills a find.
