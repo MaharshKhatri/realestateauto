@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable
 
 ROUND = 500
-FEE_FLOOR = 5_000                     # = deal_ledger.FEE_FLOOR: the least the deal leaves us
+FEE_FLOOR = 1_000                     # = deal_ledger.FEE_FLOOR: the least the deal leaves us
 OPEN_FEE, MID_FEE = 15_000, 10_000
 MAX_OPEN_TO_ASK = 0.90
 MIN_PRICE = 5_000                     # smaller dollar figures (EMD, fees, rents) are never a house price

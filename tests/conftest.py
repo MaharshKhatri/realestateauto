@@ -477,3 +477,41 @@ def _pre_v67_defaults(request):
     mp.setattr(listing_media, "ENABLED", False)
     yield
     mp.undo()
+
+
+@pytest.fixture(autouse=True)
+def _pre_fee_floor_1211(request):
+    """2026-12-11 (operator: any positive fee counts): the fee floor dropped from $5,000 to $1,000 (deal_ledger / offer_ladder /
+    dispo_ladder FEE_FLOOR, state_profiles deal_floors.min_spread and fee_ladder, the ingester default). Older fixtures pin the
+    $5,000 floor; tests/test_v70f_* run the new one."""
+    if request.module.__name__.rpartition(".")[2].startswith("test_v70f_"):
+        yield
+        return
+    from engine import deal_ledger, dispo_ladder, offer_ladder, state_rules
+    mp = pytest.MonkeyPatch()
+    for mod in (deal_ledger, offer_ladder, dispo_ladder):
+        mp.setattr(mod, "FEE_FLOOR", 5_000)
+    mp.setattr(state_rules, "DEFAULT_FEE_LADDER", (25000.0, 20000.0, 15000.0, 10000.0, 5000.0))
+    from engine import supply
+    mp.setattr(supply, "ALARM_DAYS", 1.0)
+    mp.setattr(supply, "BUYER_ALARM", False)
+    cached = state_rules._raw()
+    floors = dict(cached.get("deal_floors") or {})
+    floors["min_spread"] = 5000
+    if floors.get("fee_ladder"):
+        floors["fee_ladder"] = [f for f in floors["fee_ladder"] if float(f) >= 5000]
+    mp.setitem(cached, "deal_floors", floors)
+    from engine import free_lead_sourcing
+    mp.setattr(free_lead_sourcing, "FALLBACK_MIN_SPREAD", 5000)
+    try:
+        import importlib
+        import sys
+        from pathlib import Path
+        scripts = str(Path(__file__).resolve().parents[1] / "scripts")
+        if scripts not in sys.path:
+            sys.path.insert(0, scripts)
+        mp.setattr(importlib.import_module("ingest_scout_batch"), "DEFAULT_MIN_SPREAD", 5000.0)
+    except Exception:                                                # noqa: BLE001
+        pass
+    yield
+    mp.undo()

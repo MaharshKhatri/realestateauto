@@ -357,6 +357,8 @@ class QueueShapeError(RuntimeError):
     """The deal queue is not the object the sender reads: it is never written as anything else."""
 
 
+FALLBACK_MIN_SPREAD = 1000   # operator 2026-12-11: any positive fee counts (was 5,000)
+
 def reset_run_state() -> None:
     """Forget the per-process verdicts (robots, provider stop and failure streak, stopped providers, the sign-off cache, any provider-call
     ceiling left set). Tests call it. What the run state and the ledger remember for later processes (a refusal, a 429 cool-off, the day's
@@ -4695,7 +4697,7 @@ def _outreach_viable(c: dict[str, Any], uw: dict[str, Any], pdata: dict[str, Any
     ask = _num(c.get("ask"))
     if arv is None or ask is None or ask <= 0 or arv <= 0:
         return False, uw
-    min_spread = 5000.0
+    min_spread = float(FALLBACK_MIN_SPREAD)
     out = dict(uw)
     # Path 1: Rental / Section 8 / BRRRR exit using HUD FMR when available
     fmr = (pdata or {}).get("fmr") if isinstance((pdata or {}).get("fmr"), dict) else {}

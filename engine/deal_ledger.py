@@ -101,7 +101,7 @@ def rejected_prices(deal):
 
 # v5.6 buyer-first pricing: no written seller offer above the best CONFIRMED buyer number less our fee floor. A confirmed number = a buyer who agreed
 # not to go around us (anti_circumvention_confirmed) and committed a price in writing (committed_price), not withdrawn.
-FEE_FLOOR = 5_000
+FEE_FLOOR = 1_000   # operator 2026-12-11: any positive fee counts (was 5,000); the ladder still opens at buyer max - 15K
 BUYER_FIRST = True                     # live everywhere; tests/conftest.py pins it off only for fixtures written before v5.6
 BUYER_FIRST_NET_ASK = "Before I put a number in writing, what does the seller need to net on an as-is cash close?"
 BUYER_FIRST_HOLD = "Thanks, I have the seller's number. I'm finalizing my as-is numbers now and will come back with a written offer."

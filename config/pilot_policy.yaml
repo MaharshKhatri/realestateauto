@@ -29,8 +29,9 @@ emd:
 
 # Our net wholesale fee: never below `floor`; the target is target_share_of_buyer_max x the end buyer's maximum,
 # held inside target_low .. target_high (engine/offer_math.dec2026_dual_exit).
+# operator 2026-12-11: any positive fee counts (floor was 2,500).
 fees:
-  floor: 2500
+  floor: 1000
   target_low: 3500
   target_high: 8000
   target_share_of_buyer_max: 0.05

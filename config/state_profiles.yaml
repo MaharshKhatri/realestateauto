@@ -54,8 +54,8 @@ pilot_policy: dec_2026_funded_sprint    # the active pilot rules (EMD, fees, mar
 #                  so a deal that clears every floor is PASS_CASH_SPEC instead of a reject; false restores the old hard reject
 deal_floors:
   min_roi: 0.18
-  min_spread: 5000
-  fee_ladder: [25000, 20000, 15000, 10000, 5000]
+  min_spread: 1000
+  fee_ladder: [25000, 20000, 15000, 10000, 5000, 2500, 1000]
   profit_tiers:
     - {arv_below: 200000, min_profit: 20000}
     - {arv_below: 300000, min_profit: 25000}

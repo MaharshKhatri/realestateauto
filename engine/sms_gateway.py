@@ -1297,7 +1297,7 @@ class ComplianceLedger:
                 db.execute("ROLLBACK")
                 raise SMSPermissionError(why)
             from engine import conversation                            # v6.6: the person's whole history, every channel and mailbox
-            if convo := conversation.refused(conversation.may_send(contact.phone, "sms", "reply" if reply_to is not None else "auto", body, now=now)):
+            if convo := conversation.refused(conversation.may_send(contact.phone, "sms", "salvage" if str(idempotency_key).startswith("salvage-") else "reply" if reply_to is not None else "auto", body, now=now)):
                 db.execute("ROLLBACK")
                 raise SMSDuplicate(convo)
 
