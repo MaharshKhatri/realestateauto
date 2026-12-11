@@ -1266,6 +1266,14 @@ def _save_sent_cache(account_id: str, idx: SentIndex, now: datetime) -> None:
         pass
 
 
+def _own_address(account_id: str) -> str:
+    """This mailbox's own address (lower case), "" when unknown: mail to it is a note to ourselves, never an external send."""
+    try:
+        return next((a.user.lower() for a in load_accounts() if a.id == account_id and a.user), "")
+    except Exception:  # noqa: BLE001 - no accounts configured: nothing is excluded
+        return ""
+
+
 def _load_sent_cache(account_id: str, now: datetime, *, st: dict[str, Any] | None = None, max_age_hours: float = 12.0) -> SentIndex | None:
     try:
         doc = read_json(_sent_disk_cache_path(), None)
@@ -1284,14 +1292,18 @@ def _load_sent_cache(account_id: str, now: datetime, *, st: dict[str, Any] | Non
             external_24h=[tuple(p) for p in (entry.get("external_24h") or ()) if isinstance(p, list) and len(p) == 2],
         )
         day_ago = now.astimezone(timezone.utc) - timedelta(hours=24)
+        me = _own_address(account_id)
         for row in entry.get("messages") or ():
             if not isinstance(row, list) or len(row) < 3:
                 continue
             when = parse_iso(row[0])
             if when is not None:
                 when_u = when.astimezone(timezone.utc)
-                idx.messages.append((when_u, frozenset(row[1] or ()), str(row[2] or ""), str(row[3] if len(row) > 3 else ""), tuple(row[4]) if len(row) > 4 else ()))
-                if when_u >= day_ago:
+                addrs = frozenset(str(a).lower() for a in (row[1] or ()))
+                idx.messages.append((when_u, addrs, str(row[2] or ""), str(row[3] if len(row) > 3 else ""), tuple(row[4]) if len(row) > 4 else ()))
+                # 2026-12-10: the live read counts only mail to someone else; the cache counted every message, so the primary's
+                # 100+ self-mailed digests and alerts made it look full (no cold send) whenever its Sent folder was read from cache
+                if when_u >= day_ago and any(a != me for a in addrs):
                     idx.count_24h_external += 1
         # Merge any local state sends since the cache was saved
         for r in (st.get("sends") if isinstance(st, dict) else ()) or ():
@@ -2340,17 +2352,38 @@ def ranked_senders(track: str | None, usable: list[Account], used: dict[str, int
     return sorted(out, key=key)
 
 
+def gmail_sent_external_24h(account: Account, st: dict[str, Any], now: datetime) -> int | None:
+    """What this mailbox's Gmail Sent shows for the rolling 24 hours (mail to anyone but itself), WITHOUT a network call: the sender's
+    in-process Sent index when fresh, else the disk cache the sender writes after every full read. None when neither is available."""
+    hit = _SENT_CACHE.get(account.id)
+    if hit and SENT_CACHE_SECONDS > 0 and time.monotonic() - hit[0] < SENT_CACHE_SECONDS:
+        return int(hit[1].count_24h_external)
+    idx = _load_sent_cache(account.id, now, st=st)
+    return None if idx is None else int(idx.count_24h_external)
+
+
 def mailbox_capacity(st: dict[str, Any], now: datetime) -> list[dict[str, Any]]:
     """v6.1 item 1: each mailbox's sends in the rolling 24 hours against its own cap, and whether it is healthy (not paused or on bounce
-    probation). Read by every digest."""
+    probation). Read by every digest.
+
+    2026-12-10: `used` is the number the sender itself compares with the cap (tick_send): the larger of the desk's own ledger and the
+    external messages in that mailbox's Gmail Sent. The digest had printed the ledger alone ("primary 12/28 <- under 50%") while the
+    primary was full: replies and notes typed in Gmail (or sent through the Gmail connector) use the same 24-hour budget. `desk` is the
+    ledger, `other` what Gmail Sent holds beyond it, `today` the desk's sends since midnight Eastern."""
     accounts = load_accounts()
     fragile = fragile_ids(st, accounts, now)
+    midnight = now.astimezone(ET).replace(hour=0, minute=0, second=0, microsecond=0)
+    since_midnight = max(0.0, (now.astimezone(timezone.utc) - midnight.astimezone(timezone.utc)).total_seconds() / 3600)
     rows = []
     for a in accounts:
         cap = account_cap(a, st, now)
-        used = max(sent_in_last(st, now, account=a.id), mailbox_sends_24h(st, now, a.id))
+        desk = max(sent_in_last(st, now, account=a.id), mailbox_sends_24h(st, now, a.id))
+        gmail = gmail_sent_external_24h(a, st, now)
+        used = max(desk, gmail or 0)
+        today = mailbox_sends_24h(st, now, a.id, hours=since_midnight) if since_midnight > 0 else 0
         paused = (pause_active(st, now, a.id) or {}).get("why") or fragile_paused(st, a, now)
-        rows.append({"id": a.id, "label": mailbox_display(a), "used": used, "cap": cap,
+        rows.append({"id": a.id, "label": mailbox_display(a), "used": used, "cap": cap, "desk": desk, "gmail": gmail,
+                     "other": max(0, (gmail or 0) - desk), "today": today,
                      "healthy": not paused and a.id not in fragile, "why": paused or ("bounce probation" if a.id in fragile else "")})
     return rows
 
@@ -2358,12 +2391,14 @@ def mailbox_capacity(st: dict[str, Any], now: datetime) -> list[dict[str, Any]]:
 def capacity_lines(st: dict[str, Any], now: datetime) -> list[str]:
     rows = mailbox_capacity(st, now)
     total_u, total_c = sum(r["used"] for r in rows), sum(r["cap"] for r in rows)
-    out = [f"Mailboxes (sent in 24 h / cap): {total_u}/{total_c}"]
+    total_today = sum(r.get("today", 0) for r in rows)
+    out = [f"Mailboxes (sent in 24 h / cap): {total_u}/{total_c}; sent by the desk since midnight ET: {total_today}"]
     for r in rows:
         share = r["used"] / r["cap"] if r["cap"] else 1
         flag = "" if r["healthy"] else f"  ({r['why']})"
         warn = "  <- under 50%" if r["healthy"] and r["cap"] and share < 0.5 else ""
-        out.append(f"  {r['label']:<40} {r['used']}/{r['cap']}{flag}{warn}")
+        other = (f"  ({r['desk']} by the desk + {r['other']} typed in Gmail / other)" if r.get("other") else "")
+        out.append(f"  {r['label']:<40} {r['used']}/{r['cap']}  today {r.get('today', 0)}{other}{flag}{warn}")
     return out
 
 
@@ -5477,7 +5512,10 @@ def status_rows(st: dict[str, Any], now: datetime, *, queue: list[dict[str, Any]
     holder = WriterLock().read() or {}
     rows = []
     for a in load_accounts():
-        cap, used = account_cap(a, st, now), sent_in_last(st, now, account=a.id)
+        cap = account_cap(a, st, now)
+        # 2026-12-10: the number tick_send compares with the cap (replies and Gmail-typed mail included), not cold sends alone, so the
+        # 2 PM under-capacity alarm and --fill-report never call a full mailbox "under 50%"
+        used = max(sent_in_last(st, now, account=a.id), mailbox_sends_24h(st, now, a.id), gmail_sent_external_24h(a, st, now) or 0)
         week, hard = len(own_sends(st, now, 168, a.id)), hard_bounces_in(st, now, 168, a.id)
         paused = pause_active(st, now, a.id)
         mine = deals + (partners if sent_in_last(st, now, track="partner", account=a.id) < PARTNER_PER_ACCOUNT else [])
