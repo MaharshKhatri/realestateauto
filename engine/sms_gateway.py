@@ -1575,7 +1575,7 @@ def redraft_stuck(ledger: Any, now: datetime, *, state_path: Path | None = None,
     """v6.2c-4: re-open (once per event) every finished inbound text that got no answer, so the next handoff retry drafts it again with
     the template fallback (engine.sms_negotiator: a stuck draft now sends a template text). STOP and binding-contract texts are left
     alone. -> rows re-opened."""
-    from engine import deal_ledger, desk_state
+    from engine import deal_ledger, desk_state, text_rules
     path = state_path or Path(desk_state.directory()) / "sms_redraft.json"
     done = desk_state.read(path, {})
     if not isinstance(done, dict):
@@ -1583,7 +1583,8 @@ def redraft_stuck(ledger: Any, now: datetime, *, state_path: Path | None = None,
     reopened = 0
     for row in (ledger.stuck_threads(now) if min_age is None else ledger.stuck_threads(now, min_age=min_age)):
         key = f"{row['provider']}:{row['event_id']}"
-        if key in done or classify_inbound_text(row["text"]) in {"stop", "start"} or deal_ledger.binding_request(row["text"] or ""):
+        if (key in done or classify_inbound_text(row["text"]) in {"stop", "start"} or deal_ledger.binding_request(row["text"] or "")
+                or text_rules.is_reaction(row["text"] or "")):
             continue
         if ledger.reopen_handoff(row["provider"], row["event_id"]):
             reopened += 1

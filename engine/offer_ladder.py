@@ -30,7 +30,10 @@ NO_WHOLESALER = re.compile(
     r"(?i)\b(?:we|i|seller|the seller|my (?:seller|client)|they|owner)\s+(?:do(?:es)?n'?t|do(?:es)? not|won'?t|will not|"
     r"can'?t|cannot|are not|aren'?t|is not|isn'?t)\s+(?:work(?:ing)?|deal(?:ing)?|do(?:ing)? business)\s+with\s+wholesalers?\b|"
     r"\bno wholesal(?:ers?|ing|e)\b|\bnot (?:working|dealing) with wholesalers?\b|"
-    r"\b(?:seller|owner|we)\s+(?:will not|won'?t|does not|doesn'?t)\s+(?:accept|consider|entertain)\s+(?:any\s+)?(?:offers? from\s+)?wholesal")
+    r"\b(?:seller|owner|we)\s+(?:will not|won'?t|does not|doesn'?t)\s+(?:accept|consider|entertain)\s+(?:any\s+)?(?:offers? from\s+)?wholesal|"
+    # v7.2 (Dec 11, 1591 Hyde Park: "are you a wholesaler? If so sellers not interested.")
+    r"\bwholesal\w*\b[^.!?\n]{0,8}[?.!]?\s*if (?:so|yes|you are)\b[^.!?\n]{0,40}\bnot interested\b|"
+    r"\bif (?:you(?:'re| are)|this is) (?:a )?wholesal\w*\b[^.!?\n]{0,40}\bnot interested\b")
 REJECTS = re.compile(
     r"(?i)\b(?:too low|way low|not (?:even )?close|no(?:where)? near|won'?t (?:accept|take|work|consider)|will not (?:accept|work|take)|"
     r"(?:not|won'?t be) accept(?:ing|ed)?|(?:seller |they |she |he )?(?:declined?|rejected?|passe[sd]) (?:on )?(?:your|the|that) (?:offer|number)|"

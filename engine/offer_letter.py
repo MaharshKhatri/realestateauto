@@ -86,6 +86,8 @@ def route_written(deal, text, price, now, *, enqueued=""):
         return ""
     if str((deal or {}).get("stage") or "").upper() == "DEAD":
         return ""                                                    # v6.8b: a deal that died (or we passed on) raises no [APPROVE-CONTRACT]
+    if deal_ledger.alert_quiet(deal or {}):
+        return ""                                                    # v7.2: no wholesalers / title-paperwork thread / already signed: no alert
     if enqueued:
         return "letter"
     from engine import offer_ladder, written_offer

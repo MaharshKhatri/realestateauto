@@ -5,8 +5,11 @@
     AUTO_LOI_ENABLED      automatic written offer letters (engine/offer_letter: enqueue, dispatch, send_pending). v6.0: an explicit value
                           in the environment wins (off always wins). Unset = automatic: it turns ON by itself after 24 live hours in which
                           the self-audit blocked no number (engine/offer_ladder.self_audit reports every audit here), and turns OFF with an
-                          [AUTO-LOI] alert the moment any draft states a number above the ceiling. A trip stays until the operator re-arms
-                          it (`python -m engine.kill_switches --rearm`), even when the environment says on.
+                          [AUTO-LOI] alert the moment any draft states a number above the ceiling. v7.1: a first trip re-arms itself 48 h
+                          after the last above-ceiling draft (AUTO_LOI_SELF_REARM, default on; the operator does not act on alerts); a second
+                          trip within 7 days of a self re-arm stays until `python -m engine.kill_switches --rearm`. Only a number above the
+                          ceiling restarts the 24-hour clock (AUTO_LOI_CLOCK_RESET_ALL=1 restores "every blocked number"). The letter is a
+                          non-binding LOI and every one still passes the self-audit.
 
 State for the automatic switch: state/auto_loi.json {live_since, last_block_at, last_block, tripped_at, tripped_why}.
 
@@ -26,6 +29,18 @@ DEFAULT_ON = {"METRO_BLAST_ENABLED"}
 AUTO = {"AUTO_LOI_ENABLED"}
 AUTO_AFTER = timedelta(hours=24)
 TRACK = True                         # tests that pin the v5.9 default (off) turn the automatic switch off (conftest)
+
+
+def _flag(name: str, default: bool) -> bool:
+    raw = str(os.environ.get(name, "")).strip().lower()
+    return default if not raw else raw in _ON
+
+
+SELF_REARM = _flag("AUTO_LOI_SELF_REARM", True)   # v7.1: a first trip re-arms itself after REARM_AFTER with no number above the ceiling
+REARM_AFTER = timedelta(hours=48)
+STICKY_WITHIN = timedelta(days=7)                 # a second trip within 7 days of a self re-arm stays until --rearm
+CLOCK_RESET_ALL = _flag("AUTO_LOI_CLOCK_RESET_ALL", False)  # v7.1: only a number above the ceiling restarts the clock (False);
+                                                            # True = every blocked number does (pre-v7.1)
 
 
 def _raw(name: str) -> str:
@@ -54,6 +69,42 @@ def _parse(stamp) -> datetime | None:
     return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
 
 
+def _maybe_self_rearm(st: dict, now: datetime) -> bool:
+    """Clear a non-sticky trip REARM_AFTER after the last number above the ceiling. Mutates st; True when it re-armed."""
+    if not (SELF_REARM and st.get("tripped_at")) or st.get("sticky"):
+        return False
+    last = _parse(st.get("last_over_at") or st.get("tripped_at"))
+    if last is None or now - last < REARM_AFTER:
+        return False
+    st["self_rearmed_at"] = now.isoformat()
+    st["previous_trip"] = st.get("tripped_why", "")
+    st.pop("tripped_at", None)
+    st.pop("tripped_why", None)
+    st["live_since"] = (now - AUTO_AFTER).isoformat()   # REARM_AFTER already covered the clean hours: on at once
+    return True
+
+
+def _check_rearm(now: datetime) -> None:
+    if not (TRACK and SELF_REARM):
+        return
+    rearmed = False
+    try:
+        from engine import desk_state
+        with desk_state.edit(_path(), {}) as st:
+            rearmed = _maybe_self_rearm(st, now)
+    except Exception:                                                # noqa: BLE001 - unreadable = stays as it was (fail closed)
+        return
+    if rearmed:
+        try:
+            from engine import desk_alerts
+            desk_alerts.emit("AUTO-LOI", "re-armed by itself",
+                             f"No draft stated a number above the ceiling for {int(REARM_AFTER.total_seconds() // 3600)} hours, so automatic "
+                             "offer letters are ON again (every letter still passes the self-audit). Another trip within 7 days stays OFF "
+                             "until: python -m engine.kill_switches --rearm")
+        except Exception:                                            # noqa: BLE001
+            pass
+
+
 def auto_loi_on(now: datetime | None = None) -> bool:
     """The automatic AUTO_LOI rule: never while tripped; on once 24 live hours passed with no blocked number."""
     if not TRACK:
@@ -76,6 +127,8 @@ def enabled(name: str, now: datetime | None = None) -> bool:
     if raw in _OFF:
         return False
     if name in AUTO:
+        if TRACK:
+            _check_rearm(now or _now())
         if TRACK and _auto_state().get("tripped_at"):
             return False
         if raw in _ON:
@@ -102,10 +155,17 @@ def note_audit(problems: list[str], now: datetime | None = None) -> None:
     try:
         from engine import desk_state
         with desk_state.edit(_path(), {}) as st:
-            st.update(live_since=now.isoformat(), last_block_at=now.isoformat(), last_block=blocked[0][:160])
+            st.update(last_block_at=now.isoformat(), last_block=blocked[0][:160])
+            if over or CLOCK_RESET_ALL:
+                st["live_since"] = now.isoformat()
+            if over:
+                st["last_over_at"] = now.isoformat()
             newly = bool(over) and not st.get("tripped_at")
             if newly:
                 st.update(tripped_at=now.isoformat(), tripped_why=over[0][:160])
+                prior = _parse(st.get("self_rearmed_at"))
+                if prior is not None and now - prior < STICKY_WITHIN:
+                    st["sticky"] = True
     except Exception:                                                # noqa: BLE001
         logging.getLogger(__name__).warning("auto-LOI state unwritable", exc_info=True)
         return
@@ -125,6 +185,7 @@ def rearm(now: datetime | None = None) -> None:
     with desk_state.edit(_path(), {}) as st:
         st.pop("tripped_at", None)
         st.pop("tripped_why", None)
+        st.pop("sticky", None)
         st["live_since"] = now.isoformat()
 
 

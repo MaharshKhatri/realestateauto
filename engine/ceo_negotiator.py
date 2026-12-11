@@ -546,7 +546,8 @@ def handle_sms_inbound(envelope: dict[str, Any]) -> None:
             + f"\n{text[:1500]}\n\nNothing was sent back. Answer them from the business number or by e-mail.\n")
     from engine import sms_reply_digest                            # v6.8: non-urgent texts are batched into one 30-minute digest
     if sms_reply_digest.ENABLED and not sms_reply_digest.urgent(text):
-        sms_reply_digest.notify(sender, body, text, emit=lambda subj, b: na.mail_self(f"[SMS-REPLY] {subj}", b))
+        sms_reply_digest.notify(sender, body, text, emit=lambda subj, b: na.mail_self(f"[SMS-REPLY] {subj}", b),
+                                key=str(envelope.get("event_id") or envelope.get("message_id") or ""))
         return
     na.mail_self(f"[SMS-REPLY] {sender}", body)
     digest = hashlib.sha1(f"{envelope.get('message_id')}".encode()).hexdigest()[:20]
