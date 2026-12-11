@@ -2208,6 +2208,28 @@ def live_count(queue: list[dict[str, Any]], ctx: Context, now: datetime) -> int:
     return n
 
 
+def _share_env() -> float:
+    try:
+        return min(1.0, max(0.0, float(os.getenv("BUYERS_FIRST_SHARE", "0.5"))))
+    except ValueError:
+        return 0.5
+
+
+BUYERS_FIRST_SHARE = _share_env()     # v7.1: buyer notes jump the line only while they are under this share of what was SENT today and
+                                      # seller Touch 1s are ready (1.0 = the old unlimited first claim; env BUYERS_FIRST_SHARE). Past it the
+                                      # normal shares decide (the track further behind goes). Measured on sends, not on mailbox caps: the
+                                      # fleet sends about half its summed caps, so a cap-based share would never bind.
+
+
+def buyers_first_ok(partner_used: int, deal_used: int) -> bool:
+    """True while buyer notes may still go first: under PARTNER_RESERVE, or under BUYERS_FIRST_SHARE of today's sends."""
+    if BUYERS_FIRST_SHARE >= 1.0 or partner_used < PARTNER_RESERVE:
+        return True
+    if BUYERS_FIRST_SHARE <= 0.0:
+        return False
+    return partner_used < (BUYERS_FIRST_SHARE / (1.0 - BUYERS_FIRST_SHARE)) * max(0, deal_used)
+
+
 def allocate(*, deal_live: int, partner_live: int, deal_ready: bool, partner_ready: bool, deal_used: int, partner_used: int,
              now: datetime, total_cap: int = DAILY_CAP, partner_ceiling: int | None = None, buyers_first: bool = False) -> str | None:
     """Which track sends next: "deal", "partner" or None. Partners are reserved up to PARTNER_RESERVE of the day's slots (Monday-Saturday;
@@ -2217,8 +2239,11 @@ def allocate(*, deal_live: int, partner_live: int, deal_ready: bool, partner_rea
     n = now.astimezone(ET)
     partner_on = partner_live > 0 and n.weekday() not in PARTNER_DAYS_OFF
     deal_on = deal_live > 0
-    if buyers_first and partner_on and partner_ready and (partner_ceiling is None or partner_used < partner_ceiling):
+    if (buyers_first and partner_on and partner_ready and (partner_ceiling is None or partner_used < partner_ceiling)
+            and (not (deal_on and deal_ready) or buyers_first_ok(partner_used, deal_used))):
         return "partner"            # v6.0 item 2: a metro under its buyer target: buyer notes get first claim on the day's capacity
+        # v7.1: ... but only up to BUYERS_FIRST_SHARE of it while seller Touch 1s wait (2026-12-10: 128 of 129 cold sends were buyer notes,
+        # so no new listing agent heard from us and the offer pipeline that feeds contracts dried up)
     ceiling = total_cap if partner_ceiling is None else min(total_cap, partner_ceiling)
     reserve = min(PARTNER_RESERVE, ceiling)
     partner_cap = reserve if deal_on else ceiling

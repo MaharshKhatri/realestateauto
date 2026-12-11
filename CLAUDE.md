@@ -3753,3 +3753,12 @@ pytest                                      # tests
     with unsent deal-queue items or seller e-mails sent in 14 days and fewer than 10 contactable buyers, minus the metros this cycle already worked,
     get `enrich_buyers.py --discover --apply --limit 6` at most hourly (busiest first, the rest rotated by the hour, 3 a run). The priority round
     now runs whenever a priority metro exists, even with no other shortfall. Same scripts, verifier and budget caps; nothing here sends.
+- **v7.1 close two deals by Dec 31, 2026-12-11** (`tests/test_v71_close_two_deals.py`): (1) **Buyer notes share** (`national_autopilot.BUYERS_FIRST_SHARE` 0.5,
+  env, `buyers_first_ok`): while a metro is under its buyer target, buyer notes still go first, but only while they are under PARTNER_RESERVE or
+  under that share of today's SENDS (deal sends x share / (1 - share)) and a seller Touch 1 is ready; past it the normal shares decide. Measured
+  on sends, not on summed mailbox caps (the fleet sends about half its caps, so a cap share never binds). Dec 10: 128 of 129 cold sends were buyer
+  notes. 1.0 = the v6.0 unlimited first claim. (2) **AUTO_LOI self re-arm** (`kill_switches.SELF_REARM`, env `AUTO_LOI_SELF_REARM`, default on):
+  a first trip clears itself 48 h (`REARM_AFTER`) after the last above-ceiling draft, with one "[AUTO-LOI] re-armed by itself" alert; a second trip
+  within 7 days of a self re-arm is sticky until `--rearm`; an explicit AUTO_LOI_ENABLED=0 always wins. Only a number above the ceiling restarts
+  the 24-hour clock now (`CLOCK_RESET_ALL`, env `AUTO_LOI_CLOCK_RESET_ALL=1` restores every blocked number). The letter stays a non-binding LOI and
+  every one passes the self-audit; the operator does not act on alerts, so a permanent trip had left written-offer requests at [APPROVE-CONTRACT].
