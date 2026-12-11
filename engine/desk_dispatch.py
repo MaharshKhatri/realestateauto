@@ -238,9 +238,9 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False, hunting_only
         if not cold and not subject.lower().startswith("re:"):
             subject = "Re: " + subject
         if not seller:
-            from engine.anthropic_dispo_brain import teaser_footer
+            from engine.anthropic_dispo_brain import without_own_footer
             try:                                            # our own postal footer is not the property: guard the text above it
-                outreach_policy.anti_circumvention_guard(body.replace(teaser_footer(), "") + "\n" + subject, d, b)
+                outreach_policy.anti_circumvention_guard(without_own_footer(body) + "\n" + subject, d, b)
             except ValueError:
                 if cold:
                     note_skip(key, aid, "buyer_guard", now)

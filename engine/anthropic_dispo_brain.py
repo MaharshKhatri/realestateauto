@@ -581,6 +581,18 @@ def teaser_footer():
     return f"{op.get('name') or 'Maharsh Khatri'}, {op.get('postal') or ''}".rstrip(", ") + "\n" + hc.OPT_OUT_LINE
 
 
+def without_own_footer(body):
+    """The text the property guard should read: the body with OUR postal footer taken out. The guard reads any street address as the
+    property, so the operator's own postal line (teaser_footer, or the "<name>, <postal>" line of a buy-box note's sign-off) must go first.
+    Only lines that carry the operator's exact postal address are removed; everything else is guarded as written."""
+    from engine import human_copy as hc
+    text = str(body or "").replace(teaser_footer(), "")
+    postal = str(hc.operator().get("postal") or "").strip().casefold()
+    if not postal:
+        return text
+    return "\n".join(line for line in text.split("\n") if postal not in line.casefold())
+
+
 def _metro_teaser(deal, price, now, *, footer=True):
     """A cold buyer teaser: market, size, occupancy, condition words and a rounded price band only. No street, ZIP, agent
     contact, exact price or walkthrough time before the buyer replies "Confirmed"."""
@@ -805,7 +817,7 @@ def reply_teaser(deal_id, now):
     if not body:
         return 0
     try:
-        outreach_policy.anti_circumvention_guard(body.replace(teaser_footer(), ""), deal)
+        outreach_policy.anti_circumvention_guard(without_own_footer(body), deal)
     except ValueError:
         return 0
     found = _matched_buyers(deal, deal_id, price, now)[:REPLY_TEASER_TOP]
