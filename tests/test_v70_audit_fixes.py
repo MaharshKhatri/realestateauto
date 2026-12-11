@@ -181,3 +181,11 @@ def test_a_hanging_metro_search_does_not_stop_the_tick(monkeypatch, tmp_path):
     import json
     status = json.loads((tmp_path / "dispo_tick_status.json").read_text())
     assert status["step"] == "done" and status["finished"]
+
+
+def test_greeting_never_uses_our_own_name():
+    from engine import reply_brain, conversation
+    texts = ["Hi Maharsh,\n\nIt is a condo and can't be rented.\n\nThanks,\nMaharsh"]
+    assert reply_brain.thread_first_name(texts) == ""
+    out = conversation.repair_greeting(None, "Hi there,\n\nThanks.", texts=texts)
+    assert out.startswith("Hi there,")

@@ -127,10 +127,26 @@ def bare_signature_name(body: str) -> str:
 def thread_first_name(texts: Any = (), *, stored: str = "", display: str = "") -> str:
     """The person's first name from a thread, newest message first: a signature under a sign-off, else a bare signed name, then the stored
     contact, then the display name. Every candidate passes clean_name (never a brokerage, team or role inbox)."""
+    own = _own_names()
     for text in reversed([str(t or "") for t in (texts or ())]):
-        if name := signature_name(text) or bare_signature_name(text):
+        if (name := signature_name(text) or bare_signature_name(text)) and name.casefold() not in own:
             return name
-    return clean_name(stored) or clean_name(display)
+    for name in (clean_name(stored), clean_name(display)):
+        if name and name.casefold() not in own:
+            return name
+    return ""
+
+
+def _own_names() -> set[str]:
+    """The operator's own name words (2026-12-11: a reply went out as "Hi Maharsh," because our own sign-off, quoted in the agent's
+    message, was read as their signature). Never a greeting for someone else."""
+    try:
+        from engine import human_copy
+        op = human_copy.operator()
+        words = " ".join(str(op.get(k) or "") for k in ("name", "first_name", "full_name"))
+    except Exception:                                                     # noqa: BLE001
+        words = ""
+    return {w.casefold() for w in re.findall(r"[A-Za-z]+", words + " Maharsh Khatri") if len(w) > 1}
 
 
 def first_name(*, display: str = "", signature_body: str = "", stored: str = "") -> str:
