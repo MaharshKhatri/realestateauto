@@ -19,7 +19,7 @@ def test_rows_become_a_pack_without_probate_and_with_zips():
     rows = ds.read_rows(CSV)
     md, counts = ds.pack_markdown(rows, geocode=lambda a: {"matched_address": "13943 HEYDEN ST, DETROIT, MI, 48223"})
     assert counts == {"rows": 3, "probate": 1, "no_zip": 0, "pack_rows": 2}
-    assert "| 1265 Seymour Ave | Columbus, OH | 43206 | 154900 | 103 | 4 | 4/2 |" in md
+    assert "| 1265 Seymour Ave | Columbus, OH | 43206 | $154,900 | 103 | 4 | 4/2 |" in md
     assert "48223" in md and "Outer" not in md
 
 

@@ -65,6 +65,12 @@ def zip_of(rec: dict[str, str], geocode=None) -> str:
     return ""
 
 
+def money(cell: str) -> str:
+    """The pack reads dollar figures with a "$" ("$154,900"); the sheet gives a bare number."""
+    digits = re.sub(r"[^\d]", "", str(cell or ""))
+    return f"${int(digits):,}" if digits else ""
+
+
 def cuts_of(notes: str) -> int:
     m = re.search(r"(\d+)\s+price cuts?", notes or "", re.I)
     return int(m.group(1)) if m else (1 if re.search(r"(?i)price cut|cut from|cut to", notes or "") else 0)
@@ -79,7 +85,7 @@ def pack_markdown(rows: list[dict[str, str]], *, geocode=None) -> tuple[str, dic
     counts = {"rows": len(rows), "probate": 0, "no_zip": 0, "pack_rows": 0}
     cols = ("Address", "Market", "ZIP", "AskingPrice", "DOM", "PriceCutCount", "Beds/Baths", "ListingAgent_Name", "Agent_Phone",
             "Agent_Verified_Email", "Source_URL", "SellerType_Signal")
-    lines = ["# Duet Sellers", "", "| " + " | ".join(cols) + " |", "|" + "---|" * len(cols)]
+    lines = ["# Duet Sellers", "", "| " + " | ".join(cols) + " |", "| " + " | ".join("---" for _ in cols) + " |"]
     for rec in rows:
         notes = rec.get("notes", "")
         if SKIP_WORDS.search(notes):
@@ -89,7 +95,7 @@ def pack_markdown(rows: list[dict[str, str]], *, geocode=None) -> tuple[str, dic
         if not zip5:
             counts["no_zip"] += 1
             continue
-        cells = [rec.get("address", ""), f"{rec.get('city', '')}, {rec.get('state', '').upper()}", zip5, rec.get("ask", ""), rec.get("dom", ""),
+        cells = [rec.get("address", ""), f"{rec.get('city', '')}, {rec.get('state', '').upper()}", zip5, money(rec.get("ask", "")), rec.get("dom", ""),
                  str(cuts_of(notes)), beds_baths(notes), rec.get("agent", ""), rec.get("phone", ""), rec.get("email", ""), rec.get("link", ""),
                  notes]
         lines.append("| " + " | ".join(str(c).replace("|", "/").replace("\n", " ") for c in cells) + " |")
@@ -137,10 +143,11 @@ def main(argv: list[str] | None = None) -> int:
     cmd += ["--live-check"] if a.apply else ["--dry-run"]
     res = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True, timeout=3000)
     try:
-        funnel = json.loads(res.stdout.strip().splitlines()[-1]) if res.stdout.strip() else {}
+        funnel = json.loads(res.stdout) if res.stdout.strip() else {}
     except ValueError:
         funnel = {"importer_output": "not json"}
-    keep = {k: v for k, v in (funnel.items() if isinstance(funnel, dict) else []) if isinstance(v, (int, float, str)) and len(str(v)) < 60}
+    keep = {k: v for k, v in (funnel.items() if isinstance(funnel, dict) else [])
+            if k in ("appended", "eligible_now", "already_contacted_total", "needs_verification", "blocked_total", "sms_only", "rows")}
     print(json.dumps({**counts, "applied": a.apply, "importer_exit": res.returncode, **keep}))
     return 0 if res.returncode == 0 else 1
 
