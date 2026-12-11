@@ -294,6 +294,14 @@ class SendResult:
         }
 
 
+def _convo_kind(key, reply_to=None) -> str:
+    """The conversation kind of a text: "salvage-" keys are the one salvage, "correction-" keys the operator's correction of a false
+    statement we sent (2026-12-11, owner-instructed; engine/conversation.py allows one per person per 7 days), replies, else auto."""
+    key = str(key or "")
+    return ("salvage" if key.startswith("salvage-") else "correction" if key.startswith("correction-")
+            else "reply" if reply_to is not None else "auto")
+
+
 @dataclass(frozen=True, slots=True)
 class SMSGatewayConfig:
     state_dir: Path = Path("state")
@@ -1297,7 +1305,7 @@ class ComplianceLedger:
                 db.execute("ROLLBACK")
                 raise SMSPermissionError(why)
             from engine import conversation                            # v6.6: the person's whole history, every channel and mailbox
-            if convo := conversation.refused(conversation.may_send(contact.phone, "sms", "salvage" if str(idempotency_key).startswith("salvage-") else "reply" if reply_to is not None else "auto", body, now=now)):
+            if convo := conversation.refused(conversation.may_send(contact.phone, "sms", _convo_kind(idempotency_key, reply_to), body, now=now)):
                 db.execute("ROLLBACK")
                 raise SMSDuplicate(convo)
 
@@ -1851,7 +1859,7 @@ class SMSGateway:
         )
         from engine import conversation
         conversation.sms_event(contact.phone, body, direction="out", now=now, message_id=result.message_id or key,
-                               kind="reply" if reply_to is not None else "auto")
+                               kind=_convo_kind(key, reply_to))
         return SendResult(
             status="sent",
             idempotency_key=key,

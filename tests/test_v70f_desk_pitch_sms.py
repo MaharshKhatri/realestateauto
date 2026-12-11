@@ -68,8 +68,9 @@ def test_state_gate_blocks_inquiry_only_states(monkeypatch):
 
 
 def test_a_salvage_key_reaches_the_conversation_gate_as_salvage():
-    src = open(__import__("engine.sms_gateway", fromlist=["x"]).__file__).read()
-    assert '"salvage" if str(idempotency_key).startswith("salvage-")' in src
+    from engine import sms_gateway
+    src = open(sms_gateway.__file__).read()
+    assert "_convo_kind(idempotency_key, reply_to)" in src and sms_gateway._convo_kind("salvage-x") == "salvage"
 
 
 def test_a_failed_template_step_never_raises_out_of_reply_brain(monkeypatch):
@@ -109,3 +110,11 @@ def test_alert_throttle_holds_repeat_status_alerts_for_the_digest(monkeypatch, t
     assert desk_alerts.emit("APPROVE-CONTRACT", "y", "b2", deliver=deliver)
     assert sent == ["SUPPLY-LOW", "APPROVE-CONTRACT", "APPROVE-CONTRACT"]
     assert any(line.startswith("SUPPLY-LOW x1") for line in desk_alerts.held_lines())
+
+
+def test_a_correction_text_is_one_per_person_per_week():
+    from engine import sms_gateway
+    assert sms_gateway._convo_kind("correction-abc") == "correction"
+    assert sms_gateway._convo_kind("op-abc") == "auto"
+    assert sms_gateway._convo_kind("salvage-abc") == "salvage"
+    assert sms_gateway._convo_kind("x", reply_to=object()) == "reply"

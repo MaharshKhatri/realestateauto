@@ -65,6 +65,7 @@ BUYER_PITCHES_PER_DAY = 2          # v6.8: a cash buyer may hear about two diffe
 BUYER_CHECKIN_GAP = timedelta(days=6)   # v7.1: a relationship check-in ("what are you buying now?") at most weekly ...
 BUYER_CHECKIN_UNANSWERED = 3            # ... and never a 4th in a row with no reply (engine/buyer_relationships rests them 90 days)
 EXCLUDED_KINDS = frozenset({"alert"})
+CORRECTION_GAP = timedelta(days=7)
 
 
 # -- storage --------------------------------------------------------------------------------------------------------------------------
@@ -687,6 +688,11 @@ def _decide(ps: PersonState, channel: str, kind: str, body: str, prop: str, now:
         return Decision(False, "annoyed")
     if kind == "salvage" and salvaged:
         return Decision(False, "salvage_once")
+    if kind == "correction":                                        # 2026-12-11 (owner): correcting a false statement we sent is not held
+        week = now - CORRECTION_GAP                                  # by the cadence rules; one per person per 7 days, body rules still apply
+        if any(e["kind"] == "correction" and e["_ts"] >= week for e in ps.outbound):
+            return Decision(False, "correction_once_7d")
+        return _body_rules(ps, kind, body, prop, now, engaged=True)
     if unprompted and ps.ball == "them":
         return Decision(False, "ball_with_them")
     if kind in ("touch2", "touch3", "touch4") and ps.replied_ever:      # v6.6 Part F: a cold bump only to a person who never replied anywhere

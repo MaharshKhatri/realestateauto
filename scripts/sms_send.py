@@ -124,6 +124,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--body", required=True)
     ap.add_argument("--deal", default="", help="the deal id (deal_ledger) this text is about")
     ap.add_argument("--tz", default="", help="the recipient's IANA time zone (default: the deal's state, else Eastern)")
+    ap.add_argument("--correction", action="store_true",
+                    help="corrects a false statement we sent: one per person per 7 days past the cadence rules; every other gate applies")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args(argv)
     from core.config import load_dotenv
@@ -149,7 +151,7 @@ def main(argv: list[str] | None = None) -> int:
     gateway.config = dataclasses.replace(gateway.config, state_dir=sms_transport.root())   # the program's own ledger and number pool
     gateway.ledger = type(gateway.ledger)(Path(gateway.config.state_dir) / "sms_compliance.db")
     phone = normalize_phone(a.to)
-    key = "op-" + hashlib.sha256(f"{phone}|{body}".encode()).hexdigest()[:24]
+    key = ("correction-" if a.correction else "op-") + hashlib.sha256(f"{phone}|{body}".encode()).hexdigest()[:24]
     status, number = sms_transport.send_operator_text(gateway, phone, body, key, now, zone)
     ok = status in {"sent", "queued", "accepted", "sending", "delivered"}
     print(("SENT " if ok else "REFUSED ") + status + (f" from ...{str(number)[-4:]}" if number else ""))
