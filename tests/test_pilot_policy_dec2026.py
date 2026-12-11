@@ -149,7 +149,7 @@ def test_the_policy_loads_whole_and_is_named_by_the_state_profiles_line():
     assert pol["emd"] == {"small": 250, "large": 250, "break_price": 150000, "due_business_days": 3,
                           "refundable_inspection_business_days": 10, "kill_switch_business_day": 8,
                           "wired_to": "named title company"}
-    assert (pol["fees"]["floor"], pol["fees"]["target_low"], pol["fees"]["target_high"]) == (2500, 3500, 8000)
+    assert (pol["fees"]["floor"], pol["fees"]["target_low"], pol["fees"]["target_high"]) == (1000, 3500, 8000)
     assert pol["close_days"] == {"min": 14, "max": 21}
     assert pol["velocity"] == {"dom_free_yoy": 0.10, "dom_slope": 0.10, "dom_cap": 0.04, "reduced_free_pts": 5,
                                "reduced_slope": 0.002, "reduced_cap": 0.02, "total_cap": 0.05}
@@ -519,8 +519,8 @@ def test_each_call_gets_its_own_copy_and_an_edit_is_read_at_once(tmp_path, monke
     first["fees"]["floor"] = 1
     first["markets"].clear()
     again = qp.pilot_policy()
-    assert again["fees"]["floor"] == 2500 and len(again["markets"]) == len(MARKETS)
-    path.write_text(path.read_text(encoding="utf-8").replace("floor: 2500", "floor: 250"), encoding="utf-8")
+    assert again["fees"]["floor"] == 1000 and len(again["markets"]) == len(MARKETS)
+    path.write_text(path.read_text(encoding="utf-8").replace("floor: 1000", "floor: 250"), encoding="utf-8")
     later = path.stat().st_mtime_ns + 5_000_000_000
     os.utime(path, ns=(later, later))
     assert qp.pilot_policy()["fees"]["floor"] == 250 and qp.pilot_knob("fees.floor") == 250
@@ -528,7 +528,7 @@ def test_each_call_gets_its_own_copy_and_an_edit_is_read_at_once(tmp_path, monke
 
 def test_pilot_knob_uses_the_shipped_values_while_the_policy_is_off(tmp_path, monkeypatch):
     policy_off(tmp_path, monkeypatch)
-    assert qp.pilot_knob("fees.floor") == 2500 and qp.pilot_knob("rental.cap_rate") == 0.09
+    assert qp.pilot_knob("fees.floor") == 1000 and qp.pilot_knob("rental.cap_rate") == 0.09
     assert qp.pilot_knob("funding.fallback_fee_pct") == 0.015 and qp.pilot_knob("reach_min") == 0.70
     assert qp.pilot_knob("queue.target_depth") == 150 and qp.pilot_knob("queue.tier1_share") == 0.6
     assert qp.pilot_knob("listing.price.min") == 50000 and qp.pilot_knob("budgets.rentcast_arv_month") == 0
@@ -992,13 +992,13 @@ def test_the_flip_exit_wins_on_a_cheap_rent_house():
     r = om.dec2026_dual_exit(**BASE)
     assert set(om.DUAL_EXIT_KEYS) <= set(r)
     assert (r["flip_buyer_max"], r["rental_buyer_max"], r["buyer_max"], r["exit"]) == (75000, 37000, 75000, "flip")
-    assert (r["fee_floor"], r["fee_target"], r["max_contract"], r["target_contract"]) == (2500, 3750, 72500, 71250)
-    assert (r["emd"], r["reach"], r["viable"], r["policy"]) == (250, 0.725, True, NAME)
+    assert (r["fee_floor"], r["fee_target"], r["max_contract"], r["target_contract"]) == (1000, 3750, 74000, 71250)
+    assert (r["emd"], r["reach"], r["viable"], r["policy"]) == (250, 0.74, True, NAME)
     assert r["drag"]["total"] == 250.5 and r["assignment_net"] == 3750 and r["double_close_net"] == 3490.5
     assert r["rental_detail"]["noi"] == pytest.approx(6376.8) and r["rental_detail"]["binding"] == "cap"
     text = " | ".join(r["notes"])
     for needle in ("flood status unknown", "70% x ARV 150,000", "rental exit", "the listing's annual taxes",
-                   "exit: flip", "fee: floor 2,500", "reach:", "earnest money 250", "deed costs on the 71,250 contract",
+                   "exit: flip", "fee: floor 1,000", "reach:", "earnest money 250", "deed costs on the 71,250 contract",
                    "double close nets 3,490.50"):
         assert needle in text, needle
 
@@ -1022,7 +1022,7 @@ def test_hud_rents_give_a_rental_max_and_the_larger_exit_wins():
                              fmr_rents={"rents": {"2": 1500, "3": 1900}}, annual_taxes=1500)
     assert (r["flip_buyer_max"], r["rental_buyer_max"], r["buyer_max"], r["exit"]) == (50000, 55000, 55000, "rental")
     assert r["rental_detail"]["binding"] == "arv"                         # 78% of ARV caps the cap-rate value
-    assert (r["fee_target"], r["max_contract"], r["target_contract"], r["reach"]) == (3500, 52500, 51500, 0.75)
+    assert (r["fee_target"], r["max_contract"], r["target_contract"], r["reach"]) == (3500, 54000, 51500, 0.7714)
     assert r["viable"] is True and r["emd"] == 250
     assert r["drag"]["total"] == 65.0 and r["double_close_net"] == 3435.0
 
@@ -1032,13 +1032,13 @@ def test_fee_target_band_and_the_large_earnest_money():
     assert (big["buyer_max"], big["fee_target"], big["target_contract"], big["emd"]) == (230000, 8000, 222000, 250)
     assert big["rental_buyer_max"] is None and big["exit"] == "flip" and big["viable"] is True
     small = om.dec2026_dual_exit(arv=80000, rehab=10000, ask=60000, state="OH", county="Franklin")
-    assert (small["buyer_max"], small["fee_target"], small["max_contract"], small["reach"]) == (46000, 3500, 43500, 0.725)
+    assert (small["buyer_max"], small["fee_target"], small["max_contract"], small["reach"]) == (46000, 3500, 45000, 0.75)
 
 
 def test_reach_under_70_percent_is_not_viable_but_keeps_its_numbers():
     r = om.dec2026_dual_exit(**{**BASE, "ask": 110000})
-    assert r["viable"] is False and r["reach"] == pytest.approx(0.6591, abs=1e-4)
-    assert r["max_contract"] == 72500 and r["emd"] == 250 and r["double_close_net"] == 3490.5
+    assert r["viable"] is False and r["reach"] == pytest.approx(0.6727, abs=1e-4)
+    assert r["max_contract"] == 74000 and r["emd"] == 250 and r["double_close_net"] == 3490.5
 
 
 def test_michigan_tennessee_and_georgia_are_priced_without_state_profiles():

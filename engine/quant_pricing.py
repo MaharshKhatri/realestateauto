@@ -699,7 +699,7 @@ PILOT_KNOBS: dict[str, tuple[float, float, float, bool]] = {
     "emd.due_business_days": (3, 0, 30, True),
     "emd.refundable_inspection_business_days": (10, 0, 60, True),
     "emd.kill_switch_business_day": (8, 0, 60, True),
-    "fees.floor": (2500, 0, 1e6, True),
+    "fees.floor": (1000, 0, 1e6, True),
     "fees.target_low": (3500, 0, 1e6, True),
     "fees.target_high": (8000, 0, 1e6, True),
     "fees.target_share_of_buyer_max": (0.05, 0, 0.5, False),

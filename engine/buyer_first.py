@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import logging
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -318,6 +319,49 @@ def confirmed_alerts(now: datetime) -> int:
 
 
 # -- 5. the inspection clock ---------------------------------------------------------------------------------------------------------
+def _packet_emd(deal: dict) -> int:
+    """The EMD written into the deal's generated contract packet (state/packets/<id>/manifest.json facts.emd), matched by deal id or by
+    the house number + first street word in the folder name."""
+    import json
+    street = str(deal.get("street") or "").lower().split()
+    want = {str(deal.get("id") or "").lower()}
+    slug = "-".join(street[:2]) if len(street) >= 2 else ""
+    for root in (Path("state") / "packets", Path("contracts")):
+        if not root.is_dir():
+            continue
+        for manifest in sorted(root.glob("*/manifest.json")):
+            folder = manifest.parent.name.lower()
+            if folder not in want and not (slug and slug in folder):
+                continue
+            try:
+                facts = json.loads(manifest.read_text(encoding="utf-8")).get("facts") or {}
+                value = int(float(facts.get("emd") or 0))
+            except (OSError, ValueError, TypeError):
+                continue
+            if value > 0:
+                return value
+    return 0
+
+
+def deal_emd(key: str, deal: dict) -> tuple[int, str]:
+    """v7.2 (Dec 11: the Hamilton hint said --amount 250; the signed contract and the title receipt say $500): the deposit actually agreed:
+    the deal's own facts, else the generated contract packet, else the policy amount for the accepted price."""
+    f = deal.get("facts") or {}
+    for field in ("emd_amount", "emd_paid", "earnest_money"):
+        value = int(_amount(f.get(field) or deal.get(field)) or 0)
+        if value > 0:
+            return value, f"the deal record ({field})"
+    if value := _packet_emd({**deal, "id": deal.get("id") or key}):
+        return value, "the signed contract packet"
+    try:
+        from engine import money_safety
+        price = _amount(deal.get("accepted_price") or f.get("price_floor"))
+        return int(money_safety.emd_for(price) if price else money_safety.EARNEST_UNDER), "the policy default (no amount on file)"
+    except Exception:                                                   # noqa: BLE001
+        return 250, "the policy default (no amount on file)"
+
+
+
 def inspection_clock(now: datetime) -> int:
     from engine import buyer_shortlist, buyer_targets, desk_alerts
     on_file = buyer_targets._inspection_days_left(now)
@@ -338,15 +382,12 @@ def inspection_clock(now: datetime) -> int:
                        if (accepted + timedelta(days=i)).astimezone(ET).weekday() < 5)
             est = f" Estimated from the acceptance date: about {max(0, 10 - days)} of 10 inspection business days left."
         short = "".join(ch for ch in key if ch.isalnum() or ch in "-_")[:24]
-        try:                                                            # v6.9: the deposit actually agreed, else the funded default ($250), never $1,000
-            from engine import money_safety
-            emd = int(_amount((deal.get("facts") or {}).get("emd_amount") or deal.get("emd_amount")) or money_safety.EARNEST_UNDER)
-        except Exception:                                               # noqa: BLE001
-            emd = 250
+        emd, emd_src = deal_emd(key, deal)
         body = (f"{name}: the seller side is accepted / under contract but no escrow is on file, so the inspection deadline, the "
                 f"Day-8 cancel notice and the EMD cap are not running.{est}\n\n"
                 "Start the clock (effective date = the day the fully signed agreement was delivered):\n"
-                f"  python -m engine.emd_tracker --open {short} --amount {emd} --effective YYYY-MM-DD\n")
+                f"  python -m engine.emd_tracker --open {short} --amount {emd} --effective YYYY-MM-DD\n"
+                f"(EMD ${emd:,} from {emd_src}; check it against the title company's EMD receipt before you run it.)\n")
         desk_alerts.emit("INSPECTION-CLOCK", f"{name}: inspection clock not on file ({today})"[:140], body)
         with desk_state.edit(deal_ledger.path(), {"deals": {}}) as doc:
             if row := doc["deals"].get(key):

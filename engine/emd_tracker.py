@@ -80,7 +80,7 @@ def _save(data: dict[str, Any]) -> None:
 
 
 def open_escrow(deal_id: str, amount: float, effective: str, *, title: str = "", agent_email: str = "", title_email: str = "",
-                street: str = "", inspection_days: int = 10, deal: str = "") -> dict[str, Any]:
+                street: str = "", inspection_days: int = 10, deal: str = "", manual_cancel: bool = False) -> dict[str, Any]:
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,24}", deal_id):
         raise ValueError("deal id: letters, digits, - and _ only (never an address)")
     date.fromisoformat(effective)
@@ -94,7 +94,7 @@ def open_escrow(deal_id: str, amount: float, effective: str, *, title: str = "",
             raise ValueError(f"deposit ${amount:,.0f} exceeds the ${available(data):,.0f} available")
         escrow = {"id": deal_id, "amount": amount, "effective_date": effective, "title_company": title, "agent_email": agent_email,
                   "title_email": title_email, "street": street, "inspection_days": int(inspection_days),
-                  **({"deal": deal} if deal else {}), **{f: False for f in FLAGS}}
+                  **({"deal": deal} if deal else {}), **({"manual_cancel": True} if manual_cancel else {}), **{f: False for f in FLAGS}}
         data["active_escrows"].append(escrow)
         _save(data)
         return escrow
@@ -222,7 +222,10 @@ def check(now: datetime) -> list[tuple[str, int]]:
         if day == 7:
             _deadline_alert(escrow, due)
         if day == 8 and not escrow.get("cancellation_sent_at"):
-            auto_cancel(escrow, now)
+            if escrow.get("manual_cancel"):
+                manual_cancel_alert(escrow, due)   # v7.2: tracked only: the cancellation stays the operator's signed step
+            else:
+                auto_cancel(escrow, now)
     return fired
 
 
@@ -251,6 +254,19 @@ def auto_cancel(escrow: dict[str, Any], now: datetime) -> str:
     except Exception:                                                # noqa: BLE001 - an alert never stops the check
         pass
     return status
+
+
+def manual_cancel_alert(escrow: dict[str, Any], due: dict[Any, datetime]) -> None:
+    """v7.2: an escrow opened with --manual-cancel never sends a cancellation by itself. On Day 8 the operator gets one [APPROVE-CONTRACT]
+    with the staged notice to sign and send by hand if no buyer has committed."""
+    from engine import desk_alerts
+    try:
+        desk_alerts.emit("APPROVE-CONTRACT", f"{escrow['id']}: inspection ends {due['end']:%a %b %-d}: cancel by hand if no buyer",
+                         f"Deal {escrow['id']} is tracked with manual cancellation: nothing was sent. No buyer has committed (assignment signed + "
+                         f"non-refundable deposit). If you are cancelling, sign and send the staged notice "
+                         f"(state/emd/{escrow['id']}_cancellation_notice.md) to the listing agent and title before {due['end']:%A %B %-d} 5 PM ET.")
+    except Exception:                                                # noqa: BLE001
+        pass
 
 
 def _deadline_alert(escrow: dict[str, Any], due: dict[Any, datetime]) -> None:
@@ -293,13 +309,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--title-email", default="")
     ap.add_argument("--street", default="")
     ap.add_argument("--inspection-days", type=int, default=DEFAULT_INSPECTION_DAYS, help="the contract's inspection length (business days)")
+    ap.add_argument("--manual-cancel", action="store_true", help="track deadlines only; Day 8 alerts instead of sending the cancellation")
     ap.add_argument("--confirm", nargs=2, metavar=("ID", "FLAG"))
     ap.add_argument("--close", metavar="ID")
     ap.add_argument("--outcome")
     a = ap.parse_args(argv)
     if a.open:
         open_escrow(a.open, a.amount, a.effective or "", title=a.title, agent_email=a.agent_email, title_email=a.title_email, inspection_days=a.inspection_days,
-                    street=a.street)
+                    street=a.street, manual_cancel=a.manual_cancel)
     if a.confirm:
         confirm(*a.confirm)
     if a.close:

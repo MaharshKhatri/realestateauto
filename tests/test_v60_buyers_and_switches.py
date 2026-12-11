@@ -105,6 +105,7 @@ def test_metro_blast_defaults_on_and_an_explicit_off_wins(monkeypatch):
 
 def test_auto_loi_turns_on_after_24_clean_hours_and_a_blocked_number_restarts_the_clock(monkeypatch):
     monkeypatch.delenv("AUTO_LOI_ENABLED", raising=False)
+    monkeypatch.setattr(kill_switches, "CLOCK_RESET_ALL", True)     # pre-v7.1 rule (v7.1: only above-ceiling numbers reset the clock)
     t0 = NOW
     assert kill_switches.auto_loi_on(t0) is False                   # the clock starts now
     assert kill_switches.auto_loi_on(t0 + timedelta(hours=23)) is False
@@ -116,6 +117,7 @@ def test_auto_loi_turns_on_after_24_clean_hours_and_a_blocked_number_restarts_th
 
 
 def test_a_number_above_the_ceiling_trips_auto_loi_off_with_one_alert_even_when_env_says_on(monkeypatch, _no_mail):
+    monkeypatch.setattr(kill_switches, "SELF_REARM", False)         # v7.1 self re-arm has its own tests (the clock here is real time)
     monkeypatch.setenv("AUTO_LOI_ENABLED", "1")
     assert kill_switches.enabled("AUTO_LOI_ENABLED") is True
     kill_switches.note_audit(["states $90,000 above the ceiling $75,000 (buyer max $80,000)"], NOW)

@@ -82,7 +82,7 @@ def test_the_ingester_default_floor_is_five_thousand_and_the_option_stays(tmp_pa
     deal = _good(max_offer=bm - 5000, fee=5000)
     (tmp_path / "deals_batch1.json").write_text(json.dumps({"deals": [deal]}))
     assert ing.main(["--dir", str(tmp_path), "--no-dns", "--no-db"]) == 0           # default: a $5,000 fee is accepted
-    assert ing.MIN_SPREAD == 5000
+    assert ing.MIN_SPREAD == 1000
     assert len(json.loads((tmp_path / "note_overnight.json").read_text())) == 1
     assert ing.main(["--dir", str(tmp_path), "--no-dns", "--no-db", "--min-spread", "10000"]) == 0   # the option stays
     assert ing.MIN_SPREAD == 10000 and json.loads((tmp_path / "note_overnight.json").read_text()) == []

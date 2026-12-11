@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable
 
 ROUND = 500
-FEE_FLOOR = 1_000                     # = deal_ledger.FEE_FLOOR: the least the deal leaves us (v7.1: $1K, was $5K)
+FEE_FLOOR = 1_000                     # = deal_ledger.FEE_FLOOR: the least the deal leaves us
 OPEN_FEE, MID_FEE = 15_000, 10_000
 REVERSE_CAP = True                    # v7.1: deal["reverse"] (engine/reverse_wholesale) caps buyer_max at the lined-up buyer's number
 MAX_OPEN_TO_ASK = 0.90
@@ -31,7 +31,10 @@ NO_WHOLESALER = re.compile(
     r"(?i)\b(?:we|i|seller|the seller|my (?:seller|client)|they|owner)\s+(?:do(?:es)?n'?t|do(?:es)? not|won'?t|will not|"
     r"can'?t|cannot|are not|aren'?t|is not|isn'?t)\s+(?:work(?:ing)?|deal(?:ing)?|do(?:ing)? business)\s+with\s+wholesalers?\b|"
     r"\bno wholesal(?:ers?|ing|e)\b|\bnot (?:working|dealing) with wholesalers?\b|"
-    r"\b(?:seller|owner|we)\s+(?:will not|won'?t|does not|doesn'?t)\s+(?:accept|consider|entertain)\s+(?:any\s+)?(?:offers? from\s+)?wholesal")
+    r"\b(?:seller|owner|we)\s+(?:will not|won'?t|does not|doesn'?t)\s+(?:accept|consider|entertain)\s+(?:any\s+)?(?:offers? from\s+)?wholesal|"
+    # v7.2 (Dec 11, 1591 Hyde Park: "are you a wholesaler? If so sellers not interested.")
+    r"\bwholesal\w*\b[^.!?\n]{0,8}[?.!]?\s*if (?:so|yes|you are)\b[^.!?\n]{0,40}\bnot interested\b|"
+    r"\bif (?:you(?:'re| are)|this is) (?:a )?wholesal\w*\b[^.!?\n]{0,40}\bnot interested\b")
 REJECTS = re.compile(
     r"(?i)\b(?:too low|way low|not (?:even )?close|no(?:where)? near|won'?t (?:accept|take|work|consider)|will not (?:accept|work|take)|"
     r"(?:not|won'?t be) accept(?:ing|ed)?|(?:seller |they |she |he )?(?:declined?|rejected?|passe[sd]) (?:on )?(?:your|the|that) (?:offer|number)|"

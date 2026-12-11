@@ -35,6 +35,22 @@ WALK_DECLINE = re.compile(r"(?i)^\s*(?:no|nope|sorry)\b(?!\s+problem)|\bnot (?:a
                           r"(?:do|make|show|have|allow|accommodate)\b|\b(?:won'?t|doesn'?t|does not|will not) work\b|\bnot (?:a )?good (?:time|day)\b|"
                           r"\bno (?:showings?|walk-?throughs?|access|in-person)\b|\b(?:declined?|refused?)\b[^.?!\n]{0,30}\b(?:showing|walk|access|visit)|"
                           r"\b(?:showing|walk-?through|access)s?\b[^.?!\n]{0,30}\b(?:declined|refused|not allowed)\b")
+# v7.2 (Dec 11, 2204 Gipsy: 'Liked "No rush, Chris..."' got our last text repeated; Dec 10, 8118 7th Ave S: 'Loved "Thanks, I have the
+# seller's number..."' raised [APPROVE-CONTRACT]): an iMessage / RCS reaction forwarded as SMS quotes OUR words back. It is never a reply.
+REACTION = re.compile(r"(?im)^\s*(?:liked|loved|disliked|laughed at|emphasi[sz]ed|questioned|reacted\s+\S{1,12}\s+to|"
+                      r"removed (?:a )?(?:like|heart|reaction|\S{1,12}) from)\s+[\"“”'‘’].*$")
+
+
+def strip_reactions(text: str) -> str:
+    return REACTION.sub("", str(text or "")).strip()
+
+
+def is_reaction(text: str) -> bool:
+    """The whole message is one or more reactions ("Liked “…”", "Loved \"…\"", "Reacted 👍 to “…”"): no reply, no alert, not unanswered."""
+    text = str(text or "").strip()
+    return bool(text) and bool(REACTION.search(text)) and not strip_reactions(text)
+
+
 STRICT_BOOKED = True            # v6.8: "booked" = a walker or a buyer booked it, or the agent's own confirmed text (fixtures before v6.8 pin it off)
 BOOKED_CLAIM = re.compile(
     r"\b(?:walk[- ]?through|showing|walk)\b[^.?!\n]{0,30}\b(?:is |are |has been |was )?(?:booked|confirmed|scheduled|set(?: up)?|locked in|on the calendar)\b|"

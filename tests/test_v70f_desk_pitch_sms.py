@@ -64,3 +64,9 @@ def test_state_gate_blocks_inquiry_only_states(monkeypatch):
     monkeypatch.setattr(t, "copy_for", lambda row, now: (row["phone"], "Hi there, a deal in ZIP 43211. Buying here?"))
     out = t._desk_pitch_rows(datetime(2026, 12, 11, 17, tzinfo=timezone.utc), set(), set(), deals)
     assert [e[1] for e in out] == ["oh"]
+
+
+
+def test_a_salvage_key_reaches_the_conversation_gate_as_salvage():
+    src = open(__import__("engine.sms_gateway", fromlist=["x"]).__file__).read()
+    assert '"salvage" if str(idempotency_key).startswith("salvage-")' in src
