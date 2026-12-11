@@ -193,7 +193,7 @@ def test_accepted_deal_without_an_escrow_gets_the_exact_clock_command_once_a_day
     desk.put(accepted_at=(NOW - timedelta(days=3)).isoformat())
     assert buyer_first.inspection_clock(NOW) == 1
     kind, _entity, body = desk.alerts[-1]
-    assert kind == "INSPECTION-CLOCK" and "python -m engine.emd_tracker --open deal-columbus-1 --amount 1000" in body
+    assert kind == "INSPECTION-CLOCK" and "python -m engine.emd_tracker --open deal-columbus-1 --amount 250" in body
     assert buyer_first.inspection_clock(NOW + timedelta(hours=2)) == 0
     monkeypatch.setattr(buyer_targets, "_inspection_days_left", lambda now: {KEY: 6})
     assert buyer_first.inspection_clock(NOW + timedelta(days=1)) == 0

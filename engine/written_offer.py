@@ -86,11 +86,14 @@ def sms_body(photos_online: bool = False) -> str:
     return SMS_LINE_ONLINE if photos_online else SMS_LINE
 
 
-def start(deal: dict[str, Any], now: datetime | None = None) -> bool:
+def start(deal: dict[str, Any], now: datetime | None = None, *, reason: str = "request") -> bool:
     """Launch the comps-only underwrite for a deal with no ceiling. -> True when a job was started now."""
     now = now or _now()
     deal_id = str((deal or {}).get("id") or "")
-    if not deal_id or has_ceiling(deal):
+    if not deal_id:
+        return False
+    from engine import ceiling_evidence                                 # v6.9: an ask-only guess is not a ceiling worth keeping: run the comps
+    if has_ceiling(deal) and not ceiling_evidence.weak(deal):
         return False
     job = _jobs().get(deal_id) or {}
     try:
@@ -99,7 +102,7 @@ def start(deal: dict[str, Any], now: datetime | None = None) -> bool:
         last = None
     if last is not None and now - last < timedelta(hours=DEDUPE_HOURS):
         return False
-    _set_job(deal_id, started_at=now.isoformat(), status="running")
+    _set_job(deal_id, started_at=now.isoformat(), status="running", reason=reason)
     try:
         if LAUNCH is not None:
             LAUNCH(deal_id)
@@ -175,10 +178,21 @@ def underwrite(deal_id: str, now: datetime | None = None, *, sold: Any = None, e
         with desk_state.edit(deal_ledger.path(), {"deals": {}}) as doc:
             row = doc["deals"].get(deal_id)
             if row is not None:
+                from engine import ceiling_evidence
+                guess = ceiling_evidence.weak(row)                  # v6.9: comps replace an ask-only guess; any other underwriting stays
                 under = row.setdefault("underwriting", {})
                 for key, value in (("flip_max", flip), ("rental_max", rental), ("flex_buyer_max", flex)):
-                    if value > 0 and not under.get(key):            # never overwrite an underwriting already on file
+                    if value > 0 and (guess or not under.get(key)):  # never overwrite an evidenced underwriting already on file
                         under[key] = value
+                if guess:
+                    for key, value in (("flip_max", flip), ("rental_max", rental)):
+                        if value <= 0:
+                            under.pop(key, None)
+                    under["arv"] = summary["arv"]
+                    under["rehab"] = summary["rehab"]
+                    under["replaced_ask_guess_at"] = now.isoformat()
+                if summary["comps"] >= ceiling_evidence.MIN_COMPS:
+                    under["ceiling_evidence"] = "comps"
                 under["comps_only"] = summary
                 deal = row
         lad = offer_ladder.compute(deal)
@@ -197,8 +211,10 @@ def underwrite(deal_id: str, now: datetime | None = None, *, sold: Any = None, e
                   "not_viable": "it reads as a finished (retail) house"}.get(verdict, "the underwrite failed")
         body = (f"{label}: the agent asked for a written offer. Comps-only underwriting could not produce a ceiling: {reason}.\n\n"
                 "Price it by hand before any number goes out. The agent already got a price-free note that the written offer is coming.")
+    silent = str((_jobs().get(deal_id) or {}).get("reason") or "") == "backfill"   # v6.9: a dispo-ladder backfill only replaces the guess
     try:
-        desk_alerts.emit("APPROVE-CONTRACT", f"{label}: written offer requested (comps ready)", body)
+        if not silent:
+            desk_alerts.emit("APPROVE-CONTRACT", f"{label}: written offer requested (comps ready)", body)
     except Exception:                                                   # noqa: BLE001
         LOGGER.warning("written-offer comps alert failed for %s", label)
     _set_job(deal_id, status=verdict, finished_at=now.isoformat())

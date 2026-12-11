@@ -370,6 +370,22 @@ def _pre_v68_defaults(request):
 
 
 @pytest.fixture(autouse=True, scope="module")
+def _pre_v69_defaults(request):
+    """v6.9 (2026-12-11 audit): ask-only ceilings are capped, buyer-first pricing opens on evidence (comps + 5 real metro buyers), and the
+    deadline-aware dispo ladder runs. Older fixtures keep the v6.8 numbers; tests/test_v69_* run the rules live."""
+    if request.module.__name__.rpartition(".")[2].startswith("test_v69_"):
+        yield
+        return
+    from engine import deal_ledger, dispo_ladder, offer_ladder
+    mp = pytest.MonkeyPatch()
+    mp.setattr(offer_ladder, "EVIDENCE_CAP", False)
+    mp.setattr(deal_ledger, "BUYER_FIRST_MODE", "strict")
+    mp.setattr(dispo_ladder, "ENABLED", False)
+    yield
+    mp.undo()
+
+
+@pytest.fixture(autouse=True, scope="module")
 def _pre_v67_defaults(request):
     """v6.7: no photo / video ask when the listing already shows photos (engine/listing_media). Older fixtures are listed houses whose expected
     replies still ask for photos or a recorded video; tests/test_v67_* run the rule live."""

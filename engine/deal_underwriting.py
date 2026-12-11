@@ -49,7 +49,13 @@ def underwrite(deal, rows, hud, now, *, arv_override=None):
     ask_amt = amount(deal.get("ask"))
     flex_buyer_max = max(bids) if bids else (max(0.0, 0.78 * arv - 0.5 * amount(rehab or 0)) if arv else (0.80 * ask_amt if ask_amt > 0 else None))
     seller_max = max(0, max(bids) - fee) if bids else (max(0, flex_buyer_max - 5000.0) if flex_buyer_max else None)
-    return {"as_of": now.isoformat(), "comps": list(comps.values()), "arv": arv, "ask": deal.get("ask"),
+    if arv and len(comps) >= 3:
+        evidence = "comps"
+    elif arv:
+        evidence = "record_arv"
+    else:
+        evidence = "ask_guess" if flex_buyer_max else None          # v6.9: no ARV at all = a share of the ask, flagged weak (engine/ceiling_evidence)
+    return {"as_of": now.isoformat(), "comps": list(comps.values()), "arv": arv, "ask": deal.get("ask"), "ceiling_evidence": evidence,
             "dom": deal.get("dom"), "hud": hud, "monthly_rent": rent or None, "gross_yield_at_floor": annual/floor if rent and floor else None,
             "gross_yield_max": gross, "dscr_max": dscr, "cap_rate_max": cap_max, "flip_max": flip, "rental_max": rental, "rehab": rehab,
             "cost_assumptions": {"expenses_share": .4, "minimum_dscr": 1.25, "minimum_gross_yield": .12,

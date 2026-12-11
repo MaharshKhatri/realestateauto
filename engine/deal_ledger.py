@@ -117,13 +117,44 @@ def buyer_cap(deal):
     return best - FEE_FLOOR if best else 0
 
 
+# v6.9 (2026-12-11 audit): strict buyer-first turned almost every automatic offer into "what does the seller need to net?" because hardly any
+# deal has a buyer's committed number before the seller's yes, while the operator's standing order is that offers at or under the ceiling go out
+# by themselves. "evidence" mode: with no committed buyer number, a written number may still go when the ceiling stands on real evidence
+# (comps, an ARV on record, the operator's own ceiling) AND the metro already has BUYER_FIRST_MIN_BUYERS real cash buyers on file. An ask-only
+# guess (engine/ceiling_evidence) or a thin metro keeps the strict rule. A committed buyer number still caps every offer (offer_ladder).
+# BUYER_FIRST_MODE=strict restores v5.6 exactly.
+BUYER_FIRST_MODE = "evidence"
+BUYER_FIRST_MIN_BUYERS = 5
+
+
+def buyer_first_mode():
+    import os
+    mode = (os.environ.get("BUYER_FIRST_MODE") or BUYER_FIRST_MODE).strip().lower()
+    return mode if mode in {"strict", "evidence"} else BUYER_FIRST_MODE
+
+
+def evidence_allows(deal):
+    """True when evidence mode lets a written number go without a committed buyer number (see above)."""
+    if buyer_first_mode() != "evidence":
+        return False
+    from engine import ceiling_evidence
+    if not ceiling_evidence.evidenced(deal):
+        return False
+    try:
+        from engine import buyer_first
+        return buyer_first.metro_real_buyers(deal) >= BUYER_FIRST_MIN_BUYERS
+    except Exception:                                                   # noqa: BLE001 - an unreadable buyer list keeps the strict rule
+        LOGGER.warning("buyer-first: metro buyer count unreadable; keeping the strict rule")
+        return False
+
+
 def buyer_first_block(deal, price):
     """"" when a written seller number at `price` is allowed; else "no_confirmed_buyer_number" / "above_buyer_number_less_fee"."""
     if not BUYER_FIRST:
         return ""
     best = best_buyer_number(deal)
     if not best:
-        return "no_confirmed_buyer_number"
+        return "" if evidence_allows(deal) else "no_confirmed_buyer_number"
     if int(_amount(price)) > best - FEE_FLOOR:
         return "above_buyer_number_less_fee"
     return ""

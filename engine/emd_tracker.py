@@ -64,7 +64,13 @@ def load() -> dict[str, Any]:
 def available(data: dict[str, Any]) -> float:
     out = sum(float(e["amount"]) for e in data.get("active_escrows", []))
     lost = float(data.get("forfeited") or 0)
-    return max(0.0, min(float(data["emd_pool_cap"]) - out - lost, float(data["starting_capital"]) - out - lost))
+    pool = float(data["emd_pool_cap"])
+    if os.environ.get("EMD_CAP_USD"):                                   # v6.9: one EMD budget everywhere (money_safety.emd_cap, e.g. 883)
+        try:
+            pool = min(pool, float(os.environ["EMD_CAP_USD"]))
+        except ValueError:
+            pass
+    return max(0.0, min(pool - out - lost, float(data["starting_capital"]) - out - lost))
 
 
 def _save(data: dict[str, Any]) -> None:

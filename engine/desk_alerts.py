@@ -23,7 +23,8 @@ IMMEDIATE = {
     "EMD-CAP": "EMD-CAP",                   # v5.8: an acceptance would push the earnest money owed over EMD_CAP_USD
     "CANCEL-SENT": "CANCEL-SENT",           # v5.8: the Day-8 written cancellation and refund request went out
     "CALL-LOG": "CALL-LOG",                 # v5.8: a call transcript was read; contacts it couldn't match need the operator
-    "INSPECTION-DEADLINE": "INSPECTION-DEADLINE",  # v6.0: 2 business days before an inspection deadline with no buyer committed
+    "INSPECTION-DEADLINE": "INSPECTION-DEADLINE",
+    "DEAL-AT-RISK": "DEAL-AT-RISK",         # v6.9: an accepted deal is <= 5 business days from its inspection end with no committed buyer  # v6.0: 2 business days before an inspection deadline with no buyer committed
     "SMS-STUCK": "SMS-STUCK",               # v6.0: every drafted text was refused: the reason and a suggested text
     "POF-REQUEST": "POF-REQUEST",           # v6.0: an agent asked for proof of funds: buyer POFs + lender letter requested
     "AUTO-LOI": "AUTO-LOI",                 # v6.0: automatic offer letters switched on / off (ceiling violation)

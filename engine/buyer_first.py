@@ -146,6 +146,36 @@ def real_buyer(buyer: dict[str, Any]) -> bool:
                 or buyer.get("box") or buyer.get("last_purchase"))
 
 
+_METRO_MEMO: dict[tuple[str, str, str], tuple[float, frozenset[str]]] = {}
+METRO_MEMO_SECONDS = 300
+
+
+def metro_real_buyers(deal: dict[str, Any]) -> int:
+    """v6.9: real cash buyers on file for the deal's metro (registry rows matching its city or ZIP that pass `real_buyer`, plus buyers
+    qualified on this deal). Memoized 5 minutes per metro (the negotiators ask on every draft)."""
+    import time
+    from engine import buyer_targets
+    city, state = buyer_targets.metro_key(deal or {})
+    zipcode = str((deal or {}).get("zip") or "")[:5]
+    key = (city.lower(), state, zipcode)
+    hit = _METRO_MEMO.get(key)
+    if hit and time.monotonic() - hit[0] < METRO_MEMO_SECONDS:
+        seen = set(hit[1])
+    else:
+        zips = {zipcode} if zipcode else set()
+        seen = set()
+        for buyer in buyer_targets.registry():
+            email = str(buyer.get("email") or buyer.get("id") or "").lower()
+            if not email or email in seen or not buyer_targets._matches(buyer, city, zips):
+                continue
+            if real_buyer(buyer):
+                seen.add(email)
+        _METRO_MEMO[key] = (time.monotonic(), frozenset(seen))
+    own = {str(who).lower() for who, b in ((deal or {}).get("buyers") or {}).items()
+           if isinstance(b, dict) and b.get("qualified") and not b.get("withdrawn") and "@" in str(who)}
+    return len(seen | own)
+
+
 def coverage(deal_key: str, deal: dict[str, Any], now: datetime) -> dict[str, Any]:
     """How many shortlisted REAL buyers were actually contacted on this deal, and why the rest were not."""
     from engine import buyer_shortlist
@@ -303,10 +333,15 @@ def inspection_clock(now: datetime) -> int:
                        if (accepted + timedelta(days=i)).astimezone(ET).weekday() < 5)
             est = f" Estimated from the acceptance date: about {max(0, 10 - days)} of 10 inspection business days left."
         short = "".join(ch for ch in key if ch.isalnum() or ch in "-_")[:24]
+        try:                                                            # v6.9: the deposit actually agreed, else the funded default ($250), never $1,000
+            from engine import money_safety
+            emd = int(_amount((deal.get("facts") or {}).get("emd_amount") or deal.get("emd_amount")) or money_safety.EARNEST_UNDER)
+        except Exception:                                               # noqa: BLE001
+            emd = 250
         body = (f"{name}: the seller side is accepted / under contract but no escrow is on file, so the inspection deadline, the "
                 f"Day-8 cancel notice and the EMD cap are not running.{est}\n\n"
                 "Start the clock (effective date = the day the fully signed agreement was delivered):\n"
-                f"  python -m engine.emd_tracker --open {short} --amount 1000 --effective YYYY-MM-DD\n")
+                f"  python -m engine.emd_tracker --open {short} --amount {emd} --effective YYYY-MM-DD\n")
         desk_alerts.emit("INSPECTION-CLOCK", f"{name}: inspection clock not on file ({today})"[:140], body)
         with desk_state.edit(deal_ledger.path(), {"deals": {}}) as doc:
             if row := doc["deals"].get(key):

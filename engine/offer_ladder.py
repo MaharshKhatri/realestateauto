@@ -24,6 +24,7 @@ FEE_FLOOR = 5_000                     # = deal_ledger.FEE_FLOOR: the least the d
 OPEN_FEE, MID_FEE = 15_000, 10_000
 MAX_OPEN_TO_ASK = 0.90
 MIN_PRICE = 5_000                     # smaller dollar figures (EMD, fees, rents) are never a house price
+EVIDENCE_CAP = True                   # v6.9: ceiling_evidence.cap on ask-only guesses (fixtures before v6.9 pin it off in tests/conftest.py)
 
 NO_WHOLESALER = re.compile(
     r"(?i)\b(?:we|i|seller|the seller|my (?:seller|client)|they|owner)\s+(?:do(?:es)?n'?t|do(?:es)? not|won'?t|will not|"
@@ -171,6 +172,11 @@ def compute(deal: dict[str, Any] | None = None, rec: dict[str, Any] | None = Non
     if deal_ledger.BUYER_FIRST and (best := deal_ledger.best_buyer_number(deal)):
         buyer_max = min(buyer_max, best)                             # a committed buyer number caps what we may promise the seller
         sources["committed_buyer"] = best
+    elif EVIDENCE_CAP and isinstance(deal.get("underwriting"), dict):
+        from engine import ceiling_evidence                          # v6.9: an ask-only guess never promises more than 75% of the ask
+        if (capped := int(ceiling_evidence.cap(deal, buyer_max))) < buyer_max:
+            buyer_max = capped
+            sources["ask_guess_cap"] = capped
     limits = [buyer_max - FEE_FLOOR]
     ask = 0.0
     for src in (deal, rec or {}):

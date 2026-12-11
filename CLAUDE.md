@@ -3629,3 +3629,25 @@ pytest                                      # tests
   alerts included, so a cycle that fell back to the cache saw the primary as full; it now counts only mail to someone else, like the live
   read. `python scripts/sent_census.py [--date YYYY-MM-DD] [--json]` signs in to every mailbox, opens Sent read-only (headers, BODY.PEEK)
   and counts that Eastern day's new / Re: / self messages next to the desk ledger; it prints no address, name or subject.
+
+- **v6.9 pipeline audit, 2026-12-11** (`engine/ceiling_evidence.py`, `engine/dispo_ladder.py`, `tests/test_v69_pipeline_audit.py`; older fixtures pinned by
+  conftest `_pre_v69_defaults`):
+  - **Evidence-graded ceilings** (`ceiling_evidence.level`: operator > buyer_bid > comps (3+) > record_arv > ask_guess > none): with no ARV,
+    `deal_underwriting` set `flex_buyer_max = 0.80 x ask` and most live ceilings were a fixed share of the ask. `deal_underwriting.underwrite`
+    now stamps `ceiling_evidence`; `offer_ladder.compute` (`EVIDENCE_CAP`) caps an ask-only guess at `ASK_GUESS_BUYER_MAX_PCT` (0.75, env, clamped
+    0.50-0.85) of the ask (`sources["ask_guess_cap"]`); evidenced ceilings are unchanged.
+  - **Comps replace the guess**: `written_offer.start` also runs for a deal whose ceiling is only a guess, and `underwrite` overwrites a guessed
+    exit with the sold-comps one (`replaced_ask_guess_at`). `start(reason="backfill")` (from the dispo ladder) records the job and sends no
+    [APPROVE-CONTRACT].
+  - **Buyer-first by evidence** (`deal_ledger.BUYER_FIRST_MODE` "evidence", env `BUYER_FIRST_MODE=strict` restores v5.6): with no committed buyer
+    number a written seller number may go only when the ceiling is evidenced AND the metro has `BUYER_FIRST_MIN_BUYERS` (5) real cash buyers
+    (`buyer_first.metro_real_buyers`, memoized 5 minutes); an ask guess, a thin metro or an unreadable registry keeps the strict rule. A
+    committed buyer number still caps every offer at that number less $5K.
+  - **EMD**: `emd_tracker.available` uses the lower of the pool cap and `EMD_CAP_USD`; [INSPECTION-CLOCK] prints the deal's real EMD (default $250).
+  - **Dispo ladder** (runner hook `dispo_ladder`, every 30 minutes any day; `DISPO_LADDER=off`; `python -m engine.dispo_ladder --status | --run`):
+    for an accepted / UNDER_CONTRACT deal with no committed buyer, the buyer price steps down toward contract + $5K as the inspection deadline nears
+    (>= 7 business days the start = contract + $10K or the buyer price on file; 5-6 one third of the room; 3-4 two thirds; <= 2 the floor;
+    $500 rounding, never back up). A step stages one `price_update` note (lane -1) to buyers who confirmed non-circumvention only, never in a
+    buy-box-only or no-marketing state. At <= 5 business days one [DEAL-AT-RISK] per step (numbers, buyer coverage, call / renegotiate /
+    cancel choices) and a P1 buyer blitz for the ZIP. Warm deals whose ceiling is a guess get the free comps backfill, 3 a run. Nothing here
+    signs, cancels or moves a seller-side number.
