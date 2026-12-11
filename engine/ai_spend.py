@@ -48,6 +48,27 @@ def _reply_sources(now: datetime) -> dict[str, int]:
     return out
 
 
+SMS_SOURCES = ("ai", "ai_redraft", "template", "human", "none")
+
+
+def _sms_sources(now: datetime) -> dict[str, int]:
+    """v7.2 (Dec 11: $2.88 of SMS model spend showed as "replies today: template 0, haiku 0 ..."): texts answered today by source,
+    from the reply_outcomes table every SMS draft records (ai / ai_redraft / template, human = waited on the operator, none = stuck)."""
+    out = {k: 0 for k in SMS_SOURCES}
+    from engine import anthropic_client as ac, telemetry
+    day = ac.et_day(now)
+    for row in telemetry.reply_outcomes_since(now - timedelta(hours=30)):
+        if str(row.get("channel") or "") != "sms":
+            continue
+        try:
+            when = datetime.fromisoformat(str(row.get("event_ts")).replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if ac.et_day(when) == day and row.get("source") in out:
+            out[str(row["source"])] += 1
+    return out
+
+
 def summary(now: datetime | None = None) -> dict[str, Any]:
     from engine import anthropic_client as ac
     now = now or datetime.now(timezone.utc)
@@ -70,7 +91,7 @@ def summary(now: datetime | None = None) -> dict[str, Any]:
            "cycle_cap_usd": cyc.get("cap_usd", rep.get("sprint_cap_usd")), "cycle_end": cyc.get("end", rep.get("credit_expires_et")),
            "by_provider": cyc.get("by_provider") or rep.get("spend_by_provider") or {},
            "top_jobs": [{"job": k, "usd": round(v, 4)} for k, v in sorted(jobs.items(), key=lambda kv: -kv[1])[:3]],
-           "replies_by_source": _reply_sources(now), "avg_7d_usd": round(avg7, 4),
+           "replies_by_source": _reply_sources(now), "texts_by_source": _sms_sources(now), "avg_7d_usd": round(avg7, 4),
            "days_of_credit_left": round(left / avg7, 1) if avg7 > 0 else None, "model_policy": ac.model_policy(), "budget_mode": ac.budget_mode()}
     return out
 
@@ -84,7 +105,8 @@ def lines(now: datetime | None = None) -> list[str]:
     days = f"{s['days_of_credit_left']:.0f} days of credit left at the 7-day average (${s['avg_7d_usd']:.2f}/day)" if s["days_of_credit_left"] is not None else "no spend in 7 days"
     return [f"AI SPEND: ${s['today_usd']:.2f} of ${s['daily_cap_usd']:.2f} today; cycle ${float(s['cycle_spent_usd'] or 0):.2f} of ${float(s['cycle_cap_usd'] or 0):.2f} "
             f"(ends {str(s['cycle_end'])[:10]})",
-            "  replies today: " + ", ".join(f"{k.replace('_', ' ')} {src[k]}" for k in SOURCES),
+            "  e-mail replies today: " + ", ".join(f"{k.replace('_', ' ')} {src[k]}" for k in SOURCES),
+            "  texts today: " + ", ".join(f"{k.replace('_', ' ')} {n}" for k, n in (s.get("texts_by_source") or {}).items()),
             "  top jobs today: " + (", ".join(f"{j['job']} ${j['usd']:.2f}" for j in s["top_jobs"]) or "none"),
             "  by provider (cycle): " + (", ".join(f"{k} ${v:.2f}" for k, v in sorted(s["by_provider"].items())) or "none"),
             "  " + days + f"; policy {s['model_policy']}"]

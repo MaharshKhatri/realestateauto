@@ -362,8 +362,24 @@ def cycle_cap() -> float:
     return _env_float("AI_CYCLE_CAP_USD", CYCLE_CAP_USD)
 
 
+def override_expired(now: datetime | None = None) -> bool:
+    """v7.2: AI_OVERRIDE_UNTIL (an ISO date or date-time, Eastern when naive) ends a temporary AI_MODEL_POLICY / AI_DAILY_CAP_USD override by
+    itself: from that moment both env values are ignored and the defaults apply (lean, $3.00 a day). Unset or unreadable = no expiry.
+    Dec 2026: normal + $10 a day burned the expiring credit until 2026-12-16; nobody has to SSH in to switch back."""
+    raw = (os.environ.get("AI_OVERRIDE_UNTIL") or "").strip()
+    if not raw:
+        return False
+    try:
+        until = datetime.fromisoformat(raw)
+    except ValueError:
+        return False
+    if until.tzinfo is None:
+        until = until.replace(tzinfo=ET)
+    return (now or datetime.now(timezone.utc)) >= until
+
+
 def cycle_daily_ceiling() -> float:
-    if os.environ.get("AI_DAILY_CAP_USD"):
+    if os.environ.get("AI_DAILY_CAP_USD") and not override_expired():
         return _env_float("AI_DAILY_CAP_USD", CYCLE_DAILY_CAP_USD)
     return CYCLE_DAILY_CAP_USD
 
@@ -452,7 +468,8 @@ def share_limit(group: str, job: str, daily: float, used: dict[str, float]) -> f
 
 def model_policy() -> str:
     """"lean" (default) or "normal" (the pre-v6.3 per-job models): AI_MODEL_POLICY in the environment, POLICY_PIN in tests."""
-    pol = (POLICY_PIN or os.environ.get("AI_MODEL_POLICY") or MODEL_POLICY_DEFAULT).strip().lower()
+    env = "" if override_expired() else (os.environ.get("AI_MODEL_POLICY") or "")
+    pol = (POLICY_PIN or env or MODEL_POLICY_DEFAULT).strip().lower()
     return pol if pol in ("lean", "normal") else MODEL_POLICY_DEFAULT
 
 

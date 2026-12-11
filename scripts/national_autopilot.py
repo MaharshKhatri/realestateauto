@@ -1283,6 +1283,32 @@ def _own_address(account_id: str) -> str:
         return ""
 
 
+_ALERT_SUBJECT = re.compile(r"^\s*(?:re:\s*|fwd?:\s*)*\[[A-Z0-9][A-Z0-9 _-]{1,40}\]")
+
+
+def _internal_addresses() -> set[str]:
+    """v7.2: every address that is us: the 11 mailboxes, the alert inbox and OPS_MAIL_TO."""
+    out: set[str] = set()
+    try:
+        out |= {a.user.lower() for a in load_accounts() if a.user}
+    except Exception:  # noqa: BLE001
+        pass
+    for name in ("OPS_MAIL_TO", "OPERATOR_ALERT_EMAIL"):
+        out |= {x.strip().lower() for x in (os.environ.get(name) or "").split(",") if "@" in x}
+    return out
+
+
+def counts_external(addrs: Any, subject: str, me: str) -> bool:
+    """v7.2 (Dec 11: primary showed 51 / 28): a message counts against a mailbox's cold cap only when it went to someone who isn't us. Mail
+    to ourselves, to another of our mailboxes or to the alert inbox, and the desk's own tagged alerts ("[UNANSWERED] ...", "[CALL-NOW] ...")
+    are internal: they never cost a cold slot or sender reputation."""
+    internal = _internal_addresses() | ({me} if me else set())
+    outside = [a for a in addrs if a and a.lower() not in internal]
+    if not outside:
+        return False
+    return not _ALERT_SUBJECT.match(str(subject or ""))
+
+
 def _load_sent_cache(account_id: str, now: datetime, *, st: dict[str, Any] | None = None, max_age_hours: float = 12.0) -> SentIndex | None:
     try:
         doc = read_json(_sent_disk_cache_path(), None)
@@ -1312,7 +1338,7 @@ def _load_sent_cache(account_id: str, now: datetime, *, st: dict[str, Any] | Non
                 idx.messages.append((when_u, addrs, str(row[2] or ""), str(row[3] if len(row) > 3 else ""), tuple(row[4]) if len(row) > 4 else ()))
                 # 2026-12-10: the live read counts only mail to someone else; the cache counted every message, so the primary's
                 # 100+ self-mailed digests and alerts made it look full (no cold send) whenever its Sent folder was read from cache
-                if when_u >= day_ago and any(a != me for a in addrs):
+                if when_u >= day_ago and counts_external(addrs, str(row[2] or ""), me):
                     idx.count_24h_external += 1
         # Merge any local state sends since the cache was saved
         for r in (st.get("sends") if isinstance(st, dict) else ()) or ():
@@ -1381,7 +1407,7 @@ def read_sent_index(days: int = 45, now: datetime | None = None, account: Accoun
                 if when and any(a != user.lower() for a in addrs):
                     if idx.latest is None or when > idx.latest:
                         idx.latest = when
-                    if when >= day_ago:
+                    if when >= day_ago and counts_external(addrs, str(msg.get("Subject") or ""), user.lower()):
                         idx.count_24h_external += 1
                         idx.external_24h.append((mid, str(msg.get("Subject") or "")))
             if days >= 30:

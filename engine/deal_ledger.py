@@ -16,7 +16,10 @@ TERMS = ("Please confirm in writing that you won't contact the seller or listing
          "Once confirmed, I can share the address and the comp summary.")
 STAGES = ("INQUIRY", "CONDITION_KNOWN", "FLOOR_CONFIRMED", "WALKTHROUGH_OPEN", "BUYER_MATCHED",
           "WALKTHROUGH_BOOKED", "UNDER_CONTRACT", "ASSIGNED_CLOSED", "DEAD")
-_DEAD_WORDS = re.compile(r"\b(?:already sold|has sold|is sold|no longer available|withdrawn|deal is dead)\b", re.I)
+_DEAD_WORDS = re.compile(r"\b(?:already sold|has sold|is sold|no longer available|withdrawn|deal is dead|"
+                         # v7.2 (Dec 11, 2327 Glenside: "I sold it yesterday" kept [UNANSWERED] nagging)
+                         r"(?:i|we|seller|owner|they)(?: just| already)? sold (?:it|the (?:house|property|home))|"
+                         r"(?:it|the (?:house|property|home))(?:'s| has| was| is)? (?:just |already )?sold(?: (?:yesterday|today|this morning|last (?:night|week)))?(?! for)(?=[\s.!,]|$))\b", re.I)
 _OFF_MARKET = re.compile(r"\boff the market\b", re.I)
 _BACK_ON = re.compile(r"\bback on\b", re.I)
 
@@ -45,8 +48,43 @@ BINDING_REQUEST = re.compile(
     r"(?:wire|send|transfer) (?:the |your |us the )?(?:emd|earnest money|deposit|wire instructions)\b|"
     r"(?:psa|purchase agreement|contract) (?:is |has been )?(?:attached for (?:your )?signature|ready for (?:your )?signature))", re.I)
 
+_ADMIN = re.compile(r"(?i)\b(?:open title|title (?:order|commitment|company)|template review|emd receipt|earnest money receipt|dotloop|"
+                    r"docusign|disclosure form|settlement statement|closing (?:docs|statement)|wire (?:confirmation|instructions))\b")
+
+
+def admin_thread(deal: dict) -> bool:
+    """v7.2 (Dec 11 [MONEY-SHEET] #54 "Quick template review for TX, MI", #88 "Open title: 2229 Hamilton Ave"): a title / escrow / paperwork
+    thread is filed under a subject line instead of a house; it is not a seller to call for a net. A real deal's street starts with a number."""
+    street = str(deal.get("street") or "").strip()
+    if _ADMIN.search(street) or _ADMIN.search(str(deal.get("label") or "")):
+        return True
+    return bool(street) and not re.match(r"^\d+[A-Za-z]?\s+\S", street) and not re.match(r"^\d", street)
+
+
+def contracted(deal: dict) -> bool:
+    """Signed / accepted deals are past the seller call: the call sheet asks for a net, so they stay off it (Dec 11 #1: "Can we lock it
+    in today?" to the agent on 2229 Hamilton, already signed and funded)."""
+    return bool(deal.get("accepted_at") or deal.get("stage") in ("UNDER_CONTRACT", "ASSIGNED_CLOSED") or deal.get("contract_executed"))
+
+
+def alert_quiet(deal: dict) -> str:
+    """v7.2: why no seller-side approval alert ([APPROVE-CONTRACT] written-offer requests, the money sheet) is due on this deal, or ""."""
+    deal = deal or {}
+    if str(deal.get("stage") or "").upper() in ("DEAD", "ASSIGNED_CLOSED"):
+        return "dead"
+    if deal.get("no_wholesalers"):
+        return "no_wholesalers"
+    if admin_thread(deal):
+        return "admin_thread"
+    if deal.get("stage") in ("UNDER_CONTRACT",) or deal.get("contract_executed"):
+        return "under_contract"     # signed only: a seller acceptance still needs the written agreement, so its [APPROVE-CONTRACT] stays
+    return ""
+
+
 def binding_request(text):
     # Quoted, conditional and negated signatures are ordinary discussion.
+    from engine import text_rules                                     # v7.2: a reaction quotes our own words back ("Loved “... contract ...”")
+    text = text_rules.strip_reactions(text)
     return any(BINDING_REQUEST.search(part) and not re.search(
         r"\b(?:if|unless|do not|don.t|not ready|can.t|cannot|before|would you be willing|typically|usually)\b|^\s*(?:when|how|what)\b", part, re.I)
         for part in re.split(r"[.!?\n]", text))

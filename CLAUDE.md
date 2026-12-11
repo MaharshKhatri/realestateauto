@@ -3762,3 +3762,28 @@ pytest                                      # tests
   within 7 days of a self re-arm is sticky until `--rearm`; an explicit AUTO_LOI_ENABLED=0 always wins. Only a number above the ceiling restarts
   the 24-hour clock now (`CLOCK_RESET_ALL`, env `AUTO_LOI_CLOCK_RESET_ALL=1` restores every blocked number). The letter stays a non-binding LOI and
   every one passes the self-audit; the operator does not act on alerts, so a permanent trip had left written-offer requests at [APPROVE-CONTRACT].
+- **v7.2 live fixes, 2026-12-11** (`tests/test_v72_live_fixes.py`; the Dec 11 audit of live telemetry; pre-contract buyer pitching stays as it was:
+  confirm first, address only after "Confirmed"):
+  - **Redraft** (`engine/redraft.py`): every redraft call gets at least 1,500 tokens (2,400 with a schema) and `effort` low (adaptive thinking shares
+    max_tokens with the answer: 18 cut-off drafts a day), and two cut-off drafts end the loop (no Sonnet escalation on a cut-off).
+  - **AI spend** (`ai_spend.lines`): "e-mail replies today" plus "texts today: ai / ai redraft / template / human / none" from `reply_outcomes`.
+  - **Tenants**: an SMS draft may repeat a monthly rent figure only as the agent wrote it (`sms_negotiator.rent_echo`); the prompt answers "will you
+    keep the tenants / honor the lease?" directly. A purchase price still comes only from the ladder.
+  - **Tapbacks** (`text_rules.REACTION` / `is_reaction` / `strip_reactions`): 'Liked "..."', 'Loved "..."', 'Reacted 👍 to "..."' quote our own words:
+    a pure reaction gets no text, no alert, no [UNANSWERED] row and no redraft sweep; a reaction line plus their own words is answered on the words.
+    `deal_ledger.binding_request` strips reactions first (a 'Loved "... contract ..."' had raised [APPROVE-CONTRACT]).
+  - **[SMS-REPLY] digest** (`sms_reply_digest.notify(key=)`): each text is reported once by its provider event id (kept 4 days), and identical items
+    are queued and printed once (the redraft sweep had re-reported one text in 10+ digests).
+  - **Auto-close**: "I / we sold it", "it sold yesterday" are DEAD (`_DEAD_WORDS`; "sold for $X" is history, not dead); "are you a wholesaler? If so
+    not interested" is no-wholesalers (`offer_ladder.NO_WHOLESALER`). Both apply to NEW messages only.
+  - **Quiet deals** (`deal_ledger.admin_thread` / `contracted` / `alert_quiet`): a title / paperwork thread (a subject line where the street should be)
+    and a signed or accepted deal are off the money sheet; dead, no-wholesaler, paperwork and SIGNED deals raise no written-offer [APPROVE-CONTRACT]
+    (`offer_letter.route_written`, `written_offer.underwrite`). A seller ACCEPTANCE still raises it (the agreement must be written).
+    `money_sheet.greeting_name`: "The Young Team" -> "Hi there", never "Hi The".
+  - **Inspection clock** (`buyer_first.deal_emd`): the hint's `--amount` is the deal's own EMD (facts, else the contract packet manifest, else the
+    policy) with its source, to check against the title receipt. The BUYERS FIRST header splits signed / seller-accepted not signed / buyer hunt only
+    (`buyer_targets.signed`); buyer hunting itself is unchanged.
+  - **AI override expiry** (`anthropic_client.override_expired`, env `AI_OVERRIDE_UNTIL`, ISO, Eastern when naive): from that moment AI_MODEL_POLICY and
+    AI_DAILY_CAP_USD in the environment are ignored (lean, $3.00 a day) with no SSH needed.
+  - **Send cap** (`national_autopilot.counts_external`): mail to our own mailboxes / the alert inbox / OPS_MAIL_TO and tagged "[ALERT]" subjects never
+    count toward a mailbox's 24-hour external count. Hand-typed mail to agents still counts.
