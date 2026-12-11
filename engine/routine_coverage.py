@@ -10,6 +10,8 @@ An unreadable file means "not covered" (the job runs under the normal caps; noth
 """
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import json
 import os
 from datetime import datetime, timezone
@@ -76,6 +78,23 @@ def kind_for(group: str, job: str) -> str | None:
     return None
 
 
+# v7.0d: a [ROUTINE-BUYERS] file names no metro we can check, so it must not stop the buyer search for a metro with a live deal and fewer
+# than 10 contactable buyers (Dayton had 4, Akron 0 while both had live deals). buyer_sourcing sets this around that one search.
+_EXEMPT: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar("routine_coverage_exempt", default=frozenset())
+
+
+@contextlib.contextmanager
+def exempt(*kinds: str):
+    """Inside the block today's routine file does not cover these kinds (the normal budget caps still apply)."""
+    token = _EXEMPT.set(_EXEMPT.get() | frozenset(k for k in kinds if k in KINDS))
+    try:
+        yield
+    finally:
+        _EXEMPT.reset(token)
+
+
 def blocks(group: str, job: str, now: datetime) -> str | None:
     kind = kind_for(group, job)
+    if kind and kind in _EXEMPT.get():
+        return None
     return kind if kind and covered_today(kind, now) else None

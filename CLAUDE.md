@@ -3716,3 +3716,26 @@ pytest                                      # tests
     stage anyone. `buyer_shortlist.FIT_VERSION` (2) forces a rebuild of shortlists built before the fit filter, and the shortlist blast
     re-runs (`REBLAST`, at most 3, 2 h apart) when the list was rebuilt after the last blast, nobody was contacted or replied, and no
     pitch to a real buyer is pending. Every guardrail (cold cap, stop list, verifier, state gate, no street before "Confirmed") is unchanged.
+- **v7.0d rolling window and buyer priority, 2026-12-11** (`tests/test_v70d_rolling_window_and_buyers.py`; older fixtures pinned by conftest
+  `_pre_v70d_defaults`; after v7.0c went live, four refills pulled 497 listings, 455 of them duplicates, and added 0 sellers, spillover was
+  skipped "day_budget" every run, the free contact fallback never ran, and live-deal metros had too few buyers: Dayton 4, Akron 0):
+  - **The allowance is a rolling 24-hour window** (`provider_day_left`, ledger rows from the last 24 UTC hours, kept 48), so it never resets
+    and the tier 1-2 pass drained it every run; v7.0c's per-run share only split what was left. `SPILLOVER_DAY_SHARE` (0.25, env, clamped
+    0-0.6) of PROVIDER_CALLS_PER_DAY is now held for spillover INSIDE the window: the tier 1-2 pass runs in the "core" lane
+    (`provider_lane`), and neither its claims (`_claim_provider_call`) nor `provider_day_left` may use the part of the hold the spillover
+    lane hasn't used yet (`spill_hold`). Spillover calls are recorded per hour in the ledger table `provider_lane_calls`. The spillover lane
+    and every caller outside a refill keep the whole allowance. Counts: `core_day_hold_hit`.
+  - **Spillover first on alternate runs** (`SPILLOVER_ALTERNATE`, `refill_turn_seq` -> run state `refill_seq`, `spill_first_turn`): every other
+    live refill pulls the spillover markets before tiers 1-2 (`spillover_first`); a dry run never takes the turn.
+  - **Duplicate-heavy ZIPs skipped** (`DUP_SKIP`, run state `dup_zips`): after a live refill, a ZIP that showed 6+ candidates (`DUP_SKIP_MIN`),
+    80%+ of them duplicates (`DUP_SKIP_RATIO`), is not requested for 12 hours (`DUP_SKIP_HOURS`); a cache hit is still read (free). A
+    market whose every ZIP is skipped is passed over whole (no RentCast or waterfall top-up is bought for it). A ZIP that shows new listings
+    again is cleared. Counts `dup_zips_active`, `dup_zips_skipped`, `dup_markets_skipped`, `dup_zips_flagged`.
+  - **Buyer priority** (`buyer_targets.priority_metros`: a metro with a live deal and fewer than `PRIORITY_FLOOR` 10 contactable buyers,
+    fewest first): `capacity_orchestrator` runs `priority_buyer_round` for up to 4 of them every cycle, before the general metro round
+    (`PRIORITY_ROUND`; status `priority_metros`, `last_priority_buyers`). In `buyer_sourcing.discover_repeat_buyers(web_fallback=True)` a
+    priority metro whose deed source named no company (or failed) also gets the city web search (report entry `after`: empty_source /
+    source_error), and its web search runs inside `routine_coverage.exempt("buyer")`, so a [ROUTINE-BUYERS] file (which names no metro we can
+    check) no longer stops it. The normal budget caps, the e-mail verifier and every buyer guardrail are unchanged. Dayton still has no deed
+    source the strict robots policy allows (the Montgomery County GIS download sits behind click-through terms), so its buyers come from the
+    web search and research packs.

@@ -1309,6 +1309,16 @@ def web_candidates(target, wanted, now, limit):
             and r["source_url"] and (wanted is None or r["zip"] in wanted)]
 
 
+def priority_names(now: datetime) -> set[str]:
+    """v7.0d: lower-case cities of the metros with a live deal and fewer than 10 contactable buyers (engine.buyer_targets); empty when
+    that can't be read."""
+    try:
+        from engine import buyer_targets
+        return buyer_targets.priority_metro_names(now)
+    except Exception:                                              # noqa: BLE001
+        return set()
+
+
 def discover_repeat_buyers(markets: list[str] | None = None, *, since_days: int = 365, min_purchases: int = 2, limit: int = 200,
                            dry: bool = False, now: datetime | None = None, refresh: bool = False,
                            zips: Iterable[str] | str | None = None, web_fallback: bool = False) -> list[dict[str, Any]]:
@@ -1325,6 +1335,24 @@ def discover_repeat_buyers(markets: list[str] | None = None, *, since_days: int 
         report["zips"] = sorted(wanted)
     per_market: list[tuple[int, list[dict[str, Any]]]] = []
     targets = search_targets() if web_fallback else {}
+    prio = priority_names(stamp) if web_fallback else set()
+
+    def web_search(entry: dict[str, Any], key: str, target: dict[str, Any], market: Market | None) -> None:
+        entry.update(source="public_business_search", market=key, reason="dry_run" if dry else None)
+        if dry or limit <= 0:
+            return
+        hot = str(target.get("city") or "").strip().lower() in prio
+        try:
+            # v7.0d: a metro with a live deal and fewer than 10 buyers is searched even when today's [ROUTINE-BUYERS] file arrived
+            from engine import routine_coverage
+            with (routine_coverage.exempt("buyer") if hot else contextlib.nullcontext()):
+                rows = web_candidates(target, wanted, stamp, limit)
+        except Exception as exc:
+            entry.update(status="error", reason=getattr(exc,"kind",type(exc).__name__))
+        else:
+            entry.update(status="ok", via="city_state_search", entities=len(rows), priority=bool(hot))
+            per_market.append((market.tier if market else 2, rows))
+
     for key in (search_market_keys(markets, targets) if web_fallback else market_keys(markets)):
         market = MARKETS.get(key)
         entry: dict[str, Any] = {"market": key, "source": market.source if market else None, "status": "skipped", "reason": None,
@@ -1332,16 +1360,7 @@ def discover_repeat_buyers(markets: list[str] | None = None, *, since_days: int 
         report["sources"].append(entry)
         matches = [t for (slug, st), t in targets.items() if key in (slug, f"{slug}_{st.lower()}")]
         if web_fallback and len(matches) == 1 and (not market or not market.source or wanted and market.source in ZIPLESS_SOURCES):
-            target = matches[0]
-            entry.update(source="public_business_search", market=key, reason="dry_run" if dry else None)
-            if not dry and limit > 0:
-                try:
-                    rows = web_candidates(target, wanted, stamp, limit)
-                except Exception as exc:
-                    entry.update(status="error", reason=getattr(exc,"kind",type(exc).__name__))
-                else:
-                    entry.update(status="ok", via="city_state_search", entities=len(rows))
-                    per_market.append((market.tier if market else 2, rows))
+            web_search(entry, key, matches[0], market)
             continue
         if market is None:
             entry["reason"] = "ambiguous_market" if len(matches)>1 else "unknown_market"
@@ -1358,15 +1377,23 @@ def discover_repeat_buyers(markets: list[str] | None = None, *, since_days: int 
         except Skip as s:
             entry["reason"] = s.code
             continue
-        except pde.SourceError as exc:
-            entry.update(status="error", reason=exc.code)
-            continue
-        except Exception as exc:                                   # noqa: BLE001 - one source failing never stops the others
-            entry.update(status="error", reason=f"error:{type(exc).__name__}")
+        except (pde.SourceError, Exception) as exc:                # noqa: BLE001 - one source failing never stops the others
+            entry.update(status="error", reason=exc.code if isinstance(exc, pde.SourceError) else f"error:{type(exc).__name__}")
+            if web_fallback and len(matches) == 1 and market.label.strip().lower() in prio:
+                fb = {"market": key, "source": None, "status": "skipped", "reason": None, "via": None, "entities": 0, "repeat": 0,
+                      "excluded": {}, "returned": 0, "after": "source_error"}
+                report["sources"].append(fb)
+                web_search(fb, key, matches[0], market)
             continue
         rows, counts = finish(tallies, market, market.source, min_purchases=min_purchases, zips=wanted)
         entry.update(status="ok", reason=note, via=via, **counts)
         per_market.append((market.tier, rows))
+        if not rows and web_fallback and len(matches) == 1 and market.label.strip().lower() in prio:
+            # v7.0d: the deed source answered but named no company for a metro with a live deal and too few buyers (Akron: 0)
+            fb: dict[str, Any] = {"market": key, "source": None, "status": "skipped", "reason": None, "via": None, "entities": 0,
+                                  "repeat": 0, "excluded": {}, "returned": 0, "after": "empty_source"}
+            report["sources"].append(fb)
+            web_search(fb, key, matches[0], market)
     out = interleave(per_market, max(0, int(limit)))
     returned = Counter(r["market"] for r in out)
     for entry in report["sources"]:

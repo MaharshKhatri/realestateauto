@@ -246,6 +246,26 @@ def quick_buyer_round(markets: list[str]) -> list[dict[str, Any]]:
             _run([script, "--partners", "--apply", "--limit", "6", "--json"], 180)]
 
 
+PRIORITY_ROUND = True       # v7.0d: the active-deal metros under 10 buyers get their own discovery round first, every cycle
+
+
+def priority_buyer_round(markets: list[str]) -> list[dict[str, Any]]:
+    """v7.0d: discovery (deed records, then the city web search where a metro has no allowed source or its source named no company) and
+    verification for ONLY the metros with a live deal and fewer than 10 contactable buyers, ahead of the general round, with more room."""
+    script = str(ROOT / "scripts" / "enrich_buyers.py")
+    return [_run([script, "--discover", "--apply", "--limit", "12", "--markets", *markets, "--json"], 420),
+            _run([script, "--partners", "--apply", "--limit", "8", "--json"], 180)]
+
+
+def priority_shortfall(now: datetime) -> list[dict[str, Any]]:
+    """engine/buyer_targets.priority_metros; [] when unreadable."""
+    try:
+        from engine import buyer_targets
+        return buyer_targets.priority_metros(now, fresh=True)
+    except Exception:                                                # noqa: BLE001
+        return []
+
+
 def metro_shortfall(now: datetime) -> list[dict[str, Any]]:
     """The active metros below target (engine/buyer_targets); [] when unreadable."""
     try:
@@ -382,7 +402,13 @@ def tick(now: datetime) -> dict[str, Any]:
     elif short := metro_shortfall(now):                              # v6.0 item 1: every cycle while a metro is short of buyers
         status["metro_targets"] = [{k: m.get(k) for k in ("metro", "state", "have", "target", "hunting")} for m in short[:12]]
         status["last_metro_buyers_at"] = na.utc_iso(now)
-        status["last_metro_buyers"] = quick_buyer_round([m["metro"].lower() for m in short[:6]])
+        prio = priority_shortfall(now) if PRIORITY_ROUND else []
+        if prio:                                                     # v7.0d: live-deal metros under 10 buyers go first, on their own
+            names = [m["metro"].lower() for m in prio[:4]]
+            status["priority_metros"] = [{k: m.get(k) for k in ("metro", "state", "have", "deals")} for m in prio[:8]]
+            status["last_priority_buyers"] = priority_buyer_round(names)
+        rest = [m["metro"].lower() for m in short if m["metro"].lower() not in {p["metro"].lower() for p in prio[:4]}]
+        status["last_metro_buyers"] = quick_buyer_round((rest or [m["metro"].lower() for m in short])[:6])
     if eligible < plan["target"]:
         night = plan["shift"] == "NIGHT"
         max_new = min(100, plan["target"] - eligible) if (night or eligible < DEAL_FLOOR) else 60

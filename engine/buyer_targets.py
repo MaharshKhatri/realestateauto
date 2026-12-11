@@ -126,6 +126,24 @@ def under_target(now: datetime, *, fresh: bool = False) -> list[dict[str, Any]]:
     return rows
 
 
+PRIORITY_FLOOR = 10          # v7.0d: an active-deal metro with fewer contactable buyers than this is worked before anything else
+
+
+def priority_metros(now: datetime, *, fresh: bool = False) -> list[dict[str, Any]]:
+    """v7.0d: the metros with a live deal (an active seller conversation, an offer or a contract) and fewer than PRIORITY_FLOOR contactable
+    buyers, fewest buyers first (hunting / contract metros break ties). [] when unreadable."""
+    rows = [m for m in under_target(now, fresh=fresh) if m.get("deals") and int(m.get("have") or 0) < PRIORITY_FLOOR]
+    return sorted(rows, key=lambda m: (int(m.get("have") or 0), -bool(m.get("hunting")), -bool(m.get("contract")), m["metro"]))
+
+
+def priority_metro_names(now: datetime) -> set[str]:
+    """Lower-case city names of priority_metros (memoized with under_target)."""
+    try:
+        return {str(m["metro"]).strip().lower() for m in priority_metros(now)}
+    except Exception:                                                # noqa: BLE001
+        return set()
+
+
 def hunting_metros(now: datetime) -> set[str]:
     return {m["metro"].lower() for m in under_target(now) if m["hunting"]}
 

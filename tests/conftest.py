@@ -423,6 +423,23 @@ def _pre_v70c_defaults(request):
 
 
 @pytest.fixture(autouse=True, scope="module")
+def _pre_v70d_defaults(request):
+    """v7.0d: the spillover hold inside the rolling provider window, spillover-first on alternate runs, duplicate-heavy ZIPs skipped and the
+    priority buyer round. Older fixtures pin the v7.0c behavior; tests/test_v70d_* run the new rules."""
+    if request.module.__name__.rpartition(".")[2].startswith("test_v70d_"):
+        yield
+        return
+    from engine import free_lead_sourcing
+    mp = pytest.MonkeyPatch()
+    mp.setattr(free_lead_sourcing, "SPILLOVER_DAY_SHARE", 0.0)
+    mp.setattr(free_lead_sourcing, "SPILLOVER_ALTERNATE", False)
+    mp.setattr(free_lead_sourcing, "DUP_SKIP", False)
+    mp.delenv("SPILLOVER_DAY_SHARE", raising=False)
+    yield
+    mp.undo()
+
+
+@pytest.fixture(autouse=True, scope="module")
 def _pre_v67_defaults(request):
     """v6.7: no photo / video ask when the listing already shows photos (engine/listing_media). Older fixtures are listed houses whose expected
     replies still ask for photos or a recorded video; tests/test_v67_* run the rule live."""
