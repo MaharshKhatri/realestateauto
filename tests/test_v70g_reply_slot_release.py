@@ -30,3 +30,15 @@ def test_a_locally_refused_reply_key_is_freed_and_the_reply_goes(tmp_path, monke
     msg = types.SimpleNamespace(from_phone="+13805550199", to_phone="+15135550100")
     t.send_reply(gw, msg, "Thanks, noted.", key=key, sleep=lambda s: None)
     assert sent and sent[0]["idempotency_key"] == key
+
+
+def test_a_slow_poll_no_longer_stops_the_drain_before_it_starts(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from core.script_loader import load
+    na = load("national_autopilot")
+    now = datetime(2026, 12, 12, 16, 0, tzinfo=timezone.utc)
+    late = {"poll": {"last_poll": (now - na.POLL_EVERY - timedelta(minutes=2)).isoformat()}}       # the poll took 7 of the 5 minutes
+    monkeypatch.setattr(na, "regime", lambda t: "business")
+    assert na.poll_due(late, now) and not na._poll_blocks_drain(late, now)
+    stale = {"poll": {"last_poll": (now - na.POLL_EVERY - timedelta(seconds=na.DRAIN_POLL_GRACE_SECONDS + 60)).isoformat()}}
+    assert na._poll_blocks_drain(stale, now)

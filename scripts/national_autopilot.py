@@ -6251,6 +6251,16 @@ SEND_DRAIN_MAX = 6                     # ... at most this many more, each after 
 _drain_sleep: Callable[[float], None] = lambda seconds: STOP.wait(seconds)   # v6.2 step 4: interruptible
 
 
+# 2026-12-12: the 11-mailbox poll takes longer than POLL_EVERY, so poll_due() was already True when the drain started and the drain never
+# sent anything ("tick (drain)" absent from the log for days): one cold send per 8-11 minute cycle, ~60 a day against ~270 of caps. The
+# drain now yields to a poll only once it is overdue by more than the drain's own budget (a poll is at most ~5 minutes late).
+DRAIN_POLL_GRACE_SECONDS = SEND_DRAIN_SECONDS + 60
+
+
+def _poll_blocks_drain(st: dict[str, Any], now: datetime) -> bool:
+    return poll_due(st, now - timedelta(seconds=DRAIN_POLL_GRACE_SECONDS))
+
+
 def drain_sends(queue: list[dict[str, Any]], partners: list[dict[str, Any]], start_at: datetime | None) -> list[dict[str, Any]]:
     """v5.6 item 23: on Dec 8 one send per 6-10 minute cycle left the 11 mailboxes at 108 of ~282. After a send this waits out the fleet-wide
     gap (st["next_send_after"]) and asks tick_send again: the same caps, per-mailbox 8-12 minute gaps, cold window and gates decide. It stops at
@@ -6262,7 +6272,7 @@ def drain_sends(queue: list[dict[str, Any]], partners: list[dict[str, Any]], sta
             break
         st = load_state()
         now = now_et()
-        if poll_due(st, now) or regime(now) != "business":
+        if _poll_blocks_drain(st, now) or regime(now) != "business":
             break
         nxt = parse_iso(st.get("next_send_after"))
         wait = max(0.0, (nxt - now.astimezone(timezone.utc)).total_seconds()) if nxt else 0.0
