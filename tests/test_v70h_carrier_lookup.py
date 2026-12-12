@@ -120,3 +120,37 @@ def test_voip_is_texted_by_default_and_skippable_by_setting(lookup, monkeypatch)
     assert sms_transport.landline_first_text(gw(lookup.dir), "5135550104", NOW) is False
     monkeypatch.setenv("SMS_LOOKUP_SKIP_TYPES", "fixed line,voip")
     assert sms_transport.landline_first_text(gw(lookup.dir), "5135550104", NOW) is True
+
+
+# -- 2026-12-12: "So you are not the buyer?" is answered, never the seller-net fallback; Michigan walker wording ---------------------
+from engine import text_rules, walkthrough_policy  # noqa: E402
+
+
+@pytest.mark.parametrize("q", ["So you are not the buyer?", "Are you the buyer?", "Who is buying it?", "who's the actual buyer",
+                               "Are you buying it yourself?", "you're not the buyer?"])
+def test_identity_questions_get_a_direct_answer(q):
+    lines = text_rules.direct_answers(q)
+    assert lines and lines[0].startswith("Yes, I'm the buyer:") and "Khatri" in lines[0]
+    fallback = text_rules.fallback_texts({"state": "IN"}, q)
+    assert fallback and all("net" not in t for t in fallback)
+    assert text_rules.suggestion({}, q).startswith("Yes, I'm the buyer")
+
+
+def test_ordinary_buyer_mentions_are_not_identity_questions():
+    for q in ("buyer to pay title fees", "I have a buyer", "what is the buyer paying"):
+        assert not text_rules.IDENTITY_Q.search(q)
+
+
+def test_michigan_walker_is_the_local_investment_partner():
+    mi, oh = {"state": "MI"}, {"state": "OH"}
+    assert walkthrough_policy.walker(mi) == "my local investment partner"
+    line = walkthrough_policy.line(mi, has_buyer=True, photos_online=False)
+    assert "my local investment partner" in line and "cash buyer" not in line
+    assert "my cash buyer" in walkthrough_policy.line(oh, has_buyer=True, photos_online=False)
+    assert walkthrough_policy.soften("Could my buyer walk it Monday?", mi) == "Could my local investment partner walk it Monday?"
+    assert "contractor" not in walkthrough_policy.soften("my cash buyer can walk it", mi)
+
+
+def test_michigan_online_line_softened():
+    out = walkthrough_policy.line({"state": "MI"}, has_buyer=True, photos_online=True)
+    assert "cash buyer" not in out

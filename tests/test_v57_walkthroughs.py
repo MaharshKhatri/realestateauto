@@ -117,8 +117,8 @@ def test_no_in_person_slot_is_proposed_without_a_walker(live, monkeypatch):
     assert wt.walk_ask({"city": "Detroit", "state": "MI"}, WED) == wt.VIDEO_ASK
     monkeypatch.setattr(brain, "registry", lambda: [{"name": "Pat Walker", "market": "Detroit, MI", "state": "MI"}])
     assert wt.walk_ask({"city": "Detroit", "state": "MI"}, WED) == ("Could you send a short recorded phone video of each room plus the roof, "
-                                                                    "furnace, water heater and basement, or would it be easier for my cash "
-                                                                    "buyer to walk it on the lockbox?")
+                                                                    "furnace, water heater and basement, or would it be easier for my local "
+                                                                    "investment partner to walk it on the lockbox?")  # 2026-12-12: Michigan wording
 
 
 def test_a_phone_only_buyer_gets_a_text_confirms_says_yes_and_becomes_the_walker(live, monkeypatch):

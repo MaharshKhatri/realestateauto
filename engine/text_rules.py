@@ -206,6 +206,12 @@ NUMBER_Q = re.compile(r"(?i)\bgive me (?:a|your) (?:number|price|offer)\b|\bwhat
 DUAL_AGENT_SMS = ("I'm an unrepresented principal buyer, with no buyer's agent. You're welcome to act as a disclosed dual agent for this "
                   "property if your brokerage allows, paid solely by the seller.")
 ENTITY_LINE = "I buy in my own name or a designated LLC named before closing."
+# 2026-12-12 (2515 S Hanna, Jacob: "So you are not the buyer?" got the seller-net fallback): who is buying is answered, never dodged
+IDENTITY_Q = re.compile(r"(?i)\b(?:are|aren'?t) you (?:not )?(?:the |a |actually the )?(?:buyer|purchaser|one buying)\b|"
+                        r"\byou(?:'re| are) not (?:the |a )?(?:buyer|purchaser|one buying)\b|"
+                        r"\bare you (?:actually |really )?(?:buying|purchasing) (?:it|this|the (?:house|property|home))\b|"
+                        r"\bwho(?:'s| is| will be| would be) (?:actually )?(?:buying|purchasing)\b|"
+                        r"\bwho(?:'s| is| will be) the (?:actual |real |end )?(?:buyer|purchaser)\b|\bis it you buying\b")
 
 
 def _operator() -> dict[str, str]:
@@ -215,6 +221,17 @@ def _operator() -> dict[str, str]:
     except Exception:                                                # noqa: BLE001 - no settings = the defaults below
         op = {}
     return {"name": op.get("name") or "Maharsh Khatri", "email": op.get("email") or ""}
+
+
+def _legal_name() -> str:
+    """The contracting buyer's full name (the Indiana disclosure's "Expected purchaser"): never a bare first name."""
+    try:
+        from engine import contracts
+        name = contracts.principal_name()
+    except Exception:                                                # noqa: BLE001
+        name = ""
+    name = name if name and name != "Buyer" and " " in name else _operator()["name"]
+    return name if " " in name else "Maharsh Khatri"
 
 
 def asked_net(ours: list[str] | tuple[str, ...] = (), theirs: list[str] | tuple[str, ...] = ()) -> bool:
@@ -238,6 +255,11 @@ def direct_answers(inbound: str, *, email: bool = False) -> list[str]:
     buying entity, then representation. A number request is NOT answered here (only the offer ladder states a number)."""
     text = inbound or ""
     out: list[str] = []
+    if IDENTITY_Q.search(text):
+        out.append(f"Yes, I'm the buyer: {_legal_name()}, signing the contract as principal, in my own name or a designated "
+                   "LLC named before closing.")
+        if not re.search(r"(?i)\b(?:full|last|legal) name\b|e-?mail|\bllc\b|\bentity\b|company name", text):
+            return out + ([dual_agent_email() if email else DUAL_AGENT_SMS] if OWN_AGENT.search(text) else [])
     if CONTACT_Q.search(text):
         op = _operator()
         wants_entity = re.search(r"(?i)\b(?:llc|entity|company name|buyer|purchaser|whose name|name on the)\b", text)
@@ -313,6 +335,8 @@ def fallback_texts(deal: dict[str, Any] | None, inbound: str, *, ours: list[str]
     net_spent = asked_net(ours, [*theirs, inbound or ""])
     out = [ACK_TEXT] if (ACK_FALLBACK and needs_only_ack(inbound)) else []      # v6.8 (Dec 10, Gipsy): "I'll get it to you tomorrow"
     out.append(suggestion(deal, inbound, ours=ours, theirs=theirs))
+    if IDENTITY_Q.search(inbound or ""):
+        return [t for t in dict.fromkeys(out) if t]      # a "who's buying?" gets its answer or [SMS-STUCK], never the net question
     if not net_spent:
         out.append(SAFE_SUGGESTION)
     out += list(extra)

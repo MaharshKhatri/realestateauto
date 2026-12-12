@@ -166,7 +166,7 @@ def _see_it(facts: dict[str, Any]) -> str:
     online = _online(facts)
     known = _known(facts) | {k for k, v in (facts.get("facts") or {}).items() if v}
     if "has_buyer" in facts:
-        return walkthrough_policy.line(None, has_buyer=bool(facts["has_buyer"]), photos_online=online, known=known)
+        return walkthrough_policy.line(facts.get("deal") or None, has_buyer=bool(facts["has_buyer"]), photos_online=online, known=known)
     return walkthrough_policy.line(facts.get("deal") or None, photos_online=online, known=known)
 
 

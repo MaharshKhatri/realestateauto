@@ -190,7 +190,7 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
         if re.search(r"\blocal partners\b|\bpartners? and title\b|licen[cs]e status|verify (?:my |our |his |her |their )?(?:partner'?s? )?licen[cs]e|"
                      r"\b(?:my|our) (?:partner|buyer) is (?:a )?licensed\b", body, re.I):
             return "claims local partners or a license we can't verify"
-        if re.search(r"\b(?:my|our) local partner\b|\bmy buyer\b", body, re.I) and not walkthroughs.has_metro_buyer(deal):
+        if re.search(r"\b(?:my|our) local (?:investment )?partner\b|\bmy buyer\b", body, re.I) and not walkthroughs.has_metro_buyer(deal):
             return "claims a local partner or buyer with none on file for this metro"
         if text_rules.IN_PERSON.search(body):                       # v6.0 item 8: never a meeting or the operator attending
             return "proposes or accepts an in-person meeting"
@@ -665,7 +665,7 @@ def _seller(message, deal_id, history=()):
                      deal_id), facts
     prior_counters = set((deal.get("sms_counters") or {}).values())
     if value in prior_counters and not (_OFFER_REQUEST.search(text) or _FIRM.search(text) or opening and not clause or deal.get("sms_walkthrough_confirmed")):
-        walk_line = walkthroughs.walk_ask(deal, now) if no_walker else f"Could my buyer walk it {when} on the lockbox to confirm the scope?"
+        walk_line = walkthroughs.walk_ask(deal, now) if no_walker else walkthrough_policy.soften(f"Could my buyer walk it {when} on the lockbox to confirm the scope?", deal)
         options = (f"{opening + ' ' if opening else ''}{walk_line}",
                    "I'm still interested as a cash backup if there's room on price. Would the seller keep the offer on file?")
         return Reply(options, deal_id, offer_email=offer_email, offer_price=value), facts

@@ -17,6 +17,25 @@ VIDEO_ONLY_LINE = ("Could you send a short recorded phone video of each room plu
                    "That's all I need.")
 VIDEO_OR_BUYER_LINE = ("Could you send a short recorded phone video of each room plus the roof, furnace, water heater and basement, "
                        "or would it be easier for my cash buyer to walk it on the lockbox?")
+# 2026-12-12 (operator, Detroit threads): Michigan listing agents balk at "my cash buyer" before a contract (wholesaler pushback). On a
+# seller-side thread in a SOFT_WALKER_STATES state the person who walks it is "my local investment partner" (true: the investor we'd sell or
+# assign to is a partner on the deal), never a contractor (that would misstate who they are) and never "my cash buyer".
+SOFT_WALKER_STATES = {"MI"}
+SOFT_WALKER = "my local investment partner"
+
+
+def walker(deal: dict[str, Any] | None = None) -> str:
+    state = str((deal or {}).get("state") or "").strip().upper()
+    return SOFT_WALKER if state in SOFT_WALKER_STATES else "my cash buyer"
+
+
+def soften(text: str, deal: dict[str, Any] | None = None) -> str:
+    """The seller-facing walker phrase for the deal's state ("my cash buyer" / "my buyer" -> "my local investment partner" in Michigan)."""
+    if walker(deal) == "my cash buyer" or not text:
+        return text
+    return re.sub(r"(?i)\bmy (?:cash )?buyer\b(?!'?s? (?:list|numbers))", SOFT_WALKER, text)
+
+
 VIDEO_THANKS = "Great, thank you. A recorded phone video sent here whenever it's ready is perfect."
 
 # Live video in any form. "a recorded video walkthrough" is fine: only an UNrecorded "video walk(through)" reads as live.
@@ -81,5 +100,5 @@ def line(deal: dict[str, Any] | None = None, *, has_buyer: bool | None = None, p
     if photos_online is None:
         photos_online = listing_media.listing_has_photos(deal) if deal else False
     if photos_online and listing_media.ENABLED:
-        return listing_media.online_line(known, has_buyer=bool(has_buyer), already=already, sms=sms)
-    return VIDEO_OR_BUYER_LINE if has_buyer else VIDEO_ONLY_LINE
+        return soften(listing_media.online_line(known, has_buyer=bool(has_buyer), already=already, sms=sms), deal)
+    return soften(VIDEO_OR_BUYER_LINE, deal) if has_buyer else VIDEO_ONLY_LINE
