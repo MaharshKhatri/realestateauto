@@ -143,4 +143,4 @@ if __name__ == "__main__":
     today = datetime.now(timezone.utc).astimezone(ET).date()
     start = datetime.fromisoformat(a.report).date() if a.report else today
     for i in range(a.days + 1):
-        print(json.dumps(report((start - timedelta(days=i)).isoformat())))
+        print(json.dumps(report((start - timedelta(days=i)).isoformat(), state_dir=os.getenv("SMS_STATE_DIR"))))
