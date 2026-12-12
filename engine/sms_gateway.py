@@ -92,6 +92,7 @@ class SMSDuplicate(SMSError):
 
 
 DUPLICATE_WINDOW = timedelta(hours=24)
+LEDGER_BUSY_MS = 30000
 SHUTDOWN_GRACE_SECONDS = 15                    # v6.2 step 4: the workers get this long to settle the text in flight on SIGTERM
 DUPLICATE_GUARD = True                         # tests written before v6.2 (several texts to one number on purpose) pin it off
 
@@ -292,6 +293,20 @@ class SendResult:
             "send_after": None if self.send_after is None else self.send_after.isoformat(),
             "detail": self.detail,
         }
+
+
+# 2026-12-12: a handoff that keeps failing (Dec 11: "SMS reply budget slot temporarily busy" after the draft was written) was retried
+# forever, re-drafting with the model each time: 526 redraft calls in one day, $1.96. A text is handed off at most this many times; after
+# that it stays failed for the [UNANSWERED] / [SLA-MISS] path (the re-draft sweep reopens it once more).
+MAX_HANDOFF_ATTEMPTS = 4
+
+
+def _convo_kind(key, reply_to=None) -> str:
+    """The conversation kind of a text: "salvage-" keys are the one salvage, "correction-" keys the operator's correction of a false
+    statement we sent (2026-12-11, owner-instructed; engine/conversation.py allows one per person per 7 days), replies, else auto."""
+    key = str(key or "")
+    return ("salvage" if key.startswith("salvage-") else "correction" if key.startswith("correction-")
+            else "reply" if reply_to is not None else "auto")
 
 
 @dataclass(frozen=True, slots=True)
@@ -671,22 +686,37 @@ def campaign_open(state_dir: Path | str) -> bool:
     return bool(gate.get("provisioned"))
 
 
+def checkpoint_ledger(ledger) -> bool:
+    """v7.3: on SIGTERM, after the workers settled, PRAGMA wal_checkpoint(TRUNCATE) so the ledger file is whole on disk. Never raises."""
+    try:
+        with ledger._db() as con:
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        return True
+    except Exception:                                                # noqa: BLE001 - a busy / missing ledger: the WAL stays valid
+        return False
+
+
 class ComplianceLedger:
     """SQLite-backed DNC, consent, rate, idempotency, and outbox ledger."""
 
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.close(os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600))
+        from engine import sqlite_safe
+        sqlite_safe.ensure_private(self.path)                        # v7.3: os.close() on the ledger dropped other threads' locks
         self._initialize()
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(
-            self.path, timeout=15.0, isolation_level=None
+            self.path, timeout=30.0, isolation_level=None
         )
         connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA journal_mode=WAL")
-        connection.execute("PRAGMA busy_timeout=15000")
+        # v7.3 (ledger malformed twice Dec 11-12): every connection WAL, 30 s busy wait, synchronous=NORMAL (durable against a process kill in
+        # WAL mode); journal_mode is only switched when it isn't WAL yet (the switch itself needs the write lock)
+        connection.execute(f"PRAGMA busy_timeout={LEDGER_BUSY_MS}")
+        if str(connection.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "wal":
+            connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("PRAGMA synchronous=NORMAL")
         connection.execute("PRAGMA foreign_keys=ON")
         return connection
 
@@ -785,7 +815,7 @@ class ComplianceLedger:
                 db.execute(
                     "ALTER TABLE inbound ADD COLUMN handoff_started_at TEXT"
                 )
-            for column in ("reply_due", "burst_event"):
+            for column in ("reply_due", "burst_event", "handoff_attempts"):
                 if column not in columns:
                     db.execute(f"ALTER TABLE inbound ADD COLUMN {column} TEXT")
             history_columns = {row["name"] for row in db.execute("PRAGMA table_info(sms_history)")}
@@ -1117,7 +1147,8 @@ class ComplianceLedger:
                 UPDATE inbound
                 SET handoff_status='processing',
                     handoff_started_at=?,
-                    handoff_error=NULL
+                    handoff_error=NULL,
+                    handoff_attempts=COALESCE(CAST(handoff_attempts AS INTEGER), 0) + 1
                 WHERE provider=? AND event_id=?
                 """,
                 (now_text, provider, event_id),
@@ -1155,7 +1186,8 @@ class ComplianceLedger:
                 )
             db.execute(
                 """UPDATE inbound SET burst_event=event_id, handoff_status='processing',
-                   handoff_started_at=?, handoff_error=NULL WHERE provider=? AND event_id=?""",
+                   handoff_started_at=?, handoff_error=NULL,
+                   handoff_attempts=COALESCE(CAST(handoff_attempts AS INTEGER), 0) + 1 WHERE provider=? AND event_id=?""",
                 (stamp, message.provider, key),
             )
             rows = db.execute(
@@ -1187,11 +1219,12 @@ class ComplianceLedger:
                    ORDER BY i.received_at""",
                 ((now - min_age).isoformat(), (now - max_age).isoformat()),
             ).fetchall()
-        return [dict(r) for r in rows if not self.is_suppressed(r["from_phone"])]
+        from engine import text_rules                                  # v7.3: a tapback / emoji-only text is never "stuck" (nothing to answer)
+        return [dict(r) for r in rows if not self.is_suppressed(r["from_phone"]) and not text_rules.is_reaction(r["text"] or "")]
 
     def reopen_handoff(self, provider: str, event_id: str) -> bool:
         with self._db() as db:
-            cur = db.execute("UPDATE inbound SET handoff_status='pending', handoff_error='redraft' "
+            cur = db.execute(f"UPDATE inbound SET handoff_status='pending', handoff_error='redraft', handoff_attempts='{MAX_HANDOFF_ATTEMPTS - 1}' "
                              "WHERE provider=? AND event_id=? AND handoff_status='complete'", (provider, event_id))
             return bool(cur.rowcount)
 
@@ -1297,7 +1330,7 @@ class ComplianceLedger:
                 db.execute("ROLLBACK")
                 raise SMSPermissionError(why)
             from engine import conversation                            # v6.6: the person's whole history, every channel and mailbox
-            if convo := conversation.refused(conversation.may_send(contact.phone, "sms", "salvage" if str(idempotency_key).startswith("salvage-") else "reply" if reply_to is not None else "auto", body, now=now)):
+            if convo := conversation.refused(conversation.may_send(contact.phone, "sms", _convo_kind(idempotency_key, reply_to), body, now=now)):
                 db.execute("ROLLBACK")
                 raise SMSDuplicate(convo)
 
@@ -1555,18 +1588,19 @@ class ComplianceLedger:
             rows = db.execute(
                 """
                 SELECT * FROM inbound
-                WHERE handoff_status IN ('pending', 'failed')
+                WHERE (handoff_status IN ('pending', 'failed')
                    OR (
                        handoff_status='processing'
                        AND (
                            handoff_started_at IS NULL
                            OR handoff_started_at<=?
                        )
-                   )
+                   ))
+                   AND COALESCE(CAST(handoff_attempts AS INTEGER), 0) < ?
                 ORDER BY created_at
                 LIMIT ?
                 """,
-                (stale_before, limit),
+                (stale_before, MAX_HANDOFF_ATTEMPTS, limit),
             ).fetchall()
         return [dict(row) for row in rows]
 
@@ -1851,7 +1885,7 @@ class SMSGateway:
         )
         from engine import conversation
         conversation.sms_event(contact.phone, body, direction="out", now=now, message_id=result.message_id or key,
-                               kind="reply" if reply_to is not None else "auto")
+                               kind=_convo_kind(key, reply_to))
         return SendResult(
             status="sent",
             idempotency_key=key,
@@ -2293,6 +2327,7 @@ def create_app(
                 for task in tasks:
                     task.cancel()
                 _done, pending = await asyncio.wait(tasks, timeout=SHUTDOWN_GRACE_SECONDS)
+                checkpoint_ledger(gateway.ledger)              # v7.3: fold the WAL back into the file before the process goes
                 if not pending:
                     sms_transport.SHUTDOWN.clear()               # everything settled: a later app in this process starts clean
 

@@ -312,7 +312,18 @@ def _fetch_boxed(io: Any, mb: str, folder: str, days: int, idx: Any) -> list[Any
     """io.fetch under a wall-clock limit (a daemon thread the process drops at exit). A timeout raises TimeoutError, which the scan reports
     as "<mailbox> <folder>: TimeoutError" and goes on: the 2026-12-10 audit's primary-inbox pass hung for 56 minutes, and a scan that never
     returns raises no [UNANSWERED] alert at all."""
-    return list(_boxed(f"{mb} {folder}", io.fetch, mb, folder, days, relevant=_relevant(idx)) or [])
+    kwargs: dict[str, Any] = {"relevant": _relevant(idx)}
+    if _accepts(io.fetch, "exclude_own"):
+        kwargs["exclude_own"] = True                                   # v7.3: our own alerts never reach the header fetch
+    return list(_boxed(f"{mb} {folder}", io.fetch, mb, folder, days, **kwargs) or [])
+
+
+def _accepts(fn: Any, name: str) -> bool:
+    import inspect
+    try:
+        return name in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 def _read_one(io: Any, mb: str, days: int, idx: Any) -> tuple[list | None, dict[tuple[str, str], list], list[str]]:

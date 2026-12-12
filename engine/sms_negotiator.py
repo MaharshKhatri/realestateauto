@@ -162,6 +162,22 @@ def rent_echo(body: str, evidence) -> set[float]:
     return out
 
 
+FIXED_SKIPS_MODEL = True
+
+
+def _answers_direct(body: str, inbound: str) -> bool:
+    """The draft answers a direct question their message asked: who's buying, the lease / tenants, representation, our name / e-mail."""
+    inbound, body = inbound or "", body or ""
+    checks = (
+        (text_rules.IDENTITY_Q, r"\b(?:I'?m|I am) the buyer\b|\bprincipal\b|\bbuying (?:it )?(?:myself|in my own name)\b"),
+        (text_rules.LEASE_Q, r"\b(?:tenants?|lease)\b[^.?!]{0,80}\b(?:in place|honou?r|stay|carr(?:y|ies) over|transfer)"
+                             r"|\b(?:honou?r|keep)\w*[^.?!]{0,30}\b(?:tenants?|lease)\b"),
+        (text_rules.OWN_AGENT, r"\b(?:unrepresented|dual agent|not represented|no (?:buyer'?s? )?agent)\b"),
+        (text_rules.CONTACT_Q, r"\bfull name\b|\bMaharsh\b|\be-?mail is\b|\bLLC\b"),
+    )
+    return any(q.search(inbound) and re.search(a, body, re.I) for q, a in checks)
+
+
 def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, full_deal=None):
     deal = deal or {}
     full_deal = full_deal or deal                                      # v5.9: the ledger record (money fields) for the self-audit only
@@ -190,9 +206,9 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
         if re.search(r"\blocal partners\b|\bpartners? and title\b|licen[cs]e status|verify (?:my |our |his |her |their )?(?:partner'?s? )?licen[cs]e|"
                      r"\b(?:my|our) (?:partner|buyer) is (?:a )?licensed\b", body, re.I):
             return "claims local partners or a license we can't verify"
-        if re.search(r"\b(?:my|our) local partner\b|\bmy buyer\b", body, re.I) and not walkthroughs.has_metro_buyer(deal):
+        if re.search(r"\b(?:my|our) local (?:investment )?partner\b|\bmy buyer\b", body, re.I) and not walkthroughs.has_metro_buyer(deal):
             return "claims a local partner or buyer with none on file for this metro"
-        if text_rules.IN_PERSON.search(body):                       # v6.0 item 8: never a meeting or the operator attending
+        if text_rules.in_person_match(body):                       # v6.0 item 8: never a meeting or the operator attending
             return "proposes or accepts an in-person meeting"
         if text_rules.STRICT_BOOKED and text_rules.EXCUSE.search(body):     # v6.8: never an invented excuse ("something came up")
             return "invented excuse"
@@ -210,6 +226,8 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
                                             theirs=[*(row["body"] for row in history if row["direction"] == "in"), inbound],
                                             price_check=not buyer, ack_check=False):
             return "self-audit: " + audit[0]
+        if buyer and (b_audit := offer_ladder.buyer_audit(body, deal=full_deal)):      # v7.3: a buyer price never under contract + fee floor
+            return "buyer audit: " + b_audit[0]
         if buyer and NO_DEAL.search(body):
             return "tells a buyer we have no deal (v5.6: pitch the matches or save the buy box)"
         if not buyer and zero_reask.reask(body, [row["body"] for row in history if row["direction"] == "in"] + [inbound], facts):
@@ -230,7 +248,9 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
             return "buyer disclosure without confirmed terms"
         if ai_negotiator.distinct_questions(body, thread, facts) != body:
             return "asks an answered question"
-        if not ai_negotiator.closer_step(body) and not fixed:
+        # v7.3 ([SELF-HEAL] no_closing_action): a text that answers their direct question (who's buying, the lease, representation) IS
+        # the next step; only a draft that neither answers nor moves the deal needs a closing action
+        if not ai_negotiator.closer_step(body) and not fixed and not _answers_direct(body, inbound):
             return "missing a closing action"
         if reply.counter and (not re.search(r"\bnon.binding\b", body, re.I) or reply.counter not in prices(body)):
             return "missing approved non-binding offer"
@@ -300,6 +320,10 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
             return done(best, "template", attempts=attempts, reasons=list(extra))
         return stuck(extra)
 
+    if fixed and best is not None and FIXED_SKIPS_MODEL:
+        # v7.3 ([SELF-HEAL] model_draft_booking): a recorded booking / consent / e-mail receipt has ONE vetted wording; the model's own draft
+        # was always refused ("must match the recorded action"), so the call only cost money and logged a refusal
+        return done(best, "template")
     if not ac.api_key() or not ac.ai_window(now):                                     # v6.2 step 7: after the credit cutoff the vetted options are the reply
         return template_or_stuck()
     payload = json.dumps({
@@ -510,7 +534,7 @@ def _seller(message, deal_id, history=()):
         if learned or media:
             deal["last_research"] = ""
             if deal["stage"] not in transport.INACTIVE_STAGES:
-                if facts.get("price_floor") and ledger.STAGES.index(deal["stage"]) < ledger.STAGES.index("FLOOR_CONFIRMED"):
+                if facts.get("price_floor") and ledger.stage_rank(deal["stage"]) < ledger.STAGES.index("FLOOR_CONFIRMED"):
                     deal["stage"] = "FLOOR_CONFIRMED"
                 deal["priority"] = 0
         signals = deal_signals.observe(deal, text, now, event)                     # v5.6: short sale / competing offer -> a call
@@ -665,7 +689,7 @@ def _seller(message, deal_id, history=()):
                      deal_id), facts
     prior_counters = set((deal.get("sms_counters") or {}).values())
     if value in prior_counters and not (_OFFER_REQUEST.search(text) or _FIRM.search(text) or opening and not clause or deal.get("sms_walkthrough_confirmed")):
-        walk_line = walkthroughs.walk_ask(deal, now) if no_walker else f"Could my buyer walk it {when} on the lockbox to confirm the scope?"
+        walk_line = walkthroughs.walk_ask(deal, now) if no_walker else walkthrough_policy.soften(f"Could my buyer walk it {when} on the lockbox to confirm the scope?", deal)
         options = (f"{opening + ' ' if opening else ''}{walk_line}",
                    "I'm still interested as a cash backup if there's room on price. Would the seller keep the offer on file?")
         return Reply(options, deal_id, offer_email=offer_email, offer_price=value), facts

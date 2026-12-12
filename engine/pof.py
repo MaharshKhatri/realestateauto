@@ -140,7 +140,7 @@ def on_agent_request(deal: dict[str, Any], trigger: str, text: str = "") -> dict
     have = [who for who in top_buyers(deal) if attachments_for(who, str(deal.get("id") or ""))]
     label = ", ".join(str(deal.get(k)) for k in ("street", "city", "state") if deal.get(k)) or str(deal.get("id") or "deal")
     body = (f"{label}: the agent asked for proof of funds.\n\nTheir words:\n{str(text or '')[:500]}\n\n"
-            f"Our answer (the only approved line): {AGENT_REPLY}\n\n"
+            f"Our answer: {agent_answer(deal)}\n\n"
             f"Buyers asked for their own POF: {len(asked)} ({', '.join(asked) or 'none matched yet'}).\n"
             f"Buyer POFs on file with consent for this deal: {len(have)}.\n"
             + (f"Lender letter request queued to {lender}.\n" if lender_queued else
@@ -153,12 +153,59 @@ def on_agent_request(deal: dict[str, Any], trigger: str, text: str = "") -> dict
     return {"buyers_asked": asked, "lender": deal["pof_lender_requested"], "on_file": len(have)}
 
 
+# v7.3 (operator 2026-12-12): a deal whose agent already received a CONDITIONAL lender approval for the purchase (a transactional lender's
+# letter, not cash on deposit) gets that described truthfully instead of "provided with the signed purchase agreement". It never says the
+# money is in the bank, never names the lender as ours ("my lender" stays refused by the claim guards) and never claims a new letter.
+CONDITIONAL_LINE = ("The funding approval I sent over is a conditional approval from a transactional lender for this purchase, not cash on "
+                    "deposit, and the earnest money goes to the title company within 3 business days.")
+APPROVAL_KINDS = ("conditional_lender_approval",)
+
+
+def funding_approval(deal: dict[str, Any] | None) -> dict[str, Any]:
+    """The funding approval on record for this deal (deal facts "funding_approval"), {} when none or of an unknown kind."""
+    fa = ((deal or {}).get("facts") or {}).get("funding_approval") or {}
+    return fa if isinstance(fa, dict) and fa.get("kind") in APPROVAL_KINDS and fa.get("sent_on") else {}
+
+
+def agent_answer(deal: dict[str, Any] | None) -> str:
+    """The one proof-of-funds sentence for this deal's agent."""
+    return CONDITIONAL_LINE if funding_approval(deal) else AGENT_REPLY
+
+
+def answer_for(street: str, state: str) -> str:
+    """agent_answer() for the deal at this street (the plain approved line when the ledger can't be read or has no such deal)."""
+    try:
+        from engine import deal_ledger
+        return agent_answer(deal_ledger.doc()["deals"].get(deal_ledger.identifier(street, state)))
+    except Exception:                                                # noqa: BLE001 - the plain line is always true
+        return AGENT_REPLY
+
+
+def record_funding_approval(deal_id: str, sent_on: str, kind: str = "conditional_lender_approval") -> dict[str, Any]:
+    """Operator: the agent already received a funding approval for this deal (sent by hand). Stores kind + date only (no lender, amount
+    or file), so the reply engine describes it exactly as what it is."""
+    from engine import deal_ledger, desk_state
+    if kind not in APPROVAL_KINDS:
+        raise ValueError(f"unknown kind {kind!r}; known: {', '.join(APPROVAL_KINDS)}")
+    datetime.fromisoformat(sent_on)
+    with desk_state.edit(deal_ledger.path(), {"deals": {}}) as data:
+        deal = data["deals"].get(deal_id)
+        if deal is None:
+            raise KeyError(f"no deal {deal_id!r} in the ledger")
+        deal.setdefault("facts", {})["funding_approval"] = {"kind": kind, "sent_on": sent_on}
+        return deal["facts"]["funding_approval"]
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Buyer proof-of-funds files (stored as received; shared only with consent)")
     ap.add_argument("--store", nargs=2, metavar=("EMAIL", "FILE"))
     ap.add_argument("--consent", nargs=2, metavar=("EMAIL", "DEAL"))
     ap.add_argument("--status", action="store_true")
+    ap.add_argument("--funding-approval", nargs=2, metavar=("DEAL_ID", "SENT_ON"),
+                    help="the agent already has a conditional lender approval for this deal (date sent, YYYY-MM-DD)")
     a = ap.parse_args(argv)
+    if a.funding_approval:
+        print(json.dumps(record_funding_approval(*a.funding_approval)))
     if a.store:
         print(json.dumps(store(a.store[0], a.store[1], Path(a.store[1]).read_bytes()), indent=1))
     if a.consent:

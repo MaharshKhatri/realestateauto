@@ -73,7 +73,8 @@ def test_the_drain_does_not_wait_past_the_next_poll(na, monkeypatch):  # noqa: F
     monkeypatch.setattr(na, "SEND_DRAIN_SECONDS", 2000)
     na.tick_send(clock["now"], queue=q, st=na.load_state(), rng=random.Random(3))
     na.drain_sends(q, [], None)
-    assert clock["now"] - start < timedelta(minutes=5, seconds=5)
+    # 2026-12-12: a fleet-gap wait may run past a due poll by at most DRAIN_POLL_GRACE_SECONDS; a per-mailbox gap is never waited past it
+    assert clock["now"] - start < timedelta(minutes=5, seconds=5 + na.DRAIN_POLL_GRACE_SECONDS)
 
 
 def test_no_cap_or_gap_was_raised(na):  # noqa: F811

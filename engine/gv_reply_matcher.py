@@ -181,7 +181,9 @@ def attribute(*, phone: str | None, name: str, text: str, phone_book: dict[str, 
     for to, info in recipients.items():
         street = str(info.get("street") or "")
         if street and info.get("track") != "partner" and street_mentioned(text, street):
-            found.append({"street_key": normalize(street), "street": street, "to": to, "name": str(info.get("name") or "")})
+            # v7.3: a street named in the text says which HOUSE, not who wrote it (Dec 12: the title officer's text about the house was
+            # alerted as the listing agent's): via=street keeps the agent's name and address off the sender
+            found.append({"street_key": normalize(street), "street": street, "to": to, "name": str(info.get("name") or ""), "via": "street"})
         elif info.get("name") and full_name_match(str(info.get("name")), _signature_name(text, str(info.get("name")))):
             found.append({"street_key": normalize(street), "street": street, "to": to, "name": str(info.get("name") or "")})
     if found or not phone:
@@ -225,6 +227,17 @@ def agent_phone_book(recipients: dict[str, dict[str, Any]], normalize: Any = Non
             if p:
                 out.setdefault(p, []).append({"street_key": normalize(street), "street": street, "to": to, "name": str(info.get("name") or "")})
     return {p: _unique(m) for p, m in out.items()}
+
+
+def third_party(match: dict[str, Any]) -> bool:
+    """v7.3: a match that knows the HOUSE but not the PERSON: a street named in the text, or a number linked that way earlier (src "text").
+    Its agent name / e-mail never names the sender, never gets a stop request applied and is never linked to the number."""
+    return match.get("via") == "street" or match.get("src") == "text"
+
+
+def sender_matches(matches: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The matches that identify the sender (not third_party)."""
+    return [m for m in matches if not third_party(m)]
 
 
 def _signature_name(text: str, name: str) -> str:

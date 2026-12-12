@@ -357,6 +357,9 @@ def classify(inb: Inbound, *, track: str = "deal", state: str | None = None, sta
         iron.append((scenario, why))
         reasons.append(why)
 
+    from engine import text_rules as _tr                                  # v7.3: an emoji-only reply ("👍") or a tapback is never answered
+    if _tr.is_reaction(core):
+        return Verdict("COURTESY_CLOSE", False, ["a reaction / emoji only: nothing to answer"], core)
     from core import opt_out as _oo                                       # v6.7: "not interested in discounting" is a negotiation, not a stop
     stopish = _oo.scrub(core)
     if _OPT_WORDS.search(stopish) or na_is_opt_out(stopish) or deal_ledger.HOSTILE.search(stopish):
@@ -458,8 +461,8 @@ TEMPLATES: dict[str, Callable[[str, str, str], str]] = {
                                                     "and how quickly can you close?"),
     "NO_ASSIGNMENTS": lambda first, street, state: _tpl(first, "Understood, and thank you for being direct. If the seller would consider a direct purchase by me, or by an entity I name "
                                                        "before closing, I would like to look at it. Otherwise I will step aside."),
-    "POF_REQUEST": lambda first, street, state: _tpl(first, "Thanks for asking. Proof of funds is provided with the signed purchase agreement, and the earnest money "
-                                                    "goes to the title company within 3 business days. Could you share the seller's timeline?"),   # v5.8 (engine/pof.AGENT_REPLY)
+    "POF_REQUEST": lambda first, street, state: _tpl(first, "Thanks for asking. " + _pof_line(street, state)
+                                                    + " Could you share the seller's timeline?"),   # v5.8 (engine/pof.AGENT_REPLY)
     "UNDER_CONTRACT": lambda first, street, state: _tpl(first, "Thank you for letting me know. If it comes back on the market, I would appreciate a note, and I would be glad to be a backup."),
     "TITLE_LIEN": lambda first, street, state: _tpl(first, "Thanks for flagging that. Could you tell me what is recorded against the property and whether the seller expects to clear it at closing? "
                                                    "I will have a title company look before I go further."),
@@ -962,15 +965,18 @@ def gmail_imap(conn):
             "X-GM-EXT-1" in getattr(conn, "capabilities", ()))
 
 
-def imap_scoped_search(conn, days, since, *criteria, uid=True, tail=False, force_tail=False):
-    """Use Gmail's indexed date search when supported, with portable IMAP fallback."""
+def imap_scoped_search(conn, days, since, *criteria, uid=True, tail=False, force_tail=False, exclude_from=()):
+    """Use Gmail's indexed date search when supported, with portable IMAP fallback. v7.3: exclude_from drops those senders server-side
+    in the Gmail search (the unanswered scan passes our own mailboxes: the primary INBOX holds every self-mailed alert and digest, and
+    fetching their headers ran the primary read past its 60-second box). The fallbacks still drop them client-side."""
     def search(*terms):
         return conn.uid("search", None, *terms) if uid else conn.search(None, *terms)
 
     gmail = gmail_imap(conn)
     if gmail and not force_tail:
         try:
-            typ, data = search("X-GM-RAW", f'"newer_than:{days}d"', *criteria)
+            skip = "".join(f" -from:{a}" for a in exclude_from if a and re.fullmatch(r"[\w.+-]+@[\w.-]+", a))
+            typ, data = search("X-GM-RAW", f'"newer_than:{days}d{skip}"', *criteria)
             if typ == "OK":
                 return typ, data
         except imaplib.IMAP4.abort:
@@ -1013,7 +1019,7 @@ class GmailIO:
         return [a.user.lower() for a in self.accounts.values()]
 
     def fetch(self, mailbox: str, folder: str, days: int, *, keep_data: bool = False, relevant: Callable[[dict[str, Any]], bool] | None = None,
-              only_uid: int | None = None, cursor: dict | None = None) -> list[Inbound]:
+              only_uid: int | None = None, cursor: dict | None = None, exclude_own: bool = False) -> list[Inbound]:
         na = self.na
         acct = self.account(mailbox)
         own = self.own_addresses()
@@ -1033,7 +1039,8 @@ class GmailIO:
                     validity = str(conn.response("UIDVALIDITY")[1][0]) if cursor is not None else ""
                     last = cursor.get("last", 0) if cursor and cursor.get("validity") == validity else 0
                     criteria = ("UID", f"{last + 1}:*") if last else ()
-                    typ, data = imap_scoped_search(conn, days, since, *criteria, tail=True, force_tail=force_tail)
+                    typ, data = imap_scoped_search(conn, days, since, *criteria, tail=True, force_tail=force_tail,
+                                                   exclude_from=own if exclude_own else ())
                     if typ != "OK":
                         raise OSError("UID search failed")
                     uids = sorted((u for u in (data[0] or b"").split() if int(u) > last), key=int)
@@ -1439,6 +1446,12 @@ def scrub_media_asks(body: str, rec: dict[str, Any] | None, inb: Inbound | None,
         return body
 
 
+def _pof_line(street: str, state: str) -> str:
+    """v7.3: the deal's proof-of-funds sentence (engine/pof.answer_for: a conditional lender approval on record is described as one)."""
+    from engine import pof
+    return pof.answer_for(street, state)
+
+
 def send_reply(inb: Inbound, body: str, *, io: Any, st: dict[str, Any], idx: ThreadIndex, now: datetime, auto: bool = False, dry_run: bool = False,
                scenario: str = "", state: str | None = None, price_ok: bool = False, phone_ok: bool = False,
                attachments: list[str] | None = None, subject: str | None = None, unlocked=(), source: str = "") -> ReplyResult:
@@ -1453,6 +1466,9 @@ def send_reply(inb: Inbound, body: str, *, io: Any, st: dict[str, Any], idx: Thr
                                         display=inb.sender_name, extra_contacts=[(rec or {}).get("agent_phone") or ""])   # v7.0
     if auto and (rec or {}).get("track") != "partner":   # v6.7: never ask for photos / a video the listing already shows (operator sends untouched)
         body = scrub_media_asks(body, rec, inb, state)
+    if auto and (rec or {}).get("track") != "partner" and str(state or (rec or {}).get("state") or "").upper() == "MI":
+        from engine import walkthrough_policy                       # v7.3: Michigan seller threads say "my local investment partner",
+        body = walkthrough_policy.soften(body, {"state": "MI"})      # never "my cash buyer" (it had run on one SMS path only)
     if auto and (scenario in {"AUTO_QUAL", "ROUTINE"} or scenario.startswith("TIER1_")):
         from engine import ai_negotiator, deal_ledger
         convo = ai_negotiator.thread_history(io, inb)

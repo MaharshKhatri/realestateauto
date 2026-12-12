@@ -207,6 +207,10 @@ def underwrite(deal_id: str, now: datetime | None = None, *, sold: Any = None, e
                 + "\nSend the written offer at or under the ceiling (Buyer: Maharsh Khatri and/or assigns; 10-business-day inspection with a "
                   "full refund). The agent already got a price-free note that the written offer is coming.")
     else:
+        if verdict == "not_viable" and isinstance(uw, dict) and uw.get("reason") == "retail":
+            with desk_state.edit(deal_ledger.path(), {"deals": {}}) as doc:     # 2026-12-12: no number on a retail remodel without a bid
+                if (row := doc["deals"].get(deal_id)) is not None:
+                    row["retail"] = True
         reason = {"needs_comps": "the comps could not value it (2-4 units, no living area, or too few sales)",
                   "not_viable": "it reads as a finished (retail) house"}.get(verdict, "the underwrite failed")
         body = (f"{label}: the agent asked for a written offer. Comps-only underwriting could not produce a ceiling: {reason}.\n\n"

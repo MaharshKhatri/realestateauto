@@ -324,6 +324,9 @@ def matching_buyer_deals(deals, profile, clues, *, contact="", state="", refs=()
     names = set().union(*(_markets(deal) for deal in deals))
     markets = {name for name in names if re.search(r"(?<!\w)" + re.escape(name) + r"(?!\w)", text, re.I)}
     markets.update(name for deal in deals if str(deal.get("zip") or "") in zips for name in _markets(deal))
+    from engine import buy_box as _bb                                  # v7.3: "No Cleveland" never matches Cleveland
+    excluded = {n.lower() for n in _bb.excluded_places(text, names)} | {str(n).lower() for n in profile.get("excluded_metros") or ()}
+    markets = {name for name in markets if name.lower() not in excluded}
     cap = deal_underwriting.amount(profile.get("max_price"))
     all_in = bool(profile.get("all_in") or re.search(r"\ball[- ]in\b", text, re.I))
     arv_min = deal_underwriting.amount(profile.get("min_arv"))
@@ -338,6 +341,8 @@ def matching_buyer_deals(deals, profile, clues, *, contact="", state="", refs=()
         exact = zip_code in zips
         referred = any(a.get("message_id") in refs and a.get("to") == contact
                        for a in deal.get("actions", {}).values())
+        if excluded and {m.lower() for m in _markets(deal)} & excluded:
+            continue
         if not referred and (state and deal.get("state") != state or not (exact or _markets(deal) & markets)):
             continue
         if zips and not exact and re.search(r"\b(?:only|exclusively)\b[^.!?]{0,30}\b(?:zip|\d{5})", text, re.I):
@@ -619,7 +624,7 @@ def _metro_teaser(deal, price, now, *, footer=True):
             details.append(f"{system} {status}")
     if band := price_band(price):
         details.append(f"target price in the {band} range")
-    return (f"Hi there,\n\nI'm lining up a buyer for a potential as-is deal in {', '.join(details)}. "
+    return (f"Hi there,\n\nI'm looking for the right buyer for a potential as-is deal in {', '.join(details)}. "
             'Reply "Confirmed" if you will work through Khatri Acquisitions and will not contact the seller or listing agent directly. '
             "I can then share the address, photos and walkthrough details." + ("\n\n" + teaser_footer() if footer else ""))
 
@@ -824,7 +829,10 @@ def reply_teaser_body(deal, price):
         return ""
     if marketing == "buy_box_only":
         product = ("2-4 unit houses that need work" if _product(deal) == "2-4 unit" else "single-family houses that need work")
-        return fls.buy_box_teaser({"state": state, "market": photo_packer.market_label(deal), "product": product})
+        live = bool(deal.get("buyer_ready_at") or deal.get("stage") in ("UNDER_CONTRACT", "FLOOR_CONFIRMED", "WALKTHROUGH_BOOKED"))
+        return fls.buy_box_teaser({"state": state, "market": photo_packer.market_label(deal), "product": product, "deal": live,
+                                   "unit": "2-4 unit building" if _product(deal) == "2-4 unit" else "single-family house",
+                                   "beds": deal.get("beds"), "baths": deal.get("baths"), "sqft": deal.get("sqft")})
     size = []
     if re.fullmatch(r"\d(?:\.\d)?", str(deal.get("beds") or "")):
         size.append(f"{deal['beds']} beds")
@@ -832,7 +840,7 @@ def reply_teaser_body(deal, price):
         size.append(f"{deal['baths']} baths")
     what = f"a {_product(deal)} as-is deal in {photo_packer.market_label(deal)}" + (f" ({', '.join(size)})" if size else "")
     band = price_band(price) if price else ""
-    return (f"Hi there,\n\nI'm lining up a buyer for {what}" + (f", target price in the {band} range" if band else "") + ". "
+    return (f"Hi there,\n\nI'm looking for the right buyer for {what}" + (f", target price in the {band} range" if band else "") + ". "
             'Reply "Confirmed" if you will work through Khatri Acquisitions and will not contact the seller or listing agent directly. '
             "I can then share the address, photos and details.\n\n" + teaser_footer())
 

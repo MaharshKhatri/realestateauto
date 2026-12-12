@@ -135,6 +135,25 @@ def _price(text: str) -> tuple[int | None, int | None, str]:
     return lo, hi, rest
 
 
+_NOT_BEFORE = r"(?:no|not|never|except|excluding|exclude|avoid|skip|nothing in|stay out of|(?:i|we) (?:don'?t|do not|won'?t) (?:buy|want|do)(?: in)?)"
+
+
+def excluded_places(text: Any, names: Any) -> set[str]:
+    """v7.3: the places a buyer rules out ("No Cleveland", "Akron only, not Cleveland", "Cleveland is out"). A place named only to be
+    excluded is never a match: the 2026-12-12 Akron buyer wrote "No Cleveland" and the name alone matched two Cleveland deals."""
+    raw = " ".join(str(text or "").split())
+    out = set()
+    for name in names or ():
+        city = str(name).split(",")[0].strip()
+        if not city:
+            continue
+        esc = re.escape(city)
+        if (re.search(r"\b" + _NOT_BEFORE + r"\s+(?:in\s+|the\s+)?" + esc + r"(?!\w)", raw, re.I)
+                or re.search(r"(?<!\w)" + esc + r"\s+(?:is|are)\s+(?:out|a no|off the table|not for (?:me|us))\b", raw, re.I)):
+            out.add(str(name))
+    return out
+
+
 def parse(text: Any, *, known_metros: list[str] | tuple[str, ...] = ()) -> dict[str, Any]:
     """The buy-box fields a message states (only the ones it states). Pure."""
     raw = " ".join(str(text or "").split())
@@ -163,6 +182,10 @@ def parse(text: Any, *, known_metros: list[str] | tuple[str, ...] = ()) -> dict[
         city = str(label).split(",")[0].strip()
         if city and re.search(r"\b" + re.escape(city) + r"\b", raw, re.I):
             metros.append(str(label))
+    if excluded := excluded_places(raw, list(dict.fromkeys(metros)) + [m.split(",")[0] for m in known_metros]):
+        cities = {e.split(",")[0].strip().lower() for e in excluded}
+        out["excluded_metros"] = sorted({e.split(",")[0].strip().title() for e in excluded})
+        metros = [m for m in metros if m.split(",")[0].strip().lower() not in cities]
     if metros:
         out["metros"] = list(dict.fromkeys(metros))
     if m := _BEDS.search(raw):

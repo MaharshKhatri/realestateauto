@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from engine import deal_ledger, desk_alerts, desk_state, free_lead_sourcing as sourcing, national_dnc, outreach_policy, sms_copy
+from engine import carrier_lookup, deal_ledger, desk_alerts, desk_state, free_lead_sourcing as sourcing, national_dnc, outreach_policy, sms_copy
 from engine.sms_gateway import (
     OPT_OUT_TEXT, ComplianceLedger, ProviderError, SMSContact, SMSGateway, SMSGatewayConfig, SMSError,
     classify_inbound_text,
@@ -51,12 +51,15 @@ CREATE INDEX IF NOT EXISTS desk_sms_number ON desk_sms(from_number, at);
 CREATE TABLE IF NOT EXISTS desk_sms_spam (from_number TEXT, at REAL, codes TEXT);
 CREATE TABLE IF NOT EXISTS desk_sms_body (id TEXT PRIMARY KEY, day TEXT, fingerprint TEXT, phone TEXT);
 CREATE INDEX IF NOT EXISTS desk_sms_body_day ON desk_sms_body(day, fingerprint);"""
-LANDLINE = {"10002", "21614", "30006", "40001", "40013", "40302", "40305"}
+# 2026-12-12: 40021 IS documented after all: the HTTP 400 body reads "Destination is not a mobile phone: Mobile-only setting is active but
+# the destination is not mobile" (developers.telnyx.com/docs/overview/errors/40021). 147 of 170 refusals on Dec 10-11 were landlines /
+# office lines; it is a landline code now (dead-number list, never retried) and refused texts no longer count toward the daily cap.
+LANDLINE = {"10002", "21614", "30006", "40001", "40013", "40302", "40305", "40021"}
 # v6.2 step 6: 40021 (33 rejections on Dec 8-9) is on none of Telnyx's published error-code pages (messaging error codes, the API error
 # catalog, message detail records; read 2026-12-09), so it is NOT treated as a landline (that dead-listed the number for good). An
 # undocumented code is no carrier-brake strike; the number gets no cold / program text for UNDOCUMENTED_BACKOFF and is reported as
 # "undocumented" so the operator can ask Telnyx support. A reply to someone who texted us still goes.
-UNDOCUMENTED = {"40021"}
+UNDOCUMENTED: set[str] = set()
 UNDOCUMENTED_BACKOFF = timedelta(days=7)
 CARRIER_REJECT = {"40002", "40300", "40008", "40012", "40003"}   # spam / policy: the ONLY codes that are carrier-brake strikes
 # v6.1 item 3: landline, invalid or unreachable numbers go on the dead-number list (the Telnyx stop list) and are never retried;
@@ -150,6 +153,49 @@ def ingest(phone, text, event, now):
     return True
 
 
+TEXTED_US_DAYS = 30
+RECEIPT_FAILED = frozenset({"sending_failed", "delivery_failed"})
+
+
+def texted_us(gateway, phone) -> bool:
+    """2026-12-12 (Reveal Home Buyers: texted "Confirmed" at 22:36, our 22:38 answer was finalized with 40008 at 02:56 and the number went on
+    the dead list): a number that texted us in the last 30 days is a live mobile; a delivery error on it is a failed text, never a dead
+    number. Unreadable ledger = False (the old rule)."""
+    try:
+        since = (datetime.now(timezone.utc) - timedelta(days=TEXTED_US_DAYS)).isoformat()
+        with gateway.ledger._db() as con:
+            return con.execute("SELECT 1 FROM inbound WHERE from_phone=? AND received_at>=? LIMIT 1", (phone, since)).fetchone() is not None
+    except Exception:                                                # noqa: BLE001
+        return False
+
+
+def landline_first_text(gateway, phone, now) -> bool:
+    """2026-12-12: before the FIRST text to a number (never texted by us, never texted us), one cached Telnyx line-type lookup. A fixed
+    line goes on the stop list ("carrier lookup: landline") and the text is skipped. Anything else, or no answer, = send as before."""
+    if not carrier_lookup.enabled() or texted_us(gateway, phone):
+        return False
+    digits = deal_ledger.digits(phone)
+    try:
+        with gateway.ledger._db() as con:
+            sent = con.execute("SELECT 1 FROM outbound WHERE to_phone IN (?,?,?) LIMIT 1",
+                               (phone, digits, "+1" + digits)).fetchone()
+    except Exception:                                                # noqa: BLE001
+        sent = None
+    if sent:
+        return False
+    kind = carrier_lookup.line_type(phone, now, gateway.config.state_dir)
+    if not carrier_lookup.is_landline(kind):
+        return False
+    if carrier_lookup.is_fixed(kind):                     # a fixed line can never take a text: stopped for good
+        try:
+            gateway.ledger.suppress(phone, reason="carrier lookup: landline", source="carrier_lookup", now=now)
+        except Exception:                                                # noqa: BLE001
+            LOGGER.warning("carrier lookup: could not record a landline")
+    # v7.3: a VoIP / other non-mobile line is only skipped (the mobile-only profile would refuse it with 40021); it stays reachable if the
+    # person texts us first (texted_us) or the profile setting changes
+    return True
+
+
 def delivery(event, gateway):
     data = event.get("data") or {}
     if data.get("event_type") not in ("message.finalized","message.sent"):
@@ -163,7 +209,7 @@ def delivery(event, gateway):
         phone = deal_ledger.digits(dest.get("phone_number"))
         if not phone or not provider_id:
             continue
-        if codes & DEAD_NUMBER:
+        if codes & DEAD_NUMBER and not texted_us(gateway, phone):
             gateway.ledger.suppress(phone, reason="carrier: dead number (" + ",".join(sorted(codes & DEAD_NUMBER)) + ")", source="telnyx")
         status = dest.get("status") or "unknown"
         errors = ",".join(sorted(codes))
@@ -184,6 +230,15 @@ def delivery(event, gateway):
                                                                       gateway.clock().timestamp(), errors))
             throttled = bool(sender and codes & CARRIER_REJECT
                              and carrier_brake(con, sender, gateway.clock())["throttled"])
+        if status in RECEIPT_FAILED:
+            # 2026-12-12: a text the carrier never delivered (Reveal, 40008) still counted as "sent", so the one-unprompted-text rule
+            # refused its resend for 24 hours. The gateway's own outbound row now says failed.
+            try:
+                with gateway.ledger._db() as ocon:
+                    ocon.execute("UPDATE outbound SET status='failed', error=COALESCE(error,'') || ? WHERE provider_message_id=?",
+                                (f" receipt:{status}:{errors}", provider_id))
+            except Exception:                                        # noqa: BLE001
+                LOGGER.warning("receipt status not written to outbound", exc_info=True)
         if codes & CARRIER_REJECT:
             strike_alert(gateway.clock(), state_dir=gateway.config.state_dir)
         if throttled:
@@ -593,7 +648,7 @@ def _reserve(con, numbers, cap, mps, per_number, key, phone, text, parts, stamp,
             phone, stamp - COOLDOWN.total_seconds())).fetchone():
         why.append("busy")
         return None, None
-    if lane != "reply" and not str(key).startswith("op-") and REPLIES_FIRST and _reply_waiting(con, now, phone):   # an operator text is an answer too
+    if lane != "reply" and not str(key).startswith(("op-", "correction-")) and REPLIES_FIRST and _reply_waiting(con, now, phone):   # an operator text is an answer too
         why.append("reply_first")                             # v6.8 (Dec 10: 6 replies starved, "reply budget slot temporarily busy")
         return None, None
     last = con.execute("SELECT at,parts FROM desk_sms ORDER BY at DESC LIMIT 1").fetchone()
@@ -619,7 +674,7 @@ def _reserve(con, numbers, cap, mps, per_number, key, phone, text, parts, stamp,
             why.append("sticky_busy" if sticky else "busy")
             return None, None
     usage = {r["from_number"]: r["n"] for r in con.execute(
-        "SELECT from_number,SUM(parts) n FROM desk_sms WHERE day=? GROUP BY from_number", (day,))}
+        "SELECT from_number,SUM(parts) n FROM desk_sms WHERE day=? AND " + LIVE_STATUSES_SQL + " GROUP BY from_number", (day,))}
     fingerprint = body_fingerprint(text) if lane != "reply" else ""
     if lane != "reply":
         if sum(usage.values()) + parts > cap:                     # the brand / T-Mobile cap: one limit for the whole pool
@@ -700,7 +755,7 @@ def strike_alert(now, *, state_dir=None):
 
 def complete(gateway, key, phone, result=None, error=None, *, success_time=None):
     codes = {str(code) for code in getattr(error, "codes", ())}
-    if codes & DEAD_NUMBER:
+    if codes & DEAD_NUMBER and not texted_us(gateway, phone):
         gateway.ledger.suppress(phone, reason="carrier: dead number (" + ",".join(sorted(codes & DEAD_NUMBER)) + ")", source="telnyx")
     transient = (isinstance(error, ProviderError) and error.accepted is False and not codes
                  and error.status_code in (503, None))
@@ -916,6 +971,8 @@ def send_program_text(gateway, phone, body, key, now, zone, *, kind="buyer", mar
     -> (status, from_number)."""
     if sourcing.sms_toll_free(phone) or gateway.ledger.is_suppressed(phone):
         return "skipped", ""
+    if landline_first_text(gateway, phone, now):
+        return "landline", ""
     contact = gateway.ledger.get_contact(phone)
     if not contact or not contact.sms_permitted or not contact.consent_source:
         if not direct_b2b():
@@ -977,6 +1034,8 @@ def _dispatch_program(gateway, gate, item, now, rng):
             return "skipped"
         body = outreach_policy.seller_copy(body, row["state"])
     if sourcing.sms_toll_free(phone) or gateway.ledger.is_suppressed(phone) or dnc_hold(row, now):
+        return "skipped"
+    if not parent and landline_first_text(gateway, phone, now):
         return "skipped"
     with_notice = body
     if append_opt_out() and gateway.ledger.needs_opt_out_notice(phone, now=now, idempotency_key=key):
@@ -1162,7 +1221,9 @@ def send_reply(gateway, message, body, *, key, sleep=time.sleep):
                 # v6.8: a reply key a local gate refused earlier (status rejected / failed, nothing at the provider) is freed too;
                 # it held every retry of that inbound for the whole slot wait ("reply budget slot temporarily busy").
                 # Recover a crash between the campaign reservation and the gateway reservation.
-                con.execute("DELETE FROM desk_sms WHERE id=? AND status='reserved'", (key,))
+                # 2026-12-12: the DELETE kept "AND status='reserved'", so a 'rejected' / 'failed' row was never freed and every retry of
+                # that reply waited out the slot and failed ("reply budget slot temporarily busy") for good (two buyers).
+                con.execute("DELETE FROM desk_sms WHERE id=? AND status=?", (key, reservation["status"]))
                 con.execute("DELETE FROM desk_sms_attempt WHERE id=?", (key,))
         if time.monotonic() >= deadline:
             raise RuntimeError("SMS reply budget slot temporarily busy")
@@ -1268,11 +1329,42 @@ def quick_check(path) -> list[str]:
         return [f"{type(exc).__name__}: {exc}"]
 
 
+# 2026-12-12: the ledger is also open in the sender, the disposition tick and the capacity loop. A repair that replaces the file under any
+# of them leaves that process writing to the old inode / WAL (the Dec 11 3:28 PM "disk I/O error" -> "malformed" pattern), so a repair
+# waits for all of them.
+LEDGER_SERVICES = (SERVICE, "wholesale-autopilot", "wholesale-disposition", "wholesale-orchestrator")
+
+
+def open_holders(path) -> list[int]:
+    """v7.3: the pids (other than ours) that hold the ledger or its WAL open, read from /proc (Linux). Replacing a SQLite file and deleting its
+    -wal / -shm while another process has it open is a documented way to corrupt it (sqlite.org/howtocorrupt.html 2.4); the ledger was
+    found malformed twice on Dec 11-12. No /proc = [] (the systemd check still applies)."""
+    targets = {str(Path(path).resolve()) + ext for ext in ("", "-wal", "-shm")}
+    holders = []
+    proc = Path("/proc")
+    if not proc.is_dir():
+        return holders
+    for pid_dir in proc.iterdir():
+        if not pid_dir.name.isdigit() or int(pid_dir.name) == os.getpid():
+            continue
+        try:
+            for fd in (pid_dir / "fd").iterdir():
+                try:
+                    if os.readlink(fd) in targets:
+                        holders.append(int(pid_dir.name))
+                        break
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    return sorted(holders)
+
+
 def service_running() -> bool:
-    """True when systemd says the SMS service is active (no systemctl = False)."""
+    """True when systemd says any service that opens the SMS ledger is active (no systemctl = False)."""
     import subprocess
     try:
-        return subprocess.run(["systemctl", "is-active", "--quiet", SERVICE], timeout=10, check=False).returncode == 0
+        return subprocess.run(["systemctl", "is-active", "--quiet", *LEDGER_SERVICES], timeout=10, check=False).returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
 
@@ -1324,7 +1416,11 @@ def repair(path=None, *, force: bool = False, now: datetime | None = None) -> di
     if not path.exists():
         return {"ok": False, "error": f"no database at {path}"}
     if service_running() and not force:
-        return {"ok": False, "error": f"{SERVICE} is running: sudo systemctl stop {SERVICE} first (or --force)"}
+        return {"ok": False, "error": "a service that opens the SMS ledger is running: sudo systemctl stop " + " ".join(LEDGER_SERVICES)
+                + " first (or --force)"}
+    if holders := open_holders(path):                  # v7.3: never, even with --force: a live writer on the old file corrupts the new one
+        return {"ok": False, "error": f"{len(holders)} process(es) still hold the ledger open (pids {holders[:8]}): stop them first "
+                "(sudo systemctl stop " + " ".join(LEDGER_SERVICES) + "); nothing replaced"}
     stamp = now.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     aside = path.with_name(f"{path.name}.corrupt.{stamp}")
     shutil.copy2(path, aside)

@@ -957,6 +957,27 @@ def buy_box_teaser(b: dict[str, Any]) -> str:
     product = str(b.get("product") or "").strip() or "single-family and small multifamily houses that need work"
     band = f" in the {band_25k()} range" if band_allowed(state) else ""
     lines = _disclosure_block(state)
+    if b.get("deal"):
+        # 2026-12-12 (a Detroit deal: 6 Detroit pitches held as "duplicate_body", the same buy-box question a Detroit deal had sent them):
+        # a live deal's note is about THAT house (product, size as the listing states it, the area) and asks for "Confirmed" first.
+        # Still no street, price or photo (Michigan); Alabama keeps its rounded band.
+        size = []
+        if re.fullmatch(r"\d(?:\.\d)?", str(b.get("beds") or "")):
+            size.append(f"{b['beds']} bed")
+        if re.fullmatch(r"\d(?:\.\d)?", str(b.get("baths") or "")):
+            size.append(f"{b['baths']} bath")
+        try:
+            if int(float(b.get("sqft") or 0)) >= 300:
+                size.append(f"about {int(float(b['sqft'])):,} sq ft")
+        except (TypeError, ValueError):
+            pass
+        what = str(b.get("unit") or "single-family house")
+        detail = f" ({', '.join(size)})" if size else ""
+        lines += [f"Hi {greeting_name(b.get('contact_name'))},", "",
+                  f"I have an as-is {what}{detail} around {market}{band} that needs work, and I'm looking for the right cash buyer for it. Reply "
+                  "Confirmed if you'll work through Khatri Acquisitions and won't contact the seller or listing agent directly, and I'll "
+                  "send the details. If it isn't a fit, what's your buy box?", "", sign_off_tail()]
+        return "\n".join(lines)
     lines += [f"Hi {greeting_name(b.get('contact_name'))},", "",
               f"I'm sourcing {product} around {market}{band}, and I'd like to send the ones that fit you first. What's your buy box: "
               "areas, price range, rehab level, and how fast you can close?", "", sign_off_tail()]

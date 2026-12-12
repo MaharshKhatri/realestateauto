@@ -45,9 +45,17 @@ def strip_reactions(text: str) -> str:
     return REACTION.sub("", str(text or "")).strip()
 
 
+# 2026-12-12 (4545 Greenwich Village: a bare "👍" after our polite step-back drew "I'll keep my $91,500 ... on file"): a message of
+# nothing but emoji / punctuation is an acknowledgment like a tapback.
+_NO_WORDS = re.compile(r"[\w$]", re.UNICODE)
+
+
 def is_reaction(text: str) -> bool:
-    """The whole message is one or more reactions ("Liked “…”", "Loved \"…\"", "Reacted 👍 to “…”"): no reply, no alert, not unanswered."""
+    """The whole message is one or more reactions ("Liked “…”", "Loved \"…\"", "Reacted 👍 to “…”") or only emoji / punctuation ("👍",
+    "🙏🏽", "!!"): no reply, no alert, not unanswered."""
     text = str(text or "").strip()
+    if text and "?" not in text and not _NO_WORDS.search(text):
+        return True
     return bool(text) and bool(REACTION.search(text)) and not strip_reactions(text)
 
 
@@ -152,9 +160,44 @@ def booked_claim_problem(body: str, *, deal: dict[str, Any] | None = None, now: 
     return f"says a walkthrough is booked ({m.group(0)!r}) but no walker or confirmed slot is on record"
 
 
+# 2026-12-11 (a Fort Wayne deal: "Yes, Monday at 2 PM works. I'm Maharsh, so it's just me at the walkthrough."): the operator
+# named as the one at the walkthrough, or a bare yes to a showing time with no buyer / inspector named as the walker
+SELF_WALK = re.compile(
+    r"(?i)\b(?:just|only) (?:me|myself)\b[^.?!\n]{0,20}\b(?:walk-?through|showing|tour|property|house)\b|"
+    r"\bit'?s (?:just )?me (?:at|for|on) the\b|\b(?:I'?m|I am) (?:coming|attending|going to be there|the one walking)\b|"
+    r"\b(?:I'?ll|I will) (?:walk|see|tour) (?:it|the (?:house|property|home))\b|"
+    r"^\s*(?:yes|yep|sure|great|perfect)[,!.]?\s+(?:mon|tues|wednes|thurs|fri|satur|sun)day\b[^.?!\n]{0,30}\bworks\b"
+    r"(?![^.?!\n]{0,40}\b(?:buyer|partner|inspector|investor|contractor)\b)")
+
+
+# v7.3 (Dec 12, Hamilton: the listing agent meets OUR BUYER on the lockbox): "meet you" with a third party as the subject ("my buyer will meet
+# you", "Reveal can meet you Monday", "their contractor meets you") is the buyer attending, never the operator.
+_THIRD_PARTY_MEETS = re.compile(
+    r"(?i)\b(?:buyers?|partners?|investors?|contractors?|inspectors?|assignee|they|he|she|team|crew|"
+    r"(?-i:[A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,3}))(?:'s team)?,?\s+(?:will|can|could|would|should|is going to|are going to|plans? to|wants? to|"
+    r"is able to)\s+(?:be able to\s+)?$|\b(?:buyers?|partners?|contractors?|inspectors?|they|he|she)'ll\s+$")
+_FIRST_PERSON = re.compile(r"(?i)\b(?:I|I'll|I'd|I'm|we|we'll|we'd|me|us)\b[^.?!]*$")
+
+
+def in_person_match(body: str):
+    """IN_PERSON's first match that really puts the operator in person, or None. A "meet you" whose subject is a third party (our buyer, a
+    named buyer, their contractor) is not the operator attending."""
+    body = body or ""
+    for m in IN_PERSON.finditer(body):
+        if re.match(r"(?i)meet(?:ing)? you\b", m.group(0)):
+            before = body[max(0, m.start() - 60):m.start()]
+            clause = re.split(r"[.?!\n]", before)[-1]
+            if _THIRD_PARTY_MEETS.search(clause) and not _FIRST_PERSON.search(clause):
+                continue
+        return m
+    return None
+
+
 def in_person_problem(body: str) -> str:
     """v6.8: the operator attending / accepting a showing time for himself, or an invented excuse. '' = fine."""
-    if m := IN_PERSON.search(body or ""):
+    if m := SELF_WALK.search(body or ""):
+        return f"in-person wording: {m.group(0)!r} (the operator never attends: recorded video or our cash buyer only)"
+    if m := in_person_match(body):
         return f"in-person wording: {m.group(0)!r} (the operator never attends: recorded video or our cash buyer only)"
     if m := EXCUSE.search(body or ""):
         return f"invented excuse: {m.group(0)!r} (say what is true: a recorded video instead)"
@@ -186,6 +229,20 @@ NUMBER_Q = re.compile(r"(?i)\bgive me (?:a|your) (?:number|price|offer)\b|\bwhat
 DUAL_AGENT_SMS = ("I'm an unrepresented principal buyer, with no buyer's agent. You're welcome to act as a disclosed dual agent for this "
                   "property if your brokerage allows, paid solely by the seller.")
 ENTITY_LINE = "I buy in my own name or a designated LLC named before closing."
+# 2026-12-12 (a Fort Wayne deal, the agent: "So you are not the buyer?" got the seller-net fallback): who is buying is answered, never dodged
+# v7.3 (Dec 12 [SMS-STUCK] audit): "will you keep the tenant?" / "honor the lease?" got "What would the seller need to net?". A lease question
+# is answered directly: we buy with the tenant in place and the lease honored (the LOI's tenancy wording), never dodged.
+LEASE_Q = re.compile(r"(?i)\b(?:keep|honou?r|assume|take over|respect|continue|leave)\w*\s+(?:the |their |current |existing |a )?"
+                     r"(?:tenants?|lease|leases|renters?|occupants?)\b|"
+                     r"\b(?:tenants?|renters?)\s+(?:can |could |would |will |gets? to )?(?:stay|remain)\b|"
+                     r"\b(?:lease|tenants?)\s+(?:transfer|convey|stays?|carr(?:y|ies) over)\b|\btenant[- ]in[- ]place\b")
+LEASE_LINE = ("Yes, I'm fine buying it with the tenant in place and honoring the existing lease as written; the rent and the security "
+              "deposit would transfer to me at closing.")
+IDENTITY_Q = re.compile(r"(?i)\b(?:are|aren'?t) you (?:not )?(?:the |a |actually the )?(?:buyer|purchaser|one buying)\b|"
+                        r"\byou(?:'re| are) not (?:the |a )?(?:buyer|purchaser|one buying)\b|"
+                        r"\bare you (?:actually |really )?(?:buying|purchasing) (?:it|this|the (?:house|property|home))\b|"
+                        r"\bwho(?:'s| is| will be| would be) (?:actually )?(?:buying|purchasing)\b|"
+                        r"\bwho(?:'s| is| will be) the (?:actual |real |end )?(?:buyer|purchaser)\b|\bis it you buying\b")
 
 
 def _operator() -> dict[str, str]:
@@ -195,6 +252,17 @@ def _operator() -> dict[str, str]:
     except Exception:                                                # noqa: BLE001 - no settings = the defaults below
         op = {}
     return {"name": op.get("name") or "Maharsh Khatri", "email": op.get("email") or ""}
+
+
+def _legal_name() -> str:
+    """The contracting buyer's full name (the Indiana disclosure's "Expected purchaser"): never a bare first name."""
+    try:
+        from engine import contracts
+        name = contracts.principal_name()
+    except Exception:                                                # noqa: BLE001
+        name = ""
+    name = name if name and name != "Buyer" and " " in name else _operator()["name"]
+    return name if " " in name else "Maharsh Khatri"
 
 
 def asked_net(ours: list[str] | tuple[str, ...] = (), theirs: list[str] | tuple[str, ...] = ()) -> bool:
@@ -218,6 +286,11 @@ def direct_answers(inbound: str, *, email: bool = False) -> list[str]:
     buying entity, then representation. A number request is NOT answered here (only the offer ladder states a number)."""
     text = inbound or ""
     out: list[str] = []
+    if IDENTITY_Q.search(text):
+        out.append(f"Yes, I'm the buyer: {_legal_name()}, signing the contract as principal, in my own name or a designated "
+                   "LLC named before closing.")
+        if not re.search(r"(?i)\b(?:full|last|legal) name\b|e-?mail|\bllc\b|\bentity\b|company name", text):
+            return out + ([dual_agent_email() if email else DUAL_AGENT_SMS] if OWN_AGENT.search(text) else [])
     if CONTACT_Q.search(text):
         op = _operator()
         wants_entity = re.search(r"(?i)\b(?:llc|entity|company name|buyer|purchaser|whose name|name on the)\b", text)
@@ -234,6 +307,8 @@ def direct_answers(inbound: str, *, email: bool = False) -> list[str]:
             out.append(ENTITY_LINE)
     if OWN_AGENT.search(text):
         out.append(dual_agent_email() if email else DUAL_AGENT_SMS)
+    if LEASE_Q.search(text) and "?" in text:
+        out.append(LEASE_LINE)
     return out
 
 
@@ -293,6 +368,8 @@ def fallback_texts(deal: dict[str, Any] | None, inbound: str, *, ours: list[str]
     net_spent = asked_net(ours, [*theirs, inbound or ""])
     out = [ACK_TEXT] if (ACK_FALLBACK and needs_only_ack(inbound)) else []      # v6.8 (Dec 10, Gipsy): "I'll get it to you tomorrow"
     out.append(suggestion(deal, inbound, ours=ours, theirs=theirs))
+    if IDENTITY_Q.search(inbound or "") or (LEASE_Q.search(inbound or "") and "?" in (inbound or "")):
+        return [t for t in dict.fromkeys(out) if t]      # a "who's buying?" / lease question gets its answer, never the net question
     if not net_spent:
         out.append(SAFE_SUGGESTION)
     out += list(extra)

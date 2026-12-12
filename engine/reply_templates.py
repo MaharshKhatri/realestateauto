@@ -166,7 +166,7 @@ def _see_it(facts: dict[str, Any]) -> str:
     online = _online(facts)
     known = _known(facts) | {k for k, v in (facts.get("facts") or {}).items() if v}
     if "has_buyer" in facts:
-        return walkthrough_policy.line(None, has_buyer=bool(facts["has_buyer"]), photos_online=online, known=known)
+        return walkthrough_policy.line(facts.get("deal") or None, has_buyer=bool(facts["has_buyer"]), photos_online=online, known=known)
     return walkthrough_policy.line(facts.get("deal") or None, photos_online=online, known=known)
 
 
@@ -209,7 +209,8 @@ def _core(intent: str, facts: dict[str, Any], text: str) -> Template | None:
     if intent == "PLAIN_NO":
         return Template(intent, "Understood, thank you for letting me know. If anything changes, please keep me in mind.", dead=True)
     if intent == "POF":
-        return Template(intent, "Thanks for asking. " + outreach_policy.APPROVED_POF_LINE)
+        from engine import pof                                       # v7.3: a conditional lender approval on record is described as one
+        return Template(intent, "Thanks for asking. " + pof.agent_answer(facts.get("deal") if isinstance(facts.get("deal"), dict) else None))
     if intent == "EMD_QUESTION":
         return Template(intent, "Thanks for asking. " + EMD_TEXT)
     if intent == "CALL_ME":

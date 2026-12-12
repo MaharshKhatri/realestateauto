@@ -56,14 +56,21 @@ def _next_step(deal: dict[str, Any]) -> str:
     row = walkthroughs.get(deal.get("id", "")) if deal.get("id") else None
     if row and row["status"] not in {"done", "video"}:
         return f"walkthrough {row['status']} for {row['slot'][:16]}" + (f" (walker {row['walker_name']})" if row.get("walker") else "")
+    # v7.3 (Dec 12: a Columbus deal, UNDER_CONTRACT at $95K, printed "polite pass sent; 21-day check-in" from an old pass flag): a signed or
+    # accepted deal is described by its contract, whatever older flags it still carries
+    from engine import dispo_ladder
+    if dispo_ladder.under_contract(deal):
+        price = dispo_ladder.contract_price(deal)
+        return ("under contract" + (f" at ${price:,}" if price else "") + ": lock a buyer's written commitment before the inspection deadline; "
+                "title / assignment")
     if deal.get("seller_net_alert_pending") or deal.get("competing_offer_at"):
         return "call the agent ([CALL-NOW] sent)"
-    if deal.get("polite_pass_sent_at"):
+    if deal.get("polite_pass_sent_at") and deal.get("stage") not in ("BUYER_MATCHED", "WALKTHROUGH_OPEN"):
         return "polite pass sent; 21-day check-in"
     stage = deal.get("stage") or "INQUIRY"
     return {"INQUIRY": "get the condition and the seller's net", "CONDITION_KNOWN": "get the seller's net",
             "FLOOR_CONFIRMED": "price against the confirmed buyer number", "WALKTHROUGH_OPEN": "fill the walkthrough",
-            "BUYER_MATCHED": "lock the buyer's number", "UNDER_CONTRACT": "attorney review / title",
+            "BUYER_MATCHED": "lock the buyer's number", "UNDER_CONTRACT": "buyer commitment / title",
             "DEAD": "nothing (closed)"}.get(stage, stage.lower())
 
 

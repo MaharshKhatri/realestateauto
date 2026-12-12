@@ -64,7 +64,8 @@ BREAKER_SECONDS = 15 * 60
 GOLDEN_DIR = ROOT / "data" / "brain"
 FORCE: tuple[str, str] | None = None                             # scripts/replay_golden.py --provider X --model Y: every call goes to X
 # Lean context (v6.3 STEP 0B.3): replies 400 output tokens, classification 200, digests 900; the thread = the last 3 messages plus deal facts.
-REPLY_MAX_TOKENS, CLASSIFY_MAX_TOKENS, DIGEST_MAX_TOKENS = 400, 200, 900
+REPLY_MAX_TOKENS, CLASSIFY_MAX_TOKENS, DIGEST_MAX_TOKENS = 700, 200, 900
+REPLY_MIN_TOKENS = 700   # v7.3: a reply / text draft never gets under 700 (adaptive thinking shares the cap; 400-500 cut drafts off)
 LEAN_HISTORY = 3
 
 
@@ -74,9 +75,9 @@ def lean() -> bool:
 
 def tokens(kind: str, legacy: int) -> int:
     """The output cap for a call: the lean cap under the lean policy (never above the caller's own), else the caller's."""
-    if not lean():
-        return legacy
-    return min(legacy, {"reply": REPLY_MAX_TOKENS, "classify": CLASSIFY_MAX_TOKENS, "digest": DIGEST_MAX_TOKENS}.get(kind, legacy))
+    cap = legacy if not lean() else min(legacy, {"reply": REPLY_MAX_TOKENS, "classify": CLASSIFY_MAX_TOKENS,
+                                                   "digest": DIGEST_MAX_TOKENS}.get(kind, legacy))
+    return max(cap, REPLY_MIN_TOKENS) if kind == "reply" else cap
 
 
 def history_window(history: list[Any], legacy: int) -> list[Any]:
@@ -301,7 +302,11 @@ class Request:
 HttpPost = Callable[[str, dict[str, str], bytes, float], "tuple[int, dict[str, str], bytes]"]
 
 
+USER_AGENT = "khatri-acquisitions-desk/1.0"   # 2026-12-11: Groq's edge answers urllib's default "Python-urllib/3.x" with HTTP 403
+
+
 def http_post(url: str, headers: dict[str, str], body: bytes, timeout: float) -> tuple[int, dict[str, str], bytes]:
+    headers = {"User-Agent": USER_AGENT, **headers}
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=timeout, context=ac._ssl_context()) as resp:     # noqa: S310 - fixed https URLs
@@ -311,15 +316,8 @@ def http_post(url: str, headers: dict[str, str], body: bytes, timeout: float) ->
 
 
 def _env_key(name: str) -> str:
-    key = (os.environ.get(name) or "").strip()
-    if key:
-        return key
-    with contextlib.suppress(OSError):
-        for line in ac.env_path().read_text(encoding="utf-8").splitlines():
-            m = re.match(rf"\s*(?:export\s+)?{re.escape(name)}\s*=\s*(.*?)\s*$", line)
-            if m:
-                return m.group(1).strip().strip("'\"")
-    return ""
+    """A provider key: the process env, the repo's .env, then the service env file (v7.3: units that load only the service file found none)."""
+    return ac.env_setting(name)
 
 
 def _on(name: str) -> bool:
@@ -734,7 +732,7 @@ def ping_all(*, transports: dict[str, Any] | None = None, now: datetime | None =
             lines.append(f"{name} {model} error no_key")
             continue
         try:
-            res = call(job="ping", group="other", system="Answer with one word.", messages=msgs, max_tokens=64, force_provider=name, force_model=model,
+            res = call(job="ping", group="other", system="Answer with one word.", messages=msgs, max_tokens=1024, force_provider=name, force_model=model,
                        transports=transports, now=now, retries=0, data_class=DataClass.PUBLIC)
             lines.append(f"{name} {res.model} ok")
         except ac.ApiError as exc:

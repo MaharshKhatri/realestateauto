@@ -3316,13 +3316,15 @@ def process_voice(hdr: Any, raw_text: str, st: dict[str, Any], book: dict[str, d
                            fallbacks=lambda: voice_fallbacks(book, now))
         deals = [m for m in att.matches if not m.get("partner")]
         if phone and att.how in ("name", "text", "sent_voice", "agent_phone"):
-            for m in deals:
-                gv.link(store, phone, street_key=m["street_key"], street=m["street"], to=m["to"], name=m.get("name", ""), src=att.how)
+            for m in deals:                                     # v7.3: a street-only match links the HOUSE to the number, never the agent
+                tp = gv.third_party(m)
+                gv.link(store, phone, street_key=m["street_key"], street=m["street"], to="" if tp else m["to"], name="" if tp else m.get("name", ""),
+                        src="text" if tp else att.how)
         new = gv.record(store, mid=mid, ts=when, phone=phone, kind_=vk, how=att.how or "none", matches=att.matches)
         if phone:                                                   # v6.6: a Voice text / voicemail is part of the person's one conversation
             conversation.record(phone, channel="gv", direction="in", text=theirs, message_id=mid, ts=when,
                                 street=(att.matches[0].get("street") if len(att.matches) == 1 else "") or "",
-                                link_to=[m["to"] for m in att.matches if m.get("to")] if len(att.matches) == 1 else [])
+                                link_to=[m["to"] for m in gv.sender_matches(att.matches) if m.get("to")] if len(att.matches) == 1 else [])
         if new and not quiet and not att.attributed:
             alert_ok = gv.alert_due(store, phone, now)          # one alert per unattributed number per 6 hours
         gv.save(GV_PATH, store)
@@ -3335,10 +3337,11 @@ def process_voice(hdr: Any, raw_text: str, st: dict[str, Any], book: dict[str, d
             set_thread_status(m["street"], said, "their text says so", "reply")        # never overwrites what the operator marked
     stop_text = is_opt_out(theirs)                                  # "STOP" / "no more" by text, attributed or not: the same promise as by e-mail
     stop = bool(att.attributed and stop_text)
-    out["stop"] = [m["to"] for m in att.matches if m.get("to") and "@" in m["to"]] if stop else []
+    out["stop"] = [m["to"] for m in gv.sender_matches(att.matches) if m.get("to") and "@" in m["to"]] if stop else []
     if quiet:                                                       # a back-fill: marks are applied, nothing is alerted, the state is not rewritten (the CLI says what to run)
         return out
-    already = is_suppressed(st, *[m["to"] for m in att.matches if m.get("to")], domain=False) or bool(phone and phone in (st.get("do_not_contact_phones") or []))
+    already = is_suppressed(st, *[m["to"] for m in gv.sender_matches(att.matches) if m.get("to")], domain=False) or bool(
+        phone and phone in (st.get("do_not_contact_phones") or []))
     if stop_text:                                                   # recorded and SAVED before any alert exists: a later "stop" supersedes an earlier "send it"
         suppress_global(st, addresses=out["stop"], phones=[phone] if phone else [], reason="opt_out:text", now=now)
         log(f"OPT-OUT by text from {gv.fmt_phone(phone or '')}: {len(out['stop'])} address(es) and the number added to do-not-contact; no [CALL-NOW]")
@@ -3347,7 +3350,7 @@ def process_voice(hdr: Any, raw_text: str, st: dict[str, Any], book: dict[str, d
     if HOT_ALERTS and alert_ok and not stop_text and not already:
         streets = [m["street"] for m in att.matches if m.get("street")]
         place = (streets[0] if len(streets) == 1 else f"{len(streets)} houses ({streets[0]} ...)") if streets else ("buyer text" if att.attributed else "unattributed text")
-        who = name or next((m.get("name") for m in att.matches if m.get("name")), "") or gv.fmt_phone(phone or "") or "unknown number"
+        who = name or next((m.get("name") for m in gv.sender_matches(att.matches) if m.get("name")), "") or gv.fmt_phone(phone or "") or "unknown number"
         reasons = (["left you a voicemail"] if vk == "voicemail" else ["texted you"]) + hot_signal(theirs)
         partner = bool(att.matches) and all(m.get("partner") for m in att.matches)
         subj, body = hra.build_call_now(street=place, sender_name=who, sender=f"{gv.fmt_phone(phone or '')} by Google Voice", reasons=reasons, text=theirs, mailbox=mailbox,
@@ -3355,6 +3358,9 @@ def process_voice(hdr: Any, raw_text: str, st: dict[str, Any], book: dict[str, d
         if not att.attributed:
             body += (f"\n\nNobody matched this number, name or text. If it is an agent we wrote to, link it so Touch 2 stays quiet and the next text is recognised:\n"
                      f"  python scripts/national_autopilot.py --gv-link \"{gv.fmt_phone(phone or '')}\" --street \"<their street>\"")
+        if att.matches and not gv.sender_matches(att.matches):
+            body += ("\n\nThis number is NOT the listing agent on file: the text names the house, so it is someone else on the deal (title, the "
+                     "seller, a co-agent or a buyer). Check the number before you call.")
         elif att.how != "phone":
             how_words = {"name": "the contact name", "text": "what the text says", "sent_voice": "our own earlier Voice text to this number",
                          "agent_phone": "the agent's phone on file (listing / e-mail signature)"}.get(att.how, att.how)
@@ -5844,7 +5850,9 @@ def status_report(st: dict[str, Any], now: datetime) -> dict[str, Any]:
             "unconfirmed_sends": len(outbox_unresolved()), "next_send_after": st.get("next_send_after"), "last_poll": st["poll"].get("last_poll"),
             "disk_ok": disk_ok(), "queue": len(load_queue()), "partner_queue": len(load_partner_queue()),
             "partner_sent_24h": sent_in_last(st, now, track="partner"), "free_gb": gb(free_bytes()),
-            "mailboxes": {a.label: {"id": a.id, "sent_24h": sent_in_last(st, now, account=a.id), "cap": account_cap(a, st, now),
+            # v7.3 (Dec 12): keyed by the mailbox id ("primary", "pool5" ...): the six Workspace seats share two local parts
+            # (maharsh@ / acquisitions@ on three domains), and keying by the label collapsed them into 2 entries
+            "mailboxes": {a.id: {"id": a.id, "label": a.label, "sent_24h": sent_in_last(st, now, account=a.id), "cap": account_cap(a, st, now),
                                     "bounce_probation": (f"fragile: {fragile_cap(st, a, now)} a day, free-mail recipients only" if fragile_cap(st, a, now) is not None
                                                          else (f"{bounce_health_factor(st, a, now):.0%} of normal" if bounce_health_factor(st, a, now) < 1 else None)),
                                     "day": account_day(st, a, now), "paused": (pause_active(st, now, a.id) or {}).get("why")}
@@ -6251,6 +6259,17 @@ SEND_DRAIN_MAX = 6                     # ... at most this many more, each after 
 _drain_sleep: Callable[[float], None] = lambda seconds: STOP.wait(seconds)   # v6.2 step 4: interruptible
 
 
+# 2026-12-12: the 11-mailbox poll takes longer than POLL_EVERY, so poll_due() was already True when the drain started and the drain never
+# sent anything ("tick (drain)" absent from the log for days): one cold send per 8-11 minute cycle, ~60 a day against ~270 of caps. The
+# drain is bounded by its own budget (SEND_DRAIN_SECONDS, so the next poll is at most ~4.5 minutes late); a due poll stops it only when
+# it is an hour overdue (a hung poll). Measured live: one cycle (poll + reply pass + hooks) takes 12-14 minutes.
+DRAIN_POLL_GRACE_SECONDS = 3600
+
+
+def _poll_blocks_drain(st: dict[str, Any], now: datetime) -> bool:
+    return poll_due(st, now - timedelta(seconds=DRAIN_POLL_GRACE_SECONDS))
+
+
 def drain_sends(queue: list[dict[str, Any]], partners: list[dict[str, Any]], start_at: datetime | None) -> list[dict[str, Any]]:
     """v5.6 item 23: on Dec 8 one send per 6-10 minute cycle left the 11 mailboxes at 108 of ~282. After a send this waits out the fleet-wide
     gap (st["next_send_after"]) and asks tick_send again: the same caps, per-mailbox 8-12 minute gaps, cold window and gates decide. It stops at
@@ -6262,7 +6281,7 @@ def drain_sends(queue: list[dict[str, Any]], partners: list[dict[str, Any]], sta
             break
         st = load_state()
         now = now_et()
-        if poll_due(st, now) or regime(now) != "business":
+        if _poll_blocks_drain(st, now) or regime(now) != "business":
             break
         nxt = parse_iso(st.get("next_send_after"))
         wait = max(0.0, (nxt - now.astimezone(timezone.utc)).total_seconds()) if nxt else 0.0

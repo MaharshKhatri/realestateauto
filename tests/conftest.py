@@ -26,6 +26,7 @@ os.environ["WHOLESALING_IMAP_PORT"] = "9"
 # themselves). Must be set before core.config is imported (it reads them at import time).
 os.environ["WHOLESALING_LOCAL_SETTINGS"] = str(ROOT / "tests" / ".no-local-settings.yaml")
 os.environ["WHOLESALING_ENV_FILE"] = str(ROOT / "tests" / ".no-env-file")
+os.environ["WHOLESALE_SERVICE_ENV_FILE"] = str(ROOT / "tests" / ".no-service-env-file")     # v7.3: never the VM's /etc file either
 # ... and no test may write the real event ledger (data/telemetry.sqlite): every test session gets its own scratch file (tests/test_telemetry.py points it
 # at a per-test file of its own).
 import tempfile  # noqa: E402
@@ -38,6 +39,7 @@ os.environ["WHOLESALE_PUSH_LEDGER"] = str(_SCRATCH_RUNTIME / "push_ledger.sqlite
 os.environ["NATIONAL_AUTOPILOT_HIGHWATER"] = "off"          # the send-history mark; its own tests point it at a scratch file
 os.environ["NATIONAL_AUTOPILOT_VERIFY"] = "off"             # no live address checks; the gate has its own tests
 os.environ["WHOLESALE_PUSH"] = "off"
+os.environ["SMS_CARRIER_LOOKUP"] = "off"                     # no paid Telnyx lookup; tests/test_v70h_carrier_lookup.py turns it on
 # ... and no test may write the real AI spend ledger (data/brain/api_ledger.json) or read the real golden replays: a test that never set
 # AI_LEDGER_PATH used to book its fake calls there, and a router breaker flag written by one run skipped Claude in the next (v6.4).
 os.environ["AI_LEDGER_PATH"] = str(_SCRATCH_RUNTIME / "api_ledger.json")
@@ -514,6 +516,17 @@ def _pre_v67_defaults(request):
     mp.setattr(listing_media, "ENABLED", False)
     yield
     mp.undo()
+
+
+@pytest.fixture(autouse=True)
+def _no_alert_throttle(request, monkeypatch):
+    """2026-12-11: status alerts are throttled to one per kind per 6 h in production; every test except the throttle's own sends each
+    alert it emits (older tests count alerts)."""
+    if "alert_throttle" in request.node.name:
+        return
+    from engine import buyer_shortlist, desk_alerts
+    monkeypatch.setattr(desk_alerts, "THROTTLE_HOURS", 0)
+    monkeypatch.setattr(buyer_shortlist, "SKIP_TEXT_DEAD", False)          # 2026-12-12: no SMS ledger lookups in older shortlist fixtures
 
 
 @pytest.fixture(autouse=True)
