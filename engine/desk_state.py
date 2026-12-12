@@ -66,13 +66,13 @@ def edit(path, default, *, lock_path=None):
 @contextlib.contextmanager
 def database(name, schema="", *, root=None):
     path = (root or directory()) / name
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
-    os.close(fd)
-    con = sqlite3.connect(path, timeout=15)
+    from engine import sqlite_safe
+    sqlite_safe.ensure_private(path)                             # v7.3: never os.close() a descriptor to a live database (drops our locks)
+    con = sqlite3.connect(path, timeout=30)
     con.row_factory = sqlite3.Row
     try:
-        con.execute("PRAGMA busy_timeout=15000")
+        con.execute("PRAGMA busy_timeout=30000")                 # v7.3: 30 s for every shared state database
+        con.execute("PRAGMA synchronous=NORMAL")                 # durable in WAL against a process kill; the WAL is set just below
         # A simultaneous first PRAGMA journal_mode cannot wait on another reader's upgrade.
         with lock(path.with_name("." + path.name + ".init.lock")):
             if con.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":

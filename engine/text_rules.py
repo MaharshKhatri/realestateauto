@@ -160,7 +160,7 @@ def booked_claim_problem(body: str, *, deal: dict[str, Any] | None = None, now: 
     return f"says a walkthrough is booked ({m.group(0)!r}) but no walker or confirmed slot is on record"
 
 
-# 2026-12-11 (2515 S Hanna, Fort Wayne: "Yes, Monday at 2 PM works. I'm Maharsh, so it's just me at the walkthrough."): the operator
+# 2026-12-11 (a Fort Wayne deal: "Yes, Monday at 2 PM works. I'm Maharsh, so it's just me at the walkthrough."): the operator
 # named as the one at the walkthrough, or a bare yes to a showing time with no buyer / inspector named as the walker
 SELF_WALK = re.compile(
     r"(?i)\b(?:just|only) (?:me|myself)\b[^.?!\n]{0,20}\b(?:walk-?through|showing|tour|property|house)\b|"
@@ -229,7 +229,15 @@ NUMBER_Q = re.compile(r"(?i)\bgive me (?:a|your) (?:number|price|offer)\b|\bwhat
 DUAL_AGENT_SMS = ("I'm an unrepresented principal buyer, with no buyer's agent. You're welcome to act as a disclosed dual agent for this "
                   "property if your brokerage allows, paid solely by the seller.")
 ENTITY_LINE = "I buy in my own name or a designated LLC named before closing."
-# 2026-12-12 (2515 S Hanna, Jacob: "So you are not the buyer?" got the seller-net fallback): who is buying is answered, never dodged
+# 2026-12-12 (a Fort Wayne deal, the agent: "So you are not the buyer?" got the seller-net fallback): who is buying is answered, never dodged
+# v7.3 (Dec 12 [SMS-STUCK] audit): "will you keep the tenant?" / "honor the lease?" got "What would the seller need to net?". A lease question
+# is answered directly: we buy with the tenant in place and the lease honored (the LOI's tenancy wording), never dodged.
+LEASE_Q = re.compile(r"(?i)\b(?:keep|honou?r|assume|take over|respect|continue|leave)\w*\s+(?:the |their |current |existing |a )?"
+                     r"(?:tenants?|lease|leases|renters?|occupants?)\b|"
+                     r"\b(?:tenants?|renters?)\s+(?:can |could |would |will |gets? to )?(?:stay|remain)\b|"
+                     r"\b(?:lease|tenants?)\s+(?:transfer|convey|stays?|carr(?:y|ies) over)\b|\btenant[- ]in[- ]place\b")
+LEASE_LINE = ("Yes, I'm fine buying it with the tenant in place and honoring the existing lease as written; the rent and the security "
+              "deposit would transfer to me at closing.")
 IDENTITY_Q = re.compile(r"(?i)\b(?:are|aren'?t) you (?:not )?(?:the |a |actually the )?(?:buyer|purchaser|one buying)\b|"
                         r"\byou(?:'re| are) not (?:the |a )?(?:buyer|purchaser|one buying)\b|"
                         r"\bare you (?:actually |really )?(?:buying|purchasing) (?:it|this|the (?:house|property|home))\b|"
@@ -299,6 +307,8 @@ def direct_answers(inbound: str, *, email: bool = False) -> list[str]:
             out.append(ENTITY_LINE)
     if OWN_AGENT.search(text):
         out.append(dual_agent_email() if email else DUAL_AGENT_SMS)
+    if LEASE_Q.search(text) and "?" in text:
+        out.append(LEASE_LINE)
     return out
 
 
@@ -358,8 +368,8 @@ def fallback_texts(deal: dict[str, Any] | None, inbound: str, *, ours: list[str]
     net_spent = asked_net(ours, [*theirs, inbound or ""])
     out = [ACK_TEXT] if (ACK_FALLBACK and needs_only_ack(inbound)) else []      # v6.8 (Dec 10, Gipsy): "I'll get it to you tomorrow"
     out.append(suggestion(deal, inbound, ours=ours, theirs=theirs))
-    if IDENTITY_Q.search(inbound or ""):
-        return [t for t in dict.fromkeys(out) if t]      # a "who's buying?" gets its answer or [SMS-STUCK], never the net question
+    if IDENTITY_Q.search(inbound or "") or (LEASE_Q.search(inbound or "") and "?" in (inbound or "")):
+        return [t for t in dict.fromkeys(out) if t]      # a "who's buying?" / lease question gets its answer, never the net question
     if not net_spent:
         out.append(SAFE_SUGGESTION)
     out += list(extra)

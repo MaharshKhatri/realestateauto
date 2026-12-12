@@ -1222,7 +1222,7 @@ def send_reply(gateway, message, body, *, key, sleep=time.sleep):
                 # it held every retry of that inbound for the whole slot wait ("reply budget slot temporarily busy").
                 # Recover a crash between the campaign reservation and the gateway reservation.
                 # 2026-12-12: the DELETE kept "AND status='reserved'", so a 'rejected' / 'failed' row was never freed and every retry of
-                # that reply waited out the slot and failed ("reply budget slot temporarily busy") for good (Pearson, Speckert).
+                # that reply waited out the slot and failed ("reply budget slot temporarily busy") for good (two buyers).
                 con.execute("DELETE FROM desk_sms WHERE id=? AND status=?", (key, reservation["status"]))
                 con.execute("DELETE FROM desk_sms_attempt WHERE id=?", (key,))
         if time.monotonic() >= deadline:
@@ -1335,6 +1335,31 @@ def quick_check(path) -> list[str]:
 LEDGER_SERVICES = (SERVICE, "wholesale-autopilot", "wholesale-disposition", "wholesale-orchestrator")
 
 
+def open_holders(path) -> list[int]:
+    """v7.3: the pids (other than ours) that hold the ledger or its WAL open, read from /proc (Linux). Replacing a SQLite file and deleting its
+    -wal / -shm while another process has it open is a documented way to corrupt it (sqlite.org/howtocorrupt.html 2.4); the ledger was
+    found malformed twice on Dec 11-12. No /proc = [] (the systemd check still applies)."""
+    targets = {str(Path(path).resolve()) + ext for ext in ("", "-wal", "-shm")}
+    holders = []
+    proc = Path("/proc")
+    if not proc.is_dir():
+        return holders
+    for pid_dir in proc.iterdir():
+        if not pid_dir.name.isdigit() or int(pid_dir.name) == os.getpid():
+            continue
+        try:
+            for fd in (pid_dir / "fd").iterdir():
+                try:
+                    if os.readlink(fd) in targets:
+                        holders.append(int(pid_dir.name))
+                        break
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    return sorted(holders)
+
+
 def service_running() -> bool:
     """True when systemd says any service that opens the SMS ledger is active (no systemctl = False)."""
     import subprocess
@@ -1393,6 +1418,9 @@ def repair(path=None, *, force: bool = False, now: datetime | None = None) -> di
     if service_running() and not force:
         return {"ok": False, "error": "a service that opens the SMS ledger is running: sudo systemctl stop " + " ".join(LEDGER_SERVICES)
                 + " first (or --force)"}
+    if holders := open_holders(path):                  # v7.3: never, even with --force: a live writer on the old file corrupts the new one
+        return {"ok": False, "error": f"{len(holders)} process(es) still hold the ledger open (pids {holders[:8]}): stop them first "
+                "(sudo systemctl stop " + " ".join(LEDGER_SERVICES) + "); nothing replaced"}
     stamp = now.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     aside = path.with_name(f"{path.name}.corrupt.{stamp}")
     shutil.copy2(path, aside)

@@ -26,7 +26,7 @@ def stage_rank(stage: object) -> int:
     except ValueError:
         return 0
 _DEAD_WORDS = re.compile(r"\b(?:already sold|has sold|is sold|no longer available|withdrawn|deal is dead|"
-                         # v7.2 (Dec 11, 2327 Glenside: "I sold it yesterday" kept [UNANSWERED] nagging)
+                         # v7.2 (Dec 11, a sold house: "I sold it yesterday" kept [UNANSWERED] nagging)
                          r"(?:i|we|seller|owner|they)(?: just| already)? sold (?:it|the (?:house|property|home))|"
                          r"(?:it|the (?:house|property|home))(?:'s| has| was| is)? (?:just |already )?sold(?: (?:yesterday|today|this morning|last (?:night|week)))?(?! for)(?=[\s.!,]|$))\b", re.I)
 _OFF_MARKET = re.compile(r"\boff the market\b", re.I)
@@ -62,7 +62,7 @@ _ADMIN = re.compile(r"(?i)\b(?:open title|title (?:order|commitment|company)|tem
 
 
 def admin_thread(deal: dict) -> bool:
-    """v7.2 (Dec 11 [MONEY-SHEET] #54 "Quick template review for TX, MI", #88 "Open title: 2229 Hamilton Ave"): a title / escrow / paperwork
+    """v7.2 (Dec 11 [MONEY-SHEET] #54 "Quick template review for TX, MI", #88 "Open title: a Columbus deal"): a title / escrow / paperwork
     thread is filed under a subject line instead of a house; it is not a seller to call for a net. A real deal's street starts with a number."""
     street = str(deal.get("street") or "").strip()
     if _ADMIN.search(street) or _ADMIN.search(str(deal.get("label") or "")):
@@ -72,7 +72,7 @@ def admin_thread(deal: dict) -> bool:
 
 def contracted(deal: dict) -> bool:
     """Signed / accepted deals are past the seller call: the call sheet asks for a net, so they stay off it (Dec 11 #1: "Can we lock it
-    in today?" to the agent on 2229 Hamilton, already signed and funded)."""
+    in today?" to the agent on a Columbus deal, already signed and funded)."""
     return bool(deal.get("accepted_at") or deal.get("stage") in ("UNDER_CONTRACT", "ASSIGNED_CLOSED") or deal.get("contract_executed"))
 
 
@@ -103,7 +103,7 @@ REFUSES = re.compile(r"\b(?:no|won't|cannot|can't|refuse to|don't|do not) (?:use
 RENT = re.compile(r"\$?\s*[\d,]+(?:\.\d+)?\s*(?:/\s*(?:mo(?:nth)?|mth)|(?:per |a )?month(?:ly)?(?:[ -]to[ -]month)?)|(?:rent(?:ed)?(?: for| is| of)?|monthly)\s*\$\s*[\d,]+", re.I)
 FLOOR = re.compile(r"(?:bottom (?:line|like)|seller (?:is firm at|will take|needs|wants|would sell[^.\n]{0,45}?for)|won'?t take less tha[nt]|floor(?: is)?|lowest(?: is)?|will accept|asking(?: price)?(?: is)?)\s*(?:is|of|at|:)?\s*\$?\s*([\d,]+(?:\.\d+)?)\s*([kK]?)\b", re.I)
 PROTECT = re.compile(r"^(?:yes[, .-]*)?(?:confirmed|agreed|i agree|we agree|i confirm|we confirm|(?:i |we )?won't go around you)\b|"
-                     # 2026-12-11 (Pearson Brothers, 2229 Hamilton): "Yes I will" answering "Reply Confirmed if you'll work through ..."
+                     # 2026-12-11 (a buyer on a Columbus deal): "Yes I will" answering "Reply Confirmed if you'll work through ..."
                      r"^\W*(?:yes|yep|yeah)[,.!\s-]*(?:i|we) (?:will|do)[.!\s]*$", re.I)
 DECLINE = re.compile(r"\b(?:not agree|don't agree|cannot agree|unless|except|subject to|not confirmed|do not confirm|disagree)\b", re.I)
 MONEY = re.compile(r"\b(?:sign (?:the|this|our|a) (?:agreement|contract|offer)|wire|earnest money|proof of funds|pof|emd|waive inspection)\b", re.I)
@@ -320,7 +320,7 @@ def facts(text):
                           ("systems_condition", r"(?:roof|furnace|electrical|foundation|plumbing|HVAC|mechanicals)[^\n.!?]{0,130}\b(?:good|work|new|repair|leak|original|updated|bad)\w*[^\n.!?]{0,60}"),
                           ("walkthrough_access", r"(?:go check it out|walkthrough (?:is )?(?:open|available)|(?:any[ ]?time|monday|tuesday|wednesday|thursday|friday|saturday|sunday) (?:just needs|is (?:cool|good|fine)|after|works)|\b(?:lockbox|lock box)\b)"),
                           ("title_issues", TITLE.pattern),
-                          # 2026-12-12 (2515 S Hanna: "$130k price point, buyer to pay title fees"): closing costs moved onto us
+                          # 2026-12-12 (a Fort Wayne deal: "$130k price point, buyer to pay title fees"): closing costs moved onto us
                           ("buyer_pays_closing", r"\bbuyer (?:to |would |will |must |needs to |has to )?pays? (?:all |the |for )?(?:title|closing|escrow)"
                                                  r"(?: and (?:closing|escrow|recording))?(?: fees| costs)?\b")):
         m = re.search(pattern, text, re.I)
@@ -641,11 +641,16 @@ def apply_message(deal, *, who, role, text, message_id, now, thread=None, author
     deal["ev"] = score(deal, now)
 
 
-def fits_buyer(deal, buyer):
+def fits_buyer(deal, buyer, *, hunt=False):
+    """The buyer's stated limits allow this deal. v7.3 (Dec 12, a Detroit deal: 3 of 14 shortlisted buyers skipped buy_box_mismatch): an
+    unknown fact never counts as a mismatch (no unit beds on record = not "too few beds"); on a hunting deal (under contract / buyer hunt)
+    the price test uses the buyer's real price (our contract price + the fee floor) instead of the seller's opening floor."""
     if buyer.get("signed_deals_only") and (deal.get("stage") != "UNDER_CONTRACT" or not deal.get("signed_assignable_agreement_id")):
         return False
     zip_code = str(deal.get("zip") or "")
-    if zip_code in buyer.get("excluded_zips", ()) or buyer.get("allowed_zips") and zip_code not in buyer["allowed_zips"]:
+    allowed = [str(z) for z in buyer.get("allowed_zips") or ()]
+    near = hunt and bool(zip_code) and any(z[:3] == zip_code[:3] for z in allowed)   # v7.3: on a hunt the ZIP list is a preference in its area
+    if zip_code in buyer.get("excluded_zips", ()) or allowed and zip_code not in allowed and not near:
         return False
     description = " ".join(str(deal.get(k) or "") for k in ("neighborhood","property_type","teaser","description")).casefold()
     if any(str(n).casefold() in description for n in buyer.get("excluded_neighborhoods", ())):
@@ -653,10 +658,17 @@ def fits_buyer(deal, buyer):
     units = deal.get("unit_beds") or []
     if buyer.get("multifamily_only") and len(units) < 2 and not re.search(r"duplex|triplex|fourplex|multi[- ]?family", description):
         return False
-    if buyer.get("min_unit_beds") and (not units or any(not str(n).isdigit() or int(n)<buyer["min_unit_beds"] for n in units)):
+    if buyer.get("min_unit_beds") and units and any(str(n).isdigit() and int(n) < buyer["min_unit_beds"] for n in units):
         return False
     ceiling = buyer.get("max_price")
-    return not ceiling or float(deal.get("facts", {}).get("price_floor") or 0) <= float(ceiling)
+    if not ceiling:
+        return True
+    price = float(deal.get("facts", {}).get("price_floor") or 0)
+    if hunt:
+        from engine import dispo_ladder
+        contract = dispo_ladder.contract_price(deal)
+        price = contract + 1000 if contract else price
+    return price <= float(ceiling)
 
 
 def upsert(street, state, now, **fields):

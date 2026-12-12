@@ -201,7 +201,7 @@ def record(channel: str, source: str, *, attempts: int = 0, reasons: Iterable[st
 def stats(now: datetime | None = None, hours: int = 24) -> dict[str, Any]:
     from engine import telemetry
     now = now or datetime.now(timezone.utc)
-    rows = telemetry.reply_outcomes_since(now - timedelta(hours=hours))
+    rows = telemetry.final_outcomes(telemetry.reply_outcomes_since(now - timedelta(hours=hours)))   # v7.3: one row per message
     by_source: dict[str, int] = {}
     classes: dict[str, int] = {}
     for r in rows:

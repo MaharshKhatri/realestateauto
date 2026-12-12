@@ -82,7 +82,7 @@ def test_normal_policy_keeps_the_callers_own_models(monkeypatch):
 
 
 def test_lean_context_limits():
-    assert llm_router.tokens("reply", 2000) == 400 and llm_router.tokens("classify", 900) == 200 and llm_router.tokens("digest", 4000) == 900
+    assert llm_router.tokens("reply", 2000) == 700 and llm_router.tokens("classify", 900) == 200 and llm_router.tokens("digest", 4000) == 900
     assert llm_router.history_window(list(range(10)), 6) == [7, 8, 9]
     block = llm_router.system_block("rules")
     assert isinstance(block, list) and len(block) == 1 and block[0]["cache_control"] == {"type": "ephemeral"}

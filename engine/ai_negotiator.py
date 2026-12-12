@@ -2330,10 +2330,15 @@ def _route(c: Ctx, decision: dict[str, Any], v: Validation, facts: dict[str, Any
 
 
 # -- sending what is due ---------------------------------------------------------------------------------------------------------------
+LIVE_CANCEL_QUEUES = True
+
+
 def _cancel(item: dict[str, Any], why: str, *, io: Any, now: datetime, idx: an.ThreadIndex, st: dict[str, Any], key: str, out: dict[str, int], pending_key: str = "ai_pending") -> None:
     inb = an.inbound_from_approval({**item, "their": item.get("text", "")})
     rec = idx.relate(inb)
-    if llm_mode() not in LIVE_MODES:
+    # v7.3 (Dec 12, the Akron buyer's 9:12 message): in a live mode a cancelled draft was logged "queued_for_operator" but never queued, so
+    # the message sat unanswered with no approval to act on. Only a newer message from them (handled on its own) drops it silently now.
+    if llm_mode() not in LIVE_MODES or (LIVE_CANCEL_QUEUES and rec is not None and not why.startswith("a newer message")):
         an.queue_for_approval(inb, an.Verdict("AMBIGUOUS", False, [why], item.get("text", "")), rec, io=io, now=now, mode="iron", state=(rec or {}).get("state"),
                               body_core=item.get("body") or None, extra={"action": item.get("action"), "intent": item.get("intent")})
     (st.get(pending_key) or {}).pop(key, None)
@@ -2349,7 +2354,7 @@ CHECK_RETRY_CAP = True
 CHECK_FAILURE_LIMIT = 3
 CHECK_BACKOFF_MINUTES = (10, 30, 90)
 SAFE_NEXT_STEP = "Thanks for the update. Please keep me posted on where the seller lands, and I'll respond the same day."
-# 2026-12-12 (8310 Braile: Leslie wrote "won't go below 45k", the safe note asked "where the seller lands" and she had to answer "45k."
+# 2026-12-12 (a Detroit deal: the agent wrote "won't go below 45k", the safe note asked "where the seller lands" and they had to answer "45k."
 # again): when their message names a price, the safe note acknowledges it instead of asking for it.
 SAFE_NUMBER_NOTED = ("Thanks, that's helpful. I'm going over the numbers with that in mind and will come back to you today. "
                      "Please send any repair or occupancy details the listing doesn't show.")

@@ -958,7 +958,7 @@ def buy_box_teaser(b: dict[str, Any]) -> str:
     band = f" in the {band_25k()} range" if band_allowed(state) else ""
     lines = _disclosure_block(state)
     if b.get("deal"):
-        # 2026-12-12 (12375 E Outer Dr: 6 Detroit pitches held as "duplicate_body", the same buy-box question 8310 Braile had sent them):
+        # 2026-12-12 (a Detroit deal: 6 Detroit pitches held as "duplicate_body", the same buy-box question a Detroit deal had sent them):
         # a live deal's note is about THAT house (product, size as the listing states it, the area) and asks for "Confirmed" first.
         # Still no street, price or photo (Michigan); Alabama keeps its rounded band.
         size = []
@@ -974,7 +974,7 @@ def buy_box_teaser(b: dict[str, Any]) -> str:
         what = str(b.get("unit") or "single-family house")
         detail = f" ({', '.join(size)})" if size else ""
         lines += [f"Hi {greeting_name(b.get('contact_name'))},", "",
-                  f"I have an as-is {what}{detail} around {market}{band} that needs work, and I'm lining up a cash buyer for it now. Reply "
+                  f"I have an as-is {what}{detail} around {market}{band} that needs work, and I'm looking for the right cash buyer for it. Reply "
                   "Confirmed if you'll work through Khatri Acquisitions and won't contact the seller or listing agent directly, and I'll "
                   "send the details. If it isn't a fit, what's your buy box?", "", sign_off_tail()]
         return "\n".join(lines)

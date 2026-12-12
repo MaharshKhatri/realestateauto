@@ -354,12 +354,35 @@ def reply_outcomes_since(since: datetime, path: Path | None = None) -> list[dict
     if con is None:
         return []
     try:
-        return [dict(r) for r in con.execute("SELECT event_ts, channel, source, attempts, reasons FROM reply_outcomes WHERE event_ts>=?",
-                                             (_iso(since),))]
+        return [dict(r) for r in con.execute("SELECT event_ts, channel, source, attempts, reasons, dedupe_key FROM reply_outcomes "
+                                             "WHERE event_ts>=?", (_iso(since),))]
     except sqlite3.Error:
         return []
     finally:
         con.close()
+
+
+ANSWERED_SOURCES = ("ai", "ai_redraft", "template")
+
+
+def final_outcomes(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """v7.3 (Dec 12: stuck rate 13.5%, texts counted twice): one row per inbound message. A message recorded "human" / "none" on its first
+    pass and answered on a later pass (redraft sweep, SLA re-drive) has one row per source; keep the answered one, else the latest. Rows with
+    no message key are kept as they are."""
+    best: dict[str, dict[str, Any]] = {}
+    loose: list[dict[str, Any]] = []
+    for row in rows:
+        key = str(row.get("dedupe_key") or "")
+        src = str(row.get("source") or "")
+        if not key:
+            loose.append(row)
+            continue
+        msg = key[:-(len(src) + 1)] if src and key.endswith(":" + src) else key
+        have = best.get(msg)
+        rank = (row.get("source") in ANSWERED_SOURCES, str(row.get("event_ts") or ""))
+        if have is None or rank > (have.get("source") in ANSWERED_SOURCES, str(have.get("event_ts") or "")):
+            best[msg] = row
+    return [*best.values(), *loose]
 
 
 # -- reading -----------------------------------------------------------------------------------------------------------------------------

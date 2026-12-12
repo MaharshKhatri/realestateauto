@@ -25,7 +25,7 @@ OPEN_FEE, MID_FEE = 15_000, 10_000
 REVERSE_CAP = True                    # v7.1: deal["reverse"] (engine/reverse_wholesale) caps buyer_max at the lined-up buyer's number
 MAX_OPEN_TO_ASK = 0.90
 MIN_PRICE = 5_000                     # smaller dollar figures (EMD, fees, rents) are never a house price
-# 2026-12-12 (operator, 2515 S Hanna): a seller asking the buyer to pay title / closing comes off what we can pay, and a finished retail
+# 2026-12-12 (operator, a Fort Wayne deal): a seller asking the buyer to pay title / closing comes off what we can pay, and a finished retail
 # remodel gets no number until a buyer has bid on it.
 BUYER_COSTS_CHECK = True
 BUYER_CLOSING_ESTIMATE = {"IN": 2_250, "OH": 2_250, "MI": 2_250, "TX": 2_500, "TN": 2_250, "AL": 2_000, "WI": 2_250}
@@ -156,6 +156,23 @@ def remembered(key: str) -> int:
         return 0
 
 
+def buyer_paid_fees(deal: dict[str, Any] | None) -> int:
+    """v7.3: the estimated closing / title / double-close costs the seller side pushes onto us (the end buyer won't pay them twice): the
+    state's buyer closing estimate when the seller asked the buyer to pay closing, plus any explicit estimate on record ("buyer_paid_fees")."""
+    deal = deal or {}
+    facts = deal.get("facts") or {}
+    cost = 0
+    if facts.get("buyer_pays_closing") or deal.get("buyer_pays_closing"):
+        cost += BUYER_CLOSING_ESTIMATE.get(str(deal.get("state") or "").upper(), BUYER_CLOSING_DEFAULT)
+    cost += int(_amount(facts.get("buyer_paid_fees") or deal.get("buyer_paid_fees")))
+    return max(0, cost)
+
+
+def net_spread(gross_buyer_max: float, offer: float, fees: float) -> int:
+    """v7.3 hard rule: net spread = buyer ceiling - our offer - estimated buyer-paid fees. A seller-side number must leave >= FEE_FLOOR."""
+    return int(gross_buyer_max - offer - fees)
+
+
 def compute(deal: dict[str, Any] | None = None, rec: dict[str, Any] | None = None, *, key: str = "") -> OfferLadder:
     """The ceiling and the rungs for one deal (the deal ledger's underwriting) and / or one queue record (its ARV ladder).
     A buyer max the sender itself solved for this deal (`remember`) wins: that is the number its counter came from."""
@@ -195,9 +212,8 @@ def compute(deal: dict[str, Any] | None = None, rec: dict[str, Any] | None = Non
         if (deal.get("retail") or under.get("retail")) and "committed_buyer" not in sources:
             return OfferLadder(buyer_max=int(buyer_max), why="a finished retail remodel: no number until a buyer has bid on it",
                                sources=sources)
-        if (deal.get("facts") or {}).get("buyer_pays_closing") or deal.get("buyer_pays_closing"):
-            cost = BUYER_CLOSING_ESTIMATE.get(str(deal.get("state") or "").upper(), BUYER_CLOSING_DEFAULT)
-            buyer_max -= cost                                        # their closing costs come out of what the end buyer leaves us
+        if cost := buyer_paid_fees(deal):
+            buyer_max -= cost                                        # their closing / title costs come out of what the end buyer leaves us
             sources["buyer_paid_closing"] = -cost
     limits = [buyer_max - FEE_FLOOR]
     ask = 0.0
@@ -213,7 +229,10 @@ def compute(deal: dict[str, Any] | None = None, rec: dict[str, Any] | None = Non
         return OfferLadder(buyer_max=buyer_max, why="the ceiling is under $5,000: no number", sources=sources)
     opening = floor_to(min(buyer_max - OPEN_FEE, MAX_OPEN_TO_ASK * ask if ask else buyer_max, ceiling))
     middle = floor_to(min(buyer_max - MID_FEE, ceiling))
-    rungs = tuple(sorted({r for r in (opening, middle, ceiling) if MIN_PRICE <= r <= ceiling}))
+    fees = -int(sources.get("buyer_paid_closing") or 0)
+    gross = buyer_max + fees                                         # what the end buyer pays before the costs pushed onto us
+    rungs = tuple(sorted({r for r in (opening, middle, ceiling)
+                          if MIN_PRICE <= r <= ceiling and net_spread(gross, r, fees) >= FEE_FLOOR}))   # v7.3: hard-coded, never bypassed
     return OfferLadder(buyer_max=int(buyer_max), ceiling=ceiling, rungs=rungs, sources=sources)
 
 
@@ -359,6 +378,10 @@ def self_audit(body: str, *, deal: dict[str, Any] | None = None, rec: dict[str, 
                 problems.append("states a price with no computed ceiling (" + (ladder.why or "no buyer max") + ")")
             elif (over := [p for p in ours_prices if p > ladder.ceiling]):
                 problems.append(f"states ${max(over):,} above the ceiling ${ladder.ceiling:,} (buyer max ${ladder.buyer_max:,})")
+            if ladder.ok:                                              # v7.3: the net spread is checked on every stated number too
+                fees = -int(ladder.sources.get("buyer_paid_closing") or 0)
+                if thin := [p for p in ours_prices if net_spread(ladder.buyer_max + fees, p, fees) < FEE_FLOOR]:
+                    problems.append(f"states ${max(thin):,}: net spread under ${FEE_FLOOR:,} after ${fees:,} buyer-paid fees")
             if (back := sorted(ours_prices & turned_down)) and not HOLD.search(body or ""):
                 problems.append(f"re-sends ${back[0]:,}, a number they already turned down")
             if ladder.ok and NEXT_RUNG_CHECK:                         # v6.2 step 3d: never past the next rung, never under a rejected number

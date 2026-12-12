@@ -162,6 +162,22 @@ def rent_echo(body: str, evidence) -> set[float]:
     return out
 
 
+FIXED_SKIPS_MODEL = True
+
+
+def _answers_direct(body: str, inbound: str) -> bool:
+    """The draft answers a direct question their message asked: who's buying, the lease / tenants, representation, our name / e-mail."""
+    inbound, body = inbound or "", body or ""
+    checks = (
+        (text_rules.IDENTITY_Q, r"\b(?:I'?m|I am) the buyer\b|\bprincipal\b|\bbuying (?:it )?(?:myself|in my own name)\b"),
+        (text_rules.LEASE_Q, r"\b(?:tenants?|lease)\b[^.?!]{0,80}\b(?:in place|honou?r|stay|carr(?:y|ies) over|transfer)"
+                             r"|\b(?:honou?r|keep)\w*[^.?!]{0,30}\b(?:tenants?|lease)\b"),
+        (text_rules.OWN_AGENT, r"\b(?:unrepresented|dual agent|not represented|no (?:buyer'?s? )?agent)\b"),
+        (text_rules.CONTACT_Q, r"\bfull name\b|\bMaharsh\b|\be-?mail is\b|\bLLC\b"),
+    )
+    return any(q.search(inbound) and re.search(a, body, re.I) for q, a in checks)
+
+
 def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, full_deal=None):
     deal = deal or {}
     full_deal = full_deal or deal                                      # v5.9: the ledger record (money fields) for the self-audit only
@@ -232,7 +248,9 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
             return "buyer disclosure without confirmed terms"
         if ai_negotiator.distinct_questions(body, thread, facts) != body:
             return "asks an answered question"
-        if not ai_negotiator.closer_step(body) and not fixed:
+        # v7.3 ([SELF-HEAL] no_closing_action): a text that answers their direct question (who's buying, the lease, representation) IS
+        # the next step; only a draft that neither answers nor moves the deal needs a closing action
+        if not ai_negotiator.closer_step(body) and not fixed and not _answers_direct(body, inbound):
             return "missing a closing action"
         if reply.counter and (not re.search(r"\bnon.binding\b", body, re.I) or reply.counter not in prices(body)):
             return "missing approved non-binding offer"
@@ -302,6 +320,10 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
             return done(best, "template", attempts=attempts, reasons=list(extra))
         return stuck(extra)
 
+    if fixed and best is not None and FIXED_SKIPS_MODEL:
+        # v7.3 ([SELF-HEAL] model_draft_booking): a recorded booking / consent / e-mail receipt has ONE vetted wording; the model's own draft
+        # was always refused ("must match the recorded action"), so the call only cost money and logged a refusal
+        return done(best, "template")
     if not ac.api_key() or not ac.ai_window(now):                                     # v6.2 step 7: after the credit cutoff the vetted options are the reply
         return template_or_stuck()
     payload = json.dumps({

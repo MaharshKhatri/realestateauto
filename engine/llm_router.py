@@ -64,7 +64,8 @@ BREAKER_SECONDS = 15 * 60
 GOLDEN_DIR = ROOT / "data" / "brain"
 FORCE: tuple[str, str] | None = None                             # scripts/replay_golden.py --provider X --model Y: every call goes to X
 # Lean context (v6.3 STEP 0B.3): replies 400 output tokens, classification 200, digests 900; the thread = the last 3 messages plus deal facts.
-REPLY_MAX_TOKENS, CLASSIFY_MAX_TOKENS, DIGEST_MAX_TOKENS = 400, 200, 900
+REPLY_MAX_TOKENS, CLASSIFY_MAX_TOKENS, DIGEST_MAX_TOKENS = 700, 200, 900
+REPLY_MIN_TOKENS = 700   # v7.3: a reply / text draft never gets under 700 (adaptive thinking shares the cap; 400-500 cut drafts off)
 LEAN_HISTORY = 3
 
 
@@ -74,9 +75,9 @@ def lean() -> bool:
 
 def tokens(kind: str, legacy: int) -> int:
     """The output cap for a call: the lean cap under the lean policy (never above the caller's own), else the caller's."""
-    if not lean():
-        return legacy
-    return min(legacy, {"reply": REPLY_MAX_TOKENS, "classify": CLASSIFY_MAX_TOKENS, "digest": DIGEST_MAX_TOKENS}.get(kind, legacy))
+    cap = legacy if not lean() else min(legacy, {"reply": REPLY_MAX_TOKENS, "classify": CLASSIFY_MAX_TOKENS,
+                                                   "digest": DIGEST_MAX_TOKENS}.get(kind, legacy))
+    return max(cap, REPLY_MIN_TOKENS) if kind == "reply" else cap
 
 
 def history_window(history: list[Any], legacy: int) -> list[Any]:

@@ -446,7 +446,7 @@ FIT_FILTER = True
 FIT_VERSION = 2             # v7.0c: a shortlist built before this version of the fit filter is rebuilt at once (not after 12 hours)
 
 
-# 2026-12-12 (2229 Hamilton: 7 of 15 shortlisted buyers were phone-only landlines, every text refused with Telnyx 40021): a phone-only
+# 2026-12-12 (a Columbus deal: 7 of 15 shortlisted buyers were phone-only landlines, every text refused with Telnyx 40021): a phone-only
 # buyer whose number is on the SMS dead-number list takes no shortlist slot.
 SKIP_TEXT_DEAD = True
 

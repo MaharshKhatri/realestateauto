@@ -56,7 +56,7 @@ def _next_step(deal: dict[str, Any]) -> str:
     row = walkthroughs.get(deal.get("id", "")) if deal.get("id") else None
     if row and row["status"] not in {"done", "video"}:
         return f"walkthrough {row['status']} for {row['slot'][:16]}" + (f" (walker {row['walker_name']})" if row.get("walker") else "")
-    # v7.3 (Dec 12: 2229 Hamilton, UNDER_CONTRACT at $95K, printed "polite pass sent; 21-day check-in" from an old pass flag): a signed or
+    # v7.3 (Dec 12: a Columbus deal, UNDER_CONTRACT at $95K, printed "polite pass sent; 21-day check-in" from an old pass flag): a signed or
     # accepted deal is described by its contract, whatever older flags it still carries
     from engine import dispo_ladder
     if dispo_ladder.under_contract(deal):

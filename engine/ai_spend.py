@@ -13,7 +13,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-SOURCES = ("template", "haiku", "sonnet", "gemini_paid", "queue")
+SOURCES = ("template", "rules", "haiku", "sonnet", "gemini_paid", "manual", "other", "queue")  # v7.3: rules / manual were dropped (always 0)
 
 
 def _reply_sources(now: datetime) -> dict[str, int]:
@@ -32,9 +32,8 @@ def _reply_sources(now: datetime) -> dict[str, int]:
                 if ac.et_day(when) != day:
                     continue
                 m = re.search(r";source=([a-z_]+)", str(variant or ""))
-                src = m.group(1) if m else ""
-                if src in out:
-                    out[src] += 1
+                src = m.group(1) if m else ("manual" if str(variant or "").startswith("reply:manual") else "other")
+                out[src if src in out else "other"] += 1
         finally:
             con.close()
     try:
@@ -57,7 +56,7 @@ def _sms_sources(now: datetime) -> dict[str, int]:
     out = {k: 0 for k in SMS_SOURCES}
     from engine import anthropic_client as ac, telemetry
     day = ac.et_day(now)
-    for row in telemetry.reply_outcomes_since(now - timedelta(hours=30)):
+    for row in telemetry.final_outcomes(telemetry.reply_outcomes_since(now - timedelta(hours=30))):   # v7.3: one per message
         if str(row.get("channel") or "") != "sms":
             continue
         try:

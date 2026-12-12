@@ -92,6 +92,7 @@ class SMSDuplicate(SMSError):
 
 
 DUPLICATE_WINDOW = timedelta(hours=24)
+LEDGER_BUSY_MS = 30000
 SHUTDOWN_GRACE_SECONDS = 15                    # v6.2 step 4: the workers get this long to settle the text in flight on SIGTERM
 DUPLICATE_GUARD = True                         # tests written before v6.2 (several texts to one number on purpose) pin it off
 
@@ -685,22 +686,37 @@ def campaign_open(state_dir: Path | str) -> bool:
     return bool(gate.get("provisioned"))
 
 
+def checkpoint_ledger(ledger) -> bool:
+    """v7.3: on SIGTERM, after the workers settled, PRAGMA wal_checkpoint(TRUNCATE) so the ledger file is whole on disk. Never raises."""
+    try:
+        with ledger._db() as con:
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        return True
+    except Exception:                                                # noqa: BLE001 - a busy / missing ledger: the WAL stays valid
+        return False
+
+
 class ComplianceLedger:
     """SQLite-backed DNC, consent, rate, idempotency, and outbox ledger."""
 
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.close(os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600))
+        from engine import sqlite_safe
+        sqlite_safe.ensure_private(self.path)                        # v7.3: os.close() on the ledger dropped other threads' locks
         self._initialize()
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(
-            self.path, timeout=15.0, isolation_level=None
+            self.path, timeout=30.0, isolation_level=None
         )
         connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA journal_mode=WAL")
-        connection.execute("PRAGMA busy_timeout=15000")
+        # v7.3 (ledger malformed twice Dec 11-12): every connection WAL, 30 s busy wait, synchronous=NORMAL (durable against a process kill in
+        # WAL mode); journal_mode is only switched when it isn't WAL yet (the switch itself needs the write lock)
+        connection.execute(f"PRAGMA busy_timeout={LEDGER_BUSY_MS}")
+        if str(connection.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "wal":
+            connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("PRAGMA synchronous=NORMAL")
         connection.execute("PRAGMA foreign_keys=ON")
         return connection
 
@@ -2311,6 +2327,7 @@ def create_app(
                 for task in tasks:
                     task.cancel()
                 _done, pending = await asyncio.wait(tasks, timeout=SHUTDOWN_GRACE_SECONDS)
+                checkpoint_ledger(gateway.ledger)              # v7.3: fold the WAL back into the file before the process goes
                 if not pending:
                     sms_transport.SHUTDOWN.clear()               # everything settled: a later app in this process starts clean
 

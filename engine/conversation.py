@@ -45,6 +45,7 @@ ET = ZoneInfo("America/New_York")
 UTC = timezone.utc
 
 ENABLED = True                     # tests written before v6.6 pin it off (tests/conftest.py `_pre_v66_defaults`)
+HUNT_PITCHES_PER_DEAL = 2          # v7.3: a verified buyer on a hunting deal: the pitch and one follow-up about that property
 COLD_CAP = 3                       # rule 3: unanswered automated touches to a person, all channels and properties
 WARM_FIRST_WAIT = timedelta(hours=72)
 WARM_QUIET = timedelta(days=14)
@@ -59,7 +60,7 @@ ANSWER_KINDS = frozenset({"reply", "salvage"})
 COLD_KINDS = frozenset({"cold", "touch1", "touch2", "touch3", "touch4", "cold_opener", "dispo", "sniper"})
 UNPROMPTED_KINDS = frozenset({*COLD_KINDS, "warm_followup", "followup", "pitch", "teaser", "partner_note", "buyer_note", "nudge",
                               "checkin", "prewarm", "metro_pitch", "blast", "backup_checkin", "buyer_pitch",
-                              "buyer_checkin"})
+                              "buyer_checkin", "buyer_hunt_pitch"})
 BUYER_FOLLOWUP_WAIT = timedelta(hours=48)
 BUYER_PITCHES_PER_DAY = 2          # v6.8: a cash buyer may hear about two different deals a day
 BUYER_CHECKIN_GAP = timedelta(days=6)   # v7.1: a relationship check-in ("what are you buying now?") at most weekly ...
@@ -701,11 +702,18 @@ def _decide(ps: PersonState, channel: str, kind: str, body: str, prop: str, now:
         if missed := unanswered_topics(body, ps.last_in["questions"]):
             return Decision(False, "unanswered_question:" + ",".join(missed))
     automated = [e for e in ps.outbound if e["automated"]]
-    if unprompted and not ps.replied_ever and len(automated) >= COLD_CAP:
+    if kind == "buyer_hunt_pitch":
+        # v7.3 (Dec 12: a Detroit deal had 10 of 14 buyers held by cold_cap): a VERIFIED cash buyer hears about a deal that is under contract /
+        # in buyer hunt even after 3 unanswered touches on other deals; the cap counts only touches about THIS property (pitch + one
+        # follow-up). Annoyed / stopped people, the daily cap, duplicates and every body rule still apply.
+        same = [e for e in automated if prop and e["property"] == prop]
+        if not ps.replied_ever and len(same) >= HUNT_PITCHES_PER_DEAL:
+            return Decision(False, "cold_cap")
+    elif unprompted and not ps.replied_ever and len(automated) >= COLD_CAP:
         return Decision(False, "cold_cap")
     if unprompted and ps.replied_ever:
         bumps = ps.unprompted_since_reply()
-        if kind == "buyer_pitch":                                   # v6.8: a new deal is news to a buyer: the warm limits are per deal
+        if kind in ("buyer_pitch", "buyer_hunt_pitch"):             # v6.8: a new deal is news to a buyer: the warm limits are per deal
             bumps = [e for e in bumps if not prop or not e["property"] or e["property"] == prop]
         last_out = ps.last_out["_ts"] if ps.last_out else None
         if kind == "buyer_checkin":                                 # v7.1: the buyer relationship cadence (engine/buyer_relationships.py):
@@ -717,7 +725,7 @@ def _decide(ps: PersonState, channel: str, kind: str, body: str, prop: str, now:
             bumps = []
         if len(bumps) >= 2:
             return Decision(False, "warm_done")
-        if kind == "buyer_pitch":                                   # one pitch + one follow-up per deal, 48 h apart
+        if kind in ("buyer_pitch", "buyer_hunt_pitch"):             # one pitch + one follow-up per deal, 48 h apart
             if bumps and now - bumps[0]["_ts"] < BUYER_FOLLOWUP_WAIT:
                 return Decision(False, "buyer_followup_48h", bumps[0]["_ts"] + BUYER_FOLLOWUP_WAIT)
         elif not bumps and last_out and now - last_out < WARM_FIRST_WAIT:
@@ -742,7 +750,7 @@ def _decide(ps: PersonState, channel: str, kind: str, body: str, prop: str, now:
             return Decision(False, f"not_owner_mailbox:{ps.owner_mailbox}")
     todays = [e for e in ps.outbound if e["automated"] and _et_day(e["_ts"]) == today]
     if unprompted and sum(1 for e in todays if e["kind"] in UNPROMPTED_KINDS) >= (
-            BUYER_PITCHES_PER_DAY if kind == "buyer_pitch" else UNPROMPTED_PER_DAY):
+            BUYER_PITCHES_PER_DAY if kind in ("buyer_pitch", "buyer_hunt_pitch") else UNPROMPTED_PER_DAY):
         return Decision(False, "daily_cap")
     if is_answer and sum(1 for e in todays if e["kind"] in ANSWER_KINDS) >= ANSWERS_PER_DAY:
         return Decision(False, "daily_answer_cap")

@@ -19,6 +19,30 @@ OWNER_FIRST = True          # v6.8: a buyer pitch leaves from the mailbox that o
 ROUTE_SMS_PITCHES = True    # v6.8: a pitch to a phone number is marked routed_sms once it is in the SMS queue
 
 
+HUNT_BYPASS = True          # v7.3: a verified buyer on an UNDER_CONTRACT / BUYER_HUNT deal is not held by the cold cap (see conversation)
+
+
+def _verified_buyer(buyer):
+    """v7.3: a buyer we may pitch past the cold cap on a hunting deal: never a refused address or a listing agent; a real cash buyer
+    (recorded purchases / stated buy box / replied), or an address a verifier stored as SAFE. (Dec 12: none of the blocked Hamilton /
+    Fullerton buyers passed real_buyer alone, so the bypass reached nobody.)"""
+    from engine import buyer_first, listing_agents
+    verdict = str(buyer.get("email_verdict") or "").upper()
+    if verdict in ("INVALID", "UNDELIVERABLE"):
+        return False
+    try:
+        if any(listing_agents.is_listing_agent(c) for c in (str(buyer.get("email") or ""), str(buyer.get("phone") or "")) if c):
+            return False
+    except Exception:                                                # noqa: BLE001 - unreadable list: fall through to the evidence
+        pass
+    try:
+        if buyer_first.real_buyer(buyer):
+            return True
+    except Exception:                                                # noqa: BLE001 - unreadable registry: the stored verdict decides
+        pass
+    return verdict.startswith("SAFE")
+
+
 def hunting(deal):
     """v6.2c-2 item 2: an accepted / UNDER_CONTRACT / BUYER_HUNT deal: its buyer pitches skip the 1-in-3 metro share and drain from the pool
     mailboxes 8 AM-8 PM (the deal's local time) every day until every matched buyer is reached."""
@@ -225,9 +249,10 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False, hunting_only
             if cold:
                 retire(key, aid, "not_on_deal_buyer_list" if not b else "withdrawn", now)
             continue
-        if cold and b and not deal_ledger.fits_buyer(d, b):
+        if cold and b and not deal_ledger.fits_buyer(d, b, hunt=hunt_pitch):
             retire(key, aid, "buy_box_mismatch", now)
             continue
+        hunt_verified = bool(hunt_pitch and b and HUNT_BYPASS and _verified_buyer(b))
         choices = sorted((acct for acct in accounts if not thread.get("mailbox") or acct.id == thread["mailbox"]),
                          key=lambda acct: used.get(acct.id, 0)/max(1,caps.get(acct.id,1)))
         if hunt_pitch:                                              # v6.2c-2: hunting pitches leave from the pool mailboxes
@@ -301,7 +326,9 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False, hunting_only
         cc = thread.get("cc", []) if seller else []
         if any(na.suppression_reason(x, now) for x in cc):
             continue
-        conv_kind = ("buyer_pitch" if not seller else "pitch") if cold else "auto"
+        if cold and not seller:                                       # v7.3: "Hi there," never goes when the person's first name is known
+            body = conversation.repair_greeting(dest, body, stored=str((b or {}).get("name") or ""))
+        conv_kind = (("buyer_hunt_pitch" if hunt_verified else "buyer_pitch") if not seller else "pitch") if cold else "auto"
         healthy = [acct.id for acct in accounts] if cold and OWNER_FIRST else None    # an owner that can't send now: a fresh thread elsewhere
         if why := conversation.refused(conversation.may_send(dest, "email", conv_kind, body, d["street"], now, mailbox=account.id,
                                                              healthy_mailboxes=healthy)):

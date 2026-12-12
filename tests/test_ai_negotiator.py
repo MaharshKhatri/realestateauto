@@ -1525,9 +1525,9 @@ def test_reprocess_puts_a_queued_message_back_through_the_engine(ai):
 
 
 def sched_setup(ai_, mailbox="pool2"):
-    seed(ai_.hub, to="mira@iconrex.example.com", street="2545 Fullerton St", account=mailbox, state="MI")
+    seed(ai_.hub, to="mira@iconrex.example.com", street="14 Example St", account=mailbox, state="MI")
     m = inb(ai_.hub, "Yes it is back on the market. Happy to schedule a walkthrough next week.", sender="mira@iconrex.example.com", name="Mira N", mailbox=mailbox, uid=17628,
-            subject="Re: 2545 Fullerton St", when=datetime(2026, 11, 27, 20, 0, tzinfo=ET).astimezone(UTC))
+            subject="Re: 14 Example St", when=datetime(2026, 11, 27, 20, 0, tzinfo=ET).astimezone(UTC))
     return m, FakeIO(ai_.hub, {(mailbox, "inbox"): [m]})
 
 
@@ -1551,7 +1551,7 @@ def test_a_scheduled_reply_is_held_when_the_agent_wrote_again_first_and_never_sl
     m, io = sched_setup(ai)
     sig = "\n\nThanks,\nMaharsh\n\nMaharsh Khatri, 25 Test Way, Edison, NJ 08817\nIf you'd rather not hear from me, reply \"no more\"."
     ai.hub.an.schedule_reply(m, "Hi Mira,\n\nYes please." + sig, datetime(2026, 11, 28, 8, 5, tzinfo=ET).astimezone(UTC))
-    io.mail[("pool2", "inbox")].append(inb(ai.hub, "Sorry, new info: the seller changed the terms.", sender="mira@iconrex.example.com", mailbox="pool2", uid=17630, subject="Re: 2545 Fullerton St",
+    io.mail[("pool2", "inbox")].append(inb(ai.hub, "Sorry, new info: the seller changed the terms.", sender="mira@iconrex.example.com", mailbox="pool2", uid=17630, subject="Re: 14 Example St",
                                            when=datetime(2026, 11, 28, 7, 30, tzinfo=ET).astimezone(UTC)))
     ai.hub.an.run_once(datetime(2026, 11, 28, 8, 6, tzinfo=ET), io=io, st_main=ai.hub.na.load_state(), queue=[], partners=[], rng=random.Random(1))
     assert io.sent == [] and [s for s, _ in io.selfmail if s.startswith("[SCHEDULED-HELD]")]

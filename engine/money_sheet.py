@@ -76,7 +76,7 @@ def rows(now: datetime, doc: dict | None = None) -> list[dict]:
         if admin_thread(deal) or contracted(deal) or deal.get("no_wholesalers"):
             continue
         if deal.get("emd_hold") or deal.get("buyer_pitch_hold"):
-            continue                    # 2026-12-12: 12375 E Outer Dr ranked #1 "lock $80,000" while on hold (no deposit until a buyer confirms)
+            continue                    # 2026-12-12: a Detroit deal ranked #1 "lock $80,000" while on hold (no deposit until a buyer confirms)
         floor = int(deal_ledger._amount((deal.get("facts") or {}).get("price_floor") or deal.get("seller_floor")))
         ceiling = int(deal_ledger.ceiling(deal) or 0)
         odds = STAGE_ODDS.get(stage, 0.05) * (1.5 if deal.get("competing_offer_at") else 1.0)
