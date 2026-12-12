@@ -419,7 +419,7 @@ def seller_side_phones(deal: dict[str, Any] | None) -> set[str]:
     """The listing agent's and the seller's numbers on the deal (10 digits)."""
     deal = deal or {}
     keys = ("agent_phone", "seller_phone", "listing_agent_phone", "owner_phone")
-    return {p for p in (_phone10(deal.get(k)) for k in keys) | {_phone10((deal.get("facts") or {}).get(k)) for k in keys} if p}
+    return {p for p in {_phone10(deal.get(k)) for k in keys} | {_phone10((deal.get("facts") or {}).get(k)) for k in keys} if p}
 
 
 def buyer_side(deal: dict[str, Any] | None, phone: str = "", email: str = "", *, registry: Iterable[dict[str, Any]] = ()) -> bool:
