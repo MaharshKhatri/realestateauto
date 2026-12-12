@@ -87,3 +87,10 @@ def test_a_failed_delivery_receipt_marks_the_outbound_failed_so_a_resend_is_allo
                "from": {"phone_number": "+15135550100"}}
     t.delivery({"data": {"event_type": "message.finalized", "payload": payload}}, gw)
     assert sqlite3.connect(tmp_path / "sms_compliance.db").execute("SELECT status FROM outbound WHERE idempotency_key='k1'").fetchone()[0] == "failed"
+
+
+def test_the_house_specific_michigan_teaser_needs_a_live_deal():
+    from engine import anthropic_dispo_brain as brain
+    inquiry = brain.reply_teaser_body({"state": "MI", "city": "Detroit", "stage": "INQUIRY", "sqft": 900}, 50000)
+    live = brain.reply_teaser_body({"state": "MI", "city": "Detroit", "stage": "FLOOR_CONFIRMED", "sqft": 900}, 50000)
+    assert "I have an as-is" not in inquiry and "I have an as-is" in live
