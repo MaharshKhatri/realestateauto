@@ -24,3 +24,16 @@ def test_lender_and_trust_fragments_are_not_people(db):
     add_contact(db, lead, name="Asset-Backed Pass Through Certificates", phone=None)
     add_contact(db, lead, name="Mortgage Pass-Through Certificates Series", phone=None)
     assert not {n for n in person_names(db) if "CERTIFICATES" in n or "ASSET-BACKED" in n}
+
+
+def test_a_township_that_owns_a_parcel_is_not_a_person(db, tmp_path, monkeypatch):
+    # v7.3b: a town-owned parcel ("<Town> TWP") made the town's name a "person", so the NJ ratio and calibration tables
+    # (which list every township) failed pii-scan on the real database.
+    make_lead(db, defendant="ZEPHYRA QUILLON", owner_name="SAMPLEVILLE TWP")
+    make_lead(db, defendant="ZEPHYRA QUILLON", owner_name="EXAMPLETON BORO")
+    names = person_names(db)
+    assert not {n for n in names if "TWP" in n or "BORO" in n}
+    table = tmp_path / "ratios.yaml"
+    table.write_text("SAMPLEVILLE TWP: 0.91\nEXAMPLETON BORO: 0.88\n")
+    monkeypatch.setattr(pii_scan, "ROOT", tmp_path)
+    assert scan(db, [table]) == []

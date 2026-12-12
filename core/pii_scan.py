@@ -23,7 +23,9 @@ from db.models import ClerkFiling, Contact, DistressSignal, Property
 SKIP_SUFFIXES = {".db", ".zip", ".png", ".jpg", ".pdf", ".pyc"}
 # Words that turn up as "names" when a party line is a government, a trustee clause or boilerplate.
 NOT_NAMES = {"NEW", "JERSEY", "STATE", "UNITED", "STATES", "AMERICA", "NOT", "CAPACITY", "INDIVIDUAL", "TRUST",
-             "TRUSTEE", "BANK", "CITY", "COUNTY", "TOWNSHIP", "BOROUGH", "HEIRS", "ESTATE", "UNKNOWN", "SPOUSE",
+             "TRUSTEE", "BANK", "CITY", "COUNTY", "TOWNSHIP", "BOROUGH",
+             # a municipality that owns parcels ("<Town> TWP") is not a person (v7.3b: two false hits on NJ town tables)
+             "TWP", "TWSP", "TOWNSHP", "BORO", "BOR", "TOWN", "VILLAGE", "VLG", "MUNICIPALITY", "MUNICIPAL", "HEIRS", "ESTATE", "UNKNOWN", "SPOUSE",
              "OCCUPANTS", "TENANTS", "TENANT", "OCCUPANT", "MRS", "MR", "DOE", "ROE", "THE", "AND", "ITS", "SOLELY",
              "DEPARTMENT", "TREASURY", "REVENUE", "INTERNAL", "SERVICE", "ASSOCIATION", "NATIONAL",
              # securitization-trust fragments that lender names leave behind ("Asset-Backed Pass Through Certificates")
