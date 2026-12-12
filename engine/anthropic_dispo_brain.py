@@ -824,7 +824,9 @@ def reply_teaser_body(deal, price):
         return ""
     if marketing == "buy_box_only":
         product = ("2-4 unit houses that need work" if _product(deal) == "2-4 unit" else "single-family houses that need work")
-        return fls.buy_box_teaser({"state": state, "market": photo_packer.market_label(deal), "product": product})
+        return fls.buy_box_teaser({"state": state, "market": photo_packer.market_label(deal), "product": product, "deal": True,
+                                   "unit": "2-4 unit building" if _product(deal) == "2-4 unit" else "single-family house",
+                                   "beds": deal.get("beds"), "baths": deal.get("baths"), "sqft": deal.get("sqft")})
     size = []
     if re.fullmatch(r"\d(?:\.\d)?", str(deal.get("beds") or "")):
         size.append(f"{deal['beds']} beds")

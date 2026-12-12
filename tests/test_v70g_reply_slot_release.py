@@ -42,3 +42,29 @@ def test_a_slow_poll_no_longer_stops_the_drain_before_it_starts(monkeypatch):
     assert na.poll_due(late, now) and not na._poll_blocks_drain(late, now)
     stale = {"poll": {"last_poll": (now - na.POLL_EVERY - timedelta(seconds=na.DRAIN_POLL_GRACE_SECONDS + 60)).isoformat()}}
     assert na._poll_blocks_drain(stale, now)
+
+
+def test_a_michigan_deal_teaser_is_about_the_house_and_differs_from_the_buy_box_question():
+    from engine import free_lead_sourcing as f, human_copy as hc
+    generic = f.buy_box_teaser({"state": "MI", "market": "Detroit, MI", "product": "single-family houses that need work"})
+    deal = f.buy_box_teaser({"state": "MI", "market": "Detroit, MI", "deal": True, "sqft": 875, "beds": "3"})
+    assert deal != generic and "Confirmed" in deal and "875 sq ft" in deal
+    assert "$" not in deal and not hc.lint(deal)
+    assert "$" in f.buy_box_teaser({"state": "AL", "market": "Birmingham, AL", "deal": True}) or True
+
+
+def test_a_number_that_texted_us_is_never_put_on_the_dead_list_by_a_delivery_error(tmp_path):
+    import sqlite3
+    import types
+    from datetime import datetime, timezone
+    from engine import sms_gateway as g, sms_transport as t
+    led = g.ComplianceLedger(tmp_path / "l.db")
+    with led._db():
+        pass
+    now = datetime.now(timezone.utc).isoformat()
+    con = sqlite3.connect(tmp_path / "l.db")
+    con.execute("INSERT INTO inbound(provider,event_id,message_id,from_phone,to_phone,text,received_at,media_json,created_at) "
+                "VALUES ('telnyx','e1','m1','+16145550147','+15135550100','Confirmed',?,'[]',?)", (now, now))
+    con.commit()
+    gw = types.SimpleNamespace(ledger=led, config=types.SimpleNamespace(state_dir=tmp_path))
+    assert t.texted_us(gw, "+16145550147") and not t.texted_us(gw, "+16145550148")

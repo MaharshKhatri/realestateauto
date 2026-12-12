@@ -153,6 +153,21 @@ def ingest(phone, text, event, now):
     return True
 
 
+TEXTED_US_DAYS = 30
+
+
+def texted_us(gateway, phone) -> bool:
+    """2026-12-12 (Reveal Home Buyers: texted "Confirmed" at 22:36, our 22:38 answer was finalized with 40008 at 02:56 and the number went on
+    the dead list): a number that texted us in the last 30 days is a live mobile; a delivery error on it is a failed text, never a dead
+    number. Unreadable ledger = False (the old rule)."""
+    try:
+        since = (datetime.now(timezone.utc) - timedelta(days=TEXTED_US_DAYS)).isoformat()
+        with gateway.ledger._db() as con:
+            return con.execute("SELECT 1 FROM inbound WHERE from_phone=? AND received_at>=? LIMIT 1", (phone, since)).fetchone() is not None
+    except Exception:                                                # noqa: BLE001
+        return False
+
+
 def delivery(event, gateway):
     data = event.get("data") or {}
     if data.get("event_type") not in ("message.finalized","message.sent"):
@@ -166,7 +181,7 @@ def delivery(event, gateway):
         phone = deal_ledger.digits(dest.get("phone_number"))
         if not phone or not provider_id:
             continue
-        if codes & DEAD_NUMBER:
+        if codes & DEAD_NUMBER and not texted_us(gateway, phone):
             gateway.ledger.suppress(phone, reason="carrier: dead number (" + ",".join(sorted(codes & DEAD_NUMBER)) + ")", source="telnyx")
         status = dest.get("status") or "unknown"
         errors = ",".join(sorted(codes))
@@ -703,7 +718,7 @@ def strike_alert(now, *, state_dir=None):
 
 def complete(gateway, key, phone, result=None, error=None, *, success_time=None):
     codes = {str(code) for code in getattr(error, "codes", ())}
-    if codes & DEAD_NUMBER:
+    if codes & DEAD_NUMBER and not texted_us(gateway, phone):
         gateway.ledger.suppress(phone, reason="carrier: dead number (" + ",".join(sorted(codes & DEAD_NUMBER)) + ")", source="telnyx")
     transient = (isinstance(error, ProviderError) and error.accepted is False and not codes
                  and error.status_code in (503, None))
