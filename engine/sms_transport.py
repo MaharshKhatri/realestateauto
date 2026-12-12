@@ -154,6 +154,7 @@ def ingest(phone, text, event, now):
 
 
 TEXTED_US_DAYS = 30
+RECEIPT_FAILED = frozenset({"sending_failed", "delivery_failed"})
 
 
 def texted_us(gateway, phone) -> bool:
@@ -202,6 +203,15 @@ def delivery(event, gateway):
                                                                       gateway.clock().timestamp(), errors))
             throttled = bool(sender and codes & CARRIER_REJECT
                              and carrier_brake(con, sender, gateway.clock())["throttled"])
+        if status in RECEIPT_FAILED:
+            # 2026-12-12: a text the carrier never delivered (Reveal, 40008) still counted as "sent", so the one-unprompted-text rule
+            # refused its resend for 24 hours. The gateway's own outbound row now says failed.
+            try:
+                with gateway.ledger._db() as ocon:
+                    ocon.execute("UPDATE outbound SET status='failed', error=COALESCE(error,'') || ? WHERE provider_message_id=?",
+                                (f" receipt:{status}:{errors}", provider_id))
+            except Exception:                                        # noqa: BLE001
+                LOGGER.warning("receipt status not written to outbound", exc_info=True)
         if codes & CARRIER_REJECT:
             strike_alert(gateway.clock(), state_dir=gateway.config.state_dir)
         if throttled:

@@ -68,3 +68,22 @@ def test_a_number_that_texted_us_is_never_put_on_the_dead_list_by_a_delivery_err
     con.commit()
     gw = types.SimpleNamespace(ledger=led, config=types.SimpleNamespace(state_dir=tmp_path))
     assert t.texted_us(gw, "+16145550147") and not t.texted_us(gw, "+16145550148")
+
+
+def test_a_failed_delivery_receipt_marks_the_outbound_failed_so_a_resend_is_allowed(tmp_path):
+    import sqlite3
+    import types
+    from datetime import datetime, timezone
+    from engine import sms_gateway as g, sms_transport as t
+    led = g.ComplianceLedger(tmp_path / "sms_compliance.db")
+    with led._db():
+        pass
+    now = datetime.now(timezone.utc).isoformat()
+    con = sqlite3.connect(tmp_path / "sms_compliance.db")
+    con.execute("INSERT INTO outbound VALUES ('k1','+16145550147','+15135550100','x','sent','telnyx','p1',?,?,NULL)", (now, now))
+    con.commit()
+    gw = types.SimpleNamespace(ledger=led, config=types.SimpleNamespace(state_dir=tmp_path), clock=lambda: datetime.now(timezone.utc))
+    payload = {"id": "p1", "to": [{"phone_number": "+16145550147", "status": "sending_failed"}], "errors": [{"code": "40008"}],
+               "from": {"phone_number": "+15135550100"}}
+    t.delivery({"data": {"event_type": "message.finalized", "payload": payload}}, gw)
+    assert sqlite3.connect(tmp_path / "sms_compliance.db").execute("SELECT status FROM outbound WHERE idempotency_key='k1'").fetchone()[0] == "failed"
