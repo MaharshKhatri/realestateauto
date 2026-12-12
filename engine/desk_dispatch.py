@@ -124,6 +124,34 @@ PERMANENT_SKIPS = frozenset({"not_on_deal_buyer_list", "withdrawn", "buy_box_mis
                              "conversation:cold_cap", "conversation:annoyed", "conversation:warm_done"})
 
 
+# v7.3c: buyer pitches retired before the v7.3b hunt unlock (verified buyers on a hunting deal: per-deal cold cap, looser box, greeting
+# repair) are put back on the pending lane ONCE, so the unlock reaches the buyers it was written for. A pitch that still can't go is
+# retired again and stays retired (revived_hunt is never cleared).
+REVIVE_HUNT_SKIPS = True
+REVIVABLE_SKIPS = frozenset({"conversation:cold_cap", "buy_box_mismatch"})
+
+
+def revive_hunt_skips(now):
+    if not REVIVE_HUNT_SKIPS or not deal_ledger.path().exists():
+        return 0
+    revived = 0
+    try:
+        hunt_keys = {k for k, d in (deal_ledger.doc().get("deals") or {}).items()
+                     if d.get("stage") not in ("DEAD", "ASSIGNED_CLOSED") and hunting(d)}
+        if not hunt_keys:
+            return 0
+        with desk_state.edit(deal_ledger.path(), {"deals": {}}) as doc:
+            for key in hunt_keys:
+                for row in ((doc["deals"].get(key) or {}).get("actions") or {}).values():
+                    if (row.get("kind") in HUNT_PITCH_KINDS and row.get("status") == "skipped" and not row.get("revived_hunt")
+                            and row.get("last_skip") in REVIVABLE_SKIPS):
+                        row.update(status="pending", revived_hunt=now.isoformat(), updated=now.isoformat())
+                        revived += 1
+    except Exception:                                                # noqa: BLE001 - bookkeeping never stops a send
+        LOGGER.debug("revive failed", exc_info=True)
+    return revived
+
+
 def retire(key, aid, reason, now):
     """A pending cold buyer pitch that can never go: status "skipped" with its reason code (never an address). With RETIRE_UNSENDABLE off
     only the skip is noted (v7.0b behavior)."""
@@ -210,6 +238,7 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False, hunting_only
     no_buyer_pitches: everything but buyer pitches (tick_send: the cold slot is the sellers'; tick_priority_desk sends the pitches)."""
     if not deal_ledger.path().exists():
         return None
+    revive_hunt_skips(now)
     na = _na()
     deals = deal_ledger.doc()["deals"]
     for _, _, key, aid in candidates(deals, hunting_only=hunting_only, prewarm=prewarm, no_buyer_pitches=no_buyer_pitches):
