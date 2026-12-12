@@ -94,3 +94,20 @@ def test_the_house_specific_michigan_teaser_needs_a_live_deal():
     inquiry = brain.reply_teaser_body({"state": "MI", "city": "Detroit", "stage": "INQUIRY", "sqft": 900}, 50000)
     live = brain.reply_teaser_body({"state": "MI", "city": "Detroit", "stage": "FLOOR_CONFIRMED", "sqft": 900}, 50000)
     assert "I have an as-is" not in inquiry and "I have an as-is" in live
+
+
+def test_a_bare_emoji_is_an_acknowledgment_not_a_message_to_answer():
+    from engine import text_rules
+    assert text_rules.is_reaction("👍") and text_rules.is_reaction("🙏🏽!")
+    assert not text_rules.is_reaction("Yes 👍") and not text_rules.is_reaction("") and not text_rules.is_reaction("$45k")
+
+
+def test_a_held_deal_is_off_the_money_sheet():
+    from datetime import datetime, timezone
+    from engine import money_sheet
+    now = datetime(2026, 12, 12, 17, tzinfo=timezone.utc)
+    deal = {"id": "d1", "street": "1 Test St", "state": "MI", "stage": "FLOOR_CONFIRMED", "last_seller_at": "2026-12-11T22:00:00+00:00",
+            "facts": {"price_floor": 80000}}
+    assert [r["id"] for r in money_sheet.rows(now, {"deals": {"d1": deal}})] == ["d1"]
+    deal["emd_hold"] = {"at": "2026-12-12T00:00:00+00:00"}
+    assert money_sheet.rows(now, {"deals": {"d1": deal}}) == []

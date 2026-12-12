@@ -45,9 +45,17 @@ def strip_reactions(text: str) -> str:
     return REACTION.sub("", str(text or "")).strip()
 
 
+# 2026-12-12 (4545 Greenwich Village: a bare "👍" after our polite step-back drew "I'll keep my $91,500 ... on file"): a message of
+# nothing but emoji / punctuation is an acknowledgment like a tapback.
+_NO_WORDS = re.compile(r"[\w$]", re.UNICODE)
+
+
 def is_reaction(text: str) -> bool:
-    """The whole message is one or more reactions ("Liked “…”", "Loved \"…\"", "Reacted 👍 to “…”"): no reply, no alert, not unanswered."""
+    """The whole message is one or more reactions ("Liked “…”", "Loved \"…\"", "Reacted 👍 to “…”") or only emoji / punctuation ("👍",
+    "🙏🏽", "!!"): no reply, no alert, not unanswered."""
     text = str(text or "").strip()
+    if text and not _NO_WORDS.search(text):
+        return True
     return bool(text) and bool(REACTION.search(text)) and not strip_reactions(text)
 
 
