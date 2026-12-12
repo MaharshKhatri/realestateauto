@@ -256,7 +256,7 @@ def test_signed_webhook_seller_counter_vision_packet_and_nc(live, monkeypatch):
     assert dl.doc()["deals"][key]["buyers"][BUYER]["anti_circumvention_confirmed"]
     assert all(not sms_copy.BOILERPLATE.search(payload["text"]) for payload in live.sent)
     assert all("probate" not in payload["text"].lower() for payload in live.sent)
-    assert len(calls) == 4
+    assert len(calls) == 2      # v7.3b: a fixed buyer answer (teaser, address after "Confirmed") is sent with no model call
 
 
 def test_contract_gate_and_scoped_walkthrough(live, monkeypatch):

@@ -671,6 +671,12 @@ def fits_buyer(deal, buyer, *, hunt=False):
     return price <= float(ceiling)
 
 
+
+def fits_buyer_hunt(deal, buyer):
+    """v7.3b: the looser buy-box fit a verified buyer gets on a contracted / hunting deal (same 3-digit ZIP area,
+    price against contract + $1,000, unknown unit beds pass)."""
+    return fits_buyer(deal, buyer, hunt=True)
+
 def upsert(street, state, now, **fields):
     key = identifier(street, state)
     with desk_state.edit(path(), {"deals": {}}) as data:

@@ -249,7 +249,7 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False, hunting_only
             if cold:
                 retire(key, aid, "not_on_deal_buyer_list" if not b else "withdrawn", now)
             continue
-        if cold and b and not deal_ledger.fits_buyer(d, b, hunt=hunt_pitch):
+        if cold and b and not (deal_ledger.fits_buyer(d, b) or hunt_pitch and deal_ledger.fits_buyer_hunt(d, b)):
             retire(key, aid, "buy_box_mismatch", now)
             continue
         hunt_verified = bool(hunt_pitch and b and HUNT_BYPASS and _verified_buyer(b))
