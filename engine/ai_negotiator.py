@@ -2338,7 +2338,9 @@ def _cancel(item: dict[str, Any], why: str, *, io: Any, now: datetime, idx: an.T
     rec = idx.relate(inb)
     # v7.3 (Dec 12, the Akron buyer's 9:12 message): in a live mode a cancelled draft was logged "queued_for_operator" but never queued, so
     # the message sat unanswered with no approval to act on. Only a newer message from them (handled on its own) drops it silently now.
-    if llm_mode() not in LIVE_MODES or (LIVE_CANCEL_QUEUES and rec is not None and not why.startswith("a newer message")):
+    # an SMTP failure is never queued: an uncertain send is settled by the outbox against Gmail Sent, and an approval could send it twice
+    queue_live = LIVE_CANCEL_QUEUES and rec is not None and not why.startswith("a newer message") and not re.search(r"(?i)smtp|outbox|ambiguous", why)
+    if llm_mode() not in LIVE_MODES or queue_live:
         an.queue_for_approval(inb, an.Verdict("AMBIGUOUS", False, [why], item.get("text", "")), rec, io=io, now=now, mode="iron", state=(rec or {}).get("state"),
                               body_core=item.get("body") or None, extra={"action": item.get("action"), "intent": item.get("intent")})
     (st.get(pending_key) or {}).pop(key, None)

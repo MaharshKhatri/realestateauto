@@ -4217,7 +4217,8 @@ def test_the_next_text_from_a_linked_number_is_recognised_by_number_alone(na, in
 
 def test_a_text_that_names_the_house_is_attributed_by_what_it_says(na, inbox, monkeypatch):
     st, got, counts = gv_poll(na, inbox, monkeypatch, gv_raw("Hello, about 1043 Seymour: still open?", "<g1@x>", name=""))
-    assert got[0][0].startswith("[CALL-NOW] 1043 Seymour Ave") and "Matched by what the text says" in got[0][1] and counts["gv_attributed"] == 1
+    # v7.3 (Dec 12, a title officer's text was alerted as the listing agent): the house is known, the PERSON is not
+    assert got[0][0].startswith("[CALL-NOW] 1043 Seymour Ave") and "NOT the listing agent" in got[0][1] and counts["gv_attributed"] == 1
 
 
 def test_an_unattributed_text_still_alerts_and_says_exactly_how_to_link_the_number(na, inbox, monkeypatch):
