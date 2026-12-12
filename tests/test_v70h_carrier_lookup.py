@@ -98,7 +98,7 @@ def test_daily_report_counts_cost(lookup, monkeypatch):
     for n in ("5135550100", "5135550101", "5135550103"):
         sms_transport.landline_first_text(g, n, NOW)
     rep = carrier_lookup.report(state_dir=lookup.dir, now=NOW)
-    assert rep["lookups"] == 3 and rep["landlines"] == 1 and rep["cost_usd"] == 0.015
+    assert rep["lookups"] == 3 and rep["skipped"] == 1 and rep["cost_usd"] == 0.015
 
 
 def test_daily_cap_stops_lookups(lookup, monkeypatch):
@@ -113,3 +113,10 @@ def test_switch_off_means_no_lookup(lookup, monkeypatch):
     monkeypatch.setenv("SMS_CARRIER_LOOKUP", "off")
     assert sms_transport.landline_first_text(gw(lookup.dir), "5135550100", NOW) is False
     assert lookup.calls == []
+
+
+def test_voip_is_texted_by_default_and_skippable_by_setting(lookup, monkeypatch):
+    lookup.answers["+15135550104"] = "voip"
+    assert sms_transport.landline_first_text(gw(lookup.dir), "5135550104", NOW) is False
+    monkeypatch.setenv("SMS_LOOKUP_SKIP_TYPES", "fixed line,voip")
+    assert sms_transport.landline_first_text(gw(lookup.dir), "5135550104", NOW) is True

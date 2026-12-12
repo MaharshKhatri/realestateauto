@@ -109,8 +109,16 @@ def line_type(phone, now, state_dir=None):
     return kind
 
 
+def skip_types():
+    """Line types never texted first. Default: fixed lines only. Measured 2026-12-12 (15 + 15 numbers): 12 of 15 numbers that failed
+    40021 were VoIP (Twilio, Vonage) and 1 was a fixed line, but 2 of 15 numbers that texted us back were VoIP too, so VoIP is NOT
+    skipped by default; set SMS_LOOKUP_SKIP_TYPES="fixed line,voip" to skip it."""
+    raw = os.getenv("SMS_LOOKUP_SKIP_TYPES")
+    return {t.strip().lower() for t in raw.split(",") if t.strip()} if raw else LANDLINE_TYPES
+
+
 def is_landline(kind) -> bool:
-    return str(kind or "").strip().lower() in LANDLINE_TYPES
+    return str(kind or "").strip().lower() in skip_types()
 
 
 def report(day=None, state_dir=None, now=None):
@@ -120,7 +128,7 @@ def report(day=None, state_dir=None, now=None):
         rows = con.execute("SELECT line_type, ok FROM carrier_lookup_spend WHERE day=?", (day,)).fetchall()
     lookups = len(rows)
     return {"day": day, "lookups": lookups, "failed": sum(1 for _, ok in rows if not ok),
-            "landlines": sum(1 for kind, _ in rows if is_landline(kind)),
+            "skipped": sum(1 for kind, _ in rows if is_landline(kind)),
             "by_type": {k or "unknown": sum(1 for kind, _ in rows if (kind or "unknown") == (k or "unknown"))
                         for k in {kind for kind, _ in rows}},
             "cost_usd": round(lookups * price(), 4)}
