@@ -102,7 +102,9 @@ CALL = re.compile(r"\b(?:call me|give me a call|please call|must (?:call|speak)|
 REFUSES = re.compile(r"\b(?:no|won't|cannot|can't|refuse to|don't|do not) (?:use )?(?:email|text)|\b(?:phone|call|voice) only\b", re.I)
 RENT = re.compile(r"\$?\s*[\d,]+(?:\.\d+)?\s*(?:/\s*(?:mo(?:nth)?|mth)|(?:per |a )?month(?:ly)?(?:[ -]to[ -]month)?)|(?:rent(?:ed)?(?: for| is| of)?|monthly)\s*\$\s*[\d,]+", re.I)
 FLOOR = re.compile(r"(?:bottom (?:line|like)|seller (?:is firm at|will take|needs|wants|would sell[^.\n]{0,45}?for)|won'?t take less tha[nt]|floor(?: is)?|lowest(?: is)?|will accept|asking(?: price)?(?: is)?)\s*(?:is|of|at|:)?\s*\$?\s*([\d,]+(?:\.\d+)?)\s*([kK]?)\b", re.I)
-PROTECT = re.compile(r"^(?:yes[, .-]*)?(?:confirmed|agreed|i agree|we agree|i confirm|we confirm|(?:i |we )?won't go around you)\b", re.I)
+PROTECT = re.compile(r"^(?:yes[, .-]*)?(?:confirmed|agreed|i agree|we agree|i confirm|we confirm|(?:i |we )?won't go around you)\b|"
+                     # 2026-12-11 (Pearson Brothers, 2229 Hamilton): "Yes I will" answering "Reply Confirmed if you'll work through ..."
+                     r"^\W*(?:yes|yep|yeah)[,.!\s-]*(?:i|we) (?:will|do)[.!\s]*$", re.I)
 DECLINE = re.compile(r"\b(?:not agree|don't agree|cannot agree|unless|except|subject to|not confirmed|do not confirm|disagree)\b", re.I)
 MONEY = re.compile(r"\b(?:sign (?:the|this|our|a) (?:agreement|contract|offer)|wire|earnest money|proof of funds|pof|emd|waive inspection)\b", re.I)
 TITLE = re.compile(r"\b(?:title defect|pending litigation|cloud(?:ed)? (?:on )?title|active lien|quiet title|land contract|unreleased lien)\b", re.I)

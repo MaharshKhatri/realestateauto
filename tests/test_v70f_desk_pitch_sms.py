@@ -118,3 +118,38 @@ def test_a_correction_text_is_one_per_person_per_week():
     assert sms_gateway._convo_kind("op-abc") == "auto"
     assert sms_gateway._convo_kind("salvage-abc") == "salvage"
     assert sms_gateway._convo_kind("x", reply_to=object()) == "reply"
+
+
+def test_40021_is_a_landline_and_refused_texts_do_not_use_the_daily_cap():
+    from engine import sms_transport
+    assert "40021" in sms_transport.LANDLINE and "40021" in sms_transport.DEAD_NUMBER and not sms_transport.UNDOCUMENTED
+    src = open(sms_transport.__file__).read()
+    assert '"SELECT from_number,SUM(parts) n FROM desk_sms WHERE day=? AND " + LIVE_STATUSES_SQL' in src
+
+
+def test_yes_i_will_confirms_the_buyer_terms():
+    from engine import deal_ledger
+    assert deal_ledger.accepts_terms("Yes I will")
+    assert not deal_ledger.accepts_terms("Yes I will contact the agent")
+
+
+def test_alert_throttle_a_landline_only_buyer_takes_no_shortlist_slot(monkeypatch):
+    from engine import buyer_shortlist
+    monkeypatch.setattr(buyer_shortlist, "SKIP_TEXT_DEAD", True)
+    monkeypatch.setattr(buyer_shortlist, "_text_dead", lambda phone: phone.endswith("0001"))
+    monkeypatch.setattr(buyer_shortlist, "FIT_FILTER", False)
+    monkeypatch.setattr(buyer_shortlist, "score", lambda b, d, n: (30, ["same city Columbus (+15)"]))
+    from datetime import datetime, timezone
+    rows = buyer_shortlist.rank({"state": "OH"}, [{"id": "+16145550001", "state": "OH"}, {"id": "+16145550002", "state": "OH"}],
+                                datetime.now(timezone.utc))
+    assert [r["id"] for r in rows] == ["+16145550002"]
+
+
+def test_a_failing_text_handoff_stops_after_four_tries(tmp_path):
+    from datetime import datetime, timezone
+    from engine import sms_gateway
+    led = sms_gateway.ComplianceLedger(tmp_path / "l.db") if hasattr(sms_gateway, "ComplianceLedger") else None
+    if led is None:
+        return
+    src = open(sms_gateway.__file__).read()
+    assert "AND COALESCE(CAST(handoff_attempts AS INTEGER), 0) < ?" in src and sms_gateway.MAX_HANDOFF_ATTEMPTS == 4

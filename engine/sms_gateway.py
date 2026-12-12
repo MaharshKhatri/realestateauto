@@ -294,6 +294,12 @@ class SendResult:
         }
 
 
+# 2026-12-12: a handoff that keeps failing (Dec 11: "SMS reply budget slot temporarily busy" after the draft was written) was retried
+# forever, re-drafting with the model each time: 526 redraft calls in one day, $1.96. A text is handed off at most this many times; after
+# that it stays failed for the [UNANSWERED] / [SLA-MISS] path (the re-draft sweep reopens it once more).
+MAX_HANDOFF_ATTEMPTS = 4
+
+
 def _convo_kind(key, reply_to=None) -> str:
     """The conversation kind of a text: "salvage-" keys are the one salvage, "correction-" keys the operator's correction of a false
     statement we sent (2026-12-11, owner-instructed; engine/conversation.py allows one per person per 7 days), replies, else auto."""
@@ -793,7 +799,7 @@ class ComplianceLedger:
                 db.execute(
                     "ALTER TABLE inbound ADD COLUMN handoff_started_at TEXT"
                 )
-            for column in ("reply_due", "burst_event"):
+            for column in ("reply_due", "burst_event", "handoff_attempts"):
                 if column not in columns:
                     db.execute(f"ALTER TABLE inbound ADD COLUMN {column} TEXT")
             history_columns = {row["name"] for row in db.execute("PRAGMA table_info(sms_history)")}
@@ -1125,7 +1131,8 @@ class ComplianceLedger:
                 UPDATE inbound
                 SET handoff_status='processing',
                     handoff_started_at=?,
-                    handoff_error=NULL
+                    handoff_error=NULL,
+                    handoff_attempts=COALESCE(CAST(handoff_attempts AS INTEGER), 0) + 1
                 WHERE provider=? AND event_id=?
                 """,
                 (now_text, provider, event_id),
@@ -1199,7 +1206,7 @@ class ComplianceLedger:
 
     def reopen_handoff(self, provider: str, event_id: str) -> bool:
         with self._db() as db:
-            cur = db.execute("UPDATE inbound SET handoff_status='pending', handoff_error='redraft' "
+            cur = db.execute(f"UPDATE inbound SET handoff_status='pending', handoff_error='redraft', handoff_attempts='{MAX_HANDOFF_ATTEMPTS - 1}' "
                              "WHERE provider=? AND event_id=? AND handoff_status='complete'", (provider, event_id))
             return bool(cur.rowcount)
 
@@ -1563,18 +1570,19 @@ class ComplianceLedger:
             rows = db.execute(
                 """
                 SELECT * FROM inbound
-                WHERE handoff_status IN ('pending', 'failed')
+                WHERE (handoff_status IN ('pending', 'failed')
                    OR (
                        handoff_status='processing'
                        AND (
                            handoff_started_at IS NULL
                            OR handoff_started_at<=?
                        )
-                   )
+                   ))
+                   AND COALESCE(CAST(handoff_attempts AS INTEGER), 0) < ?
                 ORDER BY created_at
                 LIMIT ?
                 """,
-                (stale_before, limit),
+                (stale_before, MAX_HANDOFF_ATTEMPTS, limit),
             ).fetchall()
         return [dict(row) for row in rows]
 

@@ -446,6 +446,19 @@ FIT_FILTER = True
 FIT_VERSION = 2             # v7.0c: a shortlist built before this version of the fit filter is rebuilt at once (not after 12 hours)
 
 
+# 2026-12-12 (2229 Hamilton: 7 of 15 shortlisted buyers were phone-only landlines, every text refused with Telnyx 40021): a phone-only
+# buyer whose number is on the SMS dead-number list takes no shortlist slot.
+SKIP_TEXT_DEAD = True
+
+
+def _text_dead(phone: str) -> bool:
+    try:
+        from engine import sms_transport
+        return bool(sms_transport.ledger().is_suppressed(deal_ledger.digits(phone) or phone))
+    except Exception:                                                # noqa: BLE001 - an unreadable ledger never drops a buyer
+        return False
+
+
 def _fits(deal: dict[str, Any], buyer: dict[str, Any]) -> bool:
     own = (deal.get("buyers") or {})
     rec = own.get(str(buyer.get("email") or "").lower()) or own.get(buyer.get("id") or "") or {}
@@ -467,6 +480,8 @@ def rank(deal: dict[str, Any], buyers: list[dict[str, Any]], now: datetime, size
             continue
         if FIT_FILTER and not _fits(deal, b):
             continue                                                 # v7.0b: a buyer the dispatcher would skip as buy_box_mismatch
+        if SKIP_TEXT_DEAD and "@" not in str(b["id"]) and _text_dead(b["id"]):
+            continue                                                 # 2026-12-12: a landline-only buyer (Telnyx 40021) can't be reached
         rows.append({"id": b["id"], "points": points, "reasons": reasons, "verified": bool(buyer_evidence(b)),
                      "brokerage": bool(brokerage_like(b) and not tagged_buyer(b)),
                      "channel": "email" if "@" in b["id"] else "sms",

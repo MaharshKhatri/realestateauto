@@ -51,12 +51,15 @@ CREATE INDEX IF NOT EXISTS desk_sms_number ON desk_sms(from_number, at);
 CREATE TABLE IF NOT EXISTS desk_sms_spam (from_number TEXT, at REAL, codes TEXT);
 CREATE TABLE IF NOT EXISTS desk_sms_body (id TEXT PRIMARY KEY, day TEXT, fingerprint TEXT, phone TEXT);
 CREATE INDEX IF NOT EXISTS desk_sms_body_day ON desk_sms_body(day, fingerprint);"""
-LANDLINE = {"10002", "21614", "30006", "40001", "40013", "40302", "40305"}
+# 2026-12-12: 40021 IS documented after all: the HTTP 400 body reads "Destination is not a mobile phone: Mobile-only setting is active but
+# the destination is not mobile" (developers.telnyx.com/docs/overview/errors/40021). 147 of 170 refusals on Dec 10-11 were landlines /
+# office lines; it is a landline code now (dead-number list, never retried) and refused texts no longer count toward the daily cap.
+LANDLINE = {"10002", "21614", "30006", "40001", "40013", "40302", "40305", "40021"}
 # v6.2 step 6: 40021 (33 rejections on Dec 8-9) is on none of Telnyx's published error-code pages (messaging error codes, the API error
 # catalog, message detail records; read 2026-12-09), so it is NOT treated as a landline (that dead-listed the number for good). An
 # undocumented code is no carrier-brake strike; the number gets no cold / program text for UNDOCUMENTED_BACKOFF and is reported as
 # "undocumented" so the operator can ask Telnyx support. A reply to someone who texted us still goes.
-UNDOCUMENTED = {"40021"}
+UNDOCUMENTED: set[str] = set()
 UNDOCUMENTED_BACKOFF = timedelta(days=7)
 CARRIER_REJECT = {"40002", "40300", "40008", "40012", "40003"}   # spam / policy: the ONLY codes that are carrier-brake strikes
 # v6.1 item 3: landline, invalid or unreachable numbers go on the dead-number list (the Telnyx stop list) and are never retried;
@@ -619,7 +622,7 @@ def _reserve(con, numbers, cap, mps, per_number, key, phone, text, parts, stamp,
             why.append("sticky_busy" if sticky else "busy")
             return None, None
     usage = {r["from_number"]: r["n"] for r in con.execute(
-        "SELECT from_number,SUM(parts) n FROM desk_sms WHERE day=? GROUP BY from_number", (day,))}
+        "SELECT from_number,SUM(parts) n FROM desk_sms WHERE day=? AND " + LIVE_STATUSES_SQL + " GROUP BY from_number", (day,))}
     fingerprint = body_fingerprint(text) if lane != "reply" else ""
     if lane != "reply":
         if sum(usage.values()) + parts > cap:                     # the brand / T-Mobile cap: one limit for the whole pool

@@ -10,6 +10,18 @@ from test_v56_sms_brake import SENDER, box  # noqa: F401 - fixture
 PHONE = "13135550001"
 
 
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _pre_landline_40021(monkeypatch):
+    """2026-12-12: 40021 turned out to be documented ("Destination is not a mobile phone") and is a landline code now; these tests pin
+    the v6.2 undocumented handling (tests/test_v70f_desk_pitch_sms.py runs the new rule)."""
+    monkeypatch.setattr(sms_transport, "LANDLINE", sms_transport.LANDLINE - {"40021"})
+    monkeypatch.setattr(sms_transport, "DEAD_NUMBER", sms_transport.DEAD_NUMBER - {"40021"})
+    monkeypatch.setattr(sms_transport, "UNDOCUMENTED", {"40021"})
+
+
 def test_40021_is_not_a_dead_number_or_a_strike():
     assert "40021" not in sms_transport.DEAD_NUMBER and "40021" not in sms_transport.CARRIER_REJECT
     assert sms_transport.UNDOCUMENTED == {"40021"}

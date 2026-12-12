@@ -522,8 +522,9 @@ def _no_alert_throttle(request, monkeypatch):
     alert it emits (older tests count alerts)."""
     if "alert_throttle" in request.node.name:
         return
-    from engine import desk_alerts
+    from engine import buyer_shortlist, desk_alerts
     monkeypatch.setattr(desk_alerts, "THROTTLE_HOURS", 0)
+    monkeypatch.setattr(buyer_shortlist, "SKIP_TEXT_DEAD", False)          # 2026-12-12: no SMS ledger lookups in older shortlist fixtures
 
 
 @pytest.fixture(autouse=True)
