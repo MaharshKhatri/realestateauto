@@ -993,6 +993,38 @@ def imap_scoped_search(conn, days, since, *criteria, uid=True, tail=False, force
     return search("SINCE", since, *criteria)
 
 
+BODY_BATCH = int(os.getenv("IMAP_BODY_BATCH", "25"))      # v7.3c: bodies per UID FETCH round trip (1 = the old one-at-a-time fetch)
+_FETCH_UID = re.compile(rb"\bUID (\d+)")
+
+
+def fetch_bodies(conn, uids):
+    """v7.3c: (uid, raw message) for every UID, BODY.PEEK[] (never marks anything read), BODY_BATCH UIDs per round trip. The unanswered
+    scan's primary INBOX read fetched 86 bodies one round trip each (about 2.4 s apiece on the VM: 204 s against a 60 s box). A
+    response that misses any UID raises, like the single fetch did."""
+    uids = [u if isinstance(u, bytes) else str(u).encode() for u in uids]
+    size = max(1, BODY_BATCH)
+    out = []
+    for i in range(0, len(uids), size):
+        chunk = uids[i:i + size]
+        typ, data = conn.uid("fetch", b",".join(chunk), "(UID BODY.PEEK[])")
+        if typ != "OK" or not data:
+            raise OSError("incomplete UID body fetch")
+        got = {}
+        for n, part in enumerate(data):
+            if isinstance(part, tuple) and len(part) >= 2:
+                m = _FETCH_UID.search(part[0] or b"")
+                if not m and n + 1 < len(data) and isinstance(data[n + 1], bytes):
+                    m = _FETCH_UID.search(data[n + 1])                  # a server may put "UID n" after the literal
+                if m:
+                    got[m.group(1)] = part[1]
+                elif len(chunk) == 1:
+                    got[chunk[0]] = part[1]
+        if any(u not in got for u in chunk):
+            raise OSError("incomplete UID body fetch")
+        out.extend((u, got[u]) for u in chunk)
+    return out
+
+
 def _close_imap(conn):
     if conn is not None:
         with contextlib.suppress(Exception):
@@ -1061,11 +1093,8 @@ class GmailIO:
                         if relevant is None or relevant(info):
                             wanted.append(uid)
                     uids = wanted
-                for uid in uids:
-                    typ, data = conn.uid("fetch", uid, "(BODY.PEEK[])")
-                    if typ != "OK" or not data or not isinstance(data[0], tuple):
-                        raise OSError("incomplete UID body fetch")
-                    out.append(parse_inbound(data[0][1], mailbox, folder, int(uid), own_addresses=own, keep_data=keep_data))
+                for uid, raw in fetch_bodies(conn, uids):
+                    out.append(parse_inbound(raw, mailbox, folder, int(uid), own_addresses=own, keep_data=keep_data))
                 if cursor is not None:
                     self.pending_cursors[mailbox + "|" + folder] = {"validity":validity,"last":high}
             finally:
