@@ -154,3 +154,27 @@ def test_michigan_walker_is_the_local_investment_partner():
 def test_michigan_online_line_softened():
     out = walkthrough_policy.line({"state": "MI"}, has_buyer=True, photos_online=True)
     assert "cash buyer" not in out
+
+
+# -- 2026-12-12 (operator, 2515 S Hanna): buyer-paid closing costs and finished retail remodels ----------------------------------------
+from engine import deal_ledger, offer_ladder  # noqa: E402
+
+
+def _deal(**kw):
+    base = {"id": "", "state": "IN", "ask": 160000, "underwriting": {"flex_buyer_max": 128000, "ceiling_evidence": "comps"}}
+    base.update(kw)
+    return base
+
+
+def test_buyer_paid_title_comes_off_the_ceiling():
+    assert deal_ledger.facts("$130k price point, buyer to pay title fees.")["buyer_pays_closing"]
+    plain = offer_ladder.compute(_deal())
+    paid = offer_ladder.compute(_deal(facts={"buyer_pays_closing": "buyer to pay title fees"}))
+    assert paid.ceiling <= plain.ceiling - 2000
+    assert paid.buyer_max - paid.ceiling >= offer_ladder.FEE_FLOOR
+
+
+def test_a_retail_remodel_gets_no_number_without_a_bid():
+    lad = offer_ladder.compute(_deal(retail=True))
+    assert not lad.ok and "retail" in lad.why
+    assert offer_ladder.next_rung(_deal(retail=True)) is None

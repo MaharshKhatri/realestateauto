@@ -25,6 +25,11 @@ OPEN_FEE, MID_FEE = 15_000, 10_000
 REVERSE_CAP = True                    # v7.1: deal["reverse"] (engine/reverse_wholesale) caps buyer_max at the lined-up buyer's number
 MAX_OPEN_TO_ASK = 0.90
 MIN_PRICE = 5_000                     # smaller dollar figures (EMD, fees, rents) are never a house price
+# 2026-12-12 (operator, 2515 S Hanna): a seller asking the buyer to pay title / closing comes off what we can pay, and a finished retail
+# remodel gets no number until a buyer has bid on it.
+BUYER_COSTS_CHECK = True
+BUYER_CLOSING_ESTIMATE = {"IN": 2_250, "OH": 2_250, "MI": 2_250, "TX": 2_500, "TN": 2_250, "AL": 2_000, "WI": 2_250}
+BUYER_CLOSING_DEFAULT = 2_500
 EVIDENCE_CAP = True                   # v6.9: ceiling_evidence.cap on ask-only guesses (fixtures before v6.9 pin it off in tests/conftest.py)
 
 NO_WHOLESALER = re.compile(
@@ -185,6 +190,15 @@ def compute(deal: dict[str, Any] | None = None, rec: dict[str, Any] | None = Non
         if 0 < (stated := int(_amount(deal["reverse"].get("buyer_price")))) < buyer_max:
             buyer_max = stated                                       # v7.1: a locked buy box's stated number caps what the seller hears
             sources["stated_buyer_box"] = stated
+    if BUYER_COSTS_CHECK:
+        under = deal.get("underwriting") if isinstance(deal.get("underwriting"), dict) else {}
+        if (deal.get("retail") or under.get("retail")) and "committed_buyer" not in sources:
+            return OfferLadder(buyer_max=int(buyer_max), why="a finished retail remodel: no number until a buyer has bid on it",
+                               sources=sources)
+        if (deal.get("facts") or {}).get("buyer_pays_closing") or deal.get("buyer_pays_closing"):
+            cost = BUYER_CLOSING_ESTIMATE.get(str(deal.get("state") or "").upper(), BUYER_CLOSING_DEFAULT)
+            buyer_max -= cost                                        # their closing costs come out of what the end buyer leaves us
+            sources["buyer_paid_closing"] = -cost
     limits = [buyer_max - FEE_FLOOR]
     ask = 0.0
     for src in (deal, rec or {}):

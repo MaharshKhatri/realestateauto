@@ -319,7 +319,10 @@ def facts(text):
                           ("photos_available", r"(?:photos?|pictures?) (?:are |were )?(?:already )?(?:on ?line|attached|on (?:the )?listing|sent|current)"),
                           ("systems_condition", r"(?:roof|furnace|electrical|foundation|plumbing|HVAC|mechanicals)[^\n.!?]{0,130}\b(?:good|work|new|repair|leak|original|updated|bad)\w*[^\n.!?]{0,60}"),
                           ("walkthrough_access", r"(?:go check it out|walkthrough (?:is )?(?:open|available)|(?:any[ ]?time|monday|tuesday|wednesday|thursday|friday|saturday|sunday) (?:just needs|is (?:cool|good|fine)|after|works)|\b(?:lockbox|lock box)\b)"),
-                          ("title_issues", TITLE.pattern)):
+                          ("title_issues", TITLE.pattern),
+                          # 2026-12-12 (2515 S Hanna: "$130k price point, buyer to pay title fees"): closing costs moved onto us
+                          ("buyer_pays_closing", r"\bbuyer (?:to |would |will |must |needs to |has to )?pays? (?:all |the |for )?(?:title|closing|escrow)"
+                                                 r"(?: and (?:closing|escrow|recording))?(?: fees| costs)?\b")):
         m = re.search(pattern, text, re.I)
         if m and not (name == "title_issues" and re.search(r"\b(?:no|without)\s*$", text[:m.start()], re.I)):
             out[name] = m.group(0)
