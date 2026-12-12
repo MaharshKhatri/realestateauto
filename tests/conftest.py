@@ -565,3 +565,43 @@ def _pre_fee_floor_1211(request):
         pass
     yield
     mp.undo()
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _pre_v74_defaults(request):
+    """v7.4 (2026-12-12): a confirmed buyer who texts an e-mail gets the packet + a confirmation, a casual "Sure thing" gets one "Confirmed"
+    ask, a text the reservation refuses becomes [SMS-STUCK] (never an unhandled error), a cancelled scheduled reply records its decision and
+    orphans go back to the approval queue, ZeroBounce + the 85% free-quota caps + a permanent verifier cache, Hunter only for Columbus /
+    Detroit buyer companies, and the warm-deal listing / caller-name hooks. Older fixtures pin v7.3; tests/test_v74_* run the new rules."""
+    if request.module.__name__.rpartition(".")[2].startswith("test_v74_"):
+        yield
+        return
+    from engine import (ai_negotiator, caller_name, contact_enrichment, email_verifier, listing_intel, sms_negotiator, unanswered)
+    from engine import anthropic_dispo_brain
+    mp = pytest.MonkeyPatch()
+    mp.setattr(sms_negotiator, "PACKET_ON_EMAIL", False)
+    mp.setattr(sms_negotiator, "CONFIRM_NUDGE", False)
+    mp.setattr(sms_negotiator, "CONVERSATION_PRECHECK", False)
+    mp.setattr(ai_negotiator, "CANCEL_DECIDES", False)
+    mp.setattr(unanswered, "REQUEUE_ORPHANS", False)
+    mp.setattr(email_verifier, "QUOTA_CAPS", False)
+    mp.setattr(email_verifier, "TTL_SECONDS", 30 * 86400)
+    mp.setattr(email_verifier, "PROVIDERS", [p for p in email_verifier.PROVIDERS if p[0] != "zerobounce"])
+    mp.setattr(contact_enrichment, "HUNTER_BUYERS_ONLY", False)
+    mp.setattr(listing_intel, "ENABLED", False)
+    mp.setattr(caller_name, "ENABLED", False)
+    mp.setattr(anthropic_dispo_brain, "FMR_IN_TEASER", False)
+    mp.setattr(anthropic_dispo_brain, "TARGET_FLOOR_GUARD", False)
+    from engine import hot_reply_alerts
+    mp.setattr(hot_reply_alerts, "CONDITIONAL_ACCEPT", False)
+    try:
+        import importlib
+        from pathlib import Path
+        scripts = str(Path(__file__).resolve().parents[1] / "scripts")
+        if scripts not in sys.path:
+            sys.path.insert(0, scripts)
+        mp.setattr(importlib.import_module("national_autopilot"), "WARM_LEDGER_CHECK", False)
+    except Exception:                                                # noqa: BLE001
+        pass
+    yield
+    mp.undo()

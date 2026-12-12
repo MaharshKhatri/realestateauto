@@ -2331,6 +2331,7 @@ def _route(c: Ctx, decision: dict[str, Any], v: Validation, facts: dict[str, Any
 
 # -- sending what is due ---------------------------------------------------------------------------------------------------------------
 LIVE_CANCEL_QUEUES = True
+CANCEL_DECIDES = True              # v7.4: a cancelled scheduled draft records its own decision (pinned off for older fixtures)
 
 
 def _cancel(item: dict[str, Any], why: str, *, io: Any, now: datetime, idx: an.ThreadIndex, st: dict[str, Any], key: str, out: dict[str, int], pending_key: str = "ai_pending") -> None:
@@ -2345,6 +2346,10 @@ def _cancel(item: dict[str, Any], why: str, *, io: Any, now: datetime, idx: an.T
                               body_core=item.get("body") or None, extra={"action": item.get("action"), "intent": item.get("intent")})
     (st.get(pending_key) or {}).pop(key, None)
     log_event(st, now, rec, inb, str(item.get("intent") or "AMBIGUOUS"), "queued_for_operator", note=why)
+    if CANCEL_DECIDES:                    # v7.4: the decision moves on, so [UNANSWERED] never says "scheduled" about a cancelled draft
+        queued = llm_mode() not in LIVE_MODES or queue_live
+        an.decided(st, inb.message_id, "ai_cancelled_queued" if queued else
+                   ("superseded" if why.startswith("a newer message") else "ai_cancelled"), now)
     out["cancelled"] = out.get("cancelled", 0) + 1
 
 

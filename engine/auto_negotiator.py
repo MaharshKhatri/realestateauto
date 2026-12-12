@@ -367,6 +367,8 @@ def classify(inb: Inbound, *, track: str = "deal", state: str | None = None, sta
     if track == "partner":
         hit("BUYER_REPLY", "reply from a buyer / partner (Track 1)")
     conditional = re.sub(r"(?:need(?:s)? (?:to be )?|must be |wants? (?:it )?)?under contract before[^.!?]*|(?:walkthrough|showing) before (?:a |the )?contract", "", core, flags=re.I)
+    from engine import hot_reply_alerts as _hra                          # v7.4: "after we have an accepted offer" is a condition, not a contract
+    conditional = _hra.strip_conditional_accept(conditional)
     if _UNDER_CONTRACT.search(conditional) or (status or "") in ("under_contract", "sold", "dead"):
         hit("UNDER_CONTRACT", "under contract / pending / sold / attorney review / backup" + (f" (thread marked {status})" if status else ""))
     if _NO_ASSIGN.search(core):
@@ -1434,6 +1436,11 @@ def build_reply_message(inb: Inbound, body: str, account: Any, *, attachments=No
     return msg, mid
 
 
+# v7.4 (2026-12-12): our own "I'll step back / can't get to $X" closes the thread for the warm follow-up sweep.
+STEP_BACK = re.compile(r"(?i)step back for now|(?:i(?:'ll| will| am going to|'m going to) )(?:step back|pass)\b|can'?t get to \$|can'?t get (?:to|there) on|"
+                       r"(?:do|does)(?: not|n'?t) reach \$|more than (?:i|the house) can pay")
+
+
 def reply_log_entry(inb: Inbound, rec: dict[str, Any] | None, mid: str, subject: str, now: datetime, *, auto: bool, scenario: str = "") -> dict[str, Any]:
     na = _na()
     r = rec or {}
@@ -1446,7 +1453,10 @@ def log_reply(inb: Inbound, rec: dict[str, Any] | None, mid: str, subject: str, 
     """Append to chat3_send_log.json (atomic, locked): the operator's log of everything sent. A "Re:" reply is a warm send (no cold slot); the message also lands in
     Gmail Sent, which is what suppresses the Touch-2 bump (the operator-engaged test reads Sent)."""
     na = _na()
-    na._append_log(reply_log_entry(inb, rec, mid, subject, now, auto=auto, scenario=scenario), na.LOG_PATH)
+    entry = reply_log_entry(inb, rec, mid, subject, now, auto=auto, scenario=scenario)
+    if STEP_BACK.search(str(getattr(inb, "_sent_body", "") or "")):        # v7.4: no warm bump after we told them the number doesn't work
+        entry["stepped_back"] = True
+    na._append_log(entry, na.LOG_PATH)
     conversation.outbound_email(inb.sender, getattr(inb, "_sent_body", ""), kind=conversation_kind(scenario) if auto else "reply",
                                 mailbox=inb.mailbox, street=street_of(rec, inb), canonical=str((rec or {}).get("canonical_property_id") or ""),
                                 message_id=mid, now=now, automated=bool(auto))

@@ -1665,7 +1665,7 @@ def _hud_county(county_fips: Any) -> dict[str, Any] | None:
             _note(SRC_HUD, hit.code or "not_found")
             return None
         return hit.value
-    token = _secret("HUD_FMR_TOKEN")
+    token = _secret("HUD_FMR_TOKEN") or _secret("HUD_USER_API_TOKEN")   # v7.4: the SMS service env names it HUD_USER_API_TOKEN
     if not token:
         raise SourceError(SRC_HUD, "no_key")
     resp = _fetch(SRC_HUD, "GET", HUD_FMR.format(entity=f"{fips}99999"), headers={"Authorization": f"Bearer {token}"})

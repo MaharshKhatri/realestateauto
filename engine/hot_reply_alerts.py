@@ -31,9 +31,21 @@ def strip_boilerplate(text: str) -> str:
     return "\n".join(" ".join(_BOILERPLATE.sub(" ", ln).split()) for ln in str(text or "").splitlines()).strip()
 
 
+# v7.4 (2026-12-12): "we can show it after we have an accepted offer" is a condition the agent sets, never a contract.
+_CONDITIONAL_ACCEPT = re.compile(r"(?i)\b(?:after|once|until|till|when|whenever|if|before|unless|upon|pending)\s+(?:(?:we|you|they|i|the (?:seller|owner|buyer)s?)\s+)?"
+                                 r"(?:have|has|get|gets|receive|receives|obtain|reach|there(?:'s| is))\s+(?:an? |the )?accepted offer\b|"
+                                 r"\b(?:after|once|until|upon|with) (?:an? |the )?accepted offer\b")
+CONDITIONAL_ACCEPT = True
+
+
+def strip_conditional_accept(text: str) -> str:
+    """Remove "after / once / if we have an accepted offer" clauses (a condition, not a contract) before any under-contract reading."""
+    return _CONDITIONAL_ACCEPT.sub(" ", str(text or "")) if CONDITIONAL_ACCEPT else str(text or "")
+
+
 def classify_thread_status(text: str) -> str | None:
     """What a reply plainly says about the house, or None. Conservative: any hint that the deal may fall through or is back on the market means None."""
-    t = " ".join(strip_boilerplate(text).split())
+    t = " ".join(strip_conditional_accept(strip_boilerplate(text)).split())
     if not t or _NOT_UNDER_CONTRACT.search(t):
         return None
     if _UNDER_CONTRACT.search(t):

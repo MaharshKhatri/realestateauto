@@ -50,7 +50,22 @@ class Reply:
     offer_email: str = ""
     offer_price: int | None = None
     emailed: bool = False
+    packet_first: bool = False          # v7.4: e-mail the packet before the text, then confirm it in the text
+    nudge: bool = False                 # v7.4: the one "reply Confirmed" ask after a casual yes
 
+
+# v7.4 (Dec 12, 21:07Z [UNANSWERED]): a confirmed buyer who texts an e-mail address gets the packet by e-mail and a confirming text; a buyer
+# who answers the non-circumvention ask casually ("Sure thing") gets ONE "reply Confirmed" ask; the conversation gate is checked while the
+# text is chosen (it used to refuse only at the reservation point, after every fallback had been passed over, and the thread went silent).
+PACKET_ON_EMAIL = True
+CONFIRM_NUDGE = True
+CONVERSATION_PRECHECK = True
+CASUAL_YES = re.compile(r"^\W*(?:sure(?: thing)?|yes|yeah|yea|yep|yup|ok(?:ay)?|k|sounds good|absolutely|definitely|of course|for sure|"
+                        r"will do|i'?m in|interested|deal|agreed?|i agree|no problem|np|got it|perfect|great)\b[\s!.,\w']{0,40}$", re.I)
+CONFIRM_NUDGE_TEXT = "Great. Please reply with the single word Confirmed and I'll text you the address right away."
+CONFIRM_NUDGE_ALT = "Thanks. Just reply Confirmed and I'll send you the address right away."
+PACKET_SENT_TEXT = "Got it, the property details are in your inbox now. Let me know what you think once you've had a look."
+PACKET_PENDING_TEXT = "Got it, thanks. I'm putting the property details together and will email them to you shortly."
 
 STUCK_TEMPLATE_SEND = True                                       # v6.2c-4: a stuck thread gets a template text, never only an alert
 ANSWER_FIRST = True                                              # v6.8: answer their direct question first (fixtures before v6.8 pin it off)
@@ -178,7 +193,7 @@ def _answers_direct(body: str, inbound: str) -> bool:
     return any(q.search(inbound) and re.search(a, body, re.I) for q, a in checks)
 
 
-def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, full_deal=None):
+def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, full_deal=None, phone=""):
     deal = deal or {}
     full_deal = full_deal or deal                                      # v5.9: the ledger record (money fields) for the self-audit only
     evidence = [*(row["body"] for row in history if row["direction"] == "in"), inbound, str(facts), str(deal)]
@@ -187,9 +202,14 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
         return {brain._number(number, suffix) for number, suffix in re.findall(r"\$\s*([\d,]+(?:\.\d+)?)([km]?)", text, re.I)}
     allowed = set().union(*(prices(option) for option in reply.options))
     allowed.update(value for value in (reply.counter, reply.offer_price) if value)
-    fixed = reply.terms or reply.packet_email or reply.confirm_booking or reply.request_booking or reply.walkthrough_confirmed or reply.emailed
+    fixed = (reply.terms or reply.packet_email or reply.confirm_booking or reply.request_booking or reply.walkthrough_confirmed
+             or reply.emailed or getattr(reply, "nudge", False))
 
     def rejection(body, *, local=False):
+        if CONVERSATION_PRECHECK and phone and body:               # v7.4: the reservation point's conversation gate, read early
+            from engine import conversation
+            if convo := conversation.refused(conversation.may_send(phone, "sms", "reply", body, now=now, record_refusal=False)):
+                return "conversation: " + convo
         length = sms_copy.gsm_length(body)
         if length is None or not 0 < length <= 300 or sms_copy.segments(body) > 2:
             return "outside the 300-character, two-segment GSM-7 limit"
@@ -766,6 +786,13 @@ def _buyer(message, buyer, linked, deals):
             terms = matches_email
     if wants_confirmation and len(terms) != 1:
         return Reply(("Which deal were you confirming?", "Can you tell me which deal you're confirming?")), {}
+    if (CONFIRM_NUDGE and not wants_confirmation and len(terms) == 1 and CASUAL_YES.match(text.strip())
+            and not ledger.DECLINE.search(text) and not photo_packer.confirmed(terms[0], phone)):
+        nudged = terms[0].get("buyers", {}).get(phone, {}).get("confirm_nudge_at")
+        if nudged:                                                  # one ask per deal per buyer, never a loop
+            return None, {}
+        transport.bind(phone, terms[0]["id"], "buyer", phone)
+        return Reply((CONFIRM_NUDGE_TEXT, CONFIRM_NUDGE_ALT), terms[0]["id"], nudge=True), terms[0].get("facts", {})
     if (wants_confirmation or packet_requested or ledger.slot(text, now, outreach_policy.zone_for(scopes[0]) if scopes else None)) and len(terms) == 1:
         deal = terms[0]
     elif matches:
@@ -804,6 +831,8 @@ def _buyer(message, buyer, linked, deals):
         allowed = photo_packer.confirmed(deal, phone)
         if b.get("withdrawn") or deal.get("stage") in {"DEAD", "ASSIGNED_CLOSED"}:
             return None, {}
+        if allowed and PACKET_ON_EMAIL and given_email:              # v7.4: they gave the address the packet goes to: e-mail it, then confirm
+            return Reply((PACKET_SENT_TEXT,), key, packet_email=given_email[0].casefold(), packet_first=True), deal.get("facts", {})
         if allowed:
             booked = b.get("booked_slot")
             available = deal.get("sms_walkthrough_slot")
@@ -864,27 +893,28 @@ def _buyer(message, buyer, linked, deals):
 
 
 def _packet(gateway, message, deal_id, email):
+    """E-mail the photo / deal-sheet packet. -> "sent", "already" (this inbound's packet went before) or "" (nothing went)."""
     if not EMAIL.fullmatch(email) or gateway.ledger.is_suppressed(message.from_phone):
-        return
+        return ""
     deal = ledger.doc()["deals"].get(deal_id)
     phone = message.from_phone
     if not deal or deal.get("stage") in {"DEAD", "ASSIGNED_CLOSED"}:
-        return
+        return ""
     from engine.auto_negotiator import _na
     na = _na()
     if na.suppression_reason(email, gateway.clock()):
-        return
+        return ""
     unlocked = photo_packer.confirmed(deal, phone)
     files = photo_packer.build(deal, phone, gateway.clock(), photos=False)
     files += photo_packer.build(deal, phone, gateway.clock(), photos=True)
     files = list(dict.fromkeys(files))
     if not files:
-        return
+        return ""
     key = key_for(message) + "-packet"
     with transport.db(gateway.config.state_dir) as con:
         if not con.execute("INSERT OR IGNORE INTO desk_incoming VALUES(?,?,?,?,'reserved')",
                            (key, phone, "", gateway.clock().isoformat())).rowcount:
-            return
+            return "already"
     try:
         msg, _ = na.build_message(email, "Property details you requested" if unlocked else "Redacted property details",
                                   "Here are the property materials you asked me to send. - Maharsh", cold=False, attachments=files)
@@ -899,6 +929,33 @@ def _packet(gateway, message, deal_id, email):
         raise
     with transport.db(gateway.config.state_dir) as con:
         con.execute("UPDATE desk_incoming SET status='done' WHERE id=?", (key,))
+    return "sent"
+
+
+def _packet_first(gateway, message, reply, now):
+    """v7.4: send the packet before the text, so the text can truthfully say it is in their inbox."""
+    try:
+        status = _packet(gateway, message, reply.deal_id, str(reply.packet_email).lower())
+    except Exception as exc:                                        # noqa: BLE001 - an uncertain send is never claimed as sent
+        LOGGER.warning("sms: packet e-mail failed (%s)", type(exc).__name__)
+        status = ""
+    if status in ("sent", "already"):
+        reply.emailed = True
+        try:                                                        # the texted address is now this buyer's known e-mail on the deal
+            with desk_state.edit(ledger.path(), {"deals": {}}) as doc:
+                buyer = ((doc["deals"].get(reply.deal_id) or {}).get("buyers") or {}).get(message.from_phone)
+                if isinstance(buyer, dict) and not buyer.get("email"):
+                    buyer["email"] = str(reply.packet_email).lower()
+        except Exception:                                           # noqa: BLE001
+            LOGGER.warning("sms: could not record the buyer's e-mail")
+        return
+    reply.options = (PACKET_PENDING_TEXT,)
+    try:
+        desk_alerts.emit("PACKET-NEEDED", str(reply.deal_id),
+                         f"A confirmed buyer (...{message.from_phone[-4:]}) gave an e-mail for the packet on deal {reply.deal_id}, and no packet "
+                         "could be built or sent. Send the photos and deal sheet by hand.")
+    except Exception:                                               # noqa: BLE001
+        LOGGER.warning("sms: PACKET-NEEDED alert failed")
 
 
 def _booking(gateway, message, reply):
@@ -1103,16 +1160,31 @@ def _handle(gateway, envelope, trace):
         private = {"street", "agent_email", "sms_walkthrough_slot"}
         context = {k: context[k] for k in allowed_fields if k in context and (not is_buyer or k not in private)}
         body = gateway.ledger.sent_body(key) or gateway.ledger.sent_body(key + "-retry")
+        if not body and getattr(reply, "packet_first", False) and reply.packet_email:
+            _packet_first(gateway, message, reply, gateway.clock())
         if not body:
             body = _choose(reply, history, facts if disclose else {}, gateway.clock(), inbound=message.text,
-                           deal=context, buyer=is_buyer, full_deal=full_deal)
+                           deal=context, buyer=is_buyer, full_deal=full_deal, phone=phone if CONVERSATION_PRECHECK else "")
         if not body:
             trace["why"] = "every drafted answer was refused by the copy checks"
             return
-        status, provider_id = transport.send_reply(gateway, message, body, key=key)
+        from engine.sms_gateway import SMSDuplicate
+        try:
+            status, provider_id = transport.send_reply(gateway, message, body, key=key)
+        except SMSDuplicate as exc:                                # v7.4: a refusal at the reservation point is an answer, never a crash
+            if not CONVERSATION_PRECHECK:
+                raise
+            from engine import text_rules
+            text_rules.sms_stuck(full_deal, message.text, [f"reservation refused the text: {exc}"], gateway.clock())
+            trace["why"] = f"the text was refused at send time ({str(exc)[:80]}); [SMS-STUCK] sent to the operator"
+            return
         trace.update(body=body if status in {"sent", "queued", "accepted", "delivered", "sending"} else "", why=f"send {status}")
         if status != "sent" or not reply.deal_id:
             return
+        if getattr(reply, "nudge", False):
+            with desk_state.edit(ledger.path(), {"deals": {}}) as doc:
+                b = doc["deals"].get(reply.deal_id, {}).setdefault("buyers", {}).setdefault(phone, {"contact": phone})
+                b["confirm_nudge_at"] = gateway.clock().isoformat()
         if reply.terms or reply.counter:
             with desk_state.edit(ledger.path(), {"deals": {}}) as doc:
                 current = doc["deals"][reply.deal_id]
@@ -1130,7 +1202,7 @@ def _handle(gateway, envelope, trace):
             _human_action(reply.deal_id, key, "Seller callback", message, gateway.clock())
         if reply.request_booking or reply.confirm_booking:
             _booking(gateway, message, reply)
-        if reply.packet_email:
+        if reply.packet_email and not getattr(reply, "packet_first", False):
             _packet(gateway, message, reply.deal_id, str(reply.packet_email).lower())
         if is_buyer:
             brain.handoff_contract(reply.deal_id, phone, gateway.clock())

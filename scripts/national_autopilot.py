@@ -5137,7 +5137,7 @@ HOOK_MODULES = ("engine/ceo_negotiator.py", "engine/ceo_research_tools.py", "eng
                 "engine/money_sheet.py", "engine/desk_digest.py", "engine/money_safety.py", "engine/call_transcripts.py",
                 "engine/buyer_targets.py", "engine/unsent_drafts.py", "engine/unanswered.py",
                 "engine/routine_ingest.py", "engine/reply_teasers.py", "engine/buyer_shortlist.py", "engine/salvage.py",
-                "engine/dispo_ladder.py", "engine/reverse_wholesale.py")
+                "engine/dispo_ladder.py", "engine/reverse_wholesale.py", "engine/listing_intel.py", "engine/caller_name.py")
 HOOKS: dict[str, dict[str, Any]] = {
     "brain_30m": {"regime": "business", "every": 30},
     "emd_check": {"regime": "business", "every": 60},
@@ -5160,6 +5160,8 @@ HOOKS: dict[str, dict[str, Any]] = {
     "buyer_shortlist": {"regime": "business", "every": 5},      # v6.5: warm-deal shortlists, pre-warm, acceptance first wave, [BUYER-SLA]
     "salvage": {"at": ((9, 30),)},
     "reverse_wholesale": {"regime": "any", "every": 15},       # v7.1: buy boxes -> registry, locked demand, reverse markets, deal["reverse"]
+    "listing_intel": {"regime": "business", "every": 60},       # v7.4: warm deals: listing status, online photos, value / rent evidence, HUD FMR
+    "caller_name": {"regime": "business", "every": 60},         # v7.4: Telnyx caller name for confirmed buyer phones with no name
     "dispo_ladder": {"regime": "any", "every": 30},             # v6.9: deadline-aware buyer price ladder, [DEAL-AT-RISK], comps backfill                              # v6.6 Part E: the daily salvage pass (any day, inside reply hours)
 }
 STRATEGY_WINDOW = timedelta(minutes=90)
@@ -5279,6 +5281,20 @@ def _warm_followup_body(rec: dict[str, Any], bump_num: int, state: str, account:
     return with_principal_line(body, account)
 
 
+WARM_LEDGER_CHECK = True
+
+
+def _ledger_dead_streets() -> set[str]:
+    """Normalized streets of every DEAD deal in the deal ledger (v7.4). An unreadable ledger blocks nothing here (the other gates still run)."""
+    try:
+        from engine import deal_ledger
+        deals = (deal_ledger.doc() or {}).get("deals") or {}
+    except Exception:  # noqa: BLE001
+        return set()
+    return {normalize_street(d.get("street")) for d in deals.values()
+            if isinstance(d, dict) and str(d.get("stage") or "").upper() == "DEAD" and normalize_street(d.get("street"))}
+
+
 def pick_warm_followup(
     st: dict[str, Any],
     queue: list[dict[str, Any]],
@@ -5317,12 +5333,16 @@ def pick_warm_followup(
         human_only = set((an_st.get("ai_human_only") or {}).keys())
     except Exception:  # noqa: BLE001
         human_only = set()
+    dead_streets = _ledger_dead_streets() if WARM_LEDGER_CHECK else set()
     candidates: list[tuple[float, dict[str, Any], Account]] = []
     for tkey, recs in threads.items():
         recs_sorted = sorted(recs, key=lambda x: x["_ts"])
         last = recs_sorted[-1]
         if str(last.get("status") or "") in ("sending", "ambiguous"):
             continue
+        if WARM_LEDGER_CHECK and (any(r.get("stepped_back") for r in recs_sorted)
+                                  or (normalize_street(last.get("street")) and normalize_street(last.get("street")) in dead_streets)):
+            continue                                                       # v7.4: we stepped back, or the deal ledger says DEAD
         age = now_utc - last["_ts"]
         if age < min_wait or age > max_age:
             continue

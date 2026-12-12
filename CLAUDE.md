@@ -3817,3 +3817,43 @@ pytest                                      # tests
     $5K then $2.5K then $1K. `reverse_wholesale.fee_for` aims for 8% of the buyer's number, $1,000-$10,000.
   - `python -m engine.buy_box --parse "<text>" | --stats`, `python -m engine.buyer_relationships --due | --tiers`,
     `python -m engine.reverse_wholesale --demand | --markets | --tick [--dry-run]`.
+- **v7.4 saved data APIs + two live stragglers, 2026-12-12** (`tests/test_v74_api_wiring.py`, `tests/test_v74_buyer_texts.py`; older fixtures pinned by
+  conftest `_pre_v74_defaults`). Code is frozen 5-7 days after this release (operator).
+  - **Free-quota counter** (`engine/api_quota.py`, key `free_quota` in data/brain/api_ledger.json under the Anthropic ledger's lock): every free / trial
+    data API is claimed BEFORE the call and stops at 85% of its plan (ZeroBounce 100 / month, MillionVerifier 100, Emailable 83 left = cap 70, Hunter 28
+    left = 23, RealtyAPI 250 / month, ZillAPI 100, ATTOM trial 100, Telnyx caller name 60, HUD 10,000); `API_QUOTA_<PROVIDER>` overrides (0 = off); an
+    unreadable ledger spends nothing. `python -m engine.api_quota --status`.
+  - **E-mail verification**: ZeroBounce (US endpoint) is first in `email_verifier.PROVIDERS`; ZeroBounce, MillionVerifier and Emailable are asked only while
+    their counter has room (`ALLOWANCE`, `QUOTA_CAPS`); verdicts are cached for good (`TTL_SECONDS` = inf; `EMAIL_VERIFY_TTL_DAYS` sets an age). The VM's
+    `EMAIL_VERIFY_ORDER` = zerobounce,millionverifier,emailable,myemailverifier,campaignkit. Hunter (`contact_enrichment.HUNTER_BUYERS_ONLY`) only in
+    `find_company_contact` for Columbus / Detroit metro buyer companies (`hunter_market`); listing-agent lookups never use it.
+  - **Listing evidence on warm deals** (`engine/listing_intel.py`, hook `listing_intel` hourly in business hours, 3 deals a run, each re-checked after 72 h,
+    answers cached 3 days): RealtyAPI -> ZillAPI -> RentCast (`/avm/value`, the shared 45-a-month counter, never past 42) -> ATTOM, each asked only for what
+    the earlier ones left unknown (status, photos, value). Writes `deal["listing_intel"]` (status, active, photo count, value, rent, list price, up to 6
+    address-free comps), `deal["photos_online"]` at 3+ photos (so nothing asks the agent for photos) and `deal["hud_fmr"]` (ZIP + bedrooms). A listing that
+    now reads sold / pending / off market raises one throttled [LISTING-STATUS]. Evidence only: no ceiling, offer or buyer price moves, nothing is sent.
+    Cold queue items are never looked up (the plans hold a few hundred calls a month). The HUD token is read as HUD_FMR_TOKEN or HUD_USER_API_TOKEN.
+    The no-address reply teaser adds "HUD Fair Market Rent there is about $X a month for a N-bedroom." (`anthropic_dispo_brain.fmr_line`; never in a
+    buy-box-only state).
+  - **Caller name** (`engine/caller_name.py`, hook hourly in business hours, 5 a run): one Telnyx caller-name lookup per buyer phone on a deal that is
+    confirmed / committed / qualified and has no name, company or LLC on record; never a seller, a listing agent or a stopped number (an unreadable stop
+    list = no lookup); cached 180 days in state/caller_name.db; the name goes on the buyer's ledger row (`caller_name`, source telnyx_cnam). Last 4
+    digits in logs.
+  - **Buyer texts** (`engine/sms_negotiator.py`): a confirmed buyer who texts an e-mail address gets the packet e-mailed FIRST, then "Got it, the property
+    details are in your inbox now..." (`PACKET_ON_EMAIL`; if the packet can't go: "I'm putting the property details together..." + [PACKET-NEEDED]); a
+    casual yes ("Sure thing", `CASUAL_YES`) to the non-circumvention ask gets ONE "reply with the single word Confirmed" (`CONFIRM_NUDGE`, stamped
+    `confirm_nudge_at`; a second casual yes gets nothing); the conversation gate is checked while drafting (`CONVERSATION_PRECHECK`), and a text the
+    reservation still refuses (`SMSDuplicate`) becomes [SMS-STUCK] instead of an unhandled error (Dec 12: two buyers' texts failed 4 tries each and only
+    the SLA alert saw them).
+  - **Stuck scheduled replies**: a scheduled e-mail reply cancelled at send time now records its own decision (`ai_negotiator.CANCEL_DECIDES`:
+    ai_cancelled_queued / ai_cancelled / superseded), and the runner's [UNANSWERED] scan (`unanswered.REQUEUE_ORPHANS`, never the read-only CLI) puts
+    every older "ai_scheduled" message with no pending item and no approval row back in the approval queue once (Dec 12: five pool replies sat
+    "scheduled but not sent"; each had failed its send-time conversation gate before v7.3 and was never queued).
+  - **Health ping**: `python scripts/api_health.py [--free-only] [--only a,b]` prints `<provider> ok|error` only (free account endpoints for ZeroBounce,
+    MillionVerifier, Emailable, Hunter, HUD, Telnyx; one counted landmark lookup for RealtyAPI, ZillAPI, RentCast, ATTOM).
+  - **Deal-desk root causes** (`tests/test_v74_deal_thread_fixes.py`): the warm follow-up sweep (`national_autopilot.pick_warm_followup`,
+    `WARM_LEDGER_CHECK`) skips a thread whose deal is DEAD in the deal ledger or where our own reply stepped back (`auto_negotiator.STEP_BACK`:
+    "step back for now", "I'll pass", "can't get to $"; `log_reply` stamps `stepped_back` on the send record); "after / once / if we have an
+    accepted offer" is a condition, never under contract (`hot_reply_alerts.strip_conditional_accept`, also in the reply classifier); and
+    `anthropic_dispo_brain._target_price` never prices a buyer under the seller's floor + fee (`TARGET_FLOOR_GUARD`: a listing with no ask had
+    fallen back to the seller-side opening rung). A packet e-mailed to a texted address records it as that buyer's e-mail on the deal.

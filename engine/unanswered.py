@@ -78,7 +78,32 @@ DECISION_REASONS = {
     "ai_escalated": ("escalated to the operator (READY-TO-SIGN / CALL-REQUIRED / REVIEW)", "scripts/mail_hub.py --approvals list"),
     "ai_budget_held": ("AI budget: template draft held", "scripts/mail_hub.py --approvals list"),
     "ai_budget_auto": ("AI budget: template reply scheduled", "scripts/mail_hub.py --approvals list"),
+    "ai_cancelled_queued": ("scheduled draft cancelled at send time: queued for approval", "scripts/mail_hub.py --approvals list"),
+    "ai_cancelled": ("scheduled draft cancelled at send time: nothing was sent", "scripts/mail_hub.py --inbox --days 2   then --reply"),
+    "orphan_requeued": ("scheduled draft was cancelled with no approval row: queued for approval now", "scripts/mail_hub.py --approvals list"),
 }
+
+# v7.4 (Dec 12: five pool replies sat "reply scheduled but not sent" for hours): a draft cancelled at send time before v7.3 left the
+# decision "ai_scheduled", no pending item and no approval row, and the message was marked processed, so nothing ever revisited it. The
+# runner's scan (never the read-only CLI) queues each such message for approval once. Nothing is sent from here.
+REQUEUE_ORPHANS = True
+ORPHAN_AFTER = timedelta(minutes=30)
+ORPHAN_REASON = "a scheduled reply was cancelled at send time and never queued: review the draft"
+
+
+def orphan_scheduled(inb: Any, *, approvals: list[dict[str, Any]], an_state: dict[str, Any], now: datetime) -> bool:
+    """True for a message the engine scheduled a reply to that is neither pending nor in the approval queue (any status)."""
+    mid = getattr(inb, "message_id", "") or ""
+    if not mid:
+        return False
+    dec = (an_state.get("decisions") or {}).get(mid) or {}
+    when = _parse(dec.get("ts"))
+    if dec.get("what") != "ai_scheduled" or when is None or now - when < ORPHAN_AFTER:
+        return False
+    for lane in ("ai_pending", "pending"):
+        if any((row or {}).get("message_id") == mid for row in (an_state.get(lane) or {}).values()):
+            return False
+    return not any(item.get("message_id") == mid for item in approvals)
 
 
 # -- reasons -------------------------------------------------------------------------------------------------------------------------
@@ -396,7 +421,7 @@ def read_mailboxes(io: Any, days: int, idx: Any, *, deadline: float | None = Non
     return sent_by, inbound_by, errors
 
 
-def scan(now: datetime | None = None, *, io: Any = None, days: int = LOOKBACK_DAYS) -> tuple[list[Row], list[str]]:
+def scan(now: datetime | None = None, *, io: Any = None, days: int = LOOKBACK_DAYS, repair: bool = False) -> tuple[list[Row], list[str]]:
     """Every unanswered human reply on a known thread, oldest first, plus read errors (mailbox: exception name)."""
     from engine import auto_negotiator as an
     now = _utc(now or datetime.now(timezone.utc))
@@ -446,6 +471,14 @@ def scan(now: datetime | None = None, *, io: Any = None, days: int = LOOKBACK_DA
                 if got is None:
                     continue
                 reason, cmd = got
+                if repair and REQUEUE_ORPHANS and orphan_scheduled(m, approvals=approvals, an_state=an_state, now=now):
+                    try:
+                        approvals.append(an.queue_for_approval(
+                            m, an.Verdict("AMBIGUOUS", False, [ORPHAN_REASON], an.core_text(m.text)), rec, io=io, now=now, mode="iron",
+                            state=(rec or {}).get("state")))
+                        reason, cmd = DECISION_REASONS["orphan_requeued"]
+                    except Exception as exc:                          # noqa: BLE001 - the scan still reports the row
+                        LOGGER.warning("orphan requeue failed: %s", type(exc).__name__)
                 if folder == "spam":
                     reason += " (in Spam)"
                 rows.append(Row(key=f"email:{m.message_id or (mb + ':' + str(m.uid))}", channel="email", mailbox=mb,
@@ -631,7 +664,7 @@ def tick(now: datetime) -> dict[str, int]:
     """Runner hook (every 10 minutes): 8 AM-8 PM ET, every day."""
     if not watching(now):
         return {"unanswered": 0, "alerted": 0}
-    rows, errors = scan(now)
+    rows, errors = scan(now, repair=True) if REQUEUE_ORPHANS else scan(now)
     n = alert(rows, now)
     try:
         _count_path().parent.mkdir(parents=True, exist_ok=True)

@@ -560,6 +560,9 @@ def discover(deal,now):
     return {"verified":sum(c["email_verdict"]=="SAFE_TO_EMAIL" for c in contacts),"cost":cost,"model":model}
 
 
+TARGET_FLOOR_GUARD = True
+
+
 def _target_price(deal, now):
     facts = deal.get("facts") or {}
     under = deal.get("underwriting") or {}
@@ -576,6 +579,8 @@ def _target_price(deal, now):
         return int(floor + fee)
     from engine.sms_negotiator import _counter
     offer = _counter(deal, "", now)
+    if TARGET_FLOOR_GUARD and floor:                                       # v7.4: a buyer price under the seller's floor + fee can't close
+        return int(max(offer or 0, floor) + fee)
     return int(offer + fee) if offer else None
 
 
@@ -817,6 +822,22 @@ def _product(deal):
     return "2-4 unit" if units and units >= 2 else "single-family"
 
 
+FMR_IN_TEASER = True
+
+
+def fmr_line(deal):
+    """v7.4: one public rent fact for rental buyers: HUD's Fair Market Rent for the deal's ZIP and bedroom count (listing_intel stores it
+    as deal["hud_fmr"]). Empty when unknown. Only on the full teaser: buy-box-only states never get a figure."""
+    fmr = deal.get("hud_fmr") if FMR_IN_TEASER and isinstance(deal.get("hud_fmr"), dict) else None
+    try:
+        rent, beds = int(float(fmr["rent"])), int(fmr["beds"])
+    except (TypeError, KeyError, ValueError):
+        return ""
+    if rent <= 0 or beds <= 0:
+        return ""
+    return f"HUD Fair Market Rent there is about ${rent:,} a month for a {beds}-bedroom. "
+
+
 def reply_teaser_body(deal, price):
     """v6.2c-2 item 3: the no-address teaser that goes to the top matched buyers when a listing agent replies: city, beds / baths and a
     $25K band. A buy-box-only state (Michigan, Alabama: no street, price or photo in buyer marketing) gets the buy-box question instead."""
@@ -841,6 +862,7 @@ def reply_teaser_body(deal, price):
     what = f"a {_product(deal)} as-is deal in {photo_packer.market_label(deal)}" + (f" ({', '.join(size)})" if size else "")
     band = price_band(price) if price else ""
     return (f"Hi there,\n\nI'm looking for the right buyer for {what}" + (f", target price in the {band} range" if band else "") + ". "
+            + fmr_line(deal) +
             'Reply "Confirmed" if you will work through Khatri Acquisitions and will not contact the seller or listing agent directly. '
             "I can then share the address, photos and details.\n\n" + teaser_footer())
 

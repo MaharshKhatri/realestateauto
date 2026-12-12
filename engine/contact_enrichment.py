@@ -662,6 +662,7 @@ class _Run:
     pages: int = 0
     robots: int = 0
     refused: set[str] = field(default_factory=set)              # sites (registrable domains) that refused a reader in this lookup
+    hunter_ok: bool = True                                      # v7.4: Hunter only for Columbus / Detroit LLC buyer domains (HUNTER_BUYERS_ONLY)
     verifier_down: bool = False                                 # the verifier is down (engine.free_lead_sourcing.verifier_down): nothing
                                                                 # more found in this lookup could be verified, so no more paid steps
 
@@ -749,13 +750,35 @@ def _ready(provider: str, run: _Run) -> str | None:
 # ======================================================================================================================================
 # providers (every request goes through free_lead_sourcing._http, the one seam tests replace)
 # ======================================================================================================================================
+# v7.4 (operator 2026-12-12: 28 Hunter credits left): Hunter's Domain Search / Email Finder only for LLC cash-buyer domains in the
+# Columbus and Detroit metros, inside an 85% counter (engine/api_quota). Agent lookups use the free roster sites, Serper and Tavily.
+HUNTER_BUYERS_ONLY = True
+HUNTER_CITIES = frozenset({"columbus", "detroit", "dearborn", "dearborn heights", "warren", "redford", "southfield", "hamtramck",
+                           "highland park", "inkster", "eastpointe", "harper woods", "grandview heights", "whitehall", "reynoldsburg",
+                           "gahanna", "westerville", "hilliard", "grove city", "dublin", "bexley", "upper arlington"})
+
+
+def hunter_market(city: str | None) -> bool:
+    return str(city or "").split(",")[0].strip().casefold() in HUNTER_CITIES
+
+
 def _hunter(run: _Run, path: str, params: dict[str, Any]) -> dict[str, Any] | None:
     ck = f"hunter:{path}:" + json.dumps(params, sort_keys=True).lower()       # free_lead_sourcing._hunter_get's key: one cache for both
     hit = fls._cached(ck, run.now)
     if hit is not None:
         return hit if isinstance(hit, dict) else None
+    if HUNTER_BUYERS_ONLY and not run.hunter_ok:
+        run.note("hunter_scoped")
+        return None
     key = _ready("hunter", run)
-    if not key or not _credits_ok("hunter", run) or not _claim("hunter", run):
+    if not key or not _credits_ok("hunter", run):
+        return None
+    if HUNTER_BUYERS_ONLY:
+        from engine import api_quota
+        if not api_quota.claim("hunter", run.now):
+            run.note("hunter_quota")
+            return None
+    if not _claim("hunter", run):
         return None
     try:
         resp = fls._http("GET", f"{fls.HUNTER_BASE}/{path}", params=params, timeout=run.timeout(fls.HTTP_TIMEOUT),
@@ -1229,6 +1252,7 @@ def find_agent_email(name: str, *, brokerage: str | None = None, office_domain: 
     learned from another listing of the same brokerage); `free_only` stops after the free roster step (no paid search: the refill's paid
     lookups for this run are used up). Never raises; an unexpected error is a reason code ("error:<Exception>")."""
     run = _Run(fls._aware(now), bool(dry), provider_caps())
+    run.hunter_ok = False                                           # v7.4: Hunter is kept for buyer domains (HUNTER_BUYERS_ONLY)
     pool = _Pool(run, exclude)
     wants_phone = (normalize_phone(phone) is None) if want_phone is None else bool(want_phone)
     if not run.dry and want_email and not wants_phone and _verifier_down():
@@ -1470,6 +1494,7 @@ def find_company_contact(company: str, *, person: str | None = None, domain: str
     that doesn't read as an organization is refused unless `domain` is given. Tavily only with CONTACT_ENRICHMENT_TAVILY_COMPANIES=on.
     Never raises."""
     run = _Run(fls._aware(now), bool(dry), provider_caps())
+    run.hunter_ok = hunter_market(city)                             # v7.4: Columbus / Detroit buyer domains only
     pool = _Pool(run, exclude)
     if not run.dry and want_email and not want_phone and _verifier_down():
         _mark_verifier_down(run)                                    # nothing found now could be verified: no paid step is bought

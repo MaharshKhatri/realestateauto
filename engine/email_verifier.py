@@ -41,7 +41,16 @@ INVALID = "INVALID_BLOCKED"
 FAIL_CLOSED = "UNVERIFIED_FAIL_CLOSED"
 
 CACHE_PATH = Path(__file__).resolve().parent.parent / "state" / "email_verify_cache.db"
-TTL_SECONDS = 30 * 86400
+# v7.4 (operator): verdicts are kept for good (a bounce is recorded on its own lists); EMAIL_VERIFY_TTL_DAYS sets a finite age if wanted.
+def _ttl() -> float:
+    raw = os.environ.get("EMAIL_VERIFY_TTL_DAYS", "").strip()
+    try:
+        return float(raw) * 86400 if raw else float("inf")
+    except ValueError:
+        return float("inf")
+
+
+TTL_SECONDS = _ttl()
 TIMEOUT = 15
 
 MEV = "myemailverifier"
@@ -257,7 +266,39 @@ def _millionverifier(email: str, key: str) -> Answer:
     return Answer(classify_millionverifier(d), millionverifier_raw(d))
 
 
+# v7.4: ZeroBounce (US endpoint, 100 free a month) first in the operator's waterfall: ZeroBounce -> MillionVerifier -> Emailable.
+ZB_URL = "https://api-us.zerobounce.net/v2/validate"
+ZB_INVALID = {"invalid", "spamtrap", "abuse", "do_not_mail"}
+
+
+def classify_zerobounce(d: dict) -> str:
+    err = str(d.get("error") or "").strip()
+    if err:
+        if re.search(r"credit", err, re.I):
+            raise OutOfCredits("zerobounce reports no credits")
+        raise ProviderError("zerobounce error")
+    status = str(d.get("status") or "").strip().lower()
+    if status == "valid":
+        return SAFE
+    if status in ZB_INVALID:
+        return INVALID
+    if status in {"catch-all", "catch_all", "unknown"}:
+        return CATCH_ALL
+    raise ProviderError(f"unrecognised status {status!r}")
+
+
+def zerobounce_raw(d: dict) -> str:
+    status = str(d.get("status") or "").strip().lower()
+    return "unknown" if status == "unknown" else status.replace("_", "-")
+
+
+def _zerobounce(email: str, key: str) -> Answer:
+    d = _get_json(_send("zerobounce", "get", ZB_URL, params={"api_key": key, "email": email, "ip_address": ""}))
+    return Answer(classify_zerobounce(d), zerobounce_raw(d))
+
+
 PROVIDERS: list[tuple[str, str, Callable[[str, str], Answer]]] = [
+    ("zerobounce", "ZEROBOUNCE_API_KEY", _zerobounce),
     (MEV, "MEV_API_KEY", _mev),
     ("emailable", "EMAILABLE_API_KEY", _emailable),
     ("campaignkit", "CAMPAIGNKIT_API_KEY", _campaignkit),
@@ -349,7 +390,25 @@ def _millionverifier_allowed() -> bool:
         return False
 
 
-ALLOWANCE: dict[str, Callable[[], bool]] = {"millionverifier": _millionverifier_allowed}
+def _quota(name: str) -> Callable[[], bool]:
+    """v7.4: a free-plan provider is asked only while its 85% counter has room (engine/api_quota, claimed before the call)."""
+    def allowed() -> bool:
+        if not QUOTA_CAPS:
+            return True
+        from engine import api_quota
+        return api_quota.claim(name)
+    return allowed
+
+
+QUOTA_CAPS = True                       # v7.4 (pinned off for older fixtures)
+
+
+def _mv_allowed() -> bool:
+    return _millionverifier_allowed() and _quota("millionverifier")()
+
+
+ALLOWANCE: dict[str, Callable[[], bool]] = {"millionverifier": _mv_allowed, "zerobounce": _quota("zerobounce"),
+                                            "emailable": _quota("emailable")}
 
 
 # The cache file is shared with whatever else runs on the machine: a sender still running older code (between a code-only sync and its

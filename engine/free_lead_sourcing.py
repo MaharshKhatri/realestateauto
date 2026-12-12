@@ -1498,6 +1498,9 @@ def _hunter_get(path: str, params: dict[str, Any], now: datetime | None = None) 
     hit = _cached(ck, now)
     if hit is not None:
         return hit
+    from engine import contact_enrichment as _ce                # v7.4: Hunter is kept for Columbus / Detroit buyer domains
+    if _ce.HUNTER_BUYERS_ONLY:
+        return None
     if not claim("hunter", provider_caps()["hunter"], now):
         return None
     try:
