@@ -1170,7 +1170,8 @@ class ComplianceLedger:
                 )
             db.execute(
                 """UPDATE inbound SET burst_event=event_id, handoff_status='processing',
-                   handoff_started_at=?, handoff_error=NULL WHERE provider=? AND event_id=?""",
+                   handoff_started_at=?, handoff_error=NULL,
+                   handoff_attempts=COALESCE(CAST(handoff_attempts AS INTEGER), 0) + 1 WHERE provider=? AND event_id=?""",
                 (stamp, message.provider, key),
             )
             rows = db.execute(

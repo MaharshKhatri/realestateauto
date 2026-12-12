@@ -1165,7 +1165,9 @@ def send_reply(gateway, message, body, *, key, sleep=time.sleep):
                 # v6.8: a reply key a local gate refused earlier (status rejected / failed, nothing at the provider) is freed too;
                 # it held every retry of that inbound for the whole slot wait ("reply budget slot temporarily busy").
                 # Recover a crash between the campaign reservation and the gateway reservation.
-                con.execute("DELETE FROM desk_sms WHERE id=? AND status='reserved'", (key,))
+                # 2026-12-12: the DELETE kept "AND status='reserved'", so a 'rejected' / 'failed' row was never freed and every retry of
+                # that reply waited out the slot and failed ("reply budget slot temporarily busy") for good (Pearson, Speckert).
+                con.execute("DELETE FROM desk_sms WHERE id=? AND status=?", (key, reservation["status"]))
                 con.execute("DELETE FROM desk_sms_attempt WHERE id=?", (key,))
         if time.monotonic() >= deadline:
             raise RuntimeError("SMS reply budget slot temporarily busy")

@@ -146,10 +146,18 @@ def test_alert_throttle_a_landline_only_buyer_takes_no_shortlist_slot(monkeypatc
 
 
 def test_a_failing_text_handoff_stops_after_four_tries(tmp_path):
-    from datetime import datetime, timezone
+    import sqlite3
+    from datetime import datetime, timedelta, timezone
     from engine import sms_gateway
-    led = sms_gateway.ComplianceLedger(tmp_path / "l.db") if hasattr(sms_gateway, "ComplianceLedger") else None
-    if led is None:
-        return
-    src = open(sms_gateway.__file__).read()
-    assert "AND COALESCE(CAST(handoff_attempts AS INTEGER), 0) < ?" in src and sms_gateway.MAX_HANDOFF_ATTEMPTS == 4
+    led = sms_gateway.ComplianceLedger(tmp_path / "l.db")
+    with led._db() as db:
+        pass
+    con = sqlite3.connect(tmp_path / "l.db")
+    old = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    for ev, tries in (("e-fresh", "1"), ("e-spent", str(sms_gateway.MAX_HANDOFF_ATTEMPTS))):
+        con.execute("INSERT INTO inbound(provider,event_id,message_id,from_phone,to_phone,text,received_at,media_json,handoff_status,"
+                    "created_at,handoff_attempts) VALUES ('telnyx',?,?,'+13805550199','+15135550100','hi',?,'[]','failed',?,?)",
+                    (ev, ev, old, old, tries))
+    con.commit()
+    assert [r["event_id"] for r in led.pending_handoffs()] == ["e-fresh"]
+    assert sms_gateway.MAX_HANDOFF_ATTEMPTS == 4
