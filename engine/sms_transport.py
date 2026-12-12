@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from engine import deal_ledger, desk_alerts, desk_state, free_lead_sourcing as sourcing, national_dnc, outreach_policy, sms_copy
+from engine import carrier_lookup, deal_ledger, desk_alerts, desk_state, free_lead_sourcing as sourcing, national_dnc, outreach_policy, sms_copy
 from engine.sms_gateway import (
     OPT_OUT_TEXT, ComplianceLedger, ProviderError, SMSContact, SMSGateway, SMSGatewayConfig, SMSError,
     classify_inbound_text,
@@ -167,6 +167,29 @@ def texted_us(gateway, phone) -> bool:
             return con.execute("SELECT 1 FROM inbound WHERE from_phone=? AND received_at>=? LIMIT 1", (phone, since)).fetchone() is not None
     except Exception:                                                # noqa: BLE001
         return False
+
+
+def landline_first_text(gateway, phone, now) -> bool:
+    """2026-12-12: before the FIRST text to a number (never texted by us, never texted us), one cached Telnyx line-type lookup. A fixed
+    line goes on the stop list ("carrier lookup: landline") and the text is skipped. Anything else, or no answer, = send as before."""
+    if not carrier_lookup.enabled() or texted_us(gateway, phone):
+        return False
+    digits = deal_ledger.digits(phone)
+    try:
+        with gateway.ledger._db() as con:
+            sent = con.execute("SELECT 1 FROM outbound WHERE to_phone IN (?,?,?) LIMIT 1",
+                               (phone, digits, "+1" + digits)).fetchone()
+    except Exception:                                                # noqa: BLE001
+        sent = None
+    if sent:
+        return False
+    if not carrier_lookup.is_landline(carrier_lookup.line_type(phone, now, gateway.config.state_dir)):
+        return False
+    try:
+        gateway.ledger.suppress(phone, reason="carrier lookup: landline", source="carrier_lookup", now=now)
+    except Exception:                                                # noqa: BLE001
+        LOGGER.warning("carrier lookup: could not record a landline")
+    return True
 
 
 def delivery(event, gateway):
@@ -944,6 +967,8 @@ def send_program_text(gateway, phone, body, key, now, zone, *, kind="buyer", mar
     -> (status, from_number)."""
     if sourcing.sms_toll_free(phone) or gateway.ledger.is_suppressed(phone):
         return "skipped", ""
+    if landline_first_text(gateway, phone, now):
+        return "landline", ""
     contact = gateway.ledger.get_contact(phone)
     if not contact or not contact.sms_permitted or not contact.consent_source:
         if not direct_b2b():
@@ -1005,6 +1030,8 @@ def _dispatch_program(gateway, gate, item, now, rng):
             return "skipped"
         body = outreach_policy.seller_copy(body, row["state"])
     if sourcing.sms_toll_free(phone) or gateway.ledger.is_suppressed(phone) or dnc_hold(row, now):
+        return "skipped"
+    if not parent and landline_first_text(gateway, phone, now):
         return "skipped"
     with_notice = body
     if append_opt_out() and gateway.ledger.needs_opt_out_notice(phone, now=now, idempotency_key=key):

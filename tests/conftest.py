@@ -38,6 +38,7 @@ os.environ["WHOLESALE_PUSH_LEDGER"] = str(_SCRATCH_RUNTIME / "push_ledger.sqlite
 os.environ["NATIONAL_AUTOPILOT_HIGHWATER"] = "off"          # the send-history mark; its own tests point it at a scratch file
 os.environ["NATIONAL_AUTOPILOT_VERIFY"] = "off"             # no live address checks; the gate has its own tests
 os.environ["WHOLESALE_PUSH"] = "off"
+os.environ["SMS_CARRIER_LOOKUP"] = "off"                     # no paid Telnyx lookup; tests/test_v70h_carrier_lookup.py turns it on
 # ... and no test may write the real AI spend ledger (data/brain/api_ledger.json) or read the real golden replays: a test that never set
 # AI_LEDGER_PATH used to book its fake calls there, and a router breaker flag written by one run skipped Claude in the next (v6.4).
 os.environ["AI_LEDGER_PATH"] = str(_SCRATCH_RUNTIME / "api_ledger.json")
