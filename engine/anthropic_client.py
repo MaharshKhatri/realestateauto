@@ -123,6 +123,39 @@ def env_path() -> Path:
     return Path(os.environ.get("WHOLESALING_ENV_FILE") or ROOT / ".env")
 
 
+SERVICE_ENV_FILE = Path("/etc/autonomous-acquisitions.env")
+
+
+def service_env_path() -> Path:
+    """The systemd EnvironmentFile some VM units load INSTEAD of the repo's .env (autonomous-sms, disposition, telnyx-campaign ...)."""
+    return Path(os.environ.get("WHOLESALE_SERVICE_ENV_FILE") or SERVICE_ENV_FILE)
+
+
+def _file_value(path: Path, name: str) -> str:
+    with contextlib.suppress(OSError, UnicodeDecodeError):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            m = re.match(rf"\s*(?:export\s+)?{re.escape(name)}\s*=\s*(.*?)\s*$", line)
+            if m:
+                return m.group(1).strip().strip("'\"")
+    return ""
+
+
+def env_setting(name: str) -> str:
+    """v7.3 (Dec 12 VM audit: GEMINI / GROQ keys and AI_OVERRIDE_UNTIL lived only in .env, while half the units load only the service file):
+    one value for every process, whichever environment file its unit loaded. The process environment wins, then the repo's .env, then the
+    service environment file."""
+    value = (os.environ.get(name) or "").strip()
+    if value:
+        return value
+    return _file_value(env_path(), name) or _file_value(service_env_path(), name)
+
+
+def env_values(name: str) -> list[str]:
+    """Every value of `name` set anywhere (process env, .env, the service file), in that order, without duplicates."""
+    out = [(os.environ.get(name) or "").strip(), _file_value(env_path(), name), _file_value(service_env_path(), name)]
+    return list(dict.fromkeys(v for v in out if v))
+
+
 def api_key() -> str:
     key = (os.environ.get("ANTHROPIC_API_KEY") or "").strip()
     if key:
@@ -366,21 +399,26 @@ def override_expired(now: datetime | None = None) -> bool:
     """v7.2: AI_OVERRIDE_UNTIL (an ISO date or date-time, Eastern when naive) ends a temporary AI_MODEL_POLICY / AI_DAILY_CAP_USD override by
     itself: from that moment both env values are ignored and the defaults apply (lean, $3.00 a day). Unset or unreadable = no expiry.
     Dec 2026: normal + $10 a day burned the expiring credit until 2026-12-16; nobody has to SSH in to switch back."""
-    raw = (os.environ.get("AI_OVERRIDE_UNTIL") or "").strip()
-    if not raw:
+    # v7.3: the EARLIEST AI_OVERRIDE_UNTIL set anywhere (process env, .env, the service env file) ends the override for every process, so a
+    # unit that loads only /etc/autonomous-acquisitions.env (the SMS negotiator, the biggest spender) switches back to lean on time too
+    ends = []
+    for raw in env_values("AI_OVERRIDE_UNTIL"):
+        try:
+            until = datetime.fromisoformat(raw)
+        except ValueError:
+            continue
+        ends.append(until if until.tzinfo else until.replace(tzinfo=ET))
+    if not ends:
         return False
-    try:
-        until = datetime.fromisoformat(raw)
-    except ValueError:
-        return False
-    if until.tzinfo is None:
-        until = until.replace(tzinfo=ET)
-    return (now or datetime.now(timezone.utc)) >= until
+    return (now or datetime.now(timezone.utc)) >= min(ends)
 
 
 def cycle_daily_ceiling() -> float:
-    if os.environ.get("AI_DAILY_CAP_USD") and not override_expired():
-        return _env_float("AI_DAILY_CAP_USD", CYCLE_DAILY_CAP_USD)
+    if (raw := env_setting("AI_DAILY_CAP_USD")) and not override_expired():          # v7.3: the same value in every unit
+        try:
+            return float(raw)
+        except ValueError:
+            return CYCLE_DAILY_CAP_USD
     return CYCLE_DAILY_CAP_USD
 
 
@@ -468,7 +506,7 @@ def share_limit(group: str, job: str, daily: float, used: dict[str, float]) -> f
 
 def model_policy() -> str:
     """"lean" (default) or "normal" (the pre-v6.3 per-job models): AI_MODEL_POLICY in the environment, POLICY_PIN in tests."""
-    env = "" if override_expired() else (os.environ.get("AI_MODEL_POLICY") or "")
+    env = "" if override_expired() else env_setting("AI_MODEL_POLICY")              # v7.3: the same value in every unit
     pol = (POLICY_PIN or env or MODEL_POLICY_DEFAULT).strip().lower()
     return pol if pol in ("lean", "normal") else MODEL_POLICY_DEFAULT
 

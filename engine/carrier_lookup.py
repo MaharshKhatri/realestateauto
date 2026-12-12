@@ -2,8 +2,8 @@
 
 A cold or program text to a landline is a wasted send and a carrier strike (40021 / 40001 ...). Before the FIRST text to a number we
 have never texted and that never texted us, one Telnyx Number Lookup (GET /v2/number_lookup/{+1...}?type=carrier) reads the line type:
-"fixed line" / "landline" = never text it (the gateway's stop list, reason "carrier lookup: landline"); mobile / voip / anything else, or
-a lookup that fails = send as before (the lookup saves money, it is not a compliance gate, so it fails open). Answers are cached for 180
+"fixed line" / "landline" = never text it (the gateway's stop list, reason "carrier lookup: landline"); with the mobile-only profile
+(SMS_MOBILE_ONLY, default on) any other non-mobile type (voip, toll free ...) is skipped too, without a stop entry; a lookup that fails = send as before (the lookup saves money, it is not a compliance gate, so it fails open). Answers are cached for 180
 days; every paid lookup is one row (day, phone, type), so the daily cost is counted, never guessed. Switch: SMS_CARRIER_LOOKUP (on by
 default; needs TELNYX_API_KEY). Daily cap SMS_LOOKUP_DAILY_CAP (300). Price per lookup TELNYX_LOOKUP_PRICE_USD (0.005, the operator's
 figure, not read from Telnyx's price page)."""
@@ -109,16 +109,35 @@ def line_type(phone, now, state_dir=None):
     return kind
 
 
+MOBILE_TYPES = {"mobile", "wireless", "cellular", "cell"}
+
+
+def mobile_only() -> bool:
+    """v7.3 (Dec 12): our Telnyx messaging profile is mobile-only, so Telnyx itself refuses every non-mobile destination with 40021 ("Destination
+    is not a mobile phone"): 179 refusals in 7 days, 12 of 15 measured on VoIP lines. With SMS_MOBILE_ONLY on (default) a first text goes only
+    to a number the lookup calls mobile; set it off if the profile's mobile-only setting is ever turned off."""
+    return os.getenv("SMS_MOBILE_ONLY", "on").strip().lower() not in ("0", "off", "false", "no")
+
+
 def skip_types():
-    """Line types never texted first. Default: fixed lines only. Measured 2026-12-12 (15 + 15 numbers): 12 of 15 numbers that failed
-    40021 were VoIP (Twilio, Vonage) and 1 was a fixed line, but 2 of 15 numbers that texted us back were VoIP too, so VoIP is NOT
-    skipped by default; set SMS_LOOKUP_SKIP_TYPES="fixed line,voip" to skip it."""
+    """Line types never texted first, when SMS_MOBILE_ONLY is off. Default: fixed lines only. Measured 2026-12-12 (15 + 15 numbers): 12 of
+    15 numbers that failed 40021 were VoIP (Twilio, Vonage) and 1 was a fixed line; numbers that text us first are never screened."""
     raw = os.getenv("SMS_LOOKUP_SKIP_TYPES")
     return {t.strip().lower() for t in raw.split(",") if t.strip()} if raw else LANDLINE_TYPES
 
 
 def is_landline(kind) -> bool:
-    return str(kind or "").strip().lower() in skip_types()
+    """True = do not send a first text to this line type. An unknown type (lookup failed / over the daily cap) is never skipped."""
+    kind = str(kind or "").strip().lower()
+    if not kind:
+        return False
+    if mobile_only():
+        return kind not in MOBILE_TYPES
+    return kind in skip_types()
+
+
+def is_fixed(kind) -> bool:
+    return str(kind or "").strip().lower() in LANDLINE_TYPES
 
 
 def report(day=None, state_dir=None, now=None):

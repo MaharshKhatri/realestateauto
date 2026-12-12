@@ -54,7 +54,7 @@ def is_reaction(text: str) -> bool:
     """The whole message is one or more reactions ("Liked “…”", "Loved \"…\"", "Reacted 👍 to “…”") or only emoji / punctuation ("👍",
     "🙏🏽", "!!"): no reply, no alert, not unanswered."""
     text = str(text or "").strip()
-    if text and not _NO_WORDS.search(text):
+    if text and "?" not in text and not _NO_WORDS.search(text):
         return True
     return bool(text) and bool(REACTION.search(text)) and not strip_reactions(text)
 
@@ -170,11 +170,34 @@ SELF_WALK = re.compile(
     r"(?![^.?!\n]{0,40}\b(?:buyer|partner|inspector|investor|contractor)\b)")
 
 
+# v7.3 (Dec 12, Hamilton: the listing agent meets OUR BUYER on the lockbox): "meet you" with a third party as the subject ("my buyer will meet
+# you", "Reveal can meet you Monday", "their contractor meets you") is the buyer attending, never the operator.
+_THIRD_PARTY_MEETS = re.compile(
+    r"(?i)\b(?:buyers?|partners?|investors?|contractors?|inspectors?|assignee|they|he|she|team|crew|"
+    r"(?-i:[A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,3}))(?:'s team)?,?\s+(?:will|can|could|would|should|is going to|are going to|plans? to|wants? to|"
+    r"is able to)\s+(?:be able to\s+)?$|\b(?:buyers?|partners?|contractors?|inspectors?|they|he|she)'ll\s+$")
+_FIRST_PERSON = re.compile(r"(?i)\b(?:I|I'll|I'd|I'm|we|we'll|we'd|me|us)\b[^.?!]*$")
+
+
+def in_person_match(body: str):
+    """IN_PERSON's first match that really puts the operator in person, or None. A "meet you" whose subject is a third party (our buyer, a
+    named buyer, their contractor) is not the operator attending."""
+    body = body or ""
+    for m in IN_PERSON.finditer(body):
+        if re.match(r"(?i)meet(?:ing)? you\b", m.group(0)):
+            before = body[max(0, m.start() - 60):m.start()]
+            clause = re.split(r"[.?!\n]", before)[-1]
+            if _THIRD_PARTY_MEETS.search(clause) and not _FIRST_PERSON.search(clause):
+                continue
+        return m
+    return None
+
+
 def in_person_problem(body: str) -> str:
     """v6.8: the operator attending / accepting a showing time for himself, or an invented excuse. '' = fine."""
     if m := SELF_WALK.search(body or ""):
         return f"in-person wording: {m.group(0)!r} (the operator never attends: recorded video or our cash buyer only)"
-    if m := IN_PERSON.search(body or ""):
+    if m := in_person_match(body):
         return f"in-person wording: {m.group(0)!r} (the operator never attends: recorded video or our cash buyer only)"
     if m := EXCUSE.search(body or ""):
         return f"invented excuse: {m.group(0)!r} (say what is true: a recorded video instead)"

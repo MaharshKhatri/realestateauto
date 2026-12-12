@@ -183,12 +183,16 @@ def landline_first_text(gateway, phone, now) -> bool:
         sent = None
     if sent:
         return False
-    if not carrier_lookup.is_landline(carrier_lookup.line_type(phone, now, gateway.config.state_dir)):
+    kind = carrier_lookup.line_type(phone, now, gateway.config.state_dir)
+    if not carrier_lookup.is_landline(kind):
         return False
-    try:
-        gateway.ledger.suppress(phone, reason="carrier lookup: landline", source="carrier_lookup", now=now)
-    except Exception:                                                # noqa: BLE001
-        LOGGER.warning("carrier lookup: could not record a landline")
+    if carrier_lookup.is_fixed(kind):                     # a fixed line can never take a text: stopped for good
+        try:
+            gateway.ledger.suppress(phone, reason="carrier lookup: landline", source="carrier_lookup", now=now)
+        except Exception:                                                # noqa: BLE001
+            LOGGER.warning("carrier lookup: could not record a landline")
+    # v7.3: a VoIP / other non-mobile line is only skipped (the mobile-only profile would refuse it with 40021); it stays reachable if the
+    # person texts us first (texted_us) or the profile setting changes
     return True
 
 

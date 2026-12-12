@@ -62,11 +62,9 @@ def test_a_landline_first_text_is_skipped_and_stopped(lookup):
     assert g.ledger.stopped == [("5135550100", "carrier lookup: landline")]
 
 
-def test_mobile_and_voip_send(lookup):
-    lookup.answers["+15135550101"] = "voip"
+def test_mobile_sends(lookup):
     g = gw(lookup.dir)
     assert sms_transport.landline_first_text(g, "5135550100", NOW) is False
-    assert sms_transport.landline_first_text(g, "5135550101", NOW) is False
     assert g.ledger.stopped == []
 
 
@@ -115,7 +113,29 @@ def test_switch_off_means_no_lookup(lookup, monkeypatch):
     assert lookup.calls == []
 
 
-def test_voip_is_texted_by_default_and_skippable_by_setting(lookup, monkeypatch):
+def test_voip_is_skipped_on_the_mobile_only_profile_but_never_stopped(lookup):
+    """v7.3: the Telnyx profile is mobile-only, so a VoIP first text is refused with 40021 anyway: skip it, keep the number reachable."""
+    lookup.answers["+15135550104"] = "voip"
+    lookup.answers["+15135550105"] = "toll free"
+    g = gw(lookup.dir)
+    assert sms_transport.landline_first_text(g, "5135550104", NOW) is True
+    assert sms_transport.landline_first_text(g, "5135550105", NOW) is True
+    assert g.ledger.stopped == []                                     # not on the stop list: they may still text us first
+
+
+def test_voip_that_texted_us_is_never_screened(lookup):
+    lookup.answers["+15135550104"] = "voip"
+    assert sms_transport.landline_first_text(gw(lookup.dir, texted=True), "5135550104", NOW) is False
+    assert lookup.calls == []
+
+
+def test_unknown_line_type_is_sent(lookup):
+    lookup.answers["+15135550106"] = "boom"
+    assert sms_transport.landline_first_text(gw(lookup.dir), "5135550106", NOW) is False
+
+
+def test_voip_is_texted_when_mobile_only_is_off_and_skippable_by_setting(lookup, monkeypatch):
+    monkeypatch.setenv("SMS_MOBILE_ONLY", "off")
     lookup.answers["+15135550104"] = "voip"
     assert sms_transport.landline_first_text(gw(lookup.dir), "5135550104", NOW) is False
     monkeypatch.setenv("SMS_LOOKUP_SKIP_TYPES", "fixed line,voip")

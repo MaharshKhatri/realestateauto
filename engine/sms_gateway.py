@@ -1203,7 +1203,8 @@ class ComplianceLedger:
                    ORDER BY i.received_at""",
                 ((now - min_age).isoformat(), (now - max_age).isoformat()),
             ).fetchall()
-        return [dict(r) for r in rows if not self.is_suppressed(r["from_phone"])]
+        from engine import text_rules                                  # v7.3: a tapback / emoji-only text is never "stuck" (nothing to answer)
+        return [dict(r) for r in rows if not self.is_suppressed(r["from_phone"]) and not text_rules.is_reaction(r["text"] or "")]
 
     def reopen_handoff(self, provider: str, event_id: str) -> bool:
         with self._db() as db:

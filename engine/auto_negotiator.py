@@ -357,6 +357,9 @@ def classify(inb: Inbound, *, track: str = "deal", state: str | None = None, sta
         iron.append((scenario, why))
         reasons.append(why)
 
+    from engine import text_rules as _tr                                  # v7.3: an emoji-only reply ("👍") or a tapback is never answered
+    if _tr.is_reaction(core):
+        return Verdict("COURTESY_CLOSE", False, ["a reaction / emoji only: nothing to answer"], core)
     from core import opt_out as _oo                                       # v6.7: "not interested in discounting" is a negotiation, not a stop
     stopish = _oo.scrub(core)
     if _OPT_WORDS.search(stopish) or na_is_opt_out(stopish) or deal_ledger.HOSTILE.search(stopish):

@@ -192,7 +192,7 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
             return "claims local partners or a license we can't verify"
         if re.search(r"\b(?:my|our) local (?:investment )?partner\b|\bmy buyer\b", body, re.I) and not walkthroughs.has_metro_buyer(deal):
             return "claims a local partner or buyer with none on file for this metro"
-        if text_rules.IN_PERSON.search(body):                       # v6.0 item 8: never a meeting or the operator attending
+        if text_rules.in_person_match(body):                       # v6.0 item 8: never a meeting or the operator attending
             return "proposes or accepts an in-person meeting"
         if text_rules.STRICT_BOOKED and text_rules.EXCUSE.search(body):     # v6.8: never an invented excuse ("something came up")
             return "invented excuse"
@@ -210,6 +210,8 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
                                             theirs=[*(row["body"] for row in history if row["direction"] == "in"), inbound],
                                             price_check=not buyer, ack_check=False):
             return "self-audit: " + audit[0]
+        if buyer and (b_audit := offer_ladder.buyer_audit(body, deal=full_deal)):      # v7.3: a buyer price never under contract + fee floor
+            return "buyer audit: " + b_audit[0]
         if buyer and NO_DEAL.search(body):
             return "tells a buyer we have no deal (v5.6: pitch the matches or save the buy box)"
         if not buyer and zero_reask.reask(body, [row["body"] for row in history if row["direction"] == "in"] + [inbound], facts):

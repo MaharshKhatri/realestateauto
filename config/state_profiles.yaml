@@ -156,7 +156,7 @@ send_gate:
         - "MCL 339.2502b, 2016 PA 502, eff. 2017-03-29: https://www.legislature.mi.gov/Laws/MCL?objectName=mcl-339-2502b (text read 2026-11-27)"
         - "Operator statutory matrix, 2026-11-26 directive (Claude 2 primary-source audit); data/overnight_drops/compliance_standing_order_playbook.md Part 3c"
       no_property_marketing: true
-      forbidden_words: ["principally engaged", "full-time investor", "full time investor", "full-time real estate", "full time real estate", "professional real estate investor", "real estate professional"]
+      forbidden_words: ["principally engaged", "full-time investor", "full time investor", "full-time real estate", "full time real estate", "professional real estate investor", "real estate professional", "my cash buyer", "cash buyer lined up", "my buyer can walk"]
       principal_deal_limit:
         statute: "MCL 339.2502b(1), 2016 PA 502, eff. 2017-03-29"
         statute_text_checked: "2026-11-27, legislature.mi.gov (complete through PA 114 of 2026)"

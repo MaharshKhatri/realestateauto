@@ -80,7 +80,15 @@ def replying_to_inbound(ten: str, now: datetime, state_dir=None) -> bool:
     return recent
 
 
-def check(phone: str, body: str, *, deal: dict | None = None, now: datetime | None = None, state_dir=None) -> str:
+def _registry() -> list[dict]:
+    try:
+        from engine import anthropic_dispo_brain
+        return list(anthropic_dispo_brain.registry())
+    except Exception:                                                 # noqa: BLE001 - an unreadable registry: the deal's own buyer list decides
+        return []
+
+
+def check(phone: str, body: str, *, deal: dict | None = None, now: datetime | None = None, state_dir=None, side: str = "auto") -> str:
     """The reason this text may not go; "" = it may."""
     from engine import free_lead_sourcing as sourcing, national_dnc, offer_ladder, outreach_policy, sms_copy, text_rules
     from engine.human_copy import sanitize_greeting
@@ -101,11 +109,20 @@ def check(phone: str, body: str, *, deal: dict | None = None, now: datetime | No
         return "prohibited copy (em-dash, boilerplate, link or stock phrase)"
     if offer_ladder.FUNDS_CLAIM.search(body):
         return "claims funds, a funding partner or a letter we don't have"
-    if text_rules.IN_PERSON.search(body):
+    if text_rules.in_person_match(body):
         return "proposes an in-person meeting or the operator attending"
     if text_rules.BOOKED_CLAIM.search(body) and not text_rules.walk_booked(deal, now):
         return "says a walkthrough is booked but none is in state"
     if deal:
+        # v7.3: a text to a BUYER on this deal (Hamilton: $103K to the assignee on a $95K contract) is checked against our contract price,
+        # never against the seller-side ceiling
+        buyer = side == "buyer" or side == "auto" and offer_ladder.buyer_side(deal, ten, registry=_registry())
+        if buyer:
+            if not outreach_policy.seller_allowed(deal.get("state"), now, attorney_cleared=deal.get("attorney_cleared") is True):
+                return f"state gate: {deal.get('state') or 'unknown state'}"
+            if problems := offer_ladder.buyer_audit(body, deal=deal):
+                return "buyer audit: " + problems[0]
+            return ""
         if (deal.get("agent_phone") and _digits(deal.get("agent_phone")) == ten and national_dnc.SCRUB
                 and national_dnc.status(ten, now) != "clear" and not replying_to_inbound(ten, now, state_dir)):
             return "listing agent's cell is not cleared by fresh National DNC data"
@@ -126,6 +143,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--tz", default="", help="the recipient's IANA time zone (default: the deal's state, else Eastern)")
     ap.add_argument("--correction", action="store_true",
                     help="corrects a false statement we sent: one per person per 7 days past the cadence rules; every other gate applies")
+    ap.add_argument("--side", choices=("auto", "buyer", "seller"), default="auto",
+                    help="who the text goes to: auto = a buyer on the deal (or in the buyer registry) gets the buyer-side price check")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args(argv)
     from core.config import load_dotenv
@@ -139,7 +158,7 @@ def main(argv: list[str] | None = None) -> int:
         print("REFUSED no deal with that id")
         return 2
     body = sanitize_greeting(" ".join(a.body.split()))
-    if why := check(a.to, body, deal=deal, now=now):
+    if why := check(a.to, body, deal=deal, now=now, side=a.side):
         print("REFUSED " + why)
         return 1
     zone = a.tz or str(outreach_policy.zone_for(deal or {}) or "America/New_York")

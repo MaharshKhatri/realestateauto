@@ -387,6 +387,60 @@ def self_audit(body: str, *, deal: dict[str, Any] | None = None, rec: dict[str, 
     return problems
 
 
+def _phone10(value: Any) -> str:
+    n = re.sub(r"\D", "", str(value or ""))
+    return n[-10:] if len(n) in (10, 11) else ""
+
+
+def seller_side_phones(deal: dict[str, Any] | None) -> set[str]:
+    """The listing agent's and the seller's numbers on the deal (10 digits)."""
+    deal = deal or {}
+    keys = ("agent_phone", "seller_phone", "listing_agent_phone", "owner_phone")
+    return {p for p in (_phone10(deal.get(k)) for k in keys) | {_phone10((deal.get("facts") or {}).get(k)) for k in keys} if p}
+
+
+def buyer_side(deal: dict[str, Any] | None, phone: str = "", email: str = "", *, registry: Iterable[dict[str, Any]] = ()) -> bool:
+    """v7.3: the recipient is a BUYER on this deal (deal["buyers"] keyed by phone / e-mail, a buyer row's phone, or the buyer registry) and
+    not the seller side. A buyer price is checked against our contract price, never against the seller-side ceiling."""
+    deal = deal or {}
+    ten, mail = _phone10(phone), str(email or "").strip().lower()
+    if ten and ten in seller_side_phones(deal):
+        return False
+    if mail and mail == str(deal.get("agent_email") or "").strip().lower():
+        return False
+    for key, row in (deal.get("buyers") or {}).items():
+        row = row if isinstance(row, dict) else {}
+        if ten and ten in {_phone10(key), _phone10(row.get("phone"))}:
+            return True
+        if mail and mail in {str(key).strip().lower(), str(row.get("email") or "").strip().lower()}:
+            return True
+    for row in registry:
+        if ten and _phone10(row.get("phone")) == ten or mail and str(row.get("email") or "").strip().lower() == mail:
+            return True
+    return False
+
+
+def buyer_audit(body: str, *, deal: dict[str, Any] | None = None) -> list[str]:
+    """v7.3 (Dec 12, Hamilton: a $103,000 buyer text on a $95,000 contract was refused as "above the ceiling $100,500"): the problems with a
+    BUYER-side draft. A price to a buyer is what they pay us; it must leave at least FEE_FLOOR over our seller-side contract price (or, with no
+    contract, over our last written number). Funds claims and dead deals stop it like any draft."""
+    deal = deal or {}
+    problems: list[str] = []
+    if deal.get("stage") in ("DEAD",) or deal.get("no_wholesalers"):
+        problems.append("the deal is dead / no-wholesaler")
+    if FUNDS_CLAIM.search(body or ""):
+        problems.append("claims funds or a funding partner we don't have")
+    prices = stated_prices(body)
+    if prices:
+        from engine import deal_ledger, dispo_ladder
+        base = dispo_ladder.contract_price(deal) or max(deal_ledger.offers_made(deal) or [0])
+        # with no seller-side number on file there is nothing to protect yet (a pre-contract teaser band); figures under half the base are a
+        # rehab / repair estimate, never the buyer's price
+        if base and (low := [p for p in prices if base * 0.5 <= p < base + FEE_FLOOR]):
+            problems.append(f"buyer price ${min(low):,} leaves under the ${FEE_FLOOR:,} fee floor over our ${int(base):,}")
+    return problems
+
+
 def record_rejection(deal: dict[str, Any], text: str, message_id: str) -> int | None:
     """A seller-side no after our number: that number goes on the deal's rejected list for good. Returns the number recorded."""
     from engine import deal_ledger

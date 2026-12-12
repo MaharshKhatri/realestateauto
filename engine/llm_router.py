@@ -315,15 +315,8 @@ def http_post(url: str, headers: dict[str, str], body: bytes, timeout: float) ->
 
 
 def _env_key(name: str) -> str:
-    key = (os.environ.get(name) or "").strip()
-    if key:
-        return key
-    with contextlib.suppress(OSError):
-        for line in ac.env_path().read_text(encoding="utf-8").splitlines():
-            m = re.match(rf"\s*(?:export\s+)?{re.escape(name)}\s*=\s*(.*?)\s*$", line)
-            if m:
-                return m.group(1).strip().strip("'\"")
-    return ""
+    """A provider key: the process env, the repo's .env, then the service env file (v7.3: units that load only the service file found none)."""
+    return ac.env_setting(name)
 
 
 def _on(name: str) -> bool:
