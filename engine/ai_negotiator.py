@@ -2349,6 +2349,15 @@ CHECK_RETRY_CAP = True
 CHECK_FAILURE_LIMIT = 3
 CHECK_BACKOFF_MINUTES = (10, 30, 90)
 SAFE_NEXT_STEP = "Thanks for the update. Please keep me posted on where the seller lands, and I'll respond the same day."
+# 2026-12-12 (8310 Braile: Leslie wrote "won't go below 45k", the safe note asked "where the seller lands" and she had to answer "45k."
+# again): when their message names a price, the safe note acknowledges it instead of asking for it.
+SAFE_NUMBER_NOTED = ("Thanks, that's helpful. I'm going over the numbers with that in mind and will come back to you today. "
+                     "Please send any repair or occupancy details the listing doesn't show.")
+_PRICE_IN_TEXT = re.compile(r"\$\s?\d|\b\d{2,3}(?:\.\d)?\s?k\b|\b\d{2,3},\d{3}\b", re.I)
+
+
+def safe_next_step(text: str) -> str:
+    return SAFE_NUMBER_NOTED if _PRICE_IN_TEXT.search(str(text or "")) else SAFE_NEXT_STEP
 PARK_ALERT: Any = None                                                # tests: a callable(kind, entity, body); None = desk_alerts.emit
 
 
@@ -2552,7 +2561,7 @@ def send_due(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[str, A
                 continue
             # v7.0b: the safe note itself carries a concrete next step (the old "I'll follow up here" note failed the closer-step check and
             # was re-checked every few minutes all night); the re-check backs off 10 / 30 minutes, then the draft is parked.
-            safe = f"Hi {an.first_name(inb.sender_name)},\n\n{SAFE_NEXT_STEP}"
+            safe = f"Hi {an.first_name(inb.sender_name)},\n\n{safe_next_step(getattr(inb, 'core', '') or getattr(inb, 'text', '') or '')}"
             item.update(body=safe, raw_body=safe, numbers=[], action="SEND_PRICE_FREE_REPLY", attachments=[], terms=[], unlocked=[])
             item["send_after"] = na.utc_iso(now + timedelta(minutes=CHECK_BACKOFF_MINUTES[min(fails, len(CHECK_BACKOFF_MINUTES)) - 1]))
             continue

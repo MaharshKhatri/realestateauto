@@ -1271,11 +1271,17 @@ def quick_check(path) -> list[str]:
         return [f"{type(exc).__name__}: {exc}"]
 
 
+# 2026-12-12: the ledger is also open in the sender, the disposition tick and the capacity loop. A repair that replaces the file under any
+# of them leaves that process writing to the old inode / WAL (the Dec 11 3:28 PM "disk I/O error" -> "malformed" pattern), so a repair
+# waits for all of them.
+LEDGER_SERVICES = (SERVICE, "wholesale-autopilot", "wholesale-disposition", "wholesale-orchestrator")
+
+
 def service_running() -> bool:
-    """True when systemd says the SMS service is active (no systemctl = False)."""
+    """True when systemd says any service that opens the SMS ledger is active (no systemctl = False)."""
     import subprocess
     try:
-        return subprocess.run(["systemctl", "is-active", "--quiet", SERVICE], timeout=10, check=False).returncode == 0
+        return subprocess.run(["systemctl", "is-active", "--quiet", *LEDGER_SERVICES], timeout=10, check=False).returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
 
@@ -1327,7 +1333,8 @@ def repair(path=None, *, force: bool = False, now: datetime | None = None) -> di
     if not path.exists():
         return {"ok": False, "error": f"no database at {path}"}
     if service_running() and not force:
-        return {"ok": False, "error": f"{SERVICE} is running: sudo systemctl stop {SERVICE} first (or --force)"}
+        return {"ok": False, "error": "a service that opens the SMS ledger is running: sudo systemctl stop " + " ".join(LEDGER_SERVICES)
+                + " first (or --force)"}
     stamp = now.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     aside = path.with_name(f"{path.name}.corrupt.{stamp}")
     shutil.copy2(path, aside)

@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+from pathlib import Path
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -93,7 +94,33 @@ def alarm(sup: dict[str, Any], now: datetime) -> bool:
         parts.append("Live-deal metros under 10 buyers: " + "; ".join(short) + ". Add buyers to the Duet Buyers sheet for these cities.")
     body = "\n".join(parts) + f"\nCheck: {slot}"
     title = (f"{sup['fresh']} fresh leads ({sup['days']} days)" if sup.get("low") else "seller supply OK") + (f"; {len(short)} metros short of buyers" if short else "")
-    return bool(desk_alerts.emit("SUPPLY-LOW", title, body))
+    if _already_alerted(slot):                                       # 2026-12-12: one per half day really (the title's counts changed
+        return False                                                 # every run, so each run was a "new" alert: 9 in 3 hours)
+    sent = bool(desk_alerts.emit("SUPPLY-LOW", title, body))
+    if sent:
+        _mark_alerted(slot)
+    return sent
+
+
+def _slot_path():
+    from engine import desk_state
+    return Path(desk_state.directory()) / "supply_alarm_slot.json"
+
+
+def _already_alerted(slot: str) -> bool:
+    from engine import desk_state
+    try:
+        return (desk_state.read(_slot_path(), {}) or {}).get("slot") == slot
+    except Exception:                                                # noqa: BLE001
+        return False
+
+
+def _mark_alerted(slot: str) -> None:
+    from engine import desk_state
+    try:
+        desk_state.atomic(_slot_path(), json.dumps({"slot": slot}) + "\n")
+    except Exception:                                                # noqa: BLE001
+        pass
 
 
 def line(orch: dict[str, Any]) -> str:
