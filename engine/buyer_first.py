@@ -207,7 +207,7 @@ def coverage(deal_key: str, deal: dict[str, Any], now: datetime) -> dict[str, An
 
 
 # -- 2. follow-ups --------------------------------------------------------------------------------------------------------------------
-def followup_body(deal: dict[str, Any], name: Any = "", step: int = 1) -> str:
+def followup_body(deal: dict[str, Any], name: Any = "", step: int = 1, now: datetime | None = None) -> str:
     from engine import buyer_shortlist
     hi = buyer_shortlist._hi(name)
     where = buyer_shortlist.deal_city(deal) or buyer_shortlist.deal_metro(deal) or "this market"
@@ -217,6 +217,12 @@ def followup_body(deal: dict[str, Any], name: Any = "", step: int = 1) -> str:
     else:
         line = (f"Last note on the {where} deal: I'm picking a buyer for it this week. Reply \"Confirmed\" for the address and photos, "
                 "or tell me your price range and I'll only send what fits.")
+    try:                                                    # v7.5: walkthrough window / closing date / first signed assignment, signed deals only
+        from engine import contract_blast
+        if urgent := contract_blast.urgency_line(deal, now or datetime.now(timezone.utc)):
+            line += " " + urgent
+    except Exception:                                       # noqa: BLE001 - a follow-up without the urgency line is still true
+        pass
     return f"{hi}\n\n{line}"
 
 
@@ -249,7 +255,7 @@ def followups(now: datetime) -> int:
                 if any(x.get("to") == who and x.get("status") == "pending" for x in actions.values()):
                     continue
                 buyer = everyone.get(who) or {}
-                body = followup_body(current, b.get("name") or buyer.get("name"), step)
+                body = followup_body(current, b.get("name") or buyer.get("name"), step, now)
                 if not buyer_shortlist.safe_for_buyer(body, current, b):
                     continue
                 deal_ledger.enqueue(current, "pitch", who, body, f"buyer_followup:{step}", lane=-1,

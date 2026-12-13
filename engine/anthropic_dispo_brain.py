@@ -615,6 +615,13 @@ def without_own_footer(body):
 def _metro_teaser(deal, price, now, *, footer=True):
     """A cold buyer teaser: market, size, occupancy, condition words and a rounded price band only. No street, ZIP, agent
     contact, exact price or walkthrough time before the buyer replies "Confirmed"."""
+    return (f"Hi there,\n\nI'm looking for the right buyer for a potential as-is deal in {teaser_details(deal, price)}. "
+            'Reply "Confirmed" if you will work through Khatri Acquisitions and will not contact the seller or listing agent directly. '
+            "I can then share the address, photos and walkthrough details." + ("\n\n" + teaser_footer() if footer else ""))
+
+
+def teaser_details(deal, price):
+    """The address-free description a buyer teaser carries: market, size, occupancy, condition words and a rounded price band."""
     from engine import photo_packer
     facts = deal.get("facts") or {}
     details = [photo_packer.summary(deal).replace(" · ", ", ")]
@@ -629,9 +636,7 @@ def _metro_teaser(deal, price, now, *, footer=True):
             details.append(f"{system} {status}")
     if band := price_band(price):
         details.append(f"target price in the {band} range")
-    return (f"Hi there,\n\nI'm looking for the right buyer for a potential as-is deal in {', '.join(details)}. "
-            'Reply "Confirmed" if you will work through Khatri Acquisitions and will not contact the seller or listing agent directly. '
-            "I can then share the address, photos and walkthrough details." + ("\n\n" + teaser_footer() if footer else ""))
+    return ", ".join(details)
 
 
 def our_ceiling(deal):

@@ -316,7 +316,8 @@ def copy_for(row,now):
             return None
         if phone != deal_ledger.digits(d.get("agent_phone")):
             b = d.get("buyers",{}).get(phone,{})
-            if b.get("withdrawn") or a.get("kind") == "pitch" and not deal_ledger.fits_buyer(d, b):
+            fits = deal_ledger.fits_buyer_hunt if str(row_id(row)).startswith("contract-") else deal_ledger.fits_buyer   # v7.5
+            if b.get("withdrawn") or a.get("kind") == "pitch" and not fits(d, b):
                 return None
             if a.get("kind") == "address_and_window":
                 body = outreach_policy.buyer_release(d, booking="I will confirm your proposed time" in body)
@@ -895,10 +896,15 @@ def _desk_pitch_rows(now, cooling, attempted, deals):
     closed = _closed_thread_streets()
     if closed is None:
         return []
+    statuses = (_thread_statuses() or {}) if closed else {}
+    from engine import contract_blast
     def live(r):
         d = deals.get(r.get("deal_id")) or {}
         street = str(d.get("street") or r.get("street") or "").strip().lower()
-        if not d or not street or street in closed or d.get("no_wholesalers") or d.get("no_assignment"):
+        if not d or not street or d.get("no_wholesalers") or d.get("no_assignment"):
+            return False
+        # v7.5: an "under contract" mark on a deal WE hold the signed contract on is our own contract, not someone else's; dead / sold still stop
+        if street in closed and not (statuses.get(street) == "under_contract" and contract_blast.contract_deal(d)):
             return False
         try:
             from engine import buyer_targets
@@ -908,7 +914,7 @@ def _desk_pitch_rows(now, cooling, attempted, deals):
     rows = [r for r in rows if live(r)]
     def rank(r):
         d = deals.get(r.get("deal_id")) or {}
-        return (d.get("stage") not in _HUNT_STAGES, str(d.get("priority", 9)), r.get("added") or "")
+        return (not contract_blast.contract_deal(d), d.get("stage") not in _HUNT_STAGES, str(d.get("priority", 9)), r.get("added") or "")
     out = []
     for row in sorted(rows, key=rank):
         key = row_id(row)
@@ -938,16 +944,24 @@ def _desk_pitch_rows(now, cooling, attempted, deals):
 
 def _closed_thread_streets():
     """Streets the thread-status ledger marks dead, sold or under contract with someone else (a deal we walked from keeps its ledger stage)."""
+    statuses = _thread_statuses()
+    return None if statuses is None else set(statuses)
+
+
+def _thread_statuses():
+    """{street: "dead" | "sold" | "under_contract"} from the thread-status ledger; None when it can't be read."""
     try:
         doc = json.loads((Path(__file__).resolve().parents[1] / "data" / "overnight_drops" / "thread_status.json").read_text())
     except Exception:                                                # noqa: BLE001
         return None
     book = doc.get("threads", doc) if isinstance(doc, dict) else {}
-    out = set()
+    out = {}
     for key, value in book.items():
         if isinstance(value, dict) and value.get("status") in ("dead", "sold", "under_contract"):
             parts = [p for p in str(key).split("|") if p]
-            out.add((parts[-1] if len(parts) > 1 else str(key)).strip().lower())
+            street = (parts[-1] if len(parts) > 1 else str(key)).strip().lower()
+            if out.get(street) not in ("dead", "sold"):              # a dead / sold mark wins over an under-contract one
+                out[street] = value["status"]
     return out
 
 

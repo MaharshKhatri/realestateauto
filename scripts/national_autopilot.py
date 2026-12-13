@@ -2619,6 +2619,13 @@ def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: d
     active = desk_dispatch.dispatch(now, usable, st, used, caps, no_buyer_pitches=PITCHES_IN_PRIORITY_ONLY)
     if active:
         return active
+    try:                                                    # v7.5: cold sellers and partner notes leave the warm-reply reserve until 4 PM ET
+        from engine import contract_blast
+        usable = contract_blast.reserve_filter(usable, used, caps, now)
+    except Exception as exc:                                # noqa: BLE001 - the reserve never stops the sender
+        log(f"reply reserve unavailable ({type(exc).__name__})")
+    if not usable:
+        return {"action": "wait", "why": "every mailbox is at its cold cap less the warm-reply reserve (released at 4 PM ET)"}
     source_counts, recipient_counts = mailbox_pool.domain_counts(
         (row for row in st.get("sends", ()) if row.get("kind") not in followups.STAGES), now)
     usable = [a for a in usable if mailbox_pool.sender_room(a.user, source_counts)]
@@ -6156,6 +6163,15 @@ def tick_priority_desk(now, st):
             result["shortlist"] = staged
     except Exception as exc:                                    # noqa: BLE001 - never stops the sender
         log(f"buyer shortlist blast failed ({type(exc).__name__})")
+    contract_waiting = 0
+    try:                                                        # v7.5: a signed deal stages every uncontacted local buyer (e-mail, then text)
+        from engine import contract_blast
+        swept = contract_blast.sweep(now)
+        if swept.get("email_staged") or swept.get("sms_staged") or swept.get("revived") or swept.get("rekeyed"):
+            result["contract_blast"] = {k: v for k, v in swept.items() if isinstance(v, int)}
+        contract_waiting = contract_blast.pending()
+    except Exception as exc:                                    # noqa: BLE001 - never stops the sender
+        log(f"contract blast failed ({type(exc).__name__})")
     local = now.astimezone(ET)
     hunt_only = False
     if local.weekday() >= 6 or not (8, 30) <= (local.hour, local.minute) < (17, 30):
@@ -6197,11 +6213,12 @@ def tick_priority_desk(now, st):
             if not verified or STOP.is_set():
                 break
             out = None
-            if PREWARM_SLOT and len(sent_list) == 1 and not hunt_only:  # v6.7: the 2nd slot of a cycle goes to a non-hunting deal's teaser
+            if PREWARM_SLOT and len(sent_list) == 1 and not hunt_only and not contract_waiting:  # v6.7: 2nd slot = a teaser (v7.5: not
+                                                                                                # while a signed deal's pitches wait)
                 out = desk_dispatch.dispatch(now, verified, st, used, caps, metro_only=True, prewarm=True)
             if not out or out.get("action") != "sent":
                 out = desk_dispatch.dispatch(now, verified, st, used, caps, metro_only=True, hunting_only=hunt_only)
-            if (PREWARM_FALLBACK and PREWARM_SLOT and not hunt_only and len(sent_list) != 1
+            if (PREWARM_FALLBACK and PREWARM_SLOT and not hunt_only and len(sent_list) != 1 and not contract_waiting
                     and (not out or out.get("action") != "sent")):          # v6.8 (Dec 10: 57 Woodrow / 41 Northlawn / 40 Ohio St teasers
                 out = desk_dispatch.dispatch(now, verified, st, used, caps, metro_only=True, prewarm=True)   # never tried): a slot the
             if not out or out.get("action") != "sent":                    # hunt or the metro share left empty pre-warms another deal

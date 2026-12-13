@@ -3866,3 +3866,22 @@ pytest                                      # tests
     accepted offer" is a condition, never under contract (`hot_reply_alerts.strip_conditional_accept`, also in the reply classifier); and
     `anthropic_dispo_brain._target_price` never prices a buyer under the seller's floor + fee (`TARGET_FLOOR_GUARD`: a listing with no ask had
     fallen back to the seller-side opening rung). A packet e-mailed to a texted address records it as that buyer's e-mail on the deal.
+- **v7.5 contract blast, 2026-12-13** (operator: one last disposition upgrade, then code freeze; `engine/contract_blast.py`,
+  `tests/test_v75_contract_blast.py`; older fixtures pinned by conftest `_pre_v75_defaults`):
+  - **Signed deals are uncapped** (`contract_blast.contract_deal` = `buyer_targets.signed`, marketing not "none", not dead / no-assignment /
+    no-wholesaler): from `CONTRACT_BLAST_START` (default Mon 2026-12-14 8:30 AM ET) `sweep` (in `tick_priority_desk`, each deal every 15 min)
+    stages EVERY reachable uncontacted buyer from the whole ranked pool (`buyer_shortlist.rank(size=None, hunt=True)`) plus the hourly
+    partner / registry match (time boxed 90 s): e-mail first, a text only when there is no e-mail route or the e-mail went 24 h ago with no
+    reply. Texts carry a `contract-` key, go straight into the SMS queue and are conversation kind `buyer_hunt_pitch` (per-property limit, the
+    daily cap and every body rule; not the cross-deal cold cap). Pitches the cold cap / old price fit held are revived once. Never a passed,
+    withdrawn, confirmed, stopped or listing-agent contact; the "Confirmed" gate and buy-box-only states are unchanged.
+  - **Priority**: contract pitches sit in lane -10 (before hunt pitches), the prewarm slot steps aside while any wait, and a contract pitch
+    may use a mailbox's whole cold cap; anything below warm replies (other buyer pitches, cold seller e-mail, partner notes) leaves
+    `REPLY_RESERVE` (2) per mailbox until 4 PM ET (`cap_for`, `reserve_filter`). No cap, gap or brand limit was raised.
+  - **BUYER_HUNT** shortlists hold 25 (was 15) and the acceptance blast takes the whole shortlist.
+  - **Urgency, signed deals only** (`deal["contract_urgency"]` = {walk_start, walk_end, closing_date}, set from the live deal; past dates
+    drop out): the walkthrough window with the listing agent, the closing date, and "the first buyer with a signed assignment and deposit
+    takes it", in the pitch and the buyer follow-ups. `FORBIDDEN` refuses any cancel / terminate / back out / inspection / due-diligence /
+    contingency wording, so the seller-side inspection deadline never reaches a buyer.
+  - The SMS worker no longer treats our own thread-status "under_contract" mark as someone else's contract on a deal we signed.
+  - `python -m engine.contract_blast --status [--now ISO]`: counts only, with what a sweep would add.

@@ -48,7 +48,7 @@ if str(ROOT) not in sys.path:
 from engine import deal_ledger, desk_state  # noqa: E402
 
 LOGGER = logging.getLogger(__name__)
-SHORTLIST_SIZE = 15
+SHORTLIST_SIZE = 25         # v7.5 (operator 2026-12-13): a BUYER_HUNT deal's shortlist holds 25 (was 15); a signed deal's is uncapped
 PREWARM_TOP = 5
 BLAST_TOP = 10
 REBUILD_AFTER = timedelta(hours=12)
@@ -443,7 +443,7 @@ def pool(deals: dict[str, Any], registry: list[dict[str, Any]] | None = None, no
 # only buyers deal_ledger.fits_buyer accepts (with the deal's own record of that buyer laid over the registry row), so the slots go to
 # buyers the dispatcher will really pitch.
 FIT_FILTER = True
-FIT_VERSION = 2             # v7.0c: a shortlist built before this version of the fit filter is rebuilt at once (not after 12 hours)
+FIT_VERSION = 3             # v7.0c: a shortlist built before this version of the fit filter is rebuilt at once (not after 12 hours)
 
 
 # 2026-12-12 (a Columbus deal: 7 of 15 shortlisted buyers were phone-only landlines, every text refused with Telnyx 40021): a phone-only
@@ -459,17 +459,20 @@ def _text_dead(phone: str) -> bool:
         return False
 
 
-def _fits(deal: dict[str, Any], buyer: dict[str, Any]) -> bool:
+def _fits(deal: dict[str, Any], buyer: dict[str, Any], hunt: bool = False) -> bool:
     own = (deal.get("buyers") or {})
     rec = own.get(str(buyer.get("email") or "").lower()) or own.get(buyer.get("id") or "") or {}
     try:
-        return bool(deal_ledger.fits_buyer(deal, {**buyer, **(rec if isinstance(rec, dict) else {})}))
+        return bool(deal_ledger.fits_buyer(deal, {**buyer, **(rec if isinstance(rec, dict) else {})}, hunt=hunt))
     except Exception:                                                # noqa: BLE001 - an odd record is no reason to drop a buyer
         return True
 
 
-def rank(deal: dict[str, Any], buyers: list[dict[str, Any]], now: datetime, size: int = SHORTLIST_SIZE) -> list[dict[str, Any]]:
-    """The top `size` LOCAL buyers (ZIP / city / metro) with positive points: verified cash buyers first, untagged brokerages last."""
+def rank(deal: dict[str, Any], buyers: list[dict[str, Any]], now: datetime, size: int | None = 0, *,
+         hunt: bool = False) -> list[dict[str, Any]]:
+    """The top `size` LOCAL buyers (ZIP / city / metro) with positive points: verified cash buyers first, untagged brokerages last.
+    size 0 = SHORTLIST_SIZE, None = every one (v7.5: a signed deal). hunt: the looser contract-price buy-box fit."""
+    size = SHORTLIST_SIZE if size == 0 else size
     rows = []
     state = str(deal.get("state") or "").upper()
     for b in buyers:
@@ -478,7 +481,7 @@ def rank(deal: dict[str, Any], buyers: list[dict[str, Any]], now: datetime, size
         points, reasons = score(b, deal, now)
         if points <= 0 or not reasons or not reasons[0].startswith(("same ZIP", "same city", "same metro")):
             continue
-        if FIT_FILTER and not _fits(deal, b):
+        if FIT_FILTER and not _fits(deal, b, hunt):
             continue                                                 # v7.0b: a buyer the dispatcher would skip as buy_box_mismatch
         if SKIP_TEXT_DEAD and "@" not in str(b["id"]) and _text_dead(b["id"]):
             continue                                                 # 2026-12-12: a landline-only buyer (Telnyx 40021) can't be reached
@@ -496,6 +499,18 @@ def rank(deal: dict[str, Any], buyers: list[dict[str, Any]], now: datetime, size
 
 
 # -- refresh -------------------------------------------------------------------------------------------------------------------------
+def _signed(deal: dict[str, Any]) -> bool:
+    """v7.5: a signed seller contract we may market (engine/contract_blast): its shortlist has no cap."""
+    try:
+        from engine import contract_blast
+        return contract_blast.contract_deal(deal)
+    except Exception:                                                # noqa: BLE001
+        return False
+
+
+BLAST_WHOLE_SHORTLIST = True   # v7.5: an accepted / BUYER_HUNT / signed deal's first wave is its whole shortlist (was the top 10)
+
+
 def _target_price(deal: dict[str, Any], now: datetime) -> float:
     try:
         from engine import anthropic_dispo_brain
@@ -519,7 +534,8 @@ def refresh(deal_key: str, now: datetime, *, force: bool = False, registry: list
         return current
     basis = _target_price(deal, now) or deal_basis(deal)
     scored = {**deal, "buyer_price": basis} if basis else deal
-    rows = rank(scored, pool(deals, registry, now), now)
+    signed = _signed(deal)
+    rows = rank(scored, pool(deals, registry, now), now, size=None if signed else 0, hunt=signed)
     shortlist = {"buyers": [{"id": r["id"], "points": r["points"], "reasons": r["reasons"], "channel": r["channel"]} for r in rows],
                  "built_at": now.isoformat(), "registry_sig": sig, "basis": basis or None, "fit_v": FIT_VERSION if FIT_FILTER else 0}
     with desk_state.edit(deal_ledger.path(), {"deals": {}}) as doc:
@@ -757,7 +773,9 @@ def blast(deal_key: str, now: datetime, *, gateway=None) -> int:
         pitched = {a["to"].lower() for a in actions.values() if a.get("kind") in {"metro_pitch", "pitch"}
                    and a.get("status") not in {"superseded", "expired"}}
         reblast = bool(current.get("shortlist_blast_at"))
-        for entry in entries[:BLAST_TOP]:
+        from engine import buyer_targets
+        top = None if BLAST_WHOLE_SHORTLIST and buyer_targets.under_contract(current) else BLAST_TOP
+        for entry in entries[:top]:
             bid = entry["id"]
             buyer = everyone.get(bid)
             if not buyer or score(buyer, {**current, "id": deal_key}, now)[0] <= 0 or bid in pitched:

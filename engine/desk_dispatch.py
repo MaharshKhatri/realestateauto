@@ -43,11 +43,46 @@ def _verified_buyer(buyer):
     return verdict.startswith("SAFE")
 
 
+def _contract(deal):
+    """v7.5: a deal we hold a signed seller contract on (engine/contract_blast): priority 1, uncapped buyer outreach."""
+    try:
+        from engine import contract_blast
+        return contract_blast.contract_deal(deal)
+    except Exception:                                                # noqa: BLE001
+        return False
+
+
+def _contract_lane():
+    from engine import contract_blast
+    return contract_blast.LANE
+
+
+def _cold_cap(account_id, caps, now, contract):
+    """v7.5: a contract pitch may use the whole cold cap; any other buyer pitch leaves the warm-reply reserve until 4 PM ET."""
+    try:
+        from engine import contract_blast
+        return contract_blast.cap_for(account_id, caps, now, contract=contract)
+    except Exception:                                                # noqa: BLE001
+        return caps.get(account_id, 0)
+
+
+def _contract_buyer(buyer):
+    """v7.5: on a signed deal any buyer we hold that is not a refused address or a listing agent passes the cross-deal cold cap (the
+    conversation rule still holds two touches per property, the daily cap, annoyed / stopped people and duplicates)."""
+    from engine import listing_agents
+    if str(buyer.get("email_verdict") or "").upper() in ("INVALID", "UNDELIVERABLE"):
+        return False
+    try:
+        return not any(listing_agents.is_listing_agent(c) for c in (str(buyer.get("email") or ""), str(buyer.get("phone") or "")) if c)
+    except Exception:                                                # noqa: BLE001 - unreadable list: fail closed
+        return False
+
+
 def hunting(deal):
     """v6.2c-2 item 2: an accepted / UNDER_CONTRACT / BUYER_HUNT deal: its buyer pitches skip the 1-in-3 metro share and drain from the pool
     mailboxes 8 AM-8 PM (the deal's local time) every day until every matched buyer is reached."""
     from engine import buyer_first, buyer_targets
-    return buyer_targets.under_contract(deal) or buyer_first.ready(deal)     # v6.8: buyer-first, from READY on
+    return buyer_targets.under_contract(deal) or buyer_first.ready(deal) or _contract(deal)   # v6.8: from READY on; v7.5 signed
 
 
 def candidates(deals, *, hunting_only=False, prewarm=False, no_buyer_pitches=False):
@@ -69,6 +104,8 @@ def candidates(deals, *, hunting_only=False, prewarm=False, no_buyer_pitches=Fal
             lane = a.get("lane", 0)
             if hunt and a["kind"] in HUNT_PITCH_KINDS:
                 lane = min(-1, lane)            # v6.5: a shortlist wave keeps its own best-first lanes (-1 - points/1000) inside the hunt
+                if _contract(d):
+                    lane = min(_contract_lane(), lane)    # v7.5: a signed deal's pitches go before every other action
             rows.append((lane, -float(d.get("ev", 0)), d["id"], a["id"]))
     return sorted(rows)
 
@@ -281,7 +318,8 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False, hunting_only
         if cold and b and not (deal_ledger.fits_buyer(d, b) or hunt_pitch and deal_ledger.fits_buyer_hunt(d, b)):
             retire(key, aid, "buy_box_mismatch", now)
             continue
-        hunt_verified = bool(hunt_pitch and b and HUNT_BYPASS and _verified_buyer(b))
+        contract_pitch = bool(hunt_pitch and _contract(d))
+        hunt_verified = bool(hunt_pitch and b and HUNT_BYPASS and (_verified_buyer(b) or contract_pitch and _contract_buyer(b)))
         choices = sorted((acct for acct in accounts if not thread.get("mailbox") or acct.id == thread["mailbox"]),
                          key=lambda acct: used.get(acct.id, 0)/max(1,caps.get(acct.id,1)))
         if hunt_pitch:                                              # v6.2c-2: hunting pitches leave from the pool mailboxes
@@ -294,7 +332,7 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False, hunting_only
             if cold:
                 note_skip(key, aid, "no_pool_mailbox", now)
             continue
-        account = next((x for x in choices if not cold or used.get(x.id, 0) < caps.get(x.id, 0)   # cold buyer mail uses the cold cap
+        account = next((x for x in choices if not cold or used.get(x.id, 0) < _cold_cap(x.id, caps, now, contract_pitch)   # cold cap
                         and mailbox_pool.ready(x, state, now)
                         and mailbox_pool.domain_room(x.user, dest, state.get("sends", []), now)), None)
         if not account or na.daily_cap_block(account, state, now):              # v5.6: replies use the same 24 h cap
