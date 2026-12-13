@@ -80,6 +80,8 @@ def clean_name(raw: str) -> str:
     first = words[0]
     if not re.fullmatch(r"[A-Za-z][A-Za-z'-]{1,19}", first) or len(first) < 2:
         return ""
+    if first.casefold() in _own_names():                              # 2026-12-13: never greet the other side with our own name
+        return ""
     return first[0].upper() + first[1:].lower() if first.isupper() or first.islower() else first
 
 
@@ -150,8 +152,13 @@ def _own_names() -> set[str]:
 
 
 def first_name(*, display: str = "", signature_body: str = "", stored: str = "") -> str:
-    """Signature first, then the stored contact, then the display name; "" when none is a person's name."""
-    return signature_name(signature_body) or clean_name(stored) or clean_name(display)
+    """Signature first, then the stored contact, then the display name; "" when none is a person's name.
+    2026-12-13 ("Hi Maharsh," to an agent who signed "Mark"): only their own words count as a signature. The quoted history below
+    ("From: ... Sent: ...", "On ... wrote:", an Outlook rule) holds our own "Thanks,\nMaharsh"; and clean_name never returns our own name."""
+    own_words = str(signature_body or "")
+    if m := _QUOTE_START.search(own_words):
+        own_words = own_words[:m.start()]
+    return (signature_name(own_words) or bare_signature_name(own_words) or clean_name(stored) or clean_name(display))
 
 
 def greeting(name: str) -> str:

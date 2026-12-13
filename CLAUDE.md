@@ -3423,6 +3423,15 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   P1_BUYER_BLITZ for the ZIP. [BUYER-CONFIRMED] once per confirmed buyer; [INSPECTION-CLOCK] once a day for an accepted deal with no
   escrow (with the `emd_tracker --open` command). Buyer replies asking for media / the address / details / video / "send it" are answered
   by `buyer_packet_reply` (redacted summary + the "Confirmed" ask; a pass is not). `python -m engine.buyer_first --status`.
+- **v7.4b rules responder hotfix, 2026-12-13** (`tests/test_v74b_offer_out_and_greeting.py`; inside the v7.4 code freeze): the deterministic rules
+  path (`ai_negotiator._fallback`, run first in live modes) sent fresh / bumped numbers on threads whose real offer was typed in Gmail (two
+  threads that day: a $43K then $48K after an $80K offer and an e-signature request, and a $67K after a $65K offer). `offer_already_out(c)`
+  (`OFFER_OUT_GUARD`) now reads a stage past FLOOR_CONFIRMED (or FLOOR_CONFIRMED with no seller number in this message), a contracted deal,
+  a number in the thread history the desk never sent (`written_offers`, deposits ignored), or a contract sent for signature; any of those
+  plus a price / contract message = no number from the rules path and the message goes to the approval queue (HOLD_OFFER_OUT). When the only
+  evidence is the desk's own ladder / recorded offers (`DESK_LADDER_OUT`) the first pass hands the message to the model path (two-number limit,
+  self-audit). `_working_counter` also counts Gmail-typed numbers. Greeting: `reply_brain.first_name` reads the signature from the agent's own
+  words only (quoted history cut) and `clean_name` never returns the operator's own name ("Hi Maharsh," to an agent).
 
 ## Coding standards
 

@@ -1495,6 +1495,59 @@ def buyer_box_on_seller_thread(rec: dict[str, Any], item: dict[str, Any], core: 
                 or deal.get("stage") not in (None, "", "INQUIRY") or deal_ledger.seller_number(core))
 
 
+# 2026-12-13 (12375 E Outer Dr 15:29Z / 15:49Z, 3300 Dickinson Rd 14:14Z): the rules path priced a fresh $43K / $48K / $67K
+# "I could offer" onto threads where our own $80K / $65K was already in writing, the seller side had a floor (FLOOR_CONFIRMED) and the
+# purchase agreement had been sent for e-signature. The ladder only knew numbers the desk itself had sent (numbers typed in Gmail were
+# invisible), and nothing in the rules path looked at the deal's stage. Now: once any offer is out, the rules path never prices a thread.
+OFFER_OUT_GUARD = True
+DESK_LADDER_OUT = "number already sent"
+_WRITTEN_AMOUNT = re.compile(r"\$\s*(\d{1,3}(?:,\d{3})+|\d{4,})(?![\d,])|\b(\d{2,3}(?:\.\d)?)\s*[kK]\b")
+_OFFER_WORDS = re.compile(r"\b(?:offers?|cash|can work|could (?:do|pay)|would (?:do|pay)|price|best and final)\b", re.I)
+_CONTRACT_OUT = re.compile(
+    r"\b(?:docs?|documents?|contracts?|purchase (?:agreement|contract)|psa|paperwork|agreement)\b[^.!?\n]{0,40}"
+    r"\b(?:sent|out for|over for|ready (?:for|to)|signed|to sign)\b|"
+    r"\b(?:e-?sign(?:ature|ed|ing)?|electronic(?:ally)?\s+sign\w*|dotloop|docusign|authentisign|signature request)\b", re.I)
+
+
+def written_offers(history: list[dict[str, str]] | None) -> list[int]:
+    """Cash numbers we already put in writing in this thread, by the desk or typed by hand in Gmail (operator rows): an amount of
+    $5,000+ in a sentence that reads as an offer ("$80,000 can work for me", "My offer is $65,000 cash")."""
+    out: list[int] = []
+    for row in history or ():
+        if row.get("from") != "operator":
+            continue
+        for sentence in re.split(r"(?<=[.!?])\s+|\n+", str(row.get("text") or "")):
+            if not _OFFER_WORDS.search(sentence):
+                continue
+            for dollars, thousands in _WRITTEN_AMOUNT.findall(sentence):
+                value = int(dollars.replace(",", "")) if dollars else int(float(thousands) * 1000)
+                if value >= 5000 and value not in out:
+                    out.append(value)
+    return out
+
+
+def offer_already_out(c) -> str:
+    """Why this thread already has an offer out ("" when it doesn't): a written number (desk or Gmail), a recorded offer, a stage past
+    FLOOR_CONFIRMED (or a floor confirmed before this message), a signed / accepted deal, or a purchase agreement sent for signature.
+    The rules path then never states a number. "number already sent" (the desk's own ladder) is checked last: it is the one case the
+    model path's ladder and self-audit already see (a written number the desk itself sent counts only there)."""
+    deal = c.deal or {}
+    stage = str(deal.get("stage") or "").upper()
+    rank, floor_rank = deal_ledger.stage_rank(stage), deal_ledger.STAGES.index("FLOOR_CONFIRMED")
+    if stage != "DEAD" and (rank > floor_rank or (rank == floor_rank and not deal_ledger.seller_number(c.core))):
+        return f"stage {stage}"
+    if deal_ledger.contracted(deal):
+        return "contract signed or accepted"
+    desk = set(deal_ledger.offers_made(deal)) | set(thread_ladder(c.st, c.key, c.item)["numbers_sent"])
+    if set(written_offers(c.history)) - desk:
+        return "our number is in writing in this thread"
+    if any(_CONTRACT_OUT.search(str(row.get("text") or "")) for row in c.history or ()) or _CONTRACT_OUT.search(c.core or ""):
+        return "contract sent for signature"
+    if desk:
+        return DESK_LADDER_OUT
+    return ""
+
+
 def _working_counter(c, seller_price=None):
     """Use the stronger supported exit, with a lower-confidence ask-based opening guard."""
     from engine import deal_underwriting
@@ -1531,8 +1584,10 @@ def _working_counter(c, seller_price=None):
     ceiling = min(buyer_max - min(15_000, max(5000, target)), *limits) if limits else buyer_max - min(15_000, max(5000, target))
     counter = floor_to(ceiling, ROUND_TO)
     previous = thread_ladder(c.st, c.key, c.item)
+    if OFFER_OUT_GUARD:                                                # 2026-12-13: a number typed in Gmail counts as sent too
+        previous["numbers_sent"] += [n for n in written_offers(c.history) if n not in previous["numbers_sent"]]
     if previous["numbers_sent"]:
-        last = previous["numbers_sent"][-1]
+        last = max(previous["numbers_sent"]) if OFFER_OUT_GUARD else previous["numbers_sent"][-1]
         if counter < last or len(previous["numbers_sent"]) >= MAX_NUMBERS_PER_THREAD:
             return None
     return counter if counter >= 5000 else None
@@ -1678,6 +1733,8 @@ def _fallback(c, verdict, rng, *, always=True):
         row["from"] == "operator" and re.search(r"\b(?:I|we) (?:could|can|would) (?:offer|do|pay) \$\s*\d", row["text"], re.I)
         for row in c.history
     )
+    out = offer_already_out(c) if OFFER_OUT_GUARD else ""
+    our_offer = bool(our_offer or out)
     accepted = bool(_ACCEPTED.search(c.core) and our_offer)
     access = ACCESS.search(c.core) or WALK_TIME.search(c.core)
     media = _has_property_materials(c.inb, c.core)
@@ -1701,7 +1758,17 @@ def _fallback(c, verdict, rng, *, always=True):
         media = media and conversation.media_in(c.inb, c.core)   # "property materials" only when they really sent some
         backup = backup and conversation.says_under_contract(c.core)
     numbers, action = [], "SEND_PRICE_FREE_REPLY"
-    wanted = _working_counter(c, price or known.get("price_floor")) if ready else None
+    if out and (price or known.get("price_floor") or wants_offer or pushback or number_requested or accepted
+                or _CONTRACT_OUT.search(c.core) or _BEST_OFFER.search(c.core)):
+        # 2026-12-13: an offer is out and this message is about price or the contract: never a fresh / bumped number, a pass or an
+        # "I have the seller's number" from the rules path. Only the desk's own ladder is known to the model path (its two-number
+        # limit and self-audit), so the first pass hands that case on; anything else waits for the operator.
+        if out == DESK_LADDER_OUT and not always:
+            return None
+        to_approval(c.inb, verdict, c.rec, io=c.io, now=c.now, why=f"offer already out ({out}): the rules path never prices this thread",
+                    st=c.st, intent=verdict.scenario, extra={"action": "HOLD_OFFER_OUT", "mode": c.mode, "offer_out": out})
+        return "ai_queued"
+    wanted = None if out else (_working_counter(c, price or known.get("price_floor")) if ready else None)
     if wanted and deal_signals.price_block(c.deal, wanted):    # v5.6: a short sale: never under (or before) the lender's approval
         wanted = None
     buyer_first = bool(wanted and deal_ledger.buyer_first_block(c.deal, wanted))    # v5.6: no confirmed buyer number less our fee behind it
