@@ -305,6 +305,8 @@ def _convo_kind(key, reply_to=None) -> str:
     """The conversation kind of a text: "salvage-" keys are the one salvage, "correction-" keys the operator's correction of a false
     statement we sent (2026-12-11, owner-instructed; engine/conversation.py allows one per person per 7 days), replies, else auto."""
     key = str(key or "")
+    if reply_to is None and key.startswith("contract-"):           # v7.5: a signed deal's buyer pitch (engine/contract_blast): the per-property
+        return "buyer_hunt_pitch"                                  # hunt cap, the daily cap and every body rule; not the cross-deal cold cap
     return ("salvage" if key.startswith("salvage-") else "correction" if key.startswith("correction-")
             else "reply" if reply_to is not None else "auto")
 

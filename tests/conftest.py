@@ -605,3 +605,21 @@ def _pre_v74_defaults(request):
         pass
     yield
     mp.undo()
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _pre_v75_defaults(request):
+    """v7.5: the contract blast (uncapped e-mail + text buyer outreach on a signed deal, its own lane), the 25-buyer shortlist, the whole
+    shortlist in an accepted / BUYER_HUNT deal's first wave and the warm-reply reserve. Older fixtures pin the v7.4 behavior;
+    tests/test_v75_* run the new rules."""
+    if request.module.__name__.rpartition(".")[2].startswith("test_v75_"):
+        yield
+        return
+    from engine import buyer_shortlist, contract_blast
+    mp = pytest.MonkeyPatch()
+    mp.setattr(contract_blast, "ENABLED", False)
+    mp.setattr(contract_blast, "REPLY_RESERVE", 0)
+    mp.setattr(buyer_shortlist, "SHORTLIST_SIZE", 15)
+    mp.setattr(buyer_shortlist, "BLAST_WHOLE_SHORTLIST", False)
+    yield
+    mp.undo()
