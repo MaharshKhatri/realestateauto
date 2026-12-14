@@ -177,7 +177,10 @@ def first_name(name: str | None, fallback: str = "there") -> str:
             return f"{postal_title(core) if core.isupper() or core.islower() else core} Team"
         return fallback
     parts = _letters_name(raw).split()
-    return parts[0].title() if parts else fallback
+    first = parts[0].title() if parts else ""
+    if not first or first.lower() in {"associate", "broker", "realtor", "agent", "team", "office", "llc", "inc", "corp"}:
+        return fallback
+    return first
 
 
 def pick(options: list[str] | tuple[str, ...], key: int | str | None) -> str:
@@ -576,6 +579,157 @@ def seller_guard(text: str) -> str:
 
 
 # -- lint --------------------------------------------------------------------------------------------
+# v7.6: per-mailbox plain-text signatures with Direct phone & clean CAN-SPAM separation (pinned off for older tests in conftest).
+MAILBOX_SIGNATURES = True
+DEFAULT_DIRECT_PHONE = "(732) 630-9417"
+MAILBOX_TITLES: dict[str, tuple[str, str]] = {
+    "maharsh@khatriacquisitions.com": ("Maharsh Khatri", "Managing Partner | Khatri Acquisitions"),
+    "acquisitions@khatriacquisitions.com": ("Maharsh Khatri", "Acquisitions | Khatri Acquisitions"),
+    "maharsh@khatriinvestments.com": ("Maharsh Khatri", "Acquisitions | Khatri Investments"),
+    "acquisitions@khatriinvestments.com": ("Maharsh Khatri", "Acquisitions Team | Khatri Investments"),
+    "maharsh@khatrimidwest.com": ("Maharsh Khatri", "Acquisitions | Khatri Midwest"),
+    "acquisitions@khatrimidwest.com": ("Maharsh Khatri", "Acquisitions Team | Khatri Midwest"),
+}
+_STATUTORY_TAIL_RE = re.compile(
+    r"(?i)^(?:This solicitation is not from a licensed|Solicitor:|Expected purchaser|Who's buying:|Why it nets|"
+    r"Private investor / principal|I'm an investor buying as a principal|Price:|Property:|"
+    r"If you'd rather|To stop hearing|Reply \"?no more)"
+)
+_LEGACY_SIG_LINE_RE = re.compile(
+    r"(?i)^(?:Thanks|Thank you|Best|Regards|Sincerely)[,!.]?$|"
+    r"^(?:Maharsh|Maharsh Khatri|Khatri Acquisitions|Khatri Investments|Khatri Midwest|"
+    r"Managing Partner\s*\||Acquisitions(?: Team)?\s*\||Maharsh Khatri\s*\||Direct:\s*)"
+)
+
+
+def _sig_phone_text(op: dict[str, str] | None = None) -> str:
+    op = op or operator()
+    if email_only():
+        return ""
+    raw = str(op.get("phone") or "").strip() or DEFAULT_DIRECT_PHONE
+    return raw if raw.lower().startswith("direct:") else f"Direct: {raw}"
+
+
+def mailbox_signature_lines(sender_email: str | None = None, op: dict[str, str] | None = None) -> list[str]:
+    """Per-domain plain-text signature (zero images, zero URLs, no duplicate names)."""
+    op = op or operator()
+    addr = str(sender_email or "").strip().lower()
+    if addr in MAILBOX_TITLES:
+        lines = list(MAILBOX_TITLES[addr])
+    elif addr.endswith(("@gmail.com", "@googlemail.com")) or not addr:
+        lines = ["Maharsh Khatri | Khatri Acquisitions"]
+    else:
+        local, _, dom = addr.partition("@")
+        brand_map = {
+            "khatriacquisitions.com": "Khatri Acquisitions",
+            "khatriinvestments.com": "Khatri Investments",
+            "khatrimidwest.com": "Khatri Midwest",
+        }
+        brand = brand_map.get(dom, brand_name() or op.get("company") or "Khatri Acquisitions")
+        if local == "acquisitions" and dom in ("khatriinvestments.com", "khatrimidwest.com"):
+            role = f"Acquisitions Team | {brand}"
+        elif local == "acquisitions":
+            role = f"Acquisitions | {brand}"
+        elif local == "maharsh" and dom == "khatriacquisitions.com":
+            role = f"Managing Partner | {brand}"
+        elif local == "maharsh":
+            role = f"Acquisitions | {brand}"
+        else:
+            role = f"Maharsh Khatri | {brand}"
+        lines = ["Maharsh Khatri", role] if not role.startswith("Maharsh Khatri") else [role]
+    phone_line = _sig_phone_text(op)
+    if phone_line:
+        lines.append(phone_line)
+    return lines
+
+
+def apply_mailbox_signature(text: str, sender_email: str | None, op: dict[str, str] | None = None, *, cold: bool = False) -> str:
+    """Cleanly replace cramped 'Thanks, Maharsh / Khatri Acquisitions / Maharsh Khatri' signatures with per-mailbox plain-text formatting.
+
+    Preserves statutory disclosures, deal summary lines, and cleanly separates CAN-SPAM postal address + opt-out on cold outreach.
+    """
+    raw = str(text or "")
+    if not raw.strip() or not sender_email:
+        return raw
+    op = op or operator()
+    sig_lines = mailbox_signature_lines(sender_email, op)
+    postal = str(op.get("postal") or "").strip()
+    lines = raw.splitlines()
+    signoff_idx = next((i for i, ln in enumerate(lines) if ln.strip() in SIGNOFFS), None)
+    if signoff_idx is None:
+        # Handle bodies without an existing sign-off: split off trailing footer/statutory/postal/opt-out lines cleanly
+        body_lines: list[str] = []
+        tail_lines = []
+        in_tail = False
+        for ln in lines:
+            s = ln.strip()
+            if not in_tail and (
+                has_opt_out_line(s)
+                or _STATUTORY_TAIL_RE.match(s)
+                or (postal and postal.casefold() in s.casefold())
+                or re.search(r"\b[A-Z]{2}\s+\d{5}(?:-\d{4})?\b", s)
+                and ("," in s or "reply stop" in s.lower() or "opt out" in s.lower())
+            ):
+                in_tail = True
+            if in_tail:
+                tail_lines.append(ln)
+            else:
+                body_lines.append(ln)
+        head = "\n".join(body_lines).rstrip()
+    else:
+        head = "\n".join(lines[:signoff_idx]).rstrip()
+        tail_lines = lines[signoff_idx + 1:]
+    statutory_lines: list[str] = []
+    other_lines: list[str] = []
+    saw_postal = False
+    saw_opt_out = False
+    for ln in tail_lines:
+        s = ln.strip()
+        if not s:
+            continue
+        if has_opt_out_line(s):
+            saw_opt_out = True
+            if "." in s:
+                pre = s.split("Reply stop", 1)[0].split("reply stop", 1)[0].strip(" .")
+                if pre and ((postal and postal.casefold() in pre.casefold()) or re.search(r"\b[A-Z]{2}\s+\d{5}(?:-\d{4})?\b", pre)):
+                    saw_postal = True
+                    if not postal:
+                        postal = re.sub(r"^(?:Maharsh(?:\s+Khatri)?|Khatri\s+\w+|Mail:\s*),\s*", "", pre, flags=re.I).strip()
+            continue
+        if (postal and postal.casefold() in s.casefold()) or re.search(r"\b[A-Z]{2}\s+\d{5}(?:-\d{4})?\b", s):
+            saw_postal = True
+            if not postal:
+                postal = re.sub(r"^(?:Maharsh(?:\s+Khatri)?|Khatri\s+\w+|Mail:\s*),\s*", "", s, flags=re.I).strip()
+            continue
+        if _STATUTORY_TAIL_RE.match(s):
+            statutory_lines.append(s)
+            continue
+        if _LEGACY_SIG_LINE_RE.match(s) or s == str(op.get("phone") or "").strip() or s == DEFAULT_DIRECT_PHONE:
+            continue
+        if brand_name() and s.casefold() == brand_name().casefold():
+            continue
+        if str(op.get("company") or "").strip().casefold() == s.casefold():
+            continue
+        if s.casefold() in {"maharsh", "maharsh khatri"}:
+            continue
+        other_lines.append(s)
+    blocks = []
+    if head:
+        blocks.append(head)
+    blocks.append("\n".join(["Thanks,", *sig_lines]))
+    if other_lines:
+        blocks.append("\n".join(other_lines))
+    footer_block = list(statutory_lines)
+    if cold:
+        if (saw_postal or postal) and postal:
+            footer_block.append(postal)
+        if saw_opt_out or cold:
+            footer_block.append(OPT_OUT_LINE)
+    if footer_block:
+        blocks.append("\n".join(dict.fromkeys(footer_block)))
+    return "\n\n".join(blocks)
+
+
 def split_signature(text: str) -> tuple[str, str]:
     """(everything above the sign-off, the sign-off and below). Falls back to the divider, then the whole text."""
     lines = text.splitlines()
@@ -594,7 +748,11 @@ def word_count(text: str) -> int:
 
 
 _GREETING_ANY = re.compile(r"^\s*(?:hi|hello|hey|dear|good (?:morning|afternoon|evening))\b([^\n]{0,80})", re.I | re.M)
-_GREETING_BAD = re.compile(r"\b(?:partners?|buyers?|agents?)\b|<<<|>>>|[{}]", re.I)
+_GREETING_BAD = re.compile(
+    r"\b(?:partners?|buyers?|agents?|associates?|brokers?|realtors?|offices?|llc|inc|corp|ltd|company|realty)\b|"
+    r"^\s*(?:the\s+)?teams?\s*$|<<<|>>>|[{}]",
+    re.I,
+)
 
 
 def greeting_problem(text: str) -> str:
@@ -608,9 +766,36 @@ def greeting_problem(text: str) -> str:
     return ""
 
 
+_CALLING_NOW_RE = re.compile(r"(?i)\b(?:(?:i(?:'m| am)?\s+)?calling you (?:right )?now|giv(?:e|ing) you a call right now)\b")
+_RAW_JSON_RE = re.compile(r'^\s*[\[{]|"(?:body|reply|decision|action|confidence|reasoning_short|read|self_check)"\s*:')
+
+
+def contains_raw_json(text: str) -> bool:
+    return bool(_RAW_JSON_RE.search(str(text or "").strip()))
+
+
+def unwrap_json_body(text: str) -> str:
+    """If a draft accidentally returned `{"body": "..."}`, extract its body string; if unrecoverable JSON, return ''."""
+    s = str(text or "").strip()
+    if not s.startswith("{"):
+        return text
+    import json
+    try:
+        obj = json.loads(s)
+        if isinstance(obj, dict) and isinstance(obj.get("body"), str):
+            return obj["body"].strip()
+    except ValueError:
+        pass
+    return text
+
+
 def lint(text: str, *, max_words: int = MAX_WORDS, sms: bool = False, deal: dict | None = None, now: Any = None) -> list[str]:
     """Problems that make a message read as spam, AI or legalese. Empty list = ship it."""
     problems: list[str] = []
+    if contains_raw_json(text):
+        problems.append("raw JSON text in outbound copy")
+    if _CALLING_NOW_RE.search(str(text or "")):
+        problems.append("falsely claims 'calling you now'")
     if greet := greeting_problem(text):
         problems.append(greet)
     if "—" in text:

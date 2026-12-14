@@ -612,7 +612,7 @@ def _pre_v75_defaults(request):
     """v7.5: the contract blast (uncapped e-mail + text buyer outreach on a signed deal, its own lane), the 25-buyer shortlist, the whole
     shortlist in an accepted / BUYER_HUNT deal's first wave and the warm-reply reserve. Older fixtures pin the v7.4 behavior;
     tests/test_v75_* run the new rules."""
-    if request.module.__name__.rpartition(".")[2].startswith("test_v75_"):
+    if request.module.__name__.rpartition(".")[2].startswith(("test_v75_", "test_v76_")):
         yield
         return
     from engine import buyer_shortlist, contract_blast
@@ -621,5 +621,49 @@ def _pre_v75_defaults(request):
     mp.setattr(contract_blast, "REPLY_RESERVE", 0)
     mp.setattr(buyer_shortlist, "SHORTLIST_SIZE", 15)
     mp.setattr(buyer_shortlist, "BLAST_WHOLE_SHORTLIST", False)
+    yield
+    mp.undo()
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _pre_v76_defaults(request):
+    """v7.6: pin pre-v76 constants on older test modules while letting tests/test_v76_* verify all v7.6 behaviors."""
+    import sys
+    from datetime import timedelta
+    from scripts import national_autopilot as na
+    if request.module.__name__.rpartition(".")[2].startswith("test_v76_"):
+        mp = pytest.MonkeyPatch()
+        mp.delenv("AUTO_NEG_EVERY_SECONDS", raising=False)
+        mp.setattr(na, "AUTO_NEG_EVERY", timedelta(seconds=60))
+        if "national_autopilot" in sys.modules:
+            mp.setattr(sys.modules["national_autopilot"], "AUTO_NEG_EVERY", timedelta(seconds=60))
+        yield
+        mp.undo()
+        return
+    from engine import (
+        ai_negotiator, auto_negotiator, contract_blast, conversation,
+        human_copy, llm_router, routine_replies, sms_gateway, sms_negotiator,
+    )
+    from scripts import capacity_orchestrator
+    mp = pytest.MonkeyPatch()
+    if contract_blast.REPLY_RESERVE == 8:
+        mp.setattr(contract_blast, "REPLY_RESERVE", 2)
+        mp.setattr(contract_blast, "RESERVE_UNTIL_HOUR", 16)
+    mp.setenv("AUTO_NEG_EVERY_SECONDS", "180")
+    mp.setattr(na, "AUTO_NEG_EVERY", timedelta(minutes=3))
+    if "national_autopilot" in sys.modules:
+        mp.setattr(sys.modules["national_autopilot"], "AUTO_NEG_EVERY", timedelta(minutes=3))
+    mp.setattr(ai_negotiator, "INVITED_OFFER_ROUTE", False)
+    mp.setattr(human_copy, "MAILBOX_SIGNATURES", False)
+    mp.setattr(auto_negotiator, "P0_P1_FAST_LANE", False)
+    mp.setattr(conversation, "LIVE_SESSION_FAST_LANE", False)
+    mp.setattr(conversation, "ACTIVE_DEAL_BUYER_EXEMPT", False)
+    mp.setattr(routine_replies, "LIVE_FAST_LANE", False)
+    mp.setattr(ai_negotiator, "LIVE_SESSION_MODE", False)
+    mp.setattr(llm_router, "FREE_FIRST_NORMAL", False)
+    mp.setattr(capacity_orchestrator, "REFILL_TRIGGER_DAYS", 0.0)
+    mp.setattr(sms_gateway, "LIVE_SESSION_FAST_LANE", False, raising=False)
+    mp.setattr(sms_negotiator, "SAFE_CONTEXT_FALLBACK", False)
+    mp.setattr(sms_negotiator, "STUCK_BUYER_FALLBACK", False)
     yield
     mp.undo()

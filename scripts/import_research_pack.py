@@ -1179,11 +1179,13 @@ _TEAM_WORDS = re.compile(r"(?i)\b(?:team|group|office|offices|realty|realtors?|p
 def person_name(name: Any) -> str:
     """The agent's full personal name ("Pat Example, REALTOR" -> "Pat Example"), or "" for a team, an office, two people or a first name
     alone: the waterfall only ever searches one named person (never a guess from part of a name)."""
-    base = " ".join(re.split(r"\s+[-|/–—]\s+|,|\(", str(name or ""))[0].split())
-    toks = [t for t in re.findall(r"[A-Za-z][A-Za-z.'-]*", base) if len(t.strip(".")) > 1]
-    if len(toks) < 2 or _TEAM_WORDS.search(base) or "&" in base or re.search(r"(?i)\band\b", base):
-        return ""
-    return base
+    raw = str(name or "")
+    for chunk in re.split(r"\s+[-|/–—]\s+|,|\(|\s*&\s*|\s+\band\b\s+", raw, flags=re.IGNORECASE):
+        base = " ".join(chunk.rstrip(")").split())
+        toks = [t for t in re.findall(r"[A-Za-z][A-Za-z.'-]*", base) if len(t.strip(".")) > 1]
+        if len(toks) >= 2 and not _TEAM_WORDS.search(base) and "&" not in base and not re.search(r"(?i)\band\b", base):
+            return base
+    return ""
 
 
 def office_domain_of(audit: dict[str, Any] | None) -> str:
@@ -1869,7 +1871,8 @@ class Importer:
         office_name = str(((deal.audit or {}).get("office") or {}).get("name") or "") if isinstance((deal.audit or {}).get("office"), dict) else ""
         call = supported_kwargs(fn, {"brokerage": lead.brokerage or office_name or None, "office_domain": office or None,
                                      "city": lead.city or None, "state": lead.state or None, "phone": lead.phone or None, "dry": dry,
-                                     "now": self.now, "exclude": list(up.exclude), "want_email": True, "want_phone": False})
+                                     "now": self.now, "exclude": list(up.exclude), "want_email": True,
+                                     "want_phone": not bool(lead.phone)})
         if dry and "dry" not in call:
             self.fun.errors["find_agent_email_has_no_dry_mode"] = 1      # a version with no dry mode is never called when nothing may be spent
             self.lost(up, "no_dry_mode", note=False)
@@ -1882,6 +1885,11 @@ class Importer:
             self.fun.errors[f"find_agent_email:{type(exc).__name__}"] += 1
             self.lost(up, "error", note=live)
             return None
+        if up.sms and not lead.phone and isinstance(res, dict) and res.get("phone"):
+            p_disp, p_digits = esp.textable_phone(res.get("phone"))
+            if p_digits and not self.stopped([], p_digits):
+                up.row["Agent_Phone"] = p_disp or str(res.get("phone"))
+                self.fun.waterfall["found_phone"] += 1
         for code in (res.get("reasons") if isinstance(res, dict) and isinstance(res.get("reasons"), list) else []):
             if isinstance(code, str) and REASON_CODE.fullmatch(code.lower()):
                 self.fun.waterfall[f"reason:{code.lower()}"] += 1        # contract A's own codes (caps, a catch-all domain ...): codes only

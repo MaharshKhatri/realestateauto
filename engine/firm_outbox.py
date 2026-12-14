@@ -1104,7 +1104,11 @@ def compose(row: FirmOutbox, op: dict[str, str], message_id: str, user: str) -> 
     if not (lines and re.fullmatch(r"(?i)(thanks|thank you|best|regards|best regards|sincerely|cheers)[,.!]?",
                                    lines[-1].strip())):
         body += "\n\nThanks,"                         # the house sign-off above the signature, as in agent e-mails
-    msg.set_content(body + footer(op, row.kind in COLD_KINDS))
+    from engine import human_copy as hc
+    content = body + footer(op, row.kind in COLD_KINDS)
+    if hc.MAILBOX_SIGNATURES and user:
+        content = hc.apply_mailbox_signature(content, user, op, cold=row.kind in COLD_KINDS)
+    msg.set_content(content)
     for a in row.attachments_json or []:
         try:
             msg.add_attachment(base64.b64decode(a["b64"]), maintype="application",

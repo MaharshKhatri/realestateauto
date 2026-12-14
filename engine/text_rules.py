@@ -53,10 +53,15 @@ _NO_WORDS = re.compile(r"[\w$]", re.UNICODE)
 def is_reaction(text: str) -> bool:
     """The whole message is one or more reactions ("Liked “…”", "Loved \"…\"", "Reacted 👍 to “…”") or only emoji / punctuation ("👍",
     "🙏🏽", "!!"): no reply, no alert, not unanswered."""
-    text = str(text or "").strip()
-    if text and "?" not in text and not _NO_WORDS.search(text):
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+    stripped = strip_reactions(raw)
+    if bool(REACTION.search(raw)) and not stripped:
         return True
-    return bool(text) and bool(REACTION.search(text)) and not strip_reactions(text)
+    if "?" not in raw and not _NO_WORDS.search(raw):
+        return True
+    return False
 
 
 STRICT_BOOKED = True            # v6.8: "booked" = a walker or a buyer booked it, or the agent's own confirmed text (fixtures before v6.8 pin it off)

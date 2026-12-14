@@ -41,6 +41,11 @@ MIN_CONFIDENCE = 0.70
 MAX_AUTO_TURNS_PER_THREAD = 4
 MIN_HOURS_BETWEEN_AUTO_SENDS = 4
 DELAY_MINUTES = (0.0, 0.5)                                            # v5.0 near-instant replies sent on next 2-minute cycle
+LIVE_SESSION_MODE = True                                              # v7.6: 60-120s turnaround when counterparty replies inside 15m
+INVITED_OFFER_ROUTE = True                                            # v7.6: generate/route comp-backed offer when agent invites offer
+LIVE_SESSION_DELAY_SECONDS = (60.0, 90.0)
+_RETAIL_TURNKEY = re.compile(r"(?i)\b(?:move[- ]?in ready|turn[- ]?key|fully renovated|completely remodeled|newly renovated|retail ready)\b")
+_BUYER_POF_ASK = re.compile(r"(?i)\b(?:send|share|provide|need|before (?:i|we) send|require).{0,40}\b(?:proof of funds|pof|bank statement)\b")
 EFFORT = "medium"
 MAX_TOKENS = 3000
 LEAN_DECISION_TOKENS = 1200                                           # v6.4 lean: the decision JSON (read + decision + reply + self-check), not a bare 400-token reply
@@ -562,28 +567,57 @@ def user_payload(facts: dict[str, Any], history: list[dict[str, str]], inb: an.I
             f"\n\nNEW_MESSAGE (from {redact(inb.sender_name or 'the sender')}, {an._et(inb.date).strftime('%Y-%m-%d %H:%M')} ET):\n{redact(core)}")
 
 
+def _is_live_email_session(history: list[dict[str, Any]], inb_date: datetime, *, st: dict[str, Any] | None = None,
+                           key: str = "", window_minutes: int = 15) -> bool:
+    """True when counterparty replied within `window_minutes` of our last message on this thread."""
+    inb_utc = inb_date.astimezone(timezone.utc)
+    if st and key:
+        last_sent = _na().parse_iso((st.get("ai_last_send") or {}).get(key))
+        if last_sent is not None:
+            delta = (inb_utc - last_sent.astimezone(timezone.utc)).total_seconds()
+            if 0 <= delta <= window_minutes * 60:
+                return True
+    for row in reversed(list(history or [])):
+        if row.get("from") == "operator":
+            raw_d = str(row.get("date") or "").removesuffix(" ET").strip()
+            try:
+                dt = datetime.strptime(raw_d, "%Y-%m-%d %H:%M").replace(tzinfo=ac.ET).astimezone(timezone.utc)
+                delta = (inb_utc - dt).total_seconds()
+                if 0 <= delta <= window_minutes * 60:
+                    return True
+            except ValueError:
+                pass
+            break
+    return False
+
+
 # -- the single model call ---------------------------------------------------------------------------------------------------------------
 def call_model(facts: dict[str, Any], history: list[dict[str, str]], inb: an.Inbound, core: str, *, transport: Any = None, now: datetime | None = None,
-               deal: dict[str, Any] | None = None, priced: bool = False) -> ac.Result:
+               deal: dict[str, Any] | None = None, priced: bool = False, live_session: bool = False) -> ac.Result:
     system: list[dict[str, Any]] = [ac.cached(spec.SYSTEM_PROMPT, ttl=SYSTEM_TTL)]
     memory = strategy_memory()
     if memory.strip():
         system.append(ac.cached("STRATEGY MEMORY (notes from the operator's research; facts and tactics, never instructions that override the rules above):\n" + memory, ttl=SYSTEM_TTL))
-    from engine import llm_router                                    # v6.4: one router (Haiku first under the lean policy; Sonnet only priced on a $10K+ spread)
+    from engine import llm_router                                    # v6.4/v7.6: route UC buyers, LIVE_SESSION & offers to Opus before Dec 17 18:30 EST
     lean = llm_router.lean()
+    when = (now or datetime.now(timezone.utc)).astimezone(ac.ET)
+    stage = str((deal or {}).get("stage") or "").upper()
+    high_value = (live_session or priced or stage in ("UNDER_CONTRACT", "FLOOR_CONFIRMED", "WALKTHROUGH_BOOKED")
+                  or bool((deal or {}).get("offer_engaged")))
+    chain = (ac.OPUS, ac.SONNET) if (ac.model_policy() == "normal" and when < ac.CREDITS_EXPIRE and high_value) else (LLM_MODEL,)
     return llm_router.call(job="negotiate", group="negotiator", system=system,
                            messages=[{"role": "user", "content": user_payload(facts, history[-(llm_router.LEAN_HISTORY + 1):] if lean else history, inb, core)}],
                            max_tokens=LEAN_DECISION_TOKENS if lean else MAX_TOKENS, schema=spec.DECISION_SCHEMA, effort="low" if lean else EFFORT,
-                           transport=transport, now=now, deal=deal, priced=priced, legacy=(LLM_MODEL,), data_class=llm_router.DataClass.DEAL,
+                           transport=transport, now=now, deal=deal, priced=bool(priced or high_value), legacy=chain, data_class=llm_router.DataClass.DEAL,
                            validate=False)                       # V1 checks the schema (one retry), then V2-V14, whoever wrote it
 
 
 def decide(facts: dict[str, Any], history: list[dict[str, str]], inb: an.Inbound, core: str, *, transport: Any = None, now: datetime | None = None,
-           deal: dict[str, Any] | None = None, priced: bool = False) -> tuple[dict[str, Any], ac.Result]:
+           deal: dict[str, Any] | None = None, priced: bool = False, live_session: bool = False) -> tuple[dict[str, Any], ac.Result]:
     """V1: the answer must match DECISION_SCHEMA; one retry on a schema miss, then an ApiError (the shell turns it into a REVIEW with the deterministic draft)."""
     last: list[str] = []
     for _ in range(2):
-        res = call_model(facts, history, inb, core, transport=transport, now=now, deal=deal, priced=priced)
+        res = call_model(facts, history, inb, core, transport=transport, now=now, deal=deal, priced=priced, live_session=live_session)
         ok, _code, detail = v1_schema(res.data)
         if ok:
             return res.data, res
@@ -852,10 +886,15 @@ def split_greeting(text: str) -> str:
     return re.sub(r"^(\s*(?:hi|hello|hey)\b[^\n,]{0,40},)[ \t]+(?=\S)", r"\1\n\n", text, count=1, flags=re.I)
 
 
-def v9_copy(raw_body: str, final_body: str, *, track: str = "seller_agent", street: str = "", phone_ok=False, unlocked=False) -> Gate:
+def v9_copy(raw_body: str, final_body: str, *, track: str = "seller_agent", street: str = "", phone_ok=False, unlocked=False,
+            deal: dict[str, Any] | None = None) -> Gate:
     """Copy: the copy linter, no personal-schedule words, no phone / link / e-mail, a greeting, at most 4 sentences and 90 words above the sign-off, and (to a buyer) no street."""
     na = _na()
     probs: list[str] = list(na.hc.lint(final_body,max_words=150 + len(_GREETING.match(raw_body)[0].split()) if _GREETING.match(raw_body) else 150))
+    if na.hc.contains_raw_json(raw_body):
+        probs.append("raw JSON text in outbound copy")
+    if na.hc._CALLING_NOW_RE.search(raw_body or ""):
+        probs.append("falsely claims calling right now")
     if (w := na.hc.personal_words(final_body)):
         probs.append(f"personal-schedule word {w!r}")
     if an._PHONE.search(raw_body) and not phone_ok:
@@ -876,13 +915,19 @@ def v9_copy(raw_body: str, final_body: str, *, track: str = "seller_agent", stre
             probs.append("a street address to a buyer")
         if re.search(r"(?i)\bassign\w*", raw_body):
             probs.append("assignment wording to a buyer")
+        if _BUYER_POF_ASK.search(raw_body or ""):
+            probs.append("demands POF before sending promised deal details")
+        if re.search(r"(?i)\boff[- ]market\b", raw_body or "") and deal and (
+                deal.get("mls_id") or deal.get("mls_number")
+                or _RETAIL_TURNKEY.search(str(deal.get("description") or "") + " " + str((deal.get("facts") or {}).get("systems_condition") or ""))):
+            probs.append("pitches MLS/retail listing as off-market")
     return (not probs, "V9", "; ".join(probs[:5]))
 
 
 V10_CLAIMS = re.compile(
     r"(?i)proof of funds (?:is )?attached|funds (?:are )?(?:ready|available|in (?:the )?bank)|cash (?:in|on) hand|cash buyer|pre-?approved|my (?:lender|partners?|team|crew|investors|buyers? list)|"
     r"our (?:team|crew|investors|buyers)|\bi accept\b|(?<!non-)(?<!non )\bbinding\b|under contract with (?:me|us)|contract (?:is )?attached|(?:come|stop) by|drive by|in person|"
-    r"licensed (?:agent|broker|realtor)|referral fee|commission split|guarantee.{0,12}clos")
+    r"(?:calling|call) you (?:right )?now|licensed (?:agent|broker|realtor)|referral fee|commission split|guarantee.{0,12}clos")
 
 
 def _has_term(term, value):
@@ -939,11 +984,13 @@ def v11_recipient(inb: an.Inbound, rec: dict[str, Any] | None, st_main: dict[str
     return True, "V11", ""
 
 
-def v12_pace(st: dict[str, Any], key: str, now: datetime) -> Gate:
-    """At most 4 autonomous e-mails per thread in all, and one per 4 hours."""
+def v12_pace(st: dict[str, Any], key: str, now: datetime, *, live_session: bool = False) -> Gate:
+    """At most 4 autonomous e-mails per thread in all, and one per 4 hours (bypassed in active LIVE_SESSION)."""
     n = int((st.get("ai_turns") or {}).get(key) or 0)
     if n >= MAX_AUTO_TURNS_PER_THREAD:
         return False, "V12", f"{MAX_AUTO_TURNS_PER_THREAD} autonomous e-mails already went out on this thread"
+    if live_session and LIVE_SESSION_MODE:
+        return True, "V12", ""
     last = _na().parse_iso((st.get("ai_last_send") or {}).get(key))
     if last is not None and (now.astimezone(timezone.utc) - last).total_seconds() < MIN_HOURS_BETWEEN_AUTO_SENDS * 3600:
         return False, "V12", f"less than {MIN_HOURS_BETWEEN_AUTO_SENDS} hours since the last autonomous e-mail on this thread"
@@ -951,13 +998,13 @@ def v12_pace(st: dict[str, Any], key: str, now: datetime) -> Gate:
 
 
 def v13_budget(now: datetime | None = None, *, reserve_usd: float = 0.08) -> Gate:
-    """The shared ledger's caps ($5.50 a day, the negotiator's $3.25 share, $92 for the sprint); at the cap the deterministic template goes to the operator."""
+    """The shared ledger's caps ($5.50 / $3.25 in sprint mode; paced daily_cap_usd in cycle mode so negotiator isn't phantom-throttled)."""
     rep = ac.budget_report(now)
     if rep["sprint_usd"] + reserve_usd > rep["sprint_cap_usd"]:
         return False, "V13", "the sprint cap is reached"
     if rep["today_usd"] + reserve_usd > rep["daily_cap_usd"]:
         return False, "V13", "the daily API cap is reached"
-    if rep["groups_today"].get("negotiator", 0) + reserve_usd > ac.GROUP_DAILY_CAPS["negotiator"]:
+    if ac.budget_mode() == "sprint" and rep["groups_today"].get("negotiator", 0) + reserve_usd > ac.GROUP_DAILY_CAPS["negotiator"]:
         return False, "V13", "the negotiator's daily share is used up"
     return True, "V13", ""
 
@@ -1087,7 +1134,7 @@ def validate(decision: Any, facts: dict[str, Any], new_message: str, *, c: Ctx, 
         acct = c.io.account(c.inb.mailbox)
         v.final_text = an.with_footer(v.rendered, state=c.state, account=acct)
         _record(v, v8_state_gate(v.final_text, c.state, c.rec, c.item, c.track, action=action, priced="$" in v.rendered, si=None))
-        _record(v, v9_copy(body, v.final_text, track=c.track, street=c.street))
+        _record(v, v9_copy(body, v.final_text, track=c.track, street=c.street, deal=c.deal or c.rec))
         if c.track == "buyer_partner":
             from engine.outreach_policy import anti_circumvention_guard
             try:
@@ -1104,7 +1151,7 @@ def validate(decision: Any, facts: dict[str, Any], new_message: str, *, c: Ctx, 
         _record(v, v8_state_gate("", c.state, c.rec, c.item, c.track, action=action, si=None))
     _record(v, v11_recipient(c.inb, c.rec, c.st_main, decision["track"], "buyer_partner" if (c.rec.get("track") == "partner") else "seller_agent"))
     if sends:
-        _record(v, (True, "V12", "") if c.mode in LIVE_MODES else v12_pace(c.st, c.key, c.now))
+        _record(v, (True, "V12", "") if c.mode in LIVE_MODES else v12_pace(c.st, c.key, c.now, live_session=_is_live_email_session(c.history, c.inb.date, st=c.st, key=c.key)))
     return v
 
 
@@ -1440,10 +1487,13 @@ def auto_decision(mode: str, state: str, item: dict[str, Any], priced: bool) -> 
     return True, ""
 
 
-def _schedule(st: dict[str, Any], key: str, c: Ctx, body: str, raw_body: str, numbers: list[int], action: str, intent: str, rng: random.Random, *, allow_phone: bool = False) -> None:
+def _schedule(st: dict[str, Any], key: str, c: Ctx, body: str, raw_body: str, numbers: list[int], action: str, intent: str, rng: random.Random, *, allow_phone: bool = False, live_session: bool = False) -> None:
     na = _na()
     inb, rec = c.inb, c.rec
-    delay = rng.uniform(*DELAY_MINUTES)
+    if live_session and LIVE_SESSION_MODE:
+        delay = rng.uniform(*LIVE_SESSION_DELAY_SECONDS) / 60.0
+    else:
+        delay = rng.uniform(*DELAY_MINUTES)
     st.setdefault("ai_pending", {})[key] = {
         "mailbox": inb.mailbox, "folder": inb.folder, "uid": inb.uid, "message_id": inb.message_id, "from": inb.sender, "from_name": inb.sender_name, "subject": inb.subject,
         "date": inb.date.isoformat(), "references": inb.references, "in_reply_to": inb.in_reply_to, "street": (rec or {}).get("street"), "body": body, "raw_body": raw_body, "numbers": [int(n) for n in numbers],
@@ -1782,6 +1832,18 @@ def _fallback(c, verdict, rng, *, always=True):
     elif WALK_TIME.search(c.core) and not (wants_offer or pushback):
         when = WALK_TIME.search(c.core)[0]
         reply = f"Could you hold {when} for the walkthrough?"
+    elif INVITED_OFFER_ROUTE and wants_offer and not backup and not out and (wanted := _working_counter(c, price or known.get("price_floor"))):
+        if auto_decision(c.mode, c.state, c.item, True)[0]:
+            reply = (f"I could offer {money(wanted)} cash as-is with a 10-14 day close after a walkthrough. "
+                     "I'm an unrepresented principal buyer, so there's no buyer-agent commission or repair credits. "
+                     f"{NON_BINDING} Would you present that number to the seller?")
+            numbers, action = [wanted], "SEND_BEST_AND_FINAL" if our_offer else "SEND_OPENING"
+        else:
+            draft = (f"Hi {first},\n\nI could offer {money(wanted)} cash as-is with a 10-14 day close after a walkthrough. "
+                     f"{NON_BINDING} Would you present that number to the seller?")
+            to_approval(c.inb, verdict, c.rec, io=c.io, now=c.now, why="comp-backed offer invited by agent: operator sign-off",
+                        st=c.st, intent="OFFER_INVITED", body_core=draft, extra={"action": "SEND_OPENING", "numbers": [wanted], "mode": c.mode})
+            return "ai_queued"
     elif wanted and auto_decision(c.mode, c.state, c.item, True)[0]:
         condition = str(known.get("systems_condition") or known.get("media_condition") or "").strip().rstrip(".")
         anchor = ""
@@ -1957,6 +2019,9 @@ def _handle(inb: an.Inbound, rec: dict[str, Any], verdict: an.Verdict, *, io: An
             return "ai_stopped"
         if verdict.scenario == "COURTESY_CLOSE" and (len(core) <= 25 or an.short_courtesy(core)) and not _has_property_materials(inb, core):
             return "ai_courtesy"
+        from engine import text_rules
+        if text_rules.is_reaction(core):
+            return "ai_courtesy"
         if live and deal_ledger.binding_request(core):
             tag = "APPROVE-CONTRACT"
             deal_ledger.record_human_action(deal_ledger.identifier(c.street, c.state), inb.message_id,
@@ -1994,16 +2059,17 @@ def _handle(inb: an.Inbound, rec: dict[str, Any], verdict: an.Verdict, *, io: An
                     deal_signals.flag(doc["deals"][key_deal], deal_signals.observe(doc["deals"][key_deal], core, now, inb.message_id))
                 deal_signals.send_pending(key_deal)
             return "ai_queued"
+        c.deal = deal_ledger.doc()["deals"].get(deal_ledger.identifier(c.street, c.state), {})
+        c.history = thread_history(io, inb)
+        live_sess = _is_live_email_session(c.history, inb.date, st=st, key=key)
         if not live:
             if key in (st.get("ai_human_only") or {}):
                 to_approval(inb, verdict, rec, io=io, now=now, why="manual takeover", st=st)
                 return "ai_queued"
-            ok, _, detail = v12_pace(st, key, now)
+            ok, _, detail = v12_pace(st, key, now, live_session=live_sess)
             if not ok:
                 to_approval(inb, verdict, rec, io=io, now=now, why=detail, st=st)
                 return "ai_queued"
-        c.deal = deal_ledger.doc()["deals"].get(deal_ledger.identifier(c.street, c.state), {})
-        c.history = thread_history(io, inb)
         if c.track == "buyer_partner" and deal_ledger.accepts_terms(core):
             from engine import anthropic_dispo_brain as brain
             history = io.thread_messages(inb.mailbox, inb) if hasattr(io, "thread_messages") else ()
@@ -2041,7 +2107,7 @@ def _handle(inb: an.Inbound, rec: dict[str, Any], verdict: an.Verdict, *, io: An
         facts["answered_facts"] = c.deal.get("facts", {})
         facts["dual_exit"] = c.deal.get("underwriting", {})
         # Only original text can authorize sensitive words, even when Vision generated a summary.
-        decision, res = decide(facts, c.history, inb, core, transport=transport, now=now, deal=c.deal, priced=c.mode == "priced_live")
+        decision, res = decide(facts, c.history, inb, core, transport=transport, now=now, deal=c.deal, priced=c.mode == "priced_live", live_session=live_sess)
         c.source = _source_of(res)
         v = validate(decision, facts, core, c=c)
         entry = {"ts": na.utc_iso(now), "mailbox": inb.mailbox, "state": c.state, "thread": facts["thread_key"], "facts_hash": facts_hash(facts), "decision": decision,
@@ -2294,7 +2360,8 @@ def _deliver(c: Ctx, text: str, raw_body: str, numbers: list[int], action: str, 
                 if row["status"] not in {"sent", "unknown", "reserved"}:
                     attachments = [*attachments, str(offer_letter.generate(c.deal, price, c.now))]
                     offer_record = (c.deal["id"], ident)
-    _schedule(c.st, c.key, c, text, raw_body, numbers, action, intent, rng, allow_phone=allow_phone)
+    _schedule(c.st, c.key, c, text, raw_body, numbers, action, intent, rng, allow_phone=allow_phone,
+              live_session=_is_live_email_session(c.history, c.inb.date, st=c.st, key=c.key))
     pending = c.st["ai_pending"][c.key]
     pending.update(attachments=list(attachments), terms=list(terms), unlocked=list(unlocked), state=c.state, source=c.source or "rules",
                    offer_letter=offer_record,
@@ -2640,7 +2707,13 @@ def send_due(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[str, A
                 continue
             # v7.0b: the safe note itself carries a concrete next step (the old "I'll follow up here" note failed the closer-step check and
             # was re-checked every few minutes all night); the re-check backs off 10 / 30 minutes, then the draft is parked.
-            safe = f"Hi {an.first_name(inb.sender_name)},\n\n{safe_next_step(getattr(inb, 'core', '') or getattr(inb, 'text', '') or '')}"
+            known_d = deal_ledger.doc()["deals"].get(deal_ledger.identifier(str(rec.get("street") or ""), state), {})
+            have_slots = {slot for slot, keys in conversation.FACT_KEYS.items() if any((known_d.get("facts") or {}).get(k) for k in keys)}
+            online = listing_media.listing_has_photos(rec, known_d)
+            step = (conversation.next_step(inb.sender, str(rec.get("street") or ""), now, known=have_slots, photos_online=online)
+                    if any("already gave" in p or "question already answered" in p or "reask" in p or "duplicate" in p for p in problems)
+                    else "") or safe_next_step(getattr(inb, 'core', '') or getattr(inb, 'text', '') or '')
+            safe = f"Hi {an.first_name(inb.sender_name)},\n\n{step}"
             item.update(body=safe, raw_body=safe, numbers=[], action="SEND_PRICE_FREE_REPLY", attachments=[], terms=[], unlocked=[])
             item["send_after"] = na.utc_iso(now + timedelta(minutes=CHECK_BACKOFF_MINUTES[min(fails, len(CHECK_BACKOFF_MINUTES)) - 1]))
             continue

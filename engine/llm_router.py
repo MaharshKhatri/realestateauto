@@ -501,13 +501,16 @@ def groq_model() -> str:
 # -- routes ----------------------------------------------------------------------------------------------------------------------------
 # Each route: an ordered list of (provider, model). "haiku" / "sonnet" resolve to Claude ids ("sonnet" only where anthropic_client.model_chain allows
 # it), "flash" to the Gemini model, "gpt-oss" to the Groq model. A step whose provider is not allowed for the payload's data class is skipped.
+FREE_FIRST_NORMAL = True
+FREE_ROUTES = frozenset({"classify", "listing_text", "comp_check", "brain_digest"})
+
 ROUTES: dict[str, list[tuple[str, str]]] = {
     "reply":         [("template", ""), ("anthropic", "haiku"), ("anthropic", "sonnet")],
-    "classify":      [("anthropic", "haiku"), ("gemini_paid", "flash")],
+    "classify":      [("gemini_free", "flash"), ("groq", "gpt-oss"), ("anthropic", "haiku"), ("gemini_paid", "flash")],
     "listing_text":  [("gemini_free", "flash"), ("groq", "gpt-oss"), ("anthropic", "haiku")],
     "comp_check":    [("gemini_free", "flash"), ("groq", "gpt-oss"), ("anthropic", "haiku")],
     "photo":         [("anthropic", "haiku")],
-    "brain_digest":  [("gemini_free", "flash"), ("anthropic", "haiku")],
+    "brain_digest":  [("gemini_free", "flash"), ("groq", "gpt-oss"), ("anthropic", "haiku")],
     "audit":         [("anthropic", "haiku")],
     "packet":        [("anthropic", "sonnet")],
     "web_research":  [("anthropic", "haiku")],
@@ -561,8 +564,13 @@ def reply_provider_ok(provider: str) -> bool:
 
 def steps(route: str, *, job: str, deal: dict[str, Any] | None, priced: bool, legacy: tuple[str, ...]) -> list[tuple[str, str]]:
     """The concrete (provider, model id) list for one call."""
-    if ac.model_policy() == "normal":                            # the pre-v6.3 per-job models, Claude only
-        return [("anthropic", m) for m in (legacy or (ac.pick_model(job, deal=deal),))]
+    if ac.model_policy() == "normal":                            # non-PII classification/extraction/digest routes use free tiers first even before lean cutoff
+        anth = [("anthropic", m) for m in (legacy or (ac.pick_model(job, deal=deal),))]
+        if FREE_FIRST_NORMAL and route in FREE_ROUTES:
+            out = [("gemini_free", gemini_model()), ("groq", groq_model()), *anth]
+            seen: set[tuple[str, str]] = set()
+            return [s for s in out if not (s in seen or seen.add(s))]
+        return anth
     out: list[tuple[str, str]] = []
     chain = ac.model_chain("priced_reply" if (route == "reply" and priced) else job, deal=deal)
     for provider, spec in ROUTES.get(route, ROUTES["classify"]):

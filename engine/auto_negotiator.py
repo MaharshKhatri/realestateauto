@@ -51,6 +51,7 @@ DELAY_MINUTES = (0.0, 0.5)                                            # near-ins
 SHADOW_HOURS = 24                                                     # a shadow-mode entry waits this long, then expires
 REPLY_CAP_24H = 50                                                    # replies one mailbox may send in a rolling 24 hours
 REPLY_GAP_SECONDS = 90                                                # spacing between this mailbox's outbound replies
+P0_P1_FAST_LANE = True                                                # v7.6: Priority 0 UC buyers & Priority 1 live-session replies bypass cold pacing
 LOOKBACK_DAYS = 3
 BASELINE_HOURS = 336                                                  # first pass covers last 14 days
 AUTO_MAX_AGE_HOURS = 336                                              # threads up to 14 days old remain eligible for autonomous reply
@@ -517,7 +518,11 @@ def with_footer(core: str, *, state: str, account: Any = None) -> str:
     op = na.hc.operator()
     body = na.hc.branded(f"{core.rstrip()}\n\nThanks,\n{op.get('first') or 'Maharsh'}", op)
     body = na.ensure_state_disclosure(body, state, na.sg.LISTING_INQUIRY)
-    return na.with_principal_line(body, account)
+    body = na.with_principal_line(body, account)
+    acct_user = getattr(account, "user", None) or getattr(account, "email", None) or ""
+    if na.hc.MAILBOX_SIGNATURES and acct_user:
+        body = na.hc.apply_mailbox_signature(body, acct_user, op, cold=False)
+    return body
 
 
 # -- the thread index: who we wrote to, from which mailbox, in which state ---------------------------------------------------------
@@ -1334,9 +1339,10 @@ def check_reply(inb: Inbound, body: str, *, rec: dict[str, Any] | None, io: Any,
     if auto:
         problems = na.hc.lint(body)
     bad.extend(f"copy lint: {p}" for p in problems)
-    if auto and not price_ok and re.search(r"\$\s?\d|\b\d{1,3},\d{3}\b|\b\d{2,3}\s?[kK]\b", body):
+    body_head = na.hc.split_signature(body)[0] if na.hc.MAILBOX_SIGNATURES else body
+    if auto and not price_ok and re.search(r"\$\s?\d|\b\d{1,3},\d{3}\b|\b\d{2,3}\s?[kK]\b", body_head):
         bad.append("an automatic reply must be price-free")
-    if auto and not phone_ok and _PHONE.search(body):
+    if auto and not phone_ok and _PHONE.search(body_head):
         bad.append("an automatic reply may not contain a phone number")
     if track == "partner":
         problems = na.partner_copy_problems(body, (rec or {}).get("company") or "", cold=False)
@@ -1376,7 +1382,12 @@ def check_reply(inb: Inbound, body: str, *, rec: dict[str, Any] | None, io: Any,
     if len(replies) >= REPLY_CAP_24H:
         bad.append(f"mailbox reply cap reached ({len(replies)} replies in 24 h, limit {REPLY_CAP_24H})")
     last = max((m[0] for m in external), default=None)
-    if last is not None and (now.astimezone(timezone.utc) - last).total_seconds() < REPLY_GAP_SECONDS:
+    p0_p1_bypass = False
+    if P0_P1_FAST_LANE and auto:
+        live_inb = last is not None and 0 <= (inb.date.astimezone(timezone.utc) - last).total_seconds() <= 900
+        if track == "partner" and unlocked or live_inb or str(scenario or "").startswith(("AI_BUYER_REPLY", "LIVE_")):
+            p0_p1_bypass = True
+    if not p0_p1_bypass and last is not None and (now.astimezone(timezone.utc) - last).total_seconds() < REPLY_GAP_SECONDS:
         wait = int(REPLY_GAP_SECONDS - (now.astimezone(timezone.utc) - last).total_seconds())
         bad.append(f"3-minute gap: this mailbox sent a message {int(REPLY_GAP_SECONDS - wait)} s ago, wait {wait} s")
     n = _et(now)
@@ -1493,10 +1504,11 @@ def _pof_line(street: str, state: str) -> str:
 
 def send_reply(inb: Inbound, body: str, *, io: Any, st: dict[str, Any], idx: ThreadIndex, now: datetime, auto: bool = False, dry_run: bool = False,
                scenario: str = "", state: str | None = None, price_ok: bool = False, phone_ok: bool = False,
-               attachments: list[str] | None = None, subject: str | None = None, unlocked=(), source: str = "") -> ReplyResult:
+               attachments: list[str] | None = None, subject: str | None = None, unlocked=(), source: str = "",
+               rec_override: dict[str, Any] | None = None, capped: bool | None = None) -> ReplyResult:
     """Check every gate, then (unless dry-run) send one threaded reply FROM the mailbox that owns the thread and log it. The intent is on disk before SMTP;
     an uncertain failure (dropped line, timeout) is settled by the outbox against Gmail Sent and is never retried or sent from another mailbox."""
-    rec = idx.relate(inb)
+    rec = rec_override if rec_override is not None else idx.relate(inb)
     if rec is not None and rec.get("notice"):
         return ReplyResult(False, problems=["a transaction-platform notice (dotloop): no answer goes to it"])
     body = _na().hc.strip_reply_footer(body)          # drafts queued earlier still hold the old footer
@@ -1527,7 +1539,7 @@ def send_reply(inb: Inbound, body: str, *, io: Any, st: dict[str, Any], idx: Thr
     try:
         res = check_reply(inb, body, rec=rec, io=io, st=st, now=now, auto=auto, state=state, price_ok=price_ok, phone_ok=phone_ok,
                           clarification=scenario == "AI_CLARIFY_PROPERTY" and not attachments and not price_ok, unlocked=unlocked,
-                          capped=auto or scenario == "SCHEDULED_MANUAL", scenario=scenario)
+                          capped=(auto or scenario == "SCHEDULED_MANUAL") if capped is None else bool(capped), scenario=scenario)
     except (OSError, imaplib.IMAP4.error):
         return ReplyResult(False, retry=True, problems=["mailbox evidence temporarily unreadable"])
     if dry_run or not res.ok:
@@ -1781,8 +1793,8 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
     sent_cache: dict[str, list[tuple]] = {}
 
     def relevant(info: dict[str, Any]) -> bool:
-        from engine import desk_inbound
-        if desk_inbound.relay_kind(info["sender"]):
+        from engine import buyer_intake, desk_inbound
+        if desk_inbound.relay_kind(info["sender"]) or buyer_intake.is_candidate_header(info):
             return True
         if info["bulk"]:
             return False
@@ -1860,7 +1872,7 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
                 if inb.message_id and inb.message_id in done and not sweep:
                     out["already_processed"] += 1                # re-read from the lookback window: handled on an earlier pass
                     continue
-                from engine import desk_inbound
+                from engine import buyer_intake, desk_inbound
                 if inb.message_id and desk_inbound.relay_kind(inb.sender):
                     try:
                         if desk_inbound.ingest_relay(inb, now):
@@ -1873,6 +1885,10 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
                             audit[acct_id]["errors"] += 1
                         na.log(f"desk relay failed ({type(exc).__name__})")
                     continue
+                if not sweep and inb.message_id and buyer_intake.detect_source(inb):
+                    if buyer_intake.process_inbound(inb, acct=io.account(acct_id), st=st, st_main=st_main, io=io, now=now, out=out, rng=rng):
+                        done.add(inb.message_id)
+                        continue
                 if not inb.message_id or not inb.human:
                     out["not_human"] += 1
                     done.add(inb.message_id) if inb.message_id else None
@@ -1912,6 +1928,8 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
                         if sweep:
                             audit[acct_id]["errors"] += 1
                     else:
+                        if not sweep and buyer_intake.process_inbound(inb, acct=io.account(acct_id), st=st, st_main=st_main, io=io, now=now, out=out, rng=rng):
+                            continue
                         out["unmatched"] += 1
                     continue
                 if sweep and inb.sender.rpartition("@")[2] in _EXT_SKIP_DOMAINS:
@@ -2150,7 +2168,16 @@ def run_scheduled(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[s
                 io.mail_self(f"[SCHEDULED-HELD] reply #{item['id']} not sent: a newer message arrived",
                              f"The reply you scheduled for {item.get('subject')} ({inb.mailbox}) was NOT sent because {inb.sender} wrote again first. Read it and decide.")
             continue
-        res = send_reply(inb, item["body"], io=io, st=st_main, idx=idx, now=now, auto=False, scenario="SCHEDULED_MANUAL")
+        res = send_reply(
+            inb, item["body"], io=io, st=st_main, idx=idx, now=now,
+            auto=bool(item.get("auto")),
+            scenario=str(item.get("scenario") or "SCHEDULED_MANUAL"),
+            subject=item.get("subject") if item.get("source_mid") and not item.get("message_id") else None,
+            price_ok=bool(item.get("price_ok")),
+            unlocked=tuple(item.get("unlocked") or ()),
+            rec_override=item.get("rec"),
+            capped=item.get("capped"),
+        )
         if res.ambiguous:                                        # it may be gone: never scheduled again
             st["scheduled"].remove(item)
             with contextlib.suppress(Exception):

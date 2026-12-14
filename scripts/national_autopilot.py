@@ -1443,6 +1443,8 @@ def build_message(to: str, subject: str, body: str, *, cold: bool = True, in_rep
                   account: Account | None = None, references: str | None = None, attachments: list[str] | None = None) -> tuple[Any, str]:
     from email.message import EmailMessage
     user = account.user if account else mail.primary_credentials()[0]      # no Reply-To: every mailbox gets its own replies
+    if hc.MAILBOX_SIGNATURES and user and not str(subject or "").lstrip().startswith("["):
+        body = hc.apply_mailbox_signature(body, user, hc.operator(), cold=cold)
     msg = EmailMessage()
     msg["From"] = mail.sender_address(user)
     msg["To"] = to
@@ -6124,7 +6126,7 @@ def tick_sniper(now: datetime, st: dict[str, Any]) -> str | None:
 
 AUTO_NEG_SCRIPT = ROOT / "scripts" / "mail_hub.py"
 AUTO_NEG_ENABLED = True                                   # tests turn it off (a test must never start a real process)
-AUTO_NEG_EVERY = timedelta(minutes=2)                     # the 11-mailbox reply engine runs continuously every 2 minutes, 24/7
+AUTO_NEG_EVERY = timedelta(seconds=int(os.environ.get("AUTO_NEG_EVERY_SECONDS", "60") or 60))   # v7.6: 60s Live Conversation polling
 
 
 def tick_auto_negotiator(now: datetime, st: dict[str, Any]) -> str | None:

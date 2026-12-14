@@ -101,9 +101,9 @@ def _norm_body(text: str) -> str:
     return re.sub(r"\s+", " ", str(text or "")).strip().lower()
 
 
-def repeat_problem(db, phone: str, body: str, now: datetime) -> str:
+def repeat_problem(db, phone: str, body: str, now: datetime, *, allow_24h_buyer: bool = False) -> str:
     """Why this text must not go (empty = fine): an identical body to this number in 24 h, or (no inbound from them since our last text)
-    a second unprompted text to this number in 24 h. Failed sends don't count."""
+    a second unprompted text to this number in 24 h. Failed sends don't count. Active-deal buyers skip the 24h unprompted cap (v7.6)."""
     since = (now - DUPLICATE_WINDOW).astimezone(UTC).isoformat()
     outs = db.execute(
         """SELECT h.body, h.at FROM sms_history h LEFT JOIN outbound o ON o.idempotency_key=h.id
@@ -114,6 +114,8 @@ def repeat_problem(db, phone: str, body: str, now: datetime) -> str:
     want = _norm_body(body)
     if any(_norm_body(r["body"]) == want for r in outs):
         return "the same text already went to this number in the last 24 hours"
+    if allow_24h_buyer:
+        return ""
     last = outs[-1]["at"]
     replied = db.execute("SELECT 1 FROM inbound WHERE from_phone=? AND received_at>? LIMIT 1", (phone, last)).fetchone()
     if not replied:
@@ -1325,7 +1327,9 @@ class ComplianceLedger:
             if live := walkthrough_policy.problems(body, phone=contact.phone, now=now):   # v6.2c-2 live / FaceTime; v6.8 booked claims
                 db.execute("ROLLBACK")
                 raise SMSPermissionError(live[0])
-            if DUPLICATE_GUARD and (why := repeat_problem(db, contact.phone, body, now)):       # v6.2 step 3a: no duplicate, one unprompted text per 24 h
+            if DUPLICATE_GUARD and (why := repeat_problem(
+                    db, contact.phone, body, now,
+                    allow_24h_buyer=_convo_kind(idempotency_key, reply_to) == "buyer_hunt_pitch")):       # v6.2 step 3a; v7.6 active-deal buyers exempt from 24h cold hold
                 db.execute("ROLLBACK")
                 raise SMSDuplicate(why)
             if why := sticky_problem(db, contact.phone, from_number):   # v6.5: a contact never gets texts from two of our numbers
@@ -1634,14 +1638,34 @@ def redraft_stuck(ledger: Any, now: datetime, *, state_path: Path | None = None,
     return reopened
 
 
-def _reply_delay():
+def _is_live_sms_session(ledger, phone: str, received_at: datetime, *, window_minutes: int = 15) -> bool:
+    """True when the counterparty texted back within `window_minutes` of our last outbound SMS on that number."""
+    with ledger._db() as db:
+        row = db.execute(
+            "SELECT at FROM sms_history WHERE phone=? AND COALESCE(direction,'out')='out' AND at<=? ORDER BY at DESC LIMIT 1",
+            (phone, received_at.astimezone(UTC).isoformat()),
+        ).fetchone()
+    if not row or not row["at"]:
+        return False
     try:
-        low = float(os.getenv("SMS_REPLY_DEBOUNCE_MIN_SEC", "90"))      # v5.7: a burst of texts gets one answer, 90 s after the last
-        high = float(os.getenv("SMS_REPLY_DEBOUNCE_MAX_SEC", "100"))
+        last_out = parse_datetime(str(row["at"]))
+    except Exception:  # noqa: BLE001
+        return False
+    delta = (received_at.astimezone(UTC) - last_out.astimezone(UTC)).total_seconds()
+    return 0 <= delta <= window_minutes * 60
+
+
+def _reply_delay(*, live_session: bool = False):
+    min_key = "SMS_LIVE_DEBOUNCE_MIN_SEC" if live_session else "SMS_REPLY_DEBOUNCE_MIN_SEC"
+    max_key = "SMS_LIVE_DEBOUNCE_MAX_SEC" if live_session else "SMS_REPLY_DEBOUNCE_MAX_SEC"
+    default_min, default_max = ("60", "75") if live_session else ("90", "100")
+    try:
+        low = float(os.getenv(min_key, os.getenv("SMS_REPLY_DEBOUNCE_MIN_SEC", default_min)))
+        high = float(os.getenv(max_key, os.getenv("SMS_REPLY_DEBOUNCE_MAX_SEC", default_max)))
     except ValueError:
-        low, high = 90, 100
+        low, high = float(default_min), float(default_max)
     if not (math.isfinite(low) and math.isfinite(high)):
-        low, high = 90, 100
+        low, high = float(default_min), float(default_max)
     low = max(0, low)
     return random.uniform(low, max(low, high))
 
@@ -2082,7 +2106,12 @@ async def _run_handoff(
                 row = db.execute("SELECT reply_due FROM inbound WHERE provider=? AND event_id=?",
                                  (message.provider, message.event_id)).fetchone()
             if row and row["reply_due"]:
-                delay = (parse_datetime(row["reply_due"]) - gateway.clock()).total_seconds()
+                due = parse_datetime(row["reply_due"])
+                if _is_live_sms_session(gateway.ledger, message.from_phone, message.received_at):
+                    capped = message.received_at + timedelta(seconds=_reply_delay(live_session=True))
+                    if capped < due:
+                        due = capped
+                delay = (due - gateway.clock()).total_seconds()
                 if delay > 0:
                     await gateway.reply_sleep(delay)
         message = gateway.ledger.claim_burst(message, gateway.clock())

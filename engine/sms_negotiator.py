@@ -7,7 +7,7 @@ import logging
 import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 
 from engine import walkthrough_policy
@@ -68,6 +68,8 @@ PACKET_SENT_TEXT = "Got it, the property details are in your inbox now. Let me k
 PACKET_PENDING_TEXT = "Got it, thanks. I'm putting the property details together and will email them to you shortly."
 
 STUCK_TEMPLATE_SEND = True                                       # v6.2c-4: a stuck thread gets a template text, never only an alert
+SAFE_CONTEXT_FALLBACK = True                                     # v7.6: context-aware fallback options when model draft fails
+STUCK_BUYER_FALLBACK = True                                      # v7.6: safe redacted fallback for buyer threads too
 ANSWER_FIRST = True                                              # v6.8: answer their direct question first (fixtures before v6.8 pin it off)
 REDRAFT = True                                                   # v6.8: a refused AI text is redrafted by the model before any template
 
@@ -193,6 +195,96 @@ def _answers_direct(body: str, inbound: str) -> bool:
     return any(q.search(inbound) and re.search(a, body, re.I) for q, a in checks)
 
 
+_CALLING_NOW_SMS = re.compile(r"(?i)\b(?:(?:i(?:'m| am)?\s+)?calling you (?:right )?now|giv(?:e|ing) you a call right now)\b")
+_RETAIL_TURNKEY_SMS = re.compile(r"(?i)\b(?:move[- ]?in ready|turn[- ]?key|fully renovated|completely remodeled|newly renovated|retail ready)\b")
+_BUYER_POF_DEMAND = re.compile(r"(?i)\b(?:send|share|provide|need|before (?:i|we) send|require).{0,40}\b(?:proof of funds|pof|bank statement)\b")
+
+
+def _is_live_sms(history: list[dict[str, Any]], received_at: datetime, *, window_minutes: int = 15) -> bool:
+    outs = [row for row in history if row.get("direction") == "out" and row.get("at")]
+    if not outs:
+        return False
+    try:
+        raw_at = outs[-1]["at"]
+        last_out = datetime.fromisoformat(str(raw_at).replace("Z", "+00:00"))
+        if last_out.tzinfo is None:
+            last_out = last_out.replace(tzinfo=timezone.utc)
+    except Exception:  # noqa: BLE001
+        return False
+    delta = (received_at.astimezone(timezone.utc) - last_out.astimezone(timezone.utc)).total_seconds()
+    return 0 <= delta <= window_minutes * 60
+
+
+def _buyer_fact_snippet(deal: dict[str, Any], text: str) -> str:
+    """Concise non-identifying Sentence 1 answering buyer Repairs / ARV / Rent / Price questions before Confirmed."""
+    if not deal or not text:
+        return ""
+    under = deal.get("underwriting") if isinstance(deal.get("underwriting"), dict) else {}
+    facts = deal.get("facts") if isinstance(deal.get("facts"), dict) else {}
+    parts: list[str] = []
+    if re.search(r"(?i)\b(?:repairs?|rehab|work|condition|roof|hvac|furnace|renovat\w*)\b", text):
+        rehab = deal_underwriting.amount(deal.get("rehab") or under.get("rehab") or facts.get("media_rehab"))
+        cond = str(facts.get("systems_condition") or "").strip().rstrip(".")
+        if rehab:
+            parts.append(f"Estimated rehab is around ${int(rehab):,}")
+        elif cond and len(cond) <= 65 and not re.search(r"\d{3,}", cond):
+            parts.append(f"Condition notes: {cond}")
+        else:
+            parts.append("Full rehab scope & photos are ready")
+    if re.search(r"(?i)\b(?:arv|after repair|comps?|value)\b", text):
+        arv = deal_underwriting.amount(under.get("arv") or deal.get("arv") or facts.get("media_arv"))
+        if arv:
+            parts.append(f"ARV sits around ${int(arv):,}")
+    if re.search(r"(?i)\b(?:rent|rental|tenant|lease|occupied|vacant)\b", text):
+        rent = deal_underwriting.amount(facts.get("monthly_rent"))
+        occ = str(facts.get("occupancy") or "").strip()
+        if rent:
+            parts.append(f"rent around ${int(rent):,}/mo")
+        elif occ:
+            parts.append(f"currently {occ}")
+    if re.search(r"(?i)\b(?:price|ask|cost|how much|contract)\b", text):
+        p = deal_underwriting.amount(deal.get("buyer_price"))
+        if p:
+            lo = int(p // 5000 * 5000)
+            parts.append(f"target price is in the ${lo // 1000}k-${(lo + 5000) // 1000}k range")
+    if not parts:
+        return ""
+    ans = "; ".join(parts)
+    return ans[0].upper() + ans[1:] + "."
+
+
+def _safe_context_fallback(deal: dict[str, Any], full_deal: dict[str, Any], inbound: str,
+                           history: list[dict[str, Any]], facts: dict[str, Any], buyer: bool, now: datetime) -> list[str]:
+    """Deterministic contextual fallback candidates so active threads never stay stuck on read (target < 3%)."""
+    low = str(inbound or "").lower()
+    if buyer:
+        ans = _buyer_fact_snippet(full_deal or deal, inbound)
+        short = _teaser(full_deal or deal)
+        loc = f" in {short}" if short else ""
+        out = []
+        if ans:
+            out.append(f"{ans} Reply 'Confirmed' not to go around us and I'll send the address and photos.")
+            out.append(f"{ans} Does that range fit your buy box? Reply 'Confirmed' for the address and details.")
+        out.append(f"Still open{loc}. Reply 'Confirmed' not to contact the seller/agent directly for the full packet.")
+        return [o for o in out if len(o) <= 300]
+    ack = "Got it, thanks for the update."
+    if re.search(r"\b(?:empty|vacant)\b", low):
+        ack = "Got it, thanks for confirming it's empty now."
+    elif re.search(r"\b(?:occupied|tenant|rent)\b", low):
+        ack = "Thanks for letting me know the occupancy details."
+    elif "$" in inbound or re.search(r"\b\d{2,3}\s?k\b", low):
+        ack = "Thanks for sharing that number."
+    questions = []
+    if not (facts or {}).get("price_floor"):
+        questions.append("What would the seller need to net for an as-is cash close?")
+    questions.extend([
+        "What closing timeline would work best for the seller as-is?",
+        "Are there any major roof, furnace, plumbing, or foundation items we should factor in?",
+        "Is the property accessible on a lockbox if we align on cash terms?",
+    ])
+    return [f"{ack} {q}" for q in questions if len(f"{ack} {q}") <= 300]
+
+
 def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, full_deal=None, phone=""):
     deal = deal or {}
     full_deal = full_deal or deal                                      # v5.9: the ledger record (money fields) for the self-audit only
@@ -217,6 +309,17 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
             return "more than three sentences or one closing question"
         if sms_copy.BOILERPLATE.search(body) or outreach_policy.copy_error(body):
             return "boilerplate or prohibited copy"
+        from engine import human_copy
+        if human_copy.contains_raw_json(body):
+            return "raw JSON text in SMS draft"
+        if _CALLING_NOW_SMS.search(body):
+            return "falsely claims calling right now"
+        if buyer and _BUYER_POF_DEMAND.search(body):
+            return "demands POF before sending promised deal details"
+        if re.search(r"(?i)\boff[- ]market\b", body) and (
+                full_deal.get("mls_id") or full_deal.get("mls_number")
+                or _RETAIL_TURNKEY_SMS.search(str(full_deal.get("description") or "") + " " + str((full_deal.get("facts") or {}).get("systems_condition") or ""))):
+            return "pitches MLS/retail property as off-market"
         if not ai_negotiator.grounding(body, evidence)[0] or prices(body) - allowed - rent_echo(body, evidence):
             return "unsupported claim or price"
         if ledger.binding_request(body) or re.search(r"\b(?:access code|lockbox|combo)\s*(?:is|:|#)?\s*\d{3,8}", body, re.I):
@@ -313,15 +416,25 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
         the reply, so a stuck thread is answered, not only alerted."""
         if ANSWER_FIRST and full_deal.get("stage") == "DEAD":   # v6.8: a dead deal gets no new draft and no [SMS-STUCK]
             return None
-        if STUCK_TEMPLATE_SEND and not buyer:
+        if STUCK_TEMPLATE_SEND and (not buyer or STUCK_BUYER_FALLBACK):
             from engine import sms_safe                               # v6.6 Part C: then the person-aware rungs (never left undrafted)
-            ours = [row["body"] for row in history if row["direction"] == "out"]
-            theirs = [row["body"] for row in history if row["direction"] == "in"]
-            fallbacks = (text_rules.fallback_texts(full_deal, inbound, ours=ours, theirs=theirs) if ANSWER_FIRST
-                         else text_rules.fallback_texts(full_deal, inbound))
-            for text in [*fallbacks, *sms_safe.ladder(full_deal, inbound, now)]:
+            candidates: list[str] = []
+            if not buyer:
+                ours = [row["body"] for row in history if row["direction"] == "out"]
+                theirs = [row["body"] for row in history if row["direction"] == "in"]
+                fallbacks = (text_rules.fallback_texts(full_deal, inbound, ours=ours, theirs=theirs) if ANSWER_FIRST
+                             else text_rules.fallback_texts(full_deal, inbound))
+                candidates.extend([*fallbacks, *sms_safe.ladder(full_deal, inbound, now)])
+            if SAFE_CONTEXT_FALLBACK:
+                candidates.extend(_safe_context_fallback(deal, full_deal, inbound, history, facts, buyer, now))
+            for text in candidates:
+                if buyer:
+                    try:
+                        outreach_policy.anti_circumvention_guard(text, full_deal, full_deal.get("buyers", {}).get(phone, {}))
+                    except ValueError:
+                        continue
                 body = strip_repeats(text, history)
-                if body == text and not _repeated(body, history) and not rejection(body):    # the FULL gates: it must answer their question
+                if body and not _repeated(body, history) and not rejection(body):    # the FULL gates: it must answer their question
                     LOGGER.info("SMS stuck: sending the template text instead of only alerting")
                     return done(body, "template", reasons=[*(w for w in refused.values() if w), *extra])
         reasons = [why for why in refused.values() if why] + list(extra)
@@ -340,10 +453,11 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
             return done(best, "template", attempts=attempts, reasons=list(extra))
         return stuck(extra)
 
-    if fixed and best is not None and FIXED_SKIPS_MODEL:
-        # v7.3 ([SELF-HEAL] model_draft_booking): a recorded booking / consent / e-mail receipt has ONE vetted wording; the model's own draft
-        # was always refused ("must match the recorded action"), so the call only cost money and logged a refusal
-        return done(best, "template")
+    if fixed and FIXED_SKIPS_MODEL:
+        # v7.3/v7.6 ([SELF-HEAL] model_draft_booking): never send a recorded booking/consent/email-receipt to the LLM only to reject its rewrite.
+        if best is not None:
+            return done(best, "template")
+        return template_or_stuck()
     if not ac.api_key() or not ac.ai_window(now):                                     # v6.2 step 7: after the credit cutoff the vetted options are the reply
         return template_or_stuck()
     payload = json.dumps({
@@ -354,24 +468,33 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
     }, default=str)
     instructions = (
         ac.SANDBOX_RULE + "\nWrite only the next SMS from Maharsh Khatri, Khatri Acquisitions, an unrepresented "
-        "direct cash investor. Answer every question in the latest inbound before ONE concrete closing action. "
-        "Use at most 3 short sentences, 300 GSM-7 characters, no emojis, no footer. Answer location honestly: "
+        "direct cash investor. Answer their direct question in Sentence 1 before ONE easy 5-second question to keep the thread moving. "
+        "Keep it to 2-3 crisp human sentences (1-2 SMS segments, under 300 GSM-7 chars), no emojis, no raw JSON, no footer. Answer location honestly: "
         "say \"I'm an investor buying as a principal and I close through a local title company.\" without claiming to be "
         "physically based there or to have local partners. For a license question say \"I'm not a licensed agent; I'm buying "
-        "for myself or an investment partner.\" "
+        "for myself or an investment partner.\" Never say 'calling you now'. Never ask a buyer for POF before sending promised deal details. "
+        "Never call a retail or MLS listing 'off-market'. "
         "Welcome introductions and route photo ID to the verified listing contact or partner; do not conflate it with licensing. "
-        "Acknowledge a firm ask first; present only the computed non-binding cash-as-is offer or stay on file as a backup. "
-        "Cite a verified walkthrough without re-asking. Never invent repairs, licensing, funding, a sent email or a booking. "
+        "When an offer is explicitly invited and a computed offer exists, present the non-binding cash-as-is offer instead of stalling on seller net; "
+        "acknowledge a firm ask first. Cite a verified walkthrough without re-asking. Never invent repairs, licensing, funding, a sent email or a booking. "
         "Do not disclose a street, contact, link or access code to a buyer before recorded consent. Do not re-ask known facts. "
         "If they ask whether you'll keep tenants or honor a lease, answer it directly: yes, you can buy with the tenants in place "
         "and the existing lease carries over at closing; repeat their rent figure only as they wrote it."
     )
-    from engine import llm_router                                  # v6.4: one router; Haiku first, Sonnet only for a priced text on a $10K+ spread
+    from engine import llm_router                                  # v6.4/v7.6: route LIVE_SESSION / UNDER_CONTRACT / priced to Opus before cutoff
+    is_live = _is_live_sms(history, now)
+    is_uc = str(full_deal.get("stage") or "").upper() == "UNDER_CONTRACT"
+    is_priced = bool(reply.counter or reply.offer_price)
+    legacy_chain = (
+        (ac.OPUS, ac.SONNET, ac.HAIKU)
+        if ac.model_policy() == "normal" and now.astimezone(ac.ET) < ac.CREDITS_EXPIRE and (is_live or is_uc or is_priced)
+        else (ac.SONNET, ac.HAIKU)
+    )
     try:
         result = llm_router.call(job=ac.SMS_REPLY_JOB, group=ac.SMS_REPLY_GROUP, system=llm_router.system_block(instructions),
                                  messages=[{"role": "user", "content": ac.untrusted("SMS briefing", payload, cap=len(payload))}],
                                  max_tokens=max(llm_router.tokens("reply", 600), REDRAFT_MAX_TOKENS), timeout=18, retries=0, now=now, allow_provider_fallbacks=False,
-                                 deal=full_deal, priced=bool(reply.counter or reply.offer_price), legacy=(ac.SONNET, ac.HAIKU))
+                                 deal=full_deal, priced=is_priced or is_live or is_uc, legacy=legacy_chain)
     except ac.BudgetExceeded as exc:
         LOGGER.warning("SMS model unavailable: %s", exc.kind)
         ai_failure.append(exc)
@@ -882,9 +1005,16 @@ def _buyer(message, buyer, linked, deals):
             return Reply((body, variant), key, packet_email=email if (packet_requested or wants_confirmation) else "",
                          request_booking=request_booking), deal.get("facts", {})
         short = _teaser(deal)
-        body = f"I have an early lead in {short}. {SMS_TERMS}"
-        variant = f"One that may fit: {short}. {SMS_TERMS}"
-        if brain.has_buy_box(text) and len(matches) > 1:          # v5.6: a buy box gets the top two; terms stay one deal per message
+        ans = _buyer_fact_snippet(deal, text)
+        prefix = f"{ans} " if ans else ""
+        if ans:
+            body = f"{prefix}{SMS_TERMS}"
+            variant = f"{prefix}Reply 'Confirmed' not to go around us to the seller/agent and I'll send the address, photos & comps."
+        else:
+            lead_label = "an as-is deal under contract" if deal.get("stage") == "UNDER_CONTRACT" else "an early lead"
+            body = f"I have {lead_label} in {short}. {SMS_TERMS}"
+            variant = f"One that may fit: {short}. {SMS_TERMS}"
+        if brain.has_buy_box(text) and len(matches) > 1 and not ans:          # v5.6: a buy box gets the top two; terms stay one deal per message
             body = f"Two fit your buy box. The first is an early lead in {short}. {SMS_TERMS} Then I'll send the second."
             variant = f"I have two that fit. First: {short}. {SMS_TERMS} I'll send the second right after."
         for option in (body, variant):
@@ -1156,9 +1286,14 @@ def _handle(gateway, envelope, trace):
         context = ledger.doc()["deals"].get(reply.deal_id, context)
         full_deal = dict(context)
         allowed_fields = ("city", "market", "zip", "state", "stage", "ask", "beds", "baths", "sqft",
-                          "street", "agent_email", "sms_walkthrough_slot", "sms_walkthrough_confirmed")
+                          "street", "agent_email", "sms_walkthrough_slot", "sms_walkthrough_confirmed",
+                          "rehab", "arv", "buyer_price", "underwriting", "mls_id", "mls_number")
         private = {"street", "agent_email", "sms_walkthrough_slot"}
+        safe_facts = {k: v for k, v in (context.get("facts") or {}).items()
+                      if k in {"occupancy", "monthly_rent", "systems_condition", "media_rehab", "media_arv", "price_floor"}}
         context = {k: context[k] for k in allowed_fields if k in context and (not is_buyer or k not in private)}
+        if safe_facts:
+            context["facts"] = safe_facts if is_buyer else (full_deal.get("facts") or {})
         body = gateway.ledger.sent_body(key) or gateway.ledger.sent_body(key + "-retry")
         if not body and getattr(reply, "packet_first", False) and reply.packet_email:
             _packet_first(gateway, message, reply, gateway.clock())

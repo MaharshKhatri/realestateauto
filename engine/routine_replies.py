@@ -15,6 +15,7 @@ from typing import Any
 MIN_AGE = timedelta(minutes=12)                  # never faster than a person would
 MAX_AGE = timedelta(hours=36)
 SAME_PERSON_GAP = timedelta(hours=4)
+LIVE_FAST_LANE = True                              # v7.6: bypass 12m/4h cooldown when counterparty replied within 15m of our last reply
 
 _DEPOSIT = re.compile(r"\$(?:500|1,000)(?=\s+(?:of\s+)?(?:refundable\s+)?(?:earnest|deposit|emd))", re.I)
 _PROMISE = re.compile(r"(?i)\b(?:i will|i'll|i['’]ll|we will|we['’]ll|today|tonight|tomorrow|call you|cash buyer|partner|proof of funds|guarantee|assign\w*)\b")
@@ -99,11 +100,13 @@ def release(now: Any, *, io: Any, st: dict[str, Any], idx: Any, out: dict[str, i
         if routine_problem(item):
             continue
         created = na.parse_iso(item.get("created"))
-        if created is None or not MIN_AGE <= now - created <= MAX_AGE:
-            continue
         inb = an.inbound_from_approval(item)
-        recent = [e for e in _sent_log(na) if str(e.get("to") or "").lower() == inb.sender and e.get("kind") == "reply"
-                  and (when := na.parse_iso(e.get("timestamp"))) is not None and now - when < SAME_PERSON_GAP]
+        sent_to = [e for e in _sent_log(na) if str(e.get("to") or "").lower() == inb.sender and e.get("kind") == "reply"
+                   and (when := na.parse_iso(e.get("timestamp"))) is not None]
+        is_live_session = LIVE_FAST_LANE and any(0 <= (inb.date.astimezone(when.tzinfo) - when).total_seconds() <= 900 for e in sent_to if (when := na.parse_iso(e.get("timestamp"))))
+        if created is None or (not is_live_session and not MIN_AGE <= now - created <= MAX_AGE) or (is_live_session and now - created > MAX_AGE):
+            continue
+        recent = [] if is_live_session else [e for e in sent_to if (when := na.parse_iso(e.get("timestamp"))) is not None and now - when < SAME_PERSON_GAP]
         if recent:
             continue
         if any(m.human and m.sender == inb.sender and m.date > inb.date for m in io.fetch(inb.mailbox, "inbox", 3, relevant=lambda i: i["sender"] == inb.sender)):

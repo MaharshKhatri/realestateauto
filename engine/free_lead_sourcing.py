@@ -2494,6 +2494,9 @@ def pull_listings(market_key: str, *, limit: int = 60, deadline: float | None = 
     for z in _zip_order(market):
         if len(out) >= limit or (deadline is not None and time.monotonic() > deadline):
             break
+        if z in skip:
+            _bump(stats, "dup_zips_skipped")
+            continue
         cache_key = _for_sale_key(z, lo, hi, _dom)
         hit = _cached(cache_key, max_age_days=FOR_SALE_CACHE_HOURS / 24.0) if use_cache else None
         if isinstance(hit, list):                               # asked under FOR_SALE_CACHE_HOURS ago: no request, no call counted
@@ -2503,9 +2506,6 @@ def pull_listings(market_key: str, *, limit: int = 60, deadline: float | None = 
                 if (isinstance(c, dict) and str(c.get("state") or "").upper() == market["state"] and str(c.get("zip") or "")[:5] in zips
                         and screen_candidate(c, pol, market=market) is None):
                     add(c)
-            continue
-        if z in skip:                                           # a cache hit above costs nothing; a fresh request here would buy duplicates
-            _bump(stats, "dup_zips_skipped")
             continue
         if provider_blocked() or not _calls_room(1):
             break
@@ -6013,6 +6013,83 @@ def sms_queue_hand_send(entries: Iterable[tuple[str, str]], now: datetime) -> in
     return moved
 
 
+def rescrub_hand_send(now: datetime | None = None, *, area_codes: Iterable[str] | None = None) -> dict[str, int]:
+    """Re-scrub `hand_send='national_dnc_unscrubbed'` listing rows against `national_dnc.sqlite` (v7.6).
+
+    - 'registered' rows move to `hand_send='national_dnc_registered'` and `status='stopped'`.
+    - 'unscrubbed' rows (outside loaded/fresh area codes) remain `hand_send='national_dnc_unscrubbed'`.
+    - 'clear' rows return to `pool=True` unless stopped, on the DNC stop list, landline/VoIP, inactive deal, or blocked state.
+    """
+    from engine import deal_ledger, national_dnc, outreach_policy
+    when = now or datetime.now(ET)
+    wanted_areas: set[str] | None = None
+    if area_codes is not None:
+        wanted_areas = {re.sub(r"\D", "", str(c))[:3] for c in area_codes if len(re.sub(r"\D", "", str(c))) >= 3}
+    counts = {"checked": 0, "released": 0, "registered": 0, "still_unscrubbed": 0, "kept_held": 0, "skipped_area": 0}
+    try:
+        lists = _hold_lists()
+        stopped_phones = set(lists.get("phones_stop") or ())
+    except Exception:  # noqa: BLE001 - empty hold set still checks DNC and ledger
+        stopped_phones = set()
+    try:
+        deals = deal_ledger.doc().get("deals") or {}
+    except Exception:  # noqa: BLE001
+        deals = {}
+    with _state_lock():
+        path = sms_queue_path()
+        doc = _read_private_json(path, {"rows": []})
+        changed = False
+        for row in doc.get("rows") or []:
+            if not isinstance(row, dict) or str(row.get("hand_send") or "") != "national_dnc_unscrubbed":
+                continue
+            if str(row.get("kind") or "listing") != "listing":
+                continue
+            phone10 = national_dnc.digits10(row.get("phone10") or row.get("phone") or "")
+            if len(phone10) != 10:
+                counts["kept_held"] += 1
+                continue
+            if wanted_areas is not None and phone10[:3] not in wanted_areas:
+                counts["skipped_area"] += 1
+                continue
+            counts["checked"] += 1
+            verdict = national_dnc.status(phone10, when)
+            if verdict == "unscrubbed":
+                counts["still_unscrubbed"] += 1
+                continue
+            if verdict == "registered":
+                row["pool"] = False
+                row["hand_send"] = "national_dnc_registered"
+                row["hand_send_at"] = when.isoformat()
+                row["status"] = "stopped"
+                counts["registered"] += 1
+                changed = True
+                continue
+            deal = deals.get(str(row.get("deal_id") or "")) or {}
+            deal_stage = str(deal.get("stage") or "").upper()
+            state = str(row.get("state") or deal.get("state") or "").upper()
+            phone_type = str(row.get("phone_type") or "").strip().lower()
+            blocked = (
+                str(row.get("status") or "") in {"stopped", "upgraded", "quarantined", "hold", "sent"}
+                or phone10 in stopped_phones
+                or deal_stage in {"DEAD", "ASSIGNED_CLOSED"}
+                or phone_type in {"landline", "voip"}
+                or (bool(state) and not outreach_policy.seller_allowed(state, when))
+            )
+            if blocked:
+                counts["kept_held"] += 1
+                continue
+            row["pool"] = True
+            row.pop("hand_send", None)
+            row.pop("hand_send_at", None)
+            row["phone10"] = phone10
+            row["dnc_clear_at"] = when.isoformat()
+            counts["released"] += 1
+            changed = True
+        if changed:
+            _write_private_json(path, doc)
+    return counts
+
+
 def sms_queue_rows(*, kind: str | None = None, pending_only: bool = True) -> list[dict[str, Any]]:
     """Copies of the rows in state/sms_copy_paste_queue.json (read only): one `kind` ("listing" / "buyer") or all, and only the pending
     ones (not marked upgraded: sms_queue_mark_upgraded, nor stopped: sms_digest) unless pending_only=False. A row whose phone or e-mail went
@@ -6377,11 +6454,17 @@ def main(argv: list[str] | None = None) -> int:
     task.add_argument("--queue-refill", action="store_true",
                       help="the off-hours hook: directives, research inbox, pacing, refill, ranker, SMS digest, weekly enrichment")
     task.add_argument("--sms-digest", action="store_true", help="mail the [SMS-QUEUE] digest of texts to send by hand to the operator")
+    task.add_argument("--rescrub-hand-send", action="store_true", help="re-scrub national_dnc_unscrubbed SMS rows against state/national_dnc.sqlite")
+    ap.add_argument("--area-codes", default="", help="--rescrub-hand-send only: comma-separated 3-digit area codes")
     ap.add_argument("--dry-run", action="store_true", help="--sms-digest only: counts, no mail and no write")
     args = ap.parse_args(argv)
     from core.config import load_dotenv
     load_dotenv()
     now = datetime.now(ET)
+    if args.rescrub_hand_send:
+        areas = [x.strip() for x in str(args.area_codes or "").split(",") if x.strip()] or None
+        print(json.dumps(rescrub_hand_send(now, area_codes=areas), sort_keys=True))
+        return 0
     if args.queue_refill:
         run_queue_refill_hook(now)
         return 0

@@ -27,7 +27,12 @@ _DECOR = re.compile(r"[^A-Za-z\s,.'-]")
 _TITLES = {"dr", "mr", "mrs", "ms", "miss", "mx", "sir", "madam"}
 _COMPANY_WORDS = {"realty", "realtor", "realtors", "team", "group", "llc", "inc", "corp", "company", "homes", "properties", "property",
                   "brokerage", "associates", "office", "listings", "notifications", "noreply", "no-reply", "mailer", "daemon", "support",
-                  "admin", "info", "sales", "services", "reception", "leads", "estate", "investments", "capital", "ventures"}
+                  "admin", "info", "sales", "services", "reception", "leads", "estate", "investments", "capital", "ventures", "agency",
+                  "acquisitions", "title", "escrow", "closing"}
+_ROLE_FIRST = {"associate", "associates", "broker", "brokers", "realtor", "realtors", "agent", "agents", "assistant",
+               "coordinator", "advisor", "advisors", "director", "manager", "partner", "partners", "representative",
+               "executive", "specialist", "consultant", "licensed", "thanks", "thank", "best", "regards", "sincerely",
+               "cheers", "hello", "hi", "hey", "dear", "office", "team"}
 _BRAND_FIRST = {"keller", "remax", "re", "century", "coldwell", "berkshire", "compass", "exp", "the", "real", "customer", "front", "sotheby's",
                 "howard", "weichert", "redfin", "zillow", "opendoor", "offerpad"}
 
@@ -42,7 +47,7 @@ class _NotAName:
         words = [w.strip(".'-").casefold() for w in str(text).split() if w.strip(".'-")]
         if not words:
             return False
-        if words[0] in _BRAND_FIRST or any(w in _COMPANY_WORDS for w in words):
+        if words[0] in _BRAND_FIRST or words[0] in _ROLE_FIRST or all(w in (_COMPANY_WORDS | _ROLE_FIRST) for w in words) or any(w in _COMPANY_WORDS for w in words):
             return True
         # v7.0: a run-together brand ("Cordovarealty", "Smithhomes", "Acmeinvestments") is not a first name
         return len(words) == 1 and len(words[0]) > 7 and any(words[0].endswith(c) or words[0].startswith(c) for c in _FUSED_COMPANY)
@@ -70,11 +75,17 @@ def clean_name(raw: str) -> str:
     text = _DECOR.sub(" ", text)
     if "," in text:                                                   # "Example, Quinn" -> "Quinn Example"
         last, _, first = text.partition(",")
-        text = f"{first} {last}" if first.strip() else last
+        if "," not in first and first.strip() and not _NOT_A_NAME.search(first):
+            text = f"{first} {last}"
+        elif "," in first:
+            return ""
+        else:
+            text = last
     if _NOT_A_NAME.search(text):
         return ""
     words = [w.strip(".'-") for w in text.split() if w.strip(".'-")]
     words = [w for w in words if w.casefold().rstrip(".") not in _TITLES]
+    words = list(dict.fromkeys(w for w in words))
     if not words or len(words) > 4:
         return ""
     first = words[0]
@@ -99,10 +110,13 @@ def signature_name(body: str) -> str:
 # v7.0 (2026-12-11 audit: "Hi there" / "Hi Cordovarealty," / "Hi C. Realty Team," to an agent who signs "William" on a line of its own)
 _QUOTE_START = re.compile(r"(?im)^\s*(?:on .{0,200}wrote:|-{2,}\s*original message|from:\s|sent from my|get outlook for|_{5,})")
 _NOT_A_SIGNOFF_WORD = {"yes", "no", "ok", "okay", "thanks", "thank", "sure", "great", "perfect", "hello", "hi", "hey", "regards", "best",
-                       "sincerely", "cheers", "realtor", "broker", "agent", "owner", "manager", "sent", "mobile", "cell", "office", "phone",
-                       "email", "fax", "direct", "text", "call", "please", "sorry", "noted", "done", "confirmed", "maybe", "soon", "later",
-                       "today", "tomorrow", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "attached", "below",
-                       "above", "listing", "price", "house", "home", "property", "seller", "buyer", "cash", "offer"}
+                       "sincerely", "cheers", "realtor", "realtors", "broker", "brokers", "agent", "agents", "associate", "associates",
+                       "team", "llc", "inc", "corp", "realty", "brokerage", "properties", "property", "homes", "group", "agency",
+                       "owner", "manager", "assistant", "coordinator", "advisor", "director", "partner", "acquisitions", "sent",
+                       "mobile", "cell", "office", "phone", "email", "fax", "direct", "text", "call", "please", "sorry", "noted",
+                       "done", "confirmed", "maybe", "soon", "later", "today", "tomorrow", "monday", "tuesday", "wednesday",
+                       "thursday", "friday", "saturday", "sunday", "attached", "below", "above", "listing", "price", "house",
+                       "home", "seller", "buyer", "cash", "offer"}
 
 
 def bare_signature_name(body: str) -> str:
@@ -119,7 +133,7 @@ def bare_signature_name(body: str) -> str:
         words = line.rstrip(".,!").split()
         if not 1 <= len(words) <= 2 or not all(re.fullmatch(r"[A-Z][a-z'-]{1,19}\.?", w) for w in words):
             continue
-        if words[0].casefold().rstrip(".") in _NOT_A_SIGNOFF_WORD:
+        if any(w.casefold().rstrip(".") in _NOT_A_SIGNOFF_WORD for w in words):
             continue
         if name := clean_name(line.rstrip(".,!")):
             return name
@@ -277,13 +291,15 @@ def gate(body: str, *, inbound: str, history_in: list[str] | None = None, facts:
 SCHEMA = {"type": "object", "properties": {"body": {"type": "string"}}, "required": ["body"], "additionalProperties": False}
 INSTRUCTIONS = (
     "Write the next e-mail from Maharsh Khatri, an unrepresented investor buying as a principal (not a licensed agent), to the listing "
-    "agent. Answer what they said first, in 2-4 short plain sentences, then at most one question. Never ask for a fact the thread already "
-    "gave. Never propose a walkthrough day or time. When they give a number or a counter, acknowledge it and say you'll come back in "
-    "writing; never answer a number with a walkthrough question. No dollar figure unless the guide draft has it. Never claim funds, a "
-    "partner, a lender or a license. Never ask for anything the listing already shows: when facts_on_record.photos_online is true, never "
-    "ask for photos, pictures or a video; ask what the listing doesn't answer instead (the seller's motivation and timeline, what the "
-    "seller needs to net, roof / furnace / water heater age, foundation, plumbing or electrical issues, occupancy or tenants, any offers "
-    "so far). No em-dashes, no markdown, no sign-off block. Return JSON {\"body\": ...} without the greeting.")
+    "agent. Answer their direct question in Sentence 1, keep the whole reply to 2-4 crisp human sentences, and end every warm reply "
+    "with ONE easy 5-second question to keep them replying. Never ask for a fact the thread already gave. Never propose a walkthrough "
+    "day or time. If they invite an offer and the guide draft has a number, present that offer cleanly instead of stalling on seller "
+    "net. When they give a number or a counter, acknowledge it and say you'll come back in writing; never answer a number with a "
+    "walkthrough question. No dollar figure unless the guide draft has it. Never claim funds, a partner, a lender, a license, or "
+    "'calling you now'. Never ask for anything the listing already shows: when facts_on_record.photos_online is true, never ask for "
+    "photos, pictures or a video; ask what the listing doesn't answer instead (the seller's motivation and timeline, what the seller "
+    "needs to net, roof / furnace / water heater age, foundation, plumbing or electrical issues, occupancy or tenants, any offers "
+    "so far). No em-dashes, no markdown, no raw JSON prose, no sign-off block. Return JSON {\"body\": ...} without the greeting.")
 
 
 def draft(*, inbound: str, history: list[dict[str, str]], facts: dict[str, Any], guide: str, now: datetime,
@@ -328,7 +344,10 @@ def write(*, guide: str, inbound: str, history: list[dict[str, str]] | None = No
     history_in = [r.get("text") or r.get("body") or "" for r in history if r.get("from") == "them" or r.get("direction") == "in"]
     guide_core = guide.split("\n\n", 1)[1] if re.match(r"^\s*(?:hi|hello|hey|dear)\b", guide, re.I) and "\n\n" in guide else guide
     text = draft(inbound=inbound, history=history, facts=facts or {}, guide=guide_core, now=now, deal=deal, name=name) if use_model else ""
-    from engine import reply_templates
+    from engine import human_copy as _hc, reply_templates
+    text = _hc.unwrap_json_body(text) if text else ""
+    if text and (_hc.contains_raw_json(text) or _hc._CALLING_NOW_RE.search(text)):
+        text = ""
     allowed_money = {m.replace(" ", "") for m in MONEY.findall(guide_core)} | ({m.replace(" ", "") for m in MONEY.findall(reply_templates.EMD_TEXT)}
                                                                                if reply_templates.EMD_TEXT in text else set())
     if text and {m.replace(" ", "") for m in MONEY.findall(text)} - allowed_money:

@@ -140,7 +140,7 @@ def main(argv: list[str] | None = None) -> int:
     out.write_text(md, encoding="utf-8")
     os.chmod(out, 0o600)
     cmd = [sys.executable, str(ROOT / "scripts" / "import_research_pack.py"), "--pack", str(out), "--json"]
-    cmd += ["--live-check"] if a.apply else ["--dry-run"]
+    cmd += ["--live-check", "--enrich-contacts", "60"] if a.apply else ["--dry-run"]
     res = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True, timeout=3000)
     try:
         funnel = json.loads(res.stdout) if res.stdout.strip() else {}

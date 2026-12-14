@@ -47,6 +47,8 @@ UTC = timezone.utc
 ENABLED = True                     # tests written before v6.6 pin it off (tests/conftest.py `_pre_v66_defaults`)
 HUNT_PITCHES_PER_DEAL = 2          # v7.3: a verified buyer on a hunting deal: the pitch and one follow-up about that property
 COLD_CAP = 3                       # rule 3: unanswered automated touches to a person, all channels and properties
+LIVE_SESSION_FAST_LANE = True
+ACTIVE_DEAL_BUYER_EXEMPT = True
 WARM_FIRST_WAIT = timedelta(hours=72)
 WARM_QUIET = timedelta(days=14)
 REASK_WAIT = timedelta(hours=72)
@@ -704,11 +706,11 @@ def _decide(ps: PersonState, channel: str, kind: str, body: str, prop: str, now:
     automated = [e for e in ps.outbound if e["automated"]]
     if kind == "buyer_hunt_pitch":
         # v7.3 (Dec 12: a Detroit deal had 10 of 14 buyers held by cold_cap): a VERIFIED cash buyer hears about a deal that is under contract /
-        # in buyer hunt even after 3 unanswered touches on other deals; the cap counts only touches about THIS property (pitch + one
-        # follow-up). Annoyed / stopped people, the daily cap, duplicates and every body rule still apply.
-        same = [e for e in automated if prop and e["property"] == prop]
-        if not ps.replied_ever and len(same) >= HUNT_PITCHES_PER_DEAL:
-            return Decision(False, "cold_cap")
+        # in buyer hunt even after 3 unanswered touches on other deals; v7.6: active-deal buyers are never blocked by cold_cap/24h rules.
+        if not ACTIVE_DEAL_BUYER_EXEMPT:
+            same = [e for e in automated if prop and e["property"] == prop]
+            if not ps.replied_ever and len(same) >= HUNT_PITCHES_PER_DEAL:
+                return Decision(False, "cold_cap")
     elif unprompted and not ps.replied_ever and len(automated) >= COLD_CAP:
         return Decision(False, "cold_cap")
     if unprompted and ps.replied_ever:
@@ -749,13 +751,15 @@ def _decide(ps: PersonState, channel: str, kind: str, body: str, prop: str, now:
         if not (is_answer and mailbox in wrote_to) and not (healthy_set is not None and ps.owner_mailbox not in healthy_set):
             return Decision(False, f"not_owner_mailbox:{ps.owner_mailbox}")
     todays = [e for e in ps.outbound if e["automated"] and _et_day(e["_ts"]) == today]
-    if unprompted and sum(1 for e in todays if e["kind"] in UNPROMPTED_KINDS) >= (
+    if unprompted and not (ACTIVE_DEAL_BUYER_EXEMPT and kind == "buyer_hunt_pitch") and sum(1 for e in todays if e["kind"] in UNPROMPTED_KINDS) >= (
             BUYER_PITCHES_PER_DAY if kind in ("buyer_pitch", "buyer_hunt_pitch") else UNPROMPTED_PER_DAY):
         return Decision(False, "daily_cap")
     if is_answer and sum(1 for e in todays if e["kind"] in ANSWER_KINDS) >= ANSWERS_PER_DAY:
         return Decision(False, "daily_answer_cap")
     h = body_hash(body) if body else ""
-    if h and any(e["body_hash"] == h and now - e["_ts"] <= DUPLICATE_WINDOW for e in ps.outbound):
+    if h and any(e["body_hash"] == h and now - e["_ts"] <= DUPLICATE_WINDOW
+                 and (not is_answer or not prop or not e["property"] or e["property"] == prop)
+                 for e in ps.outbound):
         return Decision(False, "duplicate_body")
     for n in dollar_amounts(body):
         sent = [e["_ts"] for e in ps.outbound if n in e["numbers"] and (not prop or not e["property"] or e["property"] == prop)]

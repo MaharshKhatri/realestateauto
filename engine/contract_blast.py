@@ -40,8 +40,8 @@ MATCH_EVERY = timedelta(hours=1)    # the heavier partner / registry match (anth
 MATCH_SECONDS = 90
 LANE = -10.0                        # hunt pitches sit at -1 - points/1000; a contract pitch is always ahead of them
 SECOND_CHANNEL_AFTER = timedelta(hours=24)
-REPLY_RESERVE = 2                   # per mailbox, kept for warm replies until RESERVE_UNTIL_HOUR ET (0 = off)
-RESERVE_UNTIL_HOUR = 16
+REPLY_RESERVE = 8                   # v7.6: keep 8 reply slots per mailbox until 6 PM ET (pre-v76 tests pin 2 / 16)
+RESERVE_UNTIL_HOUR = 18
 KEY_PREFIX = "contract-"            # an SMS idempotency key with this prefix is a buyer_hunt_pitch (engine/sms_gateway._convo_kind)
 TRIGGER = "contract_blast"
 CLOSED = {"DEAD", "ASSIGNED_CLOSED"}

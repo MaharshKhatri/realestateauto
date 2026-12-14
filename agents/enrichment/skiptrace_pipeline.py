@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import csv
 import html
+import os
 import re
 from dataclasses import dataclass
 from datetime import date
@@ -259,3 +260,285 @@ def import_text(session: Session, lead: Lead, text: str, *, name: str | None = N
 
 def describe(contact: Contact) -> str:
     return f"{contact.contact_type} {contact.name or ''} {format_phone(contact.phone)} {contact.phone_type or ''} [{contact.dnc_status}]"
+
+
+# -- Skipify batch CSV export / import (state JSON + optional DB) ----------------------------------------
+SKIPIFY_COLUMNS = [
+    "First Name", "Last Name", "Property Address", "Property City", "Property State",
+    "Property Zip", "Mailing Address", "Mailing City", "Mailing State", "Mailing Zip",
+    "Deal Key", "Market",
+]
+
+
+def _norm_city_match(candidate: Any, wanted: str) -> bool:
+    if not wanted:
+        return True
+    hay = str(candidate or "").split(",")[0].strip().lower()
+    needle = wanted.strip().lower()
+    return bool(hay and (hay == needle or needle in hay))
+
+
+def _row_from_deal_dict(key: str, item: dict[str, Any]) -> dict[str, str]:
+    pd = item.get("public_data") if isinstance(item.get("public_data"), dict) else {}
+    parcel = pd.get("parcel") if isinstance(pd.get("parcel"), dict) else {}
+    owner = clean(str(parcel.get("owner_entity") or parcel.get("owner_name") or item.get("owner_name") or ""))
+    first, last = split_person_name(owner) if owner else ("", "")
+    city = clean(str(item.get("city") or item.get("market") or "").split(",")[0])
+    state = clean(str(item.get("state") or ""))[:2].upper()
+    zip_code = re.sub(r"\D", "", str(item.get("zip") or item.get("zip_code") or ""))[:5]
+    return {
+        "First Name": first,
+        "Last Name": last or owner,
+        "Property Address": clean(str(item.get("street") or "")),
+        "Property City": city,
+        "Property State": state,
+        "Property Zip": zip_code,
+        "Mailing Address": clean(str(parcel.get("mailing_address") or item.get("mailing_address") or "")),
+        "Mailing City": clean(str(parcel.get("mailing_city") or city)),
+        "Mailing State": clean(str(parcel.get("mailing_state") or state))[:2].upper(),
+        "Mailing Zip": re.sub(r"\D", "", str(parcel.get("mailing_zip") or ""))[:5],
+        "Deal Key": key,
+        "Market": f"{city}, {state}".strip(", "),
+    }
+
+
+def _optional_db_ready() -> bool:
+    import os
+    from core.config import database_url
+    url = str(database_url() or "")
+    if not url.startswith("sqlite:///"):
+        return bool(url)
+    if os.environ.get("DESK_STATE_DIR") and not os.environ.get("WHOLESALING_DATABASE_URL"):
+        return False
+    return Path(url.removeprefix("sqlite:///")).exists()
+
+
+def skipify_export(*, city: str = "", limit: int = 60, out_path: Path | None = None) -> tuple[Path, int]:
+    """Export active deals / queued properties matching `city` into a Skipify-ready upload CSV."""
+    from db.database import session_scope
+    from engine import deal_ledger, desk_state
+    from scripts import national_autopilot as na
+
+    seen: set[tuple[str, str]] = set()
+    rows: list[dict[str, str]] = []
+
+    def add_row(row: dict[str, str]) -> None:
+        if len(rows) >= max(1, int(limit)):
+            return
+        street = row.get("Property Address") or ""
+        z = row.get("Property Zip") or ""
+        k = (na.normalize_street(street), z)
+        if not street or k in seen:
+            return
+        seen.add(k)
+        rows.append(row)
+
+    deals = deal_ledger.doc().get("deals") or {}
+    prioritized = sorted(
+        ((k, d) for k, d in deals.items() if isinstance(d, dict) and d.get("stage") != "DEAD"),
+        key=lambda kd: (0 if kd[1].get("stage") == "UNDER_CONTRACT" else 1, str(kd[0])),
+    )
+    for k, d in prioritized:
+        if _norm_city_match(d.get("city") or d.get("market"), city):
+            add_row(_row_from_deal_dict(k, d))
+
+    queue_file = desk_state.directory() / "overnight_drops" / "national_send_queue.json"
+    if not queue_file.exists() and not (os.environ.get("DESK_STATE_DIR") or os.environ.get("NATIONAL_AUTOPILOT_STATE_DIR")):
+        queue_file = na.QUEUE_PATH
+    raw_q = na.read_json(queue_file, {})
+    items = raw_q.get("items") if isinstance(raw_q, dict) else (raw_q if isinstance(raw_q, list) else [])
+    for idx, q in enumerate(items or []):
+        if not isinstance(q, dict):
+            continue
+        if _norm_city_match(q.get("city") or q.get("market"), city):
+            add_row(_row_from_deal_dict(str(q.get("canonical_property_id") or q.get("id") or f"q:{idx}"), q))
+
+    if _optional_db_ready() and len(rows) < limit:
+        with session_scope() as s:
+            leads = s.scalars(select(Lead).where(Lead.status_stage.notin_(list(TERMINAL)))
+                              .order_by(Lead.priority_rank_score.desc())).all()
+            for lead in leads:
+                p = lead.property
+                if not p or not _norm_city_match(p.city or p.municipality, city):
+                    continue
+                target = skiptrace_target(lead)
+                first, last = ("", target.name) if target and target.role == "ENTITY" else (
+                    split_person_name(target.name) if target else ("", "")
+                )
+                add_row({
+                    "First Name": first,
+                    "Last Name": last,
+                    "Property Address": p.street_address,
+                    "Property City": p.city or p.municipality or "",
+                    "Property State": "NJ" if not (p.zip_code or "").startswith("4") else "",
+                    "Property Zip": str(p.zip_code or ""),
+                    "Mailing Address": str(p.owner_mailing_address or ""),
+                    "Mailing City": mailing_city(p.owner_city_state_zip or ""),
+                    "Mailing State": mailing_state(p.owner_city_state_zip or ""),
+                    "Mailing Zip": (re.search(r"(\d{5})", p.owner_city_state_zip or "") or [None, ""])[1] or "",
+                    "Deal Key": f"lead:{lead.id}",
+                    "Market": p.city or p.municipality or "",
+                })
+
+    slug = re.sub(r"[^a-z0-9]+", "_", city.strip().lower()).strip("_") or "all"
+    dest = out_path or (EXPORT_DIR / f"skipify_{slug}_{date.today().isoformat()}.csv")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with dest.open("w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=SKIPIFY_COLUMNS)
+        w.writeheader()
+        for r in rows[:max(1, int(limit))]:
+            w.writerow({col: r.get(col, "") for col in SKIPIFY_COLUMNS})
+    return dest, len(rows[:max(1, int(limit))])
+
+
+def _skipify_pick(row: dict[str, str], keys: tuple[str, ...]) -> str:
+    lowered = {str(k).strip().lower(): str(v or "").strip() for k, v in row.items() if k is not None}
+    for k in keys:
+        if lowered.get(k):
+            return lowered[k]
+    return ""
+
+
+def _skipify_phones(row: dict[str, str]) -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    lowered = {str(k).strip().lower(): str(v or "").strip() for k, v in row.items() if k is not None}
+    phone_keys = [
+        ("phone", "phone_type"), ("phone 1", "phone 1 type"), ("phone_1", "phone_1_type"),
+        ("mobile", ""), ("mobile phone", ""), ("cell", ""), ("cell phone", ""),
+        ("wireless 1", ""), ("wireless_1", ""), ("phone 2", "phone 2 type"), ("phone_2", "phone_2_type"),
+        ("phone 3", "phone 3 type"), ("phone_3", "phone_3_type"),
+    ]
+    for pk, tk in phone_keys:
+        raw = lowered.get(pk) or ""
+        d = normalize_phone(raw)
+        if d and d not in seen:
+            seen.add(d)
+            ptype = (lowered.get(tk) or ("mobile" if "wireless" in pk or "mobile" in pk or "cell" in pk else "unknown")).lower()
+            found.append((d, ptype))
+    return found
+
+
+def _skipify_emails(row: dict[str, str]) -> list[str]:
+    lowered = {str(k).strip().lower(): str(v or "").strip() for k, v in row.items() if k is not None}
+    emails: list[str] = []
+    for ek in ("email", "email 1", "email_1", "verified email", "verified_email", "primary email", "email 2", "email_2"):
+        val = (lowered.get(ek) or "").lower()
+        if val and EMAIL_RE.fullmatch(val) and val not in emails:
+            emails.append(val)
+    return emails
+
+
+def skipify_import(path: Path, *, tag: str = "") -> dict[str, Any]:
+    """Import a Skipify CSV result file with FTC DNC check, deal ledger tagging, and optional buyer/DB sync."""
+    from datetime import datetime, timezone
+    from db.database import session_scope
+    from engine import deal_ledger, desk_state, national_dnc
+    from scripts import national_autopilot as na
+
+    now = datetime.now(timezone.utc)
+    if not path.exists():
+        raise FileNotFoundError(str(path))
+    parsed_rows: list[dict[str, Any]] = []
+    dnc_clear = 0
+    dnc_blocked = 0
+    unscrubbed = 0
+    local_dnc = na.load_dnc()
+
+    with path.open(newline="", encoding="utf-8-sig") as fh:
+        for row in csv.DictReader(fh):
+            first = _skipify_pick(row, ("first name", "first_name", "first"))
+            last = _skipify_pick(row, ("last name", "last_name", "last"))
+            name = clean(_skipify_pick(row, ("full name", "full_name", "owner name", "owner_name", "contact name", "contact_name", "buyer name", "name"))
+                         or f"{first} {last}".strip())
+            street = clean(_skipify_pick(row, ("property address", "property_address", "address", "street")))
+            city = clean(_skipify_pick(row, ("property city", "property_city", "city")))
+            state = clean(_skipify_pick(row, ("property state", "property_state", "state")))[:2].upper()
+            zip_code = re.sub(r"\D", "", _skipify_pick(row, ("property zip", "property_zip", "zip", "zip_code")))[:5]
+            role = clean(_skipify_pick(row, ("role", "target_role", "type")))
+            phones = _skipify_phones(row)
+            emails = [e for e in _skipify_emails(row) if not na.dnc_hit(e, local_dnc)]
+            if not phones and not emails:
+                continue
+            phone_records: list[dict[str, str]] = []
+            for d, ptype in phones:
+                st_dnc = national_dnc.status(d)
+                if st_dnc == "clear":
+                    dnc_clear += 1
+                elif st_dnc == "registered":
+                    dnc_blocked += 1
+                else:
+                    unscrubbed += 1
+                phone_records.append({"phone": d, "type": ptype, "dnc": st_dnc})
+            parsed_rows.append({
+                "name": name, "street": street, "city": city, "state": state, "zip": zip_code,
+                "role": role, "tag": tag, "source": f"skipify:{tag}" if tag else "skipify",
+                "phones": phone_records, "emails": emails, "imported_at": now.isoformat(),
+            })
+
+    imp_path = desk_state.directory() / "skipify_imports.json"
+    with desk_state.edit(imp_path, {"entries": []}) as doc:
+        doc.setdefault("entries", []).extend(parsed_rows)
+        doc["entries"] = doc["entries"][-5000:]
+
+    deals_matched = 0
+    tag_low = tag.strip().lower()
+    with desk_state.edit(deal_ledger.path(), {"deals": {}}) as doc:
+        deals = doc.setdefault("deals", {})
+        for k, d in deals.items():
+            if not isinstance(d, dict):
+                continue
+            d_street = na.normalize_street(d.get("street") or "")
+            matched_rows = [
+                r for r in parsed_rows
+                if (r["street"] and d_street and na.normalize_street(r["street"]) == d_street)
+                or (tag_low and tag_low in str(d.get("street") or "").lower())
+            ]
+            if matched_rows:
+                sc = d.setdefault("skipify_contacts", [])
+                sc.extend(matched_rows)
+                d["skipify_contacts"] = sc[-200:]
+                deals_matched += 1
+
+    buyers_added = 0
+    buyer_rows = [r for r in parsed_rows if "buyer" in r["role"].lower()]
+    if buyer_rows:
+        vb_path = desk_state.directory() / "verified_buyers.json"
+        with desk_state.edit(vb_path, {"buyers": []}, lock_path=vb_path.with_name("verified_buyers.json.lock")) as doc:
+            existing = {str(b.get("email") or "").lower() for b in doc.get("buyers") or [] if b.get("email")}
+            for br in buyer_rows:
+                em = br["emails"][0] if br["emails"] else ""
+                clear_ph = next((p["phone"] for p in br["phones"] if p["dnc"] == "clear"), "")
+                if not em and not clear_ph:
+                    continue
+                if em and em in existing:
+                    continue
+                if em:
+                    existing.add(em)
+                doc.setdefault("buyers", []).append({
+                    "name": br["name"] or em or clear_ph,
+                    "email": em,
+                    "phone": clear_ph,
+                    "market": f"{br['city']}, {br['state']}".strip(", "),
+                    "state": br["state"],
+                    "source": "skipify",
+                    "tags": [t for t in ("skipify", tag) if t],
+                    "email_verdict": "SAFE_TO_EMAIL" if em else "",
+                    "created_at": now.isoformat(),
+                })
+                buyers_added += 1
+
+    if _optional_db_ready():
+        with session_scope() as s:
+            import_csv(s, path)
+
+    return {
+        "rows": len(parsed_rows),
+        "contacts": sum(len(r["phones"]) + len(r["emails"]) for r in parsed_rows),
+        "dnc_clear": dnc_clear,
+        "dnc_blocked": dnc_blocked,
+        "unscrubbed": unscrubbed,
+        "deals_matched": deals_matched,
+        "buyers_added": buyers_added,
+        "tag": tag,
+    }

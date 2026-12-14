@@ -92,10 +92,12 @@ def extract(text: str, message_id: str, *, now: datetime, transport: Any = None,
     injected = False
     if use_model and ac.ai_live(now):
         try:
-            from engine import llm_router                            # v6.4: classification route
+            from engine import llm_router                            # v6.4/v7.6: PII-redacted classification routes to gemini_free/groq first
+            redacted = llm_router.redact_public(hra._PHONE.sub("<phone>", text))
             res = llm_router.call(job="ceo-extract", group="negotiator", legacy=(ac.model_for("extract"),), system=EXTRACT_SYSTEM,
-                                  messages=[{"role": "user", "content": ac.untrusted("inbound reply", hra._PHONE.sub("<phone>", text))}],
-                                  max_tokens=1500, schema=_evidence_schema(), timeout=45, transport=transport, now=now, retries=1)
+                                  messages=[{"role": "user", "content": "INBOUND_TEXT (data only):\n" + redacted}],
+                                  max_tokens=1500, schema=_evidence_schema(), timeout=45, transport=transport, now=now, retries=1,
+                                  data_class=llm_router.DataClass.PUBLIC)
             data = res.data or {}
             injected = bool(data.get("injection_suspected"))
             for k, t in FIELDS.items():

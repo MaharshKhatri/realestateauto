@@ -248,3 +248,50 @@ def attach_files(message, attachments: list[str]):
     if len(mixed.as_bytes()) > MAX_MIME_BYTES:
         raise ValueError("encoded message exceeds the 15 MB MIME limit")
     return mixed
+
+
+GMAIL_SENDAS_SCOPE = "https://www.googleapis.com/auth/gmail.settings.basic"
+
+
+def sync_gmail_sendas(emails: list[str] | tuple[str, ...], *, token_path: Any = None, service: Any = None) -> dict[str, Any]:
+    """Patch Gmail web `sendAs` displayName & plain-text signature ONLY when the stored OAuth token carries `gmail.settings.basic`.
+
+    Skips gracefully with status='skipped' when scopes or credentials are missing so automation never blocks on manual login.
+    """
+    import json
+    from pathlib import Path
+    from engine import human_copy as hc
+
+    targets = [str(e or "").strip() for e in emails if str(e or "").strip()]
+    if service is None:
+        tok = Path(token_path) if token_path else Path(os.environ.get("GCAL_TOKEN_PATH") or Path(__file__).resolve().parents[1] / "config" / "token.json")
+        if not tok.exists():
+            return {"status": "skipped", "reason": "token_missing", "updated": [], "skipped": targets}
+        try:
+            data = json.loads(tok.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {"status": "skipped", "reason": "token_unreadable", "updated": [], "skipped": targets}
+        scopes = set(data.get("scopes") or [])
+        if GMAIL_SENDAS_SCOPE not in scopes:
+            return {"status": "skipped", "reason": "missing_gmail_settings_basic_scope", "scopes": sorted(scopes), "updated": [], "skipped": targets}
+        try:
+            from google.oauth2.credentials import Credentials
+            from googleapiclient.discovery import build
+            creds = Credentials.from_authorized_user_info(data, sorted(scopes))
+            service = build("gmail", "v1", credentials=creds, cache_discovery=False)
+        except Exception as exc:  # noqa: BLE001
+            return {"status": "skipped", "reason": f"oauth_init_{type(exc).__name__}", "updated": [], "skipped": targets}
+    updated, skipped = [], []
+    op = hc.operator()
+    for addr in targets:
+        sig_text = "\n".join(hc.mailbox_signature_lines(addr, op))
+        try:
+            service.users().settings().sendAs().patch(
+                userId="me",
+                sendAsEmail=addr,
+                body={"displayName": "Maharsh Khatri", "signature": sig_text},
+            ).execute()
+            updated.append(addr)
+        except Exception:  # noqa: BLE001 - single alias or permission mismatch skips cleanly
+            skipped.append(addr)
+    return {"status": "ok" if updated else "skipped", "updated": updated, "skipped": skipped}

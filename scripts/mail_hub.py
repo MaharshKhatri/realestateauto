@@ -58,7 +58,11 @@ def finalize_body(body: str, *, state: str, account: Any) -> str:
         text += f"\n\nThanks,\n{op.get('first') or 'Maharsh'}"
     text = na.hc.branded(text, op)
     text = na.ensure_state_disclosure(text, state, na.sg.LISTING_INQUIRY)
-    return na.with_principal_line(text, account)
+    text = na.with_principal_line(text, account)
+    acct_user = getattr(account, "user", None) or getattr(account, "email", None) or ""
+    if na.hc.MAILBOX_SIGNATURES and acct_user:
+        text = na.hc.apply_mailbox_signature(text, acct_user, op, cold=False)
+    return text
 
 
 def _slug(text: str) -> str:

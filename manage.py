@@ -1150,6 +1150,25 @@ def cmd_skiptrace(args: argparse.Namespace) -> None:
             console.print("use --export-top N, --import CSV, or --lead ID [--paste FILE]")
 
 
+def cmd_skipify_export(args: argparse.Namespace) -> None:
+    from pathlib import Path
+    from agents.enrichment import skiptrace_pipeline as st
+    out = Path(args.out) if args.out else None
+    csv_path, n = st.skipify_export(city=args.city or "", limit=args.limit, out_path=out)
+    console.print(f"[green]{n} leads[/green] → {csv_path}")
+
+
+def cmd_skipify_import(args: argparse.Namespace) -> None:
+    from pathlib import Path
+    from agents.enrichment import skiptrace_pipeline as st
+    res = st.skipify_import(Path(args.csv_path), tag=args.tag or "")
+    console.print(
+        f"[green]{res['rows']} row(s)[/green], {res['contacts']} contact(s) "
+        f"(dnc_clear={res['dnc_clear']}, dnc_blocked={res['dnc_blocked']}, unscrubbed={res['unscrubbed']}, "
+        f"deals_matched={res['deals_matched']}, buyers_added={res['buyers_added']}, tag={res['tag'] or '-'})"
+    )
+
+
 def cmd_dnc(args: argparse.Namespace) -> None:
     from pathlib import Path
     from engine import compliance
@@ -2146,6 +2165,13 @@ def main(argv: list[str] | None = None) -> None:
     sk.add_argument("--paste", help="file with the pasted people-search text ('-' or omitted = stdin)")
     sk.add_argument("--name")
     sk.add_argument("--role")
+    ske = sub.add_parser("skipify-export", help="export deals/queue rows to a Skipify CSV")
+    ske.add_argument("--city", default="", help="filter by city name (e.g. Columbus)")
+    ske.add_argument("--limit", type=int, default=60)
+    ske.add_argument("--out", help="destination CSV path (default: data/exports/)")
+    ski = sub.add_parser("skipify-import", help="import Skipify CSV results with DNC check and deal tagging")
+    ski.add_argument("csv_path", help="path to Skipify result CSV")
+    ski.add_argument("--tag", default="", help="deal/cohort tag (e.g. Hamilton)")
     dn = sub.add_parser("dnc")
     dn.add_argument("--load", help="FTC registry download (one number per line)")
     dn.add_argument("--date", help="list date of the download (default: file date)")
@@ -2246,6 +2272,7 @@ def main(argv: list[str] | None = None) -> None:
      "sync-calendar": cmd_sync_calendar, "gmail": cmd_gmail, "inbox": cmd_inbox, "call-sheet": cmd_call_sheet, "set-gmail": cmd_set_gmail, "cloud": cmd_cloud,
      "autopilot-daemon": cmd_autopilot_daemon, "install-daemon": cmd_install_daemon, "build-site": cmd_build_site, "queue": cmd_queue, "script": cmd_script, "call": cmd_call,
      "occupancy": cmd_occupancy, "contract": cmd_contract, "docs": cmd_docs, "skiptrace": cmd_skiptrace,
+     "skipify-export": cmd_skipify_export, "skipify-import": cmd_skipify_import,
      "dnc": cmd_dnc, "match": cmd_match, "pii-scan": cmd_pii_scan, "agent-blast": cmd_agent_blast,
      "mail-merge": cmd_mail_merge, "inspect": cmd_inspect, "stack": cmd_stack, "buyer-hotzones": cmd_buyer_hotzones,
      "walkthrough": cmd_walkthrough, "bid": cmd_bid, "fast-track": cmd_fast_track, "closing": cmd_closing,

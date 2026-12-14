@@ -35,6 +35,7 @@ import national_autopilot as na                                # noqa: E402
 
 ET = na.ET
 DEAL_FLOOR = 350
+REFILL_TRIGGER_DAYS = 2.5               # v7.6: auto-refill trigger whenever fresh supply drops below 2.5 sending days
 NIGHT_FLOOR = 600
 NIGHT_MULTIPLE = 3.0                    # v6.2c-2: 3 sending days of never-e-mailed leads (engine/supply.SUPPLY_DAYS)
 NIGHT_REFILL_SECONDS = 35 * 60
@@ -341,13 +342,18 @@ def _since(status: dict[str, Any], key: str, now: datetime) -> timedelta:
     return now.astimezone(ET) - at.astimezone(ET) if at else timedelta(days=365)
 
 
-def _record_refill(status: dict[str, Any], counts: dict[str, Any], now: datetime) -> None:
+def supply_days(eligible: int, st: dict[str, Any], now: datetime) -> float:
+    from engine import supply
+    return float(supply.summary(eligible, ceiling(st, next_send_day(now)))["days"])
+
+
+def _record_refill(status: dict[str, Any], counts: dict[str, Any], now: datetime, *, urgent: bool = False) -> None:
     status["last_refill_at"] = na.utc_iso(now)
     status["last_refill"] = {k: v for k, v in counts.items() if isinstance(v, (int, str, bool)) and k not in ("budget",)}
     provider = str(counts.get("provider") or "")
     eligible_after = int(counts.get("eligible_after") if counts.get("eligible_after") is not None else status.get("eligible") or 0)
-    if eligible_after < DEAL_FLOOR:
-        # Never lock out refills when below DEAL_FLOOR (350): retry continuously.
+    if eligible_after < DEAL_FLOOR or urgent:
+        # Never lock out refills when below DEAL_FLOOR (350) or supply < REFILL_TRIGGER_DAYS (2.5 days): retry continuously.
         status.pop("refill_wait_until", None)
     elif provider in ("refused", "rate_limited", "paused", "failing"):
         status["refill_wait_until"] = na.utc_iso(now + PROVIDER_COOLDOWN)
@@ -362,15 +368,16 @@ def decide(now: datetime, status: dict[str, Any], *, eligible: int, st: dict[str
     kind = shift(now)
     remaining = max(0, ceiling(st, now) - sent_today(st, now))
     target = night_target(st, now) if kind == "NIGHT" else max(day_target(st, now), remaining)
+    urgent = eligible < DEAL_FLOOR or (REFILL_TRIGGER_DAYS > 0 and supply_days(eligible, st, now) < REFILL_TRIGGER_DAYS)
     blitz = hungry_blitz(now)
-    plan: dict[str, Any] = {"shift": kind, "target": target, "remaining_today": remaining, "action": "idle"}
+    plan: dict[str, Any] = {"shift": kind, "target": target, "remaining_today": remaining, "action": "idle", "urgent_refill": urgent}
     if blitz:
         plan["blitz"] = {k: blitz.get(k) for k in ("market", "zip", "matched", "min_buyers")}
         if _since(status, "last_blitz_at", now) >= BLITZ_EVERY:
             return {**plan, "mode": "P1_BUYER_BLITZ", "action": "buyer_blitz"}      # the round goes first; no sourcing with it
     # Between blitz rounds the normal work goes on: a blitz that can't find its buyers must never starve the mailboxes.
     plan["mode"] = "NIGHT_RESEARCH" if kind == "NIGHT" else "P2_SEND"
-    if eligible < target:
+    if eligible < target or urgent:
         plan["action"] = "refill"
         if kind != "NIGHT":
             plan["mode"] = "P3_TOP_UP"
@@ -453,12 +460,13 @@ def tick(now: datetime) -> dict[str, Any]:
             if rows:
                 status["last_sourcing_buyers_at"] = na.utc_iso(now)
                 status["last_sourcing_buyers"] = sourcing_buyer_round(sourcing_pick(rows, now))
-    if eligible < plan["target"]:
+    if eligible < plan["target"] or plan.get("urgent_refill"):
         night = plan["shift"] == "NIGHT"
-        max_new = min(100, plan["target"] - eligible) if (night or eligible < DEAL_FLOOR) else 60
-        budget_s = NIGHT_REFILL_SECONDS if night else (20 * 60 if eligible < DEAL_FLOOR else DAY_REFILL_SECONDS)
+        urgent = eligible < DEAL_FLOOR or bool(plan.get("urgent_refill"))
+        max_new = min(100, max(1, plan["target"] - eligible)) if (night or urgent) else 60
+        budget_s = NIGHT_REFILL_SECONDS if night else (20 * 60 if urgent else DAY_REFILL_SECONDS)
         counts = refill_once(now, plan["target"], max_new, budget_s)
-        _record_refill(status, counts, now)
+        _record_refill(status, counts, now, urgent=urgent)
         if "eligible_after" in counts:
             status["eligible"] = counts["eligible_after"]
             status["eligible_deals"] = counts["eligible_after"]
@@ -486,6 +494,7 @@ def tick(now: datetime) -> dict[str, Any]:
         status["eligible_partners"] = int(p_res2.get("eligible_after") or status["eligible_partners"])
     from engine import supply                                   # v6.2c-2: days of fresh supply; [SUPPLY-LOW] under 1 day
     status["supply"] = supply.summary(int(status.get("eligible") or 0), ceiling(st, next_send_day(now)))
+    status["supply"]["below_trigger"] = bool(REFILL_TRIGGER_DAYS > 0 and status["supply"]["days"] < REFILL_TRIGGER_DAYS)
     supply.alarm(status["supply"], now)
     if _since(status, "credits_at", now) >= timedelta(hours=1):
         status["credits"] = verifier_credits()
