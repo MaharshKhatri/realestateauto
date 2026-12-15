@@ -289,3 +289,236 @@ def test_job_d_fewshots_and_synthetic_golden_cases():
         assert c.get("name") and c.get("channel") in ("email", "sms")
         assert c.get("inbound_text") and c.get("expected_action")
         assert not contract_blast.FORBIDDEN.search(c["expected_action"])
+
+
+def test_v771_instant_sms_opt_out_no_keep_prompt(tmp_path, monkeypatch):
+    from engine import sms_gateway as sg, sms_negotiator as sn
+
+    for opt_text in (
+        "Remove the number",
+        "If you can't send it, please just delete my number from this list and quit texting",
+        "Take me off",
+        "Please take my number off your list",
+        "Delete this number",
+    ):
+        assert sg.classify_inbound_text(opt_text) == "stop", opt_text
+
+    # Ordinary negotiation phrases must remain non-stop
+    assert sg.classify_inbound_text("Please remove the inspection contingency") == "message"
+    assert sg.classify_inbound_text("Can you take 5k off the asking price?") == "message"
+
+    # Webhook opt-out suppresses immediately and never generates a KEEP/REMOVE prompt
+    sent: list[dict] = []
+
+    class _FakePrimary:
+        name = "fake"
+
+        def send_sms(self, *, to, from_number, body, idempotency_key):
+            sent.append({"to": to, "from": from_number, "body": body})
+            return sg.ProviderResult(provider="fake", message_id=idempotency_key, status="sent", raw={})
+
+    gate_file = tmp_path / "telnyx_campaign.json"
+    gate_file.write_text(json.dumps({"provisioned": True, "assigned_numbers": ["+15135550101"], "daily_cap": 250, "mps": 1}))
+    now = datetime(2026, 12, 14, 18, 0, tzinfo=timezone.utc)
+    gw = sg.SMSGateway(sg.SMSGatewayConfig(state_dir=tmp_path, default_from_number="+15135550101"), primary=_FakePrimary(), clock=lambda: now)
+    buyer_phone = "+16145550177"
+    res = gw.receive_inbound(
+        sg.InboundMessage(provider="telnyx", event_id="ev-stop-1", message_id="msg-stop-1",
+                          from_phone=buyer_phone, to_phone="+15135550101", text="Remove the number", received_at=now)
+    )
+    assert res.suppressed is True and res.action == "stop"
+    assert gw.ledger.is_suppressed(buyer_phone) is True
+    sn.handle(gw, {
+        "provider": "telnyx", "event_id": "ev-stop-1", "message_id": "msg-stop-1",
+        "from_phone": buyer_phone, "to_phone": "+15135550101", "text": "Remove the number", "received_at": now.isoformat(),
+    })
+    assert sent == []
+
+
+def test_v771_confirmed_buyer_address_release(tmp_path, monkeypatch):
+    from engine import deal_ledger as dl, desk_state, photo_packer, sms_gateway as sg, sms_negotiator as sn, sms_transport
+
+    our_num = "+15135550101"
+    for k, v in {
+        "DESK_STATE_DIR": str(tmp_path), "SMS_STATE_DIR": str(tmp_path), "CEO_STATE_DIR": str(tmp_path),
+        "SMS_TRANSPORT_MODE": "a2p_live", "TELNYX_FROM_NUMBERS": our_num,
+        "TELNYX_BRAND_DAILY_CAP": "1000", "TELNYX_CAMPAIGN_MPS": "1",
+    }.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(desk_state, "directory", lambda: tmp_path)
+    monkeypatch.setattr(dl, "path", lambda: tmp_path / "deals_ledger.json")
+    now = datetime(2026, 12, 14, 18, 0, tzinfo=timezone.utc)
+    phone = "+16145550188"
+    deal_confirmed = dl.upsert("814 Maple Ridge Ct", "OH", now, city="Columbus", market="Columbus", zip="43228", stage="BUYER_MATCHED")
+    deal_other = dl.upsert("902 Pine Valley Dr", "OH", now, city="Columbus", market="Columbus", zip="43211", stage="UNDER_CONTRACT")
+    with desk_state.edit(dl.path(), {"deals": {}}) as doc:
+        doc["deals"][deal_confirmed]["buyers"][phone] = {
+            "contact": phone, "name": "Casey Buyer", "anti_circumvention_confirmed": True,
+            "confirmation_message_id": "conf-1", "sms_terms_id": "terms-1", "sms_terms_from": our_num, "qualified": True,
+        }
+        doc["deals"][deal_other]["buyers"][phone] = {"contact": phone, "name": "Casey Buyer", "qualified": False}
+
+    # Pre-bind buyer to BOTH deals (simulating multi-deal scopes)
+    sent: list[dict] = []
+
+    class _FakePrimary:
+        name = "fake"
+
+        def send_sms(self, *, to, from_number, body, idempotency_key):
+            sent.append({"to": to, "from": from_number, "body": body})
+            return sg.ProviderResult(provider="fake", message_id=idempotency_key, status="sent", raw={})
+
+    (tmp_path / "telnyx_campaign.json").write_text(json.dumps({"provisioned": True, "assigned_numbers": [our_num], "daily_cap": 250, "mps": 1}))
+    gw = sg.SMSGateway(sg.SMSGatewayConfig(state_dir=tmp_path, default_from_number=our_num), primary=_FakePrimary(), clock=lambda: now, reply_delay=lambda: 0)
+    with sms_transport.db(tmp_path) as con:
+        con.execute("INSERT OR REPLACE INTO phone_entities(phone, deal, role, contact) VALUES (?,?,?,?)", (phone, deal_confirmed, "buyer", phone))
+        con.execute("INSERT OR REPLACE INTO phone_entities(phone, deal, role, contact) VALUES (?,?,?,?)", (phone, deal_other, "buyer", phone))
+    monkeypatch.setattr(sn.brain, "registry", lambda: [{"name": "Casey Buyer", "phone": phone, "market": "Columbus, OH"}])
+    # Fail test if LLM would be called instead of deterministic confirmed address release
+    monkeypatch.setattr(sn.ac, "api_key", lambda: "fake-key")
+    monkeypatch.setattr("engine.llm_router.call", lambda *a, **k: (_ for _ in ()).throw(AssertionError("LLM must not overwrite confirmed address release")))
+    monkeypatch.setattr(photo_packer, "build", lambda *a, **k: [])
+
+    msg = sg.InboundMessage(provider="telnyx", event_id="ev-addr-1", message_id="msg-addr-1",
+                            from_phone=phone, to_phone=our_num, text="Just send the address", received_at=now)
+    gw.receive_inbound(msg, now=now)
+    sn.handle(gw, {
+        "provider": "telnyx", "event_id": "ev-addr-1", "message_id": "msg-addr-1",
+        "from_phone": phone, "to_phone": our_num, "text": "Just send the address", "received_at": now.isoformat(),
+    })
+    assert sent and "814 Maple Ridge Ct" in sent[-1]["body"]
+
+    # Also verify _choose + _handle keep `street` (not `agent_email`) when confirmed buyer follows up through LLM
+    monkeypatch.setattr(
+        "engine.llm_router.call",
+        lambda *a, **k: SimpleNamespace(
+            text="Happy to arrange a walkthrough at 814 Maple Ridge Ct tomorrow. What time works best?",
+            model="claude-test",
+        ),
+    )
+    chosen = sn._choose(
+        sn.Reply(("Checking status.",), deal_confirmed),
+        [], {}, now + timedelta(minutes=2),
+        inbound="Can we walk 814 Maple Ridge Ct tomorrow?",
+        deal={"id": deal_confirmed, "street": "814 Maple Ridge Ct", "city": "Columbus"},
+        buyer=True,
+        full_deal=dl.doc()["deals"][deal_confirmed],
+        phone=phone,
+    )
+    assert chosen is not None and "814 Maple Ridge Ct" in chosen
+
+
+def test_v771_buyer_buy_box_exclusions_and_withdraw(tmp_path, monkeypatch):
+    from engine import (
+        anthropic_dispo_brain as brain, buy_box, deal_ledger as dl, desk_state,
+        sms_gateway as sg, sms_negotiator as sn, sms_transport,
+    )
+    from engine import priority_directives as pd
+    from scripts import import_research_pack as packs
+
+    our_num = "+15135550101"
+    for k, v in {
+        "DESK_STATE_DIR": str(tmp_path), "SMS_STATE_DIR": str(tmp_path), "CEO_STATE_DIR": str(tmp_path),
+        "SMS_TRANSPORT_MODE": "a2p_live", "TELNYX_FROM_NUMBERS": our_num,
+        "TELNYX_BRAND_DAILY_CAP": "1000", "TELNYX_CAMPAIGN_MPS": "1",
+    }.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(desk_state, "directory", lambda: tmp_path)
+    monkeypatch.setattr(dl, "path", lambda: tmp_path / "deals_ledger.json")
+    monkeypatch.setattr(buy_box, "path", lambda: tmp_path / "buy_boxes.json")
+    reg_path = tmp_path / "verified_buyers.json"
+    reg_path.write_text(json.dumps({"buyers": [{"name": "Jordan Buyer", "phone": "+15135550199", "email": "jordan@buyer-example.com", "market": "Columbus, OH"}]}))
+    monkeypatch.setattr(pd, "registry_path", lambda: reg_path)
+    monkeypatch.setattr(packs, "load_registry", lambda p=None: json.loads(reg_path.read_text()))
+    monkeypatch.setattr(packs, "write_private_json", lambda p, d: reg_path.write_text(json.dumps(d)))
+
+    parsed = buy_box.parse("Hello I buy stuff built after 1940 no 43211")
+    assert parsed["excluded_zips"] == ["43211"]
+    assert parsed["min_year_built"] == 1941
+    assert "43211" not in (parsed.get("zips") or [])
+
+    now = datetime(2026, 12, 14, 19, 0, tzinfo=timezone.utc)
+    d_43211 = dl.upsert("101 Linden Test Ave", "OH", now, city="Columbus", market="Columbus", zip="43211", stage="UNDER_CONTRACT", buyer_price=103000)
+    d_old = dl.upsert("202 Vintage Oak St", "OH", now, city="Columbus", market="Columbus", zip="43207", stage="UNDER_CONTRACT", buyer_price=105000, year_built=1925)
+    d_good = dl.upsert("303 Modern Maple Rd", "OH", now, city="Columbus", market="Columbus", zip="43206", stage="UNDER_CONTRACT", buyer_price=110000, year_built=1958)
+
+    deals = dl.doc()["deals"]
+    assert dl.fits_buyer(deals[d_43211], {"excluded_zips": ["43211"]}) is False
+    assert dl.fits_buyer(deals[d_old], {"min_year_built": 1941}) is False
+    assert dl.fits_buyer(deals[d_good], {"excluded_zips": ["43211"], "min_year_built": 1941}) is True
+
+    matched = brain.matching_buyer_deals(deals.values(), {"market": "Columbus, OH"}, "Hello I buy stuff built after 1940 no 43211")
+    assert all(m["id"] != d_43211 for m in matched)
+    assert all(m["id"] != d_old for m in matched)
+
+    # Full inbound flow: pitched on 43211 deal -> replies "no 43211" -> withdraws on 43211 & bows out cleanly
+    phone = "+15135550199"
+    with desk_state.edit(dl.path(), {"deals": {}}) as doc:
+        doc["deals"][d_43211]["buyers"][phone] = {"contact": phone, "name": "Jordan Buyer", "qualified": True}
+
+    sent: list[dict] = []
+
+    class _FakePrimary:
+        name = "fake"
+
+        def send_sms(self, *, to, from_number, body, idempotency_key):
+            sent.append({"to": to, "from": from_number, "body": body})
+            return sg.ProviderResult(provider="fake", message_id=idempotency_key, status="sent", raw={})
+
+    (tmp_path / "telnyx_campaign.json").write_text(json.dumps({"provisioned": True, "assigned_numbers": [our_num], "daily_cap": 250, "mps": 1}))
+    gw = sg.SMSGateway(sg.SMSGatewayConfig(state_dir=tmp_path, default_from_number=our_num), primary=_FakePrimary(), clock=lambda: now, reply_delay=lambda: 0)
+    with sms_transport.db(tmp_path) as con:
+        con.execute("INSERT OR REPLACE INTO phone_entities(phone, deal, role, contact) VALUES (?,?,?,?)", (phone, d_43211, "buyer", phone))
+    monkeypatch.setattr(sn.brain, "registry", lambda: json.loads(reg_path.read_text())["buyers"])
+
+    msg = sg.InboundMessage(provider="telnyx", event_id="ev-bb-1", message_id="msg-bb-1",
+                            from_phone=phone, to_phone=our_num, text="Hello I buy stuff built after 1940 no 43211", received_at=now)
+    gw.receive_inbound(msg, now=now)
+    sn.handle(gw, {
+        "provider": "telnyx", "event_id": "ev-bb-1", "message_id": "msg-bb-1",
+        "from_phone": phone, "to_phone": our_num, "text": "Hello I buy stuff built after 1940 no 43211", "received_at": now.isoformat(),
+    })
+    assert dl.doc()["deals"][d_43211]["buyers"][phone]["withdrawn"] is True
+    saved_buyer = json.loads(reg_path.read_text())["buyers"][0]
+    assert "43211" in saved_buyer["excluded_zips"] and saved_buyer["min_year_built"] == 1941
+    assert sent and "Confirmed" not in sent[-1]["body"] and "won't pitch" in sent[-1]["body"].lower()
+
+
+def test_v771_live_session_daily_answer_cap_12_and_ai_cap_10(tmp_path, monkeypatch):
+    from engine import anthropic_client as ac, conversation as conv
+
+    monkeypatch.setenv("WHOLESALE_CONVERSATIONS_DB", str(tmp_path / "convos.db"))
+    monkeypatch.setattr(conv, "ENABLED", True)
+    monkeypatch.setattr(conv, "LIVE_SESSION_FAST_LANE", True)
+    base = datetime(2026, 12, 14, 22, 0, tzinfo=timezone.utc)
+    contact = "+19375550122"
+    # Simulate 9 active back-and-forth answers within LIVE_SESSION (<30 min apart)
+    for idx in range(9):
+        in_ts = base + timedelta(minutes=idx * 4)
+        out_ts = in_ts + timedelta(minutes=1)
+        conv.sms_event(contact, f"Seller update number {idx}", direction="in", now=in_ts, message_id=f"in-{idx}")
+        conv.sms_event(contact, f"Thanks for detail {idx}. What time works tomorrow?", direction="out", kind="reply", now=out_ts, message_id=f"out-{idx}")
+
+    # 10th inbound arrives 2 min later: should be ALLOWED (cap is 12 in LIVE_SESSION, not 8)
+    live_in = base + timedelta(minutes=38)
+    conv.sms_event(contact, "He will take $179,900 cash.", direction="in", now=live_in, message_id="in-9")
+    assert conv.may_send(contact, "sms", "reply", "Understood, would the seller consider $150,000 cash as-is?", now=live_in + timedelta(seconds=30)).ok is True
+
+    # Push to 12 answers today -> 13th must block cleanly at daily_answer_cap
+    for idx in range(9, 12):
+        ts = base + timedelta(minutes=40 + (idx - 9) * 2)
+        conv.sms_event(contact, f"Reply {idx}", direction="out", kind="reply", now=ts, message_id=f"out-{idx}")
+    conv.sms_event(contact, "One more message", direction="in", now=base + timedelta(minutes=46), message_id="in-12")
+    dec = conv.may_send(contact, "sms", "reply", "Got it, thank you. Should we follow up tomorrow?", now=base + timedelta(minutes=47))
+    assert not dec.ok and dec.reason == "daily_answer_cap"
+
+    # AI_DAILY_CAP_USD=10 honored before Dec 17 18:30 ET cutoff and auto-reverts after
+    from zoneinfo import ZoneInfo
+    et = ZoneInfo("America/New_York")
+    monkeypatch.setenv("AI_LEDGER_PATH", str(tmp_path / "ai_ledger.json"))
+    monkeypatch.setenv("AI_MODEL_POLICY", "normal")
+    monkeypatch.setenv("AI_DAILY_CAP_USD", "10")
+    monkeypatch.setenv("AI_OVERRIDE_UNTIL", "2026-12-17T18:30")
+    assert ac.override_expired(datetime(2026, 12, 15, 10, 0, tzinfo=et)) is False
+    assert ac.cycle_paced_cap(datetime(2026, 12, 15, 10, 0, tzinfo=et), 0.0) == 10.0
+    assert ac.override_expired(datetime(2026, 12, 17, 18, 31, tzinfo=et)) is True

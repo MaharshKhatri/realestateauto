@@ -55,6 +55,8 @@ REASK_WAIT = timedelta(hours=72)
 LIVE_WINDOW = timedelta(days=14)   # rule 5: another property touched or answered inside this window is a live thread
 DUPLICATE_WINDOW = timedelta(days=7)
 ANSWERS_PER_DAY = 8          # v6.8 (Dec 10): 3 left live agents unanswered mid-conversation; was 3
+LIVE_SESSION_ANSWERS_PER_DAY = 12   # v7.7.1 (Dec 14): 8 cut active LIVE_SESSION SMS threads (702 Allenwood CT) off mid-thread
+LIVE_SESSION_WINDOW = timedelta(minutes=30)
 HOPELESS_QUIET = timedelta(days=60)
 UNPROMPTED_PER_DAY = 1
 
@@ -754,7 +756,17 @@ def _decide(ps: PersonState, channel: str, kind: str, body: str, prop: str, now:
     if unprompted and not (ACTIVE_DEAL_BUYER_EXEMPT and kind == "buyer_hunt_pitch") and sum(1 for e in todays if e["kind"] in UNPROMPTED_KINDS) >= (
             BUYER_PITCHES_PER_DAY if kind in ("buyer_pitch", "buyer_hunt_pitch") else UNPROMPTED_PER_DAY):
         return Decision(False, "daily_cap")
-    if is_answer and sum(1 for e in todays if e["kind"] in ANSWER_KINDS) >= ANSWERS_PER_DAY:
+    live_session = bool(
+        LIVE_SESSION_FAST_LANE
+        and ps.last_in is not None
+        and now - ps.last_in["_ts"] <= LIVE_SESSION_WINDOW
+        and (
+            any(abs((ps.last_in["_ts"] - e["_ts"]).total_seconds()) <= LIVE_SESSION_WINDOW.total_seconds() for e in ps.outbound)
+            or sum(1 for e in ps.inbound if _et_day(e["_ts"]) == today) >= 2
+        )
+    )
+    answer_cap = LIVE_SESSION_ANSWERS_PER_DAY if live_session else ANSWERS_PER_DAY
+    if is_answer and sum(1 for e in todays if e["kind"] in ANSWER_KINDS) >= answer_cap:
         return Decision(False, "daily_answer_cap")
     h = body_hash(body) if body else ""
     if h and any(e["body_hash"] == h and now - e["_ts"] <= DUPLICATE_WINDOW

@@ -318,13 +318,17 @@ def matching_buyer_deals(deals, profile, clues, *, contact="", state="", refs=()
     deals = list(deals)
     text = " ".join((clues, str(profile.get("market") or ""), str(profile.get("metro") or ""),
                      str(profile.get("county") or ""), str(profile.get("box") or "")))
-    zips = set(re.findall(r"\b\d{5}\b", text))
-    preferred = profile.get("allowed_zips") or profile.get("zips") or ()
-    zips.update(re.findall(r"\b\d{5}\b", str(preferred)))
+    from engine import buy_box as _bb                                  # v7.3: "No Cleveland" never matches Cleveland
+    parsed_clues = _bb.parse(clues)
+    excluded_zips = {str(z) for z in (profile.get("excluded_zips") or ())} | set(parsed_clues.get("excluded_zips") or ())
+    zips = ({z for z in re.findall(r"\b\d{5}\b", text) if z not in excluded_zips}
+            | {str(z) for z in (profile.get("allowed_zips") or profile.get("zips") or ()) if re.fullmatch(r"\d{5}", str(z)) and str(z) not in excluded_zips})
+    if not zips:
+        preferred = profile.get("allowed_zips") or profile.get("zips") or ()
+        zips.update(z for z in re.findall(r"\b\d{5}\b", str(preferred)) if z not in excluded_zips)
     names = set().union(*(_markets(deal) for deal in deals))
     markets = {name for name in names if re.search(r"(?<!\w)" + re.escape(name) + r"(?!\w)", text, re.I)}
     markets.update(name for deal in deals if str(deal.get("zip") or "") in zips for name in _markets(deal))
-    from engine import buy_box as _bb                                  # v7.3: "No Cleveland" never matches Cleveland
     excluded = {n.lower() for n in _bb.excluded_places(text, names)} | {str(n).lower() for n in profile.get("excluded_metros") or ()}
     markets = {name for name in markets if name.lower() not in excluded}
     cap = deal_underwriting.amount(profile.get("max_price"))
@@ -349,6 +353,9 @@ def matching_buyer_deals(deals, profile, clues, *, contact="", state="", refs=()
             continue
         b = {**profile, **deal.get("buyers", {}).get(contact, {})}
         b["signed_deals_only"] = bool(b.get("signed_deals_only") or b.get("signed_assignable_only"))
+        b["excluded_zips"] = sorted({str(z) for z in (b.get("excluded_zips") or ())} | excluded_zips)
+        if parsed_clues.get("min_year_built"):
+            b["min_year_built"] = max(int(b.get("min_year_built") or 0), int(parsed_clues["min_year_built"]))
         b.pop("allowed_zips", None)
         if b.get("withdrawn") or not ledger.fits_buyer(deal, b):
             continue
@@ -368,7 +375,9 @@ def matching_buyer_deals(deals, profile, clues, *, contact="", state="", refs=()
 
 def has_buy_box(text):
     return bool(_BUDGET.search(text) or _ARV_MIN.search(text) or re.search(
-        r"\b(?:buy[- ]?box|buy(?:ing)? in|cash buyer|looking for)\b|\b\d{5}\b", text, re.I))
+        r"\b(?:buy[- ]?box|buy(?:ing)? in|cash buyer|looking for|built\s+(?:after|since)|newer\s+than|nothing\s+before)\b|\b\d{5}\b",
+        text, re.I,
+    ))
 
 
 # v6.0 item 12: a first-person buyer statement (Dec 8, Clifton: a buy box sat a day unanswered because it came in on a seller thread). A listing
@@ -388,9 +397,19 @@ def buyer_box(text):
 
 def remember_buy_box(profile, text, now, **contact):
     """Persist buyer-supplied criteria so subsequent messages and sourcing use them."""
-    if not has_buy_box(text):
+    from engine import buy_box
+    parsed = buy_box.parse(text)
+    if not (has_buy_box(text) or parsed):
         return profile
     row = {**contact, "box": " ".join(text.split())[:700], "buy_box_received_at": now.isoformat()}
+    if ex_z := parsed.get("excluded_zips"):
+        prev_ex = [str(z) for z in (profile.get("excluded_zips") or ())]
+        row["excluded_zips"] = sorted(set(prev_ex) | set(ex_z))
+    if ex_m := parsed.get("excluded_metros"):
+        prev_m = [str(m) for m in (profile.get("excluded_metros") or ())]
+        row["excluded_metros"] = sorted(set(prev_m) | set(ex_m))
+    if min_yr := parsed.get("min_year_built"):
+        row["min_year_built"] = max(int(profile.get("min_year_built") or 0), int(min_yr))
     if match := _BUDGET.search(text):
         row["max_price"] = _number(match[2], match[3])
         row["all_in"] = bool(re.search(r"\ball[- ]in\b", text, re.I))
@@ -400,12 +419,17 @@ def remember_buy_box(profile, text, now, **contact):
         row["signed_deals_only"] = True
     merge_contacts([row])
     who = str(contact.get("email") or profile.get("email") or "").strip().lower()
-    if "@" in who:                                       # v7.1: the structured box (engine/buy_box, source "buyer") + the relationship clock
+    if "@" not in who:
+        d = re.sub(r"\D", "", str(contact.get("phone") or profile.get("phone") or ""))
+        if len(d) >= 10:
+            who = d[-10:]
+    if who:                                       # v7.1: the structured box (engine/buy_box, source "buyer") + the relationship clock
         try:
-            from engine import buy_box, buyer_relationships
+            from engine import buyer_relationships
             buy_box.record_reply(who, text, now, market=str(contact.get("market") or profile.get("market") or ""),
                                  state=str(contact.get("state") or profile.get("state") or ""))
-            buyer_relationships.record_reply(who, now)
+            if "@" in who:
+                buyer_relationships.record_reply(who, now)
         except Exception:                                # noqa: BLE001 - the registry row above is already saved
             LOGGER.warning("structured buy box not saved")
     return {**profile, **row}

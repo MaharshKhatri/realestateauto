@@ -668,6 +668,23 @@ def apply_message(deal, *, who, role, text, message_id, now, thread=None, author
     deal["ev"] = score(deal, now)
 
 
+def _deal_year_built(deal):
+    """Best-known integer year built on a deal record, or None when unknown."""
+    facts = deal.get("facts") or {}
+    for cand in (deal.get("year_built"), facts.get("year_built")):
+        if cand is not None:
+            m = re.search(r"\b(1[789]\d\d|20[0-2]\d)\b", str(cand))
+            if m:
+                return int(m.group(1))
+    details = ((deal.get("audit") or {}).get("raw") or {}).get("details") or ()
+    for item in details if isinstance(details, (list, tuple)) else ():
+        if isinstance(item, dict) and "year" in str(item.get("category") or "").lower():
+            for line in item.get("text") or ():
+                if m := re.search(r"\b(1[789]\d\d|20[0-2]\d)\b", str(line)):
+                    return int(m.group(1))
+    return None
+
+
 def fits_buyer(deal, buyer, *, hunt=False):
     """The buyer's stated limits allow this deal. v7.3 (Dec 12, a Detroit deal: 3 of 14 shortlisted buyers skipped buy_box_mismatch): an
     unknown fact never counts as a mismatch (no unit beds on record = not "too few beds"); on a hunting deal (under contract / buyer hunt)
@@ -676,9 +693,14 @@ def fits_buyer(deal, buyer, *, hunt=False):
         return False
     zip_code = str(deal.get("zip") or "")
     allowed = [str(z) for z in buyer.get("allowed_zips") or ()]
+    excluded_z = {str(z) for z in buyer.get("excluded_zips") or ()}
     near = hunt and bool(zip_code) and any(z[:3] == zip_code[:3] for z in allowed)   # v7.3: on a hunt the ZIP list is a preference in its area
-    if zip_code in buyer.get("excluded_zips", ()) or allowed and zip_code not in allowed and not near:
+    if zip_code in excluded_z or allowed and zip_code not in allowed and not near:
         return False
+    if min_year := buyer.get("min_year_built"):
+        yr = _deal_year_built(deal)
+        if yr and yr < int(min_year):
+            return False
     description = " ".join(str(deal.get(k) or "") for k in ("neighborhood","property_type","teaser","description")).casefold()
     if any(str(n).casefold() in description for n in buyer.get("excluded_neighborhoods", ())):
         return False

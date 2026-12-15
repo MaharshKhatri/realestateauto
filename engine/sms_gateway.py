@@ -624,7 +624,10 @@ def classify_inbound_text(text: str) -> str:
         return "stop"
     if HOSTILE.search(text) or re.search(
         r"\b(?:wrong number|(?:do not|don['’]?t|never|quit) (?:text|message|contact)(?: me| us| this number)?|"
-        r"remove (?:me|us|this number|my number)|no (?:more )?(?:texts|messages)(?: please)?|opt[ -]out|"
+        r"(?:remove|delete|erase|drop)\s+(?:me|us|(?:(?:this|my|the)\s+)?(?:phone\s+)?number|my\s+contact)(?:\s+from\s+(?:the|your|this)\s+(?:list|system|database))?|"
+        r"remove\s+from\s+(?:the|your|this)\s+(?:list|text\s+list)|"
+        r"(?:take|get|pull)\s+(?:me|us|(?:(?:this|my|the)\s+)?(?:phone\s+)?number)\s+off(?:\s+(?:the|your|this)\s+(?:list|text\s+list))?|"
+        r"no (?:more )?(?:texts?|messages?)(?: please)?|opt[ -]out|"
         r"(?:file|filing|start|pursue) a lawsuit|you(?:'re| are) (?:getting |being )?sued)\b",
         text, re.I,
     ):

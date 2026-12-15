@@ -32,7 +32,8 @@ SOURCE_RANK = {"buyer": 4, "operator": 3, "deed": 2, "research": 1}
 STATED_SOURCES = {"buyer", "operator"}
 LOCK_DAYS = 60                 # a box the buyer stated / confirmed within this many days can be locked
 STALE_DAYS = 45                # older than this: the cadence asks them to re-confirm
-FIELDS = ("metros", "zips", "only_zips", "price_min", "price_max", "max_pct_arv", "beds_min", "baths_min", "products", "units_max",
+FIELDS = ("metros", "zips", "only_zips", "excluded_zips", "excluded_metros", "min_year_built",
+          "price_min", "price_max", "max_pct_arv", "beds_min", "baths_min", "products", "units_max",
           "condition", "exclusions", "tenant_ok", "close_days", "pof", "funding", "exit", "monthly_capacity")
 REQUIRED = ("location", "price", "product", "condition")
 QUESTION_ORDER = ("location", "price", "product", "condition", "tenant_ok", "close_days", "beds_min", "pof")
@@ -154,6 +155,33 @@ def excluded_places(text: Any, names: Any) -> set[str]:
     return out
 
 
+_NEG_ZIP_SPAN = re.compile(
+    r"\b" + _NOT_BEFORE + r"(?:\s+(?:in|zip(?:\s*codes?)?))?\s+((?:\d{5})(?:\s*(?:,|/|or|and|&)\s*\d{5})*)",
+    re.I,
+)
+_ZIP_IS_OUT = re.compile(r"\b(\d{5})\s+(?:is|are)\s+(?:out|a no|off the table|not for (?:me|us))\b", re.I)
+_YEAR_BUILT_AFTER = re.compile(r"\b(?:built\s+(?:after|since)|newer\s+than)\s*(19\d\d|20[0-2]\d)\b", re.I)
+_YEAR_BUILT_MIN = re.compile(
+    r"\b(?:nothing\s+(?:built\s+)?before|no\s+pre[- ]?|built\s+in\s+or\s+after|min(?:imum)?\s+year(?:\s+built)?\s*[:=]?\s*)(19\d\d|20[0-2]\d)\b",
+    re.I,
+)
+
+
+def excluded_zips(text: Any) -> list[str]:
+    """ZIP codes explicitly rejected by a buyer (e.g. 'no 43211', 'not 43211 or 43207', '43211 is out')."""
+    raw = " ".join(str(text or "").split())
+    out: list[str] = []
+    for m in _NEG_ZIP_SPAN.finditer(raw):
+        for z in _ZIP.findall(m.group(1)):
+            if z not in out:
+                out.append(z)
+    for m in _ZIP_IS_OUT.finditer(raw):
+        z = m.group(1)
+        if z not in out:
+            out.append(z)
+    return out
+
+
 def parse(text: Any, *, known_metros: list[str] | tuple[str, ...] = ()) -> dict[str, Any]:
     """The buy-box fields a message states (only the ones it states). Pure."""
     raw = " ".join(str(text or "").split())
@@ -170,11 +198,20 @@ def parse(text: Any, *, known_metros: list[str] | tuple[str, ...] = ()) -> dict[
         out["price_max"] = hi
     if lo:
         out["price_min"] = lo
-    zips = list(dict.fromkeys(z for z in _ZIP.findall(rest) if not z.startswith("0") or z >= "01000"))
+    ex_zips = excluded_zips(raw)
+    if ex_zips:
+        out["excluded_zips"] = ex_zips[:60]
+    ex_zip_set = set(ex_zips)
+    zips = [z for z in dict.fromkeys(z for z in _ZIP.findall(rest) if not z.startswith("0") or z >= "01000")
+            if z not in ex_zip_set]
     if zips:
         out["zips"] = zips[:60]
         if _ONLY_ZIPS.search(raw):
             out["only_zips"] = True
+    if m := _YEAR_BUILT_AFTER.search(raw):
+        out["min_year_built"] = int(m.group(1)) + 1
+    elif m := _YEAR_BUILT_MIN.search(raw):
+        out["min_year_built"] = int(m.group(1))
     metros = []
     for city, st in _CITY_STATE.findall(raw):
         metros.append(f"{city.strip().title()}, {st}")
@@ -274,11 +311,23 @@ def merge(box: dict[str, Any], fields: dict[str, Any], source: str, now: datetim
         if key not in FIELDS or value in (None, "", [], {}):
             continue
         have = SOURCE_RANK.get(str(sources.get(key) or ""), 0)
+        if key in ("excluded_zips", "excluded_metros") and isinstance(value, list) and rank >= have:
+            merged_val = sorted({str(x) for x in (out.get(key) or [])} | {str(x) for x in value})
+            if out.get(key) != merged_val:
+                changed = True
+            out[key] = merged_val
+            sources[key] = source
+            continue
+        if key == "min_year_built" and rank >= have and out.get(key):
+            value = max(int(out[key]), int(value))
         if out.get(key) in (None, "", [], {}) or rank >= have:
             if out.get(key) != value:
                 changed = True
             out[key] = value
             sources[key] = source
+    if out.get("excluded_zips") and out.get("zips"):
+        ex_set = {str(z) for z in out["excluded_zips"]}
+        out["zips"] = [z for z in out["zips"] if str(z) not in ex_set]
     out["sources"] = sources
     out.setdefault("created_at", _iso(now))
     if changed or source in STATED_SOURCES:
@@ -422,6 +471,10 @@ def summary(box: dict[str, Any], *, prices: bool = True) -> str:
         parts.append(f"{box['beds_min']}+ bed")
     if box.get("pof") == "on_file":
         parts.append("POF on file")
+    if box.get("min_year_built"):
+        parts.append(f"built {box['min_year_built']}+")
+    if box.get("excluded_zips"):
+        parts.append("no " + " ".join(box["excluded_zips"][:8]))
     return " | ".join(parts)
 
 
@@ -512,9 +565,12 @@ def registry_fields(box: dict[str, Any]) -> dict[str, Any]:
         out["max_price"] = int(box["price_max"])
     if box.get("products") == ["multi"]:
         out["multifamily_only"] = True
-    for k in ("beds_min", "tenant_ok", "close_days", "max_pct_arv"):
+    for k in ("beds_min", "tenant_ok", "close_days", "max_pct_arv", "min_year_built"):
         if box.get(k) is not None:
             out[k] = box[k]
+    for k in ("excluded_zips", "excluded_metros"):
+        if box.get(k):
+            out[k] = list(box[k])
     line = summary(box)
     if line:
         out["box_structured"] = line

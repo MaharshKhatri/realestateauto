@@ -34,6 +34,11 @@ UNAVAILABLE = re.compile(
     r"\b(?:already |currently )?(?:under contract|in escrow)\b|\b(?:is|went) (?:pending|under contract)\b", re.I
 )
 PHOTOS = re.compile(r"\b(?:photos?|pics?|pictures?|packets?|deal sheets?|comps)\b", re.I)
+ADDRESS_REQUEST = re.compile(
+    r"\b(?:(?:send|text|share|give|what(?:'s| is))\s+(?:me\s+)?(?:the\s+)?(?:street\s+)?address|street\s+address|exact\s+address|"
+    r"where\s+is\s+(?:the\s+)?(?:property|house|home|it)|details\s+on\s+\d{5})\b",
+    re.I,
+)
 PRICE = re.compile(r"\$\s*[\d,.]+(?:k|m)?", re.I)
 
 
@@ -52,6 +57,8 @@ class Reply:
     emailed: bool = False
     packet_first: bool = False          # v7.4: e-mail the packet before the text, then confirm it in the text
     nudge: bool = False                 # v7.4: the one "reply Confirmed" ask after a casual yes
+    disclosed: bool = False             # v7.7.1: confirmed-buyer street address release skips model hallucination
+    buy_box_ack: bool = False           # v7.7.1: clean bow-out acknowledging buy-box exclusion pass
 
 
 # v7.4 (Dec 12, 21:07Z [UNANSWERED]): a confirmed buyer who texts an e-mail address gets the packet by e-mail and a confirming text; a buyer
@@ -295,7 +302,8 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
     allowed = set().union(*(prices(option) for option in reply.options))
     allowed.update(value for value in (reply.counter, reply.offer_price) if value)
     fixed = (reply.terms or reply.packet_email or reply.confirm_booking or reply.request_booking or reply.walkthrough_confirmed
-             or reply.emailed or getattr(reply, "nudge", False))
+             or reply.emailed or getattr(reply, "nudge", False) or getattr(reply, "disclosed", False)
+             or getattr(reply, "buy_box_ack", False))
 
     def rejection(body, *, local=False):
         if CONVERSATION_PRECHECK and phone and body:               # v7.4: the reservation point's conversation gate, read early
@@ -309,6 +317,8 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
             return "more than three sentences or one closing question"
         if sms_copy.BOILERPLATE.search(body) or outreach_policy.copy_error(body):
             return "boilerplate or prohibited copy"
+        if re.search(r"\b(?:reply|text)\s+keep\b.{0,50}\bremove\b|\bkeep\b.{0,30}\bor\s+remove\b", body, re.I):
+            return "KEEP/REMOVE opt-out confirmation prompt is prohibited"
         from engine import human_copy
         if human_copy.contains_raw_json(body):
             return "raw JSON text in SMS draft"
@@ -366,8 +376,11 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
                 return "walkthrough ask instead of answering their number or condition"
         if local:
             return ""
-        if buyer and not fixed and (EMAIL.search(body) or media_analyzer.URL.search(body)
-                                   or outreach_policy.GENERIC_ADDRESS.search(body) or ai_negotiator.an._PHONE.search(body)):
+        confirmed_buyer = bool(buyer and photo_packer.confirmed(full_deal, phone))
+        signed_buyer = bool(confirmed_buyer and full_deal.get("buyers", {}).get(phone, {}).get("signed_agreement_id"))
+        if buyer and not fixed and (
+                (not signed_buyer and (EMAIL.search(body) or media_analyzer.URL.search(body) or ai_negotiator.an._PHONE.search(body)))
+                or (not confirmed_buyer and outreach_policy.GENERIC_ADDRESS.search(body))):
             return "buyer disclosure without confirmed terms"
         if ai_negotiator.distinct_questions(body, thread, facts) != body:
             return "asks an answered question"
@@ -473,7 +486,7 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
         "say \"I'm an investor buying as a principal and I close through a local title company.\" without claiming to be "
         "physically based there or to have local partners. For a license question say \"I'm not a licensed agent; I'm buying "
         "for myself or an investment partner.\" Never say 'calling you now'. Never ask a buyer for POF before sending promised deal details. "
-        "Never call a retail or MLS listing 'off-market'. "
+        "Never pitch a retail/MLS listing as 'off-market'. Never reply with 'Reply KEEP' or 'REMOVE' prompts when someone asks to opt out or remove their number. "
         "Welcome introductions and route photo ID to the verified listing contact or partner; do not conflate it with licensing. "
         "When an offer is explicitly invited and a computed offer exists, present the non-binding cash-as-is offer instead of stalling on seller net; "
         "acknowledge a firm ask first. Cite a verified walkthrough without re-asking. Never invent repairs, licensing, funding, a sent email or a booking. "
@@ -886,19 +899,62 @@ def _seller(message, deal_id, history=()):
 def _buyer(message, buyer, linked, deals):
     now, phone, text = message.received_at, message.from_phone, message.text
     event = message.event_id
-    if brain.has_buy_box(text):
+    from engine import buy_box as _buy_box
+    parsed_box = _buy_box.parse(text)
+    if brain.has_buy_box(text) or parsed_box:
         address = EMAIL.search(text)
         contact = {"phone": phone, **({"email": address[0].casefold()} if address else {})}
         buyer = brain.remember_buy_box(buyer, text, now, **contact)
-    matches = _matches(buyer, text, deals.values(), phone=phone)
     scopes = [deals[key] for key in linked if key in deals and deals[key].get("stage") not in {"DEAD", "ASSIGNED_CLOSED"}]
-    terms = [d for d in scopes if (b := d.get("buyers", {}).get(phone, {})).get("sms_terms_from") == message.to_phone
-             and b.get("sms_terms_id") and not b.get("withdrawn")]
+    has_exclusion = bool(parsed_box.get("excluded_zips") or parsed_box.get("excluded_metros") or parsed_box.get("min_year_built"))
     wants_confirmation = ledger.accepts_terms(text) or (
         not ledger.DECLINE.search(text) and any(ledger.accepts_terms(line) for line in text.splitlines())
         and not re.search(r"\b(?:actually no|never mind|hold off|didn.t mean)\b", text, re.I)
     )
     packet_requested = bool(PHOTOS.search(text) or EMAIL.search(text))
+    address_requested = bool(ADDRESS_REQUEST.search(text))
+    if has_exclusion and not wants_confirmation and not packet_requested and not address_requested:
+        # Withdraw pitched/scoped deals excluded by the buyer's negative criteria (e.g., "no 43211", "built after 1940")
+        pitched_ids = set(linked) | {
+            k for k, d in deals.items()
+            if d.get("stage") not in {"DEAD", "ASSIGNED_CLOSED"}
+            and phone in (d.get("buyers") or {})
+        }
+        excluded_deal_ids: list[str] = []
+        if pitched_ids:
+            with desk_state.edit(ledger.path(), {"deals": {}}) as doc:
+                for did in sorted(pitched_ids):
+                    d = doc["deals"].get(did)
+                    if not d or d.get("stage") in {"DEAD", "ASSIGNED_CLOSED"}:
+                        continue
+                    b_rec = {**(buyer or {}), **((d.get("buyers") or {}).get(phone) or {})}
+                    ex_zips = {str(z) for z in (parsed_box.get("excluded_zips") or ())} | {str(z) for z in (b_rec.get("excluded_zips") or ())}
+                    b_rec["excluded_zips"] = sorted(ex_zips)
+                    if parsed_box.get("min_year_built"):
+                        b_rec["min_year_built"] = parsed_box["min_year_built"]
+                    if not ledger.fits_buyer(d, b_rec, hunt=True) or str(d.get("zip") or "") in ex_zips:
+                        entry = d.setdefault("buyers", {}).setdefault(phone, {"contact": phone})
+                        entry["withdrawn"] = True
+                        entry["pass_reason"] = "buy_box_exclusion"
+                        entry["excluded_at"] = now.isoformat()
+                        entry["excluded_zips"] = sorted(ex_zips)
+                        if b_rec.get("min_year_built"):
+                            entry["min_year_built"] = b_rec["min_year_built"]
+                        excluded_deal_ids.append(did)
+        if excluded_deal_ids:
+            parts = []
+            if parsed_box.get("min_year_built"):
+                parts.append(f"{parsed_box['min_year_built']}+")
+            if parsed_box.get("excluded_zips"):
+                parts.append("no " + "/".join(parsed_box["excluded_zips"][:3]))
+            note = f" ({', '.join(parts)})" if parts else ""
+            b1 = f"Got it, I logged your buy box{note} and won't pitch that property again. Which ZIP codes work best for you?"
+            b2 = f"Noted, I saved your criteria{note} and pulled that property off your list. What ZIPs or neighborhoods should I send instead?"
+            return Reply((b1, b2), excluded_deal_ids[0], buy_box_ack=True), {}
+    matches = _matches(buyer, text, deals.values(), phone=phone)
+    terms = [d for d in scopes if (b := d.get("buyers", {}).get(phone, {})).get("sms_terms_from") == message.to_phone
+             and b.get("sms_terms_id") and not b.get("withdrawn")]
+    confirmed_scopes = [d for d in scopes if photo_packer.confirmed(d, phone)]
     cross_email = str(buyer.get("email") or "").strip().casefold()
     if wants_confirmation and not terms and cross_email and ledger.digits(buyer.get("phone")) == phone:
         matches_email = [d for d in deals.values() if d.get("stage") not in {"DEAD", "ASSIGNED_CLOSED"}
@@ -916,8 +972,21 @@ def _buyer(message, buyer, linked, deals):
             return None, {}
         transport.bind(phone, terms[0]["id"], "buyer", phone)
         return Reply((CONFIRM_NUDGE_TEXT, CONFIRM_NUDGE_ALT), terms[0]["id"], nudge=True), terms[0].get("facts", {})
-    if (wants_confirmation or packet_requested or ledger.slot(text, now, outreach_policy.zone_for(scopes[0]) if scopes else None)) and len(terms) == 1:
-        deal = terms[0]
+    mentioned_zips = set(re.findall(r"\b\d{5}\b", text)) - set(parsed_box.get("excluded_zips") or ())
+    confirmed_target = terms if len(terms) == 1 else (confirmed_scopes if len(confirmed_scopes) == 1 else [])
+    if len(confirmed_scopes) > 1 and not terms:
+        by_zip = [d for d in confirmed_scopes if str(d.get("zip") or "") in mentioned_zips]
+        if len(by_zip) == 1:
+            confirmed_target = by_zip
+    target_diff_zip = bool(
+        confirmed_target
+        and mentioned_zips
+        and str(confirmed_target[0].get("zip") or "") not in mentioned_zips
+        and matches
+    )
+    if (wants_confirmation or packet_requested or address_requested
+            or ledger.slot(text, now, outreach_policy.zone_for(scopes[0]) if scopes else None)) and len(confirmed_target) == 1 and not target_diff_zip:
+        deal = confirmed_target[0]
     elif matches:
         deal = matches[0]
     else:
@@ -1003,7 +1072,7 @@ def _buyer(message, buyer, linked, deals):
             for option in (body, variant):
                 outreach_policy.anti_circumvention_guard(option, deal, b)
             return Reply((body, variant), key, packet_email=email if (packet_requested or wants_confirmation) else "",
-                         request_booking=request_booking), deal.get("facts", {})
+                         request_booking=request_booking, disclosed=True), deal.get("facts", {})
         short = _teaser(deal)
         ans = _buyer_fact_snippet(deal, text)
         prefix = f"{ans} " if ans else ""
@@ -1288,7 +1357,7 @@ def _handle(gateway, envelope, trace):
         allowed_fields = ("city", "market", "zip", "state", "stage", "ask", "beds", "baths", "sqft",
                           "street", "agent_email", "sms_walkthrough_slot", "sms_walkthrough_confirmed",
                           "rehab", "arv", "buyer_price", "underwriting", "mls_id", "mls_number")
-        private = {"street", "agent_email", "sms_walkthrough_slot"}
+        private = {"agent_email"} if disclose else {"street", "agent_email", "sms_walkthrough_slot"}
         safe_facts = {k: v for k, v in (context.get("facts") or {}).items()
                       if k in {"occupancy", "monthly_rent", "systems_condition", "media_rehab", "media_arv", "price_floor"}}
         context = {k: context[k] for k in allowed_fields if k in context and (not is_buyer or k not in private)}
