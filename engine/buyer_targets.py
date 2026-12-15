@@ -384,6 +384,12 @@ def hunt_trigger(deal: dict[str, Any], text: str = "") -> str:
         ceiling = lad.ceiling if lad.ok else int(deal_ledger.ceiling(deal) or 0)
     except Exception:                                                # noqa: BLE001
         ceiling = int(deal_ledger.ceiling(deal) or 0)
+    if ceiling and not deal.get("accepted_at"):
+        from engine import deal_underwriting
+        if deal_underwriting.COMPS_CLAMP_V78:
+            ok_ceil, _why_ceil = deal_underwriting.verify_ceiling_outlier(deal, ceiling)
+            if not ok_ceil:
+                return ""
     counter = int(deal_ledger._amount((deal.get("facts") or {}).get("price_floor")) or 0)
     if ceiling and counter and counter <= ceiling + HUNT_WITHIN:
         return f"counter ${counter:,} within ${HUNT_WITHIN:,} of the ceiling ${ceiling:,}"
@@ -407,9 +413,29 @@ def tick(now: datetime, *, dry: bool = False) -> dict[str, int]:
     """Runner hook: puts deals into BUYER_HUNT, alerts once per deal, and runs the buyer blasts for every hunting deal (the metro blast's own
     gates and 24-hour re-blast decide; engine/acceptance_blast)."""
     counts = {"hunts": 0, "blasts": 0, "second_blasts": 0, "list_growth": 0, "under_target": 0}
+    from engine import deal_underwriting, offer_ladder
+    vision_decisions: dict[str, tuple[bool, str]] = {}
+    if deal_underwriting.COMPS_CLAMP_V78 and not dry:
+        for k, d in deal_ledger.doc()["deals"].items():
+            if not isinstance(d, dict) or d.get("buyer_hunt_at") or d.get("accepted_at") or d.get("stage") in CLOSED or confirmed_buyer(d):
+                continue
+            uw = d.get("underwriting") if isinstance(d.get("underwriting"), dict) else {}
+            if uw.get("vision_verified") is not None:
+                continue
+            ref = deal_underwriting.amount(d.get("ask") or (d.get("facts") or {}).get("price_floor"))
+            if ref <= 0:
+                continue
+            lad = offer_ladder.compute(d)
+            ceil = lad.ceiling if lad.ok else int(deal_ledger.ceiling(d) or 0)
+            if ceil > deal_underwriting.VISION_SANITY_ASK_MULTIPLE * ref:
+                vision_decisions[k] = deal_underwriting.verify_ceiling_outlier(d, ceil, now=now)
     entered: list[dict[str, Any]] = []
     with desk_state.edit(deal_ledger.path(), {"deals": {}}) as data:
-        for deal in data["deals"].values():
+        for k, deal in data["deals"].items():
+            if k in vision_decisions and isinstance(deal, dict):
+                uw = deal.setdefault("underwriting", {}) if isinstance(deal.get("underwriting"), dict) else {}
+                uw["vision_verified"], uw["vision_reason"] = vision_decisions[k]
+                deal["underwriting"] = uw
             if mark_hunt(deal, now):
                 entered.append(dict(deal))
                 counts["hunts"] += 1

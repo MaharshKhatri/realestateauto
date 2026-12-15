@@ -42,6 +42,7 @@ from typing import Any, Callable, Iterable
 from engine.deal_priority import reply_weight
 from engine import telemetry as tm                                  # immutable event ledger (stdlib only; record() never raises)
 from engine import conversation                                    # v6.6: one memory per person; may_send is the one gate
+SALVAGE_DRAIN_V78 = True                                           # v7.8: drain non-offer SALVAGE threads even when cold daily_cap is full
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -1333,7 +1334,8 @@ def check_reply(inb: Inbound, body: str, *, rec: dict[str, Any] | None, io: Any,
     status = na.status_for(rec) if rec and rec.get("street") else None
     if status and (status.get("status") in ("sold", "dead") or
                    status.get("status") == "under_contract" and track != "partner"):
-        (bad if auto else warn).append(f"thread is marked {status['status']}")
+        if scenario != "WALKTHROUGH_COURTESY":
+            (bad if auto else warn).append(f"thread is marked {status['status']}")
     stt = (state or (rec or {}).get("state") or "").upper()
     if not stt and not clarification and not (track == "partner" and not na.sg.names_a_property(body)):
         bad.append("state unknown for this thread: the state gate cannot clear it")
@@ -1382,7 +1384,8 @@ def check_reply(inb: Inbound, body: str, *, rec: dict[str, Any] | None, io: Any,
         if anti := recent_manual_or_outbound_guard(inb, external=external, now=now):
             bad.append(anti)
     replies = [m for m in external if m[0] >= since and re.match(r"(?i)\s*re\s*:", str(m[2] or ""))]
-    if (auto if capped is None else capped) and acct is not None and (why := na.daily_cap_block(
+    salvage_exempt = SALVAGE_DRAIN_V78 and str(scenario or "") == "SALVAGE" and not price_ok
+    if not salvage_exempt and (auto if capped is None else capped) and acct is not None and (why := na.daily_cap_block(
             acct, st, now, gmail_external=sum(1 for m in external if m[0] >= since))):
         bad.append(why)                                    # v5.6: an automated or scheduled reply uses the mailbox's one 24 h cap
     if len(replies) >= REPLY_CAP_24H:

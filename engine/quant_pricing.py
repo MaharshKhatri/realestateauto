@@ -745,7 +745,7 @@ PILOT_KNOBS: dict[str, tuple[float, float, float, bool]] = {
     "queue.overnight_max_new_per_refill": (100, 0, 150, True),    # 8 PM-8 AM ET; 150 = free_lead_sourcing.MAX_NEW_CAP, its hard ceiling
     "queue.overnight_pull_multiple": (2, 1, 4, True),             # 8 PM-8 AM ET: each market's listing pull this many times deeper
     "queue.tier1_share": (0.6, 0, 1, True),
-    "queue.contact_lookups_per_refill": (12, 0, 100, True),
+    "queue.contact_lookups_per_refill": (15, 0, 100, True),
     "listing.price.min": (50000, 1, 1e8, True),
     "listing.price.max": (230000, 1, 1e8, True),
     "listing.min_dom": (45, 0, 365, True),

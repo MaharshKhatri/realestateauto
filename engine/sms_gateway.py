@@ -55,6 +55,7 @@ TELNYX_MESSAGES_URL = "https://api.telnyx.com/v2/messages"
 TWILIO_MESSAGES_URL = "https://api.twilio.com/2010-04-01/Accounts/{account_sid}/Messages.json"
 OPT_OUT_TEXT = "Reply STOP to opt out."
 APPEND_OPT_OUT = False                 # v5.9: off for good (the operator's call, 2026-12-09); SMS_APPEND_OPT_OUT in .env no longer turns it on
+BUYER_OPTIN_V78 = True                 # v7.8: upgrade inbound buyer 'send all deals' texts to sms_permitted=1
 _STOP_LINE = re.compile(r"[ \t]*\b(?:Reply|Text) STOP\b[^.\n]*\.?", re.I)
 
 
@@ -1090,19 +1091,47 @@ class ComplianceLedger:
                     (message.from_phone, now_text),
                 )
             else:
-                session_until = (now + timedelta(hours=24)).isoformat()
-                db.execute(
-                    """
-                    INSERT INTO consent(
-                        phone, sms_permitted, consent_source,
-                        session_until, updated_at
-                    ) VALUES (?, 0, 'inbound_session', ?, ?)
-                    ON CONFLICT(phone) DO UPDATE SET
-                        session_until=excluded.session_until,
-                        updated_at=excluded.updated_at
-                    """,
-                    (message.from_phone, session_until, now_text),
+                buy_opt = bool(
+                    globals().get("BUYER_OPTIN_V78", True)
+                    and re.search(
+                        r"(?i)\b(?:just\s+(?:send|text|show)\s+(?:me\s+|us\s+)?(?:all\s+)?deals|"
+                        r"send\s+(?:me|us)\s+(?:all|any|more|your)?\s*(?:deals|properties|listings)|"
+                        r"add\s+(?:me|us)\s+to\s+(?:your\s+)?(?:buyer'?s?\s+)?list|yes\b)\b",
+                        str(message.text or ""),
+                    )
                 )
+                session_until = (now + timedelta(hours=24)).isoformat()
+                if buy_opt:
+                    db.execute(
+                        """
+                        INSERT INTO consent(
+                            phone, sms_permitted, consent_source,
+                            session_until, updated_at
+                        ) VALUES (?, 1, 'inbound_buyer_request', ?, ?)
+                        ON CONFLICT(phone) DO UPDATE SET
+                            sms_permitted=1,
+                            consent_source=CASE
+                                WHEN consent.sms_permitted=0 OR consent.consent_source IN ('', 'inbound_session', 'inbound_STOP') THEN 'inbound_buyer_request'
+                                ELSE consent.consent_source
+                            END,
+                            session_until=excluded.session_until,
+                            updated_at=excluded.updated_at
+                        """,
+                        (message.from_phone, session_until, now_text),
+                    )
+                else:
+                    db.execute(
+                        """
+                        INSERT INTO consent(
+                            phone, sms_permitted, consent_source,
+                            session_until, updated_at
+                        ) VALUES (?, 0, 'inbound_session', ?, ?)
+                        ON CONFLICT(phone) DO UPDATE SET
+                            session_until=excluded.session_until,
+                            updated_at=excluded.updated_at
+                        """,
+                        (message.from_phone, session_until, now_text),
+                    )
             db.execute("COMMIT")
         return InboundResult(
             action=action,

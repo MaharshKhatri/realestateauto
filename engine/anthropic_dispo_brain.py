@@ -648,6 +648,21 @@ def teaser_details(deal, price):
     """The address-free description a buyer teaser carries: market, size, occupancy, condition words and a rounded price band."""
     from engine import photo_packer
     facts = deal.get("facts") or {}
+    is_uc = deal.get("stage") == "UNDER_CONTRACT" or bool(deal.get("contract_executed"))
+    if photo_packer.HIDE_UNCONTRACTED_SPECS_V78 and not is_uc:
+        details = [photo_packer.market_label(deal)]
+        occ = str(facts.get("occupancy") or "").lower()
+        if occ in ("vacant", "occupied", "tenant-occupied", "owner-occupied"):
+            details.append(occ)
+        arv = deal_underwriting.amount((deal.get("underwriting") or {}).get("arv") or deal.get("arv") or facts.get("media_arv"))
+        rehab = deal_underwriting.amount(deal.get("rehab") or (deal.get("underwriting") or {}).get("rehab"))
+        strategy = "rental / value-add" if facts.get("monthly_rent") else ("heavy value-add" if rehab >= 35_000 else "value-add flip")
+        details.append(strategy)
+        if arv and price and arv > price:
+            details.append(f"spread around ${int((arv - price) // 5000 * 5000):,}")
+        if band := price_band(price):
+            details.append(f"target price in the {band} range")
+        return ", ".join(details)
     details = [photo_packer.summary(deal).replace(" · ", ", ")]
     if re.fullmatch(r"\d(?:\.\d)?", str(deal.get("baths") or "")):
         details.append(f"{deal['baths']} baths")

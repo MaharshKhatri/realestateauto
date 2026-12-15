@@ -187,6 +187,10 @@ TOUCH2_SHARE = 0.30                     # at most this share of the day's slots 
 INBOUND_CACHE_SECONDS = 300
 TOUCH2_TEXT = ("Hi {first}, just floating this back to the top in case it got buried. Is {address} still available? Happy to "
                "put an as-is offer together if the seller is motivated.")   # v6.7: no photo request (the listing already shows them)
+TOUCH3_CONVERSION_V78 = os.environ.get("TOUCH3_CONVERSION_V78", "on").strip().lower() not in {"0", "off", "false", "no"}
+TOUCH3_TEXT = ("Hi {first},\n\nFollowing up once more on {address}. If a deep cash discount doesn't work, we can look at a fast "
+               "14-day all-cash close as-is or a flexible terms or retail novation option much closer to the seller's asking price. "
+               "Would the seller be open to comparing how those two options net out?")
 AD_LINE = re.compile(r"(?im)^[ \t]*A business solicitation from .*$\n?")
 GATE_REQUIRE_VERIFIED = True            # a deal with a custom-domain e-mail or listing nobody verified is refused (tests turn this off)
 PARTNER_FIRST_SLOTS = {n.strip() for n in (os.environ.get("POOL_PARTNER_FIRST") or "2").split(",") if n.strip()}   # pool slots that serve partner notes first
@@ -4188,6 +4192,8 @@ def touch2_item(rec: dict[str, Any], qitem: dict[str, Any] | None, *, stage: int
         text = f"Hi {greeting},\n\nAre you still open to seeing deals in this market?"
     elif stage == 2 and rec.get("street"):
         text = TOUCH2_TEXT.format(first=greeting, address=rec.get("street"))
+    elif TOUCH3_CONVERSION_V78 and stage == 3 and rec.get("street"):
+        text = TOUCH3_TEXT.format(first=greeting, address=rec.get("street"))
     else:
         question = ("Is the seller still considering an as-is sale?" if stage == 3 else
                     "I'll close my file for now. If the seller's plans change, you're welcome to reply here.")
@@ -5146,7 +5152,8 @@ HOOK_MODULES = ("engine/ceo_negotiator.py", "engine/ceo_research_tools.py", "eng
                 "engine/money_sheet.py", "engine/desk_digest.py", "engine/money_safety.py", "engine/call_transcripts.py",
                 "engine/buyer_targets.py", "engine/unsent_drafts.py", "engine/unanswered.py",
                 "engine/routine_ingest.py", "engine/reply_teasers.py", "engine/buyer_shortlist.py", "engine/salvage.py",
-                "engine/dispo_ladder.py", "engine/reverse_wholesale.py", "engine/listing_intel.py", "engine/caller_name.py")
+                "engine/dispo_ladder.py", "engine/reverse_wholesale.py", "engine/listing_intel.py", "engine/caller_name.py",
+                "engine/agent_network.py")
 HOOKS: dict[str, dict[str, Any]] = {
     "brain_30m": {"regime": "business", "every": 30},
     "emd_check": {"regime": "business", "every": 60},
@@ -5172,10 +5179,58 @@ HOOKS: dict[str, dict[str, Any]] = {
     "listing_intel": {"regime": "business", "every": 60},       # v7.4: warm deals: listing status, online photos, value / rent evidence, HUD FMR
     "caller_name": {"regime": "business", "every": 60},         # v7.4: Telnyx caller name for confirmed buyer phones with no name
     "dispo_ladder": {"regime": "any", "every": 30},             # v6.9: deadline-aware buyer price ladder, [DEAL-AT-RISK], comps backfill                              # v6.6 Part E: the daily salvage pass (any day, inside reply hours)
+    "agent_network": {"regime": "business", "every": 60},       # v7.8: 21-day pocket-listing check-ins for responsive dead/passed agents
 }
 STRATEGY_WINDOW = timedelta(minutes=90)
 HOOKS_ENABLED = True                    # tests turn it off
 _HOOK_PROCS: dict[str, Any] = {}
+
+
+def send_agent_network_checkins(now: datetime | None = None, *, dry: bool = False) -> dict[str, int]:
+    """Send due 21-day AGENT_NETWORK pocket-listing check-ins under suppression, conversation, & state gates."""
+    from engine import agent_network, conversation as cv
+    now_dt = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    if not agent_network.ENABLED:
+        return {"checked": 0, "sent": 0, "skipped": 0}
+    due = agent_network.due_checkins(now_dt)
+    out = {"checked": len(due), "sent": 0, "skipped": 0}
+    if dry or not due:
+        return out
+    st = load_state()
+    accts = [a for a in load_accounts() if not pause_active(st, now_dt, a.id)]
+    if not accts:
+        return {**out, "skipped": len(due)}
+    acct = accts[0]
+    for row in due:
+        email_to = str(row.get("email") or "").strip().lower()
+        state_code = str(row.get("state") or "").strip().upper()
+        if not email_to or not state_code or suppression_reason(email_to, now_dt):
+            out["skipped"] += 1
+            continue
+        body = agent_network.compose_checkin(row)
+        item = {"state": state_code, "city": row.get("city") or "", "track": "deal", "body": body}
+        if state_block(item, body, now=now_dt) or hc.lint(body):
+            out["skipped"] += 1
+            continue
+        prop_ref = str(row.get("last_street") or row.get("city") or "checkin").strip()
+        if not cv.may_send(email_to, "email", "cold", body, prop_ref, now_dt, mailbox=acct.id):
+            out["skipped"] += 1
+            continue
+        subj = f"Quick check-in - {row.get('city') or row.get('last_street') or 'upcoming listings'}"
+        msg, mid = build_message(email_to, subj, body, cold=False, account=acct)
+        send_smtp(msg, acct)
+        with contextlib.suppress(Exception):
+            cv.record(email_to, "email", "out", body, prop_ref, kind="agent_network_checkin", mailbox=acct.id, message_id=mid, ts=now_dt)
+        st.setdefault("sends", []).append({
+            "id": f"agent-net:{row['key']}", "email": email_to, "to": email_to,
+            "street": row.get("last_street") or "", "state": state_code,
+            "kind": "agent_network_checkin", "account": acct.id, "mailbox": acct.user,
+            "message_id": mid, "timestamp": now_dt.isoformat(), "status": "sent",
+        })
+        save_state(st)
+        agent_network.mark_checked_in(row["key"], now_dt)
+        out["sent"] += 1
+    return out
 
 
 def hook_modules() -> list[str]:
@@ -6293,9 +6348,58 @@ SEND_DRAIN_SECONDS = 270               # v5.6 (v5.8: 150 -> 270, just under the 
 PITCHES_IN_PRIORITY_ONLY = os.environ.get("PITCHES_IN_PRIORITY_ONLY", "on").lower() not in {"0", "off", "false", "no"}
 PREWARM_FALLBACK = True   # v6.8: an empty pitch slot pre-warms a non-hunting deal
 PREWARM_SLOT = os.environ.get("PREWARM_SLOT", "on").lower() not in {"0", "off", "false", "no"}
-PITCHES_PER_CYCLE = max(1, int(os.environ.get("PITCHES_PER_CYCLE", "5") or 5))   # v6.7: buyer pitches a cycle (each from its own mailbox)
+PITCHES_PER_CYCLE = max(1, int(os.environ.get("PITCHES_PER_CYCLE", "25") or 25))   # v6.7/v7.8: clear 25+ buyer pitches per cycle across healthy mailboxes
 SEND_DRAIN_MAX = 6                     # ... at most this many more, each after the fleet-wide gap (45-100 s), until the next poll is due
+BUYER_PRIORITY_V78 = True              # v7.8: prioritize active UC/BUYER_HUNT buyer pitches across 50%+ healthy mailboxes & clear inside 24h
+BUYER_CAPACITY_SHARE = 0.50
 _drain_sleep: Callable[[float], None] = lambda seconds: STOP.wait(seconds)   # v6.2 step 4: interruptible
+
+
+def _has_active_buyer_shortlists() -> bool:
+    """True when any active UNDER_CONTRACT or BUYER_HUNT deal still has pending/unpitched buyers."""
+    try:
+        from engine import buyer_shortlist, deal_ledger
+        deals = (deal_ledger.doc() or {}).get("deals") or {}
+    except Exception:  # noqa: BLE001
+        return False
+    for deal in deals.values():
+        if not isinstance(deal, dict) or deal.get("stage") in {"DEAD", "ASSIGNED_CLOSED"}:
+            continue
+        is_uc = deal.get("stage") == "UNDER_CONTRACT" or bool(deal.get("contract_executed"))
+        is_hunt = deal.get("status") == "BUYER_HUNT"
+        if not (is_uc or is_hunt):
+            continue
+        pending_pitches = any(
+            a.get("kind") in {"pitch", "metro_pitch"} and a.get("status") == "pending"
+            for a in (deal.get("actions") or {}).values()
+        )
+        if pending_pitches or buyer_shortlist._unpitched_shortlist_ids(deal):
+            return True
+    return False
+
+
+def _seller_cold_held_for_buyers(st: dict[str, Any], now: datetime) -> bool:
+    """While UNDER_CONTRACT / BUYER_HUNT shortlists remain, reserve 50% of healthy mailbox capacity for buyer blasts."""
+    if not BUYER_PRIORITY_V78 or not _has_active_buyer_shortlists():
+        return False
+    from engine import buyer_shortlist
+    try:
+        accts = [a for a in load_accounts() if not pause_active(st, now, a.id)]
+    except Exception:  # noqa: BLE001
+        return False
+    total_cap = sum(account_cap(a, st, now) for a in accts)
+    if total_cap <= 0:
+        return False
+    seller_cap = max(1, int(total_cap * (1.0 - BUYER_CAPACITY_SHARE)))
+    day_ago = now.astimezone(timezone.utc) - timedelta(hours=24)
+    seller_24h = sum(
+        1 for r in st.get("sends") or ()
+        if not is_warm(r) and not is_partner(r) and r.get("kind") not in followups.STAGES
+        and _is_sent_status(str(r.get("status") or ""))
+        and (ts := parse_iso(r.get("timestamp"))) is not None and ts.astimezone(timezone.utc) >= day_ago
+    )
+    # Only enforce when no cold-buyer emails remain or once seller sends reach 50% of healthy capacity
+    return seller_24h >= seller_cap and bool(buyer_shortlist)
 
 
 # 2026-12-12: the 11-mailbox poll takes longer than POLL_EVERY, so poll_due() was already True when the drain started and the drain never
@@ -6330,7 +6434,15 @@ def drain_sends(queue: list[dict[str, Any]], partners: list[dict[str, Any]], sta
             _drain_sleep(wait + 1)
         if STOP.is_set():
             break
-        res = tick_send(now_et(), queue=queue, st=load_state(), start_at=start_at, partner_queue=partners)
+        if BUYER_PRIORITY_V78 and _has_active_buyer_shortlists():
+            with contextlib.suppress(OSError, ValueError, RuntimeError):
+                p_res = tick_priority_desk(now_et(), load_state())
+                if p_res and (p_res.get("metro") or p_res.get("contract_blast") or p_res.get("shortlist_blasts")):
+                    sent.append({"action": "priority_desk", **p_res})
+        st_cur = load_state()
+        if _seller_cold_held_for_buyers(st_cur, now_et()):
+            break
+        res = tick_send(now_et(), queue=queue, st=st_cur, start_at=start_at, partner_queue=partners)
         ready_at = parse_iso((res or {}).get("ready_at"))
         if (res or {}).get("action") == "wait" and ready_at:   # v5.8: only a per-mailbox gap stands in the way: wait it out if it fits
             gap = max(0.0, (ready_at - now_et().astimezone(timezone.utc)).total_seconds())
@@ -6388,7 +6500,11 @@ def one_cycle(start_at: datetime | None) -> dict[str, Any]:
             if pitched:
                 out["pitch"] = pitched
             # v6.7: a buyer pitch no longer takes the cycle's cold send: cold mail goes from the other mailboxes in the same cycle
-            out["send"] = tick_send(now, queue=queue, st=load_state(), start_at=start_at, partner_queue=partners)
+            st_now = load_state()
+            if _seller_cold_held_for_buyers(st_now, now):
+                out["send"] = {"action": "wait", "why": "buyer_shortlist_priority"}
+            else:
+                out["send"] = tick_send(now, queue=queue, st=st_now, start_at=start_at, partner_queue=partners)
             if (pitched or (out["send"] or {}).get("action") == "sent") and SEND_DRAIN_SECONDS:
                 more = drain_sends(queue, partners, start_at)          # v5.6: more than one send per cycle, every gate unchanged
                 if more:

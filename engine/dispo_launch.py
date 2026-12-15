@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import html
 import json
 import os
 import re
@@ -103,6 +104,15 @@ def _hud_for(deal: dict[str, Any]) -> dict[str, Any] | None:
     uw = deal.get("underwriting") if isinstance(deal.get("underwriting"), dict) else {}
     if isinstance(uw.get("hud"), dict) and uw["hud"].get("rents"):
         return uw["hud"]
+    safmr = uw.get("hud_safmr_by_br") if isinstance(uw.get("hud_safmr_by_br"), dict) else {}
+    fmr_single = uw.get("hud_fmr") or deal.get("hud_fmr")
+    if safmr or fmr_single:
+        rents = {str(k).rstrip("brBR"): v for k, v in safmr.items() if v}
+        if not rents and fmr_single:
+            br = str(int(float(deal["beds"]))) if str(deal.get("beds") or "").replace(".", "", 1).isdigit() else "3"
+            rents = {br: fmr_single}
+        if rents:
+            return {"year": "2027", "rents": rents, "level": "zip"}
     with contextlib.suppress(Exception):
         from engine import public_data_enricher as public
 
@@ -115,7 +125,7 @@ def _hud_for(deal: dict[str, Any]) -> dict[str, Any] | None:
 
 def _flood_for(deal: dict[str, Any]) -> dict[str, Any]:
     uw = deal.get("underwriting") if isinstance(deal.get("underwriting"), dict) else {}
-    if isinstance(uw.get("flood"), dict) and uw["flood"].get("status"):
+    if isinstance(uw.get("flood"), dict) and (uw["flood"].get("status") or uw["flood"].get("zone")):
         return uw["flood"]
     with contextlib.suppress(Exception):
         from engine import public_data_enricher as public
@@ -170,6 +180,132 @@ def _fmt_band(band: Any, single: Any = None, fallback: str = "TBD") -> str:
     except (TypeError, ValueError):
         pass
     return fallback
+
+
+def render_deal_sheet_html(pack: dict[str, Any], deal: dict[str, Any], *, deal_key: str = "") -> str:
+    """Render a self-contained print-ready 1-page HTML Deal Sheet for an UNDER_CONTRACT deal."""
+    esc = html.escape
+    city = str(deal.get("city") or "Columbus").strip()
+    state = str(deal.get("state") or "OH").strip().upper()
+    zip_code = str(deal.get("zip") or "").strip()
+    street = str(deal.get("street") or pack.get("market") or "Investment Property").strip()
+    uw = deal.get("underwriting") if isinstance(deal.get("underwriting"), dict) else {}
+    facts = deal.get("facts") if isinstance(deal.get("facts"), dict) else {}
+    price_val = deal.get("buyer_price") or uw.get("buyer_price") or uw.get("flex_buyer_max") or deal.get("ask") or 0
+    price_str = _fmt_price(price_val)
+    arv_str = _fmt_band(facts.get("arv_band"), uw.get("arv") or deal.get("arv"), "Comps Available")
+    rehab_str = _fmt_band(facts.get("rehab_estimate_band"), uw.get("rehab") or deal.get("rehab"), str(uw.get("rehab_tier") or "Light-Medium Rehab"))
+    rehab_tier = str(uw.get("rehab_tier") or facts.get("rehab_tier") or "Distressed As-Is").title()
+    beds = deal.get("beds") or "?"
+    baths = deal.get("baths") or "?"
+    sqft = deal.get("sqft") or uw.get("sqft") or "?"
+    specs = f"{beds} bd / {baths} ba" + (f" · {sqft} sqft" if sqft != "?" else "")
+
+    hud = _hud_for(deal) or {}
+    rents = hud.get("rents") or {}
+    hud_rows = "".join(
+        f"<tr><td>{esc(str(br))} BR</td><td>${int(rents[str(br)]):,}/mo</td></tr>"
+        for br in ("0", "1", "2", "3", "4") if rents.get(str(br))
+    ) or "<tr><td colspan='2'>HUD SAFMR lookup pending</td></tr>"
+    flood = _flood_for(deal) or {}
+    flood_txt = f"{flood.get('status') or 'Unknown'}" + (f" (Zone {flood['zone']})" if flood.get("zone") else "")
+    il = pack.get("investorlift") or {}
+    walk_str = str(il.get("walkthrough_window") or "By appointment through listing agent")
+    close_str = str(il.get("closing_date") or "")[:10] or "Fast cash close via local title company"
+    comps = uw.get("comps") or deal.get("comps") or []
+    comp_rows = "".join(
+        f"<tr><td>{esc(str(c.get('address') or c.get('street') or ''))}</td>"
+        f"<td>{esc(str(c.get('sold_price') or c.get('price') or ''))}</td>"
+        f"<td>{esc(str(c.get('sale_date') or c.get('sold_date') or '')[:10])}</td>"
+        f"<td>{esc(str(c.get('sqft') or ''))}</td></tr>"
+        for c in comps[:6] if isinstance(c, dict)
+    ) or "<tr><td colspan='4'>Comparable sales package attached with executed PSA.</td></tr>"
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{esc(street)} | Khatri Acquisitions Deal Sheet</title>
+<style>
+  :root {{ --ink:#0f172a; --muted:#475569; --bg:#f8fafc; --card:#ffffff; --accent:#0f766e; --line:#e2e8f0; }}
+  * {{ box-sizing:border-box; margin:0; padding:0; }}
+  body {{ font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; color:var(--ink); background:var(--bg); padding:24px; line-height:1.45; }}
+  .sheet {{ max-width:860px; margin:0 auto; background:var(--card); border:1px solid var(--line); border-radius:12px; padding:28px; box-shadow:0 4px 16px rgba(15,23,42,.06); }}
+  .top {{ display:flex; justify-content:space-between; align-items:flex-start; gap:16px; border-bottom:2px solid var(--ink); padding-bottom:16px; margin-bottom:20px; }}
+  .badge {{ display:inline-block; background:var(--accent); color:#fff; font-size:11px; font-weight:700; letter-spacing:.06em; padding:4px 10px; border-radius:999px; margin-bottom:8px; }}
+  h1 {{ font-size:24px; font-weight:800; }}
+  .sub {{ color:var(--muted); font-size:14px; margin-top:2px; }}
+  .price-box {{ text-align:right; }}
+  .price-lbl {{ font-size:11px; text-transform:uppercase; color:var(--muted); letter-spacing:.05em; }}
+  .price {{ font-size:28px; font-weight:800; color:var(--accent); }}
+  .kpis {{ display:grid; grid-template-columns:repeat(4,1fr); gap:12px; margin-bottom:20px; }}
+  .kpi {{ border:1px solid var(--line); border-radius:8px; padding:12px; background:#f8fafc; }}
+  .kpi .k {{ font-size:11px; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; }}
+  .kpi .v {{ font-size:16px; font-weight:700; margin-top:4px; }}
+  .cols {{ display:grid; grid-template-columns:1fr 1fr; gap:18px; margin-bottom:20px; }}
+  h2 {{ font-size:13px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); margin-bottom:8px; }}
+  table {{ width:100%; border-collapse:collapse; font-size:13px; }}
+  th,td {{ text-align:left; padding:7px 8px; border-bottom:1px solid var(--line); }}
+  th {{ font-weight:600; color:var(--muted); font-size:11px; text-transform:uppercase; }}
+  .box {{ border:1px solid var(--line); border-radius:8px; padding:14px; margin-bottom:18px; }}
+  .foot {{ font-size:12px; color:var(--muted); border-top:1px solid var(--line); padding-top:14px; display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap; }}
+  @media print {{ body {{ background:#fff; padding:0; }} .sheet {{ border:none; box-shadow:none; padding:12px; }} }}
+</style>
+</head>
+<body>
+<div class="sheet">
+  <div class="top">
+    <div>
+      <div class="badge">UNDER CONTRACT · DIRECT ASSIGNMENT</div>
+      <h1>{esc(street)}</h1>
+      <div class="sub">{esc(city)}, {esc(state)} {esc(zip_code)} · {esc(specs)}</div>
+    </div>
+    <div class="price-box">
+      <div class="price-lbl">Wholesale Price</div>
+      <div class="price">{esc(price_str)}</div>
+    </div>
+  </div>
+
+  <div class="kpis">
+    <div class="kpi"><div class="k">Estimated ARV</div><div class="v">{esc(arv_str)}</div></div>
+    <div class="kpi"><div class="k">Rehab ({esc(rehab_tier)})</div><div class="v">{esc(rehab_str)}</div></div>
+    <div class="kpi"><div class="k">Walkthrough Window</div><div class="v" style="font-size:13px;">{esc(walk_str)}</div></div>
+    <div class="kpi"><div class="k">Target Close</div><div class="v" style="font-size:13px;">{esc(close_str)}</div></div>
+  </div>
+
+  <div class="cols">
+    <div class="box">
+      <h2>FY{esc(str(hud.get('year') or '2027'))} HUD SAFMR Payment Standards ({esc(zip_code or city)})</h2>
+      <table><tbody>{hud_rows}</tbody></table>
+    </div>
+    <div class="box">
+      <h2>Site, Flood &amp; Transaction Terms</h2>
+      <table><tbody>
+        <tr><td>FEMA Flood Zone (NFHL)</td><td>{esc(flood_txt)}</td></tr>
+        <tr><td>Occupancy</td><td>{esc(str(facts.get('occupancy') or 'Confirmed with agent'))}</td></tr>
+        <tr><td>Contract Status</td><td>Executed Purchase Agreement (Direct Principal Assignment)</td></tr>
+        <tr><td>Deal Reference</td><td>{esc(str(deal_key or pack.get('deal_slug') or ''))}</td></tr>
+      </tbody></table>
+    </div>
+  </div>
+
+  <div class="box">
+    <h2>Comparable Sold Properties</h2>
+    <table>
+      <thead><tr><th>Address</th><th>Sold Price</th><th>Sale Date</th><th>Sq Ft</th></tr></thead>
+      <tbody>{comp_rows}</tbody>
+    </table>
+  </div>
+
+  <div class="foot">
+    <div><strong>Contact:</strong> {esc(FB_PROFILE_NAME)} · <a href="mailto:{esc(DISPO_EMAIL)}">{esc(DISPO_EMAIL)}</a> · {esc(DISPO_PHONE)}</div>
+    <div>Principals &amp; verifiable cash buyers only. No unauthorized seller/agent contact.</div>
+  </div>
+</div>
+</body>
+</html>
+"""
 
 
 def build_launch_pack(deal: dict[str, Any], *, deal_key: str = "", now: datetime | None = None,
@@ -331,6 +467,7 @@ def build_launch_pack(deal: dict[str, Any], *, deal_key: str = "", now: datetime
     out_dir = dispo_dir()
     json_path = out_dir / f"{slug}_launch_pack.json"
     md_path = out_dir / f"{slug}_launch_pack.md"
+    html_path = out_dir / f"{slug}_sheet.html"
     pack: dict[str, Any] = {
         "generated_at": now.isoformat(),
         "deal_key": deal_key,
@@ -350,7 +487,7 @@ def build_launch_pack(deal: dict[str, Any], *, deal_key: str = "", now: datetime
             "email_body": jv_email_body,
             "sms_body": jv_sms_body,
         },
-        "files": {"json": str(json_path), "md": str(md_path)},
+        "files": {"json": str(json_path), "md": str(md_path), "html": str(html_path)},
     }
 
     if write_files:
@@ -393,6 +530,12 @@ def build_launch_pack(deal: dict[str, Any], *, deal_key: str = "", now: datetime
         os.replace(tmp_md, md_path)
         with contextlib.suppress(OSError):
             os.chmod(md_path, 0o600)
+        sheet_html = render_deal_sheet_html(pack, deal, deal_key=deal_key)
+        tmp_html = html_path.with_name(f".{html_path.name}.{os.getpid()}.tmp")
+        tmp_html.write_text(sheet_html, encoding="utf-8")
+        os.replace(tmp_html, html_path)
+        with contextlib.suppress(OSError):
+            os.chmod(html_path, 0o600)
     return pack
 
 
@@ -405,7 +548,8 @@ def ensure_launch_pack(deal_key: str, deal: dict[str, Any], *, now: datetime | N
         return None
     slug = deal_slug(deal, deal_key)
     out = dispo_dir() / f"{slug}_launch_pack.json"
-    if out.exists() and not overwrite:
+    html_out = dispo_dir() / f"{slug}_sheet.html"
+    if out.exists() and html_out.exists() and not overwrite:
         return None
     return build_launch_pack(deal, deal_key=deal_key, now=now, write_files=True)
 

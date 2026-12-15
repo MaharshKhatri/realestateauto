@@ -1301,6 +1301,7 @@ CONVO_GATES = {                          # entrypoint -> the conversation call i
     "engine/desk_dispatch.py::dispatch": "may_send",
     "engine/offer_letter.py::dispatch": "may_send",
     "engine/buyer_relationships.py::dispatch_one": "may_send",
+    "scripts/national_autopilot.py::send_agent_network_checkins": "may_send",
 }
 CONVO_SEND_SITES = {                     # a function that puts mail / a text on the wire -> the gated entrypoint in front of it
     "engine/auto_negotiator.py::send": "engine/auto_negotiator.py::send_reply",
@@ -1315,6 +1316,7 @@ CONVO_SEND_SITES = {                     # a function that puts mail / a text on
     "engine/sms_transport.py::send_reply": "engine/sms_gateway.py::reserve_outbound",
     "scripts/national_autopilot.py::send_item": "scripts/national_autopilot.py::send_item",
     "scripts/national_autopilot.py::tick_warm_followups": "scripts/national_autopilot.py::pick_warm_followup",
+    "scripts/national_autopilot.py::send_agent_network_checkins": "scripts/national_autopilot.py::send_agent_network_checkins",
 }
 CONVO_EXEMPT = {                         # not a counterparty conversation, or a human click
     "engine/desk_alerts.py::emit": "operator self-mail",

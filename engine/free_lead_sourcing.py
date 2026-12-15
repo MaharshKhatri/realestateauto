@@ -868,6 +868,7 @@ def _disclosure_block(state: str) -> list[str]:
 
 
 TOUCH1_SHORT = True                # v6.6 Part F (tests written before v6.6 pin the numbered three-question opener: conftest `_pre_v66_defaults`)
+TOUCH1_CONVERSION_V78 = True       # v7.8: 2-sentence listing-referencing opener + 5-sec vacancy & cash flexibility question (no 3Q homework)
 PHOTO_ASK_MAX = 5                  # the listing already shows this many photos: never ask for photos
 
 
@@ -902,8 +903,24 @@ def touch1_listing_body(c: dict[str, Any]) -> str:
     raw_street = str(c.get("street") or "").strip()
     street = hc.street(raw_street) or raw_street
     land = str(c.get("property_class") or "").strip().lower() == "land"
-    lines = _disclosure_block(state)
-    from engine.outreach_policy import ESTATE_LISTING
+    from engine import outreach_policy
+    lines: list[str] = [] if outreach_policy.INDIANA_BELOW_SIGNATURE else _disclosure_block(state)
+    ESTATE_LISTING = outreach_policy.ESTATE_LISTING
+    if TOUCH1_CONVERSION_V78:
+        estate = bool(ESTATE_LISTING.search(str(c.get("description") or "")))
+        if land:
+            ask = "Is it still available, and are utilities at the street?"
+        elif estate:
+            ask = "Is it currently vacant, and would the estate consider a quick as-is cash offer?"
+        else:
+            ask = "Is it currently vacant, and would the seller have any flexibility on a fast as-is cash close?"
+        lines += [f"Hi {greeting_name(c.get('agent_name'))},", "",
+                  f"I saw the {street} listing and buy houses in the area as-is for cash. {ask}",
+                  "", sign_off_tail()]
+        body = "\n".join(lines)
+        if outreach_policy.INDIANA_BELOW_SIGNATURE and (disc := _sg().disclosure_lines(state, _rules())):
+            body = outreach_policy.place_disclosure_below_signature(body, "\n".join(disc))
+        return body
     if TOUCH1_SHORT:                    # v6.6 Part F: 2 short sentences, ONE question, never the seller's price (the ask is public), no photo
         estate = bool(ESTATE_LISTING.search(str(c.get("description") or "")))      # ask when the listing already shows 5+ photos
         if land:
@@ -916,7 +933,10 @@ def touch1_listing_body(c: dict[str, Any]) -> str:
             ask = "Is it still available, and could the seller share a few interior photos?"
         lines += [f"Hi {greeting_name(c.get('agent_name'))},", "", f"I'm an individual investor interested in {street}, buying as-is for cash. {ask}",
                   "", sign_off_tail()]
-        return "\n".join(lines)
+        body = "\n".join(lines)
+        if outreach_policy.INDIANA_BELOW_SIGNATURE and (disc := _sg().disclosure_lines(state, _rules())):
+            body = outreach_policy.place_disclosure_below_signature(body, "\n".join(disc))
+        return body
     lines += [f"Hi {greeting_name(c.get('agent_name'))},", "",
               f"I'm an individual investor interested in {street}. Is it still available?", ""]
     estate = bool(ESTATE_LISTING.search(str(c.get("description") or "")))
@@ -928,7 +948,10 @@ def touch1_listing_body(c: dict[str, Any]) -> str:
                   "(2) Ages of the roof, furnace and water heater? Interior photos or a short video?"]
     lines += ["(3) What price does the seller have in mind?"]
     lines += ["", sign_off_tail()]
-    return "\n".join(lines)
+    body = "\n".join(lines)
+    if outreach_policy.INDIANA_BELOW_SIGNATURE and (disc := _sg().disclosure_lines(state, _rules())):
+        body = outreach_policy.place_disclosure_below_signature(body, "\n".join(disc))
+    return body
 
 
 def band_allowed(state: str) -> bool:
@@ -4458,7 +4481,9 @@ def _contact_ok(email: str, seen: dict[str, set[Any]]) -> str | None:
 # (An own address the verifier could not answer for, UNVERIFIED_FAIL_CLOSED, never gets that far: the refill holds the listing back, since
 # no address a lookup finds could be verified either. See refill.)
 LOOKUP_VERDICTS = (None, CATCH_ALL, FAIL_CLOSED, INVALID)
-DEFAULT_CONTACT_LOOKUPS = 12           # agent-contact lookups per refill when the policy names none (queue.contact_lookups_per_refill)
+DEFAULT_CONTACT_LOOKUPS = 15           # agent-contact lookups per refill when the policy names none (queue.contact_lookups_per_refill)
+GEMINI_CONTACT_LOOKUPS_V78 = True      # v7.8: ensure Paid Tier 1 Gemini contact enrichment runs at least 15 lookups per tick
+GEMINI_CONTACT_LOOKUPS_PER_TICK = 15
 CONTACT_LOOKUP_MIN_SECONDS = 120.0     # a lookup is started only while the refill's deadline leaves this long (contact_enrichment's own
                                        # wall-clock budget per lookup is CALL_SECONDS, 120 s)
 LOOKUP_MEMO_KEY = "lookup:v1:"         # + street key | ZIP | agent: the ledger's record that this listing's agent was looked up, and when
@@ -4539,14 +4564,17 @@ def _memo_answer(memo: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def contact_lookup_cap() -> int:
-    """queue.contact_lookups_per_refill (engine.quant_pricing.pilot_knob: the file's value, else the shipped 12)."""
+    """queue.contact_lookups_per_refill (engine.quant_pricing.pilot_knob: the file's value, else DEFAULT_CONTACT_LOOKUPS)."""
     try:
         from engine import quant_pricing as qp
         n = qp.pilot_knob("queue.contact_lookups_per_refill")
     except Exception:                                           # noqa: BLE001 - an older pricing module or a broken file: the shipped number
         n = DEFAULT_CONTACT_LOOKUPS
     v = _num(n)
-    return max(0, int(v)) if v is not None else DEFAULT_CONTACT_LOOKUPS
+    cap = max(0, int(v)) if v is not None else DEFAULT_CONTACT_LOOKUPS
+    if GEMINI_CONTACT_LOOKUPS_V78 and _lookup_gemini_enabled():
+        cap = max(cap, GEMINI_CONTACT_LOOKUPS_PER_TICK)
+    return cap
 
 
 def _personal_name(name: Any) -> bool:
@@ -5461,6 +5489,9 @@ def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bo
                 lookups["free"] = lookups.get("free", 0) + 1
                 counts["contact_lookups_free"] = counts.get("contact_lookups_free", 0) + 1
                 res = find_agent_contact(c, exclude=lookup_exclusions(to0, verdict, seen), now=now, free_only=(not _lookup_gemini_enabled()))
+                for provider, n in sorted((res.get("spent") or {}).items()):
+                    if re.fullmatch(r"[a-z0-9_]{1,30}", str(provider)) and isinstance(n, (int, float)) and not isinstance(n, bool) and n > 0:
+                        counts[f"contact_spent_{provider}"] = counts.get(f"contact_spent_{provider}", 0) + int(n)
                 if res.get("verdict") == SAFE:
                     _remember_lookup(c, res, now, verifier_failed=False)
                     counts["contact_found_free"] = counts.get("contact_found_free", 0) + 1

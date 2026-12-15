@@ -625,7 +625,7 @@ def mailbox_signature_lines(sender_email: str | None = None, op: dict[str, str] 
             "khatriinvestments.com": "Khatri Investments",
             "khatrimidwest.com": "Khatri Midwest",
         }
-        brand = brand_map.get(dom, brand_name() or op.get("company") or "Khatri Acquisitions")
+        brand = brand_map.get(dom, op.get("brand") or op.get("company") or "Khatri Acquisitions")
         if local == "acquisitions" and dom in ("khatriinvestments.com", "khatrimidwest.com"):
             role = f"Acquisitions Team | {brand}"
         elif local == "acquisitions":

@@ -424,7 +424,7 @@ queue:
   overnight_max_new_per_refill: 100       # never above 150 (engine/free_lead_sourcing.MAX_NEW_CAP), never below max_new_per_refill
   overnight_pull_multiple: 2
   tier1_share: 0.6
-  contact_lookups_per_refill: 12          # agent-contact searches (engine/contact_enrichment.py) one refill may start: a listing whose
+  contact_lookups_per_refill: 15          # agent-contact searches (engine/contact_enrichment.py) one refill may start: a listing whose
                                           # own address is catch-all, unverifiable, invalid or missing
 
 # The Close-Probability Priority Ranker (engine/close_probability.py: score / rerank_queue): which unsent deal the sender writes to

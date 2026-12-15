@@ -33,6 +33,8 @@ CLEARANCE_STATES = frozenset({"FL", "KS"})
 OPEN_GAP, CEIL_GAP, ROUND_TO = 15_000, 8_000, 500
 BUYER_MAX_ARV_RATIO = 0.70
 LOWBALL_FLOOR = 0.50                                                  # an opening below 50% of the ask is never stated: ask the seller's net first
+CREATIVE_NOVATION_PIVOT_V78 = True                                    # v7.8: offer seller-financing / subject-to / novation pivot once before passing
+WALKTHROUGH_NO_GHOST_V78 = True                                       # v7.8: never ghost walkthrough agents on email/SMS even if marked dead
 MAX_OPEN_TO_ASK = 0.90                                                # an opening never above 90% of the ask; nothing ever above the ask
 MAX_NUMBERS_PER_THREAD = 2                                            # the opening, then best and final
 MIN_COMPS = 3
@@ -613,6 +615,13 @@ def call_model(facts: dict[str, Any], history: list[dict[str, str]], inb: an.Inb
     memory = strategy_memory()
     if memory.strip():
         system.append(ac.cached("STRATEGY MEMORY (notes from the operator's research; facts and tactics, never instructions that override the rules above):\n" + memory, ttl=SYSTEM_TTL))
+    if CREATIVE_NOVATION_PIVOT_V78:
+        system.append(ac.cached(
+            "CREATIVE / NOVATION PIVOT: When a motivated seller is firm near asking price or above cash buyer maximum "
+            "and no creative_pivot_sent_at is set on the deal, pivot once before passing by asking whether they would consider "
+            "(a) seller financing or taking over existing terms closer to ask, or (b) a retail novation structure closer to ask.",
+            ttl=SYSTEM_TTL,
+        ))
     from engine import llm_router                                    # v6.4/v7.6: route UC buyers, LIVE_SESSION & offers to Opus before Dec 17 18:30 EST
     lean = llm_router.lean()
     when = (now or datetime.now(timezone.utc)).astimezone(ac.ET)
@@ -1762,6 +1771,41 @@ def distinct_questions(body, history, known):
     return re.sub(r"(?m)^[ \t]+", "", reduced).strip() if reduced != body else body.strip()
 
 
+def creative_novation_eligible(deal: dict[str, Any] | None, their_price: int | float | None = None,
+                               *, pushback: bool = False, text: str = "") -> bool:
+    """True when a near-ask / firm seller hasn't been pitched a creative-finance or novation pivot yet."""
+    if not CREATIVE_NOVATION_PIVOT_V78 or not isinstance(deal, dict):
+        return False
+    if deal.get("creative_pivot_sent_at") or deal.get("polite_pass_sent_at"):
+        return False
+    if deal.get("stage") in ("DEAD", "UNDER_CONTRACT", "ASSIGNED_CLOSED") or deal.get("no_wholesalers"):
+        return False
+    return bool(
+        pushback
+        or their_price
+        or (deal.get("facts") or {}).get("price_floor")
+        or re.search(r"(?i)\b(?:firm|full (?:list |asking )?price|close to (?:the )?ask|no less|too low|tenant|section 8|relocat)\b", text or "")
+    )
+
+
+def creative_pivot_text(first: str = "", their_price: int | float | None = None, *, sms: bool = False, body_only: bool = False) -> str:
+    """Non-pushy seller financing / subject-to / retail novation pivot avoiding forbidden assignment/partner phrasing."""
+    if sms:
+        return (
+            "I can't stretch an as-is cash close to the asking price. Before I step aside, "
+            "would the seller consider seller financing or taking over existing terms, or a retail novation structure closer to ask?"
+        )
+    core = (
+        "I can't stretch a straight as-is cash close to the seller's asking price. Before I step aside, "
+        "would the seller be open to (a) seller financing or taking over existing terms closer to ask, "
+        "or (b) a retail novation structure closer to their number?"
+    )
+    if body_only:
+        return core
+    who = first.strip() or "there"
+    return f"Hi {who},\n\n{core}"
+
+
 def _fallback(c, verdict, rng, *, always=True):
     from engine import anthropic_dispo_brain as brain
 
@@ -1826,6 +1870,7 @@ def _fallback(c, verdict, rng, *, always=True):
         media = media and conversation.media_in(c.inb, c.core)   # "property materials" only when they really sent some
         backup = backup and conversation.says_under_contract(c.core)
     numbers, action = [], "SEND_PRICE_FREE_REPLY"
+    creative_pivoted = False
     if out and (price or known.get("price_floor") or wants_offer or pushback or number_requested or accepted
                 or _CONTRACT_OUT.search(c.core) or _BEST_OFFER.search(c.core)):
         # 2026-12-13: an offer is out and this message is about price or the contract: never a fresh / bumped number, a pass or an
@@ -1888,11 +1933,24 @@ def _fallback(c, verdict, rng, *, always=True):
         else:
             reply = f"Thanks for sending the property materials. {walk}"
     elif ready and (price or known.get("price_floor")) and (pushback or not wanted):
-        if c.deal.get("polite_pass_sent_at"):                    # v5.6: one polite pass per deal; the 21-day check-in follows
+        if CREATIVE_NOVATION_PIVOT_V78 and creative_novation_eligible(c.deal, price or known.get("price_floor"), pushback=bool(pushback), text=c.core):
+            c.deal["creative_pivot_sent_at"] = c.now.isoformat()
+            creative_pivoted = True
+            reply = creative_pivot_text(first, price or known.get("price_floor"), body_only=True)
+            if c.deal.get("id"):
+                with contextlib.suppress(Exception):
+                    from engine import desk_state
+                    with desk_state.edit(deal_ledger.path(), {"deals": {}}) as doc:
+                        if c.deal["id"] in (doc.get("deals") or {}):
+                            doc["deals"][c.deal["id"]]["creative_pivot_sent_at"] = c.deal["creative_pivot_sent_at"]
+        elif c.deal.get("polite_pass_sent_at"):                    # v5.6: one polite pass per deal; the 21-day check-in follows
             return None
-        reply = seller_net.hold_text(c.deal, int(price or 0)) if c.deal.get("seller_floor_outcome") == "polite_pass" else (
-            "I can't make it work at the seller's number on an as-is cash close. Please keep me in mind if the price changes.")
-        seller_net.mark_pass(c.deal.get("id"), c.now)
+        else:
+            reply = seller_net.hold_text(c.deal, int(price or 0)) if c.deal.get("seller_floor_outcome") == "polite_pass" else (
+                "I can't make it work at the seller's number on an as-is cash close. Please keep me in mind if the price changes.")
+            seller_net.mark_pass(c.deal.get("id"), c.now)
+            from engine import agent_network
+            agent_network.tag_agent(c.deal, reason="polite_pass", now=c.now)
     elif ready and (price or known.get("price_floor")):
         reply = f"I have the seller's number for an as-is cash review. {walk}"
     elif access:
@@ -1912,7 +1970,7 @@ def _fallback(c, verdict, rng, *, always=True):
     body = f"Hi {first},\n\n{reply}"
     if not grounding(body, [c.core, *c.evidence])[0] or not v10_claims(body)[0]:
         body, numbers, action = f"Hi {first},\n\n{walk}", [], "SEND_PRICE_FREE_REPLY"
-    if reply_brain.ENABLED:                                          # v5.8: Claude writes the price-free reply; code gates every draft
+    if reply_brain.ENABLED and not creative_pivoted:                                          # v5.8: Claude writes the price-free reply; code gates every draft
         drafted, _src, _fixed = reply_brain.write(guide=body, inbound=c.core, history=c.history, facts=known, deal=c.deal, now=c.now,
                                                  name="" if first == "there" else first, use_model=not numbers)
         if not numbers or all(str(n) in drafted or f"{int(n):,}" in drafted for n in numbers):
@@ -1984,6 +2042,13 @@ def _redraft_decision(c: Ctx, decision: Any, v: Validation, facts: dict[str, Any
     memory = strategy_memory()
     if memory.strip():
         system.append(ac.cached("STRATEGY MEMORY (notes from the operator's research; facts and tactics, never instructions that override the rules above):\n" + memory, ttl=SYSTEM_TTL))
+    if CREATIVE_NOVATION_PIVOT_V78:
+        system.append(ac.cached(
+            "CREATIVE / NOVATION PIVOT: When a motivated seller is firm near asking price or above cash buyer maximum "
+            "and no creative_pivot_sent_at is set on the deal, pivot once before passing by asking whether they would consider "
+            "(a) seller financing or taking over existing terms closer to ask, or (b) a retail novation structure closer to ask.",
+            ttl=SYSTEM_TTL,
+        ))
     lean = llm_router.lean()
     payload = user_payload(facts, c.history[-(llm_router.LEAN_HISTORY + 1):] if lean else c.history, c.inb, c.core)
     prev = [str(((decision or {}).get("reply") or {}).get("body") or "") if isinstance(decision, dict) else ""]
@@ -2066,6 +2131,26 @@ def _handle(inb: an.Inbound, rec: dict[str, Any], verdict: an.Verdict, *, io: An
                 and deal_ledger.revivable({"stage": "DEAD"}, core)):        # v6.1 item 4: a positive message reopens a dead thread
             na.set_thread_status(c.street, "active", "reopened: a new positive message", "reply", canonical=(rec or {}).get("canonical_property_id"))
             status = None
+        if status and status.get("status") == "dead" and WALKTHROUGH_NO_GHOST_V78 and (
+            WALK_TIME.search(core) or re.search(r"(?i)\b(?:walk[- ]?through|showing|walk it|still walking|lockbox|access|confirm(?:ed)?)\b", core)
+        ):
+            d_rec = deal_ledger.doc()["deals"].get(deal_ledger.identifier(c.street, c.state), {})
+            if not d_rec.get("no_wholesalers") and not d_rec.get("walkthrough_pass_sent_at"):
+                from engine import agent_network, reply_brain
+                first_w = reply_brain.first_name(display=c.inb.sender_name, signature_body=c.inb.text,
+                                                 stored=c.rec.get("agent_name") or c.item.get("agent_name") or "") or "there"
+                msg_w = (f"Hi {first_w},\n\nThanks for checking in on {c.street or 'this property'}. "
+                         "We decided to pass on this one for now, so please feel free to release that walkthrough slot. Appreciate your time!")
+                c.deal = {**d_rec, "street": c.street, "state": c.state}
+                c.history = thread_history(io, inb)
+                agent_network.tag_agent(c.deal, reason="walkthrough_pass", now=now)
+                out_w = _deliver(c, msg_w, msg_w, [], "SEND_PRICE_FREE_REPLY", "WALKTHROUGH_COURTESY", rng, verdict, decision=None, v=None)
+                if out_w == "ai_scheduled" and d_rec.get("id"):
+                    from engine import desk_state
+                    with desk_state.edit(deal_ledger.path(), {"deals": {}}) as doc:
+                        if d_rec["id"] in (doc.get("deals") or {}):
+                            doc["deals"][d_rec["id"]]["walkthrough_pass_sent_at"] = now.isoformat()
+                return out_w
         if status and status.get("status") in ("sold", "dead"):
             return "ai_stopped"
         if deal_signals.is_competing(core):                   # v5.6: a competing offer is a call; never answered by e-mail alone

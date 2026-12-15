@@ -20,6 +20,7 @@ from engine import (
 from engine.sms_gateway import InboundMessage, classify_inbound_text
 
 LOGGER = logging.getLogger(__name__)
+CREATIVE_NOVATION_PIVOT_V78 = True
 
 PRINCIPAL_LINE = "I'm an investor buying as a principal and I close through a local title company."
 LICENSE_LINE = "I'm not a licensed agent; I'm buying for myself or an investment partner."
@@ -77,6 +78,10 @@ PACKET_PENDING_TEXT = "Got it, thanks. I'm putting the property details together
 STUCK_TEMPLATE_SEND = True                                       # v6.2c-4: a stuck thread gets a template text, never only an alert
 SAFE_CONTEXT_FALLBACK = True                                     # v7.6: context-aware fallback options when model draft fails
 STUCK_BUYER_FALLBACK = True                                      # v7.6: safe redacted fallback for buyer threads too
+CONTRACT_COPY_V78 = True                                         # v7.8: UC buyer copy states contract price/ARV/rehab/HUD (no 'early lead' or $25K band)
+BUYER_OPTIN_V78 = True                                           # v7.8: never ask 'Reply YES' opt-in hoops after buyer requests deals
+WALKTHROUGH_NO_GHOST_V78 = True                                  # v7.8: never ghost walkthrough agents even on DEAD/booked deals
+MLS_ANTI_CIRC_V78 = True                                         # v7.8: omit reverse-searchable sqft+ZIP+beds combo before UNDER_CONTRACT
 ANSWER_FIRST = True                                              # v6.8: answer their direct question first (fixtures before v6.8 pin it off)
 REDRAFT = True                                                   # v6.8: a refused AI text is redrafted by the model before any template
 
@@ -104,7 +109,7 @@ _ID = re.compile(r"\b(?:driver'?s? licen[cs]e|photo ID|government[- ]issued ID|c
 _OFF_MARKET = re.compile(r"\b(?:tak(?:e|ing)|pull(?:ing)?|came|coming|went|going|go)\b[^.!?]{0,27}\boff (?:the )?market\b|\boff[- ]market\b", re.I)
 _INVITATION = re.compile(r"\b(?:what (?:is|was|would be) your offer|what (?:can|could|would) you (?:pay|offer)|(?:make|send|submit|give)(?:\W+\w+){0,3}\W+(?:offer|a number)|how much (?:can|could|would)|your best offer)\b", re.I)
 _FIRM = re.compile(r"\b(?:firm|full (?:list |asking )?price|close to (?:the )?ask|no less|too low|list price)\b", re.I)
-_WALKISH = re.compile(r"\b(?:walk-?through|showing|show it|tour|visit|access|appointment|see (?:it|the (?:house|property)))\b", re.I)
+_WALKISH = re.compile(r"\b(?:walk-?through|walk(?:ing)?(?:\s+(?:it|through|this|today|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday))?|showing|show it|tour|visit|access|appointment|see (?:it|the (?:house|property)))\b", re.I)
 _IDENTITY = re.compile(r"\b(?:who are you(?: with)?|who do you work for|what company|are you (?:an? )?(?:investor|cash buyer))\b", re.I)
 _LOCATION = re.compile(r"\b(?:are you (?:located|based|local)|where are you (?:located|based|from))\b", re.I)
 _PARTNER = re.compile(r"\b(?:connect|introduce|put you in touch|loop you in)\b[^.!?]{0,60}\b(?:business )?partner\b", re.I)
@@ -272,6 +277,8 @@ def _safe_context_fallback(deal: dict[str, Any], full_deal: dict[str, Any], inbo
         if ans:
             out.append(f"{ans} Reply 'Confirmed' not to go around us and I'll send the address and photos.")
             out.append(f"{ans} Does that range fit your buy box? Reply 'Confirmed' for the address and details.")
+        if CONTRACT_COPY_V78 and (full_deal or deal).get("stage") == "UNDER_CONTRACT":
+            out.append(under_contract_buyer_pitch(full_deal or deal, terms=True))
         out.append(f"Still open{loc}. Reply 'Confirmed' not to contact the seller/agent directly for the full packet.")
         return [o for o in out if len(o) <= 300]
     ack = "Got it, thanks for the update."
@@ -319,6 +326,11 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
             return "boilerplate or prohibited copy"
         if re.search(r"\b(?:reply|text)\s+keep\b.{0,50}\bremove\b|\bkeep\b.{0,30}\bor\s+remove\b", body, re.I):
             return "KEEP/REMOVE opt-out confirmation prompt is prohibited"
+        if BUYER_OPTIN_V78 and buyer and re.search(
+            r"(?i)\breply\s+yes\b[^.?!]{0,55}\b(?:ok|okay|confirm|getting\s+deal|deal\s+details|by\s+text)\b",
+            body,
+        ):
+            return "unnecessary YES opt-in hoop for buyer deal alerts"
         from engine import human_copy
         if human_copy.contains_raw_json(body):
             return "raw JSON text in SMS draft"
@@ -487,6 +499,7 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
         "physically based there or to have local partners. For a license question say \"I'm not a licensed agent; I'm buying "
         "for myself or an investment partner.\" Never say 'calling you now'. Never ask a buyer for POF before sending promised deal details. "
         "Never pitch a retail/MLS listing as 'off-market'. Never reply with 'Reply KEEP' or 'REMOVE' prompts when someone asks to opt out or remove their number. "
+        "Never ask 'Reply YES' to confirm texting deal alerts when a buyer already asked you to send deals. "
         "Welcome introductions and route photo ID to the verified listing contact or partner; do not conflate it with licensing. "
         "When an offer is explicitly invited and a computed offer exists, present the non-binding cash-as-is offer instead of stalling on seller net; "
         "acknowledge a firm ask first. Cite a verified walkthrough without re-asking. Never invent repairs, licensing, funding, a sent email or a booking. "
@@ -563,8 +576,69 @@ def _matches(buyer, text, deals, *, phone=""):
     return brain.matching_buyer_deals(eligible, buyer, text, contact=phone)
 
 
+def under_contract_buyer_pitch(deal, *, urgent: str = "", terms: bool = True) -> str:
+    """Explicit UNDER_CONTRACT buyer SMS stating status, exact assignment price, ARV, rehab tier, and verified HUD rent."""
+    market = _market(deal) or str(deal.get("state") or "Local")
+    st_code = str(deal.get("state") or "").strip().upper()
+    loc = f"{market}, {st_code}" if market and st_code and st_code not in market.upper() else (market or st_code)
+    uw = deal.get("underwriting") if isinstance(deal.get("underwriting"), dict) else {}
+    facts = deal.get("facts") if isinstance(deal.get("facts"), dict) else {}
+    price = deal_underwriting.amount(deal.get("buyer_price") or uw.get("buyer_price") or uw.get("flex_buyer_max") or deal.get("ask"))
+    arv = deal_underwriting.amount(uw.get("arv") or deal.get("arv") or facts.get("media_arv"))
+    rehab = deal_underwriting.amount(deal.get("rehab") or uw.get("rehab") or facts.get("media_rehab"))
+    rehab_tier = str(uw.get("rehab_tier") or facts.get("rehab_tier") or "").strip().lower()
+    if not rehab_tier and isinstance(facts.get("rehab_estimate_band"), (list, tuple)) and len(facts["rehab_estimate_band"]) == 2:
+        rehab_tier = f"${int(facts['rehab_estimate_band'][0] // 1000)}k-${int(facts['rehab_estimate_band'][1] // 1000)}k rehab"
+    elif rehab_tier and rehab:
+        rehab_tier = f"{rehab_tier} (${int(rehab // 1000)}k)"
+    elif rehab:
+        rehab_tier = f"${int(rehab // 1000)}k rehab"
+    else:
+        rehab_tier = rehab_tier or "light-med rehab"
+    hud = uw.get("hud") if isinstance(uw.get("hud"), dict) else {}
+    rents = hud.get("rents") if isinstance(hud.get("rents"), dict) else {}
+    br_key = str(int(float(deal["beds"]))) if str(deal.get("beds") or "").replace(".", "", 1).isdigit() else "3"
+    safmr = uw.get("hud_safmr_by_br") if isinstance(uw.get("hud_safmr_by_br"), dict) else {}
+    hud_rent = deal_underwriting.amount(
+        rents.get(br_key) or rents.get("3") or rents.get("2")
+        or safmr.get(f"{br_key}br") or safmr.get("3br")
+        or uw.get("hud_fmr") or deal.get("hud_fmr") or facts.get("monthly_rent")
+    )
+
+    bits = []
+    if price > 0:
+        bits.append(f"asking ${int(round(price)):,}")
+    if arv > 0:
+        bits.append(f"ARV ${int(round(arv // 1000))}k")
+    if rehab_tier:
+        bits.append(rehab_tier)
+    if hud_rent > 0:
+        bits.append(f"HUD rent ${int(round(hud_rent)):,}/mo")
+    core = f"{loc} under contract: {', '.join(bits) or 'as-is cash assignment'}."
+    msg = core + (f" {urgent.strip()}" if urgent and urgent.strip() else "")
+    tail = f" {SMS_TERMS}" if terms else ""
+    if len(msg + tail) > 300 and urgent:
+        msg = core
+    if len(msg + tail) > 300 and terms:
+        tail = " Reply Confirmed not to go around us for the address & packet."
+    return (msg + tail).strip()
+
+
 def _teaser(deal):
     market = _market(deal)                                  # v5.6: no ZIP before "Confirmed"
+    is_uc = deal.get("stage") == "UNDER_CONTRACT" or bool(deal.get("contract_executed"))
+    if MLS_ANTI_CIRC_V78 and not is_uc:
+        uw = deal.get("underwriting") if isinstance(deal.get("underwriting"), dict) else {}
+        facts = deal.get("facts") if isinstance(deal.get("facts"), dict) else {}
+        strategy = "rental / value-add" if facts.get("monthly_rent") else "value-add flip"
+        details = [market, strategy]
+        value = deal_underwriting.amount(deal.get("buyer_price")) or deal_underwriting.amount(deal.get("ask"))
+        arv = deal_underwriting.amount(uw.get("arv") or deal.get("arv"))
+        if arv and value and arv > value:
+            details.append(f"~${int((arv - value) // 5000 * 5000):,} spread")
+        elif value > 5000:
+            details.append(f"around {brain.price_band(value)}")
+        return ", ".join(details)
     beds = str(deal.get("beds") or "")
     condition = str(deal.get("facts", {}).get("occupancy") or "").lower()
     details = [market]
@@ -574,7 +648,10 @@ def _teaser(deal):
         details.append(condition)
     value = deal_underwriting.amount(deal.get("buyer_price")) or deal_underwriting.amount(deal.get("ask"))
     if value > 5000:
-        details.append(f"around {brain.price_band(value)}")    # v5.6: a $25K band, never the exact price before "Confirmed"
+        if CONTRACT_COPY_V78 and is_uc:
+            details.append(f"asking ${int(round(value)):,}")
+        else:
+            details.append(f"around {brain.price_band(value)}")    # v5.6: a $25K band, never the exact price before "Confirmed"
     return ", ".join(details)
 
 
@@ -720,6 +797,20 @@ def _seller(message, deal_id, history=()):
             if deal["stage"] in ledger.STAGES[:4]:
                 deal["stage"] = "WALKTHROUGH_OPEN"
         if was_closed or deal.get("sms_suppressed_at"):
+            has_walk = bool(deal.get("sms_walkthrough_slot") or deal.get("walkthrough_slot")
+                            or deal.get("sms_walkthrough_confirmed") or deal.get("walkthrough_requested_at"))
+            if (WALKTHROUGH_NO_GHOST_V78 and not deal.get("sms_suppressed_at")
+                    and deal.get("stage") == "DEAD" and has_walk and (_WALKISH.search(text) or ai_negotiator.WALK_TIME.search(text))
+                    and not deal.get("walkthrough_pass_sent_at")):
+                deal["walkthrough_pass_sent_at"] = now.isoformat()
+                first = str(deal.get("agent_name") or "").split()[0] if deal.get("agent_name") else ""
+                who = f", {first}" if first and first.isalpha() else ""
+                street = str(deal.get("street") or "this property").strip()
+                msg = (f"Thanks for checking in{who}. We decided to pass on {street} for now, "
+                       "so please feel free to release that walkthrough slot. Appreciate your time!")
+                from engine import agent_network
+                agent_network.tag_agent(deal, reason="walkthrough_pass", now=now)
+                return Reply((msg,), deal_id, walkthrough_confirmed=True), facts
             return None, facts
         if rescue_answer := walkthroughs.on_agent_reply(deal_id, text, now):     # v5.7: their answer to the walkthrough rescue text
             if moved := walkthroughs.get(deal_id):
@@ -736,7 +827,13 @@ def _seller(message, deal_id, history=()):
             return Reply((pof.AGENT_REPLY + " What's the seller's timeline?",
                           pof.AGENT_REPLY + " Would the seller be open to an as-is cash close in 14-21 days?"), deal_id), facts
         if net["kind"] == "polite_pass" and not deal.get("polite_pass_sent_at"):
+            if CREATIVE_NOVATION_PIVOT_V78 and ai_negotiator.creative_novation_eligible(deal, learned.get("price_floor") or facts.get("price_floor"), pushback=True, text=text):
+                deal["creative_pivot_sent_at"] = now.isoformat()
+                deal["creative_pivot_channel"] = "sms"
+                return Reply((ai_negotiator.creative_pivot_text("", sms=True),), deal_id), facts
             deal["polite_pass_sent_at"] = now.isoformat()
+            from engine import agent_network
+            agent_network.tag_agent(deal, reason="polite_pass", now=now)
             return Reply((net.get("text") or seller_net.POLITE_PASS,), deal_id), facts
         if (ANSWER_FIRST and deal.get("polite_pass_sent_at") and deal.get("seller_floor_outcome") == "polite_pass"
                 and not learned.get("price_floor") and "?" not in text and not _INVITATION.search(text)):
@@ -838,9 +935,19 @@ def _seller(message, deal_id, history=()):
              (deal.get("ask") and (facts.get("systems_condition") or facts.get("media_condition")
                                    or facts.get("photos_available") or facts.get("occupancy"))))
     if _FIRM.search(text) and not explicit_slot and not _ID.search(text):
-        # v5.6: a firm price is never answered with a number they already turned down: ask what the seller must net.
+        # v5.6/v7.8: a firm price pivots once to creative/novation before asking net or tagging AGENT_NETWORK and passing cleanly.
+        if CREATIVE_NOVATION_PIVOT_V78 and ai_negotiator.creative_novation_eligible(deal, learned.get("price_floor") or facts.get("price_floor"), pushback=True, text=text):
+            ts_pivot = now.isoformat()
+            deal["creative_pivot_sent_at"] = ts_pivot
+            deal["creative_pivot_channel"] = "sms"
+            with desk_state.edit(ledger.path(), {"deals": {}}) as doc:
+                if deal_id in doc["deals"]:
+                    doc["deals"][deal_id].update(creative_pivot_sent_at=ts_pivot, creative_pivot_channel="sms")
+            return Reply((ai_negotiator.creative_pivot_text("", sms=True),), deal_id), facts
         if not facts.get("price_floor"):
             return Reply((SELLER_NET_ASK,), deal_id), facts
+        from engine import agent_network
+        agent_network.tag_agent(deal, reason="firm_price_pass", now=now)
         return Reply(("Understood, thank you. Please keep me on file as a fast cash backup if the seller's number changes.",),
                      deal_id), facts
     prior_counters = set((deal.get("sms_counters") or {}).values())
@@ -881,13 +988,37 @@ def _seller(message, deal_id, history=()):
         return Reply((" ".join(filter(None, (opening, hold))),), deal_id), facts
     if (text_rules.walk_booked(deal, now) if text_rules.STRICT_BOOKED else deal.get("sms_walkthrough_confirmed")) and not opening:
         if explicit_slot:
+            if WALKTHROUGH_NO_GHOST_V78 and _WALKISH.search(text):
+                slot_s = explicit_slot.strftime("%A at %I:%M %p").replace(" at 0", " at ")
+                return Reply((f"Yes, we're confirmed for {slot_s}. Please flag any changes to lockbox or access before then.",),
+                             deal_id, walkthrough_confirmed=True, offer_email=offer_email, offer_price=value), facts
             return None, facts
         return Reply(("I have the walkthrough on the calendar. Please flag any changes to access before then.",),
                      deal_id, walkthrough_confirmed=True, offer_email=offer_email, offer_price=value), facts
     if _FIRM.search(text) and not value:
+        if CREATIVE_NOVATION_PIVOT_V78 and ai_negotiator.creative_novation_eligible(deal, facts.get("price_floor"), pushback=True, text=text):
+            ts_pivot = now.isoformat()
+            deal["creative_pivot_sent_at"] = ts_pivot
+            deal["creative_pivot_channel"] = "sms"
+            with desk_state.edit(ledger.path(), {"deals": {}}) as doc:
+                if deal_id in doc["deals"]:
+                    doc["deals"][deal_id].update(creative_pivot_sent_at=ts_pivot, creative_pivot_channel="sms")
+            return Reply((ai_negotiator.creative_pivot_text("", sms=True),), deal_id), facts
+        from engine import agent_network
+        agent_network.tag_agent(deal, reason="firm_price_pass", now=now)
         return Reply(("I understand the seller wants their asking price. Please keep me on file as a fast cash backup if financing falls through.",), deal_id), facts
     if (ready and not value and not opening and facts.get("price_floor")
             and not facts.get("walkthrough_access")):
+        if CREATIVE_NOVATION_PIVOT_V78 and ai_negotiator.creative_novation_eligible(deal, facts.get("price_floor"), pushback=True, text=text):
+            ts_pivot = now.isoformat()
+            deal["creative_pivot_sent_at"] = ts_pivot
+            deal["creative_pivot_channel"] = "sms"
+            with desk_state.edit(ledger.path(), {"deals": {}}) as doc:
+                if deal_id in doc["deals"]:
+                    doc["deals"][deal_id].update(creative_pivot_sent_at=ts_pivot, creative_pivot_channel="sms")
+            return Reply((ai_negotiator.creative_pivot_text("", sms=True),), deal_id), facts
+        from engine import agent_network
+        agent_network.tag_agent(deal, reason="over_ceiling_pass", now=now)
         return Reply(("I can't get to the stated price on an as-is cash close. Please keep me as a backup if the price changes.",),
                      deal_id), facts
     options = (" ".join(filter(None, (opening, step))),)
@@ -990,9 +1121,15 @@ def _buyer(message, buyer, linked, deals):
     elif matches:
         deal = matches[0]
     else:
-        if buyer.get("market") or buyer.get("box") or brain.has_buy_box(text):
-            return Reply((brain.first_look(text, buyer, channel="sms"),)), {"buy_box": True}
-        return Reply(("Which metro should I check for a deal I can send you?",)), {}
+        if BUYER_OPTIN_V78 and re.search(r"(?i)\b(?:just\s+(?:send|text|show)|send\s+all|all\s+deals)\b", text):
+            broad = _matches(buyer, " ".join(x for x in (buyer.get("market"), buyer.get("box"), text) if x), deals, phone=phone)
+            if broad:
+                deal = broad[0]
+                matches = broad
+        if not matches:
+            if buyer.get("market") or buyer.get("box") or brain.has_buy_box(text):
+                return Reply((brain.first_look(text, buyer, channel="sms"),)), {"buy_box": True}
+            return Reply(("Which metro should I check for a deal I can send you?",)), {}
     key = deal["id"]
     transport.bind(phone, key, "buyer", phone)
     given_email = EMAIL.search(text)
@@ -1079,13 +1216,21 @@ def _buyer(message, buyer, linked, deals):
         if ans:
             body = f"{prefix}{SMS_TERMS}"
             variant = f"{prefix}Reply 'Confirmed' not to go around us to the seller/agent and I'll send the address, photos & comps."
+        elif CONTRACT_COPY_V78 and deal.get("stage") == "UNDER_CONTRACT":
+            body = under_contract_buyer_pitch(deal, terms=True)
+            variant = under_contract_buyer_pitch(deal, terms=True)
         else:
-            lead_label = "an as-is deal under contract" if deal.get("stage") == "UNDER_CONTRACT" else "an early lead"
+            lead_label = "an as-is deal under contract" if deal.get("stage") == "UNDER_CONTRACT" else "a value-add deal" if MLS_ANTI_CIRC_V78 else "an early lead"
             body = f"I have {lead_label} in {short}. {SMS_TERMS}"
             variant = f"One that may fit: {short}. {SMS_TERMS}"
         if brain.has_buy_box(text) and len(matches) > 1 and not ans:          # v5.6: a buy box gets the top two; terms stay one deal per message
-            body = f"Two fit your buy box. The first is an early lead in {short}. {SMS_TERMS} Then I'll send the second."
-            variant = f"I have two that fit. First: {short}. {SMS_TERMS} I'll send the second right after."
+            if CONTRACT_COPY_V78 and deal.get("stage") == "UNDER_CONTRACT":
+                body = f"Two fit your buy box. First: {under_contract_buyer_pitch(deal, terms=True)}"
+                variant = body if len(body) <= 300 else under_contract_buyer_pitch(deal, terms=True)
+            else:
+                first_desc = "a value-add deal" if MLS_ANTI_CIRC_V78 else "an early lead"
+                body = f"Two fit your buy box. The first is {first_desc} in {short}. {SMS_TERMS} Then I'll send the second."
+                variant = f"I have two that fit. First: {short}. {SMS_TERMS} I'll send the second right after."
         for option in (body, variant):
             outreach_policy.anti_circumvention_guard(option, deal, b)
         return Reply((body, variant), key, terms=True, packet_email=email if packet_requested else ""), deal.get("facts", {})

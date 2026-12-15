@@ -62,7 +62,7 @@ TIER3_ZIPS = {"memphis": ["38105", "38106", "38107", "38108", "38109", "38114", 
               "huntsville": ["35805", "35810", "35811", "35816"]}
 V70B_MARKETS = set(["pontiac", "macomb_south", "wayne_suburbs", "lansing", "flint", "toledo", "youngstown", "canton", "fort_wayne", "south_bend", "elkhart", "gary", "chattanooga", "knoxville", "montgomery", "mobile", "huntsville"])  # v7.0b spillover metros (ZIPs unverified, no Census screen)
 QUEUE = {"target_depth": 150, "capacity_multiple": 2, "target_depth_max": 1000, "max_new_per_refill": 40,
-         "overnight_max_new_per_refill": 100, "overnight_pull_multiple": 2, "tier1_share": 0.6, "contact_lookups_per_refill": 12}
+         "overnight_max_new_per_refill": 100, "overnight_pull_multiple": 2, "tier1_share": 0.6, "contact_lookups_per_refill": 15}
 
 
 def _module_scope(nodes: list[ast.stmt]):

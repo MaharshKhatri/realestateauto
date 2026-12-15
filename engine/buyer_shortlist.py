@@ -51,6 +51,7 @@ LOGGER = logging.getLogger(__name__)
 SHORTLIST_SIZE = 25         # v7.5 (operator 2026-12-13): a BUYER_HUNT deal's shortlist holds 25 (was 15); a signed deal's is uncapped
 PREWARM_TOP = 5
 BLAST_TOP = 10
+CLEAR_SHORTLISTS_24H = True  # v7.8: clear 100% of UNDER_CONTRACT / BUYER_HUNT shortlists within 24h instead of stopping at BLAST_TOP=10
 REBUILD_AFTER = timedelta(hours=12)
 SLA_NO_REPLY = timedelta(hours=24)
 SLA_NO_CONFIRM = timedelta(hours=48)
@@ -535,14 +536,15 @@ def refresh(deal_key: str, now: datetime, *, force: bool = False, registry: list
     basis = _target_price(deal, now) or deal_basis(deal)
     scored = {**deal, "buyer_price": basis} if basis else deal
     signed = _signed(deal)
-    rows = rank(scored, pool(deals, registry, now), now, size=None if signed else 0, hunt=signed)
+    hunt_flag = signed or (CLEAR_SHORTLISTS_24H and deal.get("status") == "BUYER_HUNT")
+    rows = rank(scored, pool(deals, registry, now), now, size=None if signed else 0, hunt=hunt_flag)
     shortlist = {"buyers": [{"id": r["id"], "points": r["points"], "reasons": r["reasons"], "channel": r["channel"]} for r in rows],
                  "built_at": now.isoformat(), "registry_sig": sig, "basis": basis or None, "fit_v": FIT_VERSION if FIT_FILTER else 0}
     with desk_state.edit(deal_ledger.path(), {"deals": {}}) as doc:
         row = doc["deals"].get(deal_key)
         if not row:
             return None
-        keep = {k: v for k, v in (row.get("shortlist") or {}).items() if k in ("prewarmed", "texted")}
+        keep = {k: v for k, v in (row.get("shortlist") or {}).items() if k in ("prewarmed", "texted", "blast_attempted")}
         row["shortlist"] = {**shortlist, **keep}
         if basis and not row.get("buyer_price"):
             row["buyer_price"] = int(basis)
@@ -581,14 +583,18 @@ def prewarm_body(deal: dict[str, Any], name: Any = "") -> str:
 
 
 def safe_for_buyer(body: str, deal: dict[str, Any], buyer: dict[str, Any] | None = None) -> bool:
-    """No street, ZIP, agent or exact price before "Confirmed" (the anti-circumvention guard plus a ZIP and exact-price check)."""
+    """No street, ZIP, agent or uncontracted exact price before "Confirmed"."""
     from engine import outreach_policy
     try:
         outreach_policy.anti_circumvention_guard(body, deal, buyer or {})
     except ValueError:
         return False
     confirmed = bool((buyer or {}).get("anti_circumvention_confirmed"))
-    return confirmed or not (_ZIP.search(body) or _EXACT_PRICE.search(body))
+    if confirmed:
+        return True
+    if CLEAR_SHORTLISTS_24H and (deal.get("stage") == "UNDER_CONTRACT" or deal.get("contract_executed")):
+        return not _ZIP.search(body)
+    return not (_ZIP.search(body) or _EXACT_PRICE.search(body))
 
 
 # -- sending (through the existing paths only) ---------------------------------------------------------------------------------------
@@ -701,11 +707,34 @@ REBLAST_AFTER = timedelta(hours=2)
 REBLAST_MAX = 3
 
 
+def _unpitched_shortlist_ids(deal: dict[str, Any]) -> list[str]:
+    """Shortlist buyer IDs not yet pitched/attempted on this deal."""
+    sl = deal.get("shortlist") or {}
+    entries = sl.get("buyers") or []
+    actions = deal.get("actions") or {}
+    pitched = {str(a.get("to") or "").lower() for a in actions.values()
+               if a.get("kind") in {"metro_pitch", "pitch"} and a.get("status") not in {"superseded", "expired"}}
+    texted = set((sl.get("texted") or {}).keys()) | set((sl.get("prewarmed") or {}).keys())
+    attempted = set(sl.get("blast_attempted") or ())
+    out = []
+    for entry in entries:
+        bid = str(entry.get("id") or "")
+        if not bid or bid.lower() in pitched or bid in texted or bid in attempted:
+            continue
+        out.append(bid)
+    return out
+
+
 def blast_due_for(deal: dict[str, Any], now: datetime | None = None) -> bool:
     at = trigger_at(deal)
     last = _when(deal.get("shortlist_blast_at"))
     if at and (not last or at > last):
         return True
+    now_dt = now or datetime.now(timezone.utc)
+    if CLEAR_SHORTLISTS_24H and (deal.get("stage") == "UNDER_CONTRACT" or deal.get("status") == "BUYER_HUNT"):
+        if _unpitched_shortlist_ids(deal) and not _live_buyer_pitch(deal):
+            if not last or now_dt - last >= timedelta(minutes=30):
+                return True
     # v7.0c (2026-12-11: the Dec 10 ready deal: 15 shortlisted, 0 contacted): when the last blast reached nobody (no pitch sent, no buyer
     # replied) and the shortlist was rebuilt since, the blast runs again on the new list, at most REBLAST_MAX times, REBLAST_AFTER apart.
     if not (REBLAST and at and last):
@@ -713,7 +742,7 @@ def blast_due_for(deal: dict[str, Any], now: datetime | None = None) -> bool:
     built = _when((deal.get("shortlist") or {}).get("built_at"))
     if not built or built <= last or int(deal.get("shortlist_reblasts") or 0) >= REBLAST_MAX:
         return False
-    if (now or datetime.now(timezone.utc)) - last < REBLAST_AFTER:
+    if now_dt - last < REBLAST_AFTER:
         return False
     prog = progress(deal)
     return not prog["contacted"] and not prog["replied"] and not _live_buyer_pitch(deal)
@@ -774,9 +803,13 @@ def blast(deal_key: str, now: datetime, *, gateway=None) -> int:
                    and a.get("status") not in {"superseded", "expired"}}
         reblast = bool(current.get("shortlist_blast_at"))
         from engine import buyer_targets
-        top = None if BLAST_WHOLE_SHORTLIST and buyer_targets.under_contract(current) else BLAST_TOP
+        is_hunt_or_uc = buyer_targets.under_contract(current) or current.get("status") == "BUYER_HUNT"
+        top = None if ((BLAST_WHOLE_SHORTLIST and buyer_targets.under_contract(current)) or (CLEAR_SHORTLISTS_24H and is_hunt_or_uc)) else BLAST_TOP
+        attempted = current.setdefault("shortlist", {}).setdefault("blast_attempted", [])
         for entry in entries[:top]:
             bid = entry["id"]
+            if CLEAR_SHORTLISTS_24H and is_hunt_or_uc and bid not in attempted:
+                attempted.append(bid)
             buyer = everyone.get(bid)
             if not buyer or score(buyer, {**current, "id": deal_key}, now)[0] <= 0 or bid in pitched:
                 continue
@@ -811,8 +844,12 @@ def blast(deal_key: str, now: datetime, *, gateway=None) -> int:
             current["buyer_price"] = int(price)
     if texts:
         from engine import sms_negotiator
-        sms_body = (prewarm_body(deal) if kind != "allowed" else
-                    f"Hi there, I have an early as-is lead in {sms_negotiator._teaser(deal)}. {sms_negotiator.SMS_TERMS}")
+        if kind != "allowed":
+            sms_body = prewarm_body(deal)
+        elif getattr(sms_negotiator, "CONTRACT_COPY_V78", False) and deal.get("stage") == "UNDER_CONTRACT":
+            sms_body = sms_negotiator.under_contract_buyer_pitch(deal, terms=True)
+        else:
+            sms_body = f"Hi there, I have an early as-is lead in {sms_negotiator._teaser(deal)}. {sms_negotiator.SMS_TERMS}"
         if safe_for_buyer(sms_body, deal):
             for bid, phone, key in texts:
                 if _send_text(gateway, deal, phone, sms_body, key, now) in {"sent", "queued", "accepted", "delivered"}:

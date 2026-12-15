@@ -12,6 +12,8 @@ from engine.desk_state import ROOT
 
 HEADER = ("This solicitation is not from a licensed real estate professional.\n"
           "Solicitor: Maharsh Khatri. Expected purchaser of any house offered to me: Maharsh Khatri.")
+INDIANA_BELOW_SIGNATURE = True   # v7.8: move HEA 1068 disclosure below signature and above CAN-SPAM line
+MLS_SPEC_GUARD_V78 = True        # v7.8: block sqft + ZIP + beds/baths combo on uncontracted BUYER_HUNT deals
 TRANSLATE = str.maketrans({"—": "-", "–": "-", "‘": "'", "’": "'", "“": '"', "”": '"', "\u00a0": " "})
 HARD_BLOCK = {"PA", "MO", "SC", "IL", "OK", "IA", "KY", "NE", "VA"}
 ZONE = {"CA": "Los_Angeles", "OR": "Los_Angeles", "WA": "Los_Angeles", "NV": "Los_Angeles",
@@ -68,6 +70,27 @@ def clean(text):
     return str(text or "").translate(TRANSLATE)
 
 
+def place_disclosure_below_signature(body: str, block: str) -> str:
+    """Insert a statutory disclosure cleanly below the signature and directly above the CAN-SPAM / footer block."""
+    text = str(body or "").strip()
+    if not text:
+        return block
+    lines = text.splitlines()
+    # Look for CAN-SPAM postal / opt-out / divider tail where statutory notice belongs just above
+    tail_idx = None
+    for i, ln in enumerate(lines):
+        s = ln.strip()
+        if (re.match(r"^(?:Mail:|E-?mail:|If you'd rather I not e-?mail|A business solicitation|---\s*(?:Offer Summary|Details)\s*---)", s, re.I)
+                or ("," in s and re.search(r"\b[A-Z]{2}\s+\d{5}(?:-\d{4})?\b", s) and i >= max(1, len(lines) - 6))):
+            tail_idx = i
+            break
+    if tail_idx is not None:
+        head = "\n".join(lines[:tail_idx]).rstrip()
+        tail = "\n".join(lines[tail_idx:]).lstrip()
+        return "\n\n".join(p for p in (head, block, tail) if p)
+    return text + "\n\n" + block
+
+
 def seller_copy(body, state, *, touch_one=False):
     body = clean(body)
     notice = matrix().get("written_disclosures",{}).get(state)
@@ -81,7 +104,11 @@ def seller_copy(body, state, *, touch_one=False):
         body=body.rstrip()+"\n\n"+notice
     if state == "IN":
         pattern = r"\s+".join(map(re.escape, HEADER.split()))
-        body = HEADER + "\n\n" + re.sub(pattern, "", body, flags=re.I).strip()
+        cleaned = re.sub(r"\n{3,}", "\n\n", re.sub(pattern, "", body, flags=re.I).strip())
+        if INDIANA_BELOW_SIGNATURE:
+            body = place_disclosure_below_signature(cleaned, HEADER)
+        else:
+            body = HEADER + "\n\n" + cleaned
     return body
 
 
@@ -181,4 +208,11 @@ def anti_circumvention_guard(text, deal, buyer=None):
         parcel = str(deal.get("parcel_id") or "").lower()
         if GENERIC_ADDRESS.search(body) or (pattern and re.search(r"\b" + pattern + r"\b", body)) or (parcel and parcel in body):
             raise ValueError("property identity is protected")
+        is_uc = deal.get("stage") == "UNDER_CONTRACT" or bool(deal.get("contract_executed"))
+        if MLS_SPEC_GUARD_V78 and not is_uc:
+            has_zip = bool(re.search(r"\b\d{5}\b", body))
+            has_beds_baths = bool(re.search(r"\b\d+(?:\.\d+)?\s*(?:bd|br|beds?|bedrooms?|ba|baths?|bathrooms?)\b", body, re.I))
+            has_sqft = bool(re.search(r"\b[\d,]{3,6}\s*(?:sq\.?\s*ft\.?|sqft|sf|square feet)\b", body, re.I))
+            if has_zip and has_beds_baths and has_sqft:
+                raise ValueError("uncontracted MLS reverse-search specs are protected")
     return True

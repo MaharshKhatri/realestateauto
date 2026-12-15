@@ -129,10 +129,27 @@ def _amount(value):
         return 0.
 
 
+COMPS_CLAMP_V78 = True
+
+
 def ceiling(deal):
     """Our most for the house (the best end-buyer exit on our own underwriting: flip, rental or flex); 0 when unknown."""
     under = deal.get("underwriting") or {}
-    return max((_amount(under.get(k)) for k in ("flip_max", "rental_max", "flex_buyer_max")), default=0.)
+    arv = _amount(under.get("arv") or deal.get("arv"))
+    rehab = _amount(under.get("rehab") if under.get("rehab") is not None else deal.get("rehab"))
+    flip = _amount(under.get("flip_max"))
+    vals = []
+    for k in ("flip_max", "rental_max", "flex_buyer_max"):
+        v = _amount(under.get(k))
+        if v <= 0:
+            continue
+        if COMPS_CLAMP_V78 and k in ("rental_max", "flex_buyer_max") and arv > 0 and not under.get("flex_note") and not deal.get("operator_verified"):
+            # Rental or flex ceiling can never exceed a reasonable ARV-backed value when a repair bill/ARV is known
+            cap = max(flip, max(0.0, 0.85 * arv - rehab) if rehab > 0 else 0.90 * arv)
+            if v > cap:
+                v = min(v, cap)
+        vals.append(v)
+    return max(vals, default=0.)
 
 
 def offers_made(deal):
@@ -599,6 +616,9 @@ def apply_message(deal, *, who, role, text, message_id, now, thread=None, author
         prior = deal.get("stage", "INQUIRY")
         if HOSTILE.search(text) or DEAD.search(text):
             deal.update(stage="DEAD", priority=9)
+            if not HOSTILE.search(text):
+                from engine import agent_network
+                agent_network.tag_agent(deal, reason="dead_or_overpriced", now=now)
             return
         booked = [b for b in participants.values() if b.get("pending_slot") and b.get("booking_requested_id")
                   and thread and b["booking_requested_id"] in (thread.get("references") or []) + [thread.get("in_reply_to")]]

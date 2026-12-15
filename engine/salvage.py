@@ -27,6 +27,7 @@ import json
 import os
 import logging
 import random
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -40,6 +41,7 @@ UTC = timezone.utc
 ET = ZoneInfo("America/New_York")
 
 ENABLED = os.getenv("SALVAGE_ENABLED", "on").strip().lower() not in ("0", "off", "false", "no")   # conftest pins it off for older tests
+SALVAGE_NEXT_STEP_V78 = True                                       # v7.8: guarantee next-step question, skip gv/DEAD/sold, clean first name
 SCOPE_DAYS = 45
 DAILY_LIMIT = 25
 GAP_SECONDS = (180, 480)
@@ -164,7 +166,7 @@ def _ceiling(deal: dict[str, Any]) -> int:
 
 
 def _their_number(t: Thread) -> int:
-    nums = [n for e in t.inbound for n in e["numbers"] if n >= 10000]
+    nums = [n for e in t.inbound for n in (e.get("numbers") or ()) if n >= 10000]
     return nums[-1] if nums else 0
 
 
@@ -243,7 +245,12 @@ def _suppressed(t: Thread, now: datetime) -> str:
 def classify(t: Thread, now: datetime) -> Thread:
     t.score, t.parts = score(t)
     status, last = _status(t), t.inbound[-1]
-    if stop := _suppressed(t, now):
+    deal_stage = str((t.deal or {}).get("stage") or "").upper()
+    if SALVAGE_NEXT_STEP_V78 and deal_stage in ("DEAD", "UNDER_CONTRACT", "ASSIGNED_CLOSED"):
+        t.verdict, t.reason = "HOPELESS", f"deal stage: {deal_stage}"
+    elif SALVAGE_NEXT_STEP_V78 and t.channel == "gv":
+        t.verdict, t.reason = "WATCH", "gv channel handled outside automated salvage"
+    elif stop := _suppressed(t, now):
         t.verdict, t.reason = "HOPELESS", stop
     elif status in DEAD_STATUSES:
         t.verdict, t.reason = "HOPELESS", f"their words: {status}"
@@ -293,7 +300,8 @@ def _needs_you(t: Thread, last: dict[str, Any]) -> str:
 # -- the reply ------------------------------------------------------------------------------------------------------------------------
 def compose(t: Thread, now: datetime) -> str:
     """(1) a short, specific apology, (2) their own facts restated, (3) the one useful next thing, (4) one question or none. No number."""
-    first = t.first_name or "there"
+    from engine import human_copy as hc
+    first = hc.first_name(t.first_name or "", fallback="there") if SALVAGE_NEXT_STEP_V78 else (t.first_name or "there")
     what = "texts" if t.channel in ("sms", "gv") else "emails"
     apology = f"Sorry for the extra {what} on {t.street}, that's on me."
     slots = [s for s in dict.fromkeys(s for e in t.inbound for s in e["facts"]) if s in SLOT_WORDS]
@@ -314,6 +322,21 @@ def compose(t: Thread, now: datetime) -> str:
         nxt = (cv.next_step(t.contact, t.prop, now, known=answered, photos_online=online)
                or "I'm running the sold comps now and will send you a written number.")
     body = " ".join(x for x in (apology, heard, nxt) if x)
+    if SALVAGE_NEXT_STEP_V78:
+        from engine import offer_ladder
+        ours = [str(e.get("text") or "") for e in t.outbound]
+        theirs_txt = [str(e.get("text") or "") for e in t.inbound]
+        if offer_ladder.bare_ack(body) or "?" not in body:
+            candidates = []
+            if "price_floor" not in answered and not any(offer_ladder.OFFER_INVITED.search(x) for x in theirs_txt):
+                candidates.append("Could you share what the seller needs to net on an as-is cash close?")
+            if "occupancy" not in answered:
+                candidates.append("Is the property vacant or occupied right now?")
+            candidates.append("What timeline works best for the seller to close as-is?")
+            for q in candidates:
+                if not offer_ladder.repeated_questions(q, ours):
+                    body = f"{body} {q}".strip()
+                    break
     if t.channel in ("sms", "gv"):
         return f"Hi {first}, {body}" if first != "there" else body
     return f"Hi {first},\n\n{body}"
@@ -413,7 +436,8 @@ def _deliver(t: Thread, now: datetime) -> str:
         from engine import auto_negotiator as an
         last = t.inbound[-1]
         na = an._na()
-        inb = an.Inbound(mailbox=t.mailbox or last["mailbox"], folder="inbox", uid=0, message_id=last["message_id"] or "", sender=t.address,
+        clean_addr = re.sub(r"^(?:e:|mailto:)", "", str(t.address or "").strip(), flags=re.I)
+        inb = an.Inbound(mailbox=t.mailbox or last["mailbox"], folder="inbox", uid=0, message_id=last["message_id"] or "", sender=clean_addr,
                          sender_name=t.first_name, subject=f"Re: {t.street}", date=last["_ts"], text="",
                          in_reply_to=last["message_id"] or "", references=[last["message_id"]] if last["message_id"] else [])
         st = na.load_state()

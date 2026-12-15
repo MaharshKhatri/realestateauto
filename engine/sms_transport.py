@@ -611,6 +611,8 @@ def reserve_number(gate, key, phone, text, now, *, lane="cold", parent=None, sen
 REPLIES_FIRST = True        # v6.8: a cold / program text waits while an inbound text is being answered (the throughput slot is the reply's)
 REPLY_SLOT_WAIT_SECONDS = 300  # v6.8: at the campaign's 0.05 msg/s one 2-part text holds the slot 40 s; several replies queue behind each other
 REPLY_WAIT_MINUTES = 30     # an inbound left in pending / processing longer than this (a crashed handoff) no longer holds cold texts
+BUYER_SMS_PRIORITY_V78 = True   # v7.8: allocate up to 150/day SMS segments to clear UC / BUYER_HUNT buyer shortlists ahead of cold seller SMS
+BUYER_SMS_DAILY_CAP = 150
 
 
 def _reply_waiting(con, now, phone=""):
@@ -842,8 +844,39 @@ def _program_rows(now, gateway, *, intent_only=False):
     fresh, bumps, hand = [], [], []
     if DESK_PITCHES_LIVE:
         fresh.extend(_desk_pitch_rows(now, cooling, attempted, deals))
+    if BUYER_SMS_PRIORITY_V78 and fresh:
+        def _buyer_row_rank(r):
+            row_d = r[0] if isinstance(r, tuple) else r
+            did = (row_d.get("deal_id") or row_d.get("deal") or "") if isinstance(row_d, dict) else ""
+            d = deals.get(did) or {}
+            is_uc = d.get("stage") == "UNDER_CONTRACT" or bool(d.get("contract_executed"))
+            is_hunt = d.get("status") == "BUYER_HUNT"
+            return (0 if is_uc else 1 if is_hunt else 2, did)
+        fresh.sort(key=_buyer_row_rank)
+    has_active_buyer_deals = any(
+        isinstance(d, dict) and d.get("stage") not in {"DEAD", "ASSIGNED_CLOSED"}
+        and (d.get("stage") == "UNDER_CONTRACT" or bool(d.get("contract_executed")) or d.get("status") == "BUYER_HUNT")
+        for d in deals.values()
+    )
+    seller_sms_held = False
+    if BUYER_SMS_PRIORITY_V78 and (fresh or has_active_buyer_deals):
+        try:
+            gate_cap, _ = campaign_limits(desk_state.read(Path(gateway.config.state_dir) / "telnyx_campaign.json", {}))
+            day_str = now.astimezone(ET).date().isoformat()
+            with db(gateway.config.state_dir) as _con:
+                non_buyer_used = int(_con.execute(
+                    "SELECT COALESCE(SUM(d.parts),0) FROM desk_sms d LEFT JOIN desk_sms_attempt a USING(id) "
+                    "WHERE d.day=? AND d." + LIVE_STATUSES_SQL + " AND COALESCE(a.lane,'cold')='cold'",
+                    (day_str,),
+                ).fetchone()[0])
+            seller_cap_left = max(0, gate_cap - BUYER_SMS_DAILY_CAP)
+            seller_sms_held = bool(fresh) or non_buyer_used >= seller_cap_left
+        except Exception:  # noqa: BLE001
+            seller_sms_held = bool(fresh)
     for row in queue:
         phone = row["phone"]
+        if seller_sms_held and row.get("kind") not in ("buyer", "partner"):
+            continue
         if sourcing.sms_toll_free(phone) or phone in suppressed or (not direct_b2b() and phone not in contacts) or phone in cooling or sourcing._sms_row_stopped(row, emails, phones):
             continue
         if (row["state"] in sourcing.SMS_BARRED_STATES or deals.get(row["deal_id"], {}).get("stage") in INACTIVE_STAGES

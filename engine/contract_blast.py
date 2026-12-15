@@ -175,6 +175,8 @@ def sms_body(deal: dict[str, Any], now: datetime) -> str:
     if buyer_shortlist.marketing(deal) != "allowed":
         return buyer_shortlist.prewarm_body(deal)
     urgent = urgency_short(deal, now)
+    if getattr(sms_negotiator, "CONTRACT_COPY_V78", False):
+        return sms_negotiator.under_contract_buyer_pitch(deal, urgent=urgent, terms=True)
     return (f"Hi there, I have an as-is deal under contract in {sms_negotiator._teaser(deal)}." + (f" {urgent}" if urgent else "")
             + f" {sms_negotiator.SMS_TERMS}")
 

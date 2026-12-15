@@ -15,6 +15,7 @@ from engine import anthropic_client as ac, desk_state, media_analyzer, outreach_
 
 ROOT = Path(__file__).resolve().parents[1] / "state" / "packets"
 SAFE_ROOMS = {"interior", "rear", "mechanical"}
+HIDE_UNCONTRACTED_SPECS_V78 = True   # v7.8: never expose exact sqft + beds/baths + ZIP together before UNDER_CONTRACT
 MAX_JPEG = 250_000
 MAX_EDGE = 1280
 NUMERIC = re.compile(r"\d{1,8}(?:\.\d{1,2})?")
@@ -105,6 +106,12 @@ def market_label(deal):
 
 def summary(deal):
     rows = [market_label(deal)]
+    is_uc = deal.get("stage") == "UNDER_CONTRACT" or bool(deal.get("contract_executed"))
+    if HIDE_UNCONTRACTED_SPECS_V78 and not is_uc:
+        occupancy = str(deal.get("facts", {}).get("occupancy") or "").lower()
+        if occupancy in ("vacant", "occupied", "tenant-occupied", "owner-occupied"):
+            rows.append(occupancy.capitalize())
+        return " · ".join(rows)
     for label, value in (("Beds", deal.get("beds")), ("Sq ft", deal.get("sqft"))):
         if NUMERIC.fullmatch(str(value or "")):
             rows.append(f"{label} {float(value):g}")

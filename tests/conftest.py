@@ -612,7 +612,7 @@ def _pre_v75_defaults(request):
     """v7.5: the contract blast (uncapped e-mail + text buyer outreach on a signed deal, its own lane), the 25-buyer shortlist, the whole
     shortlist in an accepted / BUYER_HUNT deal's first wave and the warm-reply reserve. Older fixtures pin the v7.4 behavior;
     tests/test_v75_* run the new rules."""
-    if request.module.__name__.rpartition(".")[2].startswith(("test_v75_", "test_v76_", "test_v77_")):
+    if request.module.__name__.rpartition(".")[2].startswith(("test_v75_", "test_v76_", "test_v77_", "test_v78_")):
         yield
         return
     from engine import buyer_shortlist, contract_blast
@@ -640,7 +640,7 @@ def _pre_v76_defaults(request):
         yield
         mp.undo()
         return
-    if request.module.__name__.rpartition(".")[2].startswith("test_v77_"):
+    if request.module.__name__.rpartition(".")[2].startswith(("test_v77_", "test_v78_")):
         yield
         return
     from engine import (
@@ -675,7 +675,7 @@ def _pre_v76_defaults(request):
 @pytest.fixture(autouse=True, scope="module")
 def _pre_v77_defaults(request):
     """v7.7: pin new fallback/tier-1/drain/launch switches off for pre-v77 test suites; test_v77_* exercise them live."""
-    if request.module.__name__.rpartition(".")[2].startswith("test_v77_"):
+    if request.module.__name__.rpartition(".")[2].startswith(("test_v77_", "test_v78_")):
         yield
         return
     from engine import (
@@ -697,5 +697,60 @@ def _pre_v77_defaults(request):
     mp.setattr(deal_ledger, "PORTFOLIO_GOLD_ENABLED", False)
     mp.setattr(free_lead_sourcing, "BATCH_UW_COMPS_FALLBACK", False)
     mp.setattr(dispo_launch, "ENABLED", False)
+    yield
+    mp.undo()
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _pre_v78_defaults(request):
+    """v7.8: pin conversion-engine, shortlist priority, anti-circumvention, comps clamp, creative pivot & salvage switches off for pre-v78 suites."""
+    import sys
+    mod_name = request.module.__name__.rpartition(".")[2]
+    if mod_name.startswith("test_v78_"):
+        from scripts import national_autopilot as na
+        mp = pytest.MonkeyPatch()
+        mp.setenv("TOUCH3_CONVERSION_V78", "on")
+        mp.setattr(na, "TOUCH3_CONVERSION_V78", True)
+        mp.setattr(na, "BUYER_PRIORITY_V78", True)
+        yield
+        mp.undo()
+        return
+    from engine import (
+        agent_network, ai_negotiator, auto_negotiator, buyer_shortlist, deal_ledger,
+        deal_underwriting, free_lead_sourcing, outreach_policy, photo_packer,
+        salvage, sms_gateway, sms_negotiator, sms_transport,
+    )
+    from scripts import national_autopilot as na
+    mp = pytest.MonkeyPatch()
+    mp.setattr(buyer_shortlist, "CLEAR_SHORTLISTS_24H", False)
+    mp.setattr(sms_transport, "BUYER_SMS_PRIORITY_V78", False)
+    mp.setattr(na, "BUYER_PRIORITY_V78", False)
+    mp.setattr(na, "PITCHES_PER_CYCLE", 5)
+    mp.setenv("TOUCH3_CONVERSION_V78", "off")
+    mp.setattr(na, "TOUCH3_CONVERSION_V78", False)
+    if "national_autopilot" in sys.modules:
+        mod_na = sys.modules["national_autopilot"]
+        mp.setattr(mod_na, "BUYER_PRIORITY_V78", False)
+        mp.setattr(mod_na, "PITCHES_PER_CYCLE", 5)
+        mp.setattr(mod_na, "TOUCH3_CONVERSION_V78", False)
+    mp.setattr(outreach_policy, "INDIANA_BELOW_SIGNATURE", False)
+    mp.setattr(outreach_policy, "MLS_SPEC_GUARD_V78", False)
+    mp.setattr(photo_packer, "HIDE_UNCONTRACTED_SPECS_V78", False)
+    mp.setattr(free_lead_sourcing, "TOUCH1_CONVERSION_V78", False)
+    mp.setattr(free_lead_sourcing, "DEFAULT_CONTACT_LOOKUPS", 12)
+    mp.setattr(free_lead_sourcing, "GEMINI_CONTACT_LOOKUPS_V78", False)
+    mp.setattr(sms_gateway, "BUYER_OPTIN_V78", False)
+    mp.setattr(sms_negotiator, "CONTRACT_COPY_V78", False)
+    mp.setattr(sms_negotiator, "BUYER_OPTIN_V78", False)
+    mp.setattr(sms_negotiator, "WALKTHROUGH_NO_GHOST_V78", False)
+    mp.setattr(sms_negotiator, "MLS_ANTI_CIRC_V78", False)
+    mp.setattr(sms_negotiator, "CREATIVE_NOVATION_PIVOT_V78", False)
+    mp.setattr(ai_negotiator, "CREATIVE_NOVATION_PIVOT_V78", False)
+    mp.setattr(ai_negotiator, "WALKTHROUGH_NO_GHOST_V78", False)
+    mp.setattr(deal_underwriting, "COMPS_CLAMP_V78", False)
+    mp.setattr(deal_ledger, "COMPS_CLAMP_V78", False)
+    mp.setattr(auto_negotiator, "SALVAGE_DRAIN_V78", False)
+    mp.setattr(salvage, "SALVAGE_NEXT_STEP_V78", False)
+    mp.setattr(agent_network, "ENABLED", False)
     yield
     mp.undo()
