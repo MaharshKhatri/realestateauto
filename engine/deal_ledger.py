@@ -506,6 +506,21 @@ _NOT_REVIVE = re.compile(r"\b(?:not interested|no thanks?|no thank you|stop|remo
                          r"leave (?:me|us) alone|sold|closed|under contract|accepted (?:an|another) offer)\b", re.I)
 
 
+PORTFOLIO_GOLD_ENABLED = True
+
+
+def is_portfolio_gold(text):
+    """v7.7: True when a seller/agent thread mentions portfolio/multiple properties/package/bulk/divest/liquidating."""
+    s = str(text or "")
+    if not s:
+        return False
+    if re.search(r"\b(?:portfolio|multiple\s+(?:properties|homes|houses|listings|deals)|bulk\s+(?:sale|deal|buy|sell|properties|portfolio)|divest\w*|liquidat\w*)\b", s, re.I):
+        return True
+    if re.search(r"\bpackage\b", s, re.I) and not re.search(r"\b(?:welcome|compensation|benefits|delivery|ups|fedex|tracking|closing|title)\s+package\b", s, re.I):
+        return True
+    return False
+
+
 def revivable(deal: dict, text: str) -> bool:
     """A positive new message on a DEAD deal reopens it, unless the deal died for a reason no message can undo (no wholesalers, an opt-out
     or suppression, our own inspection cancellation, an operator mark) or the message itself is a stop, hostile or another dead word."""
@@ -553,6 +568,12 @@ def apply_message(deal, *, who, role, text, message_id, now, thread=None, author
         deal["last_seller_at"] = now.isoformat()
         deal["last_said"] = re.sub(r"\s+", " ", text).strip()[:160]          # v5.6: for the money call sheet
         f.update(facts(text))
+        if PORTFOLIO_GOLD_ENABLED and is_portfolio_gold(text):
+            deal["portfolio_gold"] = True
+            deal.setdefault("portfolio_gold_at", now.isoformat())
+            tags = deal.setdefault("tags", [])
+            if "PORTFOLIO_GOLD" not in tags:
+                tags.append("PORTFOLIO_GOLD")
         from engine import money_safety                                   # v5.8: assignment refusals and acceptances
         if money_safety.forbids_assignment(text):
             deal.update(no_assignment=True, no_assignment_words=text[:300])
@@ -590,7 +611,13 @@ def apply_message(deal, *, who, role, text, message_id, now, thread=None, author
         else:
             stage = ("WALKTHROUGH_OPEN" if f.get("walkthrough_access") else "FLOOR_CONFIRMED" if f.get("price_floor") else "CONDITION_KNOWN" if f else "INQUIRY")
             deal["stage"] = max((prior, stage), key=STAGES.index)
-        deal["priority"] = 0 if f.get("walkthrough_access") or f.get("price_floor") else 1
+        deal["priority"] = 0 if (f.get("walkthrough_access") or f.get("price_floor") or deal.get("portfolio_gold")) else 1
+        if deal.get("stage") == "UNDER_CONTRACT" or deal.get("contract_executed"):
+            try:
+                from engine import dispo_launch
+                dispo_launch.ensure_launch_pack(deal.get("id", ""), deal, now=now)
+            except Exception:  # noqa: BLE001
+                LOGGER.warning("dispo_launch pack failed on apply_message", exc_info=True)
     else:
         b = participants.setdefault(who, {"contact": who})
         b["thread"] = thread or b.get("thread", {})
@@ -691,4 +718,11 @@ def upsert(street, state, now, **fields):
                 d[name] = value
         d["seeded"] = True
         d["ev"] = score(d, now)
+        snapshot = dict(d) if (d.get("stage") == "UNDER_CONTRACT" or d.get("contract_executed")) else None
+    if snapshot:
+        try:
+            from engine import dispo_launch
+            dispo_launch.ensure_launch_pack(key, snapshot, now=now)
+        except Exception:  # noqa: BLE001
+            LOGGER.warning("dispo_launch pack failed on upsert", exc_info=True)
     return key

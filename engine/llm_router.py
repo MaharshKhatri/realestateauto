@@ -384,10 +384,16 @@ class Gemini:
         self.allowed = frozenset({DataClass.PUBLIC, DataClass.CONTACT}) if paid else frozenset({DataClass.PUBLIC})
         self.key_name = "GEMINI_PAID_API_KEY" if paid else "GEMINI_API_KEY"
 
+    def effective_key(self) -> str:
+        k = _env_key(self.key_name)
+        if not k and self.paid and PAID_TIER1_ALIAS and ac.gemini_paid_tier1():
+            return _env_key("GEMINI_API_KEY")
+        return k
+
     def configured(self) -> bool:
-        if self.paid and not _on("LLM_GEMINI_PAID"):
+        if self.paid and not (_on("LLM_GEMINI_PAID") or (PAID_TIER1_ALIAS and ac.gemini_paid_tier1())):
             return False
-        return bool(_env_key(self.key_name))
+        return bool(self.effective_key())
 
     def call(self, req: Request, model: str, transport: HttpPost | None = None) -> ac.Result:
         key = _env_key(self.key_name)
@@ -502,15 +508,23 @@ def groq_model() -> str:
 # Each route: an ordered list of (provider, model). "haiku" / "sonnet" resolve to Claude ids ("sonnet" only where anthropic_client.model_chain allows
 # it), "flash" to the Gemini model, "gpt-oss" to the Groq model. A step whose provider is not allowed for the payload's data class is skipped.
 FREE_FIRST_NORMAL = True
-FREE_ROUTES = frozenset({"classify", "listing_text", "comp_check", "brain_digest"})
+FREE_ROUTES = frozenset({"classify", "listing_text", "comp_check", "brain_digest", "triage", "followup_lean"})
+PAID_TIER1_ALIAS = os.environ.get("LLM_GEMINI_PAID_ALIAS", "on").strip().lower() not in ("0", "off", "false", "no")
+PAID_TIER1_NONCLOSING_ROUTES = os.environ.get("LLM_PAID_NONCLOSING_ROUTES", "on").strip().lower() not in ("0", "off", "false", "no")
+NONCLOSING_PAID_GEMINI_JOBS = frozenset({
+    "classify", "triage", "inbound_triage", "listing_text", "comp_check", "brain_digest",
+    "extract", "followup_lean", "routine_followup", "standard_followup",
+})
 
 ROUTES: dict[str, list[tuple[str, str]]] = {
     "reply":         [("template", ""), ("anthropic", "haiku"), ("anthropic", "sonnet")],
-    "classify":      [("gemini_free", "flash"), ("groq", "gpt-oss"), ("anthropic", "haiku"), ("gemini_paid", "flash")],
-    "listing_text":  [("gemini_free", "flash"), ("groq", "gpt-oss"), ("anthropic", "haiku")],
-    "comp_check":    [("gemini_free", "flash"), ("groq", "gpt-oss"), ("anthropic", "haiku")],
+    "classify":      [("gemini_free", "flash"), ("groq", "gpt-oss"), ("gemini_paid", "flash"), ("anthropic", "haiku")],
+    "listing_text":  [("gemini_free", "flash"), ("groq", "gpt-oss"), ("gemini_paid", "flash"), ("anthropic", "haiku")],
+    "comp_check":    [("gemini_free", "flash"), ("groq", "gpt-oss"), ("gemini_paid", "flash"), ("anthropic", "haiku")],
     "photo":         [("anthropic", "haiku")],
-    "brain_digest":  [("gemini_free", "flash"), ("groq", "gpt-oss"), ("anthropic", "haiku")],
+    "brain_digest":  [("gemini_free", "flash"), ("groq", "gpt-oss"), ("gemini_paid", "flash"), ("anthropic", "haiku")],
+    "triage":        [("gemini_free", "flash"), ("groq", "gpt-oss"), ("gemini_paid", "flash"), ("anthropic", "haiku")],
+    "followup_lean": [("gemini_paid", "flash"), ("groq", "gpt-oss"), ("anthropic", "haiku")],
     "audit":         [("anthropic", "haiku")],
     "packet":        [("anthropic", "sonnet")],
     "web_research":  [("anthropic", "haiku")],
@@ -518,7 +532,8 @@ ROUTES: dict[str, list[tuple[str, str]]] = {
 REPLY_ROUTES = frozenset({"reply"})
 JOB_ROUTE: dict[str, str] = {
     "reply_brain": "reply", "negotiate": "reply", "sms_negotiator": "reply", "priced_reply": "reply", "redraft": "reply",
-    "inbound_triage": "classify", "ceo-extract": "classify", "extract": "classify",
+    "inbound_triage": "classify", "ceo-extract": "classify", "extract": "classify", "triage": "triage",
+    "followup_lean": "followup_lean", "routine_followup": "followup_lean", "standard_followup": "followup_lean",
     "listing_text": "listing_text", "mi_underwrite_text": "listing_text", "research": "listing_text",
     "comp_check": "comp_check",
     "inbound_media": "photo", "buyer_photo_privacy": "photo", "photo_condition": "photo", "mi_auto_underwrite": "photo",
@@ -627,8 +642,25 @@ def call(*, job: str, group: str, system: Any, messages: list[dict[str, Any]], m
         prov = PROVIDERS.get(force_provider)
         if prov is None:
             raise ac.ApiError(f"unknown provider {force_provider}", kind="no_provider")
-        if cls not in prov.allowed:
+        paid_deal_ok = (
+            force_provider == "gemini_paid"
+            and PAID_TIER1_NONCLOSING_ROUTES
+            and ac.gemini_paid_tier1()
+            and cls == DataClass.DEAL
+            and job in NONCLOSING_PAID_GEMINI_JOBS
+        )
+        if cls not in prov.allowed and not paid_deal_ok:
             raise DataClassRefused(f"{cls.name} data may not go to {force_provider}", kind="data_class")
+        if force_provider == "gemini_paid" and PAID_TIER1_ALIAS and ac.gemini_paid_tier1() and ac.gemini_paid_room(now) <= 0:
+            raise ac.BudgetExceeded("Gemini Paid Tier 1 monthly cap reached", kind="daily_cap")
+        active_prov = prov
+        if force_provider == "gemini_paid" and PAID_TIER1_ALIAS and not _env_key("GEMINI_PAID_API_KEY") and ac.gemini_paid_tier1():
+            active_prov = Gemini(paid=True)
+            active_prov.key_name = "GEMINI_API_KEY"
+        model_id = force_model or (gemini_model() if force_provider.startswith("gemini") else groq_model() if force_provider == "groq" else ac.HAIKU)
+        res = _validated(active_prov.call(req, model_id, transports.get(force_provider)), _check(force_provider, schema, validate))
+        res.provider = force_provider  # type: ignore[attr-defined]
+        return res
         model = force_model or {"anthropic": ac.HAIKU, "groq": groq_model()}.get(force_provider, gemini_model())
         res = _validated(prov.call(req, model, transports.get(force_provider)), _check(force_provider, schema, validate))
         res.provider = force_provider                                # type: ignore[attr-defined]
@@ -645,17 +677,28 @@ def call(*, job: str, group: str, system: Any, messages: list[dict[str, Any]], m
                 return _template_result(body)
             continue
         prov = PROVIDERS[provider]
-        if cls not in prov.allowed:
+        paid_deal_ok = (
+            provider == "gemini_paid"
+            and PAID_TIER1_NONCLOSING_ROUTES
+            and ac.gemini_paid_tier1()
+            and cls == DataClass.DEAL
+            and job in NONCLOSING_PAID_GEMINI_JOBS
+        )
+        if cls not in prov.allowed and not paid_deal_ok:
             last = DataClassRefused(f"{cls.name} data may not go to {provider}", kind="data_class")
             continue
         if route in REPLY_ROUTES and provider != "anthropic" and not reply_provider_ok(provider):
-            continue
+            if not (PAID_TIER1_NONCLOSING_ROUTES and job in NONCLOSING_PAID_GEMINI_JOBS and ac.model_policy() == "lean"):
+                continue
         if tools and provider != "anthropic":
             continue                                                 # server tools (web search) exist only on Claude
         if provider != "anthropic" and _flatten(system, messages)[1]:
             continue                                                 # images / documents: Claude only
         if not prov.configured():
             last = ac.NoKey(f"{provider} not configured", kind="no_key")
+            continue
+        if provider == "gemini_paid" and PAID_TIER1_ALIAS and ac.gemini_paid_room(now) <= 0:
+            last = ac.BudgetExceeded("Gemini Paid Tier 1 monthly cap reached", kind="daily_cap")
             continue
         if breaker_open(provider, now):
             last = ac.ApiError(f"{provider} skipped (3 failures in a row)", kind="breaker")
@@ -664,8 +707,15 @@ def call(*, job: str, group: str, system: Any, messages: list[dict[str, Any]], m
             last = ac.ApiError(f"{provider} at 85% of its daily request limit", kind="quota")
             continue
         try:
-            res = _validated(prov.call(req, model, transports.get(provider)), _check(provider, schema, validate))
-        except ac.BudgetExceeded:
+            active_prov = prov
+            if provider == "gemini_paid" and PAID_TIER1_ALIAS and not _env_key("GEMINI_PAID_API_KEY") and ac.gemini_paid_tier1():
+                active_prov = Gemini(paid=True)
+                active_prov.key_name = "GEMINI_API_KEY"
+            res = _validated(active_prov.call(req, model, transports.get(provider)), _check(provider, schema, validate))
+        except ac.BudgetExceeded as exc:
+            if provider == "gemini_paid":
+                last = exc
+                continue
             raise                                                    # Anthropic's budget: the caller's held-reply / template path
         except ac.NoKey as exc:
             last = exc
@@ -687,6 +737,58 @@ def call(*, job: str, group: str, system: Any, messages: list[dict[str, Any]], m
                 spend_alerts(now)
         return res
     raise last or ac.ApiError("no provider could take this call", kind="no_provider")
+
+
+def gemini_search_grounding(prompt: str, *, system: str = "", model: str | None = None, max_tokens: int = 700,
+                            now: datetime | None = None, transport: Any = None, group: str = "enrichment",
+                            job: str = "contact_grounding", timeout: float = 25.0) -> dict[str, Any]:
+    """Paid Tier 1 Gemini Google Search Grounding (PUBLIC search queries only) capped at $9/mo."""
+    now = now or datetime.now(timezone.utc)
+    key = _env_key("GEMINI_PAID_API_KEY") or _env_key("GEMINI_API_KEY")
+    if not key:
+        raise ac.NoKey("Gemini API key not configured", kind="no_key")
+    if not (_on("LLM_GEMINI_PAID") or ac.gemini_paid_tier1()):
+        raise ac.NoKey("Gemini Paid Tier 1 not enabled", kind="no_key")
+    if ac.gemini_paid_room(now) <= 0:
+        raise ac.BudgetExceeded("Gemini Paid Tier 1 monthly cap ($9.00) reached", kind="daily_cap")
+    use_model = model or gemini_model()
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{use_model}:generateContent"
+    payload: dict[str, Any] = {
+        "contents": [{"role": "user", "parts": [{"text": prompt[:6000]}]}],
+        "tools": [{"google_search": {}}],
+        "generationConfig": {"maxOutputTokens": max_tokens},
+    }
+    if system.strip():
+        payload["systemInstruction"] = {"parts": [{"text": system[:3000]}]}
+    post = transport or http_post
+    status, _hdrs, raw_bytes = post(
+        url,
+        {"Content-Type": "application/json", "x-goog-api-key": key},
+        json.dumps(payload).encode("utf-8"),
+        timeout,
+    )
+    if status == 429:
+        raise ac.ApiError("Gemini search grounding rate limited", status=status, kind="rate_limited", retryable=True)
+    if status >= 400:
+        raise ac.ApiError(f"Gemini search grounding HTTP {status}", status=status, kind="http", retryable=status >= 500)
+    data = json.loads(raw_bytes.decode("utf-8"))
+    cand = ((data.get("candidates") or [{}])[0]) or {}
+    parts = ((cand.get("content") or {}).get("parts") or [])
+    text = "\n".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
+    meta = cand.get("groundingMetadata") or {}
+    chunks = []
+    for ch in meta.get("groundingChunks") or []:
+        web = ch.get("web") if isinstance(ch, dict) else None
+        if isinstance(web, dict) and web.get("uri"):
+            chunks.append({"uri": str(web["uri"]), "title": str(web.get("title") or "")})
+    usage_meta = data.get("usageMetadata") or {}
+    in_tok = int(usage_meta.get("promptTokenCount") or 0)
+    out_tok = int(usage_meta.get("candidatesTokenCount") or 0) + int(usage_meta.get("thoughtsTokenCount") or 0)
+    p_in, p_out = gemini_paid_price(now)
+    cost = round((in_tok / 1_000_000.0) * p_in + (out_tok / 1_000_000.0) * p_out + 0.002, 6)
+    usage = {"input_tokens": in_tok, "output_tokens": out_tok}
+    ac.book_provider_spend("gemini_paid", use_model, group, job, cost=cost, usage=usage, note="google_search_grounding", now=now)
+    return {"text": text, "chunks": chunks, "queries": list(meta.get("webSearchQueries") or []), "usage": usage, "cost": cost, "model": use_model}
 
 
 # -- once-a-day spend alerts ---------------------------------------------------------------------------------------------------------------

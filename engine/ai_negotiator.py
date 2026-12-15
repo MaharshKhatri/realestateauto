@@ -603,9 +603,12 @@ def call_model(facts: dict[str, Any], history: list[dict[str, str]], inb: an.Inb
     when = (now or datetime.now(timezone.utc)).astimezone(ac.ET)
     stage = str((deal or {}).get("stage") or "").upper()
     high_value = (live_session or priced or stage in ("UNDER_CONTRACT", "FLOOR_CONFIRMED", "WALKTHROUGH_BOOKED")
-                  or bool((deal or {}).get("offer_engaged")))
+                  or bool((deal or {}).get("offer_engaged")) or bool((deal or {}).get("portfolio_gold")))
     chain = (ac.OPUS, ac.SONNET) if (ac.model_policy() == "normal" and when < ac.CREDITS_EXPIRE and high_value) else (LLM_MODEL,)
-    return llm_router.call(job="negotiate", group="negotiator", system=system,
+    use_job = ("followup_lean" if (llm_router.PAID_TIER1_NONCLOSING_ROUTES and ac.model_policy() == "lean"
+                                   and ac.gemini_paid_tier1() and not high_value and stage not in ("UNDER_CONTRACT", "ASSIGNED_CLOSED"))
+               else "negotiate")
+    return llm_router.call(job=use_job, group="negotiator", system=system,
                            messages=[{"role": "user", "content": user_payload(facts, history[-(llm_router.LEAN_HISTORY + 1):] if lean else history, inb, core)}],
                            max_tokens=LEAN_DECISION_TOKENS if lean else MAX_TOKENS, schema=spec.DECISION_SCHEMA, effort="low" if lean else EFFORT,
                            transport=transport, now=now, deal=deal, priced=bool(priced or high_value), legacy=chain, data_class=llm_router.DataClass.DEAL,
@@ -2083,6 +2086,28 @@ def _handle(inb: an.Inbound, rec: dict[str, Any], verdict: an.Verdict, *, io: An
         }, **deal_ledger.facts(core)}}
         c.evidence = [core, str(c.item), *(str(row.get("text") or "") for row in c.deal.get("media", {}).values())]
         c.evidence.extend(m.get("text", "") for m in c.history)
+        if deal_ledger.PORTFOLIO_GOLD_ENABLED and c.track != "buyer_partner" and (deal_ledger.is_portfolio_gold(core) or c.deal.get("portfolio_gold")):
+            c.deal["portfolio_gold"] = True
+            tags = c.deal.setdefault("tags", [])
+            if "PORTFOLIO_GOLD" not in tags:
+                tags.append("PORTFOLIO_GOLD")
+            key_pg = deal_ledger.identifier(c.street, c.state) if c.street else ""
+            if key_pg and key_pg in deal_ledger.doc()["deals"]:
+                from engine import desk_state
+                with desk_state.edit(deal_ledger.path(), {"deals": {}}) as doc_pg:
+                    dp = doc_pg["deals"].get(key_pg)
+                    if dp is not None:
+                        dp["portfolio_gold"] = True
+                        dp["priority"] = 0
+                        dp.setdefault("portfolio_gold_at", now.isoformat())
+                        if "PORTFOLIO_GOLD" not in dp.setdefault("tags", []):
+                            dp["tags"].append("PORTFOLIO_GOLD")
+            alerted = st.setdefault("portfolio_gold_alerted", {})
+            alert_k = key_pg or key
+            if alert_k not in alerted:
+                alerted[alert_k] = na.utc_iso(now)
+                alert_operator(io, "[PORTFOLIO-GOLD] " + (c.street or inb.subject),
+                               f"PORTFOLIO_GOLD detected on {inb.mailbox} from {inb.sender}:\n{core[:600]}")
         if live and c.track == "seller_agent" and deal_ledger.REFUSES.search(core) and deal_ledger.CALL.search(core):
             value = c.deal.get("underwriting") or {}
             fee = _num(value.get("net_spread") or c.deal.get("expected_spread")) or 0

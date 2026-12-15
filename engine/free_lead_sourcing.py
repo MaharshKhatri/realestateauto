@@ -4500,17 +4500,29 @@ def lookup_retry_days(res: dict[str, Any], *, verifier_failed: bool = False) -> 
     return LOOKUP_RETRY_DAYS
 
 
+def _lookup_gemini_enabled() -> bool:
+    try:
+        from engine import contact_enrichment as ce
+        return bool(getattr(ce, "GEMINI_SEARCH_FALLBACK", False))
+    except Exception:                                           # noqa: BLE001
+        return False
+
+
 def _remember_lookup(c: dict[str, Any], res: dict[str, Any], now: datetime, *, verifier_failed: bool) -> None:
     """Record this lookup in the ledger (state/, mode 600, like the provider answers cached there): a SAFE address it found, with where it
     was found, stands LOOKUP_RETRY_DAYS (a later run uses it again, verified again, instead of paying for the same lookup); "none" stands
     lookup_retry_days. Never raises (an unwritable ledger only means the next run may look again)."""
     found = _usable_address(str(res.get("email") or ""))
+    reasons = [str(r) for r in (res.get("reasons") or ())]
+    gem_done = any(r.startswith("gemini_grounded") for r in reasons) or "gemini_paid" in (res.get("spent") or {})
     if found and res.get("verdict") == SAFE:
         memo: dict[str, Any] = {"outcome": "found", "retry_days": LOOKUP_RETRY_DAYS, "email": found,
                                 "source": str(res.get("source") or ""), "evidence_url": str(res.get("evidence_url") or ""),
-                                "found_at": _aware(now).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+                                "found_at": _aware(now).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                **({"gemini_grounded": True} if gem_done else {})}
     else:
-        memo = {"outcome": "none", "retry_days": lookup_retry_days(res, verifier_failed=verifier_failed)}
+        memo = {"outcome": "none", "retry_days": lookup_retry_days(res, verifier_failed=verifier_failed),
+                **({"gemini_grounded": True} if gem_done else {})}
     with contextlib.suppress(sqlite3.Error, OSError):
         _store(_lookup_memo_key(c), memo, now)
 
@@ -4665,6 +4677,48 @@ def _has_stale_or_cut_signal(c: dict[str, Any]) -> bool:
     return bool(c.get("price_cut") or dom >= 90)
 
 
+BATCH_UW_COMPS_FALLBACK = True
+
+
+def _batch_uw_fallback(c: dict[str, Any], pdata: dict[str, Any] | None) -> tuple[str, dict[str, Any] | None]:
+    """v7.7: When SoldComps returns needs_comps, check permanent Batch Job A underwriting in lead_sourcing_cache."""
+    if not BATCH_UW_COMPS_FALLBACK:
+        return "needs_comps", None
+    st = _na().normalize_street(c.get("street"))
+    zp = _zip5(c.get("zip"))
+    if not st:
+        return "needs_comps", None
+    hit = _cached(f"batch_uw:v1:{st}|{zp}")
+    if not isinstance(hit, dict):
+        return "needs_comps", None
+    if str(hit.get("classification") or "").lower() in ("turnkey", "retail"):
+        return "not_viable", {"viable": False, "reason": "retail_batch_a", "arv": _num(hit.get("arv")),
+                              "arv_source": "anthropic_batch_job_a", "avm_as_is": _num(c.get("estimated_value")),
+                              "notes": [str(hit.get("summary") or "classified turnkey/retail by Batch Job A")]}
+    arv = _num(hit.get("arv"))
+    ask = _num(c.get("ask"))
+    if not arv or arv <= 0 or not ask or ask <= 0:
+        return "needs_comps", None
+    rehab_val = _num(hit.get("rehab_estimate")) or float(estimate_rehab(c.get("sqft"), c.get("description"), units=1)["rehab"])
+    fmr = (pdata or {}).get("fmr") or {}
+    parcel = (pdata or {}).get("parcel") or {}
+    velocity = (pdata or {}).get("velocity") or {}
+    try:
+        uw = _dual_exit(arv=float(arv), rehab=float(rehab_val), ask=float(ask), state=c["state"], county=c.get("county") or None,
+                        units=1, beds=int(_num(c.get("beds") or parcel.get("beds")) or 0) or None,
+                        fmr_rents=fmr.get("rents") if isinstance(fmr.get("rents"), dict) else None,
+                        annual_taxes=_num(parcel.get("annual_taxes")), flood=(pdata or {}).get("flood") or None,
+                        velocity_haircut_pct=float(_num(velocity.get("haircut_pct")) or 0.0))
+    except Exception:  # noqa: BLE001
+        return "needs_comps", None
+    if not isinstance(uw, dict):
+        return "needs_comps", None
+    uw = {**uw, "arv": float(arv), "arv_source": "anthropic_batch_job_a", "rehab": float(rehab_val),
+          "rehab_tier": hit.get("rehab_tier"), "notes": [str(hit.get("summary") or "Batch Job A underwriting")]}
+    ok_flag, uw = _outreach_viable(c, uw, pdata, float(rehab_val))
+    return ("ok" if ok_flag else "not_viable"), uw
+
+
 def _underwrite(c: dict[str, Any], pdata: dict[str, Any] | None, *, sold: SoldComps | None = None,
                 today: date | None = None) -> tuple[str, dict[str, Any] | None]:
     """("ok", underwriting) | ("needs_comps", None) | ("not_viable", underwriting) | ("error", None).
@@ -4697,10 +4751,10 @@ def _underwrite(c: dict[str, Any], pdata: dict[str, Any] | None, *, sold: SoldCo
     subject = {"sqft": sqft, "units": units, "lat": lat, "lon": lon, "ask": c.get("ask"), "street": c.get("street"), "zip": c.get("zip"),
                "state": c.get("state"), "year_built": c.get("year_built") or parcel.get("year_built"), "property_id": c.get("property_id")}
     if sold is None or _subject_problem(subject):
-        return "needs_comps", None
+        return _batch_uw_fallback(c, pdata)
     comps = sold.value(subject, c.get("market"), today=today or datetime.now(ET).date())
     if comps["arv"] is None or "ask_multiple" in comps["caps"]:
-        return "needs_comps", None
+        return _batch_uw_fallback(c, pdata)
     arv = float(comps["arv"])
     try:
         rehab = estimate_rehab(sqft, c.get("description"), units=units)
@@ -5401,13 +5455,12 @@ def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bo
                 counts["contact_lookup_skipped_dry"] = counts.get("contact_lookup_skipped_dry", 0) + 1
             elif (FREE_CONTACT_FALLBACK and lookups["made"] >= lookup_cap and lookups.get("free", 0) < FREE_LOOKUPS_PER_REFILL
                   and not flags["verifier_down"] and not verifier_down()
-                  and (_office_domain(c) or roster_domains_for(c, now))
+                  and (_office_domain(c) or roster_domains_for(c, now) or _lookup_gemini_enabled())
                   and not (deadline is not None and deadline - time.monotonic() < CONTACT_LOOKUP_MIN_SECONDS)):
-                # v7.0c: the paid lookups are spent: the free roster step only. Nothing is remembered when it finds nothing, so a paid
-                # lookup can still run on a later day.
+                # v7.0c / v7.7: once paid search cap is reached, allow free roster + Paid Tier 1 Gemini search grounding fallback.
                 lookups["free"] = lookups.get("free", 0) + 1
                 counts["contact_lookups_free"] = counts.get("contact_lookups_free", 0) + 1
-                res = find_agent_contact(c, exclude=lookup_exclusions(to0, verdict, seen), now=now, free_only=True)
+                res = find_agent_contact(c, exclude=lookup_exclusions(to0, verdict, seen), now=now, free_only=(not _lookup_gemini_enabled()))
                 if res.get("verdict") == SAFE:
                     _remember_lookup(c, res, now, verifier_failed=False)
                     counts["contact_found_free"] = counts.get("contact_found_free", 0) + 1
@@ -5428,7 +5481,7 @@ def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bo
                 flags["verifier_down"] = True
                 seen["streets"].add(st_key)
                 return "verifier_unavailable"
-            elif memo is not None:                              # looked up in its retry window, nothing found: a repeat would pay for nothing
+            elif memo is not None and not (_lookup_gemini_enabled() and not memo.get("gemini_grounded")):
                 counts["contact_lookup_skipped_recent"] = counts.get("contact_lookup_skipped_recent", 0) + 1
             else:
                 lookups["made"] += 1

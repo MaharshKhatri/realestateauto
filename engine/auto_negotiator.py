@@ -52,6 +52,7 @@ SHADOW_HOURS = 24                                                     # a shadow
 REPLY_CAP_24H = 50                                                    # replies one mailbox may send in a rolling 24 hours
 REPLY_GAP_SECONDS = 90                                                # spacing between this mailbox's outbound replies
 P0_P1_FAST_LANE = True                                                # v7.6: Priority 0 UC buyers & Priority 1 live-session replies bypass cold pacing
+WAKE_HOLD_BYPASS_WARM = True                                          # v7.7: wake settling pause only holds cold blasts, never live warm replies
 LOOKBACK_DAYS = 3
 BASELINE_HOURS = 336                                                  # first pass covers last 14 days
 AUTO_MAX_AGE_HOURS = 336                                              # threads up to 14 days old remain eligible for autonomous reply
@@ -1314,7 +1315,12 @@ def check_reply(inb: Inbound, body: str, *, rec: dict[str, Any] | None, io: Any,
         bad.append("their mailbox is full: backing off")
     if any(na.normalize_counterparty(i.get("recipient")) == na.normalize_counterparty(to) for i in na.outbox_unresolved()):
         bad.append("an earlier send to them is still unconfirmed (checking Gmail Sent): nothing more until it is settled")
-    if auto and na.wake_hold(st, now):
+    wake_exempt = WAKE_HOLD_BYPASS_WARM and (
+        clarification
+        or str(scenario or "").startswith(("AI_", "LIVE_", "CEO_"))
+        or (rec is not None and not rec.get("ambiguous"))
+    )
+    if auto and na.wake_hold(st, now) and not wake_exempt:
         bad.append("waking from sleep: automatic replies wait for the settling pause")
     if auto and rec is not None and rec.get("ambiguous") and not clarification:
         bad.append("it is not clear which house they mean: the operator answers")

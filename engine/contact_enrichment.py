@@ -99,6 +99,8 @@ CALL_SECONDS = 120.0        # one lookup's wall-clock budget
 MIN_STEP_SECONDS = 4.0      # a network step needs this much of it left
 TOLL_FREE = frozenset({"800", "833", "844", "855", "866", "877", "888"})
 TAVILY_FOR_AGENTS = True
+GEMINI_SEARCH_FALLBACK = os.environ.get("CONTACT_GEMINI_GROUNDING", "on").strip().lower() not in ("0", "off", "false", "no")
+DIRECT_HTTPX_FALLBACK = os.environ.get("CONTACT_DIRECT_HTTPX", "on").strip().lower() not in ("0", "off", "false", "no")
 CLOCK: Callable[[], float] = time.monotonic
 
 # -- where nothing is read from ---------------------------------------------------------------------------------------------------------
@@ -1166,6 +1168,89 @@ def _verify(email: str) -> str:
 # ======================================================================================================================================
 # search results
 # ======================================================================================================================================
+def _direct_httpx_page(run: "_Run", url: str) -> tuple[str, str] | None:
+    """v7.7 free lightweight direct httpx public brokerage/listing fetch when Jina/Firecrawl are exhausted.
+    Strictly honors url_problem (DENIED_DOMAINS + robots.txt) and caches 30 days. Never evades 401/403/429."""
+    if not DIRECT_HTTPX_FALLBACK or run.dry or not run.can_spend() or run.pages >= MAX_PAGES or url_problem(url):
+        return None
+    ck = "ce:httpx:" + url
+    hit = fls._cached(ck, run.now)
+    if isinstance(hit, dict):
+        if isinstance(hit.get("text"), str) and hit["text"]:
+            run.pages += 1
+            return hit["text"], "direct_httpx"
+        return None
+    try:
+        from engine import public_data_enricher as pde
+        import httpx
+
+        ok, why, _ = pde._robots_decision(url)
+        if not ok:
+            fls._store(ck, {"text": "", "code": f"robots:{why}"}, run.now)
+            run.note("httpx_robots")
+            return None
+        ua = getattr(fls, "GENERIC_UA", None) or "khatri-acquisitions-desk/1.0"
+        resp = httpx.get(url, headers={"User-Agent": ua}, timeout=run.timeout(10.0), follow_redirects=False)
+        if resp.status_code in REFUSED_STATUSES:
+            fls._store(ck, {"text": "", "code": f"http_{resp.status_code}"}, run.now)
+            run.note(f"httpx_{resp.status_code}")
+            return None
+        if resp.status_code != 200:
+            fls._store(ck, {"text": "", "code": f"http_{resp.status_code}"}, run.now)
+            return None
+        raw_html = str(resp.text or "")
+        cleaned = re.sub(r"(?is)<(script|style|noscript)[^>]*>.*?</\1>", " ", raw_html)
+        cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+        text = re.sub(r"\s+", " ", cleaned).strip()[:MAX_PAGE_CHARS]
+        fls._store(ck, {"text": text}, run.now)
+        if text:
+            run.pages += 1
+            run.note("direct_httpx")
+            return text, "direct_httpx"
+    except Exception as exc:                                       # noqa: BLE001
+        run.note(f"httpx_err:{type(exc).__name__}")
+    return None
+
+
+def _gemini_grounded_hits(run: "_Run", query: str, *, key_tag: str) -> tuple[list[tuple[str, str, str]], str]:
+    """Call Paid Tier 1 Gemini Google Search Grounding (cached 30d) when Serper/Tavily/Hunter are exhausted."""
+    if not GEMINI_SEARCH_FALLBACK or run.dry or not run.can_spend():
+        return [], ""
+    ck = "ce:gem:" + key_tag
+    hit = fls._cached(ck, run.now)
+    if isinstance(hit, dict) and "text" in hit:
+        run.note("gemini_grounded_cache")
+        return [tuple(h) for h in hit.get("hits") or [] if isinstance(h, (list, tuple)) and len(h) == 3], str(hit.get("text") or "")
+    try:
+        from engine import llm_router
+
+        sys_p = ("Find the official brokerage, company, or agent directory page and any publicly listed business email or direct phone. "
+                 "Return concise factual text with exact emails, phone numbers, and official URLs. Exclude social media or people-search sites.")
+        res = llm_router.gemini_search_grounding(query, system=sys_p, now=run.now, group="enrichment", job="contact_grounding", max_tokens=500)
+        text = str(res.get("text") or "")
+        raw_hits: list[tuple[str, str, str]] = []
+        for ch in res.get("chunks") or []:
+            u = str(ch.get("uri") or "")
+            if u and not url_problem(u):
+                raw_hits.append((u, str(ch.get("title") or ""), text[:500]))
+        for m in re.finditer(r"https?://[^\s)\"'>]+", text):
+            u = m.group(0).rstrip(".,;:")
+            if not url_problem(u) and all(h[0] != u for h in raw_hits):
+                raw_hits.append((u, "", text[:500]))
+        fls._store(ck, {"text": text, "hits": [list(h) for h in raw_hits]}, run.now)
+        run.spent["gemini_paid"] = run.spent.get("gemini_paid", 0) + 1
+        run.note("gemini_grounded")
+        return raw_hits, text
+    except Exception as exc:                                       # noqa: BLE001
+        run.note(f"gemini_ground_err:{type(exc).__name__}")
+        return [], ""
+
+
+def _allow_domain_only(hits: list[tuple[str, str, str]]) -> list[tuple[str, str, str]]:
+    """Allowed hits sorted with custom company/brokerage domains first."""
+    return _allowed_hits(hits)
+
+
 def _hits(data: Any, source: str) -> list[tuple[str, str, str]]:
     """(url, title, text) of a Serper / Tavily answer."""
     if not isinstance(data, dict):
@@ -1329,6 +1414,16 @@ def _roster_pages(run: "_Run", office: str):
             yield url, text
 
 
+def _email_prob_agent(email: str, first: str, last: str, *, office: str = "", brk: str = "", site_url: str = "", text: str = "") -> str | None:
+    return person_email_problem(
+        email, first, last,
+        office_domain=office or "",
+        brokerage=brk or "",
+        site_domain=host_of(site_url) if site_url else "",
+        site_names_brokerage=_page_names(text, brk) if brk else False,
+    )
+
+
 def _agent(run: _Run, pool: _Pool, name: str, *, brokerage: str | None, office_domain: str | None, city: str | None, state: str | None,
            phone: str | None, want_email: bool, want_phone: bool | None, roster_domains: tuple[str, ...] = (),
            free_only: bool = False) -> None:
@@ -1416,7 +1511,7 @@ def _agent(run: _Run, pool: _Pool, name: str, *, brokerage: str | None, office_d
             break
         if _nothing_to_verify(pool, want_email, wants_phone):
             break
-        got = _page(run, url)
+        got = _page(run, url) or _direct_httpx_page(run, url)
         if not got:
             continue
         text, via = got
@@ -1429,6 +1524,39 @@ def _agent(run: _Run, pool: _Pool, name: str, *, brokerage: str | None, office_d
             pool.offer(cands, via)
         if wants_phone:
             pool.offer_phones(phones_near(text, _anchors(text, anchor, given), person=True), via, url)
+    if GEMINI_SEARCH_FALLBACK and not done() and not pool.safe:
+        gquery = " ".join(x for x in (f'"{person.strip()}"', f'"{brk}"' if brk else "", office or "", str(city or ""), str(state or ""), "real estate agent email") if x)
+        ghits, gtext = _gemini_grounded_hits(run, gquery, key_tag=f"agent:{first}:{last}:{office or brk}:{city}:{state}")
+        gcands, gpages_ranked = _agent_hits(ghits, first, last, office or "", brk or "", city, pref)
+        gpages = [u for _, u in gpages_ranked]
+        for url, title, snippet in ghits:
+            if url not in gpages and ((office and _on(host_of(url), office)) or any(t in host_of(url) for t in (first, last)) or brokerage_domain(host_of(url), brk, office)):
+                gpages.append(url)
+        if not gcands and gtext and (brk or office) and (not brk or _page_names(gtext, brk) or (office and office in gtext.lower())):
+            ev_url = gpages[0] if gpages else (f"https://{office}/" if office else "")
+            if ev_url and not url_problem(ev_url):
+                for e in emails_in(gtext):
+                    if _email_prob_agent(e, first, last, office=office or "", brk=brk or "", site_url=ev_url, text=gtext) is None:
+                        gcands.append((pref(e), e, ev_url))
+        if want_email and gcands:
+            pool.offer(gcands, "gemini_grounded", reserve=_page_reserve(run, bool(gpages)))
+        for url in dict.fromkeys(gpages):
+            if done() or run.pages >= MAX_PAGES:
+                break
+            if _nothing_to_verify(pool, want_email, wants_phone):
+                break
+            got = _page(run, url) or _direct_httpx_page(run, url)
+            if not got:
+                continue
+            text, via = got
+            own = agent_site_kind(url, first, last, office_domain=office, brokerage=brk) == "agent_site"
+            names_brk = own and bool(brk) and _page_names(text, brk)
+            if want_email:
+                pool.offer([(pref(e), e, url) for e in emails_in(text)
+                            if person_email_problem(e, first, last, office_domain=office, brokerage=brk,
+                                                    site_domain=base_domain(host_of(url)) if own else "", site_names_brokerage=names_brk) is None], via)
+            if wants_phone:
+                pool.offer_phones(phones_near(text, _anchors(text, anchor, given), person=True), via, url)
     pool.flush()                                                    # the pages had their turn: what waited gets what is left
     if not pool.best and not pool.phone:
         run.note("no_candidates")
@@ -1595,7 +1723,7 @@ def _company(run: _Run, pool: _Pool, company: str, *, person: str | None, domain
             break
         if _nothing_to_verify(pool, want_email, want_phone):
             break
-        got = _page(run, url)
+        got = _page(run, url) or _direct_httpx_page(run, url)
         if not got:
             continue
         text, via = got
@@ -1604,6 +1732,45 @@ def _company(run: _Run, pool: _Pool, company: str, *, person: str | None, domain
                         if company_email_problem(e, company_domain=cdom, on_company_site=True) is None], via)
         if want_phone:
             pool.offer_phones(phones_near(text, _anchors(text, anchors), person=False), via, url)
+    if GEMINI_SEARCH_FALLBACK and not done() and not pool.safe:
+        gquery = " ".join(x for x in (f'"{shown}"', cdom or "", str(city or ""), str(state or ""), "official website contact email phone") if x)
+        ghits, gtext = _gemini_grounded_hits(run, gquery, key_tag=f"co:{shown}:{cdom}:{city}:{state}")
+        if not cdom:
+            found = discover_company_domain(ghits, name, city=city, state=state)
+            if found:
+                cdom = found[0]
+                run.note("domain_discovered")
+        gcands: list[tuple[int, str, str]] = []
+        gpages: list[str] = []
+        for url, title, snippet in ghits:
+            on_site = bool(cdom) and _on(host_of(url), cdom)
+            for e in emails_in(f"{title} {snippet}"):
+                if company_email_problem(e, company_domain=cdom, on_company_site=on_site) is None:
+                    gcands.append((pref(e), e, url))
+            if on_site:
+                gpages.append(url)
+        if not gcands and gtext and cdom:
+            ev_url = f"https://{cdom}/"
+            if not url_problem(ev_url):
+                for e in emails_in(gtext):
+                    if company_email_problem(e, company_domain=cdom, on_company_site=True) is None:
+                        gcands.append((pref(e), e, ev_url))
+        if cdom and not gpages:
+            gpages.append(f"https://{cdom}/")
+        if want_email and gcands:
+            pool.offer(gcands, "gemini_grounded", reserve=1 if gpages else 0)
+        for url in dict.fromkeys(gpages):
+            if done() or run.pages >= MAX_PAGES:
+                break
+            got = _page(run, url) or _direct_httpx_page(run, url)
+            if not got:
+                continue
+            text, via = got
+            if want_email:
+                pool.offer([(pref(e), e, url) for e in emails_in(text)
+                            if company_email_problem(e, company_domain=cdom, on_company_site=True) is None], via)
+            if want_phone:
+                pool.offer_phones(phones_near(text, _anchors(text, anchors), person=False), via, url)
     pool.flush()                                                    # the pages had their turn: what waited gets what is left
     if not pool.best and not pool.phone:
         run.note("no_candidates")

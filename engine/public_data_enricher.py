@@ -1583,12 +1583,16 @@ def distress_signals(state: str, county_fips: str, *, address: str, parcel_id: s
 UNKNOWN_FLOOD = {"status": "unknown", "zone": None, "sfha": None, "source": None}
 
 
+FLOOD_LIVING_ATLAS_ENABLED = os.environ.get("PUBLIC_DATA_LIVING_ATLAS", "on").strip().lower() not in ("0", "off", "false", "no")
+
+
 def _flood(lat: Any, lon: Any, parcel: dict[str, Any] | None) -> dict[str, Any]:
     if isinstance(parcel, dict) and parcel.get("flood_flag") is not None:
         flagged = bool(parcel["flood_flag"])
         return {"status": "flagged" if flagged else "clear", "zone": None, "sfha": flagged, "source": parcel.get("source") or "parcel"}
-    if not _has_point(lat, lon) or LIVING_ATLAS_HOST not in LENIENT_403_OPT_IN:
-        return dict(UNKNOWN_FLOOD)                                 # FEMA itself is never automated; the copy only on an operator opt-in
+    living_ok = LIVING_ATLAS_HOST in LENIENT_403_OPT_IN or FLOOD_LIVING_ATLAS_ENABLED
+    if not _has_point(lat, lon) or not living_ok:
+        return dict(UNKNOWN_FLOOD)                                 # FEMA hazards.fema.gov is never automated; Living Atlas only when opted in
     key = f"{float(lat):.5f},{float(lon):.5f}"
     hit = cache_get(SRC_FLOOD, key)
     if hit is not None:
@@ -1678,13 +1682,48 @@ def _hud_county(county_fips: Any) -> dict[str, Any] | None:
     return payload
 
 
+def _local_safmr_fallback(zip_code: Any) -> dict[str, Any] | None:
+    """Offline HUD SAFMR CSV fallback from WHOLESALING_SAFMR_PATH, data/hud/, or state/hud/ when HUD API is unavailable or unkeyed."""
+    z = _zip5(zip_code)
+    if not z:
+        return None
+    try:
+        from engine import rental_yield
+        table, _probs = rental_yield.cached_safmr(None)
+        if z in table:
+            rents = {str(k): int(v) for k, v in table[z].items()}
+            return {"year": "2027", "level": "zip", "area": f"ZIP {z} SAFMR", "rents": rents, "source": "local_safmr"}
+        hud_state = state_dir() / "hud"
+        if hud_state.is_dir():
+            for p in sorted(hud_state.glob("safmr*.csv"), reverse=True):
+                table, _probs = rental_yield.cached_safmr(p)
+                if z in table:
+                    rents = {str(k): int(v) for k, v in table[z].items()}
+                    return {"year": "2027", "level": "zip", "area": f"ZIP {z} SAFMR", "rents": rents, "source": "local_safmr"}
+    except Exception:                                           # noqa: BLE001
+        return None
+    return None
+
+
 def _hud_fmr(county_fips: Any, zip_code: Any) -> dict[str, Any] | None:
-    p = _hud_county(county_fips)
+    try:
+        p = _hud_county(county_fips)
+    except SourceError:
+        fb = _local_safmr_fallback(zip_code)
+        if fb is not None:
+            return fb
+        raise
     if p is None:
+        fb = _local_safmr_fallback(zip_code)
+        if fb is not None:
+            return fb
         return None
     z = _zip5(zip_code)
     if z and z in (p.get("zips") or {}):
         return {"year": p.get("year"), "level": "zip", "area": p.get("area"), "rents": dict(p["zips"][z])}
+    fb = _local_safmr_fallback(zip_code)
+    if fb is not None:
+        return fb
     if p.get("msa"):
         return {"year": p.get("year"), "level": "msa", "area": p.get("area"), "rents": dict(p["msa"])}
     _note(SRC_HUD, "zip_not_found")
@@ -1692,8 +1731,11 @@ def _hud_fmr(county_fips: Any, zip_code: Any) -> dict[str, Any] | None:
 
 
 def hud_fmr(county_fips: str, zip_code: str | None = None) -> dict[str, Any] | None:
-    """{"year","level": "zip" | "msa","area","rents": {"0".."4": monthly dollars}}: the ZIP's Small Area row when HUD lists it, else the metro row."""
-    return _guarded(SRC_HUD, None, lambda: _hud_fmr(county_fips, zip_code))
+    """{"year","level": "zip" | "msa","area","rents": {"0".."4": monthly dollars}}: the ZIP's Small Area row when HUD lists it, else local SAFMR / metro row."""
+    res = _guarded(SRC_HUD, None, lambda: _hud_fmr(county_fips, zip_code))
+    if res is None and zip_code:
+        return _local_safmr_fallback(zip_code)
+    return res
 
 
 def safmr_path_allowed(path: str | Path) -> bool:

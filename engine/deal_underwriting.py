@@ -69,13 +69,24 @@ def underwrite(deal, rows, hud, now, *, arv_override=None):
 
 def refresh(deal, now):
     fips = deal.get("county_fips") or public.county_for(deal) or public.market_county_for(deal)
-    hud = public.hud_fmr(fips, str(deal.get("zip") or "")) if fips else None
+    zip_code = str(deal.get("zip") or "")
+    hud = public.hud_fmr(fips, zip_code) if (fips or zip_code) else None
+    lat, lon = deal.get("lat"), deal.get("lon")
+    if (lat is None or lon is None) and deal.get("street"):
+        with __import__("contextlib").suppress(Exception):
+            geo = public._geocode(public.one_line(deal.get("street"), deal.get("city"), deal.get("state"), zip_code))
+            if geo:
+                lat, lon = geo.get("lat"), geo.get("lon")
+    flood = public.flood_zone(lat, lon) if (lat is not None and lon is not None) else dict(public.UNKNOWN_FLOOD)
     rows, _, model = dispo_research.search("comps", {k:deal.get(k) for k in ("street","city","state","zip","sqft","unit_beds")}, now)
     if model == "comps_only":                                        # v6.4 lean: the ARV the deterministic comps math already put on the record
         out = underwrite(deal, [], hud, now, arv_override=comps_arv_on_record(deal))
         out["uw_source"] = "comps_only"
+        out["flood"] = flood
         return out
-    return underwrite(deal, rows, hud, now)
+    out = underwrite(deal, rows, hud, now)
+    out["flood"] = flood
+    return out
 
 
 def comps_arv_on_record(deal):

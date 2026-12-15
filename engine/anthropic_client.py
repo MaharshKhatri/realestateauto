@@ -83,6 +83,8 @@ PURCHASED_CAP_USD = 8.82                                         # the purchased
 FAST_MODEL, DEEP_MODEL = HAIKU, OPUS
 DEEP_TASKS = frozenset({"underwrite_critique", "counter_strategy", "priority_shift", "strategy_review"})
 CHARS_PER_TOKEN = 1.5                                            # measured 1.6 on comp tables; 1.5 reserves slightly more than needed
+GEMINI_PAID_MONTHLY_CAP_USD = 9.0                                # Default Gemini Project Paid Tier 1 monthly spend cap ($9/mo)
+GEMINI_PAID_ENV = "GEMINI_PAID_TIER1"
 
 # v6.4: the Claude Max API credit ($100 a billing cycle, no rollover; platform.claude.com/docs/en/about-claude/api-credits-for-subscribers, read 2026-12-10).
 # BUDGET_MODE "cycle" paces the spend over the billing cycle; "sprint" is the pre-v6.3 promotional-credit sprint (tests written before v6.3 pin it, conftest).
@@ -241,19 +243,29 @@ def et_day(now: datetime | None = None) -> str:
 
 
 def spent(now: datetime | None = None, *, group: str | None = None) -> dict[str, float]:
-    """{"day": ..., "sprint": ...} in USD, booked + still-reserved, optionally for one group."""
+    """{"day": ..., "sprint": ...} in USD, booked + still-reserved, optionally for one group.
+    When group is None (Anthropic daily spend checks), excludes non-Anthropic providers (e.g. gemini_paid)
+    and one-shot batch_burn jobs so offline batches never block live seller/buyer replies."""
     raw = _read()
     today = et_day(now)
     day = total = 0.0
     for e in raw["events"]:
-        if group and e.get("group") != group:
-            continue
+        if group is not None:
+            if e.get("group") != group:
+                continue
+        else:
+            if (e.get("provider") or "anthropic") != "anthropic" or e.get("group") == "batch_burn":
+                continue
         total += float(e.get("cost") or 0)
         if e.get("day") == today:
             day += float(e.get("cost") or 0)
     for o in raw["open"].values():
-        if group and o.get("group") != group:
-            continue
+        if group is not None:
+            if o.get("group") != group:
+                continue
+        else:
+            if (o.get("provider") or "anthropic") != "anthropic" or o.get("group") == "batch_burn":
+                continue
         total += float(o.get("reserve") or 0)
         if o.get("day") == today:
             day += float(o.get("reserve") or 0)
@@ -447,12 +459,18 @@ def cycle_spent(now: datetime | None = None, *, provider: str | None = None) -> 
     lo, hi = start.timestamp(), end.timestamp()
     total = 0.0
     for e in raw["events"]:
-        if provider and (e.get("provider") or "anthropic") != provider:
+        row_prov = e.get("provider") or "anthropic"
+        if provider and row_prov != provider:
+            continue
+        if provider is None and row_prov != "anthropic":
             continue
         if lo <= float(e.get("ts") or 0) < hi:
             total += float(e.get("cost") or 0)
     for o in raw["open"].values():
-        if provider and (o.get("provider") or "anthropic") != provider:
+        row_prov = o.get("provider") or "anthropic"
+        if provider and row_prov != provider:
+            continue
+        if provider is None and row_prov != "anthropic":
             continue
         if lo <= float(o.get("at") or 0) < hi:
             total += float(o.get("reserve") or 0)
@@ -782,6 +800,62 @@ def spend_by_group(now: datetime | None = None) -> dict[str, float]:
         else:
             out["other"] += cost
     return {k: round(v, 4) for k, v in out.items()}
+
+
+def gemini_paid_tier1() -> bool:
+    """True when the default GEMINI_API_KEY is upgraded to Paid Tier 1 ($9/mo cap, paid-tier data privacy)."""
+    return (env_setting(GEMINI_PAID_ENV) or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def gemini_paid_monthly_cap() -> float:
+    raw = env_setting("GEMINI_PAID_MONTHLY_CAP_USD")
+    try:
+        return max(0.0, float(raw)) if raw else GEMINI_PAID_MONTHLY_CAP_USD
+    except ValueError:
+        return GEMINI_PAID_MONTHLY_CAP_USD
+
+
+def gemini_paid_monthly_spent(now: datetime | None = None) -> float:
+    """Booked spend for provider='gemini_paid' inside the current Eastern calendar month."""
+    n = (now or datetime.now(timezone.utc)).astimezone(ET)
+    month_prefix = n.strftime("%Y-%m-")
+    raw = _read()
+    total = 0.0
+    for row in [*raw["events"], *raw["open"].values()]:
+        if str(row.get("provider") or "") != "gemini_paid":
+            continue
+        if str(row.get("day") or "").startswith(month_prefix):
+            total += float(row.get("cost") or row.get("reserve") or 0)
+    return round(total, 6)
+
+
+def gemini_paid_room(now: datetime | None = None) -> float:
+    """Remaining Paid Tier 1 Gemini budget inside the $9.00/mo spend cap."""
+    return round(max(0.0, gemini_paid_monthly_cap() - gemini_paid_monthly_spent(now)), 6)
+
+
+def book_provider_spend(provider: str, model: str, group: str, job: str, *, cost: float,
+                        usage: dict[str, Any] | None = None, note: str = "", now: datetime | None = None) -> None:
+    """Record non-Anthropic provider spend (e.g. gemini_paid) in api_ledger.json cleanly."""
+    with _locked(ledger_path()):
+        raw = _read()
+        n = now or datetime.now(timezone.utc)
+        raw["events"].append({"ts": n.timestamp(), "day": et_day(n), "group": group, "job": job, "model": model,
+                              "provider": provider, "cost": round(float(cost), 6),
+                              **({"usage": usage} if usage else {}), **({"note": note} if note else {})})
+        _write(raw)
+
+
+def record_batch_burn(model: str, group: str, job: str, cost: float, *, usage: dict[str, Any] | None = None,
+                      note: str = "credit_burn_batch", now: datetime | None = None) -> None:
+    """Record Anthropic Batch API burn spend into api_ledger.json so cycle_spent tracks remaining promo balance accurately."""
+    with _locked(ledger_path()):
+        raw = _read()
+        n = now or datetime.now(timezone.utc)
+        raw["events"].append({"ts": n.timestamp(), "day": et_day(n), "group": group, "job": job, "model": model,
+                              "provider": "anthropic", "cost": round(float(cost), 6),
+                              **({"usage": usage} if usage else {}), **({"note": note} if note else {})})
+        _write(raw)
 
 
 def spend_by_provider(now: datetime | None = None, *, since: datetime | None = None) -> dict[str, float]:

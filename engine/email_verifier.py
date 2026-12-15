@@ -41,6 +41,22 @@ INVALID = "INVALID_BLOCKED"
 FAIL_CLOSED = "UNVERIFIED_FAIL_CLOSED"
 
 CACHE_PATH = Path(__file__).resolve().parent.parent / "state" / "email_verify_cache.db"
+LOCAL_MX_FALLBACK = os.environ.get("EMAIL_LOCAL_MX_FALLBACK", "on").strip().lower() not in ("0", "off", "false", "no")
+_RFC_EMAIL_RE = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$")
+_ROLE_TRAP_LOCALS = frozenset({
+    "abuse", "admin", "administrator", "auto", "automated", "billing", "bounce", "bounces", "compliance",
+    "customerservice", "devnull", "do-not-reply", "donotreply", "feedback", "help", "helpdesk", "hostmaster",
+    "legal", "listserv", "mail", "mailer-daemon", "marketing", "news", "newsletter", "no-reply", "nobody",
+    "noreply", "notifications", "notify", "null", "postmaster", "privacy", "remove", "replies", "root",
+    "security", "spam", "subscribe", "support", "sysadmin", "test", "unsubscribe", "webmaster",
+})
+_LOCAL_DISPOSABLE = frozenset({
+    "10minutemail.com", "burnermail.io", "dispostable.com", "fakeinbox.com", "getairmail.com", "getnada.com",
+    "guerrillamail.com", "guerrillamail.net", "maildrop.cc", "mailinator.com", "mailnesia.com", "mintemail.com",
+    "mohmal.com", "mytemp.email", "sharklasers.com", "temp-mail.org", "tempmail.com", "throwaway.email",
+    "trashmail.com", "yopmail.com",
+})
+_SINKHOLE_HOSTS = frozenset({"localhost", "localdomain", "invalid", "example.com", "example.net", "example.org"})
 # v7.4 (operator): verdicts are kept for good (a bounce is recorded on its own lists); EMAIL_VERIFY_TTL_DAYS sets a finite age if wanted.
 def _ttl() -> float:
     raw = os.environ.get("EMAIL_VERIFY_TTL_DAYS", "").strip()
@@ -594,6 +610,79 @@ def verify(email: str, cache_path: Path | None = None, *, patient: bool = False)
                 con.close()
             return {"email": email, "verdict": ans.verdict, "provider": MEV, "cached": True}
         return _settle(con, email, MEV, Answer(ans.verdict, ans.raw + RECHECKED) if second else ans, at)
+    if LOCAL_MX_FALLBACK:
+        local_ans = local_mx_verify(email)
+        if local_ans is not None:
+            return _settle(con, email, "local_mx", local_ans, now)
     if con is not None:
         con.close()
     return {"email": email, "verdict": FAIL_CLOSED, "provider": None, "cached": False}  # failures are never cached
+
+
+def local_mx_verify(email: str) -> Answer | None:
+    """v7.7 free strict local fallback verifier when paid verification providers have 0 credits/fail closed:
+    enforces RFC syntax + role-trap/disposable block + domain-sanity + live DNS MX resolution.
+    Returns Answer(INVALID, reason) or Answer(SAFE, 'local_mx_ok'), or None if DNS itself cannot resolve (transient outage)."""
+    import ipaddress
+    import socket
+
+    e = str(email or "").strip().lower()
+    if not e or len(e) > 254 or ".." in e or not _RFC_EMAIL_RE.fullmatch(e):
+        return Answer(INVALID, "local_syntax")
+    local, dom = e.rsplit("@", 1)
+    if len(dom) > 253 or dom.startswith("-") or dom.endswith("-") or "." not in dom:
+        return Answer(INVALID, "local_domain_sanity")
+    tld = dom.rsplit(".", 1)[1]
+    if len(tld) < 2 or not tld.isalpha():
+        return Answer(INVALID, "local_tld_sanity")
+    if local in _ROLE_TRAP_LOCALS or local.split("+", 1)[0] in _ROLE_TRAP_LOCALS:
+        return Answer(INVALID, "local_role_trap")
+    disposable_set = set(_LOCAL_DISPOSABLE)
+    try:
+        from engine import cold_guard
+        disposable_set |= {str(x).lower() for x in (getattr(cold_guard, "DISPOSABLE_DOMAINS", ()) or ())}
+        if cold_guard.risky_address(e):
+            return Answer(INVALID, "local_risky_address")
+    except Exception:                                           # noqa: BLE001
+        pass
+    if dom in disposable_set or any(dom.endswith("." + d) for d in disposable_set) or dom in _SINKHOLE_HOSTS:
+        return Answer(INVALID, "local_disposable_or_sinkhole")
+    mx_hosts: list[str] = []
+    try:
+        import dns.exception  # type: ignore[import-untyped]
+        import dns.resolver  # type: ignore[import-untyped]
+
+        resolver = dns.resolver.Resolver()
+        resolver.lifetime = 4.0
+        resolver.timeout = 2.0
+        try:
+            ans = resolver.resolve(dom, "MX")
+            for rr in ans:
+                ex = str(getattr(rr, "exchange", "") or "").rstrip(".").lower()
+                if not ex:
+                    return Answer(INVALID, "local_null_mx")
+                mx_hosts.append(ex)
+        except (dns.resolver.NXDOMAIN, dns.resolver.NoNameservers):
+            return Answer(INVALID, "local_nxdomain")
+        except dns.resolver.NoAnswer:
+            return Answer(INVALID, "local_no_mx")
+        except dns.exception.DNSException:
+            return None
+    except ImportError:
+        try:
+            from engine import cold_guard
+            why = cold_guard.dead_domain(e)
+            return Answer(INVALID, f"local_{why}") if why else None
+        except OSError:
+            return None
+    if not mx_hosts:
+        return Answer(INVALID, "local_no_mx")
+    for mx in mx_hosts:
+        if mx in _SINKHOLE_HOSTS or mx.endswith(".localhost") or mx.endswith(".local"):
+            return Answer(INVALID, "local_sinkhole_mx")
+        with contextlib.suppress(OSError):
+            ip_str = socket.gethostbyname(mx)
+            ip_obj = ipaddress.ip_address(ip_str)
+            if ip_obj.is_loopback or ip_obj.is_unspecified or ip_obj.is_private or ip_obj.is_reserved:
+                return Answer(INVALID, "local_private_mx")
+    return Answer(SAFE, "local_mx_ok")

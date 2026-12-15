@@ -269,7 +269,7 @@ def _pre_v63_budget(request):
     """v6.3 / v6.4 (operator approved 2026-12-10): the billing-cycle budget (60 / 25 / 15 shares), the lean model policy (Haiku first) and the
     template-first replies. Every test written before them assumes the promotional-credit sprint, the per-job models and model-written replies;
     they run with those pinned. tests/test_v63_* and tests/test_v64_* run the live rules."""
-    if request.module.__name__.rpartition(".")[2].startswith(("test_v63_", "test_v64_", "test_v67_")):
+    if request.module.__name__.rpartition(".")[2].startswith(("test_v63_", "test_v64_", "test_v67_", "test_v77_")):
         yield
         return
     from engine import anthropic_client, llm_router, reply_templates
@@ -612,7 +612,7 @@ def _pre_v75_defaults(request):
     """v7.5: the contract blast (uncapped e-mail + text buyer outreach on a signed deal, its own lane), the 25-buyer shortlist, the whole
     shortlist in an accepted / BUYER_HUNT deal's first wave and the warm-reply reserve. Older fixtures pin the v7.4 behavior;
     tests/test_v75_* run the new rules."""
-    if request.module.__name__.rpartition(".")[2].startswith(("test_v75_", "test_v76_")):
+    if request.module.__name__.rpartition(".")[2].startswith(("test_v75_", "test_v76_", "test_v77_")):
         yield
         return
     from engine import buyer_shortlist, contract_blast
@@ -640,6 +640,9 @@ def _pre_v76_defaults(request):
         yield
         mp.undo()
         return
+    if request.module.__name__.rpartition(".")[2].startswith("test_v77_"):
+        yield
+        return
     from engine import (
         ai_negotiator, auto_negotiator, contract_blast, conversation,
         human_copy, llm_router, routine_replies, sms_gateway, sms_negotiator,
@@ -665,5 +668,33 @@ def _pre_v76_defaults(request):
     mp.setattr(sms_gateway, "LIVE_SESSION_FAST_LANE", False, raising=False)
     mp.setattr(sms_negotiator, "SAFE_CONTEXT_FALLBACK", False)
     mp.setattr(sms_negotiator, "STUCK_BUYER_FALLBACK", False)
+    yield
+    mp.undo()
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _pre_v77_defaults(request):
+    """v7.7: pin new fallback/tier-1/drain/launch switches off for pre-v77 test suites; test_v77_* exercise them live."""
+    if request.module.__name__.rpartition(".")[2].startswith("test_v77_"):
+        yield
+        return
+    from engine import (
+        auto_negotiator, ceo_negotiator, contact_enrichment, deal_ledger,
+        dispo_launch, email_verifier, free_lead_sourcing, llm_router,
+        public_data_enricher, unsent_drafts,
+    )
+    mp = pytest.MonkeyPatch()
+    mp.setattr(email_verifier, "LOCAL_MX_FALLBACK", False)
+    mp.setattr(llm_router, "PAID_TIER1_ALIAS", False)
+    mp.setattr(llm_router, "PAID_TIER1_NONCLOSING_ROUTES", False)
+    mp.setattr(contact_enrichment, "GEMINI_SEARCH_FALLBACK", False)
+    mp.setattr(contact_enrichment, "DIRECT_HTTPX_FALLBACK", False)
+    mp.setattr(public_data_enricher, "FLOOD_LIVING_ATLAS_ENABLED", False)
+    mp.setattr(auto_negotiator, "WAKE_HOLD_BYPASS_WARM", False)
+    mp.setattr(ceo_negotiator, "CEO_AUTOSEND_IN_LIVE", False)
+    mp.setattr(unsent_drafts, "AUTO_DRAIN_SAFE_HOLDS", False)
+    mp.setattr(deal_ledger, "PORTFOLIO_GOLD_ENABLED", False)
+    mp.setattr(free_lead_sourcing, "BATCH_UW_COMPS_FALLBACK", False)
+    mp.setattr(dispo_launch, "ENABLED", False)
     yield
     mp.undo()

@@ -33,6 +33,7 @@ FIELDS: dict[str, str] = {"availability": "string", "occupancy": "string", "owne
                           "assignment_allowed": "boolean", "double_close_allowed": "boolean", "competing_offer_deadline": "string", "missing_systems": "string",
                           "photos_or_video_received": "boolean", "walkthrough_contact_valid": "boolean", "intent_class": "string", "blocking_unknown": "string"}
 AUTO_KINDS = ("ask_media", "ask_facts", "clarify_placeholder", "pass_and_pivot")
+CEO_AUTOSEND_IN_LIVE = True
 
 
 def _evidence_schema() -> dict[str, Any]:
@@ -291,7 +292,8 @@ def _deliver(inb: an.Inbound, rec: dict[str, Any], street: str, state: str, text
     item = _stage(inb, rec, street, state, body, kind, now)
     if not (control()["auto_send"] and kind in AUTO_KINDS and inb.folder == "inbox" and inb.message_id not in convo["auto_for"]):
         return "staged"
-    if an.control()["mode"] != "shadow_approval" or not an.control()["enabled"]:      # "live" and "full_autonomous" answer by themselves already
+    allowed_modes = ("shadow_approval", "live", "full_autonomous") if CEO_AUTOSEND_IN_LIVE else ("shadow_approval",)
+    if an.control()["mode"] not in allowed_modes or not an.control()["enabled"]:      # "live" and "full_autonomous" answer by themselves already
         return "staged"
     res = an.check_reply(inb, body, rec=rec, io=io, st=st_main, now=now, auto=True, state=state)
     if not (res.ok or res.retry):

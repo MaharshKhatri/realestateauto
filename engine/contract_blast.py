@@ -298,6 +298,12 @@ def _sweep_deal(key: str, deal: dict[str, Any], now: datetime, *, dry_run: bool 
             if price and not current.get("buyer_price"):
                 current["buyer_price"] = int(price)
         snapshot = _copy(current)
+    if snapshot:
+        try:
+            from engine import dispo_launch
+            dispo_launch.ensure_launch_pack(key, snapshot, now=now)
+        except Exception:  # noqa: BLE001
+            LOGGER.warning("dispo launch pack failed for %s", key)
     return _route(key, snapshot, route, now, counts) if snapshot else counts
 
 
