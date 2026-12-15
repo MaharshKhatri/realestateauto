@@ -183,6 +183,7 @@ def test_portfolio_gold_detection_and_wake_hold_drain(tmp_path, monkeypatch):
     from engine import auto_negotiator as an, ceo_negotiator as cn, deal_ledger, desk_state, unsent_drafts
 
     monkeypatch.setattr(deal_ledger, "PORTFOLIO_GOLD_ENABLED", True)
+    assert deal_ledger.seller_number("Seller netting $350k after all expenses") == 350_000
     assert deal_ledger.is_portfolio_gold("We have a 12-property portfolio we are liquidating this month.") is True
     assert deal_ledger.is_portfolio_gold("Selling a bulk package of 4 homes or willing to divest individually.") is True
     assert deal_ledger.is_portfolio_gold("Please send the welcome package by email.") is False
@@ -263,3 +264,28 @@ def test_batch_burn_preflight_hard_abort(tmp_path, monkeypatch):
     monkeypatch.setattr(rcb, "estimate_batch_cost", lambda reqs, m, mt: {"count": 1, "model": m, "est_input_tokens": 100, "worst_output_tokens": 550, "expected_usd": 10.0, "worst_usd": 10.5})
     with pytest.raises(RuntimeError, match="PRE-FLIGHT ABORT"):
         rcb.preflight_plan(["A"])
+
+    # Verify truncated Batch JSON salvage recovers both clipped Job A dicts and clipped Job C/D arrays
+    a_clip = '{"classification": "distressed", "rehab_tier": "light", "rehab_estimate": 22000, "arv": 145000, "max_offer_70": 79500, "rental_fmr_viable": true, "summary": "Needs cosmetic work and'
+    assert rcb._parse_json_from_text(a_clip)["arv"] == 145000
+    c_clip = '```json\n[{"idx": 0, "buyer_segment": "TRUE_CASH_BUYER", "strategy_fit": "flip"}, {"idx": 1, "buyer_segment": "JV_WHOLESALER'
+    assert rcb._parse_json_from_text(c_clip) == [{"idx": 0, "buyer_segment": "TRUE_CASH_BUYER", "strategy_fit": "flip"}]
+
+
+def test_job_d_fewshots_and_synthetic_golden_cases():
+    from engine import ai_negotiator, contract_blast
+
+    fs_path = Path(__file__).resolve().parents[1] / "prompt_playbooks" / "closing_fewshots.md"
+    gold_path = Path(__file__).resolve().parents[1] / "scripts" / "replay_golden_v77.json"
+    assert fs_path.exists()
+    fs_text = fs_path.read_text(encoding="utf-8")
+    assert "#15" in fs_text and "#30" in fs_text
+    assert "CLOSING FEW-SHOTS PLAYBOOK" in ai_negotiator.strategy_memory()
+
+    assert gold_path.exists()
+    cases = json.loads(gold_path.read_text(encoding="utf-8"))
+    assert len(cases) >= 50
+    for c in cases:
+        assert c.get("name") and c.get("channel") in ("email", "sms")
+        assert c.get("inbound_text") and c.get("expected_action")
+        assert not contract_blast.FORBIDDEN.search(c["expected_action"])

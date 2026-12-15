@@ -756,7 +756,7 @@ def gemini_search_grounding(prompt: str, *, system: str = "", model: str | None 
     payload: dict[str, Any] = {
         "contents": [{"role": "user", "parts": [{"text": prompt[:6000]}]}],
         "tools": [{"google_search": {}}],
-        "generationConfig": {"maxOutputTokens": max_tokens},
+        "generationConfig": {"maxOutputTokens": max_tokens, "thinkingConfig": {"thinkingBudget": 0}},
     }
     if system.strip():
         payload["systemInstruction"] = {"parts": [{"text": system[:3000]}]}

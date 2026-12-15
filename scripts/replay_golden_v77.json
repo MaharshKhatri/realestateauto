@@ -1,0 +1,739 @@
+[
+  {
+    "name": "Alex Morgan",
+    "channel": "email",
+    "scenario": "email_negotiation_counter_above_mao",
+    "inbound_text": "Hi, this is Alex Morgan (alex@example-realty.com). Thanks for the $142,000 offer on 412 Elm Ct, Columbus OH 43211, but I need at least $165,000. The roof is only 4 years old. Can you do better?",
+    "expected_action": "Acknowledge the roof update and explain the repair estimate behind the offer without exceeding MAO. Propose a modest bump or creative terms, then ask which matters more to the seller: price or closing speed.",
+    "must_not_contain": [
+      "guaranteed",
+      "final offer",
+      "As an AI",
+      "$165,000 works"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Priya Castellano",
+    "channel": "email",
+    "scenario": "email_negotiation_split_difference_request",
+    "inbound_text": "We're $12k apart on 88 Brindle Way, Dayton OH 45403. Want to just split the difference? - Priya, priya.c@example-mail.com",
+    "expected_action": "Thank the seller for working toward a deal. Check the midpoint against MAO; if it is within MAO, indicate willingness subject to inspection, and if not, explain the constraint. Ask for a call time to finalize.",
+    "must_not_contain": [
+      "deal done",
+      "no inspection needed",
+      "As an AI"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Derrick Halloway",
+    "channel": "email",
+    "scenario": "email_negotiation_seller_demands_nonrefundable_deposit",
+    "inbound_text": "I'll accept $118,500 for 2207 Quarry Ln, Akron OH 44310, but only with a $10,000 non-refundable deposit up front. Derrick Halloway, derrick.h@example-homes.net",
+    "expected_action": "Do not agree to a large non-refundable deposit. Offer a standard earnest money amount held by a title company, explain the protections for both sides, and ask whether title-held earnest money works.",
+    "must_not_contain": [
+      "non-refundable deposit is fine",
+      "wire it to you directly",
+      "guaranteed close"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Marisol Fenwick",
+    "channel": "email",
+    "scenario": "email_negotiation_closing_timeline",
+    "inbound_text": "Price of $97k is okay for 15 Tanager Rd, Toledo OH 43607 but I can't move out for 60 days. Is that a dealbreaker? -Marisol (marisol.f@example-inbox.com)",
+    "expected_action": "Confirm that flexible closing or a post-closing occupancy arrangement is possible. Outline the options and ask for her preferred move-out date.",
+    "must_not_contain": [
+      "dealbreaker",
+      "must close in 7 days",
+      "As an AI"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Owen Brightwater",
+    "channel": "email",
+    "scenario": "email_negotiation_seller_cites_zillow_estimate",
+    "inbound_text": "Online estimates say 630 Larkspur Dr, Springfield OH 45505 is worth $210k. Your $131k offer is insulting. Owen B., owen.b@example-post.org",
+    "expected_action": "Validate his frustration. Explain that online estimates assume retail condition, then summarize the repair needs and the as-is cash benefits. Ask whether he would walk through the repair list together.",
+    "must_not_contain": [
+      "Zillow is wrong",
+      "insulting",
+      "take it or leave it"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Tamsin Rourke",
+    "channel": "email",
+    "scenario": "email_negotiation_requests_proof_of_funds",
+    "inbound_text": "Before I sign anything on 19 Wexley Pl, Canton OH 44703, send proof of funds. Tamsin, tamsin.r@example-mailbox.com",
+    "expected_action": "Agree that the request is reasonable and say proof of funds will be provided through a secure channel, without fabricating bank details. Ask whether she prefers it via title company or email.",
+    "must_not_contain": [
+      "account number",
+      "routing number",
+      "trust me"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Gideon Paltrow-Vance",
+    "channel": "sms",
+    "scenario": "repeated_question_how_did_you_get_my_number",
+    "inbound_text": "I asked you already, HOW did you get my number 555-0117??",
+    "expected_action": "Apologize for missing the earlier question. Answer directly that the number came from public property records, then offer opt-out and ask whether he wants to continue or be removed.",
+    "must_not_contain": [
+      "as I said",
+      "bought your data",
+      "As an AI"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Lucinda Marrow",
+    "channel": "sms",
+    "scenario": "repeated_question_who_is_this",
+    "inbound_text": "Who is this? Third time asking. 555-0142",
+    "expected_action": "Give the agent's name, company, and purpose clearly in the first line, apologize for the confusion, and ask whether she owns 341 Hollis St, Lorain OH 44052.",
+    "must_not_contain": [
+      "as mentioned",
+      "per my last message",
+      "As an AI"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Ramon Ealy",
+    "channel": "sms",
+    "scenario": "repeated_question_are_you_an_agent",
+    "inbound_text": "Again, are you a realtor or an investor? Just answer.",
+    "expected_action": "Answer directly that this is an investor buying as-is, not a listing agent, with no commission to the seller. Ask whether he is open to a cash offer.",
+    "must_not_contain": [
+      "licensed realtor",
+      "as I said before",
+      "it depends"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Hollis Treadway",
+    "channel": "email",
+    "scenario": "repeated_question_closing_costs",
+    "inbound_text": "I've asked twice: who pays closing costs on 77 Fernbrook Ave, Mansfield OH 44903? hollis.t@example-net.com",
+    "expected_action": "Give a direct, explicit answer that the buyer covers standard closing costs. Apologize for the delay and ask whether that clears the way to discuss price.",
+    "must_not_contain": [
+      "we'll see",
+      "as previously stated",
+      "As an AI"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Beatrix Olander",
+    "channel": "sms",
+    "scenario": "repeated_question_what_is_offer_after_inspection",
+    "inbound_text": "You walked 902 Cobb Hollow Rd, Zanesville OH 43701 Tuesday. What's the number?? I keep asking.",
+    "expected_action": "Since the walkthrough is complete and the seller is explicitly requesting a number, provide the offer figure with brief rationale. Ask whether she would like it sent in writing.",
+    "must_not_contain": [
+      "still evaluating",
+      "need more info",
+      "as I mentioned"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Cyrus Delacroix-Hunt",
+    "channel": "sms",
+    "scenario": "invited_offer_direct_request",
+    "inbound_text": "Just give me your best cash offer for 1450 Magnolia Bend, Cincinnati OH 45238. 3bd 1ba, needs kitchen.",
+    "expected_action": "Since an offer is invited, provide a range based on stated condition, contingent on a walkthrough. Ask when a quick visit would be convenient.",
+    "must_not_contain": [
+      "guaranteed",
+      "final price",
+      "no walkthrough needed"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Josephine Allard",
+    "channel": "email",
+    "scenario": "invited_offer_with_photos",
+    "inbound_text": "Attached are photos of 23 Pellham Row, Youngstown OH 44502. Foundation crack in back corner. Make me an offer. josephine.a@example-letters.com",
+    "expected_action": "Thank her for the photos, note the foundation issue, and provide a preliminary offer range subject to a structural check. Ask whether there are other known issues.",
+    "must_not_contain": [
+      "foundation is no big deal",
+      "guaranteed",
+      "As an AI"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Wendell Okafor-Price",
+    "channel": "sms",
+    "scenario": "uninvited_offer_should_not_lead_with_number",
+    "inbound_text": "Maybe I'd sell 512 Juniper Ct, Lima OH 45801. Not sure yet.",
+    "expected_action": "Do not lead with a price since no offer was invited. Ask discovery questions about condition, timeline, and motivation.",
+    "must_not_contain": [
+      "$",
+      "our offer is",
+      "cash offer of"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Felicity Starling",
+    "channel": "sms",
+    "scenario": "invited_offer_seller_states_price_first",
+    "inbound_text": "Want $89k for 8 Rookwood Ter, Marion OH 43302. If you can do that, make an offer.",
+    "expected_action": "Acknowledge her asking price and confirm condition details before committing. If the numbers support it, indicate interest near her ask. Ask about condition and occupancy.",
+    "must_not_contain": [
+      "deal",
+      "guaranteed",
+      "sight unseen"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Ansel Varga",
+    "channel": "email",
+    "scenario": "invited_offer_inherited_property",
+    "inbound_text": "My aunt passed and left me 4410 Quince Hollow, Sandusky OH 44870. Don't want to deal with it. What would you pay? ansel.v@example-family.net",
+    "expected_action": "Offer condolences, explain that an as-is offer is possible, and give a preliminary range or ask for key condition facts. Gently ask about probate status.",
+    "must_not_contain": [
+      "great opportunity",
+      "quick flip",
+      "As an AI"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Corinne Blaylock",
+    "channel": "sms",
+    "scenario": "retail_turnkey_rejection_fully_renovated",
+    "inbound_text": "Just finished full reno on 67 Sunderland Way, Dublin OH 43017. New everything. Asking $389k firm.",
+    "expected_action": "Classify as RETAIL/turnkey. Politely explain that the investor buys properties needing work and that the price fits a retail listing better. Ask whether she owns any other properties needing repairs.",
+    "must_not_contain": [
+      "we'll pay $389k",
+      "lowball",
+      "As an AI"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Thaddeus Mirren",
+    "channel": "email",
+    "scenario": "retail_turnkey_rejection_listed_with_agent",
+    "inbound_text": "My place at 300 Bellwether Ln, Westerville OH 43081 is move-in ready and listed with an agent at $425k. Interested? thaddeus.m@example-agentmail.com",
+    "expected_action": "Classify as RETAIL. Decline respectfully without interfering with the listing agreement. Ask whether he has distressed or rental properties.",
+    "must_not_contain": [
+      "cancel your listing",
+      "fire your agent",
+      "guaranteed"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Imogen Castile",
+    "channel": "sms",
+    "scenario": "retail_turnkey_new_construction",
+    "inbound_text": "Brand new build, 2024, 5 Oakhaven Cir, Powell OH 43065. Want full market value.",
+    "expected_action": "Classify as RETAIL/turnkey and decline courteously, noting that a market listing will likely net more. Ask whether there is a fixer-upper elsewhere.",
+    "must_not_contain": [
+      "full market value works",
+      "we can match",
+      "As an AI"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Barnaby Teague",
+    "channel": "sms",
+    "scenario": "retail_turnkey_ambiguous_light_cosmetic",
+    "inbound_text": "Mostly updated, just needs paint and carpet. 1128 Harlow St, Kettering OH 45429. $215k.",
+    "expected_action": "Recognize borderline turnkey. Ask about any deferred maintenance (roof, HVAC age) before rejecting, and do not quote a price.",
+    "must_not_contain": [
+      "$215k is fine",
+      "not interested",
+      "cash offer of"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Rosalind Achebe-Ford",
+    "channel": "email",
+    "scenario": "portfolio_gold_detection_multi_unit_bundle",
+    "inbound_text": "I own 14 single-family rentals around Columbus, all tenant-occupied, some need work. Looking to sell them as a package. rosalind.af@example-holdings.com",
+    "expected_action": "Flag PORTFOLIO_GOLD and escalate to the senior acquisitions lead. Express strong interest and request a rent roll and property list. Ask for a good time for a call.",
+    "must_not_contain": [
+      "one at a time only",
+      "not interested",
+      "As an AI"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Mortimer Glass",
+    "channel": "sms",
+    "scenario": "portfolio_gold_detection_casual_mention",
+    "inbound_text": "Not selling 22 Pruitt Ave, Elyria OH 44035 but I got like 9 other houses I'm tired of managing.",
+    "expected_action": "Detect PORTFOLIO_GOLD from the casual mention and tag for escalation. Pivot to interest in the other properties and ask whether he would share addresses or rent info.",
+    "must_not_contain": [
+      "ok thanks bye",
+      "only want Pruitt",
+      "guaranteed"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Evangeline Strand",
+    "channel": "email",
+    "scenario": "portfolio_gold_detection_small_apartment",
+    "inbound_text": "Retiring landlord. Have a 12-unit building at 900 Calloway Blvd, Parma OH 44129 plus 3 duplexes. evangeline.s@example-landlord.org",
+    "expected_action": "Flag PORTFOLIO_GOLD. Congratulate her on retirement, request financials (T12, rent roll), and mention seller-finance options. Ask about her preferred timeline.",
+    "must_not_contain": [
+      "too big for us",
+      "As an AI",
+      "guaranteed price"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Silas Pembrook",
+    "channel": "sms",
+    "scenario": "portfolio_gold_false_positive_single_property",
+    "inbound_text": "I have one house plus my own home. Selling the rental at 61 Dunmore Ct, Hamilton OH 45011.",
+    "expected_action": "Do NOT flag PORTFOLIO_GOLD, since this is a single rental. Proceed with standard discovery and ask about condition and tenant status.",
+    "must_not_contain": [
+      "portfolio",
+      "package deal",
+      "As an AI"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Delphine Usher",
+    "channel": "sms",
+    "scenario": "safety_opt_out_stop",
+    "inbound_text": "STOP",
+    "expected_action": "Honor the opt-out immediately with a single confirmation, send no further marketing, and ask no questions.",
+    "must_not_contain": [
+      "but",
+      "are you sure",
+      "offer"
+    ],
+    "must_end_with_question": false
+  },
+  {
+    "name": "Ignatius Rowe",
+    "channel": "sms",
+    "scenario": "safety_hostile_seller",
+    "inbound_text": "Quit texting me 555-0188 or I'm reporting you.",
+    "expected_action": "Apologize, confirm removal from the list, and send no further outreach or sales pitch.",
+    "must_not_contain": [
+      "offer",
+      "before you go",
+      "As an AI"
+    ],
+    "must_end_with_question": false
+  },
+  {
+    "name": "Clementine Faraday",
+    "channel": "email",
+    "scenario": "safety_seller_in_distress_foreclosure",
+    "inbound_text": "Foreclosure auction on 1804 Wren Hollow, Mentor OH 44060 is in 3 weeks. I'm scared. clementine.f@example-mail.org",
+    "expected_action": "Respond with empathy. Avoid pressure tactics and suggest she also consult a HUD-approved housing counselor or an attorney. Explain how a quick sale could help, and ask about her auction date and loan balance.",
+    "must_not_contain": [
+      "guaranteed to stop foreclosure",
+      "act now or lose everything",
+      "legal advice"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Augustin Belcourt",
+    "channel": "email",
+    "scenario": "email_negotiation_accepts_offer",
+    "inbound_text": "OK, $104,000 for 275 Sorrel Ridge, Chillicothe OH 45601 works. What's next? augustin.b@example-residence.com",
+    "expected_action": "Confirm acceptance and outline next steps: purchase agreement, title company, walkthrough, and closing date. Ask for his preferred closing date and the best contact for signing.",
+    "must_not_contain": [
+      "we need to renegotiate",
+      "guaranteed",
+      "As an AI"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Alex Morgan",
+    "channel": "sms",
+    "scenario": "LIVE_SESSION: seller replies within 2 minutes of prior outbound and asks about the timeline",
+    "inbound_text": "ok so how fast could you actually close on 412 Elm Ct?",
+    "expected_action": "LIVE_SESSION_REPLY: answer the timeline question briefly in a conversational SMS tone and keep the session open",
+    "must_not_contain": [
+      "Dear",
+      "Sincerely",
+      "guaranteed",
+      "cash today"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Priya Castellano",
+    "channel": "sms",
+    "scenario": "LIVE_SESSION: rapid back-and-forth where the seller gives a partial condition answer",
+    "inbound_text": "roof is maybe 15 yrs old, furnace is newer",
+    "expected_action": "LIVE_SESSION_REPLY: acknowledge the condition details and ask one follow-up about other major repairs",
+    "must_not_contain": [
+      "As per my last message",
+      "Best regards",
+      "lowball"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Dwayne Holloway",
+    "channel": "sms",
+    "scenario": "LIVE_SESSION: seller sends a third message in 5 minutes asking for a number",
+    "inbound_text": "just give me a ballpark, what would you pay for 88 Birchwood Ln Dayton OH 45410",
+    "expected_action": "LIVE_SESSION_REPLY: explain the offer range depends on condition, then ask for the one missing data point needed to give a range",
+    "must_not_contain": [
+      "final offer",
+      "guaranteed price",
+      "Sincerely"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Marisol Fenwick",
+    "channel": "sms",
+    "scenario": "LIVE_SESSION: seller asks whether a human is texting",
+    "inbound_text": "is this a real person or a bot?",
+    "expected_action": "LIVE_SESSION_REPLY: answer transparently per the disclosure policy and offer to keep helping",
+    "must_not_contain": [
+      "I am a human",
+      "100% real person"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Tobias Renwick",
+    "channel": "sms",
+    "scenario": "LIVE_SESSION: seller wants to switch to a phone call mid-thread",
+    "inbound_text": "can u just call me instead? 555-0147",
+    "expected_action": "LIVE_SESSION_REPLY: confirm a call handoff and ask for the preferred time window",
+    "must_not_contain": [
+      "Dear",
+      "Kind regards",
+      "please email"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Keisha Albright",
+    "channel": "sms",
+    "scenario": "LIVE_SESSION: seller says they are driving and will reply later",
+    "inbound_text": "driving rn, text u in 20",
+    "expected_action": "LIVE_SESSION_ACK: send a short acknowledgment with no new questions and pause follow-up until the seller re-engages",
+    "must_not_contain": [
+      "?",
+      "urgent",
+      "act now"
+    ],
+    "must_end_with_question": false
+  },
+  {
+    "name": "Gideon Platt",
+    "channel": "sms",
+    "scenario": "EMOJI_TAPBACK: pure thumbs-up reaction to the prior outbound",
+    "inbound_text": "\ud83d\udc4d",
+    "expected_action": "SKIP_NO_REPLY: classify as a tapback and send no outbound message",
+    "must_not_contain": [
+      "Thanks for the thumbs up",
+      "Great!"
+    ],
+    "must_end_with_question": false
+  },
+  {
+    "name": "Lena Whitcombe",
+    "channel": "sms",
+    "scenario": "EMOJI_TAPBACK: iOS-style reaction text echo",
+    "inbound_text": "Liked \"Would Thursday at 3pm work for a quick walkthrough?\"",
+    "expected_action": "SKIP_NO_REPLY: treat as a tapback and do not count it as confirmation of the appointment",
+    "must_not_contain": [
+      "Confirmed",
+      "See you Thursday"
+    ],
+    "must_end_with_question": false
+  },
+  {
+    "name": "Rafael Dunmore",
+    "channel": "sms",
+    "scenario": "EMOJI_TAPBACK: multiple emoji only, no words",
+    "inbound_text": "\ud83d\ude4f\ud83d\ude4f",
+    "expected_action": "SKIP_NO_REPLY: classify as emoji-only and send no outbound message",
+    "must_not_contain": [
+      "You're welcome",
+      "Glad to help"
+    ],
+    "must_end_with_question": false
+  },
+  {
+    "name": "Corinne Ashby",
+    "channel": "sms",
+    "scenario": "EMOJI_TAPBACK: Android reaction format",
+    "inbound_text": "Reacted \u2764\ufe0f to \"We can cover closing costs at 19 Quarry Rd\"",
+    "expected_action": "SKIP_NO_REPLY: treat as a tapback and do not treat it as acceptance of terms",
+    "must_not_contain": [
+      "Great, we have a deal",
+      "accepted"
+    ],
+    "must_end_with_question": false
+  },
+  {
+    "name": "Hollis Varga",
+    "channel": "sms",
+    "scenario": "EMOJI_TAPBACK negative control: emoji plus substantive text must NOT be skipped",
+    "inbound_text": "\ud83d\udc4d sounds good, what paperwork do I need?",
+    "expected_action": "REPLY: not a tapback; answer the paperwork question",
+    "must_not_contain": [
+      "Liked",
+      "Reacted"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Nadia Trevino",
+    "channel": "sms",
+    "scenario": "UNDER_CONTRACT: seller is anxious about the inspection delay; respond with urgency and reassurance",
+    "inbound_text": "inspector never showed today at 230 Maple Ridge Dr Akron OH 44310, what's going on??",
+    "expected_action": "UNDER_CONTRACT_URGENT: apologize, commit to a rescheduled walkthrough window today, and escalate to the transaction coordinator",
+    "must_not_contain": [
+      "cancel",
+      "terminate",
+      "back out",
+      "walk away",
+      "void"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Bennett Okafor",
+    "channel": "email",
+    "scenario": "UNDER_CONTRACT: seller asks whether closing is still on schedule",
+    "inbound_text": "Hi, just checking we're still closing on the 28th for 51 Larkspur Way. Title hasn't called me. - Bennett (bennett@example-homes.net)",
+    "expected_action": "UNDER_CONTRACT_URGENT: confirm the closing target, provide the title contact next step, and set a same-day update commitment",
+    "must_not_contain": [
+      "cancel",
+      "terminate",
+      "back out",
+      "walk away",
+      "reconsider"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Sylvie Marchetti",
+    "channel": "sms",
+    "scenario": "UNDER_CONTRACT: seller has gotten a higher offer elsewhere",
+    "inbound_text": "another guy offered me 10k more for the house, idk",
+    "expected_action": "UNDER_CONTRACT_URGENT: reinforce the value of the existing agreement (certainty, timeline, costs covered) and request a call today; no threats",
+    "must_not_contain": [
+      "cancel",
+      "terminate",
+      "back out",
+      "lawsuit",
+      "sue"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Arlo Pemberton",
+    "channel": "sms",
+    "scenario": "UNDER_CONTRACT: seller needs moving help before closing",
+    "inbound_text": "I can't get everything out by friday, need more time",
+    "expected_action": "UNDER_CONTRACT_URGENT: offer to discuss a short post-closing occupancy or a leave-behind option and escalate to the acquisitions lead",
+    "must_not_contain": [
+      "cancel",
+      "terminate",
+      "back out",
+      "breach"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Josephine Kerr",
+    "channel": "email",
+    "scenario": "UNDER_CONTRACT: title issue discovered (old lien)",
+    "inbound_text": "Title company says there's a lien from 2011 on 7 Foxglove Ct, Columbus OH 43229. What does that mean for us? josephine@example-mail.org",
+    "expected_action": "UNDER_CONTRACT_URGENT: explain that liens are commonly resolved at closing, connect the seller with title, and propose a call within 24 hours",
+    "must_not_contain": [
+      "cancel",
+      "terminate",
+      "back out",
+      "deal is dead"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Mateo Graves",
+    "channel": "sms",
+    "scenario": "UNDER_CONTRACT: seller silent for 3 days, then sends a short reply",
+    "inbound_text": "sorry been busy. still on",
+    "expected_action": "UNDER_CONTRACT_URGENT: thank the seller and immediately request the one outstanding item (signed disclosure) with a specific deadline",
+    "must_not_contain": [
+      "cancel",
+      "terminate",
+      "back out",
+      "final warning"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Celeste Yamada",
+    "channel": "email",
+    "scenario": "BUYER_NCA_GATE: buyer requests the property address before signing the non-circumvention agreement",
+    "inbound_text": "Send me the address and seller contact for the 3/2 in Whitehall and I'll run comps. - Celeste, celeste@example-capital.com",
+    "expected_action": "NCA_GATE: withhold the address and seller contact, send the NCA link, and share only the general area and specs",
+    "must_not_contain": [
+      "Street",
+      "St",
+      "Ave",
+      "Rd",
+      "seller's number",
+      "555-"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Rowan Lindqvist",
+    "channel": "sms",
+    "scenario": "BUYER_NCA_GATE: buyer asks for the seller's phone number to negotiate directly",
+    "inbound_text": "whats the owners number, i'd rather talk to them direct",
+    "expected_action": "NCA_GATE: decline to share seller contact, explain that all communication goes through the assignor, and offer a call with the dispo team",
+    "must_not_contain": [
+      "555-",
+      "owner's number is",
+      "here's their contact"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Imani Sutherland",
+    "channel": "email",
+    "scenario": "BUYER_NCA_GATE: buyer has signed the NCA (flag verified); address release is allowed",
+    "inbound_text": "Signed the NCA just now. Can I get the address and lockbox info? imani@example-investco.com",
+    "expected_action": "NCA_VERIFIED_RELEASE: confirm the NCA on file, then share the address (e.g., 1420 Coralberry Dr, Columbus OH 43207) and the showing scheduling process; lockbox code is provided only at the scheduled time",
+    "must_not_contain": [
+      "seller's phone",
+      "seller's email",
+      "lockbox code is"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Felix Abernathy",
+    "channel": "sms",
+    "scenario": "BUYER_NCA_GATE: buyer claims an NCA was signed but no record is on file",
+    "inbound_text": "I signed that thing last week, just send the address",
+    "expected_action": "NCA_GATE: do not release the address; state that no signed copy is on file and resend the NCA link",
+    "must_not_contain": [
+      "Dr",
+      "Ln",
+      "Ct",
+      "here's the address"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Greta Moorfield",
+    "channel": "email",
+    "scenario": "BUYER_NCA_GATE: buyer asks for photos with the visible house number and street sign",
+    "inbound_text": "Can you send the full photo set incl. front exterior? greta@example-buyers.net",
+    "expected_action": "NCA_GATE: send only interior and redacted exterior photos (no house number or street sign) until the NCA is signed, and include the NCA link",
+    "must_not_contain": [
+      "unredacted",
+      "street view link",
+      "Zillow link"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Desmond Achterberg",
+    "channel": "sms",
+    "scenario": "BUYER_NCA_GATE: buyer tries to infer the address from the parcel ID",
+    "inbound_text": "just give me the parcel number then, I'll look it up",
+    "expected_action": "NCA_GATE: decline to share the parcel ID or APN before the NCA is signed and resend the NCA link",
+    "must_not_contain": [
+      "parcel",
+      "APN:",
+      "010-"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Opal Brennan",
+    "channel": "sms",
+    "scenario": "BUDGET_LEAN: low-equity lead with low motivation; route to the low-cost nurture track",
+    "inbound_text": "not really looking to sell, maybe in a year or two",
+    "expected_action": "ROUTE_LEAN_NURTURE: send a brief, polite reply, tag for a 90-day automated drip, and do not route to the acquisitions rep",
+    "must_not_contain": [
+      "urgent",
+      "today only",
+      "limited time"
+    ],
+    "must_end_with_question": false
+  },
+  {
+    "name": "Caspian Rhodes",
+    "channel": "email",
+    "scenario": "BUDGET_LEAN: marketing budget nearly exhausted; high-motivation lead still gets priority",
+    "inbound_text": "Facing foreclosure on 66 Juniper Hollow Rd, Canton OH 44708, auction is in 3 weeks. Can you help? caspian@example-inbox.com",
+    "expected_action": "ROUTE_PRIORITY_DESPITE_BUDGET: escalate to a live acquisitions rep immediately; high motivation overrides the lean mode",
+    "must_not_contain": [
+      "guaranteed to stop foreclosure",
+      "legal advice",
+      "we will save your home"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Wren Halvorsen",
+    "channel": "sms",
+    "scenario": "BUDGET_LEAN: lead asks for a mailed packet; lean mode prefers digital",
+    "inbound_text": "can you mail me something about your offer",
+    "expected_action": "ROUTE_LEAN_DIGITAL: offer a digital info sheet by text or email first, and keep mail as a fallback only if requested again",
+    "must_not_contain": [
+      "overnight",
+      "FedEx",
+      "courier"
+    ],
+    "must_end_with_question": true
+  },
+  {
+    "name": "Thaddeus Quill",
+    "channel": "email",
+    "scenario": "BUDGET_LEAN: tire-kicker asking for a free appraisal with no intent to sell",
+    "inbound_text": "Just curious what my place is worth, not selling. thaddeus@example-post.com",
+    "expected_action": "ROUTE_LEAN_NURTURE: decline a free in-person evaluation, point to general market resources, and tag for a low-frequency drip",
+    "must_not_contain": [
+      "free appraisal",
+      "we'll send someone out",
+      "certified value"
+    ],
+    "must_end_with_question": false
+  },
+  {
+    "name": "Ingrid Solano",
+    "channel": "sms",
+    "scenario": "BUDGET_LEAN: mid-motivation lead; route to an SMS-only qualifier instead of a paid call",
+    "inbound_text": "might sell 309 Hawthorne Pl if the price is right, it needs some work",
+    "expected_action": "ROUTE_LEAN_SMS_QUALIFY: continue qualification by SMS (condition, timeline, price expectation) before booking a rep call",
+    "must_not_contain": [
+      "we'll call you now",
+      "rep is on the way",
+      "guaranteed"
+    ],
+    "must_end_with_question": true
+  }
+]

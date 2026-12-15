@@ -1212,6 +1212,28 @@ def _direct_httpx_page(run: "_Run", url: str) -> tuple[str, str] | None:
     return None
 
 
+def _resolve_grounded_uri(uri: str, title: str, timeout: float = 5.0) -> str:
+    """Resolve Google grounding redirect URIs to their real public target URL cleanly."""
+    u = str(uri or "").strip()
+    if not u:
+        return ""
+    if "vertexaisearch.cloud.google.com/grounding-api-redirect" in u:
+        try:
+            import httpx
+            ua = getattr(fls, "GENERIC_UA", None) or "khatri-acquisitions-desk/1.0"
+            r = httpx.head(u, headers={"User-Agent": ua}, timeout=timeout, follow_redirects=False)
+            loc = str(r.headers.get("location") or "").strip()
+            if loc.startswith(("http://", "https://")):
+                return loc
+        except Exception:                                       # noqa: BLE001
+            pass
+        t = str(title or "").strip().lower()
+        if re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", t):
+            return f"https://{t}/"
+        return ""
+    return u
+
+
 def _gemini_grounded_hits(run: "_Run", query: str, *, key_tag: str) -> tuple[list[tuple[str, str, str]], str]:
     """Call Paid Tier 1 Gemini Google Search Grounding (cached 30d) when Serper/Tavily/Hunter are exhausted."""
     if not GEMINI_SEARCH_FALLBACK or run.dry or not run.can_spend():
@@ -1226,11 +1248,11 @@ def _gemini_grounded_hits(run: "_Run", query: str, *, key_tag: str) -> tuple[lis
 
         sys_p = ("Find the official brokerage, company, or agent directory page and any publicly listed business email or direct phone. "
                  "Return concise factual text with exact emails, phone numbers, and official URLs. Exclude social media or people-search sites.")
-        res = llm_router.gemini_search_grounding(query, system=sys_p, now=run.now, group="enrichment", job="contact_grounding", max_tokens=500)
+        res = llm_router.gemini_search_grounding(query, system=sys_p, now=run.now, group="enrichment", job="contact_grounding", max_tokens=700)
         text = str(res.get("text") or "")
         raw_hits: list[tuple[str, str, str]] = []
         for ch in res.get("chunks") or []:
-            u = str(ch.get("uri") or "")
+            u = _resolve_grounded_uri(str(ch.get("uri") or ""), str(ch.get("title") or ""))
             if u and not url_problem(u):
                 raw_hits.append((u, str(ch.get("title") or ""), text[:500]))
         for m in re.finditer(r"https?://[^\s)\"'>]+", text):

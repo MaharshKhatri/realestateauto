@@ -301,8 +301,8 @@ def seller_number(text):
     if price and (price[1] or price[3] or "," in price[2]) and not RENT.match(text.strip()):
         value = float(price[2].replace(",", "")) * (1000 if price[3] else 1)
         return int(value) if 5_000 <= value <= 20_000_000 else None
-    price = re.search(r"\b(?:net|needs? to net|bottom line|breaks? even (?:at|around)|at least|(?:would|will) (?:take|accept))\s*"
-                      r"(?:of |is |at )?\$?([\d,]+(?:\.\d+)?)\s*(k)?\b", text, re.I)        # v5.6: "breaks even at 35k", "at least 165k"
+    price = re.search(r"\b(?:netting|net|needs? to net|bottom line|breaks? even (?:at|around)|at least|(?:would|will) (?:take|accept))\s*"
+                      r"(?:of |is |at )?\$?([\d,]+(?:\.\d+)?)\s*(k)?\b", text, re.I)        # v5.6/v7.7: "netting $350k", "at least 165k"
     if price:
         value = float(price[1].replace(",", "")) * (1000 if price[2] else 1)
         return int(value) if 5_000 <= value <= 20_000_000 else None

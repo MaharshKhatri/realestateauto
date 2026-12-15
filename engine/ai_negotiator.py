@@ -503,16 +503,31 @@ def facts_hash(facts: dict[str, Any]) -> str:
 
 
 # -- small helpers kept from the first version ----------------------------------------------------------------------------------------
+CLOSING_FEWSHOTS_IN_MEMORY = True
+CLOSING_FEWSHOTS_PATH = ROOT / "prompt_playbooks" / "closing_fewshots.md"
+
+
 def memory_path() -> Path:
     return Path(os.environ.get("AI_MEMORY_PATH") or ROOT / "data" / "brain" / "strategy_memory.md")
 
 
 def strategy_memory() -> str:
+    parts: list[str] = []
     try:
         text = memory_path().read_text(encoding="utf-8")
+        if text.strip():
+            parts.append(redact(text)[:MEMORY_CHARS])
     except OSError:
-        return ""
-    return redact(text)[:MEMORY_CHARS]
+        pass
+    if CLOSING_FEWSHOTS_IN_MEMORY:
+        try:
+            if CLOSING_FEWSHOTS_PATH.exists():
+                fs = CLOSING_FEWSHOTS_PATH.read_text(encoding="utf-8")
+                if fs.strip():
+                    parts.append("CLOSING FEW-SHOTS PLAYBOOK:\n" + fs[:4500])
+        except OSError:
+            pass
+    return "\n\n".join(parts)[:MEMORY_CHARS + 4600]
 
 
 def redact(text: str) -> str:

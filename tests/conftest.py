@@ -679,11 +679,12 @@ def _pre_v77_defaults(request):
         yield
         return
     from engine import (
-        auto_negotiator, ceo_negotiator, contact_enrichment, deal_ledger,
+        ai_negotiator, auto_negotiator, ceo_negotiator, contact_enrichment, deal_ledger,
         dispo_launch, email_verifier, free_lead_sourcing, llm_router,
         public_data_enricher, unsent_drafts,
     )
     mp = pytest.MonkeyPatch()
+    mp.setattr(ai_negotiator, "CLOSING_FEWSHOTS_IN_MEMORY", False)
     mp.setattr(email_verifier, "LOCAL_MX_FALLBACK", False)
     mp.setattr(llm_router, "PAID_TIER1_ALIAS", False)
     mp.setattr(llm_router, "PAID_TIER1_NONCLOSING_ROUTES", False)
