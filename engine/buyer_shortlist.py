@@ -32,6 +32,7 @@ CLI (dry by default; nothing is sent without --send):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import logging
@@ -513,6 +514,9 @@ BLAST_WHOLE_SHORTLIST = True   # v7.5: an accepted / BUYER_HUNT / signed deal's 
 
 
 def _target_price(deal: dict[str, Any], now: datetime) -> float:
+    deal = deal_ledger.apply_canonical_deal_facts(dict(deal or {}))
+    if spec := deal_ledger.canonical_lock_spec(deal.get("street"), deal.get("state")):
+        return float(spec["buyer_price"])
     try:
         from engine import anthropic_dispo_brain
         return _amount(anthropic_dispo_brain._target_price(deal, now))
@@ -725,12 +729,74 @@ def _unpitched_shortlist_ids(deal: dict[str, Any]) -> list[str]:
     return out
 
 
+def _action_age_time(action: dict[str, Any], deal: dict[str, Any]) -> datetime | None:
+    for key in ("reserved_at", "at", "added", "created_at", "updated"):
+        if dt := _when(action.get(key)):
+            return dt
+    trig = str(action.get("trigger") or "")
+    for prefix in ("shortlist:", "metro:", "blast:", "reblast:"):
+        if trig.startswith(prefix):
+            if dt := _when(trig[len(prefix):]):
+                return dt
+    return _when(deal.get("shortlist_blast_at"))
+
+
+def _reap_stale_pitches(deal: dict[str, Any], now_dt: datetime, *, max_age: timedelta = timedelta(hours=2), persist: bool = True) -> int:
+    """Expire pending/reserved pitch or metro_pitch actions stuck past `max_age` so blasts never starve forever."""
+    actions = deal.get("actions") or {}
+    reaped_ids: list[str] = []
+    reaped_tos: set[str] = set()
+    for aid, a in actions.items():
+        if not isinstance(a, dict) or a.get("kind") not in {"pitch", "metro_pitch"}:
+            continue
+        if a.get("status") not in {"pending", "reserved"}:
+            continue
+        ts = _action_age_time(a, deal)
+        if ts is None or now_dt - ts <= max_age:
+            continue
+        a["status"] = "expired"
+        a["expired_at"] = now_dt.isoformat()
+        a["expired_reason"] = "stale_gt_2h"
+        reaped_ids.append(str(aid))
+        if to := str(a.get("to") or "").lower():
+            reaped_tos.add(to)
+    if not reaped_ids:
+        return 0
+    sl = deal.get("shortlist")
+    if isinstance(sl, dict) and isinstance(sl.get("blast_attempted"), list):
+        live_tos = {str(a.get("to") or "").lower() for a in actions.values()
+                    if isinstance(a, dict) and a.get("status") not in {"superseded", "expired"}}
+        stale_tos = reaped_tos - live_tos
+        sl["blast_attempted"] = [bid for bid in sl["blast_attempted"] if str(bid).lower() not in stale_tos]
+    deal_id = str(deal.get("id") or "")
+    if persist and deal_id and deal_ledger.path().exists():
+        with contextlib.suppress(Exception):
+            with desk_state.edit(deal_ledger.path(), {"deals": {}}) as doc:
+                cur = (doc.get("deals") or {}).get(deal_id)
+                if isinstance(cur, dict):
+                    cur_actions = cur.get("actions") or {}
+                    for aid in reaped_ids:
+                        if isinstance(cur_actions.get(aid), dict) and cur_actions[aid].get("status") in {"pending", "reserved"}:
+                            cur_actions[aid].update(status="expired", expired_at=now_dt.isoformat(), expired_reason="stale_gt_2h")
+                    csl = cur.get("shortlist")
+                    if isinstance(csl, dict) and isinstance(csl.get("blast_attempted"), list):
+                        live_c = {str(a.get("to") or "").lower() for a in cur_actions.values()
+                                  if isinstance(a, dict) and a.get("status") not in {"superseded", "expired"}}
+                        csl["blast_attempted"] = [bid for bid in csl["blast_attempted"] if str(bid).lower() not in (reaped_tos - live_c)]
+    return len(reaped_ids)
+
+
+REAP_STALE_PITCHES_V80 = True
+
+
 def blast_due_for(deal: dict[str, Any], now: datetime | None = None) -> bool:
+    now_dt = now or datetime.now(timezone.utc)
+    if REAP_STALE_PITCHES_V80:
+        _reap_stale_pitches(deal, now_dt, persist=True)
     at = trigger_at(deal)
     last = _when(deal.get("shortlist_blast_at"))
     if at and (not last or at > last):
         return True
-    now_dt = now or datetime.now(timezone.utc)
     if CLEAR_SHORTLISTS_24H and (deal.get("stage") == "UNDER_CONTRACT" or deal.get("status") == "BUYER_HUNT"):
         if _unpitched_shortlist_ids(deal) and not _live_buyer_pitch(deal):
             if not last or now_dt - last >= timedelta(minutes=30):
@@ -763,6 +829,11 @@ def blast(deal_key: str, now: datetime, *, gateway=None) -> int:
     from engine import kill_switches
     deal = deal_ledger.doc()["deals"].get(deal_key)
     if not deal or deal.get("stage") in CLOSED or not blast_due_for(deal, now):
+        return 0
+    from engine import deal_underwriting
+    viable_blast, why_nv = deal_underwriting.is_viable_for_buyer_blast(deal)
+    if not viable_blast:
+        LOGGER.info("shortlist blast skipped for deal %s: %s", deal_key, why_nv)
         return 0
     if not (deal.get("shortlist") or {}).get("buyers"):
         refresh(deal_key, now)

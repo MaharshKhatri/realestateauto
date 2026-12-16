@@ -588,6 +588,9 @@ TARGET_FLOOR_GUARD = True
 
 
 def _target_price(deal, now):
+    deal = ledger.apply_canonical_deal_facts(dict(deal or {}))
+    if spec := ledger.canonical_lock_spec(deal.get("street"), deal.get("state")):
+        return int(spec["buyer_price"])
     facts = deal.get("facts") or {}
     under = deal.get("underwriting") or {}
     fee = min(15_000, max(5000, deal_underwriting.amount(deal.get("assignment_target") or 8000)))
@@ -647,6 +650,7 @@ def _metro_teaser(deal, price, now, *, footer=True):
 def teaser_details(deal, price):
     """The address-free description a buyer teaser carries: market, size, occupancy, condition words and a rounded price band."""
     from engine import photo_packer
+    deal = ledger.apply_canonical_deal_facts(dict(deal or {}))
     facts = deal.get("facts") or {}
     is_uc = deal.get("stage") == "UNDER_CONTRACT" or bool(deal.get("contract_executed"))
     if photo_packer.HIDE_UNCONTRACTED_SPECS_V78 and not is_uc:
@@ -1040,8 +1044,15 @@ def pitch(deal, contacts, now):
         request = ("Do you represent a rehab buyer looking here?" if "agent" in role else
                    "Would this fit a local borrower's project?" if "lend" in role or "hml" in role else
                    "Do you have a buyer for a potential 50/50 JV?" if "jv" in role else "Are you buying in this area?")
-        detail = str(deal.get("teaser") or "I am coordinating a possible local investment opportunity.")
-        body = f"Hi there,\n\n{detail} The market is {deal.get('market') or deal.get('city')}. {request} I can share a comp summary after we confirm terms."   # v6.2c-2: never the ZIP
+        market_label = str(deal.get("market") or deal.get("city") or "your market").strip()
+        state_label = str(deal.get("state") or "").strip().upper()
+        loc = f"{market_label}, {state_label}".strip(", ") if market_label else state_label
+        custom = str(deal.get("teaser") or "").strip()
+        if custom and not re.search(r"(?i)possible local investment opportunity", custom):
+            body = f"Hi there,\n\n{custom} The market is {market_label}. {request} I can share a comp summary after we confirm terms."   # v6.2c-2: never the ZIP
+        else:
+            q_tail = request.rstrip("?")
+            body = f"Hi there,\n\nQuick question on {loc or 'your market'}: {q_tail[0].lower() + q_tail[1:] if q_tail else 'are you buying there'}? I can share full comps and numbers once confirmed."
         outreach_policy.anti_circumvention_guard(body,deal,b)
         before = len(deal.get("actions",{}))
         a = ledger.enqueue(deal,"pitch",dest,body,"initial",lane=1, subject=f"Investor project in {deal.get('market') or deal.get('city') or deal.get('state')}")

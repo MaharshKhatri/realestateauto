@@ -71,7 +71,7 @@ import threading
 import time
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 from urllib.parse import urlsplit
@@ -89,7 +89,8 @@ from engine import email_verifier as ev  # noqa: E402
 ET = na.ET
 SOURCE = "enrich_buyers"
 LEDGER_NAME = "enrich_buyers_ledger.json"
-SOURCES = frozenset({"hunter", "serper", "tavily", "jina", "firecrawl"})     # contract A's sources; anything else is never stored
+SOURCES = frozenset({"hunter", "serper", "tavily", "jina", "firecrawl"})     # contract A legacy credit-counted sources
+ACCEPTABLE_SOURCES = SOURCES | frozenset({"gemini_grounded", "gemini_paid", "direct_httpx"})
 # Tavily's terms bar its use for unsolicited marketing, and every lookup here is buyer marketing (what it finds feeds a cold partner note):
 # Tavily is let in only by the operator's switch, the one contact_enrichment reads for company lookups (tavily_guard, provenance_problem).
 TAVILY_SWITCH = "CONTACT_ENRICHMENT_TAVILY_COMPANIES"
@@ -681,7 +682,7 @@ def email_problem(email: str, verdict: str, *, stops: Stops, taken: set[str]) ->
 def provenance_problem(source: str, url: str) -> str | None:
     """A found contact is kept only from one of the five sources, never with evidence on a denied host, and never from Tavily unless the
     operator's switch lets buyer marketing use it (the last line behind tavily_guard, whatever contact_enrichment did)."""
-    if source not in SOURCES:
+    if source not in ACCEPTABLE_SOURCES:
         return "source_not_allowed"
     if url and denied_evidence(url):
         return "denied_evidence"
@@ -702,7 +703,7 @@ def stored_problem(row: dict[str, Any], key: str) -> str | None:
     read again before --partners pitches the row: an address or phone Tavily found while the operator's switch was on is used for buyer
     marketing only while the switch still is. A contact with no source of ours (typed by the operator, from a pack) is not judged: None."""
     source = str(row.get(f"{key}_source") or "").strip().lower()
-    if source not in SOURCES:
+    if source not in ACCEPTABLE_SOURCES:
         return None
     return provenance_problem(source, str(row.get(f"{key}_evidence_url") or "").strip())
 
@@ -1047,8 +1048,16 @@ class Enricher:
             counter["over_limit"] += 1
             return False
         if exhausted(self.budget_before):
-            counter["budget_exhausted"] += 1
-            return False
+            from engine import anthropic_client as ac
+            has_gemini = (
+                getattr(self.ce, "GEMINI_SEARCH_FALLBACK", False)
+                and ac.gemini_paid_tier1()
+                and bool(ac.env_setting("GEMINI_PAID_API_KEY") or ac.env_setting("GEMINI_API_KEY"))
+                and ac.gemini_paid_room(self.now) > 0.05
+            )
+            if not has_gemini:
+                counter["budget_exhausted"] += 1
+                return False
         return True
 
     def search(self, kind: str, kwargs: dict[str, Any], counter: Counter) -> Any:
@@ -1282,7 +1291,7 @@ class Enricher:
             self.errors[f"partner_queue:{type(exc).__name__}"] += 1
             return
         rules = na.state_rules()
-        cands = [r for r in rows if str(r.get("email_source") or "") in SOURCES and str(r.get("email_verdict") or "") == ev.SAFE
+        cands = [r for r in rows if str(r.get("email_source") or "") in ACCEPTABLE_SOURCES and str(r.get("email_verdict") or "") == ev.SAFE
                  and str(r.get("email") or "").strip()]
         if self.zips is not None:                               # a ZIP blitz pitches only the buyers placed in its ZIPs
             kept = [r for r in cands if in_zips(r, self.zips)]
@@ -1479,6 +1488,93 @@ class Enricher:
         if self.zips is not None:
             out["zips"] = sorted(self.zips)                     # ZIP codes only: the filter this run was asked for
         return out
+
+
+def sync_detroit_leaderboard_buyers(
+    now: datetime | None = None,
+    *,
+    limit: int = 30,
+    refresh: bool = False,
+    dry: bool = False,
+    registry_path: Path | None = None,
+    csv_path: Path | None = None,
+) -> dict[str, Any]:
+    """Read/run scripts/detroit_buyer_leaderboard.py ($0 open data) and merge repeat Detroit LLC cash buyers into verified_buyers.json."""
+    now = now or datetime.now(ET)
+    det_dir = ROOT / "data" / "detroit"
+    found = sorted(det_dir.glob("buyer_leaderboard_*.csv")) if det_dir.is_dir() else []
+    target_csv = Path(csv_path) if csv_path else (found[-1] if found else None)
+    need_run = refresh or target_csv is None or (now.timestamp() - target_csv.stat().st_mtime > 7 * 86400)
+    err = ""
+    if need_run and not dry and csv_path is None:
+        try:
+            import detroit_buyer_leaderboard as lb
+            lb.main(["--run", "--top", str(limit), *(["--refresh"] if refresh else [])])
+            found = sorted(det_dir.glob("buyer_leaderboard_*.csv")) if det_dir.is_dir() else []
+            target_csv = found[-1] if found else None
+        except SystemExit:
+            found = sorted(det_dir.glob("buyer_leaderboard_*.csv")) if det_dir.is_dir() else []
+            target_csv = found[-1] if found else None
+        except Exception as exc:  # noqa: BLE001
+            err = f"leaderboard:{type(exc).__name__}"
+    if target_csv is None or not target_csv.exists():
+        return {"added": 0, "total_leaderboard": 0, "error": err or "no_leaderboard_csv"}
+    import csv as _csv
+    with target_csv.open(newline="", encoding="utf-8-sig") as fh:
+        lb_rows = [dict(r) for r in _csv.DictReader(fh)]
+    if not lb_rows:
+        return {"added": 0, "total_leaderboard": 0, "csv_path": str(target_csv)}
+    stops = Stops.load()
+    reg_file = Path(registry_path) if registry_path else irp.registry_path()
+    candidates: list[dict[str, Any]] = []
+    for r in lb_rows[:max(limit, len(lb_rows))]:
+        entity = " ".join(str(r.get("entity") or "").split())
+        if entity_problem(entity):
+            continue
+        try:
+            buys = int(float(r.get("buys") or 0))
+        except (TypeError, ValueError):
+            buys = 0
+        if buys < 2:
+            continue
+        zips = []
+        for part in str(r.get("top_zips") or "").split(";"):
+            z = part.split(":", 1)[0].strip()
+            if re.fullmatch(r"\d{5}", z) and z not in zips:
+                zips.append(z)
+        lo = _num(r.get("min"))
+        hi = _num(r.get("max"))
+        band = f" (${int(lo):,}-${int(hi):,})" if lo and hi else ""
+        box = (f"Detroit ZIPs {', '.join(zips[:4])}{band}; {buys} recorded Detroit cash purchases"
+               if zips else f"Detroit houses{band}; {buys} recorded Detroit cash purchases")
+        candidates.append({
+            "name": entity, "company": entity, "role": DISCOVER_ROLE, "market": "Detroit, MI",
+            "zips": zips[:MAX_BOX_ZIPS], "box": box, "box_source": "public_record",
+            "purchases": buys, "last_purchase": str(r.get("latest_buy") or ""),
+            "price_min": lo, "price_max": hi, "email": "", "phone": "",
+            "email_verdict": "", "source": "public_record:detroit_buyer_leaderboard",
+            "outreach_class": irp.STANDARD, "added_at": now.astimezone(timezone.utc).isoformat()[:10],
+        })
+    if dry:
+        return {"added": 0, "candidates": len(candidates), "total_leaderboard": len(lb_rows), "csv_path": str(target_csv)}
+    added = 0
+    with registry_lock():
+        existing = irp.load_registry(reg_file)
+        if not isinstance(existing, dict) or not isinstance(existing.get("buyers"), list):
+            existing = {"buyers": []}
+        rows = existing["buyers"]
+        names = registry_name_keys(rows)
+        for c in candidates:
+            k = name_key(c["name"])
+            if not k or k in names or stops.row_stopped(c):
+                continue
+            rows.append(c)
+            names.add(k)
+            added += 1
+        if added:
+            existing["updated_at"] = now.astimezone(timezone.utc).isoformat()
+            irp.write_private_json(reg_file, existing)
+    return {"added": added, "total_leaderboard": len(lb_rows), "csv_path": str(target_csv), **({"error": err} if err else {})}
 
 
 def run_enrichment(opts: Options) -> dict[str, Any]:

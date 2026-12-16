@@ -185,6 +185,7 @@ def _fmt_band(band: Any, single: Any = None, fallback: str = "TBD") -> str:
 def render_deal_sheet_html(pack: dict[str, Any], deal: dict[str, Any], *, deal_key: str = "") -> str:
     """Render a self-contained print-ready 1-page HTML Deal Sheet for an UNDER_CONTRACT deal."""
     esc = html.escape
+    deal = deal_ledger.apply_canonical_deal_facts(dict(deal or {}))
     city = str(deal.get("city") or "Columbus").strip()
     state = str(deal.get("state") or "OH").strip().upper()
     zip_code = str(deal.get("zip") or "").strip()
@@ -312,6 +313,7 @@ def build_launch_pack(deal: dict[str, Any], *, deal_key: str = "", now: datetime
                       write_files: bool = True) -> dict[str, Any]:
     """Build complete multi-channel dispo launch pack for one UNDER_CONTRACT deal and optionally save .json + .md."""
     now = now or datetime.now(timezone.utc)
+    deal = deal_ledger.apply_canonical_deal_facts(dict(deal or {}))
     city = str(deal.get("city") or "Columbus").strip()
     state = str(deal.get("state") or "OH").strip().upper()
     zip_code = str(deal.get("zip") or "").strip()

@@ -33,21 +33,23 @@ def compact(value):
 
 
 def first_name(row):
+    from engine import human_copy
     name = compact(row.get("first_name") or row.get("agent_name") or row.get("name"))
     token = name.split()[0].rstrip(",.") if name else ""
-    if len(token) <= 1:
+    if len(token) <= 1 or token.lower() in human_copy.JUNK_GREETING_TOKENS:
         return ""
     return token.title() if token.isupper() else token
 
 
 def buyer_market(row):
-    zips = row.get("allowed_zips") or row.get("zips") or re.findall(r"\b\d{5}\b", str(row.get("box") or ""))
-    if isinstance(zips, str):
-        zips = re.findall(r"\b\d{5}\b", zips)
+    raw_zips = row.get("allowed_zips") or row.get("zips") or re.findall(r"\b\d{5}\b", str(row.get("box") or ""))
+    if isinstance(raw_zips, str):
+        raw_zips = re.findall(r"\b\d{5}\b", raw_zips)
+    zips = list(dict.fromkeys(str(z).strip() for z in (raw_zips or ()) if str(z).strip()))
     market = compact(row.get("market") or row.get("city")).split(",")[0]
     if not market and not zips:
         return ""
-    return " ".join(filter(None, (market, "/".join(str(z) for z in list(zips)[:2]))))
+    return " ".join(filter(None, (market, "/".join(zips[:2]))))
 
 
 def listing_hooks(row):

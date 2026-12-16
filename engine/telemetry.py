@@ -636,5 +636,12 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def evaluate_hourly_invariants(now: datetime | None = None, *, root: Path = ROOT, **kwargs: Any) -> list[tuple[str, str]]:
+    """Leaf-safe wrapper around engine.watchdog_invariants.evaluate_hourly_invariants for watchdog processes."""
+    import importlib
+    mod = importlib.import_module("engine.watchdog_invariants")
+    return mod.evaluate_hourly_invariants(now, root=root, **kwargs)
+
+
 if __name__ == "__main__":
     raise SystemExit(main())

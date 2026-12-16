@@ -61,6 +61,18 @@ def e164(phone) -> str:
     return "+1" + digits if len(digits) == 10 else ""
 
 
+def record(phone, kind: str, *, carrier: str = "", now: datetime | None = None, state_dir=None) -> bool:
+    """Persist a known line type (e.g., 'voip' learned from Telnyx 40021) in the local carrier cache."""
+    number = e164(phone)
+    line = str(kind or "").strip().lower()
+    if not number or not line:
+        return False
+    ts = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+    with db(state_dir) as con:
+        con.execute("INSERT OR REPLACE INTO carrier_lookup VALUES (?,?,?,?)", (number, line, str(carrier or ""), ts))
+    return True
+
+
 def _telnyx(number):
     req = urllib.request.Request(f"https://api.telnyx.com/v2/number_lookup/{number}?type=carrier",
                                  headers={"Authorization": f"Bearer {os.environ['TELNYX_API_KEY']}", "Accept": "application/json"})

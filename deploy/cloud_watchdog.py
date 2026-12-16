@@ -275,6 +275,12 @@ def decide(p: Probes, now: datetime, st: dict[str, Any]) -> list[Problem]:
                                            f"(~{st['net_fail'] * 10} min): nothing can be read or sent (firewall, VM network or Google blocking this IP range)"))
     if p.unit.state == "active":
         out.extend(capacity_problems(p.capacity, now))
+        try:
+            from engine import watchdog_invariants
+            for k, msg in watchdog_invariants.evaluate_hourly_invariants(now, root=ROOT):
+                out.append(Problem(k, msg))
+        except Exception:  # noqa: BLE001
+            pass
     if p.disk_gb < MIN_DISK_GB:
         out.append(Problem("disk-low", f"only {p.disk_gb:.1f} GB of disk is free (the sender stops under 0.3 GB)"))
     if p.available_mb < MIN_AVAILABLE_MB:

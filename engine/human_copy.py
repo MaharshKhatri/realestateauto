@@ -150,18 +150,31 @@ def _letters_name(raw: str) -> str:
     return " ".join(w for w in words if re.search(r"[A-Za-z]", w))
 
 
+JUNK_GREETING_TOKENS = frozenset({
+    "image", "sent", "maharsh", "khatri", "unverified", "unknown", "cid", "null", "none", "admin",
+    "associate", "associates", "broker", "brokers", "realtor", "realtors", "agent", "agents",
+    "team", "office", "offices", "llc", "inc", "corp",
+})
+
+
 def sanitize_greeting(text: str) -> str:
     """v6.0 item 11 (2026-12-09 "Hi <<<,"): the opening "Hi <name>," keeps only letters in the name, and falls back to "Hi there," when no
-    letter is left. Applied at every send point (e-mail replies, cold sends, texts), so no draft can carry a mangled display name."""
+    letter is left or when a role/junk/self token leaks in. Applied at every send point."""
     body = str(text or "")
     m = _GREETING_LINE.match(body)
     if not m or m.group(2) is None:
         return body
     raw = m.group(2)
-    if re.fullmatch(r"[A-Za-z][A-Za-z'\- ]*", raw.strip()):
+    words = [w for w in raw.strip().split() if w]
+    non_team_junk = JUNK_GREETING_TOKENS - {"team"}
+    has_junk = any(w.strip(".,").lower() in non_team_junk for w in words) or raw.strip().lower() == "team"
+    if not has_junk and re.fullmatch(r"[A-Za-z][A-Za-z'\- ]*", raw.strip()):
         return body
     name = _letters_name(raw)
-    fixed = f"{m.group(1)} {name.split()[0] if name else 'there'},"
+    tok = name.split()[0] if name else ""
+    if not tok or tok.lower() in JUNK_GREETING_TOKENS or has_junk:
+        tok = "there"
+    fixed = f"{m.group(1)} {tok},"
     return fixed + body[m.end():]
 
 
@@ -174,11 +187,13 @@ def first_name(name: str | None, fallback: str = "there") -> str:
         core = re.sub(r"(?i)\s*\b(?:llc|inc|l\.l\.c\.)\.?$", "", core).strip(" .,")
         core = re.sub(r"(?i)\s+team$", "", core).strip()
         if core and len(core.split()) <= 3 and re.fullmatch(r"[A-Za-z][A-Za-z&.'\- ]*", core):
-            return f"{postal_title(core) if core.isupper() or core.islower() else core} Team"
+            first_core = core.split()[0].lower()
+            if first_core not in JUNK_GREETING_TOKENS:
+                return f"{postal_title(core) if core.isupper() or core.islower() else core} Team"
         return fallback
     parts = _letters_name(raw).split()
     first = parts[0].title() if parts else ""
-    if not first or first.lower() in {"associate", "broker", "realtor", "agent", "team", "office", "llc", "inc", "corp"}:
+    if not first or first.lower() in JUNK_GREETING_TOKENS:
         return fallback
     return first
 
@@ -749,7 +764,8 @@ def word_count(text: str) -> int:
 
 _GREETING_ANY = re.compile(r"^\s*(?:hi|hello|hey|dear|good (?:morning|afternoon|evening))\b([^\n]{0,80})", re.I | re.M)
 _GREETING_BAD = re.compile(
-    r"\b(?:partners?|buyers?|agents?|associates?|brokers?|realtors?|offices?|llc|inc|corp|ltd|company|realty)\b|"
+    r"\b(?:partners?|buyers?|agents?|associates?|brokers?|realtors?|offices?|llc|inc|corp|ltd|company|realty|"
+    r"image|sent|unverified|maharsh|khatri)\b|"
     r"^\s*(?:the\s+)?teams?\s*$|<<<|>>>|[{}]",
     re.I,
 )

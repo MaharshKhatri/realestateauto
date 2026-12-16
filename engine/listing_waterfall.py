@@ -16,6 +16,7 @@ repeated orchestrator ticks never hammer upstream providers or burn credits.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -668,6 +669,20 @@ def pull_fallback_listings(
             }
             consider(cand, "waterfall_search_candidates")
 
+    # 4. Paid Tier 1 Gemini Search Grounding (upstream discovery when Realtor/Tavily/Serper are blocked or exhausted)
+    if len(out) < min(6, limit) and not dry:
+        gem_cands = gemini_grounded_listings(
+            market,
+            pol,
+            zip_code=zips[0] if zips else "",
+            now=now,
+            limit=max(4, limit - len(out)),
+            dry=dry,
+            stats=stats,
+        )
+        for cand in gem_cands:
+            consider(cand, "waterfall_gemini_candidates")
+
     # Enrich top candidates missing agent contact / year_built and attach Census geocode
     ranked = sorted(out.values(), key=fls._rank_key)[:limit]
     enriched: list[dict[str, Any]] = []
@@ -681,3 +696,114 @@ def pull_fallback_listings(
         if fls.screen_candidate(c, pol, now=now, market=market) is None:
             enriched.append(c)
     return _attach_geocode(enriched)
+
+
+_GEMINI_LISTING_CACHE_KEY = "waterfall:gemini_listings:v1:"
+
+
+def gemini_grounded_listings(
+    market: dict[str, Any],
+    pol: dict[str, Any],
+    *,
+    zip_code: str = "",
+    now: datetime,
+    limit: int = 8,
+    dry: bool = False,
+    stats: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Paid Tier 1 Gemini Search Grounding upstream listing discovery inside the $9/mo cap."""
+    st = str(market.get("state") or "").strip().upper()
+    if dry or st in BARRED_STATES:
+        return []
+    mkey = str(market.get("key") or market.get("label") or st).lower()
+    ck = f"{_GEMINI_LISTING_CACHE_KEY}{mkey}:{zip_code or 'all'}"
+    hit = fls._cached(ck, now, max_age_days=0.5)
+    if isinstance(hit, list):
+        if stats is not None:
+            stats["waterfall_gemini_cache_hits"] = stats.get("waterfall_gemini_cache_hits", 0) + len(hit)
+        return [c for c in hit if isinstance(c, dict)][:limit]
+    from engine import anthropic_client as ac, llm_router
+    if not (ac.gemini_paid_tier1() or os.environ.get("LLM_GEMINI_PAID", "").strip().lower() in ("1", "true", "yes", "on")):
+        return []
+    if not (llm_router._env_key("GEMINI_PAID_API_KEY") or llm_router._env_key("GEMINI_API_KEY")):
+        return []
+    if ac.gemini_paid_room(now) <= 0.15:
+        return []
+    lo, hi, dom = fls.screen_numbers(pol, market)
+    city = str(market.get("label") or market.get("key") or "").split(",")[0].strip()
+    area = f"{city}, {st}" + (f" (focus ZIP {zip_code})" if zip_code else "")
+    prompt = (
+        f"Find {min(limit, 8)} currently active for-sale 1-3 family distressed, fixer-upper, price-reduced, or stale ({dom}+ DOM) "
+        f"residential listings in {area} priced between ${int(lo):,} and ${int(hi):,}. Exclude auctions, land bank / DLBA shells, "
+        f"demolition lots, and turnkey remodels.\n"
+        "Return ONLY a JSON array of objects with keys: street, city, state, zip, ask, beds, baths, sqft, year_built, dom, "
+        "price_cut, url, agent_name, agent_email, agent_phone, brokerage, description."
+    )
+    sys_p = "Real estate research assistant. Return strictly factual currently active listings found via Google Search in valid JSON array format."
+    try:
+        res = llm_router.gemini_search_grounding(
+            prompt, system=sys_p, now=now, group="sourcing", job="waterfall_gemini_discovery", max_tokens=1100, timeout=25.0
+        )
+    except Exception as exc:  # noqa: BLE001
+        if stats is not None:
+            stats["waterfall_gemini_error"] = type(exc).__name__
+        return []
+    text = str(res.get("text") or "").strip()
+    raw_list: list[dict[str, Any]] = []
+    if m_json := re.search(r"\[[\s\S]*\]", text):
+        with contextlib.suppress(ValueError, TypeError):
+            parsed = json.loads(m_json.group(0))
+            if isinstance(parsed, list):
+                raw_list = [r for r in parsed if isinstance(r, dict)]
+    out: list[dict[str, Any]] = []
+    for r in raw_list:
+        street = str(r.get("street") or "").strip()
+        r_city = str(r.get("city") or city).strip()
+        r_state = str(r.get("state") or st).strip().upper()
+        r_zip = re.sub(r"\D", "", str(r.get("zip") or zip_code or ""))[:5]
+        ask = fls._num(r.get("ask"))
+        if not street or not r_state or r_state in BARRED_STATES or len(r_zip) != 5 or not ask:
+            continue
+        url = str(r.get("url") or "").strip()
+        out.append({
+            "street": fls._hc().street(street) or street,
+            "city": r_city,
+            "state": r_state,
+            "zip": r_zip,
+            "county_fips": market.get("county_fips") or "",
+            "county": market.get("county") or "",
+            "ask": ask,
+            "dom": int(fls._num(r.get("dom")) or dom),
+            "price_cut": bool(r.get("price_cut")),
+            "beds": fls._num(r.get("beds")),
+            "baths": fls._num(r.get("baths")),
+            "sqft": fls._num(r.get("sqft")),
+            "year_built": int(fls._num(r.get("year_built"))) if fls._num(r.get("year_built")) else None,
+            "units": 1,
+            "property_type": "single_family",
+            "agent_name": str(r.get("agent_name") or "").strip(),
+            "agent_email": str(r.get("agent_email") or "").strip().lower(),
+            "agent_phone": str(r.get("agent_phone") or "").strip(),
+            "office": {"name": str(r.get("brokerage") or "").strip(), "email": ""},
+            "broker": {"name": str(r.get("brokerage") or "").strip()},
+            "raw": {"source": "gemini_grounded_waterfall", "details": [], "tags": [], "flags": {}, "description": {"text": str(r.get("description") or "")}},
+            "listing_id": hashlib.sha1(f"{street}|{r_zip}".encode()).hexdigest()[:16] if "hashlib" in globals() else url.rstrip("/").rpartition("/")[2],
+            "url": url,
+            "property_id": "",
+            "lat": None,
+            "lon": None,
+            "estimated_value": None,
+            "original_list_price": None,
+            "description": str(r.get("description") or "").strip(),
+            "distress": ["price_drop"] if r.get("price_cut") else [],
+            "market": market.get("key"),
+            "market_label": market.get("label"),
+            "last_sale_price": None,
+            "last_sale_date": None,
+        })
+    if out:
+        with contextlib.suppress(Exception):
+            fls._store(ck, out, now)
+        if stats is not None:
+            stats["waterfall_gemini_raw"] = stats.get("waterfall_gemini_raw", 0) + len(out)
+    return out[:limit]

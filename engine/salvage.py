@@ -44,6 +44,8 @@ ENABLED = os.getenv("SALVAGE_ENABLED", "on").strip().lower() not in ("0", "off",
 SALVAGE_NEXT_STEP_V78 = True                                       # v7.8: guarantee next-step question, skip gv/DEAD/sold, clean first name
 SCOPE_DAYS = 45
 DAILY_LIMIT = 25
+HOOK_MAX_SENDS = 10
+HOOK_WALL_SECONDS = 120.0
 GAP_SECONDS = (180, 480)
 SALVAGE_MIN, WATCH_MIN = 60, 35
 DEAD_STATUSES = ("sold", "dead", "pass", "no_wholesalers", "stop")
@@ -385,13 +387,45 @@ def sent_today(now: datetime) -> int:
     return sum(1 for (ts,) in rows if cv._parse(ts).astimezone(ET).date() == day)
 
 
+def _build_email_ctx() -> dict[str, Any]:
+    """Load national_autopilot state, send queues (23.6 MB), and ThreadIndex ONCE per salvage send() pass."""
+    from engine import auto_negotiator as an
+    na = an._na()
+    st = na.load_state()
+    return {
+        "na": na,
+        "st": st,
+        "io": an.GmailIO(),
+        "idx": an.build_index(st, na.load_queue(), na.load_partner_queue()),
+    }
+
+
+def _cached_email_blocked(t: Thread, email_ctx: dict[str, Any] | None) -> str:
+    """Check cached stop lists and local state before touching live IMAP."""
+    from engine import auto_negotiator as an
+    clean_addr = re.sub(r"^(?:e:|mailto:)", "", str(t.address or "").strip(), flags=re.I)
+    if email_ctx is not None:
+        st = email_ctx.get("st") or {}
+        if an.stopped(st, clean_addr):
+            return "on cached stop list"
+    try:
+        from engine.auto_negotiator import _na
+        na = (email_ctx or {}).get("na") or _na()
+        if na.suppression_reason(clean_addr, datetime.now(UTC)):
+            return "suppressed globally"
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
 def send(rows: list[Thread], now: datetime | None = None, *, limit: int = DAILY_LIMIT, dry_run: bool = False,
          deliver: Callable[[Thread, datetime], str] | None = None, sleep: Callable[[float], None] = time.sleep,
-         rng: random.Random | None = None) -> dict[str, Any]:
-    """One salvage per person, in score order, at most `limit` a day (the rest roll to tomorrow). HOPELESS persons are marked quiet."""
+         rng: random.Random | None = None, max_seconds: float | None = None) -> dict[str, Any]:
+    """One salvage per person, in score order, at most `limit` a day (and inside `max_seconds` when set). HOPELESS persons are marked quiet."""
     now = (now or datetime.now(UTC)).astimezone(UTC)
+    started = time.monotonic()
     rng = rng or random.Random()
-    deliver = deliver or _deliver
+    deliver_fn = deliver or _deliver
     report: dict[str, Any] = {"sent": [], "refused": [], "rolled": 0, "quiet": 0}
     for t in rows:
         if t.verdict == "HOPELESS" and not dry_run:
@@ -401,8 +435,12 @@ def send(rows: list[Thread], now: datetime | None = None, *, limit: int = DAILY_
             _alert(t)
     room = max(0, min(limit, DAILY_LIMIT) - sent_today(now))
     done: set[str] = set()
+    email_ctx: dict[str, Any] | None = None
     for t in sorted((t for t in rows if t.verdict == "SALVAGE"), key=lambda t: -t.score):
         if t.person in done:
+            continue
+        if max_seconds is not None and (time.monotonic() - started) >= max_seconds:
+            report["rolled"] += 1
             continue
         if room <= 0:
             report["rolled"] += 1
@@ -410,12 +448,21 @@ def send(rows: list[Thread], now: datetime | None = None, *, limit: int = DAILY_
         if not (d := cv.may_send(t.contact, "email" if t.channel == "email" else "sms", "salvage", t.text, t.prop, now, mailbox=t.mailbox)):
             report["refused"].append((t.street, d.reason))
             continue
+        if t.channel == "email" and deliver is None and not dry_run:
+            if email_ctx is None:
+                email_ctx = _build_email_ctx()
+            if cached_why := _cached_email_blocked(t, email_ctx):
+                report["refused"].append((t.street, cached_why))
+                continue
         if dry_run:
             report["sent"].append((t.street, t.mailbox, "dry-run"))
             done.add(t.person)
             room -= 1
             continue
-        why = deliver(t, now)
+        if t.channel == "email" and deliver is None:
+            why = _deliver(t, now, email_ctx=email_ctx)
+        else:
+            why = deliver_fn(t, now)
         if why:
             report["refused"].append((t.street, why))
             continue
@@ -424,25 +471,25 @@ def send(rows: list[Thread], now: datetime | None = None, *, limit: int = DAILY_
         done.add(t.person)
         room -= 1
         if room > 0:
-            sleep(rng.uniform(*GAP_SECONDS))
+            gap = rng.uniform(*GAP_SECONDS)
+            if max_seconds is not None and (time.monotonic() - started) + gap >= max_seconds:
+                continue
+            sleep(gap)
             now = datetime.now(UTC) if sleep is time.sleep else now
     return report
 
 
-def _deliver(t: Thread, now: datetime) -> str:
-    """'' = sent. E-mail through auto_negotiator.send_reply (check_reply: every send gate, the conversation gate, the state gate, lint, caps,
-    the 3-minute gap, the writer lock); a text through the program's SMS path (consent, brand cap, DNC, sticky number, conversation gate)."""
+def _deliver(t: Thread, now: datetime, *, email_ctx: dict[str, Any] | None = None) -> str:
+    """'' = sent. E-mail through auto_negotiator.send_reply (reusing cached ThreadIndex when provided)."""
     if t.channel == "email":
         from engine import auto_negotiator as an
         last = t.inbound[-1]
-        na = an._na()
         clean_addr = re.sub(r"^(?:e:|mailto:)", "", str(t.address or "").strip(), flags=re.I)
         inb = an.Inbound(mailbox=t.mailbox or last["mailbox"], folder="inbox", uid=0, message_id=last["message_id"] or "", sender=clean_addr,
                          sender_name=t.first_name, subject=f"Re: {t.street}", date=last["_ts"], text="",
                          in_reply_to=last["message_id"] or "", references=[last["message_id"]] if last["message_id"] else [])
-        st = na.load_state()
-        idx = an.build_index(st, na.load_queue(), na.load_partner_queue())
-        res = an.send_reply(inb, t.text, io=an.GmailIO(), st=st, idx=idx, now=now, auto=True, scenario="SALVAGE", state=t.state)
+        ctx = email_ctx if email_ctx is not None else _build_email_ctx()
+        res = an.send_reply(inb, t.text, io=ctx["io"], st=ctx["st"], idx=ctx["idx"], now=now, auto=True, scenario="SALVAGE", state=t.state)
         return "" if res.ok and not getattr(res, "ambiguous", False) else "; ".join(res.problems[:2]) or "not sent"
     from engine import outreach_policy, sms_transport
     from engine.sms_gateway import SMSGateway, normalize_phone
@@ -489,19 +536,19 @@ def report_text(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def run_once(now: datetime | None = None, *, limit: int = DAILY_LIMIT, backfill: bool = True) -> dict[str, Any]:
+def run_once(now: datetime | None = None, *, limit: int = DAILY_LIMIT, backfill: bool = True, max_seconds: float | None = None) -> dict[str, Any]:
     """The one-shot timer and the daily 9:30 hook: scan, [SALVAGE-PLAN], send, [SALVAGE-REPORT]."""
     if not ENABLED:
         return {"skipped": "SALVAGE_ENABLED off"}
     now = (now or datetime.now(UTC)).astimezone(UTC)
     rows = scan(now, backfill=backfill)
     _mail(f"[SALVAGE-PLAN] {now.astimezone(ET):%Y-%m-%d}", plan_text(rows))
-    report = send(rows, now, limit=limit)
+    report = send(rows, now, limit=limit, max_seconds=max_seconds)
     _mail(f"[SALVAGE-REPORT] {now.astimezone(ET):%Y-%m-%d}", report_text(report))
     return {"threads": len(rows), "sent": len(report["sent"]), "rolled": report["rolled"]}
 
 
-RUNNER_HOOKS = {"salvage": lambda now: run_once(now)}
+RUNNER_HOOKS = {"salvage": lambda now: run_once(now, limit=HOOK_MAX_SENDS, max_seconds=HOOK_WALL_SECONDS)}
 
 
 def main(argv: Iterable[str] | None = None) -> int:

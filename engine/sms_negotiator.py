@@ -578,6 +578,7 @@ def _matches(buyer, text, deals, *, phone=""):
 
 def under_contract_buyer_pitch(deal, *, urgent: str = "", terms: bool = True) -> str:
     """Explicit UNDER_CONTRACT buyer SMS stating status, exact assignment price, ARV, rehab tier, and verified HUD rent."""
+    deal = ledger.apply_canonical_deal_facts(dict(deal or {}))
     market = _market(deal) or str(deal.get("state") or "Local")
     st_code = str(deal.get("state") or "").strip().upper()
     loc = f"{market}, {st_code}" if market and st_code and st_code not in market.upper() else (market or st_code)
@@ -1420,6 +1421,10 @@ def _handle(gateway, envelope, trace):
         from engine import text_rules
         if text_rules.is_reaction(message.text):                   # v7.2: a tapback is never a reply: no text, no alert, no mail
             LOGGER.info("SMS reaction from ...%s: no reply", phone[-4:])
+            return
+        if text_rules.is_non_re_spam(message.text):                # v8.0: unsolicited PPO / health / Medicare spam -> ignore & block silently
+            LOGGER.info("SMS non-RE spam from ...%s: suppressed, no reply", phone[-4:])
+            gateway.ledger.suppress(phone, reason="non_re_spam", source="spam_filter", now=gateway.clock())
             return
         if text_rules.REACTION.search(message.text):               # a reaction line plus their own words: answer the words only
             import dataclasses

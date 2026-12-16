@@ -4828,29 +4828,34 @@ def _outreach_viable(c: dict[str, Any], uw: dict[str, Any], pdata: dict[str, Any
     # Path 1: Rental / Section 8 / BRRRR exit using HUD FMR when available
     fmr = (pdata or {}).get("fmr") if isinstance((pdata or {}).get("fmr"), dict) else {}
     rents = fmr.get("rents") if isinstance(fmr.get("rents"), dict) else {}
-    if rents:
+    uw_rental_ceil = _num(uw.get("rental_buyer_max") or uw.get("rental_max"))
+    if rents or uw_rental_ceil:
         parcel = (pdata or {}).get("parcel") if isinstance((pdata or {}).get("parcel"), dict) else {}
         beds_n = int(_num(c.get("beds") or parcel.get("beds")) or 3)
         beds_key = str(min(max(beds_n, 0), 4))
-        mo_rent = _num(rents.get(beds_key) if rents.get(beds_key) is not None else rents.get("3"))
+        mo_rent = _num(rents.get(beds_key) if rents.get(beds_key) is not None else rents.get("3")) if rents else _num(uw.get("monthly_rent") or c.get("hud_fmr"))
+        raw_brrrr = 0.0
         if mo_rent is not None and mo_rent >= 800.0:
             rent_rehab = min(float(rehab_cost), max(8000.0, 0.45 * float(rehab_cost)))
             raw_brrrr = min(0.75 * float(arv), float(mo_rent) * 90.0) - rent_rehab
-            brrrr_bmax = int(raw_brrrr // 1000) * 1000 if raw_brrrr > 0 else 0
-            if brrrr_bmax >= 20_000 and (brrrr_bmax - min_spread) >= float(ask) * 0.55:
-                max_c = int(brrrr_bmax - min_spread)
-                out["dec2026_viable"] = False
-                out["viable"] = True
-                out["outreach_exit"] = "rental_brrrr"
-                out["brrrr_buyer_max"] = brrrr_bmax
-                out["wholesale_spread"] = int(min_spread)
-                out["fee_target_range"] = [5000, 15000]
-                if brrrr_bmax > float(out.get("buyer_max") or 0):
-                    out["buyer_max"] = brrrr_bmax
-                    out["max_contract"] = max_c
-                    out["reach"] = round(max_c / float(ask), 4)
-                    out["exit"] = "rental"
-                return True, out
+        brrrr_bmax = max(int(uw_rental_ceil or 0), int(raw_brrrr // 1000) * 1000 if raw_brrrr > 0 else 0)
+        bp_val = _num(c.get("buyer_price") or uw.get("buyer_price"))
+        floor_val = _num((c.get("facts") or {}).get("price_floor"))
+        rental_covers_bp = bool(bp_val and brrrr_bmax >= bp_val and (not floor_val or floor_val <= brrrr_bmax))
+        if brrrr_bmax >= 20_000 and (rental_covers_bp or (brrrr_bmax - min_spread) >= float(ask) * 0.55) and (not floor_val or floor_val <= brrrr_bmax):
+            max_c = int(brrrr_bmax - min_spread)
+            out["dec2026_viable"] = False
+            out["viable"] = True
+            out["outreach_exit"] = "rental_brrrr"
+            out["brrrr_buyer_max"] = brrrr_bmax
+            out["wholesale_spread"] = int(min_spread)
+            out["fee_target_range"] = [5000, 15000]
+            if brrrr_bmax > float(out.get("buyer_max") or 0):
+                out["buyer_max"] = brrrr_bmax
+                out["max_contract"] = max_c
+                out["reach"] = round(max_c / float(ask), 4)
+                out["exit"] = "rental"
+            return True, out
     # Path 2: Flipper exit with $5K+ wholesale spread and realistic seller-negotiation reach (>= 0.55 of ask)
     flip_bmax = _num(out.get("flip_buyer_max") if out.get("flip_buyer_max") is not None else out.get("buyer_max"))
     if flip_bmax is not None and float(arv) >= float(ask) * 1.15 and float(flip_bmax) >= 20_000 and (float(flip_bmax) - min_spread) >= float(ask) * 0.55:
@@ -5733,9 +5738,11 @@ def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bo
             counts["dup_zips_active"] = len(skip)
 
         def spill_ok() -> bool:
+            from engine import anthropic_client as ac
+            has_fallback = (ac.gemini_paid_tier1() and ac.gemini_paid_room(now) > 0.15) or bool(_env_key("RENTCAST_API_KEY"))
             with provider_lane("spill"):
-                return (new_count < room and not out_of_time() and not provider_blocked() and provider_day_left() > 0
-                        and provider_calls_left() > 0)
+                return (new_count < room and not out_of_time() and (not provider_blocked() or has_fallback)
+                        and provider_day_left() > 0 and provider_calls_left() > 0)
 
         def run_spill() -> None:
             if spill_ok():
@@ -6523,6 +6530,172 @@ def queue_watch(now: datetime, *, budget_seconds: float | None = None) -> dict[s
                                  budget_seconds=limits["budget_seconds"] if budget_seconds is None else budget_seconds, ctx=ctx))
         counts.update(rerank(now))
         return counts
+
+
+def _read_distress_csv_rows(path: Path) -> list[dict[str, str]]:
+    import csv
+    try:
+        with path.open(newline="", encoding="utf-8-sig") as fh:
+            return [dict(r) for r in csv.DictReader(fh)]
+    except OSError:
+        return []
+
+
+def _latest_target_csv(folder: Path, prefix: str = "targets_") -> Path | None:
+    if not folder.is_dir():
+        return None
+    files = sorted(folder.glob(f"{prefix}*.csv"))
+    return files[-1] if files else None
+
+
+def _ensure_distress_csv(market: str, folder: Path, now: datetime, *, run_engines: bool) -> tuple[Path | None, str]:
+    existing = _latest_target_csv(folder)
+    if existing is not None:
+        age_s = now.timestamp() - existing.stat().st_mtime
+        if age_s <= 24 * 3600 or not run_engines:
+            return existing, ""
+    if not run_engines:
+        return existing, ""
+    try:
+        import importlib
+        scripts_dir = str(ROOT / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        if market == "detroit":
+            mod = importlib.import_module("detroit_blight_demo_engine")
+            mod.main(["--run", "--top", "35"])
+        elif market == "indy":
+            mod = importlib.import_module("indy_distress_engine")
+            mod.main(["--run", "--top", "25"])
+        elif market == "cleveland":
+            mod = importlib.import_module("cleveland_distress_engine")
+            bulk = ROOT / "data" / "cleveland" / "bulk"
+            has_bulk = bulk.is_dir() and any(bulk.glob("*.csv"))
+            mod.main(["--run", "--top", "25", *(("--source", "bulk") if has_bulk else ("--source", "arcgis", "--lenient-robots"))])
+    except SystemExit:
+        pass
+    except Exception as exc:  # noqa: BLE001
+        return existing or _latest_target_csv(folder), f"{market}:{type(exc).__name__}"
+    return _latest_target_csv(folder), ""
+
+
+def ingest_open_data_distress_supply(
+    now: datetime,
+    *,
+    max_new: int = 30,
+    deadline: float | None = None,
+    run_engines: bool = True,
+    csv_overrides: dict[str, Path] | None = None,
+) -> dict[str, Any]:
+    """Automatic $0-API Midwest off-market supply feeder from Detroit/Cleveland/Indy public distress engines when MLS supply < 2.0d."""
+    out: dict[str, Any] = {"ingested": 0, "sms_queued": 0, "detroit": 0, "cleveland": 0, "indy": 0, "errors": [], "skipped": 0}
+    try:
+        ctx = _context(True)
+    except Exception as exc:  # noqa: BLE001
+        out["errors"].append(f"ctx:{type(exc).__name__}")
+        return out
+    na = _na()
+    seen = _seen_sets(ctx)
+    lists = _hold_lists()
+    density = buyer_density(refresh=False)
+    specs = (
+        ("detroit", "MI", "Detroit", "26163", ROOT / "data" / "detroit"),
+        ("cleveland", "OH", "Cleveland", "39035", ROOT / "data" / "cleveland"),
+        ("indy", "IN", "Indianapolis", "18097", ROOT / "data" / "indy"),
+    )
+    lookups = 0
+    for mkey, st_code, city, fips, folder in specs:
+        if out["ingested"] >= max_new or (deadline is not None and time.monotonic() >= deadline):
+            break
+        csv_path = (csv_overrides or {}).get(mkey)
+        if csv_path is None:
+            csv_path, err = _ensure_distress_csv(mkey, folder, now, run_engines=run_engines)
+            if err:
+                out["errors"].append(err)
+        if csv_path is None or not Path(csv_path).exists():
+            continue
+        for row in _read_distress_csv_rows(Path(csv_path)):
+            if out["ingested"] >= max_new or (deadline is not None and time.monotonic() >= deadline):
+                break
+            track = str(row.get("track") or "").upper()
+            owner_kind = str(row.get("owner_kind") or "").upper()
+            if track == "LOT_VALUE_ONLY" or (mkey == "detroit" and owner_kind != "LLC") or owner_kind in ("GOV", "LENDER", "INDIVIDUAL", "UNKNOWN"):
+                out["skipped"] += 1
+                continue
+            street = _hc().street(row.get("address") or "") or str(row.get("address") or "").strip()
+            zip5 = _zip5(row.get("zip") or "")
+            owner_name = str(row.get("owner_name") or row.get("owner_entity") or "").strip()
+            if not street or len(zip5) != 5 or not owner_name:
+                continue
+            st_key = na.normalize_street(street)
+            if not st_key or st_key in seen["streets"]:
+                continue
+            if ctx.street_seen({"street": street, "street_key": st_key, "state": st_code, "zip": zip5, "city": city, "county_fips": fips}):
+                seen["streets"].add(st_key)
+                continue
+            val = _num(row.get("market_value")) or ((_num(row.get("assessed")) or 0) * 1.8) or 55000.0
+            ask_est = int(max(18000, min(140000, round(val * 0.72, -2))))
+            yb = int(_num(row.get("year_built")) or 1945)
+            sqft = int(_num(row.get("floor_area") or row.get("living_area") or 1050))
+            why = str(row.get("reasons") or "open-data public distress target")
+            cand: dict[str, Any] = {
+                "street": street, "city": city, "state": st_code, "zip": zip5, "county_fips": fips,
+                "ask": ask_est, "dom": 90, "price_cut": False, "beds": 3, "baths": 1.0,
+                "sqft": sqft, "year_built": yb, "units": 1, "property_type": "single_family",
+                "agent_name": owner_name, "agent_email": "", "agent_phone": "",
+                "office": {"name": owner_name, "email": ""}, "broker": {"name": owner_name},
+                "raw": {"source": f"open_data_{mkey}", "details": [], "tags": ["off_market", "distress"], "flags": {},
+                        "description": {"text": f"Off-market {city} distressed parcel ({why[:220]})"}},
+                "listing_id": str(row.get("parcel_id") or row.get("parcel_pin") or row.get("parcel_i") or st_key),
+                "url": "", "property_id": str(row.get("parcel_id") or row.get("parcel_pin") or ""),
+                "description": f"Off-market {city} distressed entity parcel ({why[:220]})",
+                "distress": ["off_market_distress"], "market": "indianapolis" if mkey == "indy" else mkey, "market_label": city,
+            }
+            if _pilot_block(owner_name=owner_name, owner_kind=owner_kind, listing_text=cand["description"], parcel_id=cand["property_id"]):
+                out["skipped"] += 1
+                continue
+            email, verdict, found_meta = "", None, {}
+            if lookups < 12 and (deadline is None or time.monotonic() < deadline - CONTACT_LOOKUP_MIN_SECONDS):
+                lookups += 1
+                try:
+                    from engine import contact_enrichment as ce
+                    res = ce.find_company_contact(owner_name, city=city, state=st_code, now=now, dry=False)
+                except Exception:  # noqa: BLE001
+                    res = {}
+                ans_e = _usable_address(str((res or {}).get("email") or ""))
+                ans_p = na.gv.norm_phone((res or {}).get("phone") or "") or ""
+                if ans_p and ans_p not in seen["phones_stop"]:
+                    cand["agent_phone"] = ans_p
+                if ans_e and not _contact_ok(ans_e, seen) and ans_e not in seen["mailed"]:
+                    v_res = verify_email(ans_e)
+                    if v_res == SAFE:
+                        email, verdict = ans_e, SAFE
+                        found_meta = {"email_source": str((res or {}).get("source") or "open_data"),
+                                      "email_evidence_url": str((res or {}).get("evidence_url") or "")}
+            route = route_contact(email or None, verdict, cand.get("agent_phone") or None)
+            seen["streets"].add(st_key)
+            if route == "queue" and email:
+                uw_stub = {"arv": int(max(ask_est * 1.45, val)), "rehab": 20000, "buyer_max": int(ask_est * 1.15),
+                           "max_contract": ask_est, "reach": 0.90, "viable": True, "arv_source": "open_data_est"}
+                try:
+                    item = build_deal_item({**cand, "agent_email": email, "email_verdict": SAFE, **found_meta},
+                                           source=f"open_data_{mkey}", id_prefix="OD", now=now, underwriting=uw_stub, buyer_density=density)
+                except Exception:  # noqa: BLE001
+                    continue
+                shaped, skipped_q = _shape(item, False, lists)
+                why_ref = ("permanent", "on the queue's skip list") if skipped_q else gated_refusal(shaped, ctx, now)
+                if eligible_refusal(why_ref):
+                    added = append_items([item], queue="deals", hold=False)["added"]
+                    if added:
+                        seen["emails"].add(email)
+                        seen["mailed"].add(email)
+                        out["ingested"] += added
+                        out[mkey] += added
+            elif route == "sms" and cand.get("agent_phone"):
+                srow = _sms_row(cand, "no_email", None)
+                if srow:
+                    out["sms_queued"] += sms_queue_add([srow])["added"]
+    return out
 
 
 RUNNER_HOOKS = {"queue_refill": run_queue_refill_hook, "brain_30m": run_queue_watch_hook}

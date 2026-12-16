@@ -152,6 +152,7 @@ def urgency_short(deal: dict[str, Any], now: datetime) -> str:
 def email_body(deal: dict[str, Any], price: float, now: datetime, *, footer: bool = True) -> str:
     from engine import anthropic_dispo_brain as brain
     from engine import buyer_shortlist
+    deal = deal_ledger.apply_canonical_deal_facts(dict(deal or {}))
     if buyer_shortlist.marketing(deal) != "allowed":
         return buyer_shortlist.prewarm_body(deal)                    # MI / AL buy-box only: no urgency, no property facts
     urgent = urgency_line(deal, now)
@@ -172,6 +173,7 @@ def email_subject(deal: dict[str, Any]) -> str:
 
 def sms_body(deal: dict[str, Any], now: datetime) -> str:
     from engine import buyer_shortlist, sms_negotiator
+    deal = deal_ledger.apply_canonical_deal_facts(dict(deal or {}))
     if buyer_shortlist.marketing(deal) != "allowed":
         return buyer_shortlist.prewarm_body(deal)
     urgent = urgency_short(deal, now)

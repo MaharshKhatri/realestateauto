@@ -64,6 +64,22 @@ def is_reaction(text: str) -> bool:
     return False
 
 
+_NON_RE_SPAM = re.compile(
+    r"(?i)\b(?:ppo(?:\s+(?:plan|health|network|option))?|health\s+(?:insurance|plan|coverage|benefits)|"
+    r"open\s+enrollment|medicare(?:\s+advantage|\s+part\s+[a-d])?|medicaid|obamacare|\baca\b\s+(?:plan|enrollment)|"
+    r"extended\s+(?:auto\s+)?warranty)\b"
+)
+_RE_CONTEXT = re.compile(r"(?i)\b(?:property|listing|mls|asking|sqft|beds?|baths?|duplex|seller|title\s+company|cash\s+offer|under\s+contract)\b")
+
+
+def is_non_re_spam(text: str) -> bool:
+    """v8.0: Ignore unsolicited insurance/PPO/open-enrollment/Medicare/warranty spam without replying."""
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+    return bool(_NON_RE_SPAM.search(raw)) and not bool(_RE_CONTEXT.search(raw))
+
+
 STRICT_BOOKED = True            # v6.8: "booked" = a walker or a buyer booked it, or the agent's own confirmed text (fixtures before v6.8 pin it off)
 BOOKED_CLAIM = re.compile(
     r"\b(?:walk[- ]?through|showing|walk)\b[^.?!\n]{0,30}\b(?:is |are |has been |was )?(?:booked|confirmed|scheduled|set(?: up)?|locked in|on the calendar)\b|"

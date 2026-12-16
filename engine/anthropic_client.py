@@ -612,6 +612,15 @@ def day_limit(group: str, job: str, now: datetime, raw: dict[str, Any], tot: dic
     return daily
 
 
+def _effective_group_cap(group: str, daily: float) -> float | None:
+    gcap = GROUP_DAILY_CAPS.get(group)
+    if gcap is None:
+        return None
+    if group == "negotiator" and daily > 6.0:
+        return max(gcap, round(daily * 0.65, 2))
+    return gcap
+
+
 def headroom(group: str, job: str = "", now: datetime | None = None) -> float:
     """What this group may still spend today under the same rules reserve() applies (daily line, reserves, group and research caps)."""
     now = now or datetime.now(timezone.utc)
@@ -620,8 +629,9 @@ def headroom(group: str, job: str = "", now: datetime | None = None) -> float:
         return 0.0
     raw = _read()
     tot = spent(now)
-    room = day_limit(group, job, now, raw, tot) - tot["day"]
-    if budget_mode() == "sprint" and (gcap := GROUP_DAILY_CAPS.get(group)) is not None:
+    daily = day_limit(group, job, now, raw, tot)
+    room = daily - tot["day"]
+    if budget_mode() == "sprint" and (gcap := _effective_group_cap(group, daily)) is not None:
         room = min(room, gcap - spent(now, group=group)["day"])
     if group == SMS_REPLY_GROUP and job not in RESEARCH_JOBS_EXEMPT:
         day = et_day(now)
@@ -670,9 +680,10 @@ def reserve(model: str, group: str, job: str, worst: float, now: datetime | None
             cap = float(os.getenv("ANTHROPIC_RESEARCH_DAILY_USD", str(RESEARCH_JOB_CAP_USD)))
             if research + worst > cap:
                 raise BudgetExceeded(f"research underwriting daily cap ${cap:.2f} reached (${research:.2f} so far today)", kind="research_cap")
-        gcap = GROUP_DAILY_CAPS.get(group)
-        if gcap is not None and grp["day"] + worst > gcap:
-            raise BudgetExceeded(f"{group} daily cap ${gcap:.2f} reached (${grp['day']:.2f} so far today)", kind="group_cap")
+        if budget_mode() == "sprint":
+            gcap = _effective_group_cap(group, daily)
+            if gcap is not None and grp["day"] + worst > gcap:
+                raise BudgetExceeded(f"{group} daily cap ${gcap:.2f} reached (${grp['day']:.2f} so far today)", kind="group_cap")
         rid = f"{int(now.timestamp() * 1000)}-{random.randrange(10**6):06d}"
         raw = _read()
         raw["open"][rid] = {"at": now.timestamp(), "day": et_day(now), "group": group, "job": job, "model": model, "reserve": worst}

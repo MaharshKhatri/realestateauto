@@ -612,7 +612,7 @@ def _pre_v75_defaults(request):
     """v7.5: the contract blast (uncapped e-mail + text buyer outreach on a signed deal, its own lane), the 25-buyer shortlist, the whole
     shortlist in an accepted / BUYER_HUNT deal's first wave and the warm-reply reserve. Older fixtures pin the v7.4 behavior;
     tests/test_v75_* run the new rules."""
-    if request.module.__name__.rpartition(".")[2].startswith(("test_v75_", "test_v76_", "test_v77_", "test_v78_")):
+    if request.module.__name__.rpartition(".")[2].startswith(("test_v75_", "test_v76_", "test_v77_", "test_v78_", "test_v80_")):
         yield
         return
     from engine import buyer_shortlist, contract_blast
@@ -640,7 +640,7 @@ def _pre_v76_defaults(request):
         yield
         mp.undo()
         return
-    if request.module.__name__.rpartition(".")[2].startswith(("test_v77_", "test_v78_")):
+    if request.module.__name__.rpartition(".")[2].startswith(("test_v77_", "test_v78_", "test_v80_")):
         yield
         return
     from engine import (
@@ -675,7 +675,7 @@ def _pre_v76_defaults(request):
 @pytest.fixture(autouse=True, scope="module")
 def _pre_v77_defaults(request):
     """v7.7: pin new fallback/tier-1/drain/launch switches off for pre-v77 test suites; test_v77_* exercise them live."""
-    if request.module.__name__.rpartition(".")[2].startswith(("test_v77_", "test_v78_")):
+    if request.module.__name__.rpartition(".")[2].startswith(("test_v77_", "test_v78_", "test_v80_")):
         yield
         return
     from engine import (
@@ -706,7 +706,7 @@ def _pre_v78_defaults(request):
     """v7.8: pin conversion-engine, shortlist priority, anti-circumvention, comps clamp, creative pivot & salvage switches off for pre-v78 suites."""
     import sys
     mod_name = request.module.__name__.rpartition(".")[2]
-    if mod_name.startswith("test_v78_"):
+    if mod_name.startswith(("test_v78_", "test_v80_")):
         from scripts import national_autopilot as na
         mp = pytest.MonkeyPatch()
         mp.setenv("TOUCH3_CONVERSION_V78", "on")
@@ -752,5 +752,23 @@ def _pre_v78_defaults(request):
     mp.setattr(auto_negotiator, "SALVAGE_DRAIN_V78", False)
     mp.setattr(salvage, "SALVAGE_NEXT_STEP_V78", False)
     mp.setattr(agent_network, "ENABLED", False)
+    yield
+    mp.undo()
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _pre_v80_defaults(request):
+    """v8.0: keep legacy v7.0h/v7.8 test assertions intact on older suites while test_v80_* run all v8.0 behaviors."""
+    mod_name = request.module.__name__.rpartition(".")[2]
+    if mod_name.startswith("test_v80_"):
+        yield
+        return
+    from engine import ai_negotiator, buyer_shortlist, reply_brain, sms_transport
+    mp = pytest.MonkeyPatch()
+    mp.setattr(sms_transport, "VOIP_PERMANENT_V80", False)
+    mp.setattr(sms_transport, "COLD_SMS_SPILLOVER_V80", False)
+    mp.setattr(ai_negotiator, "CALIBRATED_V3_V80", False)
+    mp.setattr(reply_brain, "ATTRIBUTION_V80", False)
+    mp.setattr(buyer_shortlist, "REAP_STALE_PITCHES_V80", False)
     yield
     mp.undo()

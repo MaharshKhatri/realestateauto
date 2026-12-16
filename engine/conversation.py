@@ -683,6 +683,30 @@ def may_send(contact: Any, channel: str, kind: str, body: str = "", property: st
         return Decision(False, "conversation_store_unreadable", now + timedelta(minutes=10))
 
 
+def _is_active_buyer_deal(prop: str) -> bool:
+    """True when `prop` is an active UNDER_CONTRACT or viable BUYER_HUNT deal."""
+    if not prop:
+        return False
+    try:
+        from engine import deal_ledger, deal_underwriting
+        if not deal_ledger.path().exists():
+            return False
+        want = prop_key(prop)
+        for d in (deal_ledger.doc().get("deals") or {}).values():
+            if not isinstance(d, dict) or d.get("stage") in {"DEAD", "ASSIGNED_CLOSED"}:
+                continue
+            if prop_key(str(d.get("street") or "")) != want:
+                continue
+            if d.get("stage") == "UNDER_CONTRACT" or d.get("contract_executed"):
+                return True
+            if d.get("status") == "BUYER_HUNT":
+                return bool(deal_underwriting.is_viable_for_buyer_blast(d)[0])
+            return False
+    except Exception:  # noqa: BLE001
+        return False
+    return False
+
+
 def _decide(ps: PersonState, channel: str, kind: str, body: str, prop: str, now: datetime, mailbox: str,
             healthy: Iterable[str] | None, salvaged: bool) -> Decision:
     if not ps.events:
@@ -706,9 +730,9 @@ def _decide(ps: PersonState, channel: str, kind: str, body: str, prop: str, now:
         if missed := unanswered_topics(body, ps.last_in["questions"]):
             return Decision(False, "unanswered_question:" + ",".join(missed))
     automated = [e for e in ps.outbound if e["automated"]]
-    if kind == "buyer_hunt_pitch":
-        # v7.3 (Dec 12: a Detroit deal had 10 of 14 buyers held by cold_cap): a VERIFIED cash buyer hears about a deal that is under contract /
-        # in buyer hunt even after 3 unanswered touches on other deals; v7.6: active-deal buyers are never blocked by cold_cap/24h rules.
+    is_active_deal_pitch = kind == "buyer_hunt_pitch" or (kind == "buyer_pitch" and _is_active_buyer_deal(prop))
+    if is_active_deal_pitch:
+        # v7.3 / v8.0: verified buyers on UNDER_CONTRACT / viable BUYER_HUNT deals are exempt from cold_cap (preserving DNC/opt-out/dup guards).
         if not ACTIVE_DEAL_BUYER_EXEMPT:
             same = [e for e in automated if prop and e["property"] == prop]
             if not ps.replied_ever and len(same) >= HUNT_PITCHES_PER_DEAL:
@@ -753,7 +777,7 @@ def _decide(ps: PersonState, channel: str, kind: str, body: str, prop: str, now:
         if not (is_answer and mailbox in wrote_to) and not (healthy_set is not None and ps.owner_mailbox not in healthy_set):
             return Decision(False, f"not_owner_mailbox:{ps.owner_mailbox}")
     todays = [e for e in ps.outbound if e["automated"] and _et_day(e["_ts"]) == today]
-    if unprompted and not (ACTIVE_DEAL_BUYER_EXEMPT and kind == "buyer_hunt_pitch") and sum(1 for e in todays if e["kind"] in UNPROMPTED_KINDS) >= (
+    if unprompted and not (ACTIVE_DEAL_BUYER_EXEMPT and is_active_deal_pitch) and sum(1 for e in todays if e["kind"] in UNPROMPTED_KINDS) >= (
             BUYER_PITCHES_PER_DAY if kind in ("buyer_pitch", "buyer_hunt_pitch") else UNPROMPTED_PER_DAY):
         return Decision(False, "daily_cap")
     live_session = bool(

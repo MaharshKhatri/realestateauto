@@ -13,7 +13,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-SOURCES = ("template", "rules", "haiku", "sonnet", "gemini_paid", "manual", "other", "queue")  # v7.3: rules / manual were dropped (always 0)
+SOURCES = ("template", "rules", "haiku", "sonnet", "opus", "gemini_paid", "manual", "other", "queue")  # v8.0: include opus explicitly
 
 
 def _reply_sources(now: datetime) -> dict[str, int]:

@@ -24,6 +24,7 @@ import math
 import os
 import subprocess
 import sys
+import time
 from datetime import datetime, time as dtime, timedelta
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,7 @@ import national_autopilot as na                                # noqa: E402
 ET = na.ET
 DEAL_FLOOR = 350
 REFILL_TRIGGER_DAYS = 2.5               # v7.6: auto-refill trigger whenever fresh supply drops below 2.5 sending days
+OFFMARKET_SUPPLY_TRIGGER_DAYS = 2.0     # v8.0: auto-trigger $0-API Midwest open-data distress feeder below 2.0 days
 NIGHT_FLOOR = 600
 NIGHT_MULTIPLE = 3.0                    # v6.2c-2: 3 sending days of never-e-mailed leads (engine/supply.SUPPLY_DAYS)
 NIGHT_REFILL_SECONDS = 35 * 60
@@ -386,18 +388,53 @@ def decide(now: datetime, status: dict[str, Any], *, eligible: int, st: dict[str
     return plan
 
 
+SMS_REFILL_LOCK_TTL = timedelta(minutes=30)
+
+
+def _clear_stale_sms_lock(lock_path: Path, now: datetime) -> bool:
+    """Break .sms-refill.lock when an earlier worker died/stalled past SMS_REFILL_LOCK_TTL."""
+    try:
+        st = lock_path.stat()
+    except OSError:
+        return False
+    age = now.timestamp() - float(st.st_mtime)
+    if age < SMS_REFILL_LOCK_TTL.total_seconds():
+        return False
+    try:
+        lock_path.unlink()
+        return True
+    except OSError:
+        return False
+
+
 def refill_sms(now: datetime, *, force=False) -> dict[str, Any]:
     from engine import desk_state, free_lead_sourcing as fls
-    with desk_state.lock(desk_state.directory() / ".sms-refill.lock", blocking=force) as own:
+    lock_path = desk_state.directory() / ".sms-refill.lock"
+    with desk_state.lock(lock_path, blocking=force) as own:
         if not own:
-            return {"held": "SMS refill already running"}
-        result = fls.refill_sms_pool(now, force=force)
-        if result["pending"] >= fls.SMS_QUEUE_FLOOR:
-            return result
-        market, listings = fls.discover_sms_listings(now)
-        sourced = fls.refill_sms_pool(now, listings=listings)
-        sourced["added"] += result["added"]
-        return {**sourced, "market_checked": market}
+            if not _clear_stale_sms_lock(lock_path, now):
+                return {"held": "SMS refill already running"}
+            with desk_state.lock(lock_path, blocking=force) as retry_own:
+                if not retry_own:
+                    return {"held": "SMS refill already running"}
+                return _run_sms_refill(now, force=force)
+        return _run_sms_refill(now, force=force)
+
+
+def _run_sms_refill(now: datetime, *, force: bool = False) -> dict[str, Any]:
+    from engine import desk_state, free_lead_sourcing as fls
+    lock_path = desk_state.directory() / ".sms-refill.lock"
+    try:
+        lock_path.write_text(f"{os.getpid()}|{now.isoformat()}\n", encoding="utf-8")
+    except OSError:
+        pass
+    result = fls.refill_sms_pool(now, force=force)
+    if result["pending"] >= fls.SMS_QUEUE_FLOOR:
+        return result
+    market, listings = fls.discover_sms_listings(now)
+    sourced = fls.refill_sms_pool(now, listings=listings)
+    sourced["added"] += result["added"]
+    return {**sourced, "market_checked": market}
 
 
 def tick(now: datetime) -> dict[str, Any]:
@@ -470,9 +507,33 @@ def tick(now: datetime) -> dict[str, Any]:
         if "eligible_after" in counts:
             status["eligible"] = counts["eligible_after"]
             status["eligible_deals"] = counts["eligible_after"]
+        # Off-market $0-API distress feeder whenever MLS supply drops below 2.0 days
+        cur_days = supply_days(int(status.get("eligible") or 0), st, now)
+        if cur_days < OFFMARKET_SUPPLY_TRIGGER_DAYS:
+            try:
+                from engine import free_lead_sourcing as fls
+                om = fls.ingest_open_data_distress_supply(now, max_new=30, deadline=time.monotonic() + 90)
+                status["offmarket_supply"] = om
+                if int(om.get("ingested") or 0) > 0:
+                    recheck = eligible_now(now, max(goal, 1))
+                    if recheck is not None:
+                        status["eligible"] = recheck
+                        status["eligible_deals"] = recheck
+            except Exception as exc:  # noqa: BLE001
+                status["offmarket_supply"] = {"error": type(exc).__name__}
         after_p = partners_now(now, PARTNER_TARGET)
         if after_p is not None:
             status["eligible_partners"] = after_p
+    today_et = now.astimezone(ET).date().isoformat()
+    if status.get("last_detroit_leaderboard_day") != today_et:
+        try:
+            import enrich_buyers as eb
+            lb_res = eb.sync_detroit_leaderboard_buyers(now, limit=30)
+            status["detroit_leaderboard"] = lb_res
+            if "error" not in lb_res:
+                status["last_detroit_leaderboard_day"] = today_et
+        except Exception as exc:  # noqa: BLE001
+            status["detroit_leaderboard"] = {"error": type(exc).__name__}
     elif plan["action"] == "partners":
         from engine import free_lead_sourcing as fls
         p_res = fls.refill_partners(now, target=PARTNER_TARGET, min_floor=PARTNER_FLOOR)

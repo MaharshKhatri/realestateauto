@@ -40,6 +40,8 @@ MAX_NUMBERS_PER_THREAD = 2                                            # the open
 MIN_COMPS = 3
 SELLER_COST_PCT = {"default": 0.07, "TX": 0.065, "IN": 0.065, "OH": 0.069, "MI": 0.0786, "WI": 0.068, "TN": 0.0687}   # commission + closing + transfer tax; net -> price
 MIN_CONFIDENCE = 0.70
+NON_BINDING_CONFIDENCE = 0.55
+CALIBRATED_V3_V80 = True
 MAX_AUTO_TURNS_PER_THREAD = 4
 MIN_HOURS_BETWEEN_AUTO_SENDS = 4
 DELAY_MINUTES = (0.0, 0.5)                                            # v5.0 near-instant replies sent on next 2-minute cycle
@@ -577,10 +579,30 @@ def thread_history(io: Any, inb: an.Inbound) -> list[dict[str, str]]:
     return out
 
 
+def _already_answered_block(facts: dict[str, Any]) -> str:
+    answered = dict(facts.get("answered_facts") or {})
+    listing = dict(facts.get("listing") or {})
+    if listing.get("photos_online"):
+        answered.setdefault("photos_available", "listing_photos_online")
+    if listing.get("occupancy") and listing.get("occupancy") != "unknown":
+        answered.setdefault("occupancy", listing["occupancy"])
+    items = [f"{k}={v}" for k, v in sorted(answered.items()) if v not in (None, "", False, [], {})]
+    si = dict(facts.get("state_rules") or {})
+    state_bits = [f"state={si.get('state') or 'unknown'}", f"price_free_only={bool(si.get('price_free_only'))}", f"buyer_marketing={si.get('buyer_marketing') or 'unknown'}"]
+    if str(si.get("buyer_marketing") or "") == "buy_box_only" or str(si.get("state") or "").upper() == "MI":
+        state_bits.append("RULE: MI / buy_box_only -> NEVER send specific street/price/beds/sqft to buyers before signed contract; pitch metro buy-box only.")
+    if si.get("notes"):
+        state_bits.append(f"notes={si['notes']}")
+    answered_line = "ALREADY_ANSWERED_IN_THREAD (NEVER re-ask these topics): " + (", ".join(items) if items else "none")
+    state_line = "STATE_RULES: " + " | ".join(state_bits)
+    return answered_line + "\n" + state_line + "\n\n"
+
+
 def user_payload(facts: dict[str, Any], history: list[dict[str, str]], inb: an.Inbound, core: str) -> str:
-    """The user message of spec section 4."""
+    """The user message of spec section 4, prefixed with ALREADY_ANSWERED_IN_THREAD + STATE_RULES constraints."""
     lines = [f"[{'OURS' if h['from'] == 'operator' else 'THEM'} {h['date']}] {h['text']}" for h in history[:-1]]
-    return (f"DEAL_FACTS:\n{json.dumps(facts, ensure_ascii=False, sort_keys=True)}\n\nTHREAD (oldest first):\n" + "\n".join(lines) +
+    return (_already_answered_block(facts) +
+            f"DEAL_FACTS:\n{json.dumps(facts, ensure_ascii=False, sort_keys=True)}\n\nTHREAD (oldest first):\n" + "\n".join(lines) +
             f"\n\nNEW_MESSAGE (from {redact(inb.sender_name or 'the sender')}, {an._et(inb.date).strftime('%Y-%m-%d %H:%M')} ET):\n{redact(core)}")
 
 
@@ -682,8 +704,16 @@ def v3_confidence(decision: dict[str, Any]) -> Gate:
     c = d["confidence"]
     if not (0 <= c <= 1):
         return False, "V3", f"confidence {c} is outside 0..1"
-    if c < MIN_CONFIDENCE and d["action"] not in SILENT_ACTIONS and d["action"] != "ESCALATE_REVIEW":       # REVIEW is what low confidence forces: choosing it is correct
-        return False, "V3", f"confidence {c:.2f} is below {MIN_CONFIDENCE:.2f}"
+    action = str(d.get("action") or "")
+    body = str((decision.get("reply") or {}).get("body") or "")
+    if action in SILENT_ACTIONS or action == "ESCALATE_REVIEW":       # REVIEW is what low confidence forces: choosing it is correct
+        return True, "V3", ""
+    priced_action = action in ("SEND_OPENING", "SEND_BEST_AND_FINAL", "ACCEPT_AND_ESCALATE", "OFFER_BACKUP") or any(
+        ph in body for ph in ("{OPENING}", "{CEILING}", "{THEIR_NUMBER}", "{RESTATE_LAST}")
+    )
+    floor = MIN_CONFIDENCE if (not CALIBRATED_V3_V80 or priced_action or action not in REPLY_ACTIONS) else NON_BINDING_CONFIDENCE
+    if c < floor:
+        return False, "V3", f"confidence {c:.2f} is below {floor:.2f}"
     return True, "V3", ""
 
 
@@ -1976,6 +2006,11 @@ def _fallback(c, verdict, rng, *, always=True):
         if not numbers or all(str(n) in drafted or f"{int(n):,}" in drafted for n in numbers):
             if grounding(drafted, [c.core, *c.evidence, body])[0] and v10_claims(drafted)[0]:
                 body = drafted
+                if _src and _src != "rules":
+                    c.source = _src
+                    c.reply_kind = "template" if _src == "template" else "ai"
+                elif not c.source:
+                    c.source = "rules"
     return _deliver(c, body, body, numbers, action, "UNDER_CONTRACT_OR_PENDING" if backup else "SELLER_ACCEPTED" if accepted else verdict.scenario,
                     rng, verdict, decision=None, v=None, allow_phone=number_requested)
 
@@ -2624,11 +2659,25 @@ SAFE_NEXT_STEP = "Thanks for the update. Please keep me posted on where the sell
 # again): when their message names a price, the safe note acknowledges it instead of asking for it.
 SAFE_NUMBER_NOTED = ("Thanks, that's helpful. I'm going over the numbers with that in mind and will come back to you today. "
                      "Please send any repair or occupancy details the listing doesn't show.")
+SAFE_DIRECT_OFFER_REPLY = ("Thanks for following up. I'm finalizing my comps and underwriting on the property now so I can send over a clear written cash number today. "
+                           "What timeline works best for the seller to close as-is?")
+SAFE_DIRECT_POF_REPLY = ("Thanks for following up. I'm pulling together the numbers and verification details on my end and will send our follow-up in writing today. "
+                         "What closing timeline does the seller prefer?")
 _PRICE_IN_TEXT = re.compile(r"\$\s?\d|\b\d{2,3}(?:\.\d)?\s?k\b|\b\d{2,3},\d{3}\b", re.I)
+_DIRECT_OFFER_Q = re.compile(
+    r"(?i)\b(?:what(?:'s| is| would be)? your offer|(?:do not|don't|didn't) see (?:an |your )?offer|"
+    r"send (?:me |us )?(?:a |your )?(?:written )?offer|make (?:an |your )?offer)\b"
+)
+_DIRECT_POF_Q = re.compile(r"(?i)\b(?:proof of funds|pof)\b")
 
 
 def safe_next_step(text: str) -> str:
-    return SAFE_NUMBER_NOTED if _PRICE_IN_TEXT.search(str(text or "")) else SAFE_NEXT_STEP
+    raw = str(text or "")
+    if _DIRECT_POF_Q.search(raw):
+        return SAFE_DIRECT_POF_REPLY
+    if _DIRECT_OFFER_Q.search(raw):
+        return SAFE_DIRECT_OFFER_REPLY
+    return SAFE_NUMBER_NOTED if _PRICE_IN_TEXT.search(raw) else SAFE_NEXT_STEP
 PARK_ALERT: Any = None                                                # tests: a callable(kind, entity, body); None = desk_alerts.emit
 
 

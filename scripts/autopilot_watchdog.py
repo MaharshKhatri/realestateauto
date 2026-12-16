@@ -244,6 +244,12 @@ def decide(p: Probes, now: datetime, st: dict[str, Any]) -> list[Problem]:
                            "the Mac may shut down"))
     if p.disk_gb < MIN_DISK_GB:
         out.append(Problem("disk-low", f"only {p.disk_gb:.1f} GB of disk is free (the sender stops under 0.3 GB)"))
+    try:
+        from engine import telemetry
+        for k, msg in telemetry.evaluate_hourly_invariants(now, root=ROOT):
+            out.append(Problem(k, msg))
+    except Exception:  # noqa: BLE001
+        pass
     return out
 
 

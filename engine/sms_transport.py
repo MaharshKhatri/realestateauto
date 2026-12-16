@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import collections
+import contextlib
 import hashlib
 import json
 import logging
@@ -169,9 +170,66 @@ def texted_us(gateway, phone) -> bool:
         return False
 
 
+VOIP_PERMANENT_V80 = True
+COLD_SMS_SPILLOVER_V80 = True
+SPILLOVER_MIN_BUYER_MOBILE = 10
+_DESK_SCAN_CTX = threading.local()
+
+
+def _is_cached_non_mobile(phone: str, now: datetime, state_dir=None) -> str:
+    """Return cached non-mobile line type ('voip', 'fixed line', 'landline', 'toll_free', etc.) if known, else ''."""
+    kind = str(carrier_lookup.cached(phone, now, state_dir) or "").strip().lower()
+    if not kind:
+        return ""
+    if kind in {"voip", "fixed line", "fixed_line", "landline", "fixed", "toll_free", "toll free"} or carrier_lookup.is_landline(kind):
+        return kind
+    return ""
+
+
+def _mark_ledger_voip_skipped(phone: str, now: datetime, *, reason: str = "voip_40021") -> int:
+    """Permanently advance any pending/reserved pitch action & sms_queue row for a VoIP/dead number so it can never re-enter fresh."""
+    digits = deal_ledger.digits(phone)
+    if not digits:
+        return 0
+    changed = 0
+    ledger_path = deal_ledger.path()
+    if ledger_path.exists():
+        with contextlib.suppress(Exception):
+            with desk_state.edit(ledger_path, {"deals": {}}) as doc:
+                for d in (doc.get("deals") or {}).values():
+                    if not isinstance(d, dict):
+                        continue
+                    for a in (d.get("actions") or {}).values():
+                        if not isinstance(a, dict):
+                            continue
+                        if (deal_ledger.digits(a.get("to") or "") == digits and a.get("kind") in DESK_PITCH_KINDS
+                                and (a.get("status") in ("pending", "reserved", "routed_sms")
+                                     or (reason.startswith("telnyx_") and a.get("status") == "sent" and not a.get("replied")))):
+                            a["status"] = "skipped_voip"
+                            a["skip_reason"] = reason
+                            a["skipped_at"] = now.isoformat()
+                            changed += 1
+    q_path = sourcing.sms_queue_path()
+    if q_path.exists():
+        with contextlib.suppress(Exception):
+            with sourcing._state_lock():
+                q_doc = desk_state.read(q_path, {"rows": []})
+                dirty = False
+                for r in q_doc.get("rows") or ():
+                    if (isinstance(r, dict) and deal_ledger.digits(r.get("phone") or r.get("phone10")) == digits
+                            and r.get("kind") in DESK_PITCH_KINDS and r.get("status") not in ("delivered", "skipped_voip")
+                            and (r.get("status") != "sent" or reason.startswith("telnyx_"))):
+                        r["status"] = "skipped_voip"
+                        r["skip_reason"] = reason
+                        dirty = True
+                if dirty:
+                    desk_state.atomic(q_path, json.dumps(q_doc))
+    return changed
+
+
 def landline_first_text(gateway, phone, now) -> bool:
     """2026-12-12: before the FIRST text to a number (never texted by us, never texted us), one cached Telnyx line-type lookup. A fixed
-    line goes on the stop list ("carrier lookup: landline") and the text is skipped. Anything else, or no answer, = send as before."""
+    line (and in v8.0, any VoIP / non-mobile line when VOIP_PERMANENT_V80 is active) goes on the stop list & is marked skipped_voip."""
     if not carrier_lookup.enabled() or texted_us(gateway, phone):
         return False
     digits = deal_ledger.digits(phone)
@@ -186,13 +244,14 @@ def landline_first_text(gateway, phone, now) -> bool:
     kind = carrier_lookup.line_type(phone, now, gateway.config.state_dir)
     if not carrier_lookup.is_landline(kind):
         return False
-    if carrier_lookup.is_fixed(kind):                     # a fixed line can never take a text: stopped for good
+    if carrier_lookup.is_fixed(kind) or VOIP_PERMANENT_V80:
         try:
-            gateway.ledger.suppress(phone, reason="carrier lookup: landline", source="carrier_lookup", now=now)
+            label = "landline" if carrier_lookup.is_fixed(kind) else (kind or "voip")
+            gateway.ledger.suppress(phone, reason=f"carrier lookup: {label}", source="carrier_lookup", now=now)
         except Exception:                                                # noqa: BLE001
-            LOGGER.warning("carrier lookup: could not record a landline")
-    # v7.3: a VoIP / other non-mobile line is only skipped (the mobile-only profile would refuse it with 40021); it stays reachable if the
-    # person texts us first (texted_us) or the profile setting changes
+            LOGGER.warning("carrier lookup: could not record a non-mobile line")
+        if VOIP_PERMANENT_V80:
+            _mark_ledger_voip_skipped(phone, now, reason=f"carrier_{kind or 'voip'}")
     return True
 
 
@@ -211,6 +270,10 @@ def delivery(event, gateway):
             continue
         if codes & DEAD_NUMBER and not texted_us(gateway, phone):
             gateway.ledger.suppress(phone, reason="carrier: dead number (" + ",".join(sorted(codes & DEAD_NUMBER)) + ")", source="telnyx")
+            if VOIP_PERMANENT_V80:
+                if "40021" in codes:
+                    carrier_lookup.record(phone, "voip", now=gateway.clock(), state_dir=gateway.config.state_dir)
+                _mark_ledger_voip_skipped(phone, gateway.clock(), reason="telnyx_" + (",".join(sorted(codes & DEAD_NUMBER)) or "dead"))
         status = dest.get("status") or "unknown"
         errors = ",".join(sorted(codes))
         with db(gateway.config.state_dir) as con:
@@ -292,11 +355,12 @@ def row_id(row):
     return row.get("id") or hashlib.sha256((str(row.get("phone10"))+"|"+str(row.get("street"))+"|"+str(row.get("added"))).encode()).hexdigest()[:24]
 
 
-def copy_for(row,now):
+def copy_for(row, now, *, book=None, deals=None):
+    _ctx = getattr(_DESK_SCAN_CTX, "opts", None) or {}
     phone = deal_ledger.digits(row.get("phone") or row.get("phone10"))
     if not phone or sourcing.sms_toll_free(phone) or row.get("pool"):
         return None
-    book = ledger()
+    book = book or _ctx.get("book") or ledger()
     if book.is_suppressed(phone):
         return None
     contact = book.get_contact(phone)
@@ -305,7 +369,7 @@ def copy_for(row,now):
     tz_hint = {"timezone": (contact.timezone if contact else "") or row.get("timezone") or "", "state": row.get("state") or "", "city": row.get("city") or "", "zip": row.get("zip") or ""}
     if not outreach_policy.open_now(tz_hint, now):
         return None
-    data = deal_ledger.doc()["deals"]
+    data = deals if deals is not None else (_ctx.get("deals") if _ctx.get("deals") is not None else deal_ledger.doc()["deals"])
     d = data.get(row.get("deal_id"))
     body = outreach_policy.clean(row.get("text") or row.get("sms") or row.get("body"))
     if not body or outreach_policy.copy_error(body):
@@ -760,6 +824,11 @@ def complete(gateway, key, phone, result=None, error=None, *, success_time=None)
     codes = {str(code) for code in getattr(error, "codes", ())}
     if codes & DEAD_NUMBER and not texted_us(gateway, phone):
         gateway.ledger.suppress(phone, reason="carrier: dead number (" + ",".join(sorted(codes & DEAD_NUMBER)) + ")", source="telnyx")
+        if VOIP_PERMANENT_V80:
+            now_ts = success_time or gateway.clock()
+            if "40021" in codes:
+                carrier_lookup.record(phone, "voip", now=now_ts, state_dir=gateway.config.state_dir)
+            _mark_ledger_voip_skipped(phone, now_ts, reason="telnyx_" + (",".join(sorted(codes & DEAD_NUMBER)) or "dead"))
     transient = (isinstance(error, ProviderError) and error.accepted is False and not codes
                  and error.status_code in (503, None))
     status = (result.status if result else "unknown" if getattr(error, "accepted", False) is None
@@ -818,7 +887,9 @@ def _in_metros(row, metros):
     return any(m and m in text for m in metros)
 
 
-def _program_rows(now, gateway, *, intent_only=False):
+def _program_rows(now, gateway, *, intent_only=False, desk_limit=None):
+    if desk_limit is None:
+        desk_limit = getattr(_DESK_SCAN_CTX, "desk_limit", None)
     book = gateway.ledger
     contacts = book.program_contacts()
     suppressed = book.suppressed_phones()
@@ -843,7 +914,15 @@ def _program_rows(now, gateway, *, intent_only=False):
     variant = copy_variant(now, state_dir=gateway.config.state_dir)
     fresh, bumps, hand = [], [], []
     if DESK_PITCHES_LIVE:
-        fresh.extend(_desk_pitch_rows(now, cooling, attempted, deals))
+        prev_ctx = getattr(_DESK_SCAN_CTX, "opts", None)
+        _DESK_SCAN_CTX.opts = {
+            "book": book, "deals": deals, "suppressed": suppressed,
+            "state_dir": gateway.config.state_dir, "desk_limit": desk_limit,
+        }
+        try:
+            fresh.extend(_desk_pitch_rows(now, cooling, attempted, deals))
+        finally:
+            _DESK_SCAN_CTX.opts = prev_ctx
     if BUYER_SMS_PRIORITY_V78 and fresh:
         def _buyer_row_rank(r):
             row_d = r[0] if isinstance(r, tuple) else r
@@ -860,27 +939,30 @@ def _program_rows(now, gateway, *, intent_only=False):
     )
     seller_sms_held = False
     if BUYER_SMS_PRIORITY_V78 and (fresh or has_active_buyer_deals):
-        try:
-            gate_cap, _ = campaign_limits(desk_state.read(Path(gateway.config.state_dir) / "telnyx_campaign.json", {}))
-            day_str = now.astimezone(ET).date().isoformat()
-            with db(gateway.config.state_dir) as _con:
-                non_buyer_used = int(_con.execute(
-                    "SELECT COALESCE(SUM(d.parts),0) FROM desk_sms d LEFT JOIN desk_sms_attempt a USING(id) "
-                    "WHERE d.day=? AND d." + LIVE_STATUSES_SQL + " AND COALESCE(a.lane,'cold')='cold'",
-                    (day_str,),
-                ).fetchone()[0])
-            seller_cap_left = max(0, gate_cap - BUYER_SMS_DAILY_CAP)
-            seller_sms_held = bool(fresh) or non_buyer_used >= seller_cap_left
-        except Exception:  # noqa: BLE001
-            seller_sms_held = bool(fresh)
+        if COLD_SMS_SPILLOVER_V80 and len(fresh) < SPILLOVER_MIN_BUYER_MOBILE:
+            seller_sms_held = False
+        else:
+            try:
+                gate_cap, _ = campaign_limits(desk_state.read(Path(gateway.config.state_dir) / "telnyx_campaign.json", {}))
+                day_str = now.astimezone(ET).date().isoformat()
+                with db(gateway.config.state_dir) as _con:
+                    non_buyer_used = int(_con.execute(
+                        "SELECT COALESCE(SUM(d.parts),0) FROM desk_sms d LEFT JOIN desk_sms_attempt a USING(id) "
+                        "WHERE d.day=? AND d." + LIVE_STATUSES_SQL + " AND COALESCE(a.lane,'cold')='cold'",
+                        (day_str,),
+                    ).fetchone()[0])
+                seller_cap_left = max(0, gate_cap - BUYER_SMS_DAILY_CAP)
+                seller_sms_held = bool(fresh) or non_buyer_used >= seller_cap_left
+            except Exception:  # noqa: BLE001
+                seller_sms_held = bool(fresh)
     for row in queue:
         phone = row["phone"]
         if seller_sms_held and row.get("kind") not in ("buyer", "partner"):
             continue
         if sourcing.sms_toll_free(phone) or phone in suppressed or (not direct_b2b() and phone not in contacts) or phone in cooling or sourcing._sms_row_stopped(row, emails, phones):
             continue
-        if (row["state"] in sourcing.SMS_BARRED_STATES or deals.get(row["deal_id"], {}).get("stage") in INACTIVE_STAGES
-                or row.get("kind") == "listing" and not outreach_policy.seller_allowed(row["state"], now)):
+        if (row.get("state") in sourcing.SMS_BARRED_STATES or deals.get(row.get("deal_id"), {}).get("stage") in INACTIVE_STAGES
+                or row.get("kind") == "listing" and not outreach_policy.seller_allowed(row.get("state"), now)):
             continue
         if dnc_hold(row, now):                                  # v5.6: a listing agent's cell is texted by software only once scrubbed
             hand.append((row_id(row), national_dnc.status(phone, now)))
@@ -949,10 +1031,25 @@ def _desk_pitch_rows(now, cooling, attempted, deals):
         d = deals.get(r.get("deal_id")) or {}
         return (not contract_blast.contract_deal(d), d.get("stage") not in _HUNT_STAGES, str(d.get("priority", 9)), r.get("added") or "")
     out = []
+    ctx = getattr(_DESK_SCAN_CTX, "opts", None) or {}
+    book = ctx.get("book") or ledger()
+    suppressed = ctx.get("suppressed") if ctx.get("suppressed") is not None else book.suppressed_phones()
+    state_dir = ctx.get("state_dir")
+    desk_limit = ctx.get("desk_limit")
+    seen_phones: set[str] = set()
     for row in sorted(rows, key=rank):
         key = row_id(row)
         phone = deal_ledger.digits(row.get("phone") or row.get("phone10"))
-        if not phone or key in attempted or phone in cooling:
+        if not phone or sourcing.sms_toll_free(phone) or phone in seen_phones or phone in suppressed or key in attempted or phone in cooling:
+            continue
+        if VOIP_PERMANENT_V80 and _is_cached_non_mobile(phone, now, state_dir):
+            continue
+        d = deals.get(row.get("deal_id")) or {}
+        if not outreach_policy.open_now(
+            {"timezone": row.get("timezone") or "", "state": row.get("state") or d.get("state") or "",
+             "city": d.get("city") or "", "zip": d.get("zip") or ""},
+            now,
+        ):
             continue
         try:
             copy = copy_for(row, now)
@@ -960,7 +1057,6 @@ def _desk_pitch_rows(now, cooling, attempted, deals):
             continue
         if not copy:
             continue
-        d = deals.get(row.get("deal_id")) or {}
         try:                                                         # the send gate's buyer-marketing rule: TX / FL / KS / NC ... never, MI buy-box only
             from engine import send_state_gate as gate
             if gate.blocked_reason(d.get("state") or row.get("state"), gate.BUYER_MARKETING, copy[1],
@@ -971,7 +1067,10 @@ def _desk_pitch_rows(now, cooling, attempted, deals):
         zone = outreach_policy.zone_for({"timezone": row.get("timezone"), "state": row.get("state") or d.get("state"),
                                          "city": d.get("city"), "zip": d.get("zip")})
         if zone:
+            seen_phones.add(phone)
             out.append(({**row, "phone": phone}, key, copy[1], str(zone), None))
+            if desk_limit and len(out) >= desk_limit:
+                break
     return out
 
 
@@ -1151,7 +1250,21 @@ def _live_tick(now, gateway, limit, *, sleep=_interruptible_sleep, rng=None):
     if not budget:
         return counts
     rng = rng or random.Random()
-    fresh, bumps = _program_rows(now, gateway)
+    attempts = min(limit, budget)
+    prev_limit = getattr(_DESK_SCAN_CTX, "desk_limit", None)
+    _DESK_SCAN_CTX.desk_limit = max(10, attempts * 3)
+    try:
+        fresh, bumps = _program_rows(now, gateway)
+    finally:
+        _DESK_SCAN_CTX.desk_limit = prev_limit
+    suppressed_set = gateway.ledger.suppressed_phones()
+    if VOIP_PERMANENT_V80:
+        fresh = [
+            entry for entry in fresh
+            if (p := deal_ledger.digits(entry[0].get("phone") or entry[0].get("phone10")))
+            and p not in suppressed_set
+            and not _is_cached_non_mobile(p, now, gateway.config.state_dir)
+        ]
     seen = set()
     def unique(entries):
         result = []
@@ -1165,7 +1278,6 @@ def _live_tick(now, gateway, limit, *, sleep=_interruptible_sleep, rng=None):
     fresh = unique(fresh)
     bump_slots = max(0, paced_limit(now, min(FOLLOWUP_DAILY_CAP, cap)) - followups)
     # Reserve pace for fresh messages first; carry a small separate allowance for due bumps.
-    attempts = min(limit, budget)
     planned_bumps = min(bump_slots, len(bumps), max(1, attempts // 5)) if attempts > 1 or not fresh else 0
     batch = fresh[:attempts - planned_bumps] + bumps[:planned_bumps]
     if len(batch) < attempts:

@@ -28,11 +28,11 @@ _TITLES = {"dr", "mr", "mrs", "ms", "miss", "mx", "sir", "madam"}
 _COMPANY_WORDS = {"realty", "realtor", "realtors", "team", "group", "llc", "inc", "corp", "company", "homes", "properties", "property",
                   "brokerage", "associates", "office", "listings", "notifications", "noreply", "no-reply", "mailer", "daemon", "support",
                   "admin", "info", "sales", "services", "reception", "leads", "estate", "investments", "capital", "ventures", "agency",
-                  "acquisitions", "title", "escrow", "closing"}
+                  "acquisitions", "title", "escrow", "closing", "unverified", "image", "sent"}
 _ROLE_FIRST = {"associate", "associates", "broker", "brokers", "realtor", "realtors", "agent", "agents", "assistant",
                "coordinator", "advisor", "advisors", "director", "manager", "partner", "partners", "representative",
                "executive", "specialist", "consultant", "licensed", "thanks", "thank", "best", "regards", "sincerely",
-               "cheers", "hello", "hi", "hey", "dear", "office", "team"}
+               "cheers", "hello", "hi", "hey", "dear", "office", "team", "image", "sent", "unverified"}
 _BRAND_FIRST = {"keller", "remax", "re", "century", "coldwell", "berkshire", "compass", "exp", "the", "real", "customer", "front", "sotheby's",
                 "howard", "weichert", "redfin", "zillow", "opendoor", "offerpad"}
 
@@ -113,6 +113,7 @@ _NOT_A_SIGNOFF_WORD = {"yes", "no", "ok", "okay", "thanks", "thank", "sure", "gr
                        "sincerely", "cheers", "realtor", "realtors", "broker", "brokers", "agent", "agents", "associate", "associates",
                        "team", "llc", "inc", "corp", "realty", "brokerage", "properties", "property", "homes", "group", "agency",
                        "owner", "manager", "assistant", "coordinator", "advisor", "director", "partner", "acquisitions", "sent",
+                       "image", "unverified", "maharsh", "khatri",
                        "mobile", "cell", "office", "phone", "email", "fax", "direct", "text", "call", "please", "sorry", "noted",
                        "done", "confirmed", "maybe", "soon", "later", "today", "tomorrow", "monday", "tuesday", "wednesday",
                        "thursday", "friday", "saturday", "sunday", "attached", "below", "above", "listing", "price", "house",
@@ -303,8 +304,23 @@ INSTRUCTIONS = (
     "so far). No em-dashes, no markdown, no raw JSON prose, no sign-off block. Return JSON {\"body\": ...} without the greeting.")
 
 
+ATTRIBUTION_V80 = True
+
+
+def _source_name(res: Any, default: str = "model") -> str:
+    if res is None:
+        return default
+    provider = str(getattr(res, "provider", "") or "")
+    model = str(getattr(res, "model", "") or "").lower()
+    if provider == "anthropic":
+        return next((n for n in ("haiku", "sonnet", "opus") if n in model), "anthropic")
+    if provider == "gemini_paid" or "gemini" in model:
+        return "gemini_paid"
+    return provider or default
+
+
 def draft(*, inbound: str, history: list[dict[str, str]], facts: dict[str, Any], guide: str, now: datetime,
-          deal: dict[str, Any] | None = None, name: str = "") -> str:
+          deal: dict[str, Any] | None = None, name: str = "", return_source: bool = False) -> Any:
     """The model draft (no greeting), or "" when the API is unavailable or refuses. v6.4: through engine/llm_router (a routine message gets the
     vetted template, $0; else Haiku first), lean context (the last 3 messages, 400 tokens, one cached system block)."""
     from engine import anthropic_client as ac, llm_router, reply_templates
@@ -317,12 +333,13 @@ def draft(*, inbound: str, history: list[dict[str, str]], facts: dict[str, Any],
         try:
             res = llm_router.call(job="reply_brain", group="negotiator", system="", messages=[{"role": "user", "content": "template"}], max_tokens=1,
                                   template=(intent, tpl_facts), now=now)
-            return reply_templates.core_of(res.text, deal.get("state"))
+            out_txt = reply_templates.core_of(res.text, deal.get("state"))
+            return (out_txt, "template") if return_source else out_txt
         except Exception as exc:                                       # noqa: BLE001 - 2026-12-11: a refused template fell to a 1-token model
             LOGGER.info("reply_brain template step failed: %s %s", type(exc).__name__, getattr(exc, "kind", ""))   # call that crashed every pass
-            return ""
+            return ("", "rules") if return_source else ""
     if not ac.api_key().startswith("sk-ant-"):
-        return ""
+        return ("", "rules") if return_source else ""
     from engine import listing_media
     facts = {**facts, "photos_online": listing_media.listing_has_photos(deal, facts)} if listing_media.ENABLED else facts
     payload = json.dumps({"latest_inbound": inbound, "thread": llm_router.history_window(history, 8), "facts_on_record": facts, "guide_draft": guide},
@@ -332,19 +349,24 @@ def draft(*, inbound: str, history: list[dict[str, str]], facts: dict[str, Any],
                               messages=[{"role": "user", "content": ac.untrusted("thread", payload, cap=len(payload))}],
                               max_tokens=llm_router.tokens("reply", 500), schema=SCHEMA, timeout=25, retries=0, now=now,
                               allow_provider_fallbacks=False, deal=deal, legacy=(ac.SONNET, ac.HAIKU))
-        return str((res.data or {}).get("body") or "").strip()
+        out_txt = str((res.data or {}).get("body") or "").strip()
+        src = (_source_name(res, "sonnet") if ATTRIBUTION_V80 else "model") if out_txt else "rules"
+        return (out_txt, src) if return_source else out_txt
     except Exception as exc:                                           # noqa: BLE001 - any API problem: the gated deterministic draft
         LOGGER.info("reply_brain draft failed: %s %s", type(exc).__name__, getattr(exc, "kind", ""))
-    return ""
+    return ("", "rules") if return_source else ""
 
 
 def write(*, guide: str, inbound: str, history: list[dict[str, str]] | None = None, facts: dict[str, Any] | None = None,
           deal: dict[str, Any] | None = None, now: datetime, name: str, use_model: bool = True) -> tuple[str, str, list[str]]:
-    """-> (body, source "model" | "rules", what the gates repaired). `guide` is the deterministic draft (with or without a greeting)."""
+    """-> (body, source "sonnet"|"haiku"|"opus"|"gemini_paid"|"template"|"rules", what the gates repaired)."""
     history = history or []
     history_in = [r.get("text") or r.get("body") or "" for r in history if r.get("from") == "them" or r.get("direction") == "in"]
     guide_core = guide.split("\n\n", 1)[1] if re.match(r"^\s*(?:hi|hello|hey|dear)\b", guide, re.I) and "\n\n" in guide else guide
-    text = draft(inbound=inbound, history=history, facts=facts or {}, guide=guide_core, now=now, deal=deal, name=name) if use_model else ""
+    if use_model:
+        text, model_src = draft(inbound=inbound, history=history, facts=facts or {}, guide=guide_core, now=now, deal=deal, name=name, return_source=True)
+    else:
+        text, model_src = "", "rules"
     from engine import human_copy as _hc, reply_templates
     text = _hc.unwrap_json_body(text) if text else ""
     if text and (_hc.contains_raw_json(text) or _hc._CALLING_NOW_RE.search(text)):
@@ -356,6 +378,7 @@ def write(*, guide: str, inbound: str, history: list[dict[str, str]] | None = No
     if text:
         body, fixed = gate(text, inbound=inbound, history_in=history_in, facts=facts, deal=deal, now=now, name=name)
         if [f for f in fixed if f != "decorated_greeting"] == []:
-            return body, "model", fixed
+            final_src = model_src if model_src == "template" else ((model_src or "sonnet") if ATTRIBUTION_V80 else "model")
+            return body, final_src, fixed
     body, fixed = gate(guide_core, inbound=inbound, history_in=history_in, facts=facts, deal=deal, now=now, name=name)
     return body, "rules", fixed

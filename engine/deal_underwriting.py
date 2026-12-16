@@ -84,6 +84,13 @@ def underwrite(deal, rows, hud, now, *, arv_override=None):
         and not deal.get("operator_verified")
         and not (deal.get("underwriting") or {}).get("vision_verified")
     )
+    ceiling_best = max([v for v in (flip, rental, flex_buyer_max) if v] or [0.0])
+    buyer_price = amount(deal.get("buyer_price") or deal.get("buyer_basis"))
+    has_hud_backing = bool(hud_rent or rents or rent_fact)
+    rental_covers_bp = bool(has_hud_backing and rental and rental > 0 and (not buyer_price or buyer_price <= rental) and (not floor or floor <= rental))
+    neg_spread = bool((floor > 0 and ceiling_best > 0 and floor > ceiling_best and not rental_covers_bp)
+                      or (amount(deal.get("expected_spread")) < 0))
+    viable_flag = bool((not needs_vision_check) and not neg_spread and (rental_covers_bp or bool(arv or rent or ask_amt > 0)))
     seller_max = max(0, max(bids) - fee) if bids else (max(0, flex_buyer_max - 5000.0) if flex_buyer_max else None)
     if arv and len(comp_rows) >= 3:
         evidence = "comps"
@@ -99,9 +106,40 @@ def underwrite(deal, rows, hud, now, *, arv_override=None):
             "seller_max": seller_max,
             "flex_buyer_max": flex_buyer_max,
             "fee_target_range": [5000, 15000],
-            "buyer_pitch_viable": (not needs_vision_check) and bool(arv or rent or ask_amt > 0),
+            "viable": viable_flag,
+            "rental_viable": rental_covers_bp,
+            "buyer_pitch_viable": bool((not needs_vision_check) and (rental_covers_bp or (flex_buyer_max and flex_buyer_max > 0))),
             "ceiling_needs_vision_check": needs_vision_check,
             "net_spread": (max(bids) - floor) if bids and floor else ((flex_buyer_max - floor) if flex_buyer_max and floor else None)}
+
+
+def is_viable_for_buyer_blast(deal: dict, under: dict | None = None) -> tuple[bool, str]:
+    """Allow HUD SAFMR rental-viable deals (buyer_price <= rental_ceiling) while blocking negative-spread (floor > ceil) blasts."""
+    if not isinstance(deal, dict):
+        return False, "invalid_deal"
+    if deal.get("stage") == "UNDER_CONTRACT" or deal.get("contract_executed"):
+        return True, "under_contract"
+    uw = under if isinstance(under, dict) else (deal.get("underwriting") if isinstance(deal.get("underwriting"), dict) else {})
+    facts = deal.get("facts") if isinstance(deal.get("facts"), dict) else {}
+    floor = amount(facts.get("price_floor"))
+    bp = amount(deal.get("buyer_price") or deal.get("buyer_basis"))
+    flip_max = amount(uw.get("flip_max") or uw.get("flip_buyer_max"))
+    rental_max = amount(uw.get("rental_max") or uw.get("rental_buyer_max") or uw.get("brrrr_buyer_max"))
+    flex_max = amount(uw.get("flex_buyer_max") or uw.get("buyer_max") or deal.get("buyer_max"))
+    seller_max = amount(uw.get("seller_max"))
+    fee = amount(deal.get("assignment_target") or (uw.get("cost_assumptions") or {}).get("assignment_target") or 8000)
+    ceil_from_seller = (seller_max + fee) if seller_max > 0 else 0.0
+    best_ceil = max(flip_max, rental_max, flex_max, ceil_from_seller)
+    has_hud = bool(uw.get("hud") or uw.get("hud_fmr") or uw.get("hud_safmr_by_br") or deal.get("hud_fmr") or facts.get("monthly_rent") or uw.get("monthly_rent"))
+    if has_hud and rental_max > 0 and (not bp or bp <= rental_max) and (not floor or floor <= rental_max):
+        return True, "rental_viable"
+    if uw.get("ceiling_needs_vision_check"):
+        return False, "vision_sanity_required"
+    if (floor > 0 and best_ceil > 0 and floor > best_ceil) or (deal.get("expected_spread") is not None and amount(deal.get("expected_spread")) < 0):
+        return False, "negative_spread"
+    if uw.get("net_spread") is not None and amount(uw.get("net_spread")) < 0:
+        return False, "negative_spread"
+    return True, "viable"
 
 
 def refresh(deal, now):

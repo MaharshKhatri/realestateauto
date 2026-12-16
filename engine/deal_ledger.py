@@ -563,6 +563,73 @@ def revive(deal: dict, text: str, now) -> bool:
     return True
 
 
+def canonical_lock_spec(street: Any, state: Any = "") -> dict[str, Any] | None:
+    """Locked canonical facts for active contracted deals that must never drift across channels."""
+    st_norm = re.sub(r"[^a-z0-9]+", " ", str(street or "").lower()).strip()
+    st_code = str(state or "").strip().upper()
+    if st_norm.startswith("2229 hamilton") and (not st_code or st_code == "OH"):
+        return {
+            "beds": 2,
+            "baths": 1,
+            "sqft": 990,
+            "buyer_price": 103000,
+            "contract_price": 95000,
+            "rehab": 12500,
+            "rehab_tier": "light-cosmetic",
+            "rehab_estimate_band": [10000, 15000],
+            "arv": 157500,
+            "arv_band": [155000, 160000],
+            "hud_fmr": 1340,
+            "hud_safmr_by_br": {"2br": 1340, "3br": 1600},
+            "annual_taxes": 1283,
+            "teaser": (
+                "2 bed / 1 bath ranch (990 sq ft + full basement + family room addition), "
+                "prior contained stove fire remodeled, ~$10K-$15K cosmetic prep, ARV ~$155K-$160K+, "
+                "taxes ~$1,283/yr, FY27 HUD SAFMR $1,340/mo 2BR / $1,600/mo 3BR conversion."
+            ),
+        }
+    return None
+
+
+def apply_canonical_deal_facts(deal: dict[str, Any]) -> dict[str, Any]:
+    """Enforce locked canonical deal numbers/specs on a deal dict without mutating caller expectations on unrelated deals."""
+    if not isinstance(deal, dict):
+        return deal
+    spec = canonical_lock_spec(deal.get("street"), deal.get("state"))
+    if not spec:
+        return deal
+    out = dict(deal)
+    out["beds"] = spec["beds"]
+    out["baths"] = spec["baths"]
+    out["sqft"] = spec["sqft"]
+    out["buyer_price"] = spec["buyer_price"]
+    if not out.get("contract_price"):
+        out["contract_price"] = spec["contract_price"]
+    out["rehab"] = spec["rehab"]
+    out["arv"] = spec["arv"]
+    out["hud_fmr"] = spec["hud_fmr"]
+    out["annual_taxes"] = spec["annual_taxes"]
+    facts = dict(out.get("facts") or {})
+    facts.setdefault("price_floor", spec["contract_price"])
+    facts["monthly_rent"] = spec["hud_fmr"]
+    facts["rehab_estimate_band"] = spec["rehab_estimate_band"]
+    facts["arv_band"] = spec["arv_band"]
+    facts["rehab_tier"] = spec["rehab_tier"]
+    out["facts"] = facts
+    uw = dict(out.get("underwriting") or {})
+    uw["buyer_price"] = spec["buyer_price"]
+    uw["arv"] = spec["arv"]
+    uw["rehab"] = spec["rehab"]
+    uw["rehab_tier"] = spec["rehab_tier"]
+    uw["hud_fmr"] = spec["hud_fmr"]
+    uw["hud_safmr_by_br"] = dict(spec["hud_safmr_by_br"])
+    uw["hud"] = {"year": "2027", "rents": {"2": 1340, "3": 1600}, "level": "zip"}
+    uw["annual_taxes"] = spec["annual_taxes"]
+    out["underwriting"] = uw
+    out["teaser"] = spec["teaser"]
+    return out
+
+
 def apply_message(deal, *, who, role, text, message_id, now, thread=None, authorized_funding=False, queue_buyer_reply=True):
     """Apply each inbound once. Money, signatures and counterparty identities never come from model instructions."""
     if not message_id or message_id in deal.setdefault("observed", {}):
@@ -584,7 +651,17 @@ def apply_message(deal, *, who, role, text, message_id, now, thread=None, author
         deal["agent_email"] = who if "@" in who else deal.get("agent_email", "")
         deal["last_seller_at"] = now.isoformat()
         deal["last_said"] = re.sub(r"\s+", " ", text).strip()[:160]          # v5.6: for the money call sheet
-        f.update(facts(text))
+        new_facts = facts(text)
+        ask_val = _amount(deal.get("ask"))
+        if new_facts.get("price_floor") and ask_val > 0 and float(new_facts["price_floor"]) > 2.5 * ask_val:
+            f["portfolio_price_floor"] = new_facts.pop("price_floor")
+            deal["portfolio_gold"] = True
+            deal["priority"] = 0
+            deal.setdefault("portfolio_gold_at", now.isoformat())
+            tags = deal.setdefault("tags", [])
+            if "PORTFOLIO_GOLD" not in tags:
+                tags.append("PORTFOLIO_GOLD")
+        f.update(new_facts)
         if PORTFOLIO_GOLD_ENABLED and is_portfolio_gold(text):
             deal["portfolio_gold"] = True
             deal.setdefault("portfolio_gold_at", now.isoformat())
@@ -759,6 +836,9 @@ def upsert(street, state, now, **fields):
             elif name not in d or name in ("stage", "priority") and not d.get("seeded"):
                 d[name] = value
         d["seeded"] = True
+        locked = apply_canonical_deal_facts(d)
+        if locked is not d:
+            d.update(locked)
         d["ev"] = score(d, now)
         snapshot = dict(d) if (d.get("stage") == "UNDER_CONTRACT" or d.get("contract_executed")) else None
     if snapshot:
