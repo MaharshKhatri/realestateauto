@@ -311,6 +311,25 @@ def _sweep_deal(key: str, deal: dict[str, Any], now: datetime, *, dry_run: bool 
     return _route(key, snapshot, route, now, counts) if snapshot else counts
 
 
+def stage_for(key: str, cands: list[tuple[int, dict[str, Any]]], now: datetime) -> dict[str, int]:
+    """v8.1 item 3: stage the given buyers on one signed deal with the contract blast's own copy and gates (engine.deal_routing)."""
+    from engine import buyer_shortlist as bs
+    counts = {"email_staged": 0, "sms_staged": 0, "sms_routed": 0, "revived": 0, "rekeyed": 0}
+    deal = deal_ledger.doc()["deals"].get(key)
+    if not ENABLED or not deal or not contract_deal(deal):
+        return counts
+    price = bs._target_price(deal, now)
+    copy = {"kind": "metro_pitch" if bs.marketing(deal) == "allowed" else "pitch", "body": email_body(deal, price, now),
+            "subject": email_subject(deal), "text": sms_body(deal, now)}
+    if not (copy_ok(email_body(deal, price, now, footer=False), deal) and copy_ok(copy["text"], deal)):
+        return counts
+    with desk_state.edit(deal_ledger.path(), {"deals": {}}) as doc:
+        current = doc["deals"].get(key)
+        route = _stage(current, cands, copy, now, counts) if current and contract_deal(current) else []
+        snapshot = _copy(current)
+    return _route(key, snapshot, route, now, counts) if snapshot else counts
+
+
 def _stage(current: dict[str, Any], cands: list[tuple[int, dict[str, Any]]], copy: dict[str, str], now: datetime,
            counts: dict[str, int]) -> list[dict[str, Any]]:
     """Stage the contract pitches on `current` (mutated in place). -> phone actions to route into the SMS queue."""

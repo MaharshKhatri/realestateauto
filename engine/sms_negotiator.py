@@ -147,6 +147,48 @@ def _repeated(body, history):
                for row in history if row["direction"] == "out" and (previous := _norm(row["body"])))
 
 
+REWRITE_PASS = True     # v8.1: a draft every gate refused is rewritten (repeats / repeated numbers stripped, then a fresh short line);
+                        # pre-v8.1 fixtures pin it off (tests/conftest.py `_pre_v81_defaults`)
+_DOLLAR = re.compile(r"\$\s?\d[\d,]*(?:\.\d+)?\s?[kK]?|\b\d{2,3}(?:,\d{3}|\s?[kK])\b")
+FRESH_SELLER = (
+    "Thanks for the update. What timeline is the seller hoping for on closing?",
+    "Got it. Is the seller open to a quick as-is cash close this month?",
+    "Appreciate it. Are there any other offers in hand right now?",
+    "Understood. Is anything about the condition I should know before I firm up?",
+    "Thanks. What matters most to the seller besides price, speed or no repairs?",
+    "Noted, thank you. Is the house vacant or still occupied right now?",
+)
+FRESH_BUYER = (
+    "Thanks. Which ZIP codes are you buying in right now?",
+    "Got it. What price range should I keep you posted on?",
+    "Understood. What rehab level do you prefer, light or heavy?",
+    "Appreciate it. How fast can you usually close on a cash deal?",
+)
+
+
+def _numbers(text):
+    return {re.sub(r"[^\d]", "", m) for m in _DOLLAR.findall(text or "")} - {""}
+
+
+def rewrite_candidates(options, history, *, buyer=False):
+    """v8.1 item 2 (stuck rate 20.6%, `repeat` the top refusal): every refused draft gets a rewrite. 1) drop each sentence we already sent
+    to this number and each sentence naming a dollar figure we already sent; 2) then short price-free lines with a concrete next step that
+    this number never got from us (their own similarity is checked again by the caller with the full gates)."""
+    ours = [row["body"] for row in history if row["direction"] == "out"]
+    sent_numbers = set().union(*(_numbers(b) for b in ours)) if ours else set()
+    out: list[str] = []
+    for body in options:
+        kept = [x for x in _sentences(strip_repeats(body, history) if ONE_VOICE else body)
+                if not (_numbers(x) & sent_numbers)]
+        text = " ".join(kept).strip()
+        if text and len(text.split()) >= 4 and text not in out:
+            out.append(text)
+    for line in (FRESH_BUYER if buyer else FRESH_SELLER):
+        if all(SequenceMatcher(None, _norm(line), _norm(b), autojunk=False).ratio() < .83 for b in ours):
+            out.append(line)
+    return out
+
+
 def send_seller_net_alert(deal_id):
     """The [CALL-NOW] for a seller net inside our ceiling, sent after the ledger edit (never under its lock). Cleared once sent."""
     deal = ledger.doc()["deals"].get(deal_id) or {}
@@ -375,7 +417,8 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
             return "buyer audit: " + b_audit[0]
         if buyer and NO_DEAL.search(body):
             return "tells a buyer we have no deal (v5.6: pitch the matches or save the buy box)"
-        if not buyer and zero_reask.reask(body, [row["body"] for row in history if row["direction"] == "in"] + [inbound], facts):
+        if not buyer and zero_reask.reask(body, [row["body"] for row in history if row["direction"] == "in"] + [inbound], facts,
+                                          zero_reask.listing_text(full_deal)):
             return "asks for a fact the thread already gave"
         from engine import listing_media                           # v6.7: never photos / a video the listing already shows
         if not buyer and listing_media.asks_for_media(body) and listing_media.listing_has_photos(full_deal, deal):
@@ -462,6 +505,16 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
                 if body and not _repeated(body, history) and not rejection(body):    # the FULL gates: it must answer their question
                     LOGGER.info("SMS stuck: sending the template text instead of only alerting")
                     return done(body, "template", reasons=[*(w for w in refused.values() if w), *extra])
+        if REWRITE_PASS and full_deal.get("stage") != "DEAD":     # v8.1 item 2: strip what tripped the copy check, then a fresh short line
+            for body in rewrite_candidates(list(reply.options), history, buyer=buyer):
+                if buyer:
+                    try:
+                        outreach_policy.anti_circumvention_guard(body, full_deal, full_deal.get("buyers", {}).get(phone, {}))
+                    except ValueError:
+                        continue
+                if body and not _repeated(body, history) and not rejection(body):
+                    LOGGER.info("SMS stuck: the rewrite pass found a clean short reply")
+                    return done(body, "template", reasons=[*(w for w in refused.values() if w), *extra, "rewrite_pass"])
         reasons = [why for why in refused.values() if why] + list(extra)
         if ai_failure:                                            # v6.2 step 1: the AI couldn't write it: say so once
             from engine import ai_budget_alert
@@ -822,6 +875,9 @@ def _seller(message, deal_id, history=()):
                     deal.pop("sms_walkthrough_slot", None)
             return Reply((rescue_answer,), deal_id), facts
         if signals["competing"]:
+            if COMPETING_TEXT and not deal.get("competing_reply_sent_at") and not deal.get("no_wholesalers"):
+                deal["competing_reply_sent_at"] = now.isoformat()  # v8.1: one urgent price-free text; the [CALL-NOW] still fires
+                return Reply((COMPETING_SMS,), deal_id), facts
             return None, facts                                     # v5.6: never answered by text alone; the operator calls
         from engine import pof
         if pof.ASKS_POF.search(text):                              # v5.8: POF comes with the signed agreement; buyers were asked
@@ -1237,6 +1293,67 @@ def _buyer(message, buyer, linked, deals):
         return Reply((body, variant), key, terms=True, packet_email=email if packet_requested else ""), deal.get("facts", {})
 
 
+# v8.1 (2026-12-16): a buyer who texted "email me the packet / vitals" got an e-mail whose body was one line ("Here are the property
+# materials you asked me to send.") under the subject "Redacted property details" (Andrew, a Columbus deal). The body is now the deal
+# snapshot: place, beds / baths, rehab, ARV and rent, price and close. Before "Confirmed" there is no street or ZIP, the size is left off an
+# uncontracted listing (MLS reverse search) and the price is a $25K band; the deal's one buyer price is used in both cases.
+# v8.1 item 6: a competing offer gets one urgent text (truthful: proof of funds comes with the signed agreement).
+COMPETING_TEXT = True
+COMPETING_SMS = ("Heard there's another offer. I can close as-is, all cash, in 14-21 days with no repair credits or financing contingency. "
+                 "What price and terms would win it today? Proof of funds comes with the signed purchase agreement.")
+
+PACKET_SNAPSHOT = True
+
+
+def _money(value) -> int:
+    try:
+        return int(float(str(value).replace(",", "").replace("$", "")))
+    except (TypeError, ValueError):
+        return 0
+
+
+def packet_snapshot(deal: dict, unlocked: bool) -> list[str]:
+    from engine import anthropic_dispo_brain as brain
+    d = ledger.apply_canonical_deal_facts(dict(deal or {}))
+    facts, uw = d.get("facts") or {}, d.get("underwriting") or {}
+    is_uc = d.get("stage") == "UNDER_CONTRACT" or bool(d.get("contract_executed"))
+    place = ", ".join(str(d.get(k)) for k in ("city", "state") if d.get(k)) or "Local market"
+    lines = [f"Property: {d['street']}, {place}" if unlocked and d.get("street") else f"Location: {place}"]
+    beds, baths = d.get("beds") or facts.get("beds") or facts.get("unit_beds"), d.get("baths") or facts.get("baths")
+    size = []
+    if beds:
+        size.append(f"{beds} bed")
+    if baths:
+        size.append(f"{baths} bath")
+    if (unlocked or is_uc) and _money(d.get("sqft")):
+        size.append(f"{_money(d.get('sqft')):,} sq ft")
+    if size:
+        lines.append("Layout: " + ", ".join(size))
+    band = facts.get("rehab_estimate_band") or uw.get("rehab_estimate_band")
+    rehab = _money(d.get("rehab") or uw.get("rehab") or facts.get("rehab"))
+    if isinstance(band, (list, tuple)) and len(band) == 2 and all(_money(x) for x in band):
+        lines.append(f"Estimated rehab: ${_money(band[0]):,}-${_money(band[1]):,}")
+    elif rehab:
+        lines.append(f"Estimated rehab: about ${rehab:,}")
+    arv_band = facts.get("arv_band") or uw.get("arv_band")
+    arv = _money(d.get("arv") or uw.get("arv"))
+    if isinstance(arv_band, (list, tuple)) and len(arv_band) == 2 and all(_money(x) for x in arv_band):
+        lines.append(f"ARV: ${_money(arv_band[0]):,}-${_money(arv_band[1]):,}")
+    elif arv:
+        lines.append(f"ARV: about ${arv:,}")
+    rent = _money(d.get("hud_fmr") or facts.get("monthly_rent") or uw.get("hud_fmr") or uw.get("monthly_rent"))
+    if rent:
+        lines.append(f"Rent: about ${rent:,}/mo (HUD Fair Market Rent)")
+    price = transport.canonical_buyer_price(deal or {}) or _money(d.get("buyer_price"))
+    if price:
+        shown = f"${price:,}" if (unlocked or is_uc) else brain.price_band(price)
+        lines.append(f"Price: {shown} cash, as-is (contract assignment)")
+    urgency = d.get("contract_urgency") or {}
+    close = urgency.get("closing_date") or facts.get("closing_date")
+    lines.append(f"Close: by {close}" if close else "Close: 14-21 days, cash, at the title company")
+    return lines
+
+
 def _packet(gateway, message, deal_id, email):
     """E-mail the photo / deal-sheet packet. -> "sent", "already" (this inbound's packet went before) or "" (nothing went)."""
     if not EMAIL.fullmatch(email) or gateway.ledger.is_suppressed(message.from_phone):
@@ -1261,8 +1378,22 @@ def _packet(gateway, message, deal_id, email):
                            (key, phone, "", gateway.clock().isoformat())).rowcount:
             return "already"
     try:
-        msg, _ = na.build_message(email, "Property details you requested" if unlocked else "Redacted property details",
-                                  "Here are the property materials you asked me to send. - Maharsh", cold=False, attachments=files)
+        body = "Here are the property materials you asked me to send. - Maharsh"
+        if PACKET_SNAPSHOT:
+            buyer = (deal.get("buyers") or {}).get(phone) or {}
+            snap = packet_snapshot(deal, unlocked)
+            text = "Here is the snapshot on the house you asked about:\n\n" + "\n".join(snap) + "\n\nThe deal sheet"
+            text += (" and photos are attached." if any("photo" in str(f) for f in files) else " is attached.")
+            if not unlocked:
+                text += (' Reply "Confirmed" that you will work through me and not contact the seller or listing agent directly, '
+                         "and I'll send the address and full photos.")
+            try:
+                outreach_policy.anti_circumvention_guard(text, deal, buyer if unlocked else {})
+                body = text + "\n\nMaharsh"
+            except ValueError:                                      # the guard refused the snapshot: the attachments still go
+                LOGGER.warning("sms: packet snapshot refused by the property guard")
+        msg, _ = na.build_message(email, "Property details you requested" if unlocked else "Deal snapshot you asked for",
+                                  body, cold=False, attachments=files)
         msg.replace_header("Message-ID", f"<{key}@khatriacquisitions.com>")
         with na.dispatch_guard(email, gateway.clock()):
             if not gateway.ledger.is_suppressed(phone):
@@ -1401,6 +1532,60 @@ def mail_inbound(envelope, trace):
         LOGGER.warning("SMS-REPLY mail failed for %s", envelope.get("event_id"))
 
 
+def _latest_pitch(deal, phone):
+    """When we last pitched / texted this deal to this buyer phone (ISO string, "" = never)."""
+    stamps = [str(a.get("updated") or a.get("created") or "") for a in (deal.get("actions") or {}).values()
+              if ledger.digits(a.get("to")) == phone and a.get("status") in {"sent", "routed_sms", "accepted", "delivered"}]
+    row = (deal.get("buyers") or {}).get(phone) or {}
+    stamps += [str(row.get(k) or "") for k in ("pitched_at", "teaser_at", "sms_terms_at", "contacted_at")]
+    return max(stamps, default="")
+
+
+def record_polite_pass(message, buyer, links, sellers, by_property, is_buyer, gateway):
+    """v8.1 item 2: "No thank you" / "Not interested" / "Pass". Seller side: the deal is PASSED_THIS_DEAL (DEAD, no reply; a real "not
+    interested" also goes on the global stop list, the standing rule). Buyer side: only the deal last pitched to them is passed
+    (`passed_this_deal`), never their other deals; then the cross-deal router may pitch the metro's contracted deal (engine.deal_routing).
+    Returns the deal id marked, or None."""
+    from engine import text_rules
+    from core import opt_out
+    now, phone, text = message.received_at, message.from_phone, message.text
+    if not is_buyer and (len(by_property) == 1 or len(sellers) == 1):
+        deal_id = (by_property or sellers)[0]["id"]
+        with desk_state.edit(ledger.path(), {"deals": {}}) as doc:
+            deal = doc["deals"].get(deal_id)
+            if deal is None:
+                return None
+            ledger.apply_message(deal, who=phone, role="seller", text=text, message_id=message.event_id, now=now,
+                                 thread={"channel": "sms", "sender": phone, "message_id": message.event_id})
+            deal.setdefault("passes", {})[message.event_id] = now.isoformat()
+            deal.update(sms_pass_at=now.isoformat(), last_said=text[:40])
+            if not text_rules.bare_no(text) and deal.get("stage") not in {"DEAD", "ASSIGNED_CLOSED", "UNDER_CONTRACT"}:
+                deal.update(stage="DEAD", priority=9, dead_reason="passed_this_deal", passed_this_deal_at=now.isoformat())
+        if opt_out.real_not_interested(text) and not text_rules.bare_no(text):
+            try:
+                gateway.ledger.suppress(phone, reason="not_interested", source="polite_pass", now=gateway.clock())
+            except Exception:                                      # noqa: BLE001 - the pass is recorded either way
+                LOGGER.warning("SMS polite pass: suppression failed for ...%s", phone[-4:])
+        return deal_id
+    if not is_buyer:
+        return None
+    with desk_state.edit(ledger.path(), {"deals": {}}) as doc:
+        live = {k: d for k, d in doc["deals"].items() if d.get("stage") not in {"DEAD", "ASSIGNED_CLOSED"}
+                and (k in {x["deal"] for x in links if x["role"] == "buyer"} or phone in (d.get("buyers") or {}))}
+        if not live:
+            return None
+        deal_id = max(live, key=lambda k: _latest_pitch(live[k], phone))
+        row = live[deal_id].setdefault("buyers", {}).setdefault(phone, {"contact": phone})
+        row.update(withdrawn=True, passed=True, pass_reason="passed_this_deal", passed_at=now.isoformat(), replied_at=now.isoformat())
+        metro = live[deal_id].get("market") or live[deal_id].get("city") or ""
+    try:
+        from engine import deal_routing
+        deal_routing.cross_pitch(phone, buyer or {}, metro, now, exclude=deal_id, reason="buyer_pass")
+    except Exception as exc:                                       # noqa: BLE001 - routing never breaks the SMS desk
+        LOGGER.info("cross-pitch after a pass failed (%s)", type(exc).__name__)
+    return deal_id
+
+
 def _handle(gateway, envelope, trace):
     message = InboundMessage(
         envelope["provider"], envelope["event_id"], envelope["message_id"], envelope["from_phone"],
@@ -1460,6 +1645,11 @@ def _handle(gateway, envelope, trace):
         chosen = None
         buyer = next((row for row in brain.registry() if ledger.digits(row.get("phone")) == phone), None)
         is_buyer = buyer is not None or any(x["role"] == "buyer" for x in links)
+        if text_rules.polite_pass(message.text):                   # v8.1: a polite pass = PASSED_THIS_DEAL, zero reply, no alert
+            passed = record_polite_pass(message, buyer, links, sellers, by_property, is_buyer, gateway)
+            trace.update(mail=False, deal=passed or "", role="buyer" if is_buyer else "seller",
+                         why="polite pass: PASSED_THIS_DEAL, no reply")
+            return
         if len(by_property) == 1 or len(sellers) == 1 and not is_buyer:
             selected = chosen = (by_property or sellers)[0]
             if selected.get("state") in transport.sourcing.SMS_BARRED_STATES:
@@ -1472,6 +1662,11 @@ def _handle(gateway, envelope, trace):
         )):
             is_buyer = True
             reply, facts = _buyer(message, buyer or {}, {x["deal"] for x in links if x["role"] == "buyer"}, deals)
+            try:                                                   # v8.1 item 3: "buying in Columbus" / "send everything" -> metro's contract
+                from engine import deal_routing
+                deal_routing.on_buyer_reply(phone, buyer or {}, message.text, deals.get((reply.deal_id if reply else "") or ""), message.received_at)
+            except Exception as exc:                               # noqa: BLE001 - routing never breaks the SMS desk
+                LOGGER.info("buyer routing failed (%s)", type(exc).__name__)
         elif sellers:
             reply, facts = Reply(("Which property is this about?", "Can you send me the street you're referring to?")), {}
         else:

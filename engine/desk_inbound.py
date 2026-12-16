@@ -1,10 +1,13 @@
 """Tie a real inbound message to one deal before it can change or release anything."""
+import logging
 import re
 
 from engine import anthropic_client as ac, bandit_optimizer, deal_ledger as ledger, deal_signals, desk_state, dispo_research, seller_net
 from engine.auto_negotiator import core_text
 from engine import media_analyzer
 from engine.outreach_policy import clean
+
+LOGGER = logging.getLogger(__name__)
 
 FUNDING = re.compile(r"\b(?:I|we) (?:will|can confirm we will|confirm I will) (?:fund|cover|pay|provide) (?:the |all )?(?:buyer.?s? |full )?(?:EMD|earnest money|non-refundable assignment deposit)\b", re.I)
 BID = re.compile(r"\b(?:we|I) (?:commit to|agree to (?:buy|pay)|will buy (?:it )?for)\s*\$([\d,]+)(k?)\b", re.I)
@@ -172,6 +175,20 @@ def match(rec, msg, deals):
     return None
 
 
+def _route_buyer(sender, deal, core, now):
+    """v8.1 item 3: a buyer who passed on a deal that isn't under contract, or says they are active ("buying in Columbus", "send
+    everything"), is shown the metro's contracted deal (engine.deal_routing; never one they passed on)."""
+    try:
+        from engine import contract_blast, deal_routing, text_rules
+        row = (deal.get("buyers") or {}).get(sender) or {}
+        if text_rules.polite_pass(core) and not contract_blast.contract_deal(deal):
+            deal_routing.cross_pitch(sender, row, deal_routing._metro(deal), now, exclude=str(deal.get("id") or ""), reason="buyer_pass")
+        else:
+            deal_routing.on_buyer_reply(sender, row, core, deal, now)
+    except Exception as exc:                                     # noqa: BLE001 - routing never breaks the inbox
+        LOGGER.info("buyer routing failed (%s)", type(exc).__name__)
+
+
 def observe(inb, rec, history, now, *, triaged=None):
     deals = ledger.doc()["deals"]
     key = match(rec,inb,deals)
@@ -210,6 +227,9 @@ def observe(inb, rec, history, now, *, triaged=None):
             if extra:
                 d.setdefault("buyer_media", {}).setdefault(inb.sender, {})[inb.message_id] = extra
             buyer_evidence(d["buyers"].get(inb.sender, {}), core, inb.message_id)
+            from engine import text_rules
+            if text_rules.polite_pass(core) and inb.sender in d["buyers"]:      # v8.1: a buyer's "Pass" = PASSED_THIS_DEAL, this deal only
+                d["buyers"][inb.sender].update(withdrawn=True, passed=True, pass_reason="passed_this_deal", passed_at=inb.date.isoformat())
             b = d["buyers"].get(inb.sender, {})
             from engine import walkthroughs                     # v5.7: a confirmed buyer's yes to the open walkthrough slot
             walkthroughs.buyer_said_yes(key, inb.sender, b.get("name") or inb.sender_name or "", core, inb.date,
@@ -245,5 +265,6 @@ def observe(inb, rec, history, now, *, triaged=None):
     from engine import anthropic_dispo_brain
     if role == "buyer":
         anthropic_dispo_brain.handoff_contract(key, inb.sender, now)
+        _route_buyer(inb.sender, d, core, now)
         return bool(d.get("buyers", {}).get(inb.sender, {}).get("withdrawn"))
     return d.get("stage") == "DEAD"

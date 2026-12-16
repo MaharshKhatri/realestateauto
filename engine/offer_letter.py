@@ -179,6 +179,8 @@ def enqueue(key, recipient, price, now, *, thread=None, via_reply=False):
                 not outreach_policy.seller_allowed(deal.get("state"), now, attorney_cleared=deal.get("attorney_cleared") is True)
                 or (deal.get("facts") or {}).get("title_issues")):
             return ""
+        if DUPLICATE_GUARD and digest not in (deal.get("offer_letters") or {}) and duplicate_letter(deal, digest, {}, now):
+            return ""                                                # v8.1: a written offer already went on this deal in 24 h
         deal.setdefault("offer_letters", {}).setdefault(digest, {
             "id": digest, "recipient": recipient, "price": price,
             "created_at": now.isoformat(), "status": "reply_queued" if via_reply else "pending", "thread": thread or {},
@@ -203,6 +205,44 @@ def record_reply(key, ident, result, mailbox, now):
                 mailbox=mailbox, sent_at=now.isoformat())
 
 
+# v8.1 (2026-12-16): the same written offer went to the same listing agent twice (2:07 PM ET): letters are keyed by
+# recipient AND price, so a second row (another price rung, the agent's other address, a re-routed reply) was a new letter. One written
+# offer per deal per 24 hours: a pending letter is held as a duplicate when any other letter on the deal was sent, reserved or left
+# unconfirmed in that window. A higher number later still needs the ladder's rules (a seller counter) and a new day.
+DUPLICATE_GUARD = True
+DUPLICATE_WINDOW = timedelta(hours=24)
+
+
+def duplicate_letter(deal, ident, row, now):
+    """The id of another offer letter on this deal that already went (or may have) in the last 24 hours; "" if none."""
+    for other_id, other in (deal.get("offer_letters") or {}).items():
+        if other_id == ident or not isinstance(other, dict):
+            continue
+        if other.get("status") not in ("sent", "reserved", "unknown"):
+            continue
+        when = other.get("sent_at") or other.get("created_at")
+        try:
+            at = datetime.fromisoformat(str(when))
+        except ValueError:
+            return other_id                                          # can't tell when: treat it as recent
+        if at.tzinfo is None and now.tzinfo is not None:
+            at = at.replace(tzinfo=now.tzinfo)
+        if now - at < DUPLICATE_WINDOW:
+            return other_id
+    for other_id, sent in (deal.get("offer_letters_sent") or {}).items():
+        if other_id == ident:
+            continue
+        try:
+            at = datetime.fromisoformat(str(sent.get("sent_at")))
+        except ValueError:
+            continue
+        if at.tzinfo is None and now.tzinfo is not None:
+            at = at.replace(tzinfo=now.tzinfo)
+        if now - at < DUPLICATE_WINDOW:
+            return other_id
+    return ""
+
+
 def dispatch(key, ident, now):
     """Use the shared SMTP outbox, recovering uncertain delivery through Gmail Sent."""
     if not kill_switches.allow("AUTO_LOI_ENABLED", f"offer letter {ident} for deal {key}", LOGGER):
@@ -221,6 +261,10 @@ def dispatch(key, ident, now):
                 not outreach_policy.seller_allowed(deal.get("state"), now, attorney_cleared=deal.get("attorney_cleared") is True)
                 or (deal.get("facts") or {}).get("title_issues") or na.suppression_reason(row["recipient"], now)):
             return "held"
+        if DUPLICATE_GUARD and (dup := duplicate_letter(deal, ident, row, now)):
+            _update(key, ident, status="duplicate", duplicate_of=dup)
+            LOGGER.warning("LOI for deal %s held as a duplicate of %s", key, dup)
+            return "duplicate"
         if row.get("message_id"):
             intent = next((i for i in na.outbox_load()["intents"] if i["rfc_message_id"] == row["message_id"]), None)
             if intent and intent["status"] == "CONFIRMED_SENT":
@@ -303,7 +347,7 @@ def send_pending(now, *, limit=25):
     jobs = [(row.get("created_at", ""), deal_id, key)
             for deal_id, deal in deal_ledger.doc()["deals"].items()
             for key, row in (deal.get("offer_letters") or {}).items()
-            if row["status"] != "sent" and (row["status"] != "reply_queued" or
+            if row["status"] not in ("sent", "duplicate") and (row["status"] != "reply_queued" or
                 ((deal_id, key) not in reply_queue and now - datetime.fromisoformat(row["created_at"]) >= timedelta(minutes=20)))]
     for _, deal_id, key in sorted(jobs)[:limit]:
         try:

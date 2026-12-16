@@ -3439,6 +3439,43 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   evidence is the desk's own ladder / recorded offers (`DESK_LADDER_OUT`) the first pass hands the message to the model path (two-number limit,
   self-audit). `_working_counter` also counts Gmail-typed numbers. Greeting: `reply_brain.first_name` reads the signature from the agent's own
   words only (quoted history cut) and `clean_name` never returns the operator's own name ("Hi Maharsh," to an agent).
+- **v8.1 conversation, routing and send fixes, 2026-12-16** (`tests/test_v81_reply_and_routing.py`, `tests/test_v81_throughput_and_cold.py`; older
+  fixtures pinned by conftest `_pre_v81_defaults` / `V81_SWITCHES`, which also sets PRIMARY_DESK_CAP / COLD_METRO_WHITELIST to "off"). Code is
+  locked through 2027-01-01 after this release (operator).
+  - **Polite passes** (`text_rules.polite_pass`: "No thank you", "Pass", "I'm good, thanks", short, no question or number): no reply, never
+    [SMS-STUCK] / [UNANSWERED] / the redraft sweep; a seller pass sets the deal DEAD `passed_this_deal` (never a signed deal), a buyer pass marks
+    that buyer passed on the latest pitched deal and routes them to the metro's contracted deal (`deal_routing.cross_pitch`) unless they passed
+    on it. When every SMS draft is refused, `sms_negotiator.rewrite_candidates` strips repeated sentences and numbers and offers fresh price-free
+    lines before [SMS-STUCK].
+  - **One price**: the ladder restates our number until the seller moved (`offer_ladder.NO_RAISE_WITHOUT_COUNTER`, `seller_moved`); a signed /
+    accepted deal's stored buyer price is the only buyer price (`anthropic_dispo_brain.CANONICAL_BUYER_PRICE`), the dispo ladder's step wins
+    over a v8.0 canonical spec (`deal_ledger.LADDER_IS_CANONICAL`), and at send time a buyer text / e-mail figure within 0.5x-1.3x of the deal's
+    one buyer price is rewritten to it (`sms_transport.canonical_buyer_price` / `canonical_price_text`; ARV / rehab / rent / comp figures kept).
+  - **Buyer routing** (`engine/deal_routing.py`): one pitch per (buyer identity, property): company names normalized, e-mail and phone of one
+    buyer folded; staged pitches dedupe by identity; a buyer reply on one deal may route to the metro's UNDER_CONTRACT deal unless they passed on it.
+  - **Buyer e-mail packet** (`sms_negotiator.packet_snapshot`): a buyer who asks for details by e-mail gets a real snapshot (location, layout,
+    rehab and ARV bands, HUD rent, price band, close) and the "Confirmed" ask; street, sq ft and exact price only once unlocked or contracted.
+  - **SMS priority** (`sms_transport.sms_tier`): 1 under contract, 2 offer out / FLOOR_CONFIRMED / walkthrough / BUYER_HUNT, 3 BUYER_MATCHED,
+    4 the rest. A warm deal's buyer pitch is held by the per-deal limit, not the cross-deal cold cap (`conversation.WARM_DEAL_PITCH`). An Indiana
+    buyer text refused for the missing statutory lines gets them prepended and is checked again (`sms_transport.STATE_DISCLOSURE_TEXTS`).
+  - **Primary mailbox** (`national_autopilot.PRIMARY_DESK_CAP`, env, default 0, "off" = none): nothing automated starts from the primary (cold,
+    Touch 2, pitches, partner notes, offer letters); an answer in a thread someone started with the primary still leaves from it
+    (`daily_cap_block(thread_reply=True)`, the mailbox's own 24-hour cap still holds).
+  - **Cold whitelist** (`COLD_METRO_WHITELIST`, env, default Columbus, Detroit, Memphis, Birmingham; "off" = all): a cold seller e-mail or Touch 2
+    outside those metros is held (`cold_metro_block`, via `buyer_targets.market_label`), never dropped. Partner / buyer notes are not affected.
+  - **Duplicate LOI guard** (`offer_letter.duplicate_letter`, 24 h): a second offer letter on one deal inside 24 hours is marked "duplicate" and
+    never sent; `ai_negotiator` drops a pending letter that is one.
+  - **Questions and closes**: the listing description counts as answered (`zero_reask.listing_text`, `LISTING_AWARE`); counter shorthand is read
+    ("countering 54, may get him to 49k" = floor $54,000, soft $49,000; "anything under $130k was rejected" = never offer under it;
+    `deal_ledger.counter_facts`); `deal_ledger.close_reason` sets DEAD on a retail flip with a hard no, "don't waste my time", or under contract
+    elsewhere (never our own signed / accepted deal, never "after we have an accepted offer").
+  - **Vendors** (`auto_negotiator.is_vendor_sender`, `VENDOR_DOMAINS` + env): lenders, title / escrow / abstract companies and listed brokerages
+    are notices, never answered and never [UNANSWERED].
+  - **Competing offer** (`ai_negotiator.COMPETING_REPLY`, `sms_negotiator.COMPETING_TEXT`): besides the [CALL-NOW] / push, one urgent price-free
+    answer per deal ("I can close as-is, all cash, in 14-21 days ... What price and terms would win it today?") with only the approved
+    proof-of-funds line (it comes with the signed purchase agreement); if the e-mail can't be scheduled it goes to the approval queue.
+  - Not done: the Duet `#model-trainer-audit` example packs (Dec 13 / 14 / 16) were not found on the Mac, the VM, Gmail or Drive; their 36
+    cases are added only once the operator supplies them.
 
 ## Coding standards
 

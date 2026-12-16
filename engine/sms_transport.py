@@ -355,6 +355,52 @@ def row_id(row):
     return row.get("id") or hashlib.sha256((str(row.get("phone10"))+"|"+str(row.get("street"))+"|"+str(row.get("added"))).encode()).hexdigest()[:24]
 
 
+# v8.1 (2026-12-16): a buyer text is written when it is staged and can sit in the queue for days; when the deal's buyer price moved
+# meanwhile (a contracted deal $103K -> $100.5K by the dispo ladder; a Columbus deal texts quoting $115,000 with a $95,000 buyer price) the
+# old number went out. At send time a figure within 0.5x-1.3x of the deal's one buyer price that differs from it is replaced by it.
+CANONICAL_PITCH_PRICE = True
+_MONEY = re.compile(r"\$\s?(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)(?:\s?([kK]))?\b")
+_CLAUSE_END = re.compile(r"[.;:!?\n]|,\s")
+
+
+_NOT_PRICE_CONTEXT = re.compile(r"\b(?:arv|after[- ]repair|rehab|repairs?|rent|rents|rented|comps?|sold|value|taxes|fmr|hud|per month|/mo|a month|ask(?:ing)?|list(?:ed)?)\b", re.I)
+
+
+def canonical_buyer_price(deal: dict) -> int:
+    """The deal's one buyer price: a locked canonical spec (or the dispo ladder's step on it), else the ladder's step, else the stored
+    buyer price. 0 = none on record (the text is left as written)."""
+    deal = deal if isinstance(deal, dict) else {}
+    try:
+        canon = deal_ledger.apply_canonical_deal_facts(dict(deal))
+        for value in (canon.get("buyer_price") if canon is not deal and deal_ledger.canonical_lock_spec(deal.get("street"), deal.get("state")) else None,
+                      (deal.get("dispo_ladder") or {}).get("price"), deal.get("buyer_price"),
+                      (deal.get("underwriting") or {}).get("buyer_price")):
+            if value not in (None, "") and float(value) > 0:
+                return int(float(value))
+    except (TypeError, ValueError):
+        return 0
+    return 0
+
+
+def canonical_price_text(body: str, deal: dict) -> str:
+    price = canonical_buyer_price(deal)
+    if price <= 0:
+        return body
+    text = body or ""
+
+    def fix(m):
+        value = float(m.group(1).replace(",", "")) * (1000 if m.group(2) else 1)
+        before = _CLAUSE_END.split(text[:m.start()])[-1][-30:]
+        after = _CLAUSE_END.split(text[m.end():])[0][:20]
+        context = before + " " + after
+        if _NOT_PRICE_CONTEXT.search(context):
+            return m.group(0)                                          # an ARV / rehab / rent / comp figure is not the price
+        if 0.5 * price <= value <= 1.3 * price and abs(value - price) > 500:
+            return f"${price:,}"
+        return m.group(0)
+    return _MONEY.sub(fix, text)
+
+
 def copy_for(row, now, *, book=None, deals=None):
     _ctx = getattr(_DESK_SCAN_CTX, "opts", None) or {}
     phone = deal_ledger.digits(row.get("phone") or row.get("phone10"))
@@ -385,6 +431,8 @@ def copy_for(row, now, *, book=None, deals=None):
                 return None
             if a.get("kind") == "address_and_window":
                 body = outreach_policy.buyer_release(d, booking="I will confirm your proposed time" in body)
+            if CANONICAL_PITCH_PRICE and a.get("kind") in ("pitch", "metro_pitch", "price_update"):
+                body = canonical_price_text(body, d)
             outreach_policy.anti_circumvention_guard(body,d,b)
         else:
             if not outreach_policy.seller_allowed(d["state"],now):
@@ -999,6 +1047,32 @@ DESK_PITCHES_LIVE = True   # 2026-12-11: a deal's buyer pitch to a phone was mar
 DESK_PITCH_KINDS = ("pitch", "metro_pitch", "price_update")
 _HUNT_STAGES = ("UNDER_CONTRACT", "ACCEPTED", "BUYER_HUNT")
 
+# v8.1 (2026-12-16): buyer texts go out in strict deal tiers so a contract never waits behind a cold metro pitch:
+# 1 = signed / UNDER_CONTRACT, 2 = our number is out or the seller's floor is known (FLOOR_CONFIRMED, walkthrough stages, BUYER_HUNT),
+# 3 = BUYER_MATCHED, 4 = everything else. Pacing, caps and every gate are unchanged: this only orders the queue.
+SMS_TIERS = True
+# v8.1: a buyer text on an Indiana deal was refused by the state gate because the copy lacked IC 32-21-16.5-4's sentence and legal name
+# (Dec 16: all 19 of an Indiana deal's texts). The scan now puts the two statutory lines first and runs the gate again; nothing else changes.
+STATE_DISCLOSURE_TEXTS = True
+_TIER2_STAGES = ("FLOOR_CONFIRMED", "WALKTHROUGH_OPEN", "WALKTHROUGH_BOOKED", "ACCEPTED")
+
+
+def sms_tier(deal: dict) -> int:
+    from engine import contract_blast, deal_ledger
+    deal = deal if isinstance(deal, dict) else {}
+    stage = str(deal.get("stage") or "")
+    if stage == "UNDER_CONTRACT" or contract_blast.contract_deal(deal) or deal.get("contract_executed"):
+        return 1
+    try:
+        offer_out = bool(deal_ledger.offers_made(deal))
+    except Exception:                                               # noqa: BLE001 - can't tell = no offer
+        offer_out = False
+    if stage in _TIER2_STAGES or deal.get("status") == "BUYER_HUNT" or offer_out:
+        return 2
+    if stage == "BUYER_MATCHED":
+        return 3
+    return 4
+
 
 def _desk_pitch_rows(now, cooling, attempted, deals):
     """Deal buyer pitches queued by desk_dispatch (no "pool"), each through copy_for's gates (stop list, consent, hours, dead deal, the
@@ -1029,6 +1103,8 @@ def _desk_pitch_rows(now, cooling, attempted, deals):
     rows = [r for r in rows if live(r)]
     def rank(r):
         d = deals.get(r.get("deal_id")) or {}
+        if SMS_TIERS:                                               # v8.1: strict deal tiers first (contract, offer out, buyer matched, rest)
+            return (sms_tier(d), str(d.get("priority", 9)), r.get("added") or "")
         return (not contract_blast.contract_deal(d), d.get("stage") not in _HUNT_STAGES, str(d.get("priority", 9)), r.get("added") or "")
     out = []
     ctx = getattr(_DESK_SCAN_CTX, "opts", None) or {}
@@ -1059,9 +1135,15 @@ def _desk_pitch_rows(now, cooling, attempted, deals):
             continue
         try:                                                         # the send gate's buyer-marketing rule: TX / FL / KS / NC ... never, MI buy-box only
             from engine import send_state_gate as gate
-            if gate.blocked_reason(d.get("state") or row.get("state"), gate.BUYER_MARKETING, copy[1],
-                                   zip=str(d.get("zip") or ""), city=str(d.get("city") or "")):
+            st, body = d.get("state") or row.get("state"), copy[1]
+            why = gate.blocked_reason(st, gate.BUYER_MARKETING, body, zip=str(d.get("zip") or ""), city=str(d.get("city") or ""))
+            if why and STATE_DISCLOSURE_TEXTS and (lines := gate.disclosure_lines(st)) and \
+                    gate.disclosure_problem(st, gate.BUYER_MARKETING, body) is not None:
+                body = " ".join([*lines, body])                      # v8.1: Indiana's statutory lines lead the text instead of refusing it
+                why = gate.blocked_reason(st, gate.BUYER_MARKETING, body, zip=str(d.get("zip") or ""), city=str(d.get("city") or ""))
+            if why:
                 continue
+            copy = (copy[0], body, *copy[2:])
         except Exception:                                            # noqa: BLE001 - the gate can't answer: nothing goes
             continue
         zone = outreach_policy.zone_for({"timezone": row.get("timezone"), "state": row.get("state") or d.get("state"),

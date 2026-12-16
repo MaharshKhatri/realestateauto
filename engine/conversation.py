@@ -707,6 +707,37 @@ def _is_active_buyer_deal(prop: str) -> bool:
     return False
 
 
+# v8.1 (2026-12-16): the cross-deal cold cap (3 unanswered touches across every property) starved the shortlists of live deals: on Dec 16
+# a Columbus deal had 14 of 25 buyer pitches skipped as cold_cap, a second deal 24, an Indiana deal 19. A buyer pitch on a live, viable deal
+# (the seller's floor or our offer is known, a walkthrough is open, or a buyer is matched) is news to the buyer: it is held by the
+# per-deal limit (the pitch and one follow-up) and the daily per-person cap instead. Stop lists, dedupe and body rules are unchanged.
+WARM_DEAL_PITCH = True
+_WARM_PITCH_STAGES = {"FLOOR_CONFIRMED", "WALKTHROUGH_OPEN", "WALKTHROUGH_BOOKED", "BUYER_MATCHED"}
+
+
+def _is_warm_buyer_deal(prop: str) -> bool:
+    if not prop:
+        return False
+    try:
+        from engine import deal_ledger, deal_underwriting
+        if not deal_ledger.path().exists():
+            return False
+        want = prop_key(prop)
+        for d in (deal_ledger.doc().get("deals") or {}).values():
+            if not isinstance(d, dict) or d.get("stage") in {"DEAD", "ASSIGNED_CLOSED"}:
+                continue
+            if prop_key(str(d.get("street") or "")) != want:
+                continue
+            if d.get("no_wholesalers") or d.get("no_assignment"):
+                return False
+            if d.get("stage") in _WARM_PITCH_STAGES or deal_ledger.offers_made(d):
+                return bool(deal_underwriting.is_viable_for_buyer_blast(d)[0])
+            return False
+    except Exception:  # noqa: BLE001
+        return False
+    return False
+
+
 def _decide(ps: PersonState, channel: str, kind: str, body: str, prop: str, now: datetime, mailbox: str,
             healthy: Iterable[str] | None, salvaged: bool) -> Decision:
     if not ps.events:
@@ -737,6 +768,10 @@ def _decide(ps: PersonState, channel: str, kind: str, body: str, prop: str, now:
             same = [e for e in automated if prop and e["property"] == prop]
             if not ps.replied_ever and len(same) >= HUNT_PITCHES_PER_DEAL:
                 return Decision(False, "cold_cap")
+    elif WARM_DEAL_PITCH and kind == "buyer_pitch" and _is_warm_buyer_deal(prop):
+        same = [e for e in automated if prop and e["property"] == prop]
+        if not ps.replied_ever and len(same) >= HUNT_PITCHES_PER_DEAL:
+            return Decision(False, "cold_cap")
     elif unprompted and not ps.replied_ever and len(automated) >= COLD_CAP:
         return Decision(False, "cold_cap")
     if unprompted and ps.replied_ever:

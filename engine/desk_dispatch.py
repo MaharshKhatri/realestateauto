@@ -355,6 +355,10 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False, hunting_only
         if seller:
             body = outreach_policy.seller_copy(body, d["state"])
         subject = a["subject"] if cold else thread.get("subject", "")
+        if not seller and a.get("kind") in ("pitch", "metro_pitch", "price_update"):     # v8.1: the deal's one buyer price at send time
+            from engine import sms_transport
+            if sms_transport.CANONICAL_PITCH_PRICE:
+                body, subject = sms_transport.canonical_price_text(body, d), sms_transport.canonical_price_text(subject, d)
         if not cold and not subject.lower().startswith("re:"):
             subject = "Re: " + subject
         if not seller:

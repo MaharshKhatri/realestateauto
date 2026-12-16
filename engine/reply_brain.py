@@ -248,7 +248,7 @@ def problems(body: str, *, inbound: str, history_in: list[str], facts: dict[str,
     out = []
     if re.match(r"^\s*hi\s*[<>\"'(\[{*#]", body, re.I) or re.search(r"\bHi\s+<", body):
         out.append("decorated_greeting")
-    if (fact := zero_reask.reask(body, [*history_in, inbound], facts)):
+    if (fact := zero_reask.reask(body, [*history_in, inbound], facts, zero_reask.listing_text(deal))):
         out.append("reasks:" + fact)
     if offers_walk_time(body) and not booked_walker(deal, now):
         out.append("walk_time_without_walker")

@@ -772,3 +772,52 @@ def _pre_v80_defaults(request):
     mp.setattr(buyer_shortlist, "REAP_STALE_PITCHES_V80", False)
     yield
     mp.undo()
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _pre_v81_defaults(request):
+    """v8.1: polite passes, the SMS rewrite pass, the no-raise ladder, cross-deal routing, SMS tiers, the cold-metro whitelist and the primary
+    desk cap. Older fixtures pin the v8.0.1 behavior; tests/test_v81_* run the new rules."""
+    mod_name = request.module.__name__.rpartition(".")[2]
+    if mod_name.startswith("test_v81_"):
+        yield
+        return
+    import importlib
+    mp = pytest.MonkeyPatch()
+    import sys
+    from pathlib import Path
+    scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    mp.setenv("PRIMARY_DESK_CAP", "off")                            # a sender module loaded later (script_loader) reads these at import
+    mp.setenv("COLD_METRO_WHITELIST", "off")
+    for module, name, value in V81_SWITCHES:
+        mp.setattr(importlib.import_module(module), name, value)
+        if module == "scripts.national_autopilot":                  # the sender is also imported by its bare name (core/script_loader)
+            mp.setattr(importlib.import_module("national_autopilot"), name, value)
+    yield
+    mp.undo()
+
+
+V81_SWITCHES: list[tuple[str, str, object]] = [
+    ("engine.text_rules", "POLITE_PASS", False),
+    ("engine.sms_negotiator", "REWRITE_PASS", False),
+]
+V81_SWITCHES.append(("engine.offer_ladder", "NO_RAISE_WITHOUT_COUNTER", False))
+V81_SWITCHES.append(("engine.anthropic_dispo_brain", "CANONICAL_BUYER_PRICE", False))
+V81_SWITCHES.append(("engine.deal_routing", "ENABLED", False))
+V81_SWITCHES.append(("engine.sms_transport", "SMS_TIERS", False))
+V81_SWITCHES.append(("engine.conversation", "WARM_DEAL_PITCH", False))
+V81_SWITCHES.append(("engine.sms_transport", "STATE_DISCLOSURE_TEXTS", False))
+V81_SWITCHES.append(("engine.deal_ledger", "LADDER_IS_CANONICAL", False))
+V81_SWITCHES.append(("engine.sms_transport", "CANONICAL_PITCH_PRICE", False))
+V81_SWITCHES.append(("engine.sms_negotiator", "PACKET_SNAPSHOT", False))
+V81_SWITCHES.append(("scripts.national_autopilot", "PRIMARY_DESK_CAP", None))
+V81_SWITCHES.append(("scripts.national_autopilot", "COLD_METRO_WHITELIST", ()))
+V81_SWITCHES.append(("engine.offer_letter", "DUPLICATE_GUARD", False))
+V81_SWITCHES.append(("engine.auto_negotiator", "VENDOR_NOTICES", False))
+V81_SWITCHES.append(("engine.deal_ledger", "COUNTER_PARSE", False))
+V81_SWITCHES.append(("engine.zero_reask", "LISTING_AWARE", False))
+V81_SWITCHES.append(("engine.deal_ledger", "AUTO_CLOSE", False))
+V81_SWITCHES.append(("engine.ai_negotiator", "COMPETING_REPLY", False))
+V81_SWITCHES.append(("engine.sms_negotiator", "COMPETING_TEXT", False))
