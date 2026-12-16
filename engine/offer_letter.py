@@ -57,6 +57,8 @@ def ineligible_reason(deal, text, price=None):
         return "price_above_ceiling"
     if price in deal_ledger.rejected_prices(deal):
         return "price_already_rejected"
+    if (out := written_offer_out(deal, emails=EMAIL.findall(own_words(text)))) and (not out.get("price") or price <= out["price"]):
+        return "written_offer_already_sent"                     # v8.1b: never a second letter at (or under) the number already in writing
     from engine import deal_signals
     if reason := deal_signals.price_block(deal, price):        # v5.6: a short sale: never under the lender's approved figure
         return reason
@@ -88,6 +90,8 @@ def route_written(deal, text, price, now, *, enqueued=""):
         return ""                                                    # v6.8b: a deal that died (or we passed on) raises no [APPROVE-CONTRACT]
     if deal_ledger.alert_quiet(deal or {}):
         return ""                                                    # v7.2: no wholesalers / title-paperwork thread / already signed: no alert
+    if not enqueued and written_offer_out(deal or {}, emails=EMAIL.findall(own_words(text)), now=now):
+        return "already_sent"                                        # v8.1b: it is already in their inbox: no alert, no underwrite
     if enqueued:
         return "letter"
     from engine import offer_ladder, written_offer
@@ -357,3 +361,114 @@ def send_pending(now, *, limit=25):
             counts["errors"] += 1
             LOGGER.exception("Could not dispatch LOI for deal %s", deal_id)
     return counts
+
+
+# v8.1b (2026-12-16): the SMS desk told a listing agent twice that the written offer "will follow" (and that none had gone to the address
+# they texted) while two offer e-mails typed in Gmail were already in their inbox: the desk only knew about letters it had sent itself.
+# Before any answer about a written offer, the desk now reads every place an offer can be on record: the deal ledger's
+# `written_offer_sent` / `written_offer_sent_at` (set by the operator or a note), the desk's own sent letters, and the Gmail Sent header
+# cache of all mailboxes (`sent_mailbox_cache.json`: a message to the agent, or the address they gave, whose subject names an offer / LOI /
+# proof of funds and the house). When one is out: no "the written offer will follow", no second letter at the same number, no
+# [APPROVE-CONTRACT] / comps underwrite for it; the agent hears that the written offer is already in their inbox.
+WRITTEN_OFFER_OUT = True
+_OFFER_SUBJECT = re.compile(r"(?i)\b(?:offer|loi|letter of intent|proof of funds|pof)\b")
+_STREET_SKIP = {"n", "s", "e", "w", "ne", "nw", "se", "sw", "north", "south", "east", "west", "st", "street", "ave", "avenue", "rd",
+                "road", "dr", "drive", "ln", "lane", "ct", "court", "blvd", "pl", "place", "way", "ter", "terrace", "cir", "circle",
+                "pkwy", "hwy", "the", "old"}
+NOT_SENT_CLAIM = re.compile(
+    r"(?i)\b(?:written offer|offer letter|loi|letter of intent|offer)\b[^.?!\n]{0,60}?\b(?:will follow|to follow|is coming|"
+    r"coming (?:shortly|soon|over|later)|on (?:its|the) way|(?:has|have)n'?t|(?:has|have) not|"
+    r"not (?:yet )?(?:been )?(?:sent|emailed|gone|submitted))\b|"
+    r"\b(?:have|has)n'?t\b[^.?!\n]{0,30}\b(?:sent|emailed|submitted)\b[^.?!\n]{0,40}\b(?:offer|loi)\b|"
+    r"\b(?:have|has) not\b[^.?!\n]{0,30}\b(?:sent|emailed|submitted)\b[^.?!\n]{0,40}\b(?:offer|loi)\b|"
+    r"\b(?:didn'?t|did not|not yet)\b[^.?!\n]{0,30}\b(?:send|sent|email|emailed|submit|submitted)\b[^.?!\n]{0,40}\b(?:offer|loi)\b|"
+    r"\bno (?:written )?(?:offer|loi)\b[^.?!\n]{0,40}\b(?:went|was sent|has gone|has been sent|was emailed)\b|"
+    r"\b(?:I'?ll|I will|will|going to) (?:email|send|submit|get) (?:you )?(?:the |our |my |a )?(?:written |formal )?(?:offer|loi)\b")
+
+
+def _when(value):
+    try:
+        at = datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if at.tzinfo is None:
+        from datetime import timezone
+        at = at.replace(tzinfo=timezone.utc)
+    return at
+
+
+def _street_keys(street):
+    m = re.match(r"\s*(\d+[A-Za-z]?)\s+(.+)", str(street or ""))
+    if not m:
+        return None
+    words = [w for w in re.findall(r"[A-Za-z0-9]+", m.group(2).lower()) if w not in _STREET_SKIP]
+    return (m.group(1).lower(), words[0]) if words else None
+
+
+def _names_street(subject, street):
+    keys = _street_keys(street)
+    if not keys:
+        return False
+    low = str(subject or "").lower()
+    return bool(re.search(rf"\b{re.escape(keys[0])}\b", low) and re.search(rf"\b{re.escape(keys[1])}", low))
+
+
+def written_offer_out(deal, *, emails=(), now=None):
+    """The latest written offer already on record for this deal ({} when none): {"at", "to", "price", "source"}. Sources: the ledger
+    flag ("ledger"), the desk's own sent letters ("letter"), Gmail Sent of any mailbox ("gmail_sent")."""
+    if not WRITTEN_OFFER_OUT or not deal:
+        return {}
+    found = []
+    if deal.get("written_offer_sent") or deal.get("written_offer_sent_at"):
+        found.append({"at": _when(deal.get("written_offer_sent_at")), "to": str(deal.get("written_offer_to") or deal.get("agent_email") or ""),
+                      "price": int(deal_ledger._amount(deal.get("written_offer_price")) or 0) or None, "source": "ledger"})
+    letters = [*(deal.get("offer_letters_sent") or {}).values(),
+               *(r for r in (deal.get("offer_letters") or {}).values() if isinstance(r, dict) and r.get("status") == "sent")]
+    for row in letters:
+        if isinstance(row, dict):
+            found.append({"at": _when(row.get("sent_at")), "to": str(row.get("recipient") or ""),
+                          "price": int(deal_ledger._amount(row.get("price")) or 0) or None, "source": "letter"})
+    targets = {str(e or "").strip().casefold() for e in (deal.get("agent_email"), deal.get("written_offer_to"),
+                                                         (deal.get("seller_thread") or {}).get("sender"), *emails)}
+    targets = {t for t in targets if EMAIL.fullmatch(t)}
+    if targets and deal.get("street"):
+        try:
+            cache = desk_state.read(desk_state.directory() / "sent_mailbox_cache.json", {})
+        except Exception:                                            # noqa: BLE001 - an unreadable cache is "no evidence", never a crash
+            cache = {}
+        for mailbox in (cache.values() if isinstance(cache, dict) else ()):
+            for row in (mailbox.get("messages", []) if isinstance(mailbox, dict) else ()):
+                if not isinstance(row, (list, tuple)) or len(row) < 3:
+                    continue
+                subject = str(row[2] or "")
+                if subject.startswith("[") or not _OFFER_SUBJECT.search(subject) or not _names_street(subject, deal["street"]):
+                    continue
+                to = next((str(t).casefold() for t in (row[1] or ()) if str(t).casefold() in targets), "")
+                at = _when(row[0])
+                if to and at and not (now and at > now):
+                    found.append({"at": at, "to": to, "price": None, "source": "gmail_sent"})
+    if not found:
+        return {}
+    from datetime import timezone
+    best = dict(max(found, key=lambda r: r["at"] or datetime.min.replace(tzinfo=timezone.utc)))
+    if not best["price"]:
+        priced = [r for r in found if r["price"]]
+        best["price"] = (max(priced, key=lambda r: r["at"] or datetime.min.replace(tzinfo=timezone.utc))["price"] if priced
+                         else int(deal_ledger._amount(deal.get("last_cash_offer")) or 0) or None)
+    return best
+
+
+def already_out_sms(out):
+    """The one SMS line for a written offer that is already in their inbox (no number when none is on record)."""
+    price = f"${out['price']:,} " if out.get("price") else ""
+    to = f" at {out['to']}" if out.get("to") else ""
+    at = out.get("at")
+    when = f", sent {at:%b} {at.day}" if at else ""
+    return f"The written {price}cash offer is already in your inbox{to}{when}. Let me know what the seller thinks."
+
+
+def already_out_email(first, street=""):
+    """The price-free e-mail answer to "send the written offer" when one already went."""
+    where = f" on {street}" if street else ""
+    return (f"Hi {(first or '').strip() or 'there'},\n\nMy written offer{where} is already in your inbox from earlier, so you have it "
+            "in writing. Has the seller had a chance to review it?")

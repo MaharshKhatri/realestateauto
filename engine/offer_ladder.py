@@ -381,6 +381,9 @@ def self_audit(body: str, *, deal: dict[str, Any] | None = None, rec: dict[str, 
         problems.append(why)
     if FUNDS_CLAIM.search(body or ""):
         problems.append("claims funds or a funding partner we don't have")
+    from engine import offer_letter as _ol                             # v8.1b: never "the written offer will follow" once it is in their inbox
+    if deal and _ol.WRITTEN_OFFER_OUT and _ol.NOT_SENT_CLAIM.search(body or "") and _ol.written_offer_out(deal):
+        problems.append("says the written offer is not sent or still coming, but it is already in their inbox")
     if price_check:
         quoted = _their_numbers(theirs)
         from engine import deal_ledger as _dl                          # their own number quoted back is not our offer, unless it is one of

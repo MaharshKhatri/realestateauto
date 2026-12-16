@@ -3474,6 +3474,12 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   - **Competing offer** (`ai_negotiator.COMPETING_REPLY`, `sms_negotiator.COMPETING_TEXT`): besides the [CALL-NOW] / push, one urgent price-free
     answer per deal ("I can close as-is, all cash, in 14-21 days ... What price and terms would win it today?") with only the approved
     proof-of-funds line (it comes with the signed purchase agreement); if the e-mail can't be scheduled it goes to the approval queue.
+  - **The written offer already out** (v8.1b, `offer_letter.written_offer_out`, `WRITTEN_OFFER_OUT`): before any answer about a written offer the
+    desk reads the ledger (`written_offer_sent` / `_sent_at` / `_to` / `_price`), its own sent letters and the Gmail Sent header cache of every
+    mailbox (a message to the agent, or the address they gave, whose subject names an offer / LOI / proof of funds and the house). When one
+    is out: the agent hears it is already in their inbox (`already_out_sms` / `already_out_email`), no second letter at or under that number,
+    no [APPROVE-CONTRACT] or comps underwrite for it, and a draft saying it "will follow" / was not sent (`NOT_SENT_CLAIM`) is refused in the
+    SMS gate and the self-audit (an operator-typed e-mail only warns).
   - Not done: the Duet `#model-trainer-audit` example packs (Dec 13 / 14 / 16) were not found on the Mac, the VM, Gmail or Drive; their 36
     cases are added only once the operator supplies them.
 
