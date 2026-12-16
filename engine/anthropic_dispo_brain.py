@@ -587,10 +587,29 @@ def discover(deal,now):
 TARGET_FLOOR_GUARD = True
 
 
+CANONICAL_BUYER_PRICE = True   # v8.1 (four different buyer prices on one contracted deal): the stored buyer_price is the only one
+
+
+def canonical_locked(deal):
+    """Once the seller signed / accepted (or the operator locked it), the deal's stored buyer_price is the one price every pitch, text,
+    packet and teaser band uses; only engine.dispo_ladder steps it (down) as the inspection deadline nears."""
+    if deal.get("buyer_price_locked"):
+        return True
+    try:
+        from engine import buyer_targets
+        if buyer_targets.signed(deal):
+            return True
+    except Exception:                                                  # noqa: BLE001 - fall back to the stage
+        pass
+    return str(deal.get("stage") or "").upper() in {"UNDER_CONTRACT", "ASSIGNED", "ACCEPTED"}
+
+
 def _target_price(deal, now):
     deal = ledger.apply_canonical_deal_facts(dict(deal or {}))
     if spec := ledger.canonical_lock_spec(deal.get("street"), deal.get("state")):
         return int(spec["buyer_price"])
+    if CANONICAL_BUYER_PRICE and canonical_locked(deal) and deal_underwriting.amount(deal.get("buyer_price")):
+        return int(deal_underwriting.amount(deal["buyer_price"]))     # v8.1: one buyer price per contracted deal (the dispo ladder moves it)
     facts = deal.get("facts") or {}
     under = deal.get("underwriting") or {}
     fee = min(15_000, max(5000, deal_underwriting.amount(deal.get("assignment_target") or 8000)))

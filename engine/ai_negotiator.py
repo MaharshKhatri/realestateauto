@@ -2189,14 +2189,29 @@ def _handle(inb: an.Inbound, rec: dict[str, Any], verdict: an.Verdict, *, io: An
         if status and status.get("status") in ("sold", "dead"):
             return "ai_stopped"
         if deal_signals.is_competing(core):                   # v5.6: a competing offer is a call; never answered by e-mail alone
-            to_approval(inb, verdict, rec, io=io, now=now, why="competing offer: call the agent now", st=st)
             key_deal = deal_ledger.identifier(c.street, c.state) if c.street else ""
+            d_comp = deal_ledger.doc()["deals"].get(key_deal, {}) if key_deal else {}
+            urgent = ""
+            if COMPETING_REPLY and c.track == "seller_agent" and key_deal and not d_comp.get("competing_reply_sent_at") \
+                    and not d_comp.get("no_wholesalers") and d_comp.get("stage") not in ("DEAD", "ASSIGNED_CLOSED"):
+                from engine import reply_brain
+                first_c = reply_brain.first_name(display=c.inb.sender_name, signature_body=c.inb.text,
+                                                 stored=c.rec.get("agent_name") or c.item.get("agent_name") or "") or "there"
+                body_c = competing_reply_body(first_c, c.street)
+                c.deal = {**d_comp, "street": c.street, "state": c.state}
+                c.history = thread_history(io, inb)
+                urgent = _deliver(c, body_c, body_c, [], "SEND_PRICE_FREE_REPLY", "COMPETING_OFFER", rng, verdict, decision=None, v=None,
+                                  formal_handled=True)
+            if urgent != "ai_scheduled":
+                to_approval(inb, verdict, rec, io=io, now=now, why="competing offer: call the agent now", st=st)
             if key_deal in deal_ledger.doc()["deals"]:
                 from engine import desk_state
                 with desk_state.edit(deal_ledger.path(), {"deals": {}}) as doc:
                     deal_signals.flag(doc["deals"][key_deal], deal_signals.observe(doc["deals"][key_deal], core, now, inb.message_id))
+                    if urgent == "ai_scheduled":
+                        doc["deals"][key_deal]["competing_reply_sent_at"] = now.isoformat()
                 deal_signals.send_pending(key_deal)
-            return "ai_queued"
+            return urgent if urgent == "ai_scheduled" else "ai_queued"
         c.deal = deal_ledger.doc()["deals"].get(deal_ledger.identifier(c.street, c.state), {})
         c.history = thread_history(io, inb)
         live_sess = _is_live_email_session(c.history, inb.date, st=st, key=key)
@@ -2429,6 +2444,18 @@ def hold_for_budget(c: Ctx, verdict: an.Verdict, exc: BaseException, *, rng: ran
     ai_budget_alert.held(c.street, channel="e-mail", sender=c.inb.sender, message_id=c.inb.message_id, exc=exc,
                          draft_id=(item or {}).get("id"))
     return "ai_budget_held"
+
+
+# v8.1 item 6: a competing offer gets one urgent, price-free written answer (plus the [CALL-NOW] / push), once per deal. Truthful POF line only.
+COMPETING_REPLY = True
+
+
+def competing_reply_body(first: str, street: str) -> str:
+    from engine.outreach_policy import APPROVED_POF_LINE
+    where = f" on {street}" if street else ""
+    return (f"Hi {first},\n\nThanks for the heads-up{where}. I heard there's another offer, so here is where I stand: I can close as-is, "
+            "all cash, in 14-21 days at the title company, with no repair credits and no financing or appraisal contingency. "
+            f"What price and terms would win it today?\n\n{APPROVED_POF_LINE}")
 
 
 def _deliver(c: Ctx, text: str, raw_body: str, numbers: list[int], action: str, intent: str, rng: random.Random, verdict: an.Verdict, *, decision: dict[str, Any] | None,
@@ -2800,7 +2827,13 @@ def send_due(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[str, A
         if item.get("offer_letter"):
             deal_id, ident = item["offer_letter"]
             row = deal_ledger.doc()["deals"].get(deal_id, {}).get("offer_letters", {}).get(ident, {})
-            if row.get("status") in {"sent", "reserved", "unknown"}:
+            if row.get("status") in {"sent", "reserved", "unknown", "duplicate"}:
+                st["ai_pending"].pop(key, None)
+                continue
+            from engine import offer_letter as _ol                       # v8.1: one written offer per deal per 24 h, whatever the path
+            deal_row = deal_ledger.doc()["deals"].get(deal_id, {})
+            if _ol.DUPLICATE_GUARD and (dup := _ol.duplicate_letter(deal_row, ident, row, now)):
+                _ol._update(deal_id, ident, status="duplicate", duplicate_of=dup)
                 st["ai_pending"].pop(key, None)
                 continue
         body = an.with_footer(item["body"], state=state, account=acct)
@@ -2842,9 +2875,10 @@ def send_due(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[str, A
         sources = [inb.text, *item.get("grounding", ())]
         if "grounding" not in item:
             sources.extend(m.get("text", "") for m in thread_history(io, inb))
-        deal_facts = (deal_ledger.doc()["deals"].get(deal_ledger.identifier(str(rec.get("street") or ""), str(rec.get("state") or "")), {})
-                      .get("facts") or {}) if rec.get("street") else {}
-        if fact := zero_reask.reask(raw, sources, deal_facts):     # v5.6: never ask for a fact the thread already gave
+        deal_row = (deal_ledger.doc()["deals"].get(deal_ledger.identifier(str(rec.get("street") or ""), str(rec.get("state") or "")), {})
+                    if rec.get("street") else {})
+        deal_facts = deal_row.get("facts") or {}
+        if fact := zero_reask.reask(raw, sources, deal_facts, zero_reask.listing_text(deal_row)):     # v5.6: never ask for a fact the thread already gave
             problems.append(f"asks for a fact the thread already gave ({fact})")
         for gate in (grounding(item["body"], sources), v10_claims(raw),
                      v9_copy(raw, body, track=track, street=str(rec.get("street") or ""),

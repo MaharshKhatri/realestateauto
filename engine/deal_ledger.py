@@ -332,6 +332,81 @@ def seller_number(text):
     return None
 
 
+# v8.1 (2026-12-16): an agent's counter in their own shorthand was never read, so the desk asked the seller's number again: "countering
+# 54, may get him to 49k"  and "anything under $130k was rejected" . The counter is the seller's floor, the
+# "may get him to" number a softer floor, and "under $X rejected" puts every number below $X on the rejected list.
+COUNTER_PARSE = True
+_NUM = r"\$?\s?(\d{2,3}(?:,\d{3})+|\d{1,7}(?:\.\d+)?)\s?(k|grand|thousand)?\b"
+_COUNTER = re.compile(r"\bcounter(?:ing|ed|s)?\s*(?:offer\s*)?(?:at|with|of|to|is|was)?\s*" + _NUM, re.I)
+_SOFT = re.compile(r"\b(?:get (?:him|her|them|the sellers?|my (?:client|seller)s?)|(?:he|she|they|the sellers?) (?:might|may|could|would) "
+                   r"(?:come|go|drop|move)(?: down)?|come down|go down)\s*(?:down\s*)?to\s*" + _NUM, re.I)
+_UNDER_REJECTED = re.compile(r"\b(?:anything |offers? |everything )?(?:under|below|less than)\s*" + _NUM +
+                             r"[^.!?\n]{0,30}?\b(?:(?:was|were|got|has been|have been|is|are|been)\s+)?(?:rejected|declined|turned down|"
+                             r"refused|a no|not accepted)|\b(?:won'?t|will not|wouldn'?t|not) (?:take|accept|consider) (?:anything )?"
+                             r"(?:under|below|less than)\s*" + _NUM, re.I)
+
+
+def _thousands(digits, unit):
+    try:
+        value = float(str(digits).replace(",", ""))
+    except ValueError:
+        return 0
+    if unit or 10 <= value < 1000:
+        value *= 1000
+    return int(value) if 5_000 <= value <= 20_000_000 else 0
+
+
+def counter_facts(text):
+    """{"price_floor", "soft_floor", "reject_below"} read from an agent's counter shorthand (only what the text says)."""
+    text = clean(text)
+    out = {}
+    if m := _COUNTER.search(text):
+        if value := _thousands(m[1], m[2]):
+            out["price_floor"] = value
+            out["seller_counter"] = value
+    if m := _SOFT.search(text):
+        if value := _thousands(m[1], m[2]):
+            out["soft_floor"] = value
+            out.setdefault("price_floor", value)
+    if m := _UNDER_REJECTED.search(text):
+        digits, unit = (m[1], m[2]) if m[1] else (m[3], m[4])
+        if value := _thousands(digits, unit):
+            out["reject_below"] = value
+            out.setdefault("price_floor", value)
+    return out
+
+
+# v8.1 (2026-12-16): threads that were over kept getting follow-ups and [UNANSWERED] rows: a retail flip whose agent said "fully renovated,
+# $115K is not gonna work, don't waste your time" , under-contract-elsewhere replies (four threads)
+#. close_reason() names why such a thread is over; the deal goes DEAD with that reason (an under-contract DEAD still
+# allows the one backup note). Never on a deal WE have under contract or just had accepted.
+AUTO_CLOSE = True
+_RETAIL = re.compile(r"\b(?:(?:fully|completely|newly|totally|recently|beautifully) (?:renovated|remodeled|rehabbed|updated|redone)|"
+                     r"move[- ]in ready|turn[- ]?key|(?:it'?s|this is) a (?:flip|full rehab)|brand new (?:kitchen|everything))\b", re.I)
+_REJECT_HARD = re.compile(r"\b(?:not (?:gonna|going to) work|won'?t work|not even close|no(?:t)? lowball|way (?:too )?low|"
+                          r"don'?t waste (?:my|your|our) time|stop wasting|not a fixer|not a (?:wholesale|investor) (?:deal|property))\b", re.I)
+_WASTE = re.compile(r"\b(?:don'?t|do not|stop) wast(?:e|ing) (?:my|your|our) time\b", re.I)
+
+
+def close_reason(deal, text):
+    """Why a seller-side message ends this thread ("retail_flip", "under_contract_elsewhere", "do_not_waste_time"), or ""."""
+    from engine import hot_reply_alerts, money_safety
+    if not AUTO_CLOSE:
+        return ""
+    if deal.get("stage") in ("UNDER_CONTRACT", "ASSIGNED_CLOSED") or deal.get("contract_executed") or deal.get("accepted_at"):
+        return ""
+    body = hot_reply_alerts.strip_conditional_accept(hot_reply_alerts.strip_boilerplate(text)) \
+        if hasattr(hot_reply_alerts, "strip_conditional_accept") else hot_reply_alerts.strip_boilerplate(text)
+    if _RETAIL.search(body) and _REJECT_HARD.search(body):
+        return "retail_flip"
+    if _WASTE.search(body):
+        return "do_not_waste_time"
+    if (hot_reply_alerts._UNDER_CONTRACT.search(body) and not hot_reply_alerts._NOT_UNDER_CONTRACT.search(body)
+            and not money_safety.accepts(body) and not re.search(r"\b(?:your|our) offer\b", body, re.I)):
+        return "under_contract_elsewhere"
+    return ""
+
+
 def facts(text):
     from engine.media_analyzer import LISTING_PHOTOS
     text = clean(text)
@@ -359,6 +434,9 @@ def facts(text):
         out["lease_end"] = "month-to-month"
     if floor := seller_number(text):
         out["price_floor"] = floor
+    if COUNTER_PARSE:
+        for k, v in counter_facts(text).items():
+            out[k] = v if k != "price_floor" or "price_floor" not in out else out[k]
     rent = re.search(r"\b(?:rent(?:ed|s)?(?: (?:is|at|for|of))?|tenant pays)\s*[: ]*\$?([\d,]+)(?=\s*(?:/\s*mo|per month|a month|monthly|[.,!\n]|$))", text, re.I)
     if rent and 100 <= (monthly := int(rent[1].replace(",", ""))) <= 50_000:
         out["monthly_rent"] = monthly
@@ -496,6 +574,12 @@ def enqueue(deal, kind, who, text, trigger, *, lane=0, thread=None, subject=None
         return
     actions = deal.setdefault("actions", {})
     key = hashlib.sha256("|".join([deal["id"], kind, who.lower(), trigger]).encode()).hexdigest()[:28]
+    if key not in actions and kind in ("pitch", "metro_pitch"):
+        from engine import deal_routing                       # v8.1 item 3: one pitch per (buyer identity, property), any trigger / kind
+        if deal_routing.already_pitched(deal, who):
+            ids = {c for c in deal_routing._identity(deal, who) if ("@" in c) == ("@" in who)}
+            return next((a for a in actions.values() if a.get("kind") in deal_routing.PITCH_KINDS and a.get("status") in deal_routing.LIVE
+                         and (deal_routing._email(a.get("to")) or deal_routing._digits(a.get("to"))) in ids), None)
     if key not in actions:
         actions[key] = {"id": key, "kind": kind, "to": who, "body": clean(text), "lane": lane,
                         "thread": thread or {}, "subject": subject or "", "status": "pending", "trigger": trigger}
@@ -597,6 +681,12 @@ def canonical_lock_spec(street: Any, state: Any = "") -> dict[str, Any] | None:
     return None
 
 
+# v8.1 (2026-12-16): A contracted deal showed four buyer prices in one day: the v8.0 lock wrote $103,000 into every pitch while the dispo
+# ladder had stepped the ledger to $100,500 and the price-update notes and [DEAL-AT-RISK] said $100,500. The ladder's current step now
+# wins, so every pitch, text, packet and alert reads one number.
+LADDER_IS_CANONICAL = True
+
+
 def apply_canonical_deal_facts(deal: dict[str, Any]) -> dict[str, Any]:
     """Enforce locked canonical deal numbers/specs on a deal dict without mutating caller expectations on unrelated deals."""
     if not isinstance(deal, dict):
@@ -608,7 +698,10 @@ def apply_canonical_deal_facts(deal: dict[str, Any]) -> dict[str, Any]:
     out["beds"] = spec["beds"]
     out["baths"] = spec["baths"]
     out["sqft"] = spec["sqft"]
-    out["buyer_price"] = spec["buyer_price"]
+    price = spec["buyer_price"]
+    if LADDER_IS_CANONICAL and (step := _amount((deal.get("dispo_ladder") or {}).get("price"))):
+        price = int(step)                                           # v8.1: the dispo ladder's current step is the one buyer price
+    out["buyer_price"] = price
     if not out.get("contract_price"):
         out["contract_price"] = spec["contract_price"]
     out["rehab"] = spec["rehab"]
@@ -623,7 +716,7 @@ def apply_canonical_deal_facts(deal: dict[str, Any]) -> dict[str, Any]:
     facts["rehab_tier"] = spec["rehab_tier"]
     out["facts"] = facts
     uw = dict(out.get("underwriting") or {})
-    uw["buyer_price"] = spec["buyer_price"]
+    uw["buyer_price"] = price
     uw["arv"] = spec["arv"]
     uw["rehab"] = spec["rehab"]
     uw["rehab_tier"] = spec["rehab_tier"]
@@ -693,10 +786,17 @@ def apply_message(deal, *, who, role, text, message_id, now, thread=None, author
             LOGGER.warning("calls_owed note failed", exc_info=True)
         from engine import offer_ladder                                   # v5.9: a no to our number is never re-sent; "no wholesalers" is dead
         offer_ladder.record_rejection(deal, text, message_id)
+        if COUNTER_PARSE and (below := new_facts.get("reject_below")):    # v8.1: "anything under $130k was rejected"
+            deal.setdefault("rejected_offers", {})[f"{message_id or 'msg'}-under"] = int(below) - 1
+        if COUNTER_PARSE and new_facts.get("seller_counter"):
+            deal["last_counter_amount"] = int(new_facts["seller_counter"])
         if offer_ladder.NO_WHOLESALER.search(text):
             deal.update(stage="DEAD", priority=9, no_wholesalers=True, status="no_wholesalers")
             return
         prior = deal.get("stage", "INQUIRY")
+        if reason := close_reason(deal, text):                            # v8.1: the thread is over; nothing more is sent on it
+            deal.update(stage="DEAD", priority=9, dead_reason=reason, closed_at=now.isoformat())
+            return
         if HOSTILE.search(text) or DEAD.search(text):
             deal.update(stage="DEAD", priority=9)
             if not HOSTILE.search(text):

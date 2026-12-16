@@ -23,9 +23,25 @@ ASKS = {
 SAME_FACT = {"photos_external": "photos_available"}
 
 
-def known(texts: Iterable[str], facts: dict | None = None) -> set[str]:
-    """Fact names already answered: stored facts plus everything the inbound texts state."""
+# v8.1 (2026-12-16): the listing itself answers questions too: "vacant", "tenant occupied", "new roof and furnace" in the public description
+# were asked again (three threads). reask(..., listing=<the deal's description / remarks>) counts what the
+# listing states as known (its condition, occupancy, rent and photos; never a seller's number, which a listing can't state).
+LISTING_AWARE = True
+
+
+def listing_text(deal: dict | None) -> str:
+    deal = deal or {}
+    listing = deal.get("listing") if isinstance(deal.get("listing"), dict) else {}
+    parts = [deal.get(k) for k in ("description", "remarks", "public_remarks", "listing_description")]
+    parts += [listing.get(k) for k in ("description", "remarks", "public_remarks")]
+    return " ".join(str(p) for p in parts if p)
+
+
+def known(texts: Iterable[str], facts: dict | None = None, listing: str = "") -> set[str]:
+    """Fact names already answered: stored facts plus everything the inbound texts (and, v8.1, the listing) state."""
     out = {SAME_FACT.get(k, k) for k, v in (facts or {}).items() if v}
+    if LISTING_AWARE and listing:
+        out |= {SAME_FACT.get(k, k) for k, v in deal_ledger.facts(str(listing)).items() if v and k != "price_floor"}
     for text in texts:
         out |= {SAME_FACT.get(k, k) for k, v in deal_ledger.facts(str(text or "")).items() if v}
     return out & set(ASKS)
@@ -36,9 +52,9 @@ def questions(draft: str) -> list[str]:
     return [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", str(draft or "")) if s.strip().endswith("?")]
 
 
-def reask(draft: str, texts: Iterable[str] = (), facts: dict | None = None) -> str:
+def reask(draft: str, texts: Iterable[str] = (), facts: dict | None = None, listing: str = "") -> str:
     """The first known fact the draft asks for again ("" when none)."""
-    have = known(texts, facts)
+    have = known(texts, facts, listing)
     for q in questions(draft):
         for name in (n for n in ASKS if n in have):
             if ASKS[name].search(q):

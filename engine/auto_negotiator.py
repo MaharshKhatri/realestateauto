@@ -705,8 +705,32 @@ class ThreadIndex:
 NOTICE_DOMAINS = ("dotloop.com", "docusign.net", "docusign.com")                            # v6.2c-4: transaction-platform notices: matched by address, never answered
 
 
+# v8.1 (2026-12-16): lenders, title / escrow firms and pay-to-play "wholesaler network" vendors are not sellers. Their mail ran through the
+# seller state machine ("state unknown" holds, [UNSENT-DRAFT], [UNANSWERED]): axelradcapital.com (a lender) on 532 Cooper, holtonwise.com
+# (a title firm selling an "Approved Wholesaler Network") and truenorth-realty.com (the operator: never reply). They are notices now: logged
+# against the house they name, never answered automatically, never listed as unanswered. Env VENDOR_DOMAINS adds more (comma separated).
+VENDOR_NOTICES = True
+VENDOR_DOMAINS = ("axelradcapital.com", "holtonwise.com", "truenorth-realty.com", "truenorthrealty.com")
+_VENDOR_LABEL = re.compile(r"(?:^|[.-])(?:title|escrow|abstract)|(?:title|escrow|abstract)(?:co|company|agency|group|services?|"
+                           r"insurance|llc|inc|partners|solutions)?\.", re.I)
+
+
+def vendor_domains() -> tuple[str, ...]:
+    extra = tuple(x.strip().lower().lstrip("@") for x in os.environ.get("VENDOR_DOMAINS", "").split(",") if x.strip())
+    return VENDOR_DOMAINS + extra
+
+
+def is_vendor_sender(sender: str) -> bool:
+    domain = str(sender or "").strip().lower().rpartition("@")[2]
+    if not domain or domain in ("gmail.com", "yahoo.com", "hotmail.com", "outlook.com", "aol.com", "icloud.com"):
+        return False
+    return any(domain == d or domain.endswith("." + d) for d in vendor_domains()) or bool(_VENDOR_LABEL.search("." + domain))
+
+
 def is_notice_sender(sender: str) -> bool:
     domain = str(sender or "").strip().lower().rpartition("@")[2]
+    if VENDOR_NOTICES and is_vendor_sender(sender):
+        return True
     return any(domain == d or domain.endswith("." + d) for d in NOTICE_DOMAINS)
 
 
@@ -1386,7 +1410,7 @@ def check_reply(inb: Inbound, body: str, *, rec: dict[str, Any] | None, io: Any,
     replies = [m for m in external if m[0] >= since and re.match(r"(?i)\s*re\s*:", str(m[2] or ""))]
     salvage_exempt = SALVAGE_DRAIN_V78 and str(scenario or "") == "SALVAGE" and not price_ok
     if not salvage_exempt and (auto if capped is None else capped) and acct is not None and (why := na.daily_cap_block(
-            acct, st, now, gmail_external=sum(1 for m in external if m[0] >= since))):
+            acct, st, now, gmail_external=sum(1 for m in external if m[0] >= since), thread_reply=True)):
         bad.append(why)                                    # v5.6: an automated or scheduled reply uses the mailbox's one 24 h cap
     if len(replies) >= REPLY_CAP_24H:
         bad.append(f"mailbox reply cap reached ({len(replies)} replies in 24 h, limit {REPLY_CAP_24H})")

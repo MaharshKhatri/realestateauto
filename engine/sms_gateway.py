@@ -1261,6 +1261,7 @@ class ComplianceLedger:
             if not self.is_suppressed(r["from_phone"])
             and not text_rules.is_reaction(r["text"] or "")
             and not text_rules.is_non_re_spam(r["text"] or "")
+            and not text_rules.polite_pass(r["text"] or "")                 # v8.1: a polite pass has nothing to answer
         ]
 
     def reopen_handoff(self, provider: str, event_id: str) -> bool:
@@ -1661,7 +1662,8 @@ def redraft_stuck(ledger: Any, now: datetime, *, state_path: Path | None = None,
     for row in (ledger.stuck_threads(now) if min_age is None else ledger.stuck_threads(now, min_age=min_age)):
         key = f"{row['provider']}:{row['event_id']}"
         if (key in done or classify_inbound_text(row["text"]) in {"stop", "start"} or deal_ledger.binding_request(row["text"] or "")
-                or text_rules.is_reaction(row["text"] or "") or text_rules.is_non_re_spam(row["text"] or "")):
+                or text_rules.is_reaction(row["text"] or "") or text_rules.is_non_re_spam(row["text"] or "")
+                or text_rules.polite_pass(row["text"] or "")):
             continue
         if ledger.reopen_handoff(row["provider"], row["event_id"]):
             reopened += 1

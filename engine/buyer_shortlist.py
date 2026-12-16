@@ -438,6 +438,9 @@ def pool(deals: dict[str, Any], registry: list[dict[str, Any]] | None = None, no
                "sms_permitted": bool(row.get("sms_permitted") or sms_permitted(deal_ledger.digits(row.get("phone")))),
                "suppressed": bool(row.get("suppressed") or _suppressed(row, now))}
         out.append(row)
+    from engine import deal_routing
+    if deal_routing.ENABLED:                                         # v8.1 item 3: one row per buyer identity (one LLC, two spellings)
+        out = deal_routing.dedupe(out)
     return out
 
 

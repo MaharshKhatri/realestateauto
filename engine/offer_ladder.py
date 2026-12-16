@@ -241,6 +241,19 @@ def rejected(deal: dict[str, Any] | None) -> set[int]:
     return deal_ledger.rejected_prices(deal or {})
 
 
+NO_RAISE_WITHOUT_COUNTER = True   # v8.1 ($110K -> $115K with no seller counter): a higher number only after they countered or said no
+
+
+def seller_moved(deal: dict[str, Any], floor: int, turned_down: set[int] | None = None) -> bool:
+    """The seller side answered our latest number: they turned it (or a higher one) down, or stated a number of their own above it."""
+    from engine import deal_ledger
+    turned_down = rejected(deal) if turned_down is None else turned_down
+    if any(v >= floor for v in turned_down):
+        return True
+    stated = [_amount((deal.get("facts") or {}).get("price_floor")), _amount(deal.get("seller_floor")), _amount(deal.get("last_counter_amount"))]
+    return any(v > floor for v in stated if v) or bool(deal_ledger.rejected_prices(deal) & {floor})
+
+
 def next_rung(deal: dict[str, Any] | None, rec: dict[str, Any] | None = None, *, key: str = "") -> int | None:
     """The next number we may state: the lowest rung above everything already sent that they have not turned down; None = no number."""
     from engine import deal_ledger
@@ -251,6 +264,8 @@ def next_rung(deal: dict[str, Any] | None, rec: dict[str, Any] | None = None, *,
     sent = deal_ledger.offers_made(deal)
     turned_down = rejected(deal)
     floor = max(sent, default=0)
+    if NO_RAISE_WITHOUT_COUNTER and floor and not seller_moved(deal, floor, turned_down):
+        return floor if floor <= max(ladder.rungs, default=0) else None   # v8.1: restate our number, never raise it on our own
     for rung in ladder.rungs:
         if rung > floor and rung not in turned_down and rung > max(turned_down, default=0):
             return rung

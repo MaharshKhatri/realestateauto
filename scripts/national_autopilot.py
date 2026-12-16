@@ -943,11 +943,13 @@ def mailbox_sends_24h(st: dict[str, Any], now: datetime, account: str, hours: fl
     return n
 
 
-def daily_cap_block(account: Account, st: dict[str, Any], now: datetime, *, gmail_external: int = 0) -> str:
+def daily_cap_block(account: Account, st: dict[str, Any], now: datetime, *, gmail_external: int = 0, thread_reply: bool = False) -> str:
     """"" when this mailbox may send one more external e-mail now; else why not. `gmail_external` = the external messages its Gmail
-    Sent shows for the last 24 h (the operator's own hand-sent mail is in the same Gmail budget)."""
+    Sent shows for the last 24 h (the operator's own hand-sent mail is in the same Gmail budget). v8.1: `thread_reply` (an answer to someone
+    who wrote to this mailbox, in their thread) is outside PRIMARY_DESK_CAP: a reply must leave from the thread's own mailbox, and an
+    unanswered agent costs more than one primary send; the mailbox's own 24-hour cap still holds."""
     used = max(mailbox_sends_24h(st, now, account.id), int(gmail_external or 0))
-    cap = account_cap(account, st, now)
+    cap = account_cap(account, st, now, desk_cap=False) if thread_reply else account_cap(account, st, now)
     return f"{account.id} 24-hour cap reached ({used}/{cap} sends of every kind)" if used >= cap else ""
 
 
@@ -1134,7 +1136,51 @@ def primary_reserved(now: datetime) -> int:
     return 0
 
 
-def account_cap(account: Account, st: dict[str, Any], now: datetime) -> int:
+# v8.1 (2026-12-16): the primary Gmail (the operator's own inbox) sent a duplicate offer letter at 2:07 PM ET while the
+# operator was typing in it. The operator: "STOP sending from primary ... route 100% of remaining emails through pool1-pool10". The desk's
+# automated cap on the primary is PRIMARY_DESK_CAP (env, default 0): cold mail, buyer pitches, offer letters and automated replies all leave
+# from the pool. The operator's own Gmail typing is unaffected. Set PRIMARY_DESK_CAP=28 (or "off") to restore the old cap.
+def _primary_desk_cap() -> int | None:
+    raw = str(os.environ.get("PRIMARY_DESK_CAP", "0")).strip().lower()
+    if raw in ("off", "none", ""):
+        return None
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 0
+
+
+PRIMARY_DESK_CAP: int | None = _primary_desk_cap()
+
+# v8.1: cold seller e-mail only where buyers are ready (>= 15 verified buyers): the operator's hard whitelist. Other metros keep their
+# queued items (held, not dropped) until they are added here. Env COLD_METRO_WHITELIST="Columbus,Detroit,..." ("off" = every metro).
+def _cold_whitelist() -> tuple[str, ...]:
+    raw = str(os.environ.get("COLD_METRO_WHITELIST", "Columbus,Detroit,Memphis,Birmingham")).strip()
+    if raw.lower() in ("off", "none", "all", ""):
+        return ()
+    return tuple(x.strip().casefold() for x in raw.split(",") if x.strip())
+
+
+COLD_METRO_WHITELIST: tuple[str, ...] = _cold_whitelist()
+
+
+def cold_metro_block(item: dict[str, Any]) -> str:
+    """"" when a cold seller e-mail about this house may go; else why it waits (the metro isn't on the cold whitelist)."""
+    if not COLD_METRO_WHITELIST:
+        return ""
+    try:
+        from engine import buyer_targets
+        label = buyer_targets.market_label(str(item.get("zip") or "")[:5] or None, item.get("city") or item.get("market"),
+                                           item.get("state"))
+    except Exception:                                                 # noqa: BLE001 - can't place it = not on the whitelist
+        label = ""
+    if label and label.casefold() in COLD_METRO_WHITELIST:
+        return ""
+    return (f"cold seller e-mail is limited to the buyer-ready metros ({', '.join(m.title() for m in COLD_METRO_WHITELIST)}); "
+            f"{label or 'this area'} waits")
+
+
+def account_cap(account: Account, st: dict[str, Any], now: datetime, *, desk_cap: bool = True) -> int:
     """Cold sends per rolling 24 h: warmed Gmail accounts (primary + pool >=14d) reach 28/day; Workspace accounts run 24/day
     under 10 days old and auto-ramp to 26/day at age >=10d. Any single mailbox with a 7-day hard bounce drops to 15/day
     (with fragile_cap still throttling further if rate >2.5%) without slowing the other mailboxes."""
@@ -1159,6 +1205,8 @@ def account_cap(account: Account, st: dict[str, Any], now: datetime) -> int:
         base = base if factor >= 1.0 else max(1, int(base * factor))
         if hard_bounces_in(st, now, 24 * 7, account.id) >= 1:
             base = min(base, 15)                        # per-mailbox safety brake on any hard bounce; leaves other 10 unaffected
+    if account.primary and PRIMARY_DESK_CAP is not None and desk_cap:
+        base = min(base, PRIMARY_DESK_CAP)
     return max(0, base - primary_reserved(now)) if account.primary else base
 
 
@@ -2002,6 +2050,8 @@ def refusal(item: dict[str, Any], ctx: Context, now: datetime) -> tuple[str, str
         return "permanent", "already written to (address or street found in sent mail)"
     if partner and ctx.company_seen(item):
         return "permanent", "already written to (the same company was e-mailed from some mailbox)"
+    if not partner and (why := cold_metro_block(item)):
+        return "hold", why
     if partner:
         from engine import listing_agents                  # v6.2 step 3e: an active deal's listing agent never gets a partner / buyer note
         if listing_agents.is_listing_agent(to):
@@ -4324,6 +4374,8 @@ def touch2_skip_reason(rec: dict[str, Any], *, ctx: Context | None, queue: list[
     status = status_for(rec, statuses)
     if status:
         return f"marked {status['status']}" + (f" ({status['src']})" if status.get("src") else "")
+    if why := cold_metro_block({**(qitem or {}), **{k: rec[k] for k in ("state", "zip", "city") if rec.get(k)}}):
+        return why                                          # v8.1: a bump is cold seller mail too
     acct = rec_account(rec)
     if acct in unreadable:
         return f"cannot tell: the sending mailbox is unreadable ({unreadable[acct]})"
@@ -6752,7 +6804,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--gv-scan", action="store_true", help="read the last --gv-days of Google Voice text / voicemail mail in every mailbox (read-only), attribute each to a house, record it (Touch 2 then skips that house)")
     ap.add_argument("--gv-days", type=int, default=14, help="with --gv-scan: how many days back (default 14)")
     ap.add_argument("--gv-link", metavar="PHONE", help="tell the sender whose number this is: with --street STREET (a house we wrote about) or --email")
-    ap.add_argument("--street", help="with --gv-link: the house, as in our e-mail subject (e.g. '1043 Seymour')")
+    ap.add_argument("--street", help="with --gv-link: the house, as in our e-mail subject (e.g. 'a second deal')")
     ap.add_argument("--email", help="with --gv-link: the agent's e-mail address")
     ap.add_argument("--gv-ignore", metavar="PHONE", help="a number that is NOT business (family, friends): its texts are never read, recorded or alerted")
     ap.add_argument("--gv-list", action="store_true", help="show the linked Google Voice numbers and the last recorded texts (numbers and houses, never text)")

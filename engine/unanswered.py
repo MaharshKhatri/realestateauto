@@ -193,6 +193,9 @@ def no_answer_due(inb: Any, rec: dict[str, Any] | None, *, knows: Any = lambda s
         return "third party on the deal (title / attorney / lender): no answer due from the desk"
     if "?" in core or "$" in core or not words:
         return ""
+    from engine import text_rules
+    if text_rules.polite_pass(core):                                   # v8.1: "No thank you" / "Not interested" / "Pass"
+        return "they passed on this deal (PASSED_THIS_DEAL): no answer due"
     if len(words) <= 15 and _ACK.search(core):
         return "a thank-you / receipt"
     if len(words) <= 30 and _WAIT.search(core):
@@ -241,7 +244,8 @@ def sms_rows(db_path: Path, since: datetime) -> dict[str, list[tuple[datetime, s
         for phone, at, d, text in con.execute(f"SELECT phone, at, {direction}, {body} FROM sms_history WHERE at>=?", (since.isoformat(),)):
             when = _parse(at)
             msg_text = str(text or "")
-            if when and str(d or "out") == "in" and (text_rules.is_reaction(msg_text) or text_rules.is_non_re_spam(msg_text)):
+            if when and str(d or "out") == "in" and (text_rules.is_reaction(msg_text) or text_rules.is_non_re_spam(msg_text)
+                                                        or text_rules.polite_pass(msg_text)):
                 continue                                              # v7.2: tapbacks & v8.0 non-RE spam are never owed an answer
             if when:
                 digits = "".join(ch for ch in str(phone) if ch.isdigit())[-10:]

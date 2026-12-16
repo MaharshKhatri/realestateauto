@@ -111,6 +111,42 @@ def bare_no(text: str) -> bool:
     return len(lines) == 1 and bool(_BARE_NO.match(lines[0]))
 
 
+POLITE_PASS = True        # v8.1: "No thank you" / "Not interested" / "Pass" = PASSED_THIS_DEAL, zero reply (pre-v8.1 fixtures pin it off)
+
+_PASS_THANKS = r"(?:thanks?(?: so much| a lot| anyway| though)?|thank you(?: so much| though| anyway)?|thx|ty|appreciate (?:it|you|the offer)|sorry|good luck|best of luck|have a (?:good|great) (?:one|day|weekend))"
+_PASS_CORE = (r"(?:(?:i|we|she|he|they|seller|sellers|my seller|the seller|owner|my client)(?:'ll|'m|'re|'s| will| am| are| is)?\s+(?:(?:have to|going to|gonna|gotta|got to|need to|must|would|will)\s+)?)?"
+              r"(?:pass(?:ing)?|not interested|no longer interested|not for (?:me|us)|not a fit(?: for (?:me|us))?|not my (?:area|market|thing)|"
+              r"i'?m good|we'?re good|no thank you|no thanks?|nope|no)"
+              r"(?:\s+(?:on (?:this|that|it|this one|that one|the (?:property|house|deal)|this (?:property|house|deal)|that (?:property|house|deal))|"
+              r"for now|at this time|right now|this time|at the moment|but thanks?|but thank you|anyway))*")
+_POLITE_PASS = re.compile(r"^(?:(?:no|nope|nah)\s+)?(?:" + _PASS_THANKS + r"\s+)?" + _PASS_CORE
+                          + r"(?:\s+" + _PASS_THANKS + r")*$", re.I)
+
+
+def polite_pass(text: str) -> bool:
+    """v8.1: a short polite pass on THIS deal ("No thank you", "Not interested", "Pass", "I'll pass on this one, thanks"): no question, no
+    number, no condition, no stop words. It gets no reply, never [SMS-STUCK] / [UNANSWERED]; the deal (seller) or this buyer's row on it
+    (buyer) is marked PASSED_THIS_DEAL. "Not interested in going lower" is a negotiating position, never a pass (core.opt_out.scrub)."""
+    if not POLITE_PASS:
+        return False
+    raw = strip_reactions(str(text or "")) if REACTION.search(str(text or "")) else str(text or "")
+    t = " ".join(raw.split())
+    if not t or len(t) > 90 or "?" in t or re.search(r"\d", t):
+        return False
+    try:
+        from core.opt_out import negotiation_ni
+        if negotiation_ni(t):
+            return False
+    except Exception:                                                # noqa: BLE001 - the opt-out helper is pure; never block on it
+        pass
+    if re.search(r"\b(?:but if|unless|if you|counter|would take|would accept|at least|how about|what about|send|call|text me|email me|"
+                 r"other|another|instead|lower|higher|price|offer|available|still|maybe|later|interested in)\b", t, re.I):
+        return False
+    norm = re.sub(r"[^a-z' ]+", " ", t.lower().replace("\u2019", "'"))
+    norm = re.sub(r"\b(ill|im|were|well)\b", lambda m: {"ill": "i'll", "im": "i'm", "were": "we're", "well": "we'll"}[m[1]], " ".join(norm.split()))
+    return bool(norm) and bool(_POLITE_PASS.match(norm))
+
+
 def _future(stamp: Any, now: datetime) -> bool:
     try:
         when = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
@@ -399,6 +435,8 @@ def fallback_texts(deal: dict[str, Any] | None, inbound: str, *, ours: list[str]
 
 def sms_stuck(deal: dict[str, Any] | None, inbound: str, reasons: list[str], now: datetime) -> bool:
     deal = deal or {}
+    if polite_pass(inbound or "") or is_reaction(inbound or ""):     # v8.1: a polite pass / tapback is never "stuck": nothing to answer
+        return False
     label = ", ".join(str(deal.get(k)) for k in ("street", "city", "state") if deal.get(k)) or str(deal.get("id") or "a text thread")
     phone = str(deal.get("agent_phone") or deal.get("sms_seller_number") or "")
     text = ACK_TEXT if (ACK_FALLBACK and needs_only_ack(inbound)) else suggestion(deal, inbound)
