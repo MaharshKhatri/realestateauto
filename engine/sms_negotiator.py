@@ -395,6 +395,9 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
             return "claims local partners or a license we can't verify"
         if re.search(r"\b(?:my|our) local (?:investment )?partner\b|\bmy buyer\b", body, re.I) and not walkthroughs.has_metro_buyer(deal):
             return "claims a local partner or buyer with none on file for this metro"
+        if (not buyer and offer_letter.WRITTEN_OFFER_OUT and offer_letter.NOT_SENT_CLAIM.search(body)
+                and offer_letter.written_offer_out(full_deal, now=now)):
+            return "says the written offer is not sent or still coming, but it is already in their inbox"   # v8.1b
         if text_rules.in_person_match(body):                       # v6.0 item 8: never a meeting or the operator attending
             return "proposes or accepts an in-person meeting"
         if text_rules.STRICT_BOOKED and text_rules.EXCUSE.search(body):     # v6.8: never an invented excuse ("something came up")
@@ -1681,6 +1684,16 @@ def _handle(gateway, envelope, trace):
         if reply.deal_id and not is_buyer:
             if _ID.search(message.text):
                 _human_action(reply.deal_id, key, "Photo ID requested", message, gateway.clock())
+            written_out = offer_letter.written_offer_out(ledger.doc()["deals"].get(reply.deal_id, {}),
+                                                         emails=offer_letter.EMAIL.findall(message.text), now=gateway.clock())
+            if written_out and (offer_letter.FORMAL.search(offer_letter.own_words(message.text))
+                                or offer_letter.WRITTEN.search(offer_letter.own_words(message.text))
+                                or (reply.offer_email and reply.offer_price and reply.offer_price <= (written_out.get("price") or 0))):
+                # v8.1b: the written offer is already in their inbox (ledger, desk letter or Gmail Sent): say so, never "it will follow"
+                reply.options = (offer_letter.already_out_sms(written_out),)
+                reply.emailed = True
+                reply.offer_email = ""
+                trace["written_offer_out"] = written_out.get("source", "")
             if reply.offer_email and reply.offer_price:
                 ident = offer_letter.enqueue(reply.deal_id, reply.offer_email, reply.offer_price, gateway.clock())
                 if ident and offer_letter.dispatch(reply.deal_id, ident, gateway.clock()) in {"sent", "already_sent"}:
@@ -1706,6 +1719,9 @@ def _handle(gateway, envelope, trace):
         safe_facts = {k: v for k, v in (context.get("facts") or {}).items()
                       if k in {"occupancy", "monthly_rent", "systems_condition", "media_rehab", "media_arv", "price_floor"}}
         context = {k: context[k] for k in allowed_fields if k in context and (not is_buyer or k not in private)}
+        if not is_buyer and (written_out := offer_letter.written_offer_out(full_deal, now=gateway.clock())):
+            # v8.1b: the drafts know the written offer already went (never "it will follow" / "none was sent")
+            context["written_offer_sent"] = offer_letter.already_out_sms(written_out)
         if safe_facts:
             context["facts"] = safe_facts if is_buyer else (full_deal.get("facts") or {})
         body = gateway.ledger.sent_body(key) or gateway.ledger.sent_body(key + "-retry")

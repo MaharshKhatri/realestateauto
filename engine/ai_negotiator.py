@@ -2469,6 +2469,14 @@ def _deliver(c: Ctx, text: str, raw_body: str, numbers: list[int], action: str, 
                      and offer_letter.eligible(c.deal, c.core, numbers[-1]))):
         # v6.0 item 9: a formal / written offer request is the LOI path or the operator, never a fact question
         routed = offer_letter.route_written(c.deal, c.core, numbers[-1] if numbers else None, c.now)
+        if routed == "already_sent":
+            # v8.1b: the written offer is already in their inbox (ledger, desk letter or Gmail Sent): say so, price-free
+            from engine import reply_brain
+            first = reply_brain.first_name(display=c.inb.sender_name, signature_body=c.inb.text,
+                                           stored=c.rec.get("agent_name") or c.item.get("agent_name") or "") or "there"
+            body = offer_letter.already_out_email(first, c.street)
+            return _deliver(c, body, body, [], "SEND_PRICE_FREE_REPLY", "WRITTEN_OFFER_ALREADY_SENT", rng, verdict, decision=None, v=None,
+                            formal_handled=True)
         if routed == "underwriting":
             # v6.2c-3 (b): no ceiling yet: comps-only underwriting runs now; the agent gets the price-free "written offer follows" note
             from engine import reply_brain, written_offer
