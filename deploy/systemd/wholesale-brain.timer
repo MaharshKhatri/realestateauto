@@ -4,7 +4,10 @@ Description=Run the wholesale autonomous brain every 15 minutes
 [Timer]
 OnBootSec=5min
 OnUnitActiveSec=15min
-AccuracySec=30s
+# Anchor the interval to the wall clock even after a mid-day boot.
+OnCalendar=*-*-* 08..19:00,15,30,45:00 America/New_York
+OnCalendar=*-*-* 20:00:00 America/New_York
+AccuracySec=5s
 Unit=wholesale-brain.service
 
 [Install]

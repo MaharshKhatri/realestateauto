@@ -4,6 +4,13 @@ This file is the permanent architectural memory for this repository. Read it at 
 every session. Keep it current: when you change architecture, data sources, or legal rules,
 update this file in the same commit.
 
+## v8.0.1 operator actions
+
+The brain timer runs `scripts.autonomy_hooks.run_ceo_actions` with a 60-second timeout.
+`engine/ceo_events.py` reads mailbox and SMS evidence. `engine/ceo_actions.py` filters
+mandatory actions and sends only operator mail. The sender fallback shares the same
+SQLite clock and task reservations. See [activation and data sources](state/MASTER_STATE.md).
+
 ## Mission
 
 An autonomous, zero-budget deal-finding and underwriting system for a New Jersey real estate

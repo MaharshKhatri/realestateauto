@@ -1570,7 +1570,7 @@ def test_the_daemon_alerts_once_when_every_cycle_fails(na, monkeypatch):
             raise KeyboardInterrupt
         raise ValueError("bad file")
     monkeypatch.setattr(na, "one_cycle", boom)
-    monkeypatch.setattr(na.time, "sleep", lambda s: None)
+    monkeypatch.setattr(na.STOP, "wait", lambda s: False)  # run_forever uses interruptible backoff
     with _c.suppress(KeyboardInterrupt):
         na.cmd_daemon(type("A", (), {"start_at": None, "log_file": None})())
     warns = [m for m in na.sent_mail if m["Subject"].startswith("[AUTOPILOT-WARN] sender is stuck")]

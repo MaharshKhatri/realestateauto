@@ -162,11 +162,11 @@ def provider_failure(provider, status):
 
 
 def route(subject, body):
-    """Return whether a self-message is the daily digest. Handle all other alerts here."""
+    """Pass through the daily digest and scheduled CEO actions. Handle all other alerts here."""
     import re
     tag = re.match(r"^\[([^\] #]+)", subject.strip().upper())
     kind = tag[1] if tag else "OTHER"
-    if kind == "AUTOPILOT-DAILY":
+    if kind in {"AUTOPILOT-DAILY", "CEO-ACTION"}:
         return True
     if kind in IMMEDIATE:
         emit(kind, subject.partition("]")[2].strip(), body)

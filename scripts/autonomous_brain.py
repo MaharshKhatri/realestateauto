@@ -878,6 +878,12 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"job": out.job, "status": out.status, "detail": out.detail, "cost": out.cost, "paths": out.paths}, indent=1))
         return 0 if out.status in ("ran", "dry_run", "skipped") else 1
     if args.tick:
+        if not args.dry_run:
+            try:
+                from scripts.autonomy_hooks import run_ceo_actions
+                run_ceo_actions(now)
+            except (ImportError, OSError, subprocess.SubprocessError) as exc:
+                print(f"CEO actions check failed ({type(exc).__name__})", file=sys.stderr)
         outs = tick(now)
         print(json.dumps([{"job": o.job, "status": o.status, "detail": o.detail, "cost": o.cost} for o in outs]))
         return 0

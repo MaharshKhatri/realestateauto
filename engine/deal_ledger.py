@@ -70,6 +70,12 @@ def admin_thread(deal: dict) -> bool:
     return bool(street) and not re.match(r"^\d+[A-Za-z]?\s+\S", street) and not re.match(r"^\d", street)
 
 
+def active_pitch_deal(deal: dict) -> bool:
+    return (deal.get("stage") not in ("DEAD", "ASSIGNED_CLOSED")
+            and bool(deal.get("stage") in ("UNDER_CONTRACT", "BUYER_HUNT")
+                     or deal.get("status") == "BUYER_HUNT" or deal.get("contract_executed")))
+
+
 def contracted(deal: dict) -> bool:
     """Signed / accepted deals are past the seller call: the call sheet asks for a net, so they stay off it (Dec 11 #1: "Can we lock it
     in today?" to the agent on a Columbus deal, already signed and funded)."""

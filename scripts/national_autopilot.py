@@ -5153,8 +5153,9 @@ HOOK_MODULES = ("engine/ceo_negotiator.py", "engine/ceo_research_tools.py", "eng
                 "engine/buyer_targets.py", "engine/unsent_drafts.py", "engine/unanswered.py",
                 "engine/routine_ingest.py", "engine/reply_teasers.py", "engine/buyer_shortlist.py", "engine/salvage.py",
                 "engine/dispo_ladder.py", "engine/reverse_wholesale.py", "engine/listing_intel.py", "engine/caller_name.py",
-                "engine/agent_network.py")
+                "engine/agent_network.py", "engine/ceo_actions.py")
 HOOKS: dict[str, dict[str, Any]] = {
+    "ceo_actions": {"regime": "any", "every": 15},
     "brain_30m": {"regime": "business", "every": 30},
     "emd_check": {"regime": "business", "every": 60},
     "enrich": {"regime": "off", "every": 240},

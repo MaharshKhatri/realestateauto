@@ -363,6 +363,7 @@ def load_buyers() -> list[dict[str, Any]]:
         for r in rows:
             b = {"name": r.get("name") or r.get("Contact_or_Company") or "", "email": r.get("email") or r.get("Verified_Email") or "",
                  "market": r.get("market") or r.get("Market") or "", "box": r.get("box") or r.get("Target_ZIPs_or_Box") or "",
+                 "email_verdict": r.get("email_verdict"),  # buyer_targets.registry filters out unsafe addresses
                  "signed_only": (r.get("outreach_class") == "SIGNED_DEALS_ONLY")}
             if b["email"] and not b["signed_only"]:
                 out.append(b)

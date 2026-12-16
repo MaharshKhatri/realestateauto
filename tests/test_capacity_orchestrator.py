@@ -206,6 +206,9 @@ def test_refill_counts_verified_inbox_appends_when_free_sources_add_zero(monkeyp
 
 
 def test_v60_a_metro_under_its_buyer_target_gets_a_quick_round_every_cycle(world, monkeypatch):
+    import enrich_buyers
+    # This scheduling test must not fetch live Detroit records or write the real registry.
+    monkeypatch.setattr(enrich_buyers, "sync_detroit_leaderboard_buyers", lambda *a, **kw: {})
     calls = []
     monkeypatch.setattr(co, "_run", lambda args, seconds: calls.append((args, seconds)) or {"step": args[0], "exit": 0})
     monkeypatch.setattr(co, "metro_shortfall", lambda now: [{"metro": "Columbus", "state": "OH", "have": 3, "target": 10, "hunting": []}])

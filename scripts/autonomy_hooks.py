@@ -12,15 +12,18 @@ import hashlib
 import json
 import os
 import re
+import subprocess
+import sys
 from collections.abc import Callable, Mapping
 from datetime import datetime
 from functools import partial
 from pathlib import Path, PurePath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
-from apscheduler.schedulers.base import BaseScheduler
-from apscheduler.triggers.cron import CronTrigger
+if TYPE_CHECKING:
+    from apscheduler.schedulers.base import BaseScheduler
+    from engine.sms_gateway import SendResult, SMSGateway
 
 from engine.attachment_filter import (
     AttachmentFilterResult,
@@ -32,13 +35,6 @@ from engine.call_queue import (
     CallQueueStore,
     render_daily_call_sheet,
 )
-from engine.sms_gateway import (
-    CeoNegotiatorHandoff,
-    SendResult,
-    SMSGateway,
-    SMSInFlight,
-)
-
 ET = ZoneInfo("America/New_York")
 
 
@@ -286,6 +282,7 @@ def compile_morning_call_sheet(
 
 
 async def retry_sms_handoffs(sms_gateway: SMSGateway) -> int:
+    from engine.sms_gateway import CeoNegotiatorHandoff
     return await sms_gateway.retry_pending_handoffs(CeoNegotiatorHandoff(gateway=sms_gateway))
 
 
@@ -303,6 +300,7 @@ def send_negotiator_sms(
     of being sent blindly through a second path.
     """
 
+    from engine.sms_gateway import SMSInFlight
     try:
         result = sms_gateway.send_text(
             to=str(envelope["from_phone"]),
@@ -321,6 +319,17 @@ def send_negotiator_sms(
     return result
 
 
+def run_ceo_actions(now: datetime | None = None) -> None:
+    """One bounded operator check. The brain timer and sender share the SQLite slot."""
+    local = (now or datetime.now(ET)).astimezone(ET)
+    root = Path(__file__).resolve().parents[1]
+    if (not 480 <= local.hour * 60 + local.minute <= 1200
+            or not (root / "data/CLOUD_ACTIVE").exists() or (root / "data/MAC_ACTIVE").exists()):
+        return
+    subprocess.run([sys.executable, "-m", "engine.ceo_actions", "--run"],
+                   cwd=root, timeout=60, check=True)
+
+
 def register_autonomy_jobs(
     scheduler: BaseScheduler,
     *,
@@ -336,12 +345,17 @@ def register_autonomy_jobs(
     restart cannot create duplicate schedules.
     """
 
+    from apscheduler.triggers.cron import CronTrigger
     common = {
         "replace_existing": True,
         "coalesce": True,
         "max_instances": 1,
         "misfire_grace_time": 300,
     }
+    scheduler.add_job(run_ceo_actions, CronTrigger(hour="8-19", minute="*/15", timezone=ET),
+                      id="ceo-actions", **common)
+    scheduler.add_job(run_ceo_actions, CronTrigger(hour=20, minute=0, timezone=ET),
+                      id="ceo-actions-end", **common)
     scheduler.add_job(
         lambda: executive_brief("08:30"),
         CronTrigger(hour=8, minute=30, timezone=ET),
@@ -388,6 +402,7 @@ __all__ = [
     "normalize_legacy_event",
     "register_autonomy_jobs",
     "retry_sms_handoffs",
+    "run_ceo_actions",
     "send_negotiator_sms",
     "store_surfaced_attachments",
 ]

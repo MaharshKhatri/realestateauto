@@ -80,7 +80,7 @@ def _check_under_contract_stale_pitches(now: datetime) -> tuple[bool, dict[str, 
     from engine import buyer_shortlist, deal_ledger
 
     deals = deal_ledger.doc().get("deals") or {}
-    uc_deals = {k: d for k, d in deals.items() if isinstance(d, dict) and (d.get("stage") == "UNDER_CONTRACT" or d.get("contract_executed"))}
+    uc_deals = {k: d for k, d in deals.items() if isinstance(d, dict) and deal_ledger.active_pitch_deal(d)}
     stale_blocking: dict[str, int] = {}
     for k, d in uc_deals.items():
         snap = copy.deepcopy(d)
@@ -136,7 +136,7 @@ def _check_hamilton_canonical() -> tuple[bool, dict[str, Any]]:
     deals = deal_ledger.doc().get("deals") or {}
     hits = [
         d for d in deals.values()
-        if isinstance(d, dict) and "2229 hamilton" in str(d.get("street") or "").lower()
+        if isinstance(d, dict) and d.get("stage") != "DEAD" and "2229 hamilton" in str(d.get("street") or "").lower()
     ]
     if not hits:
         sample = deal_ledger.apply_canonical_deal_facts({"street": "2229 Hamilton Ave", "state": "OH"})
