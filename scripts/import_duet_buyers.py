@@ -4,7 +4,8 @@
 The operator has Claude Duet fill a sheet with columns name, company, email, phone, city, price range, tag. This reads it as CSV, from
 `--csv FILE` or from the sheet's CSV export link (`--url`, else env DUET_BUYERS_CSV_URL in the git-ignored .env; only a
 docs.google.com link is fetched, so the sheet must be shared "anyone with the link can view"). Each row is deduped against the registry
-(e-mail, phone, then name + metro); a new one is appended UNVERIFIED (`email_verdict` empty: the verifier decides at send time) in its
+(e-mail, phone, then the person's name + metro; a known buyer's new Duet tag or missing contact is merged in, not
+dropped); a new one is appended UNVERIFIED (`email_verdict` empty: the verifier decides at send time) in its
 metro, so it enters the normal buyer flow: buy-box question, teaser, "Confirmed" before any address. Rows on the global stop list, with
 no e-mail and no phone, or with an e-mail that isn't an address are skipped. Dry by default; `--apply` writes under the registry lock.
 Prints counts only (no names, e-mails or phones).
@@ -124,14 +125,67 @@ def _suppressed(email: str, phone: str) -> bool:
         return True
 
 
-def plan(rows: list[dict[str, str]], registry: list[dict[str, Any]], now: datetime, *, suppressed=_suppressed) -> tuple[list[dict], dict]:
-    emails = {str(r.get("email") or "").strip().lower() for r in registry} - {""}
-    phones = {digits10(r.get("phone")) for r in registry} - {""}
-    names = {(name_key(r.get("company") or r.get("name")), str(r.get("market") or "")) for r in registry}
-    names |= {(name_key(r.get("name")), str(r.get("market") or "")) for r in registry}
+def person_key(rec: dict[str, Any]) -> str:
+    """The identity a name match uses: the PERSON's name, the company only when no person is named. Many buyer's agents in one metro share
+    a brokerage ("<Brokerage> Capital Partners"), so a company key collapsed every agent of that office into the first one imported."""
+    return name_key(rec.get("name")) or name_key(rec.get("company"))
+
+
+def tags_of(value: Any) -> list[str]:
+    return [t.strip() for t in re.split(r"[,;|/]", str(value or "")) if t.strip()]
+
+
+def _index(registry: list[dict[str, Any]]) -> tuple[dict[str, int], dict[str, int], dict[tuple[str, str], int]]:
+    by_email: dict[str, int] = {}
+    by_phone: dict[str, int] = {}
+    by_name: dict[tuple[str, str], int] = {}
+    for i, r in enumerate(registry):
+        for e in [r.get("email")] + list(r.get("alt_emails") or []):
+            e = str(e or "").strip().lower()
+            if e:
+                by_email.setdefault(e, i)
+        ph = digits10(r.get("phone"))
+        if ph:
+            by_phone.setdefault(ph, i)
+        k = person_key(r)
+        if k:
+            by_name.setdefault((k, str(r.get("market") or "")), i)
+    return by_email, by_phone, by_name
+
+
+def merge_fields(rec: dict[str, Any], *, email: str, phone: str, tag: str, phone_taken: bool) -> dict[str, Any]:
+    """What a sheet row adds to the registry row it matched: its tag(s), an e-mail or phone the row lacks, or a second e-mail kept as an
+    alternate (never pitched separately: one person gets one pitch). Empty = nothing new (a true duplicate)."""
+    out: dict[str, Any] = {}
+    have = {t.upper() for t in tags_of(rec.get("tag"))}
+    add = [t for t in tags_of(tag) if t.upper() not in have]
+    if add:
+        out["tag"] = ", ".join(tags_of(rec.get("tag")) + add)
+    current = str(rec.get("email") or "").strip().lower()
+    alts = [str(a).strip().lower() for a in (rec.get("alt_emails") or [])]
+    if email and not current:
+        out["email"] = email
+        out["email_verdict"] = ""
+        out["channel"] = "email"
+    elif email and email != current and email not in alts:
+        out["alt_emails"] = alts + [email]
+    if phone and not digits10(rec.get("phone")) and not phone_taken:
+        out["phone"] = "+1" + phone
+    return out
+
+
+def plan(rows: list[dict[str, str]], registry: list[dict[str, Any]], now: datetime, *, suppressed=_suppressed,
+         updates: list[dict[str, Any]] | None = None) -> tuple[list[dict], dict]:
+    """New buyers to append. A row that matches a known buyer (e-mail, phone, then person + metro) is not dropped when it carries
+    something new (a Duet tag such as 2229_HAMILTON_BUYER_AGENT, a missing e-mail / phone): that goes in `updates` for `merge` and is
+    counted `updated`; only a row with nothing new is a `duplicate`."""
+    work = [dict(r) for r in registry]
+    by_email, by_phone, by_name = _index(work)
     known = sorted({str(r.get("market")) for r in registry if r.get("market")})
-    counts = {"rows": len(rows), "new": 0, "duplicate": 0, "no_contact": 0, "bad_email": 0, "stopped": 0, "unknown_market": 0}
-    new = []
+    counts = {"rows": len(rows), "new": 0, "duplicate": 0, "updated": 0, "no_contact": 0, "bad_email": 0, "stopped": 0,
+              "unknown_market": 0}
+    new: list[dict[str, Any]] = []
+    pending: dict[int, dict[str, Any]] = {}
     for row in rows:
         email = row.get("email", "").strip().lower()
         if email and not EMAIL.match(email):
@@ -145,9 +199,34 @@ def plan(rows: list[dict[str, str]], registry: list[dict[str, Any]], now: dateti
         if row.get("state") and not re.search(r"[, ]\s*[A-Za-z]{2}$", city.strip()):
             city = f"{city}, {row['state'].strip().upper()}"
         market = market_for(city, known)
-        key_name = name_key(row.get("company") or row.get("name"))
-        if (email and email in emails) or (phone and phone in phones) or (key_name and (key_name, market) in names):
-            counts["duplicate"] += 1
+        key_name = person_key(row)
+        hit = None
+        if email and email in by_email:
+            hit = by_email[email]
+        elif phone and phone in by_phone:
+            hit = by_phone[phone]
+        elif key_name and (key_name, market) in by_name:
+            hit = by_name[(key_name, market)]
+        if hit is not None:
+            if suppressed(email, phone):
+                counts["stopped"] += 1
+                continue
+            fields = merge_fields(work[hit], email=email, phone=phone, tag=row.get("tag", ""),
+                                  phone_taken=bool(phone and phone in by_phone and by_phone[phone] != hit))
+            if not fields:
+                counts["duplicate"] += 1
+                continue
+            work[hit].update(fields)
+            if hit >= len(registry):                                  # a row added earlier in this same sheet
+                new[hit - len(registry)].update(fields)
+            else:
+                pending.setdefault(hit, {}).update(fields)
+            for e in [fields.get("email")] + list(fields.get("alt_emails") or []):
+                if e:
+                    by_email.setdefault(e, hit)
+            if fields.get("phone"):
+                by_phone.setdefault(phone, hit)
+            counts["updated"] += 1
             continue
         if suppressed(email, phone):
             counts["stopped"] += 1
@@ -168,15 +247,25 @@ def plan(rows: list[dict[str, str]], registry: list[dict[str, Any]], now: dateti
         if hi:
             rec["price_max"] = rec["max_price"] = hi
         new.append(rec)
+        work.append(rec)
+        i = len(work) - 1
         counts["new"] += 1
-        emails.add(email) if email else None
-        phones.add(phone) if phone else None
-        names.add((key_name, market))
+        if email:
+            by_email.setdefault(email, i)
+        if phone:
+            by_phone.setdefault(phone, i)
+        if key_name:
+            by_name.setdefault((key_name, market), i)
+    if updates is not None:
+        for i, fields in pending.items():
+            r = registry[i]
+            updates.append({"match_email": str(r.get("email") or "").strip().lower(), "match_phone": digits10(r.get("phone")),
+                            "match_name": person_key(r), "match_market": str(r.get("market") or ""), "fields": fields})
     return new, counts
 
 
-def apply(new: list[dict[str, Any]], path: Path = REGISTRY) -> int:
-    """Append under the registry's own lock (re-read inside it, so a concurrent writer's rows are kept and re-deduped)."""
+def _locked_write(path: Path, change) -> int:
+    """Run `change(rows) -> int` on the registry under its own lock (re-read inside it, so a concurrent writer's rows are kept)."""
     import fcntl
     path.parent.mkdir(parents=True, exist_ok=True)
     lock = path.with_name(path.name + ".lock")
@@ -184,20 +273,67 @@ def apply(new: list[dict[str, Any]], path: Path = REGISTRY) -> int:
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
         doc = json.loads(path.read_text()) if path.exists() else {"buyers": []}
         rows = doc.setdefault("buyers", [])
-        emails = {str(r.get("email") or "").lower() for r in rows} - {""}
-        phones = {digits10(r.get("phone")) for r in rows} - {""}
+        n = change(rows)
+        if n:
+            doc["updated_at"] = datetime.now(timezone.utc).isoformat()
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(json.dumps(doc, indent=1))
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+    return n
+
+
+def apply(new: list[dict[str, Any]], path: Path = REGISTRY) -> int:
+    """Append under the registry's own lock (re-deduped against what is on disk now)."""
+    def change(rows: list[dict[str, Any]]) -> int:
+        by_email, by_phone, _ = _index(rows)
         added = 0
         for rec in new:
-            if (rec["email"] and rec["email"] in emails) or (rec["phone"] and digits10(rec["phone"]) in phones):
+            if (rec["email"] and rec["email"] in by_email) or (rec["phone"] and digits10(rec["phone"]) in by_phone):
                 continue
             rows.append(rec)
             added += 1
-        doc["updated_at"] = datetime.now(timezone.utc).isoformat()
-        tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(json.dumps(doc, indent=1))
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
-    return added
+            if rec["email"]:
+                by_email[rec["email"]] = len(rows) - 1
+            if rec["phone"]:
+                by_phone[digits10(rec["phone"])] = len(rows) - 1
+        return added
+    return _locked_write(path, change)
+
+
+def merge(updates: list[dict[str, Any]], path: Path = REGISTRY) -> int:
+    """Write the tags / contacts `plan` found for known buyers, re-finding each row on disk (e-mail, phone, person + metro) and
+    recomputing what is new, so a rerun or a concurrent writer never doubles a tag or overwrites a contact."""
+    def change(rows: list[dict[str, Any]]) -> int:
+        by_email, by_phone, by_name = _index(rows)
+        done = 0
+        for u in updates:
+            i = by_email.get(u["match_email"]) if u["match_email"] else None
+            if i is None and u["match_phone"]:
+                i = by_phone.get(u["match_phone"])
+            if i is None and u["match_name"]:
+                i = by_name.get((u["match_name"], u["match_market"]))
+            if i is None:
+                continue
+            f = u["fields"]
+            email = f.get("email") or ""
+            alts = [a for a in (f.get("alt_emails") or []) if a]
+            phone = digits10(f.get("phone"))
+            fields = merge_fields(rows[i], email=email, phone=phone, tag=f.get("tag", ""),
+                                  phone_taken=bool(phone and phone in by_phone and by_phone[phone] != i))
+            for a in alts:
+                more = merge_fields({**rows[i], **fields}, email=a, phone="", tag="", phone_taken=False)
+                if more.get("alt_emails"):
+                    fields["alt_emails"] = more["alt_emails"]
+                elif more.get("email"):
+                    fields.update(more)
+            if not fields:
+                continue
+            fields["duet_merged_at"] = datetime.now(timezone.utc).isoformat()
+            rows[i].update(fields)
+            done += 1
+        return done
+    return _locked_write(path, change)
 
 
 def pitch_hunting_deals(markets: set[str], now: datetime) -> int:
@@ -238,10 +374,13 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"status": "not_configured", "hint": "set DUET_BUYERS_CSV_URL in .env (the sheet's CSV export link)"}))
         return 0
     registry = json.loads(REGISTRY.read_text()).get("buyers", []) if REGISTRY.exists() else []
-    new, counts = plan(read_rows(text), registry, datetime.now(timezone.utc))
+    updates: list[dict[str, Any]] = []
+    new, counts = plan(read_rows(text), registry, datetime.now(timezone.utc), updates=updates)
     counts["added"] = apply(new) if a.apply and new else 0
-    if counts["added"]:
-        counts["pitched"] = pitch_hunting_deals({r["market"] for r in new}, datetime.now(timezone.utc))
+    counts["merged"] = merge(updates) if a.apply and updates else 0
+    if counts["added"] or counts["merged"]:
+        markets = {r["market"] for r in new} | {u["match_market"] for u in updates if u["match_market"]}
+        counts["pitched"] = pitch_hunting_deals(markets, datetime.now(timezone.utc))
     counts["applied"] = bool(a.apply)
     print(json.dumps(counts) if a.json else " ".join(f"{k}={v}" for k, v in counts.items()))
     return 0

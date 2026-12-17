@@ -3603,6 +3603,11 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   - **Front tags** (`contract_blast.front_tagged`, `FRONT_LANE` 5, `FRONT_TAGS`): a deal's operator list `front_tags` (set only by
     `scripts/pin_buyer_price.py --street ... --front-tag TAG` / `--clear-front-tags`) puts every buyer whose Duet sheet tag names one of them
     ahead of that signed deal's other contract pitches, already-staged pitches included. Ordering only; every send gate is unchanged.
+  - **Duet importer merges, never drops** (`scripts/import_duet_buyers.py`, `tests/test_v823_duet_merge.py`): a sheet row that matches a known
+    buyer by e-mail, phone or person + metro brings its new tag(s), a missing e-mail / phone, or a second e-mail (kept as `alt_emails`,
+    never pitched separately) through `merge` under the registry lock, counted `updated`; only a row with nothing new is a `duplicate`. The
+    name match uses the PERSON's name (the company only when no person is named): the old company key collapsed every buyer's agent of
+    one brokerage into the first (Dec 17: 117 Hamilton-tagged sheet rows with an e-mail, 55 of those e-mails in the registry).
   - **RealtyAPI pause**: `API_QUOTA_REALTYAPI=0` in the VM's .env stops every automated RealtyAPI call (only `listing_intel` makes them,
     through `api_quota.claim`); ZillAPI, RentCast and ATTOM evidence still run. Remove the line to resume.
 
