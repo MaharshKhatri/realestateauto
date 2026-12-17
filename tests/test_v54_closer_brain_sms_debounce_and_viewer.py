@@ -1,4 +1,5 @@
 import asyncio
+import sys
 from datetime import timedelta
 from io import BytesIO
 from pathlib import Path
@@ -211,6 +212,7 @@ def test_gmail_raw_scope_fallback_and_folder_reconnect(hub, monkeypatch):
         def shutdown(self):
             pass
 
+    monkeypatch.setattr(sys.modules[GmailIO.__module__], "THREAD_ID_SEARCH", False)   # v8.2.6: the needle-search fallback path
     io = GmailIO()
     monkeypatch.setattr(io.na, "imap_connect", lambda _acct: (Conn(), "test@example.test"))
     monkeypatch.setattr(io.na, "_sent_folder", lambda _: "Sent")

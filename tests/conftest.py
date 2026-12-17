@@ -946,6 +946,28 @@ def _pre_v825_defaults(request):
     mp.undo()
 
 
+@pytest.fixture(autouse=True, scope="module")
+def _pre_v826_defaults(request):
+    """v8.2.6: Gmail thread-id history search with a per-thread limit, and messages deferred on earlier passes taken last. Older fixtures
+    run with them off; tests/test_v826_* run the new rules."""
+    mod_name = request.module.__name__.rpartition(".")[2]
+    if mod_name.startswith("test_v826_"):
+        yield
+        return
+    import importlib
+    mp = pytest.MonkeyPatch()
+    for module, name, value in V826_SWITCHES:
+        mp.setattr(importlib.import_module(module), name, value)
+    yield
+    mp.undo()
+
+
+V826_SWITCHES: list[tuple[str, str, object]] = [
+    ("engine.auto_negotiator", "THREAD_ID_SEARCH", False),
+    ("engine.auto_negotiator", "DEFER_LAST", False),
+]
+
+
 V825_SWITCHES: list[tuple[str, str, object]] = [
     ("engine.auto_negotiator", "HISTORY_LAZY", False),
     ("engine.auto_negotiator", "SUBJECT_SCOPED", False),

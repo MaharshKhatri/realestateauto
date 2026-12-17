@@ -55,3 +55,13 @@ def test_replay_scoring_reads_the_pack_rules():
     assert "price_not_in_sentence_1" in rp.score(case, "Fair point, I don't have a confirmed asking price. Is 60k your max?", inbound)
     assert rp.score(case, "I'm at $72,000 as-is. If 60k works for you, want me to take it to the seller today?", inbound) == []
     assert rp.score(case, None, inbound) == ["stuck: no reply"]
+
+
+def test_the_replay_never_scores_an_unfilled_placeholder_as_missing():
+    import importlib
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    rp = importlib.import_module("replay_sms_pack")
+    case = {"must_include": ["{locked_buyer_price}", "deal sheet"], "must_not_include": [], "gates": []}
+    assert rp.score(case, "Here is the deal sheet.", "details?") == []
