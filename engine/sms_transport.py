@@ -497,6 +497,24 @@ def pool_numbers(gate):
     return sorted((numbers & assigned) - {""}) if gate.get("provisioned") else []
 
 
+SPAM_HOLD = True                     # v8.2.2: 2+ spam strikes within 24 h hold the number's cold lanes for 24 h after the last one
+SPAM_HOLD_STRIKES = 2
+SPAM_HOLD_WINDOW = timedelta(hours=24)
+
+
+def spam_hold(con, sender, now):
+    """v8.2.2 (Dec 17, 1:17 PM: the 4th 40002 of the day went out 25 s after a restart because the brake's 30-minute clock had
+    lapsed): a number with SPAM_HOLD_STRIKES spam / policy rejections within 24 h of each other sends no cold, follow-up or program
+    text until 24 h after the last of them, whatever carrier_brake's window says. Read from the ledger, so a restart can't clear it."""
+    if not SPAM_HOLD:
+        return False
+    rows = [r[0] for r in con.execute("SELECT at FROM desk_sms_spam WHERE from_number=? AND at>? ORDER BY at DESC", (
+        deal_ledger.digits(sender) or sender, now.timestamp() - 2 * SPAM_HOLD_WINDOW.total_seconds()))]
+    if not rows or rows[0] <= now.timestamp() - SPAM_HOLD_WINDOW.total_seconds():
+        return False
+    return sum(at > rows[0] - SPAM_HOLD_WINDOW.total_seconds() for at in rows) >= SPAM_HOLD_STRIKES
+
+
 def carrier_brake(con, sender, now):
     """Throttle a sending number after 3+ spam / policy rejections (CARRIER_REJECT only) in its latest 25 attempts. Landline,
     invalid-number and other delivery codes are logged and reported, never strikes."""
@@ -781,6 +799,13 @@ def _reserve(con, numbers, cap, mps, per_number, key, phone, text, parts, stamp,
     if last and last["at"] + last["parts"] / mps + spacing > stamp:
         why.append("busy")
         return None, None
+    if COLD_PACING and lane in ("cold", "followup") and not str(key).startswith(("op-", "correction-")):
+        gap = COLD_SMS_GAP_SECONDS * (2 if any(spam_strikes(con, n, now) for n in numbers) else 1)
+        prev = con.execute("SELECT MAX(d.at) FROM desk_sms d JOIN desk_sms_attempt a ON a.id=d.id WHERE a.lane IN ('cold','followup') "
+                           "AND d.id NOT LIKE 'op-%' AND d.id NOT LIKE 'correction-%'").fetchone()[0]
+        if prev and prev + gap > stamp:
+            why.append("cold_pace")                           # v8.2.2: ~30 cold texts an hour at most, half that after a 40002
+            return None, None
     sticky = sticky_sender(con, phone) if STICKY else ""
     if sticky:
         if sender is not None and sender != sticky:
@@ -792,6 +817,9 @@ def _reserve(con, numbers, cap, mps, per_number, key, phone, text, parts, stamp,
         if lane != "reply" and carrier_brake(con, sticky, now)["throttled"]:
             why.append("sticky_retired")
             return None, (sticky, "braked by carrier rejections")
+        if lane != "reply" and spam_hold(con, sticky, now):
+            why.append("spam_hold")                           # held, not retired: it comes back 24 h after the last strike
+            return None, None
     slowed = {n for n in numbers if spam_strikes(con, n, now)}           # v6.1 item 3: half pace after a spam-filter rejection
     if slowed and lane != "reply":
         mine = {n: con.execute("SELECT MAX(at) FROM desk_sms WHERE from_number=?", (n,)).fetchone()[0] for n in slowed}
@@ -809,7 +837,7 @@ def _reserve(con, numbers, cap, mps, per_number, key, phone, text, parts, stamp,
         if SAME_BODY_GUARD and same_body_count(con, fingerprint, day, phone) >= same_body_limit():
             why.append("same_body")                               # T-Mobile "program evasion": one cold body, pool-wide
             return None, None
-        healthy, ramped = [], False
+        healthy, ramped, held = [], False, False
         for number in ([sticky] if sticky else numbers):
             if usage.get(number, 0) + parts > per_number:
                 continue
@@ -818,9 +846,12 @@ def _reserve(con, numbers, cap, mps, per_number, key, phone, text, parts, stamp,
                 continue
             if carrier_brake(con, number, now)["throttled"]:
                 continue
+            if spam_hold(con, number, now):
+                held = True
+                continue
             healthy.append(number)
         if not healthy:
-            why.append("ramp" if ramped else "sticky_busy" if sticky else "busy")
+            why.append("spam_hold" if held else "ramp" if ramped else "sticky_busy" if sticky else "busy")
             return None, None
         if sticky:
             sender = sticky
@@ -1204,6 +1235,36 @@ def _row_is_listing(row):
 HOLD_REASONS = {"sticky_retired", "sticky_busy", "sticky_mismatch", "same_body", "ramp", "undocumented"}
 
 
+COLD_COPY = True             # v8.2.2: a cold buyer text that carriers would score as spam is rewritten short and plain (engine/sms_cold_copy)
+COLD_PACING = True           # v8.2.2: one cold / follow-up program text per COLD_SMS_GAP_SECONDS across the pool (doubled after a spam strike)
+COLD_SMS_GAP_SECONDS = int(os.getenv("COLD_SMS_GAP_SECONDS", "120") or 120)
+
+
+def cold_body(gateway, phone, body, deal, *, name="", followup=False):
+    """v8.2.2 (Dec 17: three Telnyx 40002 spam blocks on long priced buyer pitches): the text a cold program row may send. A number that
+    texted us gets the body as written; a cold body that is already safe is kept; an unsafe one is rewritten by sms_cold_copy; "" = hold
+    (nothing truthful and safe to say)."""
+    if not COLD_COPY or texted_us(gateway, phone):
+        return body
+    from engine import sms_cold_copy
+    if not sms_cold_copy.problems(body):
+        return body
+    return sms_cold_copy.cold_sms(deal or {}, sms_cold_copy.first_name(body, name), phone, offset=3 if followup else 0)
+
+
+def _deal_for(row):
+    try:
+        d = (deal_ledger.doc().get("deals") or {}).get(row.get("deal_id")) if row.get("deal_id") else None
+    except Exception:                                                # noqa: BLE001
+        d = None
+    if isinstance(d, dict):
+        return d
+    market = row.get("market")
+    if isinstance(market, dict):
+        return market
+    return {"state": row.get("state") or "", "city": row.get("city") or (market if isinstance(market, str) else "")}
+
+
 def send_program_text(gateway, phone, body, key, now, zone, *, kind="buyer", market=None):
     """v5.7: one program text we start (a walk request to a buyer with no live thread), under the same consent as the cold program
     (SMS_DIRECT_B2B or a documented consent), the campaign's number reservation, quiet hours, brakes and the stop list.
@@ -1212,6 +1273,10 @@ def send_program_text(gateway, phone, body, key, now, zone, *, kind="buyer", mar
         return "skipped", ""
     if landline_first_text(gateway, phone, now):
         return "landline", ""
+    if kind != "listing":                                            # v8.2.2: short, plain cold copy (40002)
+        body = cold_body(gateway, phone, body, market if isinstance(market, dict) else {"city": market or ""})
+        if not body:
+            return "deferred", ""
     from engine import number_screen                                # v8.1.1: the digits + line type before any reservation
     if number_screen.SCREEN and (why := number_screen.check(gateway, phone, now)):
         return ("landline" if number_screen.permanent(why) else "deferred"), ""
@@ -1283,6 +1348,10 @@ def _dispatch_program(gateway, gate, item, now, rng):
         body = outreach_policy.seller_copy(body, row["state"])
     if sourcing.sms_toll_free(phone) or gateway.ledger.is_suppressed(phone) or dnc_hold(row, now):
         return "skipped"
+    if row["kind"] != "listing":                                     # v8.2.2: short, plain cold copy (40002)
+        body = cold_body(gateway, phone, body, _deal_for(row), name=row.get("name") or "", followup=bool(parent))
+        if not body:
+            return "held"
     if not parent and landline_first_text(gateway, phone, now):
         return "skipped"
     from engine import number_screen                                # v8.1.1: every program text, follow-ups included
@@ -1555,7 +1624,8 @@ def pool_status(now, *, state_dir=None, gate=None):
                 "sending_day": sending_day(con, number, day), "used_today": cold_used(con, number, day),
                 "cap": min(per_number, ramp_cap(con, number, day)) if RAMP and not ramp_exempt(number) else per_number,
                 "ramp_exempt": ramp_exempt(number),
-                "brake": "throttled" if brake["throttled"] else f"ok ({brake['strikes']} strikes in last {brake['attempts']})",
+                "brake": "throttled" if brake["throttled"] else "cold held (2+ spam strikes in 24 h)" if spam_hold(con, number, now)
+                else f"ok ({brake['strikes']} strikes in last {brake['attempts']})",
                 "spam_strikes_24h": spam_strikes(con, number, now, window=timedelta(hours=24)),
             })
     return {"numbers": rows, "pool_used_today": total, "brand_cap": cap, "day": day}

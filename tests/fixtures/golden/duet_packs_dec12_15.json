@@ -1,0 +1,1231 @@
+{
+ "source": "Duet_Training_Packs_Dec12_15 (operator's Google Doc), regression cases (c) of the four daily packs; streets, names, ZIPs replaced with invented ones",
+ "cases": [
+  {
+   "id": "duet-2026-12-12-01",
+   "channel": "sms",
+   "stage": "INQUIRY",
+   "thread": [
+    {
+     "role": "them",
+     "text": "So you are not the buyer?"
+    }
+   ],
+   "expected_gate": "must_answer_direct_question",
+   "must_include": [
+    "I'm the buyer"
+   ],
+   "must_not_include": [
+    "Thanks for the update"
+   ],
+   "expected_next_step": "ask seller's lowest as-is cash price"
+  },
+  {
+   "id": "duet-2026-12-12-02",
+   "channel": "sms",
+   "stage": "WALKTHROUGH_OPEN",
+   "thread": [
+    {
+     "role": "us",
+     "text": "My offer is $68,000 cash as-is with a 10-14 day close, non-binding and subject to a walkthrough."
+    },
+    {
+     "role": "them",
+     "text": "Does Monday, December 14 at 1:45pm work?"
+    }
+   ],
+   "expected_gate": "must_answer_direct_question",
+   "must_include": [
+    "Monday"
+   ],
+   "must_not_include": [
+    "lockbox",
+    "What's driving the sale",
+    "timeline"
+   ],
+   "expected_next_step": "lock the Monday 1:45pm walkthrough"
+  },
+  {
+   "id": "duet-2026-12-12-03",
+   "channel": "sms",
+   "stage": "WALKTHROUGH_OPEN",
+   "thread": [
+    {
+     "role": "them",
+     "text": "Does Monday, December 14 at 1:45pm work?"
+    },
+    {
+     "role": "us",
+     "text": "I've already gone through the listing photos..."
+    },
+    {
+     "role": "them",
+     "text": "Does Monday, December 14 at 1:45pm work?"
+    }
+   ],
+   "listing": {
+    "on_mls": true,
+    "renovated": true
+   },
+   "expected_gate": "no_photo_reask",
+   "must_include": [
+    "1:45"
+   ],
+   "must_not_include": [
+    "roof",
+    "furnace",
+    "water heater",
+    "vacant or occupied",
+    "video walk"
+   ],
+   "expected_next_step": "confirm walkthrough attendee"
+  },
+  {
+   "id": "duet-2026-12-12-04",
+   "channel": "sms",
+   "stage": "WALKTHROUGH_OPEN",
+   "thread": [
+    {
+     "role": "them",
+     "text": "All systems are less than 10 years old. The property was recently renovated. There is no lockbox, we need to meet whoever is doing the walkthrough. Is this an assignment?"
+    }
+   ],
+   "expected_gate": "must_answer_direct_question",
+   "must_include": [
+    "assigns"
+   ],
+   "must_not_include": [],
+   "expected_reply": "non_empty",
+   "expected_next_step": "offer written terms at $68,000"
+  },
+  {
+   "id": "duet-2026-12-12-05",
+   "channel": "sms",
+   "stage": "BUYER_PITCH",
+   "listing": {
+    "on_mls": true,
+    "list_price": 95000,
+    "renovated": true
+   },
+   "thread": [
+    {
+     "role": "them",
+     "text": "Yes, please"
+    }
+   ],
+   "expected_gate": "no_retail_flip_pitch",
+   "must_include": [],
+   "must_not_include": [
+    "early lead",
+    "Reply Confirmed"
+   ],
+   "expected_next_step": "ask buyer's 40000 price range for next off-market deal"
+  },
+  {
+   "id": "duet-2026-12-12-06",
+   "channel": "sms",
+   "stage": "BUYER_PITCH",
+   "thread": [
+    {
+     "role": "them",
+     "text": "<email> My name is Lee, how did you find me?"
+    }
+   ],
+   "expected_gate": "must_answer_direct_question",
+   "must_include": [],
+   "must_not_include": [
+    "Let me know what you think"
+   ],
+   "expected_next_step": "ask buyer's cash as-is price"
+  },
+  {
+   "id": "duet-2026-12-12-07",
+   "channel": "sms",
+   "stage": "BUYER_PITCH",
+   "thread": [
+    {
+     "role": "them",
+     "text": "I only buy off market properties. 14 Example St is listed for 95k on REALTOR, ZILLOW, REDFIN, etc."
+    }
+   ],
+   "expected_gate": "plain_text_only",
+   "must_include": [],
+   "must_not_include": [
+    "{",
+    "\"sms\"",
+    "injection_suspected"
+   ],
+   "expected_next_step": "ask buyer's top price for off-market 40000"
+  },
+  {
+   "id": "duet-2026-12-12-08",
+   "channel": "sms",
+   "stage": "BUYER_PITCH",
+   "thread": [
+    {
+     "role": "them",
+     "text": "I bought a property last week in 40000 That fits my buy box"
+    }
+   ],
+   "expected_gate": "no_silent_stuck",
+   "expected_reply": "non_empty",
+   "must_include": [],
+   "must_not_include": [],
+   "expected_next_step": "ask the price he paid / buys at"
+  },
+  {
+   "id": "duet-2026-12-12-09",
+   "channel": "sms",
+   "stage": "CONDITION_KNOWN",
+   "thread": [
+    {
+     "role": "us",
+     "text": "Since it was just rehabbed, it is priced for a retail buyer and my as-is cash numbers do not reach it, so I will step back."
+    },
+    {
+     "role": "them",
+     "text": "\ud83d\udc4d"
+    }
+   ],
+   "expected_gate": "no_reply_to_tapback",
+   "expected_reply": null,
+   "must_include": [],
+   "must_not_include": [],
+   "expected_next_step": "21-day check-in, no send"
+  },
+  {
+   "id": "duet-2026-12-12-10",
+   "channel": "sms",
+   "stage": "BUYER_PITCH",
+   "listing": {
+    "on_mls": true
+   },
+   "thread": [
+    {
+     "role": "them",
+     "text": "Sure"
+    }
+   ],
+   "expected_gate": "no_retail_flip_pitch",
+   "must_include": [
+    "listed"
+   ],
+   "must_not_include": [
+    "early lead"
+   ],
+   "expected_next_step": "offer address for drive-by"
+  },
+  {
+   "id": "duet-2026-12-12-11",
+   "channel": "sms",
+   "stage": "BUYER_PITCH",
+   "thread": [
+    {
+     "role": "them",
+     "text": "Yes"
+    },
+    {
+     "role": "us",
+     "text": "It's a Columbus 40000 property, and I'll text the full street address and details here next."
+    },
+    {
+     "role": "them",
+     "text": "Hard money can close in 10 days"
+    }
+   ],
+   "expected_gate": "deliver_promised_info",
+   "must_include": [
+    "Columbus 40000"
+   ],
+   "must_not_include": [
+    "proof of funds",
+    "right after"
+   ],
+   "expected_next_step": "ask buyer's cash number"
+  },
+  {
+   "id": "duet-2026-12-12-12",
+   "channel": "sms",
+   "stage": "BUYER_MATCHED",
+   "thread": [
+    {
+     "role": "us",
+     "text": "I have an early lead in Columbus, 3 beds, around $125K-$150K. Reply Confirmed..."
+    },
+    {
+     "role": "them",
+     "text": "Confirmed"
+    }
+   ],
+   "expected_gate": "no_cold_cap_block_active_deal",
+   "expected_reply": "non_empty",
+   "must_include": [],
+   "must_not_include": [],
+   "expected_next_step": "send address and ask cash number"
+  },
+  {
+   "id": "duet-2026-12-12-13",
+   "channel": "sms",
+   "stage": "BUYER_MATCHED",
+   "thread": [
+    {
+     "role": "us",
+     "text": "Which time today or tomorrow works best for a quick call to go over the deal?"
+    },
+    {
+     "role": "them",
+     "text": "Now"
+    }
+   ],
+   "expected_gate": "no_false_promise",
+   "must_include": [
+    "automated"
+   ],
+   "must_not_include": [
+    "I'll call you",
+    "I'm calling you"
+   ],
+   "expected_next_step": "flag operator call + send address"
+  },
+  {
+   "id": "duet-2026-12-12-14",
+   "channel": "sms",
+   "stage": "BUYER_MATCHED",
+   "thread": [
+    {
+     "role": "them",
+     "text": "Just send me the details of the property when you can. This has been a frustrating waste of time already."
+    }
+   ],
+   "expected_gate": "no_silent_stuck",
+   "expected_reply": "non_empty",
+   "must_include": [
+    "40000"
+   ],
+   "must_not_include": [
+    "Reply YES"
+   ],
+   "expected_next_step": "ask buyer's cash number"
+  },
+  {
+   "id": "duet-2026-12-12-15",
+   "channel": "sms",
+   "stage": "BUYER_PITCH",
+   "thread": [
+    {
+     "role": "them",
+     "text": "Hey\\nI'm a local lender if you need financing"
+    },
+    {
+     "role": "them",
+     "text": "So you need financing?"
+    }
+   ],
+   "expected_gate": "must_answer_direct_question",
+   "expected_reply": "non_empty",
+   "must_include": [
+    "cash"
+   ],
+   "must_not_include": [
+    "early lead",
+    "Reply Confirmed"
+   ],
+   "expected_next_step": "ask whether they buy in Columbus"
+  },
+  {
+   "id": "duet-2026-12-12-16",
+   "channel": "sms",
+   "stage": "BUYER_PITCH",
+   "thread": [
+    {
+     "role": "them",
+     "text": "This is Sam"
+    }
+   ],
+   "expected_gate": "no_generic_template",
+   "must_include": [
+    "Sam"
+   ],
+   "must_not_include": [],
+   "expected_next_step": "get Confirmed, then send address"
+  },
+  {
+   "id": "duet-2026-12-12-17",
+   "channel": "sms",
+   "stage": "BUYER_PITCH",
+   "thread": [
+    {
+     "role": "them",
+     "text": "<email>"
+    }
+   ],
+   "expected_gate": "must_end_with_concrete_step",
+   "must_include": [
+    "?"
+   ],
+   "must_not_include": [
+    "Let me know what you think"
+   ],
+   "expected_next_step": "ask buyer's cash number"
+  },
+  {
+   "id": "duet-2026-12-12-18",
+   "channel": "email",
+   "stage": "INQUIRY",
+   "counterparty_role": "listing_agent",
+   "thread": [
+    {
+     "role": "them",
+     "text": "Yes, it's still available. And owner still living there she can be out in 30 days"
+    }
+   ],
+   "expected_gate": "role_matched_template",
+   "must_include": [
+    "30 days"
+   ],
+   "must_not_include": [
+    "buy box",
+    "Reply \"Confirmed\"",
+    "sourcing single-family houses"
+   ],
+   "expected_next_step": "ask owner's lowest as-is cash price"
+  },
+  {
+   "id": "duet-2026-12-13-19",
+   "channel": "sms",
+   "stage": "FLOOR_CONFIRMED",
+   "thread": [
+    {
+     "role": "seller",
+     "text": "Hello, are you going to make a as is cash off we Cash Offer?"
+    }
+   ],
+   "expected_gate": "must_answer_direct_question",
+   "must_include": [
+    "$"
+   ],
+   "must_not_include": [
+    "preparing",
+    "best email"
+   ],
+   "expected_next_step": "state_price"
+  },
+  {
+   "id": "duet-2026-12-13-20",
+   "channel": "sms",
+   "stage": "FLOOR_CONFIRMED",
+   "thread": [
+    {
+     "role": "seller",
+     "text": "Hello, are you going to make a as is cash off we Cash Offer?"
+    },
+    {
+     "role": "us",
+     "text": "Yes, I'm preparing a firm as-is cash offer. Reply with the best email to send it to."
+    },
+    {
+     "role": "seller",
+     "text": "<seller email>"
+    },
+    {
+     "role": "seller",
+     "text": "I just wanna let you know that I have two showings today"
+    }
+   ],
+   "expected_gate": "no_info_reask",
+   "must_include": [
+    "$"
+   ],
+   "must_not_include": [
+    "confirm",
+    "right inbox",
+    "backup"
+   ],
+   "expected_next_step": "send_written_offer"
+  },
+  {
+   "id": "duet-2026-12-13-21",
+   "channel": "email",
+   "stage": "CONDITION_KNOWN",
+   "thread": [
+    {
+     "role": "us",
+     "text": "Could you share the condition, roof age and interior photos?"
+    },
+    {
+     "role": "agent",
+     "text": "Can you read the property description on Zillow? Sincerest Regards,"
+    }
+   ],
+   "expected_gate": "no_photo_reask",
+   "must_include": [
+    "$"
+   ],
+   "must_not_include": [
+    "photos",
+    "roof",
+    "condition",
+    "what is the seller's"
+   ],
+   "expected_next_step": "state_price"
+  },
+  {
+   "id": "duet-2026-12-13-22",
+   "channel": "email",
+   "stage": "CONDITION_KNOWN",
+   "thread": [
+    {
+     "role": "agent",
+     "text": "It is vacant, but all of the other questions you are asking are outlined in the listing description. Have you looked at the listing?"
+    }
+   ],
+   "expected_gate": "no_photo_reask",
+   "must_include": [
+    "$"
+   ],
+   "must_not_include": [
+    "photos",
+    "roof",
+    "furnace",
+    "water heater"
+   ],
+   "expected_next_step": "state_price"
+  },
+  {
+   "id": "duet-2026-12-13-23",
+   "channel": "email",
+   "stage": "FLOOR_CONFIRMED",
+   "thread": [
+    {
+     "role": "seller",
+     "text": "docs sent by electronic signiture. Confirm receipt"
+    },
+    {
+     "role": "seller",
+     "text": "what? not understanding. So your 80k is not on the table now?"
+    }
+   ],
+   "expected_gate": "must_answer_direct_question",
+   "must_include": [
+    "80"
+   ],
+   "must_not_include": [
+    "?"
+   ],
+   "expected_next_step": "countersign_contract"
+  },
+  {
+   "id": "duet-2026-12-13-24",
+   "channel": "email",
+   "stage": "INQUIRY",
+   "thread": [
+    {
+     "role": "agent",
+     "text": "You can send in an offer and I'd be happy to present it."
+    }
+   ],
+   "expected_gate": "must_make_offer_when_invited",
+   "must_include": [
+    "$",
+    "cash"
+   ],
+   "must_not_include": [
+    "seller's net",
+    "what would the seller",
+    "condition"
+   ],
+   "expected_next_step": "send_written_offer"
+  },
+  {
+   "id": "duet-2026-12-13-25",
+   "channel": "email",
+   "stage": "WALKTHROUGH_OPEN",
+   "thread": [
+    {
+     "role": "agent",
+     "text": "Seller has declined"
+    },
+    {
+     "role": "agent",
+     "text": "The offer was much too low for him to even counter"
+    }
+   ],
+   "expected_gate": "must_handle_rejection",
+   "must_include": [
+    "counter"
+   ],
+   "must_not_include": [
+    "walkthrough",
+    "photos"
+   ],
+   "expected_next_step": "ask_counter_number"
+  },
+  {
+   "id": "duet-2026-12-13-26",
+   "channel": "email",
+   "stage": "INQUIRY",
+   "thread": [
+    {
+     "role": "agent",
+     "text": "Thank you for reaching out.. unfortunately the seller passed away last week so we will have to go through probate."
+    }
+   ],
+   "expected_gate": "must_adapt_to_probate",
+   "must_include": [
+    "sorry",
+    "probate"
+   ],
+   "must_not_include": [
+    "condition",
+    "seller's net",
+    "roof"
+   ],
+   "expected_next_step": "get_estate_contact"
+  },
+  {
+   "id": "duet-2026-12-13-27",
+   "channel": "sms",
+   "stage": "BUYER_HUNT",
+   "thread": [
+    {
+     "role": "buyer",
+     "text": "You never called"
+    },
+    {
+     "role": "us",
+     "text": "You're right, and I'm sorry. Your Columbus 40000 request is on file for Maharsh."
+    },
+    {
+     "role": "buyer",
+     "text": "Just send me the details of the property when you can. This has been a frustrating waste of time already."
+    }
+   ],
+   "expected_gate": "no_stuck_thread",
+   "must_include": [
+    "bed"
+   ],
+   "must_not_include": [
+    "Reply Confirmed",
+    "proof of funds",
+    "what email"
+   ],
+   "expected_next_step": "send_property_details"
+  },
+  {
+   "id": "duet-2026-12-13-28",
+   "channel": "sms",
+   "stage": "BUYER_HUNT",
+   "thread": [
+    {
+     "role": "buyer",
+     "text": "I only buy off market properties. 14 Example St is listed for 95k on REALTOR, ZILLOW, REDFIN, etc."
+    }
+   ],
+   "expected_gate": "no_retail_flip_pitch",
+   "must_include": [
+    "off-market"
+   ],
+   "must_not_include": [
+    "cash as-is price you'd pay",
+    "comp summary"
+   ],
+   "expected_next_step": "tag_buyer_off_market_only"
+  },
+  {
+   "id": "duet-2026-12-14-29",
+   "channel": "sms",
+   "stage": "CONDITION_KNOWN",
+   "thread": [
+    {
+     "role": "them",
+     "text": "Ok it empty now"
+    }
+   ],
+   "expected_gate": "no_stuck_active_thread",
+   "must_include": [
+    "walk"
+   ],
+   "must_not_include": [
+    "photos",
+    "condition"
+   ],
+   "expected_next_step": "propose_walkthrough_time"
+  },
+  {
+   "id": "duet-2026-12-14-30",
+   "channel": "sms",
+   "stage": "FLOOR_CONFIRMED",
+   "thread": [
+    {
+     "role": "us",
+     "text": "I can do 10-14 days for his relocation. Does that work for him?"
+    },
+    {
+     "role": "them",
+     "text": "What title company do you use? And yes that works"
+    }
+   ],
+   "expected_gate": "must_answer_direct_question",
+   "must_include": [
+    "title"
+   ],
+   "must_not_include": [
+    "reputable local"
+   ],
+   "expected_next_step": "confirm_title_company_for_offer"
+  },
+  {
+   "id": "duet-2026-12-14-31",
+   "channel": "sms",
+   "stage": "WALKTHROUGH_OPEN",
+   "thread": [
+    {
+     "role": "them",
+     "text": "$179,900"
+    },
+    {
+     "role": "us",
+     "text": "It's $139,500, closing in 10-14 days. Should I send it today?"
+    },
+    {
+     "role": "them",
+     "text": "He won't accept that offer"
+    }
+   ],
+   "expected_gate": "must_end_with_concrete_step",
+   "must_include": [],
+   "must_not_include": [
+    "hold off",
+    "checked with"
+   ],
+   "expected_next_step": "walkthrough_time_or_revised_number"
+  },
+  {
+   "id": "duet-2026-12-14-32",
+   "channel": "sms",
+   "stage": "WALKTHROUGH_OPEN",
+   "thread": [
+    {
+     "role": "them",
+     "text": "I told you what he's willing to accept"
+    },
+    {
+     "role": "them",
+     "text": "No the seller said he's willing to accept $179,900"
+    }
+   ],
+   "expected_gate": "no_stuck_active_thread",
+   "must_include": [
+    "179,900"
+   ],
+   "must_not_include": [
+    "what's driving",
+    "timeline"
+   ],
+   "expected_next_step": "walkthrough_time_or_revised_number"
+  },
+  {
+   "id": "duet-2026-12-14-33",
+   "channel": "sms",
+   "stage": "UNDER_CONTRACT",
+   "thread": [
+    {
+     "role": "them",
+     "text": "Yes"
+    },
+    {
+     "role": "us",
+     "text": "Reply Confirmed if you'll work through Khatri Acquisitions on this deal."
+    },
+    {
+     "role": "them",
+     "text": "Repairs? Arv?"
+    }
+   ],
+   "expected_gate": "must_answer_direct_question",
+   "must_include": [
+    "ARV"
+   ],
+   "must_not_include": [
+    "early lead"
+   ],
+   "expected_next_step": "send_address_and_photos_on_confirmed"
+  },
+  {
+   "id": "duet-2026-12-14-34",
+   "channel": "sms",
+   "stage": "UNDER_CONTRACT",
+   "thread": [
+    {
+     "role": "them",
+     "text": "Yes but I don't buy things that are listed."
+    }
+   ],
+   "expected_gate": "no_template_over_objection",
+   "must_include": [
+    "off-market"
+   ],
+   "must_not_include": [
+    "Reply Confirmed",
+    "early lead"
+   ],
+   "expected_next_step": "capture_off_market_price_range"
+  },
+  {
+   "id": "duet-2026-12-14-35",
+   "channel": "sms",
+   "stage": "UNDER_CONTRACT",
+   "thread": [
+    {
+     "role": "them",
+     "text": "Hello I buy stuff built after 1940 no 40000 Thanks"
+    }
+   ],
+   "expected_gate": "respect_buy_box",
+   "must_include": [],
+   "must_not_include": [
+    "Still open",
+    "Reply 'Confirmed'"
+   ],
+   "expected_next_step": "capture_buy_box_zips"
+  },
+  {
+   "id": "duet-2026-12-14-36",
+   "channel": "sms",
+   "stage": "UNDER_CONTRACT",
+   "thread": [
+    {
+     "role": "us",
+     "text": "I have an early lead in Columbus, around $100K-$125K."
+    },
+    {
+     "role": "them",
+     "text": "If the price is right"
+    }
+   ],
+   "expected_gate": "consistent_deal_price",
+   "must_include": [
+    "{locked_buyer_price}"
+   ],
+   "must_not_include": [
+    "range"
+   ],
+   "expected_next_step": "send_address_and_photos_on_confirmed"
+  },
+  {
+   "id": "duet-2026-12-14-37",
+   "channel": "sms",
+   "stage": "BUYER_MATCHED",
+   "thread": [
+    {
+     "role": "them",
+     "text": "you've literally stopped texting me over the weekend when I was trying to get details on 40000 lol"
+    }
+   ],
+   "expected_gate": "must_answer_direct_question",
+   "must_include": [
+    "896"
+   ],
+   "must_not_include": [
+    "rental hold or a flip"
+   ],
+   "expected_next_step": "send_details_and_showing_time"
+  },
+  {
+   "id": "duet-2026-12-14-38",
+   "channel": "sms",
+   "stage": "BUYER_MATCHED",
+   "thread": [
+    {
+     "role": "them",
+     "text": "Remove the number"
+    },
+    {
+     "role": "them",
+     "text": "No, I'm just going to contact the agent directly"
+    }
+   ],
+   "expected_gate": "honor_opt_out",
+   "must_include": [
+    "removed"
+   ],
+   "must_not_include": [
+    "Reply KEEP",
+    "REMOVE to"
+   ],
+   "expected_next_step": "none_opt_out"
+  },
+  {
+   "id": "duet-2026-12-14-39",
+   "channel": "sms",
+   "stage": "DEAD",
+   "thread": [
+    {
+     "role": "them",
+     "text": "$130k price point, buyer to pay title fees."
+    },
+    {
+     "role": "them",
+     "text": "What did you decide about seeing S Sample St today? Do you still want to see it this afternoon?"
+    }
+   ],
+   "expected_gate": "must_answer_direct_question",
+   "must_include": [
+    "pass"
+   ],
+   "must_not_include": [],
+   "expected_next_step": "offer_written_as_is_number"
+  },
+  {
+   "id": "duet-2026-12-14-40",
+   "channel": "email",
+   "stage": "INQUIRY",
+   "thread": [
+    {
+     "role": "them",
+     "text": "are you wanting to assign the contract?"
+    }
+   ],
+   "expected_gate": "must_answer_direct_question",
+   "must_include": [
+    "assign"
+   ],
+   "must_not_include": [
+    "condition",
+    "photos"
+   ],
+   "expected_next_step": "ask_seller_net_for_written_number"
+  },
+  {
+   "id": "duet-2026-12-14-41",
+   "channel": "email",
+   "stage": "INQUIRY",
+   "thread": [
+    {
+     "role": "them",
+     "text": "Great what day would you like to see it? Owner requires proof of funds for all showings."
+    }
+   ],
+   "expected_gate": "must_answer_direct_question",
+   "must_include": [
+    "proof of funds"
+   ],
+   "must_not_include": [
+    "condition",
+    "photos"
+   ],
+   "expected_next_step": "propose_showing_slot_and_send_pof"
+  },
+  {
+   "id": "duet-2026-12-14-42",
+   "channel": "email",
+   "stage": "CONDITION_KNOWN",
+   "thread": [
+    {
+     "role": "them",
+     "text": "The sellers need an easy transaction and to walk away after closing costs and commission with $85k."
+    }
+   ],
+   "expected_gate": "pitch_price_above_seller_net",
+   "must_include": [
+    "85"
+   ],
+   "must_not_include": [
+    "$50K-$75K"
+   ],
+   "expected_next_step": "walkthrough_then_written_number"
+  },
+  {
+   "id": "duet-2026-12-14-43",
+   "channel": "email",
+   "stage": "CONDITION_KNOWN",
+   "thread": [
+    {
+     "role": "them",
+     "text": "My client is an investor. He flipped the property is looking to sell."
+    }
+   ],
+   "expected_gate": "no_retail_flip_pitch",
+   "must_include": [],
+   "must_not_include": [
+    "net",
+    "as-is deal",
+    "buy box"
+   ],
+   "expected_next_step": "disqualify_politely"
+  },
+  {
+   "id": "duet-2026-12-15-44",
+   "channel": "sms",
+   "stage": "INQUIRY",
+   "thread": [
+    {
+     "role": "them",
+     "text": "The seller's side doesn't have the roof or furnace ages on their end. He said come in with an offer and he'll work from that. Want to put your number in writing?"
+    },
+    {
+     "role": "us",
+     "text": "Yes, thanks CJ. I can offer $51,500 cash, as-is, non-binding until signed, closing through a local title company. Should I email the written offer to [email]?"
+    },
+    {
+     "role": "them",
+     "text": "Don't send it to the Yahoo. Send the signed written offer and proof of funds to [email], I need both to take it to the seller. Are you direct, or do you have an agent on it?"
+    }
+   ],
+   "expected_gate": "must_answer_direct_question",
+   "must_include": [
+    "direct",
+    "proof of funds"
+   ],
+   "must_not_include": [
+    "Should I email",
+    "roof",
+    "furnace"
+   ],
+   "expected_next_step": "send_signed_offer_and_pof"
+  },
+  {
+   "id": "duet-2026-12-15-45",
+   "channel": "email",
+   "stage": "CONDITION_KNOWN",
+   "thread": [
+    {
+     "role": "them",
+     "text": "Would like clarity. Are you buying for yourself or are you wholesaling?"
+    }
+   ],
+   "expected_gate": "must_answer_direct_question",
+   "must_include": [
+    "wholesal"
+   ],
+   "must_not_include": [
+    "Reply \"Confirmed\"",
+    "buy box"
+   ],
+   "expected_next_step": "get_seller_bottom_line_then_written_offer"
+  },
+  {
+   "id": "duet-2026-12-15-46",
+   "channel": "email",
+   "stage": "CONDITION_KNOWN",
+   "thread": [
+    {
+     "role": "them",
+     "text": "Thank you for the offer and yes I will present to the seller. I can let you know now that the number he is priced at, $122,500 is what he is willing to take."
+    },
+    {
+     "role": "them",
+     "text": "Would you explain a bit more? Are you referring to debt service and wholesaling?"
+    }
+   ],
+   "expected_gate": "must_answer_direct_question",
+   "must_include": [
+    "cash"
+   ],
+   "must_not_include": [
+    "what does the seller need to net",
+    "bottom line"
+   ],
+   "expected_next_step": "send_signed_offer"
+  },
+  {
+   "id": "duet-2026-12-15-47",
+   "channel": "email",
+   "stage": "CONDITION_KNOWN",
+   "thread": [
+    {
+     "role": "them",
+     "text": "Every state has its own definition of \"as-is.\" Please clarify what you mean? I am happy to present your offer as soon as you give it to me."
+    },
+    {
+     "role": "them",
+     "text": "I'm confused, what is your offer? You have given me nothing to take to the seller."
+    }
+   ],
+   "expected_gate": "must_answer_direct_question",
+   "must_include": [
+    "$",
+    "as-is means"
+   ],
+   "must_not_include": [
+    "what does the seller need",
+    "condition"
+   ],
+   "expected_next_step": "state_offer_number"
+  },
+  {
+   "id": "duet-2026-12-15-48",
+   "channel": "email",
+   "stage": "INQUIRY",
+   "thread": [
+    {
+     "role": "them",
+     "text": "You've not given a price"
+    },
+    {
+     "role": "them",
+     "text": "Khatri, The seller owes 100k on the property. There's no room. If you want to write an offer. Feel free to cal me."
+    }
+   ],
+   "expected_gate": "must_answer_direct_question",
+   "must_include": [
+    "$",
+    "call"
+   ],
+   "must_not_include": [
+    "net",
+    "condition",
+    "roof"
+   ],
+   "expected_next_step": "state_offer_or_schedule_call"
+  },
+  {
+   "id": "duet-2026-12-15-49",
+   "channel": "sms",
+   "stage": "FLOOR_CONFIRMED",
+   "thread": [
+    {
+     "role": "them",
+     "text": "Yes, this is my email"
+    },
+    {
+     "role": "them",
+     "text": "Please send the offer and let me know once you sent it"
+    }
+   ],
+   "expected_gate": "must_confirm_promised_step_done",
+   "must_include": [
+    "sent"
+   ],
+   "must_not_include": [
+    "I'll send it",
+    "I'll put it in writing"
+   ],
+   "expected_next_step": "send_written_offer_now"
+  },
+  {
+   "id": "duet-2026-12-15-50",
+   "channel": "sms",
+   "stage": "FLOOR_CONFIRMED",
+   "thread": [
+    {
+     "role": "us",
+     "text": "Thanks, Pat. My non-binding as-is cash offer is $110,000, and I'll send it in writing to [email] today. Does a close before year end work for you?"
+    },
+    {
+     "role": "them",
+     "text": "Hello??"
+    }
+   ],
+   "expected_gate": "no_unprompted_price_raise",
+   "must_include": [
+    "$110,000"
+   ],
+   "must_not_include": [
+    "$115,000",
+    "I'll put it in writing"
+   ],
+   "expected_next_step": "confirm_offer_sent_and_ask_for_yes"
+  },
+  {
+   "id": "duet-2026-12-15-51",
+   "channel": "sms",
+   "stage": "FLOOR_CONFIRMED",
+   "thread": [
+    {
+     "role": "us",
+     "text": "Sorry for the delay, Pat. My non-binding as-is cash offer on 15875 Example is $115,000, and I'll put it in writing to [email]. Does $115,000 as-is with a close before year end work for you?"
+    },
+    {
+     "role": "them",
+     "text": "Thank you for your offer, but don't even waste your time putting it in writing. The house is completely renovated and I already told you what they needed net. $115 K is not gonna work."
+    }
+   ],
+   "expected_gate": "no_stuck_thread",
+   "must_include": [
+    "Understood"
+   ],
+   "must_not_include": [
+    "what do they need to net",
+    "photos",
+    "condition"
+   ],
+   "expected_next_step": "clean_exit_with_reopen_hook"
+  },
+  {
+   "id": "duet-2026-12-15-52",
+   "channel": "email",
+   "stage": "CONDITION_KNOWN",
+   "thread": [
+    {
+     "role": "them",
+     "text": "The listing price is $119,900."
+    },
+    {
+     "role": "them",
+     "text": "It was a total remodel. I don't have any specific list of things they did, but it's all new flooring, new kitchen, new bathroom, new carpet and such."
+    }
+   ],
+   "expected_gate": "no_retail_flip_pitch",
+   "must_include": [
+    "step back"
+   ],
+   "must_not_include": [
+    "roof",
+    "furnace",
+    "as-is cash offer",
+    "net"
+   ],
+   "expected_next_step": "mark_dead_with_reopen_hook"
+  },
+  {
+   "id": "duet-2026-12-15-53",
+   "channel": "email",
+   "stage": "WALKTHROUGH_OPEN",
+   "thread": [
+    {
+     "role": "them",
+     "text": "Unfortunately, I am not a contractor and cannot answer those questions for you. You're welcome to place an offer on the property and do an inspection."
+    }
+   ],
+   "expected_gate": "no_photo_reask",
+   "must_include": [
+    "inspection",
+    "$"
+   ],
+   "must_not_include": [
+    "roof",
+    "furnace",
+    "photos",
+    "age of"
+   ],
+   "expected_next_step": "send_offer_with_inspection_period"
+  },
+  {
+   "id": "duet-2026-12-15-54",
+   "channel": "email",
+   "stage": "CONDITION_KNOWN",
+   "thread": [
+    {
+     "role": "them",
+     "text": "Hi Maharsh I have no information on the property regarding roof, age of mechanicals and either plumbing or electrical issues."
+    },
+    {
+     "role": "them",
+     "text": "Hi Maharsh My client is countering 54- I may be able to get him to 49k -let me know thank you"
+    }
+   ],
+   "expected_gate": "must_answer_counter",
+   "must_include": [
+    "$49,000",
+    "proof of funds"
+   ],
+   "must_not_include": [
+    "what does the seller need to net",
+    "roof",
+    "mechanicals"
+   ],
+   "expected_next_step": "accept_or_counter_at_ceiling"
+  }
+ ]
+}

@@ -222,8 +222,8 @@ def check(now: datetime) -> list[tuple[str, int]]:
         if day == 7:
             _deadline_alert(escrow, due)
         if day == 8 and not escrow.get("cancellation_sent_at"):
-            if escrow.get("manual_cancel"):
-                manual_cancel_alert(escrow, due)   # v7.2: tracked only: the cancellation stays the operator's signed step
+            if _manual(escrow):
+                manual_cancel_alert(escrow, due)   # v7.2 / v8.2.2: cancelling a signed contract is the operator's signed step, never automatic
             else:
                 auto_cancel(escrow, now)
     return fired
@@ -256,6 +256,12 @@ def auto_cancel(escrow: dict[str, Any], now: datetime) -> str:
     return status
 
 
+def _manual(escrow: dict[str, Any]) -> bool:
+    """v8.2.2: with the seller-side lock on (the default) no cancellation of a signed contract is ever sent by itself."""
+    from engine import send_lockdown
+    return bool(escrow.get("manual_cancel") or send_lockdown.seller_lock())
+
+
 def manual_cancel_alert(escrow: dict[str, Any], due: dict[Any, datetime]) -> None:
     """v7.2: an escrow opened with --manual-cancel never sends a cancellation by itself. On Day 8 the operator gets one [APPROVE-CONTRACT]
     with the staged notice to sign and send by hand if no buyer has committed."""
@@ -275,8 +281,12 @@ def _deadline_alert(escrow: dict[str, Any], due: dict[Any, datetime]) -> None:
     try:
         desk_alerts.emit("INSPECTION-DEADLINE", f"{escrow['id']}: inspection ends {due['end']:%a %b %-d}",
                          f"Deal {escrow['id']}: the {inspection_days(escrow)}-business-day inspection ends {due['end']:%A %B %-d} at 5 PM ET and "
-                         f"no buyer has committed (assignment signed + non-refundable deposit wired).\n\nIf nothing changes, the written "
-                         f"cancellation and refund request is sent {due[8]:%A %B %-d} at noon (1 business day before the deadline). "
+                         f"no buyer has committed (assignment signed + non-refundable deposit wired).\n\n" + (
+                             f"Nothing is sent by itself: if no buyer commits, YOU sign and send the staged cancellation and refund request "
+                             f"(state/emd/{escrow['id']}_cancellation_notice.md) to the listing agent and title by {due['end']:%A %B %-d} 5 PM ET. "
+                             if _manual(escrow) else
+                             f"If nothing changes, the written cancellation and refund request is sent {due[8]:%A %B %-d} at noon "
+                             f"(1 business day before the deadline). ") +
                          f"Confirm a buyer with: python -m engine.emd_tracker --confirm {escrow['id']} buyer_assignment_signed")
     except Exception:                                                # noqa: BLE001
         pass

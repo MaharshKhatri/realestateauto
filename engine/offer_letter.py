@@ -23,6 +23,16 @@ WRITTEN = re.compile(
 TAPBACK = re.compile(r"(?im)^\s*(?:loved|liked|disliked|laughed at|emphasi[sz]ed|questioned|reacted\s+\S+\s+to)\s+[\"“”'‘’].*$")
 
 
+def _restatable(deal: dict, price: int) -> bool:
+    """v8.2.2 (803 Cavalier, Dec 17): the written LOI the agent asked for may restate the number we already texted or e-mailed, never one
+    they turned down (deal_ledger.rejected_prices) and never above it (offer_ladder.self_audit still checks every letter)."""
+    try:
+        rejected = deal_ledger.rejected_prices(deal)
+    except Exception:                                               # noqa: BLE001 - unreadable: no exemption
+        return False
+    return int(price) not in rejected and not any(int(price) <= r for r in rejected)
+
+
 def own_words(text) -> str:
     """The message without reaction lines (a message that is only a reaction becomes "")."""
     return TAPBACK.sub("", str(text or "")).strip()
@@ -307,7 +317,8 @@ def dispatch(key, ident, now):
             return "held"
         if money_safety.terms_problem(offer_terms_text(deal)):        # v5.8: the letter must carry both protections
             return "held"
-        if conversation.refused(conversation.may_send(row["recipient"], "email", "reply", body, deal["street"], now, mailbox=account.id)):
+        if conversation.refused(conversation.may_send(row["recipient"], "email", "reply", body, deal["street"], now, mailbox=account.id,
+                                                      restate_written=_restatable(deal, price))):
             return "held"                                             # v6.6: the person's whole history (a number they turned down, a re-ask)
         msg, mid = na.build_message(row["recipient"], subject, body, cold=False, account=account,
                                     in_reply_to=thread.get("message_id") if same_thread else None, attachments=[path])

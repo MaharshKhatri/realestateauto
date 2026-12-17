@@ -1039,6 +1039,25 @@ def _kw(account: Account | None) -> dict[str, Any]:
     return {} if account is None or account.primary else {"account": account}
 
 
+def pool_sender(now: datetime | None = None) -> Account | None:
+    """v8.2.2: a pool mailbox (never the primary) for an automated e-mail that has no thread of its own, e.g. a buyer packet: the healthy
+    one that sent the least in 24 h. None = no pool mailbox can send now (the message waits; it never falls back to the primary)."""
+    now = now or datetime.now(timezone.utc)
+    try:
+        st = load_state()
+        pool = [a for a in load_accounts() if not a.primary and not pause_active(st, now, a.id)]
+    except Exception:  # noqa: BLE001
+        return None
+    if not pool:
+        return None
+    def sent(a: Account) -> int:
+        try:
+            return mailbox_sends_24h(st, now, a.id)
+        except Exception:  # noqa: BLE001
+            return 0
+    return min(pool, key=lambda a: (sent(a), a.id))
+
+
 def acct_state(st: dict[str, Any], account_id: str) -> dict[str, Any]:
     return st.setdefault("accounts", {}).setdefault(account_id, {})
 
@@ -1207,6 +1226,10 @@ def account_cap(account: Account, st: dict[str, Any], now: datetime, *, desk_cap
             base = min(base, 15)                        # per-mailbox safety brake on any hard bounce; leaves other 10 unaffected
     if account.primary and PRIMARY_DESK_CAP is not None and desk_cap:
         base = min(base, PRIMARY_DESK_CAP)
+    if account.primary:
+        from engine import send_lockdown                     # v8.2.2: nothing automated leaves from the primary, thread replies included
+        if send_lockdown.primary_lock():
+            return 0
     return max(0, base - primary_reserved(now)) if account.primary else base
 
 
@@ -1571,6 +1594,12 @@ def send_smtp(msg: Any, account: Account | None = None) -> None:
         from engine import channel
         channel.refuse_voice_relay(msg)                            # v5.8: texts go through Telnyx only, never a Google Voice relay
         load_dotenv()
+        from engine import send_lockdown                           # v8.2.2: the primary and the seller side of signed deals are operator-only
+        why = send_lockdown.smtp_block(msg, primary=account is None or bool(getattr(account, "primary", False)))
+        if why:
+            exc = DispatchBlocked(why)
+            exc.smtp_phase = "connect"                             # type: ignore[attr-defined]
+            raise exc
         user, password = (account.user, account.password) if account else mail.primary_credentials()
         smtp = None
         try:
@@ -5301,7 +5330,7 @@ def send_agent_network_checkins(now: datetime | None = None, *, dry: bool = Fals
     if dry or not due:
         return out
     st = load_state()
-    accts = [a for a in load_accounts() if not pause_active(st, now_dt, a.id)]
+    accts = [a for a in load_accounts() if not pause_active(st, now_dt, a.id) and not a.primary]   # v8.2.2: never from the primary
     if not accts:
         return {**out, "skipped": len(due)}
     acct = accts[0]
