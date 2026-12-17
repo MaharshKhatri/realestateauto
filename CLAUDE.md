@@ -3661,6 +3661,14 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   ones not deferred as often. Each history logs "history <mailbox> N msgs N searches N.Ns thrid=y|n [deferred]". The SMS-pack replay
   never scores an unfilled "{placeholder}" expectation.
 
+- **v8.2.7 batched thread bodies, one read per Gmail thread, 2026-12-17** (`tests/test_v827_thread_batch_and_cache.py`): v8.2.6 still answered 0
+  (4:23 and 4:31 PM passes: read 41, matched 20, 22 deferred). One 29-message primary thread took ~90 s per read (29 one-at-a-time 256 KB body
+  fetches), three new messages in that one thread each read it again, and the 20 messages the pass never reached were counted as deferred like
+  the slow ones, so the order never changed. Now `fetch_partial` reads a thread's bodies `BODY_BATCH` UIDs per round trip (a UID the answer
+  leaves out is fetched alone; `THREAD_BATCH_FETCH`); `GmailIO.thrid_cache` / `thrid_failed` (`THRID_CACHE`) read each Gmail thread once per
+  pass for every new message in it, and a thread that ran out of time defers its other messages at once; `record_deferred(started=)`
+  (`DEFER_STARTED_ONLY`, `GmailIO.history_started`) counts only messages whose history read began. The history log adds " cached".
+
 ## Coding standards
 
 - **No placeholders, mock data or TODO stubs in shipped code.** Every scraper is tested live from
