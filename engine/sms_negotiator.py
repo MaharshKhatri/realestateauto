@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 
+from engine import send_lockdown
 from engine import fact_ledger, walkthrough_policy
 from engine import text_rules
 from engine import (
@@ -87,6 +88,7 @@ REDRAFT = True                                                   # v6.8: a refus
 ANCHOR_AFTER_CONFIRM = True                                      # v8.1.1: a buyer's "Confirmed" + follow-ups stay on the deal we pitched
 HONEST_BUYER_PRICE = True                                        # v8.1.1: buyer texts carry our real target price, never a fake spread
 ANCHOR_DAYS = 14
+CONFIRM_ROUTES_BUYER = True   # v8.2.2: a "Confirmed" answering our Confirmed ask always takes the buyer path
 _UNDER_CONTRACT_CLAIM = re.compile(r"(?<!not )(?<!not yet )\bunder\s+contract\b", re.I)
 _DONT_KNOW_PRICE = re.compile(
     r"\b(?:don'?t|do\s+not|not\s+sure|unsure)\b[^.?!]{0,25}\b(?:what|how\s+much)\b[^.?!]{0,25}\b(?:asking|charging|want(?:ing)?)\b",
@@ -201,6 +203,31 @@ def _anchor_deals(phone, to_phone, history, deals, linked, received_at) -> list[
     hot = [dt for dt in pool if buyer_targets.signed(dt[0]) or dt[0].get("stage") == "BUYER_HUNT"]
     rest = sorted((dt for dt in pool if dt not in hot), key=lambda dt: dt[1], reverse=True)
     return [d for d, _ in sorted(hot, key=lambda dt: dt[1], reverse=True) + rest]
+
+
+SHOWING_LINES = True   # v8.2.2: a pinned deal's showing disclosure goes in buyer text replies (once, and whenever they ask about access)
+_SHOWING = re.compile(r"\b(?:supra|showings?|walk(?:through|[- ]?thru| it)?|lockbox|access|tour|see (?:it|the (?:house|property|inside)))\b", re.I)
+
+
+def showing_line(deal, phone, inbound=""):
+    """The deal's showing disclosure (set with scripts/pin_buyer_price.py --disclosure) for a buyer text reply, or "". It goes the first
+    time we answer this buyer on the deal and again whenever their text asks how to get in. Never a line that has the operator attending."""
+    if not SHOWING_LINES or not isinstance(deal, dict):
+        return ""
+    line = next((x for x in ledger.buyer_disclosures(deal) if re.search(r"(?i)\bsupra\b|\bshowings?\b|walkthrough", x)), "")
+    if not line or text_rules.in_person_problem(line) or walkthrough_policy.problems(line):
+        return ""
+    row = (deal.get("buyers") or {}).get(phone) or {}
+    if row.get("showing_line_at") and not _SHOWING.search(inbound or ""):
+        return ""
+    try:
+        with desk_state.edit(ledger.path(), {"deals": {}}) as doc:
+            d = doc["deals"].get(deal.get("id") or "")
+            if d is not None:
+                d.setdefault("buyers", {}).setdefault(phone, {"contact": phone})["showing_line_at"] = datetime.now(timezone.utc).isoformat()
+    except Exception:                                                # noqa: BLE001 - the line still goes
+        pass
+    return line
 
 
 def _unanswered_direct(inbound, body):
@@ -1567,17 +1594,29 @@ def _packet(gateway, message, deal_id, email):
             if not unlocked:
                 text += (' Reply "Confirmed" that you will work through me and not contact the seller or listing agent directly, '
                          "and I'll send the address and full photos.")
+            extra = [x for x in ledger.buyer_disclosures(deal) if x[:40].casefold() not in text.casefold()]
+            if extra:                                               # v8.2.2: the deal's pinned disclosures (showings, condition) ride along
+                text += "\n\n" + "\n".join(extra)
+            from engine import contract_blast
+            text = contract_blast.scrub_buyer_deadline(text, deal, deal_id)
             try:
                 outreach_policy.anti_circumvention_guard(text, deal, buyer if unlocked else {})
                 body = text + "\n\nMaharsh"
             except ValueError:                                      # the guard refused the snapshot: the attachments still go
                 LOGGER.warning("sms: packet snapshot refused by the property guard")
-        msg, _ = na.build_message(email, "Property details you requested" if unlocked else "Deal snapshot you asked for",
-                                  body, cold=False, attachments=files)
+        acct = na.pool_sender(gateway.clock())                      # v8.2.2: a buyer packet never leaves from the primary
+        if acct is None and send_lockdown.primary_lock():
+            raise na.DispatchBlocked("no pool mailbox can send now: the packet waits (never from the primary)")
+        subject = "Property details you requested" if unlocked else "Deal snapshot you asked for"
+        msg, _ = (na.build_message(email, subject, body, cold=False, attachments=files) if acct is None
+                  else na.build_message(email, subject, body, cold=False, attachments=files, account=acct))
         msg.replace_header("Message-ID", f"<{key}@khatriacquisitions.com>")
         with na.dispatch_guard(email, gateway.clock()):
             if not gateway.ledger.is_suppressed(phone):
-                na.send_smtp(msg)
+                if acct is None:                                    # the primary lock is off (older setups): the old call
+                    na.send_smtp(msg)
+                else:
+                    na.send_smtp(msg, account=acct)
     except Exception as exc:
         if na.classify_send_failure(exc) != "ambiguous":
             with transport.db(gateway.config.state_dir) as con:
@@ -1690,6 +1729,12 @@ def handle(gateway, envelope):
     trace: dict = {}
     try:
         return _handle(gateway, envelope, trace)
+    except Exception as exc:
+        # v8.2.2: a crash used to reach the operator as "no deal matched ... no reply needed" (Dec 17: a buyer's "Confirmed").
+        # Say what broke; the handoff is marked failed and retried, and the redraft sweep re-opens it once.
+        trace["why"] = f"error {type(exc).__name__} while drafting: the desk retries it; answer by hand if nothing goes"
+        trace.setdefault("role", "buyer" if ledger.accepts_terms(str(envelope.get("text") or "")) else "")
+        raise
     finally:
         if trace.get("mail"):
             mail_inbound(envelope, trace)
@@ -1844,6 +1889,11 @@ def _handle(gateway, envelope, trace):
         chosen = None
         buyer = next((row for row in brain.registry() if ledger.digits(row.get("phone")) == phone), None)
         is_buyer = buyer is not None or any(x["role"] == "buyer" for x in links)
+        if (CONFIRM_ROUTES_BUYER and not is_buyer and not by_property and ledger.accepts_terms(message.text)
+                and _anchor_deals(phone, message.to_phone, history, deals, {x["deal"] for x in links}, message.received_at)):
+            # v8.2.2: "Confirmed" to our own note that asked for it is a buyer's answer, even when the registry / links miss the
+            # number or it is also an agent's phone on another deal: never the seller branch, never "which property?"
+            is_buyer = True
         if text_rules.polite_pass(message.text):                   # v8.1: a polite pass = PASSED_THIS_DEAL, zero reply, no alert
             passed = record_polite_pass(message, buyer, links, sellers, by_property, is_buyer, gateway)
             trace.update(mail=False, deal=passed or "", role="buyer" if is_buyer else "seller",
@@ -1852,6 +1902,7 @@ def _handle(gateway, envelope, trace):
         if len(by_property) == 1 or len(sellers) == 1 and not is_buyer:
             selected = chosen = (by_property or sellers)[0]
             if selected.get("state") in transport.sourcing.SMS_BARRED_STATES:
+                trace.update(deal=selected["id"], role="seller", why=f"{selected.get('state')} is a no-text state: answer by e-mail")
                 return
             reply, facts = _seller(message, selected["id"], history)
             send_seller_net_alert(selected["id"])               # v5.6: outside the ledger lock
@@ -1929,6 +1980,14 @@ def _handle(gateway, envelope, trace):
         if not body:
             trace["why"] = "every drafted answer was refused by the copy checks"
             return
+        if is_buyer and reply.deal_id and (line := showing_line(ledger.doc()["deals"].get(reply.deal_id, {}), phone, message.text)):
+            body = f"{body.rstrip()} {line}"                       # v8.2.2: how buyers get in (never the operator attending)
+        if is_buyer and reply.deal_id:
+            from engine import contract_blast
+            body = contract_blast.scrub_buyer_deadline(body, ledger.doc()["deals"].get(reply.deal_id, {}), reply.deal_id)
+            if not body.strip():
+                trace["why"] = "the only drafted text named the inspection deadline (never in buyer copy): answer by hand"
+                return
         from engine.sms_gateway import SMSDuplicate
         try:
             status, provider_id = transport.send_reply(gateway, message, body, key=key)
@@ -1964,6 +2023,15 @@ def _handle(gateway, envelope, trace):
         if reply.request_booking or reply.confirm_booking:
             _booking(gateway, message, reply)
         if reply.packet_email and not getattr(reply, "packet_first", False):
-            _packet(gateway, message, reply.deal_id, str(reply.packet_email).lower())
+            try:                                                    # v8.2.2: a packet that can't go never drops the text
+                _packet(gateway, message, reply.deal_id, str(reply.packet_email).lower())
+            except Exception as exc:                                # noqa: BLE001
+                LOGGER.warning("sms: packet e-mail failed (%s)", type(exc).__name__)
+                try:
+                    desk_alerts.emit("PACKET-NEEDED", str(reply.deal_id),
+                                     f"The packet for a buyer (...{message.from_phone[-4:]}) on deal {reply.deal_id} could not be sent "
+                                     f"({type(exc).__name__}). Send the photos and deal sheet by hand.")
+                except Exception:                                   # noqa: BLE001
+                    LOGGER.warning("sms: PACKET-NEEDED alert failed")
         if is_buyer:
             brain.handoff_contract(reply.deal_id, phone, gateway.clock())

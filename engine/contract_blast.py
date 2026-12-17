@@ -54,6 +54,53 @@ FORBIDDEN = re.compile(r"\b(?:cancel\w*|terminat\w*|back(?:ing)? out|walk(?:ing)
                        r"window|cutoff|cut-off|ends?|expires?)|due diligence|contingenc\w*)\b", re.I)
 
 
+BUYER_DEADLINE_SCRUB = True     # v8.2.2: buyer copy on a signed deal never names our inspection deadline (operator rule, Dec 17)
+_SENTENCE = re.compile(r"[^.!?\n]+[.!?]?")
+
+
+def inspection_dates(deal: dict[str, Any], deal_id: str = "") -> list[str]:
+    """The spellings of this deal's inspection deadline ("Dec 23", "December 23", "12/23"): from its escrow, else nothing."""
+    try:
+        from engine import emd_tracker
+        rows = emd_tracker.load().get("active_escrows") or []
+        key = deal_id or str(deal.get("id") or "")
+        street = str(deal.get("street") or "").casefold()
+        for e in rows:
+            if not isinstance(e, dict) or not e.get("effective_date"):
+                continue
+            if (key and key in (str(e.get("id") or ""), str(e.get("deal") or ""))) or (street and street == str(e.get("street") or "").casefold()):
+                end = emd_tracker.deadlines(e["effective_date"], emd_tracker.inspection_days(e))["end"]
+                return [f"{end:%b} {end.day}", f"{end:%B} {end.day}", f"{end.month}/{end.day}"]
+    except Exception:                                               # noqa: BLE001 - no escrow on file: the wording rule still applies
+        LOGGER.debug("contract_blast: no inspection date for the scrub")
+    return []
+
+
+def scrub_buyer_deadline(text: str, deal: dict[str, Any], deal_id: str = "") -> str:
+    """v8.2.2: drop every sentence of a buyer-facing message that names the inspection window / deadline, a cancellation, or the deal's
+    inspection end date. Urgency to buyers is the closing cutoff and the offers deadline only (the deal's own disclosure lines)."""
+    if not BUYER_DEADLINE_SCRUB or not text:
+        return text
+    try:
+        from engine import send_lockdown
+        if not send_lockdown.signed_deal(deal or {}):                # only a signed deal has an inspection deadline to protect
+            return text
+    except Exception:                                               # noqa: BLE001 - can't tell: scrub (removing a sentence is safe)
+        pass
+    dates = inspection_dates(deal or {}, deal_id)
+    date_re = re.compile(r"\b(?:" + "|".join(re.escape(d) for d in dates) + r")\b", re.I) if dates else None
+    out = []
+    for line in str(text).split("\n"):
+        kept = [s for s in _SENTENCE.findall(line)
+                if not (FORBIDDEN.search(s) or re.search(r"\binspection\b[^.!?]*\b(?:deadline|ends?|by)\b", s, re.I)
+                        or (date_re and date_re.search(s)))]
+        new = "".join(kept).strip() if kept != _SENTENCE.findall(line) else line
+        if line.strip() and not new:
+            continue
+        out.append(new)
+    return "\n".join(out)
+
+
 def _start() -> datetime:
     raw = os.environ.get("CONTRACT_BLAST_START", "2026-12-14T08:30")
     try:

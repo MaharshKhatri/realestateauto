@@ -300,7 +300,16 @@ def stored_safe(dest):
         return False
 
 
-def cold_send_block(dest, state, now, *, metro=False, hunt=False, stored_verdict=""):
+CATCH_ALL_GMAIL = True      # v8.2.2: a catch-all buyer address goes from a Gmail pool mailbox (never blocked, never a Workspace seat)
+CATCH_ALL_NEEDS_GMAIL = "catch_all_needs_gmail_pool"
+
+
+def gmail_pool(account) -> bool:
+    na = _na()
+    return bool(account) and not getattr(account, "primary", False) and account.id != "primary" and not na.is_workspace(account)
+
+
+def cold_send_block(dest, state, now, *, metro=False, hunt=False, stored_verdict="", account=None):
     """The cold-mail send-time checks every buyer pitch passes (v5.6): the global stop list, the deliverability shield
     (role / relay / risky domains), a dead domain in DNS, the address verifier, and the metro share of cold slots."""
     from engine import cold_guard
@@ -316,7 +325,13 @@ def cold_send_block(dest, state, now, *, metro=False, hunt=False, stored_verdict
         # v6.8: a verifier that can't answer right now (credits out, provider down) is not a "no": a buyer whose address was verified
         # SAFE when they were added still gets the pitch. An INVALID / risky verdict always stops it.
         unsure = str(verdict).upper() in {"UNVERIFIED_FAIL_CLOSED", "UNCERTAIN", "UNKNOWN", ""}
-        if not (unsure and (str(stored_verdict).upper().startswith("SAFE") or stored_safe(dest))):
+        catch_all = CATCH_ALL_GMAIL and str(verdict).upper().startswith("CATCH_ALL")
+        if catch_all:                                                 # operator rule: catch-all = Gmail pools only, never parked
+            if account is None:
+                return "recipient_not_verified:" + str(verdict)[:24]   # a caller that hasn't picked a mailbox: unchanged
+            if not gmail_pool(account):
+                return CATCH_ALL_NEEDS_GMAIL
+        elif not (unsure and (str(stored_verdict).upper().startswith("SAFE") or stored_safe(dest))):
             return "recipient_not_verified:" + str(verdict)[:24]
     if metro and not hunt and (why := metro_share_block(state, now)):     # v6.2c-2: a hunting deal's pitches skip the 1-in-3 share
         return why
@@ -443,8 +458,17 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False, hunting_only
             if cold:
                 note_skip(key, aid, "no_pool_mailbox" if not choices else "mailbox_cap_or_gap", now)
             continue
-        if cold and (why := cold_send_block(dest, state, now, metro=a["kind"] == "metro_pitch", hunt=hunt_pitch or prewarm,
-                                            stored_verdict=(b or {}).get("email_verdict") or "")):
+        why = cold and cold_send_block(dest, state, now, metro=a["kind"] == "metro_pitch", hunt=hunt_pitch or prewarm,
+                                       stored_verdict=(b or {}).get("email_verdict") or "", account=account)
+        if why == CATCH_ALL_NEEDS_GMAIL:                              # v8.2.2: move a catch-all address to a Gmail pool mailbox with room
+            alt = next((x for x in sorted(accounts, key=lambda acct: used.get(acct.id, 0)/max(1, caps.get(acct.id, 1)))
+                        if gmail_pool(x) and _can(x) and not na.daily_cap_block(x, state, now)), None)
+            if alt is not None:
+                account, rolled, why = alt, True, ""
+            else:
+                note_skip(key, aid, "catch_all_waits_gmail_pool", now)
+                continue
+        if why:
             code = why.split(":")[0] if why.startswith(("risky", "dead")) else why
             if code in PERMANENT_SKIPS:
                 retire(key, aid, code, now)                 # never sendable: off the pending lane (the next buyer takes the slot)
@@ -465,6 +489,9 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False, hunting_only
                 body, subject = sms_transport.canonical_price_text(body, d), sms_transport.canonical_price_text(subject, d)
         if not seller and a.get("kind") in ("pitch", "metro_pitch", "price_update"):
             body = with_disclosures(body, d, na.hc.OPT_OUT_LINE)       # v8.2: the deal's buyer disclosures ride in every pitch
+        if not seller:
+            from engine import contract_blast
+            body = contract_blast.scrub_buyer_deadline(body, d, key)   # v8.2.2: never our inspection deadline in buyer copy
         if not cold and not subject.lower().startswith("re:"):
             subject = "Re: " + subject
         if not seller:

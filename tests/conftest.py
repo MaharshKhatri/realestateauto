@@ -896,3 +896,34 @@ V82_SWITCHES: list[tuple[str, str, object]] = [
     ("engine.sms_transport", "CARRIER_REJECT", {"40002", "40300", "40008", "40012", "40003"}),
     ("scripts.national_autopilot", "BUYER_PITCHES_HOLD_SELLERS", False),
 ]
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _pre_v822_defaults(request):
+    """v8.2.2: the primary / seller-side send lockdown, 1-segment cold buyer texts and cold-text pacing, and "Confirmed" always taking the
+    buyer path. Older fixtures run with them off (they send from the primary and to invented agents of signed deals on purpose);
+    tests/test_v822_* run the new rules."""
+    mod_name = request.module.__name__.rpartition(".")[2]
+    if mod_name.startswith("test_v822_"):
+        yield
+        return
+    import importlib
+    mp = pytest.MonkeyPatch()
+    mp.setenv("SELLER_SIDE_LOCK", "off")
+    mp.setenv("PRIMARY_AUTOMATED_LOCK", "off")
+    for module, name, value in V822_SWITCHES:
+        mp.setattr(importlib.import_module(module), name, value)
+    importlib.import_module("engine.send_lockdown").reset()
+    yield
+    mp.undo()
+
+
+V822_SWITCHES: list[tuple[str, str, object]] = [
+    ("engine.sms_transport", "COLD_COPY", False),
+    ("engine.sms_transport", "COLD_PACING", False),
+    ("engine.sms_negotiator", "CONFIRM_ROUTES_BUYER", False),
+    ("engine.desk_dispatch", "CATCH_ALL_GMAIL", False),
+    ("engine.contract_blast", "BUYER_DEADLINE_SCRUB", False),
+    ("engine.listing_intel", "ACTIVE_ONLY", False),
+    ("engine.sms_transport", "SPAM_HOLD", False),
+]

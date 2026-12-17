@@ -100,6 +100,10 @@ class SMSHumanHandoff(SMSPermissionError):
     """v8.1.1: the texter asked for a person: only the operator's own texts go to this number until it is released."""
 
 
+class SMSSellerLocked(SMSPermissionError):
+    """v8.2.2: the listing agent, seller or title company of a signed / accepted deal: only the operator's own texts go."""
+
+
 class SMSDuplicate(SMSError):
     """v6.2 step 3a: the same body to the same number inside 24 h, or a second unprompted text to one number inside 24 h."""
 
@@ -1849,6 +1853,9 @@ class SMSGateway:
         from engine import sms_handoff                             # v8.1.1: a texter who asked for a person gets only the operator's texts
         if sms_handoff.ENABLED and not sms_handoff.operator_key(key) and sms_handoff.halted(contact.phone):
             raise SMSHumanHandoff("human handoff: automated texts to this number are halted")
+        from engine import send_lockdown                           # v8.2.2: the seller side of a signed deal is the operator's
+        if why := send_lockdown.sms_block(contact.phone, key):
+            raise SMSSellerLocked(why)
         from engine import number_screen                           # v8.1.1: no text reaches Telnyx for a number it would refuse (40021)
         if number_screen.SCREEN and (why := number_screen.check(self, contact.phone, now, reply=reply_to is not None)):
             raise SMSNonMobile(why)
@@ -2215,6 +2222,13 @@ def _telnyx_inbound(event: Mapping[str, Any], *, now: datetime) -> InboundMessag
     )
     received_raw = payload.get("received_at") or data.get("occurred_at")
     received_at = parse_datetime(received_raw) if received_raw else now
+    try:
+        normalize_phone(sender), normalize_phone(recipient)
+    except ValueError:
+        # v8.2.2 (Dec 17 12:16 PM: a text from short code 61678 made the webhook answer 500): a short code / malformed number is a
+        # carrier or vendor notice, never a person to answer. Acknowledge it and drop it.
+        LOGGER.info("SMS inbound from a non-dialable sender (%s chars): ignored", len(str(sender)))
+        return None
     return InboundMessage(
         provider="telnyx",
         event_id=str(data.get("id") or payload.get("id") or ""),

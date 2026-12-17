@@ -70,6 +70,7 @@ BUYER_PITCHES_PER_DAY = 2          # v6.8: a cash buyer may hear about two diffe
 BUYER_CHECKIN_GAP = timedelta(days=6)   # v7.1: a relationship check-in ("what are you buying now?") at most weekly ...
 BUYER_CHECKIN_UNANSWERED = 3            # ... and never a 4th in a row with no reply (engine/buyer_relationships rests them 90 days)
 EXCLUDED_KINDS = frozenset({"alert"})
+RESTATE_WRITTEN = True          # v8.2.2: an LOI the agent asked for may restate the number already sent (not repeat_number)
 CORRECTION_GAP = timedelta(days=7)
 
 
@@ -641,7 +642,8 @@ def _et_day(t: datetime) -> Any:
 
 def may_send(contact: Any, channel: str, kind: str, body: str = "", property: str = "", now: datetime | None = None, *,
              mailbox: str = "", human: bool = False, healthy_mailboxes: Iterable[str] | None = None, extra_contacts: Iterable[Any] = (),
-             canonical: str = "", their_channel_ok: bool = True, record_refusal: bool = True) -> Decision:
+             canonical: str = "", their_channel_ok: bool = True, record_refusal: bool = True,
+             restate_written: bool = False) -> Decision:
     """RULES (v6.6 Part B), in order; the first that fails is the reason:
        12 annoyed: their latest message is annoyed -> one salvage reply ever, nothing else
         1 ball: they wrote last (any channel, any mailbox) -> only an answer to it (reply / salvage)
@@ -673,7 +675,8 @@ def may_send(contact: Any, channel: str, kind: str, body: str = "", property: st
             if quiet and not is_answer:
                 decision = Decision(False, "salvage_quiet_60d", _parse(row["ts"]) + HOPELESS_QUIET)
             else:
-                decision = _decide(ps, channel, kind, body, prop_key(property, canonical), now, mailbox, healthy_mailboxes, salvaged)
+                decision = _decide(ps, channel, kind, body, prop_key(property, canonical), now, mailbox, healthy_mailboxes, salvaged,
+                                   restate_written=restate_written)
             if not decision.ok and record_refusal:
                 reason = decision.reason.split(":")[0]
                 # v8.2 (Dec 16: 24,049 refusal rows in 24 h, 218 distinct): the same refusal is written once an hour, not every cycle
@@ -751,7 +754,7 @@ def _is_warm_buyer_deal(prop: str) -> bool:
 
 
 def _decide(ps: PersonState, channel: str, kind: str, body: str, prop: str, now: datetime, mailbox: str,
-            healthy: Iterable[str] | None, salvaged: bool) -> Decision:
+            healthy: Iterable[str] | None, salvaged: bool, *, restate_written: bool = False) -> Decision:
     if not ps.events:
         return _body_rules(ps, kind, body, prop, now, engaged=False)
     is_answer = kind in ANSWER_KINDS or (kind in ("auto", "") and ps.ball == "them")
@@ -844,12 +847,23 @@ def _decide(ps: PersonState, channel: str, kind: str, body: str, prop: str, now:
                  and (not is_answer or not prop or not e["property"] or e["property"] == prop)
                  for e in ps.outbound):
         return Decision(False, "duplicate_body")
+    standing = last_number_sent(ps, prop) if (RESTATE_WRITTEN and restate_written) else None
     for n in dollar_amounts(body):
+        if standing is not None and n == standing:
+            continue                                # v8.2.2: the written letter they asked for restates the number already on the table
         sent = [e["_ts"] for e in ps.outbound if n in e["numbers"] and (not prop or not e["property"] or e["property"] == prop)]
         if sent and any(i["_ts"] > max(sent) for i in ps.inbound) and not re.search(
                 r"\b(?:what (?:was|is) your offer|remind me|resend|send (?:it )?again)\b", " ".join(q for q in ps.last_in["questions"]) if ps.last_in else "", re.I):
             return Decision(False, f"repeat_number:{n}")
     return _body_rules(ps, kind, body, prop, now, engaged=ps.replied_ever)
+
+
+def last_number_sent(ps: PersonState, prop: str) -> int | None:
+    """v8.2.2: the highest figure in our latest outbound message on this property that named one (the offer on the table)."""
+    rows = [e for e in ps.outbound if e["numbers"] and (not prop or not e["property"] or e["property"] == prop)]
+    if not rows:
+        return None
+    return max(max(rows, key=lambda e: e["_ts"])["numbers"])
 
 
 def _body_rules(ps: PersonState, kind: str, body: str, prop: str, now: datetime, *, engaged: bool) -> Decision:

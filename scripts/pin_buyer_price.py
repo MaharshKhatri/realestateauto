@@ -46,9 +46,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--clear", action="store_true")
     ap.add_argument("--require-commitment", choices=["on", "off"], default="",
                     help="strict buyer verification: no seller-side number until a buyer committed in writing with proof of funds")
+    ap.add_argument("--cold-area", default="", help='v8.2.2: area words for short cold texts, e.g. "North Linden (43211)" (never a street)')
+    ap.add_argument("--cold-kind", default="", help='v8.2.2: what it is in a cold text, e.g. "rental" (default "house")')
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
-    if not args.clear and args.price <= 0 and not args.require_commitment:
+    if re.search(r"\b\d{2,6}\s+[A-Za-z]", args.cold_area or ""):
+        print("error: --cold-area is a neighborhood / city (and ZIP), never a street address")
+        return 2
+    cold_only = bool(args.cold_area or args.cold_kind) and args.price <= 0 and not args.clear and not args.require_commitment
+    if not args.clear and args.price <= 0 and not args.require_commitment and not cold_only:
         print("error: --price must be a positive whole dollar figure (or --clear)")
         return 2
     keys = match(deal_ledger.doc().get("deals") or {}, args.street, args.state)
@@ -61,6 +67,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     with desk_state.edit(deal_ledger.path(), {"deals": {}}) as doc:
         row = doc["deals"][key]
+        if args.cold_area:
+            row["cold_area"] = args.cold_area.strip()
+        if args.cold_kind:
+            row["cold_kind"] = args.cold_kind.strip()
+        if cold_only:
+            print(f"ok: deal {key} cold area / kind set")
+            return 0
         if args.require_commitment:
             row["require_buyer_commitment"] = args.require_commitment == "on"
             print(f"ok: deal {key} require_buyer_commitment={row['require_buyer_commitment']}")

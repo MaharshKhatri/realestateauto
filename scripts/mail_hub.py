@@ -204,7 +204,9 @@ def cmd_reply(args: argparse.Namespace) -> int:
     body = finalize_body(_read_body(args.body_file), state=((rec or {}).get("state") or ""), account=acct)
     if args.send_at:
         when = parse_send_at(args.send_at)
-        res = an.send_reply(inb, body, io=io, st=st, idx=idx, now=when, auto=False, dry_run=True, state=(rec or {}).get("state"))
+        from engine import send_lockdown
+        with send_lockdown.operator():
+            res = an.send_reply(inb, body, io=io, st=st, idx=idx, now=when, auto=False, dry_run=True, state=(rec or {}).get("state"))
         print(f"SCHEDULE from {args.mailbox} to {res.to} for {args.send_at} ET\nSubject: {res.subject}\n\n{res.body}\n")
         hard = [p for p in res.problems if not any(t in p for t in an.TIMING)]
         for w in res.warnings:
@@ -218,7 +220,9 @@ def cmd_reply(args: argparse.Namespace) -> int:
         entry = an.schedule_reply(inb, res.body, when, note="mail_hub --send-at")
         print(f"SCHEDULED as #{entry['id']}: the daemon sends it on its first pass at or after {args.send_at} ET (gates are re-run then: window, 3-minute gap, do-not-contact, state gate).")
         return 0
-    res = an.send_reply(inb, body, io=io, st=st, idx=idx, now=datetime.now(timezone.utc), auto=False, dry_run=args.dry_run, state=(rec or {}).get("state"))
+    from engine import send_lockdown
+    with send_lockdown.operator():                        # v8.2.2: the operator's own reply passes the send lockdown
+        res = an.send_reply(inb, body, io=io, st=st, idx=idx, now=datetime.now(timezone.utc), auto=False, dry_run=args.dry_run, state=(rec or {}).get("state"))
     print(f"{'DRY RUN' if args.dry_run else 'REPLY'} from {args.mailbox} to {res.to}\nSubject: {res.subject}\nThread: {inb.thread_root}\n\n{res.body}\n")
     for w in res.warnings:
         print(f"WARNING: {w}")
@@ -374,7 +378,9 @@ def cmd_approvals(args: argparse.Namespace) -> int:
             raise SystemExit(f"#{ident} ({item['scenario']}) has no reply drafted; edit it first (--approvals edit {ident} --body-file F) or reject it")
         na_, st, idx, io = _ctx()
         inb = an.inbound_from_approval(item)
-        res = an.send_reply(inb, item["body"], io=io, st=st, idx=idx, now=datetime.now(timezone.utc), auto=False, dry_run=args.dry_run, scenario=item["scenario"], state=item.get("state"))
+        from engine import send_lockdown
+        with send_lockdown.operator():                    # v8.2.2: an approval the operator sends passes the lockdown
+            res = an.send_reply(inb, item["body"], io=io, st=st, idx=idx, now=datetime.now(timezone.utc), auto=False, dry_run=args.dry_run, scenario=item["scenario"], state=item.get("state"))
         print(f"{'DRY RUN' if args.dry_run else 'SEND'} #{ident} from {item['mailbox']} to {res.to}\nSubject: {res.subject}\n\n{res.body}\n")
         for w in res.warnings:
             print(f"WARNING: {w}")

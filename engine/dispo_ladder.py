@@ -26,6 +26,8 @@ Nothing here signs, sends a contract, cancels a contract, or touches the seller-
 """
 from __future__ import annotations
 
+import re
+
 import logging
 import math
 import os
@@ -153,6 +155,27 @@ def confirmed_buyers(deal: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
             if isinstance(b, dict) and b.get("anti_circumvention_confirmed") and not b.get("withdrawn") and not _amount(b.get("committed_price"))]
 
 
+def unique_confirmed(deal: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """v8.2.2 (Dec 17 [DEAL-AT-RISK] listed one buyer three times: e-mail row, phone row, company row): one entry per person / company,
+    by company key, any shared e-mail / phone, or the same person's name."""
+    from engine import deal_routing
+    out: list[tuple[str, dict[str, Any]]] = []
+    seen: set[str] = set()
+    for who, b in confirmed_buyers(deal):
+        row = {**b, "contact": who}
+        keys = {deal_routing.buyer_key(row)} | deal_routing.contacts(row)
+        name = re.sub(r"[^a-z]", "", str(b.get("name") or "").lower())
+        if len(name) >= 4:
+            keys.add("nm:" + name)
+        keys.discard("")
+        if keys & seen:
+            seen |= keys
+            continue
+        seen |= keys
+        out.append((who, b))
+    return out
+
+
 def committed(deal: dict[str, Any]) -> bool:
     return bool(deal_ledger.best_buyer_number(deal))
 
@@ -180,8 +203,8 @@ def at_risk_body(key: str, deal: dict[str, Any], *, contract: int, price: int, d
         cov = buyer_first.coverage(key, deal, datetime.now(timezone.utc))
     except Exception:                                                # noqa: BLE001
         cov = {}
-    confirmed = confirmed_buyers(deal)
-    names = ", ".join(str(b.get("name") or who) for who, b in confirmed[:6]) or "none yet"
+    confirmed = unique_confirmed(deal)
+    names = ", ".join(dict.fromkeys(str(b.get("name") or who) for who, b in confirmed[:6])) or "none yet"
     label = ", ".join(str(deal.get(k)) for k in ("street", "city", "state") if deal.get(k)) or key
     lines = [
         f"{label}: {days} business day(s) left in the inspection period"
@@ -244,10 +267,14 @@ def ladder_pass(now: datetime, *, send: bool = True) -> dict[str, int]:
                 row["dispo_ladder"] = {"start": start, "floor": floor, "price": target, "days_left": days, "at": now.isoformat()}
                 row["buyer_price"] = target
                 if stepped and _marketing(row) == "allowed":
+                    sent_to: set[str] = set()
                     for who, b in confirmed_buyers(row):
                         if "@" not in str(who) and not b.get("email"):
                             continue
                         to = str(b.get("email") or who)
+                        if to.strip().lower() in sent_to:           # v8.2.2: one price update per address
+                            continue
+                        sent_to.add(to.strip().lower())
                         deal_ledger.enqueue(row, "price_update", to, update_body(row, b.get("name"), target, end), f"dispo:{target}", lane=-1)
                         out["updates_staged"] += 1
             out["stepped"] += int(stepped)

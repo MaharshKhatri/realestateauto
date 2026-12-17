@@ -1330,6 +1330,9 @@ def check_reply(inb: Inbound, body: str, *, rec: dict[str, Any] | None, io: Any,
         bad.append("not a human e-mail thread (Voice text, bounce, automatic or our own message): no e-mail reply")
     if rec is None:
         bad.append("the sender is not someone we wrote to (no matching record): replies go only to known recipients")
+    from engine import send_lockdown        # v8.2.2: the primary and the seller side of signed deals are operator-only (operator sends run in operator())
+    if lock := send_lockdown.email_block([inb.sender, *inb.cc], primary=bool(getattr(acct, "primary", False) or inb.mailbox == "primary")):
+        bad.append(lock)
     to = inb.sender
     if stopped(st, to):
         bad.append("the address is on the do-not-contact list")
@@ -2201,16 +2204,19 @@ def run_scheduled(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[s
                 io.mail_self(f"[SCHEDULED-HELD] reply #{item['id']} not sent: a newer message arrived",
                              f"The reply you scheduled for {item.get('subject')} ({inb.mailbox}) was NOT sent because {inb.sender} wrote again first. Read it and decide.")
             continue
-        res = send_reply(
-            inb, item["body"], io=io, st=st_main, idx=idx, now=now,
-            auto=bool(item.get("auto")),
-            scenario=str(item.get("scenario") or "SCHEDULED_MANUAL"),
-            subject=item.get("subject") if item.get("source_mid") and not item.get("message_id") else None,
-            price_ok=bool(item.get("price_ok")),
-            unlocked=tuple(item.get("unlocked") or ()),
-            rec_override=item.get("rec"),
-            capped=item.get("capped"),
-        )
+        from engine import send_lockdown
+        mine = not item.get("auto") and str(item.get("note") or "").startswith("mail_hub")   # v8.2.2: only a reply the operator scheduled
+        with (send_lockdown.operator() if mine else contextlib.nullcontext()):
+            res = send_reply(
+                inb, item["body"], io=io, st=st_main, idx=idx, now=now,
+                auto=bool(item.get("auto")),
+                scenario=str(item.get("scenario") or "SCHEDULED_MANUAL"),
+                subject=item.get("subject") if item.get("source_mid") and not item.get("message_id") else None,
+                price_ok=bool(item.get("price_ok")),
+                unlocked=tuple(item.get("unlocked") or ()),
+                rec_override=item.get("rec"),
+                capped=item.get("capped"),
+            )
         if res.ambiguous:                                        # it may be gone: never scheduled again
             st["scheduled"].remove(item)
             with contextlib.suppress(Exception):

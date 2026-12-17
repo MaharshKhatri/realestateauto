@@ -35,6 +35,9 @@ from typing import Any, Callable
 LOGGER = logging.getLogger(__name__)
 
 ENABLED = os.getenv("LISTING_INTEL", "on").strip().lower() not in ("0", "off", "false", "no")
+# v8.2.2 (Dec 17, RealtyAPI at 85% of its free plan): only deals under contract / accepted / buyer hunt get listing evidence; set
+# LISTING_INTEL_SCOPE=warm to include every live negotiation again
+ACTIVE_ONLY = os.getenv("LISTING_INTEL_SCOPE", "active").strip().lower() != "warm"
 PER_RUN = 3                                        # deals looked up per hook run (business hours, hourly)
 RECHECK_HOURS = 72
 CACHE_DAYS = 3
@@ -275,6 +278,8 @@ def warm(deal: dict[str, Any], now: datetime) -> bool:
         return False
     if deal.get("stage") in HOT_STAGES or deal.get("status") == "BUYER_HUNT" or deal.get("accepted_at"):
         return True
+    if ACTIVE_ONLY:                                                  # v8.2.2: RealtyAPI at 85% of its plan: active deals only
+        return False
     from engine import buyer_targets
     try:
         return bool(buyer_targets.negotiating(deal, now))

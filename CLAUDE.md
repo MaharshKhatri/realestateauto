@@ -3541,6 +3541,52 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   - **AI budget window** (`anthropic_client`): `AI_DAILY_CAP_AFTER_USD` / `AI_MODEL_POLICY_AFTER` apply once `AI_OVERRIDE_UNTIL` passes (was the
     built-in $3.00 / lean); until `AI_PREMIUM_REPLIES_UNTIL` the policy is normal and a reply on an active deal never takes the $0 template
     (`premium_window`). Values are set in the VM's environment files, never in code.
+- **v8.2.1 / v8.2.2 lockdown, 40002-safe texts, Confirmed routing, 2026-12-17** (`tests/test_v822_lockdown.py`, `tests/test_v822_duet_golden.py`;
+  older fixtures pinned by conftest `_pre_v822_defaults` / `V822_SWITCHES`):
+  - **What happened.** At 10:01 AM ET a cloud scheduled task ("Hamilton price-cut decision") e-mailed the listing agent of a SIGNED deal from the
+    primary, through the Gmail connector, asking for a lower price. The VM never saw it. Three Hamilton tasks were disabled.
+    **Rule for every Claude session and scheduled task:** never send anything through a connector to a seller, a listing agent or a title company
+    on a contracted deal, or from the primary mailbox, unless Maharsh's own words in this conversation ask for that exact message. No routine or
+    trigger may hold such a send.
+  - **Lockdown** (`engine/send_lockdown.py`; env `SELLER_SIDE_LOCK`, `PRIMARY_AUTOMATED_LOCK`, both on by default): `national_autopilot.send_smtp`
+    refuses any external automated send from the primary, and any automated send to the seller side of a signed deal (the ledger's contracted deals
+    plus each active escrow's agent and title e-mails). It refuses before signing in (`DispatchBlocked`). `account_cap` is 0 for the primary.
+    `auto_negotiator.check_reply` applies the same rule. The SMS gateway raises `SMSSellerLocked`. Only the operator's own sends, wrapped in
+    `send_lockdown.operator()` (`mail_hub --reply`, approvals, `--send-at` items), pass. On Day 8 `emd_tracker` treats a signed deal as manual-cancel:
+    [APPROVE-CONTRACT] with the staged notice, never an automatic cancellation.
+  - **40002-safe cold texts** (`engine/sms_cold_copy.py`, `sms_transport.COLD_COPY` / `COLD_PACING`): a program text to a number that never texted us
+    is one segment under 155 characters, with no `$`, link, "cash / discount / deal / urgent", blank line or dash. It is rotated over 6 variants and
+    names only the deal's `cold_area` (or the city; a city only in MI / AL). "Vacant" appears only from the facts, and a closing date only on a signed
+    deal. Numbers go in e-mail and in reply #2. The cold and follow-up lanes are paced `COLD_SMS_GAP_SECONDS` (120) apart, doubled after a spam strike.
+    `scripts/pin_buyer_price.py --cold-area "<area (ZIP)>" --cold-kind rental` sets the area and kind and refuses a street.
+  - **Buyers**:
+    - `dispo_ladder.unique_confirmed` de-duplicates [DEAL-AT-RISK] lists and price updates by buyer identity.
+    - The e-mail packet carries the deal's disclosure lines and leaves from a pool mailbox (`national_autopilot.pool_sender`).
+    - A buyer reply on a deal whose disclosures name a showing (Supra / walkthrough) carries that line once, and again whenever they ask about
+      access (`sms_negotiator.showing_line`, checked against `in_person_problem` and the walkthrough policy).
+  - **Confirmed** (Dec 17: `_anchor_deals` raised NameError DESK_PITCH_KINDS on four confirmations since Dec 15; fixed in v8.2.1): a "Confirmed" from
+    a phone we pitched routes as a buyer even when it isn't in the registry (`CONFIRM_ROUTES_BUYER`). A crash in `handle()` writes its reason on the
+    trace ("error <Type> ... answer by hand if nothing goes") before re-raising. A short-code or unparseable number on the Telnyx webhook is logged
+    and dropped, never a 500.
+  - **Duet training packs** (`tests/fixtures/golden/duet_packs_dec12_15.json`): 54 anonymized regression cases from the operator's Dec 12-15 packs.
+    The tapback and opt-out gates are scored offline; the model-behaviour cases are for the live golden replay.
+  - **Buyer copy on a signed deal** (`contract_blast.scrub_buyer_deadline`, `BUYER_DEADLINE_SCRUB`; operator rule Dec 17): every buyer pitch
+    (`desk_dispatch`), buyer text reply and packet drops each sentence that names the inspection period / deadline, a cancellation, or the
+    deal's inspection end date (from its escrow). Urgency to buyers is only the closing cutoff and the offers deadline in the deal's pinned
+    disclosure lines. A buyer text that would be empty is not sent ("answer by hand").
+  - **Written offer restates the number on the table** (`conversation.may_send(restate_written=True)`, `RESTATE_WRITTEN`,
+    `offer_letter._restatable`): an LOI the agent asked for may repeat the latest number we texted or e-mailed (it was refused as
+    `repeat_number` while the ladder refused anything higher, so no letter could go). Never an older number, never one they turned down.
+  - **Catch-all buyer addresses** (`desk_dispatch.CATCH_ALL_GMAIL`): a CATCH_ALL verdict no longer parks a buyer pitch as
+    `recipient_not_verified`; it goes from a Gmail pool mailbox with room (never a Workspace seat, never the primary), else waits
+    `catch_all_waits_gmail_pool`.
+  - **Listing API** (`listing_intel.ACTIVE_ONLY`, env `LISTING_INTEL_SCOPE`, default "active"): RealtyAPI / ZillAPI / RentCast evidence only for
+    deals under contract, accepted, floor confirmed, walkthrough booked or in buyer hunt (RealtyAPI reached 140 of its 212-call cap on Dec 17).
+  - **Packets** leave from a pool mailbox; with no pool mailbox free the packet waits ([PACKET-NEEDED]) and the buyer's text still goes.
+  - **Spam hold** (`sms_transport.spam_hold`, `SPAM_HOLD`): two spam / policy rejections (40002 ...) on one number within 24 h hold that
+    number's cold, follow-up and program texts until 24 h after the last one; replies still go. It is read from the ledger, so a restart
+    can't clear it (Dec 17, 1:17 PM: the 4th 40002 went out 25 s after a restart because `carrier_brake` lapses 30 minutes after the last
+    attempt). `--pool-status` shows "cold held".
 
 
 ## Coding standards
