@@ -1080,6 +1080,12 @@ THREAD_ID_SEARCH = True                 # Gmail: one X-GM-THRID search per folde
 THREAD_SECONDS = max(15, int(os.environ.get("AUTO_NEG_THREAD_SECONDS", "90") or 90))   # one history's own limit inside the pass budget
 DEFER_LAST = True                       # a message deferred on earlier passes goes after the ones not yet tried
 _THRID = re.compile(rb"X-GM-THRID (\d+)")
+# v8.2.7 (Dec 17, 4:23 and 4:31 PM on v8.2.6: 0 answered, 22 deferred): one 29-message primary thread took ~90 s per read (29 one-at-a-time
+# 256 KB body fetches, ~3 s a round trip), three new messages in that one thread each read it again, so the pass budget was gone before the
+# other 20 messages started; and every deferred message, even one never started, was counted, so the order never changed.
+THREAD_BATCH_FETCH = True               # a thread's bodies come BODY_BATCH UIDs per UID FETCH round trip (missing ones fall back one by one)
+THRID_CACHE = True                      # one read per Gmail thread per pass serves every new message in that thread (a failed read too)
+DEFER_STARTED_ONLY = True               # only a message whose history actually started is counted as deferred
 
 
 def pass_order(msgs, acct_id: str, st: dict[str, Any]) -> list[Any]:
@@ -1088,18 +1094,56 @@ def pass_order(msgs, acct_id: str, st: dict[str, Any]) -> list[Any]:
     return sorted(msgs, key=lambda m: (min(int(deferred.get(f"{acct_id}|{m.message_id}", 0) or 0), 9), m.date))
 
 
-def record_deferred(st: dict[str, Any], thread_errors, done) -> None:
-    """Count each deferral; a message handled since leaves the count. At most 300 rows are kept."""
+def record_deferred(st: dict[str, Any], thread_errors, done, started=None) -> None:
+    """Count each deferral; a message handled since leaves the count. At most 300 rows are kept. v8.2.7: with `started` (the messages whose
+    history read actually began this pass) a message the pass never reached is not counted, so it goes before the slow ones next pass."""
     if not DEFER_LAST:
         return
     deferred = st.setdefault("history_deferred", {})
     for mb, mid in thread_errors:
+        if DEFER_STARTED_ONLY and started is not None and (mb, mid) not in started:
+            continue
         if mid:
             deferred[f"{mb}|{mid}"] = int(deferred.get(f"{mb}|{mid}", 0) or 0) + 1
     for key in [k for k in deferred if k.partition("|")[2] in done]:
         deferred.pop(key, None)
     for key in list(deferred)[:max(0, len(deferred) - 300)]:
         deferred.pop(key, None)
+
+
+def fetch_partial(conn, uids, nbytes: int, check=None):
+    """v8.2.7: (uid, first `nbytes` of the raw message) for every UID, BODY.PEEK[]<0.nbytes> (never marks anything read), BODY_BATCH UIDs
+    per round trip; `check()` runs before each round trip (it raises when the time is up). A UID the batch answer leaves out is fetched on
+    its own; a single fetch that fails raises OSError, like the one-at-a-time loop did."""
+    uids = [u if isinstance(u, bytes) else str(u).encode() for u in uids]
+    size = max(1, BODY_BATCH)
+    item = f"(UID BODY.PEEK[]<0.{int(nbytes)}>)"
+    out = []
+    for i in range(0, len(uids), size):
+        chunk = uids[i:i + size]
+        if check:
+            check()
+        got: dict[bytes, bytes] = {}
+        if len(chunk) > 1:
+            typ, data = conn.uid("fetch", b",".join(chunk), item)
+            if typ == "OK" and data:
+                for n, part in enumerate(data):
+                    if isinstance(part, tuple) and len(part) >= 2:
+                        m = _FETCH_UID.search(part[0] or b"")
+                        if not m and n + 1 < len(data) and isinstance(data[n + 1], bytes):
+                            m = _FETCH_UID.search(data[n + 1])
+                        if m and m.group(1) in chunk:
+                            got.setdefault(m.group(1), part[1])
+        for u in chunk:
+            if u not in got:
+                if check and len(chunk) > 1:
+                    check()
+                typ, data = conn.uid("fetch", u, f"(BODY.PEEK[]<0.{int(nbytes)}>)")
+                if typ != "OK" or not data or not isinstance(data[0], tuple):
+                    raise OSError("incomplete thread body fetch")
+                got[u] = data[0][1]
+            out.append((u, got[u]))
+    return out
 
 
 def gmail_thread_id(conn, uid: int | str) -> str:
@@ -1136,6 +1180,9 @@ class GmailIO:
         # 2026-12-17 3:11 PM a pass deferred all 21 new messages and answered none), and no budget applies until one history finished
         self.history_deadline: float | None = None
         self.history_done = 0
+        self.thrid_cache: dict[tuple, dict] = {}                 # v8.2.7: (mailbox, thread id, keep_data) -> the messages read this pass
+        self.thrid_failed: set[tuple] = set()                    # v8.2.7: (mailbox, thread id) whose read ran out of time this pass
+        self.history_started: set[tuple] = set()                 # v8.2.7: (mailbox, message id) whose history read began this pass
 
     def account(self, mailbox: str) -> Any:
         if mailbox not in self.accounts:
@@ -1261,6 +1308,11 @@ class GmailIO:
         thrid = ""
         started = time.monotonic()
         self.thread_searches = 0
+        cached = False
+        if deadline is None or time.monotonic() <= deadline:
+            started_set = getattr(self, "history_started", None)
+            if started_set is not None:
+                started_set.add((mailbox, inb.message_id))       # v8.2.7: this history really began (a deferral counts only then)
         try:
             if (THREAD_ID_SEARCH and inb.uid and inb.folder in ("inbox", "spam")
                     and (deadline is None or time.monotonic() <= deadline)):
@@ -1273,12 +1325,27 @@ class GmailIO:
                 except (OSError, RuntimeError, imaplib.IMAP4.error):
                     _close_imap(conn)                            # the folder reads below reconnect and use the needle searches
                     conn, thrid = None, ""
-            for label in ("inbox", "sent", "spam"):
-                conn = self._thread_folder(conn, acct, mailbox, label, inb, deadline, id_queries, subject, subject_query, sender_query,
-                                           since_str, own, keep_data, out, thrid=thrid)
-                if conn is False:
-                    conn = None
-                    break
+            tkey = (mailbox, thrid, keep_data)
+            if THRID_CACHE and thrid and (mailbox, thrid) in getattr(self, "thrid_failed", ()):
+                # v8.2.7: this Gmail thread already ran out of time this pass: don't spend another THREAD_SECONDS on it
+                self.thread_errors.add((mailbox, inb.message_id))
+                cached = True
+            elif THRID_CACHE and thrid and tkey in getattr(self, "thrid_cache", {}):
+                for mid, m in self.thrid_cache[tkey].items():   # v8.2.7: read once per pass, shared by every new message in the thread
+                    out.setdefault(mid, m)
+                cached = True
+            else:
+                for label in ("inbox", "sent", "spam"):
+                    conn = self._thread_folder(conn, acct, mailbox, label, inb, deadline, id_queries, subject, subject_query, sender_query,
+                                               since_str, own, keep_data, out, thrid=thrid)
+                    if conn is False:
+                        conn = None
+                        break
+                if THRID_CACHE and thrid and hasattr(self, "thrid_cache"):
+                    if (mailbox, inb.message_id) in self.thread_errors:
+                        self.thrid_failed.add((mailbox, thrid))
+                    else:
+                        self.thrid_cache[tkey] = {mid: m for mid, m in out.items() if m is not inb}
         finally:
             _close_imap(conn)
         members = [inb]
@@ -1288,7 +1355,7 @@ class GmailIO:
             pending = [m for m in pending if m not in hits]
         if THREAD_ID_SEARCH:
             self.na.log(f"auto-negotiator: history {mailbox} {len(members)} msgs {getattr(self, 'thread_searches', 0)} searches "
-                        f"{time.monotonic() - started:.1f}s thrid={'y' if thrid else 'n'}"
+                        f"{time.monotonic() - started:.1f}s thrid={'y' if thrid else 'n'}{' cached' if cached else ''}"
                         f"{' deferred' if (mailbox, inb.message_id) in self.thread_errors else ''}")
         if (mailbox, inb.message_id) not in self.thread_errors:
             self.history_done = getattr(self, "history_done", 0) + 1
@@ -1344,9 +1411,18 @@ class GmailIO:
                         raise OSError("incomplete thread search")
                     if data and data[0]:
                         found.update(data[0].split())
-                for uid in sorted(found, key=int):
+                def spent() -> None:
                     if deadline is not None and time.monotonic() > deadline:
                         raise HistoryBudget("thread history budget spent")
+
+                if THREAD_BATCH_FETCH:
+                    # v8.2.7: BODY_BATCH bodies per round trip (a 29-message thread was 29 round trips, ~90 s on the VM)
+                    for uid, raw in fetch_partial(conn, sorted(found, key=int), THREAD_FETCH_BYTES, spent):
+                        m = parse_inbound(raw, mailbox, label, int(uid), own_addresses=own, keep_data=keep_data)
+                        out.setdefault(m.message_id or f"{label}:{uid!r}", m)
+                    return conn
+                for uid in sorted(found, key=int):
+                    spent()
                     typ, data = conn.uid("fetch", uid, f"(BODY.PEEK[]<0.{THREAD_FETCH_BYTES}>)")
                     if typ != "OK" or not data or not isinstance(data[0], tuple):
                         raise OSError("incomplete thread body fetch")
@@ -2269,7 +2345,7 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
             key = mb + "|" + folder
             if not error and (mb, folder) not in retry_pages and key in io.pending_cursors:
                 st.setdefault("imap_cursors", {})[key] = io.pending_cursors[key]
-    record_deferred(st, getattr(io, "thread_errors", ()), done)
+    record_deferred(st, getattr(io, "thread_errors", ()), done, started=getattr(io, "history_started", None))
     st["processed"] = list(done)
     save_state(st)
     if ctl["mode"] in ("live", "full_autonomous"):
