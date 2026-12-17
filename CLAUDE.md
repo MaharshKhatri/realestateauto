@@ -3600,6 +3600,11 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     deal name its street before "Confirmed". Never in MI / AL, a state whose gate entry has `no_property_marketing` or isn't `allowed`, an
     inquiry-only / not-cleared / blocked state, a deal with no state, or when the rule file can't be read. The listing agent's e-mail, phone,
     name and brokerage stay protected until a signed agreement whatever the flag says.
+  - **Front tags** (`contract_blast.front_tagged`, `FRONT_LANE` 5, `FRONT_TAGS`): a deal's operator list `front_tags` (set only by
+    `scripts/pin_buyer_price.py --street ... --front-tag TAG` / `--clear-front-tags`) puts every buyer whose Duet sheet tag names one of them
+    ahead of that signed deal's other contract pitches, already-staged pitches included. Ordering only; every send gate is unchanged.
+  - **RealtyAPI pause**: `API_QUOTA_REALTYAPI=0` in the VM's .env stops every automated RealtyAPI call (only `listing_intel` makes them,
+    through `api_quota.claim`); ZillAPI, RentCast and ATTOM evidence still run. Remove the line to resume.
 
 
 ## Coding standards

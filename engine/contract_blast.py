@@ -39,6 +39,8 @@ SWEEP_EVERY = timedelta(minutes=15)
 MATCH_EVERY = timedelta(hours=1)    # the heavier partner / registry match (anthropic_dispo_brain._matched_buyers)
 MATCH_SECONDS = 90
 LANE = -10.0                        # hunt pitches sit at -1 - points/1000; a contract pitch is always ahead of them
+FRONT_LANE = 5.0                    # v8.2.3: buyers whose tag is in the deal's operator `front_tags` go this many lanes ahead
+FRONT_TAGS = True
 SECOND_CHANNEL_AFTER = timedelta(hours=24)
 REPLY_RESERVE = 8                   # v7.6: keep 8 reply slots per mailbox until 6 PM ET (pre-v76 tests pin 2 / 16)
 RESERVE_UNTIL_HOUR = 18
@@ -377,6 +379,16 @@ def stage_for(key: str, cands: list[tuple[int, dict[str, Any]]], now: datetime) 
     return _route(key, snapshot, route, now, counts) if snapshot else counts
 
 
+def front_tagged(deal: dict[str, Any], buyer: dict[str, Any]) -> bool:
+    """v8.2.3: the operator's per-deal `front_tags` (set only by scripts/pin_buyer_price.py --front-tag) put the buyers whose sheet tag
+    names one of them at the very front of that deal's contract pitches. Ordering only: every send gate still decides."""
+    if not FRONT_TAGS:
+        return False
+    tags = {str(t).strip().upper() for t in (deal.get("front_tags") or []) if str(t).strip()}
+    have = {t.strip().upper() for t in re.split(r"[,;|/]", str(buyer.get("tag") or "")) if t.strip()}
+    return bool(tags & have)
+
+
 def _stage(current: dict[str, Any], cands: list[tuple[int, dict[str, Any]]], copy: dict[str, str], now: datetime,
            counts: dict[str, int]) -> list[dict[str, Any]]:
     """Stage the contract pitches on `current` (mutated in place). -> phone actions to route into the SMS queue."""
@@ -422,7 +434,11 @@ def _stage(current: dict[str, Any], cands: list[tuple[int, dict[str, Any]]], cop
             continue
         if _listing_agent(email) or _listing_agent(phone):
             continue
-        lane = LANE - (points or 0) / 1000
+        front = front_tagged(current, b)
+        lane = LANE - (FRONT_LANE if front else 0.0) - (points or 0) / 1000
+        if front and email in email_live and email_live[email].get("status") == "pending":
+            live = email_live[email]
+            live["lane"] = min(float(live.get("lane") or 0), lane)     # already staged: move it to the front too
         verdict = str(b.get("email_verdict") or "").upper()
         if "@" in email and verdict not in ("INVALID", "UNDELIVERABLE", "RISKY") and email not in email_live:
             brow = buyers.setdefault(email, {"contact": email})
