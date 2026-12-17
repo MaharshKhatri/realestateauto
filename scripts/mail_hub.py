@@ -27,10 +27,16 @@ thread, threaded (In-Reply-To / References / "Re:"), is logged in data/overnight
 from __future__ import annotations
 
 import argparse
+import contextlib
+import faulthandler
 import json
+import os
 import re
+import signal
 import sys
 import textwrap
+import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -485,6 +491,136 @@ def cmd_live_check(_args: argparse.Namespace) -> int:
     return 0
 
 
+# v8.2.4: one reply-engine pass may run at most this long (wall clock). Dec 17: a pass started at 2:04 PM hung, kept the lock, and every later pass
+# skipped "another pass is running" for 30+ minutes while agent replies sat unread.
+PASS_LIMIT_SECONDS = max(60, int(os.environ.get("AUTO_NEG_PASS_SECONDS", "600") or 600))
+SWEEP_LIMIT_SECONDS = max(PASS_LIMIT_SECONDS, int(os.environ.get("AUTO_NEG_SWEEP_SECONDS", "2400") or 2400))
+HARD_EXIT_GRACE = 30                                            # after the soft stop, the watchdog ends the process outright
+STALE_GRACE = 60                                                # a holder older than its limit + this is taken over
+PASS_MARKER = "--auto-run"
+
+
+class PassTimeout(BaseException):
+    """Raised in the main thread when a pass reaches its wall-clock limit (BaseException, so no `except Exception` swallows it)."""
+
+
+def _boot_time() -> float:
+    with open("/proc/stat") as fh:
+        for line in fh:
+            if line.startswith("btime "):
+                return float(line.split()[1])
+    raise OSError("no btime in /proc/stat")
+
+
+def pass_processes() -> list[tuple[int, float]]:
+    """Other `mail_hub.py --auto-run` processes on this machine as (pid, age in seconds). Linux /proc only; elsewhere none (no takeover)."""
+    out: list[tuple[int, float]] = []
+    proc = Path("/proc")
+    if not proc.is_dir():
+        return out
+    try:
+        btime, tick = _boot_time(), os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError):
+        return out
+    me = os.getpid()
+    for entry in proc.iterdir():
+        if not entry.name.isdigit() or int(entry.name) == me:
+            continue
+        try:
+            cmd = (entry / "cmdline").read_bytes().split(b"\0")
+            if not any(part.endswith(b"mail_hub.py") for part in cmd) or PASS_MARKER.encode() not in cmd:
+                continue
+            fields = (entry / "stat").read_text().rpartition(")")[2].split()
+            started = btime + int(fields[19]) / tick                 # field 22 (starttime), counted after the "(comm)" part
+        except (OSError, ValueError, IndexError):
+            continue
+        out.append((int(entry.name), max(0.0, time.time() - started)))
+    return out
+
+
+def _end_process(pid: int, wait: float = 10.0) -> bool:
+    """SIGTERM the stuck pass (its whole session when it leads one: the sender starts each pass with start_new_session), then SIGKILL. True when gone."""
+    try:
+        target = -pid if os.getpgid(pid) == pid else pid
+    except OSError:
+        return True
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.kill(target, sig) if target > 0 else os.killpg(-target, sig)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline:
+            if not _alive(pid):
+                return True
+            time.sleep(0.2)
+    return False
+
+
+def _alive(pid: int) -> bool:
+    """True while `pid` runs. A zombie (dead, not yet reaped by the sender that started it) has already given up its lock, so it counts as gone."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    with contextlib.suppress(OSError, IndexError):
+        if Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] == "Z":
+            return False
+    return True
+
+
+def take_over_stale(limit: float, *, procs=None, end=None) -> list[int]:
+    """End every other pass that has run past `limit` + STALE_GRACE seconds (it can only be hung: a pass stops itself at its limit). Returns their pids."""
+    ended = []
+    for pid, age in (pass_processes() if procs is None else procs):
+        if age > limit + STALE_GRACE and (end or _end_process)(pid):
+            ended.append(pid)
+    return ended
+
+
+def arm_pass_limit(limit: float, *, log=None) -> threading.Event:
+    """Bound this pass to `limit` seconds of wall clock: at the limit every thread's stack goes to the log (stderr is the engine log) and PassTimeout
+    is raised in the main thread, so the lock and every `with` block are released; HARD_EXIT_GRACE seconds later the process exits outright (a thread
+    stuck in C code cannot be interrupted). Set the returned event when the pass is done."""
+    done = threading.Event()
+    with contextlib.suppress(Exception):
+        faulthandler.register(signal.SIGUSR1, all_threads=True)    # `kill -USR1 <pid>` prints every stack of a live pass
+
+    def stop(*_):
+        raise PassTimeout(f"reply-engine pass passed its {int(limit)} s limit")
+
+    in_main = threading.current_thread() is threading.main_thread()
+    if in_main:
+        signal.signal(signal.SIGALRM, stop)
+        signal.setitimer(signal.ITIMER_REAL, limit)
+
+    def watchdog():
+        if done.wait(limit):
+            return
+        with contextlib.suppress(Exception):
+            print(f"auto-negotiator: pass limit {int(limit)} s reached; stacks follow", file=sys.stderr, flush=True)
+            faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
+            (log or (lambda _m: None))(f"auto-negotiator: pass stopped at its {int(limit)} s limit")
+        if not done.wait(HARD_EXIT_GRACE):
+            with contextlib.suppress(Exception):
+                sys.stdout.flush()
+                sys.stderr.flush()
+            os._exit(3)
+
+    threading.Thread(target=watchdog, name="auto-neg-pass-limit", daemon=True).start()
+    return done
+
+
+def disarm_pass_limit(done: threading.Event) -> None:
+    done.set()
+    if threading.current_thread() is threading.main_thread():
+        signal.setitimer(signal.ITIMER_REAL, 0)
+
+
 def cmd_auto_run(_args: argparse.Namespace) -> int:
     na = _na()
     sweep = bool(getattr(_args, "sweep", False))
@@ -493,12 +629,23 @@ def cmd_auto_run(_args: argparse.Namespace) -> int:
         print(json.dumps({"skipped": elsewhere}))
         return int(sweep)
     now = na.now_et()
+    limit = SWEEP_LIMIT_SECONDS if sweep else PASS_LIMIT_SECONDS
     try:
         lock = na.file_lock("auto_negotiator", timeout=60.0 if sweep else 2.0)
         lock.__enter__()
     except Exception:                                            # noqa: BLE001 - another pass is running
-        print(json.dumps({"skipped": "another pass is running"}))
-        return 1 if sweep else 0
+        ended = take_over_stale(SWEEP_LIMIT_SECONDS)            # a holder past even a sweep's limit is hung, whichever kind it is
+        if not ended:
+            print(json.dumps({"skipped": "another pass is running"}))
+            return 1 if sweep else 0
+        na.log(f"auto-negotiator: took over the lock from a hung pass (pid {', '.join(map(str, ended))})")
+        try:
+            lock = na.file_lock("auto_negotiator", timeout=15.0)
+            lock.__enter__()
+        except Exception:                                        # noqa: BLE001
+            print(json.dumps({"skipped": "another pass is running"}))
+            return 1 if sweep else 0
+    guard = arm_pass_limit(limit, log=na.log)
     try:
         st = na.load_state()
         queue = na.load_queue()
@@ -506,9 +653,15 @@ def cmd_auto_run(_args: argparse.Namespace) -> int:
             partners = na.load_partner_queue()
         except Exception:                                        # noqa: BLE001
             partners = []
-        counts = an.run_once(now, io=an.GmailIO(), st_main=st, queue=queue, partners=partners,
-                             days=_args.days if sweep else an.LOOKBACK_DAYS, sweep=sweep, drain=sweep)
+        try:
+            counts = an.run_once(now, io=an.GmailIO(), st_main=st, queue=queue, partners=partners,
+                                 days=_args.days if sweep else an.LOOKBACK_DAYS, sweep=sweep, drain=sweep)
+        except PassTimeout:
+            na.log(f"auto-negotiator: pass stopped at its {int(limit)} s limit (the next pass carries on)")
+            print(json.dumps({"stopped": "pass_limit", "limit_seconds": int(limit)}))
+            return 1 if sweep else 0
     finally:
+        disarm_pass_limit(guard)
         lock.__exit__(None, None, None)
     if any(v for k, v in counts.items() if k not in ("read", "matched", "already_processed", "not_human", "unmatched")):
         na.log(f"auto-negotiator: {counts}")
@@ -598,5 +751,14 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def run_cli(argv: list[str] | None = None) -> int:
+    code = main(argv)
+    if "--auto-run" in (sys.argv[1:] if argv is None else argv):  # v8.2.4: a worker thread left hung on a socket (the fetch pool is not joined)
+        sys.stdout.flush()                                        # must not keep a finished pass alive
+        sys.stderr.flush()
+        os._exit(int(code or 0))
+    return code
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(run_cli())

@@ -1064,6 +1064,17 @@ def _close_imap(conn):
             (getattr(conn, "shutdown", None) or conn.logout)()
 
 
+# v8.2.4 (Dec 17: one pass spent 15+ minutes downloading the Hamilton contract thread, attachments and all, from three folders, while every
+# 2-minute tick skipped "another pass is running"): a thread's history may use HISTORY_SECONDS of a pass in all, and each message is read only
+# up to THREAD_FETCH_BYTES (the headers and the written reply come first in the message; PDFs and photos follow and are cut).
+HISTORY_SECONDS = max(30, int(os.environ.get("AUTO_NEG_HISTORY_SECONDS", "240") or 240))
+THREAD_FETCH_BYTES = max(16384, int(os.environ.get("AUTO_NEG_THREAD_FETCH_BYTES", "262144") or 262144))
+
+
+class HistoryBudget(OSError):
+    """The pass's thread-history budget is spent: the message waits for the next pass (never answered on part of its history)."""
+
+
 class GmailIO:
     """The only place that touches the network: IMAP read-only (BODY.PEEK), SMTP send, and operator alerts."""
 
@@ -1074,6 +1085,7 @@ class GmailIO:
         self.thread_cache = {}
         self.thread_errors = set()
         self.sent_cache_fallback = set()
+        self.history_deadline = time.monotonic() + HISTORY_SECONDS   # v8.2.4: thread history stops here; later threads wait for the next pass
 
     def account(self, mailbox: str) -> Any:
         if mailbox not in self.accounts:
@@ -1178,7 +1190,6 @@ class GmailIO:
         key = (mailbox, inb.message_id, keep_data)
         if key in self.thread_cache:
             return self.thread_cache[key]
-        na = self.na
         acct = self.account(mailbox)
         own = self.own_addresses()
         ids = {inb.message_id, inb.in_reply_to, *inb.references} - {""}
@@ -1188,50 +1199,80 @@ class GmailIO:
         sender_query = _imap_search_token(inb.sender)
         out: dict[str, Inbound] = {inb.message_id: inb}
         since_str = imaplib.Time2Internaldate(inb.date - timedelta(days=60))[1:12]
-        for label in ("inbox", "sent", "spam"):
-            for attempt in range(2):
-                conn = None
-                try:
-                    conn, _user = na.imap_connect(acct)
-                    name = ("INBOX" if label == "inbox" else
-                            f'"{(na._sent_folder if label == "sent" else na._spam_folder)(conn)}"')
-                    typ, _ = conn.select(name, readonly=True)
-                    if typ != "OK":
-                        raise OSError(f"could not open {label} read-only")
-                    found: set[bytes] = set()
-                    searches = [(hdr, needle) for needle in sorted(id_queries)
-                                for hdr in ("Message-ID", "References", "In-Reply-To")]
-                    if subject and inb.sender:
-                        header, token = ("Subject", subject_query) if subject_query else ("To" if label == "sent" else "From", sender_query)
-                        if token:
-                            searches.append((header, token))
-                    for header, token in searches:
-                        typ, data = imap_scoped_search(conn, 60, since_str, "HEADER", header, token)
-                        if typ != "OK":
-                            raise OSError("incomplete thread search")
-                        if data and data[0]:
-                            found.update(data[0].split())
-                    for uid in sorted(found, key=int):
-                        typ, data = conn.uid("fetch", uid, "(BODY.PEEK[])")
-                        if typ != "OK" or not data or not isinstance(data[0], tuple):
-                            raise OSError("incomplete thread body fetch")
-                        m = parse_inbound(data[0][1], mailbox, label, int(uid), own_addresses=own, keep_data=keep_data)
-                        out.setdefault(m.message_id or f"{label}:{uid!r}", m)
+        deadline = getattr(self, "history_deadline", None)
+        conn = None
+        try:
+            for label in ("inbox", "sent", "spam"):
+                conn = self._thread_folder(conn, acct, mailbox, label, inb, deadline, id_queries, subject, subject_query, sender_query,
+                                           since_str, own, keep_data, out)
+                if conn is False:
+                    conn = None
                     break
-                except (OSError, RuntimeError, imaplib.IMAP4.error) as exc:
-                    if not isinstance(exc, (OSError, imaplib.IMAP4.abort)) or attempt:
-                        self.thread_errors.add((mailbox, inb.message_id))
-                        na.log(f"auto-negotiator: thread_messages {mailbox}/{label} skipped ({type(exc).__name__})")
-                        break
-                finally:
-                    _close_imap(conn)
+        finally:
+            _close_imap(conn)
         members = [inb]
         pending = [m for m in out.values() if m is not inb]
         while hits := [m for m in pending if any(same_thread(member, m) for member in members)]:
             members.extend(hits)
             pending = [m for m in pending if m not in hits]
-        self.thread_cache[key] = sorted(members, key=lambda m: m.date)
-        return self.thread_cache[key]
+        if (mailbox, inb.message_id) not in self.thread_errors:
+            self.thread_cache[key] = sorted(members, key=lambda m: m.date)
+            return self.thread_cache[key]
+        return sorted(members, key=lambda m: m.date)
+
+    def _thread_folder(self, conn, acct, mailbox, label, inb, deadline, id_queries, subject, subject_query, sender_query, since_str, own,
+                       keep_data, out):
+        """One folder of a thread's history on ONE connection per thread (v8.2.4: was a new login per folder). Each message is read only up to
+        THREAD_FETCH_BYTES (headers and the written text come first; attachments are cut), and nothing more is read once the pass's history
+        budget is spent: the message is marked a thread error, so it is retried whole on the next pass, never answered on half a history.
+        Returns the open connection, or False when the history for this message is given up."""
+        na = self.na
+        for attempt in range(2):
+            try:
+                if deadline is not None and time.monotonic() > deadline:
+                    raise HistoryBudget("thread history budget spent")
+                if conn is None:
+                    conn, _user = na.imap_connect(acct)
+                name = ("INBOX" if label == "inbox" else
+                        f'"{(na._sent_folder if label == "sent" else na._spam_folder)(conn)}"')
+                typ, _ = conn.select(name, readonly=True)
+                if typ != "OK":
+                    raise OSError(f"could not open {label} read-only")
+                found: set[bytes] = set()
+                searches = [(hdr, needle) for needle in sorted(id_queries)
+                            for hdr in ("Message-ID", "References", "In-Reply-To")]
+                if subject and inb.sender:
+                    header, token = ("Subject", subject_query) if subject_query else ("To" if label == "sent" else "From", sender_query)
+                    if token:
+                        searches.append((header, token))
+                for header, token in searches:
+                    typ, data = imap_scoped_search(conn, 60, since_str, "HEADER", header, token)
+                    if typ != "OK":
+                        raise OSError("incomplete thread search")
+                    if data and data[0]:
+                        found.update(data[0].split())
+                for uid in sorted(found, key=int):
+                    if deadline is not None and time.monotonic() > deadline:
+                        raise HistoryBudget("thread history budget spent")
+                    typ, data = conn.uid("fetch", uid, f"(BODY.PEEK[]<0.{THREAD_FETCH_BYTES}>)")
+                    if typ != "OK" or not data or not isinstance(data[0], tuple):
+                        raise OSError("incomplete thread body fetch")
+                    m = parse_inbound(data[0][1], mailbox, label, int(uid), own_addresses=own, keep_data=keep_data)
+                    out.setdefault(m.message_id or f"{label}:{uid!r}", m)
+                return conn
+            except HistoryBudget:
+                self.thread_errors.add((mailbox, inb.message_id))
+                na.log(f"auto-negotiator: thread_messages {mailbox} history budget spent (retried next pass)")
+                _close_imap(conn)
+                return False
+            except (OSError, RuntimeError, imaplib.IMAP4.error) as exc:
+                _close_imap(conn)
+                conn = None
+                if not isinstance(exc, (OSError, imaplib.IMAP4.abort)) or attempt:
+                    self.thread_errors.add((mailbox, inb.message_id))
+                    na.log(f"auto-negotiator: thread_messages {mailbox}/{label} skipped ({type(exc).__name__})")
+                    return False
+        return conn
 
 
 # -- sending a reply: EVERY gate -------------------------------------------------------------------------------------------------------
