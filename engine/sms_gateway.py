@@ -914,7 +914,14 @@ class ComplianceLedger:
             row = db.execute(
                 "SELECT 1 FROM dnc WHERE phone=?", (phone,)
             ).fetchone()
-        return row is not None
+            if row is not None:
+                return True
+            from . import dnc                                   # v8.2: stored texts re-read with today's classifier + the national stop book
+            reason = dnc.extra_reason(db, phone)
+        if reason:
+            self.suppress(phone, reason=reason, source="v82_dnc_selfheal")      # self-heal: every later reader sees the row
+            return True
+        return False
 
     def upsert_contact(
         self, contact: SMSContact, *, now: datetime | None = None

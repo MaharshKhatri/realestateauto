@@ -260,6 +260,8 @@ def problems(body: str, *, inbound: str, history_in: list[str], facts: dict[str,
     from engine import listing_media                            # v6.7: never photos / a video the listing already shows
     if listing_media.asks_for_media(body) and listing_media.listing_has_photos(deal, facts):
         out.append("asks_for_photos_already_online")
+    from engine import fact_ledger                              # v8.2
+    out += fact_ledger.problems(body, deal)
     return out
 
 
@@ -342,10 +344,12 @@ def draft(*, inbound: str, history: list[dict[str, str]], facts: dict[str, Any],
         return ("", "rules") if return_source else ""
     from engine import listing_media
     facts = {**facts, "photos_online": listing_media.listing_has_photos(deal, facts)} if listing_media.ENABLED else facts
-    payload = json.dumps({"latest_inbound": inbound, "thread": llm_router.history_window(history, 8), "facts_on_record": facts, "guide_draft": guide},
-                         default=str)[:12_000]
+    from engine import fact_ledger
+    ledger_facts = {"fact_ledger": fact_ledger.build(deal)} if fact_ledger.ENABLED else {}     # v8.2: what is known / already sent
+    payload = json.dumps({"latest_inbound": inbound, "thread": llm_router.history_window(history, 8), "facts_on_record": facts, "guide_draft": guide,
+                          **ledger_facts}, default=str)[:12_000]
     try:
-        res = llm_router.call(job="reply_brain", group="negotiator", system=llm_router.system_block(ac.SANDBOX_RULE + "\n" + INSTRUCTIONS),
+        res = llm_router.call(job="reply_brain", group="negotiator", system=llm_router.system_block(ac.SANDBOX_RULE + "\n" + INSTRUCTIONS + (" " + fact_ledger.RULES if ledger_facts else "")),
                               messages=[{"role": "user", "content": ac.untrusted("thread", payload, cap=len(payload))}],
                               max_tokens=llm_router.tokens("reply", 500), schema=SCHEMA, timeout=25, retries=0, now=now,
                               allow_provider_fallbacks=False, deal=deal, legacy=(ac.SONNET, ac.HAIKU))

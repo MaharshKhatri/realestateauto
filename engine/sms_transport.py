@@ -62,7 +62,9 @@ LANDLINE = {"10002", "21614", "30006", "40001", "40013", "40302", "40305", "4002
 # "undocumented" so the operator can ask Telnyx support. A reply to someone who texted us still goes.
 UNDOCUMENTED: set[str] = set()
 UNDOCUMENTED_BACKOFF = timedelta(days=7)
-CARRIER_REJECT = {"40002", "40300", "40008", "40012", "40003"}   # spam / policy: the ONLY codes that are carrier-brake strikes
+CARRIER_REJECT = {"40002", "40300", "40008", "40003"}   # spam / policy: the ONLY codes that are carrier-brake strikes
+# v8.2 (Dec 16: one 40012 "invalid destination number" counted as a carrier-brake strike): 40012 is a bad number, not a spam / policy
+# refusal. It stays a dead number (DEAD_NUMBER: never texted again, e-mail-only on every deal) and no longer counts toward the brake.
 # v6.1 item 3: landline, invalid or unreachable numbers go on the dead-number list (the Telnyx stop list) and are never retried;
 # spam-filter rejections rotate the copy and slow the sending number. Telnyx 40012 invalid destination, 40008 undeliverable,
 # 40300 blocked by the recipient's STOP; Twilio-style 21211 invalid "to", 30003 unreachable handset, 30005 unknown handset.
@@ -273,7 +275,14 @@ def delivery(event, gateway):
             if VOIP_PERMANENT_V80:
                 if "40021" in codes:
                     carrier_lookup.record(phone, "voip", now=gateway.clock(), state_dir=gateway.config.state_dir)
+                elif "40012" in codes:                                  # v8.2: an invalid number is screened before Telnyx from now on
+                    carrier_lookup.record(phone, "invalid", now=gateway.clock(), state_dir=gateway.config.state_dir)
                 _mark_ledger_voip_skipped(phone, gateway.clock(), reason="telnyx_" + (",".join(sorted(codes & DEAD_NUMBER)) or "dead"))
+                try:
+                    from engine import number_screen
+                    number_screen.mark_email_only(phone, "telnyx_" + (",".join(sorted(codes & DEAD_NUMBER)) or "dead"), gateway.clock())
+                except Exception:                                       # noqa: BLE001 - bookkeeping never stops the receipt
+                    LOGGER.debug("mark e-mail-only failed", exc_info=True)
         status = dest.get("status") or "unknown"
         errors = ",".join(sorted(codes))
         with db(gateway.config.state_dir) as con:
@@ -370,6 +379,8 @@ def canonical_buyer_price(deal: dict) -> int:
     """The deal's one buyer price: a locked canonical spec (or the dispo ladder's step on it), else the ladder's step, else the stored
     buyer price. 0 = none on record (the text is left as written)."""
     deal = deal if isinstance(deal, dict) else {}
+    if pin := deal_ledger.pinned_buyer_price(deal):
+        return pin                                                     # v8.2: the operator's exact pin
     try:
         canon = deal_ledger.apply_canonical_deal_facts(dict(deal))
         for value in (canon.get("buyer_price") if canon is not deal and deal_ledger.canonical_lock_spec(deal.get("street"), deal.get("state")) else None,

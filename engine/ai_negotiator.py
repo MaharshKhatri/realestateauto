@@ -2336,6 +2336,10 @@ def _template_reply(c: Ctx, verdict: an.Verdict, rng: random.Random) -> str | No
     from engine import llm_router, reply_templates
     if not reply_templates.ENABLED or c.track != "seller_agent":
         return None
+    if ac.premium_window():                                            # v8.2: the promo-credit window: an active deal gets the model, never the template
+        from engine import deal_ledger
+        if deal_ledger.active_buyer_deal(c.deal or {}):
+            return None
     intent = reply_templates.detect(c.core, scenario=verdict.scenario, attachments=bool(getattr(c.inb, "property_attachments", None)))
     if not intent:
         return None

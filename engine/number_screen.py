@@ -110,10 +110,10 @@ def mark_email_only(phone, reason: str, now: datetime) -> int:
                 for contact, row in (deal.get("buyers") or {}).items():
                     if isinstance(row, dict) and digits in {deal_ledger.digits(contact), deal_ledger.digits(row.get("phone"))} \
                             and not row.get("sms_email_only"):
-                        row.update(sms_email_only=reason, sms_email_only_at=now.isoformat())
+                        row.update(sms_email_only=reason, sms_email_only_at=now.isoformat(), sms_ineligible=True)
                         changed += 1
                 if deal_ledger.digits(deal.get("agent_phone")) == digits and not deal.get("agent_sms_email_only"):
-                    deal.update(agent_sms_email_only=reason, agent_sms_email_only_at=now.isoformat())
+                    deal.update(agent_sms_email_only=reason, agent_sms_email_only_at=now.isoformat(), agent_sms_ineligible=True)
                     changed += 1
     except Exception:                                                # noqa: BLE001 - marking never blocks the refusal itself
         LOGGER.warning("number screen: could not mark a number e-mail-only")
@@ -125,6 +125,37 @@ def mark_email_only(phone, reason: str, now: datetime) -> int:
     return changed
 
 
+def _counts_path(state_dir=None):
+    from pathlib import Path
+    from engine import desk_state
+    return (Path(state_dir) if state_dir else desk_state.directory()) / "number_screen_counts.json"
+
+
+def count_refusal(why: str, now: datetime, state_dir=None) -> None:
+    """v8.2: refusals before Telnyx per Eastern day and reason (the morning scoreboard's "40021 pre-screen rejections"). Counts only."""
+    try:
+        from zoneinfo import ZoneInfo
+        from engine import desk_state
+        day = now.astimezone(ZoneInfo("America/New_York")).date().isoformat()
+        code = str(why).split(":")[0] if not str(why).startswith("non_mobile") else str(why)
+        with desk_state.edit(_counts_path(state_dir), {}) as doc:
+            row = doc.setdefault(day, {})
+            row[code] = int(row.get(code, 0)) + 1
+            for old in sorted(doc)[:-14]:
+                doc.pop(old, None)
+    except Exception:                                                # noqa: BLE001 - a count never blocks the refusal
+        LOGGER.debug("number screen count failed", exc_info=True)
+
+
+def counts(day: str | None = None, state_dir=None) -> dict:
+    try:
+        from engine import desk_state
+        doc = desk_state.read(_counts_path(state_dir), {})
+    except Exception:                                                # noqa: BLE001
+        return {}
+    return dict(doc.get(day, {})) if day else dict(doc)
+
+
 def check(gateway, phone, now: datetime, *, reply: bool = False) -> str:
     """The screen plus its bookkeeping. -> "" (send) or the reason the text must not reach Telnyx."""
     if not SCREEN:
@@ -134,6 +165,7 @@ def check(gateway, phone, now: datetime, *, reply: bool = False) -> str:
     if not permanent(why):
         return why
     mark_email_only(phone, why, now)
+    count_refusal(why, now, state_dir)
     try:
         from engine import sms_transport
         if structural_problem(phone) in ("invalid_length",):

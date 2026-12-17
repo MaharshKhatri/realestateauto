@@ -426,12 +426,29 @@ def override_expired(now: datetime | None = None) -> bool:
 
 
 def cycle_daily_ceiling() -> float:
-    if (raw := env_setting("AI_DAILY_CAP_USD")) and not override_expired():          # v7.3: the same value in every unit
+    expired = override_expired()
+    # v8.2: AI_DAILY_CAP_AFTER_USD is the ceiling once AI_OVERRIDE_UNTIL passes (Dec 2026: $25 a day until the promo credit expires, then $10)
+    raw = env_setting("AI_DAILY_CAP_AFTER_USD") if expired else env_setting("AI_DAILY_CAP_USD")      # v7.3: the same value in every unit
+    if raw:
         try:
             return float(raw)
         except ValueError:
             return CYCLE_DAILY_CAP_USD
     return CYCLE_DAILY_CAP_USD
+
+
+def premium_window(now: datetime | None = None) -> bool:
+    """v8.2: AI_PREMIUM_REPLIES_UNTIL (ISO, Eastern when naive): until then every reply on an active deal goes to the model (no $0 template) and
+    the policy is "normal" (Sonnet first). Unset, unreadable or past = off."""
+    raw = env_setting("AI_PREMIUM_REPLIES_UNTIL")
+    if not raw:
+        return False
+    try:
+        until = datetime.fromisoformat(raw)
+    except ValueError:
+        return False
+    until = until if until.tzinfo else until.replace(tzinfo=ET)
+    return (now or datetime.now(timezone.utc)) < until
 
 
 def _boundary(year: int, month: int) -> datetime:
@@ -524,7 +541,9 @@ def share_limit(group: str, job: str, daily: float, used: dict[str, float]) -> f
 
 def model_policy() -> str:
     """"lean" (default) or "normal" (the pre-v6.3 per-job models): AI_MODEL_POLICY in the environment, POLICY_PIN in tests."""
-    env = "" if override_expired() else env_setting("AI_MODEL_POLICY")              # v7.3: the same value in every unit
+    env = env_setting("AI_MODEL_POLICY_AFTER") if override_expired() else env_setting("AI_MODEL_POLICY")   # v7.3 / v8.2 (after the override)
+    if not POLICY_PIN and premium_window():
+        env = "normal"
     pol = (POLICY_PIN or env or MODEL_POLICY_DEFAULT).strip().lower()
     return pol if pol in ("lean", "normal") else MODEL_POLICY_DEFAULT
 

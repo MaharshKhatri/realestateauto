@@ -856,3 +856,43 @@ V811_SWITCHES: list[tuple[str, str, object]] = [
     ("engine.desk_dispatch", "POOL_FALLBACK", False),
     ("scripts.national_autopilot", "FLEET_STATUS", False),
 ]
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _pre_v82_defaults(request):
+    """v8.2: active-deal buyer pitches exempt from the cross-deal cold cap, the pool roll and pending-pitch revival, the seller hold, the
+    per-deal buyer price pin, distinct refusal counts, the one stop list for texts, the fact ledger, strict buyer verification and 40012 as
+    a bad number (not a carrier strike). Older fixtures pin the pre-v8.2 behavior; tests/test_v82_* run the new rules."""
+    mod_name = request.module.__name__.rpartition(".")[2]
+    if mod_name.startswith("test_v82_"):
+        yield
+        return
+    import importlib
+    mp = pytest.MonkeyPatch()
+    for module, name, value in V82_SWITCHES:
+        mp.setattr(importlib.import_module(module), name, value)
+        if module == "scripts.national_autopilot":
+            import sys
+            from pathlib import Path
+            scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+            if scripts_dir not in sys.path:
+                sys.path.insert(0, scripts_dir)
+            mp.setattr(importlib.import_module("national_autopilot"), name, value)
+    yield
+    mp.undo()
+
+
+V82_SWITCHES: list[tuple[str, str, object]] = [
+    ("engine.conversation", "ACTIVE_DEALS_V82", False),
+    ("engine.conversation", "DISTINCT_REFUSALS", False),
+    ("engine.desk_dispatch", "ACTIVE_PITCHES_V82", False),
+    ("engine.desk_dispatch", "POOL_ROLL", False),
+    ("engine.desk_dispatch", "REVIVE_V82", False),
+    ("engine.buyer_shortlist", "KEEP_PENDING_V82", False),
+    ("engine.deal_ledger", "PIN_PRICE", False),
+    ("engine.dnc", "SELF_HEAL", False),
+    ("engine.fact_ledger", "ENABLED", False),
+    ("engine.offer_ladder", "STRICT_COMMIT", False),
+    ("engine.sms_transport", "CARRIER_REJECT", {"40002", "40300", "40008", "40012", "40003"}),
+    ("scripts.national_autopilot", "BUYER_PITCHES_HOLD_SELLERS", False),
+]

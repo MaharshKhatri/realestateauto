@@ -3508,6 +3508,40 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     mailbox (Dec 16: 50 expired `no_pool_mailbox`); owner-first never picks the primary for a hunt pitch. The digest status line is the
     fleet's (`national_autopilot.fleet_status`: "running: N of M mailboxes sending (paused: primary held by the operator)"), not the
     primary's hold.
+- **v8.2 hardening, 2026-12-17** (`tests/test_v82_hardening.py`; older fixtures pinned by conftest `_pre_v82_defaults` / `V82_SWITCHES`; the operator
+  lifted the code freeze for this release):
+  - **Active deals** (`deal_ledger.active_buyer_deal`: under contract, buyer hunt / matched, floor confirmed, walkthrough, an accepted seller, a written
+    offer on record or any offer made; never DEAD, no-wholesaler or no-assignment): their buyer pitches are never held by the cross-deal cold cap
+    (`conversation.ACTIVE_DEALS_V82`; the per-deal limit now reads `deal_touches_2`). Dec 16: 797 pitches skipped `cold_cap` on live deals.
+  - **Pool roll and revival** (`desk_dispatch.POOL_ROLL`, `REVIVE_V82`, `revive_active_skips`): a cold pitch with no chosen mailbox rolls to the
+    least-used healthy pool mailbox (never the primary); pitches on live deals skipped `cold_cap` or expired `stale_gt_2h` / `mailbox_cap_or_gap` /
+    `no_pool_mailbox` in the last 72 h go back to pending once (`revived_v82`); `buyer_shortlist.KEEP_PENDING_V82` keeps a pending pitch on a live deal
+    72 h (a reserved row still expires after 2 h).
+  - **Sellers wait for buyer pitches** (`national_autopilot.seller_hold`, `BUYER_PITCHES_HOLD_SELLERS`, `desk_dispatch.buyer_pitches_waiting`): while
+    e-mail pitches on live deals wait for a mailbox, no cold seller e-mail or Touch 2 goes before 2 PM ET; after 2 PM sellers go only when the pool
+    mailboxes' spare capacity is larger than the waiting pitches. `st["seller_hold"]` says why.
+  - **Buyer price pin** (`deal_ledger.pinned_buyer_price`, `PIN_PRICE`; `scripts/pin_buyer_price.py --street --state --price [--disclosure ...]
+    [--require-commitment on|off] [--clear] [--dry-run]`): the pin wins over the canonical spec, the dispo ladder's step and every buyer-price reader
+    (`sms_transport.canonical_buyer_price`, both `_target_price`s); `dispo_ladder.ladder_pass` never steps a pinned deal; `buyer_disclosures` print
+    as "Disclosure: ..." above the footer of every buyer pitch (`desk_dispatch.with_disclosures`). The pin and its text live on the VM only.
+  - **Strict buyer verification** (`offer_ladder.STRICT_COMMIT`, deal flag `require_buyer_commitment`): no seller-side number until a buyer confirmed
+    non-circumvention and committed a price with proof of funds on file (`committed_with_pof`), and never above that buyer's number.
+  - **One stop list for texts** (`engine/dnc.py`, `ComplianceLedger.is_suppressed`): Dec 16 a pitch reached a contact who had texted a removal
+    request on Dec 12 in words the classifier of that day missed; it learned them on Dec 14, but no stored text was re-read. Now every text's
+    suppression check re-reads that number's stored inbound texts with today's classifier (the last stop / START wins) and reads the national stop
+    book's `do_not_contact_phones`; a hit writes the `dnc` row at once (self-heal). `python -m engine.dnc --rescan` back-fills every number.
+  - **40012** is a bad number, not a carrier-brake strike (`sms_transport.CARRIER_REJECT`); a delivery receipt with it records the line as invalid and
+    marks the number e-mail-only on every deal (`sms_ineligible`). `number_screen.count_refusal` / `counts(day)` keep pre-screen refusals per Eastern
+    day and reason in `number_screen_counts.json` (14 days).
+  - **Fact ledger** (`engine/fact_ledger.py`, `ENABLED`): reply_brain and the SMS negotiator get `fact_ledger` (known facts, what was sent, the last
+    offer; the buyer price only on buyer threads) plus RULES (answer first, never re-ask, never "will follow" once sent, one concrete next step);
+    `problems` refuses "proof of funds will follow" once it went out (the written-offer case is v8.1b's).
+  - **[CONVO-QUALITY]** counts distinct (person, kind, reason) holds and only inbound that asked a question or named a number from someone not
+    stopped; the same refusal is written once an hour (`DISTINCT_REFUSALS`). Dec 16: 24,049 refusal rows were 218 distinct holds.
+  - **AI budget window** (`anthropic_client`): `AI_DAILY_CAP_AFTER_USD` / `AI_MODEL_POLICY_AFTER` apply once `AI_OVERRIDE_UNTIL` passes (was the
+    built-in $3.00 / lean); until `AI_PREMIUM_REPLIES_UNTIL` the policy is normal and a reply on an active deal never takes the $0 template
+    (`premium_window`). Values are set in the VM's environment files, never in code.
+
 
 ## Coding standards
 

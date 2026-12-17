@@ -2700,6 +2700,9 @@ def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: d
             queue = buyer_targets.step_back_sellers(queue, now)
     except Exception as exc:                                # noqa: BLE001 - buyer targets never stop the sender
         log(f"buyer targets unavailable ({type(exc).__name__})")
+    if hold := seller_hold(now, usable, used, caps):          # v8.2 P4: live-deal buyer pitches before cold sellers
+        queue = []
+        st["seller_hold"] = {"at": utc_iso(now), "why": hold}
     per_account = PARTNER_PER_ACCOUNT_HUNGRY if buyers_first else PARTNER_PER_ACCOUNT
     partner_room = any(partner_used_by[a.id] < per_account for a in usable)
     fragile = fragile_ids(st, accounts, now)
@@ -2744,12 +2747,42 @@ def unanswered_followup_hours(now):
     return (opened, closes) if local.weekday() < 6 and opened <= local < closes else None
 
 
+# v8.2 (operator 2026-12-17, P4): cold seller e-mail (fresh Touch 1 and the Touch 2 / 3 bumps) waits while a live deal's buyer pitch waits
+# for a mailbox. Before SELLER_HOLD_UNTIL_HOUR (ET) sellers wait outright; after it they may use only the pool capacity left beyond the
+# waiting pitches. Warm replies and buyer / partner notes are never held. Off = v8.1.
+BUYER_PITCHES_HOLD_SELLERS = True
+SELLER_HOLD_UNTIL_HOUR = 14
+
+
+def seller_hold(now, accounts, used, caps, *, morning_only=False):
+    """'' = sellers may go; else the reason they wait. morning_only: only the before-cutoff hold (the Touch 2 / 3 bumps)."""
+    if not BUYER_PITCHES_HOLD_SELLERS:
+        return ""
+    try:
+        from engine import desk_dispatch
+        waiting = desk_dispatch.buyer_pitches_waiting(now)
+    except Exception:                                       # noqa: BLE001 - an unreadable ledger never stops the sender
+        return ""
+    if waiting <= 0:
+        return ""
+    if now.astimezone(ET).hour < SELLER_HOLD_UNTIL_HOUR:
+        return f"{waiting} live-deal buyer pitches waiting: cold sellers wait until {SELLER_HOLD_UNTIL_HOUR % 12 or 12} PM ET"
+    if morning_only:
+        return ""
+    spare = sum(max(0, int(caps.get(a.id, 0)) - int(used.get(a.id, 0))) for a in accounts if a.id != "primary")
+    if spare <= waiting:
+        return f"{waiting} live-deal buyer pitches waiting and {spare} pool sends left today: cold sellers wait"
+    return ""
+
+
 def tick_unanswered_followups(now, *, st, queue, start_at=None, rng=None):
     """One follow-up dispatch without consuming the fresh cold counter or its pacing state."""
     from engine import mailbox_pool
     hours = unanswered_followup_hours(now)
     if (not TOUCH2_ENABLED or not hours or start_at and now < start_at or touch2_paused(now)
             or ownership_block() or history_rolled_back(st) or wake_hold(st, now) or restore_hold(now) or not disk_ok()):
+        return None
+    if seller_hold(now, [], {}, {}, morning_only=True):         # v8.2 P4: seller bumps wait for the live-deal buyer pitches
         return None
     accounts = load_accounts()
     fragile = fragile_ids(st, accounts, now)

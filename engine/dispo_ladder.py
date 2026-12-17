@@ -220,6 +220,8 @@ def ladder_pass(now: datetime, *, send: bool = True) -> dict[str, int]:
     for key, deal in list(deals.items()):
         if not under_contract(deal) or committed(deal):
             continue
+        if deal_ledger.pinned_buyer_price(deal):                       # v8.2: a pinned buyer price never steps
+            continue
         contract = contract_price(deal)
         if contract <= 0:
             continue

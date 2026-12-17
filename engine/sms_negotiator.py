@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 
-from engine import walkthrough_policy
+from engine import fact_ledger, walkthrough_policy
 from engine import text_rules
 from engine import (
     ai_negotiator, anthropic_client as ac, anthropic_dispo_brain as brain, deal_ledger as ledger, deal_signals,
@@ -519,6 +519,8 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
         if (not buyer and offer_letter.WRITTEN_OFFER_OUT and offer_letter.NOT_SENT_CLAIM.search(body)
                 and offer_letter.written_offer_out(full_deal, now=now)):
             return "says the written offer is not sent or still coming, but it is already in their inbox"   # v8.1b
+        if (fl := fact_ledger.problems(body, full_deal)):            # v8.2: never "proof of funds will follow" once it went out
+            return fl[0]
         if text_rules.in_person_match(body):                       # v6.0 item 8: never a meeting or the operator attending
             return "proposes or accepts an in-person meeting"
         if text_rules.STRICT_BOOKED and text_rules.EXCUSE.search(body):     # v6.8: never an invented excuse ("something came up")
@@ -673,6 +675,7 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
         "counter_offer_range": [reply.counter or reply.offer_price] * 2 if reply.counter or reply.offer_price else None,
         "allowed_prices": sorted(allowed), "buyer": buyer, "verified_email_sent": reply.emailed,
         "walkthrough_confirmed": reply.walkthrough_confirmed, "non_circumvention_requested": reply.terms,
+        **({"fact_ledger": fact_ledger.build(full_deal, buyer=buyer)} if fact_ledger.ENABLED else {}),
     }, default=str)
     instructions = (
         ac.SANDBOX_RULE + "\nWrite only the next SMS from Maharsh Khatri, Khatri Acquisitions, an unrepresented "
@@ -689,6 +692,7 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
         "Do not disclose a street, contact, link or access code to a buyer before recorded consent. Do not re-ask known facts. "
         "If they ask whether you'll keep tenants or honor a lease, answer it directly: yes, you can buy with the tenants in place "
         "and the existing lease carries over at closing; repeat their rent figure only as they wrote it."
+        + (" " + fact_ledger.RULES if fact_ledger.ENABLED else "")
         + (" To a buyer, price_context is the truth: say the deal is under contract only when its status says so, answer any price "
            "question with price_context.line, never say you don't know what you're asking, and never quote a spread."
            if price_context else "")
