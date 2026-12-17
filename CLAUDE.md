@@ -271,6 +271,11 @@ wholesaling.db                ← SQLite database (git-ignored: contains names/a
 - **Manual download → automatic import** (the agents parse the files): county tax-board owner/deed
   exports (taxrecords-nj.com: robots.txt `Disallow: /`), RealAuction tax-sale pages (firewall serves
   browsers only), Essex TaxDataHub (reCAPTCHA). OPRA requests to tax collectors are the scalable route.
+- **Realtor.com closed to generic crawlers (read 2026-12-17 on the VM)**: its robots.txt now has `User-agent: *` / `Disallow: /` (only
+  ads.txt allowed) and an allowlist of named search / AI bots. `/frontdoor/graphql` is not named; the blanket rule covers it. Every
+  homeharvest path (refill, sniper, sold comps, `listing_lookup`, the importer's live check) therefore requests nothing and reports
+  "robots". That is a real disallow, not our parser: keep failing closed. Supply comes from Duet Sellers, research packs, RentCast
+  within its caps and county / city open data.
 - Never: impersonate a browser, solve/bypass CAPTCHAs, accept click-through terms for the operator, or
   crawl paths a robots.txt disallows. If a source starts refusing us, record it in agent_runs and fall back.
 - Municipal ArcGIS owner layers (learned 2026-10-27, `docs/recon/public_owner_layers.md`): query only our
@@ -3610,6 +3615,17 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     one brokerage into the first (Dec 17: 117 Hamilton-tagged sheet rows with an e-mail, 55 of those e-mails in the registry).
   - **RealtyAPI pause**: `API_QUOTA_REALTYAPI=0` in the VM's .env stops every automated RealtyAPI call (only `listing_intel` makes them,
     through `api_quota.claim`); ZillAPI, RentCast and ATTOM evidence still run. Remove the line to resume.
+- **v8.2.4 reply-engine pass limit, 2026-12-17** (`tests/test_v824_reply_pass_limit.py`): a `mail_hub.py --auto-run` pass started at 2:04 PM
+  ET spent 15+ minutes in `GmailIO.thread_messages` downloading the Hamilton contract thread (every message whole, attachments included, a new
+  IMAP login per folder; the socket kept receiving, so the 30 s read timeout never fired) while it held `.auto_negotiator.lock`, and every
+  2-minute tick skipped "another pass is running". Now: (1) a pass has a hard wall-clock limit (`AUTO_NEG_PASS_SECONDS` 600, sweeps
+  `AUTO_NEG_SWEEP_SECONDS` 2400): `PassTimeout` in the main thread releases the lock, every thread's stack goes to the engine log, and 30 s
+  later the process exits outright; `kill -USR1 <pid>` prints the stacks of a live pass. (2) A pass that finds the lock held ends any other
+  `--auto-run` process older than the sweep limit + 60 s (SIGTERM, then SIGKILL; `mail_hub.pass_processes` reads /proc) and takes the lock.
+  (3) A finished pass exits with `os._exit` (`run_cli`), so a pool worker hung on a socket can't keep it alive. (4) Thread history uses one
+  IMAP connection per thread, reads each message only up to `AUTO_NEG_THREAD_FETCH_BYTES` (256 KB: headers and the written text come first,
+  attachments are cut), and stops once the pass has spent `AUTO_NEG_HISTORY_SECONDS` (240) on history: that message is a thread error, retried
+  whole on the next pass and never answered on half its history.
 
 
 ## Coding standards
