@@ -4884,6 +4884,24 @@ def daily_numbers(st: dict[str, Any], now: datetime, sent: SentIndex | None = No
             "free_gb": gb(free_bytes()), "paused": (pause_active(st, now) or {}).get("why")}
 
 
+FLEET_STATUS = True   # v8.1.1: the digest's Status line is the fleet's, never the primary's hold alone
+
+
+def fleet_status(n: dict[str, Any]) -> str:
+    """v8.1.1 (Dec 16: "Status: PAUSED: held by the operator" while pool1-pool10 sent 18-22 each): the digest's one status line. With one
+    mailbox it is that mailbox's pause; with more, the count still sending and each paused mailbox with its reason."""
+    boxes = n.get("mailboxes") or {}
+    if not FLEET_STATUS or len(boxes) <= 1:
+        return ("PAUSED: " + n["paused"]) if n.get("paused") else "running"
+    paused = [(str(b.get("id") or key), str(b["paused"])) for key, b in boxes.items() if b.get("paused")]
+    if not paused:
+        return "running"
+    if len(paused) == len(boxes):
+        return "PAUSED: " + "; ".join(f"{ident} {why}" for ident, why in paused)
+    return (f"running: {len(boxes) - len(paused)} of {len(boxes)} mailboxes sending (paused: "
+            + "; ".join(f"{ident} {why}" for ident, why in paused) + ")")
+
+
 def digest_text(n: dict[str, Any], now: datetime) -> tuple[str, str]:
     subject = (f"{DAILY_TAG} {now.astimezone(ET).strftime('%a %b %-d')}: {n['partner_sends']} partner + {n['deal_sends']} deal sends, "
                f"{n['replies']} replies, {n['bounces']} bounces")
@@ -4892,7 +4910,7 @@ def digest_text(n: dict[str, Any], now: datetime) -> tuple[str, str]:
             f"Partner sends today: {n['partner_sends']}\nDeal sends today:    {n['deal_sends']}\nBounces:            {n['bounces']}\n"
             f"Replies found:      {n['replies']} ({n['partner_replies']} from partners)\n"
             f"Queue remaining:    {n['deal_queue']} deals, {n['partner_queue']} partners\nFree disk:          {n['free_gb']} GB\n"
-            f"Status:             {('PAUSED: ' + n['paused']) if n['paused'] else 'running'}\n")
+            f"Status:             {fleet_status(n)}\n")
     if routine := n.get("routine_alerts"):
         body += "\nRoutine inbox activity: " + ", ".join(f"{kind} {count}" for kind, count in sorted(routine.items())) + "\n"
     if len(n.get("mailboxes") or {}) > 1:

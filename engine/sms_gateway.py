@@ -88,6 +88,18 @@ class SMSInFlight(SMSError):
     pass
 
 
+class SMSNonMobile(SMSPermissionError):
+    """v8.1.1: the number can't take a text (its digits, or a non-mobile line on our mobile-only Telnyx profile): refused before Telnyx."""
+
+    def __init__(self, reason: str):
+        super().__init__(f"number screen: {reason}")
+        self.reason = reason
+
+
+class SMSHumanHandoff(SMSPermissionError):
+    """v8.1.1: the texter asked for a person: only the operator's own texts go to this number until it is released."""
+
+
 class SMSDuplicate(SMSError):
     """v6.2 step 3a: the same body to the same number inside 24 h, or a second unprompted text to one number inside 24 h."""
 
@@ -1827,6 +1839,12 @@ class SMSGateway:
             body = f"{body} {OPT_OUT_TEXT}"
         if len(body) > 1600:
             raise SMSConfigurationError("SMS body exceeds 1600 characters")
+        from engine import sms_handoff                             # v8.1.1: a texter who asked for a person gets only the operator's texts
+        if sms_handoff.ENABLED and not sms_handoff.operator_key(key) and sms_handoff.halted(contact.phone):
+            raise SMSHumanHandoff("human handoff: automated texts to this number are halted")
+        from engine import number_screen                           # v8.1.1: no text reaches Telnyx for a number it would refuse (40021)
+        if number_screen.SCREEN and (why := number_screen.check(self, contact.phone, now, reply=reply_to is not None)):
+            raise SMSNonMobile(why)
 
         try:
             reservation = self.ledger.reserve_outbound(

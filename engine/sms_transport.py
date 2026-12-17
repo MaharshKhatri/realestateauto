@@ -1201,6 +1201,9 @@ def send_program_text(gateway, phone, body, key, now, zone, *, kind="buyer", mar
         return "skipped", ""
     if landline_first_text(gateway, phone, now):
         return "landline", ""
+    from engine import number_screen                                # v8.1.1: the digits + line type before any reservation
+    if number_screen.SCREEN and (why := number_screen.check(gateway, phone, now)):
+        return ("landline" if number_screen.permanent(why) else "deferred"), ""
     contact = gateway.ledger.get_contact(phone)
     if not contact or not contact.sms_permitted or not contact.consent_source:
         if not direct_b2b():
@@ -1228,6 +1231,9 @@ def send_operator_text(gateway, phone, body, key, now, zone):
     """v6.0 item 15: one operator correction (scripts/sms_send.py) through the program's own gates: consent (a recorded opt-in or
     SMS_DIRECT_B2B), the stop list, the campaign number reservation (brand cap, 0.25/s throttle, carrier brake), quiet hours and the
     duplicate guard. Unlike a program text it may go inside the 48-hour cooldown (it answers a live thread). -> (status, from_number)."""
+    from engine import number_screen                                # v8.1.1: digits that can never take a text are marked e-mail-only
+    if number_screen.SCREEN and number_screen.structural_problem(phone):
+        return "email_only:" + number_screen.check(gateway, phone, now), ""
     if sourcing.sms_toll_free(phone) or gateway.ledger.is_suppressed(phone):
         return "suppressed", ""
     contact = gateway.ledger.get_contact(phone)
@@ -1237,6 +1243,9 @@ def send_operator_text(gateway, phone, body, key, now, zone):
         contact = SMSContact(phone=phone, timezone=str(zone), sms_permitted=True, consent_source="b2b_operator", business_line=True)
     if gateway.ledger.outbound_status(key):                          # the same text to the same number already went
         return "duplicate", ""
+    # v8.1.1: 52 of Dec 16's 54 40021s were operator texts, never screened
+    if number_screen.SCREEN and (why := number_screen.check(gateway, phone, now, reply=texted_us(gateway, phone))):
+        return ("email_only:" if number_screen.permanent(why) else "held:") + why, ""
     gate = desk_state.read(Path(gateway.config.state_dir) / "telnyx_campaign.json", {})
     number = reserve_number(gate, key, phone, body, now, lane="cold", state_dir=gateway.config.state_dir)
     if not number:
@@ -1265,6 +1274,9 @@ def _dispatch_program(gateway, gate, item, now, rng):
         return "skipped"
     if not parent and landline_first_text(gateway, phone, now):
         return "skipped"
+    from engine import number_screen                                # v8.1.1: every program text, follow-ups included
+    if number_screen.SCREEN and (why := number_screen.check(gateway, phone, now, reply=bool(parent) and texted_us(gateway, phone))):
+        return "skipped" if number_screen.permanent(why) else "deferred"
     with_notice = body
     if append_opt_out() and gateway.ledger.needs_opt_out_notice(phone, now=now, idempotency_key=key):
         with_notice += " " + OPT_OUT_TEXT
@@ -1441,6 +1453,9 @@ def send_reply(gateway, message, body, *, key, sleep=time.sleep):
     if mps <= 0:
         raise RuntimeError("Telnyx campaign throughput is unavailable")
     phone = message.from_phone
+    from engine import number_screen                                # v8.1.1: a non-mobile texter is answered by e-mail, never a 40021
+    if number_screen.SCREEN and number_screen.check(gateway, phone, gateway.clock(), reply=True):
+        return "email_only", None
     # A short wait for the campaign token is independent of the cold sender's quiet hours and counters.
     deadline = time.monotonic() + REPLY_SLOT_WAIT_SECONDS
     while True:

@@ -779,7 +779,7 @@ def _pre_v81_defaults(request):
     """v8.1: polite passes, the SMS rewrite pass, the no-raise ladder, cross-deal routing, SMS tiers, the cold-metro whitelist and the primary
     desk cap. Older fixtures pin the v8.0.1 behavior; tests/test_v81_* run the new rules."""
     mod_name = request.module.__name__.rpartition(".")[2]
-    if mod_name.startswith("test_v81_"):
+    if mod_name.startswith(("test_v81_", "test_v811_")):
         yield
         return
     import importlib
@@ -822,3 +822,37 @@ V81_SWITCHES.append(("engine.deal_ledger", "AUTO_CLOSE", False))
 V81_SWITCHES.append(("engine.ai_negotiator", "COMPETING_REPLY", False))
 V81_SWITCHES.append(("engine.sms_negotiator", "COMPETING_TEXT", False))
 V81_SWITCHES.append(("engine.offer_letter", "WRITTEN_OFFER_OUT", False))
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _pre_v811_defaults(request):
+    """v8.1.1: the number screen in front of Telnyx, the SMS human handoff, buyer anchoring after "Confirmed", the honest buyer price,
+    the pool fallback for hunt pitches and the fleet status line. Older fixtures (invented 555 numbers fail the number's own checks)
+    pin them off; tests/test_v811_* run the new rules."""
+    mod_name = request.module.__name__.rpartition(".")[2]
+    if mod_name.startswith("test_v811_"):
+        yield
+        return
+    import importlib
+    mp = pytest.MonkeyPatch()
+    for module, name, value in V811_SWITCHES:
+        mp.setattr(importlib.import_module(module), name, value)
+        if module == "scripts.national_autopilot":
+            import sys
+            from pathlib import Path
+            scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+            if scripts_dir not in sys.path:
+                sys.path.insert(0, scripts_dir)
+            mp.setattr(importlib.import_module("national_autopilot"), name, value)
+    yield
+    mp.undo()
+
+
+V811_SWITCHES: list[tuple[str, str, object]] = [
+    ("engine.number_screen", "SCREEN", False),
+    ("engine.sms_handoff", "ENABLED", False),
+    ("engine.sms_negotiator", "ANCHOR_AFTER_CONFIRM", False),
+    ("engine.sms_negotiator", "HONEST_BUYER_PRICE", False),
+    ("engine.desk_dispatch", "POOL_FALLBACK", False),
+    ("scripts.national_autopilot", "FLEET_STATUS", False),
+]

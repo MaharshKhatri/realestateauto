@@ -12,6 +12,7 @@ IMMEDIATE = {
     "APPROVE-CONTRACT": "APPROVE-CONTRACT",
     "HOT-DEAL-ACTION": "HOT-DEAL-ACTION",
     "SYSTEM-CRITICAL": "SYSTEM-CRITICAL",
+    "HUMAN-HANDOFF": "CEO-ACTION",          # v8.1.1: a texter asked for a person / called out the bot: auto-replies halted on that thread
     "SYSTEM_FAILURE": "SYSTEM-CRITICAL",
     "API_OR_AUTH_EXHAUSTED": "SYSTEM-CRITICAL",
     "SELLER-NET-CALL": "CALL-NOW",          # v5.6: the seller's net fits our ceiling: call with the exact offer script
