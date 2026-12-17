@@ -34,7 +34,8 @@ def _plan():
 
 def test_dedupes_skips_and_adds_unverified_in_the_metro():
     new, c = _plan()
-    assert c == {"rows": 7, "new": 2, "duplicate": 2, "no_contact": 2, "bad_email": 1, "stopped": 1, "unknown_market": 1}
+    assert c == {"rows": 7, "new": 2, "duplicate": 1, "updated": 1, "no_contact": 2, "bad_email": 1, "stopped": 1,
+                 "unknown_market": 1}      # v8.2.3: the known e-mail row brings a new tag (merged, not dropped)
     pat = new[0]
     assert pat["market"] == "Detroit, MI" and pat["email_verdict"] == "" and pat["source"] == "duet_sheet"
     assert pat["phone"] == "+13135550101" and pat["price_min"] == 40000 and pat["max_price"] == 90000

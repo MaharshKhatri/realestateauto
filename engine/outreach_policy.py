@@ -187,10 +187,40 @@ def buyer_release(deal, *, booking):
     return " ".join(filter(None, (f"The property is {deal['street']}, {deal.get('market', '')}.", buyer_cma(deal), next_step)))
 
 
+# v8.2.3 (operator 2026-12-17, Hamilton): a per-deal operator flag lets the FIRST buyer touch name the property's street on that one deal.
+# Set only by scripts/pin_buyer_price.py --reveal-address on (ledger `reveal_address_pre_confirm` is True, the boolean, plus who/when);
+# nothing in the desk writes it. It never applies in a buy-box-only state (MI, AL, any state whose gate entry has no_property_marketing),
+# an inquiry-only / not-cleared state, a blocked state, a deal with no real state, or when the state rules can't be read. The listing
+# agent's contacts stay protected until a signed agreement whatever the flag says. Off: the v8.2.2 rule (no street before "Confirmed").
+REVEAL_ADDRESS_FLAG = True
+REVEAL_NEVER_STATES = frozenset({"MI", "AL"})
+
+
+def reveal_address_ok(deal) -> bool:
+    """True only when the operator set `reveal_address_pre_confirm` on this deal AND its state lets buyer e-mail name a property."""
+    if not REVEAL_ADDRESS_FLAG or not isinstance(deal, dict) or deal.get("reveal_address_pre_confirm") is not True:
+        return False
+    st = str(deal.get("state") or "").strip().upper()
+    if len(st) != 2 or st in REVEAL_NEVER_STATES or st in HARD_BLOCK:
+        return False
+    try:
+        from engine import send_state_gate as ssg
+        rules = ssg.load_rules()
+        if not rules.readable or st in rules.blocked or st in rules.not_cleared:
+            return False
+        entry = rules.entries.get(st)
+        if entry is None or entry.status != "allowed" or entry.no_property_marketing or entry.problems():
+            return False
+        from engine import buyer_shortlist
+        return buyer_shortlist.marketing(deal) == "allowed"
+    except Exception:                                                 # noqa: BLE001 - an unreadable rule never reveals an address
+        return False
+
+
 def anti_circumvention_guard(text, deal, buyer=None):
     """An acknowledgement is scoped to this deal, buyer and inbound message."""
     buyer = buyer or {}
-    confirmed = bool(buyer.get("anti_circumvention_confirmed") and buyer.get("confirmation_message_id"))
+    confirmed = bool(buyer.get("anti_circumvention_confirmed") and buyer.get("confirmation_message_id")) or reveal_address_ok(deal)
     body = clean(text).casefold()
     digits = re.sub(r"\D", "", body)
     if not buyer.get("signed_agreement_id"):

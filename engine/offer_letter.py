@@ -271,6 +271,8 @@ def dispatch(key, ident, now):
         row = deal["offer_letters"][ident]
         if row["status"] == "sent":
             return "already_sent"
+        if STRICT_STATUS and row["status"] not in RETRYABLE:        # v8.2.3: an operator hold / unknown status is never sent
+            return "held"
         if (deal.get("stage") in {"DEAD", "ASSIGNED_CLOSED", "UNDER_CONTRACT"} or
                 not outreach_policy.seller_allowed(deal.get("state"), now, attorney_cleared=deal.get("attorney_cleared") is True)
                 or (deal.get("facts") or {}).get("title_issues") or na.suppression_reason(row["recipient"], now)):
@@ -350,6 +352,18 @@ def dispatch(key, ident, now):
         return "sent"
 
 
+# v8.2.3 (Dec 17, 1:29 PM: a letter row ops parked as "held_ops" was sent the moment the sender restarted, because the pass retried every
+# status but "sent" / "duplicate"): only the statuses this module writes for an unfinished letter are ever retried. Any other status, an
+# operator hold included, is held and never sent by software.
+RETRYABLE = frozenset({"pending", "reply_queued", "reserved", "unknown"})
+STRICT_STATUS = True
+
+
+def retryable(row) -> bool:
+    status = str((row or {}).get("status") or "")
+    return status in RETRYABLE if STRICT_STATUS else status not in ("sent", "duplicate")
+
+
 def send_pending(now, *, limit=25):
     from engine.auto_negotiator import load_state as reply_state
     counts = {"sent": 0, "pending": 0, "errors": 0}
@@ -362,7 +376,7 @@ def send_pending(now, *, limit=25):
     jobs = [(row.get("created_at", ""), deal_id, key)
             for deal_id, deal in deal_ledger.doc()["deals"].items()
             for key, row in (deal.get("offer_letters") or {}).items()
-            if row["status"] not in ("sent", "duplicate") and (row["status"] != "reply_queued" or
+            if retryable(row) and (row["status"] != "reply_queued" or
                 ((deal_id, key) not in reply_queue and now - datetime.fromisoformat(row["created_at"]) >= timedelta(minutes=20)))]
     for _, deal_id, key in sorted(jobs)[:limit]:
         try:
