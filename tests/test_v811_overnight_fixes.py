@@ -218,3 +218,19 @@ def test_digest_status_is_the_fleets_not_the_primarys_hold():
     line = na.fleet_status(n)
     assert line.startswith("running: 10 of 11 mailboxes sending") and "primary held by the operator" in line
     assert na.fleet_status({"paused": "x", "mailboxes": {"primary": {"id": "primary", "paused": "x"}}}) == "PAUSED: x"
+
+
+def test_confirmed_with_a_pitch_action_on_record_unlocks_the_deal(opened):
+    """2026-12-17 12:17 PM ET: `_anchor_deals` read pitch actions with a name only sms_transport defines (DESK_PITCH_KINDS), so a
+    "Confirmed" from a buyer with a pitch action on record raised NameError and got nothing back."""
+    with desk_state.edit(dl.path(), {"deals": {}}) as doc:
+        doc["deals"][opened.key].setdefault("actions", {})["a-pitch-1"] = {
+            "kind": "pitch", "to": BUYER, "channel": "sms", "status": "sent", "sent_at": opened.live.now[0].isoformat()}
+    live = opened.live
+    count = len(live.sent)
+    live.inbound("Confirmed", who=BUYER, number=live.sent[-1].get("from", B), step=120)
+    assert len(live.sent) == count + 1
+    reply = live.sent[-1]["text"]
+    assert "Which deal" not in reply
+    assert "208 W Woodland St" in reply
+    assert dl.doc()["deals"][opened.key]["buyers"][BUYER].get("anti_circumvention_confirmed")

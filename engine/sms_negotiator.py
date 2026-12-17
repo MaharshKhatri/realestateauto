@@ -188,7 +188,7 @@ def _anchor_deals(phone, to_phone, history, deals, linked, received_at) -> list[
         if isinstance(row, dict) and (row.get("withdrawn") or row.get("passed")):
             continue
         pitched = [a for a in (deal.get("actions") or {}).values()
-                   if isinstance(a, dict) and ledger.digits(a.get("to") or "") == digits and a.get("kind") in DESK_PITCH_KINDS]
+                   if isinstance(a, dict) and ledger.digits(a.get("to") or "") == digits and a.get("kind") in transport.DESK_PITCH_KINDS]
         if key in linked or row or pitched:
             live.append((deal, max((str(a.get("sent_at") or a.get("at") or "") for a in pitched), default="")))
     if not live:
