@@ -3587,6 +3587,19 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     number's cold, follow-up and program texts until 24 h after the last one; replies still go. It is read from the ledger, so a restart
     can't clear it (Dec 17, 1:17 PM: the 4th 40002 went out 25 s after a restart because `carrier_brake` lapses 30 minutes after the last
     attempt). `--pool-status` shows "cold held".
+- **v8.2.3 hot-fixes, 2026-12-17** (`tests/test_v823_hotfixes.py`, `tests/test_v823_reveal_address.py`):
+  - **NameError in the signature cleaner**: `human_copy.apply_mailbox_signature` called an undefined `brand_name()` (now `brand()`) for any line
+    after the sign-off it didn't recognize; the Hamilton "Disclosure: ..." lines reached it and the sender's first tick after the 1:29 PM restart
+    died, so no pool e-mail went out. `test_no_undefined_names_in_runtime_code` runs pyflakes (dev extra) over engine / scripts / core / db /
+    swarm / web and fails on any undefined name (annotation-only `Any` and the except-closure `exc` excepted).
+  - **Offer letters retry only unfinished rows** (`offer_letter.RETRYABLE` = pending, reply_queued, reserved, unknown; `STRICT_STATUS`): any other
+    status, an operator hold such as "held_ops" included, is held by `send_pending` and `dispatch` and never sent by software (1:29 PM: a
+    parked $68K letter went out at the restart).
+  - **Operator address reveal** (`outreach_policy.reveal_address_ok`, `REVEAL_ADDRESS_FLAG`): ledger `reveal_address_pre_confirm` (the boolean
+    True, set only by `scripts/pin_buyer_price.py --street ... --reveal-address on|off`, which refuses a gated state) lets buyer copy on that one
+    deal name its street before "Confirmed". Never in MI / AL, a state whose gate entry has `no_property_marketing` or isn't `allowed`, an
+    inquiry-only / not-cleared / blocked state, a deal with no state, or when the rule file can't be read. The listing agent's e-mail, phone,
+    name and brokerage stay protected until a signed agreement whatever the flag says.
 
 
 ## Coding standards

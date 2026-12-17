@@ -721,7 +721,7 @@ def apply_mailbox_signature(text: str, sender_email: str | None, op: dict[str, s
             continue
         if _LEGACY_SIG_LINE_RE.match(s) or s == str(op.get("phone") or "").strip() or s == DEFAULT_DIRECT_PHONE:
             continue
-        if brand_name() and s.casefold() == brand_name().casefold():
+        if brand() and s.casefold() == brand().casefold():
             continue
         if str(op.get("company") or "").strip().casefold() == s.casefold():
             continue
