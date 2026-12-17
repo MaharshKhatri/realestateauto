@@ -3650,6 +3650,16 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     day's growth since `start()` for a job on the live paths), at AI_DAILY_CAP_USD read from the env FILES (never the process env), or at
     `BURN_STOP_ET` (18:20; the billing cycle rolls over at 6:30 PM). Read-only; fails closed.
 
+- **v8.2.6 thread history by Gmail thread id, 2026-12-17** (`tests/test_v826_thread_id_history.py`; older fixtures pinned by conftest
+  `_pre_v826_defaults` / `V826_SWITCHES`): v8.2.5 went live at 3:41 PM and the 3:49 / 4:01 PM passes still answered 0 with 24 "history
+  budget spent". One history ran an IMAP search per Message-ID / References / In-Reply-To needle x 3 headers x 3 folders (a long thread's
+  References made ~90 searches), and messages were taken oldest first every pass, so the same ones were deferred again and again. Now
+  (`THREAD_ID_SEARCH`) the inbound message's Gmail thread id (`gmail_thread_id`: `UID FETCH (X-GM-THRID)`) is read once and each folder
+  gets one `X-GM-THRID` search, plus the Message-ID it answers and the counterparty-scoped subject (no thread id = the old needle
+  searches); each history also has its own `AUTO_NEG_THREAD_SECONDS` (90) limit inside the pass budget; and (`DEFER_LAST`,
+  `pass_order` / `record_deferred`, state key `history_deferred`, at most 300 rows) a message deferred on earlier passes goes after the
+  ones not deferred as often. Each history logs "history <mailbox> N msgs N searches N.Ns thrid=y|n [deferred]". The SMS-pack replay
+  never scores an unfilled "{placeholder}" expectation.
 
 ## Coding standards
 

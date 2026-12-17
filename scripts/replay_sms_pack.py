@@ -64,7 +64,8 @@ def score(case, body, inbound):
         return ["stuck: no reply"]
     why = []
     low = body.lower()
-    why += [f"missing:{w}" for w in case.get("must_include") or [] if w.lower() not in low]
+    # an expectation still holding an unfilled placeholder ("{locked_buyer_price}") can't be scored as text
+    why += [f"missing:{w}" for w in case.get("must_include") or [] if "{" not in w and w.lower() not in low]
     why += [f"banned:{w}" for w in case.get("must_not_include") or [] if w.lower() in low]
     gates = case["gates"]
     first = re.split(r"(?<=[.!?])\s+", body.strip())[0]

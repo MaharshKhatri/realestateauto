@@ -1073,6 +1073,49 @@ THREAD_FETCH_BYTES = max(16384, int(os.environ.get("AUTO_NEG_THREAD_FETCH_BYTES"
 
 HISTORY_LAZY = True                     # v8.2.5: the history clock starts at the first thread read; the first history always completes
 SUBJECT_SCOPED = True                   # v8.2.5: the subject search is ANDed with the counterparty
+# v8.2.6 (Dec 17, 3:49 and 4:01 PM on v8.2.5: 0 answered, 24 "history budget spent"): one thread history ran ~90 IMAP searches (every
+# Message-ID / References / In-Reply-To needle x 3 headers x 3 folders), so the first two or three threads used the whole budget, and the
+# messages were taken in the same order every pass, so the same ones were deferred again and again.
+THREAD_ID_SEARCH = True                 # Gmail: one X-GM-THRID search per folder (plus the reply-to id and the scoped subject)
+THREAD_SECONDS = max(15, int(os.environ.get("AUTO_NEG_THREAD_SECONDS", "90") or 90))   # one history's own limit inside the pass budget
+DEFER_LAST = True                       # a message deferred on earlier passes goes after the ones not yet tried
+_THRID = re.compile(rb"X-GM-THRID (\d+)")
+
+
+def pass_order(msgs, acct_id: str, st: dict[str, Any]) -> list[Any]:
+    """Oldest first, but (v8.2.6) a message whose history was deferred on earlier passes goes after the ones not deferred as often."""
+    deferred = st.get("history_deferred", {}) if DEFER_LAST else {}
+    return sorted(msgs, key=lambda m: (min(int(deferred.get(f"{acct_id}|{m.message_id}", 0) or 0), 9), m.date))
+
+
+def record_deferred(st: dict[str, Any], thread_errors, done) -> None:
+    """Count each deferral; a message handled since leaves the count. At most 300 rows are kept."""
+    if not DEFER_LAST:
+        return
+    deferred = st.setdefault("history_deferred", {})
+    for mb, mid in thread_errors:
+        if mid:
+            deferred[f"{mb}|{mid}"] = int(deferred.get(f"{mb}|{mid}", 0) or 0) + 1
+    for key in [k for k in deferred if k.partition("|")[2] in done]:
+        deferred.pop(key, None)
+    for key in list(deferred)[:max(0, len(deferred) - 300)]:
+        deferred.pop(key, None)
+
+
+def gmail_thread_id(conn, uid: int | str) -> str:
+    """The Gmail thread id (X-GM-THRID) of a message in the selected folder, or "" when the server can't say."""
+    try:
+        typ, data = conn.uid("fetch", str(uid), "(X-GM-THRID)")
+    except (imaplib.IMAP4.error, OSError, ValueError, TypeError):
+        return ""
+    if typ != "OK":
+        return ""
+    for part in data or ():
+        for chunk in (part if isinstance(part, tuple) else (part,)):
+            hit = _THRID.search(chunk) if isinstance(chunk, (bytes, bytearray)) else None
+            if hit:
+                return hit.group(1).decode()
+    return ""
 
 
 class HistoryBudget(OSError):
@@ -1211,11 +1254,28 @@ class GmailIO:
         deadline = getattr(self, "history_deadline", None)
         if HISTORY_LAZY and not getattr(self, "history_done", 0):
             deadline = None                                      # v8.2.5: every pass finishes at least one history (PASS_LIMIT still bounds it)
+        if THREAD_ID_SEARCH:
+            own_limit = time.monotonic() + THREAD_SECONDS       # v8.2.6: one slow thread can no longer take the whole pass budget
+            deadline = own_limit if deadline is None else min(deadline, own_limit)
         conn = None
+        thrid = ""
+        started = time.monotonic()
+        self.thread_searches = 0
         try:
+            if (THREAD_ID_SEARCH and inb.uid and inb.folder in ("inbox", "spam")
+                    and (deadline is None or time.monotonic() <= deadline)):
+                try:
+                    conn, _user = self.na.imap_connect(acct)
+                    if gmail_imap(conn):
+                        name = "INBOX" if inb.folder == "inbox" else f'"{self.na._spam_folder(conn)}"'
+                        if conn.select(name, readonly=True)[0] == "OK":
+                            thrid = gmail_thread_id(conn, inb.uid)
+                except (OSError, RuntimeError, imaplib.IMAP4.error):
+                    _close_imap(conn)                            # the folder reads below reconnect and use the needle searches
+                    conn, thrid = None, ""
             for label in ("inbox", "sent", "spam"):
                 conn = self._thread_folder(conn, acct, mailbox, label, inb, deadline, id_queries, subject, subject_query, sender_query,
-                                           since_str, own, keep_data, out)
+                                           since_str, own, keep_data, out, thrid=thrid)
                 if conn is False:
                     conn = None
                     break
@@ -1226,6 +1286,10 @@ class GmailIO:
         while hits := [m for m in pending if any(same_thread(member, m) for member in members)]:
             members.extend(hits)
             pending = [m for m in pending if m not in hits]
+        if THREAD_ID_SEARCH:
+            self.na.log(f"auto-negotiator: history {mailbox} {len(members)} msgs {getattr(self, 'thread_searches', 0)} searches "
+                        f"{time.monotonic() - started:.1f}s thrid={'y' if thrid else 'n'}"
+                        f"{' deferred' if (mailbox, inb.message_id) in self.thread_errors else ''}")
         if (mailbox, inb.message_id) not in self.thread_errors:
             self.history_done = getattr(self, "history_done", 0) + 1
             self.thread_cache[key] = sorted(members, key=lambda m: m.date)
@@ -1233,7 +1297,7 @@ class GmailIO:
         return sorted(members, key=lambda m: m.date)
 
     def _thread_folder(self, conn, acct, mailbox, label, inb, deadline, id_queries, subject, subject_query, sender_query, since_str, own,
-                       keep_data, out):
+                       keep_data, out, thrid: str = ""):
         """One folder of a thread's history on ONE connection per thread (v8.2.4: was a new login per folder). Each message is read only up to
         THREAD_FETCH_BYTES (headers and the written text come first; attachments are cut), and nothing more is read once the pass's history
         budget is spent: the message is marked a thread error, so it is retried whole on the next pass, never answered on half a history.
@@ -1251,8 +1315,16 @@ class GmailIO:
                 if typ != "OK":
                     raise OSError(f"could not open {label} read-only")
                 found: set[bytes] = set()
-                searches: list[tuple[str, ...]] = [("HEADER", hdr, needle) for needle in sorted(id_queries)
-                                                   for hdr in ("Message-ID", "References", "In-Reply-To")]
+                if thrid:
+                    # v8.2.6: Gmail's own thread id finds every message of the conversation in one search; the message it answers is
+                    # looked up by its Message-ID (a reply Gmail filed in another conversation), and the scoped subject search follows
+                    reply_to = _imap_search_token((inb.in_reply_to or "").strip("<>"))
+                    searches: list[tuple[str, ...]] = [("X-GM-THRID", thrid)]
+                    if reply_to:
+                        searches.append(("HEADER", "Message-ID", reply_to))
+                else:
+                    searches = [("HEADER", hdr, needle) for needle in sorted(id_queries)
+                                for hdr in ("Message-ID", "References", "In-Reply-To")]
                 if subject and inb.sender:
                     party = "To" if label == "sent" else "From"
                     if subject_query and sender_query and SUBJECT_SCOPED:
@@ -1264,6 +1336,9 @@ class GmailIO:
                     elif sender_query:
                         searches.append(("HEADER", party, sender_query))
                 for criteria in searches:
+                    if deadline is not None and time.monotonic() > deadline:
+                        raise HistoryBudget("thread history budget spent")
+                    self.thread_searches = getattr(self, "thread_searches", 0) + 1
                     typ, data = imap_scoped_search(conn, 60, since_str, *criteria)
                     if typ != "OK":
                         raise OSError("incomplete thread search")
@@ -1962,7 +2037,7 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
                     emit("SYSTEM-CRITICAL", f"{acct_id} IMAP auth failure", "The mailbox credentials were rejected.")
             na.log(f"auto-negotiator: {acct_id} {folder} unreadable ({type(error).__name__})")
             continue
-        for inb in sorted(msgs, key=lambda m: m.date):
+        for inb in pass_order(msgs, acct_id, st):
                 out["read"] += 1
                 if inb.message_id and inb.message_id in done and not sweep:
                     out["already_processed"] += 1                # re-read from the lookback window: handled on an earlier pass
@@ -2194,6 +2269,7 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
             key = mb + "|" + folder
             if not error and (mb, folder) not in retry_pages and key in io.pending_cursors:
                 st.setdefault("imap_cursors", {})[key] = io.pending_cursors[key]
+    record_deferred(st, getattr(io, "thread_errors", ()), done)
     st["processed"] = list(done)
     save_state(st)
     if ctl["mode"] in ("live", "full_autonomous"):
