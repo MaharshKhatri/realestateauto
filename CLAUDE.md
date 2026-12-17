@@ -3627,6 +3627,29 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   attachments are cut), and stops once the pass has spent `AUTO_NEG_HISTORY_SECONDS` (240) on history: that message is a thread error, retried
   whole on the next pass and never answered on half its history.
 
+- **v8.2.5 reply drain, Dec 16 pack, burn guard, 2026-12-17** (`tests/test_v825_history_budget.py`, `test_v825_duet_pack_dec16.py`,
+  `test_v825_burn_guard.py`; older fixtures pinned by conftest `_pre_v825_defaults` / `V825_SWITCHES`):
+  - **The history budget started too early** (3:11 and 3:18 PM passes: read 33, matched 16, answered 0, 21 errors "history budget
+    spent"): v8.2.4 started `AUTO_NEG_HISTORY_SECONDS` when the pass's GmailIO was built, so the inbox read used it up before the first
+    thread. Now the clock starts at the first thread read (`HISTORY_LAZY`), the first history of every pass always completes, and the
+    Subject search is ANDed with the counterparty (`SUBJECT_SCOPED`: From in INBOX / Spam, To in Sent), so a common subject no longer
+    pulls every thread that shares it.
+  - **A yes to our check-back ask gets no reply** (`text_rules.checkback_ack`, `CHECKBACK_ACK`; pack failure 16): a short reply made only
+    of yes / courtesy words, no question or number, right after our "may I check back in a few weeks?" text; `sms_negotiator` sends
+    nothing and stamps the agent's deals `checkback_at` (+21 days, `record_checkback`); the redraft sweep and [UNANSWERED] skip it.
+  - **A live conversation is not cut off by the daily answer cap** (`conversation.ENGAGED_ANSWER_EXEMPT`; pack failure 15): an answer to
+    someone who wrote us in the last 24 hours is held only by the anti-loop ceiling (`ENGAGED_ANSWER_CEILING` 30 a day).
+  - **Training pack** `tests/fixtures/golden/duet_pack_dec16.json` (16 SMS cases, anonymized). One rule name: `no_reply_to_ack` (the old
+    `no_reply_to_tapback` is renamed in both packs; `source.gate_aliases` maps it). "Transfer me to a human" / "train your AI" stay the v8.1.1
+    human handoff (field `desk_rule`), whatever the pack's ideal reply says.
+  - **Replay** `scripts/replay_sms_pack.py` runs every SMS case through the real `sms_negotiator._choose` (prompt, gates, redraft,
+    templates) and scores it (must / must-not words, price in sentence 1, closing step, Confirmed template, in-person). Default offline
+    (no model: audits the template layer, $0); `--live --allot N --samples K` under `engine/burn_guard`. Nothing is sent. Report:
+    `data/brain/replay_sms_<stamp>.json`.
+  - **`engine/burn_guard.py`** `check(job, allot, worst, now, baseline=)`: refuses at the job's allotment (its own ledger rows, or the
+    day's growth since `start()` for a job on the live paths), at AI_DAILY_CAP_USD read from the env FILES (never the process env), or at
+    `BURN_STOP_ET` (18:20; the billing cycle rolls over at 6:30 PM). Read-only; fails closed.
+
 
 ## Coding standards
 

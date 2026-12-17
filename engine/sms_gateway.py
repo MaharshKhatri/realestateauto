@@ -1285,7 +1285,18 @@ class ComplianceLedger:
             and not text_rules.is_reaction(r["text"] or "")
             and not text_rules.is_non_re_spam(r["text"] or "")
             and not text_rules.polite_pass(r["text"] or "")                 # v8.1: a polite pass has nothing to answer
+            and not text_rules.checkback_ack(r["text"] or "", self._last_out_body(r["from_phone"], r["received_at"]))  # v8.2.5
         ]
+
+    def _last_out_body(self, phone: str, before: Any) -> str:
+        """The body of our last text to this phone before `before` (v8.2.5: a yes to our check-back ask is not stuck)."""
+        try:
+            with self._db() as db:
+                row = db.execute("SELECT body FROM sms_history WHERE phone=? AND COALESCE(direction,'out')='out' AND at<=? "
+                                 "ORDER BY at DESC LIMIT 1", (phone, str(before))).fetchone()
+        except sqlite3.Error:
+            return ""
+        return str(row["body"] or "") if row else ""
 
     def reopen_handoff(self, provider: str, event_id: str) -> bool:
         with self._db() as db:

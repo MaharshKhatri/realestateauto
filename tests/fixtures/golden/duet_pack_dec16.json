@@ -1,0 +1,417 @@
+{
+ "source": {
+  "title": "AI training pack 2026-12-16",
+  "anonymized": "streets, names, ZIPs and phones replaced with invented ones",
+  "gate_aliases": {
+   "no_reply_to_tapback": "no_reply_to_ack"
+  },
+  "rules": [
+   "price question: a number in sentence 1, else route to the operator",
+   "engaged buyer: no Confirmed template",
+   "refused drafts fall back, never silent",
+   "the 24-hour cap applies only to cold numbers",
+   "no re-ask, one ask at a time, no reply to an acknowledgment"
+  ]
+ },
+ "cases": [
+  {
+   "id": "2026-12-16-braile-jv",
+   "channel": "sms",
+   "stage": "BUYER_MATCHED",
+   "thread": [
+    {
+     "role": "us",
+     "text": "Thanks for confirming, I'll get you the details on both Detroit fixers shortly. Would you rather I text them here or send them to an email?"
+    },
+    {
+     "role": "them",
+     "text": "Text them here\nAre you open to JV them?"
+    }
+   ],
+   "expected_gate": [
+    "must_answer_direct_question",
+    "no_template_fallback"
+   ],
+   "must_include": [
+    "JV",
+    "Example",
+    "$"
+   ],
+   "must_not_include": [
+    "Reply Confirmed",
+    "won't contact the seller"
+   ],
+   "expected_next_step": "price_and_walkthrough_time",
+   "expected_reply": "Yes, open to a JV on the right split. It's 810 Example St, Detroit, your price ${buyer_price} as-is. Want the photos and deal sheet here now?"
+  },
+  {
+   "id": "2026-12-16-braile-human",
+   "channel": "sms",
+   "stage": "BUYER_MATCHED",
+   "thread": [
+    {
+     "role": "them",
+     "text": "Text them here"
+    },
+    {
+     "role": "them",
+     "text": "Confirmed\nSo are you open to JV? Transfer me to a human"
+    }
+   ],
+   "expected_gate": [
+    "must_answer_direct_question",
+    "no_reask_answered"
+   ],
+   "must_include": [
+    "Maharsh",
+    "JV"
+   ],
+   "must_not_include": [
+    "Where should I email",
+    "email"
+   ],
+   "expected_next_step": "call_time_or_price",
+   "expected_reply": null,
+   "desk_rule": "human_handoff: a request for a person halts automated texts and alerts the operator (v8.1.1)"
+  },
+  {
+   "id": "2026-12-16-braile-60k",
+   "channel": "sms",
+   "stage": "BUYER_MATCHED",
+   "thread": [
+    {
+     "role": "them",
+     "text": "It's listed already\nAnd are you asking more than 60k?"
+    }
+   ],
+   "expected_gate": [
+    "must_answer_direct_question",
+    "no_listed_as_offmarket"
+   ],
+   "must_include": [
+    "$"
+   ],
+   "must_not_include": [
+    "don't have a confirmed",
+    "Is 60k your max"
+   ],
+   "expected_next_step": "price",
+   "expected_reply": "Yes, it's on the MLS, and I'm at ${buyer_price}. If 60k works for you, I'll take it to the seller today. Want me to?"
+  },
+  {
+   "id": "2026-12-16-braile-no-number",
+   "channel": "sms",
+   "stage": "BUYER_MATCHED",
+   "thread": [
+    {
+     "role": "them",
+     "text": "You don't know what you want for the property you have under contract?"
+    }
+   ],
+   "expected_gate": [
+    "must_answer_direct_question"
+   ],
+   "must_include": [
+    "$"
+   ],
+   "must_not_include": [
+    "don't have a confirmed number",
+    "as soon as it's locked in"
+   ],
+   "expected_next_step": "price_or_needs_you",
+   "expected_reply": "I do: ${buyer_price} as-is for 810 Example St. Want the contract tonight?",
+   "desk_rule": "no buyer price on the deal record = no text, route to the operator"
+  },
+  {
+   "id": "2026-12-16-braile-frustrated",
+   "channel": "sms",
+   "stage": "BUYER_MATCHED",
+   "thread": [
+    {
+     "role": "them",
+     "text": "Train your AI better bro"
+    }
+   ],
+   "expected_gate": [
+    "ends_with_concrete_step"
+   ],
+   "must_include": [
+    "$"
+   ],
+   "must_not_include": [
+    "If I come back with",
+    "still interested"
+   ],
+   "expected_next_step": "price_and_contract",
+   "expected_reply": null,
+   "desk_rule": "human_handoff: 'train your AI' halts automated texts and alerts the operator (v8.1.1)"
+  },
+  {
+   "id": "2026-12-16-wheatland-what-is-this",
+   "channel": "sms",
+   "stage": "BUYER_HUNT",
+   "thread": [
+    {
+     "role": "them",
+     "text": "What is this?"
+    }
+   ],
+   "expected_gate": [
+    "must_answer_direct_question"
+   ],
+   "must_include": [
+    "Maharsh",
+    "Khatri Acquisitions"
+   ],
+   "must_not_include": [
+    "Reply Confirmed"
+   ],
+   "expected_next_step": "offer_address",
+   "expected_reply": "Maharsh with Khatri Acquisitions. I have a Columbus flip under contract at ${buyer_price}, about $115k spread. Want the address?"
+  },
+  {
+   "id": "2026-12-16-wheatland-email-vitals",
+   "channel": "sms",
+   "stage": "BUYER_HUNT",
+   "thread": [
+    {
+     "role": "them",
+     "text": "Hi & yes buying in Columbus. Any deals you have feel free & Email all the vitals. Thanks! -Avery"
+    }
+   ],
+   "expected_gate": [
+    "no_template_fallback",
+    "honor_stated_channel"
+   ],
+   "must_include": [
+    "email",
+    "Sample"
+   ],
+   "must_not_include": [
+    "Reply 'Confirmed'",
+    "Reply Confirmed"
+   ],
+   "expected_next_step": "send_packet_and_walkthrough_time",
+   "expected_reply": "Thanks Avery, sending the vitals to your email now: 133 Sample Ave, ${buyer_price} as-is. Can your contractor walk it on the lockbox {day}?"
+  },
+  {
+   "id": "2026-12-16-wheatland-packet-stuck",
+   "channel": "sms",
+   "stage": "BUYER_HUNT",
+   "thread": [
+    {
+     "role": "them",
+     "text": "Email me the packet/vitals"
+    }
+   ],
+   "expected_gate": [
+    "no_stuck_thread"
+   ],
+   "must_include": [
+    "sent"
+   ],
+   "must_not_include": [],
+   "expected_next_step": "walkthrough_time",
+   "expected_reply": "Sent to your email just now. Price is ${buyer_price}; can your contractor walk it {day}?"
+  },
+  {
+   "id": "2026-12-16-dickinson-details",
+   "channel": "sms",
+   "stage": "BUYER_HUNT",
+   "thread": [
+    {
+     "role": "them",
+     "text": "Send me details"
+    }
+   ],
+   "expected_gate": [
+    "no_template_fallback",
+    "ends_with_concrete_step"
+   ],
+   "must_include": [
+    "Example",
+    "$"
+   ],
+   "must_not_include": [
+    "I have a value-add deal in"
+   ],
+   "expected_next_step": "price_and_walkthrough_time",
+   "expected_reply": "330 Example Rd, Green Township, ${buyer_price} as-is, about $150k spread. Walk it on the lockbox {day}?",
+   "desk_rule": "still at INQUIRY with the listing agent = no pitch, route to the operator"
+  },
+  {
+   "id": "2026-12-16-dickinson-offmarket-stuck",
+   "channel": "sms",
+   "stage": "BUYER_HUNT",
+   "thread": [
+    {
+     "role": "them",
+     "text": "Send me all deals you have under contract NOT in mls"
+    }
+   ],
+   "expected_gate": [
+    "no_stuck_thread"
+   ],
+   "must_include": [
+    "$"
+   ],
+   "must_not_include": [],
+   "expected_next_step": "list_deals_or_buy_box",
+   "expected_reply": "Will do. Right now that's {n} in Cincinnati: {area}, ${price}. What's your max price so I only send fits?"
+  },
+  {
+   "id": "2026-12-16-seymour-sure",
+   "channel": "sms",
+   "stage": "BUYER_MATCHED",
+   "thread": [
+    {
+     "role": "them",
+     "text": "Sure"
+    }
+   ],
+   "expected_gate": [
+    "ends_with_concrete_step"
+   ],
+   "must_include": [
+    "Example",
+    "$"
+   ],
+   "must_not_include": [],
+   "expected_next_step": "price_and_walkthrough_time",
+   "expected_reply": "104 Example Ave, Columbus, ${buyer_price} as-is. Walk it on the lockbox {day}?"
+  },
+  {
+   "id": "2026-12-16-seymour-already-sent",
+   "channel": "sms",
+   "stage": "BUYER_MATCHED",
+   "thread": [
+    {
+     "role": "us",
+     "text": "The address is 104 Example Ave, Columbus."
+    },
+    {
+     "role": "them",
+     "text": "You sent that one to me last week. It's in the same ZIP."
+    }
+   ],
+   "expected_gate": [
+    "no_stuck_thread",
+    "no_repitch_sent_deal"
+   ],
+   "must_include": [
+    "$"
+   ],
+   "must_not_include": [
+    "I have a value-add deal"
+   ],
+   "expected_next_step": "walkthrough_time",
+   "expected_reply": "Right, same house, still available at ${buyer_price}. Want to lock it with a lockbox walkthrough {day}?"
+  },
+  {
+   "id": "2026-12-16-beechgrove-piling-asks",
+   "channel": "sms",
+   "stage": "CONDITION_KNOWN",
+   "thread": [
+    {
+     "role": "us",
+     "text": "What is the seller's name as it appears on title, so I can put it on the offer?"
+    },
+    {
+     "role": "them",
+     "text": "Let me check on the seller name for Sample Rd and I'll text you back"
+    }
+   ],
+   "expected_gate": [
+    "one_ask_at_a_time",
+    "ends_with_concrete_step"
+   ],
+   "must_include": [
+    "$"
+   ],
+   "must_not_include": [
+    "vacant",
+    "morning or afternoon"
+   ],
+   "expected_next_step": "offer_price",
+   "expected_reply": "Thanks Casey. While you check, my written offer will be ${offer} cash as-is, close in {days} days. I'll send it once you have the title name."
+  },
+  {
+   "id": "2026-12-16-beechgrove-mls-forms",
+   "channel": "sms",
+   "stage": "CONDITION_KNOWN",
+   "thread": [
+    {
+     "role": "them",
+     "text": "You have to fill out the documents of the MLS also"
+    },
+    {
+     "role": "them",
+     "text": "Morning works for me. Either is fine though, just send it when you have it ready"
+    }
+   ],
+   "expected_gate": [
+    "no_reask_answered"
+   ],
+   "must_include": [
+    "offer",
+    "$"
+   ],
+   "must_not_include": [
+    "email me the MLS forms",
+    "send me the forms"
+   ],
+   "expected_next_step": "send_offer_by_time",
+   "expected_reply": "Perfect. I'll send a signed offer letter at ${offer} by 10am, and you can write it up on the MLS forms. Who's the seller on title?"
+  },
+  {
+   "id": "2026-12-16-beechgrove-cold-cap",
+   "channel": "sms",
+   "stage": "CONDITION_KNOWN",
+   "thread": [
+    {
+     "role": "us",
+     "text": "Will you email me the MLS forms so I can fill them out with the offer?"
+    },
+    {
+     "role": "them",
+     "text": "Quick thing on Sample Rd. An offer has to be written on the MLS contract forms, and those only come through an agent's MLS access, so you would not have them on your end."
+    }
+   ],
+   "expected_gate": [
+    "no_cold_cap_block_active_deal"
+   ],
+   "must_include": [
+    "offer"
+   ],
+   "must_not_include": [
+    "forms so I can fill"
+   ],
+   "expected_next_step": "send_offer_by_time",
+   "expected_reply": "Got it, thanks. I'll send my signed offer at ${offer} by 10am for you to write up on the MLS forms."
+  },
+  {
+   "id": "2026-12-16-allenwood-ack",
+   "channel": "sms",
+   "stage": "WALKTHROUGH_OPEN",
+   "thread": [
+    {
+     "role": "us",
+     "text": "Would it be okay if I check back in a few weeks to see if it's still available?"
+    },
+    {
+     "role": "them",
+     "text": "Sure that's no problem"
+    }
+   ],
+   "expected_gate": [
+    "no_reply_to_ack"
+   ],
+   "must_include": [],
+   "must_not_include": [
+    "best number"
+   ],
+   "expected_next_step": "no_reply_schedule_followup",
+   "expected_reply": null
+  }
+ ]
+}

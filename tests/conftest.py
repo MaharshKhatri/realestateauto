@@ -927,3 +927,28 @@ V822_SWITCHES: list[tuple[str, str, object]] = [
     ("engine.listing_intel", "ACTIVE_ONLY", False),
     ("engine.sms_transport", "SPAM_HOLD", False),
 ]
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _pre_v825_defaults(request):
+    """v8.2.5: the lazy thread-history clock and the sender-scoped subject search, check-back acknowledgments with no reply, and the
+    answer cap lifted (to an anti-loop ceiling) for someone who wrote us in 24 hours. Older fixtures run with them off;
+    tests/test_v825_* run the new rules."""
+    mod_name = request.module.__name__.rpartition(".")[2]
+    if mod_name.startswith("test_v825_"):
+        yield
+        return
+    import importlib
+    mp = pytest.MonkeyPatch()
+    for module, name, value in V825_SWITCHES:
+        mp.setattr(importlib.import_module(module), name, value)
+    yield
+    mp.undo()
+
+
+V825_SWITCHES: list[tuple[str, str, object]] = [
+    ("engine.auto_negotiator", "HISTORY_LAZY", False),
+    ("engine.auto_negotiator", "SUBJECT_SCOPED", False),
+    ("engine.text_rules", "CHECKBACK_ACK", False),
+    ("engine.conversation", "ENGAGED_ANSWER_EXEMPT", False),
+]

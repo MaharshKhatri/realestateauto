@@ -241,12 +241,17 @@ def sms_rows(db_path: Path, since: datetime) -> dict[str, list[tuple[datetime, s
         direction = "direction" if "direction" in cols else "'out'"
         body = "body" if "body" in cols else "''"
         from engine import text_rules
-        for phone, at, d, text in con.execute(f"SELECT phone, at, {direction}, {body} FROM sms_history WHERE at>=?", (since.isoformat(),)):
+        last_out: dict[str, str] = {}
+        for phone, at, d, text in con.execute(f"SELECT phone, at, {direction}, {body} FROM sms_history WHERE at>=? ORDER BY at",
+                                              (since.isoformat(),)):
             when = _parse(at)
             msg_text = str(text or "")
+            if str(d or "out") != "in":
+                last_out[str(phone)] = msg_text
             if when and str(d or "out") == "in" and (text_rules.is_reaction(msg_text) or text_rules.is_non_re_spam(msg_text)
-                                                        or text_rules.polite_pass(msg_text)):
-                continue                                              # v7.2: tapbacks & v8.0 non-RE spam are never owed an answer
+                                                        or text_rules.polite_pass(msg_text)
+                                                        or text_rules.checkback_ack(msg_text, last_out.get(str(phone), ""))):
+                continue                                              # v7.2: tapbacks & v8.0 non-RE spam are never owed an answer (v8.2.5: check-back acks)
             if when:
                 digits = "".join(ch for ch in str(phone) if ch.isdigit())[-10:]
                 out.setdefault(digits, []).append((when, str(d or "out")))

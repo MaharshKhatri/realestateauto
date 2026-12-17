@@ -1766,6 +1766,22 @@ def _latest_pitch(deal, phone):
     return max(stamps, default="")
 
 
+CHECKBACK_DAYS = 21
+
+
+def record_checkback(phone, now):
+    """v8.2.5: they said yes to our "may I check back in a few weeks?": the deal(s) this agent's phone holds get a check-back stamp
+    (checkback_at = now + 21 days) and nothing is sent now. Returns the first deal id marked, or None."""
+    first = None
+    with desk_state.edit(ledger.path(), {"deals": {}}) as doc:
+        for key, deal in doc["deals"].items():
+            if ledger.digits(deal.get("agent_phone")) != ledger.digits(phone) or deal.get("stage") in {"DEAD", "ASSIGNED_CLOSED"}:
+                continue
+            deal.update(checkback_ack_at=now.isoformat(), checkback_at=(now + timedelta(days=CHECKBACK_DAYS)).isoformat())
+            first = first or key
+    return first
+
+
 def record_polite_pass(message, buyer, links, sellers, by_property, is_buyer, gateway):
     """v8.1 item 2: "No thank you" / "Not interested" / "Pass". Seller side: the deal is PASSED_THIS_DEAL (DEAD, no reply; a real "not
     interested" also goes on the global stop list, the standing rule). Buyer side: only the deal last pitched to them is passed
@@ -1898,6 +1914,11 @@ def _handle(gateway, envelope, trace):
             passed = record_polite_pass(message, buyer, links, sellers, by_property, is_buyer, gateway)
             trace.update(mail=False, deal=passed or "", role="buyer" if is_buyer else "seller",
                          why="polite pass: PASSED_THIS_DEAL, no reply")
+            return
+        ours_last = next((str(r.get("body") or "") for r in reversed(history) if r.get("direction") == "out"), "")
+        if text_rules.checkback_ack(message.text, ours_last):      # v8.2.5: "Sure that's no problem" to our check-back ask = no reply
+            marked = record_checkback(phone, message.received_at)
+            trace.update(mail=False, deal=marked or "", why=f"check-back acknowledged: no reply, follow-up in {CHECKBACK_DAYS} days")
             return
         if len(by_property) == 1 or len(sellers) == 1 and not is_buyer:
             selected = chosen = (by_property or sellers)[0]
