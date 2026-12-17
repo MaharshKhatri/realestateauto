@@ -84,6 +84,123 @@ WALKTHROUGH_NO_GHOST_V78 = True                                  # v7.8: never g
 MLS_ANTI_CIRC_V78 = True                                         # v7.8: omit reverse-searchable sqft+ZIP+beds combo before UNDER_CONTRACT
 ANSWER_FIRST = True                                              # v6.8: answer their direct question first (fixtures before v6.8 pin it off)
 REDRAFT = True                                                   # v6.8: a refused AI text is redrafted by the model before any template
+ANCHOR_AFTER_CONFIRM = True                                      # v8.1.1: a buyer's "Confirmed" + follow-ups stay on the deal we pitched
+HONEST_BUYER_PRICE = True                                        # v8.1.1: buyer texts carry our real target price, never a fake spread
+ANCHOR_DAYS = 14
+_UNDER_CONTRACT_CLAIM = re.compile(r"(?<!not )(?<!not yet )\bunder\s+contract\b", re.I)
+_DONT_KNOW_PRICE = re.compile(
+    r"\b(?:don'?t|do\s+not|not\s+sure|unsure)\b[^.?!]{0,25}\b(?:what|how\s+much)\b[^.?!]{0,25}\b(?:asking|charging|want(?:ing)?)\b",
+    re.I)
+_NO_NUMBER = re.compile(r"\b(?:don'?t|do\s+not)\s+have\s+(?:a\s+|an\s+)?(?:confirmed\s+|firm\s+|set\s+)?(?:number|price)\b", re.I)
+
+
+def _deals_for_phone(phone) -> list[dict]:
+    """Live deals that hold this number (listing agent or buyer row): for the human-handoff alert."""
+    digits = ledger.digits(phone)
+    out = []
+    for deal in (ledger.doc().get("deals") or {}).values():
+        if not isinstance(deal, dict) or deal.get("stage") in {"DEAD", "ASSIGNED_CLOSED"}:
+            continue
+        rows = deal.get("buyers") or {}
+        if ledger.digits(deal.get("agent_phone")) == digits or any(
+                digits in {ledger.digits(k), ledger.digits((v or {}).get("phone") if isinstance(v, dict) else "")} for k, v in rows.items()):
+            out.append(deal)
+    return out
+
+
+def buyer_price_context(deal: dict) -> dict:
+    """v8.1.1: what a buyer text may say about our price. status = "under contract" only for a signed seller contract; target = the
+    deal's one buyer price; with none, the ladder's seller ceiling + $5K-$10K ("negotiating with the seller, targeting ~$X-$Y");
+    with no ceiling either, "my number isn't set yet". Never the ask, never a spread from the ask."""
+    deal = deal if isinstance(deal, dict) else {}
+    from engine import buyer_targets
+    signed = buyer_targets.signed(deal)
+    status = "under contract" if signed else "negotiating with the seller"
+    target = transport.canonical_buyer_price(deal)
+    if target:
+        low = int(target // 5000 * 5000)
+        high = low + 5000
+        line = (f"Under contract; my price to you is around ${low // 1000}k-${high // 1000}k" if signed
+                else f"Still negotiating with the seller; I'm targeting around ${low // 1000}k-${high // 1000}k to you")
+        return {"status": status, "target_buyer_price": target, "low": low, "high": high, "line": line}
+    ceiling = 0
+    try:
+        from engine import offer_ladder
+        ceiling = int(offer_ladder.compute(deal).ceiling or 0)
+    except Exception:                                                # noqa: BLE001 - no ladder = no number, never a guess
+        ceiling = 0
+    if ceiling > 0:
+        low = int((ceiling + 5000) // 1000 * 1000)
+        high = int((ceiling + 10000) // 1000 * 1000)
+        return {"status": status, "target_buyer_price": 0, "low": low, "high": high,
+                "line": f"Still negotiating with the seller; I'm targeting around ${low // 1000}k-${high // 1000}k to you"}
+    return {"status": status, "target_buyer_price": 0, "low": 0, "high": 0,
+            "line": "Still negotiating with the seller, so my number to you isn't set yet; I'll text it the moment it is"}
+
+
+def honest_buyer_problem(body: str, deal: dict) -> str:
+    """v8.1.1: a buyer text that implies a contract we don't have, says we don't know our own price, or quotes a spread with no price."""
+    if not HONEST_BUYER_PRICE or not body:
+        return ""
+    from engine import buyer_targets
+    ctx = buyer_price_context(deal)
+    if _UNDER_CONTRACT_CLAIM.search(body) and not buyer_targets.signed(deal):
+        return "implies the deal is under contract when no seller contract is signed"
+    if _DONT_KNOW_PRICE.search(body) or (ctx["low"] and _NO_NUMBER.search(body)):
+        return "says we don't know our own price (use the target price)"
+    if re.search(r"\bspread\b", body, re.I) and not ctx["target_buyer_price"]:
+        return "quotes a spread with no target buyer price"
+    return ""
+
+
+def _anchor_deals(phone, to_phone, history, deals, linked, received_at) -> list[dict]:
+    """v8.1.1 (Dec 16: a buyer texted "Confirmed" to our 2-deal Detroit note and every later text read "no deal matched"): the live
+    deals our latest "Confirmed" ask on this number was about. Our latest outbound asking for "Confirmed" (14 days) names the market
+    or the street; the candidates are the live deals that hold this buyer (a buyer row, a link or a pitch to the number). Signed /
+    buyer-hunt deals first, then the newest pitch. [] = nothing to anchor to."""
+    if not ANCHOR_AFTER_CONFIRM:
+        return []
+    cutoff = received_at - timedelta(days=ANCHOR_DAYS)
+    ask = ""
+    for row in reversed(list(history or ())):
+        if row.get("direction") != "out":
+            continue
+        at = row.get("at")
+        try:
+            when = at if isinstance(at, datetime) else datetime.fromisoformat(str(at)) if at else None
+        except ValueError:
+            when = None
+        if when is not None and when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        if when is not None and when < cutoff:
+            break
+        if re.search(r"\bconfirm", str(row.get("body") or ""), re.I):
+            ask = str(row.get("body") or "")
+            break
+    if not ask:
+        return []
+    digits = ledger.digits(phone)
+    live = []
+    for key, deal in deals.items():
+        if not isinstance(deal, dict) or deal.get("stage") in {"DEAD", "ASSIGNED_CLOSED"}:
+            continue
+        row = (deal.get("buyers") or {}).get(phone) or {}
+        if isinstance(row, dict) and (row.get("withdrawn") or row.get("passed")):
+            continue
+        pitched = [a for a in (deal.get("actions") or {}).values()
+                   if isinstance(a, dict) and ledger.digits(a.get("to") or "") == digits and a.get("kind") in DESK_PITCH_KINDS]
+        if key in linked or row or pitched:
+            live.append((deal, max((str(a.get("sent_at") or a.get("at") or "") for a in pitched), default="")))
+    if not live:
+        return []
+    lowered = ask.casefold()
+    named = [(d, t) for d, t in live if (str(d.get("street") or "").strip() and str(d["street"]).casefold() in lowered)
+             or (_market(d) and _market(d).casefold() in lowered)]
+    pool = named or (live if len(live) == 1 else [])
+    from engine import buyer_targets
+    hot = [dt for dt in pool if buyer_targets.signed(dt[0]) or dt[0].get("stage") == "BUYER_HUNT"]
+    rest = sorted((dt for dt in pool if dt not in hot), key=lambda dt: dt[1], reverse=True)
+    return [d for d, _ in sorted(hot, key=lambda dt: dt[1], reverse=True) + rest]
 
 
 def _unanswered_direct(inbound, body):
@@ -296,11 +413,15 @@ def _buyer_fact_snippet(deal: dict[str, Any], text: str) -> str:
             parts.append(f"rent around ${int(rent):,}/mo")
         elif occ:
             parts.append(f"currently {occ}")
-    if re.search(r"(?i)\b(?:price|ask|cost|how much|contract)\b", text):
+    if re.search(r"(?i)\b(?:price|ask|cost|how much|contract)\b", text) or (
+            HONEST_BUYER_PRICE and re.search(r"(?i)\b(?:asking|what (?:do )?you want|\d+\s*k\b)", text)):
         p = deal_underwriting.amount(deal.get("buyer_price"))
         if p:
             lo = int(p // 5000 * 5000)
             parts.append(f"target price is in the ${lo // 1000}k-${(lo + 5000) // 1000}k range")
+        elif HONEST_BUYER_PRICE:                                     # v8.1.1: never "I don't know what I'm asking"
+            line = buyer_price_context(deal)["line"]
+            parts.append(line[0].lower() + line[1:])
     if not parts:
         return ""
     ans = "; ".join(parts)
@@ -418,6 +539,8 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
             return "self-audit: " + audit[0]
         if buyer and (b_audit := offer_ladder.buyer_audit(body, deal=full_deal)):      # v7.3: a buyer price never under contract + fee floor
             return "buyer audit: " + b_audit[0]
+        if buyer and (honest := honest_buyer_problem(body, full_deal)):    # v8.1.1
+            return "honest price: " + honest
         if buyer and NO_DEAL.search(body):
             return "tells a buyer we have no deal (v5.6: pitch the matches or save the buy box)"
         if not buyer and zero_reask.reask(body, [row["body"] for row in history if row["direction"] == "in"] + [inbound], facts,
@@ -541,8 +664,12 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
         return template_or_stuck()
     if not ac.api_key() or not ac.ai_window(now):                                     # v6.2 step 7: after the credit cutoff the vetted options are the reply
         return template_or_stuck()
+    price_context = buyer_price_context(full_deal) if buyer and HONEST_BUYER_PRICE else None
+    if price_context:
+        allowed.update(v for v in (price_context["low"], price_context["high"]) if v)
     payload = json.dumps({
         "history": history, "latest_inbound": inbound, "facts": facts, "deal": deal,
+        **({"price_context": {k: price_context[k] for k in ("status", "target_buyer_price", "line")}} if price_context else {}),
         "counter_offer_range": [reply.counter or reply.offer_price] * 2 if reply.counter or reply.offer_price else None,
         "allowed_prices": sorted(allowed), "buyer": buyer, "verified_email_sent": reply.emailed,
         "walkthrough_confirmed": reply.walkthrough_confirmed, "non_circumvention_requested": reply.terms,
@@ -562,6 +689,9 @@ def _choose(reply, history, facts, now, *, inbound="", deal=None, buyer=False, f
         "Do not disclose a street, contact, link or access code to a buyer before recorded consent. Do not re-ask known facts. "
         "If they ask whether you'll keep tenants or honor a lease, answer it directly: yes, you can buy with the tenants in place "
         "and the existing lease carries over at closing; repeat their rent figure only as they wrote it."
+        + (" To a buyer, price_context is the truth: say the deal is under contract only when its status says so, answer any price "
+           "question with price_context.line, never say you don't know what you're asking, and never quote a spread."
+           if price_context else "")
     )
     from engine import llm_router                                  # v6.4/v7.6: route LIVE_SESSION / UNDER_CONTRACT / priced to Opus before cutoff
     is_live = _is_live_sms(history, now)
@@ -691,6 +821,17 @@ def _teaser(deal):
         details = [market, strategy]
         value = deal_underwriting.amount(deal.get("buyer_price")) or deal_underwriting.amount(deal.get("ask"))
         arv = deal_underwriting.amount(uw.get("arv") or deal.get("arv"))
+        if HONEST_BUYER_PRICE:
+            # v8.1.1: the spread is ARV - OUR buyer price - rehab, only when all three are on record; never from the ask
+            price = transport.canonical_buyer_price(deal)
+            rehab = deal_underwriting.amount(deal.get("rehab") or uw.get("rehab"))
+            if arv and price and rehab and arv - price - rehab >= 5000:
+                details.append(f"~${int((arv - price - rehab) // 5000 * 5000):,} spread after rehab")
+            elif price > 5000:
+                details.append(f"around {brain.price_band(price)}")
+            elif (ctx := buyer_price_context(deal))["low"]:
+                details.append(f"targeting ~${ctx['low'] // 1000}k-${ctx['high'] // 1000}k")
+            return ", ".join(details)
         if arv and value and arv > value:
             details.append(f"~${int((arv - value) // 5000 * 5000):,} spread")
         elif value > 5000:
@@ -1087,8 +1228,14 @@ def _seller(message, deal_id, history=()):
     return Reply(options, deal_id), facts
 
 
-def _buyer(message, buyer, linked, deals):
+def _buyer(message, buyer, linked, deals, *, history=()):
     now, phone, text = message.received_at, message.from_phone, message.text
+    anchor_cache: list = []
+
+    def anchored():                                                  # v8.1.1: computed once, only when it is needed
+        if not anchor_cache:
+            anchor_cache.append(_anchor_deals(phone, message.to_phone, history, deals, set(linked), now))
+        return anchor_cache[0]
     event = message.event_id
     from engine import buy_box as _buy_box
     parsed_box = _buy_box.parse(text)
@@ -1154,6 +1301,12 @@ def _buyer(message, buyer, linked, deals):
                                  and a.get("status") == "sent" for a in d.get("actions", {}).values())]
         if len(matches_email) == 1:
             terms = matches_email
+    anchor_extra: list[dict] = []
+    if wants_confirmation and len(terms) != 1 and (anchor := anchored()):
+        # v8.1.1: "Confirmed" to our note that asked for it: those deals, never "which deal?" or "no deal matched"
+        named = [d for d in anchor if d in terms] if terms else []
+        terms = [(named or anchor)[0]]
+        anchor_extra = [d for d in anchor if d is not terms[0]]
     if wants_confirmation and len(terms) != 1:
         return Reply(("Which deal were you confirming?", "Can you tell me which deal you're confirming?")), {}
     if (CONFIRM_NUDGE and not wants_confirmation and len(terms) == 1 and CASUAL_YES.match(text.strip())
@@ -1178,8 +1331,14 @@ def _buyer(message, buyer, linked, deals):
     if (wants_confirmation or packet_requested or address_requested
             or ledger.slot(text, now, outreach_policy.zone_for(scopes[0]) if scopes else None)) and len(confirmed_target) == 1 and not target_diff_zip:
         deal = confirmed_target[0]
+    elif ANCHOR_AFTER_CONFIRM and confirmed_target and not target_diff_zip and not (
+            matches and matches[0] is not confirmed_target[0] and _market(matches[0])
+            and _market(matches[0]).casefold() in text.casefold()):
+        deal = confirmed_target[0]                                   # v8.1.1: follow-ups stay on the deal they confirmed
     elif matches:
         deal = matches[0]
+    elif ANCHOR_AFTER_CONFIRM and anchored():
+        deal = anchored()[0]                                         # v8.1.1: a question about the deal we just teased
     else:
         if BUYER_OPTIN_V78 and re.search(r"(?i)\b(?:just\s+(?:send|text|show)|send\s+all|all\s+deals)\b", text):
             broad = _matches(buyer, " ".join(x for x in (buyer.get("market"), buyer.get("box"), text) if x), deals, phone=phone)
@@ -1206,6 +1365,15 @@ def _buyer(message, buyer, linked, deals):
         b["qualified"] = bool(buyer) or b.get("qualified", False)
         refs = [b.get("sms_terms_id") or deal.get("buyers", {}).get(cross_email, {}).get("terms_sent_id")]
         refs = [r for r in refs if r and len(terms) == 1 and terms[0]["id"] == key and wants_confirmation]
+        if (not refs and wants_confirmation and len(terms) == 1 and terms[0]["id"] == key
+                and any(d["id"] == key for d in anchored())):
+            refs = [f"sms-anchor:{event}"]                           # v8.1.1: the note that asked for "Confirmed" is the terms sent
+            for extra in anchor_extra:                               # every deal that note pitched is confirmed with it
+                other = doc["deals"].get(extra["id"])
+                if other and other.get("stage") not in {"DEAD", "ASSIGNED_CLOSED"}:
+                    xb = other.setdefault("buyers", {}).setdefault(phone, {"contact": phone})
+                    if not xb.get("withdrawn"):
+                        xb.update(anti_circumvention_confirmed=True, confirmation_message_id=event)
         thread = {"channel": "sms", "sender": phone, "message_id": event, "references": refs, "mailbox": "sms"}
         if refs and wants_confirmation:
             b.update(anti_circumvention_confirmed=True, confirmation_message_id=event)
@@ -1222,6 +1390,11 @@ def _buyer(message, buyer, linked, deals):
             return None, {}
         if allowed and PACKET_ON_EMAIL and given_email:              # v7.4: they gave the address the packet goes to: e-mail it, then confirm
             return Reply((PACKET_SENT_TEXT,), key, packet_email=given_email[0].casefold(), packet_first=True), deal.get("facts", {})
+        if (allowed and ANCHOR_AFTER_CONFIRM and not (wants_confirmation or packet_requested or address_requested or proposed)
+                and (ans := _buyer_fact_snippet(deal, text))):
+            # v8.1.1: a confirmed buyer's price / repair question gets the answer, not the address again
+            return Reply((f"{ans} Want me to email the photos and comps?", f"{ans} Should I send the photos and comps by email?"),
+                         key), deal.get("facts", {})
         if allowed:
             booked = b.get("booked_slot")
             available = deal.get("sms_walkthrough_slot")
@@ -1617,6 +1790,20 @@ def _handle(gateway, envelope, trace):
         if text_rules.REACTION.search(message.text):               # a reaction line plus their own words: answer the words only
             import dataclasses
             message = dataclasses.replace(message, text=text_rules.strip_reactions(message.text))
+        from engine import sms_handoff
+        if sms_handoff.ENABLED and (sms_handoff.halted(phone) or sms_handoff.trigger(message.text)):
+            # v8.1.1: "transfer me to a human" / "are you AI" / "train your AI" halts every automated text to this number at once
+            trace["mail"] = True                                   # later texts on a halted thread reach the operator as [SMS-REPLY]
+            if not sms_handoff.halted(phone):
+                why = sms_handoff.trigger(message.text)
+                if sms_handoff.halt(phone, why, gateway.clock()):
+                    held = _deals_for_phone(phone)
+                    label = next((str(d.get("street") or "") for d in held if d.get("street")), "") or ("..." + phone[-4:])
+                    desk_alerts.emit("HUMAN-HANDOFF", f"{label}: asked for a person",
+                                     sms_handoff.alert_body(phone, message.text, held, why))
+                    trace["mail"] = False                          # the [CEO-ACTION] alert already carries this text
+            trace["why"] = "human handoff: automated texts to this number are halted; answer them yourself"
+            return
         if ledger.binding_request(message.text):
             parties = [d for d in ledger.doc()["deals"].values() if phone == ledger.digits(d.get("agent_phone"))]
             if len(parties) == 1:
@@ -1624,6 +1811,11 @@ def _handle(gateway, envelope, trace):
             _contract_alert(message)
             return
         trace["mail"] = True                                       # v5.7: anything else reaches the operator as [SMS-REPLY]
+        from engine import number_screen
+        if number_screen.SCREEN and (screened := number_screen.check(gateway, phone, gateway.clock(), reply=True)):
+            # v8.1.1: a number Telnyx can't text (landline / VoIP / toll-free) gets no SMS draft: answer it by e-mail
+            trace["why"] = f"this number can't receive our texts ({screened}): answer by e-mail or phone"
+            return
         history = gateway.ledger.history(phone, message.to_phone, through=message.received_at,
                                          outbound_through=gateway.clock())
         deals = ledger.doc()["deals"]
@@ -1664,7 +1856,7 @@ def _handle(gateway, envelope, trace):
             r"\b(?:deals|investor)\b", message.text, re.I
         )):
             is_buyer = True
-            reply, facts = _buyer(message, buyer or {}, {x["deal"] for x in links if x["role"] == "buyer"}, deals)
+            reply, facts = _buyer(message, buyer or {}, {x["deal"] for x in links if x["role"] == "buyer"}, deals, history=history)
             try:                                                   # v8.1 item 3: "buying in Columbus" / "send everything" -> metro's contract
                 from engine import deal_routing
                 deal_routing.on_buyer_reply(phone, buyer or {}, message.text, deals.get((reply.deal_id if reply else "") or ""), message.received_at)

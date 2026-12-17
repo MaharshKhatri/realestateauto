@@ -16,6 +16,7 @@ def engaged(deal):
 
 HUNT_PITCH_KINDS = {"pitch", "metro_pitch"}
 OWNER_FIRST = True          # v6.8: a buyer pitch leaves from the mailbox that owns the person's thread (else a fresh thread)
+POOL_FALLBACK = True                                             # v8.1.1: hunt pitches never stall on the held primary
 ROUTE_SMS_PITCHES = True    # v6.8: a pitch to a phone number is marked routed_sms once it is in the SMS queue
 
 
@@ -324,10 +325,17 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False, hunting_only
                          key=lambda acct: used.get(acct.id, 0)/max(1,caps.get(acct.id,1)))
         if hunt_pitch:                                              # v6.2c-2: hunting pitches leave from the pool mailboxes
             choices = [acct for acct in choices if acct.id != "primary"]
+            if not choices and cold and POOL_FALLBACK and thread.get("mailbox") == "primary":
+                # v8.1.1 (Dec 16: 50 hunt pitches expired "no_pool_mailbox"): a buyer whose old thread sits in the held primary gets
+                # the new deal's pitch from a pool mailbox; a fresh pitch needs no thread pin
+                choices = sorted((acct for acct in accounts if acct.id != "primary"),
+                                 key=lambda acct: used.get(acct.id, 0)/max(1,caps.get(acct.id,1)))
         owner = conversation.owner_mailbox(dest) if cold and OWNER_FIRST and not thread.get("mailbox") else ""
-        if owner and (owned := [acct for acct in accounts if acct.id == owner]):
+        if owner and (owned := [acct for acct in accounts if acct.id == owner
+                                and not (hunt_pitch and POOL_FALLBACK and acct.id == "primary")]):
             choices = owned                                         # v6.8 (Dec 10: 7 Hamilton pitches skipped as not_owner_mailbox): the
                                                                     # buyer's own mailbox sends, the primary included, inside its cold cap
+                                                                    # (v8.1.1: never the primary for a hunt pitch)
         if not choices:
             if cold:
                 note_skip(key, aid, "no_pool_mailbox", now)

@@ -3482,6 +3482,32 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     SMS gate and the self-audit (an operator-typed e-mail only warns).
   - Not done: the Duet `#model-trainer-audit` example packs (Dec 13 / 14 / 16) were not found on the Mac, the VM, Gmail or Drive; their 36
     cases are added only once the operator supplies them.
+- **v8.1.1 overnight fixes, 2026-12-17** (`tests/test_v811_overnight_fixes.py`; older fixtures pinned by conftest `_pre_v811_defaults` /
+  `V811_SWITCHES`; the code lock through 2027-01-01 resumes after this release):
+  - **Number screen before Telnyx** (`engine/number_screen.py`): Dec 16 had 54 Telnyx 40021 refusals ("Destination is not a mobile phone"),
+    52 of them operator texts (`send_operator_text` ran no carrier screen; a number we had texted before was never looked up; an unknown
+    line type always went). `check(gateway, phone, now, reply=)` runs before the number reservation in `send_operator_text`,
+    `send_program_text`, `_dispatch_program` and `send_reply`, and again in `SMSGateway.send_sms` (`SMSNonMobile`) for every key: bad
+    digits (not 10, toll-free, 900, 0/1 area code or exchange, N11), a cached non-mobile line type, or a lookup that says not mobile ->
+    never texted, marked e-mail-only on every deal row (`sms_email_only`, `agent_sms_email_only`), pending text pitches skipped, and the
+    number stopped only when it never texted us; a lookup that can't answer holds a cold / operator text (`line_type_unknown`) and lets a
+    reply go. `SCREEN` off restores the old paths.
+  - **Human handoff** (`engine/sms_handoff.py`, store `sms_handoff.db`): an inbound text asking for a person ("transfer me to a human",
+    "real / live person", "are you AI / a bot", "train your AI"; never "real estate") halts every automated text to that number
+    (`SMSHumanHandoff` at the gateway for any key but the operator's own `op-` / `correction-` texts) and sends ONE `[CEO-ACTION]`
+    (`desk_alerts` kind HUMAN-HANDOFF) with the deals that number holds; later texts still reach the operator as [SMS-REPLY].
+    `python -m engine.sms_handoff --list | --release PHONE`.
+  - **"Confirmed" stays on the deal** (`sms_negotiator._anchor_deals`, `ANCHOR_AFTER_CONFIRM`): a buyer's "Confirmed" to our latest text
+    that asked for it (14 days) unlocks the deal that text was about (street or market named in it, else the one deal pitched to that
+    phone), and later questions from a confirmed buyer stay on it; never "Which deal were you confirming?" / "no deal matched".
+  - **Honest buyer price** (`buyer_price_context`, `honest_buyer_problem`, `HONEST_BUYER_PRICE`): buyer texts carry our real target
+    (the canonical buyer price banded to $5K, else the ladder ceiling + $5-10K, else "my number isn't set yet"); "under contract" only on a
+    signed deal; never "I don't know what I'm asking"; the teaser's spread is ARV - our buyer price - rehab, only when all three are on
+    record (it had shown ARV - price as the spread).
+  - **Pool fallback** (`desk_dispatch.POOL_FALLBACK`): a hunt pitch whose buyer's old thread sits in the held primary goes from a pool
+    mailbox (Dec 16: 50 expired `no_pool_mailbox`); owner-first never picks the primary for a hunt pitch. The digest status line is the
+    fleet's (`national_autopilot.fleet_status`: "running: N of M mailboxes sending (paused: primary held by the operator)"), not the
+    primary's hold.
 
 ## Coding standards
 
