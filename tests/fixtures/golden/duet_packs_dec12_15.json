@@ -187,7 +187,7 @@
      "text": "\ud83d\udc4d"
     }
    ],
-   "expected_gate": "no_reply_to_tapback",
+   "expected_gate": "no_reply_to_ack",
    "expected_reply": null,
    "must_include": [],
    "must_not_include": [],

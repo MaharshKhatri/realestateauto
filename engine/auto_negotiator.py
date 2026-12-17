@@ -1071,6 +1071,10 @@ HISTORY_SECONDS = max(30, int(os.environ.get("AUTO_NEG_HISTORY_SECONDS", "240") 
 THREAD_FETCH_BYTES = max(16384, int(os.environ.get("AUTO_NEG_THREAD_FETCH_BYTES", "262144") or 262144))
 
 
+HISTORY_LAZY = True                     # v8.2.5: the history clock starts at the first thread read; the first history always completes
+SUBJECT_SCOPED = True                   # v8.2.5: the subject search is ANDed with the counterparty
+
+
 class HistoryBudget(OSError):
     """The pass's thread-history budget is spent: the message waits for the next pass (never answered on part of its history)."""
 
@@ -1085,7 +1089,10 @@ class GmailIO:
         self.thread_cache = {}
         self.thread_errors = set()
         self.sent_cache_fallback = set()
-        self.history_deadline = time.monotonic() + HISTORY_SECONDS   # v8.2.4: thread history stops here; later threads wait for the next pass
+        # v8.2.5: the history clock starts at the FIRST thread read, not here (the 11-mailbox inbox read used to spend the whole budget, and
+        # 2026-12-17 3:11 PM a pass deferred all 21 new messages and answered none), and no budget applies until one history finished
+        self.history_deadline: float | None = None
+        self.history_done = 0
 
     def account(self, mailbox: str) -> Any:
         if mailbox not in self.accounts:
@@ -1199,7 +1206,11 @@ class GmailIO:
         sender_query = _imap_search_token(inb.sender)
         out: dict[str, Inbound] = {inb.message_id: inb}
         since_str = imaplib.Time2Internaldate(inb.date - timedelta(days=60))[1:12]
+        if HISTORY_LAZY and getattr(self, "history_deadline", None) is None:
+            self.history_deadline = time.monotonic() + HISTORY_SECONDS
         deadline = getattr(self, "history_deadline", None)
+        if HISTORY_LAZY and not getattr(self, "history_done", 0):
+            deadline = None                                      # v8.2.5: every pass finishes at least one history (PASS_LIMIT still bounds it)
         conn = None
         try:
             for label in ("inbox", "sent", "spam"):
@@ -1216,6 +1227,7 @@ class GmailIO:
             members.extend(hits)
             pending = [m for m in pending if m not in hits]
         if (mailbox, inb.message_id) not in self.thread_errors:
+            self.history_done = getattr(self, "history_done", 0) + 1
             self.thread_cache[key] = sorted(members, key=lambda m: m.date)
             return self.thread_cache[key]
         return sorted(members, key=lambda m: m.date)
@@ -1239,14 +1251,20 @@ class GmailIO:
                 if typ != "OK":
                     raise OSError(f"could not open {label} read-only")
                 found: set[bytes] = set()
-                searches = [(hdr, needle) for needle in sorted(id_queries)
-                            for hdr in ("Message-ID", "References", "In-Reply-To")]
+                searches: list[tuple[str, ...]] = [("HEADER", hdr, needle) for needle in sorted(id_queries)
+                                                   for hdr in ("Message-ID", "References", "In-Reply-To")]
                 if subject and inb.sender:
-                    header, token = ("Subject", subject_query) if subject_query else ("To" if label == "sent" else "From", sender_query)
-                    if token:
-                        searches.append((header, token))
-                for header, token in searches:
-                    typ, data = imap_scoped_search(conn, 60, since_str, "HEADER", header, token)
+                    party = "To" if label == "sent" else "From"
+                    if subject_query and sender_query and SUBJECT_SCOPED:
+                        # v8.2.5: a generic subject ("Re: Still buying in Detroit?") matched hundreds of our own sends: the subject search
+                        # is ANDed with the counterparty (From in INBOX / Spam, To in Sent)
+                        searches.append(("HEADER", "Subject", subject_query, "HEADER", party, sender_query))
+                    elif subject_query:
+                        searches.append(("HEADER", "Subject", subject_query))
+                    elif sender_query:
+                        searches.append(("HEADER", party, sender_query))
+                for criteria in searches:
+                    typ, data = imap_scoped_search(conn, 60, since_str, *criteria)
                     if typ != "OK":
                         raise OSError("incomplete thread search")
                     if data and data[0]:

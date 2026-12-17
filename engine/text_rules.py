@@ -147,6 +147,40 @@ def polite_pass(text: str) -> bool:
     return bool(norm) and bool(_POLITE_PASS.match(norm))
 
 
+CHECKBACK_ACK = True      # v8.2.5: a short yes to OUR "may I check back in a few weeks?" gets no reply (older fixtures pin it off)
+
+# our own text asked to check back later (Dec 16, 702 Example Ct: "Would it be okay if I check back in a few weeks?")
+_CHECKBACK_ASK = re.compile(
+    r"\b(?:check (?:back|in)(?: with you)?|circle back|touch base|follow(?:ing)? up|reach (?:back )?out(?: again)?)\b"
+    r"[^.?!]{0,60}\b(?:in (?:a )?(?:few|couple(?: of)?|two|three|\d+) (?:weeks?|months?)|next (?:week|month)|later|down the road|"
+    r"after the (?:holidays|new year)|in the new year|in january|again)\b", re.I)
+_ACK_VOCAB = frozenset("""sure ok okay k kk yes yeah yea yep yup sounds sound good great fine that that's thats no problem problems prob
+    works work will do thanks thank you ty thx of course absolutely definitely please feel free perfect np alright all right cool sir maam
+    ma'am appreciate it talk then soon gladly by means anytime any time i i'll ill we we'll well let know me us keep in touch reach out
+    out reach happy to be glad would welcome sure, that'd thatd fantastic awesome""".split())
+
+
+def checkback_ask(text: str) -> bool:
+    """Our own text asked whether we may check back later."""
+    return bool(_CHECKBACK_ASK.search(str(text or "")))
+
+
+def checkback_ack(text: str, ours_last: str = "") -> bool:
+    """v8.2.5 (Dec 16 training pack, failure 16): "Sure that's no problem" to our own "Would it be okay if I check back in a few weeks?"
+    is an acknowledgment, not a message to answer: no reply, a follow-up 21 days out, never [SMS-STUCK] / [UNANSWERED] / a redraft.
+    Only a short reply (12 words or fewer) made only of yes / courtesy words, with no question and no number, after our check-back ask."""
+    if not CHECKBACK_ACK or not checkback_ask(ours_last):
+        return False
+    raw = strip_reactions(str(text or "")) if REACTION.search(str(text or "")) else str(text or "")
+    t = " ".join(raw.split())
+    if not t or "?" in t or re.search(r"\d", t):
+        return False
+    words = re.findall(r"[a-z']+", t.lower().replace("\u2019", "'"))
+    if not words or len(words) > 12 or words == ["no"] or bare_no(t):
+        return False
+    return all(w in _ACK_VOCAB for w in words)
+
+
 def _future(stamp: Any, now: datetime) -> bool:
     try:
         when = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))

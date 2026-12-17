@@ -244,6 +244,7 @@ def test_a_spent_history_budget_defers_the_message_instead_of_reading_on(hub, mo
     calls = _thread_imap(hub, monkeypatch)
     io = hub.an.GmailIO()
     io.history_deadline = time.monotonic() - 1                      # the pass already used its history time
+    io.history_done = 1                                             # v8.2.5: the budget binds only after one history finished
     msg = inb(hub, "Thanks", subject="Re: 14 Example St", mailbox="primary")
     assert io.thread_messages("primary", msg) == [msg]
     assert ("primary", msg.message_id) in io.thread_errors          # run_once retries it on the next pass

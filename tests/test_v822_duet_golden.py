@@ -58,7 +58,7 @@ def test_expected_replies_respect_their_own_bans():
             assert banned.lower() not in reply.lower(), (c["id"], banned)
 
 
-@pytest.mark.parametrize("case", by_gate("no_reply_to_tapback"), ids=lambda c: c["id"])
+@pytest.mark.parametrize("case", by_gate("no_reply_to_ack"), ids=lambda c: c["id"])
 def test_tapback_gets_no_reply(case):
     from engine import text_rules
 

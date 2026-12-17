@@ -57,6 +57,9 @@ DUPLICATE_WINDOW = timedelta(days=7)
 ANSWERS_PER_DAY = 8          # v6.8 (Dec 10): 3 left live agents unanswered mid-conversation; was 3
 LIVE_SESSION_ANSWERS_PER_DAY = 12   # v7.7.1 (Dec 14): 8 cut active LIVE_SESSION SMS threads (702 Allenwood CT) off mid-thread
 LIVE_SESSION_WINDOW = timedelta(minutes=30)
+ENGAGED_ANSWER_EXEMPT = True        # v8.2.5: answers to someone who wrote us in 24 h are held only by the anti-loop ceiling
+ENGAGED_WINDOW = timedelta(hours=24)
+ENGAGED_ANSWER_CEILING = 30         # anti-loop: no thread gets more than 30 automated answers in one Eastern day
 HOPELESS_QUIET = timedelta(days=60)
 UNPROMPTED_PER_DAY = 1
 
@@ -840,6 +843,10 @@ def _decide(ps: PersonState, channel: str, kind: str, body: str, prop: str, now:
         )
     )
     answer_cap = LIVE_SESSION_ANSWERS_PER_DAY if live_session else ANSWERS_PER_DAY
+    if ENGAGED_ANSWER_EXEMPT and is_answer and ps.last_in is not None and now - ps.last_in["_ts"] <= ENGAGED_WINDOW:
+        # v8.2.5 (Dec 16 pack, failure 15): an agent who texted us in the last 24 hours is a live conversation, not a cold number:
+        # only the anti-loop ceiling applies to our answers (the old cap left the agent's 19:50Z text on an active deal unanswered)
+        answer_cap = max(answer_cap, ENGAGED_ANSWER_CEILING)
     if is_answer and sum(1 for e in todays if e["kind"] in ANSWER_KINDS) >= answer_cap:
         return Decision(False, "daily_answer_cap")
     h = body_hash(body) if body else ""

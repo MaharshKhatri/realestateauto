@@ -76,9 +76,11 @@ def test_imap_thread_search_keeps_unicode_subject_matches_and_uses_ascii_queries
                 for arg in args:
                     if isinstance(arg, str):
                         arg.encode("ascii")
-                header, token = args[-2:]
-                queries.append((self.folder, header, token))
-                return "OK", [b"1 2"] if header in ("Subject", "From", "To") else [b""]
+                # v8.2.5: the subject search may be ANDed with the counterparty (HEADER Subject X HEADER From Y): record each pair
+                pairs = [(args[i + 1], args[i + 2]) for i, a in enumerate(args[:-2]) if a == "HEADER"]
+                for header, token in pairs:
+                    queries.append((self.folder, header, token))
+                return "OK", [b"1 2"] if pairs and pairs[0][0] in ("Subject", "From", "To") else [b""]
             uid = args[0]
             return "OK", [(b"meta", folders[self.folder] if uid == b"1" else unrelated)]
 
