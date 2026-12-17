@@ -606,6 +606,8 @@ def canonical_locked(deal):
 
 def _target_price(deal, now):
     deal = ledger.apply_canonical_deal_facts(dict(deal or {}))
+    if pin := ledger.pinned_buyer_price(deal):
+        return pin                                                     # v8.2: the operator's exact pin
     if spec := ledger.canonical_lock_spec(deal.get("street"), deal.get("state")):
         return int(spec["buyer_price"])
     if CANONICAL_BUYER_PRICE and canonical_locked(deal) and deal_underwriting.amount(deal.get("buyer_price")):

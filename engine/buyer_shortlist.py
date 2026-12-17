@@ -518,6 +518,8 @@ BLAST_WHOLE_SHORTLIST = True   # v7.5: an accepted / BUYER_HUNT / signed deal's 
 
 def _target_price(deal: dict[str, Any], now: datetime) -> float:
     deal = deal_ledger.apply_canonical_deal_facts(dict(deal or {}))
+    if pin := deal_ledger.pinned_buyer_price(deal):
+        return float(pin)                                            # v8.2: the operator's exact pin
     if spec := deal_ledger.canonical_lock_spec(deal.get("street"), deal.get("state")):
         return float(spec["buyer_price"])
     try:
@@ -733,7 +735,7 @@ def _unpitched_shortlist_ids(deal: dict[str, Any]) -> list[str]:
 
 
 def _action_age_time(action: dict[str, Any], deal: dict[str, Any]) -> datetime | None:
-    for key in ("reserved_at", "at", "added", "created_at", "updated"):
+    for key in ("reserved_at", "revived_v82", "at", "added", "created_at", "updated"):
         if dt := _when(action.get(key)):
             return dt
     trig = str(action.get("trigger") or "")
@@ -747,6 +749,10 @@ def _action_age_time(action: dict[str, Any], deal: dict[str, Any]) -> datetime |
 def _reap_stale_pitches(deal: dict[str, Any], now_dt: datetime, *, max_age: timedelta = timedelta(hours=2), persist: bool = True) -> int:
     """Expire pending/reserved pitch or metro_pitch actions stuck past `max_age` so blasts never starve forever."""
     actions = deal.get("actions") or {}
+    try:
+        active = bool(KEEP_PENDING_V82 and deal_ledger.active_buyer_deal(deal))
+    except Exception:                                                # noqa: BLE001
+        active = False
     reaped_ids: list[str] = []
     reaped_tos: set[str] = set()
     for aid, a in actions.items():
@@ -755,7 +761,10 @@ def _reap_stale_pitches(deal: dict[str, Any], now_dt: datetime, *, max_age: time
         if a.get("status") not in {"pending", "reserved"}:
             continue
         ts = _action_age_time(a, deal)
-        if ts is None or now_dt - ts <= max_age:
+        limit = max_age
+        if KEEP_PENDING_V82 and a.get("status") == "pending" and active:
+            limit = max(max_age, PENDING_KEEP)       # v8.2: a live deal's waiting pitch retries next send window, it doesn't expire
+        if ts is None or now_dt - ts <= limit:
             continue
         a["status"] = "expired"
         a["expired_at"] = now_dt.isoformat()
@@ -790,6 +799,11 @@ def _reap_stale_pitches(deal: dict[str, Any], now_dt: datetime, *, max_age: time
 
 
 REAP_STALE_PITCHES_V80 = True
+# v8.2 (Dec 16: 303 pitches expired "stale_gt_2h" and 133 "mailbox_cap_or_gap" on live deals when the afternoon window closed): a PENDING
+# pitch on a live deal (deal_ledger.active_buyer_deal) stays pending for PENDING_KEEP and goes out in the next send window; a reserved row
+# (a claim that never settled) still expires after 2 hours. Off = v8.0 (every pending pitch expires after 2 hours).
+KEEP_PENDING_V82 = True
+PENDING_KEEP = timedelta(hours=72)
 
 
 def blast_due_for(deal: dict[str, Any], now: datetime | None = None) -> bool:

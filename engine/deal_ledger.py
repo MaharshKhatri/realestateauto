@@ -166,6 +166,35 @@ def offers_made(deal):
     return [int(v) for v in out if v]
 
 
+# v8.2 (2026-12-17): the one test for "a live deal whose buyer pitches must never be held by the cross-deal cold cap": UNDER_CONTRACT /
+# contract executed / accepted, BUYER_HUNT, BUYER_MATCHED or a later buyer stage, a written offer on record (a desk letter, a priced counter,
+# or the operator's written_offer_sent flag from Gmail) or a seller floor / walkthrough stage. Dead, closed, no-wholesaler and no-assignment
+# deals never count, nor a deal the underwriting calls negative-spread. Dec 16: a deal with a written offer typed in Gmail sat at
+# CONDITION_KNOWN, so its 25 shortlisted buyers fell to the cold cap and were retired.
+ACTIVE_BUYER_STAGES = {"UNDER_CONTRACT", "BUYER_MATCHED", "FLOOR_CONFIRMED", "WALKTHROUGH_OPEN", "WALKTHROUGH_BOOKED", "BUYER_HUNT",
+                       "OFFER_IN_WRITING", "ACCEPTED"}
+
+
+def active_buyer_deal(deal) -> bool:
+    if not isinstance(deal, dict) or deal.get("stage") in {"DEAD", "ASSIGNED_CLOSED"}:
+        return False
+    if deal.get("no_wholesalers") or deal.get("no_assignment"):
+        return False
+    if deal.get("stage") == "UNDER_CONTRACT" or deal.get("contract_executed"):
+        return True
+    live = (deal.get("stage") in ACTIVE_BUYER_STAGES or deal.get("status") in {"BUYER_HUNT", "ACCEPTED"}
+            or deal.get("accepted") or deal.get("seller_accepted_at") or deal.get("buyer_ready_at")
+            or deal.get("written_offer_sent") or deal.get("written_offer_sent_at") or bool(offers_made(deal)))
+    if not live:
+        return False
+    try:
+        from engine import deal_underwriting
+        ok, why = deal_underwriting.is_viable_for_buyer_blast(deal)
+    except Exception:                                                     # noqa: BLE001 - an unreadable underwriting is not a veto
+        return True
+    return bool(ok) or why == "vision_sanity_required"
+
+
 def rejected_prices(deal):
     """Numbers the seller side already turned down: never offered again."""
     return {int(_amount(v)) for v in (deal.get("rejected_offers") or {}).values() if _amount(v)}
@@ -687,12 +716,43 @@ def canonical_lock_spec(street: Any, state: Any = "") -> dict[str, Any] | None:
 LADDER_IS_CANONICAL = True
 
 
+# v8.2 (2026-12-17, operator: one exact buyer price on a contracted deal "everywhere", no step-down unless he says so): a deal's
+# `buyer_price_pin` (set with `python -m engine.deal_ledger --pin-price KEY PRICE`) wins over the canonical spec and the dispo ladder in
+# every pitch, text, packet and follow-up, and the dispo ladder never steps a pinned deal. `buyer_disclosures` (a list of sentences) rides
+# in every buyer pitch, text and packet for that deal. PIN_PRICE off = v8.1 (the ladder's step wins).
+PIN_PRICE = True
+
+
+def pinned_buyer_price(deal: Any) -> int:
+    if not PIN_PRICE or not isinstance(deal, dict):
+        return 0
+    try:
+        value = _amount(deal.get("buyer_price_pin"))
+    except Exception:                                                     # noqa: BLE001
+        return 0
+    return int(value) if value and value > 0 else 0
+
+
+def buyer_disclosures(deal: Any) -> list[str]:
+    if not PIN_PRICE or not isinstance(deal, dict):
+        return []
+    rows = deal.get("buyer_disclosures") or []
+    if isinstance(rows, str):
+        rows = [rows]
+    return [str(r).strip() for r in rows if str(r or "").strip()]
+
+
 def apply_canonical_deal_facts(deal: dict[str, Any]) -> dict[str, Any]:
     """Enforce locked canonical deal numbers/specs on a deal dict without mutating caller expectations on unrelated deals."""
     if not isinstance(deal, dict):
         return deal
     spec = canonical_lock_spec(deal.get("street"), deal.get("state"))
     if not spec:
+        if pin := pinned_buyer_price(deal):
+            out = dict(deal)
+            out["buyer_price"] = pin
+            out["underwriting"] = {**(out.get("underwriting") or {}), "buyer_price": pin}
+            return out
         return deal
     out = dict(deal)
     out["beds"] = spec["beds"]
@@ -701,6 +761,8 @@ def apply_canonical_deal_facts(deal: dict[str, Any]) -> dict[str, Any]:
     price = spec["buyer_price"]
     if LADDER_IS_CANONICAL and (step := _amount((deal.get("dispo_ladder") or {}).get("price"))):
         price = int(step)                                           # v8.1: the dispo ladder's current step is the one buyer price
+    if pin := pinned_buyer_price(deal):
+        price = pin                                                 # v8.2: the operator's pin wins over the spec and the ladder
     out["buyer_price"] = price
     if not out.get("contract_price"):
         out["contract_price"] = spec["contract_price"]

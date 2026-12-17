@@ -675,16 +675,26 @@ def may_send(contact: Any, channel: str, kind: str, body: str = "", property: st
             else:
                 decision = _decide(ps, channel, kind, body, prop_key(property, canonical), now, mailbox, healthy_mailboxes, salvaged)
             if not decision.ok and record_refusal:
-                con.execute("INSERT INTO refusals(ts, contact, channel, kind, reason) VALUES (?,?,?,?,?)",
-                            (now.isoformat(), key, channel, kind, decision.reason.split(":")[0]))
+                reason = decision.reason.split(":")[0]
+                # v8.2 (Dec 16: 24,049 refusal rows in 24 h, 218 distinct): the same refusal is written once an hour, not every cycle
+                if not (DISTINCT_REFUSALS and con.execute(
+                        "SELECT 1 FROM refusals WHERE contact=? AND kind=? AND reason=? AND ts>=? LIMIT 1",
+                        (key, kind, reason, (now - REFUSAL_REPEAT).isoformat())).fetchone()):
+                    con.execute("INSERT INTO refusals(ts, contact, channel, kind, reason) VALUES (?,?,?,?,?)",
+                                (now.isoformat(), key, channel, kind, reason))
             return decision
     except Exception as exc:                                              # noqa: BLE001 - fail CLOSED
         LOGGER.warning("conversation.may_send unreadable store: %s", type(exc).__name__)
         return Decision(False, "conversation_store_unreadable", now + timedelta(minutes=10))
 
 
+# v8.2 (2026-12-17): every live deal (deal_ledger.active_buyer_deal: under contract, buyer hunt / matched, a written offer on record, a
+# seller floor or walkthrough stage) is "active": its buyer pitches are never held by the cross-deal cold cap. Off = the v8.1 test below.
+ACTIVE_DEALS_V82 = True
+
+
 def _is_active_buyer_deal(prop: str) -> bool:
-    """True when `prop` is an active UNDER_CONTRACT or viable BUYER_HUNT deal."""
+    """True when `prop` is an active UNDER_CONTRACT or viable BUYER_HUNT deal (v8.2: any live deal, deal_ledger.active_buyer_deal)."""
     if not prop:
         return False
     try:
@@ -697,6 +707,8 @@ def _is_active_buyer_deal(prop: str) -> bool:
                 continue
             if prop_key(str(d.get("street") or "")) != want:
                 continue
+            if ACTIVE_DEALS_V82:
+                return deal_ledger.active_buyer_deal(d)
             if d.get("stage") == "UNDER_CONTRACT" or d.get("contract_executed"):
                 return True
             if d.get("status") == "BUYER_HUNT":
@@ -771,7 +783,7 @@ def _decide(ps: PersonState, channel: str, kind: str, body: str, prop: str, now:
     elif WARM_DEAL_PITCH and kind == "buyer_pitch" and _is_warm_buyer_deal(prop):
         same = [e for e in automated if prop and e["property"] == prop]
         if not ps.replied_ever and len(same) >= HUNT_PITCHES_PER_DEAL:
-            return Decision(False, "cold_cap")
+            return Decision(False, "deal_touches_2" if ACTIVE_DEALS_V82 else "cold_cap")
     elif unprompted and not ps.replied_ever and len(automated) >= COLD_CAP:
         return Decision(False, "cold_cap")
     if unprompted and ps.replied_ever:
@@ -1094,6 +1106,14 @@ def note(name: str, value: int = 1, now: datetime | None = None) -> None:
 ANSWER_WINDOW = timedelta(minutes=45)
 
 
+# v8.2 (2026-12-17): [CONVO-QUALITY] counted every cycle's re-check of the same held touch ("re-asks blocked 6,149" was 22 people, "cold-cap
+# holds 1,554" was 55) and every inbound as "due" (thank-yous, passes and stops included). Now: distinct (person, kind, reason) holds, and
+# only inbound that asked a question or named a number, from someone not stopped / annoyed, is due an answer within 45 minutes.
+DISTINCT_REFUSALS = True
+REFUSAL_REPEAT = timedelta(hours=1)
+_NO_ANSWER_STATUS = {"stop", "stopped", "opt_out", "pass", "passed", "dead", "sold", "no_wholesalers", "hostile"}
+
+
 def quality(now: datetime | None = None, hours: int = 24) -> dict[str, int]:
     """Part G counts for the last `hours`: replies answered within 45 min (of those due), re-asks / generic filler blocked, cold-cap holds,
     annoyed threads, salvage sent and the last plan's buckets, SMS stuck threads re-opened. Counts only."""
@@ -1102,14 +1122,19 @@ def quality(now: datetime | None = None, hours: int = 24) -> dict[str, int]:
     out = {"answered_45m": 0, "due": 0, "reask_blocked": 0, "generic_blocked": 0, "cold_cap_holds": 0, "annoyed": 0, "salvage_sent": 0,
            "sms_stuck_resolved": 0}
     with connect() as con:
-        for (reason,) in con.execute("SELECT reason FROM refusals WHERE ts>=?", (since,)):
+        sql = ("SELECT DISTINCT contact, kind, reason FROM refusals WHERE ts>=?" if DISTINCT_REFUSALS
+               else "SELECT contact, kind, reason FROM refusals WHERE ts>=?")
+        for _c, _k, reason in con.execute(sql, (since,)):
             r = str(reason or "")
             out["reask_blocked"] += r in ("reask", "asked_twice", "reask_too_soon")
             out["generic_blocked"] += r in ("generic", "backup_on_open_thread")
             out["cold_cap_holds"] += r == "cold_cap"
-        ins = con.execute("SELECT contact, ts, annoyed FROM events WHERE direction='in' AND ts>=? AND ts<=?",
+        ins = con.execute("SELECT contact, ts, annoyed, questions, numbers, status FROM events WHERE direction='in' AND ts>=? AND ts<=?",
                           (since, (now - ANSWER_WINDOW).isoformat())).fetchall()
-        for contact, ts, flag in ins:
+        for contact, ts, flag, questions, numbers, status in ins:
+            if DISTINCT_REFUSALS and (flag or str(status or "").lower() in _NO_ANSWER_STATUS
+                                      or not (_has(questions) or _has(numbers))):
+                continue
             ps = person_state(contact, con=con)
             t = datetime.fromisoformat(ts)
             out["due"] += 1
@@ -1125,6 +1150,11 @@ def quality(now: datetime | None = None, hours: int = 24) -> dict[str, int]:
             for name, value in con.execute("SELECT name, value FROM metrics WHERE ts=? AND name LIKE 'salvage_plan:%'", (last[0],)):
                 out["plan_" + name.split(":", 1)[1].lower()] = int(value)
     return out
+
+
+def _has(raw) -> bool:
+    text = str(raw or "").strip()
+    return bool(text) and text not in ("[]", "{}", "null", "None", '""')
 
 
 def quality_line(now: datetime | None = None) -> str:

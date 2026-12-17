@@ -189,12 +189,18 @@ def compute(deal: dict[str, Any] | None = None, rec: dict[str, Any] | None = Non
             sources["record"] = from_rec
     if not sources:
         return OfferLadder(why="no underwriting: no buyer max, so no number may be stated")
+    if STRICT_COMMIT and deal.get("require_buyer_commitment") and not committed_with_pof(deal):
+        # v8.2: a deal flagged for strict buyer verification never states a number until a buyer committed in writing with proof of funds
+        return OfferLadder(why="strict buyer verification: no written buyer commitment with proof of funds on file")
     buyer_max = min(sources.values())                                # two estimates of one exit: the lower one governs
     for name, value in (("cash_buyer_max", (deal.get("underwriting") or {}).get("cash_buyer_max")), ("cash_buyer_max", deal.get("cash_buyer_max")),
                        ("cash_buyer_max", (rec or {}).get("cash_buyer_max"))):
         if (v := int(_amount(value))) > 0:
             buyer_max = min(buyer_max, v)
             sources[name] = v
+    if STRICT_COMMIT and deal.get("require_buyer_commitment") and (best := committed_with_pof(deal)) < buyer_max:
+        buyer_max = best                                             # v8.2: strict deals never promise more than the committed POF buyer
+        sources["committed_buyer_pof"] = best
     if deal_ledger.BUYER_FIRST and (best := deal_ledger.best_buyer_number(deal)):
         buyer_max = min(buyer_max, best)                             # a committed buyer number caps what we may promise the seller
         sources["committed_buyer"] = best
@@ -368,6 +374,21 @@ def dead_reason(deal: dict[str, Any] | None, theirs: Iterable[str]) -> str:
 # (the ceiling check still applies).
 HOLD = re.compile(r"(?i)\b(?:my|our) (?:offer|number) stays at \$")
 NEXT_RUNG_CHECK = True                 # v6.2 step 3d; fixtures written before it pin it off (conftest _pre_v62_defaults)
+
+
+STRICT_COMMIT = True                   # v8.2; conftest pins it off for fixtures written before v8.2
+
+
+def committed_with_pof(deal: dict[str, Any]) -> int:
+    """The best committed buyer number whose buyer confirmed non-circumvention AND has proof of funds on file (0 = none)."""
+    best = 0
+    for b in (deal.get("buyers") or {}).values():
+        if not isinstance(b, dict) or b.get("withdrawn") or not b.get("anti_circumvention_confirmed"):
+            continue
+        if not (b.get("pof_on_file") or b.get("pof_verified") or b.get("pof_received_at")):
+            continue
+        best = max(best, int(_amount(b.get("committed_price"))))
+    return best
 
 
 def self_audit(body: str, *, deal: dict[str, Any] | None = None, rec: dict[str, Any] | None = None, ours: Iterable[str] = (),

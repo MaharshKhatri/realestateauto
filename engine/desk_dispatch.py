@@ -17,6 +17,8 @@ def engaged(deal):
 HUNT_PITCH_KINDS = {"pitch", "metro_pitch"}
 OWNER_FIRST = True          # v6.8: a buyer pitch leaves from the mailbox that owns the person's thread (else a fresh thread)
 POOL_FALLBACK = True                                             # v8.1.1: hunt pitches never stall on the held primary
+ACTIVE_PITCHES_V82 = True                                        # v8.2: tick_priority_desk drains every live deal's pitches
+POOL_ROLL = True                                                 # v8.2: a cold buyer pitch rolls to any healthy pool mailbox
 ROUTE_SMS_PITCHES = True    # v6.8: a pitch to a phone number is marked routed_sms once it is in the SMS queue
 
 
@@ -190,6 +192,73 @@ def revive_hunt_skips(now):
     return revived
 
 
+# v8.2: pitches on a live deal that the old cross-deal cold cap retired, or that the 2-hour reaper / a full or held mailbox expired, go back
+# on the pending lane ONCE (revived_v82), unless the same buyer already has a live or sent action on that deal. Expired rows count only
+# when they expired within REVIVE_WINDOW.
+REVIVE_V82 = True
+REVIVE_V82_SKIPS = frozenset({"conversation:cold_cap"})
+REVIVE_V82_EXPIRED = frozenset({"stale_gt_2h", "mailbox_cap_or_gap", "no_pool_mailbox"})
+REVIVE_WINDOW_HOURS = 72
+_LIVE_STATUSES = {"pending", "reserved", "sent", "routed_sms", "held"}
+
+
+def revive_active_skips(now):
+    if not REVIVE_V82 or not deal_ledger.path().exists():
+        return 0
+    revived = 0
+    try:
+        from datetime import datetime, timedelta
+        keys = {k for k, d in (deal_ledger.doc().get("deals") or {}).items() if deal_ledger.active_buyer_deal(d)}
+        if not keys:
+            return 0
+        with desk_state.edit(deal_ledger.path(), {"deals": {}}) as doc:
+            for key in keys:
+                actions = (doc["deals"].get(key) or {}).get("actions") or {}
+                live = {str(r.get("to") or "").lower() for r in actions.values() if r.get("status") in _LIVE_STATUSES}
+                for row in actions.values():
+                    if row.get("kind") not in HUNT_PITCH_KINDS or row.get("revived_v82"):
+                        continue
+                    to = str(row.get("to") or "").lower()
+                    ok = row.get("status") == "skipped" and row.get("last_skip") in REVIVE_V82_SKIPS
+                    if row.get("status") == "expired" and (row.get("expired_reason") in REVIVE_V82_EXPIRED
+                                                           or row.get("last_skip") in REVIVE_V82_EXPIRED):
+                        try:
+                            at = datetime.fromisoformat(str(row.get("expired_at") or row.get("updated") or ""))
+                            ok = now - at <= timedelta(hours=REVIVE_WINDOW_HOURS)
+                        except (TypeError, ValueError):
+                            ok = False
+                    if not ok or not to or to in live:
+                        continue
+                    row.update(status="pending", revived_v82=now.isoformat(), updated=now.isoformat())
+                    live.add(to)
+                    revived += 1
+    except Exception:                                                # noqa: BLE001 - bookkeeping never stops a send
+        LOGGER.debug("revive v8.2 failed", exc_info=True)
+    return revived
+
+
+# v8.2 (operator 2026-12-17, P4: "HOLD cold seller sends whenever ANY Priority 1-3 buyer email or text is waiting"): the e-mail buyer pitches
+# on live deals that are waiting only for a mailbox (no skip yet, or a capacity / pacing skip). national_autopilot.seller_hold reads it.
+WAITING_SKIPS = frozenset({"", "mailbox_cap_or_gap", "no_pool_mailbox", "metro_share", "quiet_hours", "conversation:daily_cap"})
+
+
+def buyer_pitches_waiting(now=None):
+    if not deal_ledger.path().exists():
+        return 0
+    n = 0
+    try:
+        for d in (deal_ledger.doc().get("deals") or {}).values():
+            if not isinstance(d, dict) or not deal_ledger.active_buyer_deal(d):
+                continue
+            for a in (d.get("actions") or {}).values():
+                if (isinstance(a, dict) and a.get("kind") in HUNT_PITCH_KINDS and a.get("status") == "pending"
+                        and "@" in str(a.get("to") or "") and str(a.get("last_skip") or "") in WAITING_SKIPS):
+                    n += 1
+    except Exception:                                                # noqa: BLE001 - an unreadable ledger holds nothing
+        return 0
+    return n
+
+
 def retire(key, aid, reason, now):
     """A pending cold buyer pitch that can never go: status "skipped" with its reason code (never an address). With RETIRE_UNSENDABLE off
     only the skip is noted (v7.0b behavior)."""
@@ -203,6 +272,22 @@ def retire(key, aid, reason, now):
                 row.update(status="skipped", last_skip=str(reason)[:60], last_skip_at=now.isoformat(), updated=now.isoformat())
     except Exception:                                                # noqa: BLE001 - bookkeeping never stops a send
         LOGGER.debug("retire failed", exc_info=True)
+
+
+def with_disclosures(body, deal, opt_out_line=""):
+    """v8.2: the deal's `buyer_disclosures` sentences (engine/deal_ledger.buyer_disclosures) added once, above our sign-off footer."""
+    rows = [x for x in deal_ledger.buyer_disclosures(deal) if x[:40].casefold() not in (body or "").casefold()]
+    if not rows:
+        return body
+    block = "Disclosure: " + " ".join(rows)
+    text = body or ""
+    cut = text.find(opt_out_line) if opt_out_line else -1
+    if cut > 0:
+        head = text[:cut].rstrip()
+        split = head.rfind("\n\n")
+        if split > 0:
+            return head[:split].rstrip() + "\n\n" + block + head[split:] + "\n" + text[cut:]
+    return text.rstrip() + "\n\n" + block
 
 
 def stored_safe(dest):
@@ -277,6 +362,7 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False, hunting_only
     if not deal_ledger.path().exists():
         return None
     revive_hunt_skips(now)
+    revive_active_skips(now)
     na = _na()
     deals = deal_ledger.doc()["deals"]
     for _, _, key, aid in candidates(deals, hunting_only=hunting_only, prewarm=prewarm, no_buyer_pitches=no_buyer_pitches):
@@ -285,8 +371,9 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False, hunting_only
         hunt_pitch = a["kind"] in HUNT_PITCH_KINDS and hunting(d)
         dest = a["to"].lower()
         thread = a.get("thread") or {}
-        if metro_only and a["kind"] != "metro_pitch" and not hunt_pitch:
-            continue
+        if metro_only and a["kind"] != "metro_pitch" and not hunt_pitch and not (
+                ACTIVE_PITCHES_V82 and a["kind"] in HUNT_PITCH_KINDS and deal_ledger.active_buyer_deal(d)):
+            continue                                                 # v8.2: a live deal's pitch drains here even before it is "hunting"
         if a["kind"] == "metro_pitch" and not kill_switches.allow("METRO_BLAST_ENABLED", f"metro pitch {aid}", LOGGER):
             continue
         cold = a["kind"] in {"pitch", "metro_pitch"}
@@ -336,16 +423,25 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False, hunting_only
             choices = owned                                         # v6.8 (Dec 10: 7 Hamilton pitches skipped as not_owner_mailbox): the
                                                                     # buyer's own mailbox sends, the primary included, inside its cold cap
                                                                     # (v8.1.1: never the primary for a hunt pitch)
-        if not choices:
+        def _can(x):
+            return (not cold or used.get(x.id, 0) < _cold_cap(x.id, caps, now, contract_pitch)   # cold cap
+                    and mailbox_pool.ready(x, state, now)
+                    and mailbox_pool.domain_room(x.user, dest, state.get("sends", []), now))
+        account = next((x for x in choices if _can(x)), None)
+        if account and na.daily_cap_block(account, state, now):              # v5.6: replies use the same 24 h cap
+            account = None
+        rolled = False
+        if cold and not account and POOL_ROLL:
+            # v8.2 (Dec 16: 50 buyer pitches skipped "no_pool_mailbox" / "mailbox_cap_or_gap" while other pool mailboxes had room): a
+            # cold pitch whose pinned / owner mailbox can't send now (held, paused, at its cap or gap) rolls to the healthy pool mailbox
+            # furthest behind its own cap: a fresh thread from a mailbox that may send. The primary is never a roll target.
+            pool = sorted((acct for acct in accounts if acct.id != "primary" and acct not in choices),
+                          key=lambda acct: used.get(acct.id, 0)/max(1, caps.get(acct.id, 1)))
+            account = next((x for x in pool if _can(x) and not na.daily_cap_block(x, state, now)), None)
+            rolled = account is not None
+        if not account:
             if cold:
-                note_skip(key, aid, "no_pool_mailbox", now)
-            continue
-        account = next((x for x in choices if not cold or used.get(x.id, 0) < _cold_cap(x.id, caps, now, contract_pitch)   # cold cap
-                        and mailbox_pool.ready(x, state, now)
-                        and mailbox_pool.domain_room(x.user, dest, state.get("sends", []), now)), None)
-        if not account or na.daily_cap_block(account, state, now):              # v5.6: replies use the same 24 h cap
-            if cold:
-                note_skip(key, aid, "mailbox_cap_or_gap", now)
+                note_skip(key, aid, "no_pool_mailbox" if not choices else "mailbox_cap_or_gap", now)
             continue
         if cold and (why := cold_send_block(dest, state, now, metro=a["kind"] == "metro_pitch", hunt=hunt_pitch or prewarm,
                                             stored_verdict=(b or {}).get("email_verdict") or "")):
@@ -367,6 +463,8 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False, hunting_only
             from engine import sms_transport
             if sms_transport.CANONICAL_PITCH_PRICE:
                 body, subject = sms_transport.canonical_price_text(body, d), sms_transport.canonical_price_text(subject, d)
+        if not seller and a.get("kind") in ("pitch", "metro_pitch", "price_update"):
+            body = with_disclosures(body, d, na.hc.OPT_OUT_LINE)       # v8.2: the deal's buyer disclosures ride in every pitch
         if not cold and not subject.lower().startswith("re:"):
             subject = "Re: " + subject
         if not seller:
@@ -409,6 +507,8 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False, hunting_only
             body = conversation.repair_greeting(dest, body, stored=str((b or {}).get("name") or ""))
         conv_kind = (("buyer_hunt_pitch" if hunt_verified else "buyer_pitch") if not seller else "pitch") if cold else "auto"
         healthy = [acct.id for acct in accounts] if cold and OWNER_FIRST else None    # an owner that can't send now: a fresh thread elsewhere
+        if rolled and healthy is not None:                              # v8.2: the owner can't send now, so it is not "healthy" for this pitch
+            healthy = [acct.id for acct in accounts if acct.id == account.id or acct.id != "primary" and _can(acct)]
         if why := conversation.refused(conversation.may_send(dest, "email", conv_kind, body, d["street"], now, mailbox=account.id,
                                                              healthy_mailboxes=healthy)):
             if cold:

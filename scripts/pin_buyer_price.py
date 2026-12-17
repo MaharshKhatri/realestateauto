@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Pin one deal's buyer price (and its buyer disclosures) in the deal ledger: v8.2.
+
+    python scripts/pin_buyer_price.py --street "<street>" --price 99500 [--disclosure "<sentence>" ...] [--dry-run]
+    python scripts/pin_buyer_price.py --street "<street>" --clear
+
+The pin wins over the canonical spec and the dispo ladder in every pitch, text, packet and follow-up, and the ladder never steps a pinned
+deal (engine/deal_ledger.pinned_buyer_price). Matching is on the normalized street; it must match exactly one live deal. Prints the deal key
+and counts only."""
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from engine import deal_ledger, desk_state  # noqa: E402
+
+
+def _norm(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", str(text or "").lower()).strip()
+
+
+def match(deals: dict, street: str, state: str = "") -> list[str]:
+    want = _norm(street)
+    out = []
+    for key, d in deals.items():
+        if not isinstance(d, dict) or d.get("stage") in ("DEAD", "ASSIGNED_CLOSED"):
+            continue
+        have = _norm(d.get("street"))
+        if have and (have == want or have.startswith(want + " ") or want.startswith(have + " ")):
+            if not state or str(d.get("state") or "").upper() == state.upper():
+                out.append(key)
+    return out
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--street", required=True)
+    ap.add_argument("--state", default="")
+    ap.add_argument("--price", type=int, default=0)
+    ap.add_argument("--disclosure", action="append", default=[])
+    ap.add_argument("--clear", action="store_true")
+    ap.add_argument("--require-commitment", choices=["on", "off"], default="",
+                    help="strict buyer verification: no seller-side number until a buyer committed in writing with proof of funds")
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args(argv)
+    if not args.clear and args.price <= 0 and not args.require_commitment:
+        print("error: --price must be a positive whole dollar figure (or --clear)")
+        return 2
+    keys = match(deal_ledger.doc().get("deals") or {}, args.street, args.state)
+    if len(keys) != 1:
+        print(f"error: {len(keys)} live deals match that street (need exactly 1)")
+        return 3
+    key = keys[0]
+    if args.dry_run:
+        print(f"dry-run: deal {key} would be {'cleared' if args.clear else f'pinned at {args.price}'}; disclosures {len(args.disclosure)}")
+        return 0
+    with desk_state.edit(deal_ledger.path(), {"deals": {}}) as doc:
+        row = doc["deals"][key]
+        if args.require_commitment:
+            row["require_buyer_commitment"] = args.require_commitment == "on"
+            print(f"ok: deal {key} require_buyer_commitment={row['require_buyer_commitment']}")
+            if args.price <= 0 and not args.clear:
+                return 0
+        if args.clear:
+            row.pop("buyer_price_pin", None)
+            row.pop("buyer_price_pin_at", None)
+        else:
+            row["buyer_price_pin"] = args.price
+            row["buyer_price_pin_at"] = datetime.now(UTC).isoformat()
+            row["buyer_price"] = args.price
+            row["buyer_price_locked"] = True
+            if isinstance(row.get("dispo_ladder"), dict):
+                row["dispo_ladder"]["price"] = args.price
+            if args.disclosure:
+                row["buyer_disclosures"] = list(args.disclosure)
+    print(f"ok: deal {key} {'cleared' if args.clear else f'pinned at {args.price}'}; disclosures {len(args.disclosure)}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
