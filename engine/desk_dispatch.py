@@ -161,7 +161,7 @@ RETIRE_UNSENDABLE = True    # v7.0c: a buyer pitch that can never go leaves the 
 # Skip codes that will not change by waiting: the buyer is outside this deal's box or list, the address is dead / risky / stopped, or the
 # person is past the unanswered-touch cap. A cap / gap / quiet-hours / daily-limit skip stays pending (it clears by itself).
 PERMANENT_SKIPS = frozenset({"not_on_deal_buyer_list", "withdrawn", "buy_box_mismatch", "risky_address", "dead_domain", "stop_list",
-                             "conversation:cold_cap", "conversation:annoyed", "conversation:warm_done"})
+                             "conversation:cold_cap", "conversation:annoyed", "conversation:warm_done", "hand_handled"})
 
 
 # v7.3c: buyer pitches retired before the v7.3b hunt unlock (verified buyers on a hunting deal: per-deal cold cap, looser box, greeting
@@ -316,6 +316,9 @@ def cold_send_block(dest, state, now, *, metro=False, hunt=False, stored_verdict
     na = _na()
     if na.suppression_reason(dest, now) or na.is_suppressed(state, dest):
         return "stop_list"
+    from engine import send_lockdown
+    if send_lockdown.hand_reason(dest):                              # v8.2.12: the operator handles this person by hand (any deal)
+        return "hand_handled"
     if why := cold_guard.risky_address(dest):
         return "risky_address: " + why
     if why := cold_guard.dead_domain(dest):

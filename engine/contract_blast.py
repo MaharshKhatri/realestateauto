@@ -29,7 +29,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from engine import deal_ledger, desk_state
+from engine import deal_ledger, desk_state, send_lockdown
 
 LOGGER = logging.getLogger(__name__)
 ET = ZoneInfo("America/New_York")
@@ -428,6 +428,8 @@ def _stage(current: dict[str, Any], cands: list[tuple[int, dict[str, Any]]], cop
         phone = deal_ledger.digits(b.get("phone"))
         if b.get("suppressed") or b.get("do_not_contact") or (email and email in agent) or (phone and phone in agent):
             continue
+        if (email and send_lockdown.hand_reason(email)) or (phone and send_lockdown.hand_reason(phone)):
+            continue                                                  # v8.2.12: handled by hand on some deal, or operator-only
         row = buyers.get(email) or buyers.get(phone) or {}
         if (not isinstance(row, dict) or row.get("withdrawn") or row.get("passed") or row.get("terms_sent_id")
                 or row.get("anti_circumvention_confirmed") or bs.passed({**b, **row}, current)):

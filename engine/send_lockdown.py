@@ -12,6 +12,11 @@ reply engine's `check_reply` (so a refused reply lands in the approval queue ins
 Only the operator's own actions pass: `mail_hub.py --reply`, a reply he scheduled with `--send-at`, an approval he sends from the queue, and
 `scripts/sms_send.py` / operator-keyed texts (`op-` / `correction-`). They run inside `operator()`.
 
+3. **Nobody the operator handles by hand gets an automated e-mail or text** (`HAND_LOCK`, env `HAND_HANDLED_LOCK`, default on; v8.2.12): a
+   buyer row on ANY deal (any stage) flagged hand_handled / human_thread / operator_only / hand_only stops that person on every deal, and
+   so does an entry in the operator-only list (`operator_only.json` in the desk state folder, env `WHOLESALE_OPERATOR_ONLY`; the same file
+   and format as the v8.2.8 safeguards). A damaged list refuses every automated send (fail closed).
+
 This cannot stop a Claude session that sends through a Gmail connector (the 10:01 AM e-mail was one): that rule lives in CLAUDE.md.
 """
 from __future__ import annotations
@@ -53,6 +58,10 @@ def operator() -> Iterator[None]:
         yield
     finally:
         _LOCAL.depth = depth
+
+
+def hand_lock() -> bool:
+    return _on("HAND_HANDLED_LOCK")
 
 
 def operator_active() -> bool:
@@ -159,6 +168,9 @@ def email_block(addrs: list[str], *, primary: bool) -> str:
         hit = [a for a in outside if is_seller_side(a)]
         if hit:
             return "seller side of a signed deal: automated sends are locked (operator only)"
+    for a in outside:
+        if why := hand_reason(a):
+            return why
     return ""
 
 
@@ -168,12 +180,141 @@ def smtp_block(msg: Any, *, primary: bool) -> str:
 
 def sms_block(phone: Any, key: str = "") -> str:
     """The reason an automated text to this number is refused, "" when it may go. Operator texts (`op-` / `correction-` keys) always go."""
-    if operator_active() or not seller_lock():
+    if operator_active() or str(key or "").startswith(("op-", "correction-")):
         return ""
-    if str(key or "").startswith(("op-", "correction-")):
+    if seller_lock() and is_seller_side(phone):
+        return "seller side of a signed deal: automated texts are locked (operator only)"
+    return hand_reason(phone)
+
+
+# -- 3. contacts the operator handles by hand (v8.2.12) ------------------------------------------------------------------------------------
+HAND_FLAGS = ("hand_handled", "human_thread", "operator_only", "hand_only")
+_HAND: dict[str, Any] = {"at": 0.0, "set": frozenset()}
+
+
+class OperatorOnlyUnreadable(Exception):
+    """The operator-only list exists but can't be read: every automated send is refused until it is fixed."""
+
+
+def operator_only_path() -> Any:
+    from pathlib import Path
+    if p := os.environ.get("WHOLESALE_OPERATOR_ONLY"):
+        return Path(p)
+    from engine import desk_state
+    return Path(desk_state.directory()) / "operator_only.json"
+
+
+def load_operator_only() -> dict[str, set[str]]:
+    """{"emails", "phones" (10 digits), "domains"}. A missing file is empty; a damaged one raises OperatorOnlyUnreadable."""
+    import json
+    path = operator_only_path()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raw = {}
+    except (OSError, ValueError) as exc:
+        raise OperatorOnlyUnreadable(f"operator-only list unreadable ({type(exc).__name__})") from exc
+    if not isinstance(raw, dict):
+        raise OperatorOnlyUnreadable("operator-only list is not an object")
+    return {"emails": {str(x).strip().lower() for x in raw.get("emails") or [] if "@" in str(x)},
+            "phones": {p for x in raw.get("phones") or [] if (p := _digits(x))},
+            "domains": {str(x).strip().lower().lstrip("@") for x in raw.get("domains") or [] if str(x).strip()}}
+
+
+def ledger_hand_contacts(*, fresh: bool = False) -> frozenset[str]:
+    """E-mails and 10-digit phones of every buyer row, on any deal and any stage, that the operator handles by hand."""
+    if not fresh and time.monotonic() - _HAND["at"] < TTL:
+        return _HAND["set"]
+    out: set[str] = set()
+    try:
+        from engine import deal_ledger, deal_routing
+        for d in (deal_ledger.doc().get("deals") or {}).values():
+            for key, row in ((d.get("buyers") if isinstance(d, dict) else None) or {}).items():
+                if isinstance(row, dict) and any(row.get(f) for f in HAND_FLAGS):
+                    out |= deal_routing.contacts(row)
+                    _add(out, key)
+    except Exception:                                                  # noqa: BLE001 - an unreadable ledger keeps the last good set
+        out |= set(_HAND["set"])
+    _HAND.update(at=time.monotonic(), set=frozenset(out))
+    return _HAND["set"]
+
+
+def hand_reason(contact: Any) -> str:
+    """Why an automated send to this contact is refused because the operator handles the person ("" = it may go). Fail closed."""
+    if not hand_lock():
         return ""
-    return "seller side of a signed deal: automated texts are locked (operator only)" if is_seller_side(phone) else ""
+    c = str(contact or "").strip().lower()
+    if not c:
+        return ""
+    key = c if "@" in c else _digits(c)
+    if not key:
+        return ""
+    try:
+        doc = load_operator_only()
+    except OperatorOnlyUnreadable as exc:
+        return f"{exc}: automated sends refused (fail closed)"
+    if key in doc["emails"] or key in doc["phones"] or ("@" in key and key.rpartition("@")[2] in doc["domains"]):
+        return "operator-only contact: the operator handles this person by hand"
+    if key in ledger_hand_contacts():
+        return "handled by hand on a deal: automated sends are locked (operator only)"
+    return ""
+
+
+def edit_operator_only(action: str, value: str) -> dict[str, list[str]]:
+    """add / remove one e-mail, 10-digit phone or @domain, under a file lock, written atomically (mode 600)."""
+    import fcntl
+    import json
+    path = operator_only_path()
+    v = str(value or "").strip().lower()
+    if v.startswith("@"):
+        field, item = "domains", v.lstrip("@")
+    elif "@" in v:
+        field, item = "emails", v
+    elif p := _digits(v):
+        field, item = "phones", p
+    else:
+        raise ValueError("an e-mail, a 10-digit phone or an @domain")
+    if action not in ("add", "remove"):
+        raise ValueError("add or remove")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(str(path) + ".lock", "a+") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        except (OSError, ValueError) as exc:
+            raise OperatorOnlyUnreadable(f"{path.name} is unreadable: fix or move it first ({type(exc).__name__})") from exc
+        raw = {"emails": [], "phones": [], "domains": [], **(raw if isinstance(raw, dict) else {})}
+        vals = [x for x in raw[field] if str(x).strip().lower() != item and _digits(x) != item]
+        if action == "add":
+            vals.append(item)
+        raw[field] = sorted(set(vals))
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(raw, indent=1, sort_keys=True), encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        tmp.replace(path)
+    return raw
 
 
 def reset() -> None:
     _CACHE.update(at=0.0, set=frozenset())
+    _HAND.update(at=0.0, set=frozenset())
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+    p = argparse.ArgumentParser(description="operator-only contacts: no automated e-mail or text (counts only, never the contacts)")
+    p.add_argument("action", choices=("add", "remove", "count"))
+    p.add_argument("value", nargs="?", default="")
+    a = p.parse_args(argv)
+    if a.action == "count":
+        doc = load_operator_only()
+        print(f"operator_only emails={len(doc['emails'])} phones={len(doc['phones'])} domains={len(doc['domains'])} "
+              f"ledger_hand_contacts={len(ledger_hand_contacts(fresh=True))}")
+        return 0
+    raw = edit_operator_only(a.action, a.value)
+    print(f"{a.action} ok: emails={len(raw['emails'])} phones={len(raw['phones'])} domains={len(raw['domains'])}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

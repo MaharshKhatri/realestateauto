@@ -3702,6 +3702,14 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
     `can_automate` is true only for channels we are authorized to automate (Facebook groups and the listing platforms are manual), posts
     respect a cadence, and `claim_contact` keeps one channel per buyer identity per deal (no cross-channel duplicates).
     `python -m engine.distribution_channels --property <canonical id> [--init] [--json]`. Nothing here sends.
+- **v8.2.12 hand-handled contacts, 2026-12-18** (`tests/test_v8212_hand_handled.py`; older fixtures pinned by conftest `_pre_v8212_defaults`): a
+  buyer flagged `hand_handled` / `human_thread` / `operator_only` / `hand_only` on ANY deal (2026-12-18: a contract-blast text reached a buyer the operator
+  handles by hand; the flags were read per deal and no list existed to stop one person everywhere) and every entry of the operator-only list get no automated e-mail or text.
+  `send_lockdown.hand_reason(contact)` runs in `email_block` (every outside address), `sms_block` (the SMS reservation), `desk_dispatch.cold_send_block`
+  (permanent skip `hand_handled`) and the contract-blast staging loop. The list is `operator_only.json` in the desk state folder (env
+  `WHOLESALE_OPERATOR_ONLY`; {"emails", "phones", "domains"}, mode 600, the v8.2.8 format); a damaged list blocks every automated send (fail closed).
+  `python -m engine.send_lockdown add|remove|count VALUE` (counts only). Operator sends (`send_lockdown.operator()`, `op-` / `correction-` SMS keys)
+  pass. Switch `HAND_HANDLED_LOCK` (default on).
 
 ## Coding standards
 

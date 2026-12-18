@@ -996,3 +996,17 @@ V8211_SWITCHES: list[tuple[str, str, object]] = [
     ("engine.deal_ledger", "OCCUPANCY_STRICT", False),
     ("engine.property_record", "VERIFIED_OCCUPANCY_ONLY", False),
 ]
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _pre_v8212_defaults(request):
+    """v8.2.12: hand-handled / operator-only contacts get no automated send. Older fixtures flag rows hand_handled / human_thread and
+    still expect their sends; tests/test_v8212_* run the new rule."""
+    mod_name = request.module.__name__.rpartition(".")[2]
+    if mod_name.startswith("test_v8212_"):
+        yield
+        return
+    mp = pytest.MonkeyPatch()
+    mp.setenv("HAND_HANDLED_LOCK", "off")
+    yield
+    mp.undo()
