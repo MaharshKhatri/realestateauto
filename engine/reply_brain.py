@@ -32,7 +32,7 @@ _COMPANY_WORDS = {"realty", "realtor", "realtors", "team", "group", "llc", "inc"
 _ROLE_FIRST = {"associate", "associates", "broker", "brokers", "realtor", "realtors", "agent", "agents", "assistant",
                "coordinator", "advisor", "advisors", "director", "manager", "partner", "partners", "representative",
                "executive", "specialist", "consultant", "licensed", "thanks", "thank", "best", "regards", "sincerely",
-               "cheers", "hello", "hi", "hey", "dear", "office", "team", "image", "sent", "unverified"}
+               "cheers", "kind", "warm", "hello", "hi", "hey", "dear", "office", "team", "image", "sent", "unverified"}
 _BRAND_FIRST = {"keller", "remax", "re", "century", "coldwell", "berkshire", "compass", "exp", "the", "real", "customer", "front", "sotheby's",
                 "howard", "weichert", "redfin", "zillow", "opendoor", "offerpad"}
 

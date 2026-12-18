@@ -127,7 +127,7 @@ _GROUP_NAME = re.compile(r"(?i)^the(?:\s|$)|\b(?:group|team|realty|realtors?|ass
                          r"real estate|brokerage)\b")
 
 
-_HANDLE_WORDS = re.compile(r"(?i)realtor|realty|broker|homes|properties|sells")
+_HANDLE_WORDS = re.compile(r"(?i)realtor|realty|broker|homes|properties|sells|fixerupper")
 
 
 def handle_like(name: str | None, email: str | None = None) -> bool:
@@ -151,6 +151,7 @@ def _letters_name(raw: str) -> str:
 
 
 JUNK_GREETING_TOKENS = frozenset({
+    "kind", "warm", "regards", "sincerely", "best",
     "image", "sent", "maharsh", "khatri", "unverified", "unknown", "cid", "null", "none", "admin",
     "associate", "associates", "broker", "brokers", "realtor", "realtors", "agent", "agents",
     "team", "office", "offices", "llc", "inc", "corp",
@@ -167,7 +168,8 @@ def sanitize_greeting(text: str) -> str:
     raw = m.group(2)
     words = [w for w in raw.strip().split() if w]
     non_team_junk = JUNK_GREETING_TOKENS - {"team"}
-    has_junk = any(w.strip(".,").lower() in non_team_junk for w in words) or raw.strip().lower() == "team"
+    has_junk = (any(w.strip(".,").lower() in non_team_junk for w in words)
+                or raw.strip().lower() == "team" or handle_like(raw))
     if not has_junk and re.fullmatch(r"[A-Za-z][A-Za-z'\- ]*", raw.strip()):
         return body
     name = _letters_name(raw)

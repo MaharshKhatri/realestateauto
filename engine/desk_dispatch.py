@@ -485,6 +485,12 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False, hunting_only
         subject = a["subject"] if cold else thread.get("subject", "")
         if not seller and a.get("kind") in ("pitch", "metro_pitch", "price_update"):     # v8.1: the deal's one buyer price at send time
             from engine import sms_transport
+            if deal_ledger.pinned_buyer_price(d) and any(
+                "in the $" in part.lower() and " range" in part.lower()
+                and sms_transport._PRICE_RANGE.search(part) for part in (body, subject)
+            ):
+                note_skip(key, aid, "review_pinned_price_range", now)
+                continue
             if sms_transport.CANONICAL_PITCH_PRICE:
                 body, subject = sms_transport.canonical_price_text(body, d), sms_transport.canonical_price_text(subject, d)
         if not seller and a.get("kind") in ("pitch", "metro_pitch", "price_update"):

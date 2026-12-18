@@ -42,7 +42,7 @@ from typing import Any, Callable, Iterable
 from engine.deal_priority import reply_weight
 from engine import telemetry as tm                                  # immutable event ledger (stdlib only; record() never raises)
 from engine import conversation                                    # v6.6: one memory per person; may_send is the one gate
-SALVAGE_DRAIN_V78 = True                                           # v7.8: drain non-offer SALVAGE threads even when cold daily_cap is full
+SALVAGE_DRAIN_V78 = False  # compatibility flag only; salvage may never bypass the daily cap
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -1527,6 +1527,10 @@ def check_reply(inb: Inbound, body: str, *, rec: dict[str, Any] | None, io: Any,
     bad: list[str] = []
     warn: list[str] = []
     acct = io.account(inb.mailbox)
+    if auto and (_ESTATE_REVIEW.search(inb.text) or _ESTATE_REVIEW.search(body)):
+        bad.append("estate or probate language requires operator review")
+    if auto and _SIGNOFF_NAME.match(body):
+        bad.append("possible sign-off used as a name")
     if not body.strip():
         bad.append("empty reply body")
     from engine.outreach_policy import copy_error
@@ -1621,8 +1625,7 @@ def check_reply(inb: Inbound, body: str, *, rec: dict[str, Any] | None, io: Any,
         if anti := recent_manual_or_outbound_guard(inb, external=external, now=now):
             bad.append(anti)
     replies = [m for m in external if m[0] >= since and re.match(r"(?i)\s*re\s*:", str(m[2] or ""))]
-    salvage_exempt = SALVAGE_DRAIN_V78 and str(scenario or "") == "SALVAGE" and not price_ok
-    if not salvage_exempt and (auto if capped is None else capped) and acct is not None and (why := na.daily_cap_block(
+    if (auto or capped or str(scenario or "") == "SALVAGE") and acct is not None and (why := na.daily_cap_block(
             acct, st, now, gmail_external=sum(1 for m in external if m[0] >= since), thread_reply=True)):
         bad.append(why)                                    # v5.6: an automated or scheduled reply uses the mailbox's one 24 h cap
     if len(replies) >= REPLY_CAP_24H:
@@ -2400,6 +2403,30 @@ def schedule_reply(inb: Inbound, body: str, not_before: datetime, *, note: str =
         return entry
 
 
+_ESTATE_REVIEW = re.compile(r"\b(?:probate|deceased|passed\s+away|(?:owner|seller)\s+(?:has\s+)?died)\b", re.I)
+_SIGNOFF_NAME = re.compile(r"^\s*(?:hi|hello|hey)\s+(?:kind|regards|sincerely|best|warm)\b", re.I)
+
+
+def _scheduled_hold(item: dict[str, Any], inb: Inbound, now: datetime, io: Any) -> str:
+    """Deferred jobs never inherit interactive permissions. Old snapshots need fresh review."""
+    from engine import send_lockdown
+    if inb.mailbox == "primary":
+        return "primary is operator-only"
+    if lock := send_lockdown.email_block([inb.sender], primary=False):
+        return lock
+    if _ESTATE_REVIEW.search(inb.text) or _ESTATE_REVIEW.search(item["body"]):
+        return "estate or probate language"
+    if _SIGNOFF_NAME.match(item["body"]):
+        return "possible sign-off used as a name"
+    if not _na().parse_iso(item.get("date")) or now - inb.date >= timedelta(days=2):
+        return "missing or stale source timestamp"
+    for folder in ("inbox", "spam"):
+        for m in io.fetch(inb.mailbox, folder, 3, relevant=lambda i: i["sender"] == inb.sender):
+            if m.human and m.message_id != inb.message_id and m.date > inb.date and same_thread(inb, m):
+                return "a newer message arrived"
+    return ""
+
+
 def run_scheduled(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[str, Any], idx: ThreadIndex, out: dict[str, int]) -> None:
     na = _na()
     sent_this_pass = 0
@@ -2408,26 +2435,26 @@ def run_scheduled(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[s
         if due is None or due > now or na.wake_hold(st_main, now) or (sent_this_pass and na.woke_recently(st_main, now)):
             continue
         inb = inbound_from_approval({**item, "their": item.get("text", "")})
-        newer = [m for m in io.fetch(inb.mailbox, "inbox", 2, relevant=lambda i: i["sender"] == inb.sender) if m.human and m.message_id != inb.message_id and m.date > inb.date and same_thread(inb, m)]
-        if newer:
+        try:
+            why = _scheduled_hold(item, inb, now, io)
+        except Exception as exc:
+            why = f"could not verify thread ({type(exc).__name__})"
+        if why:
             st["scheduled"].remove(item)
+            st.setdefault("scheduled_held", []).append({**item, "hold_reason": why, "held_at": now.isoformat()})
             with contextlib.suppress(Exception):
-                io.mail_self(f"[SCHEDULED-HELD] reply #{item['id']} not sent: a newer message arrived",
-                             f"The reply you scheduled for {item.get('subject')} ({inb.mailbox}) was NOT sent because {inb.sender} wrote again first. Read it and decide.")
+                io.mail_self(f"[SCHEDULED-HELD] reply #{item['id']} not sent: {why}",
+                             f"Review {item.get('subject')} ({inb.mailbox}) manually. No automatic retry.")
             continue
-        from engine import send_lockdown
-        mine = not item.get("auto") and str(item.get("note") or "").startswith("mail_hub")   # v8.2.2: only a reply the operator scheduled
-        with (send_lockdown.operator() if mine else contextlib.nullcontext()):
-            res = send_reply(
-                inb, item["body"], io=io, st=st_main, idx=idx, now=now,
-                auto=bool(item.get("auto")),
-                scenario=str(item.get("scenario") or "SCHEDULED_MANUAL"),
-                subject=item.get("subject") if item.get("source_mid") and not item.get("message_id") else None,
-                price_ok=bool(item.get("price_ok")),
-                unlocked=tuple(item.get("unlocked") or ()),
-                rec_override=item.get("rec"),
-                capped=item.get("capped"),
-            )
+        res = send_reply(
+            inb, item["body"], io=io, st=st_main, idx=idx, now=now,
+            auto=True, capped=True,
+            scenario=str(item.get("scenario") or "SCHEDULED_MANUAL"),
+            subject=item.get("subject") if item.get("source_mid") and not item.get("message_id") else None,
+            price_ok=bool(item.get("price_ok")),
+            unlocked=tuple(item.get("unlocked") or ()),
+            rec_override=item.get("rec"),
+        )
         if res.ambiguous:                                        # it may be gone: never scheduled again
             st["scheduled"].remove(item)
             with contextlib.suppress(Exception):
