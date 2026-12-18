@@ -43,6 +43,9 @@ def sentences(body: str) -> list[str]:
     return [s for s in re.split(r"(?<=[.?!])\s+", text) if s]
 
 
+HUMAN_ONLY = True
+
+
 def routine_problem(item: dict[str, Any]) -> str | None:
     """None when the queued draft may go by itself, else why not."""
     if item.get("status") != "pending" or item.get("kind") == "escalation" or item.get("mode") == "shadow":
@@ -109,6 +112,12 @@ def release(now: Any, *, io: Any, st: dict[str, Any], idx: Any, out: dict[str, i
         recent = [] if is_live_session else [e for e in sent_to if (when := na.parse_iso(e.get("timestamp"))) is not None and now - when < SAME_PERSON_GAP]
         if recent:
             continue
+        if HUMAN_ONLY and st.get("ai_human_only"):              # v8.2.10: a manual takeover is never auto-sent, routine or not
+            from engine import ai_negotiator                                        # noqa: PLC0415
+            rec = idx.relate(inb)
+            if ai_negotiator.human_only_hit(st, an.thread_key(rec, inb), rec, str(item.get("street") or "")):
+                out["routine_human_only"] = out.get("routine_human_only", 0) + 1
+                continue
         if any(m.human and m.sender == inb.sender and m.date > inb.date for m in io.fetch(inb.mailbox, "inbox", 3, relevant=lambda i: i["sender"] == inb.sender)):
             continue                                                            # they wrote again: the newer message decides
         res = an.send_reply(inb, item["body"], io=io, st=st, idx=idx, now=now, auto=True, scenario="ROUTINE", state=item.get("state"),

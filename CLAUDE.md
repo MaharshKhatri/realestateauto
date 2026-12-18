@@ -3678,6 +3678,11 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   read, and returns `ReplyResult.duplicate`. A duplicate drops the scheduled item (`scheduled_duplicate`), the AI pending send
   (`duplicate_held`) or the AUTO_QUAL item, and saves state. The operator's own replies (`send_lockdown.operator()`) are exempt except
   scheduled ones (`send_reply(once=True)`).
+- **v8.2.10 manual takeover in every mode, 2026-12-18** (`tests/test_v8210_human_only_all_modes.py`): `ai_human_only` was checked only outside
+  the live modes, so in priced_live the engine still answered a taken-over thread by itself. `ai_negotiator.human_only_hit(st, key, rec,
+  street)` (thread key, normalized street or canonical property id) now sends the message to the approval queue in every mode
+  (`HUMAN_ONLY_ALL_MODES`), `send_due` cancels a reply scheduled before the takeover into the approval queue (`human_only_held`), and
+  `routine_replies.release` never auto-sends a draft on a taken-over thread (`routine_human_only`). Rollback: the switches set False.
 
 ## Coding standards
 
