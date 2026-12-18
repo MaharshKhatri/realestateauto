@@ -3721,6 +3721,9 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   on an unsigned deal (`buyer_ready_cleared_*`) and skips its pending hunt pitches ("not_ready"). A buyer who confirmed a live deal never
   gets the generic "closest matches ... Reply Confirmed" pitch again (`anthropic_dispo_brain.CONFIRMED_NO_GENERIC`); their message goes to
   the approval queue, and only an explicit ask for other deals gets a pitch that leaves out the deals they hold.
+  One cold buyer teaser (pitch / metro_pitch) per buyer address a day across deals (`desk_dispatch.TEASER_PER_BUYER_DAY`,
+  `teased_recently`, skip `buyer_teased_today`, it stays pending; Dec 17-18: five Dayton teasers to one buyer, one per deal); contract
+  pitches on a signed deal are not capped by it.
 
 ## Coding standards
 

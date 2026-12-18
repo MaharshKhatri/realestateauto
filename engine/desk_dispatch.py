@@ -373,6 +373,33 @@ def reconcile_metro(now):
                     finish(deal["id"], action["id"], "pending", mid, action["mailbox"], now)
 
 
+TEASER_PER_BUYER_DAY = True   # v8.2.13: one buyer teaser per buyer a day across deals (signed-deal contract pitches excepted)
+TEASER_WINDOW_HOURS = 24
+
+
+def teased_recently(deals, dest, now, *, skip_key=None):
+    """True when this buyer address got a cold teaser (pitch / metro_pitch) on ANY deal in the window.
+    Dec 17-18: one Dayton buyer got the same "Still buying in Dayton?" teaser five times from three mailboxes, one per deal."""
+    from datetime import datetime, timedelta
+    since = now - timedelta(hours=TEASER_WINDOW_HOURS)
+    for key, deal in deals.items():
+        for a in (deal.get("actions") or {}).values():
+            if a.get("kind") not in HUNT_PITCH_KINDS or str(a.get("to") or "").lower() != dest:
+                continue
+            if a.get("status") not in ("sent", "reserved"):
+                continue
+            stamp = a.get("updated") or a.get("claimed_at") or ""
+            try:
+                when = datetime.fromisoformat(str(stamp))
+            except ValueError:
+                return True                                  # a sent teaser with no readable time: assume it was today
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=now.tzinfo)
+            if when >= since:
+                return True
+    return False
+
+
 def dispatch(now, accounts, state, used, caps, *, metro_only=False, hunting_only=False, prewarm=False, no_buyer_pitches=False):
     """prewarm (v6.7, operator 2026-12-10: every live deal pre-warmed with buyers, not only the hunting ones): only a NON-hunting deal's
     metro teaser, and it may take this one slot past the 1-in-3 metro share (the caller grants at most one such slot a cycle).
@@ -425,6 +452,10 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False, hunting_only
             retire(key, aid, "buy_box_mismatch", now)
             continue
         contract_pitch = bool(hunt_pitch and _contract(d))
+        if (TEASER_PER_BUYER_DAY and cold and not seller and not contract_pitch
+                and teased_recently(deals, dest, now)):
+            note_skip(key, aid, "buyer_teased_today", now)           # waits for tomorrow; never a second teaser the same day
+            continue
         hunt_verified = bool(hunt_pitch and b and HUNT_BYPASS and (_verified_buyer(b) or contract_pitch and _contract_buyer(b)))
         choices = sorted((acct for acct in accounts if not thread.get("mailbox") or acct.id == thread["mailbox"]),
                          key=lambda acct: used.get(acct.id, 0)/max(1,caps.get(acct.id,1)))
