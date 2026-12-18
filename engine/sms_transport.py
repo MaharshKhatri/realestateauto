@@ -370,6 +370,7 @@ def row_id(row):
 CANONICAL_PITCH_PRICE = True
 _MONEY = re.compile(r"\$\s?(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)(?:\s?([kK]))?\b")
 _CLAUSE_END = re.compile(r"[.;:!?\n]|,\s")
+_PRICE_RANGE = re.compile(_MONEY.pattern + r"\s*(?:[-–—]|to)\s*" + _MONEY.pattern, re.I)
 
 
 _NOT_PRICE_CONTEXT = re.compile(r"\b(?:arv|after[- ]repair|rehab|repairs?|rent|rents|rented|comps?|sold|value|taxes|fmr|hud|per month|/mo|a month|ask(?:ing)?|list(?:ed)?)\b", re.I)
@@ -398,8 +399,13 @@ def canonical_price_text(body: str, deal: dict) -> str:
     if price <= 0:
         return body
     text = body or ""
+    # A buy-box band is not two independent offers. Treat both endpoints
+    # as a unit so normalization cannot expose the exact underwriting target.
+    endpoints = {m.start(i) for m in _PRICE_RANGE.finditer(text) for i in (1, 3)}
 
     def fix(m):
+        if m.start(1) in endpoints:
+            return m.group(0)
         value = float(m.group(1).replace(",", "")) * (1000 if m.group(2) else 1)
         before = _CLAUSE_END.split(text[:m.start()])[-1][-30:]
         after = _CLAUSE_END.split(text[m.end():])[0][:20]
