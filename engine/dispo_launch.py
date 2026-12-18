@@ -338,7 +338,7 @@ def build_launch_pack(deal: dict[str, Any], *, deal_key: str = "", now: datetime
 
     price_val = deal.get("buyer_price") or uw.get("buyer_price") or uw.get("flex_buyer_max") or deal.get("ask") or 0
     price_str = _fmt_price(price_val)
-    arv_str = _fmt_band(facts.get("arv_band"), uw.get("arv"), "$150,000-$160,000" if zip_code == "43211" else "Comps Available")
+    arv_str = _fmt_band(facts.get("arv_band"), uw.get("arv"), "$150,000-$160,000" if zip_code == "43211" and not deal_ledger.figures_unverified(deal) else "Comps Available")
     rehab_str = _fmt_band(facts.get("rehab_estimate_band"), uw.get("rehab"), "Light-Medium Rehab")
 
     hud = _hud_for(deal)

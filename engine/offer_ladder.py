@@ -182,6 +182,8 @@ def compute(deal: dict[str, Any] | None = None, rec: dict[str, Any] | None = Non
     key = key or str(deal.get("id") or "")
     if (solved := remembered(key)) or (solved := int(_amount(deal.get("buyer_max")))):
         sources["solve"] = solved                                     # the sender's own solve (ai_negotiator / sms_negotiator counters)
+        if SOLVE_CAPPED_BY_UNDERWRITING and (under := int(deal_ledger.ceiling(deal))) and under < solved:
+            sources["underwriting"] = under                           # v8.2.8: a stale or inflated solve never outranks the underwriting
     else:
         if under := int(deal_ledger.ceiling(deal)):
             sources["underwriting"] = under
@@ -192,6 +194,10 @@ def compute(deal: dict[str, Any] | None = None, rec: dict[str, Any] | None = Non
     if STRICT_COMMIT and deal.get("require_buyer_commitment") and not committed_with_pof(deal):
         # v8.2: a deal flagged for strict buyer verification never states a number until a buyer committed in writing with proof of funds
         return OfferLadder(why="strict buyer verification: no written buyer commitment with proof of funds on file")
+    under_doc = deal.get("underwriting") if isinstance(deal.get("underwriting"), dict) else {}
+    if VISION_BLOCK and under_doc.get("ceiling_needs_vision_check") and not deal_ledger.best_buyer_number(deal):
+        return OfferLadder(why="the underwriting flags this ceiling for a vision / sanity check: no number until a buyer commits one",
+                           sources=sources)
     buyer_max = min(sources.values())                                # two estimates of one exit: the lower one governs
     for name, value in (("cash_buyer_max", (deal.get("underwriting") or {}).get("cash_buyer_max")), ("cash_buyer_max", deal.get("cash_buyer_max")),
                        ("cash_buyer_max", (rec or {}).get("cash_buyer_max"))):
@@ -377,6 +383,11 @@ NEXT_RUNG_CHECK = True                 # v6.2 step 3d; fixtures written before i
 
 
 STRICT_COMMIT = True                   # v8.2; conftest pins it off for fixtures written before v8.2
+# v8.2.8 (Dec 18, a deal with ARV $110K and flex buyer max $85,800 read a stale solve of $215,386, ceiling $214,000): a remembered solve
+# no longer hides the underwriting; the lower one governs. A ceiling the underwriting flags for a vision / sanity check states no number
+# until a buyer has committed one. Older fixtures pin both off in tests/conftest.py.
+SOLVE_CAPPED_BY_UNDERWRITING = True
+VISION_BLOCK = True
 
 
 def committed_with_pof(deal: dict[str, Any]) -> int:

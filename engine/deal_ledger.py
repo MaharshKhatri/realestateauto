@@ -830,7 +830,32 @@ def apply_canonical_deal_facts(deal: dict[str, Any]) -> dict[str, Any]:
     uw["annual_taxes"] = spec["annual_taxes"]
     out["underwriting"] = uw
     out["teaser"] = spec["teaser"]
+    if CANONICAL_FIGURES_OUT:
+        _scrub_unverified_figures(out)
     return out
+
+
+# v8.2.13 (2026-12-18, operator directive: no ARV or repair-cost claim without evidence): the locked spec above carries an ARV and a rehab
+# figure typed into the code, with no comps or inspection behind them, and every contract text, packet and teaser for that deal repeated
+# them ("ARV $157k, light-cosmetic ($12k)"). Now apply_canonical_deal_facts hands buyer copy no ARV / rehab figure, band or tier for a
+# locked-spec deal: the copy of the deal it returns has them removed (stored ones too) and `figures_unverified` set, so every builder
+# falls back to wording with no number. Price, beds / baths / sqft, HUD rent and taxes stay. CANONICAL_FIGURES_OUT off = v8.2.12.
+CANONICAL_FIGURES_OUT = True
+_UNVERIFIED_KEYS = ("arv", "rehab", "rehab_tier", "arv_band", "rehab_estimate_band", "media_arv", "media_rehab")
+
+
+def _scrub_unverified_figures(out: dict[str, Any]) -> None:
+    for key in _UNVERIFIED_KEYS:
+        out.pop(key, None)
+    for part in ("facts", "underwriting"):
+        if isinstance(out.get(part), dict):
+            out[part] = {k: v for k, v in out[part].items() if k not in _UNVERIFIED_KEYS}
+    out.pop("teaser", None)
+    out["figures_unverified"] = True
+
+
+def figures_unverified(deal: Any) -> bool:
+    return bool(isinstance(deal, dict) and deal.get("figures_unverified"))
 
 
 # v8.2.13 (2026-12-18): a seller message moves a deal one documented step at a time. Dec 18: "the seller will accept $71,000 ... not in the

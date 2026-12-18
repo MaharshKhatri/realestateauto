@@ -812,8 +812,8 @@ def under_contract_buyer_pitch(deal, *, urgent: str = "", terms: bool = True) ->
         rehab_tier = f"{rehab_tier} (${int(rehab // 1000)}k)"
     elif rehab:
         rehab_tier = f"${int(rehab // 1000)}k rehab"
-    else:
-        rehab_tier = rehab_tier or "light-med rehab"
+    elif not ledger.figures_unverified(deal):
+        rehab_tier = rehab_tier or "light-med rehab"            # v8.2.13: an unverified deal states no rehab claim at all
     hud = uw.get("hud") if isinstance(uw.get("hud"), dict) else {}
     rents = hud.get("rents") if isinstance(hud.get("rents"), dict) else {}
     br_key = str(int(float(deal["beds"]))) if str(deal.get("beds") or "").replace(".", "", 1).isdigit() else "3"

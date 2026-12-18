@@ -204,18 +204,48 @@ def operator_only_path() -> Any:
     return Path(desk_state.directory()) / "operator_only.json"
 
 
+MISSING_FAILS_CLOSED = True     # v8.2.13: once the list has existed, a missing file refuses every automated send
+
+
+def _seen_marker(path: Any) -> Any:
+    return path.with_name(path.name + ".seen")
+
+
+def _list_existed(path: Any) -> bool:
+    """The list was read or edited here before: its marker, or the lock file edit_operator_only leaves behind."""
+    return _seen_marker(path).exists() or path.with_name(path.name + ".lock").exists()
+
+
+def _mark_existed(path: Any) -> None:
+    marker = _seen_marker(path)
+    if not marker.exists():
+        try:
+            marker.touch(mode=0o600)
+        except OSError:                                               # a read-only folder: the lock file still marks it
+            pass
+
+
 def load_operator_only() -> dict[str, set[str]]:
-    """{"emails", "phones" (10 digits), "domains"}. A missing file is empty; a damaged one raises OperatorOnlyUnreadable."""
+    """{"emails", "phones" (10 digits), "domains"}. A file that never existed is empty; a damaged one, or one that existed and
+    is now missing, raises OperatorOnlyUnreadable."""
     import json
     path = operator_only_path()
+    found = False
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
+        found = True
     except FileNotFoundError:
+        if MISSING_FAILS_CLOSED and _list_existed(path):
+            # v8.2.13: a list that existed and is gone (deleted, moved, a bad copy) protects nobody: refuse instead.
+            # To empty the list on purpose, write {} to it.
+            raise OperatorOnlyUnreadable("operator-only list is missing but existed before (write {} to empty it)") from None
         raw = {}
     except (OSError, ValueError) as exc:
         raise OperatorOnlyUnreadable(f"operator-only list unreadable ({type(exc).__name__})") from exc
     if not isinstance(raw, dict):
         raise OperatorOnlyUnreadable("operator-only list is not an object")
+    if found:
+        _mark_existed(path)                                           # only a file really read marks the list as existing
     return {"emails": {str(x).strip().lower() for x in raw.get("emails") or [] if "@" in str(x)},
             "phones": {p for x in raw.get("phones") or [] if (p := _digits(x))},
             "domains": {str(x).strip().lower().lstrip("@") for x in raw.get("domains") or [] if str(x).strip()}}
@@ -292,6 +322,7 @@ def edit_operator_only(action: str, value: str) -> dict[str, list[str]]:
         tmp.write_text(json.dumps(raw, indent=1, sort_keys=True), encoding="utf-8")
         os.chmod(tmp, 0o600)
         tmp.replace(path)
+    _mark_existed(path)
     return raw
 
 

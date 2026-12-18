@@ -3724,6 +3724,18 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   One cold buyer teaser (pitch / metro_pitch) per buyer address a day across deals (`desk_dispatch.TEASER_PER_BUYER_DAY`,
   `teased_recently`, skip `buyer_teased_today`, it stays pending; Dec 17-18: five Dayton teasers to one buyer, one per deal); contract
   pitches on a signed deal are not capped by it.
+  The operator-only list fails closed once it has existed (`send_lockdown.MISSING_FAILS_CLOSED`,
+  `tests/test_v8213_operator_only_missing.py`): a missing `operator_only.json` used to read as "nobody protected". After a successful
+  read or an edit, its `.seen` marker (or the edit lock file) records that it existed, and a missing file then refuses every automated
+  send. A file that never existed is still empty; to empty the list on purpose, write `{}` to it.
+  The v8.2.8 ladder fix is ported here (it was never deployed; `tests/test_v8213_solve_cap.py`): a remembered solve or a top-level
+  `buyer_max` no longer outranks the deal's own underwriting (`offer_ladder.SOLVE_CAPPED_BY_UNDERWRITING`, the lower governs; Dec 18: a
+  Detroit deal with a $36,500 flip buyer max showed a $62,500 ceiling from a $63,920 top-level buyer max), and a ceiling flagged
+  `ceiling_needs_vision_check` states no number until a buyer commits one (`VISION_BLOCK`). A deal with no underwriting still uses the
+  queue record's comps buyer max. A locked canonical spec (`deal_ledger.canonical_lock_spec`) no longer puts its typed-in ARV / rehab
+  figures into buyer copy (`CANONICAL_FIGURES_OUT`, `figures_unverified`, `tests/test_v8213_unverified_figures.py`):
+  `apply_canonical_deal_facts` returns a copy without ARV, rehab, their bands, the rehab tier or the teaser, so contract texts, packets and
+  dispo launch pages state the price, layout and HUD rent only.
 
 ## Coding standards
 

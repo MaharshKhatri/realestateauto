@@ -1010,3 +1010,26 @@ def _pre_v8212_defaults(request):
     mp.setenv("HAND_HANDLED_LOCK", "off")
     yield
     mp.undo()
+
+
+V8213_SWITCHES: list[tuple[str, str, object]] = [
+    ("engine.offer_ladder", "SOLVE_CAPPED_BY_UNDERWRITING", False),
+    ("engine.offer_ladder", "VISION_BLOCK", False),
+    ("engine.deal_ledger", "CANONICAL_FIGURES_OUT", False),
+]
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _pre_v8213_defaults(request):
+    """v8.2.13: a remembered buyer-max solve never outranks the deal's own underwriting, and a vision-flagged ceiling states no number.
+    Older fixtures remember a solve with no matching underwriting; tests/test_v8213_* run the new rules."""
+    import importlib
+    mod_name = request.module.__name__.rpartition(".")[2]
+    if mod_name.startswith("test_v8213_"):
+        yield
+        return
+    mp = pytest.MonkeyPatch()
+    for module, name, value in V8213_SWITCHES:
+        mp.setattr(importlib.import_module(module), name, value)
+    yield
+    mp.undo()
