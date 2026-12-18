@@ -833,6 +833,47 @@ def apply_canonical_deal_facts(deal: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+# v8.2.13 (2026-12-18): a seller message moves a deal one documented step at a time. Dec 18: "the seller will accept $71,000 ... not in the
+# $50,000s" set accepted_at with accepted_price = our $53,000 offer, and the deal started buyer hunting. Now a number they name that isn't ours is
+# a counter, "willing to accept ... subject to proof of funds" is a conditional (seller_willing_at, never accepted_at), an unconditional yes to
+# our own number is accepted, and "fully executed / signed by all parties" is only a claim (execution_claimed_at): contract_executed is set
+# only by the operator or the escrow record. Each reading keeps its evidence sentence and message id.
+STATUS_EVIDENCE_LIMIT = 20
+
+
+def _record_acceptance(deal, f, text, message_id, now):
+    from engine import money_safety
+    if HOSTILE.search(text) or DEAD.search(text):
+        return
+    reading = money_safety.acceptance(text, offers_made(deal))
+    kind, price = reading.get("kind"), reading.get("price")
+    if kind == "none":
+        return
+    log = deal.setdefault("status_evidence", [])
+    log.append({"message_id": message_id, "at": now.isoformat(), "kind": kind, "price": price,
+                "evidence": str(reading.get("evidence") or "")[:240]})
+    del log[:-STATUS_EVIDENCE_LIMIT]
+    ask_val = _amount(deal.get("ask"))
+    if price and ask_val > 0 and float(price) > 2.5 * ask_val:            # a whole-package number is never this house's floor
+        f.setdefault("portfolio_price_floor", int(price))
+        return
+    if kind == "counter" and price:
+        f["seller_counter"] = int(price)
+        deal["last_counter_amount"] = int(price)
+        f.setdefault("price_floor", int(price))
+    elif kind == "conditional":
+        deal.update(seller_willing_at=now.isoformat(), seller_willing_message_id=message_id)
+        if price:
+            deal["seller_willing_price"] = int(price)
+            f.setdefault("price_floor", int(price))
+    elif kind == "accepted" and price and not deal.get("accepted_at"):
+        deal.update(accepted_at=now.isoformat(), accepted_price=int(price), accepted_message_id=message_id)
+        f.setdefault("price_floor", int(price))
+    elif kind == "executed_claim":
+        deal.setdefault("execution_claimed_at", now.isoformat())
+        deal.setdefault("execution_claim_message_id", message_id)
+
+
 def apply_message(deal, *, who, role, text, message_id, now, thread=None, authorized_funding=False, queue_buyer_reply=True):
     """Apply each inbound once. Money, signatures and counterparty identities never come from model instructions."""
     if not message_id or message_id in deal.setdefault("observed", {}):
@@ -874,7 +915,9 @@ def apply_message(deal, *, who, role, text, message_id, now, thread=None, author
         from engine import money_safety                                   # v5.8: assignment refusals and acceptances
         if money_safety.forbids_assignment(text):
             deal.update(no_assignment=True, no_assignment_words=text[:300])
-        if (not deal.get("accepted_at") and money_safety.accepts(text) and (made := offers_made(deal))
+        if money_safety.ACCEPTANCE_STRICT:                                # v8.2.13: counter / willing / accepted / executed claim, with evidence
+            _record_acceptance(deal, f, text, message_id, now)
+        elif (not deal.get("accepted_at") and money_safety.accepts(text) and (made := offers_made(deal))
                 and not HOSTILE.search(text) and not DEAD.search(text)):
             price = int(_amount(deal.get("last_cash_offer")) or max(made))
             deal.update(accepted_at=now.isoformat(), accepted_price=price)

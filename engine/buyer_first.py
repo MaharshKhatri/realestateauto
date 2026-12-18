@@ -92,19 +92,40 @@ def ready_reason(deal: dict[str, Any]) -> str:
         return "buyer_hunt"
     floor = _amount((deal.get("facts") or {}).get("price_floor"))
     ceiling = _ceiling(deal)
+    counter = _amount(deal.get("last_counter_amount"))
+    if DECLINE_AWARE and counter and (not ceiling or counter > ceiling + READY_WITHIN):
+        return ""                                                     # v8.2.13: their latest number is out of reach
     if floor:
         if ceiling and floor <= ceiling + READY_WITHIN:
             return "seller_floor_within_reach"
         return ""                                                     # a floor above our reach (or no ceiling to judge it): not yet
     if REVERSE_READY and ceiling and isinstance(deal.get("reverse"), dict) and deal["reverse"].get("lined_up"):
         return "buyer_lined_up"                                       # v7.1: a tier A / B buyer's locked buy box already fits this house
-    if deal_ledger.offers_made(deal) and _stage_at_least(deal, "CONDITION_KNOWN"):
+    if deal_ledger.offers_made(deal) and _stage_at_least(deal, "CONDITION_KNOWN") and (not DECLINE_AWARE or _offer_still_open(deal)):
         return "offer_in_writing"
     if ceiling and deal.get("make_an_offer"):
         return "make_an_offer"
     if ceiling and deal.get("stage") in buyer_targets.LIVE_STAGES:
         return "live_stage"
     return ""
+
+
+# v8.2.13 (2026-12-18): a declined offer no longer keeps a deal buyer-ready. Dec 18: a seller declined our number and the deal kept hunting
+# buyers because "offer_in_writing" only asked whether we had ever made an offer, and buyer_ready_at was never cleared once set.
+DECLINE_AWARE = True
+UNMARK_STALE = True
+
+
+def _offer_still_open(deal: dict[str, Any]) -> bool:
+    """An offer we made that the seller side has not turned down (a number at or under one they rejected is dead too)."""
+    rejected = deal_ledger.rejected_prices(deal)
+    top = max(rejected, default=0)
+    return any(offer > top + max(500, 0.01 * offer) for offer in deal_ledger.offers_made(deal))
+
+
+def _contracted(deal: dict[str, Any]) -> bool:
+    from engine import buyer_targets
+    return bool(deal.get("stage") == "UNDER_CONTRACT" or deal.get("contract_executed") or buyer_targets.signed(deal))
 
 
 def ready(deal: dict[str, Any]) -> bool:
@@ -117,6 +138,9 @@ def mark_ready(now: datetime) -> int:
     deals = deal_ledger.doc()["deals"]
     for key, deal in deals.items():
         reason = ready_reason(deal)
+        if not reason and UNMARK_STALE and deal.get("buyer_ready_at") and not _contracted(deal):
+            unmark(key, now)
+            continue
         if not reason or deal.get("buyer_ready_at"):
             continue
         with desk_state.edit(deal_ledger.path(), {"deals": {}}) as doc:
@@ -133,6 +157,22 @@ def mark_ready(now: datetime) -> int:
         except Exception:                                            # noqa: BLE001
             pass
     return marked
+
+
+def unmark(key: str, now: datetime) -> bool:
+    """v8.2.13: a deal that is no longer buyer-ready loses its stamp, and its pending hunt pitches are skipped (not_ready)."""
+    from engine import desk_dispatch
+    with desk_state.edit(deal_ledger.path(), {"deals": {}}) as doc:
+        row = doc["deals"].get(key)
+        if not row or not row.get("buyer_ready_at") or ready_reason(row) or _contracted(row):
+            return False
+        row["buyer_ready_cleared_at"] = now.isoformat()
+        row["buyer_ready_cleared_from"] = row.pop("buyer_ready_at")
+        row["buyer_ready_cleared_reason"] = row.pop("buyer_ready_reason", "")
+        for action in (row.get("actions") or {}).values():
+            if action.get("status") == "pending" and action.get("kind") in desk_dispatch.HUNT_PITCH_KINDS:
+                action.update(status="skipped", last_skip="not_ready", last_skip_at=now.isoformat(), updated=now.isoformat())
+    return True
 
 
 # -- who counts as a real buyer --------------------------------------------------------------------------------------------------------

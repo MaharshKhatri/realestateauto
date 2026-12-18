@@ -1874,6 +1874,10 @@ def _fallback(c, verdict, rng, *, always=True):
             body, attachments, terms, unlocked = buyer
             return _deliver(c, body, body, [], "BUYER_REPLY", "BUYER_REPLY", rng, verdict, decision=None, v=None,
                             attachments=attachments, terms=terms, unlocked=unlocked)
+        if always and brain.CONFIRMED_NO_GENERIC and brain.confirmed_on_live_deal(c.inb.sender):
+            to_approval(c.inb, verdict, c.rec, io=c.io, now=c.now, st=c.st,
+                        why="confirmed buyer on a live deal: answer about that deal, never a generic pitch")
+            return "ai_fallback"
         return None
 
     known = c.deal.get("facts") or {}

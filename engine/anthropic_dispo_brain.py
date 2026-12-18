@@ -447,6 +447,18 @@ def first_look(text, profile, *, channel):
     return f"I've saved your buy box and will give you first look at any match this week. {step}"
 
 
+CONFIRMED_NO_GENERIC = True
+
+
+def confirmed_on_live_deal(recipient):
+    """True when this buyer confirmed non-circumvention on a deal that is still live."""
+    from engine import photo_packer
+    who = str(recipient or "").strip().lower()
+    return any(photo_packer.confirmed(d, who) for d in ledger.doc()["deals"].values()
+               if d.get("stage") not in ("DEAD", "ASSIGNED_CLOSED")
+               and not d.get("buyers", {}).get(who, {}).get("withdrawn"))
+
+
 def buyer_packet_reply(inb, rec, item, text, now, first, *, fallback=False, history=()):
     """Select local deals and produce the redacted or recipient-unlocked attachments."""
     from engine import ai_negotiator, photo_packer
@@ -457,6 +469,7 @@ def buyer_packet_reply(inb, rec, item, text, now, first, *, fallback=False, hist
              and not d.get("buyers", {}).get(recipient, {}).get("withdrawn")]
     released = [d for d in deals if photo_packer.confirmed(d, recipient)
                 and d["buyers"][recipient].get("confirmation_message_id") == inb.message_id]
+    already = [d for d in deals if photo_packer.confirmed(d, recipient)]
     photos, show = ASK_PHOTOS.search(text) and not NOT_INTERESTED.search(text), SHOW_DEALS.search(text)
     past = " ".join(row["text"] for row in history if row["from"] == "them")
     clues = " ".join(str(x or "") for x in (text, past, inb.subject, rec.get("city"), rec.get("market"),
@@ -466,6 +479,13 @@ def buyer_packet_reply(inb, rec, item, text, now, first, *, fallback=False, hist
     buy_box = has_buy_box(text)
     if not (released or photos or show or fallback or buy_box):
         return None
+    if CONFIRMED_NO_GENERIC and already and not released:
+        # v8.2.13: a buyer who already confirmed a live deal is talking about THAT deal. A generic "closest matches ...
+        # Reply Confirmed" pitch is wrong (Dec 18: sent twice after the address went out); only an explicit ask for
+        # other deals gets a pitch, and never for the deals they already hold.
+        if not show:
+            return None
+        deals = [d for d in deals if d not in already]
     if buy_box:
         profile = remember_buy_box(profile, text, now, email=recipient, name=inb.sender_name)
     refs = {inb.in_reply_to, *inb.references} - {"", None}

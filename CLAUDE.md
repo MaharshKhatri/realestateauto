@@ -3711,6 +3711,17 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   `python -m engine.send_lockdown add|remove|count VALUE` (counts only). Operator sends (`send_lockdown.operator()`, `op-` / `correction-` SMS keys)
   pass. Switch `HAND_HANDLED_LOCK` (default on).
 
+- **v8.2.13 seller acceptance states and confirmed buyers, 2026-12-18** (`tests/test_v8213_acceptance_states.py`, `tests/test_v8213_confirmed_buyer_pitch.py`):
+  a Lansing agent's "the seller will accept $X" (X not our number) set `accepted_at` at OUR $53K and started buyer hunting. Now
+  `money_safety.acceptance(text, offers)` (`ACCEPTANCE_STRICT`) reads one of counter (their number), conditional (willing subject to POF / a
+  written offer / terms), accepted (OUR number, within max($500, 1%)), executed_claim (never sets `contract_executed`) or none (another
+  buyer's offer, a question, a non-binding indication); `deal_ledger._record_acceptance` keeps the evidence in `status_evidence` (last 20)
+  and a whole-package number (> 2.5x the ask) is never this house's floor. `buyer_first.ready_reason` (`DECLINE_AWARE`) is not ready when
+  the seller's counter is out of reach or every offer was turned down, and `mark_ready` (`UNMARK_STALE`) clears a stale `buyer_ready_at`
+  on an unsigned deal (`buyer_ready_cleared_*`) and skips its pending hunt pitches ("not_ready"). A buyer who confirmed a live deal never
+  gets the generic "closest matches ... Reply Confirmed" pitch again (`anthropic_dispo_brain.CONFIRMED_NO_GENERIC`); their message goes to
+  the approval queue, and only an explicit ask for other deals gets a pitch that leaves out the deals they hold.
+
 ## Coding standards
 
 - **No placeholders, mock data or TODO stubs in shipped code.** Every scraper is tested live from
