@@ -182,6 +182,13 @@ def _fmt_band(band: Any, single: Any = None, fallback: str = "TBD") -> str:
     return fallback
 
 
+def occupancy_line(deal: dict[str, Any], facts: dict[str, Any] | None = None) -> str:
+    """v8.2.11: buyer copy states occupancy only from verified evidence, never a default."""
+    from engine import property_record
+    occupancy = property_record.buyer_occupancy(deal)
+    return occupancy.capitalize() if occupancy else "Not yet verified"
+
+
 def render_deal_sheet_html(pack: dict[str, Any], deal: dict[str, Any], *, deal_key: str = "") -> str:
     """Render a self-contained print-ready 1-page HTML Deal Sheet for an UNDER_CONTRACT deal."""
     esc = html.escape
@@ -284,7 +291,7 @@ def render_deal_sheet_html(pack: dict[str, Any], deal: dict[str, Any], *, deal_k
       <h2>Site, Flood &amp; Transaction Terms</h2>
       <table><tbody>
         <tr><td>FEMA Flood Zone (NFHL)</td><td>{esc(flood_txt)}</td></tr>
-        <tr><td>Occupancy</td><td>{esc(str(facts.get('occupancy') or 'Confirmed with agent'))}</td></tr>
+        <tr><td>Occupancy</td><td>{esc(occupancy_line(deal, facts))}</td></tr>
         <tr><td>Contract Status</td><td>Executed Purchase Agreement (Direct Principal Assignment)</td></tr>
         <tr><td>Deal Reference</td><td>{esc(str(deal_key or pack.get('deal_slug') or ''))}</td></tr>
       </tbody></table>

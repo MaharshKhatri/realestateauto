@@ -435,7 +435,8 @@ def _buyer_fact_snippet(deal: dict[str, Any], text: str) -> str:
             parts.append(f"ARV sits around ${int(arv):,}")
     if re.search(r"(?i)\b(?:rent|rental|tenant|lease|occupied|vacant)\b", text):
         rent = deal_underwriting.amount(facts.get("monthly_rent"))
-        occ = str(facts.get("occupancy") or "").strip()
+        from engine import property_record                                # v8.2.11: verified occupancy only
+        occ = property_record.buyer_occupancy(deal)
         if rent:
             parts.append(f"rent around ${int(rent):,}/mo")
         elif occ:
@@ -869,7 +870,8 @@ def _teaser(deal):
             details.append(f"around {brain.price_band(value)}")
         return ", ".join(details)
     beds = str(deal.get("beds") or "")
-    condition = str(deal.get("facts", {}).get("occupancy") or "").lower()
+    from engine import property_record                                    # v8.2.11: verified occupancy only
+    condition = property_record.buyer_occupancy(deal)
     details = [market]
     if beds.isdigit() and 0 < int(beds) <= 20:
         details.append(f"{beds} beds")

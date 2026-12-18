@@ -3684,6 +3684,25 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   (`HUMAN_ONLY_ALL_MODES`), `send_due` cancels a reply scheduled before the takeover into the approval queue (`human_only_held`), and
   `routine_replies.release` never auto-sends a draft on a taken-over thread (`routine_human_only`). Rollback: the switches set False.
 
+- **v8.2.11 distribution standard, property record, reply categories, 2026-12-18** (`tests/test_v8211_distribution_channels.py`,
+  `tests/test_v8211_property_record.py`; older fixtures pinned by conftest `_pre_v8211_defaults` / `V8211_SWITCHES`). Buyer copy had called a
+  house "vacant" ("Confirmed with agent") with no agent statement on record.
+  - **Occupancy only from evidence** (`deal_ledger.occupancy_statement`, `OCCUPANCY_STRICT`): a plain statement in the agent's own words (not a
+    quoted ">" line, a question, a negation, a future / conditional or a land lot) sets `facts.occupancy` with `occupancy_evidence`;
+    `property_record.buyer_occupancy` (`VERIFIED_OCCUPANCY_ONLY`) shows it only with that evidence, a verified record value or
+    `occupancy_verified`; otherwise buyer copy says "Not yet verified" (`dispo_launch.occupancy_line`, photo_packer, the teaser, SMS).
+  - **One property record** (`engine/property_record.py`): private fields (contract price, ceiling, buyer max, fee, seller floor, inspection
+    dates, agent / title contacts) kept apart from `buyer_view` (past dates dropped); `leaks(text, deal)` finds a private number, the inspection
+    date or a private contact in buyer copy; `stale_price(text, deal)` a figure near but not equal to the deal's buyer price.
+  - **22 reply categories** (`engine/reply_categories.py`): each with the allowed answer, evidence needed, auto eligibility, escalation,
+    suppression, next action and a follow-up limit; stops are read first (`core.opt_out.scrub`); price, offer, contract, EMD, commission / fee,
+    JV and proof-of-funds categories never auto-answer (`FINANCIAL_OR_BINDING`).
+  - **15-channel distribution checklist** (`engine/distribution_channels.py`, one JSON per deal under desk_state/distribution, 17 fields a
+    channel, states NOT_REVIEWED .. COMPLETE with checked transitions): a channel with no account or permission can never be COMPLETE,
+    `can_automate` is true only for channels we are authorized to automate (Facebook groups and the listing platforms are manual), posts
+    respect a cadence, and `claim_contact` keeps one channel per buyer identity per deal (no cross-channel duplicates).
+    `python -m engine.distribution_channels --property <canonical id> [--init] [--json]`. Nothing here sends.
+
 ## Coding standards
 
 - **No placeholders, mock data or TODO stubs in shipped code.** Every scraper is tested live from

@@ -974,3 +974,25 @@ V825_SWITCHES: list[tuple[str, str, object]] = [
     ("engine.text_rules", "CHECKBACK_ACK", False),
     ("engine.conversation", "ENGAGED_ANSWER_EXEMPT", False),
 ]
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _pre_v8211_defaults(request):
+    """v8.2.11: occupancy reaches buyer copy only from a plain, verified statement. Older fixtures run with it off;
+    tests/test_v8211_* run the new rules."""
+    mod_name = request.module.__name__.rpartition(".")[2]
+    if mod_name.startswith("test_v8211_"):
+        yield
+        return
+    import importlib
+    mp = pytest.MonkeyPatch()
+    for module, name, value in V8211_SWITCHES:
+        mp.setattr(importlib.import_module(module), name, value)
+    yield
+    mp.undo()
+
+
+V8211_SWITCHES: list[tuple[str, str, object]] = [
+    ("engine.deal_ledger", "OCCUPANCY_STRICT", False),
+    ("engine.property_record", "VERIFIED_OCCUPANCY_ONLY", False),
+]

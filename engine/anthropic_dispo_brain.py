@@ -676,8 +676,7 @@ def teaser_details(deal, price):
     is_uc = deal.get("stage") == "UNDER_CONTRACT" or bool(deal.get("contract_executed"))
     if photo_packer.HIDE_UNCONTRACTED_SPECS_V78 and not is_uc:
         details = [photo_packer.market_label(deal)]
-        occ = str(facts.get("occupancy") or "").lower()
-        if occ in ("vacant", "occupied", "tenant-occupied", "owner-occupied"):
+        if occ := photo_packer.buyer_occupancy(deal):
             details.append(occ)
         arv = deal_underwriting.amount((deal.get("underwriting") or {}).get("arv") or deal.get("arv") or facts.get("media_arv"))
         rehab = deal_underwriting.amount(deal.get("rehab") or (deal.get("underwriting") or {}).get("rehab"))

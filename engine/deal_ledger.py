@@ -445,12 +445,43 @@ def close_reason(deal, text):
     return ""
 
 
+# v8.2.11 (2026-12-18): a buyer was told a Hamilton house was "Vacant" because the word sat in a message with no statement behind
+# it. Occupancy is now read only from a plain statement about the house: never a question, a quoted line, a negation ("not vacant",
+# "no longer occupied"), a future delivery term ("will be vacant", "vacant at closing") or vacant land. The sentence is kept as
+# occupancy_evidence, and buyer copy prints occupancy only when it has evidence (engine/property_record.buyer_occupancy).
+OCCUPANCY_STRICT = True
+_OCC_WORD = re.compile(r"\b(vacant|tenant[- ]occupied|owner[- ]occupied|rented|occupied)\b", re.I)
+_OCC_NEGATED = re.compile(r"\b(?:not|isn'?t|is ?n[o']t|aren'?t|wasn'?t|no longer|never|neither|nor)\b(?:\s+\w+){0,2}\s*$", re.I)
+_OCC_FUTURE = re.compile(r"\b(?:will be|would be|to be|can be|could be|should be|be delivered|delivered|deliver|at closing|by closing|"
+                         r"before closing|upon closing|after closing|once|until|if|when|unless)\b", re.I)
+_OCC_LAND = re.compile(r"\bvacant (?:land|lot|parcel|acre)", re.I)
+_OCC_NORMAL = {"vacant": "vacant", "rented": "tenant-occupied", "occupied": "occupied"}
+
+
+def occupancy_statement(text):
+    """(value, sentence) for the first plain statement of occupancy in text, else None."""
+    for line in str(text or "").splitlines():
+        if line.lstrip().startswith(">"):
+            continue
+        for sentence in re.split(r"(?<=[.!?])\s+|;", line):
+            m = _OCC_WORD.search(sentence)
+            if not m or "?" in sentence or _OCC_LAND.search(sentence):
+                continue
+            if _OCC_NEGATED.search(sentence[:m.start()]) or _OCC_FUTURE.search(sentence):
+                continue
+            word = m.group(1).lower().replace(" ", "-")
+            return _OCC_NORMAL.get(word, word), sentence.strip()[:160]
+    return None
+
+
 def facts(text):
     from engine.media_analyzer import LISTING_PHOTOS
     text = clean(text)
     out = {}
     if LISTING_PHOTOS.search(text):
         out.update(photos_available=True, photos_external=True)
+    if OCCUPANCY_STRICT and (stated := occupancy_statement(text)):
+        out.update(occupancy=stated[0], occupancy_evidence=stated[1])
     for name, pattern in (("occupancy", r"\b(vacant|tenant[- ]occupied|owner[- ]occupied|rented|occupied)\b"),
                           ("photos_available", r"(?:photos?|pictures?) (?:are |were )?(?:already )?(?:on ?line|attached|on (?:the )?listing|sent|current)"),
                           ("systems_condition", r"(?:roof|furnace|electrical|foundation|plumbing|HVAC|mechanicals)[^\n.!?]{0,130}\b(?:good|work|new|repair|leak|original|updated|bad)\w*[^\n.!?]{0,60}"),
@@ -459,6 +490,8 @@ def facts(text):
                           # 2026-12-12 (a Fort Wayne deal: "$130k price point, buyer to pay title fees"): closing costs moved onto us
                           ("buyer_pays_closing", r"\bbuyer (?:to |would |will |must |needs to |has to )?pays? (?:all |the |for )?(?:title|closing|escrow)"
                                                  r"(?: and (?:closing|escrow|recording))?(?: fees| costs)?\b")):
+        if name == "occupancy" and OCCUPANCY_STRICT:
+            continue
         m = re.search(pattern, text, re.I)
         if m and not (name == "title_issues" and re.search(r"\b(?:no|without)\s*$", text[:m.start()], re.I)):
             out[name] = m.group(0)
