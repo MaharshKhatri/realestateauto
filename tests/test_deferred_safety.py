@@ -5,6 +5,25 @@ from unittest.mock import Mock, patch
 from engine import auto_negotiator as an, send_lockdown
 
 
+class BuyerCopy(unittest.TestCase):
+    def test_band(self):
+        from engine.sms_transport import canonical_price_text
+        for band in ("$100K-$125K", "$100,000 – $125,000", "$100k to $125k"):
+            self.assertEqual(canonical_price_text(band, {"buyer_price": 102000}), band)
+
+    def test_mixed(self):
+        from engine.sms_transport import canonical_price_text
+        self.assertEqual(canonical_price_text("Price $110K. ARV $120K-$130K.", {"buyer_price_pin": 99500}),
+                         "Price $99,500. ARV $120K-$130K.")
+
+    def test_names(self):
+        from engine import human_copy, reply_brain
+        self.assertEqual(reply_brain.clean_name("Kind"), "")
+        self.assertEqual(human_copy.sanitize_greeting("Hi Memfixerupper, hello"), "Hi there, hello")
+        self.assertEqual(human_copy.sanitize_greeting("Hi Kind, thank you"), "Hi there, thank you")
+        self.assertEqual(human_copy.sanitize_greeting("Hi Krista, thank you"), "Hi Krista, thank you")
+
+
 class DeferredSafety(unittest.TestCase):
     def setUp(self):
         self.now = datetime(2026, 12, 18, 14, tzinfo=timezone.utc)
