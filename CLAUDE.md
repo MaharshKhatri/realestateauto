@@ -3668,6 +3668,16 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   leaves out is fetched alone; `THREAD_BATCH_FETCH`); `GmailIO.thrid_cache` / `thrid_failed` (`THRID_CACHE`) read each Gmail thread once per
   pass for every new message in it, and a thread that ran out of time defers its other messages at once; `record_deferred(started=)`
   (`DEFER_STARTED_ONLY`, `GmailIO.history_started`) counts only messages whose history read began. The history log adds " cached".
+- **v8.2.9 answered once, no crash on a bare comma, 2026-12-18** (`tests/test_v829_answered_once.py`): Dec 18 the reply engine re-sent one
+  scheduled reply 6 times (pool8), 3 times (pool3) and twice each on pool1 and pool5, and completed no pass after 11:13 AM ET.
+  `deal_ledger.seller_number` raised ValueError on "asking price is, ..." (the FLOOR figure group captured a bare ","); the pass died after
+  `run_scheduled` had sent an item and dropped it from memory but before `save_state`, so the next pass sent it again. Now every figure
+  goes through `deal_ledger._figure` (no digit = no number), and `send_reply` refuses a second answer to the same source message from the
+  same mailbox to the same person within 72 h (`auto_negotiator.already_answered`, `ANSWERED_ONCE`): it reads the outbox (written before
+  SMTP; `extra.source_message_id` / `log_entry.in_reply_to`, CONFIRMED_FAILED ignored) and the send log, fails closed when they can't be
+  read, and returns `ReplyResult.duplicate`. A duplicate drops the scheduled item (`scheduled_duplicate`), the AI pending send
+  (`duplicate_held`) or the AUTO_QUAL item, and saves state. The operator's own replies (`send_lockdown.operator()`) are exempt except
+  scheduled ones (`send_reply(once=True)`).
 
 ## Coding standards
 

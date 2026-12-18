@@ -107,7 +107,7 @@ def binding_request(text):
 CALL = re.compile(r"\b(?:call me|give me a call|please call|must (?:call|speak)|phone call|by phone only|won't (?:email|text))\b", re.I)
 REFUSES = re.compile(r"\b(?:no|won't|cannot|can't|refuse to|don't|do not) (?:use )?(?:email|text)|\b(?:phone|call|voice) only\b", re.I)
 RENT = re.compile(r"\$?\s*[\d,]+(?:\.\d+)?\s*(?:/\s*(?:mo(?:nth)?|mth)|(?:per |a )?month(?:ly)?(?:[ -]to[ -]month)?)|(?:rent(?:ed)?(?: for| is| of)?|monthly)\s*\$\s*[\d,]+", re.I)
-FLOOR = re.compile(r"(?:bottom (?:line|like)|seller (?:is firm at|will take|needs|wants|would sell[^.\n]{0,45}?for)|won'?t take less tha[nt]|floor(?: is)?|lowest(?: is)?|will accept|asking(?: price)?(?: is)?)\s*(?:is|of|at|:)?\s*\$?\s*([\d,]+(?:\.\d+)?)\s*([kK]?)\b", re.I)
+FLOOR = re.compile(r"(?:bottom (?:line|like)|seller (?:is firm at|will take|needs|wants|would sell[^.\n]{0,45}?for)|won'?t take less tha[nt]|floor(?: is)?|lowest(?: is)?|will accept|asking(?: price)?(?: is)?)\s*(?:is|of|at|:)?\s*,?\s*\$?\s*(\d[\d,]*(?:\.\d+)?)\s*([kK]?)\b", re.I)
 PROTECT = re.compile(r"^(?:yes[, .-]*)?(?:confirmed|agreed|i agree|we agree|i confirm|we confirm|(?:i |we )?won't go around you)\b|"
                      # 2026-12-11 (a buyer on a Columbus deal): "Yes I will" answering "Reply Confirmed if you'll work through ..."
                      r"^\W*(?:yes|yep|yeah)[,.!\s-]*(?:i|we) (?:will|do)[.!\s]*$", re.I)
@@ -321,6 +321,15 @@ _ADDRESS_LINE = re.compile(r"^\s*\d{1,6}\s+[A-Za-z0-9 .'-]{2,40}\b(?:st|street|a
                            r"way|pl|place|ter|terrace|pkwy|hwy|trl|trail|pike|cv|cove)\.?\s*,?\s*$", re.I)
 
 
+def _figure(raw) -> float | None:
+    """v8.2.9: a captured figure with no digit (a bare "," after "asking price is,") is no number, never a crash."""
+    digits_only = str(raw or "").replace(",", "")
+    try:
+        return float(digits_only) if re.search(r"\d", digits_only) else None
+    except ValueError:
+        return None
+
+
 def seller_number(text):
     """Read a seller floor without mistaking rent, a combination or a clock for a bid."""
     text = clean(text)
@@ -332,7 +341,7 @@ def seller_number(text):
                 return value
     explicit = FLOOR.search(RENT.sub("", text))
     if explicit and not re.match(r"\s*(?:less|more) than|\s*(?:off|below|above) (?:ask|list)", text[explicit.end():], re.I):
-        value = float(explicit[1].replace(",", "")) * (1000 if explicit[2] else 1)
+        value = (_figure(explicit[1]) or 0) * (1000 if explicit[2] else 1)
         return int(value) if 5_000 <= value <= 20_000_000 else None
     band = re.match(r"^\s*(low|mid|high)[ -]+(\d{2,3})\s*(?:'s|s|k)\b", text, re.I)
     if band:
@@ -343,7 +352,7 @@ def seller_number(text):
         r"^\s*(?:between |around |about )?\$?([\d,]+)\s*(k)?\s*(?:-|to|and)\s*\$?([\d,]+)\s*(k)?(?=\s*[,!.\n]|\s*$)",
         text, re.I)
     if price_range:
-        low, high = (int(price_range[i].replace(",", "")) for i in (1, 3))
+        low, high = (int(_figure(price_range[i]) or 0) for i in (1, 3))
         if price_range[2] or price_range[4]:
             low *= 1000 if low < 1000 and (price_range[2] or price_range[4]) else 1
             high *= 1000 if high < 1000 and (price_range[2] or price_range[4]) else 1
@@ -351,12 +360,12 @@ def seller_number(text):
             return low
     price = re.match(r"^\s*(?:price[: ]+|around |about |firm at )?(\$)?\s*([\d,]+(?:\.\d+)?)\s*(k|grand|thousand)?(?=\s*(?:[,.!?\n]|$))", text, re.I)
     if price and (price[1] or price[3] or "," in price[2]) and not RENT.match(text.strip()):
-        value = float(price[2].replace(",", "")) * (1000 if price[3] else 1)
+        value = (_figure(price[2]) or 0) * (1000 if price[3] else 1)
         return int(value) if 5_000 <= value <= 20_000_000 else None
     price = re.search(r"\b(?:netting|net|needs? to net|bottom line|breaks? even (?:at|around)|at least|(?:would|will) (?:take|accept))\s*"
                       r"(?:of |is |at )?\$?([\d,]+(?:\.\d+)?)\s*(k)?\b", text, re.I)        # v5.6/v7.7: "netting $350k", "at least 165k"
     if price:
-        value = float(price[1].replace(",", "")) * (1000 if price[2] else 1)
+        value = (_figure(price[1]) or 0) * (1000 if price[2] else 1)
         return int(value) if 5_000 <= value <= 20_000_000 else None
     return None
 
@@ -467,7 +476,7 @@ def facts(text):
         for k, v in counter_facts(text).items():
             out[k] = v if k != "price_floor" or "price_floor" not in out else out[k]
     rent = re.search(r"\b(?:rent(?:ed|s)?(?: (?:is|at|for|of))?|tenant pays)\s*[: ]*\$?([\d,]+)(?=\s*(?:/\s*mo|per month|a month|monthly|[.,!\n]|$))", text, re.I)
-    if rent and 100 <= (monthly := int(rent[1].replace(",", ""))) <= 50_000:
+    if rent and 100 <= (monthly := int(_figure(rent[1]) or 0)) <= 50_000:
         out["monthly_rent"] = monthly
     if "\n" in text.strip():
         for part in text.splitlines():

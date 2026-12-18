@@ -2951,6 +2951,12 @@ def send_due(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[str, A
             if item.get("terms") and res.message_id:
                 from engine import anthropic_dispo_brain
                 anthropic_dispo_brain.remember_packet_terms(item["terms"], inb.sender, res.message_id, inb.mailbox)
+        if res.duplicate:                                              # v8.2.9: an earlier pass sent it and crashed before saving: drop, keep claims
+            st["ai_pending"].pop(key, None)
+            log_event(st, now, rec, inb, str(item.get("intent") or ""), "already_sent", numbers=numbers, note=str(item.get("action") or ""))
+            out["duplicate_held"] = out.get("duplicate_held", 0) + 1
+            an.save_state(st)
+            continue
         if res.ambiguous:                                              # it may be gone: keep every claim (turn, numbers), never send it again
             st["ai_pending"].pop(key, None)
             log_event(st, now, rec, inb, str(item.get("intent") or ""), "send_unconfirmed", numbers=numbers, note=str(item.get("action") or ""))

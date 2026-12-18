@@ -1452,6 +1452,7 @@ class ReplyResult:
     warnings: list[str] = field(default_factory=list)
     retry: bool = False                                          # the only problems are timing ones (gap / window / waking): try again later
     ambiguous: bool = False                                      # SMTP may have taken it: the outbox settles it; never send it again
+    duplicate: bool = False                                      # v8.2.9: this message was already answered from this mailbox: never again
     message_id: str = ""
     subject: str = ""
     to: str = ""
@@ -1748,10 +1749,46 @@ def _pof_line(street: str, state: str) -> str:
     return pof.answer_for(street, state)
 
 
+ANSWERED_ONCE = True                 # v8.2.9 (Dec 18): a pass that crashed after SMTP left its scheduled / pending item on disk and the next pass sent it
+ANSWERED_WINDOW = timedelta(hours=72)  # again (6 identical replies on one thread, 3 on another). A source message is answered once per mailbox in 72 h.
+
+
+def already_answered(inb: Inbound, now: datetime, *, operator_send: bool = False) -> str:
+    """Why this inbound message counts as answered already from its own mailbox ("" = not answered): an outbox intent that went out or is in doubt
+    (PENDING_SEND / AMBIGUOUS_PENDING / CONFIRMED_SENT, its log entry's in_reply_to) or a sent row in the send log. Both are written at SMTP time,
+    before the pass saves its own state, so a crash later in the pass can no longer make a resend. The operator's own direct reply (not scheduled)
+    is never held: a second answer by hand is the operator's choice. An unreadable record holds the send (fail closed)."""
+    src = str(getattr(inb, "message_id", "") or "")
+    if not ANSWERED_ONCE or operator_send or not src:
+        return ""
+    na = _na()
+    to = na.normalize_counterparty(inb.sender)
+    since = now - ANSWERED_WINDOW
+
+    def recent(stamp: Any) -> bool:
+        when = na.parse_iso(stamp)
+        return when is None or when >= since
+
+    try:
+        for i in na.outbox_load().get("intents") or []:
+            entry = i.get("log_entry") if isinstance(i.get("log_entry"), dict) else {}
+            if (i.get("status") != "CONFIRMED_FAILED" and (i.get("source_message_id") or entry.get("in_reply_to")) == src
+                    and i.get("mailbox") == inb.mailbox and na.normalize_counterparty(i.get("recipient")) == to and recent(i.get("created_at_utc"))):
+                return f"already answered from {inb.mailbox} ({i.get('status')}): never sent twice"
+        raw = na.read_json(na.LOG_PATH, {}) or {}
+        for row in (raw.get("sends") or []) if isinstance(raw, dict) else []:
+            if (row.get("in_reply_to") == src and row.get("account") == inb.mailbox and str(row.get("status") or "sent") == "sent"
+                    and na.normalize_counterparty(row.get("to")) == to and recent(row.get("timestamp"))):
+                return f"already answered from {inb.mailbox} (send log): never sent twice"
+    except Exception as exc:                                      # noqa: BLE001
+        return f"answered-once record unreadable ({type(exc).__name__}): held"
+    return ""
+
+
 def send_reply(inb: Inbound, body: str, *, io: Any, st: dict[str, Any], idx: ThreadIndex, now: datetime, auto: bool = False, dry_run: bool = False,
                scenario: str = "", state: str | None = None, price_ok: bool = False, phone_ok: bool = False,
                attachments: list[str] | None = None, subject: str | None = None, unlocked=(), source: str = "",
-               rec_override: dict[str, Any] | None = None, capped: bool | None = None) -> ReplyResult:
+               rec_override: dict[str, Any] | None = None, capped: bool | None = None, once: bool = False) -> ReplyResult:
     """Check every gate, then (unless dry-run) send one threaded reply FROM the mailbox that owns the thread and log it. The intent is on disk before SMTP;
     an uncertain failure (dropped line, timeout) is settled by the outbox against Gmail Sent and is never retried or sent from another mailbox."""
     rec = rec_override if rec_override is not None else idx.relate(inb)
@@ -1791,6 +1828,12 @@ def send_reply(inb: Inbound, body: str, *, io: Any, st: dict[str, Any], idx: Thr
     if dry_run or not res.ok:
         return res
     na = _na()
+    from engine import send_lockdown
+    if why := already_answered(inb, now, operator_send=send_lockdown.operator_active() and not once):
+        res.ok = False
+        res.duplicate = True
+        res.problems.append(why)
+        return res
     acct = io.account(inb.mailbox)
     if auto:
         subject = None
@@ -1805,7 +1848,7 @@ def send_reply(inb: Inbound, body: str, *, io: Any, st: dict[str, Any], idx: Thr
     entry = reply_log_entry(inb, rec, mid, res.subject, now, auto=auto, scenario=scenario)
     try:
         intent = na.outbox_add(message_id=mid, mailbox=inb.mailbox, recipient=inb.sender, kind="reply", now=now, canonical_property_id=(rec or {}).get("canonical_property_id"),
-                               subject=res.subject, extra={"log_entry": entry})
+                               subject=res.subject, extra={"log_entry": entry, "source_message_id": inb.message_id})
     except na.DispatchBlocked as exc:
         res.ok = False
         res.problems.append(str(exc))
@@ -2427,7 +2470,12 @@ def run_scheduled(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[s
                 unlocked=tuple(item.get("unlocked") or ()),
                 rec_override=item.get("rec"),
                 capped=item.get("capped"),
+                once=True,
             )
+        if res.duplicate:                                        # v8.2.9: it went out on an earlier pass that crashed before saving
+            st["scheduled"].remove(item)
+            out["scheduled_duplicate"] = out.get("scheduled_duplicate", 0) + 1
+            continue
         if res.ambiguous:                                        # it may be gone: never scheduled again
             st["scheduled"].remove(item)
             with contextlib.suppress(Exception):
@@ -2494,6 +2542,10 @@ def _send_due(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[str, 
         st["auto_qual_sent_at"][key] = na.utc_iso(now)
         save_state(st)
         res = send_reply(inb, body, io=io, st=st_main, idx=idx, now=now, auto=True, scenario="AUTO_QUAL", state=rec.get("state"))
+        if res.duplicate:                                        # v8.2.9: it already went out on a pass that crashed before saving
+            st["pending"].pop(key, None)
+            save_state(st)
+            continue
         if res.ambiguous:                                        # keep the claim: whether it left is settled by the outbox, never by sending again
             st["pending"].pop(key, None)
             out["errors"] += 1
