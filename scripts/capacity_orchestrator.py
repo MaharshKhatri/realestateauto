@@ -437,6 +437,31 @@ def _run_sms_refill(now: datetime, *, force: bool = False) -> dict[str, Any]:
     return {**sourced, "market_checked": market}
 
 
+def _research_buyers(now: datetime, status: dict[str, Any]) -> None:
+    worked: set[str] = set()
+    short = metro_shortfall(now)
+    prio = priority_shortfall(now) if PRIORITY_ROUND else []
+    status["priority_metros"] = [{k: m.get(k) for k in ("metro", "state", "have", "deals", "negotiating", "hunting")} for m in prio[:8]]
+    if short:                                                    # v6.0 item 1: every cycle while a metro is short of buyers
+        status["metro_targets"] = [{k: m.get(k) for k in ("metro", "state", "have", "target", "hunting")} for m in short[:12]]
+        status["last_metro_buyers_at"] = na.utc_iso(now)
+    if prio:                                                     # v7.0d / v7.0e: open-negotiation metros under 10 buyers go first
+        names = [m["metro"].lower() for m in prio[:4]]
+        worked |= set(names)
+        status["last_priority_buyers"] = priority_buyer_round(names)
+    if short:
+        rest = [m["metro"].lower() for m in short if m["metro"].lower() not in worked]
+        picked = (rest or [m["metro"].lower() for m in short])[:6]
+        worked |= set(picked)
+        status["last_metro_buyers"] = quick_buyer_round(picked)
+    if SOURCING_ROUND and _since(status, "last_sourcing_buyers_at", now) >= timedelta(minutes=SOURCING_EVERY_MINUTES):
+        rows = sourcing_shortfall(now, worked)                   # v7.0e: lower priority, at most hourly, after the live-deal metros
+        status["sourcing_metros"] = [{k: m.get(k) for k in ("metro", "state", "have", "queued", "sent")} for m in rows[:8]]
+        if rows:
+            status["last_sourcing_buyers_at"] = na.utc_iso(now)
+            status["last_sourcing_buyers"] = sourcing_buyer_round(sourcing_pick(rows, now))
+
+
 def tick(now: datetime) -> dict[str, Any]:
     from core.config import load_dotenv
     load_dotenv()
@@ -448,6 +473,7 @@ def tick(now: datetime) -> dict[str, Any]:
     kind = shift(now)
     goal = night_target(st, now) if kind == "NIGHT" else day_target(st, now)
     eligible = eligible_now(now, max(goal, 1))
+    verified_empty = eligible == 0
     if eligible is None:
         eligible = int(status.get("eligible") or 0)
     # v7.0b: the planning count stops at the goal (past it nothing is sourced), so /desk showed "12 eligible" at night while 243 were
@@ -470,33 +496,14 @@ def tick(now: datetime) -> dict[str, Any]:
                   today_ceiling=ceiling(st, now), next_ceiling=ceiling(st, next_send_day(now)), sent_today=sent_today(st, now),
                   action=plan["action"], blitz=plan.get("blitz"), updated_at=na.utc_iso(now))
     write_status(status)
+    # Only a measured zero moves refill ahead of routine discovery. Explicit blitzes still win.
+    refill_first = verified_empty and plan["action"] == "refill"
     if plan["action"] == "buyer_blitz":
         market = str((plan.get("blitz") or {}).get("market") or "").split(",")[0].strip().lower()
         status["last_blitz_at"] = na.utc_iso(now)
         status["last_buyers"] = blitz_round(market)
-    else:
-        worked: set[str] = set()
-        short = metro_shortfall(now)
-        prio = priority_shortfall(now) if PRIORITY_ROUND else []
-        status["priority_metros"] = [{k: m.get(k) for k in ("metro", "state", "have", "deals", "negotiating", "hunting")} for m in prio[:8]]
-        if short:                                                    # v6.0 item 1: every cycle while a metro is short of buyers
-            status["metro_targets"] = [{k: m.get(k) for k in ("metro", "state", "have", "target", "hunting")} for m in short[:12]]
-            status["last_metro_buyers_at"] = na.utc_iso(now)
-        if prio:                                                     # v7.0d / v7.0e: open-negotiation metros under 10 buyers go first
-            names = [m["metro"].lower() for m in prio[:4]]
-            worked |= set(names)
-            status["last_priority_buyers"] = priority_buyer_round(names)
-        if short:
-            rest = [m["metro"].lower() for m in short if m["metro"].lower() not in worked]
-            picked = (rest or [m["metro"].lower() for m in short])[:6]
-            worked |= set(picked)
-            status["last_metro_buyers"] = quick_buyer_round(picked)
-        if SOURCING_ROUND and _since(status, "last_sourcing_buyers_at", now) >= timedelta(minutes=SOURCING_EVERY_MINUTES):
-            rows = sourcing_shortfall(now, worked)                   # v7.0e: lower priority, at most hourly, after the live-deal metros
-            status["sourcing_metros"] = [{k: m.get(k) for k in ("metro", "state", "have", "queued", "sent")} for m in rows[:8]]
-            if rows:
-                status["last_sourcing_buyers_at"] = na.utc_iso(now)
-                status["last_sourcing_buyers"] = sourcing_buyer_round(sourcing_pick(rows, now))
+    elif not refill_first:
+        _research_buyers(now, status)
     if eligible < plan["target"] or plan.get("urgent_refill"):
         night = plan["shift"] == "NIGHT"
         urgent = eligible < DEAL_FLOOR or bool(plan.get("urgent_refill"))
@@ -524,6 +531,9 @@ def tick(now: datetime) -> dict[str, Any]:
         after_p = partners_now(now, PARTNER_TARGET)
         if after_p is not None:
             status["eligible_partners"] = after_p
+    if refill_first:
+        write_status(status)  # persist refill progress before slow discovery subprocesses
+        _research_buyers(now, status)
     today_et = now.astimezone(ET).date().isoformat()
     if status.get("last_detroit_leaderboard_day") != today_et:
         try:
@@ -534,7 +544,8 @@ def tick(now: datetime) -> dict[str, Any]:
                 status["last_detroit_leaderboard_day"] = today_et
         except Exception as exc:  # noqa: BLE001
             status["detroit_leaderboard"] = {"error": type(exc).__name__}
-    elif plan["action"] == "partners":
+    # The independent leaderboard sync must never consume the scheduled action.
+    if plan["action"] == "partners":
         from engine import free_lead_sourcing as fls
         p_res = fls.refill_partners(now, target=PARTNER_TARGET, min_floor=PARTNER_FLOOR)
         status["eligible_partners"] = int(p_res.get("eligible_after") or status["eligible_partners"])
