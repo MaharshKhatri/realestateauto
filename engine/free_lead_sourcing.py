@@ -6548,14 +6548,24 @@ def _latest_target_csv(folder: Path, prefix: str = "targets_") -> Path | None:
     return files[-1] if files else None
 
 
+OFFMARKET_V8217 = os.environ.get("OFFMARKET_V8217", "on").strip().lower() not in ("0", "off", "false", "no")
+OFFMARKET_CSV_MAX_DAYS = 14          # v8.2.17: a target file this young is read as is; the engines are re-run off-hours, never inside the feeder
+
+
 def _ensure_distress_csv(market: str, folder: Path, now: datetime, *, run_engines: bool) -> tuple[Path | None, str]:
     existing = _latest_target_csv(folder)
     if existing is not None:
         age_s = now.timestamp() - existing.stat().st_mtime
         if age_s <= 24 * 3600 or not run_engines:
             return existing, ""
+        if OFFMARKET_V8217 and age_s <= OFFMARKET_CSV_MAX_DAYS * 86400:
+            return existing, ""             # v8.2.17: re-running an engine here used the whole 90 s deadline, so no row was ever read
     if not run_engines:
         return existing, ""
+    if OFFMARKET_V8217 and market == "cleveland":
+        bulk = ROOT / "data" / "cleveland" / "bulk"
+        if not (bulk.is_dir() and any(bulk.glob("*.csv"))):
+            return existing, "cleveland:no_bulk_strict"   # v8.2.17: never --lenient-robots (a robots 403 is a refusal)
     try:
         import importlib
         scripts_dir = str(ROOT / "scripts")
@@ -6571,7 +6581,8 @@ def _ensure_distress_csv(market: str, folder: Path, now: datetime, *, run_engine
             mod = importlib.import_module("cleveland_distress_engine")
             bulk = ROOT / "data" / "cleveland" / "bulk"
             has_bulk = bulk.is_dir() and any(bulk.glob("*.csv"))
-            mod.main(["--run", "--top", "25", *(("--source", "bulk") if has_bulk else ("--source", "arcgis", "--lenient-robots"))])
+            mod.main(["--run", "--top", "25", *(("--source", "bulk") if has_bulk
+                                                 else (("--source", "arcgis") if OFFMARKET_V8217 else ("--source", "arcgis", "--lenient-robots")))])
     except SystemExit:
         pass
     except Exception as exc:  # noqa: BLE001
@@ -6640,7 +6651,7 @@ def ingest_open_data_distress_supply(
             why = str(row.get("reasons") or "open-data public distress target")
             cand: dict[str, Any] = {
                 "street": street, "city": city, "state": st_code, "zip": zip5, "county_fips": fips,
-                "ask": ask_est, "dom": 90, "price_cut": False, "beds": 3, "baths": 1.0,
+                "ask": ask_est, "price_cut": False, "beds": 3, "baths": 1.0,
                 "sqft": sqft, "year_built": yb, "units": 1, "property_type": "single_family",
                 "agent_name": owner_name, "agent_email": "", "agent_phone": "",
                 "office": {"name": owner_name, "email": ""}, "broker": {"name": owner_name},
@@ -6651,6 +6662,8 @@ def ingest_open_data_distress_supply(
                 "description": f"Off-market {city} distressed entity parcel ({why[:220]})",
                 "distress": ["off_market_distress"], "market": "indianapolis" if mkey == "indy" else mkey, "market_label": city,
             }
+            if not OFFMARKET_V8217:
+                cand["dom"] = 90
             if _pilot_block(owner_name=owner_name, owner_kind=owner_kind, listing_text=cand["description"], parcel_id=cand["property_id"]):
                 out["skipped"] += 1
                 continue
@@ -6675,17 +6688,25 @@ def ingest_open_data_distress_supply(
             route = route_contact(email or None, verdict, cand.get("agent_phone") or None)
             seen["streets"].add(st_key)
             if route == "queue" and email:
-                uw_stub = {"arv": int(max(ask_est * 1.45, val)), "rehab": 20000, "buyer_max": int(ask_est * 1.15),
-                           "max_contract": ask_est, "reach": 0.90, "viable": True, "arv_source": "open_data_est"}
+                if OFFMARKET_V8217:
+                    # v8.2.17: an off-market parcel has no ask, days on market, comps or buyer number. The old stub invented a buyer max
+                    # (ask x 1.15) and "viable"; now only the public-record value is kept, flagged as an estimate, and the item is HELD.
+                    uw_stub = {"arv_source": "open_data_est", "estimate_only": True, "public_market_value": int(val)}
+                else:
+                    uw_stub = {"arv": int(max(ask_est * 1.45, val)), "rehab": 20000, "buyer_max": int(ask_est * 1.15),
+                               "max_contract": ask_est, "reach": 0.90, "viable": True, "arv_source": "open_data_est"}
                 try:
                     item = build_deal_item({**cand, "agent_email": email, "email_verdict": SAFE, **found_meta},
                                            source=f"open_data_{mkey}", id_prefix="OD", now=now, underwriting=uw_stub, buyer_density=density)
                 except Exception:  # noqa: BLE001
                     continue
+                if OFFMARKET_V8217:
+                    item["ask_estimated"] = True
+                    item["needs_review"] = "open_data_estimate: ask is 72% of the public-record value, not a listing price"
                 shaped, skipped_q = _shape(item, False, lists)
                 why_ref = ("permanent", "on the queue's skip list") if skipped_q else gated_refusal(shaped, ctx, now)
                 if eligible_refusal(why_ref):
-                    added = append_items([item], queue="deals", hold=False)["added"]
+                    added = append_items([item], queue="deals", hold=OFFMARKET_V8217)["added"]
                     if added:
                         seen["emails"].add(email)
                         seen["mailed"].add(email)

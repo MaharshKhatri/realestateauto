@@ -66,7 +66,7 @@ def _parse(stamp: Any) -> datetime | None:
 
 
 # v6.8: the reply engine's recorded decision per message (auto_negotiator.decided) -> no answer due, or the reason it is waiting
-DECISIONS_NOT_DUE = {"stopped", "ai_stopped", "courtesy", "ai_courtesy", "dead_or_withdrawn", "answered"}
+DECISIONS_NOT_DUE = {"stopped", "ai_stopped", "courtesy", "ai_courtesy", "dead_or_withdrawn", "answered", "ai_sent"}
 DECISION_REASONS = {
     "old": ("older than the reply engine's baseline: the operator answers", "scripts/mail_hub.py --inbox --days 2   then --reply"),
     "ai_scheduled": ("reply scheduled but not sent (send window / gap / a gate at send time)", "scripts/mail_hub.py --approvals list"),
@@ -91,6 +91,19 @@ ORPHAN_AFTER = timedelta(minutes=30)
 ORPHAN_REASON = "a scheduled reply was cancelled at send time and never queued: review the draft"
 
 
+# v8.2.17 (2026-12-19 reconciliation: 12 agent replies owed while every one read "handled"): when the engine SCHEDULED a reply it retired
+# the message's approval row as "superseded: handled by the autonomous reply engine" before anything went out. A send later cancelled at
+# send time, or dropped when the desk went approval-only, left a message nobody answered that [UNANSWERED] skipped (superseded = handled)
+# and the orphan re-queue skipped too (an approval row existed). Such a row is not evidence of an answer: only Sent is.
+ENGINE_RETIRED_WHY = "handled by the autonomous reply engine"
+ENGINE_RETIRE_HONEST = True
+
+
+def engine_retired(item: dict[str, Any]) -> bool:
+    """True for an approval the reply engine retired when it only scheduled (or closed) a reply: it proves nothing was sent."""
+    return bool(ENGINE_RETIRE_HONEST and item.get("status") == "superseded" and item.get("superseded_why") == ENGINE_RETIRED_WHY)
+
+
 def orphan_scheduled(inb: Any, *, approvals: list[dict[str, Any]], an_state: dict[str, Any], now: datetime) -> bool:
     """True for a message the engine scheduled a reply to that is neither pending nor in the approval queue (any status)."""
     mid = getattr(inb, "message_id", "") or ""
@@ -103,7 +116,7 @@ def orphan_scheduled(inb: Any, *, approvals: list[dict[str, Any]], an_state: dic
     for lane in ("ai_pending", "pending"):
         if any((row or {}).get("message_id") == mid for row in (an_state.get(lane) or {}).values()):
             return False
-    return not any(item.get("message_id") == mid for item in approvals)
+    return not any(item.get("message_id") == mid and not engine_retired(item) for item in approvals)
 
 
 # -- reasons -------------------------------------------------------------------------------------------------------------------------
@@ -112,7 +125,7 @@ def email_reason(inb: Any, rec: dict[str, Any] | None, *, approvals: list[dict[s
     """(reason, command) for one unanswered e-mail, or None when it is not ours to list (a pending draft: [UNSENT-DRAFT] has it)."""
     if rec is not None and rec.get("notice"):
         return None                                                  # v6.2c-4: a dotloop notice: no answer is due
-    item = next((i for i in reversed(approvals) if i.get("message_id") == inb.message_id), None)
+    item = next((i for i in reversed(approvals) if i.get("message_id") == inb.message_id and not engine_retired(i)), None)
     if item is not None:
         st_ = item.get("status")
         if st_ in ("rejected", "dismissed", "sent", "info", "superseded"):
@@ -727,7 +740,12 @@ def hook(now: datetime) -> dict[str, int]:
     return out
 
 
-RUNNER_HOOKS = {"unanswered": hook}
+def _sla_tiers(now: datetime) -> dict[str, int]:
+    from engine import reply_sla
+    return reply_sla.tiers_hook(now)
+
+
+RUNNER_HOOKS = {"unanswered": hook, "reply_sla_tiers": _sla_tiers}
 
 if __name__ == "__main__":
     raise SystemExit(main())

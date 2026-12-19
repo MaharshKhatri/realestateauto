@@ -3783,6 +3783,56 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   - `buyer_targets.confirmed_buyer` (`CONFIRMED_NEEDS_COMMITMENT`) needs a confirmed buyer WITH a committed price (or a closed deal): a "Confirmed"
     alone, or the BUYER_MATCHED / WALKTHROUGH_BOOKED stage it can set, no longer ends a buyer hunt or drops a deal from the digest's list, which now
     reads "Deals without a committed buyer".
+- **v8.2.17 honest off-market feeder, 2026-12-19** (`tests/test_v8217_offmarket_feeder.py`; switch `OFFMARKET_V8217`, default on). The
+  capacity orchestrator's open-data distress feeder (`free_lead_sourcing.ingest_open_data_distress_supply`) ingested 0 on Dec 19 although the
+  Detroit target file held 12,470 parcels. Three fixes:
+  - A target CSV up to `OFFMARKET_CSV_MAX_DAYS` (14) old is read as is. Re-running an engine inside the feeder's 90 s deadline used the whole
+    deadline, so no row was read.
+  - Cleveland without its bulk files is `cleveland:no_bulk_strict`. The feeder never passes `--lenient-robots` (a robots 403 is a refusal).
+  - An off-market parcel has no ask, days on market or buyer number. The old stub invented a buyer max (ask x 1.15), "viable" and 90 days on
+    market. Now only the public-record value is kept (`underwriting.estimate_only`), the item carries `ask_estimated` + `needs_review`, and
+    it is appended HELD. Releasing one is the operator's decision.
+  - Not changed: the 90 s deadline is shorter than `CONTACT_LOOKUP_MIN_SECONDS` (120), so the feeder never starts a contact lookup. With
+    the lookup quotas used up until they reset, that changes nothing today.
+  - **Engine-retired approvals are not answers** (`tests/test_v8217_engine_retired_not_handled.py`; switches `unanswered.ENGINE_RETIRE_HONEST`,
+    `ai_negotiator.SENT_DECIDES`). When the reply engine SCHEDULED a reply it retired the message's approval as "superseded: handled by the
+    autonomous reply engine" before anything went out; a send later cancelled at send time, or dropped when the desk went approval-only, left the
+    message unanswered while [UNANSWERED] read it as handled and the orphan re-queue skipped it (the Dec 19 reconciliation found 12). Such a row is
+    now ignored by `email_reason` and `orphan_scheduled` (only Sent proves an answer), and a sent scheduled reply records decision "ai_sent". On the
+    first scan after deploy the owed messages are listed and re-queued for approval (one [APPROVE-REPLY] each); nothing is sent by itself.
+  - **Buyer pitch staging switch** (`anthropic_dispo_brain.pitch_staging_on`, env `BUYER_PITCH_STAGING`, default on): the disposition tick's
+    `pitch()` staged new "initial" buyer pitches while every buyer action was on an operator hold (Dec 19 8:41 AM, 6 texts); no switch stopped it.
+    `off` stages none; research, shortlists and replies are unchanged.
+  - **Scoped repair, 2026-12-19 PM** (`tests/test_v8217_quality_and_routing.py`; older fixtures pinned by conftest `_pre_v8217_defaults` /
+    `V8217_SWITCHES`):
+    - **Classifier**: "loan contingency" / "contingent on a loan" is not under contract (the old `contingen\w*` matched any contingency);
+      "off-market options / properties / deals" is not off the market; title / escrow paperwork (mutual release, release form, escrow
+      instructions, EMD refund, disbursement, wire instructions, settlement statement) is `TITLE_ADMIN` (`TITLE_ADMIN_SPLIT`), never
+      POF_REQUEST unless proof of funds is named; no draft, the operator answers it.
+    - **Human required** (`engine/conversation_quality.human_required`, `auto_negotiator.mark_human_required`, `HUMAN_REQUIRED_HOOK`): a
+      request for a person or a call, an objection to AI / automated messages, or frustration ("I already told you") puts the thread on
+      `ai_human_only` (thread key, street, property id) and the sender on the operator-only list (`send_lockdown.edit_operator_only`), with
+      ONE [HUMAN-REQUIRED] alert per thread. The message still reaches the approval queue. A signature's "Call me: <number>" is not a request.
+    - **Conversation quality** (`conversation_quality.review`, run on every routine automatic send: `routine_replies.quality_check`,
+      `QUALITY_ALWAYS`): the whole thread must be read (a partial read holds the reply); no question we asked before or they answered; no
+      property question while they wait on our price or decision; no promise the workflow cannot keep; at most 3 questions and 110 words;
+      no "I reviewed / visited / called / verified"; no tentative statement turned into a fact; no acknowledgment-only reply; no third
+      automated message without an answer; any request for a person stops it. Promises we make are tracked (`record_promises`, state key
+      `promises`).
+    - **Routine lane in approval mode** (`routine_replies.APPROVAL_LANE`, env `ROUTINE_AUTO_IN_APPROVAL`, default off): in shadow_approval a
+      queued price-free administrative draft (status / missing-information asks, acknowledgments with a question) may go by itself after
+      `ROUTINE_MIN_AGE_MINUTES` (3), inside 6 AM-10 PM recipient-local, through every send gate; never a number, a digit, terms, a promise,
+      a media ask, a buy-box answer, TITLE_ADMIN / OPT_OUT / PRICE_* / POF / NO_ASSIGNMENTS / UNDER_CONTRACT / TITLE_LIEN / STATE_HOLD / Spam.
+    - **Buyer check-ins** (`buyer_relationships.checkin_block`, `FULL_ELIGIBILITY`; env `BUYER_CHECKINS`): never a listing agent, an address
+      the lockdown refuses (stop list, operator-only, hand-handled), or a buyer with a held pitch; an unreadable list or ledger holds them all.
+    - **Reply tiers** (`reply_sla.approval_tiers`, hook `reply_sla_tiers` every minute, any day): a pending approval is measured from when
+      they wrote: 5 minutes counted, 8 minutes ONE coalesced [REPLY-SLA 8m], 10 minutes ONE [REPLY-SLA BREACH] (each message once per tier).
+      Nothing goes to the counterparty to beat the clock.
+    - **Polling**: `POLL_EVERY_SECONDS` / `POLL_EVERY_OFF_SECONDS` (defaults 120 / 180, floor 30); the reply engine already runs every 60 s.
+    - **Recipient-local cold window** (`COLD_WINDOW_MODE=recipient_local`, `recipient_zone`, `earliest_et` / `latest_et`): 6 AM-10 PM in the
+      recipient's time zone inside a 6 AM-10 PM Eastern envelope, Monday-Saturday; Sunday stays closed. Unset = the old windows.
+    - **Fleet ceiling** (`FLEET_DAILY_MAX`, default 400): external sends across all mailboxes in 24 h; per-mailbox caps stay stricter.
+    - **Lead reserve** (`supply.RESERVE`, env `SUPPLY_RESERVE_TARGET`, default 1,200): the day refill target and the low-supply alarm.
 - **No placeholders, mock data or TODO stubs in shipped code.** Every scraper is tested live from
   the terminal before it is called done. Parsers have pytest tests against saved real HTML/JSON
   fixtures in `tests/fixtures/`.

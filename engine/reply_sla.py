@@ -203,6 +203,69 @@ def email_tick(now: datetime, *, emit: Any = None, state: dict[str, Any] | None 
     return {"email_redriven": redriven, "email_missed": missed}
 
 
+# -- v8.2.17: tiers on every waiting human message, any mode, 24/7 ----------------------------------------------------------------------
+# A reply waiting in the approval queue is measured from the time THEY wrote: 5 minutes = a warning (counted, on /desk), 8 minutes = ONE
+# [REPLY-SLA 8m] e-mail listing every newly escalated reply, 10 minutes = ONE [REPLY-SLA BREACH] e-mail. Nothing is ever sent to the
+# counterparty to beat the clock (an acknowledgment sent only to stop a timer is worse than a late answer).
+TIERS_ON = True
+WARN, ESCALATE, BREACH = timedelta(minutes=5), timedelta(minutes=8), timedelta(minutes=10)
+NO_REPLY_DUE = frozenset({"OPT_OUT", "COURTESY_CLOSE", "SPAM_FOLDER"})
+
+
+def approval_tiers(now: datetime, *, emit: Any = None, approvals: list[dict[str, Any]] | None = None) -> dict[str, int]:
+    from engine import auto_negotiator as an
+    items = approvals if approvals is not None else an.load_approvals()["items"]
+    doc = _load()
+    for k in ("tier_warn", "tier_escalated", "tier_breached"):
+        doc.setdefault(k, {})
+    warn: list[str] = []
+    esc: list[str] = []
+    breach: list[str] = []
+    for a in items:
+        if a.get("status") != "pending" or a.get("scenario") in NO_REPLY_DUE or a.get("folder") == "spam":
+            continue
+        mid = str(a.get("message_id") or a.get("id"))
+        got = _parse(a.get("date")) or _parse(a.get("created"))
+        if got is None or now - got > LOOKBACK:
+            continue
+        age = now - got
+        mins = int(age.total_seconds() // 60)
+        line = f"#{a.get('id')} {a.get('street') or a.get('subject') or ''} ({a.get('mailbox') or ''}): {mins} min, {a.get('scenario') or a.get('kind') or ''}"
+        if age >= BREACH and mid not in doc["tier_breached"]:
+            doc["tier_breached"][mid] = now.isoformat()
+            breach.append(line)
+        elif age >= ESCALATE and mid not in doc["tier_escalated"] and mid not in doc["tier_breached"]:
+            doc["tier_escalated"][mid] = now.isoformat()
+            esc.append(line)
+        elif age >= WARN and not any(mid in doc[k] for k in ("tier_warn", "tier_escalated", "tier_breached")):
+            doc["tier_warn"][mid] = now.isoformat()
+            warn.append(line)
+    if esc:
+        _emit("REPLY-SLA-ESCALATE", f"tier8 {now.isoformat()[:16]}", "\n".join(
+            ["These replies have waited 8 minutes. Answer them, or they breach at 10:", *esc,
+             "python scripts/mail_hub.py --approvals list"]), emit)
+    if breach:
+        _emit("REPLY-SLA-BREACH", f"tier10 {now.isoformat()[:16]}", "\n".join(
+            ["These replies passed 10 minutes with no answer:", *breach, "python scripts/mail_hub.py --approvals list"]), emit)
+    if warn or esc or breach:
+        cutoff = (now - timedelta(days=3)).isoformat()
+        for k in ("tier_warn", "tier_escalated", "tier_breached"):
+            doc[k] = {m: t for m, t in doc[k].items() if str(t) >= cutoff}
+        _save(doc, now)
+    return {"sla_warn": len(warn), "sla_escalated": len(esc), "sla_breached": len(breach)}
+
+
+def tiers_hook(now: datetime) -> dict[str, int]:
+    """Runner hook `reply_sla_tiers` (every minute, any hour, any day). Never raises."""
+    if not (ENABLED and TIERS_ON):
+        return {}
+    try:
+        return approval_tiers(now)
+    except Exception as exc:                                          # noqa: BLE001
+        LOGGER.warning("reply SLA tiers failed: %s", type(exc).__name__)
+        return {"tiers_error": 1}
+
+
 def tick(now: datetime, *, emit: Any = None) -> dict[str, int]:
     """Runner hook body (from engine/unanswered.py every 10 minutes). Never raises."""
     out: dict[str, int] = {}
@@ -222,4 +285,4 @@ def tick(now: datetime, *, emit: Any = None) -> dict[str, int]:
     return out
 
 
-__all__ = ["tick", "sms_tick", "email_tick", "grants", "in_hours"]
+__all__ = ["tick", "sms_tick", "email_tick", "grants", "in_hours", "approval_tiers", "tiers_hook"]

@@ -861,6 +861,8 @@ def _dispatch_fits(deal, email, buyer):
 
 
 def _stage_metro(deal_id, found, body, now, *, price=None, blast=False, subject=None, mark=None):
+    if not pitch_staging_on():          # v8.2.17: the staging hold covers teasers and metro blasts too
+        return 0
     count = 0
     with desk_state.edit(ledger.path(), {"deals": {}}) as doc:
         current = doc["deals"][deal_id]
@@ -1059,7 +1061,17 @@ def refill_metro_buyers(now, *, limit=2):
     return added
 
 
+# v8.2.17 (2026-12-19 8:41 AM: the disposition tick staged 6 new buyer pitches while every buyer action was on an operator hold): no switch
+# stopped this path. BUYER_PITCH_STAGING=off (env) stages no buyer pitch, teaser or metro blast here; research, shortlists and replies are
+# unchanged. DISPO_PITCH_ENABLED=0 (the name open PR #48 uses) means the same, so either switch holds it.
+def pitch_staging_on() -> bool:
+    return all(str(os.environ.get(k, "on")).strip().lower() not in ("0", "off", "false", "no")
+               for k in ("BUYER_PITCH_STAGING", "DISPO_PITCH_ENABLED"))
+
+
 def pitch(deal, contacts, now):
+    if not pitch_staging_on():
+        return 0
     if deal.get("priority") not in (0, 1) or desk_dispatch.engaged(deal) >= 3 or deal.get("stage") in ("DEAD", "ASSIGNED_CLOSED"):
         return 0
     offers = 0

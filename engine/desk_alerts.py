@@ -39,6 +39,8 @@ IMMEDIATE = {
     "BUYER-SLA": "BUYER-SLA",               # v6.5: an accepted deal with no buyer reply at 24 h / no confirmed buyer at 48 h
     "UNANSWERED": "UNANSWERED",             # v6.2: human replies with no answer and no draft for 45+ minutes
     "SUPPLY-LOW": "SUPPLY-LOW",             # v6.2c-2: under 1 sending day of never-e-mailed leads queued
+    "REPLY-SLA-ESCALATE": "REPLY-SLA 8m",   # v8.2.17: a reply waiting on the operator's approval for 8+ minutes (coalesced per tick)
+    "REPLY-SLA-BREACH": "REPLY-SLA BREACH", # v8.2.17: a reply waiting 10+ minutes (coalesced per tick)
     "SLA-MISS": "SLA-MISS",                 # v6.8: a human message still unanswered 10 min after its automatic re-drive
     "SELF-HEAL": "SELF-HEAL",
     "DRAFT-PARKED": "DRAFT-PARKED",         # v7.0b: a scheduled reply failed its send-time checks 3 times: parked, nothing sent

@@ -2690,6 +2690,7 @@ def _route(c: Ctx, decision: dict[str, Any], v: Validation, facts: dict[str, Any
 
 # -- sending what is due ---------------------------------------------------------------------------------------------------------------
 LIVE_CANCEL_QUEUES = True
+SENT_DECIDES = True                # v8.2.17: a sent scheduled reply records decision "ai_sent"
 CANCEL_DECIDES = True              # v7.4: a cancelled scheduled draft records its own decision (pinned off for older fixtures)
 
 
@@ -3002,6 +3003,8 @@ def send_due(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[str, A
                     anthropic_dispo_brain.dispatch_metro_buyer_blast(deal_id, now)
             sent_this_pass += 1
             st["ai_pending"].pop(key, None)
+            if SENT_DECIDES:               # v8.2.17: the decision says it went, so [UNANSWERED] never reads an old "ai_scheduled"
+                an.decided(st, inb.message_id, "ai_sent", now)
             log_event(st, now, rec, inb, str(item.get("intent") or ""), "sent", numbers=numbers, note=str(item.get("action") or ""))
             out["auto_sent"] = out.get("auto_sent", 0) + 1
             out["ai_sent"] = out.get("ai_sent", 0) + 1

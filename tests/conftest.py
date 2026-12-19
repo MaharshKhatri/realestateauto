@@ -20,6 +20,7 @@ os.environ["WHOLESALING_HANDOFF_FLAG"] = str(ROOT / "tests" / ".no-handoff-flag.
 # serves its messages from a fake connection instead).
 os.environ["WHOLESALING_IMAP_HOST"] = "127.0.0.1"
 os.environ["WHOLESALING_IMAP_PORT"] = "9"
+os.environ["SUPPLY_RESERVE_TARGET"] = "0"   # v8.2.17: older supply tests (parametrized at import) predate the 1,200 reserve
 # ... and no test may read the laptop's own operator settings or .env: CI has neither, and a Mac that ran My Setup
 # (config/settings.local.yaml, .env) used to fail six tests that the clean CI run passes. These point at paths that never
 # exist, so settings are config/settings.yaml alone on every machine (tests that need operator details set them
@@ -1079,3 +1080,30 @@ def _pre_v8216_defaults(request):
         mp.setattr(importlib.import_module(module), name, value)
     yield
     mp.undo()
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _pre_v8217_defaults(request):
+    """v8.2.17: human-required stop, title-administrative split, conversation-quality review on routine sends, full check-in
+    eligibility and the 5 / 8 / 10 minute reply tiers. Older fixtures run with them off; tests/test_v8217_* run the new rules."""
+    mod_name = request.module.__name__.rpartition(".")[2]
+    if mod_name.startswith("test_v8217_"):
+        yield
+        return
+    import importlib
+    mp = pytest.MonkeyPatch()
+    for module, name, value in V8217_SWITCHES:
+        mp.setattr(importlib.import_module(module), name, value)
+    yield
+    mp.undo()
+
+
+V8217_SWITCHES: list[tuple[str, str, object]] = [
+    ("engine.auto_negotiator", "HUMAN_REQUIRED_HOOK", False),
+    ("engine.auto_negotiator", "TITLE_ADMIN_SPLIT", False),
+    ("engine.conversation_quality", "ENABLED", False),
+    ("engine.routine_replies", "QUALITY_ALWAYS", False),
+    ("engine.buyer_relationships", "FULL_ELIGIBILITY", False),
+    ("engine.reply_sla", "TIERS_ON", False),
+    ("engine.supply", "RESERVE", 0),
+]

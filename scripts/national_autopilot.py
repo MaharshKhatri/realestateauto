@@ -122,8 +122,8 @@ MANUAL_GAP_SECONDS = 240                # never within 4 minutes of ANY message 
 # Two regimes, 24/7 (v5.0). Business: Mon-Sat 8:00 AM-9:00 PM ET (poll every 2 minutes; cold mail only inside COLD_HOURS).
 # Off-hours: nights and Sundays (zero cold SMTP; poll every 3 minutes; replies, triage and enrichment run 24/7).
 BUSINESS_HOURS = ((8, 0), (21, 0))
-POLL_EVERY = timedelta(minutes=2)       # business hours: every inbox every 2 minutes
-POLL_EVERY_OFF = timedelta(minutes=3)  # nights and Sundays: every 3 minutes for near-instant 24/7 replies
+POLL_EVERY = timedelta(seconds=max(30, int(os.environ.get("POLL_EVERY_SECONDS", "120") or 120)))       # business hours (v8.2.17: env, VM 60 s)
+POLL_EVERY_OFF = timedelta(seconds=max(30, int(os.environ.get("POLL_EVERY_OFF_SECONDS", "180") or 180)))  # nights and Sundays (VM 60 s: 24/7)
 HOT_MAX_AGE_HOURS = 72                  # an older reply (a first read after a long gap or a takeover) is summarized, never alerted as "call now"
 HOT_ALERTS = True                       # a reply that is available / price talk / a call request / interest is flagged [HOT] with the number to call (tests turn it off)
 HOT_NOTIFY = True                       # ... and raises a macOS notification with a sound on this Mac (tests turn it off)
@@ -1907,8 +1907,55 @@ def partner_copy_problems(body: str, company: str = "", cold: bool = True) -> li
     return problems
 
 
+# v8.2.17 (the operator, 2026-12-19: "Recipient-local 6 AM-10 PM outbound email scheduling within existing applicable restrictions"):
+# COLD_WINDOW_MODE=recipient_local opens cold mail 6:00 AM-10:00 PM in the RECIPIENT's own time zone (state rule, else the item's own
+# `timezone`; Indiana's Central cities), inside an Eastern envelope of 6:00 AM-10:00 PM, Monday-Saturday. Sunday stays closed, and every
+# other restriction (caps, gaps, bounce brakes, state gate, verification, suppression) is unchanged. Unset = the old ET windows.
+COLD_WINDOW_MODE = (os.environ.get("COLD_WINDOW_MODE") or "").strip().lower()
+LOCAL_COLD_HOURS = ((6, 0), (22, 0))
+
+
+def recipient_local() -> bool:
+    return COLD_WINDOW_MODE == "recipient_local"
+
+
+def recipient_zone(item: dict[str, Any]) -> Any:
+    """The recipient's time zone: Indiana's Central cities, the item's own `timezone`, else the state rule, else Eastern."""
+    st = (item.get("state") or "").upper()
+    if st == "IN" and str(item.get("city") or "").strip().lower() in IN_CENTRAL_CITIES:
+        return ZoneInfo("America/Chicago")
+    if item.get("timezone"):
+        try:
+            return ZoneInfo(str(item["timezone"]))
+        except Exception:                                       # noqa: BLE001 - an unknown zone name falls back to the state rule
+            pass
+    if st in CENTRAL:
+        return ZoneInfo("America/Chicago")
+    if st in MOUNTAIN:
+        return ZoneInfo("America/Phoenix" if st == "AZ" else "America/Denver")
+    if st in PACIFIC:
+        return ZoneInfo("America/Los_Angeles")
+    return ET
+
+
+def latest_et(item: dict[str, Any], day: datetime) -> datetime | None:
+    """recipient_local mode: the moment (Eastern) this item's local 10 PM falls on `day`, never after 10 PM Eastern. None otherwise."""
+    if not recipient_local():
+        return None
+    n = day.astimezone(ET)
+    local = n.astimezone(recipient_zone(item))
+    end = local.replace(hour=LOCAL_COLD_HOURS[1][0], minute=LOCAL_COLD_HOURS[1][1], second=0, microsecond=0).astimezone(ET)
+    return min(end, n.replace(hour=LOCAL_COLD_HOURS[1][0], minute=LOCAL_COLD_HOURS[1][1], second=0, microsecond=0))
+
+
 def earliest_et(item: dict[str, Any], day: datetime) -> datetime:
-    """The first moment (Eastern) this item may go out on `day`: the window start, or 8:30 AM in the recipient's time zone."""
+    """The first moment (Eastern) this item may go out on `day`: the window start, or 8:30 AM in the recipient's time zone.
+    recipient_local mode: 6:00 AM in the recipient's own time zone (never before 6:00 AM Eastern)."""
+    if recipient_local():
+        n = day.astimezone(ET)
+        local = n.astimezone(recipient_zone(item)).replace(hour=LOCAL_COLD_HOURS[0][0], minute=LOCAL_COLD_HOURS[0][1], second=0,
+                                                            microsecond=0)
+        return max(local.astimezone(ET), n.replace(hour=LOCAL_COLD_HOURS[0][0], minute=LOCAL_COLD_HOURS[0][1], second=0, microsecond=0))
     st = (item.get("state") or "").upper()
     h, mnt = WINDOW_START
     if st in CENTRAL:
@@ -1935,6 +1982,8 @@ def cold_hours(day: datetime) -> tuple[datetime, datetime] | None:
     h = COLD_HOURS.get(n.weekday())
     if not h:
         return None
+    if recipient_local():
+        h = LOCAL_COLD_HOURS
     return (n.replace(hour=h[0][0], minute=h[0][1], second=0, microsecond=0), n.replace(hour=h[1][0], minute=h[1][1], second=0, microsecond=0))
 
 
@@ -1958,6 +2007,11 @@ def cold_window(now: datetime, fleet: int | None = None) -> tuple[bool, str]:
     h = COLD_HOURS.get(n.weekday())
     if not h:
         return False, "closed: COLD_HOURS Mon-Sat, never Sunday"
+    if recipient_local():
+        lo, hi = LOCAL_COLD_HOURS
+        if not window_open(n):
+            return False, f"closed: recipient-local {_hm(lo)}-{_hm(hi)} (Eastern envelope), Mon-Sat only, never Sunday"
+        return True, f"open: recipient-local {_hm(lo)}-{_hm(hi)}, each item checked in its own time zone, Mon-Sat"
     if not window_open(n):
         return False, f"closed: COLD_HOURS {_hm(h[0])}-{_hm(h[1])} ET today, Mon-Sat only, never Sunday"
     if fleet >= 10:
@@ -2103,6 +2157,8 @@ def refusal(item: dict[str, Any], ctx: Context, now: datetime) -> tuple[str, str
         return "permanent", "blocked state for seller acquisition"
     if now.astimezone(ET) < earliest_et(item, now):
         return "hold", f"{state or 'this state'} recipients wait until {earliest_et(item, now).strftime('%-I:%M %p')} ET"
+    if (last := latest_et(item, now)) is not None and now.astimezone(ET) >= last:
+        return "hold", f"past 10 PM for the recipient ({state or 'this state'}): waits for tomorrow's window"
     gate = (pg.partner_gate(item, live=ctx.check_dns) if partner
             else pg.deal_gate(item, live=ctx.check_dns, require_verified=GATE_REQUIRE_VERIFIED))     # every live check under a 30 s time box
     if not gate.ok:
@@ -2547,6 +2603,9 @@ def capacity_lines(st: dict[str, Any], now: datetime) -> list[str]:
     return out
 
 
+# v8.2.17 (the operator, 2026-12-19): an administrative maximum of 400 eligible external e-mails a day across every mailbox. Each mailbox's
+# own cap, gap, warm-up and bounce brake are stricter and still apply (their sum is far below this); 0 = no fleet ceiling.
+FLEET_DAILY_MAX = max(0, int(os.environ.get("FLEET_DAILY_MAX", "400") or 400))
 FLEET_COLD_WINDOW = ((8, 30), (17, 30))   # a fleet of 10+ mailboxes sends cold mail only inside this (tick_send)
 
 
@@ -2556,7 +2615,7 @@ def cold_window_end(now: datetime, fleet: int) -> datetime | None:
     if hours is None:
         return None
     end = hours[1]
-    if fleet >= 10:
+    if fleet >= 10 and not recipient_local():
         end = min(end, now.astimezone(ET).replace(hour=FLEET_COLD_WINDOW[1][0], minute=FLEET_COLD_WINDOW[1][1], second=0, microsecond=0))
     return end
 
@@ -2631,6 +2690,10 @@ def tick_send(now: datetime, *, queue: list[dict[str, Any]] | None = None, st: d
     caps = {a.id: account_cap(a, st, now) for a in unpaused}
     used = {a.id: max(sent_in_last(st, now, account=a.id), mailbox_sends_24h(st, now, a.id)) for a in unpaused}   # v5.6: one ledger
     partner_used_by = {a.id: sent_in_last(st, now, track="partner", account=a.id) for a in unpaused}
+    if FLEET_DAILY_MAX > 0:                                     # v8.2.17: the administrative ceiling across ALL mailboxes (stricter caps still bind)
+        fleet_used = sum(max(sent_in_last(st, now, account=a.id), mailbox_sends_24h(st, now, a.id)) for a in accounts)
+        if fleet_used >= FLEET_DAILY_MAX:
+            return {"action": "wait", "why": f"fleet daily maximum reached ({fleet_used}/{FLEET_DAILY_MAX} external e-mails in 24 h)"}
     gap_wait = {a.id: parse_iso(acct_state(st, a.id).get("next_send_after")) for a in unpaused}
     unread = {a.id for a in unpaused if not read_since_wake(st, a.id, now)}
     ready = [a for a in unpaused if used[a.id] < caps[a.id] and a.id not in unread
@@ -4546,7 +4609,10 @@ def pick_touch2(st: dict[str, Any], queue: list[dict[str, Any]], ctx: Context, u
             continue
         if conversation.refused(conversation.gate_item(item, now=now, mailbox=acct.id)):
             continue
-        if now.astimezone(ET) < earliest_et({**(qitem or {}), "state": item["state"], "city": item["city"], "timezone": item["timezone"]}, now):
+        _where = {**(qitem or {}), "state": item["state"], "city": item["city"], "timezone": item["timezone"]}
+        if now.astimezone(ET) < earliest_et(_where, now):
+            continue
+        if (last := latest_et(_where, now)) is not None and now.astimezone(ET) >= last:
             continue
         return item, acct
     return None
@@ -5313,6 +5379,7 @@ HOOKS: dict[str, dict[str, Any]] = {
     "caller_name": {"regime": "business", "every": 60},         # v7.4: Telnyx caller name for confirmed buyer phones with no name
     "dispo_ladder": {"regime": "any", "every": 30},             # v6.9: deadline-aware buyer price ladder, [DEAL-AT-RISK], comps backfill                              # v6.6 Part E: the daily salvage pass (any day, inside reply hours)
     "agent_network": {"regime": "business", "every": 60},       # v7.8: 21-day pocket-listing check-ins for responsive dead/passed agents
+    "reply_sla_tiers": {"regime": "any", "every": 1},           # v8.2.17: 5 / 8 / 10-minute reply SLA tiers, 24/7 (reports to the operator only)
 }
 STRATEGY_WINDOW = timedelta(minutes=90)
 HOOKS_ENABLED = True                    # tests turn it off

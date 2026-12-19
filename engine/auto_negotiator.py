@@ -67,7 +67,7 @@ LLM_MODES = ("off", "shadow", "price_free_live", "priced_live")      # control f
 LLM_MODE_DEFAULT = "shadow"
 
 SCENARIOS = ("AUTO_QUAL", "PRICE_REQUEST", "PRICE_FLOOR", "ATTACHMENT_RECEIVED", "BUYER_REPLY", "NO_ASSIGNMENTS", "POF_REQUEST", "UNDER_CONTRACT", "TITLE_LIEN", "OPT_OUT",
-             "AMBIGUOUS", "STATE_HOLD", "SPAM_FOLDER", "COURTESY_CLOSE")
+             "AMBIGUOUS", "STATE_HOLD", "SPAM_FOLDER", "COURTESY_CLOSE", "TITLE_ADMIN")
 
 
 def drops() -> Path:
@@ -271,10 +271,21 @@ _NOISE = re.compile(r"(?i)\b(?:lic(?:ense)?|mls|nmls|dre|id|bre)\s*#?\s*:?\s*[a-
 _OPT_WORDS = re.compile(r"(?im)\b(?:stop|spam|harass\w*|unsolicited|lawyer|attorney general|legal action|sue you|cease and desist|report you|do not (?:contact|e-?mail|call|text|write)|"
                         r"don'?t (?:contact|e-?mail|call|text|write)|remove me|unsubscribe|opt[- ]?out|take me off|scam|fraud|illegal|never contact|leave me alone|"
                         r"not interested|no thanks|no thank you|wrong person|wrong number|block(?:ed)? you)\b|^\W*(?:no more|cancel|quit|end|stopall|revoke)\W*$")
-_UNDER_CONTRACT = re.compile(r"(?i)\b(?:under contract|pending|contingen\w*|accepted (?:an )?offer|has an offer|have an offer|multiple offers|(?<!being\s)(?<!be\s)sold(?!\s+as[- ]?is)|closed|off (?:the )?market|"
+# v8.2.17: "contingency" alone is a contract TERM ("the loan contingency stays in"), never a status; "contingent" still is. "Off-market" before
+# deals / options / properties is someone offering inventory, not this listing going off the market.
+_UNDER_CONTRACT = re.compile(r"(?i)\b(?:under contract|pending|contingent\b(?!\s+(?:on|upon)\s+(?:(?:your|my|our|the buyer|a|an|the)\s+)?(?:inspection|financing|loan|mortgage|appraisal|cash|buyer))|accepted (?:an )?offer|has an offer|have an offer|multiple offers|(?<!being\s)(?<!be\s)sold(?!\s+as[- ]?is)|closed|"
+                             r"off[- ](?:the[- ])?market(?![- ](?:deals?|options?|propert\w*|listings?|opportunit\w*|inventory|houses?|homes?|leads?|stuff))|"
                              r"withdrawn|expired|back-?up|attorney(?: review)?|in review|taken|no longer)\b")
 _NO_ASSIGN = re.compile(r"(?i)\b(?:no assign\w*|assignments?|wholesal\w*|double[- ]?clos\w*|cash only|no (?:contract )?flip\w*|end[- ]buyer|assignable)\b")
 _POF = re.compile(r"(?i)\b(?:proof of funds|pof|emd|earnest|deposit|pre-?approv\w*|lender letter|bank statement|funds|financing)\b")
+# v8.2.17: a title company's or agent's paperwork about a release / refund / escrow is administration, not a proof-of-funds ask: mutual release,
+# escrow instructions, disbursement, EMD refund steps, the title file. The operator answers it (never automated: it touches a contract and money).
+_TITLE_ADMIN = re.compile(r"(?i)\b(?:mutual release|release (?:form|of (?:earnest|escrow|deposit|contract))|cancellation (?:form|notice|addendum)|"
+                          r"escrow (?:instructions?|agreement|acceptance|receipt|officer|agent)|disburs\w*|(?:emd|earnest money|deposit) (?:refund|release|return)|"
+                          r"refund (?:of )?(?:the )?(?:emd|earnest|deposit)|title (?:file|order|commitment|search|opened|officer|processor)|closing (?:file|instructions)|"
+                          r"wire instructions|settlement statement|alta|hud-?1|closing disclosure)\b")
+_POF_EXPLICIT = re.compile(r"(?i)\b(?:proof of funds|pof|bank statement|lender letter|pre-?approv\w*)\b")
+TITLE_ADMIN_SPLIT = True
 _TITLE = re.compile(r"(?i)\b(?:liens?|title (?:issue|problem|defect|company)|probate|foreclos\w*|short sale|bankruptcy|judgment|encumbr\w*|tax sale|quiet title|cloud)\b")
 _PRICE_WORDS = re.compile(r"(?i)\b(?:asking|list(?:ed)? price|price|net|bottom line|lowest|minimum|floor|counter\w*|firm|best and final|highest and best|best offer|"
                           r"seller wants|wants at least|needs? to net|comps?|arv|appraisal|per square|per sq)\b")
@@ -376,7 +387,10 @@ def classify(inb: Inbound, *, track: str = "deal", state: str | None = None, sta
         hit("UNDER_CONTRACT", "under contract / pending / sold / attorney review / backup" + (f" (thread marked {status})" if status else ""))
     if _NO_ASSIGN.search(core):
         hit("NO_ASSIGNMENTS", "assignment / wholesaler / cash-only objection")
-    if _POF.search(core):
+    title_admin = TITLE_ADMIN_SPLIT and bool(_TITLE_ADMIN.search(core))
+    if title_admin:
+        hit("TITLE_ADMIN", "title / escrow / release paperwork: the operator answers")
+    if _POF.search(core) and (not title_admin or _POF_EXPLICIT.search(core)):
         hit("POF_REQUEST", "proof of funds / deposit / financing")
     if _TITLE.search(core):
         hit("TITLE_LIEN", "lien / title / probate / foreclosure wording")
@@ -408,7 +422,7 @@ def classify(inb: Inbound, *, track: str = "deal", state: str | None = None, sta
     soft = {"not a plain positive availability / make-an-offer message"}
     if all(why in soft or s in ("STATE_HOLD", "SPAM_FOLDER") for s, why in iron) and "?" not in core and len(core) <= 160 and (_COURTESY.search(core) or short_courtesy(core)):
         return Verdict("COURTESY_CLOSE", False, ["a courtesy close (thanks / understood): nothing to answer"], core)
-    order = {"OPT_OUT": 0, "BUYER_REPLY": 1, "UNDER_CONTRACT": 2, "NO_ASSIGNMENTS": 3, "POF_REQUEST": 4, "TITLE_LIEN": 5, "PRICE_REQUEST": 6, "PRICE_FLOOR": 7, "ATTACHMENT_RECEIVED": 8,
+    order = {"OPT_OUT": 0, "BUYER_REPLY": 1, "UNDER_CONTRACT": 2, "NO_ASSIGNMENTS": 3, "TITLE_ADMIN": 3.5, "POF_REQUEST": 4, "TITLE_LIEN": 5, "PRICE_REQUEST": 6, "PRICE_FLOOR": 7, "ATTACHMENT_RECEIVED": 8,
              "STATE_HOLD": 9, "SPAM_FOLDER": 10, "AMBIGUOUS": 11}
     scenario = sorted((s for s, _ in iron), key=lambda s: order.get(s, 99))[0]
     if scenario in ("STATE_HOLD", "SPAM_FOLDER", "AMBIGUOUS") and any(s in order and order[s] < 9 for s, _ in iron):
@@ -476,6 +490,7 @@ TEMPLATES: dict[str, Callable[[str, str, str], str]] = {
     "SPAM_FOLDER": lambda first, street, state: _tpl(first, "Thanks for the reply. Let me read it carefully and get back to you today."),
     "OPT_OUT": lambda first, street, state: "",
     "COURTESY_CLOSE": lambda first, street, state: "",
+    "TITLE_ADMIN": lambda first, street, state: "",           # v8.2.17: contract / money paperwork: the operator writes it, no draft
 }
 
 
@@ -2028,6 +2043,52 @@ def inbound_from_approval(item: dict[str, Any]) -> Inbound:
 FETCH_SECONDS = max(30, int(os.environ.get("AUTO_NEG_FETCH_SECONDS", "180") or 180))
 
 
+# v8.2.17 (2026-12-19, an agent objected to our AI communications and asked for a call): someone who asks for a person or a call, objects to
+# automation or sounds frustrated is human-only from that message on, in every mode: the thread key, street and property id go in
+# ai_human_only (engine state), the sender goes on the operator-only list (no automated e-mail or text anywhere, the operator's own sends
+# still pass), and ONE [HUMAN-REQUIRED] alert goes to the operator. The message itself still reaches the approval queue as usual.
+HUMAN_REQUIRED_HOOK = True
+
+
+def mark_human_required(st: dict[str, Any], rec: dict[str, Any] | None, inb: "Inbound", core: str, now: datetime, *, io: Any = None) -> str:
+    from engine import conversation_quality as cq                       # noqa: PLC0415
+    if not (cq.ENABLED and cq.HUMAN_STOP):
+        return ""
+    try:
+        from engine import hot_reply_alerts as hra                        # noqa: PLC0415 - a signature's "call me at ..." is not a request
+        text = hra.strip_signature(core)
+    except Exception:                                                     # noqa: BLE001
+        text = core
+    why = cq.human_required(text)
+    if not why:
+        return ""
+    na = _na()
+    rec = rec or {}
+    key = thread_key(rec, inb)
+    held = st.setdefault("ai_human_only", {})
+    street = na.normalize_street(str(rec.get("street") or "")) if rec.get("street") else ""
+    for cand in (key, street, str(rec.get("canonical_property_id") or "")):
+        if cand:
+            held.setdefault(cand, na.utc_iso(now))
+    try:
+        from engine import send_lockdown                                  # noqa: PLC0415
+        if inb.sender and inb.sender not in send_lockdown.load_operator_only().get("emails", set()):
+            send_lockdown.edit_operator_only("add", inb.sender)
+    except Exception as exc:                                              # noqa: BLE001 - the human-only hold above already stops the engine
+        na.log(f"operator-only add failed ({type(exc).__name__})")
+    marks = st.setdefault("human_required", {})
+    if key not in marks:
+        marks[key] = {"at": na.utc_iso(now), "why": why[:80], "message_id": inb.message_id}
+        if io is not None and hasattr(io, "mail_self"):
+            try:
+                io.mail_self(f"[HUMAN-REQUIRED] {rec.get('street') or inb.subject[:60]}",
+                             f"{why}\nFrom: {inb.sender} ({inb.mailbox})\nNo automated e-mail, text or follow-up goes to this person from now on. "
+                             "Their message is in the approval queue; answer it yourself.")
+            except Exception:                                             # noqa: BLE001
+                pass
+    return why
+
+
 def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dict[str, Any]], partners: list[dict[str, Any]] | None = None,
              rng: random.Random | None = None, days: int = LOOKBACK_DAYS, sweep: bool = False, drain: bool = False) -> dict[str, Any]:
     """Read both folders of every configured mailbox and return per-pass counts."""
@@ -2268,6 +2329,8 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
                     out["old"] += 1                              # before the engine's baseline: already the operator's business
                     decided(st, inb.message_id, "old", now)
                     continue
+                if HUMAN_REQUIRED_HOOK and mark_human_required(st, rec, inb, core, now, io=io):
+                    out["human_required"] = out.get("human_required", 0) + 1     # v8.2.17: held for the operator from now on, never answered by itself
                 if sweep and any(m[0] > inb.date and sent_matches(inb, m) for m in sent_cache.get(acct_id, originals)):
                     audit[acct_id]["already_answered"] += 1
                     continue
@@ -2410,9 +2473,13 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
         ai.run_followups(now, io=io, st=st, st_main=st_main, idx=idx, out=out)
         from engine import routine_replies as rr                 # noqa: PLC0415
         if na.reply_window_open(now):
-            rr.release(now, io=io, st=st_main, idx=idx, out=out)
+            rr.release(now, io=io, st=st_main, idx=idx, out=out, an_st=st)
         if ai.maybe_digest(now, io=io, st=st):
             out["digest"] = out.get("digest", 0) + 1
+    elif ctl["mode"] == "shadow_approval" and not sweep:
+        from engine import routine_replies as rr                 # noqa: PLC0415 - v8.2.17: the narrow administrative lane (off unless switched on)
+        if rr.APPROVAL_LANE and na.reply_window_open(now):
+            rr.release(now, io=io, st=st_main, idx=idx, out=out, approval_lane=True, an_st=st)
     if sweep:
         sent = out.pop("sweep_sent")
         for mid, mailbox in audit_candidates.items():
