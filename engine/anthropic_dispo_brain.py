@@ -20,6 +20,16 @@ TIER1_AUTO_CONFIDENCE = 0.85
 ACCEPTED_BLAST_GAP = timedelta(hours=23, minutes=50)  # v5.8: the second blast for an accepted deal comes at 24 h
 METRO_BLAST_GAP = timedelta(hours=72)          # v5.6: one metro buyer blast per deal per 72 hours
 
+# v8.2.9: the pitch stage is separable from buyer research. Set DISPO_PITCH_ENABLED=0 to keep researching
+# buyers, comps and shortlists while staging no buyer pitch, teaser or metro blast. It reads the environment
+# on every call (no restart) and is ON unless the value explicitly says off, so the timer can run research
+# while pitching is held instead of being stopped altogether.
+_PITCH_OFF = {"0", "false", "no", "off"}
+
+
+def pitch_stage_enabled() -> bool:
+    return str(os.environ.get("DISPO_PITCH_ENABLED", "")).strip().lower() not in _PITCH_OFF
+
 _TIER1_DISCOVERY_RE = re.compile(
     r"(?i)\b(?:vacant|occupied|occupancy|rent(?:al|ed|s)?|tenant|lease|roof|hvac|furnace|ac\b|a/c|plumbing|electrical|"
     r"water heater|foundation|seller(?:'s)?\s+(?:net|floor|lowest|bottom|price|asking|number|timeline)|"
@@ -839,6 +849,9 @@ def _dispatch_fits(deal, email, buyer):
 
 
 def _stage_metro(deal_id, found, body, now, *, price=None, blast=False, subject=None, mark=None):
+    if not pitch_stage_enabled():
+        LOGGER.info("dispo stage: DISPO_PITCH_ENABLED is off: no pitch, teaser or metro blast is staged")
+        return 0
     count = 0
     with desk_state.edit(ledger.path(), {"deals": {}}) as doc:
         current = doc["deals"][deal_id]
@@ -1032,6 +1045,9 @@ def refill_metro_buyers(now, *, limit=2):
 
 
 def pitch(deal, contacts, now):
+    if not pitch_stage_enabled():
+        LOGGER.info("dispo pitch: DISPO_PITCH_ENABLED is off: research continues, no buyer pitch is staged")
+        return 0
     if deal.get("priority") not in (0, 1) or desk_dispatch.engaged(deal) >= 3 or deal.get("stage") in ("DEAD", "ASSIGNED_CLOSED"):
         return 0
     offers = 0
