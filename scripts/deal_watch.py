@@ -154,7 +154,8 @@ def _key_problem(deal: Any, match: str, contract: bool) -> str:
     from engine import deal_ledger
     if not isinstance(deal, dict):
         return "key_missing"
-    if str(deal.get("stage") or "").upper() in ("DEAD", "ASSIGNED_CLOSED"):
+    closed = {"DEAD", "ASSIGNED_CLOSED", "CLOSED", "CANCELLED", "CANCELED"}
+    if str(deal.get("stage") or "").upper() in closed or str(deal.get("status") or "").upper() in closed:
         return "dead"
     if deal_ledger.admin_thread(deal):
         return "admin_record"
@@ -190,7 +191,7 @@ def buyer_status(deal: dict) -> dict[str, Any]:
     condition"): non-circumvention confirmations, written price commitments and price commitments with proof of funds are counted apart.
     `secured` needs a committed price AND proof of funds on file; a confirmation alone is never a buyer."""
     from engine import dispo_ladder, offer_ladder
-    confirmed = len(dispo_ladder.unique_confirmed(deal))
+    confirmed = len(dispo_ladder.unique_confirmed(deal))               # confirmed_buyers() already leaves out rows with a committed price
     committed = sum(1 for b in (deal.get("buyers") or {}).values()
                     if isinstance(b, dict) and not b.get("withdrawn") and b.get("anti_circumvention_confirmed")
                     and dispo_ladder._amount(b.get("committed_price")))

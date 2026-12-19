@@ -106,3 +106,14 @@ def test_a_confirmation_does_not_end_the_buyer_hunt():
     deal = {"status": "BUYER_HUNT", "buyer_hunt_at": "2026-12-18T00:00:00+00:00", "buyers": {"a@example.com": {"anti_circumvention_confirmed": True}}}
     buyer_targets.mark_hunt(deal, NOW)
     assert deal["status"] == "BUYER_HUNT"
+
+
+def test_closed_or_cancelled_keys_fail_closed_and_counts_do_not_overlap(monkeypatch):
+    watch = _watch()
+    deals = {"c": {**GUARDED, "status": "CANCELLED"}, "s": {**GUARDED, "stage": "CLOSED"}}
+    monkeypatch.setattr(dl, "doc", lambda: {"deals": deals})
+    assert watch._deal_for("4410 Example", "c", True)[2] == "dead" and watch._deal_for("4410 Example", "s", True)[2] == "dead"
+    both = {**GUARDED, "buyers": {"a@example.com": {"anti_circumvention_confirmed": True},
+                                  "b@example.com": {"anti_circumvention_confirmed": True, "committed_price": 88_500}}}
+    status = watch.buyer_status(both)
+    assert status["confirmed_non_circumvention_only"] == 1 and status["committed_price"] == 1 and not status["secured"]
