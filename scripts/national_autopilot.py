@@ -5302,7 +5302,7 @@ HOOKS: dict[str, dict[str, Any]] = {
     "call_transcripts_night": {"regime": "off", "every": 15},
     "buyer_targets": {"regime": "business", "every": 10},       # v6.0: buyer hunt + metro targets
     "buyer_targets_night": {"regime": "off", "every": 30},
-    "unsent_drafts": {"regime": "business", "every": 10},       # v6.1: [UNSENT-DRAFT] after 30 minutes
+    "unsent_drafts": {"regime": "any", "every": 3},             # reply window enforced by the hook, flag held drafts at 5 min
     "unanswered": {"regime": "any", "every": 10},               # v6.2: [UNANSWERED] (the hook itself keeps to reply hours, 8 AM-8 PM every day)
     "routine_ingest": {"regime": "any", "every": 15},           # v6.2 step 8: [ROUTINE-LEADS] / [ROUTINE-BUYERS] self-mails, appended HELD
     "reply_teasers": {"regime": "any", "every": 10},            # v6.2c-2: an agent replied -> no-address teaser to the top 10 buyers, once
