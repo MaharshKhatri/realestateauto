@@ -1,7 +1,7 @@
 """Verified-facts-only copy for a deal whose marketing must say nothing the record can't back (v8.2.14).
 
 Operator directive 2026-12-18: "Remove unsupported ARV, rehab, occupancy, rental income, yield, Section 8, bedroom, access and deposit
-assumptions from future generation." A deal is guarded when its ledger row says `verified_copy_only` (set on the VM), when its figures were
+assumptions from future generation." v8.2.16 adds first-come-first-served wording (never authorized). A deal is guarded when its ledger row says `verified_copy_only` (set on the VM), when its figures were
 flagged unverified (v8.2.13), or when it has a locked canonical spec. Every automated e-mail (`send_lockdown.smtp_block`), text
 (`SMSGateway.send_sms`) and buyer pitch (`desk_dispatch`) that names a guarded deal is checked here and refused when it still carries one of
 those claims. Approved copy comes from the deal itself: its buyer price and its own `verified_lines`. The operator's own sends are not
@@ -29,6 +29,10 @@ BANNED: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("access", re.compile(r"\block ?box\b|\bsupra\b|\bself[- ]show|\b(?:walk|see|show|access)\w*\s+(?:it\s+)?any ?time\b|\bopen access\b", re.I)),
     ("deposit", re.compile(r"\$\s?\d[\d,]*(?:\.\d+)?\s*[kK]?\s*(?:refundable\s+)?(?:deposit|EMD|earnest)\b|"
                            r"\b(?:deposit|EMD|earnest money)\s*(?:of|is|:)?\s*\$\s?\d", re.I)),
+    # v8.2.16: no first-come-first-served commitment ("the first signed assignment takes it", "first buyer ... wins", "whoever signs first")
+    ("first_come", re.compile(r"\bfirst[- ]come\b|\bfirst (?:signed )?assignment\b|"
+                              r"\bfirst (?:buyer|one|person|investor|cash buyer)\b[^.\n]{0,80}\b(?:takes|wins|gets|locks|secures)\b|"
+                              r"\bwhoever\b[^.\n]{0,60}\bfirst\b|\b(?:takes|wins|gets|locks) it\b[^.\n]{0,30}\bfirst\b", re.I)),
 )
 
 DEFAULT_LINES = ("Sold as-is.", "Buyers verify every fact independently before committing.", "Showings by confirmed appointment only.")

@@ -13,7 +13,9 @@ Config (on the VM, never in the repository): state/watch_deals.json
      "timers": ["wholesale-watchdog.timer"],
      "operator_only": ["<10-digit phone>", ...],
      "deals": [{"match": "<street words>", "key": "<optional deal key>", "label": "<short label>", "deadline": "<ISO>", "deadline_name": "Section 3 notice",
-                "verified_copy_only": true}]}
+                "verified_copy_only": true, "contract": true}]}
+    A configured "key" is checked (live, not a title record, street holds the match words, signed when "contract"); a wrong key is reported,
+    never replaced by a guess. Buyers are reported as confirmations vs committed prices vs committed with proof of funds.
 
     python scripts/deal_watch.py --check [--dry-run] [--json]
 Exit 0 always (a watch that crashes is a watch nobody reads): a check that fails is itself reported as a problem.
@@ -146,19 +148,57 @@ def check_locks(cfg: dict, facts: dict) -> list[tuple[str, str]]:
     return out
 
 
-def _deal_for(match: str, key: str = "") -> tuple[str, dict] | tuple[None, None]:
-    """v8.2.15: an exact deal key wins; else one live (not DEAD) deal whose street holds every match word."""
+def _key_problem(deal: Any, match: str, contract: bool) -> str:
+    """v8.2.16: why a configured deal key is the wrong record ("" = it is the watched deal). Fail closed: a DEAD row, a title /
+    paperwork thread, a street that doesn't hold the match words, or (for a contract watch) a record with no signed contract."""
+    from engine import deal_ledger
+    if not isinstance(deal, dict):
+        return "key_missing"
+    if str(deal.get("stage") or "").upper() in ("DEAD", "ASSIGNED_CLOSED"):
+        return "dead"
+    if deal_ledger.admin_thread(deal):
+        return "admin_record"
+    words = match.lower().split()
+    if words and not all(w in str(deal.get("street") or "").lower() for w in words):
+        return "street_mismatch"
+    if contract and not deal_ledger.contracted(deal):
+        return "not_a_contract"
+    return ""
+
+
+def _deal_for(match: str, key: str = "", contract: bool = False) -> tuple[str | None, dict | None, str]:
+    """v8.2.15: an exact deal key wins; else one live (not DEAD) deal whose street holds every match word. v8.2.16: a configured key never
+    falls back to a street match, and a key that resolves to an inappropriate record is reported (key_invalid:<why>), never watched."""
     from engine import deal_ledger
     deals = deal_ledger.doc().get("deals") or {}
-    if key and isinstance(deals.get(key), dict):
-        return key, deals[key]
+    if key:
+        why = _key_problem(deals.get(key), match, contract)
+        return (key, deals[key], "") if not why else (None, None, why)
     words = match.lower().split()
     if not words:
-        return None, None
+        return None, None, "no_match_words"
     hits = [(k, d) for k, d in deals.items()
             if isinstance(d, dict) and str(d.get("stage") or "").upper() != "DEAD"
             and all(w in str(d.get("street") or "").lower() for w in words)]
-    return hits[0] if len(hits) == 1 else (None, None)
+    if len(hits) != 1:
+        return None, None, "ambiguous" if hits else "missing"
+    return hits[0][0], hits[0][1], ""
+
+
+def buyer_status(deal: dict) -> dict[str, Any]:
+    """v8.2.16 (operator: "Hamilton must never display a secured buyer solely because someone confirmed a confidentiality or introduction
+    condition"): non-circumvention confirmations, written price commitments and price commitments with proof of funds are counted apart.
+    `secured` needs a committed price AND proof of funds on file; a confirmation alone is never a buyer."""
+    from engine import dispo_ladder, offer_ladder
+    confirmed = len(dispo_ladder.unique_confirmed(deal))
+    committed = sum(1 for b in (deal.get("buyers") or {}).values()
+                    if isinstance(b, dict) and not b.get("withdrawn") and b.get("anti_circumvention_confirmed")
+                    and dispo_ladder._amount(b.get("committed_price")))
+    pof = offer_ladder.committed_with_pof(deal)
+    return {"confirmed_non_circumvention_only": confirmed, "committed_price": committed, "committed_with_pof": 1 if pof else 0,
+            "secured": bool(pof), "label": ("buyer committed with proof of funds" if pof else
+                                            "price committed, no proof of funds yet" if committed else
+                                            "NO BUYER COMMITTED" + (f" ({confirmed} confirmed non-circumvention only)" if confirmed else ""))}
 
 
 def check_deals(cfg: dict, facts: dict, now: datetime, memo: dict) -> list[tuple[str, str]]:
@@ -167,15 +207,21 @@ def check_deals(cfg: dict, facts: dict, now: datetime, memo: dict) -> list[tuple
     facts["deals"] = {}
     for spec in cfg.get("deals") or []:
         label = str(spec.get("label") or "deal")
-        key, deal = _deal_for(str(spec.get("match") or ""), str(spec.get("key") or ""))
+        contract = bool(spec.get("contract", spec.get("verified_copy_only")))
+        key, deal, why = _deal_for(str(spec.get("match") or ""), str(spec.get("key") or ""), contract)
         if not deal:
-            out.append((f"deal:{label}:missing", f"{label}: no single deal matches the watch entry"))
+            if spec.get("key"):
+                out.append((f"deal:{label}:key_invalid:{why}", f"{label}: the configured deal key is not the watched deal ({why}); "
+                            "nothing is reported for it until the key is fixed"))
+            else:
+                out.append((f"deal:{label}:missing", f"{label}: no single deal matches the watch entry ({why})"))
             continue
         actions = [a for a in (deal.get("actions") or {}).values() if isinstance(a, dict)]
         pending = [a for a in actions if a.get("status") in ("pending", "reserved")]
         sent = sorted(str(a.get("updated") or a.get("claimed_at") or "") for a in actions if a.get("status") == "sent")
         info = {"stage": deal.get("stage"), "verified_copy_only": bool(deal.get("verified_copy_only")),
-                "pending_actions": len(pending), "sent_actions": len(sent), "last_sent": sent[-1] if sent else None}
+                "pending_actions": len(pending), "sent_actions": len(sent), "last_sent": sent[-1] if sent else None,
+                "key": key, "buyers": buyer_status(deal)}
         facts["deals"][label] = info
         if spec.get("verified_copy_only") and not verified_copy.guarded(deal):
             out.append((f"deal:{label}:unguarded", f"{label}: verified-facts-only guard is OFF on the deal"))
@@ -194,6 +240,9 @@ def check_deals(cfg: dict, facts: dict, now: datetime, memo: dict) -> list[tuple
                     out.append((f"deal:{label}:deadline:{mark}",
                                 f"{label}: {spec.get('deadline_name') or 'deadline'} in {hours:.0f} h ({deadline.isoformat()})"))
                     break
+            if hours <= 72 and not info["buyers"]["secured"]:
+                out.append((f"deal:{label}:no-committed-buyer", f"{label}: {info['buyers']['label']}, "
+                            f"{spec.get('deadline_name') or 'deadline'} in {max(hours, 0):.0f} h"))
             if hours <= 0:
                 out.append((f"deal:{label}:deadline:passed", f"{label}: {spec.get('deadline_name') or 'deadline'} has passed"))
     return out

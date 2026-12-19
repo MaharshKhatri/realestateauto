@@ -164,6 +164,11 @@ def urgency(deal: dict[str, Any], now: datetime) -> dict[str, Any]:
     return {"walk": walk, "closing": closing if closing and closing >= today else None}
 
 
+# v8.2.16 (operator 2026-12-18: "We have not authorized a first-come-first-served commitment"): a verified-facts-only deal carries no
+# urgency paragraph at all (no walk window, no "first signed assignment takes it"); its own verified lines name the closing.
+GUARDED_NO_URGENCY = str(os.environ.get("GUARDED_NO_URGENCY", "on")).strip().lower() not in {"0", "off", "false", "no"}
+
+
 def _guarded(deal: dict[str, Any]) -> tuple[bool, bool]:
     """v8.2.15: (guarded, closing already stated). A verified-facts-only deal states no deposit term, and no second closing line when its
     own verified lines already name the closing."""
@@ -180,6 +185,8 @@ def urgency_line(deal: dict[str, Any], now: datetime) -> str:
     """One short paragraph for an e-mail: the walkthrough window with the listing agent, the closing date, first signed assignment wins."""
     u = urgency(deal, now)
     guarded, closing_said = _guarded(deal)
+    if guarded and GUARDED_NO_URGENCY:
+        return ""                                                    # v8.2.16: verified lines only (no walk window, no first-come terms)
     if closing_said:
         u = {**u, "closing": None}
     parts = []
@@ -201,6 +208,8 @@ def urgency_line(deal: dict[str, Any], now: datetime) -> str:
 def urgency_short(deal: dict[str, Any], now: datetime) -> str:
     u = urgency(deal, now)
     guarded, closing_said = _guarded(deal)
+    if guarded and GUARDED_NO_URGENCY:
+        return ""
     if closing_said:
         u = {**u, "closing": None}
     parts = []

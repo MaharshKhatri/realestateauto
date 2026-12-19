@@ -14,6 +14,7 @@ buyers; matched to a metro by its market / buy box naming the metro's city or on
 """
 from __future__ import annotations
 
+import os
 import logging
 import re
 from datetime import datetime, timedelta
@@ -119,8 +120,22 @@ def active(deal: dict[str, Any], now: datetime) -> bool:
     return bool(last and now - last <= timedelta(days=ACTIVE_DAYS))
 
 
+# v8.2.16 (operator 2026-12-18: "Hamilton must never display a secured buyer solely because someone confirmed a confidentiality or
+# introduction condition"): a buyer counts only with a written price commitment on top of the non-circumvention "Confirmed". A
+# confirmation alone (or the BUYER_MATCHED / WALKTHROUGH_BOOKED stage it can set) no longer ends the hunt or drops the deal from the
+# digest's "without a confirmed buyer" list. CONFIRMED_NEEDS_COMMITMENT=off restores the old reading.
+CONFIRMED_NEEDS_COMMITMENT = str(os.environ.get("CONFIRMED_NEEDS_COMMITMENT", "on")).strip().lower() not in {"0", "off", "false", "no"}
+
+
 def confirmed_buyer(deal: dict[str, Any]) -> bool:
-    """A buyer confirmed this deal: "Confirmed" (anti-circumvention) or a committed number, or the stage moved past BUYER_MATCHED."""
+    """A buyer is committed to this deal: a non-withdrawn buyer who confirmed non-circumvention AND committed a price (v8.2.16), or the deal
+    closed. Before v8.2.16: "Confirmed" alone, a committed number, or the stage past BUYER_MATCHED."""
+    if CONFIRMED_NEEDS_COMMITMENT:
+        if deal.get("stage") == "ASSIGNED_CLOSED":
+            return True
+        from engine import dispo_ladder
+        return any(isinstance(b, dict) and not b.get("withdrawn") and b.get("anti_circumvention_confirmed")
+                   and dispo_ladder._amount(b.get("committed_price")) for b in (deal.get("buyers") or {}).values())
     if deal.get("stage") in {"BUYER_MATCHED", "WALKTHROUGH_BOOKED", "ASSIGNED_CLOSED"}:
         return True
     return any(isinstance(b, dict) and not b.get("withdrawn") and (b.get("anti_circumvention_confirmed") or b.get("committed_price"))
@@ -471,7 +486,8 @@ def digest_header(now: datetime) -> str:
     signed_n = sum(1 for k, d in open_contracts if signed({**d, "id": d.get("id") or k}, days))
     accepted_n = sum(1 for k, d in open_contracts if d.get("accepted_at") and not signed({**d, "id": d.get("id") or k}, days))
     hunt_n = len(open_contracts) - signed_n - accepted_n
-    lines.append(f"Deals without a confirmed buyer: {len(no_buyer)} of {len(open_contracts)} hunting buyers "
+    lines.append(("Deals without a committed buyer (price in writing; a \"Confirmed\" alone does not count)" if CONFIRMED_NEEDS_COMMITMENT
+                  else "Deals without a confirmed buyer") + f": {len(no_buyer)} of {len(open_contracts)} hunting buyers "
                  f"({signed_n} signed, {accepted_n} seller-accepted not signed, {hunt_n} buyer hunt only)")
     for key, d in no_buyer[:10]:
         label = ", ".join(str(d.get(x)) for x in ("street", "city", "state") if d.get(x)) or key

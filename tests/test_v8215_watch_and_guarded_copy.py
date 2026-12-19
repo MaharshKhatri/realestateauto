@@ -33,9 +33,10 @@ def test_watch_skips_a_dead_row_with_the_same_street_words(monkeypatch):
     dead = {"street": "Open title: 4410 Example Ave", "stage": "DEAD"}
     monkeypatch.setattr(dl, "doc", lambda: {"deals": {"live": GUARDED, "dead": dead}})
     assert watch._deal_for("4410 Example")[0] == "live"
-    assert watch._deal_for("4410 Example", "dead")[0] == "dead"               # an exact key wins
+    assert watch._deal_for("4410 Example", "live")[0] == "live"               # an exact key wins
+    assert watch._deal_for("4410 Example", "dead")[:2] == (None, None)        # v8.2.16: a key on a DEAD row fails closed
     monkeypatch.setattr(dl, "doc", lambda: {"deals": {"a": GUARDED, "b": dict(GUARDED)}})
-    assert watch._deal_for("4410 Example") == (None, None)                    # two live matches stay ambiguous
+    assert watch._deal_for("4410 Example")[:2] == (None, None)                # two live matches stay ambiguous
 
 
 def test_guarded_contract_copy_states_no_deposit_and_one_closing_line(monkeypatch):

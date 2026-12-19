@@ -3769,6 +3769,20 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   report the watched deal missing). On a verified-facts-only deal `contract_blast.urgency_line` / `urgency_short` state no deposit term and
   no second closing line when the verified lines already name the closing, `email_body` never doubles the period, and `sms_body` sends the
   verified lines (never the v7.8 "asking $X" pitch).
+- **v8.2.16 no first-come terms, fail-closed watch key, commitment-only buyers, 2026-12-19** (`tests/test_v8216_first_come_and_buyer_commitment.py`;
+  older fixtures pinned by conftest `_pre_v8216_defaults`). Operator: "We have not authorized a first-come-first-served commitment" and "Hamilton
+  must never display a secured buyer solely because someone confirmed a confidentiality or introduction condition".
+  - A verified-facts-only deal gets no urgency paragraph at all (`contract_blast.GUARDED_NO_URGENCY`): no walk window, no "first signed assignment
+    takes it"; its own verified lines carry the closing. `verified_copy.BANNED` adds `first_come` ("first come", "first (signed) assignment",
+    "first buyer ... takes / wins", "whoever ... first"), so any automated e-mail or text naming a guarded deal with that wording is refused at send.
+    Unguarded signed deals keep the v7.5 paragraph.
+  - `deal_watch`: a configured `key` never falls back to a street match; a key on a DEAD / closed row, a title or paperwork record, a street without
+    the match words, or (with `"contract": true`) an unsigned record is reported as `deal:<label>:key_invalid:<why>` and not watched.
+  - Buyers are reported in three counts (`deal_watch.buyer_status`): non-circumvention confirmations only, written price commitments, commitments
+    with proof of funds; only the last is `secured`. Inside 72 h of the deadline with nothing secured: `deal:<label>:no-committed-buyer`.
+  - `buyer_targets.confirmed_buyer` (`CONFIRMED_NEEDS_COMMITMENT`) needs a confirmed buyer WITH a committed price (or a closed deal): a "Confirmed"
+    alone, or the BUYER_MATCHED / WALKTHROUGH_BOOKED stage it can set, no longer ends a buyer hunt or drops a deal from the digest's list, which now
+    reads "Deals without a committed buyer".
 - **No placeholders, mock data or TODO stubs in shipped code.** Every scraper is tested live from
   the terminal before it is called done. Parsers have pytest tests against saved real HTML/JSON
   fixtures in `tests/fixtures/`.

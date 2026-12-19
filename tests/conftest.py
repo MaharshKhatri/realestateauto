@@ -1057,3 +1057,25 @@ def _pre_v8214_defaults(request):
         mp.setattr(importlib.import_module(module), name, value)
     yield
     mp.undo()
+
+
+V8216_SWITCHES: list[tuple[str, str, object]] = [
+    ("engine.buyer_targets", "CONFIRMED_NEEDS_COMMITMENT", False),
+    ("engine.contract_blast", "GUARDED_NO_URGENCY", False),
+]
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _pre_v8216_defaults(request):
+    """v8.2.16: a "Confirmed" alone is not a committed buyer, and a verified-facts-only deal carries no urgency paragraph (no walk window,
+    no first-come terms). Older fixtures keep the old readings; tests/test_v8216_* run the new rules."""
+    import importlib
+    mod_name = request.module.__name__.rpartition(".")[2]
+    if mod_name.startswith("test_v8216_"):
+        yield
+        return
+    mp = pytest.MonkeyPatch()
+    for module, name, value in V8216_SWITCHES:
+        mp.setattr(importlib.import_module(module), name, value)
+    yield
+    mp.undo()
