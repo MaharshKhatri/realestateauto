@@ -1,4 +1,4 @@
-"""v6.1 items 6 and 7: an [UNSENT-DRAFT] alert for any drafted reply still waiting after 30 minutes in reply hours, and every call the
+"""v6.1 items 6 and 7: an [UNSENT-DRAFT] alert for any drafted reply still waiting after 5 minutes in reply hours, and every call the
 operator owes stays in the daily digest until it is logged done."""
 from __future__ import annotations
 
@@ -74,15 +74,15 @@ def _approval(minutes_old: int, **over):
     auto_negotiator._na().atomic_write_json(auto_negotiator.approvals_path(), data)
 
 
-def test_an_unsent_draft_alerts_once_after_30_minutes_with_its_reason(_isolated, monkeypatch):
+def test_an_unsent_draft_alerts_once_after_5_minutes_with_its_reason(_isolated, monkeypatch):
     monkeypatch.setattr(auto_negotiator._na(), "reply_window_open", lambda now: True)
-    _approval(20)
+    _approval(4)
     assert unsent_drafts.tick(NOW)["alerted"] == 0
-    _approval(31)
+    _approval(5)
     out = unsent_drafts.tick(NOW)
     assert out == {"unsent": 1, "alerted": 1}
     kind, entity, body = _isolated[0]
-    assert kind == "UNSENT-DRAFT" and "14 Example Ave" in entity and "asks a question" in body and "--approvals send 1" in body
+    assert kind == "UNSENT-DRAFT" and "14 Example Ave" in entity and "asks a question" in body and "Review approval #1" in body
     assert unsent_drafts.tick(NOW + timedelta(minutes=10))["alerted"] == 0          # once
 
 
