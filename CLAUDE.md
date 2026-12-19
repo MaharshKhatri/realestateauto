@@ -3764,6 +3764,11 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
 
 ## Coding standards
 
+- **v8.2.15 watch match and guarded contract copy, 2026-12-19** (`tests/test_v8215_watch_and_guarded_copy.py`): `deal_watch._deal_for` takes
+  an exact deal `key` from the watch entry, else one live street match (DEAD rows skipped: a dead "Open title: <street>" row made every run
+  report the watched deal missing). On a verified-facts-only deal `contract_blast.urgency_line` / `urgency_short` state no deposit term and
+  no second closing line when the verified lines already name the closing, `email_body` never doubles the period, and `sms_body` sends the
+  verified lines (never the v7.8 "asking $X" pitch).
 - **No placeholders, mock data or TODO stubs in shipped code.** Every scraper is tested live from
   the terminal before it is called done. Parsers have pytest tests against saved real HTML/JSON
   fixtures in `tests/fixtures/`.

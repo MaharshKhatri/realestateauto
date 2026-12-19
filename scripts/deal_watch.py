@@ -12,7 +12,7 @@ Config (on the VM, never in the repository): state/watch_deals.json
      "services": ["wholesale-autopilot.service", "autonomous-sms.service"],
      "timers": ["wholesale-watchdog.timer"],
      "operator_only": ["<10-digit phone>", ...],
-     "deals": [{"match": "<street words>", "label": "<short label>", "deadline": "<ISO>", "deadline_name": "Section 3 notice",
+     "deals": [{"match": "<street words>", "key": "<optional deal key>", "label": "<short label>", "deadline": "<ISO>", "deadline_name": "Section 3 notice",
                 "verified_copy_only": true}]}
 
     python scripts/deal_watch.py --check [--dry-run] [--json]
@@ -146,11 +146,18 @@ def check_locks(cfg: dict, facts: dict) -> list[tuple[str, str]]:
     return out
 
 
-def _deal_for(match: str) -> tuple[str, dict] | tuple[None, None]:
+def _deal_for(match: str, key: str = "") -> tuple[str, dict] | tuple[None, None]:
+    """v8.2.15: an exact deal key wins; else one live (not DEAD) deal whose street holds every match word."""
     from engine import deal_ledger
+    deals = deal_ledger.doc().get("deals") or {}
+    if key and isinstance(deals.get(key), dict):
+        return key, deals[key]
     words = match.lower().split()
-    hits = [(k, d) for k, d in (deal_ledger.doc().get("deals") or {}).items()
-            if isinstance(d, dict) and all(w in str(d.get("street") or "").lower() for w in words)]
+    if not words:
+        return None, None
+    hits = [(k, d) for k, d in deals.items()
+            if isinstance(d, dict) and str(d.get("stage") or "").upper() != "DEAD"
+            and all(w in str(d.get("street") or "").lower() for w in words)]
     return hits[0] if len(hits) == 1 else (None, None)
 
 
@@ -160,7 +167,7 @@ def check_deals(cfg: dict, facts: dict, now: datetime, memo: dict) -> list[tuple
     facts["deals"] = {}
     for spec in cfg.get("deals") or []:
         label = str(spec.get("label") or "deal")
-        key, deal = _deal_for(str(spec.get("match") or ""))
+        key, deal = _deal_for(str(spec.get("match") or ""), str(spec.get("key") or ""))
         if not deal:
             out.append((f"deal:{label}:missing", f"{label}: no single deal matches the watch entry"))
             continue
