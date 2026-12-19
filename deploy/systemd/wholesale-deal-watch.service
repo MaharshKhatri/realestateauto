@@ -16,6 +16,8 @@ WorkingDirectory=@HOME@/realestateauto
 Environment=TZ=America/New_York
 Environment=PYTHONUNBUFFERED=1
 ExecStart=@HOME@/realestateauto/.venv/bin/python @HOME@/realestateauto/scripts/deal_watch.py --check
+Restart=on-failure
+RestartSec=15
 TimeoutStartSec=300
 MemoryMax=400M
 Nice=10
