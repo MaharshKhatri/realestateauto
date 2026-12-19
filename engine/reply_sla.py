@@ -130,8 +130,12 @@ def sms_tick(now: datetime, *, emit: Any = None, ledger: Any = None, db_path: Pa
     done = desk_state.read(redraft_file, {}) or {}
     doc = _load()
     missed = 0
+    from engine import sms_approval
+    waiting = sms_approval.pending_phones(path.parent)          # v8.2.14: a drafted answer waits for the operator
     for row in _sms_pending(path, now):
         key = f"{row['provider']}:{row['event_id']}"
+        if row["from_phone"] in waiting:
+            continue
         text = str(row.get("text") or "")
         if key in doc["sms_missed"] or sms_gateway.classify_inbound_text(text) in {"stop", "start"} or deal_ledger.binding_request(text):
             continue

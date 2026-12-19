@@ -46,6 +46,8 @@ IMMEDIATE = {
     "BUYER-CONFIRMED": "BUYER-CONFIRMED",   # v6.8: a buyer replied "Confirmed" on a deal
     "PACKET-NEEDED": "PACKET-NEEDED",       # v7.4: a confirmed buyer texted an e-mail and the packet could not be sent by itself
     "LISTING-STATUS": "LISTING-STATUS",     # v7.4: a warm deal's listing now reads sold / pending / off market (listing APIs)
+    "DEAL-WATCH": "DEAL-WATCH",             # v8.2.14: the read-only weekend watch found something new (services, approvals, locks, deadlines)
+    "SMS-APPROVAL": "APPROVE-REPLY",        # v8.2.14: an automated text was drafted and held for the operator's approval
     "INSPECTION-CLOCK": "INSPECTION-CLOCK", # v6.8: an accepted deal has no escrow on file (no inspection deadline running)               # v6.8: a refusal class blocked reply drafts 3+ times in 24 h (counts only)
 }
 ROUTINE = {"DEAL-REPLY", "PARTNER-REPLY", "CALL-NOW", "REVIEW", "TELNYX_10DLC_APPROVED",
@@ -56,7 +58,7 @@ TYPES = frozenset(IMMEDIATE) | ROUTINE
 # listed in the next [DESK-DIGEST] ("HELD ALERTS"). Money, contract, call-now and system-critical alerts are never throttled.
 THROTTLED = frozenset({"SUPPLY-LOW", "SLA-MISS", "BUYER-COVERAGE", "UNSENT-DRAFT", "BUYER-HUNT", "UNANSWERED", "SELF-HEAL",
                        "UNDER-CAPACITY", "BUYER-SLA", "INSPECTION-CLOCK", "SMS-STUCK", "AI-BUDGET", "DRAFT-PARKED", "POF-REQUEST",
-                       "SMS-STRIKES", "BUYER-CONFIRMED", "AUTO-LOI", "CALL-LOG", "LISTING-STATUS"})
+                       "SMS-STRIKES", "BUYER-CONFIRMED", "AUTO-LOI", "CALL-LOG", "LISTING-STATUS", "SMS-APPROVAL"})
 THROTTLE_HOURS = float(os.environ.get("ALERT_THROTTLE_HOURS", "6") or 6)
 HELD_SCHEMA = "CREATE TABLE IF NOT EXISTS held(kind TEXT, entity TEXT, at TEXT);"
 SCHEMA = """CREATE TABLE IF NOT EXISTS alerts(kind TEXT,entity TEXT,digest TEXT,status TEXT,

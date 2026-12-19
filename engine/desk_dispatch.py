@@ -161,7 +161,8 @@ RETIRE_UNSENDABLE = True    # v7.0c: a buyer pitch that can never go leaves the 
 # Skip codes that will not change by waiting: the buyer is outside this deal's box or list, the address is dead / risky / stopped, or the
 # person is past the unanswered-touch cap. A cap / gap / quiet-hours / daily-limit skip stays pending (it clears by itself).
 PERMANENT_SKIPS = frozenset({"not_on_deal_buyer_list", "withdrawn", "buy_box_mismatch", "risky_address", "dead_domain", "stop_list",
-                             "conversation:cold_cap", "conversation:annoyed", "conversation:warm_done", "hand_handled"})
+                             "conversation:cold_cap", "conversation:annoyed", "conversation:warm_done", "hand_handled",
+                             "unverified_claims"})
 
 
 # v7.3c: buyer pitches retired before the v7.3b hunt unlock (verified buyers on a hunting deal: per-deal cold cap, looser box, greeting
@@ -547,6 +548,10 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False, hunting_only
         if (outreach_policy.cold_error(subject,body) if cold else outreach_policy.copy_error(body + "\n" + subject)) or na.suppression_reason(dest, now):
             if cold:
                 note_skip(key, aid, "copy_or_stop_list", now)
+            continue
+        from engine import verified_copy                              # v8.2.14: a verified-facts-only deal's copy states only verified facts
+        if not seller and verified_copy.problems(body + "\n" + subject, d):
+            retire(key, aid, "unverified_claims", now)         # stale copy is never replayed: a fresh pitch is written from the record
             continue
         if thread.get("message_id") and any(r.get("in_reply_to") == thread["message_id"] and
               r.get("kind") == "reply" and r.get("status") == "sent" for r in state.get("sends", [])):

@@ -1,0 +1,23 @@
+[Unit]
+StartLimitIntervalSec=600
+StartLimitBurst=3
+Description=Read-only weekend deal watch (services, approval backlog, unanswered inbound, stop lists, operator-only locks, deadlines)
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=@HOME@/realestateauto/data/CLOUD_ACTIVE
+ConditionPathExists=!@HOME@/realestateauto/data/MAC_ACTIVE
+ConditionPathExists=@HOME@/realestateauto/.env
+ConditionPathExists=@HOME@/realestateauto/state/watch_deals.json
+
+[Service]
+Type=oneshot
+User=@USER@
+WorkingDirectory=@HOME@/realestateauto
+Environment=TZ=America/New_York
+Environment=PYTHONUNBUFFERED=1
+ExecStart=@HOME@/realestateauto/.venv/bin/python @HOME@/realestateauto/scripts/deal_watch.py --check
+TimeoutStartSec=300
+MemoryMax=400M
+Nice=10
+NoNewPrivileges=true
+SyslogIdentifier=wholesale-deal-watch

@@ -2022,6 +2022,10 @@ def _handle(gateway, envelope, trace):
             trace["why"] = f"the text was refused at send time ({str(exc)[:80]}); [SMS-STUCK] sent to the operator"
             return
         trace.update(body=body if status in {"sent", "queued", "accepted", "delivered", "sending"} else "", why=f"send {status}")
+        if status == "held_approval":                              # v8.2.14: approval-only texts
+            trace.update(body=body, why=f"draft held for your approval (python -m engine.sms_approval --send {provider_id or ''}): "
+                                       "nothing was sent")
+            return
         if status != "sent" or not reply.deal_id:
             return
         if getattr(reply, "nudge", False):

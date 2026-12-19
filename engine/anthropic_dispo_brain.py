@@ -692,6 +692,9 @@ def teaser_details(deal, price):
     """The address-free description a buyer teaser carries: market, size, occupancy, condition words and a rounded price band."""
     from engine import photo_packer
     deal = ledger.apply_canonical_deal_facts(dict(deal or {}))
+    from engine import verified_copy
+    if verified_copy.guarded(deal):                     # v8.2.14: a verified-facts-only deal states its verified lines and nothing else
+        return " ".join([photo_packer.market_label(deal) + ":", *verified_copy.marketing_lines(deal)])
     facts = deal.get("facts") or {}
     is_uc = deal.get("stage") == "UNDER_CONTRACT" or bool(deal.get("contract_executed"))
     if photo_packer.HIDE_UNCONTRACTED_SPECS_V78 and not is_uc:
@@ -942,6 +945,12 @@ def reply_teaser_body(deal, price):
         return fls.buy_box_teaser({"state": state, "market": photo_packer.market_label(deal), "product": product, "deal": live,
                                    "unit": "2-4 unit building" if _product(deal) == "2-4 unit" else "single-family house",
                                    "beds": deal.get("beds"), "baths": deal.get("baths"), "sqft": deal.get("sqft")})
+    from engine import verified_copy
+    if verified_copy.guarded(deal):                     # v8.2.14: verified lines only, no size, rent or HUD figure
+        return (f"Hi there,\n\nI'm looking for the right buyer for an as-is deal in {photo_packer.market_label(deal)}. "
+                + " ".join(verified_copy.marketing_lines(deal)) + " "
+                'Reply "Confirmed" if you will work through Khatri Acquisitions and will not contact the seller or listing agent directly. '
+                "I can then share the address and details.\n\n" + teaser_footer())
     size = []
     if re.fullmatch(r"\d(?:\.\d)?", str(deal.get("beds") or "")):
         size.append(f"{deal['beds']} beds")

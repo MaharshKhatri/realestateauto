@@ -1033,3 +1033,27 @@ def _pre_v8213_defaults(request):
         mp.setattr(importlib.import_module(module), name, value)
     yield
     mp.undo()
+
+
+V8214_SWITCHES: list[tuple[str, str, object]] = [
+    ("engine.send_lockdown", "STOP_AT_DISPATCH", False),
+    ("engine.verified_copy", "ENABLED", False),
+    ("engine.deal_ledger", "VERIFIED_FACTS_OUT", False),
+    ("engine.sms_approval", "ENABLED", False),
+]
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _pre_v8214_defaults(request):
+    """v8.2.14: automated texts wait for the operator's approval, guarded deals carry verified facts only, and the stop list is
+    re-read at dispatch for every e-mail. Older fixtures send texts by themselves; tests/test_v8214_* run the new rules."""
+    import importlib
+    mod_name = request.module.__name__.rpartition(".")[2]
+    if mod_name.startswith("test_v8214_"):
+        yield
+        return
+    mp = pytest.MonkeyPatch()
+    for module, name, value in V8214_SWITCHES:
+        mp.setattr(importlib.import_module(module), name, value)
+    yield
+    mp.undo()

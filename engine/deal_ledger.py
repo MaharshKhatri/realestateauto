@@ -832,6 +832,8 @@ def apply_canonical_deal_facts(deal: dict[str, Any]) -> dict[str, Any]:
     out["teaser"] = spec["teaser"]
     if CANONICAL_FIGURES_OUT:
         _scrub_unverified_figures(out)
+    if VERIFIED_FACTS_OUT:
+        _scrub_unverified_facts(out)
     return out
 
 
@@ -856,6 +858,30 @@ def _scrub_unverified_figures(out: dict[str, Any]) -> None:
 
 def figures_unverified(deal: Any) -> bool:
     return bool(isinstance(deal, dict) and deal.get("figures_unverified"))
+
+
+# v8.2.14 (operator 2026-12-18: "Remove unsupported ARV, rehab, occupancy, rental income, yield, Section 8, bedroom, access and deposit
+# assumptions from future generation"): beds / baths / sq ft, HUD / SAFMR rents, a monthly rent and occupancy written into the locked spec
+# were never verified either. The copy apply_canonical_deal_facts returns now has them removed (stored ones too) and `verified_copy_only`
+# set: builders fall back to the price, "as-is" and the deal's own `verified_lines`, and engine/verified_copy.py refuses any outgoing text
+# about that deal that still names one of those claims. VERIFIED_FACTS_OUT off = v8.2.13.
+VERIFIED_FACTS_OUT = True
+_UNVERIFIED_FACT_KEYS = ("beds", "baths", "sqft", "hud_fmr", "hud_safmr_by_br", "hud", "monthly_rent", "rent", "occupancy", "occupied",
+                         "vacant", "tenant", "section8", "yield", "cap_rate", "access", "lockbox", "emd", "deposit")
+
+
+def _scrub_unverified_facts(out: dict[str, Any]) -> None:
+    for key in _UNVERIFIED_FACT_KEYS:
+        out.pop(key, None)
+    for part in ("facts", "underwriting"):
+        if isinstance(out.get(part), dict):
+            out[part] = {k: v for k, v in out[part].items() if k not in _UNVERIFIED_FACT_KEYS}
+    out.pop("teaser", None)
+    out["verified_copy_only"] = True
+
+
+def verified_copy_only(deal: Any) -> bool:
+    return bool(isinstance(deal, dict) and (deal.get("verified_copy_only") or (VERIFIED_FACTS_OUT and deal.get("figures_unverified"))))
 
 
 # v8.2.13 (2026-12-18): a seller message moves a deal one documented step at a time. Dec 18: "the seller will accept $71,000 ... not in the

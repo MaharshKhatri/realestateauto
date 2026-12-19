@@ -321,6 +321,9 @@ def build_launch_pack(deal: dict[str, Any], *, deal_key: str = "", now: datetime
     """Build complete multi-channel dispo launch pack for one UNDER_CONTRACT deal and optionally save .json + .md."""
     now = now or datetime.now(timezone.utc)
     deal = deal_ledger.apply_canonical_deal_facts(dict(deal or {}))
+    from engine import verified_copy
+    if verified_copy.guarded(deal):                     # v8.2.14: no generated sheet (ARV / rehab / HUD / specs) for a verified-facts-only deal
+        return {"generated_at": now.isoformat(), "deal_key": deal_key, "skipped": "verified_copy_only", "files": {}}
     city = str(deal.get("city") or "Columbus").strip()
     state = str(deal.get("state") or "OH").strip().upper()
     zip_code = str(deal.get("zip") or "").strip()
@@ -554,6 +557,9 @@ def ensure_launch_pack(deal_key: str, deal: dict[str, Any], *, now: datetime | N
     if not ENABLED or not deal:
         return None
     if str(deal.get("stage") or "").upper() != "UNDER_CONTRACT" and not deal.get("contract_executed"):
+        return None
+    from engine import verified_copy
+    if verified_copy.guarded(deal_ledger.apply_canonical_deal_facts(dict(deal))):
         return None
     slug = deal_slug(deal, deal_key)
     out = dispo_dir() / f"{slug}_launch_pack.json"

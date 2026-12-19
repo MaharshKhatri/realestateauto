@@ -3736,6 +3736,31 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   figures into buyer copy (`CANONICAL_FIGURES_OUT`, `figures_unverified`, `tests/test_v8213_unverified_figures.py`):
   `apply_canonical_deal_facts` returns a copy without ARV, rehab, their bands, the rehab tier or the teaser, so contract texts, packets and
   dispo launch pages state the price, layout and HUD rent only.
+- **v8.2.14 texts wait for approval, verified facts only, weekend watch, 2026-12-19** (`tests/test_v8214_approval_and_verified.py`; older
+  fixtures pinned by conftest `_pre_v8214_defaults` / `V8214_SWITCHES`). Operator directive of Dec 18: automated e-mail AND SMS replies
+  approval-only, stop re-checked right before every send, no unsupported facts in a guarded deal's marketing.
+  - **SMS approval-only** (`engine/sms_approval.py`, env `SMS_APPROVAL_ONLY`, default on): every non-operator text reaching
+    `SMSGateway.send_sms` is stored in `state/sms_approvals.json` (id = hash of key + phone; idempotent; a newer draft to the same phone
+    supersedes the older; a sent / rejected draft is never reopened) and raises `SMSApprovalHeld`, after the seller lock and before Telnyx.
+    The outbox marks the row `held_approval` (never retried), the redraft sweep and the reply SLA skip phones with a pending draft, and
+    each new draft sends one throttled `[APPROVE-REPLY]` alert (kind SMS-APPROVAL). `python -m engine.sms_approval --list | --show ID |
+    --send ID [--dry-run] | --reject ID`: `--send` re-checks the seller / operator-only locks and the verified-copy guard, then goes through
+    `scripts/sms_send.py` (every gate). Operator keys (`op-` / `correction-`) are not held.
+  - **Stop at dispatch** (`send_lockdown.STOP_AT_DISPATCH`, `stop_reason`): `email_block` re-reads the global stop list (state + DNC book,
+    `dnc_hit` spellings) before SMTP for every external e-mail, the operator's own included; an unreadable list refuses (fail closed).
+  - **Verified facts only** (`engine/verified_copy.py`, env `VERIFIED_COPY`; deal flag `verified_copy_only`): a guarded deal's outbound
+    copy may not state ARV, rehab, occupancy, rent, yield, Section 8, bedrooms / size, access or deposit claims, a price
+    range, or any dollar figure other than its one buyer price (`price_problem`). Checked at SMTP
+    (`smtp_block`), at the SMS gateway (`SMSUnverifiedCopy`), in `desk_dispatch` (pitches retired `unverified_claims`) and before staging
+    (`anthropic_dispo_brain` uses `marketing_lines`: the price "total cash, as-is" plus the deal's own `verified_lines`; `dispo_launch`
+    builds no launch pack). `deal_ledger._scrub_unverified_facts` (`VERIFIED_FACTS_OUT`) drops those facts from the canonical copy. An
+    unreadable ledger refuses text that names a guarded street.
+  - **Weekend watch** (`scripts/deal_watch.py`, `wholesale-deal-watch.timer` every 15 minutes; config `state/watch_deals.json` with
+    `until`, `services`, `operator_only` and `deals`): read-only; it sends nothing to anyone but the operator. It checks services, pending
+    e-mail / SMS approvals, the unanswered count and its age, overdue inbound texts, that every operator-only phone is still refused and
+    the stop list reads, and per watched deal: one street match, the guard on, stale-copy actions, a new automated send, and deadline
+    warnings at 72 / 48 / 24 / 6 hours (the tightest that applies). One `[DEAL-WATCH]` alert per new problem, again after 6 hours; a failed
+    alert is retried next run; it goes quiet after `until`. Status `state/deal_watch_status.json`; `--check --dry-run` prints only.
 
 ## Coding standards
 

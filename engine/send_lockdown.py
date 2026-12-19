@@ -155,12 +155,40 @@ def recipients(msg: Any) -> list[str]:
     return [a.lower() for _n, a in email.utils.getaddresses(heads) if "@" in a]
 
 
-def email_block(addrs: list[str], *, primary: bool) -> str:
-    """The reason an automated e-mail to these addresses is refused, "" when it may go."""
-    if operator_active():
+# v8.2.14 (operator 2026-12-18: "Check STOP immediately before every potential send. Missing or damaged suppression records must fail
+# closed."): every outside recipient of every e-mail, the operator's own sends included, is checked against the global do-not-contact list
+# (state + the hand-kept file, @domain entries, Gmail dot / +tag spellings) read fresh from disk right before SMTP. A damaged list refuses.
+STOP_AT_DISPATCH = _on("STOP_AT_DISPATCH")
+
+
+def stop_reason(addrs: list[str]) -> str:
+    """Why an e-mail to these outside addresses may not go because of a stop request ("" = none). Fail closed."""
+    if not STOP_AT_DISPATCH:
         return ""
+    addrs = [str(a).strip().lower() for a in addrs if a and "@" in str(a)]
+    if not addrs:
+        return ""
+    try:
+        from engine.auto_negotiator import _na
+        na = _na()
+        disk = na.load_state()
+        listed = {str(e).strip().lower() for e in disk.get("do_not_contact") or []} | na.load_dnc()
+    except Exception as exc:                                           # noqa: BLE001 - an unreadable stop list is a refusal
+        return f"stop list unreadable ({type(exc).__name__}): refusing (fail closed)"
+    if any(na.dnc_hit(a, listed) for a in addrs):
+        return "on the do-not-contact list (stop request): nothing is sent, the operator's own sends included"
+    return ""
+
+
+def email_block(addrs: list[str], *, primary: bool) -> str:
+    """The reason an automated e-mail to these addresses is refused, "" when it may go. v8.2.14: a stop request refuses every e-mail,
+    the operator's own included."""
     outside = [a for a in addrs if a and a.lower() not in _internal()]
     if not outside:
+        return ""
+    if why := stop_reason(outside):
+        return why
+    if operator_active():
         return ""
     if primary and primary_lock():
         return "primary mailbox: automated external sends are locked (operator only)"
@@ -174,8 +202,24 @@ def email_block(addrs: list[str], *, primary: bool) -> str:
     return ""
 
 
+def message_text(msg: Any) -> str:
+    """The subject and every text/plain part of an e-mail (attachments ignored)."""
+    out = [str(msg.get("Subject") or "")]
+    with contextlib.suppress(Exception):
+        for part in (msg.walk() if msg.is_multipart() else [msg]):
+            if part.get_content_type() == "text/plain" and not part.get_filename():
+                out.append(str(part.get_content()))
+    return "\n".join(out)
+
+
 def smtp_block(msg: Any, *, primary: bool) -> str:
-    return email_block(recipients(msg), primary=primary)
+    addrs = recipients(msg)
+    if why := email_block(addrs, primary=primary):
+        return why
+    if operator_active() or not [a for a in addrs if a and a.lower() not in _internal()]:
+        return ""
+    from engine import verified_copy                           # v8.2.14: a verified-facts-only deal's copy carries no unsupported claim
+    return verified_copy.text_block(message_text(msg))
 
 
 def sms_block(phone: Any, key: str = "") -> str:
