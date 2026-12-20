@@ -22,7 +22,10 @@ import re
 import sys
 from collections import Counter
 from pathlib import Path
+from datetime import datetime, timezone
 from typing import Any, Callable, Sequence
+
+from engine import contact_evidence as ce
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -68,6 +71,46 @@ def classify(why: tuple[str, str] | None) -> str:
     return "permanent_other" if kind == "permanent" else "hold_other"
 
 
+def _when(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def load_contact_evidence(path: Path, *, now: datetime | None = None) -> dict[str, dict[str, Any]]:
+    """address -> contact_evidence classification, from evidence the desk already holds. Nothing is fetched or verified here."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("contact evidence file must be an object of address -> evidence")
+    when = now or datetime.now(timezone.utc)
+    out: dict[str, dict[str, Any]] = {}
+    for address, row in data.items():
+        if not isinstance(row, dict):
+            raise ValueError("each contact evidence entry must be an object")
+        sources = [ce.EvidenceSource(kind=str(s.get("kind") or "other"), url=str(s.get("url") or ""),
+                                     name=str(s.get("name") or ""), email=str(s.get("email") or ""),
+                                     observed_at=_when(s.get("observed_at")), published_contact=bool(s.get("published_contact")))
+                   for s in (row.get("sources") or []) if isinstance(s, dict)]
+        v = row.get("verification") if isinstance(row.get("verification"), dict) else None
+        verification = (ce.VerificationEvidence(verdict=str(v.get("verdict") or ""), provider=str(v.get("provider") or ""),
+                                                checked_at=_when(v.get("checked_at")), raw=str(v.get("raw") or ""),
+                                                mx_present=v.get("mx_present")) if v else None)
+        c = row.get("correspondence") if isinstance(row.get("correspondence"), dict) else None
+        correspondence = (ce.Correspondence(last_success_at=_when(c.get("last_success_at")), messages=int(c.get("messages") or 0),
+                                            mailbox=str(c.get("mailbox") or "")) if c else None)
+        out[str(address).strip().lower()] = ce.classify(address, sources=sources, verification=verification,
+                                                        correspondence=correspondence, suppressed=bool(row.get("suppressed")),
+                                                        now=when).as_dict()
+    return out
+
+
 def load_items(path: Path) -> list[dict[str, Any]]:
     """The queue's items, read-only. A file of any other shape raises ValueError instead of being interpreted."""
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -82,7 +125,8 @@ def load_items(path: Path) -> list[dict[str, Any]]:
 
 
 def explain(items: list[dict[str, Any]], *, track: str = "deals",
-            checker: Callable[[list[dict[str, Any]]], list[tuple[dict[str, Any], tuple[str, str] | None]]] | None = None) -> dict[str, Any]:
+            checker: Callable[[list[dict[str, Any]]], list[tuple[dict[str, Any], tuple[str, str] | None]]] | None = None,
+            contacts: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
     """Group the sender's own refusals for these items. Read-only: ``check_items(..., live=False)`` uses no mailbox and no DNS.
     ``checker`` exists for tests: it returns the same (item, refusal) pairs without touching the sender at all."""
     checked = (checker or (lambda its: _fls().check_items(its, track=track, live=False)))(items)
@@ -97,9 +141,13 @@ def explain(items: list[dict[str, Any]], *, track: str = "deals",
         reason = "" if why is None else str(why[1])
         reasons[reason] += 1
         if bucket != "freshness_hold":
-            blocked.append({"id": item.get("id") or "", "street": item.get("street") or item.get("address") or "",
-                            "state": item.get("state") or "", "bucket": bucket,
-                            "kind": "" if why is None else why[0], "reason": reason})
+            entry = {"id": item.get("id") or "", "street": item.get("street") or item.get("address") or "",
+                     "state": item.get("state") or "", "bucket": bucket,
+                     "kind": "" if why is None else why[0], "reason": reason}
+            address = str(item.get("to") or "").strip().lower()
+            if contacts and address in contacts:
+                entry["contact_evidence"] = contacts[address]
+            blocked.append(entry)
     return {"track": track, "total": len(checked), "buckets": dict(sorted(buckets.items())),
             "reasons": dict(sorted(reasons.items())), "non_freshness_ineligible": blocked,
             "eligible": buckets["eligible"] + buckets["eligible_soft_hold"]}
@@ -109,6 +157,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Read-only: why each queued lead is or is not eligible for a cold send.")
     ap.add_argument("--queue", required=True, help="queue JSON file (read only)")
     ap.add_argument("--track", choices=("deals", "partners"), default="deals")
+    ap.add_argument("--evidence", default="", help="optional JSON of address -> contact evidence (read only; no network)")
     ap.add_argument("--json", action="store_true", help="print the report as JSON")
     args = ap.parse_args(argv)
     try:
@@ -116,7 +165,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"cannot read queue {args.queue}: {exc}", file=sys.stderr)
         return 2
-    report = explain(items, track=args.track)
+    contacts = None
+    if args.evidence:
+        try:
+            contacts = load_contact_evidence(Path(args.evidence))
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            print(f"cannot read contact evidence {args.evidence}: {exc}", file=sys.stderr)
+            return 2
+    report = explain(items, track=args.track, contacts=contacts)
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
         return 0
@@ -126,7 +182,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if report["non_freshness_ineligible"]:
         print("\nnot eligible for a reason other than listing freshness:")
         for row in report["non_freshness_ineligible"]:
-            print(f"  {row['id'] or row['street']} [{row['bucket']}] {row['reason']}")
+            evidence = row.get("contact_evidence") or {}
+            extra = f" | contact: {evidence.get('category')} ({evidence.get('mailbox_deliverability')})" if evidence else ""
+            print(f"  {row['id'] or row['street']} [{row['bucket']}] {row['reason']}{extra}")
     return 0
 
 

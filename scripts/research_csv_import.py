@@ -39,6 +39,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from engine import contact_evidence as ce   # noqa: E402  (classification only: no network, no verification, no send)
+
 MAX_RECORDS = 200                       # engine/routine_ingest.MAX_ITEMS: one message never adds more than this
 SOURCES = ("gemini", "qwen", "manus")
 # The queue's own freshness window is engine/national_autopilot.FRESHNESS_MAX_AGE_HOURS (72h): research older than that cannot be
@@ -96,8 +98,6 @@ _BUYER_ALIASES = {
     "notes": "notes", "comments": "notes", "description": "notes",
 }
 _NUM = re.compile(r"^\$?\s*(-?\d[\d,]*(?:\.\d+)?)\s*([km])?$", re.IGNORECASE)
-# The scout schema's own address shape (scripts/ingest_scout_batch.EMAIL_RE): this converter checks syntax only and never claims deliverability.
-_EMAIL_RE = re.compile(r"^[^@\s,;<>]+@[^@\s,;<>]+\.[^@\s,;<>]+$")
 _URL_KEYS = ("source_url",)
 
 
@@ -109,9 +109,13 @@ class StagedRecord:
     source: str
     data: dict[str, Any]
     reasons: list[str] = field(default_factory=list)
+    evidence: dict[str, Any] | None = None          # contact_evidence classification, when the record carried a contact
 
     def as_dict(self) -> dict[str, Any]:
-        return {"kind": self.kind, "row": self.row, "source": self.source, "reasons": list(self.reasons), "data": self.data}
+        out = {"kind": self.kind, "row": self.row, "source": self.source, "reasons": list(self.reasons), "data": self.data}
+        if self.evidence is not None:
+            out["evidence"] = self.evidence
+        return out
 
 
 @dataclass
@@ -122,6 +126,7 @@ class ImportResult:
     warnings: list[str] = field(default_factory=list)
     counts: dict[str, int] = field(default_factory=dict)
     per_source: dict[str, dict[str, int]] = field(default_factory=dict)
+    evidence_counts: dict[str, int] = field(default_factory=dict)
 
     def payloads(self) -> dict[str, Any]:
         out: dict[str, Any] = {}
@@ -140,6 +145,7 @@ class ImportResult:
                 reasons[r] = reasons.get(r, 0) + 1
         return {"counts": dict(sorted(self.counts.items())), "per_source": {k: dict(sorted(v.items()))
                                                                           for k, v in sorted(self.per_source.items())},
+                "contact_evidence": dict(sorted(self.evidence_counts.items())),
                 "staged_reasons": dict(sorted(reasons.items())), "warnings": list(self.warnings)}
 
 
@@ -242,8 +248,11 @@ def _phone_digits(value: Any) -> str:
     return re.sub(r"\D", "", str(value or ""))
 
 
-def _email_problem(value: Any) -> str | None:
-    return None if _EMAIL_RE.match(str(value or "").strip()) else "the address is not one local@domain address"
+def _email_check(value: Any) -> tuple[str | None, dict[str, Any]]:
+    """(fixed problem, contact_evidence classification). Syntax and domain only: no source is supplied, so this never claims delivery."""
+    assessment = ce.classify(value)
+    problem = ce.syntax_problem(value) or ce.domain_problem(ce.domain_of(value))
+    return problem, assessment.as_dict()
 
 
 def _clean(value: Any) -> str:
@@ -290,9 +299,11 @@ def _deal(rec: dict[str, Any], *, row: int, source: str, now: datetime) -> tuple
     for key in ("mls_number", "agent_name", "agent_phone", "notes", "price_band"):
         if _clean(rec.get(key)):
             item[key] = _clean(rec[key])
+    evidence: dict[str, Any] | None = None
     if _clean(rec.get("agent_email")):
         email = str(rec["agent_email"]).strip().lower()
-        problem = _email_problem(email)
+        problem, assessment = _email_check(email)
+        evidence = assessment
         if problem:
             reasons.append(f"invalid identifier: agent e-mail ({problem})")
         else:
@@ -350,7 +361,7 @@ def _deal(rec: dict[str, Any], *, row: int, source: str, now: datetime) -> tuple
         warnings.append(f"row {row}: dropped {key}: this import never asserts listing status, verification or eligibility")
         rec.pop(key, None)
     if reasons:
-        return None, StagedRecord("deal", row, source, item, reasons), warnings
+        return None, StagedRecord("deal", row, source, item, reasons, evidence), warnings
     return item, None, warnings
 
 
@@ -365,8 +376,10 @@ def _buyer(rec: dict[str, Any], *, row: int, source: str) -> tuple[dict[str, Any
     if _clean(rec.get("org")):
         item["org"] = _clean(rec["org"])
     email = str(rec.get("email") or "").strip().lower()
+    evidence: dict[str, Any] | None = None
     if email:
-        problem = _email_problem(email)
+        problem, assessment = _email_check(email)
+        evidence = assessment
         if problem:
             reasons.append(f"invalid identifier: e-mail ({problem})")
         else:
@@ -414,7 +427,7 @@ def _buyer(rec: dict[str, Any], *, row: int, source: str) -> tuple[dict[str, Any
         warnings.append(f"row {row}: dropped {key}: this import never asserts listing status, verification or eligibility")
         rec.pop(key, None)
     if reasons:
-        return None, StagedRecord("buyer", row, source, item, reasons), warnings
+        return None, StagedRecord("buyer", row, source, item, reasons, evidence), warnings
     return item, None, warnings
 
 
@@ -522,9 +535,19 @@ def convert(rows: Iterable[tuple[int, dict[str, Any]]], *, kind: str = "auto", s
             bucket["deals" if target == "deal" else "buyers"] += 1
         for row, src, item in kept[max(0, max_records):]:
             result.staging.append(StagedRecord(target, row, src, item, [f"over the {max_records}-record ROUTINE limit"]))
+    for kind, rows in (("deal", result.leads), ("buyer", result.buyers)):
+        for row in rows:
+            address = row.get("agent_email") if kind == "deal" else row.get("email")
+            if address:
+                category = ce.classify(address).category
+                result.evidence_counts[category] = result.evidence_counts.get(category, 0) + 1
     for s in result.staging:
         bucket = result.per_source.setdefault(s.source or "unknown", {"deals": 0, "buyers": 0, "staged": 0})
         bucket["staged"] += 1
+        if s.evidence:
+            category = str(s.evidence.get("category") or "")
+            if category:
+                result.evidence_counts[category] = result.evidence_counts.get(category, 0) + 1
     result.counts = {"accepted": len(result.leads) + len(result.buyers), "leads": len(result.leads),
                      "buyers": len(result.buyers), "staged": len(result.staging), "warnings": len(result.warnings)}
     return result
