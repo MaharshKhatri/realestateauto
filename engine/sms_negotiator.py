@@ -435,7 +435,8 @@ def _buyer_fact_snippet(deal: dict[str, Any], text: str) -> str:
             parts.append(f"ARV sits around ${int(arv):,}")
     if re.search(r"(?i)\b(?:rent|rental|tenant|lease|occupied|vacant)\b", text):
         rent = deal_underwriting.amount(facts.get("monthly_rent"))
-        occ = str(facts.get("occupancy") or "").strip()
+        from engine import property_record                                # v8.2.11: verified occupancy only
+        occ = property_record.buyer_occupancy(deal)
         if rent:
             parts.append(f"rent around ${int(rent):,}/mo")
         elif occ:
@@ -811,8 +812,8 @@ def under_contract_buyer_pitch(deal, *, urgent: str = "", terms: bool = True) ->
         rehab_tier = f"{rehab_tier} (${int(rehab // 1000)}k)"
     elif rehab:
         rehab_tier = f"${int(rehab // 1000)}k rehab"
-    else:
-        rehab_tier = rehab_tier or "light-med rehab"
+    elif not ledger.figures_unverified(deal):
+        rehab_tier = rehab_tier or "light-med rehab"            # v8.2.13: an unverified deal states no rehab claim at all
     hud = uw.get("hud") if isinstance(uw.get("hud"), dict) else {}
     rents = hud.get("rents") if isinstance(hud.get("rents"), dict) else {}
     br_key = str(int(float(deal["beds"]))) if str(deal.get("beds") or "").replace(".", "", 1).isdigit() else "3"
@@ -869,7 +870,8 @@ def _teaser(deal):
             details.append(f"around {brain.price_band(value)}")
         return ", ".join(details)
     beds = str(deal.get("beds") or "")
-    condition = str(deal.get("facts", {}).get("occupancy") or "").lower()
+    from engine import property_record                                    # v8.2.11: verified occupancy only
+    condition = property_record.buyer_occupancy(deal)
     details = [market]
     if beds.isdigit() and 0 < int(beds) <= 20:
         details.append(f"{beds} beds")
@@ -2020,6 +2022,10 @@ def _handle(gateway, envelope, trace):
             trace["why"] = f"the text was refused at send time ({str(exc)[:80]}); [SMS-STUCK] sent to the operator"
             return
         trace.update(body=body if status in {"sent", "queued", "accepted", "delivered", "sending"} else "", why=f"send {status}")
+        if status == "held_approval":                              # v8.2.14: approval-only texts
+            trace.update(body=body, why=f"draft held for your approval (python -m engine.sms_approval --send {provider_id or ''}): "
+                                       "nothing was sent")
+            return
         if status != "sent" or not reply.deal_id:
             return
         if getattr(reply, "nudge", False):

@@ -7,6 +7,7 @@ consent hook (someone who asks us to text them is marked SMS-permitted; a number
 from __future__ import annotations
 
 import json
+import os
 import re
 from datetime import timedelta
 from pathlib import Path
@@ -15,6 +16,7 @@ from typing import Any
 MIN_AGE = timedelta(minutes=12)                  # never faster than a person would
 MAX_AGE = timedelta(hours=36)
 SAME_PERSON_GAP = timedelta(hours=4)
+QUALITY_ALWAYS = True                              # v8.2.17: the full-thread quality review runs on the full_autonomous lane too
 LIVE_FAST_LANE = True                              # v7.6: bypass 12m/4h cooldown when counterparty replied within 15m of our last reply
 
 _DEPOSIT = re.compile(r"\$(?:500|1,000)(?=\s+(?:of\s+)?(?:refundable\s+)?(?:earnest|deposit|emd))", re.I)
@@ -43,16 +45,38 @@ def sentences(body: str) -> list[str]:
     return [s for s in re.split(r"(?<=[.?!])\s+", text) if s]
 
 
-def routine_problem(item: dict[str, Any]) -> str | None:
+HUMAN_ONLY = True
+
+# v8.2.17 (operator 2026-12-19): routine, nonbinding administrative replies leave by themselves while the reply engine is in shadow_approval
+# too, but only on this narrower lane: an acknowledgment plus a question about missing property information, the current listing status or
+# other inventory, or a plain pass. Never a deposit amount or terms, a number, a photo / video request, a schedule or access, a promise, a
+# buy-box answer. Each one is checked against the WHOLE thread (engine/conversation_quality.review) and goes through every send-time gate.
+APPROVAL_LANE = os.environ.get("ROUTINE_AUTO_IN_APPROVAL", "off").strip().lower() in ("1", "on", "true", "yes")
+APPROVAL_MIN_AGE = timedelta(minutes=max(2, int(os.environ.get("ROUTINE_MIN_AGE_MINUTES", "3") or 3)))
+LOCAL_HOURS = (6, 22)                              # recipient-local send window for the approval lane
+_STATUS_ASK = re.compile(r"(?i)\b(?:still available|still active|current (?:status|listing status)|still on the market|under contract|accepting offers|"
+                         r"any other (?:listings?|properties|houses|homes|deals|inventory)|anything else (?:you have|coming)|other (?:off[- ]market )?(?:listings?|properties|deals) "
+                         r"(?:you have|coming|available))\b")
+_MEDIA = re.compile(r"(?i)\b(?:video|photos?|pictures?|pics)\b")
+_INFO_ASK_LANE = re.compile(r"(?i)\b(?:vacant|occupied|tenant|lease|roof|furnace|hvac|plumbing|electrical|water heater|repairs?|condition|basement|foundation|"
+                            r"square (?:feet|footage)|bedrooms?|bathrooms?|timeline|disclosures?)\b")
+
+
+def routine_problem(item: dict[str, Any], *, approval_lane: bool = False) -> str | None:
     """None when the queued draft may go by itself, else why not."""
-    if item.get("status") != "pending" or item.get("kind") == "escalation" or item.get("mode") == "shadow":
+    if item.get("status") != "pending" or item.get("kind") == "escalation" or (item.get("mode") == "shadow" and not approval_lane):
         return "not a waiting draft"
     body = str(item.get("body") or "")
     if item.get("buy_box_reply") and item.get("folder") == "inbox":   # v6.0 item 12: the fixed, price-free first-look answer to a buy box
+        if approval_lane:
+            return "buy-box answers wait for the operator in approval mode"
         from engine import anthropic_dispo_brain as brain
         return None if _first_look_only(body, brain) else "buy-box answer was edited"
     if item.get("track") == "partner" or item.get("folder") != "inbox" or not item.get("state"):
         return "partner thread, Spam folder or unknown state"
+    if approval_lane and (item.get("scenario") in ("TITLE_ADMIN", "OPT_OUT", "PRICE_FLOOR", "PRICE_REQUEST", "POF_REQUEST", "NO_ASSIGNMENTS", "UNDER_CONTRACT",
+                                                    "TITLE_LIEN", "STATE_HOLD", "SPAM_FOLDER") or "$" in body or re.search(r"\d", body)):
+        return "not an administrative reply"
     parts = sentences(body)
     if not parts:
         return "no draft"
@@ -60,9 +84,11 @@ def routine_problem(item: dict[str, Any]) -> str | None:
     for s in parts:
         if _PASS.match(s):
             useful = passing = True
-        elif _TERMS.match(s):
+        elif _TERMS.match(s) and not approval_lane:
             useful = True
-        elif s.endswith("?") and _ASK.search(s) and not re.search(r"[$\d]", s) and not _PROMISE.search(s):
+        elif approval_lane and s.endswith("?") and not _PROMISE.search(s) and not _MEDIA.search(s) and (_STATUS_ASK.search(s) or _INFO_ASK_LANE.search(s)):
+            useful = True
+        elif not approval_lane and s.endswith("?") and _ASK.search(s) and not re.search(r"[$\d]", s) and not _PROMISE.search(s):
             useful = True
         elif not _THANKS.match(s):
             return "a sentence outside the routine list"
@@ -92,30 +118,90 @@ def _sent_log(na: Any) -> list[dict[str, Any]]:
     return raw if isinstance(raw, list) else list(raw.get("sends") or [])
 
 
-def release(now: Any, *, io: Any, st: dict[str, Any], idx: Any, out: dict[str, int]) -> None:
-    """Send at most one routine draft per pass."""
+def local_hour_ok(now: Any, state: str) -> bool:
+    """The approval lane writes only 6 AM-10 PM in the recipient's own time zone (state -> zone; unknown = Eastern)."""
+    from zoneinfo import ZoneInfo                                              # noqa: PLC0415
+    try:
+        hour = now.astimezone(ZoneInfo(_ZONES.get((state or "").upper(), "America/New_York"))).hour
+    except Exception:                                                          # noqa: BLE001 - a naive clock is read as Eastern
+        hour = now.hour
+    return LOCAL_HOURS[0] <= hour < LOCAL_HOURS[1]
+
+
+def quality_check(item: dict[str, Any], inb: Any, *, io: Any, an_st: dict[str, Any], rec: Any, now: Any) -> str | None:
+    """v8.2.17: read the whole thread first; any conversation-quality problem keeps the draft for the operator. None = fine."""
+    from engine import auto_negotiator as an                                   # noqa: PLC0415
+    from engine import conversation_quality as cq                              # noqa: PLC0415
+    if not cq.ENABLED:
+        return None
+    if not hasattr(io, "thread_messages"):
+        return "conversation_not_fully_read"
+    try:
+        history = io.thread_messages(inb.mailbox, inb)
+    except Exception:                                                          # noqa: BLE001 - a failed read is never "nothing else in the thread"
+        return "conversation_not_fully_read"
+    complete = (inb.mailbox, inb.message_id) not in getattr(io, "thread_errors", ()) and bool(history)
+    if any((m.own or m.folder == "sent") and m.date > inb.date for m in history):
+        return "already_answered"
+    auto_ids = {str(e.get("message_id") or "") for e in (an_st.get("auto_sent") or [])} if isinstance(an_st.get("auto_sent"), list) else set()
+    thread = [cq.Msg(an.core_text(m.text), bool(m.own or m.folder == "sent"), m.date, m.message_id in auto_ids)
+              for m in sorted(history, key=lambda m: m.date)]
+    rev = cq.review(str(item.get("body") or ""), thread, history_complete=complete, listing=str((rec or {}).get("description") or ""), now=now)
+    if rev.human:
+        an.mark_human_required(an_st, rec, inb, an.core_text(inb.text), now, io=io)
+    return None if rev.ok else ",".join(rev.problems)
+
+
+def release(now: Any, *, io: Any, st: dict[str, Any], idx: Any, out: dict[str, int], approval_lane: bool = False, an_st: dict[str, Any] | None = None) -> None:
+    """Send at most one routine draft per pass. `st` is the sender's state; `an_st` the reply engine's own state (where ai_human_only lives)."""
     from engine import auto_negotiator as an                                   # noqa: PLC0415 - auto_negotiator calls this module
     na = an._na()
+    holds = an_st if an_st is not None else st
     for item in an.load_approvals()["items"]:
-        if routine_problem(item):
+        if (routine_problem(item, approval_lane=True) if approval_lane else routine_problem(item)):
             continue
         created = na.parse_iso(item.get("created"))
         inb = an.inbound_from_approval(item)
         sent_to = [e for e in _sent_log(na) if str(e.get("to") or "").lower() == inb.sender and e.get("kind") == "reply"
                    and (when := na.parse_iso(e.get("timestamp"))) is not None]
         is_live_session = LIVE_FAST_LANE and any(0 <= (inb.date.astimezone(when.tzinfo) - when).total_seconds() <= 900 for e in sent_to if (when := na.parse_iso(e.get("timestamp"))))
-        if created is None or (not is_live_session and not MIN_AGE <= now - created <= MAX_AGE) or (is_live_session and now - created > MAX_AGE):
+        min_age = APPROVAL_MIN_AGE if approval_lane else MIN_AGE
+        if created is None or (not is_live_session and not min_age <= now - created <= MAX_AGE) or (is_live_session and now - created > MAX_AGE):
             continue
         recent = [] if is_live_session else [e for e in sent_to if (when := na.parse_iso(e.get("timestamp"))) is not None and now - when < SAME_PERSON_GAP]
         if recent:
             continue
+        if approval_lane and not local_hour_ok(now, str(item.get("state") or "")):
+            out["routine_local_hours"] = out.get("routine_local_hours", 0) + 1
+            continue
+        rec = idx.relate(inb)
+        if HUMAN_ONLY and (holds.get("ai_human_only") or st.get("ai_human_only")):   # v8.2.10 / v8.2.17: a takeover is never auto-sent (either state)
+            from engine import ai_negotiator                                        # noqa: PLC0415
+            key = an.thread_key(rec, inb)
+            if any(ai_negotiator.human_only_hit(s, key, rec, str(item.get("street") or "")) for s in (holds, st)):
+                out["routine_human_only"] = out.get("routine_human_only", 0) + 1
+                continue
         if any(m.human and m.sender == inb.sender and m.date > inb.date for m in io.fetch(inb.mailbox, "inbox", 3, relevant=lambda i: i["sender"] == inb.sender)):
             continue                                                            # they wrote again: the newer message decides
+        if approval_lane or QUALITY_ALWAYS:
+            why = quality_check(item, inb, io=io, an_st=holds, rec=rec, now=now)
+            if why:
+                out["routine_quality_held"] = out.get("routine_quality_held", 0) + 1
+                if why == "already_answered":
+                    an.update_approval(item["id"], status="superseded", decided=na.utc_iso(), note="answered in the thread already (routine lane)")
+                elif not item.get("quality_note"):
+                    an.update_approval(item["id"], quality_note=why[:200])
+                continue
         res = an.send_reply(inb, item["body"], io=io, st=st, idx=idx, now=now, auto=True, scenario="ROUTINE", state=item.get("state"),
-                            price_ok=bool(_DEPOSIT.search(item["body"])) and "$" not in _DEPOSIT.sub("", item["body"]))
+                            price_ok=(not approval_lane) and bool(_DEPOSIT.search(item["body"])) and "$" not in _DEPOSIT.sub("", item["body"]))
         if res.ok:
             an.update_approval(item["id"], status="sent", decided=na.utc_iso(), sent_message_id=res.message_id, note="routine auto-send")
             out["routine_sent"] = out.get("routine_sent", 0) + 1
+            try:
+                from engine import conversation_quality as cq                       # noqa: PLC0415
+                cq.record_promises(holds, an.thread_key(rec, inb), str(item.get("body") or ""), now)
+            except Exception:                                                       # noqa: BLE001
+                pass
             return
         if res.ambiguous:
             an.update_approval(item["id"], status="unconfirmed", decided=na.utc_iso(), sent_message_id=res.message_id)

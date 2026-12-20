@@ -104,19 +104,23 @@ def market_label(deal):
     return city + ", " + state
 
 
+def buyer_occupancy(deal):
+    """v8.2.11: occupancy a buyer may read (verified only); see engine/property_record.py."""
+    from engine import property_record
+    return property_record.buyer_occupancy(deal)
+
+
 def summary(deal):
     rows = [market_label(deal)]
     is_uc = deal.get("stage") == "UNDER_CONTRACT" or bool(deal.get("contract_executed"))
     if HIDE_UNCONTRACTED_SPECS_V78 and not is_uc:
-        occupancy = str(deal.get("facts", {}).get("occupancy") or "").lower()
-        if occupancy in ("vacant", "occupied", "tenant-occupied", "owner-occupied"):
+        if occupancy := buyer_occupancy(deal):
             rows.append(occupancy.capitalize())
         return " · ".join(rows)
     for label, value in (("Beds", deal.get("beds")), ("Sq ft", deal.get("sqft"))):
         if NUMERIC.fullmatch(str(value or "")):
             rows.append(f"{label} {float(value):g}")
-    occupancy = str(deal.get("facts", {}).get("occupancy") or "").lower()
-    if occupancy in ("vacant", "occupied", "tenant-occupied", "owner-occupied"):
+    if occupancy := buyer_occupancy(deal):
         rows.append(occupancy.capitalize())
     return " · ".join(rows)
 

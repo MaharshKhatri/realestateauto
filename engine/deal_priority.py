@@ -57,7 +57,7 @@ def priority(facts: dict[str, Any]) -> Priority:
 
 # What one reply says, from the reply engine's own scenario names.
 SCENARIO_WEIGHT = {"READY-TO-SIGN": 100, "CALL-REQUIRED": 80, "PRICE_REQUEST": 60, "PRICE_FLOOR": 55, "ATTACHMENT_RECEIVED": 40, "AUTO_QUAL": 35,
-                   "AMBIGUOUS": 25, "REVIEW": 25, "BUYER_REPLY": 20, "POF_REQUEST": 20, "TITLE_LIEN": 15, "NO_ASSIGNMENTS": 5, "UNDER_CONTRACT": 3, "OPT_OUT": 0}
+                   "AMBIGUOUS": 25, "REVIEW": 25, "BUYER_REPLY": 20, "POF_REQUEST": 20, "TITLE_ADMIN": 50, "TITLE_LIEN": 15, "NO_ASSIGNMENTS": 5, "UNDER_CONTRACT": 3, "OPT_OUT": 0}
 
 
 def reply_weight(scenario: str | None) -> int:

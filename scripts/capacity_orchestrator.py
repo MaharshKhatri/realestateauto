@@ -50,7 +50,7 @@ BLITZ_MIN_BUYERS = 5
 PARTNER_FLOOR = 80
 PARTNER_TARGET = 200
 VERIFIER_FLOOR = 100
-STATUS_PATH = ROOT / "state" / "orchestrator_status.json"
+STATUS_PATH = Path(os.environ.get("ORCHESTRATOR_STATUS_PATH") or ROOT / "state" / "orchestrator_status.json")   # v8.2.18: tests point it at scratch
 DIRECTIVES_PATH = ROOT / "state" / "priority_directives.json"
 
 

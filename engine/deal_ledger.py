@@ -107,7 +107,7 @@ def binding_request(text):
 CALL = re.compile(r"\b(?:call me|give me a call|please call|must (?:call|speak)|phone call|by phone only|won't (?:email|text))\b", re.I)
 REFUSES = re.compile(r"\b(?:no|won't|cannot|can't|refuse to|don't|do not) (?:use )?(?:email|text)|\b(?:phone|call|voice) only\b", re.I)
 RENT = re.compile(r"\$?\s*[\d,]+(?:\.\d+)?\s*(?:/\s*(?:mo(?:nth)?|mth)|(?:per |a )?month(?:ly)?(?:[ -]to[ -]month)?)|(?:rent(?:ed)?(?: for| is| of)?|monthly)\s*\$\s*[\d,]+", re.I)
-FLOOR = re.compile(r"(?:bottom (?:line|like)|seller (?:is firm at|will take|needs|wants|would sell[^.\n]{0,45}?for)|won'?t take less tha[nt]|floor(?: is)?|lowest(?: is)?|will accept|asking(?: price)?(?: is)?)\s*(?:is|of|at|:)?\s*\$?\s*([\d,]+(?:\.\d+)?)\s*([kK]?)\b", re.I)
+FLOOR = re.compile(r"(?:bottom (?:line|like)|seller (?:is firm at|will take|needs|wants|would sell[^.\n]{0,45}?for)|won'?t take less tha[nt]|floor(?: is)?|lowest(?: is)?|will accept|asking(?: price)?(?: is)?)\s*(?:is|of|at|:)?\s*,?\s*\$?\s*(\d[\d,]*(?:\.\d+)?)\s*([kK]?)\b", re.I)
 PROTECT = re.compile(r"^(?:yes[, .-]*)?(?:confirmed|agreed|i agree|we agree|i confirm|we confirm|(?:i |we )?won't go around you)\b|"
                      # 2026-12-11 (a buyer on a Columbus deal): "Yes I will" answering "Reply Confirmed if you'll work through ..."
                      r"^\W*(?:yes|yep|yeah)[,.!\s-]*(?:i|we) (?:will|do)[.!\s]*$", re.I)
@@ -321,6 +321,15 @@ _ADDRESS_LINE = re.compile(r"^\s*\d{1,6}\s+[A-Za-z0-9 .'-]{2,40}\b(?:st|street|a
                            r"way|pl|place|ter|terrace|pkwy|hwy|trl|trail|pike|cv|cove)\.?\s*,?\s*$", re.I)
 
 
+def _figure(raw) -> float | None:
+    """v8.2.9: a captured figure with no digit (a bare "," after "asking price is,") is no number, never a crash."""
+    digits_only = str(raw or "").replace(",", "")
+    try:
+        return float(digits_only) if re.search(r"\d", digits_only) else None
+    except ValueError:
+        return None
+
+
 def seller_number(text):
     """Read a seller floor without mistaking rent, a combination or a clock for a bid."""
     text = clean(text)
@@ -332,7 +341,7 @@ def seller_number(text):
                 return value
     explicit = FLOOR.search(RENT.sub("", text))
     if explicit and not re.match(r"\s*(?:less|more) than|\s*(?:off|below|above) (?:ask|list)", text[explicit.end():], re.I):
-        value = float(explicit[1].replace(",", "")) * (1000 if explicit[2] else 1)
+        value = (_figure(explicit[1]) or 0) * (1000 if explicit[2] else 1)
         return int(value) if 5_000 <= value <= 20_000_000 else None
     band = re.match(r"^\s*(low|mid|high)[ -]+(\d{2,3})\s*(?:'s|s|k)\b", text, re.I)
     if band:
@@ -343,7 +352,7 @@ def seller_number(text):
         r"^\s*(?:between |around |about )?\$?([\d,]+)\s*(k)?\s*(?:-|to|and)\s*\$?([\d,]+)\s*(k)?(?=\s*[,!.\n]|\s*$)",
         text, re.I)
     if price_range:
-        low, high = (int(price_range[i].replace(",", "")) for i in (1, 3))
+        low, high = (int(_figure(price_range[i]) or 0) for i in (1, 3))
         if price_range[2] or price_range[4]:
             low *= 1000 if low < 1000 and (price_range[2] or price_range[4]) else 1
             high *= 1000 if high < 1000 and (price_range[2] or price_range[4]) else 1
@@ -351,12 +360,12 @@ def seller_number(text):
             return low
     price = re.match(r"^\s*(?:price[: ]+|around |about |firm at )?(\$)?\s*([\d,]+(?:\.\d+)?)\s*(k|grand|thousand)?(?=\s*(?:[,.!?\n]|$))", text, re.I)
     if price and (price[1] or price[3] or "," in price[2]) and not RENT.match(text.strip()):
-        value = float(price[2].replace(",", "")) * (1000 if price[3] else 1)
+        value = (_figure(price[2]) or 0) * (1000 if price[3] else 1)
         return int(value) if 5_000 <= value <= 20_000_000 else None
     price = re.search(r"\b(?:netting|net|needs? to net|bottom line|breaks? even (?:at|around)|at least|(?:would|will) (?:take|accept))\s*"
                       r"(?:of |is |at )?\$?([\d,]+(?:\.\d+)?)\s*(k)?\b", text, re.I)        # v5.6/v7.7: "netting $350k", "at least 165k"
     if price:
-        value = float(price[1].replace(",", "")) * (1000 if price[2] else 1)
+        value = (_figure(price[1]) or 0) * (1000 if price[2] else 1)
         return int(value) if 5_000 <= value <= 20_000_000 else None
     return None
 
@@ -436,12 +445,43 @@ def close_reason(deal, text):
     return ""
 
 
+# v8.2.11 (2026-12-18): a buyer was told a Hamilton house was "Vacant" because the word sat in a message with no statement behind
+# it. Occupancy is now read only from a plain statement about the house: never a question, a quoted line, a negation ("not vacant",
+# "no longer occupied"), a future delivery term ("will be vacant", "vacant at closing") or vacant land. The sentence is kept as
+# occupancy_evidence, and buyer copy prints occupancy only when it has evidence (engine/property_record.buyer_occupancy).
+OCCUPANCY_STRICT = True
+_OCC_WORD = re.compile(r"\b(vacant|tenant[- ]occupied|owner[- ]occupied|rented|occupied)\b", re.I)
+_OCC_NEGATED = re.compile(r"\b(?:not|isn'?t|is ?n[o']t|aren'?t|wasn'?t|no longer|never|neither|nor)\b(?:\s+\w+){0,2}\s*$", re.I)
+_OCC_FUTURE = re.compile(r"\b(?:will be|would be|to be|can be|could be|should be|be delivered|delivered|deliver|at closing|by closing|"
+                         r"before closing|upon closing|after closing|once|until|if|when|unless)\b", re.I)
+_OCC_LAND = re.compile(r"\bvacant (?:land|lot|parcel|acre)", re.I)
+_OCC_NORMAL = {"vacant": "vacant", "rented": "tenant-occupied", "occupied": "occupied"}
+
+
+def occupancy_statement(text):
+    """(value, sentence) for the first plain statement of occupancy in text, else None."""
+    for line in str(text or "").splitlines():
+        if line.lstrip().startswith(">"):
+            continue
+        for sentence in re.split(r"(?<=[.!?])\s+|;", line):
+            m = _OCC_WORD.search(sentence)
+            if not m or "?" in sentence or _OCC_LAND.search(sentence):
+                continue
+            if _OCC_NEGATED.search(sentence[:m.start()]) or _OCC_FUTURE.search(sentence):
+                continue
+            word = m.group(1).lower().replace(" ", "-")
+            return _OCC_NORMAL.get(word, word), sentence.strip()[:160]
+    return None
+
+
 def facts(text):
     from engine.media_analyzer import LISTING_PHOTOS
     text = clean(text)
     out = {}
     if LISTING_PHOTOS.search(text):
         out.update(photos_available=True, photos_external=True)
+    if OCCUPANCY_STRICT and (stated := occupancy_statement(text)):
+        out.update(occupancy=stated[0], occupancy_evidence=stated[1])
     for name, pattern in (("occupancy", r"\b(vacant|tenant[- ]occupied|owner[- ]occupied|rented|occupied)\b"),
                           ("photos_available", r"(?:photos?|pictures?) (?:are |were )?(?:already )?(?:on ?line|attached|on (?:the )?listing|sent|current)"),
                           ("systems_condition", r"(?:roof|furnace|electrical|foundation|plumbing|HVAC|mechanicals)[^\n.!?]{0,130}\b(?:good|work|new|repair|leak|original|updated|bad)\w*[^\n.!?]{0,60}"),
@@ -450,6 +490,8 @@ def facts(text):
                           # 2026-12-12 (a Fort Wayne deal: "$130k price point, buyer to pay title fees"): closing costs moved onto us
                           ("buyer_pays_closing", r"\bbuyer (?:to |would |will |must |needs to |has to )?pays? (?:all |the |for )?(?:title|closing|escrow)"
                                                  r"(?: and (?:closing|escrow|recording))?(?: fees| costs)?\b")):
+        if name == "occupancy" and OCCUPANCY_STRICT:
+            continue
         m = re.search(pattern, text, re.I)
         if m and not (name == "title_issues" and re.search(r"\b(?:no|without)\s*$", text[:m.start()], re.I)):
             out[name] = m.group(0)
@@ -467,7 +509,7 @@ def facts(text):
         for k, v in counter_facts(text).items():
             out[k] = v if k != "price_floor" or "price_floor" not in out else out[k]
     rent = re.search(r"\b(?:rent(?:ed|s)?(?: (?:is|at|for|of))?|tenant pays)\s*[: ]*\$?([\d,]+)(?=\s*(?:/\s*mo|per month|a month|monthly|[.,!\n]|$))", text, re.I)
-    if rent and 100 <= (monthly := int(rent[1].replace(",", ""))) <= 50_000:
+    if rent and 100 <= (monthly := int(_figure(rent[1]) or 0)) <= 50_000:
         out["monthly_rent"] = monthly
     if "\n" in text.strip():
         for part in text.splitlines():
@@ -788,7 +830,99 @@ def apply_canonical_deal_facts(deal: dict[str, Any]) -> dict[str, Any]:
     uw["annual_taxes"] = spec["annual_taxes"]
     out["underwriting"] = uw
     out["teaser"] = spec["teaser"]
+    if CANONICAL_FIGURES_OUT:
+        _scrub_unverified_figures(out)
+    if VERIFIED_FACTS_OUT:
+        _scrub_unverified_facts(out)
     return out
+
+
+# v8.2.13 (2026-12-18, operator directive: no ARV or repair-cost claim without evidence): the locked spec above carries an ARV and a rehab
+# figure typed into the code, with no comps or inspection behind them, and every contract text, packet and teaser for that deal repeated
+# them ("ARV $157k, light-cosmetic ($12k)"). Now apply_canonical_deal_facts hands buyer copy no ARV / rehab figure, band or tier for a
+# locked-spec deal: the copy of the deal it returns has them removed (stored ones too) and `figures_unverified` set, so every builder
+# falls back to wording with no number. Price, beds / baths / sqft, HUD rent and taxes stay. CANONICAL_FIGURES_OUT off = v8.2.12.
+CANONICAL_FIGURES_OUT = True
+_UNVERIFIED_KEYS = ("arv", "rehab", "rehab_tier", "arv_band", "rehab_estimate_band", "media_arv", "media_rehab")
+
+
+def _scrub_unverified_figures(out: dict[str, Any]) -> None:
+    for key in _UNVERIFIED_KEYS:
+        out.pop(key, None)
+    for part in ("facts", "underwriting"):
+        if isinstance(out.get(part), dict):
+            out[part] = {k: v for k, v in out[part].items() if k not in _UNVERIFIED_KEYS}
+    out.pop("teaser", None)
+    out["figures_unverified"] = True
+
+
+def figures_unverified(deal: Any) -> bool:
+    return bool(isinstance(deal, dict) and deal.get("figures_unverified"))
+
+
+# v8.2.14 (operator 2026-12-18: "Remove unsupported ARV, rehab, occupancy, rental income, yield, Section 8, bedroom, access and deposit
+# assumptions from future generation"): beds / baths / sq ft, HUD / SAFMR rents, a monthly rent and occupancy written into the locked spec
+# were never verified either. The copy apply_canonical_deal_facts returns now has them removed (stored ones too) and `verified_copy_only`
+# set: builders fall back to the price, "as-is" and the deal's own `verified_lines`, and engine/verified_copy.py refuses any outgoing text
+# about that deal that still names one of those claims. VERIFIED_FACTS_OUT off = v8.2.13.
+VERIFIED_FACTS_OUT = True
+_UNVERIFIED_FACT_KEYS = ("beds", "baths", "sqft", "hud_fmr", "hud_safmr_by_br", "hud", "monthly_rent", "rent", "occupancy", "occupied",
+                         "vacant", "tenant", "section8", "yield", "cap_rate", "access", "lockbox", "emd", "deposit")
+
+
+def _scrub_unverified_facts(out: dict[str, Any]) -> None:
+    for key in _UNVERIFIED_FACT_KEYS:
+        out.pop(key, None)
+    for part in ("facts", "underwriting"):
+        if isinstance(out.get(part), dict):
+            out[part] = {k: v for k, v in out[part].items() if k not in _UNVERIFIED_FACT_KEYS}
+    out.pop("teaser", None)
+    out["verified_copy_only"] = True
+
+
+def verified_copy_only(deal: Any) -> bool:
+    return bool(isinstance(deal, dict) and (deal.get("verified_copy_only") or (VERIFIED_FACTS_OUT and deal.get("figures_unverified"))))
+
+
+# v8.2.13 (2026-12-18): a seller message moves a deal one documented step at a time. Dec 18: "the seller will accept $71,000 ... not in the
+# $50,000s" set accepted_at with accepted_price = our $53,000 offer, and the deal started buyer hunting. Now a number they name that isn't ours is
+# a counter, "willing to accept ... subject to proof of funds" is a conditional (seller_willing_at, never accepted_at), an unconditional yes to
+# our own number is accepted, and "fully executed / signed by all parties" is only a claim (execution_claimed_at): contract_executed is set
+# only by the operator or the escrow record. Each reading keeps its evidence sentence and message id.
+STATUS_EVIDENCE_LIMIT = 20
+
+
+def _record_acceptance(deal, f, text, message_id, now):
+    from engine import money_safety
+    if HOSTILE.search(text) or DEAD.search(text):
+        return
+    reading = money_safety.acceptance(text, offers_made(deal))
+    kind, price = reading.get("kind"), reading.get("price")
+    if kind == "none":
+        return
+    log = deal.setdefault("status_evidence", [])
+    log.append({"message_id": message_id, "at": now.isoformat(), "kind": kind, "price": price,
+                "evidence": str(reading.get("evidence") or "")[:240]})
+    del log[:-STATUS_EVIDENCE_LIMIT]
+    ask_val = _amount(deal.get("ask"))
+    if price and ask_val > 0 and float(price) > 2.5 * ask_val:            # a whole-package number is never this house's floor
+        f.setdefault("portfolio_price_floor", int(price))
+        return
+    if kind == "counter" and price:
+        f["seller_counter"] = int(price)
+        deal["last_counter_amount"] = int(price)
+        f.setdefault("price_floor", int(price))
+    elif kind == "conditional":
+        deal.update(seller_willing_at=now.isoformat(), seller_willing_message_id=message_id)
+        if price:
+            deal["seller_willing_price"] = int(price)
+            f.setdefault("price_floor", int(price))
+    elif kind == "accepted" and price and not deal.get("accepted_at"):
+        deal.update(accepted_at=now.isoformat(), accepted_price=int(price), accepted_message_id=message_id)
+        f.setdefault("price_floor", int(price))
+    elif kind == "executed_claim":
+        deal.setdefault("execution_claimed_at", now.isoformat())
+        deal.setdefault("execution_claim_message_id", message_id)
 
 
 def apply_message(deal, *, who, role, text, message_id, now, thread=None, authorized_funding=False, queue_buyer_reply=True):
@@ -832,7 +966,9 @@ def apply_message(deal, *, who, role, text, message_id, now, thread=None, author
         from engine import money_safety                                   # v5.8: assignment refusals and acceptances
         if money_safety.forbids_assignment(text):
             deal.update(no_assignment=True, no_assignment_words=text[:300])
-        if (not deal.get("accepted_at") and money_safety.accepts(text) and (made := offers_made(deal))
+        if money_safety.ACCEPTANCE_STRICT:                                # v8.2.13: counter / willing / accepted / executed claim, with evidence
+            _record_acceptance(deal, f, text, message_id, now)
+        elif (not deal.get("accepted_at") and money_safety.accepts(text) and (made := offers_made(deal))
                 and not HOSTILE.search(text) and not DEAD.search(text)):
             price = int(_amount(deal.get("last_cash_offer")) or max(made))
             deal.update(accepted_at=now.isoformat(), accepted_price=price)

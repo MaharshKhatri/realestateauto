@@ -294,18 +294,65 @@ def send_problem(item: dict[str, Any], subject: str, body: str) -> str:
     return ""
 
 
+# v8.2.17 (2026-12-19 audit: dispatch_one had no listing-agent, operator-only or held-pitch check of its own): every check-in passes the same
+# eligibility a buyer pitch does before an outbox row is written. `BUYER_CHECKINS=off` stops them entirely.
+CHECKINS_ON = os.environ.get("BUYER_CHECKINS", "on").strip().lower() not in ("0", "off", "false", "no")
+FULL_ELIGIBILITY = True
+
+
+def held_contacts() -> set[str]:
+    """Addresses with a buyer action the operator holds on any live deal (status held / held_ops / human_required): a hold means hands off."""
+    try:
+        from engine import deal_ledger                                       # noqa: PLC0415
+        deals = deal_ledger.doc()["deals"]
+    except Exception:                                                        # noqa: BLE001 - an unreadable ledger holds every check-in
+        return {"*"}
+    out: set[str] = set()
+    for d in deals.values():
+        for a in (d.get("actions") or {}).values():
+            if str(a.get("status") or "").startswith("held") or a.get("status") == "human_required":
+                if a.get("to"):
+                    out.add(str(a["to"]).lower())
+    return out
+
+
+def checkin_block(dest: str, now: datetime, held: set[str] | None = None) -> str:
+    """Why this buyer gets no check-in ('' = may go): listing agent, operator-only / hand-handled / stop list, a held pitch."""
+    if not FULL_ELIGIBILITY:
+        return ""
+    from engine import listing_agents, send_lockdown                          # noqa: PLC0415
+    try:
+        if listing_agents.is_listing_agent(dest):
+            return "listing_agent"
+    except Exception:                                                        # noqa: BLE001
+        return "listing_agent_unknown"
+    try:
+        if why := send_lockdown.email_block([dest], primary=False):
+            return "lockdown: " + why[:60]
+    except Exception:                                                        # noqa: BLE001 - an unreadable stop / operator-only list fails closed
+        return "lockdown_unreadable"
+    held = held_contacts() if held is None else held
+    if "*" in held or dest.lower() in held:
+        return "held_pitch"
+    return ""
+
+
 def dispatch_one(now: datetime, accounts: list[Any], state: dict[str, Any], used: dict[str, int], caps: dict[str, int]) -> dict[str, Any] | None:
     """Send the best due check-in from one healthy mailbox under its cap (None = nothing went). Called by tick_priority_desk."""
-    if not ENABLED or not accounts or daily_full(now):
+    if not ENABLED or not CHECKINS_ON or not accounts or daily_full(now):
         return None
     from engine import conversation, desk_dispatch, mailbox_pool
     na = desk_dispatch._na()
+    held = held_contacts() if FULL_ELIGIBILITY else set()
     tried = 0
     for item in due_list(now):
         if tried >= 12:
             break
         tried += 1
         dest = item["email"]
+        if why := checkin_block(dest, now, held):
+            LOGGER.info("check-in skipped: %s", why.split(":")[0])
+            continue
         if why := desk_dispatch.cold_send_block(dest, state, now, stored_verdict=item["verdict"]):
             LOGGER.info("check-in skipped: %s", why.split(":")[0])
             continue

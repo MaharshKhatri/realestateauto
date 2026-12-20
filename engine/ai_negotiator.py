@@ -1514,6 +1514,25 @@ def mark_human_only(st: dict[str, Any], key: str, now: datetime) -> None:
     st.setdefault("ai_human_only", {})[key] = _na().utc_iso(now)
 
 
+# v8.2.10 (2026-12-18, 2229 Hamilton): a manual takeover held only outside the live modes, so in priced_live the engine still answered a
+# taken-over thread by itself (a buyer packet went at 1:07 PM ET). A takeover now holds in every mode: the thread key, the street or the
+# canonical property id in ai_human_only sends the message to the approval queue and cancels any reply already scheduled.
+HUMAN_ONLY_ALL_MODES = True
+
+
+def human_only_hit(st: dict[str, Any], key: str, rec: dict[str, Any] | None = None, street: str = "") -> str:
+    held = st.get("ai_human_only") or {}
+    if not held:
+        return ""
+    rec = rec or {}
+    na = _na()
+    street = street or str(rec.get("street") or "")
+    for cand in (key, na.normalize_street(street) if street else "", str(rec.get("canonical_property_id") or "")):
+        if cand and cand in held:
+            return cand
+    return ""
+
+
 def warn_budget_once(io: Any, st: dict[str, Any], now: datetime, exc: ac.ApiError) -> None:
     day = ac.et_day(now)
     if (exc.kind in ("daily_cap", "group_cap", "sprint_cap", "expired", "no_key") or exc.status in (401, 402, 403)) and st.get("ai_warn_day") != day:
@@ -1855,6 +1874,10 @@ def _fallback(c, verdict, rng, *, always=True):
             body, attachments, terms, unlocked = buyer
             return _deliver(c, body, body, [], "BUYER_REPLY", "BUYER_REPLY", rng, verdict, decision=None, v=None,
                             attachments=attachments, terms=terms, unlocked=unlocked)
+        if always and brain.CONFIRMED_NO_GENERIC and brain.confirmed_on_live_deal(c.inb.sender):
+            to_approval(c.inb, verdict, c.rec, io=c.io, now=c.now, st=c.st,
+                        why="confirmed buyer on a live deal: answer about that deal, never a generic pitch")
+            return "ai_fallback"
         return None
 
     known = c.deal.get("facts") or {}
@@ -2158,6 +2181,9 @@ def _handle(inb: an.Inbound, rec: dict[str, Any], verdict: an.Verdict, *, io: An
             record_escalation(c, verdict, tag=tag, subject=subject, packet=packet, decision=None, v=None,
                               why="final signature or funding request", intent="CONTRACT")
             return "ai_escalated"
+        if HUMAN_ONLY_ALL_MODES and human_only_hit(st, key, rec, c.street):
+            to_approval(inb, verdict, rec, io=io, now=now, why="manual takeover", st=st)
+            return "ai_queued"
         if not live and inb.folder == "spam":
             to_approval(inb, verdict, rec, io=io, now=now, why="found in Spam", st=st)
             return "ai_queued"
@@ -2664,6 +2690,7 @@ def _route(c: Ctx, decision: dict[str, Any], v: Validation, facts: dict[str, Any
 
 # -- sending what is due ---------------------------------------------------------------------------------------------------------------
 LIVE_CANCEL_QUEUES = True
+SENT_DECIDES = True                # v8.2.17: a sent scheduled reply records decision "ai_sent"
 CANCEL_DECIDES = True              # v7.4: a cancelled scheduled draft records its own decision (pinned off for older fixtures)
 
 
@@ -2802,6 +2829,10 @@ def send_due(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[str, A
                 an.enrich_manual_record(rec, history, [])
         if rec is None:
             _cancel(item, "the thread no longer matches a record", io=io, now=now, idx=idx, st=st, key=key, out=out)
+            continue
+        if HUMAN_ONLY_ALL_MODES and human_only_hit(st, key, rec):
+            _cancel(item, "manual takeover: the operator answers this thread", io=io, now=now, idx=idx, st=st, key=key, out=out)
+            out["human_only_held"] = out.get("human_only_held", 0) + 1
             continue
         if not na.reply_window_open(now):
             continue                                                   # wait for 8:00 AM (replies go 8 AM-8 PM ET, any day)
@@ -2951,6 +2982,12 @@ def send_due(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[str, A
             if item.get("terms") and res.message_id:
                 from engine import anthropic_dispo_brain
                 anthropic_dispo_brain.remember_packet_terms(item["terms"], inb.sender, res.message_id, inb.mailbox)
+        if res.duplicate:                                              # v8.2.9: an earlier pass sent it and crashed before saving: drop, keep claims
+            st["ai_pending"].pop(key, None)
+            log_event(st, now, rec, inb, str(item.get("intent") or ""), "already_sent", numbers=numbers, note=str(item.get("action") or ""))
+            out["duplicate_held"] = out.get("duplicate_held", 0) + 1
+            an.save_state(st)
+            continue
         if res.ambiguous:                                              # it may be gone: keep every claim (turn, numbers), never send it again
             st["ai_pending"].pop(key, None)
             log_event(st, now, rec, inb, str(item.get("intent") or ""), "send_unconfirmed", numbers=numbers, note=str(item.get("action") or ""))
@@ -2966,6 +3003,8 @@ def send_due(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[str, A
                     anthropic_dispo_brain.dispatch_metro_buyer_blast(deal_id, now)
             sent_this_pass += 1
             st["ai_pending"].pop(key, None)
+            if SENT_DECIDES:               # v8.2.17: the decision says it went, so [UNANSWERED] never reads an old "ai_scheduled"
+                an.decided(st, inb.message_id, "ai_sent", now)
             log_event(st, now, rec, inb, str(item.get("intent") or ""), "sent", numbers=numbers, note=str(item.get("action") or ""))
             out["auto_sent"] = out.get("auto_sent", 0) + 1
             out["ai_sent"] = out.get("ai_sent", 0) + 1

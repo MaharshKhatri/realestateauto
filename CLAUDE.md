@@ -3668,9 +3668,171 @@ once. Full citations, statute text and open VERIFY items: `docs/recon/legal_rule
   leaves out is fetched alone; `THREAD_BATCH_FETCH`); `GmailIO.thrid_cache` / `thrid_failed` (`THRID_CACHE`) read each Gmail thread once per
   pass for every new message in it, and a thread that ran out of time defers its other messages at once; `record_deferred(started=)`
   (`DEFER_STARTED_ONLY`, `GmailIO.history_started`) counts only messages whose history read began. The history log adds " cached".
+- **v8.2.9 answered once, no crash on a bare comma, 2026-12-18** (`tests/test_v829_answered_once.py`): Dec 18 the reply engine re-sent one
+  scheduled reply 6 times (pool8), 3 times (pool3) and twice each on pool1 and pool5, and completed no pass after 11:13 AM ET.
+  `deal_ledger.seller_number` raised ValueError on "asking price is, ..." (the FLOOR figure group captured a bare ","); the pass died after
+  `run_scheduled` had sent an item and dropped it from memory but before `save_state`, so the next pass sent it again. Now every figure
+  goes through `deal_ledger._figure` (no digit = no number), and `send_reply` refuses a second answer to the same source message from the
+  same mailbox to the same person within 72 h (`auto_negotiator.already_answered`, `ANSWERED_ONCE`): it reads the outbox (written before
+  SMTP; `extra.source_message_id` / `log_entry.in_reply_to`, CONFIRMED_FAILED ignored) and the send log, fails closed when they can't be
+  read, and returns `ReplyResult.duplicate`. A duplicate drops the scheduled item (`scheduled_duplicate`), the AI pending send
+  (`duplicate_held`) or the AUTO_QUAL item, and saves state. The operator's own replies (`send_lockdown.operator()`) are exempt except
+  scheduled ones (`send_reply(once=True)`).
+- **v8.2.10 manual takeover in every mode, 2026-12-18** (`tests/test_v8210_human_only_all_modes.py`): `ai_human_only` was checked only outside
+  the live modes, so in priced_live the engine still answered a taken-over thread by itself. `ai_negotiator.human_only_hit(st, key, rec,
+  street)` (thread key, normalized street or canonical property id) now sends the message to the approval queue in every mode
+  (`HUMAN_ONLY_ALL_MODES`), `send_due` cancels a reply scheduled before the takeover into the approval queue (`human_only_held`), and
+  `routine_replies.release` never auto-sends a draft on a taken-over thread (`routine_human_only`). Rollback: the switches set False.
+
+- **v8.2.11 distribution standard, property record, reply categories, 2026-12-18** (`tests/test_v8211_distribution_channels.py`,
+  `tests/test_v8211_property_record.py`; older fixtures pinned by conftest `_pre_v8211_defaults` / `V8211_SWITCHES`). Buyer copy had called a
+  house "vacant" ("Confirmed with agent") with no agent statement on record.
+  - **Occupancy only from evidence** (`deal_ledger.occupancy_statement`, `OCCUPANCY_STRICT`): a plain statement in the agent's own words (not a
+    quoted ">" line, a question, a negation, a future / conditional or a land lot) sets `facts.occupancy` with `occupancy_evidence`;
+    `property_record.buyer_occupancy` (`VERIFIED_OCCUPANCY_ONLY`) shows it only with that evidence, a verified record value or
+    `occupancy_verified`; otherwise buyer copy says "Not yet verified" (`dispo_launch.occupancy_line`, photo_packer, the teaser, SMS).
+  - **One property record** (`engine/property_record.py`): private fields (contract price, ceiling, buyer max, fee, seller floor, inspection
+    dates, agent / title contacts) kept apart from `buyer_view` (past dates dropped); `leaks(text, deal)` finds a private number, the inspection
+    date or a private contact in buyer copy; `stale_price(text, deal)` a figure near but not equal to the deal's buyer price.
+  - **22 reply categories** (`engine/reply_categories.py`): each with the allowed answer, evidence needed, auto eligibility, escalation,
+    suppression, next action and a follow-up limit; stops are read first (`core.opt_out.scrub`); price, offer, contract, EMD, commission / fee,
+    JV and proof-of-funds categories never auto-answer (`FINANCIAL_OR_BINDING`).
+  - **15-channel distribution checklist** (`engine/distribution_channels.py`, one JSON per deal under desk_state/distribution, 17 fields a
+    channel, states NOT_REVIEWED .. COMPLETE with checked transitions): a channel with no account or permission can never be COMPLETE,
+    `can_automate` is true only for channels we are authorized to automate (Facebook groups and the listing platforms are manual), posts
+    respect a cadence, and `claim_contact` keeps one channel per buyer identity per deal (no cross-channel duplicates).
+    `python -m engine.distribution_channels --property <canonical id> [--init] [--json]`. Nothing here sends.
+- **v8.2.12 hand-handled contacts, 2026-12-18** (`tests/test_v8212_hand_handled.py`; older fixtures pinned by conftest `_pre_v8212_defaults`): a
+  buyer flagged `hand_handled` / `human_thread` / `operator_only` / `hand_only` on ANY deal (2026-12-18: a contract-blast text reached a buyer the operator
+  handles by hand; the flags were read per deal and no list existed to stop one person everywhere) and every entry of the operator-only list get no automated e-mail or text.
+  `send_lockdown.hand_reason(contact)` runs in `email_block` (every outside address), `sms_block` (the SMS reservation), `desk_dispatch.cold_send_block`
+  (permanent skip `hand_handled`) and the contract-blast staging loop. The list is `operator_only.json` in the desk state folder (env
+  `WHOLESALE_OPERATOR_ONLY`; {"emails", "phones", "domains"}, mode 600, the v8.2.8 format); a damaged list blocks every automated send (fail closed).
+  `python -m engine.send_lockdown add|remove|count VALUE` (counts only). Operator sends (`send_lockdown.operator()`, `op-` / `correction-` SMS keys)
+  pass. Switch `HAND_HANDLED_LOCK` (default on).
+
+- **v8.2.13 seller acceptance states and confirmed buyers, 2026-12-18** (`tests/test_v8213_acceptance_states.py`, `tests/test_v8213_confirmed_buyer_pitch.py`):
+  a Lansing agent's "the seller will accept $X" (X not our number) set `accepted_at` at OUR $53K and started buyer hunting. Now
+  `money_safety.acceptance(text, offers)` (`ACCEPTANCE_STRICT`) reads one of counter (their number), conditional (willing subject to POF / a
+  written offer / terms), accepted (OUR number, within max($500, 1%)), executed_claim (never sets `contract_executed`) or none (another
+  buyer's offer, a question, a non-binding indication); `deal_ledger._record_acceptance` keeps the evidence in `status_evidence` (last 20)
+  and a whole-package number (> 2.5x the ask) is never this house's floor. `buyer_first.ready_reason` (`DECLINE_AWARE`) is not ready when
+  the seller's counter is out of reach or every offer was turned down, and `mark_ready` (`UNMARK_STALE`) clears a stale `buyer_ready_at`
+  on an unsigned deal (`buyer_ready_cleared_*`) and skips its pending hunt pitches ("not_ready"). A buyer who confirmed a live deal never
+  gets the generic "closest matches ... Reply Confirmed" pitch again (`anthropic_dispo_brain.CONFIRMED_NO_GENERIC`); their message goes to
+  the approval queue, and only an explicit ask for other deals gets a pitch that leaves out the deals they hold.
+  One cold buyer teaser (pitch / metro_pitch) per buyer address a day across deals (`desk_dispatch.TEASER_PER_BUYER_DAY`,
+  `teased_recently`, skip `buyer_teased_today`, it stays pending; Dec 17-18: five Dayton teasers to one buyer, one per deal); contract
+  pitches on a signed deal are not capped by it.
+  The operator-only list fails closed once it has existed (`send_lockdown.MISSING_FAILS_CLOSED`,
+  `tests/test_v8213_operator_only_missing.py`): a missing `operator_only.json` used to read as "nobody protected". After a successful
+  read or an edit, its `.seen` marker (or the edit lock file) records that it existed, and a missing file then refuses every automated
+  send. A file that never existed is still empty; to empty the list on purpose, write `{}` to it.
+  The v8.2.8 ladder fix is ported here (it was never deployed; `tests/test_v8213_solve_cap.py`): a remembered solve or a top-level
+  `buyer_max` no longer outranks the deal's own underwriting (`offer_ladder.SOLVE_CAPPED_BY_UNDERWRITING`, the lower governs; Dec 18: a
+  Detroit deal with a $36,500 flip buyer max showed a $62,500 ceiling from a $63,920 top-level buyer max), and a ceiling flagged
+  `ceiling_needs_vision_check` states no number until a buyer commits one (`VISION_BLOCK`). A deal with no underwriting still uses the
+  queue record's comps buyer max. A locked canonical spec (`deal_ledger.canonical_lock_spec`) no longer puts its typed-in ARV / rehab
+  figures into buyer copy (`CANONICAL_FIGURES_OUT`, `figures_unverified`, `tests/test_v8213_unverified_figures.py`):
+  `apply_canonical_deal_facts` returns a copy without ARV, rehab, their bands, the rehab tier or the teaser, so contract texts, packets and
+  dispo launch pages state the price, layout and HUD rent only.
+- **v8.2.14 texts wait for approval, verified facts only, weekend watch, 2026-12-19** (`tests/test_v8214_approval_and_verified.py`; older
+  fixtures pinned by conftest `_pre_v8214_defaults` / `V8214_SWITCHES`). Operator directive of Dec 18: automated e-mail AND SMS replies
+  approval-only, stop re-checked right before every send, no unsupported facts in a guarded deal's marketing.
+  - **SMS approval-only** (`engine/sms_approval.py`, env `SMS_APPROVAL_ONLY`, default on): every non-operator text reaching
+    `SMSGateway.send_sms` is stored in `state/sms_approvals.json` (id = hash of key + phone; idempotent; a newer draft to the same phone
+    supersedes the older; a sent / rejected draft is never reopened) and raises `SMSApprovalHeld`, after the seller lock and before Telnyx.
+    The outbox marks the row `held_approval` (never retried), the redraft sweep and the reply SLA skip phones with a pending draft, and
+    each new draft sends one throttled `[APPROVE-REPLY]` alert (kind SMS-APPROVAL). `python -m engine.sms_approval --list | --show ID |
+    --send ID [--dry-run] | --reject ID`: `--send` re-checks the seller / operator-only locks and the verified-copy guard, then goes through
+    `scripts/sms_send.py` (every gate). Operator keys (`op-` / `correction-`) are not held.
+  - **Stop at dispatch** (`send_lockdown.STOP_AT_DISPATCH`, `stop_reason`): `email_block` re-reads the global stop list (state + DNC book,
+    `dnc_hit` spellings) before SMTP for every external e-mail, the operator's own included; an unreadable list refuses (fail closed).
+  - **Verified facts only** (`engine/verified_copy.py`, env `VERIFIED_COPY`; deal flag `verified_copy_only`): a guarded deal's outbound
+    copy may not state ARV, rehab, occupancy, rent, yield, Section 8, bedrooms / size, access or deposit claims, a price
+    range, or any dollar figure other than its one buyer price (`price_problem`). Checked at SMTP
+    (`smtp_block`), at the SMS gateway (`SMSUnverifiedCopy`), in `desk_dispatch` (pitches retired `unverified_claims`) and before staging
+    (`anthropic_dispo_brain` uses `marketing_lines`: the price "total cash, as-is" plus the deal's own `verified_lines`; `dispo_launch`
+    builds no launch pack). `deal_ledger._scrub_unverified_facts` (`VERIFIED_FACTS_OUT`) drops those facts from the canonical copy. An
+    unreadable ledger refuses text that names a guarded street.
+  - **Weekend watch** (`scripts/deal_watch.py`, `wholesale-deal-watch.timer` every 15 minutes; config `state/watch_deals.json` with
+    `until`, `services`, `operator_only` and `deals`): read-only; it sends nothing to anyone but the operator. It checks services, pending
+    e-mail / SMS approvals, the unanswered count and its age, overdue inbound texts, that every operator-only phone is still refused and
+    the stop list reads, and per watched deal: one street match, the guard on, stale-copy actions, a new automated send, and deadline
+    warnings at 72 / 48 / 24 / 6 hours (the tightest that applies). One `[DEAL-WATCH]` alert per new problem, again after 6 hours; a failed
+    alert is retried next run; it goes quiet after `until`. Status `state/deal_watch_status.json`; `--check --dry-run` prints only.
 
 ## Coding standards
 
+- **v8.2.15 watch match and guarded contract copy, 2026-12-19** (`tests/test_v8215_watch_and_guarded_copy.py`): `deal_watch._deal_for` takes
+  an exact deal `key` from the watch entry, else one live street match (DEAD rows skipped: a dead "Open title: <street>" row made every run
+  report the watched deal missing). On a verified-facts-only deal `contract_blast.urgency_line` / `urgency_short` state no deposit term and
+  no second closing line when the verified lines already name the closing, `email_body` never doubles the period, and `sms_body` sends the
+  verified lines (never the v7.8 "asking $X" pitch).
+- **v8.2.16 no first-come terms, fail-closed watch key, commitment-only buyers, 2026-12-19** (`tests/test_v8216_first_come_and_buyer_commitment.py`;
+  older fixtures pinned by conftest `_pre_v8216_defaults`). Operator: "We have not authorized a first-come-first-served commitment" and "Hamilton
+  must never display a secured buyer solely because someone confirmed a confidentiality or introduction condition".
+  - A verified-facts-only deal gets no urgency paragraph at all (`contract_blast.GUARDED_NO_URGENCY`): no walk window, no "first signed assignment
+    takes it"; its own verified lines carry the closing. `verified_copy.BANNED` adds `first_come` ("first come", "first (signed) assignment",
+    "first buyer ... takes / wins", "whoever ... first"), so any automated e-mail or text naming a guarded deal with that wording is refused at send.
+    Unguarded signed deals keep the v7.5 paragraph.
+  - `deal_watch`: a configured `key` never falls back to a street match; a key on a DEAD / closed row, a title or paperwork record, a street without
+    the match words, or (with `"contract": true`) an unsigned record is reported as `deal:<label>:key_invalid:<why>` and not watched.
+  - Buyers are reported in three counts (`deal_watch.buyer_status`): non-circumvention confirmations only, written price commitments, commitments
+    with proof of funds; only the last is `secured`. Inside 72 h of the deadline with nothing secured: `deal:<label>:no-committed-buyer`.
+  - `buyer_targets.confirmed_buyer` (`CONFIRMED_NEEDS_COMMITMENT`) needs a confirmed buyer WITH a committed price (or a closed deal): a "Confirmed"
+    alone, or the BUYER_MATCHED / WALKTHROUGH_BOOKED stage it can set, no longer ends a buyer hunt or drops a deal from the digest's list, which now
+    reads "Deals without a committed buyer".
+- **v8.2.17 honest off-market feeder, 2026-12-19** (`tests/test_v8217_offmarket_feeder.py`; switch `OFFMARKET_V8217`, default on). The
+  capacity orchestrator's open-data distress feeder (`free_lead_sourcing.ingest_open_data_distress_supply`) ingested 0 on Dec 19 although the
+  Detroit target file held 12,470 parcels. Three fixes:
+  - A target CSV up to `OFFMARKET_CSV_MAX_DAYS` (14) old is read as is. Re-running an engine inside the feeder's 90 s deadline used the whole
+    deadline, so no row was read.
+  - Cleveland without its bulk files is `cleveland:no_bulk_strict`. The feeder never passes `--lenient-robots` (a robots 403 is a refusal).
+  - An off-market parcel has no ask, days on market or buyer number. The old stub invented a buyer max (ask x 1.15), "viable" and 90 days on
+    market. Now only the public-record value is kept (`underwriting.estimate_only`), the item carries `ask_estimated` + `needs_review`, and
+    it is appended HELD. Releasing one is the operator's decision.
+  - Not changed: the 90 s deadline is shorter than `CONTACT_LOOKUP_MIN_SECONDS` (120), so the feeder never starts a contact lookup. With
+    the lookup quotas used up until they reset, that changes nothing today.
+  - **Engine-retired approvals are not answers** (`tests/test_v8217_engine_retired_not_handled.py`; switches `unanswered.ENGINE_RETIRE_HONEST`,
+    `ai_negotiator.SENT_DECIDES`). When the reply engine SCHEDULED a reply it retired the message's approval as "superseded: handled by the
+    autonomous reply engine" before anything went out; a send later cancelled at send time, or dropped when the desk went approval-only, left the
+    message unanswered while [UNANSWERED] read it as handled and the orphan re-queue skipped it (the Dec 19 reconciliation found 12). Such a row is
+    now ignored by `email_reason` and `orphan_scheduled` (only Sent proves an answer), and a sent scheduled reply records decision "ai_sent". On the
+    first scan after deploy the owed messages are listed and re-queued for approval (one [APPROVE-REPLY] each); nothing is sent by itself.
+  - **Buyer pitch staging switch** (`anthropic_dispo_brain.pitch_staging_on`, env `BUYER_PITCH_STAGING`, default on): the disposition tick's
+    `pitch()` staged new "initial" buyer pitches while every buyer action was on an operator hold (Dec 19 8:41 AM, 6 texts); no switch stopped it.
+    `off` stages none; research, shortlists and replies are unchanged.
+  - **Scoped repair, 2026-12-19 PM** (`tests/test_v8217_quality_and_routing.py`; older fixtures pinned by conftest `_pre_v8217_defaults` /
+    `V8217_SWITCHES`):
+    - **Classifier**: "loan contingency" / "contingent on a loan" is not under contract (the old `contingen\w*` matched any contingency);
+      "off-market options / properties / deals" is not off the market; title / escrow paperwork (mutual release, release form, escrow
+      instructions, EMD refund, disbursement, wire instructions, settlement statement) is `TITLE_ADMIN` (`TITLE_ADMIN_SPLIT`), never
+      POF_REQUEST unless proof of funds is named; no draft, the operator answers it.
+    - **Human required** (`engine/conversation_quality.human_required`, `auto_negotiator.mark_human_required`, `HUMAN_REQUIRED_HOOK`): a
+      request for a person or a call, an objection to AI / automated messages, or frustration ("I already told you") puts the thread on
+      `ai_human_only` (thread key, street, property id) and the sender on the operator-only list (`send_lockdown.edit_operator_only`), with
+      ONE [HUMAN-REQUIRED] alert per thread. The message still reaches the approval queue. A signature's "Call me: <number>" is not a request.
+    - **Conversation quality** (`conversation_quality.review`, run on every routine automatic send: `routine_replies.quality_check`,
+      `QUALITY_ALWAYS`): the whole thread must be read (a partial read holds the reply); no question we asked before or they answered; no
+      property question while they wait on our price or decision; no promise the workflow cannot keep; at most 3 questions and 110 words;
+      no "I reviewed / visited / called / verified"; no tentative statement turned into a fact; no acknowledgment-only reply; no third
+      automated message without an answer; any request for a person stops it. Promises we make are tracked (`record_promises`, state key
+      `promises`).
+    - **Routine lane in approval mode** (`routine_replies.APPROVAL_LANE`, env `ROUTINE_AUTO_IN_APPROVAL`, default off): in shadow_approval a
+      queued price-free administrative draft (status / missing-information asks, acknowledgments with a question) may go by itself after
+      `ROUTINE_MIN_AGE_MINUTES` (3), inside 6 AM-10 PM recipient-local, through every send gate; never a number, a digit, terms, a promise,
+      a media ask, a buy-box answer, TITLE_ADMIN / OPT_OUT / PRICE_* / POF / NO_ASSIGNMENTS / UNDER_CONTRACT / TITLE_LIEN / STATE_HOLD / Spam.
+    - **Buyer check-ins** (`buyer_relationships.checkin_block`, `FULL_ELIGIBILITY`; env `BUYER_CHECKINS`): never a listing agent, an address
+      the lockdown refuses (stop list, operator-only, hand-handled), or a buyer with a held pitch; an unreadable list or ledger holds them all.
+    - **Reply tiers** (`reply_sla.approval_tiers`, hook `reply_sla_tiers` every minute, any day): a pending approval is measured from when
+      they wrote: 5 minutes counted, 8 minutes ONE coalesced [REPLY-SLA 8m], 10 minutes ONE [REPLY-SLA BREACH] (each message once per tier).
+      Nothing goes to the counterparty to beat the clock.
+    - **Polling**: `POLL_EVERY_SECONDS` / `POLL_EVERY_OFF_SECONDS` (defaults 120 / 180, floor 30); the reply engine already runs every 60 s.
+    - **Recipient-local cold window** (`COLD_WINDOW_MODE=recipient_local`, `recipient_zone`, `earliest_et` / `latest_et`): 6 AM-10 PM in the
+      recipient's time zone inside a 6 AM-10 PM Eastern envelope, Monday-Saturday; Sunday stays closed. Unset = the old windows.
+    - **Fleet ceiling** (`FLEET_DAILY_MAX`, default 400): external sends across all mailboxes in 24 h; per-mailbox caps stay stricter.
+    - **Lead reserve** (`supply.RESERVE`, env `SUPPLY_RESERVE_TARGET`, default 1,200): the day refill target and the low-supply alarm.
 - **No placeholders, mock data or TODO stubs in shipped code.** Every scraper is tested live from
   the terminal before it is called done. Parsers have pytest tests against saved real HTML/JSON
   fixtures in `tests/fixtures/`.

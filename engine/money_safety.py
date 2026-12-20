@@ -59,6 +59,79 @@ def accepts(text: str) -> bool:
     return False
 
 
+# v8.2.13 (2026-12-18, a Lansing listing: "the seller will accept $71,000 ... not in the $50,000s" was read as an acceptance of our
+# $53,000 and the deal went to buyer marketing as accepted at $53,000): one reading of a seller-side "accept" sentence with five outcomes.
+#   counter       : the sentence names a number that is not one of ours ("will accept $71,000") -> their number, never our acceptance
+#   conditional   : our number, but "willing to", "subject to", "pending", "once ...", a proof-of-funds / walkthrough / written-offer ask
+#   accepted      : our number (or no number) accepted plainly ("The seller accepted your offer", "We have a deal")
+#   executed_claim: the text SAYS everyone signed ("fully executed", "signed by all parties"); a text never executes a contract by itself
+#   none          : anything else (another buyer's offer, a backup, a question, a hypothetical)
+ACCEPTANCE_STRICT = os.environ.get("ACCEPTANCE_STRICT", "on").strip().lower() not in ("0", "off", "false", "no")
+WILLING = re.compile(r"\b(?:seller|sellers|they|client|owner|owners|we)\s+(?:is|are|would be|will be)\s+willing\s+to\s+accept\b", re.I)
+CONDITIONAL = re.compile(
+    r"\b(?:willing to|subject to|pending|contingent|provided (?:that|we|you)|once (?:we|they|i|you|she|he)|as long as|so long as|"
+    r"(?:with|send(?: over)?|provide|need(?:s)?(?: to see)?|request(?:s|ed|ing)?|require(?:s|d)?)\s+(?:a\s+|your\s+|the\s+)?"
+    r"(?:proof of funds|pof|written offer|walk ?through|signed (?:offer|contract)|pre-?approval)|"
+    r"non-?binding|in writing|on paper|before (?:we|they) (?:sign|go under contract))\b", re.I)
+EXECUTED = re.compile(r"\b(?:fully (?:executed|signed)|signed by (?:all|both) parties|(?:all|both) parties (?:have )?signed|"
+                      r"executed (?:contract|agreement|purchase agreement))\b", re.I)
+_EXEC_PENDING = re.compile(r"\b(?:once|when|after|before|until|if|need|needs|waiting)\b", re.I)
+_QUESTION = re.compile(r"\?|\b(?:if|unless|whether)\b", re.I)
+_MONEY = re.compile(r"\$\s*(\d[\d,]*(?:\.\d+)?)\s*([kK])?\b|\b(\d{2,3}(?:\.\d)?)\s*[kK]\b|\b(\d{2,3},\d{3})\b")
+
+
+def _amounts(part: str) -> list[int]:
+    out = []
+    for m in _MONEY.finditer(part):
+        if m.group(1):
+            raw, k = m.group(1), m.group(2)
+        elif m.group(3):
+            raw, k = m.group(3), "k"
+        else:
+            raw, k = m.group(4), ""
+        try:
+            value = float(raw.replace(",", ""))
+        except ValueError:
+            continue
+        value = value * 1000 if (k or value < 1000) else value
+        if 5_000 <= value <= 5_000_000:
+            out.append(int(value))
+    return out
+
+
+def _ours(amount: int, offers: list[int]) -> bool:
+    return any(abs(amount - o) <= max(500, 0.01 * o) for o in offers if o)
+
+
+def acceptance(text: str, offers: list[int] | None = None) -> dict[str, Any]:
+    """{"kind": counter | conditional | accepted | executed_claim | none, "price": int | None, "evidence": the sentence}."""
+    offers = [int(o) for o in (offers or []) if o]
+    body = str(text or "")
+    result: dict[str, Any] = {"kind": "none", "price": None, "evidence": ""}
+    for part in re.split(r"(?<=[.!?])\s+|\n", body):
+        hit = ACCEPTED.search(part) or WILLING.search(part) or re.search(r"\b(?:would|will|can|could)\s+(?:accept|take|do)\b", part, re.I)
+        if not hit:
+            continue
+        after = _amounts(part[hit.start():])
+        named = after[0] if after else None
+        if named is not None and not _ours(named, offers) and not _QUESTION.search(part) \
+                and not re.search(r"\b(?:another|other (?:buyer|offer)|someone else|backup)\b", part, re.I):
+            return {"kind": "counter", "price": named, "evidence": part.strip()[:200]}
+        if not (ACCEPTED.search(part) or WILLING.search(part)) or _NOT_ACCEPT.search(part):
+            continue
+        price = named or (offers[-1] if offers else None)
+        if WILLING.search(part) or CONDITIONAL.search(part) or CONDITIONAL.search(body):
+            return {"kind": "conditional", "price": price, "evidence": part.strip()[:200]}
+        if result["kind"] == "none":
+            result = {"kind": "accepted", "price": price, "evidence": part.strip()[:200]}
+    if result["kind"] == "none":
+        for part in re.split(r"(?<=[.!?])\s+|\n", body):
+            if EXECUTED.search(part) and not _EXEC_PENDING.search(part) and "?" not in part:
+                result = {"kind": "executed_claim", "price": None, "evidence": part.strip()[:200]}
+                break
+    return result
+
+
 def cap() -> float:
     try:
         return float(os.environ.get("EMD_CAP_USD") or EMD_CAP_DEFAULT)

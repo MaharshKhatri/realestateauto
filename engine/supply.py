@@ -21,6 +21,10 @@ SUPPLY_DAYS = 3.0
 ALARM_DAYS = 3.0                # 2026-12-11 (coordinator): alarm under 3 sending days (was 1)
 BUYER_ALARM = True              # 2026-12-11: the same alarm names every live-deal metro under 10 contactable buyers
 FLOOR = 350                     # the orchestrator's old deal floor stays the minimum
+# v8.2.17 (the operator, 2026-12-19: "A 1,200 eligible lead reserve target with automatic low-supply detection"): the refill aims for at
+# least RESERVE eligible never-e-mailed leads, and supply under it is "low" (the half-day [SUPPLY-LOW] alarm and the red /desk line).
+import os as _os
+RESERVE = max(0, int(_os.environ.get("SUPPLY_RESERVE_TARGET", "1200") or 1200))
 
 
 def _na():
@@ -44,7 +48,7 @@ def daily_capacity(st: dict[str, Any], now: datetime) -> int:
 
 
 def target(capacity: int) -> int:
-    return max(FLOOR, math.ceil(SUPPLY_DAYS * max(0, capacity)))
+    return max(FLOOR, RESERVE, math.ceil(SUPPLY_DAYS * max(0, capacity)))
 
 
 def days(fresh: int, capacity: int) -> float:
@@ -54,7 +58,8 @@ def days(fresh: int, capacity: int) -> float:
 def summary(fresh: int, capacity: int) -> dict[str, Any]:
     d = days(fresh, capacity)
     return {"fresh": fresh, "daily_capacity": capacity, "days": d, "target_days": SUPPLY_DAYS, "target": target(capacity),
-            "alarm_days": ALARM_DAYS, "low": capacity > 0 and fresh < ALARM_DAYS * capacity}
+            "alarm_days": ALARM_DAYS, "reserve": RESERVE,
+            "low": (capacity > 0 and fresh < ALARM_DAYS * capacity) or (RESERVE > 0 and fresh < RESERVE)}
 
 
 def buyer_shortages(now: datetime) -> list[str]:
@@ -88,7 +93,7 @@ def alarm(sup: dict[str, Any], now: datetime) -> bool:
     parts = []
     if sup.get("low"):
         parts.append(f"Fresh never-e-mailed leads: {sup['fresh']} = {sup['days']} sending days at {sup['daily_capacity']} cold e-mails a day "
-                     f"(alarm under {ALARM_DAYS:g} days, target {SUPPLY_DAYS:g} days = {sup['target']}). Drop a [ROUTINE-LEADS] mail or "
+                     f"(alarm under {ALARM_DAYS:g} days or the {sup.get('reserve', RESERVE)} reserve, target {sup['target']}). Drop a [ROUTINE-LEADS] mail or "
                      "add rows to the Duet Sellers sheet.")
     if short:
         parts.append("Live-deal metros under 10 buyers: " + "; ".join(short) + ". Add buyers to the Duet Buyers sheet for these cities.")

@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo
 
 from engine import carrier_lookup, deal_ledger, desk_alerts, desk_state, free_lead_sourcing as sourcing, national_dnc, outreach_policy, sms_copy
 from engine.sms_gateway import (
-    OPT_OUT_TEXT, ComplianceLedger, ProviderError, SMSContact, SMSGateway, SMSGatewayConfig, SMSError,
+    OPT_OUT_TEXT, ComplianceLedger, ProviderError, SMSApprovalHeld, SMSContact, SMSGateway, SMSGatewayConfig, SMSError,
     classify_inbound_text,
 )
 
@@ -1298,6 +1298,8 @@ def send_program_text(gateway, phone, body, key, now, zone, *, kind="buyer", mar
                                   timezone_name=str(zone), queue_if_unavailable=False, program=True)
     except SMSError as exc:
         complete(gateway, key, phone, error=exc, success_time=gateway.clock())
+        if isinstance(exc, SMSApprovalHeld):                          # v8.2.14: a draft for the operator, not a refusal
+            return "held_approval", number
         return "rejected", number
     complete(gateway, key, phone, result, success_time=gateway.clock())
     return result.status, number
@@ -1330,6 +1332,9 @@ def send_operator_text(gateway, phone, body, key, now, zone):
         result = gateway.send_sms(contact=contact, body=body, from_number=number, idempotency_key=key, now=now,
                                   timezone_name=str(zone), queue_if_unavailable=False, program=True)
     except SMSError as exc:
+        if isinstance(exc, SMSApprovalHeld):                         # v8.2.14: held for the operator; the draft carries the text
+            complete(gateway, key, phone, error=exc, success_time=gateway.clock())
+            return "held_approval", number
         if RELEASE_LOCAL_REFUSALS and not isinstance(exc, ProviderError):     # v6.8: refused here, never sent: free the phone+body key
             release(key, gateway.config.state_dir)
         else:
@@ -1391,6 +1396,10 @@ def _dispatch_program(gateway, gate, item, now, rng):
                                   now=now, timezone_name=zone, queue_if_unavailable=False, program=True)
     except SMSError as exc:
         complete(gateway, key, phone, error=exc, success_time=gateway.clock())
+        if isinstance(exc, SMSApprovalHeld):                         # v8.2.14: held for the operator, never re-dispatched
+            if not parent:
+                mark(key, "held_approval", now)
+            return "held_approval"
         if not parent:
             mark(key, "rejected", now)
         if isinstance(exc, ProviderError) and exc.status_code in (401, 402, 403) and not exc.codes:
@@ -1571,6 +1580,8 @@ def send_reply(gateway, message, body, *, key, sleep=time.sleep):
         complete(gateway, key, phone, error=exc, success_time=gateway.clock())
         if isinstance(exc, ProviderError) and set(exc.codes) & LANDLINE:
             return "suppressed", None
+        if isinstance(exc, SMSApprovalHeld):                         # v8.2.14: the reply waits as a draft for the operator
+            return "held_approval", exc.draft_id
         raise
     return complete(gateway, key, phone, result, success_time=gateway.clock()), result.message_id
 

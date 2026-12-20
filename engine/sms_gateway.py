@@ -104,6 +104,18 @@ class SMSSellerLocked(SMSPermissionError):
     """v8.2.2: the listing agent, seller or title company of a signed / accepted deal: only the operator's own texts go."""
 
 
+class SMSApprovalHeld(SMSPermissionError):
+    """v8.2.14: an automated text is held as a draft for the operator (python -m engine.sms_approval --send ID)."""
+
+    def __init__(self, draft_id: str):
+        super().__init__(f"held for approval: draft {draft_id}")
+        self.draft_id = draft_id
+
+
+class SMSUnverifiedCopy(SMSPermissionError):
+    """v8.2.14: an automated text about a verified-facts-only deal carries a claim the deal record does not support."""
+
+
 class SMSDuplicate(SMSError):
     """v6.2 step 3a: the same body to the same number inside 24 h, or a second unprompted text to one number inside 24 h."""
 
@@ -1693,8 +1705,12 @@ def redraft_stuck(ledger: Any, now: datetime, *, state_path: Path | None = None,
     if not isinstance(done, dict):
         done = {}
     reopened = 0
+    from engine import sms_approval
+    waiting = sms_approval.pending_phones(Path(ledger.path).parent if getattr(ledger, "path", None) else None)
     for row in (ledger.stuck_threads(now) if min_age is None else ledger.stuck_threads(now, min_age=min_age)):
         key = f"{row['provider']}:{row['event_id']}"
+        if row["from_phone"] in waiting:                       # v8.2.14: answered, waiting for the operator's approval
+            continue
         if (key in done or classify_inbound_text(row["text"]) in {"stop", "start"} or deal_ledger.binding_request(row["text"] or "")
                 or text_rules.is_reaction(row["text"] or "") or text_rules.is_non_re_spam(row["text"] or "")
                 or text_rules.polite_pass(row["text"] or "")):
@@ -1867,6 +1883,13 @@ class SMSGateway:
         from engine import send_lockdown                           # v8.2.2: the seller side of a signed deal is the operator's
         if why := send_lockdown.sms_block(contact.phone, key):
             raise SMSSellerLocked(why)
+        from engine import sms_approval, verified_copy             # v8.2.14: verified facts only, then the operator approves
+        if not sms_approval.operator_key(key) and (why := verified_copy.text_block(body)):
+            raise SMSUnverifiedCopy(why)
+        if sms_approval.held(key):
+            draft = sms_approval.record(contact.phone, body, key, from_number=sender, reply_to=reply_to,
+                                        state_dir=self.config.state_dir, now=now)
+            raise SMSApprovalHeld(draft)
         from engine import number_screen                           # v8.1.1: no text reaches Telnyx for a number it would refuse (40021)
         if number_screen.SCREEN and (why := number_screen.check(self, contact.phone, now, reply=reply_to is not None)):
             raise SMSNonMobile(why)
@@ -2069,6 +2092,14 @@ class SMSGateway:
                 self.ledger.mark_outbox(
                     row["id"],
                     status="queued",
+                    attempts=attempts,
+                    last_error=str(exc),
+                    now=now,
+                )
+            except SMSApprovalHeld as exc:                       # v8.2.14: the text is a draft for the operator now
+                self.ledger.mark_outbox(
+                    row["id"],
+                    status="held_approval",
                     attempts=attempts,
                     last_error=str(exc),
                     now=now,
@@ -2575,6 +2606,8 @@ __all__ = [
     "SMSProvider",
     "SMSRateLimitError",
     "SMSDuplicate",
+    "SMSApprovalHeld",
+    "SMSUnverifiedCopy",
     "SMSSuppressed",
     "SendResult",
     "TelnyxProvider",

@@ -447,6 +447,18 @@ def first_look(text, profile, *, channel):
     return f"I've saved your buy box and will give you first look at any match this week. {step}"
 
 
+CONFIRMED_NO_GENERIC = True
+
+
+def confirmed_on_live_deal(recipient):
+    """True when this buyer confirmed non-circumvention on a deal that is still live."""
+    from engine import photo_packer
+    who = str(recipient or "").strip().lower()
+    return any(photo_packer.confirmed(d, who) for d in ledger.doc()["deals"].values()
+               if d.get("stage") not in ("DEAD", "ASSIGNED_CLOSED")
+               and not d.get("buyers", {}).get(who, {}).get("withdrawn"))
+
+
 def buyer_packet_reply(inb, rec, item, text, now, first, *, fallback=False, history=()):
     """Select local deals and produce the redacted or recipient-unlocked attachments."""
     from engine import ai_negotiator, photo_packer
@@ -457,6 +469,7 @@ def buyer_packet_reply(inb, rec, item, text, now, first, *, fallback=False, hist
              and not d.get("buyers", {}).get(recipient, {}).get("withdrawn")]
     released = [d for d in deals if photo_packer.confirmed(d, recipient)
                 and d["buyers"][recipient].get("confirmation_message_id") == inb.message_id]
+    already = [d for d in deals if photo_packer.confirmed(d, recipient)]
     photos, show = ASK_PHOTOS.search(text) and not NOT_INTERESTED.search(text), SHOW_DEALS.search(text)
     past = " ".join(row["text"] for row in history if row["from"] == "them")
     clues = " ".join(str(x or "") for x in (text, past, inb.subject, rec.get("city"), rec.get("market"),
@@ -466,6 +479,13 @@ def buyer_packet_reply(inb, rec, item, text, now, first, *, fallback=False, hist
     buy_box = has_buy_box(text)
     if not (released or photos or show or fallback or buy_box):
         return None
+    if CONFIRMED_NO_GENERIC and already and not released:
+        # v8.2.13: a buyer who already confirmed a live deal is talking about THAT deal. A generic "closest matches ...
+        # Reply Confirmed" pitch is wrong (Dec 18: sent twice after the address went out); only an explicit ask for
+        # other deals gets a pitch, and never for the deals they already hold.
+        if not show:
+            return None
+        deals = [d for d in deals if d not in already]
     if buy_box:
         profile = remember_buy_box(profile, text, now, email=recipient, name=inb.sender_name)
     refs = {inb.in_reply_to, *inb.references} - {"", None}
@@ -672,12 +692,14 @@ def teaser_details(deal, price):
     """The address-free description a buyer teaser carries: market, size, occupancy, condition words and a rounded price band."""
     from engine import photo_packer
     deal = ledger.apply_canonical_deal_facts(dict(deal or {}))
+    from engine import verified_copy
+    if verified_copy.guarded(deal):                     # v8.2.14: a verified-facts-only deal states its verified lines and nothing else
+        return " ".join([photo_packer.market_label(deal) + ":", *verified_copy.marketing_lines(deal)])
     facts = deal.get("facts") or {}
     is_uc = deal.get("stage") == "UNDER_CONTRACT" or bool(deal.get("contract_executed"))
     if photo_packer.HIDE_UNCONTRACTED_SPECS_V78 and not is_uc:
         details = [photo_packer.market_label(deal)]
-        occ = str(facts.get("occupancy") or "").lower()
-        if occ in ("vacant", "occupied", "tenant-occupied", "owner-occupied"):
+        if occ := photo_packer.buyer_occupancy(deal):
             details.append(occ)
         arv = deal_underwriting.amount((deal.get("underwriting") or {}).get("arv") or deal.get("arv") or facts.get("media_arv"))
         rehab = deal_underwriting.amount(deal.get("rehab") or (deal.get("underwriting") or {}).get("rehab"))
@@ -839,6 +861,8 @@ def _dispatch_fits(deal, email, buyer):
 
 
 def _stage_metro(deal_id, found, body, now, *, price=None, blast=False, subject=None, mark=None):
+    if not pitch_staging_on():          # v8.2.17: the staging hold covers teasers and metro blasts too
+        return 0
     count = 0
     with desk_state.edit(ledger.path(), {"deals": {}}) as doc:
         current = doc["deals"][deal_id]
@@ -923,6 +947,12 @@ def reply_teaser_body(deal, price):
         return fls.buy_box_teaser({"state": state, "market": photo_packer.market_label(deal), "product": product, "deal": live,
                                    "unit": "2-4 unit building" if _product(deal) == "2-4 unit" else "single-family house",
                                    "beds": deal.get("beds"), "baths": deal.get("baths"), "sqft": deal.get("sqft")})
+    from engine import verified_copy
+    if verified_copy.guarded(deal):                     # v8.2.14: verified lines only, no size, rent or HUD figure
+        return (f"Hi there,\n\nI'm looking for the right buyer for an as-is deal in {photo_packer.market_label(deal)}. "
+                + " ".join(verified_copy.marketing_lines(deal)) + " "
+                'Reply "Confirmed" if you will work through Khatri Acquisitions and will not contact the seller or listing agent directly. '
+                "I can then share the address and details.\n\n" + teaser_footer())
     size = []
     if re.fullmatch(r"\d(?:\.\d)?", str(deal.get("beds") or "")):
         size.append(f"{deal['beds']} beds")
@@ -1031,7 +1061,17 @@ def refill_metro_buyers(now, *, limit=2):
     return added
 
 
+# v8.2.17 (2026-12-19 8:41 AM: the disposition tick staged 6 new buyer pitches while every buyer action was on an operator hold): no switch
+# stopped this path. BUYER_PITCH_STAGING=off (env) stages no buyer pitch, teaser or metro blast here; research, shortlists and replies are
+# unchanged. DISPO_PITCH_ENABLED=0 (the name open PR #48 uses) means the same, so either switch holds it.
+def pitch_staging_on() -> bool:
+    return all(str(os.environ.get(k, "on")).strip().lower() not in ("0", "off", "false", "no")
+               for k in ("BUYER_PITCH_STAGING", "DISPO_PITCH_ENABLED"))
+
+
 def pitch(deal, contacts, now):
+    if not pitch_staging_on():
+        return 0
     if deal.get("priority") not in (0, 1) or desk_dispatch.engaged(deal) >= 3 or deal.get("stage") in ("DEAD", "ASSIGNED_CLOSED"):
         return 0
     offers = 0

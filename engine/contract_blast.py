@@ -29,7 +29,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from engine import deal_ledger, desk_state
+from engine import deal_ledger, desk_state, send_lockdown
 
 LOGGER = logging.getLogger(__name__)
 ET = ZoneInfo("America/New_York")
@@ -164,9 +164,31 @@ def urgency(deal: dict[str, Any], now: datetime) -> dict[str, Any]:
     return {"walk": walk, "closing": closing if closing and closing >= today else None}
 
 
+# v8.2.16 (operator 2026-12-18: "We have not authorized a first-come-first-served commitment"): a verified-facts-only deal carries no
+# urgency paragraph at all (no walk window, no "first signed assignment takes it"); its own verified lines name the closing.
+GUARDED_NO_URGENCY = str(os.environ.get("GUARDED_NO_URGENCY", "on")).strip().lower() not in {"0", "off", "false", "no"}
+
+
+def _guarded(deal: dict[str, Any]) -> tuple[bool, bool]:
+    """v8.2.15: (guarded, closing already stated). A verified-facts-only deal states no deposit term, and no second closing line when its
+    own verified lines already name the closing."""
+    try:
+        from engine import verified_copy
+        if not verified_copy.guarded(deal):
+            return False, False
+        return True, any("closing" in line.lower() for line in verified_copy.marketing_lines(deal))
+    except Exception:                                                # noqa: BLE001 - can't tell: treat as guarded, state no terms
+        return True, False
+
+
 def urgency_line(deal: dict[str, Any], now: datetime) -> str:
     """One short paragraph for an e-mail: the walkthrough window with the listing agent, the closing date, first signed assignment wins."""
     u = urgency(deal, now)
+    guarded, closing_said = _guarded(deal)
+    if guarded and GUARDED_NO_URGENCY:
+        return ""                                                    # v8.2.16: verified lines only (no walk window, no first-come terms)
+    if closing_said:
+        u = {**u, "closing": None}
     parts = []
     if walk := u["walk"]:
         start, end = walk
@@ -177,12 +199,19 @@ def urgency_line(deal: dict[str, Any], now: datetime) -> str:
     if parts:
         parts.append(("Right after the walkthroughs I send title the buyer's signed assignment, and the first buyer with a signed assignment "
                       "and deposit takes it.") if walk else "The first buyer with a signed assignment and deposit takes it.")
+        if guarded:
+            parts[-1] = parts[-1].replace(" and deposit takes it.", " takes it.")
     line = " ".join(parts)
     return "" if FORBIDDEN.search(line) else line
 
 
 def urgency_short(deal: dict[str, Any], now: datetime) -> str:
     u = urgency(deal, now)
+    guarded, closing_said = _guarded(deal)
+    if guarded and GUARDED_NO_URGENCY:
+        return ""
+    if closing_said:
+        u = {**u, "closing": None}
     parts = []
     if walk := u["walk"]:
         start, end = walk
@@ -192,7 +221,8 @@ def urgency_short(deal: dict[str, Any], now: datetime) -> str:
         parts.append(f"closing {_fmt(u['closing'], False)}")
     if not parts:
         return ""
-    line = ", ".join(parts) + ", and the first signed assignment with deposit takes it."
+    line = ", ".join(parts) + (", and the first signed assignment takes it." if guarded else
+                               ", and the first signed assignment with deposit takes it.")
     line = line[0].upper() + line[1:]
     return "" if FORBIDDEN.search(line) else line
 
@@ -205,7 +235,7 @@ def email_body(deal: dict[str, Any], price: float, now: datetime, *, footer: boo
     if buyer_shortlist.marketing(deal) != "allowed":
         return buyer_shortlist.prewarm_body(deal)                    # MI / AL buy-box only: no urgency, no property facts
     urgent = urgency_line(deal, now)
-    body = (f"Hi there,\n\nI have an as-is deal under contract in {brain.teaser_details(deal, price)}."
+    body = (f"Hi there,\n\nI have an as-is deal under contract in {brain.teaser_details(deal, price).rstrip('.')}."
             + (f" {urgent}" if urgent else "")
             + '\n\nReply "Confirmed" if you will work through Khatri Acquisitions and will not contact the seller or listing agent directly, '
               "and I'll send the address, photos and walkthrough details right away.")
@@ -226,6 +256,10 @@ def sms_body(deal: dict[str, Any], now: datetime) -> str:
     if buyer_shortlist.marketing(deal) != "allowed":
         return buyer_shortlist.prewarm_body(deal)
     urgent = urgency_short(deal, now)
+    if _guarded(deal)[0]:                                            # v8.2.15: the verified lines only, never the v7.8 "asking $X" pitch
+        from engine import anthropic_dispo_brain as brain
+        return (f"Hi there, I have an as-is deal under contract in {brain.teaser_details(deal, 0).rstrip('.')}."
+                + (f" {urgent}" if urgent else "") + f" {sms_negotiator.SMS_TERMS}")
     if getattr(sms_negotiator, "CONTRACT_COPY_V78", False):
         return sms_negotiator.under_contract_buyer_pitch(deal, urgent=urgent, terms=True)
     return (f"Hi there, I have an as-is deal under contract in {sms_negotiator._teaser(deal)}." + (f" {urgent}" if urgent else "")
@@ -428,6 +462,8 @@ def _stage(current: dict[str, Any], cands: list[tuple[int, dict[str, Any]]], cop
         phone = deal_ledger.digits(b.get("phone"))
         if b.get("suppressed") or b.get("do_not_contact") or (email and email in agent) or (phone and phone in agent):
             continue
+        if (email and send_lockdown.hand_reason(email)) or (phone and send_lockdown.hand_reason(phone)):
+            continue                                                  # v8.2.12: handled by hand on some deal, or operator-only
         row = buyers.get(email) or buyers.get(phone) or {}
         if (not isinstance(row, dict) or row.get("withdrawn") or row.get("passed") or row.get("terms_sent_id")
                 or row.get("anti_circumvention_confirmed") or bs.passed({**b, **row}, current)):

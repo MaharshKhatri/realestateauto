@@ -161,7 +161,8 @@ RETIRE_UNSENDABLE = True    # v7.0c: a buyer pitch that can never go leaves the 
 # Skip codes that will not change by waiting: the buyer is outside this deal's box or list, the address is dead / risky / stopped, or the
 # person is past the unanswered-touch cap. A cap / gap / quiet-hours / daily-limit skip stays pending (it clears by itself).
 PERMANENT_SKIPS = frozenset({"not_on_deal_buyer_list", "withdrawn", "buy_box_mismatch", "risky_address", "dead_domain", "stop_list",
-                             "conversation:cold_cap", "conversation:annoyed", "conversation:warm_done"})
+                             "conversation:cold_cap", "conversation:annoyed", "conversation:warm_done", "hand_handled",
+                             "unverified_claims"})
 
 
 # v7.3c: buyer pitches retired before the v7.3b hunt unlock (verified buyers on a hunting deal: per-deal cold cap, looser box, greeting
@@ -316,6 +317,9 @@ def cold_send_block(dest, state, now, *, metro=False, hunt=False, stored_verdict
     na = _na()
     if na.suppression_reason(dest, now) or na.is_suppressed(state, dest):
         return "stop_list"
+    from engine import send_lockdown
+    if send_lockdown.hand_reason(dest):                              # v8.2.12: the operator handles this person by hand (any deal)
+        return "hand_handled"
     if why := cold_guard.risky_address(dest):
         return "risky_address: " + why
     if why := cold_guard.dead_domain(dest):
@@ -370,6 +374,33 @@ def reconcile_metro(now):
                     finish(deal["id"], action["id"], "pending", mid, action["mailbox"], now)
 
 
+TEASER_PER_BUYER_DAY = True   # v8.2.13: one buyer teaser per buyer a day across deals (signed-deal contract pitches excepted)
+TEASER_WINDOW_HOURS = 24
+
+
+def teased_recently(deals, dest, now, *, skip_key=None):
+    """True when this buyer address got a cold teaser (pitch / metro_pitch) on ANY deal in the window.
+    Dec 17-18: one Dayton buyer got the same "Still buying in Dayton?" teaser five times from three mailboxes, one per deal."""
+    from datetime import datetime, timedelta
+    since = now - timedelta(hours=TEASER_WINDOW_HOURS)
+    for key, deal in deals.items():
+        for a in (deal.get("actions") or {}).values():
+            if a.get("kind") not in HUNT_PITCH_KINDS or str(a.get("to") or "").lower() != dest:
+                continue
+            if a.get("status") not in ("sent", "reserved"):
+                continue
+            stamp = a.get("updated") or a.get("claimed_at") or ""
+            try:
+                when = datetime.fromisoformat(str(stamp))
+            except ValueError:
+                return True                                  # a sent teaser with no readable time: assume it was today
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=now.tzinfo)
+            if when >= since:
+                return True
+    return False
+
+
 def dispatch(now, accounts, state, used, caps, *, metro_only=False, hunting_only=False, prewarm=False, no_buyer_pitches=False):
     """prewarm (v6.7, operator 2026-12-10: every live deal pre-warmed with buyers, not only the hunting ones): only a NON-hunting deal's
     metro teaser, and it may take this one slot past the 1-in-3 metro share (the caller grants at most one such slot a cycle).
@@ -422,6 +453,10 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False, hunting_only
             retire(key, aid, "buy_box_mismatch", now)
             continue
         contract_pitch = bool(hunt_pitch and _contract(d))
+        if (TEASER_PER_BUYER_DAY and cold and not seller and not contract_pitch
+                and teased_recently(deals, dest, now)):
+            note_skip(key, aid, "buyer_teased_today", now)           # waits for tomorrow; never a second teaser the same day
+            continue
         hunt_verified = bool(hunt_pitch and b and HUNT_BYPASS and (_verified_buyer(b) or contract_pitch and _contract_buyer(b)))
         choices = sorted((acct for acct in accounts if not thread.get("mailbox") or acct.id == thread["mailbox"]),
                          key=lambda acct: used.get(acct.id, 0)/max(1,caps.get(acct.id,1)))
@@ -513,6 +548,10 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False, hunting_only
         if (outreach_policy.cold_error(subject,body) if cold else outreach_policy.copy_error(body + "\n" + subject)) or na.suppression_reason(dest, now):
             if cold:
                 note_skip(key, aid, "copy_or_stop_list", now)
+            continue
+        from engine import verified_copy                              # v8.2.14: a verified-facts-only deal's copy states only verified facts
+        if not seller and verified_copy.problems(body + "\n" + subject, d):
+            retire(key, aid, "unverified_claims", now)         # stale copy is never replayed: a fresh pitch is written from the record
             continue
         if thread.get("message_id") and any(r.get("in_reply_to") == thread["message_id"] and
               r.get("kind") == "reply" and r.get("status") == "sent" for r in state.get("sends", [])):

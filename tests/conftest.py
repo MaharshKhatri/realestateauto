@@ -20,6 +20,7 @@ os.environ["WHOLESALING_HANDOFF_FLAG"] = str(ROOT / "tests" / ".no-handoff-flag.
 # serves its messages from a fake connection instead).
 os.environ["WHOLESALING_IMAP_HOST"] = "127.0.0.1"
 os.environ["WHOLESALING_IMAP_PORT"] = "9"
+os.environ["SUPPLY_RESERVE_TARGET"] = "0"   # v8.2.17: older supply tests (parametrized at import) predate the 1,200 reserve
 # ... and no test may read the laptop's own operator settings or .env: CI has neither, and a Mac that ran My Setup
 # (config/settings.local.yaml, .env) used to fail six tests that the clean CI run passes. These point at paths that never
 # exist, so settings are config/settings.yaml alone on every machine (tests that need operator details set them
@@ -31,6 +32,7 @@ os.environ["WHOLESALE_SERVICE_ENV_FILE"] = str(ROOT / "tests" / ".no-service-env
 # at a per-test file of its own).
 import tempfile  # noqa: E402
 os.environ["WHOLESALE_TELEMETRY_DB"] = str(Path(tempfile.mkdtemp(prefix="njw-telemetry-")) / "telemetry.sqlite")
+os.environ["ORCHESTRATOR_STATUS_PATH"] = str(Path(tempfile.mkdtemp(prefix="njw-orch-")) / "orchestrator_status.json")   # v8.2.18: a test once wrote the VM's real status file
 # ... and no test may see this laptop's ownership markers (data/CLOUD_ACTIVE), take the real writer lock, send a phone push or ping the real health check.
 _SCRATCH_RUNTIME = Path(tempfile.mkdtemp(prefix="njw-runtime-"))
 os.environ["DESK_STATE_DIR"] = str(_SCRATCH_RUNTIME / "state")
@@ -973,4 +975,136 @@ V825_SWITCHES: list[tuple[str, str, object]] = [
     ("engine.auto_negotiator", "SUBJECT_SCOPED", False),
     ("engine.text_rules", "CHECKBACK_ACK", False),
     ("engine.conversation", "ENGAGED_ANSWER_EXEMPT", False),
+]
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _pre_v8211_defaults(request):
+    """v8.2.11: occupancy reaches buyer copy only from a plain, verified statement. Older fixtures run with it off;
+    tests/test_v8211_* run the new rules."""
+    mod_name = request.module.__name__.rpartition(".")[2]
+    if mod_name.startswith("test_v8211_"):
+        yield
+        return
+    import importlib
+    mp = pytest.MonkeyPatch()
+    for module, name, value in V8211_SWITCHES:
+        mp.setattr(importlib.import_module(module), name, value)
+    yield
+    mp.undo()
+
+
+V8211_SWITCHES: list[tuple[str, str, object]] = [
+    ("engine.deal_ledger", "OCCUPANCY_STRICT", False),
+    ("engine.property_record", "VERIFIED_OCCUPANCY_ONLY", False),
+]
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _pre_v8212_defaults(request):
+    """v8.2.12: hand-handled / operator-only contacts get no automated send. Older fixtures flag rows hand_handled / human_thread and
+    still expect their sends; tests/test_v8212_* run the new rule."""
+    mod_name = request.module.__name__.rpartition(".")[2]
+    if mod_name.startswith("test_v8212_"):
+        yield
+        return
+    mp = pytest.MonkeyPatch()
+    mp.setenv("HAND_HANDLED_LOCK", "off")
+    yield
+    mp.undo()
+
+
+V8213_SWITCHES: list[tuple[str, str, object]] = [
+    ("engine.offer_ladder", "SOLVE_CAPPED_BY_UNDERWRITING", False),
+    ("engine.offer_ladder", "VISION_BLOCK", False),
+    ("engine.deal_ledger", "CANONICAL_FIGURES_OUT", False),
+]
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _pre_v8213_defaults(request):
+    """v8.2.13: a remembered buyer-max solve never outranks the deal's own underwriting, and a vision-flagged ceiling states no number.
+    Older fixtures remember a solve with no matching underwriting; tests/test_v8213_* run the new rules."""
+    import importlib
+    mod_name = request.module.__name__.rpartition(".")[2]
+    if mod_name.startswith("test_v8213_"):
+        yield
+        return
+    mp = pytest.MonkeyPatch()
+    for module, name, value in V8213_SWITCHES:
+        mp.setattr(importlib.import_module(module), name, value)
+    yield
+    mp.undo()
+
+
+V8214_SWITCHES: list[tuple[str, str, object]] = [
+    ("engine.send_lockdown", "STOP_AT_DISPATCH", False),
+    ("engine.verified_copy", "ENABLED", False),
+    ("engine.deal_ledger", "VERIFIED_FACTS_OUT", False),
+    ("engine.sms_approval", "ENABLED", False),
+]
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _pre_v8214_defaults(request):
+    """v8.2.14: automated texts wait for the operator's approval, guarded deals carry verified facts only, and the stop list is
+    re-read at dispatch for every e-mail. Older fixtures send texts by themselves; tests/test_v8214_* run the new rules."""
+    import importlib
+    mod_name = request.module.__name__.rpartition(".")[2]
+    if mod_name.startswith("test_v8214_"):
+        yield
+        return
+    mp = pytest.MonkeyPatch()
+    for module, name, value in V8214_SWITCHES:
+        mp.setattr(importlib.import_module(module), name, value)
+    yield
+    mp.undo()
+
+
+V8216_SWITCHES: list[tuple[str, str, object]] = [
+    ("engine.buyer_targets", "CONFIRMED_NEEDS_COMMITMENT", False),
+    ("engine.contract_blast", "GUARDED_NO_URGENCY", False),
+]
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _pre_v8216_defaults(request):
+    """v8.2.16: a "Confirmed" alone is not a committed buyer, and a verified-facts-only deal carries no urgency paragraph (no walk window,
+    no first-come terms). Older fixtures keep the old readings; tests/test_v8216_* run the new rules."""
+    import importlib
+    mod_name = request.module.__name__.rpartition(".")[2]
+    if mod_name.startswith("test_v8216_"):
+        yield
+        return
+    mp = pytest.MonkeyPatch()
+    for module, name, value in V8216_SWITCHES:
+        mp.setattr(importlib.import_module(module), name, value)
+    yield
+    mp.undo()
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _pre_v8217_defaults(request):
+    """v8.2.17: human-required stop, title-administrative split, conversation-quality review on routine sends, full check-in
+    eligibility and the 5 / 8 / 10 minute reply tiers. Older fixtures run with them off; tests/test_v8217_* run the new rules."""
+    mod_name = request.module.__name__.rpartition(".")[2]
+    if mod_name.startswith("test_v8217_"):
+        yield
+        return
+    import importlib
+    mp = pytest.MonkeyPatch()
+    for module, name, value in V8217_SWITCHES:
+        mp.setattr(importlib.import_module(module), name, value)
+    yield
+    mp.undo()
+
+
+V8217_SWITCHES: list[tuple[str, str, object]] = [
+    ("engine.auto_negotiator", "HUMAN_REQUIRED_HOOK", False),
+    ("engine.auto_negotiator", "TITLE_ADMIN_SPLIT", False),
+    ("engine.conversation_quality", "ENABLED", False),
+    ("engine.routine_replies", "QUALITY_ALWAYS", False),
+    ("engine.buyer_relationships", "FULL_ELIGIBILITY", False),
+    ("engine.reply_sla", "TIERS_ON", False),
+    ("engine.supply", "RESERVE", 0),
 ]
