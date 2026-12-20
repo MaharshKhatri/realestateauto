@@ -125,7 +125,8 @@ def _aliased(d: Any, aliases: dict[str, str]) -> Any:
 
 DEAL_KEYS = {"address", "city", "state", "zip", "county", "ask", "mls_number", "arv", "rehab", "max_offer", "offer", "fee",
              "sqft", "beds", "baths", "year_built", "taxes", "units", "vacant", "dom", "flood", "agent_name", "agent_email",
-             "agent_phone", "risk_flags", "source_url", "notes", "human_only", "comps", "gate_status", "verified", "max_seller_offer", *DEAL_ALIASES}
+             "agent_phone", "risk_flags", "source_url", "notes", "human_only", "comps", "gate_status", "verified", "max_seller_offer",
+             "source_observed_at", "source_updated_at", "source_type", "verification_method", "verification_status", *DEAL_ALIASES}
 BUYER_KEYS = {"company", "name", "org", "email", "phone", "state", "county", "counties", "kind", "price_band", "source_url", "notes"}
 DEAL_HINT_KEYS = {"address", "ask", "arv", "rehab", "mls_number", "max_offer", "list_price"}
 BUYER_KINDS = ("flipper", "investor_agent", "investor_friendly_broker")
@@ -662,6 +663,11 @@ def check_deal(raw: Raw, n: int, known: Known, dns_check: DnsCheck | None, ask_c
                             "list_price": _money(ask)}
     if _s(d.get("mls_number")):
         spec["mls_number"] = _s(d.get("mls_number"))
+    # v8.2.19: the research record's own evidence rides into the queue spec instead of being dropped here. It is data, never a verdict:
+    # routine_ingest decides freshness from source_observed_at and never upgrades verification from the presence of these fields.
+    for key in ("source_observed_at", "source_updated_at", "source_url", "source_type", "verification_method", "verification_status"):
+        if _s(d.get(key)):
+            spec[key] = _s(d.get(key))
     spec.update({"arv": _money(nums["arv"]), "est_rehab": _money(nums["rehab"]), "max_seller_offer": _money(float(contract))})
     if _s(d.get("agent_name")):
         spec["agent_name"] = _s(d.get("agent_name"))
