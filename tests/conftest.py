@@ -9,7 +9,9 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 FIXTURES = Path(__file__).parent / "fixtures"
+import net_isolation  # noqa: E402  (tests/net_isolation.py: deterministic network isolation)
 # No test may reach a real Google Calendar, even on a laptop where setup-calendar has run: the OAuth files point
 # at paths that never exist (tests/test_gcal.py swaps in its own token and a fake Google service).
 os.environ["WHOLESALING_GCAL_TOKEN"] = str(ROOT / "tests" / ".no-calendar-token.json")
@@ -48,6 +50,38 @@ os.environ["AI_LEDGER_PATH"] = str(_SCRATCH_RUNTIME / "api_ledger.json")
 os.environ["LLM_GOLDEN_DIR"] = str(_SCRATCH_RUNTIME / "golden")
 for _name in ("NTFY_TOPIC", "HEALTHCHECKS_PING_URL"):
     os.environ.pop(_name, None)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_external_network(monkeypatch):
+    """No test may reach a real external service.
+
+    Production code really sends Gmail SMTP/IMAP, Telnyx and paid model API
+    requests. Before this guard, a test that reached `desk_alerts.emit` opened
+    a real `smtp.gmail.com:465` connection and hung for the production timeout.
+    Every non-loopback socket and SMTP connection now raises
+    `net_isolation.ExternalNetworkBlocked` immediately, with the host and port
+    in the message. Tests that need the send path use `smtp_outbox` to record
+    messages deterministically; `external_network` exposes what was blocked.
+    """
+    guard = net_isolation.install(monkeypatch)
+    yield guard
+
+
+@pytest.fixture
+def external_network(_isolate_external_network):
+    """The blocked-attempt recorder for this test (`.attempts`, `.targets()`)."""
+    return _isolate_external_network
+
+
+@pytest.fixture
+def smtp_outbox(_isolate_external_network, monkeypatch):
+    """Deterministic SMTP: messages are recorded, never sent.
+
+    Returns an Outbox with `.messages` (envelope, subject, body, raw bytes),
+    `.subjects()`, `.to(address)` and `.assert_sent_to(address)`.
+    """
+    return net_isolation.install_smtp_recorder(monkeypatch, _isolate_external_network)
 
 
 @pytest.fixture(autouse=True)
