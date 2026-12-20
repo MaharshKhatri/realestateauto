@@ -47,7 +47,7 @@ def test_common_aliases_normalise_into_the_scout_drop_schema_without_adding_clai
     assert item["max_offer"] == 150000 and item["agent_email"] == "pat@brokerage.com"
     assert "status" not in item and "verified" not in item and "eligible" not in item
     assert any("ignored headers" in w and "Status, Verified" in w for w in result.warnings)
-    assert item["observed_at"] == "2026-12-18T00:00:00+00:00"
+    assert item["source_observed_at"] == "2026-12-18T00:00:00+00:00"
 
 
 def test_a_missing_arv_or_max_offer_is_staged_and_never_computed():

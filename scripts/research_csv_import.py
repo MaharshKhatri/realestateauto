@@ -506,7 +506,7 @@ def convert(rows: Iterable[tuple[int, dict[str, Any]]], *, kind: str = "auto", s
         if not raw_when:
             result.warnings.append(f"row {row_no}: no evidence date; freshness cannot be established from this file")
         elif seen is not None and item is not None:
-            item["observed_at"] = seen.isoformat()      # the research date rides along; the queue still re-checks the listing itself
+            item["source_observed_at"] = seen.isoformat()   # the research date rides along; the queue holds anything it cannot date
         candidates.append((row_no, source or row_source, item or {}, seen, raw_when, row_kind))
     stale = _check_evidence([(r, s, i, d, raw) for r, s, i, d, raw, _k in candidates], now, max_age_days)
     stale_rows = {(s.row, s.kind) for s in stale}

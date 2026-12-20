@@ -163,14 +163,27 @@ def really_ours(message_id: str) -> bool:
 
 # -- building queue items ------------------------------------------------------------------------------------------------------------------
 def deal_item(spec: dict[str, Any], now: datetime) -> dict[str, Any] | None:
-    """A Track-2 item from a verified upsert_lead spec, or None when it has no agent e-mail (a deal with no e-mail is the operator's)."""
+    """A Track-2 item from a verified upsert_lead spec, or None when it has no agent e-mail (a deal with no e-mail is the operator's).
+
+    The item's freshness comes from the record's own source observation, never from the fact that it was imported today: an import
+    that carries no observation, an observation older than the queue's window, one in the future, or one the source updated after it
+    was observed stays HELD. `source_observed_at`, `source_updated_at`, `imported_at`, `source_url`, `source_type`,
+    `verification_method` and `verification_status` ride along exactly as given (the import time is the real one).
+    """
     from engine import free_lead_sourcing as fls
+    from engine import import_evidence
     if not spec.get("agent_email"):
         return None
     c = {"agent_name": spec.get("agent_name") or "", "agent_email": spec["agent_email"], "street": spec.get("address"),
          "city": spec.get("city"), "state": spec.get("state"), "zip": spec.get("zip"), "ask": spec.get("list_price"),
          "market": spec.get("city"), "email_verdict": "UNVERIFIED_ROUTINE"}
     item = fls.build_deal_item(c, source=SOURCE, id_prefix="RT", now=now, buyer_density={})
+    evidence = import_evidence.assess(spec, now=now, max_age_hours=float(getattr(_na(), "FRESHNESS_MAX_AGE_HOURS", 72) or 72))
+    item.update(evidence.as_item_fields())
+    item["freshness_checked"] = evidence.source_observed_at      # "" when unknown: the loader then holds it
+    item["freshness_hold"] = not evidence.fresh
+    if evidence.hold_reason:
+        item["freshness_reason"] = evidence.hold_reason
     item["routine"] = {k: spec.get(k) for k in ("arv", "est_rehab", "max_seller_offer", "mls_number", "risk_flags", "human_only",
                                                  "no_assignment", "skip_direct_offer") if spec.get(k) is not None}
     if spec.get("human_only") or spec.get("skip_direct_offer") or spec.get("no_assignment"):
