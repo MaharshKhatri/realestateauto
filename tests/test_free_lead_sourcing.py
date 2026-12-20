@@ -3418,7 +3418,8 @@ def test_orchestrator_active_reads_its_status_files_age(env, monkeypatch):
     (env.tmp / "orchestrator_status.json").write_text(json.dumps({"updated_at": "yesterday"}))
     assert not fls.orchestrator_active(EVENING)
     monkeypatch.delenv("ORCHESTRATOR_STATUS_PATH")
-    assert fls.orchestrator_status_path() == _co().STATUS_PATH                                 # the file the orchestrator writes
+    assert fls.orchestrator_status_path() == fls.ROOT / "state" / "orchestrator_status.json"   # the file the orchestrator writes
+    assert _co().STATUS_PATH.name == "orchestrator_status.json"                                # (tests point the orchestrator at scratch)
 
 
 def test_while_the_orchestrator_runs_the_hooks_defer_their_refill_and_run_everything_else(env, monkeypatch, capsys):

@@ -27,6 +27,7 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setattr(na, "pause_active", lambda st, now, acct="primary": None)
     monkeypatch.setattr(co, "DIRECTIVES_PATH", tmp_path / "priority_directives.json")
     monkeypatch.setattr(co, "ROOT", tmp_path)
+    monkeypatch.setattr(co, "STATUS_PATH", tmp_path / "state" / "orchestrator_status.json")   # v8.2.18: never the real status file
     (tmp_path / "state").mkdir()
     return tmp_path
 

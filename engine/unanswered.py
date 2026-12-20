@@ -120,6 +120,12 @@ def orphan_scheduled(inb: Any, *, approvals: list[dict[str, Any]], an_state: dic
 
 
 # -- reasons -------------------------------------------------------------------------------------------------------------------------
+# v8.2.18 (2026-12-19 reconcile): rows the operator closed as stale / resolved, or moved to a human (human_required: a call is owed, not an
+# e-mail; operator_review: answered by hand) are decisions, not owed replies. Before this the [UNANSWERED] list went from 4 to 14.
+RECONCILED_HANDLED = True
+RECONCILED_STATUSES = ("stale", "resolved", "human_required", "operator_review")
+
+
 def email_reason(inb: Any, rec: dict[str, Any] | None, *, approvals: list[dict[str, Any]], an_state: dict[str, Any], thread_key: str = "",
                  status: dict[str, Any] | None = None) -> tuple[str, str] | None:
     """(reason, command) for one unanswered e-mail, or None when it is not ours to list (a pending draft: [UNSENT-DRAFT] has it)."""
@@ -128,7 +134,7 @@ def email_reason(inb: Any, rec: dict[str, Any] | None, *, approvals: list[dict[s
     item = next((i for i in reversed(approvals) if i.get("message_id") == inb.message_id and not engine_retired(i)), None)
     if item is not None:
         st_ = item.get("status")
-        if st_ in ("rejected", "dismissed", "sent", "info", "superseded"):
+        if st_ in ("rejected", "dismissed", "sent", "info", "superseded") or (RECONCILED_HANDLED and st_ in RECONCILED_STATUSES):
             return None                                              # the operator decided (or it went): not unanswered
         if st_ == "pending":
             extra = item.get("llm") or item.get("extra") or {}

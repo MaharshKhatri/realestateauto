@@ -32,6 +32,7 @@ os.environ["WHOLESALE_SERVICE_ENV_FILE"] = str(ROOT / "tests" / ".no-service-env
 # at a per-test file of its own).
 import tempfile  # noqa: E402
 os.environ["WHOLESALE_TELEMETRY_DB"] = str(Path(tempfile.mkdtemp(prefix="njw-telemetry-")) / "telemetry.sqlite")
+os.environ["ORCHESTRATOR_STATUS_PATH"] = str(Path(tempfile.mkdtemp(prefix="njw-orch-")) / "orchestrator_status.json")   # v8.2.18: a test once wrote the VM's real status file
 # ... and no test may see this laptop's ownership markers (data/CLOUD_ACTIVE), take the real writer lock, send a phone push or ping the real health check.
 _SCRATCH_RUNTIME = Path(tempfile.mkdtemp(prefix="njw-runtime-"))
 os.environ["DESK_STATE_DIR"] = str(_SCRATCH_RUNTIME / "state")
