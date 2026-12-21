@@ -120,3 +120,14 @@ class Controls(TestCase):
         for changes in (dict(withdrawn=True), dict(pof_verified=False), dict(commitment_message_id=""),
                         dict(committed_price="inf"),dict(committed_price=99500)):
             self.assertTrue(buyer_first_block(dict(d,buyers={"two":dict(b,**changes)}),95000))
+
+    def test_channel_boundary(self):
+        for source in ("inbound_STOP", "unknown", "", "public", "inbound_session"):
+            self.assertFalse(dc.sms_permission(dict(sms_permitted=True, consent_source=source),
+                                               program=True,reply=False,active=True))
+        self.assertTrue(dc.sms_permission(None, program=False,reply=True,active=True))
+        self.assertFalse(dc.sms_permission(None, program=False,reply=False,active=True))
+        self.assertTrue(dc.sms_permission(dict(sms_permitted=True,consent_source="signed opt in"),
+                                          program=True,reply=False,active=False))
+        self.assertFalse(dc.prospect_hold("123 Example St", "Still available?"))
+        self.assertTrue(dc.prospect_hold("123 Example St", "I can offer $90,000."))
