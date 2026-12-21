@@ -3705,7 +3705,7 @@ def poll_inbox(st: dict[str, Any], book: dict[str, dict[str, Any]], now: datetim
         cursor = slot.get("last_uid")
         from engine.auto_negotiator import gmail_imap, imap_scoped_search
         since = (now - timedelta(days=3)).strftime("%d-%b-%Y")
-        if slot.get("validity") != validity or cursor is None:
+        if cursor is None:
             typ, data = (imap_scoped_search(conn, 3, since, tail=True) if gmail_imap(conn)
                          else conn.uid("search", None, "ALL"))
             if typ != "OK":
@@ -3713,6 +3713,18 @@ def poll_inbox(st: dict[str, Any], book: dict[str, dict[str, Any]], now: datetim
             uids = [int(x) for x in (data[0].split() if typ == "OK" and data and data[0] else [])]
             slot.update({"validity": validity, "last_uid": max(uids) if uids else 0})
             return counts
+        if slot.get("validity") != validity:
+            # v8.3.1: a UIDVALIDITY change (Gmail rebuild / mailbox recreation) used to reset the cursor to the newest UID,
+            # silently skipping every reply already sitting in the mailbox. Process the bounded 3-day window instead.
+            typ, data = (imap_scoped_search(conn, 3, since, tail=True) if gmail_imap(conn)
+                         else conn.uid("search", None, "ALL"))
+            if typ != "OK":
+                raise OSError("IMAP inbox search failed")
+            recovered = sorted(int(x) for x in (data[0].split() if typ == "OK" and data and data[0] else []))
+            slot["validity"] = validity
+            slot["last_uid"] = max(0, recovered[0] - 1) if recovered else 0
+            slot["recovered_uids"] = len(recovered)
+            cursor = slot["last_uid"]
         uid = f"{int(cursor) + 1}:*"
         typ, data = (imap_scoped_search(conn, 3, since, "UID", uid, tail=True) if gmail_imap(conn)
                      else conn.uid("search", None, f"UID {uid}"))
@@ -5354,7 +5366,8 @@ HOOK_MODULES = ("engine/ceo_negotiator.py", "engine/ceo_research_tools.py", "eng
                 "engine/buyer_targets.py", "engine/unsent_drafts.py", "engine/unanswered.py",
                 "engine/routine_ingest.py", "engine/reply_teasers.py", "engine/buyer_shortlist.py", "engine/salvage.py",
                 "engine/dispo_ladder.py", "engine/reverse_wholesale.py", "engine/listing_intel.py", "engine/caller_name.py",
-                "engine/agent_network.py", "engine/ceo_actions.py")
+                "engine/agent_network.py", "engine/ceo_actions.py", "engine/contract_state.py",
+                "engine/supply_continuity.py", "engine/business_watchdogs.py")
 HOOKS: dict[str, dict[str, Any]] = {
     "ceo_actions": {"regime": "any", "every": 15},
     "brain_30m": {"regime": "business", "every": 30},
@@ -5383,6 +5396,9 @@ HOOKS: dict[str, dict[str, Any]] = {
     "dispo_ladder": {"regime": "any", "every": 30},             # v6.9: deadline-aware buyer price ladder, [DEAL-AT-RISK], comps backfill                              # v6.6 Part E: the daily salvage pass (any day, inside reply hours)
     "agent_network": {"regime": "business", "every": 60},       # v7.8: 21-day pocket-listing check-ins for responsive dead/passed agents
     "reply_sla_tiers": {"regime": "any", "every": 1},           # v8.2.17: 5 / 8 / 10-minute reply SLA tiers, 24/7 (reports to the operator only)
+    "supply_continuity": {"regime": "business", "every": 15},   # v8.3.1: measured inventory + authorized refill
+    "supply_continuity_night": {"regime": "off", "every": 30},  # v8.3.1: overnight replenishment without a 4-hour gap
+    "business_watchdogs": {"regime": "any", "every": 15},       # v8.3.1: outcome alarms, independent of process liveness
 }
 STRATEGY_WINDOW = timedelta(minutes=90)
 HOOKS_ENABLED = True                    # tests turn it off

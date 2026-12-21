@@ -466,6 +466,16 @@ def scan(now: datetime | None = None, *, io: Any = None, days: int = LOOKBACK_DA
     except Exception:                                                  # noqa: BLE001
         partners = []
     idx = an.build_index(st_main, queue, partners)
+    try:
+        from engine import deal_ledger
+        deals = deal_ledger.doc().get("deals") or {}
+    except Exception:                                                  # noqa: BLE001 - an unreadable ledger never invents an answer
+        deals = {}
+    try:
+        from engine import sms_transport
+        text_history = sms_rows(Path(sms_transport.root()) / "sms_compliance.db", now - timedelta(days=LOOKBACK_DAYS))
+    except Exception:                                                  # noqa: BLE001 - no readable texts = no cross-channel claim
+        text_history = {}
     an_state = an.load_state()
     approvals = an.load_approvals()["items"]
     own = {a.lower() for a in io.own_addresses()}
@@ -489,6 +499,17 @@ def scan(now: datetime | None = None, *, io: Any = None, days: int = LOOKBACK_DA
                     continue                                          # only known deal / buyer threads count
                 if email_answered(m, sent, own, street=str((rec or {}).get("street") or "")):
                     continue
+                deal = deals.get(str((rec or {}).get("id") or "")) if rec else None
+                if deal:
+                    from engine import response_reconciliation as rr
+                    contacts = {m.sender, str((rec or {}).get("to") or ""), str(deal.get("agent_phone") or "")}
+                    if rr.answered_by_deal_action(deal, inbound_at=m.date, channel="email", contacts=contacts):
+                        continue
+                    from engine import deal_ledger
+                    phone = deal_ledger.digits(deal.get("agent_phone"))[-10:]
+                    if phone and any(when > _utc(m.date) and direction != "in"
+                                     for when, direction in text_history.get(phone, [])):
+                        continue
                 if NO_ANSWER_DUE and no_answer_due(m, rec, knows=idx.knows):
                     continue
                 try:

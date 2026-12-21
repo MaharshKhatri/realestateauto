@@ -415,6 +415,11 @@ def hunt_trigger(deal: dict[str, Any], text: str = "") -> str:
 
 def mark_hunt(deal: dict[str, Any], now: datetime, text: str = "") -> bool:
     """Mutates `deal` (inside a ledger edit). -> True when it just entered BUYER_HUNT."""
+    # v8.3.1: a withdrawn deal can never enter a buyer hunt from a stale contract label.
+    from engine import contract_state
+    if contract_state.withdrawal_reason(deal):
+        contract_state.reconcile_deal(deal, now)
+        return False
     # Reconcile stale labels without re-entering BUYER_HUNT and scheduling a blast.
     if CONFIRMED_NEEDS_COMMITMENT and deal.get("status") in {"buyer_confirmed", "buyer_unconfirmed_review"}:
         if deal.get("stage") not in CLOSED:
