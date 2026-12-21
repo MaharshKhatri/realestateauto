@@ -95,24 +95,32 @@ class JsonDedupe:
     def __init__(self, path: str | Path):
         self.path = Path(path)
         self._seen: set[str] = set()
-        if self.path.exists():
-            try:
-                loaded = json.loads(self.path.read_text())
-                self._seen = {str(k) for k in loaded} if isinstance(loaded, list) else set()
-            except (OSError, ValueError):
-                self._seen = set()
+        self._seen = self._load()
+
+    def _load(self):
+        from engine import desk_state
+        values = desk_state.read(self.path, [])
+        if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+            raise ValueError("invalid inbound dedupe state")
+        return set(values)
+
+    def claim(self, key):
+        from engine import desk_state
+        with desk_state.lock(self.path.with_name(self.path.name + ".lock")):
+            current = self._load()
+            if key in current:
+                self._seen = current
+                return False
+            current.add(key)
+            desk_state.atomic(self.path, json.dumps(sorted(current)))
+            self._seen = current
+            return True
 
     def seen(self, key: str) -> bool:
         return key in self._seen
 
     def remember(self, key: str) -> None:
-        if key in self._seen:
-            return
-        self._seen.add(key)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_name(self.path.name + ".tmp")
-        tmp.write_text(json.dumps(sorted(self._seen)))
-        os.replace(tmp, self.path)
+        self.claim(key)
 
 
 class SentIndex:
@@ -184,7 +192,9 @@ class FastInbound:
 
         action, reason = self._classify(message)
         escalation, age = self._escalation(message, now) if action in AWAITING_ACTIONS else (None, None)
-        self.dedupe.remember(key)
+        if not self.dedupe.claim(key):
+            return Decision(message.mailbox, message.message_id, message.thread_id, message.sender,
+                            "already_seen", "another worker handled this message")
         return Decision(message.mailbox, message.message_id, message.thread_id, message.sender,
                         action, reason, escalation=escalation, age_minutes=age)
 
@@ -201,7 +211,7 @@ class FastInbound:
 
     @staticmethod
     def _escalation(message: InboundMessage, now: datetime) -> tuple[int | None, float | None]:
-        if message.received_at is None:
+        if message.received_at is None or message.received_at.tzinfo is None or message.received_at > now:
             return None, None
         age = (now - message.received_at).total_seconds() / 60.0
         level = None
@@ -238,6 +248,9 @@ def sweep(mailboxes: Sequence[str], fetch: Callable[[str], Sequence[InboundMessa
     failed: list[str] = []
     deferred: list[str] = []
     checked = 0
+    # Oldest attempt first, including missed mailboxes after an exhausted sweep.
+    mailboxes = sorted(mailboxes, key=lambda m: states[m].last_attempt.timestamp()
+                       if m in states and states[m].last_attempt else float("-inf"))
     for position, mailbox in enumerate(mailboxes):
         state = states.setdefault(mailbox, MailboxPollState(mailbox))
         if budget_seconds is not None and monotonic() - started > budget_seconds:
@@ -246,6 +259,8 @@ def sweep(mailboxes: Sequence[str], fetch: Callable[[str], Sequence[InboundMessa
         state.last_attempt = now
         try:
             batch = list(fetch(mailbox))
+            if on_batch is not None:
+                on_batch(mailbox, batch)
         except Exception as exc:                                     # noqa: BLE001 - one bad mailbox never stops the rest
             state.ok = False
             state.error = type(exc).__name__
@@ -256,7 +271,5 @@ def sweep(mailboxes: Sequence[str], fetch: Callable[[str], Sequence[InboundMessa
         state.last_ok = now
         state.checked = len(batch)
         checked += len(batch)
-        if on_batch is not None:
-            on_batch(mailbox, batch)
     return {"elapsed": monotonic() - started, "failed": failed, "deferred": deferred,
             "checked": checked, "states": states}
