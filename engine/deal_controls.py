@@ -8,6 +8,7 @@ MARKETING = {"pitch", "metro_pitch", "price_update", "address_and_window", "buye
 WITHDRAWN = re.compile(r"\b2229[\W_]+hamilton\b|\bbc[\W_]*26[\W_]*70204\b", re.I)
 CLAIM = re.compile(r"\b(?:arv|after[ -]repair value|guaranteed profit|guaranteed return|safmr)\b|"
                    r"\b(?:drywall|finishes|wiring|roof)\b.{0,35}\b(?:replaced|remediated|new)\b|"
+                   r"\b(?:new|replaced|redone|installed|repaired)\b.{0,24}\b(?:drywall|finishes|wiring|roof)\b|"
                    r"\b(?:updated|renovated) kitchen\b|\bfirst .{0,65}\b(?:locks|wins|takes) it\b|"
                    r"\d+(?:\.\d+)?\s*%\s*(?:projected |cash |all-cash )*(?:yield|roi|return|cap rate)", re.I | re.S)
 
@@ -31,6 +32,9 @@ def stopped(d):
 def text_hold(text):
     if WITHDRAWN.search(text):
         return "withdrawn property: no automated contact"
+    if re.search(r"(?i)\b(?:walkthrough|showing|appointment) (?:is |has been )?(?:set|booked|confirmed|tomorrow)\b|"
+                 r"\b(?:i|we)(?: will|['’]ll) (?:be there|attend|meet you)\b", text):
+        return "verify both sides of appointment before confirming"
     if CLAIM.search(text):
         return "valuation, condition or commitment requires human review"
     return ""
