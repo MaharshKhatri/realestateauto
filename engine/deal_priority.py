@@ -7,9 +7,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-EMD_CAPITAL = 1000.0                       # the operator's liquid earnest money (2026-12-03)
+from engine.deal_controls import money, stopped
 DEFAULT_DAYS = 21
-MIN_FEE = 2500.0
+MIN_FEE = 5000.0
 
 BASE = 0.04                                # a person answered
 UP = {"seller_number": 0.06, "wants_offer": 0.06, "access": 0.03, "vacant": 0.02, "motivated": 0.03}
@@ -29,28 +29,34 @@ class Priority:
 
 def priority(facts: dict[str, Any]) -> Priority:
     """facts: price (their number, else the ask), max_buy (what an end buyer pays), days, emd_required and the boolean keys of UP / DOWN / DEAD."""
-    days = max(7, int(facts.get("days") or DEFAULT_DAYS))
+    days = max(7, int(money(facts.get("days")) or DEFAULT_DAYS))
     why = [text for key, text in DEAD.items() if facts.get(key)]
-    if float(facts.get("emd_required") or 0) > EMD_CAPITAL:
-        why.append(f"deposit above the ${EMD_CAPITAL:,.0f} on hand")
+    emd = money(facts.get("emd_required", 0))
+    cash = money(facts.get("unrestricted_cash"))
+    if stopped(facts) or facts.get("assignment_allowed") is False:
+        why.append("inactive or restricted")
+    if emd is None or emd < 0 or (emd and (cash is None or cash < emd)):
+        why.append("verify unrestricted cash before deposit")
+    if facts.get("arv_unverified"):
+        why.append("verify resale before ranking")
     if why:
         return Priority(0.0, 0.0, 0.0, days, why)
     price, max_buy = facts.get("price"), facts.get("max_buy")
     if not price or not max_buy:
         return Priority(0.0, 0.0, 0.0, days, ["no price or no value on record: get it before ranking"])
-    spread = float(max_buy) - float(price)
+    costs = money(facts.get("assignment_costs", 0))
+    if any((money(v) or 0) <= 0 for v in (price, max_buy)) or costs is None or costs < 0:
+        return Priority(0, 0, 0, days, ["invalid economics"])
+    price, max_buy = money(price), money(max_buy) - costs
+    spread = max_buy - price
+    if spread < MIN_FEE:
+        return Priority(0, 0, spread, days, ["insufficient net spread"])
     p = BASE + sum(w for key, w in UP.items() if facts.get(key))
-    reach = (float(max_buy) - MIN_FEE) / float(price)       # what we can contract at, against their number
-    if reach < 0.75:
-        return Priority(0.0, 0.0, max(0.0, spread), days, [f"our ceiling is {reach:.0%} of their number (under the 75% floor)"])
-    p *= 1.0 if reach >= 1.0 else max(0.1, (reach - 0.75) / 0.25)
     for key, mult in DOWN.items():
         if facts.get(key):
             p *= mult
             why.append(key.replace("_", " "))
-    if reach < 1.0:
-        why.append(f"they must come down: our ceiling is {reach:.0%} of their number")
-    spread = max(MIN_FEE if reach >= 0.9 else 0.0, spread)  # a close gap is still worth the minimum fee if negotiated
+
     p = round(min(p, 0.35), 3)
     return Priority(round(p * spread / days, 1), p, round(spread), days, why)
 
