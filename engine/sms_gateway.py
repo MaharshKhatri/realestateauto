@@ -54,7 +54,7 @@ LOGGER = logging.getLogger(__name__)
 TELNYX_MESSAGES_URL = "https://api.telnyx.com/v2/messages"
 TWILIO_MESSAGES_URL = "https://api.twilio.com/2010-04-01/Accounts/{account_sid}/Messages.json"
 OPT_OUT_TEXT = "Reply STOP to opt out."
-APPEND_OPT_OUT = False                 # v5.9: off for good (the operator's call, 2026-12-09); SMS_APPEND_OPT_OUT in .env no longer turns it on
+APPEND_OPT_OUT = True
 BUYER_OPTIN_V78 = True                 # v7.8: upgrade inbound buyer 'send all deals' texts to sms_permitted=1
 _STOP_LINE = re.compile(r"[ \t]*\b(?:Reply|Text) STOP\b[^.\n]*\.?", re.I)
 
@@ -1427,13 +1427,9 @@ class ComplianceLedger:
             consent = db.execute(
                 "SELECT * FROM consent WHERE phone=?", (contact.phone,)
             ).fetchone()
-            direct_b2b = os.getenv("SMS_DIRECT_B2B", "").strip().lower() in ("1", "true", "yes", "on")
-            permitted = bool(
-                (consent and consent["sms_permitted"] and (not program or consent["consent_source"]))
-                or (direct_b2b and contact.sms_permitted and (not program or contact.consent_source))
-            )
+            from engine.deal_controls import sms_permission
             session_active = self._session_active(db, contact.phone, now)
-            if not permitted and (program or not session_active):
+            if not sms_permission(consent, program=program, reply=reply_to is not None, active=session_active):
                 db.execute("ROLLBACK")
                 raise SMSPermissionError(
                     "No express SMS permission or active inbound-session window"
@@ -1863,9 +1859,7 @@ class SMSGateway:
             self.ledger.queue_outbox(outbox_id=key, contact=contact, from_number=sender, body=body,
                                      send_after=now + timedelta(minutes=10), now=now, last_error="10DLC campaign pending")
             return SendResult(status="queued", idempotency_key=key, send_after=now + timedelta(minutes=10), detail="10DLC campaign pending")
-        # v5.9 (operator 2026-12-09): no carrier STOP-notice line on any outbound text, the first one included; a body queued before
-        # the change loses it here. Inbound STOP / UNSUBSCRIBE / CANCEL / QUIT / "don't text me" is still honored silently.
-        body = strip_opt_out(body)
+        # Keep opt-out instructions intact when replaying previously queued copy.
         from engine.human_copy import sanitize_greeting           # v6.0 item 11: never "Hi <<<,"
         body = sanitize_greeting(body)
         if (
