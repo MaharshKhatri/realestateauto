@@ -205,12 +205,14 @@ def rejected_prices(deal):
 FEE_FLOOR = 1_000                      # v7.1 (operator 2026-12-11): any profit of $1K or more is a deal (was $5,000)
 BUYER_FIRST = True                     # live everywhere; tests/conftest.py pins it off only for fixtures written before v5.6
 BUYER_FIRST_NET_ASK = "Before I put a number in writing, what does the seller need to net on an as-is cash close?"
-BUYER_FIRST_HOLD = "Thanks, I have the seller's number. I'm finalizing my as-is numbers now and will come back with a written offer."
+BUYER_FIRST_HOLD = "Thanks, I have the seller's number. I need to verify the numbers before making an offer."
 
 
 def best_buyer_number(deal):
-    return max((int(_amount(b.get("committed_price"))) for b in (deal.get("buyers") or {}).values()
-                if b.get("anti_circumvention_confirmed") and not b.get("withdrawn") and _amount(b.get("committed_price"))), default=0)
+    from engine.deal_controls import money
+    return max((int(v) for b in (deal.get("buyers") or {}).values()
+                if isinstance(b, dict) and b.get("anti_circumvention_confirmed") is True and not b.get("withdrawn")
+                and (v := money(b.get("committed_price"))) and v > 0), default=0)
 
 
 def buyer_cap(deal):
@@ -251,11 +253,12 @@ def evidence_allows(deal):
 
 def buyer_first_block(deal, price):
     """"" when a written seller number at `price` is allowed; else "no_confirmed_buyer_number" / "above_buyer_number_less_fee"."""
-    if not BUYER_FIRST:
-        return ""
+    from engine.deal_controls import offer_hold
+    if reason := offer_hold(deal, price):
+        return reason
     best = best_buyer_number(deal)
     if not best:
-        return "" if evidence_allows(deal) else "no_confirmed_buyer_number"
+        return "no_confirmed_buyer_number"
     if int(_amount(price)) > best - FEE_FLOOR:
         return "above_buyer_number_less_fee"
     return ""
