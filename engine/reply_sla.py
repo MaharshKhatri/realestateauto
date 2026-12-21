@@ -221,7 +221,10 @@ def approval_tiers(now: datetime, *, emit: Any = None, approvals: list[dict[str,
     warn: list[str] = []
     esc: list[str] = []
     breach: list[str] = []
+    from engine.deal_controls import acknowledgment
     for a in items:
+        if acknowledgment(a):
+            continue
         if a.get("status") != "pending" or a.get("scenario") in NO_REPLY_DUE or a.get("folder") == "spam":
             continue
         mid = str(a.get("message_id") or a.get("id"))
