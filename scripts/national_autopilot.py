@@ -2944,6 +2944,9 @@ def send_item(item: dict[str, Any], st: dict[str, Any], now: datetime, rng: rand
     healthy = [a.id for a in load_accounts() if not pause_active(st, now, a.id)]
     if convo := conversation.refused(conversation.gate_item(item, body, now, mailbox=account.id, healthy_mailboxes=healthy)):
         return {"action": "wait", "why": convo, "account": account.id}
+    from engine.deal_controls import prospect_hold
+    if reason := prospect_hold(item["subject"], body):
+        return {"action": "refused", "why": reason, "account": account.id}
     issue = policy.cold_error(item["subject"],body)
     if item.get("track") != "partner" and not policy.seller_allowed(item.get("state"), now, attorney_cleared=item.get("attorney_cleared")):
         issue = state_block(item, body, now=now) or "blocked state for seller acquisition"
@@ -6632,6 +6635,8 @@ def drain_sends(queue: list[dict[str, Any]], partners: list[dict[str, Any]], sta
             break
         if wait:
             _drain_sleep(wait + 1)
+            if poll_due(load_state(), now_et()):
+                break
         if STOP.is_set():
             break
         if BUYER_PRIORITY_V78 and _has_active_buyer_shortlists():
@@ -6666,11 +6671,11 @@ def one_cycle(start_at: datetime | None) -> dict[str, Any]:
         partners = []
         log(f"partner queue unreadable ({type(exc).__name__}): partners skipped this cycle")
     out: dict[str, Any] = {}
-    out["sniper"] = tick_sniper(now, st)
-    st = load_state()                                           # tick_sniper saved its own claim
-    out["auto_negotiator"] = tick_auto_negotiator(now, st)
     out["poll"] = tick_poll(now, st, queue + partners)
-    st = load_state()                                           # the poll saved its own changes
+    now = now_et()
+    out["auto_negotiator"] = tick_auto_negotiator(now, load_state())
+    out["sniper"] = tick_sniper(now, load_state())
+    now, st = now_et(), load_state()
     out["watchdog"] = tick_watchdog(now, st)
     settled = reconcile_outbox(now, st)
     if settled:

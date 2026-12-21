@@ -13,7 +13,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
-MIN_AGE = timedelta(minutes=12)                  # never faster than a person would
+MIN_AGE = timedelta(minutes=2)
 MAX_AGE = timedelta(hours=36)
 SAME_PERSON_GAP = timedelta(hours=4)
 QUALITY_ALWAYS = True                              # v8.2.17: the full-thread quality review runs on the full_autonomous lane too
@@ -67,6 +67,11 @@ def routine_problem(item: dict[str, Any], *, approval_lane: bool = False) -> str
     if item.get("status") != "pending" or item.get("kind") == "escalation" or (item.get("mode") == "shadow" and not approval_lane):
         return "not a waiting draft"
     body = str(item.get("body") or "")
+    from engine.deal_controls import text_hold
+    if item.get("attachments") or text_hold(str(item.get("subject") or "") + " " + body):
+        return "manual content review"
+    if re.search(r"(?i)\b(?:emd|earnest|deposit|sign(?:ed|ature)?|contract|cancel(?:lation)?|escrow|release|proof of funds|assignment)\b", body):
+        return "transaction terms require operator"
     if item.get("buy_box_reply") and item.get("folder") == "inbox":   # v6.0 item 12: the fixed, price-free first-look answer to a buy box
         if approval_lane:
             return "buy-box answers wait for the operator in approval mode"
@@ -83,7 +88,7 @@ def routine_problem(item: dict[str, Any], *, approval_lane: bool = False) -> str
     useful = passing = False
     for s in parts:
         if _PASS.match(s):
-            useful = passing = True
+            return "declines require operator"
         elif _TERMS.match(s) and not approval_lane:
             useful = True
         elif approval_lane and s.endswith("?") and not _PROMISE.search(s) and not _MEDIA.search(s) and (_STATUS_ASK.search(s) or _INFO_ASK_LANE.search(s)):
@@ -133,7 +138,7 @@ def quality_check(item: dict[str, Any], inb: Any, *, io: Any, an_st: dict[str, A
     from engine import auto_negotiator as an                                   # noqa: PLC0415
     from engine import conversation_quality as cq                              # noqa: PLC0415
     if not cq.ENABLED:
-        return None
+        return "conversation_review_disabled"
     if not hasattr(io, "thread_messages"):
         return "conversation_not_fully_read"
     try:
@@ -141,7 +146,9 @@ def quality_check(item: dict[str, Any], inb: Any, *, io: Any, an_st: dict[str, A
     except Exception:                                                          # noqa: BLE001 - a failed read is never "nothing else in the thread"
         return "conversation_not_fully_read"
     complete = (inb.mailbox, inb.message_id) not in getattr(io, "thread_errors", ()) and bool(history)
-    if any((m.own or m.folder == "sent") and m.date > inb.date for m in history):
+    if not complete:
+        return "conversation_not_fully_read"
+    if any(m.folder == "sent" and m.date > inb.date for m in history):
         return "already_answered"
     auto_ids = {str(e.get("message_id") or "") for e in (an_st.get("auto_sent") or [])} if isinstance(an_st.get("auto_sent"), list) else set()
     thread = [cq.Msg(an.core_text(m.text), bool(m.own or m.folder == "sent"), m.date, m.message_id in auto_ids)
@@ -157,7 +164,12 @@ def release(now: Any, *, io: Any, st: dict[str, Any], idx: Any, out: dict[str, i
     from engine import auto_negotiator as an                                   # noqa: PLC0415 - auto_negotiator calls this module
     na = an._na()
     holds = an_st if an_st is not None else st
-    for item in an.load_approvals()["items"]:
+    items = an.load_approvals()["items"]
+    def urgency(item):
+        stamp = na.parse_iso(item.get("date") or item.get("created"))
+        age = (now - stamp).total_seconds() if stamp else -1
+        return (0 if 0 <= age <= 600 else 1, -age)
+    for item in sorted(items, key=urgency):
         if (routine_problem(item, approval_lane=True) if approval_lane else routine_problem(item)):
             continue
         created = na.parse_iso(item.get("created"))
@@ -166,7 +178,7 @@ def release(now: Any, *, io: Any, st: dict[str, Any], idx: Any, out: dict[str, i
                    and (when := na.parse_iso(e.get("timestamp"))) is not None]
         is_live_session = LIVE_FAST_LANE and any(0 <= (inb.date.astimezone(when.tzinfo) - when).total_seconds() <= 900 for e in sent_to if (when := na.parse_iso(e.get("timestamp"))))
         min_age = APPROVAL_MIN_AGE if approval_lane else MIN_AGE
-        if created is None or (not is_live_session and not min_age <= now - created <= MAX_AGE) or (is_live_session and now - created > MAX_AGE):
+        if created is None or created > now or (not is_live_session and not min_age <= now - created <= MAX_AGE) or (is_live_session and now - created > MAX_AGE):
             continue
         recent = [] if is_live_session else [e for e in sent_to if (when := na.parse_iso(e.get("timestamp"))) is not None and now - when < SAME_PERSON_GAP]
         if recent:

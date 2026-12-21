@@ -431,8 +431,17 @@ def copy_for(row, now, *, book=None, deals=None):
     body = outreach_policy.clean(row.get("text") or row.get("sms") or row.get("body"))
     if not body or outreach_policy.copy_error(body):
         return None
+    from engine.deal_controls import MARKETING, stopped, text_hold
+    if text_hold(body) or (row.get("deal_id") and not d):
+        return None
     if d:
         a = d.get("actions",{}).get(row_id(row),{})
+        if stopped(d):
+            return None
+        if a.get("kind") in MARKETING:
+            from engine.deal_underwriting import is_viable_for_buyer_blast
+            if not is_viable_for_buyer_blast(d, now=now)[0]:
+                return None
         if d.get("stage") in ("DEAD","ASSIGNED_CLOSED") or a.get("status") not in ("pending","reserved","routed_sms"):
             return None
         if phone != deal_ledger.digits(d.get("agent_phone")):
