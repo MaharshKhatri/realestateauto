@@ -38,8 +38,9 @@ def _eligible_outbound(row: Mapping[str, Any], inbound_at: datetime) -> bool:
     state = de.classify(row)
     if not de.answered_state(state):
         return False
-    at = _when(row.get("at") or row.get("sent_at") or row.get("delivered_at"))
-    # Undated outbound evidence cannot establish that it followed this inbound.
+    at = de.provider_sent_time(row)
+    # Undated outbound evidence cannot establish that it followed this inbound. In particular, `updated`/`created`
+    # describe when the ledger row changed, not when the provider accepted the message.
     return bool(at and at > inbound_at)
 
 
@@ -119,7 +120,7 @@ def answered_by_deal_action(deal: Mapping[str, Any], *, inbound_at: Any, channel
             continue
         if de.classify(action) not in de.OUTBOUND_CONFIRMED:
             continue
-        at = _when(action.get("updated") or action.get("sent_at") or action.get("created"))
+        at = de.provider_sent_time(action)
         if not at or at <= when_in:
             continue
         to = str(action.get("to") or "").strip().casefold()

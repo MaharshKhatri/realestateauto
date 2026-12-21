@@ -1697,7 +1697,7 @@ def _booking(gateway, message, reply):
             with desk_state.edit(ledger.path(), {"deals": {}}) as doc:
                 current = doc["deals"][reply.deal_id]
                 current.pop("sms_booking_request_id", None)
-                current["actions"][action["id"]]["status"] = "sent"
+                current["actions"][action["id"]].update(status="sent", sent_at=now.isoformat(), updated=now.isoformat())
 
 
 

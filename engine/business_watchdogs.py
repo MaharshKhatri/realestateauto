@@ -31,6 +31,7 @@ APPROVAL_MAX_HOURS = float(os.environ.get("WATCHDOG_APPROVAL_HOURS", "4"))
 DIGEST_MAX_MINUTES = float(os.environ.get("WATCHDOG_DIGEST_MINUTES", "90"))
 FRESH_MIN = int(os.environ.get("WATCHDOG_FRESH_MIN", "1"))
 DELIVERED_STATUSES = {"sent", "delivered", "accepted", "submitted"}
+SEVERITY_RANK = {"unknown": 1, "warning": 2, "critical": 3}
 
 
 def _now(now: datetime | None) -> datetime:
@@ -180,25 +181,91 @@ def collect(now: datetime | None = None) -> dict[str, Any]:
             "digest_age_min": digest_age, "reply_mode": reply_mode, "llm_mode": llm_mode}
 
 
+def _active_map(value: Any) -> dict[str, str]:
+    """Read the active findings from current or legacy state; JSON lists are not compared as tuples."""
+    out: dict[str, str] = {}
+    if isinstance(value, Mapping):
+        for key, severity in value.items():
+            key, severity = str(key), str(severity)
+            if key and severity in SEVERITY_RANK:
+                out[key] = severity
+    elif isinstance(value, list):
+        for row in value:
+            if isinstance(row, (list, tuple)) and len(row) >= 2:
+                key, severity = str(row[0]), str(row[1])
+                if key and severity in SEVERITY_RANK:
+                    out[key] = severity
+    return out
+
+
+def reconcile_state(previous: Mapping[str, Any] | None, findings: Iterable[Mapping[str, Any]]) -> tuple[dict[str, str], list[dict[str, Any]]]:
+    """One deterministic transition: new, escalated and recovered findings; de-escalation changes state silently.
+
+    The state is keyed by finding name and always stores the current highest severity as a plain string, so a JSON
+    round-trip cannot make the same alarm look new. A key leaves `active` only after its recovery has been emitted once.
+    """
+    previous = previous if isinstance(previous, Mapping) else {}
+    before = _active_map(previous.get("active"))
+    if not before:
+        before = _active_map(previous.get("signature"))
+    current: dict[str, str] = {}
+    detail: dict[str, Mapping[str, Any]] = {}
+    for item in findings:
+        if not isinstance(item, Mapping):
+            continue
+        key = str(item.get("key") or "").strip()
+        severity = str(item.get("severity") or "").strip()
+        if not key or severity not in SEVERITY_RANK:
+            continue
+        if key not in current or SEVERITY_RANK[severity] > SEVERITY_RANK[current[key]]:
+            current[key] = severity
+            detail[key] = item
+    events: list[dict[str, Any]] = []
+    for key in sorted(current):
+        severity = current[key]
+        old = before.get(key)
+        if old is None:
+            events.append({"event": "new", "key": key, "severity": severity, "finding": dict(detail[key])})
+        elif SEVERITY_RANK[severity] > SEVERITY_RANK.get(old, 0):
+            events.append({"event": "escalated", "key": key, "severity": severity, "previous": old,
+                           "finding": dict(detail[key])})
+    for key in sorted(set(before) - set(current)):
+        events.append({"event": "recovered", "key": key, "previous": before[key]})
+    return current, events
+
+
 def run(now: datetime | None = None, *, dry: bool = False) -> dict[str, Any]:
-    """Collect, evaluate and (unless dry) send one self-mail only when a finding is new or escalated."""
+    """Collect, evaluate and (unless dry) alert only for new, escalated or recovered findings."""
     from engine import desk_alerts, desk_state
     now = _now(now)
     snap = collect(now)
     findings = evaluate(snap, now)
-    out = {"snapshot": snap, "findings": findings, "alerted": False}
-    if dry or not findings:
+    out = {"snapshot": snap, "findings": findings, "alerted": False, "events": []}
+    if dry:
         return out
     state_path = Path(desk_state.directory()) / "business_watchdogs.json"
     state = desk_state.read(state_path, {})
-    signature = sorted((f["key"], f["severity"]) for f in findings)
-    if state.get("signature") == signature:
+    active, events = reconcile_state(state, findings)
+    out["events"] = events
+    if not events:
+        if state.get("active") != active:
+            state.update(active=active, updated_at=now.isoformat())
+            desk_state.atomic(state_path, json.dumps(state, ensure_ascii=False, indent=1) + "\n")
         return out
-    lines = [f"- {f['severity'].upper()} {f['key']}: {f['value']} (threshold {f['threshold']}) - {f['evidence']}" for f in findings]
-    desk_alerts.emit("BUSINESS-WATCH", f"{len(findings)} outcome alarm(s)",
+    lines: list[str] = []
+    for event in events:
+        if event["event"] == "recovered":
+            lines.append(f"- RECOVERED {event['key']}: the previous {str(event['previous']).upper()} finding is no longer measured")
+            continue
+        item = event["finding"]
+        label = "NEW" if event["event"] == "new" else f"ESCALATED from {str(event['previous']).upper()}"
+        lines.append(f"- {label} {item['severity'].upper()} {item['key']}: {item['value']} "
+                     f"(threshold {item['threshold']}) - {item['evidence']}")
+    desk_alerts.emit("BUSINESS-WATCH", f"{len(events)} outcome change(s)",
                      "Independent business-outcome watchdog. These are measured from provider/queue state, not from process liveness.\n\n"
                      + "\n".join(lines) + "\n\nNo outreach, approval or mode was changed by this check.\n")
-    state.update(signature=signature, at=now.isoformat())
+    state.update(active=active, updated_at=now.isoformat(), last_alert_at=now.isoformat(), last_events=events[-20:])
+    state.pop("signature", None)
     desk_state.atomic(state_path, json.dumps(state, ensure_ascii=False, indent=1) + "\n")
     out["alerted"] = True
     return out

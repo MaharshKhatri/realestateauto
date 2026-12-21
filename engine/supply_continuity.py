@@ -12,6 +12,7 @@ contact rules and the queue lock). A missing or unreadable queue reports None, n
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from datetime import datetime, timedelta, timezone
@@ -21,6 +22,7 @@ from typing import Any, Callable, Iterable, Mapping
 TARGET = int(os.environ.get("SUPPLY_RESERVE_TARGET", "1200"))
 LOW_WATER = float(os.environ.get("SUPPLY_LOW_WATER", "0.25"))          # refill below 25% of target
 MIN_REFILL_MINUTES = int(os.environ.get("SUPPLY_REFILL_MINUTES", "60"))
+MAX_REFILL_MINUTES = int(os.environ.get("SUPPLY_MAX_REFILL_MINUTES", "360"))
 SOURCE_COOLDOWN_MINUTES = int(os.environ.get("SUPPLY_SOURCE_COOLDOWN", "30"))
 SENT_STATUSES = {"sent", "delivered", "contacted", "emailed", "texted"}
 DEAD_STATUSES = {"dead", "closed", "stopped", "suppressed", "bounced"}
@@ -54,6 +56,12 @@ def stage_path() -> Path:
     return free_lead_sourcing.sms_queue_path()
 
 
+def _contact_key(row: Mapping[str, Any]) -> str:
+    """A non-reversible stable identity for comparing eligible contacts across two measurements."""
+    raw = str(row.get("to") or row.get("email") or row.get("phone") or "").strip().casefold()
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20] if raw else ""
+
+
 def inventory(path: Path | None = None, *, now: datetime | None = None) -> dict[str, Any]:
     """Measure the queue the sender reads: total, fresh never-contacted, contacted and unreadable.
 
@@ -67,9 +75,11 @@ def inventory(path: Path | None = None, *, now: datetime | None = None) -> dict[
         with path.open(encoding="utf-8") as handle:
             rows = _rows(json.load(handle))
     except (OSError, ValueError, TypeError):
-        return {"path": str(path), "readable": False, "total": None, "fresh": None, "contacted": None,
-                "target": TARGET, "deficit": None, "oldest_queued_hours": None}
+        return {"path": str(path), "readable": False, "known": False, "total": None, "fresh": None,
+                "contacted": None, "target": TARGET, "deficit": None, "oldest_queued_hours": None,
+                "fresh_keys": []}
     fresh = contacted = 0
+    fresh_keys: set[str] = set()
     oldest: datetime | None = None
     for row in rows:
         status = str(row.get("status") or "").strip().lower()
@@ -83,18 +93,57 @@ def inventory(path: Path | None = None, *, now: datetime | None = None) -> dict[
         if not str(row.get("to") or row.get("email") or row.get("phone") or "").strip():
             continue
         fresh += 1
+        if key := _contact_key(row):
+            fresh_keys.add(key)
         added = _parse(row.get("added") or row.get("created") or row.get("created_at"))
         if added and (oldest is None or added < oldest):
             oldest = added
-    return {"path": str(path), "readable": True, "total": len(rows), "fresh": fresh, "contacted": contacted,
-            "target": TARGET, "deficit": max(0, TARGET - fresh),
-            "oldest_queued_hours": round((now - oldest).total_seconds() / 3600, 1) if oldest else None}
+    return {"path": str(path), "readable": True, "known": True, "total": len(rows), "fresh": fresh,
+            "contacted": contacted, "target": TARGET, "deficit": max(0, TARGET - fresh),
+            "oldest_queued_hours": round((now - oldest).total_seconds() / 3600, 1) if oldest else None,
+            "fresh_keys": sorted(fresh_keys)}
+
+
+def inventory_known(report: Mapping[str, Any]) -> bool:
+    """True only when the queue was read and an actual eligible count exists."""
+    return bool(report.get("readable") is True and report.get("known") is not False
+                and report.get("fresh") is not None)
+
+
+def inventory_status(report: Mapping[str, Any]) -> str:
+    """`ok` / `low` / `critical` for a real measurement; `unknown` when inventory cannot be measured."""
+    if not inventory_known(report):
+        return "unknown"
+    fresh = float(report["fresh"])
+    if TARGET > 0 and fresh < max(1.0, TARGET * LOW_WATER):
+        return "critical"
+    if TARGET > 0 and fresh < TARGET:
+        return "low"
+    return "ok"
+
+
+def inventory_is_healthy(report: Mapping[str, Any]) -> bool:
+    """An unavailable queue is never healthy; only a known measurement at or above target is."""
+    return inventory_status(report) == "ok"
 
 
 def needs_refill(report: Mapping[str, Any]) -> bool:
     """A readable queue below the low-water mark needs the existing authorized refill path."""
-    return bool(report.get("readable") and report.get("fresh") is not None
-                and float(report["fresh"]) < max(1.0, TARGET * LOW_WATER))
+    return bool(inventory_known(report) and float(report["fresh"]) < max(1.0, TARGET * LOW_WATER))
+
+
+def retry_minutes(empty_streak: int) -> int:
+    """Bounded exponential backoff after successful refills that produced no genuinely new eligible contact.
+
+    The first empty success retries at the normal interval, then 2x, 4x and so on, capped. A measurement that rises, or
+    a queue that reaches its target, resets the streak, so a recovering source is never delayed by old failures.
+    """
+    try:
+        streak = max(0, int(empty_streak))
+    except (TypeError, ValueError):
+        streak = 0
+    minutes = MIN_REFILL_MINUTES * (2 ** min(streak, 8))
+    return max(1, min(MAX_REFILL_MINUTES, minutes))
 
 
 def order_sources(sources: Iterable[Mapping[str, Any]], now: datetime | None = None) -> list[Mapping[str, Any]]:
@@ -150,22 +199,49 @@ def tick(now: datetime | None = None, *, dry: bool = False, refill: Callable[[da
     from engine import desk_state
     now = _now(now)
     report = inventory(path, now=now)
-    out = {"inventory": report, "refilled": False, "error": ""}
-    if dry or not report.get("readable"):
+    out = {"inventory": report, "status": inventory_status(report), "refilled": False, "attempted": False,
+           "refill_effective": False, "new_contacts": None, "error": ""}
+    if dry:
         return out
     state_path = Path(desk_state.directory()) / "supply_continuity.json"
     state = desk_state.read(state_path, {})
-    last = _parse(state.get("last_attempt"))
-    due = last is None or now - last >= timedelta(minutes=MIN_REFILL_MINUTES)
-    if not needs_refill(report) or not due:
-        desk_state.atomic(state_path, json.dumps({**state, "last_report": report, "last_report_at": now.isoformat()},
-                                                  ensure_ascii=False, indent=1) + "\n")
+    if not inventory_known(report):
+        # An unreadable measurement is unknown, never healthy and never a reason to claim an empty queue.
+        state.update(last_report=report, last_report_at=now.isoformat(), last_status="unknown",
+                     last_error=state.get("last_error") or "", inventory_known=False)
+        desk_state.atomic(state_path, json.dumps(state, ensure_ascii=False, indent=1) + "\n")
         return out
-    out["refilled"] = True
+    state["inventory_known"] = True
+    last = _parse(state.get("last_attempt"))
+    delay = retry_minutes(state.get("empty_streak") or 0)
+    due = last is None or now - last >= timedelta(minutes=delay)
+    out["next_attempt_minutes"] = delay
+    if not needs_refill(report) or not due:
+        if not needs_refill(report):
+            state["empty_streak"] = 0
+        state.update(last_report=report, last_report_at=now.isoformat(), last_status=inventory_status(report))
+        desk_state.atomic(state_path, json.dumps(state, ensure_ascii=False, indent=1) + "\n")
+        return out
+    started_fresh = int(report["fresh"])
+    out["refilled"] = out["attempted"] = True
     try:
         result = (refill or _refill)(now)
         out["result"] = result
-        state.update(last_attempt=now.isoformat(), last_error="", last_result=str(result)[:400])
+        after = inventory(path, now=now)
+        out["after"] = after
+        if inventory_known(after):
+            before_keys = set(report.get("fresh_keys") or [])
+            after_keys = set(after.get("fresh_keys") or [])
+            # Identity, not a count delta: a refill that contacts one old lead and adds one new lead still produced one
+            # genuinely new eligible contact. A count-only comparison would incorrectly report zero.
+            new_contacts = len(after_keys - before_keys) if after_keys or before_keys else max(
+                0, int(after["fresh"]) - started_fresh)
+            out["new_contacts"] = new_contacts
+            out["refill_effective"] = new_contacts > 0
+            state["empty_streak"] = 0 if new_contacts > 0 else int(state.get("empty_streak") or 0) + 1
+            out["next_attempt_minutes"] = retry_minutes(state["empty_streak"])
+        state.update(last_attempt=now.isoformat(), last_error="", last_result=str(result)[:400],
+                     last_refill_new_contacts=out["new_contacts"], last_refill_effective=out["refill_effective"])
     except Exception as exc:                                            # noqa: BLE001 - the watchdog records, never crashes the runner
         out["error"] = type(exc).__name__
         state.update(last_attempt=now.isoformat(), last_error=f"{type(exc).__name__}: {exc}"[:400])
@@ -179,6 +255,7 @@ def tick(now: datetime | None = None, *, dry: bool = False, refill: Callable[[da
             pass
     state["last_report"] = report
     state["last_report_at"] = now.isoformat()
+    state["last_status"] = inventory_status(report)
     desk_state.atomic(state_path, json.dumps(state, ensure_ascii=False, indent=1) + "\n")
     return out
 

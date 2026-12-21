@@ -348,6 +348,7 @@ def finish(key, action, status, mid, mailbox, now):
         a = d["actions"][action]
         a.update(status=status, message_id=mid, mailbox=mailbox, updated=now.isoformat())
         if status == "sent":
+            a.setdefault("sent_at", now.isoformat())
             buyer = d.setdefault("buyers", {}).get(a.get("buyer") or a["to"], {})
             if a["kind"] in {"terms", "metro_pitch"}:
                 buyer.update(terms_sent_id=mid, terms_mailbox=mailbox)
@@ -595,6 +596,16 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False, hunting_only
                           references=" ".join(filter(None,[*thread.get("references",[]),thread.get("message_id")])) or None, account=account)
         if cc:
             msg["Cc"] = ", ".join(cc)
+        from engine import outbound_authorization
+        from engine import send_lockdown
+        decision = outbound_authorization.authorize_email(
+            msg, primary=bool(getattr(account, "primary", False)), deal=d,
+            purpose=("marketing" if cold else "automatic_reply"),
+            operator=send_lockdown.operator_active())
+        if not decision.allowed:
+            if cold:
+                note_skip(key, aid, "authorization:" + decision.code, now)
+            continue
         with desk_state.edit(deal_ledger.path(), {"deals":{}}) as doc:
             current = doc["deals"][key]
             row = current["actions"][aid]

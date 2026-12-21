@@ -140,6 +140,30 @@ def answered_state(state: str) -> bool:
     return state in OUTBOUND_CONFIRMED
 
 
+PROVIDER_SEND_TIME_FIELDS = ("provider_sent_at", "sent_at", "accepted_at", "provider_accepted_at", "submitted_at")
+
+
+def provider_sent_time(record: Mapping[str, Any]) -> datetime | None:
+    """The time the transport accepted an outbound message, never a local edit or record-creation time.
+
+    A later `updated` timestamp proves only that a row changed. It cannot establish that an outbound followed an inbound,
+    because an old send can be edited after a new reply arrives. Delivery time alone is also insufficient: a message
+    sent before the inbound can be delivered after it. Undated or ledger-only records therefore have no answer timing.
+    """
+    if not isinstance(record, Mapping):
+        return None
+    for key in PROVIDER_SEND_TIME_FIELDS:
+        raw = record.get(key)
+        if not raw:
+            continue
+        try:
+            when = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            continue
+        return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+    return None
+
+
 def _when(record: Mapping[str, Any]) -> datetime | None:
     for key in ("at", "sent_at", "delivered_at", "created_at", "updated", "date"):
         raw = record.get(key)
@@ -183,3 +207,110 @@ def manual_before_auto(events: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     if blocking:
         return {"decision": "duplicate_suppressed", "evidence": blocking[0]}
     return {"decision": "dispatch_allowed", "evidence": None}
+
+
+# -- provider evidence versus the internal ledger ------------------------------------------------------------------------
+# The sender's own ledger uses a few names of its own (`CONFIRMED_SENT`, `reserved`, ...). Mapping them explicitly keeps
+# the audit deterministic instead of letting an unrecognised internal word look like a provider contradiction.
+_LEDGER_STATES = {
+    "confirmed_sent": SENT,
+    "smtp_sent": SENT,
+    "provider_sent": SENT,
+    "confirmed_failed": FAILED,
+    "send_failed": FAILED,
+    "ambiguous_pending": AMBIGUOUS,
+    "pending_send": SCHEDULED,
+    "reserved": SCHEDULED,
+    "sending": SCHEDULED,
+    "in_flight": SCHEDULED,
+    "queued": SCHEDULED,
+    "pending": SCHEDULED,
+    "held": SCHEDULED,
+}
+
+
+def ledger_state(record: Mapping[str, Any] | None) -> str:
+    """The state an internal ledger row supports, using the same vocabulary as provider evidence.
+
+    A status the ledger uses but this module does not recognise becomes AMBIGUOUS: the audit must not report a
+    disagreement as healthy merely because one side's word was not understood.
+    """
+    if not isinstance(record, Mapping):
+        return AMBIGUOUS
+    for key in ("delivery_state", "delivery_status", "provider_status", "status", "state", "disposition"):
+        raw = _text(record.get(key))
+        if raw:
+            return _LEDGER_STATES.get(raw) or classify(record)
+    return classify(record)
+
+
+def _audit_pair(key: str, provider: Mapping[str, Any] | None, ledger: Mapping[str, Any] | None,
+                *, p_state: str = "", l_state: str = "") -> dict[str, Any] | None:
+    """One deterministic discrepancy record for a message key, or None when the two sides agree."""
+    p_state = p_state or (classify(provider) if provider is not None else "")
+    l_state = l_state or (ledger_state(ledger) if ledger is not None else "")
+    item = {"key": key, "provider_state": p_state, "ledger_state": l_state}
+    if provider is not None and ledger is None:
+        if p_state in OUTBOUND_CONFIRMED or p_state == FAILED:
+            return {**item, "kind": "provider_confirmed_ledger_missing",
+                    "severity": "warning" if p_state in OUTBOUND_CONFIRMED else "critical"}
+        return None
+    if provider is None and ledger is not None:
+        if l_state in OUTBOUND_CONFIRMED:
+            return {**item, "kind": "ledger_sent_provider_missing", "severity": "warning"}
+        return None
+    if provider is None and ledger is None:
+        return None
+    if p_state == l_state or (p_state in OUTBOUND_CONFIRMED and l_state in OUTBOUND_CONFIRMED):
+        return None
+    if p_state in OUTBOUND_CONFIRMED and l_state not in OUTBOUND_CONFIRMED:
+        return {**item, "kind": "provider_confirmed_ledger_not_sent",
+                "severity": "critical" if l_state == FAILED else "warning"}
+    if p_state == FAILED and l_state in OUTBOUND_CONFIRMED:
+        return {**item, "kind": "provider_failed_ledger_sent", "severity": "critical"}
+    if l_state in OUTBOUND_CONFIRMED and p_state in {DRAFT, SCHEDULED}:
+        return {**item, "kind": "provider_not_sent_ledger_sent", "severity": "critical"}
+    if l_state in OUTBOUND_CONFIRMED:
+        return {**item, "kind": "provider_unconfirmed_ledger_sent", "severity": "warning"}
+    if p_state in OUTBOUND_CONFIRMED:
+        return {**item, "kind": "provider_confirmed_ledger_not_sent", "severity": "warning"}
+    if p_state == FAILED or l_state == FAILED:
+        return {**item, "kind": "delivery_state_mismatch", "severity": "warning"}
+    return None
+
+
+def audit_discrepancies(provider_records: Iterable[Mapping[str, Any]],
+                        ledger_records: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
+    """Compare provider delivery evidence with the internal ledger, one message at a time.
+
+    -> {"checked": n, "discrepancies": [...], "by_severity": {...}}. Only message identities are reported; no recipient,
+    subject or body is copied into the audit. A message present on only one side is itself a discrepancy when that side
+    claims a send, and contradiction (accepted then failed, provider failed but ledger sent) is never resolved as sent.
+    """
+    providers = reconcile(provider_records)
+    ledgers: dict[str, dict[str, Any]] = {}
+    for i, record in enumerate(ledger_records):
+        if not isinstance(record, Mapping):
+            continue
+        key = message_key(record) or f"anonymous:{i}"
+        state = ledger_state(record)
+        if key not in ledgers:
+            ledgers[key] = {"state": state, "record": dict(record)}
+        else:
+            ledgers[key]["state"] = _fold(ledgers[key]["state"], state)
+            ledgers[key]["record"] = dict(record)
+    keys = sorted(set(providers) | set(ledgers))
+    found: list[dict[str, Any]] = []
+    for key in keys:
+        group = providers.get(key)
+        row = _audit_pair(key, ((group or {}).get("records") or [None])[0],
+                          (ledgers.get(key) or {}).get("record"),
+                          p_state=str((group or {}).get("state") or ""),
+                          l_state=str((ledgers.get(key) or {}).get("state") or ""))
+        if row:
+            found.append(row)
+    by_severity: dict[str, int] = {}
+    for row in found:
+        by_severity[row["severity"]] = by_severity.get(row["severity"], 0) + 1
+    return {"checked": len(keys), "discrepancies": found, "by_severity": by_severity,
+            "healthy": not found and bool(keys)}

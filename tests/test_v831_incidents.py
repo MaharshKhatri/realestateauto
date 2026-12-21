@@ -52,23 +52,23 @@ def test_an_existing_draft_or_ambiguous_record_suppresses_a_duplicate():
 # -- cross-channel reconciliation ----------------------------------------------------------------------------------------
 def test_an_email_answered_by_sms_is_not_unanswered():
     inbound = {"id": "in1", "channel": "email", "deal_id": "H1", "at": iso(NOW)}
-    outbound = [{"channel": "sms", "deal_id": "H1", "status": "sent", "at": iso(NOW + timedelta(minutes=5))}]
+    outbound = [{"channel": "sms", "deal_id": "H1", "status": "sent", "sent_at": iso(NOW + timedelta(minutes=5))}]
     assert rr.answered_elsewhere(inbound, outbound)
 
 
 def test_a_draft_sms_or_an_earlier_send_does_not_answer_an_email():
     inbound = {"id": "in1", "channel": "email", "deal_id": "H1", "at": iso(NOW)}
     assert not rr.answered_elsewhere(inbound, [{"channel": "sms", "deal_id": "H1", "status": "draft",
-                                                "at": iso(NOW + timedelta(minutes=5))}])
+                                                "sent_at": iso(NOW + timedelta(minutes=5))}])
     assert not rr.answered_elsewhere(inbound, [{"channel": "sms", "deal_id": "H1", "status": "sent",
-                                                "at": iso(NOW - timedelta(minutes=5))}])
+                                                "sent_at": iso(NOW - timedelta(minutes=5))}])
     assert not rr.answered_elsewhere(inbound, [{"channel": "email", "deal_id": "H1", "status": "sent",
-                                                "at": iso(NOW + timedelta(minutes=5))}])
+                                                "sent_at": iso(NOW + timedelta(minutes=5))}])
 
 
 def test_a_deal_action_on_another_channel_answers_the_email():
     deal = {"id": "d1", "actions": {"a": {"kind": "sms_reply", "to": "+16145550100", "status": "sent",
-                                          "updated": iso(NOW + timedelta(minutes=4))}}}
+                                          "sent_at": iso(NOW + timedelta(minutes=4))}}}
     got = rr.answered_by_deal_action(deal, inbound_at=NOW, channel="email", contacts={"+16145550100"})
     assert got and got["status"] == "sent"
     assert not rr.answered_by_deal_action(deal, inbound_at=NOW, channel="email", contacts={"other@example.com"})

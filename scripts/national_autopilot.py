@@ -1594,10 +1594,12 @@ def send_smtp(msg: Any, account: Account | None = None) -> None:
         from engine import channel
         channel.refuse_voice_relay(msg)                            # v5.8: texts go through Telnyx only, never a Google Voice relay
         load_dotenv()
-        from engine import send_lockdown                           # v8.2.2: the primary and the seller side of signed deals are operator-only
-        why = send_lockdown.smtp_block(msg, primary=account is None or bool(getattr(account, "primary", False)))
-        if why:
-            exc = DispatchBlocked(why)
+        from engine import outbound_authorization, send_lockdown   # v8.3.2: one final authorization gate at the transport
+        decision = outbound_authorization.authorize_email(
+            msg, primary=account is None or bool(getattr(account, "primary", False)),
+            purpose="notice" if send_lockdown.operator_active() else "email", operator=send_lockdown.operator_active())
+        if not decision.allowed:
+            exc = DispatchBlocked(decision.reason)
             exc.smtp_phase = "connect"                             # type: ignore[attr-defined]
             raise exc
         user, password = (account.user, account.password) if account else mail.primary_credentials()

@@ -1876,12 +1876,15 @@ class SMSGateway:
         from engine import sms_handoff                             # v8.1.1: a texter who asked for a person gets only the operator's texts
         if sms_handoff.ENABLED and not sms_handoff.operator_key(key) and sms_handoff.halted(contact.phone):
             raise SMSHumanHandoff("human handoff: automated texts to this number are halted")
-        from engine import send_lockdown                           # v8.2.2: the seller side of a signed deal is the operator's
-        if why := send_lockdown.sms_block(contact.phone, key):
-            raise SMSSellerLocked(why)
-        from engine import sms_approval, verified_copy             # v8.2.14: verified facts only, then the operator approves
-        if not sms_approval.operator_key(key) and (why := verified_copy.text_block(body, deal=deal)):
-            raise SMSUnverifiedCopy(why)
+        from engine import outbound_authorization, send_lockdown, sms_approval   # v8.3.2: one final gate
+        manual = bool(send_lockdown.operator_active() or sms_approval.operator_key(key))
+        decision = outbound_authorization.authorize_sms(
+            contact.phone, key=key, body=body, deal=deal,
+            purpose="notice" if manual else "automatic_reply", operator=manual)
+        if not decision.allowed:
+            if decision.code == "unverified_copy":
+                raise SMSUnverifiedCopy(decision.reason)
+            raise SMSSellerLocked(decision.reason)
         if sms_approval.held(key):
             draft = sms_approval.record(contact.phone, body, key, from_number=sender, reply_to=reply_to,
                                         state_dir=self.config.state_dir, now=now)
