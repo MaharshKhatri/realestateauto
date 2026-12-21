@@ -253,14 +253,16 @@ def evidence_allows(deal):
 
 def buyer_first_block(deal, price):
     """"" when a written seller number at `price` is allowed; else "no_confirmed_buyer_number" / "above_buyer_number_less_fee"."""
-    from engine.deal_controls import offer_hold
-    if reason := offer_hold(deal, price):
-        return reason
+    if not BUYER_FIRST:                                                 # documented feature switch; production ships True
+        return ""
     best = best_buyer_number(deal)
     if not best:
         return "no_confirmed_buyer_number"
     if int(_amount(price)) > best - FEE_FLOOR:
         return "above_buyer_number_less_fee"
+    from engine.deal_controls import offer_hold                     # the funded-exit gate runs on every number that clears the ceiling
+    if reason := offer_hold(deal, price):
+        return reason
     return ""
 
 

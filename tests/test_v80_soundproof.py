@@ -46,7 +46,7 @@ def test_voip_deadlock_filtered_before_slice_and_40021_permanently_skipped(tmp_p
         "d_uc": {
             "id": "d_uc", "street": "2229 Example Ave", "city": "Columbus", "state": "OH", "zip": "43211",
             "stage": "UNDER_CONTRACT", "accepted_at": NOW.isoformat(), "buyer_price": 103000, "arv": 157500, "rehab": 12500,
-            "actions": {
+            "underwriting": {"flip_max": 120000}, "actions": {
                 f"contract-v{i}": {"id": f"contract-v{i}", "kind": "pitch", "to": f"614555010{i}", "status": "pending", "trigger": f"shortlist:{NOW.isoformat()}"}
                 for i in range(4)
             },
@@ -135,7 +135,7 @@ def test_desk_pitch_rows_loads_ledger_once_and_breaks_at_desk_limit(tmp_path: Pa
     _seed_deals(tmp_path, monkeypatch, {
         "d_uc": {"id": "d_uc", "street": "2229 Example Ave", "city": "Columbus", "state": "OH", "zip": "43211",
                  "stage": "UNDER_CONTRACT", "accepted_at": NOW.isoformat(), "buyer_price": 103000, "arv": 157500, "rehab": 12500,
-                 "actions": actions, "buyers": {f"6145552{i:03d}": {"contact": f"6145552{i:03d}"} for i in range(40)}}
+                 "underwriting": {"flip_max": 120000}, "actions": actions, "buyers": {f"6145552{i:03d}": {"contact": f"6145552{i:03d}"} for i in range(40)}}
     })
     q_rows = [
         {"id": f"p-{i}", "deal_id": "d_uc", "phone": f"6145552{i:03d}", "phone10": f"6145552{i:03d}",

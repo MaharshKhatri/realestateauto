@@ -15,5 +15,8 @@ Environment=PYTHONUNBUFFERED=1
 EnvironmentFile=-@HOME@/realestateauto/.env
 ExecStart=@HOME@/realestateauto/.venv/bin/python scripts/mail_hub.py --auto-run
 TimeoutStartSec=12min
+Restart=on-failure
+RestartSec=15
+MemoryMax=512M
 NoNewPrivileges=true
 UMask=0077

@@ -245,12 +245,34 @@ def _pre_buyer_first(request):
     `pytestmark = pytest.mark.live_buyer_first`) runs it live. Module-scoped so module-scoped fixtures (the golden replay) see it too."""
     marks = getattr(request.module, "pytestmark", [])
     marks = marks if isinstance(marks, list) else [marks]
-    if request.module.__name__.rpartition(".")[2].startswith("test_v56_") or any(m.name == "live_buyer_first" for m in marks):
+    if (request.module.__name__.rpartition(".")[2].startswith("test_v56_")
+            or request.module.__name__.rpartition(".")[2] in {"test_acquisition_controls", "test_deal_evidence_recorder"}
+            or any(m.name == "live_buyer_first" for m in marks)):
         yield
         return
     from engine import deal_ledger
     mp = pytest.MonkeyPatch()
     mp.setattr(deal_ledger, "BUYER_FIRST", False)
+    yield
+    mp.undo()
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _pre_v83_marketing_evidence(request):
+    """v8.3.0: marketing a deal now needs a recorded review, fresh underwriting and current price evidence. Fixtures written
+    before that gate carry no review record and test dispatch mechanics, not marketing eligibility; they run with the gate
+    relaxed. tests/test_acquisition_controls.py, tests/test_deal_evidence_recorder.py and tests/test_v830_stress.py (or a
+    module marked `live_v83_marketing`) exercise the gate itself."""
+    marks = getattr(request.module, "pytestmark", [])
+    marks = marks if isinstance(marks, list) else [marks]
+    name = request.module.__name__.rpartition(".")[2]
+    if name in {"test_acquisition_controls", "test_deal_evidence_recorder", "test_release_health", "test_v830_stress"} or any(
+            m.name == "live_v83_marketing" for m in marks):
+        yield
+        return
+    from engine import deal_controls
+    mp = pytest.MonkeyPatch()
+    mp.setattr(deal_controls, "marketing_hold", lambda *a, **k: "")
     yield
     mp.undo()
 

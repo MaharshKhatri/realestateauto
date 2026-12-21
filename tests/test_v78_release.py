@@ -43,11 +43,13 @@ def test_buyer_shortlist_clears_all_buyers_in_first_wave_and_safe_uc_copy(tmp_pa
             "id": "d_uc", "street": "123 Sample St", "city": "Columbus", "state": "OH", "zip": "43211",
             "stage": "UNDER_CONTRACT", "accepted_at": NOW.isoformat(), "contract_price": 95000,
             "buyer_price": 107000, "arv": 175000, "rehab": 28000, "hud_fmr": 1520, "actions": {},
+            "underwriting": {"flip_max": 130000},
         },
         "d_hunt": {
             "id": "d_hunt", "street": "456 Demo Ave", "city": "Detroit", "state": "MI", "zip": "48238",
             "stage": "WALKTHROUGH_OPEN", "status": "BUYER_HUNT", "buyer_hunt_at": NOW.isoformat(),
             "buyer_price": 45000, "arv": 110000, "rehab": 40000, "actions": {},
+            "underwriting": {"flip_max": 80000},
         },
     }
     _seed_deals(tmp_path, monkeypatch, deals)

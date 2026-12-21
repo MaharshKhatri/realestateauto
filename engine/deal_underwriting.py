@@ -2,6 +2,8 @@
 from datetime import date
 from statistics import median
 
+from engine import dispo_research, public_data_enricher as public
+
 
 
 
@@ -148,7 +150,6 @@ def is_viable_for_buyer_blast(deal: dict, under: dict | None = None, *, now=None
 
 
 def refresh(deal, now):
-    from engine import dispo_research, public_data_enricher as public
     fips = deal.get("county_fips") or public.county_for(deal) or public.market_county_for(deal)
     zip_code = str(deal.get("zip") or "")
     hud = public.hud_fmr(fips, zip_code) if (fips or zip_code) else None

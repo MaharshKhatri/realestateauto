@@ -2011,9 +2011,12 @@ def _handle(gateway, envelope, trace):
             if not body.strip():
                 trace["why"] = "the only drafted text named the inspection deadline (never in buyer copy): answer by hand"
                 return
-        from engine.sms_gateway import SMSDuplicate
+        from engine.sms_gateway import SMSDuplicate, SMSUnverifiedCopy
         try:
-            status, provider_id = transport.send_reply(gateway, message, body, key=key)
+            status, provider_id = transport.send_reply(gateway, message, body, key=key, deal=full_deal)
+        except SMSUnverifiedCopy as exc:                           # v8.3.0: an unverified draft is refused, never retried as a crash
+            trace["why"] = f"the drafted text was refused by the copy checks ({str(exc)[:120]}); nothing sent"
+            return
         except SMSDuplicate as exc:                                # v7.4: a refusal at the reservation point is an answer, never a crash
             if not CONVERSATION_PRECHECK:
                 raise

@@ -25,11 +25,25 @@ def desk(tmp_path, monkeypatch):
     return calls, fake
 
 
+def _evidence_urls(n=4):
+    return {k: f"https://example.org/{k}" for k in ("executed_contract_url", "title_evidence_url", "notice_contacts_evidence", "marketing_authority_url")}
+
+
 def accepted_deal(**extra):
-    key = dl.upsert("5 Example St", "OH", NOW, city="Dayton", agent_email="agent@example.com", last_cash_offer=80_000,
-                    beds=3, underwriting={"flip_max": 100_000}, **extra)
+    from engine import deal_controls
+    comps = [{"address": f"{i} Comp St", "zip": "45405", "sold_price": 200_000,
+              "sale_date": (NOW - timedelta(days=30)).isoformat(), "source_url": f"https://example.org/comp{i}"} for i in range(1, 4)]
+    key = dl.upsert("5 Example St", "OH", NOW, city="Dayton", zip="45405", agent_email="agent@example.com", last_cash_offer=80_000,
+                    beds=3, contract_price=80_000, buyer_price=100_000,
+                    underwriting={"flip_max": 100_000, "arv": 200_000, "rehab": 20_000, "comps": comps}, **extra)
     with dl.desk_state.edit(dl.path(), {"deals": {}}) as doc:
-        dl.apply_message(doc["deals"][key], who="agent@example.com", role="seller", text="We have a deal, the seller accepted your offer.",
+        deal = doc["deals"][key]
+        deal["contract_executed"] = True
+        deal["marketing_review"] = deal_controls.record_marketing_review(deal, {
+            **{k: True for k in deal_controls.MARKETING_FLAGS}, **_evidence_urls(), "reviewer": "Test Reviewer",
+            "cancel_before": (NOW + timedelta(days=14)).isoformat(),
+            "buyer_costs_including_resale": 25_000, "assignment_costs": 1_000}, now=NOW)
+        dl.apply_message(deal, who="agent@example.com", role="seller", text="We have a deal, the seller accepted your offer.",
                          message_id="<acc>", now=NOW)
     return key
 
@@ -92,7 +106,13 @@ def test_the_teaser_never_carries_the_street_zip_agent_or_exact_price():
 
 def test_written_seller_numbers_stay_under_the_confirmed_buyer_number_less_5k(monkeypatch):
     monkeypatch.setattr(dl, "BUYER_FIRST", True)
-    deal = {"buyers": {"b@example.com": {"anti_circumvention_confirmed": True, "committed_price": 100_000}}}
+    expiry = (datetime.now(timezone.utc) + timedelta(days=30)).isoformat()
+    deal = {"assignment_allowed": True, "assignment_authority_url": "https://example.org/assignment", "authority_expires_at": expiry,
+            "assignment_costs": 0, "unrestricted_cash": 10_000, "emd_required": 0,
+            "cash_source_url": "https://example.org/cash", "cash_expires_at": expiry,
+            "buyers": {"b@example.com": {"anti_circumvention_confirmed": True, "committed_price": 100_000, "pof_verified": True,
+                                         "pof_evidence_url": "https://example.org/pof", "commitment_message_id": "<pof>",
+                                         "evidence_expires_at": expiry}}}
     assert dl.buyer_first_block(deal, 95_000) == ""
     assert dl.buyer_first_block(deal, 95_001) == "above_buyer_number_less_fee"
     assert dl.buyer_first_block({"buyers": {}}, 50_000) == "no_confirmed_buyer_number"

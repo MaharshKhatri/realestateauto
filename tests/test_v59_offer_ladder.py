@@ -1,12 +1,19 @@
 """v5.9: the computed ceiling, the offer ladder and the self-audit every seller-side reply passes before it goes out."""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from engine import deal_ledger, offer_ladder as ol
 
 NOW = datetime(2026, 12, 9, 15, tzinfo=timezone.utc)
-DEAL = {"id": "lad1", "street": "14 Example Ave", "state": "MI", "ask": 120_000, "underwriting": {"flip_max": 100_000}}
+_EXPIRY = (datetime.now(timezone.utc) + timedelta(days=30)).isoformat()
+DEAL = {"id": "lad1", "street": "14 Example Ave", "state": "MI", "ask": 120_000, "underwriting": {"flip_max": 100_000},
+        "assignment_allowed": True, "assignment_authority_url": "https://example.org/assignment", "authority_expires_at": _EXPIRY,
+        "assignment_costs": 0, "unrestricted_cash": 10_000, "emd_required": 0,
+        "cash_source_url": "https://example.org/cash", "cash_expires_at": _EXPIRY,
+        "buyers": {"b@example.com": {"anti_circumvention_confirmed": True, "committed_price": 101_000, "pof_verified": True,
+                                     "pof_evidence_url": "https://example.org/pof", "commitment_message_id": "<pof>",
+                                     "evidence_expires_at": _EXPIRY}}}
 
 
 def test_the_ceiling_and_every_rung_come_from_buyer_max():

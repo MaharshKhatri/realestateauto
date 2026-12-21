@@ -15,8 +15,11 @@ NOW = datetime(2026, 12, 20, 12, tzinfo=timezone.utc)
 def sample():
     costs = dict(arv=160000, rehab=20000, buyer_price=80000, contract_price=70000)
     review = dict(**costs, deal_id="test", reviewed_at=NOW.isoformat(), cancel_before=(NOW+timedelta(days=2)).isoformat(),
+                  review_expires_at=(NOW+timedelta(hours=72)).isoformat(),
                   executed_contract=True, assignment_allowed=True, marketing_authorized=True, title_verified=True,
                   disclosures_complete=True, notice_contacts_verified=True, condition_documented=True,
+                  executed_contract_url="https://example.org/contract", title_evidence_url="https://example.org/title",
+                  notice_contacts_evidence="https://example.org/notice", marketing_authority_url="https://example.org/authority",
                   buyer_costs_including_resale=25000, assignment_costs=1000)
     comps = [dict(address=f"{n} Maple St", zip="43211", source_url=f"https://example.org/{n}",
                   sold_price=160000, sale_date="2026-12-01") for n in (1, 2, 3)]
@@ -111,11 +114,15 @@ class Controls(TestCase):
 
     def test_funded_offer(self):
         from engine.deal_ledger import buyer_first_block
-        b = dict(pof_verified=True, commitment_message_id="x", committed_price=101000, anti_circumvention_confirmed=True)
+        b = dict(pof_verified=True, commitment_message_id="x", committed_price=101000, anti_circumvention_confirmed=True,
+                 pof_evidence_url="https://example.org/pof", evidence_expires_at=(NOW+timedelta(days=30)).isoformat())
         d = dict(assignment_costs=1000, assignment_allowed=True, unrestricted_cash=450, emd_refundable=True,
-                 emd_required=250, buyers={"one":b})
+                 emd_required=250, buyers={"one":b},
+                 assignment_authority_url="https://example.org/assignment", authority_expires_at=(NOW+timedelta(days=180)).isoformat(),
+                 cash_source_url="https://example.org/cash", cash_expires_at=(NOW+timedelta(days=7)).isoformat(),
+                 emd_terms_url="https://example.org/emd", emd_expires_at=(NOW+timedelta(days=30)).isoformat())
         self.assertFalse(buyer_first_block(d,95000))
-        self.assertTrue(buyer_first_block(d,95001))
+        self.assertTrue(buyer_first_block(d,100001))
         self.assertTrue(buyer_first_block(dict(d,emd_required=500),95000))
         for changes in (dict(withdrawn=True), dict(pof_verified=False), dict(commitment_message_id=""),
                         dict(committed_price="inf"),dict(committed_price=99500)):
@@ -137,3 +144,15 @@ class Controls(TestCase):
                      "Showing is confirmed", "I'll meet you at 10."):
             self.assertTrue(dc.text_hold(text))
         self.assertFalse(dc.text_hold("Is a recording available?"))
+
+
+def test_a_withdrawal_override_needs_recent_sourced_named_evidence():
+    real_now = datetime.now(timezone.utc)
+    good = {"cleared_at": (real_now - timedelta(hours=2)).isoformat(), "evidence_url": "https://example.org/reinstatement",
+            "reviewer": "Reviewer", "reason": "seller reinstated the listing in writing"}
+    assert dc.withdrawal_cleared({"withdrawal_cleared": good})
+    for change in ({"evidence_url": "http://example.org/x"}, {"reviewer": ""}, {"reason": ""},
+                   {"cleared_at": (real_now - timedelta(days=8)).isoformat()},
+                   {"cleared_at": (real_now + timedelta(days=1)).isoformat()}):
+        assert not dc.withdrawal_cleared({"withdrawal_cleared": {**good, **change}})
+    assert not dc.withdrawal_cleared({})

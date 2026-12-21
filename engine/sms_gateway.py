@@ -54,7 +54,7 @@ LOGGER = logging.getLogger(__name__)
 TELNYX_MESSAGES_URL = "https://api.telnyx.com/v2/messages"
 TWILIO_MESSAGES_URL = "https://api.twilio.com/2010-04-01/Accounts/{account_sid}/Messages.json"
 OPT_OUT_TEXT = "Reply STOP to opt out."
-APPEND_OPT_OUT = True
+APPEND_OPT_OUT = False                # v5.9 (operator 2026-12-09): no carrier STOP line is appended; inbound STOP is still honored
 BUYER_OPTIN_V78 = True                 # v7.8: upgrade inbound buyer 'send all deals' texts to sms_permitted=1
 _STOP_LINE = re.compile(r"[ \t]*\b(?:Reply|Text) STOP\b[^.\n]*\.?", re.I)
 
@@ -1812,6 +1812,7 @@ class SMSGateway:
         timezone_name: str | None = None,
         reply_to: InboundMessage | None = None,
         program: bool = False,
+        deal: dict[str, Any] | None = None,
     ) -> SendResult:
         """Send through the compliance path.
 
@@ -1859,7 +1860,8 @@ class SMSGateway:
             self.ledger.queue_outbox(outbox_id=key, contact=contact, from_number=sender, body=body,
                                      send_after=now + timedelta(minutes=10), now=now, last_error="10DLC campaign pending")
             return SendResult(status="queued", idempotency_key=key, send_after=now + timedelta(minutes=10), detail="10DLC campaign pending")
-        # Keep opt-out instructions intact when replaying previously queued copy.
+        # v5.9: a body queued before the change loses the carrier STOP line here; inbound STOP is still honored.
+        body = strip_opt_out(body)
         from engine.human_copy import sanitize_greeting           # v6.0 item 11: never "Hi <<<,"
         body = sanitize_greeting(body)
         if (
@@ -1878,7 +1880,7 @@ class SMSGateway:
         if why := send_lockdown.sms_block(contact.phone, key):
             raise SMSSellerLocked(why)
         from engine import sms_approval, verified_copy             # v8.2.14: verified facts only, then the operator approves
-        if not sms_approval.operator_key(key) and (why := verified_copy.text_block(body)):
+        if not sms_approval.operator_key(key) and (why := verified_copy.text_block(body, deal=deal)):
             raise SMSUnverifiedCopy(why)
         if sms_approval.held(key):
             draft = sms_approval.record(contact.phone, body, key, from_number=sender, reply_to=reply_to,

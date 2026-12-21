@@ -301,7 +301,7 @@ def stored_safe(dest):
         return False
 
 
-CATCH_ALL_GMAIL = False      # v8.2.2: a catch-all buyer address goes from a Gmail pool mailbox (never blocked, never a Workspace seat)
+CATCH_ALL_GMAIL = True       # v8.2.2/v8.3.0: a catch-all buyer address goes only from a Gmail pool mailbox (never blocked, never a Workspace seat)
 CATCH_ALL_NEEDS_GMAIL = "catch_all_needs_gmail_pool"
 
 

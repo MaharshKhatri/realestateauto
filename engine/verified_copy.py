@@ -125,10 +125,10 @@ def reset_cache() -> None:
     _CACHE.update(at=0.0, deals=[])
 
 
-def text_block(text: Any) -> str:
+def text_block(text: Any, *, deal: dict[str, Any] | None = None) -> str:
     """Why an automated message with this text may not go ("" = it may). Only text naming a guarded deal is checked."""
     from engine.deal_controls import text_hold
-    if reason := text_hold(str(text or "")):
+    if reason := text_hold(str(text or ""), deal=deal):
         return reason
     if not ENABLED or not str(text or "").strip():
         return ""

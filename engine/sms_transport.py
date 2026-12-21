@@ -1528,7 +1528,7 @@ def recent_outbound(gateway, phone, now, gap=PROACTIVE_GAP):
                                 (phone, since)).fetchone())
 
 
-def send_reply(gateway, message, body, *, key, sleep=time.sleep):
+def send_reply(gateway, message, body, *, key, sleep=time.sleep, deal=None):
     """Use the receiving pool number and the shared campaign rate, independently of program quotas."""
     state_dir = gateway.config.state_dir
     existing = gateway.ledger.outbound_status(key)
@@ -1584,7 +1584,7 @@ def send_reply(gateway, message, body, *, key, sleep=time.sleep):
         sleep(.3)
     try:
         result = gateway.send_sms(to=phone, body=body, from_number=number, idempotency_key=key,
-                                  now=now, reply_to=message, queue_if_unavailable=False)
+                                  now=now, reply_to=message, queue_if_unavailable=False, deal=deal)
     except SMSError as exc:
         complete(gateway, key, phone, error=exc, success_time=gateway.clock())
         if isinstance(exc, ProviderError) and set(exc.codes) & LANDLINE:

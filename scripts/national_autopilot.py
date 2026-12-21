@@ -2944,8 +2944,8 @@ def send_item(item: dict[str, Any], st: dict[str, Any], now: datetime, rng: rand
     healthy = [a.id for a in load_accounts() if not pause_active(st, now, a.id)]
     if convo := conversation.refused(conversation.gate_item(item, body, now, mailbox=account.id, healthy_mailboxes=healthy)):
         return {"action": "wait", "why": convo, "account": account.id}
-    from engine.deal_controls import prospect_hold
-    if reason := prospect_hold(item["subject"], body):
+    from engine.deal_controls import cold_prospect_hold
+    if item.get("track") != "partner" and (reason := cold_prospect_hold(item["subject"], body)):
         return {"action": "refused", "why": reason, "account": account.id}
     issue = policy.cold_error(item["subject"],body)
     if item.get("track") != "partner" and not policy.seller_allowed(item.get("state"), now, attorney_cleared=item.get("attorney_cleared")):

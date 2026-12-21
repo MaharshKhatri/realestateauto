@@ -25,7 +25,8 @@ def _ledger(deals):
 # --- 1. active deals: the cross-deal cold cap never holds their buyer pitches -----------------------------------------------------
 def offer_deal(**extra):
     d = {"id": "a1", "street": "14 Example St", "city": "Sampleton", "state": "OH", "zip": "45200", "stage": "NEGOTIATING",
-         "written_offer_sent": True, "written_offer_sent_at": "2026-12-15T15:00:00+00:00", "written_offer_price": 60_000}
+         "written_offer_sent": True, "written_offer_sent_at": "2026-12-15T15:00:00+00:00", "written_offer_price": 60_000,
+         "underwriting": {"flip_max": 120_000}}
     d.update(extra)
     return d
 
