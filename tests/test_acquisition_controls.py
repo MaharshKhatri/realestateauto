@@ -131,3 +131,9 @@ class Controls(TestCase):
                                           program=True,reply=False,active=False))
         self.assertFalse(dc.prospect_hold("123 Example St", "Still available?"))
         self.assertTrue(dc.prospect_hold("123 Example St", "I can offer $90,000."))
+
+    def test_historical_phrasing(self):
+        for text in ("Kitchen redone with new drywall.", "Walkthrough tomorrow, closing Dec 30.",
+                     "Showing is confirmed", "I'll meet you at 10."):
+            self.assertTrue(dc.text_hold(text))
+        self.assertFalse(dc.text_hold("Is a recording available?"))
