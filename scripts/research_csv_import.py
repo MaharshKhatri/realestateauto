@@ -66,6 +66,9 @@ _SHARED_ALIASES = {
 }
 _DEAL_ALIASES = {
     **_SHARED_ALIASES,
+    "published_business_email": "agent_email", "business_email": "agent_email", "listing_agent": "agent_name",
+    "status_source_url": "source_url", "listing_id": "mls_number",
+    "status_observed_at_utc": "observed_at", "status_checked_utc": "observed_at",
     "property_address": "address", "street_address": "address", "street": "address", "address_line_1": "address",
     "property_city": "city", "city_name": "city", "property_state": "state", "state_code": "state",
     "property_zip": "zip", "zip_code": "zip", "postal_code": "zip", "zipcode": "zip",
@@ -88,6 +91,8 @@ _DEAL_ALIASES = {
 }
 _BUYER_ALIASES = {
     **_SHARED_ALIASES,
+    "published_acquisition_email": "email", "legal_entity": "org", "operating_brand": "name",
+    "exact_email_source_url": "source_url",
     "buyer_name": "name", "full_name": "name", "contact_name": "name", "person": "name",
     "company": "org", "company_name": "org", "organization": "org", "business": "org", "entity": "org",
     "email_address": "email", "e_mail": "email", "buyer_email": "email", "contact_email": "email",
@@ -172,6 +177,8 @@ def _mapping(fieldnames: Sequence[str], kind: str) -> tuple[dict[str, str], list
 def detect_kind(fieldnames: Sequence[str]) -> str:
     """'deal' or 'buyer' from the headers alone: two deal-only keys beat two buyer-only keys, and an address decides a tie."""
     keys = {_norm_header(h) for h in fieldnames}
+    if "property_or_portfolio" in keys:
+        return "deal"
     deal = len(keys & {"address", "property_address", "street_address", "ask", "list_price", "arv", "after_repair_value",
                        "rehab", "est_rehab", "max_offer", "max_seller_offer", "mls_number"})
     buyer = len(keys & {"name", "buyer_name", "full_name", "email", "email_address", "phone", "phone_number", "org",
@@ -511,11 +518,50 @@ def convert(rows: Iterable[tuple[int, dict[str, Any]]], *, kind: str = "auto", s
         item, staged, warns = (_deal(rec, row=row_no, source=source or row_source, now=now) if row_kind == "deal"
                                else _buyer(rec, row=row_no, source=source or row_source))
         result.warnings.extend(warns)
-        if staged is not None:
+        # Keep source restrictions independent of underwriting completeness. Never turn a
+        # composite portfolio description into a single property or a combined contact into a recipient.
+        fields = {_norm_header(k): _clean(v) for k, v in raw.items() if _clean(v)}
+        blockers = []
+        for field in ("status_conflict", "status_conflicts"):
+            if fields.get(field, "").casefold() not in {"", "none", "none observed", "no", "false", "0"}:
+                blockers.append("manual review: listing evidence conflict")
+        if any(fields.get(k, "").casefold() not in {"", "active"} for k in ("listing_status", "mls_status")):
+            blockers.append("manual review: listing not explicitly active")
+        if fields.get("outreach_status"):
+            blockers.append("manual review: explicit outreach disposition")
+        if fields.get("gmail_address_history", "").casefold() == "prior match":
+            blockers.append("manual review: prior contact match")
+        if "property_or_portfolio" in fields:
+            blockers.append("manual review: property or portfolio description")
+        dates = {_clean(raw.get(h)) for h, k in mapping.items() if k == "observed_at" and _clean(raw.get(h))}
+        for target in ("agent_email", "email", "source_url"):
+            supplied = {_clean(raw.get(h)) for h, k in mapping.items() if k == target and _clean(raw.get(h))}
+            if len(supplied) > 1:
+                blockers.append(f"conflicting {target} fields")
+        if len(dates) > 1:
+            blockers.append("conflicting evidence dates")
+        raw_when = _clean(rec.get("observed_at"))
+        seen = _date(raw_when)
+        if seen is not None and seen > now:
+            blockers.append("future evidence date")
+        if staged is not None or blockers:
+            if staged is None:
+                staged = StagedRecord(row_kind, row_no, source or row_source, item or {}, [])
+                email = staged.data.get("agent_email" if row_kind == "deal" else "email")
+                if email:
+                    staged.evidence = ce.classify(email).as_dict()
+            staged.reasons.extend(blockers)
+            # Preserve review context only in staging. Never pass these source claims to the sender.
+            context = {k: fields[k] for k in ("market", "property_or_portfolio", "price", "agent", "contact",
+                       "risks", "details", "email_source_url", "email_observed_at_utc", "email_checked_utc",
+                       "gmail_address_history", "status_conflict", "status_conflicts", "outreach_status")
+                       if k in fields}
+            if dates:
+                context["observation_dates"] = sorted(dates)
+            if context:
+                staged.data["review_context"] = context
             result.staging.append(staged)
             continue
-        seen = _date(rec.get("observed_at"))
-        raw_when = _clean(rec.get("observed_at"))
         if not raw_when:
             result.warnings.append(f"row {row_no}: no evidence date; freshness cannot be established from this file")
         elif seen is not None and item is not None:
