@@ -2281,6 +2281,16 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
                         if not sweep and buyer_intake.process_inbound(inb, acct=io.account(acct_id), st=st, st_main=st_main, io=io, now=now, out=out, rng=rng):
                             continue
                         out["unmatched"] += 1
+                        if not sweep:
+                            from engine import inbound_supply
+                            try:
+                                if inbound_supply.stage(inb, now, blocked=lambda addr: stopped(st_main, addr)):
+                                    out["supply_review"] = out.get("supply_review", 0) + 1
+                            except (ValueError, TypeError, OSError, KeyError) as exc:
+                                done.discard(inb.message_id)
+                                retry_pages.add((acct_id, folder))
+                                out["errors"] += 1
+                                na.log(f"inbound staging failed: {type(exc).__name__}")
                     continue
                 if sweep and inb.sender.rpartition("@")[2] in _EXT_SKIP_DOMAINS:
                     continue
