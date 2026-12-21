@@ -422,6 +422,8 @@ def self_audit(body: str, *, deal: dict[str, Any] | None = None, rec: dict[str, 
         ours_or_rejected = set(_dl.offers_made(deal)) | rejected(deal)  # ours (sent / turned down): v6.2 step 3d
         ours_prices = {p for p in stated_prices(body) if p not in quoted or p in ours_or_rejected}
         if ours_prices:
+            if any(_dl.buyer_first_block(deal, p) for p in ours_prices):
+                problems.append("seller price lacks a funded exit, deposit coverage or net margin")
             ladder = compute(deal, rec, key=key)
             turned_down = rejected(deal)
             if not ladder.ok:
