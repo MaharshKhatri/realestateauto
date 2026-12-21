@@ -301,7 +301,7 @@ def stored_safe(dest):
         return False
 
 
-CATCH_ALL_GMAIL = True      # v8.2.2: a catch-all buyer address goes from a Gmail pool mailbox (never blocked, never a Workspace seat)
+CATCH_ALL_GMAIL = False      # v8.2.2: a catch-all buyer address goes from a Gmail pool mailbox (never blocked, never a Workspace seat)
 CATCH_ALL_NEEDS_GMAIL = "catch_all_needs_gmail_pool"
 
 
@@ -414,6 +414,13 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False, hunting_only
     for _, _, key, aid in candidates(deals, hunting_only=hunting_only, prewarm=prewarm, no_buyer_pitches=no_buyer_pitches):
         d = deals[key]
         a = d["actions"][aid]
+        from engine.deal_controls import MARKETING, stopped
+        if stopped(d):
+            continue
+        if a["kind"] in MARKETING:
+            from engine.deal_underwriting import is_viable_for_buyer_blast
+            if not is_viable_for_buyer_blast(d, now=now)[0]:
+                continue
         hunt_pitch = a["kind"] in HUNT_PITCH_KINDS and hunting(d)
         dest = a["to"].lower()
         thread = a.get("thread") or {}
