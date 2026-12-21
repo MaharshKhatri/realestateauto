@@ -1594,10 +1594,12 @@ def send_smtp(msg: Any, account: Account | None = None) -> None:
         from engine import channel
         channel.refuse_voice_relay(msg)                            # v5.8: texts go through Telnyx only, never a Google Voice relay
         load_dotenv()
-        from engine import send_lockdown                           # v8.2.2: the primary and the seller side of signed deals are operator-only
-        why = send_lockdown.smtp_block(msg, primary=account is None or bool(getattr(account, "primary", False)))
-        if why:
-            exc = DispatchBlocked(why)
+        from engine import outbound_authorization, send_lockdown   # v8.3.2: one final authorization gate at the transport
+        decision = outbound_authorization.authorize_email(
+            msg, primary=account is None or bool(getattr(account, "primary", False)),
+            purpose="notice" if send_lockdown.operator_active() else "email", operator=send_lockdown.operator_active())
+        if not decision.allowed:
+            exc = DispatchBlocked(decision.reason)
             exc.smtp_phase = "connect"                             # type: ignore[attr-defined]
             raise exc
         user, password = (account.user, account.password) if account else mail.primary_credentials()
@@ -2944,6 +2946,9 @@ def send_item(item: dict[str, Any], st: dict[str, Any], now: datetime, rng: rand
     healthy = [a.id for a in load_accounts() if not pause_active(st, now, a.id)]
     if convo := conversation.refused(conversation.gate_item(item, body, now, mailbox=account.id, healthy_mailboxes=healthy)):
         return {"action": "wait", "why": convo, "account": account.id}
+    from engine.deal_controls import cold_prospect_hold
+    if item.get("track") != "partner" and (reason := cold_prospect_hold(item["subject"], body)):
+        return {"action": "refused", "why": reason, "account": account.id}
     issue = policy.cold_error(item["subject"],body)
     if item.get("track") != "partner" and not policy.seller_allowed(item.get("state"), now, attorney_cleared=item.get("attorney_cleared")):
         issue = state_block(item, body, now=now) or "blocked state for seller acquisition"
@@ -3702,7 +3707,7 @@ def poll_inbox(st: dict[str, Any], book: dict[str, dict[str, Any]], now: datetim
         cursor = slot.get("last_uid")
         from engine.auto_negotiator import gmail_imap, imap_scoped_search
         since = (now - timedelta(days=3)).strftime("%d-%b-%Y")
-        if slot.get("validity") != validity or cursor is None:
+        if cursor is None:
             typ, data = (imap_scoped_search(conn, 3, since, tail=True) if gmail_imap(conn)
                          else conn.uid("search", None, "ALL"))
             if typ != "OK":
@@ -3710,6 +3715,18 @@ def poll_inbox(st: dict[str, Any], book: dict[str, dict[str, Any]], now: datetim
             uids = [int(x) for x in (data[0].split() if typ == "OK" and data and data[0] else [])]
             slot.update({"validity": validity, "last_uid": max(uids) if uids else 0})
             return counts
+        if slot.get("validity") != validity:
+            # v8.3.1: a UIDVALIDITY change (Gmail rebuild / mailbox recreation) used to reset the cursor to the newest UID,
+            # silently skipping every reply already sitting in the mailbox. Process the bounded 3-day window instead.
+            typ, data = (imap_scoped_search(conn, 3, since, tail=True) if gmail_imap(conn)
+                         else conn.uid("search", None, "ALL"))
+            if typ != "OK":
+                raise OSError("IMAP inbox search failed")
+            recovered = sorted(int(x) for x in (data[0].split() if typ == "OK" and data and data[0] else []))
+            slot["validity"] = validity
+            slot["last_uid"] = max(0, recovered[0] - 1) if recovered else 0
+            slot["recovered_uids"] = len(recovered)
+            cursor = slot["last_uid"]
         uid = f"{int(cursor) + 1}:*"
         typ, data = (imap_scoped_search(conn, 3, since, "UID", uid, tail=True) if gmail_imap(conn)
                      else conn.uid("search", None, f"UID {uid}"))
@@ -5351,7 +5368,8 @@ HOOK_MODULES = ("engine/ceo_negotiator.py", "engine/ceo_research_tools.py", "eng
                 "engine/buyer_targets.py", "engine/unsent_drafts.py", "engine/unanswered.py",
                 "engine/routine_ingest.py", "engine/reply_teasers.py", "engine/buyer_shortlist.py", "engine/salvage.py",
                 "engine/dispo_ladder.py", "engine/reverse_wholesale.py", "engine/listing_intel.py", "engine/caller_name.py",
-                "engine/agent_network.py", "engine/ceo_actions.py")
+                "engine/agent_network.py", "engine/ceo_actions.py", "engine/contract_state.py",
+                "engine/supply_continuity.py", "engine/business_watchdogs.py")
 HOOKS: dict[str, dict[str, Any]] = {
     "ceo_actions": {"regime": "any", "every": 15},
     "brain_30m": {"regime": "business", "every": 30},
@@ -5380,6 +5398,9 @@ HOOKS: dict[str, dict[str, Any]] = {
     "dispo_ladder": {"regime": "any", "every": 30},             # v6.9: deadline-aware buyer price ladder, [DEAL-AT-RISK], comps backfill                              # v6.6 Part E: the daily salvage pass (any day, inside reply hours)
     "agent_network": {"regime": "business", "every": 60},       # v7.8: 21-day pocket-listing check-ins for responsive dead/passed agents
     "reply_sla_tiers": {"regime": "any", "every": 1},           # v8.2.17: 5 / 8 / 10-minute reply SLA tiers, 24/7 (reports to the operator only)
+    "supply_continuity": {"regime": "business", "every": 15},   # v8.3.1: measured inventory + authorized refill
+    "supply_continuity_night": {"regime": "off", "every": 30},  # v8.3.1: overnight replenishment without a 4-hour gap
+    "business_watchdogs": {"regime": "any", "every": 15},       # v8.3.1: outcome alarms, independent of process liveness
 }
 STRATEGY_WINDOW = timedelta(minutes=90)
 HOOKS_ENABLED = True                    # tests turn it off
@@ -6632,6 +6653,8 @@ def drain_sends(queue: list[dict[str, Any]], partners: list[dict[str, Any]], sta
             break
         if wait:
             _drain_sleep(wait + 1)
+            if poll_due(load_state(), now_et()):
+                break
         if STOP.is_set():
             break
         if BUYER_PRIORITY_V78 and _has_active_buyer_shortlists():
@@ -6666,11 +6689,11 @@ def one_cycle(start_at: datetime | None) -> dict[str, Any]:
         partners = []
         log(f"partner queue unreadable ({type(exc).__name__}): partners skipped this cycle")
     out: dict[str, Any] = {}
-    out["sniper"] = tick_sniper(now, st)
-    st = load_state()                                           # tick_sniper saved its own claim
-    out["auto_negotiator"] = tick_auto_negotiator(now, st)
     out["poll"] = tick_poll(now, st, queue + partners)
-    st = load_state()                                           # the poll saved its own changes
+    now = now_et()
+    out["auto_negotiator"] = tick_auto_negotiator(now, load_state())
+    out["sniper"] = tick_sniper(now, load_state())
+    now, st = now_et(), load_state()
     out["watchdog"] = tick_watchdog(now, st)
     settled = reconcile_outbox(now, st)
     if settled:

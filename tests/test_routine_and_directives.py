@@ -15,8 +15,10 @@ def wrap(*s):
 
 def test_media_questions_and_terms_are_routine():
     assert rr.routine_problem(item(wrap("Thanks for getting back to me.", "Could you send current interior photos or a short walkthrough video?"))) is None
-    assert rr.routine_problem(item(wrap("My terms would be $1,000 refundable earnest money to the title company, a 10 business day inspection period."))) is None
-    assert rr.routine_problem(item(wrap("I'm going to pass on this one."), their="Seller wants 90k, firm.")) is None
+    # v8.3.0: terms, deposits and deadlines are financial commitments, not routine administration.
+    assert rr.routine_problem(item(wrap("My terms would be $1,000 refundable earnest money to the title company, a 10 business day inspection period."))) == "transaction terms require operator"
+    # v8.3.0: declining a deal is a commercial decision; it is never auto-sent.
+    assert rr.routine_problem(item(wrap("I'm going to pass on this one."), their="Seller wants 90k, firm.")) == "declines require operator"
 
 
 def test_anything_else_waits():

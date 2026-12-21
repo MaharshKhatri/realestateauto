@@ -301,7 +301,7 @@ def stored_safe(dest):
         return False
 
 
-CATCH_ALL_GMAIL = True      # v8.2.2: a catch-all buyer address goes from a Gmail pool mailbox (never blocked, never a Workspace seat)
+CATCH_ALL_GMAIL = True       # v8.2.2/v8.3.0: a catch-all buyer address goes only from a Gmail pool mailbox (never blocked, never a Workspace seat)
 CATCH_ALL_NEEDS_GMAIL = "catch_all_needs_gmail_pool"
 
 
@@ -348,6 +348,7 @@ def finish(key, action, status, mid, mailbox, now):
         a = d["actions"][action]
         a.update(status=status, message_id=mid, mailbox=mailbox, updated=now.isoformat())
         if status == "sent":
+            a.setdefault("sent_at", now.isoformat())
             buyer = d.setdefault("buyers", {}).get(a.get("buyer") or a["to"], {})
             if a["kind"] in {"terms", "metro_pitch"}:
                 buyer.update(terms_sent_id=mid, terms_mailbox=mailbox)
@@ -414,6 +415,13 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False, hunting_only
     for _, _, key, aid in candidates(deals, hunting_only=hunting_only, prewarm=prewarm, no_buyer_pitches=no_buyer_pitches):
         d = deals[key]
         a = d["actions"][aid]
+        from engine.deal_controls import MARKETING, stopped
+        if stopped(d):
+            continue
+        if a["kind"] in MARKETING:
+            from engine.deal_underwriting import is_viable_for_buyer_blast
+            if not is_viable_for_buyer_blast(d, now=now)[0]:
+                continue
         hunt_pitch = a["kind"] in HUNT_PITCH_KINDS and hunting(d)
         dest = a["to"].lower()
         thread = a.get("thread") or {}
@@ -588,6 +596,16 @@ def dispatch(now, accounts, state, used, caps, *, metro_only=False, hunting_only
                           references=" ".join(filter(None,[*thread.get("references",[]),thread.get("message_id")])) or None, account=account)
         if cc:
             msg["Cc"] = ", ".join(cc)
+        from engine import outbound_authorization
+        from engine import send_lockdown
+        decision = outbound_authorization.authorize_email(
+            msg, primary=bool(getattr(account, "primary", False)), deal=d,
+            purpose=("marketing" if cold else "automatic_reply"),
+            operator=send_lockdown.operator_active())
+        if not decision.allowed:
+            if cold:
+                note_skip(key, aid, "authorization:" + decision.code, now)
+            continue
         with desk_state.edit(deal_ledger.path(), {"deals":{}}) as doc:
             current = doc["deals"][key]
             row = current["actions"][aid]

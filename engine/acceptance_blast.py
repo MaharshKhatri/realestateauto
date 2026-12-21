@@ -24,6 +24,9 @@ def blasts(key: str, deal: dict[str, Any], now: datetime) -> dict[str, int]:
     fewer than 3 buyers replied by then. The teaser and every gate are the metro blast's own (no street, ZIP, agent or exact price)."""
     from engine import anthropic_dispo_brain as brain
     out = {"blasts": 0, "second_blasts": 0, "list_growth": 0}
+    from engine.deal_underwriting import is_viable_for_buyer_blast
+    if not is_viable_for_buyer_blast(deal, now=now)[0]:
+        return out
     accepted = datetime.fromisoformat(deal["accepted_at"])
     if not deal.get("acceptance_blast_at"):
         # v6.5: the stored shortlist goes first, at once (no retry wait); the metro blast follows for everyone else. The hourly retry

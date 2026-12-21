@@ -1860,6 +1860,29 @@ def send_reply(inb: Inbound, body: str, *, io: Any, st: dict[str, Any], idx: Thr
         return res
     res.subject = subject or res.subject
     res.message_id = mid
+    from engine import outbound_authorization
+    deal_for_gate = None
+    deal_error = ""
+    if rec and rec.get("street"):
+        from engine import deal_ledger
+        try:
+            deal_key = deal_ledger.identifier(street_of(rec, inb), state or rec.get("state") or "")
+            deal_for_gate = (deal_ledger.doc().get("deals") or {}).get(deal_key)
+        except Exception as exc:                                   # noqa: BLE001 - unreadable deal evidence refuses the send
+            deal_error = f"deal safety evidence is unavailable ({type(exc).__name__}): refusing (fail closed)"
+    if deal_error:
+        res.ok = False
+        res.problems.append(deal_error)
+        return res
+    gate = outbound_authorization.authorize_email(
+        msg, primary=bool(getattr(acct, "primary", False) or inb.mailbox == "primary"), deal=deal_for_gate,
+        purpose=("notice" if send_lockdown.operator_active() else
+                 "automatic_reply" if auto else "scheduled_reply" if scenario == "SCHEDULED_MANUAL" else "reply"),
+        operator=send_lockdown.operator_active())
+    if not gate.allowed:
+        res.ok = False
+        res.problems.append(gate.reason)
+        return res
     entry = reply_log_entry(inb, rec, mid, res.subject, now, auto=auto, scenario=scenario)
     try:
         intent = na.outbox_add(message_id=mid, mailbox=inb.mailbox, recipient=inb.sender, kind="reply", now=now, canonical_property_id=(rec or {}).get("canonical_property_id"),
@@ -2281,6 +2304,16 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
                         if not sweep and buyer_intake.process_inbound(inb, acct=io.account(acct_id), st=st, st_main=st_main, io=io, now=now, out=out, rng=rng):
                             continue
                         out["unmatched"] += 1
+                        if not sweep:
+                            from engine import inbound_supply
+                            try:
+                                if inbound_supply.stage(inb, now, blocked=lambda addr: stopped(st_main, addr)):
+                                    out["supply_review"] = out.get("supply_review", 0) + 1
+                            except (ValueError, TypeError, OSError, KeyError) as exc:
+                                done.discard(inb.message_id)
+                                retry_pages.add((acct_id, folder))
+                                out["errors"] += 1
+                                na.log(f"inbound staging failed: {type(exc).__name__}")
                     continue
                 if sweep and inb.sender.rpartition("@")[2] in _EXT_SKIP_DOMAINS:
                     continue

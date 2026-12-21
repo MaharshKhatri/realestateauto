@@ -134,14 +134,22 @@ def test_the_orchestrator_runs_priority_then_a_lower_sourcing_round_hourly(co, m
     from engine import sms_transport, supply
     monkeypatch.setattr(sms_transport, "mode", lambda: "off")
     monkeypatch.setattr(supply, "alarm", lambda *a, **k: None)
+    # The daily Detroit leaderboard sync fetches ArcGIS parcel sales. Stub that boundary (no real request, no backoff
+    # sleep) and keep the assertion that the orchestrator records its result and only runs it once a day.
+    eb = importlib.import_module("enrich_buyers")
+    leaderboard_calls: list[datetime] = []
+    monkeypatch.setattr(eb, "sync_detroit_leaderboard_buyers",
+                        lambda now, limit=30: leaderboard_calls.append(now) or {"added": 0, "source": "stub"})
     now = datetime(2026, 12, 11, 11, tzinfo=co.ET)
     out = co.tick(now)
     markets = [r[r.index("--markets") + 1:r.index("--json")] for r in runs if "--markets" in r]
     assert markets == [["dayton"], ["akron"]]                                     # priority even with no other shortfall, then sourcing
     assert seen == [{"dayton"}] and out["priority_metros"][0]["negotiating"] == ["d1"]
+    assert out["detroit_leaderboard"] == {"added": 0, "source": "stub"}             # stubbed boundary, recorded, no network
     runs.clear()
     co.tick(now + timedelta(minutes=10))                                          # sourcing waits an hour; priority runs every cycle
     assert [r[r.index("--markets") + 1:r.index("--json")] for r in runs if "--markets" in r] == [["dayton"]]
     runs.clear()
     co.tick(now + timedelta(minutes=70))
     assert [r[r.index("--markets") + 1:r.index("--json")] for r in runs if "--markets" in r] == [["dayton"], ["akron"]]
+    assert len(leaderboard_calls) == 1                                            # the daily leaderboard sync is once a day

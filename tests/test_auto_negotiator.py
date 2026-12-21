@@ -912,7 +912,7 @@ def test_the_daemon_starts_the_engine_every_three_minutes_inside_poll_hours_unle
 
 def test_one_cycle_runs_the_hook(hub):
     import inspect
-    assert 'out["auto_negotiator"] = tick_auto_negotiator(now, st)' in inspect.getsource(hub.na.one_cycle)
+    assert 'out["auto_negotiator"] = tick_auto_negotiator(now, load_state())' in inspect.getsource(hub.na.one_cycle)
 
 
 def test_zero_model_calls_and_the_hub_never_uses_a_paid_api(hub):

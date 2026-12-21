@@ -8,7 +8,13 @@ from engine import deal_ledger, deal_signals, desk_state, offer_letter
 from test_v52_autonomous_sms import live, seller_deal  # noqa: F401 - fixture
 
 NOW = datetime(2026, 12, 9, 15, tzinfo=timezone.utc)
-BUYER = {"b@fundco.example.test": {"anti_circumvention_confirmed": True, "committed_price": 200000}}
+BUYER = {"b@fundco.example.test": {"anti_circumvention_confirmed": True, "committed_price": 200000,
+                                    "pof_verified": True, "commitment_message_id": "msg-1",
+                                    "pof_evidence_url": "https://example.org/pof",
+                                    "evidence_expires_at": "2030-01-01T00:00:00+00:00"}}
+EVIDENCE = {"assignment_allowed": True, "assignment_costs": 0, "unrestricted_cash": 0, "emd_required": 0,
+            "assignment_authority_url": "https://example.org/assignment", "authority_expires_at": "2030-01-01T00:00:00+00:00",
+            "cash_source_url": "https://example.org/cash", "cash_expires_at": "2030-01-01T00:00:00+00:00"}
 
 
 @pytest.mark.parametrize("text, short, approval", [
@@ -26,13 +32,13 @@ def test_detection(text, short, approval):
 
 
 def test_tagged_and_never_under_the_approval():
-    deal = {"id": "d1", "street": "751 Sunbury Rd", "state": "OH", "underwriting": {"flip_max": 220000}, "buyers": BUYER}
+    deal = {"id": "d1", "street": "751 Sunbury Rd", "state": "OH", "underwriting": {"flip_max": 220000}, "buyers": BUYER, **EVIDENCE}
     out = deal_signals.observe(deal, "Short sale. Last approval was 185k.", NOW)
     assert out["short_sale"] and out["approval"] == 185000 and "SHORT_SALE" in deal["tags"]
     ask = "Please send your written offer."
     assert offer_letter.ineligible_reason(deal, ask, 180000) == "below_short_sale_approval"
     assert offer_letter.eligible(deal, ask, 190000)
-    early = {"id": "d2", "underwriting": {"flip_max": 220000}, "buyers": BUYER}
+    early = {"id": "d2", "underwriting": {"flip_max": 220000}, "buyers": BUYER, **EVIDENCE}
     deal_signals.observe(early, "It's a short sale.", NOW)
     assert offer_letter.ineligible_reason(early, ask, 190000) == "short_sale_no_approval"
 

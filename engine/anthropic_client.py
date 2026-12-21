@@ -425,8 +425,10 @@ def override_expired(now: datetime | None = None) -> bool:
     return (now or datetime.now(timezone.utc)) >= min(ends)
 
 
-def cycle_daily_ceiling() -> float:
-    expired = override_expired()
+def cycle_daily_ceiling(now: datetime | None = None) -> float:
+    # The override must be judged at the same instant as the spend it caps. Reading the wall clock here made a
+    # historical/frozen calculation change its answer after the real override date passed.
+    expired = override_expired(now)
     # v8.2: AI_DAILY_CAP_AFTER_USD is the ceiling once AI_OVERRIDE_UNTIL passes (Dec 2026: $25 a day until the promo credit expires, then $10)
     raw = env_setting("AI_DAILY_CAP_AFTER_USD") if expired else env_setting("AI_DAILY_CAP_USD")      # v7.3: the same value in every unit
     if raw:
@@ -507,7 +509,7 @@ def cycle_paced_cap(now: datetime, today: float) -> float:
     days = max(1.0, (end - now.astimezone(ET)).total_seconds() / 86400)
     room = cycle_cap() + (PURCHASED_CAP_USD if purchased_allowed() else 0.0)
     left = max(0.0, room - cycle_spent(now) + today)
-    return round(min(cycle_daily_ceiling(), left / days), 4)
+    return round(min(cycle_daily_ceiling(now), left / days), 4)
 
 
 def bucket(group: str, job: str) -> str:
@@ -912,7 +914,7 @@ def cycle_report(now: datetime | None = None) -> dict[str, Any]:
     used = cycle_spent(now)
     today = spent(now)["day"]
     return {"start": start.isoformat(), "end": end.isoformat(), "spent_usd": used, "cap_usd": cycle_cap(), "paced_daily_cap_usd": cycle_paced_cap(now, today),
-            "daily_ceiling_usd": cycle_daily_ceiling(), "days_left": round(max(0.0, (end - now.astimezone(ET)).total_seconds() / 86400), 1),
+            "daily_ceiling_usd": cycle_daily_ceiling(now), "days_left": round(max(0.0, (end - now.astimezone(ET)).total_seconds() / 86400), 1),
             "by_provider": spend_by_provider(now, since=start), "used_up": used >= cycle_cap() and not purchased_allowed()}
 
 

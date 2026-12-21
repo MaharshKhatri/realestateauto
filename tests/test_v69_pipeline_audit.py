@@ -59,12 +59,13 @@ def test_offer_ladder_cap_off_restores_v68(monkeypatch):
 
 # --- buyer-first by evidence ---------------------------------------------------------------------------------------------------
 def test_buyer_first_evidence_mode(monkeypatch):
+    # v8.3.0: comps and a deep metro no longer substitute for a funded, committed buyer.
     monkeypatch.setattr(deal_ledger, "BUYER_FIRST", True)
     monkeypatch.setattr(buyer_first, "metro_real_buyers", lambda deal: 6)
-    assert deal_ledger.buyer_first_block(comps_deal(), 60_000) == ""
-    assert deal_ledger.buyer_first_block(guess_deal(), 60_000) == "no_confirmed_buyer_number"   # a guess stays strict
+    assert deal_ledger.buyer_first_block(comps_deal(), 60_000) == "no_confirmed_buyer_number"
+    assert deal_ledger.buyer_first_block(guess_deal(), 60_000) == "no_confirmed_buyer_number"
     monkeypatch.setattr(buyer_first, "metro_real_buyers", lambda deal: 4)
-    assert deal_ledger.buyer_first_block(comps_deal(), 60_000) == "no_confirmed_buyer_number"   # thin metro stays strict
+    assert deal_ledger.buyer_first_block(comps_deal(), 60_000) == "no_confirmed_buyer_number"
     monkeypatch.setattr(buyer_first, "metro_real_buyers", lambda deal: 9)
     monkeypatch.setenv("BUYER_FIRST_MODE", "strict")
     assert deal_ledger.buyer_first_block(comps_deal(), 60_000) == "no_confirmed_buyer_number"

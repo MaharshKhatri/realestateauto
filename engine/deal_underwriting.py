@@ -5,6 +5,8 @@ from statistics import median
 from engine import dispo_research, public_data_enricher as public
 
 
+
+
 def amount(value):
     try:
         return float(str(value or 0).replace(",", "").replace("$", ""))
@@ -113,12 +115,13 @@ def underwrite(deal, rows, hud, now, *, arv_override=None):
             "net_spread": (max(bids) - floor) if bids and floor else ((flex_buyer_max - floor) if flex_buyer_max and floor else None)}
 
 
-def is_viable_for_buyer_blast(deal: dict, under: dict | None = None) -> tuple[bool, str]:
+def is_viable_for_buyer_blast(deal: dict, under: dict | None = None, *, now=None) -> tuple[bool, str]:
     """Allow HUD SAFMR rental-viable deals (buyer_price <= rental_ceiling) while blocking negative-spread (floor > ceil) blasts."""
     if not isinstance(deal, dict):
         return False, "invalid_deal"
-    if deal.get("stage") == "UNDER_CONTRACT" or deal.get("contract_executed"):
-        return True, "under_contract"
+    from engine.deal_controls import marketing_hold
+    if reason := marketing_hold(deal, now=now, under=under):
+        return False, reason
     uw = under if isinstance(under, dict) else (deal.get("underwriting") if isinstance(deal.get("underwriting"), dict) else {})
     facts = deal.get("facts") if isinstance(deal.get("facts"), dict) else {}
     floor = amount(facts.get("price_floor"))
@@ -131,6 +134,10 @@ def is_viable_for_buyer_blast(deal: dict, under: dict | None = None) -> tuple[bo
     ceil_from_seller = (seller_max + fee) if seller_max > 0 else 0.0
     best_ceil = max(flip_max, rental_max, flex_max, ceil_from_seller)
     has_hud = bool(uw.get("hud") or uw.get("hud_fmr") or uw.get("hud_safmr_by_br") or deal.get("hud_fmr") or facts.get("monthly_rent") or uw.get("monthly_rent"))
+    if any(amount(x) < 0 for x in (uw.get("net_spread"), deal.get("expected_spread"))):
+        return False, "negative_spread"
+    if not best_ceil or bp > best_ceil:
+        return False, "unsupported_buyer_price"
     if has_hud and rental_max > 0 and (not bp or bp <= rental_max) and (not floor or floor <= rental_max):
         return True, "rental_viable"
     if uw.get("ceiling_needs_vision_check"):

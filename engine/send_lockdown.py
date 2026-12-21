@@ -207,8 +207,13 @@ def message_text(msg: Any) -> str:
     out = [str(msg.get("Subject") or "")]
     with contextlib.suppress(Exception):
         for part in (msg.walk() if msg.is_multipart() else [msg]):
-            if part.get_content_type() == "text/plain" and not part.get_filename():
-                out.append(str(part.get_content()))
+            if part.get_content_type() in ("text/plain", "text/html") and not part.get_filename():
+                import html
+                import re
+                value = str(part.get_content())
+                if part.get_content_type() == "text/html":
+                    value = html.unescape(re.sub(r"<[^>]+>", " ", value))
+                out.append(value)
     return "\n".join(out)
 
 

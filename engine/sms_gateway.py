@@ -54,7 +54,7 @@ LOGGER = logging.getLogger(__name__)
 TELNYX_MESSAGES_URL = "https://api.telnyx.com/v2/messages"
 TWILIO_MESSAGES_URL = "https://api.twilio.com/2010-04-01/Accounts/{account_sid}/Messages.json"
 OPT_OUT_TEXT = "Reply STOP to opt out."
-APPEND_OPT_OUT = False                 # v5.9: off for good (the operator's call, 2026-12-09); SMS_APPEND_OPT_OUT in .env no longer turns it on
+APPEND_OPT_OUT = False                # v5.9 (operator 2026-12-09): no carrier STOP line is appended; inbound STOP is still honored
 BUYER_OPTIN_V78 = True                 # v7.8: upgrade inbound buyer 'send all deals' texts to sms_permitted=1
 _STOP_LINE = re.compile(r"[ \t]*\b(?:Reply|Text) STOP\b[^.\n]*\.?", re.I)
 
@@ -1427,13 +1427,9 @@ class ComplianceLedger:
             consent = db.execute(
                 "SELECT * FROM consent WHERE phone=?", (contact.phone,)
             ).fetchone()
-            direct_b2b = os.getenv("SMS_DIRECT_B2B", "").strip().lower() in ("1", "true", "yes", "on")
-            permitted = bool(
-                (consent and consent["sms_permitted"] and (not program or consent["consent_source"]))
-                or (direct_b2b and contact.sms_permitted and (not program or contact.consent_source))
-            )
+            from engine.deal_controls import sms_permission
             session_active = self._session_active(db, contact.phone, now)
-            if not permitted and (program or not session_active):
+            if not sms_permission(consent, program=program, reply=reply_to is not None, active=session_active):
                 db.execute("ROLLBACK")
                 raise SMSPermissionError(
                     "No express SMS permission or active inbound-session window"
@@ -1816,6 +1812,7 @@ class SMSGateway:
         timezone_name: str | None = None,
         reply_to: InboundMessage | None = None,
         program: bool = False,
+        deal: dict[str, Any] | None = None,
     ) -> SendResult:
         """Send through the compliance path.
 
@@ -1863,8 +1860,7 @@ class SMSGateway:
             self.ledger.queue_outbox(outbox_id=key, contact=contact, from_number=sender, body=body,
                                      send_after=now + timedelta(minutes=10), now=now, last_error="10DLC campaign pending")
             return SendResult(status="queued", idempotency_key=key, send_after=now + timedelta(minutes=10), detail="10DLC campaign pending")
-        # v5.9 (operator 2026-12-09): no carrier STOP-notice line on any outbound text, the first one included; a body queued before
-        # the change loses it here. Inbound STOP / UNSUBSCRIBE / CANCEL / QUIT / "don't text me" is still honored silently.
+        # v5.9: a body queued before the change loses the carrier STOP line here; inbound STOP is still honored.
         body = strip_opt_out(body)
         from engine.human_copy import sanitize_greeting           # v6.0 item 11: never "Hi <<<,"
         body = sanitize_greeting(body)
@@ -1880,12 +1876,15 @@ class SMSGateway:
         from engine import sms_handoff                             # v8.1.1: a texter who asked for a person gets only the operator's texts
         if sms_handoff.ENABLED and not sms_handoff.operator_key(key) and sms_handoff.halted(contact.phone):
             raise SMSHumanHandoff("human handoff: automated texts to this number are halted")
-        from engine import send_lockdown                           # v8.2.2: the seller side of a signed deal is the operator's
-        if why := send_lockdown.sms_block(contact.phone, key):
-            raise SMSSellerLocked(why)
-        from engine import sms_approval, verified_copy             # v8.2.14: verified facts only, then the operator approves
-        if not sms_approval.operator_key(key) and (why := verified_copy.text_block(body)):
-            raise SMSUnverifiedCopy(why)
+        from engine import outbound_authorization, send_lockdown, sms_approval   # v8.3.2: one final gate
+        manual = bool(send_lockdown.operator_active() or sms_approval.operator_key(key))
+        decision = outbound_authorization.authorize_sms(
+            contact.phone, key=key, body=body, deal=deal,
+            purpose="notice" if manual else "automatic_reply", operator=manual)
+        if not decision.allowed:
+            if decision.code == "unverified_copy":
+                raise SMSUnverifiedCopy(decision.reason)
+            raise SMSSellerLocked(decision.reason)
         if sms_approval.held(key):
             draft = sms_approval.record(contact.phone, body, key, from_number=sender, reply_to=reply_to,
                                         state_dir=self.config.state_dir, now=now)

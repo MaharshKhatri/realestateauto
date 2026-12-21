@@ -129,6 +129,9 @@ def test_a_phone_only_buyer_gets_a_text_confirms_says_yes_and_becomes_the_walker
     key = _confirmed(live)
     live.now[0] += timedelta(minutes=15)
     monkeypatch.setenv("SMS_DIRECT_B2B", "1")                                   # as on the VM
+    with sqlite3.connect(live.path / "sms_compliance.db") as con:              # v8.3.0: a proactive pitch needs recorded permission
+        con.execute("INSERT OR REPLACE INTO consent(phone, sms_permitted, consent_source, timezone, updated_at) VALUES (?,?,?,?,?)",
+                    (BUYER, 1, "operator_attested", "America/Detroit", live.now[0].isoformat()))
     assert wt.tick(live.gateway, live.now[0])["pitched"] == 1
     pitch = live.sent[-1]
     assert pitch["to"] == BUYER and "Could you walk it Thursday at 2 PM with the listing agent?" in pitch["text"]

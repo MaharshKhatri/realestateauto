@@ -103,6 +103,9 @@ def test_dispatch_retires_and_contract_blast_skips_a_hand_handled_buyer(ledger):
 
 def test_gateway_runs_the_lock_at_the_reservation_point():
     import inspect
-    from engine import sms_gateway
+    from engine import outbound_authorization, sms_gateway
     src = inspect.getsource(sms_gateway)
-    assert "send_lockdown.sms_block(contact.phone, key)" in src
+    # v8.3.2 moved every transport lock into one final authorization gate. The gateway still runs that gate before
+    # reserving the outbound, and the gate still applies the same send_lockdown.sms_block check.
+    assert "outbound_authorization.authorize_sms(" in src
+    assert "send_lockdown.sms_block(phone, key)" in inspect.getsource(outbound_authorization.authorize_sms)

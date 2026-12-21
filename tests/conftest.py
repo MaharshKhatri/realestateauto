@@ -9,7 +9,9 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 FIXTURES = Path(__file__).parent / "fixtures"
+import net_isolation  # noqa: E402  (tests/net_isolation.py: deterministic network isolation)
 # No test may reach a real Google Calendar, even on a laptop where setup-calendar has run: the OAuth files point
 # at paths that never exist (tests/test_gcal.py swaps in its own token and a fake Google service).
 os.environ["WHOLESALING_GCAL_TOKEN"] = str(ROOT / "tests" / ".no-calendar-token.json")
@@ -48,6 +50,38 @@ os.environ["AI_LEDGER_PATH"] = str(_SCRATCH_RUNTIME / "api_ledger.json")
 os.environ["LLM_GOLDEN_DIR"] = str(_SCRATCH_RUNTIME / "golden")
 for _name in ("NTFY_TOPIC", "HEALTHCHECKS_PING_URL"):
     os.environ.pop(_name, None)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_external_network(monkeypatch):
+    """No test may reach a real external service.
+
+    Production code really sends Gmail SMTP/IMAP, Telnyx and paid model API
+    requests. Before this guard, a test that reached `desk_alerts.emit` opened
+    a real `smtp.gmail.com:465` connection and hung for the production timeout.
+    Every non-loopback socket and SMTP connection now raises
+    `net_isolation.ExternalNetworkBlocked` immediately, with the host and port
+    in the message. Tests that need the send path use `smtp_outbox` to record
+    messages deterministically; `external_network` exposes what was blocked.
+    """
+    guard = net_isolation.install(monkeypatch)
+    yield guard
+
+
+@pytest.fixture
+def external_network(_isolate_external_network):
+    """The blocked-attempt recorder for this test (`.attempts`, `.targets()`)."""
+    return _isolate_external_network
+
+
+@pytest.fixture
+def smtp_outbox(_isolate_external_network, monkeypatch):
+    """Deterministic SMTP: messages are recorded, never sent.
+
+    Returns an Outbox with `.messages` (envelope, subject, body, raw bytes),
+    `.subjects()`, `.to(address)` and `.assert_sent_to(address)`.
+    """
+    return net_isolation.install_smtp_recorder(monkeypatch, _isolate_external_network)
 
 
 @pytest.fixture(autouse=True)
@@ -211,12 +245,34 @@ def _pre_buyer_first(request):
     `pytestmark = pytest.mark.live_buyer_first`) runs it live. Module-scoped so module-scoped fixtures (the golden replay) see it too."""
     marks = getattr(request.module, "pytestmark", [])
     marks = marks if isinstance(marks, list) else [marks]
-    if request.module.__name__.rpartition(".")[2].startswith("test_v56_") or any(m.name == "live_buyer_first" for m in marks):
+    if (request.module.__name__.rpartition(".")[2].startswith("test_v56_")
+            or request.module.__name__.rpartition(".")[2] in {"test_acquisition_controls", "test_deal_evidence_recorder"}
+            or any(m.name == "live_buyer_first" for m in marks)):
         yield
         return
     from engine import deal_ledger
     mp = pytest.MonkeyPatch()
     mp.setattr(deal_ledger, "BUYER_FIRST", False)
+    yield
+    mp.undo()
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _pre_v83_marketing_evidence(request):
+    """v8.3.0: marketing a deal now needs a recorded review, fresh underwriting and current price evidence. Fixtures written
+    before that gate carry no review record and test dispatch mechanics, not marketing eligibility; they run with the gate
+    relaxed. tests/test_acquisition_controls.py, tests/test_deal_evidence_recorder.py and tests/test_v830_stress.py (or a
+    module marked `live_v83_marketing`) exercise the gate itself."""
+    marks = getattr(request.module, "pytestmark", [])
+    marks = marks if isinstance(marks, list) else [marks]
+    name = request.module.__name__.rpartition(".")[2]
+    if name in {"test_acquisition_controls", "test_deal_evidence_recorder", "test_release_health", "test_v830_stress"} or any(
+            m.name == "live_v83_marketing" for m in marks):
+        yield
+        return
+    from engine import deal_controls
+    mp = pytest.MonkeyPatch()
+    mp.setattr(deal_controls, "marketing_hold", lambda *a, **k: "")
     yield
     mp.undo()
 

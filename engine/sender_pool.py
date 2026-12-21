@@ -486,6 +486,11 @@ def smtp_send(msg: Any, acct: Account, connect: Any, *, session: Session | None 
     sign-in failure with no other mailbox raises NoSenderCapacity: the e-mail stays queued and the batch goes on."""
     tried: set[str] = set()
     while True:
+        from engine import outbound_authorization
+        decision = outbound_authorization.authorize_email(
+            msg, primary=bool(getattr(acct, "primary", False)), purpose="legacy")
+        if not decision.allowed:
+            raise outbound_authorization.OutboundBlocked(decision.reason)
         try:
             with connect() as smtp:
                 smtp.login(acct.user, acct.password)

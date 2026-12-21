@@ -1128,6 +1128,11 @@ def deliver(packet: AgentPacket, *, session: Session, now: datetime | None = Non
     if acct is None:
         raise RuntimeError("no sender capacity: every sending mailbox is paused or at its daily cap; cold e-mail waits")
     sp.apply_headers(msg, acct)
+    from engine import outbound_authorization
+    decision = outbound_authorization.authorize_email(
+        msg, primary=bool(getattr(acct, "primary", False)), purpose="legacy")
+    if not decision.allowed:
+        raise RuntimeError(f"blocked: {decision.reason}")
     user, password = acct.user, acct.password
     waits = [float(w) for w in _cfg().get("smtp_retry_waits", [5, 20])]
     for attempt in range(len(waits) + 1):

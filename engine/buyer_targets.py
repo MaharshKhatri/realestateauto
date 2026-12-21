@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import os
 import logging
+import math
 import re
 from datetime import datetime, timedelta
 from typing import Any
@@ -135,7 +136,8 @@ def confirmed_buyer(deal: dict[str, Any]) -> bool:
             return True
         from engine import dispo_ladder
         return any(isinstance(b, dict) and not b.get("withdrawn") and b.get("anti_circumvention_confirmed")
-                   and dispo_ladder._amount(b.get("committed_price")) for b in (deal.get("buyers") or {}).values())
+                   and math.isfinite(price := dispo_ladder._amount(b.get("committed_price"))) and price > 0
+                   for b in (deal.get("buyers") or {}).values())
     if deal.get("stage") in {"BUYER_MATCHED", "WALKTHROUGH_BOOKED", "ASSIGNED_CLOSED"}:
         return True
     return any(isinstance(b, dict) and not b.get("withdrawn") and (b.get("anti_circumvention_confirmed") or b.get("committed_price"))
@@ -413,6 +415,21 @@ def hunt_trigger(deal: dict[str, Any], text: str = "") -> str:
 
 def mark_hunt(deal: dict[str, Any], now: datetime, text: str = "") -> bool:
     """Mutates `deal` (inside a ledger edit). -> True when it just entered BUYER_HUNT."""
+    # v8.3.1: a withdrawn deal can never enter a buyer hunt from a stale contract label.
+    from engine import contract_state
+    if contract_state.withdrawal_reason(deal):
+        contract_state.reconcile_deal(deal, now)
+        return False
+    # Reconcile stale labels without re-entering BUYER_HUNT and scheduling a blast.
+    if CONFIRMED_NEEDS_COMMITMENT and deal.get("status") in {"buyer_confirmed", "buyer_unconfirmed_review"}:
+        if deal.get("stage") not in CLOSED:
+            if confirmed_buyer(deal):
+                if deal["status"] == "buyer_unconfirmed_review":
+                    deal.update(status="buyer_confirmed", buyer_hunt_done_at=now.isoformat())
+            else:
+                deal.update(status="buyer_unconfirmed_review")
+                deal.pop("buyer_hunt_done_at", None)
+        return False
     if deal.get("buyer_hunt_at"):
         if confirmed_buyer(deal) and deal.get("status") == "BUYER_HUNT":
             deal.update(status="buyer_confirmed", buyer_hunt_done_at=now.isoformat())

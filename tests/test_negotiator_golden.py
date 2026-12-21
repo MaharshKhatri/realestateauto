@@ -163,6 +163,10 @@ def test_a_live_replay_books_its_calls_on_the_real_day_never_on_the_fixed_monday
         raise ac.BudgetExceeded("test: intercepted before any network call", kind="daily_cap")
 
     monkeypatch.setattr(ac, "reserve", spy)
+    # The module-wide pre-v6.3 fixture pins the promotional sprint, which ended on
+    # 2026-12-17. This test is about the real-day ledger booking, not that expired
+    # sprint, so exercise the billing-cycle budget the live application uses.
+    monkeypatch.setattr(ac, "BUDGET_MODE", "cycle")
     monkeypatch.setenv("AI_LEDGER_PATH", str(tmp_path / "ledger.json"))
     monkeypatch.setenv("ANTHROPIC_API_KEY", rg.FAKE_KEY)
     hx = rg.Harness(tmp_path / "live", live=True)

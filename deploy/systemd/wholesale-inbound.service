@@ -1,0 +1,22 @@
+[Unit]
+Description=Acquisition inbox pass through existing owner, approval and sender locks
+After=network-online.target
+ConditionPathExists=@HOME@/realestateauto/data/CLOUD_ACTIVE
+ConditionPathExists=!@HOME@/realestateauto/data/MAC_ACTIVE
+ConditionPathExists=@HOME@/realestateauto/.env
+ConditionPathExists=@HOME@/realestateauto/data/overnight_drops/national_send_state.json
+
+[Service]
+Type=oneshot
+User=@USER@
+WorkingDirectory=@HOME@/realestateauto
+Environment=TZ=America/New_York
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=-@HOME@/realestateauto/.env
+ExecStart=@HOME@/realestateauto/.venv/bin/python scripts/mail_hub.py --auto-run
+TimeoutStartSec=12min
+Restart=on-failure
+RestartSec=15
+MemoryMax=512M
+NoNewPrivileges=true
+UMask=0077

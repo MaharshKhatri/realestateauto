@@ -4612,3 +4612,18 @@ def test_v60_a_list_unsubscribe_request_suppresses_the_sender_at_once_even_when_
     assert "bfc@agentnine.example.com" in st["do_not_contact"] and "lee@agentnine.example.com" in st["do_not_contact"]
     assert na.is_unsubscribe_request("Unsubscribe") and na.is_unsubscribe_request("Re: no more")
     assert not na.is_unsubscribe_request("Re: 900 Fir Ln", "no more questions, still available")
+
+
+def test_a_uidvalidity_change_recovers_the_bounded_window_instead_of_skipping_it(na, inbox):
+    """v8.3.1: after a mailbox rebuild the poller reset its cursor to the newest UID and silently skipped every waiting reply."""
+    st = na.load_state()
+    inbox.messages[2] = raw("Sam Agent <agent@agentnine.example.com>", "Re: 900 Fir Ln",
+                            "Yes it is still available.\r\n\r\nOn Sat, Nov 21, 2026 at 9:00 AM Maharsh wrote:\r\n> Hi Sam",
+                            "<r1@agentnine>")
+    st["poll"] = {"validity": "stale-77", "last_uid": 1}
+    book = {"agent@agentnine.example.com": {"street": "900 Fir Ln", "subject": "900 Fir Ln", "ts": ""}}
+    got = []
+    counts = na.poll_inbox(st, book, SAT, lambda s, b: got.append(s))
+    assert counts["replies"] == 1 and got == ["[DEAL-REPLY] 900 Fir Ln"]
+    assert st["poll"]["validity"] == "77" and st["poll"]["last_uid"] == 2
+    assert st["poll"]["recovered_uids"] == 2
