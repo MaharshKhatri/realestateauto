@@ -138,3 +138,18 @@ def offer_hold(deal, price):
         if (money(b.get("committed_price")) or 0) - cost - fees >= 5000:
             return ""
     return "no_funded_buyer_at_required_spread"
+
+
+def sms_permission(record, *, program, reply, active):
+    """A recent inbound can support a direct answer, never a new campaign."""
+    if record and str(record["consent_source"] or "").lower() in {"inbound_stop", "revoked", "opt_out"}:
+        return False
+    documented = bool(record and record["sms_permitted"] and str(record["consent_source"] or "").strip()
+                      and str(record["consent_source"]).strip().lower() not in {"unknown", "inbound_session", "public", "scraped"})
+    return documented or (reply and active and not program)
+
+
+def prospect_hold(subject, body):
+    text = f"{subject} {body}"
+    return text_hold(text) or ("quoted terms require a reviewed deal" if re.search(
+        r"(?i)\$\s*\d|\b\d+(?:\.\d+)?\s*k\b|\b(?:earnest money|emd|proof of funds|funds in hand)\b", text) else "")
