@@ -280,10 +280,15 @@ _NO_ASSIGN = re.compile(r"(?i)\b(?:no assign\w*|assignments?|wholesal\w*|double[
 _POF = re.compile(r"(?i)\b(?:proof of funds|pof|emd|earnest|deposit|pre-?approv\w*|lender letter|bank statement|funds|financing)\b")
 # v8.2.17: a title company's or agent's paperwork about a release / refund / escrow is administration, not a proof-of-funds ask: mutual release,
 # escrow instructions, disbursement, EMD refund steps, the title file. The operator answers it (never automated: it touches a contract and money).
-_TITLE_ADMIN = re.compile(r"(?i)\b(?:mutual release|release (?:form|of (?:earnest|escrow|deposit|contract))|cancellation (?:form|notice|addendum)|"
+_TITLE_ADMIN = re.compile(r"(?i)\b(?:mutual release|release (?:form|of (?:any )?(?:earnest|escrow|deposit|contract|emd))|cancellation (?:form|notice|addendum)|"
+                          r"signed termination|refund status|duplicate emails?|"
                           r"escrow (?:instructions?|agreement|acceptance|receipt|officer|agent)|disburs\w*|(?:emd|earnest money|deposit) (?:refund|release|return)|"
                           r"refund (?:of )?(?:the )?(?:emd|earnest|deposit)|title (?:file|order|commitment|search|opened|officer|processor)|closing (?:file|instructions)|"
                           r"wire instructions|settlement statement|alta|hud-?1|closing disclosure)\b")
+_INCOMING_JV_PITCH = re.compile(r"(?i)\b(?:proposed jv terms|please share your (?:exact )?(?:\w+ )?buy box|your usa entity signs|"
+                                r"no fee is due if nothing closes|private seller details wait for a written jv)\b")
+_RELEASE_REFUND_PRIORITY = re.compile(r"(?i)\b(?:signed termination|release of (?:any )?(?:emd|earnest|escrow|deposit|contract)|"
+                                      r"refund status|mutual release|(?:emd|earnest money|deposit) (?:refund|release|return)|duplicate emails?)\b")
 _POF_EXPLICIT = re.compile(r"(?i)\b(?:proof of funds|pof|bank statement|lender letter|pre-?approv\w*)\b")
 TITLE_ADMIN_SPLIT = True
 _TITLE = re.compile(r"(?i)\b(?:liens?|title (?:issue|problem|defect|company)|probate|foreclos\w*|short sale|bankruptcy|judgment|encumbr\w*|tax sale|quiet title|cloud)\b")
@@ -379,7 +384,10 @@ def classify(inb: Inbound, *, track: str = "deal", state: str | None = None, sta
     if _OPT_WORDS.search(stopish) or na_is_opt_out(stopish) or deal_ledger.HOSTILE.search(stopish):
         hit("OPT_OUT", "opt-out / hostility / hard pass words")
     if track == "partner":
-        hit("BUYER_REPLY", "reply from a buyer / partner (Track 1)")
+        if _INCOMING_JV_PITCH.search(core):
+            hit("AMBIGUOUS", "incoming JV pitch asking for our buy box: operator reviews (not a Track 1 buyer reply)")
+        else:
+            hit("BUYER_REPLY", "reply from a buyer / partner (Track 1)")
     conditional = re.sub(r"(?:need(?:s)? (?:to be )?|must be |wants? (?:it )?)?under contract before[^.!?]*|(?:walkthrough|showing) before (?:a |the )?contract", "", core, flags=re.I)
     from engine import hot_reply_alerts as _hra                          # v7.4: "after we have an accepted offer" is a condition, not a contract
     conditional = _hra.strip_conditional_accept(conditional)
@@ -425,6 +433,8 @@ def classify(inb: Inbound, *, track: str = "deal", state: str | None = None, sta
     order = {"OPT_OUT": 0, "BUYER_REPLY": 1, "UNDER_CONTRACT": 2, "NO_ASSIGNMENTS": 3, "TITLE_ADMIN": 3.5, "POF_REQUEST": 4, "TITLE_LIEN": 5, "PRICE_REQUEST": 6, "PRICE_FLOOR": 7, "ATTACHMENT_RECEIVED": 8,
              "STATE_HOLD": 9, "SPAM_FOLDER": 10, "AMBIGUOUS": 11}
     scenario = sorted((s for s, _ in iron), key=lambda s: order.get(s, 99))[0]
+    if scenario == "UNDER_CONTRACT" and title_admin and _RELEASE_REFUND_PRIORITY.search(core):
+        scenario = "TITLE_ADMIN"
     if scenario in ("STATE_HOLD", "SPAM_FOLDER", "AMBIGUOUS") and any(s in order and order[s] < 9 for s, _ in iron):
         scenario = sorted((s for s, _ in iron if order[s] < 9), key=lambda s: order[s])[0]
     return Verdict(scenario, False, list(dict.fromkeys(reasons)), core)
@@ -511,6 +521,90 @@ ONLINE_TEMPLATES: dict[str, Callable[[str, str, str], str]] = {      # v6.7: the
     "ATTACHMENT_RECEIVED": lambda first, street, state: _tpl(first, "Thanks for sending the materials. Is there anything they and the listing don't show, like the "
                                                                     "age of the roof, furnace or water heater, or any foundation, plumbing or electrical issues?"),
 }
+
+
+def buyer_reply_draft(first: str, text: str, *, subject: str = "", profile: dict[str, Any] | None = None, state: str = "") -> str:
+    """Context-aware BUYER_REPLY draft that acknowledges stated criteria and never re-asks already-answered questions."""
+    prof = profile or {}
+    combined = f"{subject}\n{text}"
+    low = combined.lower()
+    known_parts: list[str] = []
+    missing_asks: list[str] = []
+
+    has_area = bool(
+        re.search(r"\b(?:columbus|detroit|memphis|cleveland|akron|dayton|lansing|indianapolis|cincinnati|toledo|summit|stark|\d{5})\b", low)
+        or prof.get("market") or prof.get("zips")
+    )
+    area_match = re.search(
+        r"\b(Columbus|Detroit|Memphis|Cleveland|Akron|Dayton|Lansing|Indianapolis|Cincinnati|Toledo|Summit|Stark(?:\s+County)?)\b",
+        combined, re.I,
+    )
+    if area_match:
+        known_parts.append(area_match.group(1))
+    elif prof.get("market"):
+        known_parts.append(str(prof["market"]))
+
+    no_price_cap = bool(re.search(r"\bno (?:set |fixed |strict )?price range\b|\bdepends on the (?:house|deal|property)\b|\bopen (?:on|to) price\b", low))
+    has_price = no_price_cap or bool(re.search(r"\$\s*\d|\b\d{2,3}\s*k\b|\ball[- ]in\b", low) or prof.get("max_price") or prof.get("price_max"))
+    if no_price_cap:
+        known_parts.append("flexible on price depending on the property")
+    elif re.search(r"\bduplex\b", low):
+        if m := re.search(r"(?:under|below|up to|max)\s*\$?\s*(\d{2,3}(?:,\d{3})?\s*k?)", combined, re.I):
+            known_parts.append(f"duplex under ${m.group(1).lstrip('$').strip()}")
+        else:
+            known_parts.append("duplex")
+
+    has_rehab = bool(re.search(r"\b(?:rehab|turn[- ]?key|light|medium|moderate|heavy|full gut|cosmetic|as[- ]is|fix(?:er)?|any condition|move[- ]in)\b", low)
+                     or prof.get("condition"))
+    has_funding = bool(re.search(r"\b(?:all[- ]cash|cash|hard money|hml|dscr|private money|conventional|financing)\b", low) or prof.get("funding"))
+    has_close = bool(re.search(r"\b\d{1,2}\s*(?:-|–|to)\s*\d{1,2}\s*(?:day|week)s?\b|\b(?:close|closing)\b[^.\n]{0,25}\b\d{1,2}\s*(?:day|week)s?\b", low)
+                     or prof.get("close_days"))
+    has_dscr = bool(re.search(r"\bdscr\b", low) or prof.get("min_dscr_post_refi"))
+    has_phone = bool(prof.get("phone") or re.search(r"\b(?:\+?1[ .-]?)?\(?\d{3}\)?[ .-]?\d{3}[ .-]?\d{4}\b", str(text or "")))
+
+    if has_funding:
+        if re.search(r"\bhml\b|\bhard money\b", low):
+            known_parts.append("hard money")
+        elif re.search(r"\bcash\b", low):
+            known_parts.append("cash")
+    if m_close := re.search(
+        r"\b(\d{1,2}\s*(?:-|–|to)\s*\d{1,2}\s*(?:day|week)s?)\b|\bclose\w*\s+(?:in|within)\s+(\d{1,2}\s*(?:day|week)s?)\b",
+        combined, re.I,
+    ):
+        span = (m_close.group(1) or m_close.group(2) or "").strip()
+        if span:
+            known_parts.append(f"{span} close")
+    if has_dscr:
+        if m_dscr := re.search(r"(\d\.\d{1,2})\s*dscr", low):
+            known_parts.append(f"{m_dscr.group(1)} DSCR post-refi")
+
+    if not has_area:
+        missing_asks.append("preferred areas or ZIPs")
+    if not has_price:
+        missing_asks.append("target price range")
+    if not has_rehab:
+        missing_asks.append("preferred rehab level")
+    if not has_close:
+        missing_asks.append("typical closing timeline")
+
+    # If everything basic is already answered, avoid repeating questions and ask only genuinely useful next detail.
+    if not missing_asks:
+        if has_dscr:
+            tail = "Which sub-markets or ZIPs do you prefer, and what refi LTV/rate assumptions should I underwrite against?"
+        elif not has_phone:
+            tail = "What is the best cell number if you'd like deal sheets sent directly?"
+        else:
+            tail = "Are there any specific ZIPs or property types you want excluded?"
+    elif len(missing_asks) == 1:
+        tail = f"To tighten the matches, what is your {missing_asks[0]}?"
+    else:
+        tail = f"To send the right deals, could you share your {', '.join(missing_asks[:-1])} and {missing_asks[-1]}?"
+
+    if known_parts:
+        ack = f"Thanks for getting back to me and sharing those details ({', '.join(dict.fromkeys(known_parts))})."
+    else:
+        ack = "Thanks for getting back to me."
+    return _tpl(first, f"{ack} {tail}")
 
 
 def compose(scenario: str, *, state: str, first: str, street: str) -> str:
@@ -1866,8 +1960,32 @@ def send_reply(inb: Inbound, body: str, *, io: Any, st: dict[str, Any], idx: Thr
     if rec and rec.get("street"):
         from engine import deal_ledger
         try:
+            deals_map = deal_ledger.doc().get("deals") or {}
             deal_key = deal_ledger.identifier(street_of(rec, inb), state or rec.get("state") or "")
-            deal_for_gate = (deal_ledger.doc().get("deals") or {}).get(deal_key)
+            deal_for_gate = deals_map.get(deal_key)
+            if deal_for_gate is None:
+                for cand_id in (rec.get("deal_id"), rec.get("id")):
+                    if cand_id and cand_id in deals_map:
+                        deal_for_gate = deals_map[cand_id]
+                        break
+            if deal_for_gate is None:
+                def _norm_st(s: str) -> str:
+                    s = re.sub(r"[^a-z0-9 ]+", " ", str(s or "").lower())
+                    repl = {"avenue": "ave", "street": "st", "drive": "dr", "road": "rd", "lane": "ln",
+                            "court": "ct", "boulevard": "blvd", "circle": "cir", "place": "pl",
+                            "north": "n", "south": "s", "east": "e", "west": "w"}
+                    return "".join(repl.get(tok, tok) for tok in s.split())
+                want_st = _norm_st(street_of(rec, inb))
+                want_state = str(state or rec.get("state") or "").strip().lower()
+                if want_st:
+                    for cand in deals_map.values():
+                        if not isinstance(cand, dict):
+                            continue
+                        if want_state and str(cand.get("state") or "").strip().lower() != want_state:
+                            continue
+                        if _norm_st(cand.get("street") or cand.get("address") or "") == want_st:
+                            deal_for_gate = cand
+                            break
         except Exception as exc:                                   # noqa: BLE001 - unreadable deal evidence refuses the send
             deal_error = f"deal safety evidence is unavailable ({type(exc).__name__}): refusing (fail closed)"
     if deal_error:
@@ -2021,16 +2139,22 @@ def queue_for_approval(inb: Inbound, verdict: Verdict, rec: dict[str, Any] | Non
     street = street_of(rec, inb)
     core = body_core if body_core is not None else compose(verdict.scenario, state=stt, first=first, street=street)
     buy_box = False
+    reg_profile: dict[str, Any] = {}
     try:                                                         # v6.0 item 12: a buy box goes into the registry and gets the fixed first-look answer
         from engine import anthropic_dispo_brain as brain
+        sender_cf = str(inb.sender or "").strip().casefold()
+        if sender_cf:
+            reg_profile = next((dict(r) for r in brain.registry() if str(r.get("email") or "").strip().casefold() == sender_cf), {})
         theirs = verdict.core or core_text(inb.text)
         if (brain.buyer_box(theirs) or (rec or {}).get("track") == "partner" and brain.has_buy_box(theirs)) and verdict.scenario != "OPT_OUT":
-            brain.remember_buy_box({}, theirs, now, email=inb.sender, name=inb.sender_name, source="buy_box_reply")
+            brain.remember_buy_box(reg_profile, theirs, now, email=inb.sender, name=inb.sender_name, source="buy_box_reply")
             if body_core is None:
-                core = f"Hi {first or 'there'},\n\n" + brain.first_look(theirs, {}, channel="email")
+                core = f"Hi {first or 'there'},\n\n" + brain.first_look(theirs, reg_profile, channel="email", email=inb.sender)
                 buy_box = True
     except Exception as exc:                                     # noqa: BLE001 - the registry note never stops the queue
         na.log(f"buy-box intake failed ({type(exc).__name__})")
+    if body_core is None and not buy_box and verdict.scenario == "BUYER_REPLY":
+        core = buyer_reply_draft(first, verdict.core or core_text(inb.text), subject=inb.subject, profile=reg_profile, state=stt)
     body = with_footer(core, state=stt, account=account or io.account(inb.mailbox))
     barred = verdict.scenario != "OPT_OUT" and stopped({}, inb.sender)       # read fresh: a stop may have landed a second ago
     if barred:
@@ -2187,7 +2311,7 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
         try:
             if hasattr(io, "pending_cursors"):
                 kwargs = {"keep_data": True, "cursor": None if sweep else st.get("imap_cursors", {}).get(mb + "|" + folder, {})}
-                sent = sent_pages[mb].result()
+                sent = sent_pages[mb].result(timeout=FETCH_SECONDS)
                 def matches(info):
                     if relevant(info):
                         return True
@@ -2212,7 +2336,8 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
             return mb, folder, [], [], exc
     pairs = [(mb, folder) for mb in io.accounts for folder in ("inbox", "spam")]
     pages: list[tuple[str, str, list[Any], list[Any], Exception | None]] = []
-    pool = ThreadPoolExecutor(max_workers=max(1, min(22, len(pairs))))
+    sent_worker_slots = len(io.accounts) if hasattr(io, "pending_cursors") else 0
+    pool = ThreadPoolExecutor(max_workers=max(1, len(pairs) + sent_worker_slots))
     try:
         if hasattr(io, "pending_cursors"):
             sent_pages = {mb: pool.submit(io.sent_messages, mb, days=45) for mb in io.accounts}

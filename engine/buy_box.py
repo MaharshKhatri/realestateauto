@@ -121,7 +121,12 @@ def _price(text: str) -> tuple[int | None, int | None, str]:
         for m in _FLOOR.finditer(rest):
             if re.match(r"\s*(?:%|units?|beds?|days?)", rest[m.end():m.end() + 8], re.I):
                 continue
-            n = _dollars(m.group(1), m.group(2))
+            token = m.group(1)
+            unit = m.group(2)
+            # A bare 5-digit number without $, commas, k/m, or trailing "00" (e.g. "from 48228") is a ZIP code, not a price floor.
+            if not unit and "$" not in m.group(0) and "," not in token and len(token) == 5 and not token.endswith("00"):
+                continue
+            n = _dollars(token, unit)
             if _plausible(n) and (not hi or n < hi):
                 lo = n
                 rest = rest.replace(m.group(0), " ")
@@ -204,6 +209,11 @@ def parse(text: Any, *, known_metros: list[str] | tuple[str, ...] = ()) -> dict[
     ex_zip_set = set(ex_zips)
     zips = [z for z in dict.fromkeys(z for z in _ZIP.findall(rest) if not z.startswith("0") or z >= "01000")
             if z not in ex_zip_set]
+    zip_set_raw = set(zips) | ex_zip_set
+    if lo and str(lo) in zip_set_raw:
+        lo = None
+    if hi and str(hi) in zip_set_raw:
+        hi = None
     if zips:
         out["zips"] = zips[:60]
         if _ONLY_ZIPS.search(raw):
@@ -555,11 +565,12 @@ def seed_from_registry(rows: list[dict[str, Any]], now: datetime) -> dict[str, i
 def registry_fields(box: dict[str, Any]) -> dict[str, Any]:
     """What sync_registry writes onto the buyer's registry row: only fields the existing matcher reads."""
     out: dict[str, Any] = {}
+    zip_set = {str(z) for z in (box.get("zips") or ())} | {str(z) for z in (box.get("excluded_zips") or ())}
     if box.get("zips"):
         out["zips"] = list(box["zips"])
         if box.get("only_zips") and str((box.get("sources") or {}).get("only_zips")) in STATED_SOURCES:
             out["allowed_zips"] = list(box["zips"])
-    if box.get("price_min"):
+    if box.get("price_min") and str(int(box["price_min"])) not in zip_set:
         out["price_min"] = int(box["price_min"])
     if box.get("price_max"):
         out["max_price"] = int(box["price_max"])
@@ -580,9 +591,15 @@ def registry_fields(box: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+_PROTECTED_REQ_FIELDS = (
+    "box_structured", "price_min", "price_max", "max_price",
+    "property_type", "units", "multifamily_only", "all_in", "min_dscr_post_refi",
+)
+
+
 def sync_registry(now: datetime) -> dict[str, int]:
     """Write registry_fields() onto every registry row that has a box (under the registry's own lock). Never touches a stop / verdict
-    field, never removes anything."""
+    field, never removes anything, and preserves curated active_requirement rows (e.g. BJ Everson duplex/DSCR)."""
     from engine import priority_directives as pd
     from scripts import import_research_pack as packs
     boxes = load()
@@ -595,6 +612,15 @@ def sync_registry(now: datetime) -> dict[str, int]:
             if not box:
                 continue
             fields = registry_fields(box)
+            # Never propagate a ZIP-code-as-price_min artifact into the registry.
+            row_zips = {str(z) for z in (row.get("zips") or ())} | {str(z) for z in (fields.get("zips") or ())}
+            if "price_min" in fields and str(fields["price_min"]) in row_zips:
+                fields.pop("price_min")
+            # Preserve explicitly curated structured requirements (e.g. BJ Everson duplex / all-in / DSCR).
+            if row.get("active_requirement") and row.get("requirements"):
+                for k in _PROTECTED_REQ_FIELDS:
+                    if row.get(k) is not None:
+                        fields.pop(k, None)
             # a stated max price never rises above what the registry already says from the buyer's own words
             if "max_price" in fields and row.get("max_price") and row.get("buy_box_received_at") and \
                     str((box.get("sources") or {}).get("price_max")) not in STATED_SOURCES:

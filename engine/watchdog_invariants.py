@@ -123,4 +123,34 @@ def evaluate_hourly_invariants(
                 "supply-low-1d5",
                 f"fresh email supply dropped to {days:.2f} days ({sup.get('eligible', '?')} eligible < {MIN_SUPPLY_DAYS}d target); last_refill={reason}",
             ))
+
+    # 4. Persistent business-outcome watchdog check (24/7): a running daemon must not read OK when outcomes stall,
+    # and a missing, corrupt, or stale business_watchdogs.json heartbeat must raise an actionable alarm.
+    bw_path = base / "state" / "business_watchdogs.json"
+    if not bw_path.exists():
+        problems.append(("watchdog-missing", "business_watchdogs.json missing; business outcome monitoring has no heartbeat"))
+    else:
+        try:
+            bw = json.loads(bw_path.read_text(encoding="utf-8"))
+            if not isinstance(bw, dict):
+                raise ValueError("not a dict")
+            raw_stamp = bw.get("checked_at") or bw.get("updated_at")
+            checked = datetime.fromisoformat(str(raw_stamp).replace("Z", "+00:00")) if raw_stamp else None
+            if checked and checked.tzinfo is None:
+                checked = checked.replace(tzinfo=timezone.utc)
+            if checked is None or (now - checked).total_seconds() > 45 * 60:
+                age_txt = "unreadable" if checked is None else f"{int((now - checked).total_seconds() // 60)}m old"
+                problems.append(("watchdog-stale", f"business_watchdogs.json last checked {age_txt} (>45m limit)"))
+            active = bw.get("active") if isinstance(bw.get("active"), dict) else {}
+            for key in ("fresh_leads", "provider_sends", "provider_email_sends", "unanswered", "approval_age"):
+                sev = active.get(key)
+                if sev in ("critical", "warning", "unknown"):
+                    detail = ""
+                    for f in bw.get("findings") or []:
+                        if isinstance(f, dict) and f.get("key") == key:
+                            detail = f" ({f.get('evidence')})"
+                            break
+                    problems.append((f"outcome-{key}", f"business outcome {key}={sev}{detail}"))
+        except Exception as exc:  # noqa: BLE001 - unreadable watchdog state fails loudly
+            problems.append(("watchdog-unreadable", f"business_watchdogs.json unreadable ({type(exc).__name__})"))
     return problems

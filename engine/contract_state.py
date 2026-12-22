@@ -107,8 +107,8 @@ def durable_withdrawal(deal: Mapping[str, Any]) -> dict[str, str] | None:
             best = candidate
     if best is None:
         return None
-    _when_value, reason, label, evidence = best
-    return {"reason": reason, "event": label, "evidence": evidence}
+    when_value, reason, label, evidence = best
+    return {"reason": reason, "event": label, "evidence": evidence, "at": when_value.isoformat()}
 
 
 def withdrawal_reason(deal: Mapping[str, Any]) -> str:
@@ -116,11 +116,19 @@ def withdrawal_reason(deal: Mapping[str, Any]) -> str:
     from engine import deal_controls
     if not isinstance(deal, Mapping):
         return ""
-    if deal_controls.withdrawal_cleared(dict(deal)):
-        return ""
     event = durable_withdrawal(deal)
     if event:
+        # A reinstatement review clears only the withdrawal it actually reviewed. An older clearance cannot erase a
+        # later cancellation notice (2026-12-21: a review from before the notice was allowed to reopen the deal).
+        if deal_controls.withdrawal_cleared(dict(deal)):
+            proof = deal.get("withdrawal_cleared")
+            cleared_at = _when(proof.get("cleared_at")) if isinstance(proof, Mapping) else None
+            event_at = _when(event.get("at"))
+            if cleared_at and event_at and cleared_at >= event_at:
+                return ""
         return event["reason"]
+    if deal_controls.withdrawal_cleared(dict(deal)):
+        return ""
     # The recorded address block remains a protection of last resort. It cannot be weakened by a missing event.
     if not deal_controls.WITHDRAWN.search(str(deal.get("street") or deal.get("address") or "")):
         return ""

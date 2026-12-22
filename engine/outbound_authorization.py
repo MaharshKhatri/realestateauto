@@ -90,11 +90,51 @@ def authorize_email(msg: Any = None, *, recipients: list[str] | None = None, pri
     return Decision(True, checks=tuple(checks))
 
 
+def _sms_dnc_reason(phone: str, state_dir: Any = None) -> str:
+    """Read-only global SMS DNC/STOP check right at authorization time (applies even to operator sends).
+
+    When `sms_compliance.db` exists, an unreadable or corrupt DB fails closed. A missing DB file (pure unit tests
+    without a compliance ledger) returns "" so callers relying on `sms_block` alone remain testable.
+    """
+    import sqlite3
+    from pathlib import Path
+    digits = "".join(ch for ch in str(phone or "") if ch.isdigit())
+    if len(digits) == 10:
+        norm = "+1" + digits
+    elif len(digits) == 11 and digits.startswith("1"):
+        norm = "+" + digits
+    else:
+        return ""
+    try:
+        from engine import sms_transport
+        root = Path(state_dir) if state_dir is not None else Path(sms_transport.root())
+        db_path = root / "sms_compliance.db"
+        if not db_path.exists():
+            return ""
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "dnc" not in tables:
+                return ""
+            row = con.execute("SELECT 1 FROM dnc WHERE phone IN (?, ?, ?) LIMIT 1", (norm, norm[2:], norm[1:])).fetchone()
+            if row is not None:
+                return "on the SMS DNC / STOP list: nothing is sent, the operator's own sends included"
+        finally:
+            con.close()
+    except Exception as exc:                                            # noqa: BLE001 - damaged DNC ledger refuses
+        return f"SMS DNC ledger unreadable ({type(exc).__name__}): refusing (fail closed)"
+    return ""
+
+
 def authorize_sms(phone: str, *, key: str = "", body: str = "", deal: Mapping[str, Any] | None = None,
-                  purpose: str = "automatic_reply", operator: bool = False) -> Decision:
-    """Final decision for one text. Operator-keyed texts remain manual; STOP and seller/hand locks still apply."""
+                  purpose: str = "automatic_reply", operator: bool = False, state_dir: Any = None) -> Decision:
+    """Final decision for one text. STOP/DNC always refuses; seller/hand locks still apply to automated texts."""
     purpose = str(purpose or "automatic_reply").strip().lower()
-    checks: list[str] = ["deal_state"]
+    checks: list[str] = ["sms_dnc"]
+    dnc_why = _sms_dnc_reason(phone, state_dir=state_dir)
+    if dnc_why:
+        return _deny("suppressed", dnc_why, tuple(checks))
+    checks.append("deal_state")
     why = _deal_block(deal, purpose=purpose, operator=operator)
     if why:
         return _deny("deal_withdrawn_or_stopped", why, tuple(checks))

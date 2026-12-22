@@ -1402,7 +1402,8 @@ def _dispatch_program(gateway, gate, item, now, rng):
         bind(phone, deal_id, "seller", row.get("email") or phone)
     try:
         result = gateway.send_sms(contact=contact, body=body, from_number=number, idempotency_key=key,
-                                  now=now, timezone_name=zone, queue_if_unavailable=False, program=True)
+                                  now=now, timezone_name=zone, queue_if_unavailable=False, program=True,
+                                  deal=_deal_for(row))
     except SMSError as exc:
         complete(gateway, key, phone, error=exc, success_time=gateway.clock())
         if isinstance(exc, SMSApprovalHeld):                         # v8.2.14: held for the operator, never re-dispatched

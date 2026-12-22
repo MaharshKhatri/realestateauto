@@ -158,10 +158,10 @@ def test_the_policy_loads_whole_and_is_named_by_the_state_profiles_line():
         {"cap_rate": 0.09, "arv_ceiling": 0.78, "opex_share": 0.47, "vacancy": 0.08, "per_unit_reserve": 3000}
     assert pol["funding"] == {"closed_title_fee_pct": 0.0, "fallback_fee_pct": 0.015,
                               "source": "operator-confirmed 2026-12-02, not independently verified"}
-    assert pol["budgets"] == {"apify_usd_month": 4.50, "hunter_searches_month": 45, "serper_queries_month": 300,
+    assert pol["budgets"] == {"apify_usd_month": 4.50, "hunter_searches_month": 45, "serper_queries_month": 1200,
                               "rentcast_calls_month": 45, "rentcast_arv_month": 0, "rentcast_listings_month": 0,
-                              "rentcast_hot_reply_reserve": 20, "tavily_searches_month": 300,
-                              "jina_requests_month": 150, "firecrawl_pages_month": 300, "millionverifier_checks_month": 200}
+                              "rentcast_hot_reply_reserve": 20, "tavily_searches_month": 900,
+                              "jina_requests_month": 150, "firecrawl_pages_month": 900, "millionverifier_checks_month": 200}
     assert pol["queue"] == QUEUE
     assert pol["listing"] == {"price": {"min": 50000, "max": 230000}, "min_dom": 45, "price_reduced_qualifies": True,
                               "units": {"min": 1, "max": 4}, "non_institutional": True}

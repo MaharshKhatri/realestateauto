@@ -393,8 +393,8 @@ funding:
 # MillionVerifier as their accounts reported them on 2026-12-03; Tavily's published free plan.
 budgets:
   apify_usd_month: 4.50
-  hunter_searches_month: 45               # of the free plan's 50; only results seen on a public page (provenance "found") are used
-  serper_queries_month: 300
+  hunter_searches_month: 45               # of the free plan's 50 (live 2026-12-22: 22 used, 28 left, resets 2027-01-02)
+  serper_queries_month: 1200              # reconciled to live balance 2,196 on 2026-12-22 (keeps ~1,296 reserve above local usage)
   rentcast_calls_month: 45                # ONE monthly counter shared with engine/ceo_research_tools.py (state/research_usage.db)
   rentcast_arv_month: 0                   # the part of those 45 that sold-comp ARV pulls may use; 0 = off
   rentcast_listings_month: 0              # the part of those 45 that sale-listing pulls may use (engine/rentcast_supply.py: one call a
@@ -403,10 +403,10 @@ budgets:
                                           # stops at a sub-cap of 0 before any claim or request); the hot replies' reserve math holds
   rentcast_hot_reply_reserve: 20          # sourcing never claims a call while fewer than this many of the 45 are left (hot replies'
                                           # AVM and rent calls, engine/ceo_research_tools.py and engine/public_data_enricher.py)
-  tavily_searches_month: 300              # of the free plan's 1,000 credits (a basic search is 1 credit)
+  tavily_searches_month: 900              # reconciled to Researcher plan 1,000 (live 2026-12-22: 303 used, 697 free left, paygo=0; keeps 100 reserve)
   jina_requests_month: 150                # tokens from the key's allowance, not a monthly plan (a search used 10,000): kept small
-  firecrawl_pages_month: 300              # of the plan's 1,000 credits a month (a page is 1 credit)
-  millionverifier_checks_month: 200       # pay-as-you-go credits (the account showed none): the most a month may use if bought
+  firecrawl_pages_month: 900              # reconciled to plan 1,000 (live 2026-12-22: 383 used, 617 free left, resets 2027-01-02; keeps 100 reserve)
+  millionverifier_checks_month: 200       # ceiling only if credits exist (live 2026-12-22: 0 credits, plan 0 — do not call)
 # engine/ceo_research_tools.py keeps its own counters for its Stage-2 Tavily, Jina and Firecrawl calls; the providers' own
 # remaining-credit answers are what keep the two from overrunning a free plan together.
 

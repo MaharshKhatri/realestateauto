@@ -3,7 +3,7 @@ Description=Check mail independently of outbound discovery and queue drains
 
 [Timer]
 OnBootSec=30s
-OnUnitInactiveSec=45s
+OnUnitInactiveSec=15s
 AccuracySec=2s
 Unit=wholesale-inbound.service
 

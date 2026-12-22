@@ -1062,7 +1062,7 @@ def test_the_fallbacks_are_the_sprint_policy_numbers():
     from engine import free_lead_sourcing as fls
     base = fls.normalize_policy({})
     assert (base["price_min"], base["price_max"], base["min_dom"], base["units_min"], base["units_max"]) == (60_000, 230_000, 45, 1, 4)
-    assert base["budgets"] == {"hunter": 45, "serper": 300, "apify_usd": 4.50}
+    assert base["budgets"] == {"hunter": 45, "serper": 1200, "apify_usd": 4.50}
     assert base["queue"] == {"target_depth": 40, "max_new": 15, **SHIPPED_QUEUE_KNOBS}
     assert {k: m["county_fips"] for k, m in base["markets"].items()} == {"cincinnati": "39061", "columbus": "39049", "indianapolis": "18097"}
     plan = base["pacing"]
