@@ -4627,3 +4627,192 @@ def test_a_uidvalidity_change_recovers_the_bounded_window_instead_of_skipping_it
     assert counts["replies"] == 1 and got == ["[DEAL-REPLY] 900 Fir Ln"]
     assert st["poll"]["validity"] == "77" and st["poll"]["last_uid"] == 2
     assert st["poll"]["recovered_uids"] == 2
+
+
+# -- v8.3.7: incremental seventy-day Sent synchronisation -----------------------------------------------------------------------------
+class IncrementalSentIMAP:
+    """A non-Gmail Sent folder with UIDs, UIDVALIDITY and header fetches: enough for the real Sent reader."""
+
+    def __init__(self, messages, validity=b"77"):
+        self.messages = dict(messages)
+        self.validity = validity
+        self.fetch_ids = []
+        self.searches = 0
+        self.selected = None
+
+    host = "imap.gmail.com"                                    # the reader uses Gmail's indexed search; our stub returns all UIDs
+    capabilities = ("X-GM-EXT-1",)
+
+    def login(self, u, p):
+        return "OK", []
+
+    def logout(self):
+        return "BYE", []
+
+    def select(self, box, readonly=False):
+        self.selected = (box, readonly)
+        return "OK", [b"1"]
+
+    def response(self, name):
+        return name, [self.validity]
+
+    def list(self):
+        return "OK", [b'(\\HasNoChildren \\Sent) "/" "[Gmail]/Sent Mail"']
+
+    def uid(self, cmd, *args):
+        cmd = cmd.lower()
+        if cmd == "search":
+            self.searches += 1
+            crit = [str(a) for a in args if a is not None]
+            if crit and crit[0].upper() == "UID":              # the incremental cursor search
+                low = int(crit[-1].split(":")[0])
+                return "OK", [b" ".join(str(u).encode() for u in sorted(self.messages) if u >= low)]
+            return "OK", [b" ".join(str(u).encode() for u in sorted(self.messages))]
+        if cmd == "fetch":
+            ids = [int(x) for x in args[0].split(",")]
+            self.fetch_ids.extend(ids)
+            out = []
+            for u in ids:
+                data = self.messages[u]
+                head = data.split(b"\r\n\r\n")[0] + b"\r\n\r\n"
+                out.append((f"{u} (UID {u} BODY[HEADER.FIELDS] {{{len(head)}}}".encode(), head))
+                out.append(b")")
+            return "OK", out
+        raise AssertionError(cmd)
+
+
+def _sent_header(to, subject, date, mid):
+    return (f"From: operator@example.com\r\nTo: {to}\r\nSubject: {subject}\r\nDate: {date}\r\nMessage-ID: {mid}\r\n\r\nbody\r\n").encode()
+
+
+def _incremental_world(na, monkeypatch, tmp_path):
+    box = IncrementalSentIMAP({
+        1: _sent_header("a@x.example.com", "1 Oak Ave", "Mon, 21 Dec 2026 10:00:00 -0500", "<a@x>"),
+        2: _sent_header("b@x.example.com", "2 Oak Ave", "Mon, 21 Dec 2026 11:00:00 -0500", "<b@x>"),
+        3: _sent_header("c@x.example.com", "3 Oak Ave", "Mon, 21 Dec 2026 12:00:00 -0500", "<c@x>"),
+    })
+    monkeypatch.setattr(na, "imap_connect", lambda *a, **k: (box, "operator@example.com"))
+    monkeypatch.setattr(na, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(na, "SENT_INCREMENTAL_SYNC", True)
+    return box
+
+
+def test_the_second_sent_read_fetches_only_headers_newer_than_the_cursor(na, monkeypatch, tmp_path):
+    box = _incremental_world(na, monkeypatch, tmp_path)
+    t1 = datetime(2026, 12, 22, 15, 0, tzinfo=timezone.utc)
+    first = na.real_read_sent_index(days=45, now=t1)
+    assert box.fetch_ids == [1, 2, 3] and len(first.to) == 3              # one full read establishes the cursor
+    box.messages[4] = _sent_header("d@x.example.com", "4 Oak Ave", "Tue, 22 Dec 2026 14:00:00 -0500", "<d@x>")
+    box.fetch_ids.clear()
+    second = na.real_read_sent_index(days=45, now=t1 + timedelta(minutes=5))
+    assert box.fetch_ids == [4]                                           # not 1,2,3,4: the cursor did its job
+    assert "d@x.example.com" in second.to and len(second.to) == 4
+    assert second.latest is not None and second.count_24h_external >= 1
+    entry = json.loads((tmp_path / "sent_mailbox_cache.json").read_text())["primary"]
+    assert entry["last_uid"] == 4 and entry["uidvalidity"] == "77"
+
+
+def test_a_uidvalidity_change_discards_the_cursor_and_reads_everything(na, monkeypatch, tmp_path):
+    box = _incremental_world(na, monkeypatch, tmp_path)
+    t1 = datetime(2026, 12, 22, 15, 0, tzinfo=timezone.utc)
+    na.real_read_sent_index(days=45, now=t1)
+    box.validity = b"88"
+    box.messages[5] = _sent_header("e@x.example.com", "5 Oak Ave", "Tue, 22 Dec 2026 14:30:00 -0500", "<e@x>")
+    box.fetch_ids.clear()
+    idx = na.real_read_sent_index(days=45, now=t1 + timedelta(minutes=5))
+    assert box.fetch_ids == [1, 2, 3, 5]                                 # recovery: no cached UID is trusted
+    assert "e@x.example.com" in idx.to
+
+
+def test_a_corrupt_sent_cache_is_recovered_without_losing_the_window(na, monkeypatch, tmp_path):
+    """The state layer keeps a checksummed backup, so a damaged cache is healed rather than trusted or silently emptied: the
+    reader still returns the same three senders and needs no refetch."""
+    box = _incremental_world(na, monkeypatch, tmp_path)
+    t1 = datetime(2026, 12, 22, 15, 0, tzinfo=timezone.utc)
+    na.real_read_sent_index(days=45, now=t1)
+    (tmp_path / "sent_mailbox_cache.json").write_text("{corrupt", encoding="utf-8")
+    box.fetch_ids.clear()
+    idx = na.real_read_sent_index(days=45, now=t1 + timedelta(minutes=5))
+    assert box.fetch_ids == [] and len(idx.to) == 3
+
+
+def test_a_missing_sent_cache_forces_the_full_read(na, monkeypatch, tmp_path):
+    box = _incremental_world(na, monkeypatch, tmp_path)
+    t1 = datetime(2026, 12, 22, 15, 0, tzinfo=timezone.utc)
+    na.real_read_sent_index(days=45, now=t1)
+    for path in tmp_path.glob("sent_mailbox_cache.json*"):
+        path.unlink()
+    box.fetch_ids.clear()
+    idx = na.real_read_sent_index(days=45, now=t1 + timedelta(minutes=5))
+    assert box.fetch_ids == [1, 2, 3] and len(idx.to) == 3
+
+
+def test_a_read_that_raises_still_falls_back_to_a_full_read(na, monkeypatch, tmp_path):
+    box = _incremental_world(na, monkeypatch, tmp_path)
+    t1 = datetime(2026, 12, 22, 15, 0, tzinfo=timezone.utc)
+    na.real_read_sent_index(days=45, now=t1)
+    calls = {"n": 0}
+
+    def flaky(now, account, days):
+        calls["n"] += 1
+        raise OSError("cursor read failed")
+
+    monkeypatch.setattr(na, "_incremental_sent_index", flaky)
+    box.fetch_ids.clear()
+    idx = na.real_read_sent_index(days=45, now=t1 + timedelta(minutes=5))
+    assert calls["n"] == 1 and box.fetch_ids == [1, 2, 3] and len(idx.to) == 3
+
+
+def test_sent_cache_corrupt_primary_and_backup_forces_full_read(na, monkeypatch, tmp_path):
+    box = _incremental_world(na, monkeypatch, tmp_path)
+    t1 = datetime(2026, 12, 22, 15, 0, tzinfo=timezone.utc)
+    na.real_read_sent_index(days=45, now=t1)
+    for p in tmp_path.glob("sent_mailbox_cache.json*"):
+        if p.suffix != ".lock":
+            p.write_text("{corrupt", encoding="utf-8")
+    box.fetch_ids.clear()
+    idx = na.real_read_sent_index(days=45, now=t1 + timedelta(minutes=5))
+    assert box.fetch_ids == [1, 2, 3] and len(idx.to) == 3
+
+
+def test_sent_cache_recomputes_24h_external_and_rejects_shorter_window(na, monkeypatch, tmp_path):
+    box = _incremental_world(na, monkeypatch, tmp_path)
+    t1 = datetime(2026, 12, 22, 15, 0, tzinfo=timezone.utc)
+    na.real_read_sent_index(days=30, now=t1)
+    # Two days later, the Dec 21 messages must drop out of external_24h/count_24h_external.
+    box.fetch_ids.clear()
+    idx_later = na.real_read_sent_index(days=30, now=t1 + timedelta(days=3))
+    assert idx_later.count_24h_external == 0 and idx_later.external_24h == []
+    # Requesting a wider 45-day window than cached window_days=30 must fall back to full read.
+    box.fetch_ids.clear()
+    na.real_read_sent_index(days=45, now=t1 + timedelta(days=3, minutes=5))
+    assert box.fetch_ids == [1, 2, 3]
+
+
+def test_sent_cache_concurrent_writers_preserve_all_mailboxes(na, monkeypatch, tmp_path):
+    import threading
+    monkeypatch.setattr(na, "STATE_DIR", tmp_path)
+    t1 = datetime(2026, 12, 22, 15, 0, tzinfo=timezone.utc)
+
+    def write_one(i):
+        idx = na.SentIndex(to={f"u{i}@x.example.com"})
+        na._save_sent_cache(f"pool{i}", idx, t1, uidvalidity="77", last_uid=i + 1, days=45)
+
+    threads = [threading.Thread(target=write_one, args=(i,)) for i in range(11)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    doc = json.loads((tmp_path / "sent_mailbox_cache.json").read_text(encoding="utf-8"))
+    assert {f"pool{i}" for i in range(11)} <= set(doc.keys())
+
+
+def test_absorb_sent_header_deduplicates_by_message_id(na):
+    import email
+    t1 = datetime(2026, 12, 22, 15, 0, tzinfo=timezone.utc)
+    msg = email.message_from_bytes(_sent_header("a@x.example.com", "1 Oak Ave", "Tue, 22 Dec 2026 14:00:00 -0500", "<dup@x>"))
+    idx = na.SentIndex()
+    na._absorb_sent_header(idx, msg, "operator@example.com", t1)
+    na._absorb_sent_header(idx, msg, "operator@example.com", t1)
+    assert len(idx.messages) == 1 and idx.count_24h_external == 1
+

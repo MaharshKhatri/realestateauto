@@ -224,6 +224,12 @@ POLL_WARN_AFTER = 3                     # consecutive failed polls of one mailbo
 SENT_WARN_AFTER_MINUTES = 15            # ... and how long a mailbox's Sent must stay unreadable before one
 POLL_GIVE_UP = 3                        # a message that fails for a NON-network reason this many polls running is skipped, loudly
 SENT_CACHE_SECONDS = 60                 # a mailbox's Sent index is re-read at most this often (tests set 0)
+# v8.3.7: the 45-day Sent read is the expensive part of an inbound pass (2,100+ headers in the primary, ~66 s). After one full read the
+# index is kept on disk with the mailbox's UIDVALIDITY and highest UID, and later reads fetch only headers newer than that cursor: one cheap
+# UID SEARCH plus a handful of headers. UIDVALIDITY changes, a missing/corrupt cache, or an index older than SENT_SYNC_MAX_AGE_HOURS fall
+# back to the full read (read-message and UIDVALIDITY recovery stay intact). SENT_INCREMENTAL_SYNC=0 restores the old full read.
+SENT_INCREMENTAL_SYNC = os.environ.get("SENT_INCREMENTAL_SYNC", "1") != "0"
+SENT_SYNC_MAX_AGE_HOURS = max(1.0, float(os.environ.get("SENT_SYNC_MAX_AGE_HOURS", "168") or 168))
 IN_CENTRAL_CITIES = {"gary", "hammond", "east chicago", "crown point", "merrillville", "evansville", "valparaiso", "portage",
                      "michigan city", "la porte", "laporte", "munster", "highland", "dyer", "schererville", "griffith", "lake station",
                      "hobart", "chesterton", "whiting", "newburgh", "boonville", "mount vernon", "lowell", "cedar lake", "st john", "saint john"}
@@ -1320,32 +1326,76 @@ def _sent_disk_cache_path() -> Path:
     return STATE_DIR / "sent_mailbox_cache.json"
 
 
-def _save_sent_cache(account_id: str, idx: SentIndex, now: datetime) -> None:
+_SENT_CACHE_THREAD_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _sent_cache_lock() -> Iterator[None]:
+    """Serialize concurrent thread and process writers to sent_mailbox_cache.json (prevents lost mailbox cursors)."""
+    lock_path = _sent_disk_cache_path().with_suffix(".lock")
+    with _SENT_CACHE_THREAD_LOCK:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(lock_path, "a+")
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                with contextlib.suppress(Exception):
+                    fcntl.flock(fh, fcntl.LOCK_UN)
+        finally:
+            fh.close()
+
+
+def _recompute_external_24h(idx: SentIndex, account_id: str, now: datetime) -> None:
+    """Recompute rolling 24h external counters strictly from idx.messages so multi-day incremental caches never drift."""
+    day_ago = now.astimezone(timezone.utc) - timedelta(hours=24)
+    me = _own_address(account_id)
+    ext: list[tuple[str, str]] = []
+    for entry in idx.messages:
+        if not entry or entry[0] is None:
+            continue
+        when_u = entry[0].astimezone(timezone.utc)
+        addrs = entry[1]
+        subj = str(entry[2] or "")
+        mid = str(entry[3] if len(entry) > 3 else "")
+        if when_u >= day_ago and counts_external(addrs, subj, me):
+            ext.append((mid, subj))
+    idx.external_24h = ext
+    idx.count_24h_external = len(ext)
+
+
+def _save_sent_cache(account_id: str, idx: SentIndex, now: datetime, *, uidvalidity: str = "", last_uid: int = 0,
+                     days: int = 45) -> None:
     try:
         path = _sent_disk_cache_path()
         if not path.parent.exists():
             return
-        doc = read_json(path, {}) or {}
-        if not isinstance(doc, dict):
-            doc = {}
         now_u = now.astimezone(timezone.utc)
-        cutoff = now_u - timedelta(days=14)
+        cutoff = now_u - timedelta(days=max(int(days), 14))
         recent_msgs = []
         for entry in idx.messages:
             when = entry[0]
             if when >= cutoff:
                 recent_msgs.append([when.isoformat(), sorted(entry[1]), str(entry[2] or ""), str(entry[3] if len(entry) > 3 else ""), list(entry[4]) if len(entry) > 4 else []])
-        doc[account_id] = {
-            "saved_at": utc_iso(now),
-            "to": sorted(idx.to),
-            "subjects": list(idx.subjects[-500:]),
-            "subject_mids": [list(p) for p in idx.subject_mids[-500:]],
-            "ids": sorted(list(idx.ids)[-500:]),
-            "latest": idx.latest.astimezone(timezone.utc).isoformat() if idx.latest else None,
-            "external_24h": [list(p) for p in idx.external_24h],
-            "messages": recent_msgs,
-        }
-        atomic_write_json(path, doc)
+        with _sent_cache_lock():
+            doc = read_json(path, {}) or {}
+            if not isinstance(doc, dict):
+                doc = {}
+            doc[account_id] = {
+                "saved_at": utc_iso(now),
+                "window_days": int(days),
+                "to": sorted(idx.to),
+                "subjects": list(idx.subjects[-500:]),
+                "subject_mids": [list(p) for p in idx.subject_mids[-500:]],
+                "ids": sorted(list(idx.ids)[-500:]),
+                "latest": idx.latest.astimezone(timezone.utc).isoformat() if idx.latest else None,
+                "external_24h": [list(p) for p in idx.external_24h],
+                "messages": recent_msgs,
+                "uidvalidity": str(uidvalidity or ""),
+                "last_uid": int(last_uid or 0),
+            }
+            atomic_write_json(path, doc)
     except Exception:  # noqa: BLE001
         pass
 
@@ -1415,6 +1465,7 @@ def _load_sent_cache(account_id: str, now: datetime, *, st: dict[str, Any] | Non
                 # 100+ self-mailed digests and alerts made it look full (no cold send) whenever its Sent folder was read from cache
                 if when_u >= day_ago and counts_external(addrs, str(row[2] or ""), me):
                     idx.count_24h_external += 1
+        _recompute_external_24h(idx, account_id, now)
         # Merge any local state sends since the cache was saved
         for r in (st.get("sends") if isinstance(st, dict) else ()) or ():
             if rec_account(r) != account_id or not _is_sent_status(str(r.get("status") or "")):
@@ -1441,10 +1492,129 @@ def _load_sent_cache(account_id: str, now: datetime, *, st: dict[str, Any] | Non
         return None
 
 
+def _sent_uidvalidity(conn: imaplib.IMAP4_SSL) -> str:
+    """The selected folder's UIDVALIDITY ("" when the server will not say): a change means every cached UID is meaningless."""
+    try:
+        value = conn.response("UIDVALIDITY")[1]
+        return str(value[0].decode() if isinstance(value[0], bytes) else value[0]) if value else ""
+    except Exception:                                           # noqa: BLE001 - an unknown UIDVALIDITY only costs a full read later
+        return ""
+
+
+def _uid_int(value: Any) -> int:
+    """A UID from imaplib arrives as bytes; str(b"4").isdigit() is False, so decode before trusting it (v8.3.7)."""
+    try:
+        return int(value.decode() if isinstance(value, (bytes, bytearray)) else value)
+    except (TypeError, ValueError, AttributeError):
+        return 0
+
+
+def _absorb_sent_header(idx: SentIndex, msg: email.message.Message, user: str, now: datetime) -> None:
+    """Add one Sent header to the index exactly as the full read always has (idempotent by Message-ID)."""
+    mid = str(msg.get("Message-ID") or "").strip()
+    if mid and mid in idx.ids:
+        return
+    try:
+        when = email.utils.parsedate_to_datetime(str(msg.get("Date") or ""))
+        when = when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        when = None
+    day_ago = now.astimezone(timezone.utc) - timedelta(hours=24)
+    raw_to = [str(msg.get(h)) for h in ("To", "Cc", "Bcc") if msg.get(h)]
+    addrs = {a.lower() for _n, a in email.utils.getaddresses(raw_to) if a}
+    idx.to |= addrs
+    subject = normalize_street(str(msg.get("Subject") or ""))
+    idx.subjects.append(subject)
+    idx.subject_mids.append((subject, mid))
+    if when is not None:
+        lineage = tuple(re.findall(r"<[^>]+>", f"{msg.get('In-Reply-To') or ''} {msg.get('References') or ''}"))
+        idx.messages.append((when.astimezone(timezone.utc), frozenset(addrs), str(msg.get("Subject") or ""), mid, lineage))
+    if mid:
+        idx.ids.add(mid)
+    if when and any(a != user.lower() for a in addrs):
+        if idx.latest is None or when > idx.latest:
+            idx.latest = when
+        if when >= day_ago and counts_external(addrs, str(msg.get("Subject") or ""), user.lower()):
+            idx.count_24h_external += 1
+            idx.external_24h.append((mid, str(msg.get("Subject") or "")))
+
+
+def _incremental_sent_index(now: datetime, account: Account | None, days: int) -> SentIndex | None:
+    """Read only Sent headers newer than the saved cursor. None means "no usable cursor": the caller does the full read.
+
+    Preserves every guarantee of the full read: window_days must cover `days`, a UIDVALIDITY change discards the cursor,
+    missing fetched headers or any corrupt/stale cache forces a full read, and rolling 24h external counts are recomputed
+    from idx.messages against `now`. Concurrent writers serialize on `_sent_cache_lock()`.
+    """
+    if not SENT_INCREMENTAL_SYNC or days < 30:
+        return None
+    acct_id = account.id if account is not None else "primary"
+    try:
+        doc = read_json(_sent_disk_cache_path(), {}) or {}
+        entry = doc.get(acct_id) if isinstance(doc, dict) else None
+    except Exception:                                           # noqa: BLE001 - an unreadable cache means a full read
+        return None
+    if not isinstance(entry, dict) or not entry.get("uidvalidity") or not int(entry.get("last_uid") or 0):
+        return None
+    if int(entry.get("window_days") or 0) and int(entry.get("window_days") or 0) < int(days):
+        return None                                             # cached window is narrower than requested
+    try:
+        saved = parse_iso(entry.get("saved_at"))
+        if saved is not None and (now.astimezone(timezone.utc) - saved.astimezone(timezone.utc)).total_seconds() > SENT_SYNC_MAX_AGE_HOURS * 3600:
+            return None                                         # bounded recovery: one full read a week keeps the window honest
+        idx = _load_sent_cache(acct_id, now, max_age_hours=SENT_SYNC_MAX_AGE_HOURS)
+    except Exception:                                           # noqa: BLE001 - a corrupt/incompatible cache means a full read
+        return None
+    if idx is None:
+        return None
+    conn, user = imap_connect(account) if account else imap_connect()
+    try:
+        typ, _ = conn.select(f'"{_sent_folder(conn)}"', readonly=True)
+        if typ != "OK":
+            return None
+        validity = _sent_uidvalidity(conn)
+        if not validity or validity != str(entry.get("uidvalidity")):
+            return None                                         # UIDVALIDITY changed: no cached UID can be trusted
+        last_uid = int(entry.get("last_uid") or 0)
+        typ, data = conn.uid("SEARCH", None, "UID", f"{last_uid + 1}:*")   # UID SEARCH is standard IMAP, Gmail or not
+        if typ != "OK":
+            return None
+        ids = [u for u in (data[0].split() if data and data[0] else []) if _uid_int(u) > last_uid]
+        cutoff = now.astimezone(timezone.utc) - timedelta(days=days)
+        if not ids:
+            idx.messages = [row for row in idx.messages if not row or row[0] >= cutoff]
+            _recompute_external_24h(idx, acct_id, now)
+            _save_sent_cache(acct_id, idx, now, uidvalidity=validity, last_uid=last_uid, days=days)
+            return idx
+        highest = last_uid
+        fetched = 0
+        for uid, msg in _fetch_headers(conn, ids, "TO CC BCC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES", uid=True, strict=True):
+            fetched += 1
+            _absorb_sent_header(idx, msg, user, now)
+            if _uid_int(uid):
+                highest = max(highest, _uid_int(uid))
+        if fetched == 0:
+            return None                                         # server listed new UIDs but returned zero headers: full read
+        idx.messages = [row for row in idx.messages if not row or row[0] >= cutoff]
+        _recompute_external_24h(idx, acct_id, now)
+        _save_sent_cache(acct_id, idx, now, uidvalidity=validity, last_uid=highest, days=days)
+        return idx
+    finally:
+        with contextlib.suppress(Exception):
+            conn.logout()
+
+
 def read_sent_index(days: int = 45, now: datetime | None = None, account: Account | None = None) -> SentIndex:
     """Gmail Sent, headers only, BODY.PEEK, read-only: everyone and every subject we already wrote, and when we last sent."""
     now = now or datetime.now(timezone.utc)
     acct_id = account.id if account is not None else "primary"
+    if days >= 30:
+        try:
+            incremental = _incremental_sent_index(now, account, days)
+        except (TimeoutError, OSError, imaplib.IMAP4.abort, ssl.SSLError):
+            incremental = None                                  # the incremental read failed: the full read below is the recovery
+        if incremental is not None:
+            return incremental
     last_exc: Exception | None = None
     for attempt in range(2):
         idx = SentIndex()
@@ -1460,33 +1630,14 @@ def read_sent_index(days: int = 45, now: datetime | None = None, account: Accoun
             if typ != "OK":
                 raise OSError("IMAP Sent search failed")
             ids = data[0].split() if data and data[0] else []
-            day_ago = now - timedelta(hours=24)
-            for _uid, msg in _fetch_headers(conn, ids, "TO CC BCC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES", uid=gmail, strict=True):
-                try:
-                    when = email.utils.parsedate_to_datetime(str(msg.get("Date") or ""))
-                    when = when if when.tzinfo else when.replace(tzinfo=timezone.utc)
-                except (TypeError, ValueError):
-                    when = None
-                raw_to = [str(msg.get(h)) for h in ("To", "Cc", "Bcc") if msg.get(h)]
-                addrs = {a.lower() for _n, a in email.utils.getaddresses(raw_to) if a}
-                idx.to |= addrs
-                idx.subjects.append(normalize_street(str(msg.get("Subject") or "")))
-                idx.subject_mids.append((idx.subjects[-1], str(msg.get("Message-ID") or "").strip()))
-                if when is not None:
-                    lineage = tuple(re.findall(r"<[^>]+>", f"{msg.get('In-Reply-To') or ''} {msg.get('References') or ''}"))
-                    idx.messages.append((when.astimezone(timezone.utc), frozenset(addrs),
-                                         str(msg.get("Subject") or ""), str(msg.get("Message-ID") or "").strip(), lineage))
-                mid = str(msg.get("Message-ID") or "").strip()
-                if mid:
-                    idx.ids.add(mid)
-                if when and any(a != user.lower() for a in addrs):
-                    if idx.latest is None or when > idx.latest:
-                        idx.latest = when
-                    if when >= day_ago and counts_external(addrs, str(msg.get("Subject") or ""), user.lower()):
-                        idx.count_24h_external += 1
-                        idx.external_24h.append((mid, str(msg.get("Subject") or "")))
+            validity = _sent_uidvalidity(conn)
+            highest = 0
+            for uid, msg in _fetch_headers(conn, ids, "TO CC BCC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES", uid=gmail, strict=True):
+                _absorb_sent_header(idx, msg, user, now)
+                if _uid_int(uid):
+                    highest = max(highest, _uid_int(uid))
             if days >= 30:
-                _save_sent_cache(acct_id, idx, now)
+                _save_sent_cache(acct_id, idx, now, uidvalidity=validity, last_uid=highest, days=days)
             return idx
         except (TimeoutError, OSError, imaplib.IMAP4.abort, ssl.SSLError) as exc:
             last_exc = exc
