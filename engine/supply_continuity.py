@@ -25,7 +25,8 @@ MIN_REFILL_MINUTES = int(os.environ.get("SUPPLY_REFILL_MINUTES", "60"))
 MAX_REFILL_MINUTES = int(os.environ.get("SUPPLY_MAX_REFILL_MINUTES", "360"))
 SOURCE_COOLDOWN_MINUTES = int(os.environ.get("SUPPLY_SOURCE_COOLDOWN", "30"))
 SENT_STATUSES = {"sent", "delivered", "contacted", "emailed", "texted"}
-DEAD_STATUSES = {"dead", "closed", "stopped", "suppressed", "bounced"}
+DEAD_STATUSES = {"dead", "closed", "stopped", "suppressed", "bounced", "expired", "rejected", "upgraded", "skipped"}
+NON_FRESH_STATUS_PREFIXES = ("held", "skipped", "human_", "manual", "pending_review", "unknown", "quarantin", "block")
 
 
 def _now(now: datetime | None) -> datetime:
@@ -51,9 +52,32 @@ def _rows(doc: Any) -> list[dict[str, Any]]:
     return []
 
 
+def _matches_rule(row: Mapping[str, Any], rules: Iterable[Any]) -> bool:
+    hay = " ".join(str(row.get(k) or "") for k in ("id", "street", "address", "to", "email")).casefold()
+    rid = str(row.get("id") or "").casefold()
+    to = str(row.get("to") or row.get("email") or "").casefold()
+    for rule in rules:
+        token = str(rule or "").strip().casefold()
+        if not token:
+            continue
+        if token == rid or token == to or token in hay:
+            return True
+    return False
+
+
+def _freshness_max_age_hours() -> float:
+    try:
+        return float(os.environ.get("FRESHNESS_MAX_AGE_HOURS", "72"))
+    except (TypeError, ValueError):
+        return 72.0
+
+
 def stage_path() -> Path:
-    from engine import free_lead_sourcing
-    return free_lead_sourcing.sms_queue_path()
+    """Measure the real email acquisition queue that drives `national_autopilot`, never the SMS copy-paste queue."""
+    env_override = os.environ.get("NATIONAL_AUTOPILOT_QUEUE")
+    if env_override:
+        return Path(env_override)
+    return Path(__file__).resolve().parents[1] / "data" / "overnight_drops" / "national_send_queue.json"
 
 
 def _contact_key(row: Mapping[str, Any]) -> str:
@@ -62,36 +86,106 @@ def _contact_key(row: Mapping[str, Any]) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20] if raw else ""
 
 
-def inventory(path: Path | None = None, *, now: datetime | None = None) -> dict[str, Any]:
-    """Measure the queue the sender reads: total, fresh never-contacted, contacted and unreadable.
+def _non_fresh_status(status: str) -> bool:
+    return bool(status) and (status in DEAD_STATUSES or any(status.startswith(p) for p in NON_FRESH_STATUS_PREFIXES))
 
-    `fresh never-contacted` means a queued record with a usable e-mail/phone, no sent/delivered status and no send
-    timestamp. No date is used as a proxy for contact: an old never-contacted lead is still eligible, and a newly
-    imported lead that was already contacted is not.
+
+def _load_sender_history(queue_path: Path) -> tuple[set[str], set[str], set[str]]:
+    """Return (sent_ids, sent_emails, suppressed_emails) from sibling `national_send_state.json` if present."""
+    state_file = queue_path.with_name("national_send_state.json")
+    if not state_file.exists():
+        return set(), set(), set()
+    try:
+        st = json.loads(state_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set(), set(), set()
+    if not isinstance(st, Mapping):
+        return set(), set(), set()
+    sent_ids: set[str] = set()
+    sent_emails: set[str] = set()
+    for s in (st.get("sends") or ()):
+        if not isinstance(s, Mapping):
+            continue
+        if sid := str(s.get("item") or "").strip():
+            sent_ids.add(sid)
+        if addr := str(s.get("to") or s.get("email") or "").strip().casefold():
+            sent_emails.add(addr)
+    suppressed: set[str] = {str(x).strip().casefold() for x in (st.get("do_not_contact") or ()) if str(x).strip()}
+    bounced = st.get("bounced")
+    if isinstance(bounced, Mapping):
+        suppressed.update(str(k).strip().casefold() for k in bounced.keys() if str(k).strip())
+    elif isinstance(bounced, list):
+        suppressed.update(str(k).strip().casefold() for k in bounced if str(k).strip())
+    return sent_ids, sent_emails, suppressed
+
+
+def inventory(path: Path | None = None, *, now: datetime | None = None) -> dict[str, Any]:
+    """Measure the queue the sender reads: total, fresh never-contacted, contacted, held, freshness_held and unreadable.
+
+    Only records with a usable recipient, no send on record, no operator/skip/hand/non-fresh hold and (when the queue
+    enforces freshness) a fresh active listing check count as `fresh`. Unknown/unreadable queues report `fresh=None`.
     """
     now = _now(now)
     path = path or stage_path()
     try:
         with path.open(encoding="utf-8") as handle:
-            rows = _rows(json.load(handle))
+            doc = json.load(handle)
     except (OSError, ValueError, TypeError):
         return {"path": str(path), "readable": False, "known": False, "total": None, "fresh": None,
-                "contacted": None, "target": TARGET, "deficit": None, "oldest_queued_hours": None,
-                "fresh_keys": []}
-    fresh = contacted = 0
+                "contacted": None, "held": None, "freshness_held": None, "skipped": None,
+                "target": TARGET, "deficit": None, "oldest_queued_hours": None, "fresh_keys": []}
+    rows = _rows(doc)
+    skip_rules = list(doc.get("skip") or ()) if isinstance(doc, Mapping) else []
+    hold_rules = list(doc.get("hold") or ()) if isinstance(doc, Mapping) else []
+    alt_rules = list(doc.get("use_alternates") or ()) if isinstance(doc, Mapping) else []
+    doc_freshness = doc.get("document_freshness") if isinstance(doc, Mapping) and isinstance(doc.get("document_freshness"), Mapping) else {}
+    required_day = str(doc.get("freshness_required_on") or "") if isinstance(doc, Mapping) else ""
+    max_age_h = _freshness_max_age_hours()
+    sent_ids, sent_emails, suppressed = _load_sender_history(path)
+    fresh = contacted = held = freshness_held = skipped = 0
     fresh_keys: set[str] = set()
     oldest: datetime | None = None
     for row in rows:
         status = str(row.get("status") or "").strip().lower()
-        if status in DEAD_STATUSES:
+        rid = str(row.get("id") or "").strip()
+        recipient = str(row.get("to") or row.get("email") or row.get("phone") or "").strip()
+        addr = str(row.get("to") or row.get("email") or "").strip().casefold()
+        if _non_fresh_status(status) or (skip_rules and _matches_rule(row, skip_rules)) or (addr and addr in suppressed):
+            skipped += 1
+            continue
+        if row.get("alternate") and not (alt_rules and _matches_rule(row, alt_rules)):
+            skipped += 1
             continue
         contacted_here = (status in SENT_STATUSES or bool(row.get("sent_at") or row.get("contacted_at")
-                                                          or row.get("last_contacted_at") or row.get("message_id")))
+                                                          or row.get("last_contacted_at") or row.get("message_id"))
+                          or (rid and rid in sent_ids) or (addr and addr in sent_emails))
         if contacted_here:
             contacted += 1
             continue
-        if not str(row.get("to") or row.get("email") or row.get("phone") or "").strip():
+        if not recipient:
             continue
+        if row.get("held") or row.get("hand_only") or (hold_rules and _matches_rule(row, hold_rules)):
+            held += 1
+            continue
+        if row.get("freshness_hold"):
+            freshness_held += 1
+            continue
+        if required_day:
+            checked_raw = row.get("freshness_checked") or row.get("source_observed_at")
+            if not checked_raw and doc_freshness and row.get("street") and row.get("state"):
+                try:
+                    from engine.deal_ledger import identifier
+                    checked_raw = (doc_freshness.get(identifier(str(row["street"]), str(row["state"]))) or {}).get("freshness_checked")
+                except Exception:                                       # noqa: BLE001 - fail closed into freshness_held
+                    checked_raw = None
+            checked = _parse(checked_raw)
+            if max_age_h > 0:
+                if not checked or (now - checked) > timedelta(hours=max_age_h):
+                    freshness_held += 1
+                    continue
+            elif not checked or checked.date().isoformat() < required_day:
+                freshness_held += 1
+                continue
         fresh += 1
         if key := _contact_key(row):
             fresh_keys.add(key)
@@ -99,7 +193,8 @@ def inventory(path: Path | None = None, *, now: datetime | None = None) -> dict[
         if added and (oldest is None or added < oldest):
             oldest = added
     return {"path": str(path), "readable": True, "known": True, "total": len(rows), "fresh": fresh,
-            "contacted": contacted, "target": TARGET, "deficit": max(0, TARGET - fresh),
+            "contacted": contacted, "held": held, "freshness_held": freshness_held, "skipped": skipped,
+            "target": TARGET, "deficit": max(0, TARGET - fresh),
             "oldest_queued_hours": round((now - oldest).total_seconds() / 3600, 1) if oldest else None,
             "fresh_keys": sorted(fresh_keys)}
 

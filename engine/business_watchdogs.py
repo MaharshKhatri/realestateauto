@@ -107,22 +107,84 @@ def evaluate(snapshot: Mapping[str, Any], now: datetime | None = None) -> list[d
 
 
 def _sms_provider_sends(now: datetime) -> int | None:
+    """Count distinct provider-accepted/delivered outbound SMS in the last 24h across real ledger tables.
+
+    Checks `desk_sms` (active campaign sender), `outbound` (SMSGateway ledger) and `outbox` (queued/legacy table),
+    deduplicating by provider message ID and excluding any ID whose receipt failed delivery. Returns None when the
+    database is missing/unreadable or contains none of those tables (unknown, never zero).
+    """
     from engine import sms_transport
     path = Path(sms_transport.root()) / "sms_compliance.db"
     if not path.exists():
         return None
     con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     try:
-        cols = {r[1] for r in con.execute("PRAGMA table_info(outbox)")}
-        if not cols:
+        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not (tables & {"desk_sms", "outbound", "outbox"}):
             return None
-        stamp = "updated_at" if "updated_at" in cols else ("created_at" if "created_at" in cols else "")
-        if not stamp:
+        since_dt = now - timedelta(hours=24)
+        since_iso = since_dt.isoformat()
+        since_ts = since_dt.timestamp()
+        marks = ",".join("?" for _ in DELIVERED_STATUSES)
+        statuses = tuple(sorted(DELIVERED_STATUSES))
+        failed_ids: set[str] = set()
+        if "desk_sms_receipt" in tables:
+            rcols = {r[1] for r in con.execute("PRAGMA table_info(desk_sms_receipt)")}
+            if {"provider_id", "status"} <= rcols:
+                for (pid,) in con.execute(
+                    "SELECT DISTINCT provider_id FROM desk_sms_receipt "
+                    "WHERE status IN ('sending_failed','delivery_failed','failed') AND COALESCE(provider_id,'')!=''"
+                ):
+                    failed_ids.add(str(pid))
+        seen_ids: set[str] = set()
+        anon_count = 0
+        saw_source = False
+        if "desk_sms" in tables:
+            dcols = {r[1] for r in con.execute("PRAGMA table_info(desk_sms)")}
+            if {"status", "at", "provider_id"} <= dcols:
+                saw_source = True
+                for (pid,) in con.execute(
+                    f"SELECT provider_id FROM desk_sms WHERE status IN ({marks}) AND at>=? AND COALESCE(provider_id,'')!=''",
+                    (*statuses, since_ts),
+                ):
+                    if str(pid) not in failed_ids:
+                        seen_ids.add(str(pid))
+        if "outbound" in tables:
+            ocols = {r[1] for r in con.execute("PRAGMA table_info(outbound)")}
+            stamp = "updated_at" if "updated_at" in ocols else ("created_at" if "created_at" in ocols else "")
+            if stamp and {"status", "provider_message_id"} <= ocols:
+                saw_source = True
+                for (pid,) in con.execute(
+                    f"SELECT provider_message_id FROM outbound WHERE status IN ({marks}) AND {stamp}>=? "
+                    "AND COALESCE(provider_message_id,'')!=''",
+                    (*statuses, since_iso),
+                ):
+                    if str(pid) not in failed_ids:
+                        seen_ids.add(str(pid))
+        if "outbox" in tables:
+            cols = {r[1] for r in con.execute("PRAGMA table_info(outbox)")}
+            stamp = "updated_at" if "updated_at" in cols else ("created_at" if "created_at" in cols else "")
+            if stamp and "status" in cols:
+                saw_source = True
+                if "provider_message_id" in cols:
+                    for (pid,) in con.execute(
+                        f"SELECT provider_message_id FROM outbox WHERE status IN ({marks}) AND {stamp}>=?",
+                        (*statuses, since_iso),
+                    ):
+                        if pid:
+                            if str(pid) not in failed_ids:
+                                seen_ids.add(str(pid))
+                        else:
+                            anon_count += 1
+                else:
+                    row = con.execute(
+                        f"SELECT COUNT(*) FROM outbox WHERE status IN ({marks}) AND {stamp}>=?",
+                        (*statuses, since_iso),
+                    ).fetchone()
+                    anon_count += int(row[0] if row else 0)
+        if not saw_source:
             return None
-        since = (now - timedelta(hours=24)).isoformat()
-        row = con.execute(f"SELECT COUNT(*) FROM outbox WHERE status IN ({','.join('?' for _ in DELIVERED_STATUSES)}) "
-                          f"AND {stamp}>=?", (*sorted(DELIVERED_STATUSES), since)).fetchone()
-        return int(row[0] if row else 0)
+        return len(seen_ids) + anon_count
     except sqlite3.Error:
         return None
     finally:
