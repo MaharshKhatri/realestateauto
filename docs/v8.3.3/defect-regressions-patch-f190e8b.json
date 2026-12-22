@@ -1,0 +1,74 @@
+{
+  "schema": "realestateauto.v833.defect-regressions.v1",
+  "offline": true,
+  "commit": "f190e8ba7494f101cd31429c252af965f3011ee2",
+  "checks": [
+    {
+      "id": "V833-01",
+      "title": "STOP during SMTP login is not rechecked by the national sender",
+      "boundary": "national SMTP send_smtp",
+      "provider": "SMTP",
+      "regression_test": "tests/test_v833_release_audit.py::test_national_smtp_rechecks_stop_after_login_before_sending",
+      "result": "FIXED",
+      "detail": "blocked before provider acceptance (DispatchBlocked)"
+    },
+    {
+      "id": "V833-02",
+      "title": "STOP during SMTP login is not rechecked by the pooled sender",
+      "boundary": "sender_pool smtp_send",
+      "provider": "SMTP",
+      "regression_test": "tests/test_v833_release_audit.py::test_sender_pool_rechecks_stop_after_login_before_sending",
+      "result": "FIXED",
+      "detail": "blocked before provider acceptance (OutboundBlocked)"
+    },
+    {
+      "id": "V833-03",
+      "title": "SMS fallback is called after STOP arrives during primary failure",
+      "boundary": "SMSGateway primary and fallback provider calls",
+      "provider": "SMS",
+      "regression_test": "tests/test_v833_release_audit.py::test_sms_fallback_is_not_called_after_stop_arrives_during_primary_failure",
+      "result": "FIXED",
+      "detail": "blocked before fallback provider acceptance"
+    },
+    {
+      "id": "V833-04",
+      "title": "An older reinstatement clearance erases a newer cancellation",
+      "boundary": "contract_state withdrawal reason",
+      "provider": "none",
+      "regression_test": "tests/test_v833_release_audit.py::test_an_older_reinstatement_review_cannot_clear_a_newer_cancellation",
+      "result": "FIXED",
+      "detail": "newer cancellation remained withdrawn with refund pending"
+    },
+    {
+      "id": "V833-05",
+      "title": "An unreadable queue age is treated as healthy by the watchdog",
+      "boundary": "business_watchdogs queue age",
+      "provider": "none",
+      "regression_test": "tests/test_v833_release_audit.py::test_an_explicitly_unreadable_queue_age_is_an_unknown_finding_not_a_pass",
+      "result": "FIXED",
+      "detail": "unknown queue age reported as unknown"
+    },
+    {
+      "id": "V833-06",
+      "title": "An unreadable pending-approval age is treated as healthy by the watchdog",
+      "boundary": "business_watchdogs approval age",
+      "provider": "none",
+      "regression_test": "tests/test_v833_release_audit.py::test_pending_approvals_with_an_unreadable_age_are_not_reported_healthy",
+      "result": "FIXED",
+      "detail": "unknown approval age reported as unknown"
+    },
+    {
+      "id": "V833-07",
+      "title": "An unreadable seller ledger with a cold cache makes the seller-side lock fail open",
+      "boundary": "send_lockdown seller-side e-mail and SMS gate",
+      "provider": "SMTP and SMS",
+      "regression_test": "tests/test_v833_release_audit.py::test_an_unreadable_seller_ledger_fails_closed_instead_of_becoming_empty",
+      "result": "FIXED",
+      "detail": "unreadable seller ledger refused the automated send"
+    }
+  ],
+  "fixed": 7,
+  "present": 0,
+  "errors": 0,
+  "verdict": "PASS"
+}

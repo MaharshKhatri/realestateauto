@@ -1,0 +1,94 @@
+{
+  "commit": "f190e8ba7494f101cd31429c252af965f3011ee2",
+  "offline": true,
+  "checks": [
+    {
+      "check": "national_email_stop_at_provider_boundary",
+      "result": "PASS",
+      "detail": "blocked before provider acceptance (DispatchBlocked)"
+    },
+    {
+      "check": "sender_pool_email_stop_at_provider_boundary",
+      "result": "PASS",
+      "detail": "blocked before provider acceptance (OutboundBlocked)"
+    },
+    {
+      "check": "sms_fallback_stop_at_provider_boundary",
+      "result": "PASS",
+      "detail": "blocked before fallback provider acceptance"
+    },
+    {
+      "check": "newer_cancellation_beats_older_clearance",
+      "result": "PASS",
+      "detail": "newer cancellation remained withdrawn with refund pending"
+    },
+    {
+      "check": "watchdog_unknown_queue_age",
+      "result": "PASS",
+      "detail": "unknown queue age reported as unknown"
+    },
+    {
+      "check": "watchdog_unknown_approval_age",
+      "result": "PASS",
+      "detail": "unknown approval age reported as unknown"
+    },
+    {
+      "check": "hamilton_withdrawn_refund_pending",
+      "result": "PASS",
+      "detail": "withdrawn / refund pending; unsupported acceptance labels removed"
+    },
+    {
+      "check": "unknown_inventory_unhealthy",
+      "result": "PASS",
+      "detail": "unreadable inventory stayed unknown and unhealthy"
+    },
+    {
+      "check": "draft_never_answers",
+      "result": "PASS",
+      "detail": "a draft did not answer the inbound"
+    },
+    {
+      "check": "ambiguous_suppresses_duplicate",
+      "result": "PASS",
+      "detail": "ambiguous evidence suppressed a duplicate dispatch"
+    },
+    {
+      "check": "cavalier_no_offer_no_acceptance",
+      "result": "PASS",
+      "detail": "no offer on record: conversational text created no acceptance"
+    },
+    {
+      "check": "unqualified_buyer_no_funding",
+      "result": "PASS",
+      "detail": "unqualified buyer text created no funding evidence"
+    },
+    {
+      "check": "runner_hooks_registered",
+      "result": "PASS",
+      "detail": "28 hook modules, 30 scheduled hooks, no registration issues"
+    },
+    {
+      "check": "gate_fails_closed",
+      "result": "PASS",
+      "detail": "unreadable gate dependency refused the send"
+    },
+    {
+      "check": "seller_ledger_unreadable_fails_closed",
+      "result": "PASS",
+      "detail": "unreadable seller ledger refused the automated send"
+    },
+    {
+      "check": "contract_evidence_preserved",
+      "result": "PASS",
+      "detail": "contract URL preserved while marketing/state was withdrawn"
+    },
+    {
+      "check": "withdrawal_requires_evidence",
+      "result": "PASS",
+      "detail": "a cancellation event without evidence changed nothing"
+    }
+  ],
+  "passed": 17,
+  "failed": 0,
+  "verdict": "PASS"
+}

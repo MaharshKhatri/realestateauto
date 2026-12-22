@@ -1595,9 +1595,11 @@ def send_smtp(msg: Any, account: Account | None = None) -> None:
         channel.refuse_voice_relay(msg)                            # v5.8: texts go through Telnyx only, never a Google Voice relay
         load_dotenv()
         from engine import outbound_authorization, send_lockdown   # v8.3.2: one final authorization gate at the transport
+        operator = send_lockdown.operator_active()
+        primary = account is None or bool(getattr(account, "primary", False))
+        purpose = "notice" if operator else "email"
         decision = outbound_authorization.authorize_email(
-            msg, primary=account is None or bool(getattr(account, "primary", False)),
-            purpose="notice" if send_lockdown.operator_active() else "email", operator=send_lockdown.operator_active())
+            msg, primary=primary, purpose=purpose, operator=operator)
         if not decision.allowed:
             exc = DispatchBlocked(decision.reason)
             exc.smtp_phase = "connect"                             # type: ignore[attr-defined]
@@ -1615,6 +1617,12 @@ def send_smtp(msg: Any, account: Account | None = None) -> None:
             check = getattr(_PRE_DISPATCH, "check", None)
             if check:
                 check()
+            # Sign-in can take long enough for a STOP to arrive. Re-run the same final authorization at the provider
+            # boundary; a decision made before login is not evidence that the recipient may still be contacted.
+            decision = outbound_authorization.authorize_email(
+                msg, primary=primary, purpose=purpose, operator=operator)
+            if not decision.allowed:
+                raise DispatchBlocked(decision.reason)
             smtp.send_message(msg)
         finally:
             if smtp is not None:

@@ -494,8 +494,16 @@ def smtp_send(msg: Any, acct: Account, connect: Any, *, session: Session | None 
         try:
             with connect() as smtp:
                 smtp.login(acct.user, acct.password)
+                # A STOP can land while the mailbox is signing in. The same final gate must run again against the
+                # message at the provider boundary, not only before the connection was opened.
+                decision = outbound_authorization.authorize_email(
+                    msg, primary=bool(getattr(acct, "primary", False)), purpose="legacy")
+                if not decision.allowed:
+                    raise outbound_authorization.OutboundBlocked(decision.reason)
                 smtp.send_message(msg)
             return acct
+        except outbound_authorization.OutboundBlocked:
+            raise                                                 # a final refusal is not a transport failover
         except Exception as exc:                                  # noqa: BLE001 - classified below, then re-raised
             def charge(s: Session) -> Failover:
                 return on_error(s, acct, exc, kind=kind, thread_sender=thread_sender, now=now, tried=tried)
