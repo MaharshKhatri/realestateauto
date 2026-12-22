@@ -128,6 +128,7 @@ def test_auto_negotiator_street_suffix_normalization_blocks_withdrawn_deal_for_g
         },
     }
     monkeypatch.setattr(deal_ledger, "doc", lambda: {"deals": {withdrawn["id"]: withdrawn}})
+    monkeypatch.setattr(an, "check_reply", lambda *a, **k: an.ReplyResult(True))
     monkeypatch.setattr(an, "already_answered", lambda *a, **k: "")
     monkeypatch.setattr(an, "build_reply_message", lambda *a, **k: (SimpleNamespace(get_all=lambda *x: []), "<m1@test>"))
     monkeypatch.setattr(send_lockdown, "operator_active", lambda: False)
@@ -137,12 +138,12 @@ def test_auto_negotiator_street_suffix_normalization_blocks_withdrawn_deal_for_g
         send=lambda *a, **k: sent.append(1),
     )
     inb = SimpleNamespace(
-        mailbox="pool5", sender="buyer@example.com", subject="Re: 17 Oak Avenue",
+        mailbox="pool5", sender="buyer@example.com", sender_name="", subject="Re: 17 Oak Avenue",
         message_id="<in1@test>", date=NOW, text="Still available?", folder="inbox", uid=1, references=[],
     )
     res = an.send_reply(
         inb, "Checking on this for you.", io=fake_io, st={}, idx=SimpleNamespace(), now=NOW,
-        auto=True, rec={"street": "17 Oak Avenue", "state": "OH"}, state="OH",
+        auto=True, rec_override={"street": "17 Oak Avenue", "state": "OH"}, state="OH",
     )
     assert not res.ok and not sent
     assert any("withdrawn" in p.lower() for p in res.problems)
