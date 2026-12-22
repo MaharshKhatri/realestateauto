@@ -1866,8 +1866,32 @@ def send_reply(inb: Inbound, body: str, *, io: Any, st: dict[str, Any], idx: Thr
     if rec and rec.get("street"):
         from engine import deal_ledger
         try:
+            deals_map = deal_ledger.doc().get("deals") or {}
             deal_key = deal_ledger.identifier(street_of(rec, inb), state or rec.get("state") or "")
-            deal_for_gate = (deal_ledger.doc().get("deals") or {}).get(deal_key)
+            deal_for_gate = deals_map.get(deal_key)
+            if deal_for_gate is None:
+                for cand_id in (rec.get("deal_id"), rec.get("id")):
+                    if cand_id and cand_id in deals_map:
+                        deal_for_gate = deals_map[cand_id]
+                        break
+            if deal_for_gate is None:
+                def _norm_st(s: str) -> str:
+                    s = re.sub(r"[^a-z0-9 ]+", " ", str(s or "").lower())
+                    repl = {"avenue": "ave", "street": "st", "drive": "dr", "road": "rd", "lane": "ln",
+                            "court": "ct", "boulevard": "blvd", "circle": "cir", "place": "pl",
+                            "north": "n", "south": "s", "east": "e", "west": "w"}
+                    return "".join(repl.get(tok, tok) for tok in s.split())
+                want_st = _norm_st(street_of(rec, inb))
+                want_state = str(state or rec.get("state") or "").strip().lower()
+                if want_st:
+                    for cand in deals_map.values():
+                        if not isinstance(cand, dict):
+                            continue
+                        if want_state and str(cand.get("state") or "").strip().lower() != want_state:
+                            continue
+                        if _norm_st(cand.get("street") or cand.get("address") or "") == want_st:
+                            deal_for_gate = cand
+                            break
         except Exception as exc:                                   # noqa: BLE001 - unreadable deal evidence refuses the send
             deal_error = f"deal safety evidence is unavailable ({type(exc).__name__}): refusing (fail closed)"
     if deal_error:

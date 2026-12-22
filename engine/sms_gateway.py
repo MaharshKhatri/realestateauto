@@ -1880,8 +1880,11 @@ class SMSGateway:
         manual = bool(send_lockdown.operator_active() or sms_approval.operator_key(key))
         decision = outbound_authorization.authorize_sms(
             contact.phone, key=key, body=body, deal=deal,
-            purpose="notice" if manual else "automatic_reply", operator=manual)
+            purpose="notice" if manual else "automatic_reply", operator=manual,
+            state_dir=self.config.state_dir)
         if not decision.allowed:
+            if decision.code == "suppressed":
+                raise SMSSuppressed(decision.reason)
             if decision.code == "unverified_copy":
                 raise SMSUnverifiedCopy(decision.reason)
             raise SMSSellerLocked(decision.reason)
