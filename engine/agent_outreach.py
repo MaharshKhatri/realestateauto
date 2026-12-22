@@ -1141,8 +1141,16 @@ def deliver(packet: AgentPacket, *, session: Session, now: datetime | None = Non
             with (smtp_factory or smtp_connection)() as smtp:
                 phase = "login"
                 smtp.login(user, password)
+                # The pre-connection decision is stale once sign-in has taken time: re-run the final gate at the
+                # provider boundary so a STOP or lock that arrived during login still stops the message.
+                final = outbound_authorization.authorize_email(
+                    msg, primary=bool(getattr(acct, "primary", False)), purpose="legacy")
+                if not final.allowed:
+                    raise outbound_authorization.OutboundBlocked(final.reason)
                 phase = "send"
                 smtp.send_message(msg)
+        except outbound_authorization.OutboundBlocked:
+            raise                          # a final refusal is not a transport failure or a mailbox strike
         except Exception as exc:           # noqa: BLE001 - every Gmail / network failure becomes a plain sentence
             retry = attempt < len(waits) and is_transient(exc)
             log.warning("SMTP send to %s failed: %s: %s%s", packet.agent_email, type(exc).__name__, _redact(str(exc)),

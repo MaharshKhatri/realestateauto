@@ -1896,6 +1896,25 @@ class SMSGateway:
         if number_screen.SCREEN and (why := number_screen.check(self, contact.phone, now, reply=reply_to is not None)):
             raise SMSNonMobile(why)
 
+        def require_provider_authorization() -> None:
+            """Re-decide immediately before a provider call, including STOP written while another attempt was running."""
+            try:
+                if self.ledger.is_suppressed(contact.phone):
+                    raise SMSSuppressed("Recipient is on the global DNC ledger")
+                final = outbound_authorization.authorize_sms(
+                    contact.phone, key=key, body=body, deal=deal,
+                    purpose="notice" if manual else "automatic_reply", operator=manual,
+                    state_dir=self.config.state_dir)
+                if not final.allowed:
+                    if final.code == "suppressed":
+                        raise SMSSuppressed(final.reason)
+                    if final.code == "unverified_copy":
+                        raise SMSUnverifiedCopy(final.reason)
+                    raise SMSSellerLocked(final.reason)
+            except (SMSSuppressed, SMSUnverifiedCopy, SMSSellerLocked) as exc:
+                self.ledger.mark_outbound(key, status="failed", error=str(exc), now=now)
+                raise
+
         try:
             reservation = self.ledger.reserve_outbound(
                 idempotency_key=key,
@@ -1946,6 +1965,7 @@ class SMSGateway:
             raise SMSSuppressed("Recipient is on the global DNC ledger")
         try:
             if self.primary is not None:
+                require_provider_authorization()
                 result = self.primary.send_sms(
                     to=contact.phone,
                     from_number=sender,
@@ -1954,6 +1974,7 @@ class SMSGateway:
                 )
             else:
                 assert self.fallback is not None
+                require_provider_authorization()
                 result = self.fallback.send_sms(
                     to=contact.phone,
                     from_number=sender,
@@ -1985,6 +2006,7 @@ class SMSGateway:
                 )
                 raise
             try:
+                require_provider_authorization()
                 result = self.fallback.send_sms(
                     to=contact.phone,
                     from_number=sender,

@@ -79,15 +79,21 @@ def evaluate(snapshot: Mapping[str, Any], now: datetime | None = None) -> list[d
                            f"unanswered inbound count is {unanswered}; count file age {age} min"))
 
     age = snapshot.get("queue_age_hours")
-    if age is not None and float(age) > QUEUE_AGE_MAX_HOURS:
-        out.append(finding("queue_age", "warning", float(age), QUEUE_AGE_MAX_HOURS,
-                           "oldest unsent lead is older than the freshness window"))
+    if "queue_age_hours" in snapshot:
+        if age is None:
+            out.append(finding("queue_age", "unknown", None, QUEUE_AGE_MAX_HOURS, "queue age unreadable"))
+        elif float(age) > QUEUE_AGE_MAX_HOURS:
+            out.append(finding("queue_age", "warning", float(age), QUEUE_AGE_MAX_HOURS,
+                               "oldest unsent lead is older than the freshness window"))
 
     pending = snapshot.get("pending_approvals")
     old = snapshot.get("oldest_approval_hours")
     if pending is None:
         out.append(finding("approval_age", "unknown", None, APPROVAL_MAX_HOURS, "approval queue unreadable"))
-    elif int(pending) > 0 and old is not None and float(old) > APPROVAL_MAX_HOURS:
+    elif int(pending) > 0 and old is None:
+        out.append(finding("approval_age", "unknown", None, APPROVAL_MAX_HOURS,
+                           f"{pending} approvals pending; oldest age unreadable"))
+    elif int(pending) > 0 and float(old) > APPROVAL_MAX_HOURS:
         out.append(finding("approval_age", "critical" if float(old) >= 8 else "warning", float(old), APPROVAL_MAX_HOURS,
                            f"{pending} approvals pending; oldest is {old} hours old"))
 
@@ -309,10 +315,21 @@ def run(now: datetime | None = None, *, dry: bool = False) -> dict[str, Any]:
     state = desk_state.read(state_path, {})
     active, events = reconcile_state(state, findings)
     out["events"] = events
+    severities = {str(item.get("severity") or "") for item in findings if isinstance(item, Mapping)}
+    overall = ("critical" if "critical" in severities else "unknown" if "unknown" in severities
+               else "warning" if severities else "ok")
+    stamp = now.isoformat()
+    state.update(
+        active=active,
+        checked_at=stamp,
+        updated_at=stamp,
+        status=overall,
+        findings=[dict(f) for f in findings if isinstance(f, Mapping)],
+        snapshot=dict(snap),
+    )
+    state.pop("signature", None)
     if not events:
-        if state.get("active") != active:
-            state.update(active=active, updated_at=now.isoformat())
-            desk_state.atomic(state_path, json.dumps(state, ensure_ascii=False, indent=1) + "\n")
+        desk_state.atomic(state_path, json.dumps(state, ensure_ascii=False, indent=1) + "\n")
         return out
     lines: list[str] = []
     for event in events:
@@ -326,8 +343,7 @@ def run(now: datetime | None = None, *, dry: bool = False) -> dict[str, Any]:
     desk_alerts.emit("BUSINESS-WATCH", f"{len(events)} outcome change(s)",
                      "Independent business-outcome watchdog. These are measured from provider/queue state, not from process liveness.\n\n"
                      + "\n".join(lines) + "\n\nNo outreach, approval or mode was changed by this check.\n")
-    state.update(active=active, updated_at=now.isoformat(), last_alert_at=now.isoformat(), last_events=events[-20:])
-    state.pop("signature", None)
+    state.update(last_alert_at=stamp, last_events=events[-20:])
     desk_state.atomic(state_path, json.dumps(state, ensure_ascii=False, indent=1) + "\n")
     out["alerted"] = True
     return out

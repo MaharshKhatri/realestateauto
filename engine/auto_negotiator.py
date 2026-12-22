@@ -280,10 +280,15 @@ _NO_ASSIGN = re.compile(r"(?i)\b(?:no assign\w*|assignments?|wholesal\w*|double[
 _POF = re.compile(r"(?i)\b(?:proof of funds|pof|emd|earnest|deposit|pre-?approv\w*|lender letter|bank statement|funds|financing)\b")
 # v8.2.17: a title company's or agent's paperwork about a release / refund / escrow is administration, not a proof-of-funds ask: mutual release,
 # escrow instructions, disbursement, EMD refund steps, the title file. The operator answers it (never automated: it touches a contract and money).
-_TITLE_ADMIN = re.compile(r"(?i)\b(?:mutual release|release (?:form|of (?:earnest|escrow|deposit|contract))|cancellation (?:form|notice|addendum)|"
+_TITLE_ADMIN = re.compile(r"(?i)\b(?:mutual release|release (?:form|of (?:any )?(?:earnest|escrow|deposit|contract|emd))|cancellation (?:form|notice|addendum)|"
+                          r"signed termination|refund status|duplicate emails?|"
                           r"escrow (?:instructions?|agreement|acceptance|receipt|officer|agent)|disburs\w*|(?:emd|earnest money|deposit) (?:refund|release|return)|"
                           r"refund (?:of )?(?:the )?(?:emd|earnest|deposit)|title (?:file|order|commitment|search|opened|officer|processor)|closing (?:file|instructions)|"
                           r"wire instructions|settlement statement|alta|hud-?1|closing disclosure)\b")
+_INCOMING_JV_PITCH = re.compile(r"(?i)\b(?:proposed jv terms|please share your (?:exact )?(?:\w+ )?buy box|your usa entity signs|"
+                                r"no fee is due if nothing closes|private seller details wait for a written jv)\b")
+_RELEASE_REFUND_PRIORITY = re.compile(r"(?i)\b(?:signed termination|release of (?:any )?(?:emd|earnest|escrow|deposit|contract)|"
+                                      r"refund status|mutual release|(?:emd|earnest money|deposit) (?:refund|release|return)|duplicate emails?)\b")
 _POF_EXPLICIT = re.compile(r"(?i)\b(?:proof of funds|pof|bank statement|lender letter|pre-?approv\w*)\b")
 TITLE_ADMIN_SPLIT = True
 _TITLE = re.compile(r"(?i)\b(?:liens?|title (?:issue|problem|defect|company)|probate|foreclos\w*|short sale|bankruptcy|judgment|encumbr\w*|tax sale|quiet title|cloud)\b")
@@ -379,7 +384,10 @@ def classify(inb: Inbound, *, track: str = "deal", state: str | None = None, sta
     if _OPT_WORDS.search(stopish) or na_is_opt_out(stopish) or deal_ledger.HOSTILE.search(stopish):
         hit("OPT_OUT", "opt-out / hostility / hard pass words")
     if track == "partner":
-        hit("BUYER_REPLY", "reply from a buyer / partner (Track 1)")
+        if _INCOMING_JV_PITCH.search(core):
+            hit("AMBIGUOUS", "incoming JV pitch asking for our buy box: operator reviews (not a Track 1 buyer reply)")
+        else:
+            hit("BUYER_REPLY", "reply from a buyer / partner (Track 1)")
     conditional = re.sub(r"(?:need(?:s)? (?:to be )?|must be |wants? (?:it )?)?under contract before[^.!?]*|(?:walkthrough|showing) before (?:a |the )?contract", "", core, flags=re.I)
     from engine import hot_reply_alerts as _hra                          # v7.4: "after we have an accepted offer" is a condition, not a contract
     conditional = _hra.strip_conditional_accept(conditional)
@@ -425,6 +433,8 @@ def classify(inb: Inbound, *, track: str = "deal", state: str | None = None, sta
     order = {"OPT_OUT": 0, "BUYER_REPLY": 1, "UNDER_CONTRACT": 2, "NO_ASSIGNMENTS": 3, "TITLE_ADMIN": 3.5, "POF_REQUEST": 4, "TITLE_LIEN": 5, "PRICE_REQUEST": 6, "PRICE_FLOOR": 7, "ATTACHMENT_RECEIVED": 8,
              "STATE_HOLD": 9, "SPAM_FOLDER": 10, "AMBIGUOUS": 11}
     scenario = sorted((s for s, _ in iron), key=lambda s: order.get(s, 99))[0]
+    if scenario == "UNDER_CONTRACT" and title_admin and _RELEASE_REFUND_PRIORITY.search(core):
+        scenario = "TITLE_ADMIN"
     if scenario in ("STATE_HOLD", "SPAM_FOLDER", "AMBIGUOUS") and any(s in order and order[s] < 9 for s, _ in iron):
         scenario = sorted((s for s, _ in iron if order[s] < 9), key=lambda s: order[s])[0]
     return Verdict(scenario, False, list(dict.fromkeys(reasons)), core)
