@@ -300,3 +300,31 @@ def test_property_buyer_matcher_bj_duplex_dscr_and_missing_inputs():
     old_yr = pbm.evaluate_match({"city": "Columbus", "state": "OH", "zip": "43204", "year_built": 1925}, alesi)
     assert old_yr["status"] == "no_match"
     assert "year_built:1925<1941" in old_yr["disqualifiers"]
+
+
+def test_listing_waterfall_sold_parser_and_geocode_address_key(monkeypatch):
+    from engine import listing_waterfall as lw, public_data_enricher as pde
+
+    md = (
+        "SOLD NOV 18, 2026\n$200,000Last sold price\n4 beds2.5 baths2,810sq ft\n"
+        "[4031 Pasadena St, Detroit, MI 48238](https://www.redfin.com/MI/Detroit/4031-Pasadena-St-48238/home/59336289)\n"
+        "SOLD OCT 30, 2026\n$170,000Last sold price\n3 beds2 baths1,862sq ft\n"
+        "[3210 Glendale St, Detroit, MI 48238](https://www.redfin.com/MI/Detroit/3210-Glendale-St-48238/home/59849515)\n"
+    )
+    rows = lw._parse_redfin_sold_markdown(md, "48238")
+    assert len(rows) == 2
+    assert rows[0]["sqft"] == 2810.0 and rows[0]["sold_price"] == 200000.0
+    assert rows[1]["sqft"] == 1862.0 and rows[1]["sold_price"] == 170000.0
+
+    seen = []
+
+    def fake_geocode_batch(batch):
+        seen.extend(batch)
+        return {str(i): {"lat": 42.39, "lon": -83.13} for i, *_ in batch}
+
+    monkeypatch.setattr(pde, "geocode_batch", fake_geocode_batch)
+    out = lw._attach_geocode(rows)
+    assert seen[0][1] == "4031 Pasadena St"
+    assert seen[1][1] == "3210 Glendale St"
+    assert all(r["lat"] == 42.39 and r["lon"] == -83.13 for r in out)
+

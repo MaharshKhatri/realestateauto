@@ -409,7 +409,8 @@ def _attach_geocode(cands: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return cands
     try:
         from engine import public_data_enricher as pde
-        rows = [(i, c.get("street", ""), c.get("city", ""), c.get("state", ""), c.get("zip", "")) for i, c in enumerate(need)]
+        # Active listings use "street", sold comps use "address": pass whichever is populated.
+        rows = [(i, c.get("street") or c.get("address") or "", c.get("city", ""), c.get("state", ""), c.get("zip", "")) for i, c in enumerate(need)]
         res = pde.geocode_batch(rows)
         for i, c in enumerate(need):
             g = res.get(str(i)) or res.get(i)
@@ -448,15 +449,17 @@ def _parse_redfin_sold_markdown(md: str, zip_code: str) -> list[dict[str, Any]]:
         street, city, state, zip5 = _split_address_label(label)
         if not street or zip5 != zip_code:
             continue
-        start = max(0, m.start() - 1000)
-        end = matches[i + 1].start() if i + 1 < len(matches) else min(len(md), m.end() + 250)
+        # Redfin search cards put sold date, price, and sqft BEFORE the address link; slice from the previous link.
+        start = matches[i - 1].end() if i > 0 else max(0, m.start() - 1000)
+        end = min(len(md), m.end() + 80)
         chunk = md[start:end]
-        sold_m = list(_SOLD_DATE_RE.finditer(chunk[:m.start() - start + 40]))
+        before_link = chunk[:m.start() - start]
+        sold_m = list(_SOLD_DATE_RE.finditer(before_link))
         sold_date = _parse_sold_date(sold_m[-1].group(1)) if sold_m else None
-        price_m = list(_PRICE_RE.finditer(chunk[:m.start() - start + 80]))
+        price_m = list(_PRICE_RE.finditer(before_link))
         price = fls._num(price_m[-1].group(1)) if price_m else None
-        sqft_m = _SQFT_RE.search(chunk)
-        sqft = fls._num(sqft_m.group(1)) if sqft_m else None
+        sqft_m = list(_SQFT_RE.finditer(before_link))
+        sqft = fls._num(sqft_m[-1].group(1)) if sqft_m else None
         if not (sold_date and price and sqft):
             continue
         ptype = "multi_family" if re.search(r"(?i)\b(?:duplex|triplex|fourplex|multi[- ]?family|2[- ]family)\b", chunk) else "single_family"
