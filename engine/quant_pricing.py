@@ -728,15 +728,15 @@ PILOT_KNOBS: dict[str, tuple[float, float, float, bool]] = {
     "funding.fallback_fee_pct": (0.015, 0, 0.2, True),
     "budgets.apify_usd_month": (4.50, 0, 1e4, True),
     "budgets.hunter_searches_month": (45, 0, 1e6, True),
-    "budgets.serper_queries_month": (300, 0, 1e6, True),
+    "budgets.serper_queries_month": (1200, 0, 1e6, True),
     "budgets.rentcast_calls_month": (45, 0, 1e6, True),
     "budgets.rentcast_arv_month": (0, 0, 1e6, True),              # a part of rentcast_calls_month, never more (checked below)
     "budgets.rentcast_listings_month": (0, 0, 1e6, True),         # another part of it (engine/rentcast_supply.py), checked below; 0
                                                                   # while RentCast answers 403 (zero calls until it is reactivated)
     "budgets.rentcast_hot_reply_reserve": (20, 0, 1e6, True),     # calls sourcing always leaves to the hot replies, checked below
-    "budgets.tavily_searches_month": (300, 0, 1e6, True),
+    "budgets.tavily_searches_month": (900, 0, 1e6, True),
     "budgets.jina_requests_month": (150, 0, 1e6, True),
-    "budgets.firecrawl_pages_month": (300, 0, 1e6, True),
+    "budgets.firecrawl_pages_month": (900, 0, 1e6, True),
     "budgets.millionverifier_checks_month": (200, 0, 1e6, True),
     "queue.target_depth": (150, 0, 1e4, True),                    # the floor of the capacity-driven target (free_lead_sourcing.refill_target)
     "queue.capacity_multiple": (2, 0.5, 10, True),                # target = this x the mailboxes' next-day cold capacity ...
