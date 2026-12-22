@@ -51,6 +51,7 @@ def test_sms_provider_sends_reads_desk_sms_and_outbound_deduped_and_excludes_fai
 
 def test_supply_inventory_excludes_held_skipped_stale_and_sent_email_queue_rows(tmp_path, monkeypatch):
     monkeypatch.setenv("FRESHNESS_MAX_AGE_HOURS", "72")
+    monkeypatch.setattr(sc, "TARGET", 1200)
     q = tmp_path / "national_send_queue.json"
     st = tmp_path / "national_send_state.json"
     fresh_ts = (NOW - timedelta(hours=12)).isoformat()
@@ -109,3 +110,39 @@ def test_authorize_sms_enforces_dnc_even_for_operator_and_fails_closed_on_corrup
     (bad_dir / "sms_compliance.db").write_bytes(b"not a sqlite database")
     closed = oa.authorize_sms("+16145550100", key="auto-1", body="Follow up", state_dir=bad_dir)
     assert not closed.allowed and closed.code == "suppressed"
+
+
+def test_auto_negotiator_street_suffix_normalization_blocks_withdrawn_deal_for_gate(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from engine import auto_negotiator as an, deal_ledger, send_lockdown
+
+    withdrawn = {
+        "id": deal_ledger.identifier("17 Oak Ave", "OH"),
+        "street": "17 Oak Ave",
+        "state": "OH",
+        "stage": "UNDER_CONTRACT",
+        "withdrawal_event": {
+            "kind": "cancellation",
+            "at": (NOW - timedelta(days=1)).isoformat(),
+            "evidence_url": "https://example.com/cancel.pdf",
+        },
+    }
+    monkeypatch.setattr(deal_ledger, "doc", lambda: {"deals": {withdrawn["id"]: withdrawn}})
+    monkeypatch.setattr(an, "already_answered", lambda *a, **k: "")
+    monkeypatch.setattr(an, "build_reply_message", lambda *a, **k: (SimpleNamespace(get_all=lambda *x: []), "<m1@test>"))
+    monkeypatch.setattr(send_lockdown, "operator_active", lambda: False)
+    sent = []
+    fake_io = SimpleNamespace(
+        account=lambda m: SimpleNamespace(primary=False, user="pool5@example.com", password="x"),
+        send=lambda *a, **k: sent.append(1),
+    )
+    inb = SimpleNamespace(
+        mailbox="pool5", sender="buyer@example.com", subject="Re: 17 Oak Avenue",
+        message_id="<in1@test>", date=NOW, text="Still available?", folder="inbox", uid=1, references=[],
+    )
+    res = an.send_reply(
+        inb, "Checking on this for you.", io=fake_io, st={}, idx=SimpleNamespace(), now=NOW,
+        auto=True, rec={"street": "17 Oak Avenue", "state": "OH"}, state="OH",
+    )
+    assert not res.ok and not sent
+    assert any("withdrawn" in p.lower() for p in res.problems)
