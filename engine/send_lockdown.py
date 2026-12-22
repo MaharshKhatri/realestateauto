@@ -30,7 +30,7 @@ import time
 from typing import Any, Iterator
 
 _LOCAL = threading.local()
-_CACHE: dict[str, Any] = {"at": 0.0, "set": frozenset()}
+_CACHE: dict[str, Any] = {"at": 0.0, "set": frozenset(), "degraded": False}
 TTL = 60.0
 
 CONTACT_KEY = re.compile(r"^(?:agent|listing_agent|co_agent|co_listing_agent|colisting_agent|seller|title|title_company|escrow|closing)"
@@ -123,8 +123,16 @@ def seller_contacts(*, fresh: bool = False) -> frozenset[str]:
         pass
     if not ok and _CACHE["set"]:
         out |= set(_CACHE["set"])
-    _CACHE.update(at=time.monotonic(), set=frozenset(out))
+    # v8.3.3: an unreadable deal ledger is not an empty seller list.  The cached set is still used, but the gate also marks
+    # the lookup degraded so a cold cache cannot silently turn a seller into a stranger and let an automated send through.
+    _CACHE.update(at=time.monotonic(), set=frozenset(out), degraded=not ok)
     return _CACHE["set"]
+
+
+def seller_side_unreadable() -> bool:
+    """True when the seller-side ledger could not be read (fail closed, never "no sellers")."""
+    seller_contacts()
+    return bool(_CACHE.get("degraded"))
 
 
 def is_seller_side(contact: Any) -> bool:
@@ -132,6 +140,8 @@ def is_seller_side(contact: Any) -> bool:
     if not c:
         return False
     found = seller_contacts()
+    if _CACHE.get("degraded"):
+        return True
     if "@" in c:
         return c in found
     return bool((p := _digits(c)) and p in found)
@@ -193,6 +203,8 @@ def email_block(addrs: list[str], *, primary: bool) -> str:
     if primary and primary_lock():
         return "primary mailbox: automated external sends are locked (operator only)"
     if seller_lock():
+        if seller_side_unreadable():
+            return "seller-side list unreadable: refusing automated send (fail closed)"
         hit = [a for a in outside if is_seller_side(a)]
         if hit:
             return "seller side of a signed deal: automated sends are locked (operator only)"
@@ -231,8 +243,11 @@ def sms_block(phone: Any, key: str = "") -> str:
     """The reason an automated text to this number is refused, "" when it may go. Operator texts (`op-` / `correction-` keys) always go."""
     if operator_active() or str(key or "").startswith(("op-", "correction-")):
         return ""
-    if seller_lock() and is_seller_side(phone):
-        return "seller side of a signed deal: automated texts are locked (operator only)"
+    if seller_lock():
+        if seller_side_unreadable():
+            return "seller-side list unreadable: refusing automated text (fail closed)"
+        if is_seller_side(phone):
+            return "seller side of a signed deal: automated texts are locked (operator only)"
     return hand_reason(phone)
 
 

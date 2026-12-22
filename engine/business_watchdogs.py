@@ -79,15 +79,21 @@ def evaluate(snapshot: Mapping[str, Any], now: datetime | None = None) -> list[d
                            f"unanswered inbound count is {unanswered}; count file age {age} min"))
 
     age = snapshot.get("queue_age_hours")
-    if age is not None and float(age) > QUEUE_AGE_MAX_HOURS:
-        out.append(finding("queue_age", "warning", float(age), QUEUE_AGE_MAX_HOURS,
-                           "oldest unsent lead is older than the freshness window"))
+    if "queue_age_hours" in snapshot:
+        if age is None:
+            out.append(finding("queue_age", "unknown", None, QUEUE_AGE_MAX_HOURS, "queue age unreadable"))
+        elif float(age) > QUEUE_AGE_MAX_HOURS:
+            out.append(finding("queue_age", "warning", float(age), QUEUE_AGE_MAX_HOURS,
+                               "oldest unsent lead is older than the freshness window"))
 
     pending = snapshot.get("pending_approvals")
     old = snapshot.get("oldest_approval_hours")
     if pending is None:
         out.append(finding("approval_age", "unknown", None, APPROVAL_MAX_HOURS, "approval queue unreadable"))
-    elif int(pending) > 0 and old is not None and float(old) > APPROVAL_MAX_HOURS:
+    elif int(pending) > 0 and old is None:
+        out.append(finding("approval_age", "unknown", None, APPROVAL_MAX_HOURS,
+                           f"{pending} approvals pending; oldest age unreadable"))
+    elif int(pending) > 0 and float(old) > APPROVAL_MAX_HOURS:
         out.append(finding("approval_age", "critical" if float(old) >= 8 else "warning", float(old), APPROVAL_MAX_HOURS,
                            f"{pending} approvals pending; oldest is {old} hours old"))
 
