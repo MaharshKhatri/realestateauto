@@ -194,3 +194,16 @@ def test_sent_cache_bypass_and_invalidate_prevent_stale_reads(monkeypatch):
     r3 = io.sent_messages("primary")
     assert len(calls) == 3 and r3[0][2] == "msg-3"
 
+
+def test_excluded_buyer_early_return_does_not_crash_on_capital_stack():
+    for buyer in (
+        {"email": "retired@x.invalid", "retired": True},
+        {"email": "dnc@x.invalid", "do_not_contact": True},
+        {"email": "jv@x.invalid", "role": "jv_wholesaler"},
+        {"email": "nope@x.invalid", "not_buying_in_market": True},
+    ):
+        res = pbm.evaluate_match(PROPERTY, buyer)
+        assert res["status"] == "no_match"
+        assert res["capital_stack"]["complete"] is False
+
+

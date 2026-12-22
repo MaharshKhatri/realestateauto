@@ -243,6 +243,12 @@ def evaluate_match(prop: Mapping[str, Any], buyer: Mapping[str, Any], box: Mappi
     buyer_id = str(buyer.get("email") or buyer.get("phone") or buyer.get("name") or "").strip().lower()
     funding_verified = _buyer_funding_verified(buyer)
 
+    req = _active_req(buyer)
+    costs: dict[str, float] = {}
+    cost_total = 0.0
+    unmodeled_costs: list[str] = list(_COST_FIELDS)
+    all_in_explicit: float | None = None
+
     def result(status: str, *, reasons: list[str] | None = None, disqualifiers: list[str] | None = None,
                missing: list[str] | None = None, dscr: dict[str, Any] | None = None) -> dict[str, Any]:
         return {
@@ -276,7 +282,6 @@ def evaluate_match(prop: Mapping[str, Any], buyer: Mapping[str, Any], box: Mappi
     if buyer.get("not_buying_in_market"):
         return result("no_match", disqualifiers=["explicitly_not_buying_in_market"])
 
-    req = _active_req(buyer)
     reasons: list[str] = []
     disqualifiers: list[str] = []
     missing: list[str] = []
