@@ -146,9 +146,8 @@ def test_auto_negotiator_threadpool_does_not_deadlock_on_11_mailboxes(monkeypatc
     lock = threading.Lock()
 
     class DeadlockProbeIO:
-        pending_cursors = True
-
         def __init__(self):
+            self.pending_cursors = {}
             self.accounts = {a: SimpleNamespace(user=f"{a}@example.invalid", email=f"{a}@example.invalid") for a in accounts}
 
         def own_addresses(self):
