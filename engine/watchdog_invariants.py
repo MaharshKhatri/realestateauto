@@ -124,9 +124,12 @@ def evaluate_hourly_invariants(
                 f"fresh email supply dropped to {days:.2f} days ({sup.get('eligible', '?')} eligible < {MIN_SUPPLY_DAYS}d target); last_refill={reason}",
             ))
 
-    # 4. Persistent business-outcome watchdog check (24/7): a running daemon must not read OK when outcomes stall.
+    # 4. Persistent business-outcome watchdog check (24/7): a running daemon must not read OK when outcomes stall,
+    # and a missing, corrupt, or stale business_watchdogs.json heartbeat must raise an actionable alarm.
     bw_path = base / "state" / "business_watchdogs.json"
-    if bw_path.exists():
+    if not bw_path.exists():
+        problems.append(("watchdog-missing", "business_watchdogs.json missing; business outcome monitoring has no heartbeat"))
+    else:
         try:
             bw = json.loads(bw_path.read_text(encoding="utf-8"))
             if not isinstance(bw, dict):
@@ -139,7 +142,7 @@ def evaluate_hourly_invariants(
                 age_txt = "unreadable" if checked is None else f"{int((now - checked).total_seconds() // 60)}m old"
                 problems.append(("watchdog-stale", f"business_watchdogs.json last checked {age_txt} (>45m limit)"))
             active = bw.get("active") if isinstance(bw.get("active"), dict) else {}
-            for key in ("fresh_leads", "provider_sends", "unanswered", "approval_age"):
+            for key in ("fresh_leads", "provider_sends", "provider_email_sends", "unanswered", "approval_age"):
                 sev = active.get(key)
                 if sev in ("critical", "warning", "unknown"):
                     detail = ""

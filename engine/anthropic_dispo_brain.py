@@ -435,9 +435,43 @@ def remember_buy_box(profile, text, now, **contact):
     return {**profile, **row}
 
 
-def first_look(text, profile, *, channel):
-    known_email = profile.get("email") or re.search(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b", text)
-    known_cell = profile.get("phone") or "<phone>" in text or re.search(r"\b(?:\+?1[ .-]?)?\(?\d{3}\)?[ .-]?\d{3}[ .-]?\d{4}\b", text)
+def _lookup_registry_contact(profile: dict | None, text: str, email: str = "") -> dict:
+    """Fill missing email/phone from the buyer registry so first_look never re-asks contact info already on file."""
+    prof = dict(profile or {})
+    if prof.get("email") and prof.get("phone"):
+        return prof
+    email_key = str(email or prof.get("email") or "").strip().casefold()
+    if not email_key:
+        m = re.search(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b", str(text or ""))
+        email_key = m.group(0).casefold() if m else ""
+    phone_digits = re.sub(r"\D", "", str(prof.get("phone") or ""))
+    if len(phone_digits) < 10:
+        m_ph = re.search(r"\b(?:\+?1[ .-]?)?\(?\d{3}\)?[ .-]?\d{3}[ .-]?\d{4}\b", str(text or ""))
+        phone_digits = re.sub(r"\D", "", m_ph.group(0)) if m_ph else ""
+    phone_key = phone_digits[-10:] if len(phone_digits) >= 10 else ""
+    if not email_key and not phone_key:
+        return prof
+    try:
+        rows = registry()
+    except Exception:  # noqa: BLE001
+        return prof
+    for row in rows:
+        r_email = str(row.get("email") or "").strip().casefold()
+        r_digits = re.sub(r"\D", "", str(row.get("phone") or ""))
+        r_phone = r_digits[-10:] if len(r_digits) >= 10 else ""
+        if (email_key and r_email == email_key) or (phone_key and r_phone == phone_key):
+            if not prof.get("email") and row.get("email"):
+                prof["email"] = row["email"]
+            if not prof.get("phone") and row.get("phone"):
+                prof["phone"] = row["phone"]
+            break
+    return prof
+
+
+def first_look(text, profile, *, channel, email=""):
+    prof = _lookup_registry_contact(profile, text, email=email)
+    known_email = prof.get("email") or re.search(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b", text)
+    known_cell = prof.get("phone") or "<phone>" in text or re.search(r"\b(?:\+?1[ .-]?)?\(?\d{3}\)?[ .-]?\d{3}[ .-]?\d{4}\b", text)
     if channel == "email" and not known_cell:
         step = "What cell should I use for instant deal sheets?"
     elif channel == "sms" and not known_email:

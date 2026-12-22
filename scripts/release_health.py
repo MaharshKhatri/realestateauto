@@ -105,6 +105,31 @@ def snapshot(*, now=None, services=DEFAULT_SERVICES, timers=DEFAULT_TIMERS,
     # Persistent outcome monitoring: a running daemon is NOT healthy while leads, delivery or urgent replies are stalled.
     want_outcomes = bool(services or timers) if include_outcomes is None else bool(include_outcomes)
     if want_outcomes:
+        bw_path = state_dir / "business_watchdogs.json"
+        if not bw_path.exists():
+            checks.append({"name": "watchdog_heartbeat", "status": "unknown", "detail": "business_watchdogs.json missing"})
+        else:
+            try:
+                bw_doc = json.loads(bw_path.read_text(encoding="utf-8"))
+                if not isinstance(bw_doc, dict):
+                    raise ValueError("not a dict")
+                raw_ts = bw_doc.get("checked_at") or bw_doc.get("updated_at")
+                checked = datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00")) if raw_ts else None
+                if checked and checked.tzinfo is None:
+                    checked = checked.replace(tzinfo=timezone.utc)
+                if checked is None:
+                    checks.append({"name": "watchdog_heartbeat", "status": "unknown", "detail": "checked_at missing or invalid"})
+                else:
+                    age_s = (now - checked).total_seconds()
+                    if age_s > 45 * 60:
+                        checks.append({"name": "watchdog_heartbeat", "status": "attention",
+                                       "detail": f"stale ({int(age_s // 60)}m old > 45m limit)"})
+                    else:
+                        checks.append({"name": "watchdog_heartbeat", "status": "ok",
+                                       "detail": f"checked {max(0, int(age_s // 60))}m ago"})
+            except (OSError, ValueError, UnicodeDecodeError) as exc:
+                checks.append({"name": "watchdog_heartbeat", "status": "unknown",
+                               "detail": f"business_watchdogs.json unreadable ({type(exc).__name__})"})
         try:
             from engine import business_watchdogs, supply_continuity
             bw_snap = business_watchdogs.collect(now)

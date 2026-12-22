@@ -24,6 +24,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
+EMAIL_SENDS_MIN_24H = int(os.environ.get("WATCHDOG_EMAIL_SENDS_MIN", "1"))
 PROVIDER_SENDS_MIN_24H = int(os.environ.get("WATCHDOG_PROVIDER_SENDS_MIN", "1"))
 UNANSWERED_MAX = int(os.environ.get("WATCHDOG_UNANSWERED_MAX", "0"))
 QUEUE_AGE_MAX_HOURS = float(os.environ.get("WATCHDOG_QUEUE_AGE_HOURS", "48"))
@@ -62,6 +63,14 @@ def evaluate(snapshot: Mapping[str, Any], now: datetime | None = None) -> list[d
     elif int(sends) < PROVIDER_SENDS_MIN_24H:
         out.append(finding("provider_sends", "critical", int(sends), PROVIDER_SENDS_MIN_24H,
                            "no provider-confirmed outbound SMS in 24 hours"))
+
+    if "email_sends_24h" in snapshot:
+        email_sends = snapshot.get("email_sends_24h")
+        if email_sends is None:
+            out.append(finding("provider_email_sends", "unknown", None, EMAIL_SENDS_MIN_24H, "email send ledger unreadable"))
+        elif int(email_sends) < EMAIL_SENDS_MIN_24H:
+            out.append(finding("provider_email_sends", "critical", int(email_sends), EMAIL_SENDS_MIN_24H,
+                               "no SMTP-accepted outbound email in 24 hours"))
 
     fresh = snapshot.get("fresh_leads")
     if fresh is None:
@@ -197,6 +206,49 @@ def _sms_provider_sends(now: datetime) -> int | None:
         con.close()
 
 
+def _email_provider_sends(now: datetime) -> int | None:
+    """Count distinct SMTP-accepted/sent/delivered outbound emails in the last 24h from national_send_state.json.
+
+    Never counts drafts, queued, sending, or failed rows. Returns None when the send state is missing/unreadable.
+    """
+    from engine import desk_state
+    candidates = [
+        Path(os.environ["NATIONAL_SEND_STATE"]) if os.environ.get("NATIONAL_SEND_STATE") else None,
+        Path(desk_state.directory()).parent / "data" / "overnight_drops" / "national_send_state.json",
+        Path(desk_state.directory()) / "national_send_state.json",
+    ]
+    path = next((p for p in candidates if p is not None and p.exists()), None)
+    if path is None:
+        return None
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(doc, Mapping):
+            return None
+        rows = doc.get("sends")
+        if not isinstance(rows, list):
+            return None
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    since_dt = now - timedelta(hours=24)
+    seen_ids: set[str] = set()
+    anon_count = 0
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        status = str(row.get("status") or "").strip().lower()
+        if status not in DELIVERED_STATUSES:
+            continue
+        when = _parse(row.get("timestamp") or row.get("sent_at") or row.get("at"))
+        if when is None or when < since_dt or when > now + timedelta(minutes=5):
+            continue
+        mid = str(row.get("message_id") or "").strip()
+        if mid:
+            seen_ids.add(mid)
+        else:
+            anon_count += 1
+    return len(seen_ids) + anon_count
+
+
 def _approvals(now: datetime) -> tuple[int | None, float | None]:
     try:
         from engine import auto_negotiator
@@ -243,7 +295,8 @@ def collect(now: datetime | None = None) -> dict[str, Any]:
     except (OSError, ValueError, TypeError, AttributeError):
         pass
     reply_mode, llm_mode = _modes()
-    return {"provider_sends_24h": _sms_provider_sends(now), "fresh_leads": inv.get("fresh"),
+    return {"provider_sends_24h": _sms_provider_sends(now), "email_sends_24h": _email_provider_sends(now),
+            "fresh_leads": inv.get("fresh"),
             "queue_age_hours": inv.get("oldest_queued_hours"), "unanswered": unanswered,
             "unanswered_age_min": age_min, "pending_approvals": pending, "oldest_approval_hours": oldest,
             "digest_age_min": digest_age, "reply_mode": reply_mode, "llm_mode": llm_mode}

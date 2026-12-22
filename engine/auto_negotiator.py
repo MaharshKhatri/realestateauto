@@ -523,6 +523,90 @@ ONLINE_TEMPLATES: dict[str, Callable[[str, str, str], str]] = {      # v6.7: the
 }
 
 
+def buyer_reply_draft(first: str, text: str, *, subject: str = "", profile: dict[str, Any] | None = None, state: str = "") -> str:
+    """Context-aware BUYER_REPLY draft that acknowledges stated criteria and never re-asks already-answered questions."""
+    prof = profile or {}
+    combined = f"{subject}\n{text}"
+    low = combined.lower()
+    known_parts: list[str] = []
+    missing_asks: list[str] = []
+
+    has_area = bool(
+        re.search(r"\b(?:columbus|detroit|memphis|cleveland|akron|dayton|lansing|indianapolis|cincinnati|toledo|summit|stark|\d{5})\b", low)
+        or prof.get("market") or prof.get("zips")
+    )
+    area_match = re.search(
+        r"\b(Columbus|Detroit|Memphis|Cleveland|Akron|Dayton|Lansing|Indianapolis|Cincinnati|Toledo|Summit|Stark(?:\s+County)?)\b",
+        combined, re.I,
+    )
+    if area_match:
+        known_parts.append(area_match.group(1))
+    elif prof.get("market"):
+        known_parts.append(str(prof["market"]))
+
+    no_price_cap = bool(re.search(r"\bno (?:set |fixed |strict )?price range\b|\bdepends on the (?:house|deal|property)\b|\bopen (?:on|to) price\b", low))
+    has_price = no_price_cap or bool(re.search(r"\$\s*\d|\b\d{2,3}\s*k\b|\ball[- ]in\b", low) or prof.get("max_price") or prof.get("price_max"))
+    if no_price_cap:
+        known_parts.append("flexible on price depending on the property")
+    elif re.search(r"\bduplex\b", low):
+        if m := re.search(r"(?:under|below|up to|max)\s*\$?\s*(\d{2,3}(?:,\d{3})?\s*k?)", combined, re.I):
+            known_parts.append(f"duplex under ${m.group(1).lstrip('$').strip()}")
+        else:
+            known_parts.append("duplex")
+
+    has_rehab = bool(re.search(r"\b(?:rehab|turn[- ]?key|light|medium|moderate|heavy|full gut|cosmetic|as[- ]is|fix(?:er)?|any condition|move[- ]in)\b", low)
+                     or prof.get("condition"))
+    has_funding = bool(re.search(r"\b(?:all[- ]cash|cash|hard money|hml|dscr|private money|conventional|financing)\b", low) or prof.get("funding"))
+    has_close = bool(re.search(r"\b\d{1,2}\s*(?:-|–|to)\s*\d{1,2}\s*(?:day|week)s?\b|\b(?:close|closing)\b[^.\n]{0,25}\b\d{1,2}\s*(?:day|week)s?\b", low)
+                     or prof.get("close_days"))
+    has_dscr = bool(re.search(r"\bdscr\b", low) or prof.get("min_dscr_post_refi"))
+    has_phone = bool(prof.get("phone") or re.search(r"\b(?:\+?1[ .-]?)?\(?\d{3}\)?[ .-]?\d{3}[ .-]?\d{4}\b", str(text or "")))
+
+    if has_funding:
+        if re.search(r"\bhml\b|\bhard money\b", low):
+            known_parts.append("hard money")
+        elif re.search(r"\bcash\b", low):
+            known_parts.append("cash")
+    if m_close := re.search(
+        r"\b(\d{1,2}\s*(?:-|–|to)\s*\d{1,2}\s*(?:day|week)s?)\b|\bclose\w*\s+(?:in|within)\s+(\d{1,2}\s*(?:day|week)s?)\b",
+        combined, re.I,
+    ):
+        span = (m_close.group(1) or m_close.group(2) or "").strip()
+        if span:
+            known_parts.append(f"{span} close")
+    if has_dscr:
+        if m_dscr := re.search(r"(\d\.\d{1,2})\s*dscr", low):
+            known_parts.append(f"{m_dscr.group(1)} DSCR post-refi")
+
+    if not has_area:
+        missing_asks.append("preferred areas or ZIPs")
+    if not has_price:
+        missing_asks.append("target price range")
+    if not has_rehab:
+        missing_asks.append("preferred rehab level")
+    if not has_close:
+        missing_asks.append("typical closing timeline")
+
+    # If everything basic is already answered, avoid repeating questions and ask only genuinely useful next detail.
+    if not missing_asks:
+        if has_dscr:
+            tail = "Which sub-markets or ZIPs do you prefer, and what refi LTV/rate assumptions should I underwrite against?"
+        elif not has_phone:
+            tail = "What is the best cell number if you'd like deal sheets sent directly?"
+        else:
+            tail = "Are there any specific ZIPs or property types you want excluded?"
+    elif len(missing_asks) == 1:
+        tail = f"To tighten the matches, what is your {missing_asks[0]}?"
+    else:
+        tail = f"To send the right deals, could you share your {', '.join(missing_asks[:-1])} and {missing_asks[-1]}?"
+
+    if known_parts:
+        ack = f"Thanks for getting back to me and sharing those details ({', '.join(dict.fromkeys(known_parts))})."
+    else:
+        ack = "Thanks for getting back to me."
+    return _tpl(first, f"{ack} {tail}")
+
+
 def compose(scenario: str, *, state: str, first: str, street: str) -> str:
     """The core text (no sign-off / footer) for a scenario; "" means no reply is drafted (an opt-out). v6.7: when the listing already shows photos
     no photo / video request is drafted (engine/listing_media)."""
@@ -2055,16 +2139,22 @@ def queue_for_approval(inb: Inbound, verdict: Verdict, rec: dict[str, Any] | Non
     street = street_of(rec, inb)
     core = body_core if body_core is not None else compose(verdict.scenario, state=stt, first=first, street=street)
     buy_box = False
+    reg_profile: dict[str, Any] = {}
     try:                                                         # v6.0 item 12: a buy box goes into the registry and gets the fixed first-look answer
         from engine import anthropic_dispo_brain as brain
+        sender_cf = str(inb.sender or "").strip().casefold()
+        if sender_cf:
+            reg_profile = next((dict(r) for r in brain.registry() if str(r.get("email") or "").strip().casefold() == sender_cf), {})
         theirs = verdict.core or core_text(inb.text)
         if (brain.buyer_box(theirs) or (rec or {}).get("track") == "partner" and brain.has_buy_box(theirs)) and verdict.scenario != "OPT_OUT":
-            brain.remember_buy_box({}, theirs, now, email=inb.sender, name=inb.sender_name, source="buy_box_reply")
+            brain.remember_buy_box(reg_profile, theirs, now, email=inb.sender, name=inb.sender_name, source="buy_box_reply")
             if body_core is None:
-                core = f"Hi {first or 'there'},\n\n" + brain.first_look(theirs, {}, channel="email")
+                core = f"Hi {first or 'there'},\n\n" + brain.first_look(theirs, reg_profile, channel="email", email=inb.sender)
                 buy_box = True
     except Exception as exc:                                     # noqa: BLE001 - the registry note never stops the queue
         na.log(f"buy-box intake failed ({type(exc).__name__})")
+    if body_core is None and not buy_box and verdict.scenario == "BUYER_REPLY":
+        core = buyer_reply_draft(first, verdict.core or core_text(inb.text), subject=inb.subject, profile=reg_profile, state=stt)
     body = with_footer(core, state=stt, account=account or io.account(inb.mailbox))
     barred = verdict.scenario != "OPT_OUT" and stopped({}, inb.sender)       # read fresh: a stop may have landed a second ago
     if barred:
@@ -2221,7 +2311,7 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
         try:
             if hasattr(io, "pending_cursors"):
                 kwargs = {"keep_data": True, "cursor": None if sweep else st.get("imap_cursors", {}).get(mb + "|" + folder, {})}
-                sent = sent_pages[mb].result()
+                sent = sent_pages[mb].result(timeout=FETCH_SECONDS)
                 def matches(info):
                     if relevant(info):
                         return True
@@ -2246,7 +2336,8 @@ def run_once(now: datetime, *, io: Any, st_main: dict[str, Any], queue: list[dic
             return mb, folder, [], [], exc
     pairs = [(mb, folder) for mb in io.accounts for folder in ("inbox", "spam")]
     pages: list[tuple[str, str, list[Any], list[Any], Exception | None]] = []
-    pool = ThreadPoolExecutor(max_workers=max(1, min(22, len(pairs))))
+    sent_worker_slots = len(io.accounts) if hasattr(io, "pending_cursors") else 0
+    pool = ThreadPoolExecutor(max_workers=max(1, len(pairs) + sent_worker_slots))
     try:
         if hasattr(io, "pending_cursors"):
             sent_pages = {mb: pool.submit(io.sent_messages, mb, days=45) for mb in io.accounts}
