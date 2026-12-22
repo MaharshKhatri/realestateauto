@@ -15,26 +15,20 @@ import json
 import subprocess
 import sys
 
-try:  # running as `python scripts/audit_defect_regressions.py`
-    from audit_safety import (
-        national_email_stop_race,
-        newer_cancellation_survives_old_clearance,
-        seller_ledger_unreadable_fails_closed,
-        sender_pool_email_stop_race,
-        sms_fallback_stop_race,
-        watchdog_unknown_approval_age,
-        watchdog_unknown_queue_age,
-    )
-except ImportError:  # running as `python -m scripts.audit_defect_regressions`
-    from scripts.audit_safety import (  # type: ignore[no-redef]
-        national_email_stop_race,
-        newer_cancellation_survives_old_clearance,
-        seller_ledger_unreadable_fails_closed,
-        sender_pool_email_stop_race,
-        sms_fallback_stop_race,
-        watchdog_unknown_approval_age,
-        watchdog_unknown_queue_age,
-    )
+from pathlib import Path
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tests.audit_safety import (
+    national_email_stop_race,
+    newer_cancellation_survives_old_clearance,
+    seller_ledger_unreadable_fails_closed,
+    sender_pool_email_stop_race,
+    sms_fallback_stop_race,
+    watchdog_unknown_approval_age,
+    watchdog_unknown_queue_age,
+)
 
 DEFECTS = [
     {

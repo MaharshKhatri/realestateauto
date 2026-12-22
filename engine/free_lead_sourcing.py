@@ -192,7 +192,7 @@ FALLBACK_PACING: dict[str, Any] = {
 
 # -- paid-provider budgets (calendar month, UTC) ----------------------------------------------------------------------------
 HUNTER_MONTHLY_CAP = 45            # searches; the free plan has 50, five kept back
-SERPER_MONTHLY_CAP = 300           # searches
+SERPER_MONTHLY_CAP = 1200          # reconciled to live balance 2,196 on 2026-12-22 (keeps ~1,296 reserve above local usage)
 APIFY_MONTHLY_CEILING_USD = 4.50   # the whole Apify account's monthly usage, this run included
 HUNTER_MIN_SCORE = 70
 CACHE_DAYS = 30
