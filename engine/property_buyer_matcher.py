@@ -87,8 +87,48 @@ def _is_multi(prop: Mapping[str, Any]) -> bool | None:
     return None
 
 
-def _evaluate_dscr_refi(prop: Mapping[str, Any], req: Mapping[str, Any], all_in: float | None) -> dict[str, Any]:
-    """Compute post-refinance DSCR and HML payoff clearance from explicit inputs only."""
+_COST_FIELDS = {
+    "assignment_fee": ("assignment_fee", "assignment_fee_usd", "wholesale_fee"),
+    "acquisition_costs": ("acquisition_costs", "acquisition_cost_usd", "purchase_closing_costs", "closing_costs"),
+    "hard_money_costs": ("hard_money_costs", "hard_money_costs_usd"),
+    "refi_closing_costs": ("refi_closing_costs", "refi_closing_costs_usd", "refinance_costs"),
+}
+
+
+def _capital_costs(prop: Mapping[str, Any]) -> tuple[dict[str, float], list[str]]:
+    """The buyer's cash costs beyond purchase price and rehab, from explicit evidence only.
+
+    Assignment fee, acquisition closing costs, hard-money points/interest/fees and refinance closing costs are real cash the
+    buyer must bring or finance; a refinance shortfall is understated when they are ignored. Each is read only when the deal
+    states it (a dollar figure or the explicit component fields), is never defaulted to zero, and every category the deal does
+    not state is reported in `unmodeled_costs` so a `match` is never mistaken for a fully costed capital stack.
+    """
+    out: dict[str, float] = {}
+    for name, fields in _COST_FIELDS.items():
+        total = 0.0
+        seen = False
+        if name == "hard_money_costs":                          # explicit components are allowed as well as one total
+            components = ("hard_money_points_usd", "hard_money_interest_usd", "hard_money_fees_usd")
+        else:
+            components = ()
+        for field in fields + components:
+            value = _num(prop.get(field))
+            if value is not None:
+                total += value
+                seen = True
+        if seen:
+            out[name] = round(total, 2)
+    missing = [name for name in _COST_FIELDS if name not in out]
+    return out, missing
+
+
+def _evaluate_dscr_refi(prop: Mapping[str, Any], req: Mapping[str, Any], all_in: float | None, *,
+                        hml_payoff_basis: float | None = None, refi_costs: float = 0.0) -> dict[str, Any]:
+    """Compute post-refinance DSCR and HML payoff clearance from explicit inputs only.
+
+    `refi_closing_costs` are deducted from gross `refi_loan` to obtain `net_refi_proceeds`. They are NOT added a second
+    time into `hml_payoff_basis`: the refinance must repay purchase + rehab + assignment + acquisition + HML costs.
+    """
     min_dscr = _num(req.get("min_dscr_post_refi"))
     if min_dscr is None:
         return {"required": False}
@@ -136,8 +176,11 @@ def _evaluate_dscr_refi(prop: Mapping[str, Any], req: Mapping[str, Any], all_in:
     assert monthly_tax is not None and monthly_ins is not None and ltv is not None and rate is not None
 
     refi_loan = round(arv * ltv, 2)
-    hml_payoff_ratio = round(refi_loan / all_in, 4) if all_in > 0 else None
-    clears_hml = bool(refi_loan >= all_in)
+    payoff_target = hml_payoff_basis if hml_payoff_basis is not None else all_in
+    net_refi_proceeds = round(refi_loan - max(0.0, float(refi_costs or 0.0)), 2)    # the cash the refinance actually returns
+    hml_payoff_ratio = round(net_refi_proceeds / payoff_target, 4) if payoff_target > 0 else None
+    clears_hml = bool(net_refi_proceeds >= payoff_target)
+    remaining_exposure = round(max(0.0, payoff_target - net_refi_proceeds), 2)
     p_and_i = round(_monthly_pi(refi_loan, rate, amort_years), 2)
     pitia = round(p_and_i + monthly_tax + monthly_ins + monthly_hoa, 2)
     dscr = round(monthly_rent / pitia, 3) if pitia > 0 else None
@@ -150,10 +193,14 @@ def _evaluate_dscr_refi(prop: Mapping[str, Any], req: Mapping[str, Any], all_in:
         "refi_ltv": ltv,
         "refi_rate": rate,
         "refi_loan": refi_loan,
+        "refi_closing_costs": round(float(refi_costs or 0.0), 2),
+        "net_refi_proceeds": net_refi_proceeds,
+        "hml_payoff_basis": payoff_target,
         "all_in": all_in,
-        "hml_payoff_gap": round(refi_loan - all_in, 2),
+        "hml_payoff_gap": round(net_refi_proceeds - payoff_target, 2),
         "hml_payoff_ratio": hml_payoff_ratio,
         "clears_hml": clears_hml,
+        "remaining_capital_exposure": remaining_exposure,
         "monthly_rent": monthly_rent,
         "monthly_pi": p_and_i,
         "monthly_pitia": pitia,
@@ -209,6 +256,13 @@ def evaluate_match(prop: Mapping[str, Any], buyer: Mapping[str, Any], box: Mappi
             "disqualifiers": disqualifiers or [],
             "missing_inputs": missing or [],
             "dscr_check": dscr or {"required": False},
+            "capital_stack": {
+                "explicit_costs": costs,
+                "cost_total": cost_total,
+                "all_in_explicit": all_in_explicit is not None,
+                "unmodeled_costs": unmodeled_costs,
+                "complete": not unmodeled_costs,
+            },
         }
 
     # Hard exclusions: retired, DNC, JV wholesaler, auto-responder, non-buyer.
@@ -233,9 +287,15 @@ def evaluate_match(prop: Mapping[str, Any], buyer: Mapping[str, Any], box: Mappi
     p_year = _num(prop.get("year_built"))
     purchase = _num(prop.get("purchase_price") or prop.get("price") or prop.get("ask") or prop.get("list_price"))
     rehab = _num(prop.get("rehab") or prop.get("rehab_estimate") or prop.get("repair_estimate"))
+    costs, unmodeled_costs = _capital_costs(prop)
+    cost_total = round(sum(costs.values()), 2)
+    hml_costs_total = round(sum(v for k, v in costs.items() if k != "refi_closing_costs"), 2)
     all_in_explicit = _num(prop.get("all_in"))
     all_in = all_in_explicit if all_in_explicit is not None else (
-        round(purchase + rehab, 2) if (purchase is not None and rehab is not None) else None
+        round(purchase + rehab + cost_total, 2) if (purchase is not None and rehab is not None) else None
+    )
+    hml_payoff_basis = all_in_explicit if all_in_explicit is not None else (
+        round(purchase + rehab + hml_costs_total, 2) if (purchase is not None and rehab is not None) else None
     )
 
     # 1. Geography & exclusions.
@@ -348,18 +408,20 @@ def evaluate_match(prop: Mapping[str, Any], buyer: Mapping[str, Any], box: Mappi
             reasons.append(f"price:{purchase:,.0f}<={max_price:,.0f}")
 
     # 5. Post-refi DSCR & HML payoff hurdle (BJ Everson).
-    dscr_check = _evaluate_dscr_refi(prop, {**req, **({"min_dscr_post_refi": buyer["min_dscr_post_refi"]} if buyer.get("min_dscr_post_refi") and not req.get("min_dscr_post_refi") else {})}, all_in)
+    dscr_check = _evaluate_dscr_refi(prop, {**req, **({"min_dscr_post_refi": buyer["min_dscr_post_refi"]} if buyer.get("min_dscr_post_refi") and not req.get("min_dscr_post_refi") else {})}, all_in,
+                                     hml_payoff_basis=hml_payoff_basis,
+                                     refi_costs=costs.get("refi_closing_costs", 0.0))
     if dscr_check.get("required"):
         if dscr_check["status"] == "fail":
             if not dscr_check["clears_hml"]:
-                disqualifiers.append(f"hml_not_cleared:refi_loan={dscr_check['refi_loan']:,.0f}<all_in={all_in:,.0f}")
+                disqualifiers.append(f"hml_not_cleared:net_refi={dscr_check['net_refi_proceeds']:,.0f}<hml_payoff={dscr_check['hml_payoff_basis']:,.0f}")
             if not dscr_check["passes_dscr"]:
                 disqualifiers.append(f"dscr_below_min:{dscr_check['dscr']}<{dscr_check['min_dscr']}")
         elif dscr_check["status"] == "unknown":
             missing.extend(dscr_check["missing_inputs"])
         else:
             reasons.append(f"dscr:{dscr_check['dscr']}>={dscr_check['min_dscr']}")
-            reasons.append(f"hml_cleared:refi_loan={dscr_check['refi_loan']:,.0f}>=all_in={all_in:,.0f}")
+            reasons.append(f"hml_cleared:net_refi={dscr_check['net_refi_proceeds']:,.0f}>=hml_payoff={dscr_check['hml_payoff_basis']:,.0f}")
 
     if disqualifiers:
         return result("no_match", reasons=reasons, disqualifiers=disqualifiers,

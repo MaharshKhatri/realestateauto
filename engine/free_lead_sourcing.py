@@ -3348,6 +3348,9 @@ class SoldComps:
                     fb = _slimmed(lw.pull_fallback_sold_comps(z, now=self.now, dry=self.dry))
                     if fb:
                         self._rows[z] = fb
+                        with contextlib.suppress(Exception):
+                            from engine import lead_recovery_queue as lrq
+                            lrq.notify_comps_available(z, now=self.now)
                         return fb
                 except Exception:  # noqa: BLE001
                     pass
@@ -3375,6 +3378,9 @@ class SoldComps:
                     fb = _slimmed(lw.pull_fallback_sold_comps(z, now=self.now, dry=self.dry))
                     if fb:
                         self._rows[z] = fb
+                        with contextlib.suppress(Exception):
+                            from engine import lead_recovery_queue as lrq
+                            lrq.notify_comps_available(z, now=self.now)
                         return fb
                 except Exception:  # noqa: BLE001
                     pass
@@ -3389,6 +3395,9 @@ class SoldComps:
                     fb = _slimmed(lw.pull_fallback_sold_comps(z, now=self.now, dry=self.dry))
                     if fb:
                         self._rows[z] = fb
+                        with contextlib.suppress(Exception):
+                            from engine import lead_recovery_queue as lrq
+                            lrq.notify_comps_available(z, now=self.now)
                         return fb
                 except Exception:  # noqa: BLE001
                     pass
@@ -5640,6 +5649,10 @@ def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bo
             code = "errors"
         if code in counts and code not in ("appended", "sms_only", "quarantined"):
             counts[code] += 1
+        if not dry and code in ("needs_comps", "no_contact", "unverified", "verifier_unavailable", "held_back", "errors", "blocked", "stopped", "not_viable", "retail"):
+            with contextlib.suppress(Exception):
+                from engine import lead_recovery_queue as lrq
+                lrq.enqueue(c, code, detail=f"refill:{code}", source=SOURCE, now=now)
         z = _zip5(c.get("zip"))
         if z:
             st = zip_stats.setdefault(z, [0, 0])
@@ -5806,6 +5819,30 @@ def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bo
     stop = provider_stop_code(provider_blocked())
     if stop:
         counts["provider"] = stop
+    # v8.3.8: durably resume parked recovery-queue candidates whose ZIP comps arrived or retry window opened.
+    if not dry and not out_of_time() and new_count < room:
+        try:
+            from engine import lead_recovery_queue as lrq
+            def _recover_one(entry: dict[str, Any]) -> dict[str, Any]:
+                if new_count >= room or out_of_time():
+                    return {"outcome": entry.get("reason") or "provider_recovered", "detail": "deferred_room_or_time"}
+                cand = dict(entry.get("candidate") or {})
+                code = process(cand)
+                if code == "routed":
+                    return {"outcome": "eligible", "detail": "appended_or_routed"}
+                if code in ("duplicates",):
+                    return {"outcome": "permanent_duplicate", "detail": "already_in_queue_or_sent"}
+                return {"outcome": code, "detail": f"recovery:{code}"}
+            rec_rep = lrq.drain(now, processor=_recover_one, limit=min(25, max(1, room - new_count)))
+            counts["recovery_drained"] = rec_rep["processed"]
+            counts["recovery_eligible"] = rec_rep["eligible"]
+            counts["recovery_permanent"] = rec_rep["permanent"]
+        except Exception:                                       # noqa: BLE001 - recovery never breaks refill
+            pass
+    if not dry:
+        with contextlib.suppress(Exception):
+            from engine import lead_recovery_queue as lrq
+            counts["recovery_queue"] = lrq.summary_counts(now)
     counts["eligible_after"] = eligible + counts["appended"]
     counts["seconds"] = round(time.monotonic() - started, 1)
     counts["budget"] = budget_status(now)

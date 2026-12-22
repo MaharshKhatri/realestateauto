@@ -31,6 +31,7 @@ import os
 import random
 import re
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
@@ -1292,6 +1293,9 @@ class GmailIO:
         self.thrid_cache: dict[tuple, dict] = {}                 # v8.2.7: (mailbox, thread id, keep_data) -> the messages read this pass
         self.thrid_failed: set[tuple] = set()                    # v8.2.7: (mailbox, thread id) whose read ran out of time this pass
         self.history_started: set[tuple] = set()                 # v8.2.7: (mailbox, message id) whose history read began this pass
+        self._sent_read_cache: dict[tuple[str, int], tuple[float, list[tuple]]] = {}
+        self._sent_read_locks: dict[tuple[str, int], threading.Lock] = {}
+        self._sent_read_lock = threading.Lock()
 
     def account(self, mailbox: str) -> Any:
         if mailbox not in self.accounts:
@@ -1359,8 +1363,41 @@ class GmailIO:
                 if attempt:
                     raise
 
-    def sent_messages(self, mailbox: str, days: int = 3) -> list[tuple]:
+    def invalidate_sent_cache(self, mailbox: str | None = None) -> None:
+        """Drop memoized Sent rows (for one mailbox or all) so a send or manual check always sees fresh state."""
+        with self._sent_read_lock:
+            if mailbox is None:
+                self._sent_read_cache.clear()
+            else:
+                for key in [k for k in self._sent_read_cache if k[0] == mailbox]:
+                    self._sent_read_cache.pop(key, None)
+
+    def sent_messages(self, mailbox: str, days: int = 3, *, bypass_cache: bool = False) -> list[tuple]:
+        """This mailbox's Sent rows. Reads are memoized per (mailbox, days) for SENT_READ_CACHE_SECONDS and single-flight, so the
+        many callers inside one pass (each inbound reply check, the stale-draft sweep, the reply guard) share one IMAP read. A
+        failed read is never memoized, and final pre-send guards pass bypass_cache=True so a cached list can never authorize a
+        duplicate send."""
         acct = self.account(mailbox)
+        if SENT_READ_CACHE_SECONDS <= 0 or bypass_cache:
+            rows = self._read_sent_rows(mailbox, acct, days)
+            if SENT_READ_CACHE_SECONDS > 0:
+                self._sent_read_cache[(mailbox, int(days))] = (time.monotonic(), list(rows))
+            return list(rows)
+        key = (mailbox, int(days))
+        hit = self._sent_read_cache.get(key)
+        if hit is not None and time.monotonic() - hit[0] < SENT_READ_CACHE_SECONDS:
+            return list(hit[1])
+        with self._sent_read_lock:
+            lock = self._sent_read_locks.setdefault(key, threading.Lock())
+        with lock:                                                # single flight: one IMAP read per mailbox and window
+            hit = self._sent_read_cache.get(key)
+            if hit is not None and time.monotonic() - hit[0] < SENT_READ_CACHE_SECONDS:
+                return list(hit[1])
+            rows = self._read_sent_rows(mailbox, acct, days)
+            self._sent_read_cache[key] = (time.monotonic(), list(rows))
+            return list(rows)
+
+    def _read_sent_rows(self, mailbox: str, acct: Any, days: int) -> list[tuple]:
         now = datetime.now(timezone.utc)
         if days < 30:
             return list(self.na.read_sent_index(days=days, account=acct).messages)
@@ -1723,7 +1760,7 @@ def check_reply(inb: Inbound, body: str, *, rec: dict[str, Any] | None, io: Any,
             warn.append("the mailbox's bounce brake is on (cold mail); a reply inside a live thread cannot bounce a new address, so it may go")
         else:
             bad.append("the mailbox is paused")
-    msgs = io.sent_messages(inb.mailbox)
+    msgs = io.sent_messages(inb.mailbox, bypass_cache=True) if isinstance(io, GmailIO) else io.sent_messages(inb.mailbox)
     since = now.astimezone(timezone.utc) - timedelta(hours=24)
     own = set(io.own_addresses())
     external = [m for m in msgs if (set(m[1]) - own)]
@@ -2012,6 +2049,8 @@ def send_reply(inb: Inbound, body: str, *, io: Any, st: dict[str, Any], idx: Thr
     try:
         with na.dispatch_guard(inb.sender, now):
             io.send(msg, inb.mailbox)
+        if hasattr(io, "invalidate_sent_cache"):
+            io.invalidate_sent_cache(inb.mailbox)
     except na.DispatchBlocked as exc:                            # a stop request landed between the gates and the send
         na.outbox_update(intent["intent_id"], now, status="CONFIRMED_FAILED", last_error=str(exc)[:120])
         res.ok = False
@@ -2188,6 +2227,11 @@ def inbound_from_approval(item: dict[str, Any]) -> Inbound:
 # 2026-12-11: the primary's 45-day Sent read (2,100+ messages, mostly our own digests) takes ~66 s, so every inbox page that waits on it
 # hit the old 60-second wait and the primary was "unreadable" all morning (no e-mail reply was read or answered). Env AUTO_NEG_FETCH_SECONDS.
 FETCH_SECONDS = max(30, int(os.environ.get("AUTO_NEG_FETCH_SECONDS", "180") or 180))
+# v8.3.7: every reply check answers "has this mailbox already written to them?" from the same short Sent read. Without a reading
+# cache, check_reply opened IMAP's Sent folder again for every inbound message in a pass (29 respondents = 29 logins + searches),
+# which pushed the primary's detection past the 60-second target. One read per mailbox per pass, shared by every caller; a refused
+# or failed read is never cached, so "can't tell" still fails closed and is retried. Env AUTO_NEG_SENT_CACHE_SECONDS.
+SENT_READ_CACHE_SECONDS = max(0.0, float(os.environ.get("AUTO_NEG_SENT_CACHE_SECONDS", "120") or 120))
 
 
 # v8.2.17 (2026-12-19, an agent objected to our AI communications and asked for a call): someone who asks for a person or a call, objects to
@@ -2756,7 +2800,8 @@ def _send_due(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[str, 
             _cancel_to_approval(item, "a newer message from them arrived before our delayed reply", io=io, now=now, idx=idx, st=st, key=key, out=out)
             continue
         own = set(io.own_addresses())
-        if any(m[0] > inb.date and sent_matches(inb, m) for m in io.sent_messages(inb.mailbox) if (set(m[1]) - own)):
+        sent_rows = io.sent_messages(inb.mailbox, bypass_cache=True) if isinstance(io, GmailIO) else io.sent_messages(inb.mailbox)
+        if any(m[0] > inb.date and sent_matches(inb, m) for m in sent_rows if (set(m[1]) - own)):
             st["pending"].pop(key, None)
             out["cancelled"] += 1                                # the operator already answered by hand: nothing to add
             continue
