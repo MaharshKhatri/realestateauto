@@ -5641,6 +5641,7 @@ def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bo
         return "routed"
 
     zip_stats: dict[str, list[int]] = {}                       # v7.0d: per ZIP [candidates seen, duplicates] this run
+    recovery_seen_this_run: set[str] = set()
 
     def take(c: dict[str, Any]) -> None:
         try:
@@ -5652,7 +5653,9 @@ def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bo
         if not dry and code in ("needs_comps", "no_contact", "unverified", "verifier_unavailable", "held_back", "errors", "blocked", "stopped", "not_viable", "retail"):
             with contextlib.suppress(Exception):
                 from engine import lead_recovery_queue as lrq
-                lrq.enqueue(c, code, detail=f"refill:{code}", source=SOURCE, now=now)
+                res_rq = lrq.enqueue(c, code, detail=f"refill:{code}", source=SOURCE, now=now)
+                if res_rq.get("key"):
+                    recovery_seen_this_run.add(res_rq["key"])
         z = _zip5(c.get("zip"))
         if z:
             st = zip_stats.setdefault(z, [0, 0])
@@ -5820,10 +5823,13 @@ def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bo
     if stop:
         counts["provider"] = stop
     # v8.3.8: durably resume parked recovery-queue candidates whose ZIP comps arrived or retry window opened.
+    # Exclude keys just enqueued during this same refill so nothing is enriched twice inside one pass.
     if not dry and not out_of_time() and new_count < room:
         try:
             from engine import lead_recovery_queue as lrq
             def _recover_one(entry: dict[str, Any]) -> dict[str, Any]:
+                if entry.get("key") in recovery_seen_this_run:
+                    return {"outcome": entry.get("reason") or "missing_comps", "detail": "deferred_same_pass"}
                 if new_count >= room or out_of_time():
                     return {"outcome": entry.get("reason") or "provider_recovered", "detail": "deferred_room_or_time"}
                 cand = dict(entry.get("candidate") or {})
@@ -5833,7 +5839,7 @@ def refill(now: datetime, *, target_depth: int = 40, max_new: int = 15, live: bo
                 if code in ("duplicates",):
                     return {"outcome": "permanent_duplicate", "detail": "already_in_queue_or_sent"}
                 return {"outcome": code, "detail": f"recovery:{code}"}
-            rec_rep = lrq.drain(now, processor=_recover_one, limit=min(25, max(1, room - new_count)))
+            rec_rep = lrq.drain(now, processor=_recover_one, limit=min(25, max(1, room - new_count)), exclude_keys=recovery_seen_this_run)
             counts["recovery_drained"] = rec_rep["processed"]
             counts["recovery_eligible"] = rec_rep["eligible"]
             counts["recovery_permanent"] = rec_rep["permanent"]

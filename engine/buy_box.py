@@ -529,15 +529,32 @@ def seed_fields(row: dict[str, Any]) -> tuple[dict[str, Any], str]:
     return fields, ("buyer" if stated else "deed" if deeds else "research")
 
 
+_NON_BUYER_ROLES = {"jv_wholesaler", "wholesaler_inbound", "auto_responder", "property_manager", "buyer_agent", "investor_agent", "not_a_buyer"}
+
+
+def _row_protected(row: dict[str, Any]) -> bool:
+    """Rows manually reconciled or flagged as non-buyer/curated must never be re-parsed from stale raw box text."""
+    return bool(
+        (row.get("active_requirement") and row.get("requirements"))
+        or row.get("reconciled_at")
+        or row.get("not_buying_in_market")
+        or row.get("retired")
+        or str(row.get("role") or "").strip().lower() in _NON_BUYER_ROLES
+    )
+
+
 def seed_from_registry(rows: list[dict[str, Any]], now: datetime) -> dict[str, int]:
     """Create / fill a box for every registry row with an id. A stated box keeps its own confirmation time (buy_box_received_at)."""
-    counts = {"rows": len(rows), "seeded": 0, "no_id": 0}
+    counts = {"rows": len(rows), "seeded": 0, "no_id": 0, "skipped_protected": 0}
     with desk_state.edit(path(), {"boxes": {}}) as doc:
         boxes = doc.setdefault("boxes", {})
         for row in rows:
             bid = _buyer_id(row)
             if not bid:
                 counts["no_id"] += 1
+                continue
+            if _row_protected(row):
+                counts["skipped_protected"] += 1
                 continue
             fields, source = seed_fields(row)
             if not fields:
@@ -616,11 +633,11 @@ def sync_registry(now: datetime) -> dict[str, int]:
             row_zips = {str(z) for z in (row.get("zips") or ())} | {str(z) for z in (fields.get("zips") or ())}
             if "price_min" in fields and str(fields["price_min"]) in row_zips:
                 fields.pop("price_min")
-            # Preserve explicitly curated structured requirements (e.g. BJ Everson duplex / all-in / DSCR).
-            if row.get("active_requirement") and row.get("requirements"):
-                for k in _PROTECTED_REQ_FIELDS:
-                    if row.get(k) is not None:
-                        fields.pop(k, None)
+            # Preserve explicitly curated structured requirements (e.g. BJ Everson duplex / all-in / DSCR)
+            # and manually reconciled / non-buyer rows so stale buy_boxes entries never overwrite them.
+            if _row_protected(row):
+                counts["locked"] += int(bool(row.get("buy_box_locked")))
+                continue
             # a stated max price never rises above what the registry already says from the buyer's own words
             if "max_price" in fields and row.get("max_price") and row.get("buy_box_received_at") and \
                     str((box.get("sources") or {}).get("price_max")) not in STATED_SOURCES:

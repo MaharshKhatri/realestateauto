@@ -1665,6 +1665,13 @@ def conversation_kind(scenario: str) -> str:
     return "auto"
 
 
+def _fresh_sent_messages(io: Any, mailbox: str) -> list[tuple]:
+    """Read Sent fresh (bypassing GmailIO's in-pass memo) for final pre-send guards without breaking non-GmailIO test stubs."""
+    if isinstance(GmailIO, type) and isinstance(io, GmailIO):
+        return io.sent_messages(mailbox, bypass_cache=True)
+    return io.sent_messages(mailbox)
+
+
 def check_reply(inb: Inbound, body: str, *, rec: dict[str, Any] | None, io: Any, st: dict[str, Any], now: datetime, auto: bool, state: str | None = None,
                 price_ok: bool = False, phone_ok: bool = False, clarification: bool = False, unlocked=(), capped: bool | None = None,
                 scenario: str = "") -> ReplyResult:
@@ -1760,7 +1767,7 @@ def check_reply(inb: Inbound, body: str, *, rec: dict[str, Any] | None, io: Any,
             warn.append("the mailbox's bounce brake is on (cold mail); a reply inside a live thread cannot bounce a new address, so it may go")
         else:
             bad.append("the mailbox is paused")
-    msgs = io.sent_messages(inb.mailbox, bypass_cache=True) if isinstance(io, GmailIO) else io.sent_messages(inb.mailbox)
+    msgs = _fresh_sent_messages(io, inb.mailbox)
     since = now.astimezone(timezone.utc) - timedelta(hours=24)
     own = set(io.own_addresses())
     external = [m for m in msgs if (set(m[1]) - own)]
@@ -2800,7 +2807,7 @@ def _send_due(now: datetime, *, io: Any, st: dict[str, Any], st_main: dict[str, 
             _cancel_to_approval(item, "a newer message from them arrived before our delayed reply", io=io, now=now, idx=idx, st=st, key=key, out=out)
             continue
         own = set(io.own_addresses())
-        sent_rows = io.sent_messages(inb.mailbox, bypass_cache=True) if isinstance(io, GmailIO) else io.sent_messages(inb.mailbox)
+        sent_rows = _fresh_sent_messages(io, inb.mailbox)
         if any(m[0] > inb.date and sent_matches(inb, m) for m in sent_rows if (set(m[1]) - own)):
             st["pending"].pop(key, None)
             out["cancelled"] += 1                                # the operator already answered by hand: nothing to add

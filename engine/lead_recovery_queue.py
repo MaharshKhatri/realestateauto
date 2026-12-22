@@ -351,6 +351,7 @@ def drain(
     limit: int = 50,
     available_comp_zips: Iterable[str] = (),
     recovered_providers: Iterable[str] = (),
+    exclude_keys: Iterable[str] = (),
     path: Path | None = None,
 ) -> dict[str, Any]:
     """Process due parked items through `processor(entry)` with bounded retries and durable state updates.
@@ -368,12 +369,13 @@ def drain(
     for prov in recovered_providers:
         notify_provider_recovered(prov, now=ts, path=p)
 
+    skip_keys = set(exclude_keys or ())
     # Snapshot due keys under lock, run processor OUTSIDE lock so slow I/O never stalls enqueues.
     with _file_lock(p):
         doc, _ = _load_unlocked(p)
         due: list[dict[str, Any]] = []
         for entry in doc["items"].values():
-            if entry.get("status") != "parked":
+            if entry.get("status") != "parked" or entry.get("key") in skip_keys:
                 continue
             nxt = _parse_iso(entry.get("next_attempt_at"))
             if nxt is None or nxt <= ts:
