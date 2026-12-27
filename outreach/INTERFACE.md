@@ -1,26 +1,31 @@
 # External communication boundary
 
-The acquisitions application decides which property, buyer or transaction needs attention. The communication service schedules outbound email and SMS and returns evidence of what happened. The application retains ownership of people, properties, conversations, pricing, permissions, contracts, deadlines and financial records.
+The acquisitions application chooses the property, recipient and business purpose. It supplies reviewed wording and the earliest contact time. The communication service queues scheduled outbound communication, records what providers and people report, and returns that evidence to the application.
 
 ## Interfaces
 
-| Direction | Information exchanged | Result |
-|---|---|---|
-| Application → communication service | Decision ID and revision, contact, property and lead IDs, thread, channel, intended sender, address or number, reviewed wording, timing, permission and restriction evidence | A scheduled item, an existing item with the same key, or a reason to hold |
-| Communication service → providers | One authorized message through its designated mailbox or assigned number, with a correlation ID | A submission reference, refusal or uncertain result |
-| Providers and operators → communication service | Incoming message, delivery notice, bounce, unsubscribe, SMS stop or manual reply with source ID, timestamp, participants and supporting evidence | A deduplicated observation associated with a conversation, or an exception for review |
-| Communication service → application | Linked event, classification, evidence reference, delivery state, restriction, outstanding question or deadline | The application updates relationship state, assigns review and decides the next action |
+| Direction | Information exchanged |
+|---|---|
+| Application to service | Decision ID and revision, lead, property, contact and thread references, verified address or number, local time zone, restrictions, reviewed wording, due time and expiry. An offer includes its amount and current valuation reference. |
+| Service to sender | One eligible recipient, the approved property-specific inquiry and a unique message reference. Email uses the existing mailboxes. SMS uses one assigned number. |
+| Providers and staff to service | Replies, manual actions, delivery updates, bounce reports and contact restrictions, each with a source ID and supporting evidence. |
+| Service to application | Queue status, submission reference, verified delivery or unresolved outcome, classification, restriction, outstanding question and response deadline. |
 
-## Scheduled outbound communication
+## Recipient eligibility
 
-The queue releases due work within the approved sender’s daily allowance and the recipient’s local contact window. Before submission the service checks identity, current permission, restrictions, recent activity and available budget. SMS requires a mobile result from a number lookup. A landline can be considered for email only when an independently approved email address is available. Unresolved line types remain on hold. A submission with an uncertain result waits for reconciliation before another attempt.
+The service checks the recipient at admission and immediately before sending. Each result is recorded.
 
-## Ingestion and classification
+* Email requires valid syntax, a domain that accepts mail through an MX record, sender identification and a property reference. Suppressions, hard bounces and unsubscribes exclude the address. The recipient domain must be clear of its cooldown.
+* SMS requires a valid E.164 number classified as mobile by Telnyx Number Lookup, a property reference, sender identification in the first clause and “Reply STOP to opt out” on first contact. Suppressed numbers and prior STOP requests are excluded. Contact runs from 8 a.m. up to 9 p.m. on recipient-local business days. A message must fit one segment and 160 characters, with a segment available that day. A landline can be considered for a separately reviewed email. Unknown line types wait for evidence.
 
-The service verifies signed SMS events, normalizes addresses and telephone numbers, and matches events by source, message and conversation identifiers. Repeated events have one business effect. Opt-outs update restrictions immediately. The service separates questions, interest, objections, negotiation signals, delivery failures and manual responses. Ambiguous matches enter review. A provider’s acceptance and a confirmed delivery are recorded separately.
+Missing opt-in evidence alone does not change this screen. The host separately controls final submission. Provider policy and registration context is available in the [Telnyx messaging guide](https://developers.telnyx.com/docs/messaging) and [Google sender guidelines](https://support.google.com/a/answer/81126).
 
-## Negotiation and closing
+## Scheduling and capacity
 
-The application reviews counteroffers against property evidence, buyer criteria and approved financial limits. It returns approved communication decisions to the queue. Signed agreements, buyer commitments, deposits, title updates, settlement documents and bank receipts remain separate milestones. The application reconciles net proceeds against cleared funds before treating capital as available for another acquisition.
+The outbound target is **1,000 emails and 50 SMS per business day** at full volume. The pilot uses one business mailbox and one number. The full roster has four Gmail and six business mailboxes plus that number. The primary mailbox stays on hold. Quiet periods and capacity limits defer work. Uncertain submissions require investigation before another attempt.
 
-**Design capacity** is approximately 1,500 events per day across 1,000 email and 500 SMS events. This measure includes inbound activity, status changes and reconciliation. Actual outbound volume depends on approvals, sender limits, cost and delivery conditions.
+The engineering workload is **1,500 events per day**. One test combines 1,050 outbound events with 450 inbound messages, status updates, retries and reconciliations. A separate processing test handles 1,000 email and 500 SMS events. The service records provider acceptance and delivery independently.
+
+## Ingestion, negotiation and closing
+
+Repeated source events have one effect. A stop request immediately restricts the contact. The service routes questions, interest, objections, counteroffers and uncertain matches for review. The application recalculates the ceiling before each offer. Missing evidence or an excessive amount blocks the offer. The application owns agreements, title, settlement and reconciliation of cleared net proceeds before reinvestment.
