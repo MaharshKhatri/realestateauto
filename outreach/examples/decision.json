@@ -1,0 +1,14 @@
+{
+  "id": "demo-1", "revision": 1, "thread": "thread-1",
+  "channel": "email", "mailbox": "pool1", "endpoint": "buyer@example.invalid",
+  "property_id": "property-1/unit-2", "party": "fixture-1", "organization": "example",
+  "role": "buyer", "transaction": "fixture-case-1", "related_parties": [],
+  "market": "Toledo", "zone": "America/New_York", "purpose": "nonbinding_inquiry",
+  "created": 1798556400, "expires": 1803740400,
+  "permission_until": 1803740400, "dnc_until": 1803740400, "verification_until": 1803740400,
+  "source": "synthetic", "evidence": "fixture-v1", "permission_evidence": "permission-1",
+  "verification_evidence": "identity-1", "identity_verified": true, "identity_conflict": false,
+  "business_reviewed": true, "permitted_use": true, "channel_authorized": true,
+  "contact_verified": true, "restrictions_checked": true, "dnc_clean": true,
+  "restrictions": [], "open_conflicts": [], "approval": "reviewed"
+}
