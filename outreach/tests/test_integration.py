@@ -58,7 +58,13 @@ def area(app, tmp_path, monkeypatch):
     release.configure(app, s, START)
     with Session(app) as session, session.begin():
         p, _ = repository.upsert_property(
-            session, {"parcel_id": "TEST-8", "county": "test"}, source="test"
+            session,
+            {
+                "parcel_id": "TEST-8",
+                "county": "test",
+                "street_address": "123 Example St",
+            },
+            source="test",
         )
         lead, _ = repository.ensure_lead(session, p, primary_source="test")
         person, _ = repository.upsert_contact(
@@ -488,6 +494,9 @@ def test_scheduled_email_scope_and_recheck(app, area, db, decision, monkeypatch,
     monkeypatch.setattr(dispatch, "mailbox", lambda s: account)
     monkeypatch.setattr(release, "preflight", lambda s, e: {"ready": True})
     monkeypatch.setattr(scheduled, "time", SimpleNamespace(time=lambda: START))
+    monkeypatch.setattr(scheduled.conversation, "ENABLED", True)
+    monkeypatch.setattr(scheduled.conversation, "may_send", lambda *a, **k: True)
+    monkeypatch.setattr(scheduled.conversation, "record", lambda *a, **k: True)
     monkeypatch.setattr(sender_pool, "load_accounts", lambda: [account])
     monkeypatch.setattr(sender_pool, "pick_sender", lambda *a, **k: account)
     monkeypatch.setattr(sender_pool, "record_send", lambda *a, **k: None)

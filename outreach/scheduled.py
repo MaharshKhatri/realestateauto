@@ -8,10 +8,12 @@ from email.message import EmailMessage
 from email.utils import make_msgid
 from zoneinfo import ZoneInfo
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from core import mail
-from engine import deal_controls, outbound_authorization, sender_pool
+from db.models import Property
+from engine import conversation, deal_controls, outbound_authorization, sender_pool
 
 from . import dispatch, release, telnyx
 from .legacy import digest, point
@@ -47,6 +49,13 @@ def deliver_due(engine, review_db, ids, decision):
     if not review_db.execute("SELECT 1 FROM restriction LIMIT 1").fetchone():
         raise ValueError("unpopulated suppression store")
 
+    with engine.connect() as con:
+        street = con.scalar(
+            select(Property.street_address).where(Property.id == ids["property_id"])
+        )
+    if not street or not conversation.ENABLED:
+        raise ValueError("missing address or conversation history")
+
     def verify(con):
         now = int(time.time())
         release.assert_scope(con, s, "ramp")
@@ -57,6 +66,18 @@ def deliver_due(engine, review_db, ids, decision):
             < 20
             or dispatch.contact_record(con, ids, channel) != address
             or gate(review_db, decision, address, now)
+            or con.scalar(
+                select(Property.street_address).where(Property.id == ids["property_id"])
+            )
+            != street
+            or not conversation.may_send(
+                address,
+                channel,
+                "cold",
+                text,
+                street,
+                mailbox=s["mailbox"] if channel == "email" else "",
+            )
         ):
             raise ValueError("decision held")
 
@@ -87,13 +108,13 @@ def deliver_due(engine, review_db, ids, decision):
         if not outbound_authorization.authorize_email(message, primary=False).allowed:
             raise ValueError("mail held")
         dispatch.enqueue_email(engine, s, ids, decision, review_db, text)
-        _deliver_email(engine, s, key, address, message, account, verify)
+        _deliver_email(engine, s, key, address, message, account, verify, street)
     else:
         raise ValueError("invalid channel or subject")
     return "submitted"
 
 
-def _deliver_email(engine, s, key, address, message, account, verify):
+def _deliver_email(engine, s, key, address, message, account, verify, street):
     with locked(engine) as con:
         verify(con)
         now = int(time.time())
@@ -138,6 +159,17 @@ def _deliver_email(engine, s, key, address, message, account, verify):
                     session, account.id, str(message["Message-ID"]), to=address
                 )
             state = "submitted"
+            if not conversation.record(
+                address,
+                channel="email",
+                direction="out",
+                kind="cold",
+                text=message.get_content().strip(),
+                street=street,
+                mailbox=account.id,
+                message_id=str(message["Message-ID"]),
+            ):
+                raise ValueError("submitted email requires conversation reconciliation")
     finally:
         with locked(engine) as con:
             con.execute(
