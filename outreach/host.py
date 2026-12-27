@@ -23,6 +23,7 @@ def cycle(
 ):
     now = int(clock())
     with closing(open_store(path)) as db:
+        bridge.restore_restrictions(engine, db)
         intake_counts = intake.pull(engine, db, paths()[1], now)
         exported = bridge.mirror(engine, db, now)
     imported = bridge.collect(engine)

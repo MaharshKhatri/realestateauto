@@ -53,18 +53,8 @@ def deliver_due(engine, review_db, ids, decision):
         release.assert_scope(c, s, "ramp")
         governor.active(c, int(time.time()))
         if channel == "email":
-            excluded = c.exec_driver_sql(
-                "SELECT excluded FROM outreach_feed WHERE job_key=?", (key,)
-            ).scalar()
             preferred = decision.get("mailbox")
-            if preferred == "primary":
-                raise ValueError("primary held")
-            if preferred and not excluded:
-                paused = c.exec_driver_sql(
-                    "SELECT domain FROM outreach_mailbox WHERE box=? AND paused IS NOT NULL",
-                    (preferred,),
-                ).scalar()
-                excluded = paused or None
+            excluded = governor.exclusion(c, key, preferred)
             box, _ = governor.plan(
                 c,
                 key,
@@ -104,7 +94,7 @@ def deliver_due(engine, review_db, ids, decision):
                 (s["mailbox"], s["email"]),
             ).first()
         ):
-            raise ValueError("sender paused")
+            raise AuthenticationRefused(s["mailbox"])
         if offer:
             if (
                 channel != "email"
@@ -204,7 +194,7 @@ def _deliver_email(
         )
         if claimed.rowcount != 1:
             raise ValueError("email claim refused")
-    state = "uncertain"
+    state = "held"
     try:
         with smtplib.SMTP("smtp.gmail.com", 587, timeout=12) as client:
             client.ehlo()
@@ -222,12 +212,13 @@ def _deliver_email(
                 ]
                 picked = sender_pool.pick_sender(session, "opener", exclude=excluded)
                 if picked != account or release.mailbox(s) != account:
-                    raise ValueError("sender unavailable")
+                    raise AuthenticationRefused(account.id)
                 verify(session.connection())
                 if not outbound_authorization.authorize_email(
                     message, primary=False
                 ).allowed:
                     raise ValueError("mail held")
+                state = "uncertain"
                 if client.send_message(
                     message, from_addr=account.email, to_addrs=[address]
                 ):
@@ -247,6 +238,9 @@ def _deliver_email(
                 message_id=str(message["Message-ID"]),
             ):
                 raise ValueError("submitted email requires conversation reconciliation")
+    except AuthenticationRefused:
+        state = "auth_refused"
+        raise
     finally:
         with locked(engine) as con:
             con.execute(

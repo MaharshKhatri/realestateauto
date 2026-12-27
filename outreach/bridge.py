@@ -324,6 +324,8 @@ def restore_restrictions(engine, db):
                 "SELECT payload FROM outreach_event WHERE origin='restriction'"
             )
         ]
+    if not records:
+        return 0
     return import_stops(
         db,
         (
@@ -338,6 +340,6 @@ def recover_review(engine, db, now):
     restore_restrictions(engine, db)
     with locked(engine) as c:
         c.exec_driver_sql(
-            "DELETE FROM outreach_cursor WHERE stream IN ('observation','restriction','exception')"
+            "DELETE FROM outreach_cursor WHERE stream IN ('observation','restriction','exception','sms_in','email_in')"
         )
     return mirror(engine, db, now)

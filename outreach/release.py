@@ -15,6 +15,9 @@ from .legacy import digest, point
 from .migration import check, locked, paths, release, sender, sms_check
 from .preflight import config as operator_file
 
+# Immutable operator hold, including normalized Gmail aliases and a mislabeled roster.
+HELD_ADDRESS_DIGEST = "26b82f2a72837a4e01390f4dda7d8f2b3b2c444b8e2b88803145672658ffefb5"
+
 
 def scope():
     config.settings()
@@ -33,6 +36,7 @@ def scope():
         if (
             b["operator_hold"]
             or ident == "primary"
+            or digest(value) == HELD_ADDRESS_DIGEST
             or value == point("email", primary["address"])
             or value == str(config.env("SMTP_USER", "")).lower()
         ):
@@ -207,6 +211,11 @@ def abort(engine, now):
 
 
 def mailbox(s, authenticate=False):
+    if (
+        s["mailbox"] == "primary"
+        or digest(point("email", s["email"])) == HELD_ADDRESS_DIGEST
+    ):
+        raise ValueError("primary hold")
     drops = Path(
         config.env("NATIONAL_AUTOPILOT_DROPS") or config.DATA_DIR / "overnight_drops"
     )

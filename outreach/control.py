@@ -8,7 +8,7 @@ from pathlib import Path
 
 from core.config import load_dotenv
 
-from . import budget, dispatch, migration, promotion, release, telnyx
+from . import budget, dispatch, governor, migration, promotion, release, telnyx
 from .analysis import detail_records, projection, replay_lines
 from .legacy import digest, reconcile
 
@@ -123,6 +123,13 @@ def run(action, file=None):
         if file is None:
             raise ValueError("manifest required")
         return dispatch.run_canary(engine, s, file)
+    if action == "resume-mailbox":
+        request = json.loads(file.read_text())
+        box = request["box"]
+        release.mailbox(release.routed(s, box), True)
+        with migration.locked(engine) as con:
+            release.assert_scope(con, s, "ramp")
+            return governor.resume(con, box, request["evidence_ref"], now)
     if action == "quality-close":
         rows = [json.loads(line) for line in file.read_text().splitlines()]
         with migration.locked(engine) as con:
@@ -161,6 +168,7 @@ def main():
             "soak",
             "ramp",
             "quality-close",
+            "resume-mailbox",
             "pause",
             "status",
         ),

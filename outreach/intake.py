@@ -71,19 +71,19 @@ def pull(engine, db, ledger, now):
                 elif row["body_text"] and row["received_at"]:
                     events.record(
                         db,
-                        dict(
-                            origin="host_email",
-                            source_id=key,
-                            channel="email",
-                            endpoint=endpoint,
-                            thread=row["in_reply_to"] or key,
-                            evidence=key,
-                            body=row["body_text"],
-                            outcome="inbound",
-                            observed=int(
+                        {
+                            "origin": "host_email",
+                            "source_id": key,
+                            "channel": "email",
+                            "endpoint": endpoint,
+                            "thread": row["in_reply_to"] or key,
+                            "evidence": key,
+                            "body": row["body_text"],
+                            "outcome": "inbound",
+                            "observed": int(
                                 row["received_at"].replace(tzinfo=ET).timestamp()
                             ),
-                        ),
+                        },
                         now,
                     )
                 else:
@@ -99,17 +99,17 @@ def pull(engine, db, ledger, now):
             if row["text"].strip():
                 events.record(
                     db,
-                    dict(
-                        origin="host_sms/" + row["provider"],
-                        source_id=key,
-                        channel="sms",
-                        endpoint=row["from_phone"],
-                        thread=row["message_id"] or key,
-                        evidence=key,
-                        body=row["text"],
-                        outcome="inbound",
-                        observed=int(stamp.timestamp()),
-                    ),
+                    {
+                        "origin": "host_sms/" + row["provider"],
+                        "source_id": key,
+                        "channel": "sms",
+                        "endpoint": row["from_phone"],
+                        "thread": row["message_id"] or key,
+                        "evidence": key,
+                        "body": row["text"],
+                        "outcome": "inbound",
+                        "observed": int(stamp.timestamp()),
+                    },
                     now,
                 )
             else:

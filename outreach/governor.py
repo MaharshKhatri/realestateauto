@@ -165,14 +165,15 @@ def failover(c, box, key, now):
     row = c.exec_driver_sql(
         "SELECT state FROM outreach_job WHERE job_key=?", (key,)
     ).first()
-    if row and row[0] != "auth_refused":
+    if row and row[0] not in {"auth_refused", "queued"}:
         raise ValueError("ambiguous provider outcome")
     domain = pause(c, box, "auth", now)
     c.exec_driver_sql(
         "DELETE FROM outreach_dispatch WHERE job_key=? AND box=?", (key, box)
     )
     c.exec_driver_sql(
-        "DELETE FROM outreach_job WHERE job_key=? AND state='auth_refused'", (key,)
+        "DELETE FROM outreach_job WHERE job_key=? AND state IN ('auth_refused','queued')",
+        (key,),
     )
     c.exec_driver_sql(
         "UPDATE outreach_feed SET excluded=? WHERE job_key=?", (domain, key)
@@ -217,3 +218,31 @@ def feedback(c, source_id, key, kind, now):
         pause(c, box, "bounce" if bounces * 100 >= 4 * n else "complaint", now)
         return "paused"
     return "recorded"
+
+
+def exclusion(c, key, preferred):
+    if preferred == "primary":
+        raise ValueError("primary held")
+    excluded = c.exec_driver_sql(
+        "SELECT excluded FROM outreach_feed WHERE job_key=?", (key,)
+    ).scalar()
+    if preferred and not excluded:
+        excluded = c.exec_driver_sql(
+            "SELECT domain FROM outreach_mailbox WHERE box=? AND paused IS NOT NULL",
+            (preferred,),
+        ).scalar()
+    return excluded
+
+
+def resume(c, box, evidence, now):
+    if (
+        not evidence
+        or not evidence.strip()
+        or not c.exec_driver_sql(
+            "UPDATE outreach_mailbox SET paused=NULL WHERE box=? AND paused IS NOT NULL AND enabled=1",
+            (box,),
+        ).rowcount
+    ):
+        raise ValueError("pause or evidence missing")
+    audit(c, now, "mailbox_resume", box, evidence=evidence)
+    return {"resumed": box}
