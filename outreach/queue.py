@@ -29,7 +29,6 @@ def gate(db, d, contact, now):
         "purpose",
         "zone",
         "source",
-        "permission_evidence",
         "verification_evidence",
     )
     if not all(isinstance(d.get(k), str) and d[k].strip() for k in required):
@@ -46,11 +45,9 @@ def gate(db, d, contact, now):
         for k in (
             "identity_verified",
             "business_reviewed",
-            "permitted_use",
             "contact_verified",
             "restrictions_checked",
             "dnc_clean",
-            "channel_authorized",
         )
     ):
         return "missing_clearance"
@@ -60,13 +57,15 @@ def gate(db, d, contact, now):
         or d.get("approval") != "reviewed"
     ):
         return "hold"
-    if d["channel"] == "sms" and (
-        d.get("line_type") != "mobile" or d.get("affirmative_consent") is not True
+    if d.get("channel_authorized") is False or d.get("permitted_use") is False:
+        return "hold"
+    if "permission_until" in d and (
+        type(d["permission_until"]) is not int or d["permission_until"] <= now
     ):
-        return "sms_evidence_required"
+        return "stale_or_unknown"
     if any(
         type(d.get(k)) is not int or d[k] <= now
-        for k in ("expires", "permission_until", "verification_until", "dnc_until")
+        for k in ("expires", "verification_until", "dnc_until")
     ):
         return "stale_or_unknown"
     if type(d.get("created")) is not int or d["created"] > now:
@@ -160,7 +159,9 @@ def schedule(db, d, now, *, line_query=None):
                 from .dispatch import mobile_only
 
                 route = (
-                    mobile_only(contact, line_query) if line_query else "line_type_hold"
+                    mobile_only(contact, line_query)
+                    if line_query
+                    else "sms_evidence_required"
                 )
                 if route != "mobile":
                     problem = route

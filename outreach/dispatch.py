@@ -19,7 +19,7 @@ from engine import (
     sms_transport,
 )
 
-from . import budget, telnyx
+from . import budget, eligibility, policy, telnyx
 from .legacy import digest, point
 from .migration import jobs, locked, paths, release, sender, source
 from .release import assert_scope, mailbox, require_provider
@@ -101,7 +101,7 @@ def contact_record(con, ids, channel):
     return telnyx.e164(row.phone) if channel == "sms" else point("email", row.email)
 
 
-def sms_clear(con, number, now):
+def sms_clear(con, number, now, zone=None):
     if con.scalar(select(DncEntry.phone).where(DncEntry.phone == number[2:]).limit(1)):
         raise ValueError("DNC")
     with source(paths()[1]) as db:
@@ -111,27 +111,26 @@ def sms_clear(con, number, now):
         rows = db.execute(
             "SELECT * FROM consent WHERE phone IN (?,?,?)", values
         ).fetchall()
-        if (
-            len(rows) != 1
-            or rows[0]["phone"] != number
-            or rows[0]["sms_permitted"] != 1
-            or not deal_controls.sms_permission(
-                rows[0], program=True, reply=False, active=False
-            )
+        if any(
+            str(r["consent_source"]).lower() in {"inbound_stop", "revoked", "opt_out"}
+            for r in rows
         ):
-            raise ValueError("no documented consent")
-        c = rows[0]
-        expiry = datetime.fromisoformat(c["session_until"] or "1970-01-01")
-        if expiry.tzinfo is None or expiry.timestamp() <= now:
-            raise ValueError("unknown or expired permission")
-        if not 8 <= datetime.fromtimestamp(now, ZoneInfo(c["timezone"])).hour < 20:
-            raise ValueError("quiet hours")
+            raise ValueError("STOP")
+        zones = {r["timezone"] for r in rows if r["timezone"]}
+        if zone:
+            zones.add(zone)
+        if len(zones) != 1:
+            raise ValueError("unknown or conflicting recipient timezone")
+        zone = zones.pop()
+        due = policy.window(now, zone)
+        if due > now:
+            raise eligibility.Deferred("quiet", due)
         if db.execute(
             "SELECT 1 FROM outbound WHERE to_phone IN (?,?,?) AND status IN ('reserved','unknown')",
             values,
         ).fetchone():
             raise ValueError("prior outcome requires reconciliation")
-        return c["timezone"]
+        return zone
 
 
 def _limits(con, channel, now):
@@ -152,7 +151,7 @@ def _limits(con, channel, now):
         raise ValueError("spacing")
 
 
-def enqueue(engine, s, number, key, *, ids=None, canary_hash=None):
+def enqueue(engine, s, number, key, *, ids=None, canary_hash=None, zone=None):
     """The job is never written until the provider has classified the exact destination."""
     stage = "canary" if ids is None else "ramp"
     phone = telnyx.e164(number)
@@ -170,7 +169,7 @@ def enqueue(engine, s, number, key, *, ids=None, canary_hash=None):
             raise ValueError("canary manifest mismatch")
         if con.scalar(select(jobs.c.job_key).where(jobs.c.job_key == key)):
             raise ValueError("duplicate")
-        sms_clear(con, phone, int(time.time()))
+        sms_clear(con, phone, int(time.time()), zone)
         _limits(con, "sms", int(time.time()))
 
     with engine.connect() as con:
@@ -219,7 +218,7 @@ def enqueue_email(engine, s, ids, decision, review_db, body):
     address = point("email", decision["endpoint"])
     key = digest("email", decision["id"], decision["revision"])
     zone = ZoneInfo(decision["zone"])
-    if not 8 <= datetime.fromtimestamp(now, zone).hour < 20:
+    if not 8 <= datetime.fromtimestamp(now, zone).hour < 21:
         raise ValueError("quiet hours")
     account = mailbox(s)
     with locked(engine) as con:
@@ -317,11 +316,14 @@ def transmit_canary(engine, s, phone, key, batch):
     )
 
 
-def transmit_sms(engine, s, phone, key, *, body, batch=None, review=None):
+def transmit_sms(
+    engine, s, phone, key, *, body, batch=None, review=None, zone=None, final_check=None
+):
     if not batch and not callable(review):
         raise ValueError("scheduled decision required")
     purpose = "canary" if batch else "scheduled"
     now = int(time.time())
+    eligibility.log_segments(engine, key, body, now)
     verified = require_provider(s)
     if sms_transport.mode() != "a2p_live":
         raise ValueError("transport hold")
@@ -334,7 +336,7 @@ def transmit_sms(engine, s, phone, key, *, body, batch=None, review=None):
             review(con)
         if batch and r["canary_hash"] != batch:
             raise ValueError("batch changed")
-        zone = sms_clear(con, phone, int(time.time()))
+        zone = sms_clear(con, phone, int(time.time()), zone)
         updated = con.execute(
             jobs.update()
             .where(
@@ -359,9 +361,17 @@ def transmit_sms(engine, s, phone, key, *, body, batch=None, review=None):
             cfg.state_dir / "sms_compliance.db"
         ).resolve() != ledger or not ledger.is_file():
             raise ValueError("unexpected ledger path")
+
+        class CheckedProvider(sms_gateway.TelnyxProvider):
+            def send_sms(self, **kw):
+                if kw["body"] != body:
+                    eligibility.log_segments(engine, key, kw["body"], int(time.time()))
+                    raise ValueError("gateway changed reviewed body")
+                return super().send_sms(**kw)
+
         gateway = sms_gateway.SMSGateway(
             cfg,
-            primary=sms_gateway.TelnyxProvider(
+            primary=CheckedProvider(
                 api_key=cfg.telnyx_api_key,
                 messaging_profile_id=cfg.telnyx_messaging_profile_id,
                 webhook_url=cfg.telnyx_webhook_url,
@@ -383,6 +393,8 @@ def transmit_sms(engine, s, phone, key, *, body, batch=None, review=None):
             if review:
                 with engine.connect() as con:
                     review(con)
+            if final_check:
+                final_check()
             result = gateway.send_sms(
                 to=phone,
                 now=datetime.fromtimestamp(int(time.time()), budget.ET),

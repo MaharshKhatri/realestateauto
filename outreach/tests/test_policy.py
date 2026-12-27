@@ -82,3 +82,65 @@ def test_fast_evidence():
         pr.score(r["reviews"], 150)
     with pytest.raises(ValueError):
         pr.score(evidence(START, 149)["reviews"], 150)
+
+
+@pytest.mark.parametrize(
+    "body,expected",
+    [
+        ("A" * 160, 1),
+        ("A" * 161, 2),
+        ("^" * 81, 2),
+        ("買" * 70, 1),
+        ("買" * 71, 2),
+        ("🏡" * 36, 2),
+    ],
+)
+def test_segment_cost(body, expected):
+    from outreach.eligibility import measure
+
+    assert measure(body)["segments"] == expected
+
+
+def test_eligibility_without_discovery_flags(db, decision):
+    from outreach import eligibility as e
+    from outreach import queue
+
+    d = {
+        k: v
+        for k, v in decision.items()
+        if not k.startswith("permission")
+        and k not in {"permitted_use", "channel_authorized"}
+    }
+    d.update(
+        channel="sms",
+        endpoint="+12025550102",
+        body="Khatri Acquisitions, is 123 Example St still listed? Reply STOP to opt out",
+    )
+    assert queue.gate(db, d, d["endpoint"], START) is None
+    e.check_recipient(db, d, "123 Example St", START)
+    with pytest.raises(ValueError, match="notice"):
+        e.check_recipient(
+            db, d | {"body": d["body"].split("?")[0]}, "123 Example St", START
+        )
+    with pytest.raises(ValueError, match="property"):
+        e.check_recipient(db, d, "124 Other St", START)
+    with pytest.raises(ValueError, match="sender"):
+        e.check_recipient(
+            db, d | {"body": "Hello, " + d["body"]}, "123 Example St", START
+        )
+    with pytest.raises(ValueError, match="MX"):
+        e.content(
+            "email",
+            "test@example.org",
+            d["body"],
+            "123 Example St",
+            mx=lambda domain: False,
+        )
+    with pytest.raises(ValueError, match="syntax"):
+        e.content(
+            "email",
+            "bad..email@example.org",
+            d["body"],
+            "123 Example St",
+            mx=lambda domain: True,
+        )

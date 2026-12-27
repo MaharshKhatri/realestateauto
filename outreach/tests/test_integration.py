@@ -503,6 +503,7 @@ def test_scheduled_email_scope_and_recheck(app, area, db, decision, monkeypatch,
     monkeypatch.setattr(release, "mailbox", lambda s: account)
     monkeypatch.setattr(dispatch, "mailbox", lambda s: account)
     monkeypatch.setattr(release, "preflight", lambda s, e: {"ready": True})
+    monkeypatch.setattr(scheduled.eligibility, "resolve_mx", lambda domain: True)
     monkeypatch.setattr(scheduled, "time", SimpleNamespace(time=lambda: START))
     monkeypatch.setattr(scheduled.conversation, "ENABLED", True)
     monkeypatch.setattr(scheduled.conversation, "may_send", lambda *a, **k: True)
@@ -545,7 +546,7 @@ def test_scheduled_email_scope_and_recheck(app, area, db, decision, monkeypatch,
         approval_ref="test",
         due=START,
         subject="Question",
-        body="Is this still available?",
+        body="Khatri Acquisitions. Is 123 Example St still available?",
     )
     decision["property_id"] = str(ids["property_id"])
     decision["approved_digest"] = digest(
@@ -583,3 +584,22 @@ def test_line_replay_uses_both_populations(tmp_path):
     assert r["projected_failure_pct"] == 50 and len(calls) == 2
     assert r["excluded"] == {"email_only/sent": 1, "email_only/failed": 1}
     assert r["matched_and_excluded"]["unresolved"] == 1
+
+
+def test_multisegment_is_logged_before_cost(app, area):
+    from outreach.eligibility import SegmentError, log_segments
+
+    for i, text in enumerate(["a" * 161, "^" * 81]):
+        with pytest.raises(SegmentError):
+            log_segments(app, digest(i), text, START)
+    with app.connect() as c:
+        assert c.exec_driver_sql(
+            "SELECT segments,accepted FROM outreach_segment"
+        ).all() == [(2, 0), (2, 0)]
+        assert (
+            c.exec_driver_sql(
+                "SELECT count(*) FROM outreach_audit WHERE kind='segment_budget_rejected'"
+            ).scalar()
+            == 2
+        )
+        assert c.scalar(select(func.count()).select_from(m.charges)) == 0

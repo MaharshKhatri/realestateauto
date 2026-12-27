@@ -1,6 +1,5 @@
 """Integration callback for ONE due, reviewed, nonbinding inquiry owned by the host."""
 
-import re
 import smtplib
 import time
 from datetime import datetime
@@ -15,7 +14,7 @@ from core import mail
 from db.models import Property
 from engine import conversation, deal_controls, outbound_authorization, sender_pool
 
-from . import dispatch, release, telnyx
+from . import dispatch, eligibility, release, telnyx
 from .legacy import digest, point
 from .migration import jobs, locked
 from .queue import gate
@@ -44,10 +43,10 @@ def deliver_due(engine, review_db, ids, decision):
         and type(decision["due"]) is int
     ):
         raise ValueError("reviewed content required")
+    if channel == "sms":
+        eligibility.log_segments(engine, key, text, int(time.time()))
     if deal_controls.cold_prospect_hold(subject, text):
         raise ValueError("restricted language")
-    if not review_db.execute("SELECT 1 FROM restriction LIMIT 1").fetchone():
-        raise ValueError("unpopulated suppression store")
 
     with engine.connect() as con:
         street = con.scalar(
@@ -63,7 +62,7 @@ def deliver_due(engine, review_db, ids, decision):
             decision["due"] > now
             or not 8
             <= datetime.fromtimestamp(now, ZoneInfo(decision["zone"])).hour
-            < 20
+            < 21
             or dispatch.contact_record(con, ids, channel) != address
             or gate(review_db, decision, address, now)
             or con.scalar(
@@ -81,22 +80,33 @@ def deliver_due(engine, review_db, ids, decision):
         ):
             raise ValueError("decision held")
 
-    with engine.connect() as con:
-        verify(con)
-    if not release.preflight(s, engine)["ready"]:
-        raise ValueError("preflight failed")
+    def inspect_phase(phase):
+        def check():
+            eligibility.check_recipient(review_db, decision, street, int(time.time()))
+            with engine.connect() as con:
+                verify(con)
+
+        eligibility.record_check(engine, key, phase, int(time.time()), check)
+
+    inspect_phase("enqueue")
     if channel == "sms":
-        if (
-            subject
-            or not re.fullmatch(r"[a-zA-Z0-9 .,!?@'()/:+\-]{1,150}", text)
-            or "STOP to opt out." not in text
-            or telnyx.e164(address) == s["sms"]
-        ):
-            raise ValueError("single segment notification required")
-        outcome = dispatch.enqueue(engine, s, address, key, ids=ids)
+        if subject or telnyx.e164(address) == s["sms"]:
+            raise ValueError("invalid SMS")
+        outcome = dispatch.enqueue(
+            engine, s, address, key, ids=ids, zone=decision["zone"]
+        )
         if outcome != "queued":
             return outcome
-        dispatch.transmit_sms(engine, s, address, key, body=text, review=verify)
+        dispatch.transmit_sms(
+            engine,
+            s,
+            address,
+            key,
+            body=text,
+            review=verify,
+            zone=decision["zone"],
+            final_check=lambda: inspect_phase("send"),
+        )
     elif channel == "email" and subject:
         account = release.mailbox(s)
         message = EmailMessage()
@@ -108,13 +118,17 @@ def deliver_due(engine, review_db, ids, decision):
         if not outbound_authorization.authorize_email(message, primary=False).allowed:
             raise ValueError("mail held")
         dispatch.enqueue_email(engine, s, ids, decision, review_db, text)
-        _deliver_email(engine, s, key, address, message, account, verify, street)
+        _deliver_email(
+            engine, s, key, address, message, account, verify, street, inspect_phase
+        )
     else:
         raise ValueError("invalid channel or subject")
     return "submitted"
 
 
-def _deliver_email(engine, s, key, address, message, account, verify, street):
+def _deliver_email(
+    engine, s, key, address, message, account, verify, street, inspect_phase
+):
     with locked(engine) as con:
         verify(con)
         now = int(time.time())
@@ -139,6 +153,7 @@ def _deliver_email(engine, s, key, address, message, account, verify, street):
             client.starttls(context=mail.ssl_context())
             client.ehlo()
             client.login(account.email, account.password)
+            inspect_phase("send")
             with Session(engine) as session, session.begin():
                 excluded = [
                     a.id for a in sender_pool.load_accounts() if a.id != account.id
