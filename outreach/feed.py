@@ -4,7 +4,7 @@ import json
 import time
 from contextlib import closing
 
-from . import scheduled
+from . import governor, scheduled
 from .bridge import insert_event
 from .eligibility import Deferred
 from .migration import locked
@@ -65,6 +65,12 @@ def once(engine, path, channel, stop, *, deliver=None, clock=time.time):
             raise Deferred("shutdown", now)
         with closing(open_store(path)) as db:
             state = (deliver or scheduled.deliver_due)(engine, db, ids, d)
+    except scheduled.AuthenticationRefused as exc:
+        with locked(engine) as c:
+            governor.failover(c, exc.box, key, int(clock()))
+        state = "pending"
+        due = int(clock())
+        reason = "auth_failover"
     except Deferred as exc:
         state = "pending"
         due = exc.due

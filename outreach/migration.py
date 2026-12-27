@@ -32,19 +32,29 @@ from db.models import (
     Lead,
     MailSuppression,
     Property,
+    Valuation,
 )
 from engine import desk_state, sqlite_safe
 
 VERSION = 1
 LIMIT_MICRO_USD = 60_000_000
-BASE = (Contact, DncEntry, InboundReply, Interaction, Lead, MailSuppression, Property)
+BASE = (
+    Contact,
+    DncEntry,
+    InboundReply,
+    Interaction,
+    Lead,
+    MailSuppression,
+    Property,
+    Valuation,
+)
 SMS = {
     "dnc": "phone reason source created_at",
     "consent": "phone sms_permitted consent_source timezone business_line session_until updated_at",
     "outbound": "idempotency_key to_phone from_phone provider_message_id status created_at error",
     "desk_sms": "id phone from_number provider_id status parts",
     "desk_sms_receipt": "provider_id phone status errors",
-    "inbound": "provider event_id message_id from_phone to_phone received_at",
+    "inbound": "provider event_id message_id from_phone to_phone received_at text",
     "outbox": "id to_phone from_phone status",
 }
 metadata = MetaData()

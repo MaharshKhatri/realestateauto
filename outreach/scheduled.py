@@ -14,15 +14,21 @@ from core import mail
 from db.models import Property
 from engine import conversation, deal_controls, outbound_authorization, sender_pool
 
-from . import bridge, dispatch, eligibility, release, telnyx
+from . import bridge, dispatch, eligibility, governor, release, telnyx
 from .legacy import digest, point
 from .migration import jobs, locked
 from .queue import gate
 
 
+class AuthenticationRefused(ValueError):
+    def __init__(self, box):
+        self.box = box
+        super().__init__("mailbox authentication refused")
+
+
 def deliver_due(engine, review_db, ids, decision):
     """The host provides the complete reviewed message and current restriction store.
-    No primary or alternate sender, background loop, retry, or implicit channel change.
+    A pre-submit account failure returns to the host. Ambiguous results never retry.
     """
     s = release.scope()
     channel = decision["channel"]
@@ -43,6 +49,37 @@ def deliver_due(engine, review_db, ids, decision):
         and type(decision["due"]) is int
     ):
         raise ValueError("reviewed content required")
+    with engine.connect() as c:
+        release.assert_scope(c, s, "ramp")
+        governor.active(c, int(time.time()))
+        if channel == "email":
+            excluded = c.exec_driver_sql(
+                "SELECT excluded FROM outreach_feed WHERE job_key=?", (key,)
+            ).scalar()
+            preferred = decision.get("mailbox")
+            if preferred == "primary":
+                raise ValueError("primary held")
+            if preferred and not excluded:
+                paused = c.exec_driver_sql(
+                    "SELECT domain FROM outreach_mailbox WHERE box=? AND paused IS NOT NULL",
+                    (preferred,),
+                ).scalar()
+                excluded = paused or None
+            box, _ = governor.plan(
+                c,
+                key,
+                channel,
+                int(time.time()),
+                decision["zone"],
+                recipient=address.split("@")[1],
+                preferred=preferred,
+                account_limits={
+                    a.id: a.daily_cap for a in sender_pool.load_accounts() if a.is_pool
+                },
+                excluded=excluded,
+            )
+            s = release.routed(s, box)
+            decision = decision | {"mailbox": box}
     if channel == "sms":
         eligibility.log_segments(engine, key, text, int(time.time()))
     offer = decision["purpose"] == "reviewed_offer"
@@ -59,6 +96,15 @@ def deliver_due(engine, review_db, ids, decision):
     def verify(con):
         now = int(time.time())
         release.assert_scope(con, s, "ramp")
+        governor.active(con, now)
+        if (
+            channel == "email"
+            and not con.exec_driver_sql(
+                "SELECT 1 FROM outreach_mailbox WHERE box=? AND address=? AND enabled=1 AND paused IS NULL",
+                (s["mailbox"], s["email"]),
+            ).first()
+        ):
+            raise ValueError("sender paused")
         if offer:
             if (
                 channel != "email"
@@ -117,7 +163,10 @@ def deliver_due(engine, review_db, ids, decision):
             final_check=lambda: inspect_phase("send"),
         )
     elif channel == "email" and subject:
-        account = release.mailbox(s)
+        try:
+            account = release.mailbox(s)
+        except (ValueError, OSError) as exc:
+            raise AuthenticationRefused(s["mailbox"]) from exc
         message = EmailMessage()
         message["From"] = account.email
         message["To"] = address
@@ -161,7 +210,11 @@ def _deliver_email(
             client.ehlo()
             client.starttls(context=mail.ssl_context())
             client.ehlo()
-            client.login(account.email, account.password)
+            try:
+                client.login(account.email, account.password)
+            except smtplib.SMTPAuthenticationError as exc:
+                state = "auth_refused"
+                raise AuthenticationRefused(account.id) from exc
             inspect_phase("send")
             with Session(engine) as session, session.begin():
                 excluded = [

@@ -128,6 +128,11 @@ def run(action, file=None):
         with migration.locked(engine) as con:
             release.assert_scope(con, s, "ramp")
             return promotion.complete(con, now, rows)
+    if action == "ramp":
+        if len(s["roster"]) != 10:
+            raise ValueError("full roster required")
+        for box in s["roster"]:
+            release.mailbox(release.routed(s, box), True)
     evidence = json.loads(file.read_text()) if action == "ramp" and file else None
     return release.advance(engine, s, action, int(time.time()), evidence)
 

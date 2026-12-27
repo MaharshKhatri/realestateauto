@@ -85,6 +85,11 @@ def area(app, tmp_path, monkeypatch):
         ids = {"property_id": p.id, "contact_id": person.id, "lead_id": lead.id}
     with m.locked(app) as c:
         c.execute(m.release.update().values(stage="ramp"))
+        c.exec_driver_sql("UPDATE outreach_mailbox SET enabled=1")
+        c.exec_driver_sql(
+            "INSERT INTO outreach_quality VALUES(1,'standard',?,NULL,'{}','{}')",
+            (START,),
+        )
     monkeypatch.setattr(dispatch, "time", SimpleNamespace(time=lambda: START))
     monkeypatch.setattr(
         dispatch, "require_provider", lambda s: {"balance_micro_usd": 25000000}

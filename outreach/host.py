@@ -13,7 +13,7 @@ from threading import Event
 
 from core.config import load_dotenv
 
-from . import bridge, feed, policy, reconciliation
+from . import bridge, feed, intake, policy, reconciliation
 from .migration import engine_for, paths
 from .store import open_store
 
@@ -23,6 +23,7 @@ def cycle(
 ):
     now = int(clock())
     with closing(open_store(path)) as db:
+        intake_counts = intake.pull(engine, db, paths()[1], now)
         exported = bridge.mirror(engine, db, now)
     imported = bridge.collect(engine)
     reconciled = reconciliation.sweep(engine, now, lookup)
@@ -36,6 +37,7 @@ def cycle(
         ]
         counts = Counter(f.result() for f in futures)
     return {
+        "intake": intake_counts,
         "exported": exported,
         "imported": imported,
         "reconciliation": reconciled,
@@ -67,6 +69,7 @@ def main():
         elif args.action == "status":
             with engine.connect() as c:
                 out = {
+                    "inventory": intake.inventory(c, int(time.time())),
                     "feed": dict(
                         c.exec_driver_sql(
                             "SELECT status,count(*) FROM outreach_feed GROUP BY status"
@@ -83,6 +86,8 @@ def main():
                 }
         else:
             with closing(open_store(path)) as db:
+                if args.action == "sync":
+                    intake.pull(engine, db, paths()[1], int(time.time()))
                 method = (
                     bridge.recover_review if args.action == "restore" else bridge.mirror
                 )

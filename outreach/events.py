@@ -92,6 +92,7 @@ def validate(event):
         "hard_bounce",
         "complaint",
         "soft_bounce",
+        "spam_placement",
         "manual_reply",
         "accepted",
         "sent",

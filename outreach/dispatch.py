@@ -8,7 +8,7 @@ import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 
 from db.models import Contact, DncEntry, InboundReply, Lead, LeadStage, Property
 from engine import (
@@ -19,9 +19,9 @@ from engine import (
     sms_transport,
 )
 
-from . import budget, eligibility, policy, telnyx
+from . import budget, eligibility, governor, policy, telnyx
 from .legacy import digest, point
-from .migration import jobs, locked, paths, release, sender, source
+from .migration import jobs, locked, paths, release, source
 from .release import assert_scope, mailbox, require_provider
 
 
@@ -133,24 +133,6 @@ def sms_clear(con, number, now, zone=None):
         return zone
 
 
-def _limits(con, channel, now):
-    local = datetime.fromtimestamp(now, budget.ET)
-    today = int(local.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
-    cap = con.scalar(select(sender.c.daily_cap).where(sender.c.channel == channel))
-    count = con.scalar(
-        select(func.count())
-        .select_from(jobs)
-        .where(jobs.c.channel == channel, jobs.c.checked_at >= today)
-    )
-    if count >= cap:
-        raise ValueError("daily limit")
-    last = con.scalar(
-        select(func.max(jobs.c.checked_at)).where(jobs.c.channel == channel)
-    )
-    if last and now - last < (60 if channel == "email" else 10):
-        raise ValueError("spacing")
-
-
 def enqueue(engine, s, number, key, *, ids=None, canary_hash=None, zone=None):
     """The job is never written until the provider has classified the exact destination."""
     stage = "canary" if ids is None else "ramp"
@@ -169,8 +151,9 @@ def enqueue(engine, s, number, key, *, ids=None, canary_hash=None, zone=None):
             raise ValueError("canary manifest mismatch")
         if con.scalar(select(jobs.c.job_key).where(jobs.c.job_key == key)):
             raise ValueError("duplicate")
-        sms_clear(con, phone, int(time.time()), zone)
-        _limits(con, "sms", int(time.time()))
+        tz = sms_clear(con, phone, int(time.time()), zone)
+        governor.plan(con, key, "sms", int(time.time()), tz)
+        return tz
 
     with engine.connect() as con:
         gates(con)
@@ -179,7 +162,8 @@ def enqueue(engine, s, number, key, *, ids=None, canary_hash=None, zone=None):
     if kind != "mobile":
         return kind
     with locked(engine) as con:
-        gates(con)
+        tz = gates(con)
+        governor.reserve(con, key, "sms", int(time.time()), tz)
         con.execute(
             jobs.insert().values(
                 job_key=key,
@@ -231,12 +215,16 @@ def enqueue_email(engine, s, ids, decision, review_db, body):
             recipients=[address], text=body, primary=False
         ).allowed:
             raise ValueError("email authorization denied")
-        _limits(con, "email", now)
-        if (
-            con.scalar(select(sender.c.daily_cap).where(sender.c.channel == "email"))
-            > account.daily_cap
-        ):
-            raise ValueError("mailbox capacity changed")
+        governor.reserve(
+            con,
+            key,
+            "email",
+            now,
+            decision["zone"],
+            recipient=address.split("@")[1],
+            required=s["mailbox"],
+            host_cap=account.daily_cap,
+        )
         con.execute(
             jobs.insert().values(
                 job_key=key,
@@ -432,7 +420,7 @@ def run_canary(engine, s, path):
             if phone == s["sms"]:
                 raise ValueError("self-send refused")
             sms_clear(con, phone, int(time.time()))
-    for i, phone in enumerate(numbers):
+    for phone in numbers:
         key = digest("canary", batch, phone)
         with engine.connect() as con:
             if (
@@ -440,8 +428,12 @@ def run_canary(engine, s, path):
                 == "submitted"
             ):
                 continue
-        if i:
-            time.sleep(11)
+        with engine.connect() as c:
+            after = c.exec_driver_sql(
+                "SELECT max(next_at) FROM outreach_dispatch WHERE box='sms'"
+            ).scalar()
+        if after and after > time.time():
+            time.sleep(max(0, after - time.time()))
         if enqueue(engine, s, phone, key, canary_hash=batch) != "queued":
             raise ValueError("mobile gate stopped batch")
         transmit_canary(engine, s, phone, key, batch)

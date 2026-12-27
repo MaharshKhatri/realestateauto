@@ -168,7 +168,20 @@ def state_info(con):
     }
 
 
+def routed(s, box):
+    if box == "primary" or box not in s["roster"]:
+        raise ValueError("not in released roster")
+    return s | {"_pilot": s["mailbox"], "mailbox": box, "email": s["roster"][box]}
+
+
 def assert_scope(con, s, stage):
+    original = s.copy()
+    if "_pilot" in original:
+        pilot = original.pop("_pilot")
+        if s["mailbox"] == "primary" or s["roster"].get(s["mailbox"]) != s["email"]:
+            raise ValueError("routing mismatch")
+        original.update(mailbox=pilot, email=s["roster"][pilot])
+
     r = con.execute(select(release)).mappings().one()
     rows = {
         m.channel: m.identity
@@ -177,8 +190,8 @@ def assert_scope(con, s, stage):
         )
     }
     if (
-        r["scope_hash"] != digest(s)
-        or rows != {k: s[k] for k in ("email", "sms")}
+        r["scope_hash"] != digest(original)
+        or rows != {k: original[k] for k in ("email", "sms")}
         or r["stage"] != stage
     ):
         raise ValueError("scope or release stage mismatch")

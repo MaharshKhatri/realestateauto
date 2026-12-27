@@ -305,7 +305,12 @@ def mirror(engine, db, now):
                     item.pop("resolved", None)
                     kind = origin = stream
                     ref = item["id"]
-                total += insert_event(c, origin, ref, kind, item, now)
+                inserted = insert_event(c, origin, ref, kind, item, now)
+                if inserted and stream == "observation":
+                    from .intake import email_feedback
+
+                    email_feedback(c, item, now)
+                total += inserted
                 checkpoint(c, stream, n)
     return total
 
