@@ -567,6 +567,14 @@ def test_scheduled_email_scope_and_recheck(app, area, db, decision, monkeypatch,
     with pytest.raises(ValueError):
         scheduled.deliver_due(app, db, ids, decision)
     assert len(sent) == int(not hold)
+    with app.connect() as c:
+        checks = c.exec_driver_sql(
+            "SELECT kind,detail FROM outreach_audit WHERE kind LIKE 'eligibility_%' ORDER BY seq"
+        ).all()
+    assert [(r[0], json.loads(r[1])["passed"]) for r in checks] == [
+        ("eligibility_enqueue", True),
+        ("eligibility_send", not hold),
+    ]
 
 
 def test_line_replay_uses_both_populations(tmp_path):
