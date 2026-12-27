@@ -1,6 +1,6 @@
 """Aggregate health only. No raw contact addresses, message bodies or provider keys."""
 
-from . import TARGETS
+from .policy import DISPATCH, SUPPLY, depth
 
 
 def metrics(db, now):
@@ -17,25 +17,12 @@ def metrics(db, now):
         )
 
     depths = {}
-    for channel, target in TARGETS.items():
+    for channel in DISPATCH:
         jobs = count(
             "SELECT count(*) FROM send_job j JOIN decision d ON d.id=j.decision_id WHERE j.status='queued' AND d.channel=? AND d.expires>?",
             (channel, now),
         )
-        days = jobs / target
-        depths[channel] = {
-            "scheduled": jobs,
-            "days_at_target": days,
-            "band": "page"
-            if days <= 1
-            else "critical"
-            if days <= 3
-            else "warn"
-            if days <= 5
-            else "under_10"
-            if days < 10
-            else "ok",
-        }
+        depths[channel] = depth(channel, jobs)
     oldest = count(
         "SELECT min(due) FROM send_job WHERE status='queued' AND due<=?", (now,)
     )
@@ -59,6 +46,7 @@ def metrics(db, now):
         ),
         "queue_age_seconds": None if oldest is None else now - oldest,
         "simulated_depth": depths,
+        "daily_supply_floor": SUPPLY,
         "sla": {
             "open": count("SELECT count(*) FROM reply_sla WHERE answered IS NULL"),
             "unknown_time": count(

@@ -11,6 +11,7 @@ import httpx
 
 from . import MARKETS, PRIMARY, TARGETS
 from .legacy import point
+from .policy import DISPATCH
 
 
 def config(path):
@@ -164,6 +165,7 @@ def preflight(params, root, *, public_dns=False, provider=False):
         "live_send_permitted": False,
         "markets": list(MARKETS),
         "internal_daily_workload": TARGETS,
+        "business_day_dispatch": DISPATCH,
         "historical_email_application_cap": sum(
             m["historical_daily_cap"] for m in mail
         ),

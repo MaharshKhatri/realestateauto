@@ -54,6 +54,11 @@ def area(app, tmp_path, monkeypatch):
         "email": "pool@example.invalid",
         "email_cap": 26,
     }
+    s["roster"] = {
+        f"pool{i}": f"s{i}@gmail.com" if i <= 4 else f"s{i}@corp{(i - 5) // 2}.invalid"
+        for i in range(1, 11)
+    }
+    s["roster"]["pool6"] = s["email"]
     m.upgrade(app)
     release.configure(app, s, START)
     with Session(app) as session, session.begin():
@@ -337,7 +342,7 @@ def test_receipt_and_soak(app, area, tmp_path, monkeypatch):
     s, _ = area
     monkeypatch.setattr(release, "mailbox", lambda s: SimpleNamespace(daily_cap=26))
     with m.locked(app) as c:
-        c.execute(m.release.update().values(stage="off"))
+        c.execute(m.release.update().values(stage="off", canary_hash="test"))
     assert release.advance(app, s, "seed", START)["stage"] == "seed"
     assert release.advance(app, s, "flip", START)["stage"] == "canary"
     with pytest.raises(ValueError, match="incomplete"):
@@ -372,9 +377,14 @@ def test_receipt_and_soak(app, area, tmp_path, monkeypatch):
     assert release.advance(app, s, "soak", START)["stage"] == "soak"
     with pytest.raises(ValueError, match="48 hours"):
         release.advance(app, s, "ramp", START + 48 * 3600 - 1)
-    info = release.advance(app, s, "ramp", START + 48 * 3600)
-    assert info["senders"]["sms"]["daily_cap"] == 150
-    assert info["senders"]["email"]["daily_cap"] == 26
+    from .test_policy import evidence
+
+    when = START + 48 * 3600
+    info = release.advance(app, s, "ramp", when, evidence(when, 450))
+    assert info["senders"]["sms"]["daily_cap"] == 50
+    assert info["senders"]["email"]["daily_cap"] == 1000
+    assert len(info["active_mailboxes"]) == 10
+    assert info["promotion"] == "standard"
 
 
 def test_canary_manifest(tmp_path):

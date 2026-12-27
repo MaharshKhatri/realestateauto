@@ -10,7 +10,7 @@ from sqlalchemy import select
 from core import config, mail
 from engine import sender_pool
 
-from . import telnyx
+from . import policy, promotion, telnyx
 from .legacy import digest, point
 from .migration import check, locked, paths, release, sender, sms_check
 from .preflight import config as operator_file
@@ -19,21 +19,38 @@ from .preflight import config as operator_file
 def scope():
     config.settings()
     params = operator_file(Path(os.environ["OUTREACH_OPERATOR_CONFIG"]))
-    boxes = [m for m in params["mailboxes"] if m.get("live_send_permitted") is True]
-    if len(boxes) != 1:
-        raise ValueError("choose exactly one mailbox")
-    box = boxes[0]
+    boxes = {b["id"]: b for b in params["mailboxes"]}
+    primary = boxes["primary"]
+    if primary.get("live_send_permitted") or not primary["operator_hold"]:
+        raise ValueError("primary hold")
+    box = boxes[config.env("OUTREACH_MAILBOX_ID")]
     address = point("email", box["address"])
+    roster = {}
+    for ident, b in boxes.items():
+        if b.get("live_send_permitted") is not True:
+            continue
+        value = point("email", b["address"])
+        if (
+            b["operator_hold"]
+            or ident == "primary"
+            or value == point("email", primary["address"])
+            or value == str(config.env("SMTP_USER", "")).lower()
+        ):
+            raise ValueError("held identity")
+        roster[ident] = value
     if (
-        box["id"] == "primary"
-        or box["operator_hold"]
-        or box["historical_daily_cap"] <= 0
-        or address.split("@")[1] in {"gmail.com", "googlemail.com"}
+        box["id"] not in roster
         or address != config.env("OUTREACH_MAILBOX")
-        or box["id"] != config.env("OUTREACH_MAILBOX_ID")
-        or address.lower() == str(config.env("SMTP_USER", "")).lower()
+        or address.endswith("@gmail.com")
+        or len(roster) not in {1, 10}
     ):
-        raise ValueError("mailbox scope mismatch")
+        raise ValueError("canary or roster mismatch")
+    if len(roster) == 10:
+        from collections import Counter
+
+        domains = Counter(a.split("@")[1] for a in roster.values())
+        if domains.pop("gmail.com", 0) != 4 or sorted(domains.values()) != [2, 2, 2]:
+            raise ValueError("expected four personal and three paired business domains")
     t = params["telnyx"]
     actual = telnyx.profile()
     if (
@@ -49,9 +66,9 @@ def scope():
         "sms": actual["number"],
         "mailbox": box["id"],
         "telnyx": actual,
-        "email_cap": min(
-            box["historical_daily_cap"], config.settings().outreach.daily_email_limit
-        ),
+        "email_cap": policy.CUSTOM,
+        "roster": roster,
+        "seed": policy.seed(),
     }
 
 
@@ -69,9 +86,38 @@ def configure(engine, s, now):
     with locked(engine) as con:
         check(con, True)
         state = con.execute(select(release)).mappings().one()
-        if state["stage"] != "off" or state["scope_hash"] not in {None, digest(s)}:
+        if state["stage"] != "off":
             raise ValueError("scope locked")
-        for channel, cap in [("email", min(20, s["email_cap"])), ("sms", 50)]:
+        roster = s.get("roster", {s["mailbox"]: s["email"]})
+        if state["scope_hash"] not in {None, digest(s)} and (
+            con.exec_driver_sql(
+                "SELECT 1 FROM outreach_sender WHERE live_send_permitted=1 LIMIT 1"
+            ).first()
+            or con.exec_driver_sql(
+                "SELECT 1 FROM outreach_job WHERE state IN ('queued','in_flight','uncertain') LIMIT 1"
+            ).first()
+        ):
+            raise ValueError("pause and reconcile old scope first")
+        existing = dict(
+            con.exec_driver_sql("SELECT box,address FROM outreach_mailbox").all()
+        )
+        if not existing.items() <= roster.items():
+            raise ValueError("cannot replace existing accounts")
+        for box, address in roster.items():
+            con.exec_driver_sql(
+                "INSERT OR IGNORE INTO outreach_mailbox(box,address,domain,seeded,initial) VALUES(?,?,?,?,?)",
+                (
+                    box,
+                    address,
+                    address.split("@")[1],
+                    now,
+                    s.get("seed", policy.seed()),
+                ),
+            )
+        for channel, cap in [
+            ("email", min(policy.seed(), s["email_cap"])),
+            ("sms", policy.DISPATCH["sms"]),
+        ]:
             old = con.scalar(
                 select(sender.c.identity).where(sender.c.channel == channel)
             )
@@ -98,8 +144,18 @@ def configure(engine, s, now):
 
 def state_info(con):
     r = con.execute(select(release)).mappings().one()
+    q = con.exec_driver_sql("SELECT path,due FROM outreach_quality WHERE id=1").first()
     return {
         "stage": r["stage"],
+        "canary_hash": r["canary_hash"],
+        "promotion": q[0] if q else None,
+        "reviews_due": q[1] if q else None,
+        "active_mailboxes": [
+            x[0]
+            for x in con.exec_driver_sql(
+                "SELECT box FROM outreach_mailbox WHERE enabled=1 AND paused IS NULL ORDER BY box"
+            )
+        ],
         "monthly_cap_cents": r["cap_micro_usd"] // 10000,
         "changed_at": r["changed_at"],
         "senders": {
@@ -131,6 +187,7 @@ def assert_scope(con, s, stage):
 
 def abort(engine, now):
     with locked(engine) as con:
+        con.exec_driver_sql("UPDATE outreach_mailbox SET enabled=0")
         con.execute(sender.update().values(live_send_permitted=False))
         con.execute(release.update().values(stage="off", changed_at=now))
         return state_info(con)
@@ -188,7 +245,7 @@ def preflight(s, engine):
     try:
         counts = sms_check(ledger)
         conditions["ledger_present"] = True
-        conditions["restriction_source"] = counts["dnc"] > 0 and counts["consent"] > 0
+        conditions["restriction_source"] = "dnc" in counts
     except Exception:  # noqa: BLE001 - fail closed and collect the other checks
         conditions["ledger_present"] = False
     try:
@@ -211,14 +268,17 @@ def preflight(s, engine):
         conditions["smtp_authenticated"] = True
     current = telnyx.probe(s["telnyx"])
     conditions["provider"] = current["provider_ready"]
+    funding = policy.runway(current.get("balance_micro_usd"))
+    conditions["runway"] = funding["pass"]
     return {
         "checks": conditions,
         "provider": current,
+        "funding": funding,
         "ready": all(conditions.values()),
     }
 
 
-def advance(engine, s, command, now):
+def advance(engine, s, command, now, evidence=None):
     from .dispatch import canary_outcomes
 
     expected, target = {
@@ -232,26 +292,30 @@ def advance(engine, s, command, now):
         if previous["changed_at"] > now:
             raise ValueError("clock regression")
         if command in {"soak", "ramp"}:
-            canary_outcomes(con)
-        if command == "ramp":
-            if now - previous["changed_at"] < 48 * 3600:
-                raise ValueError("48 hours have not elapsed")
-            con.execute(
-                sender.update()
-                .where(sender.c.channel == "email")
-                .values(daily_cap=min(s["email_cap"], mailbox(s).daily_cap))
-            )
-            con.execute(
-                sender.update().where(sender.c.channel == "sms").values(daily_cap=150)
-            )
+            delivered = canary_outcomes(con)
         if command == "seed":
+            con.exec_driver_sql(
+                "UPDATE outreach_mailbox SET seeded=?,initial=?,enabled=0",
+                (now, policy.seed()),
+            )
+        if command == "flip":
+            con.exec_driver_sql(
+                "UPDATE outreach_mailbox SET enabled=(box=?)", (s["mailbox"],)
+            )
+        if command == "ramp":
+            if len(s.get("roster", {})) != 10:
+                raise ValueError("full roster missing")
+            promotion.promote(con, previous, delivered, now, evidence)
+            con.exec_driver_sql("UPDATE outreach_mailbox SET enabled=1")
             con.execute(
                 sender.update()
                 .where(sender.c.channel == "email")
-                .values(daily_cap=min(20, s["email_cap"], mailbox(s).daily_cap))
+                .values(daily_cap=policy.DISPATCH["email"])
             )
-            con.execute(
-                sender.update().where(sender.c.channel == "sms").values(daily_cap=50)
-            )
+        con.execute(
+            sender.update()
+            .where(sender.c.channel == "sms")
+            .values(daily_cap=policy.DISPATCH["sms"])
+        )
         con.execute(release.update().values(stage=target, changed_at=now))
         return state_info(con)

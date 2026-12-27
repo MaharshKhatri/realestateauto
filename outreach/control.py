@@ -8,10 +8,9 @@ from pathlib import Path
 
 from core.config import load_dotenv
 
-from . import budget, dispatch, migration, release, telnyx
+from . import budget, dispatch, migration, promotion, release, telnyx
 from .analysis import detail_records, projection, replay_lines
 from .legacy import digest, reconcile
-from .review import review_scores
 
 
 def run(action, file=None):
@@ -124,15 +123,13 @@ def run(action, file=None):
         if file is None:
             raise ValueError("manifest required")
         return dispatch.run_canary(engine, s, file)
-    if action == "ramp":
-        if file is None:
-            raise ValueError("quality review required")
-        scores = review_scores(
-            [json.loads(line) for line in file.read_text().splitlines()], 450
-        )
-        if not scores["pass"]:
-            return {"quality": scores, "ready": False}
-    return release.advance(engine, s, action, int(time.time()))
+    if action == "quality-close":
+        rows = [json.loads(line) for line in file.read_text().splitlines()]
+        with migration.locked(engine) as con:
+            release.assert_scope(con, s, "ramp")
+            return promotion.complete(con, now, rows)
+    evidence = json.loads(file.read_text()) if action == "ramp" and file else None
+    return release.advance(engine, s, action, int(time.time()), evidence)
 
 
 def main():
@@ -158,6 +155,7 @@ def main():
             "canary",
             "soak",
             "ramp",
+            "quality-close",
             "pause",
             "status",
         ),

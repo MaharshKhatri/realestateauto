@@ -178,7 +178,7 @@ def test_stop_import_transaction(tmp_path, db):
 
 
 def test_simulation_caps(db, decision, params):
-    for day, cap in enumerate([20, 26]):
+    for day, cap in enumerate([60, 85]):
         at = START + DAY * day
         for i in range(cap + 1):
             addr = f"d{day}i{i}"
@@ -199,7 +199,7 @@ def test_simulation_caps(db, decision, params):
             "select used from rate_budget where scope='pool1' order by day"
         )
     ]
-    assert used == [20, 26]
+    assert used == [60, 85]
     assert not db.execute(
         "select id from send_job where live_send_permitted!=0"
     ).fetchone()

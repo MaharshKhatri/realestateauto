@@ -261,6 +261,9 @@ def upgrade(engine):
                 )
             )
         check(con, True)
+        from .schema import install
+
+        install(con)
         return "existing" if present else "installed"
 
 
@@ -271,5 +274,8 @@ def downgrade(engine):
             con.execute(select(t).limit(1)).first() for t in [sender, charges, jobs]
         ):
             raise ValueError("refusing to discard release history")
+        from .schema import uninstall
+
+        uninstall(con)
         for table in reversed(TABLES):
             table.drop(con)

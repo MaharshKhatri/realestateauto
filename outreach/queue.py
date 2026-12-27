@@ -5,7 +5,7 @@ import re
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from . import MARKETS, PRIMARY, TARGETS
+from . import MARKETS, PRIMARY, policy
 from .legacy import digest, point
 from .store import atomic, blocked, flag
 
@@ -198,14 +198,14 @@ def schedule(db, d, now, *, line_query=None):
         return "queued"
 
 
-def warmup(db, scope, channel, now):
+def warmup(db, scope, channel, now, domain=""):
     day = datetime.fromtimestamp(now, ET).date().isoformat()
     r = db.execute("SELECT * FROM warmup WHERE scope=?", (scope,)).fetchone()
     if r and (r["paused"] or day < r["last_day"]):
         return 0, 0
     stage = r["stage"] + int(day > r["last_day"]) if r else 0
     return (
-        min(20 + 15 * stage, 120) if channel == "email" else min(50 + 100 * stage, 500)
+        policy.warm(stage + 1, domain) if channel == "email" else policy.DISPATCH["sms"]
     ), stage
 
 
@@ -226,7 +226,7 @@ def reserve(db, job, d, now, sender, domain, cap):
         .replace(hour=0, minute=0, second=0, microsecond=0)
         .timestamp()
     )
-    limit, stage = warmup(db, sender, channel, now)
+    limit, stage = warmup(db, sender, channel, now, domain)
     if not limit:
         return "paused", None
     spacing = (
@@ -235,11 +235,11 @@ def reserve(db, job, d, now, sender, domain, cap):
         else 8 + int(job["id"][:6], 16) % 18
     )
     budgets = [
-        ("all/" + channel, TARGETS[channel], 0),
+        ("all/" + channel, policy.DISPATCH[channel], 0),
         (sender, min(cap, limit), spacing),
     ]
     if channel == "email":
-        budgets.append(("domain/" + domain, 300, 60))
+        budgets.append(("domain/" + domain, policy.domain_limit(domain), 60))
     for scope, quota, gap in budgets:
         prev = db.execute(
             "SELECT * FROM rate_budget WHERE scope=? ORDER BY day DESC LIMIT 1",
@@ -308,7 +308,7 @@ def simulate_one(db, params, now):
                 sender, domain, cap = (
                     "number/" + params["telnyx"]["number"][-4:],
                     "",
-                    500,
+                    policy.DISPATCH["sms"],
                 )
             else:
                 box = next(
@@ -321,7 +321,7 @@ def simulate_one(db, params, now):
                     sender, domain, cap = (
                         box["id"],
                         box["address"].split("@")[1].lower(),
-                        box["historical_daily_cap"],
+                        policy.ceiling(box["address"].split("@")[1].lower()),
                     )
             if not reason:
                 reason, when = reserve(db, job, d, now, sender, domain, cap)
