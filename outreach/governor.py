@@ -246,3 +246,34 @@ def resume(c, box, evidence, now):
         raise ValueError("pause or evidence missing")
     audit(c, now, "mailbox_resume", box, evidence=evidence)
     return {"resumed": box}
+
+
+def handoff(c, key, now):
+    """Rebase the email spacing clock after login, before SMTP DATA."""
+    row = c.exec_driver_sql(
+        "SELECT box,domain,recipient_domain,day,at FROM outreach_dispatch WHERE job_key=? AND channel='email'",
+        (key,),
+    ).one()
+    if row.day != str(policy.local_day(now)) or row.at > now:
+        raise ValueError("stale reservation")
+    after = c.exec_driver_sql(
+        """SELECT MAX(CASE WHEN box=? THEN max(next_at,at+?)
+        WHEN domain=? THEN at+? ELSE at+? END) FROM outreach_dispatch WHERE job_key<>?
+        AND (domain=? OR recipient_domain=?)""",
+        (
+            row.box,
+            policy.DOMAIN_GAP,
+            row.domain,
+            policy.DOMAIN_GAP,
+            policy.RECIPIENT_GAP,
+            key,
+            row.domain,
+            row.recipient_domain,
+        ),
+    ).scalar()
+    if after and after > now:
+        raise Deferred("handoff spacing", after)
+    c.exec_driver_sql(
+        "UPDATE outreach_dispatch SET at=?,next_at=? WHERE job_key=?",
+        (now, now + jitter(key, "email"), key),
+    )

@@ -72,6 +72,15 @@ def once(engine, path, channel, stop, *, deliver=None, clock=time.time):
         due = int(clock())
         reason = "auth_failover"
     except Deferred as exc:
+        if channel == "email":
+            with locked(engine) as c:
+                if c.exec_driver_sql(
+                    "DELETE FROM outreach_job WHERE job_key=? AND channel='email' AND state='deferred'",
+                    (key,),
+                ).rowcount:
+                    c.exec_driver_sql(
+                        "DELETE FROM outreach_dispatch WHERE job_key=?", (key,)
+                    )
         state = "pending"
         due = exc.due
         reason = str(exc)

@@ -55,6 +55,8 @@ def deliver_due(engine, review_db, ids, decision):
         if channel == "email":
             preferred = decision.get("mailbox")
             excluded = governor.exclusion(c, key, preferred)
+            with Session(bind=c) as host_session:
+                accounts = sender_pool.status(host_session)["accounts"]
             box, _ = governor.plan(
                 c,
                 key,
@@ -64,7 +66,9 @@ def deliver_due(engine, review_db, ids, decision):
                 recipient=address.split("@")[1],
                 preferred=preferred,
                 account_limits={
-                    a.id: a.daily_cap for a in sender_pool.load_accounts() if a.is_pool
+                    a["id"]: a["cap"]
+                    for a in accounts
+                    if a["role"] == "pool" and a["sent_today"] < a["cap"]
                 },
                 excluded=excluded,
             )
@@ -159,6 +163,13 @@ def deliver_due(engine, review_db, ids, decision):
             raise AuthenticationRefused(s["mailbox"]) from exc
         message = EmailMessage()
         message["From"] = account.email
+        inboxes = [
+            a.email
+            for a in sender_pool.load_accounts()
+            if a.role == "primary" and a.email
+        ]
+        if inboxes:
+            message["Reply-To"] = point("email", inboxes[0])
         message["To"] = address
         message["Subject"] = subject
         message["Message-ID"] = make_msgid(domain=account.email.split("@")[1])
@@ -211,6 +222,8 @@ def _deliver_email(
                     a.id for a in sender_pool.load_accounts() if a.id != account.id
                 ]
                 picked = sender_pool.pick_sender(session, "opener", exclude=excluded)
+                if picked is None:
+                    raise eligibility.Deferred("host capacity", int(time.time()) + 60)
                 if picked != account or release.mailbox(s) != account:
                     raise AuthenticationRefused(account.id)
                 verify(session.connection())
@@ -218,6 +231,7 @@ def _deliver_email(
                     message, primary=False
                 ).allowed:
                     raise ValueError("mail held")
+                governor.handoff(session.connection(), key, int(time.time()))
                 state = "uncertain"
                 if client.send_message(
                     message, from_addr=account.email, to_addrs=[address]
@@ -238,6 +252,9 @@ def _deliver_email(
                 message_id=str(message["Message-ID"]),
             ):
                 raise ValueError("submitted email requires conversation reconciliation")
+    except eligibility.Deferred:
+        state = "deferred"
+        raise
     except AuthenticationRefused:
         state = "auth_refused"
         raise
