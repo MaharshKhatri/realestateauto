@@ -1,0 +1,20 @@
+[Unit]
+Description=Dispatch reviewed acquisitions decisions and reconcile observations
+After=network-online.target
+ConditionPathExists=@HOME@/realestateauto/data/CLOUD_ACTIVE
+ConditionPathExists=!@HOME@/realestateauto/data/MAC_ACTIVE
+ConditionPathExists=@HOME@/.config/wholesale/outreach.env
+
+[Service]
+Type=oneshot
+User=@USER@
+WorkingDirectory=@HOME@/realestateauto
+Environment=TZ=America/New_York
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=@HOME@/.config/wholesale/outreach.env
+ExecStart=@HOME@/realestateauto/.venv/bin/python -m outreach.host once
+TimeoutStartSec=0
+TimeoutStopSec=5min
+KillSignal=SIGTERM
+NoNewPrivileges=true
+UMask=0077

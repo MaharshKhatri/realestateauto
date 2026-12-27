@@ -38,7 +38,7 @@ def gate(db, d, contact, now):
         or d.get("market") not in MARKETS
     ):
         return "scope_review"
-    if d.get("purpose") != "nonbinding_inquiry":
+    if d.get("purpose") not in ("nonbinding_inquiry", "reviewed_offer"):
         return "operator_decision"
     if any(
         d.get(k) is not True

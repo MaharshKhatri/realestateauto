@@ -14,7 +14,7 @@ from core import mail
 from db.models import Property
 from engine import conversation, deal_controls, outbound_authorization, sender_pool
 
-from . import dispatch, eligibility, release, telnyx
+from . import bridge, dispatch, eligibility, release, telnyx
 from .legacy import digest, point
 from .migration import jobs, locked
 from .queue import gate
@@ -45,7 +45,8 @@ def deliver_due(engine, review_db, ids, decision):
         raise ValueError("reviewed content required")
     if channel == "sms":
         eligibility.log_segments(engine, key, text, int(time.time()))
-    if deal_controls.cold_prospect_hold(subject, text):
+    offer = decision["purpose"] == "reviewed_offer"
+    if not offer and deal_controls.cold_prospect_hold(subject, text):
         raise ValueError("restricted language")
 
     with engine.connect() as con:
@@ -58,6 +59,14 @@ def deliver_due(engine, review_db, ids, decision):
     def verify(con):
         now = int(time.time())
         release.assert_scope(con, s, "ramp")
+        if offer:
+            if (
+                channel != "email"
+                or subject != "Property inquiry"
+                or text != bridge.offer_body(street, decision["offer_cents"])
+            ):
+                raise ValueError("offer text mismatch")
+            bridge.ceiling(con, ids, decision)
         if (
             decision["due"] > now
             or not 8
@@ -142,7 +151,7 @@ def _deliver_email(
                 jobs.c.live_send_permitted.is_(True),
                 jobs.c.checked_at.between(now - 120, now),
             )
-            .values(state="in_flight")
+            .values(state="in_flight", provider_id=str(message["Message-ID"]))
         )
         if claimed.rowcount != 1:
             raise ValueError("email claim refused")
