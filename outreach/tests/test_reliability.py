@@ -384,3 +384,119 @@ def test_slow_login_defers_next_domain_slot(app, area):
             )[0]
             == "pool2"
         )
+
+
+def test_host_smtp_refusal_and_reassignment(
+    app, area, db, decision, monkeypatch, tmp_path
+):
+    """Exercise one timer worker, SMTP login exception, roster, host pool accounting and replay."""
+    from engine import sender_pool
+    from outreach import dispatch
+
+    s, ids = area
+    decision = approved(decision, ids)
+    decision["mailbox"] = "pool6"
+    accounts = [
+        sender_pool.Account(
+            "primary", "inbox@example.invalid", role="primary", daily_cap=0
+        )
+    ]
+    accounts.extend(
+        sender_pool.Account(box, address, password_env="TEST_SMTP_ONLY", daily_cap=125)
+        for box, address in s["roster"].items()
+    )
+    monkeypatch.setenv("TEST_SMTP_ONLY", "offline")
+    monkeypatch.setattr(sender_pool, "load_accounts", lambda: accounts)
+    monkeypatch.setattr(release, "scope", lambda: s)
+
+    def account(scope):
+        return next(a for a in accounts if a.id == scope["mailbox"])
+
+    monkeypatch.setattr(release, "mailbox", account)
+    monkeypatch.setattr(dispatch, "mailbox", account)
+    monkeypatch.setattr(scheduled.eligibility, "resolve_mx", lambda domain: True)
+    monkeypatch.setattr(scheduled, "time", SimpleNamespace(time=lambda: START))
+    monkeypatch.setattr(scheduled.conversation, "ENABLED", True)
+    monkeypatch.setattr(scheduled.conversation, "may_send", lambda *a, **k: True)
+    monkeypatch.setattr(scheduled.conversation, "record", lambda *a, **k: True)
+    monkeypatch.setattr(
+        dispatch.outbound_authorization,
+        "authorize_email",
+        lambda *a, **k: SimpleNamespace(allowed=True),
+    )
+    attempts = []
+    messages = []
+
+    class SMTP:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def ehlo(self):
+            return 250
+
+        def starttls(self, context):
+            return 220
+
+        def login(self, user, password):
+            attempts.append(user)
+            if user == s["email"]:
+                raise scheduled.smtplib.SMTPAuthenticationError(535, b"fixture refusal")
+
+        def send_message(self, message, from_addr, to_addrs):
+            messages.append((from_addr, to_addrs, str(message["Reply-To"])))
+            return {}
+
+    monkeypatch.setattr(scheduled.smtplib, "SMTP", lambda *a, **k: SMTP())
+    assert bridge.publish(app, decision) == "pending"
+
+    def one():
+        return feed.once(
+            app, tmp_path / "test.db", "email", Event(), clock=lambda: START
+        )
+
+    assert one() == "pending"
+    assert one() == "submitted"
+    assert one() == "idle"
+    assert len(attempts) == 2 and attempts[0] == s["email"]
+    assert attempts[1].split("@")[1] != attempts[0].split("@")[1]
+    assert accounts[0].email not in attempts
+    assert messages == [(attempts[1], [decision["endpoint"]], accounts[0].email)]
+    with app.connect() as c:
+        assert c.exec_driver_sql("SELECT count(*) FROM outreach_job").scalar() == 1
+        assert c.exec_driver_sql("SELECT count(*) FROM outreach_dispatch").scalar() == 1
+        assert (
+            c.exec_driver_sql(
+                "SELECT paused FROM outreach_mailbox WHERE box='pool6'"
+            ).scalar()
+            == "auth"
+        )
+        assert (
+            c.exec_driver_sql(
+                "SELECT count(*) FROM outreach_event WHERE kind='mailbox_pause'"
+            ).scalar()
+            == 1
+        )
+
+
+@pytest.mark.parametrize(
+    "command", ["STOP", "STOPALL", "UNSUBSCRIBE", "CANCEL", "END", "QUIT", "HELP"]
+)
+def test_single_cycle_keywords(db, command):
+    e = {
+        "channel": "sms",
+        "origin": "commands",
+        "source_id": command,
+        "endpoint": "+12025550113",
+        "body": command,
+        "outcome": "inbound",
+        "thread": "thread",
+        "evidence": "fixture",
+        "observed": START,
+    }
+    assert events.ingest(db, [e], START)["recorded"] == 1
+    assert bool(blocked(db, "sms", e["endpoint"])) == (command != "HELP")
+    assert events.classify(command)[0] == ("help" if command == "HELP" else "opt_out")
+    assert events.ingest(db, [e], START)["duplicate"] == 1
