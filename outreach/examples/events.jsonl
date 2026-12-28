@@ -1,0 +1,2 @@
+{"origin":"fixture","source_id":"mail-12","evidence":"message-12","channel":"email","thread":"thread-1","party":"fixture-1","property_id":"property-1/unit-2","outcome":"inbound","endpoint":"buyer@example.invalid","body":"What does the repair estimate include?","zone":"America/New_York","observed":1798556500}
+{"origin":"fixture","source_id":"sms-23","evidence":"message-23","channel":"sms","thread":"thread-2","party":"fixture-2","property_id":"property-2","outcome":"inbound","endpoint":"+12025550111","body":"STOP","zone":"America/Chicago","observed":1798556590}

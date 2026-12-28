@@ -1,0 +1,2 @@
+{"kind":"organization","value":"example restricted entity","reason":"contact_prohibited","evidence_id":"fixture-hold-42"}
+{"kind":"email","value":"optout@example.invalid","reason":"opt_out","evidence_id":"fixture-message-11"}

@@ -1588,6 +1588,8 @@ class ComplianceLedger:
         now: datetime,
         last_error: str = "",
     ) -> None:
+        if os.environ.get("OUTREACH_OPERATOR_CONFIG"):
+            raise SMSPermissionError("managed SMS must enter the screened application queue")
         contact = contact.normalized()
         with self._db() as db:
             db.execute(
@@ -1852,6 +1854,10 @@ class SMSGateway:
         if not body:
             raise SMSConfigurationError("SMS body cannot be empty")
         key = idempotency_key or f"sms-{uuid4().hex}"
+        if os.environ.get("OUTREACH_OPERATOR_CONFIG"):
+            from outreach.dispatch import verify_claim
+            verify_claim(contact.phone, sender, key)
+            queue_if_unavailable = False
         if not campaign_open(self.config.state_dir):
             # 10DLC gate: the carriers have not provisioned the campaign yet. Keep the text; scripts/telnyx_campaign_check.py
             # links the number and flushes the outbox once they do.
@@ -1898,6 +1904,9 @@ class SMSGateway:
 
         def require_provider_authorization() -> None:
             """Re-decide immediately before a provider call, including STOP written while another attempt was running."""
+            if os.environ.get("OUTREACH_OPERATOR_CONFIG"):
+                from outreach.dispatch import verify_claim
+                verify_claim(contact.phone, sender, key)
             try:
                 if self.ledger.is_suppressed(contact.phone):
                     raise SMSSuppressed("Recipient is on the global DNC ledger")

@@ -1,0 +1,11 @@
+[Unit]
+Description=Schedule one bounded outreach pass
+
+[Timer]
+OnBootSec=30s
+OnUnitInactiveSec=5s
+AccuracySec=1s
+Unit=wholesale-outreach.service
+
+[Install]
+WantedBy=timers.target

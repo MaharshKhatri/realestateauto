@@ -49,11 +49,11 @@ wholesale = "manage:main"
 py-modules = ["manage"]                  # the `wholesale` command is manage.py at the repository root
 
 [tool.setuptools.packages.find]
-include = ["core*", "db*", "agents*", "engine*", "swarm*", "scripts*"]
+include = ["outreach*", "core*", "db*", "agents*", "engine*", "swarm*", "scripts*"]
 
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "outreach/tests"]
 addopts = "-q"
 markers = ["production_gates: runs with the live 80% outreach gate and the 75%-of-ask opening floor",
            "live_throughput: runs with the 2026-11-19 throughput rules (cold limit, scaled gap, drain) switched on",
